@@ -11,7 +11,7 @@ Queried **2026-10-05**. NotebookLM profile `chatoe`.
 | Doctrine (rules only; not a stack source) | [`jarvise`](https://notebook.google.com/notebook/14e11c63-e2ee-4b49-898f-b0cc4c61cb4e) `14e11c63-e2ee-4b49-898f-b0cc4c61cb4e` |
 | Research notebook (this comparison) | [Jarvise autotrade stack gap](https://notebook.google.com/notebook/46cb8581-a191-4a90-a359-6e82dd1d4c04) `46cb8581-a191-4a90-a359-6e82dd1d4c04` |
 
-Official URLs added to the research notebook: Freqtrade docs + stoploss, ccxt README, NautilusTrader architecture, Hummingbot docs + strategies, Binance Spot REST + user-data-stream, [Stooq historical data](https://stooq.com/db/h/), [IBKR TWS API](https://www.interactivebrokers.com/campus/ibkr-api-page/twsapi-doc/). Deep research also imported cited pages (Nautilus overview, Binance local order book, Freqtrade configuration, ccxt Manual). **Weight official docs only.** Ignore GitHub issues, Reddit, Smithery, and release-note spam that landed in the same import.
+Official URLs added to the research notebook: Freqtrade docs + stoploss, ccxt README, NautilusTrader architecture, Hummingbot docs + strategies, Binance Spot REST + user-data-stream, [Stooq historical data](https://stooq.com/db/h/), [IBKR TWS API](https://www.interactivebrokers.com/campus/ibkr-api-page/twsapi-doc/). Deep research also imported cited pages (Nautilus overview, Binance local order book, Freqtrade configuration, ccxt Manual) plus an OpenClaw 24/7 crypto walkthrough (capability catalog — see [`2026-10-05-openclaw-nautilus-walkthrough.md`](2026-10-05-openclaw-nautilus-walkthrough.md)). **Weight official docs only.** Ignore GitHub issues, Reddit, Smithery, and release-note spam that landed in the same import.
 
 ---
 
@@ -99,7 +99,8 @@ Do not install a second copy of these.
 | Eterna as second venue | `eterna_spot.py` | Fixture/blocker; no safe GET-only REST. |
 | HTF / MTF confirm | `analyze_mtf` | Code on; VPS sampling may set `JARVISE_ANALYZE_MTF=false`. |
 | Soft EV gate | `auto_ev_gate` | Needs ~10+ closed `auto_*` before it is meaningful. |
-| `OPENCLAW_PAPER_ONLY` | compose / skills | Convention only — not enforced in Python ([`PROJECT_CONTEXT.md`](../../PROJECT_CONTEXT.md)). |
+| `OPENCLAW_PAPER_ONLY` | compose / skills | Convention only — not enforced in Python ([`PROJECT_CONTEXT.md`](../../PROJECT_CONTEXT.md)). Video “OpenClaw trades 24/7” is a **capability catalog**, not a recipe: [`2026-10-05-openclaw-nautilus-walkthrough.md`](2026-10-05-openclaw-nautilus-walkthrough.md). |
+| Freqtrade StaticPairList (whitelist) | `paper_liquid` universe | Steal the **static list** idea only: [`2026-10-05-freqtrade-pairlist-for-jarvise.md`](2026-10-05-freqtrade-pairlist-for-jarvise.md). Skip VolumePairList / forcebuy / ccxt. |
 
 ---
 
@@ -149,4 +150,4 @@ If a future spec needs a unified REST *read* client, evaluate it as a `VenueClie
 - [Stooq historical data](https://stooq.com/db/h/) (Jarvise uses public CSV `GET /q/d/l/` for paper equity bars)
 - [IBKR TWS API](https://www.interactivebrokers.com/campus/ibkr-api-page/twsapi-doc/) (industry live equity OMS — **not** wired)
 
-Related Jarvise maps (also overlays): [`docs/exchange/binance-for-jarvise.md`](../exchange/binance-for-jarvise.md), [`docs/exchange/eterna-for-jarvise.md`](../exchange/eterna-for-jarvise.md), [`docs/market-data/coingecko-for-jarvise.md`](../market-data/coingecko-for-jarvise.md).
+Related Jarvise maps (also overlays): [`docs/exchange/binance-for-jarvise.md`](../exchange/binance-for-jarvise.md), [`docs/exchange/eterna-for-jarvise.md`](../exchange/eterna-for-jarvise.md), [`docs/market-data/coingecko-for-jarvise.md`](../market-data/coingecko-for-jarvise.md), OpenClaw 24/7 + Nautilus walkthrough [`2026-10-05-openclaw-nautilus-walkthrough.md`](2026-10-05-openclaw-nautilus-walkthrough.md) (do not copy prompt-to-trade or adopt Nautilus).
