@@ -1,0 +1,74 @@
+{
+    "mcpServers": {
+      "jarvise-redis": {
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-redis", "redis://localhost:6379"],
+        "env": {
+          "JARVISE_PAPER_ONLY": "true"
+        }
+      },
+      "jarvise-qdrant": {
+        "command": "uvx",
+        "args": ["mcp-server-qdrant"],
+        "env": {
+          "QDRANT_URL": "http://localhost:6333",
+          "COLLECTION_NAME": "jarvise_doctrine",
+          "JARVISE_PAPER_ONLY": "true",
+          "NOTE": "Doctrine RAG only — no order placement"
+        }
+      },
+      "jarvise-n8n": {
+        "command": "npx",
+        "args": ["-y", "@n8n/mcp-server"],
+        "env": {
+          "N8N_API_URL": "http://localhost:5678",
+          "N8N_API_KEY": "${N8N_API_KEY}",
+          "JARVISE_PAPER_ONLY": "true"
+        }
+      },
+      "tradingview": {
+        "command": "uvx",
+        "args": [
+          "--python",
+          "3.13",
+          "--from",
+          "tradingview-mcp-server",
+          "tradingview-mcp"
+        ],
+        "env": {
+          "JARVISE_PAPER_ONLY": "true",
+          "NOTE": "Research overlay only — screener/MTF/chat backtest. Do not write OHLCV into jarvise.db or drive paper/live fills from TV signals alone. Pin Python 3.13 (3.14 unsupported)."
+        }
+      },
+      "openclaw": {
+        "command": "openclaw",
+        "args": [
+          "mcp",
+          "serve",
+          "--url",
+          "ws://127.0.0.1:18789"
+        ],
+        "env": {
+          "OPENCLAW_PAPER_ONLY": "true",
+          "OPENROUTER_API_KEY": "${OPENROUTER_API_KEY}",
+          "OPENCLAW_GATEWAY_TOKEN": "${OPENCLAW_GATEWAY_TOKEN}",
+          "JARVISE_GUARDRAIL": "Use OpenClaw for research/signal context only. Do not enable live execution tools until Jarvise manual-approval phase. No order placement from this MCP in paper mode. Prefer OpenRouter model openrouter/openrouter/auto. Add --token-file or rely on OPENCLAW_GATEWAY_TOKEN when the gateway requires auth."
+        }
+      }
+    },
+    "_jarvise": {
+      "paper_only": true,
+      "no_order_placement": true,
+      "deploy": "On Hostinger VPS use docker internal URLs redis://redis:6379 and http://qdrant:6333; access UIs only via Tailscale.",
+      "notes": [
+        "Copy into Cursor MCP settings; replace ${...} placeholders.",
+        "OpenClaw MCP: local `openclaw mcp serve --url ws://127.0.0.1:18789` (gateway must be up). Prefer command over OPENCLAW_MCP_URL.",
+        "For a remote Tailscale gateway, change --url to ws://$TAILSCALE_IP:18789 and pass a token file.",
+        "Write path remains: jarvise ingest → data/analytics/jarvise.db (venue-agnostic contract; Binance klines are the current default provider, not a forever lock)",
+        "TradingView MCP (community tradingview-mcp-server): research overlay only — never silent-merge into market_technicals",
+        "RAG path: jarvise rag refresh → Qdrant jarvise_doctrine (includes sync-openclaw)",
+        "OpenClaw paper notes: data/openclaw/exports → jarvise rag sync-openclaw"
+      ]
+    }
+  }
+  

@@ -1,0 +1,512 @@
+{
+  "version": 1,
+  "workspace": "D:\\\\Projects\\\\jarvise",
+  "transcriptsDir": "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts",
+  "updatedAtUtc": "2026-10-05T10:47:21.879843+00:00",
+  "transcripts": {
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/071421c5-736f-4511-b61f-0bfc132af759/subagents/48b76581-65cd-49fd-a9cf-dcd8ab0bd550.jsonl": {
+      "mtimeMs": 1789986291982.0085,
+      "mtimeUtc": "2026-09-21T10:24:51.982008+00:00",
+      "sizeBytes": 8682,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0748d1a6-3fdc-490e-a130-f60e196d0b09/0748d1a6-3fdc-490e-a130-f60e196d0b09.jsonl": {
+      "mtimeMs": 1789985679577.6309,
+      "mtimeUtc": "2026-09-21T10:14:39.577631+00:00",
+      "sizeBytes": 85963,
+      "isParent": true
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0748d1a6-3fdc-490e-a130-f60e196d0b09/subagents/1a931835-15ae-493a-a6e6-e3beeffa4a40.jsonl": {
+      "mtimeMs": 1789984396330.2517,
+      "mtimeUtc": "2026-09-21T09:53:16.330252+00:00",
+      "sizeBytes": 6256,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0748d1a6-3fdc-490e-a130-f60e196d0b09/subagents/232da588-10b8-4ec0-8e27-abe800cf600a.jsonl": {
+      "mtimeMs": 1789985131384.4128,
+      "mtimeUtc": "2026-09-21T10:05:31.384413+00:00",
+      "sizeBytes": 18119,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0748d1a6-3fdc-490e-a130-f60e196d0b09/subagents/2fad2a17-76ee-433c-834f-8b4c980a79b2.jsonl": {
+      "mtimeMs": 1789984240157.0964,
+      "mtimeUtc": "2026-09-21T09:50:40.157096+00:00",
+      "sizeBytes": 25065,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0748d1a6-3fdc-490e-a130-f60e196d0b09/subagents/45f0a13b-1695-4401-ab54-434f5b2d37b2.jsonl": {
+      "mtimeMs": 1789984615572.0327,
+      "mtimeUtc": "2026-09-21T09:56:55.572033+00:00",
+      "sizeBytes": 5823,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0748d1a6-3fdc-490e-a130-f60e196d0b09/subagents/5a8e5e01-c1e9-4bba-8805-05491a00b07f.jsonl": {
+      "mtimeMs": 1789984697803.171,
+      "mtimeUtc": "2026-09-21T09:58:17.803171+00:00",
+      "sizeBytes": 5639,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0748d1a6-3fdc-490e-a130-f60e196d0b09/subagents/709fdcb4-1165-4947-9eca-d4a903a7ce28.jsonl": {
+      "mtimeMs": 1789985663006.183,
+      "mtimeUtc": "2026-09-21T10:14:23.006183+00:00",
+      "sizeBytes": 9278,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0748d1a6-3fdc-490e-a130-f60e196d0b09/subagents/7222a8ef-7dfd-4845-a435-50a1898eef30.jsonl": {
+      "mtimeMs": 1789985325421.219,
+      "mtimeUtc": "2026-09-21T10:08:45.421219+00:00",
+      "sizeBytes": 7375,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0748d1a6-3fdc-490e-a130-f60e196d0b09/subagents/76d16b89-f86f-427c-b90c-de20d62c8d93.jsonl": {
+      "mtimeMs": 1789985428416.2234,
+      "mtimeUtc": "2026-09-21T10:10:28.416223+00:00",
+      "sizeBytes": 22006,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0748d1a6-3fdc-490e-a130-f60e196d0b09/subagents/85b96dc6-1787-4415-b6e0-34ee520b602f.jsonl": {
+      "mtimeMs": 1789984473698.9766,
+      "mtimeUtc": "2026-09-21T09:54:33.698977+00:00",
+      "sizeBytes": 12160,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0748d1a6-3fdc-490e-a130-f60e196d0b09/subagents/a0a43a87-7d59-45ef-bb41-553ea52abb62.jsonl": {
+      "mtimeMs": 1789984794047.045,
+      "mtimeUtc": "2026-09-21T09:59:54.047045+00:00",
+      "sizeBytes": 5517,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0748d1a6-3fdc-490e-a130-f60e196d0b09/subagents/b06dbc92-b86e-4971-a39b-d99b19aee68c.jsonl": {
+      "mtimeMs": 1789984575648.188,
+      "mtimeUtc": "2026-09-21T09:56:15.648188+00:00",
+      "sizeBytes": 8974,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0748d1a6-3fdc-490e-a130-f60e196d0b09/subagents/cf421fab-9656-4a44-9cab-e55d76a7cff7.jsonl": {
+      "mtimeMs": 1789984301779.0676,
+      "mtimeUtc": "2026-09-21T09:51:41.779068+00:00",
+      "sizeBytes": 8651,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0748d1a6-3fdc-490e-a130-f60e196d0b09/subagents/da1bd4e7-3041-4f9d-9b32-9c8a00440897.jsonl": {
+      "mtimeMs": 1789984655319.9172,
+      "mtimeUtc": "2026-09-21T09:57:35.319917+00:00",
+      "sizeBytes": 7784,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0748d1a6-3fdc-490e-a130-f60e196d0b09/subagents/dc5f6f34-2505-445d-a48b-d10e6896e584.jsonl": {
+      "mtimeMs": 1789984513779.3845,
+      "mtimeUtc": "2026-09-21T09:55:13.779385+00:00",
+      "sizeBytes": 6047,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0748d1a6-3fdc-490e-a130-f60e196d0b09/subagents/e2f6ea75-1d47-4364-ab1b-0eaff677b04e.jsonl": {
+      "mtimeMs": 1789985262114.432,
+      "mtimeUtc": "2026-09-21T10:07:42.114432+00:00",
+      "sizeBytes": 10638,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0748d1a6-3fdc-490e-a130-f60e196d0b09/subagents/e41c3582-bbba-48db-b6b7-2a0340e69c59.jsonl": {
+      "mtimeMs": 1789985607308.028,
+      "mtimeUtc": "2026-09-21T10:13:27.308028+00:00",
+      "sizeBytes": 11684,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0748d1a6-3fdc-490e-a130-f60e196d0b09/subagents/e8472a4f-c3d3-45b7-b90a-0d671d543be0.jsonl": {
+      "mtimeMs": 1789984355839.8757,
+      "mtimeUtc": "2026-09-21T09:52:35.839876+00:00",
+      "sizeBytes": 10304,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0748d1a6-3fdc-490e-a130-f60e196d0b09/subagents/ec43c38a-249c-49fc-b6a9-07a1578cb7e1.jsonl": {
+      "mtimeMs": 1789985491159.0728,
+      "mtimeUtc": "2026-09-21T10:11:31.159073+00:00",
+      "sizeBytes": 5843,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0ca1b706-948b-4ec9-b589-9a4760523150/0ca1b706-948b-4ec9-b589-9a4760523150.jsonl": {
+      "mtimeMs": 1790532981923.599,
+      "mtimeUtc": "2026-09-27T18:16:21.923599+00:00",
+      "sizeBytes": 382579,
+      "isParent": true
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0ca1b706-948b-4ec9-b589-9a4760523150/subagents/13ac9b19-3694-4827-9d82-56c454bdbb8a.jsonl": {
+      "mtimeMs": 1790108320712.0452,
+      "mtimeUtc": "2026-09-22T20:18:40.712045+00:00",
+      "sizeBytes": 6009,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0ca1b706-948b-4ec9-b589-9a4760523150/subagents/18f3c1bb-df1c-42fc-ba5f-b0e8486c27d7.jsonl": {
+      "mtimeMs": 1790517432241.716,
+      "mtimeUtc": "2026-09-27T13:57:12.241716+00:00",
+      "sizeBytes": 16742,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0ca1b706-948b-4ec9-b589-9a4760523150/subagents/1a37b39f-b96e-4fb9-a6a1-5e114a540a20.jsonl": {
+      "mtimeMs": 1790135155140.5679,
+      "mtimeUtc": "2026-09-23T03:45:55.140568+00:00",
+      "sizeBytes": 5281,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0ca1b706-948b-4ec9-b589-9a4760523150/subagents/4ae0f511-8d54-4515-9c9c-c4d8ed04a963.jsonl": {
+      "mtimeMs": 1790135699474.177,
+      "mtimeUtc": "2026-09-23T03:54:59.474177+00:00",
+      "sizeBytes": 6510,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0ca1b706-948b-4ec9-b589-9a4760523150/subagents/707473f2-fa04-4df7-a6b5-6b33370ccfb0.jsonl": {
+      "mtimeMs": 1790097314527.2861,
+      "mtimeUtc": "2026-09-22T17:15:14.527286+00:00",
+      "sizeBytes": 8503,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0ca1b706-948b-4ec9-b589-9a4760523150/subagents/daf71bf9-c909-4ef0-8b7c-56fdee016dac.jsonl": {
+      "mtimeMs": 1790518351306.8237,
+      "mtimeUtc": "2026-09-27T14:12:31.306824+00:00",
+      "sizeBytes": 21508,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0ca1b706-948b-4ec9-b589-9a4760523150/subagents/fa54a14f-41c4-4f99-af5a-8874d2a789b9.jsonl": {
+      "mtimeMs": 1790517626920.0293,
+      "mtimeUtc": "2026-09-27T14:00:26.920029+00:00",
+      "sizeBytes": 8566,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0f9259fe-e17a-4204-b457-afac6d11c079/0f9259fe-e17a-4204-b457-afac6d11c079.jsonl": {
+      "mtimeMs": 1786423524444.4834,
+      "mtimeUtc": "2026-08-11T04:45:24.444483+00:00",
+      "sizeBytes": 10899,
+      "isParent": true
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0f9259fe-e17a-4204-b457-afac6d11c079/subagents/15351c9a-7c33-4930-ab5f-5697e26d6ee2.jsonl": {
+      "mtimeMs": 1786423424884.3845,
+      "mtimeUtc": "2026-08-11T04:43:44.884385+00:00",
+      "sizeBytes": 7971,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0f9259fe-e17a-4204-b457-afac6d11c079/subagents/a314dea6-e02d-4bc4-a492-033d544ef2e8.jsonl": {
+      "mtimeMs": 1786423513166.9197,
+      "mtimeUtc": "2026-08-11T04:45:13.166920+00:00",
+      "sizeBytes": 15360,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0f9259fe-e17a-4204-b457-afac6d11c079/subagents/bfdfdc33-9838-4723-81da-90d5270368dc.jsonl": {
+      "mtimeMs": 1786423464806.3555,
+      "mtimeUtc": "2026-08-11T04:44:24.806355+00:00",
+      "sizeBytes": 10878,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/0f9259fe-e17a-4204-b457-afac6d11c079/subagents/c4260e05-85e7-46b6-8b56-f76947c3dfc5.jsonl": {
+      "mtimeMs": 1786423434637.824,
+      "mtimeUtc": "2026-08-11T04:43:54.637824+00:00",
+      "sizeBytes": 8830,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/126b3dde-c497-4ffa-bb9a-63f9e2cbeca5/126b3dde-c497-4ffa-bb9a-63f9e2cbeca5.jsonl": {
+      "mtimeMs": 1790051199609.962,
+      "mtimeUtc": "2026-09-22T04:26:39.609962+00:00",
+      "sizeBytes": 539550,
+      "isParent": true
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/126b3dde-c497-4ffa-bb9a-63f9e2cbeca5/subagents/071421c5-736f-4511-b61f-0bfc132af759.jsonl": {
+      "mtimeMs": 1789986303447.52,
+      "mtimeUtc": "2026-09-21T10:25:03.447520+00:00",
+      "sizeBytes": 8214,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/126b3dde-c497-4ffa-bb9a-63f9e2cbeca5/subagents/a3bc1955-bef2-43ad-9440-9f8dd7680ec7.jsonl": {
+      "mtimeMs": 1789993837864.9343,
+      "mtimeUtc": "2026-09-21T12:30:37.864934+00:00",
+      "sizeBytes": 27572,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/126b3dde-c497-4ffa-bb9a-63f9e2cbeca5/subagents/b28acb51-9030-4683-a92a-8b4932dbe5e9.jsonl": {
+      "mtimeMs": 1790005420532.462,
+      "mtimeUtc": "2026-09-21T15:43:40.532462+00:00",
+      "sizeBytes": 9783,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/126b3dde-c497-4ffa-bb9a-63f9e2cbeca5/subagents/c3c74b3a-3d37-44fe-95e0-5d08b1b2aef2.jsonl": {
+      "mtimeMs": 1786424621337.0076,
+      "mtimeUtc": "2026-08-11T05:03:41.337008+00:00",
+      "sizeBytes": 14370,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/126b3dde-c497-4ffa-bb9a-63f9e2cbeca5/subagents/f270cd1f-d95a-4dcb-9485-ee7781a0d4b7.jsonl": {
+      "mtimeMs": 1789986605398.429,
+      "mtimeUtc": "2026-09-21T10:30:05.398429+00:00",
+      "sizeBytes": 6320,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/13ac9b19-3694-4827-9d82-56c454bdbb8a/subagents/a024d3a8-9e75-487d-825f-b99ca97da89d.jsonl": {
+      "mtimeMs": 1790108317058.7712,
+      "mtimeUtc": "2026-09-22T20:18:37.058771+00:00",
+      "sizeBytes": 22974,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/13ecfcae-26ff-4534-9696-f25f4e001eaa/subagents/ef25eaf5-37e9-47f3-b909-2c9ffc8739a3.jsonl": {
+      "mtimeMs": 1790097279915.9458,
+      "mtimeUtc": "2026-09-22T17:14:39.915946+00:00",
+      "sizeBytes": 12838,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/164d4135-b998-4c9f-9bfe-a24e814a9560/subagents/8d28c9f2-06b2-4c10-a194-1e2eedc1d0c2.jsonl": {
+      "mtimeMs": 1789986265888.396,
+      "mtimeUtc": "2026-09-21T10:24:25.888396+00:00",
+      "sizeBytes": 21351,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/167a6979-d1f3-4377-a676-9cd6307c5133/167a6979-d1f3-4377-a676-9cd6307c5133.jsonl": {
+      "mtimeMs": 1789987112585.993,
+      "mtimeUtc": "2026-09-21T10:38:32.585993+00:00",
+      "sizeBytes": 5831,
+      "isParent": true
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/1a37b39f-b96e-4fb9-a6a1-5e114a540a20/subagents/5981bf27-b094-42c8-ad7a-5aba5611343d.jsonl": {
+      "mtimeMs": 1790135146579.658,
+      "mtimeUtc": "2026-09-23T03:45:46.579658+00:00",
+      "sizeBytes": 5419,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/219ea146-6b7d-4e77-b322-93cd26aa4c7b/subagents/3f4e609e-d368-4d66-a1c2-5c2d101afacd.jsonl": {
+      "mtimeMs": 1790097259072.3667,
+      "mtimeUtc": "2026-09-22T17:14:19.072367+00:00",
+      "sizeBytes": 23434,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/2b6d007b-0b64-4b34-b475-449fff4b1531/2b6d007b-0b64-4b34-b475-449fff4b1531.jsonl": {
+      "mtimeMs": 1791081170445.4905,
+      "mtimeUtc": "2026-10-04T02:32:50.445491+00:00",
+      "sizeBytes": 12643,
+      "isParent": true
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/392c0e5d-4074-4bc4-8999-c8635c314565/392c0e5d-4074-4bc4-8999-c8635c314565.jsonl": {
+      "mtimeMs": 1791103917416.9312,
+      "mtimeUtc": "2026-10-04T08:51:57.416931+00:00",
+      "sizeBytes": 1003774,
+      "isParent": true
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/392c0e5d-4074-4bc4-8999-c8635c314565/subagents/524e9535-7d8c-4d13-85ee-0e3ea4d57b3d.jsonl": {
+      "mtimeMs": 1791101656536.4045,
+      "mtimeUtc": "2026-10-04T08:14:16.536405+00:00",
+      "sizeBytes": 21853,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/392c0e5d-4074-4bc4-8999-c8635c314565/subagents/8d5d3830-1cfa-48ad-8bd4-9b60cfd47edb.jsonl": {
+      "mtimeMs": 1791083021398.4834,
+      "mtimeUtc": "2026-10-04T03:03:41.398484+00:00",
+      "sizeBytes": 33189,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/392c0e5d-4074-4bc4-8999-c8635c314565/subagents/9e1cbecd-775a-41b7-a11c-7a242e9bd49e.jsonl": {
+      "mtimeMs": 1790867111521.2522,
+      "mtimeUtc": "2026-10-01T15:05:11.521252+00:00",
+      "sizeBytes": 23993,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/392c0e5d-4074-4bc4-8999-c8635c314565/subagents/bf5d3e6e-cdf8-48d1-9d6e-65d9e8b82f10.jsonl": {
+      "mtimeMs": 1791059475667.668,
+      "mtimeUtc": "2026-10-03T20:31:15.667668+00:00",
+      "sizeBytes": 14706,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/392c0e5d-4074-4bc4-8999-c8635c314565/subagents/c97c4a33-e604-4404-96d2-5aa7c344d703.jsonl": {
+      "mtimeMs": 1791086060728.2031,
+      "mtimeUtc": "2026-10-04T03:54:20.728203+00:00",
+      "sizeBytes": 23262,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/392c0e5d-4074-4bc4-8999-c8635c314565/subagents/c9ddc48b-2cc7-4f7a-b33a-c9de40267122.jsonl": {
+      "mtimeMs": 1790874491679.333,
+      "mtimeUtc": "2026-10-01T17:08:11.679333+00:00",
+      "sizeBytes": 21115,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/392c0e5d-4074-4bc4-8999-c8635c314565/subagents/d384f176-f91d-4fd9-9466-683c7e9b9b0c.jsonl": {
+      "mtimeMs": 1790859434087.3445,
+      "mtimeUtc": "2026-10-01T12:57:14.087344+00:00",
+      "sizeBytes": 25333,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/48b76581-65cd-49fd-a9cf-dcd8ab0bd550/subagents/e4159554-6e09-44b9-954d-41350bef5d41.jsonl": {
+      "mtimeMs": 1789986284256.4126,
+      "mtimeUtc": "2026-09-21T10:24:44.256413+00:00",
+      "sizeBytes": 9087,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/4e6d461f-59ef-424c-99c5-bbbc843dad6a/4e6d461f-59ef-424c-99c5-bbbc843dad6a.jsonl": {
+      "mtimeMs": 1791111296789.7466,
+      "mtimeUtc": "2026-10-04T10:54:56.789747+00:00",
+      "sizeBytes": 513675,
+      "isParent": true
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/4e6d461f-59ef-424c-99c5-bbbc843dad6a/subagents/128bd33c-f441-4cad-ab56-bfbd04724869.jsonl": {
+      "mtimeMs": 1791094517309.7917,
+      "mtimeUtc": "2026-10-04T06:15:17.309792+00:00",
+      "sizeBytes": 36823,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/4e6d461f-59ef-424c-99c5-bbbc843dad6a/subagents/5c71ac45-bff8-410a-b80f-ce4441f5366b.jsonl": {
+      "mtimeMs": 1791094498406.115,
+      "mtimeUtc": "2026-10-04T06:14:58.406115+00:00",
+      "sizeBytes": 25847,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/4e6d461f-59ef-424c-99c5-bbbc843dad6a/subagents/bfb1f65f-ef2b-46f7-9d0e-4b19b53b66f4.jsonl": {
+      "mtimeMs": 1791111288945.4116,
+      "mtimeUtc": "2026-10-04T10:54:48.945412+00:00",
+      "sizeBytes": 25872,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/4e6d461f-59ef-424c-99c5-bbbc843dad6a/subagents/ea1ca94d-a321-4d16-b51f-51f1b16c97f0.jsonl": {
+      "mtimeMs": 1791100713398.5667,
+      "mtimeUtc": "2026-10-04T07:58:33.398567+00:00",
+      "sizeBytes": 14911,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/57a9828c-7202-4808-b93e-40a66d72181d/subagents/11a86f18-2fd0-4767-baea-f4f97d102b09.jsonl": {
+      "mtimeMs": 1790051956446.4917,
+      "mtimeUtc": "2026-09-22T04:39:16.446492+00:00",
+      "sizeBytes": 20725,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/5981bf27-b094-42c8-ad7a-5aba5611343d/subagents/b8955119-f49b-4f55-8819-518c68f145a9.jsonl": {
+      "mtimeMs": 1790135136160.9695,
+      "mtimeUtc": "2026-09-23T03:45:36.160969+00:00",
+      "sizeBytes": 5926,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/629d2a15-db43-4c9f-802c-ace6d874c903/629d2a15-db43-4c9f-802c-ace6d874c903.jsonl": {
+      "mtimeMs": 1789984998279.3528,
+      "mtimeUtc": "2026-09-21T10:03:18.279353+00:00",
+      "sizeBytes": 4627,
+      "isParent": true
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/6372fdcc-7ea7-4de0-92a3-c8ecc593a7c5/6372fdcc-7ea7-4de0-92a3-c8ecc593a7c5.jsonl": {
+      "mtimeMs": 1790532138008.486,
+      "mtimeUtc": "2026-09-27T18:02:18.008486+00:00",
+      "sizeBytes": 49888,
+      "isParent": true
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/6b9c342f-87b2-456f-a768-03877f8fb89f/subagents/c20308e6-f3ad-4d36-87e5-2c64d2ab489b.jsonl": {
+      "mtimeMs": 1790135110363.6074,
+      "mtimeUtc": "2026-09-23T03:45:10.363607+00:00",
+      "sizeBytes": 24575,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/707473f2-fa04-4df7-a6b5-6b33370ccfb0/subagents/13ecfcae-26ff-4534-9696-f25f4e001eaa.jsonl": {
+      "mtimeMs": 1790097302304.3464,
+      "mtimeUtc": "2026-09-22T17:15:02.304346+00:00",
+      "sizeBytes": 11276,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/781f4172-e74f-4a78-b165-e510f1b8db85/subagents/57a9828c-7202-4808-b93e-40a66d72181d.jsonl": {
+      "mtimeMs": 1790051993949.5667,
+      "mtimeUtc": "2026-09-22T04:39:53.949567+00:00",
+      "sizeBytes": 18761,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/8e8e15f2-8b13-495f-bcbd-4d0e6f2bd5c6/8e8e15f2-8b13-495f-bcbd-4d0e6f2bd5c6.jsonl": {
+      "mtimeMs": 1790096015520.8967,
+      "mtimeUtc": "2026-09-22T16:53:35.520897+00:00",
+      "sizeBytes": 409384,
+      "isParent": true
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/8e8e15f2-8b13-495f-bcbd-4d0e6f2bd5c6/subagents/781f4172-e74f-4a78-b165-e510f1b8db85.jsonl": {
+      "mtimeMs": 1790052003603.797,
+      "mtimeUtc": "2026-09-22T04:40:03.603797+00:00",
+      "sizeBytes": 11820,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/98bd938f-a16c-48fd-a4a2-1b0d47a9f325/98bd938f-a16c-48fd-a4a2-1b0d47a9f325.jsonl": {
+      "mtimeMs": 1791114645038.0117,
+      "mtimeUtc": "2026-10-04T11:50:45.038012+00:00",
+      "sizeBytes": 26446,
+      "isParent": true
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/9939e704-422f-41f9-823c-8589839f68fe/9939e704-422f-41f9-823c-8589839f68fe.jsonl": {
+      "mtimeMs": 1786422907214.6807,
+      "mtimeUtc": "2026-08-11T04:35:07.214681+00:00",
+      "sizeBytes": 20946,
+      "isParent": true
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/b28acb51-9030-4683-a92a-8b4932dbe5e9/subagents/0a9c4c79-8f8c-4371-8c01-490ce583a578.jsonl": {
+      "mtimeMs": 1790005412774.647,
+      "mtimeUtc": "2026-09-21T15:43:32.774647+00:00",
+      "sizeBytes": 24166,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/b8955119-f49b-4f55-8819-518c68f145a9/subagents/6b9c342f-87b2-456f-a768-03877f8fb89f.jsonl": {
+      "mtimeMs": 1790135125276.371,
+      "mtimeUtc": "2026-09-23T03:45:25.276371+00:00",
+      "sizeBytes": 10336,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/c78d1d73-0155-4a2b-953a-da88e6497bfd/c78d1d73-0155-4a2b-953a-da88e6497bfd.jsonl": {
+      "mtimeMs": 1786422796038.1162,
+      "mtimeUtc": "2026-08-11T04:33:16.038116+00:00",
+      "sizeBytes": 6611,
+      "isParent": true
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/cafd532d-a086-4538-892b-f22f729fadcd/cafd532d-a086-4538-892b-f22f729fadcd.jsonl": {
+      "mtimeMs": 1786423032286.6318,
+      "mtimeUtc": "2026-08-11T04:37:12.286632+00:00",
+      "sizeBytes": 38003,
+      "isParent": true
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/ce69b1c9-be53-49a3-8809-ca37511ad4c9/ce69b1c9-be53-49a3-8809-ca37511ad4c9.jsonl": {
+      "mtimeMs": 1789998045807.708,
+      "mtimeUtc": "2026-09-21T13:40:45.807708+00:00",
+      "sizeBytes": 10603,
+      "isParent": true
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/db406222-a46d-40b7-a9ab-1d8fff7e103c/db406222-a46d-40b7-a9ab-1d8fff7e103c.jsonl": {
+      "mtimeMs": 1791174555602.5728,
+      "mtimeUtc": "2026-10-05T04:29:15.602573+00:00",
+      "sizeBytes": 306148,
+      "isParent": true
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/db406222-a46d-40b7-a9ab-1d8fff7e103c/subagents/e499b3b6-891c-4d51-8e69-13d6032ea372.jsonl": {
+      "mtimeMs": 1791139479368.017,
+      "mtimeUtc": "2026-10-04T18:44:39.368017+00:00",
+      "sizeBytes": 22825,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/e4159554-6e09-44b9-954d-41350bef5d41/subagents/164d4135-b998-4c9f-9bfe-a24e814a9560.jsonl": {
+      "mtimeMs": 1789986275798.474,
+      "mtimeUtc": "2026-09-21T10:24:35.798474+00:00",
+      "sizeBytes": 9201,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/ef25eaf5-37e9-47f3-b909-2c9ffc8739a3/subagents/219ea146-6b7d-4e77-b322-93cd26aa4c7b.jsonl": {
+      "mtimeMs": 1790097270916.4053,
+      "mtimeUtc": "2026-09-22T17:14:30.916405+00:00",
+      "sizeBytes": 12445,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/f1fbf9ff-cf61-4567-aa61-bc3558e6b65c/f1fbf9ff-cf61-4567-aa61-bc3558e6b65c.jsonl": {
+      "mtimeMs": 1791197093873.4487,
+      "mtimeUtc": "2026-10-05T10:44:53.873449+00:00",
+      "sizeBytes": 103034,
+      "isParent": true
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/f1fbf9ff-cf61-4567-aa61-bc3558e6b65c/subagents/462a1a4f-8daa-4f04-a3e8-cc72572f65a7.jsonl": {
+      "mtimeMs": 1791163677930.485,
+      "mtimeUtc": "2026-10-05T01:27:57.930485+00:00",
+      "sizeBytes": 26395,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/f1fbf9ff-cf61-4567-aa61-bc3558e6b65c/subagents/83024efb-8659-4be6-9d33-6163bbb6f3c3.jsonl": {
+      "mtimeMs": 1791163457856.3533,
+      "mtimeUtc": "2026-10-05T01:24:17.856353+00:00",
+      "sizeBytes": 6528,
+      "isParent": false
+    },
+    "C:/Users/chatoe/.cursor/projects/d-Projects-jarvise/agent-transcripts/f1fbf9ff-cf61-4567-aa61-bc3558e6b65c/subagents/a54ab370-5ba8-4660-b760-6df1f1612913.jsonl": {
+      "mtimeMs": 1791197113964.013,
+      "mtimeUtc": "2026-10-05T10:45:13.964013+00:00",
+      "sizeBytes": 2135,
+      "isParent": false
+    }
+  }
+}
