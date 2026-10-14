@@ -1,0 +1,6 @@
+services:
+  openclaw:
+    mem_limit: 2g
+    cpus: 1.5
+    environment:
+      NODE_OPTIONS: --max-old-space-size=1280

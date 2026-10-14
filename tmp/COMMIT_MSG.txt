@@ -1,0 +1,3 @@
+docs: keep Jarvise as the trading core and record OpenClaw UI facts.
+
+Option C stays the base strategy so Nautilus, Freqtrade, and MT5-Docker remain research overlays, and the Control UI token is stored per browser origin.
