@@ -2,6 +2,7 @@
   "env": {
     "vars": {
       "OPENROUTER_API_KEY": "${OPENROUTER_API_KEY}",
+      "GEMINI_API_KEY": "${GEMINI_API_KEY}",
       "OPENCLAW_PAPER_ONLY": "true",
       "JARVISE_PAPER_ONLY": "true",
       "QDRANT_URL": "http://qdrant:6333",
@@ -11,10 +12,15 @@
   "agents": {
     "defaults": {
       "model": {
-        "primary": "openrouter/openrouter/auto"
+        "primary": "openrouter/openrouter/auto",
+        "fallbacks": ["google/gemini-3.1-pro-preview"]
       },
       "models": {
-        "openrouter/openrouter/auto": {}
+        "openrouter/openrouter/auto": {},
+        "google/gemini-3.1-pro-preview": {}
+      },
+      "modelPolicy": {
+        "allow": ["openrouter/openrouter/auto", "google/gemini-3.1-pro-preview"]
       }
     }
   },

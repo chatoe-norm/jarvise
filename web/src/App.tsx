@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { AppShell } from "@/components/layout/AppShell";
 import { api, type DashboardPayload } from "@/lib/api";
@@ -8,12 +8,17 @@ import { HomePage } from "@/pages/HomePage";
 import { OpsPage } from "@/pages/OpsPage";
 import { PaperPage } from "@/pages/PaperPage";
 
+export const DASHBOARD_POLL_MS = 30_000;
+
 export default function App() {
   const [dash, setDash] = useState<DashboardPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const inFlight = useRef(false);
 
   const refresh = useCallback(async () => {
+    if (inFlight.current) return;
+    inFlight.current = true;
     setLoading(true);
     try {
       const data = await api.dashboard();
@@ -22,12 +27,22 @@ export default function App() {
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      inFlight.current = false;
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void refresh();
+  }, [refresh]);
+
+  useEffect(() => {
+    const tick = () => {
+      if (document.visibilityState !== "visible") return;
+      void refresh();
+    };
+    const id = window.setInterval(tick, DASHBOARD_POLL_MS);
+    return () => window.clearInterval(id);
   }, [refresh]);
 
   return (

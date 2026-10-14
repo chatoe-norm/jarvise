@@ -9,7 +9,7 @@ if [[ -f "$ROOT/.env" ]]; then
   set +a
 fi
 export JARVISE_PAPER_ONLY=true
-export N8N_API_URL="${N8N_API_URL:-http://100.93.110.48:5678}"
+export N8N_API_URL="${N8N_API_URL:-http://100.89.171.36:5678}"
 if [[ -z "${N8N_API_KEY:-}" ]]; then
   echo "N8N_API_KEY missing in $ROOT/.env" >&2
   exit 1
