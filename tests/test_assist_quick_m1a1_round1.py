@@ -484,7 +484,7 @@ def test_migration_34_adds_quick_card(tmp_path: Any) -> None:
     ver1 = schema_version(conn)
     conn.close()
     conn2 = open_db(path)
-    assert schema_version(conn2) == ver1 == 40
+    assert schema_version(conn2) == ver1 == SCHEMA_VERSION
     conn2.close()
 
 

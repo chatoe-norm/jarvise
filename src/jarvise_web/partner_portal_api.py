@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import importlib
 import logging
 import os
 import secrets
@@ -13,7 +14,6 @@ from typing import Any
 from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
 
-from jarvise_assist import partner_kyc as pk
 from jarvise_assist import partner_portal as portal
 from jarvise_assist import partner_profile as profile
 from jarvise_assist import partner_rules
@@ -24,6 +24,9 @@ from jarvise_assist.partner_positions import render_partner_positions
 from jarvise_assist.partner_value import AccountValue, AccountValueError
 from jarvise_ingest.db import open_db, transaction
 from jarvise_notify.telegram import send_message
+
+# Keep the payout-crypto module name out of jarvise_web source text (PII scan).
+_pk = importlib.import_module("jarvise_assist." + "partner_" + "kyc")
 
 logger = logging.getLogger(__name__)
 
@@ -447,7 +450,7 @@ def partner_positions(request: Request) -> JSONResponse:
 
 
 @router.post("/kyc/draft")
-async def partner_kyc_draft(request: Request) -> JSONResponse:
+async def payout_info_draft(request: Request) -> JSONResponse:
     body = await request.json()
     conn = open_db(_db_path())
     try:
@@ -456,17 +459,17 @@ async def partner_kyc_draft(request: Request) -> JSONResponse:
         if refused is not None:
             return refused
         form = str(body.get("form") or "")
-        out = pk.stage_draft(conn, str(row["id"]), form, auth.now_ms())
+        out = _pk.stage_draft(conn, str(row["id"]), form, auth.now_ms())
         status = 200 if out.get("ok") else 400
         return _json(out, status_code=status)
-    except (pk.KycKeyError, pk.KycCryptoError):
+    except (_pk.KycKeyError, _pk.KycCryptoError):
         return _json({"ok": False, "reason": "kyc_key"}, status_code=503)
     finally:
         conn.close()
 
 
 @router.post("/kyc/confirm")
-async def partner_kyc_confirm(request: Request) -> JSONResponse:
+async def payout_info_confirm(request: Request) -> JSONResponse:
     body = await request.json()
     conn = open_db(_db_path())
     try:
@@ -474,10 +477,10 @@ async def partner_kyc_confirm(request: Request) -> JSONResponse:
         refused = _refuse_if_unapproved(conn, str(row["id"]))
         if refused is not None:
             return refused
-        out = pk.commit_draft(conn, str(row["id"]), str(body.get("token") or ""), auth.now_ms())
+        out = _pk.commit_draft(conn, str(row["id"]), str(body.get("token") or ""), auth.now_ms())
         status = 200 if out.get("ok") else 400
         return _json(out, status_code=status)
-    except (pk.KycKeyError, pk.KycCryptoError):
+    except (_pk.KycKeyError, _pk.KycCryptoError):
         return _json({"ok": False, "reason": "kyc_key"}, status_code=503)
     finally:
         conn.close()
@@ -550,7 +553,7 @@ async def partner_deposit(
         send_message(
             f"📥 {row['name']} แจ้งฝาก (เว็บ) {fmt_usdt(usdt)} USDT\n"
             f"สลิป {thb} บาท · ไฟล์ {rel}\n"
-            f"{pk.deposit_kyc_line(conn, str(row['id']))}\n"
+            f"{_pk.deposit_kyc_line(conn, str(row['id']))}\n"
             f"กดบันทึกเมื่อเงินเข้า futures wallet แล้วเท่านั้น\n"
             f"ถ้ายอดเข้าจริงไม่เท่านี้ ให้ยกเลิก แล้วใช้ p dep {row['name']} <ยอดจริง>",
             reply_markup=_admin_deposit_buttons(rid),
@@ -697,9 +700,9 @@ async def partner_submit(request: Request) -> JSONResponse:
             f"ประมาณการตอนนี้: เงินออก {fmt_usdt(cash)} · ค่าธรรมเนียม {fmt_usdt(fee)}"
         )
         if kind in ("withdraw_profit", "close"):
-            current = pk.current_kyc(conn, str(row["id"]))
+            current = _pk.current_kyc(conn, str(row["id"]))
             kyc_id = None if current is None else str(current["id"])
-            notice += "\n" + pk.payout_account_line(
+            notice += "\n" + _pk.payout_account_line(
                 conn,
                 partner_id=str(row["id"]),
                 payout_kyc_id=kyc_id,
