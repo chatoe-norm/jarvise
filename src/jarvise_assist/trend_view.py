@@ -23,7 +23,7 @@ from jarvise_assist.sizing import (
 )
 from jarvise_ingest.db import load_latest_analysis
 
-RiskKind = Literal["slot_cap", "risk_budget", "no_backfill"]
+RiskKind = Literal["slot_cap", "scan_cap", "risk_budget", "no_backfill"]
 
 _SKIP_RANK_REASONS = frozenset({"open_position", "quick_open"})
 
@@ -104,6 +104,10 @@ def explain_risk_rejections(
 
     Pre-margin admitted = candidates not in ``rejected`` (by identity). Uses the
     same slot/budget arithmetic ``admit_signals`` would have after those admits.
+
+    ``slot_cap`` means ideas already counted in ``existing`` fill ``max_ideas``.
+    ``scan_cap`` means this scan's higher-ranked admits used the remaining slots.
+    Admission counts are unchanged.
     """
     from jarvise_assist.sizing import sized_real_risk_usdt
 
@@ -113,14 +117,17 @@ def explain_risk_rejections(
         (sized_real_risk_usdt(c.sized) for c in admitted), Decimal("0")
     )
     slots = len(existing) + len(admitted)
+    held_full = len(existing) >= max_ideas
     budget = balance * (max_risk_pct / Decimal("100")) if balance > 0 else Decimal("0")
     used_pct = _pct_of_balance(used, balance)
     out: dict[str, RiskExplain] = {}
     for cand in rejected:
         loss = sized_real_risk_usdt(cand.sized)
         this_pct = _pct_of_balance(loss, balance)
-        if slots + 1 > max_ideas:
+        if held_full:
             kind: RiskKind = "slot_cap"
+        elif slots + 1 > max_ideas:
+            kind = "scan_cap"
         elif used + loss > budget:
             kind = "risk_budget"
         else:
@@ -137,7 +144,9 @@ def explain_risk_rejections(
 
 def _format_risk_status(explain: RiskExplain) -> str:
     if explain.kind == "slot_cap":
-        return f"⛔ ครบ {explain.max_ideas} ไม้แล้ว"
+        return f"⛔ ถืออยู่ครบ {explain.max_ideas} ไม้แล้ว"
+    if explain.kind == "scan_cap":
+        return f"⛔ ไม่ข้ามลำดับ — รอบนี้เลือกครบ {explain.max_ideas} ไม้แล้ว"
     if explain.kind == "risk_budget":
         return (
             f"⛔ ความเสี่ยงรวมเกิน {_fmt_cap(explain.cap_pct)}%: "
