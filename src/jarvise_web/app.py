@@ -98,11 +98,13 @@ from jarvise_risk import (
 )
 from jarvise_trade import live_trading_enabled
 from jarvise_web.outcomes import derive_outcome, empty_outcome_summary, summarize_outcomes
+from jarvise_web.partner_portal_api import router as partner_portal_router
 from jarvise_web.schemas import ApprovalsResponse, DashboardResponse
 
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Jarvise Control", docs_url=None, redoc_url=None)
+app.include_router(partner_portal_router)
 security = HTTPBasic(auto_error=False)
 
 REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")

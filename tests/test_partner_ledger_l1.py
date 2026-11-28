@@ -196,7 +196,7 @@ def _json_out(result: object) -> dict:
 
 
 def test_migration_37_fresh_and_v36_golden(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 39
+    assert SCHEMA_VERSION == 40
     assert MIGRATIONS[36][0] == 37
     assert MIGRATIONS[36][1] == "partner_ledger_owner_flows"
     assert MIGRATIONS[36][3] is False

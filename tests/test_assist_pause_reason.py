@@ -32,7 +32,7 @@ DAY_NOW = _ms_bangkok(2026, 11, 9, 15, 0)
 
 def test_n_migration_29(tmp_path: Path) -> None:
     fresh = open_db(tmp_path / "fresh.db")
-    assert SCHEMA_VERSION == 39
+    assert SCHEMA_VERSION == 40
     assert schema_version(fresh) == 39
     cols = {row[1] for row in fresh.execute("PRAGMA table_info(assist_settings)").fetchall()}
     assert "pause_reason" in cols

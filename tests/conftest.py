@@ -45,7 +45,8 @@ def _block_non_loopback_network(monkeypatch: pytest.MonkeyPatch) -> None:
     real_connect = socket.socket.connect
     real_connect_ex = socket.socket.connect_ex
     real_sendto = socket.socket.sendto
-    real_sendmsg = socket.socket.sendmsg
+    # sendmsg is POSIX-only; Windows sockets do not expose it.
+    real_sendmsg = getattr(socket.socket, "sendmsg", None)
     real_create_connection = socket.create_connection
     real_getaddrinfo = socket.getaddrinfo
     real_gethostbyname = socket.gethostbyname
@@ -80,17 +81,6 @@ def _block_non_loopback_network(monkeypatch: pytest.MonkeyPatch) -> None:
             _guard_host(_host_from_address(address))
         return real_sendto(self, data, *args, **kwargs)  # type: ignore[arg-type]
 
-    def sendmsg(  # noqa: ANN001
-        self: socket.socket,
-        buffers: object,
-        ancdata: object = (),
-        flags: int = 0,
-        address: object | None = None,
-    ) -> int:
-        if address is not None:
-            _guard_host(_host_from_address(address))
-        return real_sendmsg(self, buffers, ancdata, flags, address)  # type: ignore[arg-type]
-
     def create_connection(address: object, *args: object, **kwargs: object) -> socket.socket:
         _guard_host(_host_from_address(address))
         return real_create_connection(address, *args, **kwargs)  # type: ignore[arg-type]
@@ -111,7 +101,20 @@ def _block_non_loopback_network(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(socket.socket, "connect", connect)
     monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
     monkeypatch.setattr(socket.socket, "sendto", sendto)
-    monkeypatch.setattr(socket.socket, "sendmsg", sendmsg)
+    if real_sendmsg is not None:
+
+        def sendmsg(  # noqa: ANN001
+            self: socket.socket,
+            buffers: object,
+            ancdata: object = (),
+            flags: int = 0,
+            address: object | None = None,
+        ) -> int:
+            if address is not None:
+                _guard_host(_host_from_address(address))
+            return real_sendmsg(self, buffers, ancdata, flags, address)  # type: ignore[misc]
+
+        monkeypatch.setattr(socket.socket, "sendmsg", sendmsg)
     monkeypatch.setattr(socket, "create_connection", create_connection)
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
     monkeypatch.setattr(socket, "gethostbyname", gethostbyname)

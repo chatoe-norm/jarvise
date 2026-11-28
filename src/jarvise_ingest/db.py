@@ -838,6 +838,111 @@ def _migrate_assist_quick_config(conn: sqlite3.Connection) -> None:
     _add_column_if_missing(conn, "assist_settings", "awaiting_quick_until_ms", "INTEGER")
 
 
+def _migrate_partner_web_auth(conn: sqlite3.Connection) -> None:
+    """Partner web login (migration 40). Additive only; no ledger math.
+
+    ``partner_web_account`` links one login identity to one partner row.
+    Passkeys, TOTP, and document acceptances are separate tables.
+    Deposit slip metadata lives on ``partner_request`` so admin confirm stays
+    on the existing request id.
+    """
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS partner_web_account (
+            partner_id TEXT PRIMARY KEY REFERENCES partner (id),
+            email TEXT,
+            password_hash TEXT,
+            google_sub TEXT,
+            display_name TEXT NOT NULL,
+            referrer_partner_id TEXT REFERENCES partner (id),
+            totp_secret_enc BLOB,
+            totp_enabled INTEGER NOT NULL DEFAULT 0,
+            recovery_hash TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_partner_web_email
+        ON partner_web_account (email) WHERE email IS NOT NULL
+        """
+    )
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_partner_web_google
+        ON partner_web_account (google_sub) WHERE google_sub IS NOT NULL
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS partner_web_session (
+            id TEXT PRIMARY KEY,
+            partner_id TEXT NOT NULL REFERENCES partner (id),
+            token_hash TEXT NOT NULL UNIQUE,
+            expires_at_ms INTEGER NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS ix_partner_web_session_partner
+        ON partner_web_session (partner_id, expires_at_ms)
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS partner_web_passkey (
+            id TEXT PRIMARY KEY,
+            partner_id TEXT NOT NULL REFERENCES partner (id),
+            credential_id TEXT NOT NULL UNIQUE,
+            public_key BLOB NOT NULL,
+            sign_count INTEGER NOT NULL DEFAULT 0,
+            transports TEXT,
+            created_at_ms INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS ix_partner_web_passkey_partner
+        ON partner_web_passkey (partner_id)
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS partner_web_acceptance (
+            id TEXT PRIMARY KEY,
+            partner_id TEXT NOT NULL REFERENCES partner (id),
+            doc_kind TEXT NOT NULL CHECK (doc_kind IN ('terms', 'privacy')),
+            doc_version TEXT NOT NULL,
+            accepted_at_ms INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS ix_partner_web_acceptance_partner
+        ON partner_web_acceptance (partner_id, doc_kind)
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS partner_web_challenge (
+            id TEXT PRIMARY KEY,
+            partner_id TEXT REFERENCES partner (id),
+            kind TEXT NOT NULL CHECK (kind IN ('passkey_reg', 'passkey_auth')),
+            challenge TEXT NOT NULL,
+            expires_at_ms INTEGER NOT NULL
+        )
+        """
+    )
+    _add_column_if_missing(conn, "partner_request", "deposit_thb_satang", "INTEGER DEFAULT NULL")
+    _add_column_if_missing(conn, "partner_request", "slip_relpath", "TEXT DEFAULT NULL")
+
+
 def _migrate_assist_income_status(conn: sqlite3.Connection) -> None:
     """Income completeness on closed real trades. Nullable. Does not rewrite existing rows.
 
@@ -2109,6 +2214,7 @@ MIGRATIONS: tuple[tuple[int, str, Any, bool], ...] = (
     (37, "partner_ledger_owner_flows", _migrate_partner_ledger_owner_flows, False),
     (38, "assist_quick_p1b", _migrate_assist_quick_p1b, True),
     (39, "assist_quick_config", _migrate_assist_quick_config, True),
+    (40, "partner_web_auth", _migrate_partner_web_auth, True),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 
