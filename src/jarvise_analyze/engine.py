@@ -3,6 +3,9 @@
 Uses stored indicators only. Doctrine: structure first, oscillators as context,
 stops >= 1.5x ATR, FLAT below confidence threshold, never full Kelly.
 Optional HTF confirm (T2.3) via ``analyze_mtf`` / ``JARVISE_ANALYZE_MTF``.
+
+Thresholds live in ``jarvise_analyze.settings``. The names below stay bound to
+the code defaults so existing importers keep today's values.
 """
 
 from __future__ import annotations
@@ -12,32 +15,51 @@ import math
 import os
 from typing import Any
 
-CONFIDENCE_THRESHOLD = 0.55
-ATR_STOP_MULT = 1.5
-RANGE_EMA_PCT = 0.015
-CHAOTIC_ATR_PCT = 0.05
-MAX_SIZE_PCT = 2.0
-BASE_SIZE_PCT = 1.5
-DEFAULT_HTF = "1d"
-_TRUE = frozenset({"1", "true", "yes", "on"})
+from jarvise_analyze.settings import (
+    _UNSET,
+    DEFAULT_ANALYZER_SETTINGS,
+    AnalyzerSettings,
+    _Omitted,
+    htf_timeframe_from_env,
+    mtf_enabled_from_env,
+    resolve_analyzer_settings,
+    resolve_confidence_threshold,
+)
+
+# Back-compat aliases. Other layers import these. Env overrides do not move them.
+CONFIDENCE_THRESHOLD = DEFAULT_ANALYZER_SETTINGS.confidence_threshold
+ATR_STOP_MULT = DEFAULT_ANALYZER_SETTINGS.atr_stop_mult
+RANGE_EMA_PCT = DEFAULT_ANALYZER_SETTINGS.range_ema_pct
+CHAOTIC_ATR_PCT = DEFAULT_ANALYZER_SETTINGS.chaotic_atr_pct
+MAX_SIZE_PCT = DEFAULT_ANALYZER_SETTINGS.max_size_pct
+BASE_SIZE_PCT = DEFAULT_ANALYZER_SETTINGS.base_size_pct
+DEFAULT_HTF = DEFAULT_ANALYZER_SETTINGS.htf_tf
 
 
 def mtf_enabled() -> bool:
     """HTF confirm on by default once wired; set JARVISE_ANALYZE_MTF=false to disable."""
-    raw = (os.environ.get("JARVISE_ANALYZE_MTF") or "true").strip().lower()
-    return raw in _TRUE
+    return mtf_enabled_from_env(os.environ)
 
 
 def htf_timeframe() -> str:
-    return (os.environ.get("JARVISE_ANALYZE_HTF") or DEFAULT_HTF).strip() or DEFAULT_HTF
+    return htf_timeframe_from_env(os.environ)
 
 
 def analyze_snapshot(
     candle: dict[str, Any],
     *,
-    confidence_threshold: float = CONFIDENCE_THRESHOLD,
+    confidence_threshold: float | None | _Omitted = _UNSET,
+    settings: AnalyzerSettings | None = None,
 ) -> dict[str, Any]:
-    """Classify one closed candle into analysis_output fields."""
+    """Classify one closed candle into analysis_output fields.
+
+    Omitted ``confidence_threshold`` uses ``settings`` (default 0.55). An
+    explicit float wins over ``settings``. An explicit ``None`` is compared
+    as in e9b5d70: a long or short lean raises ``TypeError`` at ``>=``; a
+    flat lean does not compare and returns.
+    """
+    cfg = resolve_analyzer_settings(settings)
+    threshold = resolve_confidence_threshold(cfg, confidence_threshold)
     symbol = str(candle["symbol"]).upper()
     timeframe = str(candle.get("timeframe") or "")
     timestamp = int(candle["timestamp"])
@@ -54,7 +76,7 @@ def analyze_snapshot(
             timestamp,
             regime="chaotic",
             action="flat",
-            confidence=0.1,
+            confidence=cfg.conf_insufficient,
             invalidation=None,
             size=0.0,
             thesis="Insufficient indicators (warm-up or missing); stay flat.",
@@ -65,51 +87,54 @@ def analyze_snapshot(
     bullish_stack = ema20 > ema200
     bearish_stack = ema20 < ema200
 
-    if atr_pct >= CHAOTIC_ATR_PCT and _rsi_conflicts(bullish_stack, bearish_stack, rsi):
+    if atr_pct >= cfg.chaotic_atr_pct and _rsi_conflicts(bullish_stack, bearish_stack, rsi, cfg):
         regime = "chaotic"
         lean = "flat"
-        confidence = 0.25
+        confidence = cfg.conf_chaotic
         thesis = f"Chaotic: ATR {atr_pct:.1%} with momentum conflict vs EMA stack; flat."
-    elif ema_gap_pct < RANGE_EMA_PCT:
+    elif ema_gap_pct < cfg.range_ema_pct:
         regime = "range"
         lean = "flat"
-        confidence = 0.4
+        confidence = cfg.conf_range
         thesis = f"Range: EMA gap {ema_gap_pct:.2%} of price; no directional stack."
     elif bullish_stack:
         regime = "trend_up"
         lean = "long"
-        confidence = _trend_confidence(rsi, side="long")
+        confidence = _trend_confidence(rsi, side="long", settings=cfg)
         if close < ema20:
-            confidence = max(0.05, confidence - 0.1)
+            confidence = max(cfg.conf_min, confidence - cfg.conf_ema20_penalty)
         thesis = (
             f"Trend up: EMA20 {ema20:.4g} > EMA200 {ema200:.4g}; RSI={rsi if rsi is not None else 'n/a'}."
         )
     elif bearish_stack:
         regime = "trend_down"
         lean = "short"
-        confidence = _trend_confidence(rsi, side="short")
+        confidence = _trend_confidence(rsi, side="short", settings=cfg)
         if close > ema20:
-            confidence = max(0.05, confidence - 0.1)
+            confidence = max(cfg.conf_min, confidence - cfg.conf_ema20_penalty)
         thesis = (
             f"Trend down: EMA20 {ema20:.4g} < EMA200 {ema200:.4g}; RSI={rsi if rsi is not None else 'n/a'}."
         )
     else:
         regime = "range"
         lean = "flat"
-        confidence = 0.35
+        confidence = cfg.conf_no_stack
         thesis = "No clear EMA stack alignment; treat as range / flat."
 
     action = lean
     size = 0.0
     invalidation = None
-    if lean in ("long", "short") and confidence >= confidence_threshold:
-        invalidation = close - ATR_STOP_MULT * atr if lean == "long" else close + ATR_STOP_MULT * atr
-        size = min(MAX_SIZE_PCT, round(BASE_SIZE_PCT * confidence, 4))
+    # Any keeps the e9b5d70 operators. Explicit None raises TypeError from >= / <
+    # and never reaches the f-string; a flat lean skips both comparisons.
+    gate: Any = threshold
+    if lean in ("long", "short") and confidence >= gate:
+        invalidation = close - cfg.atr_stop_mult * atr if lean == "long" else close + cfg.atr_stop_mult * atr
+        size = min(cfg.max_size_pct, round(cfg.base_size_pct * confidence, 4))
     else:
         action = "flat"
         size = 0.0
-        if lean in ("long", "short") and confidence < confidence_threshold:
-            thesis += f" Confidence {confidence:.2f} < {confidence_threshold:.2f}; FLAT."
+        if lean in ("long", "short") and confidence < gate:
+            thesis += f" Confidence {confidence:.2f} < {gate:.2f}; FLAT."
 
     return _result(
         symbol,
@@ -128,17 +153,24 @@ def analyze_mtf(
     ltf_candle: dict[str, Any],
     htf_candle: dict[str, Any] | None,
     *,
-    confidence_threshold: float = CONFIDENCE_THRESHOLD,
+    confidence_threshold: float | None | _Omitted = _UNSET,
+    settings: AnalyzerSettings | None = None,
 ) -> dict[str, Any]:
-    """LTF signal only when HTF regime agrees; else force flat (fail-closed)."""
-    ltf = analyze_snapshot(ltf_candle, confidence_threshold=confidence_threshold)
+    """LTF signal only when HTF regime agrees; else force flat (fail-closed).
+
+    ``confidence_threshold`` is forwarded to both snapshots, including an
+    explicit ``None``.
+    """
+    cfg = resolve_analyzer_settings(settings)
+    threshold = resolve_confidence_threshold(cfg, confidence_threshold)
+    ltf = analyze_snapshot(ltf_candle, confidence_threshold=threshold, settings=cfg)
     if htf_candle is None:
         return _force_flat(
             ltf,
             reason="htf_missing",
             thesis_suffix=" HTF candle missing; stay flat.",
         )
-    htf = analyze_snapshot(htf_candle, confidence_threshold=confidence_threshold)
+    htf = analyze_snapshot(htf_candle, confidence_threshold=threshold, settings=cfg)
     htf_regime = str(htf.get("regime_state") or "")
     ltf["htf_regime"] = htf_regime
     ltf["htf_timeframe"] = str(htf_candle.get("timeframe") or "")
@@ -207,35 +239,40 @@ def _num(value: Any) -> float | None:
     return number
 
 
-def _rsi_conflicts(bullish: bool, bearish: bool, rsi: float | None) -> bool:
+def _rsi_conflicts(
+    bullish: bool,
+    bearish: bool,
+    rsi: float | None,
+    settings: AnalyzerSettings,
+) -> bool:
     if rsi is None:
         return False
-    if bullish and rsi < 30:
+    if bullish and rsi < settings.conf_rsi_conflict_long:
         return True
-    if bearish and rsi > 70:
+    if bearish and rsi > settings.conf_rsi_conflict_short:
         return True
     return False
 
 
-def _trend_confidence(rsi: float | None, *, side: str) -> float:
-    conf = 0.6
+def _trend_confidence(rsi: float | None, *, side: str, settings: AnalyzerSettings) -> float:
+    conf = settings.conf_base
     if rsi is None:
         return conf
     if side == "long":
-        if 45 <= rsi <= 70:
-            conf += 0.15
-        elif rsi < 30:
-            conf -= 0.35
-        elif rsi > 75:
-            conf -= 0.1
+        if settings.conf_rsi_long_lo <= rsi <= settings.conf_rsi_long_hi:
+            conf += settings.conf_rsi_bonus
+        elif rsi < settings.conf_rsi_long_os:
+            conf -= settings.conf_rsi_penalty
+        elif rsi > settings.conf_rsi_long_ob:
+            conf -= settings.conf_rsi_extreme
     else:
-        if 30 <= rsi <= 55:
-            conf += 0.15
-        elif rsi > 70:
-            conf -= 0.35
-        elif rsi < 25:
-            conf -= 0.1
-    return max(0.05, min(0.95, conf))
+        if settings.conf_rsi_short_lo <= rsi <= settings.conf_rsi_short_hi:
+            conf += settings.conf_rsi_bonus
+        elif rsi > settings.conf_rsi_short_ob:
+            conf -= settings.conf_rsi_penalty
+        elif rsi < settings.conf_rsi_short_os:
+            conf -= settings.conf_rsi_extreme
+    return max(settings.conf_min, min(settings.conf_max, conf))
 
 
 def _result(
