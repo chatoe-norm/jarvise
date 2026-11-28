@@ -46,3 +46,6 @@ A task that touches a locked area goes in a separate prompt marked "owner approv
 - Grep, then read the needed range. Do not read whole large files.
 - After a small fix, run the touched test files. The full suite goes in the Cursor prompt.
 - Replies to the owner are in Thai and short: findings, numbers, the decision needed, then the prompt.
+
+## Project knowledge
+Durable context, decisions and session logs for this project live in the central vault: `D:\Library Tower\projects/jarvise/` (start with `index.md` and `context.md`). Query via the `iwe` MCP server or `iwe retrieve -k projects/jarvise/index --expand-includes 2` (run in `D:\Library Tower`). Log notable decisions in `decisions/` and work sessions in `sessions/` there. Never copy secrets into the vault.
