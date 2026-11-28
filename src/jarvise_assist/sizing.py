@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import logging
 import math
+import os
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_DOWN, Decimal
 from typing import Any, Literal
 
 from jarvise_analyze.engine import CONFIDENCE_THRESHOLD
+from jarvise_assist.cap_env import parse_positive_int_setting
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +37,23 @@ ANALYSIS_PUBLISH_LAG_MS = 70 * 60_000
 # Round-trip fee for main assist sizing (same default as Quick). Conservative vs
 # track.py VIP0 5 bps — slightly smaller size is preferred over understating risk.
 ASSIST_FEE_BPS_PER_SIDE = Decimal("6")
+
+
+def max_open_ideas(env: Mapping[str, str] | None = None) -> int:
+    """Main open-idea cap. Reads ``JARVISE_ASSIST_MAX_OPEN_IDEAS`` at call time.
+
+    Blank or unset keeps ``MAX_OPEN_IDEAS``. Invalid values warn once and fall
+    back to that constant. Callers that pass an explicit int still override this.
+    """
+    if env is None:
+        raw = os.environ.get("JARVISE_ASSIST_MAX_OPEN_IDEAS")
+    else:
+        raw = env.get("JARVISE_ASSIST_MAX_OPEN_IDEAS")
+    return parse_positive_int_setting(
+        "JARVISE_ASSIST_MAX_OPEN_IDEAS",
+        raw,
+        default=MAX_OPEN_IDEAS,
+    )
 
 
 def round_trip_fee_rate(fee_bps_per_side: Decimal = ASSIST_FEE_BPS_PER_SIDE) -> Decimal:
@@ -463,7 +483,7 @@ def admit_signals(
     existing: list[ExistingIdea],
     candidates: list[SignalCandidate],
     balance: Decimal,
-    max_ideas: int = MAX_OPEN_IDEAS,
+    max_ideas: int | None = None,
     max_risk_pct: Decimal,
 ) -> tuple[list[SignalCandidate], list[SignalCandidate]]:
     """Admit by confidence desc (symbol_rank asc tie-break) under max_risk_pct of balance.
@@ -471,7 +491,11 @@ def admit_signals(
     Candidate risk is price risk plus round-trip fees. Once one candidate fails a
     slot or risk budget, every lower-ranked candidate is rejected — a smaller
     later idea is not backfilled.
+
+    Omitted ``max_ideas`` resolves through ``max_open_ideas()`` at call time.
+    An explicit int is kept as given.
     """
+    idea_cap = max_open_ideas() if max_ideas is None else max_ideas
     budget = balance * (max_risk_pct / Decimal("100")) if balance > 0 else Decimal("0")
     used = sum((e.risk_usdt for e in existing), Decimal("0"))
     slots = len(existing)
@@ -484,7 +508,7 @@ def admit_signals(
             rejected.append(cand)
             continue
         next_used = used + sized_real_risk_usdt(cand.sized)
-        if slots + 1 > max_ideas or next_used > budget:
+        if slots + 1 > idea_cap or next_used > budget:
             rejected.append(cand)
             blocked = True
             continue

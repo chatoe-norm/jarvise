@@ -1,8 +1,34 @@
-"""Quick same-side open cap (SQLite only)."""
+"""Quick same-side open cap (SQLite count + call-time default)."""
 
 from __future__ import annotations
 
+import os
+from collections.abc import Mapping
 from typing import Any
+
+from jarvise_assist.cap_env import parse_positive_int_setting
+
+# Registry fallback when ``JARVISE_QUICK_SAME_SIDE_CAP`` is blank or unset.
+# The owner DB row still wins when it exists. The registry clamps 1–5.
+QUICK_SAME_SIDE_CAP_DEFAULT = 2
+
+
+def quick_same_side_cap(env: Mapping[str, str] | None = None) -> int:
+    """Code default for Quick same-side opens. Read at call time.
+
+    Blank or unset keeps ``QUICK_SAME_SIDE_CAP_DEFAULT``. Invalid values warn
+    once and fall back to that constant. This is not the paper book cap, and
+    it does not override a stored ``quick_same_side_cap`` row.
+    """
+    if env is None:
+        raw = os.environ.get("JARVISE_QUICK_SAME_SIDE_CAP")
+    else:
+        raw = env.get("JARVISE_QUICK_SAME_SIDE_CAP")
+    return parse_positive_int_setting(
+        "JARVISE_QUICK_SAME_SIDE_CAP",
+        raw,
+        default=QUICK_SAME_SIDE_CAP_DEFAULT,
+    )
 
 
 def _norm_side(side: str) -> str:
@@ -31,11 +57,15 @@ def count_open_same_side(conn: Any, side: str) -> int:
     return int(trades) + int(regs)
 
 
-def same_side_cap_reached(count: int, cap: int = 2) -> bool:
-    return count >= cap
+def same_side_cap_reached(count: int, cap: int | None = None) -> bool:
+    """True when ``count`` fills the cap. Omitted cap uses ``quick_same_side_cap()``."""
+    resolved = quick_same_side_cap() if cap is None else cap
+    return count >= resolved
 
 
-def same_side_cap_text(side: str, count: int) -> str:
+def same_side_cap_text(side: str, count: int, cap: int | None = None) -> str:
+    """Registration refusal. Omitted cap uses ``quick_same_side_cap()``."""
     side_l = _norm_side(side)
     label = "LONG" if side_l == "long" else "SHORT"
-    return f"ไม่ลงทะเบียน — ฝั่ง {label} เปิดอยู่แล้ว {count} ไม้ (เพดานฝั่งละ 2) · ปิดหรือให้ทะเบียนหมดอายุก่อน"
+    resolved = quick_same_side_cap() if cap is None else cap
+    return f"ไม่ลงทะเบียน — ฝั่ง {label} เปิดอยู่แล้ว {count} ไม้ (เพดานฝั่งละ {resolved}) · ปิดหรือให้ทะเบียนหมดอายุก่อน"

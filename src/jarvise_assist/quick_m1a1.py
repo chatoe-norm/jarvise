@@ -150,7 +150,13 @@ _QUICK_REG_REFUSAL_MAP = {
 
 def _registration_refusal_text(reason: str, conn: Any | None = None) -> str:
     if reason == "same_side_cap":
-        return "ไม่ลงทะเบียน — ฝั่งนี้เปิดอยู่ครบเพดานแล้ว (เพดานฝั่งละ 2) · ปิดหรือให้ทะเบียนหมดอายุก่อน"
+        from jarvise_assist.quick_cap import quick_same_side_cap
+
+        if conn is None:
+            cap = quick_same_side_cap()
+        else:
+            cap = int(get_quick_config(conn).values["quick_same_side_cap"])
+        return f"ไม่ลงทะเบียน — ฝั่งนี้เปิดอยู่ครบเพดานแล้ว (เพดานฝั่งละ {cap}) · ปิดหรือให้ทะเบียนหมดอายุก่อน"
     mapped = _QUICK_REG_REFUSAL_MAP.get(str(reason), str(reason))
     if mapped == "stop_far" or str(reason) == "stop_far":
         from jarvise_assist.quick_card import stop_far_refusal_text
@@ -174,7 +180,8 @@ def create_quick_registration_from_card(
 ) -> tuple[str | None, str | None]:
     from jarvise_assist.quick_cap import count_open_same_side, same_side_cap_reached
 
-    if same_side_cap_reached(count_open_same_side(conn, side)):
+    cap = int(get_quick_config(conn).values["quick_same_side_cap"])
+    if same_side_cap_reached(count_open_same_side(conn, side), cap):
         return None, "same_side_cap"
     return create_quick_registration(
         conn,
@@ -990,10 +997,14 @@ def _handle_qk_register(
         if rid is None:
             from jarvise_assist.quick_cap import count_open_same_side, same_side_cap_text
 
-            side_cap_count = count_open_same_side(conn, side) if reason == "same_side_cap" else 0
+            side_cap_count = 0
+            side_cap = 0
+            if reason == "same_side_cap":
+                side_cap_count = count_open_same_side(conn, side)
+                side_cap = int(get_quick_config(conn).values["quick_same_side_cap"])
             conn.rollback()
             if reason == "same_side_cap":
-                send(same_side_cap_text(side, side_cap_count))
+                send(same_side_cap_text(side, side_cap_count, side_cap))
             else:
                 send(_registration_refusal_text(str(reason), conn))
             try:

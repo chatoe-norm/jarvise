@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import itertools
+import logging
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -22,14 +23,16 @@ from tests.test_assist_quick_guards import (
 )
 from tests.test_assist_quick_m1a1_round1 import NOW, _run_qk
 
+import jarvise_assist.cap_env as cap_env
 from jarvise_assist.quick import write_quick_settings
-from jarvise_assist.quick_cap import same_side_cap_reached, same_side_cap_text
+from jarvise_assist.quick_cap import quick_same_side_cap, same_side_cap_reached, same_side_cap_text
 from jarvise_assist.quick_card import (
     REFUSAL,
     _format_size_offer_refusal,
     build_quick_card,
     handle_quick_register_callback,
 )
+from jarvise_assist.quick_config import get_quick_config, reset_quick_config, set_quick_config
 from jarvise_assist.quick_m1a1 import (
     MSG_SIZE_CHANGED,
     _quoted_markup_for,
@@ -1737,7 +1740,135 @@ def test_registration_refusal_same_side_cap_text() -> None:
 def test_same_side_cap_helpers() -> None:
     assert same_side_cap_reached(2)
     assert not same_side_cap_reached(1)
-    assert "2" in same_side_cap_text("long", 2)
+    assert same_side_cap_text("long", 2) == (
+        "ไม่ลงทะเบียน — ฝั่ง LONG เปิดอยู่แล้ว 2 ไม้ (เพดานฝั่งละ 2) · ปิดหรือให้ทะเบียนหมดอายุก่อน"
+    )
+
+
+def test_quick_same_side_cap_env_three(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_QUICK_SAME_SIDE_CAP", "3")
+    assert quick_same_side_cap() == 3
+    assert not same_side_cap_reached(2)
+    assert same_side_cap_reached(3)
+    assert "เพดานฝั่งละ 3" in same_side_cap_text("short", 3)
+    assert "เพดานฝั่งละ 2" not in same_side_cap_text("short", 3)
+    assert same_side_cap_reached(3, cap=2)
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "2.5", "abc"])
+def test_invalid_quick_cap_falls_back_to_two(
+    raw: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cap_env._WARNED.clear()
+    monkeypatch.setenv("JARVISE_QUICK_SAME_SIDE_CAP", raw)
+    with caplog.at_level(logging.WARNING, logger="jarvise_assist.cap_env"):
+        assert quick_same_side_cap() == 2
+        assert same_side_cap_reached(2)
+        assert "เพดานฝั่งละ 2" in same_side_cap_text("long", 2)
+    assert any("JARVISE_QUICK_SAME_SIDE_CAP" in rec.getMessage() for rec in caplog.records)
+
+
+def test_blank_quick_cap_is_two_without_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cap_env._WARNED.clear()
+    monkeypatch.delenv("JARVISE_QUICK_SAME_SIDE_CAP", raising=False)
+    with caplog.at_level(logging.WARNING, logger="jarvise_assist.cap_env"):
+        assert quick_same_side_cap() == 2
+        assert quick_same_side_cap({}) == 2
+        assert quick_same_side_cap({"JARVISE_QUICK_SAME_SIDE_CAP": ""}) == 2
+    assert caplog.records == []
+    assert "เพดานฝั่งละ 2" in same_side_cap_text("long", 1)
+
+
+def test_stored_same_side_cap_ignores_env_until_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_QUICK_SAME_SIDE_CAP", "3")
+    conn = open_db(tmp_path / "cap_prec.db")
+    assert get_quick_config(conn).values["quick_same_side_cap"] == 3
+    set_quick_config(conn, "quick_same_side_cap", 2, source="test", now_ms=1)
+    assert get_quick_config(conn).values["quick_same_side_cap"] == 2
+    reset_quick_config(conn, "quick_same_side_cap", source="reset", now_ms=2)
+    assert get_quick_config(conn).values["quick_same_side_cap"] == 3
+    monkeypatch.setenv("JARVISE_QUICK_SAME_SIDE_CAP", "6")
+    fresh = open_db(tmp_path / "cap_clamp.db")
+    assert quick_same_side_cap() == 6
+    assert get_quick_config(fresh).values["quick_same_side_cap"] == 5
+    conn.close()
+    fresh.close()
+
+
+def test_same_side_cap_three_allows_three_then_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forbid_trade_client(monkeypatch)
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.delenv("JARVISE_QUICK_SAME_SIDE_CAP", raising=False)
+    conn = _sui_card_conn(tmp_path, risk_pct=0.5)
+    set_quick_config(conn, "quick_same_side_cap", 3, source="test", now_ms=NOW)
+    fake = QuickFake(
+        balance=Decimal("1000"),
+        marks={
+            "SUIUSDT": Decimal("2.0"),
+            "BTCUSDT": Decimal("100000"),
+            "ETHUSDT": Decimal("3000"),
+            "SOLUSDT": Decimal("100"),
+        },
+        ticks={
+            "SUIUSDT": Decimal("0.0001"),
+            "BTCUSDT": Decimal("0.1"),
+            "ETHUSDT": Decimal("0.01"),
+            "SOLUSDT": Decimal("0.01"),
+        },
+        steps={
+            "SUIUSDT": Decimal("0.1"),
+            "BTCUSDT": Decimal("0.001"),
+            "ETHUSDT": Decimal("0.001"),
+            "SOLUSDT": Decimal("0.01"),
+        },
+        min_qty={
+            "SUIUSDT": Decimal("0.1"),
+            "BTCUSDT": Decimal("0.001"),
+            "ETHUSDT": Decimal("0.001"),
+            "SOLUSDT": Decimal("0.01"),
+        },
+        min_notional={
+            "SUIUSDT": Decimal("5"),
+            "BTCUSDT": Decimal("5"),
+            "ETHUSDT": Decimal("5"),
+            "SOLUSDT": Decimal("5"),
+        },
+    )
+    fake._exchange_rows["SOLUSDT"] = {
+        "symbol": "SOLUSDT",
+        "contractType": "PERPETUAL",
+        "quoteAsset": "USDT",
+        "status": "TRADING",
+    }
+    for sym, stop in (
+        ("SUIUSDT", Decimal("1.994")),
+        ("ETHUSDT", Decimal("2950")),
+        ("BTCUSDT", Decimal("99000")),
+    ):
+        cid, card = create_card_from_typed_command(
+            conn, fake, {"symbol": sym, "side": "long", "stop": stop}, now_ms=NOW
+        )
+        assert card["ok"], card
+        out = _run_qk(conn, f"qk:rg:{cid}", fake)[2]
+        assert out.get("ok") is True, out
+    cid4, card4 = create_card_from_typed_command(
+        conn, fake, {"symbol": "SOLUSDT", "side": "long", "stop": Decimal("99")}, now_ms=NOW
+    )
+    assert card4["ok"], card4
+    sent, _, out4, _ = _run_qk(conn, f"qk:rg:{cid4}", fake)
+    assert out4.get("reason") == "same_side_cap"
+    assert "เพดานฝั่งละ 3" in sent[0]["text"]
+    assert "เพดานฝั่งละ 2" not in sent[0]["text"]
+    conn.close()
 
 
 # --- A-T: bound risk guard (passes at d06a0e4) ---------------------------------

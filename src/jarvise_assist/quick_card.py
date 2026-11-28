@@ -1313,8 +1313,10 @@ def handle_quick_register_callback(
     if rid is None:
         if reason == "same_side_cap":
             from jarvise_assist.quick_cap import count_open_same_side, same_side_cap_text
+            from jarvise_assist.quick_config import get_quick_config
 
-            send(same_side_cap_text(side, count_open_same_side(conn, side)))
+            cap = int(get_quick_config(conn).values["quick_same_side_cap"])
+            send(same_side_cap_text(side, count_open_same_side(conn, side), cap))
         else:
             send(_registration_refusal_text(str(reason), conn))
         return {"ok": False, "reason": reason}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from decimal import Decimal
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Any
 import pytest
 from tests.test_assist import FakeFutures, _ms_bangkok, _seed_analysis
 
+import jarvise_assist.cap_env as cap_env
 import jarvise_assist.trend_view as trend_view
 from jarvise_assist import ASSIST_SYMBOLS
 from jarvise_assist.futures import FuturesPosition
@@ -25,7 +27,9 @@ from jarvise_assist.sizing import (
     MAX_OPEN_IDEAS,
     ExistingIdea,
     SignalCandidate,
+    SizedSignal,
     admit_signals,
+    max_open_ideas,
     portfolio_risk_cap_pct,
     size_signal,
 )
@@ -648,7 +652,8 @@ def test_fit_telegram_and_length_guard(tmp_path: Path, monkeypatch: pytest.Monke
     ensure_settings(conn)
     write_settings(conn, risk_pct=1.0, enabled=True)
     now = _ms_bangkok(2026, 11, 17, 12, 0)
-    monkeypatch.setattr("jarvise_assist.trend_view.MAX_OPEN_IDEAS", 4)
+    # Labels and the default admit path read max_open_ideas(), not the constant.
+    monkeypatch.setenv("JARVISE_ASSIST_MAX_OPEN_IDEAS", "4")
     monkeypatch.setattr(
         "jarvise_assist.signals.portfolio_risk_cap_pct",
         lambda _r: Decimal("8"),
@@ -1222,4 +1227,202 @@ def test_risk_budget_label_when_slot_still_free(tmp_path: Path) -> None:
     assert _HELD_CAP not in eth
     assert _SCAN_CAP not in eth
     assert "ครบ 2 ไม้แล้ว" not in eth
+    conn.close()
+
+
+def _small_idea(symbol: str, rank: int) -> SignalCandidate:
+    """Equal-confidence idea whose cash risk is about 1 USDT, under a 6% budget."""
+    return SignalCandidate(
+        sized=SizedSignal(
+            symbol=symbol,
+            side="long",
+            entry=Decimal("100"),
+            stop=Decimal("99"),
+            target=Decimal("102"),
+            qty=Decimal("1"),
+            notional=Decimal("100"),
+            leverage=1,
+            loss_at_stop=Decimal("1"),
+            risk_pct=Decimal("1"),
+            r_distance=Decimal("1"),
+            leverage_capped=False,
+            uncapped_leverage=1,
+            analysis_id=None,
+        ),
+        confidence=0.80,
+        symbol_rank=rank,
+    )
+
+
+def test_env_cap_three_admits_three_and_labels_the_fourth(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_MAX_OPEN_IDEAS", "3")
+    symbols = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT")
+    candidates = [_small_idea(sym, rank) for rank, sym in enumerate(symbols)]
+    balance = Decimal("1000")
+    admitted, rejected = admit_signals(
+        existing=[],
+        candidates=candidates,
+        balance=balance,
+        max_risk_pct=Decimal("6"),
+    )
+    assert [c.sized.symbol for c in admitted] == ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+    assert [c.sized.symbol for c in rejected] == ["BNBUSDT"]
+    explains = explain_risk_rejections(
+        [],
+        candidates,
+        rejected,
+        balance,
+        max_risk_pct=Decimal("6"),
+    )
+    assert explains["BNBUSDT"].kind == "scan_cap"
+    assert explains["BNBUSDT"].max_ideas == 3
+    assert _format_risk_status(explains["BNBUSDT"]) == "⛔ ไม่ข้ามลำดับ — รอบนี้เลือกครบ 3 ไม้แล้ว"
+    held = [
+        ExistingIdea(symbol="BTCUSDT", side="long", risk_usdt=Decimal("1")),
+        ExistingIdea(symbol="ETHUSDT", side="long", risk_usdt=Decimal("1")),
+        ExistingIdea(symbol="SOLUSDT", side="long", risk_usdt=Decimal("1")),
+    ]
+    _admitted, held_rejected = admit_signals(
+        existing=held,
+        candidates=candidates[:1],
+        balance=balance,
+        max_risk_pct=Decimal("6"),
+    )
+    held_explain = explain_risk_rejections(
+        held,
+        candidates[:1],
+        held_rejected,
+        balance,
+        max_risk_pct=Decimal("6"),
+    )
+    assert held_explain["BTCUSDT"].kind == "slot_cap"
+    assert _format_risk_status(held_explain["BTCUSDT"]) == "⛔ ถืออยู่ครบ 3 ไม้แล้ว"
+
+
+def test_explicit_max_ideas_overrides_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_MAX_OPEN_IDEAS", "3")
+    candidates = [_small_idea(sym, rank) for rank, sym in enumerate(("BTCUSDT", "ETHUSDT", "SOLUSDT"))]
+    admitted, rejected = admit_signals(
+        existing=[],
+        candidates=candidates,
+        balance=Decimal("1000"),
+        max_ideas=2,
+        max_risk_pct=Decimal("6"),
+    )
+    assert [c.sized.symbol for c in admitted] == ["BTCUSDT", "ETHUSDT"]
+    assert [c.sized.symbol for c in rejected] == ["SOLUSDT"]
+    held = [
+        ExistingIdea(symbol=sym, side="long", risk_usdt=Decimal("1"))
+        for sym in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT")
+    ]
+    explains = explain_risk_rejections(
+        held,
+        candidates[:1],
+        candidates[:1],
+        Decimal("1000"),
+        max_ideas=4,
+        max_risk_pct=Decimal("6"),
+    )
+    assert explains["BTCUSDT"].kind == "slot_cap"
+    assert explains["BTCUSDT"].max_ideas == 4
+    assert _format_risk_status(explains["BTCUSDT"]) == "⛔ ถืออยู่ครบ 4 ไม้แล้ว"
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "2.5", "abc"])
+def test_invalid_main_cap_falls_back_to_two(
+    raw: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cap_env._WARNED.clear()
+    monkeypatch.setenv("JARVISE_ASSIST_MAX_OPEN_IDEAS", raw)
+    candidates = [_small_idea(sym, rank) for rank, sym in enumerate(("BTCUSDT", "ETHUSDT", "SOLUSDT"))]
+    with caplog.at_level(logging.WARNING, logger="jarvise_assist.cap_env"):
+        assert max_open_ideas() == MAX_OPEN_IDEAS
+        admitted, rejected = admit_signals(
+            existing=[],
+            candidates=candidates,
+            balance=Decimal("1000"),
+            max_risk_pct=Decimal("6"),
+        )
+        explains = explain_risk_rejections(
+            [],
+            candidates,
+            rejected,
+            Decimal("1000"),
+            max_risk_pct=Decimal("6"),
+        )
+    assert [c.sized.symbol for c in admitted] == ["BTCUSDT", "ETHUSDT"]
+    assert _format_risk_status(explains["SOLUSDT"]) == _SCAN_CAP
+    assert any("JARVISE_ASSIST_MAX_OPEN_IDEAS" in rec.getMessage() for rec in caplog.records)
+
+
+def test_blank_main_cap_is_two_without_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cap_env._WARNED.clear()
+    monkeypatch.delenv("JARVISE_ASSIST_MAX_OPEN_IDEAS", raising=False)
+    with caplog.at_level(logging.WARNING, logger="jarvise_assist.cap_env"):
+        assert max_open_ideas() == 2
+        assert max_open_ideas({}) == 2
+        assert max_open_ideas({"JARVISE_ASSIST_MAX_OPEN_IDEAS": "   "}) == 2
+    assert caplog.records == []
+
+
+def test_invalid_main_cap_warns_once(caplog: pytest.LogCaptureFixture) -> None:
+    cap_env._WARNED.clear()
+    with caplog.at_level(logging.WARNING, logger="jarvise_assist.cap_env"):
+        assert max_open_ideas({"JARVISE_ASSIST_MAX_OPEN_IDEAS": "abc"}) == 2
+        assert max_open_ideas({"JARVISE_ASSIST_MAX_OPEN_IDEAS": "abc"}) == 2
+    hits = [rec for rec in caplog.records if "JARVISE_ASSIST_MAX_OPEN_IDEAS" in rec.getMessage()]
+    assert len(hits) == 1
+
+
+def test_coin_trend_held_cap_follows_env_three(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_MAX_OPEN_IDEAS", "3")
+    conn = open_db(tmp_path / "held_three.db")
+    ensure_settings(conn)
+    write_settings(conn, risk_pct=1.0, enabled=True)
+    now = _ms_bangkok(2026, 11, 28, 22, 3)
+    marks, steps = _seed_shorts(conn, now=now, confidence=0.75)
+    positions = []
+    orders = []
+    for sym, amt, entry, stop in (
+        ("BTCUSDT", "0.01", "100", "99"),
+        ("ETHUSDT", "0.01", "2000", "1980"),
+        ("SOLUSDT", "0.1", "100", "99"),
+    ):
+        positions.append(
+            FuturesPosition(
+                symbol=sym,
+                position_side="BOTH",
+                position_amt=Decimal(amt),
+                entry_price=Decimal(entry),
+                mark_price=Decimal(entry),
+                update_time_ms=now,
+            )
+        )
+        orders.append(
+            {
+                "symbol": sym,
+                "side": "SELL",
+                "type": "STOP_MARKET",
+                "stopPrice": stop,
+                "reduceOnly": True,
+                "positionSide": "BOTH",
+            }
+        )
+    fake = FakeFutures(balance=Decimal("10000"), positions=positions, orders=orders, marks=marks, steps=steps)
+    scan = scan_signal_candidates(conn, futures=fake, now_ms=now, persist=False, on_demand=True)
+    assert {idea.symbol for idea in scan["existing"]} == {"BTCUSDT", "ETHUSDT", "SOLUSDT"}
+    assert scan["admitted"] == []
+    ranking = render_coin_trend(conn, futures=fake, now_ms=now)[0][0]
+    lines = _ranking_lines(ranking)
+    held = "⛔ ถืออยู่ครบ 3 ไม้แล้ว"
+    for sym in ("BNBUSDT", "ADAUSDT", "DOGEUSDT", "XRPUSDT"):
+        row = _row(lines, sym)
+        assert held in row
+        assert _HELD_CAP not in row
+        assert _SCAN_CAP not in row
     conn.close()

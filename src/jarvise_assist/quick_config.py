@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Literal
 
+from jarvise_assist.quick_cap import QUICK_SAME_SIDE_CAP_DEFAULT, quick_same_side_cap
 from jarvise_assist.sizing import portfolio_risk_cap_pct
 
 ConfirmDir = Literal["up", "down", "toward_any", "none"]
@@ -274,7 +275,7 @@ QUICK_CONFIG: tuple[ConfigEntry, ...] = (
         "guard",
         "int",
         "",
-        2,
+        QUICK_SAME_SIDE_CAP_DEFAULT,
         1,
         5,
         "up",
@@ -619,23 +620,38 @@ def _truncate(tok: str) -> str:
     return tok[:32] + "…" if len(tok) > 32 else tok
 
 
+def registry_code_default(entry: ConfigEntry) -> Any:
+    """Default used for a missing row, junk value, or reset.
+
+    ``quick_same_side_cap`` reads ``JARVISE_QUICK_SAME_SIDE_CAP`` at call time,
+    then clamps into the registry bounds (1–5). A stored row is not rewritten.
+    Every other key keeps ``entry.default``.
+    """
+    if entry.key != "quick_same_side_cap":
+        return entry.default
+    parsed = int(quick_same_side_cap())
+    if entry.hard_min is None or entry.hard_max is None:
+        return parsed
+    return max(int(entry.hard_min), min(int(entry.hard_max), parsed))
+
+
 def _clamp_value(entry: ConfigEntry, value: Any) -> tuple[Any, bool]:
     """Clamp to bounds. Returns (value, was_clamped)."""
     if entry.type == "enum":
         if value in (entry.enum_values or ()):
             return value, False
-        return entry.default, True
+        return registry_code_default(entry), True
     if entry.type == "autobe":
         if value == "night":
             return value, False
         if isinstance(value, str) and _parse_hhmm(value):
             return _parse_hhmm(str(value)), False
-        return entry.default, True
+        return registry_code_default(entry), True
     if entry.type == "hhmm":
         hh = _parse_hhmm(str(value)) if value is not None else None
         if hh:
             return hh, False
-        return entry.default, True
+        return registry_code_default(entry), True
     if entry.type == "list_pct":
         try:
             vals = tuple(Decimal(str(x)) for x in value)
@@ -648,19 +664,19 @@ def _clamp_value(entry: ConfigEntry, value: Any) -> tuple[Any, bool]:
                 return vals, False
         except Exception:  # noqa: BLE001
             pass
-        return entry.default, True
+        return registry_code_default(entry), True
     if entry.type == "int":
         try:
             iv = int(value)
         except (TypeError, ValueError):
-            return entry.default, True
+            return registry_code_default(entry), True
         lo, hi = int(entry.hard_min), int(entry.hard_max)  # type: ignore[arg-type]
         clamped = max(lo, min(hi, iv))
         return clamped, clamped != iv
     try:
         d = Decimal(str(value))
     except (InvalidOperation, TypeError):
-        return entry.default, True
+        return registry_code_default(entry), True
     lo_d = Decimal(str(entry.hard_min))
     hi_d = Decimal(str(entry.hard_max))
     clamped_d = max(lo_d, min(hi_d, d)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
@@ -725,7 +741,7 @@ def get_quick_config(conn: Any) -> QuickConfigView:
             raw = stored.get(key)
 
         if raw is None:
-            values[key] = entry.default
+            values[key] = registry_code_default(entry)
             if key in COLUMN_KEYS:
                 # missing column row → use registry default (not the SQL seed)
                 defaulted.add(key)
@@ -747,9 +763,10 @@ def get_quick_config(conn: Any) -> QuickConfigView:
         # config table: lenient parse (no bounds), then clamp. Junk → default.
         parsed_val, err = parse_value(key, str(raw), check_bounds=False)
         if err is not None or parsed_val is None:
-            values[key] = entry.default
+            fallback = registry_code_default(entry)
+            values[key] = fallback
             defaulted.add(key)
-            notes[key] = f"ค่าเสีย → ใช้ค่าเริ่มต้น ({canonical_string(key, entry.default)})"
+            notes[key] = f"ค่าเสีย → ใช้ค่าเริ่มต้น ({canonical_string(key, fallback)})"
             continue
         val, was = _clamp_value(entry, parsed_val)
         values[key] = val
@@ -950,7 +967,7 @@ def reset_quick_config(
             old, new = set_quick_config(
                 conn,
                 key,
-                entry.default,
+                registry_code_default(entry),
                 source=source,
                 now_ms=now_ms,
                 commit=False,

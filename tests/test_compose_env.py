@@ -87,6 +87,28 @@ def test_jobs_forwards_owner_tx_bounds() -> None:
     assert OWNER_HIST_MAX_LOOKBACK_DAYS_DEFAULT == 30
 
 
+def test_jobs_and_web_forward_assist_idea_caps_blank() -> None:
+    """Empty compose default so a blank host value stays unset and the loader keeps 2."""
+    text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    prod = (ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8")
+    keys = ("JARVISE_ASSIST_MAX_OPEN_IDEAS", "JARVISE_QUICK_SAME_SIDE_CAP")
+    for service in ("jobs", "web"):
+        env = _service_env(text, service)
+        for key in keys:
+            assert env[key] == f"${{{key}:-}}"
+            assert f"{key}:-2" not in text
+    for key in keys:
+        assert key not in prod
+    infra = ROOT / "infra"
+    if infra.is_dir():
+        for path in infra.rglob("*"):
+            if path.suffix not in {".yml", ".yaml"}:
+                continue
+            body = path.read_text(encoding="utf-8")
+            for key in keys:
+                assert key not in body, path
+
+
 def test_assist_trade_key_env_is_jobs_only() -> None:
     """Futures assist trade key must not be forwarded into the web container."""
     trade_keys = (
