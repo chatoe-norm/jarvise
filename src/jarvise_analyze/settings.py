@@ -1,10 +1,13 @@
 """Analyzer settings. Defaults match the e9b5d70 literals. No database source.
 
 Precedence for ``analyze_snapshot`` / ``analyze_mtf`` / ``confidence_breakdown``:
-explicit ``confidence_threshold`` (including the CLI ``--confidence-threshold``
-value those commands pass) wins over the ``settings`` argument; an explicit
-``settings`` object wins over the environment; otherwise the loader reads
-environment variables at call time and fills anything unset from the code default.
+an omitted ``confidence_threshold`` uses the ``settings`` argument, then env,
+then the code default. The CLI ``--confidence-threshold`` always passes a
+float, and that explicit float wins over ``settings``. An explicit ``None`` is
+not an omission: snapshot and MTF pass it into the legacy comparison (TypeError
+on a long or short lean; no comparison when the lean is flat). The loader
+reads environment variables at call time and fills anything unset from the
+code default.
 
 ``JARVISE_ANALYZE_MTF`` and ``JARVISE_ANALYZE_HTF`` keep the historical parsers
 and are still read at call time by ``mtf_enabled`` / ``htf_timeframe``.
@@ -12,6 +15,13 @@ and are still read at call time by ``mtf_enabled`` / ``htf_timeframe``.
 Cross-layer keys have fields and no env override in this PR (wired in the
 sizing/stop PR): CONFIDENCE_THRESHOLD, ATR_STOP_MULT, BASE_SIZE_PCT, MAX_SIZE_PCT.
 The module-level names in ``engine.py`` stay bound to the code defaults.
+Jobs and web forward every analyzer-local env name with an empty compose
+default, so a blank host value stays unset and the loader keeps the code
+default. Those cross-layer keys are not forwarded.
+
+Each RSI side must be OS <= LO <= HI <= OB. An invalid side restores that
+side's four code defaults. CONF_MIN > CONF_MAX (or a non-finite end) restores
+both. Conflict RSI values must be finite and inside 0..100.
 
 ``CONF_RSI_CONFLICT_LONG`` / ``CONF_RSI_CONFLICT_SHORT`` default to 30 / 70, the
 same numbers as ``CONF_RSI_LONG_OS`` / ``CONF_RSI_SHORT_OB``, and stay separate
@@ -61,12 +71,32 @@ import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import NamedTuple
+from typing import Final, NamedTuple
 
 logger = logging.getLogger(__name__)
 
 _WARNED: set[str] = set()
 _TRUE = frozenset({"1", "true", "yes", "on"})
+
+_LONG_RSI_FIELDS = (
+    "conf_rsi_long_os",
+    "conf_rsi_long_lo",
+    "conf_rsi_long_hi",
+    "conf_rsi_long_ob",
+)
+_SHORT_RSI_FIELDS = (
+    "conf_rsi_short_os",
+    "conf_rsi_short_lo",
+    "conf_rsi_short_hi",
+    "conf_rsi_short_ob",
+)
+
+
+class _Omitted:
+    """Sentinel for an omitted confidence_threshold. Distinct from None."""
+
+
+_UNSET: Final[_Omitted] = _Omitted()
 
 MTF_ENV = "JARVISE_ANALYZE_MTF"
 HTF_ENV = "JARVISE_ANALYZE_HTF"
@@ -157,6 +187,82 @@ class AnalyzerSettings:
     base_size_pct: float = 1.5
     max_size_pct: float = 2.0
 
+    def __post_init__(self) -> None:
+        for name, value in _sanity_fixes(self).items():
+            object.__setattr__(self, name, value)
+
+
+def _field_default(name: str) -> float:
+    default = AnalyzerSettings.__dataclass_fields__[name].default
+    if not isinstance(default, float):
+        raise TypeError(name)
+    return default
+
+
+def _ordered(values: tuple[float, ...]) -> bool:
+    if any(not math.isfinite(value) for value in values):
+        return False
+    return all(values[index] <= values[index + 1] for index in range(len(values) - 1))
+
+
+def _conflict_ok(value: float) -> bool:
+    return math.isfinite(value) and 0.0 <= value <= 100.0
+
+
+def _sanity_fixes(cfg: AnalyzerSettings) -> dict[str, float]:
+    """Restore code defaults for an invalid clamp, RSI side, or conflict bound.
+
+    A bad RSI side restores all four of that side. Defaults themselves are
+    ordered, so constructing ``AnalyzerSettings()`` does not warn or rewrite.
+    """
+    fixes: dict[str, float] = {}
+    if not math.isfinite(cfg.conf_min) or not math.isfinite(cfg.conf_max) or cfg.conf_min > cfg.conf_max:
+        conf_min = _field_default("conf_min")
+        conf_max = _field_default("conf_max")
+        _warn_once(
+            "pair:conf_min:conf_max",
+            "CONF_MIN (%s) > CONF_MAX (%s); using defaults %s and %s",
+            cfg.conf_min,
+            cfg.conf_max,
+            conf_min,
+            conf_max,
+        )
+        fixes["conf_min"] = conf_min
+        fixes["conf_max"] = conf_max
+    for token, label, names in (
+        ("group:conf_rsi_long", "CONF_RSI_LONG", _LONG_RSI_FIELDS),
+        ("group:conf_rsi_short", "CONF_RSI_SHORT", _SHORT_RSI_FIELDS),
+    ):
+        values = tuple(float(getattr(cfg, name)) for name in names)
+        if _ordered(values):
+            continue
+        defaults = tuple(_field_default(name) for name in names)
+        _warn_once(
+            token,
+            "%s group %s is not OS <= LO <= HI <= OB; using defaults %s",
+            label,
+            values,
+            defaults,
+        )
+        fixes.update(zip(names, defaults, strict=True))
+    for name, label in (
+        ("conf_rsi_conflict_long", "CONF_RSI_CONFLICT_LONG"),
+        ("conf_rsi_conflict_short", "CONF_RSI_CONFLICT_SHORT"),
+    ):
+        value = float(getattr(cfg, name))
+        if _conflict_ok(value):
+            continue
+        default = _field_default(name)
+        _warn_once(
+            f"range:{name}",
+            "%s (%s) is outside 0..100; using default %s",
+            label,
+            value,
+            default,
+        )
+        fixes[name] = default
+    return fixes
+
 
 DEFAULT_ANALYZER_SETTINGS = AnalyzerSettings()
 
@@ -182,23 +288,27 @@ def resolve_analyzer_settings(settings: AnalyzerSettings | None) -> AnalyzerSett
 
 def resolve_confidence_threshold(
     settings: AnalyzerSettings,
-    confidence_threshold: float | None,
-) -> float:
-    """Explicit kwarg wins. ``None`` means the caller omitted it."""
-    if confidence_threshold is None:
+    confidence_threshold: float | None | _Omitted,
+) -> float | None:
+    """Omitted uses the settings value. Explicit ``None`` is preserved."""
+    if isinstance(confidence_threshold, _Omitted):
         return settings.confidence_threshold
     return confidence_threshold
 
 
 def load_analyzer_settings(env: Mapping[str, str] | None = None) -> AnalyzerSettings:
-    """Load call-time env. Invalid values fall back per key and do not raise."""
+    """Load call-time env. Invalid values fall back per key and do not raise.
+
+    Blank strings are unset. A constructed value is checked again so a direct
+    ``AnalyzerSettings(...)`` and the loader share the RSI-side rules.
+    """
     source: Mapping[str, str] = os.environ if env is None else env
     updates: dict[str, float] = {}
     for spec in FLOAT_ENV_SPECS:
         parsed = _read_float(source, spec)
         if parsed is not None:
             updates[spec.field] = parsed
-    return _enforce_pairs(_assemble(source, updates))
+    return _assemble(source, updates)
 
 
 def _assemble(env: Mapping[str, str], updates: Mapping[str, float]) -> AnalyzerSettings:
@@ -231,49 +341,6 @@ def _assemble(env: Mapping[str, str], updates: Mapping[str, float]) -> AnalyzerS
         conf_range=updates.get("conf_range", base.conf_range),
         conf_no_stack=updates.get("conf_no_stack", base.conf_no_stack),
     )
-
-
-def _enforce_pairs(cfg: AnalyzerSettings) -> AnalyzerSettings:
-    base = DEFAULT_ANALYZER_SETTINGS
-    if cfg.conf_min > cfg.conf_max:
-        _warn_once(
-            "pair:conf_min:conf_max",
-            "CONF_MIN (%s) > CONF_MAX (%s); using defaults %s and %s",
-            cfg.conf_min,
-            cfg.conf_max,
-            base.conf_min,
-            base.conf_max,
-        )
-        cfg = replace(cfg, conf_min=base.conf_min, conf_max=base.conf_max)
-    if cfg.conf_rsi_long_lo > cfg.conf_rsi_long_hi:
-        _warn_once(
-            "pair:conf_rsi_long",
-            "CONF_RSI_LONG_LO (%s) > CONF_RSI_LONG_HI (%s); using defaults %s and %s",
-            cfg.conf_rsi_long_lo,
-            cfg.conf_rsi_long_hi,
-            base.conf_rsi_long_lo,
-            base.conf_rsi_long_hi,
-        )
-        cfg = replace(
-            cfg,
-            conf_rsi_long_lo=base.conf_rsi_long_lo,
-            conf_rsi_long_hi=base.conf_rsi_long_hi,
-        )
-    if cfg.conf_rsi_short_lo > cfg.conf_rsi_short_hi:
-        _warn_once(
-            "pair:conf_rsi_short",
-            "CONF_RSI_SHORT_LO (%s) > CONF_RSI_SHORT_HI (%s); using defaults %s and %s",
-            cfg.conf_rsi_short_lo,
-            cfg.conf_rsi_short_hi,
-            base.conf_rsi_short_lo,
-            base.conf_rsi_short_hi,
-        )
-        cfg = replace(
-            cfg,
-            conf_rsi_short_lo=base.conf_rsi_short_lo,
-            conf_rsi_short_hi=base.conf_rsi_short_hi,
-        )
-    return cfg
 
 
 def _read_float(env: Mapping[str, str], spec: _FloatEnv) -> float | None:

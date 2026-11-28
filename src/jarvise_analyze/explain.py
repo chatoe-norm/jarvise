@@ -11,7 +11,9 @@ from collections.abc import Mapping
 from typing import Any
 
 from jarvise_analyze.settings import (
+    _UNSET,
     AnalyzerSettings,
+    _Omitted,
     resolve_analyzer_settings,
     resolve_confidence_threshold,
 )
@@ -169,7 +171,7 @@ def _fixed(
     side: str,
     total: float,
     label: str,
-    threshold: float,
+    threshold: float | None,
     insufficient: bool = False,
 ) -> dict[str, Any]:
     return {
@@ -189,10 +191,15 @@ def _fixed(
 def confidence_breakdown(
     candle: Mapping[str, Any],
     *,
-    confidence_threshold: float | None = None,
+    confidence_threshold: float | None | _Omitted = _UNSET,
     settings: AnalyzerSettings | None = None,
 ) -> dict[str, Any]:
-    """Return a step ladder whose ``total`` matches ``analyze_snapshot`` confidence_score."""
+    """Return a step ladder whose ``total`` matches ``analyze_snapshot`` confidence_score.
+
+    Omitted ``confidence_threshold`` uses ``settings`` (default 0.55). An
+    explicit ``None`` is stored on ``gates.flat_below`` and is not replaced
+    with the default. This ladder does not compare the score to the threshold.
+    """
     cfg = resolve_analyzer_settings(settings)
     threshold = resolve_confidence_threshold(cfg, confidence_threshold)
     close = _num(candle.get("close"))

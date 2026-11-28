@@ -16,8 +16,10 @@ import os
 from typing import Any
 
 from jarvise_analyze.settings import (
+    _UNSET,
     DEFAULT_ANALYZER_SETTINGS,
     AnalyzerSettings,
+    _Omitted,
     htf_timeframe_from_env,
     mtf_enabled_from_env,
     resolve_analyzer_settings,
@@ -46,13 +48,15 @@ def htf_timeframe() -> str:
 def analyze_snapshot(
     candle: dict[str, Any],
     *,
-    confidence_threshold: float | None = None,
+    confidence_threshold: float | None | _Omitted = _UNSET,
     settings: AnalyzerSettings | None = None,
 ) -> dict[str, Any]:
     """Classify one closed candle into analysis_output fields.
 
-    ``confidence_threshold=None`` means the caller omitted it. A passed value
-    wins over ``settings.confidence_threshold``.
+    Omitted ``confidence_threshold`` uses ``settings`` (default 0.55). An
+    explicit float wins over ``settings``. An explicit ``None`` is compared
+    as in e9b5d70: a long or short lean raises ``TypeError`` at ``>=``; a
+    flat lean does not compare and returns.
     """
     cfg = resolve_analyzer_settings(settings)
     threshold = resolve_confidence_threshold(cfg, confidence_threshold)
@@ -120,14 +124,17 @@ def analyze_snapshot(
     action = lean
     size = 0.0
     invalidation = None
-    if lean in ("long", "short") and confidence >= threshold:
+    # Any keeps the e9b5d70 operators. Explicit None raises TypeError from >= / <
+    # and never reaches the f-string; a flat lean skips both comparisons.
+    gate: Any = threshold
+    if lean in ("long", "short") and confidence >= gate:
         invalidation = close - cfg.atr_stop_mult * atr if lean == "long" else close + cfg.atr_stop_mult * atr
         size = min(cfg.max_size_pct, round(cfg.base_size_pct * confidence, 4))
     else:
         action = "flat"
         size = 0.0
-        if lean in ("long", "short") and confidence < threshold:
-            thesis += f" Confidence {confidence:.2f} < {threshold:.2f}; FLAT."
+        if lean in ("long", "short") and confidence < gate:
+            thesis += f" Confidence {confidence:.2f} < {gate:.2f}; FLAT."
 
     return _result(
         symbol,
@@ -146,10 +153,14 @@ def analyze_mtf(
     ltf_candle: dict[str, Any],
     htf_candle: dict[str, Any] | None,
     *,
-    confidence_threshold: float | None = None,
+    confidence_threshold: float | None | _Omitted = _UNSET,
     settings: AnalyzerSettings | None = None,
 ) -> dict[str, Any]:
-    """LTF signal only when HTF regime agrees; else force flat (fail-closed)."""
+    """LTF signal only when HTF regime agrees; else force flat (fail-closed).
+
+    ``confidence_threshold`` is forwarded to both snapshots, including an
+    explicit ``None``.
+    """
     cfg = resolve_analyzer_settings(settings)
     threshold = resolve_confidence_threshold(cfg, confidence_threshold)
     ltf = analyze_snapshot(ltf_candle, confidence_threshold=threshold, settings=cfg)
