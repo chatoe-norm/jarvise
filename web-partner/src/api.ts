@@ -6,9 +6,12 @@ export type Meta = {
   privacy_version: string;
   min_deposit_usdt: string;
   google_client_id: string | null;
+  /** Portfolio surface is phone/tablet only; login works on every viewport. */
   mobile_only: boolean;
   max_width_px: number;
 };
+
+export type ApprovalStatus = "pending" | "approved" | "rejected";
 
 export type CardPayload = {
   ok: boolean;
@@ -17,6 +20,13 @@ export type CardPayload = {
   profile: Record<string, unknown>;
   docs: { terms_version: string; privacy_version: string };
   google_client_id: string | null;
+  approval_status?: ApprovalStatus;
+};
+
+export type AuthResult = {
+  ok: boolean;
+  partner_id: string;
+  approval_status?: ApprovalStatus;
 };
 
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
@@ -41,14 +51,14 @@ export function fetchMeta() {
 }
 
 export function signup(body: Record<string, unknown>) {
-  return call<{ ok: boolean; partner_id: string }>("/api/partner/signup", {
+  return call<AuthResult>("/api/partner/signup", {
     method: "POST",
     body: JSON.stringify(body),
   });
 }
 
 export function login(body: Record<string, unknown>) {
-  return call<{ ok: boolean; partner_id: string }>("/api/partner/login", {
+  return call<AuthResult>("/api/partner/login", {
     method: "POST",
     body: JSON.stringify(body),
   });

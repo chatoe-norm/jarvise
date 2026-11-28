@@ -45,14 +45,20 @@ def client(web_key: None, tmp_path: Path) -> TestClient:
 
 def test_schema_version_includes_partner_web(tmp_path: Path) -> None:
     conn = open_db(tmp_path / "v.db")
-    assert SCHEMA_VERSION == 40
-    assert schema_version(conn) == 40
-    cols = {
-        row[1]
-        for row in conn.execute("PRAGMA table_info(partner_request)").fetchall()
-    }
+    assert SCHEMA_VERSION == 41
+    assert schema_version(conn) == SCHEMA_VERSION
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(partner_request)").fetchall()}
     assert "deposit_thb_satang" in cols
     assert "slip_relpath" in cols
+    web_cols = {row[1] for row in conn.execute("PRAGMA table_info(partner_web_account)").fetchall()}
+    assert "approval_status" in web_cols
+    conn.close()
+
+
+def _approve(pid: str) -> None:
+    conn = open_db(Path(os.environ["JARVISE_DB"]))
+    out = auth.set_approval_status(conn, pid, auth.APPROVAL_APPROVED, now_ms=NOW)
+    assert out["ok"] is True
     conn.close()
 
 
@@ -87,20 +93,28 @@ def test_signup_creates_zero_balance_and_session(client: TestClient, tmp_path: P
         },
     )
     assert resp.status_code == 200
-    assert resp.json()["ok"] is True
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["approval_status"] == auth.APPROVAL_PENDING
     assert auth.SESSION_COOKIE in resp.cookies
     me = client.get("/api/partner/me")
     assert me.status_code == 200
-    body = me.json()
-    # Fresh partner: empty portfolio, or fail-closed "กำลังตรวจยอด" when futures unread.
-    assert "ทุน 0.00 USDT" in body["card_text"] or "ยังไม่มีเงินในพอร์ต" in body["card_text"]
+    me_body = me.json()
+    assert me_body["approval_status"] == auth.APPROVAL_PENDING
+    assert me_body["buttons"] == []
+    assert "รอแอดมินอนุมัติ" in me_body["card_text"]
     conn = open_db(tmp_path / "partner-web.db")
-    pid = str(resp.json()["partner_id"])
+    pid = str(body["partner_id"])
     row = ps.get_partner(conn, pid)
     assert row is not None
     assert int(row["cost_micro"]) == 0
     assert int(row["units_e8"]) == 0
     assert int(row["is_admin"]) == 0
+    web = conn.execute(
+        "SELECT approval_status FROM partner_web_account WHERE partner_id = ?",
+        (pid,),
+    ).fetchone()
+    assert str(web["approval_status"]) == auth.APPROVAL_PENDING
     accepts = conn.execute(
         "SELECT doc_kind, doc_version FROM partner_web_acceptance WHERE partner_id = ?",
         (pid,),
@@ -111,6 +125,81 @@ def test_signup_creates_zero_balance_and_session(client: TestClient, tmp_path: P
     assert "referrer_partner_id" in {
         r[1] for r in conn.execute("PRAGMA table_info(partner_web_account)").fetchall()
     }
+    conn.close()
+
+
+def test_pending_blocks_deposit_until_approved(client: TestClient, tmp_path: Path) -> None:
+    signup = client.post(
+        "/api/partner/signup",
+        json={
+            "name": "Wait",
+            "email": "wait@example.com",
+            "password": "password1234",
+            "accept_terms": True,
+            "accept_privacy": True,
+            "terms_version": auth.TERMS_VERSION,
+            "privacy_version": auth.PRIVACY_VERSION,
+        },
+    )
+    assert signup.status_code == 200
+    pid = str(signup.json()["partner_id"])
+    import jarvise_assist.partner_store as store
+
+    original = store.deposit_kyc_required
+    store.deposit_kyc_required = lambda *_a, **_k: False  # type: ignore[assignment]
+    try:
+        files = {"slip": ("slip.png", b"\x89PNG\r\n\x1a\n" + b"0" * 64, "image/png")}
+        blocked = client.post(
+            "/api/partner/deposit",
+            data={"amount_thb": "3600"},
+            files=files,
+        )
+        assert blocked.status_code == 403
+        assert blocked.json()["reason"] == "pending_approval"
+        _approve(pid)
+        allowed = client.post(
+            "/api/partner/deposit",
+            data={"amount_thb": "3600"},
+            files=files,
+        )
+    finally:
+        store.deposit_kyc_required = original  # type: ignore[assignment]
+    assert allowed.status_code == 200
+    assert allowed.json()["ok"] is True
+    conn = open_db(tmp_path / "partner-web.db")
+    web = conn.execute(
+        "SELECT approval_status FROM partner_web_account WHERE partner_id = ?",
+        (pid,),
+    ).fetchone()
+    assert str(web["approval_status"]) == auth.APPROVAL_APPROVED
+    conn.close()
+
+
+def test_existing_web_rows_backfill_approved(tmp_path: Path) -> None:
+    """Column DEFAULT approved keeps pre-migration accounts usable."""
+    db = tmp_path / "backfill.db"
+    conn = open_db(db)
+    created = ps.create_partner(conn, name="Legacy", now_ms=NOW)
+    pid = str(created["partner_id"])
+    conn.execute(
+        """
+        INSERT INTO partner_web_account (
+            partner_id, email, password_hash, google_sub, display_name,
+            created_at_ms, updated_at_ms, referrer_partner_id, totp_enabled
+        ) VALUES (?, ?, ?, NULL, ?, ?, ?, NULL, 0)
+        """,
+        (pid, "legacy@example.com", "x", "Legacy", NOW, NOW),
+    )
+    conn.commit()
+    # Re-open applies migration 41 DEFAULT without rewriting explicit pending.
+    conn.close()
+    conn = open_db(db)
+    row = conn.execute(
+        "SELECT approval_status FROM partner_web_account WHERE partner_id = ?",
+        (pid,),
+    ).fetchone()
+    assert str(row["approval_status"]) == auth.APPROVAL_APPROVED
+    assert auth.is_web_approved(conn, pid)
     conn.close()
 
 
@@ -164,9 +253,10 @@ def test_withdraw_without_totp_refused(client: TestClient, monkeypatch: Any) -> 
         },
     )
     assert signup.status_code == 200
+    pid = str(signup.json()["partner_id"])
+    _approve(pid)
     # Seed units so rules can proceed far enough to hit TOTP on submit.
     conn = open_db(Path(os.environ["JARVISE_DB"]))
-    pid = signup.json()["partner_id"]
     admin = ps.create_partner(conn, name="adminweb", is_admin=True, now_ms=NOW)["partner_id"]
     assert ps.apply_deposit(conn, str(admin), Decimal("900"), Decimal("900"), NOW)["ok"]
     assert ps.apply_deposit(conn, pid, Decimal("100"), Decimal("1000"), NOW + 1)["ok"]
@@ -191,6 +281,7 @@ def test_deposit_slip_does_not_book_until_admin(client: TestClient, tmp_path: Pa
         },
     )
     pid = signup.json()["partner_id"]
+    _approve(pid)
     # KYC required before first deposit for non-legacy — stage+commit needs key.
     # Skip KYC path by marking joined via a tiny admin workaround: create KYC-exempt
     # by using deposit after mocking deposit_kyc_required.
@@ -249,3 +340,69 @@ def test_totp_roundtrip() -> None:
     secret = auth.new_totp_secret()
     code = auth.totp_code(secret, for_ms=NOW)
     assert auth.verify_totp(secret, code, for_ms=NOW)
+
+
+def test_admin_telegram_approve_reject_callback(client: TestClient, monkeypatch: Any, tmp_path: Path) -> None:
+    from jarvise_assist import partner_admin as admin
+
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "9001")
+    signup = client.post(
+        "/api/partner/signup",
+        json={
+            "name": "TgGate",
+            "email": "tg@example.com",
+            "password": "password1234",
+            "accept_terms": True,
+            "accept_privacy": True,
+            "terms_version": auth.TERMS_VERSION,
+            "privacy_version": auth.PRIVACY_VERSION,
+        },
+    )
+    pid = str(signup.json()["partner_id"])
+    conn = open_db(tmp_path / "partner-web.db")
+    answers: list[str | None] = []
+    edits: list[str] = []
+
+    def answer(_cid: str, text: str | None = None) -> None:
+        answers.append(text)
+
+    def edit(_mid: int, text: str, reply_markup: Any = None) -> None:
+        edits.append(text)
+
+    cb_ok = {
+        "id": "cq-wa",
+        "data": f"pa:wa:{pid}",
+        "from": {"id": 9001},
+        "message": {
+            "message_id": 11,
+            "chat": {"id": 9001, "type": "private"},
+            "text": "signup",
+        },
+    }
+    out = admin.handle_partner_callback(
+        conn,
+        f"pa:wa:{pid}",
+        callback=cb_ok,
+        answer=answer,
+        edit=edit,
+        send=lambda *_a, **_k: None,
+        now_ms=NOW,
+    )
+    assert out.get("ok") is True
+    assert out.get("approval_status") == auth.APPROVAL_APPROVED
+    assert auth.is_web_approved(conn, pid)
+
+    cb_reject = {**cb_ok, "id": "cq-wr", "data": f"pa:wr:{pid}"}
+    out2 = admin.handle_partner_callback(
+        conn,
+        f"pa:wr:{pid}",
+        callback=cb_reject,
+        answer=answer,
+        edit=edit,
+        send=lambda *_a, **_k: None,
+        now_ms=NOW + 1,
+    )
+    assert out2.get("ok") is True
+    assert out2.get("approval_status") == auth.APPROVAL_REJECTED
+    assert auth.approval_status(conn, pid) == auth.APPROVAL_REJECTED
+    conn.close()

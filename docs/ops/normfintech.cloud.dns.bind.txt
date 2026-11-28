@@ -1,0 +1,29 @@
+;;
+;; Domain:     normfintech.cloud.
+;; Updated:    2026-11-28 — Partner PWA (Cloudflare Pages + optional API tunnel)
+;;
+;; Import into Cloudflare:
+;;   Dashboard → normfintech.cloud → DNS → Records → Import and Export
+;;   Keep "Proxy imported DNS records" checked
+;;
+;; Do NOT import SOA/NS — Cloudflare already owns those
+;;   (cass.ns.cloudflare.com / rayden.ns.cloudflare.com).
+;;
+;; Before import:
+;;   1. Create a Cloudflare Pages project named "normfintech"
+;;      (or change the CNAME targets below to your real *.pages.dev).
+;;   2. Deploy web-partner/dist to that project.
+;;   3. After Pages is live, prefer Custom domains → Add normfintech.cloud
+;;      (Pages can create these records for you). Use this file only if
+;;      you want the records in place first, or to restore after export.
+;;
+;; partner-api: leave out until cloudflared creates the tunnel CNAME,
+;;   or replace TUNNEL_ID below and uncomment that line.
+;;
+
+;; CNAME Records (apex uses Cloudflare CNAME flattening)
+normfintech.cloud.	1	IN	CNAME	normfintech.pages.dev. ; Partner PWA Pages apex cf_tags=cf-proxied:true
+www.normfintech.cloud.	1	IN	CNAME	normfintech.pages.dev. ; Partner PWA Pages www cf_tags=cf-proxied:true
+
+;; Optional — Cloudflare Tunnel for /api/partner (uncomment after tunnel exists)
+;; partner-api.normfintech.cloud.	1	IN	CNAME	TUNNEL_ID.cfargotunnel.com. ; Partner API tunnel cf_tags=cf-proxied:true

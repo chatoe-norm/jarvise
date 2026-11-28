@@ -943,6 +943,21 @@ def _migrate_partner_web_auth(conn: sqlite3.Connection) -> None:
     _add_column_if_missing(conn, "partner_request", "slip_relpath", "TEXT DEFAULT NULL")
 
 
+def _migrate_partner_web_approval(conn: sqlite3.Connection) -> None:
+    """Web signup admin gate (migration 41). Additive only.
+
+    Existing rows get DEFAULT ``approved`` when the column is first added.
+    New signups INSERT ``pending`` explicitly. repair re-runs are no-ops once
+    the column exists (do not rewrite pending → approved).
+    """
+    _add_column_if_missing(
+        conn,
+        "partner_web_account",
+        "approval_status",
+        "TEXT NOT NULL DEFAULT 'approved'",
+    )
+
+
 def _migrate_assist_income_status(conn: sqlite3.Connection) -> None:
     """Income completeness on closed real trades. Nullable. Does not rewrite existing rows.
 
@@ -2215,6 +2230,7 @@ MIGRATIONS: tuple[tuple[int, str, Any, bool], ...] = (
     (38, "assist_quick_p1b", _migrate_assist_quick_p1b, True),
     (39, "assist_quick_config", _migrate_assist_quick_config, True),
     (40, "partner_web_auth", _migrate_partner_web_auth, True),
+    (41, "partner_web_approval", _migrate_partner_web_approval, True),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 

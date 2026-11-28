@@ -115,7 +115,70 @@ def _jsonable(value: Any) -> Any:
     return value
 
 
+def _web_approval_buttons(partner_id: str) -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "✅ อนุมัติเว็บ", "callback_data": f"pa:wa:{partner_id}"},
+                {"text": "✖️ ปฏิเสธ", "callback_data": f"pa:wr:{partner_id}"},
+            ]
+        ]
+    }
+
+
+def _notify_web_signup(conn: Any, partner_id: str, *, email: str, name: str) -> None:
+    try:
+        send_message(
+            f"🆕 สมัครพาร์ทเนอร์เว็บ\nชื่อ {name}\nอีเมล {email}\nid {partner_id}\nรออนุมัติก่อนเข้าพอร์ต",
+            reply_markup=_web_approval_buttons(partner_id),
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("web signup notify failed")
+
+
+def _refuse_if_unapproved(conn: Any, partner_id: str) -> JSONResponse | None:
+    status = auth.approval_status(conn, partner_id)
+    if status == auth.APPROVAL_APPROVED:
+        return None
+    if status == auth.APPROVAL_REJECTED:
+        return _json(
+            {"ok": False, "reason": "rejected", "approval_status": status},
+            status_code=403,
+        )
+    return _json(
+        {"ok": False, "reason": "pending_approval", "approval_status": status},
+        status_code=403,
+    )
+
+
 def _card_payload(conn: Any, row: Any, *, now_ms: int) -> dict[str, Any]:
+    approval = auth.approval_status(conn, str(row["id"]))
+    google_client_id = (os.environ.get("JARVISE_PARTNER_GOOGLE_CLIENT_ID") or "").strip() or None
+    docs = {
+        "terms_version": auth.TERMS_VERSION,
+        "privacy_version": auth.PRIVACY_VERSION,
+    }
+    if approval != auth.APPROVAL_APPROVED:
+        if approval == auth.APPROVAL_REJECTED:
+            text = f"{row['name']}\nสถานะ: ถูกปฏิเสธการสมัครเว็บ\nติดต่อแอดมินหากคิดว่าผิดพลาด"
+        else:
+            text = f"{row['name']}\nสถานะ: รอแอดมินอนุมัติ\nสมัครแล้ว — ยังใช้พอร์ต/ฝาก/ถอนไม่ได้จนกว่าแอดมินยืนยัน"
+        return {
+            "ok": True,
+            "card_text": text,
+            "buttons": [],
+            "profile": {
+                "ok": True,
+                "name": str(row["name"]),
+                "status": str(row["status"]),
+                "cost": None,
+                "net": None,
+                "pnl": None,
+            },
+            "docs": docs,
+            "google_client_id": google_client_id,
+            "approval_status": approval,
+        }
     futures = None
     try:
         from jarvise_assist.futures import build_futures_client
@@ -155,11 +218,9 @@ def _card_payload(conn: Any, row: Any, *, now_ms: int) -> dict[str, Any]:
         "card_text": text,
         "buttons": buttons,
         "profile": _jsonable(pdata),
-        "docs": {
-            "terms_version": auth.TERMS_VERSION,
-            "privacy_version": auth.PRIVACY_VERSION,
-        },
-        "google_client_id": (os.environ.get("JARVISE_PARTNER_GOOGLE_CLIENT_ID") or "").strip() or None,
+        "docs": docs,
+        "google_client_id": google_client_id,
+        "approval_status": approval,
     }
 
 
@@ -212,8 +273,8 @@ def partner_meta() -> JSONResponse:
             "terms_version": auth.TERMS_VERSION,
             "privacy_version": auth.PRIVACY_VERSION,
             "min_deposit_usdt": str(ps.MIN_DEPOSIT_USDT),
-            "google_client_id": (os.environ.get("JARVISE_PARTNER_GOOGLE_CLIENT_ID") or "").strip()
-            or None,
+            "google_client_id": (os.environ.get("JARVISE_PARTNER_GOOGLE_CLIENT_ID") or "").strip() or None,
+            # Login/signup: every viewport. Portfolio UI (/app): phone/tablet only.
             "mobile_only": True,
             "max_width_px": 1024,
         }
@@ -238,6 +299,7 @@ async def partner_signup(request: Request) -> JSONResponse:
     conn = open_db(_db_path())
     try:
         google_token = str(body.get("google_id_token") or "").strip()
+        claims: dict[str, Any] | None = None
         if google_token:
             claims = auth.verify_google_id_token(google_token)
             if claims is None:
@@ -264,7 +326,24 @@ async def partner_signup(request: Request) -> JSONResponse:
             )
         if not out.get("ok"):
             return _json(out, status_code=400)
-        return _json({"ok": True, "partner_id": out["partner_id"]}, token=str(out["token"]))
+        approval = str(out.get("approval_status") or auth.APPROVAL_PENDING)
+        if not out.get("existing"):
+            email = str((claims or {}).get("email") or body.get("email") or "")
+            display = name or str((claims or {}).get("name") or "") or email.split("@", 1)[0]
+            _notify_web_signup(
+                conn,
+                str(out["partner_id"]),
+                email=email,
+                name=display,
+            )
+        return _json(
+            {
+                "ok": True,
+                "partner_id": out["partner_id"],
+                "approval_status": approval,
+            },
+            token=str(out["token"]),
+        )
     finally:
         conn.close()
 
@@ -280,14 +359,23 @@ async def partner_login(request: Request) -> JSONResponse:
             if claims is None:
                 return _json({"ok": False, "reason": "bad_credentials"}, status_code=401)
             row = conn.execute(
-                "SELECT partner_id FROM partner_web_account WHERE google_sub = ? OR email = ?",
+                "SELECT partner_id, approval_status FROM partner_web_account "
+                "WHERE google_sub = ? OR email = ?",
                 (claims["sub"], claims["email"]),
             ).fetchone()
             if row is None:
                 return _json({"ok": False, "reason": "not_registered"}, status_code=404)
             with transaction(conn):
                 token = auth.create_session(conn, str(row["partner_id"]), now_ms=auth.now_ms())
-            return _json({"ok": True, "partner_id": str(row["partner_id"])}, token=token)
+            status = str(row["approval_status"] or auth.APPROVAL_APPROVED)
+            return _json(
+                {
+                    "ok": True,
+                    "partner_id": str(row["partner_id"]),
+                    "approval_status": status,
+                },
+                token=token,
+            )
         out = auth.login_email(
             conn,
             email=str(body.get("email") or ""),
@@ -296,7 +384,14 @@ async def partner_login(request: Request) -> JSONResponse:
         )
         if not out.get("ok"):
             return _json(out, status_code=401)
-        return _json({"ok": True, "partner_id": out["partner_id"]}, token=str(out["token"]))
+        return _json(
+            {
+                "ok": True,
+                "partner_id": out["partner_id"],
+                "approval_status": out.get("approval_status") or auth.APPROVAL_APPROVED,
+            },
+            token=str(out["token"]),
+        )
     finally:
         conn.close()
 
@@ -333,6 +428,9 @@ def partner_positions(request: Request) -> JSONResponse:
     conn = open_db(_db_path())
     try:
         row = _require_partner(request, conn)
+        refused = _refuse_if_unapproved(conn, str(row["id"]))
+        if refused is not None:
+            return refused
         if str(row["status"]) != "active":
             return _json({"ok": True, "text": "ปิดพอร์ตแล้ว"})
         futures = None
@@ -354,6 +452,9 @@ async def partner_kyc_draft(request: Request) -> JSONResponse:
     conn = open_db(_db_path())
     try:
         row = _require_partner(request, conn)
+        refused = _refuse_if_unapproved(conn, str(row["id"]))
+        if refused is not None:
+            return refused
         form = str(body.get("form") or "")
         out = pk.stage_draft(conn, str(row["id"]), form, auth.now_ms())
         status = 200 if out.get("ok") else 400
@@ -370,6 +471,9 @@ async def partner_kyc_confirm(request: Request) -> JSONResponse:
     conn = open_db(_db_path())
     try:
         row = _require_partner(request, conn)
+        refused = _refuse_if_unapproved(conn, str(row["id"]))
+        if refused is not None:
+            return refused
         out = pk.commit_draft(conn, str(row["id"]), str(body.get("token") or ""), auth.now_ms())
         status = 200 if out.get("ok") else 400
         return _json(out, status_code=status)
@@ -388,6 +492,9 @@ async def partner_deposit(
     conn = open_db(_db_path())
     try:
         row = _require_partner(request, conn)
+        refused = _refuse_if_unapproved(conn, str(row["id"]))
+        if refused is not None:
+            return refused
         if str(row["status"]) != "active":
             return _json({"ok": False, "reason": "closed"}, status_code=400)
         if ps.deposit_kyc_required(conn, row):
@@ -415,9 +522,7 @@ async def partner_deposit(
         if not data or len(data) > _SLIP_MAX_BYTES:
             return _json({"ok": False, "reason": "bad_slip_size"}, status_code=400)
         now = auth.now_ms()
-        created = ps.create_request(
-            conn, str(row["id"]), "deposit", now, amount=usdt, source="portal"
-        )
+        created = ps.create_request(conn, str(row["id"]), "deposit", now, amount=usdt, source="portal")
         if not created.get("ok"):
             return _json(created, status_code=400)
         rid = str(created["request_id"])
@@ -464,6 +569,9 @@ async def partner_preview(request: Request) -> JSONResponse:
     conn = open_db(_db_path())
     try:
         row = _require_partner(request, conn)
+        refused = _refuse_if_unapproved(conn, str(row["id"]))
+        if refused is not None:
+            return refused
         kind = _KIND_CODE[code]
         now = auth.now_ms()
         early = partner_rules.block(conn, row, kind, nav=None, now_ms=now)
@@ -534,6 +642,9 @@ async def partner_submit(request: Request) -> JSONResponse:
     conn = open_db(_db_path())
     try:
         row = _require_partner(request, conn)
+        refused = _refuse_if_unapproved(conn, str(row["id"]))
+        if refused is not None:
+            return refused
         kind = _KIND_CODE[code]
         now = auth.now_ms()
         if kind in ("withdraw_profit", "close"):
@@ -818,9 +929,7 @@ async def partner_passkey_login_finish(request: Request) -> JSONResponse:
         ).fetchone()
         if pk_row is None:
             return _json({"ok": False, "reason": "bad_credentials"}, status_code=401)
-        if challenge["partner_id"] is not None and str(challenge["partner_id"]) != str(
-            pk_row["partner_id"]
-        ):
+        if challenge["partner_id"] is not None and str(challenge["partner_id"]) != str(pk_row["partner_id"]):
             return _json({"ok": False, "reason": "bad_credentials"}, status_code=401)
         with transaction(conn):
             token = auth.create_session(conn, str(pk_row["partner_id"]), now_ms=auth.now_ms())

@@ -2017,6 +2017,27 @@ def handle_partner_callback(
             return {"ok": False, "refused": "not_private"}
 
         mid = msg.get("message_id")
+        if data.startswith("pa:wa:") or data.startswith("pa:wr:"):
+            from jarvise_assist import partner_web_auth as web_auth
+
+            pid = data.split(":", 2)[-1].strip()
+            want = web_auth.APPROVAL_APPROVED if data.startswith("pa:wa:") else web_auth.APPROVAL_REJECTED
+            result = web_auth.set_approval_status(conn, pid, want, now_ms=int(now_ms))
+            if not result.get("ok"):
+                _answer("ไม่พบบัญชีเว็บ")
+                return {"ok": False, "reason": result.get("reason")}
+            partner = ps.get_partner(conn, pid)
+            name = str(partner["name"]) if partner is not None else pid
+            label = "อนุมัติแล้ว" if want == web_auth.APPROVAL_APPROVED else "ปฏิเสธแล้ว"
+            _answer(label)
+            if mid is not None:
+                edit(
+                    int(mid),
+                    f"{'✅' if want == web_auth.APPROVAL_APPROVED else '✖️'} {label}\n{name}\nid {pid}",
+                    reply_markup={"inline_keyboard": []},
+                )
+            return {"ok": True, "cmd": "web_approval", "approval_status": want}
+
         # Reject legacy pa:oy:d:tran:ts:micro / pa:on:d:tran shapes (no booking).
         if data.startswith("pa:oy:") and _OWNER_CONFIRM_RE.match(data) is None:
             _answer(_OWNER_STALE_MSG)

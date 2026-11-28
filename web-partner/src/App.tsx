@@ -1,12 +1,5 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useNavigate } from "react-router-dom";
-
-function b64url(buf: ArrayBuffer): string {
-  const bytes = new Uint8Array(buf);
-  let s = "";
-  for (let i = 0; i < bytes.length; i += 1) s += String.fromCharCode(bytes[i]!);
-  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
 import {
   deposit,
   fetchCard,
@@ -28,31 +21,63 @@ import {
 } from "./api";
 import { PRIVACY_BODY, TERMS_BODY } from "./legal";
 
-const MAX_WIDTH = 1024;
+/** Portfolio UI only — login/signup stay available on every viewport. */
+const APP_MAX_WIDTH_PX = 1024;
+
+declare global {
+  interface Window {
+    google?: {
+      accounts: {
+        id: {
+          initialize: (cfg: {
+            client_id: string;
+            callback: (resp: { credential: string }) => void;
+          }) => void;
+          renderButton: (
+            el: HTMLElement,
+            opts: { theme?: string; size?: string; width?: number; text?: string },
+          ) => void;
+        };
+      };
+    };
+  }
+}
+
+function b64url(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 1) s += String.fromCharCode(bytes[i]!);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
 
 function useIsPhoneOrTablet() {
   const [ok, setOk] = useState(() =>
-    typeof window === "undefined" ? true : window.innerWidth <= MAX_WIDTH,
+    typeof window === "undefined" ? true : window.innerWidth <= APP_MAX_WIDTH_PX,
   );
   useEffect(() => {
-    const onResize = () => setOk(window.innerWidth <= MAX_WIDTH);
+    const onResize = () => setOk(window.innerWidth <= APP_MAX_WIDTH_PX);
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
   return ok;
 }
 
-function DesktopGate({ children }: { children: ReactNode }) {
+function MobileTabletGate({ children }: { children: ReactNode }) {
   const ok = useIsPhoneOrTablet();
+  const nav = useNavigate();
   if (!ok) {
     return (
       <div className="desktop-block">
         <div className="card" style={{ maxWidth: 420 }}>
-          <h1>เปิดบนโทรศัพท์หรือแท็บเล็ต</h1>
+          <h1>ไม่รองรับบนจอคอม</h1>
           <p className="muted">
-            แอปพาร์ทเนอร์รองรับหน้าจอความกว้างไม่เกิน {MAX_WIDTH}px กรุณาเปิด{" "}
-            <strong>normfintech.cloud</strong> บนมือถือหรือแท็บเล็ต
+            พอร์ตพาร์ทเนอร์เปิดได้เฉพาะมือถือและแท็บเล็ต (ความกว้างไม่เกิน {APP_MAX_WIDTH_PX}
+            px) กรุณาเปิด <strong>https://normfintech.cloud</strong> บนมือถือหรือแท็บเล็ต
+            แล้วเข้าสู่ระบบอีกครั้ง
           </p>
+          <button className="primary" type="button" onClick={() => nav("/")}>
+            กลับหน้าเข้าสู่ระบบ
+          </button>
         </div>
       </div>
     );
@@ -60,9 +85,110 @@ function DesktopGate({ children }: { children: ReactNode }) {
   return <>{children}</>;
 }
 
+function PasswordField({
+  id,
+  value,
+  onChange,
+  autoComplete,
+  required,
+  minLength,
+}: {
+  id: string;
+  value: string;
+  onChange: (v: string) => void;
+  autoComplete: "new-password" | "current-password";
+  required?: boolean;
+  minLength?: number;
+}) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <div className="password-field">
+      <input
+        id={id}
+        name="password"
+        type={visible ? "text" : "password"}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        required={required}
+        minLength={minLength}
+        autoComplete={autoComplete}
+      />
+      <button
+        type="button"
+        className="password-toggle"
+        aria-label={visible ? "ซ่อนรหัสผ่าน" : "แสดงรหัสผ่าน"}
+        onClick={() => setVisible((v) => !v)}
+      >
+        {visible ? "ซ่อน" : "แสดง"}
+      </button>
+    </div>
+  );
+}
+
+function GoogleButton({
+  clientId,
+  onCredential,
+  disabled,
+}: {
+  clientId: string | null | undefined;
+  onCredential: (token: string) => void;
+  disabled?: boolean;
+}) {
+  const host = useRef<HTMLDivElement | null>(null);
+  const cb = useRef(onCredential);
+  cb.current = onCredential;
+
+  useEffect(() => {
+    if (!clientId || disabled) return;
+    let cancelled = false;
+
+    function render() {
+      if (cancelled || !host.current || !window.google?.accounts?.id) return;
+      host.current.innerHTML = "";
+      window.google.accounts.id.initialize({
+        client_id: clientId!,
+        callback: (resp) => cb.current(resp.credential),
+      });
+      window.google.accounts.id.renderButton(host.current, {
+        theme: "outline",
+        size: "large",
+        width: 320,
+        text: "continue_with",
+      });
+    }
+
+    const existing = document.querySelector<HTMLScriptElement>("script[data-gis]");
+    if (existing) {
+      if (window.google?.accounts?.id) render();
+      else existing.addEventListener("load", render);
+      return () => {
+        cancelled = true;
+      };
+    }
+    const script = document.createElement("script");
+    script.src = "https://accounts.google.com/gsi/client";
+    script.async = true;
+    script.dataset.gis = "1";
+    script.onload = () => render();
+    document.head.appendChild(script);
+    return () => {
+      cancelled = true;
+    };
+  }, [clientId, disabled]);
+
+  if (!clientId) {
+    return (
+      <p className="muted">
+        ปุ่ม Google (Gmail) ยังไม่เปิด — ตั้ง <code>JARVISE_PARTNER_GOOGLE_CLIENT_ID</code> บนเซิร์ฟเวอร์
+      </p>
+    );
+  }
+  return <div ref={host} className="google-btn" aria-disabled={disabled || undefined} />;
+}
+
 function AuthPage({ meta }: { meta: Meta | null }) {
   const nav = useNavigate();
-  const [mode, setMode] = useState<"signup" | "login">("signup");
+  const [mode, setMode] = useState<"login" | "signup">("login");
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -71,11 +197,22 @@ function AuthPage({ meta }: { meta: Meta | null }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  async function onSubmit(e: FormEvent) {
-    e.preventDefault();
+  async function finishAuth(fn: () => Promise<unknown>) {
     setError(null);
     setBusy(true);
     try {
+      await fn();
+      nav("/app");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onSubmit(e: FormEvent) {
+    e.preventDefault();
+    await finishAuth(async () => {
       if (mode === "signup") {
         if (!acceptTerms || !acceptPrivacy) {
           throw new Error("accept_required");
@@ -92,33 +229,50 @@ function AuthPage({ meta }: { meta: Meta | null }) {
       } else {
         await login({ email, password });
       }
-      nav("/app");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "error");
-    } finally {
-      setBusy(false);
-    }
+    });
+  }
+
+  async function onGoogle(credential: string) {
+    await finishAuth(async () => {
+      if (mode === "signup") {
+        if (!acceptTerms || !acceptPrivacy) {
+          throw new Error("accept_required");
+        }
+        await signup({
+          name,
+          google_id_token: credential,
+          accept_terms: acceptTerms,
+          accept_privacy: acceptPrivacy,
+          terms_version: meta?.terms_version,
+          privacy_version: meta?.privacy_version,
+        });
+      } else {
+        await login({ google_id_token: credential });
+      }
+    });
   }
 
   return (
-    <div className="shell">
-      <div className="card">
+    <div className="shell auth-shell">
+      <div className="card auth-card">
         <h1>NormFintech Partner</h1>
-        <p className="muted">สมัครแล้วเข้าพอร์ตทันที · ติดตั้งเป็นแอปบนหน้าจอโฮมได้</p>
+        <p className="muted">
+          เข้าสู่ระบบหรือสมัครได้ทุกอุปกรณ์ · หลังสมัครรอแอดมินอนุมัติ · พอร์ตใช้ได้เฉพาะมือถือและแท็บเล็ต
+        </p>
         <div className="tabs">
-          <button
-            type="button"
-            className={mode === "signup" ? "active" : ""}
-            onClick={() => setMode("signup")}
-          >
-            สมัคร
-          </button>
           <button
             type="button"
             className={mode === "login" ? "active" : ""}
             onClick={() => setMode("login")}
           >
             เข้าสู่ระบบ
+          </button>
+          <button
+            type="button"
+            className={mode === "signup" ? "active" : ""}
+            onClick={() => setMode("signup")}
+          >
+            สมัคร
           </button>
         </div>
         <form className="stack" onSubmit={onSubmit}>
@@ -134,15 +288,14 @@ function AuthPage({ meta }: { meta: Meta | null }) {
             type="email"
             value={email}
             onChange={(e) => setEmail(e.target.value)}
-            required
+            required={mode === "signup" || mode === "login"}
             autoComplete="username"
           />
           <label htmlFor="password">รหัสผ่าน</label>
-          <input
+          <PasswordField
             id="password"
-            type="password"
             value={password}
-            onChange={(e) => setPassword(e.target.value)}
+            onChange={setPassword}
             required
             minLength={10}
             autoComplete={mode === "signup" ? "new-password" : "current-password"}
@@ -173,9 +326,17 @@ function AuthPage({ meta }: { meta: Meta | null }) {
           ) : null}
           {error ? <p className="error">{error}</p> : null}
           <button className="primary" type="submit" disabled={busy}>
-            {mode === "signup" ? "สมัครและเข้าพอร์ต" : "เข้าสู่ระบบ"}
+            {mode === "signup" ? "สมัคร (รอแอดมินอนุมัติ)" : "เข้าสู่ระบบ"}
           </button>
         </form>
+        <div className="divider">
+          <span>หรือ</span>
+        </div>
+        <GoogleButton
+          clientId={meta?.google_client_id}
+          onCredential={onGoogle}
+          disabled={busy || (mode === "signup" && (!acceptTerms || !acceptPrivacy))}
+        />
         <p className="muted" style={{ marginTop: 12 }}>
           ติดตั้งแอป: Android ใช้เมนูติดตั้งแอป · iPhone แชร์แล้วเลือกเพิ่มไปยังหน้าจอโฮม
         </p>
@@ -194,6 +355,11 @@ function DocPage({ title, body }: { title: string; body: string }) {
       </div>
     </div>
   );
+}
+
+function fmtMetric(value: unknown): string {
+  if (value == null || value === "") return "—";
+  return String(value);
 }
 
 function Dashboard() {
@@ -219,6 +385,7 @@ function Dashboard() {
     otpauth_uri: string;
   } | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const [busy, setBusySafe] = useState(false);
 
   async function refresh() {
     const data = await fetchCard();
@@ -244,6 +411,9 @@ function Dashboard() {
     if (p.pnl != null) lines.push(`กำไร ${String(p.pnl)} USDT`);
     return lines.join("\n");
   }, [card]);
+
+  const approval = card?.approval_status || "approved";
+  const displayName = String(card?.profile?.name || "พาร์ทเนอร์");
 
   async function onButton(action: string) {
     setError(null);
@@ -305,8 +475,6 @@ function Dashboard() {
     }
   }
 
-  const [busy, setBusySafe] = useState(false);
-
   if (!card && !error) {
     return (
       <div className="shell">
@@ -315,11 +483,57 @@ function Dashboard() {
     );
   }
 
+  if (card && approval !== "approved") {
+    const rejected = approval === "rejected";
+    return (
+      <div className="shell">
+        <div className="card stack">
+          <div className="row" style={{ justifyContent: "space-between" }}>
+            <h1>{displayName}</h1>
+            <button
+              type="button"
+              onClick={async () => {
+                await logout();
+                nav("/");
+              }}
+            >
+              ออก
+            </button>
+          </div>
+          <span className={`badge ${rejected ? "badge-danger" : "badge-warn"}`}>
+            {rejected ? "ถูกปฏิเสธ" : "รอแอดมินอนุมัติ"}
+          </span>
+          <p className="muted">
+            {rejected
+              ? "บัญชีนี้ถูกปฏิเสธการสมัครเว็บ ติดต่อแอดมินหากคิดว่าผิดพลาด"
+              : "สมัครแล้ว — ยังใช้พอร์ต ฝาก หรือถอนไม่ได้จนกว่าแอดมินยืนยันใน Telegram"}
+          </p>
+          {error ? <p className="error">{error}</p> : null}
+          <button
+            className="primary"
+            type="button"
+            onClick={() => {
+              setError(null);
+              refresh().catch((err: unknown) =>
+                setError(err instanceof Error ? err.message : "error"),
+              );
+            }}
+          >
+            รีเฟรชสถานะ
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="shell">
       <div className="card">
-        <div className="row" style={{ justifyContent: "space-between" }}>
-          <h1>พอร์ตของฉัน</h1>
+        <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+          <div>
+            <p className="eyebrow">พอร์ตพาร์ทเนอร์</p>
+            <h1 style={{ marginBottom: 0 }}>{displayName}</h1>
+          </div>
           <button
             type="button"
             onClick={async () => {
@@ -330,7 +544,29 @@ function Dashboard() {
             ออก
           </button>
         </div>
-        {card ? <div className="pre">{card.card_text}</div> : null}
+        <div className="kpi-strip">
+          <div className="kpi">
+            <span className="kpi-label">ทุน</span>
+            <span className="kpi-value">{fmtMetric(card?.profile?.cost)}</span>
+          </div>
+          <div className="kpi">
+            <span className="kpi-label">ยอดสุทธิ</span>
+            <span className="kpi-value">{fmtMetric(card?.profile?.net)}</span>
+          </div>
+          <div className="kpi">
+            <span className="kpi-label">กำไร</span>
+            <span className="kpi-value">{fmtMetric(card?.profile?.pnl)}</span>
+          </div>
+        </div>
+        {card?.profile?.valuation_pending ? (
+          <p className="muted">กำลังตรวจยอด — ตัวเลขอาจยังไม่ครบ</p>
+        ) : null}
+        {card ? (
+          <details className="card-details">
+            <summary>รายละเอียดการ์ด</summary>
+            <div className="pre">{card.card_text}</div>
+          </details>
+        ) : null}
         {error ? <p className="error">{error}</p> : null}
         {message ? <p className="ok pre">{message}</p> : null}
         {view === "home" && card ? (
@@ -544,6 +780,16 @@ function Dashboard() {
           </button>
         </div>
       ) : null}
+
+      {view === "positions" && message ? (
+        <div className="card stack">
+          <h2>ตำแหน่ง</h2>
+          <div className="pre">{message}</div>
+          <button type="button" onClick={() => setView("home")}>
+            กลับ
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -558,17 +804,22 @@ export function App() {
   }, []);
 
   return (
-    <DesktopGate>
-      <Routes>
-        <Route path="/" element={<AuthPage meta={meta} />} />
-        <Route path="/app" element={<Dashboard />} />
-        <Route path="/terms" element={<DocPage title="ข้อตกลงพาร์ทเนอร์" body={TERMS_BODY} />} />
-        <Route
-          path="/privacy"
-          element={<DocPage title="ประกาศความเป็นส่วนตัว" body={PRIVACY_BODY} />}
-        />
-        <Route path="*" element={<Navigate to="/" replace />} />
-      </Routes>
-    </DesktopGate>
+    <Routes>
+      <Route path="/" element={<AuthPage meta={meta} />} />
+      <Route
+        path="/app"
+        element={
+          <MobileTabletGate>
+            <Dashboard />
+          </MobileTabletGate>
+        }
+      />
+      <Route path="/terms" element={<DocPage title="ข้อตกลงพาร์ทเนอร์" body={TERMS_BODY} />} />
+      <Route
+        path="/privacy"
+        element={<DocPage title="ประกาศความเป็นส่วนตัว" body={PRIVACY_BODY} />}
+      />
+      <Route path="*" element={<Navigate to="/" replace />} />
+    </Routes>
   );
 }

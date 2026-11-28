@@ -32,6 +32,10 @@ MIN_PASSWORD_LEN = 10
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 TERMS_VERSION = "2026-11-28"
 PRIVACY_VERSION = "2026-11-28"
+APPROVAL_PENDING = "pending"
+APPROVAL_APPROVED = "approved"
+APPROVAL_REJECTED = "rejected"
+_APPROVAL_VALUES = frozenset({APPROVAL_PENDING, APPROVAL_APPROVED, APPROVAL_REJECTED})
 _SCRYPT_N = 2**14
 _SCRYPT_R = 8
 _SCRYPT_P = 1
@@ -249,6 +253,41 @@ def get_web_account(conn: sqlite3.Connection, partner_id: str) -> sqlite3.Row | 
     ).fetchone()
 
 
+def approval_status(conn: sqlite3.Connection, partner_id: str) -> str:
+    row = get_web_account(conn, partner_id)
+    if row is None:
+        return APPROVAL_REJECTED
+    raw = str(row["approval_status"] if "approval_status" in row.keys() else APPROVAL_APPROVED)
+    return raw if raw in _APPROVAL_VALUES else APPROVAL_APPROVED
+
+
+def is_web_approved(conn: sqlite3.Connection, partner_id: str) -> bool:
+    return approval_status(conn, partner_id) == APPROVAL_APPROVED
+
+
+def set_approval_status(
+    conn: sqlite3.Connection,
+    partner_id: str,
+    status: str,
+    *,
+    now_ms: int,
+) -> dict[str, Any]:
+    if status not in _APPROVAL_VALUES:
+        return {"ok": False, "reason": "bad_status"}
+    with transaction(conn):
+        cur = conn.execute(
+            """
+            UPDATE partner_web_account
+            SET approval_status = ?, updated_at_ms = ?
+            WHERE partner_id = ?
+            """,
+            (status, int(now_ms), str(partner_id)),
+        )
+        if int(cur.rowcount or 0) != 1:
+            return {"ok": False, "reason": "not_found"}
+    return {"ok": True, "partner_id": str(partner_id), "approval_status": status}
+
+
 def signup_email(
     conn: sqlite3.Connection,
     *,
@@ -285,10 +324,20 @@ def signup_email(
             """
             INSERT INTO partner_web_account (
                 partner_id, email, password_hash, google_sub, display_name,
-                referrer_partner_id, totp_enabled, created_at_ms, updated_at_ms
-            ) VALUES (?, ?, ?, NULL, ?, ?, 0, ?, ?)
+                referrer_partner_id, totp_enabled, approval_status,
+                created_at_ms, updated_at_ms
+            ) VALUES (?, ?, ?, NULL, ?, ?, 0, ?, ?, ?)
             """,
-            (pid, em, hash_password(password), str(name).strip(), ref, int(now_ms), int(now_ms)),
+            (
+                pid,
+                em,
+                hash_password(password),
+                str(name).strip(),
+                ref,
+                APPROVAL_PENDING,
+                int(now_ms),
+                int(now_ms),
+            ),
         )
         record_acceptance(
             conn,
@@ -298,7 +347,12 @@ def signup_email(
             now_ms=now_ms,
         )
         token = create_session(conn, pid, now_ms=now_ms)
-        return {"ok": True, "partner_id": pid, "token": token}
+        return {
+            "ok": True,
+            "partner_id": pid,
+            "token": token,
+            "approval_status": APPROVAL_PENDING,
+        }
 
 
 def signup_google(
@@ -318,13 +372,20 @@ def signup_google(
     display = str(name or claims.get("name") or email.split("@", 1)[0]).strip()
     with transaction(conn):
         existing = conn.execute(
-            "SELECT partner_id FROM partner_web_account WHERE google_sub = ? OR email = ?",
+            "SELECT partner_id, approval_status FROM partner_web_account WHERE google_sub = ? OR email = ?",
             (sub, email),
         ).fetchone()
         if existing is not None:
             pid = str(existing["partner_id"])
             token = create_session(conn, pid, now_ms=now_ms)
-            return {"ok": True, "partner_id": pid, "token": token, "existing": True}
+            status = str(existing["approval_status"] or APPROVAL_APPROVED)
+            return {
+                "ok": True,
+                "partner_id": pid,
+                "token": token,
+                "existing": True,
+                "approval_status": status if status in _APPROVAL_VALUES else APPROVAL_APPROVED,
+            }
         made = ps.create_partner(conn, name=display, now_ms=now_ms)
         if not made.get("ok"):
             return {"ok": False, "reason": str(made.get("reason") or "create_failed")}
@@ -336,10 +397,11 @@ def signup_google(
             """
             INSERT INTO partner_web_account (
                 partner_id, email, password_hash, google_sub, display_name,
-                referrer_partner_id, totp_enabled, created_at_ms, updated_at_ms
-            ) VALUES (?, ?, NULL, ?, ?, ?, 0, ?, ?)
+                referrer_partner_id, totp_enabled, approval_status,
+                created_at_ms, updated_at_ms
+            ) VALUES (?, ?, NULL, ?, ?, ?, 0, ?, ?, ?)
             """,
-            (pid, email, sub, display, ref, int(now_ms), int(now_ms)),
+            (pid, email, sub, display, ref, APPROVAL_PENDING, int(now_ms), int(now_ms)),
         )
         record_acceptance(
             conn,
@@ -349,7 +411,13 @@ def signup_google(
             now_ms=now_ms,
         )
         token = create_session(conn, pid, now_ms=now_ms)
-        return {"ok": True, "partner_id": pid, "token": token, "existing": False}
+        return {
+            "ok": True,
+            "partner_id": pid,
+            "token": token,
+            "existing": False,
+            "approval_status": APPROVAL_PENDING,
+        }
 
 
 def login_email(
@@ -370,7 +438,13 @@ def login_email(
         return {"ok": False, "reason": "bad_credentials"}
     with transaction(conn):
         token = create_session(conn, str(row["partner_id"]), now_ms=now_ms)
-    return {"ok": True, "partner_id": str(row["partner_id"]), "token": token}
+    status = str(row["approval_status"] if "approval_status" in row.keys() else APPROVAL_APPROVED)
+    return {
+        "ok": True,
+        "partner_id": str(row["partner_id"]),
+        "token": token,
+        "approval_status": status if status in _APPROVAL_VALUES else APPROVAL_APPROVED,
+    }
 
 
 def store_challenge(
