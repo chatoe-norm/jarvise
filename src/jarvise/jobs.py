@@ -26,6 +26,7 @@ from jarvise.ops_watch import (
     openrouter_edge_alerted,
 )
 from jarvise.rag import doctrine_snippets, publish_redis_status
+from jarvise_analyze.engine import htf_timeframe
 from jarvise_assist.execute import (
     assist_execute_mode,
     build_trade_client,
@@ -372,7 +373,7 @@ def run_ingest() -> tuple[int, dict[str, Any]]:
         timeframes = ["1h"]
         if paper_tf not in timeframes:
             timeframes.append(paper_tf)
-        htf = (os.environ.get("JARVISE_ANALYZE_HTF") or "1d").strip() or "1d"
+        htf = htf_timeframe()
         if htf not in timeframes:
             timeframes.append(htf)
 

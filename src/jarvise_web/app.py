@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from jarvise.disk import disk_free
 from jarvise.freshness import dashboard_freshness, paper_timeframe
 from jarvise.model_routing import load_model_routing_matrix
-from jarvise_analyze.engine import ATR_STOP_MULT
+from jarvise_analyze.engine import ATR_STOP_MULT, htf_timeframe
 from jarvise_analyze.explain import confidence_breakdown
 from jarvise_analyze.suitability import evaluate_symbol_suitability
 from jarvise_context.news_sources import load_report, news_home_view
@@ -1101,7 +1101,7 @@ async def api_universe_add(
         raise HTTPException(status_code=404, detail="Database not found")
     universe_id = active_universe_id()
     timeframe = paper_timeframe()
-    htf = (os.environ.get("JARVISE_ANALYZE_HTF") or "1d").strip() or "1d"
+    htf = htf_timeframe()
     conn = open_db(path)
     try:
         add_universe_symbol(conn, universe_id=universe_id, symbol=sym, asset_class=asset_class)
@@ -1144,7 +1144,7 @@ async def api_universe_sync(
         raise HTTPException(status_code=404, detail="Database not found")
     universe_id = active_universe_id()
     timeframe = paper_timeframe()
-    htf = (os.environ.get("JARVISE_ANALYZE_HTF") or "1d").strip() or "1d"
+    htf = htf_timeframe()
 
     conn = open_db(path)
     try:
@@ -1605,7 +1605,7 @@ async def api_ingest_backfill(
         raise HTTPException(status_code=404, detail="Database not found")
 
     tf = timeframe or paper_timeframe()
-    htf = (os.environ.get("JARVISE_ANALYZE_HTF") or "1d").strip() or "1d"
+    htf = htf_timeframe()
     since_date = since or "2021-01-01"
 
     if not symbols:
