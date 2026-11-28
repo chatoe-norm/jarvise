@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import inspect
+
 import pytest
 from tests.fixtures import analyze_engine_legacy as legacy
+from tests.fixtures import analyze_explain_legacy as legacy_explain
 
 from jarvise_analyze.engine import analyze_mtf, analyze_snapshot
 from jarvise_analyze.explain import confidence_breakdown
-from jarvise_analyze.settings import ANALYZER_ENV_NAMES
+from jarvise_analyze.settings import ANALYZER_ENV_NAMES, AnalyzerSettings
 
 RSI_VALUES: tuple[float | None, ...] = (
     24.999,
@@ -306,3 +309,111 @@ def test_mtf_cases_match_legacy() -> None:
     assert forced["action"] == "flat"
     assert "mtf_reason" not in forced
     assert forced["thesis"].endswith("HTF=trend_up.")
+
+
+def _same_shape(left: object, right: object) -> None:
+    assert type(left) is type(right)
+    if isinstance(left, dict) and isinstance(right, dict):
+        assert list(left) == list(right)
+        for key in left:
+            _same_shape(left[key], right[key])
+        return
+    if isinstance(left, list) and isinstance(right, list):
+        assert len(left) == len(right)
+        for item, other in zip(left, right, strict=True):
+            _same_shape(item, other)
+        return
+    assert left == right
+
+
+def test_explain_dict_matches_legacy_on_the_golden_grid() -> None:
+    source = inspect.getsource(legacy_explain)
+    assert "from tests.fixtures.analyze_engine_legacy import (" in source
+    assert "from jarvise_analyze.engine import" not in source
+    # snapshot_cases already includes the RSI, EMA-gap, and ATR% boundary points.
+    cases = snapshot_cases()
+    assert len(cases) > 100
+    for candle in cases:
+        _same_shape(confidence_breakdown(candle), legacy_explain.confidence_breakdown(candle))
+
+
+def _matches_legacy(new: object, old: object) -> None:
+    new_error: TypeError | None = None
+    old_error: TypeError | None = None
+    new_value: object = None
+    old_value: object = None
+    assert callable(new) and callable(old)
+    try:
+        new_value = new()
+    except TypeError as exc:
+        new_error = exc
+    try:
+        old_value = old()
+    except TypeError as exc:
+        old_error = exc
+    if new_error is not None or old_error is not None:
+        assert new_error is not None and old_error is not None
+        assert type(new_error) is type(old_error)
+        assert str(new_error) == str(old_error)
+        assert ">=" in str(new_error)
+        return
+    assert new_value == old_value
+
+
+def test_explicit_none_matches_legacy_engine() -> None:
+    long_c = _stacked("long", 55.0, "above")
+    short_c = _stacked("short", 40.0, "below")
+    flat_c = _range()
+    chaotic = _chaotic()
+    missing = _candle(close=None)
+    htf_long = _as_htf(long_c)
+    htf_flat = _as_htf(flat_c)
+
+    for candle in (flat_c, chaotic, missing):
+        _matches_legacy(
+            lambda c=candle: analyze_snapshot(c, confidence_threshold=None),
+            lambda c=candle: legacy.analyze_snapshot(c, confidence_threshold=None),
+        )
+    for candle in (long_c, short_c):
+        _matches_legacy(
+            lambda c=candle: analyze_snapshot(c, confidence_threshold=None),
+            lambda c=candle: legacy.analyze_snapshot(c, confidence_threshold=None),
+        )
+
+    pairs: tuple[tuple[dict[str, object], dict[str, object] | None], ...] = (
+        (flat_c, None),
+        (missing, None),
+        (long_c, None),
+        (short_c, None),
+        (flat_c, htf_flat),
+        (missing, htf_flat),
+        (flat_c, htf_long),
+        (missing, htf_long),
+        (long_c, htf_long),
+        (long_c, htf_flat),
+        (short_c, htf_long),
+    )
+    for ltf, htf in pairs:
+        _matches_legacy(
+            lambda left=ltf, right=htf: analyze_mtf(left, right, confidence_threshold=None),
+            lambda left=ltf, right=htf: legacy.analyze_mtf(left, right, confidence_threshold=None),
+        )
+
+    strict = AnalyzerSettings(confidence_threshold=0.99)
+    _matches_legacy(
+        lambda: analyze_snapshot(long_c, confidence_threshold=None, settings=strict),
+        lambda: legacy.analyze_snapshot(long_c, confidence_threshold=None),
+    )
+    assert analyze_snapshot(long_c, settings=strict)["action"] == "flat"
+    assert analyze_snapshot(long_c)["action"] == "long"
+
+
+def test_explain_explicit_none_is_not_replaced() -> None:
+    candle = _stacked("long", 55.0, "above")
+    omitted = confidence_breakdown(candle)
+    explicit = confidence_breakdown(candle, confidence_threshold=None)
+    assert omitted["gates"]["flat_below"] == 0.55
+    assert explicit["gates"]["flat_below"] is None
+    assert explicit["total"] == omitted["total"]
+    flat = confidence_breakdown(_range(), confidence_threshold=None)
+    assert flat["gates"]["flat_below"] is None

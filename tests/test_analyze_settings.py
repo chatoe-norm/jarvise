@@ -5,8 +5,11 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import fields
+from pathlib import Path
+from typing import NamedTuple
 
 import pytest
+import yaml
 from tests.fixtures import analyze_engine_legacy as legacy
 
 import jarvise_analyze.engine as engine
@@ -17,8 +20,10 @@ from jarvise_analyze.settings import (
     ANALYZER_ENV_NAMES,
     DEFAULT_ANALYZER_SETTINGS,
     FLOAT_ENV_SPECS,
+    HTF_ENV,
+    MTF_ENV,
+    UNWIRED_ENV_NAMES,
     AnalyzerSettings,
-    _FloatEnv,
     load_analyzer_settings,
 )
 
@@ -100,15 +105,97 @@ def _trend(**overrides: object) -> dict[str, object]:
     return candle
 
 
-def _alternate(spec: _FloatEnv) -> float:
-    default = float(getattr(DEFAULT_ANALYZER_SETTINGS, spec.field))
-    up = math.nextafter(default, spec.hi + 1.0)
-    if spec.lo <= up <= spec.hi and up != default:
-        return up
-    down = math.nextafter(default, spec.lo - 1.0)
-    if spec.lo <= down <= spec.hi and down != default:
-        return down
-    raise AssertionError(spec.field)
+def _bar(**overrides: object) -> dict[str, object]:
+    candle: dict[str, object] = {
+        "symbol": "BTCUSDT",
+        "timeframe": "4h",
+        "timestamp": 1_700_000_000_000,
+        "close": 100.0,
+        "atr_14": 1.0,
+        "rsi_14": 40.0,
+        "ema_20": 100.0,
+        "ema_200": 80.0,
+    }
+    candle.update(overrides)
+    return candle
+
+
+class _Consumer(NamedTuple):
+    field: str
+    raw: str
+    candle: dict[str, object]
+    regime: str
+    confidence: float
+    steps_change: bool
+
+
+def _short(**overrides: object) -> dict[str, object]:
+    candle = _bar(close=80.0, ema_20=80.0, ema_200=100.0, rsi_14=40.0, atr_14=1.0)
+    candle.update(overrides)
+    return candle
+
+
+# One crafted candle per env-capable float. conf_no_stack is covered separately:
+# with a positive range gap it never runs for finite EMAs.
+_CONSUMER_CASES: tuple[_Consumer, ...] = (
+    _Consumer("range_ema_pct", "0.25", _bar(ema_20=110.0, ema_200=90.0, rsi_14=55.0), "range", 0.4, True),
+    _Consumer(
+        "chaotic_atr_pct",
+        "0.1",
+        _bar(ema_20=120.0, ema_200=80.0, atr_14=6.0, rsi_14=20.0),
+        "trend_up",
+        0.15,
+        True,
+    ),
+    _Consumer("conf_base", "0.8", _bar(), "trend_up", 0.8, True),
+    _Consumer("conf_rsi_bonus", "0.05", _bar(rsi_14=55.0), "trend_up", 0.65, True),
+    _Consumer("conf_rsi_penalty", "0.1", _bar(rsi_14=20.0), "trend_up", 0.5, True),
+    _Consumer("conf_rsi_extreme", "0.2", _bar(rsi_14=80.0), "trend_up", 0.4, True),
+    _Consumer("conf_ema20_penalty", "0.2", _bar(close=90.0, rsi_14=40.0), "trend_up", 0.4, True),
+    _Consumer("conf_min", "0.4", _bar(rsi_14=20.0), "trend_up", 0.4, False),
+    _Consumer("conf_max", "0.7", _bar(close=110.0, rsi_14=55.0), "trend_up", 0.7, False),
+    _Consumer("conf_rsi_long_lo", "40", _bar(rsi_14=40.0), "trend_up", 0.75, True),
+    _Consumer("conf_rsi_long_hi", "72", _bar(rsi_14=72.0), "trend_up", 0.75, True),
+    _Consumer("conf_rsi_short_lo", "28", _short(rsi_14=28.0), "trend_down", 0.75, True),
+    _Consumer("conf_rsi_short_hi", "60", _short(rsi_14=60.0), "trend_down", 0.75, True),
+    _Consumer("conf_rsi_long_os", "35", _bar(rsi_14=32.0), "trend_up", 0.25, True),
+    _Consumer("conf_rsi_short_ob", "65", _short(rsi_14=68.0), "trend_down", 0.25, True),
+    _Consumer("conf_rsi_long_ob", "70", _bar(rsi_14=72.0), "trend_up", 0.5, True),
+    _Consumer("conf_rsi_short_os", "30", _short(rsi_14=28.0), "trend_down", 0.5, True),
+    _Consumer(
+        "conf_rsi_conflict_long",
+        "40",
+        _bar(ema_20=120.0, ema_200=80.0, atr_14=6.0, rsi_14=35.0),
+        "chaotic",
+        0.25,
+        True,
+    ),
+    _Consumer(
+        "conf_rsi_conflict_short",
+        "60",
+        _short(ema_200=120.0, atr_14=6.0, rsi_14=65.0),
+        "chaotic",
+        0.25,
+        True,
+    ),
+    _Consumer("conf_insufficient", "0.2", _bar(close=None), "chaotic", 0.2, True),
+    _Consumer(
+        "conf_chaotic",
+        "0.5",
+        _bar(ema_20=120.0, ema_200=80.0, atr_14=8.0, rsi_14=20.0),
+        "chaotic",
+        0.5,
+        True,
+    ),
+    _Consumer(
+        "conf_range",
+        "0.2",
+        _bar(ema_20=100.5, ema_200=99.5, rsi_14=50.0),
+        "range",
+        0.2,
+        True,
+    ),
+)
 
 
 @pytest.mark.parametrize(("field", "legacy_name", "expected"), _DEFAULTS)
@@ -161,17 +248,78 @@ def test_cross_layer_env_does_not_change_snapshot(monkeypatch: pytest.MonkeyPatc
     assert analyze_snapshot(candle) == legacy.analyze_snapshot(candle)
 
 
-@pytest.mark.parametrize("spec", FLOAT_ENV_SPECS, ids=lambda spec: spec.field)
-def test_each_local_env_override_is_wired(spec: _FloatEnv) -> None:
-    candidate = _alternate(spec)
-    text = repr(candidate)
-    loaded = load_analyzer_settings({spec.env_name: text})
-    expect = DEFAULT_ANALYZER_SETTINGS
-    assert getattr(loaded, spec.field) == float(text)
-    for item in fields(expect):
+def test_consumer_cases_cover_every_float_env() -> None:
+    covered = {case.field for case in _CONSUMER_CASES}
+    assert covered | {"conf_no_stack"} == {spec.field for spec in FLOAT_ENV_SPECS}
+
+
+@pytest.mark.parametrize("case", _CONSUMER_CASES, ids=lambda case: case.field)
+def test_env_override_changes_snapshot_and_ladder(
+    case: _Consumer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = next(item for item in FLOAT_ENV_SPECS if item.field == case.field)
+    monkeypatch.setenv(spec.env_name, case.raw)
+    loaded = load_analyzer_settings()
+    assert getattr(loaded, spec.field) == float(case.raw)
+    for item in fields(DEFAULT_ANALYZER_SETTINGS):
         if item.name == spec.field:
             continue
-        assert getattr(loaded, item.name) == getattr(expect, item.name)
+        assert getattr(loaded, item.name) == getattr(DEFAULT_ANALYZER_SETTINGS, item.name)
+
+    baseline = analyze_snapshot(case.candle, settings=DEFAULT_ANALYZER_SETTINGS)
+    snap = analyze_snapshot(case.candle)
+    ladder = confidence_breakdown(case.candle)
+    base_ladder = confidence_breakdown(case.candle, settings=DEFAULT_ANALYZER_SETTINGS)
+    assert baseline["regime_state"] != case.regime or baseline["confidence_score"] != case.confidence
+    assert snap["regime_state"] == case.regime
+    assert snap["confidence_score"] == case.confidence
+    assert ladder["total"] == snap["confidence_score"]
+    assert ladder["regime"] == snap["regime_state"]
+    if case.steps_change:
+        assert ladder["steps"] != base_ladder["steps"]
+    else:
+        # conf_min / conf_max clamp the published total. The raw step deltas stay.
+        assert ladder["steps"] == base_ladder["steps"]
+        assert ladder["total"] != base_ladder["total"]
+
+
+def test_conf_no_stack_is_unreachable_for_finite_emas(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The else branch needs ema20 == ema200. That gap is 0, and a positive
+    # RANGE_EMA_PCT takes the range branch first. Non-finite EMAs are
+    # insufficient data and never reach it either. The override is still stored.
+    monkeypatch.setenv("JARVISE_ANALYZE_CONF_NO_STACK", "0.99")
+    loaded = load_analyzer_settings()
+    assert loaded.conf_no_stack == 0.99
+    assert loaded.range_ema_pct > 0
+    candles = (
+        _bar(),
+        _short(),
+        _bar(ema_20=100.5, ema_200=99.5, rsi_14=50.0),
+        _bar(ema_20=100.0, ema_200=100.0, rsi_14=50.0),
+        _bar(ema_20=120.0, ema_200=80.0, atr_14=8.0, rsi_14=20.0),
+        _bar(close=None),
+        _bar(ema_20=float("nan")),
+        _bar(ema_200=float("inf")),
+    )
+    for candle in candles:
+        snap = analyze_snapshot(candle)
+        assert snap == analyze_snapshot(candle, settings=DEFAULT_ANALYZER_SETTINGS)
+        ladder = confidence_breakdown(candle)
+        assert ladder["total"] == snap["confidence_score"]
+        assert ladder == confidence_breakdown(candle, settings=DEFAULT_ANALYZER_SETTINGS)
+
+    equal = _bar(ema_20=100.0, ema_200=100.0, rsi_14=50.0)
+    nudged = AnalyzerSettings(conf_no_stack=0.01)
+    via_settings = analyze_snapshot(equal, settings=nudged)
+    assert (
+        abs(float(equal["ema_20"]) - float(equal["ema_200"])) / float(equal["close"]) < nudged.range_ema_pct
+    )
+    assert via_settings["regime_state"] == "range"
+    assert via_settings["confidence_score"] == DEFAULT_ANALYZER_SETTINGS.conf_range
+    ranged = AnalyzerSettings(conf_range=0.2)
+    assert analyze_snapshot(equal, settings=ranged)["confidence_score"] == 0.2
+    assert confidence_breakdown(equal, settings=ranged)["total"] == 0.2
 
 
 @pytest.mark.parametrize(
@@ -394,3 +542,225 @@ def test_analyze_cli_confidence_default_and_help() -> None:
     action = next(item for item in parser._actions if "--confidence-threshold" in item.option_strings)
     assert action.default == 0.55
     assert action.help == "FLAT below this confidence (default: 0.55)"
+
+
+def test_compose_blank_values_stay_at_code_defaults(caplog: pytest.LogCaptureFixture) -> None:
+    blank = {spec.env_name: "" for spec in FLOAT_ENV_SPECS}
+    with caplog.at_level(logging.WARNING, logger="jarvise_analyze.settings"):
+        assert load_analyzer_settings(blank) == DEFAULT_ANALYZER_SETTINGS
+    assert caplog.records == []
+
+
+def test_defaults_pass_rsi_group_validation(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="jarvise_analyze.settings"):
+        built = AnalyzerSettings()
+    assert caplog.records == []
+    assert (
+        built.conf_rsi_long_os <= built.conf_rsi_long_lo <= built.conf_rsi_long_hi <= built.conf_rsi_long_ob
+    )
+    assert (
+        built.conf_rsi_short_os
+        <= built.conf_rsi_short_lo
+        <= built.conf_rsi_short_hi
+        <= built.conf_rsi_short_ob
+    )
+    assert built == DEFAULT_ANALYZER_SETTINGS
+
+
+def test_invalid_rsi_side_restores_the_whole_group(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="jarvise_analyze.settings"):
+        long_env = load_analyzer_settings(
+            {
+                "JARVISE_ANALYZE_CONF_RSI_LONG_OS": "80",
+                "JARVISE_ANALYZE_CONF_RSI_LONG_OB": "20",
+            }
+        )
+        long_again = load_analyzer_settings(
+            {
+                "JARVISE_ANALYZE_CONF_RSI_LONG_OS": "80",
+                "JARVISE_ANALYZE_CONF_RSI_LONG_OB": "20",
+            }
+        )
+    assert long_env == long_again
+    assert long_env.conf_rsi_long_os == 30.0
+    assert long_env.conf_rsi_long_lo == 45.0
+    assert long_env.conf_rsi_long_hi == 70.0
+    assert long_env.conf_rsi_long_ob == 75.0
+    assert long_env.conf_rsi_short_os == 25.0
+    assert long_env.conf_rsi_short_lo == 30.0
+    assert long_env.conf_rsi_short_hi == 55.0
+    assert long_env.conf_rsi_short_ob == 70.0
+    assert long_env.conf_rsi_long_os <= long_env.conf_rsi_long_lo
+    assert long_env.conf_rsi_long_hi <= long_env.conf_rsi_long_ob
+    for item in fields(long_env):
+        value = getattr(long_env, item.name)
+        if isinstance(value, float):
+            assert math.isfinite(value)
+    assert len([rec for rec in caplog.records if "CONF_RSI_LONG" in rec.getMessage()]) == 1
+
+    short_env = load_analyzer_settings(
+        {
+            "JARVISE_ANALYZE_CONF_RSI_SHORT_OS": "80",
+            "JARVISE_ANALYZE_CONF_RSI_SHORT_OB": "20",
+        }
+    )
+    assert short_env.conf_rsi_short_os == 25.0
+    assert short_env.conf_rsi_short_lo == 30.0
+    assert short_env.conf_rsi_short_hi == 55.0
+    assert short_env.conf_rsi_short_ob == 70.0
+    assert short_env.conf_rsi_long_os == 30.0
+    assert short_env.conf_rsi_long_ob == 75.0
+
+    # A valid OS/OB on the same side is not kept when the side chain is broken.
+    mixed = load_analyzer_settings(
+        {
+            "JARVISE_ANALYZE_CONF_RSI_LONG_OS": "20",
+            "JARVISE_ANALYZE_CONF_RSI_LONG_LO": "80",
+            "JARVISE_ANALYZE_CONF_RSI_LONG_HI": "40",
+            "JARVISE_ANALYZE_CONF_RSI_LONG_OB": "90",
+        }
+    )
+    assert mixed.conf_rsi_long_os == 30.0
+    assert mixed.conf_rsi_long_lo == 45.0
+    assert mixed.conf_rsi_long_hi == 70.0
+    assert mixed.conf_rsi_long_ob == 75.0
+
+
+def test_rsi_equal_bounds_are_accepted(caplog: pytest.LogCaptureFixture) -> None:
+    raw = {
+        "JARVISE_ANALYZE_CONF_RSI_LONG_OS": "40",
+        "JARVISE_ANALYZE_CONF_RSI_LONG_LO": "40",
+        "JARVISE_ANALYZE_CONF_RSI_LONG_HI": "40",
+        "JARVISE_ANALYZE_CONF_RSI_LONG_OB": "40",
+        "JARVISE_ANALYZE_CONF_RSI_SHORT_OS": "33",
+        "JARVISE_ANALYZE_CONF_RSI_SHORT_LO": "33",
+        "JARVISE_ANALYZE_CONF_RSI_SHORT_HI": "33",
+        "JARVISE_ANALYZE_CONF_RSI_SHORT_OB": "33",
+    }
+    with caplog.at_level(logging.WARNING, logger="jarvise_analyze.settings"):
+        loaded = load_analyzer_settings(raw)
+        built = AnalyzerSettings(
+            conf_rsi_long_os=40.0,
+            conf_rsi_long_lo=40.0,
+            conf_rsi_long_hi=40.0,
+            conf_rsi_long_ob=40.0,
+            conf_rsi_short_os=33.0,
+            conf_rsi_short_lo=33.0,
+            conf_rsi_short_hi=33.0,
+            conf_rsi_short_ob=33.0,
+        )
+    assert caplog.records == []
+    assert loaded.conf_rsi_long_os == loaded.conf_rsi_long_ob == 40.0
+    assert loaded.conf_rsi_short_os == loaded.conf_rsi_short_ob == 33.0
+    assert built == loaded
+
+
+def test_invalid_side_keeps_the_other_sides_overrides(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="jarvise_analyze.settings"):
+        loaded = load_analyzer_settings(
+            {
+                "JARVISE_ANALYZE_CONF_RSI_LONG_OS": "80",
+                "JARVISE_ANALYZE_CONF_RSI_LONG_OB": "20",
+                "JARVISE_ANALYZE_CONF_RSI_SHORT_LO": "40",
+                "JARVISE_ANALYZE_CONF_RSI_SHORT_HI": "50",
+            }
+        )
+        built = AnalyzerSettings(
+            conf_rsi_long_os=80.0,
+            conf_rsi_long_ob=20.0,
+            conf_rsi_short_lo=40.0,
+            conf_rsi_short_hi=50.0,
+        )
+    assert loaded.conf_rsi_long_os == 30.0
+    assert loaded.conf_rsi_long_lo == 45.0
+    assert loaded.conf_rsi_long_hi == 70.0
+    assert loaded.conf_rsi_long_ob == 75.0
+    assert loaded.conf_rsi_short_os == 25.0
+    assert loaded.conf_rsi_short_lo == 40.0
+    assert loaded.conf_rsi_short_hi == 50.0
+    assert loaded.conf_rsi_short_ob == 70.0
+    assert built == loaded
+    assert any("CONF_RSI_LONG" in rec.getMessage() for rec in caplog.records)
+
+
+def test_conflict_rsi_stays_inside_zero_to_one_hundred(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="jarvise_analyze.settings"):
+        edges = load_analyzer_settings(
+            {
+                "JARVISE_ANALYZE_CONF_RSI_CONFLICT_LONG": "0",
+                "JARVISE_ANALYZE_CONF_RSI_CONFLICT_SHORT": "100",
+            }
+        )
+        rejected = load_analyzer_settings({"JARVISE_ANALYZE_CONF_RSI_CONFLICT_LONG": "101"})
+        high = AnalyzerSettings(conf_rsi_conflict_long=101.0)
+        low = AnalyzerSettings(conf_rsi_conflict_short=-0.1)
+        missing = AnalyzerSettings(conf_rsi_conflict_long=float("nan"))
+    assert edges.conf_rsi_conflict_long == 0.0
+    assert edges.conf_rsi_conflict_short == 100.0
+    assert rejected.conf_rsi_conflict_long == 30.0
+    assert high.conf_rsi_conflict_long == 30.0
+    assert low.conf_rsi_conflict_short == 70.0
+    assert missing.conf_rsi_conflict_long == 30.0
+    assert math.isfinite(high.conf_rsi_conflict_long)
+    assert math.isfinite(missing.conf_rsi_conflict_long)
+
+
+def test_non_finite_rsi_group_restores_defaults() -> None:
+    built = AnalyzerSettings(conf_rsi_long_os=float("nan"), conf_rsi_long_ob=20.0)
+    assert built.conf_rsi_long_os == 30.0
+    assert built.conf_rsi_long_lo == 45.0
+    assert built.conf_rsi_long_hi == 70.0
+    assert built.conf_rsi_long_ob == 75.0
+    assert (
+        built.conf_rsi_long_os <= built.conf_rsi_long_lo <= built.conf_rsi_long_hi <= built.conf_rsi_long_ob
+    )
+    clamped = AnalyzerSettings(conf_min=float("nan"), conf_max=0.2)
+    assert clamped.conf_min == 0.05
+    assert clamped.conf_max == 0.95
+    assert math.isfinite(clamped.conf_min) and math.isfinite(clamped.conf_max)
+
+
+def test_compose_forwards_analyzer_local_env_only() -> None:
+    root = Path(__file__).resolve().parents[1]
+    doc = yaml.safe_load((root / "docker-compose.yml").read_text(encoding="utf-8"))
+    capable = [spec.env_name for spec in FLOAT_ENV_SPECS] + [MTF_ENV, HTF_ENV]
+    for service in ("jobs", "web"):
+        env = _compose_env(doc, service)
+        for name in capable:
+            assert name in env, f"{service} is missing {name}"
+        for spec in FLOAT_ENV_SPECS:
+            assert env[spec.env_name] == f"${{{spec.env_name}:-}}"
+        assert env[MTF_ENV] == "${JARVISE_ANALYZE_MTF:-true}"
+        assert env[HTF_ENV] == "${JARVISE_ANALYZE_HTF:-1d}"
+        for name in UNWIRED_ENV_NAMES:
+            assert name not in env
+    for service, body in doc["services"].items():
+        if service in {"jobs", "web"}:
+            continue
+        env = body.get("environment") or []
+        text = "\n".join(env) if isinstance(env, list) else str(env)
+        for spec in FLOAT_ENV_SPECS:
+            assert spec.env_name not in text, service
+        for name in UNWIRED_ENV_NAMES:
+            assert name not in text, service
+    assert "JARVISE_ANALYZE_" not in (root / "docker-compose.prod.yml").read_text(encoding="utf-8")
+    for path in (root / "infra").rglob("*"):
+        if path.suffix not in {".yml", ".yaml"}:
+            continue
+        assert "JARVISE_ANALYZE_" not in path.read_text(encoding="utf-8"), path
+
+
+def _compose_env(doc: dict[str, object], service: str) -> dict[str, str]:
+    services = doc["services"]
+    assert isinstance(services, dict)
+    body = services[service]
+    assert isinstance(body, dict)
+    raw = body["environment"]
+    assert isinstance(raw, list)
+    parsed: dict[str, str] = {}
+    for item in raw:
+        assert isinstance(item, str)
+        key, sep, value = item.partition("=")
+        assert sep == "="
+        parsed[key] = value
+    return parsed
