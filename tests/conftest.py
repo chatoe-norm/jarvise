@@ -199,14 +199,17 @@ def _no_entry_bar_15m_network(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(trail_advice, "_ENTRY_BAR_FETCH", lambda *_a, **_k: [])
 
 
-# Operator overrides for the 10-minute quick registration window and the Hermes
-# isolation CONNECT read. Cleared for every test so a shell export cannot change
-# a default assertion. A test that needs a value calls monkeypatch.setenv in the
-# test body, which runs after this fixture. Nothing else is removed.
+# Operator overrides for the 10-minute quick registration window, the Hermes
+# isolation CONNECT read, and the assist idea caps. Cleared for every test so a
+# shell export cannot change a default assertion. A test that needs a value
+# calls monkeypatch.setenv in the test body, which runs after this fixture.
+# Nothing else is removed.
 _OPERATOR_DEFAULT_ENV = (
     "JARVISE_QUICK_REG_TTL_MS",
     "JARVISE_HERMES_ISO_CONNECT_READ_MAX",
     "JARVISE_HERMES_ISO_CONNECT_TIMEOUT_S",
+    "JARVISE_ASSIST_MAX_OPEN_IDEAS",
+    "JARVISE_QUICK_SAME_SIDE_CAP",
 )
 
 

@@ -827,7 +827,7 @@ def run_assist_morning(
             )
         )
 
-    # Only open positions consume the 2-idea / 2x-risk caps (held peers do not).
+    # Only open positions consume the idea-count / 2x-risk caps (held peers do not).
     existing = build_existing_ideas(
         conn,
         positions=open_positions,

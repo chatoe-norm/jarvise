@@ -34,6 +34,7 @@ from jarvise_assist.quick_config import (
     quick_config_active_warnings,
     quick_config_advice,
     quick_config_history,
+    registry_code_default,
     reset_quick_config,
     resolve_entry,
     set_quick_config,
@@ -213,7 +214,7 @@ def _phase_suffix(entry: ConfigEntry) -> str:
 
 def _parse_example(entry: ConfigEntry) -> str:
     """Example value that round-trips through ``parse_value`` (not display-with-unit)."""
-    return canonical_string(entry.key, entry.default)
+    return canonical_string(entry.key, registry_code_default(entry))
 
 
 def render_group(conn: Any, group: str, *, now_ms: int) -> tuple[str, dict[str, Any]]:
@@ -226,7 +227,11 @@ def render_group(conn: Any, group: str, *, now_ms: int) -> tuple[str, dict[str, 
             continue
         val = view.values[entry.key]
         shown = _fmt_display(entry, val)
-        mark = " ✓" if canonical_string(entry.key, val) == canonical_string(entry.key, entry.default) else ""
+        mark = (
+            " ✓"
+            if canonical_string(entry.key, val) == canonical_string(entry.key, registry_code_default(entry))
+            else ""
+        )
         btn = f"{entry.alias} {shown}{mark}"
         lines.append(f"· {entry.alias} {shown}{_phase_suffix(entry)}")
         rows.append([{"text": btn, "callback_data": _cb(f"qc:k:{entry.alias}")}])
@@ -279,7 +284,7 @@ def render_key(conn: Any, alias: str, *, now_ms: int) -> tuple[str, dict[str, An
     lines = [
         f"⚙️ {entry.alias} — {entry.label_th}",
         f"ค่า: {_fmt_display(entry, val)}",
-        f"เริ่มต้น: {_fmt_display(entry, entry.default)}",
+        f"เริ่มต้น: {_fmt_display(entry, registry_code_default(entry))}",
         f"ขอบเขต: {_bounds_th(entry)}",
         entry.meaning_th + _phase_suffix(entry),
     ]
@@ -581,7 +586,7 @@ def handle_reset(
         changes = []
         for entry in QUICK_CONFIG:
             old = view.values[entry.key]
-            new = entry.default
+            new = registry_code_default(entry)
             if canonical_string(entry.key, old) != canonical_string(entry.key, new):
                 changes.append((entry.key, old, new))
         if not changes:
@@ -635,7 +640,7 @@ def handle_reset(
     return apply_quick_config_change(
         conn,
         target.alias,
-        canonical_string(target.key, target.default),
+        canonical_string(target.key, registry_code_default(target)),
         send=send,
         now_ms=now_ms,
         confirmed=confirmed,
@@ -694,7 +699,7 @@ def handle_quick_config_callback(
         return apply_quick_config_change(
             conn,
             entry.alias,
-            canonical_string(entry.key, entry.default),
+            canonical_string(entry.key, registry_code_default(entry)),
             send=send,
             now_ms=now_ms,
             confirmed=False,
