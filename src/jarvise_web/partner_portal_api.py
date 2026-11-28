@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import base64
 import importlib
+import json
 import logging
 import os
 import secrets
@@ -13,6 +13,9 @@ from typing import Any
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
+from webauthn import verify_authentication_response, verify_registration_response
+from webauthn.helpers import base64url_to_bytes, bytes_to_base64url, parse_authentication_credential_json
+from webauthn.helpers.cose import COSEAlgorithmIdentifier
 
 from jarvise_assist import partner_portal as portal
 from jarvise_assist import partner_profile as profile
@@ -37,6 +40,18 @@ _SLIP_MAX_BYTES = 5 * 1024 * 1024
 _SLIP_TYPES = frozenset({"image/jpeg", "image/png", "image/webp", "application/pdf"})
 _RATE_WINDOW_MS = 3_600_000
 _signup_hits: dict[str, list[int]] = {}
+_PASSKEY_COOKIE = "jv_partner_passkey_challenge"
+
+
+def _rp_id() -> str:
+    return (os.environ.get("JARVISE_PARTNER_RP_ID") or "normfintech.cloud").strip()
+
+
+def _top_level_credential(credential: Any) -> None:
+    """The partner UI only uses top-level WebAuthn ceremonies."""
+    data = json.loads(base64url_to_bytes(credential["response"]["clientDataJSON"]))
+    if data.get("crossOrigin", False) is not False:
+        raise ValueError("cross_origin_credential")
 
 
 def _db_path() -> Path:
@@ -403,7 +418,8 @@ async def partner_login(request: Request) -> JSONResponse:
 def partner_logout(request: Request) -> JSONResponse:
     conn = open_db(_db_path())
     try:
-        auth.revoke_session(conn, _session_token(request))
+        with transaction(conn):
+            auth.revoke_session(conn, _session_token(request))
     finally:
         conn.close()
     resp = _json({"ok": True})
@@ -727,6 +743,13 @@ def partner_totp_setup(request: Request) -> JSONResponse:
             return _json({"ok": False, "reason": "totp_key"}, status_code=503)
         recovery = secrets.token_hex(8)
         with transaction(conn):
+            account = auth.get_web_account(conn, str(row["id"]))
+            if account is None:
+                return _json({"ok": False, "reason": "login_required"}, status_code=401)
+            # Factor replacement needs its own authenticated recovery flow. Setup
+            # must never disable or disclose an already enabled factor.
+            if int(account["totp_enabled"] or 0) == 1:
+                return _json({"ok": False, "reason": "totp_already_enabled"}, status_code=409)
             conn.execute(
                 """
                 UPDATE partner_web_account
@@ -749,16 +772,16 @@ async def partner_totp_enable(request: Request) -> JSONResponse:
     conn = open_db(_db_path())
     try:
         row = _require_partner(request, conn)
-        account = auth.get_web_account(conn, str(row["id"]))
-        if account is None or not account["totp_secret_enc"]:
-            return _json({"ok": False, "reason": "totp_not_started"}, status_code=400)
-        try:
-            secret = auth.decrypt_totp_secret(bytes(account["totp_secret_enc"]))
-        except Exception:  # noqa: BLE001
-            return _json({"ok": False, "reason": "totp_key"}, status_code=503)
-        if not auth.verify_totp(secret, str(body.get("totp") or "")):
-            return _json({"ok": False, "reason": "bad_totp"}, status_code=400)
         with transaction(conn):
+            account = auth.get_web_account(conn, str(row["id"]))
+            if account is None or not account["totp_secret_enc"]:
+                return _json({"ok": False, "reason": "totp_not_started"}, status_code=400)
+            try:
+                secret = auth.decrypt_totp_secret(bytes(account["totp_secret_enc"]))
+            except Exception:  # noqa: BLE001
+                return _json({"ok": False, "reason": "totp_key"}, status_code=503)
+            if not auth.verify_totp(secret, str(body.get("totp") or "")):
+                return _json({"ok": False, "reason": "bad_totp"}, status_code=400)
             conn.execute(
                 """
                 UPDATE partner_web_account
@@ -774,7 +797,7 @@ async def partner_totp_enable(request: Request) -> JSONResponse:
 
 @router.post("/passkey/register/options")
 def partner_passkey_register_options(request: Request) -> JSONResponse:
-    """Return a WebAuthn challenge. Browser completes create(); finish endpoint stores credential."""
+    """Return options for a discoverable, user-verified credential."""
     conn = open_db(_db_path())
     try:
         row = _require_partner(request, conn)
@@ -786,16 +809,15 @@ def partner_passkey_register_options(request: Request) -> JSONResponse:
             partner_id=str(row["id"]),
             now_ms=auth.now_ms(),
         )
-        rp_id = (os.environ.get("JARVISE_PARTNER_RP_ID") or "normfintech.cloud").strip()
         return _json(
             {
                 "ok": True,
                 "challenge_id": cid,
                 "publicKey": {
                     "challenge": challenge,
-                    "rp": {"name": "NormFintech", "id": rp_id},
+                    "rp": {"name": "NormFintech", "id": _rp_id()},
                     "user": {
-                        "id": str(row["id"]),
+                        "id": bytes_to_base64url(str(row["id"]).encode()),
                         "name": str(row["name"]),
                         "displayName": str(row["name"]),
                     },
@@ -807,8 +829,10 @@ def partner_passkey_register_options(request: Request) -> JSONResponse:
                     "authenticatorSelection": {
                         "authenticatorAttachment": "platform",
                         "userVerification": "required",
-                        "residentKey": "preferred",
+                        "residentKey": "required",
+                        "requireResidentKey": True,
                     },
+                    "attestation": "none",
                 },
             }
         )
@@ -827,29 +851,42 @@ async def partner_passkey_register_finish(request: Request) -> JSONResponse:
         )
         if challenge is None or str(challenge["partner_id"]) != str(row["id"]):
             return _json({"ok": False, "reason": "bad_challenge"}, status_code=400)
-        credential_id = str(body.get("credential_id") or "").strip()
-        public_key_b64 = str(body.get("public_key") or "").strip()
-        if not credential_id or not public_key_b64:
-            return _json({"ok": False, "reason": "bad_credential"}, status_code=400)
+        credential = body.get("credential")
         try:
-            public_key = base64.urlsafe_b64decode(public_key_b64 + "==")
+            _top_level_credential(credential)
+            verified = verify_registration_response(
+                credential=credential,
+                expected_challenge=base64url_to_bytes(str(challenge["challenge"])),
+                expected_rp_id=_rp_id(),
+                expected_origin=_cors_origin(),
+                require_user_presence=True,
+                require_user_verification=True,
+                supported_pub_key_algs=[
+                    COSEAlgorithmIdentifier.ECDSA_SHA_256,
+                    COSEAlgorithmIdentifier.RSASSA_PKCS1_v1_5_SHA_256,
+                ],
+            )
         except Exception:  # noqa: BLE001
             return _json({"ok": False, "reason": "bad_credential"}, status_code=400)
-        transports = body.get("transports")
-        transport_s = ",".join(str(t) for t in transports) if isinstance(transports, list) else None
         with transaction(conn):
+            if conn.execute(
+                "SELECT 1 FROM partner_web_passkey WHERE credential_id = ?",
+                (bytes_to_base64url(verified.credential_id),),
+            ).fetchone():
+                return _json({"ok": False, "reason": "credential_exists"}, status_code=409)
             conn.execute(
                 """
                 INSERT INTO partner_web_passkey (
-                    id, partner_id, credential_id, public_key, sign_count, transports, created_at_ms
-                ) VALUES (?, ?, ?, ?, 0, ?, ?)
+                    id, partner_id, credential_id, public_key, sign_count, created_at_ms, verified_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     f"pk_{secrets.token_hex(8)}",
                     str(row["id"]),
-                    credential_id,
-                    public_key,
-                    transport_s,
+                    bytes_to_base64url(verified.credential_id),
+                    verified.credential_public_key,
+                    verified.sign_count,
+                    auth.now_ms(),
                     auth.now_ms(),
                 ),
             )
@@ -860,82 +897,95 @@ async def partner_passkey_register_finish(request: Request) -> JSONResponse:
 
 @router.post("/passkey/login/options")
 async def partner_passkey_login_options(request: Request) -> JSONResponse:
-    body = await request.json()
-    email = auth.normalize_email(str(body.get("email") or ""))
+    # Discoverable credentials let the authenticator choose the account without
+    # publishing credential IDs or revealing whether an email is registered.
     conn = open_db(_db_path())
     try:
-        account = None
-        if email:
-            account = conn.execute(
-                "SELECT * FROM partner_web_account WHERE email = ?",
-                (email,),
-            ).fetchone()
-        allow: list[dict[str, Any]] = []
-        partner_id = None if account is None else str(account["partner_id"])
-        if partner_id is not None:
-            for pk_row in conn.execute(
-                "SELECT credential_id, transports FROM partner_web_passkey WHERE partner_id = ?",
-                (partner_id,),
-            ):
-                item: dict[str, Any] = {
-                    "type": "public-key",
-                    "id": str(pk_row["credential_id"]),
-                }
-                if pk_row["transports"]:
-                    item["transports"] = str(pk_row["transports"]).split(",")
-                allow.append(item)
         challenge = secrets.token_urlsafe(32)
         cid = auth.store_challenge(
             conn,
             kind="passkey_auth",
             challenge=challenge,
-            partner_id=partner_id,
+            partner_id=None,
             now_ms=auth.now_ms(),
         )
-        rp_id = (os.environ.get("JARVISE_PARTNER_RP_ID") or "normfintech.cloud").strip()
-        return _json(
+        resp = _json(
             {
                 "ok": True,
                 "challenge_id": cid,
                 "publicKey": {
                     "challenge": challenge,
                     "timeout": 60000,
-                    "rpId": rp_id,
+                    "rpId": _rp_id(),
                     "userVerification": "required",
-                    "allowCredentials": allow,
+                    "allowCredentials": [],
                 },
             }
         )
+        resp.set_cookie(
+            _PASSKEY_COOKIE,
+            cid,
+            httponly=True,
+            secure=_cookie_secure(),
+            samesite="strict",
+            max_age=auth.CHALLENGE_TTL_MS // 1000,
+            path="/api/partner/passkey/login",
+        )
+        return resp
     finally:
         conn.close()
 
 
 @router.post("/passkey/login/finish")
 async def partner_passkey_login_finish(request: Request) -> JSONResponse:
-    """Finish passkey login after browser assertion.
-
-    Full attestation crypto is deferred: credential must exist for the partner
-    and the challenge must be fresh. Production harden with webauthn verify.
-    """
+    """Issue a session only after verifying a fresh browser-bound assertion."""
     body = await request.json()
+    cid = str(body.get("challenge_id") or "")
+    if not cid or not secrets.compare_digest(
+        str(request.cookies.get(_PASSKEY_COOKIE) or "").encode(), cid.encode()
+    ):
+        return _json({"ok": False, "reason": "bad_challenge"}, status_code=400)
     conn = open_db(_db_path())
     try:
-        challenge = auth.take_challenge(
-            conn, str(body.get("challenge_id") or ""), kind="passkey_auth", now_ms=auth.now_ms()
-        )
+        challenge = auth.take_challenge(conn, cid, kind="passkey_auth", now_ms=auth.now_ms())
         if challenge is None:
             return _json({"ok": False, "reason": "bad_challenge"}, status_code=400)
-        credential_id = str(body.get("credential_id") or "").strip()
-        pk_row = conn.execute(
-            "SELECT * FROM partner_web_passkey WHERE credential_id = ?",
-            (credential_id,),
-        ).fetchone()
-        if pk_row is None:
-            return _json({"ok": False, "reason": "bad_credentials"}, status_code=401)
-        if challenge["partner_id"] is not None and str(challenge["partner_id"]) != str(pk_row["partner_id"]):
+        credential = body.get("credential")
+        try:
+            _top_level_credential(credential)
+            parsed = parse_authentication_credential_json(credential)
+        except Exception:  # noqa: BLE001
             return _json({"ok": False, "reason": "bad_credentials"}, status_code=401)
         with transaction(conn):
+            pk_row = conn.execute(
+                "SELECT * FROM partner_web_passkey WHERE credential_id = ? AND verified_at_ms IS NOT NULL",
+                (parsed.id,),
+            ).fetchone()
+            if pk_row is None:
+                return _json({"ok": False, "reason": "bad_credentials"}, status_code=401)
+            try:
+                # With no allow-list, a discoverable credential must identify
+                # the same user handle that was supplied during registration.
+                if parsed.response.user_handle != str(pk_row["partner_id"]).encode():
+                    raise ValueError("wrong_user_handle")
+                verified = verify_authentication_response(
+                    credential=parsed,
+                    expected_challenge=base64url_to_bytes(str(challenge["challenge"])),
+                    expected_rp_id=_rp_id(),
+                    expected_origin=_cors_origin(),
+                    credential_public_key=bytes(pk_row["public_key"]),
+                    credential_current_sign_count=int(pk_row["sign_count"]),
+                    require_user_verification=True,
+                )
+            except Exception:  # noqa: BLE001
+                return _json({"ok": False, "reason": "bad_credentials"}, status_code=401)
+            conn.execute(
+                "UPDATE partner_web_passkey SET sign_count = ? WHERE id = ?",
+                (verified.new_sign_count, pk_row["id"]),
+            )
             token = auth.create_session(conn, str(pk_row["partner_id"]), now_ms=auth.now_ms())
-        return _json({"ok": True, "partner_id": str(pk_row["partner_id"])}, token=token)
+        resp = _json({"ok": True, "partner_id": str(pk_row["partner_id"])}, token=token)
+        resp.delete_cookie(_PASSKEY_COOKIE, path="/api/partner/passkey/login")
+        return resp
     finally:
         conn.close()

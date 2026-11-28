@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import os
+import struct
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import cbor2
 import pytest
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
 
 from jarvise_assist import partner_portal as portal
 from jarvise_assist import partner_store as ps
 from jarvise_assist import partner_web_auth as auth
-from jarvise_ingest.db import SCHEMA_VERSION, open_db, schema_version
+from jarvise_ingest.db import SCHEMA_VERSION, open_db, schema_version, transaction
 from jarvise_web.app import app
 
 NOW = 1_700_000_000_000
@@ -22,8 +28,11 @@ NOW = 1_700_000_000_000
 
 @pytest.fixture(autouse=True)
 def _reset_portal_caches() -> None:
+    from jarvise_web import partner_portal_api
+
     portal.reset_value_cache()
     portal.reset_guard_cache()
+    partner_portal_api._signup_hits.clear()
 
 
 @pytest.fixture()
@@ -45,7 +54,7 @@ def client(web_key: None, tmp_path: Path) -> TestClient:
 
 def test_schema_version_includes_partner_web(tmp_path: Path) -> None:
     conn = open_db(tmp_path / "v.db")
-    assert SCHEMA_VERSION == 41
+    assert SCHEMA_VERSION == 42
     assert schema_version(conn) == SCHEMA_VERSION
     cols = {row[1] for row in conn.execute("PRAGMA table_info(partner_request)").fetchall()}
     assert "deposit_thb_satang" in cols
@@ -340,6 +349,370 @@ def test_totp_roundtrip() -> None:
     secret = auth.new_totp_secret()
     code = auth.totp_code(secret, for_ms=NOW)
     assert auth.verify_totp(secret, code, for_ms=NOW)
+
+
+def _signup_auth(client: TestClient, email: str = "secure@example.com") -> str:
+    resp = client.post(
+        "/api/partner/signup",
+        json={
+            "name": email.split("@", 1)[0],
+            "email": email,
+            "password": "password1234",
+            "accept_terms": True,
+            "accept_privacy": True,
+            "terms_version": auth.TERMS_VERSION,
+            "privacy_version": auth.PRIVACY_VERSION,
+        },
+    )
+    assert resp.status_code == 200
+    return str(resp.json()["partner_id"])
+
+
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+class _Authenticator:
+    """Software WebAuthn authenticator; no verifier mocks or network calls."""
+
+    def __init__(self, partner_id: str) -> None:
+        self.partner_id = partner_id
+        self.key = ec.generate_private_key(ec.SECP256R1())
+        self.credential_id = os.urandom(32)
+
+    def response(
+        self, options: dict[str, Any], *, register: bool = False, mutation: str = "", counter: int = 1
+    ) -> dict[str, Any]:
+        challenge = options["publicKey"]["challenge"]
+        cd = {
+            "type": "webauthn.create" if register else "webauthn.get",
+            "challenge": challenge,
+            "origin": "https://normfintech.cloud",
+            "crossOrigin": False,
+        }
+        if mutation == "challenge":
+            cd["challenge"] = _b64(os.urandom(32))
+        if mutation == "origin":
+            cd["origin"] = "https://untrusted.example"
+        if mutation == "type":
+            cd["type"] = "webauthn.get" if register else "webauthn.create"
+        if mutation == "cross_origin":
+            cd["crossOrigin"] = True
+        client_data = json.dumps(cd).encode()
+        rp = "wrong.example" if mutation == "rp" else "normfintech.cloud"
+        flags = 0x05
+        if mutation == "uv":
+            flags &= ~0x04
+        if mutation == "up":
+            flags &= ~0x01
+        if register:
+            flags |= 0x40
+        auth_data = hashlib.sha256(rp.encode()).digest() + bytes([flags]) + struct.pack(">I", counter)
+        if register:
+            pub = self.key.public_key().public_numbers()
+            cose = cbor2.dumps(
+                {1: 2, 3: -7, -1: 1, -2: pub.x.to_bytes(32, "big"), -3: pub.y.to_bytes(32, "big")}
+            )
+            auth_data += bytes(16) + struct.pack(">H", len(self.credential_id)) + self.credential_id + cose
+        signature = self.key.sign(auth_data + hashlib.sha256(client_data).digest(), ec.ECDSA(hashes.SHA256()))
+        if mutation == "signature":
+            signature = signature[:-1] + bytes([signature[-1] ^ 1])
+        response: dict[str, Any] = {"clientDataJSON": _b64(client_data)}
+        if register:
+            response["attestationObject"] = _b64(
+                cbor2.dumps(
+                    {
+                        "fmt": "packed",
+                        "authData": auth_data,
+                        "attStmt": {"alg": -7, "sig": signature},
+                    }
+                )
+            )
+        else:
+            response.update(
+                authenticatorData=_b64(auth_data),
+                signature=_b64(signature),
+                userHandle=_b64(self.partner_id.encode()),
+            )
+            if mutation == "user_handle":
+                response["userHandle"] = _b64(b"another-partner")
+            if mutation == "missing_handle":
+                response.pop("userHandle")
+        credential = {
+            "id": _b64(self.credential_id),
+            "rawId": _b64(self.credential_id),
+            "type": "public-key",
+            "response": response,
+        }
+        if mutation == "raw_id":
+            credential["rawId"] = _b64(b"different-id")
+        return {"challenge_id": options["challenge_id"], "credential": credential}
+
+
+def _register_passkey(client: TestClient, pid: str) -> _Authenticator:
+    device = _Authenticator(pid)
+    opt = client.post("/api/partner/passkey/register/options", json={}).json()
+    assert opt["publicKey"]["user"]["id"] == _b64(pid.encode())
+    assert opt["publicKey"]["authenticatorSelection"]["residentKey"] == "required"
+    resp = client.post(
+        "/api/partner/passkey/register/finish", json=device.response(opt, register=True, counter=0)
+    )
+    assert resp.status_code == 200, resp.text
+    return device
+
+
+def test_logout_revokes_captured_cookie_and_preserves_other_sessions(client: TestClient) -> None:
+    pid = _signup_auth(client)
+    captured = client.cookies.get(auth.SESSION_COOKIE)
+    other = TestClient(app)
+    assert (
+        other.post(
+            "/api/partner/login", json={"email": "secure@example.com", "password": "password1234"}
+        ).status_code
+        == 200
+    )
+    assert client.post("/api/partner/logout").status_code == 200
+    assert auth.SESSION_COOKIE not in client.cookies
+    replay = TestClient(app)
+    assert (
+        replay.get("/api/partner/me", headers={"Cookie": f"{auth.SESSION_COOKIE}={captured}"}).status_code
+        == 401
+    )
+    assert other.get("/api/partner/me").status_code == 200
+    conn = open_db(Path(os.environ["JARVISE_DB"]))
+    assert auth.partner_from_session(conn, str(captured), now_ms=auth.now_ms()) is None
+    assert (
+        conn.execute("SELECT count(*) FROM partner_web_session WHERE partner_id = ?", (pid,)).fetchone()[0]
+        == 1
+    )
+    conn.close()
+
+
+def test_totp_enabled_factor_cannot_be_reset(client: TestClient) -> None:
+    pid = _signup_auth(client)
+    setup = client.post("/api/partner/totp/setup").json()
+    assert setup["ok"]
+    assert client.post("/api/partner/totp/enable", json={"totp": "bad"}).status_code == 400
+    code = auth.totp_code(setup["secret"])
+    assert client.post("/api/partner/totp/enable", json={"totp": code}).status_code == 200
+    conn = open_db(Path(os.environ["JARVISE_DB"]))
+    before = dict(auth.get_web_account(conn, pid))
+    conn.close()
+    refused = client.post("/api/partner/totp/setup", json={})
+    assert refused.status_code == 409
+    assert refused.json() == {"ok": False, "reason": "totp_already_enabled"}
+    conn = open_db(Path(os.environ["JARVISE_DB"]))
+    after = dict(auth.get_web_account(conn, pid))
+    assert after == before
+    assert auth.verify_totp(auth.decrypt_totp_secret(bytes(after["totp_secret_enc"])), code)
+    conn.close()
+
+
+def test_register_rejects_unverified_key_and_login_id_only(client: TestClient) -> None:
+    pid = _signup_auth(client)
+    opt = client.post("/api/partner/passkey/register/options", json={}).json()
+    legacy = {
+        "challenge_id": opt["challenge_id"],
+        "credential_id": _b64(b"unverified"),
+        "public_key": _b64(b"arbitrary-key"),
+    }
+    assert client.post("/api/partner/passkey/register/finish", json=legacy).status_code == 400
+    device = _register_passkey(client, pid)
+    client.post("/api/partner/logout")
+    opt = client.post("/api/partner/passkey/login/options", json={"email": "secure@example.com"}).json()
+    assert opt["publicKey"]["allowCredentials"] == []
+    resp = client.post(
+        "/api/partner/passkey/login/finish",
+        json={"challenge_id": opt["challenge_id"], "credential_id": _b64(device.credential_id)},
+    )
+    assert resp.status_code == 401
+    assert auth.SESSION_COOKIE not in client.cookies
+    assert client.get("/api/partner/me").status_code == 401
+
+
+@pytest.mark.parametrize(
+    "mutation", ["challenge", "origin", "rp", "uv", "up", "type", "cross_origin", "signature", "raw_id"]
+)
+def test_registration_verifies_ceremony(client: TestClient, mutation: str) -> None:
+    pid = _signup_auth(client)
+    device = _Authenticator(pid)
+    opt = client.post("/api/partner/passkey/register/options", json={}).json()
+    payload = device.response(opt, register=True, mutation=mutation)
+    assert client.post("/api/partner/passkey/register/finish", json=payload).status_code == 400
+    assert (
+        client.post("/api/partner/passkey/register/finish", json=payload).json()["reason"] == "bad_challenge"
+    )
+    conn = open_db(Path(os.environ["JARVISE_DB"]))
+    assert conn.execute("SELECT count(*) FROM partner_web_passkey").fetchone()[0] == 0
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "challenge",
+        "origin",
+        "rp",
+        "uv",
+        "up",
+        "type",
+        "cross_origin",
+        "signature",
+        "raw_id",
+        "user_handle",
+        "missing_handle",
+    ],
+)
+def test_login_verifies_assertion(client: TestClient, mutation: str) -> None:
+    device = _register_passkey(client, _signup_auth(client))
+    client.post("/api/partner/logout")
+    opt = client.post("/api/partner/passkey/login/options", json={}).json()
+    resp = client.post("/api/partner/passkey/login/finish", json=device.response(opt, mutation=mutation))
+    assert resp.status_code == 401
+    assert auth.SESSION_COOKIE not in client.cookies
+    assert client.get("/api/partner/me").status_code == 401
+    conn = open_db(Path(os.environ["JARVISE_DB"]))
+    assert conn.execute("SELECT count(*) FROM partner_web_session").fetchone()[0] == 0
+    assert conn.execute("SELECT sign_count FROM partner_web_passkey").fetchone()[0] == 0
+    conn.close()
+
+
+def test_passkey_roundtrip_replay_and_counter(client: TestClient) -> None:
+    device = _register_passkey(client, _signup_auth(client))
+    client.post("/api/partner/logout")
+    opt = client.post("/api/partner/passkey/login/options", json={}).json()
+    payload = device.response(opt)
+    assert client.post("/api/partner/passkey/login/finish", json=payload).status_code == 200
+    assert client.get("/api/partner/me").status_code == 200
+    assert client.post("/api/partner/passkey/login/finish", json=payload).status_code == 400
+    client.post("/api/partner/logout")
+    opt = client.post("/api/partner/passkey/login/options", json={}).json()
+    assert (
+        client.post("/api/partner/passkey/login/finish", json=device.response(opt, counter=1)).status_code
+        == 401
+    )
+    opt = client.post("/api/partner/passkey/login/options", json={}).json()
+    assert (
+        client.post("/api/partner/passkey/login/finish", json=device.response(opt, counter=2)).status_code
+        == 200
+    )
+
+
+def test_passkey_login_bound_to_browser_and_expires(client: TestClient, monkeypatch: Any) -> None:
+    device = _register_passkey(client, _signup_auth(client))
+    client.post("/api/partner/logout")
+    opt = client.post("/api/partner/passkey/login/options", json={}).json()
+    payload = device.response(opt)
+    other = TestClient(app)
+    assert other.post("/api/partner/passkey/login/finish", json=payload).status_code == 400
+    later = auth.now_ms() + auth.CHALLENGE_TTL_MS + 1
+    monkeypatch.setattr(auth, "now_ms", lambda: later)
+    assert client.post("/api/partner/passkey/login/finish", json=payload).status_code == 400
+    assert auth.SESSION_COOKIE not in client.cookies
+
+
+def test_login_options_do_not_disclose_credentials(client: TestClient) -> None:
+    device = _register_passkey(client, _signup_auth(client))
+    client.post("/api/partner/logout")
+    for email in ("secure@example.com", "unregistered@example.com", ""):
+        resp = client.post("/api/partner/passkey/login/options", json={"email": email})
+        assert resp.status_code == 200
+        assert resp.json()["publicKey"]["allowCredentials"] == []
+        assert _b64(device.credential_id) not in resp.text
+        assert "HttpOnly" in resp.headers["set-cookie"]
+        assert "SameSite=strict" in resp.headers["set-cookie"]
+
+
+def test_registration_is_account_bound_and_duplicates_refused(client: TestClient) -> None:
+    pid = _signup_auth(client)
+    device = _Authenticator(pid)
+    opt = client.post("/api/partner/passkey/register/options", json={}).json()
+    payload = device.response(opt, register=True, counter=0)
+    other = TestClient(app)
+    _signup_auth(other, "other@example.com")
+    assert other.post("/api/partner/passkey/register/finish", json=payload).status_code == 400
+    # The consumed challenge cannot be replayed by either account.
+    assert client.post("/api/partner/passkey/register/finish", json=payload).status_code == 400
+    opt = client.post("/api/partner/passkey/register/options", json={}).json()
+    assert (
+        client.post(
+            "/api/partner/passkey/register/finish", json=device.response(opt, register=True)
+        ).status_code
+        == 200
+    )
+    opt = client.post("/api/partner/passkey/register/options", json={}).json()
+    assert (
+        client.post(
+            "/api/partner/passkey/register/finish", json=device.response(opt, register=True)
+        ).status_code
+        == 409
+    )
+
+
+def test_synced_passkey_zero_counter_is_supported(client: TestClient) -> None:
+    device = _register_passkey(client, _signup_auth(client))
+    for _ in range(2):
+        client.post("/api/partner/logout")
+        opt = client.post("/api/partner/passkey/login/options", json={}).json()
+        assert (
+            client.post("/api/partner/passkey/login/finish", json=device.response(opt, counter=0)).status_code
+            == 200
+        )
+
+
+def test_parallel_assertions_cannot_reuse_counter(client: TestClient) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    device = _register_passkey(client, _signup_auth(client))
+    client.post("/api/partner/logout")
+    clients = [TestClient(app), TestClient(app)]
+    payloads = [
+        device.response(c.post("/api/partner/passkey/login/options", json={}).json()) for c in clients
+    ]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(c.post, "/api/partner/passkey/login/finish", json=p)
+            for c, p in zip(clients, payloads, strict=True)
+        ]
+        assert sorted(f.result().status_code for f in futures) == [200, 401]
+
+
+def test_non_ascii_challenge_is_refused(client: TestClient) -> None:
+    client.post("/api/partner/passkey/login/options", json={})
+    assert (
+        client.post("/api/partner/passkey/login/finish", json={"challenge_id": "invalid-ทดสอบ"}).status_code
+        == 400
+    )
+
+
+def test_legacy_auth_state_invalidated_once(client: TestClient) -> None:
+    pid = _signup_auth(client)
+    conn = open_db(Path(os.environ["JARVISE_DB"]))
+    before = dict(auth.get_web_account(conn, pid))
+    partner_before = dict(ps.get_partner(conn, pid))
+    with transaction(conn):
+        conn.execute(
+            "INSERT INTO partner_web_passkey (id, partner_id, credential_id, public_key, created_at_ms) VALUES ('legacy', ?, 'unverified', X'0102', ?)",
+            (pid, NOW),
+        )
+    auth.store_challenge(conn, kind="passkey_auth", challenge="legacy", partner_id=None, now_ms=NOW)
+    conn.execute("PRAGMA user_version = 41")
+    conn.close()
+    conn = open_db(Path(os.environ["JARVISE_DB"]))
+    for table in ("partner_web_passkey", "partner_web_session", "partner_web_challenge"):
+        assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+    assert dict(auth.get_web_account(conn, pid)) == before
+    assert dict(ps.get_partner(conn, pid)) == partner_before
+    conn.close()
+    # Ordinary opens must retain verified keys and newly authenticated sessions.
+    assert (
+        client.post(
+            "/api/partner/login", json={"email": "secure@example.com", "password": "password1234"}
+        ).status_code
+        == 200
+    )
+    _register_passkey(client, pid)
+    assert client.get("/api/partner/me").status_code == 200
 
 
 def test_admin_telegram_approve_reject_callback(client: TestClient, monkeypatch: Any, tmp_path: Path) -> None:

@@ -19,6 +19,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+  "webauthn>=3.0.1,<4",
   "pytest>=9.1.1",
   "pytest-cov>=7.1.0",
   "fastapi>=0.163.2",
@@ -37,6 +38,7 @@ rag = [
   "redis>=6.0,<9",
 ]
 web = [
+  "webauthn>=3.0.1,<4",
   "fastapi>=0.163.2",
   "uvicorn[standard]>=0.54.0",
   "python-multipart>=0.0.34",

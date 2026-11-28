@@ -958,6 +958,19 @@ def _migrate_partner_web_approval(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_partner_web_verified_auth(conn: sqlite3.Connection) -> None:
+    """Quarantine keys and sessions created by the unverified PWA prototype.
+
+    Only web authentication state changes. Partner balances, acceptance logs,
+    TOTP secrets and all trading ledgers are preserved. This runs once, never
+    as a repair on ordinary database opens.
+    """
+    _add_column_if_missing(conn, "partner_web_passkey", "verified_at_ms", "INTEGER")
+    conn.execute("DELETE FROM partner_web_session")
+    conn.execute("DELETE FROM partner_web_challenge")
+    conn.execute("DELETE FROM partner_web_passkey WHERE verified_at_ms IS NULL")
+
+
 def _migrate_assist_income_status(conn: sqlite3.Connection) -> None:
     """Income completeness on closed real trades. Nullable. Does not rewrite existing rows.
 
@@ -2231,6 +2244,7 @@ MIGRATIONS: tuple[tuple[int, str, Any, bool], ...] = (
     (39, "assist_quick_config", _migrate_assist_quick_config, True),
     (40, "partner_web_auth", _migrate_partner_web_auth, True),
     (41, "partner_web_approval", _migrate_partner_web_approval, True),
+    (42, "partner_web_verified_auth", _migrate_partner_web_verified_auth, False),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 

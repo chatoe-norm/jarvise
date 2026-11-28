@@ -137,10 +137,35 @@ export function totpEnable(totp: string) {
 }
 
 export function passkeyRegisterOptions() {
-  return call<{ ok: boolean; challenge_id: string; publicKey: PublicKeyCredentialCreationOptions }>(
+  return call<{
+    ok: boolean;
+    challenge_id: string;
+    publicKey: Omit<PublicKeyCredentialCreationOptions, "challenge" | "user"> & {
+      challenge: string;
+      user: Omit<PublicKeyCredentialUserEntity, "id"> & { id: string };
+    };
+  }>(
     "/api/partner/passkey/register/options",
     { method: "POST", body: "{}" },
   );
+}
+
+export function passkeyLoginOptions() {
+  return call<{
+    ok: boolean;
+    challenge_id: string;
+    publicKey: Omit<PublicKeyCredentialRequestOptions, "challenge" | "allowCredentials"> & {
+      challenge: string;
+      allowCredentials: [];
+    };
+  }>("/api/partner/passkey/login/options", { method: "POST", body: "{}" });
+}
+
+export function passkeyLoginFinish(body: Record<string, unknown>) {
+  return call<AuthResult>("/api/partner/passkey/login/finish", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
 }
 
 export function passkeyRegisterFinish(body: Record<string, unknown>) {

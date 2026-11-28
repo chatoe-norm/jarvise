@@ -9,6 +9,8 @@ import {
   kycDraft,
   login,
   logout,
+  passkeyLoginFinish,
+  passkeyLoginOptions,
   passkeyRegisterFinish,
   passkeyRegisterOptions,
   previewAction,
@@ -48,6 +50,12 @@ function b64url(buf: ArrayBuffer): string {
   let s = "";
   for (let i = 0; i < bytes.length; i += 1) s += String.fromCharCode(bytes[i]!);
   return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function fromB64url(value: string): ArrayBuffer {
+  const raw = value.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = raw + "=".repeat((4 - raw.length % 4) % 4);
+  return Uint8Array.from(atob(padded), (c) => c.charCodeAt(0)).buffer;
 }
 
 function useIsPhoneOrTablet() {
@@ -329,6 +337,36 @@ function AuthPage({ meta }: { meta: Meta | null }) {
             {mode === "signup" ? "สมัคร (รอแอดมินอนุมัติ)" : "เข้าสู่ระบบ"}
           </button>
         </form>
+        {mode === "login" ? (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => finishAuth(async () => {
+              const opt = await passkeyLoginOptions();
+              const cred = (await navigator.credentials.get({
+                publicKey: { ...opt.publicKey, challenge: fromB64url(opt.publicKey.challenge) },
+              })) as PublicKeyCredential | null;
+              if (!cred) throw new Error("passkey_cancelled");
+              const raw = cred.response as AuthenticatorAssertionResponse;
+              await passkeyLoginFinish({
+                challenge_id: opt.challenge_id,
+                credential: {
+                  id: cred.id,
+                  rawId: b64url(cred.rawId),
+                  type: cred.type,
+                  response: {
+                    clientDataJSON: b64url(raw.clientDataJSON),
+                    authenticatorData: b64url(raw.authenticatorData),
+                    signature: b64url(raw.signature),
+                    userHandle: raw.userHandle ? b64url(raw.userHandle) : null,
+                  },
+                },
+              });
+            })}
+          >
+            เข้าสู่ระบบด้วย passkey
+          </button>
+        ) : null}
         <div className="divider">
           <span>หรือ</span>
         </div>
@@ -703,29 +741,29 @@ function Dashboard() {
               setError(null);
               try {
                 const opt = await passkeyRegisterOptions();
-                const challengeText = String(opt.publicKey.challenge);
                 const cred = (await navigator.credentials.create({
                   publicKey: {
                     ...opt.publicKey,
-                    challenge: new TextEncoder().encode(challengeText),
+                    challenge: fromB64url(opt.publicKey.challenge),
                     user: {
                       ...opt.publicKey.user,
-                      id: new TextEncoder().encode(String(opt.publicKey.user.id)),
+                      id: fromB64url(opt.publicKey.user.id),
                     },
                   },
                 })) as PublicKeyCredential | null;
                 if (!cred) throw new Error("passkey_cancelled");
                 const raw = cred.response as AuthenticatorAttestationResponse;
-                const publicKey =
-                  typeof (raw as unknown as { getPublicKey?: () => ArrayBuffer | null }).getPublicKey ===
-                  "function"
-                    ? (raw as unknown as { getPublicKey: () => ArrayBuffer | null }).getPublicKey()
-                    : null;
-                if (!publicKey) throw new Error("passkey_unsupported");
                 await passkeyRegisterFinish({
                   challenge_id: opt.challenge_id,
-                  credential_id: b64url(cred.rawId),
-                  public_key: b64url(publicKey),
+                  credential: {
+                    id: cred.id,
+                    rawId: b64url(cred.rawId),
+                    type: cred.type,
+                    response: {
+                      clientDataJSON: b64url(raw.clientDataJSON),
+                      attestationObject: b64url(raw.attestationObject),
+                    },
+                  },
                 });
                 setMessage("บันทึก passkey แล้ว");
               } catch (err) {
