@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from jarvise_assist.menu import (
     render_anything_now,
     render_coin_trend,
 )
+from jarvise_assist.quick_cap import quick_same_side_cap
 from jarvise_assist.signals import scan_signal_candidates
 from jarvise_assist.sizing import (
     MAX_OPEN_IDEAS,
@@ -1368,6 +1370,26 @@ def test_blank_main_cap_is_two_without_warning(
         assert max_open_ideas({}) == 2
         assert max_open_ideas({"JARVISE_ASSIST_MAX_OPEN_IDEAS": "   "}) == 2
     assert caplog.records == []
+
+
+def test_oversized_digit_cap_env_falls_back_to_two(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    limit = sys.get_int_max_str_digits()
+    assert limit > 0
+    raw = "0" * (limit + 1)
+    with pytest.raises(ValueError):
+        int(raw)
+    cap_env._WARNED.clear()
+    monkeypatch.setenv("JARVISE_ASSIST_MAX_OPEN_IDEAS", raw)
+    monkeypatch.setenv("JARVISE_QUICK_SAME_SIDE_CAP", raw)
+    with caplog.at_level(logging.WARNING, logger="jarvise_assist.cap_env"):
+        assert max_open_ideas() == 2
+        assert quick_same_side_cap() == 2
+    messages = [rec.getMessage() for rec in caplog.records]
+    assert any("JARVISE_ASSIST_MAX_OPEN_IDEAS" in message for message in messages)
+    assert any("JARVISE_QUICK_SAME_SIDE_CAP" in message for message in messages)
 
 
 def test_invalid_main_cap_warns_once(caplog: pytest.LogCaptureFixture) -> None:

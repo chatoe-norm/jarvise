@@ -10,7 +10,13 @@ from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Literal
 
-from jarvise_assist.quick_cap import QUICK_SAME_SIDE_CAP_DEFAULT, quick_same_side_cap
+from jarvise_assist.quick_cap import (
+    QUICK_SAME_SIDE_CAP_DEFAULT,
+    QUICK_SAME_SIDE_CAP_MAX,
+    QUICK_SAME_SIDE_CAP_MIN,
+    clamp_quick_same_side_cap,
+    quick_same_side_cap,
+)
 from jarvise_assist.sizing import portfolio_risk_cap_pct
 
 ConfirmDir = Literal["up", "down", "toward_any", "none"]
@@ -276,8 +282,8 @@ QUICK_CONFIG: tuple[ConfigEntry, ...] = (
         "int",
         "",
         QUICK_SAME_SIDE_CAP_DEFAULT,
-        1,
-        5,
+        QUICK_SAME_SIDE_CAP_MIN,
+        QUICK_SAME_SIDE_CAP_MAX,
         "up",
         "A1",
         "จำนวนไม้ต่อฝั่ง",
@@ -623,16 +629,21 @@ def _truncate(tok: str) -> str:
 def registry_code_default(entry: ConfigEntry) -> Any:
     """Default used for a missing row, junk value, or reset.
 
-    ``quick_same_side_cap`` reads ``JARVISE_QUICK_SAME_SIDE_CAP`` at call time,
-    then clamps into the registry bounds (1–5). A stored row is not rewritten.
+    ``quick_same_side_cap`` reads ``JARVISE_QUICK_SAME_SIDE_CAP`` at call time
+    and clamps to the same registry bounds (default 1–5). This applies the
+    entry bounds again. A stored row is not rewritten.
     Every other key keeps ``entry.default``.
     """
     if entry.key != "quick_same_side_cap":
         return entry.default
     parsed = int(quick_same_side_cap())
     if entry.hard_min is None or entry.hard_max is None:
-        return parsed
-    return max(int(entry.hard_min), min(int(entry.hard_max), parsed))
+        return clamp_quick_same_side_cap(parsed)
+    return clamp_quick_same_side_cap(
+        parsed,
+        minimum=int(entry.hard_min),
+        maximum=int(entry.hard_max),
+    )
 
 
 def _clamp_value(entry: ConfigEntry, value: Any) -> tuple[Any, bool]:

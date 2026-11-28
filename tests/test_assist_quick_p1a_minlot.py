@@ -1796,10 +1796,40 @@ def test_stored_same_side_cap_ignores_env_until_reset(
     assert get_quick_config(conn).values["quick_same_side_cap"] == 3
     monkeypatch.setenv("JARVISE_QUICK_SAME_SIDE_CAP", "6")
     fresh = open_db(tmp_path / "cap_clamp.db")
-    assert quick_same_side_cap() == 6
+    assert quick_same_side_cap() == 5
     assert get_quick_config(fresh).values["quick_same_side_cap"] == 5
     conn.close()
     fresh.close()
+
+
+def test_env_six_clamps_to_five_in_helper_and_refusal_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("JARVISE_QUICK_SAME_SIDE_CAP", "6")
+    assert quick_same_side_cap() == 5
+    assert same_side_cap_reached(5)
+    assert not same_side_cap_reached(4)
+    text = same_side_cap_text("long", 5)
+    assert "เพดานฝั่งละ 5" in text
+    assert "เพดานฝั่งละ 6" not in text
+    monkeypatch.delenv("JARVISE_QUICK_SAME_SIDE_CAP", raising=False)
+    assert quick_same_side_cap() == 2
+    assert "เพดานฝั่งละ 2" in same_side_cap_text("short", 2)
+
+
+def test_stored_same_side_cap_two_unchanged_when_env_later_six(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_QUICK_SAME_SIDE_CAP", "3")
+    conn = open_db(tmp_path / "stored_two.db")
+    set_quick_config(conn, "quick_same_side_cap", 2, source="test", now_ms=1)
+    assert get_quick_config(conn).values["quick_same_side_cap"] == 2
+    monkeypatch.setenv("JARVISE_QUICK_SAME_SIDE_CAP", "6")
+    assert quick_same_side_cap() == 5
+    assert get_quick_config(conn).values["quick_same_side_cap"] == 2
+    reset_quick_config(conn, "quick_same_side_cap", source="reset", now_ms=2)
+    assert get_quick_config(conn).values["quick_same_side_cap"] == 5
+    conn.close()
 
 
 def test_same_side_cap_three_allows_three_then_refuses(

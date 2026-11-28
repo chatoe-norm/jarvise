@@ -17,7 +17,12 @@ _WARNED: set[str] = set()
 
 
 def parse_positive_int_setting(name: str, raw: object, *, default: int) -> int:
-    """Return ``default`` when ``raw`` is missing, blank, or not an int >= 1."""
+    """Return ``default`` when ``raw`` is missing, blank, or not an int >= 1.
+
+    ``int`` raises ``ValueError`` when a digit string exceeds the interpreter
+    conversion limit (including an oversized run of zeros). That case warns
+    once and returns ``default``, the same as any other invalid value.
+    """
     if raw is None:
         return default
     if not isinstance(raw, str):
@@ -27,7 +32,8 @@ def parse_positive_int_setting(name: str, raw: object, *, default: int) -> int:
     if text == "":
         return default
     shown = text[:80]
-    if _DECIMAL_INT.fullmatch(text) is None or int(text) < 1:
+
+    def invalid() -> int:
         _warn_once(
             f"{name}:{shown}",
             "%s=%r is invalid; using default %s",
@@ -36,7 +42,16 @@ def parse_positive_int_setting(name: str, raw: object, *, default: int) -> int:
             default,
         )
         return default
-    return int(text)
+
+    if _DECIMAL_INT.fullmatch(text) is None:
+        return invalid()
+    try:
+        value = int(text)
+    except ValueError:
+        return invalid()
+    if value < 1:
+        return invalid()
+    return value
 
 
 def _warn_once(token: str, message: str, *args: object) -> None:
