@@ -322,6 +322,37 @@ def test_conf_no_stack_is_unreachable_for_finite_emas(monkeypatch: pytest.Monkey
     assert confidence_breakdown(equal, settings=ranged)["total"] == 0.2
 
 
+def test_conf_no_stack_applies_when_range_ema_pct_is_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Zero is an accepted override. Equal EMAs have gap 0, and 0 < 0 is false,
+    # so the range branch is skipped and the else branch publishes CONF_NO_STACK.
+    # ATR stays at 1% of price, under the 5% chaotic threshold.
+    monkeypatch.setenv("JARVISE_ANALYZE_RANGE_EMA_PCT", "0")
+    monkeypatch.setenv("JARVISE_ANALYZE_CONF_NO_STACK", "0.99")
+    loaded = load_analyzer_settings()
+    assert loaded.range_ema_pct == 0.0
+    assert loaded.conf_no_stack == 0.99
+    assert loaded.conf_range == DEFAULT_ANALYZER_SETTINGS.conf_range
+
+    equal = _bar(ema_20=100.0, ema_200=100.0, rsi_14=50.0)
+    snap = analyze_snapshot(equal)
+    ladder = confidence_breakdown(equal)
+    assert snap["regime_state"] == "range"
+    assert snap["confidence_score"] == loaded.conf_no_stack
+    assert ladder["total"] == snap["confidence_score"]
+    assert ladder["total"] != loaded.conf_range
+
+    default_snap = analyze_snapshot(equal, settings=DEFAULT_ANALYZER_SETTINGS)
+    assert default_snap["regime_state"] == "range"
+    assert default_snap["confidence_score"] == DEFAULT_ANALYZER_SETTINGS.conf_range
+
+    zero_gap = AnalyzerSettings(range_ema_pct=0.0)
+    via_settings = analyze_snapshot(equal, settings=zero_gap)
+    via_ladder = confidence_breakdown(equal, settings=zero_gap)
+    assert via_settings["regime_state"] == "range"
+    assert via_settings["confidence_score"] == DEFAULT_ANALYZER_SETTINGS.conf_no_stack
+    assert via_ladder["total"] == via_settings["confidence_score"]
+
+
 @pytest.mark.parametrize(
     "raw",
     ["nope", "nan", "NaN", "inf", "+inf", "-inf", "-0.01", "1.5"],
