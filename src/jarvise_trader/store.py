@@ -206,6 +206,7 @@ class TraderStore:
             assert_no_forbidden(body)
         except FilterError:
             raise TraderStoreError("forbidden_field") from None
+        _require_snapshot_body(body)
         try:
             text = json.dumps(
                 body,
@@ -250,12 +251,23 @@ class TraderStore:
             assert_no_forbidden(parsed)
         except FilterError:
             raise TraderStoreError("forbidden_field") from None
+        _require_snapshot_body(parsed)
         return parsed
 
     def _require_open(self) -> sqlite3.Connection:
         if self._conn is None:
             raise TraderStoreError("closed")
         return self._conn
+
+
+def _require_snapshot_body(body: object) -> None:
+    """Closed allowlist from ``snapshot.py``. Imported lazily to avoid a cycle."""
+    from jarvise_trader.snapshot import SnapshotError, assert_snapshot_body
+
+    try:
+        assert_snapshot_body(body)
+    except SnapshotError:
+        raise TraderStoreError("snapshot_body") from None
 
 
 def _refuse_jarvise_db(path: Path) -> Path:

@@ -8,6 +8,8 @@ from decimal import Decimal
 import pytest
 from envguard import strip_forbidden_process_env
 
+from jarvise_trader.filter import FilteredMarket
+from jarvise_trader.snapshot import build_market_snapshot
 from jarvise_trader.store import (
     ClosedBar,
     TraderStore,
@@ -176,18 +178,24 @@ def test_get_klines_filters_by_source_and_time(tmp_path) -> None:
     store.close()
 
 
+def _real_snapshot_body() -> dict[str, object]:
+    return build_market_snapshot(FilteredMarket(as_of_ms=1_699_920_000_000, symbols=(), series=())).body()
+
+
 def test_snapshot_round_trip_and_forbidden_fields(tmp_path) -> None:
     store = open_trader_store(tmp_path / "market.sqlite")
     snapshot_id = "ab" * 32
-    body = {"kind": "trader_market_snapshot", "symbols": ["BTCUSDT"], "open": "10"}
+    body = _real_snapshot_body()
     store.save_snapshot(snapshot_id, 10, body, 11)
-    assert store.load_snapshot(snapshot_id)["symbols"] == ["BTCUSDT"]
-    store.save_snapshot(snapshot_id, 12, {**body, "open": "11"}, 13)
-    assert store.load_snapshot(snapshot_id)["open"] == "11"
+    assert store.load_snapshot(snapshot_id)["kind"] == "trader_market_snapshot"
+    assert store.load_snapshot(snapshot_id)["symbols"] == []
+    with pytest.raises(TraderStoreError, match="snapshot_body"):
+        store.save_snapshot(snapshot_id, 12, {**body, "open": "11"}, 13)
+    assert store.load_snapshot(snapshot_id)["symbols"] == []
     with pytest.raises(TraderStoreError, match="forbidden_field") as forbidden:
         store.save_snapshot(snapshot_id, 1, {"partner_kyc": [{"email": SECRET}]}, 1)
     assert SECRET not in str(forbidden.value)
-    assert store.load_snapshot(snapshot_id)["open"] == "11"
+    assert store.load_snapshot(snapshot_id)["symbols"] == []
     with pytest.raises(TraderStoreError, match="forbidden_field"):
         store.save_snapshot("cd" * 32, 1, {"nested": {"positions": []}}, 1)
     with pytest.raises(TraderStoreError, match="snapshot_body"):

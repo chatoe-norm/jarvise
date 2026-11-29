@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 
 import pytest
 from envguard import strip_forbidden_process_env
 
-from jarvise_trader.filter import FilterError, filter_market_payload
+from jarvise_trader.filter import FilteredMarket, FilterError, filter_market_payload
 from jarvise_trader.klines import fetch_closed_klines
+from jarvise_trader.snapshot import build_market_snapshot
 from jarvise_trader.store import ClosedBar, TraderStoreError, open_trader_store
 
 # 2023-11-14T00:00:00Z. Divisible by 1d, so every declared interval lines up.
@@ -115,4 +117,125 @@ def test_store_rejects_a_misaligned_or_short_bar(tmp_path) -> None:
     with pytest.raises(TraderStoreError, match="misaligned_open"):
         store.upsert_klines([shifted])
     assert store.get_klines("binance_spot", "BTCUSDT", "4h") == ()
+    store.close()
+
+
+def test_allowlist_matches_market_snapshot_body() -> None:
+    """The store allowlist is the key tree ``MarketSnapshot.body`` produces."""
+    from jarvise_trader.snapshot import (
+        BAR_BODY_KEYS,
+        PIVOT_BODY_KEYS,
+        SERIES_BODY_KEYS,
+        SNAPSHOT_BODY_KEYS,
+        STRUCTURE_BODY_KEYS,
+    )
+
+    step = 3_600_000
+    bars: list[dict[str, object]] = []
+    for index in range(40):
+        open_time = T0 + index * step
+        price = 100 + (index % 7)
+        bars.append(
+            {
+                "open_time": open_time,
+                "close_time": open_time + step - 1,
+                "open": str(price),
+                "high": str(price + 3),
+                "low": str(price - 1),
+                "close": str(price + 1),
+                "volume": "8",
+            }
+        )
+    market = filter_market_payload(
+        {
+            "as_of_ms": T0 + 40 * step,
+            "series": [
+                {
+                    "source": "binance_spot",
+                    "symbol": "BTCUSDT",
+                    "interval": "1h",
+                    "bars": bars,
+                }
+            ],
+        }
+    )
+    body = build_market_snapshot(market).body()
+    assert set(body) == SNAPSHOT_BODY_KEYS
+    series = body["series"]
+    assert isinstance(series, list) and series
+    first = series[0]
+    assert isinstance(first, dict)
+    assert set(first) == SERIES_BODY_KEYS
+    stored_bars = first["bars"]
+    assert isinstance(stored_bars, list) and stored_bars
+    assert isinstance(stored_bars[0], dict)
+    assert set(stored_bars[0]) == BAR_BODY_KEYS
+    structure = first["structure"]
+    assert isinstance(structure, dict)
+    assert set(structure) == STRUCTURE_BODY_KEYS
+    pivots = [
+        structure[key]
+        for key in ("last_high", "previous_high", "last_low", "previous_low")
+        if isinstance(structure[key], dict)
+    ]
+    assert pivots
+    assert all(set(item) == PIVOT_BODY_KEYS for item in pivots)
+
+
+def _empty_snapshot_body() -> dict[str, object]:
+    return build_market_snapshot(FilteredMarket(as_of_ms=T0 + STEP_4H, symbols=(), series=())).body()
+
+
+def _snapshot_count(store: object) -> int:
+    conn = store._conn  # type: ignore[attr-defined]
+    assert conn is not None
+    row = conn.execute("SELECT COUNT(*) FROM market_snapshots").fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def test_account_shaped_snapshot_is_not_stored(tmp_path) -> None:
+    """Review repro: futures account names must not be written."""
+    store = open_trader_store(tmp_path / "market.sqlite")
+    body = {"marginBalance": "5", "entryPrice": "1", "api_key": "x", "username": "u"}
+    with pytest.raises(TraderStoreError, match="forbidden_field"):
+        store.save_snapshot("ab" * 32, 1, body, 1)
+    assert _snapshot_count(store) == 0
+    conn = store._conn
+    assert conn is not None
+    conn.execute(
+        "INSERT INTO market_snapshots(snapshot_id, as_of_ms, body, stored_ms) VALUES (?, ?, ?, ?)",
+        ("ab" * 32, 1, json.dumps(body), 1),
+    )
+    conn.commit()
+    with pytest.raises(TraderStoreError, match="forbidden_field") as loaded:
+        store.load_snapshot("ab" * 32)
+    assert "marginBalance" not in str(loaded.value)
+    store.close()
+
+
+def test_snapshot_body_rejects_an_unknown_key(tmp_path) -> None:
+    store = open_trader_store(tmp_path / "market.sqlite")
+    snapshot_id = "cd" * 32
+    body = _empty_snapshot_body()
+    store.save_snapshot(snapshot_id, T0 + STEP_4H, body, 1)
+    extra = dict(body)
+    extra["color"] = "blue"
+    with pytest.raises(TraderStoreError, match="snapshot_body"):
+        store.save_snapshot(snapshot_id, T0 + STEP_4H, extra, 2)
+    loaded = store.load_snapshot(snapshot_id)
+    assert "color" not in loaded
+    assert _snapshot_count(store) == 1
+    conn = store._conn
+    assert conn is not None
+    planted = "ef" * 32
+    planted_body = dict(body)
+    planted_body["color"] = "blue"
+    conn.execute(
+        "INSERT INTO market_snapshots(snapshot_id, as_of_ms, body, stored_ms) VALUES (?, ?, ?, ?)",
+        (planted, 1, json.dumps(planted_body), 1),
+    )
+    conn.commit()
+    with pytest.raises(TraderStoreError, match="snapshot_body"):
+        store.load_snapshot(planted)
     store.close()

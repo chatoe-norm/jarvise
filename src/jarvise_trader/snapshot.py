@@ -13,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -272,6 +272,69 @@ def _float_price(value: Decimal) -> float:
     return number
 
 
+SNAPSHOT_BODY_KEYS = frozenset({"snapshot_id", "kind", "version", "as_of_ms", "symbols", "series"})
+SERIES_BODY_KEYS = frozenset(
+    {
+        "source",
+        "venue",
+        "price_kind",
+        "symbol",
+        "interval",
+        "complete",
+        "stale",
+        "min_bars",
+        "bar_count",
+        "bars",
+        "ema_fast",
+        "ema_mid",
+        "ema_slow",
+        "atr",
+        "plus_di",
+        "minus_di",
+        "adx",
+        "structure",
+    }
+)
+BAR_BODY_KEYS = frozenset({"open_time", "close_time", "open", "high", "low", "close", "volume"})
+STRUCTURE_BODY_KEYS = frozenset(
+    {
+        "high_structure",
+        "low_structure",
+        "last_high",
+        "previous_high",
+        "last_low",
+        "previous_low",
+    }
+)
+PIVOT_BODY_KEYS = frozenset({"kind", "index", "confirmed_at", "price"})
+_NUMBER_LIST_KEYS = frozenset({"ema_fast", "ema_mid", "ema_slow", "atr", "plus_di", "minus_di", "adx"})
+
+
+def assert_snapshot_body(body: object) -> None:
+    """Reject a document that is not the closed ``MarketSnapshot.body`` schema.
+
+    The key sets above are the allowlist. ``kind`` must be
+    ``trader_market_snapshot`` and ``version`` must be ``1``.
+    """
+    root = _mapping(body, SNAPSHOT_BODY_KEYS)
+    if root.get("kind") != "trader_market_snapshot" or type(root.get("version")) is not int:
+        raise SnapshotError("snapshot_body")
+    if root.get("version") != 1:
+        raise SnapshotError("snapshot_body")
+    _plain_int(root.get("as_of_ms"))
+    as_of = root["as_of_ms"]
+    assert isinstance(as_of, int)
+    symbols = root.get("symbols")
+    series = root.get("series")
+    if not isinstance(symbols, list) or not isinstance(series, list):
+        raise SnapshotError("snapshot_body")
+    if any(not isinstance(item, str) for item in symbols):
+        raise SnapshotError("snapshot_body")
+    _plain_str(root.get("snapshot_id"))
+    for item in series:
+        _assert_series_body(item, as_of)
+
+
 def _content(snapshot: MarketSnapshot) -> dict[str, object]:
     return {
         "kind": "trader_market_snapshot",
@@ -330,6 +393,87 @@ def _structure_body(structure: MarketStructure) -> dict[str, object]:
         "last_low": _pivot_body(structure.last_low),
         "previous_low": _pivot_body(structure.previous_low),
     }
+
+
+def _mapping(node: object, keys: frozenset[str]) -> Mapping[str, object]:
+    if not isinstance(node, Mapping) or set(node) != keys or any(not isinstance(key, str) for key in node):
+        raise SnapshotError("snapshot_body")
+    return node
+
+
+def _plain_int(value: object) -> None:
+    if type(value) is not int:
+        raise SnapshotError("snapshot_body")
+
+
+def _plain_str(value: object) -> None:
+    if not isinstance(value, str):
+        raise SnapshotError("snapshot_body")
+
+
+def _plain_bool(value: object) -> None:
+    if type(value) is not bool:
+        raise SnapshotError("snapshot_body")
+
+
+def _optional_label(value: object) -> None:
+    if value is not None and not isinstance(value, str):
+        raise SnapshotError("snapshot_body")
+
+
+def _number_list(value: object) -> None:
+    if not isinstance(value, list) or any(item is not None and not isinstance(item, str) for item in value):
+        raise SnapshotError("snapshot_body")
+
+
+def _assert_series_body(node: object, as_of: int) -> None:
+    series = _mapping(node, SERIES_BODY_KEYS)
+    for key in ("source", "venue", "price_kind", "symbol", "interval"):
+        _plain_str(series.get(key))
+    _plain_bool(series.get("complete"))
+    _plain_bool(series.get("stale"))
+    _plain_int(series.get("min_bars"))
+    _plain_int(series.get("bar_count"))
+    interval = series["interval"]
+    assert isinstance(interval, str)
+    bars = series.get("bars")
+    if not isinstance(bars, list):
+        raise SnapshotError("snapshot_body")
+    for bar in bars:
+        _assert_bar_body(bar, interval, as_of)
+    for key in _NUMBER_LIST_KEYS:
+        _number_list(series.get(key))
+    _assert_structure_body(series.get("structure"))
+
+
+def _assert_bar_body(node: object, interval: str, as_of: int) -> None:
+    bar = _mapping(node, BAR_BODY_KEYS)
+    _plain_int(bar.get("open_time"))
+    _plain_int(bar.get("close_time"))
+    for key in ("open", "high", "low", "close", "volume"):
+        _plain_str(bar.get(key))
+    try:
+        require_closed_bar(bar.get("open_time"), bar.get("close_time"), interval, as_of)
+    except SourceError:
+        raise SnapshotError("snapshot_body") from None
+
+
+def _assert_structure_body(node: object) -> None:
+    structure = _mapping(node, STRUCTURE_BODY_KEYS)
+    _optional_label(structure.get("high_structure"))
+    _optional_label(structure.get("low_structure"))
+    for key in ("last_high", "previous_high", "last_low", "previous_low"):
+        _assert_pivot_body(structure.get(key))
+
+
+def _assert_pivot_body(node: object) -> None:
+    if node is None:
+        return
+    pivot = _mapping(node, PIVOT_BODY_KEYS)
+    _plain_str(pivot.get("kind"))
+    _plain_int(pivot.get("index"))
+    _plain_int(pivot.get("confirmed_at"))
+    _plain_str(pivot.get("price"))
 
 
 def _pivot_body(pivot: SwingPivot | None) -> dict[str, object] | None:
