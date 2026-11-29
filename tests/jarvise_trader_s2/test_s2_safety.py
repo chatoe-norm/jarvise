@@ -9,7 +9,7 @@ from collections.abc import Mapping
 import pytest
 from envguard import strip_forbidden_process_env
 
-from jarvise_trader.filter import FilteredMarket, FilterError, filter_market_payload
+from jarvise_trader.filter import FilteredMarket, FilterError, assert_no_forbidden, filter_market_payload
 from jarvise_trader.klines import fetch_closed_klines
 from jarvise_trader.snapshot import build_market_snapshot, persist_market_snapshot
 from jarvise_trader.store import ClosedBar, TraderStore, TraderStoreError, open_trader_store
@@ -414,3 +414,144 @@ def test_snapshot_body_rejects_an_unknown_key(tmp_path) -> None:
     with pytest.raises(TraderStoreError, match="snapshot_body"):
         store.load_snapshot(planted)
     store.close()
+
+
+def _one_bar_body() -> dict[str, object]:
+    step = 3_600_000
+    market = filter_market_payload(
+        {
+            "as_of_ms": T0 + step,
+            "series": [
+                {
+                    "source": "binance_spot",
+                    "symbol": "BTCUSDT",
+                    "interval": "1h",
+                    "bars": [
+                        {
+                            "open_time": T0,
+                            "close_time": T0 + step - 1,
+                            "open": "10",
+                            "high": "11",
+                            "low": "9",
+                            "close": "10",
+                            "volume": "1",
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    body = build_market_snapshot(market).body()
+    assert isinstance(body, dict)
+    return body
+
+
+def _clone_body(body: dict[str, object]) -> dict[str, object]:
+    cloned = json.loads(json.dumps(body))
+    assert isinstance(cloned, dict)
+    return cloned
+
+
+def _plant_snapshot(store: TraderStore, snapshot_id: str, body: dict[str, object]) -> None:
+    conn = store._conn
+    assert conn is not None
+    conn.execute(
+        "INSERT INTO market_snapshots(snapshot_id, as_of_ms, body, stored_ms) VALUES (?, ?, ?, ?)",
+        (snapshot_id, 1, json.dumps(body), 1),
+    )
+    conn.commit()
+
+
+def test_nested_unknown_snapshot_keys_are_rejected(tmp_path) -> None:
+    store = open_trader_store(tmp_path / "market.sqlite")
+    body = _one_bar_body()
+    as_of = int(body["as_of_ms"])  # type: ignore[arg-type]
+    store.save_snapshot("aa" * 32, as_of, body, 1)
+    series_extra = _clone_body(body)
+    series = series_extra["series"]
+    assert isinstance(series, list)
+    assert isinstance(series[0], dict)
+    series[0]["color"] = "x"
+    bar_extra = _clone_body(body)
+    bars = bar_extra["series"]
+    assert isinstance(bars, list) and isinstance(bars[0], dict)
+    stored_bars = bars[0]["bars"]
+    assert isinstance(stored_bars, list) and isinstance(stored_bars[0], dict)
+    stored_bars[0]["color"] = "x"
+    structure_extra = _clone_body(body)
+    structure_series = structure_extra["series"]
+    assert isinstance(structure_series, list) and isinstance(structure_series[0], dict)
+    structure = structure_series[0]["structure"]
+    assert isinstance(structure, dict)
+    structure["color"] = "x"
+    cases = (
+        ("ab" * 32, series_extra),
+        ("ac" * 32, bar_extra),
+        ("ad" * 32, structure_extra),
+    )
+    for snapshot_id, extra in cases:
+        with pytest.raises(TraderStoreError, match="snapshot_body"):
+            store.save_snapshot(snapshot_id, as_of, extra, 1)
+        _plant_snapshot(store, snapshot_id, extra)
+        with pytest.raises(TraderStoreError, match="snapshot_body"):
+            store.load_snapshot(snapshot_id)
+    loaded = store.load_snapshot("aa" * 32)
+    assert loaded["kind"] == "trader_market_snapshot"
+    store.close()
+
+
+def test_snapshot_kind_and_version_are_rejected(tmp_path) -> None:
+    store = open_trader_store(tmp_path / "market.sqlite")
+    body = _one_bar_body()
+    as_of = int(body["as_of_ms"])  # type: ignore[arg-type]
+    other = _clone_body(body)
+    other["kind"] = "other"
+    newer = _clone_body(body)
+    newer["version"] = 2
+    for snapshot_id, extra in (("ba" * 32, other), ("bb" * 32, newer)):
+        with pytest.raises(TraderStoreError, match="snapshot_body"):
+            store.save_snapshot(snapshot_id, as_of, extra, 1)
+        _plant_snapshot(store, snapshot_id, extra)
+        with pytest.raises(TraderStoreError, match="snapshot_body"):
+            store.load_snapshot(snapshot_id)
+    store.close()
+
+
+def test_snapshot_body_rejects_a_bar_that_is_still_forming(tmp_path) -> None:
+    store = open_trader_store(tmp_path / "market.sqlite")
+    body = _one_bar_body()
+    forming = _clone_body(body)
+    forming["as_of_ms"] = T0 + 1_000
+    snapshot_id = "ca" * 32
+    with pytest.raises(TraderStoreError, match="snapshot_body"):
+        store.save_snapshot(snapshot_id, T0 + 1_000, forming, 1)
+    assert _snapshot_count(store) == 0
+    _plant_snapshot(store, snapshot_id, forming)
+    with pytest.raises(TraderStoreError, match="snapshot_body"):
+        store.load_snapshot(snapshot_id)
+    store.close()
+
+
+_ADDED_FORBIDDEN = (
+    "api_key",
+    "secret",
+    "signature",
+    "listenkey",
+    "user_id",
+    "username",
+    "notional",
+    "entryprice",
+    "marginbalance",
+    "crosswalletbalance",
+    "positionside",
+)
+
+
+@pytest.mark.parametrize("name", _ADDED_FORBIDDEN)
+def test_each_added_forbidden_name_is_rejected(name: str) -> None:
+    variants = (name, name.upper(), name[:1].upper() + name[1:])
+    for variant in variants:
+        with pytest.raises(FilterError, match="forbidden_field"):
+            assert_no_forbidden({variant: "x"})
+        with pytest.raises(FilterError, match="forbidden_field"):
+            filter_market_payload({"as_of_ms": T0 + STEP_4H, "series": [], variant: "x"})
