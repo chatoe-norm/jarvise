@@ -1,0 +1,58 @@
+# Partner PWA on Cloudflare (normfintech.cloud)
+
+Cloudflare dashboard: [normfintech.cloud](https://dash.cloudflare.com/19ae2d98720acc1a945cc44d5af54f47/normfintech.cloud)
+
+Account id (dashboard path): `19ae2d98720acc1a945cc44d5af54f47`
+
+## What goes where
+
+| Piece | Where |
+| --- | --- |
+| Static PWA (`web-partner/dist`) | Cloudflare Pages project bound to `normfintech.cloud` |
+| Partner API `/api/partner/*` | VPS Jarvise `web` service via Cloudflare Tunnel |
+| Partner SQLite ledger | VPS only (`JARVISE_DB`) — never D1 |
+
+Do not expose the Ops Command Dashboard, Basic Auth routes, or the public Docker port of `web` beyond the tunnel hostname used for `/api/partner`.
+
+## DNS import (empty Cloudflare zone)
+
+Live NS are already Cloudflare (`cass` / `rayden`). An export that only has SOA/NS will not serve a website until A/AAAA/CNAME exist.
+
+Ready-to-import BIND file: [`normfintech.cloud.dns.bind.txt`](normfintech.cloud.dns.bind.txt)
+
+1. Create Pages project `normfintech` (or edit the `*.pages.dev` targets in that file).
+2. Cloudflare dashboard → [DNS Records](https://dash.cloudflare.com/19ae2d98720acc1a945cc44d5af54f47/normfintech.cloud/dns/records) → **Import and Export** → upload the BIND file → keep proxy on.
+3. Or skip the file and let Pages **Custom domains** create the apex/`www` records after deploy.
+
+Do not edit Hostinger hPanel DNS while NS point at Cloudflare — those changes are inert.
+
+## Pages
+
+1. Build: `cd web-partner && npm ci && npm run build`
+2. Create or update a Pages project named `normfintech`; output directory `web-partner/dist`
+3. Custom domain `normfintech.cloud` (and `www` if desired)
+4. Set Pages env `VITE_PARTNER_API_BASE` at **build** time to the Tunnel HTTPS origin that serves `/api/partner` (for example `https://partner-api.normfintech.cloud`), or leave empty and put the API on the same host via Tunnel/Workers route
+
+## Tunnel (API only)
+
+1. On the VPS, run `cloudflared` as a service pointing a public hostname (for example `partner-api.normfintech.cloud`) to `http://127.0.0.1:8080` or the compose `web` upstream that is not published on the public IPv4
+2. Cloudflare DNS CNAME for that hostname → tunnel
+3. Optional: Cloudflare Access or WAF rate limits on `/api/partner/signup`
+
+Env on VPS `web` / jobs (owner edits `.env`; agents only name keys):
+
+- `JARVISE_PARTNER_WEB_ORIGIN=https://normfintech.cloud`
+- `JARVISE_PARTNER_COOKIE_SECURE=true`
+- `JARVISE_PARTNER_RP_ID=normfintech.cloud`
+- `JARVISE_PARTNER_GOOGLE_CLIENT_ID=` (Google Cloud OAuth Web client; authorized origin `https://normfintech.cloud`)
+- `JARVISE_PARTNER_WEB_KEY_PATH=/opt/jarvise/secrets/partner_web.key` (32-byte key, base64)
+- `JARVISE_PARTNER_THB_PER_USDT=36` (provisional quote for slip deposits)
+- `JARVISE_PARTNER_SLIP_DIR=/opt/jarvise/data/partner-slips`
+
+Passkey RP id must match the Pages hostname. Cookie `SameSite=Lax` works when API is a subdomain of `normfintech.cloud` only if you later share a parent cookie domain; preferred setup is same-site via a Worker that proxies `/api/partner` to the tunnel while Pages serves the SPA on the apex.
+
+## Hard rules
+
+- Live trading stays off
+- Partner admin confirm stays on Telegram
+- Do not open Ops routes on the public partner hostname

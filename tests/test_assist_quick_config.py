@@ -81,8 +81,8 @@ def test_night_window_on_write(tmp_path: Path) -> None:
 
 def test_migration_39_fresh_and_38_upgrade(tmp_path: Path) -> None:
     fresh = open_db(tmp_path / "fresh39.db")
-    assert SCHEMA_VERSION == 39
-    assert schema_version(fresh) == 39
+    assert SCHEMA_VERSION == 42
+    assert schema_version(fresh) == SCHEMA_VERSION
     for table in ("assist_quick_config", "assist_quick_config_log"):
         assert fresh.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
@@ -124,7 +124,7 @@ def test_migration_39_fresh_and_38_upgrade(tmp_path: Path) -> None:
     c38.close()
 
     upgraded = open_db(path2)
-    assert schema_version(upgraded) == 39
+    assert schema_version(upgraded) == SCHEMA_VERSION
     qs = get_quick_settings(upgraded)
     assert qs["risk_pct"] == 1.0
     assert qs["cap_pct"] == 1.5

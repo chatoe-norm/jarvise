@@ -147,7 +147,7 @@ def test_repair_backfills_still_apply(tmp_path: Path) -> None:
 def test_migrations_are_numbered_and_idempotent(tmp_path: Path) -> None:
     versions = [v for v, _, _, _ in MIGRATIONS]
     assert versions == list(range(1, len(MIGRATIONS) + 1))
-    # Version-gated steps: derivatives bitemporal rebuild and partner_event owner-flow rebuild.
+    # Version-gated steps: derivatives/owner-flow rebuilds and legacy web auth invalidation.
     # Additive steps self-heal.
     assert [repair for _, _, _, repair in MIGRATIONS] == [
         False,
@@ -189,6 +189,9 @@ def test_migrations_are_numbered_and_idempotent(tmp_path: Path) -> None:
         False,
         True,
         True,
+        True,
+        True,
+        False,
     ]
     conn = open_db(tmp_path / "m.db")
     assert schema_version(conn) == SCHEMA_VERSION

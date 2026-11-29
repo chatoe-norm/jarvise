@@ -1,0 +1,176 @@
+const API_BASE = (import.meta.env.VITE_PARTNER_API_BASE as string | undefined) || "";
+
+export type Meta = {
+  ok: boolean;
+  terms_version: string;
+  privacy_version: string;
+  min_deposit_usdt: string;
+  google_client_id: string | null;
+  /** Portfolio surface is phone/tablet only; login works on every viewport. */
+  mobile_only: boolean;
+  max_width_px: number;
+};
+
+export type ApprovalStatus = "pending" | "approved" | "rejected";
+
+export type CardPayload = {
+  ok: boolean;
+  card_text: string;
+  buttons: { text: string; action: string }[];
+  profile: Record<string, unknown>;
+  docs: { terms_version: string; privacy_version: string };
+  google_client_id: string | null;
+  approval_status?: ApprovalStatus;
+};
+
+export type AuthResult = {
+  ok: boolean;
+  partner_id: string;
+  approval_status?: ApprovalStatus;
+};
+
+async function call<T>(path: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(`${API_BASE}${path}`, {
+    credentials: "include",
+    ...init,
+    headers: {
+      ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+      ...(init?.headers || {}),
+    },
+  });
+  const data = (await resp.json()) as T & { ok?: boolean; reason?: string };
+  if (!resp.ok) {
+    const reason = (data as { reason?: string }).reason || `http_${resp.status}`;
+    throw new Error(reason);
+  }
+  return data;
+}
+
+export function fetchMeta() {
+  return call<Meta>("/api/partner/meta");
+}
+
+export function signup(body: Record<string, unknown>) {
+  return call<AuthResult>("/api/partner/signup", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function login(body: Record<string, unknown>) {
+  return call<AuthResult>("/api/partner/login", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function logout() {
+  return call<{ ok: boolean }>("/api/partner/logout", { method: "POST", body: "{}" });
+}
+
+export function fetchCard() {
+  return call<CardPayload>("/api/partner/me");
+}
+
+export function fetchPositions() {
+  return call<{ ok: boolean; text: string }>("/api/partner/positions");
+}
+
+export function previewAction(code: string) {
+  return call<{
+    ok: boolean;
+    text: string;
+    code: string;
+    kind: string;
+    needs_totp: boolean;
+  }>("/api/partner/preview", {
+    method: "POST",
+    body: JSON.stringify({ code }),
+  });
+}
+
+export function submitAction(code: string, totp?: string) {
+  return call<{ ok: boolean; request_id: string }>("/api/partner/submit", {
+    method: "POST",
+    body: JSON.stringify({ code, totp }),
+  });
+}
+
+export function deposit(amountThb: string, slip: File) {
+  const form = new FormData();
+  form.append("amount_thb", amountThb);
+  form.append("slip", slip);
+  return call<{ ok: boolean; request_id: string; quoted_usdt: string }>("/api/partner/deposit", {
+    method: "POST",
+    body: form,
+  });
+}
+
+export function kycDraft(form: string) {
+  return call<{ ok: boolean; token?: string; errors?: string[] }>("/api/partner/kyc/draft", {
+    method: "POST",
+    body: JSON.stringify({ form }),
+  });
+}
+
+export function kycConfirm(token: string) {
+  return call<{ ok: boolean }>("/api/partner/kyc/confirm", {
+    method: "POST",
+    body: JSON.stringify({ token }),
+  });
+}
+
+export function totpSetup() {
+  return call<{
+    ok: boolean;
+    secret: string;
+    otpauth_uri: string;
+    recovery_code: string;
+  }>("/api/partner/totp/setup", { method: "POST", body: "{}" });
+}
+
+export function totpEnable(totp: string) {
+  return call<{ ok: boolean }>("/api/partner/totp/enable", {
+    method: "POST",
+    body: JSON.stringify({ totp }),
+  });
+}
+
+export function passkeyRegisterOptions() {
+  return call<{
+    ok: boolean;
+    challenge_id: string;
+    publicKey: Omit<PublicKeyCredentialCreationOptions, "challenge" | "user"> & {
+      challenge: string;
+      user: Omit<PublicKeyCredentialUserEntity, "id"> & { id: string };
+    };
+  }>(
+    "/api/partner/passkey/register/options",
+    { method: "POST", body: "{}" },
+  );
+}
+
+export function passkeyLoginOptions() {
+  return call<{
+    ok: boolean;
+    challenge_id: string;
+    publicKey: Omit<PublicKeyCredentialRequestOptions, "challenge" | "allowCredentials"> & {
+      challenge: string;
+      allowCredentials: [];
+    };
+  }>("/api/partner/passkey/login/options", { method: "POST", body: "{}" });
+}
+
+export function passkeyLoginFinish(body: Record<string, unknown>) {
+  return call<AuthResult>("/api/partner/passkey/login/finish", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function passkeyRegisterFinish(body: Record<string, unknown>) {
+  return call<{ ok: boolean }>("/api/partner/passkey/register/finish", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
