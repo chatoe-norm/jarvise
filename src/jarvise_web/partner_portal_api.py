@@ -311,7 +311,6 @@ async def partner_signup(request: Request) -> JSONResponse:
         return _json({"ok": False, "reason": "accept_required"}, status_code=400)
     terms_v = str(body.get("terms_version") or "")
     privacy_v = str(body.get("privacy_version") or "")
-    name = str(body.get("name") or "").strip()
     referrer = body.get("referrer_partner_id")
     referrer_s = str(referrer).strip() if referrer else None
     conn = open_db(_db_path())
@@ -325,7 +324,6 @@ async def partner_signup(request: Request) -> JSONResponse:
             out = auth.signup_google(
                 conn,
                 claims=claims,
-                name=name or str(claims.get("name") or ""),
                 terms_version=terms_v,
                 privacy_version=privacy_v,
                 now_ms=auth.now_ms(),
@@ -334,7 +332,6 @@ async def partner_signup(request: Request) -> JSONResponse:
         else:
             out = auth.signup_email(
                 conn,
-                name=name,
                 email=str(body.get("email") or ""),
                 password=str(body.get("password") or ""),
                 terms_version=terms_v,
@@ -347,7 +344,7 @@ async def partner_signup(request: Request) -> JSONResponse:
         approval = str(out.get("approval_status") or auth.APPROVAL_PENDING)
         if not out.get("existing"):
             email = str((claims or {}).get("email") or body.get("email") or "")
-            display = name or str((claims or {}).get("name") or "") or email.split("@", 1)[0]
+            display = auth.display_name_from_email(email)
             _notify_web_signup(
                 conn,
                 str(out["partner_id"]),

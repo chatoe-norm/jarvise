@@ -197,7 +197,6 @@ function GoogleButton({
 function AuthPage({ meta }: { meta: Meta | null }) {
   const nav = useNavigate();
   const [mode, setMode] = useState<"login" | "signup">("login");
-  const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [acceptTerms, setAcceptTerms] = useState(false);
@@ -226,7 +225,6 @@ function AuthPage({ meta }: { meta: Meta | null }) {
           throw new Error("accept_required");
         }
         await signup({
-          name,
           email,
           password,
           accept_terms: acceptTerms,
@@ -247,7 +245,6 @@ function AuthPage({ meta }: { meta: Meta | null }) {
           throw new Error("accept_required");
         }
         await signup({
-          name,
           google_id_token: credential,
           accept_terms: acceptTerms,
           accept_privacy: acceptPrivacy,
@@ -262,12 +259,13 @@ function AuthPage({ meta }: { meta: Meta | null }) {
 
   return (
     <div className="shell auth-shell">
-      <div className="card auth-card">
-        <h1>NormFintech Partner</h1>
-        <p className="muted">
+      <div className="auth-panel">
+        <p className="brand">NormFintech</p>
+        <h1 className="auth-title">Partner</h1>
+        <p className="lede">
           เข้าสู่ระบบหรือสมัครได้ทุกอุปกรณ์ · หลังสมัครรอแอดมินอนุมัติ · พอร์ตใช้ได้เฉพาะมือถือและแท็บเล็ต
         </p>
-        <div className="tabs">
+        <div className="tabs" role="tablist" aria-label="โหมดเข้าใช้งาน">
           <button
             type="button"
             className={mode === "login" ? "active" : ""}
@@ -285,10 +283,7 @@ function AuthPage({ meta }: { meta: Meta | null }) {
         </div>
         <form className="stack" onSubmit={onSubmit}>
           {mode === "signup" ? (
-            <>
-              <label htmlFor="name">ชื่อที่แสดง</label>
-              <input id="name" value={name} onChange={(e) => setName(e.target.value)} required />
-            </>
+            <p className="hint">ชื่อบัญชีสร้างให้อัตโนมัติจากอีเมล — ไม่ต้องตั้งเอง</p>
           ) : null}
           <label htmlFor="email">อีเมล</label>
           <input
@@ -298,6 +293,7 @@ function AuthPage({ meta }: { meta: Meta | null }) {
             onChange={(e) => setEmail(e.target.value)}
             required={mode === "signup" || mode === "login"}
             autoComplete="username"
+            placeholder="you@email.com"
           />
           <label htmlFor="password">รหัสผ่าน</label>
           <PasswordField
@@ -340,6 +336,7 @@ function AuthPage({ meta }: { meta: Meta | null }) {
         {mode === "login" ? (
           <button
             type="button"
+            className="ghost"
             disabled={busy}
             onClick={() => finishAuth(async () => {
               const opt = await passkeyLoginOptions();
@@ -375,7 +372,7 @@ function AuthPage({ meta }: { meta: Meta | null }) {
           onCredential={onGoogle}
           disabled={busy || (mode === "signup" && (!acceptTerms || !acceptPrivacy))}
         />
-        <p className="muted" style={{ marginTop: 12 }}>
+        <p className="footer-note">
           ติดตั้งแอป: Android ใช้เมนูติดตั้งแอป · iPhone แชร์แล้วเลือกเพิ่มไปยังหน้าจอโฮม
         </p>
       </div>
