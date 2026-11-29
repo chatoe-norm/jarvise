@@ -30,6 +30,7 @@ from jarvise_trader.coin_trend_gates import (
     GateConfig,
     OhlcBars,
     TrendCard,
+    _finite_at_end,
     _MutexRow,
     adx_band,
     apply_mutex,
@@ -45,7 +46,7 @@ from jarvise_trader.coin_trend_gates import (
     structure_codes,
     structure_label,
 )
-from jarvise_trader.indicators import atr
+from jarvise_trader.indicators import DirectionalMovement, adx, atr
 from jarvise_trader.settings import load_trader_settings
 
 
@@ -826,6 +827,26 @@ def test_bad_side_short_history_and_card_exception(monkeypatch: pytest.MonkeyPat
     assert broken.passed is False
 
 
+def _hhhl_then_zero_range() -> tuple[list[float], list[float], list[float]]:
+    """HH+HL, then a rise whose ADX(1) is 100, then a zero-range close.
+
+    The last bar sits on the previous close, so S1 leaves ADX and both DI
+    undefined there. The bar before that is ADX 100 and +DI 50.
+    """
+    high, low, close = _swings("up")
+    start = close[-1]
+    for step in range(1, 30):
+        base = start + step
+        high.append(base + 2.0)
+        low.append(base)
+        close.append(base + 1.0)
+    previous = close[-1]
+    high.append(previous)
+    low.append(previous)
+    close.append(previous)
+    return high, low, close
+
+
 def test_bar_limit_and_latest_finite() -> None:
     assert bar_limit(_config()) == 150
     assert bar_limit(replace(_config(), sr_lookback=5000)) == 5000
@@ -835,3 +856,82 @@ def test_bar_limit_and_latest_finite() -> None:
     assert bar_limit(replace(_config(), atr_period=500, sr_lookback=5000)) == 5000
     assert latest_finite([None, True, float("nan"), 1.5]) == pytest.approx(1.5)  # type: ignore[list-item]
     assert latest_finite([None, float("inf")]) is None
+    assert latest_finite([100.0, None]) == pytest.approx(100.0)
+    assert _finite_at_end([100.0, None]) is None
+    assert _finite_at_end([]) is None
+    assert _finite_at_end([None, True]) is None  # type: ignore[list-item]
+    assert _finite_at_end(["no"]) is None  # type: ignore[list-item]
+    assert _finite_at_end([1.0, float("nan")]) is None
+    assert _finite_at_end([1.0, float("inf")]) is None
+    assert _finite_at_end([None, 1.5]) == pytest.approx(1.5)
+
+
+def test_missing_latest_adx_does_not_reuse_an_older_trend() -> None:
+    """Restoring ``latest_finite`` in ``_adx_read`` would pass this card."""
+    high, low, close = _hhhl_then_zero_range()
+    movement = adx(high, low, close, 1)
+    assert movement.adx[-1] is None
+    assert movement.plus_di[-1] is None
+    assert movement.minus_di[-1] is None
+    assert movement.adx[-2] == pytest.approx(100.0)
+    assert movement.plus_di[-2] == pytest.approx(50.0)
+    assert movement.minus_di[-2] == pytest.approx(0.0)
+    assert latest_finite(movement.adx) == pytest.approx(100.0)
+    assert latest_finite(movement.plus_di) == pytest.approx(50.0)
+    assert structure_label(high, low, 2) == "HH+HL"
+    entry = close[-1]
+    verdict = _one(
+        _card(high, low, close, entry=entry, stop=entry - 10),
+        COIN_TREND_ADX_PERIOD="1",
+    )
+    assert verdict.passed is False
+    assert verdict.codes == (INSUFFICIENT,)
+    assert verdict.adx is None
+    assert verdict.plus_di is None
+    assert verdict.minus_di is None
+    assert SR_OK not in verdict.codes
+    assert MUTEX_OK not in verdict.codes
+
+
+def test_missing_latest_di_does_not_reuse_an_older_direction(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A present ADX with no current DI is ``di_against``, not the prior pair."""
+    high, low, close = _swings("up")
+    movement = adx(high, low, close, 14)
+    plus = list(movement.plus_di)
+    minus = list(movement.minus_di)
+    plus[-1] = None
+    minus[-1] = None
+    assert movement.adx[-1] is not None and movement.adx[-1] >= 25
+    assert latest_finite(plus) is not None and latest_finite(minus) is not None
+    assert latest_finite(plus) > latest_finite(minus)
+
+    def stale(*_args: object, **_kwargs: object) -> DirectionalMovement:
+        return DirectionalMovement(plus, minus, list(movement.dx), list(movement.adx))
+
+    monkeypatch.setattr("jarvise_trader.coin_trend_gates.adx", stale)
+    verdict = _one(_card(high, low, close, entry=8, stop=5))
+    assert verdict.adx == pytest.approx(movement.adx[-1])
+    assert verdict.plus_di is None
+    assert verdict.minus_di is None
+    assert DI_AGAINST in verdict.codes
+    assert INSUFFICIENT not in verdict.codes
+    assert verdict.passed is False
+
+
+def test_missing_latest_atr_does_not_size_the_buffer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An undefined last ATR blocks. The previous ATR must not open ``sr_ok``."""
+    high, low, close = _swings("up")
+    holed = list(atr(high, low, close, 14))
+    assert holed[-1] is not None
+    holed[-1] = None
+    assert latest_finite(holed) is not None
+
+    def stale(*_args: object, **_kwargs: object) -> list[float | None]:
+        return list(holed)
+
+    monkeypatch.setattr("jarvise_trader.coin_trend_gates.atr", stale)
+    verdict = _one(_card(high, low, close, entry=8, stop=5))
+    assert verdict.atr is None
+    assert verdict.codes == (SR_UNAVAILABLE,)
+    assert verdict.passed is False
+    assert MUTEX_OK not in verdict.codes

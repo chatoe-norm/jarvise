@@ -17,7 +17,13 @@ Score (every weight is a ``COIN_TREND_SCORE_W_*`` setting; defaults sum to 100):
 
 Mutex keeps the higher score, then the higher Jarvise confidence, then the
 symbol A–Z. The EMA (default period 50, slope lag 3) is recorded on the
-verdict and is not a pass/fail gate. The log key stays ``ema50``.
+verdict and is not a pass/fail gate. The log key stays ``ema50``. A missing
+EMA may repeat an older finite sample.
+
+ADX, +DI, −DI, and the ATR used for the S/R buffer are the last closed bar
+only. A missing sample is not filled from an older bar. No ADX at that bar
+is ``insufficient_bars`` (DI is not consulted). ADX with a missing DI is
+``di_against`` when alignment is required. A missing ATR is ``sr_unavailable``.
 """
 
 from __future__ import annotations
@@ -227,15 +233,34 @@ def adx_band(value: float | None, *, skip_below: float, trend_min: float) -> str
     return "trend"
 
 
+def _finite_number(value: object) -> float | None:
+    """One finite real number, or None. Bools and non-numbers are missing."""
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number):
+        return None
+    return number
+
+
 def latest_finite(values: Sequence[float | None]) -> float | None:
-    """Last finite sample, walking backward past missing points."""
+    """Last finite sample, walking backward past missing points.
+
+    Not a pass/fail read. The EMA metric still uses it. ADX, DI, and the
+    ATR buffer use ``_finite_at_end`` so a hole on the last bar stays a hole.
+    """
     for value in reversed(values):
-        if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
-            continue
-        number = float(value)
-        if math.isfinite(number):
+        number = _finite_number(value)
+        if number is not None:
             return number
     return None
+
+
+def _finite_at_end(values: Sequence[float | None]) -> float | None:
+    """Finite sample at the last index. Does not search older bars."""
+    if not values:
+        return None
+    return _finite_number(values[-1])
 
 
 def regime_codes(
@@ -245,7 +270,12 @@ def regime_codes(
     side: str,
     config: GateConfig,
 ) -> tuple[str, ...]:
-    """ADX band, then ``di_against`` when alignment is required and missing."""
+    """ADX band, then ``di_against`` when alignment is required.
+
+    Missing ADX is ``insufficient_bars`` and stops there, so a missing DI
+    on that same bar is not also ``di_against``. When ADX is present and
+    alignment is required, a missing DI is ``di_against``.
+    """
     band = adx_band(adx_value, skip_below=config.adx_skip_below, trend_min=config.adx_trend_min)
     if band == "missing":
         return (INSUFFICIENT,)
@@ -340,7 +370,11 @@ def sr_verdict(
     close: Sequence[float],
     config: GateConfig,
 ) -> tuple[str, float | None]:
-    """Block a short above support and a long under resistance, unless unlocked."""
+    """Block a short above support and a long under resistance, unless unlocked.
+
+    The buffer uses ATR at the last bar. A missing sample is
+    ``sr_unavailable`` and does not fall back to an older ATR.
+    """
     if side not in {"long", "short"}:
         return SR_UNAVAILABLE, None
     try:
@@ -348,7 +382,7 @@ def sr_verdict(
         pivots = swing_pivots(high, low, config.pivot_n)
     except (TypeError, ValueError):
         return SR_UNAVAILABLE, None
-    atr_now = latest_finite(atr_values)
+    atr_now = _finite_at_end(atr_values)
     if atr_now is None or atr_now < 0:
         return SR_UNAVAILABLE, None
     buffer = config.sr_buffer_atr * atr_now
@@ -816,7 +850,7 @@ def _one_card(card: TrendCard, config: GateConfig) -> tuple[GateVerdict, bool]:
         close=card.bars.close,
         config=config,
     )
-    atr_now = latest_finite(atr(card.bars.high, card.bars.low, card.bars.close, config.atr_period))
+    atr_now = _finite_at_end(atr(card.bars.high, card.bars.low, card.bars.close, config.atr_period))
     codes = (*regime, *structure_codes(structure, side, required=config.require_structure), sr_code)
     score = gate_score(
         adx_value=adx_value,
@@ -935,11 +969,21 @@ def _bad_verdict_raw() -> GateVerdict:
 
 
 def _adx_read(bars: OhlcBars, period: int) -> tuple[float | None, float | None, float | None]:
+    """ADX, +DI, and −DI at the last closed bar. No backward fill.
+
+    All three come from that same index. None stays None: no ADX becomes
+    ``insufficient_bars``; ADX with a missing DI becomes ``di_against``
+    when alignment is required.
+    """
     try:
         movement = adx(bars.high, bars.low, bars.close, period)
     except (TypeError, ValueError):
         return None, None, None
-    return latest_finite(movement.adx), latest_finite(movement.plus_di), latest_finite(movement.minus_di)
+    return (
+        _finite_at_end(movement.adx),
+        _finite_at_end(movement.plus_di),
+        _finite_at_end(movement.minus_di),
+    )
 
 
 def _ema_read(close: Sequence[float], *, period: int, lag: int) -> tuple[float | None, str | None]:
@@ -947,6 +991,7 @@ def _ema_read(close: Sequence[float], *, period: int, lag: int) -> tuple[float |
         values = ema(close, period)
     except (TypeError, ValueError):
         return None, None
+    # Logged only. Not a pass/fail input, so an older finite sample may show.
     last = latest_finite(values)
     if last is None:
         return None, None
