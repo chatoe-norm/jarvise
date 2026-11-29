@@ -1,0 +1,95 @@
+"""Catalog defaults, env override, the ADX pair rule, and bad-value fallback."""
+
+from __future__ import annotations
+
+import logging
+
+import pytest
+from tests.jarvise_trader_s1.locked_defaults import LOCKED_DEFAULTS, clear_live_env
+
+from jarvise_trader.catalog import env_name_for
+from jarvise_trader.settings import load_trader_settings
+
+
+@pytest.fixture(autouse=True)
+def _strip_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    clear_live_env(monkeypatch)
+
+
+def test_coin_trend_defaults_match_the_locked_catalog() -> None:
+    settings = load_trader_settings(None)
+    assert settings["COIN_TREND_GATES_MODE"] == "shadow"
+    assert settings["COIN_TREND_ADX_PERIOD"] == 14
+    assert settings["COIN_TREND_ADX_TREND_MIN"] == pytest.approx(25)
+    assert settings["COIN_TREND_ADX_SKIP_BELOW"] == pytest.approx(20)
+    assert settings["COIN_TREND_REQUIRE_DI_ALIGN"] is True
+    assert settings["COIN_TREND_PIVOT_N"] == 2
+    assert settings["COIN_TREND_REQUIRE_STRUCTURE"] is True
+    assert settings["COIN_TREND_ATR_PERIOD"] == 14
+    assert settings["COIN_TREND_SR_BUFFER_ATR"] == pytest.approx(0.5)
+    assert settings["COIN_TREND_SR_LOOKBACK_BARS"] == 60
+    assert settings["COIN_TREND_SR_MIN_TOUCHES"] == 2
+    assert settings["COIN_TREND_MAJORS"] == (
+        "BTCUSDT",
+        "ETHUSDT",
+        "BNBUSDT",
+        "SOLUSDT",
+        "ADAUSDT",
+        "DOGEUSDT",
+        "XRPUSDT",
+    )
+    assert settings["COIN_TREND_MAJORS_MAX_PER_SIDE"] == 1
+    assert settings["COIN_TREND_SCORE_W_ADX"] == pytest.approx(40)
+    assert settings["COIN_TREND_SCORE_W_DI"] == pytest.approx(20)
+    assert settings["COIN_TREND_SCORE_W_STRUCTURE"] == pytest.approx(25)
+    assert settings["COIN_TREND_SCORE_W_SR"] == pytest.approx(15)
+    assert settings["COIN_TREND_REPRICE_MIN_SCORE_GAIN"] == pytest.approx(10)
+    for key, value in LOCKED_DEFAULTS.items():
+        if key.startswith("COIN_TREND_"):
+            assert settings[key] == value
+    assert env_name_for("COIN_TREND_GATES_MODE") == "HERMES_COIN_TREND_GATES_MODE"
+
+
+def test_env_override_and_process_env_is_ignored_when_unpassed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HERMES_COIN_TREND_ADX_TREND_MIN", "40")
+    untouched = load_trader_settings(None)
+    assert untouched["COIN_TREND_ADX_TREND_MIN"] == pytest.approx(25)
+    overridden = load_trader_settings({"HERMES_COIN_TREND_ADX_TREND_MIN": "30"})
+    assert overridden["COIN_TREND_ADX_TREND_MIN"] == pytest.approx(30)
+    assert overridden["COIN_TREND_ADX_SKIP_BELOW"] == pytest.approx(20)
+    disabled = load_trader_settings({"HERMES_COIN_TREND_REQUIRE_DI_ALIGN": "false"})
+    assert disabled["COIN_TREND_REQUIRE_DI_ALIGN"] is False
+
+
+def test_skip_above_trend_resets_both_keys(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING)
+    settings = load_trader_settings(
+        {
+            "HERMES_COIN_TREND_ADX_SKIP_BELOW": "30",
+            "HERMES_COIN_TREND_ADX_TREND_MIN": "25",
+        }
+    )
+    assert settings["COIN_TREND_ADX_SKIP_BELOW"] == pytest.approx(20)
+    assert settings["COIN_TREND_ADX_TREND_MIN"] == pytest.approx(25)
+    assert any("COIN_TREND_ADX_SKIP_BELOW/COIN_TREND_ADX_TREND_MIN" in rec.message for rec in caplog.records)
+
+
+def test_bad_mode_and_bad_period_fall_back(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING)
+    settings = load_trader_settings(
+        {
+            "HERMES_COIN_TREND_GATES_MODE": "enforce",
+            "HERMES_COIN_TREND_ADX_PERIOD": "0",
+        }
+    )
+    assert settings["COIN_TREND_GATES_MODE"] == "shadow"
+    assert settings["COIN_TREND_ADX_PERIOD"] == 14
+    reasons = {rec.message for rec in caplog.records}
+    assert any("COIN_TREND_GATES_MODE" in message and "bad_enum" in message for message in reasons)
+    assert any("COIN_TREND_ADX_PERIOD" in message for message in reasons)
+    caplog.clear()
+    upper = load_trader_settings({"HERMES_COIN_TREND_GATES_MODE": "SHADOW"})
+    assert upper["COIN_TREND_GATES_MODE"] == "shadow"
+    assert any("bad_enum" in rec.message for rec in caplog.records)
