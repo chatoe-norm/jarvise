@@ -15,7 +15,7 @@ from jarvise_trader.account import (
     position_risk_usdt,
     resolve_risk_pct,
 )
-from jarvise_trader.analytics import ReturnSeries, analyze_market
+from jarvise_trader.analytics import analyze_market
 from jarvise_trader.filter import (
     FilteredMarket,
     FilterError,
@@ -30,6 +30,7 @@ from jarvise_trader.portfolio import (
     ManagementAction,
     OpenRiskRow,
     PortfolioView,
+    ReturnSeries,
     build_portfolio,
     correlation_groups,
     suggest_management,

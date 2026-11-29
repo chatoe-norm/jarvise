@@ -20,9 +20,9 @@ from tests.jarvise_trader_s3.test_golden import (
 )
 
 from jarvise_trader.account import PendingExposure, assess_account, pending_risk_usdt, position_risk_usdt
-from jarvise_trader.analytics import ReturnSeries, _covers, _merge_returns, analyze_market
+from jarvise_trader.analytics import ReturnSeries, analyze_market
 from jarvise_trader.filter import FilteredBar
-from jarvise_trader.portfolio import correlation_groups, returns_from_snapshot
+from jarvise_trader.portfolio import _covers, _merge_returns, correlation_groups, returns_from_snapshot
 from jarvise_trader.risk_guard import Admission
 from jarvise_trader.size import size_position
 from jarvise_trader.snapshot import MarketSnapshot
@@ -31,6 +31,7 @@ HOUR = 3_600_000
 
 
 def _pending(**overrides: object) -> PendingExposure:
+    """Verified order. Margin 0 is known and does not consume wallet-cap room."""
     fields: dict[str, object] = {
         "symbol": "XRPUSDT",
         "side": "short",
@@ -40,6 +41,7 @@ def _pending(**overrides: object) -> PendingExposure:
         "stop": 1.1,
         "stop_covered": True,
         "reduce_only": False,
+        "reserved_margin_usdt": 0.0,
     }
     fields.update(overrides)
     return PendingExposure(**fields)  # type: ignore[arg-type]

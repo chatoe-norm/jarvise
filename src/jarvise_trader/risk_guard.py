@@ -6,10 +6,12 @@ result is labeled ``overlay_within_tolerance``; anything else, including no
 overlay, is labeled ``no_ai_opinion``. Quantity and leverage are recalculated
 here and then clipped by the portfolio, side, correlation, mutex, and margin
 caps. They are never raised. Returned ``solo_size`` is the approved quantity
-or empty; the caller's pre-admission size is not exported. Management actions
-are the typed actions from ``suggest_management`` only when the account is
-sizeable and that symbol's required market frames are complete and fresh
-against ``now_ms``.
+or empty; the caller's pre-admission size is not exported. Correlation
+returns are taken from the snapshot on every call, including a direct
+call that omits ``returns``. An override is kept only when it matches the
+snapshot book. Management actions are the typed actions from
+``suggest_management`` only when the account is sizeable and that
+symbol's required market frames are complete and fresh against ``now_ms``.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from jarvise_trader.plan import TradePlan
 from jarvise_trader.portfolio import (
     ManagementAction,
     PortfolioView,
+    _merge_returns,
     build_portfolio,
     correlation_groups,
     suggest_management,
@@ -126,10 +129,14 @@ def apply_risk_guard(
     account: AccountContext | None,
     *,
     overlay: Sequence[LevelOverlay] | None = None,
-    returns: Mapping[str, Sequence[object]] | None = None,
+    returns: Mapping[str, object] | None = None,
     now_ms: int,
 ) -> GuardedResult:
-    """Recalculate size and admission. Prices in the result are the plan's."""
+    """Recalculate size and admission. Prices in the result are the plan's.
+
+    ``returns`` is an optional override. Snapshot history is always the
+    starting book, including when ``returns`` is omitted.
+    """
     require_settings(settings)
     if not isinstance(snapshot, MarketSnapshot):
         raise TypeError("market_type")
@@ -140,7 +147,7 @@ def apply_risk_guard(
     assessment = assess_account(account, settings, now_ms)
     market_reasons = {view.symbol: _market_reason(snapshot, view, settings, now_ms) for view in symbols}
     risk_pct = resolve_risk_pct(account, settings)
-    book = returns or {}
+    book = _merge_returns(snapshot, settings, returns)
     portfolio = build_portfolio(
         account,
         settings,
@@ -445,19 +452,42 @@ def _group_used(
     return used
 
 
+def _pending_wallet_margin(account: AccountContext) -> float | None:
+    """Verified pending margin for the wallet cap, or None when it is unknown.
+
+    Every supplied ``reserved_margin_usdt`` counts, including reduce-only.
+    A risk-increasing order without that figure is unknown and sizing must
+    refuse. A reduce-only order without it does not reserve room and does
+    not refuse. The sum is not subtracted from ``available_usdt``;
+    callers already net committed margin out of available balance.
+    """
+    total = 0.0
+    for order in account.pending_orders:
+        if order.reserved_margin_usdt is None:
+            if order.reduce_only:
+                continue
+            return None
+        total += order.reserved_margin_usdt
+    return total
+
+
 def _remaining_margin(account: AccountContext | None, settings: TraderSettings) -> float:
     """Margin still available for a new idea.
 
-    ``available_usdt`` is already net of committed margin, so existing
-    isolated margin is subtracted only from the wallet cap
-    (``MARGIN_CAP_PCT``), then the buffered available balance caps that room.
+    ``available_usdt`` is already net of committed margin. Existing isolated
+    margin and verified pending margin are subtracted only from the wallet
+    cap (``MARGIN_CAP_PCT``). Buffered available balance then caps that room.
+    A risk-increasing pending order with no reserved margin refuses sizing.
     """
     if account is None:
         return 0.0
     buffer = catalog_float(settings, "MARGIN_BUFFER")
     cap = catalog_float(settings, "MARGIN_CAP_PCT") / 100
     available_room = account.available_usdt * buffer
-    used = sum(
+    pending = _pending_wallet_margin(account)
+    if pending is None:
+        return 0.0
+    used = pending + sum(
         position.isolated_margin or 0.0
         for position in account.positions
         if position.margin_mode == "isolated"

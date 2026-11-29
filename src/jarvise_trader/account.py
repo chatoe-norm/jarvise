@@ -137,9 +137,10 @@ class PendingExposure:
 
     ``reduce_only`` orders do not add stop-risk or a mutex slot. Any other
     order is risk-increasing and needs a covered stop before it can reserve
-    capacity. ``reserved_margin_usdt`` is recorded only. Callers already
-    reduce ``available_usdt`` by committed margin; this library does not
-    subtract the figure again.
+    capacity. Callers already reduce ``available_usdt`` by committed margin.
+    The Risk Guard subtracts verified ``reserved_margin_usdt`` from the
+    wallet cap only, and does not subtract it from available balance again.
+    A risk-increasing order with no reserved margin is not sized.
     """
 
     symbol: str

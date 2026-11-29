@@ -6,14 +6,14 @@ Snapshot correlation uses one timeframe for every symbol, ``1h`` when any
 usable 1h series exists, otherwise ``4h``. Returns are paired on bar close
 time. A symbol with only the other timeframe, a gap, or fewer than three
 shared observations does not join a group. Float samples are tail-aligned
-only with other float samples. ``analyze_market`` does not replace a
-snapshot series with a float override. A pair joins a group when the
-absolute Pearson correlation over ``CORR_LOOKBACK_BARS`` is at least
-``CORR_MIN_ABS``.
+only with other float samples. A float override does not replace a
+snapshot series. A pair joins a group when the absolute Pearson
+correlation over ``CORR_LOOKBACK_BARS`` is at least ``CORR_MIN_ABS``.
 
 Risk-increasing pending orders are reserved like open positions: stop-risk,
-side, and mutex. Reduce-only orders are not. ``reserved_margin_usdt`` is
-not subtracted here; ``available_usdt`` is already net of committed margin.
+side, and mutex. Reduce-only orders are not. This module does not apply
+``reserved_margin_usdt``. The Risk Guard subtracts a verified figure from
+wallet-cap room only. ``available_usdt`` stays net of committed margin.
 """
 
 from __future__ import annotations
@@ -33,9 +33,41 @@ from jarvise_trader.read_settings import catalog_float, catalog_int, catalog_str
 from jarvise_trader.regime import TimeframeRegime, bar_close, pick_series
 from jarvise_trader.settings import TraderSettings
 from jarvise_trader.snapshot import MarketSnapshot
-from jarvise_trader.sources import INTERVAL_MS
+from jarvise_trader.sources import INTERVAL_MS, SourceError, require_symbol
 
 _ACTIONS = frozenset({"hold", "tighten_stop", "reduce", "early_close"})
+
+
+@dataclass(frozen=True, slots=True)
+class ReturnSeries:
+    """Closed simple returns for one symbol on one declared timeframe.
+
+    ``points`` are ``(close_time_ms, simple_return)``. A float sequence is
+    not this type: it has no timeframe and no close times.
+    """
+
+    interval: str
+    points: tuple[tuple[int, float], ...]
+
+    def __post_init__(self) -> None:
+        if self.interval not in INTERVAL_MS:
+            raise ValueError("bad_interval")
+        if isinstance(self.points, (str, bytes)) or not isinstance(self.points, Sequence):
+            raise TypeError("points")
+        cleaned: list[tuple[int, float]] = []
+        for item in self.points:
+            if not isinstance(item, tuple) or len(item) != 2:
+                raise ValueError("bad_point")
+            stamp, value = item
+            if isinstance(stamp, bool) or not isinstance(stamp, int):
+                raise ValueError("bad_point")
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError("bad_point")
+            number = float(value)
+            if not math.isfinite(number):
+                raise ValueError("bad_point")
+            cleaned.append((stamp, number))
+        object.__setattr__(self, "points", tuple(cleaned))
 
 
 @dataclass(frozen=True, slots=True)
@@ -541,11 +573,21 @@ def _risk_groups(
     rows: Sequence[OpenRiskRow],
     wallet: float | None,
 ) -> tuple[CorrGroup, ...]:
-    by_symbol = {row.symbol: row.risk_usdt for row in rows}
+    """Sum stop-risk by symbol, then by correlation group.
+
+    One symbol may have an open position and more than one pending row.
+    Keeping only the last row under-reports the group.
+    """
+    totals: dict[str, float] = {}
+    for row in rows:
+        if row.risk_usdt is None:
+            continue
+        previous = totals.get(row.symbol)
+        totals[row.symbol] = row.risk_usdt if previous is None else _money((previous, row.risk_usdt))
     built: list[CorrGroup] = []
     for members in groups:
-        values = [by_symbol[symbol] for symbol in members if by_symbol.get(symbol) is not None]
-        amount = _money(value for value in values if value is not None)
+        values = [totals[symbol] for symbol in members if symbol in totals]
+        amount = _money(values)
         built.append(CorrGroup(members, amount, _pct(amount, wallet)))
     return tuple(built)
 
@@ -585,3 +627,86 @@ def _pct(amount: float, wallet: float | None) -> float | None:
     if wallet is None or wallet <= 0:
         return None
     return float(Decimal(str(amount)) / Decimal(str(wallet)) * Decimal(100))
+
+
+def _merge_returns(
+    snapshot: MarketSnapshot,
+    settings: TraderSettings,
+    override: Mapping[str, object] | None,
+) -> dict[str, Sequence[object]]:
+    """Snapshot returns, plus overrides that keep the same timeframe and times.
+
+    A float series does not replace a snapshot series and is not mixed into
+    a book that already has close times. A ``ReturnSeries`` replaces a
+    snapshot series only when its interval matches the book and its close
+    times cover the snapshot times. Anything else leaves the snapshot series
+    in place.
+    """
+    merged: dict[str, Sequence[object]] = {}
+    stamped = returns_from_snapshot(snapshot, settings)
+    for symbol, points in stamped.items():
+        merged[symbol] = points
+    if override is None:
+        return merged
+    if not isinstance(override, Mapping):
+        raise TypeError("returns_type")
+    interval = _book_interval(snapshot, stamped, override)
+    for key, value in override.items():
+        if not isinstance(key, str):
+            continue
+        try:
+            symbol = require_symbol(key)
+        except SourceError:
+            continue
+        if isinstance(value, ReturnSeries):
+            if interval is None or value.interval != interval:
+                continue
+            current = stamped.get(symbol)
+            if current is not None and not _covers(current, value.points):
+                continue
+            merged[symbol] = value.points
+            continue
+        cleaned = _clean_returns(value)
+        if cleaned is None:
+            continue
+        if symbol in stamped or stamped:
+            continue
+        merged[symbol] = cleaned
+    return merged
+
+
+def _book_interval(
+    snapshot: MarketSnapshot,
+    stamped: Mapping[str, Sequence[tuple[int, float]]],
+    override: Mapping[str, object],
+) -> str | None:
+    """The one timeframe a timestamped override is allowed to use."""
+    if stamped:
+        return _corr_interval(snapshot)
+    declared = [value.interval for value in override.values() if isinstance(value, ReturnSeries)]
+    if len(set(declared)) == 1:
+        return declared[0]
+    return None
+
+
+def _covers(current: Sequence[tuple[int, float]], new: Sequence[tuple[int, float]]) -> bool:
+    """True when ``new`` still contains every snapshot close time."""
+    old = {stamp for stamp, _value in current}
+    if len(old) < 3:
+        return False
+    fresh = {stamp for stamp, _value in new}
+    return old <= fresh
+
+
+def _clean_returns(value: object) -> tuple[float, ...] | None:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        return None
+    cleaned: list[float] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return None
+        number = float(item)
+        if not math.isfinite(number):
+            return None
+        cleaned.append(number)
+    return tuple(cleaned)
