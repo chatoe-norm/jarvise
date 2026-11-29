@@ -163,6 +163,34 @@ def test_closed_bar_is_cached_and_open_bar_is_not(tmp_path) -> None:
     store.close()
 
 
+def test_in_window_row_still_open_is_not_cached(tmp_path) -> None:
+    step = _step("1h")
+    expected = _window(NOW, "1h", 2)
+
+    def rows_for(url: str, params: Mapping[str, str]) -> list[list[object]]:
+        del url, params
+        return [
+            _row(expected[0], step),
+            _row(expected[1], step, close_time=NOW),
+        ]
+
+    transport = Transport(rows_for)
+    store = open_trader_store(tmp_path / "market.sqlite")
+    bars = fetch_closed_klines(
+        "binance_spot",
+        "BTCUSDT",
+        "1h",
+        transport=transport,
+        now_ms=NOW,
+        store=store,
+        limit=2,
+    )
+    assert [bar.open_time for bar in bars] == [expected[0]]
+    cached = store.get_klines("binance_spot", "BTCUSDT", "1h")
+    assert [bar.open_time for bar in cached] == [expected[0]]
+    assert all(bar.close_time < NOW for bar in cached)
+
+
 def test_cache_live_prices_true_still_drops_the_open_candle(tmp_path) -> None:
     settings = load_trader_settings({"HERMES_CACHE_LIVE_PRICES": "true"})
     assert settings.CACHE_LIVE_PRICES is True
@@ -536,6 +564,9 @@ def test_string_timestamps_and_mark_url() -> None:
 
 
 def test_allowlist_rejects_without_echoing_the_url() -> None:
+    valid = {"symbol": "BTCUSDT", "interval": "1h", "limit": "1"}
+    with pytest.raises(SourceError, match="klines url rejected"):
+        assert_public_request("http://api.binance.com/api/v3/klines", valid)
     with pytest.raises(SourceError, match="klines url rejected") as scheme:
         assert_public_request(f"http://api.binance.com/api/v3/klines?signature={SECRET}", {"limit": "1"})
     assert SECRET not in str(scheme.value)
