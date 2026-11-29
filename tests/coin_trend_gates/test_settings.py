@@ -46,6 +46,13 @@ def test_coin_trend_defaults_match_the_locked_catalog() -> None:
     assert settings["COIN_TREND_SCORE_W_STRUCTURE"] == pytest.approx(25)
     assert settings["COIN_TREND_SCORE_W_SR"] == pytest.approx(15)
     assert settings["COIN_TREND_REPRICE_MIN_SCORE_GAIN"] == pytest.approx(10)
+    assert settings["COIN_TREND_ATR_AVG_WINDOW"] == 50
+    assert settings["COIN_TREND_RISK_CAP_PCT"] == pytest.approx(6)
+    assert settings["COIN_TREND_STRUCT_STOP_ATR_MULT"] == pytest.approx(0.75)
+    assert settings["COIN_TREND_STRUCT_PIVOT_N_1H"] == 3
+    assert settings["COIN_TREND_TARGET_ROOM_MIN_TOUCHES"] == 2
+    assert settings["COIN_TREND_TARGET_ROOM_R"] == pytest.approx(2)
+    assert settings["COIN_TREND_EMA_FAST_PERIOD"] == 20
     for key, value in LOCKED_DEFAULTS.items():
         if key.startswith("COIN_TREND_"):
             assert settings[key] == value
@@ -98,6 +105,50 @@ def test_bad_mode_and_bad_period_fall_back(caplog: pytest.LogCaptureFixture) -> 
     upper = load_trader_settings({"HERMES_COIN_TREND_GATES_MODE": "SHADOW"})
     assert upper["COIN_TREND_GATES_MODE"] == "shadow"
     assert any("bad_enum" in rec.message for rec in caplog.records)
+
+
+def test_log_field_bounds_fall_back_and_a_valid_override_sticks(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING)
+    fallen = load_trader_settings(
+        {
+            "HERMES_COIN_TREND_ATR_AVG_WINDOW": "0",
+            "HERMES_COIN_TREND_RISK_CAP_PCT": "100.1",
+            "HERMES_COIN_TREND_STRUCT_STOP_ATR_MULT": "-1",
+            "HERMES_COIN_TREND_STRUCT_PIVOT_N_1H": "51",
+            "HERMES_COIN_TREND_TARGET_ROOM_MIN_TOUCHES": "0",
+            "HERMES_COIN_TREND_TARGET_ROOM_R": "21",
+            "HERMES_COIN_TREND_EMA_FAST_PERIOD": "nope",
+        }
+    )
+    assert fallen["COIN_TREND_ATR_AVG_WINDOW"] == 50
+    assert fallen["COIN_TREND_RISK_CAP_PCT"] == pytest.approx(6)
+    assert fallen["COIN_TREND_STRUCT_STOP_ATR_MULT"] == pytest.approx(0.75)
+    assert fallen["COIN_TREND_STRUCT_PIVOT_N_1H"] == 3
+    assert fallen["COIN_TREND_TARGET_ROOM_MIN_TOUCHES"] == 2
+    assert fallen["COIN_TREND_TARGET_ROOM_R"] == pytest.approx(2)
+    assert fallen["COIN_TREND_EMA_FAST_PERIOD"] == 20
+    messages = [record.message for record in caplog.records]
+    assert any("COIN_TREND_ATR_AVG_WINDOW" in message and "fallback=50" in message for message in messages)
+    assert any("COIN_TREND_EMA_FAST_PERIOD" in message and "bad_int" in message for message in messages)
+    assert all("nope" not in message for message in messages)
+    kept = load_trader_settings(
+        {
+            "HERMES_COIN_TREND_ATR_AVG_WINDOW": "10",
+            "HERMES_COIN_TREND_RISK_CAP_PCT": "4.5",
+            "HERMES_COIN_TREND_STRUCT_STOP_ATR_MULT": "1",
+            "HERMES_COIN_TREND_STRUCT_PIVOT_N_1H": "5",
+            "HERMES_COIN_TREND_TARGET_ROOM_MIN_TOUCHES": "3",
+            "HERMES_COIN_TREND_TARGET_ROOM_R": "1.5",
+            "HERMES_COIN_TREND_EMA_FAST_PERIOD": "12",
+        }
+    )
+    assert kept["COIN_TREND_ATR_AVG_WINDOW"] == 10
+    assert kept["COIN_TREND_RISK_CAP_PCT"] == pytest.approx(4.5)
+    assert kept["COIN_TREND_STRUCT_STOP_ATR_MULT"] == pytest.approx(1)
+    assert kept["COIN_TREND_STRUCT_PIVOT_N_1H"] == 5
+    assert kept["COIN_TREND_TARGET_ROOM_MIN_TOUCHES"] == 3
+    assert kept["COIN_TREND_TARGET_ROOM_R"] == pytest.approx(1.5)
+    assert kept["COIN_TREND_EMA_FAST_PERIOD"] == 12
 
 
 def test_quiet_load_skips_the_catalog_dump(caplog: pytest.LogCaptureFixture) -> None:
