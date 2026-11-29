@@ -52,15 +52,70 @@ def client(web_key: None, tmp_path: Path) -> TestClient:
     return TestClient(app)
 
 
+def test_display_name_from_line_sub() -> None:
+    assert auth.display_name_from_line_sub("Udeadbeefcafe12") == "line-efcafe12"
+    assert auth.display_name_from_line_sub("!!!") == "line-partner"
+
+
+def test_line_signup_creates_pending_account(client: TestClient, monkeypatch: Any) -> None:
+    monkeypatch.setattr(
+        auth,
+        "verify_line_id_token",
+        lambda token: (
+            {"sub": "Ulineuser12345678", "email": "", "name": "Ignored"} if token == "good" else None
+        ),
+    )
+    missing = client.post(
+        "/api/partner/login",
+        json={"line_id_token": "good"},
+    )
+    assert missing.status_code == 404
+    assert missing.json()["reason"] == "not_registered"
+    resp = client.post(
+        "/api/partner/signup",
+        json={
+            "line_id_token": "good",
+            "accept_terms": True,
+            "accept_privacy": True,
+            "terms_version": auth.TERMS_VERSION,
+            "privacy_version": auth.PRIVACY_VERSION,
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["approval_status"] == auth.APPROVAL_PENDING
+    conn = open_db(Path(os.environ["JARVISE_DB"]))
+    row = conn.execute(
+        "SELECT line_sub, display_name FROM partner_web_account WHERE partner_id = ?",
+        (body["partner_id"],),
+    ).fetchone()
+    assert str(row["line_sub"]) == "Ulineuser12345678"
+    assert str(row["display_name"]) == "line-12345678"
+    conn.close()
+    again = client.post("/api/partner/login", json={"line_id_token": "good"})
+    assert again.status_code == 200
+
+
+def test_line_channel_refuses_email_login(client: TestClient, monkeypatch: Any) -> None:
+    monkeypatch.setenv("JARVISE_PARTNER_LINE_CHANNEL_ID", "1234567890")
+    resp = client.post(
+        "/api/partner/login",
+        json={"email": "som@example.com", "password": "password1234"},
+    )
+    assert resp.status_code == 400
+    assert resp.json()["reason"] == "line_required"
+
+
 def test_schema_version_includes_partner_web(tmp_path: Path) -> None:
     conn = open_db(tmp_path / "v.db")
-    assert SCHEMA_VERSION == 42
+    assert SCHEMA_VERSION == 43
     assert schema_version(conn) == SCHEMA_VERSION
     cols = {row[1] for row in conn.execute("PRAGMA table_info(partner_request)").fetchall()}
     assert "deposit_thb_satang" in cols
     assert "slip_relpath" in cols
     web_cols = {row[1] for row in conn.execute("PRAGMA table_info(partner_web_account)").fetchall()}
     assert "approval_status" in web_cols
+    assert "line_sub" in web_cols
     conn.close()
 
 

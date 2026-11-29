@@ -958,6 +958,21 @@ def _migrate_partner_web_approval(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_partner_web_line(conn: sqlite3.Connection) -> None:
+    """LINE Mini App identity (migration 43). Additive only.
+
+    ``line_sub`` is the LINE user id from a verified ID token. Email and
+    password stay optional so existing web rows are unchanged.
+    """
+    _add_column_if_missing(conn, "partner_web_account", "line_sub", "TEXT")
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_partner_web_line
+        ON partner_web_account (line_sub) WHERE line_sub IS NOT NULL
+        """
+    )
+
+
 def _migrate_partner_web_verified_auth(conn: sqlite3.Connection) -> None:
     """Quarantine keys and sessions created by the unverified PWA prototype.
 
@@ -2245,6 +2260,7 @@ MIGRATIONS: tuple[tuple[int, str, Any, bool], ...] = (
     (40, "partner_web_auth", _migrate_partner_web_auth, True),
     (41, "partner_web_approval", _migrate_partner_web_approval, True),
     (42, "partner_web_verified_auth", _migrate_partner_web_verified_auth, False),
+    (43, "partner_web_line", _migrate_partner_web_line, True),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 

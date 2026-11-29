@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useNavigate } from "react-router-dom";
 import {
   deposit,
@@ -9,8 +9,6 @@ import {
   kycDraft,
   login,
   logout,
-  passkeyLoginFinish,
-  passkeyLoginOptions,
   passkeyRegisterFinish,
   passkeyRegisterOptions,
   previewAction,
@@ -41,6 +39,13 @@ declare global {
           ) => void;
         };
       };
+    };
+    liff?: {
+      init: (cfg: { liffId: string }) => Promise<void>;
+      isInClient: () => boolean;
+      isLoggedIn: () => boolean;
+      login: () => void;
+      getIDToken: () => string | null;
     };
   }
 }
@@ -79,12 +84,10 @@ function MobileTabletGate({ children }: { children: ReactNode }) {
         <div className="card" style={{ maxWidth: 420 }}>
           <h1>ไม่รองรับบนจอคอม</h1>
           <p className="muted">
-            พอร์ตพาร์ทเนอร์เปิดได้เฉพาะมือถือและแท็บเล็ต (ความกว้างไม่เกิน {APP_MAX_WIDTH_PX}
-            px) กรุณาเปิด <strong>https://normfintech.cloud</strong> บนมือถือหรือแท็บเล็ต
-            แล้วเข้าสู่ระบบอีกครั้ง
+            พอร์ตเปิดได้บนมือถือและแท็บเล็ต ผ่าน LINE
           </p>
           <button className="primary" type="button" onClick={() => nav("/")}>
-            กลับหน้าเข้าสู่ระบบ
+            กลับ
           </button>
         </div>
       </div>
@@ -93,122 +96,91 @@ function MobileTabletGate({ children }: { children: ReactNode }) {
   return <>{children}</>;
 }
 
-function PasswordField({
-  id,
-  value,
-  onChange,
-  autoComplete,
-  required,
-  minLength,
-}: {
-  id: string;
-  value: string;
-  onChange: (v: string) => void;
-  autoComplete: "new-password" | "current-password";
-  required?: boolean;
-  minLength?: number;
-}) {
-  const [visible, setVisible] = useState(false);
-  return (
-    <div className="password-field">
-      <input
-        id={id}
-        name="password"
-        type={visible ? "text" : "password"}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        required={required}
-        minLength={minLength}
-        autoComplete={autoComplete}
-      />
-      <button
-        type="button"
-        className="password-toggle"
-        aria-label={visible ? "ซ่อนรหัสผ่าน" : "แสดงรหัสผ่าน"}
-        onClick={() => setVisible((v) => !v)}
-      >
-        {visible ? "ซ่อน" : "แสดง"}
-      </button>
-    </div>
-  );
-}
-
-function GoogleButton({
-  clientId,
-  onCredential,
-  disabled,
-}: {
-  clientId: string | null | undefined;
-  onCredential: (token: string) => void;
-  disabled?: boolean;
-}) {
-  const host = useRef<HTMLDivElement | null>(null);
-  const cb = useRef(onCredential);
-  cb.current = onCredential;
-
-  useEffect(() => {
-    if (!clientId || disabled) return;
-    let cancelled = false;
-
-    function render() {
-      if (cancelled || !host.current || !window.google?.accounts?.id) return;
-      host.current.innerHTML = "";
-      window.google.accounts.id.initialize({
-        client_id: clientId!,
-        callback: (resp) => cb.current(resp.credential),
-      });
-      window.google.accounts.id.renderButton(host.current, {
-        theme: "outline",
-        size: "large",
-        width: 320,
-        text: "continue_with",
-      });
-    }
-
-    const existing = document.querySelector<HTMLScriptElement>("script[data-gis]");
-    if (existing) {
-      if (window.google?.accounts?.id) render();
-      else existing.addEventListener("load", render);
-      return () => {
-        cancelled = true;
-      };
-    }
-    const script = document.createElement("script");
-    script.src = "https://accounts.google.com/gsi/client";
-    script.async = true;
-    script.dataset.gis = "1";
-    script.onload = () => render();
-    document.head.appendChild(script);
-    return () => {
-      cancelled = true;
-    };
-  }, [clientId, disabled]);
-
-  if (!clientId) {
-    return (
-      <p className="muted">
-        ปุ่ม Google (Gmail) ยังไม่เปิด — ตั้ง <code>JARVISE_PARTNER_GOOGLE_CLIENT_ID</code> บนเซิร์ฟเวอร์
-      </p>
-    );
-  }
-  return <div ref={host} className="google-btn" aria-disabled={disabled || undefined} />;
-}
-
 function AuthPage({ meta }: { meta: Meta | null }) {
   const nav = useNavigate();
-  const [mode, setMode] = useState<"login" | "signup">("login");
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
+  const [phase, setPhase] = useState<"wait" | "outside" | "signup" | "ready">("wait");
+  const [lineToken, setLineToken] = useState<string | null>(null);
   const [acceptTerms, setAcceptTerms] = useState(false);
   const [acceptPrivacy, setAcceptPrivacy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  async function finishAuth(fn: () => Promise<unknown>) {
-    setError(null);
+  useEffect(() => {
+    const liffId = meta?.liff_id;
+    if (!liffId) {
+      setPhase("outside");
+      return;
+    }
+    let cancelled = false;
+    const run = async () => {
+      if (!window.liff) {
+        await new Promise<void>((resolve, reject) => {
+          const script = document.createElement("script");
+          script.src = "https://static.line-scdn.net/liff/edge/2/sdk.js";
+          script.async = true;
+          script.onload = () => resolve();
+          script.onerror = () => reject(new Error("line_sdk"));
+          document.head.appendChild(script);
+        });
+      }
+      const liff = window.liff;
+      if (!liff) throw new Error("line_sdk");
+      await liff.init({ liffId });
+      if (cancelled) return;
+      if (!liff.isInClient()) {
+        setPhase("outside");
+        return;
+      }
+      if (!liff.isLoggedIn()) {
+        liff.login();
+        return;
+      }
+      const token = liff.getIDToken();
+      if (!token) {
+        setError("line_token");
+        setPhase("outside");
+        return;
+      }
+      setLineToken(token);
+      try {
+        await login({ line_id_token: token });
+        if (!cancelled) nav("/app");
+      } catch (err) {
+        if (cancelled) return;
+        const reason = err instanceof Error ? err.message : "error";
+        if (reason === "not_registered") setPhase("signup");
+        else {
+          setError(reason);
+          setPhase("ready");
+        }
+      }
+    };
+    run().catch((err: unknown) => {
+      if (cancelled) return;
+      setError(err instanceof Error ? err.message : "error");
+      setPhase("outside");
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [meta?.liff_id, nav]);
+
+  async function onSignup() {
+    if (!lineToken) return;
+    if (!acceptTerms || !acceptPrivacy) {
+      setError("accept_required");
+      return;
+    }
     setBusy(true);
+    setError(null);
     try {
-      await fn();
+      await signup({
+        line_id_token: lineToken,
+        accept_terms: acceptTerms,
+        accept_privacy: acceptPrivacy,
+        terms_version: meta?.terms_version,
+        privacy_version: meta?.privacy_version,
+      });
       nav("/app");
     } catch (err) {
       setError(err instanceof Error ? err.message : "error");
@@ -217,164 +189,42 @@ function AuthPage({ meta }: { meta: Meta | null }) {
     }
   }
 
-  async function onSubmit(e: FormEvent) {
-    e.preventDefault();
-    await finishAuth(async () => {
-      if (mode === "signup") {
-        if (!acceptTerms || !acceptPrivacy) {
-          throw new Error("accept_required");
-        }
-        await signup({
-          email,
-          password,
-          accept_terms: acceptTerms,
-          accept_privacy: acceptPrivacy,
-          terms_version: meta?.terms_version,
-          privacy_version: meta?.privacy_version,
-        });
-      } else {
-        await login({ email, password });
-      }
-    });
-  }
-
-  async function onGoogle(credential: string) {
-    await finishAuth(async () => {
-      if (mode === "signup") {
-        if (!acceptTerms || !acceptPrivacy) {
-          throw new Error("accept_required");
-        }
-        await signup({
-          google_id_token: credential,
-          accept_terms: acceptTerms,
-          accept_privacy: acceptPrivacy,
-          terms_version: meta?.terms_version,
-          privacy_version: meta?.privacy_version,
-        });
-      } else {
-        await login({ google_id_token: credential });
-      }
-    });
-  }
-
   return (
     <div className="shell auth-shell">
       <div className="auth-panel">
         <p className="brand">NormFintech</p>
         <h1 className="auth-title">Partner</h1>
-        <p className="lede">
-          เข้าสู่ระบบหรือสมัครได้ทุกอุปกรณ์ · หลังสมัครรอแอดมินอนุมัติ · พอร์ตใช้ได้เฉพาะมือถือและแท็บเล็ต
-        </p>
-        <div className="tabs" role="tablist" aria-label="โหมดเข้าใช้งาน">
-          <button
-            type="button"
-            className={mode === "login" ? "active" : ""}
-            onClick={() => setMode("login")}
-          >
-            เข้าสู่ระบบ
-          </button>
-          <button
-            type="button"
-            className={mode === "signup" ? "active" : ""}
-            onClick={() => setMode("signup")}
-          >
-            สมัคร
-          </button>
-        </div>
-        <form className="stack" onSubmit={onSubmit}>
-          {mode === "signup" ? (
-            <p className="hint">ชื่อบัญชีสร้างให้อัตโนมัติจากอีเมล — ไม่ต้องตั้งเอง</p>
-          ) : null}
-          <label htmlFor="email">อีเมล</label>
-          <input
-            id="email"
-            type="email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            required={mode === "signup" || mode === "login"}
-            autoComplete="username"
-            placeholder="you@email.com"
-          />
-          <label htmlFor="password">รหัสผ่าน</label>
-          <PasswordField
-            id="password"
-            value={password}
-            onChange={setPassword}
-            required
-            minLength={10}
-            autoComplete={mode === "signup" ? "new-password" : "current-password"}
-          />
-          {mode === "signup" ? (
-            <>
-              <label className="check">
-                <input
-                  type="checkbox"
-                  checked={acceptTerms}
-                  onChange={(e) => setAcceptTerms(e.target.checked)}
-                />
-                <span>
-                  ยอมรับ <Link to="/terms">ข้อตกลงพาร์ทเนอร์</Link>
-                </span>
-              </label>
-              <label className="check">
-                <input
-                  type="checkbox"
-                  checked={acceptPrivacy}
-                  onChange={(e) => setAcceptPrivacy(e.target.checked)}
-                />
-                <span>
-                  รับทราบ <Link to="/privacy">ประกาศความเป็นส่วนตัว</Link>
-                </span>
-              </label>
-            </>
-          ) : null}
-          {error ? <p className="error">{error}</p> : null}
-          <button className="primary" type="submit" disabled={busy}>
-            {mode === "signup" ? "สมัคร (รอแอดมินอนุมัติ)" : "เข้าสู่ระบบ"}
-          </button>
-        </form>
-        {mode === "login" ? (
-          <button
-            type="button"
-            className="ghost"
-            disabled={busy}
-            onClick={() => finishAuth(async () => {
-              const opt = await passkeyLoginOptions();
-              const cred = (await navigator.credentials.get({
-                publicKey: { ...opt.publicKey, challenge: fromB64url(opt.publicKey.challenge) },
-              })) as PublicKeyCredential | null;
-              if (!cred) throw new Error("passkey_cancelled");
-              const raw = cred.response as AuthenticatorAssertionResponse;
-              await passkeyLoginFinish({
-                challenge_id: opt.challenge_id,
-                credential: {
-                  id: cred.id,
-                  rawId: b64url(cred.rawId),
-                  type: cred.type,
-                  response: {
-                    clientDataJSON: b64url(raw.clientDataJSON),
-                    authenticatorData: b64url(raw.authenticatorData),
-                    signature: b64url(raw.signature),
-                    userHandle: raw.userHandle ? b64url(raw.userHandle) : null,
-                  },
-                },
-              });
-            })}
-          >
-            เข้าสู่ระบบด้วย passkey
-          </button>
+        {phase === "wait" ? <p className="lede">กำลังเปิด LINE…</p> : null}
+        {phase === "outside" ? <p className="lede">เปิดจาก LINE</p> : null}
+        {phase === "signup" ? (
+          <div className="stack">
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={acceptTerms}
+                onChange={(e) => setAcceptTerms(e.target.checked)}
+              />
+              <span>
+                ยอมรับ <Link to="/terms">ข้อตกลง</Link>
+              </span>
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={acceptPrivacy}
+                onChange={(e) => setAcceptPrivacy(e.target.checked)}
+              />
+              <span>
+                รับทราบ <Link to="/privacy">ความเป็นส่วนตัว</Link>
+              </span>
+            </label>
+            {error ? <p className="error">{error}</p> : null}
+            <button className="primary" type="button" disabled={busy} onClick={() => void onSignup()}>
+              สมัคร
+            </button>
+          </div>
         ) : null}
-        <div className="divider">
-          <span>หรือ</span>
-        </div>
-        <GoogleButton
-          clientId={meta?.google_client_id}
-          onCredential={onGoogle}
-          disabled={busy || (mode === "signup" && (!acceptTerms || !acceptPrivacy))}
-        />
-        <p className="footer-note">
-          ติดตั้งแอป: Android ใช้เมนูติดตั้งแอป · iPhone แชร์แล้วเลือกเพิ่มไปยังหน้าจอโฮม
-        </p>
+        {phase === "ready" && error ? <p className="error">{error}</p> : null}
       </div>
     </div>
   );

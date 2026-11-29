@@ -196,6 +196,56 @@ def verify_google_id_token(id_token: str) -> dict[str, Any] | None:
     }
 
 
+def line_login_enabled() -> bool:
+    return bool((os.environ.get("JARVISE_PARTNER_LINE_CHANNEL_ID") or "").strip())
+
+
+def display_name_from_line_sub(sub: str) -> str:
+    """System account label. Partners do not type a name; LINE profile name is not used."""
+    tail = re.sub(r"[^A-Za-z0-9]", "", sub).lower()
+    label = tail[-8:] if tail else "partner"
+    return f"line-{label}"[:64]
+
+
+def verify_line_id_token(id_token: str) -> dict[str, Any] | None:
+    """Verify a LINE ID token. Returns claims or None. Never logs the token."""
+    channel_id = (os.environ.get("JARVISE_PARTNER_LINE_CHANNEL_ID") or "").strip()
+    if not channel_id or not id_token:
+        return None
+    try:
+        resp = httpx.post(
+            "https://api.line.me/oauth2/v2.1/verify",
+            data={"id_token": id_token, "client_id": channel_id},
+            timeout=10.0,
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+    except Exception:  # noqa: BLE001
+        logger.warning("line id token verify failed")
+        return None
+    if str(data.get("aud") or "") != channel_id:
+        return None
+    if str(data.get("iss") or "") != "https://access.line.me":
+        return None
+    sub = str(data.get("sub") or "").strip()
+    if not sub:
+        return None
+    try:
+        exp = int(data.get("exp") or 0)
+    except (TypeError, ValueError):
+        exp = 0
+    if exp and exp < int(time.time()):
+        return None
+    email_raw = str(data.get("email") or "").strip()
+    email = normalize_email(email_raw) if email_raw else ""
+    return {
+        "sub": sub,
+        "email": email,
+        "name": str(data.get("name") or ""),
+    }
+
+
 def record_acceptance(
     conn: sqlite3.Connection,
     partner_id: str,
@@ -416,6 +466,86 @@ def signup_google(
             ) VALUES (?, ?, NULL, ?, ?, ?, 0, ?, ?, ?)
             """,
             (pid, email, sub, display, ref, APPROVAL_PENDING, int(now_ms), int(now_ms)),
+        )
+        record_acceptance(
+            conn,
+            pid,
+            terms_version=terms_version,
+            privacy_version=privacy_version,
+            now_ms=now_ms,
+        )
+        token = create_session(conn, pid, now_ms=now_ms)
+        return {
+            "ok": True,
+            "partner_id": pid,
+            "token": token,
+            "existing": False,
+            "approval_status": APPROVAL_PENDING,
+        }
+
+
+def signup_line(
+    conn: sqlite3.Connection,
+    *,
+    claims: dict[str, Any],
+    terms_version: str,
+    privacy_version: str,
+    now_ms: int,
+    referrer_partner_id: str | None = None,
+) -> dict[str, Any]:
+    if terms_version != TERMS_VERSION or privacy_version != PRIVACY_VERSION:
+        return {"ok": False, "reason": "stale_docs"}
+    sub = str(claims["sub"]).strip()
+    if not sub:
+        return {"ok": False, "reason": "bad_line"}
+    email = normalize_email(str(claims.get("email") or ""))
+    email_s = email if email and valid_email(email) else None
+    display = display_name_from_line_sub(sub)
+    with transaction(conn):
+        existing = conn.execute(
+            "SELECT partner_id, approval_status FROM partner_web_account WHERE line_sub = ?",
+            (sub,),
+        ).fetchone()
+        if existing is None and email_s:
+            existing = conn.execute(
+                "SELECT partner_id, approval_status FROM partner_web_account WHERE email = ?",
+                (email_s,),
+            ).fetchone()
+        if existing is not None:
+            pid = str(existing["partner_id"])
+            conn.execute(
+                """
+                UPDATE partner_web_account
+                SET line_sub = ?, updated_at_ms = ?
+                WHERE partner_id = ? AND (line_sub IS NULL OR line_sub = ?)
+                """,
+                (sub, int(now_ms), pid, sub),
+            )
+            token = create_session(conn, pid, now_ms=now_ms)
+            status = str(existing["approval_status"] or APPROVAL_APPROVED)
+            return {
+                "ok": True,
+                "partner_id": pid,
+                "token": token,
+                "existing": True,
+                "approval_status": status if status in _APPROVAL_VALUES else APPROVAL_APPROVED,
+            }
+        made = ps.create_partner(conn, name=display, now_ms=now_ms)
+        if not made.get("ok"):
+            return {"ok": False, "reason": str(made.get("reason") or "create_failed")}
+        pid = str(made["partner_id"])
+        ref = str(referrer_partner_id) if referrer_partner_id else None
+        if ref is not None and ps.get_partner(conn, ref) is None:
+            ref = None
+        conn.execute(
+            """
+            INSERT INTO partner_web_account (
+                partner_id, email, password_hash, google_sub, line_sub, display_name,
+                referrer_partner_id, totp_enabled, approval_status,
+                created_at_ms, updated_at_ms
+            ) VALUES (?, ?, NULL, NULL, ?, ?, ?, 0, ?, ?, ?)
+            """,
+            (pid, email_s, sub, display, ref, APPROVAL_PENDING, int(now_ms), int(now_ms)),
         )
         record_acceptance(
             conn,
