@@ -1,0 +1,849 @@
+"""Section 6 setting catalog for the Hermes trader. Data only; no I/O.
+
+Every key from the locked plan table is registered here. S1 does not consult
+these values from Main, assist, analyze, ingest, or trade code. S7-tagged
+keys keep the plan default and wait for a later wiring PR.
+
+``LLM_MODEL`` is the sentinel ``role_routed``. There is no single model id
+and no ``TRADER_ENTRY_ESCALATE_MODEL`` key. ``RISK_PCT_SOURCE`` stores the
+code default 1.0 of ``assist_settings.risk_pct``; a production 3.0 is an
+owner override, not this default.
+
+Env names use ``HERMES_`` plus the upper-case key, except keys that already
+start with ``HERMES_`` and the named keys ``JARVISE_ASSIST_MAX_OPEN_IDEAS``,
+``LLM_BUDGET_CAP_USD_MO``, and ``LLM_BUDGET_ALERT_USD_MO``. No keys share an
+env name.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+_BASE = "S1 catalog only; not consulted by live code."
+_S7 = "Registered for later S7/wiring PRs; not consulted by live code in S1."
+
+_EXPLICIT_ENV = frozenset(
+    {
+        "JARVISE_ASSIST_MAX_OPEN_IDEAS",
+        "LLM_BUDGET_CAP_USD_MO",
+        "LLM_BUDGET_ALERT_USD_MO",
+    }
+)
+
+_MAJORS = (
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT",
+    "BNBUSDT",
+    "ADAUSDT",
+    "DOGEUSDT",
+    "XRPUSDT",
+)
+_TFS = ("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "3d", "1w")
+_PROFILES = (
+    "manager",
+    "orchestrator",
+    "trader",
+    "reviewer",
+    "researcher",
+    "watcher",
+    "accountant",
+)
+_SLOTS = tuple(f"{hour:02d}" for hour in range(24))
+_EFFORT = ("low", "medium", "high")
+_TTL = ("5m", "1h", "24h", "auto")
+
+_TYPE_NAMES = {
+    "bool": "bool",
+    "int": "int",
+    "float": "float",
+    "enum": "str",
+    "clock": "str",
+    "model": "str",
+    "token": "str",
+    "hostport": "str",
+    "csv_int": "tuple[int, ...]",
+    "csv_float": "tuple[float, ...]",
+    "csv_str": "tuple[str, ...]",
+    "csv_symbol": "tuple[str, ...]",
+}
+
+
+def env_name_for(key: str) -> str:
+    """Env name recorded for ``key``. The loader does not read the process env."""
+    if key in _EXPLICIT_ENV or key.startswith("HERMES_"):
+        return key
+    return "HERMES_" + key.upper()
+
+
+def _note(s7: bool, extra: str) -> str:
+    head = _S7 if s7 else _BASE
+    if extra:
+        return f"{head} {extra}"
+    return head
+
+
+@dataclass(frozen=True, slots=True)
+class SettingSpec:
+    """One locked setting: key, default, bounds, unit, type, and env name."""
+
+    key: str
+    kind: str
+    default: object
+    unit: str
+    minimum: object | None = None
+    maximum: object | None = None
+    allowed: tuple[str, ...] | None = None
+    env: str = ""
+    notes: str = ""
+    pattern: str | None = None
+    item_min: float | None = None
+    item_max: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.env == "":
+            object.__setattr__(self, "env", env_name_for(self.key))
+
+    @property
+    def type_name(self) -> str:
+        """Python type name tests can print next to the plan key."""
+        return _TYPE_NAMES[self.kind]
+
+
+def _bool(key: str, default: bool, *, s7: bool = False, note: str = "") -> SettingSpec:
+    return SettingSpec(key=key, kind="bool", default=default, unit="bool", notes=_note(s7, note))
+
+
+def _int(
+    key: str,
+    default: int,
+    lo: int,
+    hi: int,
+    unit: str,
+    *,
+    s7: bool = False,
+    note: str = "",
+) -> SettingSpec:
+    return SettingSpec(
+        key=key,
+        kind="int",
+        default=default,
+        unit=unit,
+        minimum=lo,
+        maximum=hi,
+        notes=_note(s7, note),
+    )
+
+
+def _float(
+    key: str,
+    default: float,
+    lo: float,
+    hi: float,
+    unit: str,
+    *,
+    s7: bool = False,
+    note: str = "",
+) -> SettingSpec:
+    return SettingSpec(
+        key=key,
+        kind="float",
+        default=default,
+        unit=unit,
+        minimum=lo,
+        maximum=hi,
+        notes=_note(s7, note),
+    )
+
+
+def _enum(
+    key: str,
+    default: str,
+    allowed: tuple[str, ...],
+    unit: str = "enum",
+    *,
+    s7: bool = False,
+    note: str = "",
+) -> SettingSpec:
+    return SettingSpec(
+        key=key,
+        kind="enum",
+        default=default,
+        unit=unit,
+        allowed=allowed,
+        notes=_note(s7, note),
+    )
+
+
+def _clock(key: str, default: str, *, s7: bool = False, note: str = "") -> SettingSpec:
+    return SettingSpec(
+        key=key,
+        kind="clock",
+        default=default,
+        unit="clock",
+        minimum="00:00",
+        maximum="23:59",
+        notes=_note(s7, note),
+    )
+
+
+def _model(key: str, default: str, *, note: str = "") -> SettingSpec:
+    return SettingSpec(
+        key=key,
+        kind="model",
+        default=default,
+        unit="model id",
+        minimum=1,
+        maximum=128,
+        notes=_note(False, note),
+    )
+
+
+def _symbols(
+    key: str,
+    default: tuple[str, ...],
+    lo: int,
+    hi: int,
+    *,
+    note: str = "",
+) -> SettingSpec:
+    return SettingSpec(
+        key=key,
+        kind="csv_symbol",
+        default=default,
+        unit="comma-separated list",
+        minimum=lo,
+        maximum=hi,
+        notes=_note(False, note),
+    )
+
+
+def _csv_int(
+    key: str,
+    default: tuple[int, ...],
+    lo: int,
+    hi: int,
+    item_min: float,
+    item_max: float,
+    *,
+    s7: bool = False,
+    note: str = "",
+) -> SettingSpec:
+    return SettingSpec(
+        key=key,
+        kind="csv_int",
+        default=default,
+        unit="comma-separated list",
+        minimum=lo,
+        maximum=hi,
+        item_min=item_min,
+        item_max=item_max,
+        notes=_note(s7, note),
+    )
+
+
+def _csv_float(
+    key: str,
+    default: tuple[float, ...],
+    lo: int,
+    hi: int,
+    item_min: float,
+    item_max: float,
+    *,
+    note: str = "",
+) -> SettingSpec:
+    return SettingSpec(
+        key=key,
+        kind="csv_float",
+        default=default,
+        unit="comma-separated list",
+        minimum=lo,
+        maximum=hi,
+        item_min=item_min,
+        item_max=item_max,
+        notes=_note(False, note),
+    )
+
+
+def _csv_str(
+    key: str,
+    default: tuple[str, ...],
+    allowed: tuple[str, ...],
+    lo: int,
+    hi: int,
+    *,
+    s7: bool = False,
+    note: str = "",
+) -> SettingSpec:
+    return SettingSpec(
+        key=key,
+        kind="csv_str",
+        default=default,
+        unit="comma-separated list",
+        minimum=lo,
+        maximum=hi,
+        allowed=allowed,
+        notes=_note(s7, note),
+    )
+
+
+_CATALOG_ROWS: tuple[SettingSpec, ...] = (
+    _enum("HERMES_TRADER_MODE", "off", ("off", "shadow", "advice")),
+    _bool("LLM_ON", False),
+    _bool("TG_ADVICE_ON", False),
+    _bool("TG_BUTTONS_ON", False),
+    _bool("TG_Q_CMD_ON", False),
+    _bool("NEWS_INPUT_ON", False),
+    _bool("CHART_IMAGE_ON", False, note="Digest images stay off (D4)."),
+    _enum("ASSIST_CARDS_MODE", "on", ("on", "fallback", "off")),
+    _int("SHADOW_MIN_DAYS", 14, 1, 3650, "days"),
+    _int("SHADOW_MIN_SETUPS", 30, 1, 100000, "setups"),
+    _int("EVAL_MIN_TRADES", 30, 1, 100000, "trades"),
+    _int("EVAL_BOOTSTRAP_N", 2000, 1, 1000000, "count"),
+    _int("EVAL_CI_LEVEL", 95, 50, 99, "percent"),
+    _float("EDGE_MIN_R", 0.15, 0.0, 10.0, "R"),
+    _float("DD_TOL_R", 1.0, 0.0, 100.0, "R"),
+    _int("EVAL_MIN_REGIME_EVENTS", 5, 1, 100000, "events"),
+    _bool("EVAL_REQUIRE_ABS", True),
+    _bool("EVAL_REQUIRE_LIFT", True),
+    _int("WF_TRAIN_DAYS", 21, 1, 3650, "days"),
+    _int("WF_TEST_DAYS", 7, 1, 3650, "days"),
+    _int("SIM_SLIP_BPS", 2, 0, 100, "bps"),
+    _enum("SIM_TF", "5m", _TFS, "timeframe"),
+    _int("SIM_DECISION_LATENCY_S", 60, 0, 86400, "seconds"),
+    _int("MATCH_WINDOW_MIN", 30, 0, 1440, "minutes"),
+    _int("POS_STALE_MIN", 15, 1, 100000, "minutes"),
+    _int("EQUITY_STALE_MIN", 360, 1, 100000, "minutes"),
+    _int("DATA_STALE_BARS", 1, 0, 10000, "bars"),
+    _int("ACCOUNT_SNAPSHOT_MAX_AGE_S", 120, 1, 86400, "seconds"),
+    _int("MIN_BARS_4H", 70, 1, 10000, "bars"),
+    _int("MIN_BARS_1H", 200, 1, 10000, "bars"),
+    _int("LOOKBACK_BARS_4H", 150, 1, 10000, "bars"),
+    _int(
+        "EMA200_HISTORY_BARS",
+        400,
+        1,
+        10000,
+        "bars",
+        note="Plan policy is 400 bars. Ingest still waits until about 661 bars before publishing EMA200.",
+    ),
+    _symbols(
+        "AGENT_UNIVERSE",
+        _MAJORS,
+        1,
+        50,
+        note="Same seven majors as assist ASSIST_SYMBOLS.",
+    ),
+    _symbols("AGENT_UNIVERSE_EXTRA", (), 0, 50),
+    _int("MIN_QVOL_USDT", 150000000, 0, 10**13, "USDT"),
+    _int("ADX_PERIOD", 14, 1, 500, "bars"),
+    _int("ADX_TREND", 25, 0, 100, "ADX"),
+    _int("ADX_RANGE", 20, 0, 100, "ADX"),
+    _int("EMA_FAST", 20, 1, 2000, "bars"),
+    _int("EMA_MID", 50, 1, 2000, "bars"),
+    _int("EMA_SLOW", 200, 1, 2000, "bars"),
+    _int("EMA_SLOPE_BARS", 3, 1, 500, "bars"),
+    _int("ATR_PERIOD", 14, 1, 500, "bars"),
+    _float("HIGH_VOL_X", 2.0, 0.0, 100.0, "ratio"),
+    _int("ATR_AVG_WINDOW", 50, 1, 5000, "bars"),
+    _int("PIVOT_N_4H", 2, 1, 50, "bars"),
+    _int("PIVOT_N_1H", 3, 1, 50, "bars"),
+    _float("ZONE_CLUSTER_GAP_ATR", 0.5, 0.0, 50.0, "ATR"),
+    _int("ZONE_MIN_TOUCHES", 2, 1, 100, "count"),
+    _float("ARM_ATR", 0.5, 0.0, 50.0, "ATR"),
+    _float("NEAR_LEVEL_ATR", 0.5, 0.0, 50.0, "ATR"),
+    _enum("TRG_TF", "5m", _TFS, "timeframe"),
+    _enum("INV_TF", "15m", _TFS, "timeframe"),
+    _int("TRG_WICK_PCT", 50, 0, 100, "percent"),
+    _int("TRG_RECLAIM_BARS", 6, 1, 500, "bars"),
+    _float("AGENT_CHASE_R", 0.25, 0.0, 5.0, "R"),
+    _enum("STOP_MODEL", "atr4h", ("atr4h",)),
+    _float(
+        "ATR_STOP_MULT",
+        1.5,
+        1.5,
+        10.0,
+        "ATR",
+        s7=True,
+        note="Live floor stays 1.5 times ATR.",
+    ),
+    _float("STOP_BUFFER_ATR1H", 0.75, 0.0, 20.0, "ATR"),
+    _float("MAX_STOP_ATR1H", 3.0, 0.0, 50.0, "ATR"),
+    _float("TARGET_R", 2.0, 0.1, 20.0, "R"),
+    _csv_float("TP_R_LEVELS", (1.0, 2.0), 1, 10, 0.01, 20.0),
+    _int("TP1_CLOSE_PCT", 50, 0, 100, "percent"),
+    _float("REACH_K", 0.5, 0.0, 5.0, "ratio"),
+    _float(
+        "RISK_PCT_SOURCE",
+        1.0,
+        0.5,
+        3.0,
+        "percent",
+        note=(
+            "Source pointer is assist_settings.risk_pct. Code default is 1.0. "
+            "Production 3.0 is an owner-set override, not this default."
+        ),
+    ),
+    _float(
+        "RISK_SCALE_MIN",
+        0.5,
+        math.nextafter(0.0, 1.0),
+        1.0,
+        "ratio",
+        note="Greater than 0 and at most 1.",
+    ),
+    _float(
+        "RISK_SCALE_MAX",
+        1.0,
+        math.nextafter(0.0, 1.0),
+        1.0,
+        "ratio",
+        note="Greater than 0 and at most 1.",
+    ),
+    _int("MANAGE_REDUCE_PCT", 50, 0, 100, "percent"),
+    _int("MAX_LEVERAGE", 5, 1, 5, "ratio"),
+    _float("MARGIN_BUFFER", 0.95, 0.0, 1.0, "ratio"),
+    _int("MARGIN_CAP_PCT", 50, 0, 100, "percent"),
+    _int("LIQ_MULT", 2, 1, 20, "ratio"),
+    _int("ASSIST_FEE_BPS_PER_SIDE", 6, 0, 100, "bps"),
+    _int("FEE_MAX_R_PCT", 15, 0, 100, "percent"),
+    _int("MAIN_MAX_OPEN_IDEAS", 2, 1, 100, "count", s7=True),
+    _int("MAIN_PORT_RISK_MULT", 2, 0, 20, "ratio", s7=True),
+    _int(
+        "MAIN_PORT_RISK_CEIL_PCT",
+        6,
+        0,
+        6,
+        "percent",
+        s7=True,
+        note="Matches the shipped portfolio risk ceiling of 6 percent.",
+    ),
+    _int(
+        "JARVISE_ASSIST_MAX_OPEN_IDEAS",
+        2,
+        1,
+        100,
+        "count",
+        note=(
+            "Shipped reader is jarvise_assist.sizing.max_open_ideas "
+            "(code default 2, no upper bound). This loader does not replace that parser."
+        ),
+    ),
+    _int("MAIN_SIDE_RISK_CAP_PCT", 6, 0, 100, "percent"),
+    _int("CORR_GROUP_RISK_CAP_PCT", 6, 0, 100, "percent"),
+    _int("CORR_LOOKBACK_BARS", 60, 2, 5000, "bars"),
+    _float("CORR_MIN_ABS", 0.70, 0.0, 1.0, "ratio"),
+    _symbols("MUTEX_GROUP", _MAJORS, 1, 50),
+    _int("MUTEX_MAX_PER_SIDE", 1, 1, 20, "count"),
+    _enum("TREND_MODEL", "ema_stack", ("ema_stack",), s7=True),
+    _float("RANGE_EMA_PCT", 0.015, 0.0, 1.0, "ratio", s7=True),
+    _float("CHAOTIC_ATR_PCT", 0.05, 0.0, 1.0, "ratio", s7=True),
+    _float("CONFIDENCE_THRESHOLD", 0.55, 0.55, 1.0, "ratio", s7=True),
+    _float("MAIN_CHASE_R", 0.3, 0.0, 5.0, "R", s7=True),
+    _bool("HTF_ENABLED", True, s7=True),
+    _enum("HTF_TF", "1d", _TFS, "timeframe", s7=True),
+    _float("CONF_BASE", 0.6, 0.0, 1.0, "ratio", s7=True),
+    _float("CONF_RSI_BONUS", 0.15, 0.0, 1.0, "ratio", s7=True),
+    _float("CONF_RSI_PENALTY", 0.35, 0.0, 1.0, "ratio", s7=True),
+    _float("CONF_RSI_EXTREME", 0.10, 0.0, 1.0, "ratio", s7=True),
+    _float("CONF_EMA20_PENALTY", 0.10, 0.0, 1.0, "ratio", s7=True),
+    _float("CONF_MIN", 0.05, 0.0, 1.0, "ratio", s7=True),
+    _float("CONF_MAX", 0.95, 0.0, 1.0, "ratio", s7=True),
+    _int("CONF_RSI_LONG_LO", 45, 0, 100, "RSI", s7=True),
+    _int("CONF_RSI_LONG_HI", 70, 0, 100, "RSI", s7=True),
+    _int("CONF_RSI_SHORT_LO", 30, 0, 100, "RSI", s7=True),
+    _int("CONF_RSI_SHORT_HI", 55, 0, 100, "RSI", s7=True),
+    _int("CONF_RSI_LONG_OS", 30, 0, 100, "RSI", s7=True),
+    _int("CONF_RSI_SHORT_OB", 70, 0, 100, "RSI", s7=True),
+    _int("CONF_RSI_LONG_OB", 75, 0, 100, "RSI", s7=True),
+    _int("CONF_RSI_SHORT_OS", 25, 0, 100, "RSI", s7=True),
+    _float("BASE_SIZE_PCT", 1.5, 0.0, 100.0, "percent", s7=True),
+    _float("MAX_SIZE_PCT", 2.0, 0.0, 100.0, "percent", s7=True),
+    _int("IDEA_LOOKBACK_MS", 14400000, 0, 40_000_000_000, "milliseconds", s7=True),
+    _int("SAME_IDEA_MS", 86400000, 0, 40_000_000_000, "milliseconds", s7=True),
+    _csv_int(
+        "ASSIST_HOURS",
+        (0, 4, 8, 12, 16, 20),
+        1,
+        24,
+        0,
+        23,
+        s7=True,
+    ),
+    _int("ASSIST_MINUTE", 25, 0, 59, "minutes", s7=True),
+    _int(
+        "ANALYSIS_PUBLISH_LAG_MS",
+        4200000,
+        0,
+        40_000_000_000,
+        "milliseconds",
+        s7=True,
+        note="About 70 minutes from the signal bar open.",
+    ),
+    _int("CLOSE_EVENT_MERGE_MS", 120000, 0, 3_600_000, "milliseconds", s7=True),
+    _clock(
+        "NIGHT_START",
+        "23:30",
+        s7=True,
+        note="Used only when NIGHT_HOLD_ENABLED is true.",
+    ),
+    _clock(
+        "NIGHT_END",
+        "07:30",
+        s7=True,
+        note="Used only when NIGHT_HOLD_ENABLED is true.",
+    ),
+    _clock(
+        "MORNING_RECHECK",
+        "08:20",
+        s7=True,
+        note="Used only when NIGHT_HOLD_ENABLED is true.",
+    ),
+    _bool(
+        "NIGHT_HOLD_ENABLED",
+        False,
+        note="R8 night-hold was cancelled; default false. S1 does not change is_night_hold.",
+    ),
+    _int("PAUSE_STREAK_N", 3, 1, 100, "trades", s7=True),
+    _clock("PAUSE_RESUME_AT", "08:20", s7=True),
+    _bool("PAUSE_COUNT_QUICK", False),
+    _bool("DAY_LOSS_COUNT_MANUAL", False),
+    _int("WEEK_LOSS_R", 4, 1, 100, "R", s7=True),
+    _int("DAY_LOSS_CAP_R", 3, 1, 100, "R", s7=True),
+    _int("DAY_LOSS_DEEPER_R", 1, 0, 100, "R", s7=True),
+    _int("quick_x4_streak_n", 2, 1, 100, "trades"),
+    _float("quick_x4_day_loss_pct", 1.0, 0.0, 100.0, "percent"),
+    _enum(
+        "quick_x4_mode",
+        "warn",
+        ("warn", "block"),
+        note="Default warn. block is named but not wired.",
+    ),
+    _int("quick_same_side_cap", 2, 1, 5, "count"),
+    _enum(
+        "DIGEST_SCHEDULE",
+        "4h_close",
+        ("4h_close",),
+        note="Token for every closed 4h bar.",
+    ),
+    _int("DIGEST_DELAY_MIN", 10, 0, 1440, "minutes"),
+    _int("MAX_TRIGGER_ALERTS_PER_DAY", 6, 0, 1000, "count"),
+    _int("SCORE_PASS", 70, 0, 100, "score"),
+    _int("MSG_MAX_LINES", 20, 1, 500, "count"),
+    _enum(
+        "LLM_MODEL",
+        "role_routed",
+        ("role_routed",),
+        note="No single model id. Entry uses TRADER_ENTRY_MODEL and questions use TRADER_QA_MODEL.",
+    ),
+    _int("LLM_TIMEOUT_S", 60, 1, 600, "seconds"),
+    _float("LLM_PRICE_TOL_PCT", 0.1, 0.0, 100.0, "percent"),
+    _int("LLM_MAX_CALLS_PER_DAY", 100, 0, 100000, "calls"),
+    _float("LLM_MAX_USD_PER_DAY", 5.0, 0.0, 10000.0, "USD"),
+    _enum("REVIEW_GATE_MODE", "off", ("off", "shadow", "gate")),
+    _model("REVIEW_MODEL", "anthropic/claude-opus-5.5"),
+    _model("REVIEW_MODEL_COMPARE", "google/gemini-4-neon"),
+    _bool("REVIEW_SHADOW_COMPARE_ON", True),
+    _model("REVIEW_MODEL_FALLBACK", "google/gemini-4-carbon"),
+    _bool("REVIEW_FALLBACK_ON", False),
+    _bool("REVIEW_CONSENSUS_ON", False),
+    _model("REVIEW_CONSENSUS_MODEL", "google/gemini-4-carbon"),
+    _enum("REVIEW_CONSENSUS_RULE", "both_pass", ("both_pass",)),
+    _enum(
+        "REVIEW_DOWN_POLICY",
+        "lock",
+        ("lock", "deterministic_only", "owner_override"),
+    ),
+    _int("REVIEW_TTL_SEC", 180, 1, 86400, "seconds"),
+    _float("REVIEW_MAX_MOVE_R", 0.15, 0.0, 5.0, "R"),
+    _float("REVIEW_PRECHECK_DRIFT_R", 0.15, 0.0, 5.0, "R"),
+    _float("REVIEW_FILL_ENVELOPE_R", 0.10, 0.0, 5.0, "R"),
+    _int("REVIEW_MARK_MAX_AGE_MS", 3000, 0, 3_600_000, "milliseconds"),
+    _int("REVIEW_MAX_OUTPUT_TOKENS", 4000, 1, 200000, "tokens"),
+    _int("REVIEW_TIMEOUT_S", 45, 1, 600, "seconds"),
+    _int("REVIEW_MAX_CALLS_PER_DAY", 24, 0, 100000, "calls"),
+    _float("REVIEW_MAX_USD_PER_DAY", 5.0, 0.0, 10000.0, "USD"),
+    _bool(
+        "REVIEW_CHART_IMAGE_ON",
+        True,
+        note="Reviewer images default on; a review does not require an image.",
+    ),
+    _bool("REVIEW_IMAGE_REQUIRED", False),
+    _enum("REVIEW_REASONING_EFFORT", "high", _EFFORT),
+    _csv_str("REVIEW_TF_LIST", ("4h", "1h", "15m", "5m"), _TFS, 1, 8),
+    _int("REVIEW_BARS_PER_TF", 80, 1, 5000, "bars"),
+    _int("REVIEW_SHADOW_MIN", 30, 1, 100000, "trades"),
+    _bool("HERMES_SELFIMPROVE_ON", False),
+    _bool("HERMES_JOURNAL_ON", False),
+    _bool("HERMES_POSTMORTEM_ON", False),
+    _bool("HERMES_LESSON_PIPELINE_ON", False),
+    _bool("HERMES_SHADOW_REJECT_ON", False),
+    _bool("HERMES_TUNE_PROPOSE_ON", False),
+    _bool("HERMES_SCORECARD_ON", False),
+    _bool("HERMES_DRIFT_ON", False),
+    _bool("HERMES_STALE_ORDER_ON", False),
+    _bool("HERMES_KNOWLEDGE_LOOP_ON", False),
+    _bool("HERMES_WEEKLY_REVIEW_ON", False),
+    _enum(
+        "BINANCE_RO_OWNER",
+        "none",
+        ("none",),
+        note="D17=A locks this to none. jobs/hermes stay rejected.",
+    ),
+    _int("JOURNAL_POLL_SEC", 180, 1, 86400, "seconds"),
+    _int("JOURNAL_CLOSE_SLA_SEC", 600, 1, 86400, "seconds"),
+    _float("JOURNAL_PNL_TOL_USDT", 0.05, 0.0, 1000.0, "USDT"),
+    _int("JOURNAL_MATCH_WINDOW_MIN", 15, 0, 1440, "minutes"),
+    _int("JOURNAL_BACKFILL_DAYS", 7, 1, 3650, "days"),
+    _int("POSTMORTEM_SLA_SEC", 900, 1, 86400, "seconds"),
+    _int("POSTMORTEM_MAX_LINES", 12, 1, 500, "count"),
+    _int("LESSON_REPEAT_N", 3, 1, 100, "count"),
+    _int("LESSON_REPEAT_DAYS", 30, 1, 3650, "days"),
+    _int("RULE_ROLLBACK_APPLY_SEC", 300, 0, 86400, "seconds"),
+    _int("AUDIT_RETAIN_DAYS", 365, 1, 3650, "days"),
+    _int("SI_PHASE0_DAYS", 7, 1, 3650, "days"),
+    _int("SI_PHASE1_DAYS", 21, 1, 3650, "days"),
+    _int("SI_JOURNAL_COVERAGE_PCT", 95, 0, 100, "percent"),
+    _int("SI_SHADOW_COVERAGE_PCT", 95, 0, 100, "percent"),
+    _int("TUNE_MIN_N", 20, 1, 100000, "trades"),
+    _float("TUNE_MIN_LIFT_R", 0.05, 0.0, 10.0, "R"),
+    _int("TUNE_MAX_DD_INCREASE_PCT", 20, 0, 100, "percent"),
+    _int("TUNE_MAX_PER_WEEK", 1, 0, 52, "count"),
+    _int("SCORECARD_MIN_N", 10, 1, 100000, "trades"),
+    _int("DRIFT_LOOKBACK_DAYS", 30, 1, 3650, "days"),
+    _int("DRIFT_REGIME_SHIFT_PP", 20, 0, 100, "percentage points"),
+    _float("DRIFT_SLIP_MULT", 2.0, 0.0, 100.0, "ratio"),
+    _int("DRIFT_SCORE_WINDOW_N", 20, 1, 100000, "count"),
+    _int("STALE_ALERT_DEDUP_MIN", 30, 0, 1440, "minutes"),
+    _int("KNOWLEDGE_REVIEW_DAYS", 30, 1, 3650, "days"),
+    _int("WEEKLY_REVIEW_DOW", 0, 0, 6, "dow"),
+    _clock("WEEKLY_REVIEW_AT", "18:00"),
+    _bool("OVERNIGHT_BE_ADVICE_ON", False),
+    _float("OVERNIGHT_BE_AT_R", 1.0, 0.0, 10.0, "R"),
+    _bool("RANK_GATES_ON", False),
+    _enum("RANK_MODEL", "jarvise_confidence", ("jarvise_confidence",)),
+    _int("RANK_SECOND_MIN", 75, 0, 100, "score"),
+    _enum("INDICATOR_BACKFILL_SOURCE", "public_klines", ("public_klines",)),
+    _csv_str("INDICATOR_BACKFILL_TFS", ("1d", "4h", "1h", "15m"), _TFS, 1, 8),
+    _int("INDICATOR_BACKFILL_PRE_BARS", 400, 1, 10000, "bars"),
+    _int("RANK_BACKTEST_LOOKBACK_DAYS", 45, 1, 3650, "days"),
+    _bool("RANK_BACKTEST_BEFORE_SHADOW", True),
+    _int("OPENCLAW_BACKUP_KEEP_DAYS", 30, 1, 3650, "days"),
+    _enum("HERMES_RUNTIME_MODE", "multiplex_7", ("multiplex_7", "separate_python")),
+    _csv_str("HERMES_PROFILES", _PROFILES, _PROFILES, 1, 7),
+    _bool("HERMES_WEB_TOOLS", False),
+    _bool("HERMES_COPY_397_KANBAN_BAN", False),
+    _bool("RESEARCH_FETCH_ON", True),
+    SettingSpec(
+        key="HERMES_EGRESS_ALLOW",
+        kind="hostport",
+        default="openrouter.ai:443",
+        unit="host:port",
+        minimum=1,
+        maximum=80,
+        notes=_note(False, "Host and port. Port must be 1 to 65535."),
+    ),
+    _bool(
+        "OPENROUTER_KEY_AGENTS_SEPARATE",
+        True,
+        note="Flag only. This catalog does not read an API key.",
+    ),
+    _bool("RAM_START_GATE_ON", False),
+    _float("RAM_TYPICAL_MIN_GIB", 4.0, 0.0, 128.0, "GiB"),
+    _float("RAM_TYPICAL_MAX_GIB", 5.5, 0.0, 128.0, "GiB"),
+    _float("RAM_PEAK_GIB", 14.0, 0.0, 128.0, "GiB"),
+    _int("HOST_RAM_MAX_MIB", 16384, 1, 1_048_576, "MiB"),
+    _int("HOST_CURRENT_VCPU", 4, 1, 256, "vCPU"),
+    _int("HOST_CURRENT_RAM_GB", 16, 1, 1024, "GB"),
+    _int("RAM_OS_MIB", 1024, 0, 1_048_576, "MiB"),
+    _bool("LEARNINGYARD_IN_PRODUCTION", False),
+    _int("LEARNINGYARD_MEASURED_MIB", 0, 0, 1_048_576, "MiB"),
+    _int("LEARNINGYARD_RESERVE_MIN_MIB", 1536, 0, 1_048_576, "MiB"),
+    _int("LEARNINGYARD_RESERVE_MIB", 2048, 0, 1_048_576, "MiB"),
+    _int(
+        "JARVISE_STACK_BUDGET_MIB",
+        13312,
+        0,
+        1_048_576,
+        "MiB",
+        note="Default identity: 16384 - 1024 - 2048. Overrides are not cross-checked.",
+    ),
+    _int(
+        "MEM_ALWAYS_ON_SUM_MIB",
+        9796,
+        0,
+        1_048_576,
+        "MiB",
+        note="Default equals the sum of always-on MEM_LIMIT_* values.",
+    ),
+    _int("HOST_SPARE_MIB", 3516, 0, 1_048_576, "MiB"),
+    _int("MEM_RESERVATION_JOBS_MIB", 512, 0, 1_048_576, "MiB"),
+    _int("MEM_RESERVATION_WEB_MIB", 128, 0, 1_048_576, "MiB"),
+    _int("MEM_RESERVATION_REDIS_MIB", 64, 0, 1_048_576, "MiB"),
+    _int("MEM_RESERVATION_QDRANT_MIB", 400, 0, 1_048_576, "MiB"),
+    _int("MEM_RESERVATION_N8N_MIB", 256, 0, 1_048_576, "MiB"),
+    _int("MEM_RESERVATION_HERMES_MIB", 1536, 0, 1_048_576, "MiB"),
+    _int("MEM_RESERVATION_HERMES_EGRESS_MIB", 32, 0, 1_048_576, "MiB"),
+    _int("MEM_RESERVATION_RESEARCH_FETCH_MIB", 128, 0, 1_048_576, "MiB"),
+    _int("MEM_RESERVATION_RESEARCH_EGRESS_MIB", 32, 0, 1_048_576, "MiB"),
+    _int("MEM_RESERVATION_JARVISE_MCP_MIB", 64, 0, 1_048_576, "MiB"),
+    _int("MEM_RESERVATION_RESEARCH_DB_MIB", 256, 0, 1_048_576, "MiB"),
+    _int("MEM_LIMIT_JOBS_MIB", 2500, 0, 1_048_576, "MiB"),
+    _int("MEM_LIMIT_WEB_MIB", 512, 0, 1_048_576, "MiB"),
+    _int("MEM_LIMIT_REDIS_MIB", 256, 0, 1_048_576, "MiB"),
+    _int("MEM_LIMIT_QDRANT_MIB", 1024, 0, 1_048_576, "MiB"),
+    _int("MEM_LIMIT_N8N_MIB", 768, 0, 1_048_576, "MiB"),
+    _int("MEM_LIMIT_HERMES_MIB", 3072, 0, 1_048_576, "MiB"),
+    _int("MEM_LIMIT_HERMES_EGRESS_MIB", 128, 0, 1_048_576, "MiB"),
+    _int("MEM_LIMIT_RESEARCH_FETCH_MIB", 384, 0, 1_048_576, "MiB"),
+    _int("MEM_LIMIT_RESEARCH_EGRESS_MIB", 128, 0, 1_048_576, "MiB"),
+    _int("MEM_LIMIT_JARVISE_MCP_MIB", 256, 0, 1_048_576, "MiB"),
+    _int("MEM_LIMIT_RESEARCH_DB_MIB", 768, 0, 1_048_576, "MiB"),
+    _int("MEM_LIMIT_RESEARCH_GRAPHQL_MIB", 0, 0, 1_048_576, "MiB"),
+    _int("MEM_LIMIT_WORKER_MIB", 0, 0, 1_048_576, "MiB"),
+    _int("MEM_LIMIT_OBS_MIB", 0, 0, 1_048_576, "MiB"),
+    _int("MEM_LIMIT_RESEARCH_GRAPHQL_IF_ON_MIB", 256, 0, 1_048_576, "MiB"),
+    _int("MEM_LIMIT_WORKER_IF_ON_MIB", 2500, 0, 1_048_576, "MiB"),
+    _int("MEM_LIMIT_OBS_IF_ON_MIB", 512, 0, 1_048_576, "MiB"),
+    _int("RESEARCH_DB_SHARED_BUFFERS_MIB", 128, 0, 1_048_576, "MiB"),
+    _bool("HERMES_BROWSER_ON", False),
+    _float("CPU_JOBS", 1.5, 0.0, 16.0, "vCPU"),
+    _float("CPU_WEB", 0.5, 0.0, 16.0, "vCPU"),
+    _float("CPU_REDIS", 0.5, 0.0, 16.0, "vCPU"),
+    _float("CPU_QDRANT", 1.0, 0.0, 16.0, "vCPU"),
+    _float("CPU_N8N", 1.0, 0.0, 16.0, "vCPU"),
+    _float("CPU_HERMES", 1.5, 0.0, 16.0, "vCPU"),
+    _float("CPU_HERMES_EGRESS", 0.2, 0.0, 16.0, "vCPU"),
+    _float("CPU_RESEARCH_FETCH", 0.5, 0.0, 16.0, "vCPU"),
+    _float("CPU_RESEARCH_EGRESS", 0.2, 0.0, 16.0, "vCPU"),
+    _float("CPU_JARVISE_MCP", 0.5, 0.0, 16.0, "vCPU"),
+    _float("CPU_RESEARCH_DB", 1.0, 0.0, 16.0, "vCPU"),
+    _float(
+        "CPU_RESEARCH_GRAPHQL",
+        0.0,
+        0.0,
+        16.0,
+        "vCPU",
+        note="If enabled later the plan sketch is 0.5. Default stays 0.",
+    ),
+    _float(
+        "CPU_WORKER",
+        0.0,
+        0.0,
+        16.0,
+        "vCPU",
+        note="If enabled later the plan sketch is 1.5. Default stays 0.",
+    ),
+    _float(
+        "CPU_OBS",
+        0.0,
+        0.0,
+        16.0,
+        "vCPU",
+        note="If enabled later the plan sketch is 0.5+0.5. Default stays 0.",
+    ),
+    _int("CPU_SHARES_JOBS", 1024, 2, 262144, "shares"),
+    _int("CPU_SHARES_WEB", 768, 2, 262144, "shares"),
+    _int("CPU_SHARES_REDIS", 768, 2, 262144, "shares"),
+    _int("CPU_SHARES_QDRANT", 512, 2, 262144, "shares"),
+    _int("CPU_SHARES_N8N", 512, 2, 262144, "shares"),
+    _int("CPU_SHARES_HERMES", 512, 2, 262144, "shares"),
+    _int("CPU_SHARES_HERMES_EGRESS", 128, 2, 262144, "shares"),
+    _int("CPU_SHARES_RESEARCH_FETCH", 256, 2, 262144, "shares"),
+    _int("CPU_SHARES_RESEARCH_EGRESS", 128, 2, 262144, "shares"),
+    _int("CPU_SHARES_JARVISE_MCP", 256, 2, 262144, "shares"),
+    _int("CPU_SHARES_RESEARCH_DB", 256, 2, 262144, "shares"),
+    _int("CPU_SHARES_RESEARCH_GRAPHQL", 128, 2, 262144, "shares"),
+    _int("CPU_SHARES_WORKER", 256, 2, 262144, "shares"),
+    _int("CPU_SHARES_OBS", 128, 2, 262144, "shares"),
+    _int("OOM_SCORE_ADJ_JOBS", -500, -1000, 1000, "oom score"),
+    _int("OOM_SCORE_ADJ_WEB", -500, -1000, 1000, "oom score"),
+    _int("OOM_SCORE_ADJ_REDIS", -300, -1000, 1000, "oom score"),
+    _int("OOM_SCORE_ADJ_QDRANT", -100, -1000, 1000, "oom score"),
+    _int("OOM_SCORE_ADJ_N8N", 0, -1000, 1000, "oom score"),
+    _int("OOM_SCORE_ADJ_HERMES", 200, -1000, 1000, "oom score"),
+    _int("OOM_SCORE_ADJ_HERMES_EGRESS", 300, -1000, 1000, "oom score"),
+    _int("OOM_SCORE_ADJ_RESEARCH_FETCH", 300, -1000, 1000, "oom score"),
+    _int("OOM_SCORE_ADJ_RESEARCH_EGRESS", 300, -1000, 1000, "oom score"),
+    _int("OOM_SCORE_ADJ_JARVISE_MCP", 100, -1000, 1000, "oom score"),
+    _int("OOM_SCORE_ADJ_RESEARCH_DB", 100, -1000, 1000, "oom score"),
+    _int("OOM_SCORE_ADJ_RESEARCH_GRAPHQL", 300, -1000, 1000, "oom score"),
+    _int("OOM_SCORE_ADJ_WORKER", 200, -1000, 1000, "oom score"),
+    _int("OOM_SCORE_ADJ_OBS", 200, -1000, 1000, "oom score"),
+    _int("LLM_MAX_INFLIGHT_TURNS", 2, 1, 32, "count"),
+    _bool("RESEARCH_BATCH_OFFPEAK_ON", True),
+    _bool("WATCHER_LLM_BATCH_OFFPEAK_ON", True),
+    _float("ZRAM_MIN_GIB", 1.0, 0.0, 64.0, "GiB"),
+    _float("ZRAM_MAX_GIB", 2.0, 0.0, 64.0, "GiB"),
+    _int("VM_SWAPPINESS_MIN", 10, 0, 200, "ratio"),
+    _int("VM_SWAPPINESS_MAX", 20, 0, 200, "ratio"),
+    _bool("LEARNINGYARD_PROD_MIGRATE_ON", True),
+    _bool("JARVISE_OWN_VM_ON_LY_PROD", True),
+    _int("LLM_BUDGET_CAP_USD_MO", 80, 0, 1000000, "USD"),
+    _int("LLM_BUDGET_ALERT_USD_MO", 64, 0, 1000000, "USD"),
+    _int("LLM_COST_MODERATE_USD_MO", 32, 0, 1000000, "USD"),
+    _int("LLM_COST_BUSY_USD_MO", 61, 0, 1000000, "USD"),
+    _int("LLM_COST_HEAVY_25_USD_MO", 126, 0, 1000000, "USD"),
+    _int("ENTRY_EXIT_PACKAGE_SOFT_CAP_PER_DAY", 10, 0, 10000, "packages"),
+    _model("TRADER_ENTRY_MODEL", "anthropic/claude-opus-5.5"),
+    _model(
+        "TRADER_ENTRY_MODEL_FALLBACK",
+        "google/gemini-4-neon",
+        note="Fallback only. There is no escalate model key.",
+    ),
+    _model("TRADER_QA_MODEL", "deepseek/deepseek-v4-pro"),
+    _model("REVIEW_PROFILE_MODEL", "openai/gpt-6.2-sol"),
+    _model("REVIEW_PROFILE_MODEL_FALLBACK", "openai/gpt-6.1-sol"),
+    _model("ORCHESTRATOR_MODEL", "deepseek/deepseek-v4.1-flash"),
+    _model("RESEARCHER_CAPTION_MODEL", "google/gemini-3.8-flash"),
+    _model("WATCHER_SUMMARY_MODEL", "z-ai/glm-5.3-flash"),
+    _model("ACCOUNTANT_MODEL", "deepseek/deepseek-v4-pro"),
+    _model("MANAGER_MODEL", "anthropic/claude-opus-5.5"),
+    _enum("TRADER_REASONING_EFFORT", "high", _EFFORT),
+    _enum("REVIEW_PROFILE_REASONING_EFFORT", "high", _EFFORT),
+    _enum("QA_REASONING_EFFORT", "low", _EFFORT),
+    _bool("HERMES_AUTHOR_ON", True),
+    _bool("SEND_OWNER_MESSAGE_ON", True),
+    _int("SNAPSHOT_MAX_AGE_TRADE_S", 120, 1, 86400, "seconds"),
+    _int("SNAPSHOT_MAX_AGE_QA_S", 600, 1, 86400, "seconds"),
+    _int("SEND_REWRITE_MAX", 1, 0, 20, "count"),
+    _int("HERMES_DOWN_TIMEOUT_S", 60, 1, 86400, "seconds"),
+    _int("REVIEW_PROPOSAL_TTL_SEC", 900, 1, 86400, "seconds"),
+    _bool("EVIDENCE_DB_SEPARATE", True),
+    _bool("EVIDENCE_BIND_BY_WINDOW", True),
+    _int("GOLDEN_QA_N", 20, 1, 10000, "count"),
+    _bool("SKILL_WRITE_APPROVAL", True),
+    SettingSpec(
+        key="SKILL_PROMOTE_PREFIX",
+        kind="token",
+        default="sk:",
+        unit="prefix",
+        minimum=1,
+        maximum=16,
+        pattern=r"[A-Za-z0-9:_-]{1,16}",
+        notes=_note(False, ""),
+    ),
+    _bool("PROMPT_CACHE_ON", True),
+    _enum("PROMPT_CACHE_TTL_TRADER", "1h", _TTL),
+    _enum("PROMPT_CACHE_TTL_MANAGER", "1h", _TTL),
+    _enum("PROMPT_CACHE_TTL_REVIEWER", "5m", _TTL),
+    _enum("PROMPT_CACHE_TTL_WATCHER", "auto", _TTL),
+    _int("PROMPT_CACHE_MIN_TOKENS", 1024, 0, 1000000, "tokens"),
+    _int("STICKY_SESSION_IDLE_MIN", 60, 0, 10080, "minutes"),
+    _bool("RESPONSE_CACHE_ON", True),
+    _int("RESPONSE_CACHE_SUMMARY_TTL_H", 24, 0, 24 * 365, "hours"),
+    _csv_str("DIGEST_CACHE_SLOTS", ("07", "19"), _SLOTS, 1, 24),
+    _int("SNAPSHOT_TOOL_CACHE_MAX_S", 60, 0, 86400, "seconds"),
+    _int("RESEARCH_SEARCH_CACHE_MIN", 15, 0, 10080, "minutes"),
+    _bool("CACHE_LIVE_PRICES", False),
+    _bool("CACHE_LIVE_LEVELS", False),
+    _bool("CACHE_LIVE_ENTRIES", False),
+    _bool("CACHE_REVIEW_VERDICTS", False),
+    _bool("CACHE_ACCT_NUMBERS", False),
+)
+
+
+def settings_catalog() -> tuple[SettingSpec, ...]:
+    """Return the full section 6 catalog, in plan order."""
+    return _CATALOG_ROWS

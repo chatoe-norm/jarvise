@@ -1,0 +1,348 @@
+"""Load the Hermes trader settings catalog.
+
+``load_trader_settings(None)`` and ``load_trader_settings({})`` return catalog
+defaults and do not read the process environment. Pass an explicit mapping to
+override. Unknown mapping keys are ignored. Invalid values (non-finite,
+out of range, bad enum, empty list items, or a min/max pair in the wrong
+order) fall back to that key's default and log a warning. Parsing does not
+raise. A warning names the key, the reason, and the fallback, and it does
+not include the rejected text. Importing this package does not log and does
+not change process behavior.
+
+Each key has its own env name. Names use the ``HERMES_`` prefix unless the
+key already starts with ``HERMES_`` or the plan names the env directly
+(``JARVISE_ASSIST_MAX_OPEN_IDEAS``, ``LLM_BUDGET_CAP_USD_MO``,
+``LLM_BUDGET_ALERT_USD_MO``). This loader never reads live, execute, assist,
+or analyze flags, and it never reads API keys.
+
+| kind | min / max mean |
+| --- | --- |
+| int, float | inclusive numeric bounds |
+| enum | allowed tokens; min and max are empty |
+| clock | ``00:00`` .. ``23:59`` |
+| model, token, hostport | length bounds; hostport also requires port 1..65535 |
+| csv_* | item count; numeric csv kinds also have per-item bounds |
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import re
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from types import MappingProxyType
+
+from jarvise_trader.catalog import SettingSpec, settings_catalog
+
+logger = logging.getLogger(__name__)
+
+# Low value must be <= high value after parsing. A violation resets both keys.
+ORDERED_PAIRS: tuple[tuple[str, str], ...] = (
+    ("RISK_SCALE_MIN", "RISK_SCALE_MAX"),
+    ("ZRAM_MIN_GIB", "ZRAM_MAX_GIB"),
+    ("VM_SWAPPINESS_MIN", "VM_SWAPPINESS_MAX"),
+    ("RAM_TYPICAL_MIN_GIB", "RAM_TYPICAL_MAX_GIB"),
+    ("CONF_MIN", "CONF_MAX"),
+    ("CONF_RSI_LONG_LO", "CONF_RSI_LONG_HI"),
+    ("CONF_RSI_SHORT_LO", "CONF_RSI_SHORT_HI"),
+    ("BASE_SIZE_PCT", "MAX_SIZE_PCT"),
+    ("EMA_FAST", "EMA_MID"),
+    ("EMA_MID", "EMA_SLOW"),
+    ("ADX_RANGE", "ADX_TREND"),
+    ("LLM_BUDGET_ALERT_USD_MO", "LLM_BUDGET_CAP_USD_MO"),
+    ("STOP_BUFFER_ATR1H", "MAX_STOP_ATR1H"),
+    # Plan §1.8: precheck drift must not be wider than the later max-move check.
+    ("REVIEW_PRECHECK_DRIFT_R", "REVIEW_MAX_MOVE_R"),
+    ("LEARNINGYARD_RESERVE_MIN_MIB", "LEARNINGYARD_RESERVE_MIB"),
+)
+
+_TRUE = {"1", "true", "yes", "t"}
+_FALSE = {"0", "false", "no", "f"}
+_INT_TEXT = re.compile(r"[+-]?[0-9]+")
+_CLOCK = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+_MODEL = re.compile(r"[A-Za-z0-9._:/-]{1,128}")
+_HOST = re.compile(r"[a-z0-9.-]+")
+
+
+class _Bad:
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class TraderSettings:
+    """Immutable snapshot. Attribute names match section 6 keys."""
+
+    _values: Mapping[str, object]
+
+    def __getattr__(self, name: str) -> object:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        try:
+            return object.__getattribute__(self, "_values")[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+    def __getitem__(self, key: str) -> object:
+        return self._values[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._values)
+
+    def __len__(self) -> int:
+        return len(self._values)
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and key in self._values
+
+
+def _fmt(value: object) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return repr(value)
+    if isinstance(value, tuple):
+        if not value:
+            return "-"
+        return ",".join(_fmt(item) for item in value)
+    return str(value)
+
+
+def _parts(text: str) -> list[str] | _Bad:
+    parts = [part.strip() for part in text.split(",")]
+    if not parts or any(part == "" for part in parts):
+        return _Bad("bad_csv")
+    return parts
+
+
+def _finish_csv(values: Sequence[object], spec: SettingSpec) -> tuple[object, ...] | _Bad:
+    if len(values) != len(set(values)):
+        return _Bad("duplicate")
+    low = spec.minimum
+    high = spec.maximum
+    if not isinstance(low, int) or not isinstance(high, int) or not low <= len(values) <= high:
+        return _Bad("bad_csv")
+    return tuple(values)
+
+
+def _numeric_bounds(spec: SettingSpec) -> tuple[int | float, int | float]:
+    if spec.kind.startswith("csv_"):
+        low: object = spec.item_min
+        high: object = spec.item_max
+    else:
+        low = spec.minimum
+        high = spec.maximum
+    if (
+        isinstance(low, bool)
+        or isinstance(high, bool)
+        or not isinstance(low, (int, float))
+        or not isinstance(high, (int, float))
+    ):
+        raise TypeError(f"{spec.key} is missing numeric bounds")
+    return low, high
+
+
+def _convert_int(text: str) -> int | None:
+    """Parse an ASCII integer. None when the digit string cannot be converted."""
+    try:
+        return int(text)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _parse_number(text: str, spec: SettingSpec, *, as_int: bool) -> object:
+    if as_int:
+        if _INT_TEXT.fullmatch(text) is None:
+            return _Bad("bad_int")
+        parsed = _convert_int(text)
+        if parsed is None:
+            return _Bad("bad_int")
+        value: int | float = parsed
+    else:
+        if re.search(r"nan|inf", text, flags=re.IGNORECASE):
+            return _Bad("non_finite")
+        try:
+            value = float(text)
+        except (ValueError, OverflowError):
+            return _Bad("bad_float")
+        if not math.isfinite(value):
+            return _Bad("non_finite")
+    low, high = _numeric_bounds(spec)
+    if value < low or value > high:
+        return _Bad("out_of_range")
+    return value
+
+
+def _parse_csv_numbers(text: str, spec: SettingSpec, *, as_int: bool) -> object:
+    parts = _parts(text)
+    if isinstance(parts, _Bad):
+        return parts
+    values: list[object] = []
+    for part in parts:
+        parsed = _parse_number(part, spec, as_int=as_int)
+        if isinstance(parsed, _Bad):
+            return parsed
+        values.append(parsed)
+    return _finish_csv(values, spec)
+
+
+def _parse(spec: SettingSpec, text: str) -> object:
+    if spec.kind == "bool":
+        token = text.lower()
+        if token in _TRUE:
+            return True
+        if token in _FALSE:
+            return False
+        return _Bad("bad_bool")
+    if spec.kind == "int":
+        return _parse_number(text, spec, as_int=True)
+    if spec.kind == "float":
+        return _parse_number(text, spec, as_int=False)
+    if spec.kind == "enum":
+        if spec.allowed is None or text not in spec.allowed:
+            return _Bad("bad_enum")
+        return text
+    if spec.kind == "clock":
+        if _CLOCK.fullmatch(text) is None:
+            return _Bad("bad_clock")
+        return text
+    if spec.kind == "model":
+        if _MODEL.fullmatch(text) is None:
+            return _Bad("bad_token")
+        return text
+    if spec.kind == "token":
+        if spec.pattern is None or re.fullmatch(spec.pattern, text) is None:
+            return _Bad("bad_token")
+        return text
+    if spec.kind == "hostport":
+        host, separator, port_text = text.rpartition(":")
+        # ASCII digits only. ``isdigit`` rejects a leading sign that ``_INT_TEXT`` allows.
+        if (
+            separator == ""
+            or _HOST.fullmatch(host) is None
+            or _INT_TEXT.fullmatch(port_text) is None
+            or not port_text.isdigit()
+        ):
+            return _Bad("bad_token")
+        port = _convert_int(port_text)
+        if port is None or not 1 <= port <= 65535:
+            return _Bad("bad_token" if port is None else "out_of_range")
+        low = spec.minimum
+        high = spec.maximum
+        if isinstance(low, int) and isinstance(high, int) and not low <= len(text) <= high:
+            return _Bad("bad_token")
+        return text
+    if spec.kind in {"csv_int", "csv_float"}:
+        return _parse_csv_numbers(text, spec, as_int=spec.kind == "csv_int")
+    if spec.kind == "csv_str":
+        parts = _parts(text)
+        if isinstance(parts, _Bad):
+            return parts
+        if spec.allowed is None or any(part not in spec.allowed for part in parts):
+            return _Bad("bad_enum")
+        return _finish_csv(parts, spec)
+    if spec.kind == "csv_symbol":
+        parts = _parts(text)
+        if isinstance(parts, _Bad):
+            return parts
+        if any(re.fullmatch(r"[A-Z0-9]{2,20}", part) is None for part in parts):
+            return _Bad("bad_csv")
+        return _finish_csv(parts, spec)
+    return _Bad("bad_token")
+
+
+def _log_catalog(resolved: Mapping[str, object]) -> None:
+    for spec in settings_catalog():
+        logger.info(
+            "hermes setting key=%s value=%s default=%s min=%s max=%s unit=%s env=%s",
+            spec.key,
+            _fmt(resolved[spec.key]),
+            _fmt(spec.default),
+            _fmt(spec.minimum),
+            _fmt(spec.maximum),
+            spec.unit,
+            spec.env,
+        )
+
+
+def _enforce_pairs(resolved: dict[str, object], by_key: Mapping[str, SettingSpec]) -> None:
+    """Reset violating pairs until every ordered pair holds.
+
+    Resetting one pair can break an earlier pair in the same chain
+    (``EMA_FAST`` 100, ``EMA_MID`` 150, ``EMA_SLOW`` 25). Repeat so the
+    snapshot cannot keep that new violation.
+
+    The repeat is capped at ``len(ORDERED_PAIRS) + 2``. That is enough for
+    the longest chain, a clean confirmation pass, and one spare. A reset
+    that keeps recreating a violation must not spin. Hitting the cap writes
+    every ordered-pair key back to its catalog default and returns.
+    """
+    # One forced group reset beats another unbounded pass over a stuck pair.
+    for _pass in range(len(ORDERED_PAIRS) + 2):
+        changed = False
+        for low_key, high_key in ORDERED_PAIRS:
+            low = resolved[low_key]
+            high = resolved[high_key]
+            if isinstance(low, (int, float)) and isinstance(high, (int, float)) and low > high:
+                logger.warning(
+                    "hermes setting pair=%s/%s reason=min_gt_max fallback=%s,%s",
+                    low_key,
+                    high_key,
+                    _fmt(by_key[low_key].default),
+                    _fmt(by_key[high_key].default),
+                )
+                resolved[low_key] = by_key[low_key].default
+                resolved[high_key] = by_key[high_key].default
+                changed = True
+        if not changed:
+            return
+    logger.warning("hermes setting pair=group reason=pair_cap fallback=defaults")
+    for low_key, high_key in ORDERED_PAIRS:
+        resolved[low_key] = by_key[low_key].default
+        resolved[high_key] = by_key[high_key].default
+
+
+def load_trader_settings(env: Mapping[str, str] | None = None) -> TraderSettings:
+    """Return a frozen settings snapshot.
+
+    ``env is None`` uses catalog defaults only and does not read the process
+    environment. An explicit mapping overrides keys by their catalog env name.
+    Unset, blank, and invalid entries keep that key's default.
+    """
+    overrides: Mapping[str, str] = {} if env is None else env
+    by_key = {spec.key: spec for spec in settings_catalog()}
+    resolved: dict[str, object] = {}
+    for spec in settings_catalog():
+        if spec.env not in overrides:
+            resolved[spec.key] = spec.default
+            continue
+        raw = overrides[spec.env]
+        if not isinstance(raw, str):
+            logger.warning(
+                "hermes setting key=%s reason=bad_type fallback=%s",
+                spec.key,
+                _fmt(spec.default),
+            )
+            resolved[spec.key] = spec.default
+            continue
+        text = raw.strip()
+        if text == "":
+            resolved[spec.key] = spec.default
+            continue
+        parsed = _parse(spec, text)
+        if isinstance(parsed, _Bad):
+            logger.warning(
+                "hermes setting key=%s reason=%s fallback=%s",
+                spec.key,
+                parsed.reason,
+                _fmt(spec.default),
+            )
+            resolved[spec.key] = spec.default
+            continue
+        resolved[spec.key] = parsed
+    _enforce_pairs(resolved, by_key)
+    _log_catalog(resolved)
+    return TraderSettings(_values=MappingProxyType(resolved))
