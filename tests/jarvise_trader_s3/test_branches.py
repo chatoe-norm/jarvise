@@ -71,6 +71,11 @@ def _account(**overrides: object) -> AccountContext:
         "positions": (),
         "complete": True,
         "risk_pct": 1.0,
+        "pending_orders": (),
+        "orders_complete": True,
+        "maintenance_margin_rate": 0.004,
+        "liquidation_fee_rate": 0.0,
+        "new_margin_mode": "isolated",
     }
     fields.update(overrides)
     return AccountContext(**fields)  # type: ignore[arg-type]
@@ -232,9 +237,9 @@ def test_account_validation_and_assessment() -> None:
     assert resolve_risk_pct(_account(risk_pct=None), SETTINGS) == 1.0
     assert resolve_risk_pct(_account(risk_pct=3), SETTINGS) == 3
     explicit = _position(stop_risk_usdt=0)
-    assert position_risk_usdt(explicit, fee_bps=6) == 0
     computed = position_risk_usdt(_position(stop_risk_usdt=None), fee_bps=6)
     assert computed is not None and computed > 10
+    assert position_risk_usdt(explicit, fee_bps=6) == computed
     with pytest.raises(TypeError, match="position_type"):
         position_risk_usdt(object(), fee_bps=6)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="bad_fee"):

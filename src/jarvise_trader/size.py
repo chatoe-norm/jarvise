@@ -4,10 +4,16 @@ Quantity is risk budget divided by fee-inclusive stop risk. The budget is
 ``risk_pct`` of wallet times a quality scale between ``RISK_SCALE_MIN`` and
 ``RISK_SCALE_MAX``. The scale never exceeds 1, so size is never raised to
 meet a target. Leverage is the greatest integer at or below ``MAX_LEVERAGE``
-such that ``entry / leverage > LIQ_MULT * stop_distance``. That strict gap
-is the liquidation bound: there is no maintenance-margin catalog key, and a
-missing margin mode does not widen it. Equality is not enough, so 5× at
-exactly ``LIQ_MULT`` times the stop distance is refused. Margin is then
+whose approximate liquidation distance is strictly greater than
+``LIQ_MULT * stop_distance``.
+
+``entry / leverage`` is the bankruptcy distance, not a liquidation price.
+The approximation subtracts the caller-supplied maintenance-margin rate and
+liquidation-fee rate, both as fractions of entry. There is no maintenance
+catalog key and this is not an exchange tier or wallet-balance formula.
+Isolated and cross use the same haircut; cross is not given extra room.
+Missing margin mode, maintenance rate, or liquidation-fee rate refuses
+sizing. Equality with the ``LIQ_MULT`` gap is not enough. Margin is then
 capped by ``MARGIN_BUFFER`` of available balance and ``MARGIN_CAP_PCT`` of
 wallet. Quantity is floored with a decimal quantum, never rounded up. An
 unsizeable account returns no quantity and no leverage.
@@ -23,6 +29,8 @@ from jarvise_trader.account import AccountContext, assess_account
 from jarvise_trader.plan import TradePlan, fee_rate_for, fee_share_pct, unit_risk
 from jarvise_trader.read_settings import catalog_float, catalog_int, require_settings
 from jarvise_trader.settings import TraderSettings
+
+_MARGIN_MODES = frozenset({"isolated", "cross"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,16 +83,42 @@ def margin_budget_usdt(account: AccountContext, settings: TraderSettings) -> flo
     return min(account.available_usdt * buffer, account.wallet_usdt * cap)
 
 
-def _leverage_within_bound(entry: float, required_distance: float, max_leverage: int) -> int:
-    """Greatest integer leverage whose bankruptcy distance clears the bound.
+def _liquidation_inputs(account: AccountContext) -> tuple[float, float] | None:
+    """Maintenance and liquidation-fee fractions, or None when they are not known.
 
-    ``entry / leverage`` must be strictly greater than
-    ``LIQ_MULT * stop_distance``. The bound is not loosened when the new
-    idea has no margin mode: this library does not store a mode for the
-    order it is sizing.
+    Both margin modes use this pair. A missing mode or rate is not treated
+    as zero, because that would turn the check back into a bankruptcy gap.
+    """
+    if account.new_margin_mode not in _MARGIN_MODES:
+        return None
+    if account.maintenance_margin_rate is None or account.liquidation_fee_rate is None:
+        return None
+    return account.maintenance_margin_rate, account.liquidation_fee_rate
+
+
+def _liquidation_distance(entry: float, leverage: int, maintenance: float, fee_rate: float) -> float:
+    """Price distance from entry to an approximate liquidation.
+
+    Bankruptcy is ``entry / leverage``. Maintenance margin and a liquidation
+    fee, each a fraction of entry, sit inside that distance. The result is
+    not a venue liquidation price.
+    """
+    return entry / leverage - entry * maintenance - entry * fee_rate
+
+
+def _leverage_within_bound(
+    entry: float,
+    required_distance: float,
+    max_leverage: int,
+    maintenance: float,
+    fee_rate: float,
+) -> int:
+    """Greatest integer leverage whose approximate liquidation distance clears the bound.
+
+    The distance must be strictly greater than ``LIQ_MULT * stop_distance``.
     """
     for candidate in range(max_leverage, 0, -1):
-        if entry / candidate > required_distance:
+        if _liquidation_distance(entry, candidate, maintenance, fee_rate) > required_distance:
             return candidate
     return 0
 
@@ -139,8 +173,18 @@ def size_position(
     per_unit = unit_risk(plan.entry, plan.stop, rate)
     if per_unit <= 0 or not math.isfinite(per_unit):
         return no_size("bad_prices")
+    bound = _liquidation_inputs(book)
+    if bound is None:
+        return no_size("liq_distance")
+    maintenance, fee_rate = bound
     required = catalog_int(settings, "LIQ_MULT") * distance
-    leverage = _leverage_within_bound(plan.entry, required, catalog_int(settings, "MAX_LEVERAGE"))
+    leverage = _leverage_within_bound(
+        plan.entry,
+        required,
+        catalog_int(settings, "MAX_LEVERAGE"),
+        maintenance,
+        fee_rate,
+    )
     if leverage < 1:
         return no_size("liq_distance")
     margin_cap = margin_budget_usdt(book, settings)

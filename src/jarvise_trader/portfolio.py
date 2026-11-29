@@ -5,10 +5,15 @@ text matches the action. Nothing here emits an execute or cancel command.
 Snapshot correlation uses one timeframe for every symbol, ``1h`` when any
 usable 1h series exists, otherwise ``4h``. Returns are paired on bar close
 time. A symbol with only the other timeframe, a gap, or fewer than three
-shared observations does not join a group. Caller-supplied float series are
-tail-aligned with each other and are not mixed with those timestamps. A pair
-joins a group when the absolute Pearson correlation over
-``CORR_LOOKBACK_BARS`` is at least ``CORR_MIN_ABS``.
+shared observations does not join a group. Float samples are tail-aligned
+only with other float samples. ``analyze_market`` does not replace a
+snapshot series with a float override. A pair joins a group when the
+absolute Pearson correlation over ``CORR_LOOKBACK_BARS`` is at least
+``CORR_MIN_ABS``.
+
+Risk-increasing pending orders are reserved like open positions: stop-risk,
+side, and mutex. Reduce-only orders are not. ``reserved_margin_usdt`` is
+not subtracted here; ``available_usdt`` is already net of committed margin.
 """
 
 from __future__ import annotations
@@ -18,7 +23,12 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 
-from jarvise_trader.account import AccountContext, AccountPosition, position_risk_usdt
+from jarvise_trader.account import (
+    AccountContext,
+    AccountPosition,
+    pending_risk_usdt,
+    position_risk_usdt,
+)
 from jarvise_trader.read_settings import catalog_float, catalog_int, catalog_strings, require_settings
 from jarvise_trader.regime import TimeframeRegime, bar_close, pick_series
 from jarvise_trader.settings import TraderSettings
@@ -41,6 +51,7 @@ class OpenRiskRow:
     liquidation_price: float | None
     margin_mode: str | None
     leverage: int | None
+    pending: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,8 +151,9 @@ def correlation_groups(
     """Union-find groups with at least two symbols. Members are sorted.
 
     Float series are tail-aligned with each other. ``(close_time, return)``
-    pairs are aligned on ``close_time``. A pair with fewer than three shared
-    observations does not join.
+    pairs are aligned on ``close_time``. Do not pass one float series and
+    one timestamped series and expect them to correlate. A pair with fewer
+    than three shared observations does not join.
     """
     names = tuple(sorted({symbol for symbol in symbols if symbol in returns}))
     parent = {symbol: symbol for symbol in names}
@@ -216,6 +228,7 @@ def build_portfolio(
     fee_bps = catalog_int(settings, "ASSIST_FEE_BPS_PER_SIDE")
     stale = frozenset(stale_symbols)
     positions = () if account is None else account.positions
+    pending_orders = () if account is None else account.pending_orders
     rows: list[OpenRiskRow] = []
     known: list[float] = []
     missing = False
@@ -239,6 +252,28 @@ def build_portfolio(
                 leverage=position.leverage,
             )
         )
+    for order in pending_orders:
+        if order.reduce_only:
+            continue
+        risk = pending_risk_usdt(order, fee_bps=fee_bps)
+        if risk is None:
+            missing = True
+        else:
+            known.append(risk)
+        rows.append(
+            OpenRiskRow(
+                symbol=order.symbol,
+                side=order.side,
+                risk_usdt=risk,
+                notional_usdt=order.qty * order.entry,
+                stop_covered=order.stop_covered,
+                stale=order.symbol in stale,
+                liquidation_price=None,
+                margin_mode=None,
+                leverage=None,
+                pending=True,
+            )
+        )
     wallet = None if account is None else account.wallet_usdt
     open_usdt = _money(known)
     long_usdt = _money(row.risk_usdt for row in rows if row.side == "long" and row.risk_usdt is not None)
@@ -246,8 +281,8 @@ def build_portfolio(
     show_pct = wallet is not None and wallet > 0 and not missing and not unknown_risk
     mutex = frozenset(catalog_strings(settings, "MUTEX_GROUP"))
     limit = catalog_int(settings, "MUTEX_MAX_PER_SIDE")
-    mutex_long = tuple(sorted(row.symbol for row in rows if row.side == "long" and row.symbol in mutex))
-    mutex_short = tuple(sorted(row.symbol for row in rows if row.side == "short" and row.symbol in mutex))
+    mutex_long = tuple(sorted({row.symbol for row in rows if row.side == "long" and row.symbol in mutex}))
+    mutex_short = tuple(sorted({row.symbol for row in rows if row.side == "short" and row.symbol in mutex}))
     lookback = catalog_int(settings, "CORR_LOOKBACK_BARS")
     min_abs = catalog_float(settings, "CORR_MIN_ABS")
     symbols = sorted({row.symbol for row in rows} | set(returns))

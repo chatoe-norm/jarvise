@@ -260,7 +260,9 @@ def test_uncovered_and_incomplete_positions_are_not_sizeable() -> None:
     assert assess_account(_account(positions=(zero,)), SETTINGS, AS_OF).reason == "unknown_risk"
 
     covered_zero = _position(stop_risk_usdt=0)
-    assert position_risk_usdt(covered_zero, fee_bps=6) == 0
+    floor = position_risk_usdt(_position(stop_risk_usdt=None), fee_bps=6)
+    assert floor is not None and floor > 0
+    assert position_risk_usdt(covered_zero, fee_bps=6) == floor
     assert assess_account(_account(positions=(covered_zero,)), SETTINGS, AS_OF).sizeable is True
 
     for changes in ({"leverage": None}, {"margin_mode": None}, {"liquidation_price": None}):

@@ -273,18 +273,24 @@ def _admit(
     mutex_max = catalog_int(settings, "MUTEX_MAX_PER_SIDE")
     side_cap = catalog_float(settings, "MAIN_SIDE_RISK_CAP_PCT")
     corr_cap = catalog_float(settings, "CORR_GROUP_RISK_CAP_PCT")
+    reserved = {row.symbol for row in portfolio.rows if row.pending}
     groups = correlation_groups(
-        sorted({view.symbol for view in views} | set(returns)),
+        sorted({view.symbol for view in views} | set(returns) | reserved),
         returns,
         lookback=catalog_int(settings, "CORR_LOOKBACK_BARS"),
         min_abs=catalog_float(settings, "CORR_MIN_ABS"),
     )
     open_symbols = {row.symbol for row in portfolio.rows}
-    open_pct = {
-        row.symbol: row.risk_usdt / portfolio.wallet_usdt * 100
-        for row in portfolio.rows
-        if row.risk_usdt is not None and portfolio.wallet_usdt
-    }
+    open_pct: dict[str, float] = {}
+    pending_pct: dict[str, float] = {}
+    if portfolio.wallet_usdt:
+        for row in portfolio.rows:
+            if row.risk_usdt is None:
+                continue
+            share = row.risk_usdt / portfolio.wallet_usdt * 100
+            open_pct[row.symbol] = open_pct.get(row.symbol, 0.0) + share
+            if row.pending:
+                pending_pct[row.symbol] = pending_pct.get(row.symbol, 0.0) + share
     counts = {"long": len(portfolio.mutex_long), "short": len(portfolio.mutex_short)}
     port_used = portfolio.open_risk_pct or 0.0
     side_used = {
@@ -325,7 +331,7 @@ def _admit(
             continue
         port_room = portfolio.ceiling_pct - port_used
         side_room = side_cap - side_used[side]
-        corr_room = corr_cap - _group_used(view.symbol, groups, open_pct, admitted_pct)
+        corr_room = corr_cap - _group_used(view.symbol, groups, open_pct, admitted_pct, pending_pct)
         allowed = min(solo.risk_pct, port_room, side_room, corr_room)
         risk_qty = (
             solo.qty if allowed >= solo.risk_pct - 1e-12 else floor_qty(solo.qty * allowed / solo.risk_pct)
@@ -416,14 +422,26 @@ def _group_used(
     groups: Sequence[tuple[str, ...]],
     open_pct: Mapping[str, float],
     admitted_pct: Mapping[str, float],
+    pending_pct: Mapping[str, float],
 ) -> float:
+    """Correlation room already used by siblings and by pending exposure.
+
+    Pending stop-risk inside the candidate's group is in ``open_pct``.
+    Pending stop-risk outside that group is still reserved, so a missing
+    correlation does not free the cap.
+    """
     members = next((group for group in groups if symbol in group), (symbol,))
+    member_set = set(members)
     used = 0.0
     for name in members:
         if name == symbol:
             continue
         used += open_pct.get(name, 0.0)
         used += admitted_pct.get(name, 0.0)
+    for name, share in pending_pct.items():
+        if name in member_set:
+            continue
+        used += share
     return used
 
 

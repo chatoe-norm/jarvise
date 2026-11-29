@@ -5,8 +5,20 @@ is a separate input. A stale or incomplete context is still valid:
 ``assess_account`` marks it unsizeable and the Risk Guard then refuses
 quantity, leverage, and management actions. ``complete=True`` does not
 skip the protective-risk check: an uncovered stop, a missing stop, a
-zero risk figure with no stop, or a position missing leverage, margin
+supplied risk figure with no stop, or a position missing leverage, margin
 mode, or liquidation price is unknown risk.
+
+``orders_complete`` is separate. It means the caller has verified the
+outstanding-order inventory. Pending entries live on ``pending_orders``,
+not on ``has_open_orders`` (that flag is only protective orders on an open
+position). A missing or incomplete inventory is unknown risk.
+
+A covered stop has a fee-inclusive floor from its own fields. A supplied
+``stop_risk_usdt`` may raise that floor and must not lower it.
+
+``maintenance_margin_rate``, ``liquidation_fee_rate``, and
+``new_margin_mode`` are the context sizing needs for a liquidation-distance
+bound. They are not catalog keys. Missing context refuses sizing.
 
 ``risk_pct`` is an optional owner override. The catalog default stays
 ``RISK_PCT_SOURCE`` (1.0). A production 3.0 is used only when the caller
@@ -19,6 +31,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 
 from jarvise_trader.read_settings import catalog_float, catalog_int, require_settings
 from jarvise_trader.sources import SourceError, require_symbol
@@ -119,6 +132,54 @@ class AccountPosition:
 
 
 @dataclass(frozen=True, slots=True)
+class PendingExposure:
+    """One verified outstanding order that is not an open position.
+
+    ``reduce_only`` orders do not add stop-risk or a mutex slot. Any other
+    order is risk-increasing and needs a covered stop before it can reserve
+    capacity. ``reserved_margin_usdt`` is recorded only. Callers already
+    reduce ``available_usdt`` by committed margin; this library does not
+    subtract the figure again.
+    """
+
+    symbol: str
+    side: str
+    qty: float
+    entry: float
+    last_seen_ms: int
+    stop: float | None = None
+    stop_covered: bool = False
+    stop_risk_usdt: float | None = None
+    reduce_only: bool = False
+    reserved_margin_usdt: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.side not in _SIDES:
+            raise ValueError("bad_side")
+        try:
+            symbol = require_symbol(self.symbol)
+        except SourceError as exc:
+            raise ValueError("bad_symbol") from exc
+        object.__setattr__(self, "symbol", symbol)
+        object.__setattr__(self, "qty", _finite(self.qty, "qty", positive=True))
+        object.__setattr__(self, "entry", _finite(self.entry, "entry", positive=True))
+        object.__setattr__(self, "last_seen_ms", _millis(self.last_seen_ms, "last_seen_ms"))
+        object.__setattr__(self, "stop", _optional_finite(self.stop, "stop", positive=True))
+        object.__setattr__(self, "stop_covered", _flag(self.stop_covered, "stop_covered"))
+        object.__setattr__(self, "reduce_only", _flag(self.reduce_only, "reduce_only"))
+        object.__setattr__(
+            self,
+            "stop_risk_usdt",
+            _optional_finite(self.stop_risk_usdt, "stop_risk_usdt"),
+        )
+        object.__setattr__(
+            self,
+            "reserved_margin_usdt",
+            _optional_finite(self.reserved_margin_usdt, "reserved_margin_usdt"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class AccountContext:
     """Frozen account picture. ``complete=False`` is allowed."""
 
@@ -133,6 +194,11 @@ class AccountContext:
     pause_reason: str | None = None
     x4_mode: str | None = None
     x4_remaining: int | None = None
+    pending_orders: tuple[PendingExposure, ...] = ()
+    orders_complete: bool = False
+    maintenance_margin_rate: float | None = None
+    liquidation_fee_rate: float | None = None
+    new_margin_mode: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "wallet_usdt", _finite(self.wallet_usdt, "wallet_usdt"))
@@ -143,13 +209,13 @@ class AccountContext:
             raise TypeError("positions")
         positions: list[AccountPosition] = []
         seen: set[str] = set()
-        for item in self.positions:
-            if not isinstance(item, AccountPosition):
+        for position in self.positions:
+            if not isinstance(position, AccountPosition):
                 raise TypeError("position_type")
-            if item.symbol in seen:
+            if position.symbol in seen:
                 raise ValueError("duplicate_symbol")
-            seen.add(item.symbol)
-            positions.append(item)
+            seen.add(position.symbol)
+            positions.append(position)
         object.__setattr__(self, "positions", tuple(positions))
         object.__setattr__(self, "complete", _flag(self.complete, "complete"))
         if self.risk_pct is not None:
@@ -168,6 +234,27 @@ class AccountContext:
             raise ValueError("x4_mode")
         if self.x4_remaining is not None:
             object.__setattr__(self, "x4_remaining", _millis(self.x4_remaining, "x4_remaining"))
+        if isinstance(self.pending_orders, (str, bytes)) or not isinstance(self.pending_orders, Sequence):
+            raise TypeError("pending_orders")
+        pending: list[PendingExposure] = []
+        for order in self.pending_orders:
+            if not isinstance(order, PendingExposure):
+                raise TypeError("pending_type")
+            pending.append(order)
+        object.__setattr__(self, "pending_orders", tuple(pending))
+        object.__setattr__(self, "orders_complete", _flag(self.orders_complete, "orders_complete"))
+        if self.maintenance_margin_rate is not None:
+            rate = _finite(self.maintenance_margin_rate, "maintenance_margin_rate", positive=True)
+            if rate > 1:
+                raise ValueError("maintenance_margin_rate")
+            object.__setattr__(self, "maintenance_margin_rate", rate)
+        if self.liquidation_fee_rate is not None:
+            fee_rate = _finite(self.liquidation_fee_rate, "liquidation_fee_rate")
+            if fee_rate > 1:
+                raise ValueError("liquidation_fee_rate")
+            object.__setattr__(self, "liquidation_fee_rate", fee_rate)
+        if self.new_margin_mode is not None and self.new_margin_mode not in _MARGIN_MODES:
+            raise ValueError("new_margin_mode")
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,11 +302,17 @@ def assess_account(
     pos_ms = catalog_int(settings, "POS_STALE_MIN") * 60_000
     snapshot_stale = now_ms < account.as_of_ms or now_ms - account.as_of_ms > max_age_ms
     equity_stale = now_ms < account.equity_as_of_ms or now_ms - account.equity_as_of_ms > equity_ms
-    stale = tuple(
+    stale_names = [
         position.symbol
         for position in account.positions
         if now_ms < position.last_seen_ms or now_ms - position.last_seen_ms > pos_ms
+    ]
+    stale_names.extend(
+        order.symbol
+        for order in account.pending_orders
+        if now_ms < order.last_seen_ms or now_ms - order.last_seen_ms > pos_ms
     )
+    stale = tuple(stale_names)
     unknown = _unknown_book(account)
     reason = "ok"
     if not account.complete:
@@ -245,13 +338,16 @@ def assess_account(
 
 
 def _unknown_book(account: AccountContext) -> bool:
-    """True when wallet or any open position cannot support a new size.
+    """True when wallet, positions, or pending orders cannot support a new size.
 
     ``AccountContext.complete`` is not consulted. A caller flag does not
     verify stops, leverage, margin mode, or liquidation. Isolated margin
-    still has to be present when the mode is isolated.
+    still has to be present when the mode is isolated. ``orders_complete``
+    is required: an unverified outstanding-order inventory is unknown.
+    A risk-increasing pending order without a covered stop is unknown.
+    Reduce-only orders do not add risk.
     """
-    if account.wallet_usdt <= 0:
+    if account.wallet_usdt <= 0 or not account.orders_complete:
         return True
     for position in account.positions:
         if position_risk_usdt(position, fee_bps=0) is None:
@@ -262,32 +358,80 @@ def _unknown_book(account: AccountContext) -> bool:
             return True
         if position.margin_mode == "isolated" and position.isolated_margin is None:
             return True
+    for order in account.pending_orders:
+        if order.reduce_only:
+            continue
+        if pending_risk_usdt(order, fee_bps=0) is None:
+            return True
     return False
-
-
-def _stop_verified(position: AccountPosition) -> bool:
-    """A real covered stop. A risk figure alone is not coverage."""
-    return position.stop_covered and position.stop is not None
 
 
 def position_risk_usdt(position: AccountPosition, *, fee_bps: int) -> float | None:
     """Stop risk in USDT, or None when the stop is not verified.
 
-    A caller-supplied ``stop_risk_usdt`` is the figure only after a real
-    covered stop is present (the F4 fixture uses this so 23.95 + 23.95 stays
-    47.90). ``stop_risk_usdt=0`` with no stop, or any figure with
-    ``stop_covered`` false, is unknown. Otherwise risk is stop distance times
-    quantity plus both-side fees.
+    The floor is stop distance times quantity plus both-side fees. A
+    supplied ``stop_risk_usdt`` is used only when it is at least that floor.
+    A lower figure, including zero, does not hide the exposure. The F4
+    23.95 value matches this floor at 6 bps. A figure with no covered stop
+    is unknown.
     """
     if not isinstance(position, AccountPosition):
         raise TypeError("position_type")
+    _checked_fee(fee_bps)
+    return _risk_from_stop(
+        qty=position.qty,
+        entry=position.entry,
+        stop=position.stop,
+        stop_covered=position.stop_covered,
+        stop_risk_usdt=position.stop_risk_usdt,
+        fee_bps=fee_bps,
+    )
+
+
+def pending_risk_usdt(order: PendingExposure, *, fee_bps: int) -> float | None:
+    """Stop risk of a risk-increasing pending order, or None when unverified."""
+    if not isinstance(order, PendingExposure):
+        raise TypeError("pending_type")
+    _checked_fee(fee_bps)
+    if order.reduce_only:
+        return 0.0
+    return _risk_from_stop(
+        qty=order.qty,
+        entry=order.entry,
+        stop=order.stop,
+        stop_covered=order.stop_covered,
+        stop_risk_usdt=order.stop_risk_usdt,
+        fee_bps=fee_bps,
+    )
+
+
+def _checked_fee(fee_bps: int) -> None:
     if isinstance(fee_bps, bool) or not isinstance(fee_bps, int) or fee_bps < 0:
         raise ValueError("bad_fee")
-    if not _stop_verified(position):
+
+
+def _fee_floor(qty: float, entry: float, stop: float, fee_bps: int) -> Decimal:
+    """Fee-inclusive stop risk. Both sides use ``fee_bps`` per side."""
+    quantity = Decimal(str(qty))
+    px_entry = Decimal(str(entry))
+    px_stop = Decimal(str(stop))
+    distance = abs(px_entry - px_stop)
+    fee = quantity * (Decimal(fee_bps) / Decimal(10_000)) * (px_entry + px_stop)
+    return distance * quantity + fee
+
+
+def _risk_from_stop(
+    *,
+    qty: float,
+    entry: float,
+    stop: float | None,
+    stop_covered: bool,
+    stop_risk_usdt: float | None,
+    fee_bps: int,
+) -> float | None:
+    if not stop_covered or stop is None:
         return None
-    if position.stop_risk_usdt is not None:
-        return position.stop_risk_usdt
-    assert position.stop is not None
-    distance = abs(position.entry - position.stop)
-    fee = position.qty * (fee_bps / 10_000) * (position.entry + position.stop)
-    return distance * position.qty + fee
+    floor = _fee_floor(qty, entry, stop, fee_bps)
+    if stop_risk_usdt is None or Decimal(str(stop_risk_usdt)) < floor:
+        return float(floor)
+    return float(stop_risk_usdt)

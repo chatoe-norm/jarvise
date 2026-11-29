@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from tests.jarvise_trader_s3.builders import AS_OF, patched_settings, short_market
 
-from jarvise_trader.account import AccountContext, AccountPosition
+from jarvise_trader.account import AccountContext, AccountPosition, position_risk_usdt
 from jarvise_trader.analytics import analyze_market
 from jarvise_trader.plan import TargetLevel, TradePlan
 from jarvise_trader.risk_guard import LevelOverlay, SymbolView, apply_risk_guard
@@ -21,17 +21,22 @@ WALLET = 824.78
 def _position(
     symbol: str,
     *,
-    stop_risk: float = 23.95,
+    stop_risk: float | None = 23.95,
     last_seen_ms: int = AS_OF,
     isolated_margin: float | None = 20.0,
     margin_mode: str | None = "isolated",
-    stop: float | None = 101.0,
+    stop: float | None = 32.72,
 ) -> AccountPosition:
+    """Short whose 6 bps fee-inclusive stop risk is exactly 23.95.
+
+    qty 50, entry 32.28, stop 32.72: gross 22 plus fee 1.95. The supplied
+    figure matches that floor. A lower figure must not be trusted.
+    """
     return AccountPosition(
         symbol=symbol,
         side="short",
-        qty=10,
-        entry=100,
+        qty=50,
+        entry=32.28,
         last_seen_ms=last_seen_ms,
         stop=stop,
         stop_covered=True,
@@ -65,6 +70,11 @@ def _account(
         risk_pct=risk_pct,
         pause_active=pause_active,
         x4_mode=x4_mode,
+        pending_orders=(),
+        orders_complete=True,
+        maintenance_margin_rate=0.004,
+        liquidation_fee_rate=0.0,
+        new_margin_mode="isolated",
     )
 
 
@@ -108,6 +118,8 @@ def test_f4_stacked_book_shows_5_81_and_refuses_another_major() -> None:
     account = _account((_position("XRPUSDT"), _position("DOGEUSDT")))
     result = analyze_market(market, account=account, now_ms=AS_OF)
     book = result.portfolio
+    assert position_risk_usdt(_position("XRPUSDT", stop_risk=None), fee_bps=6) == 23.95
+    assert position_risk_usdt(_position("XRPUSDT", stop_risk=0), fee_bps=6) == 23.95
     assert book.open_risk_usdt == 47.90
     assert book.open_risk_pct is not None
     assert f"{book.open_risk_pct:.2f}" == "5.81"

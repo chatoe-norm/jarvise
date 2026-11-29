@@ -9,11 +9,13 @@ from jarvise_trader.account import (
     AccountAssessment,
     AccountContext,
     AccountPosition,
+    PendingExposure,
     assess_account,
+    pending_risk_usdt,
     position_risk_usdt,
     resolve_risk_pct,
 )
-from jarvise_trader.analytics import analyze_market
+from jarvise_trader.analytics import ReturnSeries, analyze_market
 from jarvise_trader.filter import (
     FilteredMarket,
     FilterError,
@@ -94,8 +96,10 @@ __all__ = [
     "MarketSnapshot",
     "MarketStructure",
     "OpenRiskRow",
+    "PendingExposure",
     "PortfolioView",
     "PriceZone",
+    "ReturnSeries",
     "SettingSpec",
     "SetupView",
     "SizeResult",
@@ -137,6 +141,7 @@ __all__ = [
     "market_structure",
     "open_default_store",
     "open_trader_store",
+    "pending_risk_usdt",
     "persist_market_snapshot",
     "pick_series",
     "position_risk_usdt",
