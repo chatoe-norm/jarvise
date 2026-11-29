@@ -55,6 +55,7 @@ ORDERED_PAIRS: tuple[tuple[str, str], ...] = (
     # Plan §1.8: precheck drift must not be wider than the later max-move check.
     ("REVIEW_PRECHECK_DRIFT_R", "REVIEW_MAX_MOVE_R"),
     ("LEARNINGYARD_RESERVE_MIN_MIB", "LEARNINGYARD_RESERVE_MIB"),
+    ("COIN_TREND_ADX_SKIP_BELOW", "COIN_TREND_ADX_TREND_MIN"),
 )
 
 _TRUE = {"1", "true", "yes", "t"}
@@ -305,12 +306,15 @@ def _enforce_pairs(resolved: dict[str, object], by_key: Mapping[str, SettingSpec
         resolved[high_key] = by_key[high_key].default
 
 
-def load_trader_settings(env: Mapping[str, str] | None = None) -> TraderSettings:
+def load_trader_settings(env: Mapping[str, str] | None = None, *, quiet: bool = False) -> TraderSettings:
     """Return a frozen settings snapshot.
 
     ``env is None`` uses catalog defaults only and does not read the process
     environment. An explicit mapping overrides keys by their catalog env name.
     Unset, blank, and invalid entries keep that key's default.
+
+    ``quiet=True`` skips the per-key info line. Validation warnings still log,
+    with the key, the reason, and the fallback, and without the rejected text.
     """
     overrides: Mapping[str, str] = {} if env is None else env
     by_key = {spec.key: spec for spec in settings_catalog()}
@@ -344,5 +348,6 @@ def load_trader_settings(env: Mapping[str, str] | None = None) -> TraderSettings
             continue
         resolved[spec.key] = parsed
     _enforce_pairs(resolved, by_key)
-    _log_catalog(resolved)
+    if not quiet:
+        _log_catalog(resolved)
     return TraderSettings(_values=MappingProxyType(resolved))

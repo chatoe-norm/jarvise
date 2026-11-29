@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -76,6 +77,34 @@ BANGKOK = timezone(timedelta(hours=7), name="Asia/Bangkok")
 FUTURES_DOWN_ALERT_MS = 30 * 60 * 1000
 SendFn = Callable[..., Any]
 logger = logging.getLogger(__name__)
+
+
+def _shadow_coin_trend(
+    conn: Any,
+    *,
+    candidates: list[Any],
+    existing: list[Any],
+    now_ms: int,
+    balance: Decimal | None = None,
+) -> None:
+    """Log coin-trend gate verdicts. Cards, sends, and stored rows stay as they are.
+
+    ``balance`` is the wallet this scan already fetched. The hook does not
+    call the exchange again.
+    """
+    try:
+        from jarvise_trader.coin_trend_gates import shadow_log_scan
+
+        shadow_log_scan(
+            conn,
+            candidates=candidates,
+            existing=existing,
+            now_ms=now_ms,
+            env=os.environ,
+            balance=balance,
+        )
+    except Exception:
+        logger.exception("coin_trend_gates shadow failed")  # noqa: BLE001
 
 
 def _record_blocked_safe(conn: Any, sized: Any, *, reason: str, created_at_ms: int) -> None:
@@ -483,6 +512,7 @@ def scan_signal_candidates(
             continue
         still_ok.append(cand)
     admitted = still_ok
+    _shadow_coin_trend(conn, candidates=candidates, existing=existing, now_ms=now_ms, balance=balance)
     return {
         "admitted": admitted,
         "rejected": rejected,
@@ -838,6 +868,7 @@ def run_assist_morning(
         include_sent_held=False,
     )
     morning_sized = [c for _, c in morning_candidates]
+    _shadow_coin_trend(conn, candidates=morning_sized, existing=existing, now_ms=ts, balance=balance)
     admitted, risk_rejected = admit_signals(
         existing=existing,
         candidates=morning_sized,

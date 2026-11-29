@@ -1,8 +1,9 @@
 """Hermes trader library (S1 settings, S2 snapshots, S3 analytics and Risk Guard).
 
 Importing this package does not read the process environment, open a database,
-or contact the network. Nothing here is wired into Main, assist, analyze,
-ingest, trade, jobs, web, or compose. S3 is a library-only C0 path.
+or contact the network. S1–S3 stay unwired from Main, assist, analyze, ingest,
+trade, jobs, web, and compose. ``coin_trend_gates`` is called by assist in
+shadow mode to log a verdict per card. That call does not change the card.
 """
 
 from jarvise_trader.account import (
