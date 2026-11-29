@@ -226,7 +226,7 @@ def test_partial_and_unclosed_cache_refetch(tmp_path) -> None:
     def cached(open_time: int, close_time: int) -> ClosedBar:
         return ClosedBar("binance_spot", "BTCUSDT", "1h", open_time, close_time, "1", "1", "1", "1", "1")
 
-    store.upsert_klines([cached(expected[1], expected[1] + step - 1)])
+    store.upsert_klines([cached(expected[1], expected[1] + step - 1)], observed_ms=NOW)
     assert store._conn is not None
     store._conn.execute(
         """

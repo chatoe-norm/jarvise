@@ -172,16 +172,21 @@ class TraderStore:
         ).fetchall()
         return tuple(str(row["name"]) for row in rows)
 
-    def upsert_klines(self, bars: Sequence[ClosedBar]) -> int:
-        """Insert or replace closed bars. A bad bar rolls the whole batch back."""
+    def upsert_klines(self, bars: Sequence[ClosedBar], *, observed_ms: int) -> int:
+        """Insert or replace bars already closed at ``observed_ms``.
+
+        A forming bar, or any bad bar, rolls the whole batch back.
+        ``observed_ms`` is required and has no default.
+        """
         self._require_open()
+        observed = _require_observed_ms(observed_ms)
         if isinstance(bars, (str, bytes)) or not isinstance(bars, Sequence):
             raise TraderStoreError("bars_type")
         conn = self._require_open()
         count = 0
         with conn:
             for bar in bars:
-                conn.execute(_UPSERT_KLINE, _checked_row(bar))
+                conn.execute(_UPSERT_KLINE, _checked_row(bar, observed))
                 count += 1
         return count
 
@@ -229,12 +234,19 @@ class TraderStore:
         body: Mapping[str, object],
         stored_ms: int,
         bars: Sequence[ClosedBar],
+        *,
+        observed_ms: int,
     ) -> None:
-        """Write one snapshot and its klines in a single transaction."""
+        """Write one snapshot and its klines in a single transaction.
+
+        Each bar must already be closed at ``observed_ms``. Callers pass the
+        snapshot ``as_of_ms``. The keyword is required and has no default.
+        """
         text = _snapshot_text(snapshot_id, as_of_ms, body, stored_ms)
+        observed = _require_observed_ms(observed_ms)
         if isinstance(bars, (str, bytes)) or not isinstance(bars, Sequence):
             raise TraderStoreError("bars_type")
-        checked = tuple(_checked_row(bar) for bar in bars)
+        checked = tuple(_checked_row(bar, observed) for bar in bars)
         conn = self._require_open()
         with conn:
             conn.execute(_UPSERT_SNAPSHOT, (snapshot_id, as_of_ms, text, stored_ms))
@@ -337,7 +349,13 @@ def _require_trader_marker(path: Path) -> None:
         conn.close()
 
 
-def _checked_row(bar: object) -> tuple[object, ...]:
+def _require_observed_ms(observed_ms: object) -> int:
+    if type(observed_ms) is not int or observed_ms < 0:
+        raise TraderStoreError("bad_time")
+    return observed_ms
+
+
+def _checked_row(bar: object, observed_ms: int) -> tuple[object, ...]:
     if not isinstance(bar, ClosedBar):
         raise TraderStoreError("bad_bar")
     if bar.source not in ALLOWED_STORE_SOURCES:
@@ -346,7 +364,12 @@ def _checked_row(bar: object) -> tuple[object, ...]:
         raise TraderStoreError("undeclared_interval")
     try:
         symbol = require_symbol(bar.symbol)
-        open_time, close_time = require_closed_bar(bar.open_time, bar.close_time, bar.interval)
+        open_time, close_time = require_closed_bar(
+            bar.open_time,
+            bar.close_time,
+            bar.interval,
+            observed_ms,
+        )
         open_text = decimal_text(bar.open)
         high_text = decimal_text(bar.high)
         low_text = decimal_text(bar.low)
@@ -354,7 +377,7 @@ def _checked_row(bar: object) -> tuple[object, ...]:
         volume_text = decimal_text(bar.volume)
     except SourceError as exc:
         code = str(exc)
-        if code in {"misaligned_open", "bad_close_time"}:
+        if code in {"misaligned_open", "bad_close_time", "bar_not_closed"}:
             raise TraderStoreError(code) from None
         raise TraderStoreError("bad_bar") from None
     except FilterError:

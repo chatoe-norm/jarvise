@@ -98,11 +98,84 @@ def test_poisoned_cache_row_is_not_served(tmp_path) -> None:
     store.close()
 
 
+def test_upsert_refuses_a_shaped_forming_bar_and_later_fetch_uses_transport(tmp_path) -> None:
+    """A 4h bar with a correct close is still forming at t0+1h and must not be cached."""
+    store = open_trader_store(tmp_path / "market.sqlite")
+    forming = ClosedBar(
+        "binance_spot",
+        "BTCUSDT",
+        "4h",
+        T0,
+        T0 + STEP_4H - 1,
+        "100",
+        "110",
+        "90",
+        "105",
+        "3",
+    )
+    with pytest.raises(TraderStoreError, match="bar_not_closed"):
+        store.upsert_klines([forming], observed_ms=T0 + 60 * 60 * 1000)
+    assert store.get_klines("binance_spot", "BTCUSDT", "4h") == ()
+    calls: list[int] = []
+
+    def transport(url: str, params: Mapping[str, str]) -> list[list[object]]:
+        del url, params
+        calls.append(1)
+        return [[T0, "10", "11", "9", "10", "5", T0 + STEP_4H - 1]]
+
+    now_ms = T0 + STEP_4H + 1
+    bars = fetch_closed_klines(
+        "binance_spot",
+        "BTCUSDT",
+        "4h",
+        transport=transport,
+        now_ms=now_ms,
+        store=store,
+        limit=1,
+    )
+    assert calls == [1]
+    assert bars[0].close == "10"
+    assert bars[0].close_time == T0 + STEP_4H - 1
+    stored = store.get_klines("binance_spot", "BTCUSDT", "4h")
+    assert len(stored) == 1
+    assert stored[0].close == "10"
+    store.close()
+
+
+def test_atomic_writer_refuses_a_shaped_forming_bar(tmp_path) -> None:
+    store = open_trader_store(tmp_path / "market.sqlite")
+    forming = ClosedBar(
+        "binance_spot",
+        "BTCUSDT",
+        "4h",
+        T0,
+        T0 + STEP_4H - 1,
+        "100",
+        "110",
+        "90",
+        "105",
+        "3",
+    )
+    as_of = T0 + 60 * 60 * 1000
+    with pytest.raises(TraderStoreError, match="bar_not_closed"):
+        store.write_snapshot_and_klines(
+            "ab" * 32,
+            as_of,
+            _empty_snapshot_body(),
+            1,
+            [forming],
+            observed_ms=as_of,
+        )
+    assert store.get_klines("binance_spot", "BTCUSDT", "4h") == ()
+    assert _snapshot_count(store) == 0
+    store.close()
+
+
 def test_store_rejects_a_misaligned_or_short_bar(tmp_path) -> None:
     store = open_trader_store(tmp_path / "market.sqlite")
     short = ClosedBar("binance_spot", "BTCUSDT", "4h", T0, T0 + 1, "100", "101", "99", "100.5", "1")
     with pytest.raises(TraderStoreError, match="bad_close_time"):
-        store.upsert_klines([short])
+        store.upsert_klines([short], observed_ms=T0 + STEP_4H)
     shifted = ClosedBar(
         "binance_spot",
         "BTCUSDT",
@@ -116,7 +189,7 @@ def test_store_rejects_a_misaligned_or_short_bar(tmp_path) -> None:
         "1",
     )
     with pytest.raises(TraderStoreError, match="misaligned_open"):
-        store.upsert_klines([shifted])
+        store.upsert_klines([shifted], observed_ms=T0 + STEP_4H)
     assert store.get_klines("binance_spot", "BTCUSDT", "4h") == ()
     store.close()
 

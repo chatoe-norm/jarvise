@@ -22,6 +22,8 @@ from jarvise_trader.store import (
 )
 
 SECRET = "super-secret-value-do-not-echo"
+# Past every 1h bar this file writes.
+OBSERVED_MS = 1_700_010_000_000
 
 
 @pytest.fixture(autouse=True)
@@ -195,9 +197,9 @@ def test_kline_upsert_is_idempotent_and_text(tmp_path) -> None:
     path = tmp_path / "a" / "market.sqlite"
     store = open_trader_store(path)
     first = _bar(close="10.2300")
-    assert store.upsert_klines([first]) == 1
+    assert store.upsert_klines([first], observed_ms=OBSERVED_MS) == 1
     assert store.get_klines("binance_spot", "BTCUSDT", "1h")[0].close == "10.23"
-    assert store.upsert_klines([_bar(close="11")]) == 1
+    assert store.upsert_klines([_bar(close="11")], observed_ms=OBSERVED_MS) == 1
     rows = store.get_klines("binance_spot", "BTCUSDT", "1h")
     assert len(rows) == 1
     assert rows[0].close == "11"
@@ -214,30 +216,30 @@ def test_upsert_rolls_back_the_batch(tmp_path) -> None:
     store = open_trader_store(tmp_path / "market.sqlite")
     bad = _bar(open_time=1_700_003_600_000, symbol="nope")
     with pytest.raises(TraderStoreError, match="bad_bar") as exc:
-        store.upsert_klines([_bar(), bad])
+        store.upsert_klines([_bar(), bad], observed_ms=OBSERVED_MS)
     assert SECRET not in str(exc.value)
     assert store.get_klines("binance_spot", "BTCUSDT", "1h") == ()
     with pytest.raises(TraderStoreError, match="bad_price"):
-        store.upsert_klines([_bar(high="1", low="2")])
+        store.upsert_klines([_bar(high="1", low="2")], observed_ms=OBSERVED_MS)
     with pytest.raises(TraderStoreError, match="bad_price") as outside_open:
-        store.upsert_klines([_bar(open_price="50")])
+        store.upsert_klines([_bar(open_price="50")], observed_ms=OBSERVED_MS)
     assert "50" not in str(outside_open.value)
     with pytest.raises(TraderStoreError, match="bad_price") as outside_close:
-        store.upsert_klines([_bar(close="50")])
+        store.upsert_klines([_bar(close="50")], observed_ms=OBSERVED_MS)
     assert "50" not in str(outside_close.value)
-    assert store.upsert_klines(()) == 0
+    assert store.upsert_klines((), observed_ms=OBSERVED_MS) == 0
     with pytest.raises(TraderStoreError, match="bars_type") as kind:
-        store.upsert_klines(SECRET)  # type: ignore[arg-type]
+        store.upsert_klines(SECRET, observed_ms=OBSERVED_MS)  # type: ignore[arg-type]
     assert SECRET not in str(kind.value)
     with pytest.raises(TraderStoreError, match="bad_bar"):
-        store.upsert_klines([object()])  # type: ignore[list-item]
+        store.upsert_klines([object()], observed_ms=OBSERVED_MS)  # type: ignore[list-item]
     with pytest.raises(TraderStoreError, match="undeclared_source") as source:
-        store.upsert_klines([_bar(source=SECRET)])
+        store.upsert_klines([_bar(source=SECRET)], observed_ms=OBSERVED_MS)
     assert SECRET not in str(source.value)
     with pytest.raises(TraderStoreError, match="undeclared_interval"):
-        store.upsert_klines([_bar(interval="3m")])
+        store.upsert_klines([_bar(interval="3m")], observed_ms=OBSERVED_MS)
     spot = _bar(source="spot")
-    assert store.upsert_klines([spot]) == 1
+    assert store.upsert_klines([spot], observed_ms=OBSERVED_MS) == 1
     store.close()
 
 
@@ -250,7 +252,7 @@ def test_get_klines_filters_by_source_and_time(tmp_path) -> None:
         _bar(open_time=first + step, close="11"),
         _bar(open_time=first + 2 * step, source="binance_usdm_perp_trade"),
     ]
-    store.upsert_klines(bars)
+    store.upsert_klines(bars, observed_ms=OBSERVED_MS)
     assert len(store.get_klines("binance_spot", "BTCUSDT", "1h")) == 2
     middle = store.get_klines(
         "binance_spot",

@@ -165,6 +165,7 @@ def persist_market_snapshot(store: TraderStore, snapshot: MarketSnapshot, *, sto
         snapshot.body(),
         stored_ms,
         bars,
+        observed_ms=snapshot.as_of_ms,
     )
     return snapshot.snapshot_id
 

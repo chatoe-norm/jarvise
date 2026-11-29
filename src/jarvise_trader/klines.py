@@ -105,7 +105,7 @@ def fetch_closed_klines(
     # Live/open prices are not bars. CACHE_LIVE_PRICES true or false does not
     # persist a candle whose close is still at or after now_ms.
     if cached is None and store is not None and ordered:
-        store.upsert_klines(ordered)
+        store.upsert_klines(ordered, observed_ms=now_ms)
     return ordered
 
 
