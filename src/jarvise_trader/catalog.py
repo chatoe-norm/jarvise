@@ -40,6 +40,16 @@ _MAJORS = (
     "DOGEUSDT",
     "XRPUSDT",
 )
+# Owner order for the coin-trend mutex (BNB before SOL). Not the Hermes MUTEX_GROUP order.
+_COIN_TREND_MAJORS = (
+    "BTCUSDT",
+    "ETHUSDT",
+    "BNBUSDT",
+    "SOLUSDT",
+    "ADAUSDT",
+    "DOGEUSDT",
+    "XRPUSDT",
+)
 _TFS = ("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "3d", "1w")
 _PROFILES = (
     "manager",
@@ -841,6 +851,78 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
     _bool("CACHE_LIVE_ENTRIES", False),
     _bool("CACHE_REVIEW_VERDICTS", False),
     _bool("CACHE_ACCT_NUMBERS", False),
+    _enum(
+        "COIN_TREND_GATES_MODE",
+        "shadow",
+        ("off", "shadow"),
+        note="Shadow logs a verdict per card. off skips the work. No enforce mode.",
+    ),
+    _int("COIN_TREND_ADX_PERIOD", 14, 1, 500, "bars", note="Wilder ADX on closed 4h bars."),
+    _float(
+        "COIN_TREND_ADX_TREND_MIN",
+        25.0,
+        0.0,
+        100.0,
+        "ADX",
+        note="Trend band is ADX greater than or equal to this.",
+    ),
+    _float(
+        "COIN_TREND_ADX_SKIP_BELOW",
+        20.0,
+        0.0,
+        100.0,
+        "ADX",
+        note="ADX below this skips. From this value up to the trend minimum is adx_gray.",
+    ),
+    _bool(
+        "COIN_TREND_REQUIRE_DI_ALIGN",
+        True,
+        note="Fail di_against when +DI and -DI disagree with the card side.",
+    ),
+    _int("COIN_TREND_PIVOT_N", 2, 1, 50, "bars"),
+    _bool(
+        "COIN_TREND_REQUIRE_STRUCTURE",
+        True,
+        note="Long needs HH+HL. Short needs LH+LL.",
+    ),
+    _int("COIN_TREND_ATR_PERIOD", 14, 1, 500, "bars", note="Wilder ATR on closed 4h bars."),
+    _float("COIN_TREND_SR_BUFFER_ATR", 0.5, 0.0, 20.0, "ATR"),
+    _int(
+        "COIN_TREND_SR_LOOKBACK_BARS",
+        60,
+        1,
+        5000,
+        "bars",
+        note="60 closed 4h bars (10 days). Older swings are ignored.",
+    ),
+    _int(
+        "COIN_TREND_SR_MIN_TOUCHES",
+        2,
+        1,
+        50,
+        "count",
+        note="A cluster needs this many swings. A single 4h swing still counts.",
+    ),
+    _symbols(
+        "COIN_TREND_MAJORS",
+        _COIN_TREND_MAJORS,
+        1,
+        50,
+        note="Majors mutex list. BNB is before SOL.",
+    ),
+    _int("COIN_TREND_MAJORS_MAX_PER_SIDE", 1, 1, 20, "count"),
+    _float("COIN_TREND_SCORE_W_ADX", 40.0, 0.0, 100.0, "points"),
+    _float("COIN_TREND_SCORE_W_DI", 20.0, 0.0, 100.0, "points"),
+    _float("COIN_TREND_SCORE_W_STRUCTURE", 25.0, 0.0, 100.0, "points"),
+    _float("COIN_TREND_SCORE_W_SR", 15.0, 0.0, 100.0, "points"),
+    _float(
+        "COIN_TREND_REPRICE_MIN_SCORE_GAIN",
+        10.0,
+        0.0,
+        100.0,
+        "points",
+        note="Default ADX weight makes ADX 25 to 50 a 10 point gain. Leverage never rises.",
+    ),
 )
 
 

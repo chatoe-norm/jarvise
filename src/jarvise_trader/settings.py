@@ -55,6 +55,7 @@ ORDERED_PAIRS: tuple[tuple[str, str], ...] = (
     # Plan §1.8: precheck drift must not be wider than the later max-move check.
     ("REVIEW_PRECHECK_DRIFT_R", "REVIEW_MAX_MOVE_R"),
     ("LEARNINGYARD_RESERVE_MIN_MIB", "LEARNINGYARD_RESERVE_MIB"),
+    ("COIN_TREND_ADX_SKIP_BELOW", "COIN_TREND_ADX_TREND_MIN"),
 )
 
 _TRUE = {"1", "true", "yes", "t"}

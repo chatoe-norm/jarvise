@@ -175,7 +175,7 @@ def test_catalog_default_matches_locked_table(key: str) -> None:
 def test_catalog_matches_locked_key_set_and_plan_order() -> None:
     keys = [spec.key for spec in settings_catalog()]
     assert keys == list(LOCKED_DEFAULTS)
-    assert len(keys) == len(set(keys)) == 366
+    assert len(keys) == len(set(keys)) == 384
     assert "TRADER_ENTRY_ESCALATE_MODEL" not in keys
 
 
@@ -240,8 +240,9 @@ def test_env_names_are_unique_and_do_not_alias_live_readers() -> None:
         else:
             assert spec.env == "HERMES_" + spec.key.upper()
         assert not spec.env.startswith(_FORBIDDEN_ENV_PREFIXES)
-    assert len(ORDERED_PAIRS) == 15
+    assert len(ORDERED_PAIRS) == 16
     assert ("REVIEW_PRECHECK_DRIFT_R", "REVIEW_MAX_MOVE_R") in ORDERED_PAIRS
+    assert ("COIN_TREND_ADX_SKIP_BELOW", "COIN_TREND_ADX_TREND_MIN") in ORDERED_PAIRS
 
 
 def test_s7_notes_and_memory_identity() -> None:
@@ -279,7 +280,7 @@ def test_defaults_ignore_process_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert none_loaded.LLM_ON is False
     assert none_loaded.HERMES_TRADER_MODE == "off"
     assert isinstance(none_loaded, TraderSettings)
-    assert len(none_loaded) == 366
+    assert len(none_loaded) == 384
     assert list(none_loaded) == [spec.key for spec in settings_catalog()]
     assert none_loaded["LLM_ON"] is False
     assert "LLM_ON" in none_loaded
@@ -631,7 +632,7 @@ def test_load_logs_every_key_and_no_secrets(caplog: pytest.LogCaptureFixture) ->
         if record.name == "jarvise_trader.settings" and record.levelno == logging.INFO
     ]
     logged = [record.getMessage() for record in info]
-    assert len(logged) == 366
+    assert len(logged) == 384
     keys = {line.split(" ", 3)[2].split("=", 1)[1] for line in logged}
     assert keys == {spec.key for spec in settings_catalog()}
     blob = "\n".join(record.getMessage() for record in caplog.records)
