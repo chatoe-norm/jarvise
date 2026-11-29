@@ -1,7 +1,9 @@
 """Pure EMA, Wilder ATR, and Wilder ADX / +DI / −DI.
 
 No I/O. A non-finite sample, a bool, or a non-numeric sample makes the whole
-result None (never a NaN number). OHLC prices below zero, or a bar with
+result None. A computed value that is not finite is stored as None, never as
+NaN or infinity. If a running seed overflows, that point and every later
+point in that series stay None. OHLC prices below zero, or a bar with
 high < low, are invalid and also all None. Zero prices are allowed. EMA is a
 generic smoother and may be negative.
 
@@ -29,15 +31,24 @@ ADX
 
     When smoothed true range is 0, +DI / −DI / DX / ADX stay None (the ratio
     is undefined). When both DI are 0 and true range is positive, DX is 0
-    and ADX can be 0.
+    and ADX can be 0. DI is ``(smoothed DM / smoothed TR) * 100`` so the
+    scale is applied after the division.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 from jarvise_trader.series import as_floats, as_ohlc, require_same_length, require_window
+
+
+def _finite_or_none(value: float) -> float | None:
+    """Return ``value`` when it is finite, otherwise None."""
+    if math.isfinite(value):
+        return value
+    return None
 
 
 def ema(values: Sequence[object], period: object) -> list[float | None]:
@@ -51,17 +62,25 @@ def ema(values: Sequence[object], period: object) -> list[float | None]:
     if count < window:
         return out
     multiplier = 2.0 / (window + 1)
-    seed = sum(parsed[:window]) / window
+    seed = _finite_or_none(sum(parsed[:window]) / window)
+    if seed is None:
+        return out
     out[window - 1] = seed
     prev = seed
     for index in range(window, count):
-        prev = (parsed[index] - prev) * multiplier + prev
+        updated = _finite_or_none((parsed[index] - prev) * multiplier + prev)
+        if updated is None:
+            break
+        prev = updated
         out[index] = prev
     return out
 
 
 def _wilder_rma(samples: Sequence[float | None], period: int) -> list[float | None]:
-    """Wilder RMA. None samples reset the seed. The seed is an SMA."""
+    """Wilder RMA. None samples reset the seed. The seed is an SMA.
+
+    A non-finite seed or update blanks that point and the rest of the series.
+    """
     out: list[float | None] = [None] * len(samples)
     window: list[float] = []
     prev: float | None = None
@@ -73,11 +92,17 @@ def _wilder_rma(samples: Sequence[float | None], period: int) -> list[float | No
         if prev is None:
             window.append(sample)
             if len(window) == period:
-                prev = sum(window) / period
-                out[index] = prev
+                seeded = _finite_or_none(sum(window) / period)
                 window = []
+                if seeded is None:
+                    break
+                prev = seeded
+                out[index] = prev
             continue
-        prev = (prev * (period - 1) + sample) / period
+        updated = _finite_or_none((prev * (period - 1) + sample) / period)
+        if updated is None:
+            break
+        prev = updated
         out[index] = prev
     return out
 
@@ -90,11 +115,12 @@ def _true_ranges(
     count = len(closes)
     ranges: list[float | None] = [None] * count
     for index in range(1, count):
-        ranges[index] = max(
+        span = max(
             highs[index] - lows[index],
             abs(highs[index] - closes[index - 1]),
             abs(lows[index] - closes[index - 1]),
         )
+        ranges[index] = span if math.isfinite(span) else None
     return ranges
 
 
@@ -171,10 +197,12 @@ def adx(
     for index, (plus, minus, tr_value) in enumerate(zip(plus_smooth, minus_smooth, tr_smooth, strict=True)):
         if plus is None or minus is None or tr_value is None or tr_value == 0:
             continue
-        plus_value = 100.0 * plus / tr_value
-        minus_value = 100.0 * minus / tr_value
+        plus_value = _finite_or_none(plus / tr_value * 100.0)
+        minus_value = _finite_or_none(minus / tr_value * 100.0)
         plus_di[index] = plus_value
         minus_di[index] = minus_value
-        total = plus_value + minus_value
-        dx[index] = 0.0 if total == 0 else 100.0 * abs(plus_value - minus_value) / total
+        if plus_value is not None and minus_value is not None:
+            total = plus_value + minus_value
+            dx_value = 0.0 if total == 0 else abs(plus_value - minus_value) / total * 100.0
+            dx[index] = _finite_or_none(dx_value)
     return DirectionalMovement(plus_di, minus_di, dx, _wilder_rma(dx, window))

@@ -4,8 +4,10 @@
 defaults and do not read the process environment. Pass an explicit mapping to
 override. Unknown mapping keys are ignored. Invalid values (non-finite,
 out of range, bad enum, empty list items, or a min/max pair in the wrong
-order) fall back to that key's default and log a warning. Importing this
-package does not log and does not change process behavior.
+order) fall back to that key's default and log a warning. Parsing does not
+raise. A warning names the key, the reason, and the fallback, and it does
+not include the rejected text. Importing this package does not log and does
+not change process behavior.
 
 Each key has its own env name. Names use the ``HERMES_`` prefix unless the
 key already starts with ``HERMES_`` or the plan names the env directly
@@ -141,17 +143,28 @@ def _numeric_bounds(spec: SettingSpec) -> tuple[int | float, int | float]:
     return low, high
 
 
+def _convert_int(text: str) -> int | None:
+    """Parse an ASCII integer. None when the digit string cannot be converted."""
+    try:
+        return int(text)
+    except (ValueError, OverflowError):
+        return None
+
+
 def _parse_number(text: str, spec: SettingSpec, *, as_int: bool) -> object:
     if as_int:
         if _INT_TEXT.fullmatch(text) is None:
             return _Bad("bad_int")
-        value: int | float = int(text)
+        parsed = _convert_int(text)
+        if parsed is None:
+            return _Bad("bad_int")
+        value: int | float = parsed
     else:
         if re.search(r"nan|inf", text, flags=re.IGNORECASE):
             return _Bad("non_finite")
         try:
             value = float(text)
-        except ValueError:
+        except (ValueError, OverflowError):
             return _Bad("bad_float")
         if not math.isfinite(value):
             return _Bad("non_finite")
@@ -204,11 +217,17 @@ def _parse(spec: SettingSpec, text: str) -> object:
         return text
     if spec.kind == "hostport":
         host, separator, port_text = text.rpartition(":")
-        if separator == "" or _HOST.fullmatch(host) is None or not port_text.isdigit():
+        # ASCII digits only. ``isdigit`` rejects a leading sign that ``_INT_TEXT`` allows.
+        if (
+            separator == ""
+            or _HOST.fullmatch(host) is None
+            or _INT_TEXT.fullmatch(port_text) is None
+            or not port_text.isdigit()
+        ):
             return _Bad("bad_token")
-        port = int(port_text)
-        if not 1 <= port <= 65535:
-            return _Bad("out_of_range")
+        port = _convert_int(port_text)
+        if port is None or not 1 <= port <= 65535:
+            return _Bad("bad_token" if port is None else "out_of_range")
         low = spec.minimum
         high = spec.maximum
         if isinstance(low, int) and isinstance(high, int) and not low <= len(text) <= high:
@@ -233,13 +252,6 @@ def _parse(spec: SettingSpec, text: str) -> object:
     return _Bad("bad_token")
 
 
-def _shown(text: str) -> str:
-    compact = " ".join(text.split())
-    if len(compact) > 80:
-        return compact[:80]
-    return compact
-
-
 def _log_catalog(resolved: Mapping[str, object]) -> None:
     for spec in settings_catalog():
         logger.info(
@@ -255,19 +267,30 @@ def _log_catalog(resolved: Mapping[str, object]) -> None:
 
 
 def _enforce_pairs(resolved: dict[str, object], by_key: Mapping[str, SettingSpec]) -> None:
-    for low_key, high_key in ORDERED_PAIRS:
-        low = resolved[low_key]
-        high = resolved[high_key]
-        if isinstance(low, (int, float)) and isinstance(high, (int, float)) and low > high:
-            logger.warning(
-                "hermes setting pair=%s/%s reason=min_gt_max fallback=%s,%s",
-                low_key,
-                high_key,
-                _fmt(by_key[low_key].default),
-                _fmt(by_key[high_key].default),
-            )
-            resolved[low_key] = by_key[low_key].default
-            resolved[high_key] = by_key[high_key].default
+    """Reset violating pairs until every ordered pair holds.
+
+    Resetting one pair can break an earlier pair in the same chain
+    (``EMA_FAST`` 100, ``EMA_MID`` 150, ``EMA_SLOW`` 25). Repeat so the
+    snapshot cannot keep that new violation.
+    """
+    while True:
+        changed = False
+        for low_key, high_key in ORDERED_PAIRS:
+            low = resolved[low_key]
+            high = resolved[high_key]
+            if isinstance(low, (int, float)) and isinstance(high, (int, float)) and low > high:
+                logger.warning(
+                    "hermes setting pair=%s/%s reason=min_gt_max fallback=%s,%s",
+                    low_key,
+                    high_key,
+                    _fmt(by_key[low_key].default),
+                    _fmt(by_key[high_key].default),
+                )
+                resolved[low_key] = by_key[low_key].default
+                resolved[high_key] = by_key[high_key].default
+                changed = True
+        if not changed:
+            return
 
 
 def load_trader_settings(env: Mapping[str, str] | None = None) -> TraderSettings:
@@ -287,9 +310,8 @@ def load_trader_settings(env: Mapping[str, str] | None = None) -> TraderSettings
         raw = overrides[spec.env]
         if not isinstance(raw, str):
             logger.warning(
-                "hermes setting key=%s invalid=%r reason=bad_type fallback=%s",
+                "hermes setting key=%s reason=bad_type fallback=%s",
                 spec.key,
-                raw,
                 _fmt(spec.default),
             )
             resolved[spec.key] = spec.default
@@ -301,9 +323,8 @@ def load_trader_settings(env: Mapping[str, str] | None = None) -> TraderSettings
         parsed = _parse(spec, text)
         if isinstance(parsed, _Bad):
             logger.warning(
-                "hermes setting key=%s invalid=%r reason=%s fallback=%s",
+                "hermes setting key=%s reason=%s fallback=%s",
                 spec.key,
-                _shown(text),
                 parsed.reason,
                 _fmt(spec.default),
             )

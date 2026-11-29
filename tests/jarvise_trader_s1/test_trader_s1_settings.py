@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -270,9 +271,7 @@ def test_s7_notes_and_memory_identity() -> None:
 
 def test_defaults_ignore_process_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HERMES_LLM_ON", "true")
-    monkeypatch.setenv("JARVISE_LIVE_TRADING", "true")
-    monkeypatch.setenv("OPENROUTER_API_KEY", "supersecretvalue")
-    monkeypatch.setenv("BINANCE_API_KEY", "supersecretvalue")
+    monkeypatch.setenv("HERMES_TRADER_MODE", "shadow")
     none_loaded = load_trader_settings(None)
     empty_loaded = load_trader_settings({})
     assert none_loaded == empty_loaded
@@ -460,12 +459,127 @@ def test_ordered_pair_violation_resets_both_keys(caplog: pytest.LogCaptureFixtur
     assert "pair=EMA_MID/EMA_SLOW" in caplog.text
 
 
+def test_ordered_pair_chain_revalidates(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING, logger="jarvise_trader.settings")
+    loaded = load_trader_settings(
+        {
+            "HERMES_EMA_FAST": "100",
+            "HERMES_EMA_MID": "150",
+            "HERMES_EMA_SLOW": "25",
+        }
+    )
+    assert (loaded.EMA_FAST, loaded.EMA_MID, loaded.EMA_SLOW) == (20, 50, 200)
+    for low_key, high_key in ORDERED_PAIRS:
+        assert loaded[low_key] <= loaded[high_key]
+    kept = load_trader_settings(
+        {
+            "HERMES_EMA_FAST": "30",
+            "HERMES_EMA_MID": "40",
+            "HERMES_EMA_SLOW": "10",
+        }
+    )
+    assert (kept.EMA_FAST, kept.EMA_MID, kept.EMA_SLOW) == (30, 50, 200)
+    assert kept.EMA_FAST <= kept.EMA_MID <= kept.EMA_SLOW
+
+
+def test_risk_scale_rejects_zero_and_values_above_one(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING, logger="jarvise_trader.settings")
+    low = _by_key()["RISK_SCALE_MIN"]
+    high = _by_key()["RISK_SCALE_MAX"]
+    assert low.default == 0.5
+    assert high.default == 1.0
+    assert low.maximum == 1.0
+    assert high.maximum == 1.0
+    assert low.minimum == high.minimum
+    assert isinstance(low.minimum, float)
+    assert 0 < low.minimum <= 0.5
+    accepted = load_trader_settings({"HERMES_RISK_SCALE_MIN": "0.5", "HERMES_RISK_SCALE_MAX": "1.0"})
+    assert accepted.RISK_SCALE_MIN == 0.5
+    assert accepted.RISK_SCALE_MAX == 1.0
+    assert [record for record in caplog.records if record.levelno >= logging.WARNING] == []
+    for env_name, key, fallback in (
+        ("HERMES_RISK_SCALE_MIN", "RISK_SCALE_MIN", 0.5),
+        ("HERMES_RISK_SCALE_MAX", "RISK_SCALE_MAX", 1.0),
+    ):
+        for raw in ("0", "0.0", "-0.1", "-1", "1.1", "5"):
+            caplog.clear()
+            loaded = load_trader_settings({env_name: raw})
+            assert getattr(loaded, key) == fallback
+            warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+            assert len(warnings) == 1
+            assert "reason=out_of_range" in warnings[0].getMessage()
+    caplog.clear()
+    paired = load_trader_settings({"HERMES_RISK_SCALE_MIN": "1.0", "HERMES_RISK_SCALE_MAX": "0.25"})
+    assert paired.RISK_SCALE_MIN == 0.5
+    assert paired.RISK_SCALE_MAX == 1.0
+    assert "pair=RISK_SCALE_MIN/RISK_SCALE_MAX" in caplog.text
+    assert "reason=min_gt_max" in caplog.text
+
+
+_SENTINEL = "sk-test-SENTINEL-DO-NOT-LOG"
+
+
+def _record_blob(caplog: pytest.LogCaptureFixture) -> str:
+    parts: list[str] = []
+    for record in caplog.records:
+        parts.append(record.getMessage())
+        if record.args:
+            parts.append(repr(record.args))
+    return "\n".join(parts)
+
+
+def test_bad_port_and_oversized_int_do_not_raise(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING, logger="jarvise_trader.settings")
+    loaded = load_trader_settings({"HERMES_EGRESS_ALLOW": "example.com:²"})
+    assert loaded.HERMES_EGRESS_ALLOW == "openrouter.ai:443"
+    warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert "reason=bad_token" in warnings[0].getMessage()
+    assert "²" not in _record_blob(caplog)
+    caplog.clear()
+    limit = sys.get_int_max_str_digits()
+    assert limit > 0
+    huge = "9" * (limit + 50)
+    loaded = load_trader_settings({"HERMES_SHADOW_MIN_DAYS": huge})
+    assert loaded.SHADOW_MIN_DAYS == 14
+    warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert "reason=bad_int" in warnings[0].getMessage()
+    assert huge not in _record_blob(caplog)
+
+
+def test_warnings_omit_rejected_input(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="jarvise_trader.settings")
+
+    class Secret:
+        def __repr__(self) -> str:
+            return _SENTINEL
+
+        def __str__(self) -> str:
+            return _SENTINEL
+
+    load_trader_settings({"HERMES_LLM_ON": _SENTINEL})
+    blob = _record_blob(caplog)
+    assert "key=LLM_ON" in blob
+    assert "reason=bad_bool" in blob
+    assert "fallback=false" in blob
+    assert _SENTINEL not in blob
+    assert "invalid=" not in blob
+    caplog.clear()
+    load_trader_settings({"HERMES_EDGE_MIN_R": Secret()})
+    blob = _record_blob(caplog)
+    assert "key=EDGE_MIN_R" in blob
+    assert "reason=bad_type" in blob
+    assert "fallback=0.15" in blob
+    assert _SENTINEL not in blob
+    assert "invalid=" not in blob
+
+
 def test_load_logs_every_key_and_no_secrets(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.INFO, logger="jarvise_trader.settings")
     load_trader_settings(
         {
-            "OPENROUTER_API_KEY": "supersecretvalue",
-            "BINANCE_API_KEY": "supersecretvalue",
+            "NOT_A_CATALOG_KEY": _SENTINEL,
             "HERMES_LLM_ON": "\nbad value\n",
         }
     )
@@ -482,9 +596,18 @@ def test_load_logs_every_key_and_no_secrets(caplog: pytest.LogCaptureFixture) ->
     assert "key=LLM_ON value=false" in blob
     assert "key=AGENT_UNIVERSE_EXTRA value=-" in blob
     assert "unit=bool" in blob
-    for banned in ("supersecretvalue", "OPENROUTER_API_KEY", "PRIVATE_KEY", ".pem", "JARVISE_LIVE"):
+    for banned in (
+        _SENTINEL,
+        "bad value",
+        "invalid=",
+        "OPENROUTER_API_KEY",
+        "PRIVATE_KEY",
+        ".pem",
+        "JARVISE_LIVE",
+        "BINANCE_API_KEY",
+    ):
         assert banned not in blob
-    assert "bad value" in blob
+    assert "reason=bad_bool" in blob
 
 
 def test_parser_guards_for_missing_bounds_and_unknown_kind() -> None:

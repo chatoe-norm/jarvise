@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sys
 
 import pytest
 from locked_defaults import clear_live_env
@@ -149,6 +150,49 @@ def test_adx_trend_direction_after_warmup() -> None:
     down = adx(*bars(-1), 14)
     assert down.plus_di[-1] is not None and down.minus_di[-1] is not None
     assert down.minus_di[-1] > down.plus_di[-1]
+
+
+def test_overflow_results_are_none() -> None:
+    assert ema([1e308, 1e308, 1e308], 2) == [None, None, None]
+    huge = sys.float_info.max
+    half = huge / 2
+    poisoned = ema([-half, -half, huge, 1.0], 2)
+    assert poisoned[0] is None
+    assert poisoned[1] == -half
+    assert poisoned[2] is None
+    assert poisoned[3] is None
+    seeded = atr([0, huge, huge, 1], [0, 0, 0, 0], [0, huge, huge, 1], 2)
+    assert seeded == [None, None, None, None]
+    updated = atr(
+        [0, half, half, huge, 1],
+        [0, 0, 0, 0, 0],
+        [0, half, half, huge, 1],
+        2,
+    )
+    assert updated[:3] == [None, None, pytest.approx(half)]
+    assert updated[3] is None
+    assert updated[4] is None
+    movement = adx([0, huge, huge], [0, 0, 0], [0, huge, huge], 2)
+    assert movement.plus_di == [None, None, None]
+    assert movement.minus_di == [None, None, None]
+    assert movement.dx == [None, None, None]
+    assert movement.adx == [None, None, None]
+    _clean(poisoned)
+    _clean(seeded)
+    _clean(updated)
+    _clean(movement.plus_di)
+    _clean(movement.minus_di)
+    _clean(movement.dx)
+    _clean(movement.adx)
+    finite = adx([0, half], [0, 0], [0, half], 1)
+    assert finite.plus_di[1] == pytest.approx(100)
+    assert finite.minus_di[1] == pytest.approx(0)
+    assert finite.dx[1] == pytest.approx(100)
+    assert finite.adx[1] == pytest.approx(100)
+    _clean(finite.plus_di)
+    _clean(finite.minus_di)
+    _clean(finite.dx)
+    _clean(finite.adx)
 
 
 def test_adx_edges() -> None:

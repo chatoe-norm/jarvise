@@ -17,6 +17,7 @@ env name.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 _BASE = "S1 catalog only; not consulted by live code."
@@ -384,8 +385,22 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
             "Production 3.0 is an owner-set override, not this default."
         ),
     ),
-    _float("RISK_SCALE_MIN", 0.5, 0.0, 5.0, "ratio"),
-    _float("RISK_SCALE_MAX", 1.0, 0.0, 5.0, "ratio"),
+    _float(
+        "RISK_SCALE_MIN",
+        0.5,
+        math.nextafter(0.0, 1.0),
+        1.0,
+        "ratio",
+        note="Greater than 0 and at most 1.",
+    ),
+    _float(
+        "RISK_SCALE_MAX",
+        1.0,
+        math.nextafter(0.0, 1.0),
+        1.0,
+        "ratio",
+        note="Greater than 0 and at most 1.",
+    ),
     _int("MANAGE_REDUCE_PCT", 50, 0, 100, "percent"),
     _int("MAX_LEVERAGE", 5, 1, 5, "ratio"),
     _float("MARGIN_BUFFER", 0.95, 0.0, 1.0, "ratio"),
