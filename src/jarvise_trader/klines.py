@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
 
-from jarvise_trader.filter import FilterError, decimal_text
+from jarvise_trader.filter import FilterError, decimal_text, ohlc_consistent
 from jarvise_trader.settings import TraderSettings, load_trader_settings
 from jarvise_trader.sources import (
     PAGE_LIMIT,
@@ -209,7 +209,12 @@ def _parse_row(source_id: str, symbol: str, interval: str, row: object) -> Close
         prices = tuple(decimal_text(row[index]) for index in range(1, 6))
     except FilterError:
         raise KlineError("kline price rejected") from None
-    if Decimal(prices[1]) < Decimal(prices[2]):
+    if not ohlc_consistent(
+        Decimal(prices[0]),
+        Decimal(prices[1]),
+        Decimal(prices[2]),
+        Decimal(prices[3]),
+    ):
         raise KlineError("bad_price")
     return ClosedBar(
         source=source_id,

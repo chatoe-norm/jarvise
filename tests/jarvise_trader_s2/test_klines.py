@@ -335,6 +335,8 @@ def test_duplicate_rows_and_stuck_cursor(tmp_path) -> None:
     step = _step("1h")
     expected = _window(NOW, "1h", 1)
     row = _row(expected[0], step)
+    row[2] = "12"
+    row[3] = "9"
 
     def identical(url: str, params: Mapping[str, str]) -> list[list[object]]:
         del url, params
@@ -447,6 +449,26 @@ def test_malformed_rows_hide_payloads() -> None:
             "binance_spot", "BTCUSDT", "1h", transport=Transport(inverted), now_ms=NOW, limit=1
         )
 
+    def open_outside(url: str, params: Mapping[str, str]) -> list[list[object]]:
+        del url, params
+        return [[1_600_000_000_000, "50", "12", "9", "10", "1", 1_600_000_000_001]]
+
+    with pytest.raises(KlineError, match="bad_price") as opened:
+        fetch_closed_klines(
+            "binance_spot", "BTCUSDT", "1h", transport=Transport(open_outside), now_ms=NOW, limit=1
+        )
+    assert "50" not in str(opened.value)
+
+    def close_outside(url: str, params: Mapping[str, str]) -> list[list[object]]:
+        del url, params
+        return [[1_600_000_000_000, "10", "12", "9", "50", "1", 1_600_000_000_001]]
+
+    with pytest.raises(KlineError, match="bad_price") as closed:
+        fetch_closed_klines(
+            "binance_spot", "BTCUSDT", "1h", transport=Transport(close_outside), now_ms=NOW, limit=1
+        )
+    assert "50" not in str(closed.value)
+
     def flagged(url: str, params: Mapping[str, str]) -> list[list[object]]:
         del url, params
         return [[True, "1", "1", "1", "1", "1", 2]]
@@ -500,7 +522,7 @@ def test_fail_closed_before_transport() -> None:
     with pytest.raises(KlineError, match="bad_limit"):
         fetch_closed_klines("binance_spot", "BTCUSDT", "1h", transport=transport, now_ms=NOW, limit=True)  # type: ignore[arg-type]
     with pytest.raises(KlineError, match="bad_limit"):
-        fetch_closed_klines("binance_spot", "BTCUSDT", "1h", transport=transport, now_ms=NOW, limit=5001)
+        fetch_closed_klines("binance_spot", "BTCUSDT", "1h", transport=transport, now_ms=NOW, limit=10_001)
     with pytest.raises(KlineError, match="klines transport rejected"):
         fetch_closed_klines("binance_spot", "BTCUSDT", "1h", transport=SECRET, now_ms=NOW, limit=1)  # type: ignore[arg-type]
     with pytest.raises(KlineError, match="settings_type"):
@@ -626,6 +648,15 @@ def test_allowlist_rejects_without_echoing_the_url() -> None:
         )
     with pytest.raises(SourceError, match="klines url rejected"):
         assert_public_request(1, {"limit": "1"})  # type: ignore[arg-type]
+    with pytest.raises(SourceError, match="klines url rejected") as port:
+        assert_public_request("https://api.binance.com:8443/api/v3/klines", valid)
+    assert "8443" not in str(port.value)
+    assert "api.binance.com" not in str(port.value)
+    with pytest.raises(SourceError, match="klines url rejected") as bad_port:
+        assert_public_request("https://api.binance.com:not-a-port/api/v3/klines", valid)
+    assert "not-a-port" not in str(bad_port.value)
+    assert bad_port.value.__cause__ is None
+    assert_public_request("https://api.binance.com:443/api/v3/klines", valid)
     assert_public_request(
         "https://fapi.binance.com/fapi/v1/markPriceKlines",
         {"symbol": "BTCUSDT", "interval": "1h", "limit": "1", "endTime": "10"},
@@ -648,6 +679,11 @@ def test_bar_rules_and_pivots() -> None:
         closed_window(True, "1m", 1)  # type: ignore[arg-type]
     with pytest.raises(SourceError, match="bad_limit"):
         closed_window(NOW, "1m", 0)
+    assert bars_required("1h", load_trader_settings({"HERMES_MIN_BARS_1H": "6000"})) == 6000
+    assert len(closed_window(NOW, "1h", 6000)) == 6000
+    assert len(closed_window(NOW, "1h", 10_000)) == 10_000
+    with pytest.raises(SourceError, match="bad_limit"):
+        closed_window(NOW, "1h", 10_001)
     bad_list = TraderSettings(MappingProxyType({"INDICATOR_BACKFILL_TFS": "15m"}))
     with pytest.raises(SourceError, match="bad_setting"):
         bars_required("15m", bad_list)

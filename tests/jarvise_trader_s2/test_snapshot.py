@@ -114,26 +114,13 @@ def test_indicators_match_s1_and_a_short_series_is_incomplete() -> None:
     again = build_market_snapshot(accept_filtered_snapshot(_payload(_series(bars))))
     assert again.snapshot_id == market.snapshot_id
     changed = build_market_snapshot(
-        accept_filtered_snapshot(_payload(_series([*bars[:-1], _bar(39, close="999")])))
+        accept_filtered_snapshot(_payload(_series([*bars[:-1], _bar(39, close="106")])))
     )
     assert changed.snapshot_id != market.snapshot_id
 
 
 def test_pivot_window_and_completeness_follow_catalog_keys() -> None:
-    settings = load_trader_settings(
-        {
-            "HERMES_MIN_BARS_4H": "5",
-            "HERMES_LOOKBACK_BARS_4H": "5",
-            "HERMES_EMA200_HISTORY_BARS": "5",
-            "HERMES_INDICATOR_BACKFILL_PRE_BARS": "5",
-            "HERMES_MIN_BARS_1H": "5",
-            "HERMES_EMA_SLOW": "5",
-            "HERMES_EMA_MID": "4",
-            "HERMES_EMA_FAST": "3",
-            "HERMES_ADX_PERIOD": "2",
-            "HERMES_ATR_PERIOD": "2",
-        }
-    )
+    settings = _small_settings()
     four = [_bar(index, step=14_400_000) for index in range(5)]
     built = build_market_snapshot(
         accept_filtered_snapshot(_payload(_series(four, interval="4h"))),
@@ -160,6 +147,68 @@ def test_pivot_window_and_completeness_follow_catalog_keys() -> None:
         settings=settings,
     )
     assert fifteen.series[0].structure == market_structure(_floats(lower, "high"), _floats(lower, "low"), 3)
+
+
+def _small_settings() -> TraderSettings:
+    return load_trader_settings(
+        {
+            "HERMES_MIN_BARS_4H": "5",
+            "HERMES_LOOKBACK_BARS_4H": "5",
+            "HERMES_EMA200_HISTORY_BARS": "5",
+            "HERMES_INDICATOR_BACKFILL_PRE_BARS": "5",
+            "HERMES_MIN_BARS_1H": "5",
+            "HERMES_EMA_SLOW": "5",
+            "HERMES_EMA_MID": "4",
+            "HERMES_EMA_FAST": "3",
+            "HERMES_ADX_PERIOD": "2",
+            "HERMES_ATR_PERIOD": "2",
+        }
+    )
+
+
+def test_internal_gap_is_incomplete_when_only_the_count_meets_the_floor() -> None:
+    settings = _small_settings()
+    gapped = [_bar(index) for index in (0, 1, 3, 4, 5)]
+    built = build_market_snapshot(
+        accept_filtered_snapshot(_payload(_series(gapped))),
+        settings=settings,
+    )
+    series = built.series[0]
+    tail = gapped[-3:]
+    assert len(gapped) >= series.min_bars
+    assert series.complete is False
+    assert series.stale is False
+    assert [bar.open_time for bar in series.bars] == [int(item["open_time"]) for item in tail]
+    closes = _floats(tail, "close")
+    highs = _floats(tail, "high")
+    lows = _floats(tail, "low")
+    assert series.ema_fast == tuple(ema(closes, 3))
+    assert series.atr == tuple(atr(highs, lows, closes, 2))
+    assert series.structure == market_structure(highs, lows, 3)
+    assert series.ema_fast != tuple(ema(_floats(gapped, "close"), 3))
+
+    tight = [_bar(index) for index in range(5)]
+    for index in (3, 4):
+        tight[index]["open_time"] = int(tight[index]["open_time"]) - 1
+        tight[index]["close_time"] = int(tight[index]["close_time"]) - 1
+    squeezed = build_market_snapshot(
+        accept_filtered_snapshot(_payload(_series(tight))),
+        settings=settings,
+    ).series[0]
+    assert len(tight) >= squeezed.min_bars
+    assert squeezed.complete is False
+    assert len(squeezed.bars) == 2
+
+    long_tail = [_bar(index) for index in (0, 2, 3, 4, 5, 6)]
+    complete = build_market_snapshot(
+        accept_filtered_snapshot(_payload(_series(long_tail))),
+        settings=settings,
+    ).series[0]
+    kept = long_tail[1:]
+    assert complete.complete is True
+    assert len(complete.bars) == 5
+    assert complete.ema_fast == tuple(ema(_floats(kept, "close"), 3))
+    assert complete.ema_fast != tuple(ema(_floats(long_tail, "close"), 3))
 
 
 def test_staleness_uses_as_of_unless_now_is_passed() -> None:
@@ -402,6 +451,16 @@ def test_filter_rejects_bad_shapes_without_values() -> None:
         wide["high"] = "1"
         wide["low"] = "2"
         filter_market_payload(_payload(_series([wide])))
+    with pytest.raises(FilterError, match="bad_price") as outside_open:
+        opened = _bar(0)
+        opened["open"] = "50"
+        filter_market_payload(_payload(_series([opened])))
+    assert "50" not in str(outside_open.value)
+    with pytest.raises(FilterError, match="bad_price") as outside_close:
+        closed = _bar(0)
+        closed["close"] = "50"
+        filter_market_payload(_payload(_series([closed])))
+    assert "50" not in str(outside_close.value)
     with pytest.raises(FilterError, match="bad_price"):
         spaced = _bar(0)
         spaced["open"] = " 1"
@@ -435,7 +494,7 @@ def test_filter_rejects_bad_shapes_without_values() -> None:
     with pytest.raises(FilterError, match="duplicate_series"):
         filter_market_payload(_payload(_series([_bar(0)]), _series([_bar(1)])))
     with pytest.raises(FilterError, match="bar_conflict"):
-        filter_market_payload(_payload(_series([_bar(0), _bar(0, close="50")])))
+        filter_market_payload(_payload(_series([_bar(0), _bar(0, close="102")])))
     same = filter_market_payload(_payload(_series([_bar(0), _bar(0)])))
     assert len(same.series[0].bars) == 1
     with pytest.raises(FilterError, match="symbol_mismatch"):
@@ -664,6 +723,19 @@ def test_merge_conflicts_and_edges() -> None:
     mismatched = FilteredSeries("binance_spot", "usdm_perp", "trade", "BTCUSDT", "1h", (bar,))
     with pytest.raises(SnapshotError, match="source_conflict"):
         build_market_snapshot(market, klines=(left, mismatched), now_ms=START + STEP)
+    alone = FilteredSeries("binance_spot", "usdm_perp", "trade", "BTCUSDT", "1h", (bar,))
+    with pytest.raises(SnapshotError, match="source_conflict"):
+        build_market_snapshot(market, klines=(alone,), now_ms=START + STEP)
+    blank = FilteredSeries("", "spot", "trade", "BTCUSDT", "1h", (bar,))
+    with pytest.raises(SnapshotError, match="undeclared_source"):
+        build_market_snapshot(market, klines=(blank,), now_ms=START + STEP)
+    hidden = FilteredSeries(SECRET, "spot", "trade", "BTCUSDT", "1h", (bar,))
+    with pytest.raises(SnapshotError, match="undeclared_source") as unlabeled:
+        build_market_snapshot(market, klines=(hidden,), now_ms=START + STEP)
+    assert SECRET not in str(unlabeled.value)
+    lowercase = FilteredSeries("binance_spot", "spot", "trade", "btcusdt", "1h", (bar,))
+    with pytest.raises(SnapshotError, match="bad_symbol"):
+        build_market_snapshot(market, klines=(lowercase,), now_ms=START + STEP)
     open_bar = FilteredBar(
         START,
         START + 10 * STEP,
@@ -685,6 +757,13 @@ def test_merge_conflicts_and_edges() -> None:
     with pytest.raises(SnapshotError, match="bad_setting"):
         bad_interval = FilteredSeries("binance_spot", "spot", "trade", "BTCUSDT", "3m", (bar,))
         build_market_snapshot(market, klines=(bad_interval,), now_ms=START + STEP)
+    with pytest.raises(SnapshotError, match="bad_setting"):
+        build_market_snapshot(
+            market,
+            klines=(left,),
+            settings=TraderSettings(MappingProxyType({"INDICATOR_BACKFILL_TFS": "15m"})),
+            now_ms=START + STEP,
+        )
     with pytest.raises(SnapshotError, match="market_type"):
         build_market_snapshot(object(), now_ms=1)  # type: ignore[arg-type]
     with pytest.raises(SnapshotError, match="settings_type"):

@@ -43,7 +43,8 @@ INTERVAL_MS: dict[str, int] = {
     "1d": 24 * 60 * 60_000,
 }
 PAGE_LIMIT = 1000
-MAX_BARS = 5000
+# Catalog history and bar-count keys allow 1..10_000. A valid setting must fit.
+MAX_BARS = 10_000
 ALLOWED_QUERY = frozenset({"symbol", "interval", "limit", "startTime", "endTime"})
 _SYMBOL = re.compile(r"[A-Z0-9]{2,20}")
 _MAX_MS = 2**62
@@ -148,18 +149,25 @@ def assert_public_request(url: str, params: Mapping[str, str]) -> None:
     """Reject any URL or query that is not a declared public kline GET.
 
     Error text is a fixed reason. It does not include the URL, the query, or
-    parameter values.
+    parameter values. Only the default HTTPS port is accepted: omit it, or
+    use 443. Any other port, or a port that does not parse, is rejected.
     """
     if not isinstance(url, str) or not isinstance(params, Mapping):
         raise SourceError("klines url rejected")
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+        host = parsed.hostname or ""
+    except ValueError:
+        raise SourceError("klines url rejected") from None
     if parsed.scheme != "https":
         raise SourceError("klines url rejected")
     if parsed.username or parsed.password:
         raise SourceError("klines url rejected")
     if parsed.query or parsed.fragment:
         raise SourceError("klines url rejected")
-    host = parsed.hostname or ""
+    if port not in (None, 443):
+        raise SourceError("klines url rejected")
     if not any(host == item.host and parsed.path == item.path for item in DECLARED_SOURCES.values()):
         raise SourceError("undeclared klines host or path")
     if set(params) - ALLOWED_QUERY:

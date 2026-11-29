@@ -16,7 +16,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Self
 
-from jarvise_trader.filter import FilterError, assert_no_forbidden, decimal_text
+from jarvise_trader.filter import FilterError, assert_no_forbidden, decimal_text, ohlc_consistent
 from jarvise_trader.sources import (
     ALLOWED_STORE_SOURCES,
     INTERVAL_MS,
@@ -284,7 +284,12 @@ def _checked_row(bar: object) -> tuple[object, ...]:
         volume_text = decimal_text(bar.volume)
     except (SourceError, FilterError):
         raise TraderStoreError("bad_bar") from None
-    if Decimal(high_text) < Decimal(low_text):
+    if not ohlc_consistent(
+        Decimal(open_text),
+        Decimal(high_text),
+        Decimal(low_text),
+        Decimal(close_text),
+    ):
         raise TraderStoreError("bad_price")
     return (
         bar.source,

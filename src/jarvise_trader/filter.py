@@ -215,6 +215,11 @@ def decimal_text(value: object) -> str:
     return format(number.normalize(), "f")
 
 
+def ohlc_consistent(open_price: Decimal, high: Decimal, low: Decimal, close: Decimal) -> bool:
+    """True when open and close are inside the high-low range, including equals."""
+    return low <= open_price <= high and low <= close <= high
+
+
 def filter_market_payload(payload: object) -> FilteredMarket:
     """Validate ``payload`` and return labeled closed series."""
     if not isinstance(payload, Mapping):
@@ -373,22 +378,22 @@ def _parse_bars(
             raise FilterError("bad_time") from None
         if closed >= as_of:
             raise FilterError("open_bar")
-        open_text = decimal_text(item.get("open"))
-        high_text = decimal_text(item.get("high"))
-        low_text = decimal_text(item.get("low"))
-        close_text = decimal_text(item.get("close"))
-        volume_text = decimal_text(item.get("volume"))
-        if Decimal(high_text) < Decimal(low_text):
+        open_price = Decimal(decimal_text(item.get("open")))
+        high = Decimal(decimal_text(item.get("high")))
+        low = Decimal(decimal_text(item.get("low")))
+        close = Decimal(decimal_text(item.get("close")))
+        volume = Decimal(decimal_text(item.get("volume")))
+        if not ohlc_consistent(open_price, high, low, close):
             raise FilterError("bad_price")
         bars.append(
             FilteredBar(
                 open_time=opened,
                 close_time=closed,
-                open=Decimal(open_text),
-                high=Decimal(high_text),
-                low=Decimal(low_text),
-                close=Decimal(close_text),
-                volume=Decimal(volume_text),
+                open=open_price,
+                high=high,
+                low=low,
+                close=close,
+                volume=volume,
             )
         )
     return _sorted_unique(bars)

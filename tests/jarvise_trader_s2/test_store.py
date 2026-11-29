@@ -31,6 +31,7 @@ def _bar(
     symbol: str = "BTCUSDT",
     interval: str = "1h",
     open_time: int = 1_700_000_000_000,
+    open_price: str = "10",
     close: str = "10",
     high: str = "12",
     low: str = "9",
@@ -41,7 +42,7 @@ def _bar(
         interval=interval,
         open_time=open_time,
         close_time=open_time + 3_599_999,
-        open="10",
+        open=open_price,
         high=high,
         low=low,
         close=close,
@@ -105,9 +106,9 @@ def test_schema_failure_closes_the_connection(tmp_path, monkeypatch: pytest.Monk
 def test_kline_upsert_is_idempotent_and_text(tmp_path) -> None:
     path = tmp_path / "a" / "market.sqlite"
     store = open_trader_store(path)
-    first = _bar(close="1.2300")
+    first = _bar(close="10.2300")
     assert store.upsert_klines([first]) == 1
-    assert store.get_klines("binance_spot", "BTCUSDT", "1h")[0].close == "1.23"
+    assert store.get_klines("binance_spot", "BTCUSDT", "1h")[0].close == "10.23"
     assert store.upsert_klines([_bar(close="11")]) == 1
     rows = store.get_klines("binance_spot", "BTCUSDT", "1h")
     assert len(rows) == 1
@@ -130,6 +131,12 @@ def test_upsert_rolls_back_the_batch(tmp_path) -> None:
     assert store.get_klines("binance_spot", "BTCUSDT", "1h") == ()
     with pytest.raises(TraderStoreError, match="bad_price"):
         store.upsert_klines([_bar(high="1", low="2")])
+    with pytest.raises(TraderStoreError, match="bad_price") as outside_open:
+        store.upsert_klines([_bar(open_price="50")])
+    assert "50" not in str(outside_open.value)
+    with pytest.raises(TraderStoreError, match="bad_price") as outside_close:
+        store.upsert_klines([_bar(close="50")])
+    assert "50" not in str(outside_close.value)
     assert store.upsert_klines(()) == 0
     with pytest.raises(TraderStoreError, match="bars_type") as kind:
         store.upsert_klines(SECRET)  # type: ignore[arg-type]
@@ -152,7 +159,7 @@ def test_get_klines_filters_by_source_and_time(tmp_path) -> None:
     step = 3_600_000
     bars = [
         _bar(open_time=first),
-        _bar(open_time=first + step, close="20"),
+        _bar(open_time=first + step, close="11"),
         _bar(open_time=first + 2 * step, source="binance_usdm_perp_trade"),
     ]
     store.upsert_klines(bars)
@@ -164,7 +171,7 @@ def test_get_klines_filters_by_source_and_time(tmp_path) -> None:
         start_ms=first + step,
         end_ms=first + step,
     )
-    assert [bar.close for bar in middle] == ["20"]
+    assert [bar.close for bar in middle] == ["11"]
     assert store.get_klines("binance_spot", "BTCUSDT", "1h", start_ms=first + 3 * step) == ()
     store.close()
 

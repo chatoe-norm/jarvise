@@ -1,8 +1,11 @@
 """Build a frozen market snapshot from an already-filtered payload.
 
 Indicators and structure come from the S1 functions. A short series is marked
-incomplete and is not padded. This module does not open ``jarvise.db``, does
-not size a position, and does not recommend quantity or leverage.
+incomplete and is not padded. A gap drops every bar before the last break;
+indicators use only the contiguous run that ends at the latest bar, and that
+run must meet ``bars_required`` before the series is complete. This module
+does not open ``jarvise.db``, does not size a position, and does not recommend
+quantity or leverage.
 """
 
 from __future__ import annotations
@@ -17,7 +20,14 @@ from decimal import Decimal
 from jarvise_trader.filter import FilteredBar, FilteredMarket, FilteredSeries, decimal_text
 from jarvise_trader.indicators import adx, atr, ema
 from jarvise_trader.settings import TraderSettings, load_trader_settings
-from jarvise_trader.sources import SourceError, bars_required, label_for, pivot_n_for, require_interval
+from jarvise_trader.sources import (
+    SourceError,
+    bars_required,
+    label_for,
+    pivot_n_for,
+    require_interval,
+    require_symbol,
+)
 from jarvise_trader.store import ClosedBar, TraderStore
 from jarvise_trader.structure import MarketStructure, SwingPivot, describe_structure, swing_pivots
 
@@ -28,7 +38,11 @@ class SnapshotError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class SeriesSnapshot:
-    """One labeled series plus S1 indicators. ``complete`` follows ``bars_required``."""
+    """One labeled series plus S1 indicators.
+
+    ``complete`` is true when the contiguous bars after the last gap are at
+    least ``bars_required``. ``bars`` is that run, not the gapped prefix.
+    """
 
     source: str
     venue: str
@@ -157,9 +171,8 @@ def _merge(series_list: Sequence[FilteredSeries], as_of: int) -> tuple[FilteredS
     grouped: dict[tuple[str, str, str], dict[int, FilteredBar]] = {}
     meta: dict[tuple[str, str, str], tuple[str, str]] = {}
     for series in series_list:
+        _require_declared_series(series)
         key = (series.source, series.symbol, series.interval)
-        if key in meta and meta[key] != (series.venue, series.price_kind):
-            raise SnapshotError("source_conflict")
         meta[key] = (series.venue, series.price_kind)
         bucket = grouped.setdefault(key, {})
         for bar in series.bars:
@@ -178,6 +191,33 @@ def _merge(series_list: Sequence[FilteredSeries], as_of: int) -> tuple[FilteredS
     return tuple(merged)
 
 
+def _require_declared_series(series: FilteredSeries) -> None:
+    """Reject a series whose label is not the canonical one for its source."""
+    try:
+        venue, price_kind = label_for(series.source)
+    except SourceError:
+        raise SnapshotError("undeclared_source") from None
+    if (series.venue, series.price_kind) != (venue, price_kind):
+        raise SnapshotError("source_conflict")
+    try:
+        require_symbol(series.symbol)
+    except SourceError:
+        raise SnapshotError("bad_symbol") from None
+    try:
+        require_interval(series.interval)
+    except SourceError:
+        raise SnapshotError("bad_setting") from None
+
+
+def _contiguous_suffix(bars: tuple[FilteredBar, ...], step: int) -> tuple[FilteredBar, ...]:
+    """Return the run that ends at the last bar and has no missing interval."""
+    start = 0
+    for index in range(1, len(bars)):
+        if bars[index].open_time - bars[index - 1].open_time != step:
+            start = index
+    return bars[start:]
+
+
 def _view(series: FilteredSeries, settings: TraderSettings, as_of: int) -> SeriesSnapshot:
     try:
         minimum = bars_required(series.interval, settings)
@@ -186,12 +226,13 @@ def _view(series: FilteredSeries, settings: TraderSettings, as_of: int) -> Serie
         step = require_interval(series.interval)
     except SourceError:
         raise SnapshotError("bad_setting") from None
-    count = len(series.bars)
-    last_close = series.bars[-1].close_time if series.bars else None
+    usable = _contiguous_suffix(series.bars, step)
+    count = len(usable)
+    last_close = usable[-1].close_time if usable else None
     stale = last_close is None or as_of - last_close > stale_bars * step
-    highs = [_float_price(bar.high) for bar in series.bars]
-    lows = [_float_price(bar.low) for bar in series.bars]
-    closes = [_float_price(bar.close) for bar in series.bars]
+    highs = [_float_price(bar.high) for bar in usable]
+    lows = [_float_price(bar.low) for bar in usable]
+    closes = [_float_price(bar.close) for bar in usable]
     movement = adx(highs, lows, closes, _catalog_int(settings.ADX_PERIOD))
     pivots = swing_pivots(highs, lows, width)
     return SeriesSnapshot(
@@ -200,7 +241,7 @@ def _view(series: FilteredSeries, settings: TraderSettings, as_of: int) -> Serie
         price_kind=series.price_kind,
         symbol=series.symbol,
         interval=series.interval,
-        bars=series.bars,
+        bars=usable,
         complete=count >= minimum,
         stale=stale,
         min_bars=minimum,
