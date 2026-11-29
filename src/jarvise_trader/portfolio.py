@@ -12,8 +12,9 @@ correlation over ``CORR_LOOKBACK_BARS`` is at least ``CORR_MIN_ABS``.
 
 Risk-increasing pending orders are reserved like open positions: stop-risk,
 side, and mutex. Reduce-only orders are not. This module does not apply
-``reserved_margin_usdt``. The Risk Guard subtracts a verified figure from
-wallet-cap room only. ``available_usdt`` stays net of committed margin.
+``reserved_margin_usdt`` or open-position initial margin. The Risk Guard
+subtracts both verified figures from wallet-cap room only.
+``available_usdt`` stays net of committed margin.
 """
 
 from __future__ import annotations

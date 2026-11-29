@@ -24,6 +24,7 @@ from jarvise_trader.account import (
     AccountAssessment,
     AccountContext,
     assess_account,
+    committed_initial_margin,
     resolve_risk_pct,
 )
 from jarvise_trader.plan import TradePlan
@@ -471,13 +472,31 @@ def _pending_wallet_margin(account: AccountContext) -> float | None:
     return total
 
 
+def _open_wallet_margin(account: AccountContext) -> float | None:
+    """Verified initial margin of open positions, or None when any is unknown.
+
+    Isolated and cross both count. The figure is ``committed_initial_margin``:
+    one number per position, not isolated margin plus the formula. The sum
+    is not subtracted from ``available_usdt``.
+    """
+    total = 0.0
+    for position in account.positions:
+        margin = committed_initial_margin(position)
+        if margin is None:
+            return None
+        total += margin
+    return total
+
+
 def _remaining_margin(account: AccountContext | None, settings: TraderSettings) -> float:
     """Margin still available for a new idea.
 
-    ``available_usdt`` is already net of committed margin. Existing isolated
-    margin and verified pending margin are subtracted only from the wallet
-    cap (``MARGIN_CAP_PCT``). Buffered available balance then caps that room.
-    A risk-increasing pending order with no reserved margin refuses sizing.
+    ``available_usdt`` is already net of committed margin. Verified
+    open-position initial margin and verified pending margin are subtracted
+    only from the wallet cap (``MARGIN_CAP_PCT``). Buffered available
+    balance then caps that room. Unknown initial margin on any open
+    position, or a risk-increasing pending order with no reserved margin,
+    refuses sizing.
     """
     if account is None:
         return 0.0
@@ -487,11 +506,10 @@ def _remaining_margin(account: AccountContext | None, settings: TraderSettings) 
     pending = _pending_wallet_margin(account)
     if pending is None:
         return 0.0
-    used = pending + sum(
-        position.isolated_margin or 0.0
-        for position in account.positions
-        if position.margin_mode == "isolated"
-    )
+    held = _open_wallet_margin(account)
+    if held is None:
+        return 0.0
+    used = pending + held
     wallet_room = account.wallet_usdt * cap - used
     return min(available_room, wallet_room)
 

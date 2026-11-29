@@ -16,6 +16,14 @@ position). A missing or incomplete inventory is unknown risk.
 A covered stop has a fee-inclusive floor from its own fields. A supplied
 ``stop_risk_usdt`` may raise that floor and must not lower it.
 
+Committed initial margin is ``qty * entry / leverage`` for every open
+position whose leverage and margin mode are known. Isolated mode reserves
+the larger of that figure and ``isolated_margin``; the two are not added.
+Cross mode reserves the formula only. A missing leverage, mode, or isolated
+figure, or a non-finite result, is unknown risk. The Risk Guard subtracts
+that verified figure from the wallet cap only and does not subtract it from
+``available_usdt`` again.
+
 ``maintenance_margin_rate``, ``liquidation_fee_rate``, and
 ``new_margin_mode`` are the context sizing needs for a liquidation-distance
 bound. They are not catalog keys. Missing context refuses sizing.
@@ -338,26 +346,50 @@ def assess_account(
     )
 
 
+def committed_initial_margin(position: AccountPosition) -> float | None:
+    """Verified initial margin, or None when it cannot be established.
+
+    The formula is ``qty * entry / leverage`` for isolated and cross.
+    Isolated reserves the larger of that formula and ``isolated_margin``.
+    Those two figures are not added: a locked isolated balance above the
+    formula stays reserved, and a formula above a smaller isolated figure
+    stays reserved. Cross reserves the formula only. A supplied
+    ``isolated_margin`` on a cross position is not a second commitment.
+    Missing leverage, margin mode, or isolated margin, and a non-finite
+    formula, are unknown.
+    """
+    if not isinstance(position, AccountPosition):
+        raise TypeError("position_type")
+    if position.leverage is None or position.margin_mode is None:
+        return None
+    initial = position.qty * position.entry / position.leverage
+    if not math.isfinite(initial):
+        return None
+    if position.margin_mode == "isolated":
+        if position.isolated_margin is None:
+            return None
+        return max(position.isolated_margin, initial)
+    return initial
+
+
 def _unknown_book(account: AccountContext) -> bool:
     """True when wallet, positions, or pending orders cannot support a new size.
 
     ``AccountContext.complete`` is not consulted. A caller flag does not
-    verify stops, leverage, margin mode, or liquidation. Isolated margin
-    still has to be present when the mode is isolated. ``orders_complete``
-    is required: an unverified outstanding-order inventory is unknown.
-    A risk-increasing pending order without a covered stop is unknown.
-    Reduce-only orders do not add risk.
+    verify stops, leverage, margin mode, liquidation, or initial margin.
+    Every open position needs a verified committed initial margin.
+    ``orders_complete`` is required: an unverified outstanding-order
+    inventory is unknown. A risk-increasing pending order without a covered
+    stop is unknown. Reduce-only orders do not add risk.
     """
     if account.wallet_usdt <= 0 or not account.orders_complete:
         return True
     for position in account.positions:
         if position_risk_usdt(position, fee_bps=0) is None:
             return True
-        if position.leverage is None or position.margin_mode is None:
-            return True
         if position.liquidation_price is None:
             return True
-        if position.margin_mode == "isolated" and position.isolated_margin is None:
+        if committed_initial_margin(position) is None:
             return True
     for order in account.pending_orders:
         if order.reduce_only:
