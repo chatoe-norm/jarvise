@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
 from decimal import Decimal
 
 import pytest
@@ -67,12 +69,12 @@ def test_default_store_path_and_open(tmp_path, monkeypatch: pytest.MonkeyPatch) 
 
 def test_refuses_jarvise_db_before_create(tmp_path) -> None:
     target = tmp_path / "nested" / "jarvise.db"
-    with pytest.raises(TraderStoreError, match="jarvise.db"):
+    with pytest.raises(TraderStoreError, match="refusing_jarvise_name"):
         open_trader_store(target)
     assert not target.exists()
     assert not target.parent.exists()
     mixed = tmp_path / "Jarvise.DB"
-    with pytest.raises(TraderStoreError, match="jarvise.db"):
+    with pytest.raises(TraderStoreError, match="refusing_jarvise_name"):
         open_trader_store(str(mixed))
     assert not mixed.exists()
 
@@ -82,9 +84,93 @@ def test_refuses_symlink_to_jarvise_db(tmp_path) -> None:
     real.write_text(SECRET, encoding="utf-8")
     link = tmp_path / "market.sqlite"
     link.symlink_to(real)
-    with pytest.raises(TraderStoreError, match="jarvise.db") as exc:
+    with pytest.raises(TraderStoreError, match="refusing_jarvise_name") as exc:
         open_trader_store(link)
     assert SECRET not in str(exc.value)
+
+
+def test_db_suffix_and_jarvise_name_are_refused(tmp_path) -> None:
+    suffix = tmp_path / "nested" / "market.db"
+    with pytest.raises(TraderStoreError, match="refusing_db_suffix"):
+        open_trader_store(suffix)
+    assert not suffix.exists()
+    assert not suffix.parent.exists()
+    named = tmp_path / "jarvise-ledger.sqlite"
+    with pytest.raises(TraderStoreError, match="refusing_jarvise_name"):
+        open_trader_store(named)
+    assert not named.exists()
+    mixed = tmp_path / "CopyOfJarvise.sqlite"
+    with pytest.raises(TraderStoreError, match="refusing_jarvise_name"):
+        open_trader_store(str(mixed))
+    assert not mixed.exists()
+
+
+def test_resolved_name_is_refused_for_a_symlink(tmp_path) -> None:
+    real = tmp_path / "ledger.db"
+    real.write_bytes(b"keep")
+    before = real.read_bytes()
+    link = tmp_path / "market.sqlite"
+    link.symlink_to(real)
+    with pytest.raises(TraderStoreError, match="refusing_db_suffix"):
+        open_trader_store(link)
+    assert real.read_bytes() == before
+    other = tmp_path / "safe.sqlite"
+    other.write_bytes(b"keep")
+    alias = tmp_path / "jarvise-link.sqlite"
+    alias.symlink_to(other)
+    with pytest.raises(TraderStoreError, match="refusing_jarvise_name"):
+        open_trader_store(alias)
+    assert other.read_bytes() == b"keep"
+
+
+def test_foreign_sqlite_user_version_stays_untouched(tmp_path) -> None:
+    path = tmp_path / "other.sqlite"
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY)")
+    conn.execute("PRAGMA user_version = 42")
+    conn.commit()
+    conn.close()
+    before = path.read_bytes()
+    with pytest.raises(TraderStoreError, match="refusing_foreign_store"):
+        open_trader_store(path)
+    assert path.read_bytes() == before
+    check = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    try:
+        version = check.execute("PRAGMA user_version").fetchone()
+        assert version is not None
+        assert version[0] == 42
+        names = [row[0] for row in check.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    finally:
+        check.close()
+    assert names == ["notes"]
+
+
+def test_hard_link_is_refused_without_writing(tmp_path) -> None:
+    path = tmp_path / "market.sqlite"
+    path.write_bytes(b"linked")
+    alias = tmp_path / "alias.sqlite"
+    os.link(path, alias)
+    before = path.read_bytes()
+    with pytest.raises(TraderStoreError, match="refusing_hard_link"):
+        open_trader_store(alias)
+    assert path.read_bytes() == before
+    assert alias.stat().st_nlink > 1
+
+
+def test_reopen_does_not_reset_user_version(tmp_path) -> None:
+    path = tmp_path / "market.sqlite"
+    store = open_trader_store(path)
+    assert store._conn is not None
+    marker = store._conn.execute("SELECT value FROM schema_meta WHERE key = 'kind'").fetchone()
+    assert marker is not None and marker[0] == "hermes_trader_market"
+    store._conn.execute("PRAGMA user_version = 7")
+    store._conn.commit()
+    store.close()
+    again = open_trader_store(path)
+    assert again._conn is not None
+    version = again._conn.execute("PRAGMA user_version").fetchone()
+    assert version is not None and version[0] == 7
+    again.close()
 
 
 def test_directory_path_is_rejected(tmp_path) -> None:

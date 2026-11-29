@@ -1,8 +1,10 @@
 """SQLite store for Hermes trader klines and market snapshots.
 
-The default file is ``./data/hermes/market.sqlite``. A path whose name is
-``jarvise.db`` is refused before the file is created. This module does not
-attach another database and does not create partner or account tables.
+The default file is ``./data/hermes/market.sqlite``. A file name that
+contains ``jarvise`` or ends in ``.db`` is refused, on the given path and
+on the resolved path. An existing non-empty file must already be a trader
+store, and a hard link is refused. This module does not attach another
+database and does not create partner or account tables.
 """
 
 from __future__ import annotations
@@ -98,8 +100,17 @@ def open_default_store() -> TraderStore:
 
 
 def open_trader_store(path: str | Path) -> TraderStore:
-    """Open a trader SQLite file. ``jarvise.db`` is refused before creation."""
-    resolved = _refuse_jarvise_db(Path(path))
+    """Open a trader SQLite file. Foreign and linked files are not written."""
+    given = Path(path)
+    _refuse_store_name(given)
+    resolved = given.expanduser().resolve()
+    _refuse_store_name(resolved)
+    if resolved.exists() and resolved.is_file():
+        info = resolved.stat()
+        if info.st_nlink > 1:
+            raise TraderStoreError("refusing_hard_link")
+        if info.st_size > 0:
+            _require_trader_marker(resolved)
     resolved.parent.mkdir(parents=True, exist_ok=True)
     try:
         conn = sqlite3.connect(resolved)
@@ -137,8 +148,13 @@ class TraderStore:
     def ensure_schema(self) -> None:
         conn = self._require_open()
         conn.executescript(_SCHEMA)
-        conn.execute("INSERT INTO schema_meta(key, value) VALUES('version', '1') ON CONFLICT(key) DO NOTHING")
-        conn.execute("PRAGMA user_version = 1")
+        row = conn.execute("SELECT value FROM schema_meta WHERE key = 'kind'").fetchone()
+        if row is None:
+            conn.execute("INSERT INTO schema_meta(key, value) VALUES('kind', 'hermes_trader_market')")
+            conn.execute(
+                "INSERT INTO schema_meta(key, value) VALUES('version', '1') ON CONFLICT(key) DO NOTHING"
+            )
+            conn.execute("PRAGMA user_version = 1")
         conn.commit()
 
     def table_names(self) -> tuple[str, ...]:
@@ -270,13 +286,29 @@ def _require_snapshot_body(body: object) -> None:
         raise TraderStoreError("snapshot_body") from None
 
 
-def _refuse_jarvise_db(path: Path) -> Path:
-    if path.name.lower() == "jarvise.db":
-        raise TraderStoreError("refusing sqlite file named jarvise.db")
-    resolved = path.expanduser().resolve()
-    if resolved.name.lower() == "jarvise.db":
-        raise TraderStoreError("refusing sqlite file named jarvise.db")
-    return resolved
+def _refuse_store_name(path: Path) -> None:
+    name = path.name.lower()
+    if "jarvise" in name:
+        raise TraderStoreError("refusing_jarvise_name")
+    if name.endswith(".db"):
+        raise TraderStoreError("refusing_db_suffix")
+
+
+def _require_trader_marker(path: Path) -> None:
+    """Read-only check. A miss refuses before any writable connection."""
+    try:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        raise TraderStoreError("refusing_foreign_store") from None
+    try:
+        try:
+            row = conn.execute("SELECT value FROM schema_meta WHERE key = 'kind'").fetchone()
+        except sqlite3.Error:
+            raise TraderStoreError("refusing_foreign_store") from None
+        if row is None or row[0] != "hermes_trader_market":
+            raise TraderStoreError("refusing_foreign_store")
+    finally:
+        conn.close()
 
 
 def _checked_row(bar: object) -> tuple[object, ...]:
