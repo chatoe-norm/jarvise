@@ -19,10 +19,14 @@ from jarvise_assist.store import insert_signal
 from jarvise_ingest.db import open_db, upsert_market_technicals
 from jarvise_trader.coin_trend_gates import (
     FOUR_H_MS,
+    MarkedBars,
     OhlcBars,
     _as_float,
     _as_int,
+    _marked_closed_before,
     _marked_from_rows,
+    _mutex_opens,
+    _prior_gate_bars,
     _quick_opens,
     bar_limit,
     closed_before,
@@ -489,6 +493,147 @@ def test_prior_holes_do_not_invent_a_score(
     assert "insufficient_bars" in thin["codes"]
     assert "reprice_keep_original" in thin["codes"]
     assert thin["gated_leverage"] == 2
+    conn.close()
+
+
+def test_invalid_bar_at_the_prior_cutoff_keeps_the_original_stop(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Codex r5: a null bar at the prior cutoff must not be scored as the older bar.
+
+    Default settings. The prior card is stop 6 / leverage 2. The new card proposes
+    7 / 1. Scoring the bar before the hole used to log prior_score 15, current
+    score 53.882854, and reprice_allowed. The hole stays a bad bar for the log.
+    """
+    now = 1_800_000_000_000
+    count = 100
+    high = [8.0] * count
+    low = [7.0] * count
+    high[64], high[72] = 10.0, 14.0
+    low[68], low[76] = 4.0, 6.0
+    close = [(bar_high + bar_low) / 2 for bar_high, bar_low in zip(high, low, strict=True)]
+    conn = open_db(tmp_path / "prior-hole.db")
+    upsert_market_technicals(
+        conn,
+        [
+            {
+                "symbol": "BTCUSDT",
+                "timestamp": now - (count - index) * FOUR_H_MS,
+                "timeframe": "4h",
+                "open": bar_close,
+                "high": bar_high,
+                "low": bar_low,
+                "close": bar_close,
+                "volume": 1.0,
+            }
+            for index, (bar_high, bar_low, bar_close) in enumerate(zip(high, low, close, strict=True))
+        ],
+    )
+    prior_closed = now - 49 * FOUR_H_MS
+    conn.execute(
+        """
+        UPDATE market_technicals
+        SET high=NULL
+        WHERE symbol='BTCUSDT' AND timeframe='4h' AND timestamp=?
+        """,
+        (prior_closed - FOUR_H_MS,),
+    )
+    insert_signal(
+        conn,
+        _stored_signal(leverage=2, stop="6", created_at_ms=prior_closed),
+        status="sent",
+        created_at_ms=prior_closed,
+        expires_at_ms=prior_closed + 1,
+        sent_at_ms=prior_closed,
+    )
+    conn.commit()
+    caplog.set_level(logging.INFO, logger="jarvise_trader.coin_trend_gates")
+    shadow_log_scan(
+        conn,
+        candidates=[_candidate(entry=Decimal("8"), stop=Decimal("7"), leverage=1, confidence=0.8)],
+        existing=[],
+        now_ms=now,
+        env={},
+        balance=Decimal("100"),
+    )
+    logged = _gate_lines(caplog)[0]
+    assert logged["score"] == pytest.approx(53.882854)
+    assert logged["gated_stop"] == pytest.approx(6)
+    assert logged["gated_leverage"] == 2
+    assert "reprice_keep_original" in logged["codes"]
+    assert "reprice_allowed" not in logged["codes"]
+    reasons = logged["null_reasons"]
+    assert isinstance(reasons, dict)
+    assert reasons["atr_ratio"] == "bad_bar"
+    assert _marked_closed_before(MarkedBars((1.0,), (1.0,), (1.0,), ()), 10).close == ()
+    assert _marked_closed_before(MarkedBars((1.0,), (1.0,), (1.0,), (1, 2)), 10).close == ()
+    assert _prior_gate_bars(MarkedBars((), (), (), ()), 1, 150).close == ()
+    conn.close()
+
+
+def test_mutex_occupancy_counts_each_symbol_once(tmp_path: Path) -> None:
+    """Quick, real, and sent/held rows share one slot per symbol. A re-issue does not fill it."""
+    now = 1_700_000_000_000
+    conn = open_db(tmp_path / "mutex-slots.db")
+    conn.execute(
+        """
+        INSERT INTO assist_quick_trade (id, registration_id, symbol, side, status)
+        VALUES
+            ('q-sol', 'r-sol', 'solusdt', 'LONG', 'open'),
+            ('q-bnb', 'r-bnb', 'bnbusdt', 'LONG', 'open')
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO assist_real_trade (symbol, side, entry_order_id, status, updated_at_ms, loss_at_stop)
+        VALUES
+            ('SOLUSDT', 'short', 'ord-sol', 'open', 1, 1),
+            ('ADAUSDT', 'short', 'ord-ada', 'open', 1, 1)
+        """
+    )
+    for symbol, side, status, expires in (
+        ("BNBUSDT", "short", "sent", now + 60_000),
+        ("ETHUSDT", "long", "sent", now + 60_000),
+        ("BTCUSDT", "long", "held", now + 60_000),
+        ("XRPUSDT", "long", "sent", now),
+        ("DOGEUSDT", "long", "taken", now + 60_000),
+        (" ", "flat", "sent", now + 60_000),
+    ):
+        signal_id = insert_signal(
+            conn,
+            _stored_signal(leverage=2, stop="6", created_at_ms=now - 1_000),
+            status=status,
+            created_at_ms=now - 1_000,
+            expires_at_ms=expires,
+            sent_at_ms=now - 1_000,
+        )
+        conn.execute(
+            "UPDATE assist_signal SET symbol=?, side=? WHERE id=?",
+            (symbol, side, signal_id),
+        )
+    conn.commit()
+    opens = _mutex_opens(
+        conn,
+        [
+            SimpleNamespace(symbol="SOLUSDT", side="long"),
+            SimpleNamespace(symbol="SOLUSDT", side="long"),
+            SimpleNamespace(symbol="", side="long"),
+            SimpleNamespace(symbol="DOGEUSDT", side=""),
+        ],
+        now_ms=now,
+        replacing={("BTCUSDT", "long")},
+    )
+    assert opens.count(("SOLUSDT", "long")) == 1
+    assert ("SOLUSDT", "short") not in opens
+    assert ("BNBUSDT", "long") in opens
+    assert ("BNBUSDT", "short") not in opens
+    assert ("ADAUSDT", "short") in opens
+    assert ("ETHUSDT", "long") in opens
+    assert ("BTCUSDT", "long") not in opens
+    assert ("XRPUSDT", "long") not in opens
+    assert ("DOGEUSDT", "long") not in opens
+    assert all(symbol.strip() for symbol, _side in opens)
     conn.close()
 
 

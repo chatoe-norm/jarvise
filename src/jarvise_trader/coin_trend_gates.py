@@ -16,7 +16,10 @@ Score (every weight is a ``COIN_TREND_SCORE_W_*`` setting; defaults sum to 100):
 - S/R: the full weight for ``sr_ok`` or ``sr_break_retest_ok``, else 0.
 
 Mutex keeps the higher score, then the higher Jarvise confidence, then the
-symbol A–Z. The EMA (default period 50, slope lag 3) is recorded on the
+symbol A–Z. Shadow occupancy is the scan's existing ideas, open quick
+trades, open real trades, and unexpired sent/held cards. One symbol fills
+one slot. The card being logged does not count against itself. The EMA
+(default period 50, slope lag 3) is recorded on the
 verdict and is not a pass/fail gate. The log key stays ``ema50``. A missing
 EMA may repeat an older finite sample.
 
@@ -41,6 +44,10 @@ as a hole. A hole on the newest bar, or anywhere in the series a log field
 reads, makes that field null with ``bad_bar``. The gate series still omits
 an interior invalid row. A bad newest 4h row is not replaced by an older
 bar: the gate series is empty and the verdict is ``insufficient_bars``.
+The prior score uses those same newest rows, still marked, cut at the prior
+card's ``created_at_ms``. An invalid row at that cutoff is not replaced by
+an older bar: ``prior_score`` is missing and re-price keeps the original
+stop and leverage.
 
 - ``atr_ratio`` is the last closed 4h ATR divided by the mean of ATR on the
   last ``COIN_TREND_ATR_AVG_WINDOW`` closed 4h bars. A hole in that series
@@ -954,7 +961,6 @@ def _shadow_log_scan(
         return
     config = gate_config(settings)
     limit = bar_limit(config)
-    opens = _open_slots(existing) + _quick_opens(conn)
     book = read_open_book(conn, existing, now_ms=now_ms)
     hour_limit = hour_bar_limit(config)
     hours: dict[str, MarkedBars] = {}
@@ -990,6 +996,12 @@ def _shadow_log_scan(
             )
             continue
         cards.append(card)
+    opens = _mutex_opens(
+        conn,
+        existing,
+        now_ms=now_ms,
+        replacing={(card.symbol, card.side) for card in cards},
+    )
     verdicts = evaluate_cards(cards, settings, opens)
     for card, verdict in zip(cards, verdicts, strict=True):
         metrics = _metrics_or_blank(
@@ -1042,7 +1054,8 @@ def _card_from_candidate(
         conn,
         symbol=symbol,
         side=side,
-        bars=bars,
+        marked=marked,
+        limit=limit,
         settings=settings,
     )
     return TrendCard(
@@ -1061,12 +1074,44 @@ def _card_from_candidate(
     )
 
 
+def _marked_closed_before(marked: MarkedBars, created_at_ms: int) -> MarkedBars:
+    """Marked rows whose 4h close is at or before ``created_at_ms``. Invalid prices stay."""
+    if len(marked.open_ms) != len(marked.close) or not marked.open_ms:
+        return MarkedBars((), (), (), ())
+    keep = [index for index, open_ms in enumerate(marked.open_ms) if open_ms + FOUR_H_MS <= created_at_ms]
+    return MarkedBars(
+        high=tuple(marked.high[index] for index in keep),
+        low=tuple(marked.low[index] for index in keep),
+        close=tuple(marked.close[index] for index in keep),
+        open_ms=tuple(marked.open_ms[index] for index in keep),
+    )
+
+
+def _prior_gate_bars(marked: MarkedBars, created_at_ms: int, limit: int) -> OhlcBars | None:
+    """Gate bars as of the prior card, or None when the cutoff bar is invalid.
+
+    ``limit`` is the newest marked rows, the same window ``gate_ohlc`` uses.
+    Those rows are cut at ``created_at_ms`` before any hole is dropped. An
+    invalid row at that cutoff would otherwise compress away, and the score
+    would be rebuilt from the older bar. None means the score is missing.
+    An empty series is a real empty window.
+    """
+    window = _tail_marked(marked, limit)
+    sliced = _marked_closed_before(window, created_at_ms)
+    if not sliced.close:
+        return OhlcBars((), (), (), ())
+    if _latest_bad(sliced):
+        return None
+    return _compress_marked(sliced)
+
+
 def _prior_fields(
     conn: Any,
     *,
     symbol: str,
     side: str,
-    bars: OhlcBars,
+    marked: MarkedBars,
+    limit: int,
     settings: TraderSettings,
 ) -> tuple[float | None, int | None, float | None]:
     row = _prior_row(conn, symbol, side)
@@ -1080,8 +1125,8 @@ def _prior_fields(
         return None, None, None
     if prior_entry is None or created_at is None:
         return prior_stop, prior_leverage, None
-    sliced = closed_before(bars, created_at)
-    if not sliced.close:
+    sliced = _prior_gate_bars(marked, created_at, limit)
+    if sliced is None or not sliced.close:
         return prior_stop, prior_leverage, None
     try:
         scored = evaluate_cards(  # noqa: BLE001
@@ -1155,6 +1200,92 @@ def _open_slots(existing: Sequence[Any]) -> tuple[tuple[str, str], ...]:
         if symbol is None or side is None:
             continue
         slots.append((str(symbol).upper(), str(side).lower()))
+    return tuple(slots)
+
+
+def _pairs(rows: Sequence[Any]) -> tuple[tuple[str, str], ...]:
+    found: list[tuple[str, str]] = []
+    for row in rows:
+        symbol = _symbol_text(_field(row, "symbol", 0))
+        side = _side_text(_field(row, "side", 1))
+        if not symbol or side not in {"long", "short"}:
+            continue
+        found.append((symbol, side))
+    return tuple(found)
+
+
+def _real_opens(conn: Any) -> tuple[tuple[str, str], ...]:
+    rows = _fetch(conn, "SELECT symbol, side FROM assist_real_trade WHERE status='open'", ())
+    if rows is None:
+        return ()
+    return _pairs(rows)
+
+
+def _open_signal_rows(conn: Any, now_ms: int) -> list[Any] | None:
+    """Unexpired sent/held cards. The same rows ``read_open_book`` counts."""
+    return _fetch(
+        conn,
+        """
+        SELECT symbol, side, loss_at_stop FROM assist_signal
+        WHERE status IN ('sent', 'held') AND expires_at_ms > ?
+        """,
+        (int(now_ms),),
+    )
+
+
+def _signal_opens(conn: Any, now_ms: int) -> tuple[tuple[str, str], ...]:
+    rows = _open_signal_rows(conn, now_ms)
+    if rows is None:
+        return ()
+    return _pairs(rows)
+
+
+def _remember_open(
+    slots: list[tuple[str, str]],
+    seen_pairs: set[tuple[str, str]],
+    symbol: str,
+    side: str,
+) -> None:
+    if not symbol or not side:
+        return
+    pair = (symbol, side)
+    if pair in seen_pairs:
+        return
+    seen_pairs.add(pair)
+    slots.append(pair)
+
+
+def _mutex_opens(
+    conn: Any,
+    existing: Sequence[Any],
+    *,
+    now_ms: int,
+    replacing: set[tuple[str, str]],
+) -> tuple[tuple[str, str], ...]:
+    """Majors-mutex slots. One symbol counts once. The card being logged does not.
+
+    Existing ideas and open quick trades keep whatever side they already have.
+    An open real trade is added only when that symbol is not already there.
+    An unexpired sent/held card is added the same way, except the symbol and
+    side in ``replacing``: that row is the card this scan is re-issuing.
+    """
+    slots: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for symbol, side in (*_open_slots(existing), *_quick_opens(conn)):
+        _remember_open(slots, seen_pairs, symbol, side)
+    seen_symbols = {symbol for symbol, side in slots if side in {"long", "short"}}
+    for symbol, side in _real_opens(conn):
+        if symbol in seen_symbols:
+            continue
+        _remember_open(slots, seen_pairs, symbol, side)
+        seen_symbols.add(symbol)
+    for symbol, side in _signal_opens(conn, now_ms):
+        if (symbol, side) in replacing:
+            continue
+        if symbol in seen_symbols:
+            continue
+        _remember_open(slots, seen_pairs, symbol, side)
+        seen_symbols.add(symbol)
     return tuple(slots)
 
 
@@ -1913,14 +2044,7 @@ def read_open_book(
     """
     quick = _fetch(conn, "SELECT symbol, risk_usdt FROM assist_quick_trade WHERE status='open'", ())
     real = _fetch(conn, "SELECT symbol, loss_at_stop FROM assist_real_trade WHERE status='open'", ())
-    signals = _fetch(
-        conn,
-        """
-        SELECT symbol, side, loss_at_stop FROM assist_signal
-        WHERE status IN ('sent', 'held') AND expires_at_ms > ?
-        """,
-        (int(now_ms),),
-    )
+    signals = _open_signal_rows(conn, now_ms)
     if quick is None or real is None or signals is None:
         return None
     symbols: set[str] = set()

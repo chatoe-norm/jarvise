@@ -23,6 +23,7 @@ from jarvise_trader.coin_trend_gates import (
     OhlcBars,
     OpenBook,
     TrendCard,
+    _structure_fields,
     _zone_edge,
     bar_limit,
     blank_metrics,
@@ -1286,4 +1287,237 @@ def test_invalid_latest_and_interior_bars_do_not_become_metrics(
         assert line_reasons["structure_stop_pct"] == "bad_bar"
         assert line["structure_stop"] is None
         assert line_reasons.get("atr_ratio") != "bad_bar"
+    conn.close()
+
+
+def _passing_long_rows(symbol: str, now: int) -> list[dict[str, object]]:
+    count = 40
+    high = [8.0] * count
+    low = [7.0] * count
+    high[4], high[12] = 10.0, 14.0
+    low[8], low[16] = 4.0, 6.0
+    close = [(bar_high + bar_low) / 2 for bar_high, bar_low in zip(high, low, strict=True)]
+    return _closed_rows(symbol, "4h", FOUR_H_MS, count, now, high=high, low=low, close=close)
+
+
+def _btc_futures() -> FakeFutures:
+    return FakeFutures(
+        balance=Decimal("1000"),
+        marks={"BTCUSDT": Decimal("100")},
+        steps={"BTCUSDT": Decimal("0.001")},
+    )
+
+
+def _seed_passing_btc(conn: sqlite3.Connection, now: int, *, held: bool) -> None:
+    upsert_market_technicals(conn, _passing_long_rows("BTCUSDT", now))
+    _seed_analysis(
+        conn,
+        symbol="BTCUSDT",
+        action="long",
+        confidence=0.8,
+        invalidation=90.0,
+        ts=now - 60_000,
+    )
+    if held:
+        _park(conn, symbol="BTCUSDT", side="long", loss="3", now=now, status="held")
+    conn.commit()
+
+
+def test_morning_and_on_demand_count_outstanding_sent_cards_in_mutex(
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unexpired ETH long sent card fills the one long slot. BTC would otherwise pass."""
+    monkeypatch.setenv("HERMES_COIN_TREND_GATES_MODE", "shadow")
+    caplog.set_level(logging.INFO, logger="jarvise_trader.coin_trend_gates")
+    morning = _ms_bangkok(2026, 10, 27, 8, 0)
+    morning_conn = open_db(tmp_path / "mutex-morning.db")
+    _seed_passing_btc(morning_conn, morning, held=True)
+    _park(morning_conn, symbol="ETHUSDT", side="long", loss="4", now=morning, status="sent")
+    morning_conn.commit()
+    payload = run_assist_morning(
+        morning_conn,
+        futures=_btc_futures(),
+        now_ms_value=morning,
+        send=lambda _text: True,
+    )
+    assert payload["ok"] is True
+    morning_line = next(line for line in _lines(caplog) if line["symbol"] == "BTCUSDT")
+    assert "insufficient_bars" not in morning_line["codes"]
+    assert "mutex_majors" in morning_line["codes"]
+    assert morning_line["passed"] is False
+    morning_conn.close()
+
+    caplog.clear()
+    now = _ms_bangkok(2026, 11, 17, 12, 0)
+    demand_conn = open_db(tmp_path / "mutex-demand.db")
+    _seed_passing_btc(demand_conn, now, held=False)
+    _park(demand_conn, symbol="ETHUSDT", side="long", loss="4", now=now, status="sent")
+    demand_conn.commit()
+    scan = scan_signal_candidates(
+        demand_conn,
+        futures=_btc_futures(),
+        now_ms=now,
+        persist=False,
+        on_demand=True,
+    )
+    assert [idea.symbol for idea in scan["existing"]] == []
+    demand_line = next(line for line in _lines(caplog) if line["symbol"] == "BTCUSDT")
+    assert "insufficient_bars" not in demand_line["codes"]
+    assert "mutex_majors" in demand_line["codes"]
+    assert demand_line["passed"] is False
+    demand_conn.close()
+
+
+def test_reissue_does_not_mutex_block_its_own_sent_card(
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HERMES_COIN_TREND_GATES_MODE", "shadow")
+    caplog.set_level(logging.INFO, logger="jarvise_trader.coin_trend_gates")
+    now = _ms_bangkok(2026, 11, 17, 12, 0)
+    conn = open_db(tmp_path / "mutex-replace.db")
+    _seed_passing_btc(conn, now, held=False)
+    _park(conn, symbol="BTCUSDT", side="long", loss="9", now=now, status="sent")
+    conn.commit()
+    scan = scan_signal_candidates(
+        conn,
+        futures=_btc_futures(),
+        now_ms=now,
+        persist=False,
+        on_demand=True,
+    )
+    assert [idea.symbol for idea in scan["existing"]] == []
+    line = next(item for item in _lines(caplog) if item["symbol"] == "BTCUSDT")
+    assert "mutex_majors" not in line["codes"]
+    assert "mutex_ok" in line["codes"]
+    assert line["passed"] is True
+    conn.close()
+
+
+def test_normal_scan_does_not_double_count_a_sent_idea_already_in_existing(
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HERMES_COIN_TREND_GATES_MODE", "shadow")
+    caplog.set_level(logging.INFO, logger="jarvise_trader.coin_trend_gates")
+    now = _ms_bangkok(2026, 11, 17, 16, 0)
+    conn = open_db(tmp_path / "mutex-once.db")
+    _seed_passing_btc(conn, now, held=False)
+    _park(conn, symbol="ETHUSDT", side="long", loss="4", now=now, status="sent")
+    conn.commit()
+    from jarvise_trader import coin_trend_gates as gates
+
+    captured: list[tuple[tuple[str, str], ...]] = []
+    real_eval = gates.evaluate_cards
+
+    def wrapped(cards: object, settings: object, opens: object = ()) -> object:
+        first = cards[0]  # type: ignore[index]
+        if getattr(first, "confidence", None) != 0.0:
+            captured.append(tuple(opens))  # type: ignore[arg-type]
+        return real_eval(cards, settings, opens)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(gates, "evaluate_cards", wrapped)
+    scan = scan_signal_candidates(
+        conn,
+        futures=_btc_futures(),
+        now_ms=now,
+        persist=False,
+        on_demand=False,
+    )
+    assert [idea.symbol for idea in scan["existing"]] == ["ETHUSDT"]
+    assert captured
+    assert captured[-1].count(("ETHUSDT", "long")) == 1
+    line = next(item for item in _lines(caplog) if item["symbol"] == "BTCUSDT")
+    assert "mutex_majors" in line["codes"]
+    assert line["passed"] is False
+    conn.close()
+
+
+def test_structure_stop_log_ignores_forming_and_future_hour_bars(
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A still-forming 1h bar and a future bar must not move the logged structure stop.
+
+    The low at index 38 is not a confirmed pivot on closed bars (pivot width 3).
+    Including those two bars confirms it and changes the stop. The log path loads
+    1h bars with ``bar_ms=ONE_H_MS``; a large negative ``bar_ms`` would include them.
+    """
+    now = 1_800_000_000_000
+    count = 40
+    low = [5.0] * count
+    low[20] = 1.0
+    low[38] = 0.25
+    high = [value + 2.0 for value in low]
+    close = [value + 1.0 for value in low]
+    rows = _closed_rows("BTCUSDT", "1h", ONE_H_MS, count, now, high=high, low=low, close=close)
+    forming = now
+    future = now + ONE_H_MS
+    for open_ms in (forming, future):
+        rows.append(
+            {
+                "symbol": "BTCUSDT",
+                "timestamp": open_ms,
+                "timeframe": "1h",
+                "open": 6.0,
+                "high": 7.0,
+                "low": 5.0,
+                "close": 6.0,
+                "volume": 1.0,
+            }
+        )
+    conn = open_db(tmp_path / "forming-hour.db")
+    upsert_market_technicals(conn, rows)
+    conn.commit()
+    caplog.set_level(logging.INFO, logger="jarvise_trader.coin_trend_gates")
+    shadow_log_scan(
+        conn,
+        candidates=[
+            SimpleNamespace(
+                sized=SimpleNamespace(
+                    symbol="BTCUSDT",
+                    side="long",
+                    entry=Decimal("100"),
+                    stop=Decimal("90"),
+                    leverage=2,
+                    loss_at_stop=Decimal("1"),
+                ),
+                confidence=0.8,
+            )
+        ],
+        existing=[],
+        now_ms=now,
+        env={},
+        balance=Decimal("100"),
+    )
+    line = _lines(caplog)[0]
+    config = gate_config(load_trader_settings(None, quiet=True))
+    closed = load_1h_ohlc(conn, "BTCUSDT", limit=150, now_ms=now)
+    polluted = load_1h_ohlc(conn, "BTCUSDT", limit=150, now_ms=future + ONE_H_MS)
+    assert forming not in closed.open_ms
+    assert future not in closed.open_ms
+    assert polluted.open_ms[-1] == future
+
+    def stop_of(bars: OhlcBars) -> float | None:
+        value, _r, _pct, _reasons = _structure_fields(
+            bars,
+            side="long",
+            entry=100.0,
+            card_stop=90.0,
+            atr_period=config.atr_period,
+            pivot_n=config.struct_pivot_n_1h,
+            mult=config.struct_stop_atr_mult,
+        )
+        return value
+
+    expected = stop_of(closed)
+    changed = stop_of(polluted)
+    assert expected is not None and changed is not None
+    assert changed != pytest.approx(expected)
+    assert line["structure_stop"] == pytest.approx(expected)
+    assert line["structure_stop"] != pytest.approx(changed)
     conn.close()
