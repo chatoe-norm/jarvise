@@ -71,11 +71,16 @@ def _approve(pid: str) -> None:
     conn.close()
 
 
+def test_display_name_from_email() -> None:
+    assert auth.display_name_from_email("Somchai.Dev@Example.com") == "somchai.dev"
+    assert auth.display_name_from_email("!!!@x.com") == "partner"
+    assert len(auth.display_name_from_email("a" * 80 + "@x.com")) == 64
+
+
 def test_signup_requires_both_checkboxes(client: TestClient) -> None:
     resp = client.post(
         "/api/partner/signup",
         json={
-            "name": "Som",
             "email": "som@example.com",
             "password": "password1234",
             "accept_terms": True,
@@ -92,7 +97,6 @@ def test_signup_creates_zero_balance_and_session(client: TestClient, tmp_path: P
     resp = client.post(
         "/api/partner/signup",
         json={
-            "name": "Somchai",
             "email": "somchai@example.com",
             "password": "password1234",
             "accept_terms": True,
@@ -120,10 +124,11 @@ def test_signup_creates_zero_balance_and_session(client: TestClient, tmp_path: P
     assert int(row["units_e8"]) == 0
     assert int(row["is_admin"]) == 0
     web = conn.execute(
-        "SELECT approval_status FROM partner_web_account WHERE partner_id = ?",
+        "SELECT approval_status, display_name FROM partner_web_account WHERE partner_id = ?",
         (pid,),
     ).fetchone()
     assert str(web["approval_status"]) == auth.APPROVAL_PENDING
+    assert str(web["display_name"]) == "somchai"
     accepts = conn.execute(
         "SELECT doc_kind, doc_version FROM partner_web_acceptance WHERE partner_id = ?",
         (pid,),
@@ -141,7 +146,6 @@ def test_pending_blocks_deposit_until_approved(client: TestClient, tmp_path: Pat
     signup = client.post(
         "/api/partner/signup",
         json={
-            "name": "Wait",
             "email": "wait@example.com",
             "password": "password1234",
             "accept_terms": True,
@@ -216,7 +220,6 @@ def test_session_cannot_read_other_partner(client: TestClient, tmp_path: Path) -
     a = client.post(
         "/api/partner/signup",
         json={
-            "name": "Alpha",
             "email": "a@example.com",
             "password": "password1234",
             "accept_terms": True,
@@ -230,7 +233,6 @@ def test_session_cannot_read_other_partner(client: TestClient, tmp_path: Path) -
     b = client_b.post(
         "/api/partner/signup",
         json={
-            "name": "Beta",
             "email": "b@example.com",
             "password": "password1234",
             "accept_terms": True,
@@ -243,16 +245,15 @@ def test_session_cannot_read_other_partner(client: TestClient, tmp_path: Path) -
     me_a = client.get("/api/partner/me").json()
     me_b = client_b.get("/api/partner/me").json()
     assert a.json()["partner_id"] != b.json()["partner_id"]
-    assert "Alpha" in me_a["card_text"]
-    assert "Beta" in me_b["card_text"]
-    assert "Beta" not in me_a["card_text"]
+    assert me_a["card_text"].startswith("a\n")
+    assert me_b["card_text"].startswith("b\n")
+    assert "\nb\n" not in f"\n{me_a['card_text']}\n"
 
 
 def test_withdraw_without_totp_refused(client: TestClient, monkeypatch: Any) -> None:
     signup = client.post(
         "/api/partner/signup",
         json={
-            "name": "Cash",
             "email": "cash@example.com",
             "password": "password1234",
             "accept_terms": True,
@@ -280,7 +281,6 @@ def test_deposit_slip_does_not_book_until_admin(client: TestClient, tmp_path: Pa
     signup = client.post(
         "/api/partner/signup",
         json={
-            "name": "Dep",
             "email": "dep@example.com",
             "password": "password1234",
             "accept_terms": True,
@@ -328,7 +328,6 @@ def test_deposit_slip_does_not_book_until_admin(client: TestClient, tmp_path: Pa
 
 def test_duplicate_email_rejected(client: TestClient) -> None:
     payload = {
-        "name": "One",
         "email": "dup@example.com",
         "password": "password1234",
         "accept_terms": True,
@@ -339,7 +338,7 @@ def test_duplicate_email_rejected(client: TestClient) -> None:
     assert client.post("/api/partner/signup", json=payload).status_code == 200
     again = client.post(
         "/api/partner/signup",
-        json={**payload, "name": "Two"},
+        json=payload,
     )
     assert again.status_code == 400
     assert again.json()["reason"] == "email_taken"
@@ -355,7 +354,6 @@ def _signup_auth(client: TestClient, email: str = "secure@example.com") -> str:
     resp = client.post(
         "/api/partner/signup",
         json={
-            "name": email.split("@", 1)[0],
             "email": email,
             "password": "password1234",
             "accept_terms": True,
@@ -722,7 +720,6 @@ def test_admin_telegram_approve_reject_callback(client: TestClient, monkeypatch:
     signup = client.post(
         "/api/partner/signup",
         json={
-            "name": "TgGate",
             "email": "tg@example.com",
             "password": "password1234",
             "accept_terms": True,

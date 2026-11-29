@@ -48,6 +48,15 @@ def now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def display_name_from_email(email: str) -> str:
+    """System account label — partners do not choose a display name."""
+    local = normalize_email(email).split("@", 1)[0]
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "", local).strip("._-")
+    if not cleaned:
+        cleaned = "partner"
+    return cleaned[:64]
+
+
 def _master_key() -> bytes:
     fallback = (os.environ.get("JARVISE_PARTNER_WEB_KEY") or "").strip()
     if fallback:
@@ -291,13 +300,13 @@ def set_approval_status(
 def signup_email(
     conn: sqlite3.Connection,
     *,
-    name: str,
     email: str,
     password: str,
     terms_version: str,
     privacy_version: str,
     now_ms: int,
     referrer_partner_id: str | None = None,
+    name: str | None = None,
 ) -> dict[str, Any]:
     em = normalize_email(email)
     if not valid_email(em):
@@ -306,6 +315,9 @@ def signup_email(
         return {"ok": False, "reason": "bad_password"}
     if terms_version != TERMS_VERSION or privacy_version != PRIVACY_VERSION:
         return {"ok": False, "reason": "stale_docs"}
+    # Client-supplied name is ignored; account label is always derived.
+    _ = name
+    display = display_name_from_email(em)
     with transaction(conn):
         taken = conn.execute(
             "SELECT 1 FROM partner_web_account WHERE email = ?",
@@ -313,7 +325,7 @@ def signup_email(
         ).fetchone()
         if taken is not None:
             return {"ok": False, "reason": "email_taken"}
-        made = ps.create_partner(conn, name=name, now_ms=now_ms)
+        made = ps.create_partner(conn, name=display, now_ms=now_ms)
         if not made.get("ok"):
             return {"ok": False, "reason": str(made.get("reason") or "create_failed")}
         pid = str(made["partner_id"])
@@ -332,7 +344,7 @@ def signup_email(
                 pid,
                 em,
                 hash_password(password),
-                str(name).strip(),
+                display,
                 ref,
                 APPROVAL_PENDING,
                 int(now_ms),
@@ -359,17 +371,19 @@ def signup_google(
     conn: sqlite3.Connection,
     *,
     claims: dict[str, Any],
-    name: str,
     terms_version: str,
     privacy_version: str,
     now_ms: int,
     referrer_partner_id: str | None = None,
+    name: str | None = None,
 ) -> dict[str, Any]:
     if terms_version != TERMS_VERSION or privacy_version != PRIVACY_VERSION:
         return {"ok": False, "reason": "stale_docs"}
     sub = str(claims["sub"])
     email = normalize_email(str(claims["email"]))
-    display = str(name or claims.get("name") or email.split("@", 1)[0]).strip()
+    # Client/Google profile name is ignored; account label is always derived.
+    _ = name
+    display = display_name_from_email(email)
     with transaction(conn):
         existing = conn.execute(
             "SELECT partner_id, approval_status FROM partner_web_account WHERE google_sub = ? OR email = ?",
