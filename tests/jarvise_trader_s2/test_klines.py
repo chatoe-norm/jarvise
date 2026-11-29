@@ -326,6 +326,79 @@ def test_short_or_gapped_series_fails_closed() -> None:
     assert [bar.open_time for bar in partial] == [expected[0], expected[2]]
 
 
+def test_consecutive_short_series_is_incomplete_unless_partial() -> None:
+    """Fewer closed bars than ``limit``, with no hole, is still incomplete."""
+    step = _step("1h")
+    expected = _window(NOW, "1h", 3)
+
+    def short(url: str, params: Mapping[str, str]) -> list[list[object]]:
+        del url, params
+        return [_row(expected[0], step), _row(expected[1], step)]
+
+    with pytest.raises(KlineError, match="incomplete_series"):
+        fetch_closed_klines(
+            "binance_spot",
+            "BTCUSDT",
+            "1h",
+            transport=Transport(short),
+            now_ms=NOW,
+            limit=3,
+        )
+    partial = fetch_closed_klines(
+        "binance_spot",
+        "BTCUSDT",
+        "1h",
+        transport=Transport(short),
+        now_ms=NOW,
+        limit=3,
+        allow_partial=True,
+    )
+    assert [bar.open_time for bar in partial] == [expected[0], expected[1]]
+
+
+@pytest.mark.parametrize("flag", [1, "yes"])
+def test_allow_partial_rejects_a_non_bool_before_transport(flag: object) -> None:
+    def boom(url: str, params: Mapping[str, str]) -> object:
+        del url, params
+        raise AssertionError("transport called")
+
+    transport = Transport(boom)
+    with pytest.raises(KlineError, match="bad_setting"):
+        fetch_closed_klines(
+            "binance_spot",
+            "BTCUSDT",
+            "1h",
+            transport=transport,
+            now_ms=NOW,
+            limit=1,
+            allow_partial=flag,  # type: ignore[arg-type]
+        )
+    assert transport.calls == []
+
+
+def test_wrong_interval_row_is_rejected_when_partial_is_allowed() -> None:
+    """A 1h-shaped row returned for a 4h request is not skipped."""
+    hour = _step("1h")
+    step = _step("4h")
+    open_time = _window(NOW, "4h", 1)[0]
+
+    def rows_for(url: str, params: Mapping[str, str]) -> list[list[object]]:
+        del url, params
+        bad = [open_time, "10", "11", "9", "10", "5", open_time + hour - 1]
+        return [bad, _row(open_time, step)]
+
+    with pytest.raises(KlineError, match="bad_close_time"):
+        fetch_closed_klines(
+            "binance_spot",
+            "BTCUSDT",
+            "4h",
+            transport=Transport(rows_for),
+            now_ms=NOW,
+            limit=1,
+            allow_partial=True,
+        )
+
+
 def test_short_page_empty_page_and_no_store(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     step = _step("1h")

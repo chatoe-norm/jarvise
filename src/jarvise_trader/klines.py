@@ -21,6 +21,7 @@ from jarvise_trader.sources import (
     assert_public_request,
     bars_required,
     closed_window,
+    require_bar_times,
     require_closed_bar,
     require_interval,
     require_source,
@@ -51,9 +52,9 @@ def fetch_closed_klines(
     """Return closed bars for one declared source.
 
     A store that already holds every open time in the closed window is returned
-    without calling ``transport``. The forming candle is not cached. A short
-    or gapped result raises ``incomplete_series`` unless ``allow_partial`` is
-    true.
+    without calling ``transport``. The forming candle is not cached. A result
+    shorter than the closed window raises ``incomplete_series`` unless
+    ``allow_partial`` is true.
     """
     if not isinstance(allow_partial, bool):
         raise KlineError("bad_setting")
@@ -100,7 +101,7 @@ def fetch_closed_klines(
             now_ms,
         )
         ordered = tuple(collected[open_time] for open_time in expected if open_time in collected)
-    if not allow_partial and not _series_complete(ordered, interval, target):
+    if not allow_partial and not _series_complete(ordered, target):
         raise KlineError("incomplete_series")
     # Live/open prices are not bars. CACHE_LIVE_PRICES true or false does not
     # persist a candle whose close is still at or after now_ms.
@@ -109,14 +110,14 @@ def fetch_closed_klines(
     return ordered
 
 
-def _series_complete(bars: tuple[ClosedBar, ...], interval: str, target: int) -> bool:
-    if len(bars) != target:
-        return False
-    step = require_interval(interval)
-    for previous, nxt in zip(bars, bars[1:], strict=False):
-        if nxt.open_time - previous.open_time != step:
-            return False
-    return True
+def _series_complete(bars: tuple[ClosedBar, ...], target: int) -> bool:
+    """True when the closed window is full.
+
+    The bars are the opens from ``closed_window`` that the fetch actually
+    returned, in that order. That window is contiguous, so a result that has
+    ``target`` bars cannot hide a gap. Length is the whole check.
+    """
+    return len(bars) == target
 
 
 def _require_limit(limit: object) -> int:
@@ -233,7 +234,7 @@ def _parse_row(source_id: str, symbol: str, interval: str, row: object) -> Close
     if isinstance(row, (str, bytes)) or not isinstance(row, Sequence) or len(row) < 7:
         raise KlineError("malformed kline row")
     try:
-        open_time, close_time = require_closed_bar(_ms_field(row[0]), _ms_field(row[6]), interval)
+        open_time, close_time = require_bar_times(_ms_field(row[0]), _ms_field(row[6]))
     except SourceError as exc:
         raise KlineError(str(exc)) from None
     try:
