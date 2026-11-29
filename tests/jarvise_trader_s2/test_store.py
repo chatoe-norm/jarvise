@@ -442,6 +442,381 @@ def test_snapshot_round_trip_and_forbidden_fields(tmp_path) -> None:
     store.close()
 
 
+def _hide_nofollow(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+
+
+def test_store_opens_when_o_nofollow_is_missing(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _hide_nofollow(monkeypatch)
+    path = tmp_path / "market.sqlite"
+    store = open_trader_store(path)
+    assert store.upsert_klines([_bar()], observed_ms=OBSERVED_MS) == 1
+    store.close()
+    again = open_trader_store(path)
+    assert again.get_klines("binance_spot", "BTCUSDT", "1h")[0].close == "10"
+    again.close()
+
+
+def test_missing_o_nofollow_refuses_a_symlink(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = tmp_path / "market.sqlite"
+    ready = open_trader_store(real)
+    ready.close()
+    before = real.read_bytes()
+    link = tmp_path / "alias.sqlite"
+    link.symlink_to(real)
+    _hide_nofollow(monkeypatch)
+    with pytest.raises(TraderStoreError, match="unable to open trader store"):
+        open_trader_store(link)
+    assert link.is_symlink()
+    assert real.read_bytes() == before
+
+
+def test_posix_symlink_to_a_store_still_opens(tmp_path) -> None:
+    if not hasattr(os, "O_NOFOLLOW"):
+        pytest.skip("this platform has no O_NOFOLLOW")
+    real = tmp_path / "market.sqlite"
+    ready = open_trader_store(real)
+    ready.close()
+    link = tmp_path / "alias.sqlite"
+    link.symlink_to(real)
+    again = open_trader_store(link)
+    assert again.path == real.resolve()
+    assert again.table_names() == ("klines", "market_snapshots", "schema_meta")
+    again.close()
+
+
+def test_missing_o_nofollow_refuses_a_reparse_point(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "market.sqlite"
+    ready = open_trader_store(path)
+    ready.close()
+    before = path.read_bytes()
+    _hide_nofollow(monkeypatch)
+    real_lstat = os.lstat
+
+    class _Reparse:
+        def __init__(self, info: os.stat_result) -> None:
+            self._info = info
+
+        def __getattr__(self, name: str) -> object:
+            if name == "st_file_attributes":
+                return 0x400
+            return getattr(self._info, name)
+
+    def lstat(target: object, *args: object, **kwargs: object) -> object:
+        info = real_lstat(target, *args, **kwargs)  # type: ignore[arg-type]
+        if Path(target) == path:
+            return _Reparse(info)
+        return info
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    with pytest.raises(TraderStoreError, match="unable to open trader store"):
+        open_trader_store(path)
+    assert path.read_bytes() == before
+
+
+def _snapshot_dir(directory: Path) -> dict[str, bytes]:
+    return {item.name: item.read_bytes() for item in directory.iterdir()}
+
+
+def _header_user_version(path: Path) -> int:
+    data = path.read_bytes()
+    return int.from_bytes(data[60:64], "big")
+
+
+def _write_notes_db(path: Path, *, wal: bool) -> None:
+    conn = sqlite3.connect(path)
+    if wal:
+        mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+        assert mode is not None and mode[0] == "wal"
+    conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY)")
+    conn.execute("INSERT INTO notes (id) VALUES (1)")
+    conn.execute("PRAGMA user_version = 42")
+    conn.commit()
+    if not wal:
+        conn.close()
+        return
+    conn.execute("PRAGMA wal_checkpoint(FULL)")
+    saved = {path.name: path.read_bytes()}
+    for suffix in ("-wal", "-shm"):
+        side = Path(str(path) + suffix)
+        assert side.is_file()
+        saved[side.name] = side.read_bytes()
+    conn.close()
+    for name, data in saved.items():
+        (path.parent / name).write_bytes(data)
+    assert _header_user_version(path) == 42
+    assert path.read_bytes()[18] == 2 and path.read_bytes()[19] == 2
+
+
+def _install_connect_swap(
+    monkeypatch: pytest.MonkeyPatch,
+    path: Path,
+    foreign: Path,
+    snapshot: dict[str, bytes],
+) -> None:
+    """Swap ``foreign`` in during ``sqlite3.connect``, then restore the path."""
+    import jarvise_trader.store as store_module
+
+    real = sqlite3.connect
+
+    def connect(target: object, *args: object, **kwargs: object) -> sqlite3.Connection:
+        if kwargs.get("uri") or str(target).startswith("file:"):
+            return real(target, *args, **kwargs)  # type: ignore[arg-type]
+        target_path = Path(str(target))
+        if target_path.name != path.name:
+            return real(target, *args, **kwargs)  # type: ignore[arg-type]
+        held = target_path.with_name(target_path.name + ".swap-held")
+        os.replace(target_path, held)
+        os.replace(foreign, target_path)
+        moved: list[str] = []
+        for suffix in ("-wal", "-shm", "-journal"):
+            source = Path(str(foreign) + suffix)
+            if source.exists():
+                os.replace(source, Path(str(target_path) + suffix))
+                moved.append(suffix)
+        conn = real(os.fspath(target_path))
+        conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        os.replace(target_path, foreign)
+        os.replace(held, target_path)
+        for suffix in moved:
+            source = Path(str(target_path) + suffix)
+            if source.exists():
+                os.replace(source, Path(str(foreign) + suffix))
+        for name, data in snapshot.items():
+            (foreign.parent / name).write_bytes(data)
+        return conn
+
+    monkeypatch.setattr(store_module.sqlite3, "connect", connect)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("wal", [False, True])
+def test_swap_during_connect_refuses_a_foreign_database(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, existing: bool, wal: bool
+) -> None:
+    path = tmp_path / "market.sqlite"
+    if existing:
+        ready = open_trader_store(path)
+        ready.close()
+    foreign = tmp_path / "foreign.sqlite"
+    _write_notes_db(foreign, wal=wal)
+    snapshot = {
+        name: data for name, data in _snapshot_dir(tmp_path).items() if name.startswith("foreign.sqlite")
+    }
+    store_before = path.read_bytes() if existing else b""
+
+    def schema_must_not_run(self: TraderStore) -> None:
+        del self
+        raise AssertionError("ensure_schema ran")
+
+    monkeypatch.setattr(TraderStore, "ensure_schema", schema_must_not_run)
+    _install_connect_swap(monkeypatch, path, foreign, snapshot)
+    with pytest.raises(TraderStoreError, match="refusing_foreign_store"):
+        open_trader_store(path)
+    for name, data in snapshot.items():
+        assert (tmp_path / name).read_bytes() == data
+    check = sqlite3.connect(f"{foreign.as_uri()}?mode=ro&immutable=1", uri=True)
+    try:
+        version = check.execute("PRAGMA user_version").fetchone()
+        names = [row[0] for row in check.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    finally:
+        check.close()
+    assert version is not None and version[0] == 42
+    assert names == ["notes"]
+    if existing:
+        assert path.read_bytes() == store_before
+    else:
+        assert path.read_bytes() == b""
+        for suffix in ("-wal", "-shm", "-journal"):
+            assert not Path(str(path) + suffix).exists()
+    names = {item.name for item in tmp_path.iterdir()}
+    assert not any(name.endswith(".swap-held") for name in names)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_swap_during_connect_refuses_a_versioned_empty_database(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, existing: bool
+) -> None:
+    path = tmp_path / "market.sqlite"
+    if existing:
+        ready = open_trader_store(path)
+        ready.close()
+    foreign = tmp_path / "foreign.sqlite"
+    conn = sqlite3.connect(foreign)
+    conn.execute("PRAGMA user_version = 42")
+    conn.commit()
+    conn.close()
+    assert _header_user_version(foreign) == 42
+    snapshot = {foreign.name: foreign.read_bytes()}
+    store_before = path.read_bytes() if existing else b""
+    _install_connect_swap(monkeypatch, path, foreign, snapshot)
+    with pytest.raises(TraderStoreError, match="refusing_foreign_store"):
+        open_trader_store(path)
+    assert foreign.read_bytes() == snapshot[foreign.name]
+    assert _header_user_version(foreign) == 42
+    if existing:
+        assert path.read_bytes() == store_before
+    else:
+        assert path.read_bytes() == b""
+
+
+def test_swap_during_connect_refuses_extra_pages(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "market.sqlite"
+    foreign = tmp_path / "foreign.sqlite"
+    conn = sqlite3.connect(foreign)
+    conn.execute("CREATE TABLE gone (blob BLOB)")
+    conn.execute("INSERT INTO gone VALUES (zeroblob(80000))")
+    conn.execute("DROP TABLE gone")
+    conn.commit()
+    pages = conn.execute("PRAGMA page_count").fetchone()
+    version = conn.execute("PRAGMA user_version").fetchone()
+    names = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    conn.close()
+    assert pages is not None and pages[0] > 1
+    assert version is not None and version[0] == 0
+    assert names == []
+    snapshot = {foreign.name: foreign.read_bytes()}
+    _install_connect_swap(monkeypatch, path, foreign, snapshot)
+    with pytest.raises(TraderStoreError, match="refusing_foreign_store"):
+        open_trader_store(path)
+    assert foreign.read_bytes() == snapshot[foreign.name]
+
+
+def test_zero_byte_file_is_initialized(tmp_path) -> None:
+    path = tmp_path / "market.sqlite"
+    path.write_bytes(b"")
+    store = open_trader_store(path)
+    assert store.table_names() == ("klines", "market_snapshots", "schema_meta")
+    assert store._conn is not None
+    marker = store._conn.execute("SELECT value FROM schema_meta WHERE key = 'kind'").fetchone()
+    assert marker is not None and marker[0] == "hermes_trader_market"
+    store.close()
+
+
+def test_wal_header_without_sidecars_is_refused(tmp_path) -> None:
+    path = tmp_path / "market.sqlite"
+    ready = open_trader_store(path)
+    ready.close()
+    conn = sqlite3.connect(path)
+    mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+    assert mode is not None and mode[0] == "wal"
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
+    for suffix in ("-wal", "-shm", "-journal"):
+        side = Path(str(path) + suffix)
+        if side.exists():
+            side.unlink()
+    data = path.read_bytes()
+    assert data[18] == 2 or data[19] == 2
+    listing = _snapshot_dir(tmp_path)
+    with pytest.raises(TraderStoreError, match="refusing_foreign_store"):
+        open_trader_store(path)
+    assert _snapshot_dir(tmp_path) == listing
+
+
+@pytest.mark.parametrize("suffix", ["-journal", "-wal"])
+def test_stray_sidecar_next_to_a_marked_store_is_refused(tmp_path, suffix: str) -> None:
+    path = tmp_path / "market.sqlite"
+    ready = open_trader_store(path)
+    ready.close()
+    before = path.read_bytes()
+    side = Path(str(path) + suffix)
+    side.write_bytes(b"stray")
+    with pytest.raises(TraderStoreError, match="refusing_foreign_store"):
+        open_trader_store(path)
+    assert path.read_bytes() == before
+    assert side.read_bytes() == b"stray"
+
+
+def test_marker_probe_uses_an_immutable_uri(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "market.sqlite"
+    ready = open_trader_store(path)
+    ready.close()
+    seen: list[str] = []
+    real_connect = sqlite3.connect
+
+    def connect(target: object, *args: object, **kwargs: object) -> sqlite3.Connection:
+        seen.append(str(target))
+        return real_connect(target, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("jarvise_trader.store.sqlite3.connect", connect)
+    open_trader_store(path)
+    probes = [item for item in seen if "mode=ro" in item]
+    assert probes
+    assert all("immutable=1" in item for item in probes)
+
+
+def test_same_identity_requires_the_inode(tmp_path) -> None:
+    from jarvise_trader.store import _same_identity
+
+    first = tmp_path / "a.sqlite"
+    second = tmp_path / "b.sqlite"
+    first.write_bytes(b"a")
+    second.write_bytes(b"b")
+    assert _same_identity(first.lstat(), first.lstat())
+    assert not _same_identity(first.lstat(), second.lstat())
+
+
+def test_marked_replacement_before_open_is_refused(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "market.sqlite"
+    ready = open_trader_store(path)
+    ready.close()
+    other = tmp_path / "other.sqlite"
+    other_store = open_trader_store(other)
+    other_store.close()
+    other_bytes = other.read_bytes()
+
+    def swap(target: Path) -> None:
+        os.replace(other, Path(target))
+
+    monkeypatch.setattr("jarvise_trader.store._before_writable_open", swap)
+    with pytest.raises(TraderStoreError, match="refusing_foreign_store"):
+        open_trader_store(path)
+    assert path.read_bytes() == other_bytes
+    check = sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)
+    try:
+        version = check.execute("PRAGMA user_version").fetchone()
+        kind = check.execute("SELECT value FROM schema_meta WHERE key = 'kind'").fetchone()
+    finally:
+        check.close()
+    assert version is not None and version[0] == 1
+    assert kind is not None and kind[0] == "hermes_trader_market"
+
+
+def test_marked_replacement_after_fd_open_is_refused(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "market.sqlite"
+    ready = open_trader_store(path)
+    ready.close()
+    other = tmp_path / "other.sqlite"
+    other_store = open_trader_store(other)
+    other_store.close()
+    other_bytes = other.read_bytes()
+
+    def swap(target: Path) -> None:
+        os.replace(other, Path(target))
+
+    monkeypatch.setattr("jarvise_trader.store._before_verified_connect", swap)
+    with pytest.raises(TraderStoreError, match="refusing_foreign_store"):
+        open_trader_store(path)
+    assert path.read_bytes() == other_bytes
+
+
+def test_file_appearing_before_exclusive_create_is_not_reused(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "market.sqlite"
+
+    def plant(target: Path) -> None:
+        Path(target).write_bytes(b"")
+
+    monkeypatch.setattr("jarvise_trader.store._before_exclusive_create", plant)
+    with pytest.raises(TraderStoreError, match="unable to open trader store"):
+        open_trader_store(path)
+    assert path.read_bytes() == b""
+    for suffix in ("-wal", "-shm", "-journal"):
+        assert not Path(str(path) + suffix).exists()
+
+
 def test_load_rejects_corrupt_or_forbidden_rows(tmp_path) -> None:
     store = open_trader_store(tmp_path / "market.sqlite")
     conn = store._conn
