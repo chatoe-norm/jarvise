@@ -1,10 +1,21 @@
-"""Hermes trader library (S1 settings and indicators, S2 market snapshot).
+"""Hermes trader library (S1 settings, S2 snapshots, S3 analytics and Risk Guard).
 
 Importing this package does not read the process environment, open a database,
 or contact the network. Nothing here is wired into Main, assist, analyze,
-ingest, trade, jobs, web, or compose.
+ingest, trade, jobs, web, or compose. S3 is a library-only C0 path.
 """
 
+from jarvise_trader.account import (
+    AccountAssessment,
+    AccountContext,
+    AccountPosition,
+    PendingExposure,
+    assess_account,
+    pending_risk_usdt,
+    position_risk_usdt,
+    resolve_risk_pct,
+)
+from jarvise_trader.analytics import analyze_market
 from jarvise_trader.filter import (
     FilteredMarket,
     FilterError,
@@ -13,6 +24,25 @@ from jarvise_trader.filter import (
 )
 from jarvise_trader.indicators import DirectionalMovement, adx, atr, ema
 from jarvise_trader.klines import KlineError, fetch_closed_klines
+from jarvise_trader.plan import TargetLevel, TradePlan, build_trade_plan
+from jarvise_trader.portfolio import (
+    CorrGroup,
+    ManagementAction,
+    OpenRiskRow,
+    PortfolioView,
+    ReturnSeries,
+    build_portfolio,
+    correlation_groups,
+    suggest_management,
+)
+from jarvise_trader.regime import TimeframeRegime, classify_series, classify_symbol, pick_series
+from jarvise_trader.risk_guard import (
+    Admission,
+    GuardedResult,
+    LevelOverlay,
+    SymbolView,
+    apply_risk_guard,
+)
 from jarvise_trader.settings import (
     ORDERED_PAIRS,
     SettingSpec,
@@ -20,6 +50,8 @@ from jarvise_trader.settings import (
     load_trader_settings,
     settings_catalog,
 )
+from jarvise_trader.setup import SetupView, apply_chase, entry_allowed, evaluate_setup
+from jarvise_trader.size import SizeResult, size_position
 from jarvise_trader.snapshot import (
     MarketSnapshot,
     SnapshotError,
@@ -46,39 +78,77 @@ from jarvise_trader.structure import (
     market_structure,
     swing_pivots,
 )
+from jarvise_trader.zones import PriceZone, build_zones
 
 __all__ = [
     "ORDERED_PAIRS",
+    "AccountAssessment",
+    "AccountContext",
+    "AccountPosition",
+    "Admission",
+    "CorrGroup",
     "DirectionalMovement",
     "FilterError",
     "FilteredMarket",
+    "GuardedResult",
     "KlineError",
+    "LevelOverlay",
+    "ManagementAction",
     "MarketSnapshot",
     "MarketStructure",
+    "OpenRiskRow",
+    "PendingExposure",
+    "PortfolioView",
+    "PriceZone",
+    "ReturnSeries",
     "SettingSpec",
+    "SetupView",
+    "SizeResult",
     "SnapshotError",
     "StartupCheckError",
     "StartupCheckResult",
     "SwingPivot",
+    "SymbolView",
+    "TargetLevel",
+    "TimeframeRegime",
+    "TradePlan",
     "TraderSettings",
     "TraderStore",
     "TraderStoreError",
     "accept_filtered_snapshot",
     "adx",
+    "analyze_market",
+    "apply_chase",
+    "apply_risk_guard",
+    "assess_account",
     "atr",
     "build_market_snapshot",
+    "build_portfolio",
+    "build_trade_plan",
+    "build_zones",
     "check_trader_process_env",
+    "classify_series",
+    "classify_symbol",
+    "correlation_groups",
     "default_store_path",
     "describe_structure",
     "ema",
     "ensure_trader_process_env",
+    "entry_allowed",
+    "evaluate_setup",
     "fetch_closed_klines",
     "filter_market_payload",
     "load_trader_settings",
     "market_structure",
     "open_default_store",
     "open_trader_store",
+    "pending_risk_usdt",
     "persist_market_snapshot",
+    "pick_series",
+    "position_risk_usdt",
+    "resolve_risk_pct",
     "settings_catalog",
+    "size_position",
+    "suggest_management",
     "swing_pivots",
 ]
