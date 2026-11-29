@@ -886,6 +886,22 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         note="Long needs HH+HL. Short needs LH+LL.",
     ),
     _int("COIN_TREND_ATR_PERIOD", 14, 1, 500, "bars", note="Wilder ATR on closed 4h bars."),
+    _int(
+        "COIN_TREND_EMA_PERIOD",
+        50,
+        1,
+        500,
+        "bars",
+        note="EMA on closed 4h closes. Recorded on the verdict. Not a pass/fail gate.",
+    ),
+    _int(
+        "COIN_TREND_EMA_SLOPE_LAG",
+        3,
+        1,
+        500,
+        "bars",
+        note="Bars between the last EMA and the earlier sample used for the slope sign.",
+    ),
     _float("COIN_TREND_SR_BUFFER_ATR", 0.5, 0.0, 20.0, "ATR"),
     _int(
         "COIN_TREND_SR_LOOKBACK_BARS",
