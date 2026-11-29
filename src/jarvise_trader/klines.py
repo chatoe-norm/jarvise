@@ -46,12 +46,17 @@ def fetch_closed_klines(
     store: TraderStore | None = None,
     settings: TraderSettings | None = None,
     limit: int | None = None,
+    allow_partial: bool = False,
 ) -> tuple[ClosedBar, ...]:
     """Return closed bars for one declared source.
 
     A store that already holds every open time in the closed window is returned
-    without calling ``transport``. The forming candle is not cached.
+    without calling ``transport``. The forming candle is not cached. A short
+    or gapped result raises ``incomplete_series`` unless ``allow_partial`` is
+    true.
     """
+    if not isinstance(allow_partial, bool):
+        raise KlineError("bad_setting")
     if not callable(transport):
         raise KlineError("klines transport rejected")
     try:
@@ -80,24 +85,38 @@ def fetch_closed_klines(
     expected = closed_window(now_ms, interval, target)
     if expected[0] < 0:
         raise KlineError("bad_time")
+    cached: tuple[ClosedBar, ...] | None = None
     if store is not None:
         cached = _cache_hit(store, source_id, symbol, interval, expected, now_ms)
-        if cached is not None:
-            return cached
-    collected = _fetch_pages(
-        source,
-        symbol,
-        interval,
-        transport,
-        expected,
-        now_ms,
-    )
-    ordered = tuple(collected[open_time] for open_time in expected if open_time in collected)
+    if cached is not None:
+        ordered = cached
+    else:
+        collected = _fetch_pages(
+            source,
+            symbol,
+            interval,
+            transport,
+            expected,
+            now_ms,
+        )
+        ordered = tuple(collected[open_time] for open_time in expected if open_time in collected)
+    if not allow_partial and not _series_complete(ordered, interval, target):
+        raise KlineError("incomplete_series")
     # Live/open prices are not bars. CACHE_LIVE_PRICES true or false does not
     # persist a candle whose close is still at or after now_ms.
-    if store is not None and ordered:
+    if cached is None and store is not None and ordered:
         store.upsert_klines(ordered)
     return ordered
+
+
+def _series_complete(bars: tuple[ClosedBar, ...], interval: str, target: int) -> bool:
+    if len(bars) != target:
+        return False
+    step = require_interval(interval)
+    for previous, nxt in zip(bars, bars[1:], strict=False):
+        if nxt.open_time - previous.open_time != step:
+            return False
+    return True
 
 
 def _require_limit(limit: object) -> int:

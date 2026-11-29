@@ -297,6 +297,35 @@ def test_paging_stays_at_or_below_1000(tmp_path) -> None:
     store.close()
 
 
+def test_short_or_gapped_series_fails_closed() -> None:
+    step = _step("1h")
+    expected = _window(NOW, "1h", 3)
+
+    def short(url: str, params: Mapping[str, str]) -> list[list[object]]:
+        del url, params
+        return [_row(expected[0], step), _row(expected[2], step)]
+
+    with pytest.raises(KlineError, match="incomplete_series"):
+        fetch_closed_klines(
+            "binance_spot",
+            "BTCUSDT",
+            "1h",
+            transport=Transport(short),
+            now_ms=NOW,
+            limit=3,
+        )
+    partial = fetch_closed_klines(
+        "binance_spot",
+        "BTCUSDT",
+        "1h",
+        transport=Transport(short),
+        now_ms=NOW,
+        limit=3,
+        allow_partial=True,
+    )
+    assert [bar.open_time for bar in partial] == [expected[0], expected[2]]
+
+
 def test_short_page_empty_page_and_no_store(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     step = _step("1h")
@@ -313,6 +342,7 @@ def test_short_page_empty_page_and_no_store(tmp_path, monkeypatch: pytest.Monkey
         transport=Transport(short),
         now_ms=NOW,
         limit=4,
+        allow_partial=True,
     )
     assert len(bars) == 2
     assert bars[1].open == "10"
@@ -332,6 +362,7 @@ def test_short_page_empty_page_and_no_store(tmp_path, monkeypatch: pytest.Monkey
             now_ms=NOW,
             store=store,
             limit=2,
+            allow_partial=True,
         )
         == ()
     )
@@ -389,6 +420,7 @@ def test_duplicate_rows_and_stuck_cursor(tmp_path) -> None:
             transport=Transport(stuck),
             now_ms=NOW,
             limit=2,
+            allow_partial=True,
         )
         == ()
     )
