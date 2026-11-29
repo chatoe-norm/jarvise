@@ -23,11 +23,15 @@ from jarvise_trader.coin_trend_gates import (
     _as_float,
     _as_int,
     _quick_opens,
+    bar_limit,
     closed_before,
     coin_trend_env,
+    gate_config,
     load_4h_ohlc,
     shadow_log_scan,
 )
+from jarvise_trader.indicators import atr
+from jarvise_trader.settings import load_trader_settings
 
 _SIGNAL_SQL = """
 SELECT symbol, side, entry, stop, target, qty, notional, leverage, status
@@ -253,7 +257,7 @@ def test_quick_opens_and_ohlc_filters(tmp_path: Path) -> None:
         (start + 4 * FOUR_H_MS, 1.5, float("nan"), 1.0, 1.5),
     )
     conn.commit()
-    loaded = load_4h_ohlc(conn, "btcusdt", limit=10)
+    loaded = load_4h_ohlc(conn, "btcusdt", limit=10, now_ms=start + 10 * FOUR_H_MS)
     assert loaded.open_ms == (start, start + FOUR_H_MS)
     assert loaded.close == (1.5, 2.0)
     assert _as_float(Decimal("1.25")) == pytest.approx(1.25)
@@ -296,7 +300,7 @@ def test_loaded_swings_rank_and_keep_the_prior_stop(
             _candidate(symbol="BTCUSDT", entry=8.0, stop=5.0, leverage=2, confidence=0.6),
         ],
         existing=[],
-        now_ms=start,
+        now_ms=start + 40 * FOUR_H_MS,
         env={},
     )
     ranked = {str(line["symbol"]): line for line in _gate_lines(caplog)}
@@ -564,3 +568,297 @@ def test_hook_exception_does_not_change_the_card(
     assert broken_day == baseline_day
     assert broken_morning == baseline_morning
     assert sum("coin_trend_gates shadow failed" in rec.message for rec in caplog.records) >= 2
+
+
+def _trader_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if record.name.startswith("jarvise_trader.")]
+
+
+def test_off_is_silent_and_shadow_logs_one_line_per_card(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
+    conn = open_db(tmp_path / "lines.db")
+    cards = [_candidate(), _candidate(symbol="ETHUSDT")]
+    shadow_log_scan(
+        conn,
+        candidates=cards,
+        existing=[],
+        now_ms=1,
+        env={"HERMES_COIN_TREND_GATES_MODE": "off"},
+    )
+    assert _trader_records(caplog) == []
+    caplog.clear()
+    shadow_log_scan(conn, candidates=cards, existing=[], now_ms=1, env={})
+    records = _trader_records(caplog)
+    assert len(records) == len(cards)
+    assert all(
+        record.levelno == logging.INFO and record.message.startswith("coin_trend_gates {")
+        for record in records
+    )
+    conn.close()
+
+
+def test_bad_setting_warns_without_dumping_the_catalog(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO)
+    shadow_log_scan(
+        _Conn(),
+        candidates=[_candidate()],
+        existing=[],
+        now_ms=1,
+        env={
+            "HERMES_COIN_TREND_GATES_MODE": "off",
+            "HERMES_COIN_TREND_EMA_PERIOD": "not-a-period",
+        },
+    )
+    assert not any(record.levelno == logging.INFO for record in _trader_records(caplog))
+    warnings = [record for record in _trader_records(caplog) if record.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    message = warnings[0].message
+    assert "COIN_TREND_EMA_PERIOD" in message
+    assert "bad_int" in message
+    assert "fallback=50" in message
+    assert "not-a-period" not in message
+
+
+def test_closed_bar_filter_runs_before_limit_and_covers_atr_warmup(tmp_path: Path) -> None:
+    settings = load_trader_settings({"HERMES_COIN_TREND_ATR_PERIOD": "500"}, quiet=True)
+    limit = bar_limit(gate_config(settings))
+    assert limit == 501
+    now = 1_700_000_000_000
+    closed = 520
+    rows: list[dict[str, object]] = []
+    for index in range(closed):
+        open_ms = now - (closed - index) * FOUR_H_MS
+        rows.append(
+            {
+                "symbol": "BTCUSDT",
+                "timestamp": open_ms,
+                "timeframe": "4h",
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.0,
+                "volume": 1.0,
+            }
+        )
+    forming = now - FOUR_H_MS + 60_000
+    future = now + FOUR_H_MS
+    for open_ms in (forming, future):
+        rows.append(
+            {
+                "symbol": "BTCUSDT",
+                "timestamp": open_ms,
+                "timeframe": "4h",
+                "open": 50.0,
+                "high": 51.0,
+                "low": 49.0,
+                "close": 50.0,
+                "volume": 1.0,
+            }
+        )
+    conn = open_db(tmp_path / "atr.db")
+    upsert_market_technicals(conn, rows)
+    loaded = load_4h_ohlc(conn, "BTCUSDT", limit=limit, now_ms=now)
+    assert len(loaded.close) == limit
+    assert loaded.open_ms[0] == now - limit * FOUR_H_MS
+    assert loaded.open_ms[-1] == now - FOUR_H_MS
+    assert forming not in loaded.open_ms
+    assert future not in loaded.open_ms
+    assert all(open_ms + FOUR_H_MS <= now for open_ms in loaded.open_ms)
+    assert atr(loaded.high, loaded.low, loaded.close, 500)[-1] is not None
+    newest_two = load_4h_ohlc(conn, "BTCUSDT", limit=2, now_ms=now)
+    assert newest_two.open_ms == (now - 2 * FOUR_H_MS, now - FOUR_H_MS)
+    conn.close()
+
+
+_SIZING_SQL = """
+SELECT symbol, side, entry, stop, target, qty, notional, leverage, loss_at_stop,
+       risk_pct, budget_usdt, leverage_capped, uncapped_leverage, reduce_reasons,
+       status, telegram_message_id, analysis_id
+FROM assist_signal
+ORDER BY created_at_ms, symbol, side, status
+"""
+
+
+def _up_swings(n: int = 40) -> tuple[list[float], list[float], list[float]]:
+    high = [8.0] * n
+    low = [7.0] * n
+    high[4], high[12] = 10.0, 14.0
+    low[8], low[16] = 4.0, 6.0
+    close = [(bar_high + bar_low) / 2 for bar_high, bar_low in zip(high, low, strict=True)]
+    return high, low, close
+
+
+def _flat_ohlc(n: int = 40) -> tuple[list[float], list[float], list[float]]:
+    return [101.0] * n, [99.0] * n, [100.0] * n
+
+
+def _ohlc_rows(
+    symbol: str,
+    bars: tuple[list[float], list[float], list[float]],
+    *,
+    last_close_ms: int,
+) -> tuple[list[dict[str, object]], int]:
+    high, low, close = bars
+    last_open = last_close_ms - FOUR_H_MS
+    start = last_open - (len(close) - 1) * FOUR_H_MS
+    rows: list[dict[str, object]] = []
+    for index, (bar_high, bar_low, bar_close) in enumerate(zip(high, low, close, strict=True)):
+        rows.append(
+            {
+                "symbol": symbol,
+                "timestamp": start + index * FOUR_H_MS,
+                "timeframe": "4h",
+                "open": bar_close,
+                "high": bar_high,
+                "low": bar_low,
+                "close": bar_close,
+                "volume": 1.0,
+            }
+        )
+    return rows, start
+
+
+class _Capture:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, object]] = []
+
+    def __call__(self, text: str, reply_markup: object = None) -> int:
+        self.calls.append((text, reply_markup))
+        return 8000 + len(self.calls)
+
+
+def _seed_competition(conn: sqlite3.Connection, day: int) -> None:
+    plans = (
+        ("ETHUSDT", _up_swings(), 0.95),
+        ("BTCUSDT", _up_swings(), 0.90),
+        ("ADAUSDT", _flat_ohlc(), 0.70),
+    )
+    btc_start = 0
+    for symbol, bars, confidence in plans:
+        rows, start = _ohlc_rows(symbol, bars, last_close_ms=day)
+        upsert_market_technicals(conn, rows)
+        _seed_analysis(
+            conn,
+            symbol=symbol,
+            action="long",
+            confidence=confidence,
+            invalidation=99.0,
+            ts=day - 60_000,
+        )
+        if symbol == "BTCUSDT":
+            btc_start = start
+    created = btc_start - FOUR_H_MS
+    insert_signal(
+        conn,
+        _stored_signal(leverage=3, stop="90", created_at_ms=created),
+        status="sent",
+        created_at_ms=created,
+        expires_at_ms=created + 1,
+        sent_at_ms=created,
+    )
+
+
+def _competition_futures() -> FakeFutures:
+    symbols = ("ETHUSDT", "BTCUSDT", "ADAUSDT")
+    return FakeFutures(
+        balance=Decimal("10000"),
+        available=Decimal("10000"),
+        marks={symbol: Decimal("100") for symbol in symbols},
+        steps={symbol: Decimal("0.001") for symbol in symbols},
+        ticks={symbol: Decimal("0.01") for symbol in symbols},
+    )
+
+
+def _sizing_rows(conn: sqlite3.Connection) -> list[tuple[object, ...]]:
+    return [tuple(row) for row in conn.execute(_SIZING_SQL)]
+
+
+def _send_view(
+    calls: list[tuple[str, object]],
+    created: list[dict[str, object]],
+) -> tuple[tuple[str, ...], tuple[tuple[tuple[str, bool], ...], ...]]:
+    texts: list[str] = []
+    markups: list[tuple[tuple[str, bool], ...]] = []
+    for (text, markup), item in zip(calls, created, strict=True):
+        texts.append(text)
+        assert isinstance(markup, dict)
+        buttons = tuple(
+            (str(button["text"]), button["callback_data"] == item["id"])
+            for row in markup["inline_keyboard"]
+            for button in row
+        )
+        markups.append(buttons)
+    return tuple(texts), tuple(markups)
+
+
+def _drive_competition(
+    path: Path,
+) -> tuple[list[tuple[str, object]], dict[str, object], list[tuple[object, ...]]]:
+    conn = open_db(path)
+    day = _ms_bangkok(2026, 10, 27, 12, 25)
+    _seed_competition(conn, day)
+    sender = _Capture()
+    payload = run_assist_signals(conn, futures=_competition_futures(), now_ms_value=day, send=sender)
+    rows = _sizing_rows(conn)
+    conn.close()
+    return sender.calls, payload, rows
+
+
+def test_full_gates_do_not_change_a_successful_send(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
+    monkeypatch.setenv("HERMES_COIN_TREND_GATES_MODE", "off")
+    off_calls, off_payload, off_rows = _drive_competition(tmp_path / "off.db")
+    assert _gate_lines(caplog) == []
+    assert not any(record.levelno == logging.INFO for record in _trader_records(caplog))
+
+    caplog.clear()
+    monkeypatch.setenv("HERMES_COIN_TREND_GATES_MODE", "shadow")
+    shadow_calls, shadow_payload, shadow_rows = _drive_competition(tmp_path / "shadow.db")
+    off_created = off_payload["created"]
+    shadow_created = shadow_payload["created"]
+    assert isinstance(off_created, list)
+    assert isinstance(shadow_created, list)
+    assert _send_view(off_calls, off_created) == _send_view(shadow_calls, shadow_created)
+    assert off_rows == shadow_rows
+    assert off_payload["skipped"] == shadow_payload["skipped"]
+    assert [text.split("\n", 1)[0] for text, _markup in shadow_calls] == [
+        "🔺 ETHUSDT · LONG (4h)",
+        "🔺 BTCUSDT · LONG (4h)",
+    ]
+    sent = [row for row in off_rows if row[15] is not None]
+    assert {row[0] for row in sent} == {"ETHUSDT", "BTCUSDT"}
+    assert {row[7] for row in sent} == {2}
+    assert {row[12] for row in sent} == {1}
+    assert {row[3] for row in sent} == {99.0}
+    lines = {str(line["symbol"]): line for line in _gate_lines(caplog)}
+    assert set(lines) == {"ETHUSDT", "BTCUSDT", "ADAUSDT"}
+    assert lines["ETHUSDT"]["passed"] is True
+    assert "mutex_ok" in lines["ETHUSDT"]["codes"]
+    assert "insufficient_bars" not in lines["ETHUSDT"]["codes"]
+    assert lines["BTCUSDT"]["passed"] is False
+    assert "mutex_majors" in lines["BTCUSDT"]["codes"]
+    assert "reprice_keep_original" in lines["BTCUSDT"]["codes"]
+    assert lines["ADAUSDT"]["passed"] is False
+    assert "adx_skip" in lines["ADAUSDT"]["codes"]
+    assert "insufficient_bars" not in lines["ADAUSDT"]["codes"]
+
+    def explode(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("gates down")
+
+    monkeypatch.setattr("jarvise_trader.coin_trend_gates.evaluate_cards", explode)
+    caplog.clear()
+    caplog.set_level(logging.ERROR, logger="jarvise_trader.coin_trend_gates")
+    broken_calls, broken_payload, broken_rows = _drive_competition(tmp_path / "boom.db")
+    broken_created = broken_payload["created"]
+    assert isinstance(broken_created, list)
+    assert _send_view(off_calls, off_created) == _send_view(broken_calls, broken_created)
+    assert off_rows == broken_rows
+    assert off_payload["skipped"] == broken_payload["skipped"]
+    assert any("coin_trend_gates shadow failed" in record.message for record in caplog.records)

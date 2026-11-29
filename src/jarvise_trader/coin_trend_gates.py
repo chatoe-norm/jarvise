@@ -16,7 +16,8 @@ Score (every weight is a ``COIN_TREND_SCORE_W_*`` setting; defaults sum to 100):
 - S/R: the full weight for ``sr_ok`` or ``sr_break_retest_ok``, else 0.
 
 Mutex keeps the higher score, then the higher Jarvise confidence, then the
-symbol A–Z. EMA50 is recorded on the verdict and is not a pass/fail gate.
+symbol A–Z. The EMA (default period 50, slope lag 3) is recorded on the
+verdict and is not a pass/fail gate. The log key stays ``ema50``.
 """
 
 from __future__ import annotations
@@ -37,8 +38,6 @@ from jarvise_trader.structure import market_structure, swing_pivots
 logger = logging.getLogger(__name__)
 
 FOUR_H_MS = 4 * 60 * 60 * 1000
-_EMA_PERIOD = 50
-_EMA_SLOPE_LAG = 3
 _BAR_FLOOR = 150
 _BAR_CAP = 5000
 
@@ -57,6 +56,7 @@ MUTEX_OK = "mutex_ok"
 REPRICE_KEEP = "reprice_keep_original"
 REPRICE_ALLOWED = "reprice_allowed"
 REPRICE_LEVERAGE_CAPPED = "reprice_leverage_capped"
+REPRICE_STOP_INVALID = "reprice_stop_invalid"
 INSUFFICIENT = "insufficient_bars"
 BAD_SIDE = "bad_side"
 BAD_CARD = "bad_card"
@@ -74,6 +74,7 @@ _GATE_BLOCK = frozenset(
         SHORT_AT_SUPPORT,
         LONG_AT_RESISTANCE,
         SR_UNAVAILABLE,
+        REPRICE_STOP_INVALID,
     }
 )
 _PASS_BLOCK = _GATE_BLOCK | {MUTEX_MAJORS}
@@ -91,6 +92,8 @@ class GateConfig:
     pivot_n: int
     require_structure: bool
     atr_period: int
+    ema_period: int
+    ema_slope_lag: int
     sr_buffer_atr: float
     sr_lookback: int
     sr_min_touches: int
@@ -177,6 +180,8 @@ def gate_config(settings: TraderSettings) -> GateConfig:
         pivot_n=catalog_int(settings, "COIN_TREND_PIVOT_N"),
         require_structure=settings["COIN_TREND_REQUIRE_STRUCTURE"] is True,
         atr_period=catalog_int(settings, "COIN_TREND_ATR_PERIOD"),
+        ema_period=catalog_int(settings, "COIN_TREND_EMA_PERIOD"),
+        ema_slope_lag=catalog_int(settings, "COIN_TREND_EMA_SLOPE_LAG"),
         sr_buffer_atr=catalog_float(settings, "COIN_TREND_SR_BUFFER_ATR"),
         sr_lookback=catalog_int(settings, "COIN_TREND_SR_LOOKBACK_BARS"),
         sr_min_touches=catalog_int(settings, "COIN_TREND_SR_MIN_TOUCHES"),
@@ -191,8 +196,17 @@ def gate_config(settings: TraderSettings) -> GateConfig:
 
 
 def bar_limit(config: GateConfig) -> int:
-    """How many closed 4h bars to load. At least 150, never above 5000."""
-    warmup = 2 * config.adx_period + config.pivot_n + 5
+    """How many closed 4h bars to load. At least 150, never above 5000.
+
+    The count covers ADX warm-up, the first Wilder ATR (``atr_period + 1``
+    bars), and the EMA period plus its slope lag. A longer S/R lookback wins
+    when it is larger.
+    """
+    warmup = max(
+        2 * config.adx_period + config.pivot_n + 5,
+        config.atr_period + 1,
+        config.ema_period + config.ema_slope_lag,
+    )
     return min(_BAR_CAP, max(config.sr_lookback, warmup, _BAR_FLOOR))
 
 
@@ -401,6 +415,7 @@ def decide_reprice(
     prior_leverage: int | None,
     prior_score: float | None,
     min_gain: float,
+    side: str,
 ) -> tuple[str, float, int]:
     """What the gated card would use. Leverage never increases. Stops never widen.
 
@@ -409,15 +424,31 @@ def decide_reprice(
     stop and leverage. A gain at or above the threshold may tighten the stop
     and may lower leverage. A higher proposed leverage stays at the original
     and the code is ``reprice_leverage_capped``.
+
+    A long stop has to be below the current entry and a short stop above it.
+    When the stop selected above is on the wrong side, the code is
+    ``reprice_stop_invalid`` and the card does not pass. Price can cross an
+    old stop between issuances; keeping that stop would not protect the entry.
     """
     if prior_stop is None or prior_leverage is None:
+        if not _stop_on_side(side, entry, stop):
+            return REPRICE_STOP_INVALID, stop, leverage
         return "", stop, leverage
     if prior_score is None or score < prior_score + min_gain:
-        return REPRICE_KEEP, prior_stop, prior_leverage
-    use_stop = stop if abs(entry - stop) <= abs(entry - prior_stop) else prior_stop
-    if leverage > prior_leverage:
-        return REPRICE_LEVERAGE_CAPPED, use_stop, prior_leverage
-    return REPRICE_ALLOWED, use_stop, leverage
+        code = REPRICE_KEEP
+        use_stop = prior_stop
+        use_leverage = prior_leverage
+    else:
+        use_stop = stop if abs(entry - stop) <= abs(entry - prior_stop) else prior_stop
+        if leverage > prior_leverage:
+            code = REPRICE_LEVERAGE_CAPPED
+            use_leverage = prior_leverage
+        else:
+            code = REPRICE_ALLOWED
+            use_leverage = leverage
+    if not _stop_on_side(side, entry, use_stop):
+        return REPRICE_STOP_INVALID, use_stop, use_leverage
+    return code, use_stop, use_leverage
 
 
 def apply_mutex(
@@ -505,17 +536,23 @@ def closed_before(bars: OhlcBars, created_at_ms: int) -> OhlcBars:
     )
 
 
-def load_4h_ohlc(conn: Any, symbol: str, *, limit: int) -> OhlcBars:
-    """Read-only closed 4h OHLC, oldest first. No network and no writes."""
+def load_4h_ohlc(conn: Any, symbol: str, *, limit: int, now_ms: int) -> OhlcBars:
+    """Read-only 4h OHLC that has closed by ``now_ms``, oldest first.
+
+    ``timestamp + 4h <= now_ms`` is applied in SQL before ``LIMIT``, so a
+    forming or future bar cannot take a slot from an older closed bar.
+    Indicators and pivots then see this same series. No network and no writes.
+    """
     rows = conn.execute(
         """
         SELECT timestamp, high, low, close
         FROM market_technicals
         WHERE symbol=? AND timeframe='4h'
+          AND timestamp + ? <= ?
         ORDER BY timestamp DESC
         LIMIT ?
         """,
-        (symbol.upper(), int(limit)),
+        (symbol.upper(), FOUR_H_MS, int(now_ms), int(limit)),
     ).fetchall()
     parsed: list[tuple[int, float, float, float]] = []
     for row in reversed(rows):
@@ -564,7 +601,7 @@ def _shadow_log_scan(
     now_ms: int,
     env: Mapping[str, str] | None,
 ) -> None:
-    settings = load_trader_settings({} if env is None else coin_trend_env(env))
+    settings = load_trader_settings({} if env is None else coin_trend_env(env), quiet=True)
     if catalog_str(settings, "COIN_TREND_GATES_MODE") != "shadow":
         return
     if not candidates:
@@ -574,7 +611,14 @@ def _shadow_log_scan(
     opens = _open_slots(existing) + _quick_opens(conn)
     cards: list[TrendCard] = []
     for candidate in candidates:
-        card = _card_from_candidate(conn, candidate, config=config, limit=limit, settings=settings)
+        card = _card_from_candidate(
+            conn,
+            candidate,
+            config=config,
+            limit=limit,
+            settings=settings,
+            now_ms=now_ms,
+        )
         if card is None:
             logger.info("coin_trend_gates %s", _line(_bad_verdict_raw()))
             continue
@@ -590,6 +634,7 @@ def _card_from_candidate(
     config: GateConfig,
     limit: int,
     settings: TraderSettings,
+    now_ms: int,
 ) -> TrendCard | None:
     sized = getattr(candidate, "sized", None)
     if sized is None:
@@ -602,7 +647,7 @@ def _card_from_candidate(
     confidence = _as_float(getattr(candidate, "confidence", None))
     if not symbol or entry is None or stop is None or leverage is None or confidence is None:
         return None
-    bars = load_4h_ohlc(conn, symbol, limit=limit)
+    bars = load_4h_ohlc(conn, symbol, limit=limit, now_ms=now_ms)
     prior_stop, prior_leverage, prior_score = _prior_fields(
         conn,
         symbol=symbol,
@@ -723,7 +768,11 @@ def _open_slots(existing: Sequence[Any]) -> tuple[tuple[str, str], ...]:
 
 def _one_card(card: TrendCard, config: GateConfig) -> tuple[GateVerdict, bool]:
     side = card.side.lower()
-    ema50, ema_slope = _ema_read(card.bars.close)
+    ema50, ema_slope = _ema_read(
+        card.bars.close,
+        period=config.ema_period,
+        lag=config.ema_slope_lag,
+    )
     if side not in {"long", "short"}:
         verdict = _base_verdict(
             card,
@@ -792,7 +841,7 @@ def _one_card(card: TrendCard, config: GateConfig) -> tuple[GateVerdict, bool]:
         ema_slope=ema_slope,
         config=config,
     )
-    eligible = not any(code in _GATE_BLOCK for code in codes)
+    eligible = not any(code in _GATE_BLOCK for code in verdict.codes)
     return verdict, eligible
 
 
@@ -820,6 +869,7 @@ def _base_verdict(
         prior_leverage=card.prior_leverage,
         prior_score=card.prior_score,
         min_gain=config.reprice_min_gain,
+        side=card.side.lower(),
     )
     full_codes = (*codes, reprice_code) if reprice_code else codes
     return GateVerdict(
@@ -892,15 +942,15 @@ def _adx_read(bars: OhlcBars, period: int) -> tuple[float | None, float | None, 
     return latest_finite(movement.adx), latest_finite(movement.plus_di), latest_finite(movement.minus_di)
 
 
-def _ema_read(close: Sequence[float]) -> tuple[float | None, str | None]:
+def _ema_read(close: Sequence[float], *, period: int, lag: int) -> tuple[float | None, str | None]:
     try:
-        values = ema(close, _EMA_PERIOD)
+        values = ema(close, period)
     except (TypeError, ValueError):
         return None, None
     last = latest_finite(values)
     if last is None:
         return None, None
-    lag_index = len(values) - 1 - _EMA_SLOPE_LAG
+    lag_index = len(values) - 1 - lag
     if lag_index < 0:
         return last, None
     previous = values[lag_index]
@@ -955,6 +1005,15 @@ def _sr_side(
     return SR_BREAK_RETEST_OK, price
 
 
+def _stop_on_side(side: str, entry: float, stop: float) -> bool:
+    """True when ``stop`` protects ``entry``. Other sides are not this check."""
+    if side == "long":
+        return stop < entry
+    if side == "short":
+        return stop > entry
+    return True
+
+
 def _unlocked(
     level: _Level,
     high: Sequence[float],
@@ -964,16 +1023,18 @@ def _unlocked(
     *,
     break_down: bool,
 ) -> bool:
-    """True after a close beyond the level and a later failed retest.
+    """True when the latest break still has a failed retest.
 
-    A later close back through the level cancels that break. The search then
-    looks for a new break. A retest trades into ``level ± buffer`` and closes
-    still beyond the level.
+    The whole history after the pivot is scanned. A close back through the
+    level cancels that break and any retest already seen. A later bar has to
+    break again, and a bar after that break has to trade into ``level ± buffer``
+    and close still beyond the level.
     """
     index = level.last_index + 1
     count = len(close)
     band_lo = level.lo - buffer
     band_hi = level.hi + buffer
+    unlocked = False
     while index < count:
         if not _closed_beyond(close[index], level, break_down=break_down):
             index += 1
@@ -981,13 +1042,16 @@ def _unlocked(
         index += 1
         while index < count:
             if _reclaimed(close[index], level, break_down=break_down):
+                unlocked = False
                 break
             traded = high[index] >= band_lo and low[index] <= band_hi
             if traded and _closed_beyond(close[index], level, break_down=break_down):
-                return True
+                unlocked = True
             index += 1
+        else:
+            return unlocked
         index += 1
-    return False
+    return unlocked
 
 
 def _closed_beyond(close: float, level: _Level, *, break_down: bool) -> bool:

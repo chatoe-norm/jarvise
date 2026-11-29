@@ -20,6 +20,7 @@ from jarvise_trader.coin_trend_gates import (
     REPRICE_ALLOWED,
     REPRICE_KEEP,
     REPRICE_LEVERAGE_CAPPED,
+    REPRICE_STOP_INVALID,
     SHORT_AT_SUPPORT,
     SR_BREAK_RETEST_OK,
     SR_OK,
@@ -146,6 +147,15 @@ def _after_break_up(retest: str) -> tuple[list[float], list[float], list[float]]
         high[22], low[22], close[22] = 112.0, 108.0, 109.0
         for index in range(23, 30):
             high[index], low[index], close[index] = 100.0, 98.0, 99.0
+    elif retest == "relock":
+        high[22], low[22], close[22] = 130.0, 110.0, 129.0
+        for index in range(23, 30):
+            high[index], low[index], close[index] = 100.0, 98.0, 99.0
+    elif retest == "again":
+        high[22], low[22], close[22] = 130.0, 110.0, 129.0
+        high[23], low[23], close[23] = 100.0, 98.0, 99.0
+        high[24], low[24], close[24] = 116.0, 111.0, 112.0
+        high[26], low[26], close[26] = 116.0, 110.0, 112.0
     return high, low, close
 
 
@@ -160,6 +170,15 @@ def _after_break(retest: str) -> tuple[list[float], list[float], list[float]]:
         high[22], low[22], close[22] = 96.0, 94.0, 95.0
         for index in range(23, 30):
             high[index], low[index], close[index] = 102.0, 100.0, 101.0
+    elif retest == "relock":
+        high[22], low[22], close[22] = 90.0, 78.0, 79.0
+        for index in range(23, 30):
+            high[index], low[index], close[index] = 102.0, 100.0, 101.0
+    elif retest == "again":
+        high[22], low[22], close[22] = 90.0, 78.0, 79.0
+        high[23], low[23], close[23] = 102.0, 100.0, 101.0
+        high[24], low[24], close[24] = 89.0, 86.0, 88.0
+        high[26], low[26], close[26] = 91.0, 87.0, 88.0
     return high, low, close
 
 
@@ -309,6 +328,11 @@ def test_support_buffer_edge_and_break_retest() -> None:
     assert SR_BREAK_RETEST_OK in unlocked.codes
     assert SHORT_AT_SUPPORT not in unlocked.codes
     assert SHORT_AT_SUPPORT in reclaimed.codes
+    relocked = _one(_card(*_after_break("relock"), side="short", entry=90, stop=95))
+    again = _one(_card(*_after_break("again"), side="short", entry=90, stop=95))
+    assert SHORT_AT_SUPPORT in relocked.codes
+    assert SR_BREAK_RETEST_OK not in relocked.codes
+    assert SR_BREAK_RETEST_OK in again.codes
 
     resistance_high = [100.0] * 40
     resistance_low = [98.0] * 40
@@ -352,6 +376,58 @@ def test_support_buffer_edge_and_break_retest() -> None:
     assert LONG_AT_RESISTANCE in blocked_long.codes
     assert SR_BREAK_RETEST_OK in unlocked_long.codes
     assert LONG_AT_RESISTANCE in reclaimed_long.codes
+    relocked_long = _one(_card(*_after_break_up("relock"), side="long", entry=110, stop=100))
+    again_long = _one(_card(*_after_break_up("again"), side="long", entry=110, stop=100))
+    assert LONG_AT_RESISTANCE in relocked_long.codes
+    assert SR_BREAK_RETEST_OK not in relocked_long.codes
+    assert SR_BREAK_RETEST_OK in again_long.codes
+
+
+def _reclaim_then_touch(direction: str) -> tuple[list[float], list[float], list[float]]:
+    """Break, reclaim, then one bar that would retest the cancelled break.
+
+    Nothing follows that bar, so a new break has no retest of its own.
+    """
+    count = 19
+    if direction == "down":
+        high = [102.0] * count
+        low = [100.0] * count
+        close = [101.0] * count
+        low[12] = 90.0
+        high[16], low[16], close[16] = 89.0, 86.0, 88.0
+        high[17], low[17], close[17] = 96.0, 94.0, 95.0
+        high[18], low[18], close[18] = 92.0, 87.0, 88.0
+        return high, low, close
+    high = [100.0] * count
+    low = [98.0] * count
+    close = [99.0] * count
+    high[12] = 110.0
+    high[16], low[16], close[16] = 114.0, 111.0, 112.0
+    high[17], low[17], close[17] = 109.0, 107.0, 108.0
+    high[18], low[18], close[18] = 113.0, 109.0, 112.0
+    return high, low, close
+
+
+def test_reclaim_before_the_touch_keeps_the_level_locked() -> None:
+    """Removing the reclaim ``break`` would treat the last bar as the old retest."""
+    down = sr_verdict(
+        side="short",
+        entry=90,
+        high=_reclaim_then_touch("down")[0],
+        low=_reclaim_then_touch("down")[1],
+        close=_reclaim_then_touch("down")[2],
+        config=_config(),
+    )
+    up = sr_verdict(
+        side="long",
+        entry=110,
+        high=_reclaim_then_touch("up")[0],
+        low=_reclaim_then_touch("up")[1],
+        close=_reclaim_then_touch("up")[2],
+        config=_config(),
+    )
+    assert down[0] == SHORT_AT_SUPPORT
+    assert up[0] == LONG_AT_RESISTANCE
 
 
 def test_single_swing_counts_when_min_touches_is_high() -> None:
@@ -536,6 +612,7 @@ def test_reprice_never_raises_leverage_or_widens_the_stop() -> None:
         prior_leverage=None,
         prior_score=None,
         min_gain=10,
+        side="long",
     ) == ("", 95, 4)
     assert decide_reprice(
         entry=100,
@@ -546,6 +623,7 @@ def test_reprice_never_raises_leverage_or_widens_the_stop() -> None:
         prior_leverage=4,
         prior_score=40,
         min_gain=10,
+        side="long",
     ) == (REPRICE_KEEP, 90, 4)
     assert decide_reprice(
         entry=100,
@@ -556,6 +634,7 @@ def test_reprice_never_raises_leverage_or_widens_the_stop() -> None:
         prior_leverage=4,
         prior_score=40,
         min_gain=10,
+        side="long",
     ) == (REPRICE_ALLOWED, 95, 2)
     assert decide_reprice(
         entry=100,
@@ -566,6 +645,7 @@ def test_reprice_never_raises_leverage_or_widens_the_stop() -> None:
         prior_leverage=4,
         prior_score=40,
         min_gain=10,
+        side="long",
     ) == (REPRICE_ALLOWED, 90, 2)
     assert decide_reprice(
         entry=100,
@@ -576,6 +656,7 @@ def test_reprice_never_raises_leverage_or_widens_the_stop() -> None:
         prior_leverage=2,
         prior_score=40,
         min_gain=10,
+        side="long",
     ) == (REPRICE_LEVERAGE_CAPPED, 95, 2)
     assert decide_reprice(
         entry=100,
@@ -586,6 +667,7 @@ def test_reprice_never_raises_leverage_or_widens_the_stop() -> None:
         prior_leverage=2,
         prior_score=None,
         min_gain=10,
+        side="long",
     ) == (REPRICE_KEEP, 90, 2)
     short = decide_reprice(
         entry=100,
@@ -596,6 +678,7 @@ def test_reprice_never_raises_leverage_or_widens_the_stop() -> None:
         prior_leverage=3,
         prior_score=10,
         min_gain=10,
+        side="short",
     )
     assert short == (REPRICE_ALLOWED, 105, 3)
     wider_short = decide_reprice(
@@ -607,8 +690,45 @@ def test_reprice_never_raises_leverage_or_widens_the_stop() -> None:
         prior_leverage=3,
         prior_score=10,
         min_gain=10,
+        side="short",
     )
     assert wider_short == (REPRICE_ALLOWED, 110, 3)
+    crossed_long = decide_reprice(
+        entry=8,
+        stop=5,
+        leverage=5,
+        score=50,
+        prior_stop=9,
+        prior_leverage=2,
+        prior_score=0,
+        min_gain=10,
+        side="long",
+    )
+    assert crossed_long == (REPRICE_STOP_INVALID, 9, 2)
+    crossed_short = decide_reprice(
+        entry=8,
+        stop=10,
+        leverage=4,
+        score=5,
+        prior_stop=7,
+        prior_leverage=3,
+        prior_score=0,
+        min_gain=10,
+        side="short",
+    )
+    assert crossed_short == (REPRICE_STOP_INVALID, 7, 3)
+    naked = decide_reprice(
+        entry=8,
+        stop=9,
+        leverage=2,
+        score=1,
+        prior_stop=None,
+        prior_leverage=None,
+        prior_score=None,
+        min_gain=10,
+        side="long",
+    )
+    assert naked == (REPRICE_STOP_INVALID, 9, 2)
 
     kept = _one(
         _card(
@@ -652,6 +772,22 @@ def test_reprice_never_raises_leverage_or_widens_the_stop() -> None:
     assert REPRICE_ALLOWED in allowed.codes
     assert allowed.gated_leverage == 1
     assert allowed.gated_stop == pytest.approx(6)
+    invalid = _one(
+        _card(
+            *_swings("up"),
+            entry=8,
+            stop=5,
+            leverage=5,
+            prior_stop=9,
+            prior_leverage=2,
+            prior_score=-100,
+        )
+    )
+    assert REPRICE_STOP_INVALID in invalid.codes
+    assert invalid.passed is False
+    assert MUTEX_OK not in invalid.codes
+    assert invalid.gated_stop == pytest.approx(9)
+    assert invalid.gated_leverage == 2
 
 
 def test_ema_slope_needs_a_lag_sample(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -676,7 +812,7 @@ def test_bad_side_short_history_and_card_exception(monkeypatch: pytest.MonkeyPat
     bad = _one(_card(*_flat(10), side="flat", entry=1, stop=2))
     assert bad.codes[0] == BAD_SIDE
     assert bad.passed is False
-    short = _one(_card(*_flat(10), entry=100, stop=101))
+    short = _one(_card(*_flat(10), entry=100, stop=98))
     assert short.codes == (INSUFFICIENT,)
     mismatched = _card([1.0, 2.0, 3.0], [1.0, 1.0], [1.0, 1.0, 1.0], entry=2, stop=1)
     assert INSUFFICIENT in _one(mismatched).codes
@@ -694,5 +830,8 @@ def test_bar_limit_and_latest_finite() -> None:
     assert bar_limit(_config()) == 150
     assert bar_limit(replace(_config(), sr_lookback=5000)) == 5000
     assert bar_limit(replace(_config(), sr_lookback=10, adx_period=14, pivot_n=2)) == 150
+    assert bar_limit(replace(_config(), atr_period=500)) == 501
+    assert bar_limit(replace(_config(), ema_period=400, ema_slope_lag=200, atr_period=14)) == 600
+    assert bar_limit(replace(_config(), atr_period=500, sr_lookback=5000)) == 5000
     assert latest_finite([None, True, float("nan"), 1.5]) == pytest.approx(1.5)  # type: ignore[list-item]
     assert latest_finite([None, float("inf")]) is None
