@@ -17,8 +17,9 @@ Score (every weight is a ``COIN_TREND_SCORE_W_*`` setting; defaults sum to 100):
 
 Mutex keeps the higher score, then the higher Jarvise confidence, then the
 symbol A–Z. Shadow occupancy is the scan's existing ideas, open quick
-trades, open real trades, and unexpired sent/held cards. One symbol fills
-one slot. The card being logged does not count against itself. The EMA
+trades, open real trades, and unexpired sent/held cards. One normalized
+(symbol, side) fills one slot. The opposite side of that symbol is a second
+slot. The card being logged does not count against its own pair. The EMA
 (default period 50, slope lag 3) is recorded on the
 verdict and is not a pass/fail gate. The log key stays ``ema50``. A missing
 EMA may repeat an older finite sample.
@@ -59,11 +60,13 @@ stop and leverage.
   plus this card's ``loss_at_stop`` with ``COIN_TREND_RISK_CAP_PCT``.
   ``over_cap`` is true only when the total is strictly above the cap. The
   wallet figure is the one the scan already fetched. There is no exchange
-  call. Sent/held ``loss_at_stop`` is added when that symbol is not already
-  in ``existing``. The same symbol is not counted twice. A sent/held row
-  with this card's symbol and side is left out, because the card replaces
-  it. Quick and real-trade risk is added only for a symbol that is not
-  already counted.
+  call. Open dollars are deduped by normalized (symbol, side) across those
+  sources. The same pair is not counted twice. The opposite side still
+  counts. A sent/held row with this card's symbol and side is left out,
+  because the card replaces it. The other side of that symbol still counts.
+  A side that is not long or short is unknown. It still counts (fail
+  closed): its dollars are added once and are not treated as a known side,
+  and the majors mutex fills both slots so neither side is treated as free.
 - ``structure_stop`` is the last confirmed 1h swing low (long) or high
   (short), minus or plus ``COIN_TREND_STRUCT_STOP_ATR_MULT`` times ATR on
   closed 1h bars. Pivots are S1 strict swings at
@@ -1182,24 +1185,13 @@ def _quick_opens(conn: Any) -> tuple[tuple[str, str], ...]:
     except Exception:
         logger.warning("coin_trend_gates quick read failed")  # noqa: BLE001
         return ()
-    found: list[tuple[str, str]] = []
-    for row in rows:
-        symbol = _field(row, "symbol", 0)
-        side = _field(row, "side", 1)
-        if symbol is None or side is None:
-            continue
-        found.append((str(symbol).upper(), str(side).lower()))
-    return tuple(found)
+    return _pairs(rows)
 
 
 def _open_slots(existing: Sequence[Any]) -> tuple[tuple[str, str], ...]:
     slots: list[tuple[str, str]] = []
     for idea in existing:
-        symbol = getattr(idea, "symbol", None)
-        side = getattr(idea, "side", None)
-        if symbol is None or side is None:
-            continue
-        slots.append((str(symbol).upper(), str(side).lower()))
+        slots.append((_symbol_text(getattr(idea, "symbol", None)), _known_side(getattr(idea, "side", None))))
     return tuple(slots)
 
 
@@ -1207,10 +1199,9 @@ def _pairs(rows: Sequence[Any]) -> tuple[tuple[str, str], ...]:
     found: list[tuple[str, str]] = []
     for row in rows:
         symbol = _symbol_text(_field(row, "symbol", 0))
-        side = _side_text(_field(row, "side", 1))
-        if not symbol or side not in {"long", "short"}:
+        if not symbol:
             continue
-        found.append((symbol, side))
+        found.append((symbol, _known_side(_field(row, "side", 1))))
     return tuple(found)
 
 
@@ -1255,6 +1246,20 @@ def _remember_open(
     slots.append(pair)
 
 
+def _occupy(
+    slots: list[tuple[str, str]],
+    seen_pairs: set[tuple[str, str]],
+    symbol: str,
+    side: str,
+) -> None:
+    """One known side, or both slots when the side is unknown (fail closed)."""
+    if side not in {"long", "short"}:
+        _remember_open(slots, seen_pairs, symbol, "long")
+        _remember_open(slots, seen_pairs, symbol, "short")
+        return
+    _remember_open(slots, seen_pairs, symbol, side)
+
+
 def _mutex_opens(
     conn: Any,
     existing: Sequence[Any],
@@ -1262,30 +1267,25 @@ def _mutex_opens(
     now_ms: int,
     replacing: set[tuple[str, str]],
 ) -> tuple[tuple[str, str], ...]:
-    """Majors-mutex slots. One symbol counts once. The card being logged does not.
+    """Majors-mutex slots. One normalized (symbol, side) counts once.
 
-    Existing ideas and open quick trades keep whatever side they already have.
-    An open real trade is added only when that symbol is not already there.
-    An unexpired sent/held card is added the same way, except the symbol and
-    side in ``replacing``: that row is the card this scan is re-issuing.
+    Existing ideas, open quick trades, open real trades, and unexpired
+    sent/held cards are the same occupancy. The exact pair in ``replacing``
+    is the sent/held card this scan is re-issuing and is left out. The other
+    side of that symbol still counts. A real or quick position and a sent
+    card for the same pair still count once.
+
+    A side that is not long or short is unknown. It still counts (fail
+    closed): that symbol fills both slots, so neither side is treated as free.
     """
     slots: list[tuple[str, str]] = []
     seen_pairs: set[tuple[str, str]] = set()
-    for symbol, side in (*_open_slots(existing), *_quick_opens(conn)):
-        _remember_open(slots, seen_pairs, symbol, side)
-    seen_symbols = {symbol for symbol, side in slots if side in {"long", "short"}}
-    for symbol, side in _real_opens(conn):
-        if symbol in seen_symbols:
-            continue
-        _remember_open(slots, seen_pairs, symbol, side)
-        seen_symbols.add(symbol)
+    for symbol, side in (*_open_slots(existing), *_quick_opens(conn), *_real_opens(conn)):
+        _occupy(slots, seen_pairs, symbol, side)
     for symbol, side in _signal_opens(conn, now_ms):
-        if (symbol, side) in replacing:
+        if side in {"long", "short"} and (symbol, side) in replacing:
             continue
-        if symbol in seen_symbols:
-            continue
-        _remember_open(slots, seen_pairs, symbol, side)
-        seen_symbols.add(symbol)
+        _occupy(slots, seen_pairs, symbol, side)
     return tuple(slots)
 
 
@@ -2037,32 +2037,37 @@ def read_open_book(
     """Open symbols and USDT at risk from the scan plus local rows.
 
     A failed read returns None (``account_data_unavailable``). An empty table
-    is a real empty book. Unexpired sent/held ``loss_at_stop`` is added when
-    that symbol is not already in ``existing``. ``replacing`` is the card's
-    symbol and side: that sent/held row is left out, because the card
-    replaces it. The symbol still counts as open.
+    is a real empty book. Dollars are deduped by normalized (symbol, side)
+    across existing ideas, open quick trades, open real trades, and unexpired
+    sent/held cards. The same pair counts once. The opposite side still
+    counts. ``replacing`` is the card's symbol and side: that sent/held row
+    is left out, because the card replaces it. The symbol still counts as
+    open, and the other side of that symbol still counts.
+
+    A side that is not long or short is unknown. It still counts (fail
+    closed): its dollars are added once under that symbol and are not treated
+    as the same position as a known long or short.
     """
-    quick = _fetch(conn, "SELECT symbol, risk_usdt FROM assist_quick_trade WHERE status='open'", ())
-    real = _fetch(conn, "SELECT symbol, loss_at_stop FROM assist_real_trade WHERE status='open'", ())
+    quick = _fetch(conn, "SELECT symbol, side, risk_usdt FROM assist_quick_trade WHERE status='open'", ())
+    real = _fetch(conn, "SELECT symbol, side, loss_at_stop FROM assist_real_trade WHERE status='open'", ())
     signals = _open_signal_rows(conn, now_ms)
     if quick is None or real is None or signals is None:
         return None
     symbols: set[str] = set()
-    counted: set[str] = set()
+    counted: set[tuple[str, str]] = set()
     total = Decimal(0)
     known = True
     for idea in existing:
         raw = getattr(idea, "symbol", None)
-        sym = raw.strip().upper() if isinstance(raw, str) else ""
-        if not sym:
-            continue
-        symbols.add(sym)
-        risk = _as_decimal(getattr(idea, "risk_usdt", None))
-        if risk is None or risk < 0:
-            known = False
-            continue
-        total += risk
-        counted.add(sym)
+        total, known = _add_risk(
+            symbols=symbols,
+            counted=counted,
+            total=total,
+            known=known,
+            symbol=raw.strip().upper() if isinstance(raw, str) else "",
+            side=_known_side(getattr(idea, "side", None)),
+            risk=getattr(idea, "risk_usdt", None),
+        )
     total, known = _absorb(
         quick, risk_name="risk_usdt", symbols=symbols, counted=counted, total=total, known=known
     )
@@ -2089,7 +2094,7 @@ def _add_signal_risk(
     rows: Sequence[Any],
     *,
     symbols: set[str],
-    counted: set[str],
+    counted: set[tuple[str, str]],
     total: Decimal,
     known: bool,
     replacing: tuple[str, str] | None,
@@ -2097,24 +2102,26 @@ def _add_signal_risk(
     replace_symbol = ""
     replace_side = ""
     if replacing is not None:
-        replace_symbol = replacing[0].strip().upper()
-        replace_side = replacing[1].strip().lower()
+        raw_symbol = replacing[0]
+        replace_symbol = raw_symbol.strip().upper() if isinstance(raw_symbol, str) else ""
+        replace_side = _known_side(replacing[1])
     for row in rows:
         sym = _symbol_text(_named(row, "symbol"))
         if not sym:
             continue
         symbols.add(sym)
-        side = _side_text(_named(row, "side"))
-        if sym == replace_symbol and side == replace_side:
+        side = _known_side(_named(row, "side"))
+        if side in {"long", "short"} and sym == replace_symbol and side == replace_side:
             continue
-        if sym in counted:
-            continue
-        risk = _as_decimal(_named(row, "loss_at_stop"))
-        if risk is None or risk < 0:
-            known = False
-            continue
-        total += risk
-        counted.add(sym)
+        total, known = _add_risk(
+            symbols=symbols,
+            counted=counted,
+            total=total,
+            known=known,
+            symbol=sym,
+            side=side,
+            risk=_named(row, "loss_at_stop"),
+        )
     return total, known
 
 
@@ -2124,28 +2131,57 @@ def _side_text(value: object) -> str:
     return value.strip().lower()
 
 
+def _known_side(value: object) -> str:
+    """``long`` or ``short``. Any other value is unknown and still counts."""
+    side = _side_text(value)
+    if side in {"long", "short"}:
+        return side
+    return ""
+
+
+def _add_risk(
+    *,
+    symbols: set[str],
+    counted: set[tuple[str, str]],
+    total: Decimal,
+    known: bool,
+    symbol: str,
+    side: str,
+    risk: object,
+) -> tuple[Decimal, bool]:
+    """Add dollars once per (symbol, side). Unknown side is its own pair."""
+    if not symbol:
+        return total, known
+    symbols.add(symbol)
+    key = (symbol, side if side in {"long", "short"} else "")
+    if key in counted:
+        return total, known
+    amount = _as_decimal(risk)
+    if amount is None or amount < 0:
+        return total, False
+    counted.add(key)
+    return total + amount, known
+
+
 def _absorb(
     rows: Sequence[Any],
     *,
-    risk_name: str | None,
+    risk_name: str,
     symbols: set[str],
-    counted: set[str],
+    counted: set[tuple[str, str]],
     total: Decimal,
     known: bool,
 ) -> tuple[Decimal, bool]:
     for row in rows:
-        sym = _symbol_text(_named(row, "symbol"))
-        if not sym:
-            continue
-        symbols.add(sym)
-        if risk_name is None or sym in counted:
-            continue
-        risk = _as_decimal(_named(row, risk_name))
-        if risk is None or risk < 0:
-            known = False
-            continue
-        total += risk
-        counted.add(sym)
+        total, known = _add_risk(
+            symbols=symbols,
+            counted=counted,
+            total=total,
+            known=known,
+            symbol=_symbol_text(_named(row, "symbol")),
+            side=_known_side(_named(row, "side")),
+            risk=_named(row, risk_name),
+        )
     return total, known
 
 

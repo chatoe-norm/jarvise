@@ -205,7 +205,8 @@ def test_quick_opens_and_ohlc_filters(tmp_path: Path) -> None:
         def execute(self, _sql: str, _params: object = None) -> _Cursor:
             return _Cursor([("ethusdt", "SHORT"), ("only",)])
 
-    assert _quick_opens(_TupleConn()) == (("ETHUSDT", "short"),)
+    # A symbol with no readable side is unknown. It is kept so mutex and risk still count it.
+    assert _quick_opens(_TupleConn()) == (("ETHUSDT", "short"), ("ONLY", ""))
 
     start = 1_700_000_000_000
     upsert_market_technicals(
@@ -572,8 +573,8 @@ def test_invalid_bar_at_the_prior_cutoff_keeps_the_original_stop(
     conn.close()
 
 
-def test_mutex_occupancy_counts_each_symbol_once(tmp_path: Path) -> None:
-    """Quick, real, and sent/held rows share one slot per symbol. A re-issue does not fill it."""
+def test_mutex_occupancy_counts_each_pair_once(tmp_path: Path) -> None:
+    """One (symbol, side) across quick, real, and sent/held. The other side still counts."""
     now = 1_700_000_000_000
     conn = open_db(tmp_path / "mutex-slots.db")
     conn.execute(
@@ -625,14 +626,16 @@ def test_mutex_occupancy_counts_each_symbol_once(tmp_path: Path) -> None:
         replacing={("BTCUSDT", "long")},
     )
     assert opens.count(("SOLUSDT", "long")) == 1
-    assert ("SOLUSDT", "short") not in opens
+    assert ("SOLUSDT", "short") in opens
     assert ("BNBUSDT", "long") in opens
-    assert ("BNBUSDT", "short") not in opens
+    assert ("BNBUSDT", "short") in opens
     assert ("ADAUSDT", "short") in opens
     assert ("ETHUSDT", "long") in opens
     assert ("BTCUSDT", "long") not in opens
     assert ("XRPUSDT", "long") not in opens
-    assert ("DOGEUSDT", "long") not in opens
+    # Existing DOGE has no long/short side. Unknown still counts: both slots.
+    assert ("DOGEUSDT", "long") in opens
+    assert ("DOGEUSDT", "short") in opens
     assert all(symbol.strip() for symbol, _side in opens)
     conn.close()
 

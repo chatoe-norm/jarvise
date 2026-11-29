@@ -15,7 +15,7 @@ from tests.test_assist import FakeFutures, _ms_bangkok, _seed_analysis
 
 from jarvise_assist.signals import run_assist_morning, scan_signal_candidates
 from jarvise_assist.sizing import SizedSignal
-from jarvise_assist.store import insert_signal
+from jarvise_assist.store import insert_signal, write_settings
 from jarvise_ingest.db import open_db, upsert_market_technicals
 from jarvise_trader.coin_trend_gates import (
     FOUR_H_MS,
@@ -23,6 +23,7 @@ from jarvise_trader.coin_trend_gates import (
     OhlcBars,
     OpenBook,
     TrendCard,
+    _mutex_opens,
     _structure_fields,
     _zone_edge,
     bar_limit,
@@ -1300,6 +1301,40 @@ def _passing_long_rows(symbol: str, now: int) -> list[dict[str, object]]:
     return _closed_rows(symbol, "4h", FOUR_H_MS, count, now, high=high, low=low, close=close)
 
 
+def _passing_short_rows(symbol: str, now: int) -> list[dict[str, object]]:
+    """Mirror of the passing long swings, so DI favors short and structure is LH+LL."""
+    count = 40
+    src_high = [8.0] * count
+    src_low = [7.0] * count
+    src_high[4], src_high[12] = 10.0, 14.0
+    src_low[8], src_low[16] = 4.0, 6.0
+    center = 30.0
+    high = [center - value for value in src_low]
+    low = [center - value for value in src_high]
+    close = [(bar_high + bar_low) / 2 for bar_high, bar_low in zip(high, low, strict=True)]
+    return _closed_rows(symbol, "4h", FOUR_H_MS, count, now, high=high, low=low, close=close)
+
+
+def _park_eth_both(conn: sqlite3.Connection, now: int, *, loss: str = "2") -> None:
+    """Long first, then short. Symbol-only dedup keeps whichever row it sees first."""
+    _park(conn, symbol="ETHUSDT", side="long", loss=loss, now=now, status="sent")
+    _park(conn, symbol="ETHUSDT", side="short", loss=loss, now=now, status="sent")
+
+
+def _btc_short_candidate(loss: str = "3") -> SimpleNamespace:
+    return SimpleNamespace(
+        sized=SimpleNamespace(
+            symbol="BTCUSDT",
+            side="short",
+            entry=Decimal("100"),
+            stop=Decimal("110"),
+            leverage=2,
+            loss_at_stop=Decimal(loss),
+        ),
+        confidence=0.8,
+    )
+
+
 def _btc_futures() -> FakeFutures:
     return FakeFutures(
         balance=Decimal("1000"),
@@ -1435,6 +1470,257 @@ def test_normal_scan_does_not_double_count_a_sent_idea_already_in_existing(
     assert "mutex_majors" in line["codes"]
     assert line["passed"] is False
     conn.close()
+
+
+def test_opposite_sides_are_separate_mutex_slots(tmp_path, caplog: pytest.LogCaptureFixture) -> None:
+    """ETH long and ETH short both occupy. A symbol-only slot would free the BTC short."""
+    now = 1_700_000_000_000
+    conn = open_db(tmp_path / "both-sides.db")
+    upsert_market_technicals(conn, _passing_short_rows("BTCUSDT", now))
+    _park_eth_both(conn, now)
+    conn.commit()
+    opens = _mutex_opens(conn, [], now_ms=now, replacing=set())
+    assert ("ETHUSDT", "long") in opens
+    assert ("ETHUSDT", "short") in opens
+    caplog.set_level(logging.INFO, logger="jarvise_trader.coin_trend_gates")
+    shadow_log_scan(
+        conn,
+        candidates=[_btc_short_candidate()],
+        existing=[],
+        now_ms=now,
+        env={},
+        balance=Decimal("100"),
+    )
+    line = _lines(caplog)[0]
+    assert "insufficient_bars" not in line["codes"]
+    assert "di_against" not in line["codes"]
+    assert "mutex_majors" in line["codes"]
+    assert line["passed"] is False
+    conn.close()
+
+
+def test_opposite_sides_sum_separate_risk(tmp_path, caplog: pytest.LogCaptureFixture) -> None:
+    """$2 long plus $2 short plus a $3 card on $100 is 7 percent, over a 6 percent cap."""
+    now = 1_700_000_000_000
+    conn = open_db(tmp_path / "both-risk.db")
+    _park_eth_both(conn, now)
+    conn.commit()
+    book = read_open_book(conn, [], now_ms=now)
+    assert book is not None and book.risk_known is True
+    assert book.open_risk_usdt == Decimal("4")
+    upsert_market_technicals(conn, _passing_short_rows("BTCUSDT", now))
+    conn.commit()
+    caplog.set_level(logging.INFO, logger="jarvise_trader.coin_trend_gates")
+    shadow_log_scan(
+        conn,
+        candidates=[_btc_short_candidate("3")],
+        existing=[],
+        now_ms=now,
+        env={},
+        balance=Decimal("100"),
+    )
+    risk = _lines(caplog)[0]["risk_cap"]
+    assert isinstance(risk, dict)
+    assert risk["open_risk_pct"] == 4
+    assert risk["card_risk_pct"] == 3
+    assert risk["total_pct"] == 7
+    assert risk["cap_pct"] == 6
+    assert risk["over_cap"] is True
+    conn.close()
+
+
+def test_same_pair_counts_once_in_mutex_and_risk(tmp_path) -> None:
+    """Existing, quick, real, and sent ETH long are one slot and the first dollars."""
+    now = 1_700_000_000_000
+    conn = open_db(tmp_path / "same-pair.db")
+    _park(conn, symbol="ETHUSDT", side="long", loss="5", now=now, status="sent")
+    conn.execute(
+        """
+        INSERT INTO assist_quick_trade (id, registration_id, symbol, side, status, risk_usdt)
+        VALUES ('q-eth', 'r-eth', 'ethusdt', 'LONG', 'open', 7)
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO assist_real_trade (symbol, side, entry_order_id, status, updated_at_ms, loss_at_stop)
+        VALUES ('ETHUSDT', 'long', 'ord-eth', 'open', 1, 9)
+        """
+    )
+    conn.commit()
+    existing = [SimpleNamespace(symbol="ethusdt", side="LONG", risk_usdt=Decimal("2"))]
+    opens = _mutex_opens(conn, existing, now_ms=now, replacing=set())
+    assert opens.count(("ETHUSDT", "long")) == 1
+    assert ("ETHUSDT", "short") not in opens
+    book = read_open_book(conn, existing, now_ms=now)
+    assert book is not None and book.risk_known is True
+    assert book.open_risk_usdt == Decimal("2")
+    conn.close()
+
+
+def test_replacing_one_side_keeps_the_other(tmp_path, caplog: pytest.LogCaptureFixture) -> None:
+    """Re-issuing ETH long drops that pair only. ETH short still occupies and still costs."""
+    now = 1_700_000_000_000
+    conn = open_db(tmp_path / "replace-side.db")
+    upsert_market_technicals(conn, _passing_long_rows("ETHUSDT", now))
+    upsert_market_technicals(conn, _passing_short_rows("BTCUSDT", now))
+    _park(conn, symbol="ETHUSDT", side="long", loss="2", now=now, status="sent")
+    _park(conn, symbol="ETHUSDT", side="short", loss="2", now=now, status="sent")
+    conn.commit()
+    opens = _mutex_opens(conn, [], now_ms=now, replacing={("ETHUSDT", "long")})
+    assert ("ETHUSDT", "long") not in opens
+    assert opens.count(("ETHUSDT", "short")) == 1
+    book = read_open_book(conn, [], now_ms=now, replacing=("ethusdt", "Long"))
+    assert book is not None and book.risk_known is True
+    assert book.open_risk_usdt == Decimal("2")
+    assert "ETHUSDT" in book.symbols
+    caplog.set_level(logging.INFO, logger="jarvise_trader.coin_trend_gates")
+    shadow_log_scan(
+        conn,
+        candidates=[
+            SimpleNamespace(
+                sized=SimpleNamespace(
+                    symbol="ETHUSDT",
+                    side="long",
+                    entry=Decimal("100"),
+                    stop=Decimal("90"),
+                    leverage=2,
+                    loss_at_stop=Decimal("1"),
+                ),
+                confidence=0.8,
+            ),
+            _btc_short_candidate("3"),
+        ],
+        existing=[],
+        now_ms=now,
+        env={},
+        balance=Decimal("100"),
+    )
+    lines = {str(line["symbol"]): line for line in _lines(caplog)}
+    eth = lines["ETHUSDT"]
+    assert "mutex_majors" not in eth["codes"]
+    assert "mutex_ok" in eth["codes"]
+    eth_risk = eth["risk_cap"]
+    assert isinstance(eth_risk, dict)
+    assert eth_risk["open_risk_pct"] == 2
+    btc = lines["BTCUSDT"]
+    assert "mutex_majors" in btc["codes"]
+    assert btc["passed"] is False
+    btc_risk = btc["risk_cap"]
+    assert isinstance(btc_risk, dict)
+    assert btc_risk["open_risk_pct"] == 4
+    assert btc_risk["card_risk_pct"] == 3
+    assert btc_risk["total_pct"] == 7
+    assert btc_risk["over_cap"] is True
+    conn.close()
+
+
+def test_unknown_side_counts_fail_closed(tmp_path) -> None:
+    """A side that is not long or short still costs dollars and fills both slots."""
+    now = 1_700_000_000_000
+    conn = open_db(tmp_path / "unknown-side.db")
+    conn.execute(
+        """
+        INSERT INTO assist_quick_trade (id, registration_id, symbol, side, status, risk_usdt)
+        VALUES ('q-flat', 'r-flat', 'ETHUSDT', 'flat', 'open', 3)
+        """
+    )
+    conn.commit()
+    existing = [SimpleNamespace(symbol="ETHUSDT", side="long", risk_usdt=Decimal("2"))]
+    opens = _mutex_opens(conn, existing, now_ms=now, replacing=set())
+    assert ("ETHUSDT", "long") in opens
+    assert ("ETHUSDT", "short") in opens
+    book = read_open_book(conn, existing, now_ms=now)
+    assert book is not None and book.risk_known is True
+    assert book.open_risk_usdt == Decimal("5")
+    conn.close()
+
+
+def _seed_passing_btc_short(conn: sqlite3.Connection, now: int, *, held: bool) -> None:
+    upsert_market_technicals(conn, _passing_short_rows("BTCUSDT", now))
+    _seed_analysis(
+        conn,
+        symbol="BTCUSDT",
+        action="short",
+        confidence=0.8,
+        invalidation=110.0,
+        ts=now - 60_000,
+    )
+    if held:
+        _park(conn, symbol="BTCUSDT", side="short", loss="3", now=now, status="held")
+        # The parked helper stores a long stop. A short re-issue must keep a stop above entry.
+        conn.execute(
+            "UPDATE assist_signal SET stop=110 WHERE symbol='BTCUSDT' AND side='short' AND status='held'"
+        )
+    conn.commit()
+
+
+def _btc_short_futures() -> FakeFutures:
+    return FakeFutures(
+        balance=Decimal("100"),
+        marks={"BTCUSDT": Decimal("100")},
+        steps={"BTCUSDT": Decimal("0.001")},
+    )
+
+
+def test_morning_and_on_demand_count_opposite_sent_sides(
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both ETH sides count on the morning re-issue and on an on-demand scan."""
+    monkeypatch.setenv("HERMES_COIN_TREND_GATES_MODE", "shadow")
+    caplog.set_level(logging.INFO, logger="jarvise_trader.coin_trend_gates")
+    morning = _ms_bangkok(2026, 10, 27, 8, 0)
+    morning_conn = open_db(tmp_path / "both-morning.db")
+    write_settings(morning_conn, risk_pct=3)
+    _seed_passing_btc_short(morning_conn, morning, held=True)
+    _park_eth_both(morning_conn, morning)
+    morning_conn.commit()
+    payload = run_assist_morning(
+        morning_conn,
+        futures=_btc_short_futures(),
+        now_ms_value=morning,
+        send=lambda _text: True,
+    )
+    assert payload["ok"] is True
+    morning_line = next(line for line in _lines(caplog) if line["symbol"] == "BTCUSDT")
+    assert "insufficient_bars" not in morning_line["codes"]
+    assert "di_against" not in morning_line["codes"]
+    assert "mutex_majors" in morning_line["codes"]
+    assert morning_line["passed"] is False
+    morning_risk = morning_line["risk_cap"]
+    assert isinstance(morning_risk, dict)
+    assert morning_risk["open_risk_pct"] == 4
+    assert morning_risk["cap_pct"] == 6
+    assert morning_risk["over_cap"] is True
+    morning_conn.close()
+
+    caplog.clear()
+    now = _ms_bangkok(2026, 11, 17, 12, 0)
+    demand_conn = open_db(tmp_path / "both-demand.db")
+    write_settings(demand_conn, risk_pct=3)
+    _seed_passing_btc_short(demand_conn, now, held=False)
+    _park_eth_both(demand_conn, now)
+    demand_conn.commit()
+    scan = scan_signal_candidates(
+        demand_conn,
+        futures=_btc_short_futures(),
+        now_ms=now,
+        persist=False,
+        on_demand=True,
+    )
+    assert [idea.symbol for idea in scan["existing"]] == []
+    demand_line = next(line for line in _lines(caplog) if line["symbol"] == "BTCUSDT")
+    assert "insufficient_bars" not in demand_line["codes"]
+    assert "di_against" not in demand_line["codes"]
+    assert "mutex_majors" in demand_line["codes"]
+    assert demand_line["passed"] is False
+    demand_risk = demand_line["risk_cap"]
+    assert isinstance(demand_risk, dict)
+    assert demand_risk["open_risk_pct"] == 4
+    assert demand_risk["cap_pct"] == 6
+    assert demand_risk["over_cap"] is True
+    demand_conn.close()
 
 
 def test_structure_stop_log_ignores_forming_and_future_hour_bars(
