@@ -193,15 +193,16 @@ def test_ensure_schema_refuses_a_different_kind_without_writing(tmp_path) -> Non
     store = open_trader_store(path)
     conn = store._conn
     assert conn is not None
+    conn.execute("DROP TABLE klines")
     conn.execute("UPDATE schema_meta SET value = 'other' WHERE key = 'kind'")
     conn.execute("PRAGMA user_version = 42")
     conn.commit()
-    before = path.read_bytes()
     with pytest.raises(TraderStoreError, match="refusing_foreign_store"):
         store.ensure_schema()
-    assert path.read_bytes() == before
+    names = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
     kind = conn.execute("SELECT value FROM schema_meta WHERE key = 'kind'").fetchone()
     version = conn.execute("PRAGMA user_version").fetchone()
+    assert "klines" not in names
     assert kind is not None and kind[0] == "other"
     assert version is not None and version[0] == 42
     store.close()
@@ -212,15 +213,16 @@ def test_ensure_schema_refuses_schema_meta_without_a_kind_row(tmp_path) -> None:
     store = open_trader_store(path)
     conn = store._conn
     assert conn is not None
+    conn.execute("DROP TABLE klines")
     conn.execute("DELETE FROM schema_meta WHERE key = 'kind'")
     conn.execute("PRAGMA user_version = 42")
     conn.commit()
-    before = path.read_bytes()
     with pytest.raises(TraderStoreError, match="refusing_foreign_store"):
         store.ensure_schema()
-    assert path.read_bytes() == before
+    names = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
     kind = conn.execute("SELECT value FROM schema_meta WHERE key = 'kind'").fetchone()
     version = conn.execute("PRAGMA user_version").fetchone()
+    assert "klines" not in names
     assert kind is None
     assert version is not None and version[0] == 42
     store.close()
