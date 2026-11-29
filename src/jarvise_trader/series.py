@@ -25,14 +25,18 @@ def require_same_length(columns: Sequence[Sequence[object]]) -> int:
 def as_floats(values: Sequence[object], *, allow_negative: bool) -> list[float] | None:
     """Copy ``values`` to floats, or return None if any sample is unusable.
 
-    Non-finite numbers, bools, and non-numeric samples are unusable. Negative
-    numbers are unusable unless ``allow_negative`` is true. Zero is allowed.
+    Non-finite numbers, bools, non-numeric samples, and integers that overflow
+    ``float`` are unusable. Negative numbers are unusable unless
+    ``allow_negative`` is true. Zero is allowed.
     """
     parsed: list[float] = []
     for value in values:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return None
-        number = float(value)
+        try:
+            number = float(value)
+        except OverflowError:
+            return None
         if number != number or number in {float("inf"), float("-inf")}:
             return None
         if number < 0 and not allow_negative:

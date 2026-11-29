@@ -240,7 +240,8 @@ def test_env_names_are_unique_and_do_not_alias_live_readers() -> None:
         else:
             assert spec.env == "HERMES_" + spec.key.upper()
         assert not spec.env.startswith(_FORBIDDEN_ENV_PREFIXES)
-    assert len(ORDERED_PAIRS) == 14
+    assert len(ORDERED_PAIRS) == 15
+    assert ("REVIEW_PRECHECK_DRIFT_R", "REVIEW_MAX_MOVE_R") in ORDERED_PAIRS
 
 
 def test_s7_notes_and_memory_identity() -> None:
@@ -480,6 +481,47 @@ def test_ordered_pair_chain_revalidates(caplog: pytest.LogCaptureFixture) -> Non
     )
     assert (kept.EMA_FAST, kept.EMA_MID, kept.EMA_SLOW) == (30, 50, 200)
     assert kept.EMA_FAST <= kept.EMA_MID <= kept.EMA_SLOW
+
+
+def test_review_precheck_drift_cannot_exceed_max_move(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING, logger="jarvise_trader.settings")
+    loaded = load_trader_settings(
+        {"HERMES_REVIEW_PRECHECK_DRIFT_R": "0.3", "HERMES_REVIEW_MAX_MOVE_R": "0.1"}
+    )
+    assert loaded.REVIEW_PRECHECK_DRIFT_R == 0.15
+    assert loaded.REVIEW_MAX_MOVE_R == 0.15
+    assert loaded.REVIEW_PRECHECK_DRIFT_R <= loaded.REVIEW_MAX_MOVE_R
+    assert "pair=REVIEW_PRECHECK_DRIFT_R/REVIEW_MAX_MOVE_R" in caplog.text
+    assert "reason=min_gt_max" in caplog.text
+    assert "reason=pair_cap" not in caplog.text
+    caplog.clear()
+    kept = load_trader_settings({"HERMES_REVIEW_PRECHECK_DRIFT_R": "0.1", "HERMES_REVIEW_MAX_MOVE_R": "0.2"})
+    assert kept.REVIEW_PRECHECK_DRIFT_R == 0.1
+    assert kept.REVIEW_MAX_MOVE_R == 0.2
+    assert [record for record in caplog.records if record.levelno >= logging.WARNING] == []
+
+
+def test_pair_cap_resets_the_group_and_returns(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pair whose defaults still violate must not hang the loader."""
+    monkeypatch.setattr(
+        settings_mod,
+        "ORDERED_PAIRS",
+        (("LOW", "HIGH"), ("KEEP_LO", "KEEP_HI")),
+    )
+    specs = {
+        "LOW": SettingSpec(key="LOW", kind="float", default=2.0, unit="R", minimum=0.0, maximum=5.0),
+        "HIGH": SettingSpec(key="HIGH", kind="float", default=1.0, unit="R", minimum=0.0, maximum=5.0),
+        "KEEP_LO": SettingSpec(key="KEEP_LO", kind="float", default=0.1, unit="R", minimum=0.0, maximum=5.0),
+        "KEEP_HI": SettingSpec(key="KEEP_HI", kind="float", default=0.2, unit="R", minimum=0.0, maximum=5.0),
+    }
+    resolved: dict[str, object] = {"LOW": 2.0, "HIGH": 1.0, "KEEP_LO": 0.15, "KEEP_HI": 0.2}
+    caplog.set_level(logging.WARNING, logger="jarvise_trader.settings")
+    settings_mod._enforce_pairs(resolved, specs)
+    assert resolved == {"LOW": 2.0, "HIGH": 1.0, "KEEP_LO": 0.1, "KEEP_HI": 0.2}
+    assert caplog.text.count("reason=min_gt_max") == len(settings_mod.ORDERED_PAIRS) + 2
+    assert caplog.text.count("reason=pair_cap") == 1
 
 
 def test_risk_scale_rejects_zero_and_values_above_one(caplog: pytest.LogCaptureFixture) -> None:

@@ -195,6 +195,24 @@ def test_overflow_results_are_none() -> None:
     _clean(finite.adx)
 
 
+def test_oversized_integer_inputs_do_not_raise() -> None:
+    huge = 10**400
+    assert ema([huge], 1) == [None]
+    assert ema([1, -huge], 1) == [None, None]
+    assert atr([huge, 1], [1, 1], [1, 1], 1) == [None, None]
+    assert atr([1, 1], [huge, 1], [1, 1], 1) == [None, None]
+    assert atr([1, 1], [1, 1], [1, huge], 1) == [None, None]
+    movement = adx([huge, 1], [1, 1], [1, 1], 1)
+    assert movement.plus_di == [None, None]
+    assert movement.minus_di == [None, None]
+    assert movement.dx == [None, None]
+    assert movement.adx == [None, None]
+    low_side = adx([1, 1], [1, huge], [1, 1], 1)
+    assert low_side.adx == [None, None]
+    close_side = adx([1, 1], [1, 1], [huge, 1], 1)
+    assert close_side.dx == [None, None]
+
+
 def test_adx_edges() -> None:
     assert adx([], [], [], 1).plus_di == []
     blank = adx([1, 2], [1, 1], [1, 1])

@@ -71,6 +71,19 @@ def test_invalid_prices_and_window_errors() -> None:
         swing_pivots([1, 5, 2], [1, 1, 1], 0)
 
 
+def test_oversized_integer_prices_yield_no_pivots() -> None:
+    huge = 10**400
+    assert swing_pivots([1, huge, 1], [1, 1, 1], 1) == []
+    assert swing_pivots([1, 2, 1], [1, huge, 1], 1) == []
+    labeled = market_structure([1, huge, 1], [1, 1, 1], 1)
+    assert labeled.last_high is None
+    assert labeled.previous_high is None
+    assert labeled.last_low is None
+    assert labeled.previous_low is None
+    assert labeled.high_structure is None
+    assert labeled.low_structure is None
+
+
 def test_structure_labels() -> None:
     higher = market_structure([6, 8, 6, 9, 6], [5, 2, 4, 1, 3], 1)
     assert isinstance(higher, MarketStructure)

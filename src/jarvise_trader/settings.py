@@ -52,6 +52,8 @@ ORDERED_PAIRS: tuple[tuple[str, str], ...] = (
     ("ADX_RANGE", "ADX_TREND"),
     ("LLM_BUDGET_ALERT_USD_MO", "LLM_BUDGET_CAP_USD_MO"),
     ("STOP_BUFFER_ATR1H", "MAX_STOP_ATR1H"),
+    # Plan §1.8: precheck drift must not be wider than the later max-move check.
+    ("REVIEW_PRECHECK_DRIFT_R", "REVIEW_MAX_MOVE_R"),
     ("LEARNINGYARD_RESERVE_MIN_MIB", "LEARNINGYARD_RESERVE_MIB"),
 )
 
@@ -272,8 +274,14 @@ def _enforce_pairs(resolved: dict[str, object], by_key: Mapping[str, SettingSpec
     Resetting one pair can break an earlier pair in the same chain
     (``EMA_FAST`` 100, ``EMA_MID`` 150, ``EMA_SLOW`` 25). Repeat so the
     snapshot cannot keep that new violation.
+
+    The repeat is capped at ``len(ORDERED_PAIRS) + 2``. That is enough for
+    the longest chain, a clean confirmation pass, and one spare. A reset
+    that keeps recreating a violation must not spin. Hitting the cap writes
+    every ordered-pair key back to its catalog default and returns.
     """
-    while True:
+    # One forced group reset beats another unbounded pass over a stuck pair.
+    for _pass in range(len(ORDERED_PAIRS) + 2):
         changed = False
         for low_key, high_key in ORDERED_PAIRS:
             low = resolved[low_key]
@@ -291,6 +299,10 @@ def _enforce_pairs(resolved: dict[str, object], by_key: Mapping[str, SettingSpec
                 changed = True
         if not changed:
             return
+    logger.warning("hermes setting pair=group reason=pair_cap fallback=defaults")
+    for low_key, high_key in ORDERED_PAIRS:
+        resolved[low_key] = by_key[low_key].default
+        resolved[high_key] = by_key[high_key].default
 
 
 def load_trader_settings(env: Mapping[str, str] | None = None) -> TraderSettings:
