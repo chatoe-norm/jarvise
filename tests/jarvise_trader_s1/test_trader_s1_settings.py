@@ -675,8 +675,15 @@ def test_parser_guards_for_missing_bounds_and_unknown_kind() -> None:
 def test_package_source_does_not_touch_live_code() -> None:
     root = Path(__file__).resolve().parents[2] / "src" / "jarvise_trader"
     text = "\n".join(path.read_text() for path in sorted(root.glob("*.py")))
-    assert "os.environ" not in text
-    assert "OPENROUTER_API_KEY" not in text
+    # startup.py is the only module that may name process env, and only to
+    # inspect names. The rest of the package stays free of that read.
+    startup = (root / "startup.py").read_text(encoding="utf-8")
+    others = "\n".join(
+        path.read_text(encoding="utf-8") for path in sorted(root.glob("*.py")) if path.name != "startup.py"
+    )
+    assert "os.environ" in startup
+    assert "os.environ" not in others
+    assert "OPENROUTER_API_KEY" not in others
     assert "JARVISE_LIVE_TRADING" not in text
     for line in text.splitlines():
         stripped = line.strip()
@@ -695,16 +702,35 @@ def test_package_source_does_not_touch_live_code() -> None:
     assert set(jarvise_trader.__all__) == {
         "ORDERED_PAIRS",
         "DirectionalMovement",
+        "FilterError",
+        "FilteredMarket",
+        "KlineError",
+        "MarketSnapshot",
         "MarketStructure",
         "SettingSpec",
+        "SnapshotError",
+        "StartupCheckError",
+        "StartupCheckResult",
         "SwingPivot",
         "TraderSettings",
+        "TraderStore",
+        "TraderStoreError",
+        "accept_filtered_snapshot",
         "adx",
         "atr",
+        "build_market_snapshot",
+        "check_trader_process_env",
+        "default_store_path",
         "describe_structure",
         "ema",
+        "ensure_trader_process_env",
+        "fetch_closed_klines",
+        "filter_market_payload",
         "load_trader_settings",
         "market_structure",
+        "open_default_store",
+        "open_trader_store",
+        "persist_market_snapshot",
         "settings_catalog",
         "swing_pivots",
     }

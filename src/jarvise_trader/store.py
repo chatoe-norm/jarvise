@@ -1,0 +1,320 @@
+"""SQLite store for Hermes trader klines and market snapshots.
+
+The default file is ``./data/hermes/market.sqlite``. A path whose name is
+``jarvise.db`` is refused before the file is created. This module does not
+attach another database and does not create partner or account tables.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from decimal import Decimal
+from pathlib import Path
+from typing import Self
+
+from jarvise_trader.filter import FilterError, assert_no_forbidden, decimal_text, ohlc_consistent
+from jarvise_trader.sources import (
+    ALLOWED_STORE_SOURCES,
+    INTERVAL_MS,
+    SourceError,
+    require_bar_times,
+    require_symbol,
+)
+
+DEFAULT_STORE_DIR = Path("data/hermes")
+DEFAULT_STORE_NAME = "market.sqlite"
+_SNAPSHOT_ID = re.compile(r"[a-f0-9]{64}")
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS klines (
+    source TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    interval TEXT NOT NULL,
+    open_time INTEGER NOT NULL,
+    close_time INTEGER NOT NULL,
+    open TEXT NOT NULL,
+    high TEXT NOT NULL,
+    low TEXT NOT NULL,
+    close TEXT NOT NULL,
+    volume TEXT NOT NULL,
+    PRIMARY KEY (source, symbol, interval, open_time)
+);
+CREATE TABLE IF NOT EXISTS market_snapshots (
+    snapshot_id TEXT PRIMARY KEY,
+    as_of_ms INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    stored_ms INTEGER NOT NULL
+);
+"""
+_UPSERT_KLINE = """
+INSERT INTO klines (
+    source, symbol, interval, open_time, close_time, open, high, low, close, volume
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(source, symbol, interval, open_time) DO UPDATE SET
+    close_time = excluded.close_time,
+    open = excluded.open,
+    high = excluded.high,
+    low = excluded.low,
+    close = excluded.close,
+    volume = excluded.volume
+"""
+
+
+class TraderStoreError(ValueError):
+    """Store refused a path or a write. The message does not include row values."""
+
+
+@dataclass(frozen=True, slots=True)
+class ClosedBar:
+    """One cached closed kline. Prices are decimal text, not floats."""
+
+    source: str
+    symbol: str
+    interval: str
+    open_time: int
+    close_time: int
+    open: str
+    high: str
+    low: str
+    close: str
+    volume: str
+
+
+def default_store_path() -> Path:
+    """Return ``data/hermes/market.sqlite`` relative to the process cwd."""
+    return DEFAULT_STORE_DIR / DEFAULT_STORE_NAME
+
+
+def open_default_store() -> TraderStore:
+    """Create the default store directory and open ``market.sqlite``."""
+    return open_trader_store(default_store_path())
+
+
+def open_trader_store(path: str | Path) -> TraderStore:
+    """Open a trader SQLite file. ``jarvise.db`` is refused before creation."""
+    resolved = _refuse_jarvise_db(Path(path))
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        conn = sqlite3.connect(resolved)
+    except sqlite3.Error:
+        raise TraderStoreError("unable to open trader store") from None
+    conn.row_factory = sqlite3.Row
+    store = TraderStore(conn, resolved)
+    try:
+        store.ensure_schema()
+    except Exception:
+        conn.close()
+        raise
+    return store
+
+
+class TraderStore:
+    """Kline cache and snapshot documents. Use as a context manager."""
+
+    def __init__(self, conn: sqlite3.Connection, path: Path) -> None:
+        self._conn: sqlite3.Connection | None = conn
+        self.path = path
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        conn = self._conn
+        self._conn = None
+        if conn is not None:
+            conn.close()
+
+    def ensure_schema(self) -> None:
+        conn = self._require_open()
+        conn.executescript(_SCHEMA)
+        conn.execute("INSERT INTO schema_meta(key, value) VALUES('version', '1') ON CONFLICT(key) DO NOTHING")
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+
+    def table_names(self) -> tuple[str, ...]:
+        conn = self._require_open()
+        rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ).fetchall()
+        return tuple(str(row["name"]) for row in rows)
+
+    def upsert_klines(self, bars: Sequence[ClosedBar]) -> int:
+        """Insert or replace closed bars. A bad bar rolls the whole batch back."""
+        self._require_open()
+        if isinstance(bars, (str, bytes)) or not isinstance(bars, Sequence):
+            raise TraderStoreError("bars_type")
+        conn = self._require_open()
+        count = 0
+        with conn:
+            for bar in bars:
+                conn.execute(_UPSERT_KLINE, _checked_row(bar))
+                count += 1
+        return count
+
+    def get_klines(
+        self,
+        source: str,
+        symbol: str,
+        interval: str,
+        *,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+    ) -> tuple[ClosedBar, ...]:
+        """Return cached bars for one series, ordered by open time."""
+        conn = self._require_open()
+        rows = conn.execute(
+            """
+            SELECT source, symbol, interval, open_time, close_time, open, high, low, close, volume
+            FROM klines
+            WHERE source = ? AND symbol = ? AND interval = ?
+              AND (? IS NULL OR open_time >= ?)
+              AND (? IS NULL OR open_time <= ?)
+            ORDER BY open_time ASC
+            """,
+            (source, symbol, interval, start_ms, start_ms, end_ms, end_ms),
+        ).fetchall()
+        return tuple(_bar_from_row(row) for row in rows)
+
+    def save_snapshot(
+        self,
+        snapshot_id: str,
+        as_of_ms: int,
+        body: Mapping[str, object],
+        stored_ms: int,
+    ) -> None:
+        """Upsert a snapshot document. Forbidden fields are not written."""
+        conn = self._require_open()
+        if _SNAPSHOT_ID.fullmatch(snapshot_id) is None:
+            raise TraderStoreError("snapshot_id")
+        if isinstance(as_of_ms, bool) or not isinstance(as_of_ms, int):
+            raise TraderStoreError("bad_time")
+        if isinstance(stored_ms, bool) or not isinstance(stored_ms, int):
+            raise TraderStoreError("bad_time")
+        if not isinstance(body, Mapping):
+            raise TraderStoreError("snapshot_body")
+        try:
+            assert_no_forbidden(body)
+        except FilterError:
+            raise TraderStoreError("forbidden_field") from None
+        try:
+            text = json.dumps(
+                body,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=True,
+                allow_nan=False,
+            )
+        except (TypeError, ValueError):
+            raise TraderStoreError("snapshot_body") from None
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO market_snapshots(snapshot_id, as_of_ms, body, stored_ms)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(snapshot_id) DO UPDATE SET
+                    as_of_ms = excluded.as_of_ms,
+                    body = excluded.body,
+                    stored_ms = excluded.stored_ms
+                """,
+                (snapshot_id, as_of_ms, text, stored_ms),
+            )
+
+    def load_snapshot(self, snapshot_id: str) -> dict[str, object]:
+        """Return a stored snapshot body. Missing and forbidden rows are errors."""
+        conn = self._require_open()
+        if _SNAPSHOT_ID.fullmatch(snapshot_id) is None:
+            raise TraderStoreError("snapshot_id")
+        row = conn.execute(
+            "SELECT body FROM market_snapshots WHERE snapshot_id = ?",
+            (snapshot_id,),
+        ).fetchone()
+        if row is None:
+            raise TraderStoreError("snapshot_not_found")
+        try:
+            parsed = json.loads(str(row["body"]))
+        except json.JSONDecodeError:
+            raise TraderStoreError("snapshot_body") from None
+        if not isinstance(parsed, dict):
+            raise TraderStoreError("snapshot_body")
+        try:
+            assert_no_forbidden(parsed)
+        except FilterError:
+            raise TraderStoreError("forbidden_field") from None
+        return parsed
+
+    def _require_open(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise TraderStoreError("closed")
+        return self._conn
+
+
+def _refuse_jarvise_db(path: Path) -> Path:
+    if path.name.lower() == "jarvise.db":
+        raise TraderStoreError("refusing sqlite file named jarvise.db")
+    resolved = path.expanduser().resolve()
+    if resolved.name.lower() == "jarvise.db":
+        raise TraderStoreError("refusing sqlite file named jarvise.db")
+    return resolved
+
+
+def _checked_row(bar: object) -> tuple[object, ...]:
+    if not isinstance(bar, ClosedBar):
+        raise TraderStoreError("bad_bar")
+    if bar.source not in ALLOWED_STORE_SOURCES:
+        raise TraderStoreError("undeclared_source")
+    if bar.interval not in INTERVAL_MS:
+        raise TraderStoreError("undeclared_interval")
+    try:
+        symbol = require_symbol(bar.symbol)
+        open_time, close_time = require_bar_times(bar.open_time, bar.close_time)
+        open_text = decimal_text(bar.open)
+        high_text = decimal_text(bar.high)
+        low_text = decimal_text(bar.low)
+        close_text = decimal_text(bar.close)
+        volume_text = decimal_text(bar.volume)
+    except (SourceError, FilterError):
+        raise TraderStoreError("bad_bar") from None
+    if not ohlc_consistent(
+        Decimal(open_text),
+        Decimal(high_text),
+        Decimal(low_text),
+        Decimal(close_text),
+    ):
+        raise TraderStoreError("bad_price")
+    return (
+        bar.source,
+        symbol,
+        bar.interval,
+        open_time,
+        close_time,
+        open_text,
+        high_text,
+        low_text,
+        close_text,
+        volume_text,
+    )
+
+
+def _bar_from_row(row: sqlite3.Row) -> ClosedBar:
+    return ClosedBar(
+        source=str(row["source"]),
+        symbol=str(row["symbol"]),
+        interval=str(row["interval"]),
+        open_time=int(row["open_time"]),
+        close_time=int(row["close_time"]),
+        open=str(row["open"]),
+        high=str(row["high"]),
+        low=str(row["low"]),
+        close=str(row["close"]),
+        volume=str(row["volume"]),
+    )
