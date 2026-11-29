@@ -26,7 +26,7 @@ from jarvise_trader.sources import (
     require_source,
     require_symbol,
 )
-from jarvise_trader.store import ClosedBar, TraderStore
+from jarvise_trader.store import ClosedBar, TraderStore, TraderStoreError
 
 # One page is 1000 bars. Twenty pages is well above the catalog fetch length.
 MAX_PAGES = 20
@@ -137,7 +137,10 @@ def _cache_hit(
     expected: tuple[int, ...],
     now_ms: int,
 ) -> tuple[ClosedBar, ...] | None:
-    found = store.get_klines(source_id, symbol, interval, start_ms=expected[0], end_ms=expected[-1])
+    try:
+        found = store.get_klines(source_id, symbol, interval, start_ms=expected[0], end_ms=expected[-1])
+    except (TraderStoreError, ValueError, TypeError):
+        return None
     by_open = {bar.open_time: bar for bar in found}
     if any(open_time not in by_open for open_time in expected):
         return None

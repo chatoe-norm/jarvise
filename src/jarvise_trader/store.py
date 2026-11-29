@@ -532,13 +532,20 @@ def _checked_row(bar: object, observed_ms: int) -> tuple[object, ...]:
     )
 
 
+def _exact_ms(value: object) -> int:
+    """Accept only a Python int. Bools, floats, and text are not timestamps."""
+    if type(value) is not int:
+        raise TraderStoreError("bad_time")
+    return value
+
+
 def _bar_from_row(row: sqlite3.Row) -> ClosedBar:
     return ClosedBar(
         source=str(row["source"]),
         symbol=str(row["symbol"]),
         interval=str(row["interval"]),
-        open_time=int(row["open_time"]),
-        close_time=int(row["close_time"]),
+        open_time=_exact_ms(row["open_time"]),
+        close_time=_exact_ms(row["close_time"]),
         open=str(row["open"]),
         high=str(row["high"]),
         low=str(row["low"]),

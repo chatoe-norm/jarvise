@@ -12,7 +12,7 @@ from envguard import strip_forbidden_process_env
 from jarvise_trader.filter import FilteredMarket, FilterError, filter_market_payload
 from jarvise_trader.klines import fetch_closed_klines
 from jarvise_trader.snapshot import build_market_snapshot, persist_market_snapshot
-from jarvise_trader.store import ClosedBar, TraderStoreError, open_trader_store
+from jarvise_trader.store import ClosedBar, TraderStore, TraderStoreError, open_trader_store
 
 # 2023-11-14T00:00:00Z. Divisible by 1d, so every declared interval lines up.
 T0 = 1_699_920_000_000
@@ -168,6 +168,59 @@ def test_atomic_writer_refuses_a_shaped_forming_bar(tmp_path) -> None:
         )
     assert store.get_klines("binance_spot", "BTCUSDT", "4h") == ()
     assert _snapshot_count(store) == 0
+    store.close()
+
+
+def _plant_kline(store: TraderStore, open_time: object, close_time: object, close: str) -> None:
+    conn = store._conn
+    assert conn is not None
+    conn.execute(
+        """
+        INSERT INTO klines (
+            source, symbol, interval, open_time, close_time, open, high, low, close, volume
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        ("binance_spot", "BTCUSDT", "4h", open_time, close_time, "100", "110", "90", close, "3"),
+    )
+    conn.commit()
+
+
+def _fetch_one_4h(store: TraderStore, calls: list[int]) -> tuple[ClosedBar, ...]:
+    def transport(url: str, params: Mapping[str, str]) -> list[list[object]]:
+        del url, params
+        calls.append(1)
+        return [[T0, "10", "11", "9", "10", "5", T0 + STEP_4H - 1]]
+
+    return fetch_closed_klines(
+        "binance_spot",
+        "BTCUSDT",
+        "4h",
+        transport=transport,
+        now_ms=T0 + STEP_4H + 1,
+        store=store,
+        limit=1,
+    )
+
+
+def test_malformed_text_timestamp_is_a_cache_miss(tmp_path) -> None:
+    store = open_trader_store(tmp_path / "market.sqlite")
+    _plant_kline(store, T0, "not-a-time", "105")
+    calls: list[int] = []
+    bars = _fetch_one_4h(store, calls)
+    assert calls == [1]
+    assert bars[0].close == "10"
+    assert bars[0].close_time == T0 + STEP_4H - 1
+    store.close()
+
+
+def test_fractional_timestamp_is_a_cache_miss(tmp_path) -> None:
+    """A REAL close time must not be truncated into a closed bar and then served."""
+    store = open_trader_store(tmp_path / "market.sqlite")
+    _plant_kline(store, T0, float(T0 + STEP_4H - 1) + 0.5, "105")
+    calls: list[int] = []
+    bars = _fetch_one_4h(store, calls)
+    assert calls == [1]
+    assert bars[0].close == "10"
     store.close()
 
 
