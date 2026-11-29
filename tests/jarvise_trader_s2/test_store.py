@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 from envguard import strip_forbidden_process_env
@@ -145,6 +146,138 @@ def test_foreign_sqlite_user_version_stays_untouched(tmp_path) -> None:
     finally:
         check.close()
     assert names == ["notes"]
+
+
+def _foreign_with_marker(path: object, kind: str | None) -> bytes:
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY)")
+    if kind is not None:
+        conn.execute("INSERT INTO schema_meta (key, value) VALUES ('kind', ?)", (kind,))
+    conn.execute("PRAGMA user_version = 42")
+    conn.commit()
+    conn.close()
+    return Path(path).read_bytes()  # type: ignore[arg-type]
+
+
+def test_other_kind_and_missing_kind_are_refused(tmp_path) -> None:
+    from jarvise_trader.store import _require_trader_marker
+
+    other = tmp_path / "other.sqlite"
+    other_bytes = _foreign_with_marker(other, "other")
+    with pytest.raises(TraderStoreError, match="refusing_foreign_store"):
+        _require_trader_marker(other)
+    with pytest.raises(TraderStoreError, match="refusing_foreign_store"):
+        open_trader_store(other)
+    assert other.read_bytes() == other_bytes
+    missing = tmp_path / "missing.sqlite"
+    missing_bytes = _foreign_with_marker(missing, None)
+    with pytest.raises(TraderStoreError, match="refusing_foreign_store"):
+        _require_trader_marker(missing)
+    with pytest.raises(TraderStoreError, match="refusing_foreign_store"):
+        open_trader_store(missing)
+    assert missing.read_bytes() == missing_bytes
+    for path in (other, missing):
+        check = sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)
+        try:
+            version = check.execute("PRAGMA user_version").fetchone()
+            names = [row[0] for row in check.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+        finally:
+            check.close()
+        assert version is not None and version[0] == 42
+        assert set(names) == {"notes", "schema_meta"}
+
+
+def test_ensure_schema_refuses_a_different_kind_without_writing(tmp_path) -> None:
+    path = tmp_path / "market.sqlite"
+    store = open_trader_store(path)
+    conn = store._conn
+    assert conn is not None
+    conn.execute("UPDATE schema_meta SET value = 'other' WHERE key = 'kind'")
+    conn.execute("PRAGMA user_version = 42")
+    conn.commit()
+    before = path.read_bytes()
+    with pytest.raises(TraderStoreError, match="refusing_foreign_store"):
+        store.ensure_schema()
+    assert path.read_bytes() == before
+    kind = conn.execute("SELECT value FROM schema_meta WHERE key = 'kind'").fetchone()
+    version = conn.execute("PRAGMA user_version").fetchone()
+    assert kind is not None and kind[0] == "other"
+    assert version is not None and version[0] == 42
+    store.close()
+
+
+def test_ensure_schema_refuses_schema_meta_without_a_kind_row(tmp_path) -> None:
+    path = tmp_path / "market.sqlite"
+    store = open_trader_store(path)
+    conn = store._conn
+    assert conn is not None
+    conn.execute("DELETE FROM schema_meta WHERE key = 'kind'")
+    conn.execute("PRAGMA user_version = 42")
+    conn.commit()
+    before = path.read_bytes()
+    with pytest.raises(TraderStoreError, match="refusing_foreign_store"):
+        store.ensure_schema()
+    assert path.read_bytes() == before
+    kind = conn.execute("SELECT value FROM schema_meta WHERE key = 'kind'").fetchone()
+    version = conn.execute("PRAGMA user_version").fetchone()
+    assert kind is None
+    assert version is not None and version[0] == 42
+    store.close()
+
+
+def test_swapped_file_between_probe_and_open_is_not_written(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "market.sqlite"
+    ready = open_trader_store(path)
+    ready.close()
+    foreign = tmp_path / "foreign.sqlite"
+    conn = sqlite3.connect(foreign)
+    conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY)")
+    conn.execute("PRAGMA user_version = 42")
+    conn.commit()
+    conn.close()
+    foreign_bytes = foreign.read_bytes()
+
+    def swap(target: object) -> None:
+        os.replace(foreign, target)
+
+    monkeypatch.setattr("jarvise_trader.store._before_writable_open", swap)
+    with pytest.raises(TraderStoreError, match="refusing_foreign_store"):
+        open_trader_store(path)
+    assert path.read_bytes() == foreign_bytes
+    check = sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)
+    try:
+        version = check.execute("PRAGMA user_version").fetchone()
+        names = [row[0] for row in check.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    finally:
+        check.close()
+    assert version is not None and version[0] == 42
+    assert names == ["notes"]
+
+
+def test_foreign_wal_sidecars_stay_unchanged(tmp_path) -> None:
+    path = tmp_path / "other.sqlite"
+    held = sqlite3.connect(path)
+    mode = held.execute("PRAGMA journal_mode=WAL").fetchone()
+    assert mode is not None and mode[0] == "wal"
+    held.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY)")
+    held.execute("INSERT INTO notes (id) VALUES (1)")
+    held.execute("PRAGMA user_version = 42")
+    held.commit()
+
+    def snapshot() -> dict[str, bytes]:
+        return {item.name: item.read_bytes() for item in tmp_path.iterdir()}
+
+    before = snapshot()
+    assert any(name.startswith("other.sqlite-") for name in before)
+    with pytest.raises(TraderStoreError, match="refusing_foreign_store"):
+        open_trader_store(path)
+    assert snapshot() == before
+    version = held.execute("PRAGMA user_version").fetchone()
+    assert version is not None and version[0] == 42
+    held.close()
 
 
 def test_hard_link_is_refused_without_writing(tmp_path) -> None:

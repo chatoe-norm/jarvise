@@ -10,8 +10,10 @@ database and does not create partner or account tables.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
+import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
@@ -113,25 +115,94 @@ def open_trader_store(path: str | Path) -> TraderStore:
     _refuse_store_name(given)
     resolved = given.expanduser().resolve()
     _refuse_store_name(resolved)
-    if resolved.exists() and resolved.is_file():
-        info = resolved.stat()
-        if info.st_nlink > 1:
-            raise TraderStoreError("refusing_hard_link")
-        if info.st_size > 0:
-            _require_trader_marker(resolved)
-    resolved.parent.mkdir(parents=True, exist_ok=True)
+    if resolved.exists():
+        return _open_existing(resolved)
+    return _create_new(resolved)
+
+
+def _before_writable_open(path: Path) -> None:
+    """Test hook between the marker probe and the writable open."""
+    del path
+
+
+def _create_new(resolved: Path) -> TraderStore:
     try:
-        conn = sqlite3.connect(resolved)
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(resolved, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    except OSError:
+        raise TraderStoreError("unable to open trader store") from None
+    try:
+        created = os.fstat(fd)
+        conn = _connect_verified(resolved, created)
+    finally:
+        os.close(fd)
+    return _finish_open(conn, resolved)
+
+
+def _open_existing(resolved: Path) -> TraderStore:
+    if not resolved.is_file():
+        raise TraderStoreError("unable to open trader store")
+    try:
+        before = os.stat(resolved, follow_symlinks=False)
+    except OSError:
+        raise TraderStoreError("unable to open trader store") from None
+    if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode):
+        raise TraderStoreError("unable to open trader store")
+    if before.st_nlink > 1:
+        raise TraderStoreError("refusing_hard_link")
+    if before.st_size > 0:
+        _require_trader_marker(resolved)
+    _before_writable_open(resolved)
+    try:
+        fd = os.open(resolved, os.O_RDWR | os.O_NOFOLLOW)
+    except OSError:
+        raise TraderStoreError("refusing_foreign_store") from None
+    try:
+        opened = os.fstat(fd)
+        if not _same_identity(before, opened):
+            raise TraderStoreError("refusing_foreign_store")
+        conn = _connect_verified(resolved, opened)
+    finally:
+        os.close(fd)
+    return _finish_open(conn, resolved)
+
+
+def _connect_verified(path: Path, opened: os.stat_result) -> sqlite3.Connection:
+    """Open ``path`` only when it is still the inode in ``opened``."""
+    try:
+        conn = sqlite3.connect(path)
     except sqlite3.Error:
         raise TraderStoreError("unable to open trader store") from None
+    try:
+        current = os.stat(path, follow_symlinks=False)
+    except OSError:
+        conn.close()
+        raise TraderStoreError("refusing_foreign_store") from None
+    if not _same_identity(opened, current):
+        conn.close()
+        raise TraderStoreError("refusing_foreign_store")
+    return conn
+
+
+def _finish_open(conn: sqlite3.Connection, path: Path) -> TraderStore:
     conn.row_factory = sqlite3.Row
-    store = TraderStore(conn, resolved)
+    store = TraderStore(conn, path)
     try:
         store.ensure_schema()
     except Exception:
         conn.close()
         raise
     return store
+
+
+def _same_identity(before: os.stat_result, after: os.stat_result) -> bool:
+    return (
+        stat.S_ISREG(after.st_mode)
+        and after.st_dev == before.st_dev
+        and after.st_ino == before.st_ino
+        and after.st_nlink == before.st_nlink
+        and after.st_nlink <= 1
+    )
 
 
 class TraderStore:
@@ -155,9 +226,15 @@ class TraderStore:
 
     def ensure_schema(self) -> None:
         conn = self._require_open()
+        if _has_user_objects(conn):
+            row = _kind_row(conn)
+            if row is None or row[0] != "hermes_trader_market":
+                raise TraderStoreError("refusing_foreign_store")
         conn.executescript(_SCHEMA)
         row = conn.execute("SELECT value FROM schema_meta WHERE key = 'kind'").fetchone()
-        if row is None:
+        if row is None or row[0] != "hermes_trader_market":
+            if row is not None:
+                raise TraderStoreError("refusing_foreign_store")
             conn.execute("INSERT INTO schema_meta(key, value) VALUES('kind', 'hermes_trader_market')")
             conn.execute(
                 "INSERT INTO schema_meta(key, value) VALUES('version', '1') ON CONFLICT(key) DO NOTHING"
@@ -332,10 +409,32 @@ def _refuse_store_name(path: Path) -> None:
         raise TraderStoreError("refusing_db_suffix")
 
 
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+
+
 def _require_trader_marker(path: Path) -> None:
-    """Read-only check. A miss refuses before any writable connection."""
+    """Refuse a foreign file without creating SQLite sidecars.
+
+    WAL databases and files that already have a journal sidecar are refused
+    from the header and directory listing. Anything else is read with
+    ``immutable=1``, which does not create ``-wal``, ``-shm``, or ``-journal``.
+    """
     try:
-        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+        with path.open("rb") as handle:
+            header = handle.read(100)
+    except OSError:
+        raise TraderStoreError("refusing_foreign_store") from None
+    if len(header) < 100 or not header.startswith(_SQLITE_MAGIC):
+        raise TraderStoreError("refusing_foreign_store")
+    # File-format write/read version 2 is WAL. Opening it can create sidecars.
+    if header[18] == 2 or header[19] == 2:
+        raise TraderStoreError("refusing_foreign_store")
+    text = os.fspath(path)
+    for suffix in ("-wal", "-shm", "-journal"):
+        if os.path.exists(text + suffix):
+            raise TraderStoreError("refusing_foreign_store")
+    try:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)
     except sqlite3.Error:
         raise TraderStoreError("refusing_foreign_store") from None
     try:
@@ -347,6 +446,36 @@ def _require_trader_marker(path: Path) -> None:
             raise TraderStoreError("refusing_foreign_store")
     finally:
         conn.close()
+
+
+def _has_user_objects(conn: sqlite3.Connection) -> bool:
+    try:
+        row = conn.execute(
+            """
+            SELECT 1 FROM sqlite_master
+            WHERE name NOT LIKE 'sqlite_%'
+              AND type IN ('table', 'index', 'view', 'trigger')
+            LIMIT 1
+            """
+        ).fetchone()
+    except sqlite3.Error:
+        raise TraderStoreError("refusing_foreign_store") from None
+    return row is not None
+
+
+def _kind_row(conn: sqlite3.Connection) -> sqlite3.Row | tuple[object, ...] | None:
+    try:
+        found = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'"
+        ).fetchone()
+    except sqlite3.Error:
+        raise TraderStoreError("refusing_foreign_store") from None
+    if found is None:
+        return None
+    try:
+        return conn.execute("SELECT value FROM schema_meta WHERE key = 'kind'").fetchone()
+    except sqlite3.Error:
+        raise TraderStoreError("refusing_foreign_store") from None
 
 
 def _require_observed_ms(observed_ms: object) -> int:
