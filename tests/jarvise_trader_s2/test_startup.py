@@ -49,13 +49,22 @@ def test_clean_mapping_passes() -> None:
             "HERMES_TRADER_MODE": "off",
             "HERMES_EGRESS_ALLOW": "openrouter.ai:443",
             "OPENROUTER_API_KEY_AGENTS": SECRET,
-            "TELEGRAM_BOT_TOKEN_FILE": SECRET,
             "XBINANCE_API_KEY": SECRET,
         }
     )
     assert result.ok is True
     assert result.offending_names == ()
     assert SECRET not in repr(result)
+
+
+def test_token_file_names_are_offending() -> None:
+    result = check_trader_process_env({"TELEGRAM_BOT_TOKEN_FILE": SECRET, "PATH": "/usr/bin"})
+    assert result.ok is False
+    assert result.offending_names == ("TELEGRAM_BOT_TOKEN_FILE",)
+    assert SECRET not in repr(result)
+    custom = check_trader_process_env({"ACME_TOKEN_FILE": SECRET})
+    assert custom.offending_names == ("ACME_TOKEN_FILE",)
+    assert SECRET not in repr(custom)
 
 
 @pytest.mark.parametrize(
