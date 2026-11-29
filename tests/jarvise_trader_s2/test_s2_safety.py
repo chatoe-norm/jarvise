@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Mapping
 
 import pytest
@@ -10,7 +11,7 @@ from envguard import strip_forbidden_process_env
 
 from jarvise_trader.filter import FilteredMarket, FilterError, filter_market_payload
 from jarvise_trader.klines import fetch_closed_klines
-from jarvise_trader.snapshot import build_market_snapshot
+from jarvise_trader.snapshot import build_market_snapshot, persist_market_snapshot
 from jarvise_trader.store import ClosedBar, TraderStoreError, open_trader_store
 
 # 2023-11-14T00:00:00Z. Divisible by 1d, so every declared interval lines up.
@@ -180,6 +181,54 @@ def test_allowlist_matches_market_snapshot_body() -> None:
     ]
     assert pivots
     assert all(set(item) == PIVOT_BODY_KEYS for item in pivots)
+
+
+def test_persist_rolls_back_when_a_kline_write_fails(tmp_path) -> None:
+    store = open_trader_store(tmp_path / "market.sqlite")
+    step = 3_600_000
+    built = build_market_snapshot(
+        filter_market_payload(
+            {
+                "as_of_ms": T0 + step,
+                "series": [
+                    {
+                        "source": "binance_spot",
+                        "symbol": "BTCUSDT",
+                        "interval": "1h",
+                        "bars": [
+                            {
+                                "open_time": T0,
+                                "close_time": T0 + step - 1,
+                                "open": "10",
+                                "high": "11",
+                                "low": "9",
+                                "close": "10",
+                                "volume": "1",
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+    )
+    conn = store._conn
+    assert conn is not None
+    conn.execute(
+        """
+        CREATE TRIGGER kline_fail BEFORE INSERT ON klines
+        BEGIN
+            SELECT RAISE(ABORT, 'injected');
+        END
+        """
+    )
+    conn.commit()
+    with pytest.raises(sqlite3.Error, match="injected"):
+        persist_market_snapshot(store, built, stored_ms=1)
+    snapshots = conn.execute("SELECT COUNT(*) FROM market_snapshots").fetchone()
+    klines = conn.execute("SELECT COUNT(*) FROM klines").fetchone()
+    assert snapshots is not None and snapshots[0] == 0
+    assert klines is not None and klines[0] == 0
+    store.close()
 
 
 def _empty_snapshot_body() -> dict[str, object]:

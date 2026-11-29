@@ -67,6 +67,14 @@ ON CONFLICT(source, symbol, interval, open_time) DO UPDATE SET
     close = excluded.close,
     volume = excluded.volume
 """
+_UPSERT_SNAPSHOT = """
+INSERT INTO market_snapshots(snapshot_id, as_of_ms, body, stored_ms)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(snapshot_id) DO UPDATE SET
+    as_of_ms = excluded.as_of_ms,
+    body = excluded.body,
+    stored_ms = excluded.stored_ms
+"""
 
 
 class TraderStoreError(ValueError):
@@ -209,42 +217,29 @@ class TraderStore:
         stored_ms: int,
     ) -> None:
         """Upsert a snapshot document. Forbidden fields are not written."""
+        text = _snapshot_text(snapshot_id, as_of_ms, body, stored_ms)
         conn = self._require_open()
-        if _SNAPSHOT_ID.fullmatch(snapshot_id) is None:
-            raise TraderStoreError("snapshot_id")
-        if isinstance(as_of_ms, bool) or not isinstance(as_of_ms, int):
-            raise TraderStoreError("bad_time")
-        if isinstance(stored_ms, bool) or not isinstance(stored_ms, int):
-            raise TraderStoreError("bad_time")
-        if not isinstance(body, Mapping):
-            raise TraderStoreError("snapshot_body")
-        try:
-            assert_no_forbidden(body)
-        except FilterError:
-            raise TraderStoreError("forbidden_field") from None
-        _require_snapshot_body(body)
-        try:
-            text = json.dumps(
-                body,
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=True,
-                allow_nan=False,
-            )
-        except (TypeError, ValueError):
-            raise TraderStoreError("snapshot_body") from None
         with conn:
-            conn.execute(
-                """
-                INSERT INTO market_snapshots(snapshot_id, as_of_ms, body, stored_ms)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(snapshot_id) DO UPDATE SET
-                    as_of_ms = excluded.as_of_ms,
-                    body = excluded.body,
-                    stored_ms = excluded.stored_ms
-                """,
-                (snapshot_id, as_of_ms, text, stored_ms),
-            )
+            conn.execute(_UPSERT_SNAPSHOT, (snapshot_id, as_of_ms, text, stored_ms))
+
+    def write_snapshot_and_klines(
+        self,
+        snapshot_id: str,
+        as_of_ms: int,
+        body: Mapping[str, object],
+        stored_ms: int,
+        bars: Sequence[ClosedBar],
+    ) -> None:
+        """Write one snapshot and its klines in a single transaction."""
+        text = _snapshot_text(snapshot_id, as_of_ms, body, stored_ms)
+        if isinstance(bars, (str, bytes)) or not isinstance(bars, Sequence):
+            raise TraderStoreError("bars_type")
+        checked = tuple(_checked_row(bar) for bar in bars)
+        conn = self._require_open()
+        with conn:
+            conn.execute(_UPSERT_SNAPSHOT, (snapshot_id, as_of_ms, text, stored_ms))
+            for row in checked:
+                conn.execute(_UPSERT_KLINE, row)
 
     def load_snapshot(self, snapshot_id: str) -> dict[str, object]:
         """Return a stored snapshot body. Missing and forbidden rows are errors."""
@@ -274,6 +269,37 @@ class TraderStore:
         if self._conn is None:
             raise TraderStoreError("closed")
         return self._conn
+
+
+def _snapshot_text(
+    snapshot_id: str,
+    as_of_ms: int,
+    body: Mapping[str, object],
+    stored_ms: int,
+) -> str:
+    if _SNAPSHOT_ID.fullmatch(snapshot_id) is None:
+        raise TraderStoreError("snapshot_id")
+    if isinstance(as_of_ms, bool) or not isinstance(as_of_ms, int):
+        raise TraderStoreError("bad_time")
+    if isinstance(stored_ms, bool) or not isinstance(stored_ms, int):
+        raise TraderStoreError("bad_time")
+    if not isinstance(body, Mapping):
+        raise TraderStoreError("snapshot_body")
+    try:
+        assert_no_forbidden(body)
+    except FilterError:
+        raise TraderStoreError("forbidden_field") from None
+    _require_snapshot_body(body)
+    try:
+        return json.dumps(
+            body,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError):
+        raise TraderStoreError("snapshot_body") from None
 
 
 def _require_snapshot_body(body: object) -> None:

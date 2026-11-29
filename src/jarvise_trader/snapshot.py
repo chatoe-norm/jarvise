@@ -153,12 +153,19 @@ def series_from_bars(bars: Sequence[ClosedBar]) -> FilteredSeries:
 
 
 def persist_market_snapshot(store: TraderStore, snapshot: MarketSnapshot, *, stored_ms: int) -> str:
-    """Write the snapshot document and its closed bars into the trader store."""
+    """Write the snapshot document and its closed bars in one transaction."""
     if not isinstance(snapshot, MarketSnapshot):
         raise SnapshotError("market_type")
-    store.save_snapshot(snapshot.snapshot_id, snapshot.as_of_ms, snapshot.body(), stored_ms)
+    bars: list[ClosedBar] = []
     for series in snapshot.series:
-        store.upsert_klines(tuple(_closed_from_filtered(series, bar) for bar in series.bars))
+        bars.extend(_closed_from_filtered(series, bar) for bar in series.bars)
+    store.write_snapshot_and_klines(
+        snapshot.snapshot_id,
+        snapshot.as_of_ms,
+        snapshot.body(),
+        stored_ms,
+        bars,
+    )
     return snapshot.snapshot_id
 
 
