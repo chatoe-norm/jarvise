@@ -21,7 +21,7 @@ from jarvise_trader.sources import (
     assert_public_request,
     bars_required,
     closed_window,
-    require_bar_times,
+    require_closed_bar,
     require_interval,
     require_source,
     require_symbol,
@@ -123,8 +123,11 @@ def _cache_hit(
     if any(open_time not in by_open for open_time in expected):
         return None
     bars = tuple(by_open[open_time] for open_time in expected)
-    if any(bar.close_time >= now_ms for bar in bars):
-        return None
+    for bar in bars:
+        try:
+            require_closed_bar(bar.open_time, bar.close_time, interval, now_ms)
+        except SourceError:
+            return None
     return bars
 
 
@@ -155,7 +158,13 @@ def _fetch_pages(
         for row in rows:
             bar = _parse_row(source.source_id, symbol, interval, row)
             last_open = bar.open_time
-            if bar.close_time >= now_ms or bar.open_time not in wanted:
+            try:
+                require_closed_bar(bar.open_time, bar.close_time, interval, now_ms)
+            except SourceError as exc:
+                if str(exc) == "bar_not_closed":
+                    continue
+                raise KlineError(str(exc)) from None
+            if bar.open_time not in wanted:
                 continue
             previous = collected.get(bar.open_time)
             if previous is not None and previous != bar:
@@ -202,9 +211,9 @@ def _parse_row(source_id: str, symbol: str, interval: str, row: object) -> Close
     if isinstance(row, (str, bytes)) or not isinstance(row, Sequence) or len(row) < 7:
         raise KlineError("malformed kline row")
     try:
-        open_time, close_time = require_bar_times(_ms_field(row[0]), _ms_field(row[6]))
-    except SourceError:
-        raise KlineError("bad_time") from None
+        open_time, close_time = require_closed_bar(_ms_field(row[0]), _ms_field(row[6]), interval)
+    except SourceError as exc:
+        raise KlineError(str(exc)) from None
     try:
         prices = tuple(decimal_text(row[index]) for index in range(1, 6))
     except FilterError:

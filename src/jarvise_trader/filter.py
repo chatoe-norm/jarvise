@@ -21,7 +21,7 @@ from jarvise_trader.sources import (
     SOURCE_LABELS,
     SourceError,
     label_for,
-    require_bar_times,
+    require_closed_bar,
     require_interval,
     require_symbol,
 )
@@ -373,11 +373,9 @@ def _parse_bars(
                 raise FilterError("bad_time")
             close_raw = open_time + require_interval(interval) - 1
         try:
-            opened, closed = require_bar_times(open_time, close_raw)
-        except SourceError:
-            raise FilterError("bad_time") from None
-        if closed >= as_of:
-            raise FilterError("open_bar")
+            opened, closed = require_closed_bar(open_time, close_raw, interval, as_of)
+        except SourceError as exc:
+            raise FilterError(str(exc)) from None
         open_price = Decimal(decimal_text(item.get("open")))
         high = Decimal(decimal_text(item.get("high")))
         low = Decimal(decimal_text(item.get("low")))

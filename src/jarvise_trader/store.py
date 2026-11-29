@@ -21,7 +21,7 @@ from jarvise_trader.sources import (
     ALLOWED_STORE_SOURCES,
     INTERVAL_MS,
     SourceError,
-    require_bar_times,
+    require_closed_bar,
     require_symbol,
 )
 
@@ -276,13 +276,18 @@ def _checked_row(bar: object) -> tuple[object, ...]:
         raise TraderStoreError("undeclared_interval")
     try:
         symbol = require_symbol(bar.symbol)
-        open_time, close_time = require_bar_times(bar.open_time, bar.close_time)
+        open_time, close_time = require_closed_bar(bar.open_time, bar.close_time, bar.interval)
         open_text = decimal_text(bar.open)
         high_text = decimal_text(bar.high)
         low_text = decimal_text(bar.low)
         close_text = decimal_text(bar.close)
         volume_text = decimal_text(bar.volume)
-    except (SourceError, FilterError):
+    except SourceError as exc:
+        code = str(exc)
+        if code in {"misaligned_open", "bad_close_time"}:
+            raise TraderStoreError(code) from None
+        raise TraderStoreError("bad_bar") from None
+    except FilterError:
         raise TraderStoreError("bad_bar") from None
     if not ohlc_consistent(
         Decimal(open_text),

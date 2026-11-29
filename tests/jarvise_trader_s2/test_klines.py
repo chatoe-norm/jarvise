@@ -163,7 +163,7 @@ def test_closed_bar_is_cached_and_open_bar_is_not(tmp_path) -> None:
     store.close()
 
 
-def test_in_window_row_still_open_is_not_cached(tmp_path) -> None:
+def test_in_window_row_with_a_short_close_is_rejected(tmp_path) -> None:
     step = _step("1h")
     expected = _window(NOW, "1h", 2)
 
@@ -174,21 +174,19 @@ def test_in_window_row_still_open_is_not_cached(tmp_path) -> None:
             _row(expected[1], step, close_time=NOW),
         ]
 
-    transport = Transport(rows_for)
     store = open_trader_store(tmp_path / "market.sqlite")
-    bars = fetch_closed_klines(
-        "binance_spot",
-        "BTCUSDT",
-        "1h",
-        transport=transport,
-        now_ms=NOW,
-        store=store,
-        limit=2,
-    )
-    assert [bar.open_time for bar in bars] == [expected[0]]
-    cached = store.get_klines("binance_spot", "BTCUSDT", "1h")
-    assert [bar.open_time for bar in cached] == [expected[0]]
-    assert all(bar.close_time < NOW for bar in cached)
+    with pytest.raises(KlineError, match="bad_close_time"):
+        fetch_closed_klines(
+            "binance_spot",
+            "BTCUSDT",
+            "1h",
+            transport=Transport(rows_for),
+            now_ms=NOW,
+            store=store,
+            limit=2,
+        )
+    assert store.get_klines("binance_spot", "BTCUSDT", "1h") == ()
+    store.close()
 
 
 def test_cache_live_prices_true_still_drops_the_open_candle(tmp_path) -> None:
@@ -228,7 +226,17 @@ def test_partial_and_unclosed_cache_refetch(tmp_path) -> None:
     def cached(open_time: int, close_time: int) -> ClosedBar:
         return ClosedBar("binance_spot", "BTCUSDT", "1h", open_time, close_time, "1", "1", "1", "1", "1")
 
-    store.upsert_klines([cached(expected[0], NOW), cached(expected[1], expected[1] + step - 1)])
+    store.upsert_klines([cached(expected[1], expected[1] + step - 1)])
+    assert store._conn is not None
+    store._conn.execute(
+        """
+        INSERT INTO klines (
+            source, symbol, interval, open_time, close_time, open, high, low, close, volume
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        ("binance_spot", "BTCUSDT", "1h", expected[0], NOW, "1", "1", "1", "1", "1"),
+    )
+    store._conn.commit()
     transport = _serve("1h")
     bars = fetch_closed_klines(
         "binance_spot",
@@ -371,7 +379,7 @@ def test_duplicate_rows_and_stuck_cursor(tmp_path) -> None:
 
     def stuck(url: str, params: Mapping[str, str]) -> list[list[object]]:
         del url, params
-        return [[0, "1", "1", "1", "1", "1", 1]]
+        return [[0, "1", "1", "1", "1", "1", step - 1]]
 
     assert (
         fetch_closed_klines(
@@ -394,8 +402,8 @@ def test_too_many_pages(monkeypatch: pytest.MonkeyPatch) -> None:
         del url
         cursor = int(params["startTime"])
         ask = int(params["limit"])
-        # A full page that never leaves this open time, so the window is not filled.
-        return [_row(cursor, step, close_time=NOW) for _ in range(ask)]
+        # A full page of one closed open, so the window is not filled in one page.
+        return [_row(cursor, step) for _ in range(ask)]
 
     with pytest.raises(KlineError, match="too many kline pages") as exc:
         fetch_closed_klines(
@@ -432,9 +440,13 @@ def test_malformed_rows_hide_payloads() -> None:
     with pytest.raises(KlineError, match="malformed kline row"):
         fetch_closed_klines("binance_spot", "BTCUSDT", "1h", transport=Transport(short), now_ms=NOW, limit=1)
 
+    step = _step("1h")
+    open_time = _window(NOW, "1h", 1)[0]
+    close_time = open_time + step - 1
+
     def priced(url: str, params: Mapping[str, str]) -> list[list[object]]:
         del url, params
-        return [[NOW, SECRET, "1", "1", "1", "1", NOW + 1]]
+        return [[open_time, SECRET, "1", "1", "1", "1", close_time]]
 
     with pytest.raises(KlineError, match="kline price rejected") as price:
         fetch_closed_klines("binance_spot", "BTCUSDT", "1h", transport=Transport(priced), now_ms=NOW, limit=1)
@@ -442,7 +454,7 @@ def test_malformed_rows_hide_payloads() -> None:
 
     def inverted(url: str, params: Mapping[str, str]) -> list[list[object]]:
         del url, params
-        return [[1_600_000_000_000, "2", "1", "2", "2", "1", 1_600_000_000_001]]
+        return [[open_time, "2", "1", "2", "2", "1", close_time]]
 
     with pytest.raises(KlineError, match="bad_price"):
         fetch_closed_klines(
@@ -451,7 +463,7 @@ def test_malformed_rows_hide_payloads() -> None:
 
     def open_outside(url: str, params: Mapping[str, str]) -> list[list[object]]:
         del url, params
-        return [[1_600_000_000_000, "50", "12", "9", "10", "1", 1_600_000_000_001]]
+        return [[open_time, "50", "12", "9", "10", "1", close_time]]
 
     with pytest.raises(KlineError, match="bad_price") as opened:
         fetch_closed_klines(
@@ -461,7 +473,7 @@ def test_malformed_rows_hide_payloads() -> None:
 
     def close_outside(url: str, params: Mapping[str, str]) -> list[list[object]]:
         del url, params
-        return [[1_600_000_000_000, "10", "12", "9", "50", "1", 1_600_000_000_001]]
+        return [[open_time, "10", "12", "9", "50", "1", close_time]]
 
     with pytest.raises(KlineError, match="bad_price") as closed:
         fetch_closed_klines(

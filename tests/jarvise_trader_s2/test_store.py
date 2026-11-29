@@ -30,7 +30,7 @@ def _bar(
     source: str = "binance_spot",
     symbol: str = "BTCUSDT",
     interval: str = "1h",
-    open_time: int = 1_700_000_000_000,
+    open_time: int = 1_699_920_000_000,
     open_price: str = "10",
     close: str = "10",
     high: str = "12",
@@ -155,7 +155,7 @@ def test_upsert_rolls_back_the_batch(tmp_path) -> None:
 
 def test_get_klines_filters_by_source_and_time(tmp_path) -> None:
     store = open_trader_store(tmp_path / "market.sqlite")
-    first = 1_700_000_000_000
+    first = 1_699_920_000_000
     step = 3_600_000
     bars = [
         _bar(open_time=first),

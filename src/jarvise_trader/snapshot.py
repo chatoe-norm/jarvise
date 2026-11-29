@@ -25,6 +25,7 @@ from jarvise_trader.sources import (
     bars_required,
     label_for,
     pivot_n_for,
+    require_closed_bar,
     require_interval,
     require_symbol,
 )
@@ -176,8 +177,10 @@ def _merge(series_list: Sequence[FilteredSeries], as_of: int) -> tuple[FilteredS
         meta[key] = (series.venue, series.price_kind)
         bucket = grouped.setdefault(key, {})
         for bar in series.bars:
-            if bar.close_time >= as_of:
-                raise SnapshotError("open_bar")
+            try:
+                require_closed_bar(bar.open_time, bar.close_time, series.interval, as_of)
+            except SourceError as exc:
+                raise SnapshotError(str(exc)) from None
             previous = bucket.get(bar.open_time)
             if previous is not None and previous != bar:
                 raise SnapshotError("bar_conflict")

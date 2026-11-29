@@ -137,6 +137,33 @@ def require_bar_times(open_time: object, close_time: object) -> tuple[int, int]:
     return open_time, close_time
 
 
+def require_closed_bar(
+    open_time: object,
+    close_time: object,
+    interval: str,
+    as_of_ms: int | None = None,
+) -> tuple[int, int]:
+    """Require one interval-aligned bar.
+
+    ``open_time`` sits on the interval grid and ``close_time`` is the last
+    millisecond of that bar. When ``as_of_ms`` is set, the bar must already
+    be closed (``open_time + step <= as_of_ms``). Omit ``as_of_ms`` to check
+    shape only. Reasons are fixed codes and do not include the times.
+    """
+    step = require_interval(interval)
+    opened, closed = require_bar_times(open_time, close_time)
+    if opened % step != 0:
+        raise SourceError("misaligned_open")
+    if closed != opened + step - 1:
+        raise SourceError("bad_close_time")
+    if as_of_ms is not None:
+        if isinstance(as_of_ms, bool) or not isinstance(as_of_ms, int) or as_of_ms < 0:
+            raise SourceError("bad_time")
+        if opened + step > as_of_ms:
+            raise SourceError("bar_not_closed")
+    return opened, closed
+
+
 def label_for(source_id: str) -> tuple[str, str]:
     """Return ``(venue, price_kind)`` for a declared id or the spot ledger label."""
     try:
