@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from dataclasses import replace
@@ -10,23 +11,30 @@ from types import SimpleNamespace
 
 import pytest
 from tests.jarvise_trader_s1.locked_defaults import clear_live_env
+from tests.test_assist import FakeFutures, _ms_bangkok, _seed_analysis
 
+from jarvise_assist.signals import run_assist_morning, scan_signal_candidates
 from jarvise_assist.sizing import SizedSignal
 from jarvise_assist.store import insert_signal
 from jarvise_ingest.db import open_db, upsert_market_technicals
 from jarvise_trader.coin_trend_gates import (
+    FOUR_H_MS,
     ONE_H_MS,
     OhlcBars,
     OpenBook,
     TrendCard,
     _zone_edge,
+    bar_limit,
     blank_metrics,
     evaluate_cards,
     gate_config,
     load_1h_ohlc,
+    load_4h_ohlc,
+    metric_bar_limit,
     read_open_book,
     shadow_log_scan,
     shadow_metrics,
+    structure_label,
 )
 from jarvise_trader.indicators import atr, ema
 from jarvise_trader.settings import load_trader_settings
@@ -598,14 +606,14 @@ def test_open_book_reads_local_rows_without_double_counting(tmp_path) -> None:
             {
                 "quick": [{"symbol": "ETHUSDT", "risk_usdt": 5}, {"symbol": "BTCUSDT", "risk_usdt": 99}],
                 "real": [{"symbol": "XRPUSDT", "loss_at_stop": 7}],
-                "signal": [{"symbol": "ADAUSDT"}],
+                "signal": [{"symbol": "ADAUSDT", "side": "long", "loss_at_stop": 4}],
             }
         ),
         [SimpleNamespace(symbol="BTCUSDT", risk_usdt=Decimal("10"))],
         now_ms=1,
     )
     assert known is not None and known.risk_known is True
-    assert known.open_risk_usdt == Decimal("22")
+    assert known.open_risk_usdt == Decimal("26")
     assert "ADAUSDT" in known.symbols
 
     null_risk = read_open_book(
@@ -685,7 +693,7 @@ def test_open_book_reads_local_rows_without_double_counting(tmp_path) -> None:
     conn.commit()
     stored = read_open_book(conn, [SimpleNamespace(symbol="BTCUSDT", risk_usdt=Decimal("1"))], now_ms=now)
     assert stored is not None and stored.risk_known is True
-    assert stored.open_risk_usdt == Decimal("8")
+    assert stored.open_risk_usdt == Decimal("58")
     assert "ADAUSDT" in stored.symbols
     assert "DOGEUSDT" not in stored.symbols
     assert "ETHUSDT" in stored.symbols
@@ -826,3 +834,456 @@ def test_a_log_field_crash_still_logs_the_verdict(
     assert set(line["null_reasons"].values()) == {"compute_failed"}
     assert set(lines[0]["null_reasons"].values()) == {"compute_failed"}
     assert blank_metrics().atr_ratio is None
+
+
+_GATE_KEYS = (
+    "adx",
+    "atr",
+    "codes",
+    "confidence",
+    "ema50",
+    "ema_slope",
+    "gated_leverage",
+    "gated_stop",
+    "minus_di",
+    "passed",
+    "plus_di",
+    "score",
+    "side",
+    "sr_level",
+    "structure",
+    "symbol",
+)
+
+
+def _lines(caplog: pytest.LogCaptureFixture) -> list[dict[str, object]]:
+    return [
+        json.loads(record.message.removeprefix("coin_trend_gates "))
+        for record in caplog.records
+        if record.message.startswith("coin_trend_gates {")
+    ]
+
+
+def _closed_rows(
+    symbol: str,
+    timeframe: str,
+    bar_ms: int,
+    count: int,
+    now: int,
+    *,
+    high: list[float],
+    low: list[float],
+    close: list[float],
+) -> list[dict[str, object]]:
+    last_open = now - bar_ms
+    start = last_open - (count - 1) * bar_ms
+    rows: list[dict[str, object]] = []
+    for index in range(count):
+        rows.append(
+            {
+                "symbol": symbol,
+                "timestamp": start + index * bar_ms,
+                "timeframe": timeframe,
+                "open": close[index],
+                "high": high[index],
+                "low": low[index],
+                "close": close[index],
+                "volume": 1.0,
+            }
+        )
+    return rows
+
+
+def _flat_rows(symbol: str, timeframe: str, bar_ms: int, count: int, now: int) -> list[dict[str, object]]:
+    return _closed_rows(
+        symbol,
+        timeframe,
+        bar_ms,
+        count,
+        now,
+        high=[11.0] * count,
+        low=[9.0] * count,
+        close=[10.0] * count,
+    )
+
+
+def _hour_swing_rows(symbol: str, now: int, count: int = 40) -> list[dict[str, object]]:
+    low = [5.0] * count
+    low[20] = 1.0
+    high = [value + 2.0 for value in low]
+    close = [value + 1.0 for value in low]
+    return _closed_rows(symbol, "1h", ONE_H_MS, count, now, high=high, low=low, close=close)
+
+
+def _park(
+    conn: sqlite3.Connection,
+    *,
+    symbol: str,
+    side: str,
+    loss: str,
+    now: int,
+    status: str,
+) -> None:
+    insert_signal(
+        conn,
+        SizedSignal(
+            symbol=symbol,
+            side=side,
+            entry=Decimal("100"),
+            stop=Decimal("90"),
+            target=Decimal("120"),
+            qty=Decimal("1"),
+            notional=Decimal("100"),
+            leverage=2,
+            loss_at_stop=Decimal(loss),
+            risk_pct=Decimal("1"),
+            r_distance=Decimal("10"),
+            leverage_capped=False,
+            uncapped_leverage=2,
+            analysis_id=symbol.lower(),
+        ),
+        status=status,
+        created_at_ms=now - 60_000,
+        expires_at_ms=now + 3_600_000,
+        sent_at_ms=now - 60_000,
+    )
+
+
+def _null_price(conn: sqlite3.Connection, symbol: str, timeframe: str, timestamp: int) -> None:
+    conn.execute(
+        """
+        UPDATE market_technicals
+        SET high=NULL
+        WHERE symbol=? AND timeframe=? AND timestamp=?
+        """,
+        (symbol, timeframe, timestamp),
+    )
+    conn.commit()
+
+
+def test_sent_held_risk_is_counted_unless_the_card_replaces_it(
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """$4 still open plus a $3 card on a $100 wallet is 7 percent, over a 6 percent cap."""
+    now = 1_700_000_000_000
+    conn = open_db(tmp_path / "risk.db")
+    _park(conn, symbol="ETHUSDT", side="long", loss="4", now=now, status="sent")
+    _park(conn, symbol="BTCUSDT", side="LONG", loss="9", now=now, status="held")
+    conn.commit()
+    caplog.set_level(logging.INFO, logger="jarvise_trader.coin_trend_gates")
+    shadow_log_scan(
+        conn,
+        candidates=[
+            SimpleNamespace(
+                sized=SimpleNamespace(
+                    symbol="BTCUSDT",
+                    side="long",
+                    entry=Decimal("100"),
+                    stop=Decimal("90"),
+                    leverage=2,
+                    loss_at_stop=Decimal("3"),
+                ),
+                confidence=0.8,
+            )
+        ],
+        existing=[],
+        now_ms=now,
+        env={},
+        balance=Decimal("100"),
+    )
+    line = _lines(caplog)[0]
+    assert line["symbol_open"] is True
+    risk = line["risk_cap"]
+    assert isinstance(risk, dict)
+    assert risk["open_risk_pct"] == 4
+    assert risk["card_risk_pct"] == 3
+    assert risk["total_pct"] == 7
+    assert risk["cap_pct"] == 6
+    assert risk["over_cap"] is True
+
+    deduped = read_open_book(
+        conn,
+        [SimpleNamespace(symbol="ETHUSDT", side="long", risk_usdt=Decimal("4"))],
+        now_ms=now,
+    )
+    assert deduped is not None and deduped.risk_known is True
+    # Existing already holds ETH's 4. The ETH signal is not added again. BTC's 9 is.
+    assert deduped.open_risk_usdt == Decimal("13")
+
+    replaced = read_open_book(conn, [], now_ms=now, replacing=("btcusdt", "Long"))
+    assert replaced is not None and replaced.risk_known is True
+    assert replaced.open_risk_usdt == Decimal("4")
+    assert "BTCUSDT" in replaced.symbols
+
+    blank = read_open_book(
+        _BookConn(
+            {
+                "quick": [],
+                "real": [],
+                "signal": [
+                    {"symbol": "  ", "side": "long", "loss_at_stop": 5},
+                    ("tuple",),
+                    {"symbol": "XRPUSDT", "side": None, "loss_at_stop": -2},
+                    {"symbol": "SOLUSDT", "side": "short", "loss_at_stop": None},
+                ],
+            }
+        ),
+        [],
+        now_ms=now,
+    )
+    assert blank is not None and blank.risk_known is False
+    assert blank.open_risk_usdt == Decimal("0")
+    assert "XRPUSDT" in blank.symbols
+    assert "SOLUSDT" in blank.symbols
+    conn.close()
+
+
+def test_morning_and_on_demand_count_sent_risk_that_existing_omits(
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HERMES_COIN_TREND_GATES_MODE", "shadow")
+    caplog.set_level(logging.INFO, logger="jarvise_trader.coin_trend_gates")
+    morning = _ms_bangkok(2026, 10, 27, 8, 0)
+    morning_conn = open_db(tmp_path / "morning.db")
+    _seed_analysis(
+        morning_conn,
+        symbol="BTCUSDT",
+        action="long",
+        confidence=0.8,
+        invalidation=90.0,
+        ts=morning - 60_000,
+    )
+    _park(morning_conn, symbol="BTCUSDT", side="long", loss="9", now=morning, status="held")
+    _park(morning_conn, symbol="ETHUSDT", side="long", loss="4", now=morning, status="sent")
+    morning_conn.commit()
+    payload = run_assist_morning(
+        morning_conn,
+        futures=FakeFutures(
+            balance=Decimal("100"),
+            marks={"BTCUSDT": Decimal("100")},
+            steps={"BTCUSDT": Decimal("0.001")},
+        ),
+        now_ms_value=morning,
+        send=lambda _text: True,
+    )
+    assert payload["ok"] is True
+    morning_line = next(line for line in _lines(caplog) if line["symbol"] == "BTCUSDT")
+    morning_risk = morning_line["risk_cap"]
+    assert isinstance(morning_risk, dict)
+    assert morning_risk["open_risk_pct"] == 4
+    morning_conn.close()
+
+    caplog.clear()
+    now = _ms_bangkok(2026, 11, 17, 12, 0)
+    demand_conn = open_db(tmp_path / "demand.db")
+    _seed_analysis(
+        demand_conn,
+        symbol="BTCUSDT",
+        action="long",
+        confidence=0.8,
+        invalidation=90.0,
+        ts=now - 60_000,
+    )
+    _park(demand_conn, symbol="BTCUSDT", side="long", loss="9", now=now, status="sent")
+    _park(demand_conn, symbol="ETHUSDT", side="long", loss="4", now=now, status="sent")
+    demand_conn.commit()
+    scan = scan_signal_candidates(
+        demand_conn,
+        futures=FakeFutures(
+            balance=Decimal("100"),
+            marks={"BTCUSDT": Decimal("100")},
+            steps={"BTCUSDT": Decimal("0.001")},
+        ),
+        now_ms=now,
+        persist=False,
+        on_demand=True,
+    )
+    assert [idea.symbol for idea in scan["existing"]] == []
+    demand_line = next(line for line in _lines(caplog) if line["symbol"] == "BTCUSDT")
+    demand_risk = demand_line["risk_cap"]
+    assert isinstance(demand_risk, dict)
+    assert demand_risk["open_risk_pct"] == 4
+    demand_conn.close()
+
+
+def test_log_settings_do_not_change_the_gate_series(
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A longer ATR window would see HH+HL. The gates still see the last 150 bars."""
+    now = 1_700_000_000_000
+    count = 400
+    high = [8.0] * count
+    low = [7.0] * count
+    high[104], high[112] = 10.0, 14.0
+    low[108], low[116] = 4.0, 6.0
+    close = [(bar_high + bar_low) / 2 for bar_high, bar_low in zip(high, low, strict=True)]
+    conn = open_db(tmp_path / "window.db")
+    upsert_market_technicals(
+        conn,
+        _closed_rows("SOLUSDT", "4h", FOUR_H_MS, count, now, high=high, low=low, close=close),
+    )
+    conn.commit()
+    short = load_4h_ohlc(conn, "SOLUSDT", limit=150, now_ms=now)
+    long = load_4h_ohlc(conn, "SOLUSDT", limit=314, now_ms=now)
+    assert structure_label(short.high, short.low, 2) == "missing"
+    assert structure_label(long.high, long.low, 2) == "HH+HL"
+    base = gate_config(load_trader_settings(None, quiet=True))
+    wide = gate_config(
+        load_trader_settings(
+            {
+                "HERMES_COIN_TREND_ATR_AVG_WINDOW": "300",
+                "HERMES_COIN_TREND_EMA_FAST_PERIOD": "200",
+            },
+            quiet=True,
+        )
+    )
+    assert bar_limit(base) == bar_limit(wide) == 150
+    assert metric_bar_limit(base) == 150
+    assert metric_bar_limit(wide) == 314
+    candidate = SimpleNamespace(
+        sized=SimpleNamespace(
+            symbol="SOLUSDT",
+            side="long",
+            entry=Decimal("8"),
+            stop=Decimal("7"),
+            leverage=2,
+            loss_at_stop=Decimal("1"),
+        ),
+        confidence=0.8,
+    )
+    caplog.set_level(logging.INFO, logger="jarvise_trader.coin_trend_gates")
+    shadow_log_scan(conn, candidates=[candidate], existing=[], now_ms=now, env={}, balance=Decimal("100"))
+    narrow_line = _lines(caplog)[0]
+    caplog.clear()
+    shadow_log_scan(
+        conn,
+        candidates=[candidate],
+        existing=[],
+        now_ms=now,
+        env={
+            "HERMES_COIN_TREND_ATR_AVG_WINDOW": "300",
+            "HERMES_COIN_TREND_EMA_FAST_PERIOD": "200",
+        },
+        balance=Decimal("100"),
+    )
+    wide_line = _lines(caplog)[0]
+    assert {key: narrow_line[key] for key in _GATE_KEYS} == {key: wide_line[key] for key in _GATE_KEYS}
+    assert narrow_line["structure"] == "missing"
+    assert narrow_line["passed"] == wide_line["passed"]
+    assert narrow_line["codes"] == wide_line["codes"]
+    assert narrow_line["score"] == wide_line["score"]
+    conn.close()
+
+
+def test_invalid_latest_and_interior_bars_do_not_become_metrics(
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = 1_800_000_000_000
+    count = 60
+    conn = open_db(tmp_path / "holes.db")
+    symbols = ("GOODUSDT", "BAD4USDT", "HOLE4USDT", "BAD1USDT", "HOLE1USDT")
+    rows: list[dict[str, object]] = []
+    for symbol in symbols:
+        rows.extend(_flat_rows(symbol, "4h", FOUR_H_MS, count, now))
+        rows.extend(_hour_swing_rows(symbol, now))
+    upsert_market_technicals(conn, rows)
+    conn.commit()
+
+    def opened(bar_ms: int, series: int, index: int) -> int:
+        last_open = now - bar_ms
+        start = last_open - (series - 1) * bar_ms
+        return start + index * bar_ms
+
+    _null_price(conn, "BAD4USDT", "4h", opened(FOUR_H_MS, count, count - 1))
+    _null_price(conn, "HOLE4USDT", "4h", opened(FOUR_H_MS, count, 30))
+    _null_price(conn, "BAD1USDT", "1h", opened(ONE_H_MS, 40, 39))
+    _null_price(conn, "HOLE1USDT", "1h", opened(ONE_H_MS, 40, 10))
+
+    def candidate(symbol: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            sized=SimpleNamespace(
+                symbol=symbol,
+                side="long",
+                entry=Decimal("100"),
+                stop=Decimal("90"),
+                leverage=2,
+                loss_at_stop=Decimal("1"),
+            ),
+            confidence=0.8,
+        )
+
+    caplog.set_level(logging.INFO, logger="jarvise_trader.coin_trend_gates")
+    shadow_log_scan(
+        conn,
+        candidates=[candidate(symbol) for symbol in symbols],
+        existing=[],
+        now_ms=now,
+        env={},
+        balance=Decimal("100"),
+    )
+    by_symbol = {str(line["symbol"]): line for line in _lines(caplog)}
+    good = by_symbol["GOODUSDT"]
+    assert good["adx"] is not None
+    assert "insufficient_bars" not in good["codes"]
+    reasons = good["null_reasons"]
+    assert isinstance(reasons, dict)
+    assert reasons.get("atr_ratio") != "bad_bar"
+    assert reasons.get("structure_stop") != "bad_bar"
+    assert good["structure_stop"] is not None
+
+    bad4 = by_symbol["BAD4USDT"]
+    assert bad4["adx"] is None
+    assert "insufficient_bars" in bad4["codes"]
+    assert bad4["passed"] is False
+    bad4_reasons = bad4["null_reasons"]
+    assert isinstance(bad4_reasons, dict)
+    assert bad4_reasons["atr_ratio"] == "bad_bar"
+    assert bad4_reasons["ema20_dist_atr"] == "bad_bar"
+    assert bad4_reasons["nearest_sr"] == "bad_bar"
+    assert bad4_reasons["target_blocked"] == "bad_bar"
+    assert bad4_reasons.get("structure_stop") != "bad_bar"
+    assert bad4["structure_stop"] == good["structure_stop"]
+
+    hole4 = by_symbol["HOLE4USDT"]
+    compressed = load_4h_ohlc(conn, "HOLE4USDT", limit=200, now_ms=now)
+    expected = evaluate_cards(
+        [
+            TrendCard(
+                symbol="HOLE4USDT",
+                side="long",
+                entry=100.0,
+                stop=90.0,
+                leverage=2,
+                confidence=0.8,
+                bars=compressed,
+            )
+        ],
+        load_trader_settings(None, quiet=True),
+    )[0]
+    assert list(expected.codes) == hole4["codes"]
+    assert expected.passed is hole4["passed"]
+    assert expected.structure == hole4["structure"]
+    assert hole4["adx"] is not None
+    hole4_reasons = hole4["null_reasons"]
+    assert isinstance(hole4_reasons, dict)
+    assert hole4_reasons["atr_ratio"] == "bad_bar"
+    assert hole4_reasons["ema20_dist_atr"] == "bad_bar"
+    assert compressed.open_ms[-1] == opened(FOUR_H_MS, count, count - 1)
+
+    for symbol in ("BAD1USDT", "HOLE1USDT"):
+        line = by_symbol[symbol]
+        assert line["adx"] is not None
+        assert "insufficient_bars" not in line["codes"]
+        line_reasons = line["null_reasons"]
+        assert isinstance(line_reasons, dict)
+        assert line_reasons["structure_stop"] == "bad_bar"
+        assert line_reasons["structure_stop_r"] == "bad_bar"
+        assert line_reasons["structure_stop_pct"] == "bad_bar"
+        assert line["structure_stop"] is None
+        assert line_reasons.get("atr_ratio") != "bad_bar"
+    conn.close()

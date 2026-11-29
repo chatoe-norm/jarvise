@@ -28,8 +28,23 @@ is ``insufficient_bars`` (DI is not consulted). ADX with a missing DI is
 Log-only fields do not change ``passed`` or ``codes``. A missing sample is
 null plus a short code in ``null_reasons``.
 
+The five gates load ``bar_limit`` closed 4h bars. That count is ADX warm-up,
+the first Wilder ATR (``atr_period + 1``), the slow EMA plus its slope lag,
+and the S/R lookback, with a floor of 150 and a cap of 5000.
+``COIN_TREND_ATR_AVG_WINDOW`` and ``COIN_TREND_EMA_FAST_PERIOD`` do not
+change it. ``metric_bar_limit`` loads any extra bars those two settings
+need. The gates still see only the newest ``bar_limit`` rows of that read.
+
+An invalid closed row is a missing price, a non-finite price, or high < low.
+A row with no timestamp is not a bar. The log series keeps an invalid row
+as a hole. A hole on the newest bar, or anywhere in the series a log field
+reads, makes that field null with ``bad_bar``. The gate series still omits
+an interior invalid row. A bad newest 4h row is not replaced by an older
+bar: the gate series is empty and the verdict is ``insufficient_bars``.
+
 - ``atr_ratio`` is the last closed 4h ATR divided by the mean of ATR on the
-  last ``COIN_TREND_ATR_AVG_WINDOW`` closed 4h bars. A hole in that window is
+  last ``COIN_TREND_ATR_AVG_WINDOW`` closed 4h bars. A hole in that series
+  is ``bad_bar``. A series that is too short, once every row is valid, is
   ``insufficient_bars``. A zero mean is ``atr_avg_zero``.
 - ``symbol_open`` is true when the symbol is already in the scan's existing
   ideas or in an open ``assist_quick_trade``, open ``assist_real_trade``, or
@@ -37,10 +52,11 @@ null plus a short code in ``null_reasons``.
   plus this card's ``loss_at_stop`` with ``COIN_TREND_RISK_CAP_PCT``.
   ``over_cap`` is true only when the total is strictly above the cap. The
   wallet figure is the one the scan already fetched. There is no exchange
-  call. Sent/held dollars are not added on top of ``existing``: the scan
-  already included them when it counted them. Those rows still set
-  ``symbol_open``. Quick and real-trade risk is added only for a symbol
-  that is not already in ``existing``.
+  call. Sent/held ``loss_at_stop`` is added when that symbol is not already
+  in ``existing``. The same symbol is not counted twice. A sent/held row
+  with this card's symbol and side is left out, because the card replaces
+  it. Quick and real-trade risk is added only for a symbol that is not
+  already counted.
 - ``structure_stop`` is the last confirmed 1h swing low (long) or high
   (short), minus or plus ``COIN_TREND_STRUCT_STOP_ATR_MULT`` times ATR on
   closed 1h bars. Pivots are S1 strict swings at
@@ -165,11 +181,21 @@ class GateConfig:
 
 @dataclass(frozen=True, slots=True)
 class OhlcBars:
-    """Closed 4h bars, oldest first."""
+    """Closed bars, oldest first. Every price is finite and high >= low."""
 
     high: tuple[float, ...]
     low: tuple[float, ...]
     close: tuple[float, ...]
+    open_ms: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class MarkedBars:
+    """Closed bars, oldest first. None prices are invalid rows kept in place."""
+
+    high: tuple[float | None, ...]
+    low: tuple[float | None, ...]
+    close: tuple[float | None, ...]
     open_ms: tuple[int, ...] = ()
 
 
@@ -188,6 +214,7 @@ class TrendCard:
     prior_leverage: int | None = None
     prior_score: float | None = None
     loss_at_stop: Decimal | None = None
+    metric_bars: MarkedBars | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,20 +335,34 @@ def gate_config(settings: TraderSettings) -> GateConfig:
 
 
 def bar_limit(config: GateConfig) -> int:
-    """How many closed 4h bars to load. At least 150, never above 5000.
+    """How many closed 4h bars the five gates see. At least 150, never above 5000.
 
-    The count covers ADX warm-up, ATR on the last average window
-    (``atr_period + atr_avg_window`` bars, which includes the first Wilder
-    ATR), the slow EMA plus its slope lag, and the fast EMA. A longer S/R
-    lookback wins when it is larger.
+    The count covers ADX warm-up, the first Wilder ATR (``atr_period + 1``
+    bars), and the slow EMA plus its slope lag. A longer S/R lookback wins
+    when it is larger. Log-only ``atr_avg_window`` and ``ema_fast_period``
+    are not part of this count.
     """
     warmup = max(
         2 * config.adx_period + config.pivot_n + 5,
-        config.atr_period + config.atr_avg_window,
+        config.atr_period + 1,
         config.ema_period + config.ema_slope_lag,
-        config.ema_fast_period,
     )
     return min(_BAR_CAP, max(config.sr_lookback, warmup, _BAR_FLOOR))
+
+
+def metric_bar_limit(config: GateConfig) -> int:
+    """Closed 4h bars for the log fields. Never shorter than ``bar_limit``.
+
+    The extra bars cover ATR on the last average window (``atr_period +
+    atr_avg_window``, which includes the first Wilder ATR) and the fast EMA.
+    The gates do not read this longer series.
+    """
+    needed = max(
+        bar_limit(config),
+        config.atr_period + config.atr_avg_window,
+        config.ema_fast_period,
+    )
+    return min(_BAR_CAP, max(needed, _BAR_FLOOR))
 
 
 def hour_bar_limit(config: GateConfig) -> int:
@@ -693,36 +734,19 @@ def load_4h_ohlc(conn: Any, symbol: str, *, limit: int, now_ms: int) -> OhlcBars
 
     ``timestamp + 4h <= now_ms`` is applied in SQL before ``LIMIT``, so a
     forming or future bar cannot take a slot from an older closed bar.
-    Indicators and pivots then see this same series. No network and no writes.
+    A bad newest row returns an empty series (``insufficient_bars``). An
+    interior invalid row is omitted. No network and no writes.
     """
-    rows = conn.execute(
-        """
-        SELECT timestamp, high, low, close
-        FROM market_technicals
-        WHERE symbol=? AND timeframe='4h'
-          AND timestamp + ? <= ?
-        ORDER BY timestamp DESC
-        LIMIT ?
-        """,
-        (symbol.upper(), FOUR_H_MS, int(now_ms), int(limit)),
-    ).fetchall()
-    parsed: list[tuple[int, float, float, float]] = []
-    for row in reversed(rows):
-        open_ms = _as_int(_field(row, "timestamp", 0))
-        high = _as_float(_field(row, "high", 1))
-        low = _as_float(_field(row, "low", 2))
-        close = _as_float(_field(row, "close", 3))
-        if open_ms is None or high is None or low is None or close is None:
-            continue
-        if high < low:
-            continue
-        parsed.append((open_ms, high, low, close))
-    return OhlcBars(
-        high=tuple(item[1] for item in parsed),
-        low=tuple(item[2] for item in parsed),
-        close=tuple(item[3] for item in parsed),
-        open_ms=tuple(item[0] for item in parsed),
+    marked = _load_marked(
+        conn,
+        symbol=symbol,
+        timeframe="4h",
+        bar_ms=FOUR_H_MS,
+        limit=limit,
+        now_ms=now_ms,
+        catch=False,
     )
+    return gate_ohlc(marked)
 
 
 def load_1h_ohlc(conn: Any, symbol: str, *, limit: int, now_ms: int) -> OhlcBars:
@@ -730,43 +754,156 @@ def load_1h_ohlc(conn: Any, symbol: str, *, limit: int, now_ms: int) -> OhlcBars
 
     The cutoff is ``timestamp + 1h <= now_ms``, the same closed-bar rule as
     4h. A failed read is an empty series (``no_1h_bars``), not a crash.
+    A bad newest row is an empty series. An interior invalid row is omitted.
+    The log path keeps the hole and reports ``bad_bar`` instead of this view.
     """
-    try:
-        rows = conn.execute(
+    marked = _load_marked(
+        conn,
+        symbol=symbol,
+        timeframe="1h",
+        bar_ms=ONE_H_MS,
+        limit=limit,
+        now_ms=now_ms,
+        catch=True,
+    )
+    return gate_ohlc(marked)
+
+
+def gate_ohlc(marked: MarkedBars, *, limit: int | None = None) -> OhlcBars:
+    """Valid bars for the five gates, oldest first.
+
+    ``limit`` keeps the newest rows only, the same rows a SQL ``LIMIT`` of
+    that size would return. Interior invalid rows are omitted. A bad newest
+    row returns an empty series so the gates report ``insufficient_bars``
+    instead of scoring an older bar.
+    """
+    series = marked if limit is None else _tail_marked(marked, limit)
+    if not series.close:
+        return OhlcBars((), (), (), ())
+    if _latest_bad(series):
+        return OhlcBars((), (), (), ())
+    return _compress_marked(series)
+
+
+def _load_marked(
+    conn: Any,
+    *,
+    symbol: str,
+    timeframe: str,
+    bar_ms: int,
+    limit: int,
+    now_ms: int,
+    catch: bool,
+) -> MarkedBars:
+    if catch:
+        try:
+            rows = _select_closed(conn, symbol, timeframe, bar_ms, limit, now_ms)
+        except Exception:
+            logger.warning("coin_trend_gates 1h read failed symbol=%s", symbol)  # noqa: BLE001
+            return MarkedBars((), (), (), ())
+    else:
+        rows = _select_closed(conn, symbol, timeframe, bar_ms, limit, now_ms)
+    return _marked_from_rows(rows)
+
+
+def _select_closed(
+    conn: Any,
+    symbol: str,
+    timeframe: str,
+    bar_ms: int,
+    limit: int,
+    now_ms: int,
+) -> list[Any]:
+    return list(
+        conn.execute(
             """
             SELECT timestamp, high, low, close
             FROM market_technicals
-            WHERE symbol=? AND timeframe='1h'
+            WHERE symbol=? AND timeframe=?
               AND timestamp + ? <= ?
             ORDER BY timestamp DESC
             LIMIT ?
             """,
-            (symbol.upper(), ONE_H_MS, int(now_ms), int(limit)),
+            (symbol.upper(), timeframe, int(bar_ms), int(now_ms), int(limit)),
         ).fetchall()
-    except Exception:
-        logger.warning("coin_trend_gates 1h read failed symbol=%s", symbol)  # noqa: BLE001
-        return OhlcBars((), (), (), ())
-    return _bars_from_rows(rows)
-
-
-def _bars_from_rows(rows: Sequence[Any]) -> OhlcBars:
-    parsed: list[tuple[int, float, float, float]] = []
-    for row in reversed(rows):
-        open_ms = _as_int(_field(row, "timestamp", 0))
-        high = _as_float(_field(row, "high", 1))
-        low = _as_float(_field(row, "low", 2))
-        close = _as_float(_field(row, "close", 3))
-        if open_ms is None or high is None or low is None or close is None:
-            continue
-        if high < low:
-            continue
-        parsed.append((open_ms, high, low, close))
-    return OhlcBars(
-        high=tuple(item[1] for item in parsed),
-        low=tuple(item[2] for item in parsed),
-        close=tuple(item[3] for item in parsed),
-        open_ms=tuple(item[0] for item in parsed),
     )
+
+
+def _marked_from_rows(rows: Sequence[Any]) -> MarkedBars:
+    """Keep every closed row that has a timestamp. Invalid prices stay None."""
+    high: list[float | None] = []
+    low: list[float | None] = []
+    close: list[float | None] = []
+    open_ms: list[int] = []
+    for row in reversed(rows):
+        opened = _as_int(_field(row, "timestamp", 0))
+        if opened is None:
+            continue
+        bar_high = _as_float(_field(row, "high", 1))
+        bar_low = _as_float(_field(row, "low", 2))
+        bar_close = _as_float(_field(row, "close", 3))
+        if bar_high is None or bar_low is None or bar_close is None or bar_high < bar_low:
+            high.append(None)
+            low.append(None)
+            close.append(None)
+        else:
+            high.append(bar_high)
+            low.append(bar_low)
+            close.append(bar_close)
+        open_ms.append(opened)
+    return MarkedBars(tuple(high), tuple(low), tuple(close), tuple(open_ms))
+
+
+def _tail_marked(marked: MarkedBars, limit: int) -> MarkedBars:
+    count = len(marked.close)
+    if limit >= count:
+        return marked
+    start = count - limit
+    return MarkedBars(
+        marked.high[start:],
+        marked.low[start:],
+        marked.close[start:],
+        marked.open_ms[start:],
+    )
+
+
+def _latest_bad(marked: MarkedBars) -> bool:
+    return marked.high[-1] is None or marked.low[-1] is None or marked.close[-1] is None
+
+
+def _has_hole(marked: MarkedBars) -> bool:
+    return any(
+        bar_high is None or bar_low is None or bar_close is None
+        for bar_high, bar_low, bar_close in zip(marked.high, marked.low, marked.close, strict=True)
+    )
+
+
+def _compress_marked(marked: MarkedBars) -> OhlcBars:
+    high: list[float] = []
+    low: list[float] = []
+    close: list[float] = []
+    open_ms: list[int] = []
+    for index, bar_close in enumerate(marked.close):
+        bar_high = marked.high[index]
+        bar_low = marked.low[index]
+        if bar_high is None or bar_low is None or bar_close is None:
+            continue
+        high.append(bar_high)
+        low.append(bar_low)
+        close.append(bar_close)
+        open_ms.append(marked.open_ms[index])
+    return OhlcBars(tuple(high), tuple(low), tuple(close), tuple(open_ms))
+
+
+def _metric_ohlc(marked: MarkedBars | None, fallback: OhlcBars) -> tuple[OhlcBars | None, str | None]:
+    """Log series. A hole is ``bad_bar``. No marked series uses ``fallback``."""
+    if marked is None:
+        return fallback, None
+    if not marked.close:
+        return OhlcBars((), (), (), ()), None
+    if _has_hole(marked):
+        return None, "bad_bar"
+    return _compress_marked(marked), None
 
 
 def shadow_log_scan(
@@ -820,12 +957,20 @@ def _shadow_log_scan(
     opens = _open_slots(existing) + _quick_opens(conn)
     book = read_open_book(conn, existing, now_ms=now_ms)
     hour_limit = hour_bar_limit(config)
-    hours: dict[str, OhlcBars] = {}
+    hours: dict[str, MarkedBars] = {}
 
-    def hour_bars(symbol: str) -> OhlcBars:
+    def hour_marked(symbol: str) -> MarkedBars:
         key = symbol.upper()
         if key not in hours:
-            hours[key] = load_1h_ohlc(conn, key, limit=hour_limit, now_ms=now_ms)
+            hours[key] = _load_marked(
+                conn,
+                symbol=key,
+                timeframe="1h",
+                bar_ms=ONE_H_MS,
+                limit=hour_limit,
+                now_ms=now_ms,
+                catch=True,
+            )
         return hours[key]
 
     cards: list[TrendCard] = []
@@ -847,7 +992,19 @@ def _shadow_log_scan(
         cards.append(card)
     verdicts = evaluate_cards(cards, settings, opens)
     for card, verdict in zip(cards, verdicts, strict=True):
-        metrics = _metrics_or_blank(card, config, hour_bars(card.symbol), book, balance)
+        metrics = _metrics_or_blank(
+            card,
+            config,
+            gate_ohlc(hour_marked(card.symbol)),
+            read_open_book(
+                conn,
+                existing,
+                now_ms=now_ms,
+                replacing=(card.symbol, card.side),
+            ),
+            balance,
+            bars_1h_marked=hour_marked(card.symbol),
+        )
         logger.info("coin_trend_gates %s", _line(verdict, metrics))
 
 
@@ -871,7 +1028,16 @@ def _card_from_candidate(
     confidence = _as_float(getattr(candidate, "confidence", None))
     if not symbol or entry is None or stop is None or leverage is None or confidence is None:
         return None
-    bars = load_4h_ohlc(conn, symbol, limit=limit, now_ms=now_ms)
+    marked = _load_marked(
+        conn,
+        symbol=symbol,
+        timeframe="4h",
+        bar_ms=FOUR_H_MS,
+        limit=metric_bar_limit(config),
+        now_ms=now_ms,
+        catch=False,
+    )
+    bars = gate_ohlc(marked, limit=limit)
     prior_stop, prior_leverage, prior_score = _prior_fields(
         conn,
         symbol=symbol,
@@ -891,6 +1057,7 @@ def _card_from_candidate(
         prior_leverage=prior_leverage,
         prior_score=prior_score,
         loss_at_stop=_loss_at_stop(getattr(sized, "loss_at_stop", None)),
+        metric_bars=marked,
     )
 
 
@@ -1329,9 +1496,18 @@ def _metrics_or_blank(
     bars_1h: OhlcBars,
     book: OpenBook | None,
     balance: Decimal | float | None,
+    *,
+    bars_1h_marked: MarkedBars | None = None,
 ) -> ShadowMetrics:
     try:
-        return shadow_metrics(card, config, bars_1h=bars_1h, book=book, balance=balance)
+        return shadow_metrics(
+            card,
+            config,
+            bars_1h=bars_1h,
+            book=book,
+            balance=balance,
+            bars_1h_marked=bars_1h_marked,
+        )
     except Exception:
         logger.exception("coin_trend_gates log fields failed symbol=%s", card.symbol)  # noqa: BLE001
         return blank_metrics()
@@ -1361,36 +1537,51 @@ def shadow_metrics(
     bars_1h: OhlcBars,
     book: OpenBook | None,
     balance: Decimal | float | None,
+    bars_1h_marked: MarkedBars | None = None,
 ) -> ShadowMetrics:
     """Log fields for one card. Does not read ``passed`` or ``codes``."""
     reasons: list[tuple[str, str | None]] = []
-    atr_ratio, atr_reason = _atr_ratio(card.bars, period=config.atr_period, window=config.atr_avg_window)
+    log_bars, log_reason = _metric_ohlc(card.metric_bars, card.bars)
+    if log_bars is None:
+        atr_ratio, atr_reason = None, log_reason
+        ema_dist, ema_reason = None, log_reason
+        blocked, level, block_reason = None, None, log_reason
+        near, near_reason = None, log_reason
+    else:
+        atr_ratio, atr_reason = _atr_ratio(log_bars, period=config.atr_period, window=config.atr_avg_window)
+        ema_dist, ema_reason = _ema_dist(
+            log_bars, ema_period=config.ema_fast_period, atr_period=config.atr_period
+        )
+        blocked, level, block_reason = _target_block(
+            log_bars,
+            side=card.side.lower(),
+            entry=card.entry,
+            card_stop=card.stop,
+            config=config,
+        )
+        near, near_reason = _nearest_sr(log_bars, entry=card.entry, config=config)
     reasons.append(("atr_ratio", atr_reason))
-    ema_dist, ema_reason = _ema_dist(
-        card.bars, ema_period=config.ema_fast_period, atr_period=config.atr_period
-    )
     reasons.append(("ema20_dist_atr", ema_reason))
-    stop, stop_r, stop_pct, stop_reasons = _structure_fields(
-        bars_1h,
-        side=card.side.lower(),
-        entry=card.entry,
-        card_stop=card.stop,
-        atr_period=config.atr_period,
-        pivot_n=config.struct_pivot_n_1h,
-        mult=config.struct_stop_atr_mult,
-    )
+    hour_bars, hour_reason = _metric_ohlc(bars_1h_marked, bars_1h)
+    if hour_bars is None:
+        stop, stop_r, stop_pct = None, None, None
+        stop_reasons = tuple(
+            (name, hour_reason) for name in ("structure_stop", "structure_stop_r", "structure_stop_pct")
+        )
+    else:
+        stop, stop_r, stop_pct, stop_reasons = _structure_fields(
+            hour_bars,
+            side=card.side.lower(),
+            entry=card.entry,
+            card_stop=card.stop,
+            atr_period=config.atr_period,
+            pivot_n=config.struct_pivot_n_1h,
+            mult=config.struct_stop_atr_mult,
+        )
     reasons.extend(stop_reasons)
-    blocked, level, block_reason = _target_block(
-        card.bars,
-        side=card.side.lower(),
-        entry=card.entry,
-        card_stop=card.stop,
-        config=config,
-    )
     reasons.append(("target_blocked", block_reason))
     if block_reason is not None:
         reasons.append(("target_blocked_level", block_reason))
-    near, near_reason = _nearest_sr(card.bars, entry=card.entry, config=config)
     reasons.append(("nearest_sr", near_reason))
     opened, open_reason = _symbol_open(book, card.symbol)
     reasons.append(("symbol_open", open_reason))
@@ -1705,19 +1896,27 @@ def _risk_view(
     )
 
 
-def read_open_book(conn: Any, existing: Sequence[Any], *, now_ms: int) -> OpenBook | None:
+def read_open_book(
+    conn: Any,
+    existing: Sequence[Any],
+    *,
+    now_ms: int,
+    replacing: tuple[str, str] | None = None,
+) -> OpenBook | None:
     """Open symbols and USDT at risk from the scan plus local rows.
 
     A failed read returns None (``account_data_unavailable``). An empty table
-    is a real empty book. Signal rows set the symbol only; their dollars stay
-    in ``existing`` when the scan already counted them.
+    is a real empty book. Unexpired sent/held ``loss_at_stop`` is added when
+    that symbol is not already in ``existing``. ``replacing`` is the card's
+    symbol and side: that sent/held row is left out, because the card
+    replaces it. The symbol still counts as open.
     """
     quick = _fetch(conn, "SELECT symbol, risk_usdt FROM assist_quick_trade WHERE status='open'", ())
     real = _fetch(conn, "SELECT symbol, loss_at_stop FROM assist_real_trade WHERE status='open'", ())
     signals = _fetch(
         conn,
         """
-        SELECT symbol FROM assist_signal
+        SELECT symbol, side, loss_at_stop FROM assist_signal
         WHERE status IN ('sent', 'held') AND expires_at_ms > ?
         """,
         (int(now_ms),),
@@ -1751,8 +1950,54 @@ def read_open_book(conn: Any, existing: Sequence[Any], *, now_ms: int) -> OpenBo
         total=total,
         known=known,
     )
-    _absorb(signals, risk_name=None, symbols=symbols, counted=counted, total=total, known=known)
+    total, known = _add_signal_risk(
+        signals,
+        symbols=symbols,
+        counted=counted,
+        total=total,
+        known=known,
+        replacing=replacing,
+    )
     return OpenBook(symbols=frozenset(symbols), open_risk_usdt=total, risk_known=known)
+
+
+def _add_signal_risk(
+    rows: Sequence[Any],
+    *,
+    symbols: set[str],
+    counted: set[str],
+    total: Decimal,
+    known: bool,
+    replacing: tuple[str, str] | None,
+) -> tuple[Decimal, bool]:
+    replace_symbol = ""
+    replace_side = ""
+    if replacing is not None:
+        replace_symbol = replacing[0].strip().upper()
+        replace_side = replacing[1].strip().lower()
+    for row in rows:
+        sym = _symbol_text(_named(row, "symbol"))
+        if not sym:
+            continue
+        symbols.add(sym)
+        side = _side_text(_named(row, "side"))
+        if sym == replace_symbol and side == replace_side:
+            continue
+        if sym in counted:
+            continue
+        risk = _as_decimal(_named(row, "loss_at_stop"))
+        if risk is None or risk < 0:
+            known = False
+            continue
+        total += risk
+        counted.add(sym)
+    return total, known
+
+
+def _side_text(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.strip().lower()
 
 
 def _absorb(

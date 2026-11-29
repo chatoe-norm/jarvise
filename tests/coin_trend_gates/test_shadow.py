@@ -22,6 +22,7 @@ from jarvise_trader.coin_trend_gates import (
     OhlcBars,
     _as_float,
     _as_int,
+    _marked_from_rows,
     _quick_opens,
     bar_limit,
     closed_before,
@@ -258,8 +259,47 @@ def test_quick_opens_and_ohlc_filters(tmp_path: Path) -> None:
     )
     conn.commit()
     loaded = load_4h_ohlc(conn, "btcusdt", limit=10, now_ms=start + 10 * FOUR_H_MS)
-    assert loaded.open_ms == (start, start + FOUR_H_MS)
-    assert loaded.close == (1.5, 2.0)
+    # The newest closed row is invalid, so the gate series is empty.
+    assert loaded.close == ()
+    assert loaded.open_ms == ()
+    upsert_market_technicals(
+        conn,
+        [
+            {
+                "symbol": "ETHUSDT",
+                "timestamp": start,
+                "timeframe": "4h",
+                "open": 1,
+                "high": 2,
+                "low": 1,
+                "close": 3,
+                "volume": 1,
+            },
+            {
+                "symbol": "ETHUSDT",
+                "timestamp": start + 2 * FOUR_H_MS,
+                "timeframe": "4h",
+                "open": 1,
+                "high": 2,
+                "low": 1,
+                "close": 4,
+                "volume": 1,
+            },
+        ],
+    )
+    conn.execute(
+        """
+        INSERT INTO market_technicals
+            (symbol, timestamp, timeframe, open, high, low, close, volume)
+        VALUES ('ETHUSDT', ?, '4h', 1, NULL, 1, 1, 1)
+        """,
+        (start + FOUR_H_MS,),
+    )
+    conn.commit()
+    interior = load_4h_ohlc(conn, "ETHUSDT", limit=10, now_ms=start + 10 * FOUR_H_MS)
+    assert interior.open_ms == (start, start + 2 * FOUR_H_MS)
+    assert interior.close == (3.0, 4.0)
+    assert _marked_from_rows(({"timestamp": "nope", "high": 1, "low": 1, "close": 1},)).close == ()
     assert _as_float(Decimal("1.25")) == pytest.approx(1.25)
     assert _as_float(True) is None
     assert _as_float(float("nan")) is None
@@ -637,7 +677,7 @@ def test_bad_setting_warns_without_dumping_the_catalog(caplog: pytest.LogCapture
 def test_closed_bar_filter_runs_before_limit_and_covers_atr_warmup(tmp_path: Path) -> None:
     settings = load_trader_settings({"HERMES_COIN_TREND_ATR_PERIOD": "500"}, quiet=True)
     limit = bar_limit(gate_config(settings))
-    assert limit == 550
+    assert limit == 501
     now = 1_700_000_000_000
     closed = 570
     rows: list[dict[str, object]] = []
