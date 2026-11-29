@@ -1,0 +1,545 @@
+"""S1 settings catalog: locked defaults, bounds, fallback, and logging."""
+
+from __future__ import annotations
+
+import logging
+import re
+from pathlib import Path
+
+import pytest
+from locked_defaults import LOCKED_DEFAULTS, clear_live_env
+
+from jarvise_trader import settings as settings_mod
+from jarvise_trader.catalog import SettingSpec
+from jarvise_trader.settings import (
+    ORDERED_PAIRS,
+    TraderSettings,
+    load_trader_settings,
+    settings_catalog,
+)
+
+
+@pytest.fixture(autouse=True)
+def strip_live_and_binance_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    clear_live_env(monkeypatch)
+
+
+_S7_KEYS = frozenset(
+    {
+        "ANALYSIS_PUBLISH_LAG_MS",
+        "ASSIST_HOURS",
+        "ASSIST_MINUTE",
+        "ATR_STOP_MULT",
+        "BASE_SIZE_PCT",
+        "CHAOTIC_ATR_PCT",
+        "CLOSE_EVENT_MERGE_MS",
+        "CONF_BASE",
+        "CONF_EMA20_PENALTY",
+        "CONF_MAX",
+        "CONF_MIN",
+        "CONF_RSI_BONUS",
+        "CONF_RSI_EXTREME",
+        "CONF_RSI_LONG_HI",
+        "CONF_RSI_LONG_LO",
+        "CONF_RSI_LONG_OB",
+        "CONF_RSI_LONG_OS",
+        "CONF_RSI_PENALTY",
+        "CONF_RSI_SHORT_HI",
+        "CONF_RSI_SHORT_LO",
+        "CONF_RSI_SHORT_OB",
+        "CONF_RSI_SHORT_OS",
+        "CONFIDENCE_THRESHOLD",
+        "DAY_LOSS_CAP_R",
+        "DAY_LOSS_DEEPER_R",
+        "HTF_ENABLED",
+        "HTF_TF",
+        "IDEA_LOOKBACK_MS",
+        "MAIN_CHASE_R",
+        "MAIN_MAX_OPEN_IDEAS",
+        "MAIN_PORT_RISK_CEIL_PCT",
+        "MAIN_PORT_RISK_MULT",
+        "MAX_SIZE_PCT",
+        "MORNING_RECHECK",
+        "NIGHT_END",
+        "NIGHT_START",
+        "PAUSE_RESUME_AT",
+        "PAUSE_STREAK_N",
+        "RANGE_EMA_PCT",
+        "SAME_IDEA_MS",
+        "TREND_MODEL",
+        "WEEK_LOSS_R",
+    }
+)
+
+_HAND_DEFAULTS: dict[str, object] = {
+    "HERMES_TRADER_MODE": "off",
+    "LLM_ON": False,
+    "TG_ADVICE_ON": False,
+    "TG_BUTTONS_ON": False,
+    "TG_Q_CMD_ON": False,
+    "NEWS_INPUT_ON": False,
+    "CHART_IMAGE_ON": False,
+    "NIGHT_HOLD_ENABLED": False,
+    "AGENT_UNIVERSE": (
+        "BTCUSDT",
+        "ETHUSDT",
+        "SOLUSDT",
+        "BNBUSDT",
+        "ADAUSDT",
+        "DOGEUSDT",
+        "XRPUSDT",
+    ),
+    "AGENT_UNIVERSE_EXTRA": (),
+    "MUTEX_GROUP": (
+        "BTCUSDT",
+        "ETHUSDT",
+        "SOLUSDT",
+        "BNBUSDT",
+        "ADAUSDT",
+        "DOGEUSDT",
+        "XRPUSDT",
+    ),
+    "TP_R_LEVELS": (1.0, 2.0),
+    "TRADER_ENTRY_MODEL": "anthropic/claude-opus-5.5",
+    "TRADER_ENTRY_MODEL_FALLBACK": "google/gemini-4-neon",
+    "TRADER_QA_MODEL": "deepseek/deepseek-v4-pro",
+    "REVIEW_MODEL": "anthropic/claude-opus-5.5",
+    "REVIEW_MODEL_COMPARE": "google/gemini-4-neon",
+    "REVIEW_MODEL_FALLBACK": "google/gemini-4-carbon",
+    "REVIEW_PROFILE_MODEL": "openai/gpt-6.2-sol",
+    "REVIEW_PROFILE_MODEL_FALLBACK": "openai/gpt-6.1-sol",
+    "TRADER_REASONING_EFFORT": "high",
+    "REVIEW_PROFILE_REASONING_EFFORT": "high",
+    "QA_REASONING_EFFORT": "low",
+    "REVIEW_REASONING_EFFORT": "high",
+    "LLM_BUDGET_CAP_USD_MO": 80,
+    "LLM_BUDGET_ALERT_USD_MO": 64,
+    "LLM_MAX_USD_PER_DAY": 5.0,
+    "LLM_MAX_CALLS_PER_DAY": 100,
+    "ENTRY_EXIT_PACKAGE_SOFT_CAP_PER_DAY": 10,
+    "RISK_PCT_SOURCE": 1.0,
+    "JARVISE_ASSIST_MAX_OPEN_IDEAS": 2,
+    "MAX_LEVERAGE": 5,
+    "EVAL_CI_LEVEL": 95,
+    "CONFIDENCE_THRESHOLD": 0.55,
+    "ATR_STOP_MULT": 1.5,
+    "PIVOT_N_4H": 2,
+    "PIVOT_N_1H": 3,
+    "ADX_PERIOD": 14,
+    "LLM_MODEL": "role_routed",
+    "BINANCE_RO_OWNER": "none",
+    "quick_same_side_cap": 2,
+    "quick_x4_mode": "warn",
+    "HERMES_RUNTIME_MODE": "multiplex_7",
+    "DIGEST_SCHEDULE": "4h_close",
+}
+
+_ALWAYS_ON_LIMITS = {
+    "MEM_LIMIT_JOBS_MIB": 2500,
+    "MEM_LIMIT_WEB_MIB": 512,
+    "MEM_LIMIT_REDIS_MIB": 256,
+    "MEM_LIMIT_QDRANT_MIB": 1024,
+    "MEM_LIMIT_N8N_MIB": 768,
+    "MEM_LIMIT_HERMES_MIB": 3072,
+    "MEM_LIMIT_HERMES_EGRESS_MIB": 128,
+    "MEM_LIMIT_RESEARCH_FETCH_MIB": 384,
+    "MEM_LIMIT_RESEARCH_EGRESS_MIB": 128,
+    "MEM_LIMIT_JARVISE_MCP_MIB": 256,
+    "MEM_LIMIT_RESEARCH_DB_MIB": 768,
+}
+
+_FORBIDDEN_ENV_PREFIXES = (
+    "BINANCE_",
+    "JARVISE_ANALYZE_",
+    "JARVISE_ASSIST_EXECUTE",
+    "JARVISE_LIVE_",
+    "JARVISE_QUICK_",
+)
+
+
+def _by_key() -> dict[str, SettingSpec]:
+    return {spec.key: spec for spec in settings_catalog()}
+
+
+@pytest.mark.parametrize("key", list(LOCKED_DEFAULTS))
+def test_catalog_default_matches_locked_table(key: str) -> None:
+    spec = _by_key()[key]
+    assert spec.default == LOCKED_DEFAULTS[key]
+    assert spec.key == key
+    assert spec.env
+    assert spec.unit
+    assert spec.type_name
+
+
+def test_catalog_matches_locked_key_set_and_plan_order() -> None:
+    keys = [spec.key for spec in settings_catalog()]
+    assert keys == list(LOCKED_DEFAULTS)
+    assert len(keys) == len(set(keys)) == 366
+    assert "TRADER_ENTRY_ESCALATE_MODEL" not in keys
+
+
+def test_hand_checked_defaults_match_plan_literals() -> None:
+    catalog = _by_key()
+    for key, expected in _HAND_DEFAULTS.items():
+        assert catalog[key].default == expected
+        assert LOCKED_DEFAULTS[key] == expected
+
+
+def test_bounds_include_the_default_and_enums_allow_it() -> None:
+    for spec in settings_catalog():
+        if spec.kind in {"int", "float"}:
+            assert isinstance(spec.minimum, (int, float))
+            assert isinstance(spec.maximum, (int, float))
+            assert spec.minimum <= spec.default <= spec.maximum
+        elif spec.kind == "enum":
+            assert spec.allowed is not None
+            assert spec.default in spec.allowed
+        elif spec.kind == "csv_symbol":
+            assert isinstance(spec.default, tuple)
+            assert spec.minimum <= len(spec.default) <= spec.maximum
+        elif spec.kind in {"csv_int", "csv_float"}:
+            assert isinstance(spec.default, tuple)
+            assert spec.minimum <= len(spec.default) <= spec.maximum
+            assert spec.item_min is not None and spec.item_max is not None
+            assert all(spec.item_min <= item <= spec.item_max for item in spec.default)
+        elif spec.kind == "csv_str":
+            assert isinstance(spec.default, tuple)
+            assert spec.allowed is not None
+            assert spec.minimum <= len(spec.default) <= spec.maximum
+            assert all(item in spec.allowed for item in spec.default)
+        elif spec.kind == "clock":
+            assert spec.minimum == "00:00"
+            assert spec.maximum == "23:59"
+        elif spec.kind in {"model", "token", "hostport"}:
+            assert isinstance(spec.default, str)
+            assert spec.minimum <= len(spec.default) <= spec.maximum
+        else:
+            assert spec.kind == "bool"
+            assert isinstance(spec.default, bool)
+
+
+def test_env_names_are_unique_and_do_not_alias_live_readers() -> None:
+    envs = [spec.env for spec in settings_catalog()]
+    assert len(envs) == len(set(envs))
+    by_key = _by_key()
+    assert by_key["JARVISE_ASSIST_MAX_OPEN_IDEAS"].env == "JARVISE_ASSIST_MAX_OPEN_IDEAS"
+    assert by_key["LLM_BUDGET_CAP_USD_MO"].env == "LLM_BUDGET_CAP_USD_MO"
+    assert by_key["LLM_BUDGET_ALERT_USD_MO"].env == "LLM_BUDGET_ALERT_USD_MO"
+    assert by_key["BINANCE_RO_OWNER"].env == "HERMES_BINANCE_RO_OWNER"
+    assert by_key["HERMES_TRADER_MODE"].env == "HERMES_TRADER_MODE"
+    for spec in settings_catalog():
+        if spec.key in {
+            "JARVISE_ASSIST_MAX_OPEN_IDEAS",
+            "LLM_BUDGET_CAP_USD_MO",
+            "LLM_BUDGET_ALERT_USD_MO",
+        }:
+            assert spec.env == spec.key
+        elif spec.key.startswith("HERMES_"):
+            assert spec.env == spec.key
+        else:
+            assert spec.env == "HERMES_" + spec.key.upper()
+        assert not spec.env.startswith(_FORBIDDEN_ENV_PREFIXES)
+    assert len(ORDERED_PAIRS) == 14
+
+
+def test_s7_notes_and_memory_identity() -> None:
+    flagged = {spec.key for spec in settings_catalog() if spec.notes.startswith("Registered for later S7")}
+    assert flagged == _S7_KEYS
+    for spec in settings_catalog():
+        assert "S1" in spec.notes
+        if spec.key in _S7_KEYS:
+            assert "not consulted by live code in S1" in spec.notes
+    by_key = _by_key()
+    assert "max_open_ideas" in by_key["JARVISE_ASSIST_MAX_OPEN_IDEAS"].notes
+    assert "R8" in by_key["NIGHT_HOLD_ENABLED"].notes
+    assert "is_night_hold" in by_key["NIGHT_HOLD_ENABLED"].notes
+    assert "1.0" in by_key["RISK_PCT_SOURCE"].notes
+    assert by_key["JARVISE_STACK_BUDGET_MIB"].default == 16384 - 1024 - 2048
+    assert by_key["HOST_SPARE_MIB"].default == 13312 - 9796
+    assert sum(_ALWAYS_ON_LIMITS.values()) == 9796
+    for key, value in _ALWAYS_ON_LIMITS.items():
+        assert by_key[key].default == value
+    assert by_key["MEM_ALWAYS_ON_SUM_MIB"].default == 9796
+    for key in (
+        "MEM_LIMIT_RESEARCH_GRAPHQL_MIB",
+        "MEM_LIMIT_WORKER_MIB",
+        "MEM_LIMIT_OBS_MIB",
+    ):
+        assert by_key[key].default == 0
+
+
+def test_defaults_ignore_process_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HERMES_LLM_ON", "true")
+    monkeypatch.setenv("JARVISE_LIVE_TRADING", "true")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "supersecretvalue")
+    monkeypatch.setenv("BINANCE_API_KEY", "supersecretvalue")
+    none_loaded = load_trader_settings(None)
+    empty_loaded = load_trader_settings({})
+    assert none_loaded == empty_loaded
+    assert none_loaded.LLM_ON is False
+    assert none_loaded.HERMES_TRADER_MODE == "off"
+    assert isinstance(none_loaded, TraderSettings)
+    assert len(none_loaded) == 366
+    assert list(none_loaded) == [spec.key for spec in settings_catalog()]
+    assert none_loaded["LLM_ON"] is False
+    assert "LLM_ON" in none_loaded
+    assert 1 not in none_loaded
+    with pytest.raises(AttributeError):
+        _ = none_loaded._nope
+    with pytest.raises(AttributeError):
+        _ = none_loaded.NOT_A_KEY
+    with pytest.raises(KeyError):
+        _ = none_loaded["NOT_A_KEY"]
+
+
+def test_explicit_mapping_changes_resolved_values() -> None:
+    loaded = load_trader_settings(
+        {
+            "HERMES_LLM_ON": " YES ",
+            "HERMES_SHADOW_MIN_DAYS": "+21",
+            "HERMES_OOM_SCORE_ADJ_N8N": "-400",
+            "HERMES_EDGE_MIN_R": "0.2",
+            "HERMES_TRADER_MODE": "shadow",
+            "HERMES_RUNTIME_MODE": "separate_python",
+            "HERMES_QUICK_X4_MODE": "block",
+            "HERMES_TRADER_REASONING_EFFORT": "medium",
+            "HERMES_PROMPT_CACHE_TTL_TRADER": "24h",
+            "HERMES_NIGHT_START": "00:00",
+            "HERMES_TRADER_ENTRY_MODEL": "openai/gpt-test",
+            "HERMES_SKILL_PROMOTE_PREFIX": "sk-ok",
+            "HERMES_EGRESS_ALLOW": "example.com:443",
+            "HERMES_ASSIST_HOURS": "0",
+            "HERMES_TP_R_LEVELS": "1.5",
+            "HERMES_REVIEW_TF_LIST": "1h",
+            "HERMES_AGENT_UNIVERSE_EXTRA": "BTCUSDT",
+            "HERMES_RISK_PCT_SOURCE": "3",
+            "HERMES_MAX_LEVERAGE": "5",
+            "HERMES_CONFIDENCE_THRESHOLD": "0.55",
+            "HERMES_ATR_STOP_MULT": "1.5",
+            "HERMES_QUICK_SAME_SIDE_CAP": "1",
+            "HERMES_BINANCE_RO_OWNER": "none",
+            "HERMES_DIGEST_SCHEDULE": "4h_close",
+            "HERMES_DIGEST_CACHE_SLOTS": "07",
+            "HERMES_REVIEW_GATE_MODE": "gate",
+            "HERMES_ASSIST_CARDS_MODE": "fallback",
+            "HERMES_HTF_ENABLED": "0",
+            "IGNORED_OPENROUTER_API_KEY": "supersecretvalue",
+        }
+    )
+    assert loaded.LLM_ON is True
+    assert loaded.SHADOW_MIN_DAYS == 21
+    assert loaded.OOM_SCORE_ADJ_N8N == -400
+    assert loaded.EDGE_MIN_R == 0.2
+    assert loaded.HERMES_TRADER_MODE == "shadow"
+    assert loaded.HERMES_RUNTIME_MODE == "separate_python"
+    assert loaded.quick_x4_mode == "block"
+    assert loaded.TRADER_REASONING_EFFORT == "medium"
+    assert loaded.PROMPT_CACHE_TTL_TRADER == "24h"
+    assert loaded.NIGHT_START == "00:00"
+    assert loaded.TRADER_ENTRY_MODEL == "openai/gpt-test"
+    assert loaded.SKILL_PROMOTE_PREFIX == "sk-ok"
+    assert loaded.HERMES_EGRESS_ALLOW == "example.com:443"
+    assert loaded.ASSIST_HOURS == (0,)
+    assert loaded.TP_R_LEVELS == (1.5,)
+    assert loaded.REVIEW_TF_LIST == ("1h",)
+    assert loaded.AGENT_UNIVERSE_EXTRA == ("BTCUSDT",)
+    assert loaded.RISK_PCT_SOURCE == 3.0
+    assert loaded.MAX_LEVERAGE == 5
+    assert loaded.CONFIDENCE_THRESHOLD == 0.55
+    assert loaded.ATR_STOP_MULT == 1.5
+    assert loaded.quick_same_side_cap == 1
+    assert loaded.BINANCE_RO_OWNER == "none"
+    assert loaded.DIGEST_SCHEDULE == "4h_close"
+    assert loaded.DIGEST_CACHE_SLOTS == ("07",)
+    assert loaded.REVIEW_GATE_MODE == "gate"
+    assert loaded.ASSIST_CARDS_MODE == "fallback"
+    assert loaded.HTF_ENABLED is False
+    assert loaded.TG_ADVICE_ON is False
+
+
+def test_roundtrip_of_every_default_is_accepted() -> None:
+    env: dict[str, str] = {}
+    for spec in settings_catalog():
+        value = spec.default
+        if spec.kind == "bool":
+            env[spec.env] = "true" if value else "false"
+        elif spec.kind in {"int", "float", "enum", "clock", "model", "token", "hostport"}:
+            env[spec.env] = str(value)
+        elif isinstance(value, tuple) and value:
+            env[spec.env] = ",".join(str(item) for item in value)
+    loaded = load_trader_settings(env)
+    for spec in settings_catalog():
+        assert getattr(loaded, spec.key) == spec.default
+
+
+def test_invalid_values_fall_back_without_raising(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING, logger="jarvise_trader.settings")
+    long_host = ("a" * 80) + ":443"
+    cases: tuple[tuple[str, object, str, str, object], ...] = (
+        ("HERMES_LLM_ON", "on", "bad_bool", "LLM_ON", False),
+        ("HERMES_LLM_ON", 1, "bad_type", "LLM_ON", False),
+        ("HERMES_LLM_ON", "   ", "", "LLM_ON", False),
+        ("HERMES_SHADOW_MIN_DAYS", "1.5", "bad_int", "SHADOW_MIN_DAYS", 14),
+        ("HERMES_SHADOW_MIN_DAYS", "0", "out_of_range", "SHADOW_MIN_DAYS", 14),
+        ("HERMES_EDGE_MIN_R", "abc", "bad_float", "EDGE_MIN_R", 0.15),
+        ("HERMES_EDGE_MIN_R", "NaN", "non_finite", "EDGE_MIN_R", 0.15),
+        ("HERMES_EDGE_MIN_R", "1e309", "non_finite", "EDGE_MIN_R", 0.15),
+        ("HERMES_TRADER_MODE", "OFF", "bad_enum", "HERMES_TRADER_MODE", "off"),
+        ("HERMES_NIGHT_START", "7:30", "bad_clock", "NIGHT_START", "23:30"),
+        ("HERMES_NIGHT_START", "24:00", "bad_clock", "NIGHT_START", "23:30"),
+        (
+            "HERMES_TRADER_ENTRY_MODEL",
+            "has space",
+            "bad_token",
+            "TRADER_ENTRY_MODEL",
+            "anthropic/claude-opus-5.5",
+        ),
+        ("HERMES_SKILL_PROMOTE_PREFIX", "has space", "bad_token", "SKILL_PROMOTE_PREFIX", "sk:"),
+        ("HERMES_EGRESS_ALLOW", "no-port", "bad_token", "HERMES_EGRESS_ALLOW", "openrouter.ai:443"),
+        ("HERMES_EGRESS_ALLOW", "EXAMPLE.com:443", "bad_token", "HERMES_EGRESS_ALLOW", "openrouter.ai:443"),
+        ("HERMES_EGRESS_ALLOW", long_host, "bad_token", "HERMES_EGRESS_ALLOW", "openrouter.ai:443"),
+        (
+            "HERMES_EGRESS_ALLOW",
+            "example.com:99999",
+            "out_of_range",
+            "HERMES_EGRESS_ALLOW",
+            "openrouter.ai:443",
+        ),
+        ("HERMES_MAX_LEVERAGE", "6", "out_of_range", "MAX_LEVERAGE", 5),
+        ("HERMES_CONFIDENCE_THRESHOLD", "0.54", "out_of_range", "CONFIDENCE_THRESHOLD", 0.55),
+        ("HERMES_ATR_STOP_MULT", "1.4", "out_of_range", "ATR_STOP_MULT", 1.5),
+        ("HERMES_QUICK_SAME_SIDE_CAP", "6", "out_of_range", "quick_same_side_cap", 2),
+        ("HERMES_RISK_PCT_SOURCE", "4", "out_of_range", "RISK_PCT_SOURCE", 1.0),
+        ("HERMES_OOM_SCORE_ADJ_N8N", "-1001", "out_of_range", "OOM_SCORE_ADJ_N8N", 0),
+        ("HERMES_BINANCE_RO_OWNER", "jobs", "bad_enum", "BINANCE_RO_OWNER", "none"),
+        ("HERMES_LLM_MODEL", "anthropic/claude-opus-5.5", "bad_enum", "LLM_MODEL", "role_routed"),
+        ("HERMES_DIGEST_SCHEDULE", "daily", "bad_enum", "DIGEST_SCHEDULE", "4h_close"),
+        ("HERMES_AGENT_UNIVERSE_EXTRA", "btcusdt", "bad_csv", "AGENT_UNIVERSE_EXTRA", ()),
+        ("HERMES_AGENT_UNIVERSE_EXTRA", "BTCUSDT,", "bad_csv", "AGENT_UNIVERSE_EXTRA", ()),
+        ("HERMES_AGENT_UNIVERSE_EXTRA", "BTCUSDT,BTCUSDT", "duplicate", "AGENT_UNIVERSE_EXTRA", ()),
+        ("HERMES_ASSIST_HOURS", "0,0", "duplicate", "ASSIST_HOURS", (0, 4, 8, 12, 16, 20)),
+        ("HERMES_ASSIST_HOURS", "24", "out_of_range", "ASSIST_HOURS", (0, 4, 8, 12, 16, 20)),
+        ("HERMES_TP_R_LEVELS", "0", "out_of_range", "TP_R_LEVELS", (1.0, 2.0)),
+        ("HERMES_TP_R_LEVELS", "1,", "bad_csv", "TP_R_LEVELS", (1.0, 2.0)),
+        ("HERMES_TP_R_LEVELS", "1,1", "duplicate", "TP_R_LEVELS", (1.0, 2.0)),
+        ("HERMES_TP_R_LEVELS", "1,2,3,4,5,6,7,8,9,10,11", "bad_csv", "TP_R_LEVELS", (1.0, 2.0)),
+        ("HERMES_REVIEW_TF_LIST", "4h,", "bad_csv", "REVIEW_TF_LIST", ("4h", "1h", "15m", "5m")),
+        ("HERMES_REVIEW_TF_LIST", "9h", "bad_enum", "REVIEW_TF_LIST", ("4h", "1h", "15m", "5m")),
+        ("HERMES_REVIEW_TF_LIST", "4h,4h", "duplicate", "REVIEW_TF_LIST", ("4h", "1h", "15m", "5m")),
+        ("HERMES_TRADER_MODE", "!" * 100, "bad_enum", "HERMES_TRADER_MODE", "off"),
+    )
+    for env_name, raw, reason, key, expected in cases:
+        caplog.clear()
+        loaded = load_trader_settings({env_name: raw})
+        assert getattr(loaded, key) == expected
+        warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+        if reason == "":
+            assert warnings == []
+        else:
+            assert len(warnings) == 1
+            assert f"reason={reason}" in warnings[0].getMessage()
+            assert "supersecret" not in warnings[0].getMessage()
+    symbols = ",".join(f"S{index:02d}" for index in range(51))
+    loaded = load_trader_settings({"HERMES_AGENT_UNIVERSE": symbols})
+    assert loaded.AGENT_UNIVERSE == LOCKED_DEFAULTS["AGENT_UNIVERSE"]
+
+
+def test_ordered_pair_violation_resets_both_keys(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING, logger="jarvise_trader.settings")
+    loaded = load_trader_settings({"HERMES_EMA_FAST": "100", "HERMES_EMA_MID": "40"})
+    assert loaded.EMA_FAST == 20
+    assert loaded.EMA_MID == 50
+    assert loaded.EMA_SLOW == 200
+    assert "pair=EMA_FAST/EMA_MID" in caplog.text
+    assert "reason=min_gt_max" in caplog.text
+    caplog.clear()
+    chained = load_trader_settings(
+        {"HERMES_EMA_FAST": "100", "HERMES_EMA_MID": "40", "HERMES_EMA_SLOW": "10"}
+    )
+    assert (chained.EMA_FAST, chained.EMA_MID, chained.EMA_SLOW) == (20, 50, 200)
+    assert "pair=EMA_MID/EMA_SLOW" in caplog.text
+
+
+def test_load_logs_every_key_and_no_secrets(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="jarvise_trader.settings")
+    load_trader_settings(
+        {
+            "OPENROUTER_API_KEY": "supersecretvalue",
+            "BINANCE_API_KEY": "supersecretvalue",
+            "HERMES_LLM_ON": "\nbad value\n",
+        }
+    )
+    info = [
+        record
+        for record in caplog.records
+        if record.name == "jarvise_trader.settings" and record.levelno == logging.INFO
+    ]
+    logged = [record.getMessage() for record in info]
+    assert len(logged) == 366
+    keys = {line.split(" ", 3)[2].split("=", 1)[1] for line in logged}
+    assert keys == {spec.key for spec in settings_catalog()}
+    blob = "\n".join(record.getMessage() for record in caplog.records)
+    assert "key=LLM_ON value=false" in blob
+    assert "key=AGENT_UNIVERSE_EXTRA value=-" in blob
+    assert "unit=bool" in blob
+    for banned in ("supersecretvalue", "OPENROUTER_API_KEY", "PRIVATE_KEY", ".pem", "JARVISE_LIVE"):
+        assert banned not in blob
+    assert "bad value" in blob
+
+
+def test_parser_guards_for_missing_bounds_and_unknown_kind() -> None:
+    missing = SettingSpec(key="MISSING", kind="int", default=1, unit="count", minimum=None)
+    with pytest.raises(TypeError, match="missing numeric bounds"):
+        settings_mod._numeric_bounds(missing)
+    csv_missing = SettingSpec(
+        key="CSV",
+        kind="csv_int",
+        default=(),
+        unit="count",
+        minimum=1,
+        maximum=2,
+    )
+    with pytest.raises(TypeError, match="missing numeric bounds"):
+        settings_mod._numeric_bounds(csv_missing)
+    unknown = SettingSpec(key="NOPE", kind="nope", default=0, unit="count")
+    parsed = settings_mod._parse(unknown, "1")
+    assert isinstance(parsed, settings_mod._Bad)
+    assert parsed.reason == "bad_token"
+
+
+def test_package_source_does_not_touch_live_code() -> None:
+    root = Path(__file__).resolve().parents[2] / "src" / "jarvise_trader"
+    text = "\n".join(path.read_text() for path in sorted(root.glob("*.py")))
+    assert "os.environ" not in text
+    assert "OPENROUTER_API_KEY" not in text
+    assert "JARVISE_LIVE_TRADING" not in text
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("import ", "from ")):
+            for name in (
+                "jarvise_analyze",
+                "jarvise_assist",
+                "jarvise_ingest",
+                "jarvise_paper",
+                "jarvise_risk",
+                "jarvise_trade",
+            ):
+                assert re.search(rf"\b{name}\b", stripped) is None
+    import jarvise_trader
+
+    assert set(jarvise_trader.__all__) == {
+        "ORDERED_PAIRS",
+        "DirectionalMovement",
+        "MarketStructure",
+        "SettingSpec",
+        "SwingPivot",
+        "TraderSettings",
+        "adx",
+        "atr",
+        "describe_structure",
+        "ema",
+        "load_trader_settings",
+        "market_structure",
+        "settings_catalog",
+        "swing_pivots",
+    }
