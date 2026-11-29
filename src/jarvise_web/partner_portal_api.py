@@ -292,7 +292,9 @@ def partner_meta() -> JSONResponse:
             "privacy_version": auth.PRIVACY_VERSION,
             "min_deposit_usdt": str(ps.MIN_DEPOSIT_USDT),
             "google_client_id": (os.environ.get("JARVISE_PARTNER_GOOGLE_CLIENT_ID") or "").strip() or None,
-            # Login/signup: every viewport. Portfolio UI (/app): phone/tablet only.
+            "liff_id": (os.environ.get("JARVISE_PARTNER_LIFF_ID") or "").strip() or None,
+            "line_login": auth.line_login_enabled(),
+            # Portfolio UI (/app): phone/tablet only. Entry is the LINE Mini App.
             "mobile_only": True,
             "max_width_px": 1024,
         }
@@ -313,15 +315,17 @@ async def partner_signup(request: Request) -> JSONResponse:
     privacy_v = str(body.get("privacy_version") or "")
     referrer = body.get("referrer_partner_id")
     referrer_s = str(referrer).strip() if referrer else None
+    line_token = str(body.get("line_id_token") or "").strip()
+    if auth.line_login_enabled() and not line_token:
+        return _json({"ok": False, "reason": "line_required"}, status_code=400)
     conn = open_db(_db_path())
     try:
-        google_token = str(body.get("google_id_token") or "").strip()
         claims: dict[str, Any] | None = None
-        if google_token:
-            claims = auth.verify_google_id_token(google_token)
+        if line_token:
+            claims = auth.verify_line_id_token(line_token)
             if claims is None:
-                return _json({"ok": False, "reason": "bad_google"}, status_code=400)
-            out = auth.signup_google(
+                return _json({"ok": False, "reason": "bad_line"}, status_code=400)
+            out = auth.signup_line(
                 conn,
                 claims=claims,
                 terms_version=terms_v,
@@ -330,21 +334,39 @@ async def partner_signup(request: Request) -> JSONResponse:
                 referrer_partner_id=referrer_s,
             )
         else:
-            out = auth.signup_email(
-                conn,
-                email=str(body.get("email") or ""),
-                password=str(body.get("password") or ""),
-                terms_version=terms_v,
-                privacy_version=privacy_v,
-                now_ms=auth.now_ms(),
-                referrer_partner_id=referrer_s,
-            )
+            google_token = str(body.get("google_id_token") or "").strip()
+            if google_token:
+                claims = auth.verify_google_id_token(google_token)
+                if claims is None:
+                    return _json({"ok": False, "reason": "bad_google"}, status_code=400)
+                out = auth.signup_google(
+                    conn,
+                    claims=claims,
+                    terms_version=terms_v,
+                    privacy_version=privacy_v,
+                    now_ms=auth.now_ms(),
+                    referrer_partner_id=referrer_s,
+                )
+            else:
+                out = auth.signup_email(
+                    conn,
+                    email=str(body.get("email") or ""),
+                    password=str(body.get("password") or ""),
+                    terms_version=terms_v,
+                    privacy_version=privacy_v,
+                    now_ms=auth.now_ms(),
+                    referrer_partner_id=referrer_s,
+                )
         if not out.get("ok"):
             return _json(out, status_code=400)
         approval = str(out.get("approval_status") or auth.APPROVAL_PENDING)
         if not out.get("existing"):
-            email = str((claims or {}).get("email") or body.get("email") or "")
-            display = auth.display_name_from_email(email)
+            if line_token and claims is not None:
+                email = str(claims.get("email") or "")
+                display = auth.display_name_from_line_sub(str(claims.get("sub") or ""))
+            else:
+                email = str((claims or {}).get("email") or body.get("email") or "")
+                display = auth.display_name_from_email(email)
             _notify_web_signup(
                 conn,
                 str(out["partner_id"]),
@@ -368,6 +390,30 @@ async def partner_login(request: Request) -> JSONResponse:
     body = await request.json()
     conn = open_db(_db_path())
     try:
+        line_token = str(body.get("line_id_token") or "").strip()
+        if auth.line_login_enabled() and not line_token:
+            return _json({"ok": False, "reason": "line_required"}, status_code=400)
+        if line_token:
+            claims = auth.verify_line_id_token(line_token)
+            if claims is None:
+                return _json({"ok": False, "reason": "bad_credentials"}, status_code=401)
+            row = conn.execute(
+                "SELECT partner_id, approval_status FROM partner_web_account WHERE line_sub = ?",
+                (claims["sub"],),
+            ).fetchone()
+            if row is None:
+                return _json({"ok": False, "reason": "not_registered"}, status_code=404)
+            with transaction(conn):
+                token = auth.create_session(conn, str(row["partner_id"]), now_ms=auth.now_ms())
+            status = str(row["approval_status"] or auth.APPROVAL_APPROVED)
+            return _json(
+                {
+                    "ok": True,
+                    "partner_id": str(row["partner_id"]),
+                    "approval_status": status,
+                },
+                token=token,
+            )
         google_token = str(body.get("google_id_token") or "").strip()
         if google_token:
             claims = auth.verify_google_id_token(google_token)

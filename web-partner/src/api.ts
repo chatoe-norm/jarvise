@@ -6,7 +6,9 @@ export type Meta = {
   privacy_version: string;
   min_deposit_usdt: string;
   google_client_id: string | null;
-  /** Portfolio surface is phone/tablet only; login works on every viewport. */
+  liff_id: string | null;
+  line_login: boolean;
+  /** Portfolio surface is phone/tablet only. Entry is the LINE Mini App. */
   mobile_only: boolean;
   max_width_px: number;
 };
