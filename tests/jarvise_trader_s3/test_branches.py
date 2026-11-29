@@ -967,6 +967,7 @@ def test_size_and_portfolio_edges() -> None:
     sized = size_position(_plan(entry=100, stop=101.5), book, SETTINGS, score=100, now_ms=AS_OF)
     assert sized.reason == "ok" and sized.risk_usdt is not None and sized.gross_risk_usdt is not None
     assert sized.risk_usdt > sized.gross_risk_usdt
+    assert sized.leverage == 5
 
     with pytest.raises(ValueError, match="bad_action"):
         ManagementAction("XRPUSDT", "flatten", "flatten XRPUSDT")

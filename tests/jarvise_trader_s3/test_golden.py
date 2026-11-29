@@ -124,9 +124,10 @@ def test_f4_stacked_book_shows_5_81_and_refuses_another_major() -> None:
 
 def test_stale_incomplete_account_keeps_the_picture_and_refuses_size() -> None:
     market = short_market("XRPUSDT")
+    held = _position("XRPUSDT")
     stale = analyze_market(
         market,
-        account=_account(as_of_ms=AS_OF - 120_001),
+        account=_account(positions=(held,), as_of_ms=AS_OF - 120_001),
         now_ms=AS_OF,
     )
     assert stale.symbols[0].regimes
@@ -146,7 +147,11 @@ def test_stale_incomplete_account_keeps_the_picture_and_refuses_size() -> None:
     assert aged.management == ()
     assert "position_stale" in aged.warnings
 
-    incomplete = analyze_market(market, account=_account(complete=False), now_ms=AS_OF)
+    incomplete = analyze_market(
+        market,
+        account=_account(positions=(held,), complete=False),
+        now_ms=AS_OF,
+    )
     assert incomplete.admissions[0].qty is None
     assert incomplete.management == ()
     assert "incomplete" in incomplete.warnings
@@ -598,3 +603,27 @@ def test_fee_math_helpers_and_plan_edges() -> None:
     assert view.plan.targets[1].partial_pct is None
     assert isinstance(zone, PriceZone)
     assert Decimal("47.90") == Decimal("23.95") + Decimal("23.95")
+
+
+def test_unsizeable_book_is_blocked_even_if_size_returns_qty(monkeypatch) -> None:
+    from jarvise_trader import risk_guard as guard
+
+    def _fake_size(*args: object, **kwargs: object) -> SizeResult:
+        return SizeResult(
+            reason="ok",
+            qty=1.0,
+            leverage=5,
+            risk_usdt=1.0,
+            risk_pct=1.0,
+            margin_usdt=20.0,
+        )
+
+    monkeypatch.setattr(guard, "size_position", _fake_size)
+    result = analyze_market(
+        short_market("XRPUSDT"),
+        account=_account(complete=False),
+        now_ms=AS_OF,
+    )
+    assert result.size_status == "cannot_recommend_size"
+    assert result.admissions[0].qty is None
+    assert result.admissions[0].reason == "cannot_recommend_size"
