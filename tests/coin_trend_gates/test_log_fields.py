@@ -1,0 +1,828 @@
+"""Log-only coin-trend fields. They do not change passed or codes."""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+from dataclasses import replace
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+from tests.jarvise_trader_s1.locked_defaults import clear_live_env
+
+from jarvise_assist.sizing import SizedSignal
+from jarvise_assist.store import insert_signal
+from jarvise_ingest.db import open_db, upsert_market_technicals
+from jarvise_trader.coin_trend_gates import (
+    ONE_H_MS,
+    OhlcBars,
+    OpenBook,
+    TrendCard,
+    _zone_edge,
+    blank_metrics,
+    evaluate_cards,
+    gate_config,
+    load_1h_ohlc,
+    read_open_book,
+    shadow_log_scan,
+    shadow_metrics,
+)
+from jarvise_trader.indicators import atr, ema
+from jarvise_trader.settings import load_trader_settings
+
+
+@pytest.fixture(autouse=True)
+def _strip_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    clear_live_env(monkeypatch)
+
+
+def _config(**overrides: object):
+    config = gate_config(load_trader_settings(None, quiet=True))
+    if not overrides:
+        return config
+    return replace(config, **overrides)  # type: ignore[arg-type]
+
+
+def _bars(high: list[float], low: list[float], close: list[float]) -> OhlcBars:
+    return OhlcBars(tuple(high), tuple(low), tuple(close))
+
+
+def _card(
+    bars: OhlcBars,
+    *,
+    side: str = "long",
+    entry: float = 100.0,
+    stop: float = 90.0,
+    loss: Decimal | None = Decimal("6"),
+    symbol: str = "BTCUSDT",
+) -> TrendCard:
+    return TrendCard(
+        symbol=symbol,
+        side=side,
+        entry=entry,
+        stop=stop,
+        leverage=2,
+        confidence=0.8,
+        bars=bars,
+        loss_at_stop=loss,
+    )
+
+
+def _flat(n: int, *, high: float = 11.0, low: float = 9.0, close: float = 10.0) -> OhlcBars:
+    return _bars([high] * n, [low] * n, [close] * n)
+
+
+def _metrics(
+    bars: OhlcBars,
+    *,
+    bars_1h: OhlcBars | None = None,
+    book: OpenBook | None = None,
+    balance: Decimal | float | None = Decimal("100"),
+    **overrides: object,
+):
+    config = _config(**overrides)
+    card = overrides.pop("card", None)
+    if card is None:
+        card = _card(bars, loss=Decimal("6"))
+    return shadow_metrics(
+        card,
+        config,
+        bars_1h=OhlcBars((), (), ()) if bars_1h is None else bars_1h,
+        book=book if book is not None else OpenBook(frozenset(), Decimal(0), True),
+        balance=balance,
+    )
+
+
+def _peaks(level_a: float, level_b: float | None = None) -> OhlcBars:
+    high = [10.0] * 16
+    high[4] = level_a
+    if level_b is not None:
+        high[10] = level_b
+    low = [8.0] * 16
+    close = [9.0] * 16
+    return _bars(high, low, close)
+
+
+def _troughs(level_a: float, level_b: float | None = None) -> OhlcBars:
+    low = [90.0] * 16
+    low[4] = level_a
+    if level_b is not None:
+        low[10] = level_b
+    high = [92.0] * 16
+    close = [91.0] * 16
+    return _bars(high, low, close)
+
+
+def _level(lo: float, hi: float):
+    from jarvise_trader.coin_trend_gates import _Level
+
+    return _Level(lo=lo, hi=hi, last_index=0)
+
+
+def test_atr_ratio_mean_hole_and_zero() -> None:
+    steady = _metrics(_flat(8), atr_period=1, atr_avg_window=3, ema_fast_period=2)
+    assert steady.atr_ratio == pytest.approx(1.0)
+    assert "atr_ratio" not in dict(steady.null_reasons)
+
+    wide = [11.0] * 8
+    wide[-1] = 20.0
+    rising = _metrics(_bars(wide, [9.0] * 8, [10.0] * 8), atr_period=1, atr_avg_window=3, ema_fast_period=2)
+    assert rising.atr_ratio is not None and rising.atr_ratio > 1
+
+    short = _metrics(_flat(4), atr_period=14, atr_avg_window=3, ema_fast_period=2)
+    assert short.atr_ratio is None
+    assert dict(short.null_reasons)["atr_ratio"] == "insufficient_bars"
+
+    zero = _metrics(_flat(8, high=10, low=10, close=10), atr_period=1, atr_avg_window=3, ema_fast_period=2)
+    assert zero.atr_ratio is None
+    assert dict(zero.null_reasons)["atr_ratio"] == "atr_avg_zero"
+    assert dict(zero.null_reasons)["ema20_dist_atr"] == "atr_zero"
+
+    broken = _metrics(OhlcBars((1.0, 2.0, 3.0), (1.0,), (1.0, 2.0, 3.0)), atr_period=1, atr_avg_window=1)
+    assert broken.atr_ratio is None
+    assert dict(broken.null_reasons)["atr_ratio"] == "insufficient_bars"
+
+
+def test_ema_distance_is_signed_and_uses_the_last_bar() -> None:
+    close = [float(index) for index in range(1, 9)]
+    bars = _bars([value + 1 for value in close], [value - 1 for value in close], close)
+    metrics = _metrics(bars, atr_period=1, atr_avg_window=3, ema_fast_period=3)
+    last_ema = ema(close, 3)[-1]
+    last_atr = atr(bars.high, bars.low, bars.close, 1)[-1]
+    assert last_ema is not None and last_atr is not None
+    assert metrics.ema20_dist_atr == pytest.approx((close[-1] - last_ema) / last_atr)
+    assert metrics.ema20_dist_atr is not None and metrics.ema20_dist_atr > 0
+
+    dropped = close[:-1] + [close[-2] - 5]
+    down = _metrics(
+        _bars([value + 1 for value in dropped], [value - 1 for value in dropped], dropped),
+        atr_period=1,
+        atr_avg_window=3,
+        ema_fast_period=3,
+    )
+    assert down.ema20_dist_atr is not None and down.ema20_dist_atr < 0
+
+    missing = _metrics(_flat(4), ema_fast_period=20, atr_period=1, atr_avg_window=2)
+    assert missing.ema20_dist_atr is None
+    assert dict(missing.null_reasons)["ema20_dist_atr"] == "insufficient_bars"
+    bad_period = _metrics(_flat(8), ema_fast_period=0, atr_period=1, atr_avg_window=3)
+    assert dict(bad_period.null_reasons)["ema20_dist_atr"] == "insufficient_bars"
+
+
+def _swing_lows(last: float) -> OhlcBars:
+    low = [5.0, 5.0, 1.0, 5.0, 5.0, last, 5.0, 5.0]
+    high = [value + 2 for value in low]
+    close = [value + 1 for value in low]
+    return _bars(high, low, close)
+
+
+def test_structure_stop_uses_the_last_1h_swing_and_nulls_the_bad_cases() -> None:
+    bars = _swing_lows(4.0)
+    last_atr = atr(bars.high, bars.low, bars.close, 1)[-1]
+    assert last_atr is not None
+    metrics = shadow_metrics(
+        _card(_flat(8), entry=100, stop=90),
+        _config(
+            atr_period=1, struct_pivot_n_1h=1, struct_stop_atr_mult=0.75, ema_fast_period=2, atr_avg_window=3
+        ),
+        bars_1h=bars,
+        book=OpenBook(frozenset(), Decimal(0), True),
+        balance=Decimal("100"),
+    )
+    expected = 4.0 - 0.75 * last_atr
+    assert metrics.structure_stop == pytest.approx(expected)
+    assert metrics.structure_stop_r == pytest.approx(abs(100 - expected) / 10)
+    assert metrics.structure_stop_pct == pytest.approx((expected - 100) / 100 * 100)
+    assert "structure_stop" not in dict(metrics.null_reasons)
+
+    wrong = shadow_metrics(
+        _card(_flat(8), entry=1, stop=0.5),
+        _config(atr_period=1, struct_pivot_n_1h=1, ema_fast_period=2, atr_avg_window=3),
+        bars_1h=bars,
+        book=OpenBook(frozenset(), Decimal(0), True),
+        balance=Decimal("100"),
+    )
+    assert wrong.structure_stop is None
+    assert dict(wrong.null_reasons)["structure_stop"] == "stop_wrong_side"
+    assert dict(wrong.null_reasons)["structure_stop_r"] == "stop_wrong_side"
+
+    empty = _metrics(_flat(8), atr_period=1, atr_avg_window=3, ema_fast_period=2)
+    assert dict(empty.null_reasons)["structure_stop"] == "no_1h_bars"
+
+    short = shadow_metrics(
+        _card(_flat(8)),
+        _config(atr_period=1, struct_pivot_n_1h=3, ema_fast_period=2, atr_avg_window=3),
+        bars_1h=_flat(4),
+        book=OpenBook(frozenset(), Decimal(0), True),
+        balance=Decimal("100"),
+    )
+    assert dict(short.null_reasons)["structure_stop"] == "insufficient_bars"
+
+    bad_side = shadow_metrics(
+        _card(_flat(8), side="flat"),
+        _config(atr_period=1, struct_pivot_n_1h=1, ema_fast_period=2, atr_avg_window=3),
+        bars_1h=bars,
+        book=OpenBook(frozenset(), Decimal(0), True),
+        balance=Decimal("100"),
+    )
+    assert dict(bad_side.null_reasons)["structure_stop"] == "bad_side"
+    assert dict(bad_side.null_reasons)["target_blocked"] == "bad_side"
+
+    zero_r = shadow_metrics(
+        _card(_flat(8), entry=100, stop=100),
+        _config(atr_period=1, struct_pivot_n_1h=1, ema_fast_period=2, atr_avg_window=3),
+        bars_1h=bars,
+        book=OpenBook(frozenset(), Decimal(0), True),
+        balance=Decimal("100"),
+    )
+    assert zero_r.structure_stop is not None
+    assert zero_r.structure_stop_r is None
+    assert dict(zero_r.null_reasons)["structure_stop_r"] == "zero_r"
+    assert dict(zero_r.null_reasons)["target_blocked"] == "zero_r"
+    assert "structure_stop" not in dict(zero_r.null_reasons)
+
+    negative = _swing_lows(0.0)
+    at_zero = shadow_metrics(
+        _card(_flat(8), entry=0, stop=1),
+        _config(atr_period=1, struct_pivot_n_1h=1, ema_fast_period=2, atr_avg_window=3),
+        bars_1h=negative,
+        book=OpenBook(frozenset(), Decimal(0), True),
+        balance=Decimal("100"),
+    )
+    assert at_zero.structure_stop is not None and at_zero.structure_stop < 0
+    assert at_zero.structure_stop_pct is None
+    assert dict(at_zero.null_reasons)["structure_stop_pct"] == "bad_entry"
+    assert at_zero.structure_stop_r is not None
+
+    broken = shadow_metrics(
+        _card(_flat(8)),
+        _config(atr_period=0, struct_pivot_n_1h=1, ema_fast_period=2, atr_avg_window=3),
+        bars_1h=_flat(6),
+        book=OpenBook(frozenset(), Decimal(0), True),
+        balance=Decimal("100"),
+    )
+    assert dict(broken.null_reasons)["structure_stop"] == "insufficient_bars"
+
+
+def test_target_blocked_is_exclusive_at_2r_and_needs_two_touches() -> None:
+    """Exactly entry ± 2R does not block. A level strictly inside does.
+
+    ``target_blocked`` true means a level is in the way. The logged price is
+    the near edge (the side first touched from entry).
+    """
+    common = dict(
+        atr_period=1, atr_avg_window=3, ema_fast_period=2, pivot_n=2, sr_buffer_atr=0.0, sr_lookback=60
+    )
+    book = OpenBook(frozenset(), Decimal(0), True)
+    config = _config(**common)
+
+    def run(
+        level_a: float, level_b: float | None, *, side: str = "long", entry: float = 100, stop: float = 90
+    ):
+        return shadow_metrics(
+            _card(_peaks(level_a, level_b), side=side, entry=entry, stop=stop),
+            config,
+            bars_1h=OhlcBars((), (), ()),
+            book=book,
+            balance=Decimal("100"),
+        )
+
+    at_far = run(120, 120)
+    assert at_far.target_blocked is False
+    assert at_far.target_blocked_level is None
+    assert "target_blocked" not in dict(at_far.null_reasons)
+
+    inside = run(119, 119)
+    assert inside.target_blocked is True
+    assert inside.target_blocked_level == pytest.approx(119)
+
+    at_entry = run(100, 100)
+    assert at_entry.target_blocked is False
+
+    beyond = run(121, 121)
+    assert beyond.target_blocked is False
+
+    one_touch = run(110, None)
+    assert one_touch.target_blocked is False
+
+    nearer = shadow_metrics(
+        _card(_peaks(115, 105), entry=100, stop=90),
+        _config(**common, target_room_min_touches=1),
+        bars_1h=OhlcBars((), (), ()),
+        book=book,
+        balance=Decimal("100"),
+    )
+    assert nearer.target_blocked is True
+    assert nearer.target_blocked_level == pytest.approx(105)
+
+    def run_short(level_a: float, level_b: float):
+        return shadow_metrics(
+            _card(_troughs(level_a, level_b), side="short", entry=100, stop=110),
+            config,
+            bars_1h=OhlcBars((), (), ()),
+            book=book,
+            balance=Decimal("100"),
+        )
+
+    short = run_short(81, 81)
+    assert short.target_blocked is True
+    assert short.target_blocked_level == pytest.approx(81)
+    exact_short = run_short(80, 80)
+    assert exact_short.target_blocked is False
+
+    no_room = shadow_metrics(
+        _card(_peaks(110, 110)),
+        _config(**common, target_room_r=0),
+        bars_1h=OhlcBars((), (), ()),
+        book=book,
+        balance=Decimal("100"),
+    )
+    assert no_room.target_blocked is False
+
+    no_atr = shadow_metrics(
+        _card(_flat(4)),
+        _config(atr_period=14, pivot_n=2),
+        bars_1h=OhlcBars((), (), ()),
+        book=book,
+        balance=Decimal("100"),
+    )
+    assert no_atr.target_blocked is None
+    assert dict(no_atr.null_reasons)["target_blocked"] == "insufficient_bars"
+    assert dict(no_atr.null_reasons)["target_blocked_level"] == "insufficient_bars"
+
+    bad_pivot = shadow_metrics(
+        _card(_flat(8)),
+        _config(atr_period=1, atr_avg_window=3, ema_fast_period=2, pivot_n=0),
+        bars_1h=OhlcBars((), (), ()),
+        book=book,
+        balance=Decimal("100"),
+    )
+    assert dict(bad_pivot.null_reasons)["target_blocked"] == "insufficient_bars"
+    assert dict(bad_pivot.null_reasons)["nearest_sr"] == "insufficient_bars"
+
+
+def test_nearest_sr_picks_the_closer_level_and_breaks_ties() -> None:
+    low = [99.0] * 12
+    high = [101.0] * 12
+    low[3] = 90.0
+    high[8] = 110.0
+    close = [100.0] * 12
+    bars = _bars(high, low, close)
+    config = _config(
+        atr_period=1, atr_avg_window=3, ema_fast_period=2, pivot_n=1, sr_buffer_atr=0.0, sr_lookback=60
+    )
+    book = OpenBook(frozenset(), Decimal(0), True)
+    tied = shadow_metrics(
+        _card(bars, entry=100, stop=90),
+        config,
+        bars_1h=OhlcBars((), (), ()),
+        book=book,
+        balance=Decimal("100"),
+    )
+    assert tied.nearest_sr is not None
+    assert tied.nearest_sr.side == "support"
+    assert tied.nearest_sr.price == pytest.approx(90)
+    assert tied.nearest_sr.dist_pct == pytest.approx(10)
+    last_atr = atr(bars.high, bars.low, bars.close, 1)[-1]
+    assert last_atr is not None
+    assert tied.nearest_sr.dist_atr == pytest.approx(10 / last_atr)
+
+    low[3] = 70.0
+    high[8] = 105.0
+    nearer = shadow_metrics(
+        _card(_bars(high, low, close), entry=100, stop=90),
+        config,
+        bars_1h=OhlcBars((), (), ()),
+        book=book,
+        balance=Decimal("100"),
+    )
+    assert nearer.nearest_sr is not None
+    assert nearer.nearest_sr.side == "resistance"
+    assert nearer.nearest_sr.price == pytest.approx(105)
+
+    zone_high = [90.0] * 12
+    zone_high[3] = 95.0
+    zone_high[8] = 105.0
+    inside = shadow_metrics(
+        _card(_bars(zone_high, [88.0] * 12, [89.0] * 12), entry=100, stop=90),
+        _config(
+            atr_period=1,
+            atr_avg_window=3,
+            ema_fast_period=2,
+            pivot_n=1,
+            sr_buffer_atr=20.0,
+            sr_lookback=60,
+            sr_min_touches=2,
+        ),
+        bars_1h=OhlcBars((), (), ()),
+        book=book,
+        balance=Decimal("100"),
+    )
+    assert inside.nearest_sr is not None
+    assert inside.nearest_sr.dist_atr == pytest.approx(0)
+    assert inside.nearest_sr.dist_pct == pytest.approx(0)
+    assert inside.nearest_sr.side == "resistance"
+
+    none = _metrics(_flat(8), atr_period=1, atr_avg_window=3, ema_fast_period=2, pivot_n=2)
+    assert none.nearest_sr is None
+    assert dict(none.null_reasons)["nearest_sr"] == "no_sr_level"
+
+    zero = _metrics(_flat(8, high=10, low=10, close=10), atr_period=1, atr_avg_window=3, ema_fast_period=2)
+    assert dict(zero.null_reasons)["nearest_sr"] == "atr_zero"
+
+    at_zero = shadow_metrics(
+        _card(bars, entry=0, stop=-1),
+        config,
+        bars_1h=OhlcBars((), (), ()),
+        book=book,
+        balance=Decimal("100"),
+    )
+    assert at_zero.nearest_sr is None
+    assert dict(at_zero.null_reasons)["nearest_sr"] == "bad_entry"
+
+    assert _zone_edge(_level(90, 90), 100) == 90
+    assert _zone_edge(_level(110, 110), 100) == 110
+    assert _zone_edge(_level(105, 115), 110) == 105
+    assert _zone_edge(_level(105, 115), 112) == 115
+
+    empty = shadow_metrics(
+        _card(OhlcBars((), (), ())),
+        _config(),
+        bars_1h=OhlcBars((), (), ()),
+        book=OpenBook(frozenset(), Decimal(0), True),
+        balance=Decimal("100"),
+    )
+    reasons = dict(empty.null_reasons)
+    assert reasons["atr_ratio"] == "insufficient_bars"
+    assert reasons["ema20_dist_atr"] == "insufficient_bars"
+    assert reasons["target_blocked"] == "insufficient_bars"
+    assert reasons["nearest_sr"] == "insufficient_bars"
+    assert reasons["structure_stop"] == "no_1h_bars"
+
+
+def test_account_fields_and_the_cap_boundary() -> None:
+    book = OpenBook(frozenset({"ETHUSDT"}), Decimal("10"), True)
+    over = shadow_metrics(
+        _card(_flat(8), loss=Decimal("6"), symbol="BTCUSDT"),
+        _config(atr_period=1, atr_avg_window=3, ema_fast_period=2, risk_cap_pct=6),
+        bars_1h=OhlcBars((), (), ()),
+        book=book,
+        balance=Decimal("100"),
+    )
+    assert over.symbol_open is False
+    assert over.risk_cap is not None
+    assert over.risk_cap.open_risk_pct == pytest.approx(10)
+    assert over.risk_cap.card_risk_pct == pytest.approx(6)
+    assert over.risk_cap.total_pct == pytest.approx(16)
+    assert over.risk_cap.cap_pct == pytest.approx(6)
+    assert over.risk_cap.over_cap is True
+
+    exact = shadow_metrics(
+        _card(_flat(8), loss=Decimal("6"), symbol="ethusdt"),
+        _config(atr_period=1, atr_avg_window=3, ema_fast_period=2, risk_cap_pct=6),
+        bars_1h=OhlcBars((), (), ()),
+        book=OpenBook(frozenset({"ETHUSDT"}), Decimal(0), True),
+        balance=Decimal("100"),
+    )
+    assert exact.symbol_open is True
+    assert exact.risk_cap is not None
+    assert exact.risk_cap.total_pct == pytest.approx(6)
+    assert exact.risk_cap.over_cap is False
+
+    missing_book = shadow_metrics(
+        _card(_flat(8)),
+        _config(atr_period=1, atr_avg_window=3, ema_fast_period=2),
+        bars_1h=OhlcBars((), (), ()),
+        book=None,
+        balance=Decimal("100"),
+    )
+    assert missing_book.symbol_open is None
+    assert missing_book.risk_cap is None
+    assert dict(missing_book.null_reasons)["symbol_open"] == "account_data_unavailable"
+    assert dict(missing_book.null_reasons)["risk_cap"] == "account_data_unavailable"
+
+    no_balance = shadow_metrics(
+        _card(_flat(8)),
+        _config(atr_period=1, atr_avg_window=3, ema_fast_period=2),
+        bars_1h=OhlcBars((), (), ()),
+        book=OpenBook(frozenset(), Decimal(0), True),
+        balance=None,
+    )
+    assert no_balance.symbol_open is False
+    assert dict(no_balance.null_reasons)["risk_cap"] == "account_data_unavailable"
+
+    no_loss = shadow_metrics(
+        _card(_flat(8), loss=None),
+        _config(atr_period=1, atr_avg_window=3, ema_fast_period=2),
+        bars_1h=OhlcBars((), (), ()),
+        book=OpenBook(frozenset(), Decimal(0), True),
+        balance=Decimal("100"),
+    )
+    assert dict(no_loss.null_reasons)["risk_cap"] == "card_risk_missing"
+
+    unknown = shadow_metrics(
+        _card(_flat(8)),
+        _config(atr_period=1, atr_avg_window=3, ema_fast_period=2),
+        bars_1h=OhlcBars((), (), ()),
+        book=OpenBook(frozenset({"BTCUSDT"}), Decimal(0), False),
+        balance=Decimal("100"),
+    )
+    assert unknown.symbol_open is True
+    assert dict(unknown.null_reasons)["risk_cap"] == "account_data_unavailable"
+
+    bad_cap = shadow_metrics(
+        _card(_flat(8)),
+        _config(atr_period=1, atr_avg_window=3, ema_fast_period=2, risk_cap_pct=float("nan")),
+        bars_1h=OhlcBars((), (), ()),
+        book=OpenBook(frozenset(), Decimal(0), True),
+        balance=Decimal("100"),
+    )
+    assert dict(bad_cap.null_reasons)["risk_cap"] == "account_data_unavailable"
+
+    nan_balance = shadow_metrics(
+        _card(_flat(8)),
+        _config(atr_period=1, atr_avg_window=3, ema_fast_period=2),
+        bars_1h=OhlcBars((), (), ()),
+        book=OpenBook(frozenset(), Decimal(0), True),
+        balance=Decimal("NaN"),
+    )
+    assert dict(nan_balance.null_reasons)["risk_cap"] == "account_data_unavailable"
+
+
+class _Rows:
+    def __init__(self, rows: list[object]) -> None:
+        self._rows = rows
+
+    def fetchall(self) -> list[object]:
+        return list(self._rows)
+
+
+class _BookConn:
+    def __init__(self, tables: dict[str, list[object]]) -> None:
+        self.tables = tables
+
+    def execute(self, sql: str, _params: object = None) -> _Rows:
+        if "assist_quick_trade" in sql:
+            return _Rows(self.tables.get("quick", []))
+        if "assist_real_trade" in sql:
+            return _Rows(self.tables.get("real", []))
+        if "assist_signal" in sql:
+            return _Rows(self.tables.get("signal", []))
+        raise AssertionError(sql)
+
+
+def test_open_book_reads_local_rows_without_double_counting(tmp_path) -> None:
+    existing = [
+        SimpleNamespace(symbol="  btcusdt ", risk_usdt=Decimal("10")),
+        SimpleNamespace(symbol=None, risk_usdt=Decimal("99")),
+        SimpleNamespace(symbol="SOLUSDT", risk_usdt=Decimal("-1")),
+    ]
+    quick = [{"symbol": "BTCUSDT", "risk_usdt": 99}, {"symbol": "ETHUSDT", "risk_usdt": 5}, ("tuple",)]
+    real = [{"symbol": "XRPUSDT", "loss_at_stop": 7}, {"symbol": "", "loss_at_stop": 3}]
+    signals = [{"symbol": "ADAUSDT"}]
+    book = read_open_book(
+        _BookConn({"quick": quick, "real": real, "signal": signals}),
+        existing,
+        now_ms=1,
+    )
+    assert book is not None
+    assert book.risk_known is False
+    assert "BTCUSDT" in book.symbols
+    assert "ETHUSDT" in book.symbols
+    assert "ADAUSDT" in book.symbols
+    assert "XRPUSDT" in book.symbols
+
+    known = read_open_book(
+        _BookConn(
+            {
+                "quick": [{"symbol": "ETHUSDT", "risk_usdt": 5}, {"symbol": "BTCUSDT", "risk_usdt": 99}],
+                "real": [{"symbol": "XRPUSDT", "loss_at_stop": 7}],
+                "signal": [{"symbol": "ADAUSDT"}],
+            }
+        ),
+        [SimpleNamespace(symbol="BTCUSDT", risk_usdt=Decimal("10"))],
+        now_ms=1,
+    )
+    assert known is not None and known.risk_known is True
+    assert known.open_risk_usdt == Decimal("22")
+    assert "ADAUSDT" in known.symbols
+
+    null_risk = read_open_book(
+        _BookConn({"quick": [{"symbol": "ETHUSDT", "risk_usdt": None}], "real": [], "signal": []}),
+        [],
+        now_ms=1,
+    )
+    assert null_risk is not None and null_risk.risk_known is False
+    assert "ETHUSDT" in null_risk.symbols
+
+    class _Down:
+        def execute(self, _sql: str, _params: object = None) -> _Rows:
+            raise sqlite3.OperationalError("down")
+
+    assert read_open_book(_Down(), [], now_ms=1) is None
+
+    conn = open_db(tmp_path / "book.db")
+    conn.execute(
+        """
+        INSERT INTO assist_quick_trade (id, registration_id, symbol, side, status, risk_usdt)
+        VALUES ('q1', 'r1', 'ethusdt', 'LONG', 'open', 4)
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO assist_real_trade (symbol, side, entry_order_id, status, updated_at_ms, loss_at_stop)
+        VALUES ('XRPUSDT', 'short', 'ord-1', 'open', 1, 3)
+        """
+    )
+    now = 1_700_000_000_000
+    insert_signal(
+        conn,
+        SizedSignal(
+            symbol="ADAUSDT",
+            side="long",
+            entry=Decimal("1"),
+            stop=Decimal("0.9"),
+            target=Decimal("1.2"),
+            qty=Decimal("1"),
+            notional=Decimal("1"),
+            leverage=2,
+            loss_at_stop=Decimal("50"),
+            risk_pct=Decimal("1"),
+            r_distance=Decimal("0.1"),
+            leverage_capped=False,
+            uncapped_leverage=2,
+            analysis_id="ada",
+        ),
+        status="held",
+        created_at_ms=now,
+        expires_at_ms=now + 60_000,
+        sent_at_ms=now,
+    )
+    insert_signal(
+        conn,
+        SizedSignal(
+            symbol="DOGEUSDT",
+            side="long",
+            entry=Decimal("1"),
+            stop=Decimal("0.9"),
+            target=Decimal("1.2"),
+            qty=Decimal("1"),
+            notional=Decimal("1"),
+            leverage=2,
+            loss_at_stop=Decimal("50"),
+            risk_pct=Decimal("1"),
+            r_distance=Decimal("0.1"),
+            leverage_capped=False,
+            uncapped_leverage=2,
+            analysis_id="doge",
+        ),
+        status="sent",
+        created_at_ms=now - 10,
+        expires_at_ms=now,
+        sent_at_ms=now - 10,
+    )
+    conn.commit()
+    stored = read_open_book(conn, [SimpleNamespace(symbol="BTCUSDT", risk_usdt=Decimal("1"))], now_ms=now)
+    assert stored is not None and stored.risk_known is True
+    assert stored.open_risk_usdt == Decimal("8")
+    assert "ADAUSDT" in stored.symbols
+    assert "DOGEUSDT" not in stored.symbols
+    assert "ETHUSDT" in stored.symbols
+    conn.close()
+
+
+def test_1h_loader_keeps_closed_bars_only(tmp_path) -> None:
+    now = 1_700_000_000_000
+    conn = open_db(tmp_path / "hour.db")
+    upsert_market_technicals(
+        conn,
+        [
+            {
+                "symbol": "BTCUSDT",
+                "timestamp": now - 2 * ONE_H_MS,
+                "timeframe": "1h",
+                "open": 1,
+                "high": 3,
+                "low": 1,
+                "close": 2,
+                "volume": 1,
+            },
+            {
+                "symbol": "BTCUSDT",
+                "timestamp": now - ONE_H_MS,
+                "timeframe": "1h",
+                "open": 2,
+                "high": 4,
+                "low": 2,
+                "close": 3,
+                "volume": 1,
+            },
+            {
+                "symbol": "BTCUSDT",
+                "timestamp": now - ONE_H_MS + 1_000,
+                "timeframe": "1h",
+                "open": 9,
+                "high": 9,
+                "low": 8,
+                "close": 9,
+                "volume": 1,
+            },
+        ],
+    )
+    conn.execute(
+        """
+        INSERT INTO market_technicals (symbol, timestamp, timeframe, open, high, low, close, volume)
+        VALUES
+            ('BTCUSDT', ?, '1h', 1, 1, 2, 1, 1),
+            ('BTCUSDT', ?, '1h', 1, NULL, 1, 1, 1)
+        """,
+        (now - 3 * ONE_H_MS, now - 4 * ONE_H_MS),
+    )
+    conn.commit()
+    loaded = load_1h_ohlc(conn, "btcusdt", limit=10, now_ms=now)
+    assert loaded.close == (2.0, 3.0)
+    assert loaded.open_ms[-1] == now - ONE_H_MS
+    conn.close()
+
+    class _Boom:
+        def execute(self, _sql: str, _params: object = None) -> None:
+            raise sqlite3.OperationalError("missing")
+
+    assert load_1h_ohlc(_Boom(), "BTCUSDT", limit=10, now_ms=now).close == ()
+
+
+def test_log_fields_do_not_change_gate_codes() -> None:
+    card = _card(_flat(30), entry=10, stop=9)
+    base = evaluate_cards([card], load_trader_settings(None, quiet=True))[0]
+    other = evaluate_cards(
+        [card],
+        load_trader_settings(
+            {
+                "HERMES_COIN_TREND_RISK_CAP_PCT": "1",
+                "HERMES_COIN_TREND_ATR_AVG_WINDOW": "10",
+                "HERMES_COIN_TREND_TARGET_ROOM_R": "1",
+                "HERMES_COIN_TREND_EMA_FAST_PERIOD": "8",
+            },
+            quiet=True,
+        ),
+    )[0]
+    assert base.codes == other.codes
+    assert base.passed == other.passed
+    assert base.adx == other.adx
+    assert base.plus_di == other.plus_di
+    assert base.minus_di == other.minus_di
+
+
+def test_a_log_field_crash_still_logs_the_verdict(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def explode(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("log fields")
+
+    monkeypatch.setattr("jarvise_trader.coin_trend_gates.shadow_metrics", explode)
+    caplog.set_level(logging.INFO, logger="jarvise_trader.coin_trend_gates")
+
+    class _Conn:
+        def execute(self, sql: str, _params: object = None) -> _Rows:
+            if "market_technicals" in sql:
+                return _Rows([])
+            raise sqlite3.OperationalError(sql)
+
+    shadow_log_scan(
+        _Conn(),
+        candidates=[
+            SimpleNamespace(sized=None),
+            SimpleNamespace(
+                sized=SimpleNamespace(
+                    symbol="BTCUSDT",
+                    side="long",
+                    entry=Decimal("100"),
+                    stop=Decimal("90"),
+                    leverage=2,
+                ),
+                confidence=0.8,
+            ),
+        ],
+        existing=[],
+        now_ms=1,
+        env={},
+    )
+    import json
+
+    lines = [
+        json.loads(record.message.removeprefix("coin_trend_gates "))
+        for record in caplog.records
+        if record.message.startswith("coin_trend_gates {")
+    ]
+    assert len(lines) == 2
+    line = lines[1]
+    assert "insufficient_bars" in line["codes"]
+    assert line["passed"] is False
+    assert line["adx"] is None
+    assert line["plus_di"] is None
+    assert line["minus_di"] is None
+    assert set(line["null_reasons"].values()) == {"compute_failed"}
+    assert set(lines[0]["null_reasons"].values()) == {"compute_failed"}
+    assert blank_metrics().atr_ratio is None

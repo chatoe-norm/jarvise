@@ -532,21 +532,33 @@ def test_shadow_matches_off_for_signals_and_morning(
         assert set(line) == {
             "adx",
             "atr",
+            "atr_ratio",
             "codes",
             "confidence",
+            "ema20_dist_atr",
             "ema50",
             "ema_slope",
             "gated_leverage",
             "gated_stop",
             "minus_di",
+            "nearest_sr",
+            "null_reasons",
             "passed",
             "plus_di",
+            "risk_cap",
             "score",
             "side",
             "sr_level",
             "structure",
+            "structure_stop",
+            "structure_stop_pct",
+            "structure_stop_r",
             "symbol",
+            "symbol_open",
+            "target_blocked",
+            "target_blocked_level",
         }
+        assert "plus_di" in line and "minus_di" in line and "passed" in line and "codes" in line
 
 
 def test_hook_exception_does_not_change_the_card(
@@ -625,9 +637,9 @@ def test_bad_setting_warns_without_dumping_the_catalog(caplog: pytest.LogCapture
 def test_closed_bar_filter_runs_before_limit_and_covers_atr_warmup(tmp_path: Path) -> None:
     settings = load_trader_settings({"HERMES_COIN_TREND_ATR_PERIOD": "500"}, quiet=True)
     limit = bar_limit(gate_config(settings))
-    assert limit == 501
+    assert limit == 550
     now = 1_700_000_000_000
-    closed = 520
+    closed = 570
     rows: list[dict[str, object]] = []
     for index in range(closed):
         open_ms = now - (closed - index) * FOUR_H_MS
@@ -848,6 +860,14 @@ def test_full_gates_do_not_change_a_successful_send(
     assert lines["ADAUSDT"]["passed"] is False
     assert "adx_skip" in lines["ADAUSDT"]["codes"]
     assert "insufficient_bars" not in lines["ADAUSDT"]["codes"]
+    for line in lines.values():
+        assert line["null_reasons"]["structure_stop"] == "no_1h_bars"  # type: ignore[index]
+        assert line["null_reasons"]["atr_ratio"] == "insufficient_bars"  # type: ignore[index]
+        assert isinstance(line["symbol_open"], bool)
+        assert isinstance(line["risk_cap"], dict)
+        assert line["risk_cap"]["cap_pct"] == 6  # type: ignore[index]
+        assert line["risk_cap"]["over_cap"] is False  # type: ignore[index]
+        assert "balance" not in json.dumps(line)
 
     def explode(*_args: object, **_kwargs: object) -> None:
         raise RuntimeError("gates down")

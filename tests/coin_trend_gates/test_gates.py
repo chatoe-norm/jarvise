@@ -40,6 +40,7 @@ from jarvise_trader.coin_trend_gates import (
     evaluate_cards,
     gate_config,
     gate_score,
+    hour_bar_limit,
     latest_finite,
     regime_codes,
     sr_verdict,
@@ -851,7 +852,11 @@ def test_bar_limit_and_latest_finite() -> None:
     assert bar_limit(_config()) == 150
     assert bar_limit(replace(_config(), sr_lookback=5000)) == 5000
     assert bar_limit(replace(_config(), sr_lookback=10, adx_period=14, pivot_n=2)) == 150
-    assert bar_limit(replace(_config(), atr_period=500)) == 501
+    assert bar_limit(replace(_config(), atr_period=500)) == 550
+    assert bar_limit(replace(_config(), atr_avg_window=400)) == 414
+    assert bar_limit(replace(_config(), ema_fast_period=450)) == 450
+    assert hour_bar_limit(_config()) == 150
+    assert hour_bar_limit(replace(_config(), atr_period=500)) == 501
     assert bar_limit(replace(_config(), ema_period=400, ema_slope_lag=200, atr_period=14)) == 600
     assert bar_limit(replace(_config(), atr_period=500, sr_lookback=5000)) == 5000
     assert latest_finite([None, True, float("nan"), 1.5]) == pytest.approx(1.5)  # type: ignore[list-item]

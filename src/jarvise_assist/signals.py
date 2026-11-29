@@ -85,8 +85,13 @@ def _shadow_coin_trend(
     candidates: list[Any],
     existing: list[Any],
     now_ms: int,
+    balance: Decimal | None = None,
 ) -> None:
-    """Log coin-trend gate verdicts. Cards, sends, and stored rows stay as they are."""
+    """Log coin-trend gate verdicts. Cards, sends, and stored rows stay as they are.
+
+    ``balance`` is the wallet this scan already fetched. The hook does not
+    call the exchange again.
+    """
     try:
         from jarvise_trader.coin_trend_gates import shadow_log_scan
 
@@ -96,6 +101,7 @@ def _shadow_coin_trend(
             existing=existing,
             now_ms=now_ms,
             env=os.environ,
+            balance=balance,
         )
     except Exception:
         logger.exception("coin_trend_gates shadow failed")  # noqa: BLE001
@@ -506,7 +512,7 @@ def scan_signal_candidates(
             continue
         still_ok.append(cand)
     admitted = still_ok
-    _shadow_coin_trend(conn, candidates=candidates, existing=existing, now_ms=now_ms)
+    _shadow_coin_trend(conn, candidates=candidates, existing=existing, now_ms=now_ms, balance=balance)
     return {
         "admitted": admitted,
         "rejected": rejected,
@@ -862,7 +868,7 @@ def run_assist_morning(
         include_sent_held=False,
     )
     morning_sized = [c for _, c in morning_candidates]
-    _shadow_coin_trend(conn, candidates=morning_sized, existing=existing, now_ms=ts)
+    _shadow_coin_trend(conn, candidates=morning_sized, existing=existing, now_ms=ts, balance=balance)
     admitted, risk_rejected = admit_signals(
         existing=existing,
         candidates=morning_sized,

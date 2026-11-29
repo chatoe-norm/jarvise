@@ -24,6 +24,37 @@ ADX, +DI, −DI, and the ATR used for the S/R buffer are the last closed bar
 only. A missing sample is not filled from an older bar. No ADX at that bar
 is ``insufficient_bars`` (DI is not consulted). ADX with a missing DI is
 ``di_against`` when alignment is required. A missing ATR is ``sr_unavailable``.
+
+Log-only fields do not change ``passed`` or ``codes``. A missing sample is
+null plus a short code in ``null_reasons``.
+
+- ``atr_ratio`` is the last closed 4h ATR divided by the mean of ATR on the
+  last ``COIN_TREND_ATR_AVG_WINDOW`` closed 4h bars. A hole in that window is
+  ``insufficient_bars``. A zero mean is ``atr_avg_zero``.
+- ``symbol_open`` is true when the symbol is already in the scan's existing
+  ideas or in an open ``assist_quick_trade``, open ``assist_real_trade``, or
+  unexpired sent/held ``assist_signal`` row. ``risk_cap`` compares open risk
+  plus this card's ``loss_at_stop`` with ``COIN_TREND_RISK_CAP_PCT``.
+  ``over_cap`` is true only when the total is strictly above the cap. The
+  wallet figure is the one the scan already fetched. There is no exchange
+  call. Sent/held dollars are not added on top of ``existing``: the scan
+  already included them when it counted them. Those rows still set
+  ``symbol_open``. Quick and real-trade risk is added only for a symbol
+  that is not already in ``existing``.
+- ``structure_stop`` is the last confirmed 1h swing low (long) or high
+  (short), minus or plus ``COIN_TREND_STRUCT_STOP_ATR_MULT`` times ATR on
+  closed 1h bars. Pivots are S1 strict swings at
+  ``COIN_TREND_STRUCT_PIVOT_N_1H`` (equal highs are not pivots). A stop that
+  is not strictly on the protecting side of entry is ``stop_wrong_side``.
+- ``target_blocked`` is true when a level is in the way: an opposing 4h
+  level with at least ``COIN_TREND_TARGET_ROOM_MIN_TOUCHES`` touches has its
+  near edge strictly between entry and entry ± ``COIN_TREND_TARGET_ROOM_R``
+  × R. Exactly the far multiple does not block. The price is
+  ``target_blocked_level``. A single swing does not count.
+- ``ema20_dist_atr`` is (last close − fast EMA) / ATR, signed, both at the
+  last closed 4h bar.
+- ``nearest_sr`` is the closest 4h support or resistance to entry, including
+  a single swing. Equal distance keeps the lower price, then support.
 """
 
 from __future__ import annotations
@@ -44,8 +75,21 @@ from jarvise_trader.structure import market_structure, swing_pivots
 logger = logging.getLogger(__name__)
 
 FOUR_H_MS = 4 * 60 * 60 * 1000
+ONE_H_MS = 60 * 60 * 1000
 _BAR_FLOOR = 150
 _BAR_CAP = 5000
+_LOG_FIELDS = (
+    "atr_ratio",
+    "ema20_dist_atr",
+    "nearest_sr",
+    "risk_cap",
+    "structure_stop",
+    "structure_stop_pct",
+    "structure_stop_r",
+    "symbol_open",
+    "target_blocked",
+    "target_blocked_level",
+)
 
 ADX_SKIP = "adx_skip"
 ADX_GRAY = "adx_gray"
@@ -110,6 +154,13 @@ class GateConfig:
     w_structure: float
     w_sr: float
     reprice_min_gain: float
+    atr_avg_window: int
+    risk_cap_pct: float
+    struct_stop_atr_mult: float
+    struct_pivot_n_1h: int
+    target_room_min_touches: int
+    target_room_r: float
+    ema_fast_period: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +187,7 @@ class TrendCard:
     prior_stop: float | None = None
     prior_leverage: int | None = None
     prior_score: float | None = None
+    loss_at_stop: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +210,53 @@ class GateVerdict:
     ema_slope: str | None
     gated_stop: float
     gated_leverage: int
+
+
+@dataclass(frozen=True, slots=True)
+class OpenBook:
+    """Symbols already open, and the USDT already at risk when every row had a number."""
+
+    symbols: frozenset[str]
+    open_risk_usdt: Decimal
+    risk_known: bool
+
+
+@dataclass(frozen=True, slots=True)
+class RiskCapView:
+    """Percents of the scan wallet. ``over_cap`` uses the unrounded total."""
+
+    open_risk_pct: float
+    card_risk_pct: float
+    total_pct: float
+    cap_pct: float
+    over_cap: bool
+
+
+@dataclass(frozen=True, slots=True)
+class NearLevel:
+    """Closest 4h S/R level to entry."""
+
+    price: float
+    side: str
+    dist_atr: float
+    dist_pct: float
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowMetrics:
+    """Log-only additions. None of these fields is a pass/fail code."""
+
+    atr_ratio: float | None
+    symbol_open: bool | None
+    risk_cap: RiskCapView | None
+    structure_stop: float | None
+    structure_stop_r: float | None
+    structure_stop_pct: float | None
+    target_blocked: bool | None
+    target_blocked_level: float | None
+    ema20_dist_atr: float | None
+    nearest_sr: NearLevel | None
+    null_reasons: tuple[tuple[str, str], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,22 +297,41 @@ def gate_config(settings: TraderSettings) -> GateConfig:
         w_structure=catalog_float(settings, "COIN_TREND_SCORE_W_STRUCTURE"),
         w_sr=catalog_float(settings, "COIN_TREND_SCORE_W_SR"),
         reprice_min_gain=catalog_float(settings, "COIN_TREND_REPRICE_MIN_SCORE_GAIN"),
+        atr_avg_window=catalog_int(settings, "COIN_TREND_ATR_AVG_WINDOW"),
+        risk_cap_pct=catalog_float(settings, "COIN_TREND_RISK_CAP_PCT"),
+        struct_stop_atr_mult=catalog_float(settings, "COIN_TREND_STRUCT_STOP_ATR_MULT"),
+        struct_pivot_n_1h=catalog_int(settings, "COIN_TREND_STRUCT_PIVOT_N_1H"),
+        target_room_min_touches=catalog_int(settings, "COIN_TREND_TARGET_ROOM_MIN_TOUCHES"),
+        target_room_r=catalog_float(settings, "COIN_TREND_TARGET_ROOM_R"),
+        ema_fast_period=catalog_int(settings, "COIN_TREND_EMA_FAST_PERIOD"),
     )
 
 
 def bar_limit(config: GateConfig) -> int:
     """How many closed 4h bars to load. At least 150, never above 5000.
 
-    The count covers ADX warm-up, the first Wilder ATR (``atr_period + 1``
-    bars), and the EMA period plus its slope lag. A longer S/R lookback wins
-    when it is larger.
+    The count covers ADX warm-up, ATR on the last average window
+    (``atr_period + atr_avg_window`` bars, which includes the first Wilder
+    ATR), the slow EMA plus its slope lag, and the fast EMA. A longer S/R
+    lookback wins when it is larger.
     """
     warmup = max(
         2 * config.adx_period + config.pivot_n + 5,
-        config.atr_period + 1,
+        config.atr_period + config.atr_avg_window,
         config.ema_period + config.ema_slope_lag,
+        config.ema_fast_period,
     )
     return min(_BAR_CAP, max(config.sr_lookback, warmup, _BAR_FLOOR))
+
+
+def hour_bar_limit(config: GateConfig) -> int:
+    """How many closed 1h bars to load for the structure-stop log.
+
+    At least 150, never above 5000. The count covers the first Wilder ATR
+    and one confirmed pivot of width ``struct_pivot_n_1h``.
+    """
+    warmup = max(config.atr_period + 1, 2 * config.struct_pivot_n_1h + 5)
+    return min(_BAR_CAP, max(warmup, _BAR_FLOOR))
 
 
 def adx_band(value: float | None, *, skip_below: float, trend_min: float) -> str:
@@ -607,6 +725,50 @@ def load_4h_ohlc(conn: Any, symbol: str, *, limit: int, now_ms: int) -> OhlcBars
     )
 
 
+def load_1h_ohlc(conn: Any, symbol: str, *, limit: int, now_ms: int) -> OhlcBars:
+    """Read-only 1h OHLC that has closed by ``now_ms``, oldest first.
+
+    The cutoff is ``timestamp + 1h <= now_ms``, the same closed-bar rule as
+    4h. A failed read is an empty series (``no_1h_bars``), not a crash.
+    """
+    try:
+        rows = conn.execute(
+            """
+            SELECT timestamp, high, low, close
+            FROM market_technicals
+            WHERE symbol=? AND timeframe='1h'
+              AND timestamp + ? <= ?
+            ORDER BY timestamp DESC
+            LIMIT ?
+            """,
+            (symbol.upper(), ONE_H_MS, int(now_ms), int(limit)),
+        ).fetchall()
+    except Exception:
+        logger.warning("coin_trend_gates 1h read failed symbol=%s", symbol)  # noqa: BLE001
+        return OhlcBars((), (), (), ())
+    return _bars_from_rows(rows)
+
+
+def _bars_from_rows(rows: Sequence[Any]) -> OhlcBars:
+    parsed: list[tuple[int, float, float, float]] = []
+    for row in reversed(rows):
+        open_ms = _as_int(_field(row, "timestamp", 0))
+        high = _as_float(_field(row, "high", 1))
+        low = _as_float(_field(row, "low", 2))
+        close = _as_float(_field(row, "close", 3))
+        if open_ms is None or high is None or low is None or close is None:
+            continue
+        if high < low:
+            continue
+        parsed.append((open_ms, high, low, close))
+    return OhlcBars(
+        high=tuple(item[1] for item in parsed),
+        low=tuple(item[2] for item in parsed),
+        close=tuple(item[3] for item in parsed),
+        open_ms=tuple(item[0] for item in parsed),
+    )
+
+
 def shadow_log_scan(
     conn: Any,
     *,
@@ -614,10 +776,22 @@ def shadow_log_scan(
     existing: Sequence[Any],
     now_ms: int,
     env: Mapping[str, str] | None = None,
+    balance: Decimal | float | None = None,
 ) -> None:
-    """Log one JSON line per card. Swallows errors. Does not mutate inputs."""
+    """Log one JSON line per card. Swallows errors. Does not mutate inputs.
+
+    ``balance`` is the wallet the scan already fetched. Omitting it leaves
+    ``risk_cap`` null. This function does not call an exchange.
+    """
     try:
-        _shadow_log_scan(conn, candidates=candidates, existing=existing, now_ms=now_ms, env=env)
+        _shadow_log_scan(
+            conn,
+            candidates=candidates,
+            existing=existing,
+            now_ms=now_ms,
+            env=env,
+            balance=balance,
+        )
     except Exception:
         logger.exception("coin_trend_gates shadow failed")  # noqa: BLE001
 
@@ -634,6 +808,7 @@ def _shadow_log_scan(
     existing: Sequence[Any],
     now_ms: int,
     env: Mapping[str, str] | None,
+    balance: Decimal | float | None,
 ) -> None:
     settings = load_trader_settings({} if env is None else coin_trend_env(env), quiet=True)
     if catalog_str(settings, "COIN_TREND_GATES_MODE") != "shadow":
@@ -643,6 +818,16 @@ def _shadow_log_scan(
     config = gate_config(settings)
     limit = bar_limit(config)
     opens = _open_slots(existing) + _quick_opens(conn)
+    book = read_open_book(conn, existing, now_ms=now_ms)
+    hour_limit = hour_bar_limit(config)
+    hours: dict[str, OhlcBars] = {}
+
+    def hour_bars(symbol: str) -> OhlcBars:
+        key = symbol.upper()
+        if key not in hours:
+            hours[key] = load_1h_ohlc(conn, key, limit=hour_limit, now_ms=now_ms)
+        return hours[key]
+
     cards: list[TrendCard] = []
     for candidate in candidates:
         card = _card_from_candidate(
@@ -654,11 +839,16 @@ def _shadow_log_scan(
             now_ms=now_ms,
         )
         if card is None:
-            logger.info("coin_trend_gates %s", _line(_bad_verdict_raw()))
+            logger.info(
+                "coin_trend_gates %s",
+                _line(_bad_verdict_raw(), _metrics_for_bad(config, book, balance)),
+            )
             continue
         cards.append(card)
-    for verdict in evaluate_cards(cards, settings, opens):
-        logger.info("coin_trend_gates %s", _line(verdict))
+    verdicts = evaluate_cards(cards, settings, opens)
+    for card, verdict in zip(cards, verdicts, strict=True):
+        metrics = _metrics_or_blank(card, config, hour_bars(card.symbol), book, balance)
+        logger.info("coin_trend_gates %s", _line(verdict, metrics))
 
 
 def _card_from_candidate(
@@ -700,6 +890,7 @@ def _card_from_candidate(
         prior_stop=prior_stop,
         prior_leverage=prior_leverage,
         prior_score=prior_score,
+        loss_at_stop=_loss_at_stop(getattr(sized, "loss_at_stop", None)),
     )
 
 
@@ -1111,8 +1302,518 @@ def _reclaimed(close: float, level: _Level, *, break_down: bool) -> bool:
     return close <= level.hi
 
 
-def _line(verdict: GateVerdict) -> str:
-    payload = {
+def _loss_at_stop(value: object) -> Decimal | None:
+    return _as_decimal(value)
+
+
+def blank_metrics(reason: str = "compute_failed") -> ShadowMetrics:
+    """Every log field null, one shared reason. The gate verdict is separate."""
+    return ShadowMetrics(
+        atr_ratio=None,
+        symbol_open=None,
+        risk_cap=None,
+        structure_stop=None,
+        structure_stop_r=None,
+        structure_stop_pct=None,
+        target_blocked=None,
+        target_blocked_level=None,
+        ema20_dist_atr=None,
+        nearest_sr=None,
+        null_reasons=tuple((name, reason) for name in _LOG_FIELDS),
+    )
+
+
+def _metrics_or_blank(
+    card: TrendCard,
+    config: GateConfig,
+    bars_1h: OhlcBars,
+    book: OpenBook | None,
+    balance: Decimal | float | None,
+) -> ShadowMetrics:
+    try:
+        return shadow_metrics(card, config, bars_1h=bars_1h, book=book, balance=balance)
+    except Exception:
+        logger.exception("coin_trend_gates log fields failed symbol=%s", card.symbol)  # noqa: BLE001
+        return blank_metrics()
+
+
+def _metrics_for_bad(
+    config: GateConfig,
+    book: OpenBook | None,
+    balance: Decimal | float | None,
+) -> ShadowMetrics:
+    card = TrendCard(
+        symbol="",
+        side="",
+        entry=0.0,
+        stop=0.0,
+        leverage=0,
+        confidence=0.0,
+        bars=OhlcBars((), (), ()),
+    )
+    return _metrics_or_blank(card, config, OhlcBars((), (), ()), book, balance)
+
+
+def shadow_metrics(
+    card: TrendCard,
+    config: GateConfig,
+    *,
+    bars_1h: OhlcBars,
+    book: OpenBook | None,
+    balance: Decimal | float | None,
+) -> ShadowMetrics:
+    """Log fields for one card. Does not read ``passed`` or ``codes``."""
+    reasons: list[tuple[str, str | None]] = []
+    atr_ratio, atr_reason = _atr_ratio(card.bars, period=config.atr_period, window=config.atr_avg_window)
+    reasons.append(("atr_ratio", atr_reason))
+    ema_dist, ema_reason = _ema_dist(
+        card.bars, ema_period=config.ema_fast_period, atr_period=config.atr_period
+    )
+    reasons.append(("ema20_dist_atr", ema_reason))
+    stop, stop_r, stop_pct, stop_reasons = _structure_fields(
+        bars_1h,
+        side=card.side.lower(),
+        entry=card.entry,
+        card_stop=card.stop,
+        atr_period=config.atr_period,
+        pivot_n=config.struct_pivot_n_1h,
+        mult=config.struct_stop_atr_mult,
+    )
+    reasons.extend(stop_reasons)
+    blocked, level, block_reason = _target_block(
+        card.bars,
+        side=card.side.lower(),
+        entry=card.entry,
+        card_stop=card.stop,
+        config=config,
+    )
+    reasons.append(("target_blocked", block_reason))
+    if block_reason is not None:
+        reasons.append(("target_blocked_level", block_reason))
+    near, near_reason = _nearest_sr(card.bars, entry=card.entry, config=config)
+    reasons.append(("nearest_sr", near_reason))
+    opened, open_reason = _symbol_open(book, card.symbol)
+    reasons.append(("symbol_open", open_reason))
+    cap, cap_reason = _risk_view(book, balance, card.loss_at_stop, config.risk_cap_pct)
+    reasons.append(("risk_cap", cap_reason))
+    return ShadowMetrics(
+        atr_ratio=atr_ratio,
+        symbol_open=opened,
+        risk_cap=cap,
+        structure_stop=stop,
+        structure_stop_r=stop_r,
+        structure_stop_pct=stop_pct,
+        target_blocked=blocked,
+        target_blocked_level=level,
+        ema20_dist_atr=ema_dist,
+        nearest_sr=near,
+        null_reasons=tuple((key, reason) for key, reason in reasons if reason is not None),
+    )
+
+
+def _atr_ratio(bars: OhlcBars, *, period: int, window: int) -> tuple[float | None, str | None]:
+    """Last ATR / mean of ATR on the last ``window`` bars. Holes are not skipped."""
+    if window < 1 or len(bars.close) < window:
+        return None, INSUFFICIENT
+    try:
+        values = atr(bars.high, bars.low, bars.close, period)
+    except (TypeError, ValueError):
+        return None, INSUFFICIENT
+    numbers: list[float] = []
+    for value in values[-window:]:
+        number = _finite_number(value)
+        if number is None:
+            return None, INSUFFICIENT
+        numbers.append(number)
+    mean = sum(numbers) / window
+    if mean == 0:
+        return None, "atr_avg_zero"
+    return numbers[-1] / mean, None
+
+
+def _ema_dist(bars: OhlcBars, *, ema_period: int, atr_period: int) -> tuple[float | None, str | None]:
+    """Signed (close − EMA) / ATR at the last bar. No backward fill."""
+    if not bars.close:
+        return None, INSUFFICIENT
+    try:
+        ema_values = ema(bars.close, ema_period)
+        atr_values = atr(bars.high, bars.low, bars.close, atr_period)
+    except (TypeError, ValueError):
+        return None, INSUFFICIENT
+    last_ema = _finite_at_end(ema_values)
+    last_atr = _finite_at_end(atr_values)
+    close = _finite_number(bars.close[-1])
+    if last_ema is None or last_atr is None or close is None:
+        return None, INSUFFICIENT
+    if last_atr == 0:
+        return None, "atr_zero"
+    return (close - last_ema) / last_atr, None
+
+
+def _structure_fields(
+    bars: OhlcBars,
+    *,
+    side: str,
+    entry: float,
+    card_stop: float,
+    atr_period: int,
+    pivot_n: int,
+    mult: float,
+) -> tuple[float | None, float | None, float | None, tuple[tuple[str, str | None], ...]]:
+    names = ("structure_stop", "structure_stop_r", "structure_stop_pct")
+
+    def blocked(
+        reason: str,
+    ) -> tuple[float | None, float | None, float | None, tuple[tuple[str, str | None], ...]]:
+        return None, None, None, tuple((name, reason) for name in names)
+
+    if not bars.close:
+        return blocked("no_1h_bars")
+    if side not in {"long", "short"}:
+        return blocked(BAD_SIDE)
+    try:
+        atr_values = atr(bars.high, bars.low, bars.close, atr_period)
+        pivots = swing_pivots(bars.high, bars.low, pivot_n)
+    except (TypeError, ValueError):
+        return blocked(INSUFFICIENT)
+    atr_now = _finite_at_end(atr_values)
+    kind = "low" if side == "long" else "high"
+    swings = [pivot for pivot in pivots if pivot.kind == kind]
+    if atr_now is None or atr_now < 0 or not swings:
+        return blocked(INSUFFICIENT)
+    last = swings[-1].price
+    stop = last - mult * atr_now if side == "long" else last + mult * atr_now
+    if not _stop_on_side(side, entry, stop):
+        return blocked("stop_wrong_side")
+    if abs(entry - card_stop) == 0:
+        r_value: float | None = None
+        r_reason: str | None = "zero_r"
+    else:
+        r_value = abs(entry - stop) / abs(entry - card_stop)
+        r_reason = None
+    if entry == 0:
+        pct_value: float | None = None
+        pct_reason: str | None = "bad_entry"
+    else:
+        pct_value = (stop - entry) / entry * 100.0
+        pct_reason = None
+    return (
+        stop,
+        r_value,
+        pct_value,
+        (
+            ("structure_stop", None),
+            ("structure_stop_r", r_reason),
+            ("structure_stop_pct", pct_reason),
+        ),
+    )
+
+
+def _target_block(
+    bars: OhlcBars,
+    *,
+    side: str,
+    entry: float,
+    card_stop: float,
+    config: GateConfig,
+) -> tuple[bool | None, float | None, str | None]:
+    """True when an opposing level's near edge is strictly inside the R room.
+
+    The far end ``entry ± COIN_TREND_TARGET_ROOM_R × R`` is exclusive, and so
+    is entry itself. The near edge is the zone side first touched from entry
+    (the low of a resistance for a long, the high of a support for a short).
+    """
+    if side not in {"long", "short"}:
+        return None, None, BAD_SIDE
+    if not bars.close:
+        return None, None, INSUFFICIENT
+    reach_r = abs(entry - card_stop)
+    if reach_r == 0:
+        return None, None, "zero_r"
+    atr_now = _atr_last(bars, config.atr_period)
+    if atr_now is None:
+        return None, None, INSUFFICIENT
+    kind = "high" if side == "long" else "low"
+    points = _pivot_points(bars, n=config.pivot_n, lookback=config.sr_lookback, kind=kind)
+    if points is None:
+        return None, None, INSUFFICIENT
+    reach = config.target_room_r * reach_r
+    levels = _levels_with_min_touches(
+        points,
+        gap=config.sr_buffer_atr * atr_now,
+        min_touches=config.target_room_min_touches,
+    )
+    hits: list[float] = []
+    for level in levels:
+        ahead = _ahead(side, entry, reach, level)
+        if ahead is not None:
+            hits.append(ahead)
+    if not hits:
+        return False, None, None
+    price = min(hits, key=lambda item: (abs(item - entry), item))
+    return True, price, None
+
+
+def _ahead(side: str, entry: float, reach: float, level: _Level) -> float | None:
+    if reach <= 0:
+        return None
+    if side == "long" and entry < level.lo < entry + reach:
+        return level.lo
+    if side == "short" and entry - reach < level.hi < entry:
+        return level.hi
+    return None
+
+
+def _nearest_sr(
+    bars: OhlcBars,
+    *,
+    entry: float,
+    config: GateConfig,
+) -> tuple[NearLevel | None, str | None]:
+    """Closest 4h level on either side. A single swing counts, as in the S/R gate."""
+    if not bars.close:
+        return None, INSUFFICIENT
+    atr_now = _atr_last(bars, config.atr_period)
+    if atr_now is None:
+        return None, INSUFFICIENT
+    if atr_now == 0:
+        return None, "atr_zero"
+    found: list[tuple[float, float, str]] = []
+    for kind, side_name in (("low", "support"), ("high", "resistance")):
+        points = _pivot_points(bars, n=config.pivot_n, lookback=config.sr_lookback, kind=kind)
+        if points is None:
+            return None, INSUFFICIENT
+        levels = cluster_prices(points, gap=config.sr_buffer_atr * atr_now, min_touches=config.sr_min_touches)
+        for level in levels:
+            price = _zone_edge(level, entry)
+            distance = 0.0 if level.lo <= entry <= level.hi else abs(entry - price)
+            found.append((distance, price, side_name))
+    if not found:
+        return None, "no_sr_level"
+    if entry == 0:
+        return None, "bad_entry"
+    distance, price, side_name = min(
+        found, key=lambda item: (item[0], item[1], 0 if item[2] == "support" else 1)
+    )
+    return NearLevel(price, side_name, distance / atr_now, distance / abs(entry) * 100.0), None
+
+
+def _zone_edge(level: _Level, entry: float) -> float:
+    if entry <= level.lo:
+        return level.lo
+    if entry >= level.hi:
+        return level.hi
+    if abs(entry - level.lo) <= abs(entry - level.hi):
+        return level.lo
+    return level.hi
+
+
+def _pivot_points(
+    bars: OhlcBars,
+    *,
+    n: int,
+    lookback: int,
+    kind: str,
+) -> tuple[tuple[int, float], ...] | None:
+    try:
+        pivots = swing_pivots(bars.high, bars.low, n)
+    except (TypeError, ValueError):
+        return None
+    start = max(0, len(bars.close) - lookback)
+    return tuple(
+        (pivot.index, pivot.price) for pivot in pivots if pivot.kind == kind and pivot.index >= start
+    )
+
+
+def _atr_last(bars: OhlcBars, period: int) -> float | None:
+    try:
+        values = atr(bars.high, bars.low, bars.close, period)
+    except (TypeError, ValueError):
+        return None
+    value = _finite_at_end(values)
+    if value is None or value < 0:
+        return None
+    return value
+
+
+def _levels_with_min_touches(
+    points: Sequence[tuple[int, float]],
+    *,
+    gap: float,
+    min_touches: int,
+) -> tuple[_Level, ...]:
+    """Zones with at least ``min_touches`` swings. A lone swing is not a level."""
+    if not points or min_touches < 1:
+        return ()
+    ordered = sorted(points, key=lambda item: (item[1], item[0]))
+    groups: list[list[tuple[int, float]]] = [[ordered[0]]]
+    for index, price in ordered[1:]:
+        if price - groups[-1][-1][1] <= gap:
+            groups[-1].append((index, price))
+        else:
+            groups.append([(index, price)])
+    levels: list[_Level] = []
+    for group in groups:
+        if len(group) < min_touches:
+            continue
+        prices = [price for _, price in group]
+        levels.append(
+            _Level(
+                lo=min(prices),
+                hi=max(prices),
+                last_index=max(index for index, _ in group),
+            )
+        )
+    return tuple(levels)
+
+
+def _symbol_open(book: OpenBook | None, symbol: str) -> tuple[bool | None, str | None]:
+    if book is None:
+        return None, "account_data_unavailable"
+    return symbol.upper() in book.symbols, None
+
+
+def _risk_view(
+    book: OpenBook | None,
+    balance: Decimal | float | None,
+    card_loss: object,
+    cap_pct: float,
+) -> tuple[RiskCapView | None, str | None]:
+    if book is None or not book.risk_known:
+        return None, "account_data_unavailable"
+    bal = _as_decimal(balance)
+    loss = _as_decimal(card_loss)
+    if bal is None or bal <= 0:
+        return None, "account_data_unavailable"
+    if loss is None or loss < 0:
+        return None, "card_risk_missing"
+    cap = _as_decimal(cap_pct)
+    if cap is None:
+        return None, "account_data_unavailable"
+    open_pct = book.open_risk_usdt / bal * Decimal(100)
+    card_pct = loss / bal * Decimal(100)
+    total = open_pct + card_pct
+    return (
+        RiskCapView(
+            open_risk_pct=float(open_pct),
+            card_risk_pct=float(card_pct),
+            total_pct=float(total),
+            cap_pct=float(cap),
+            over_cap=total > cap,
+        ),
+        None,
+    )
+
+
+def read_open_book(conn: Any, existing: Sequence[Any], *, now_ms: int) -> OpenBook | None:
+    """Open symbols and USDT at risk from the scan plus local rows.
+
+    A failed read returns None (``account_data_unavailable``). An empty table
+    is a real empty book. Signal rows set the symbol only; their dollars stay
+    in ``existing`` when the scan already counted them.
+    """
+    quick = _fetch(conn, "SELECT symbol, risk_usdt FROM assist_quick_trade WHERE status='open'", ())
+    real = _fetch(conn, "SELECT symbol, loss_at_stop FROM assist_real_trade WHERE status='open'", ())
+    signals = _fetch(
+        conn,
+        """
+        SELECT symbol FROM assist_signal
+        WHERE status IN ('sent', 'held') AND expires_at_ms > ?
+        """,
+        (int(now_ms),),
+    )
+    if quick is None or real is None or signals is None:
+        return None
+    symbols: set[str] = set()
+    counted: set[str] = set()
+    total = Decimal(0)
+    known = True
+    for idea in existing:
+        raw = getattr(idea, "symbol", None)
+        sym = raw.strip().upper() if isinstance(raw, str) else ""
+        if not sym:
+            continue
+        symbols.add(sym)
+        risk = _as_decimal(getattr(idea, "risk_usdt", None))
+        if risk is None or risk < 0:
+            known = False
+            continue
+        total += risk
+        counted.add(sym)
+    total, known = _absorb(
+        quick, risk_name="risk_usdt", symbols=symbols, counted=counted, total=total, known=known
+    )
+    total, known = _absorb(
+        real,
+        risk_name="loss_at_stop",
+        symbols=symbols,
+        counted=counted,
+        total=total,
+        known=known,
+    )
+    _absorb(signals, risk_name=None, symbols=symbols, counted=counted, total=total, known=known)
+    return OpenBook(symbols=frozenset(symbols), open_risk_usdt=total, risk_known=known)
+
+
+def _absorb(
+    rows: Sequence[Any],
+    *,
+    risk_name: str | None,
+    symbols: set[str],
+    counted: set[str],
+    total: Decimal,
+    known: bool,
+) -> tuple[Decimal, bool]:
+    for row in rows:
+        sym = _symbol_text(_named(row, "symbol"))
+        if not sym:
+            continue
+        symbols.add(sym)
+        if risk_name is None or sym in counted:
+            continue
+        risk = _as_decimal(_named(row, risk_name))
+        if risk is None or risk < 0:
+            known = False
+            continue
+        total += risk
+        counted.add(sym)
+    return total, known
+
+
+def _fetch(conn: Any, sql: str, params: tuple[object, ...]) -> list[Any] | None:
+    try:
+        return list(conn.execute(sql, params).fetchall())
+    except Exception:
+        logger.warning("coin_trend_gates account read failed")  # noqa: BLE001
+        return None
+
+
+def _named(row: Any, name: str) -> Any:
+    try:
+        return row[name]
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
+def _symbol_text(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.strip().upper()
+
+
+def _as_decimal(value: object) -> Decimal | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    number = value if isinstance(value, Decimal) else Decimal(str(value))
+    if not number.is_finite():
+        return None
+    return number
+
+
+def _line(verdict: GateVerdict, metrics: ShadowMetrics) -> str:
+    payload: dict[str, object] = {
         "adx": _round(verdict.adx),
         "atr": _round(verdict.atr),
         "codes": list(verdict.codes),
@@ -1130,7 +1831,41 @@ def _line(verdict: GateVerdict) -> str:
         "structure": verdict.structure,
         "symbol": verdict.symbol,
     }
+    payload.update(_metrics_payload(metrics))
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+def _metrics_payload(metrics: ShadowMetrics) -> dict[str, object]:
+    risk: dict[str, object] | None = None
+    if metrics.risk_cap is not None:
+        risk = {
+            "cap_pct": _round(metrics.risk_cap.cap_pct),
+            "card_risk_pct": _round(metrics.risk_cap.card_risk_pct),
+            "open_risk_pct": _round(metrics.risk_cap.open_risk_pct),
+            "over_cap": metrics.risk_cap.over_cap,
+            "total_pct": _round(metrics.risk_cap.total_pct),
+        }
+    near: dict[str, object] | None = None
+    if metrics.nearest_sr is not None:
+        near = {
+            "dist_atr": _round(metrics.nearest_sr.dist_atr),
+            "dist_pct": _round(metrics.nearest_sr.dist_pct),
+            "price": _round(metrics.nearest_sr.price),
+            "side": metrics.nearest_sr.side,
+        }
+    return {
+        "atr_ratio": _round(metrics.atr_ratio),
+        "ema20_dist_atr": _round(metrics.ema20_dist_atr),
+        "nearest_sr": near,
+        "null_reasons": dict(metrics.null_reasons),
+        "risk_cap": risk,
+        "structure_stop": _round(metrics.structure_stop),
+        "structure_stop_pct": _round(metrics.structure_stop_pct),
+        "structure_stop_r": _round(metrics.structure_stop_r),
+        "symbol_open": metrics.symbol_open,
+        "target_blocked": metrics.target_blocked,
+        "target_blocked_level": _round(metrics.target_blocked_level),
+    }
 
 
 def _round(value: float | None) -> float | None:
