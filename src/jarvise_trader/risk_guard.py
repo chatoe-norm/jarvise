@@ -5,15 +5,18 @@ compared with ``LLM_PRICE_TOL_PCT`` and then discarded: within tolerance the
 result is labeled ``overlay_within_tolerance``; anything else, including no
 overlay, is labeled ``no_ai_opinion``. Quantity and leverage are recalculated
 here and then clipped by the portfolio, side, correlation, mutex, and margin
-caps. They are never raised. Management actions are the typed actions from
-``suggest_management`` and only when the account context is sizeable.
+caps. They are never raised. Returned ``solo_size`` is the approved quantity
+or empty; the caller's pre-admission size is not exported. Management actions
+are the typed actions from ``suggest_management`` only when the account is
+sizeable and that symbol's required market frames are complete and fresh
+against ``now_ms``.
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from jarvise_trader.account import (
     AccountAssessment,
@@ -32,15 +35,16 @@ from jarvise_trader.portfolio import (
 from jarvise_trader.read_settings import (
     catalog_float,
     catalog_int,
+    catalog_str,
     catalog_strings,
     require_settings,
 )
-from jarvise_trader.regime import TimeframeRegime
+from jarvise_trader.regime import TimeframeRegime, pick_series
 from jarvise_trader.settings import TraderSettings
 from jarvise_trader.setup import SetupView, entry_allowed
-from jarvise_trader.size import SizeResult, floor_qty, margin_budget_usdt, size_position
-from jarvise_trader.snapshot import MarketSnapshot
-from jarvise_trader.sources import SourceError, require_symbol
+from jarvise_trader.size import SizeResult, floor_qty, no_size, size_position
+from jarvise_trader.snapshot import MarketSnapshot, SeriesSnapshot
+from jarvise_trader.sources import INTERVAL_MS, SourceError, require_symbol
 from jarvise_trader.zones import PriceZone
 
 
@@ -122,7 +126,7 @@ def apply_risk_guard(
     account: AccountContext | None,
     *,
     overlay: Sequence[LevelOverlay] | None = None,
-    returns: Mapping[str, Sequence[float]] | None = None,
+    returns: Mapping[str, Sequence[object]] | None = None,
     now_ms: int,
 ) -> GuardedResult:
     """Recalculate size and admission. Prices in the result are the plan's."""
@@ -134,6 +138,7 @@ def apply_risk_guard(
     symbols = _views(views)
     overlays = _overlays(overlay)
     assessment = assess_account(account, settings, now_ms)
+    market_reasons = {view.symbol: _market_reason(snapshot, view, settings, now_ms) for view in symbols}
     risk_pct = resolve_risk_pct(account, settings)
     book = returns or {}
     portfolio = build_portfolio(
@@ -145,13 +150,23 @@ def apply_risk_guard(
         unknown_risk=assessment.unknown_risk,
     )
     opinion_label, ai_opinion, overlay_warnings = _opinion(symbols, overlays, settings)
-    admissions = _admit(symbols, settings, account, portfolio, book, assessment.sizeable, now_ms)
+    admissions = _admit(
+        symbols,
+        settings,
+        account,
+        portfolio,
+        book,
+        assessment.sizeable,
+        now_ms,
+        market_reasons,
+    )
+    failed = tuple(sorted(symbol for symbol, reason in market_reasons.items() if reason != "ok"))
     if assessment.sizeable and account is not None:
         management = suggest_management(
             account.positions,
             {view.symbol: view.regimes for view in symbols},
             settings,
-            stale_symbols=assessment.stale_symbols,
+            stale_symbols=tuple(assessment.stale_symbols) + failed,
         )
     else:
         management = ()
@@ -160,12 +175,12 @@ def apply_risk_guard(
         as_of_ms=snapshot.as_of_ms,
         ai_opinion=ai_opinion,
         opinion_label=opinion_label,
-        size_status="ok" if assessment.sizeable else "cannot_recommend_size",
-        symbols=tuple(symbols),
+        size_status=_size_status(assessment.sizeable, symbols, market_reasons),
+        symbols=_sanitize(symbols, admissions),
         admissions=admissions,
         portfolio=portfolio,
         management=management,
-        warnings=_warnings(assessment, portfolio, overlay_warnings),
+        warnings=_warnings(assessment, portfolio, overlay_warnings, market_reasons),
     )
 
 
@@ -246,9 +261,10 @@ def _admit(
     settings: TraderSettings,
     account: AccountContext | None,
     portfolio: PortfolioView,
-    returns: Mapping[str, Sequence[float]],
+    returns: Mapping[str, Sequence[object]],
     sizeable: bool,
     now_ms: int,
+    market_reasons: Mapping[str, str],
 ) -> tuple[Admission, ...]:
     universe = frozenset(catalog_strings(settings, "AGENT_UNIVERSE")) | frozenset(
         catalog_strings(settings, "AGENT_UNIVERSE_EXTRA")
@@ -279,7 +295,13 @@ def _admit(
     remaining = _remaining_margin(account, settings)
     decisions: dict[str, Admission] = {}
     for view in sorted(views, key=lambda item: (-item.setup.score, item.symbol)):
-        blocked = _blocked(view, universe, sizeable, open_symbols)
+        blocked = _blocked(
+            view,
+            universe,
+            sizeable,
+            open_symbols,
+            _failure(market_reasons.get(view.symbol, "ok")),
+        )
         if blocked is not None:
             decisions[view.symbol] = _refuse(view, blocked)
             continue
@@ -352,6 +374,7 @@ def _blocked(
     universe: frozenset[str],
     sizeable: bool,
     open_symbols: set[str],
+    market_reason: str | None,
 ) -> str | None:
     if view.plan is None:
         return "no_plan"
@@ -363,6 +386,8 @@ def _blocked(
         return "not_triggered"
     if view.symbol not in universe:
         return "not_in_universe"
+    if market_reason is not None:
+        return market_reason
     if not sizeable:
         return "cannot_recommend_size"
     if view.symbol in open_symbols:
@@ -403,10 +428,126 @@ def _group_used(
 
 
 def _remaining_margin(account: AccountContext | None, settings: TraderSettings) -> float:
+    """Margin still available for a new idea.
+
+    ``available_usdt`` is already net of committed margin, so existing
+    isolated margin is subtracted only from the wallet cap
+    (``MARGIN_CAP_PCT``), then the buffered available balance caps that room.
+    """
     if account is None:
         return 0.0
-    used = sum(position.isolated_margin or 0.0 for position in account.positions)
-    return margin_budget_usdt(account, settings) - used
+    buffer = catalog_float(settings, "MARGIN_BUFFER")
+    cap = catalog_float(settings, "MARGIN_CAP_PCT") / 100
+    available_room = account.available_usdt * buffer
+    used = sum(
+        position.isolated_margin or 0.0
+        for position in account.positions
+        if position.margin_mode == "isolated"
+    )
+    wallet_room = account.wallet_usdt * cap - used
+    return min(available_room, wallet_room)
+
+
+def _failure(reason: str) -> str | None:
+    if reason == "ok":
+        return None
+    return reason
+
+
+def _size_status(
+    sizeable: bool,
+    views: Sequence[SymbolView],
+    market_reasons: Mapping[str, str],
+) -> str:
+    """Account or every armable setup is blocked when the book cannot be sized."""
+    if not sizeable:
+        return "cannot_recommend_size"
+    watched = [
+        view for view in views if entry_allowed(view.setup) or view.setup.state in {"ARMED", "TRIGGERED"}
+    ]
+    if watched and all(market_reasons.get(view.symbol, "ok") != "ok" for view in watched):
+        return "cannot_recommend_size"
+    return "ok"
+
+
+def _sanitize(views: Sequence[SymbolView], admissions: Sequence[Admission]) -> tuple[SymbolView, ...]:
+    """Drop any quantity the admission did not approve."""
+    by_symbol = {row.symbol: row for row in admissions}
+    return tuple(replace(view, solo_size=_approved_size(by_symbol[view.symbol])) for view in views)
+
+
+def _approved_size(decision: Admission) -> SizeResult:
+    if (
+        not decision.admitted
+        or decision.qty is None
+        or decision.leverage is None
+        or decision.entry is None
+        or decision.leverage < 1
+    ):
+        return no_size(decision.reason)
+    return SizeResult(
+        reason="ok",
+        qty=decision.qty,
+        leverage=decision.leverage,
+        risk_usdt=decision.risk_usdt,
+        risk_pct=decision.risk_pct,
+        gross_risk_usdt=decision.gross_risk_usdt,
+        fee_usdt=decision.fee_usdt,
+        margin_usdt=decision.qty * decision.entry / decision.leverage,
+    )
+
+
+def _market_reason(
+    snapshot: MarketSnapshot,
+    view: SymbolView,
+    settings: TraderSettings,
+    now_ms: int,
+) -> str:
+    """Why this symbol cannot be sized, or ``ok``.
+
+    Regime frames are always required. Trigger and invalidation frames are
+    required when the setup is in a state that can arm or trigger. Freshness
+    is recomputed from the last close versus ``now_ms`` and
+    ``DATA_STALE_BARS``; a stored ``stale=False`` flag is not enough.
+    """
+    intervals = ["1d", "4h", "1h"]
+    if view.setup.state in {"WATCH", "ARMED", "TRIGGERED"} or entry_allowed(view.setup):
+        for key in ("TRG_TF", "INV_TF"):
+            interval = catalog_str(settings, key)
+            if interval not in intervals:
+                intervals.append(interval)
+    for interval in intervals:
+        reason = _frame_reason(snapshot, view.symbol, interval, settings, now_ms)
+        if reason is not None:
+            return reason
+    return "ok"
+
+
+def _frame_reason(
+    snapshot: MarketSnapshot,
+    symbol: str,
+    interval: str,
+    settings: TraderSettings,
+    now_ms: int,
+) -> str | None:
+    chosen, mixed = pick_series(snapshot, symbol, interval)
+    if mixed:
+        return "market_ambiguous"
+    if chosen is None or not chosen.complete or not chosen.bars:
+        return "market_incomplete"
+    if _series_stale(chosen, settings, now_ms):
+        return "market_stale"
+    return None
+
+
+def _series_stale(series: SeriesSnapshot, settings: TraderSettings, now_ms: int) -> bool:
+    if series.stale or not series.bars:
+        return True
+    step = INTERVAL_MS[series.interval]
+    last = series.bars[-1].close_time
+    if now_ms < last:
+        return True
+    return now_ms - last > catalog_int(settings, "DATA_STALE_BARS") * step
 
 
 def _refuse(view: SymbolView, reason: str) -> Admission:
@@ -433,8 +574,10 @@ def _warnings(
     assessment: AccountAssessment,
     portfolio: PortfolioView,
     overlay_notes: Sequence[str],
+    market_reasons: Mapping[str, str],
 ) -> tuple[str, ...]:
     notes = list(overlay_notes)
+    notes.extend(reason for reason in market_reasons.values() if reason != "ok")
     if assessment.reason == "missing_account":
         notes.append("missing_account")
     account = assessment.account

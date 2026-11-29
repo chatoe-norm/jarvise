@@ -74,6 +74,27 @@ def up_indicators(length: int) -> dict[str, tuple[float, ...]]:
     }
 
 
+def _anchor_bars(bars: tuple[FilteredBar, ...]) -> tuple[FilteredBar, ...]:
+    """Shift a series so the last close is ``AS_OF``. Spacing is unchanged."""
+    if not bars or any(not isinstance(item, FilteredBar) for item in bars):
+        return bars
+    shift = AS_OF - bars[-1].close_time
+    if shift == 0:
+        return bars
+    return tuple(
+        FilteredBar(
+            open_time=item.open_time + shift,
+            close_time=item.close_time + shift,
+            open=item.open,
+            high=item.high,
+            low=item.low,
+            close=item.close,
+            volume=item.volume,
+        )
+        for item in bars
+    )
+
+
 def series(
     symbol: str,
     interval: str,
@@ -84,7 +105,10 @@ def series(
     stale: bool = False,
     source: str = "binance_usdm_perp_trade",
     price_kind: str = "trade",
+    anchor: bool = True,
 ) -> SeriesSnapshot:
+    if anchor:
+        bars = _anchor_bars(bars)
     count = len(bars)
     blank: tuple[float | None, ...] = tuple(None for _ in range(count))
     fields = indicators or {}

@@ -38,6 +38,7 @@ def _position(
         leverage=5,
         margin_mode=margin_mode,
         isolated_margin=isolated_margin,
+        liquidation_price=150.0,
         stop_risk_usdt=stop_risk,
     )
 
@@ -134,6 +135,8 @@ def test_stale_incomplete_account_keeps_the_picture_and_refuses_size() -> None:
     assert stale.symbols[0].zones
     assert stale.admissions[0].qty is None
     assert stale.admissions[0].leverage is None
+    assert stale.symbols[0].solo_size.qty is None
+    assert stale.symbols[0].solo_size.leverage is None
     assert stale.management == ()
     assert stale.size_status == "cannot_recommend_size"
     assert "snapshot_stale" in stale.warnings
@@ -274,6 +277,9 @@ def test_guard_recomputes_a_tampered_solo_size() -> None:
     assert guarded.admissions[0].qty is not None
     assert guarded.admissions[0].qty < 100
     assert guarded.admissions[0].qty == honest.admissions[0].qty
+    assert guarded.symbols[0].solo_size.qty == guarded.admissions[0].qty
+    assert guarded.symbols[0].solo_size.leverage == guarded.admissions[0].leverage
+    assert guarded.symbols[0].solo_size.qty != 9999
 
 
 def test_second_idea_is_refused_when_margin_is_already_used() -> None:
@@ -292,7 +298,10 @@ def test_second_idea_is_refused_when_margin_is_already_used() -> None:
     assert rows["DOGEUSDT"].admitted is True
     assert rows["XRPUSDT"].reason == "margin"
     assert rows["XRPUSDT"].qty is None
-    assert all(view.solo_size.qty is not None for view in result.symbols)
+    by_view = {view.symbol: view for view in result.symbols}
+    assert by_view["DOGEUSDT"].solo_size.qty == rows["DOGEUSDT"].qty
+    assert by_view["XRPUSDT"].solo_size.qty is None
+    assert by_view["XRPUSDT"].solo_size.leverage is None
 
 
 def test_x4_block_and_pause_are_warnings_and_still_admit() -> None:

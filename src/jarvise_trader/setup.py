@@ -5,7 +5,9 @@ or retest. ``ARMED`` means the location close is inside the zone or within
 ``ARM_ATR`` on the approach side. ``TRIGGERED`` requires that proximity plus
 a rejection wick on ``TRG_TF`` inside the last ``TRG_RECLAIM_BARS``, with the
 latest close still through the zone midpoint. ``INV_TF`` closes through the
-zone invalidate first.
+zone invalidate first. A missing, incomplete, stale, or empty invalidation
+series is not treated as "still valid": a setup that would otherwise
+trigger stays unarmed for entry (``invalidation_unverified``).
 
 ``apply_chase`` refuses a fresh entry once price has already moved
 ``AGENT_CHASE_R`` from the plan entry toward the target. The score is a
@@ -115,7 +117,8 @@ def evaluate_setup(
         return _view(symbol, "NO_SETUP", side, "no_zone", 0, False, None, None)
     if close is None:
         return _view(symbol, "NO_SETUP", side, "no_price", 0, False, zone, None)
-    if _invalid(invalidation, zone, side, settings):
+    invalidation_status = _invalidation_status(invalidation, zone, side, settings)
+    if invalidation_status == "invalidated":
         return _view(symbol, "INVALIDATED", side, "invalidation", 0, False, zone, None)
     atr = series_atr(higher)
     inside = zone.low <= close <= zone.high
@@ -128,6 +131,8 @@ def evaluate_setup(
     triggered, index = _triggered(trigger, zone, side, settings)
     if broken:
         state, reason, fresh, trigger_index = "INVALIDATED", "through_zone", False, None
+    elif triggered and proximity and invalidation_status != "clear":
+        state, reason, fresh, trigger_index = "ARMED", "invalidation_unverified", False, None
     elif triggered and proximity:
         state, reason, fresh, trigger_index = "TRIGGERED", "trigger", True, index
     elif proximity:
@@ -250,23 +255,30 @@ def _distance(price: float, zone: PriceZone) -> float:
     return zone.low - price
 
 
-def _invalid(
+def _invalidation_status(
     series: SeriesSnapshot | None,
     zone: PriceZone,
     side: str,
     settings: TraderSettings,
-) -> bool:
+) -> str:
+    """``invalidated``, ``clear``, or ``unknown``.
+
+    Unknown means the invalidation frame cannot be read. Callers must not
+    turn that into a fresh trigger.
+    """
     interval = catalog_str(settings, "INV_TF")
     if series is None or series.interval != interval or not series.complete or series.stale:
-        return False
+        return "unknown"
     if not series.bars:
-        return False
+        return "unknown"
     close = bar_close(series.bars[-1])
     if close is None:
-        return False
-    if side == "long":
-        return close < zone.low
-    return close > zone.high
+        return "unknown"
+    if side == "long" and close < zone.low:
+        return "invalidated"
+    if side == "short" and close > zone.high:
+        return "invalidated"
+    return "clear"
 
 
 def _triggered(

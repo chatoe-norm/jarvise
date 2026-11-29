@@ -3,7 +3,10 @@
 The market snapshot never carries balances, positions, or stops. This object
 is a separate input. A stale or incomplete context is still valid:
 ``assess_account`` marks it unsizeable and the Risk Guard then refuses
-quantity, leverage, and management actions.
+quantity, leverage, and management actions. ``complete=True`` does not
+skip the protective-risk check: an uncovered stop, a missing stop, a
+zero risk figure with no stop, or a position missing leverage, margin
+mode, or liquidation price is unknown risk.
 
 ``risk_pct`` is an optional owner override. The catalog default stays
 ``RISK_PCT_SOURCE`` (1.0). A production 3.0 is used only when the caller
@@ -242,31 +245,49 @@ def assess_account(
 
 
 def _unknown_book(account: AccountContext) -> bool:
+    """True when wallet or any open position cannot support a new size.
+
+    ``AccountContext.complete`` is not consulted. A caller flag does not
+    verify stops, leverage, margin mode, or liquidation. Isolated margin
+    still has to be present when the mode is isolated.
+    """
     if account.wallet_usdt <= 0:
         return True
     for position in account.positions:
         if position_risk_usdt(position, fee_bps=0) is None:
+            return True
+        if position.leverage is None or position.margin_mode is None:
+            return True
+        if position.liquidation_price is None:
             return True
         if position.margin_mode == "isolated" and position.isolated_margin is None:
             return True
     return False
 
 
-def position_risk_usdt(position: AccountPosition, *, fee_bps: int) -> float | None:
-    """Stop risk in USDT.
+def _stop_verified(position: AccountPosition) -> bool:
+    """A real covered stop. A risk figure alone is not coverage."""
+    return position.stop_covered and position.stop is not None
 
-    A caller-supplied ``stop_risk_usdt`` is the figure (the F4 fixture uses
-    this so 23.95 + 23.95 stays 47.90). Otherwise risk is stop distance times
-    quantity plus both-side fees when a stop, entry, and quantity exist.
+
+def position_risk_usdt(position: AccountPosition, *, fee_bps: int) -> float | None:
+    """Stop risk in USDT, or None when the stop is not verified.
+
+    A caller-supplied ``stop_risk_usdt`` is the figure only after a real
+    covered stop is present (the F4 fixture uses this so 23.95 + 23.95 stays
+    47.90). ``stop_risk_usdt=0`` with no stop, or any figure with
+    ``stop_covered`` false, is unknown. Otherwise risk is stop distance times
+    quantity plus both-side fees.
     """
     if not isinstance(position, AccountPosition):
         raise TypeError("position_type")
     if isinstance(fee_bps, bool) or not isinstance(fee_bps, int) or fee_bps < 0:
         raise ValueError("bad_fee")
+    if not _stop_verified(position):
+        return None
     if position.stop_risk_usdt is not None:
         return position.stop_risk_usdt
-    if position.stop is None:
-        return None
+    assert position.stop is not None
     distance = abs(position.entry - position.stop)
     fee = position.qty * (fee_bps / 10_000) * (position.entry + position.stop)
     return distance * position.qty + fee

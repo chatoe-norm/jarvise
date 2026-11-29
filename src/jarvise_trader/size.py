@@ -3,17 +3,21 @@
 Quantity is risk budget divided by fee-inclusive stop risk. The budget is
 ``risk_pct`` of wallet times a quality scale between ``RISK_SCALE_MIN`` and
 ``RISK_SCALE_MAX``. The scale never exceeds 1, so size is never raised to
-meet a target. Leverage is the greatest integer that respects
-``MAX_LEVERAGE`` and ``LIQ_MULT`` (isolated approximation: liquidation
-distance is entry / leverage). Margin is then capped by ``MARGIN_BUFFER`` of
-available balance and ``MARGIN_CAP_PCT`` of wallet. Quantity is floored, never
-rounded up. An unsizeable account returns no quantity and no leverage.
+meet a target. Leverage is the greatest integer at or below ``MAX_LEVERAGE``
+such that ``entry / leverage > LIQ_MULT * stop_distance``. That strict gap
+is the liquidation bound: there is no maintenance-margin catalog key, and a
+missing margin mode does not widen it. Equality is not enough, so 5× at
+exactly ``LIQ_MULT`` times the stop distance is refused. Margin is then
+capped by ``MARGIN_BUFFER`` of available balance and ``MARGIN_CAP_PCT`` of
+wallet. Quantity is floored with a decimal quantum, never rounded up. An
+unsizeable account returns no quantity and no leverage.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from decimal import ROUND_DOWN, Decimal
 
 from jarvise_trader.account import AccountContext, assess_account
 from jarvise_trader.plan import TradePlan, fee_rate_for, fee_share_pct, unit_risk
@@ -71,13 +75,31 @@ def margin_budget_usdt(account: AccountContext, settings: TraderSettings) -> flo
     return min(account.available_usdt * buffer, account.wallet_usdt * cap)
 
 
+def _leverage_within_bound(entry: float, required_distance: float, max_leverage: int) -> int:
+    """Greatest integer leverage whose bankruptcy distance clears the bound.
+
+    ``entry / leverage`` must be strictly greater than
+    ``LIQ_MULT * stop_distance``. The bound is not loosened when the new
+    idea has no margin mode: this library does not store a mode for the
+    order it is sizing.
+    """
+    for candidate in range(max_leverage, 0, -1):
+        if entry / candidate > required_distance:
+            return candidate
+    return 0
+
+
 def floor_qty(qty: float) -> float:
-    """Round quantity down to 1e-8. Non-positive input becomes 0."""
+    """Round quantity down to 1e-8. The result is never above the input."""
     if isinstance(qty, bool) or not isinstance(qty, (int, float)):
         raise TypeError("bad_qty")
     if not math.isfinite(qty) or qty <= 0:
         return 0.0
-    return math.floor(qty * 100_000_000 + 1e-6) / 100_000_000
+    quantum = Decimal("0.00000001")
+    steps = (Decimal.from_float(qty) / quantum).to_integral_value(rounding=ROUND_DOWN)
+    if steps <= 0:
+        return 0.0
+    return float(steps * quantum)
 
 
 def size_position(
@@ -117,8 +139,8 @@ def size_position(
     per_unit = unit_risk(plan.entry, plan.stop, rate)
     if per_unit <= 0 or not math.isfinite(per_unit):
         return no_size("bad_prices")
-    raw_leverage = plan.entry / (catalog_int(settings, "LIQ_MULT") * distance)
-    leverage = min(catalog_int(settings, "MAX_LEVERAGE"), math.floor(raw_leverage))
+    required = catalog_int(settings, "LIQ_MULT") * distance
+    leverage = _leverage_within_bound(plan.entry, required, catalog_int(settings, "MAX_LEVERAGE"))
     if leverage < 1:
         return no_size("liq_distance")
     margin_cap = margin_budget_usdt(book, settings)

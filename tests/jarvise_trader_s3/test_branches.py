@@ -85,7 +85,9 @@ def _position(**overrides: object) -> AccountPosition:
         "last_seen_ms": AS_OF,
         "stop": 110.0,
         "stop_covered": True,
+        "leverage": 5,
         "margin_mode": "cross",
+        "liquidation_price": 150.0,
     }
     fields.update(overrides)
     return AccountPosition(**fields)  # type: ignore[arg-type]
@@ -1021,7 +1023,7 @@ def test_size_and_portfolio_edges() -> None:
         (
             series(
                 "XRPUSDT",
-                "15m",
+                "1h",
                 tuple(bar(i, 100 + i, 102 + i, 99 + i, 100 + i) for i in range(8)),
             ),
         ),

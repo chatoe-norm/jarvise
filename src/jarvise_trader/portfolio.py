@@ -2,10 +2,13 @@
 
 Management text is one of hold, tighten stop, reduce, or early close. The
 text matches the action. Nothing here emits an execute or cancel command.
-Correlation uses caller returns when provided, otherwise closed returns from
-the snapshot (1h, then 4h, then the longest complete series). A pair joins a
-group when the absolute Pearson correlation over ``CORR_LOOKBACK_BARS`` is at
-least ``CORR_MIN_ABS``.
+Snapshot correlation uses one timeframe for every symbol, ``1h`` when any
+usable 1h series exists, otherwise ``4h``. Returns are paired on bar close
+time. A symbol with only the other timeframe, a gap, or fewer than three
+shared observations does not join a group. Caller-supplied float series are
+tail-aligned with each other and are not mixed with those timestamps. A pair
+joins a group when the absolute Pearson correlation over
+``CORR_LOOKBACK_BARS`` is at least ``CORR_MIN_ABS``.
 """
 
 from __future__ import annotations
@@ -19,7 +22,8 @@ from jarvise_trader.account import AccountContext, AccountPosition, position_ris
 from jarvise_trader.read_settings import catalog_float, catalog_int, catalog_strings, require_settings
 from jarvise_trader.regime import TimeframeRegime, bar_close, pick_series
 from jarvise_trader.settings import TraderSettings
-from jarvise_trader.snapshot import MarketSnapshot, SeriesSnapshot
+from jarvise_trader.snapshot import MarketSnapshot
+from jarvise_trader.sources import INTERVAL_MS
 
 _ACTIONS = frozenset({"hold", "tighten_stop", "reduce", "early_close"})
 
@@ -90,7 +94,11 @@ class ManagementAction:
 
 
 def pearson(left: Sequence[float], right: Sequence[float]) -> float | None:
-    """Pearson correlation of the overlapping tail. None when it is undefined."""
+    """Pearson correlation of already aligned samples. None when it is undefined.
+
+    The overlapping tail is the whole input when both sequences were built
+    from the same timestamps. Do not pass mixed timeframes here.
+    """
     count = min(len(left), len(right))
     if count < 3:
         return None
@@ -124,12 +132,17 @@ def closes_to_returns(closes: Sequence[float], lookback: int) -> tuple[float, ..
 
 def correlation_groups(
     symbols: Sequence[str],
-    returns: Mapping[str, Sequence[float]],
+    returns: Mapping[str, Sequence[object]],
     *,
     lookback: int,
     min_abs: float,
 ) -> tuple[tuple[str, ...], ...]:
-    """Union-find groups with at least two symbols. Members are sorted."""
+    """Union-find groups with at least two symbols. Members are sorted.
+
+    Float series are tail-aligned with each other. ``(close_time, return)``
+    pairs are aligned on ``close_time``. A pair with fewer than three shared
+    observations does not join.
+    """
     names = tuple(sorted({symbol for symbol in symbols if symbol in returns}))
     parent = {symbol: symbol for symbol in names}
 
@@ -145,10 +158,10 @@ def correlation_groups(
         if root_left != root_right:
             parent[root_right] = root_left
 
-    tails = {symbol: tuple(returns[symbol][-lookback:]) for symbol in names}
+    observed = {symbol: _observations(returns[symbol]) for symbol in names}
     for index, left in enumerate(names):
         for right in names[index + 1 :]:
-            corr = pearson(tails[left], tails[right])
+            corr = _aligned_corr(observed[left], observed[right], lookback)
             if corr is not None and abs(corr) >= min_abs:
                 unite(left, right)
     buckets: dict[str, list[str]] = {}
@@ -162,29 +175,26 @@ def correlation_groups(
 def returns_from_snapshot(
     snapshot: MarketSnapshot,
     settings: TraderSettings,
-) -> dict[str, tuple[float, ...]]:
-    """Closed returns keyed by symbol. Mixed series are skipped."""
+) -> dict[str, tuple[tuple[int, float], ...]]:
+    """Closed returns keyed by symbol, stamped with the later bar's close time.
+
+    Every symbol uses the same timeframe. ``1h`` wins when any symbol has a
+    usable 1h series; otherwise ``4h``. A series that is mixed, incomplete,
+    stale, gapped, or not on that timeframe is omitted. Fewer than three
+    returns is omitted. That is fail-closed: those symbols do not form a
+    correlation group.
+    """
     require_settings(settings)
     if not isinstance(snapshot, MarketSnapshot):
         raise TypeError("market_type")
     lookback = catalog_int(settings, "CORR_LOOKBACK_BARS")
-    found: dict[str, tuple[float, ...]] = {}
+    interval = _corr_interval(snapshot)
+    if interval is None:
+        return {}
+    found: dict[str, tuple[tuple[int, float], ...]] = {}
     symbols = sorted({series.symbol for series in snapshot.series})
     for symbol in symbols:
-        series = _prefer_series(snapshot, symbol)
-        if series is None:
-            continue
-        closes: list[float] = []
-        usable = True
-        for bar in series.bars:
-            close = bar_close(bar)
-            if close is None or close <= 0:
-                usable = False
-                break
-            closes.append(close)
-        if not usable:
-            continue
-        parsed = closes_to_returns(closes, lookback)
+        parsed = _symbol_returns(snapshot, symbol, interval, lookback)
         if len(parsed) >= 3:
             found[symbol] = parsed
     return found
@@ -194,7 +204,7 @@ def build_portfolio(
     account: AccountContext | None,
     settings: TraderSettings,
     *,
-    returns: Mapping[str, Sequence[float]],
+    returns: Mapping[str, Sequence[object]],
     risk_pct: float,
     stale_symbols: Sequence[str] = (),
     unknown_risk: bool = False,
@@ -393,25 +403,102 @@ def _agrees(direction: str, side: str) -> bool:
     return (side == "long" and direction == "TREND_UP") or (side == "short" and direction == "TREND_DOWN")
 
 
-def _prefer_series(snapshot: MarketSnapshot, symbol: str) -> SeriesSnapshot | None:
-    for interval in ("1h", "4h"):
-        chosen, mixed = pick_series(snapshot, symbol, interval)
-        if (
-            chosen is not None
-            and not mixed
-            and chosen.complete
-            and not chosen.stale
-            and len(chosen.bars) >= 4
-        ):
-            return chosen
-    rows = [
-        series
-        for series in snapshot.series
-        if series.symbol == symbol and series.complete and not series.stale and series.bars
-    ]
-    if not rows:
+def _observations(series: Sequence[object]) -> tuple[tuple[int, float], ...]:
+    """Normalize returns to ``(time, value)``.
+
+    Float samples use synthetic times that line up on the tail, so two
+    caller series of equal length still correlate as before. Timestamped
+    pairs keep their close times.
+    """
+    rows = tuple(series)
+    if rows and isinstance(rows[0], tuple):
+        points: list[tuple[int, float]] = []
+        for item in rows:
+            if not isinstance(item, tuple) or len(item) != 2:
+                return ()
+            stamp, value = item
+            if isinstance(stamp, bool) or not isinstance(stamp, int):
+                return ()
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return ()
+            number = float(value)
+            if not math.isfinite(number):
+                return ()
+            points.append((stamp, number))
+        return tuple(points)
+    values: list[float] = []
+    for item in rows:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return ()
+        number = float(item)
+        if not math.isfinite(number):
+            return ()
+        values.append(number)
+    count = len(values)
+    return tuple((index - count + 1, value) for index, value in enumerate(values))
+
+
+def _aligned_corr(
+    left: Sequence[tuple[int, float]],
+    right: Sequence[tuple[int, float]],
+    lookback: int,
+) -> float | None:
+    """Pearson on the shared timestamps, newest ``lookback`` only."""
+    right_at = {stamp: value for stamp, value in right}
+    left_at: dict[int, float] = {}
+    for stamp, value in left:
+        left_at[stamp] = value
+    common = [stamp for stamp in left_at if stamp in right_at]
+    if len(common) > lookback:
+        common = common[-lookback:]
+    if len(common) < 3:
         return None
-    return max(rows, key=lambda series: (len(series.bars), series.interval))
+    return pearson(
+        [left_at[stamp] for stamp in common],
+        [right_at[stamp] for stamp in common],
+    )
+
+
+def _corr_interval(snapshot: MarketSnapshot) -> str | None:
+    """One timeframe for the whole book. ``1h`` if any symbol can use it."""
+    for interval in ("1h", "4h"):
+        for series in snapshot.series:
+            if series.interval == interval and _corr_usable(snapshot, series.symbol, interval):
+                return interval
+    return None
+
+
+def _corr_usable(snapshot: MarketSnapshot, symbol: str, interval: str) -> bool:
+    chosen, mixed = pick_series(snapshot, symbol, interval)
+    return bool(
+        chosen is not None and not mixed and chosen.complete and not chosen.stale and len(chosen.bars) >= 4
+    )
+
+
+def _symbol_returns(
+    snapshot: MarketSnapshot,
+    symbol: str,
+    interval: str,
+    lookback: int,
+) -> tuple[tuple[int, float], ...]:
+    chosen, mixed = pick_series(snapshot, symbol, interval)
+    if chosen is None or mixed or not chosen.complete or chosen.stale:
+        return ()
+    step = INTERVAL_MS[interval]
+    closes: list[tuple[int, float]] = []
+    for bar in chosen.bars:
+        close = bar_close(bar)
+        if close is None or close <= 0:
+            return ()
+        closes.append((bar.close_time, close))
+    parsed: list[tuple[int, float]] = []
+    for (prev_time, prev), (time, close) in zip(closes, closes[1:], strict=False):
+        if time - prev_time != step:
+            return ()
+        parsed.append((time, close / prev - 1.0))
+    if len(parsed) < 3:
+        return ()
+    return tuple(parsed[-lookback:])
 
 
 def _risk_groups(
@@ -430,10 +517,10 @@ def _risk_groups(
 
 def _net_vs_btc(
     rows: Sequence[OpenRiskRow],
-    returns: Mapping[str, Sequence[float]],
+    returns: Mapping[str, Sequence[object]],
     lookback: int,
 ) -> float | None:
-    btc = tuple(returns.get("BTCUSDT", ())[-lookback:])
+    btc = _observations(returns.get("BTCUSDT", ()))
     total = 0.0
     seen = False
     for row in rows:
@@ -442,7 +529,7 @@ def _net_vs_btc(
             total += signed
             seen = True
             continue
-        corr = pearson(btc, tuple(returns.get(row.symbol, ())[-lookback:]))
+        corr = _aligned_corr(btc, _observations(returns.get(row.symbol, ())), lookback)
         if corr is None:
             continue
         total += signed * corr

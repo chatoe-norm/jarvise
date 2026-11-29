@@ -173,8 +173,10 @@ def _merge_returns(
     snapshot: MarketSnapshot,
     settings: TraderSettings,
     override: Mapping[str, Sequence[float]] | None,
-) -> dict[str, tuple[float, ...]]:
-    merged = returns_from_snapshot(snapshot, settings)
+) -> dict[str, Sequence[object]]:
+    merged: dict[str, Sequence[object]] = {}
+    for symbol, points in returns_from_snapshot(snapshot, settings).items():
+        merged[symbol] = points
     if override is None:
         return merged
     if not isinstance(override, Mapping):
