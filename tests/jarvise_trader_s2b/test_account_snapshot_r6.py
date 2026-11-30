@@ -50,7 +50,7 @@ def _flow(tmp_path: Path, name: str, **overrides: object) -> tuple[dict[str, obj
     assert isinstance(document, dict)
     folder = tmp_path / name
     folder.mkdir()
-    write_account_snapshot(document, folder)
+    write_account_snapshot(built, folder)
     loaded = load_account_context(folder, _settings(), NOW)
     assert loaded.context is not None
     verdict = assess_account(loaded.context, _settings(), NOW)

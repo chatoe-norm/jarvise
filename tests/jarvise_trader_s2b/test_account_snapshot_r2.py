@@ -18,6 +18,7 @@ from tests.jarvise_trader_s2b.test_account_snapshot import (
     _build,
     _config,
     _document,
+    _issued,
     _settings,
     _stop,
     _times,
@@ -147,7 +148,7 @@ def test_r2_h3_status_alias_cannot_size_a_flat_book(tmp_path: Path) -> None:
     clean = _build(position_rows=[], open_order_rows=[], algo_order_rows=[])
     assert clean.document is not None
     clean_dir = _folder(tmp_path, "clean")
-    write_account_snapshot(clean.document, clean_dir)
+    write_account_snapshot(clean, clean_dir)
     clean_load = load_account_context(clean_dir, settings, NOW)
     assert assess_account(clean_load.context, settings, NOW).sizeable is True
     conflicted = {
@@ -169,7 +170,7 @@ def test_r2_h3_status_alias_cannot_size_a_flat_book(tmp_path: Path) -> None:
     assert built.document["complete"] is False
     assert "conflicting_alias" in built.document["incomplete_reasons"]
     folder = _folder(tmp_path, "conflict")
-    write_account_snapshot(built.document, folder)
+    write_account_snapshot(built, folder)
     loaded = load_account_context(folder, settings, NOW)
     assert loaded.context is not None
     assert loaded.context.positions == ()
@@ -274,10 +275,14 @@ def test_r2_m5_bad_integers_stay_inside_reader_writer_and_builder(
     raw: str,
 ) -> None:
     folder = _folder(tmp_path, "ints")
-    document = _document()
-    document["positions"][0]["leverage"] = raw
+    issued = _issued()
+    document = issued.document
+    assert document is not None
+    row = document["positions"][0]
+    assert isinstance(row, dict)
+    row["leverage"] = raw
     with pytest.raises(AccountSnapshotError) as caught:
-        write_account_snapshot(document, folder)
+        write_account_snapshot(issued, folder)
     assert caught.value.reason == "bad_number"
     assert raw not in str(caught.value)
     assert raw not in repr(caught.value)
@@ -334,7 +339,7 @@ def test_r2_m5_conversion_errors_do_not_escape_public_boundaries(
     monkeypatch.setattr("jarvise_trader.account_snapshot._validate", _raise_empty)
     folder = _folder(tmp_path, "boundary")
     with pytest.raises(AccountSnapshotError) as written:
-        write_account_snapshot(_document(), folder)
+        write_account_snapshot(_issued(), folder)
     assert written.value.reason == "bad_document"
     monkeypatch.undo()
 
@@ -360,7 +365,7 @@ def test_r2_m5_conversion_errors_do_not_escape_public_boundaries(
 
 def test_r2_m6_fifo_reader_and_writer_return_without_blocking(tmp_path: Path) -> None:
     source = _folder(tmp_path, "source")
-    write_account_snapshot(_document(), source)
+    write_account_snapshot(_issued(), source)
     payload = str(source / ACCOUNT_SNAPSHOT_NAME)
     script = (
         "import sys\n"
@@ -370,16 +375,29 @@ def test_r2_m6_fifo_reader_and_writer_return_without_blocking(tmp_path: Path) ->
         "    load_account_context,\n"
         "    write_account_snapshot,\n"
         ")\n"
+        "from jarvise_trader.account_source import build_account_snapshot\n"
         "from jarvise_trader.settings import load_trader_settings\n"
-        "import json\n"
         "folder = Path(sys.argv[1])\n"
         "settings = load_trader_settings(None, quiet=True)\n"
         "loaded = load_account_context(folder, settings, 1700000000000)\n"
         "if loaded.context is not None or loaded.reason != 'bad_document':\n"
         "    raise SystemExit(loaded.reason)\n"
-        "document = json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))\n"
+        "now = 1700000000000\n"
+        "built = build_account_snapshot(\n"
+        "    balance_rows=[{'asset': 'USDT', 'balance': '1', 'availableBalance': '1'}],\n"
+        "    position_rows=[],\n"
+        "    open_order_rows=[],\n"
+        "    algo_order_rows=[],\n"
+        "    fetched_at_ms={\n"
+        "        'balance': now,\n"
+        "        'positions': now,\n"
+        "        'open_orders': now - 1,\n"
+        "        'algo_orders': now - 1,\n"
+        "    },\n"
+        "    written_at_ms=now,\n"
+        ")\n"
         "try:\n"
-        "    write_account_snapshot(document, folder)\n"
+        "    write_account_snapshot(built, folder)\n"
         "except AccountSnapshotError as exc:\n"
         "    if exc.reason != 'write_failed':\n"
         "        raise SystemExit(exc.reason)\n"
@@ -398,7 +416,7 @@ def test_r2_m6_nonblocking_open_failures_stay_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     folder = _folder(tmp_path, "flags")
-    write_account_snapshot(_document(), folder)
+    write_account_snapshot(_issued(), folder)
     real_open = os.open
 
     def _enxio(path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
@@ -409,9 +427,9 @@ def test_r2_m6_nonblocking_open_failures_stay_closed(
     monkeypatch.setattr(os, "open", _enxio)
     assert load_account_context(folder, _settings(), NOW).reason == "bad_document"
     with pytest.raises(AccountSnapshotError, match="write_failed"):
-        write_account_snapshot(_document(), folder)
+        write_account_snapshot(_issued(), folder)
     monkeypatch.undo()
-    write_account_snapshot(_document(), folder)
+    write_account_snapshot(_issued(), folder)
 
     def _unblockable(_fd: int, _blocking: bool) -> None:
         raise OSError("hidden-block")
@@ -470,24 +488,23 @@ def test_r2_m7_reserved_margin_rounds_up_at_the_storage_scale(tmp_path: Path) ->
     )
     assert built.document is not None
     folder = _folder(tmp_path, "margin")
-    write_account_snapshot(built.document, folder)
+    write_account_snapshot(built, folder)
     loaded = load_account_context(folder, _settings(), NOW)
     assert loaded.context is not None
     assert loaded.context.pending_orders[0].reserved_margin_usdt == float(_ceiling("2", "100", 3))
+    limit = _stop(
+        type="LIMIT",
+        side="BUY",
+        reduceOnly="false",
+        price="100",
+        origQty="2",
+        executedQty="0",
+    )
+    limit.pop("stopPrice")
     tight = _build(
         balance_rows=[{"asset": "USDT", "balance": "10", "availableBalance": "9"}],
         position_rows=[],
-        open_order_rows=[
-            _stop(
-                type="LIMIT",
-                side="BUY",
-                reduceOnly="false",
-                price="100",
-                origQty="2",
-                executedQty="0",
-                stopPrice="",
-            )
-        ],
+        open_order_rows=[limit],
         symbol_config_rows=[_config(leverage="3")],
         maintenance_margin_rate=0.01,
         liquidation_fee_rate=0,
@@ -538,7 +555,7 @@ def test_r2_m8_reason_length_matches_account_context(
     built = _build(pause_active=True, pause_reason=reason)
     assert built.document is not None
     folder = _folder(tmp_path, "reason")
-    write_account_snapshot(built.document, folder)
+    write_account_snapshot(built, folder)
     loaded = load_account_context(folder, _settings(), NOW)
     assert loaded.context is not None
     assert loaded.context.pause_reason == reason
@@ -585,7 +602,7 @@ def test_r2_m5_writer_keeps_a_snapshot_error_and_rejects_slipped_numbers(
 
     monkeypatch.setattr(snapshot_mod, "_validate", _raise_snapshot)
     with pytest.raises(AccountSnapshotError) as caught:
-        write_account_snapshot(_document(), folder)
+        write_account_snapshot(_issued(), folder)
     assert caught.value.reason == "bad_schema"
     monkeypatch.undo()
 
@@ -599,7 +616,7 @@ def test_r2_m5_writer_keeps_a_snapshot_error_and_rejects_slipped_numbers(
 
     monkeypatch.setattr(snapshot_mod, "_validate", _inflate)
     with pytest.raises(AccountSnapshotError) as slipped:
-        write_account_snapshot(_document(), folder)
+        write_account_snapshot(_issued(), folder)
     assert slipped.value.reason == "bad_number"
     assert "1e40" not in str(slipped.value)
 
@@ -620,7 +637,8 @@ def test_r2_sibling_bad_aliases_and_blank_fields_fail_closed() -> None:
     blank_vs_value = _stop(stopPrice="", triggerPrice="49000")
     disagreed = _build(open_order_rows=[blank_vs_value])
     assert disagreed.document is not None
-    assert "conflicting_alias" in disagreed.document["incomplete_reasons"]
+    # A blank trigger is invalid, so this is an unknown shape, not an alias conflict.
+    assert "unknown_order_shape" in disagreed.document["incomplete_reasons"]
     typed = _stop(type=1)
     assert _build(open_order_rows=[typed]).reason == "incomplete"
     blank_qty = _stop(origQty="")

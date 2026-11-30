@@ -14,9 +14,13 @@ reason codes. Messages and ``repr`` do not include file bytes.
 
 The snapshot file mode is ``SNAPSHOT_FILE_MODE`` (``0o640``): owner read
 and write, group read for the Hermes reader group. It is a permission
-constant, not a catalog setting. World read and world write are refused.
+constant, not a catalog setting. The writer also accepts ``0o600``.
+Any other mode is refused.
+
 ``ACCOUNT_SNAPSHOT_MAX_FETCH_SPREAD_MS`` is the catalog span for section
-fetch times. A wider span is ``fetch_spread``.
+fetch times. A wider span is ``fetch_spread``. Each stored fetch stamp is
+the request-send time. With no second order read, ``order_window`` is set
+when the position stamp is not strictly later than both order stamps.
 """
 
 from __future__ import annotations
@@ -47,6 +51,9 @@ ACCOUNT_SNAPSHOT_NAME = "account_snapshot.json"
 DEFAULT_SNAPSHOT_DIR = Path("data/hermes")
 # Permission bits, not a tunable quantity. Owner read/write, group read.
 SNAPSHOT_FILE_MODE = 0o640
+_SNAPSHOT_MODES = frozenset({0o600, 0o640})
+# Private token. Only ``build_account_snapshot`` seals a build with it.
+_BUILD_SEAL = object()
 
 SECTION_NAMES: tuple[str, ...] = (
     "balance",
@@ -381,7 +388,7 @@ def default_snapshot_dir() -> Path:
 
 
 def write_account_snapshot(
-    document: Mapping[str, object],
+    build: object,
     directory: str | Path,
     *,
     settings: TraderSettings | None = None,
@@ -389,18 +396,29 @@ def write_account_snapshot(
 ) -> Path:
     """Atomically replace ``account_snapshot.json`` in ``directory``.
 
+    ``build`` must be an ``AccountSnapshotBuild`` produced by
+    ``build_account_snapshot`` whose document is not ``None``. A raw
+    mapping, an unsealed build, and a build with no document are refused.
+
     The temp file is created beside the destination through a directory
     descriptor, flushed, and moved with ``os.replace``. ``mode`` is passed
     to ``os.open`` and then applied again with ``os.fchmod`` so the process
-    umask cannot widen or narrow it. The default is ``SNAPSHOT_FILE_MODE``.
-    A path named ``jarvise.db`` and any symlink are refused.
+    umask cannot widen or narrow it. Only ``0o600`` and ``0o640`` are
+    accepted. The default is ``SNAPSHOT_FILE_MODE``. A path named
+    ``jarvise.db`` and any symlink are refused.
     """
-    if not isinstance(document, Mapping):
-        raise AccountSnapshotError("bad_type")
+    document = _publishable_document(build)
     checked = _snapshot_mode(mode)
     loaded = _settings(settings)
     with bind_snapshot_limits(loaded):
         return _write_bound(document, directory, loaded, checked)
+
+
+def _publishable_document(build: object) -> dict[str, object]:
+    """Return the sealed builder document, or refuse."""
+    from jarvise_trader.account_source import _publishable_snapshot_document
+
+    return _publishable_snapshot_document(build)
 
 
 def _write_bound(
@@ -1213,14 +1231,10 @@ def _stop_qty_covers(position: _PositionDoc) -> bool:
 
 
 def _snapshot_mode(mode: object) -> int:
-    """Accept owner read/write and refuse world read or world write."""
+    """Accept only ``0o600`` or ``0o640``."""
     if isinstance(mode, bool) or not isinstance(mode, int):
         raise AccountSnapshotError("bad_mode")
-    if mode < 0 or mode > 0o777:
-        raise AccountSnapshotError("bad_mode")
-    if mode & 0o006:
-        raise AccountSnapshotError("bad_mode")
-    if (mode & 0o600) != 0o600:
+    if mode not in _SNAPSHOT_MODES:
         raise AccountSnapshotError("bad_mode")
     return mode
 
@@ -1288,6 +1302,19 @@ def _reread_window_ok(fetched: Mapping[str, int], reread: tuple[int, int]) -> bo
     return start <= position <= end
 
 
+def _positions_follow_orders(fetched: Mapping[str, int]) -> bool:
+    """True when a single order read does not need ``order_window``.
+
+    Each stamp is the request-send time. The position request must be
+    strictly later than both order requests. An equal stamp does not prove
+    the orders were sent first. A missing section is not this check.
+    """
+    needed = ("positions", "open_orders", "algo_orders")
+    if any(name not in fetched for name in needed):
+        return True
+    return fetched["positions"] > max(fetched["open_orders"], fetched["algo_orders"])
+
+
 def _recompute_reasons(
     reasons: tuple[str, ...],
     positions: Sequence[_PositionDoc],
@@ -1300,6 +1327,8 @@ def _recompute_reasons(
     if _spread_exceeds(_spread_stamps(sections, fetched, reread), spread_ms):
         found.add("fetch_spread")
     if reread is not None and not _reread_window_ok(fetched, reread):
+        found.add("order_window")
+    elif reread is None and not _positions_follow_orders(fetched):
         found.add("order_window")
     for position in positions:
         if position.position_side is None:

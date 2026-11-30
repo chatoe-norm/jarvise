@@ -15,6 +15,7 @@ from tests.jarvise_trader_s2b.test_account_snapshot import (
     _build,
     _config,
     _document,
+    _issued,
     _position,
     _settings,
     _stop,
@@ -132,7 +133,10 @@ def test_position_rows_fail_closed_or_skip_flat() -> None:
         (_position(symbol="x"), "bad_position"),
         (_position(entryPrice="0"), "bad_position"),
         (_position(markPrice="-1"), "bad_position"),
+        (_position(markPrice=""), "bad_position"),
+        (_position(markPrice=None), "bad_position"),
         (_position(liquidationPrice="nope"), "bad_position"),
+        (_position(liquidationPrice=False), "bad_position"),
         (_position(isolatedMargin="-1"), "bad_position"),
         (_position(positionSide=1), "bad_position"),
         (_position(positionSide="HEDGE"), "bad_position"),
@@ -147,19 +151,18 @@ def test_position_rows_fail_closed_or_skip_flat() -> None:
     assert skipped.document is not None
     assert skipped.document["positions"][0]["side"] == "short"
     assert skipped.document["positions"][0]["symbol"] == "ETHUSDT"
+    blank_row = _position(
+        liquidationPrice="0",
+        isolatedMargin="",
+        isolatedWallet="",
+        positionSide="",
+        marginAsset="",
+        leverage="5",
+        marginType="isolated",
+    )
+    del blank_row["markPrice"]
     blank = _build(
-        position_rows=[
-            _position(
-                markPrice="",
-                liquidationPrice="0",
-                isolatedMargin="",
-                isolatedWallet="",
-                positionSide="",
-                marginAsset="",
-                leverage="5",
-                marginType="isolated",
-            )
-        ],
+        position_rows=[blank_row],
         symbol_config_rows=None,
         fetched_at_ms=_times(),
     )
@@ -507,21 +510,25 @@ def test_decimal_inputs_and_config_margin_text() -> None:
 
 
 def test_writer_and_reader_reject_each_bad_shape(tmp_path: Path) -> None:
-    document = _held()
+    document = _issued()
     plain = tmp_path / "plain"
     plain.mkdir()
     write_account_snapshot(document, plain)
     assert (tmp_path / "plain" / ACCOUNT_SNAPSHOT_NAME).is_file()
     with pytest.raises(AccountSnapshotError, match="bad_type"):
         write_account_snapshot(["nope"], tmp_path / "list")  # type: ignore[arg-type]
-    partial = tmp_path / "partial"
-    partial.mkdir()
+    partial_dir = tmp_path / "partial"
+    partial_dir.mkdir()
+    partial = _issued()
+    assert partial.document is not None
+    del partial.document["schema"]
     with pytest.raises(AccountSnapshotError, match="bad_document"):
-        write_account_snapshot({"schema": "jarvise.hermes.account_snapshot"}, partial)
+        write_account_snapshot(partial, partial_dir)
     big = tmp_path / "big"
     big.mkdir()
-    huge = _flat()
-    huge["pause_reason"] = "a" * 64
+    huge = _issued(position_rows=[], open_order_rows=[])
+    assert huge.document is not None
+    huge.document["pause_reason"] = "a" * 64
     with pytest.raises(AccountSnapshotError, match="too_large"):
         write_account_snapshot(huge, big, settings=_settings(ACCOUNT_SNAPSHOT_MAX_BYTES=128))
     locked = tmp_path / "locked"
@@ -568,8 +575,9 @@ def test_writer_and_reader_reject_each_bad_shape(tmp_path: Path) -> None:
     deep = _flat()
     deep["pause_reason"] = nested  # type: ignore[assignment]
     assert _plant(tmp_path / "deep", deep) == "bad_document"
-    keyed = dict(document)
-    keyed[1] = "x"  # type: ignore[index]
+    keyed = _issued()
+    assert keyed.document is not None
+    keyed.document[1] = "x"  # type: ignore[index]
     intkey = tmp_path / "intkey"
     intkey.mkdir()
     with pytest.raises(AccountSnapshotError, match="bad_type"):
@@ -681,7 +689,7 @@ def test_reader_repairs_and_clamps(tmp_path: Path) -> None:
     (folder / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(payload), encoding="utf-8")
     loaded = load_account_context(folder, _settings(), NOW)
     assert loaded.context is not None
-    assert loaded.context.as_of_ms == NOW
+    assert loaded.context.as_of_ms == NOW - 1
     assert loaded.context.equity_as_of_ms == NOW
     assert loaded.context.positions[0].last_seen_ms == NOW
     assert loaded.context.positions[0].margin_mode == "cross"
@@ -851,7 +859,7 @@ def test_reader_numeric_edges(tmp_path: Path) -> None:
     assert loaded.context is not None
     assert loaded.context.pending_orders[0].symbol == "ETHUSDT"
     assert loaded.context.pending_orders[0].reserved_margin_usdt == 0.4
-    assert loaded.context.pending_orders[0].last_seen_ms == NOW
+    assert loaded.context.pending_orders[0].last_seen_ms == NOW - 1
     assert loaded.context.pending_orders[0].reduce_only is False
     payload = _held()
     payload["pending_orders"] = [
@@ -997,25 +1005,27 @@ def test_reader_remaining_lines(tmp_path: Path) -> None:
     payload = _held()
     payload["pending_orders"] = [bad_seen]
     assert _plant(tmp_path / "pend-seen", payload) == "bad_type"
-    pending_doc = _raw(
-        _document(
-            position_rows=[],
-            open_order_rows=[_stop(type="LIMIT", side="BUY", reduceOnly="false", price="100", origQty="2")],
-        )
+    pending_doc = _issued(
+        position_rows=[],
+        open_order_rows=[_stop(type="LIMIT", side="BUY", reduceOnly="false", price="100", origQty="2")],
     )
     folder = tmp_path / "pending-write"
     folder.mkdir()
     written = write_account_snapshot(pending_doc, folder)
     assert '"reserved_margin_usdt":"40"' in written.read_text(encoding="utf-8")
-    pending_doc["pending_orders"][0]["leverage"] = None
-    pending_doc["pending_orders"][0]["reserved_margin_usdt"] = None
+    assert pending_doc.document is not None
+    pending_row = pending_doc.document["pending_orders"][0]
+    assert isinstance(pending_row, dict)
+    pending_row["leverage"] = None
+    pending_row["reserved_margin_usdt"] = None
     bare = tmp_path / "pending-bare"
     bare.mkdir()
     bare_text = write_account_snapshot(pending_doc, bare).read_text(encoding="utf-8")
     assert '"leverage":null' in bare_text
-    zeroed = _flat()
-    zeroed["wallet_usdt"] = Decimal("-0")
-    zeroed["available_usdt"] = Decimal("0.0")
+    zeroed = _issued(position_rows=[], open_order_rows=[])
+    assert zeroed.document is not None
+    zeroed.document["wallet_usdt"] = Decimal("-0")
+    zeroed.document["available_usdt"] = Decimal("0.0")
     zero_dir = tmp_path / "negzero"
     zero_dir.mkdir()
     text = write_account_snapshot(zeroed, zero_dir).read_text(encoding="utf-8")
@@ -1026,7 +1036,7 @@ def test_reader_remaining_lines(tmp_path: Path) -> None:
 def test_oserror_while_reading_stays_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     folder = tmp_path / "book"
     folder.mkdir()
-    write_account_snapshot(_flat(), folder)
+    write_account_snapshot(_issued(position_rows=[], open_order_rows=[]), folder)
     target = folder / ACCOUNT_SNAPSHOT_NAME
     original_stat = os.fstat
 
@@ -1051,12 +1061,14 @@ def test_oserror_while_reading_stays_closed(tmp_path: Path, monkeypatch: pytest.
 
 
 def test_writer_accepts_decimal_and_rejects_non_finite(tmp_path: Path) -> None:
-    payload = _flat()
+    issued = _issued(position_rows=[], open_order_rows=[])
+    payload = issued.document
+    assert payload is not None
     payload["wallet_usdt"] = Decimal("10.00")
     payload["available_usdt"] = Decimal("1.2300")
     decimal_dir = tmp_path / "decimal"
     decimal_dir.mkdir()
-    path = write_account_snapshot(payload, decimal_dir)
+    path = write_account_snapshot(issued, decimal_dir)
     text = path.read_text(encoding="utf-8")
     assert '"wallet_usdt":"10"' in text
     assert '"available_usdt":"1.23"' in text
@@ -1064,13 +1076,13 @@ def test_writer_accepts_decimal_and_rejects_non_finite(tmp_path: Path) -> None:
     rejected = tmp_path / "rejected"
     rejected.mkdir()
     with pytest.raises(AccountSnapshotError, match="bad_number"):
-        write_account_snapshot(payload, rejected)
+        write_account_snapshot(issued, rejected)
     payload["wallet_usdt"] = Decimal("1e10000")
     with pytest.raises(AccountSnapshotError, match="bad_number"):
-        write_account_snapshot(payload, rejected)
+        write_account_snapshot(issued, rejected)
     payload["wallet_usdt"] = float("inf")
     with pytest.raises(AccountSnapshotError, match="bad_number"):
-        write_account_snapshot(payload, rejected)
+        write_account_snapshot(issued, rejected)
     payload["wallet_usdt"] = object()
     with pytest.raises(AccountSnapshotError, match="bad_type"):
-        write_account_snapshot(payload, rejected)
+        write_account_snapshot(issued, rejected)

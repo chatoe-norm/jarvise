@@ -21,7 +21,7 @@ from jarvise_trader.account_snapshot import (
     load_account_context,
     write_account_snapshot,
 )
-from jarvise_trader.account_source import build_account_snapshot
+from jarvise_trader.account_source import AccountSnapshotBuild, build_account_snapshot
 from jarvise_trader.analytics import analyze_market
 from jarvise_trader.catalog import settings_catalog
 from jarvise_trader.settings import TraderSettings, load_trader_settings
@@ -90,11 +90,16 @@ def _config(symbol: str = "BTCUSDT", leverage: str = "5", margin: str = "isolate
 
 
 def _times(**overrides: int) -> dict[str, int]:
+    """Section send times. Order reads are 1 ms before the position read.
+
+    Without a second order read, equal order and position stamps are
+    ``order_window``. Overrides replace these defaults.
+    """
     base = {
         "balance": NOW,
         "positions": NOW,
-        "open_orders": NOW,
-        "algo_orders": NOW,
+        "open_orders": NOW - 1,
+        "algo_orders": NOW - 1,
         "symbol_config": NOW,
     }
     base.update(overrides)
@@ -119,10 +124,17 @@ def _build(**overrides: object) -> object:
     return build_account_snapshot(**args)  # type: ignore[arg-type]
 
 
-def _document(**overrides: object) -> dict[str, object]:
+def _issued(**overrides: object) -> AccountSnapshotBuild:
     built = _build(**overrides)
+    assert isinstance(built, AccountSnapshotBuild)
     assert built.document is not None
-    return built.document
+    return built
+
+
+def _document(**overrides: object) -> dict[str, object]:
+    document = _issued(**overrides).document
+    assert document is not None
+    return document
 
 
 def _no_secret(blob: str) -> None:
@@ -164,7 +176,7 @@ def test_builder_derives_a_covered_long_without_order_ids() -> None:
     assert document is not None
     _no_secret(json.dumps(document))
     assert document["schema"] == ACCOUNT_SNAPSHOT_SCHEMA
-    assert document["as_of_ms"] == NOW
+    assert document["as_of_ms"] == NOW - 1
     assert document["equity_as_of_ms"] == NOW
     position = document["positions"][0]
     assert position["last_seen_ms"] == NOW
@@ -363,7 +375,7 @@ def test_brackets_set_the_maintenance_rate_without_a_guess() -> None:
 
 
 def test_writer_round_trip_is_atomic(tmp_path) -> None:
-    document = _document()
+    document = _issued()
     target = write_account_snapshot(document, tmp_path)
     names = sorted(path.name for path in tmp_path.iterdir() if not path.name.startswith("partner_"))
     assert names == [ACCOUNT_SNAPSHOT_NAME]
@@ -378,7 +390,7 @@ def test_writer_round_trip_is_atomic(tmp_path) -> None:
 
 
 def test_writer_refuses_database_paths_and_symlinks(tmp_path) -> None:
-    document = _document(position_rows=[], open_order_rows=[])
+    document = _issued(position_rows=[], open_order_rows=[])
     database = tmp_path / "jarvise.db"
     database.mkdir()
     with pytest.raises(AccountSnapshotError, match="refusing_database") as refused:
@@ -399,7 +411,7 @@ def test_writer_refuses_database_paths_and_symlinks(tmp_path) -> None:
 
 
 def test_failed_replace_leaves_no_temp_file(tmp_path) -> None:
-    document = _document(position_rows=[], open_order_rows=[])
+    document = _issued(position_rows=[], open_order_rows=[])
     (tmp_path / ACCOUNT_SNAPSHOT_NAME).mkdir()
     with pytest.raises(AccountSnapshotError, match="write_failed"):
         write_account_snapshot(document, tmp_path)
@@ -440,7 +452,7 @@ def test_reader_fail_closed_reasons(tmp_path) -> None:
 
 
 def test_reader_rejects_forbidden_unknown_and_bad_values(tmp_path) -> None:
-    document = _document(position_rows=[], open_order_rows=[])
+    document = _issued(position_rows=[], open_order_rows=[])
     write_account_snapshot(document, tmp_path)
     payload = json.loads((tmp_path / ACCOUNT_SNAPSHOT_NAME).read_text(encoding="utf-8"))
 
@@ -562,7 +574,7 @@ def test_too_many_rows_and_future_clock(tmp_path) -> None:
 
 
 def test_duplicate_hedge_does_not_collapse(tmp_path) -> None:
-    document = _document(
+    document = _issued(
         position_rows=[
             _position(positionSide="LONG", positionAmt="0.01"),
             _position(positionSide="SHORT", positionAmt="-0.02"),
@@ -576,7 +588,7 @@ def test_duplicate_hedge_does_not_collapse(tmp_path) -> None:
 
 def test_end_to_end_assessment_and_analytics(tmp_path) -> None:
     settings = _settings()
-    fresh = _document(position_rows=[], open_order_rows=[])
+    fresh = _issued(position_rows=[], open_order_rows=[])
     write_account_snapshot(fresh, tmp_path)
     loaded = load_account_context(tmp_path, settings, NOW)
     assert loaded.context is not None
@@ -589,10 +601,16 @@ def test_end_to_end_assessment_and_analytics(tmp_path) -> None:
     stale_dir = tmp_path / "stale"
     stale_dir.mkdir()
     old = NOW - 120_001
-    stale = _document(
+    stale = _issued(
         position_rows=[],
         open_order_rows=[],
-        fetched_at_ms=_times(balance=old, positions=old, open_orders=old, algo_orders=old, symbol_config=old),
+        fetched_at_ms=_times(
+            balance=old,
+            positions=old,
+            open_orders=old - 1,
+            algo_orders=old - 1,
+            symbol_config=old,
+        ),
         written_at_ms=old,
     )
     write_account_snapshot(stale, stale_dir)
@@ -604,7 +622,7 @@ def test_end_to_end_assessment_and_analytics(tmp_path) -> None:
     assert stale_picture.size_status == "cannot_recommend_size"
     naked_dir = tmp_path / "naked"
     naked_dir.mkdir()
-    naked = _document(open_order_rows=[], algo_order_rows=[])
+    naked = _issued(open_order_rows=[], algo_order_rows=[])
     write_account_snapshot(naked, naked_dir)
     naked_load = load_account_context(naked_dir, settings, NOW)
     naked_verdict = assess_account(naked_load.context, settings, NOW)

@@ -11,7 +11,7 @@ from tests.jarvise_trader_s2b.test_account_snapshot import (
     ACCOUNT_SNAPSHOT_NAME,
     NOW,
     _build,
-    _document,
+    _issued,
     _position,
     _settings,
     _stop,
@@ -54,7 +54,7 @@ def _flow(
     assert isinstance(document, dict)
     folder = tmp_path / name
     folder.mkdir()
-    write_account_snapshot(document, folder, settings=loaded_settings)  # type: ignore[arg-type]
+    write_account_snapshot(built, folder, settings=loaded_settings)  # type: ignore[arg-type]
     loaded = load_account_context(folder, loaded_settings, NOW)
     assert loaded.context is not None
     verdict = assess_account(loaded.context, loaded_settings, NOW)  # type: ignore[arg-type]
@@ -545,7 +545,7 @@ def test_r7_l3_default_mode_is_0640(tmp_path: Path) -> None:
     folder.mkdir()
     previous = os.umask(0o777)
     try:
-        path = write_account_snapshot(_document(), folder)
+        path = write_account_snapshot(_issued(), folder)
         assert path.stat().st_mode & 0o777 == 0o640
     finally:
         os.umask(previous)
@@ -556,7 +556,7 @@ def test_r7_l3_passed_mode_is_exact(tmp_path: Path) -> None:
     folder.mkdir()
     previous = os.umask(0o777)
     try:
-        path = write_account_snapshot(_document(), folder, mode=0o600)
+        path = write_account_snapshot(_issued(), folder, mode=0o600)
         assert path.stat().st_mode & 0o777 == 0o600
     finally:
         os.umask(previous)
@@ -567,7 +567,7 @@ def test_r7_l3_rejects_world_and_unsafe_modes(tmp_path: Path, mode: object) -> N
     folder = tmp_path / "bad-mode"
     folder.mkdir()
     with pytest.raises(AccountSnapshotError, match="bad_mode"):
-        write_account_snapshot(_document(), folder, mode=mode)  # type: ignore[arg-type]
+        write_account_snapshot(_issued(), folder, mode=mode)  # type: ignore[arg-type]
     assert not (folder / ACCOUNT_SNAPSHOT_NAME).exists()
 
 
@@ -589,7 +589,7 @@ def test_r7_n1_dir_fsync_after_replace_is_not_write_failed(
     errno_marker = "dir-sync"
     monkeypatch.setattr(os, "fsync", _fsync)
     with pytest.raises(AccountSnapshotError, match="dir_sync_failed") as caught:
-        write_account_snapshot(_document(), folder)
+        write_account_snapshot(_issued(), folder)
     assert caught.value.reason == "dir_sync_failed"
     assert "write_failed" not in caught.value.reason
     target = folder / ACCOUNT_SNAPSHOT_NAME
@@ -676,7 +676,7 @@ def test_r7_m1_positions_missing_from_the_reread_window() -> None:
 def _rewritten(tmp_path: Path, name: str, **changes: object) -> str:
     folder = tmp_path / "canonical"
     folder.mkdir(exist_ok=True)
-    write_account_snapshot(_document(), folder)
+    write_account_snapshot(_issued(), folder)
     payload = json.loads((folder / ACCOUNT_SNAPSHOT_NAME).read_text(encoding="utf-8"))
     payload.update(changes)
     target = tmp_path / name

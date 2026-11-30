@@ -30,20 +30,32 @@ unknown commitment. S3 then treats the position as unknown risk. Cross
 positions still store parsed ``isolatedMargin`` only.
 
 Section fetch times wider than ``ACCOUNT_SNAPSHOT_MAX_FETCH_SPREAD_MS``
-are ``fetch_spread``. An optional second order read must match the first
-working-order identity, state, and quantity, and the position read must
-sit between the two order reads.
+are ``fetch_spread``. Each fetch stamp is the request-send time. An
+optional second order read must match the first working-order identity,
+state, and quantity, and the position read must sit between the two
+order reads. With no second read, the position request must be strictly
+later than both order requests. An equal stamp is ``order_window``.
+
+A conflicting row, an alias conflict, or any other unknown row is not
+dropped as terminal, including on the second read. That read is
+classified with the same pipeline, and its uncertainty is part of
+``complete``.
+
+``timeInForce`` and the expiry, trailing, and zero-price controls are
+absent, valid, or invalid. Invalid controls are an unknown order shape.
+Numeric zero in any finite form is zero, not invalid.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from enum import Enum
 from typing import TypeVar, cast
 
 from jarvise_trader.account_snapshot import (
+    _BUILD_SEAL,
     ACCOUNT_SNAPSHOT_SCHEMA,
     ACCOUNT_SNAPSHOT_VERSION,
     SECTION_NAMES,
@@ -55,6 +67,7 @@ from jarvise_trader.account_snapshot import (
     _exact_sum,
     _limits,
     _parse_decimal,
+    _positions_follow_orders,
     _public_data_reason,
     _reread_window_ok,
     _reserved_margin,
@@ -158,15 +171,31 @@ class _Facts:
 
 
 _T = TypeVar("_T")
-_ZERO = frozenset({"", "0", "0.0", "0.00000000"})
+# Binance USD-M ``timeInForce`` on ``/fapi/v1/openOrders`` and algo orders:
+# GTC, IOC, FOK, GTX, GTD. GTD stays unknown. Assist never sends the field
+# (no ``timeInForce`` in ``jarvise_assist``). Exact strings only.
+_TIME_IN_FORCE_OK = frozenset({"GTC", "IOC", "FOK", "GTX"})
+
+
+class _Control(Enum):
+    """One control field: the key is missing, the value parses, or it does not."""
+
+    ABSENT = "absent"
+    VALID = "valid"
+    INVALID = "invalid"
 
 
 @dataclass(frozen=True, slots=True, repr=False)
 class AccountSnapshotBuild:
-    """A document, or ``document=None`` when no snapshot can be published."""
+    """A document, or ``document=None`` when no snapshot can be published.
+
+    ``write_account_snapshot`` accepts only a build this module sealed.
+    A hand-built instance, even with a document, is refused.
+    """
 
     document: dict[str, object] | None
     reason: str
+    _seal: object = field(default=None, repr=False, compare=False)
 
     @property
     def usable(self) -> bool:
@@ -371,11 +400,11 @@ def _build_with_limits(
     if isinstance(reread, str):
         return _unusable(reread)
     judged = tuple((row, _classify_order(row, opened)) for row in settled)
-    for _row, verdict in judged:
-        if verdict.kind is _Kind.UNKNOWN:
-            reasons.extend(verdict.reasons)
-    if reread is not None and not _orders_same(settled, reread.orders):
-        reasons.append("orders_changed")
+    reasons.extend(_unknown_reason_list(judged))
+    if reread is not None:
+        reasons.extend(_unknown_reason_list(_judge(reread.orders, opened)))
+        if not _orders_same(settled, reread.orders):
+            reasons.append("orders_changed")
     crossed = _crossed_symbols(judged, opened)
     if crossed:
         reasons.append("conflicting_order")
@@ -385,6 +414,8 @@ def _build_with_limits(
     if _spread_exceeds(_spread_stamps(section_flags, times, reread_pair), spread):
         reasons.append("fetch_spread")
     if reread_pair is not None and not _reread_window_ok(times, reread_pair):
+        reasons.append("order_window")
+    elif reread_pair is None and not _positions_follow_orders(times):
         reasons.append("order_window")
     pending = _pending(judged, configs)
     position_rows_out: list[dict[str, object]] = []
@@ -425,11 +456,20 @@ def _build_with_limits(
         if reread_pair is None
         else {"algo_orders": reread_pair[1], "open_orders": reread_pair[0]},
     }
-    return AccountSnapshotBuild(document, "ok" if complete else "incomplete")
+    return AccountSnapshotBuild(document, "ok" if complete else "incomplete", _BUILD_SEAL)
 
 
 def _unusable(reason: str) -> AccountSnapshotBuild:
-    return AccountSnapshotBuild(None, reason)
+    return AccountSnapshotBuild(None, reason, _BUILD_SEAL)
+
+
+def _publishable_snapshot_document(build: object) -> dict[str, object]:
+    """The writer calls this. Only a sealed build with a document passes."""
+    if type(build) is not AccountSnapshotBuild:
+        raise AccountSnapshotError("bad_type")
+    if build._seal is not _BUILD_SEAL or not isinstance(build.document, dict):
+        raise AccountSnapshotError("bad_type")
+    return build.document
 
 
 def _as_rows(raw: object) -> list[Mapping[str, object]] | str:
@@ -788,20 +828,59 @@ def _one_position(row: Mapping[str, object], configs: Mapping[str, _Config]) -> 
     )
 
 
+def _control_value(
+    raw: object,
+    *,
+    allowed: frozenset[str] | None = None,
+) -> tuple[_Control, Decimal | None]:
+    """Parse one present control. Absent is decided by ``_control_field``.
+
+    An enum is valid only when ``raw`` is one of ``allowed``. A number is
+    valid when it is a finite Decimal, and numeric zero is zero. ``None``,
+    a blank string, a bool, and non-numeric text are invalid.
+    """
+    if allowed is not None:
+        if isinstance(raw, str) and raw in allowed:
+            return _Control.VALID, None
+        return _Control.INVALID, None
+    if isinstance(raw, bool) or raw is None:
+        return _Control.INVALID, None
+    if isinstance(raw, str) and raw.strip() == "":
+        return _Control.INVALID, None
+    number = _decimal(raw)
+    if number is None:
+        return _Control.INVALID, None
+    return _Control.VALID, number
+
+
+def _control_field(
+    row: Mapping[str, object],
+    key: str,
+    *,
+    allowed: frozenset[str] | None = None,
+) -> tuple[_Control, Decimal | None]:
+    """One control field: absent, valid, or invalid."""
+    if key not in row:
+        return _Control.ABSENT, None
+    return _control_value(row.get(key), allowed=allowed)
+
+
 def _optional_positive(
     row: Mapping[str, object],
     key: str,
     *,
     blank_ok: bool = False,
 ) -> Decimal | None | str:
-    if key not in row:
+    state, number = _control_field(row, key)
+    if state is _Control.ABSENT:
         return None if blank_ok else "missing"
-    raw = row.get(key)
-    if blank_ok and _blank_or_zero(raw):
-        return None
-    number = _decimal(raw)
-    if number is None or number <= 0:
+    if state is _Control.INVALID:
         return "bad"
+    assert number is not None
+    if number < 0:
+        return "bad"
+    if number == 0:
+        return None if blank_ok else "bad"
     return number
 
 
@@ -985,11 +1064,14 @@ def _qty_token(raw: object) -> tuple[str, Decimal | None]:
 
 
 def _price_token(raw: object) -> tuple[str, Decimal | None]:
-    if _blank_or_zero(raw):
-        return "none", None
-    number = _decimal(raw)
-    if number is None or number <= 0:
+    state, number = _control_value(raw)
+    if state is _Control.INVALID:
         return "bad", None
+    assert number is not None
+    if number < 0:
+        return "bad", None
+    if number == 0:
+        return "none", None
     return "value", number
 
 
@@ -1045,12 +1127,15 @@ def _named_price(row: Mapping[str, object], keys: tuple[str, ...]) -> tuple[str,
     for key in keys:
         if key not in row:
             continue
-        raw = row.get(key)
-        if _blank_or_zero(raw):
-            continue
-        number = _decimal(raw)
-        if number is None or number <= 0:
+        state, number = _control_field(row, key)
+        if state is _Control.INVALID:
             saw_bad = True
+            continue
+        assert number is not None
+        if number < 0:
+            saw_bad = True
+            continue
+        if number == 0:
             continue
         return "value", number
     if saw_bad:
@@ -1303,6 +1388,21 @@ def _allow_hit(row: _Facts) -> _Allow | None:
         if rule.role == "entry" and _off(row.reduce_only) and _off(row.close_position):
             return rule
     return None
+
+
+def _judge(
+    orders: Sequence[_Facts],
+    book: Sequence[_Opened],
+) -> tuple[tuple[_Facts, OrderClass], ...]:
+    return tuple((row, _classify_order(row, book)) for row in orders)
+
+
+def _unknown_reason_list(judged: Sequence[tuple[_Facts, OrderClass]]) -> list[str]:
+    reasons: list[str] = []
+    for _row, verdict in judged:
+        if verdict.kind is _Kind.UNKNOWN:
+            reasons.extend(verdict.reasons)
+    return reasons
 
 
 def _classify_order(row: _Facts, book: Sequence[_Opened]) -> OrderClass:
@@ -1588,9 +1688,22 @@ def _working_keys(rows: Sequence[_Facts]) -> tuple[tuple[object, ...], ...]:
     return tuple(sorted(keys, key=repr))
 
 
+def _unknown_terminal(row: _Facts) -> bool:
+    """True when a terminal status must not hide the row.
+
+    Conflicts, alias conflicts, and any other unknown token (here an
+    unknown ``priceProtect``) stay in the working-order comparison.
+    """
+    return row.conflict or row.alias_conflict or row.price_protect != "off"
+
+
 def _working_key(row: _Facts) -> tuple[object, ...] | None:
-    """Identity plus parsed state and quantity. Terminal rows are not working."""
-    if _is_terminal(row):
+    """Identity plus parsed state and quantity.
+
+    A clean terminal row is not working. An unknown row is kept even when
+    its status text is terminal.
+    """
+    if _is_terminal(row) and not _unknown_terminal(row):
         return None
     return (
         row.source,
@@ -1642,32 +1755,23 @@ _TRAILING_KEYS = ("activatePrice", "callbackRate", "priceRate")
 
 def _extra_shape(row: Mapping[str, object], source: str, otype: str | None) -> bool:
     """True when a present field makes the row an unknown shape."""
-    if _time_in_force_gtd(row) or _nonzero_good_till(row):
+    tif, _ignored = _control_field(row, "timeInForce", allowed=_TIME_IN_FORCE_OK)
+    if tif is _Control.INVALID or _numeric_control_blocks(row, "goodTillDate"):
         return True
-    if otype in _STOP_LIKE and _trailing_present(row):
+    if otype in _STOP_LIKE and any(_numeric_control_blocks(row, key) for key in _TRAILING_KEYS):
         return True
     return source == "algo_orders" and otype in _STOP_LIKE and _algo_type_rejected(row)
 
 
-def _time_in_force_gtd(row: Mapping[str, object]) -> bool:
-    raw = row.get("timeInForce")
-    return isinstance(raw, str) and raw.strip().upper() == "GTD"
-
-
-def _nonzero_good_till(row: Mapping[str, object]) -> bool:
-    if "goodTillDate" not in row:
+def _numeric_control_blocks(row: Mapping[str, object], key: str) -> bool:
+    """True when a present number is invalid or not zero."""
+    state, number = _control_field(row, key)
+    if state is _Control.ABSENT:
         return False
-    return not _blank_or_zero(row.get("goodTillDate"))
-
-
-def _trailing_present(row: Mapping[str, object]) -> bool:
-    for key in _TRAILING_KEYS:
-        if key not in row:
-            continue
-        if _blank_or_zero(row.get(key)):
-            continue
+    if state is _Control.INVALID:
         return True
-    return False
+    assert number is not None
+    return number != 0
 
 
 def _algo_type_rejected(row: Mapping[str, object]) -> bool:
@@ -1790,12 +1894,6 @@ def _decimal(value: object) -> Decimal | None:
 
 def _blank(value: object) -> bool:
     return value is None or (isinstance(value, str) and value.strip() == "")
-
-
-def _blank_or_zero(value: object) -> bool:
-    if _blank(value) or value == 0:
-        return True
-    return isinstance(value, str) and value.strip() in _ZERO
 
 
 def _text(number: Decimal) -> str:

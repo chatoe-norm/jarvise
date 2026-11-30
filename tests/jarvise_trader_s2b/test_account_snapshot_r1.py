@@ -15,7 +15,7 @@ from tests.jarvise_trader_s2b.test_account_snapshot import (
     SECRET,
     _build,
     _config,
-    _document,
+    _issued,
     _position,
     _settings,
     _stop,
@@ -30,7 +30,7 @@ from jarvise_trader.account_snapshot import (
     load_account_context,
     write_account_snapshot,
 )
-from jarvise_trader.account_source import build_account_snapshot
+from jarvise_trader.account_source import AccountSnapshotBuild, build_account_snapshot
 
 _CAP = 262144
 
@@ -41,8 +41,8 @@ def _folder(tmp_path: Path, name: str = "book") -> Path:
     return folder
 
 
-def _save(folder: Path, document: dict[str, object]) -> None:
-    write_account_snapshot(document, folder)
+def _save(folder: Path, build: AccountSnapshotBuild) -> None:
+    write_account_snapshot(build, folder)
 
 
 def _raw(folder: Path) -> dict[str, object]:
@@ -84,7 +84,7 @@ def test_r1_h1_triggerless_stop_is_not_merged_with_a_valid_stop(tmp_path: Path) 
     assert position["close_position"] is False
     assert "unknown_stop_trigger" in built.document["incomplete_reasons"]
     folder = _folder(tmp_path)
-    _save(folder, built.document)
+    _save(folder, built)
     loaded = load_account_context(folder, _settings(), NOW)
     assert loaded.context is not None
     assert loaded.context.complete is False
@@ -104,7 +104,7 @@ def test_r1_h1_triggerless_close_position_does_not_promote_a_partial_stop(tmp_pa
     assert position["close_position"] is False
     assert "unknown_stop_trigger" in built.document["incomplete_reasons"]
     folder = _folder(tmp_path)
-    _save(folder, built.document)
+    _save(folder, built)
     payload = _raw(folder)
     positions = payload["positions"]
     assert isinstance(positions, list)
@@ -226,7 +226,7 @@ def test_r1_h3_algo_triggered_or_unknown_state_is_not_full_quantity() -> None:
 
 def test_r1_m4_enum_containers_do_not_escape(tmp_path: Path) -> None:
     folder = _folder(tmp_path)
-    _save(folder, _document())
+    _save(folder, _issued())
     payload = _raw(folder)
     positions = payload["positions"]
     assert isinstance(positions, list)
@@ -239,7 +239,7 @@ def test_r1_m4_enum_containers_do_not_escape(tmp_path: Path) -> None:
             assert loaded.context is None
             assert loaded.reason in {"bad_document", "bad_type"}
             assert SECRET not in repr(loaded)
-    pending_doc = _document(position_rows=[], open_order_rows=[_limit()])
+    pending_doc = _issued(position_rows=[], open_order_rows=[_limit()])
     _save(folder, pending_doc)
     pending_payload = _raw(folder)
     for key in ("side", "source"):
@@ -309,7 +309,7 @@ def test_r1_m4_recursion_and_type_errors_stay_inside_the_reader(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     folder = _folder(tmp_path)
-    _save(folder, _document())
+    _save(folder, _issued())
 
     def _recurse(*_args: object, **_kwargs: object) -> object:
         raise RecursionError(SECRET)
@@ -329,7 +329,7 @@ def test_r1_m4_recursion_and_type_errors_stay_inside_the_reader(
     assert loaded.reason == "bad_type"
     assert SECRET not in repr(loaded)
     with pytest.raises(AccountSnapshotError, match="bad_type"):
-        write_account_snapshot(_document(), folder)
+        write_account_snapshot(_issued(), folder)
     monkeypatch.undo()
 
     def _number(*_args: object, **_kwargs: object) -> object:
@@ -337,7 +337,7 @@ def test_r1_m4_recursion_and_type_errors_stay_inside_the_reader(
 
     monkeypatch.setattr("jarvise_trader.account_snapshot._validate", _number)
     with pytest.raises(AccountSnapshotError, match="bad_document") as raised:
-        write_account_snapshot(_document(), folder)
+        write_account_snapshot(_issued(), folder)
     assert SECRET not in str(raised.value)
 
 
@@ -384,7 +384,7 @@ def test_r1_m5_overflowed_reserved_margin_is_not_formatted(tmp_path: Path) -> No
     assert built.document is None
     assert built.reason == "bad_number"
     folder = _folder(tmp_path)
-    _save(folder, _document(position_rows=[], open_order_rows=[_limit(price="100", origQty="2")]))
+    _save(folder, _issued(position_rows=[], open_order_rows=[_limit(price="100", origQty="2")]))
     payload = _raw(folder)
     payload["pending_orders"][0]["qty"] = "1e18"
     payload["pending_orders"][0]["entry"] = "1e18"
@@ -403,7 +403,7 @@ def test_r1_m6_ancestor_and_final_symlinks_are_refused(tmp_path: Path) -> None:
     secret = tmp_path / "secret.txt"
     secret.write_text(SECRET, encoding="utf-8")
     with pytest.raises(AccountSnapshotError, match="symlink"):
-        write_account_snapshot(_document(), link / "child")
+        write_account_snapshot(_issued(), link / "child")
     loaded = load_account_context(link / "child", _settings(), NOW)
     assert loaded.reason == "symlink"
     assert SECRET not in repr(loaded)
@@ -413,7 +413,7 @@ def test_r1_m6_ancestor_and_final_symlinks_are_refused(tmp_path: Path) -> None:
     assert loaded.reason == "symlink"
     assert SECRET not in repr(loaded)
     with pytest.raises(AccountSnapshotError, match="symlink"):
-        write_account_snapshot(_document(), folder)
+        write_account_snapshot(_issued(), folder)
     assert not any(path.name.endswith(".tmp") for path in folder.iterdir())
 
 
@@ -422,7 +422,7 @@ def test_r1_m6_symlink_swap_and_short_read_fail_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     folder = _folder(tmp_path)
-    _save(folder, _document())
+    _save(folder, _issued())
     secret = tmp_path / "secret.txt"
     secret.write_text(SECRET, encoding="utf-8")
     real_open = os.open
@@ -441,7 +441,7 @@ def test_r1_m6_symlink_swap_and_short_read_fail_closed(
     assert SECRET not in repr(loaded)
     monkeypatch.undo()
     grown = _folder(tmp_path, "grown")
-    _save(grown, _document())
+    _save(grown, _issued())
     real_read = os.read
 
     def _grow(fd: int, size: int) -> bytes:
@@ -462,14 +462,14 @@ def test_r1_m6_missing_flag_relative_dir_and_non_regular_fail_closed(
     folder = _folder(tmp_path)
     monkeypatch.chdir(tmp_path)
     relative = Path("book")
-    write_account_snapshot(_document(), relative)
+    write_account_snapshot(_issued(), relative)
     loaded = load_account_context(relative, _settings(), NOW)
     assert loaded.context is not None
     monkeypatch.setattr("jarvise_trader.account_snapshot._os_flag", lambda _name: None)
     refused = load_account_context(relative, _settings(), NOW)
     assert refused.reason == "unsupported"
     with pytest.raises(AccountSnapshotError, match="unsupported"):
-        write_account_snapshot(_document(), relative)
+        write_account_snapshot(_issued(), relative)
     monkeypatch.undo()
     nested = _folder(tmp_path, "nested")
     (nested / ACCOUNT_SNAPSHOT_NAME).mkdir()
@@ -490,7 +490,7 @@ def test_r1_m6_missing_flag_relative_dir_and_non_regular_fail_closed(
     monkeypatch.undo()
     monkeypatch.setattr(os, "write", _zero)
     with pytest.raises(AccountSnapshotError, match="write_failed"):
-        write_account_snapshot(_document(), folder)
+        write_account_snapshot(_issued(), folder)
     assert not any(path.name.endswith(".tmp") for path in folder.iterdir())
 
 
@@ -508,7 +508,7 @@ def test_r1_m7_future_section_times_publish_nothing_and_do_not_load(tmp_path: Pa
     assert future_brackets.document is None
     assert future_brackets.reason == "future_time"
     folder = _folder(tmp_path)
-    _save(folder, _document())
+    _save(folder, _issued())
     payload = _raw(folder)
     fetched = payload["fetched_at_ms"]
     assert isinstance(fetched, dict)
@@ -626,19 +626,25 @@ def test_r1_m4_m6_m7_remaining_fail_closed_edges(tmp_path: Path, monkeypatch: py
     nested: object = "x"
     for _ in range(10):
         nested = {"k": nested}
+    deep_wallet = _issued()
+    assert deep_wallet.document is not None
+    deep_wallet.document["wallet_usdt"] = nested
     with pytest.raises(AccountSnapshotError, match="bad_document"):
-        write_account_snapshot({"wallet_usdt": nested}, folder)
+        write_account_snapshot(deep_wallet, folder)
     listed: object = "x"
     for _ in range(10):
         listed = [listed]
+    deep_rows = _issued()
+    assert deep_rows.document is not None
+    deep_rows.document["positions"] = listed
     with pytest.raises(AccountSnapshotError, match="bad_document"):
-        write_account_snapshot({"positions": listed}, folder)
-    _save(folder, _document())
+        write_account_snapshot(deep_rows, folder)
+    _save(folder, _issued())
     payload = _raw(folder)
     payload["as_of_ms"] = NOW + 1_000
     _put(folder, payload)
     assert load_account_context(folder, _settings(), NOW + 5_000).reason == "future_time"
-    pending = _document(position_rows=[], open_order_rows=[_limit()])
+    pending = _issued(position_rows=[], open_order_rows=[_limit()])
     _save(folder, pending)
     payload = _raw(folder)
     payload["pending_orders"][0]["last_seen_ms"] = NOW + 1_000
@@ -693,7 +699,7 @@ def test_r1_m4_m6_m7_remaining_fail_closed_edges(tmp_path: Path, monkeypatch: py
 
     monkeypatch.setattr(os, "open", _io)
     with pytest.raises(AccountSnapshotError, match="write_failed"):
-        write_account_snapshot(_document(), folder)
+        write_account_snapshot(_issued(), folder)
     assert load_account_context(folder, _settings(), NOW).reason == "bad_document"
     monkeypatch.undo()
 
@@ -702,7 +708,7 @@ def test_r1_m4_m6_m7_remaining_fail_closed_edges(tmp_path: Path, monkeypatch: py
 
     monkeypatch.setattr("jarvise_trader.account_snapshot._validate", _raise_number)
     with pytest.raises(AccountSnapshotError, match="bad_number"):
-        write_account_snapshot(_document(), folder)
+        write_account_snapshot(_issued(), folder)
     assert load_account_context(folder, _settings(), NOW).reason == "bad_number"
     monkeypatch.undo()
 
@@ -725,14 +731,14 @@ def test_r1_m4_m6_m7_remaining_fail_closed_edges(tmp_path: Path, monkeypatch: py
 
     monkeypatch.setattr("jarvise_trader.account_snapshot._canonical_bytes", _raise_bytes)
     with pytest.raises(AccountSnapshotError, match="bad_number"):
-        write_account_snapshot(_document(), folder)
+        write_account_snapshot(_issued(), folder)
     monkeypatch.undo()
 
     def _raise_context(*_args: object, **_kwargs: object) -> object:
         raise SnapshotNumberError
 
     monkeypatch.setattr("jarvise_trader.account_snapshot._to_context", _raise_context)
-    _save(folder, _document())
+    _save(folder, _issued())
     assert load_account_context(folder, _settings(), NOW).reason == "bad_number"
 
 
@@ -786,7 +792,7 @@ def test_r1_l9_reader_uses_the_same_catalog_bounds(tmp_path: Path) -> None:
     folder = _folder(tmp_path)
     paused = _build(pause_active=True, pause_reason="week_loss")
     assert paused.document is not None
-    _save(folder, paused.document)
+    _save(folder, paused)
     assert load_account_context(folder, _settings(), NOW).context is not None
     assert (
         load_account_context(folder, _settings(ACCOUNT_SNAPSHOT_MAX_LEVERAGE=4), NOW).reason == "bad_number"
@@ -804,4 +810,4 @@ def test_r1_l9_reader_uses_the_same_catalog_bounds(tmp_path: Path) -> None:
     database = tmp_path / "jarvise.db"
     database.mkdir()
     with pytest.raises(AccountSnapshotError, match="refusing_database"):
-        write_account_snapshot(_document(), database, settings=_settings(ACCOUNT_SNAPSHOT_MAX_REASON_LEN=4))
+        write_account_snapshot(_issued(), database, settings=_settings(ACCOUNT_SNAPSHOT_MAX_REASON_LEN=4))

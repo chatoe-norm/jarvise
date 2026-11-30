@@ -77,7 +77,7 @@ def _refuse(tmp_path: Path, name: str, built: object) -> dict[str, object]:
     assert document["complete"] is False
     assert document["pending_orders"] == []
     folder = _folder(tmp_path, name)
-    write_account_snapshot(document, folder)
+    write_account_snapshot(built, folder)
     loaded = load_account_context(folder, _settings(), NOW)
     verdict = assess_account(loaded.context, _settings(), NOW)
     assert verdict.sizeable is False
@@ -103,7 +103,7 @@ def test_r4_h2_triggered_entry_is_unknown(tmp_path: Path) -> None:
     clean = _build(position_rows=[], open_order_rows=[], algo_order_rows=[])
     assert clean.document is not None
     clean_dir = _folder(tmp_path, "h2-clean")
-    write_account_snapshot(clean.document, clean_dir)
+    write_account_snapshot(clean, clean_dir)
     clean_load = load_account_context(clean_dir, _settings(), NOW)
     assert assess_account(clean_load.context, _settings(), NOW).sizeable is True
     triggered = _entry(status="TRIGGERED", orderId=93011)
@@ -188,7 +188,7 @@ def test_r4_l5_reserved_margin_uses_an_exact_ceiling(
         assert isinstance(row, dict)
         assert Decimal(str(row["reserved_margin_usdt"])) == ceiling("2", "100", leverage)
     folder = _folder(tmp_path, "planted")
-    write_account_snapshot(built.document, folder)
+    write_account_snapshot(built, folder)
     payload = json.loads((folder / ACCOUNT_SNAPSHOT_NAME).read_text(encoding="utf-8"))
     payload["pending_orders"][0]["reserved_margin_usdt"] = "1"
     (folder / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(payload), encoding="utf-8")

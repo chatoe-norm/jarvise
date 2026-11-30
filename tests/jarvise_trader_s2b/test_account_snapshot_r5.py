@@ -61,7 +61,7 @@ def _publish(tmp_path: Path, name: str, built: object) -> tuple[dict[str, object
     assert isinstance(document, dict)
     folder = tmp_path / name
     folder.mkdir()
-    write_account_snapshot(document, folder)
+    write_account_snapshot(built, folder)
     loaded = load_account_context(folder, _settings(), NOW)
     assert loaded.context is not None
     verdict = assess_account(loaded.context, _settings(), NOW)
@@ -177,7 +177,7 @@ def test_r5_l2_scale_18_matches_fraction_ceiling(tmp_path: Path) -> None:
     assert pending["reserved_margin_usdt"] == _SCALE_18
     folder = tmp_path / "scale18"
     folder.mkdir()
-    write_account_snapshot(built.document, folder, settings=settings)
+    write_account_snapshot(built, folder, settings=settings)
     stored = (folder / ACCOUNT_SNAPSHOT_NAME).read_text(encoding="utf-8")
     assert _SCALE_18 in stored
     loaded = load_account_context(folder, settings, NOW)
@@ -200,7 +200,7 @@ def _publish_margin(tmp_path: Path, name: str, scale_text: str, settings: object
     assert pending["reserved_margin_usdt"] == scale_text
     folder = tmp_path / name
     folder.mkdir()
-    write_account_snapshot(built.document, folder, settings=settings)  # type: ignore[arg-type]
+    write_account_snapshot(built, folder, settings=settings)  # type: ignore[arg-type]
     assert scale_text in (folder / ACCOUNT_SNAPSHOT_NAME).read_text(encoding="utf-8")
     loaded = load_account_context(folder, settings, NOW)
     assert loaded.context is not None
