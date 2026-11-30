@@ -827,7 +827,9 @@ def test_admin_telegram_approve_reject_callback(client: TestClient, monkeypatch:
         send=lambda *_a, **_k: None,
         now_ms=NOW + 1,
     )
-    assert out2.get("ok") is True
-    assert out2.get("approval_status") == auth.APPROVAL_REJECTED
-    assert auth.approval_status(conn, pid) == auth.APPROVAL_REJECTED
+    # Telegram buttons only apply while still pending (compare-and-set).
+    assert out2.get("ok") is False
+    assert out2.get("reason") == "status_changed"
+    assert auth.approval_status(conn, pid) == auth.APPROVAL_APPROVED
+    assert answers and answers[-1] == "รายการนี้ตัดสินแล้ว"
     conn.close()

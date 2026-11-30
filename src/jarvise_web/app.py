@@ -1941,6 +1941,7 @@ def analytics_legacy(_: None = Depends(require_auth)) -> FileResponse:
 @app.get("/paper")
 @app.get("/decisions")
 @app.get("/exchange")
+@app.get("/partner")
 @app.get("/ops")
 def spa_routes(_: None = Depends(require_auth)) -> FileResponse:
     return spa_index()

@@ -657,16 +657,59 @@ export const api = {
     }),
   getModelRouting: () => request<import("@/types/modelRouting").ModelRoutingMatrix>("/api/openclaw/model-routing"),
   partnerOwnerOverview: () => request<PartnerOwnerOverview>("/api/owner/partner"),
-  partnerSetWebApproval: (partnerId: string, status: "approved" | "rejected") =>
-    request<{ ok: boolean; partner_id?: string; approval_status?: string; detail?: string }>(
+  partnerSetWebApproval: async (
+    partnerId: string,
+    status: "approved" | "rejected",
+    expectedStatus: "pending" | "approved" | "rejected" | string,
+  ) => {
+    const resp = await fetch(
       `/api/owner/partner/web-accounts/${encodeURIComponent(partnerId)}/approval`,
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status }),
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ status, expected_status: expectedStatus }),
       },
-    ),
+    );
+    const text = await resp.text();
+    let data: unknown = {};
+    if (text) {
+      try {
+        data = JSON.parse(text) as unknown;
+      } catch {
+        data = { detail: text };
+      }
+    }
+    if (resp.status === 409) {
+      const detail =
+        data && typeof data === "object" && "detail" in data
+          ? (data as { detail: unknown }).detail
+          : data;
+      const approvalStatus =
+        detail && typeof detail === "object" && "approval_status" in detail
+          ? String((detail as { approval_status: unknown }).approval_status ?? "")
+          : undefined;
+      throw new PartnerApprovalConflictError(
+        approvalStatus ? `สถานะเปลี่ยนแล้วเป็น ${approvalStatus}` : "สถานะเปลี่ยนแล้ว",
+        approvalStatus,
+      );
+    }
+    if (!resp.ok) {
+      throw new Error(errorMessage(text, resp.status));
+    }
+    return data as { ok: boolean; partner_id?: string; approval_status?: string };
+  },
 };
+
+export class PartnerApprovalConflictError extends Error {
+  readonly approvalStatus?: string;
+
+  constructor(message: string, approvalStatus?: string) {
+    super(message);
+    this.name = "PartnerApprovalConflictError";
+    this.approvalStatus = approvalStatus;
+  }
+}
 
 export type PartnerWebAccount = {
   partner_id: string;
