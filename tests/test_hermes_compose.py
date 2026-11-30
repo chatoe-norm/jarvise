@@ -117,6 +117,33 @@ def test_openclaw_still_default_and_isolated() -> None:
     assert "ghcr.io/openclaw/openclaw:2026.9.8" in openclaw
 
 
+_HERMES_PROFILE_FLAG = re.compile(
+    r"""--profile(?:[ \t]*=[ \t]*|[ \t]+)(?:"hermes"|'hermes'|hermes)(?![A-Za-z0-9_-])"""
+)
+_COMPOSE_PROFILES_ASSIGN = re.compile(r"""COMPOSE_PROFILES[ \t]*=[ \t]*("[^"]*"|'[^']*'|[^\s#]+)""")
+
+
+def _deploy_selects_hermes_profile(text: str) -> bool:
+    """True when script text would activate the compose profile named hermes.
+
+    Line-continuation backslashes are folded first. ``--profile`` matches
+    ``=``, quotes, and runs of spaces or tabs. ``COMPOSE_PROFILES`` matches a
+    hermes token in an assignment, including quotes, spaces around ``=``, and
+    a comma-separated list.
+    """
+    folded = re.sub(r"\\\r?\n", " ", text)
+    if _HERMES_PROFILE_FLAG.search(folded):
+        return True
+    for match in _COMPOSE_PROFILES_ASSIGN.finditer(folded):
+        raw = match.group(1)
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+            raw = raw[1:-1]
+        names = [part.strip().strip("\"'").rstrip(");") for part in raw.split(",")]
+        if "hermes" in names:
+            return True
+    return False
+
+
 def _assert_deploy_omits_hermes_profile(text: str) -> None:
     assert "data/hermes/gateway" in text
     assert 'chown -R "$hermes_uid:$hermes_gid" data/hermes/gateway' in text
@@ -124,6 +151,7 @@ def _assert_deploy_omits_hermes_profile(text: str) -> None:
     assert "up -d --profile" not in text
     assert "compose --profile hermes" not in text
     assert "--profile hermes" not in text
+    assert not _deploy_selects_hermes_profile(text)
     assert "config/hermes/config.yaml.template" in text
 
 
@@ -138,6 +166,57 @@ def test_deploy_scopes_hermes_gateway_uid() -> None:
     assert "up -d --profile" not in mutated
     with pytest.raises(AssertionError):
         _assert_deploy_omits_hermes_profile(mutated)
+
+
+def test_deploy_rejects_hermes_profile_spellings() -> None:
+    """Spellings that still select the hermes profile must fail the deploy guard."""
+    text = DEPLOY.read_text(encoding="utf-8")
+    _assert_deploy_omits_hermes_profile(text)
+    compose_array = "COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.prod.yml)"
+    assert compose_array in text
+    flag_spellings = (
+        "--profile=hermes",
+        '--profile "hermes"',
+        "--profile 'hermes'",
+        "--profile   hermes",
+        "--profile\thermes",
+        "--profile\t\thermes",
+        '--profile="hermes"',
+        "--profile='hermes'",
+    )
+    for spelling in flag_spellings:
+        mutated = text.replace(compose_array, f"{compose_array[:-1]} {spelling})", 1)
+        assert mutated != text
+        assert "--profile hermes" not in mutated
+        assert "up -d --profile" not in mutated
+        with pytest.raises(AssertionError):
+            _assert_deploy_omits_hermes_profile(mutated)
+    assignments = (
+        "COMPOSE_PROFILES=hermes",
+        'COMPOSE_PROFILES="hermes"',
+        "COMPOSE_PROFILES='hermes'",
+        "COMPOSE_PROFILES = hermes",
+        "COMPOSE_PROFILES= hermes",
+        'COMPOSE_PROFILES = "hermes"',
+        "COMPOSE_PROFILES='hermes,other'",
+    )
+    for assignment in assignments:
+        mutated = text.replace(compose_array, f"{assignment}\n{compose_array}", 1)
+        assert mutated != text
+        assert "--profile hermes" not in mutated
+        with pytest.raises(AssertionError):
+            _assert_deploy_omits_hermes_profile(mutated)
+    continued = text.replace(
+        compose_array,
+        "COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.prod.yml \\\n"
+        "  --profile \\\n"
+        "  hermes)",
+        1,
+    )
+    assert continued != text
+    assert "--profile hermes" not in continued
+    with pytest.raises(AssertionError):
+        _assert_deploy_omits_hermes_profile(continued)
 
 
 def test_mcp_wrapper_is_tools_only_non_root() -> None:
