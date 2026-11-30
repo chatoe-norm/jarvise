@@ -1,14 +1,14 @@
 """Owner Command Dashboard partner admin API.
 
 Uses the same approval helper as Telegram ``pa:wa:`` / ``pa:wr:``.
-Protected by dashboard Basic Auth (same as other ``/api/*`` owner routes).
+Fail-closed Basic Auth (unlike the rest of :8080 when env is empty).
 """
 
 from __future__ import annotations
 
 import logging
 import os
-from pathlib import Path
+import secrets
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -19,6 +19,7 @@ from jarvise_assist import partner_kyc as pk
 from jarvise_assist import partner_store as ps
 from jarvise_assist import partner_web_auth as auth
 from jarvise_ingest.db import open_db
+from jarvise_notify.telegram import send_message
 
 logger = logging.getLogger(__name__)
 
@@ -26,20 +27,35 @@ router = APIRouter(prefix="/api/owner/partner", tags=["owner-partner"])
 security = HTTPBasic(auto_error=False)
 
 
-def _db_path() -> Path:
-    raw = os.environ.get("JARVISE_DB") or "data/analytics/jarvise.db"
-    return Path(raw)
-
-
-def require_owner(credentials: HTTPBasicCredentials | None = Depends(security)) -> None:
-    """Reuse Command Dashboard Basic Auth without importing the FastAPI app graph."""
-    from jarvise_web.app import require_auth
-
-    require_auth(credentials)
+def require_owner(credentials: HTTPBasicCredentials | None = Depends(security)) -> str:
+    """Fail closed when Basic Auth is unset; return the authenticated username."""
+    user = os.environ.get("WEB_BASIC_AUTH_USER") or ""
+    password = os.environ.get("WEB_BASIC_AUTH_PASSWORD") or ""
+    if not user or not password:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"reason": "owner_auth_not_configured"},
+        )
+    if credentials is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Auth required",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+    user_ok = secrets.compare_digest(credentials.username, user)
+    pass_ok = secrets.compare_digest(credentials.password, password)
+    if not (user_ok and pass_ok):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid credentials",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+    return credentials.username
 
 
 class ApprovalBody(BaseModel):
     status: str = Field(..., description="approved or rejected")
+    expected_status: str = Field(..., description="status the dashboard displayed")
 
 
 def _row_get(row: Any, key: str, default: Any = None) -> Any:
@@ -91,10 +107,10 @@ def _web_accounts(conn: Any) -> list[dict[str, Any]]:
 
 def _partners_summary(conn: Any) -> dict[str, Any]:
     partners = ps.list_partners(conn)
-    active = [p for p in partners if str(p["status"]) == "active"]
+    holding = [p for p in partners if str(p["status"]) == "active" and int(p["units_e8"] or 0) > 0]
     closed = [p for p in partners if str(p["status"]) == "closed"]
     items: list[dict[str, Any]] = []
-    for p in active:
+    for p in holding:
         items.append(
             {
                 "partner_id": str(p["id"]),
@@ -106,10 +122,15 @@ def _partners_summary(conn: Any) -> dict[str, Any]:
             }
         )
     return {
-        "active_count": len(active),
+        "active_count": len(holding),
         "closed_count": len(closed),
         "active": items,
     }
+
+
+def _kyc_holding_units(conn: Any) -> list[dict[str, Any]]:
+    holding_ids = {str(p["id"]) for p in ps.list_partners(conn) if int(p["units_e8"] or 0) > 0}
+    return [row for row in pk.list_kyc_status(conn) if str(row["partner_id"]) in holding_ids]
 
 
 def _pending_requests(conn: Any, *, now_ms: int) -> list[dict[str, Any]]:
@@ -132,10 +153,16 @@ def _pending_requests(conn: Any, *, now_ms: int) -> list[dict[str, Any]]:
     return out
 
 
+def _conn() -> Any:
+    from jarvise_web.app import db_path
+
+    return open_db(db_path())
+
+
 @router.get("")
-def owner_partner_overview(_: None = Depends(require_owner)) -> dict[str, Any]:
+def owner_partner_overview(_owner: str = Depends(require_owner)) -> dict[str, Any]:
     now = auth.now_ms()
-    conn = open_db(_db_path())
+    conn = _conn()
     try:
         verify = ps.verify_ledger(conn)
         return {
@@ -144,7 +171,7 @@ def owner_partner_overview(_: None = Depends(require_owner)) -> dict[str, Any]:
             "web_accounts": _web_accounts(conn),
             "portfolio": _partners_summary(conn),
             "pending_requests": _pending_requests(conn, now_ms=now),
-            "kyc": pk.list_kyc_status(conn),
+            "kyc": _kyc_holding_units(conn),
             "ledger": {
                 "ok": bool(verify.get("ok")),
                 "mismatch_count": len(verify.get("mismatches") or []),
@@ -159,21 +186,69 @@ def owner_partner_overview(_: None = Depends(require_owner)) -> dict[str, Any]:
 def owner_set_web_approval(
     partner_id: str,
     body: ApprovalBody,
-    _: None = Depends(require_owner),
+    owner: str = Depends(require_owner),
 ) -> dict[str, Any]:
     want = str(body.status or "").strip().lower()
+    expected = str(body.expected_status or "").strip().lower()
     if want not in {auth.APPROVAL_APPROVED, auth.APPROVAL_REJECTED}:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="status must be approved or rejected",
         )
-    conn = open_db(_db_path())
+    if expected not in {
+        auth.APPROVAL_PENDING,
+        auth.APPROVAL_APPROVED,
+        auth.APPROVAL_REJECTED,
+    }:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="expected_status must be pending, approved, or rejected",
+        )
+    conn = _conn()
     try:
-        result = auth.set_approval_status(conn, partner_id, want, now_ms=auth.now_ms())
+        old_status = auth.approval_status(conn, partner_id)
+        result = auth.set_approval_status(
+            conn,
+            partner_id,
+            want,
+            now_ms=auth.now_ms(),
+            expected=expected,
+        )
         if not result.get("ok"):
             reason = str(result.get("reason") or "failed")
+            if reason == "status_changed":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "reason": "status_changed",
+                        "approval_status": result.get("approval_status"),
+                    },
+                )
             code = status.HTTP_404_NOT_FOUND if reason == "not_found" else status.HTTP_400_BAD_REQUEST
             raise HTTPException(status_code=code, detail=reason)
+
+        display = ""
+        row = conn.execute(
+            "SELECT display_name FROM partner_web_account WHERE partner_id = ?",
+            (str(partner_id),),
+        ).fetchone()
+        if row is not None and row["display_name"]:
+            display = str(row["display_name"])
+        if not display:
+            partner = ps.get_partner(conn, partner_id)
+            display = str(partner["name"]) if partner is not None else str(partner_id)
+        label = "อนุมัติ" if want == auth.APPROVAL_APPROVED else "ปฏิเสธ"
+        logger.info(
+            "owner partner approval partner_id=%s old=%s new=%s user=%s",
+            partner_id,
+            old_status,
+            want,
+            owner,
+        )
+        try:
+            send_message(f"เว็บแดชบอร์ด: {display} -> {label}")
+        except Exception:  # noqa: BLE001
+            logger.exception("owner partner approval telegram notify failed")
         return {"ok": True, **result}
     finally:
         conn.close()

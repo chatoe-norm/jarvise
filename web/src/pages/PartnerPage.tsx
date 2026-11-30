@@ -6,6 +6,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import {
   api,
+  PartnerApprovalConflictError,
   type PartnerOwnerOverview,
   type PartnerWebAccount,
 } from "@/lib/api";
@@ -94,14 +95,65 @@ export function PartnerPage() {
     if (!ok) return;
     setBusyId(row.partner_id);
     try {
-      await api.partnerSetWebApproval(row.partner_id, status);
+      await api.partnerSetWebApproval(row.partner_id, status, row.approval_status);
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (err instanceof PartnerApprovalConflictError) {
+        await load();
+        const current = err.approvalStatus
+          ? `สถานะปัจจุบัน: ${err.approvalStatus}`
+          : err.message;
+        setError(current);
+      } else {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setBusyId(null);
     }
   }
+
+  function actionButtons(row: PartnerWebAccount) {
+    const busy = busyId === row.partner_id;
+    if (row.approval_status === "pending") {
+      return (
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" disabled={busy} onClick={() => void setApproval(row, "approved")}>
+            อนุมัติ
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => void setApproval(row, "rejected")}
+          >
+            ปฏิเสธ
+          </Button>
+        </div>
+      );
+    }
+    if (row.approval_status === "rejected") {
+      return (
+        <Button size="sm" disabled={busy} onClick={() => void setApproval(row, "approved")}>
+          อนุมัติ
+        </Button>
+      );
+    }
+    if (row.approval_status === "approved") {
+      return (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={() => void setApproval(row, "rejected")}
+        >
+          ปฏิเสธ
+        </Button>
+      );
+    }
+    return <span className="text-xs text-[var(--color-muted)]">—</span>;
+  }
+
+  const emptyAccountsLabel = query.trim() ? "ไม่พบที่ตรงกับคำค้น" : "ยังไม่มีบัญชีเว็บ";
 
   return (
     <div className="space-y-4">
@@ -174,7 +226,7 @@ export function PartnerPage() {
           {loading && !data ? (
             <p className="text-sm text-[var(--color-muted)]">กำลังโหลด…</p>
           ) : accounts.length === 0 ? (
-            <p className="text-sm text-[var(--color-muted)]">ยังไม่มีบัญชีเว็บ</p>
+            <p className="text-sm text-[var(--color-muted)]">{emptyAccountsLabel}</p>
           ) : (
             <table className="w-full min-w-[40rem] text-left text-sm">
               <thead className="text-xs text-[var(--color-muted)]">
@@ -208,29 +260,7 @@ export function PartnerPage() {
                         <div>{stamp.date}</div>
                         <div className="text-[var(--color-muted)]">{stamp.time}</div>
                       </td>
-                      <td className="py-3 align-top">
-                        {row.approval_status === "pending" ? (
-                          <div className="flex flex-wrap gap-2">
-                            <Button
-                              size="sm"
-                              disabled={busyId === row.partner_id}
-                              onClick={() => void setApproval(row, "approved")}
-                            >
-                              อนุมัติ
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              disabled={busyId === row.partner_id}
-                              onClick={() => void setApproval(row, "rejected")}
-                            >
-                              ปฏิเสธ
-                            </Button>
-                          </div>
-                        ) : (
-                          <span className="text-xs text-[var(--color-muted)]">—</span>
-                        )}
-                      </td>
+                      <td className="py-3 align-top">{actionButtons(row)}</td>
                     </tr>
                   );
                 })}
