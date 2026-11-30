@@ -71,5 +71,4 @@ for svc in jobs web; do
   [[ -n "$cid" ]] && docker inspect --format "  $svc {{.Image}} {{.Config.User}}" "$cid" || true
 done
 
-curl -fsS "http://${tailscale_ip}:8080/healthz"
-printf '\n'
+bash infra/deploy/healthz-wait.sh "http://${tailscale_ip}:8080/healthz"

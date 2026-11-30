@@ -52,6 +52,25 @@ Manual fallback:
 sudo /opt/jarvise/infra/deploy/vps-deploy.sh
 ```
 
+### Deploy health check
+
+After `docker compose up -d`, `vps-deploy.sh` runs `infra/deploy/healthz-wait.sh` against `http://${TAILSCALE_IP}:8080/healthz`. Web may not be listening for a few seconds. The helper polls until the response is HTTP 200 and the body has JSON `"paper_only": true`, or until the attempt budget or the overall deadline runs out. `false`, a missing key, and the string `"true"` are not healthy.
+
+GitHub Deploy calls the script with `sudo`, which does not keep the caller's environment, so the defaults below apply on that path. A manual run can override them on the `sudo` command:
+
+```bash
+sudo DEPLOY_HEALTHZ_ATTEMPTS=60 /opt/jarvise/infra/deploy/vps-deploy.sh
+```
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `DEPLOY_HEALTHZ_ATTEMPTS` | 30 | Maximum curl attempts |
+| `DEPLOY_HEALTHZ_INTERVAL_S` | 2 | Seconds to sleep between attempts |
+| `DEPLOY_HEALTHZ_TIMEOUT_S` | 90 | Overall deadline in seconds; stop when the attempts or this deadline is exhausted |
+| `DEPLOY_HEALTHZ_CURL_MAX_TIME_S` | 5 | Per-request `curl --max-time` |
+
+Each value must be a positive integer. An invalid value stops the deploy immediately (exit 2) and names the variable.
+
 ### Dependency / image upgrades
 
 Before the first pull that bumps **Qdrant** (e.g. `v1.13.x` → `v1.19.x`) or **Redis** patch pins, take a volume backup (see [Backups](#backups)). Also snapshot Redis:
