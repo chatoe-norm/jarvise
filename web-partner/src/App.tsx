@@ -195,7 +195,17 @@ function AuthPage({ meta }: { meta: Meta | null }) {
         <p className="brand">NormFintech</p>
         <h1 className="auth-title">Partner</h1>
         {phase === "wait" ? <p className="lede">กำลังเปิด LINE…</p> : null}
-        {phase === "outside" ? <p className="lede">เปิดจาก LINE</p> : null}
+        {phase === "outside" ? (
+          <div className="stack">
+            <p className="lede">เปิดจากแอป LINE เท่านั้น</p>
+            {meta?.liff_id ? (
+              <p className="lede">
+                เข้าสู่ระบบหรือสมัครพาร์ทเนอร์:{" "}
+                <a href={`https://miniapp.line.me/${meta.liff_id}`}>ที่นี่</a>
+              </p>
+            ) : null}
+          </div>
+        ) : null}
         {phase === "signup" ? (
           <div className="stack">
             <label className="check">

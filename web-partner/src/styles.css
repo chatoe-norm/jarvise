@@ -2,17 +2,17 @@
 
 :root {
   color-scheme: light;
-  --bg0: #f3f6f9;
-  --bg1: #e7eef5;
+  --bg0: #f4fbf6;
+  --bg1: #e8f7ee;
   --surface: #ffffff;
-  --line: #d7e0ea;
+  --line: #cfe8d8;
   --text: #122033;
   --muted: #5b6b7c;
-  --accent: #0f766e;
-  --accent-soft: #ccfbf1;
+  --accent: #06c755;
+  --accent-soft: #d9f7e5;
   --danger: #be123c;
   --warn: #b45309;
-  --shadow: 0 18px 50px rgba(18, 32, 51, 0.08);
+  --shadow: 0 18px 50px rgba(6, 199, 85, 0.1);
   font-family: "Sora", "Segoe UI", system-ui, sans-serif;
 }
 
@@ -25,8 +25,8 @@ body {
   min-height: 100dvh;
   color: var(--text);
   background:
-    radial-gradient(1200px 600px at 10% -10%, #d9f3ef 0%, transparent 55%),
-    radial-gradient(900px 500px at 100% 0%, #dce7f5 0%, transparent 50%),
+    radial-gradient(1200px 600px at 10% -10%, #d9f7e5 0%, transparent 55%),
+    radial-gradient(900px 500px at 100% 0%, #e7f8ee 0%, transparent 50%),
     linear-gradient(180deg, var(--bg0), var(--bg1));
 }
 
