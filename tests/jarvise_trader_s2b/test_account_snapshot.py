@@ -28,6 +28,7 @@ from jarvise_trader.settings import TraderSettings, load_trader_settings
 
 NOW = 1_700_000_000_000
 SECRET = "snapshot-secret-value"
+_ORDER_IDS = iter(range(1000, 1_000_000))
 
 
 def _settings(**overrides: object) -> TraderSettings:
@@ -76,7 +77,7 @@ def _stop(**overrides: object) -> dict[str, object]:
         "origQty": "0.01",
         "executedQty": "0",
         "status": "NEW",
-        "orderId": SECRET,
+        "orderId": next(_ORDER_IDS),
         "clientOrderId": SECRET,
     }
     row.update(overrides)
@@ -286,7 +287,7 @@ def test_algo_stop_counts_and_regular_section_is_still_required() -> None:
                 "triggerPrice": "48000",
                 "quantity": "0.01",
                 "algoStatus": "NEW",
-                "algoId": SECRET,
+                "algoId": 88001,
                 "clientAlgoId": SECRET,
             }
         ],

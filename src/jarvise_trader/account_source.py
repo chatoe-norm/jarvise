@@ -12,16 +12,22 @@ required section. ``assist_exchange_stop`` is not a coverage source.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from dataclasses import dataclass, replace
+from decimal import Decimal
 from typing import cast
 
 from jarvise_trader.account_snapshot import (
     ACCOUNT_SNAPSHOT_SCHEMA,
     ACCOUNT_SNAPSHOT_VERSION,
     SECTION_NAMES,
+    SnapshotNumberError,
+    _limits,
+    _parse_decimal,
+    bind_snapshot_limits,
+)
+from jarvise_trader.account_snapshot import (
+    _text as _format_decimal,
 )
 from jarvise_trader.catalog import settings_catalog
 from jarvise_trader.read_settings import catalog_int, require_settings
@@ -94,10 +100,13 @@ class _Working:
     position_side: str | None
     position_side_present: bool
     remaining: Decimal | None
+    qty_known: bool
     stop_price: Decimal | None
     entry_price: Decimal | None
     seen_ms: int
     source: str
+    identity: str | None
+    conflict: bool
 
 
 def build_account_snapshot(
@@ -126,6 +135,52 @@ def build_account_snapshot(
     never computed from notional or margin.
     """
     loaded = load_trader_settings(None, quiet=True) if settings is None else require_settings(settings)
+    try:
+        with bind_snapshot_limits(loaded):
+            return _build_with_limits(
+                balance_rows=balance_rows,
+                position_rows=position_rows,
+                open_order_rows=open_order_rows,
+                algo_order_rows=algo_order_rows,
+                fetched_at_ms=fetched_at_ms,
+                written_at_ms=written_at_ms,
+                symbol_config_rows=symbol_config_rows,
+                leverage_bracket_rows=leverage_bracket_rows,
+                pause_active=pause_active,
+                pause_reason=pause_reason,
+                x4_mode=x4_mode,
+                x4_remaining=x4_remaining,
+                risk_pct=risk_pct,
+                maintenance_margin_rate=maintenance_margin_rate,
+                liquidation_fee_rate=liquidation_fee_rate,
+                new_margin_mode=new_margin_mode,
+                settings=loaded,
+            )
+    except SnapshotNumberError:
+        return _unusable("bad_number")
+
+
+def _build_with_limits(
+    *,
+    balance_rows: Sequence[Mapping[str, object]] | None,
+    position_rows: Sequence[Mapping[str, object]] | None,
+    open_order_rows: Sequence[Mapping[str, object]] | None,
+    algo_order_rows: Sequence[Mapping[str, object]] | None,
+    fetched_at_ms: Mapping[str, int],
+    written_at_ms: int,
+    symbol_config_rows: Sequence[Mapping[str, object]] | None = None,
+    leverage_bracket_rows: Sequence[Mapping[str, object]] | None = None,
+    pause_active: bool | None = None,
+    pause_reason: str | None = None,
+    x4_mode: str | None = None,
+    x4_remaining: int | None = None,
+    risk_pct: float | None = None,
+    maintenance_margin_rate: float | None = None,
+    liquidation_fee_rate: float | None = None,
+    new_margin_mode: str | None = None,
+    settings: TraderSettings | None = None,
+) -> AccountSnapshotBuild:
+    loaded = require_settings(settings)
     cap = catalog_int(loaded, "ACCOUNT_SNAPSHOT_MAX_ROWS")
     supplied = {
         "balance": balance_rows,
@@ -147,11 +202,15 @@ def build_account_snapshot(
         if len(rows) > cap:
             return _unusable("too_many_rows")
         tables[name] = rows
-    times = _fetch_times(fetched_at_ms, {name: tables[name] is not None for name in SECTION_NAMES})
-    if isinstance(times, str):
-        return _unusable(times)
     if isinstance(written_at_ms, bool) or not isinstance(written_at_ms, int) or written_at_ms < 0:
         return _unusable("bad_time")
+    times = _fetch_times(
+        fetched_at_ms,
+        {name: tables[name] is not None for name in SECTION_NAMES},
+        written_at_ms,
+    )
+    if isinstance(times, str):
+        return _unusable(times)
     balance = tables["balance"]
     if balance is None:
         return _unusable("missing_balance")
@@ -197,7 +256,17 @@ def build_account_snapshot(
         reasons.append("missing_open_orders")
     if tables["algo_orders"] is None:
         reasons.append("missing_algo_orders")
-    pending = _pending(working, configs)
+    settled, order_reasons = _settle_orders(working)
+    reasons.extend(order_reasons)
+    pending = _pending(settled, configs)
+    position_rows_out: list[dict[str, object]] = []
+    if tables["positions"] is not None:
+        for position in opened:
+            stop, stop_qty, close_position, cover_reasons = _coverage(position, settled)
+            reasons.extend(cover_reasons)
+            position_rows_out.append(
+                _position_dict(position, (stop, stop_qty, close_position), times["positions"])
+            )
     unique = tuple(dict.fromkeys(reasons))
     orders_complete = tables["open_orders"] is not None and tables["algo_orders"] is not None
     complete = not unique
@@ -209,11 +278,7 @@ def build_account_snapshot(
         "equity_as_of_ms": times["balance"],
         "wallet_usdt": _text(wallet[0]),
         "available_usdt": _text(wallet[1]),
-        "positions": [
-            _position_dict(position, _coverage(position, working), times["positions"]) for position in opened
-        ]
-        if tables["positions"] is not None
-        else [],
+        "positions": position_rows_out,
         "pending_orders": [_pending_dict(item) for item in pending],
         "orders_complete": orders_complete,
         "complete": complete,
@@ -247,7 +312,7 @@ def _as_rows(raw: object) -> list[Mapping[str, object]] | str:
     return rows
 
 
-def _fetch_times(raw: object, present: Mapping[str, bool]) -> dict[str, int] | str:
+def _fetch_times(raw: object, present: Mapping[str, bool], written_at_ms: int) -> dict[str, int] | str:
     if not isinstance(raw, Mapping):
         return "bad_time"
     for key in raw:
@@ -262,6 +327,8 @@ def _fetch_times(raw: object, present: Mapping[str, bool]) -> dict[str, int] | s
         stamp = raw.get(name)
         if isinstance(stamp, bool) or not isinstance(stamp, int) or stamp < 0:
             return "bad_time"
+        if stamp > written_at_ms:
+            return "future_time"
         found[name] = stamp
     return found
 
@@ -313,7 +380,7 @@ def _caller_status(
         return "bad_status"
     if pause_reason is not None and not _pause_ok(pause_reason):
         return "bad_status"
-    if x4_mode is not None and x4_mode not in {"warn", "block"}:
+    if x4_mode is not None and (not isinstance(x4_mode, str) or x4_mode not in {"warn", "block"}):
         return "bad_status"
     if x4_remaining is not None and (
         isinstance(x4_remaining, bool) or not isinstance(x4_remaining, int) or x4_remaining < 0
@@ -346,7 +413,7 @@ def _caller_status(
 def _pause_ok(reason: object) -> bool:
     if not isinstance(reason, str) or not reason.isascii():
         return False
-    if not 1 <= len(reason) <= 64:
+    if not 1 <= len(reason) <= _limits().max_reason_len:
         return False
     return reason.replace("_", "").isalnum()
 
@@ -461,7 +528,7 @@ def _leverage_field(row: Mapping[str, object]) -> tuple[str, int | None]:
         number = raw
     else:
         return "bad", None
-    if not 1 <= number <= 125:
+    if not 1 <= number <= _limits().max_leverage:
         return "bad", None
     return "value", number
 
@@ -702,12 +769,12 @@ def _working_orders(
         if rows is None:
             continue
         for row in rows:
-            state = _order_state(row)
+            state = _order_state(row, source)
             if state == "done":
                 continue
-            if state != "working":
+            if source == "open_orders" and state != "working":
                 return (), "bad_order"
-            parsed = _one_order(row, times[source], source)
+            parsed = _one_order(row, times[source], source, state)
             if isinstance(parsed, str):
                 return (), parsed
             if parsed is not None:
@@ -715,16 +782,21 @@ def _working_orders(
     return tuple(found), None
 
 
-def _order_state(row: Mapping[str, object]) -> str:
+def _order_state(row: Mapping[str, object], source: str) -> str:
     if "status" in row:
         raw = row.get("status")
     elif "algoStatus" in row:
         raw = row.get("algoStatus")
+    elif source == "algo_orders":
+        return "missing"
     else:
         return "working"
     if not isinstance(raw, str) or raw.strip() == "":
         return "unknown"
     status = raw.strip().upper()
+    if source == "algo_orders" and status == "TRIGGERED":
+        # Assist treats only NEW as an untriggered algo stop. TRIGGERED is not a known quantity.
+        return "unknown"
     if status in _DONE:
         return "done"
     if status in _WORKING:
@@ -732,7 +804,12 @@ def _order_state(row: Mapping[str, object]) -> str:
     return "unknown"
 
 
-def _one_order(row: Mapping[str, object], seen_ms: int, source: str) -> _Working | str | None:
+def _one_order(
+    row: Mapping[str, object],
+    seen_ms: int,
+    source: str,
+    state: str,
+) -> _Working | str | None:
     symbol = _symbol(row.get("symbol")) if "symbol" in row else None
     if "symbol" in row and symbol is None:
         return "bad_order"
@@ -742,35 +819,49 @@ def _one_order(row: Mapping[str, object], seen_ms: int, source: str) -> _Working
     side_state, position_side = _order_position_side(row)
     if side_state == "bad":
         return "bad_order"
-    remaining_state, remaining = _remaining(row)
-    if remaining_state == "bad":
-        return "bad_order"
-    stop_state, stop_price = _named_price(row, ("stopPrice", "triggerPrice"))
-    if stop_state == "bad":
-        return "bad_order"
-    entry_state, entry_price = _named_price(row, ("price", "stopPrice", "triggerPrice"))
-    if entry_state == "bad":
-        return "bad_order"
+    otype = _order_type(row)
     close_position = _truthy(row.get("closePosition"))
     reduce_only = _truthy(row.get("reduceOnly")) or close_position
+    looks_protective = (
+        otype in _STOP_TYPES and reduce_only and book_side in {"BUY", "SELL"} and symbol is not None
+    )
+    qty_state, remaining = _remaining(row, source, state)
+    if qty_state == "bad":
+        return "bad_order"
+    stop_state, stop_price = _named_price(row, ("stopPrice", "triggerPrice"))
+    entry_state, entry_price = _named_price(row, ("price",))
+    if entry_state == "bad":
+        return "bad_order"
+    if stop_state == "bad" and not looks_protective:
+        return "bad_order"
+    if entry_price is None and stop_state == "value":
+        entry_price = stop_price
+    if stop_state != "value":
+        stop_price = None
     if not reduce_only:
-        if symbol is None or book_side is None or remaining is None or remaining <= 0 or entry_price is None:
-            if remaining == 0:
-                return None
+        if qty_state == "value" and remaining == 0:
+            return None
+        if symbol is None or book_side is None or qty_state == "none":
             return "bad_order"
+        if qty_state == "value" and (remaining is None or entry_price is None):
+            return "bad_order"
+    qty_known = qty_state == "value" and remaining is not None
     return _Working(
         symbol=symbol,
         book_side=book_side,
-        otype=_order_type(row),
+        otype=otype,
         reduce_only=reduce_only,
         close_position=close_position,
         position_side=position_side,
         position_side_present=side_state == "present",
-        remaining=remaining,
+        remaining=remaining if qty_known else None,
+        qty_known=qty_known,
         stop_price=stop_price,
         entry_price=entry_price,
         seen_ms=seen_ms,
         source=source,
+        identity=_identity(row, source),
+        conflict=False,
     )
 
 
@@ -803,22 +894,59 @@ def _order_position_side(row: Mapping[str, object]) -> tuple[str, str | None]:
     return "present", side
 
 
-def _remaining(row: Mapping[str, object]) -> tuple[str, Decimal | None]:
+def _remaining(row: Mapping[str, object], source: str, state: str) -> tuple[str, Decimal | None]:
     key = "origQty" if "origQty" in row else "quantity" if "quantity" in row else ""
     if key == "":
         return "none", None
     orig = _decimal(row.get(key))
     if orig is None or orig < 0:
         return "bad", None
-    if "executedQty" in row:
-        executed = _decimal(row.get("executedQty"))
-        if executed is None or executed < 0:
-            return "bad", None
-    else:
-        executed = Decimal(0)
+    if source == "algo_orders" and (state != "working" or not _status_new(row)):
+        return "unknown", None
+    if source == "algo_orders":
+        if "executedQty" in row and not _blank_or_zero(row.get("executedQty")):
+            executed = _decimal(row.get("executedQty"))
+            if executed is None or executed < 0:
+                return "bad", None
+            if executed != 0:
+                return "unknown", None
+        return "value", orig
+    if "executedQty" not in row:
+        return "unknown", None
+    executed = _decimal(row.get("executedQty"))
+    if executed is None or executed < 0:
+        return "bad", None
+    if executed == 0 and not _status_new(row):
+        return "unknown", None
     if executed > orig:
         return "bad", None
     return "value", orig - executed
+
+
+def _status_new(row: Mapping[str, object]) -> bool:
+    raw = row.get("status") if "status" in row else row.get("algoStatus")
+    return isinstance(raw, str) and raw.strip().upper() == "NEW"
+
+
+def _identity(row: Mapping[str, object], source: str) -> str | None:
+    key = "algoId" if source == "algo_orders" else "orderId"
+    if key not in row:
+        return None
+    raw = row.get(key)
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        number = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text.isdigit() or text != str(int(text)):
+            return None
+        number = int(text)
+    else:
+        return None
+    if number <= 0:
+        return None
+    return str(number)
 
 
 def _named_price(row: Mapping[str, object], keys: tuple[str, ...]) -> tuple[str, Decimal | None]:
@@ -849,20 +977,91 @@ def _truthy(value: object) -> bool:
     return False
 
 
-def _coverage(position: _Opened, orders: Sequence[_Working]) -> tuple[Decimal | None, Decimal | None, bool]:
+def _coverage(
+    position: _Opened,
+    orders: Sequence[_Working],
+) -> tuple[Decimal | None, Decimal | None, bool, tuple[str, ...]]:
     matched = [order for order in orders if _protective(order, position)]
     if not matched:
-        return None, None, False
+        return None, None, False, ()
+    reasons: list[str] = []
+    for order in matched:
+        if order.identity is None:
+            reasons.append("missing_order_identity")
+        if order.conflict:
+            reasons.append("conflicting_order")
+        if order.stop_price is None:
+            reasons.append("unknown_stop_trigger")
+        if not order.close_position and not order.qty_known:
+            reasons.append("unknown_order_qty")
+    if reasons:
+        return None, None, False, tuple(dict.fromkeys(reasons))
     close_position = any(order.close_position for order in matched)
-    prices = [order.stop_price for order in matched if order.stop_price is not None]
-    stop = _farthest(position.entry, position.side, prices)
+    prices = [cast(Decimal, order.stop_price) for order in matched]
+    stop = cast(Decimal, _farthest(position.entry, position.side, prices))
     if close_position:
-        return stop, position.qty, True
+        return stop, position.qty, True, ()
     total = Decimal(0)
     for order in matched:
-        if order.remaining is not None:
-            total += order.remaining
-    return stop, total, False
+        total += cast(Decimal, order.remaining)
+    return stop, total, False, ()
+
+
+def _settle_orders(orders: Sequence[_Working]) -> tuple[tuple[_Working, ...], tuple[str, ...]]:
+    reasons: list[str] = []
+    grouped: dict[tuple[str, str], list[_Working]] = {}
+    loose: list[_Working] = []
+    for order in orders:
+        if not order.qty_known and _needs_quantity(order):
+            reasons.append("unknown_order_qty")
+        if order.identity is None:
+            if _needs_identity(order):
+                reasons.append("missing_order_identity")
+            loose.append(order)
+            continue
+        grouped.setdefault((order.source, order.identity), []).append(order)
+    kept = list(loose)
+    for group in grouped.values():
+        if len(group) == 1:
+            kept.append(group[0])
+            continue
+        if all(_same_order(group[0], other) for other in group[1:]):
+            kept.append(group[0])
+            continue
+        reasons.append("conflicting_order")
+        kept.append(replace(group[0], conflict=True, remaining=None, qty_known=False, stop_price=None))
+    return tuple(kept), tuple(dict.fromkeys(reasons))
+
+
+def _needs_identity(order: _Working) -> bool:
+    if order.reduce_only and order.otype in _STOP_TYPES and order.symbol is not None:
+        return True
+    return not order.reduce_only and order.symbol is not None and order.book_side is not None
+
+
+def _needs_quantity(order: _Working) -> bool:
+    if order.close_position and order.stop_price is not None:
+        return False
+    if order.reduce_only and order.otype in _STOP_TYPES:
+        return True
+    return not order.reduce_only and order.symbol is not None
+
+
+def _same_order(left: _Working, right: _Working) -> bool:
+    return (
+        left.symbol == right.symbol
+        and left.book_side == right.book_side
+        and left.otype == right.otype
+        and left.reduce_only == right.reduce_only
+        and left.close_position == right.close_position
+        and left.position_side == right.position_side
+        and left.position_side_present == right.position_side_present
+        and left.remaining == right.remaining
+        and left.qty_known == right.qty_known
+        and left.stop_price == right.stop_price
+        and left.entry_price == right.entry_price
+        and left.source == right.source
+    )
 
 
 def _protective(order: _Working, position: _Opened) -> bool:
@@ -893,10 +1092,13 @@ def _is_farther(entry: Decimal, side: str, candidate: Decimal, current: Decimal)
     return candidate > current
 
 
-def _pending(orders: Sequence[_Working], configs: Mapping[str, _Config]) -> tuple[dict[str, object], ...]:
+def _pending(
+    orders: Sequence[_Working],
+    configs: Mapping[str, _Config],
+) -> tuple[dict[str, object], ...]:
     rows: list[dict[str, object]] = []
     for order in orders:
-        if order.reduce_only:
+        if order.reduce_only or order.conflict or order.identity is None or not order.qty_known:
             continue
         symbol = cast(str, order.symbol)
         remaining = cast(Decimal, order.remaining)
@@ -966,27 +1168,8 @@ def _symbol(value: object) -> str | None:
 
 
 def _decimal(value: object) -> Decimal | None:
-    if isinstance(value, bool) or value is None:
-        return None
-    if isinstance(value, Decimal):
-        number = value
-    elif isinstance(value, int):
-        number = Decimal(value)
-    elif isinstance(value, str):
-        text = value.strip()
-        if text == "" or len(text) > 128:
-            return None
-        try:
-            number = Decimal(text)
-        except InvalidOperation:
-            return None
-    elif isinstance(value, float):
-        if not math.isfinite(value):
-            return None
-        number = Decimal(str(value))
-    else:
-        return None
-    if not number.is_finite():
+    number, problem = _parse_decimal(value)
+    if problem is not None or number is None:
         return None
     return number
 
@@ -1002,9 +1185,4 @@ def _blank_or_zero(value: object) -> bool:
 
 
 def _text(number: Decimal) -> str:
-    rendered = format(number, "f")
-    if "." in rendered:
-        rendered = rendered.rstrip("0").rstrip(".")
-    if rendered in {"", "-0"}:
-        return "0"
-    return rendered
+    return _format_decimal(number)

@@ -280,7 +280,15 @@ def test_brackets_and_order_shapes() -> None:
         working = _build(
             position_rows=[],
             open_order_rows=[
-                _stop(status=status, type="LIMIT", side="SELL", reduceOnly="false", price="3", origQty="1")
+                _stop(
+                    status=status,
+                    type="LIMIT",
+                    side="SELL",
+                    reduceOnly="false",
+                    price="3",
+                    origQty="1",
+                    executedQty="0.2",
+                )
             ],
         )
         assert working.document["pending_orders"][0]["side"] == "short"
@@ -294,11 +302,19 @@ def test_brackets_and_order_shapes() -> None:
     assert _build(open_order_rows=[_stop(origQty="-1")]).reason == "bad_order"
     assert _build(open_order_rows=[_stop(executedQty="nope")]).reason == "bad_order"
     assert _build(open_order_rows=[_stop(executedQty="2", origQty="1")]).reason == "bad_order"
-    assert _build(open_order_rows=[_stop(stopPrice="nope")]).reason == "bad_order"
+    invalid_trigger = _build(open_order_rows=[_stop(stopPrice="nope")])
+    assert invalid_trigger.document is not None
+    assert invalid_trigger.document["positions"][0]["stop"] is None
+    assert invalid_trigger.document["positions"][0]["stop_qty"] is None
+    assert "unknown_stop_trigger" in invalid_trigger.document["incomplete_reasons"]
     assert _build(open_order_rows=[_stop(price="nope", stopPrice="")]).reason == "bad_order"
     naked = _build(open_order_rows=[{"type": "LIMIT", "reduceOnly": False}])
     assert naked.reason == "bad_order"
-    zero = _build(open_order_rows=[{"type": "LIMIT", "reduceOnly": False, "origQty": "0"}])
+    zero = _build(
+        open_order_rows=[
+            {"type": "LIMIT", "reduceOnly": False, "origQty": "0", "executedQty": "0", "status": "NEW"}
+        ]
+    )
     assert zero.document is not None
     assert zero.document["pending_orders"] == []
     qtyless_row = _stop()
@@ -306,7 +322,9 @@ def test_brackets_and_order_shapes() -> None:
     qtyless_row.pop("executedQty")
     qtyless = _build(open_order_rows=[qtyless_row])
     assert qtyless.document is not None
-    assert qtyless.document["positions"][0]["stop_qty"] == "0"
+    assert qtyless.document["positions"][0]["stop"] is None
+    assert qtyless.document["positions"][0]["stop_qty"] is None
+    assert "unknown_order_qty" in qtyless.document["incomplete_reasons"]
     blank_price = _build(open_order_rows=[_stop(stopPrice="0", triggerPrice="")])
     assert blank_price.document["positions"][0]["stop"] is None
     typed = _build(open_order_rows=[_stop(type="STOP", stopPrice="46000")])
@@ -355,6 +373,7 @@ def test_short_stop_tie_uses_the_higher_price() -> None:
                 "orderType": "LIMIT",
                 "side": "BUY",
                 "algoStatus": "NEW",
+                "algoId": 88002,
                 "quantity": "2",
                 "price": "10",
                 "reduceOnly": "false",
@@ -403,8 +422,10 @@ def test_remaining_builder_branches() -> None:
         "side": "BUY",
         "status": "NEW",
         "origQty": "1",
+        "executedQty": "0",
         "price": "10",
         "reduceOnly": False,
+        "orderId": 88021,
     }
     pending = _build(
         position_rows=[],
@@ -606,9 +627,9 @@ def test_reader_field_rejections(tmp_path: Path) -> None:
 
 def test_reader_repairs_and_clamps(tmp_path: Path) -> None:
     payload = _held()
-    payload["positions"][0]["last_seen_ms"] = NOW + 50
-    payload["as_of_ms"] = NOW + 50
-    payload["equity_as_of_ms"] = NOW + 50
+    payload["positions"][0]["last_seen_ms"] = NOW
+    payload["as_of_ms"] = NOW
+    payload["equity_as_of_ms"] = NOW
     payload["positions"][0]["leverage"] = "5"
     payload["positions"][0]["margin_mode"] = "CROSSED"
     payload["positions"][0]["position_side"] = "both"
@@ -779,7 +800,7 @@ def test_reader_numeric_edges(tmp_path: Path) -> None:
     payload["pending_orders"] = [
         {
             "entry": "1",
-            "last_seen_ms": NOW + 9,
+            "last_seen_ms": NOW,
             "leverage": "5",
             "qty": "2",
             "reserved_margin_usdt": "1",
@@ -972,26 +993,21 @@ def test_oserror_while_reading_stays_closed(tmp_path: Path, monkeypatch: pytest.
     folder.mkdir()
     write_account_snapshot(_flat(), folder)
     target = folder / ACCOUNT_SNAPSHOT_NAME
-    original = Path.lstat
+    original_stat = os.fstat
 
-    def _boom(self: Path, *args: object, **kwargs: object) -> os.stat_result:
-        if self == target:
-            raise OSError("hidden")
-        return original(self, *args, **kwargs)
+    def _boom(fd: int) -> os.stat_result:
+        raise OSError("hidden")
 
-    monkeypatch.setattr(Path, "lstat", _boom)
+    monkeypatch.setattr(os, "fstat", _boom)
     failed = load_account_context(folder, _settings(), NOW)
     assert failed.reason == "bad_document"
     assert "hidden" not in repr(failed)
-    monkeypatch.undo()
-    write_account_snapshot(_flat(), folder)
+    monkeypatch.setattr(os, "fstat", original_stat)
 
-    def _unreadable(self: Path, *args: object, **kwargs: object) -> bytes:
-        if self == target:
-            raise OSError("hidden-bytes")
-        return Path.read_bytes(self, *args, **kwargs)  # type: ignore[attr-defined]
+    def _unreadable(fd: int, size: int) -> bytes:
+        raise OSError("hidden-bytes")
 
-    monkeypatch.setattr(Path, "read_bytes", _unreadable)
+    monkeypatch.setattr(os, "read", _unreadable)
     failed = load_account_context(folder, _settings(), NOW)
     assert failed.reason == "bad_document"
     assert "hidden-bytes" not in repr(failed)

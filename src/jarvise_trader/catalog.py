@@ -1011,6 +1011,49 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         "rows",
         note="Cap on rows in one account-snapshot section. Extra rows are not dropped.",
     ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_LEVERAGE",
+        125,
+        1,
+        125,
+        "multiple",
+        note="Highest leverage an account snapshot may record. A higher value is unknown.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_REASON_LEN",
+        64,
+        1,
+        256,
+        "characters",
+        note="Longest pause-reason text an account snapshot accepts.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_DEPTH",
+        8,
+        1,
+        32,
+        "levels",
+        note="Deepest JSON nesting the account-snapshot reader will decode.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_DECIMAL_LEN",
+        128,
+        1,
+        1024,
+        "characters",
+        note="Longest decimal text an account snapshot accepts.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_DECIMAL_EXP",
+        18,
+        1,
+        10_000,
+        "exponent",
+        note=(
+            "Largest magnitude or decimal scale of a snapshot number. "
+            "Bigger exponents are rejected before formatting or float conversion."
+        ),
+    ),
 )
 
 

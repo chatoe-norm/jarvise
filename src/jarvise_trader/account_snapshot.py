@@ -15,10 +15,14 @@ reason codes. Messages and ``repr`` do not include file bytes.
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
-from collections.abc import Mapping, Sequence
+import stat
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -116,6 +120,10 @@ INCOMPLETE_REASONS: frozenset[str] = frozenset(
         "missing_position_side",
         "missing_positions",
         "non_usdt_margin",
+        "unknown_stop_trigger",
+        "missing_order_identity",
+        "conflicting_order",
+        "unknown_order_qty",
     }
 )
 _MARGIN_MODES: frozenset[str] = frozenset({"isolated", "cross"})
@@ -138,8 +146,59 @@ _FORBIDDEN_KEYS: frozenset[str] = frozenset(
         "signature",
     }
 )
-_MAX_DEPTH = 8
-_MAX_DIGITS = 128
+
+
+class SnapshotNumberError(Exception):
+    """A decimal that cannot be stored. Callers map this to ``bad_number``."""
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotLimits:
+    """Catalog caps for one snapshot read or write. Not a document field."""
+
+    max_bytes: int
+    max_rows: int
+    max_leverage: int
+    max_reason_len: int
+    max_depth: int
+    max_decimal_len: int
+    max_decimal_exp: int
+
+
+_LIMITS: ContextVar[SnapshotLimits] = ContextVar("jarvise_account_snapshot_limits")
+
+
+def snapshot_limits(settings: TraderSettings) -> SnapshotLimits:
+    """Read the account-snapshot caps from an already loaded settings object."""
+    return SnapshotLimits(
+        max_bytes=catalog_int(settings, "ACCOUNT_SNAPSHOT_MAX_BYTES"),
+        max_rows=catalog_int(settings, "ACCOUNT_SNAPSHOT_MAX_ROWS"),
+        max_leverage=catalog_int(settings, "ACCOUNT_SNAPSHOT_MAX_LEVERAGE"),
+        max_reason_len=catalog_int(settings, "ACCOUNT_SNAPSHOT_MAX_REASON_LEN"),
+        max_depth=catalog_int(settings, "ACCOUNT_SNAPSHOT_MAX_DEPTH"),
+        max_decimal_len=catalog_int(settings, "ACCOUNT_SNAPSHOT_MAX_DECIMAL_LEN"),
+        max_decimal_exp=catalog_int(settings, "ACCOUNT_SNAPSHOT_MAX_DECIMAL_EXP"),
+    )
+
+
+@contextmanager
+def bind_snapshot_limits(settings: TraderSettings) -> Iterator[SnapshotLimits]:
+    """Bind catalog caps for the current snapshot call. Nested calls restore the previous bind."""
+    limits = snapshot_limits(settings)
+    token = _LIMITS.set(limits)
+    try:
+        yield limits
+    finally:
+        _LIMITS.reset(token)
+
+
+def _limits() -> SnapshotLimits:
+    return _LIMITS.get()
+
+
+def _catalog_default(key: str) -> int:
+    spec = next(item for item in settings_catalog() if item.key == key)
+    return cast(int, spec.default)
 
 
 class AccountSnapshotError(ValueError):
@@ -147,7 +206,8 @@ class AccountSnapshotError(ValueError):
 
     def __init__(self, reason: str) -> None:
         safe = "bad_document"
-        if isinstance(reason, str) and reason.isascii() and reason.isidentifier() and len(reason) <= 64:
+        cap = _catalog_default("ACCOUNT_SNAPSHOT_MAX_REASON_LEN")
+        if isinstance(reason, str) and reason.isascii() and reason.isidentifier() and len(reason) <= cap:
             safe = reason
         self.reason = safe
         super().__init__(safe)
@@ -236,39 +296,67 @@ def write_account_snapshot(
 ) -> Path:
     """Atomically replace ``account_snapshot.json`` in ``directory``.
 
-    The temp file is created in the same directory, flushed, and moved with
-    ``os.replace``. A path named ``jarvise.db`` and any symlink are refused.
-    This function does not change the resulting file mode.
+    The temp file is created beside the destination through a directory
+    descriptor, flushed, and moved with ``os.replace``. A path named
+    ``jarvise.db`` and any symlink are refused. This function does not
+    change the resulting file mode.
     """
     if not isinstance(document, Mapping):
         raise AccountSnapshotError("bad_type")
-    folder = _directory(directory)
     loaded = _settings(settings)
-    parsed, reason = _validate(document, loaded, now_ms=None)
+    with bind_snapshot_limits(loaded):
+        return _write_bound(document, directory, loaded)
+
+
+def _write_bound(
+    document: Mapping[str, object],
+    directory: str | Path,
+    loaded: TraderSettings,
+) -> Path:
+    try:
+        parsed, reason = _validate(document, loaded, now_ms=None)
+    except RecursionError:
+        raise AccountSnapshotError("bad_document") from None
+    except TypeError:
+        raise AccountSnapshotError("bad_type") from None
+    except SnapshotNumberError:
+        raise AccountSnapshotError("bad_number") from None
     if parsed is None:
         raise AccountSnapshotError(reason)
-    payload = _canonical_bytes(parsed)
-    cap = catalog_int(loaded, "ACCOUNT_SNAPSHOT_MAX_BYTES")
-    if len(payload) > cap:
-        raise AccountSnapshotError("too_large")
-    target = folder / ACCOUNT_SNAPSHOT_NAME
-    if target.is_symlink():
-        raise AccountSnapshotError("symlink")
-    token = os.urandom(8).hex()
-    temporary = folder / f".account-snapshot.{token}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
-        descriptor = os.open(os.fspath(temporary), flags, 0o666)
-        with os.fdopen(descriptor, "wb", closefd=True) as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(os.fspath(temporary), os.fspath(target))
+        payload = _canonical_bytes(parsed)
+    except SnapshotNumberError:
+        raise AccountSnapshotError("bad_number") from None
+    if len(payload) > _limits().max_bytes:
+        raise AccountSnapshotError("too_large")
+    dirfd = _open_directory(directory)
+    temporary = ""
+    try:
+        state = _probe_destination(dirfd)
+        if state == "symlink":
+            raise AccountSnapshotError("symlink")
+        if state == "blocked":
+            raise AccountSnapshotError("write_failed")
+        temporary = ".account-snapshot." + os.urandom(8).hex() + ".tmp"
+        _write_temp(dirfd, temporary, payload)
+        os.replace(
+            temporary,
+            ACCOUNT_SNAPSHOT_NAME,
+            src_dir_fd=dirfd,
+            dst_dir_fd=dirfd,
+        )
+        os.fsync(dirfd)
+    except AccountSnapshotError:
+        _unlink_at(dirfd, temporary)
+        raise
     except OSError:
-        _remove_file(temporary)
+        _unlink_at(dirfd, temporary)
         raise AccountSnapshotError("write_failed") from None
-    _remove_file(temporary)
-    return target
+    else:
+        _unlink_at(dirfd, temporary)
+    finally:
+        os.close(dirfd)
+    return Path(directory) / ACCOUNT_SNAPSHOT_NAME
 
 
 def load_account_context(
@@ -278,56 +366,81 @@ def load_account_context(
 ) -> AccountLoad:
     """Load one snapshot. Bad files yield ``context=None`` and a reason code.
 
-    ``written_at_ms`` in the future and a ``risk_pct`` outside the catalog
+    ``written_at_ms`` in the future, a section time after publication or
+    after ``now_ms``, and a ``risk_pct`` outside the catalog
     ``RISK_PCT_SOURCE`` bounds reject the whole file. Age limits are not
     applied here.
     """
     loaded = require_settings(settings)
     if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
         raise ValueError("bad_time")
+    with bind_snapshot_limits(loaded):
+        return _load_bound(directory, loaded, now_ms)
+
+
+def _load_bound(directory: str | Path, loaded: TraderSettings, now_ms: int) -> AccountLoad:
     try:
-        folder = _directory(directory)
+        dirfd = _open_directory(directory)
     except AccountSnapshotError as exc:
         return AccountLoad(None, exc.reason)
-    target = folder / ACCOUNT_SNAPSHOT_NAME
-    cap = catalog_int(loaded, "ACCOUNT_SNAPSHOT_MAX_BYTES")
     try:
-        if target.is_symlink():
-            return AccountLoad(None, "symlink")
-        if not target.is_file():
-            if target.exists():
-                return AccountLoad(None, "bad_document")
-            return AccountLoad(None, "missing_file")
-        info = target.lstat()
-    except OSError:
-        return AccountLoad(None, "bad_document")
-    if info.st_size > cap:
-        return AccountLoad(None, "too_large")
-    try:
-        blob = target.read_bytes()
-    except OSError:
-        return AccountLoad(None, "bad_document")
+        blob, problem = _read_snapshot(dirfd, _limits().max_bytes)
+    except AccountSnapshotError as exc:
+        return AccountLoad(None, exc.reason)
+    finally:
+        os.close(dirfd)
+    if problem is not None or blob is None:
+        return AccountLoad(None, problem or "bad_document")
     if blob.startswith(b"\xef\xbb\xbf"):
         return AccountLoad(None, "bad_json")
     try:
         text = blob.decode("utf-8")
     except UnicodeDecodeError:
         return AccountLoad(None, "bad_json")
+    if _nesting_limit(text, _limits().max_depth):
+        return AccountLoad(None, "bad_document")
     try:
         payload = json.loads(text, parse_constant=_reject_constant)
-    except (json.JSONDecodeError, ValueError, UnicodeError):
+    except (json.JSONDecodeError, ValueError, UnicodeError, RecursionError):
         return AccountLoad(None, "bad_json")
-    parsed, reason = _validate(payload, loaded, now_ms=now_ms)
+    try:
+        parsed, reason = _validate(payload, loaded, now_ms=now_ms)
+    except RecursionError:
+        return AccountLoad(None, "bad_document")
+    except TypeError:
+        return AccountLoad(None, "bad_type")
+    except SnapshotNumberError:
+        return AccountLoad(None, "bad_number")
     if parsed is None:
         return AccountLoad(None, reason)
     if parsed.block_reason is not None:
         return AccountLoad(None, parsed.block_reason)
-    context = _to_context(parsed)
+    try:
+        context = _to_context(parsed)
+    except SnapshotNumberError:
+        return AccountLoad(None, "bad_number")
     outcome = "ok" if context.complete else "incomplete"
     return AccountLoad(context, outcome)
 
 
-def _directory(directory: str | Path) -> Path:
+def _os_flag(name: str) -> int | None:
+    value = getattr(os, name, None)
+    if type(value) is int:
+        return value
+    return None
+
+
+def _flag_mask(*names: str) -> int:
+    mask = 0
+    for name in names:
+        flag = _os_flag(name)
+        if flag is None:
+            raise AccountSnapshotError("unsupported")
+        mask |= flag
+    return mask
+
+
+def _open_directory(directory: str | Path) -> int:
     if isinstance(directory, bool) or not isinstance(directory, (str, Path)):
         raise AccountSnapshotError("bad_type")
     if isinstance(directory, str) and directory.strip() == "":
@@ -335,20 +448,162 @@ def _directory(directory: str | Path) -> Path:
     folder = Path(directory)
     if _named_database(folder):
         raise AccountSnapshotError("refusing_database")
-    if folder.is_symlink():
+    current, parts = _open_anchor(folder)
+    try:
+        for part in parts:
+            current = _open_component(current, part)
+        return current
+    except Exception:
+        os.close(current)
+        raise
+
+
+def _open_component(current: int, part: str) -> int:
+    """Open one path component. A symlink is refused before it is followed."""
+    if _component_is_symlink(current, part):
         raise AccountSnapshotError("symlink")
-    if not folder.is_dir():
-        raise AccountSnapshotError("not_a_directory")
-    return folder
+    try:
+        opened = os.open(part, _flag_mask("O_RDONLY", "O_DIRECTORY", "O_NOFOLLOW"), dir_fd=current)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP or _component_is_symlink(current, part):
+            raise AccountSnapshotError("symlink") from None
+        raise AccountSnapshotError("not_a_directory") from None
+    os.close(current)
+    return opened
+
+
+def _component_is_symlink(dirfd: int, part: str) -> bool:
+    try:
+        info = os.lstat(part, dir_fd=dirfd)
+    except OSError:
+        return False
+    return stat.S_ISLNK(info.st_mode)
+
+
+def _open_anchor(folder: Path) -> tuple[int, list[str]]:
+    flags = _flag_mask("O_RDONLY", "O_DIRECTORY")
+    try:
+        if folder.is_absolute():
+            return os.open(folder.parts[0], flags), list(folder.parts[1:])
+        return os.open(".", flags), list(folder.parts)
+    except OSError:
+        raise AccountSnapshotError("not_a_directory") from None
 
 
 def _named_database(path: Path) -> bool:
     return any(part.lower() == "jarvise.db" for part in path.parts)
 
 
-def _remove_file(path: Path) -> None:
-    if path.exists():
-        path.unlink()
+def _probe_destination(dirfd: int) -> str:
+    try:
+        opened = os.open(ACCOUNT_SNAPSHOT_NAME, _flag_mask("O_RDONLY", "O_NOFOLLOW"), dir_fd=dirfd)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return "absent"
+        if exc.errno == errno.ELOOP:
+            return "symlink"
+        raise
+    try:
+        info = os.fstat(opened)
+    finally:
+        os.close(opened)
+    if stat.S_ISREG(info.st_mode):
+        return "file"
+    return "blocked"
+
+
+def _write_temp(dirfd: int, name: str, payload: bytes) -> None:
+    flags = _flag_mask("O_WRONLY", "O_CREAT", "O_EXCL", "O_NOFOLLOW")
+    opened = os.open(name, flags, 0o666, dir_fd=dirfd)
+    try:
+        view = payload
+        while view:
+            wrote = os.write(opened, view)
+            if wrote <= 0:
+                raise OSError
+            view = view[wrote:]
+        os.fsync(opened)
+    finally:
+        os.close(opened)
+
+
+def _unlink_at(dirfd: int, name: str) -> None:
+    if name == "":
+        return
+    try:
+        os.unlink(name, dir_fd=dirfd)
+    except OSError:
+        return
+
+
+def _read_snapshot(dirfd: int, cap: int) -> tuple[bytes | None, str | None]:
+    try:
+        opened = os.open(ACCOUNT_SNAPSHOT_NAME, _flag_mask("O_RDONLY", "O_NOFOLLOW"), dir_fd=dirfd)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return None, "missing_file"
+        if exc.errno == errno.ELOOP:
+            return None, "symlink"
+        return None, "bad_document"
+    try:
+        try:
+            info = os.fstat(opened)
+        except OSError:
+            return None, "bad_document"
+        if not stat.S_ISREG(info.st_mode):
+            return None, "bad_document"
+        if info.st_size > cap:
+            return None, "too_large"
+        return _read_capped(opened, cap)
+    finally:
+        os.close(opened)
+
+
+def _read_capped(opened: int, cap: int) -> tuple[bytes | None, str | None]:
+    chunks: list[bytes] = []
+    remaining = cap + 1
+    while remaining > 0:
+        try:
+            chunk = os.read(opened, remaining)
+        except OSError:
+            return None, "bad_document"
+        if chunk == b"":
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    blob = b"".join(chunks)
+    if len(blob) > cap:
+        return None, "too_large"
+    return blob, None
+
+
+def _nesting_limit(text: str, limit: int) -> bool:
+    """True when bracket nesting exceeds ``limit``. Strings are not counted."""
+    depth = 0
+    in_string = False
+    escape = False
+    for ch in text:
+        if in_string:
+            if escape:
+                escape = False
+                continue
+            if ch == "\\":
+                escape = True
+                continue
+            if ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            continue
+        if ch in "{[":
+            depth += 1
+            if depth > limit:
+                return True
+            continue
+        if ch in "}]" and depth > 0:
+            depth -= 1
+    return False
 
 
 def _settings(settings: TraderSettings | None) -> TraderSettings:
@@ -385,7 +640,7 @@ def _validate(
     version = payload.get("version")
     if isinstance(version, bool) or version != ACCOUNT_SNAPSHOT_VERSION:
         return None, "bad_version"
-    cap = catalog_int(settings, "ACCOUNT_SNAPSHOT_MAX_ROWS")
+    cap = snapshot_limits(settings).max_rows
     for key in ("positions", "pending_orders"):
         rows = payload.get(key)
         if isinstance(rows, list) and len(rows) > cap:
@@ -394,7 +649,7 @@ def _validate(
 
 
 def _scan(node: object, depth: int) -> str | None:
-    if depth > _MAX_DEPTH:
+    if depth > _limits().max_depth:
         return "bad_document"
     if isinstance(node, Mapping):
         for key in node:
@@ -448,10 +703,15 @@ def _interpret(
         return None, problem or "bad_document"
     if not isinstance(payload.get("complete"), bool) or not isinstance(payload.get("orders_complete"), bool):
         return None, "bad_type"
-    positions, problem = _positions(payload.get("positions"), sections, fetched)
+    if _too_late(as_of, written, now_ms) or _too_late(equity_ms, written, now_ms):
+        return None, "future_time"
+    for stamp in fetched.values():
+        if _too_late(stamp, written, now_ms):
+            return None, "future_time"
+    positions, problem = _positions(payload.get("positions"), sections, fetched, written, now_ms)
     if problem is not None or positions is None:
         return None, problem or "bad_document"
-    pending, problem = _pending(payload.get("pending_orders"), sections, fetched)
+    pending, problem = _pending(payload.get("pending_orders"), sections, fetched, written, now_ms)
     if problem is not None or pending is None:
         return None, problem or "bad_document"
     status, problem = _status(payload)
@@ -560,6 +820,8 @@ def _positions(
     raw: object,
     sections: Mapping[str, bool],
     fetched: Mapping[str, int],
+    written: int,
+    now_ms: int | None,
 ) -> tuple[tuple[_PositionDoc, ...] | None, str | None]:
     if not isinstance(raw, list):
         return None, "bad_type"
@@ -567,7 +829,7 @@ def _positions(
         return None, "bad_document"
     rows: list[_PositionDoc] = []
     for item in raw:
-        parsed, problem = _one_position(item, sections, fetched)
+        parsed, problem = _one_position(item, sections, fetched, written, now_ms)
         if problem is not None or parsed is None:
             return None, problem or "bad_document"
         rows.append(parsed)
@@ -578,6 +840,8 @@ def _one_position(
     item: object,
     sections: Mapping[str, bool],
     fetched: Mapping[str, int],
+    written: int,
+    now_ms: int | None,
 ) -> tuple[_PositionDoc | None, str | None]:
     if not isinstance(item, Mapping):
         return None, "bad_type"
@@ -589,7 +853,7 @@ def _one_position(
     if symbol is None:
         return None, "bad_document"
     side = item.get("side")
-    if side not in _SIDES:
+    if not isinstance(side, str) or side not in _SIDES:
         return None, "bad_document"
     qty, problem = _required_decimal(item.get("qty"), allow_zero=False)
     if problem is not None or qty is None:
@@ -630,6 +894,8 @@ def _one_position(
     seen, problem = _millis(item.get("last_seen_ms"))
     if problem is not None or seen is None:
         return None, problem or "bad_type"
+    if _too_late(seen, written, now_ms):
+        return None, "future_time"
     seen = min(seen, fetched["positions"])
     return (
         _PositionDoc(
@@ -657,6 +923,8 @@ def _pending(
     raw: object,
     sections: Mapping[str, bool],
     fetched: Mapping[str, int],
+    written: int,
+    now_ms: int | None,
 ) -> tuple[tuple[_PendingDoc, ...] | None, str | None]:
     if not isinstance(raw, list):
         return None, "bad_type"
@@ -665,7 +933,7 @@ def _pending(
         return None, "bad_document"
     rows: list[_PendingDoc] = []
     for item in raw:
-        parsed, problem = _one_pending(item, fetched)
+        parsed, problem = _one_pending(item, fetched, written, now_ms)
         if problem is not None or parsed is None:
             return None, problem or "bad_document"
         if not sections[parsed.source]:
@@ -677,6 +945,8 @@ def _pending(
 def _one_pending(
     item: object,
     fetched: Mapping[str, int],
+    written: int,
+    now_ms: int | None,
 ) -> tuple[_PendingDoc | None, str | None]:
     if not isinstance(item, Mapping):
         return None, "bad_type"
@@ -688,7 +958,7 @@ def _one_pending(
     if symbol is None:
         return None, "bad_document"
     side = item.get("side")
-    if side not in _SIDES:
+    if not isinstance(side, str) or side not in _SIDES:
         return None, "bad_document"
     qty, problem = _required_decimal(item.get("qty"), allow_zero=False)
     if problem is not None or qty is None:
@@ -706,11 +976,15 @@ def _one_pending(
     seen, problem = _millis(item.get("last_seen_ms"))
     if problem is not None or seen is None:
         return None, problem or "bad_type"
+    if _too_late(seen, written, now_ms):
+        return None, "future_time"
     source = item.get("source")
-    if source not in _ORDER_SOURCES:
+    if not isinstance(source, str) or source not in _ORDER_SOURCES:
         return None, "bad_document"
     if source in fetched:
         seen = min(seen, fetched[source])
+    if leverage is not None and not _decimal_in_bounds(qty * entry / Decimal(leverage), _limits()):
+        return None, "bad_number"
     return (
         _PendingDoc(
             symbol=symbol,
@@ -736,7 +1010,7 @@ def _status(
         if not isinstance(reason, str) or not _pause_reason_ok(reason):
             return None, "bad_document"
     mode = payload.get("x4_mode")
-    if mode is not None and mode not in _X4_MODES:
+    if mode is not None and (not isinstance(mode, str) or mode not in _X4_MODES):
         return None, "bad_document"
     remaining, problem = _optional_millis(payload.get("x4_remaining"))
     if problem is not None:
@@ -752,9 +1026,15 @@ def _status(
 def _pause_reason_ok(reason: str) -> bool:
     if not reason.isascii():
         return False
-    if not 1 <= len(reason) <= 64:
+    if not 1 <= len(reason) <= _limits().max_reason_len:
         return False
     return reason.replace("_", "").isalnum()
+
+
+def _too_late(stamp: int, written: int, now_ms: int | None) -> bool:
+    if now_ms is not None and stamp > now_ms:
+        return True
+    return stamp > written
 
 
 def _recompute_reasons(reasons: tuple[str, ...], positions: Sequence[_PositionDoc]) -> set[str]:
@@ -768,6 +1048,10 @@ def _recompute_reasons(reasons: tuple[str, ...], positions: Sequence[_PositionDo
             found.add("missing_margin_asset")
         elif position.margin_asset != "USDT":
             found.add("non_usdt_margin")
+        if position.stop is None and (
+            position.close_position or (position.stop_qty is not None and position.stop_qty > 0)
+        ):
+            found.add("unknown_stop_trigger")
     return found
 
 
@@ -808,10 +1092,9 @@ def _to_context(document: _SnapshotDoc) -> AccountContext:
 
 
 def _to_position(item: _PositionDoc) -> AccountPosition:
-    covered = item.close_position or (item.stop_qty is not None and item.stop_qty >= item.qty)
-    has_orders = (
-        item.close_position or item.stop is not None or (item.stop_qty is not None and item.stop_qty > 0)
-    )
+    trigger = item.stop is not None
+    covered = trigger and (item.close_position or (item.stop_qty is not None and item.stop_qty >= item.qty))
+    has_orders = trigger
     return AccountPosition(
         symbol=item.symbol,
         side=item.side,
@@ -920,12 +1203,29 @@ def _pending_dict(item: _PendingDoc) -> dict[str, object]:
 
 
 def _text(number: Decimal) -> str:
+    if not _decimal_in_bounds(number, _limits()):
+        raise SnapshotNumberError
     rendered = format(number, "f")
     if "." in rendered:
         rendered = rendered.rstrip("0").rstrip(".")
     if rendered in {"", "-0"}:
         return "0"
     return rendered
+
+
+def _decimal_in_bounds(number: Decimal, limits: SnapshotLimits) -> bool:
+    if not number.is_finite():
+        return False
+    magnitude = abs(number.adjusted())
+    scale = abs(int(number.as_tuple().exponent))
+    if magnitude > limits.max_decimal_exp or scale > limits.max_decimal_exp:
+        return False
+    as_float = float(number)
+    if not math.isfinite(as_float):
+        return False
+    if number != 0 and as_float == 0.0:
+        return False
+    return True
 
 
 def _millis(value: object) -> tuple[int | None, str | None]:
@@ -943,11 +1243,12 @@ def _optional_millis(value: object) -> tuple[int | None, str | None]:
 
 
 def _parse_decimal(value: object) -> tuple[Decimal | None, str | None]:
+    limits = _limits()
     if isinstance(value, bool) or value is None:
         return None, "bad_type"
     if isinstance(value, str):
         text = value.strip()
-        if text == "" or len(text) > _MAX_DIGITS:
+        if text == "" or len(text) > limits.max_decimal_len:
             return None, "bad_number"
         try:
             number = Decimal(text)
@@ -963,9 +1264,7 @@ def _parse_decimal(value: object) -> tuple[Decimal | None, str | None]:
         number = value
     else:
         return None, "bad_type"
-    if not number.is_finite():
-        return None, "bad_number"
-    if not math.isfinite(float(number)):
+    if not _decimal_in_bounds(number, limits):
         return None, "bad_number"
     return number, None
 
@@ -1017,7 +1316,7 @@ def _leverage(value: object) -> tuple[int | None, str | None]:
         number = value
     else:
         return None, "bad_type"
-    if not 1 <= number <= 125:
+    if not 1 <= number <= _limits().max_leverage:
         return None, "bad_number"
     return number, None
 
