@@ -113,11 +113,11 @@ def open_default_store() -> TraderStore:
 
 def open_trader_store(path: str | Path) -> TraderStore:
     """Open a trader SQLite file. Foreign and linked files are not written."""
-    given = Path(path)
+    given = Path(path).expanduser()
     _refuse_store_name(given)
     if _optional_flag("O_NOFOLLOW") == 0:
         _refuse_link(given)
-    resolved = given.expanduser().resolve()
+    resolved = given.resolve()
     _refuse_store_name(resolved)
     if _optional_flag("O_NOFOLLOW") == 0:
         _refuse_link(resolved)

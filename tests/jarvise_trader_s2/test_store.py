@@ -471,6 +471,28 @@ def test_missing_o_nofollow_refuses_a_symlink(tmp_path, monkeypatch: pytest.Monk
     assert real.read_bytes() == before
 
 
+def test_missing_o_nofollow_refuses_a_tilde_symlink(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``~/alias.sqlite`` is expanded before the fallback link check.
+
+    Without ``O_NOFOLLOW``, lstat of the literal ``~/...`` path does not see
+    the symlink. Expanding first makes that lstat refuse it.
+    """
+    real = tmp_path / "market.sqlite"
+    ready = open_trader_store(real)
+    ready.close()
+    before = real.read_bytes()
+    home = tmp_path / "home"
+    home.mkdir()
+    link = home / "alias.sqlite"
+    link.symlink_to(real)
+    monkeypatch.setenv("HOME", os.fspath(home))
+    _hide_nofollow(monkeypatch)
+    with pytest.raises(TraderStoreError, match="unable to open trader store"):
+        open_trader_store("~/alias.sqlite")
+    assert link.is_symlink()
+    assert real.read_bytes() == before
+
+
 def test_posix_symlink_to_a_store_still_opens(tmp_path) -> None:
     if not hasattr(os, "O_NOFOLLOW"):
         pytest.skip("this platform has no O_NOFOLLOW")
