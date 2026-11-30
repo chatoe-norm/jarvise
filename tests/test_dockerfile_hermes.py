@@ -30,11 +30,17 @@ _FORBIDDEN = (
 
 
 def _instructions(text: str) -> list[str]:
+    """Join Dockerfile logical lines.
+
+    A trailing ``\\`` continues an instruction. Blank lines and ``#`` comment
+    lines are not part of the instruction, including while that continuation
+    is still open. Docker drops those lines and keeps joining.
+    """
     logical: list[str] = []
     buf = ""
     for raw in text.splitlines():
         stripped = raw.strip()
-        if not buf and (not stripped or stripped.startswith("#")):
+        if not stripped or stripped.startswith("#"):
             continue
         if stripped.endswith("\\"):
             buf += stripped[:-1].rstrip() + " "
@@ -216,6 +222,9 @@ def test_dockerfile_contract_rejects_add_and_exported_ids() -> None:
         "ENV HERMES_GID 1000",
         "ENV HERMES_UID=${HERMES_UID} \\\n    HERMES_GID=${HERMES_GID}",
         "ENV PYTHONPATH=${JARVISE_TRADER_ROOT} HERMES_UID=${HERMES_UID}",
+        # Docker drops a # line and keeps a pending \ continuation, so this is one ENV.
+        "ENV OTHER=1 \\\n# Dockerfile comment\n    HERMES_UID=${HERMES_UID}",
+        "ENV OTHER=1 \\\n\n    HERMES_GID=${HERMES_GID}",
     )
     for block in blocks:
         mutated = _insert_before_copy(text, block)
