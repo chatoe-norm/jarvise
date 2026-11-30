@@ -1065,6 +1065,17 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
             "Input decimals keep ACCOUNT_SNAPSHOT_MAX_DECIMAL_EXP."
         ),
     ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_FETCH_SPREAD_MS",
+        5000,
+        0,
+        120_000,
+        "ms",
+        note=(
+            "Largest allowed span across account-snapshot section fetch times. "
+            "A wider span is incomplete. The snapshot file mode is not a catalog setting."
+        ),
+    ),
 )
 
 

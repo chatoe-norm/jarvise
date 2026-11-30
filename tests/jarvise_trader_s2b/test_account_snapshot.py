@@ -56,6 +56,7 @@ def _position(**overrides: object) -> dict[str, object]:
         "markPrice": "50100",
         "liquidationPrice": "40000",
         "isolatedMargin": "100",
+        "isolatedWallet": "100",
         "positionSide": "BOTH",
         "marginAsset": "USDT",
         "updateTime": 1,

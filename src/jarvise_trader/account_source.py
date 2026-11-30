@@ -16,6 +16,23 @@ required section. ``assist_exchange_stop`` is not a coverage source.
 ``priceProtect`` is not coverage. A missing key, bool ``False``, and the
 strings ``false`` and ``FALSE`` are unprotected. Bool ``True``, a true
 string, or any other present value makes that row unknown.
+
+``closePosition`` and ``reduceOnly`` are absent, valid, or invalid.
+``jarvise_assist`` reads them as JSON bools and as ``true`` / ``false``
+strings (``execute.py`` sends the string ``true``). Numbers, blanks, and
+any other present value are invalid. Invalid flags are not false.
+
+``AccountPosition.isolated_margin`` is the conservative isolated
+commitment. For an isolated position it is the verified ``isolatedWallet``
+(wallet collateral, not unrealized PnL), or the larger of that wallet and
+``isolatedMargin`` when both are present. A missing or invalid wallet is
+unknown commitment. S3 then treats the position as unknown risk. Cross
+positions still store parsed ``isolatedMargin`` only.
+
+Section fetch times wider than ``ACCOUNT_SNAPSHOT_MAX_FETCH_SPREAD_MS``
+are ``fetch_spread``. An optional second order read must match the first
+working-order identity, state, and quantity, and the position read must
+sit between the two order reads.
 """
 
 from __future__ import annotations
@@ -39,7 +56,10 @@ from jarvise_trader.account_snapshot import (
     _limits,
     _parse_decimal,
     _public_data_reason,
+    _reread_window_ok,
     _reserved_margin,
+    _spread_exceeds,
+    _spread_stamps,
     bind_snapshot_limits,
 )
 from jarvise_trader.account_snapshot import (
@@ -88,6 +108,15 @@ class _Kind(Enum):
     UNKNOWN = "unknown"
 
 
+class _Flag(Enum):
+    """Parsed ``closePosition`` or ``reduceOnly``. Absent is not false."""
+
+    ABSENT = "absent"
+    TRUE = "true"
+    FALSE = "false"
+    INVALID = "invalid"
+
+
 @dataclass(frozen=True, slots=True)
 class OrderClass:
     """How one reconciled order row counts toward the book."""
@@ -104,8 +133,8 @@ class _Facts:
     symbol: str | None
     book_side: str | None
     otype: str | None
-    reduce_only: bool
-    close_position: bool
+    reduce_only: _Flag
+    close_position: _Flag
     position_side: str | None
     position_side_present: bool
     orig: Decimal | None
@@ -189,6 +218,10 @@ def build_account_snapshot(
     maintenance_margin_rate: float | None = None,
     liquidation_fee_rate: float | None = None,
     new_margin_mode: str | None = None,
+    open_order_rows_after: Sequence[Mapping[str, object]] | None = None,
+    algo_order_rows_after: Sequence[Mapping[str, object]] | None = None,
+    open_orders_after_ms: int | None = None,
+    algo_orders_after_ms: int | None = None,
     settings: TraderSettings | None = None,
 ) -> AccountSnapshotBuild:
     """Derive one snapshot. A missing USDT balance publishes nothing.
@@ -216,6 +249,10 @@ def build_account_snapshot(
                 maintenance_margin_rate=maintenance_margin_rate,
                 liquidation_fee_rate=liquidation_fee_rate,
                 new_margin_mode=new_margin_mode,
+                open_order_rows_after=open_order_rows_after,
+                algo_order_rows_after=algo_order_rows_after,
+                open_orders_after_ms=open_orders_after_ms,
+                algo_orders_after_ms=algo_orders_after_ms,
                 settings=loaded,
             )
     except SnapshotNumberError:
@@ -242,6 +279,10 @@ def _build_with_limits(
     maintenance_margin_rate: float | None = None,
     liquidation_fee_rate: float | None = None,
     new_margin_mode: str | None = None,
+    open_order_rows_after: Sequence[Mapping[str, object]] | None = None,
+    algo_order_rows_after: Sequence[Mapping[str, object]] | None = None,
+    open_orders_after_ms: int | None = None,
+    algo_orders_after_ms: int | None = None,
     settings: TraderSettings | None = None,
 ) -> AccountSnapshotBuild:
     loaded = require_settings(settings)
@@ -319,15 +360,37 @@ def _build_with_limits(
     if tables["algo_orders"] is None:
         reasons.append("missing_algo_orders")
     settled = _settle_orders(working)
+    reread = _sandwich(
+        open_order_rows_after,
+        algo_order_rows_after,
+        open_orders_after_ms,
+        algo_orders_after_ms,
+        written_at_ms,
+        cap,
+    )
+    if isinstance(reread, str):
+        return _unusable(reread)
     judged = tuple((row, _classify_order(row, opened)) for row in settled)
     for _row, verdict in judged:
         if verdict.kind is _Kind.UNKNOWN:
             reasons.extend(verdict.reasons)
+    if reread is not None and not _orders_same(settled, reread.orders):
+        reasons.append("orders_changed")
+    crossed = _crossed_symbols(judged, opened)
+    if crossed:
+        reasons.append("conflicting_order")
+    section_flags = {name: tables[name] is not None for name in SECTION_NAMES}
+    reread_pair = None if reread is None else (reread.open_ms, reread.algo_ms)
+    spread = catalog_int(loaded, "ACCOUNT_SNAPSHOT_MAX_FETCH_SPREAD_MS")
+    if _spread_exceeds(_spread_stamps(section_flags, times, reread_pair), spread):
+        reasons.append("fetch_spread")
+    if reread_pair is not None and not _reread_window_ok(times, reread_pair):
+        reasons.append("order_window")
     pending = _pending(judged, configs)
     position_rows_out: list[dict[str, object]] = []
     if tables["positions"] is not None:
         for position in opened:
-            stop, stop_qty, close_position, cover_reasons = _coverage(position, judged)
+            stop, stop_qty, close_position, cover_reasons = _coverage(position, judged, crossed)
             reasons.extend(cover_reasons)
             position_rows_out.append(
                 _position_dict(position, (stop, stop_qty, close_position), times["positions"])
@@ -358,6 +421,9 @@ def _build_with_limits(
         "maintenance_margin_rate": None if maintenance is None else _text(maintenance),
         "liquidation_fee_rate": None if status.liquidation_fee is None else _text(status.liquidation_fee),
         "new_margin_mode": status.new_margin_mode,
+        "order_reread_ms": None
+        if reread_pair is None
+        else {"algo_orders": reread_pair[1], "open_orders": reread_pair[0]},
     }
     return AccountSnapshotBuild(document, "ok" if complete else "incomplete")
 
@@ -692,9 +758,6 @@ def _one_position(row: Mapping[str, object], configs: Mapping[str, _Config]) -> 
     liquidation = _optional_positive(row, "liquidationPrice", blank_ok=True)
     if isinstance(liquidation, str):
         return "bad_position"
-    isolated = _optional_non_negative(row, "isolatedMargin")
-    if isinstance(isolated, str):
-        return "bad_position"
     position_side, side_reason = _position_side(row)
     if position_side == "bad":
         return "bad_position"
@@ -703,6 +766,9 @@ def _one_position(row: Mapping[str, object], configs: Mapping[str, _Config]) -> 
         return "bad_position"
     leverage, leverage_reason = _resolve_leverage(row, configs.get(symbol))
     mode, mode_reason = _resolve_mode(row, configs.get(symbol))
+    isolated = _isolated_commitment(row, mode)
+    if isinstance(isolated, str):
+        return "bad_position"
     reasons = tuple(
         reason for reason in (side_reason, asset_reason, leverage_reason, mode_reason) if reason is not None
     )
@@ -739,13 +805,43 @@ def _optional_positive(
     return number
 
 
-def _optional_non_negative(row: Mapping[str, object], key: str) -> Decimal | None | str:
+def _non_negative_state(row: Mapping[str, object], key: str) -> tuple[str, Decimal | None]:
     if key not in row or _blank(row.get(key)):
-        return None
+        return "missing", None
     number = _decimal(row.get(key))
     if number is None or number < 0:
+        return "bad", None
+    return "value", number
+
+
+def _isolated_commitment(row: Mapping[str, object], mode: str | None) -> Decimal | None | str:
+    """Value stored in ``AccountPosition.isolated_margin``.
+
+    S3 reserves the larger of ``qty * entry / leverage`` and this field for
+    an isolated position, and ignores the field on a cross position. This
+    builder therefore stores the conservative isolated collateral here:
+    verified ``isolatedWallet`` (wallet collateral, unrealized PnL
+    excluded). When ``isolatedMargin`` is also present and valid, the
+    stored figure is the larger of the two. A missing or invalid wallet
+    stores ``None``, which S3 treats as unknown risk. A present
+    ``isolatedMargin`` that is not a non-negative decimal is ``bad`` and
+    publishes nothing. Cross and unresolved modes keep parsed
+    ``isolatedMargin`` only.
+    """
+    margin_state, margin = _non_negative_state(row, "isolatedMargin")
+    if margin_state == "bad":
         return "bad"
-    return number
+    if mode != "isolated":
+        return margin
+    wallet_state, wallet = _non_negative_state(row, "isolatedWallet")
+    if wallet_state != "value":
+        return None
+    wallet = cast(Decimal, wallet)
+    if margin is None:
+        return wallet
+    if _cmp(wallet, margin) >= 0:
+        return wallet
+    return margin
 
 
 def _position_side(row: Mapping[str, object]) -> tuple[str, str | None]:
@@ -988,14 +1084,38 @@ def _price_protect_token(row: Mapping[str, object]) -> str:
     return "bad:" + type(raw).__name__ + ":" + repr(raw)
 
 
-def _truthy(value: object) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        return value == 1
-    if isinstance(value, str):
-        return value.strip().lower() in {"1", "true"}
-    return False
+def _flag(row: Mapping[str, object], key: str) -> _Flag:
+    """Parse ``closePosition`` or ``reduceOnly`` as absent, valid, or invalid.
+
+    ``jarvise_assist`` accepts JSON bools and the strings ``true`` and
+    ``false`` (``execute.py`` sends ``reduceOnly`` as the string ``true``;
+    ``order_lines.close_position_flag`` and ``futures._close_position_true``
+    treat a true string as true). Case-insensitive ``true`` / ``false`` are
+    valid here. They are not stripped. ``1``, blanks, ``None``, numbers,
+    and any other present value are invalid, not false.
+    """
+    if key not in row:
+        return _Flag.ABSENT
+    raw = row.get(key)
+    if raw is True:
+        return _Flag.TRUE
+    if raw is False:
+        return _Flag.FALSE
+    if isinstance(raw, str):
+        token = raw.casefold()
+        if token == "true":
+            return _Flag.TRUE
+        if token == "false":
+            return _Flag.FALSE
+    return _Flag.INVALID
+
+
+def _on(flag: _Flag) -> bool:
+    return flag is _Flag.TRUE
+
+
+def _off(flag: _Flag) -> bool:
+    return flag is _Flag.ABSENT or flag is _Flag.FALSE
 
 
 def _farthest(entry: Decimal, side: str, prices: Sequence[Decimal]) -> Decimal | None:
@@ -1074,12 +1194,19 @@ def _parse_order(row: Mapping[str, object], seen_ms: int, source: str) -> _Facts
         entry_price = None
     if executed_state == "bad":
         executed = None
+    parsed_type = otype if type_state == "value" and isinstance(otype, str) else None
+    reduce_only = _flag(row, "reduceOnly")
+    close_position = _flag(row, "closePosition")
+    if reduce_only is _Flag.INVALID or close_position is _Flag.INVALID:
+        shape_bad = True
+    if _extra_shape(row, source, parsed_type):
+        shape_bad = True
     return _Facts(
         symbol=symbol,
         book_side=book_side,
-        otype=otype if type_state == "value" and isinstance(otype, str) else None,
-        reduce_only=_truthy(row.get("reduceOnly")),
-        close_position=_truthy(row.get("closePosition")),
+        otype=parsed_type,
+        reduce_only=reduce_only,
+        close_position=close_position,
         position_side=position_side,
         position_side_present=side_state == "present",
         orig=orig,
@@ -1171,9 +1298,9 @@ def _allow_hit(row: _Facts) -> _Allow | None:
     for rule in _ALLOW:
         if row.source != rule.source or row.otype != rule.otype or row.status not in rule.statuses:
             continue
-        if rule.role == "protective" and (row.reduce_only or row.close_position):
+        if rule.role == "protective" and (_on(row.reduce_only) or _on(row.close_position)):
             return rule
-        if rule.role == "entry" and not row.reduce_only and not row.close_position:
+        if rule.role == "entry" and _off(row.reduce_only) and _off(row.close_position):
             return rule
     return None
 
@@ -1216,9 +1343,9 @@ def _unknown_reasons(row: _Facts) -> tuple[str, ...]:
         row.status not in _ACTIVE_STATUSES and row.status not in _terminal_set(row.source)
     ):
         reasons.append("unknown_order_state")
-    if row.close_position and row.otype != "STOP_MARKET":
+    if _on(row.close_position) and row.otype != "STOP_MARKET":
         reasons.append("unknown_order_shape")
-    if row.otype in _ENTRY_TYPES and (row.reduce_only or row.close_position):
+    if row.otype in _ENTRY_TYPES and (_on(row.reduce_only) or _on(row.close_position)):
         reasons.append("unknown_order_shape")
     if row.qty_state in {"missing", "over"} or (
         row.executed_state == "positive" and row.source == "algo_orders"
@@ -1228,7 +1355,7 @@ def _unknown_reasons(row: _Facts) -> tuple[str, ...]:
         reasons.append("unknown_order_shape")
     if (
         row.otype == "STOP_MARKET"
-        and (row.reduce_only or row.close_position)
+        and (_on(row.reduce_only) or _on(row.close_position))
         and row.trigger_state != "value"
     ):
         reasons.append("unknown_stop_trigger")
@@ -1250,8 +1377,11 @@ def _protective_class(row: _Facts, book: Sequence[_Opened]) -> OrderClass:
         return _unknown(("missing_order_identity",), looking)
     if not any(_closes(row, position) for position in book):
         return _unknown(("unknown_order_shape",), looking)
+    whole = _on(row.close_position)
+    if whole and _close_all_exhausted(row):
+        return _unknown(("unknown_order_qty",), looking)
     kind = _Kind.PROTECTIVE_ALGO if row.source == "algo_orders" else _Kind.PROTECTIVE_REGULAR
-    return OrderClass(kind, (), _remaining_of(row), row.close_position, False)
+    return OrderClass(kind, (), _remaining_of(row), whole, False)
 
 
 def _entry_class(row: _Facts) -> OrderClass:
@@ -1304,12 +1434,28 @@ def _remaining_of(row: _Facts) -> Decimal:
     return _exact_sub(orig, cast(Decimal, row.executed))
 
 
+def _close_all_exhausted(row: _Facts) -> bool:
+    """True when a close-all row does not still have working quantity.
+
+    The whole-position rule needs ``NEW`` with executed quantity 0, or
+    ``PARTIALLY_FILLED`` with ``0 < executedQty < origQty``. ``NEW`` is
+    already rejected by the quantity checks unless executed quantity is 0
+    (regular) or absent/zero (algo). A partial fill that has executed the
+    original quantity, or more, is not cover.
+    """
+    if row.status != "PARTIALLY_FILLED":
+        return False
+    executed = cast(Decimal, row.executed)
+    orig = cast(Decimal, row.orig)
+    return _cmp(executed, orig) >= 0
+
+
 def _looks_protective(row: _Facts, book: Sequence[_Opened]) -> bool:
     if row.symbol is None or not any(position.symbol == row.symbol for position in book):
         return False
-    if row.close_position or row.otype in _STOP_LIKE:
+    if row.close_position is _Flag.TRUE or row.close_position is _Flag.INVALID:
         return True
-    return False
+    return row.otype in _STOP_LIKE
 
 
 def _closes(row: _Facts, position: _Opened) -> bool:
@@ -1342,7 +1488,7 @@ def _settle_orders(orders: Sequence[_Facts]) -> tuple[_Facts, ...]:
             replace(
                 group[0],
                 conflict=True,
-                close_position=False,
+                close_position=_Flag.FALSE,
                 orig=None,
                 executed=None,
                 qty_state="missing",
@@ -1382,11 +1528,164 @@ def _same_facts(left: _Facts, right: _Facts) -> bool:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _Reread:
+    orders: tuple[_Facts, ...]
+    open_ms: int
+    algo_ms: int
+
+
+def _sandwich(
+    open_rows: Sequence[Mapping[str, object]] | None,
+    algo_rows: Sequence[Mapping[str, object]] | None,
+    open_ms: int | None,
+    algo_ms: int | None,
+    written_at_ms: int,
+    cap: int,
+) -> _Reread | None | str:
+    """Parse the optional second order read. ``None`` means it was not supplied."""
+    pieces = (open_rows, algo_rows, open_ms, algo_ms)
+    if all(piece is None for piece in pieces):
+        return None
+    if any(piece is None for piece in pieces):
+        return "bad_time"
+    open_clock = _after_clock(open_ms, written_at_ms)
+    if isinstance(open_clock, str):
+        return open_clock
+    algo_clock = _after_clock(algo_ms, written_at_ms)
+    if isinstance(algo_clock, str):
+        return algo_clock
+    opened = _as_rows(open_rows)
+    if isinstance(opened, str):
+        return opened
+    algos = _as_rows(algo_rows)
+    if isinstance(algos, str):
+        return algos
+    if len(opened) > cap or len(algos) > cap:
+        return "too_many_rows"
+    parsed = _parse_orders(
+        opened,
+        algos,
+        {"open_orders": open_clock, "algo_orders": algo_clock},
+    )
+    return _Reread(_settle_orders(parsed), open_clock, algo_clock)
+
+
+def _after_clock(stamp: object, written_at_ms: int) -> int | str:
+    if isinstance(stamp, bool) or not isinstance(stamp, int) or stamp < 0:
+        return "bad_time"
+    if stamp > written_at_ms:
+        return "future_time"
+    return stamp
+
+
+def _orders_same(left: Sequence[_Facts], right: Sequence[_Facts]) -> bool:
+    return _working_keys(left) == _working_keys(right)
+
+
+def _working_keys(rows: Sequence[_Facts]) -> tuple[tuple[object, ...], ...]:
+    keys = [key for row in rows if (key := _working_key(row)) is not None]
+    return tuple(sorted(keys, key=repr))
+
+
+def _working_key(row: _Facts) -> tuple[object, ...] | None:
+    """Identity plus parsed state and quantity. Terminal rows are not working."""
+    if _is_terminal(row):
+        return None
+    return (
+        row.source,
+        row.identity,
+        row.symbol,
+        row.book_side,
+        row.otype,
+        row.status,
+        row.status_state,
+        row.qty_state,
+        None if row.orig is None else _text(row.orig),
+        row.executed_state,
+        None if row.executed is None else _text(row.executed),
+        row.reduce_only.value,
+        row.close_position.value,
+        row.trigger_state,
+        None if row.trigger is None else _text(row.trigger),
+        row.entry_state,
+        None if row.entry_price is None else _text(row.entry_price),
+        row.price_protect,
+        row.shape_bad,
+        row.alias_conflict,
+        row.conflict,
+        row.type_state,
+        row.position_side,
+        row.position_side_present,
+    )
+
+
+def _crossed_symbols(
+    judged: Sequence[tuple[_Facts, OrderClass]],
+    book: Sequence[_Opened],
+) -> frozenset[str]:
+    """Symbols with protective-looking rows in both order books."""
+    books: dict[str, set[str]] = {}
+    for order, verdict in judged:
+        if order.symbol is None or verdict.kind is _Kind.TERMINAL:
+            continue
+        if not _looks_protective(order, book):
+            continue
+        books.setdefault(order.symbol, set()).add(order.source)
+    return frozenset(
+        symbol for symbol, sources in books.items() if "open_orders" in sources and "algo_orders" in sources
+    )
+
+
+_TRAILING_KEYS = ("activatePrice", "callbackRate", "priceRate")
+
+
+def _extra_shape(row: Mapping[str, object], source: str, otype: str | None) -> bool:
+    """True when a present field makes the row an unknown shape."""
+    if _time_in_force_gtd(row) or _nonzero_good_till(row):
+        return True
+    if otype in _STOP_LIKE and _trailing_present(row):
+        return True
+    return source == "algo_orders" and otype in _STOP_LIKE and _algo_type_rejected(row)
+
+
+def _time_in_force_gtd(row: Mapping[str, object]) -> bool:
+    raw = row.get("timeInForce")
+    return isinstance(raw, str) and raw.strip().upper() == "GTD"
+
+
+def _nonzero_good_till(row: Mapping[str, object]) -> bool:
+    if "goodTillDate" not in row:
+        return False
+    return not _blank_or_zero(row.get("goodTillDate"))
+
+
+def _trailing_present(row: Mapping[str, object]) -> bool:
+    for key in _TRAILING_KEYS:
+        if key not in row:
+            continue
+        if _blank_or_zero(row.get(key)):
+            continue
+        return True
+    return False
+
+
+def _algo_type_rejected(row: Mapping[str, object]) -> bool:
+    """Algo protective rows may omit ``algoType`` or set it to ``CONDITIONAL``."""
+    if "algoType" not in row:
+        return False
+    raw = row.get("algoType")
+    if not isinstance(raw, str):
+        return True
+    return raw.strip().upper() != "CONDITIONAL"
+
+
 def _coverage(
     position: _Opened,
     judged: Sequence[tuple[_Facts, OrderClass]],
+    crossed: frozenset[str],
 ) -> tuple[Decimal | None, Decimal | None, bool, tuple[str, ...]]:
-    blocked = any(
+    blocked = position.symbol in crossed or any(
         verdict.kind is _Kind.UNKNOWN and verdict.protective_looking and order.symbol == position.symbol
         for order, verdict in judged
     )

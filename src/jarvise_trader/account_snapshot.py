@@ -11,6 +11,12 @@ does not make a book complete. Staleness stays in ``assess_account``.
 
 No function in this module reads the process environment. Failures are
 reason codes. Messages and ``repr`` do not include file bytes.
+
+The snapshot file mode is ``SNAPSHOT_FILE_MODE`` (``0o640``): owner read
+and write, group read for the Hermes reader group. It is a permission
+constant, not a catalog setting. World read and world write are refused.
+``ACCOUNT_SNAPSHOT_MAX_FETCH_SPREAD_MS`` is the catalog span for section
+fetch times. A wider span is ``fetch_spread``.
 """
 
 from __future__ import annotations
@@ -39,6 +45,8 @@ ACCOUNT_SNAPSHOT_SCHEMA = "jarvise.hermes.account_snapshot"
 ACCOUNT_SNAPSHOT_VERSION = 1
 ACCOUNT_SNAPSHOT_NAME = "account_snapshot.json"
 DEFAULT_SNAPSHOT_DIR = Path("data/hermes")
+# Permission bits, not a tunable quantity. Owner read/write, group read.
+SNAPSHOT_FILE_MODE = 0o640
 
 SECTION_NAMES: tuple[str, ...] = (
     "balance",
@@ -61,6 +69,7 @@ _TOP_KEYS: frozenset[str] = frozenset(
         "liquidation_fee_rate",
         "maintenance_margin_rate",
         "new_margin_mode",
+        "order_reread_ms",
         "orders_complete",
         "pause_active",
         "pause_reason",
@@ -129,6 +138,9 @@ INCOMPLETE_REASONS: frozenset[str] = frozenset(
         "unknown_order_state",
         "unverified_stop_type",
         "conflicting_alias",
+        "fetch_spread",
+        "orders_changed",
+        "order_window",
     }
 )
 _ASCII_DIGITS = re.compile(r"[0-9]+")
@@ -360,6 +372,7 @@ class _SnapshotDoc:
     orders_complete: bool
     complete: bool
     block_reason: str | None
+    order_reread_ms: tuple[int, int] | None
 
 
 def default_snapshot_dir() -> Path:
@@ -372,25 +385,29 @@ def write_account_snapshot(
     directory: str | Path,
     *,
     settings: TraderSettings | None = None,
+    mode: int = SNAPSHOT_FILE_MODE,
 ) -> Path:
     """Atomically replace ``account_snapshot.json`` in ``directory``.
 
     The temp file is created beside the destination through a directory
-    descriptor, flushed, and moved with ``os.replace``. A path named
-    ``jarvise.db`` and any symlink are refused. This function does not
-    change the resulting file mode.
+    descriptor, flushed, and moved with ``os.replace``. ``mode`` is passed
+    to ``os.open`` and then applied again with ``os.fchmod`` so the process
+    umask cannot widen or narrow it. The default is ``SNAPSHOT_FILE_MODE``.
+    A path named ``jarvise.db`` and any symlink are refused.
     """
     if not isinstance(document, Mapping):
         raise AccountSnapshotError("bad_type")
+    checked = _snapshot_mode(mode)
     loaded = _settings(settings)
     with bind_snapshot_limits(loaded):
-        return _write_bound(document, directory, loaded)
+        return _write_bound(document, directory, loaded, checked)
 
 
 def _write_bound(
     document: Mapping[str, object],
     directory: str | Path,
     loaded: TraderSettings,
+    mode: int,
 ) -> Path:
     try:
         parsed, reason = _validate(document, loaded, now_ms=None)
@@ -421,14 +438,18 @@ def _write_bound(
         if state == "blocked":
             raise AccountSnapshotError("write_failed")
         temporary = ".account-snapshot." + os.urandom(8).hex() + ".tmp"
-        _write_temp(dirfd, temporary, payload)
+        _write_temp(dirfd, temporary, payload, mode)
         os.replace(
             temporary,
             ACCOUNT_SNAPSHOT_NAME,
             src_dir_fd=dirfd,
             dst_dir_fd=dirfd,
         )
-        os.fsync(dirfd)
+        temporary = ""
+        try:
+            os.fsync(dirfd)
+        except OSError:
+            raise AccountSnapshotError("dir_sync_failed") from None
     except AccountSnapshotError:
         _unlink_at(dirfd, temporary)
         raise
@@ -642,10 +663,11 @@ def _open_nofollow(
     return opened, info.st_size, None
 
 
-def _write_temp(dirfd: int, name: str, payload: bytes) -> None:
+def _write_temp(dirfd: int, name: str, payload: bytes, mode: int) -> None:
     flags = _flag_mask("O_WRONLY", "O_CREAT", "O_EXCL", "O_NOFOLLOW")
-    opened = os.open(name, flags, 0o666, dir_fd=dirfd)
+    opened = os.open(name, flags, mode, dir_fd=dirfd)
     try:
+        os.fchmod(opened, mode)
         view = payload
         while view:
             wrote = os.write(opened, view)
@@ -782,7 +804,8 @@ def _validate(
         rows = payload.get(key)
         if isinstance(rows, list) and len(rows) > cap:
             return None, "too_many_rows"
-    return _interpret(payload, now_ms=now_ms)
+    spread_ms = catalog_int(settings, "ACCOUNT_SNAPSHOT_MAX_FETCH_SPREAD_MS")
+    return _interpret(payload, now_ms=now_ms, spread_ms=spread_ms)
 
 
 def _scan(node: object, depth: int) -> str | None:
@@ -812,6 +835,7 @@ def _interpret(
     payload: Mapping[str, object],
     *,
     now_ms: int | None,
+    spread_ms: int,
 ) -> tuple[_SnapshotDoc | None, str]:
     written, problem = _millis(payload.get("written_at_ms"))
     if problem is not None or written is None:
@@ -876,7 +900,10 @@ def _interpret(
     mode, problem = _margin_mode(payload.get("new_margin_mode"))
     if problem is not None:
         return None, problem
-    recomputed = _recompute_reasons(reasons, positions)
+    reread, problem = _parse_reread(payload.get("order_reread_ms"), written, now_ms)
+    if problem is not None:
+        return None, problem
+    recomputed = _recompute_reasons(reasons, positions, sections, fetched, reread, spread_ms)
     as_of_used = min([as_of, *fetched.values()])
     equity_used = min(equity_ms, fetched["balance"]) if sections["balance"] else equity_ms
     orders_complete = sections["open_orders"] and sections["algo_orders"]
@@ -905,6 +932,7 @@ def _interpret(
         orders_complete=orders_complete,
         complete=complete,
         block_reason=block,
+        order_reread_ms=reread,
     )
     return document, "ok" if complete else "incomplete"
 
@@ -1184,8 +1212,95 @@ def _stop_qty_covers(position: _PositionDoc) -> bool:
     return _cmp(stop_qty, position.qty) >= 0
 
 
-def _recompute_reasons(reasons: tuple[str, ...], positions: Sequence[_PositionDoc]) -> set[str]:
+def _snapshot_mode(mode: object) -> int:
+    """Accept owner read/write and refuse world read or world write."""
+    if isinstance(mode, bool) or not isinstance(mode, int):
+        raise AccountSnapshotError("bad_mode")
+    if mode < 0 or mode > 0o777:
+        raise AccountSnapshotError("bad_mode")
+    if mode & 0o006:
+        raise AccountSnapshotError("bad_mode")
+    if (mode & 0o600) != 0o600:
+        raise AccountSnapshotError("bad_mode")
+    return mode
+
+
+def _parse_reread(
+    raw: object,
+    written: int,
+    now_ms: int | None,
+) -> tuple[tuple[int, int] | None, str | None]:
+    """Read the optional second order-fetch times. Order ids are not stored."""
+    if raw is None:
+        return None, None
+    if not isinstance(raw, Mapping):
+        return None, "bad_type"
+    if set(raw) != {"open_orders", "algo_orders"}:
+        if set(raw) - {"open_orders", "algo_orders"}:
+            return None, "unknown_field"
+        return None, "bad_document"
+    open_ms, problem = _millis(raw.get("open_orders"))
+    if problem is not None:
+        return None, problem
+    algo_ms, problem = _millis(raw.get("algo_orders"))
+    if problem is not None:
+        return None, problem
+    open_at = cast(int, open_ms)
+    algo_at = cast(int, algo_ms)
+    if _too_late(open_at, written, now_ms) or _too_late(algo_at, written, now_ms):
+        return None, "future_time"
+    return (open_at, algo_at), None
+
+
+def _spread_stamps(
+    sections: Mapping[str, bool],
+    fetched: Mapping[str, int],
+    reread: tuple[int, int] | None,
+) -> list[int]:
+    """Fetch times that must sit inside the catalog spread.
+
+    Required sections count when they were supplied. Symbol config and
+    leverage brackets count only when the caller supplied them. A second
+    order read counts too.
+    """
+    stamps: list[int] = []
+    for name in ("balance", "positions", "open_orders", "algo_orders", "symbol_config", "leverage_brackets"):
+        if sections.get(name):
+            stamps.append(fetched[name])
+    if reread is not None:
+        stamps.extend(reread)
+    return stamps
+
+
+def _spread_exceeds(stamps: Sequence[int], limit: int) -> bool:
+    if len(stamps) < 2:
+        return False
+    return max(stamps) - min(stamps) > limit
+
+
+def _reread_window_ok(fetched: Mapping[str, int], reread: tuple[int, int]) -> bool:
+    """True when the position read sits between the two order reads."""
+    if any(name not in fetched for name in ("open_orders", "algo_orders", "positions")):
+        return False
+    start = max(fetched["open_orders"], fetched["algo_orders"])
+    end = min(reread)
+    position = fetched["positions"]
+    return start <= position <= end
+
+
+def _recompute_reasons(
+    reasons: tuple[str, ...],
+    positions: Sequence[_PositionDoc],
+    sections: Mapping[str, bool],
+    fetched: Mapping[str, int],
+    reread: tuple[int, int] | None,
+    spread_ms: int,
+) -> set[str]:
     found = set(reasons)
+    if _spread_exceeds(_spread_stamps(sections, fetched, reread), spread_ms):
+        found.add("fetch_spread")
+    if reread is not None and not _reread_window_ok(fetched, reread):
+        found.add("order_window")
     for position in positions:
         if position.position_side is None:
             found.add("missing_position_side")
@@ -1310,6 +1425,12 @@ def _canonical_bytes(document: _SnapshotDoc) -> bytes:
             None if document.liquidation_fee_rate is None else _text(document.liquidation_fee_rate)
         ),
         "new_margin_mode": document.new_margin_mode,
+        "order_reread_ms": None
+        if document.order_reread_ms is None
+        else {
+            "algo_orders": document.order_reread_ms[1],
+            "open_orders": document.order_reread_ms[0],
+        },
     }
     text = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     return text.encode("utf-8")

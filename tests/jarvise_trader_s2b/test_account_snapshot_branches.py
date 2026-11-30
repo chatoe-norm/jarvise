@@ -153,6 +153,7 @@ def test_position_rows_fail_closed_or_skip_flat() -> None:
                 markPrice="",
                 liquidationPrice="0",
                 isolatedMargin="",
+                isolatedWallet="",
                 positionSide="",
                 marginAsset="",
                 leverage="5",
@@ -362,15 +363,15 @@ def test_brackets_and_order_shapes() -> None:
     assert other_side.document["positions"][0]["stop"] is None
     closed = _build(
         open_order_rows=[
-            _stop(closePosition=1, reduceOnly=False, origQty="0", executedQty="0", stopPrice="45000")
+            _stop(closePosition=True, reduceOnly=False, origQty="0", executedQty="0", stopPrice="45000")
         ]
     )
     assert closed.document["positions"][0]["close_position"] is True
-    flags = _build(open_order_rows=[_stop(reduceOnly=0, closePosition="false", price="49000")])
+    flags = _build(open_order_rows=[_stop(reduceOnly=False, closePosition=False, price="49000")])
     assert flags.document["pending_orders"] == []
     assert flags.document["positions"][0]["stop"] is None
     assert "unknown_order_shape" in flags.document["incomplete_reasons"]
-    truthy = _build(open_order_rows=[_stop(reduceOnly=" TRUE ")])
+    truthy = _build(open_order_rows=[_stop(reduceOnly="TRUE")])
     assert truthy.document["positions"][0]["stop"] == "49000"
     ignored = _build(open_order_rows=[_stop(reduceOnly=2)])
     assert ignored.document["positions"][0]["stop"] is None
