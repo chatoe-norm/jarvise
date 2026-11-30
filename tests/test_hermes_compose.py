@@ -252,7 +252,9 @@ def test_vendored_mcp_serve_pin_and_init() -> None:
     assert "hermes_config_toolsets.py" in hermes
     tmpl = CONFIG_TMPL.read_text(encoding="utf-8")
     assert "fallback_providers: []" in tmpl
-    assert "dashboard:\n  enabled: false" in tmpl
+    assert "dashboard:\n  enabled: false" not in tmpl
+    assert "HERMES_DASHBOARD" in tmpl
+    assert "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD" in tmpl
     assert "mcp-serve" in tmpl
     assert 'default: ""' in tmpl
     assert "- skills" not in tmpl
@@ -286,6 +288,56 @@ def test_isolation_script_builds_custom_gateway_before_up() -> None:
     up_at = text.index("up -d hermes-egress hermes")
     assert build_at < up_at
     assert "import jarvise_trader" in text
+
+
+def test_hermes_dashboard_publishes_tailscale_only() -> None:
+    """Desktop remote gateway: prod binds Tailscale, base publishes nothing."""
+    text = COMPOSE.read_text(encoding="utf-8")
+    hermes = _service_block(text, "hermes")
+    assert "ports:" not in hermes
+    assert "traefik" not in hermes.lower()
+    assert "HERMES_DASHBOARD=${HERMES_DASHBOARD:-0}" in hermes
+    assert "HERMES_DASHBOARD_HOST=${HERMES_DASHBOARD_HOST:-0.0.0.0}" in hermes
+    assert "HERMES_DASHBOARD_PORT=${HERMES_DASHBOARD_PORT:-9119}" in hermes
+    assert "HERMES_DASHBOARD_BASIC_AUTH_USERNAME=${HERMES_DASHBOARD_BASIC_AUTH_USERNAME:-}" in hermes
+    assert "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=${HERMES_DASHBOARD_BASIC_AUTH_PASSWORD:-}" in hermes
+    assert "HERMES_DASHBOARD_BASIC_AUTH_SECRET=${HERMES_DASHBOARD_BASIC_AUTH_SECRET:-}" in hermes
+    assert (
+        "HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS=${HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS:-43200}" in hermes
+    )
+    # Interpolation only. Strip those lines, then no leftover assignment remains.
+    stripped = hermes
+    for line in (
+        "HERMES_DASHBOARD_BASIC_AUTH_USERNAME=${HERMES_DASHBOARD_BASIC_AUTH_USERNAME:-}",
+        "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=${HERMES_DASHBOARD_BASIC_AUTH_PASSWORD:-}",
+        "HERMES_DASHBOARD_BASIC_AUTH_SECRET=${HERMES_DASHBOARD_BASIC_AUTH_SECRET:-}",
+    ):
+        assert line in stripped
+        stripped = stripped.replace(line, "")
+    assert "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=" not in stripped
+    assert "HERMES_DASHBOARD_BASIC_AUTH_SECRET=" not in stripped
+
+    prod = PROD.read_text(encoding="utf-8")
+    prod_hermes = _service_block(prod, "hermes")
+    bind = (
+        "${TAILSCALE_IP:?Set TAILSCALE_IP to the VPS Tailscale IPv4}:"
+        "${HERMES_DASHBOARD_PORT:-9119}:${HERMES_DASHBOARD_PORT:-9119}"
+    )
+    assert bind in prod_hermes
+    assert "0.0.0.0" not in prod_hermes
+    assert "HERMES_DASHBOARD: ${HERMES_DASHBOARD:-1}" in prod_hermes
+    assert "traefik" not in prod_hermes.lower()
+    assert "8642" not in prod
+
+    env_ex = (ROOT / ".env.example").read_text(encoding="utf-8")
+    for name in (
+        "HERMES_DASHBOARD_BASIC_AUTH_USERNAME",
+        "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD",
+        "HERMES_DASHBOARD_BASIC_AUTH_SECRET",
+    ):
+        match = re.search(rf"^{name}=(.*)$", env_ex, re.M)
+        assert match is not None
+        assert match.group(1).strip() == ""
 
 
 def test_hermes_openrouter_key_is_not_the_shared_host_key() -> None:

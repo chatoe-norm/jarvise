@@ -530,7 +530,9 @@ services:
         JARVISE_TRADER_ROOT: ${JARVISE_TRADER_ROOT:-/opt/jarvise/src}
     image: jarvise-hermes:local
     restart: unless-stopped
-    # hermes_net → proxy only; hermes_api → adapter only. No public route, no host ports.
+    # hermes_net → proxy only; hermes_api → adapter only. No public route.
+    # Host publish of the dashboard is Tailscale-only, in docker-compose.prod.yml.
+    # This file publishes no host port (local isolation stays closed).
     networks: [hermes_net, hermes_api]
     # Wrap dispatch so vendored mcp-serve is copied/enabled before s6. Keep PID 1.
     entrypoint: ["/bin/sh", "/opt/jarvise/hermes-entrypoint.sh"]
@@ -555,6 +557,19 @@ services:
       - HERMES_PROVIDER=${HERMES_PROVIDER:-}
       - HERMES_MODEL=${HERMES_MODEL:-}
       - HERMES_HOME=/opt/data
+      # Dashboard s6 slot. Default off here so a profile start without the prod
+      # overlay does not open it. docker-compose.prod.yml defaults this to 1.
+      # Truthy values the image accepts: 1, true, yes.
+      - HERMES_DASHBOARD=${HERMES_DASHBOARD:-0}
+      # In-container bind. 0.0.0.0 is what makes a published port reachable.
+      # The host bind stays the Tailscale address in the prod overlay.
+      - HERMES_DASHBOARD_HOST=${HERMES_DASHBOARD_HOST:-0.0.0.0}
+      - HERMES_DASHBOARD_PORT=${HERMES_DASHBOARD_PORT:-9119}
+      # Names only. Values stay in the VPS .env. Empty is unset inside Hermes.
+      - HERMES_DASHBOARD_BASIC_AUTH_USERNAME=${HERMES_DASHBOARD_BASIC_AUTH_USERNAME:-}
+      - HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=${HERMES_DASHBOARD_BASIC_AUTH_PASSWORD:-}
+      - HERMES_DASHBOARD_BASIC_AUTH_SECRET=${HERMES_DASHBOARD_BASIC_AUTH_SECRET:-}
+      - HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS=${HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS:-43200}
       - HTTPS_PROXY=http://hermes-egress:8899
       - ALL_PROXY=http://hermes-egress:8899
       - NO_PROXY=

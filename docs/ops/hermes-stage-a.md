@@ -21,7 +21,7 @@ Status: **implementation only**. Production OpenClaw remains the digest producer
 
 `HERMES_PROVIDER` and `HERMES_MODEL` have no silent default. Empty values make `/ingest` return `503 provider_unconfigured`. `fallback_providers: []` in the template. Do not use `openrouter/openrouter/auto`. Hermes takes its provider credential from the host variable `JARVISE_HERMES_OPENROUTER_KEY`, which compose injects as `OPENROUTER_API_KEY` inside the `hermes` container only. Jobs and OpenClaw keep the shared `OPENROUTER_API_KEY`. The Hermes key does not fall back to that shared key, and it is not `JARVISE_HERMES_API_KEY` (the adapter↔gateway password). The owner caps the Hermes key on the OpenRouter account (intended cap $50). That cap is not a Jarvise runtime constant.
 
-**Config seeding:** a missing `data/hermes/gateway/config.yaml` is copied from `config/hermes/config.yaml.template`. An existing file is validated by `infra/docker/hermes_config_toolsets.py`: strip only an exact list item `skills` under `platform_toolsets.api_server` / `cli`, then require each set to be exactly `{web}`. Prefers `yaml.safe_load` when PyYAML is present (CI); the pinned Hermes image has no PyYAML, so a structural subset parser handles block/flow lists for those two keys only — it does **not** refuse merely because an unrelated nested `skills:` key exists, and it is not the old text-regex check. Unsafe toolsets (`terminal`, `file`, `skill_manage`, …) refuse start without rewriting. When already valid, the file bytes are left unchanged so model/provider/credential keys are stable.
+**Config seeding:** a missing `data/hermes/gateway/config.yaml` is copied from `config/hermes/config.yaml.template` by `infra/docker/init-hermes-plugins.sh`, and again by the image `stage2-hook.sh` `seed_one` only when the file is still missing. An existing file is not replaced from the template on deploy or on container start. `infra/docker/hermes_config_toolsets.py` then validates it: strip only an exact list item `skills` under `platform_toolsets.api_server` / `cli`, then require each set to be exactly `{web}`. Prefers `yaml.safe_load` when PyYAML is present (CI); the pinned Hermes image has no PyYAML, so a structural subset parser handles block/flow lists for those two keys only — it does **not** refuse merely because an unrelated nested `skills:` key exists, and it is not the old text-regex check. Unsafe toolsets (`terminal`, `file`, `skill_manage`, …) refuse start without rewriting. When already valid, the file bytes are left unchanged so model/provider/credential keys are stable. The image may still rewrite the file for a schema migration (`_config_version`). That migration is not a template render. The dashboard slot is compose env `HERMES_DASHBOARD`, not a key in this file. See [Hermes Desktop และค่าที่อยู่ถาวร](#hermes-desktop-และค่าที่อยู่ถาวร).
 
 ## Network shape (R1)
 
@@ -65,6 +65,7 @@ Completed runs without `runtime.provider` and `runtime.model` fail closed (`prov
 | Messaging / Telegram / Discord | Disabled |
 | Approvals / shell / terminal / file / orders | Disabled in template + MCP `--tools-only` |
 | Qdrant / jobs / web / Redis / ledger | No network path (internal Hermes nets only) |
+| Hermes dashboard (Desktop remote gateway) | Prod overlay publishes `${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}` only. Basic auth required. Base compose publishes no host port |
 | Host port 8642 | Not published (LearningYard owns `127.0.0.1:8642`) |
 | Cursor MCP | Opt-in SSH stdio example only (`scripts/hermes-mcp-stdio.ps1`) |
 
@@ -105,7 +106,7 @@ Stage A does **not** query production. Canonical cutover stays blocked until a l
 1. `wdpy` until CI/Deploy idle. Confirm Claude Stage B approval on the revised SHA.
 2. Refresh runtime SHA, health, free RAM, workflow IDs, universe (`jarvise universe show --json`), and shadow gate.
 3. Owner sets `JARVISE_HERMES_API_KEY`, `JARVISE_HERMES_INGEST_TOKEN`, `JARVISE_HERMES_OPENROUTER_KEY`, `HERMES_PROVIDER`, and `HERMES_MODEL` in VPS `.env` (agents report set/EMPTY only). `JARVISE_HERMES_OPENROUTER_KEY` is the separate Hermes OpenRouter key. It does not fall back to `OPENROUTER_API_KEY`.
-4. Start opt-in stack from merged code: `docker compose --profile hermes up -d` (with prod overlay on VPS).
+4. Start the opt-in stack from merged code by service name, with the prod overlay. Do not run a bare `docker compose --profile hermes up -d`. Name `hermes-egress`, then `hermes`, then `hermes-ingest`.
 5. Produce one pilot digest under `data/hermes/pilot-digests` only. Validate auth, timeout, tools, redeploy ownership.
 6. Quiesce only `jrvsNewsIngest0719`. Render/import Hermes workflow with `render-n8n-hermes-ingest.sh`; keep inactive until the writer is ready.
 7. Single writer: point adapter at the canonical digest directory, activate Hermes schedule, test one new slot without overwriting history.
@@ -125,7 +126,7 @@ If the owner approves an external web-search backend for Stage C, the owner revi
 
 `hermes` is built from `infra/docker/Dockerfile.hermes`. The runtime tag is `jarvise-hermes:local`. `FROM` is the linux/amd64 pin in the table above. The Dockerfile copies only `src/jarvise_trader` into `JARVISE_TRADER_ROOT` (default `/opt/jarvise/src`) and prepends that directory on `PYTHONPATH`. After a rebuild, `import jarvise_trader` is expected from `/opt/hermes/.venv/bin/python`. The copied tree is owned by `HERMES_UID`:`HERMES_GID` (default `10000`) and is world-readable. Compose still sets the entrypoint to `hermes-entrypoint.sh` and `command: ["gateway", "run"]`. The image does not change the process user, so s6 still starts as root and drops to `hermes`.
 
-Baking the library does not wire S4, does not enable trading, and does not require a `.env` change. `dashboard.enabled` stays `false`. The service publishes no host port, including `9119` and `8642`. `mem_limit` stays `3072m`. `hermes-ingest` and `hermes-egress` do not contain `jarvise_trader`.
+Baking the library does not wire S4, does not enable trading, and does not require a `.env` change. `mem_limit` stays `3072m`. `hermes-ingest` and `hermes-egress` do not contain `jarvise_trader`. The gateway publishes no host `8642` (LearningYard owns `127.0.0.1:8642`). The Desktop remote gateway is separate: prod compose publishes `${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}` and sets `HERMES_DASHBOARD` default `1`. Basic auth values stay in the VPS `.env`. This pin ignores a `dashboard.enabled` key.
 
 ### Deploy does not rebuild Hermes images
 
@@ -169,11 +170,43 @@ Verify:
 - Egress has the allowlist mount: `/config/hermes/connect-allowlist.json` is present.
 - Containers are healthy and RestartCount is not looping. Optionally run `scripts/hermes-isolation-check.sh` on a local throwaway project, never against the VPS project.
 - `JARVISE_LIVE_TRADING`, `JARVISE_QUICK_EXECUTE`, `JARVISE_ASSIST_REDUCE`, and `JARVISE_ASSIST_CANCEL_OWNER` are still off. `JARVISE_DIGEST_PRODUCER` is unset or empty.
-- Rendered gateway `dashboard.enabled` is still `false`.
-- LearningYard `127.0.0.1:8642` is untouched. Jarvise publishes no host `9119` and no host `8642`.
+- `GET http://${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}/api/status` returns `auth_required` true and `basic` in `auth_providers`. The public IPv4 and host `127.0.0.1` on that port do not connect.
+- LearningYard `127.0.0.1:8642` is untouched. Jarvise publishes no host `8642`.
 - `http://100.89.171.36:8080/healthz` is still 200 with `paper_only` true.
 
 Rollback: retag the image IDs recorded with `docker inspect --format '{{.Image}}'` for `jarvise-hermes-1`, `jarvise-hermes-egress-1`, and `jarvise-hermes-ingest-1` onto `jarvise-hermes:local`, `jarvise-hermes-egress:local`, and `jarvise-hermes-ingest:local`, then `up -d` the same three service names. Do not `down -v`.
+
+## Hermes Desktop และค่าที่อยู่ถาวร
+
+Hermes Desktop ต่อ remote gateway ที่ `http://<TAILSCALE_IP>:<HERMES_DASHBOARD_PORT>` (default พอร์ต `9119`). ลงชื่อเข้าใช้ด้วย basic auth. ค่านี้ไม่เปิด live, ไม่เปลี่ยน allowlist, และไม่แตะ LearningYard (`127.0.0.1:8642`).
+
+ไฟล์ไหนถูกเขียนตอน start:
+
+| ไฟล์ | ทุกครั้งที่ start | หมายเหตุ |
+| --- | --- | --- |
+| `config/hermes/config.yaml.template` | ไม่ถูก copy ทับของเดิม | `init-hermes-plugins.sh` และ image `seed_one` copy เข้า `data/hermes/gateway/config.yaml` เฉพาะตอนที่ไฟล์นั้นยังไม่มี |
+| `data/hermes/gateway/config.yaml` | ไม่ถูก render ใหม่จาก template | มีไฟล์แล้ว: `hermes_config_toolsets.py` ลบรายการ `skills` ใต้ `platform_toolsets.api_server` / `cli` เท่านั้น ถ้าชุดที่เหลือไม่ใช่ `{web}` จะ refuse start และไม่เขียนทับ. Image อาจ migrate schema (`_config_version`) ซึ่งไม่ใช่การ copy template |
+| `data/hermes/gateway/.env` | ไม่ถูกเขียนทับทั้งไฟล์ | seed เฉพาะตอนไม่มีไฟล์. ถ้ายังไม่มี `API_SERVER_KEY` ที่ไม่ว่าง image จะสร้างครั้งเดียว. Hermes โหลดไฟล์นี้แบบ override ดังนั้นค่าใน volume `.env` ชนะ env ของ container เมื่อชื่อเดียวกันมีทั้งสองที่ |
+| sessions, memories, SOUL.md, skills ที่เพิ่มเอง, cron | อยู่ใน volume | restart และ deploy ไม่ลบ |
+| bundled skills | sync จาก image ทุก boot | ของที่มากับ image อาจถูก sync ทับ. ของที่ผู้ใช้เพิ่มใน volume อยู่ต่อ |
+| `plugins/mcp-serve` | copy จาก vendor เมื่อ tree hash ไม่ตรง | ไม่ clone จาก GitHub |
+
+สวิตช์ dashboard ของ image นี้คือ env `HERMES_DASHBOARD` (`1` / `true` / `yes`) ในสคริปต์ s6 `dashboard/run`. พอร์ตและ bind ใน container คือ `HERMES_DASHBOARD_PORT` (default `9119`) และ `HERMES_DASHBOARD_HOST` (default `0.0.0.0`). คีย์ `dashboard.enabled` ใน yaml ไม่ถูกอ่าน. Bind `0.0.0.0` อยู่ใน container เพื่อให้พอร์ตที่ publish ต่อถึง process. ฝั่งโฮสต์เผยเฉพาะ `${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}:${HERMES_DASHBOARD_PORT:-9119}` ใน `docker-compose.prod.yml`. Base compose ไม่ publish พอร์ต และ default `HERMES_DASHBOARD` เป็น `0`.
+
+| ค่า | แก้ที่ไหน (template, compose, .env, Desktop) | อยู่ถาวรไหม | ถ้าจะเปลี่ยนถาวรต้องทำอะไร |
+| --- | --- | --- | --- |
+| เปิด dashboard (`HERMES_DASHBOARD`) | compose | ใช่ หลัง recreate `hermes` | default `0` ใน `docker-compose.yml`, default `1` ใน `docker-compose.prod.yml`. อย่าพึ่งปุ่มใน Desktop |
+| พอร์ต (`HERMES_DASHBOARD_PORT`) | compose (default `9119`) | ใช่ | ตั้งใน VPS `.env` ถ้าไม่ใช้ default แล้ว recreate เฉพาะบริการ `hermes` นอกช่วง `:14–:27` |
+| bind ใน container (`HERMES_DASHBOARD_HOST`) | compose (default `0.0.0.0`) | ใช่ | อย่าตั้งเป็น Tailscale IP ภายใน container เพราะ interface นั้นไม่อยู่ใน netns. การจำกัดเครือข่ายคือ publish ใน prod |
+| publish ฝั่งโฮสต์ | compose prod | ใช่ | เฉพาะ Tailscale IP. ห้าม `0.0.0.0` และห้าม public IPv4. ห้าม publish `8642` |
+| อายุ session (`HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS`) | compose (default `43200`) | ใช่ | ตั้งใน VPS `.env` แล้ว recreate `hermes` |
+| username, password, secret | VPS `.env` เท่านั้น | ใช่ จนกว่าจะแก้ `.env` | backup `.env` ก่อนแก้. compose อ้างชื่อตัวแปร. ห้ามใส่ค่าใน template หรือ git. ไฟล์ root-only นอก git tree เก็บสำเนาให้เจ้าของกรอกใน Desktop |
+| model, provider | template ว่างไว้. ค่าจริงคือ `HERMES_MODEL` / `HERMES_PROVIDER` ใน `.env` ผ่าน compose | env อยู่ถาวร. ค่าที่เขียนลง volume `config.yaml` ไม่ถูก template ทับ | อยากให้เครื่องใหม่ได้ค่าเดียวกัน: ใส่ใน `.env` (ไม่ใช่ Desktop) |
+| toolsets `web` only | template | ไฟล์ที่มีอยู่แล้วไม่ถูก copy ทับ. helper บังคับ `{web}` ทุก start | แก้ template สำหรับเครื่องใหม่. ไฟล์ที่มีอยู่ถูกตรวจทุก start อยู่แล้ว |
+| sessions, memories, skills ที่เพิ่มเอง | Desktop หรือไฟล์ใน volume | อยู่ถาวร | ไม่ต้องใส่ template. restart ไม่ลบ |
+| ค่าที่ Desktop เขียนลง `config.yaml` | Desktop เขียน volume | อยู่ถาวรข้าม restart และ deploy เพราะ template ไม่ทับไฟล์ที่มีอยู่ | ถ้าอยากให้ลงเครื่องใหม่ด้วย ให้ย้ายค่าที่ไม่ใช่ความลับเข้า template แล้ว commit. ความลับห้ามย้าย |
+
+Deploy (`vps-deploy.sh`) ไม่ได้ `--profile hermes` จึงไม่ recreate `hermes` เอง. การเปลี่ยน compose มีผลเมื่อมีคน recreate บริการ `hermes` โดยระบุชื่อ. ช่วง recreate ห้ามอยู่ `:14–:27` Asia/Bangkok.
 
 ## Rollback
 
@@ -196,7 +229,7 @@ Order:
 - [ ] Claude Stage B approval on the PR
 - [ ] Explicit owner cutover / `fdpy` instruction for Stage C
 - [ ] If the owner approves an external web-search backend for Stage C, its hostname is reviewed by the owner and added to `config/hermes/connect-allowlist.json` `allow_suffixes` before the pilot (and to `source-policy.json` only if it is also a citation source). Otherwise the proxy denies it with `connect_not_allowlisted`
-- [ ] Before Stage C activation, and after the custom gateway image is on `main`, rebuild and recreate `hermes-egress`, `hermes`, and `hermes-ingest` by those service names (not a bare `--profile hermes up -d`). Verify the gateway tag `jarvise-hermes:local`, `import jarvise_trader`, baked `digest.py` and `policy.py` hashes against merged `main`, the egress allowlist mount, flags still off, `JARVISE_DIGEST_PRODUCER` unset or empty, `dashboard.enabled` still false, LearningYard `127.0.0.1:8642` untouched, and no host `9119`. GitHub Deploy omits `--profile hermes` and does not do this. Baking the library does not wire S4, does not enable trading, and does not require a `.env` change
+- [ ] Before Stage C activation, and after the custom gateway image is on `main`, rebuild and recreate `hermes-egress`, `hermes`, and `hermes-ingest` by those service names (not a bare `--profile hermes up -d`). Verify the gateway tag `jarvise-hermes:local`, `import jarvise_trader`, baked `digest.py` and `policy.py` hashes against merged `main`, the egress allowlist mount, flags still off, `JARVISE_DIGEST_PRODUCER` unset or empty, and LearningYard `127.0.0.1:8642` untouched. The Desktop dashboard stays on Tailscale `${HERMES_DASHBOARD_PORT:-9119}` with basic auth; do not publish that port on `0.0.0.0` or on the public IPv4, and do not publish host `8642`. GitHub Deploy omits `--profile hermes` and does not do this. Baking the library does not wire S4 and does not enable trading
 
 ## MCP manual check (when profile is running)
 

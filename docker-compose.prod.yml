@@ -38,3 +38,12 @@ services:
   grafana:
     ports: !override
       - "${TAILSCALE_IP:?Set TAILSCALE_IP to the VPS Tailscale IPv4}:3000:3000"
+
+  # Hermes Desktop remote gateway. Base compose leaves the slot off and
+  # publishes nothing. This overlay turns the slot on and publishes one
+  # address: the Tailscale IPv4. Do not add a wildcard or a public bind.
+  hermes:
+    environment:
+      HERMES_DASHBOARD: ${HERMES_DASHBOARD:-1}
+    ports:
+      - "${TAILSCALE_IP:?Set TAILSCALE_IP to the VPS Tailscale IPv4}:${HERMES_DASHBOARD_PORT:-9119}:${HERMES_DASHBOARD_PORT:-9119}"
