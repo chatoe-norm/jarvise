@@ -105,15 +105,46 @@ def _rate_ok(key: str, *, limit: int = 10) -> bool:
     return True
 
 
-def _thb_to_usdt(thb: Decimal) -> Decimal:
-    rate_raw = (os.environ.get("JARVISE_PARTNER_THB_PER_USDT") or "36").strip()
+_RATE_DEFAULT = Decimal("36")
+
+
+def _env_thb_per_usdt() -> Decimal:
+    """Server deposit FX. Non-finite or non-positive values fall back to 36."""
+    rate_raw = (os.environ.get("JARVISE_PARTNER_THB_PER_USDT") or str(_RATE_DEFAULT)).strip()
     try:
         rate = Decimal(rate_raw)
     except InvalidOperation:
-        rate = Decimal("36")
-    if rate <= 0:
-        rate = Decimal("36")
-    return (thb / rate).quantize(Decimal("0.000001"))
+        return _RATE_DEFAULT
+    if not rate.is_finite() or rate <= 0:
+        return _RATE_DEFAULT
+    return rate
+
+
+def _thb_to_usdt(thb: Decimal) -> Decimal:
+    use = _env_thb_per_usdt()
+    return (thb / use).quantize(Decimal("0.000001"))
+
+
+def _partner_request_pending(conn: Any, partner_id: str, *, now_ms: int) -> bool:
+    row = conn.execute(
+        """
+        SELECT 1 FROM partner_request
+        WHERE partner_id = ? AND status = 'pending' AND expires_at_ms > ?
+        LIMIT 1
+        """,
+        (str(partner_id), int(now_ms)),
+    ).fetchone()
+    return row is not None
+
+
+def _deposit_gate(conn: Any, row: Any, *, now_ms: int) -> dict[str, Any]:
+    """Read-only deposit UI facts. No ledger writes."""
+    return {
+        "active": str(row["status"]) == "active",
+        "kyc_required": bool(ps.deposit_kyc_required(conn, row)),
+        "request_pending": _partner_request_pending(conn, str(row["id"]), now_ms=now_ms),
+        "min_deposit_usdt": format(ps.MIN_DEPOSIT_USDT, "f"),
+    }
 
 
 def _slip_root() -> Path:
@@ -196,6 +227,7 @@ def _card_payload(conn: Any, row: Any, *, now_ms: int) -> dict[str, Any]:
             "docs": docs,
             "google_client_id": google_client_id,
             "approval_status": approval,
+            "deposit": _deposit_gate(conn, row, now_ms=now_ms),
         }
     futures = None
     try:
@@ -239,6 +271,7 @@ def _card_payload(conn: Any, row: Any, *, now_ms: int) -> dict[str, Any]:
         "docs": docs,
         "google_client_id": google_client_id,
         "approval_status": approval,
+        "deposit": _deposit_gate(conn, row, now_ms=now_ms),
     }
 
 
@@ -291,6 +324,7 @@ def partner_meta() -> JSONResponse:
             "terms_version": auth.TERMS_VERSION,
             "privacy_version": auth.PRIVACY_VERSION,
             "min_deposit_usdt": str(ps.MIN_DEPOSIT_USDT),
+            "thb_per_usdt": format(_env_thb_per_usdt(), "f"),
             "google_client_id": (os.environ.get("JARVISE_PARTNER_GOOGLE_CLIENT_ID") or "").strip() or None,
             "liff_id": (os.environ.get("JARVISE_PARTNER_LIFF_ID") or "").strip() or None,
             "line_login": auth.line_login_enabled(),
@@ -565,8 +599,9 @@ async def partner_deposit(
             thb = Decimal(str(amount_thb).replace(",", "").strip())
         except InvalidOperation:
             return _json({"ok": False, "reason": "bad_amount"}, status_code=400)
-        if thb <= 0:
+        if not thb.is_finite() or thb <= 0:
             return _json({"ok": False, "reason": "bad_amount"}, status_code=400)
+        rate = _env_thb_per_usdt()
         usdt = _thb_to_usdt(thb)
         if usdt < ps.MIN_DEPOSIT_USDT:
             return _json(
@@ -611,13 +646,20 @@ async def partner_deposit(
             )
         send_message(
             f"📥 {row['name']} แจ้งฝาก (เว็บ) {fmt_usdt(usdt)} USDT\n"
-            f"สลิป {thb} บาท · ไฟล์ {rel}\n"
+            f"สลิป {thb} บาท · เรท {format(rate, 'f')} บาท/USDT · ไฟล์ {rel}\n"
             f"{_pk.deposit_kyc_line(conn, str(row['id']))}\n"
             f"กดบันทึกเมื่อเงินเข้า futures wallet แล้วเท่านั้น\n"
             f"ถ้ายอดเข้าจริงไม่เท่านี้ ให้ยกเลิก แล้วใช้ p dep {row['name']} <ยอดจริง>",
             reply_markup=_admin_deposit_buttons(rid),
         )
-        return _json({"ok": True, "request_id": rid, "quoted_usdt": str(usdt)})
+        return _json(
+            {
+                "ok": True,
+                "request_id": rid,
+                "quoted_usdt": str(usdt),
+                "thb_per_usdt": format(rate, "f"),
+            }
+        )
     finally:
         conn.close()
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useNavigate } from "react-router-dom";
 import {
   deposit,
@@ -19,7 +19,33 @@ import {
   type CardPayload,
   type Meta,
 } from "./api";
+import { BANK_OPTIONS, buildKycFormText } from "./banks";
 import { PRIVACY_BODY, TERMS_BODY } from "./legal";
+import {
+  PROMPTPAY_PHONE_DISPLAY,
+  promptpayQrSvg,
+} from "./promptpay";
+
+const USDT_SHORTCUTS = [100, 200, 300, 500] as const;
+const KYC_WARNING =
+  "กรอกข้อมูลจริงเท่านั้น ห้ามใช้บัญชีของคนอื่นหรือบัญชีปลอม บัญชีรับเงินต้องเป็นชื่อของคุณเอง เมื่อกดยืนยันบันทึกแล้วจะแก้ไขเองไม่ได้ ต้องติดต่อแอดมิน";
+
+const DEPOSIT_ERR_TH: Record<string, string> = {
+  bad_amount: "จำนวนเงินบาทไม่ถูกต้อง",
+  below_min_deposit: "ยอดต่ำกว่าขั้นต่ำที่ระบบรับ",
+  kyc_required: "กรอกและยืนยันข้อมูลรับเงินก่อนฝากครั้งแรก",
+  request_pending: "มีคำขอค้างอยู่ รอแอดมินยืนยันก่อน",
+  deposit_pending: "มีฝากค้างอยู่ รอแอดมินยืนยันก่อน",
+  bad_slip_type: "ไฟล์สลิปต้องเป็นรูปหรือ PDF",
+  bad_slip_size: "ไฟล์สลิปใหญ่เกินไป หรือว่าง",
+  closed: "พอร์ตปิดแล้ว ไม่สามารถฝากได้",
+  pending_approval: "รอแอดมินอนุมัติบัญชีก่อน",
+  rejected: "บัญชีถูกปฏิเสธ",
+};
+
+function depositErrorTh(raw: string): string {
+  return DEPOSIT_ERR_TH[raw] || "ส่งสลิปไม่สำเร็จ ลองใหม่หรือติดต่อแอดมิน";
+}
 
 /** Portfolio UI only — login/signup stay available on every viewport. */
 const APP_MAX_WIDTH_PX = 1024;
@@ -196,7 +222,7 @@ function AuthPage({ meta }: { meta: Meta | null }) {
         <h1 className="auth-title">Partner</h1>
         {phase === "wait" ? <p className="lede">กำลังเปิด LINE…</p> : null}
         {phase === "outside" ? (
-          <div className="stack">
+          <div className="stack center-copy">
             <p className="lede">เปิดจากแอป LINE เท่านั้น</p>
             {meta?.liff_id ? (
               <p className="lede">
@@ -260,6 +286,7 @@ function fmtMetric(value: unknown): string {
 function Dashboard() {
   const nav = useNavigate();
   const [card, setCard] = useState<CardPayload | null>(null);
+  const [meta, setMeta] = useState<Meta | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [view, setView] = useState<"home" | "deposit" | "kyc" | "positions" | "security" | "preview">(
     "home",
@@ -269,11 +296,18 @@ function Dashboard() {
   );
   const [totp, setTotp] = useState("");
   const [amountThb, setAmountThb] = useState("");
+  const [selectedUsdt, setSelectedUsdt] = useState<number | null>(null);
   const [slip, setSlip] = useState<File | null>(null);
-  const [kycForm, setKycForm] = useState(
-    "ข้อมูลรับเงิน\nชื่อจริง: \nเบอร์: \nธนาคาร: \nเลขบัญชี: \nชื่อบัญชี: ",
-  );
+  const [depositError, setDepositError] = useState<string | null>(null);
+  const [kycRealName, setKycRealName] = useState("");
+  const [kycPhone, setKycPhone] = useState("");
+  const [kycBank, setKycBank] = useState("");
+  const [kycAccount, setKycAccount] = useState("");
+  const [kycHolder, setKycHolder] = useState("");
   const [kycToken, setKycToken] = useState<string | null>(null);
+  const [kycChecking, setKycChecking] = useState(false);
+  const kycCheckSeq = useRef(0);
+  const dockRef = useRef<HTMLElement | null>(null);
   const [totpInfo, setTotpInfo] = useState<{
     secret: string;
     recovery_code: string;
@@ -288,6 +322,9 @@ function Dashboard() {
   }
 
   useEffect(() => {
+    fetchMeta()
+      .then((m) => setMeta(m))
+      .catch(() => setMeta(null));
     refresh().catch((err: unknown) => {
       if (err instanceof Error && err.message === "login_required") {
         nav("/");
@@ -296,6 +333,65 @@ function Dashboard() {
       setError(err instanceof Error ? err.message : "error");
     });
   }, [nav]);
+
+  const rateKnown = useMemo(() => {
+    const raw = meta?.thb_per_usdt;
+    if (raw == null || String(raw).trim() === "") return null;
+    const n = Number(String(raw).replace(/,/g, "").trim());
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }, [meta?.thb_per_usdt]);
+
+  const amountNum = useMemo(() => {
+    const n = Number(String(amountThb).replace(/,/g, "").trim());
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }, [amountThb]);
+
+  const quotedUsdtPreview = useMemo(() => {
+    if (!amountNum || rateKnown == null) return null;
+    return amountNum / rateKnown;
+  }, [amountNum, rateKnown]);
+
+  const minDepositUsdt = useMemo(() => {
+    const fromCard = card?.deposit?.min_deposit_usdt;
+    const raw = fromCard || meta?.min_deposit_usdt || "";
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }, [card?.deposit?.min_deposit_usdt, meta?.min_deposit_usdt]);
+
+  const canShowQr = useMemo(() => {
+    if (rateKnown == null || quotedUsdtPreview == null || minDepositUsdt == null) return false;
+    if (quotedUsdtPreview < minDepositUsdt) return false;
+    const gate = card?.deposit;
+    if (!gate) return false;
+    return gate.active && !gate.kyc_required && !gate.request_pending;
+  }, [rateKnown, quotedUsdtPreview, minDepositUsdt, card?.deposit]);
+
+  const qrSvg = useMemo(
+    () => (canShowQr && amountNum != null ? promptpayQrSvg(amountNum) : null),
+    [canShowQr, amountNum],
+  );
+
+  function applyUsdtShortcut(usdt: number) {
+    if (rateKnown == null) return;
+    setSelectedUsdt(usdt);
+    setAmountThb(String(Math.round(usdt * rateKnown * 100) / 100));
+  }
+
+  useEffect(() => {
+    if (view !== "home") return;
+    const el = dockRef.current;
+    if (!el) return;
+    const apply = () => {
+      document.documentElement.style.setProperty("--dock-h", `${el.offsetHeight}px`);
+    };
+    apply();
+    const ro = new ResizeObserver(apply);
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      document.documentElement.style.removeProperty("--dock-h");
+    };
+  }, [view, card?.buttons]);
 
   const profileText = useMemo(() => {
     if (!card?.profile?.ok) return "อ่านโปรไฟล์ไม่ได้";
@@ -320,6 +416,7 @@ function Dashboard() {
         return;
       }
       if (action === "pp:dep") {
+        await refresh();
         setView("deposit");
         return;
       }
@@ -421,11 +518,26 @@ function Dashboard() {
     );
   }
 
+  const homeActions = card
+    ? [
+        ...card.buttons.map((btn) => ({
+          key: btn.action + btn.text,
+          text: btn.text,
+          onClick: () => void onButton(btn.action),
+        })),
+        {
+          key: "security",
+          text: "ความปลอดภัย (passkey / 2FA)",
+          onClick: () => setView("security"),
+        },
+      ]
+    : [];
+
   return (
-    <div className="shell">
-      <div className="card">
-        <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
-          <div>
+    <div className={`shell${view === "home" ? " shell-with-dock" : ""}`}>
+      <div className="card dash-head">
+        <div className="row dash-head-row">
+          <div className="center-copy" style={{ flex: 1 }}>
             <p className="eyebrow">พอร์ตพาร์ทเนอร์</p>
             <h1 style={{ marginBottom: 0 }}>{displayName}</h1>
           </div>
@@ -454,7 +566,7 @@ function Dashboard() {
           </div>
         </div>
         {card?.profile?.valuation_pending ? (
-          <p className="muted">กำลังตรวจยอด — ตัวเลขอาจยังไม่ครบ</p>
+          <p className="muted center-copy">กำลังตรวจยอด — ตัวเลขอาจยังไม่ครบ</p>
         ) : null}
         {card ? (
           <details className="card-details">
@@ -462,51 +574,120 @@ function Dashboard() {
             <div className="pre">{card.card_text}</div>
           </details>
         ) : null}
-        {error ? <p className="error">{error}</p> : null}
-        {message ? <p className="ok pre">{message}</p> : null}
-        {view === "home" && card ? (
-          <div className="stack" style={{ marginTop: 12 }}>
-            {card.buttons.map((btn) => (
-              <button key={btn.action + btn.text} type="button" onClick={() => onButton(btn.action)}>
-                {btn.text}
-              </button>
-            ))}
-            <button type="button" onClick={() => setView("security")}>
-              ความปลอดภัย (passkey / 2FA)
-            </button>
-          </div>
-        ) : null}
+        {error ? <p className="error center-copy">{error}</p> : null}
+        {message ? <p className="ok pre center-copy">{message}</p> : null}
       </div>
+
+      {view === "home" && card ? (
+        <nav ref={dockRef} className="dock" aria-label="เมนูพาร์ทเนอร์">
+          <div className="dock-grid">
+            {homeActions.map((item, idx) => {
+              const oddLast = homeActions.length % 2 === 1 && idx === homeActions.length - 1;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  className={oddLast ? "dock-span" : undefined}
+                  onClick={item.onClick}
+                >
+                  {item.text}
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+      ) : null}
 
       {view === "deposit" ? (
         <div className="card stack">
-          <h2>แจ้งฝาก (โอนเงินบาท + สลิป)</h2>
-          <p className="muted">ยอดในสมุดไม่เพิ่มจากรูปสลิป แอดมินตรวจแล้วจึงบันทึก</p>
+          <h2 className="center-copy">แจ้งฝาก (โอนเงินบาท + สลิป)</h2>
+          <p className="muted center-copy">
+            ยอดในสมุดไม่เพิ่มจาก QR หรือรูปสลิป แอดมินตรวจแล้วจึงบันทึก
+            {minDepositUsdt != null ? ` · ฝากขั้นต่ำ ${minDepositUsdt} USDT` : ""}
+          </p>
+          <label htmlFor="rate">อัตราแลกเปลี่ยน (บาท ต่อ 1 USDT)</label>
+          <input
+            id="rate"
+            className="field-readonly"
+            readOnly
+            value={rateKnown != null ? String(rateKnown) : "กำลังโหลดเรท…"}
+          />
+          <p className="muted chip-label">ทางลัด USDT</p>
+          <div className="chip-row">
+            {USDT_SHORTCUTS.map((u) => (
+              <button
+                key={u}
+                type="button"
+                className={selectedUsdt === u ? "chip active" : "chip"}
+                disabled={rateKnown == null}
+                onClick={() => applyUsdtShortcut(u)}
+              >
+                {u}
+              </button>
+            ))}
+          </div>
           <label htmlFor="thb">จำนวนเงินบาท</label>
-          <input id="thb" value={amountThb} onChange={(e) => setAmountThb(e.target.value)} />
+          <input
+            id="thb"
+            className="field-fill"
+            inputMode="decimal"
+            placeholder="แตะเพื่อกรอก"
+            value={amountThb}
+            disabled={rateKnown == null}
+            onChange={(e) => {
+              setAmountThb(e.target.value);
+              setSelectedUsdt(null);
+              setDepositError(null);
+            }}
+          />
+          {quotedUsdtPreview != null ? (
+            <p className="muted center-copy">อ้างอิง ≈ {quotedUsdtPreview.toFixed(2)} USDT</p>
+          ) : null}
+          {card?.deposit?.kyc_required ? (
+            <p className="error center-copy">กรอกข้อมูลรับเงินก่อน จึงจะแสดง QR และส่งสลิปได้</p>
+          ) : null}
+          {card?.deposit?.request_pending ? (
+            <p className="error center-copy">มีคำขอค้างอยู่ รอแอดมินยืนยันก่อนฝากใหม่</p>
+          ) : null}
+          {qrSvg ? (
+            <div className="qr-box">
+              <div className="qr-svg" dangerouslySetInnerHTML={{ __html: qrSvg }} />
+              <p className="muted center-copy">
+                PromptPay {PROMPTPAY_PHONE_DISPLAY}
+                {amountNum ? ` · ${amountNum.toLocaleString("th-TH")} บาท` : ""}
+              </p>
+            </div>
+          ) : (
+            <p className="muted center-copy">
+              {rateKnown == null
+                ? "รอเรทจากระบบ…"
+                : "ใส่ยอดถึงขั้นต่ำ และผ่านเงื่อนไขฝากแล้ว QR จะปรากฏ"}
+            </p>
+          )}
           <label htmlFor="slip">ไฟล์สลิป</label>
           <input
             id="slip"
             type="file"
             accept="image/*,application/pdf"
+            disabled={rateKnown == null}
             onChange={(e) => setSlip(e.target.files?.[0] || null)}
           />
           <div className="row">
             <button
               className="primary"
               type="button"
-              disabled={busy || !slip}
+              disabled={busy || !slip || rateKnown == null || !canShowQr}
               onClick={async () => {
-                if (!slip) return;
+                if (!slip || rateKnown == null) return;
                 setBusySafe(true);
-                setError(null);
+                setDepositError(null);
                 try {
                   const out = await deposit(amountThb, slip);
                   setMessage(`ส่งสลิปแล้ว · อ้างอิง ≈ ${out.quoted_usdt} USDT · รอแอดมิน`);
                   setView("home");
                   await refresh();
                 } catch (err) {
-                  setError(err instanceof Error ? err.message : "error");
+                  setDepositError(depositErrorTh(err instanceof Error ? err.message : "error"));
                 } finally {
                   setBusySafe(false);
                 }
@@ -518,35 +699,122 @@ function Dashboard() {
               กลับ
             </button>
           </div>
+          {depositError ? <p className="error">{depositError}</p> : null}
         </div>
       ) : null}
 
       {view === "kyc" ? (
         <div className="card stack">
-          <h2>ข้อมูลรับเงิน</h2>
-          <textarea rows={8} value={kycForm} onChange={(e) => setKycForm(e.target.value)} />
+          <h2 className="center-copy">ข้อมูลรับเงิน</h2>
+          <p className="hint">{KYC_WARNING}</p>
+          <label htmlFor="kyc-real">ชื่อจริง</label>
+          <input
+            id="kyc-real"
+            className="field-fill"
+            placeholder="แตะเพื่อกรอก"
+            value={kycRealName}
+            disabled={kycChecking}
+            onChange={(e) => {
+              setKycRealName(e.target.value);
+              setKycToken(null);
+            }}
+          />
+          <label htmlFor="kyc-phone">เบอร์มือถือ</label>
+          <input
+            id="kyc-phone"
+            className="field-fill"
+            inputMode="tel"
+            placeholder="แตะเพื่อกรอก"
+            value={kycPhone}
+            disabled={kycChecking}
+            onChange={(e) => {
+              setKycPhone(e.target.value);
+              setKycToken(null);
+            }}
+          />
+          <label htmlFor="kyc-bank">ธนาคาร</label>
+          <select
+            id="kyc-bank"
+            className="field-fill"
+            value={kycBank}
+            disabled={kycChecking}
+            onChange={(e) => {
+              setKycBank(e.target.value);
+              setKycToken(null);
+            }}
+          >
+            <option value="">เลือกธนาคารไทย</option>
+            {BANK_OPTIONS.map((b) => (
+              <option key={b.code} value={b.label}>
+                {b.label}
+              </option>
+            ))}
+          </select>
+          <label htmlFor="kyc-account">เลขบัญชี</label>
+          <input
+            id="kyc-account"
+            className="field-fill"
+            inputMode="numeric"
+            placeholder="แตะเพื่อกรอก"
+            value={kycAccount}
+            disabled={kycChecking}
+            onChange={(e) => {
+              setKycAccount(e.target.value);
+              setKycToken(null);
+            }}
+          />
+          <label htmlFor="kyc-holder">ชื่อบัญชี</label>
+          <input
+            id="kyc-holder"
+            className="field-fill"
+            placeholder="แตะเพื่อกรอก"
+            value={kycHolder}
+            disabled={kycChecking}
+            onChange={(e) => {
+              setKycHolder(e.target.value);
+              setKycToken(null);
+            }}
+          />
           {!kycToken ? (
             <button
               className="primary"
               type="button"
+              disabled={kycChecking}
               onClick={async () => {
                 setError(null);
+                const seq = ++kycCheckSeq.current;
+                setKycChecking(true);
                 try {
-                  const out = await kycDraft(kycForm);
-                  if (!out.ok) throw new Error((out.errors || []).join(", ") || "kyc_invalid");
+                  const form = buildKycFormText({
+                    realName: kycRealName,
+                    phone: kycPhone,
+                    bankLabel: kycBank,
+                    accountNo: kycAccount,
+                    holderName: kycHolder,
+                  });
+                  const out = await kycDraft(form);
+                  if (seq !== kycCheckSeq.current) return;
+                  if (!out.ok) {
+                    throw new Error((out.errors || []).join(" · ") || "ข้อมูลไม่ถูกต้อง");
+                  }
                   setKycToken(out.token || null);
                   setMessage("ตรวจข้อมูลแล้ว กดยืนยันเพื่อบันทึก (แก้เองไม่ได้หลังยืนยัน)");
                 } catch (err) {
+                  if (seq !== kycCheckSeq.current) return;
+                  setKycToken(null);
                   setError(err instanceof Error ? err.message : "error");
+                } finally {
+                  if (seq === kycCheckSeq.current) setKycChecking(false);
                 }
               }}
             >
-              ตรวจข้อมูล
+              {kycChecking ? "กำลังตรวจ…" : "ตรวจข้อมูล"}
             </button>
           ) : (
             <button
               className="primary"
               type="button"
+              disabled={kycChecking}
               onClick={async () => {
                 try {
                   await kycConfirm(kycToken);
@@ -570,7 +838,7 @@ function Dashboard() {
 
       {view === "preview" && preview ? (
         <div className="card stack">
-          <h2>ยืนยันคำขอ</h2>
+          <h2 className="center-copy">ยืนยันคำขอ</h2>
           <div className="pre">{preview.text}</div>
           {preview.needs_totp ? (
             <>
@@ -591,7 +859,7 @@ function Dashboard() {
 
       {view === "security" ? (
         <div className="card stack">
-          <h2>ความปลอดภัย</h2>
+          <h2 className="center-copy">ความปลอดภัย</h2>
           <button
             type="button"
             onClick={async () => {
@@ -678,7 +946,7 @@ function Dashboard() {
 
       {view === "positions" && message ? (
         <div className="card stack">
-          <h2>ตำแหน่ง</h2>
+          <h2 className="center-copy">ตำแหน่ง</h2>
           <div className="pre">{message}</div>
           <button type="button" onClick={() => setView("home")}>
             กลับ
