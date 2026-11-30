@@ -1,0 +1,48 @@
+# syntax=docker/dockerfile:1
+# Custom Hermes gateway image. Layers only the stdlib-only jarvise_trader
+# library onto the pinned stock agent. Does not install the Jarvise package
+# or worker/web lockfiles. Does not replace the image
+# entrypoint or command: compose still runs hermes-entrypoint.sh and
+# `gateway run`. The stock process user stays in place so s6 can start as
+# root and drop to hermes.
+#
+# Defaults (build-args):
+#   HERMES_UID=10000
+#   HERMES_GID=10000
+#     Used only to chown the copied tree. Not exported into the process
+#     environment: the stock s6 hook remaps the hermes user when those
+#     variables are set to a different id. 10000 already matches the image user.
+#   JARVISE_TRADER_ROOT=/opt/jarvise/src
+#     package directory: ${JARVISE_TRADER_ROOT}/jarvise_trader
+#   PYTHONPATH is that root, prepended to any base PYTHONPATH.
+#     This pin does not set PYTHONPATH, so the default result is the root alone.
+#
+# Import with the image interpreter /opt/hermes/.venv/bin/python (Python 3.14
+# in the stock image). Human base tag nousresearch/hermes-agent:v0.23.4 is
+# documentation only. Never latest, stable, main, or an unpinned tag.
+# Base pin below is linux/amd64.
+
+FROM nousresearch/hermes-agent@sha256:3bc37fd8546e90fc41fe0d29511b4052840c281617cbcec6093bfe03d86a4ad9
+
+ARG HERMES_UID=10000
+ARG HERMES_GID=10000
+ARG JARVISE_TRADER_ROOT=/opt/jarvise/src
+# Empty on this pin. Declared so the prepend below is a defined reference.
+ARG PYTHONPATH=
+
+# ${PYTHONPATH:+:...} keeps a base PYTHONPATH when one was passed and adds
+# nothing when it is empty (no trailing empty sys.path entry).
+ENV JARVISE_TRADER_ROOT=${JARVISE_TRADER_ROOT} \
+    PYTHONPATH=${JARVISE_TRADER_ROOT}${PYTHONPATH:+:${PYTHONPATH}}
+
+COPY --chown=${HERMES_UID}:${HERMES_GID} src/jarvise_trader ${JARVISE_TRADER_ROOT}/jarvise_trader
+
+# COPY parents can stay root-owned. The package must be readable by the
+# hermes uid/gid, and every parent must be traversable from any root path.
+RUN set -eu \
+    && chmod -R a+rX "${JARVISE_TRADER_ROOT}/jarvise_trader" \
+    && dir="${JARVISE_TRADER_ROOT}/jarvise_trader" \
+    && while [ "$dir" != "/" ]; do \
+         chmod a+rx "$dir"; \
+         dir="$(dirname "$dir")"; \
+       done

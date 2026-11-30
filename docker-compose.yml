@@ -464,7 +464,9 @@ services:
       - prometheus
 
   # Opt-in Hermes research stack (Stage A). Default compose up leaves these off.
-  # Image pin: nousresearch/hermes-agent:v0.23.4 linux/amd64
+  # Gateway runtime image is jarvise-hermes:local. The base digest is the FROM
+  # pin in infra/docker/Dockerfile.hermes (linux/amd64). Human tag
+  # nousresearch/hermes-agent:v0.23.4 is documentation only.
   # Manifest-list sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f
   # amd64 manifest sha256:3bc37fd8546e90fc41fe0d29511b4052840c281617cbcec6093bfe03d86a4ad9
   # Source revision 8fc0374447313e276f6b9a2764bfc750190c966a; runtime user hermes UID 10000.
@@ -516,8 +518,17 @@ services:
 
   hermes:
     profiles: [hermes]
-    # Pin amd64 digest; tag v0.23.4 is documentation only — never use latest/stable/main.
-    image: nousresearch/hermes-agent@sha256:3bc37fd8546e90fc41fe0d29511b4052840c281617cbcec6093bfe03d86a4ad9
+    # Local tag. The base digest is the FROM pin in infra/docker/Dockerfile.hermes
+    # (linux/amd64 sha256:3bc37fd8546e90fc41fe0d29511b4052840c281617cbcec6093bfe03d86a4ad9).
+    # Never latest, stable, or main.
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.hermes
+      args:
+        HERMES_UID: ${HERMES_UID:-10000}
+        HERMES_GID: ${HERMES_GID:-10000}
+        JARVISE_TRADER_ROOT: ${JARVISE_TRADER_ROOT:-/opt/jarvise/src}
+    image: jarvise-hermes:local
     restart: unless-stopped
     # hermes_net → proxy only; hermes_api → adapter only. No public route, no host ports.
     networks: [hermes_net, hermes_api]

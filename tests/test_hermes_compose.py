@@ -6,6 +6,8 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = ROOT / "docker-compose.yml"
 PROD = ROOT / "docker-compose.prod.yml"
@@ -17,6 +19,11 @@ PLUGIN_PIN = ROOT / "config" / "hermes" / "plugins" / "mcp-serve" / "PIN"
 CONFIG_TMPL = ROOT / "config" / "hermes" / "config.yaml.template"
 INIT = ROOT / "infra" / "docker" / "init-hermes-plugins.sh"
 CONFIG_HELPER = ROOT / "infra" / "docker" / "hermes_config_toolsets.py"
+DOCKERFILE_HERMES = ROOT / "infra" / "docker" / "Dockerfile.hermes"
+HERMES_BASE_PIN = (
+    "nousresearch/hermes-agent@sha256:3bc37fd8546e90fc41fe0d29511b4052840c281617cbcec6093bfe03d86a4ad9"
+)
+ISO_SCRIPT = ROOT / "scripts" / "hermes-isolation-check.sh"
 
 
 def _service_block(text: str, service: str) -> str:
@@ -57,14 +64,18 @@ def test_hermes_services_are_profile_gated() -> None:
 def test_hermes_image_pin_gateway_run_and_isolation() -> None:
     text = COMPOSE.read_text(encoding="utf-8")
     hermes = _service_block(text, "hermes")
-    image_lines = [line for line in hermes.splitlines() if "image:" in line]
-    assert image_lines, "hermes image pin missing"
-    assert (
-        "nousresearch/hermes-agent@sha256:3bc37fd8546e90fc41fe0d29511b4052840c281617cbcec6093bfe03d86a4ad9"
-        in image_lines[0]
-    )
+    image_lines = [line.strip() for line in hermes.splitlines() if line.strip().startswith("image:")]
+    assert image_lines == ["image: jarvise-hermes:local"]
+    assert HERMES_BASE_PIN not in image_lines[0]
     assert "latest" not in image_lines[0]
     assert "stable" not in image_lines[0]
+    assert "dockerfile: infra/docker/Dockerfile.hermes" in hermes
+    assert "context: ." in hermes
+    assert "HERMES_UID: ${HERMES_UID:-10000}" in hermes
+    assert "HERMES_GID: ${HERMES_GID:-10000}" in hermes
+    assert "JARVISE_TRADER_ROOT: ${JARVISE_TRADER_ROOT:-/opt/jarvise/src}" in hermes
+    dockerfile = DOCKERFILE_HERMES.read_text(encoding="utf-8")
+    assert f"FROM {HERMES_BASE_PIN}" in dockerfile
     assert 'command: ["gateway", "run"]' in hermes
     assert "hermes-entrypoint.sh" in hermes
     assert _networks(hermes) == {"hermes_net", "hermes_api"}
@@ -106,14 +117,106 @@ def test_openclaw_still_default_and_isolated() -> None:
     assert "ghcr.io/openclaw/openclaw:2026.9.8" in openclaw
 
 
-def test_deploy_scopes_hermes_gateway_uid() -> None:
-    text = DEPLOY.read_text(encoding="utf-8")
+_HERMES_PROFILE_FLAG = re.compile(
+    r"""--profile(?:[ \t]*=[ \t]*|[ \t]+)(?:"hermes"|'hermes'|hermes)(?![A-Za-z0-9_-])"""
+)
+_COMPOSE_PROFILES_ASSIGN = re.compile(r"""COMPOSE_PROFILES[ \t]*=[ \t]*("[^"]*"|'[^']*'|[^\s#]+)""")
+
+
+def _deploy_selects_hermes_profile(text: str) -> bool:
+    """True when script text would activate the compose profile named hermes.
+
+    Line-continuation backslashes are folded first. ``--profile`` matches
+    ``=``, quotes, and runs of spaces or tabs. ``COMPOSE_PROFILES`` matches a
+    hermes token in an assignment, including quotes, spaces around ``=``, and
+    a comma-separated list.
+    """
+    folded = re.sub(r"\\\r?\n", " ", text)
+    if _HERMES_PROFILE_FLAG.search(folded):
+        return True
+    for match in _COMPOSE_PROFILES_ASSIGN.finditer(folded):
+        raw = match.group(1)
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+            raw = raw[1:-1]
+        names = [part.strip().strip("\"'").rstrip(");") for part in raw.split(",")]
+        if "hermes" in names:
+            return True
+    return False
+
+
+def _assert_deploy_omits_hermes_profile(text: str) -> None:
     assert "data/hermes/gateway" in text
     assert 'chown -R "$hermes_uid:$hermes_gid" data/hermes/gateway' in text
     assert "/opt/learningyard" not in text.lower()
     assert "up -d --profile" not in text
     assert "compose --profile hermes" not in text
+    assert "--profile hermes" not in text
+    assert not _deploy_selects_hermes_profile(text)
     assert "config/hermes/config.yaml.template" in text
+
+
+def test_deploy_scopes_hermes_gateway_uid() -> None:
+    text = DEPLOY.read_text(encoding="utf-8")
+    _assert_deploy_omits_hermes_profile(text)
+    compose_array = "COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.prod.yml)"
+    assert compose_array in text
+    mutated = text.replace(compose_array, compose_array[:-1] + " --profile hermes)", 1)
+    assert mutated != text
+    assert "compose --profile hermes" not in mutated
+    assert "up -d --profile" not in mutated
+    with pytest.raises(AssertionError):
+        _assert_deploy_omits_hermes_profile(mutated)
+
+
+def test_deploy_rejects_hermes_profile_spellings() -> None:
+    """Spellings that still select the hermes profile must fail the deploy guard."""
+    text = DEPLOY.read_text(encoding="utf-8")
+    _assert_deploy_omits_hermes_profile(text)
+    compose_array = "COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.prod.yml)"
+    assert compose_array in text
+    flag_spellings = (
+        "--profile=hermes",
+        '--profile "hermes"',
+        "--profile 'hermes'",
+        "--profile   hermes",
+        "--profile\thermes",
+        "--profile\t\thermes",
+        '--profile="hermes"',
+        "--profile='hermes'",
+    )
+    for spelling in flag_spellings:
+        mutated = text.replace(compose_array, f"{compose_array[:-1]} {spelling})", 1)
+        assert mutated != text
+        assert "--profile hermes" not in mutated
+        assert "up -d --profile" not in mutated
+        with pytest.raises(AssertionError):
+            _assert_deploy_omits_hermes_profile(mutated)
+    assignments = (
+        "COMPOSE_PROFILES=hermes",
+        'COMPOSE_PROFILES="hermes"',
+        "COMPOSE_PROFILES='hermes'",
+        "COMPOSE_PROFILES = hermes",
+        "COMPOSE_PROFILES= hermes",
+        'COMPOSE_PROFILES = "hermes"',
+        "COMPOSE_PROFILES='hermes,other'",
+    )
+    for assignment in assignments:
+        mutated = text.replace(compose_array, f"{assignment}\n{compose_array}", 1)
+        assert mutated != text
+        assert "--profile hermes" not in mutated
+        with pytest.raises(AssertionError):
+            _assert_deploy_omits_hermes_profile(mutated)
+    continued = text.replace(
+        compose_array,
+        "COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.prod.yml \\\n"
+        "  --profile \\\n"
+        "  hermes)",
+        1,
+    )
+    assert continued != text
+    assert "--profile hermes" not in continued
+    with pytest.raises(AssertionError):
+        _assert_deploy_omits_hermes_profile(continued)
 
 
 def test_mcp_wrapper_is_tools_only_non_root() -> None:
@@ -149,6 +252,7 @@ def test_vendored_mcp_serve_pin_and_init() -> None:
     assert "hermes_config_toolsets.py" in hermes
     tmpl = CONFIG_TMPL.read_text(encoding="utf-8")
     assert "fallback_providers: []" in tmpl
+    assert "dashboard:\n  enabled: false" in tmpl
     assert "mcp-serve" in tmpl
     assert 'default: ""' in tmpl
     assert "- skills" not in tmpl
@@ -168,6 +272,20 @@ def test_ci_builds_hermes_images() -> None:
     text = CI.read_text(encoding="utf-8")
     assert "Dockerfile.hermes-ingest" in text
     assert "Dockerfile.hermes-egress" in text
+    # Gateway base is 4.65 GB. Contract tests cover Dockerfile.hermes; CI does not build it.
+    assert "docker build -f infra/docker/Dockerfile.hermes " not in text
+    assert "docker build -f infra/docker/Dockerfile.hermes\n" not in text
+
+
+def test_isolation_script_builds_custom_gateway_before_up() -> None:
+    text = ISO_SCRIPT.read_text(encoding="utf-8")
+    assert "Never the VPS" in text
+    assert 'PROJECT="jarvise-hermes-iso-$$"' in text
+    assert "build hermes-egress hermes-ingest" not in text
+    build_at = text.index("build hermes-egress hermes hermes-ingest")
+    up_at = text.index("up -d hermes-egress hermes")
+    assert build_at < up_at
+    assert "import jarvise_trader" in text
 
 
 def test_hermes_openrouter_key_is_not_the_shared_host_key() -> None:
