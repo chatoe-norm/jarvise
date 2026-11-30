@@ -21,6 +21,8 @@ fi
 git fetch origin main
 git checkout -f -B main FETCH_HEAD
 
+bash infra/deploy/healthz-wait.sh --check-settings
+
 uid="$(env_get JARVISE_UID)"; uid="${uid:-1000}"
 gid="$(env_get JARVISE_GID)"; gid="${gid:-1000}"
 export JARVISE_UID="$uid" JARVISE_GID="$gid"
