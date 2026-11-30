@@ -105,15 +105,43 @@ def _rate_ok(key: str, *, limit: int = 10) -> bool:
     return True
 
 
-def _thb_to_usdt(thb: Decimal) -> Decimal:
-    rate_raw = (os.environ.get("JARVISE_PARTNER_THB_PER_USDT") or "36").strip()
+_RATE_MIN = Decimal("20")
+_RATE_MAX = Decimal("80")
+_RATE_DEFAULT = Decimal("36")
+
+
+def _env_thb_per_usdt() -> Decimal:
+    rate_raw = (os.environ.get("JARVISE_PARTNER_THB_PER_USDT") or str(_RATE_DEFAULT)).strip()
     try:
         rate = Decimal(rate_raw)
     except InvalidOperation:
-        rate = Decimal("36")
+        return _RATE_DEFAULT
     if rate <= 0:
-        rate = Decimal("36")
-    return (thb / rate).quantize(Decimal("0.000001"))
+        return _RATE_DEFAULT
+    return rate
+
+
+def _parse_partner_rate(raw: str | None) -> Decimal | None:
+    """Partner-entered THB per USDT for deposit quote. Bounds 20–80; no silent fallback."""
+    if raw is None:
+        return None
+    text = str(raw).replace(",", "").strip()
+    if not text:
+        return None
+    try:
+        rate = Decimal(text)
+    except InvalidOperation:
+        return None
+    if rate < _RATE_MIN or rate > _RATE_MAX:
+        return None
+    return rate
+
+
+def _thb_to_usdt(thb: Decimal, rate: Decimal | None = None) -> Decimal:
+    use = rate if rate is not None else _env_thb_per_usdt()
+    if use <= 0:
+        use = _RATE_DEFAULT
+    return (thb / use).quantize(Decimal("0.000001"))
 
 
 def _slip_root() -> Path:
@@ -291,6 +319,7 @@ def partner_meta() -> JSONResponse:
             "terms_version": auth.TERMS_VERSION,
             "privacy_version": auth.PRIVACY_VERSION,
             "min_deposit_usdt": str(ps.MIN_DEPOSIT_USDT),
+            "thb_per_usdt": format(_env_thb_per_usdt(), "f"),
             "google_client_id": (os.environ.get("JARVISE_PARTNER_GOOGLE_CLIENT_ID") or "").strip() or None,
             "liff_id": (os.environ.get("JARVISE_PARTNER_LIFF_ID") or "").strip() or None,
             "line_login": auth.line_login_enabled(),
@@ -550,6 +579,7 @@ async def partner_deposit(
     request: Request,
     amount_thb: str = Form(...),
     slip: UploadFile = File(...),
+    thb_per_usdt: str | None = Form(None),
 ) -> JSONResponse:
     conn = open_db(_db_path())
     try:
@@ -567,7 +597,13 @@ async def partner_deposit(
             return _json({"ok": False, "reason": "bad_amount"}, status_code=400)
         if thb <= 0:
             return _json({"ok": False, "reason": "bad_amount"}, status_code=400)
-        usdt = _thb_to_usdt(thb)
+        if thb_per_usdt is not None and str(thb_per_usdt).strip() != "":
+            rate = _parse_partner_rate(thb_per_usdt)
+            if rate is None:
+                return _json({"ok": False, "reason": "bad_rate"}, status_code=400)
+        else:
+            rate = _env_thb_per_usdt()
+        usdt = _thb_to_usdt(thb, rate)
         if usdt < ps.MIN_DEPOSIT_USDT:
             return _json(
                 {
@@ -611,13 +647,20 @@ async def partner_deposit(
             )
         send_message(
             f"📥 {row['name']} แจ้งฝาก (เว็บ) {fmt_usdt(usdt)} USDT\n"
-            f"สลิป {thb} บาท · ไฟล์ {rel}\n"
+            f"สลิป {thb} บาท · เรท {format(rate, 'f')} บาท/USDT · ไฟล์ {rel}\n"
             f"{_pk.deposit_kyc_line(conn, str(row['id']))}\n"
             f"กดบันทึกเมื่อเงินเข้า futures wallet แล้วเท่านั้น\n"
             f"ถ้ายอดเข้าจริงไม่เท่านี้ ให้ยกเลิก แล้วใช้ p dep {row['name']} <ยอดจริง>",
             reply_markup=_admin_deposit_buttons(rid),
         )
-        return _json({"ok": True, "request_id": rid, "quoted_usdt": str(usdt)})
+        return _json(
+            {
+                "ok": True,
+                "request_id": rid,
+                "quoted_usdt": str(usdt),
+                "thb_per_usdt": format(rate, "f"),
+            }
+        )
     finally:
         conn.close()
 

@@ -65,6 +65,12 @@ a {
   padding: 28px 22px 22px;
   box-shadow: var(--shadow);
   backdrop-filter: blur(10px);
+  text-align: center;
+}
+
+.auth-panel label.check,
+.auth-panel .stack:not(.center-copy) {
+  text-align: left;
 }
 
 .brand {
@@ -383,4 +389,105 @@ button:disabled {
 .card-details summary {
   cursor: pointer;
   margin-bottom: 8px;
+}
+
+.center-copy {
+  text-align: center;
+}
+
+.dash-head-row {
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.field-fill {
+  background: #e8f6ee !important;
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--line)) !important;
+}
+
+.field-fill:placeholder-shown {
+  background: #e8f6ee !important;
+}
+
+.chip-label {
+  margin: 4px 0 0;
+  font-size: 0.85rem;
+}
+
+.chip-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+}
+
+.chip {
+  min-height: 44px;
+  border-radius: 999px;
+  font-weight: 600;
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: #0f766e;
+}
+
+.chip.active {
+  background: var(--accent);
+  color: #f0fdfa;
+}
+
+.qr-box {
+  display: grid;
+  place-items: center;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 16px;
+  border: 1px dashed var(--line);
+  background: #fbfcfe;
+}
+
+.qr-svg {
+  width: min(220px, 70vw);
+  height: auto;
+}
+
+.qr-svg svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  border-radius: 8px;
+}
+
+.shell-with-dock {
+  padding-bottom: calc(148px + env(safe-area-inset-bottom));
+}
+
+.dock {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 20;
+  padding: 10px 16px calc(12px + env(safe-area-inset-bottom));
+  background: color-mix(in srgb, var(--bg1) 88%, transparent);
+  border-top: 1px solid var(--line);
+  backdrop-filter: blur(12px);
+}
+
+.dock-grid {
+  max-width: 640px;
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.dock-grid button {
+  width: 100%;
+  font-size: 0.9rem;
+  background: var(--surface);
+  box-shadow: 0 4px 14px rgba(18, 32, 51, 0.05);
+}
+
+.dock-span {
+  grid-column: 1 / -1;
 }

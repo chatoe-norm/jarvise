@@ -5,6 +5,8 @@ export type Meta = {
   terms_version: string;
   privacy_version: string;
   min_deposit_usdt: string;
+  /** Server default THB per 1 USDT (not a secret). */
+  thb_per_usdt?: string;
   google_client_id: string | null;
   liff_id: string | null;
   line_login: boolean;
@@ -98,11 +100,19 @@ export function submitAction(code: string, totp?: string) {
   });
 }
 
-export function deposit(amountThb: string, slip: File) {
+export function deposit(amountThb: string, slip: File, thbPerUsdt?: string) {
   const form = new FormData();
   form.append("amount_thb", amountThb);
   form.append("slip", slip);
-  return call<{ ok: boolean; request_id: string; quoted_usdt: string }>("/api/partner/deposit", {
+  if (thbPerUsdt != null && thbPerUsdt.trim() !== "") {
+    form.append("thb_per_usdt", thbPerUsdt.trim());
+  }
+  return call<{
+    ok: boolean;
+    request_id: string;
+    quoted_usdt: string;
+    thb_per_usdt?: string;
+  }>("/api/partner/deposit", {
     method: "POST",
     body: form,
   });
