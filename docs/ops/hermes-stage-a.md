@@ -6,9 +6,11 @@ Status: **implementation only**. Production OpenClaw remains the digest producer
 
 | Item | Value |
 | --- | --- |
-| Image tag (human) | `nousresearch/hermes-agent:v0.23.4` |
+| Runtime image | `jarvise-hermes:local`, built from `infra/docker/Dockerfile.hermes` |
+| Base `FROM` (linux/amd64) | `nousresearch/hermes-agent@sha256:3bc37fd8546e90fc41fe0d29511b4052840c281617cbcec6093bfe03d86a4ad9` |
+| Image tag (human, base only) | `nousresearch/hermes-agent:v0.23.4` |
 | Manifest list digest | `sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f` |
-| Compose pin (linux/amd64) | `nousresearch/hermes-agent@sha256:3bc37fd8546e90fc41fe0d29511b4052840c281617cbcec6093bfe03d86a4ad9` |
+| Library in the gateway image | `src/jarvise_trader` only, at `JARVISE_TRADER_ROOT` default `/opt/jarvise/src`. `PYTHONPATH` prepends that root so `/opt/hermes/.venv/bin/python` can `import jarvise_trader`. `HERMES_UID` / `HERMES_GID` default `10000`. |
 | Source revision | `8fc0374447313e276f6b9a2764bfc750190c966a` |
 | Runtime user | `hermes` UID/GID `10000` |
 | Entrypoint | `/opt/jarvise/hermes-entrypoint.sh` → image `/opt/hermes/docker/entrypoint-dispatch.sh` (s6; do not drop dispatch) |
@@ -85,9 +87,9 @@ bash scripts/hermes-isolation-check.sh
 # or: JARVISE_HERMES_ISO=1 pytest tests/test_hermes_isolation.py -q
 ```
 
-The script cold-starts a throwaway compose project, waits for in-container `http://127.0.0.1:8642/health`, restarts, checks account and gateway-worker UID `10000`, runs `hermes mcp-serve --tools-only` initialize + `tools/list` (fails on forbidden names **or** missing `web_search` / `web_extract`), asserts neither `hermes` nor `hermes-ingest` can open public TCP directly, denies CONNECT to `127.0.0.1` / RFC1918 / link-local metadata and to a public host outside the allowlist (`example.com`), and requires CONNECT to an allowlisted host (`nvidia.com:443`) through the proxy to return HTTP **200** (502 is not success). Config grep for `skills` is not proof of the HTTP `/v1/runs` toolset; that runtime query remains an unrun gap. Remaining nits (documented, not refactored here): egress per-read header timeout is not a total CONNECT ceiling; `printf '%q'` in the `su` fallback is not POSIX.
+The script cold-starts a throwaway compose project, builds `hermes-egress`, `hermes` (`jarvise-hermes:local`), and `hermes-ingest` before `up`, waits for in-container `http://127.0.0.1:8642/health`, checks `import jarvise_trader` with `/opt/hermes/.venv/bin/python` as uid `10000`, restarts, checks account and gateway-worker UID `10000`, runs `hermes mcp-serve --tools-only` initialize + `tools/list` (fails on forbidden names **or** missing `web_search` / `web_extract`), asserts neither `hermes` nor `hermes-ingest` can open public TCP directly, denies CONNECT to `127.0.0.1` / RFC1918 / link-local metadata and to a public host outside the allowlist (`example.com`), and requires CONNECT to an allowlisted host (`nvidia.com:443`) through the proxy to return HTTP **200** (502 is not success). Config grep for `skills` is not proof of the HTTP `/v1/runs` toolset; that runtime query remains an unrun gap. Remaining nits (documented, not refactored here): egress per-read header timeout is not a total CONNECT ceiling; `printf '%q'` in the `su` fallback is not POSIX.
 
-CI builds `Dockerfile.hermes-ingest` and `Dockerfile.hermes-egress` in addition to worker/web. Worker/web builds alone are **not** proof of Hermes. Plugin restore compares the **installed** tree hash to the read-only vendor (not a writable stamp).
+CI builds `Dockerfile.hermes-ingest` and `Dockerfile.hermes-egress` in addition to worker/web. It does **not** `docker build` `Dockerfile.hermes` on `ubuntu-latest`: the base image is 4.65 GB. Contract tests cover the gateway Dockerfile. Worker/web builds alone are **not** proof of Hermes. Plugin restore compares the **installed** tree hash to the read-only vendor (not a writable stamp).
 
 ## Shadow-study continuity gate (unresolved)
 
@@ -119,11 +121,56 @@ Stage A does **not** query production. Canonical cutover stays blocked until a l
 
 If the owner approves an external web-search backend for Stage C, the owner reviews its hostname and adds it explicitly to `config/hermes/connect-allowlist.json` `allow_suffixes` before the pilot. Add the same host to `config/hermes/source-policy.json` only when it is also a citation source. Until that allowlist entry exists, the proxy denies the host with `connect_not_allowlisted`. No search-backend host is added by this note.
 
+## Gateway image (`jarvise-hermes:local`)
+
+`hermes` is built from `infra/docker/Dockerfile.hermes`. The runtime tag is `jarvise-hermes:local`. `FROM` is the linux/amd64 pin in the table above. The Dockerfile copies only `src/jarvise_trader` into `JARVISE_TRADER_ROOT` (default `/opt/jarvise/src`) and prepends that directory on `PYTHONPATH`. After a rebuild, `import jarvise_trader` is expected from `/opt/hermes/.venv/bin/python`. The copied tree is owned by `HERMES_UID`:`HERMES_GID` (default `10000`) and is world-readable. Compose still sets the entrypoint to `hermes-entrypoint.sh` and `command: ["gateway", "run"]`. The image does not change the process user, so s6 still starts as root and drops to `hermes`.
+
+Baking the library does not wire S4, does not enable trading, and does not require a `.env` change. `dashboard.enabled` stays `false`. The service publishes no host port, including `9119` and `8642`. `mem_limit` stays `3072m`. `hermes-ingest` and `hermes-egress` do not contain `jarvise_trader`.
+
 ### Deploy does not rebuild Hermes images
 
-The automatic GitHub Deploy workflow (`infra/deploy/vps-deploy.sh` on push to `main`) rebuilds only the `jobs` and `web` images. The `hermes`, `hermes-ingest`, and `hermes-egress` images and containers are not rebuilt or recreated by it: those services are `profiles: [hermes]`, and the default compose build and `up` omit that profile.
+The automatic GitHub Deploy workflow (`infra/deploy/vps-deploy.sh` on push to `main`) still omits `--profile hermes`. It rebuilds the default-profile images (including `jobs` and `web`) and does not build or recreate `hermes`, `hermes-ingest`, or `hermes-egress`. After this image change is on `main`, Deploy checks out the Dockerfile and leaves the already-running Hermes containers on their previous images.
 
-Before Stage C activation, the owner-approved procedure must rebuild and recreate `hermes-ingest` and `hermes-egress` (and the `hermes` container if its image, config, plugins, or entrypoint changed), then verify baked file hashes in those containers against merged `main` (for example `src/jarvise_intel/digest.py` and `policy.py` inside `hermes-ingest` and `hermes-egress`) and run `scripts/hermes-isolation-check.sh`. This PR does not do that rebuild.
+### Rebuild before Stage C (owner-approved; not Stage C)
+
+Run this only after the image change is checked out on the VPS, and only with an explicit owner OK. Do it outside **:14–:27 Asia/Bangkok**. No `.env` edit is required. Do not set `JARVISE_LIVE_TRADING`, `JARVISE_QUICK_EXECUTE`, `JARVISE_ASSIST_REDUCE`, `JARVISE_ASSIST_CANCEL_OWNER`, or `JARVISE_DIGEST_PRODUCER`. Do not set `JARVISE_HERMES_SMOKE=1`. Do not touch LearningYard or host `127.0.0.1:8642`. Do not `compose down -v`, prune volumes, or rewrite `data/hermes/gateway`.
+
+From `/opt/jarvise`, with the prod overlay. Name the three services. Do not run a bare `docker compose --profile hermes up -d`.
+
+Record the current image IDs first:
+
+```bash
+docker inspect -f '{{.Name}} {{.Image}}' jarvise-hermes-1 jarvise-hermes-egress-1 jarvise-hermes-ingest-1
+```
+
+Build, then recreate in dependency order (egress, then hermes, then ingest):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  build hermes-egress hermes hermes-ingest
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  up -d hermes-egress
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  up -d hermes
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  up -d hermes-ingest
+```
+
+`up -d hermes` waits until egress is healthy (`depends_on`). Naming the services keeps the paper stack (redis, jobs, n8n, openclaw, web) from being recreated. This restarts the three Hermes containers only. OpenClaw stays the digest producer. This is not Stage C activation. Stage C step 4 above is unchanged and is still a later owner instruction.
+
+Verify:
+
+- The running gateway image is `jarvise-hermes:local`. Image history still shows the base `FROM` pin.
+- `docker exec jarvise-hermes-1 /opt/hermes/.venv/bin/python -c 'import jarvise_trader'` succeeds.
+- Baked `/app/src/jarvise_intel/digest.py` and `policy.py` inside `hermes-ingest` and `hermes-egress` match merged `main`.
+- Egress has the allowlist mount: `/config/hermes/connect-allowlist.json` is present.
+- Containers are healthy and RestartCount is not looping. Optionally run `scripts/hermes-isolation-check.sh` on a local throwaway project, never against the VPS project.
+- `JARVISE_LIVE_TRADING`, `JARVISE_QUICK_EXECUTE`, `JARVISE_ASSIST_REDUCE`, and `JARVISE_ASSIST_CANCEL_OWNER` are still off. `JARVISE_DIGEST_PRODUCER` is unset or empty.
+- Rendered gateway `dashboard.enabled` is still `false`.
+- LearningYard `127.0.0.1:8642` is untouched. Jarvise publishes no host `9119` and no host `8642`.
+- `http://100.89.171.36:8080/healthz` is still 200 with `paper_only` true.
+
+Rollback: tag the recorded image IDs back onto `jarvise-hermes:local`, `jarvise-hermes-egress:local`, and `jarvise-hermes-ingest:local`, then `up -d` the same three service names. The gateway ID from before the first custom build is the stock pin `sha256:3bc37fd8546e90fc41fe0d29511b4052840c281617cbcec6093bfe03d86a4ad9`. Do not `down -v`.
 
 ## Rollback
 
@@ -146,7 +193,7 @@ Order:
 - [ ] Claude Stage B approval on the PR
 - [ ] Explicit owner cutover / `fdpy` instruction for Stage C
 - [ ] If the owner approves an external web-search backend for Stage C, its hostname is reviewed by the owner and added to `config/hermes/connect-allowlist.json` `allow_suffixes` before the pilot (and to `source-policy.json` only if it is also a citation source). Otherwise the proxy denies it with `connect_not_allowlisted`
-- [ ] Before Stage C activation, rebuild and recreate `hermes-ingest` and `hermes-egress` (and `hermes` if its image, config, plugins, or entrypoint changed), verify baked `digest.py` and `policy.py` hashes in those containers against merged `main`, and run `scripts/hermes-isolation-check.sh`. GitHub Deploy rebuilds only `jobs` and `web` and does not do this. This PR does not do it
+- [ ] Before Stage C activation, and after the custom gateway image is on `main`, rebuild and recreate `hermes-egress`, `hermes`, and `hermes-ingest` by those service names (not a bare `--profile hermes up -d`). Verify the gateway tag `jarvise-hermes:local`, `import jarvise_trader`, baked `digest.py` and `policy.py` hashes against merged `main`, the egress allowlist mount, flags still off, `JARVISE_DIGEST_PRODUCER` unset or empty, `dashboard.enabled` still false, LearningYard `127.0.0.1:8642` untouched, and no host `9119`. GitHub Deploy omits `--profile hermes` and does not do this. Baking the library does not wire S4, does not enable trading, and does not require a `.env` change
 
 ## MCP manual check (when profile is running)
 

@@ -17,6 +17,11 @@ PLUGIN_PIN = ROOT / "config" / "hermes" / "plugins" / "mcp-serve" / "PIN"
 CONFIG_TMPL = ROOT / "config" / "hermes" / "config.yaml.template"
 INIT = ROOT / "infra" / "docker" / "init-hermes-plugins.sh"
 CONFIG_HELPER = ROOT / "infra" / "docker" / "hermes_config_toolsets.py"
+DOCKERFILE_HERMES = ROOT / "infra" / "docker" / "Dockerfile.hermes"
+HERMES_BASE_PIN = (
+    "nousresearch/hermes-agent@sha256:3bc37fd8546e90fc41fe0d29511b4052840c281617cbcec6093bfe03d86a4ad9"
+)
+ISO_SCRIPT = ROOT / "scripts" / "hermes-isolation-check.sh"
 
 
 def _service_block(text: str, service: str) -> str:
@@ -57,14 +62,18 @@ def test_hermes_services_are_profile_gated() -> None:
 def test_hermes_image_pin_gateway_run_and_isolation() -> None:
     text = COMPOSE.read_text(encoding="utf-8")
     hermes = _service_block(text, "hermes")
-    image_lines = [line for line in hermes.splitlines() if "image:" in line]
-    assert image_lines, "hermes image pin missing"
-    assert (
-        "nousresearch/hermes-agent@sha256:3bc37fd8546e90fc41fe0d29511b4052840c281617cbcec6093bfe03d86a4ad9"
-        in image_lines[0]
-    )
+    image_lines = [line.strip() for line in hermes.splitlines() if line.strip().startswith("image:")]
+    assert image_lines == ["image: jarvise-hermes:local"]
+    assert HERMES_BASE_PIN not in image_lines[0]
     assert "latest" not in image_lines[0]
     assert "stable" not in image_lines[0]
+    assert "dockerfile: infra/docker/Dockerfile.hermes" in hermes
+    assert "context: ." in hermes
+    assert "HERMES_UID: ${HERMES_UID:-10000}" in hermes
+    assert "HERMES_GID: ${HERMES_GID:-10000}" in hermes
+    assert "JARVISE_TRADER_ROOT: ${JARVISE_TRADER_ROOT:-/opt/jarvise/src}" in hermes
+    dockerfile = DOCKERFILE_HERMES.read_text(encoding="utf-8")
+    assert f"FROM {HERMES_BASE_PIN}" in dockerfile
     assert 'command: ["gateway", "run"]' in hermes
     assert "hermes-entrypoint.sh" in hermes
     assert _networks(hermes) == {"hermes_net", "hermes_api"}
@@ -149,6 +158,7 @@ def test_vendored_mcp_serve_pin_and_init() -> None:
     assert "hermes_config_toolsets.py" in hermes
     tmpl = CONFIG_TMPL.read_text(encoding="utf-8")
     assert "fallback_providers: []" in tmpl
+    assert "dashboard:\n  enabled: false" in tmpl
     assert "mcp-serve" in tmpl
     assert 'default: ""' in tmpl
     assert "- skills" not in tmpl
@@ -168,6 +178,20 @@ def test_ci_builds_hermes_images() -> None:
     text = CI.read_text(encoding="utf-8")
     assert "Dockerfile.hermes-ingest" in text
     assert "Dockerfile.hermes-egress" in text
+    # Gateway base is 4.65 GB. Contract tests cover Dockerfile.hermes; CI does not build it.
+    assert "docker build -f infra/docker/Dockerfile.hermes " not in text
+    assert "docker build -f infra/docker/Dockerfile.hermes\n" not in text
+
+
+def test_isolation_script_builds_custom_gateway_before_up() -> None:
+    text = ISO_SCRIPT.read_text(encoding="utf-8")
+    assert "Never the VPS" in text
+    assert 'PROJECT="jarvise-hermes-iso-$$"' in text
+    assert "build hermes-egress hermes-ingest" not in text
+    build_at = text.index("build hermes-egress hermes hermes-ingest")
+    up_at = text.index("up -d hermes-egress hermes")
+    assert build_at < up_at
+    assert "import jarvise_trader" in text
 
 
 def test_hermes_openrouter_key_is_not_the_shared_host_key() -> None:

@@ -30,6 +30,8 @@ HERMES_MODEL=anthropic/claude-sonnet-5.5
 JARVISE_HERMES_OPENROUTER_KEY=
 JARVISE_UID=1000
 JARVISE_GID=1000
+HERMES_UID=10000
+HERMES_GID=10000
 EOF
 
 # Point compose data dirs at throwaway paths via bind overrides.
@@ -52,8 +54,8 @@ EOF
 
 cp "${ROOT}/config/hermes/config.yaml.template" "${GATEWAY_DATA}/config.yaml"
 
-echo "[iso] building egress + ingest images"
-docker compose -p "${PROJECT}" --env-file "${ENV_FILE}" -f docker-compose.yml -f tmp-hermes-iso/compose.override.yml --profile hermes build hermes-egress hermes-ingest
+echo "[iso] building egress + hermes + ingest images"
+docker compose -p "${PROJECT}" --env-file "${ENV_FILE}" -f docker-compose.yml -f tmp-hermes-iso/compose.override.yml --profile hermes build hermes-egress hermes hermes-ingest
 
 echo "[iso] cold start"
 docker compose -p "${PROJECT}" --env-file "${ENV_FILE}" -f docker-compose.yml -f tmp-hermes-iso/compose.override.yml --profile hermes up -d hermes-egress hermes
@@ -76,6 +78,14 @@ if [ "$ok" != 1 ]; then
   exit 1
 fi
 echo "[iso] health OK (cold)"
+
+echo "[iso] image interpreter can import jarvise_trader as uid 10000"
+docker compose -p "${PROJECT}" --env-file "${ENV_FILE}" -f docker-compose.yml -f tmp-hermes-iso/compose.override.yml \
+  exec -T --user 10000:10000 hermes \
+  /opt/hermes/.venv/bin/python -c "import jarvise_trader" || {
+  echo "[iso] FAIL: import jarvise_trader failed" >&2
+  exit 1
+}
 
 echo "[iso] config helper runs in hermes image (PyYAML preferred; structural fallback OK)"
 # Quote the container path inside sh -c so Git Bash/MSYS does not rewrite /opt/... .
