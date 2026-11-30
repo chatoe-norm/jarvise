@@ -656,6 +656,68 @@ export const api = {
       method: "POST",
     }),
   getModelRouting: () => request<import("@/types/modelRouting").ModelRoutingMatrix>("/api/openclaw/model-routing"),
+  partnerOwnerOverview: () => request<PartnerOwnerOverview>("/api/owner/partner"),
+  partnerSetWebApproval: (partnerId: string, status: "approved" | "rejected") =>
+    request<{ ok: boolean; partner_id?: string; approval_status?: string; detail?: string }>(
+      `/api/owner/partner/web-accounts/${encodeURIComponent(partnerId)}/approval`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status }),
+      },
+    ),
+};
+
+export type PartnerWebAccount = {
+  partner_id: string;
+  display_name: string;
+  email: string | null;
+  line_sub: string | null;
+  google_sub: string | null;
+  approval_status: "pending" | "approved" | "rejected" | string;
+  created_at_ms: number;
+  updated_at_ms: number;
+  totp_enabled: boolean;
+  ledger_name: string | null;
+  ledger_status: string | null;
+};
+
+export type PartnerOwnerOverview = {
+  ok: boolean;
+  note_th?: string;
+  web_accounts: PartnerWebAccount[];
+  portfolio: {
+    active_count: number;
+    closed_count: number;
+    active: Array<{
+      partner_id: string;
+      name: string;
+      is_admin: boolean;
+      units_e8: number;
+      cost_usdt: string;
+      telegram_bound: boolean;
+    }>;
+  };
+  pending_requests: Array<{
+    request_id: string;
+    partner_id: string;
+    partner_name: string;
+    kind: string;
+    created_at_ms: number;
+    expires_at_ms: number;
+    confirm_on: string;
+  }>;
+  kyc: Array<{
+    partner_id: string;
+    name: string;
+    is_admin: boolean;
+    status: string;
+    state: string;
+    bank_code?: string;
+    account_last4?: string;
+  }>;
+  ledger: { ok: boolean; mismatch_count: number };
+  at_ms: number;
 };
 
 export type RiskCapsPayload = {
