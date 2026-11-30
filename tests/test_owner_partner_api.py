@@ -57,7 +57,8 @@ def test_owner_partner_overview_lists_pending(client: TestClient) -> None:
     body = resp.json()
     assert body["ok"] is True
     assert any(
-        row["partner_id"] == pid and row["approval_status"] == "pending" for row in body["web_accounts"]
+        row["partner_id"] == pid and row["approval_status"] == "pending"
+        for row in body["web_accounts"]
     )
     assert "portfolio" in body
     assert "pending_requests" in body
