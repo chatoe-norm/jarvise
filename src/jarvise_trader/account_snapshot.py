@@ -25,7 +25,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from decimal import ROUND_CEILING, Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import cast
 
@@ -125,6 +125,7 @@ INCOMPLETE_REASONS: frozenset[str] = frozenset(
         "missing_order_identity",
         "conflicting_order",
         "unknown_order_qty",
+        "unknown_order_shape",
         "unknown_order_state",
         "unverified_stop_type",
         "conflicting_alias",
@@ -412,7 +413,13 @@ def _load_bound(directory: str | Path, loaded: TraderSettings, now_ms: int) -> A
     if _nesting_limit(text, _limits().max_depth):
         return AccountLoad(None, "bad_document")
     try:
-        payload = json.loads(text, parse_constant=_reject_constant)
+        payload = json.loads(
+            text,
+            parse_constant=_reject_constant,
+            object_pairs_hook=_reject_duplicate_pairs,
+        )
+    except _DuplicateKey:
+        return AccountLoad(None, "duplicate_key")
     except (json.JSONDecodeError, ValueError, UnicodeError, RecursionError):
         return AccountLoad(None, "bad_json")
     try:
@@ -656,6 +663,20 @@ def _settings(settings: TraderSettings | None) -> TraderSettings:
     if settings is None:
         return load_trader_settings(None, quiet=True)
     return require_settings(settings)
+
+
+class _DuplicateKey(Exception):
+    """A JSON object repeated a member name."""
+
+
+def _reject_duplicate_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Build one object. A repeated key is rejected at every nesting level."""
+    found: dict[str, object] = {}
+    for key, value in pairs:
+        if key in found:
+            raise _DuplicateKey
+        found[key] = value
+    return found
 
 
 def _reject_constant(name: str) -> None:
@@ -1086,6 +1107,10 @@ def _too_late(stamp: int, written: int, now_ms: int | None) -> bool:
     return stamp > written
 
 
+def _stop_qty_covers(position: _PositionDoc) -> bool:
+    return position.stop is not None and position.stop_qty is not None and position.stop_qty >= position.qty
+
+
 def _recompute_reasons(reasons: tuple[str, ...], positions: Sequence[_PositionDoc]) -> set[str]:
     found = set(reasons)
     for position in positions:
@@ -1101,6 +1126,8 @@ def _recompute_reasons(reasons: tuple[str, ...], positions: Sequence[_PositionDo
             position.close_position or (position.stop_qty is not None and position.stop_qty > 0)
         ):
             found.add("unknown_stop_trigger")
+        elif position.close_position and not _stop_qty_covers(position):
+            found.add("unknown_order_qty")
     return found
 
 
@@ -1142,7 +1169,7 @@ def _to_context(document: _SnapshotDoc) -> AccountContext:
 
 def _to_position(item: _PositionDoc) -> AccountPosition:
     trigger = item.stop is not None
-    covered = trigger and (item.close_position or (item.stop_qty is not None and item.stop_qty >= item.qty))
+    covered = _stop_qty_covers(item)
     has_orders = trigger
     return AccountPosition(
         symbol=item.symbol,
@@ -1365,16 +1392,24 @@ def _ascii_int(text: str) -> int | None:
         return None
 
 
-def _reserved_margin(qty: Decimal, entry: Decimal, leverage: int) -> Decimal:
-    """Round ``qty * entry / leverage`` up to the catalog storage scale.
+def _scaled_units(qty: Decimal, entry: Decimal, leverage: int, scale: int) -> int:
+    """Exact numerator of ``ceil(qty * entry / leverage)`` at ``scale`` places."""
+    qty_numer, qty_denom = qty.as_integer_ratio()
+    entry_numer, entry_denom = entry.as_integer_ratio()
+    numer = qty_numer * entry_numer * (10**scale)
+    denom = qty_denom * entry_denom * leverage
+    return (numer + denom - 1) // denom
 
-    The input exponent cap stays on the operands. Only this derived quotient
-    is quantized, and it is never rounded down.
+
+def _reserved_margin(qty: Decimal, entry: Decimal, leverage: int) -> Decimal:
+    """Ceil ``qty * entry / leverage`` to the catalog storage scale.
+
+    The quotient is an exact scaled-integer division. Ambient Decimal
+    precision never rounds the product down before the ceiling.
     """
-    raw = qty * entry / Decimal(leverage)
-    quantum = Decimal(1).scaleb(-_limits().margin_scale)
+    scale = _limits().margin_scale
     try:
-        rounded = raw.quantize(quantum, rounding=ROUND_CEILING)
+        rounded = Decimal(_scaled_units(qty, entry, leverage, scale)).scaleb(-scale)
     except (InvalidOperation, ValueError, OverflowError):
         raise SnapshotNumberError from None
     if not _decimal_in_bounds(rounded, _limits()):

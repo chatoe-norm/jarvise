@@ -622,9 +622,9 @@ def test_r2_sibling_bad_aliases_and_blank_fields_fail_closed() -> None:
     assert disagreed.document is not None
     assert "conflicting_alias" in disagreed.document["incomplete_reasons"]
     typed = _stop(type=1)
-    assert _build(open_order_rows=[typed]).reason == "bad_order"
+    assert _build(open_order_rows=[typed]).reason == "incomplete"
     blank_qty = _stop(origQty="")
-    assert _build(open_order_rows=[blank_qty]).reason == "bad_order"
+    assert _build(open_order_rows=[blank_qty]).reason == "incomplete"
     filled = _stop(
         type="LIMIT",
         side="BUY",

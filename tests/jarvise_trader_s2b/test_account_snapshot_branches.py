@@ -29,18 +29,6 @@ from jarvise_trader.account_snapshot import (
 )
 from jarvise_trader.account_source import build_account_snapshot
 
-_DONE = (
-    "CANCELED",
-    "CANCELLED",
-    "EXPIRED",
-    "EXPIRED_IN_MATCH",
-    "FILLED",
-    "FINISHED",
-    "REJECTED",
-    "TRIGGERED",
-)
-_WORKING = ("ACCEPTED", "PARTIALLY_FILLED", "PENDING_NEW", "WORKING")
-
 
 def _raw(document: dict[str, object]) -> dict[str, object]:
     return json.loads(json.dumps(document))
@@ -273,11 +261,40 @@ def test_brackets_and_order_shapes() -> None:
         built = _build(leverage_bracket_rows=rows, fetched_at_ms=_times(leverage_brackets=NOW))
         assert built.document["maintenance_margin_rate"] is None
         assert "bad_brackets" in built.document["incomplete_reasons"]
-    for status in _DONE:
+    for status in ("CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "FILLED", "REJECTED"):
         done = _build(open_order_rows=[_stop(status=status, reduceOnly="false", price="1", origQty="1")])
+        assert done.document is not None
         assert done.document["pending_orders"] == []
-    for status in _WORKING:
-        working = _build(
+        assert done.document["complete"] is True
+    for status in ("CANCELLED", "FINISHED", "TRIGGERED"):
+        unknown = _build(
+            position_rows=[],
+            open_order_rows=[
+                _stop(status=status, reduceOnly="false", price="1", origQty="1", executedQty="0")
+            ],
+        )
+        assert unknown.document is not None
+        assert unknown.document["pending_orders"] == []
+        assert unknown.document["complete"] is False
+        assert "unknown_order_state" in unknown.document["incomplete_reasons"]
+    working = _build(
+        position_rows=[],
+        open_order_rows=[
+            _stop(
+                status="PARTIALLY_FILLED",
+                type="LIMIT",
+                side="SELL",
+                reduceOnly="false",
+                price="3",
+                origQty="1",
+                executedQty="0.2",
+            )
+        ],
+    )
+    assert working.document is not None
+    assert working.document["pending_orders"][0]["side"] == "short"
+    for status in ("ACCEPTED", "PENDING_NEW", "WORKING"):
+        refused = _build(
             position_rows=[],
             open_order_rows=[
                 _stop(
@@ -287,29 +304,37 @@ def test_brackets_and_order_shapes() -> None:
                     reduceOnly="false",
                     price="3",
                     origQty="1",
-                    executedQty="0.2",
+                    executedQty="0",
                 )
             ],
         )
-        assert working.document["pending_orders"][0]["side"] == "short"
-    assert _build(open_order_rows=[_stop(status="MYSTERY")]).reason == "bad_order"
-    assert _build(open_order_rows=[_stop(status=1)]).reason == "bad_order"
-    assert _build(open_order_rows=[_stop(status="")]).reason == "bad_order"
-    assert _build(open_order_rows=[_stop(symbol="x")]).reason == "bad_order"
-    assert _build(open_order_rows=[_stop(side="HOLD")]).reason == "bad_order"
-    assert _build(open_order_rows=[_stop(positionSide="HEDGE")]).reason == "bad_order"
-    assert _build(open_order_rows=[_stop(positionSide=1)]).reason == "bad_order"
-    assert _build(open_order_rows=[_stop(origQty="-1")]).reason == "bad_order"
-    assert _build(open_order_rows=[_stop(executedQty="nope")]).reason == "bad_order"
-    assert _build(open_order_rows=[_stop(executedQty="2", origQty="1")]).reason == "bad_order"
+        assert refused.document is not None
+        assert refused.document["pending_orders"] == []
+        assert refused.document["complete"] is False
+    for overrides in (
+        {"status": "MYSTERY"},
+        {"status": 1},
+        {"status": ""},
+        {"symbol": "x"},
+        {"side": "HOLD"},
+        {"positionSide": "HEDGE"},
+        {"positionSide": 1},
+        {"origQty": "-1"},
+        {"executedQty": "nope"},
+        {"executedQty": "2", "origQty": "1"},
+    ):
+        shaped = _build(open_order_rows=[_stop(**overrides)])
+        assert shaped.document is not None
+        assert shaped.reason == "incomplete"
     invalid_trigger = _build(open_order_rows=[_stop(stopPrice="nope")])
     assert invalid_trigger.document is not None
     assert invalid_trigger.document["positions"][0]["stop"] is None
     assert invalid_trigger.document["positions"][0]["stop_qty"] is None
     assert "unknown_stop_trigger" in invalid_trigger.document["incomplete_reasons"]
-    assert _build(open_order_rows=[_stop(price="nope", stopPrice="")]).reason == "bad_order"
+    assert _build(open_order_rows=[_stop(price="nope", stopPrice="")]).reason == "incomplete"
     naked = _build(open_order_rows=[{"type": "LIMIT", "reduceOnly": False}])
-    assert naked.reason == "bad_order"
+    assert naked.document is not None
+    assert naked.reason == "incomplete"
     zero = _build(
         open_order_rows=[
             {"type": "LIMIT", "reduceOnly": False, "origQty": "0", "executedQty": "0", "status": "NEW"}
@@ -342,7 +367,9 @@ def test_brackets_and_order_shapes() -> None:
     )
     assert closed.document["positions"][0]["close_position"] is True
     flags = _build(open_order_rows=[_stop(reduceOnly=0, closePosition="false", price="49000")])
-    assert flags.document["pending_orders"]
+    assert flags.document["pending_orders"] == []
+    assert flags.document["positions"][0]["stop"] is None
+    assert "unknown_order_shape" in flags.document["incomplete_reasons"]
     truthy = _build(open_order_rows=[_stop(reduceOnly=" TRUE ")])
     assert truthy.document["positions"][0]["stop"] == "49000"
     ignored = _build(open_order_rows=[_stop(reduceOnly=2)])
@@ -434,7 +461,10 @@ def test_remaining_builder_branches() -> None:
         open_order_rows=[typeless],
         symbol_config_rows=[_config(symbol="ETHUSDT")],
     )
-    assert pending.document["pending_orders"][0]["symbol"] == "ETHUSDT"
+    assert pending.document is not None
+    assert pending.document["pending_orders"] == []
+    assert pending.document["complete"] is False
+    assert "unknown_order_shape" in pending.document["incomplete_reasons"]
     uncovered = _stop()
     uncovered.pop("positionSide")
     covered = _build(open_order_rows=[uncovered])
@@ -665,8 +695,10 @@ def test_reader_repairs_and_clamps(tmp_path: Path) -> None:
     (other / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(uncovered), encoding="utf-8")
     closed = load_account_context(other, _settings(), NOW)
     assert closed.context is not None
-    assert closed.context.positions[0].stop_covered is True
+    assert closed.context.positions[0].stop_covered is False
     assert closed.context.positions[0].has_open_orders is True
+    assert closed.reason == "incomplete"
+    assert closed.context.complete is False
     blank = _held()
     blank["positions"][0]["position_side"] = None
     blank["positions"][0]["margin_asset"] = None

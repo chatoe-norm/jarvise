@@ -268,9 +268,9 @@ def test_stop_coverage_rules() -> None:
     assert wrong.document["positions"][0]["stop"] is None
     naked = _build(open_order_rows=[_stop(reduceOnly="false", price="49000")])
     assert naked.document["positions"][0]["stop"] is None
-    assert naked.document["pending_orders"]
-    assert naked.document["pending_orders"][0]["reserved_margin_usdt"] == "98"
-    executed = _build(open_order_rows=[_stop(origQty="0.01", executedQty="0.004")])
+    assert naked.document["pending_orders"] == []
+    assert "unknown_order_shape" in naked.document["incomplete_reasons"]
+    executed = _build(open_order_rows=[_stop(status="PARTIALLY_FILLED", origQty="0.01", executedQty="0.004")])
     assert executed.document["positions"][0]["stop_qty"] == "0.006"
 
 

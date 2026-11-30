@@ -277,7 +277,11 @@ def test_r1_m4_enum_containers_do_not_escape(tmp_path: Path) -> None:
             == "bad_status"
         )
         assert _build(position_rows=[_position(positionSide=value)]).document is None
-        assert _build(open_order_rows=[_stop(side=value)]).document is None
+        shaped = _build(open_order_rows=[_stop(side=value)])
+        assert shaped.document is not None
+        assert shaped.document["complete"] is False
+        assert shaped.document["pending_orders"] == []
+        assert shaped.document["positions"][0]["stop"] is None
         margin = _build(symbol_config_rows=[_config(margin=value)])  # type: ignore[arg-type]
         assert margin.document is None or margin.document["complete"] is False
         assert _build(new_margin_mode=value).document is None  # type: ignore[arg-type]
@@ -550,7 +554,10 @@ def test_r1_h2_h3_odd_identity_and_qty_stay_unknown() -> None:
         ).document
         is not None
     )
-    assert _build(open_order_rows=[_stop(type="LIMIT", price="10", stopPrice="nope")]).reason == "bad_order"
+    priced = _build(open_order_rows=[_stop(type="LIMIT", price="10", stopPrice="nope")])
+    assert priced.document is not None
+    assert priced.reason == "incomplete"
+    assert "unknown_order_shape" in priced.document["incomplete_reasons"]
     assert (
         _build(
             position_rows=[],
@@ -567,7 +574,7 @@ def test_r1_h2_h3_odd_identity_and_qty_stay_unknown() -> None:
                 }
             ],
         ).reason
-        == "bad_order"
+        == "incomplete"
     )
     algo = {
         "symbol": "BTCUSDT",
@@ -580,7 +587,9 @@ def test_r1_h2_h3_odd_identity_and_qty_stay_unknown() -> None:
         "algoId": 88033,
         "executedQty": "nope",
     }
-    assert _build(open_order_rows=[], algo_order_rows=[algo]).reason == "bad_order"
+    refused_algo = _build(open_order_rows=[], algo_order_rows=[algo])
+    assert refused_algo.document is not None
+    assert refused_algo.reason == "incomplete"
     zeroish = dict(algo)
     zeroish["executedQty"] = "0.00"
     zeroish["algoId"] = 88034
@@ -601,7 +610,9 @@ def test_r1_h2_h3_odd_identity_and_qty_stay_unknown() -> None:
     closing.pop("executedQty")
     closed = _build(open_order_rows=[closing])
     assert closed.document is not None
-    assert closed.document["positions"][0]["close_position"] is True
+    assert closed.document["positions"][0]["close_position"] is False
+    assert closed.document["positions"][0]["stop"] is None
+    assert "unknown_order_qty" in closed.document["incomplete_reasons"]
     resting = _limit()
     resting.pop("executedQty")
     unknown_qty = _build(position_rows=[], open_order_rows=[resting])
