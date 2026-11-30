@@ -54,7 +54,11 @@ sudo /opt/jarvise/infra/deploy/vps-deploy.sh
 
 ### Deploy health check
 
-After `docker compose up -d`, `vps-deploy.sh` runs `infra/deploy/healthz-wait.sh` against `http://${TAILSCALE_IP}:8080/healthz`. Web may not be listening for a few seconds. The helper polls until the response is HTTP 200 and the body has JSON `"paper_only": true`, or until the attempt budget or the overall deadline runs out. `false`, a missing key, and the string `"true"` are not healthy.
+After `docker compose up -d`, `vps-deploy.sh` runs `infra/deploy/healthz-wait.sh` against `http://${TAILSCALE_IP}:8080/healthz`. Web may not be listening for a few seconds. The helper polls until the response is HTTP 200 and the body is a JSON object whose top-level `paper_only` is boolean `true`, or until the attempt budget or the overall deadline runs out. A nested `paper_only`, `false`, a missing key, the string `"true"`, the number `1`, a top-level array, and malformed JSON are not healthy. Parsing uses `python3`. If `python3` is missing, the check fails closed.
+
+The overall deadline caps each request (`curl --max-time` and `--connect-timeout`) and each sleep to the time still remaining. A healthy body that arrives after the deadline is rejected.
+
+`vps-deploy.sh` replaces itself via `git checkout` while it is running. The first deploy after this change merges still runs the old single curl. The helper takes effect from the next deploy.
 
 GitHub Deploy calls the script with `sudo`, which does not keep the caller's environment, so the defaults below apply on that path. A manual run can override them on the `sudo` command:
 
@@ -66,7 +70,7 @@ sudo DEPLOY_HEALTHZ_ATTEMPTS=60 /opt/jarvise/infra/deploy/vps-deploy.sh
 | --- | --- | --- |
 | `DEPLOY_HEALTHZ_ATTEMPTS` | 30 | Maximum curl attempts |
 | `DEPLOY_HEALTHZ_INTERVAL_S` | 2 | Seconds to sleep between attempts |
-| `DEPLOY_HEALTHZ_TIMEOUT_S` | 90 | Overall deadline in seconds; stop when the attempts or this deadline is exhausted |
+| `DEPLOY_HEALTHZ_TIMEOUT_S` | 90 | Overall deadline in seconds. Each curl and each sleep is capped to the time left. Stop when the attempts or this deadline is exhausted |
 | `DEPLOY_HEALTHZ_CURL_MAX_TIME_S` | 5 | Per-request `curl --max-time` |
 
 Each value must be a positive integer. An invalid value stops the deploy immediately (exit 2) and names the variable.

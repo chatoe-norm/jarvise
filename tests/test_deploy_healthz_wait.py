@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import os
+import re
+import shutil
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -28,7 +31,7 @@ SETTINGS = (
 )
 
 FAKE_CURL = """\
-#!/usr/bin/env bash
+#!/bin/bash
 # Test double. One response file per attempt: "http CODE" or "exit CODE", then a body.
 set -euo pipefail
 count_file="${CURL_COUNT_FILE:?}"
@@ -46,12 +49,14 @@ printf '%s\\n' "$n" > "$count_file"
 
 outfile=""
 write_out=""
+max_time=""
 prev=""
 for arg in "$@"; do
   if [[ -n "$prev" ]]; then
     case "$prev" in
       -o|--output) outfile="$arg" ;;
       -w|--write-out) write_out="$arg" ;;
+      --max-time|-m) max_time="$arg" ;;
     esac
     prev=""
     continue
@@ -59,10 +64,22 @@ for arg in "$@"; do
   case "$arg" in
     --output=*|-o=*) outfile="${arg#*=}" ;;
     --write-out=*|-w=*) write_out="${arg#*=}" ;;
-    --max-time=*|-m=*) ;;
+    --max-time=*|-m=*) max_time="${arg#*=}" ;;
     -o|--output|-w|--write-out|--max-time|-m) prev="$arg" ;;
   esac
 done
+
+# CURL_SLEEP_MAX_TIME=1 sleeps the --max-time the helper passed (a slow curl that
+# honors the cap). CURL_SLEEP_S sleeps that many seconds even if --max-time is shorter.
+if [[ -n "${CURL_SLEEP_MAX_TIME:-}" ]]; then
+  if [[ -z "$max_time" ]]; then
+    echo "fake curl: --max-time was not passed" >&2
+    exit 99
+  fi
+  sleep "$max_time"
+elif [[ -n "${CURL_SLEEP_S:-}" ]]; then
+  sleep "$CURL_SLEEP_S"
+fi
 
 spec="$resp_dir/$n"
 if [[ ! -f "$spec" ]]; then
@@ -231,6 +248,152 @@ def test_whitespace_around_colon_is_healthy(tmp_path: Path) -> None:
     assert _count(tmp_path) == 1
 
 
+REJECTED_BODIES = [
+    pytest.param('{"paper_only":true', id="malformed"),
+    pytest.param('{"paper_only":false,"nested":{"paper_only":true}}', id="nested-only"),
+    pytest.param('{"ok":true,"paper_only":false}', id="top-level-false"),
+    pytest.param('{"ok":true,"paper_only":"true"}', id="string-true"),
+    pytest.param('{"paper_only":1}', id="number-one"),
+    pytest.param('[{"paper_only":true}]', id="top-level-array"),
+]
+
+ACCEPTED_BODIES = [
+    pytest.param('{"ok":true,"paper_only":true,"live_trading":false}', id="extra-fields"),
+    pytest.param('{"paper_only" :true}', id="space-before-colon"),
+    pytest.param('{ "paper_only" : true }', id="spaces-around-key"),
+    pytest.param('{\n  "ok": true,\n  "paper_only": true\n}', id="pretty"),
+    pytest.param('\t{"paper_only":\ttrue}\n', id="tab-and-trailing-newline"),
+]
+
+
+@pytest.mark.parametrize("body", REJECTED_BODIES)
+def test_only_top_level_boolean_true_is_healthy(tmp_path: Path, body: str) -> None:
+    result = _run(
+        tmp_path,
+        [("http", "200", body)],
+        settings={"DEPLOY_HEALTHZ_ATTEMPTS": "1"},
+    )
+    assert result.returncode == 1, result.stdout
+    assert result.stdout.strip() == ""
+    assert _count(tmp_path) == 1
+    assert "http 200" in result.stderr
+
+
+@pytest.mark.parametrize("body", ACCEPTED_BODIES)
+def test_whitespace_and_extra_fields_stay_healthy(tmp_path: Path, body: str) -> None:
+    result = _run(tmp_path, [("http", "200", body)])
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == body.strip()
+    assert _count(tmp_path) == 1
+
+
+def test_missing_python3_fails_closed(tmp_path: Path) -> None:
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("cat", "head", "mktemp", "rm", "sleep", "tail", "tr"):
+        source = shutil.which(name)
+        assert source is not None
+        (tools / name).symlink_to(source)
+    nested = '{"paper_only":false,"nested":{"paper_only":true}}'
+    _prepare(tmp_path, [("http", "200", nested)])
+    bash = shutil.which("bash")
+    assert bash is not None
+    result = subprocess.run(
+        [bash, str(HELPER), "http://127.0.0.1:9/healthz"],
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": f"{tmp_path}{os.pathsep}{tools}",
+            "CURL_COUNT_FILE": str(tmp_path / "count"),
+            "CURL_ARGS_LOG": str(tmp_path / "args"),
+            "CURL_RESP_DIR": str(tmp_path / "resp"),
+            "DEPLOY_HEALTHZ_ATTEMPTS": "3",
+            "DEPLOY_HEALTHZ_INTERVAL_S": "1",
+            "DEPLOY_HEALTHZ_TIMEOUT_S": "30",
+            "DEPLOY_HEALTHZ_CURL_MAX_TIME_S": "5",
+        },
+        check=False,
+        timeout=10,
+    )
+    assert result.returncode == 1
+    assert "python3" in result.stderr
+    assert result.stdout.strip() == ""
+    assert nested not in result.stdout
+    assert _count(tmp_path) == 0
+
+
+def _flag_values(log: str, flag: str) -> list[int]:
+    return [int(value) for value in re.findall(rf"{re.escape(flag)} (\d+)", log)]
+
+
+def test_curl_max_time_is_capped_to_remaining_budget(tmp_path: Path) -> None:
+    started = time.monotonic()
+    result = _run(
+        tmp_path,
+        [("exit", "7", "")] * 4,
+        settings={
+            "DEPLOY_HEALTHZ_ATTEMPTS": "4",
+            "DEPLOY_HEALTHZ_INTERVAL_S": "1",
+            "DEPLOY_HEALTHZ_TIMEOUT_S": "2",
+            "DEPLOY_HEALTHZ_CURL_MAX_TIME_S": "8",
+            "CURL_SLEEP_MAX_TIME": "1",
+        },
+        timeout=20,
+    )
+    elapsed = time.monotonic() - started
+    logged = _args(tmp_path)
+    max_times = _flag_values(logged, "--max-time")
+    connect_times = _flag_values(logged, "--connect-timeout")
+    assert result.returncode == 1, result.stderr
+    assert max_times, logged
+    assert all(value <= 2 for value in max_times), logged
+    assert all(value < 8 for value in max_times), logged
+    assert connect_times == max_times, logged
+    assert elapsed < 5.0, elapsed
+
+
+def test_healthy_response_after_deadline_is_rejected(tmp_path: Path) -> None:
+    started = time.monotonic()
+    result = _run(
+        tmp_path,
+        [("http", "200", HEALTHY)],
+        settings={
+            "DEPLOY_HEALTHZ_ATTEMPTS": "4",
+            "DEPLOY_HEALTHZ_INTERVAL_S": "1",
+            "DEPLOY_HEALTHZ_TIMEOUT_S": "2",
+            "DEPLOY_HEALTHZ_CURL_MAX_TIME_S": "8",
+            "CURL_SLEEP_S": "3",
+        },
+        timeout=15,
+    )
+    elapsed = time.monotonic() - started
+    assert result.returncode == 1, result.stdout
+    assert result.stdout.strip() == ""
+    assert "deadline" in result.stderr
+    assert _count(tmp_path) == 1
+    assert elapsed < 8.0, elapsed
+
+
+def test_interval_longer_than_remaining_does_not_oversleep(tmp_path: Path) -> None:
+    started = time.monotonic()
+    result = _run(
+        tmp_path,
+        [("exit", "7", "")] * 4,
+        settings={
+            "DEPLOY_HEALTHZ_ATTEMPTS": "4",
+            "DEPLOY_HEALTHZ_INTERVAL_S": "8",
+            "DEPLOY_HEALTHZ_TIMEOUT_S": "2",
+            "DEPLOY_HEALTHZ_CURL_MAX_TIME_S": "5",
+        },
+        timeout=20,
+    )
+    elapsed = time.monotonic() - started
+    assert result.returncode == 1, result.stderr
+    assert "deadline" in result.stderr
+    assert elapsed < 5.0, elapsed
+    assert _count(tmp_path) < 4
+
+
 def test_attempt_budget_calls_curl_exactly_n_times(tmp_path: Path) -> None:
     result = _run(
         tmp_path,
@@ -304,6 +467,15 @@ def test_vps_deploy_calls_helper_not_bare_curl() -> None:
     assert 'curl -fsS "http://${tailscale_ip}:8080/healthz"' not in text
     assert "curl -fsS" not in text
     assert 'bash infra/deploy/healthz-wait.sh "http://${tailscale_ip}:8080/healthz"' in text
+
+
+def test_docs_note_running_script_is_replaced_by_git_checkout() -> None:
+    header = HELPER.read_text(encoding="utf-8").split("set -euo pipefail", 1)[0]
+    ops = OPS.read_text(encoding="utf-8")
+    for label, text in (("helper", header), ("ops", ops)):
+        assert "git checkout" in text, label
+        assert "old single curl" in text, label
+        assert "next deploy" in text, label
 
 
 def test_ops_docs_list_settings_and_sudo_override() -> None:
