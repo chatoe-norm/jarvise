@@ -416,6 +416,7 @@ function Dashboard() {
         return;
       }
       if (action === "pp:dep") {
+        await refresh();
         setView("deposit");
         return;
       }
