@@ -1023,9 +1023,9 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         "ACCOUNT_SNAPSHOT_MAX_REASON_LEN",
         64,
         1,
-        256,
+        64,
         "characters",
-        note="Longest pause-reason text an account snapshot accepts.",
+        note="Longest pause-reason text an account snapshot accepts. The maximum matches AccountContext.",
     ),
     _int(
         "ACCOUNT_SNAPSHOT_MAX_DEPTH",
@@ -1052,6 +1052,17 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         note=(
             "Largest magnitude or decimal scale of a snapshot number. "
             "Bigger exponents are rejected before formatting or float conversion."
+        ),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MARGIN_SCALE",
+        8,
+        0,
+        18,
+        "decimal places",
+        note=(
+            "Derived reserved margin is rounded up to this many decimal places. "
+            "Input decimals keep ACCOUNT_SNAPSHOT_MAX_DECIMAL_EXP."
         ),
     ),
 )

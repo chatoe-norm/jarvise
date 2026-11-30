@@ -327,8 +327,10 @@ def test_brackets_and_order_shapes() -> None:
     assert "unknown_order_qty" in qtyless.document["incomplete_reasons"]
     blank_price = _build(open_order_rows=[_stop(stopPrice="0", triggerPrice="")])
     assert blank_price.document["positions"][0]["stop"] is None
-    typed = _build(open_order_rows=[_stop(type="STOP", stopPrice="46000")])
-    assert typed.document["positions"][0]["stop"] == "46000"
+    typed = _build(open_order_rows=[_stop(type="STOP", stopPrice="46000", price="47000")])
+    assert typed.document["positions"][0]["stop"] is None
+    assert typed.document["positions"][0]["stop_qty"] is None
+    assert "unverified_stop_type" in typed.document["incomplete_reasons"]
     trailing = _build(open_order_rows=[_stop(type="TRAILING_STOP_MARKET")])
     assert trailing.document["positions"][0]["stop"] is None
     other_side = _build(open_order_rows=[_stop(positionSide="SHORT")])

@@ -19,12 +19,13 @@ import errno
 import json
 import math
 import os
+import re
 import stat
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
 from typing import cast
 
@@ -124,8 +125,13 @@ INCOMPLETE_REASONS: frozenset[str] = frozenset(
         "missing_order_identity",
         "conflicting_order",
         "unknown_order_qty",
+        "unknown_order_state",
+        "unverified_stop_type",
+        "conflicting_alias",
     }
 )
+_ASCII_DIGITS = re.compile(r"[0-9]+")
+_convert_int = int
 _MARGIN_MODES: frozenset[str] = frozenset({"isolated", "cross"})
 _X4_MODES: frozenset[str] = frozenset({"warn", "block"})
 _SIDES: frozenset[str] = frozenset({"long", "short"})
@@ -163,6 +169,7 @@ class SnapshotLimits:
     max_depth: int
     max_decimal_len: int
     max_decimal_exp: int
+    margin_scale: int
 
 
 _LIMITS: ContextVar[SnapshotLimits] = ContextVar("jarvise_account_snapshot_limits")
@@ -178,6 +185,7 @@ def snapshot_limits(settings: TraderSettings) -> SnapshotLimits:
         max_depth=catalog_int(settings, "ACCOUNT_SNAPSHOT_MAX_DEPTH"),
         max_decimal_len=catalog_int(settings, "ACCOUNT_SNAPSHOT_MAX_DECIMAL_LEN"),
         max_decimal_exp=catalog_int(settings, "ACCOUNT_SNAPSHOT_MAX_DECIMAL_EXP"),
+        margin_scale=catalog_int(settings, "ACCOUNT_SNAPSHOT_MARGIN_SCALE"),
     )
 
 
@@ -317,10 +325,14 @@ def _write_bound(
         parsed, reason = _validate(document, loaded, now_ms=None)
     except RecursionError:
         raise AccountSnapshotError("bad_document") from None
+    except AccountSnapshotError:
+        raise
     except TypeError:
         raise AccountSnapshotError("bad_type") from None
     except SnapshotNumberError:
         raise AccountSnapshotError("bad_number") from None
+    except (ValueError, OverflowError) as exc:
+        raise AccountSnapshotError(_public_data_reason(exc, default="bad_document")) from None
     if parsed is None:
         raise AccountSnapshotError(reason)
     try:
@@ -411,6 +423,8 @@ def _load_bound(directory: str | Path, loaded: TraderSettings, now_ms: int) -> A
         return AccountLoad(None, "bad_type")
     except SnapshotNumberError:
         return AccountLoad(None, "bad_number")
+    except (ValueError, OverflowError) as exc:
+        return AccountLoad(None, _public_data_reason(exc, default="bad_document"))
     if parsed is None:
         return AccountLoad(None, reason)
     if parsed.block_reason is not None:
@@ -419,6 +433,8 @@ def _load_bound(directory: str | Path, loaded: TraderSettings, now_ms: int) -> A
         context = _to_context(parsed)
     except SnapshotNumberError:
         return AccountLoad(None, "bad_number")
+    except (ValueError, TypeError, OverflowError) as exc:
+        return AccountLoad(None, _public_data_reason(exc, default="bad_document"))
     outcome = "ok" if context.complete else "incomplete"
     return AccountLoad(context, outcome)
 
@@ -495,21 +511,58 @@ def _named_database(path: Path) -> bool:
 
 
 def _probe_destination(dirfd: int) -> str:
+    opened, _size, problem = _open_nofollow(dirfd, ACCOUNT_SNAPSHOT_NAME, blocking=False)
+    if problem == "absent":
+        return "absent"
+    if problem == "symlink":
+        return "symlink"
+    if opened is None:
+        return "blocked"
+    os.close(opened)
+    return "file"
+
+
+def _open_nofollow(
+    dirfd: int,
+    name: str,
+    *,
+    blocking: bool,
+) -> tuple[int | None, int | None, str | None]:
+    """Open without following links. A non-regular file is closed before return.
+
+    ``O_NONBLOCK`` keeps a FIFO from waiting on a writer. Blocking mode is
+    restored only after ``fstat`` has shown a regular file that will be read.
+    """
     try:
-        opened = os.open(ACCOUNT_SNAPSHOT_NAME, _flag_mask("O_RDONLY", "O_NOFOLLOW"), dir_fd=dirfd)
+        opened = os.open(
+            name,
+            _flag_mask("O_RDONLY", "O_NOFOLLOW", "O_NONBLOCK"),
+            dir_fd=dirfd,
+        )
     except OSError as exc:
         if exc.errno == errno.ENOENT:
-            return "absent"
+            return None, None, "absent"
         if exc.errno == errno.ELOOP:
-            return "symlink"
-        raise
+            return None, None, "symlink"
+        if exc.errno == errno.ENXIO:
+            return None, None, "blocked"
+        return None, None, "bad_open"
     try:
         info = os.fstat(opened)
-    finally:
+    except OSError:
         os.close(opened)
-    if stat.S_ISREG(info.st_mode):
-        return "file"
-    return "blocked"
+        return None, None, "bad_open"
+    if not stat.S_ISREG(info.st_mode):
+        os.close(opened)
+        return None, None, "blocked"
+    if not blocking:
+        return opened, info.st_size, None
+    try:
+        os.set_blocking(opened, True)
+    except OSError:
+        os.close(opened)
+        return None, None, "bad_open"
+    return opened, info.st_size, None
 
 
 def _write_temp(dirfd: int, name: str, payload: bytes) -> None:
@@ -537,22 +590,15 @@ def _unlink_at(dirfd: int, name: str) -> None:
 
 
 def _read_snapshot(dirfd: int, cap: int) -> tuple[bytes | None, str | None]:
-    try:
-        opened = os.open(ACCOUNT_SNAPSHOT_NAME, _flag_mask("O_RDONLY", "O_NOFOLLOW"), dir_fd=dirfd)
-    except OSError as exc:
-        if exc.errno == errno.ENOENT:
-            return None, "missing_file"
-        if exc.errno == errno.ELOOP:
-            return None, "symlink"
+    opened, size, problem = _open_nofollow(dirfd, ACCOUNT_SNAPSHOT_NAME, blocking=True)
+    if problem == "absent":
+        return None, "missing_file"
+    if problem == "symlink":
+        return None, "symlink"
+    if opened is None or size is None:
         return None, "bad_document"
     try:
-        try:
-            info = os.fstat(opened)
-        except OSError:
-            return None, "bad_document"
-        if not stat.S_ISREG(info.st_mode):
-            return None, "bad_document"
-        if info.st_size > cap:
+        if size > cap:
             return None, "too_large"
         return _read_capped(opened, cap)
     finally:
@@ -983,8 +1029,11 @@ def _one_pending(
         return None, "bad_document"
     if source in fetched:
         seen = min(seen, fetched[source])
-    if leverage is not None and not _decimal_in_bounds(qty * entry / Decimal(leverage), _limits()):
-        return None, "bad_number"
+    if leverage is not None:
+        try:
+            _reserved_margin(qty, entry, leverage)
+        except SnapshotNumberError:
+            return None, "bad_number"
     return (
         _PendingDoc(
             symbol=symbol,
@@ -1115,7 +1164,7 @@ def _to_position(item: _PositionDoc) -> AccountPosition:
 def _to_pending(item: _PendingDoc) -> PendingExposure:
     reserved: float | None = None
     if item.leverage is not None:
-        reserved = _as_float(item.qty * item.entry / Decimal(item.leverage))
+        reserved = _as_float(_reserved_margin(item.qty, item.entry, item.leverage))
     return PendingExposure(
         symbol=item.symbol,
         side=item.side,
@@ -1189,7 +1238,7 @@ def _position_dict(item: _PositionDoc) -> dict[str, object]:
 def _pending_dict(item: _PendingDoc) -> dict[str, object]:
     reserved: str | None = None
     if item.leverage is not None:
-        reserved = _text(item.qty * item.entry / Decimal(item.leverage))
+        reserved = _text(_reserved_margin(item.qty, item.entry, item.leverage))
     return {
         "entry": _text(item.entry),
         "last_seen_ms": item.last_seen_ms,
@@ -1302,16 +1351,55 @@ def _non_negative_optional(value: object) -> tuple[Decimal | None, str | None]:
     return number, None
 
 
+def _ascii_int(text: str) -> int | None:
+    """Parse an ASCII integer, or None when the text is not a bounded digit string."""
+    if not isinstance(text, str) or not text.isascii():
+        return None
+    if _ASCII_DIGITS.fullmatch(text) is None:
+        return None
+    if len(text) > _limits().max_decimal_len:
+        return None
+    try:
+        return _convert_int(text)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _reserved_margin(qty: Decimal, entry: Decimal, leverage: int) -> Decimal:
+    """Round ``qty * entry / leverage`` up to the catalog storage scale.
+
+    The input exponent cap stays on the operands. Only this derived quotient
+    is quantized, and it is never rounded down.
+    """
+    raw = qty * entry / Decimal(leverage)
+    quantum = Decimal(1).scaleb(-_limits().margin_scale)
+    try:
+        rounded = raw.quantize(quantum, rounding=ROUND_CEILING)
+    except (InvalidOperation, ValueError, OverflowError):
+        raise SnapshotNumberError from None
+    if not _decimal_in_bounds(rounded, _limits()):
+        raise SnapshotNumberError
+    return rounded
+
+
+def _public_data_reason(exc: BaseException, *, default: str) -> str:
+    """Map a data exception to a reason code. The exception text is not kept."""
+    raw = exc.args[0] if exc.args else ""
+    text = raw if isinstance(raw, str) else ""
+    if text.isascii() and text.isidentifier() and 1 <= len(text) <= 64:
+        return text
+    return default
+
+
 def _leverage(value: object) -> tuple[int | None, str | None]:
     if value is None:
         return None, None
     if isinstance(value, bool):
         return None, "bad_type"
     if isinstance(value, str):
-        text = value.strip()
-        if not text.isdigit():
+        number = _ascii_int(value.strip())
+        if number is None:
             return None, "bad_number"
-        number = int(text)
     elif isinstance(value, int):
         number = value
     else:

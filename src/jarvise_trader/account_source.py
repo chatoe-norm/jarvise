@@ -12,18 +12,22 @@ required section. ``assist_exchange_stop`` is not a coverage source.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
-from typing import cast
+from typing import TypeVar, cast
 
 from jarvise_trader.account_snapshot import (
     ACCOUNT_SNAPSHOT_SCHEMA,
     ACCOUNT_SNAPSHOT_VERSION,
     SECTION_NAMES,
+    AccountSnapshotError,
     SnapshotNumberError,
+    _ascii_int,
     _limits,
     _parse_decimal,
+    _public_data_reason,
+    _reserved_margin,
     bind_snapshot_limits,
 )
 from jarvise_trader.account_snapshot import (
@@ -34,7 +38,9 @@ from jarvise_trader.read_settings import catalog_int, require_settings
 from jarvise_trader.settings import TraderSettings, load_trader_settings
 from jarvise_trader.sources import SourceError, require_symbol
 
-_STOP_TYPES = frozenset({"STOP", "STOP_MARKET"})
+_COVERING_TYPES = frozenset({"STOP_MARKET"})
+_PROTECTIVE_TYPES = frozenset({"STOP", "STOP_MARKET"})
+_T = TypeVar("_T")
 _DONE = frozenset(
     {
         "CANCELED",
@@ -107,6 +113,10 @@ class _Working:
     source: str
     identity: str | None
     conflict: bool
+    lifecycle: str
+    status: str | None
+    verified_active: bool
+    alias_conflict: bool
 
 
 def build_account_snapshot(
@@ -158,6 +168,8 @@ def build_account_snapshot(
             )
     except SnapshotNumberError:
         return _unusable("bad_number")
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise AccountSnapshotError(_public_data_reason(exc, default="bad_number")) from None
 
 
 def _build_with_limits(
@@ -520,10 +532,9 @@ def _leverage_field(row: Mapping[str, object]) -> tuple[str, int | None]:
     if isinstance(raw, bool) or raw is None:
         return "bad", None
     if isinstance(raw, str):
-        text = raw.strip()
-        if not text.isdigit():
+        number = _ascii_int(text=raw.strip())
+        if number is None:
             return "bad", None
-        number = int(text)
     elif isinstance(raw, int):
         number = raw
     else:
@@ -769,12 +780,7 @@ def _working_orders(
         if rows is None:
             continue
         for row in rows:
-            state = _order_state(row, source)
-            if state == "done":
-                continue
-            if source == "open_orders" and state != "working":
-                return (), "bad_order"
-            parsed = _one_order(row, times[source], source, state)
+            parsed = _one_order(row, times[source], source)
             if isinstance(parsed, str):
                 return (), parsed
             if parsed is not None:
@@ -782,20 +788,89 @@ def _working_orders(
     return tuple(found), None
 
 
-def _order_state(row: Mapping[str, object], source: str) -> str:
-    if "status" in row:
-        raw = row.get("status")
-    elif "algoStatus" in row:
-        raw = row.get("algoStatus")
-    elif source == "algo_orders":
-        return "missing"
+def _field_pair(source: str, kind: str) -> tuple[str, str]:
+    if source == "algo_orders":
+        pairs = {
+            "status": ("algoStatus", "status"),
+            "type": ("orderType", "type"),
+            "qty": ("quantity", "origQty"),
+            "trigger": ("triggerPrice", "stopPrice"),
+        }
     else:
-        return "working"
-    if not isinstance(raw, str) or raw.strip() == "":
+        pairs = {
+            "status": ("status", "algoStatus"),
+            "type": ("type", "orderType"),
+            "qty": ("origQty", "quantity"),
+            "trigger": ("stopPrice", "triggerPrice"),
+        }
+    return pairs[kind]
+
+
+def _read_pair(
+    row: Mapping[str, object],
+    primary: str,
+    secondary: str,
+    parse: Callable[[object], tuple[str, _T | None]],
+) -> tuple[str, _T | None]:
+    """Read one endpoint field. Both aliases must agree when both are present."""
+    left_in = primary in row
+    right_in = secondary in row
+    if not left_in and not right_in:
+        return "absent", None
+    if left_in and right_in:
+        left_kind, left_val = parse(row.get(primary))
+        right_kind, right_val = parse(row.get(secondary))
+        if left_kind == "bad" or right_kind == "bad":
+            return "bad", None
+        if left_kind != right_kind or left_val != right_val:
+            return "conflict", None
+        if left_kind != "value":
+            return "none", None
+        return "value", left_val
+    kind, val = parse(row.get(primary if left_in else secondary))
+    if kind == "bad":
+        return "bad", None
+    if kind != "value":
+        return "none", None
+    return "value", val
+
+
+def _token(raw: object) -> tuple[str, str | None]:
+    if not isinstance(raw, str):
+        return "bad", None
+    text = raw.strip().upper()
+    if text == "":
+        return "none", None
+    return "value", text
+
+
+def _qty_token(raw: object) -> tuple[str, Decimal | None]:
+    if _blank(raw):
+        return "bad", None
+    number = _decimal(raw)
+    if number is None or number < 0:
+        return "bad", None
+    return "value", number
+
+
+def _price_token(raw: object) -> tuple[str, Decimal | None]:
+    if _blank_or_zero(raw):
+        return "none", None
+    number = _decimal(raw)
+    if number is None or number <= 0:
+        return "bad", None
+    return "value", number
+
+
+def _lifecycle(source: str, kind: str, status: str | None) -> str:
+    if kind == "conflict":
+        return "conflict"
+    if kind in {"bad", "none"}:
         return "unknown"
-    status = raw.strip().upper()
+    if kind == "absent":
+        return "missing" if source == "algo_orders" else "working"
     if source == "algo_orders" and status == "TRIGGERED":
-        # Assist treats only NEW as an untriggered algo stop. TRIGGERED is not a known quantity.
+        # Assist treats only NEW as an untriggered algo stop.
         return "unknown"
     if status in _DONE:
         return "done"
@@ -804,11 +879,24 @@ def _order_state(row: Mapping[str, object], source: str) -> str:
     return "unknown"
 
 
+def _verified_active(source: str, lifecycle: str, status: str | None) -> bool:
+    """True only for an active untriggered stop state.
+
+    Algo protection is ``NEW``. Regular protection is ``NEW`` or
+    ``PARTIALLY_FILLED``. ``TRIGGERED``, a blank status, and any other
+    status do not prove the order is still resting.
+    """
+    if lifecycle != "working" or status is None:
+        return False
+    if source == "algo_orders":
+        return status == "NEW"
+    return status in {"NEW", "PARTIALLY_FILLED"}
+
+
 def _one_order(
     row: Mapping[str, object],
     seen_ms: int,
     source: str,
-    state: str,
 ) -> _Working | str | None:
     symbol = _symbol(row.get("symbol")) if "symbol" in row else None
     if "symbol" in row and symbol is None:
@@ -819,34 +907,72 @@ def _one_order(
     side_state, position_side = _order_position_side(row)
     if side_state == "bad":
         return "bad_order"
-    otype = _order_type(row)
+    status_kind, status_value = _read_pair(row, *_field_pair(source, "status"), _token)
+    type_kind, type_value = _read_pair(row, *_field_pair(source, "type"), _token)
+    if type_kind == "bad":
+        return "bad_order"
+    alias_conflict = status_kind == "conflict" or type_kind == "conflict"
+    status = status_value if status_kind == "value" else None
+    otype = type_value if type_kind == "value" and isinstance(type_value, str) else ""
+    lifecycle = _lifecycle(source, status_kind, status)
+    if source == "open_orders" and lifecycle not in {"working", "done", "conflict"}:
+        return "bad_order"
     close_position = _truthy(row.get("closePosition"))
     reduce_only = _truthy(row.get("reduceOnly")) or close_position
+    verified = _verified_active(source, lifecycle, status)
     looks_protective = (
-        otype in _STOP_TYPES and reduce_only and book_side in {"BUY", "SELL"} and symbol is not None
+        otype in _PROTECTIVE_TYPES
+        and reduce_only
+        and book_side in {"BUY", "SELL"}
+        and symbol is not None
+        and not alias_conflict
     )
-    qty_state, remaining = _remaining(row, source, state)
+    if looks_protective and status == "TRIGGERED" and lifecycle == "done":
+        # A regular triggered close is not a finished row. Dropping it would
+        # look like an unprotected position with a complete snapshot.
+        lifecycle = "unknown"
+    qty_kind, qty_value = _read_pair(row, *_field_pair(source, "qty"), _qty_token)
+    if qty_kind == "bad":
+        return "bad_order"
+    if qty_kind == "conflict":
+        alias_conflict = True
+    qty_state, remaining = _remaining(row, source, lifecycle, status, qty_kind, qty_value)
     if qty_state == "bad":
         return "bad_order"
-    stop_state, stop_price = _named_price(row, ("stopPrice", "triggerPrice"))
+    if qty_state == "conflict":
+        alias_conflict = True
+        remaining = None
+        qty_state = "unknown"
+    trigger_kind, trigger = _read_pair(row, *_field_pair(source, "trigger"), _price_token)
     entry_state, entry_price = _named_price(row, ("price",))
     if entry_state == "bad":
         return "bad_order"
-    if stop_state == "bad" and not looks_protective:
+    if trigger_kind == "bad" and not looks_protective:
         return "bad_order"
-    if entry_price is None and stop_state == "value":
-        entry_price = stop_price
-    if stop_state != "value":
-        stop_price = None
-    if not reduce_only:
-        if qty_state == "value" and remaining == 0:
-            return None
-        if symbol is None or book_side is None or qty_state == "none":
-            return "bad_order"
-        if qty_state == "value" and (remaining is None or entry_price is None):
-            return "bad_order"
+    if trigger_kind == "conflict":
+        alias_conflict = True
+        trigger = None
+    elif trigger_kind != "value":
+        trigger = None
+    if entry_price is None and trigger is not None and not alias_conflict:
+        entry_price = trigger
+    identity = _identity(row, source)
+    if not reduce_only and lifecycle == "done" and identity is None and not alias_conflict:
+        return None
+    if (
+        not reduce_only
+        and qty_state == "value"
+        and remaining == 0
+        and identity is None
+        and not alias_conflict
+    ):
+        return None
+    if not reduce_only and (symbol is None or book_side is None or qty_state == "none"):
+        return "bad_order"
+    if not reduce_only and qty_state == "value" and (remaining is None or entry_price is None):
+        return "bad_order"
     qty_known = qty_state == "value" and remaining is not None
-    return _Working(
+    return _order_row(
         symbol=symbol,
         book_side=book_side,
         otype=otype,
@@ -856,12 +982,59 @@ def _one_order(
         position_side_present=side_state == "present",
         remaining=remaining if qty_known else None,
         qty_known=qty_known,
+        stop_price=trigger,
+        entry_price=entry_price,
+        seen_ms=seen_ms,
+        source=source,
+        identity=identity,
+        lifecycle=lifecycle,
+        status=status,
+        verified_active=verified,
+        alias_conflict=alias_conflict,
+    )
+
+
+def _order_row(
+    *,
+    symbol: str | None,
+    book_side: str | None,
+    otype: str,
+    reduce_only: bool,
+    close_position: bool,
+    position_side: str | None,
+    position_side_present: bool,
+    remaining: Decimal | None,
+    qty_known: bool,
+    stop_price: Decimal | None,
+    entry_price: Decimal | None,
+    seen_ms: int,
+    source: str,
+    identity: str | None,
+    lifecycle: str,
+    status: str | None,
+    verified_active: bool,
+    alias_conflict: bool,
+) -> _Working:
+    return _Working(
+        symbol=symbol,
+        book_side=book_side,
+        otype=otype,
+        reduce_only=reduce_only,
+        close_position=close_position,
+        position_side=position_side,
+        position_side_present=position_side_present,
+        remaining=remaining,
+        qty_known=qty_known,
         stop_price=stop_price,
         entry_price=entry_price,
         seen_ms=seen_ms,
         source=source,
-        identity=_identity(row, source),
+        identity=identity,
         conflict=False,
+        lifecycle=lifecycle,
+        status=status,
+        verified_active=verified_active,
+        alias_conflict=alias_conflict,
     )
 
 
@@ -872,14 +1045,6 @@ def _book_side(value: object) -> str | None:
     if side in {"BUY", "SELL"}:
         return side
     return None
-
-
-def _order_type(row: Mapping[str, object]) -> str:
-    for key in ("type", "orderType"):
-        raw = row.get(key)
-        if isinstance(raw, str) and raw.strip():
-            return raw.strip().upper()
-    return ""
 
 
 def _order_position_side(row: Mapping[str, object]) -> tuple[str, str | None]:
@@ -894,14 +1059,19 @@ def _order_position_side(row: Mapping[str, object]) -> tuple[str, str | None]:
     return "present", side
 
 
-def _remaining(row: Mapping[str, object], source: str, state: str) -> tuple[str, Decimal | None]:
-    key = "origQty" if "origQty" in row else "quantity" if "quantity" in row else ""
-    if key == "":
+def _remaining(
+    row: Mapping[str, object],
+    source: str,
+    lifecycle: str,
+    status: str | None,
+    qty_kind: str,
+    orig: Decimal | None,
+) -> tuple[str, Decimal | None]:
+    if qty_kind == "conflict":
+        return "conflict", None
+    if qty_kind != "value" or orig is None:
         return "none", None
-    orig = _decimal(row.get(key))
-    if orig is None or orig < 0:
-        return "bad", None
-    if source == "algo_orders" and (state != "working" or not _status_new(row)):
+    if source == "algo_orders" and (lifecycle != "working" or status != "NEW"):
         return "unknown", None
     if source == "algo_orders":
         if "executedQty" in row and not _blank_or_zero(row.get("executedQty")):
@@ -916,16 +1086,11 @@ def _remaining(row: Mapping[str, object], source: str, state: str) -> tuple[str,
     executed = _decimal(row.get("executedQty"))
     if executed is None or executed < 0:
         return "bad", None
-    if executed == 0 and not _status_new(row):
+    if executed == 0 and status != "NEW":
         return "unknown", None
     if executed > orig:
         return "bad", None
     return "value", orig - executed
-
-
-def _status_new(row: Mapping[str, object]) -> bool:
-    raw = row.get("status") if "status" in row else row.get("algoStatus")
-    return isinstance(raw, str) and raw.strip().upper() == "NEW"
 
 
 def _identity(row: Mapping[str, object], source: str) -> str | None:
@@ -935,16 +1100,21 @@ def _identity(row: Mapping[str, object], source: str) -> str | None:
     raw = row.get(key)
     if isinstance(raw, bool) or raw is None:
         return None
+    number: int
+    text: str | None = None
     if isinstance(raw, int):
         number = raw
     elif isinstance(raw, str):
         text = raw.strip()
-        if not text.isdigit() or text != str(int(text)):
+        parsed = _ascii_int(text)
+        if parsed is None:
             return None
-        number = int(text)
+        number = parsed
     else:
         return None
     if number <= 0:
+        return None
+    if text is not None and text != str(number):
         return None
     return str(number)
 
@@ -981,18 +1151,26 @@ def _coverage(
     position: _Opened,
     orders: Sequence[_Working],
 ) -> tuple[Decimal | None, Decimal | None, bool, tuple[str, ...]]:
+    limit_hits = [order for order in orders if _stop_limit_for(order, position)]
     matched = [order for order in orders if _protective(order, position)]
-    if not matched:
+    if not limit_hits and not matched:
         return None, None, False, ()
     reasons: list[str] = []
+    if limit_hits:
+        reasons.append("unverified_stop_type")
     for order in matched:
         if order.identity is None:
             reasons.append("missing_order_identity")
         if order.conflict:
             reasons.append("conflicting_order")
+        if order.alias_conflict:
+            reasons.append("conflicting_alias")
         if order.stop_price is None:
             reasons.append("unknown_stop_trigger")
-        if not order.close_position and not order.qty_known:
+        if not order.verified_active:
+            reasons.append("unknown_order_state")
+        exempt = order.close_position and order.verified_active and order.stop_price is not None
+        if not exempt and not order.qty_known:
             reasons.append("unknown_order_qty")
     if reasons:
         return None, None, False, tuple(dict.fromkeys(reasons))
@@ -1012,39 +1190,81 @@ def _settle_orders(orders: Sequence[_Working]) -> tuple[tuple[_Working, ...], tu
     grouped: dict[tuple[str, str], list[_Working]] = {}
     loose: list[_Working] = []
     for order in orders:
-        if not order.qty_known and _needs_quantity(order):
-            reasons.append("unknown_order_qty")
+        if order.alias_conflict:
+            reasons.append("conflicting_alias")
         if order.identity is None:
-            if _needs_identity(order):
-                reasons.append("missing_order_identity")
+            if order.lifecycle == "done" and not order.alias_conflict:
+                continue
             loose.append(order)
             continue
         grouped.setdefault((order.source, order.identity), []).append(order)
     kept = list(loose)
     for group in grouped.values():
-        if len(group) == 1:
-            kept.append(group[0])
-            continue
         if all(_same_order(group[0], other) for other in group[1:]):
-            kept.append(group[0])
+            chosen = group[0]
+            if chosen.lifecycle == "done" and not chosen.alias_conflict:
+                continue
+            kept.append(chosen)
             continue
         reasons.append("conflicting_order")
-        kept.append(replace(group[0], conflict=True, remaining=None, qty_known=False, stop_price=None))
+        kept.append(
+            replace(
+                group[0],
+                conflict=True,
+                remaining=None,
+                qty_known=False,
+                stop_price=None,
+                verified_active=False,
+                close_position=False,
+            )
+        )
+    for order in kept:
+        if order.lifecycle == "done":
+            continue
+        if not order.qty_known and _needs_quantity(order):
+            reasons.append("unknown_order_qty")
+        if order.identity is None and _needs_identity(order):
+            reasons.append("missing_order_identity")
+        if _outstanding_stop_limit(order):
+            reasons.append("unverified_stop_type")
+        if _unverified_protection(order):
+            reasons.append("unknown_order_state")
     return tuple(kept), tuple(dict.fromkeys(reasons))
 
 
 def _needs_identity(order: _Working) -> bool:
-    if order.reduce_only and order.otype in _STOP_TYPES and order.symbol is not None:
+    if order.reduce_only and order.otype in _PROTECTIVE_TYPES and order.symbol is not None:
         return True
     return not order.reduce_only and order.symbol is not None and order.book_side is not None
 
 
 def _needs_quantity(order: _Working) -> bool:
-    if order.close_position and order.stop_price is not None:
+    if (
+        order.close_position
+        and order.stop_price is not None
+        and order.verified_active
+        and order.otype in _COVERING_TYPES
+    ):
         return False
-    if order.reduce_only and order.otype in _STOP_TYPES:
+    if order.reduce_only and order.otype in _PROTECTIVE_TYPES:
         return True
     return not order.reduce_only and order.symbol is not None
+
+
+def _outstanding_stop_limit(order: _Working) -> bool:
+    return (
+        order.otype == "STOP" and order.reduce_only and order.symbol is not None and order.lifecycle != "done"
+    )
+
+
+def _unverified_protection(order: _Working) -> bool:
+    return (
+        order.otype in _COVERING_TYPES
+        and order.reduce_only
+        and order.symbol is not None
+        and order.lifecycle != "done"
+        and not order.verified_active
+    )
 
 
 def _same_order(left: _Working, right: _Working) -> bool:
@@ -1061,11 +1281,14 @@ def _same_order(left: _Working, right: _Working) -> bool:
         and left.stop_price == right.stop_price
         and left.entry_price == right.entry_price
         and left.source == right.source
+        and left.lifecycle == right.lifecycle
+        and left.status == right.status
+        and left.alias_conflict == right.alias_conflict
     )
 
 
-def _protective(order: _Working, position: _Opened) -> bool:
-    if order.symbol != position.symbol or order.otype not in _STOP_TYPES or not order.reduce_only:
+def _closing_reduce(order: _Working, position: _Opened) -> bool:
+    if order.symbol != position.symbol or not order.reduce_only:
         return False
     closing = "SELL" if position.side == "long" else "BUY"
     if order.book_side != closing:
@@ -1074,6 +1297,14 @@ def _protective(order: _Working, position: _Opened) -> bool:
         return True
     expected = position.position_side if position.position_side is not None else "BOTH"
     return order.position_side == expected
+
+
+def _protective(order: _Working, position: _Opened) -> bool:
+    return order.otype in _COVERING_TYPES and _closing_reduce(order, position)
+
+
+def _stop_limit_for(order: _Working, position: _Opened) -> bool:
+    return order.otype == "STOP" and _closing_reduce(order, position)
 
 
 def _farthest(entry: Decimal, side: str, prices: Sequence[Decimal]) -> Decimal | None:
@@ -1098,14 +1329,26 @@ def _pending(
 ) -> tuple[dict[str, object], ...]:
     rows: list[dict[str, object]] = []
     for order in orders:
-        if order.reduce_only or order.conflict or order.identity is None or not order.qty_known:
+        if (
+            order.reduce_only
+            or order.conflict
+            or order.alias_conflict
+            or order.identity is None
+            or not order.qty_known
+            or order.lifecycle != "working"
+            or order.remaining is None
+            or order.remaining <= 0
+            or order.entry_price is None
+            or order.symbol is None
+            or order.book_side is None
+        ):
             continue
-        symbol = cast(str, order.symbol)
-        remaining = cast(Decimal, order.remaining)
-        entry = cast(Decimal, order.entry_price)
-        book_side = cast(str, order.book_side)
+        symbol = order.symbol
+        remaining = order.remaining
+        entry = order.entry_price
+        book_side = order.book_side
         leverage = _config_leverage(configs.get(symbol))
-        reserved = None if leverage is None else remaining * entry / Decimal(leverage)
+        reserved = None if leverage is None else _reserved_margin(remaining, entry, leverage)
         rows.append(
             {
                 "entry": _text(entry),
