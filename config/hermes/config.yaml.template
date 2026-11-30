@@ -65,9 +65,11 @@ platforms:
 # Dashboard process switch is not this file. The pinned image starts the s6
 # slot only when HERMES_DASHBOARD is 1, true, or yes. Compose defaults that to
 # 0 in docker-compose.yml and to 1 in docker-compose.prod.yml. In-container
-# bind HERMES_DASHBOARD_HOST defaults to 0.0.0.0. Host publish is Tailscale
-# only: ${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119} to the same container
-# port. Basic auth username, password, and signing secret are VPS .env names
+# bind HERMES_DASHBOARD_HOST defaults to 0.0.0.0 so the publish proxy on
+# hermes_dashboard can reach the process. The gateway stays on internal
+# networks and does not publish a host port. hermes-dashboard-proxy publishes
+# Tailscale only: ${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}. Basic auth
+# username, password, and signing secret are VPS .env names
 # HERMES_DASHBOARD_BASIC_AUTH_USERNAME, HERMES_DASHBOARD_BASIC_AUTH_PASSWORD,
 # and HERMES_DASHBOARD_BASIC_AUTH_SECRET. Session lifetime
 # HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS defaults to 43200.

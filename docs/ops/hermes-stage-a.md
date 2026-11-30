@@ -30,9 +30,11 @@ Status: **implementation only**. Production OpenClaw remains the digest producer
 | `hermes_net` | yes (IPv6 off) | `hermes`, `hermes-egress` |
 | `hermes_api` | yes (IPv6 off) | `hermes`, `hermes-ingest` |
 | `hermes_ingress` | yes (IPv6 off) | `hermes-ingest`, `n8n` |
+| `hermes_dashboard` | yes (IPv6 off) | `hermes`, `hermes-dashboard-proxy` |
+| `hermes_publish` | **no** (masquerade off, IPv6 off) | `hermes-dashboard-proxy` only |
 | `hermes_egress` | **no** (sole public Hermes route) | `hermes-egress` only |
 
-`HTTPS_PROXY` / `ALL_PROXY` point at `hermes-egress:8899` as a convenience. The control is the internal networks: gateway has no default route; only the proxy attaches to `hermes_egress`.
+`HTTPS_PROXY` / `ALL_PROXY` point at `hermes-egress:8899` as a convenience. The control is the internal networks: gateway has no default route; only `hermes-egress` attaches to `hermes_egress`. Docker does not install a host port for an internal-only container, so the dashboard host bind is on `hermes-dashboard-proxy`, not on `hermes`.
 
 ## Publication and slots (R5/R6)
 
@@ -65,7 +67,7 @@ Completed runs without `runtime.provider` and `runtime.model` fail closed (`prov
 | Messaging / Telegram / Discord | Disabled |
 | Approvals / shell / terminal / file / orders | Disabled in template + MCP `--tools-only` |
 | Qdrant / jobs / web / Redis / ledger | No network path (internal Hermes nets only) |
-| Hermes dashboard (Desktop remote gateway) | Prod overlay publishes `${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}` only. Basic auth required. Base compose publishes no host port |
+| Hermes dashboard (Desktop remote gateway) | `hermes-dashboard-proxy` publishes `${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}` only. Basic auth required. `hermes` publishes no host port |
 | Host port 8642 | Not published (LearningYard owns `127.0.0.1:8642`) |
 | Cursor MCP | Opt-in SSH stdio example only (`scripts/hermes-mcp-stdio.ps1`) |
 
@@ -76,7 +78,8 @@ Completed runs without `runtime.provider` and `runtime.model` fail closed (`prov
 | hermes | 3072m | 1.5 | 256 |
 | hermes-ingest | 256m | 0.25 | 64 |
 | hermes-egress | 128m | 0.25 | 64 |
-| **sum** | **3456m** | **2.0** | — |
+| hermes-dashboard-proxy | 128m | 0.25 | 64 |
+| **sum** | **3584m** | **2.25** | — |
 
 OpenClaw remains 4g / 2.0 until Stage C retirement. A concurrent pilot needs free host RAM beside both stacks.
 
@@ -106,7 +109,7 @@ Stage A does **not** query production. Canonical cutover stays blocked until a l
 1. `wdpy` until CI/Deploy idle. Confirm Claude Stage B approval on the revised SHA.
 2. Refresh runtime SHA, health, free RAM, workflow IDs, universe (`jarvise universe show --json`), and shadow gate.
 3. Owner sets `JARVISE_HERMES_API_KEY`, `JARVISE_HERMES_INGEST_TOKEN`, `JARVISE_HERMES_OPENROUTER_KEY`, `HERMES_PROVIDER`, and `HERMES_MODEL` in VPS `.env` (agents report set/EMPTY only). `JARVISE_HERMES_OPENROUTER_KEY` is the separate Hermes OpenRouter key. It does not fall back to `OPENROUTER_API_KEY`.
-4. Start the opt-in stack from merged code by service name, with the prod overlay. Do not run a bare `docker compose --profile hermes up -d`. Name `hermes-egress`, then `hermes`, then `hermes-ingest`.
+4. Start the opt-in stack from merged code by service name, with the prod overlay. Do not run a bare `docker compose --profile hermes up -d`. Name `hermes-egress`, then `hermes`, then `hermes-ingest`, then `hermes-dashboard-proxy`.
 5. Produce one pilot digest under `data/hermes/pilot-digests` only. Validate auth, timeout, tools, redeploy ownership.
 6. Quiesce only `jrvsNewsIngest0719`. Render/import Hermes workflow with `render-n8n-hermes-ingest.sh`; keep inactive until the writer is ready.
 7. Single writer: point adapter at the canonical digest directory, activate Hermes schedule, test one new slot without overwriting history.
@@ -126,7 +129,7 @@ If the owner approves an external web-search backend for Stage C, the owner revi
 
 `hermes` is built from `infra/docker/Dockerfile.hermes`. The runtime tag is `jarvise-hermes:local`. `FROM` is the linux/amd64 pin in the table above. The Dockerfile copies only `src/jarvise_trader` into `JARVISE_TRADER_ROOT` (default `/opt/jarvise/src`) and prepends that directory on `PYTHONPATH`. After a rebuild, `import jarvise_trader` is expected from `/opt/hermes/.venv/bin/python`. The copied tree is owned by `HERMES_UID`:`HERMES_GID` (default `10000`) and is world-readable. Compose still sets the entrypoint to `hermes-entrypoint.sh` and `command: ["gateway", "run"]`. The image does not change the process user, so s6 still starts as root and drops to `hermes`.
 
-Baking the library does not wire S4, does not enable trading, and does not require a `.env` change. `mem_limit` stays `3072m`. `hermes-ingest` and `hermes-egress` do not contain `jarvise_trader`. The gateway publishes no host `8642` (LearningYard owns `127.0.0.1:8642`). The Desktop remote gateway is separate: prod compose publishes `${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}` and sets `HERMES_DASHBOARD` default `1`. Basic auth values stay in the VPS `.env`. This pin ignores a `dashboard.enabled` key.
+Baking the library does not wire S4, does not enable trading, and does not require a `.env` change. `mem_limit` stays `3072m`. `hermes-ingest` and `hermes-egress` do not contain `jarvise_trader`. The gateway publishes no host `8642` (LearningYard owns `127.0.0.1:8642`). The Desktop remote gateway is separate: prod compose publishes `${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}` on `hermes-dashboard-proxy` and sets `HERMES_DASHBOARD` default `1` on `hermes`. Basic auth values stay in the VPS `.env`. This pin ignores a `dashboard.enabled` key.
 
 ### Deploy does not rebuild Hermes images
 
@@ -191,14 +194,15 @@ Hermes Desktop ต่อ remote gateway ที่ `http://<TAILSCALE_IP>:<HERMES
 | bundled skills | sync จาก image ทุก boot | ของที่มากับ image อาจถูก sync ทับ. ของที่ผู้ใช้เพิ่มใน volume อยู่ต่อ |
 | `plugins/mcp-serve` | copy จาก vendor เมื่อ tree hash ไม่ตรง | ไม่ clone จาก GitHub |
 
-สวิตช์ dashboard ของ image นี้คือ env `HERMES_DASHBOARD` (`1` / `true` / `yes`) ในสคริปต์ s6 `dashboard/run`. พอร์ตและ bind ใน container คือ `HERMES_DASHBOARD_PORT` (default `9119`) และ `HERMES_DASHBOARD_HOST` (default `0.0.0.0`). คีย์ `dashboard.enabled` ใน yaml ไม่ถูกอ่าน. Bind `0.0.0.0` อยู่ใน container เพื่อให้พอร์ตที่ publish ต่อถึง process. ฝั่งโฮสต์เผยเฉพาะ `${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}:${HERMES_DASHBOARD_PORT:-9119}` ใน `docker-compose.prod.yml`. Base compose ไม่ publish พอร์ต และ default `HERMES_DASHBOARD` เป็น `0`.
+สวิตช์ dashboard ของ image นี้คือ env `HERMES_DASHBOARD` (`1` / `true` / `yes`) ในสคริปต์ s6 `dashboard/run`. พอร์ตและ bind ใน container คือ `HERMES_DASHBOARD_PORT` (default `9119`) และ `HERMES_DASHBOARD_HOST` (default `0.0.0.0`). คีย์ `dashboard.enabled` ใน yaml ไม่ถูกอ่าน. Bind `0.0.0.0` อยู่ใน container เพื่อให้ `hermes-dashboard-proxy` บนเครือข่าย internal `hermes_dashboard` ต่อถึง process. Docker ไม่ติดตั้ง host port ให้ container ที่อยู่บน internal network เท่านั้น ดังนั้น `hermes` ไม่ publish พอร์ต. ฝั่งโฮสต์เผยเฉพาะ `${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}:${HERMES_DASHBOARD_PORT:-9119}` บนบริการ `hermes-dashboard-proxy` ใน `docker-compose.prod.yml`. Proxy นั้นอยู่บน `hermes_publish` (masquerade ปิด) และ copy bytes ไปที่ `hermes` พอร์ตเดียวกัน. Timeout ของการต่อต้นทางคือ `HERMES_DASHBOARD_PROXY_TIMEOUT_S` (default `10`). Base compose ไม่ publish พอร์ต และ default `HERMES_DASHBOARD` เป็น `0`.
 
 | ค่า | แก้ที่ไหน (template, compose, .env, Desktop) | อยู่ถาวรไหม | ถ้าจะเปลี่ยนถาวรต้องทำอะไร |
 | --- | --- | --- | --- |
 | เปิด dashboard (`HERMES_DASHBOARD`) | compose | ใช่ หลัง recreate `hermes` | default `0` ใน `docker-compose.yml`, default `1` ใน `docker-compose.prod.yml`. อย่าพึ่งปุ่มใน Desktop |
-| พอร์ต (`HERMES_DASHBOARD_PORT`) | compose (default `9119`) | ใช่ | ตั้งใน VPS `.env` ถ้าไม่ใช้ default แล้ว recreate เฉพาะบริการ `hermes` นอกช่วง `:14–:27` |
-| bind ใน container (`HERMES_DASHBOARD_HOST`) | compose (default `0.0.0.0`) | ใช่ | อย่าตั้งเป็น Tailscale IP ภายใน container เพราะ interface นั้นไม่อยู่ใน netns. การจำกัดเครือข่ายคือ publish ใน prod |
-| publish ฝั่งโฮสต์ | compose prod | ใช่ | เฉพาะ Tailscale IP. ห้าม `0.0.0.0` และห้าม public IPv4. ห้าม publish `8642` |
+| พอร์ต (`HERMES_DASHBOARD_PORT`) | compose (default `9119`) | ใช่ | ตั้งใน VPS `.env` ถ้าไม่ใช้ default แล้ว recreate `hermes` และ `hermes-dashboard-proxy` นอกช่วง `:14–:27`. ค่านี้ใช้ทั้งพอร์ตใน gateway, พอร์ตที่ proxy ฟัง, และพอร์ตที่โฮสต์เผย |
+| bind ใน container (`HERMES_DASHBOARD_HOST`) | compose (default `0.0.0.0`) | ใช่ | อย่าตั้งเป็น Tailscale IP ภายใน container เพราะ interface นั้นไม่อยู่ใน netns. Proxy เป็นคน publish |
+| publish ฝั่งโฮสต์ | compose prod บน `hermes-dashboard-proxy` | ใช่ | เฉพาะ Tailscale IP. ห้าม `0.0.0.0` และห้าม public IPv4. ห้าม publish `8642`. อย่าใส่ ports ที่บริการ `hermes` |
+| timeout ของ proxy (`HERMES_DASHBOARD_PROXY_TIMEOUT_S`) | compose (default `10`) | ใช่ | ตั้งใน VPS `.env` แล้ว recreate เฉพาะ `hermes-dashboard-proxy` |
 | อายุ session (`HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS`) | compose (default `43200`) | ใช่ | ตั้งใน VPS `.env` แล้ว recreate `hermes` |
 | username, password, secret | VPS `.env` เท่านั้น | ใช่ จนกว่าจะแก้ `.env` | backup `.env` ก่อนแก้. compose อ้างชื่อตัวแปร. ห้ามใส่ค่าใน template หรือ git. ไฟล์ root-only นอก git tree เก็บสำเนาให้เจ้าของกรอกใน Desktop |
 | model, provider | template ว่างไว้. ค่าจริงคือ `HERMES_MODEL` / `HERMES_PROVIDER` ใน `.env` ผ่าน compose | env อยู่ถาวร. ค่าที่เขียนลง volume `config.yaml` ไม่ถูก template ทับ | อยากให้เครื่องใหม่ได้ค่าเดียวกัน: ใส่ใน `.env` (ไม่ใช่ Desktop) |

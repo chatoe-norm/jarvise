@@ -46,7 +46,7 @@ def _network_block(text: str, name: str) -> str:
 
 def test_hermes_services_are_profile_gated() -> None:
     text = COMPOSE.read_text(encoding="utf-8")
-    for name in ("hermes", "hermes-ingest", "hermes-egress"):
+    for name in ("hermes", "hermes-ingest", "hermes-egress", "hermes-dashboard-proxy"):
         block = _service_block(text, name)
         assert "profiles: [hermes]" in block
         assert "ports:" not in block
@@ -78,8 +78,9 @@ def test_hermes_image_pin_gateway_run_and_isolation() -> None:
     assert f"FROM {HERMES_BASE_PIN}" in dockerfile
     assert 'command: ["gateway", "run"]' in hermes
     assert "hermes-entrypoint.sh" in hermes
-    assert _networks(hermes) == {"hermes_net", "hermes_api"}
+    assert _networks(hermes) == {"hermes_net", "hermes_api", "hermes_dashboard"}
     assert "hermes_egress" not in _networks(hermes)
+    assert "hermes_publish" not in _networks(hermes)
     assert "jarvise_net" not in _networks(hermes)
     assert "openclaw_net" not in _networks(hermes)
     assert "mem_limit: 3072m" in hermes
@@ -99,13 +100,17 @@ def test_hermes_image_pin_gateway_run_and_isolation() -> None:
     assert "openclaw_net" in n8n
     assert "8642" not in PROD.read_text(encoding="utf-8")
 
-    for name in ("hermes_net", "hermes_api", "hermes_ingress"):
+    for name in ("hermes_net", "hermes_api", "hermes_ingress", "hermes_dashboard"):
         block = _network_block(text, name)
         assert "internal: true" in block
         assert "enable_ipv6: false" in block
     egress_net = _network_block(text, "hermes_egress")
     assert "internal: true" not in egress_net
     assert "enable_ipv6: false" in egress_net
+    publish_net = _network_block(text, "hermes_publish")
+    assert "internal: true" not in publish_net
+    assert "enable_ipv6: false" in publish_net
+    assert 'com.docker.network.bridge.enable_ip_masquerade: "false"' in publish_net
 
 
 def test_openclaw_still_default_and_isolated() -> None:
@@ -317,16 +322,36 @@ def test_hermes_dashboard_publishes_tailscale_only() -> None:
     assert "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=" not in stripped
     assert "HERMES_DASHBOARD_BASIC_AUTH_SECRET=" not in stripped
 
+    proxy = _service_block(text, "hermes-dashboard-proxy")
+    assert "image: jarvise-hermes:local" in proxy
+    assert "hermes-dashboard-proxy.py" in proxy
+    assert 'user: "10000:10000"' in proxy
+    assert "cap_drop: [ALL]" in proxy
+    assert _networks(proxy) == {"hermes_dashboard", "hermes_publish"}
+    assert "hermes_net" not in _networks(proxy)
+    assert "hermes_egress" not in _networks(proxy)
+    assert "hermes_api" not in _networks(proxy)
+    assert "jarvise_net" not in _networks(proxy)
+    assert "openclaw_net" not in _networks(proxy)
+    assert "HERMES_DASHBOARD_PROXY_PORT=${HERMES_DASHBOARD_PORT:-9119}" in proxy
+    assert "HERMES_DASHBOARD_PROXY_TARGET_PORT=${HERMES_DASHBOARD_PORT:-9119}" in proxy
+    assert "HERMES_DASHBOARD_PROXY_TIMEOUT_S=${HERMES_DASHBOARD_PROXY_TIMEOUT_S:-10}" in proxy
+    assert "traefik" not in proxy.lower()
+
     prod = PROD.read_text(encoding="utf-8")
     prod_hermes = _service_block(prod, "hermes")
+    prod_proxy = _service_block(prod, "hermes-dashboard-proxy")
     bind = (
         "${TAILSCALE_IP:?Set TAILSCALE_IP to the VPS Tailscale IPv4}:"
         "${HERMES_DASHBOARD_PORT:-9119}:${HERMES_DASHBOARD_PORT:-9119}"
     )
-    assert bind in prod_hermes
+    assert "ports:" not in prod_hermes
+    assert bind not in prod_hermes
+    assert bind in prod_proxy
+    assert "0.0.0.0" not in prod_proxy
     assert "0.0.0.0" not in prod_hermes
     assert "HERMES_DASHBOARD: ${HERMES_DASHBOARD:-1}" in prod_hermes
-    assert "traefik" not in prod_hermes.lower()
+    assert "traefik" not in prod.lower()
     assert "8642" not in prod
 
     env_ex = (ROOT / ".env.example").read_text(encoding="utf-8")
