@@ -137,11 +137,14 @@ Run this only after the image change is checked out on the VPS, and only with an
 
 From `/opt/jarvise`, with the prod overlay. Name the three services. Do not run a bare `docker compose --profile hermes up -d`.
 
-Record the current image IDs first:
+Record each running container's image ID before the rebuild. Rollback retags those recorded IDs. Record them with `docker inspect --format '{{.Image}}'` (the command below also prints the container name):
 
 ```bash
-docker inspect -f '{{.Name}} {{.Image}}' jarvise-hermes-1 jarvise-hermes-egress-1 jarvise-hermes-ingest-1
+docker inspect --format '{{.Name}} {{.Image}}' \
+  jarvise-hermes-1 jarvise-hermes-egress-1 jarvise-hermes-ingest-1
 ```
+
+`.Image` is that container's image ID. Confirm the base pin from the checked-out `infra/docker/Dockerfile.hermes` `FROM` line and from the pin table and comments in this document. Image history does not reliably preserve the original `FROM` reference.
 
 Build, then recreate in dependency order (egress, then hermes, then ingest):
 
@@ -160,7 +163,7 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes
 
 Verify:
 
-- The running gateway image is `jarvise-hermes:local`. Image history still shows the base `FROM` pin.
+- The running gateway image is `jarvise-hermes:local`. Confirm the base pin from the checked-out `infra/docker/Dockerfile.hermes` `FROM` line and from the pin table and Dockerfile comments.
 - `docker exec jarvise-hermes-1 /opt/hermes/.venv/bin/python -c 'import jarvise_trader'` succeeds.
 - Baked `/app/src/jarvise_intel/digest.py` and `policy.py` inside `hermes-ingest` and `hermes-egress` match merged `main`.
 - Egress has the allowlist mount: `/config/hermes/connect-allowlist.json` is present.
@@ -170,7 +173,7 @@ Verify:
 - LearningYard `127.0.0.1:8642` is untouched. Jarvise publishes no host `9119` and no host `8642`.
 - `http://100.89.171.36:8080/healthz` is still 200 with `paper_only` true.
 
-Rollback: tag the recorded image IDs back onto `jarvise-hermes:local`, `jarvise-hermes-egress:local`, and `jarvise-hermes-ingest:local`, then `up -d` the same three service names. The gateway ID from before the first custom build is the stock pin `sha256:3bc37fd8546e90fc41fe0d29511b4052840c281617cbcec6093bfe03d86a4ad9`. Do not `down -v`.
+Rollback: retag the image IDs recorded with `docker inspect --format '{{.Image}}'` for `jarvise-hermes-1`, `jarvise-hermes-egress-1`, and `jarvise-hermes-ingest-1` onto `jarvise-hermes:local`, `jarvise-hermes-egress:local`, and `jarvise-hermes-ingest:local`, then `up -d` the same three service names. Do not `down -v`.
 
 ## Rollback
 

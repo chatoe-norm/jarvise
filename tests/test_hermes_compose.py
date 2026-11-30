@@ -6,6 +6,8 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = ROOT / "docker-compose.yml"
 PROD = ROOT / "docker-compose.prod.yml"
@@ -115,14 +117,27 @@ def test_openclaw_still_default_and_isolated() -> None:
     assert "ghcr.io/openclaw/openclaw:2026.9.8" in openclaw
 
 
-def test_deploy_scopes_hermes_gateway_uid() -> None:
-    text = DEPLOY.read_text(encoding="utf-8")
+def _assert_deploy_omits_hermes_profile(text: str) -> None:
     assert "data/hermes/gateway" in text
     assert 'chown -R "$hermes_uid:$hermes_gid" data/hermes/gateway' in text
     assert "/opt/learningyard" not in text.lower()
     assert "up -d --profile" not in text
     assert "compose --profile hermes" not in text
+    assert "--profile hermes" not in text
     assert "config/hermes/config.yaml.template" in text
+
+
+def test_deploy_scopes_hermes_gateway_uid() -> None:
+    text = DEPLOY.read_text(encoding="utf-8")
+    _assert_deploy_omits_hermes_profile(text)
+    compose_array = "COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.prod.yml)"
+    assert compose_array in text
+    mutated = text.replace(compose_array, compose_array[:-1] + " --profile hermes)", 1)
+    assert mutated != text
+    assert "compose --profile hermes" not in mutated
+    assert "up -d --profile" not in mutated
+    with pytest.raises(AssertionError):
+        _assert_deploy_omits_hermes_profile(mutated)
 
 
 def test_mcp_wrapper_is_tools_only_non_root() -> None:
