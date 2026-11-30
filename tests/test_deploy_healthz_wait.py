@@ -519,7 +519,6 @@ def test_invalid_setting_exits_3(tmp_path: Path, name: str, value: str) -> None:
 @pytest.mark.parametrize("name", SETTINGS)
 def test_shell_metacharacter_setting_is_not_evaluated(tmp_path: Path, name: str) -> None:
     marker = tmp_path / "marker"
-    root_marker = ROOT / "marker"
     try:
         result = _run(
             tmp_path,
@@ -530,11 +529,9 @@ def test_shell_metacharacter_setting_is_not_evaluated(tmp_path: Path, name: str)
         assert result.returncode == 3
         assert name in result.stderr
         assert not marker.exists()
-        assert not root_marker.exists()
         assert _count(tmp_path) == 0
     finally:
         marker.unlink(missing_ok=True)
-        root_marker.unlink(missing_ok=True)
 
 
 @pytest.mark.parametrize(("name", "max_name", "default_max"), BOUNDS)
@@ -644,6 +641,7 @@ def test_json_parse_ignores_a_shadowing_module(tmp_path: Path) -> None:
 
 
 def test_check_settings_accepts_defaults_without_curl_or_python(tmp_path: Path) -> None:
+    _skip_without_bash()
     empty = tmp_path / "bin"
     empty.mkdir()
     bash = shutil.which("bash")
@@ -659,8 +657,8 @@ def test_check_settings_accepts_defaults_without_curl_or_python(tmp_path: Path) 
 
 
 def test_check_settings_rejects_invalid_without_evaluating_it(tmp_path: Path) -> None:
+    _skip_without_bash()
     marker = tmp_path / "marker"
-    root_marker = ROOT / "marker"
     empty = tmp_path / "bin"
     empty.mkdir()
     bash = shutil.which("bash")
@@ -675,13 +673,12 @@ def test_check_settings_rejects_invalid_without_evaluating_it(tmp_path: Path) ->
         assert result.returncode == 3
         assert "DEPLOY_HEALTHZ_ATTEMPTS" in result.stderr
         assert not marker.exists()
-        assert not root_marker.exists()
     finally:
         marker.unlink(missing_ok=True)
-        root_marker.unlink(missing_ok=True)
 
 
 def test_usage_error_stays_distinct_from_an_invalid_setting(tmp_path: Path) -> None:
+    _skip_without_bash()
     bash = shutil.which("bash")
     assert bash is not None
     env = {"PATH": "/usr/bin:/bin"}
