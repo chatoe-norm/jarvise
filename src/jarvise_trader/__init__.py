@@ -1,4 +1,4 @@
-"""Hermes trader library (S1 settings, S2 snapshots, S3 analytics and Risk Guard).
+"""Hermes trader library (S1 settings, S2 snapshots, S2b account snapshot, S3 analytics and Risk Guard).
 
 Importing this package does not read the process environment, open a database,
 or contact the network. S1–S3 stay unwired from Main, assist, analyze, ingest,
@@ -16,6 +16,17 @@ from jarvise_trader.account import (
     position_risk_usdt,
     resolve_risk_pct,
 )
+from jarvise_trader.account_snapshot import (
+    ACCOUNT_SNAPSHOT_NAME,
+    ACCOUNT_SNAPSHOT_SCHEMA,
+    ACCOUNT_SNAPSHOT_VERSION,
+    AccountLoad,
+    AccountSnapshotError,
+    default_snapshot_dir,
+    load_account_context,
+    write_account_snapshot,
+)
+from jarvise_trader.account_source import AccountSnapshotBuild, build_account_snapshot
 from jarvise_trader.analytics import analyze_market
 from jarvise_trader.filter import (
     FilteredMarket,
@@ -82,10 +93,16 @@ from jarvise_trader.structure import (
 from jarvise_trader.zones import PriceZone, build_zones
 
 __all__ = [
+    "ACCOUNT_SNAPSHOT_NAME",
+    "ACCOUNT_SNAPSHOT_SCHEMA",
+    "ACCOUNT_SNAPSHOT_VERSION",
     "ORDERED_PAIRS",
     "AccountAssessment",
     "AccountContext",
+    "AccountLoad",
     "AccountPosition",
+    "AccountSnapshotBuild",
+    "AccountSnapshotError",
     "Admission",
     "CorrGroup",
     "DirectionalMovement",
@@ -123,6 +140,7 @@ __all__ = [
     "apply_risk_guard",
     "assess_account",
     "atr",
+    "build_account_snapshot",
     "build_market_snapshot",
     "build_portfolio",
     "build_trade_plan",
@@ -131,6 +149,7 @@ __all__ = [
     "classify_series",
     "classify_symbol",
     "correlation_groups",
+    "default_snapshot_dir",
     "default_store_path",
     "describe_structure",
     "ema",
@@ -139,6 +158,7 @@ __all__ = [
     "evaluate_setup",
     "fetch_closed_klines",
     "filter_market_payload",
+    "load_account_context",
     "load_trader_settings",
     "market_structure",
     "open_default_store",
@@ -152,4 +172,5 @@ __all__ = [
     "size_position",
     "suggest_management",
     "swing_pivots",
+    "write_account_snapshot",
 ]

@@ -995,6 +995,22 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         "bars",
         note="4h EMA for ema20_dist_atr. Log only. Not a pass/fail gate.",
     ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_BYTES",
+        262144,
+        1024,
+        16_777_216,
+        "bytes",
+        note="Account-snapshot file cap. The reader refuses a larger file.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_ROWS",
+        500,
+        1,
+        100_000,
+        "rows",
+        note="Cap on rows in one account-snapshot section. Extra rows are not dropped.",
+    ),
 )
 
 
