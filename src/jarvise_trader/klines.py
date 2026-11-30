@@ -22,11 +22,12 @@ from jarvise_trader.sources import (
     bars_required,
     closed_window,
     require_bar_times,
+    require_closed_bar,
     require_interval,
     require_source,
     require_symbol,
 )
-from jarvise_trader.store import ClosedBar, TraderStore
+from jarvise_trader.store import ClosedBar, TraderStore, TraderStoreError
 
 # One page is 1000 bars. Twenty pages is well above the catalog fetch length.
 MAX_PAGES = 20
@@ -46,12 +47,17 @@ def fetch_closed_klines(
     store: TraderStore | None = None,
     settings: TraderSettings | None = None,
     limit: int | None = None,
+    allow_partial: bool = False,
 ) -> tuple[ClosedBar, ...]:
     """Return closed bars for one declared source.
 
     A store that already holds every open time in the closed window is returned
-    without calling ``transport``. The forming candle is not cached.
+    without calling ``transport``. The forming candle is not cached. A result
+    shorter than the closed window raises ``incomplete_series`` unless
+    ``allow_partial`` is true.
     """
+    if not isinstance(allow_partial, bool):
+        raise KlineError("bad_setting")
     if not callable(transport):
         raise KlineError("klines transport rejected")
     try:
@@ -80,24 +86,38 @@ def fetch_closed_klines(
     expected = closed_window(now_ms, interval, target)
     if expected[0] < 0:
         raise KlineError("bad_time")
+    cached: tuple[ClosedBar, ...] | None = None
     if store is not None:
         cached = _cache_hit(store, source_id, symbol, interval, expected, now_ms)
-        if cached is not None:
-            return cached
-    collected = _fetch_pages(
-        source,
-        symbol,
-        interval,
-        transport,
-        expected,
-        now_ms,
-    )
-    ordered = tuple(collected[open_time] for open_time in expected if open_time in collected)
+    if cached is not None:
+        ordered = cached
+    else:
+        collected = _fetch_pages(
+            source,
+            symbol,
+            interval,
+            transport,
+            expected,
+            now_ms,
+        )
+        ordered = tuple(collected[open_time] for open_time in expected if open_time in collected)
+    if not allow_partial and not _series_complete(ordered, target):
+        raise KlineError("incomplete_series")
     # Live/open prices are not bars. CACHE_LIVE_PRICES true or false does not
     # persist a candle whose close is still at or after now_ms.
-    if store is not None and ordered:
-        store.upsert_klines(ordered)
+    if cached is None and store is not None and ordered:
+        store.upsert_klines(ordered, observed_ms=now_ms)
     return ordered
+
+
+def _series_complete(bars: tuple[ClosedBar, ...], target: int) -> bool:
+    """True when the closed window is full.
+
+    The bars are the opens from ``closed_window`` that the fetch actually
+    returned, in that order. That window is contiguous, so a result that has
+    ``target`` bars cannot hide a gap. Length is the whole check.
+    """
+    return len(bars) == target
 
 
 def _require_limit(limit: object) -> int:
@@ -118,13 +138,19 @@ def _cache_hit(
     expected: tuple[int, ...],
     now_ms: int,
 ) -> tuple[ClosedBar, ...] | None:
-    found = store.get_klines(source_id, symbol, interval, start_ms=expected[0], end_ms=expected[-1])
+    try:
+        found = store.get_klines(source_id, symbol, interval, start_ms=expected[0], end_ms=expected[-1])
+    except (TraderStoreError, ValueError, TypeError):
+        return None
     by_open = {bar.open_time: bar for bar in found}
     if any(open_time not in by_open for open_time in expected):
         return None
     bars = tuple(by_open[open_time] for open_time in expected)
-    if any(bar.close_time >= now_ms for bar in bars):
-        return None
+    for bar in bars:
+        try:
+            require_closed_bar(bar.open_time, bar.close_time, interval, now_ms)
+        except SourceError:
+            return None
     return bars
 
 
@@ -155,7 +181,13 @@ def _fetch_pages(
         for row in rows:
             bar = _parse_row(source.source_id, symbol, interval, row)
             last_open = bar.open_time
-            if bar.close_time >= now_ms or bar.open_time not in wanted:
+            try:
+                require_closed_bar(bar.open_time, bar.close_time, interval, now_ms)
+            except SourceError as exc:
+                if str(exc) == "bar_not_closed":
+                    continue
+                raise KlineError(str(exc)) from None
+            if bar.open_time not in wanted:
                 continue
             previous = collected.get(bar.open_time)
             if previous is not None and previous != bar:
@@ -203,8 +235,8 @@ def _parse_row(source_id: str, symbol: str, interval: str, row: object) -> Close
         raise KlineError("malformed kline row")
     try:
         open_time, close_time = require_bar_times(_ms_field(row[0]), _ms_field(row[6]))
-    except SourceError:
-        raise KlineError("bad_time") from None
+    except SourceError as exc:
+        raise KlineError(str(exc)) from None
     try:
         prices = tuple(decimal_text(row[index]) for index in range(1, 6))
     except FilterError:

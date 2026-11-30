@@ -34,7 +34,8 @@ from jarvise_trader.structure import market_structure
 
 SECRET = "super-secret-value-do-not-echo"
 STEP = 3_600_000
-START = 1_700_000_000_000
+# 2023-11-14T00:00:00Z. Divisible by 1d, so 1m through 1d opens line up.
+START = 1_699_920_000_000
 
 
 @pytest.fixture(autouse=True)
@@ -191,13 +192,8 @@ def test_internal_gap_is_incomplete_when_only_the_count_meets_the_floor() -> Non
     for index in (3, 4):
         tight[index]["open_time"] = int(tight[index]["open_time"]) - 1
         tight[index]["close_time"] = int(tight[index]["close_time"]) - 1
-    squeezed = build_market_snapshot(
-        accept_filtered_snapshot(_payload(_series(tight))),
-        settings=settings,
-    ).series[0]
-    assert len(tight) >= squeezed.min_bars
-    assert squeezed.complete is False
-    assert len(squeezed.bars) == 2
+    with pytest.raises(FilterError, match="misaligned_open"):
+        accept_filtered_snapshot(_payload(_series(tight)))
 
     long_tail = [_bar(index) for index in (0, 2, 3, 4, 5, 6)]
     complete = build_market_snapshot(
@@ -241,8 +237,14 @@ def test_spot_and_perp_stay_labeled() -> None:
     payload = _payload(
         _series([_bar(0)], source="binance_spot", symbol="BTCUSDT"),
         _series([_bar(0)], source="binance_usdm_perp_trade", symbol="BTCUSDT"),
-        _series([_bar(0)], source="binance_usdm_perp_mark", symbol="ETHUSDT", interval="5m"),
+        _series(
+            [_bar(0, step=300_000)],
+            source="binance_usdm_perp_mark",
+            symbol="ETHUSDT",
+            interval="5m",
+        ),
         symbols=["ETHUSDT", "BTCUSDT"],
+        as_of=START + STEP,
     )
     payload["series"][0]["venue"] = "spot"  # type: ignore[index]
     payload["series"][0]["price_kind"] = "trade"  # type: ignore[index]
@@ -427,7 +429,7 @@ def test_filter_rejects_bad_shapes_without_values() -> None:
         filter_market_payload(_payload(_series([_bar(0)], symbol="btcusdt")))
     with pytest.raises(FilterError, match="undeclared_interval"):
         filter_market_payload(_payload(_series([_bar(0)], interval="3m")))
-    with pytest.raises(FilterError, match="open_bar"):
+    with pytest.raises(FilterError, match="bar_not_closed"):
         late = _bar(0)
         filter_market_payload(_payload(_series([late]), as_of=int(late["close_time"])))
     with pytest.raises(FilterError, match="bad_time"):
@@ -736,7 +738,19 @@ def test_merge_conflicts_and_edges() -> None:
     lowercase = FilteredSeries("binance_spot", "spot", "trade", "btcusdt", "1h", (bar,))
     with pytest.raises(SnapshotError, match="bad_symbol"):
         build_market_snapshot(market, klines=(lowercase,), now_ms=START + STEP)
-    open_bar = FilteredBar(
+    forming = FilteredBar(
+        START + STEP,
+        START + 2 * STEP - 1,
+        Decimal("1"),
+        Decimal("1"),
+        Decimal("1"),
+        Decimal("1"),
+        Decimal("1"),
+    )
+    opened = FilteredSeries("binance_spot", "spot", "trade", "BTCUSDT", "1h", (forming,))
+    with pytest.raises(SnapshotError, match="bar_not_closed"):
+        build_market_snapshot(market, klines=(opened,), now_ms=START + STEP)
+    wild = FilteredBar(
         START,
         START + 10 * STEP,
         Decimal("1"),
@@ -745,9 +759,12 @@ def test_merge_conflicts_and_edges() -> None:
         Decimal("1"),
         Decimal("1"),
     )
-    opened = FilteredSeries("binance_spot", "spot", "trade", "BTCUSDT", "1h", (open_bar,))
-    with pytest.raises(SnapshotError, match="open_bar"):
-        build_market_snapshot(market, klines=(opened,), now_ms=START + STEP)
+    with pytest.raises(SnapshotError, match="bad_close_time"):
+        build_market_snapshot(
+            market,
+            klines=(FilteredSeries("binance_spot", "spot", "trade", "BTCUSDT", "1h", (wild,)),),
+            now_ms=START + STEP,
+        )
     empty = FilteredSeries("binance_spot", "spot", "trade", "BTCUSDT", "1h", ())
     blank = build_market_snapshot(market, klines=(empty,), now_ms=START + STEP)
     assert blank.series[0].complete is False
@@ -811,7 +828,7 @@ def test_merge_conflicts_and_edges() -> None:
         (
             FilteredBar(
                 START,
-                START + 1,
+                START + STEP - 1,
                 Decimal("1"),
                 Decimal("1e10000"),
                 Decimal("1"),
@@ -821,7 +838,7 @@ def test_merge_conflicts_and_edges() -> None:
         ),
     )
     with pytest.raises(SnapshotError, match="bad_price"):
-        build_market_snapshot(market, klines=(huge,), now_ms=START + 2)
+        build_market_snapshot(market, klines=(huge,), now_ms=START + STEP)
     nan = FilteredSeries(
         "binance_spot",
         "spot",
@@ -830,12 +847,18 @@ def test_merge_conflicts_and_edges() -> None:
         "1h",
         (
             FilteredBar(
-                START, START + 1, Decimal("1"), Decimal("NaN"), Decimal("1"), Decimal("1"), Decimal("1")
+                START,
+                START + STEP - 1,
+                Decimal("1"),
+                Decimal("NaN"),
+                Decimal("1"),
+                Decimal("1"),
+                Decimal("1"),
             ),
         ),
     )
     with pytest.raises(SnapshotError, match="bad_price"):
-        build_market_snapshot(market, klines=(nan,), now_ms=START + 2)
+        build_market_snapshot(market, klines=(nan,), now_ms=START + STEP)
     values = dict(load_trader_settings(None)._values)
     values["DATA_STALE_BARS"] = "x"
     with pytest.raises(SnapshotError, match="bad_setting"):

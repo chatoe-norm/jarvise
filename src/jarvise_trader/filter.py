@@ -21,7 +21,7 @@ from jarvise_trader.sources import (
     SOURCE_LABELS,
     SourceError,
     label_for,
-    require_bar_times,
+    require_closed_bar,
     require_interval,
     require_symbol,
 )
@@ -35,6 +35,7 @@ _FORBIDDEN_EXACT = frozenset(
         "account",
         "accounts",
         "address",
+        "api_key",
         "available_balance",
         "availablebalance",
         "balance",
@@ -44,8 +45,10 @@ _FORBIDDEN_EXACT = frozenset(
         "chat_id",
         "comment",
         "comments",
+        "crosswalletbalance",
         "dob",
         "email",
+        "entryprice",
         "equity",
         "first_name",
         "firstname",
@@ -63,9 +66,11 @@ _FORBIDDEN_EXACT = frozenset(
         "liquidation",
         "liquidation_price",
         "liquidationprice",
+        "listenkey",
         "maint_margin",
         "maintmargin",
         "margin",
+        "marginbalance",
         "margins",
         "memo",
         "message",
@@ -73,6 +78,7 @@ _FORBIDDEN_EXACT = frozenset(
         "national_id",
         "note",
         "notes",
+        "notional",
         "order",
         "orders",
         "passport",
@@ -81,10 +87,13 @@ _FORBIDDEN_EXACT = frozenset(
         "position_amt",
         "positionamt",
         "positions",
+        "positionside",
         "qty",
         "quantity",
         "realized_pnl",
         "realizedpnl",
+        "secret",
+        "signature",
         "ssn",
         "stop",
         "stop_price",
@@ -94,6 +103,8 @@ _FORBIDDEN_EXACT = frozenset(
         "text",
         "unrealized_profit",
         "unrealizedprofit",
+        "user_id",
+        "username",
         "wallet_balance",
         "walletbalance",
     }
@@ -373,11 +384,9 @@ def _parse_bars(
                 raise FilterError("bad_time")
             close_raw = open_time + require_interval(interval) - 1
         try:
-            opened, closed = require_bar_times(open_time, close_raw)
-        except SourceError:
-            raise FilterError("bad_time") from None
-        if closed >= as_of:
-            raise FilterError("open_bar")
+            opened, closed = require_closed_bar(open_time, close_raw, interval, as_of)
+        except SourceError as exc:
+            raise FilterError(str(exc)) from None
         open_price = Decimal(decimal_text(item.get("open")))
         high = Decimal(decimal_text(item.get("high")))
         low = Decimal(decimal_text(item.get("low")))

@@ -5,11 +5,11 @@ into a result, an exception, or CLI output. ``check_trader_process_env(None)``
 is the only call that reads ``os.environ``. Importing this module does not.
 
 A name fails closed when its ASCII/Unicode uppercase form starts with
-``BINANCE_``, or equals one of these bot-token names. Case-exact equivalents
-are the same spellings in any case (``telegram_bot_token``,
-``Telegram_Bot_Token``). A longer name such as ``TELEGRAM_BOT_TOKEN_FILE``
-is not a match. ``OPENROUTER_API_KEY_AGENTS`` and ``HERMES_*`` settings other
-than ``HERMES_BOT_TOKEN`` are not failures.
+``BINANCE_``, equals one of the bot-token names below, or ends with
+``_TOKEN_FILE`` (for example ``TELEGRAM_BOT_TOKEN_FILE``). Case-exact
+equivalents are the same spellings in any case (``telegram_bot_token``,
+``Telegram_Bot_Token``). ``OPENROUTER_API_KEY_AGENTS`` and ``HERMES_*``
+settings other than ``HERMES_BOT_TOKEN`` are not failures.
 
 Bot-token names:
 
@@ -63,7 +63,7 @@ class StartupCheckResult:
 
 def _offending(name: str) -> bool:
     folded = name.upper()
-    return folded.startswith("BINANCE_") or folded in BOT_TOKEN_NAMES
+    return folded.startswith("BINANCE_") or folded in BOT_TOKEN_NAMES or folded.endswith("_TOKEN_FILE")
 
 
 def check_trader_process_env(env: Mapping[str, str] | None = None) -> StartupCheckResult:
