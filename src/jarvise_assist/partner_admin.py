@@ -1621,8 +1621,16 @@ def _send_pending(conn: sqlite3.Connection, req: sqlite3.Row, *, send: Any) -> N
     kind = str(req["kind"])
     if kind == "deposit":
         amt = ps.usdt_from_micro(int(req["quote_gross_micro"] or 0))
+        thb_part = ""
+        try:
+            satang = req["deposit_thb_satang"]
+        except (KeyError, IndexError):
+            satang = None
+        if satang is not None:
+            thb = (Decimal(int(satang)) / Decimal(100)).quantize(Decimal("0.01"))
+            thb_part = f" · {format(thb, 'f')} บาท"
         send(
-            f"{pname} · ฝาก · {fmt_usdt(amt)} USDT · ค้างยืนยัน",
+            f"{pname} · ฝาก · {fmt_usdt(amt)} USDT{thb_part} · ค้างยืนยัน",
             reply_markup=_deposit_buttons(str(req["id"])),
         )
         return

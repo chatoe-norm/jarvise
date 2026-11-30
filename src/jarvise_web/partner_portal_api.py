@@ -105,43 +105,46 @@ def _rate_ok(key: str, *, limit: int = 10) -> bool:
     return True
 
 
-_RATE_MIN = Decimal("20")
-_RATE_MAX = Decimal("80")
 _RATE_DEFAULT = Decimal("36")
 
 
 def _env_thb_per_usdt() -> Decimal:
+    """Server deposit FX. Non-finite or non-positive values fall back to 36."""
     rate_raw = (os.environ.get("JARVISE_PARTNER_THB_PER_USDT") or str(_RATE_DEFAULT)).strip()
     try:
         rate = Decimal(rate_raw)
     except InvalidOperation:
         return _RATE_DEFAULT
-    if rate <= 0:
+    if not rate.is_finite() or rate <= 0:
         return _RATE_DEFAULT
     return rate
 
 
-def _parse_partner_rate(raw: str | None) -> Decimal | None:
-    """Partner-entered THB per USDT for deposit quote. Bounds 20–80; no silent fallback."""
-    if raw is None:
-        return None
-    text = str(raw).replace(",", "").strip()
-    if not text:
-        return None
-    try:
-        rate = Decimal(text)
-    except InvalidOperation:
-        return None
-    if rate < _RATE_MIN or rate > _RATE_MAX:
-        return None
-    return rate
-
-
-def _thb_to_usdt(thb: Decimal, rate: Decimal | None = None) -> Decimal:
-    use = rate if rate is not None else _env_thb_per_usdt()
-    if use <= 0:
-        use = _RATE_DEFAULT
+def _thb_to_usdt(thb: Decimal) -> Decimal:
+    use = _env_thb_per_usdt()
     return (thb / use).quantize(Decimal("0.000001"))
+
+
+def _partner_request_pending(conn: Any, partner_id: str, *, now_ms: int) -> bool:
+    row = conn.execute(
+        """
+        SELECT 1 FROM partner_request
+        WHERE partner_id = ? AND status = 'pending' AND expires_at_ms > ?
+        LIMIT 1
+        """,
+        (str(partner_id), int(now_ms)),
+    ).fetchone()
+    return row is not None
+
+
+def _deposit_gate(conn: Any, row: Any, *, now_ms: int) -> dict[str, Any]:
+    """Read-only deposit UI facts. No ledger writes."""
+    return {
+        "active": str(row["status"]) == "active",
+        "kyc_required": bool(ps.deposit_kyc_required(conn, row)),
+        "request_pending": _partner_request_pending(conn, str(row["id"]), now_ms=now_ms),
+        "min_deposit_usdt": format(ps.MIN_DEPOSIT_USDT, "f"),
+    }
 
 
 def _slip_root() -> Path:
@@ -224,6 +227,7 @@ def _card_payload(conn: Any, row: Any, *, now_ms: int) -> dict[str, Any]:
             "docs": docs,
             "google_client_id": google_client_id,
             "approval_status": approval,
+            "deposit": _deposit_gate(conn, row, now_ms=now_ms),
         }
     futures = None
     try:
@@ -267,6 +271,7 @@ def _card_payload(conn: Any, row: Any, *, now_ms: int) -> dict[str, Any]:
         "docs": docs,
         "google_client_id": google_client_id,
         "approval_status": approval,
+        "deposit": _deposit_gate(conn, row, now_ms=now_ms),
     }
 
 
@@ -579,7 +584,6 @@ async def partner_deposit(
     request: Request,
     amount_thb: str = Form(...),
     slip: UploadFile = File(...),
-    thb_per_usdt: str | None = Form(None),
 ) -> JSONResponse:
     conn = open_db(_db_path())
     try:
@@ -595,15 +599,10 @@ async def partner_deposit(
             thb = Decimal(str(amount_thb).replace(",", "").strip())
         except InvalidOperation:
             return _json({"ok": False, "reason": "bad_amount"}, status_code=400)
-        if thb <= 0:
+        if not thb.is_finite() or thb <= 0:
             return _json({"ok": False, "reason": "bad_amount"}, status_code=400)
-        if thb_per_usdt is not None and str(thb_per_usdt).strip() != "":
-            rate = _parse_partner_rate(thb_per_usdt)
-            if rate is None:
-                return _json({"ok": False, "reason": "bad_rate"}, status_code=400)
-        else:
-            rate = _env_thb_per_usdt()
-        usdt = _thb_to_usdt(thb, rate)
+        rate = _env_thb_per_usdt()
+        usdt = _thb_to_usdt(thb)
         if usdt < ps.MIN_DEPOSIT_USDT:
             return _json(
                 {

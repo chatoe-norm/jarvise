@@ -17,6 +17,13 @@ export type Meta = {
 
 export type ApprovalStatus = "pending" | "approved" | "rejected";
 
+export type DepositGate = {
+  active: boolean;
+  kyc_required: boolean;
+  request_pending: boolean;
+  min_deposit_usdt: string;
+};
+
 export type CardPayload = {
   ok: boolean;
   card_text: string;
@@ -25,6 +32,7 @@ export type CardPayload = {
   docs: { terms_version: string; privacy_version: string };
   google_client_id: string | null;
   approval_status?: ApprovalStatus;
+  deposit?: DepositGate;
 };
 
 export type AuthResult = {
@@ -42,8 +50,12 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
       ...(init?.headers || {}),
     },
   });
-  const data = (await resp.json()) as T & { ok?: boolean; reason?: string };
+  const data = (await resp.json()) as T & { ok?: boolean; reason?: string; errors?: string[] };
   if (!resp.ok) {
+    const errors = (data as { errors?: string[] }).errors;
+    if (Array.isArray(errors) && errors.length > 0) {
+      throw new Error(errors.join(" · "));
+    }
     const reason = (data as { reason?: string }).reason || `http_${resp.status}`;
     throw new Error(reason);
   }
@@ -100,13 +112,10 @@ export function submitAction(code: string, totp?: string) {
   });
 }
 
-export function deposit(amountThb: string, slip: File, thbPerUsdt?: string) {
+export function deposit(amountThb: string, slip: File) {
   const form = new FormData();
   form.append("amount_thb", amountThb);
   form.append("slip", slip);
-  if (thbPerUsdt != null && thbPerUsdt.trim() !== "") {
-    form.append("thb_per_usdt", thbPerUsdt.trim());
-  }
   return call<{
     ok: boolean;
     request_id: string;

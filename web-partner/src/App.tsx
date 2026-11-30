@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useNavigate } from "react-router-dom";
 import {
   deposit,
@@ -29,6 +29,23 @@ import {
 const USDT_SHORTCUTS = [100, 200, 300, 500] as const;
 const KYC_WARNING =
   "กรอกข้อมูลจริงเท่านั้น ห้ามใช้บัญชีของคนอื่นหรือบัญชีปลอม บัญชีรับเงินต้องเป็นชื่อของคุณเอง เมื่อกดยืนยันบันทึกแล้วจะแก้ไขเองไม่ได้ ต้องติดต่อแอดมิน";
+
+const DEPOSIT_ERR_TH: Record<string, string> = {
+  bad_amount: "จำนวนเงินบาทไม่ถูกต้อง",
+  below_min_deposit: "ยอดต่ำกว่าขั้นต่ำที่ระบบรับ",
+  kyc_required: "กรอกและยืนยันข้อมูลรับเงินก่อนฝากครั้งแรก",
+  request_pending: "มีคำขอค้างอยู่ รอแอดมินยืนยันก่อน",
+  deposit_pending: "มีฝากค้างอยู่ รอแอดมินยืนยันก่อน",
+  bad_slip_type: "ไฟล์สลิปต้องเป็นรูปหรือ PDF",
+  bad_slip_size: "ไฟล์สลิปใหญ่เกินไป หรือว่าง",
+  closed: "พอร์ตปิดแล้ว ไม่สามารถฝากได้",
+  pending_approval: "รอแอดมินอนุมัติบัญชีก่อน",
+  rejected: "บัญชีถูกปฏิเสธ",
+};
+
+function depositErrorTh(raw: string): string {
+  return DEPOSIT_ERR_TH[raw] || "ส่งสลิปไม่สำเร็จ ลองใหม่หรือติดต่อแอดมิน";
+}
 
 /** Portfolio UI only — login/signup stay available on every viewport. */
 const APP_MAX_WIDTH_PX = 1024;
@@ -279,15 +296,18 @@ function Dashboard() {
   );
   const [totp, setTotp] = useState("");
   const [amountThb, setAmountThb] = useState("");
-  const [rateThb, setRateThb] = useState("36");
   const [selectedUsdt, setSelectedUsdt] = useState<number | null>(null);
   const [slip, setSlip] = useState<File | null>(null);
+  const [depositError, setDepositError] = useState<string | null>(null);
   const [kycRealName, setKycRealName] = useState("");
   const [kycPhone, setKycPhone] = useState("");
   const [kycBank, setKycBank] = useState("");
   const [kycAccount, setKycAccount] = useState("");
   const [kycHolder, setKycHolder] = useState("");
   const [kycToken, setKycToken] = useState<string | null>(null);
+  const [kycChecking, setKycChecking] = useState(false);
+  const kycCheckSeq = useRef(0);
+  const dockRef = useRef<HTMLElement | null>(null);
   const [totpInfo, setTotpInfo] = useState<{
     secret: string;
     recovery_code: string;
@@ -303,10 +323,7 @@ function Dashboard() {
 
   useEffect(() => {
     fetchMeta()
-      .then((m) => {
-        setMeta(m);
-        if (m.thb_per_usdt) setRateThb(m.thb_per_usdt);
-      })
+      .then((m) => setMeta(m))
       .catch(() => setMeta(null));
     refresh().catch((err: unknown) => {
       if (err instanceof Error && err.message === "login_required") {
@@ -317,25 +334,64 @@ function Dashboard() {
     });
   }, [nav]);
 
+  const rateKnown = useMemo(() => {
+    const raw = meta?.thb_per_usdt;
+    if (raw == null || String(raw).trim() === "") return null;
+    const n = Number(String(raw).replace(/,/g, "").trim());
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }, [meta?.thb_per_usdt]);
+
   const amountNum = useMemo(() => {
     const n = Number(String(amountThb).replace(/,/g, "").trim());
     return Number.isFinite(n) && n > 0 ? n : null;
   }, [amountThb]);
 
-  const qrSvg = useMemo(() => promptpayQrSvg(amountNum), [amountNum]);
-
   const quotedUsdtPreview = useMemo(() => {
-    const rate = Number(String(rateThb).replace(/,/g, "").trim());
-    if (!amountNum || !Number.isFinite(rate) || rate <= 0) return null;
-    return (amountNum / rate).toFixed(2);
-  }, [amountNum, rateThb]);
+    if (!amountNum || rateKnown == null) return null;
+    return amountNum / rateKnown;
+  }, [amountNum, rateKnown]);
+
+  const minDepositUsdt = useMemo(() => {
+    const fromCard = card?.deposit?.min_deposit_usdt;
+    const raw = fromCard || meta?.min_deposit_usdt || "";
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }, [card?.deposit?.min_deposit_usdt, meta?.min_deposit_usdt]);
+
+  const canShowQr = useMemo(() => {
+    if (rateKnown == null || quotedUsdtPreview == null || minDepositUsdt == null) return false;
+    if (quotedUsdtPreview < minDepositUsdt) return false;
+    const gate = card?.deposit;
+    if (!gate) return false;
+    return gate.active && !gate.kyc_required && !gate.request_pending;
+  }, [rateKnown, quotedUsdtPreview, minDepositUsdt, card?.deposit]);
+
+  const qrSvg = useMemo(
+    () => (canShowQr && amountNum != null ? promptpayQrSvg(amountNum) : null),
+    [canShowQr, amountNum],
+  );
 
   function applyUsdtShortcut(usdt: number) {
-    const rate = Number(String(rateThb).replace(/,/g, "").trim());
-    if (!Number.isFinite(rate) || rate <= 0) return;
+    if (rateKnown == null) return;
     setSelectedUsdt(usdt);
-    setAmountThb(String(Math.round(usdt * rate * 100) / 100));
+    setAmountThb(String(Math.round(usdt * rateKnown * 100) / 100));
   }
+
+  useEffect(() => {
+    if (view !== "home") return;
+    const el = dockRef.current;
+    if (!el) return;
+    const apply = () => {
+      document.documentElement.style.setProperty("--dock-h", `${el.offsetHeight}px`);
+    };
+    apply();
+    const ro = new ResizeObserver(apply);
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      document.documentElement.style.removeProperty("--dock-h");
+    };
+  }, [view, card?.buttons]);
 
   const profileText = useMemo(() => {
     if (!card?.profile?.ok) return "อ่านโปรไฟล์ไม่ได้";
@@ -522,7 +578,7 @@ function Dashboard() {
       </div>
 
       {view === "home" && card ? (
-        <nav className="dock" aria-label="เมนูพาร์ทเนอร์">
+        <nav ref={dockRef} className="dock" aria-label="เมนูพาร์ทเนอร์">
           <div className="dock-grid">
             {homeActions.map((item, idx) => {
               const oddLast = homeActions.length % 2 === 1 && idx === homeActions.length - 1;
@@ -546,19 +602,14 @@ function Dashboard() {
           <h2 className="center-copy">แจ้งฝาก (โอนเงินบาท + สลิป)</h2>
           <p className="muted center-copy">
             ยอดในสมุดไม่เพิ่มจาก QR หรือรูปสลิป แอดมินตรวจแล้วจึงบันทึก
-            {meta?.min_deposit_usdt ? ` · ฝากขั้นต่ำ ${meta.min_deposit_usdt} USDT` : ""}
+            {minDepositUsdt != null ? ` · ฝากขั้นต่ำ ${minDepositUsdt} USDT` : ""}
           </p>
           <label htmlFor="rate">อัตราแลกเปลี่ยน (บาท ต่อ 1 USDT)</label>
           <input
             id="rate"
-            className="field-fill"
-            inputMode="decimal"
-            placeholder="แตะเพื่อกรอก"
-            value={rateThb}
-            onChange={(e) => {
-              setRateThb(e.target.value);
-              setSelectedUsdt(null);
-            }}
+            className="field-readonly"
+            readOnly
+            value={rateKnown != null ? String(rateKnown) : "กำลังโหลดเรท…"}
           />
           <p className="muted chip-label">ทางลัด USDT</p>
           <div className="chip-row">
@@ -567,6 +618,7 @@ function Dashboard() {
                 key={u}
                 type="button"
                 className={selectedUsdt === u ? "chip active" : "chip"}
+                disabled={rateKnown == null}
                 onClick={() => applyUsdtShortcut(u)}
               >
                 {u}
@@ -580,47 +632,61 @@ function Dashboard() {
             inputMode="decimal"
             placeholder="แตะเพื่อกรอก"
             value={amountThb}
+            disabled={rateKnown == null}
             onChange={(e) => {
               setAmountThb(e.target.value);
               setSelectedUsdt(null);
+              setDepositError(null);
             }}
           />
-          {quotedUsdtPreview ? (
-            <p className="muted center-copy">อ้างอิง ≈ {quotedUsdtPreview} USDT</p>
+          {quotedUsdtPreview != null ? (
+            <p className="muted center-copy">อ้างอิง ≈ {quotedUsdtPreview.toFixed(2)} USDT</p>
           ) : null}
-          <div className="qr-box">
-            <div
-              className="qr-svg"
-              dangerouslySetInnerHTML={{ __html: qrSvg }}
-            />
+          {card?.deposit?.kyc_required ? (
+            <p className="error center-copy">กรอกข้อมูลรับเงินก่อน จึงจะแสดง QR และส่งสลิปได้</p>
+          ) : null}
+          {card?.deposit?.request_pending ? (
+            <p className="error center-copy">มีคำขอค้างอยู่ รอแอดมินยืนยันก่อนฝากใหม่</p>
+          ) : null}
+          {qrSvg ? (
+            <div className="qr-box">
+              <div className="qr-svg" dangerouslySetInnerHTML={{ __html: qrSvg }} />
+              <p className="muted center-copy">
+                PromptPay {PROMPTPAY_PHONE_DISPLAY}
+                {amountNum ? ` · ${amountNum.toLocaleString("th-TH")} บาท` : ""}
+              </p>
+            </div>
+          ) : (
             <p className="muted center-copy">
-              PromptPay {PROMPTPAY_PHONE_DISPLAY}
-              {amountNum ? ` · ${amountNum.toLocaleString("th-TH")} บาท` : " · ใส่ยอดแล้ว QR จะมียอด"}
+              {rateKnown == null
+                ? "รอเรทจากระบบ…"
+                : "ใส่ยอดถึงขั้นต่ำ และผ่านเงื่อนไขฝากแล้ว QR จะปรากฏ"}
             </p>
-          </div>
+          )}
           <label htmlFor="slip">ไฟล์สลิป</label>
           <input
             id="slip"
             type="file"
             accept="image/*,application/pdf"
+            disabled={rateKnown == null}
             onChange={(e) => setSlip(e.target.files?.[0] || null)}
           />
           <div className="row">
             <button
               className="primary"
               type="button"
-              disabled={busy || !slip}
+              disabled={busy || !slip || rateKnown == null || !canShowQr}
               onClick={async () => {
-                if (!slip) return;
+                if (!slip || rateKnown == null) return;
                 setBusySafe(true);
-                setError(null);
+                setDepositError(null);
                 try {
-                  const out = await deposit(amountThb, slip, rateThb);
+                  const out = await deposit(amountThb, slip);
                   setMessage(`ส่งสลิปแล้ว · อ้างอิง ≈ ${out.quoted_usdt} USDT · รอแอดมิน`);
                   setView("home");
                   await refresh();
                 } catch (err) {
-                  setError(err instanceof Error ? err.message : "error");
+                  setDepositError(depositErrorTh(err instanceof Error ? err.message : "error"));
                 } finally {
                   setBusySafe(false);
                 }
@@ -632,6 +698,7 @@ function Dashboard() {
               กลับ
             </button>
           </div>
+          {depositError ? <p className="error">{depositError}</p> : null}
         </div>
       ) : null}
 
@@ -645,6 +712,7 @@ function Dashboard() {
             className="field-fill"
             placeholder="แตะเพื่อกรอก"
             value={kycRealName}
+            disabled={kycChecking}
             onChange={(e) => {
               setKycRealName(e.target.value);
               setKycToken(null);
@@ -657,6 +725,7 @@ function Dashboard() {
             inputMode="tel"
             placeholder="แตะเพื่อกรอก"
             value={kycPhone}
+            disabled={kycChecking}
             onChange={(e) => {
               setKycPhone(e.target.value);
               setKycToken(null);
@@ -667,6 +736,7 @@ function Dashboard() {
             id="kyc-bank"
             className="field-fill"
             value={kycBank}
+            disabled={kycChecking}
             onChange={(e) => {
               setKycBank(e.target.value);
               setKycToken(null);
@@ -686,6 +756,7 @@ function Dashboard() {
             inputMode="numeric"
             placeholder="แตะเพื่อกรอก"
             value={kycAccount}
+            disabled={kycChecking}
             onChange={(e) => {
               setKycAccount(e.target.value);
               setKycToken(null);
@@ -697,6 +768,7 @@ function Dashboard() {
             className="field-fill"
             placeholder="แตะเพื่อกรอก"
             value={kycHolder}
+            disabled={kycChecking}
             onChange={(e) => {
               setKycHolder(e.target.value);
               setKycToken(null);
@@ -706,8 +778,11 @@ function Dashboard() {
             <button
               className="primary"
               type="button"
+              disabled={kycChecking}
               onClick={async () => {
                 setError(null);
+                const seq = ++kycCheckSeq.current;
+                setKycChecking(true);
                 try {
                   const form = buildKycFormText({
                     realName: kycRealName,
@@ -717,20 +792,28 @@ function Dashboard() {
                     holderName: kycHolder,
                   });
                   const out = await kycDraft(form);
-                  if (!out.ok) throw new Error((out.errors || []).join(", ") || "kyc_invalid");
+                  if (seq !== kycCheckSeq.current) return;
+                  if (!out.ok) {
+                    throw new Error((out.errors || []).join(" · ") || "ข้อมูลไม่ถูกต้อง");
+                  }
                   setKycToken(out.token || null);
                   setMessage("ตรวจข้อมูลแล้ว กดยืนยันเพื่อบันทึก (แก้เองไม่ได้หลังยืนยัน)");
                 } catch (err) {
+                  if (seq !== kycCheckSeq.current) return;
+                  setKycToken(null);
                   setError(err instanceof Error ? err.message : "error");
+                } finally {
+                  if (seq === kycCheckSeq.current) setKycChecking(false);
                 }
               }}
             >
-              ตรวจข้อมูล
+              {kycChecking ? "กำลังตรวจ…" : "ตรวจข้อมูล"}
             </button>
           ) : (
             <button
               className="primary"
               type="button"
+              disabled={kycChecking}
               onClick={async () => {
                 try {
                   await kycConfirm(kycToken);
