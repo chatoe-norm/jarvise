@@ -574,12 +574,19 @@ def _install_connect_swap(
     monkeypatch: pytest.MonkeyPatch,
     path: Path,
     foreign: Path,
-    snapshot: dict[str, bytes],
-) -> None:
-    """Swap ``foreign`` in during ``sqlite3.connect``, then restore the path."""
+) -> dict[str, bytes]:
+    """Swap ``foreign`` in during ``sqlite3.connect``, then put the paths back.
+
+    The returned mapping is filled with every name and its bytes in the
+    directory immediately before that swap. It is empty until connect runs.
+    Callers compare the directory to this mapping after the open is refused.
+    Nothing here rewrites file bytes, so a SQLite write during the pinning
+    read stays visible.
+    """
     import jarvise_trader.store as store_module
 
     real = sqlite3.connect
+    before: dict[str, bytes] = {}
 
     def connect(target: object, *args: object, **kwargs: object) -> sqlite3.Connection:
         if kwargs.get("uri") or str(target).startswith("file:"):
@@ -587,6 +594,8 @@ def _install_connect_swap(
         target_path = Path(str(target))
         if target_path.name != path.name:
             return real(target, *args, **kwargs)  # type: ignore[arg-type]
+        before.clear()
+        before.update(_snapshot_dir(target_path.parent))
         held = target_path.with_name(target_path.name + ".swap-held")
         os.replace(target_path, held)
         os.replace(foreign, target_path)
@@ -604,11 +613,64 @@ def _install_connect_swap(
             source = Path(str(target_path) + suffix)
             if source.exists():
                 os.replace(source, Path(str(foreign) + suffix))
-        for name, data in snapshot.items():
-            (foreign.parent / name).write_bytes(data)
         return conn
 
     monkeypatch.setattr(store_module.sqlite3, "connect", connect)
+    return before
+
+
+def _wal_index_checksum(header: bytes) -> tuple[int, int]:
+    """Native checksum of the first 40 bytes of a WAL-index header."""
+    total_a = 0
+    total_b = 0
+    for offset in range(0, 40, 8):
+        first = int.from_bytes(header[offset : offset + 4], "little")
+        second = int.from_bytes(header[offset + 4 : offset + 8], "little")
+        total_a = (total_a + first + total_b) & 0xFFFFFFFF
+        total_b = (total_b + second + total_a) & 0xFFFFFFFF
+    return total_a, total_b
+
+
+def _shm_after_pinning_read(before: bytes) -> bytes:
+    """WAL-index bytes after the pinning read on this checkpointed fixture.
+
+    The read-write connect rewrites the index during ``SELECT name FROM
+    sqlite_master``. Each 48-byte header copy changes only ``iChange`` (u32 at
+    +8, from 2 to 0) and ``aCksum`` (u32 pair at +40), recomputed over the
+    first 40 bytes the way SQLite's ``walChecksumBytes`` does. ``nBackfill``
+    (u32 at offset 96) goes from 4 to 0. Every other byte stays put.
+
+    Closing a fully checkpointed WAL database would then delete ``-wal`` and
+    ``-shm``. This harness renames those files back onto the foreign names
+    before ``conn.close()``, so that unlink misses them and the rewritten
+    index remains. The main database file and the ``-wal`` file do not change.
+    """
+    assert len(before) == 32768
+    out = bytearray(before)
+    for header_at in (0, 48):
+        change_at = header_at + 8
+        assert int.from_bytes(out[change_at : change_at + 4], "little") == 2
+        out[change_at : change_at + 4] = b"\x00\x00\x00\x00"
+        first, second = _wal_index_checksum(bytes(out[header_at : header_at + 40]))
+        out[header_at + 40 : header_at + 44] = first.to_bytes(4, "little")
+        out[header_at + 44 : header_at + 48] = second.to_bytes(4, "little")
+    assert int.from_bytes(out[96:100], "little") == 4
+    out[96:100] = b"\x00\x00\x00\x00"
+    return bytes(out)
+
+
+def _assert_directory_before_restore(directory: Path, before: dict[str, bytes]) -> None:
+    """The refused open must not add a file or rewrite anything but the WAL index."""
+    after = _snapshot_dir(directory)
+    assert set(after) == set(before)
+    for name in sorted(before):
+        current = after[name]
+        prior = before[name]
+        if name.endswith("-shm"):
+            assert current == _shm_after_pinning_read(prior)
+            assert current != prior
+            continue
+        assert current == prior
 
 
 @pytest.mark.parametrize("existing", [False, True])
@@ -622,21 +684,17 @@ def test_swap_during_connect_refuses_a_foreign_database(
         ready.close()
     foreign = tmp_path / "foreign.sqlite"
     _write_notes_db(foreign, wal=wal)
-    snapshot = {
-        name: data for name, data in _snapshot_dir(tmp_path).items() if name.startswith("foreign.sqlite")
-    }
-    store_before = path.read_bytes() if existing else b""
 
     def schema_must_not_run(self: TraderStore) -> None:
         del self
         raise AssertionError("ensure_schema ran")
 
     monkeypatch.setattr(TraderStore, "ensure_schema", schema_must_not_run)
-    _install_connect_swap(monkeypatch, path, foreign, snapshot)
+    before_swap = _install_connect_swap(monkeypatch, path, foreign)
     with pytest.raises(TraderStoreError, match="refusing_foreign_store"):
         open_trader_store(path)
-    for name, data in snapshot.items():
-        assert (tmp_path / name).read_bytes() == data
+    assert before_swap
+    _assert_directory_before_restore(tmp_path, before_swap)
     check = sqlite3.connect(f"{foreign.as_uri()}?mode=ro&immutable=1", uri=True)
     try:
         version = check.execute("PRAGMA user_version").fetchone()
@@ -645,14 +703,6 @@ def test_swap_during_connect_refuses_a_foreign_database(
         check.close()
     assert version is not None and version[0] == 42
     assert names == ["notes"]
-    if existing:
-        assert path.read_bytes() == store_before
-    else:
-        assert path.read_bytes() == b""
-        for suffix in ("-wal", "-shm", "-journal"):
-            assert not Path(str(path) + suffix).exists()
-    names = {item.name for item in tmp_path.iterdir()}
-    assert not any(name.endswith(".swap-held") for name in names)
 
 
 @pytest.mark.parametrize("existing", [False, True])
@@ -669,17 +719,12 @@ def test_swap_during_connect_refuses_a_versioned_empty_database(
     conn.commit()
     conn.close()
     assert _header_user_version(foreign) == 42
-    snapshot = {foreign.name: foreign.read_bytes()}
-    store_before = path.read_bytes() if existing else b""
-    _install_connect_swap(monkeypatch, path, foreign, snapshot)
+    before_swap = _install_connect_swap(monkeypatch, path, foreign)
     with pytest.raises(TraderStoreError, match="refusing_foreign_store"):
         open_trader_store(path)
-    assert foreign.read_bytes() == snapshot[foreign.name]
+    assert before_swap
+    _assert_directory_before_restore(tmp_path, before_swap)
     assert _header_user_version(foreign) == 42
-    if existing:
-        assert path.read_bytes() == store_before
-    else:
-        assert path.read_bytes() == b""
 
 
 def test_swap_during_connect_refuses_extra_pages(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -697,11 +742,11 @@ def test_swap_during_connect_refuses_extra_pages(tmp_path, monkeypatch: pytest.M
     assert pages is not None and pages[0] > 1
     assert version is not None and version[0] == 0
     assert names == []
-    snapshot = {foreign.name: foreign.read_bytes()}
-    _install_connect_swap(monkeypatch, path, foreign, snapshot)
+    before_swap = _install_connect_swap(monkeypatch, path, foreign)
     with pytest.raises(TraderStoreError, match="refusing_foreign_store"):
         open_trader_store(path)
-    assert foreign.read_bytes() == snapshot[foreign.name]
+    assert before_swap
+    _assert_directory_before_restore(tmp_path, before_swap)
 
 
 def test_zero_byte_file_is_initialized(tmp_path) -> None:
