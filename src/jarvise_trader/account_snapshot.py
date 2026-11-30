@@ -21,13 +21,13 @@ import math
 import os
 import re
 import stat
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from decimal import Context, Decimal, Inexact, InvalidOperation, localcontext
+from decimal import Context, Decimal, Inexact, InvalidOperation, Rounded, localcontext
 from pathlib import Path
-from typing import cast
+from typing import TypeVar, cast
 
 from jarvise_trader.account import AccountContext, AccountPosition, PendingExposure
 from jarvise_trader.catalog import settings_catalog
@@ -157,6 +157,76 @@ _FORBIDDEN_KEYS: frozenset[str] = frozenset(
 
 class SnapshotNumberError(Exception):
     """A decimal that cannot be stored. Callers map this to ``bad_number``."""
+
+
+_R = TypeVar("_R")
+
+
+def _operand_precision(numbers: Sequence[Decimal], terms: int) -> int:
+    """Digits that keep a sum or difference of ``numbers`` exact.
+
+    The span runs from the highest significant place to the lowest, plus
+    one digit for each digit of the term count so a carry cannot round.
+    Precision is computed from the operands. An inexact result raises
+    instead of rounding. Catalog decimal caps already bound the inputs.
+    """
+    lowest: int | None = None
+    highest: int | None = None
+    for number in numbers:
+        if not number.is_finite():
+            raise InvalidOperation
+        if number == 0:
+            continue
+        place = number.adjusted()
+        floor = cast(int, number.as_tuple().exponent)
+        highest = place if highest is None else max(highest, place)
+        lowest = floor if lowest is None else min(lowest, floor)
+    if highest is None:
+        return 1
+    return highest + len(str(terms)) - cast(int, lowest) + 1
+
+
+def _private_context(numbers: Sequence[Decimal], terms: int) -> Context:
+    context = Context(prec=_operand_precision(numbers, terms))
+    context.traps[Inexact] = True
+    context.traps[Rounded] = True
+    return context
+
+
+def _exact_apply(numbers: Sequence[Decimal], terms: int, run: Callable[[], _R]) -> _R:
+    """Run ``run`` in a private context. Rounding becomes ``SnapshotNumberError``."""
+    try:
+        with localcontext(_private_context(numbers, max(terms, 1))):
+            return run()
+    except (Inexact, Rounded, InvalidOperation, OverflowError, ValueError):
+        raise SnapshotNumberError from None
+
+
+def _exact_sub(left: Decimal, right: Decimal) -> Decimal:
+    return _exact_apply((left, right), 2, lambda: left - right)
+
+
+def _exact_sum(parts: Sequence[Decimal]) -> Decimal:
+    def _add() -> Decimal:
+        total = Decimal(0)
+        for part in parts:
+            total = total + part
+        return total
+
+    return _exact_apply(parts, len(parts), _add)
+
+
+def _cmp(left: Decimal, right: Decimal) -> int:
+    """Exact ordering: ``-1``, ``0``, or ``1``. Does not read the caller's precision."""
+
+    def _order() -> int:
+        if left < right:
+            return -1
+        if left > right:
+            return 1
+        return 0
+
+    return _exact_apply((left, right), 2, _order)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1108,7 +1178,10 @@ def _too_late(stamp: int, written: int, now_ms: int | None) -> bool:
 
 
 def _stop_qty_covers(position: _PositionDoc) -> bool:
-    return position.stop is not None and position.stop_qty is not None and position.stop_qty >= position.qty
+    stop_qty = position.stop_qty
+    if position.stop is None or stop_qty is None:
+        return False
+    return _cmp(stop_qty, position.qty) >= 0
 
 
 def _recompute_reasons(reasons: tuple[str, ...], positions: Sequence[_PositionDoc]) -> set[str]:
@@ -1404,11 +1477,12 @@ def _scaled_units(qty: Decimal, entry: Decimal, leverage: int, scale: int) -> in
 def _from_scaled_units(units: int, scale: int) -> Decimal:
     """Build ``units * 10**-scale`` without the caller's Decimal context.
 
-    Precision is the integer's digit count plus ``scale``. ``Inexact`` is
-    trapped, so a short context raises instead of rounding the tail down.
+    Precision is the integer's digit count plus ``scale``. ``Inexact`` and
+    ``Rounded`` are trapped, so a short context raises instead of rounding.
     """
     context = Context(prec=len(str(abs(units))) + scale)
     context.traps[Inexact] = True
+    context.traps[Rounded] = True
     with localcontext(context):
         return Decimal(units).scaleb(-scale)
 
@@ -1422,7 +1496,7 @@ def _reserved_margin(qty: Decimal, entry: Decimal, leverage: int) -> Decimal:
     scale = _limits().margin_scale
     try:
         rounded = _from_scaled_units(_scaled_units(qty, entry, leverage, scale), scale)
-    except (InvalidOperation, Inexact, ValueError, OverflowError):
+    except (InvalidOperation, Inexact, Rounded, ValueError, OverflowError):
         raise SnapshotNumberError from None
     if not _decimal_in_bounds(rounded, _limits()):
         raise SnapshotNumberError

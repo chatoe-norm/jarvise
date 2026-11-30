@@ -12,6 +12,10 @@ and cannot be sized. There is no ignore path and no assumed reduce-only.
 This repo places protective stops through ``POST /fapi/v1/algoOrder`` as
 well as regular ``/fapi/v1/order`` stops, so open algo orders are a
 required section. ``assist_exchange_stop`` is not a coverage source.
+
+``priceProtect`` is not coverage. A missing key, bool ``False``, and the
+strings ``false`` and ``FALSE`` are unprotected. Bool ``True``, a true
+string, or any other present value makes that row unknown.
 """
 
 from __future__ import annotations
@@ -29,6 +33,9 @@ from jarvise_trader.account_snapshot import (
     AccountSnapshotError,
     SnapshotNumberError,
     _ascii_int,
+    _cmp,
+    _exact_sub,
+    _exact_sum,
     _limits,
     _parse_decimal,
     _public_data_reason,
@@ -118,6 +125,7 @@ class _Facts:
     alias_conflict: bool
     conflict: bool
     shape_bad: bool
+    price_protect: str
 
 
 _T = TypeVar("_T")
@@ -701,7 +709,7 @@ def _one_position(row: Mapping[str, object], configs: Mapping[str, _Config]) -> 
     return _Opened(
         symbol=symbol,
         side="long" if amount > 0 else "short",
-        qty=abs(amount),
+        qty=amount.copy_abs(),
         entry=entry,
         mark=mark,
         liquidation_price=liquidation,
@@ -954,6 +962,32 @@ def _named_price(row: Mapping[str, object], keys: tuple[str, ...]) -> tuple[str,
     return "none", None
 
 
+def _price_protect_token(row: Mapping[str, object]) -> str:
+    """Parse ``priceProtect`` on one regular or algo row.
+
+    Both books use this name. ``jarvise_assist`` does not read or send a
+    second name, so there is no alias pair. Absent, bool ``False``, and the
+    exact strings ``false`` and ``FALSE`` are unprotected. Bool ``True`` and
+    a string whose casefold is ``true`` are protected. Any other present
+    value is malformed. The token is for classification and duplicate
+    identity. It is not written into the snapshot.
+    """
+    if "priceProtect" not in row:
+        return "off"
+    raw = row.get("priceProtect")
+    if raw is False:
+        return "off"
+    if raw is True:
+        return "on"
+    if isinstance(raw, str):
+        if raw in {"false", "FALSE"}:
+            return "off"
+        if raw.casefold() == "true":
+            return "on"
+        return "bad:" + raw
+    return "bad:" + type(raw).__name__ + ":" + repr(raw)
+
+
 def _truthy(value: object) -> bool:
     if isinstance(value, bool):
         return value
@@ -972,12 +1006,17 @@ def _farthest(entry: Decimal, side: str, prices: Sequence[Decimal]) -> Decimal |
     return chosen
 
 
+def _distance(origin: Decimal, price: Decimal) -> Decimal:
+    return _exact_sub(price, origin).copy_abs()
+
+
 def _is_farther(entry: Decimal, side: str, candidate: Decimal, current: Decimal) -> bool:
-    if abs(candidate - entry) != abs(current - entry):
-        return abs(candidate - entry) > abs(current - entry)
+    order = _cmp(_distance(candidate, entry), _distance(current, entry))
+    if order != 0:
+        return order > 0
     if side == "long":
-        return candidate < current
-    return candidate > current
+        return _cmp(candidate, current) < 0
+    return _cmp(candidate, current) > 0
 
 
 def _parse_orders(
@@ -1060,6 +1099,7 @@ def _parse_order(row: Mapping[str, object], seen_ms: int, source: str) -> _Facts
         alias_conflict=alias,
         conflict=False,
         shape_bad=shape_bad,
+        price_protect=_price_protect_token(row),
     )
 
 
@@ -1145,6 +1185,8 @@ def _classify_order(row: _Facts, book: Sequence[_Opened]) -> OrderClass:
         return _unknown(("conflicting_alias",), looking)
     if row.conflict:
         return _unknown(("conflicting_order",), looking)
+    if row.price_protect != "off":
+        return _unknown(("unknown_order_shape",), looking)
     if row.executed_state == "bad":
         return _unknown(("unknown_order_qty",), looking)
     if _is_terminal(row):
@@ -1259,7 +1301,7 @@ def _remaining_of(row: _Facts) -> Decimal:
     orig = cast(Decimal, row.orig)
     if row.source == "algo_orders" and row.executed_state in {"absent", "zero"}:
         return orig
-    return orig - cast(Decimal, row.executed)
+    return _exact_sub(orig, cast(Decimal, row.executed))
 
 
 def _looks_protective(row: _Facts, book: Sequence[_Opened]) -> bool:
@@ -1336,6 +1378,7 @@ def _same_facts(left: _Facts, right: _Facts) -> bool:
         and left.type_state == right.type_state
         and left.alias_conflict == right.alias_conflict
         and left.shape_bad == right.shape_bad
+        and left.price_protect == right.price_protect
     )
 
 
@@ -1361,9 +1404,7 @@ def _coverage(
     stop = cast(Decimal, _farthest(position.entry, position.side, prices))
     if close_position:
         return stop, position.qty, True, ()
-    total = Decimal(0)
-    for _order, verdict in matched:
-        total += cast(Decimal, verdict.remaining)
+    total = _exact_sum([cast(Decimal, verdict.remaining) for _order, verdict in matched])
     return stop, total, False, ()
 
 
