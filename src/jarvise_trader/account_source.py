@@ -1080,8 +1080,9 @@ def _optional_book_side(row: Mapping[str, object]) -> tuple[str | None, bool]:
 def _executed_state(row: Mapping[str, object]) -> tuple[str, Decimal | None]:
     """Absent, exact zero, one positive amount, or unusable.
 
-    Every present executed field must agree. A nonzero amount on an algo
-    ``NEW`` row is not a resting quantity.
+    A missing key is absent. A present key must be a finite number at or
+    above zero. Blank text, ``None``, and booleans are unusable, not zero.
+    When both execution fields are present, both must parse and agree.
     """
     found: list[Decimal] = []
     for key in _EXECUTED_KEYS:
@@ -1101,10 +1102,7 @@ def _executed_state(row: Mapping[str, object]) -> tuple[str, Decimal | None]:
 
 
 def _executed_number(raw: object) -> tuple[str, Decimal | None]:
-    if isinstance(raw, str) and raw.strip() == "":
-        return "zero", Decimal(0)
-    if _blank_or_zero(raw):
-        return "zero", Decimal(0)
+    """Parse one present execution field. Blank and booleans are not zero."""
     number = _decimal(raw)
     if number is None or number < 0:
         return "bad", None
@@ -1147,6 +1145,8 @@ def _classify_order(row: _Facts, book: Sequence[_Opened]) -> OrderClass:
         return _unknown(("conflicting_alias",), looking)
     if row.conflict:
         return _unknown(("conflicting_order",), looking)
+    if row.executed_state == "bad":
+        return _unknown(("unknown_order_qty",), looking)
     if _is_terminal(row):
         return OrderClass(_Kind.TERMINAL, (), None, False, False)
     hit = _allow_hit(row)
@@ -1182,7 +1182,7 @@ def _unknown_reasons(row: _Facts) -> tuple[str, ...]:
         row.executed_state == "positive" and row.source == "algo_orders"
     ):
         reasons.append("unknown_order_qty")
-    if row.qty_state == "bad" or row.executed_state == "bad" or row.shape_bad:
+    if row.qty_state == "bad" or row.shape_bad:
         reasons.append("unknown_order_shape")
     if (
         row.otype == "STOP_MARKET"

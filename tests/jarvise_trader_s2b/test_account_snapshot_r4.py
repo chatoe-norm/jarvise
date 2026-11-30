@@ -248,9 +248,9 @@ def test_r4_allowlist_accepts_recognised_shapes() -> None:
         ),
         ("market", [], [_entry(type="MARKET", orderId=93109)], [], "pending"),
         (
-            "blank-executed",
+            "int-zero-executed",
             [],
-            [_entry(executedQty="", orderId=93110)],
+            [_entry(executedQty=0, orderId=93110)],
             [],
             "pending",
         ),

@@ -25,7 +25,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, Inexact, InvalidOperation, localcontext
 from pathlib import Path
 from typing import cast
 
@@ -1401,16 +1401,28 @@ def _scaled_units(qty: Decimal, entry: Decimal, leverage: int, scale: int) -> in
     return (numer + denom - 1) // denom
 
 
+def _from_scaled_units(units: int, scale: int) -> Decimal:
+    """Build ``units * 10**-scale`` without the caller's Decimal context.
+
+    Precision is the integer's digit count plus ``scale``. ``Inexact`` is
+    trapped, so a short context raises instead of rounding the tail down.
+    """
+    context = Context(prec=len(str(abs(units))) + scale)
+    context.traps[Inexact] = True
+    with localcontext(context):
+        return Decimal(units).scaleb(-scale)
+
+
 def _reserved_margin(qty: Decimal, entry: Decimal, leverage: int) -> Decimal:
     """Ceil ``qty * entry / leverage`` to the catalog storage scale.
 
-    The quotient is an exact scaled-integer division. Ambient Decimal
-    precision never rounds the product down before the ceiling.
+    The quotient is an exact scaled-integer division. The scaled Decimal is
+    built in a private context, so ambient precision cannot round it down.
     """
     scale = _limits().margin_scale
     try:
-        rounded = Decimal(_scaled_units(qty, entry, leverage, scale)).scaleb(-scale)
-    except (InvalidOperation, ValueError, OverflowError):
+        rounded = _from_scaled_units(_scaled_units(qty, entry, leverage, scale), scale)
+    except (InvalidOperation, Inexact, ValueError, OverflowError):
         raise SnapshotNumberError from None
     if not _decimal_in_bounds(rounded, _limits()):
         raise SnapshotNumberError
