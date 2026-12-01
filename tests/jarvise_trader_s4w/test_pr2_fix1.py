@@ -161,6 +161,7 @@ def test_expired_dual_cache_does_not_publish(tmp_path: Path) -> None:
         b"{}",
         _perm({key: value for key, value in _PERMISSIONS.items() if key != "enableFutures"}),
         _perm({**_PERMISSIONS, "enableReading": "false"}),
+        _perm({**_PERMISSIONS, "enableReading": False}),
     ],
 )
 def test_restrictions_body_must_be_exact_bools(tmp_path: Path, body: bytes) -> None:
