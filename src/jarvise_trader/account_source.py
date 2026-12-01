@@ -326,6 +326,7 @@ def build_account_snapshot(
     account_summary_ms: int | None = None,
     account_summary_recv_ms: int | None = None,
     multi_assets_mode: bool | None = None,
+    dual_side_position: bool | None = None,
     settings: TraderSettings | None = None,
 ) -> AccountSnapshotBuild:
     """Derive one snapshot. A missing USDT balance publishes nothing.
@@ -364,6 +365,7 @@ def build_account_snapshot(
                 account_summary_ms=account_summary_ms,
                 account_summary_recv_ms=account_summary_recv_ms,
                 multi_assets_mode=multi_assets_mode,
+                dual_side_position=dual_side_position,
                 settings=loaded,
             )
     except SnapshotNumberError:
@@ -406,6 +408,7 @@ def _build_with_limits(
     account_summary_ms: int | None = None,
     account_summary_recv_ms: int | None = None,
     multi_assets_mode: bool | None = None,
+    dual_side_position: bool | None = None,
     settings: TraderSettings | None = None,
 ) -> AccountSnapshotBuild:
     loaded = require_settings(settings)
@@ -458,6 +461,8 @@ def _build_with_limits(
         present["account_summary"] = True
         summary_on = True
     if multi_assets_mode is not None and not isinstance(multi_assets_mode, bool):
+        return _unusable("bad_status")
+    if dual_side_position is not None and not isinstance(dual_side_position, bool):
         return _unusable("bad_status")
     balance = tables["balance"]
     if balance is None:
@@ -517,10 +522,11 @@ def _build_with_limits(
     )
     if isinstance(reread, str):
         return _unusable(reread)
-    judged = tuple((row, _classify_order(row, opened)) for row in settled)
+    hedge = _mode_hedge(dual_side_position, opened)
+    judged = tuple((row, _classify_order(row, opened, hedge)) for row in settled)
     reasons.extend(_unknown_reason_list(judged))
     if reread is not None:
-        reasons.extend(_unknown_reason_list(_judge(reread.orders, opened)))
+        reasons.extend(_unknown_reason_list(_judge(reread.orders, opened, hedge)))
         if not _orders_same(settled, reread.orders):
             reasons.append("orders_changed")
     crossed = _crossed_symbols(judged, opened)
@@ -559,6 +565,8 @@ def _build_with_limits(
         reasons.append("multi_assets_unknown")
     elif multi_assets_mode is True:
         reasons.append("multi_assets_mode")
+    if dual_side_position is True:
+        reasons.append("hedge_mode")
     fee_check = _resolve_fee(loaded, opened, status.liquidation_fee)
     if isinstance(fee_check, str):
         return _unusable(fee_check)
@@ -575,7 +583,7 @@ def _build_with_limits(
     warnings = _trigger_warnings(judged)
     warnings.extend(_orphan_warnings(judged))
     if reread is not None:
-        reread_judged = _judge(reread.orders, opened)
+        reread_judged = _judge(reread.orders, opened, hedge)
         warnings.extend(_trigger_warnings(reread_judged))
         warnings.extend(_orphan_warnings(reread_judged))
     warnings.extend(fee_warnings)
@@ -1635,6 +1643,8 @@ def _parse_order(row: Mapping[str, object], seen_ms: int, source: str) -> _Facts
     close_position = _flag(row, "closePosition")
     if reduce_only is _Flag.INVALID or close_position is _Flag.INVALID:
         shape_bad = True
+    if reduce_only is _Flag.TRUE and close_position is _Flag.TRUE:
+        shape_bad = True
     if _extra_shape(row, source, parsed_type):
         shape_bad = True
     return _Facts(
@@ -1746,8 +1756,9 @@ def _allow_hit(row: _Facts) -> _Allow | None:
 def _judge(
     orders: Sequence[_Facts],
     book: Sequence[_Opened],
+    hedge: bool,
 ) -> tuple[tuple[_Facts, OrderClass], ...]:
-    return tuple((row, _classify_order(row, book)) for row in orders)
+    return tuple((row, _classify_order(row, book, hedge)) for row in orders)
 
 
 def _unknown_reason_list(judged: Sequence[tuple[_Facts, OrderClass]]) -> list[str]:
@@ -1758,7 +1769,7 @@ def _unknown_reason_list(judged: Sequence[tuple[_Facts, OrderClass]]) -> list[st
     return reasons
 
 
-def _classify_order(row: _Facts, book: Sequence[_Opened]) -> OrderClass:
+def _classify_order(row: _Facts, book: Sequence[_Opened], hedge: bool) -> OrderClass:
     """Classify one reconciled row. Unlisted shapes are unknown."""
     looking = _looks_protective(row, book)
     if row.alias_conflict:
@@ -1779,7 +1790,7 @@ def _classify_order(row: _Facts, book: Sequence[_Opened]) -> OrderClass:
     if hit is None:
         return _unknown(_unknown_reasons(row), looking)
     if hit.role == "protective":
-        return _protective_class(row, book)
+        return _protective_class(row, book, hedge)
     if hit.role == "take_profit":
         return _take_profit_class(row, book)
     return _entry_class(row)
@@ -1855,16 +1866,30 @@ def _hedge_book(book: Sequence[_Opened]) -> bool:
     return any(position.position_side in {"LONG", "SHORT"} for position in book)
 
 
-def _position_mode_fits(row: _Facts, book: Sequence[_Opened]) -> bool:
-    """True when ``positionSide`` belongs to the mode shown by open positions."""
+def _mode_hedge(dual_side_position: bool | None, book: Sequence[_Opened]) -> bool:
+    """Hedge mode from the account flag, or from open positions when it is unknown.
+
+    ``None`` keeps the old inference. A flat book then rejects a ``LONG`` or
+    ``SHORT`` order, which is fail-closed. ``True`` is hedge even with no
+    open position. ``False`` is one-way.
+    """
+    if dual_side_position is True:
+        return True
+    if dual_side_position is False:
+        return False
+    return _hedge_book(book)
+
+
+def _position_mode_fits(row: _Facts, hedge: bool) -> bool:
+    """True when ``positionSide`` belongs to the account's position mode."""
     if not row.position_side_present:
         return True
-    if _hedge_book(book):
+    if hedge:
         return row.position_side in {"LONG", "SHORT"}
     return row.position_side == "BOTH"
 
 
-def _orphan_malformed(row: _Facts, book: Sequence[_Opened]) -> bool:
+def _orphan_malformed(row: _Facts, book: Sequence[_Opened], hedge: bool) -> bool:
     """A leftover row that stays unknown, the same as before the orphan rule.
 
     A real stop needs a side, a working quantity unless it closes the whole
@@ -1874,10 +1899,10 @@ def _orphan_malformed(row: _Facts, book: Sequence[_Opened]) -> bool:
         return True
     if not _on(row.close_position) and _remaining_of(row) <= 0:
         return True
-    return not _position_mode_fits(row, book)
+    return not _position_mode_fits(row, hedge)
 
 
-def _protective_class(row: _Facts, book: Sequence[_Opened]) -> OrderClass:
+def _protective_class(row: _Facts, book: Sequence[_Opened], hedge: bool) -> OrderClass:
     looking = _looks_protective(row, book)
     problem = _quantity_reason(row)
     if problem is not None:
@@ -1891,7 +1916,7 @@ def _protective_class(row: _Facts, book: Sequence[_Opened]) -> OrderClass:
     whole = _on(row.close_position)
     if not any(_closes(row, position) for position in book):
         if row.symbol is not None and all(position.symbol != row.symbol for position in book):
-            if _orphan_malformed(row, book):
+            if _orphan_malformed(row, book, hedge):
                 return _unknown(("unknown_order_shape",), looking)
             return OrderClass(_Kind.ORPHAN, (), _remaining_of(row), whole, False)
         return _unknown(("unknown_order_shape",), looking)
@@ -1906,6 +1931,8 @@ def _take_profit_class(row: _Facts, book: Sequence[_Opened]) -> OrderClass:
     if row.working_type not in {"MARK_PRICE", "CONTRACT_PRICE"}:
         return _unknown(("unknown_order_shape",), False)
     if _quantity_reason(row) is not None or row.trigger_state != "value" or row.identity is None:
+        return _unknown(("unknown_order_shape",), False)
+    if not _on(row.close_position) and _remaining_of(row) <= 0:
         return _unknown(("unknown_order_shape",), False)
     if row.symbol is None or not any(_closes(row, position) for position in book):
         return _unknown(("unknown_order_shape",), False)
@@ -2195,9 +2222,6 @@ def _extra_shape(row: Mapping[str, object], source: str, otype: str | None) -> b
     ):
         return True
     if source == "algo_orders" and otype in _STOP_LIKE | {"TAKE_PROFIT_MARKET"}:
-        # Stops may omit algoType. A take-profit must name CONDITIONAL.
-        if otype == "TAKE_PROFIT_MARKET" and "algoType" not in row:
-            return True
         return _algo_type_rejected(row)
     return False
 
@@ -2214,13 +2238,12 @@ def _numeric_control_blocks(row: Mapping[str, object], key: str) -> bool:
 
 
 def _algo_type_rejected(row: Mapping[str, object]) -> bool:
-    """Algo protective rows may omit ``algoType`` or set it to ``CONDITIONAL``."""
-    if "algoType" not in row:
-        return False
-    raw = row.get("algoType")
-    if not isinstance(raw, str):
-        return True
-    return raw.strip().upper() != "CONDITIONAL"
+    """Algo stops and take-profits need the exact string ``CONDITIONAL``.
+
+    A missing key, padding, and a different case are all unknown. There is
+    no trim and no case fold.
+    """
+    return row.get("algoType") != "CONDITIONAL"
 
 
 def _coverage(

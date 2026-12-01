@@ -595,6 +595,7 @@ def test_r1_h2_h3_odd_identity_and_qty_stay_unknown() -> None:
         "quantity": "0.01",
         "algoStatus": "NEW",
         "algoId": 88033,
+        "algoType": "CONDITIONAL",
         "executedQty": "nope",
     }
     refused_algo = _build(open_order_rows=[], algo_order_rows=[algo])

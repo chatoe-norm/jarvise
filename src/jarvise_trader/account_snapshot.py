@@ -640,6 +640,39 @@ def _write_bound(
     return Path(directory) / ACCOUNT_SNAPSHOT_NAME
 
 
+def remove_account_snapshot(directory: str | Path) -> None:
+    """Remove ``account_snapshot.json``. A missing file is success.
+
+    A symlink is ``symlink``. Anything that is not a regular file is
+    ``write_failed``. The directory is not removed.
+    """
+    dirfd = _open_directory(directory)
+    try:
+        _remove_snapshot_file(dirfd)
+    finally:
+        os.close(dirfd)
+
+
+def _remove_snapshot_file(dirfd: int) -> None:
+    state = _probe_destination(dirfd)
+    if state == "absent":
+        return
+    if state == "symlink":
+        raise AccountSnapshotError("symlink")
+    if state != "file":
+        raise AccountSnapshotError("write_failed")
+    try:
+        os.unlink(ACCOUNT_SNAPSHOT_NAME, dir_fd=dirfd)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise AccountSnapshotError("write_failed") from None
+    try:
+        os.fsync(dirfd)
+    except OSError:
+        raise AccountSnapshotError("dir_sync_failed") from None
+
+
 def load_account_context(
     directory: str | Path,
     settings: object,
@@ -1224,6 +1257,8 @@ def _interpret(
     positions, problem = _positions(payload.get("positions"), sections, fetched, written, now_ms)
     if problem is not None or positions is None:
         return None, problem or "bad_document"
+    if _stored_stops_disagree(positions):
+        return None, "bad_document"
     pending, problem = _pending(payload.get("pending_orders"), sections, fetched, written, now_ms)
     if problem is not None or pending is None:
         return None, problem or "bad_document"
@@ -1819,6 +1854,24 @@ def _recompute_reasons(
     return found
 
 
+def _stored_stops_disagree(positions: Sequence[_PositionDoc]) -> bool:
+    """True when the stored aggregate stop and the per-order cover differ.
+
+    Both prices have to be present. A missing aggregate or a book with no
+    full cover is left to the recompute. Equal numbers agree, including
+    ``49000`` and ``49000.0``. A difference rejects the file as
+    ``bad_document`` before a context is built, so a refreshed digest cannot
+    hide a worse price or a better one.
+    """
+    for position in positions:
+        guard, listed = _independent_cover(position)
+        if not listed or guard is None or position.stop is None:
+            continue
+        if _cmp(position.stop, guard) != 0:
+            return True
+    return False
+
+
 def _independent_cover(position: _PositionDoc) -> tuple[Decimal | None, bool]:
     """Tightest stop whose own quantity or own close-all covers the position."""
     full = [
@@ -1850,8 +1903,10 @@ def _stop_fact_reasons(position: _PositionDoc, found: set[str]) -> None:
 
     A stop covers the position only when that order's own quantity or its own
     close-all flag covers the full size. Partials do not lend quantity.
-    The stored aggregate is checked as well, so a hand edit cannot hide a
-    worse price or a short quantity.
+    The stored aggregate is checked for those facts. When that aggregate and
+    the per-order cover price are both present and differ, the file is
+    rejected as ``bad_document`` before this recompute, so a hand edit cannot
+    hide a worse price.
     """
     guard_price, listed = _independent_cover(position)
     if position.protective_stops and not listed:
