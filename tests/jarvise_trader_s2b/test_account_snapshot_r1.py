@@ -421,6 +421,7 @@ def test_r1_m6_ancestor_and_final_symlinks_are_refused(tmp_path: Path) -> None:
     assert not any(path.name.endswith(".tmp") for path in folder.iterdir())
 
 
+@pytest.mark.raw_reader
 def test_r1_m6_symlink_swap_and_short_read_fail_closed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -454,9 +455,13 @@ def test_r1_m6_symlink_swap_and_short_read_fail_closed(
         return real_read(fd, size)
 
     monkeypatch.setattr(os, "read", _grow)
-    loaded = load_account_context(grown, _settings(), NOW)
-    assert loaded.reason == "too_large"
-    assert loaded.context is None
+    grown.chmod(0o555)
+    try:
+        loaded = load_account_context(grown, _settings(), NOW)
+        assert loaded.reason == "too_large"
+        assert loaded.context is None
+    finally:
+        grown.chmod(0o755)
 
 
 def test_r1_m6_missing_flag_relative_dir_and_non_regular_fail_closed(

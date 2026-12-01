@@ -98,6 +98,7 @@ class AccountPosition:
     mark: float | None = None
     has_resting_entry: bool = False
     stop_risk_usdt: float | None = None
+    liq_fee_rate: float | None = None
 
     def __post_init__(self) -> None:
         if self.side not in _SIDES:
@@ -137,6 +138,10 @@ class AccountPosition:
             "stop_risk_usdt",
             _optional_finite(self.stop_risk_usdt, "stop_risk_usdt"),
         )
+        rate = _optional_finite(self.liq_fee_rate, "liq_fee_rate", positive=True)
+        if rate is not None and rate > 1:
+            raise ValueError("liq_fee_rate")
+        object.__setattr__(self, "liq_fee_rate", rate)
 
 
 @dataclass(frozen=True, slots=True)

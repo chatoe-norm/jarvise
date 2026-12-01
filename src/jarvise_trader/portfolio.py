@@ -422,16 +422,39 @@ def coverage_label(
         return "thin"
     percent = catalog_float(settings, "STOP_LIQ_BUFFER_PCT")
     multiple = catalog_float(settings, "STOP_LIQ_BUFFER_ATR_MULT")
-    liq = Decimal(str(liquidation))
-    stop = Decimal(str(position.stop))
-    atr = Decimal(str(atr_1h))
-    percent_gap = liq * Decimal(str(percent)) / Decimal(100)
-    atr_gap = Decimal(str(multiple)) * atr
-    buffer = percent_gap if percent_gap >= atr_gap else atr_gap
-    distance = abs(stop - liq)
-    if distance >= buffer:
-        return "covered"
-    return "thin"
+    return _coverage_gap(liquidation, position.stop, float(atr_1h), percent, multiple)
+
+
+def _coverage_gap(liquidation: float, stop: float, atr_1h: float, percent: float, multiple: float) -> str:
+    """Compare stop and liquidation with private exact arithmetic.
+
+    The caller's decimal context, including a precision of 2 or enabled
+    rounding traps, does not change the label and does not escape.
+    """
+    from jarvise_trader.account_snapshot import SnapshotNumberError, _exact_apply
+
+    numbers = (
+        Decimal(str(liquidation)),
+        Decimal(str(stop)),
+        Decimal(str(atr_1h)),
+        Decimal(str(percent)),
+        Decimal(str(multiple)),
+        Decimal(100),
+    )
+
+    def _run() -> str:
+        percent_gap = numbers[0] * numbers[3] / numbers[5]
+        atr_gap = numbers[4] * numbers[2]
+        buffer = percent_gap if percent_gap >= atr_gap else atr_gap
+        distance = abs(numbers[1] - numbers[0])
+        if distance >= buffer:
+            return "covered"
+        return "thin"
+
+    try:
+        return _exact_apply(numbers, 28, _run)
+    except SnapshotNumberError:
+        return "thin"
 
 
 def _advice(

@@ -7,8 +7,8 @@ The reader checks the marker first.
 
 The directory is the absolute catalog path ``ACCOUNT_SNAPSHOT_DIR``.
 Relative paths are ``bad_path``. The reader requires the file owner uid
-``ACCOUNT_SNAPSHOT_EXPECTED_UID``, refuses group or world write, and
-refuses a directory its own uid can write when that uid is not the owner.
+``ACCOUNT_SNAPSHOT_EXPECTED_UID``, refuses group or world write on the
+file, and refuses a directory the reader's effective credentials can write.
 
 ``body_sha256`` is sha256 of the canonical JSON with that field removed.
 There is no HMAC. A mismatch is ``bad_digest``.
@@ -28,9 +28,12 @@ constant, not a catalog setting. The writer also accepts ``0o600``.
 Any other mode is refused.
 
 ``ACCOUNT_SNAPSHOT_MAX_FETCH_SPREAD_MS`` is the catalog span for section
-fetch times. A wider span is ``fetch_spread``. Send and receive stamps are
-both stored. The position send must be strictly after both order receives.
-A second order send must be strictly after the position receive.
+fetch times. A wider span is ``fetch_spread``. Every supplied section and
+the second order read need an explicit receive stamp. A missing receive,
+or a receive earlier than its send, is ``order_window``. The position send
+must be strictly after both order receives. A second order send must be
+strictly after the position receive. Second-read receives count in both
+the order check and the fetch span.
 """
 
 from __future__ import annotations
@@ -42,6 +45,7 @@ import math
 import os
 import re
 import stat
+import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -126,8 +130,10 @@ _POSITION_KEYS: frozenset[str] = frozenset(
         "liquidation_price",
         "margin_asset",
         "margin_mode",
+        "liq_fee_rate",
         "mark",
         "position_side",
+        "protective_stops",
         "qty",
         "side",
         "stop",
@@ -135,6 +141,7 @@ _POSITION_KEYS: frozenset[str] = frozenset(
         "symbol",
     }
 )
+_GUARD_KEYS: frozenset[str] = frozenset({"close_position", "price", "qty"})
 _PENDING_KEYS: frozenset[str] = frozenset(
     {
         "entry",
@@ -358,6 +365,13 @@ class AccountLoad:
 
 
 @dataclass(frozen=True, slots=True)
+class _GuardStop:
+    price: Decimal
+    qty: Decimal
+    close_position: bool
+
+
+@dataclass(frozen=True, slots=True)
 class _PositionDoc:
     symbol: str
     side: str
@@ -374,6 +388,8 @@ class _PositionDoc:
     position_side: str | None
     margin_asset: str | None
     last_seen_ms: int
+    protective_stops: tuple[_GuardStop, ...]
+    liq_fee_rate: Decimal
 
 
 @dataclass(frozen=True, slots=True)
@@ -429,8 +445,31 @@ def default_snapshot_dir() -> Path:
     return folder
 
 
+class _SealCap:
+    """Opaque capability. Only ``_issue_seal`` inserts it into the registry."""
+
+    __slots__ = ("__weakref__",)
+
+
+_SEALED: weakref.WeakKeyDictionary[_SealCap, bytes] = weakref.WeakKeyDictionary()
+
+
+def _issue_seal(payload: bytes) -> _SealCap:
+    """Bind a fresh capability to the exact bytes the builder just produced."""
+    cap = _SealCap()
+    _SEALED[cap] = bytes(payload)
+    return cap
+
+
+def _sealed_bytes(cap: object) -> bytes | None:
+    """Return the payload a builder capability was issued for."""
+    if type(cap) is not _SealCap:
+        return None
+    return _SEALED.get(cap)
+
+
 def seal_token(digest: str) -> tuple[str, str]:
-    """Bind a seal to one digest. A copied seal does not match a different body."""
+    """Public pair of the seal kind and a digest. It does not authorize a write."""
     return (_SEAL_KIND, digest)
 
 
@@ -845,13 +884,47 @@ def _remove_marker(dirfd: int) -> None:
         raise AccountSnapshotError("dir_sync_failed") from None
 
 
-def _owner_mode(info: os.stat_result, expected_uid: int, directory: Path) -> str | None:
+def _gid_can_write(gid: int) -> bool:
+    if gid == os.getegid():
+        return True
+    return gid in os.getgroups()
+
+
+def _directory_writable(dirfd: int, directory: Path) -> bool | None:
+    """Whether the reader's effective credentials can write ``directory``.
+
+    ``None`` means the directory descriptor could not be stated. Callers
+    refuse that case. Ownership of the snapshot file does not waive this.
+    """
+    try:
+        info = os.fstat(dirfd)
+    except OSError:
+        return None
+    mode = stat.S_IMODE(info.st_mode)
+    if os.geteuid() == info.st_uid and mode & stat.S_IWUSR:
+        return True
+    if mode & stat.S_IWGRP and _gid_can_write(info.st_gid):
+        return True
+    if mode & stat.S_IWOTH:
+        return True
+    return os.access(os.fspath(directory), os.W_OK, effective_ids=True, follow_symlinks=False)
+
+
+def _owner_mode(
+    info: os.stat_result,
+    expected_uid: int,
+    directory: Path,
+    dirfd: int,
+) -> str | None:
     """Refuse a surprising owner, a group/world-writable file, or a writable dir."""
     if stat.S_IMODE(info.st_mode) & 0o022:
         return "bad_mode"
     if info.st_uid != expected_uid:
         return "bad_owner"
-    if os.geteuid() != info.st_uid and os.access(directory, os.W_OK):
+    writable = _directory_writable(dirfd, directory)
+    if writable is None:
+        return "bad_document"
+    if writable:
         return "bad_mode"
     return None
 
@@ -877,7 +950,7 @@ def _read_named(
             info = os.fstat(opened)
         except OSError:
             return None, "bad_document"
-        gate = _owner_mode(info, expected_uid, directory)
+        gate = _owner_mode(info, expected_uid, directory, dirfd)
         if gate is not None:
             return None, gate
         if size > cap:
@@ -901,19 +974,22 @@ def _marker_reason(blob: bytes, now_ms: int) -> str:
         return "bad_document"
     if not isinstance(payload, Mapping):
         return "bad_document"
-    if set(payload) != {"schema", "version", "reason", "generated_at_ms", "body_sha256"}:
+    try:
+        if set(payload) != {"schema", "version", "reason", "generated_at_ms", "body_sha256"}:
+            return "bad_document"
+        if payload.get("schema") != MARKER_SCHEMA or payload.get("version") != ACCOUNT_SNAPSHOT_VERSION:
+            return "bad_document"
+        reason = payload.get("reason")
+        if not isinstance(reason, str) or reason not in MARKER_REASONS:
+            return "bad_document"
+        generated, problem = _millis(payload.get("generated_at_ms"))
+        if problem is not None or generated is None or generated > now_ms:
+            return "bad_document"
+        if _check_digest(payload) is not None:
+            return "bad_document"
+    except (TypeError, ValueError, AttributeError):
         return "bad_document"
-    if payload.get("schema") != MARKER_SCHEMA or payload.get("version") != ACCOUNT_SNAPSHOT_VERSION:
-        return "bad_document"
-    reason = payload.get("reason")
-    if reason not in MARKER_REASONS:
-        return "bad_document"
-    generated, problem = _millis(payload.get("generated_at_ms"))
-    if problem is not None or generated is None or generated > now_ms:
-        return "bad_document"
-    if _check_digest(payload) is not None:
-        return "bad_document"
-    return str(reason)
+    return reason
 
 
 def _read_capped(opened: int, cap: int) -> tuple[bytes | None, str | None]:
@@ -1102,7 +1178,11 @@ def _interpret(
     sections, fetched, problem = _sections(payload.get("sections"), payload.get("fetched_at_ms"))
     if problem is not None or sections is None or fetched is None:
         return None, problem or "bad_document"
-    _ignored, received, problem = _sections(payload.get("sections"), payload.get("received_at_ms"))
+    _ignored, received, problem = _sections(
+        payload.get("sections"),
+        payload.get("received_at_ms"),
+        allow_missing=True,
+    )
     if problem is not None or received is None:
         return None, problem or "bad_document"
     reasons, problem = _reasons(payload.get("incomplete_reasons"))
@@ -1159,7 +1239,7 @@ def _interpret(
     reread_recv, problem = _parse_reread(payload.get("order_reread_recv_ms"), written, now_ms)
     if problem is not None:
         return None, problem
-    if (reread is None) != (reread_recv is None):
+    if reread is None and reread_recv is not None:
         return None, "bad_document"
     recomputed = _recompute_reasons(
         reasons,
@@ -1168,6 +1248,7 @@ def _interpret(
         fetched,
         received,
         reread,
+        reread_recv,
         spread_ms,
         require_second=require_second,
     )
@@ -1222,7 +1303,11 @@ def _warning_list(raw: object) -> tuple[tuple[str, ...] | None, str | None]:
 def _sections(
     raw_sections: object,
     raw_fetched: object,
+    *,
+    allow_missing: bool = False,
 ) -> tuple[dict[str, bool] | None, dict[str, int] | None, str | None]:
+    if allow_missing and raw_fetched is None:
+        raw_fetched = {}
     if not isinstance(raw_sections, Mapping) or not isinstance(raw_fetched, Mapping):
         return None, None, "bad_type"
     if set(raw_sections) != set(SECTION_NAMES):
@@ -1241,7 +1326,8 @@ def _sections(
     for name in SECTION_NAMES:
         present = name in raw_fetched
         if present != sections[name]:
-            return None, None, "bad_document"
+            if not (allow_missing and sections[name] and not present):
+                return None, None, "bad_document"
         if not present:
             continue
         stamp, problem = _millis(raw_fetched.get(name))
@@ -1344,6 +1430,14 @@ def _one_position(
     if _too_late(seen, written, now_ms):
         return None, "future_time"
     seen = min(seen, fetched["positions"])
+    guards, problem = _protective_stops(item.get("protective_stops"))
+    if problem is not None:
+        return None, problem
+    fee, problem = _required_decimal(item.get("liq_fee_rate"), allow_zero=False)
+    if problem is not None:
+        return None, problem
+    if cast(Decimal, fee) > Decimal("0.1"):
+        return None, "bad_liq_fee"
     return (
         _PositionDoc(
             symbol=symbol,
@@ -1361,9 +1455,42 @@ def _one_position(
             position_side=position_side,
             margin_asset=asset,
             last_seen_ms=seen,
+            protective_stops=cast(tuple[_GuardStop, ...], guards),
+            liq_fee_rate=cast(Decimal, fee),
         ),
         None,
     )
+
+
+def _protective_stops(raw: object) -> tuple[tuple[_GuardStop, ...] | None, str | None]:
+    """Read the per-order stops. Each row stands alone; quantities are not summed."""
+    if not isinstance(raw, list):
+        return None, "bad_type"
+    rows: list[_GuardStop] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            return None, "bad_type"
+        if set(item) != _GUARD_KEYS:
+            if set(item) - _GUARD_KEYS:
+                return None, "unknown_field"
+            return None, "bad_document"
+        close_position = item.get("close_position")
+        if not isinstance(close_position, bool):
+            return None, "bad_type"
+        price, problem = _required_decimal(item.get("price"), allow_zero=False)
+        if problem is not None:
+            return None, problem
+        qty, problem = _required_decimal(item.get("qty"), allow_zero=True)
+        if problem is not None:
+            return None, problem
+        rows.append(
+            _GuardStop(
+                price=cast(Decimal, price),
+                qty=cast(Decimal, qty),
+                close_position=close_position,
+            )
+        )
+    return tuple(rows), None
 
 
 def _pending(
@@ -1580,6 +1707,26 @@ def _positions_follow_orders(send: Mapping[str, int], received: Mapping[str, int
     return send["positions"] > max(received["open_orders"], received["algo_orders"])
 
 
+def _receives_follow_sends(
+    sections: Mapping[str, bool],
+    send: Mapping[str, int],
+    received: Mapping[str, int],
+) -> bool:
+    """True when every supplied section has a receive at or after its send."""
+    for name, flag in sections.items():
+        if not flag:
+            continue
+        if name not in received or name not in send or received[name] < send[name]:
+            return False
+    return True
+
+
+def _second_recv_follows(reread: tuple[int, int], reread_recv: tuple[int, int] | None) -> bool:
+    if reread_recv is None:
+        return False
+    return reread_recv[0] >= reread[0] and reread_recv[1] >= reread[1]
+
+
 def _recompute_reasons(
     reasons: tuple[str, ...],
     positions: Sequence[_PositionDoc],
@@ -1587,19 +1734,24 @@ def _recompute_reasons(
     fetched: Mapping[str, int],
     received: Mapping[str, int],
     reread: tuple[int, int] | None,
+    reread_recv: tuple[int, int] | None,
     spread_ms: int,
     *,
     require_second: bool,
 ) -> set[str]:
     found = set(reasons)
-    if _spread_exceeds(_spread_stamps(sections, fetched, reread, received), spread_ms):
+    if _spread_exceeds(_spread_stamps(sections, fetched, reread, received, reread_recv), spread_ms):
         found.add("fetch_spread")
+    if not _receives_follow_sends(sections, fetched, received):
+        found.add("order_window")
     present = all(
         name in fetched and name in received for name in ("positions", "open_orders", "algo_orders")
     )
     if require_second and present and reread is None:
         found.add("missing_second_read")
     if reread is not None and not _reread_window_ok(received, reread):
+        found.add("order_window")
+    if reread is not None and not _second_recv_follows(reread, reread_recv):
         found.add("order_window")
     if present and not _positions_follow_orders(fetched, received):
         found.add("order_window")
@@ -1622,23 +1774,51 @@ def _recompute_reasons(
     return found
 
 
-def _stop_fact_reasons(position: _PositionDoc, found: set[str]) -> None:
-    """Recompute stop-versus-liquidation, stop-versus-mark, and partial qty."""
-    stop = position.stop
+def _independent_cover(position: _PositionDoc) -> tuple[Decimal | None, bool]:
+    """Tightest stop whose own quantity or own close-all covers the position."""
+    full = [
+        row for row in position.protective_stops if row.close_position or _cmp(row.qty, position.qty) >= 0
+    ]
+    if not full:
+        return None, False
+    price = max(row.price for row in full) if position.side == "long" else min(row.price for row in full)
+    return price, True
+
+
+def _annotate_stop(position: _PositionDoc, stop: Decimal | None, found: set[str]) -> None:
     if stop is None:
         return
     liquidation = position.liquidation_price
     if liquidation is not None:
-        beyond = stop <= liquidation if position.side == "long" else stop >= liquidation
+        beyond = _cmp(stop, liquidation) <= 0 if position.side == "long" else _cmp(stop, liquidation) >= 0
         if beyond:
             found.add("stop_beyond_liquidation")
     mark = position.mark
     if mark is not None:
-        through = stop >= mark if position.side == "long" else stop <= mark
+        through = _cmp(stop, mark) >= 0 if position.side == "long" else _cmp(stop, mark) <= 0
         if through:
             found.add("stop_through_mark")
-    if not position.close_position and position.stop_qty is not None and position.stop_qty < position.qty:
+
+
+def _stop_fact_reasons(position: _PositionDoc, found: set[str]) -> None:
+    """Recompute stop-versus-liquidation, stop-versus-mark, and partial qty.
+
+    A stop covers the position only when that order's own quantity or its own
+    close-all flag covers the full size. Partials do not lend quantity.
+    The stored aggregate is checked as well, so a hand edit cannot hide a
+    worse price or a short quantity.
+    """
+    guard_price, listed = _independent_cover(position)
+    if position.protective_stops and not listed:
         found.add("stop_partial_qty")
+    if (
+        not position.close_position
+        and position.stop_qty is not None
+        and _cmp(position.stop_qty, position.qty) < 0
+    ):
+        found.add("stop_partial_qty")
+    _annotate_stop(position, guard_price, found)
+    _annotate_stop(position, position.stop, found)
 
 
 def _block_reason(positions: Sequence[_PositionDoc]) -> str | None:
@@ -1679,14 +1859,15 @@ def _to_context(document: _SnapshotDoc) -> AccountContext:
 
 
 def _to_position(item: _PositionDoc, resting: set[str]) -> AccountPosition:
-    covered = _stop_qty_covers(item)
+    price, listed = _independent_cover(item)
+    covered = listed and _stop_qty_covers(item)
     return AccountPosition(
         symbol=item.symbol,
         side=item.side,
         qty=_as_float(item.qty),
         entry=_as_float(item.entry),
         last_seen_ms=item.last_seen_ms,
-        stop=None if item.stop is None else _as_float(item.stop),
+        stop=None if price is None else _as_float(price),
         stop_covered=covered,
         leverage=item.leverage,
         margin_mode=item.margin_mode,
@@ -1694,6 +1875,7 @@ def _to_position(item: _PositionDoc, resting: set[str]) -> AccountPosition:
         liquidation_price=None if item.liquidation_price is None else _as_float(item.liquidation_price),
         mark=None if item.mark is None else _as_float(item.mark),
         has_resting_entry=item.symbol in resting,
+        liq_fee_rate=_as_float(item.liq_fee_rate),
     )
 
 
@@ -1957,7 +2139,7 @@ class AccountMarker:
     reason: str
     _body: bytes = field(repr=False)
     _digest: str = field(repr=False)
-    _seal: tuple[str, str] = field(repr=False)
+    _seal: object = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1982,7 +2164,7 @@ def build_unusable_marker(reason: str, *, written_at_ms: int) -> AccountMarker:
         "generated_at_ms": written_at_ms,
     }
     body, digest = sealed_document_bytes(payload)
-    return AccountMarker(reason, body, digest, seal_token(digest))
+    return AccountMarker(reason, body, digest, _issue_seal(body))
 
 
 def write_account_marker(
@@ -1995,7 +2177,8 @@ def write_account_marker(
     """Atomically write ``account_snapshot.marker.json``. Same modes as the snapshot."""
     if type(marker) is not AccountMarker:
         raise AccountSnapshotError("bad_type")
-    if marker._seal != seal_token(marker._digest):
+    sealed = _sealed_bytes(marker._seal)
+    if sealed is None or sealed != marker._body:
         raise AccountSnapshotError("bad_type")
     if not _bytes_match_digest(marker._body, marker._digest):
         raise AccountSnapshotError("bad_type")
@@ -2048,9 +2231,10 @@ def load_and_assess(
 ) -> AccountUse:
     """Load a snapshot and assess it on the caller's clock.
 
-    ``now_ms`` is required. Snapshot age uses ``generated_at_ms`` and
-    ``ACCOUNT_SNAPSHOT_MAX_AGE_S``. Exactly that age is fresh. One millisecond
-    past it, or a future stamp, is stale.
+    ``now_ms`` is required. ``assess_account`` ages the section clocks.
+    ``generated_at_ms`` is a second gate on the same ``ACCOUNT_SNAPSHOT_MAX_AGE_S``
+    limit: exactly that age is fresh, and one millisecond past it is stale.
+    A fresh publication time never clears a stale, incomplete, or unknown book.
     """
     loaded = require_settings(settings)
     if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
@@ -2069,21 +2253,17 @@ def load_and_assess(
     generated = result.generated_at_ms
     generated_stale = now_ms < generated or now_ms - generated > max_age_ms
     reason = assessment.reason
-    if result.context.complete and reason in {"ok", "snapshot_stale"}:
-        reason = "snapshot_stale" if generated_stale else "ok"
-        if reason == "ok" and assessment.equity_stale:
-            reason = "equity_stale"
-        elif reason == "ok" and assessment.stale_symbols:
-            reason = "position_stale"
-        elif reason == "ok" and assessment.unknown_risk:
-            reason = "unknown_risk"
+    sizeable = assessment.sizeable
+    if generated_stale and reason == "ok":
+        reason = "snapshot_stale"
+        sizeable = False
     aged = AccountAssessment(
         assessment.account,
-        generated_stale,
+        assessment.snapshot_stale or generated_stale,
         assessment.equity_stale,
         assessment.stale_symbols,
         assessment.unknown_risk,
-        reason == "ok",
+        sizeable,
         reason,
     )
     return AccountUse(result, aged, labels)

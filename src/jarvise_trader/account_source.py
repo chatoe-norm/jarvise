@@ -31,11 +31,16 @@ unknown commitment. S3 then treats the position as unknown risk. Cross
 positions still store parsed ``isolatedMargin`` only.
 
 Section fetch times wider than ``ACCOUNT_SNAPSHOT_MAX_FETCH_SPREAD_MS``
-are ``fetch_spread``. Each fetch stamp is the request-send time. An
-optional second order read must match the first working-order identity,
-state, and quantity, and the position read must sit between the two
-order reads. With no second read, the position request must be strictly
-later than both order requests. An equal stamp is ``order_window``.
+are ``fetch_spread``. Each fetch stamp is the request-send time, and
+every supplied section needs its own receive time. A missing receive,
+or a receive earlier than its send, is ``order_window``. An optional
+second order read must match the first working-order identity, state,
+and quantity, and must carry its own receive times. The position read
+must sit between the two order reads. With no second read, the position
+request must be strictly later than both order receives. An equal send
+and receive is allowed. An equal position send and order receive is
+``order_window``. One protective order covers the position only with its
+own quantity or its own close-all flag.
 
 A conflicting row, an alias conflict, or any other unknown row is not
 dropped as terminal, including on the second read. That read is
@@ -68,17 +73,18 @@ from jarvise_trader.account_snapshot import (
     _bytes_match_digest,
     _cmp,
     _exact_sub,
-    _exact_sum,
+    _issue_seal,
     _limits,
     _parse_decimal,
     _positions_follow_orders,
     _public_data_reason,
+    _receives_follow_sends,
     _reread_window_ok,
     _reserved_margin,
+    _sealed_bytes,
     _spread_exceeds,
     _spread_stamps,
     bind_snapshot_limits,
-    seal_token,
     sealed_document_bytes,
 )
 from jarvise_trader.account_snapshot import (
@@ -261,6 +267,15 @@ class _Config:
 
 
 @dataclass(frozen=True, slots=True)
+class _Cover:
+    stop: Decimal | None
+    stop_qty: Decimal | None
+    close_position: bool
+    reasons: tuple[str, ...]
+    guards: tuple[dict[str, object], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _Opened:
     symbol: str
     side: str
@@ -413,7 +428,7 @@ def _build_with_limits(
     if isinstance(times, str):
         return _unusable(times)
     present = {name: tables[name] is not None for name in SECTION_NAMES}
-    received = _fetch_times(times if received_at_ms is None else received_at_ms, present, written_at_ms)
+    received = _fetch_times(received_at_ms, present, written_at_ms, allow_missing=True)
     if isinstance(received, str):
         return _unusable(received)
     if multi_assets_mode is not None and not isinstance(multi_assets_mode, bool):
@@ -437,6 +452,8 @@ def _build_with_limits(
     if isinstance(status, str):
         return _unusable(status)
     reasons: list[str] = []
+    if not _receives_follow_sends(present, times, received):
+        reasons.append("order_window")
     configs = _configs(tables["symbol_config"])
     if isinstance(configs, str):
         return _unusable(configs)
@@ -483,16 +500,16 @@ def _build_with_limits(
         reasons.append("conflicting_order")
     section_flags = {name: tables[name] is not None for name in SECTION_NAMES}
     reread_pair = None if reread is None else (reread.open_ms, reread.algo_ms)
-    reread_recv = _reread_recv(
+    reread_recv, recv_problem = _reread_recv(
         reread_pair,
-        open_orders_after_ms,
-        algo_orders_after_ms,
         open_orders_after_recv_ms,
         algo_orders_after_recv_ms,
         written_at_ms,
     )
-    if isinstance(reread_recv, str):
-        return _unusable(reread_recv)
+    if recv_problem == "bad_time":
+        return _unusable("bad_time")
+    if recv_problem == "order_window":
+        reasons.append("order_window")
     spread = catalog_int(loaded, "ACCOUNT_SNAPSHOT_MAX_FETCH_SPREAD_MS")
     if _spread_exceeds(_spread_stamps(section_flags, times, reread_pair, received, reread_recv), spread):
         reasons.append("fetch_spread")
@@ -514,7 +531,7 @@ def _build_with_limits(
     fee_check = _resolve_fee(loaded, opened, status.liquidation_fee)
     if isinstance(fee_check, str):
         return _unusable(fee_check)
-    fee_rate, fee_warnings = fee_check
+    fee_rate, fee_by_symbol, fee_warnings = fee_check
     wallet_check = _wallet_figures(
         loaded,
         wallet,
@@ -533,11 +550,10 @@ def _build_with_limits(
     position_rows_out: list[dict[str, object]] = []
     if tables["positions"] is not None:
         for position in opened:
-            stop, stop_qty, close_position, cover_reasons = _coverage(position, judged, crossed)
-            reasons.extend(cover_reasons)
-            position_rows_out.append(
-                _position_dict(position, (stop, stop_qty, close_position), times["positions"])
-            )
+            cover = _coverage(position, judged, crossed)
+            reasons.extend(cover.reasons)
+            rate = fee_by_symbol.get(position.symbol, fee_rate)
+            position_rows_out.append(_position_dict(position, cover, times["positions"], rate))
     unique = tuple(dict.fromkeys(reasons))
     orders_flag = tables["open_orders"] is not None and tables["algo_orders"] is not None
     complete = not unique
@@ -579,7 +595,7 @@ def _build_with_limits(
         reason="ok" if complete else "incomplete",
         _body=body,
         _digest=digest,
-        _seal=seal_token(digest),
+        _seal=_issue_seal(body),
     )
 
 
@@ -595,7 +611,8 @@ def _publishable_snapshot_bytes(build: object) -> bytes:
     digest = build._digest
     if not isinstance(body, bytes) or not isinstance(digest, str):
         raise AccountSnapshotError("bad_type")
-    if build._seal != seal_token(digest):
+    sealed = _sealed_bytes(build._seal)
+    if sealed is None or sealed != body:
         raise AccountSnapshotError("bad_type")
     if not _bytes_match_digest(body, digest):
         raise AccountSnapshotError("bad_type")
@@ -604,29 +621,46 @@ def _publishable_snapshot_bytes(build: object) -> bytes:
 
 def _reread_recv(
     pair: tuple[int, int] | None,
-    open_send: int | None,
-    algo_send: int | None,
     open_recv: int | None,
     algo_recv: int | None,
     written_at_ms: int,
-) -> tuple[int, int] | None | str:
+) -> tuple[tuple[int, int] | None, str | None]:
+    """Return the second-read receives. Missing or reversed receives are not sends."""
     if pair is None:
         if open_recv is not None or algo_recv is not None:
-            return "bad_time"
-        return None
-    open_at = open_send if open_recv is None else open_recv
-    algo_at = algo_send if algo_recv is None else algo_recv
-    for stamp in (open_at, algo_at):
+            return None, "bad_time"
+        return None, None
+    if open_recv is None or algo_recv is None:
+        return None, "order_window"
+    for stamp in (open_recv, algo_recv):
         if isinstance(stamp, bool) or not isinstance(stamp, int) or stamp < 0 or stamp > written_at_ms:
-            return "bad_time"
-    return cast(int, open_at), cast(int, algo_at)
+            return None, "bad_time"
+    problem = None
+    if open_recv < pair[0] or algo_recv < pair[1]:
+        problem = "order_window"
+    return (open_recv, algo_recv), problem
+
+
+def liq_fee_rate_for(symbol: str, settings: TraderSettings) -> float:
+    """Liquidation fee for one symbol at use time.
+
+    A symbol listed in ``ACCOUNT_SNAPSHOT_LIQ_FEE_RATE_BY_SYMBOL`` uses that
+    rate, including a rate below the default. Every other symbol uses
+    ``ACCOUNT_SNAPSHOT_LIQ_FEE_RATE_DEFAULT``.
+    """
+    require_settings(settings)
+    rates = catalog_rate_map(settings, "ACCOUNT_SNAPSHOT_LIQ_FEE_RATE_BY_SYMBOL")
+    key = symbol.strip().upper()
+    if key in rates:
+        return float(rates[key])
+    return catalog_float(settings, "ACCOUNT_SNAPSHOT_LIQ_FEE_RATE_DEFAULT")
 
 
 def _resolve_fee(
     loaded: TraderSettings,
     opened: Sequence[_Opened],
     caller_fee: Decimal | None,
-) -> tuple[Decimal, list[str]] | str:
+) -> tuple[Decimal, dict[str, Decimal], list[str]] | str:
     rates = catalog_rate_map(loaded, "ACCOUNT_SNAPSHOT_LIQ_FEE_RATE_BY_SYMBOL")
     parsed: dict[str, Decimal] = {}
     for symbol, rate in rates.items():
@@ -641,17 +675,14 @@ def _resolve_fee(
     )
     if not base.is_finite() or base <= 0:
         return "bad_liq_fee"
-    used = [base]
     warnings: list[str] = []
     symbols = {position.symbol for position in opened}
     for symbol in symbols:
-        if symbol in parsed:
-            used.append(parsed[symbol])
-        else:
+        if symbol not in parsed:
             warnings.append("liq_fee_estimated")
     if not symbols:
         warnings = []
-    return max(used), warnings
+    return base, parsed, warnings
 
 
 def _wallet_figures(
@@ -666,7 +697,7 @@ def _wallet_figures(
     parsed = _summary_numbers(summary)
     if isinstance(parsed, str):
         return parsed
-    total, upnl, summary_available = parsed
+    total, upnl = parsed[0], parsed[1]
     warnings: list[str] = []
     if not multi_assets:
         tol_usdt = Decimal(str(catalog_float(loaded, "ACCOUNT_SNAPSHOT_BALANCE_TOL_USDT")))
@@ -674,7 +705,7 @@ def _wallet_figures(
         scaled = tol_frac * abs(total)
         tol = tol_usdt if tol_usdt >= scaled else scaled
         room = total + (upnl if upnl > 0 else Decimal(0)) + tol
-        if summary_available > room:
+        if available_amount > room:
             warnings.append("balance_check_warn")
     return total, available_amount, warnings
 
@@ -711,7 +742,15 @@ def _as_rows(raw: object) -> list[Mapping[str, object]] | str:
     return rows
 
 
-def _fetch_times(raw: object, present: Mapping[str, bool], written_at_ms: int) -> dict[str, int] | str:
+def _fetch_times(
+    raw: object,
+    present: Mapping[str, bool],
+    written_at_ms: int,
+    *,
+    allow_missing: bool = False,
+) -> dict[str, int] | str:
+    if raw is None:
+        return {} if allow_missing else "bad_time"
     if not isinstance(raw, Mapping):
         return "bad_time"
     for key in raw:
@@ -722,6 +761,8 @@ def _fetch_times(raw: object, present: Mapping[str, bool], written_at_ms: int) -
         if not flag:
             continue
         if name not in raw:
+            if allow_missing:
+                continue
             return "bad_time"
         stamp = raw.get(name)
         if isinstance(stamp, bool) or not isinstance(stamp, int) or stamp < 0:
@@ -1732,12 +1773,6 @@ def _trailing_qualifies(row: _Facts, book: Sequence[_Opened]) -> bool:
     return True
 
 
-def _tightest(side: str, prices: Sequence[Decimal]) -> Decimal:
-    if side == "long":
-        return max(prices)
-    return min(prices)
-
-
 def _protective_class(row: _Facts, book: Sequence[_Opened]) -> OrderClass:
     looking = _looks_protective(row, book)
     problem = _quantity_reason(row)
@@ -2066,23 +2101,64 @@ def _coverage(
     position: _Opened,
     judged: Sequence[tuple[_Facts, OrderClass]],
     crossed: frozenset[str],
-) -> tuple[Decimal | None, Decimal | None, bool, tuple[str, ...]]:
+) -> _Cover:
+    """Select the tightest stop that covers the position by itself.
+
+    A partial stop does not lend its quantity, or a close-all flag, to a
+    different trigger. With no such stop the book is ``stop_partial_qty``.
+    """
+    empty = _Cover(None, None, False, (), ())
     blocked = position.symbol in crossed or any(
         verdict.kind is _Kind.UNKNOWN and verdict.protective_looking and order.symbol == position.symbol
         for order, verdict in judged
     )
     if blocked:
-        return None, None, False, ()
+        return empty
     matched = [
         (order, verdict)
         for order, verdict in judged
         if verdict.kind in {_Kind.PROTECTIVE_ALGO, _Kind.PROTECTIVE_REGULAR} and _closes(order, position)
     ]
     if not matched:
-        return None, None, False, ()
-    close_position = any(verdict.close_position for _order, verdict in matched)
-    prices = [cast(Decimal, order.trigger) for order, _verdict in matched]
-    stop = _tightest(position.side, prices)
+        return empty
+    qualifying: list[tuple[_Facts, OrderClass, Decimal]] = []
+    partials: list[tuple[_Facts, OrderClass, Decimal]] = []
+    for order, verdict in matched:
+        remaining = verdict.remaining if verdict.remaining is not None else Decimal(0)
+        if verdict.close_position or _cmp(remaining, position.qty) >= 0:
+            qualifying.append((order, verdict, remaining))
+        else:
+            partials.append((order, verdict, remaining))
+    pool = qualifying if qualifying else partials
+    order, verdict, remaining = _pick_cover(position.side, pool)
+    stop = cast(Decimal, order.trigger)
+    reasons = list(_stop_notes(position, stop))
+    guards = tuple(
+        sorted(
+            (_guard_row(row, row_verdict) for row, row_verdict in matched),
+            key=lambda item: (str(item["price"]), str(item["qty"]), bool(item["close_position"])),
+        )
+    )
+    if not qualifying:
+        reasons.append("stop_partial_qty")
+        return _Cover(stop, remaining, False, tuple(reasons), guards)
+    stop_qty = position.qty if verdict.close_position else remaining
+    return _Cover(stop, stop_qty, bool(verdict.close_position), tuple(reasons), guards)
+
+
+def _pick_cover(
+    side: str,
+    rows: Sequence[tuple[_Facts, OrderClass, Decimal]],
+) -> tuple[_Facts, OrderClass, Decimal]:
+    def _price(item: tuple[_Facts, OrderClass, Decimal]) -> Decimal:
+        return cast(Decimal, item[0].trigger)
+
+    if side == "long":
+        return max(rows, key=_price)
+    return min(rows, key=_price)
+
+
+def _stop_notes(position: _Opened, stop: Decimal) -> tuple[str, ...]:
     reasons: list[str] = []
     if position.mark is not None:
         through = stop >= position.mark if position.side == "long" else stop <= position.mark
@@ -2096,12 +2172,16 @@ def _coverage(
         )
         if beyond:
             reasons.append("stop_beyond_liquidation")
-    if close_position:
-        return stop, position.qty, True, tuple(reasons)
-    total = _exact_sum([cast(Decimal, verdict.remaining) for _order, verdict in matched])
-    if total < position.qty:
-        reasons.append("stop_partial_qty")
-    return stop, total, False, tuple(reasons)
+    return tuple(reasons)
+
+
+def _guard_row(order: _Facts, verdict: OrderClass) -> dict[str, object]:
+    remaining = verdict.remaining if verdict.remaining is not None else Decimal(0)
+    return {
+        "close_position": bool(verdict.close_position),
+        "price": _text(cast(Decimal, order.trigger)),
+        "qty": _text(remaining),
+    }
 
 
 def _pending(
@@ -2140,16 +2220,18 @@ def _config_leverage(config: _Config | None) -> int | None:
 
 def _position_dict(
     position: _Opened,
-    coverage: tuple[Decimal | None, Decimal | None, bool],
+    coverage: _Cover,
     seen_ms: int,
+    fee: Decimal,
 ) -> dict[str, object]:
-    stop, stop_qty, close_position = coverage
+    stop, stop_qty, close_position = coverage.stop, coverage.stop_qty, coverage.close_position
     return {
         "close_position": close_position,
         "entry": _text(position.entry),
         "isolated_margin": None if position.isolated_margin is None else _text(position.isolated_margin),
         "last_seen_ms": seen_ms,
         "leverage": position.leverage,
+        "liq_fee_rate": _text(fee),
         "liquidation_price": None
         if position.liquidation_price is None
         else _text(position.liquidation_price),
@@ -2157,6 +2239,7 @@ def _position_dict(
         "margin_mode": position.margin_mode,
         "mark": None if position.mark is None else _text(position.mark),
         "position_side": position.position_side,
+        "protective_stops": [dict(row) for row in coverage.guards],
         "qty": _text(position.qty),
         "side": position.side,
         "stop": None if stop is None else _text(stop),

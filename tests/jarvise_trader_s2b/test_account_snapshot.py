@@ -6,7 +6,6 @@ import ast
 import json
 import os
 from collections.abc import Mapping
-from decimal import Decimal
 from types import MappingProxyType
 
 import pytest
@@ -122,6 +121,12 @@ def _build(**overrides: object) -> object:
         "risk_pct": 1.0,
     }
     args.update(overrides)
+    if "received_at_ms" not in overrides and isinstance(args.get("fetched_at_ms"), dict):
+        args["received_at_ms"] = {
+            key: value
+            for key, value in args["fetched_at_ms"].items()
+            if isinstance(value, int) and not isinstance(value, bool)
+        }
     if (
         "open_order_rows_after" not in overrides
         and "algo_order_rows_after" not in overrides
@@ -137,6 +142,10 @@ def _build(**overrides: object) -> object:
                 args["algo_order_rows_after"] = list(args["algo_order_rows"])
                 args["open_orders_after_ms"] = position_at + 1
                 args["algo_orders_after_ms"] = position_at + 1
+    if "open_orders_after_ms" in args and "open_orders_after_recv_ms" not in overrides:
+        args["open_orders_after_recv_ms"] = args["open_orders_after_ms"]
+    if "algo_orders_after_ms" in args and "algo_orders_after_recv_ms" not in overrides:
+        args["algo_orders_after_recv_ms"] = args["algo_orders_after_ms"]
     return build_account_snapshot(**args)  # type: ignore[arg-type]
 
 
@@ -277,15 +286,18 @@ def test_stop_coverage_rules() -> None:
     )
     assert partial.document is not None
     assert partial.document["positions"][0]["stop"] == "49000"
-    assert partial.document["positions"][0]["stop_qty"] == "0.008"
-    covered = _build(
+    assert partial.document["positions"][0]["stop_qty"] == "0.004"
+    assert "stop_partial_qty" in partial.document["incomplete_reasons"]
+    split = _build(
         open_order_rows=[
             _stop(origQty="0.004", stopPrice="49000"),
             _stop(origQty="0.006", stopPrice="49500"),
         ]
     )
-    assert covered.document is not None
-    assert Decimal(covered.document["positions"][0]["stop_qty"]) >= Decimal("0.01")
+    assert split.document is not None
+    assert split.document["positions"][0]["stop"] == "49500"
+    assert split.document["positions"][0]["stop_qty"] == "0.006"
+    assert "stop_partial_qty" in split.document["incomplete_reasons"]
     farthest = _build(
         open_order_rows=[
             _stop(origQty="0.01", stopPrice="49000"),

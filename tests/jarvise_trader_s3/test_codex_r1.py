@@ -122,7 +122,7 @@ def test_later_now_stales_a_snapshot_whose_flags_are_fresh() -> None:
     assert stale.admissions[0].leverage is None
     assert stale.symbols[0].solo_size.qty is None
     assert stale.symbols[0].solo_size.leverage is None
-    assert stale.management == ()
+    assert stale.management
     assert stale.size_status == "cannot_recommend_size"
     assert "market_stale" in stale.warnings
 

@@ -149,7 +149,7 @@ def test_stale_incomplete_account_keeps_the_picture_and_refuses_size() -> None:
     assert stale.admissions[0].leverage is None
     assert stale.symbols[0].solo_size.qty is None
     assert stale.symbols[0].solo_size.leverage is None
-    assert stale.management == ()
+    assert stale.management
     assert stale.size_status == "cannot_recommend_size"
     assert "snapshot_stale" in stale.warnings
 
@@ -168,7 +168,7 @@ def test_stale_incomplete_account_keeps_the_picture_and_refuses_size() -> None:
         now_ms=AS_OF,
     )
     assert incomplete.admissions[0].qty is None
-    assert incomplete.management == ()
+    assert incomplete.management
     assert "incomplete" in incomplete.warnings
 
 

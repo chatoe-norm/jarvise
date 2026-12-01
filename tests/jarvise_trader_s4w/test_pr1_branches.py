@@ -458,13 +458,13 @@ def test_fee_wallet_and_trailing_edges() -> None:
 def test_load_and_assess_stale_kinds(tmp_path: Path) -> None:
     equity = _folder(tmp_path, "equity")
     payload = _payload(position_rows=[], open_order_rows=[], algo_order_rows=[])
-    payload["as_of_ms"] = OLD
+    payload["as_of_ms"] = NOW
     payload["equity_as_of_ms"] = OLD
     _write(equity, payload)
     assert load_and_assess(equity, _settings(), NOW).assessment.reason == "equity_stale"
     position = _folder(tmp_path, "position")
     payload = _payload()
-    payload["as_of_ms"] = OLD
+    payload["as_of_ms"] = NOW
     payload["equity_as_of_ms"] = NOW
     payload["positions"][0]["last_seen_ms"] = OLD
     _write(position, payload)
@@ -473,7 +473,7 @@ def test_load_and_assess_stale_kinds(tmp_path: Path) -> None:
     payload = _payload(position_rows=[], open_order_rows=[], algo_order_rows=[])
     payload["wallet_usdt"] = "0"
     payload["available_usdt"] = "0"
-    payload["as_of_ms"] = OLD
+    payload["as_of_ms"] = NOW
     payload["equity_as_of_ms"] = NOW
     _write(unknown, payload)
     assert load_and_assess(unknown, _settings(), NOW).assessment.reason == "unknown_risk"
@@ -525,7 +525,10 @@ def test_remaining_reader_and_builder_branches(tmp_path: Path, monkeypatch: pyte
     payload = _payload(position_rows=[], open_order_rows=[], algo_order_rows=[])
     payload["order_reread_recv_ms"] = None
     _write(mismatch, payload)
-    assert load_account_context(mismatch, _settings(), NOW).reason == "bad_document"
+    mismatch_load = load_account_context(mismatch, _settings(), NOW)
+    assert mismatch_load.context is not None
+    assert mismatch_load.context.complete is False
+    assert mismatch_load.reason == "incomplete"
     assert _build(received_at_ms={"balance": -1}).reason == "bad_time"
     stamps = _spread_stamps(
         {

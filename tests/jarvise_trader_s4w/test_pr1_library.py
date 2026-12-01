@@ -35,6 +35,7 @@ from jarvise_trader.account_snapshot import (
     load_account_context,
     load_and_assess,
     refresh_body_sha256,
+    seal_token,
     write_account_marker,
     write_account_snapshot,
 )
@@ -575,9 +576,9 @@ def test_writer_seals_bytes_and_ignores_document_mutation(tmp_path: Path) -> Non
     raw = (folder / ACCOUNT_SNAPSHOT_NAME).read_bytes()
     assert raw == built._body
     assert b"ETHUSDT" not in raw
-    copied = replace(built, _seal=tuple(built._seal))
-    write_account_snapshot(copied, folder, settings=_settings())
-    assert (folder / ACCOUNT_SNAPSHOT_NAME).read_bytes() == built._body
+    copied = replace(built, _seal=seal_token(built._digest or ""))
+    with pytest.raises(AccountSnapshotError, match="bad_type"):
+        write_account_snapshot(copied, folder, settings=_settings())
     other = _issued(position_rows=[_position(positionAmt="0.02")])
     stolen = replace(other, _seal=built._seal, _digest=built._digest)
     with pytest.raises(AccountSnapshotError, match="bad_type"):
@@ -597,7 +598,8 @@ def test_liquidation_fee_rates_and_wallet_warning() -> None:
     assert unused.reason == "bad_liq_fee"
     mapped = _build(settings=_settings(ACCOUNT_SNAPSHOT_LIQ_FEE_RATE_BY_SYMBOL=(("BTCUSDT", 0.02),)))
     assert mapped.document is not None
-    assert Decimal(mapped.document["liquidation_fee_rate"]) == Decimal("0.02")
+    assert Decimal(mapped.document["liquidation_fee_rate"]) == Decimal("0.0125")
+    assert Decimal(mapped.document["positions"][0]["liq_fee_rate"]) == Decimal("0.02")
     assert "liq_fee_estimated" not in mapped.document["warnings"]
     estimated = _document()
     assert "liq_fee_estimated" in estimated["warnings"]
@@ -660,6 +662,7 @@ def test_snapshot_risk_pct_is_bounds_checked_and_ignored_at_use(tmp_path: Path) 
     assert rejected.reason == "risk_pct"
 
 
+@pytest.mark.raw_reader
 def test_reader_refuses_relative_paths_bad_owner_and_writable_bits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -667,26 +670,30 @@ def test_reader_refuses_relative_paths_bad_owner_and_writable_bits(
     assert load_account_context("data/hermes", _settings(), NOW).reason == "bad_path"
     folder = _folder(tmp_path, "owner")
     _save(folder)
-    owned = load_account_context(folder, _settings(), NOW)
-    assert owned.context is not None
+    assert load_account_context(folder, _settings(), NOW).reason == "bad_mode"
     wrong = load_account_context(folder, _settings(ACCOUNT_SNAPSHOT_EXPECTED_UID=os.getuid() + 1), NOW)
     assert wrong.reason == "bad_owner"
     path = folder / ACCOUNT_SNAPSHOT_NAME
     path.chmod(0o666)
     assert load_account_context(folder, _settings(), NOW).reason == "bad_mode"
     path.chmod(0o640)
-    raw = path.read_bytes()
-    path.write_bytes(raw.replace(b"10000", b"10001", 1))
-    assert load_account_context(folder, _settings(), NOW).reason == "bad_digest"
-    path.write_bytes(raw)
-    monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 1)
-    assert load_account_context(folder, _settings(), NOW).reason == "bad_mode"
     folder.chmod(0o555)
     try:
-        readonly = load_account_context(folder, _settings(), NOW)
+        assert load_account_context(folder, _settings(), NOW).context is not None
+        folder.chmod(0o755)
+        raw = path.read_bytes()
+        path.write_bytes(raw.replace(b"10000", b"10001", 1))
+        folder.chmod(0o555)
+        assert load_account_context(folder, _settings(), NOW).reason == "bad_digest"
+        folder.chmod(0o755)
+        path.write_bytes(raw)
+        folder.chmod(0o555)
+        monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 1)
+        assert load_account_context(folder, _settings(), NOW).context is not None
+        folder.chmod(0o755)
+        assert load_account_context(folder, _settings(), NOW).reason == "bad_mode"
     finally:
         folder.chmod(0o755)
-    assert readonly.context is not None
 
 
 def test_marker_is_read_first_and_cleared_only_after_a_good_snapshot(
@@ -813,11 +820,15 @@ def test_directory_fsync_failure_is_reported(tmp_path: Path, monkeypatch: pytest
 def test_load_and_assess_age_edges_and_coverage(tmp_path: Path) -> None:
     folder = _folder(tmp_path, "age")
     _save(folder, position_rows=[], open_order_rows=[], algo_order_rows=[])
-    fresh = load_and_assess(folder, _settings(), NOW + 120_000)
+    opened = load_and_assess(folder, _settings(), NOW)
+    assert opened.load.context is not None
+    assert opened.load.generated_at_ms is not None
+    oldest = min(opened.load.context.as_of_ms, opened.load.generated_at_ms)
+    fresh = load_and_assess(folder, _settings(), oldest + 120_000)
     assert fresh.load.context is not None
     assert fresh.assessment.reason == "ok"
     assert fresh.assessment.snapshot_stale is False
-    stale = load_and_assess(folder, _settings(), NOW + 120_001)
+    stale = load_and_assess(folder, _settings(), oldest + 120_001)
     assert stale.assessment.reason == "snapshot_stale"
     assert stale.assessment.sizeable is False
     future = load_and_assess(folder, _settings(), NOW - 1)

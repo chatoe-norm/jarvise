@@ -363,12 +363,14 @@ def test_r6_m2_multi_stop_sum_stays_exact(tmp_path: Path, prec: int) -> None:
             algo_order_rows=[],
         )
         assert _position_row(covered)["qty"] == "1.0004"
-        assert _position_row(covered)["stop_qty"] == "1.0004"
         assert _position_row(covered)["stop"] == "49000"
-        assert covered_context.positions[0].stop_covered is True
-        assert covered_verdict.sizeable is True
+        assert _position_row(covered)["stop_qty"] == "0.5002"
+        assert "stop_partial_qty" in covered["incomplete_reasons"]
+        assert covered_context.positions[0].stop_covered is False
+        assert covered_verdict.sizeable is False
         assert _position_row(short)["qty"] == "1.0004"
-        assert _position_row(short)["stop_qty"] == "1.0003"
+        assert _position_row(short)["stop"] == "49000"
+        assert _position_row(short)["stop_qty"] == "0.5001"
         assert short_context.positions[0].stop_covered is False
         assert short_verdict.sizeable is False
 
@@ -389,7 +391,7 @@ def test_r6_m2_stop_distance_stays_exact(tmp_path: Path, prec: int) -> None:
         )
         position = _position_row(document)
         assert position["stop"] == "1000.4"
-        assert position["stop_qty"] == "2"
+        assert position["stop_qty"] == "1"
 
 
 @pytest.mark.parametrize("prec", [2, 3])

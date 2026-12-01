@@ -27,7 +27,7 @@ from decimal import ROUND_DOWN, Decimal
 
 from jarvise_trader.account import AccountContext, assess_account
 from jarvise_trader.plan import TradePlan, fee_rate_for, fee_share_pct, unit_risk
-from jarvise_trader.read_settings import catalog_float, catalog_int, require_settings
+from jarvise_trader.read_settings import catalog_float, catalog_int, catalog_rate_map, require_settings
 from jarvise_trader.settings import TraderSettings
 
 _MARGIN_MODES = frozenset({"isolated", "cross"})
@@ -177,6 +177,10 @@ def size_position(
     if bound is None:
         return no_size("liq_distance")
     maintenance, fee_rate = bound
+    if plan.symbol in catalog_rate_map(settings, "ACCOUNT_SNAPSHOT_LIQ_FEE_RATE_BY_SYMBOL"):
+        from jarvise_trader.account_source import liq_fee_rate_for
+
+        fee_rate = liq_fee_rate_for(plan.symbol, settings)
     required = catalog_int(settings, "LIQ_MULT") * distance
     leverage = _leverage_within_bound(
         plan.entry,

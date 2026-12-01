@@ -9,9 +9,11 @@ caps. They are never raised. Returned ``solo_size`` is the approved quantity
 or empty; the caller's pre-admission size is not exported. Correlation
 returns are taken from the snapshot on every call, including a direct
 call that omits ``returns``. An override is kept only when it matches the
-snapshot book. Management actions are the typed actions from
-``suggest_management`` only when the account is sizeable and that
-symbol's required market frames are complete and fresh against ``now_ms``.
+snapshot book. Management actions are the typed actions from ``suggest_management``
+whenever an account is present, including when it is not sizeable, so a
+protective-stop warning is not dropped. A position whose own mark is
+stale is omitted. The 1h ATR already on the symbol view is passed into
+the coverage label.
 """
 
 from __future__ import annotations
@@ -168,13 +170,13 @@ def apply_risk_guard(
         now_ms,
         market_reasons,
     )
-    failed = tuple(sorted(symbol for symbol, reason in market_reasons.items() if reason != "ok"))
-    if assessment.sizeable and account is not None:
+    if account is not None:
         management = suggest_management(
             account.positions,
             {view.symbol: view.regimes for view in symbols},
             settings,
-            stale_symbols=tuple(assessment.stale_symbols) + failed,
+            stale_symbols=tuple(assessment.stale_symbols),
+            atr_1h_by_symbol=_atr_1h(symbols),
         )
     else:
         management = ()
@@ -190,6 +192,22 @@ def apply_risk_guard(
         management=management,
         warnings=_warnings(assessment, portfolio, overlay_warnings, market_reasons),
     )
+
+
+def _atr_1h(symbols: Sequence[SymbolView]) -> dict[str, float]:
+    """Usable 1h ATR already computed for each symbol view."""
+    found: dict[str, float] = {}
+    for view in symbols:
+        for regime in view.regimes:
+            if regime.interval != "1h":
+                continue
+            atr = regime.atr
+            if isinstance(atr, bool) or not isinstance(atr, (int, float)):
+                continue
+            if not math.isfinite(float(atr)) or float(atr) < 0:
+                continue
+            found[view.symbol] = float(atr)
+    return found
 
 
 def _views(views: Sequence[SymbolView]) -> tuple[SymbolView, ...]:
