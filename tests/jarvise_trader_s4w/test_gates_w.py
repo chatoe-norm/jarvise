@@ -8,8 +8,10 @@ import stat
 from pathlib import Path
 
 import pytest
-from tests.jarvise_trader_s4w.test_pr2_fix1 import _PERMISSIONS, _perm
+from tests.jarvise_trader_s4w.test_pr2_fix1 import _PERMISSIONS, _assert_budget, _perm
+from tests.jarvise_trader_s4w.test_pr2_fix2 import _GOOD
 from tests.jarvise_trader_s4w.test_pr2_writer import (
+    Clock,
     Router,
     Scripted,
     _service,
@@ -19,7 +21,9 @@ from tests.jarvise_trader_s4w.test_pr2_writer import (
 from jarvise_trader.account_snapshot import MARKER_NAME
 
 _RESTRICTIONS = "/sapi/v1/account/apiRestrictions"
+_TIME = "/fapi/v1/time"
 _ACCOUNT = "/fapi/v3/account"
+_NEG_1021 = b'{"code":-1021,"msg":"outside-recvWindow"}'
 
 
 def _no_futures(router: Router) -> None:
@@ -94,6 +98,47 @@ def test_nested_missing_directory_is_created_and_status_written(tmp_path: Path) 
     assert stat.S_IMODE(folder.stat().st_mode) == 0o750
     assert stat.S_IMODE(status.stat().st_mode) == 0o640
     assert os.listdir(tmp_path / "a" / "b") == ["c"]
+
+
+def test_forced_time_after_a_warm_clock_stays_inside_the_budget(tmp_path: Path) -> None:
+    """Budget 354, audit 300s, clock 3600s, mode 86400s, key retry 1s.
+
+    A warm cycle plus the failed audit fills 177. The retry must count the
+    forced ``/time`` read once, or the rolling minute reaches 355.
+    """
+    router = Router()
+    clock = Clock()
+    router.queue[_RESTRICTIONS] = [
+        Scripted(body=_GOOD),
+        Scripted(status=400, body=_NEG_1021),
+        Scripted(body=_GOOD),
+    ]
+    service, logs, _sleeps, clock = _service(
+        tmp_path,
+        router,
+        clock,
+        ACCOUNT_SNAPSHOT_WEIGHT_BUDGET_1M=354,
+        ACCOUNT_SNAPSHOT_KEY_AUDIT_S=300,
+        ACCOUNT_SNAPSHOT_CLOCK_CHECK_S=3600,
+        ACCOUNT_SNAPSHOT_MODE_REFRESH_S=86400,
+        ACCOUNT_SNAPSHOT_KEY_RETRY_BASE_S=1,
+    )
+    service.cycle()
+    assert logs == ["ok"]
+    clock.now += 250_000
+    service.cycle()
+    assert logs[-1] == "ok"
+    clock.now += 50_000
+    service.cycle()
+    assert logs[-1] == "key_unsafe"
+    for _step in range(6):
+        if logs[-1] == "ok":
+            break
+        clock.now += service.next_wait_ms()
+        service.cycle()
+    assert logs[-1] == "ok"
+    assert router.calls.count(_TIME) >= 2
+    _assert_budget(router, 354)
 
 
 def test_false_invented_flag_and_unknown_metadata_still_publish(tmp_path: Path) -> None:

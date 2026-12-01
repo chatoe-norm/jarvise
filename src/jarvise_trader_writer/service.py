@@ -538,7 +538,8 @@ class WriterService:
         total = steady_cycle_weight(self._settings)
         if _due(self._audit_at, now, self._seconds("ACCOUNT_SNAPSHOT_KEY_AUDIT_S")):
             total += catalog_int(self._settings, "ACCOUNT_SNAPSHOT_WEIGHT_API_RESTRICTIONS")
-        if _due(self._clock_at, now, self._seconds("ACCOUNT_SNAPSHOT_CLOCK_CHECK_S")):
+        clock_due = _due(self._clock_at, now, self._seconds("ACCOUNT_SNAPSHOT_CLOCK_CHECK_S"))
+        if self._force_clock or clock_due:
             total += catalog_int(self._settings, "ACCOUNT_SNAPSHOT_WEIGHT_SERVER_TIME")
         mode = self._seconds("ACCOUNT_SNAPSHOT_MODE_REFRESH_S")
         dual_at = None if self._dual is None else self._dual.at_ms
