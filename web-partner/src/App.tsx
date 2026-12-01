@@ -341,12 +341,23 @@ function Dashboard() {
     });
   }, [nav]);
 
-  const rateKnown = useMemo(() => {
-    const raw = meta?.thb_per_usdt;
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 15_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const lockedRate = useMemo(() => {
+    const raw = card?.deposit?.thb_per_usdt ?? meta?.thb_per_usdt;
     if (raw == null || String(raw).trim() === "") return null;
     const n = Number(String(raw).replace(/,/g, "").trim());
     return Number.isFinite(n) && n > 0 ? n : null;
-  }, [meta?.thb_per_usdt]);
+  }, [card?.deposit?.thb_per_usdt, meta?.thb_per_usdt]);
+
+  const rateSource = card?.deposit?.source ?? meta?.source ?? null;
+  const quoteExpiresAt = card?.deposit?.expires_at_ms ?? null;
+  const quoteExpired =
+    quoteExpiresAt != null && Number.isFinite(quoteExpiresAt) && nowMs >= Number(quoteExpiresAt);
 
   const amountNum = useMemo(() => {
     const n = Number(String(amountThb).replace(/,/g, "").trim());
@@ -354,9 +365,9 @@ function Dashboard() {
   }, [amountThb]);
 
   const quotedUsdtPreview = useMemo(() => {
-    if (!amountNum || rateKnown == null) return null;
-    return amountNum / rateKnown;
-  }, [amountNum, rateKnown]);
+    if (!amountNum || lockedRate == null) return null;
+    return amountNum / lockedRate;
+  }, [amountNum, lockedRate]);
 
   const minDepositUsdt = useMemo(() => {
     const fromCard = card?.deposit?.min_deposit_usdt;
@@ -366,12 +377,13 @@ function Dashboard() {
   }, [card?.deposit?.min_deposit_usdt, meta?.min_deposit_usdt]);
 
   const canShowQr = useMemo(() => {
-    if (rateKnown == null || quotedUsdtPreview == null || minDepositUsdt == null) return false;
+    if (quoteExpired) return false;
+    if (lockedRate == null || quotedUsdtPreview == null || minDepositUsdt == null) return false;
     if (quotedUsdtPreview < minDepositUsdt) return false;
     const gate = card?.deposit;
     if (!gate) return false;
     return gate.active && !gate.kyc_required && !gate.request_pending;
-  }, [rateKnown, quotedUsdtPreview, minDepositUsdt, card?.deposit]);
+  }, [quoteExpired, lockedRate, quotedUsdtPreview, minDepositUsdt, card?.deposit]);
 
   const qrSvg = useMemo(
     () => (canShowQr && amountNum != null ? promptpayQrSvg(amountNum) : null),
@@ -379,9 +391,9 @@ function Dashboard() {
   );
 
   function applyUsdtShortcut(usdt: number) {
-    if (rateKnown == null) return;
+    if (lockedRate == null || quoteExpired) return;
     setSelectedUsdt(usdt);
-    setAmountThb(String(Math.round(usdt * rateKnown * 100) / 100));
+    setAmountThb(String(Math.round(usdt * lockedRate * 100) / 100));
   }
 
   useEffect(() => {
@@ -624,8 +636,18 @@ function Dashboard() {
             id="rate"
             className="field-readonly"
             readOnly
-            value={rateKnown != null ? String(rateKnown) : "กำลังโหลดเรท…"}
+            value={lockedRate != null ? String(lockedRate) : "กำลังโหลดเรท…"}
           />
+          {rateSource === "env" ? (
+            <p className="muted center-copy">⚠️ เรทจากระบบสำรอง (.env) — ตลาดไม่พร้อม</p>
+          ) : rateSource === "binance_th" ? (
+            <p className="muted center-copy">เรทจาก Binance TH (ask)</p>
+          ) : null}
+          {quoteExpired ? (
+            <p className="error center-copy">
+              เรทล็อกหมดอายุ — QR ถูกซ่อน โหลดเรทใหม่ได้ (จำนวนบาทไม่เปลี่ยน)
+            </p>
+          ) : null}
           <p className="muted chip-label">ทางลัด USDT</p>
           <div className="chip-row">
             {USDT_SHORTCUTS.map((u) => (
@@ -633,7 +655,7 @@ function Dashboard() {
                 key={u}
                 type="button"
                 className={selectedUsdt === u ? "chip active" : "chip"}
-                disabled={rateKnown == null}
+                disabled={lockedRate == null || quoteExpired}
                 onClick={() => applyUsdtShortcut(u)}
               >
                 {u}
@@ -647,14 +669,14 @@ function Dashboard() {
             inputMode="decimal"
             placeholder="แตะเพื่อกรอก"
             value={amountThb}
-            disabled={rateKnown == null}
+            disabled={lockedRate == null}
             onChange={(e) => {
               setAmountThb(e.target.value);
               setSelectedUsdt(null);
               setDepositError(null);
             }}
           />
-          {quotedUsdtPreview != null ? (
+          {quotedUsdtPreview != null && !quoteExpired ? (
             <p className="muted center-copy">อ้างอิง ≈ {quotedUsdtPreview.toFixed(2)} USDT</p>
           ) : null}
           {card?.deposit?.kyc_required ? (
@@ -673,30 +695,52 @@ function Dashboard() {
             </div>
           ) : (
             <p className="muted center-copy">
-              {rateKnown == null
+              {lockedRate == null
                 ? "รอเรทจากระบบ…"
-                : "ใส่ยอดถึงขั้นต่ำ และผ่านเงื่อนไขฝากแล้ว QR จะปรากฏ"}
+                : quoteExpired
+                  ? "กดโหลดเรทใหม่เพื่อแสดง QR อีกครั้ง"
+                  : "ใส่ยอดถึงขั้นต่ำ และผ่านเงื่อนไขฝากแล้ว QR จะปรากฏ"}
             </p>
           )}
+          {quoteExpired ? (
+            <button
+              type="button"
+              className="primary"
+              disabled={busy}
+              onClick={async () => {
+                setBusySafe(true);
+                try {
+                  await refresh();
+                  setNowMs(Date.now());
+                } catch (err) {
+                  setDepositError(depositErrorTh(err instanceof Error ? err.message : "error"));
+                } finally {
+                  setBusySafe(false);
+                }
+              }}
+            >
+              โหลดเรทใหม่
+            </button>
+          ) : null}
           <label htmlFor="slip">ไฟล์สลิป</label>
           <input
             id="slip"
             type="file"
             accept="image/*,application/pdf"
-            disabled={rateKnown == null}
+            disabled={lockedRate == null}
             onChange={(e) => setSlip(e.target.files?.[0] || null)}
           />
           <div className="row">
             <button
               className="primary"
               type="button"
-              disabled={busy || !slip || rateKnown == null || !canShowQr}
+              disabled={busy || !slip || lockedRate == null}
               onClick={async () => {
-                if (!slip || rateKnown == null) return;
+                if (!slip || lockedRate == null) return;
                 setBusySafe(true);
                 setDepositError(null);
                 try {
-                  const out = await deposit(amountThb, slip);
+                  const out = await deposit(amountThb, slip, card?.deposit?.quote_token);
                   setMessage(`ส่งสลิปแล้ว · อ้างอิง ≈ ${out.quoted_usdt} USDT · รอแอดมิน`);
                   setView("home");
                   await refresh();
