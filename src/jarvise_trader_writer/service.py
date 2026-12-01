@@ -254,10 +254,11 @@ class WriterService:
                 clock_ok = self._clock_ok(now)
             finally:
                 self._reader.allow_time_before_audit(False)
-            self._force_clock = False
             if not clock_ok:
+                self._arm_key_retry(now)
                 self._publish_failure(now, "clock_skew")
                 return
+            self._force_clock = False
         self._ensure_key(now)
         if not self._clock_ok(now):
             self._publish_failure(now, "clock_skew")

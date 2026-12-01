@@ -141,6 +141,36 @@ def test_forced_time_after_a_warm_clock_stays_inside_the_budget(tmp_path: Path) 
     _assert_budget(router, 354)
 
 
+def test_repeated_skew_after_timestamp_error_stays_clock_skew(tmp_path: Path) -> None:
+    router = Router()
+    clock = Clock()
+    router.server_delta = 60_000
+    router.queue[_RESTRICTIONS] = [Scripted(status=400, body=_NEG_1021)]
+    service, logs, _sleeps, clock = _service(
+        tmp_path,
+        router,
+        clock,
+        ACCOUNT_SNAPSHOT_KEY_RETRY_BASE_S=1,
+    )
+    service.cycle()
+    assert logs == ["key_unsafe"]
+    _no_futures(router)
+    for _step in range(3):
+        before = len(router.calls)
+        clock.now += service.next_wait_ms()
+        service.cycle()
+        assert logs[-1] == "clock_skew"
+        assert _status(tmp_path)["last_reason"] == "clock_skew"
+        assert _marker_reason(tmp_path) == "clock_skew"
+        assert router.calls[before:] == [_TIME]
+    router.server_delta = 0
+    router.queue[_RESTRICTIONS] = [Scripted(body=_GOOD)]
+    clock.now += service.next_wait_ms()
+    service.cycle()
+    assert logs[-1] == "ok"
+    assert not (tmp_path / MARKER_NAME).exists()
+
+
 def test_false_invented_flag_and_unknown_metadata_still_publish(tmp_path: Path) -> None:
     body = {
         **_PERMISSIONS,
