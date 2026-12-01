@@ -1062,7 +1062,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         1,
         32,
         "levels",
-        note="Deepest JSON nesting the account-snapshot reader will decode.",
+        note="Deepest JSON nesting the account-snapshot reader and the writer transport will decode.",
     ),
     _int(
         "ACCOUNT_SNAPSHOT_MAX_DECIMAL_LEN",
@@ -1555,10 +1555,29 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
     _int(
         "ACCOUNT_SNAPSHOT_WEIGHT_WINDOW_MS",
         60000,
-        1000,
+        60000,
         120000,
         "ms",
-        note="Rolling window for the writer's own request-weight budget.",
+        note="Rolling window for the writer's own request-weight budget. The floor is one minute.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_CONFIG_ROWS",
+        2000,
+        1000,
+        100_000,
+        "rows",
+        note=(
+            "Raw row cap for symbolConfig and leverageBracket with no symbol. "
+            "Rows are filtered to positions and orders before ACCOUNT_SNAPSHOT_MAX_ROWS."
+        ),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_BAN_MAX_S",
+        259200,
+        120,
+        259200,
+        "seconds",
+        note="Longest Retry-After the writer will honor. Binance IP bans run from 2 minutes to 3 days.",
     ),
 )
 

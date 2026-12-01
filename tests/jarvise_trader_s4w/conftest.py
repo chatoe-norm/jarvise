@@ -10,9 +10,14 @@ from tests.jarvise_trader_s2b.conftest import (  # noqa: F401
 )
 
 
-def pytest_sessionstart(session: pytest.Session) -> None:
+def reject_binance_env() -> None:
     """Fail closed when a Binance env name is present. Values are not read."""
     names = sorted(name for name in os.environ if name.startswith("BINANCE_"))
     if names:
         raise pytest.UsageError("BINANCE_* is set: " + ", ".join(names))
-    del session
+
+
+@pytest.fixture(autouse=True)
+def _reject_binance_env() -> None:
+    """Apply the Binance env guard to every s4w test, including a full-suite run."""
+    reject_binance_env()

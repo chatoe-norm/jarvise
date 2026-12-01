@@ -59,6 +59,16 @@ _MULTI = "/fapi/v1/multiAssetsMargin"
 _DUAL = "/fapi/v1/positionSide/dual"
 _TIME = "/fapi/v1/time"
 _RESTRICTIONS = "/sapi/v1/account/apiRestrictions"
+_PERMISSION_BOOLS = (
+    "enableReading",
+    "enableWithdrawals",
+    "enableInternalTransfer",
+    "permitsUniversalTransfer",
+    "enableSpotAndMarginTrading",
+    "enableFutures",
+)
+_ENTRY_TYPES = frozenset({"LIMIT", "MARKET"})
+_WORKING = frozenset({"NEW", "PARTIALLY_FILLED"})
 
 
 class _Random(Protocol):
@@ -67,6 +77,10 @@ class _Random(Protocol):
 
 class _Abort(Exception):
     """Rate limit or used-weight ceiling. Stop this cycle and back off."""
+
+    def __init__(self, retry_after_s: int | None = None) -> None:
+        super().__init__("rate_limited")
+        self.retry_after_s = retry_after_s
 
 
 class _KeyStop(Exception):
@@ -81,13 +95,6 @@ class _SectionFailed(Exception):
 class _FlagCache:
     value: bool
     at_ms: int
-
-
-@dataclass
-class _RowCache:
-    rows: list[dict[str, object]]
-    send_ms: int
-    recv_ms: int
 
 
 class WriterService:
@@ -129,7 +136,8 @@ class WriterService:
         self._clock_at: int | None = None
         self._multi: _FlagCache | None = None
         self._dual: _FlagCache | None = None
-        self._brackets: _RowCache | None = None
+        self._multi_not_before: int | None = None
+        self._hold_ms = 0
         self._backoff_until = 0
         self._backoff_step = 0
         self._cycle_now = 0
@@ -158,6 +166,7 @@ class WriterService:
             return
         now = self._clock()
         self._cycle_now = now
+        self._hold_ms = 0
         try:
             folder = default_snapshot_dir(self._settings)
         except AccountSnapshotError:
@@ -174,23 +183,33 @@ class WriterService:
             self._log("rate_limited")
             return
         if self._over_budget(now):
-            self._publish_failure(now, "rate_limited")
+            wait = self._budget_wait_ms(now)
+            if self._wait_stales(now, wait):
+                self._publish_failure(now, "rate_limited")
+                return
+            self._hold_ms = wait
             return
         try:
             self._publish(now)
-        except _Abort:
-            self._arm_backoff(now)
+        except _Abort as exc:
+            self._arm_backoff(now, exc.retry_after_s)
             self._publish_failure(now, "rate_limited")
         except _KeyStop:
             self._stopped = True
             self._publish_failure(now, "key_unsafe")
         except AccountSnapshotError:
             self._publish_failure(now, "writer_failed")
+        except Exception as exc:
+            self._log(type(exc).__name__)
+            try:
+                self._publish_failure(now, "writer_failed")
+            except Exception as inner:
+                self._log(type(inner).__name__)
 
     def next_wait_ms(self) -> int:
         if self._backoff_until > self._cycle_now:
             return self._backoff_until - self._cycle_now
-        return self._interval_ms() + self._jitter_ms()
+        return max(self._interval_ms() + self._jitter_ms(), self._hold_ms)
 
     def _publish(self, now: int) -> None:
         self._ensure_key(now)
@@ -198,7 +217,10 @@ class WriterService:
             self._publish_failure(now, "clock_skew")
             return
         self._refresh_modes(now)
-        self._refresh_brackets(now)
+        dual = self._fresh_flag(self._dual, now)
+        if not isinstance(dual, bool):
+            self._publish_failure(now, "writer_failed")
+            return
 
         def _need(path: str, params: Mapping[str, str] | None, expect: str) -> TimedBody:
             body = self._read(path, params, expect)
@@ -212,29 +234,39 @@ class WriterService:
             account = _need(_ACCOUNT, None, "dict")
             positions = _need(_POSITIONS, None, "list")
             configs = _need(_SYMBOL_CONFIG, None, "list")
+            brackets = self._read(_BRACKETS, None, "list")
             orders_after = _need(_OPEN_ORDERS, None, "list")
             algos_after = _need(_OPEN_ALGO, _ALGO_PARAMS, "list")
         except _SectionFailed:
             self._publish_failure(now, "writer_failed")
             return
         written = self._clock()
-        brackets = self._fresh_rows(now)
+        position_rows = _rows(positions)
+        order_rows = _rows(orders)
+        algo_rows = _rows(algos)
+        order_rows_after = _rows(orders_after)
+        algo_rows_after = _rows(algos_after)
+        played = _played_symbols(position_rows, order_rows, algo_rows, order_rows_after, algo_rows_after)
         fetched = _send_map(account, positions, orders, algos, configs)
         received = _recv_map(account, positions, orders, algos, configs)
-        if brackets is not None:
+        bracket_rows: list[dict[str, object]] | None
+        if brackets is None:
+            bracket_rows = None
+        else:
             fetched["leverage_brackets"] = brackets.send_ms
             received["leverage_brackets"] = brackets.recv_ms
+            bracket_rows = _filter_played(_rows(brackets), played)
         build = build_account_snapshot(
             balance_rows=_balance_rows(account),
-            position_rows=_rows(positions),
-            open_order_rows=_rows(orders),
-            algo_order_rows=_rows(algos),
+            position_rows=position_rows,
+            open_order_rows=order_rows,
+            algo_order_rows=algo_rows,
             fetched_at_ms=fetched,
             written_at_ms=written,
-            symbol_config_rows=_rows(configs),
-            leverage_bracket_rows=None if brackets is None else brackets.rows,
-            open_order_rows_after=_rows(orders_after),
-            algo_order_rows_after=_rows(algos_after),
+            symbol_config_rows=_filter_played(_rows(configs), played),
+            leverage_bracket_rows=bracket_rows,
+            open_order_rows_after=order_rows_after,
+            algo_order_rows_after=algo_rows_after,
             open_orders_after_ms=_send(orders_after),
             algo_orders_after_ms=_send(algos_after),
             open_orders_after_recv_ms=_recv(orders_after),
@@ -244,7 +276,7 @@ class WriterService:
             account_summary_ms=_send(account if _summary(account) is not None else None),
             account_summary_recv_ms=_recv(account if _summary(account) is not None else None),
             multi_assets_mode=self._fresh_flag(self._multi, now),
-            dual_side_position=self._fresh_flag(self._dual, now),
+            dual_side_position=dual,
             settings=self._settings,
         )
         folder = self._folder
@@ -258,7 +290,7 @@ class WriterService:
         self._last_ok = written
         self._backoff_step = 0
         self._backoff_until = 0
-        self._note_success(build.document, now)
+        self._note_success(build.document, build.reason, now, order_rows_after, algo_rows_after)
         self._write_status(now, build.reason)
         self._log(build.reason)
 
@@ -268,7 +300,7 @@ class WriterService:
         if not _due(self._audit_at, now, self._seconds("ACCOUNT_SNAPSHOT_KEY_AUDIT_S")):
             return
         body = self._read(_RESTRICTIONS, None, "dict")
-        if body is None or not isinstance(body.body, dict):
+        if body is None or not isinstance(body.body, dict) or not _permissions_ok(body.body):
             raise _KeyStop
         audit = audit_key_for_assist(body.body)
         if not audit.get("ok_for_assist"):
@@ -295,10 +327,15 @@ class WriterService:
 
     def _refresh_modes(self, now: int) -> None:
         limit = self._seconds("ACCOUNT_SNAPSHOT_MODE_REFRESH_S")
-        if _due(None if self._multi is None else self._multi.at_ms, now, limit):
+        if self._multi_due(now):
             self._store_flag(_MULTI, "multiAssetsMargin", now, multi=True)
         if _due(None if self._dual is None else self._dual.at_ms, now, limit):
             self._store_flag(_DUAL, "dualSidePosition", now, multi=False)
+
+    def _multi_due(self, now: int) -> bool:
+        if self._multi_not_before is None:
+            return True
+        return now >= self._multi_not_before
 
     def _store_flag(self, path: str, key: str, now: int, *, multi: bool) -> None:
         body = self._read(path, None, "dict")
@@ -308,19 +345,15 @@ class WriterService:
         if not isinstance(value, bool):
             return
         cached = _FlagCache(value, now)
-        if multi:
-            self._multi = cached
-        else:
+        if not multi:
             self._dual = cached
-
-    def _refresh_brackets(self, now: int) -> None:
-        at = None if self._brackets is None else self._brackets.send_ms
-        if not _due(at, now, self._seconds("ACCOUNT_SNAPSHOT_BRACKET_REFRESH_S")):
             return
-        body = self._read(_BRACKETS, None, "list")
-        if body is None or not isinstance(body.body, list):
-            return
-        self._brackets = _RowCache(list(body.body), body.send_ms, body.recv_ms)
+        self._multi = cached
+        period = self._seconds("ACCOUNT_SNAPSHOT_MODE_REFRESH_S") * MS_PER_S
+        if self._multi_not_before is None:
+            self._multi_not_before = now + period // 2
+        else:
+            self._multi_not_before = now + period
 
     def _read(self, path: str, params: Mapping[str, str] | None, expect: str) -> TimedBody | None:
         try:
@@ -330,7 +363,7 @@ class WriterService:
             if exc.kind == "unaudited":
                 raise _KeyStop from None
             if exc.kind == "rate_limit" or self._header_hot(exc.used_weight):
-                raise _Abort from None
+                raise _Abort(exc.retry_after_s) from None
             return None
         self._note_header(body.used_weight)
         if self._header_hot(body.used_weight):
@@ -354,7 +387,19 @@ class WriterService:
         self._write_status(now, reason)
         self._log(reason)
 
-    def _note_success(self, document: Mapping[str, object], now: int) -> None:
+    def _note_success(
+        self,
+        document: Mapping[str, object],
+        reason: str,
+        now: int,
+        orders_after: list[dict[str, object]] | None,
+        algos_after: list[dict[str, object]] | None,
+    ) -> None:
+        resting = _resting(document) or _raw_resting(orders_after) or _raw_resting(algos_after)
+        if reason != "ok":
+            if resting or self._cadence != "slow":
+                self._cadence = "fast"
+            return
         quantities = _quantities(document)
         if quantities is None:
             self._cadence = "fast"
@@ -363,7 +408,7 @@ class WriterService:
             hold = self._seconds("ACCOUNT_SNAPSHOT_FAST_AFTER_FILL_S")
             self._fast_until = now + hold * MS_PER_S
         self._previous = quantities
-        if _resting(document) or now <= self._fast_until:
+        if resting or now <= self._fast_until:
             self._cadence = "fast"
         else:
             self._cadence = "slow"
@@ -388,7 +433,7 @@ class WriterService:
             return 0
         return value
 
-    def _arm_backoff(self, now: int) -> None:
+    def _arm_backoff(self, now: int, retry_after_s: int | None = None) -> None:
         delay = self._seconds("ACCOUNT_SNAPSHOT_BACKOFF_BASE_S")
         factor = self._seconds("ACCOUNT_SNAPSHOT_BACKOFF_FACTOR")
         cap = self._seconds("ACCOUNT_SNAPSHOT_BACKOFF_MAX_S")
@@ -396,6 +441,11 @@ class WriterService:
             delay *= factor
         if delay > cap:
             delay = cap
+        if retry_after_s is not None and retry_after_s > delay:
+            delay = retry_after_s
+        ban = self._seconds("ACCOUNT_SNAPSHOT_BAN_MAX_S")
+        if delay > ban:
+            delay = ban
         self._backoff_until = now + delay * MS_PER_S
         self._backoff_step += 1
 
@@ -412,15 +462,11 @@ class WriterService:
         if _due(self._clock_at, now, self._seconds("ACCOUNT_SNAPSHOT_CLOCK_CHECK_S")):
             total += catalog_int(self._settings, "ACCOUNT_SNAPSHOT_WEIGHT_SERVER_TIME")
         mode = self._seconds("ACCOUNT_SNAPSHOT_MODE_REFRESH_S")
-        multi_at = None if self._multi is None else self._multi.at_ms
         dual_at = None if self._dual is None else self._dual.at_ms
-        if _due(multi_at, now, mode):
+        if self._multi_due(now):
             total += catalog_int(self._settings, "ACCOUNT_SNAPSHOT_WEIGHT_MULTI_ASSETS")
         if _due(dual_at, now, mode):
             total += catalog_int(self._settings, "ACCOUNT_SNAPSHOT_WEIGHT_POSITION_MODE")
-        bracket_at = None if self._brackets is None else self._brackets.send_ms
-        if _due(bracket_at, now, self._seconds("ACCOUNT_SNAPSHOT_BRACKET_REFRESH_S")):
-            total += catalog_int(self._settings, "ACCOUNT_SNAPSHOT_WEIGHT_LEVERAGE_BRACKET")
         return total
 
     def _spent(self, now: int) -> int:
@@ -447,21 +493,26 @@ class WriterService:
             return cache.value
         return None
 
-    def _fresh_rows(self, now: int) -> _RowCache | None:
-        """Return brackets only while they are inside both the refresh bound and the fetch spread.
+    def _budget_wait_ms(self, now: int) -> int:
+        budget = catalog_int(self._settings, "ACCOUNT_SNAPSHOT_WEIGHT_BUDGET_1M")
+        planned = self._planned(now)
+        limit = self._seconds("ACCOUNT_SNAPSHOT_MAX_AGE_S") * MS_PER_S
+        if planned > budget:
+            return limit + 1
+        window = catalog_int(self._settings, "ACCOUNT_SNAPSHOT_WEIGHT_WINDOW_MS")
+        total = sum(weight for _stamp, weight in self._events)
+        last_drop = now
+        for stamp, weight in sorted(self._events):
+            total -= weight
+            last_drop = stamp
+            if total + planned <= budget:
+                break
+        return max(0, last_drop + window - now)
 
-        Older rows stay in memory so the endpoint is not called again, but they are
-        not copied into the snapshot. Their original stamps would make ``fetch_spread``.
-        """
-        cache = self._brackets
-        if cache is None:
-            return None
-        age = now - cache.send_ms
-        if age > self._seconds("ACCOUNT_SNAPSHOT_BRACKET_REFRESH_S") * MS_PER_S:
-            return None
-        if age > catalog_int(self._settings, "ACCOUNT_SNAPSHOT_MAX_FETCH_SPREAD_MS"):
-            return None
-        return cache
+    def _wait_stales(self, now: int, wait_ms: int) -> bool:
+        limit = self._seconds("ACCOUNT_SNAPSHOT_MAX_AGE_S") * MS_PER_S
+        age = wait_ms if self._last_ok is None else now - self._last_ok + wait_ms
+        return age > limit
 
     def _seconds(self, key: str) -> int:
         return catalog_int(self._settings, key)
@@ -627,9 +678,59 @@ def _put_recv(found: dict[str, int], name: str, timed: TimedBody | None) -> None
         found[name] = timed.recv_ms
 
 
+def _permissions_ok(body: Mapping[str, object]) -> bool:
+    return all(isinstance(body.get(name), bool) for name in _PERMISSION_BOOLS)
+
+
+def _played_symbols(*groups: list[dict[str, object]] | None) -> set[str]:
+    found: set[str] = set()
+    for rows in groups:
+        if not rows:
+            continue
+        for row in rows:
+            symbol = row.get("symbol")
+            if not isinstance(symbol, str):
+                continue
+            text = symbol.strip().upper()
+            if text:
+                found.add(text)
+    return found
+
+
+def _filter_played(
+    rows: list[dict[str, object]] | None,
+    played: set[str],
+) -> list[dict[str, object]] | None:
+    if rows is None:
+        return None
+    kept: list[dict[str, object]] = []
+    for row in rows:
+        symbol = row.get("symbol")
+        if isinstance(symbol, str) and symbol.strip().upper() in played:
+            kept.append(row)
+    return kept
+
+
 def _resting(document: Mapping[str, object]) -> bool:
     pending = document.get("pending_orders")
     return isinstance(pending, list) and len(pending) > 0
+
+
+def _raw_resting(rows: list[dict[str, object]] | None) -> bool:
+    if not rows:
+        return False
+    for row in rows:
+        kind = row.get("type")
+        if not isinstance(kind, str):
+            kind = row.get("orderType")
+        if not isinstance(kind, str) or kind not in _ENTRY_TYPES:
+            continue
+        if row.get("reduceOnly") is not False or row.get("closePosition") is not False:
+            continue
+        if row.get("status") not in _WORKING:
+            continue
+        return True
+    return False
 
 
 def _quantities(document: Mapping[str, object]) -> dict[tuple[str, str], Decimal] | None:

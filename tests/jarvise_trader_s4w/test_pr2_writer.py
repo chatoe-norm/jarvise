@@ -62,12 +62,12 @@ _COLD = (
     "/fapi/v1/time",
     "/fapi/v1/multiAssetsMargin",
     "/fapi/v1/positionSide/dual",
-    "/fapi/v1/leverageBracket",
     "/fapi/v1/openOrders",
     "/fapi/v1/openAlgoOrders",
     "/fapi/v3/account",
     "/fapi/v3/positionRisk",
     "/fapi/v1/symbolConfig",
+    "/fapi/v1/leverageBracket",
     "/fapi/v1/openOrders",
     "/fapi/v1/openAlgoOrders",
 )
@@ -79,6 +79,7 @@ class Scripted:
     body: bytes = b"{}"
     header: str | None = "10"
     error: BaseException | None = None
+    retry_after: str | None = None
 
 
 class Clock:
@@ -135,6 +136,8 @@ class Router:
         reply_headers: dict[str, str] = {}
         if chosen.header is not None:
             reply_headers["X-MBX-USED-WEIGHT-1M"] = chosen.header
+        if chosen.retry_after is not None:
+            reply_headers["Retry-After"] = chosen.retry_after
         return HttpReply(chosen.status, reply_headers, chosen.body)
 
     def _script(self, path: str) -> Scripted | None:
@@ -493,7 +496,7 @@ def test_audit_rate_limit_is_not_a_permanent_block(tmp_path: Path) -> None:
     assert logs[-1] == "ok"
 
 
-def test_budget_skips_the_next_in_window_cycle_then_fits_two_steady(tmp_path: Path) -> None:
+def test_budget_waits_out_the_window_then_fits_two_steady(tmp_path: Path) -> None:
     router = Router()
     service, logs, _sleeps, clock = _service(
         tmp_path,
@@ -505,7 +508,9 @@ def test_budget_skips_the_next_in_window_cycle_then_fits_two_steady(tmp_path: Pa
     router.calls.clear()
     service.cycle()
     assert router.calls == []
-    assert logs[-1] == "rate_limited"
+    assert "rate_limited" not in logs
+    assert not (tmp_path / MARKER_NAME).exists()
+    assert service.next_wait_ms() >= 30_000
     last = max(stamp for stamp, _weight in service._events)
     clock.now = last + 60_000 - 1
     service.cycle()
@@ -514,6 +519,7 @@ def test_budget_skips_the_next_in_window_cycle_then_fits_two_steady(tmp_path: Pa
     router.calls.clear()
     service.cycle()
     assert router.calls == []
+    assert "rate_limited" not in logs
 
 
 def test_fast_writer_plus_watch_stays_under_the_ceiling() -> None:
@@ -523,7 +529,7 @@ def test_fast_writer_plus_watch_stays_under_the_ceiling() -> None:
     fast_per_minute = 2 * steady
     ceiling = catalog_int(settings, "ACCOUNT_SNAPSHOT_USED_WEIGHT_CEILING_1M")
     budget = catalog_int(settings, "ACCOUNT_SNAPSHOT_WEIGHT_BUDGET_1M")
-    assert steady == 175
+    assert steady == 176
     assert watch == 91
     assert fast_per_minute + watch <= ceiling
     assert budget + watch <= ceiling
@@ -641,35 +647,34 @@ def test_jitter_is_drawn_once_per_wait(tmp_path: Path) -> None:
 
 def test_stale_mode_and_bracket_caches_are_not_reused(tmp_path: Path) -> None:
     router = Router()
-    service, _logs, _sleeps, clock = _service(tmp_path, router)
+    router.bodies["/fapi/v1/openOrders"] = (FIXTURES / "fapi_v1_openOrders.entry.json").read_bytes()
+    service, logs, _sleeps, clock = _service(tmp_path, router)
     service.cycle()
     assert _document(tmp_path)["maintenance_margin_rate"] == "0.004"
     clock.now += 6_000
     before = router.calls.count("/fapi/v1/leverageBracket")
     service.cycle()
-    assert router.calls.count("/fapi/v1/leverageBracket") == before
-    assert _document(tmp_path)["maintenance_margin_rate"] is None
-    clock.now = service._cycle_now + 600_000
-    router.queue["/fapi/v1/multiAssetsMargin"] = [Scripted(body=b"{")]
-    router.queue["/fapi/v1/positionSide/dual"] = [Scripted(body=b"{")]
+    assert router.calls.count("/fapi/v1/leverageBracket") == before + 1
+    assert _document(tmp_path)["maintenance_margin_rate"] == "0.004"
+    assert service._dual is not None
+    snapshot = (tmp_path / ACCOUNT_SNAPSHOT_NAME).read_bytes()
+    clock.now = service._dual.at_ms + 600_000
+    router.queue["/fapi/v1/positionSide/dual"] = [Scripted(body=b"{}")]
     service.cycle()
-    reasons = _document(tmp_path)["incomplete_reasons"]
-    assert "multi_assets_unknown" in reasons
-    clock.now = service._cycle_now + 3_600_000
-    router.queue["/fapi/v1/leverageBracket"] = [Scripted(error=TimeoutError())]
-    service.cycle()
-    assert _document(tmp_path)["maintenance_margin_rate"] is None
+    assert (tmp_path / ACCOUNT_SNAPSHOT_NAME).read_bytes() == snapshot
+    assert (tmp_path / MARKER_NAME).is_file()
+    assert logs[-1] == "writer_failed"
 
 
 def test_non_bool_mode_does_not_cache(tmp_path: Path) -> None:
     router = Router()
     router.bodies["/fapi/v1/multiAssetsMargin"] = b'{"multiAssetsMargin": "false"}'
-    router.bodies["/fapi/v1/positionSide/dual"] = b'{"dualSidePosition": 0}'
+    router.bodies["/fapi/v1/positionSide/dual"] = b'{"dualSidePosition": false}'
     service, logs, _sleeps, _clock = _service(tmp_path, router)
     service.cycle()
     assert "multi_assets_unknown" in _document(tmp_path)["incomplete_reasons"]
     assert service._multi is None
-    assert service._dual is None
+    assert service._dual is not None
 
 
 @pytest.mark.parametrize("policy", ["keep", "delete", "marker"])
@@ -900,7 +905,15 @@ def test_build_service_disabled_process(
         raise FileNotFoundError("hidden-path")
 
     assert quiet_auth(_explode) is None
-    service = build_service()
+
+    def _forbidden() -> BinanceAuth:
+        raise AssertionError("resolve_binance_auth")
+
+    monkeypatch.setattr(
+        "jarvise_trader_writer.account_snapshot.resolve_binance_auth",
+        _forbidden,
+    )
+    service = build_service(auth=None)
     service._sleep(0)
     assert service._clock() > 0
     service.run(max_cycles=1)
@@ -916,6 +929,7 @@ def test_build_service_disabled_process(
 def test_module_main_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HERMES_ACCOUNT_SNAPSHOT_WRITER_ON", "false")
     monkeypatch.setattr(WriterService, "run", lambda self, **_kwargs: None)
+    monkeypatch.setattr("jarvise_exchange.binance_spot.resolve_binance_auth", lambda: None)
     sys.modules.pop("jarvise_trader_writer.account_snapshot", None)
     import runpy
 
@@ -958,11 +972,12 @@ def test_failed_audit_body_and_unusable_account(tmp_path: Path) -> None:
 
 def test_optional_bracket_miss_and_backoff_wait(tmp_path: Path) -> None:
     router = Router()
+    router.bodies["/fapi/v1/openOrders"] = (FIXTURES / "fapi_v1_openOrders.entry.json").read_bytes()
     router.queue["/fapi/v1/leverageBracket"] = [Scripted(error=TimeoutError())]
     service, logs, _sleeps, _clock = _service(tmp_path, router)
     service.cycle()
     assert logs == ["ok"]
-    assert service._brackets is None
+    assert _document(tmp_path)["maintenance_margin_rate"] is None
     router.queue["/fapi/v1/openOrders"] = [Scripted(status=429, body=b"{}")]
     service.cycle()
     assert service.next_wait_ms() == service._backoff_until - service._cycle_now
@@ -989,7 +1004,17 @@ def test_snapshot_write_error_stays_in_the_cycle(
 
 
 def test_defensive_parsers_and_prepare(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from jarvise_trader_writer.service import _put, _put_recv, _quantities, _recv, _send, _summary
+    from jarvise_trader_writer.service import (
+        _filter_played,
+        _played_symbols,
+        _put,
+        _put_recv,
+        _quantities,
+        _raw_resting,
+        _recv,
+        _send,
+        _summary,
+    )
 
     assert header_weight({"Other": "1", "X-MBX-USED-WEIGHT-1M": "4"}) == 4
     assert _send(None) is None
@@ -1014,5 +1039,16 @@ def test_defensive_parsers_and_prepare(tmp_path: Path, monkeypatch: pytest.Monke
     assert _prepare_dir(target) is False
     router = Router()
     service, _logs, _sleeps, _clock = _service(tmp_path, router)
-    service._note_success({"positions": None}, 1)
+    service._note_success({"positions": None}, "ok", 1, None, None)
     assert service._cadence == "fast"
+    assert _played_symbols([{"symbol": 1}, {"symbol": "  "}, {"symbol": "btcusdt"}]) == {"BTCUSDT"}
+    assert _filter_played(None, set()) is None
+    assert _raw_resting(
+        [
+            {"orderType": "LIMIT", "reduceOnly": False, "closePosition": True, "status": "NEW"},
+            {"orderType": "LIMIT", "reduceOnly": False, "closePosition": False, "status": "CANCELED"},
+            {"orderType": "LIMIT", "reduceOnly": False, "closePosition": False, "status": "NEW"},
+        ]
+    )
+    service._events.clear()
+    assert service._budget_wait_ms(1) == 60_000

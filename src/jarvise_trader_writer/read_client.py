@@ -20,6 +20,12 @@ from jarvise_trader.read_settings import catalog_int
 from jarvise_trader.settings import TraderSettings
 
 MS_PER_S = 1000
+# Non-tunable format bound. Used-weight and Retry-After are short decimal
+# integers. Eleven characters cannot be a real weight, and a longer Retry-After
+# is not a ban the catalog cap would not already cover. This also rejects
+# non-ASCII digits such as a superscript.
+_HEADER_DECIMAL_MAX_LEN = 10
+_WIDE_PATHS = frozenset({"/fapi/v1/symbolConfig", "/fapi/v1/leverageBracket"})
 
 _WEIGHT_KEYS = {
     "/fapi/v1/openOrders": "ACCOUNT_SNAPSHOT_WEIGHT_OPEN_ORDERS",
@@ -60,13 +66,23 @@ class TimedBody:
     used_weight: int | None
 
 
+class _DuplicateKey(ValueError):
+    """A JSON object repeated a member name."""
+
+
 class ReadFailure(Exception):
     """One GET failed. The message is a kind code, never a URL or a key."""
 
-    def __init__(self, kind: str, used_weight: int | None) -> None:
+    def __init__(
+        self,
+        kind: str,
+        used_weight: int | None,
+        retry_after_s: int | None = None,
+    ) -> None:
         super().__init__(kind)
         self.kind = kind
         self.used_weight = used_weight
+        self.retry_after_s = retry_after_s
 
 
 class HttpxGetTransport:
@@ -148,16 +164,15 @@ class SnapshotReader:
         used = header_weight(reply.headers)
         kind = _kind(reply.status, reply.body)
         if kind == "rate_limit":
-            raise ReadFailure("rate_limit", used) from None
+            raise ReadFailure("rate_limit", used, retry_after_seconds(reply.headers)) from None
         if kind != "ok":
             raise ReadFailure("failed", used) from None
-        parsed = _parsed(reply.body)
+        depth = catalog_int(self._settings, "ACCOUNT_SNAPSHOT_MAX_DEPTH")
+        parsed = _parsed(reply.body, depth)
         if parsed is None or not _shape_ok(parsed, expect):
             raise ReadFailure("failed", used) from None
-        if isinstance(parsed, list) and len(parsed) > catalog_int(
-            self._settings,
-            "ACCOUNT_SNAPSHOT_MAX_ROWS",
-        ):
+        cap_key = "ACCOUNT_SNAPSHOT_MAX_CONFIG_ROWS" if path in _WIDE_PATHS else "ACCOUNT_SNAPSHOT_MAX_ROWS"
+        if isinstance(parsed, list) and len(parsed) > catalog_int(self._settings, cap_key):
             raise ReadFailure("failed", used) from None
         return TimedBody(parsed, send_ms, recv_ms, used)
 
@@ -181,27 +196,24 @@ class SnapshotReader:
 
 
 def header_weight(headers: Mapping[str, str]) -> int | None:
-    """Return ``X-MBX-USED-WEIGHT-1M`` when it is a non-negative integer."""
-    found: str | None = None
-    for key, value in headers.items():
-        if key.lower() == "x-mbx-used-weight-1m":
-            found = value
-    if found is None:
-        return None
-    text = found.strip()
-    if text.startswith("+") or not text.isdigit():
-        return None
-    return int(text)
+    """Return ``X-MBX-USED-WEIGHT-1M`` when it is a short decimal integer."""
+    return _decimal_header(_header(headers, "x-mbx-used-weight-1m"))
+
+
+def retry_after_seconds(headers: Mapping[str, str]) -> int | None:
+    """Return a ``Retry-After`` delay in seconds. Invalid values are ignored."""
+    return _decimal_header(_header(headers, "retry-after"))
 
 
 def steady_cycle_weight(settings: TraderSettings) -> int:
-    """Weight of one warm data cycle: both order books twice, plus account, positions, config."""
+    """Weight of one warm data cycle, including leverage brackets."""
     return (
         2 * catalog_int(settings, "ACCOUNT_SNAPSHOT_WEIGHT_OPEN_ORDERS")
         + 2 * catalog_int(settings, "ACCOUNT_SNAPSHOT_WEIGHT_OPEN_ALGO_ORDERS")
         + catalog_int(settings, "ACCOUNT_SNAPSHOT_WEIGHT_ACCOUNT")
         + catalog_int(settings, "ACCOUNT_SNAPSHOT_WEIGHT_POSITION_RISK")
         + catalog_int(settings, "ACCOUNT_SNAPSHOT_WEIGHT_SYMBOL_CONFIG")
+        + catalog_int(settings, "ACCOUNT_SNAPSHOT_WEIGHT_LEVERAGE_BRACKET")
     )
 
 
@@ -225,16 +237,13 @@ def _kind(status: int, body: bytes) -> str:
     code = _error_code(body)
     if status in {418, 429} or code == -1003:
         return "rate_limit"
-    if status != 200 or code == -1021:
+    if status != 200 or code == -1021 or _is_error_object(body):
         return "failed"
     return "ok"
 
 
 def _error_code(body: bytes) -> int | None:
-    try:
-        parsed = json.loads(body.decode("utf-8"))
-    except (UnicodeError, json.JSONDecodeError):
-        return None
+    parsed = _read_json(body)
     if not isinstance(parsed, dict):
         return None
     code = parsed.get("code")
@@ -243,11 +252,98 @@ def _error_code(body: bytes) -> int | None:
     return code
 
 
-def _parsed(body: bytes) -> object | None:
+def _is_error_object(body: bytes) -> bool:
+    """True for a Binance ``{"code": <int>, "msg": <str>}`` body, including HTTP 200."""
+    parsed = _read_json(body)
+    if not isinstance(parsed, dict):
+        return False
+    code = parsed.get("code")
+    if isinstance(code, bool) or not isinstance(code, int):
+        return False
+    return isinstance(parsed.get("msg"), str)
+
+
+def _parsed(body: bytes, max_depth: int) -> object | None:
     try:
-        return json.loads(body.decode("utf-8"))
-    except (UnicodeError, json.JSONDecodeError):
+        text = body.decode("utf-8")
+    except UnicodeError:
         return None
+    if _nesting_exceeds(text, max_depth):
+        return None
+    try:
+        return _loads(text)
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        return None
+
+
+def _read_json(body: bytes) -> object | None:
+    try:
+        return _loads(body.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError, ValueError, RecursionError):
+        return None
+
+
+def _loads(text: str) -> object:
+    return json.loads(text, object_pairs_hook=_pairs, parse_constant=_reject_constant)
+
+
+def _reject_constant(_value: str) -> object:
+    raise ValueError
+
+
+def _pairs(items: list[tuple[str, object]]) -> dict[str, object]:
+    found: dict[str, object] = {}
+    for key, value in items:
+        if key in found:
+            raise _DuplicateKey
+        found[key] = value
+    return found
+
+
+def _header(headers: Mapping[str, str], name: str) -> str | None:
+    found: str | None = None
+    for key, value in headers.items():
+        if key.lower() == name:
+            found = value
+    return found
+
+
+def _decimal_header(value: str | None) -> int | None:
+    if value is None:
+        return None
+    text = value.strip()
+    if len(text) > _HEADER_DECIMAL_MAX_LEN or not text.isascii() or not text.isdecimal():
+        return None
+    return int(text)
+
+
+def _nesting_exceeds(text: str, limit: int) -> bool:
+    """True when bracket nesting exceeds ``limit``. Strings are not counted."""
+    depth = 0
+    in_string = False
+    escape = False
+    for ch in text:
+        if in_string:
+            if escape:
+                escape = False
+                continue
+            if ch == "\\":
+                escape = True
+                continue
+            if ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            continue
+        if ch in "{[":
+            depth += 1
+            if depth > limit:
+                return True
+            continue
+        if ch in "}]" and depth > 0:
+            depth -= 1
+    return False
 
 
 def _shape_ok(parsed: object, expect: str) -> bool:
