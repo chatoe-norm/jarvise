@@ -6,7 +6,7 @@ import socket
 
 import pytest
 
-from conftest import NetworkBlockedError
+from network_blocked import NetworkBlockedError
 
 # RFC 5737 TEST-NET-3 — never routed on the public Internet.
 _SENTINEL_IP = "203.0.113.1"

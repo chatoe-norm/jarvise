@@ -123,6 +123,19 @@ class PortfolioView:
 
 
 @dataclass(frozen=True, slots=True)
+class CoverageNote:
+    """Stop label for one fresh position. This is not a management action.
+
+    Directional advice stays on ``ManagementAction``. A market check that is
+    not ``ok``, or a missing 4h regime, still produces one of these notes.
+    """
+
+    symbol: str
+    label: str
+    warnings: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class ManagementAction:
     """Typed advice. ``text`` is produced only by ``suggest_management``."""
 
@@ -131,10 +144,14 @@ class ManagementAction:
     text: str
     stop: float | None = None
     reduce_pct: int | None = None
+    coverage: str = "uncovered"
+    warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.action not in _ACTIONS:
             raise ValueError("bad_action")
+        if self.coverage not in {"covered", "thin", "uncovered"}:
+            raise ValueError("bad_coverage")
 
 
 def pearson(left: Sequence[float], right: Sequence[float]) -> float | None:
@@ -368,25 +385,178 @@ def suggest_management(
     settings: TraderSettings,
     *,
     stale_symbols: Sequence[str] = (),
+    blocked_symbols: Sequence[str] = (),
+    atr_1h_by_symbol: Mapping[str, float] | None = None,
 ) -> tuple[ManagementAction, ...]:
     """One action per fresh position that has a usable 4h regime.
 
     Priority is early close (4h flipped), reduce (4h high vol, or 1h flipped),
-    tighten stop (at least 1R in favor, never wider), then hold. Open orders
-    on that position produce hold only. A stale position is omitted.
+    tighten stop (at least 1R in favor, never wider), then hold. A resting
+    entry on that symbol produces hold. A protective stop does not. Coverage
+    warnings stay on the action either way. A stale position is omitted.
+    ``blocked_symbols`` and a missing or unusable 4h regime get no directional
+    action. Their coverage labels are ``coverage_notes``.
     """
     require_settings(settings)
     stale = frozenset(stale_symbols)
+    blocked = frozenset(blocked_symbols)
+    atrs = {} if atr_1h_by_symbol is None else atr_1h_by_symbol
     reduce_pct = catalog_int(settings, "MANAGE_REDUCE_PCT")
     actions: list[ManagementAction] = []
     for position in sorted(positions, key=lambda item: item.symbol):
-        if position.symbol in stale:
+        if position.symbol in stale or position.symbol in blocked:
             continue
         four, one = _frames(regimes.get(position.symbol, ()))
         if four is None or not _usable(four):
             continue
-        actions.append(_advice(position, four, one, reduce_pct))
+        actions.append(_advice(position, four, one, reduce_pct, settings, atrs.get(position.symbol)))
     return tuple(actions)
+
+
+def coverage_notes(
+    positions: Sequence[AccountPosition],
+    settings: TraderSettings,
+    atr_1h_by_symbol: Mapping[str, float] | None = None,
+    *,
+    stale_symbols: Sequence[str] = (),
+    tick_size_by_symbol: Mapping[str, Decimal | float] | None = None,
+) -> tuple[CoverageNote, ...]:
+    """Label every fresh position, including ones with no usable 4h regime."""
+    require_settings(settings)
+    stale = frozenset(stale_symbols)
+    atrs = {} if atr_1h_by_symbol is None else atr_1h_by_symbol
+    ticks = {} if tick_size_by_symbol is None else tick_size_by_symbol
+    notes: list[CoverageNote] = []
+    for position in sorted(positions, key=lambda item: item.symbol):
+        if position.symbol in stale:
+            continue
+        label = coverage_label(
+            position,
+            settings,
+            atrs.get(position.symbol),
+            tick_size=ticks.get(position.symbol),
+        )
+        warnings = () if label == "covered" else (label,)
+        notes.append(CoverageNote(position.symbol, label, warnings))
+    return tuple(notes)
+
+
+def coverage_label(
+    position: AccountPosition,
+    settings: TraderSettings,
+    atr_1h: float | None,
+    *,
+    tick_size: Decimal | float | None = None,
+) -> str:
+    """Label one stop against liquidation. Missing proof is ``thin`` or ``uncovered``.
+
+    Exact snapshot prices are compared as ``Decimal``. A float on
+    ``AccountPosition`` is used only when the exact field is absent.
+    ATR at or below zero is unknown, so the label is ``thin``. When the tick
+    size is known, ``covered`` also requires a distance strictly greater than
+    ``STOP_LIQ_MIN_TICKS`` ticks. Both buffers at zero with an unknown tick
+    stay ``thin``.
+    """
+    require_settings(settings)
+    stop = _decimal_price(position.stop_exact, position.stop)
+    if stop is None or not position.stop_covered:
+        return "uncovered"
+    mark = _decimal_price(position.mark_exact, position.mark)
+    if mark is not None:
+        through = stop >= mark if position.side == "long" else stop <= mark
+        if through:
+            return "uncovered"
+    liquidation = _decimal_price(position.liquidation_exact, position.liquidation_price)
+    if liquidation is not None:
+        beyond = stop <= liquidation if position.side == "long" else stop >= liquidation
+        if beyond:
+            return "uncovered"
+    if liquidation is None or isinstance(atr_1h, bool) or not isinstance(atr_1h, (int, float)):
+        return "thin"
+    if not math.isfinite(float(atr_1h)) or float(atr_1h) <= 0:
+        return "thin"
+    percent = catalog_float(settings, "STOP_LIQ_BUFFER_PCT")
+    multiple = catalog_float(settings, "STOP_LIQ_BUFFER_ATR_MULT")
+    min_ticks = catalog_int(settings, "STOP_LIQ_MIN_TICKS")
+    return _coverage_gap(
+        liquidation,
+        stop,
+        Decimal(str(float(atr_1h))),
+        Decimal(str(percent)),
+        Decimal(str(multiple)),
+        _tick_size(tick_size),
+        min_ticks,
+    )
+
+
+def _decimal_price(exact: Decimal | None, fallback: float | None) -> Decimal | None:
+    """Prefer the snapshot decimal. Otherwise format the float that was stored."""
+    if exact is not None:
+        return exact
+    if fallback is None:
+        return None
+    return Decimal(str(fallback))
+
+
+def _tick_size(value: Decimal | float | None) -> Decimal | None:
+    """A positive tick, or None when the caller does not know one."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        number = value
+    elif isinstance(value, (int, float)) and math.isfinite(float(value)):
+        number = Decimal(str(value))
+    else:
+        return None
+    if not number.is_finite() or number <= 0:
+        return None
+    return number
+
+
+def _coverage_gap(
+    liquidation: Decimal,
+    stop: Decimal,
+    atr_1h: Decimal,
+    percent: Decimal,
+    multiple: Decimal,
+    tick: Decimal | None,
+    min_ticks: int,
+) -> str:
+    """Compare stop and liquidation with private exact arithmetic.
+
+    The caller's decimal context, including a precision of 2 or enabled
+    rounding traps, does not change the label and does not escape.
+    """
+    from jarvise_trader.account_snapshot import SnapshotNumberError, _exact_apply
+
+    hundred = Decimal(100)
+    tick_count = Decimal(min_ticks)
+    numbers = [liquidation, stop, atr_1h, percent, multiple, hundred, tick_count]
+    if tick is not None:
+        numbers.append(tick)
+
+    def _run() -> str:
+        percent_gap = liquidation * percent / hundred
+        atr_gap = multiple * atr_1h
+        buffer = percent_gap if percent_gap >= atr_gap else atr_gap
+        distance = abs(stop - liquidation)
+        if distance <= 0:
+            return "thin"
+        if tick is None:
+            if buffer == 0:
+                return "thin"
+            return "covered" if distance >= buffer else "thin"
+        floor = tick_count * tick
+        if distance <= floor:
+            return "thin"
+        if distance >= buffer:
+            return "covered"
+        return "thin"
+
+    try:
+        return _exact_apply(tuple(numbers), 28, _run)
+    except SnapshotNumberError:
+        return "thin"
 
 
 def _advice(
@@ -394,19 +564,23 @@ def _advice(
     four: TimeframeRegime,
     one: TimeframeRegime | None,
     reduce_pct: int,
+    settings: TraderSettings,
+    atr_1h: float | None,
 ) -> ManagementAction:
-    if position.has_open_orders:
-        return _action(position.symbol, "hold")
+    label = coverage_label(position, settings, atr_1h)
+    warnings = () if label == "covered" else (label,)
+    if position.has_resting_entry:
+        return _action(position.symbol, "hold", coverage=label, warnings=warnings)
     if _opposes(four.direction, position.side):
-        return _action(position.symbol, "early_close")
+        return _action(position.symbol, "early_close", coverage=label, warnings=warnings)
     if _agrees(four.direction, position.side) and four.high_vol:
-        return _action(position.symbol, "reduce", reduce_pct=reduce_pct)
+        return _action(position.symbol, "reduce", reduce_pct=reduce_pct, coverage=label, warnings=warnings)
     if _agrees(four.direction, position.side) and one is not None and _opposes(one.direction, position.side):
-        return _action(position.symbol, "reduce", reduce_pct=reduce_pct)
+        return _action(position.symbol, "reduce", reduce_pct=reduce_pct, coverage=label, warnings=warnings)
     tighter = _tighter_stop(position)
     if _agrees(four.direction, position.side) and tighter is not None:
-        return _action(position.symbol, "tighten_stop", stop=tighter)
-    return _action(position.symbol, "hold")
+        return _action(position.symbol, "tighten_stop", stop=tighter, coverage=label, warnings=warnings)
+    return _action(position.symbol, "hold", coverage=label, warnings=warnings)
 
 
 def _action(
@@ -415,6 +589,8 @@ def _action(
     *,
     stop: float | None = None,
     reduce_pct: int | None = None,
+    coverage: str = "uncovered",
+    warnings: tuple[str, ...] = (),
 ) -> ManagementAction:
     if kind == "hold":
         text = f"hold {symbol}"
@@ -424,7 +600,7 @@ def _action(
         text = f"reduce {symbol} by {reduce_pct} percent"
     else:
         text = f"early close {symbol}"
-    return ManagementAction(symbol, kind, text, stop, reduce_pct)
+    return ManagementAction(symbol, kind, text, stop, reduce_pct, coverage, warnings)
 
 
 def _tighter_stop(position: AccountPosition) -> float | None:

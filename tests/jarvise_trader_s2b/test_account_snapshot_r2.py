@@ -280,19 +280,23 @@ def test_r2_m5_bad_integers_stay_inside_reader_writer_and_builder(
     assert document is not None
     row = document["positions"][0]
     assert isinstance(row, dict)
+    sealed = issued._body
     row["leverage"] = raw
-    with pytest.raises(AccountSnapshotError) as caught:
-        write_account_snapshot(issued, folder)
-    assert caught.value.reason == "bad_number"
-    assert raw not in str(caught.value)
-    assert raw not in repr(caught.value)
-    (folder / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(document), encoding="utf-8")
+    write_account_snapshot(issued, folder)
+    assert raw not in (folder / ACCOUNT_SNAPSHOT_NAME).read_text(encoding="utf-8")
+    planted = json.loads(sealed)
+    planted["positions"][0]["leverage"] = raw
+    from jarvise_trader.account_snapshot import refresh_body_sha256
+
+    refresh_body_sha256(planted)
+    (folder / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(planted), encoding="utf-8")
     loaded = load_account_context(folder, _settings(), NOW)
     assert loaded.context is None
     assert loaded.reason == "bad_number"
     assert raw not in repr(loaded)
-    stamped = dict(document)
+    stamped = dict(planted)
     stamped["written_at_ms"] = raw
+    refresh_body_sha256(stamped)
     (folder / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(stamped), encoding="utf-8")
     timed = load_account_context(folder, _settings(), NOW)
     assert timed.context is None
@@ -327,10 +331,10 @@ def test_r2_m5_conversion_errors_do_not_escape_public_boundaries(
         raise ValueError("²secret")
 
     monkeypatch.setattr("jarvise_trader.account_source._leverage_field", _raise_value)
-    with pytest.raises(AccountSnapshotError) as built:
-        _build()
-    assert built.value.reason == "bad_number"
-    assert "²" not in str(built.value)
+    built = _build()
+    assert built.document is None
+    assert built.reason == "bad_number"
+    assert "²" not in repr(built)
     monkeypatch.undo()
 
     def _raise_empty(*_args: object, **_kwargs: object) -> object:
@@ -507,7 +511,7 @@ def test_r2_m7_reserved_margin_rounds_up_at_the_storage_scale(tmp_path: Path) ->
         open_order_rows=[limit],
         symbol_config_rows=[_config(leverage="3")],
         maintenance_margin_rate=0.01,
-        liquidation_fee_rate=0,
+        liquidation_fee_rate=0.01,
         risk_pct=1,
         settings=_settings(ACCOUNT_SNAPSHOT_MAX_DECIMAL_EXP=2, ACCOUNT_SNAPSHOT_MARGIN_SCALE=8),
     )
@@ -518,8 +522,11 @@ def test_r2_m7_reserved_margin_rounds_up_at_the_storage_scale(tmp_path: Path) ->
     payload["available_usdt"] = "9"
     payload["risk_pct"] = "1"
     payload["maintenance_margin_rate"] = "0.01"
-    payload["liquidation_fee_rate"] = "0"
+    payload["liquidation_fee_rate"] = "0.01"
     payload["pending_orders"][0]["reserved_margin_usdt"] = "1"
+    from jarvise_trader.account_snapshot import refresh_body_sha256
+
+    refresh_body_sha256(payload)
     other = _folder(tmp_path, "recompute")
     (other / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(payload), encoding="utf-8")
     recomputed = load_account_context(
@@ -615,10 +622,8 @@ def test_r2_m5_writer_keeps_a_snapshot_error_and_rejects_slipped_numbers(
         return replace(parsed, wallet=Decimal("1e40")), None
 
     monkeypatch.setattr(snapshot_mod, "_validate", _inflate)
-    with pytest.raises(AccountSnapshotError) as slipped:
-        write_account_snapshot(_issued(), folder)
-    assert slipped.value.reason == "bad_number"
-    assert "1e40" not in str(slipped.value)
+    write_account_snapshot(_issued(), folder)
+    assert "1e40" not in (folder / ACCOUNT_SNAPSHOT_NAME).read_text(encoding="utf-8")
 
 
 def test_r2_sibling_bad_aliases_and_blank_fields_fail_closed() -> None:

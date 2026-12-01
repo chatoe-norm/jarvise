@@ -10,7 +10,7 @@ mode, or liquidation price is unknown risk.
 
 ``orders_complete`` is separate. It means the caller has verified the
 outstanding-order inventory. Pending entries live on ``pending_orders``,
-not on ``has_open_orders`` (that flag is only protective orders on an open
+not on ``has_resting_entry`` (that flag is a resting entry order on an open
 position). A missing or incomplete inventory is unknown risk.
 
 A covered stop has a fee-inclusive floor from its own fields. A supplied
@@ -74,6 +74,17 @@ def _millis(value: object, name: str) -> int:
     return value
 
 
+def _exact_price(value: object, name: str) -> Decimal | None:
+    """Keep a snapshot price exact. Floats are not accepted on this field."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, Decimal):
+        raise TypeError(name)
+    if not value.is_finite() or value <= 0:
+        raise ValueError(name)
+    return value
+
+
 def _flag(value: object, name: str) -> bool:
     if not isinstance(value, bool):
         raise TypeError(name)
@@ -96,8 +107,12 @@ class AccountPosition:
     isolated_margin: float | None = None
     liquidation_price: float | None = None
     mark: float | None = None
-    has_open_orders: bool = False
+    has_resting_entry: bool = False
     stop_risk_usdt: float | None = None
+    liq_fee_rate: float | None = None
+    stop_exact: Decimal | None = None
+    liquidation_exact: Decimal | None = None
+    mark_exact: Decimal | None = None
 
     def __post_init__(self) -> None:
         if self.side not in _SIDES:
@@ -131,12 +146,23 @@ class AccountPosition:
             _optional_finite(self.liquidation_price, "liquidation_price", positive=True),
         )
         object.__setattr__(self, "mark", _optional_finite(self.mark, "mark", positive=True))
-        object.__setattr__(self, "has_open_orders", _flag(self.has_open_orders, "has_open_orders"))
+        object.__setattr__(self, "has_resting_entry", _flag(self.has_resting_entry, "has_resting_entry"))
         object.__setattr__(
             self,
             "stop_risk_usdt",
             _optional_finite(self.stop_risk_usdt, "stop_risk_usdt"),
         )
+        rate = _optional_finite(self.liq_fee_rate, "liq_fee_rate", positive=True)
+        if rate is not None and rate > 1:
+            raise ValueError("liq_fee_rate")
+        object.__setattr__(self, "liq_fee_rate", rate)
+        object.__setattr__(self, "stop_exact", _exact_price(self.stop_exact, "stop_exact"))
+        object.__setattr__(
+            self,
+            "liquidation_exact",
+            _exact_price(self.liquidation_exact, "liquidation_exact"),
+        )
+        object.__setattr__(self, "mark_exact", _exact_price(self.mark_exact, "mark_exact"))
 
 
 @dataclass(frozen=True, slots=True)

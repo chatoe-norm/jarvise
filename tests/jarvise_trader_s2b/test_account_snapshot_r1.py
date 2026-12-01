@@ -50,6 +50,10 @@ def _raw(folder: Path) -> dict[str, object]:
 
 
 def _put(folder: Path, payload: object) -> None:
+    if isinstance(payload, dict) and "body_sha256" in payload:
+        from jarvise_trader.account_snapshot import refresh_body_sha256
+
+        refresh_body_sha256(payload)
     (folder / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(payload), encoding="utf-8")
 
 
@@ -119,7 +123,7 @@ def test_r1_h1_triggerless_close_position_does_not_promote_a_partial_stop(tmp_pa
     assert loaded.context.complete is False
     assert loaded.context.positions[0].stop is None
     assert loaded.context.positions[0].stop_covered is False
-    assert loaded.context.positions[0].has_open_orders is False
+    assert loaded.context.positions[0].has_resting_entry is False
 
 
 def test_r1_h2_exact_duplicate_counts_once_and_ids_are_not_persisted() -> None:
@@ -417,6 +421,7 @@ def test_r1_m6_ancestor_and_final_symlinks_are_refused(tmp_path: Path) -> None:
     assert not any(path.name.endswith(".tmp") for path in folder.iterdir())
 
 
+@pytest.mark.raw_reader
 def test_r1_m6_symlink_swap_and_short_read_fail_closed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -450,9 +455,13 @@ def test_r1_m6_symlink_swap_and_short_read_fail_closed(
         return real_read(fd, size)
 
     monkeypatch.setattr(os, "read", _grow)
-    loaded = load_account_context(grown, _settings(), NOW)
-    assert loaded.reason == "too_large"
-    assert loaded.context is None
+    grown.chmod(0o555)
+    try:
+        loaded = load_account_context(grown, _settings(), NOW)
+        assert loaded.reason == "too_large"
+        assert loaded.context is None
+    finally:
+        grown.chmod(0o755)
 
 
 def test_r1_m6_missing_flag_relative_dir_and_non_regular_fail_closed(
@@ -462,9 +471,10 @@ def test_r1_m6_missing_flag_relative_dir_and_non_regular_fail_closed(
     folder = _folder(tmp_path)
     monkeypatch.chdir(tmp_path)
     relative = Path("book")
-    write_account_snapshot(_issued(), relative)
-    loaded = load_account_context(relative, _settings(), NOW)
-    assert loaded.context is not None
+    with pytest.raises(AccountSnapshotError, match="bad_path"):
+        write_account_snapshot(_issued(), relative)
+    assert load_account_context(relative, _settings(), NOW).reason == "bad_path"
+    relative = folder
     monkeypatch.setattr("jarvise_trader.account_snapshot._os_flag", lambda _name: None)
     refused = load_account_context(relative, _settings(), NOW)
     assert refused.reason == "unsupported"
@@ -628,17 +638,19 @@ def test_r1_m4_m6_m7_remaining_fail_closed_edges(tmp_path: Path, monkeypatch: py
         nested = {"k": nested}
     deep_wallet = _issued()
     assert deep_wallet.document is not None
+    sealed_wallet = deep_wallet._body
     deep_wallet.document["wallet_usdt"] = nested
-    with pytest.raises(AccountSnapshotError, match="bad_document"):
-        write_account_snapshot(deep_wallet, folder)
+    write_account_snapshot(deep_wallet, folder)
+    assert (folder / ACCOUNT_SNAPSHOT_NAME).read_bytes() == sealed_wallet
     listed: object = "x"
     for _ in range(10):
         listed = [listed]
     deep_rows = _issued()
     assert deep_rows.document is not None
+    sealed_rows = deep_rows._body
     deep_rows.document["positions"] = listed
-    with pytest.raises(AccountSnapshotError, match="bad_document"):
-        write_account_snapshot(deep_rows, folder)
+    write_account_snapshot(deep_rows, folder)
+    assert (folder / ACCOUNT_SNAPSHOT_NAME).read_bytes() == sealed_rows
     _save(folder, _issued())
     payload = _raw(folder)
     payload["as_of_ms"] = NOW + 1_000
@@ -722,14 +734,14 @@ def test_r1_m4_m6_m7_remaining_fail_closed_edges(tmp_path: Path, monkeypatch: py
     def _raise_read(*_args: object, **_kwargs: object) -> object:
         raise AccountSnapshotError("unsupported")
 
-    monkeypatch.setattr("jarvise_trader.account_snapshot._read_snapshot", _raise_read)
+    monkeypatch.setattr("jarvise_trader.account_snapshot._read_named", _raise_read)
     assert load_account_context(folder, _settings(), NOW).reason == "unsupported"
     monkeypatch.undo()
 
     def _raise_bytes(*_args: object, **_kwargs: object) -> object:
         raise SnapshotNumberError
 
-    monkeypatch.setattr("jarvise_trader.account_snapshot._canonical_bytes", _raise_bytes)
+    monkeypatch.setattr("jarvise_trader.account_snapshot._check_digest", _raise_bytes)
     with pytest.raises(AccountSnapshotError, match="bad_number"):
         write_account_snapshot(_issued(), folder)
     monkeypatch.undo()
@@ -751,11 +763,17 @@ def test_r1_l8_coin_trend_import_does_not_load_snapshot_modules() -> None:
         "import jarvise_trader\n"
         "assert callable(jarvise_trader.load_account_context)\n"
     )
+    import jarvise_trader as trader_pkg
+
+    root = str(Path(trader_pkg.__file__).resolve().parents[1])
+    inherited = os.environ.get("PYTHONPATH")
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([root, *filter(None, [inherited])])}
     completed = subprocess.run(
         [sys.executable, "-c", script],
         check=False,
         capture_output=True,
         text=True,
+        env=env,
     )
     assert completed.returncode == 0, completed.stderr
     import jarvise_trader

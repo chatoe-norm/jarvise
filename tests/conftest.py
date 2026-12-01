@@ -13,14 +13,7 @@ import pytest
 from jarvise_assist import partner_fx as fx
 from jarvise_assist import partner_kyc as pk
 from jarvise_assist import partner_store as ps
-
-
-class NetworkBlockedError(ConnectionRefusedError):
-    """Raised when a test accidentally opens a non-loopback socket.
-
-    Subclasses ConnectionRefusedError (an OSError) so urllib/httpx wrap it like a
-    real refused connection (URLError), matching Hermes gateway error handling.
-    """
+from network_blocked import NetworkBlockedError
 
 
 def _is_loopback_host(host: object) -> bool:
@@ -220,3 +213,10 @@ _OPERATOR_DEFAULT_ENV = (
 def _clear_operator_registration_and_isolation_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in _OPERATOR_DEFAULT_ENV:
         monkeypatch.delenv(name, raising=False)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "raw_reader: load account snapshots without making the directory read-only",
+    )

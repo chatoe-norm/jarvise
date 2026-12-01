@@ -17,17 +17,20 @@ or analyze flags, and it never reads API keys.
 
 | kind | min / max mean |
 | --- | --- |
-| int, float | inclusive numeric bounds |
+| int, float | inclusive numeric bounds, unless ``exclusive_minimum`` |
 | enum | allowed tokens; min and max are empty |
 | clock | ``00:00`` .. ``23:59`` |
 | model, token, hostport | length bounds; hostport also requires port 1..65535 |
 | csv_* | item count; numeric csv kinds also have per-item bounds |
+| path | an absolute path with no ``..`` segment |
+| symbol_rate_map | ``SYMBOL=rate`` pairs; each rate is above 0 and at most 0.1 |
 """
 
 from __future__ import annotations
 
 import logging
 import math
+import posixpath
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -174,6 +177,8 @@ def _parse_number(text: str, spec: SettingSpec, *, as_int: bool) -> object:
     low, high = _numeric_bounds(spec)
     if value < low or value > high:
         return _Bad("out_of_range")
+    if spec.exclusive_minimum and value <= low:
+        return _Bad("out_of_range")
     return value
 
 
@@ -252,7 +257,55 @@ def _parse(spec: SettingSpec, text: str) -> object:
         if any(re.fullmatch(r"[A-Z0-9]{2,20}", part) is None for part in parts):
             return _Bad("bad_csv")
         return _finish_csv(parts, spec)
+    if spec.kind == "path":
+        return _parse_path(text)
+    if spec.kind == "symbol_rate_map":
+        return _parse_rate_map(text, spec)
     return _Bad("bad_token")
+
+
+def _parse_path(text: str) -> str | _Bad:
+    """Accept one absolute path. Relative paths and ``..`` fall back."""
+    if "\x00" in text or not text.startswith("/") or text.endswith("/"):
+        return _Bad("bad_path")
+    if text != posixpath.normpath(text) or ".." in text.split("/"):
+        return _Bad("bad_path")
+    return text
+
+
+def _parse_rate_map(text: str, spec: SettingSpec) -> tuple[tuple[str, float], ...] | _Bad:
+    """Parse ``BTCUSDT=0.0125,ETHUSDT=0.02``. Each rate is above 0 and at most 0.1."""
+    parts = _parts(text)
+    if isinstance(parts, _Bad):
+        return parts
+    rows: list[tuple[str, float]] = []
+    seen: set[str] = set()
+    for part in parts:
+        symbol, separator, raw = part.partition("=")
+        if separator == "" or re.fullmatch(r"[A-Z0-9]{2,20}", symbol) is None:
+            return _Bad("bad_csv")
+        if symbol in seen:
+            return _Bad("duplicate")
+        if re.search(r"nan|inf", raw, flags=re.IGNORECASE):
+            return _Bad("non_finite")
+        try:
+            rate = float(raw)
+        except (ValueError, OverflowError):
+            return _Bad("bad_float")
+        if not math.isfinite(rate):
+            return _Bad("non_finite")
+        low = spec.item_min
+        high = spec.item_max
+        if not isinstance(low, (int, float)) or not isinstance(high, (int, float)):
+            return _Bad("bad_csv")
+        if rate <= low or rate > high:
+            return _Bad("out_of_range")
+        seen.add(symbol)
+        rows.append((symbol, rate))
+    finished = _finish_csv(rows, spec)
+    if isinstance(finished, _Bad):
+        return finished
+    return tuple(rows)
 
 
 def _log_catalog(resolved: Mapping[str, object]) -> None:

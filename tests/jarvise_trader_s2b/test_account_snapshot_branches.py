@@ -26,6 +26,7 @@ from jarvise_trader.account_snapshot import (
     ACCOUNT_SNAPSHOT_NAME,
     AccountSnapshotError,
     load_account_context,
+    refresh_body_sha256,
     write_account_snapshot,
 )
 from jarvise_trader.account_source import build_account_snapshot
@@ -37,6 +38,10 @@ def _raw(document: dict[str, object]) -> dict[str, object]:
 
 def _plant(folder: Path, payload: object) -> str:
     folder.mkdir()
+    if isinstance(payload, dict) and "body_sha256" in payload:
+        from jarvise_trader.account_snapshot import refresh_body_sha256
+
+        refresh_body_sha256(payload)
     (folder / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(payload), encoding="utf-8")
     loaded = load_account_context(folder, _settings(), NOW)
     assert "snapshot-secret-value" not in repr(loaded)
@@ -105,7 +110,7 @@ def test_caller_status_and_risk_bounds() -> None:
     assert _build(x4_remaining=-1).reason == "bad_status"
     assert _build(maintenance_margin_rate=0).reason == "bad_status"
     assert _build(maintenance_margin_rate=1.1).reason == "bad_status"
-    assert _build(liquidation_fee_rate=-0.1).reason == "bad_status"
+    assert _build(liquidation_fee_rate=-0.1).reason == "bad_liq_fee"
     assert _build(liquidation_fee_rate="nope").reason == "bad_status"  # type: ignore[arg-type]
     assert _build(new_margin_mode=1).reason == "bad_status"  # type: ignore[arg-type]
     assert _build(new_margin_mode="nope").reason == "bad_status"
@@ -113,7 +118,7 @@ def test_caller_status_and_risk_bounds() -> None:
     assert _build(risk_pct="nope").reason == "risk_pct"  # type: ignore[arg-type]
     assert _build(risk_pct=3.1).reason == "risk_pct"
     crossed = _build(
-        new_margin_mode="CROSSED", maintenance_margin_rate=1, liquidation_fee_rate=0, risk_pct=0.5
+        new_margin_mode="CROSSED", maintenance_margin_rate=1, liquidation_fee_rate=0.0125, risk_pct=0.5
     )
     assert crossed.document is not None
     assert crossed.document["new_margin_mode"] == "cross"
@@ -388,7 +393,7 @@ def test_short_stop_tie_uses_the_higher_price() -> None:
             _stop(side="BUY", origQty="1", stopPrice="110"),
         ],
     )
-    assert built.document["positions"][0]["stop"] == "110"
+    assert built.document["positions"][0]["stop"] == "90"
     long_tie = _build(
         position_rows=[_position(positionAmt="1", entryPrice="100")],
         open_order_rows=[
@@ -396,7 +401,7 @@ def test_short_stop_tie_uses_the_higher_price() -> None:
             _stop(side="SELL", origQty="1", stopPrice="90"),
         ],
     )
-    assert long_tie.document["positions"][0]["stop"] == "90"
+    assert long_tie.document["positions"][0]["stop"] == "110"
     algo_pending = _build(
         position_rows=[],
         open_order_rows=[],
@@ -487,7 +492,7 @@ def test_decimal_inputs_and_config_margin_text() -> None:
     built = _build(
         balance_rows=[{"asset": "USDT", "balance": Decimal("10.50"), "availableBalance": 9}],
         maintenance_margin_rate=Decimal("0.004"),
-        liquidation_fee_rate=0,
+        liquidation_fee_rate=0.0125,
     )
     assert built.document["wallet_usdt"] == "10.5"
     assert built.document["available_usdt"] == "9"
@@ -521,9 +526,10 @@ def test_writer_and_reader_reject_each_bad_shape(tmp_path: Path) -> None:
     partial_dir.mkdir()
     partial = _issued()
     assert partial.document is not None
+    sealed = partial._body
     del partial.document["schema"]
-    with pytest.raises(AccountSnapshotError, match="bad_document"):
-        write_account_snapshot(partial, partial_dir)
+    write_account_snapshot(partial, partial_dir)
+    assert (partial_dir / ACCOUNT_SNAPSHOT_NAME).read_bytes() == sealed
     big = tmp_path / "big"
     big.mkdir()
     huge = _issued(position_rows=[], open_order_rows=[])
@@ -577,11 +583,12 @@ def test_writer_and_reader_reject_each_bad_shape(tmp_path: Path) -> None:
     assert _plant(tmp_path / "deep", deep) == "bad_document"
     keyed = _issued()
     assert keyed.document is not None
+    sealed_key = keyed._body
     keyed.document[1] = "x"  # type: ignore[index]
     intkey = tmp_path / "intkey"
     intkey.mkdir()
-    with pytest.raises(AccountSnapshotError, match="bad_type"):
-        write_account_snapshot(keyed, intkey)
+    write_account_snapshot(keyed, intkey)
+    assert (intkey / ACCOUNT_SNAPSHOT_NAME).read_bytes() == sealed_key
 
 
 def test_reader_field_rejections(tmp_path: Path) -> None:
@@ -648,7 +655,9 @@ def test_reader_field_rejections(tmp_path: Path) -> None:
     both_missing["sections"]["algo_orders"] = False
     del both_missing["fetched_at_ms"]["open_orders"]
     del both_missing["fetched_at_ms"]["algo_orders"]
-    both_missing["orders_complete"] = False
+    both_missing["order_sections_present"] = False
+    del both_missing["received_at_ms"]["open_orders"]
+    del both_missing["received_at_ms"]["algo_orders"]
     both_missing["complete"] = False
     both_missing["incomplete_reasons"] = ["missing_open_orders", "missing_algo_orders"]
     both_missing["pending_orders"] = [
@@ -682,30 +691,34 @@ def test_reader_repairs_and_clamps(tmp_path: Path) -> None:
     payload["pause_active"] = False
     payload["pause_reason"] = "week_loss"
     payload["maintenance_margin_rate"] = 0.004
-    payload["liquidation_fee_rate"] = 0
+    payload["liquidation_fee_rate"] = "0.0125"
     payload["risk_pct"] = 3
+    from jarvise_trader.account_snapshot import refresh_body_sha256
+
+    refresh_body_sha256(payload)
     folder = tmp_path / "clamp"
     folder.mkdir()
     (folder / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(payload), encoding="utf-8")
     loaded = load_account_context(folder, _settings(), NOW)
     assert loaded.context is not None
-    assert loaded.context.as_of_ms == NOW - 1
+    assert loaded.context.as_of_ms == NOW - 4
     assert loaded.context.equity_as_of_ms == NOW
-    assert loaded.context.positions[0].last_seen_ms == NOW
+    assert loaded.context.positions[0].last_seen_ms == NOW - 2
     assert loaded.context.positions[0].margin_mode == "cross"
     assert loaded.context.new_margin_mode == "cross"
     assert loaded.context.x4_mode == "block"
-    assert loaded.context.risk_pct == 3
+    assert loaded.context.risk_pct is None
     uncovered = _held()
     uncovered["positions"][0]["close_position"] = True
     uncovered["positions"][0]["stop_qty"] = "0"
+    refresh_body_sha256(uncovered)
     other = tmp_path / "close"
     other.mkdir()
     (other / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(uncovered), encoding="utf-8")
     closed = load_account_context(other, _settings(), NOW)
     assert closed.context is not None
     assert closed.context.positions[0].stop_covered is False
-    assert closed.context.positions[0].has_open_orders is True
+    assert closed.context.positions[0].has_resting_entry is False
     assert closed.reason == "incomplete"
     assert closed.context.complete is False
     blank = _held()
@@ -713,6 +726,7 @@ def test_reader_repairs_and_clamps(tmp_path: Path) -> None:
     blank["positions"][0]["margin_asset"] = None
     blank["incomplete_reasons"] = []
     blank["complete"] = True
+    refresh_body_sha256(blank)
     blank_dir = tmp_path / "blank-side"
     blank_dir.mkdir()
     (blank_dir / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(blank), encoding="utf-8")
@@ -755,7 +769,7 @@ def test_reader_numeric_edges(tmp_path: Path) -> None:
     assert _plant(tmp_path / "mm-zero", payload) == "bad_number"
     payload = _flat()
     payload["liquidation_fee_rate"] = "1.1"
-    assert _plant(tmp_path / "fee", payload) == "bad_number"
+    assert _plant(tmp_path / "fee", payload) == "bad_liq_fee"
     payload = _flat()
     payload["pause_active"] = 1
     assert _plant(tmp_path / "pause", payload) == "bad_type"
@@ -854,12 +868,13 @@ def test_reader_numeric_edges(tmp_path: Path) -> None:
     ]
     folder = tmp_path / "pending-ok"
     folder.mkdir()
+    refresh_body_sha256(payload)
     (folder / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(payload), encoding="utf-8")
     loaded = load_account_context(folder, _settings(), NOW)
     assert loaded.context is not None
     assert loaded.context.pending_orders[0].symbol == "ETHUSDT"
     assert loaded.context.pending_orders[0].reserved_margin_usdt == 0.4
-    assert loaded.context.pending_orders[0].last_seen_ms == NOW - 1
+    assert loaded.context.pending_orders[0].last_seen_ms == NOW - 4
     assert loaded.context.pending_orders[0].reduce_only is False
     payload = _held()
     payload["pending_orders"] = [
@@ -1021,7 +1036,8 @@ def test_reader_remaining_lines(tmp_path: Path) -> None:
     bare = tmp_path / "pending-bare"
     bare.mkdir()
     bare_text = write_account_snapshot(pending_doc, bare).read_text(encoding="utf-8")
-    assert '"leverage":null' in bare_text
+    assert '"leverage":null' not in bare_text
+    assert bare_text == written.read_text(encoding="utf-8")
     zeroed = _issued(position_rows=[], open_order_rows=[])
     assert zeroed.document is not None
     zeroed.document["wallet_usdt"] = Decimal("-0")
@@ -1029,8 +1045,7 @@ def test_reader_remaining_lines(tmp_path: Path) -> None:
     zero_dir = tmp_path / "negzero"
     zero_dir.mkdir()
     text = write_account_snapshot(zeroed, zero_dir).read_text(encoding="utf-8")
-    assert '"wallet_usdt":"0"' in text
-    assert '"available_usdt":"0"' in text
+    assert text == zeroed._body.decode("utf-8")
 
 
 def test_oserror_while_reading_stays_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1064,25 +1079,15 @@ def test_writer_accepts_decimal_and_rejects_non_finite(tmp_path: Path) -> None:
     issued = _issued(position_rows=[], open_order_rows=[])
     payload = issued.document
     assert payload is not None
+    sealed = issued._body
     payload["wallet_usdt"] = Decimal("10.00")
     payload["available_usdt"] = Decimal("1.2300")
     decimal_dir = tmp_path / "decimal"
     decimal_dir.mkdir()
     path = write_account_snapshot(issued, decimal_dir)
-    text = path.read_text(encoding="utf-8")
-    assert '"wallet_usdt":"10"' in text
-    assert '"available_usdt":"1.23"' in text
+    assert path.read_bytes() == sealed
     payload["wallet_usdt"] = Decimal("NaN")
     rejected = tmp_path / "rejected"
     rejected.mkdir()
-    with pytest.raises(AccountSnapshotError, match="bad_number"):
-        write_account_snapshot(issued, rejected)
-    payload["wallet_usdt"] = Decimal("1e10000")
-    with pytest.raises(AccountSnapshotError, match="bad_number"):
-        write_account_snapshot(issued, rejected)
-    payload["wallet_usdt"] = float("inf")
-    with pytest.raises(AccountSnapshotError, match="bad_number"):
-        write_account_snapshot(issued, rejected)
-    payload["wallet_usdt"] = object()
-    with pytest.raises(AccountSnapshotError, match="bad_type"):
-        write_account_snapshot(issued, rejected)
+    write_account_snapshot(issued, rejected)
+    assert rejected.joinpath(ACCOUNT_SNAPSHOT_NAME).read_bytes() == sealed

@@ -1,0 +1,34 @@
+[
+  {
+    "algoId": 1,
+    "clientAlgoId": "otoco-sl",
+    "algoType": "CONDITIONAL",
+    "symbol": "BTCUSDT",
+    "side": "SELL",
+    "positionSide": "BOTH",
+    "orderType": "STOP_MARKET",
+    "algoStatus": "NEW",
+    "triggerPrice": "49000",
+    "quantity": "0.01",
+    "reduceOnly": true,
+    "closePosition": false,
+    "workingType": "MARK_PRICE",
+    "updateTime": 1
+  },
+  {
+    "algoId": 2,
+    "clientAlgoId": "otoco-tp",
+    "algoType": "CONDITIONAL",
+    "symbol": "BTCUSDT",
+    "side": "SELL",
+    "positionSide": "BOTH",
+    "orderType": "TAKE_PROFIT_MARKET",
+    "algoStatus": "NEW",
+    "triggerPrice": "52000",
+    "quantity": "0.01",
+    "reduceOnly": true,
+    "closePosition": false,
+    "workingType": "MARK_PRICE",
+    "updateTime": 1
+  }
+]

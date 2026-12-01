@@ -253,7 +253,7 @@ def test_r6_m2_partial_stop_is_not_full_cover(tmp_path: Path, prec: int) -> None
         assert position["stop_qty"] == "0.014"
         assert context.positions[0].stop_covered is False
         assert verdict.sizeable is False
-        assert verdict.reason == "unknown_risk"
+        assert verdict.reason == "incomplete"
         stored = (tmp_path / "partial" / ACCOUNT_SNAPSHOT_NAME).read_text(encoding="utf-8")
         assert '"qty":"0.0144"' in stored
 
@@ -284,7 +284,7 @@ def test_r6_m2_negative_position_keeps_exact_quantity(tmp_path: Path, prec: int)
         document, context, verdict = _flow(
             tmp_path,
             "short",
-            position_rows=[_position(positionAmt="-0.0144")],
+            position_rows=[_position(positionAmt="-0.0144", markPrice="40000", liquidationPrice="60000")],
             open_order_rows=[_stop(side="BUY", origQty="0.0144", orderId=97021)],
             algo_order_rows=[],
         )
@@ -363,12 +363,14 @@ def test_r6_m2_multi_stop_sum_stays_exact(tmp_path: Path, prec: int) -> None:
             algo_order_rows=[],
         )
         assert _position_row(covered)["qty"] == "1.0004"
-        assert _position_row(covered)["stop_qty"] == "1.0004"
-        assert _position_row(covered)["stop"] == "47000"
-        assert covered_context.positions[0].stop_covered is True
-        assert covered_verdict.sizeable is True
+        assert _position_row(covered)["stop"] == "49000"
+        assert _position_row(covered)["stop_qty"] == "0.5002"
+        assert "stop_partial_qty" in covered["incomplete_reasons"]
+        assert covered_context.positions[0].stop_covered is False
+        assert covered_verdict.sizeable is False
         assert _position_row(short)["qty"] == "1.0004"
-        assert _position_row(short)["stop_qty"] == "1.0003"
+        assert _position_row(short)["stop"] == "49000"
+        assert _position_row(short)["stop_qty"] == "0.5001"
         assert short_context.positions[0].stop_covered is False
         assert short_verdict.sizeable is False
 
@@ -389,7 +391,7 @@ def test_r6_m2_stop_distance_stays_exact(tmp_path: Path, prec: int) -> None:
         )
         position = _position_row(document)
         assert position["stop"] == "1000.4"
-        assert position["stop_qty"] == "2"
+        assert position["stop_qty"] == "1"
 
 
 @pytest.mark.parametrize("prec", [2, 3])

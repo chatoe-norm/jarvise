@@ -275,7 +275,7 @@ def test_r8_m2_blank_liquidation_price_publishes_nothing() -> None:
         (NOW - 1, NOW, NOW, False),
         (NOW, NOW, NOW, False),
         (NOW, NOW - 1, NOW, False),
-        (NOW, NOW - 1, NOW - 1, True),
+        (NOW - 1, NOW - 2, NOW - 2, True),
     ],
     ids=["before", "equal", "equal-to-later-order", "orders-first"],
 )
@@ -316,6 +316,9 @@ def test_r8_m1_reader_recomputes_positions_before_orders(tmp_path: Path) -> None
     payload = json.loads(json.dumps(document))
     payload["incomplete_reasons"] = [item for item in payload["incomplete_reasons"] if item != "order_window"]
     payload["complete"] = True
+    from jarvise_trader.account_snapshot import refresh_body_sha256
+
+    refresh_body_sha256(payload)
     folder = tmp_path / "planted"
     folder.mkdir()
     (folder / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(payload), encoding="utf-8")
@@ -325,12 +328,12 @@ def test_r8_m1_reader_recomputes_positions_before_orders(tmp_path: Path) -> None
     assert assess_account(loaded.context, _settings(), NOW).reason == "incomplete"
 
 
-def test_r8_m1_second_read_keeps_an_inclusive_position_window(tmp_path: Path) -> None:
+def test_r8_m1_second_read_keeps_a_strict_position_window(tmp_path: Path) -> None:
     stop = _stop(orderId=98201)
     base = NOW - 200
     document, _context, verdict = _flow(
         tmp_path,
-        "inclusive",
+        "strict",
         open_order_rows=[stop],
         algo_order_rows=[],
         open_order_rows_after=[stop],
@@ -338,11 +341,11 @@ def test_r8_m1_second_read_keeps_an_inclusive_position_window(tmp_path: Path) ->
         open_orders_after_ms=base + 100,
         algo_orders_after_ms=base + 100,
         fetched_at_ms=_times(
-            balance=base,
+            balance=base + 100,
             open_orders=base,
             algo_orders=base,
-            positions=base,
-            symbol_config=base,
+            positions=base + 50,
+            symbol_config=base + 100,
         ),
     )
     assert "order_window" not in document["incomplete_reasons"]

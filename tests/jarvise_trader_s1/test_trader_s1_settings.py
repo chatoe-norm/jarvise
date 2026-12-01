@@ -175,7 +175,7 @@ def test_catalog_default_matches_locked_table(key: str) -> None:
 def test_catalog_matches_locked_key_set_and_plan_order() -> None:
     keys = [spec.key for spec in settings_catalog()]
     assert keys == list(LOCKED_DEFAULTS)
-    assert len(keys) == len(set(keys)) == 402
+    assert len(keys) == len(set(keys)) == 448
     assert "TRADER_ENTRY_ESCALATE_MODEL" not in keys
 
 
@@ -192,6 +192,8 @@ def test_bounds_include_the_default_and_enums_allow_it() -> None:
             assert isinstance(spec.minimum, (int, float))
             assert isinstance(spec.maximum, (int, float))
             assert spec.minimum <= spec.default <= spec.maximum
+            if spec.exclusive_minimum:
+                assert spec.default > spec.minimum
         elif spec.kind == "enum":
             assert spec.allowed is not None
             assert spec.default in spec.allowed
@@ -213,6 +215,12 @@ def test_bounds_include_the_default_and_enums_allow_it() -> None:
             assert spec.maximum == "23:59"
         elif spec.kind in {"model", "token", "hostport"}:
             assert isinstance(spec.default, str)
+            assert spec.minimum <= len(spec.default) <= spec.maximum
+        elif spec.kind == "path":
+            assert isinstance(spec.default, str)
+            assert spec.default.startswith("/")
+        elif spec.kind == "symbol_rate_map":
+            assert isinstance(spec.default, tuple)
             assert spec.minimum <= len(spec.default) <= spec.maximum
         else:
             assert spec.kind == "bool"
@@ -280,7 +288,7 @@ def test_defaults_ignore_process_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert none_loaded.LLM_ON is False
     assert none_loaded.HERMES_TRADER_MODE == "off"
     assert isinstance(none_loaded, TraderSettings)
-    assert len(none_loaded) == 402
+    assert len(none_loaded) == 448
     assert list(none_loaded) == [spec.key for spec in settings_catalog()]
     assert none_loaded["LLM_ON"] is False
     assert "LLM_ON" in none_loaded
@@ -364,7 +372,7 @@ def test_roundtrip_of_every_default_is_accepted() -> None:
         value = spec.default
         if spec.kind == "bool":
             env[spec.env] = "true" if value else "false"
-        elif spec.kind in {"int", "float", "enum", "clock", "model", "token", "hostport"}:
+        elif spec.kind in {"int", "float", "enum", "clock", "model", "token", "hostport", "path"}:
             env[spec.env] = str(value)
         elif isinstance(value, tuple) and value:
             env[spec.env] = ",".join(str(item) for item in value)
@@ -632,7 +640,7 @@ def test_load_logs_every_key_and_no_secrets(caplog: pytest.LogCaptureFixture) ->
         if record.name == "jarvise_trader.settings" and record.levelno == logging.INFO
     ]
     logged = [record.getMessage() for record in info]
-    assert len(logged) == 402
+    assert len(logged) == 448
     keys = {line.split(" ", 3)[2].split("=", 1)[1] for line in logged}
     assert keys == {spec.key for spec in settings_catalog()}
     blob = "\n".join(record.getMessage() for record in caplog.records)
@@ -708,9 +716,11 @@ def test_package_source_does_not_touch_live_code() -> None:
         "AccountAssessment",
         "AccountContext",
         "AccountLoad",
+        "AccountMarker",
         "AccountPosition",
         "AccountSnapshotBuild",
         "AccountSnapshotError",
+        "AccountUse",
         "Admission",
         "CorrGroup",
         "DirectionalMovement",
@@ -719,6 +729,7 @@ def test_package_source_does_not_touch_live_code() -> None:
         "GuardedResult",
         "KlineError",
         "LevelOverlay",
+        "MARKER_NAME",
         "ManagementAction",
         "MarketSnapshot",
         "MarketStructure",
@@ -750,10 +761,12 @@ def test_package_source_does_not_touch_live_code() -> None:
         "atr",
         "build_account_snapshot",
         "build_market_snapshot",
+        "build_unusable_marker",
         "build_portfolio",
         "build_trade_plan",
         "build_zones",
         "check_trader_process_env",
+        "clear_account_marker",
         "classify_series",
         "classify_symbol",
         "correlation_groups",
@@ -767,6 +780,7 @@ def test_package_source_does_not_touch_live_code() -> None:
         "fetch_closed_klines",
         "filter_market_payload",
         "load_account_context",
+        "load_and_assess",
         "load_trader_settings",
         "market_structure",
         "open_default_store",
@@ -780,5 +794,6 @@ def test_package_source_does_not_touch_live_code() -> None:
         "size_position",
         "suggest_management",
         "swing_pivots",
+        "write_account_marker",
         "write_account_snapshot",
     }

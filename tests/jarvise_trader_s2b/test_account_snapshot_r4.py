@@ -191,6 +191,9 @@ def test_r4_l5_reserved_margin_uses_an_exact_ceiling(
     write_account_snapshot(built, folder)
     payload = json.loads((folder / ACCOUNT_SNAPSHOT_NAME).read_text(encoding="utf-8"))
     payload["pending_orders"][0]["reserved_margin_usdt"] = "1"
+    from jarvise_trader.account_snapshot import refresh_body_sha256
+
+    refresh_body_sha256(payload)
     (folder / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(payload), encoding="utf-8")
     loaded = load_account_context(folder, _settings(), NOW)
     assert loaded.context is not None
@@ -335,7 +338,11 @@ def test_r4_allowlist_accepts_recognised_shapes() -> None:
             symbol_config_rows=[_config()],
         )
         assert built.document is not None, name
-        assert built.document["complete"] is True, name
+        if kind == "partial":
+            assert built.document["complete"] is False, name
+            assert "stop_partial_qty" in built.document["incomplete_reasons"]
+        else:
+            assert built.document["complete"] is True, name
         if kind == "stop":
             assert built.document["positions"][0]["stop"] is not None
         elif kind == "partial":
@@ -404,7 +411,6 @@ def test_r4_allowlist_unknown_shapes_are_unsizeable(tmp_path: Path) -> None:
                 )
             ],
         ),
-        ("stop-without-position", False, [_stop(orderId=93423)], []),
         ("zero-entry", False, [_entry(origQty="0", executedQty="0", orderId=93424)], []),
         ("market-without-price", False, [_entry(type="MARKET", price="", orderId=93425)], []),
         ("algo-take-profit", False, [], [_algo(orderType="TAKE_PROFIT", side="SELL", algoId=93426)]),
@@ -422,6 +428,11 @@ def test_r4_allowlist_unknown_shapes_are_unsizeable(tmp_path: Path) -> None:
             assert position["stop"] is None, name
             assert position["stop_qty"] is None, name
             assert position["close_position"] is False, name
+
+    orphan = _build(position_rows=[], open_order_rows=[_stop(orderId=93423)])
+    assert orphan.document is not None
+    assert orphan.document["complete"] is True
+    assert "orphan_stop" in orphan.document["warnings"]
 
 
 def test_r4_allowlist_protective_unknown_clears_only_that_coverage(tmp_path: Path) -> None:
