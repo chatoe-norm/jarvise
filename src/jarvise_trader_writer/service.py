@@ -382,7 +382,14 @@ class WriterService:
         write_account_snapshot(build, folder, settings=self._settings)
         self._failures = 0
         self._last_ok = written
-        self._oldest_stamp = _oldest_send(orders, algos, account, positions, configs, brackets)
+        self._oldest_stamp = _oldest_send(
+            cast(TimedBody, orders),
+            cast(TimedBody, algos),
+            cast(TimedBody, account),
+            cast(TimedBody, positions),
+            cast(TimedBody, configs),
+            brackets,
+        )
         self._backoff_step = 0
         self._backoff_until = 0
         self._note_success(
