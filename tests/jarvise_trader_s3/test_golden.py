@@ -542,7 +542,7 @@ def test_management_text_matches_the_action_and_drops_when_unsizeable() -> None:
         last_seen_ms=AS_OF,
         stop=110,
         stop_covered=True,
-        has_open_orders=True,
+        has_resting_entry=True,
         margin_mode="cross",
         stop_risk_usdt=10,
     )

@@ -131,10 +131,14 @@ class ManagementAction:
     text: str
     stop: float | None = None
     reduce_pct: int | None = None
+    coverage: str = "uncovered"
+    warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.action not in _ACTIONS:
             raise ValueError("bad_action")
+        if self.coverage not in {"covered", "thin", "uncovered"}:
+            raise ValueError("bad_coverage")
 
 
 def pearson(left: Sequence[float], right: Sequence[float]) -> float | None:
@@ -368,15 +372,18 @@ def suggest_management(
     settings: TraderSettings,
     *,
     stale_symbols: Sequence[str] = (),
+    atr_1h_by_symbol: Mapping[str, float] | None = None,
 ) -> tuple[ManagementAction, ...]:
     """One action per fresh position that has a usable 4h regime.
 
     Priority is early close (4h flipped), reduce (4h high vol, or 1h flipped),
-    tighten stop (at least 1R in favor, never wider), then hold. Open orders
-    on that position produce hold only. A stale position is omitted.
+    tighten stop (at least 1R in favor, never wider), then hold. A resting
+    entry on that symbol produces hold. A protective stop does not. Coverage
+    warnings stay on the action either way. A stale position is omitted.
     """
     require_settings(settings)
     stale = frozenset(stale_symbols)
+    atrs = {} if atr_1h_by_symbol is None else atr_1h_by_symbol
     reduce_pct = catalog_int(settings, "MANAGE_REDUCE_PCT")
     actions: list[ManagementAction] = []
     for position in sorted(positions, key=lambda item: item.symbol):
@@ -385,8 +392,46 @@ def suggest_management(
         four, one = _frames(regimes.get(position.symbol, ()))
         if four is None or not _usable(four):
             continue
-        actions.append(_advice(position, four, one, reduce_pct))
+        actions.append(_advice(position, four, one, reduce_pct, settings, atrs.get(position.symbol)))
     return tuple(actions)
+
+
+def coverage_label(
+    position: AccountPosition,
+    settings: TraderSettings,
+    atr_1h: float | None,
+) -> str:
+    """Label one stop against liquidation. Missing proof is ``thin`` or ``uncovered``."""
+    require_settings(settings)
+    if position.stop is None or not position.stop_covered:
+        return "uncovered"
+    if position.mark is not None:
+        through = (
+            position.stop >= position.mark if position.side == "long" else position.stop <= position.mark
+        )
+        if through:
+            return "uncovered"
+    liquidation = position.liquidation_price
+    if liquidation is not None:
+        beyond = position.stop <= liquidation if position.side == "long" else position.stop >= liquidation
+        if beyond:
+            return "uncovered"
+    if liquidation is None or atr_1h is None or isinstance(atr_1h, bool):
+        return "thin"
+    if not isinstance(atr_1h, (int, float)) or not math.isfinite(float(atr_1h)) or float(atr_1h) < 0:
+        return "thin"
+    percent = catalog_float(settings, "STOP_LIQ_BUFFER_PCT")
+    multiple = catalog_float(settings, "STOP_LIQ_BUFFER_ATR_MULT")
+    liq = Decimal(str(liquidation))
+    stop = Decimal(str(position.stop))
+    atr = Decimal(str(atr_1h))
+    percent_gap = liq * Decimal(str(percent)) / Decimal(100)
+    atr_gap = Decimal(str(multiple)) * atr
+    buffer = percent_gap if percent_gap >= atr_gap else atr_gap
+    distance = abs(stop - liq)
+    if distance >= buffer:
+        return "covered"
+    return "thin"
 
 
 def _advice(
@@ -394,19 +439,23 @@ def _advice(
     four: TimeframeRegime,
     one: TimeframeRegime | None,
     reduce_pct: int,
+    settings: TraderSettings,
+    atr_1h: float | None,
 ) -> ManagementAction:
-    if position.has_open_orders:
-        return _action(position.symbol, "hold")
+    label = coverage_label(position, settings, atr_1h)
+    warnings = () if label == "covered" else (label,)
+    if position.has_resting_entry:
+        return _action(position.symbol, "hold", coverage=label, warnings=warnings)
     if _opposes(four.direction, position.side):
-        return _action(position.symbol, "early_close")
+        return _action(position.symbol, "early_close", coverage=label, warnings=warnings)
     if _agrees(four.direction, position.side) and four.high_vol:
-        return _action(position.symbol, "reduce", reduce_pct=reduce_pct)
+        return _action(position.symbol, "reduce", reduce_pct=reduce_pct, coverage=label, warnings=warnings)
     if _agrees(four.direction, position.side) and one is not None and _opposes(one.direction, position.side):
-        return _action(position.symbol, "reduce", reduce_pct=reduce_pct)
+        return _action(position.symbol, "reduce", reduce_pct=reduce_pct, coverage=label, warnings=warnings)
     tighter = _tighter_stop(position)
     if _agrees(four.direction, position.side) and tighter is not None:
-        return _action(position.symbol, "tighten_stop", stop=tighter)
-    return _action(position.symbol, "hold")
+        return _action(position.symbol, "tighten_stop", stop=tighter, coverage=label, warnings=warnings)
+    return _action(position.symbol, "hold", coverage=label, warnings=warnings)
 
 
 def _action(
@@ -415,6 +464,8 @@ def _action(
     *,
     stop: float | None = None,
     reduce_pct: int | None = None,
+    coverage: str = "uncovered",
+    warnings: tuple[str, ...] = (),
 ) -> ManagementAction:
     if kind == "hold":
         text = f"hold {symbol}"
@@ -424,7 +475,7 @@ def _action(
         text = f"reduce {symbol} by {reduce_pct} percent"
     else:
         text = f"early close {symbol}"
-    return ManagementAction(symbol, kind, text, stop, reduce_pct)
+    return ManagementAction(symbol, kind, text, stop, reduce_pct, coverage, warnings)
 
 
 def _tighter_stop(position: AccountPosition) -> float | None:

@@ -10,7 +10,7 @@ mode, or liquidation price is unknown risk.
 
 ``orders_complete`` is separate. It means the caller has verified the
 outstanding-order inventory. Pending entries live on ``pending_orders``,
-not on ``has_open_orders`` (that flag is only protective orders on an open
+not on ``has_resting_entry`` (that flag is a resting entry order on an open
 position). A missing or incomplete inventory is unknown risk.
 
 A covered stop has a fee-inclusive floor from its own fields. A supplied
@@ -96,7 +96,7 @@ class AccountPosition:
     isolated_margin: float | None = None
     liquidation_price: float | None = None
     mark: float | None = None
-    has_open_orders: bool = False
+    has_resting_entry: bool = False
     stop_risk_usdt: float | None = None
 
     def __post_init__(self) -> None:
@@ -131,7 +131,7 @@ class AccountPosition:
             _optional_finite(self.liquidation_price, "liquidation_price", positive=True),
         )
         object.__setattr__(self, "mark", _optional_finite(self.mark, "mark", positive=True))
-        object.__setattr__(self, "has_open_orders", _flag(self.has_open_orders, "has_open_orders"))
+        object.__setattr__(self, "has_resting_entry", _flag(self.has_resting_entry, "has_resting_entry"))
         object.__setattr__(
             self,
             "stop_risk_usdt",

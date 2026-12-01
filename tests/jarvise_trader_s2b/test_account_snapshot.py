@@ -34,6 +34,7 @@ _ORDER_IDS = iter(range(1000, 1_000_000))
 def _settings(**overrides: object) -> TraderSettings:
     base = load_trader_settings(None, quiet=True)
     values = dict(base._values)
+    values["ACCOUNT_SNAPSHOT_EXPECTED_UID"] = os.getuid()
     values.update(overrides)
     return TraderSettings(_values=MappingProxyType(values))
 
@@ -90,16 +91,17 @@ def _config(symbol: str = "BTCUSDT", leverage: str = "5", margin: str = "isolate
 
 
 def _times(**overrides: int) -> dict[str, int]:
-    """Section send times. Order reads are 1 ms before the position read.
+    """Section send times. Orders, then positions, then a later second read.
 
-    Without a second order read, equal order and position stamps are
-    ``order_window``. Overrides replace these defaults.
+    The position send is strictly after both order receives. The helper's
+    second read is strictly after the position receive. Equal or overlapping
+    stamps are ``order_window``.
     """
     base = {
         "balance": NOW,
-        "positions": NOW,
-        "open_orders": NOW - 1,
-        "algo_orders": NOW - 1,
+        "positions": NOW - 2,
+        "open_orders": NOW - 4,
+        "algo_orders": NOW - 4,
         "symbol_config": NOW,
     }
     base.update(overrides)
@@ -116,11 +118,25 @@ def _build(**overrides: object) -> object:
         "written_at_ms": NOW,
         "symbol_config_rows": [_config()],
         "maintenance_margin_rate": 0.004,
-        "liquidation_fee_rate": 0.0,
         "new_margin_mode": "isolated",
         "risk_pct": 1.0,
     }
     args.update(overrides)
+    if (
+        "open_order_rows_after" not in overrides
+        and "algo_order_rows_after" not in overrides
+        and isinstance(args.get("open_order_rows"), list)
+        and isinstance(args.get("algo_order_rows"), list)
+    ):
+        times = args.get("fetched_at_ms")
+        written = args.get("written_at_ms")
+        if isinstance(times, dict) and isinstance(written, int) and not isinstance(written, bool):
+            position_at = times.get("positions")
+            if isinstance(position_at, int) and position_at + 1 <= written:
+                args["open_order_rows_after"] = list(args["open_order_rows"])
+                args["algo_order_rows_after"] = list(args["algo_order_rows"])
+                args["open_orders_after_ms"] = position_at + 1
+                args["algo_orders_after_ms"] = position_at + 1
     return build_account_snapshot(**args)  # type: ignore[arg-type]
 
 
@@ -166,7 +182,7 @@ def test_catalog_caps_keep_plan_defaults() -> None:
     assert row_cap.unit == "rows"
     assert row_cap.minimum == 1
     assert row_cap.maximum == 100_000
-    assert default_snapshot_dir().as_posix() == "data/hermes"
+    assert default_snapshot_dir().as_posix() == "/var/lib/jarvise/account-snapshot"
 
 
 def test_builder_derives_a_covered_long_without_order_ids() -> None:
@@ -176,16 +192,16 @@ def test_builder_derives_a_covered_long_without_order_ids() -> None:
     assert document is not None
     _no_secret(json.dumps(document))
     assert document["schema"] == ACCOUNT_SNAPSHOT_SCHEMA
-    assert document["as_of_ms"] == NOW - 1
+    assert document["as_of_ms"] == NOW - 4
     assert document["equity_as_of_ms"] == NOW
     position = document["positions"][0]
-    assert position["last_seen_ms"] == NOW
+    assert position["last_seen_ms"] == NOW - 2
     assert position["leverage"] == 5
     assert position["stop"] == "49000"
     assert position["stop_qty"] == "0.01"
     assert position["side"] == "long"
     assert document["wallet_usdt"] == "10000"
-    assert document["orders_complete"] is True
+    assert document["order_sections_present"] is True
     assert SECRET not in repr(built)
 
 
@@ -216,11 +232,11 @@ def test_each_missing_section_is_incomplete_and_not_guessed_flat() -> None:
     assert "missing_positions" in positions.document["incomplete_reasons"]
     orders = _build(open_order_rows=None)
     assert orders.document is not None
-    assert orders.document["orders_complete"] is False
+    assert orders.document["order_sections_present"] is False
     assert "missing_open_orders" in orders.document["incomplete_reasons"]
     algo = _build(algo_order_rows=None)
     assert algo.document is not None
-    assert algo.document["orders_complete"] is False
+    assert algo.document["order_sections_present"] is False
     assert "missing_algo_orders" in algo.document["incomplete_reasons"]
 
 
@@ -260,7 +276,7 @@ def test_stop_coverage_rules() -> None:
         ]
     )
     assert partial.document is not None
-    assert partial.document["positions"][0]["stop"] == "48000"
+    assert partial.document["positions"][0]["stop"] == "49000"
     assert partial.document["positions"][0]["stop_qty"] == "0.008"
     covered = _build(
         open_order_rows=[
@@ -276,7 +292,7 @@ def test_stop_coverage_rules() -> None:
             _stop(origQty="0.01", stopPrice="47000"),
         ]
     )
-    assert farthest.document["positions"][0]["stop"] == "47000"
+    assert farthest.document["positions"][0]["stop"] == "49000"
     wrong = _build(open_order_rows=[_stop(side="BUY", stopPrice="51000")])
     assert wrong.document["positions"][0]["stop"] is None
     naked = _build(open_order_rows=[_stop(reduceOnly="false", price="49000")])
@@ -307,7 +323,7 @@ def test_algo_stop_counts_and_regular_section_is_still_required() -> None:
     )
     assert algo.document is not None
     assert algo.document["positions"][0]["stop"] == "48000"
-    assert algo.document["orders_complete"] is True
+    assert algo.document["order_sections_present"] is True
     _no_secret(json.dumps(algo.document))
 
 
@@ -385,7 +401,7 @@ def test_writer_round_trip_is_atomic(tmp_path) -> None:
     assert loaded.context is not None
     assert loaded.context.wallet_usdt == 10000
     assert loaded.context.positions[0].stop_covered is True
-    assert loaded.context.positions[0].last_seen_ms == NOW
+    assert loaded.context.positions[0].last_seen_ms == NOW - 2
     assert SECRET not in repr(loaded)
 
 
@@ -459,6 +475,10 @@ def test_reader_rejects_forbidden_unknown_and_bad_values(tmp_path) -> None:
     def _load(changed: Mapping[str, object], folder_name: str) -> str:
         folder = tmp_path / folder_name
         folder.mkdir()
+        if isinstance(changed, dict) and "body_sha256" in changed:
+            from jarvise_trader.account_snapshot import refresh_body_sha256
+
+            refresh_body_sha256(changed)
         (folder / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(changed), encoding="utf-8")
         loaded = load_account_context(folder, _settings(), NOW)
         assert SECRET not in repr(loaded)
@@ -477,7 +497,7 @@ def test_reader_rejects_forbidden_unknown_and_bad_values(tmp_path) -> None:
     schema["schema"] = "other"
     assert _load(schema, "schema") == "bad_schema"
     version = dict(payload)
-    version["version"] = 2
+    version["version"] = 1
     assert _load(version, "version") == "bad_version"
     future = dict(payload)
     future["written_at_ms"] = NOW + 1
@@ -500,10 +520,14 @@ def test_reader_downgrades_a_false_complete_flag(tmp_path) -> None:
     document = _document()
     payload = json.loads(json.dumps(document))
     payload["complete"] = True
-    payload["orders_complete"] = True
+    payload["order_sections_present"] = True
     payload["incomplete_reasons"] = []
     payload["sections"]["algo_orders"] = False
     del payload["fetched_at_ms"]["algo_orders"]
+    del payload["received_at_ms"]["algo_orders"]
+    from jarvise_trader.account_snapshot import refresh_body_sha256
+
+    refresh_body_sha256(payload)
     folder = tmp_path / "downgrade"
     folder.mkdir()
     (folder / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(payload), encoding="utf-8")
@@ -523,6 +547,9 @@ def test_reader_recomputes_stop_coverage_and_reserved_margin(tmp_path) -> None:
     payload["positions"][0]["close_position"] = False
     payload["pending_orders"][0]["reserved_margin_usdt"] = "1"
     payload["pending_orders"][0]["leverage"] = None
+    from jarvise_trader.account_snapshot import refresh_body_sha256
+
+    refresh_body_sha256(payload)
     folder = tmp_path / "recompute"
     folder.mkdir()
     (folder / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(payload), encoding="utf-8")
@@ -533,6 +560,7 @@ def test_reader_recomputes_stop_coverage_and_reserved_margin(tmp_path) -> None:
     covered_payload = json.loads(json.dumps(covered))
     covered_payload["positions"][0]["stop_qty"] = "0.001"
     covered_payload["positions"][0]["close_position"] = False
+    refresh_body_sha256(covered_payload)
     other = tmp_path / "partial"
     other.mkdir()
     (other / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(covered_payload), encoding="utf-8")
@@ -567,6 +595,9 @@ def test_too_many_rows_and_future_clock(tmp_path) -> None:
     }
     payload["positions"] = [dict(filler, symbol="ETHUSDT"), dict(filler, symbol="SOLUSDT")]
     payload["sections"]["positions"] = True
+    from jarvise_trader.account_snapshot import refresh_body_sha256
+
+    refresh_body_sha256(payload)
     (tmp_path / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(payload), encoding="utf-8")
     loaded = load_account_context(tmp_path, _settings(ACCOUNT_SNAPSHOT_MAX_ROWS=1), NOW)
     assert loaded.reason == "too_many_rows"
@@ -606,9 +637,9 @@ def test_end_to_end_assessment_and_analytics(tmp_path) -> None:
         open_order_rows=[],
         fetched_at_ms=_times(
             balance=old,
-            positions=old,
-            open_orders=old - 1,
-            algo_orders=old - 1,
+            positions=old - 2,
+            open_orders=old - 4,
+            algo_orders=old - 4,
             symbol_config=old,
         ),
         written_at_ms=old,

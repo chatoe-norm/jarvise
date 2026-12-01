@@ -1,13 +1,23 @@
 """Versioned account-snapshot document, atomic writer, and fail-closed reader.
 
-The schema is ``jarvise.hermes.account_snapshot`` version 1. The file name
-is ``account_snapshot.json``. Neither is a catalog setting. The writer
-replaces that file inside a caller-supplied directory. The default
-directory is ``data/hermes`` and is used only when a caller asks for it.
+Before S10: schema version 2 is the only accepted document. Version 1 files
+are ``bad_version``. The file name is ``account_snapshot.json``. A failed
+publisher leaves ``account_snapshot.marker.json`` in the same directory.
+The reader checks the marker first.
 
-The reader rebuilds an ``AccountContext``. It recomputes ``complete``,
-``orders_complete``, stop coverage, and reserved margin. A document flag
-does not make a book complete. Staleness stays in ``assess_account``.
+The directory is the absolute catalog path ``ACCOUNT_SNAPSHOT_DIR``.
+Relative paths are ``bad_path``. The reader requires the file owner uid
+``ACCOUNT_SNAPSHOT_EXPECTED_UID``, refuses group or world write, and
+refuses a directory its own uid can write when that uid is not the owner.
+
+``body_sha256`` is sha256 of the canonical JSON with that field removed.
+There is no HMAC. A mismatch is ``bad_digest``.
+
+The reader rebuilds an ``AccountContext``. Stored ``complete`` must agree
+with the stored reason list. Effective complete also requires the structural
+sections and the recomputed reasons. ``risk_pct`` in the file is bounds-checked
+and then ignored. Staleness of ``generated_at_ms`` is applied by
+``load_and_assess``.
 
 No function in this module reads the process environment. Failures are
 reason codes. Messages and ``repr`` do not include file bytes.
@@ -18,14 +28,15 @@ constant, not a catalog setting. The writer also accepts ``0o600``.
 Any other mode is refused.
 
 ``ACCOUNT_SNAPSHOT_MAX_FETCH_SPREAD_MS`` is the catalog span for section
-fetch times. A wider span is ``fetch_spread``. Each stored fetch stamp is
-the request-send time. With no second order read, ``order_window`` is set
-when the position stamp is not strictly later than both order stamps.
+fetch times. A wider span is ``fetch_spread``. Send and receive stamps are
+both stored. The position send must be strictly after both order receives.
+A second order send must be strictly after the position receive.
 """
 
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import math
 import os
@@ -34,26 +45,33 @@ import stat
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Context, Decimal, Inexact, InvalidOperation, Rounded, localcontext
 from pathlib import Path
 from typing import TypeVar, cast
 
-from jarvise_trader.account import AccountContext, AccountPosition, PendingExposure
+from jarvise_trader.account import (
+    AccountAssessment,
+    AccountContext,
+    AccountPosition,
+    PendingExposure,
+    assess_account,
+)
 from jarvise_trader.catalog import settings_catalog
-from jarvise_trader.read_settings import catalog_int, require_settings
+from jarvise_trader.read_settings import catalog_bool, catalog_int, catalog_str, require_settings
 from jarvise_trader.settings import TraderSettings, load_trader_settings
 from jarvise_trader.sources import SourceError, require_symbol
 
 ACCOUNT_SNAPSHOT_SCHEMA = "jarvise.hermes.account_snapshot"
-ACCOUNT_SNAPSHOT_VERSION = 1
+ACCOUNT_SNAPSHOT_VERSION = 2
 ACCOUNT_SNAPSHOT_NAME = "account_snapshot.json"
-DEFAULT_SNAPSHOT_DIR = Path("data/hermes")
+MARKER_SCHEMA = "jarvise.hermes.account_snapshot_marker"
+MARKER_NAME = "account_snapshot.marker.json"
+MARKER_REASONS = frozenset({"writer_failed", "clock_skew", "rate_limited", "key_unsafe"})
 # Permission bits, not a tunable quantity. Owner read/write, group read.
 SNAPSHOT_FILE_MODE = 0o640
 _SNAPSHOT_MODES = frozenset({0o600, 0o640})
-# Private token. Only ``build_account_snapshot`` seals a build with it.
-_BUILD_SEAL = object()
+_SEAL_KIND = "jarvise.account_snapshot.seal.v2"
 
 SECTION_NAMES: tuple[str, ...] = (
     "balance",
@@ -76,9 +94,13 @@ _TOP_KEYS: frozenset[str] = frozenset(
         "liquidation_fee_rate",
         "maintenance_margin_rate",
         "new_margin_mode",
+        "body_sha256",
+        "generated_at_ms",
         "order_reread_ms",
-        "orders_complete",
+        "order_reread_recv_ms",
+        "order_sections_present",
         "pause_active",
+        "received_at_ms",
         "pause_reason",
         "pending_orders",
         "positions",
@@ -87,11 +109,13 @@ _TOP_KEYS: frozenset[str] = frozenset(
         "sections",
         "version",
         "wallet_usdt",
+        "warnings",
         "written_at_ms",
         "x4_mode",
         "x4_remaining",
     }
 )
+_WARNING_CODES = frozenset({"balance_check_warn", "contract_price_trigger", "liq_fee_estimated"})
 _POSITION_KEYS: frozenset[str] = frozenset(
     {
         "close_position",
@@ -148,6 +172,11 @@ INCOMPLETE_REASONS: frozenset[str] = frozenset(
         "fetch_spread",
         "orders_changed",
         "order_window",
+        "missing_second_read",
+        "stop_beyond_liquidation",
+        "stop_through_mark",
+        "stop_partial_qty",
+        "multi_assets_mode",
     }
 )
 _ASCII_DIGITS = re.compile(r"[0-9]+")
@@ -320,6 +349,8 @@ class AccountLoad:
 
     context: AccountContext | None
     reason: str
+    generated_at_ms: int | None = None
+    warnings: tuple[str, ...] = ()
 
     def __repr__(self) -> str:
         present = self.context is not None
@@ -380,11 +411,75 @@ class _SnapshotDoc:
     complete: bool
     block_reason: str | None
     order_reread_ms: tuple[int, int] | None
+    generated_at_ms: int
+    warnings: tuple[str, ...]
+    received_at_ms: dict[str, int]
 
 
 def default_snapshot_dir() -> Path:
-    """Return ``data/hermes`` relative to the process cwd. Does not create it."""
-    return DEFAULT_SNAPSHOT_DIR
+    """Return the absolute catalog directory. Does not create it.
+
+    ``load_trader_settings(None)`` does not read the process environment.
+    A relative catalog value is ``bad_path``.
+    """
+    raw = catalog_str(load_trader_settings(None, quiet=True), "ACCOUNT_SNAPSHOT_DIR")
+    folder = Path(raw)
+    if not folder.is_absolute() or ".." in folder.parts:
+        raise AccountSnapshotError("bad_path")
+    return folder
+
+
+def seal_token(digest: str) -> tuple[str, str]:
+    """Bind a seal to one digest. A copied seal does not match a different body."""
+    return (_SEAL_KIND, digest)
+
+
+def canonical_body_bytes(payload: Mapping[str, object]) -> bytes:
+    """Canonical JSON of ``payload`` with ``body_sha256`` removed."""
+    body = {key: value for key, value in payload.items() if key != "body_sha256"}
+    return json.dumps(
+        body,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def refresh_body_sha256(payload: dict[str, object]) -> str:
+    """Store ``body_sha256`` over the other fields. Returns the digest."""
+    digest = hashlib.sha256(canonical_body_bytes(payload)).hexdigest()
+    payload["body_sha256"] = digest
+    return digest
+
+
+def _bytes_match_digest(body: bytes, digest: str) -> bool:
+    """True when ``body`` is the canonical file for ``digest``."""
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    if hashlib.sha256(canonical_body_bytes(parsed)).hexdigest() != digest:
+        return False
+    expected, _expected_digest = sealed_document_bytes(parsed)
+    return expected == body
+
+
+def sealed_document_bytes(payload: Mapping[str, object]) -> tuple[bytes, str]:
+    """Return canonical file bytes and the digest those bytes commit to."""
+    digest = hashlib.sha256(canonical_body_bytes(payload)).hexdigest()
+    full = dict(payload)
+    full["body_sha256"] = digest
+    raw = json.dumps(
+        full,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
+    return raw, digest
 
 
 def write_account_snapshot(
@@ -397,8 +492,10 @@ def write_account_snapshot(
     """Atomically replace ``account_snapshot.json`` in ``directory``.
 
     ``build`` must be an ``AccountSnapshotBuild`` produced by
-    ``build_account_snapshot`` whose document is not ``None``. A raw
+    ``build_account_snapshot`` whose sealed bytes are not ``None``. A raw
     mapping, an unsealed build, and a build with no document are refused.
+    The writer writes those bytes. It does not read ``build.document``.
+    A successful write then removes ``account_snapshot.marker.json``.
 
     The temp file is created beside the destination through a directory
     descriptor, flushed, and moved with ``os.replace``. ``mode`` is passed
@@ -407,46 +504,49 @@ def write_account_snapshot(
     accepted. The default is ``SNAPSHOT_FILE_MODE``. A path named
     ``jarvise.db`` and any symlink are refused.
     """
-    document = _publishable_document(build)
+    payload = _publishable_document(build)
     checked = _snapshot_mode(mode)
     loaded = _settings(settings)
     with bind_snapshot_limits(loaded):
-        return _write_bound(document, directory, loaded, checked)
+        return _write_bound(payload, directory, loaded, checked)
 
 
-def _publishable_document(build: object) -> dict[str, object]:
-    """Return the sealed builder document, or refuse."""
-    from jarvise_trader.account_source import _publishable_snapshot_document
+def _publishable_document(build: object) -> bytes:
+    """Return the sealed builder bytes, or refuse."""
+    from jarvise_trader.account_source import _publishable_snapshot_bytes
 
-    return _publishable_snapshot_document(build)
+    return _publishable_snapshot_bytes(build)
 
 
 def _write_bound(
-    document: Mapping[str, object],
+    payload: bytes,
     directory: str | Path,
     loaded: TraderSettings,
     mode: int,
 ) -> Path:
+    if len(payload) > _limits().max_bytes:
+        raise AccountSnapshotError("too_large")
     try:
-        parsed, reason = _validate(document, loaded, now_ms=None)
+        parsed_json = json.loads(
+            payload.decode("utf-8"),
+            parse_constant=_reject_constant,
+            object_pairs_hook=_reject_duplicate_pairs,
+        )
+        parsed, reason = _validate(parsed_json, loaded, now_ms=None)
     except RecursionError:
         raise AccountSnapshotError("bad_document") from None
     except AccountSnapshotError:
         raise
+    except _DuplicateKey:
+        raise AccountSnapshotError("duplicate_key") from None
     except TypeError:
         raise AccountSnapshotError("bad_type") from None
     except SnapshotNumberError:
         raise AccountSnapshotError("bad_number") from None
-    except (ValueError, OverflowError) as exc:
+    except (ValueError, OverflowError, UnicodeError, json.JSONDecodeError) as exc:
         raise AccountSnapshotError(_public_data_reason(exc, default="bad_document")) from None
     if parsed is None:
         raise AccountSnapshotError(reason)
-    try:
-        payload = _canonical_bytes(parsed)
-    except SnapshotNumberError:
-        raise AccountSnapshotError("bad_number") from None
-    if len(payload) > _limits().max_bytes:
-        raise AccountSnapshotError("too_large")
     dirfd = _open_directory(directory)
     temporary = ""
     try:
@@ -468,6 +568,7 @@ def _write_bound(
             os.fsync(dirfd)
         except OSError:
             raise AccountSnapshotError("dir_sync_failed") from None
+        _remove_marker(dirfd)
     except AccountSnapshotError:
         _unlink_at(dirfd, temporary)
         raise
@@ -491,7 +592,7 @@ def load_account_context(
     ``written_at_ms`` in the future, a section time after publication or
     after ``now_ms``, and a ``risk_pct`` outside the catalog
     ``RISK_PCT_SOURCE`` bounds reject the whole file. Age limits are not
-    applied here.
+    applied here. A marker file is checked first and blocks the snapshot.
     """
     loaded = require_settings(settings)
     if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
@@ -505,8 +606,29 @@ def _load_bound(directory: str | Path, loaded: TraderSettings, now_ms: int) -> A
         dirfd = _open_directory(directory)
     except AccountSnapshotError as exc:
         return AccountLoad(None, exc.reason)
+    expected_uid = catalog_int(loaded, "ACCOUNT_SNAPSHOT_EXPECTED_UID")
+    folder = Path(directory)
     try:
-        blob, problem = _read_snapshot(dirfd, _limits().max_bytes)
+        marker, marker_problem = _read_named(
+            dirfd,
+            MARKER_NAME,
+            _limits().max_bytes,
+            missing="absent",
+            expected_uid=expected_uid,
+            directory=folder,
+        )
+        if marker_problem != "absent":
+            if marker_problem is not None or marker is None:
+                return AccountLoad(None, marker_problem or "bad_document")
+            return AccountLoad(None, _marker_reason(marker, now_ms))
+        blob, problem = _read_named(
+            dirfd,
+            ACCOUNT_SNAPSHOT_NAME,
+            _limits().max_bytes,
+            missing="missing_file",
+            expected_uid=expected_uid,
+            directory=folder,
+        )
     except AccountSnapshotError as exc:
         return AccountLoad(None, exc.reason)
     finally:
@@ -552,7 +674,7 @@ def _load_bound(directory: str | Path, loaded: TraderSettings, now_ms: int) -> A
     except (ValueError, TypeError, OverflowError) as exc:
         return AccountLoad(None, _public_data_reason(exc, default="bad_document"))
     outcome = "ok" if context.complete else "incomplete"
-    return AccountLoad(context, outcome)
+    return AccountLoad(context, outcome, parsed.generated_at_ms, parsed.warnings)
 
 
 def _os_flag(name: str) -> int | None:
@@ -577,6 +699,9 @@ def _open_directory(directory: str | Path) -> int:
         raise AccountSnapshotError("bad_type")
     if isinstance(directory, str) and directory.strip() == "":
         raise AccountSnapshotError("not_a_directory")
+    folder = Path(directory)
+    if not folder.is_absolute() or ".." in folder.parts:
+        raise AccountSnapshotError("bad_path")
     folder = Path(directory)
     if _named_database(folder):
         raise AccountSnapshotError("refusing_database")
@@ -706,20 +831,89 @@ def _unlink_at(dirfd: int, name: str) -> None:
         return
 
 
-def _read_snapshot(dirfd: int, cap: int) -> tuple[bytes | None, str | None]:
-    opened, size, problem = _open_nofollow(dirfd, ACCOUNT_SNAPSHOT_NAME, blocking=True)
+def _remove_marker(dirfd: int) -> None:
+    """Drop the marker after a good snapshot replace. A missing marker is fine."""
+    try:
+        os.unlink(MARKER_NAME, dir_fd=dirfd)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise AccountSnapshotError("write_failed") from None
+    try:
+        os.fsync(dirfd)
+    except OSError:
+        raise AccountSnapshotError("dir_sync_failed") from None
+
+
+def _owner_mode(info: os.stat_result, expected_uid: int, directory: Path) -> str | None:
+    """Refuse a surprising owner, a group/world-writable file, or a writable dir."""
+    if stat.S_IMODE(info.st_mode) & 0o022:
+        return "bad_mode"
+    if info.st_uid != expected_uid:
+        return "bad_owner"
+    if os.geteuid() != info.st_uid and os.access(directory, os.W_OK):
+        return "bad_mode"
+    return None
+
+
+def _read_named(
+    dirfd: int,
+    name: str,
+    cap: int,
+    *,
+    missing: str,
+    expected_uid: int,
+    directory: Path,
+) -> tuple[bytes | None, str | None]:
+    opened, size, problem = _open_nofollow(dirfd, name, blocking=True)
     if problem == "absent":
-        return None, "missing_file"
+        return None, missing
     if problem == "symlink":
         return None, "symlink"
     if opened is None or size is None:
         return None, "bad_document"
     try:
+        try:
+            info = os.fstat(opened)
+        except OSError:
+            return None, "bad_document"
+        gate = _owner_mode(info, expected_uid, directory)
+        if gate is not None:
+            return None, gate
         if size > cap:
             return None, "too_large"
         return _read_capped(opened, cap)
     finally:
         os.close(opened)
+
+
+def _marker_reason(blob: bytes, now_ms: int) -> str:
+    """Return the marker's reason, or ``bad_document`` when the marker is unusable."""
+    if blob.startswith(b"\xef\xbb\xbf"):
+        return "bad_document"
+    try:
+        payload = json.loads(
+            blob.decode("utf-8"),
+            parse_constant=_reject_constant,
+            object_pairs_hook=_reject_duplicate_pairs,
+        )
+    except (UnicodeError, json.JSONDecodeError, ValueError, RecursionError, _DuplicateKey):
+        return "bad_document"
+    if not isinstance(payload, Mapping):
+        return "bad_document"
+    if set(payload) != {"schema", "version", "reason", "generated_at_ms", "body_sha256"}:
+        return "bad_document"
+    if payload.get("schema") != MARKER_SCHEMA or payload.get("version") != ACCOUNT_SNAPSHOT_VERSION:
+        return "bad_document"
+    reason = payload.get("reason")
+    if reason not in MARKER_REASONS:
+        return "bad_document"
+    generated, problem = _millis(payload.get("generated_at_ms"))
+    if problem is not None or generated is None or generated > now_ms:
+        return "bad_document"
+    if _check_digest(payload) is not None:
+        return "bad_document"
+    return str(reason)
 
 
 def _read_capped(opened: int, cap: int) -> tuple[bytes | None, str | None]:
@@ -817,13 +1011,38 @@ def _validate(
     version = payload.get("version")
     if isinstance(version, bool) or version != ACCOUNT_SNAPSHOT_VERSION:
         return None, "bad_version"
+    digest_problem = _check_digest(payload)
+    if digest_problem is not None:
+        return None, digest_problem
     cap = snapshot_limits(settings).max_rows
     for key in ("positions", "pending_orders"):
         rows = payload.get(key)
         if isinstance(rows, list) and len(rows) > cap:
             return None, "too_many_rows"
     spread_ms = catalog_int(settings, "ACCOUNT_SNAPSHOT_MAX_FETCH_SPREAD_MS")
-    return _interpret(payload, now_ms=now_ms, spread_ms=spread_ms)
+    require_second = catalog_bool(settings, "ACCOUNT_SNAPSHOT_REQUIRE_SECOND_READ")
+    return _interpret(
+        payload,
+        now_ms=now_ms,
+        spread_ms=spread_ms,
+        require_second=require_second,
+    )
+
+
+def _check_digest(payload: Mapping[str, object]) -> str | None:
+    """Recompute sha256 over the canonical body. No HMAC."""
+    stored = payload.get("body_sha256")
+    if not isinstance(stored, str) or len(stored) != 64:
+        return "bad_document"
+    if any(character not in "0123456789abcdef" for character in stored):
+        return "bad_document"
+    try:
+        actual = hashlib.sha256(canonical_body_bytes(payload)).hexdigest()
+    except (TypeError, ValueError):
+        return "bad_document"
+    if actual != stored:
+        return "bad_digest"
+    return None
 
 
 def _scan(node: object, depth: int) -> str | None:
@@ -854,6 +1073,7 @@ def _interpret(
     *,
     now_ms: int | None,
     spread_ms: int,
+    require_second: bool,
 ) -> tuple[_SnapshotDoc | None, str]:
     written, problem = _millis(payload.get("written_at_ms"))
     if problem is not None or written is None:
@@ -867,6 +1087,11 @@ def _interpret(
     equity_ms = cast(int, equity_at)
     if now_ms is not None and written > now_ms:
         return None, "future_written"
+    generated, problem = _millis(payload.get("generated_at_ms"))
+    if problem is not None or generated is None:
+        return None, problem or "bad_type"
+    if now_ms is not None and generated > now_ms:
+        return None, "future_time"
     wallet, problem = _required_decimal(payload.get("wallet_usdt"), allow_zero=True)
     if problem is not None or wallet is None:
         return None, problem or "bad_number"
@@ -877,16 +1102,26 @@ def _interpret(
     sections, fetched, problem = _sections(payload.get("sections"), payload.get("fetched_at_ms"))
     if problem is not None or sections is None or fetched is None:
         return None, problem or "bad_document"
+    _ignored, received, problem = _sections(payload.get("sections"), payload.get("received_at_ms"))
+    if problem is not None or received is None:
+        return None, problem or "bad_document"
     reasons, problem = _reasons(payload.get("incomplete_reasons"))
     if problem is not None or reasons is None:
         return None, problem or "bad_document"
-    if not isinstance(payload.get("complete"), bool) or not isinstance(payload.get("orders_complete"), bool):
+    stored_complete = payload.get("complete")
+    stored_orders = payload.get("order_sections_present")
+    if not isinstance(stored_complete, bool) or not isinstance(stored_orders, bool):
         return None, "bad_type"
+    if stored_complete is not (len(reasons) == 0):
+        return None, "bad_document"
     if _too_late(as_of, written, now_ms) or _too_late(equity_ms, written, now_ms):
         return None, "future_time"
-    for stamp in fetched.values():
+    for stamp in (*fetched.values(), *received.values()):
         if _too_late(stamp, written, now_ms):
             return None, "future_time"
+    warnings, problem = _warning_list(payload.get("warnings"))
+    if problem is not None or warnings is None:
+        return None, problem or "bad_document"
     positions, problem = _positions(payload.get("positions"), sections, fetched, written, now_ms)
     if problem is not None or positions is None:
         return None, problem or "bad_document"
@@ -913,20 +1148,34 @@ def _interpret(
     fee, problem = _optional_decimal(payload.get("liquidation_fee_rate"))
     if problem is not None:
         return None, problem
-    if fee is not None and (fee < 0 or fee > 1):
-        return None, "bad_number"
+    if fee is not None and (fee <= 0 or fee > Decimal("0.1")):
+        return None, "bad_liq_fee"
     mode, problem = _margin_mode(payload.get("new_margin_mode"))
     if problem is not None:
         return None, problem
     reread, problem = _parse_reread(payload.get("order_reread_ms"), written, now_ms)
     if problem is not None:
         return None, problem
-    recomputed = _recompute_reasons(reasons, positions, sections, fetched, reread, spread_ms)
+    reread_recv, problem = _parse_reread(payload.get("order_reread_recv_ms"), written, now_ms)
+    if problem is not None:
+        return None, problem
+    if (reread is None) != (reread_recv is None):
+        return None, "bad_document"
+    recomputed = _recompute_reasons(
+        reasons,
+        positions,
+        sections,
+        fetched,
+        received,
+        reread,
+        spread_ms,
+        require_second=require_second,
+    )
     as_of_used = min([as_of, *fetched.values()])
     equity_used = min(equity_ms, fetched["balance"]) if sections["balance"] else equity_ms
-    orders_complete = sections["open_orders"] and sections["algo_orders"]
+    orders_complete = bool(stored_orders and sections["open_orders"] and sections["algo_orders"])
     structural = all(sections[name] for name in _REQUIRED_SECTIONS)
-    complete = structural and not recomputed
+    complete = bool(stored_complete and structural and not recomputed and orders_complete)
     block = _block_reason(positions)
     document = _SnapshotDoc(
         written_at_ms=written,
@@ -951,8 +1200,23 @@ def _interpret(
         complete=complete,
         block_reason=block,
         order_reread_ms=reread,
+        generated_at_ms=generated,
+        warnings=warnings,
+        received_at_ms=received,
     )
     return document, "ok" if complete else "incomplete"
+
+
+def _warning_list(raw: object) -> tuple[tuple[str, ...] | None, str | None]:
+    if not isinstance(raw, list):
+        return None, "bad_type"
+    found: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or item not in _WARNING_CODES:
+            return None, "bad_document"
+        if item not in found:
+            found.append(item)
+    return tuple(found), None
 
 
 def _sections(
@@ -1270,19 +1534,25 @@ def _spread_stamps(
     sections: Mapping[str, bool],
     fetched: Mapping[str, int],
     reread: tuple[int, int] | None,
+    received: Mapping[str, int] | None = None,
+    reread_recv: tuple[int, int] | None = None,
 ) -> list[int]:
     """Fetch times that must sit inside the catalog spread.
 
     Required sections count when they were supplied. Symbol config and
-    leverage brackets count only when the caller supplied them. A second
-    order read counts too.
+    leverage brackets count only when the caller supplied them. Send and
+    receive stamps both count, and so does a second order read.
     """
     stamps: list[int] = []
     for name in ("balance", "positions", "open_orders", "algo_orders", "symbol_config", "leverage_brackets"):
         if sections.get(name):
             stamps.append(fetched[name])
+            if received is not None and name in received:
+                stamps.append(received[name])
     if reread is not None:
         stamps.extend(reread)
+    if reread_recv is not None:
+        stamps.extend(reread_recv)
     return stamps
 
 
@@ -1292,27 +1562,22 @@ def _spread_exceeds(stamps: Sequence[int], limit: int) -> bool:
     return max(stamps) - min(stamps) > limit
 
 
-def _reread_window_ok(fetched: Mapping[str, int], reread: tuple[int, int]) -> bool:
-    """True when the position read sits between the two order reads."""
-    if any(name not in fetched for name in ("open_orders", "algo_orders", "positions")):
+def _reread_window_ok(received: Mapping[str, int], reread: tuple[int, int]) -> bool:
+    """True when both second-read sends are strictly after the position receive."""
+    if "positions" not in received:
         return False
-    start = max(fetched["open_orders"], fetched["algo_orders"])
-    end = min(reread)
-    position = fetched["positions"]
-    return start <= position <= end
+    return reread[0] > received["positions"] and reread[1] > received["positions"]
 
 
-def _positions_follow_orders(fetched: Mapping[str, int]) -> bool:
-    """True when a single order read does not need ``order_window``.
+def _positions_follow_orders(send: Mapping[str, int], received: Mapping[str, int]) -> bool:
+    """True when the position send is strictly after both order receives.
 
-    Each stamp is the request-send time. The position request must be
-    strictly later than both order requests. An equal stamp does not prove
-    the orders were sent first. A missing section is not this check.
+    A missing section is not this check. An equal stamp is not strict.
     """
     needed = ("positions", "open_orders", "algo_orders")
-    if any(name not in fetched for name in needed):
+    if any(name not in send or name not in received for name in needed):
         return True
-    return fetched["positions"] > max(fetched["open_orders"], fetched["algo_orders"])
+    return send["positions"] > max(received["open_orders"], received["algo_orders"])
 
 
 def _recompute_reasons(
@@ -1320,15 +1585,23 @@ def _recompute_reasons(
     positions: Sequence[_PositionDoc],
     sections: Mapping[str, bool],
     fetched: Mapping[str, int],
+    received: Mapping[str, int],
     reread: tuple[int, int] | None,
     spread_ms: int,
+    *,
+    require_second: bool,
 ) -> set[str]:
     found = set(reasons)
-    if _spread_exceeds(_spread_stamps(sections, fetched, reread), spread_ms):
+    if _spread_exceeds(_spread_stamps(sections, fetched, reread, received), spread_ms):
         found.add("fetch_spread")
-    if reread is not None and not _reread_window_ok(fetched, reread):
+    present = all(
+        name in fetched and name in received for name in ("positions", "open_orders", "algo_orders")
+    )
+    if require_second and present and reread is None:
+        found.add("missing_second_read")
+    if reread is not None and not _reread_window_ok(received, reread):
         found.add("order_window")
-    elif reread is None and not _positions_follow_orders(fetched):
+    if present and not _positions_follow_orders(fetched, received):
         found.add("order_window")
     for position in positions:
         if position.position_side is None:
@@ -1345,7 +1618,27 @@ def _recompute_reasons(
             found.add("unknown_stop_trigger")
         elif position.close_position and not _stop_qty_covers(position):
             found.add("unknown_order_qty")
+        _stop_fact_reasons(position, found)
     return found
+
+
+def _stop_fact_reasons(position: _PositionDoc, found: set[str]) -> None:
+    """Recompute stop-versus-liquidation, stop-versus-mark, and partial qty."""
+    stop = position.stop
+    if stop is None:
+        return
+    liquidation = position.liquidation_price
+    if liquidation is not None:
+        beyond = stop <= liquidation if position.side == "long" else stop >= liquidation
+        if beyond:
+            found.add("stop_beyond_liquidation")
+    mark = position.mark
+    if mark is not None:
+        through = stop >= mark if position.side == "long" else stop <= mark
+        if through:
+            found.add("stop_through_mark")
+    if not position.close_position and position.stop_qty is not None and position.stop_qty < position.qty:
+        found.add("stop_partial_qty")
 
 
 def _block_reason(positions: Sequence[_PositionDoc]) -> str | None:
@@ -1358,7 +1651,8 @@ def _block_reason(positions: Sequence[_PositionDoc]) -> str | None:
 
 
 def _to_context(document: _SnapshotDoc) -> AccountContext:
-    positions = tuple(_to_position(item) for item in document.positions)
+    resting = {item.symbol for item in document.pending}
+    positions = tuple(_to_position(item, resting) for item in document.positions)
     pending = tuple(_to_pending(item) for item in document.pending)
     return AccountContext(
         wallet_usdt=_as_float(document.wallet),
@@ -1367,7 +1661,7 @@ def _to_context(document: _SnapshotDoc) -> AccountContext:
         equity_as_of_ms=document.equity_as_of_ms,
         positions=positions,
         complete=document.complete,
-        risk_pct=None if document.risk_pct is None else _as_float(document.risk_pct),
+        risk_pct=None,
         pause_active=document.pause_active,
         pause_reason=document.pause_reason,
         x4_mode=document.x4_mode,
@@ -1384,10 +1678,8 @@ def _to_context(document: _SnapshotDoc) -> AccountContext:
     )
 
 
-def _to_position(item: _PositionDoc) -> AccountPosition:
-    trigger = item.stop is not None
+def _to_position(item: _PositionDoc, resting: set[str]) -> AccountPosition:
     covered = _stop_qty_covers(item)
-    has_orders = trigger
     return AccountPosition(
         symbol=item.symbol,
         side=item.side,
@@ -1401,7 +1693,7 @@ def _to_position(item: _PositionDoc) -> AccountPosition:
         isolated_margin=None if item.isolated_margin is None else _as_float(item.isolated_margin),
         liquidation_price=None if item.liquidation_price is None else _as_float(item.liquidation_price),
         mark=None if item.mark is None else _as_float(item.mark),
-        has_open_orders=has_orders,
+        has_resting_entry=item.symbol in resting,
     )
 
 
@@ -1422,83 +1714,6 @@ def _to_pending(item: _PendingDoc) -> PendingExposure:
 
 def _as_float(number: Decimal) -> float:
     return float(number)
-
-
-def _canonical_bytes(document: _SnapshotDoc) -> bytes:
-    payload = {
-        "schema": ACCOUNT_SNAPSHOT_SCHEMA,
-        "version": ACCOUNT_SNAPSHOT_VERSION,
-        "written_at_ms": document.written_at_ms,
-        "as_of_ms": document.as_of_ms,
-        "equity_as_of_ms": document.equity_as_of_ms,
-        "wallet_usdt": _text(document.wallet),
-        "available_usdt": _text(document.available),
-        "positions": [_position_dict(item) for item in document.positions],
-        "pending_orders": [_pending_dict(item) for item in document.pending],
-        "orders_complete": document.orders_complete,
-        "complete": document.complete,
-        "incomplete_reasons": list(document.reasons),
-        "sections": {name: document.sections[name] for name in SECTION_NAMES},
-        "fetched_at_ms": {
-            name: document.fetched_at_ms[name] for name in SECTION_NAMES if name in document.fetched_at_ms
-        },
-        "pause_active": document.pause_active,
-        "pause_reason": document.pause_reason,
-        "x4_mode": document.x4_mode,
-        "x4_remaining": document.x4_remaining,
-        "risk_pct": None if document.risk_pct is None else _text(document.risk_pct),
-        "maintenance_margin_rate": (
-            None if document.maintenance_margin_rate is None else _text(document.maintenance_margin_rate)
-        ),
-        "liquidation_fee_rate": (
-            None if document.liquidation_fee_rate is None else _text(document.liquidation_fee_rate)
-        ),
-        "new_margin_mode": document.new_margin_mode,
-        "order_reread_ms": None
-        if document.order_reread_ms is None
-        else {
-            "algo_orders": document.order_reread_ms[1],
-            "open_orders": document.order_reread_ms[0],
-        },
-    }
-    text = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
-    return text.encode("utf-8")
-
-
-def _position_dict(item: _PositionDoc) -> dict[str, object]:
-    return {
-        "close_position": item.close_position,
-        "entry": _text(item.entry),
-        "isolated_margin": None if item.isolated_margin is None else _text(item.isolated_margin),
-        "last_seen_ms": item.last_seen_ms,
-        "leverage": item.leverage,
-        "liquidation_price": None if item.liquidation_price is None else _text(item.liquidation_price),
-        "margin_asset": item.margin_asset,
-        "margin_mode": item.margin_mode,
-        "mark": None if item.mark is None else _text(item.mark),
-        "position_side": item.position_side,
-        "qty": _text(item.qty),
-        "side": item.side,
-        "stop": None if item.stop is None else _text(item.stop),
-        "stop_qty": None if item.stop_qty is None else _text(item.stop_qty),
-        "symbol": item.symbol,
-    }
-
-
-def _pending_dict(item: _PendingDoc) -> dict[str, object]:
-    reserved: str | None = None
-    if item.leverage is not None:
-        reserved = _text(_reserved_margin(item.qty, item.entry, item.leverage))
-    return {
-        "entry": _text(item.entry),
-        "last_seen_ms": item.last_seen_ms,
-        "leverage": item.leverage,
-        "qty": _text(item.qty),
-        "reserved_margin_usdt": reserved,
-        "side": item.side,
-        "source": item.source,
-        "symbol": item.symbol,
-    }
 
 
 def _text(number: Decimal) -> str:
@@ -1733,3 +1948,142 @@ def _risk_in_catalog(number: Decimal) -> bool:
     low = Decimal(str(spec.minimum))
     high = Decimal(str(spec.maximum))
     return low <= number <= high
+
+
+@dataclass(frozen=True, slots=True)
+class AccountMarker:
+    """Sealed unusable-book marker. Not a snapshot and not a context."""
+
+    reason: str
+    _body: bytes = field(repr=False)
+    _digest: str = field(repr=False)
+    _seal: tuple[str, str] = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class AccountUse:
+    """S3 assessment plus per-position coverage labels from one snapshot file."""
+
+    load: AccountLoad
+    assessment: AccountAssessment
+    coverage: dict[str, str]
+
+
+def build_unusable_marker(reason: str, *, written_at_ms: int) -> AccountMarker:
+    """Seal a marker. A bad reason or clock is a programmer error and raises."""
+    if reason not in MARKER_REASONS:
+        raise ValueError("bad_reason")
+    if isinstance(written_at_ms, bool) or not isinstance(written_at_ms, int) or written_at_ms < 0:
+        raise ValueError("bad_time")
+    payload: dict[str, object] = {
+        "schema": MARKER_SCHEMA,
+        "version": ACCOUNT_SNAPSHOT_VERSION,
+        "reason": reason,
+        "generated_at_ms": written_at_ms,
+    }
+    body, digest = sealed_document_bytes(payload)
+    return AccountMarker(reason, body, digest, seal_token(digest))
+
+
+def write_account_marker(
+    marker: object,
+    directory: str | Path,
+    *,
+    settings: TraderSettings | None = None,
+    mode: int = SNAPSHOT_FILE_MODE,
+) -> Path:
+    """Atomically write ``account_snapshot.marker.json``. Same modes as the snapshot."""
+    if type(marker) is not AccountMarker:
+        raise AccountSnapshotError("bad_type")
+    if marker._seal != seal_token(marker._digest):
+        raise AccountSnapshotError("bad_type")
+    if not _bytes_match_digest(marker._body, marker._digest):
+        raise AccountSnapshotError("bad_type")
+    checked = _snapshot_mode(mode)
+    loaded = _settings(settings)
+    if len(marker._body) > snapshot_limits(loaded).max_bytes:
+        raise AccountSnapshotError("too_large")
+    _replace_file(directory, MARKER_NAME, marker._body, checked)
+    return Path(directory) / MARKER_NAME
+
+
+def clear_account_marker(directory: str | Path) -> None:
+    """Remove the marker. A missing marker is success. The snapshot is left in place."""
+    dirfd = _open_directory(directory)
+    try:
+        _remove_marker(dirfd)
+    finally:
+        os.close(dirfd)
+
+
+def _replace_file(directory: str | Path, name: str, payload: bytes, mode: int) -> None:
+    dirfd = _open_directory(directory)
+    temporary = ""
+    try:
+        temporary = ".account-snapshot." + os.urandom(8).hex() + ".tmp"
+        _write_temp(dirfd, temporary, payload, mode)
+        os.replace(temporary, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+        temporary = ""
+        try:
+            os.fsync(dirfd)
+        except OSError:
+            raise AccountSnapshotError("dir_sync_failed") from None
+    except AccountSnapshotError:
+        _unlink_at(dirfd, temporary)
+        raise
+    except OSError:
+        _unlink_at(dirfd, temporary)
+        raise AccountSnapshotError("write_failed") from None
+    else:
+        _unlink_at(dirfd, temporary)
+    finally:
+        os.close(dirfd)
+
+
+def load_and_assess(
+    directory: str | Path,
+    settings: object,
+    now_ms: int,
+    atr_1h_by_symbol: Mapping[str, float] | None = None,
+) -> AccountUse:
+    """Load a snapshot and assess it on the caller's clock.
+
+    ``now_ms`` is required. Snapshot age uses ``generated_at_ms`` and
+    ``ACCOUNT_SNAPSHOT_MAX_AGE_S``. Exactly that age is fresh. One millisecond
+    past it, or a future stamp, is stale.
+    """
+    loaded = require_settings(settings)
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+        raise ValueError("bad_time")
+    result = load_account_context(directory, loaded, now_ms)
+    assessment = assess_account(result.context, loaded, now_ms)
+    labels: dict[str, str] = {}
+    if result.context is None or result.generated_at_ms is None:
+        return AccountUse(result, assessment, labels)
+    from jarvise_trader.portfolio import coverage_label
+
+    atrs = {} if atr_1h_by_symbol is None else atr_1h_by_symbol
+    for position in result.context.positions:
+        labels[position.symbol] = coverage_label(position, loaded, atrs.get(position.symbol))
+    max_age_ms = catalog_int(loaded, "ACCOUNT_SNAPSHOT_MAX_AGE_S") * 1000
+    generated = result.generated_at_ms
+    generated_stale = now_ms < generated or now_ms - generated > max_age_ms
+    reason = assessment.reason
+    if result.context.complete and reason in {"ok", "snapshot_stale"}:
+        reason = "snapshot_stale" if generated_stale else "ok"
+        if reason == "ok" and assessment.equity_stale:
+            reason = "equity_stale"
+        elif reason == "ok" and assessment.stale_symbols:
+            reason = "position_stale"
+        elif reason == "ok" and assessment.unknown_risk:
+            reason = "unknown_risk"
+    aged = AccountAssessment(
+        assessment.account,
+        generated_stale,
+        assessment.equity_stale,
+        assessment.stale_symbols,
+        assessment.unknown_risk,
+        reason == "ok",
+        reason,
+    )
+    return AccountUse(result, aged, labels)

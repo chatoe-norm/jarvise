@@ -87,7 +87,7 @@ def _loss_position(**overrides: object) -> dict[str, object]:
 def _covered_loss(**overrides: object) -> dict[str, object]:
     args: dict[str, object] = {
         "position_rows": [_loss_position()],
-        "open_order_rows": [_stop(orderId=97001, origQty="1", executedQty="0")],
+        "open_order_rows": [_stop(orderId=97001, origQty="1", executedQty="0", stopPrice="8000")],
         "algo_order_rows": [],
         "balance_rows": [
             {
@@ -307,6 +307,9 @@ def test_r7_m1_fetch_spread_over_the_default_is_not_sizeable(tmp_path: Path) -> 
     reasons = [item for item in payload["incomplete_reasons"] if item != "fetch_spread"]
     payload["incomplete_reasons"] = reasons
     payload["complete"] = True
+    from jarvise_trader.account_snapshot import refresh_body_sha256
+
+    refresh_body_sha256(payload)
     folder = tmp_path / "recompute"
     folder.mkdir()
     (folder / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(payload), encoding="utf-8")
@@ -432,6 +435,9 @@ def test_r7_m1_positions_outside_the_sandwich_are_incomplete(tmp_path: Path) -> 
     payload = json.loads(json.dumps(document))
     payload["incomplete_reasons"] = [item for item in payload["incomplete_reasons"] if item != "order_window"]
     payload["complete"] = True
+    from jarvise_trader.account_snapshot import refresh_body_sha256
+
+    refresh_body_sha256(payload)
     folder = tmp_path / "window"
     folder.mkdir()
     (folder / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(payload), encoding="utf-8")
@@ -679,6 +685,10 @@ def _rewritten(tmp_path: Path, name: str, **changes: object) -> str:
     write_account_snapshot(_issued(), folder)
     payload = json.loads((folder / ACCOUNT_SNAPSHOT_NAME).read_text(encoding="utf-8"))
     payload.update(changes)
+    from jarvise_trader.account_snapshot import refresh_body_sha256
+
+    if isinstance(payload, dict) and "body_sha256" in payload:
+        refresh_body_sha256(payload)
     target = tmp_path / name
     target.mkdir()
     (target / ACCOUNT_SNAPSHOT_NAME).write_text(json.dumps(payload), encoding="utf-8")
