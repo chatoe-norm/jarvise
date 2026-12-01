@@ -25,7 +25,7 @@ from jarvise_trader.account_snapshot import (
     write_account_marker,
     write_account_snapshot,
 )
-from jarvise_trader.account_source import build_account_snapshot
+from jarvise_trader.account_source import build_account_snapshot, is_resting_entry
 from jarvise_trader.read_settings import catalog_bool, catalog_int, catalog_str
 from jarvise_trader.settings import TraderSettings
 from jarvise_trader_writer.read_client import (
@@ -67,8 +67,13 @@ _PERMISSION_BOOLS = (
     "enableSpotAndMarginTrading",
     "enableFutures",
 )
-_ENTRY_TYPES = frozenset({"LIMIT", "MARKET"})
-_WORKING = frozenset({"NEW", "PARTIALLY_FILLED"})
+# Present on current keys. Older keys omit them. A present value must be False.
+_EXTRA_TRADING_FALSE = (
+    "enableMargin",
+    "enableVanillaOptions",
+    "enableFixApiTrade",
+    "enablePortfolioMarginTrading",
+)
 
 
 class _Random(Protocol):
@@ -85,6 +90,10 @@ class _Abort(Exception):
 
 class _KeyStop(Exception):
     """The key is unsafe or was not audited. Stop fetching."""
+
+
+class _KeyRetry(Exception):
+    """The apiRestrictions read failed. Futures stay closed until a later try."""
 
 
 class _SectionFailed(Exception):
@@ -144,6 +153,12 @@ class WriterService:
         self._cadence = "unknown"
         self._previous: dict[tuple[str, str], Decimal] | None = None
         self._fast_until = 0
+        self._read_code: int | None = None
+        self._force_clock = False
+        self._key_retry_until = 0
+        self._key_retry_step = 0
+        self._oldest_stamp: int | None = None
+        self._planned_sleep_ms: int | None = None
 
     @property
     def reader(self) -> SnapshotReader:
@@ -167,38 +182,45 @@ class WriterService:
         now = self._clock()
         self._cycle_now = now
         self._hold_ms = 0
+        self._planned_sleep_ms = None
         try:
-            folder = default_snapshot_dir(self._settings)
-        except AccountSnapshotError:
-            self._log("writer_failed")
-            return
-        if not _prepare_dir(folder):
-            self._log("writer_failed")
-            return
-        self._folder = folder
-        if self._stopped:
-            return
-        if now < self._backoff_until:
-            self._write_status(now, "rate_limited")
-            self._log("rate_limited")
-            return
-        if self._over_budget(now):
-            wait = self._budget_wait_ms(now)
-            if self._wait_stales(now, wait):
-                self._publish_failure(now, "rate_limited")
+            try:
+                folder = default_snapshot_dir(self._settings)
+            except AccountSnapshotError:
+                self._log("writer_failed")
                 return
-            self._hold_ms = wait
-            return
-        try:
-            self._publish(now)
-        except _Abort as exc:
-            self._arm_backoff(now, exc.retry_after_s)
-            self._publish_failure(now, "rate_limited")
-        except _KeyStop:
-            self._stopped = True
-            self._publish_failure(now, "key_unsafe")
-        except AccountSnapshotError:
-            self._publish_failure(now, "writer_failed")
+            if not _prepare_dir(folder):
+                self._log("writer_failed")
+                return
+            self._folder = folder
+            if self._stopped:
+                return
+            if now < self._backoff_until:
+                self._write_status(now, "rate_limited")
+                self._log("rate_limited")
+                return
+            if now < self._key_retry_until:
+                return
+            if self._over_budget(now):
+                wait = self._budget_wait_ms(now)
+                sleep_ms = max(self._interval_ms() + self._jitter_ms(), wait)
+                self._planned_sleep_ms = sleep_ms
+                if self._sleep_stales(now, sleep_ms):
+                    self._publish_failure(now, "rate_limited")
+                return
+            try:
+                self._publish(now)
+            except _Abort as exc:
+                self._arm_backoff(now, exc.retry_after_s)
+                self._publish_failure(now, "rate_limited")
+            except _KeyStop:
+                self._stopped = True
+                self._publish_failure(now, "key_unsafe")
+            except _KeyRetry:
+                self._arm_key_retry(now)
+                self._publish_failure(now, "key_unsafe")
+            except AccountSnapshotError:
+                self._publish_failure(now, "writer_failed")
         except Exception as exc:
             self._log(type(exc).__name__)
             try:
@@ -209,9 +231,24 @@ class WriterService:
     def next_wait_ms(self) -> int:
         if self._backoff_until > self._cycle_now:
             return self._backoff_until - self._cycle_now
+        if self._key_retry_until > self._cycle_now:
+            return self._key_retry_until - self._cycle_now
+        if self._planned_sleep_ms is not None:
+            return self._planned_sleep_ms
         return max(self._interval_ms() + self._jitter_ms(), self._hold_ms)
 
     def _publish(self, now: int) -> None:
+        if self._force_clock:
+            self._reader.allow_time_before_audit(True)
+            self._clock_at = None
+            try:
+                clock_ok = self._clock_ok(now)
+            finally:
+                self._reader.allow_time_before_audit(False)
+            self._force_clock = False
+            if not clock_ok:
+                self._publish_failure(now, "clock_skew")
+                return
         self._ensure_key(now)
         if not self._clock_ok(now):
             self._publish_failure(now, "clock_skew")
@@ -288,9 +325,18 @@ class WriterService:
         write_account_snapshot(build, folder, settings=self._settings)
         self._failures = 0
         self._last_ok = written
+        self._oldest_stamp = _oldest_send(orders, algos, account, positions, configs, brackets)
         self._backoff_step = 0
         self._backoff_until = 0
-        self._note_success(build.document, build.reason, now, order_rows_after, algo_rows_after)
+        self._note_success(
+            build.document,
+            build.reason,
+            now,
+            order_rows,
+            algo_rows,
+            order_rows_after,
+            algo_rows_after,
+        )
         self._write_status(now, build.reason)
         self._log(build.reason)
 
@@ -300,13 +346,19 @@ class WriterService:
         if not _due(self._audit_at, now, self._seconds("ACCOUNT_SNAPSHOT_KEY_AUDIT_S")):
             return
         body = self._read(_RESTRICTIONS, None, "dict")
-        if body is None or not isinstance(body.body, dict) or not _permissions_ok(body.body):
+        if body is None:
+            if self._read_code == -1021:
+                self._force_clock = True
+            raise _KeyRetry
+        if not isinstance(body.body, dict) or not _permissions_ok(body.body):
             raise _KeyStop
         audit = audit_key_for_assist(body.body)
         if not audit.get("ok_for_assist"):
             raise _KeyStop
         self._reader.mark_key_audited()
         self._audit_at = now
+        self._key_retry_step = 0
+        self._key_retry_until = 0
 
     def _clock_ok(self, now: int) -> bool:
         if not _due(self._clock_at, now, self._seconds("ACCOUNT_SNAPSHOT_CLOCK_CHECK_S")):
@@ -356,10 +408,12 @@ class WriterService:
             self._multi_not_before = now + period
 
     def _read(self, path: str, params: Mapping[str, str] | None, expect: str) -> TimedBody | None:
+        self._read_code = None
         try:
             body = self._reader.get(path, params, expect=expect)
         except ReadFailure as exc:
             self._note_header(exc.used_weight)
+            self._read_code = exc.code
             if exc.kind == "unaudited":
                 raise _KeyStop from None
             if exc.kind == "rate_limit" or self._header_hot(exc.used_weight):
@@ -392,10 +446,15 @@ class WriterService:
         document: Mapping[str, object],
         reason: str,
         now: int,
+        orders: list[dict[str, object]] | None,
+        algos: list[dict[str, object]] | None,
         orders_after: list[dict[str, object]] | None,
         algos_after: list[dict[str, object]] | None,
     ) -> None:
-        resting = _resting(document) or _raw_resting(orders_after) or _raw_resting(algos_after)
+        resting = _section_resting(orders, "open_orders", self._settings)
+        resting = resting or _section_resting(algos, "algo_orders", self._settings)
+        resting = resting or _section_resting(orders_after, "open_orders", self._settings)
+        resting = resting or _section_resting(algos_after, "algo_orders", self._settings)
         if reason != "ok":
             if resting or self._cadence != "slow":
                 self._cadence = "fast"
@@ -448,6 +507,17 @@ class WriterService:
             delay = ban
         self._backoff_until = now + delay * MS_PER_S
         self._backoff_step += 1
+
+    def _arm_key_retry(self, now: int) -> None:
+        delay = self._seconds("ACCOUNT_SNAPSHOT_KEY_RETRY_BASE_S")
+        factor = self._seconds("ACCOUNT_SNAPSHOT_BACKOFF_FACTOR")
+        cap = self._seconds("ACCOUNT_SNAPSHOT_KEY_RETRY_MAX_S")
+        for _step in range(self._key_retry_step):
+            delay *= factor
+        if delay > cap:
+            delay = cap
+        self._key_retry_until = now + delay * MS_PER_S
+        self._key_retry_step += 1
 
     def _over_budget(self, now: int) -> bool:
         return self._spent(now) + self._planned(now) > catalog_int(
@@ -509,10 +579,11 @@ class WriterService:
                 break
         return max(0, last_drop + window - now)
 
-    def _wait_stales(self, now: int, wait_ms: int) -> bool:
+    def _sleep_stales(self, now: int, sleep_ms: int) -> bool:
         limit = self._seconds("ACCOUNT_SNAPSHOT_MAX_AGE_S") * MS_PER_S
-        age = wait_ms if self._last_ok is None else now - self._last_ok + wait_ms
-        return age > limit
+        if self._oldest_stamp is None:
+            return sleep_ms > limit
+        return now - self._oldest_stamp + sleep_ms > limit
 
     def _seconds(self, key: str) -> int:
         return catalog_int(self._settings, key)
@@ -679,7 +750,14 @@ def _put_recv(found: dict[str, int], name: str, timed: TimedBody | None) -> None
 
 
 def _permissions_ok(body: Mapping[str, object]) -> bool:
-    return all(isinstance(body.get(name), bool) for name in _PERMISSION_BOOLS)
+    if not all(isinstance(body.get(name), bool) for name in _PERMISSION_BOOLS):
+        return False
+    for name in _EXTRA_TRADING_FALSE:
+        if name not in body:
+            continue
+        if body[name] is not False:
+            return False
+    return True
 
 
 def _played_symbols(*groups: list[dict[str, object]] | None) -> set[str]:
@@ -711,26 +789,28 @@ def _filter_played(
     return kept
 
 
-def _resting(document: Mapping[str, object]) -> bool:
-    pending = document.get("pending_orders")
-    return isinstance(pending, list) and len(pending) > 0
-
-
-def _raw_resting(rows: list[dict[str, object]] | None) -> bool:
+def _section_resting(
+    rows: list[dict[str, object]] | None,
+    source: str,
+    settings: TraderSettings,
+) -> bool:
     if not rows:
         return False
-    for row in rows:
-        kind = row.get("type")
-        if not isinstance(kind, str):
-            kind = row.get("orderType")
-        if not isinstance(kind, str) or kind not in _ENTRY_TYPES:
-            continue
-        if row.get("reduceOnly") is not False or row.get("closePosition") is not False:
-            continue
-        if row.get("status") not in _WORKING:
-            continue
-        return True
-    return False
+    return any(is_resting_entry(row, source, settings) for row in rows)
+
+
+def _oldest_send(
+    orders: TimedBody,
+    algos: TimedBody,
+    account: TimedBody,
+    positions: TimedBody,
+    configs: TimedBody,
+    brackets: TimedBody | None,
+) -> int:
+    stamps = [orders.send_ms, algos.send_ms, account.send_ms, positions.send_ms, configs.send_ms]
+    if brackets is not None:
+        stamps.append(brackets.send_ms)
+    return min(stamps)
 
 
 def _quantities(document: Mapping[str, object]) -> dict[tuple[str, str], Decimal] | None:

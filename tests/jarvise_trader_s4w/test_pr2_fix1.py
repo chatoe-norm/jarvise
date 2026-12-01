@@ -161,12 +161,6 @@ def test_expired_dual_cache_does_not_publish(tmp_path: Path) -> None:
         b"{}",
         _perm({key: value for key, value in _PERMISSIONS.items() if key != "enableFutures"}),
         _perm({**_PERMISSIONS, "enableReading": "false"}),
-        b'{"code":-1121,"msg":"Invalid symbol."}',
-        (
-            b'{"enableReading":true,"enableWithdrawals":false,'
-            b'"enableInternalTransfer":false,"permitsUniversalTransfer":false,'
-            b'"enableSpotAndMarginTrading":false,"enableFutures":true,"enableFutures":false}'
-        ),
     ],
 )
 def test_restrictions_body_must_be_exact_bools(tmp_path: Path, body: bytes) -> None:

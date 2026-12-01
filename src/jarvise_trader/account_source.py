@@ -642,6 +642,22 @@ def _build_with_limits(
     )
 
 
+def is_resting_entry(
+    row: Mapping[str, object],
+    source: str,
+    settings: TraderSettings,
+) -> bool:
+    """True when this raw row is a resting entry under the builder's allowlist.
+
+    ``source`` is ``open_orders`` or ``algo_orders``. Absent flags and the
+    string ``false`` are not reduce-only. Algo rows are read through
+    ``algoStatus``. This is the same classification the snapshot builder uses.
+    """
+    with bind_snapshot_limits(require_settings(settings)):
+        facts = _parse_order(row, 0, source)
+        return _classify_order(facts, (), False).kind is _Kind.PLAIN_ENTRY
+
+
 def _unusable(reason: str) -> AccountSnapshotBuild:
     return AccountSnapshotBuild(reason=reason)
 

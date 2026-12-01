@@ -1574,10 +1574,33 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
     _int(
         "ACCOUNT_SNAPSHOT_BAN_MAX_S",
         259200,
-        120,
         259200,
+        604800,
         "seconds",
-        note="Longest Retry-After the writer will honor. Binance IP bans run from 2 minutes to 3 days.",
+        note=(
+            "Sanity cap on a 418 or 429 Retry-After. Binance documents IP bans up to "
+            "3 days, so the floor is 259200 and the cap cannot shorten a ban. The "
+            "ceiling is 7 days. The default stays at the documented 3-day maximum."
+        ),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_KEY_RETRY_BASE_S",
+        30,
+        1,
+        3600,
+        "seconds",
+        note=(
+            "First sleep after a failed apiRestrictions read. Later sleeps multiply "
+            "by ACCOUNT_SNAPSHOT_BACKOFF_FACTOR. A parsed unsafe key does not retry."
+        ),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_KEY_RETRY_MAX_S",
+        600,
+        30,
+        86400,
+        "seconds",
+        note="Cap on the apiRestrictions read-failure sleep. Not used for a parsed unsafe key.",
     ),
 )
 

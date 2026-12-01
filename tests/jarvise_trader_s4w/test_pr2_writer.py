@@ -962,6 +962,7 @@ def test_failed_audit_body_and_unusable_account(tmp_path: Path) -> None:
     assert logs == ["key_unsafe"]
     router.queue.clear()
     service._stopped = False
+    service._key_retry_until = 0
     service._reader._audited = True
     service._audit_at = service._clock()
     router.bodies["/fapi/v3/account"] = b'{"assets": []}'
@@ -1010,8 +1011,8 @@ def test_defensive_parsers_and_prepare(tmp_path: Path, monkeypatch: pytest.Monke
         _put,
         _put_recv,
         _quantities,
-        _raw_resting,
         _recv,
+        _section_resting,
         _send,
         _summary,
     )
@@ -1039,16 +1040,20 @@ def test_defensive_parsers_and_prepare(tmp_path: Path, monkeypatch: pytest.Monke
     assert _prepare_dir(target) is False
     router = Router()
     service, _logs, _sleeps, _clock = _service(tmp_path, router)
-    service._note_success({"positions": None}, "ok", 1, None, None)
+    service._note_success({"positions": None}, "ok", 1, None, None, None, None)
     assert service._cadence == "fast"
     assert _played_symbols([{"symbol": 1}, {"symbol": "  "}, {"symbol": "btcusdt"}]) == {"BTCUSDT"}
     assert _filter_played(None, set()) is None
-    assert _raw_resting(
+    entry = json.loads((FIXTURES / "fapi_v1_openOrders.entry.json").read_text(encoding="utf-8"))
+    assert _section_resting(
         [
             {"orderType": "LIMIT", "reduceOnly": False, "closePosition": True, "status": "NEW"},
             {"orderType": "LIMIT", "reduceOnly": False, "closePosition": False, "status": "CANCELED"},
-            {"orderType": "LIMIT", "reduceOnly": False, "closePosition": False, "status": "NEW"},
-        ]
+            entry[0],
+        ],
+        "open_orders",
+        service._settings,
     )
+    assert _section_resting(None, "open_orders", service._settings) is False
     service._events.clear()
     assert service._budget_wait_ms(1) == 60_000

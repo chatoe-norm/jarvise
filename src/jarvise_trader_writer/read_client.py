@@ -78,11 +78,13 @@ class ReadFailure(Exception):
         kind: str,
         used_weight: int | None,
         retry_after_s: int | None = None,
+        code: int | None = None,
     ) -> None:
         super().__init__(kind)
         self.kind = kind
         self.used_weight = used_weight
         self.retry_after_s = retry_after_s
+        self.code = code
 
 
 class HttpxGetTransport:
@@ -132,10 +134,15 @@ class SnapshotReader:
         self._transport = transport
         self._on_send = on_send
         self._audited = False
+        self._time_before_audit = False
 
     def mark_key_audited(self) -> None:
         """Open futures reads. The writer calls this only after a passing audit."""
         self._audited = True
+
+    def allow_time_before_audit(self, allowed: bool) -> None:
+        """Let ``GET /fapi/v1/time`` run before the key audit. Other futures paths stay closed."""
+        self._time_before_audit = allowed
 
     def get(
         self,
@@ -144,7 +151,8 @@ class SnapshotReader:
         *,
         expect: str,
     ) -> TimedBody:
-        if path.startswith("/fapi/") and not self._audited:
+        clock_open = path == "/fapi/v1/time" and self._time_before_audit
+        if path.startswith("/fapi/") and not self._audited and not clock_open:
             raise ReadFailure("unaudited", None)
         if self.auth is None:
             raise ReadFailure("failed", None)
@@ -166,7 +174,7 @@ class SnapshotReader:
         if kind == "rate_limit":
             raise ReadFailure("rate_limit", used, retry_after_seconds(reply.headers)) from None
         if kind != "ok":
-            raise ReadFailure("failed", used) from None
+            raise ReadFailure("failed", used, code=_error_code(reply.body)) from None
         depth = catalog_int(self._settings, "ACCOUNT_SNAPSHOT_MAX_DEPTH")
         parsed = _parsed(reply.body, depth)
         if parsed is None or not _shape_ok(parsed, expect):
