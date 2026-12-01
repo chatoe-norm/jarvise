@@ -995,6 +995,87 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         "bars",
         note="4h EMA for ema20_dist_atr. Log only. Not a pass/fail gate.",
     ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_BYTES",
+        262144,
+        1024,
+        16_777_216,
+        "bytes",
+        note="Account-snapshot file cap. The reader refuses a larger file.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_ROWS",
+        500,
+        1,
+        100_000,
+        "rows",
+        note="Cap on rows in one account-snapshot section. Extra rows are not dropped.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_LEVERAGE",
+        125,
+        1,
+        125,
+        "multiple",
+        note="Highest leverage an account snapshot may record. A higher value is unknown.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_REASON_LEN",
+        64,
+        1,
+        64,
+        "characters",
+        note="Longest pause-reason text an account snapshot accepts. The maximum matches AccountContext.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_DEPTH",
+        8,
+        1,
+        32,
+        "levels",
+        note="Deepest JSON nesting the account-snapshot reader will decode.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_DECIMAL_LEN",
+        128,
+        1,
+        1024,
+        "characters",
+        note="Longest decimal text an account snapshot accepts.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_DECIMAL_EXP",
+        18,
+        1,
+        10_000,
+        "exponent",
+        note=(
+            "Largest magnitude or decimal scale of a snapshot number. "
+            "Bigger exponents are rejected before formatting or float conversion."
+        ),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MARGIN_SCALE",
+        8,
+        0,
+        18,
+        "decimal places",
+        note=(
+            "Derived reserved margin is rounded up to this many decimal places. "
+            "Input decimals keep ACCOUNT_SNAPSHOT_MAX_DECIMAL_EXP."
+        ),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_FETCH_SPREAD_MS",
+        5000,
+        0,
+        120_000,
+        "ms",
+        note=(
+            "Largest allowed span across account-snapshot section fetch times. "
+            "A wider span is incomplete. The snapshot file mode is not a catalog setting."
+        ),
+    ),
 )
 
 

@@ -1,10 +1,13 @@
-"""Hermes trader library (S1 settings, S2 snapshots, S3 analytics and Risk Guard).
+"""Hermes trader library (S1 settings, S2 snapshots, S2b account snapshot, S3 analytics and Risk Guard).
 
 Importing this package does not read the process environment, open a database,
 or contact the network. S1–S3 stay unwired from Main, assist, analyze, ingest,
 trade, jobs, web, and compose. ``coin_trend_gates`` is called by assist in
 shadow mode to log a verdict per card. That call does not change the card.
 """
+
+import importlib
+from typing import Any
 
 from jarvise_trader.account import (
     AccountAssessment,
@@ -81,11 +84,47 @@ from jarvise_trader.structure import (
 )
 from jarvise_trader.zones import PriceZone, build_zones
 
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "ACCOUNT_SNAPSHOT_NAME": ("jarvise_trader.account_snapshot", "ACCOUNT_SNAPSHOT_NAME"),
+    "ACCOUNT_SNAPSHOT_SCHEMA": ("jarvise_trader.account_snapshot", "ACCOUNT_SNAPSHOT_SCHEMA"),
+    "ACCOUNT_SNAPSHOT_VERSION": ("jarvise_trader.account_snapshot", "ACCOUNT_SNAPSHOT_VERSION"),
+    "AccountLoad": ("jarvise_trader.account_snapshot", "AccountLoad"),
+    "AccountSnapshotBuild": ("jarvise_trader.account_source", "AccountSnapshotBuild"),
+    "AccountSnapshotError": ("jarvise_trader.account_snapshot", "AccountSnapshotError"),
+    "build_account_snapshot": ("jarvise_trader.account_source", "build_account_snapshot"),
+    "default_snapshot_dir": ("jarvise_trader.account_snapshot", "default_snapshot_dir"),
+    "load_account_context": ("jarvise_trader.account_snapshot", "load_account_context"),
+    "write_account_snapshot": ("jarvise_trader.account_snapshot", "write_account_snapshot"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    """Load the account-snapshot surface on first use.
+
+    Assist imports ``jarvise_trader.coin_trend_gates``. That executes this
+    package init. The snapshot modules stay unloaded until a caller asks
+    for one of these names.
+    """
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(name)
+    module = importlib.import_module(target[0])
+    value = getattr(module, target[1])
+    globals()[name] = value
+    return value
+
+
 __all__ = [
+    "ACCOUNT_SNAPSHOT_NAME",
+    "ACCOUNT_SNAPSHOT_SCHEMA",
+    "ACCOUNT_SNAPSHOT_VERSION",
     "ORDERED_PAIRS",
     "AccountAssessment",
     "AccountContext",
+    "AccountLoad",
     "AccountPosition",
+    "AccountSnapshotBuild",
+    "AccountSnapshotError",
     "Admission",
     "CorrGroup",
     "DirectionalMovement",
@@ -123,6 +162,7 @@ __all__ = [
     "apply_risk_guard",
     "assess_account",
     "atr",
+    "build_account_snapshot",
     "build_market_snapshot",
     "build_portfolio",
     "build_trade_plan",
@@ -131,6 +171,7 @@ __all__ = [
     "classify_series",
     "classify_symbol",
     "correlation_groups",
+    "default_snapshot_dir",
     "default_store_path",
     "describe_structure",
     "ema",
@@ -139,6 +180,7 @@ __all__ = [
     "evaluate_setup",
     "fetch_closed_klines",
     "filter_market_payload",
+    "load_account_context",
     "load_trader_settings",
     "market_structure",
     "open_default_store",
@@ -152,4 +194,5 @@ __all__ = [
     "size_position",
     "suggest_management",
     "swing_pivots",
+    "write_account_snapshot",
 ]
