@@ -284,7 +284,15 @@ def test_hedge_mode_and_non_usdt_margin_stay_in_the_book() -> None:
 
 def test_stop_coverage_rules() -> None:
     closed = _build(
-        open_order_rows=[_stop(closePosition="true", origQty="0", executedQty="0", stopPrice="47000")]
+        open_order_rows=[
+            _stop(
+                closePosition="true",
+                reduceOnly="false",
+                origQty="0",
+                executedQty="0",
+                stopPrice="47000",
+            )
+        ]
     )
     assert closed.document is not None
     assert closed.document["positions"][0]["close_position"] is True
@@ -341,6 +349,7 @@ def test_algo_stop_counts_and_regular_section_is_still_required() -> None:
                 "quantity": "0.01",
                 "algoStatus": "NEW",
                 "algoId": 88001,
+                "algoType": "CONDITIONAL",
                 "clientAlgoId": SECRET,
             }
         ],

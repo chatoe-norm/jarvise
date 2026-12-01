@@ -1062,7 +1062,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         1,
         32,
         "levels",
-        note="Deepest JSON nesting the account-snapshot reader will decode.",
+        note="Deepest JSON nesting the account-snapshot reader and the writer transport will decode.",
     ),
     _int(
         "ACCOUNT_SNAPSHOT_MAX_DECIMAL_LEN",
@@ -1108,7 +1108,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
     _bool(
         "ACCOUNT_SNAPSHOT_WRITER_ON",
         False,
-        note="S4 writer switch. Off until a later wiring PR turns the publisher on.",
+        note="S4 writer switch. Off leaves the publisher idle.",
     ),
     _enum(
         "ACCOUNT_SNAPSHOT_READER_MODE",
@@ -1156,7 +1156,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         15,
         600,
         "seconds",
-        note="S4 writer interval. Unused until the writer process lands.",
+        note="Used by the account-snapshot writer.",
     ),
     _int(
         "ACCOUNT_SNAPSHOT_JITTER_MS",
@@ -1164,7 +1164,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         0,
         30000,
         "ms",
-        note="S4 writer jitter. Unused until the writer process lands.",
+        note="Used by the account-snapshot writer.",
     ),
     _bool(
         "ACCOUNT_SNAPSHOT_REQUIRE_SECOND_READ",
@@ -1177,7 +1177,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         500,
         30000,
         "ms",
-        note="S4 signed-read timeout. Unused until the writer process lands.",
+        note="Used by the account-snapshot writer.",
     ),
     _int(
         "ACCOUNT_SNAPSHOT_RECV_WINDOW_MS",
@@ -1185,7 +1185,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         1000,
         60000,
         "ms",
-        note="S4 Binance recvWindow. Unused until the writer process lands.",
+        note="Used by the account-snapshot writer.",
     ),
     _int(
         "ACCOUNT_SNAPSHOT_WEIGHT_BUDGET_1M",
@@ -1193,7 +1193,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         50,
         2400,
         "weight",
-        note="S4 one-minute request weight budget. Unused until the writer process lands.",
+        note="Used by the account-snapshot writer.",
     ),
     _int(
         "ACCOUNT_SNAPSHOT_USED_WEIGHT_CEILING_1M",
@@ -1201,7 +1201,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         100,
         2400,
         "weight",
-        note="S4 used-weight ceiling. Unused until the writer process lands.",
+        note="Used by the account-snapshot writer.",
     ),
     _int(
         "ACCOUNT_SNAPSHOT_BACKOFF_MAX_S",
@@ -1209,7 +1209,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         30,
         3600,
         "seconds",
-        note="S4 rate-limit backoff cap. Unused until the writer process lands.",
+        note="Used by the account-snapshot writer.",
     ),
     _int(
         "ACCOUNT_SNAPSHOT_BRACKET_REFRESH_S",
@@ -1217,7 +1217,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         60,
         86400,
         "seconds",
-        note="S4 leverage-bracket refresh. Unused until the writer process lands.",
+        note="Used by the account-snapshot writer.",
     ),
     _int(
         "ACCOUNT_SNAPSHOT_MODE_REFRESH_S",
@@ -1225,7 +1225,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         60,
         86400,
         "seconds",
-        note="S4 margin-mode refresh. Unused until the writer process lands.",
+        note="Used by the account-snapshot writer.",
     ),
     _int(
         "ACCOUNT_SNAPSHOT_KEY_AUDIT_S",
@@ -1233,7 +1233,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         300,
         86400,
         "seconds",
-        note="S4 trade-key audit interval. Unused until the writer process lands.",
+        note="Used by the account-snapshot writer.",
     ),
     _int(
         "ACCOUNT_SNAPSHOT_CLOCK_CHECK_S",
@@ -1241,7 +1241,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         30,
         3600,
         "seconds",
-        note="S4 exchange-clock check interval. Unused until the writer process lands.",
+        note="Used by the account-snapshot writer.",
     ),
     _int(
         "ACCOUNT_SNAPSHOT_CLOCK_SKEW_MAX_MS",
@@ -1249,13 +1249,18 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         50,
         30000,
         "ms",
-        note="S4 maximum exchange clock skew. Unused until the writer process lands.",
+        note="Used by the account-snapshot writer.",
     ),
     _enum(
         "ACCOUNT_SNAPSHOT_ON_FAIL",
         "marker",
         ("marker", "keep", "delete"),
-        note="S4 failure policy. The library writes a marker. keep and delete wait.",
+        note=(
+            "Failure policy for an unusable cycle. marker writes the marker and leaves "
+            "the snapshot. keep leaves both files for writer_failed. delete writes the "
+            "marker and removes the snapshot. key_unsafe, clock_skew, and rate_limited "
+            "always write a marker."
+        ),
     ),
     _float(
         "ACCOUNT_SNAPSHOT_LIQ_FEE_RATE_DEFAULT",
@@ -1293,7 +1298,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         1000,
         "ticks",
         note=(
-            "When the tick size is known, covered distance must be strictly greater "
+            "When the tick size is known, covered distance must be strictly more "
             "than this many ticks. Both buffers at 0 with an unknown tick is thin."
         ),
     ),
@@ -1327,7 +1332,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         10,
         300,
         "seconds",
-        note="Fast writer interval after a fill. Unused until a later PR.",
+        note="Fast writer interval while an entry rests or just after a fill.",
     ),
     _int(
         "ACCOUNT_SNAPSHOT_FAST_AFTER_FILL_S",
@@ -1335,7 +1340,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         0,
         7200,
         "seconds",
-        note="How long the fast interval stays on after a fill. Unused until a later PR.",
+        note="How long the fast interval stays on after a fill.",
     ),
     _int(
         "ACCOUNT_SNAPSHOT_SHADOW_MIN_POSITION_MIN",
@@ -1442,6 +1447,160 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         2.0,
         "cpus",
         note="Writer CPU cap. Unused until the compose PR.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_OPEN_ORDERS",
+        40,
+        1,
+        2400,
+        "weight",
+        note="GET /fapi/v1/openOrders with no symbol. Request weight, not a size.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_OPEN_ALGO_ORDERS",
+        40,
+        1,
+        2400,
+        "weight",
+        note="GET /fapi/v1/openAlgoOrders with no symbol. Request weight, not a size.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_ACCOUNT",
+        5,
+        1,
+        2400,
+        "weight",
+        note="GET /fapi/v3/account. Request weight, not a size.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_BALANCE",
+        5,
+        1,
+        2400,
+        "weight",
+        note="GET /fapi/v3/balance. Assist watch uses it. The writer does not.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_POSITION_RISK",
+        5,
+        1,
+        2400,
+        "weight",
+        note="GET /fapi/v3/positionRisk with no symbol. Request weight, not a size.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_SYMBOL_CONFIG",
+        5,
+        1,
+        2400,
+        "weight",
+        note="GET /fapi/v1/symbolConfig. Request weight, not a size.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_LEVERAGE_BRACKET",
+        1,
+        1,
+        2400,
+        "weight",
+        note="GET /fapi/v1/leverageBracket. Request weight, not a size.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_MULTI_ASSETS",
+        30,
+        1,
+        2400,
+        "weight",
+        note="GET /fapi/v1/multiAssetsMargin. The writer does not POST.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_POSITION_MODE",
+        30,
+        1,
+        2400,
+        "weight",
+        note="GET /fapi/v1/positionSide/dual. Request weight, not a size.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_SERVER_TIME",
+        1,
+        1,
+        2400,
+        "weight",
+        note="GET /fapi/v1/time. Request weight, not a size.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_API_RESTRICTIONS",
+        1,
+        1,
+        2400,
+        "weight",
+        note="GET /sapi/v1/account/apiRestrictions. Plan weight; re-check before relying on it.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_BACKOFF_BASE_S",
+        30,
+        1,
+        3600,
+        "seconds",
+        note="First rate-limit sleep. Later sleeps multiply by the backoff factor.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_BACKOFF_FACTOR",
+        2,
+        2,
+        8,
+        "multiplier",
+        note="Exponential rate-limit backoff multiplier. The cap is BACKOFF_MAX_S.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_WINDOW_MS",
+        60000,
+        60000,
+        120000,
+        "ms",
+        note="Rolling window for the writer's own request-weight budget. The floor is one minute.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_CONFIG_ROWS",
+        2000,
+        1000,
+        100_000,
+        "rows",
+        note=(
+            "Raw row cap for symbolConfig and leverageBracket with no symbol. "
+            "Rows are filtered to positions and orders before ACCOUNT_SNAPSHOT_MAX_ROWS."
+        ),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_BAN_MAX_S",
+        259200,
+        259200,
+        604800,
+        "seconds",
+        note=(
+            "Sanity cap on a 418 or 429 Retry-After. Binance documents IP bans up to "
+            "3 days, so the floor is 259200 and the cap cannot shorten a ban. The "
+            "ceiling is 7 days. The default stays at the documented 3-day maximum."
+        ),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_KEY_RETRY_BASE_S",
+        30,
+        1,
+        3600,
+        "seconds",
+        note=(
+            "First sleep after a failed apiRestrictions read. Later sleeps multiply "
+            "by ACCOUNT_SNAPSHOT_BACKOFF_FACTOR. A parsed unsafe key does not retry."
+        ),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_KEY_RETRY_MAX_S",
+        600,
+        30,
+        86400,
+        "seconds",
+        note="Cap on the apiRestrictions read-failure sleep. Not used for a parsed unsafe key.",
     ),
 )
 

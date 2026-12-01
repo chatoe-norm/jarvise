@@ -507,8 +507,11 @@ def test_r7_l2_gtd_and_trailing_fields_are_unknown(
     assert verdict.sizeable is False
 
 
-@pytest.mark.parametrize("raw", ["TWAP", "VP", "", "  ", 1, None, []])
-def test_r7_l2_algo_type_must_be_conditional_or_absent(tmp_path: Path, raw: object) -> None:
+@pytest.mark.parametrize(
+    "raw",
+    ["TWAP", "VP", "", "  ", " conditional ", "conditional", "CONDITIONAL ", 1, None, []],
+)
+def test_r7_l2_algo_type_must_be_exact_conditional(tmp_path: Path, raw: object) -> None:
     document, context, verdict = _flow(
         tmp_path,
         "algo-type",
@@ -526,7 +529,6 @@ def test_r7_l2_algo_type_must_be_conditional_or_absent(tmp_path: Path, raw: obje
     [
         {},
         {"algoType": "CONDITIONAL"},
-        {"algoType": " conditional "},
         {"timeInForce": "GTC"},
         {"goodTillDate": "0"},
         {"activatePrice": "0"},

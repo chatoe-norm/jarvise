@@ -57,6 +57,7 @@ def _algo_stop(**overrides: object) -> dict[str, object]:
         "quantity": "0.01",
         "algoStatus": "NEW",
         "algoId": 88051,
+        "algoType": "CONDITIONAL",
     }
     row.update(overrides)
     return row
@@ -86,7 +87,7 @@ def _run_bounded(script: str, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def test_r2_h1_close_all_requires_a_verified_active_state() -> None:
-    resting = _algo_stop(closePosition="true", algoId=88061)
+    resting = _algo_stop(closePosition="true", reduceOnly="false", algoId=88061)
     covered = _build(open_order_rows=[], algo_order_rows=[resting])
     assert covered.document is not None
     assert covered.document["positions"][0]["close_position"] is True

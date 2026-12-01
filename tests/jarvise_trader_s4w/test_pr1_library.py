@@ -125,16 +125,29 @@ def _held(
 def test_fixtures_use_placeholders_only() -> None:
     names = sorted(path.name for path in FIXTURES.glob("*.json"))
     assert names == [
+        "fapi_v1_leverageBracket.one.json",
+        "fapi_v1_multiAssetsMargin.off.json",
+        "fapi_v1_openAlgoOrders.empty.json",
         "fapi_v1_openAlgoOrders.otoco.json",
+        "fapi_v1_openOrders.empty.json",
+        "fapi_v1_openOrders.entry.json",
         "fapi_v1_openOrders.otoco_before.json",
+        "fapi_v1_openOrders.stop.json",
+        "fapi_v1_positionSide.dual_off.json",
+        "fapi_v1_symbolConfig.one.json",
+        "fapi_v1_time.sample.json",
+        "fapi_v3_account.flat.json",
         "fapi_v3_account.full.json",
+        "fapi_v3_positionRisk.empty.json",
         "fapi_v3_positionRisk.hedge.json",
+        "fapi_v3_positionRisk.one.json",
+        "sapi_v1_apiRestrictions.read_only.json",
     ]
     for path in FIXTURES.glob("*.json"):
         text = path.read_text(encoding="utf-8")
         assert _SECRET_TEXT.search(text) is None
         assert _LONG_ID.search(text) is None
-        assert "fapi_v" in path.name
+        assert "fapi_v" in path.name or "sapi_v" in path.name
 
 
 def test_complete_false_with_empty_reasons_is_never_sizeable(tmp_path: Path) -> None:
@@ -155,7 +168,7 @@ def test_order_sections_false_with_empty_reasons_is_never_sizeable(tmp_path: Pat
     assert assess_account(loaded.context, _settings(), NOW).sizeable is False
 
 
-def test_reader_recomputes_stop_at_liquidation(tmp_path: Path) -> None:
+def test_resealed_stop_that_disagrees_with_the_order_is_rejected(tmp_path: Path) -> None:
     folder = _folder(tmp_path, "reader-liq")
 
     def _mutate(payload: dict[str, object]) -> None:
@@ -167,8 +180,8 @@ def test_reader_recomputes_stop_at_liquidation(tmp_path: Path) -> None:
 
     _plant(folder, _mutate)
     loaded = load_account_context(folder, _settings(), NOW)
-    assert loaded.context is not None
-    assert loaded.context.complete is False
+    assert loaded.context is None
+    assert loaded.reason == "bad_document"
     assert assess_account(loaded.context, _settings(), NOW).sizeable is False
 
 

@@ -66,6 +66,7 @@ def _algo(**overrides: object) -> dict[str, object]:
         "quantity": "0.01",
         "algoStatus": "NEW",
         "algoId": 93002,
+        "algoType": "CONDITIONAL",
     }
     row.update(overrides)
     return row

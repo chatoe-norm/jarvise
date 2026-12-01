@@ -1,0 +1,15 @@
+[
+  {
+    "symbol": "BTCUSDT",
+    "type": "LIMIT",
+    "side": "BUY",
+    "positionSide": "BOTH",
+    "reduceOnly": false,
+    "closePosition": false,
+    "price": "90",
+    "origQty": "0.01",
+    "executedQty": "0",
+    "status": "NEW",
+    "orderId": 1002
+  }
+]

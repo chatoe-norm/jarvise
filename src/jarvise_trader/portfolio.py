@@ -453,7 +453,7 @@ def coverage_label(
     Exact snapshot prices are compared as ``Decimal``. A float on
     ``AccountPosition`` is used only when the exact field is absent.
     ATR at or below zero is unknown, so the label is ``thin``. When the tick
-    size is known, ``covered`` also requires a distance strictly greater than
+    size is known, ``covered`` also requires a distance strictly more than
     ``STOP_LIQ_MIN_TICKS`` ticks. Both buffers at zero with an unknown tick
     stay ``thin``.
     """
