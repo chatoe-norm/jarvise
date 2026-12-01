@@ -1,5 +1,5 @@
-const CACHE = "partner-shell-v2";
-const SHELL = ["/manifest.webmanifest", "/icon.svg"];
+const CACHE = "partner-shell-v3";
+const SHELL = ["/manifest.webmanifest", "/icon-192.png", "/logo-round-256.png"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL)));
