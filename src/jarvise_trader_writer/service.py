@@ -1,0 +1,664 @@
+"""Account-snapshot writer. GET reads only, then the sealed PR-1 publisher.
+
+The process uses no Redis, no database, and no Telegram. A failed section
+is omitted. The book is published only when the PR-1 builder seals one.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Protocol, cast
+
+from jarvise_assist.futures import audit_key_for_assist
+from jarvise_exchange.binance_spot import BinanceAuth
+from jarvise_trader.account_snapshot import (
+    SNAPSHOT_FILE_MODE,
+    AccountSnapshotError,
+    build_unusable_marker,
+    default_snapshot_dir,
+    remove_account_snapshot,
+    write_account_marker,
+    write_account_snapshot,
+)
+from jarvise_trader.account_source import build_account_snapshot
+from jarvise_trader.read_settings import catalog_bool, catalog_int, catalog_str
+from jarvise_trader.settings import TraderSettings
+from jarvise_trader_writer.read_client import (
+    MS_PER_S,
+    GetTransport,
+    ReadFailure,
+    SnapshotReader,
+    TimedBody,
+    steady_cycle_weight,
+)
+
+_DIR_MODE = 0o750
+_STATUS_NAME = "writer_status.json"
+_STATUS_FIELDS = (
+    "consecutive_failures",
+    "last_attempt_ms",
+    "last_ok_ms",
+    "last_reason",
+    "used_weight_1m",
+)
+_SAFETY = frozenset({"key_unsafe", "clock_skew", "rate_limited"})
+_ALGO_PARAMS = {"algoType": "CONDITIONAL"}
+
+_OPEN_ORDERS = "/fapi/v1/openOrders"
+_OPEN_ALGO = "/fapi/v1/openAlgoOrders"
+_ACCOUNT = "/fapi/v3/account"
+_POSITIONS = "/fapi/v3/positionRisk"
+_SYMBOL_CONFIG = "/fapi/v1/symbolConfig"
+_BRACKETS = "/fapi/v1/leverageBracket"
+_MULTI = "/fapi/v1/multiAssetsMargin"
+_DUAL = "/fapi/v1/positionSide/dual"
+_TIME = "/fapi/v1/time"
+_RESTRICTIONS = "/sapi/v1/account/apiRestrictions"
+
+
+class _Random(Protocol):
+    def randrange(self, start: int, stop: int) -> object: ...
+
+
+class _Abort(Exception):
+    """Rate limit or used-weight ceiling. Stop this cycle and back off."""
+
+
+class _KeyStop(Exception):
+    """The key is unsafe or was not audited. Stop fetching."""
+
+
+class _SectionFailed(Exception):
+    """A data section failed. The cycle must not publish a snapshot."""
+
+
+@dataclass
+class _FlagCache:
+    value: bool
+    at_ms: int
+
+
+@dataclass
+class _RowCache:
+    rows: list[dict[str, object]]
+    send_ms: int
+    recv_ms: int
+
+
+class WriterService:
+    """One sequential publish cycle at a time."""
+
+    def __init__(
+        self,
+        *,
+        settings: TraderSettings,
+        auth: BinanceAuth | None,
+        transport: GetTransport,
+        clock: Callable[[], int],
+        sleep: Callable[[float], None],
+        rng: object,
+        log: Callable[[str], None],
+        environ: Mapping[str, str],
+    ) -> None:
+        self._settings = settings
+        self._clock = clock
+        self._sleep = sleep
+        self._rng = rng
+        self._log = log
+        self._environ = environ
+        self._reader = SnapshotReader(
+            auth=auth,
+            settings=settings,
+            clock=clock,
+            transport=transport,
+            on_send=self._note_send,
+        )
+        self._events: list[tuple[int, int]] = []
+        self._last_weight: int | None = None
+        self._failures = 0
+        self._last_ok: int | None = None
+        self._folder: Path | None = None
+        self._stopped = False
+        self._told_disabled = False
+        self._audit_at: int | None = None
+        self._clock_at: int | None = None
+        self._multi: _FlagCache | None = None
+        self._dual: _FlagCache | None = None
+        self._brackets: _RowCache | None = None
+        self._backoff_until = 0
+        self._backoff_step = 0
+        self._cycle_now = 0
+        self._cadence = "unknown"
+        self._previous: dict[tuple[str, str], Decimal] | None = None
+        self._fast_until = 0
+
+    @property
+    def reader(self) -> SnapshotReader:
+        return self._reader
+
+    def run(self, *, max_cycles: int | None = None) -> None:
+        done = 0
+        while max_cycles is None or done < max_cycles:
+            self.cycle()
+            done += 1
+            if max_cycles is not None and done >= max_cycles:
+                return
+            self._sleep(self.next_wait_ms() / MS_PER_S)
+
+    def cycle(self) -> None:
+        if not catalog_bool(self._settings, "ACCOUNT_SNAPSHOT_WRITER_ON"):
+            if not self._told_disabled:
+                self._log("disabled")
+                self._told_disabled = True
+            return
+        now = self._clock()
+        self._cycle_now = now
+        try:
+            folder = default_snapshot_dir(self._settings)
+        except AccountSnapshotError:
+            self._log("writer_failed")
+            return
+        if not _prepare_dir(folder):
+            self._log("writer_failed")
+            return
+        self._folder = folder
+        if self._stopped:
+            return
+        if now < self._backoff_until:
+            self._write_status(now, "rate_limited")
+            self._log("rate_limited")
+            return
+        if self._over_budget(now):
+            self._publish_failure(now, "rate_limited")
+            return
+        try:
+            self._publish(now)
+        except _Abort:
+            self._arm_backoff(now)
+            self._publish_failure(now, "rate_limited")
+        except _KeyStop:
+            self._stopped = True
+            self._publish_failure(now, "key_unsafe")
+        except AccountSnapshotError:
+            self._publish_failure(now, "writer_failed")
+
+    def next_wait_ms(self) -> int:
+        if self._backoff_until > self._cycle_now:
+            return self._backoff_until - self._cycle_now
+        return self._interval_ms() + self._jitter_ms()
+
+    def _publish(self, now: int) -> None:
+        self._ensure_key(now)
+        if not self._clock_ok(now):
+            self._publish_failure(now, "clock_skew")
+            return
+        self._refresh_modes(now)
+        self._refresh_brackets(now)
+
+        def _need(path: str, params: Mapping[str, str] | None, expect: str) -> TimedBody:
+            body = self._read(path, params, expect)
+            if body is None:
+                raise _SectionFailed
+            return body
+
+        try:
+            orders = _need(_OPEN_ORDERS, None, "list")
+            algos = _need(_OPEN_ALGO, _ALGO_PARAMS, "list")
+            account = _need(_ACCOUNT, None, "dict")
+            positions = _need(_POSITIONS, None, "list")
+            configs = _need(_SYMBOL_CONFIG, None, "list")
+            orders_after = _need(_OPEN_ORDERS, None, "list")
+            algos_after = _need(_OPEN_ALGO, _ALGO_PARAMS, "list")
+        except _SectionFailed:
+            self._publish_failure(now, "writer_failed")
+            return
+        written = self._clock()
+        brackets = self._fresh_rows(now)
+        fetched = _send_map(account, positions, orders, algos, configs)
+        received = _recv_map(account, positions, orders, algos, configs)
+        if brackets is not None:
+            fetched["leverage_brackets"] = brackets.send_ms
+            received["leverage_brackets"] = brackets.recv_ms
+        build = build_account_snapshot(
+            balance_rows=_balance_rows(account),
+            position_rows=_rows(positions),
+            open_order_rows=_rows(orders),
+            algo_order_rows=_rows(algos),
+            fetched_at_ms=fetched,
+            written_at_ms=written,
+            symbol_config_rows=_rows(configs),
+            leverage_bracket_rows=None if brackets is None else brackets.rows,
+            open_order_rows_after=_rows(orders_after),
+            algo_order_rows_after=_rows(algos_after),
+            open_orders_after_ms=_send(orders_after),
+            algo_orders_after_ms=_send(algos_after),
+            open_orders_after_recv_ms=_recv(orders_after),
+            algo_orders_after_recv_ms=_recv(algos_after),
+            received_at_ms=received,
+            account_summary=_summary(account),
+            account_summary_ms=_send(account if _summary(account) is not None else None),
+            account_summary_recv_ms=_recv(account if _summary(account) is not None else None),
+            multi_assets_mode=self._fresh_flag(self._multi, now),
+            dual_side_position=self._fresh_flag(self._dual, now),
+            settings=self._settings,
+        )
+        folder = self._folder
+        assert folder is not None
+        if not build.usable or build.document is None:
+            self._note_failure()
+            self._publish_failure(now, "writer_failed")
+            return
+        write_account_snapshot(build, folder, settings=self._settings)
+        self._failures = 0
+        self._last_ok = written
+        self._backoff_step = 0
+        self._backoff_until = 0
+        self._note_success(build.document, now)
+        self._write_status(now, build.reason)
+        self._log(build.reason)
+
+    def _ensure_key(self, now: int) -> None:
+        if _trade_names(self._environ) or self._reader.auth is None:
+            raise _KeyStop
+        if not _due(self._audit_at, now, self._seconds("ACCOUNT_SNAPSHOT_KEY_AUDIT_S")):
+            return
+        body = self._read(_RESTRICTIONS, None, "dict")
+        if body is None or not isinstance(body.body, dict):
+            raise _KeyStop
+        audit = audit_key_for_assist(body.body)
+        if not audit.get("ok_for_assist"):
+            raise _KeyStop
+        self._reader.mark_key_audited()
+        self._audit_at = now
+
+    def _clock_ok(self, now: int) -> bool:
+        if not _due(self._clock_at, now, self._seconds("ACCOUNT_SNAPSHOT_CLOCK_CHECK_S")):
+            return True
+        body = self._read(_TIME, None, "dict")
+        if body is None or not isinstance(body.body, dict):
+            return False
+        server = body.body.get("serverTime")
+        if isinstance(server, bool) or not isinstance(server, int):
+            return False
+        skew = server - body.send_ms
+        if skew < 0:
+            skew = -skew
+        if skew > catalog_int(self._settings, "ACCOUNT_SNAPSHOT_CLOCK_SKEW_MAX_MS"):
+            return False
+        self._clock_at = now
+        return True
+
+    def _refresh_modes(self, now: int) -> None:
+        limit = self._seconds("ACCOUNT_SNAPSHOT_MODE_REFRESH_S")
+        if _due(None if self._multi is None else self._multi.at_ms, now, limit):
+            self._store_flag(_MULTI, "multiAssetsMargin", now, multi=True)
+        if _due(None if self._dual is None else self._dual.at_ms, now, limit):
+            self._store_flag(_DUAL, "dualSidePosition", now, multi=False)
+
+    def _store_flag(self, path: str, key: str, now: int, *, multi: bool) -> None:
+        body = self._read(path, None, "dict")
+        if body is None or not isinstance(body.body, dict):
+            return
+        value = body.body.get(key)
+        if not isinstance(value, bool):
+            return
+        cached = _FlagCache(value, now)
+        if multi:
+            self._multi = cached
+        else:
+            self._dual = cached
+
+    def _refresh_brackets(self, now: int) -> None:
+        at = None if self._brackets is None else self._brackets.send_ms
+        if not _due(at, now, self._seconds("ACCOUNT_SNAPSHOT_BRACKET_REFRESH_S")):
+            return
+        body = self._read(_BRACKETS, None, "list")
+        if body is None or not isinstance(body.body, list):
+            return
+        self._brackets = _RowCache(list(body.body), body.send_ms, body.recv_ms)
+
+    def _read(self, path: str, params: Mapping[str, str] | None, expect: str) -> TimedBody | None:
+        try:
+            body = self._reader.get(path, params, expect=expect)
+        except ReadFailure as exc:
+            self._note_header(exc.used_weight)
+            if exc.kind == "unaudited":
+                raise _KeyStop from None
+            if exc.kind == "rate_limit" or self._header_hot(exc.used_weight):
+                raise _Abort from None
+            return None
+        self._note_header(body.used_weight)
+        if self._header_hot(body.used_weight):
+            raise _Abort from None
+        return body
+
+    def _publish_failure(self, now: int, reason: str) -> None:
+        self._note_failure()
+        folder = self._folder
+        policy = catalog_str(self._settings, "ACCOUNT_SNAPSHOT_ON_FAIL")
+        if folder is not None:
+            try:
+                if reason in _SAFETY or policy != "keep":
+                    marker = build_unusable_marker(reason, written_at_ms=now)
+                    write_account_marker(marker, folder, settings=self._settings)
+                if policy == "delete":
+                    remove_account_snapshot(folder)
+            except AccountSnapshotError:
+                self._log("writer_failed")
+        self._failures += 1
+        self._write_status(now, reason)
+        self._log(reason)
+
+    def _note_success(self, document: Mapping[str, object], now: int) -> None:
+        quantities = _quantities(document)
+        if quantities is None:
+            self._cadence = "fast"
+            return
+        if self._previous is not None and _grew(self._previous, quantities):
+            hold = self._seconds("ACCOUNT_SNAPSHOT_FAST_AFTER_FILL_S")
+            self._fast_until = now + hold * MS_PER_S
+        self._previous = quantities
+        if _resting(document) or now <= self._fast_until:
+            self._cadence = "fast"
+        else:
+            self._cadence = "slow"
+
+    def _note_failure(self) -> None:
+        if self._cadence != "slow":
+            self._cadence = "fast"
+
+    def _interval_ms(self) -> int:
+        if self._cadence == "slow":
+            return self._seconds("ACCOUNT_SNAPSHOT_WRITE_INTERVAL_S") * MS_PER_S
+        return self._seconds("ACCOUNT_SNAPSHOT_FAST_INTERVAL_S") * MS_PER_S
+
+    def _jitter_ms(self) -> int:
+        span = catalog_int(self._settings, "ACCOUNT_SNAPSHOT_JITTER_MS")
+        if span <= 0:
+            return 0
+        value = cast(_Random, self._rng).randrange(0, span + 1)
+        if isinstance(value, bool) or not isinstance(value, int):
+            return 0
+        if value < 0 or value > span:
+            return 0
+        return value
+
+    def _arm_backoff(self, now: int) -> None:
+        delay = self._seconds("ACCOUNT_SNAPSHOT_BACKOFF_BASE_S")
+        factor = self._seconds("ACCOUNT_SNAPSHOT_BACKOFF_FACTOR")
+        cap = self._seconds("ACCOUNT_SNAPSHOT_BACKOFF_MAX_S")
+        for _step in range(self._backoff_step):
+            delay *= factor
+        if delay > cap:
+            delay = cap
+        self._backoff_until = now + delay * MS_PER_S
+        self._backoff_step += 1
+
+    def _over_budget(self, now: int) -> bool:
+        return self._spent(now) + self._planned(now) > catalog_int(
+            self._settings,
+            "ACCOUNT_SNAPSHOT_WEIGHT_BUDGET_1M",
+        )
+
+    def _planned(self, now: int) -> int:
+        total = steady_cycle_weight(self._settings)
+        if _due(self._audit_at, now, self._seconds("ACCOUNT_SNAPSHOT_KEY_AUDIT_S")):
+            total += catalog_int(self._settings, "ACCOUNT_SNAPSHOT_WEIGHT_API_RESTRICTIONS")
+        if _due(self._clock_at, now, self._seconds("ACCOUNT_SNAPSHOT_CLOCK_CHECK_S")):
+            total += catalog_int(self._settings, "ACCOUNT_SNAPSHOT_WEIGHT_SERVER_TIME")
+        mode = self._seconds("ACCOUNT_SNAPSHOT_MODE_REFRESH_S")
+        multi_at = None if self._multi is None else self._multi.at_ms
+        dual_at = None if self._dual is None else self._dual.at_ms
+        if _due(multi_at, now, mode):
+            total += catalog_int(self._settings, "ACCOUNT_SNAPSHOT_WEIGHT_MULTI_ASSETS")
+        if _due(dual_at, now, mode):
+            total += catalog_int(self._settings, "ACCOUNT_SNAPSHOT_WEIGHT_POSITION_MODE")
+        bracket_at = None if self._brackets is None else self._brackets.send_ms
+        if _due(bracket_at, now, self._seconds("ACCOUNT_SNAPSHOT_BRACKET_REFRESH_S")):
+            total += catalog_int(self._settings, "ACCOUNT_SNAPSHOT_WEIGHT_LEVERAGE_BRACKET")
+        return total
+
+    def _spent(self, now: int) -> int:
+        window = catalog_int(self._settings, "ACCOUNT_SNAPSHOT_WEIGHT_WINDOW_MS")
+        self._events = [(stamp, weight) for stamp, weight in self._events if now - stamp < window]
+        return sum(weight for _stamp, weight in self._events)
+
+    def _note_send(self, send_ms: int, weight: int) -> None:
+        self._events.append((send_ms, weight))
+
+    def _note_header(self, weight: int | None) -> None:
+        if weight is not None:
+            self._last_weight = weight
+
+    def _header_hot(self, weight: int | None) -> bool:
+        if weight is None:
+            return False
+        return weight > catalog_int(self._settings, "ACCOUNT_SNAPSHOT_USED_WEIGHT_CEILING_1M")
+
+    def _fresh_flag(self, cache: _FlagCache | None, now: int) -> bool | None:
+        if cache is None:
+            return None
+        if now - cache.at_ms <= self._seconds("ACCOUNT_SNAPSHOT_MODE_REFRESH_S") * MS_PER_S:
+            return cache.value
+        return None
+
+    def _fresh_rows(self, now: int) -> _RowCache | None:
+        """Return brackets only while they are inside both the refresh bound and the fetch spread.
+
+        Older rows stay in memory so the endpoint is not called again, but they are
+        not copied into the snapshot. Their original stamps would make ``fetch_spread``.
+        """
+        cache = self._brackets
+        if cache is None:
+            return None
+        age = now - cache.send_ms
+        if age > self._seconds("ACCOUNT_SNAPSHOT_BRACKET_REFRESH_S") * MS_PER_S:
+            return None
+        if age > catalog_int(self._settings, "ACCOUNT_SNAPSHOT_MAX_FETCH_SPREAD_MS"):
+            return None
+        return cache
+
+    def _seconds(self, key: str) -> int:
+        return catalog_int(self._settings, key)
+
+    def _write_status(self, now: int, reason: str) -> None:
+        folder = self._folder
+        if folder is None:
+            return
+        payload = {
+            "last_ok_ms": self._last_ok,
+            "last_attempt_ms": now,
+            "consecutive_failures": self._failures,
+            "last_reason": reason,
+            "used_weight_1m": self._last_weight,
+        }
+        _write_status(folder, payload)
+
+
+def _trade_names(environ: Mapping[str, str]) -> bool:
+    return any(name.startswith("BINANCE_TRADE_") for name in environ)
+
+
+def _due(stamp: int | None, now: int, seconds: int) -> bool:
+    if stamp is None:
+        return True
+    return now - stamp >= seconds * MS_PER_S
+
+
+def _prepare_dir(folder: Path) -> bool:
+    if folder.is_symlink():
+        return False
+    try:
+        folder.mkdir(parents=True, exist_ok=True, mode=_DIR_MODE)
+    except OSError:
+        return False
+    if folder.is_symlink() or not folder.is_dir():
+        return False
+    try:
+        os.chmod(folder, _DIR_MODE)
+    except OSError:
+        return False
+    return True
+
+
+def _write_status(folder: Path, payload: Mapping[str, object]) -> None:
+    if tuple(sorted(payload)) != _STATUS_FIELDS:
+        return
+    target = folder / _STATUS_NAME
+    if target.is_symlink():
+        return
+    blob = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("ascii")
+    temporary = folder / (".writer-status." + os.urandom(4).hex() + ".tmp")
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, SNAPSHOT_FILE_MODE)
+        try:
+            os.write(fd, blob)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(temporary, SNAPSHOT_FILE_MODE)
+        os.replace(temporary, target)
+    except OSError:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            return
+
+
+def _rows(timed: TimedBody | None) -> list[dict[str, object]] | None:
+    if timed is None or not isinstance(timed.body, list):
+        return None
+    return [item for item in timed.body if isinstance(item, dict)]
+
+
+def _send(timed: TimedBody | None) -> int | None:
+    if timed is None:
+        return None
+    return timed.send_ms
+
+
+def _recv(timed: TimedBody | None) -> int | None:
+    if timed is None:
+        return None
+    return timed.recv_ms
+
+
+def _summary(timed: TimedBody | None) -> dict[str, object] | None:
+    rows, summary = _balance_parts(timed)
+    if rows is None:
+        return None
+    return summary
+
+
+def _balance_rows(timed: TimedBody | None) -> list[dict[str, object]] | None:
+    rows, _summary_body = _balance_parts(timed)
+    return rows
+
+
+def _balance_parts(
+    timed: TimedBody | None,
+) -> tuple[list[dict[str, object]] | None, dict[str, object] | None]:
+    if timed is None or not isinstance(timed.body, dict):
+        return None, None
+    wallet = timed.body.get("totalWalletBalance")
+    available = timed.body.get("availableBalance")
+    if wallet is None or available is None:
+        return None, None
+    return [{"asset": "USDT", "balance": wallet, "availableBalance": available}], dict(timed.body)
+
+
+def _send_map(
+    account: TimedBody | None,
+    positions: TimedBody | None,
+    orders: TimedBody | None,
+    algos: TimedBody | None,
+    configs: TimedBody | None,
+) -> dict[str, int]:
+    found: dict[str, int] = {}
+    if _balance_rows(account) is not None:
+        _put(found, "balance", account)
+    if _summary(account) is not None:
+        _put(found, "account_summary", account)
+    _put(found, "positions", positions)
+    _put(found, "open_orders", orders)
+    _put(found, "algo_orders", algos)
+    _put(found, "symbol_config", configs)
+    return found
+
+
+def _recv_map(
+    account: TimedBody | None,
+    positions: TimedBody | None,
+    orders: TimedBody | None,
+    algos: TimedBody | None,
+    configs: TimedBody | None,
+) -> dict[str, int]:
+    found: dict[str, int] = {}
+    if _balance_rows(account) is not None:
+        _put_recv(found, "balance", account)
+    if _summary(account) is not None:
+        _put_recv(found, "account_summary", account)
+    _put_recv(found, "positions", positions)
+    _put_recv(found, "open_orders", orders)
+    _put_recv(found, "algo_orders", algos)
+    _put_recv(found, "symbol_config", configs)
+    return found
+
+
+def _put(found: dict[str, int], name: str, timed: TimedBody | None) -> None:
+    if timed is None:
+        return
+    if _rows(timed) is not None or name in {"balance", "account_summary"}:
+        found[name] = timed.send_ms
+
+
+def _put_recv(found: dict[str, int], name: str, timed: TimedBody | None) -> None:
+    if timed is not None and (_rows(timed) is not None or name in {"balance", "account_summary"}):
+        found[name] = timed.recv_ms
+
+
+def _resting(document: Mapping[str, object]) -> bool:
+    pending = document.get("pending_orders")
+    return isinstance(pending, list) and len(pending) > 0
+
+
+def _quantities(document: Mapping[str, object]) -> dict[tuple[str, str], Decimal] | None:
+    rows = document.get("positions")
+    if not isinstance(rows, list):
+        return None
+    found: dict[tuple[str, str], Decimal] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            return None
+        symbol = row.get("symbol")
+        side = row.get("position_side")
+        raw = row.get("qty")
+        if not isinstance(symbol, str) or not isinstance(raw, str):
+            return None
+        side_text = side if isinstance(side, str) else ""
+        try:
+            qty = Decimal(raw)
+        except InvalidOperation:
+            return None
+        found[(symbol, side_text)] = qty
+    return found
+
+
+def _grew(
+    previous: Mapping[tuple[str, str], Decimal],
+    current: Mapping[tuple[str, str], Decimal],
+) -> bool:
+    for key, qty in current.items():
+        if qty > previous.get(key, Decimal(0)):
+            return True
+    return False

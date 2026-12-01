@@ -1,0 +1,15 @@
+[
+  {
+    "symbol": "BTCUSDT",
+    "brackets": [
+      {
+        "bracket": 1,
+        "initialLeverage": 5,
+        "notionalCap": 1000,
+        "notionalFloor": 0,
+        "maintMarginRatio": 0.004,
+        "cum": 0
+      }
+    ]
+  }
+]
