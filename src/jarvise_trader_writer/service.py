@@ -138,7 +138,7 @@ class WriterService:
         auth: BinanceAuth | None,
         transport: GetTransport,
         clock: Callable[[], int],
-        monotonic: Callable[[], int] | None = None,
+        monotonic: Callable[[], int],
         sleep: Callable[[float], None],
         rng: object,
         log: Callable[[str], None],
@@ -146,7 +146,7 @@ class WriterService:
     ) -> None:
         self._settings = settings
         self._clock = clock
-        self._mono_fn = clock if monotonic is None else monotonic
+        self._mono_fn = monotonic
         self._sleep = sleep
         self._rng = rng
         self._log = log
@@ -226,11 +226,12 @@ class WriterService:
                 return
             self._folder = folder
             if not self._config_checked:
+                fits = _config_fits(self._settings)
                 self._config_checked = True
-                if not _config_fits(self._settings):
+                if not fits:
                     self._config_bad = True
                     self._log("config_invalid")
-                    self._publish_failure(wall, "writer_failed", log=False)
+                    self._publish_failure(wall, "writer_failed", log=False, force_marker=True)
                     return
             if self._stopped:
                 return
@@ -412,7 +413,6 @@ class WriterService:
             now,
             self._seconds("ACCOUNT_SNAPSHOT_KEY_AUDIT_S"),
         )
-        self._force_audit = False
         if not due:
             return
         body = self._read(_RESTRICTIONS, None, "dict")
@@ -427,6 +427,7 @@ class WriterService:
             raise _KeyStop
         self._reader.mark_key_audited()
         self._audit_at = now
+        self._force_audit = False
         self._key_retry_step = 0
         self._key_retry_until = 0
 
@@ -494,13 +495,21 @@ class WriterService:
             raise _Abort from None
         return body
 
-    def _publish_failure(self, now: int, reason: str, *, log: bool = True) -> None:
+    def _publish_failure(
+        self,
+        now: int,
+        reason: str,
+        *,
+        log: bool = True,
+        force_marker: bool = False,
+    ) -> None:
         self._note_failure()
         folder = self._folder
         policy = catalog_str(self._settings, "ACCOUNT_SNAPSHOT_ON_FAIL")
         if folder is not None:
             try:
-                if reason in _SAFETY or policy != "keep":
+                # config_invalid passes force_marker so keep still writes the marker.
+                if force_marker or reason in _SAFETY or policy != "keep":
                     marker = build_unusable_marker(reason, written_at_ms=now)
                     write_account_marker(marker, folder, settings=self._settings)
                 if policy == "delete":
@@ -753,8 +762,8 @@ def _write_status(folder: Path, payload: Mapping[str, object]) -> None:
         dirfd = open_directory(folder)
     except AccountSnapshotError:
         return
-    temporary = ".writer-status." + os.urandom(4).hex() + ".tmp"
     try:
+        temporary = ".writer-status." + os.urandom(4).hex() + ".tmp"
         try:
             write_file_no_follow(dirfd, temporary, blob, SNAPSHOT_FILE_MODE)
             os.replace(temporary, _STATUS_NAME, src_dir_fd=dirfd, dst_dir_fd=dirfd)

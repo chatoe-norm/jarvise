@@ -190,7 +190,7 @@ def _service(
         auth=AUTH,
         transport=router,
         clock=used,
-        monotonic=monotonic,
+        monotonic=used if monotonic is None else monotonic,
         sleep=sleeps.append,
         rng=_Fixed(0),
         log=logs.append,
@@ -280,11 +280,13 @@ def test_cold_cycle_is_get_only_and_ordered(tmp_path: Path) -> None:
 def test_trade_env_name_blocks_before_any_read(tmp_path: Path) -> None:
     router = Router()
     logs: list[str] = []
+    clock = Clock()
     service = WriterService(
         settings=_writer_settings(tmp_path),
         auth=AUTH,
         transport=router,
-        clock=Clock(),
+        clock=clock,
+        monotonic=clock,
         sleep=lambda _seconds: None,
         rng=_Fixed(0),
         log=logs.append,
@@ -734,11 +736,13 @@ def test_bad_directory_does_not_fetch(tmp_path: Path) -> None:
     relative = _writer_settings(tmp_path)
     values = dict(relative._values)
     values["ACCOUNT_SNAPSHOT_DIR"] = "relative/book"
+    clock = Clock()
     service = WriterService(
         settings=TraderSettings(_values=MappingProxyType(values)),
         auth=AUTH,
         transport=router,
-        clock=Clock(),
+        clock=clock,
+        monotonic=clock,
         sleep=lambda _seconds: None,
         rng=_Fixed(0),
         log=logs.append,
