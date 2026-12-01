@@ -45,7 +45,8 @@ from jarvise_trader.regime import TimeframeRegime
 
 FIXTURES = Path(__file__).parent / "fixtures"
 _SECRET_TEXT = re.compile(r"(?i)(api[_-]?key|secret|private[_-]?key|BEGIN |BINANCE_|sk-|eyJ)")
-_LONG_ID = re.compile(r"\d{8,}")
+# A decimal fraction is a balance, not an id. The dot keeps those digits out of this run.
+_LONG_ID = re.compile(r"(?<!\.)\d{8,}")
 
 
 def _fixture(name: str) -> list[dict[str, object]]:

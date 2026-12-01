@@ -461,7 +461,7 @@ def coverage_label(
     stop = _decimal_price(position.stop_exact, position.stop)
     if stop is None or not position.stop_covered:
         return "uncovered"
-    mark = _decimal_price(None, position.mark)
+    mark = _decimal_price(position.mark_exact, position.mark)
     if mark is not None:
         through = stop >= mark if position.side == "long" else stop <= mark
         if through:

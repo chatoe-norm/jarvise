@@ -761,14 +761,20 @@ def _wallet_figures(
         tol_usdt = Decimal(str(catalog_float(loaded, "ACCOUNT_SNAPSHOT_BALANCE_TOL_USDT")))
         tol_frac = Decimal(str(catalog_float(loaded, "ACCOUNT_SNAPSHOT_BALANCE_TOL_FRAC")))
         zero = Decimal(0)
+        product_width = len(tol_frac.as_tuple().digits) + len(total.as_tuple().digits)
+
+        def _scale() -> Decimal:
+            return tol_frac * abs(total)
+
+        scaled = _exact_apply((tol_frac, total), 2, _scale, precision=product_width)
 
         def _over() -> bool:
-            scaled = tol_frac * abs(total)
             tol = tol_usdt if tol_usdt >= scaled else scaled
             room = total + (upnl if upnl > 0 else zero) + tol
             return available_amount > room
 
-        if _exact_apply((tol_usdt, tol_frac, total, upnl, available_amount, zero), 8, _over):
+        operands = (tol_usdt, scaled, total, upnl, available_amount, zero)
+        if _exact_apply(operands, len(operands), _over):
             warnings.append("balance_check_warn")
     return total, available_amount, warnings
 
@@ -1845,6 +1851,32 @@ def _trailing_qualifies(row: _Facts, book: Sequence[_Opened]) -> bool:
     return True
 
 
+def _hedge_book(book: Sequence[_Opened]) -> bool:
+    return any(position.position_side in {"LONG", "SHORT"} for position in book)
+
+
+def _position_mode_fits(row: _Facts, book: Sequence[_Opened]) -> bool:
+    """True when ``positionSide`` belongs to the mode shown by open positions."""
+    if not row.position_side_present:
+        return True
+    if _hedge_book(book):
+        return row.position_side in {"LONG", "SHORT"}
+    return row.position_side == "BOTH"
+
+
+def _orphan_malformed(row: _Facts, book: Sequence[_Opened]) -> bool:
+    """A leftover row that stays unknown, the same as before the orphan rule.
+
+    A real stop needs a side, a working quantity unless it closes the whole
+    position, and a ``positionSide`` the account mode accepts.
+    """
+    if row.book_side is None:
+        return True
+    if not _on(row.close_position) and _remaining_of(row) <= 0:
+        return True
+    return not _position_mode_fits(row, book)
+
+
 def _protective_class(row: _Facts, book: Sequence[_Opened]) -> OrderClass:
     looking = _looks_protective(row, book)
     problem = _quantity_reason(row)
@@ -1859,6 +1891,8 @@ def _protective_class(row: _Facts, book: Sequence[_Opened]) -> OrderClass:
     whole = _on(row.close_position)
     if not any(_closes(row, position) for position in book):
         if row.symbol is not None and all(position.symbol != row.symbol for position in book):
+            if _orphan_malformed(row, book):
+                return _unknown(("unknown_order_shape",), looking)
             return OrderClass(_Kind.ORPHAN, (), _remaining_of(row), whole, False)
         return _unknown(("unknown_order_shape",), looking)
     if whole and _close_all_exhausted(row):
@@ -2160,7 +2194,12 @@ def _extra_shape(row: Mapping[str, object], source: str, otype: str | None) -> b
         _numeric_control_blocks(row, key) for key in _TRAILING_KEYS
     ):
         return True
-    return source == "algo_orders" and otype in _STOP_LIKE and _algo_type_rejected(row)
+    if source == "algo_orders" and otype in _STOP_LIKE | {"TAKE_PROFIT_MARKET"}:
+        # Stops may omit algoType. A take-profit must name CONDITIONAL.
+        if otype == "TAKE_PROFIT_MARKET" and "algoType" not in row:
+            return True
+        return _algo_type_rejected(row)
+    return False
 
 
 def _numeric_control_blocks(row: Mapping[str, object], key: str) -> bool:

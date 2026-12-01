@@ -112,6 +112,7 @@ class AccountPosition:
     liq_fee_rate: float | None = None
     stop_exact: Decimal | None = None
     liquidation_exact: Decimal | None = None
+    mark_exact: Decimal | None = None
 
     def __post_init__(self) -> None:
         if self.side not in _SIDES:
@@ -161,6 +162,7 @@ class AccountPosition:
             "liquidation_exact",
             _exact_price(self.liquidation_exact, "liquidation_exact"),
         )
+        object.__setattr__(self, "mark_exact", _exact_price(self.mark_exact, "mark_exact"))
 
 
 @dataclass(frozen=True, slots=True)

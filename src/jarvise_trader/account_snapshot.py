@@ -246,17 +246,29 @@ def _operand_precision(numbers: Sequence[Decimal], terms: int) -> int:
     return highest + len(str(terms)) - cast(int, lowest) + 1
 
 
-def _private_context(numbers: Sequence[Decimal], terms: int) -> Context:
-    context = Context(prec=_operand_precision(numbers, terms))
+def _private_context(
+    numbers: Sequence[Decimal],
+    terms: int,
+    precision: int | None = None,
+) -> Context:
+    """A trapped context. ``precision`` sizes one product; sums derive it."""
+    width = _operand_precision(numbers, terms) if precision is None else precision
+    context = Context(prec=width)
     context.traps[Inexact] = True
     context.traps[Rounded] = True
     return context
 
 
-def _exact_apply(numbers: Sequence[Decimal], terms: int, run: Callable[[], _R]) -> _R:
+def _exact_apply(
+    numbers: Sequence[Decimal],
+    terms: int,
+    run: Callable[[], _R],
+    *,
+    precision: int | None = None,
+) -> _R:
     """Run ``run`` in a private context. Rounding becomes ``SnapshotNumberError``."""
     try:
-        with localcontext(_private_context(numbers, max(terms, 1))):
+        with localcontext(_private_context(numbers, max(terms, 1), precision)):
             return run()
     except (Inexact, Rounded, InvalidOperation, OverflowError, ValueError):
         raise SnapshotNumberError from None
@@ -1911,6 +1923,7 @@ def _to_position(item: _PositionDoc, resting: set[str]) -> AccountPosition:
         liq_fee_rate=_as_float(item.liq_fee_rate),
         stop_exact=price,
         liquidation_exact=item.liquidation_price,
+        mark_exact=item.mark,
     )
 
 
