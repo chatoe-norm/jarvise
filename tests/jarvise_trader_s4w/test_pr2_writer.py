@@ -747,24 +747,25 @@ def test_bad_directory_does_not_fetch(tmp_path: Path) -> None:
 
 
 def test_status_write_errors_are_swallowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = {
+        "consecutive_failures": 0,
+        "last_attempt_ms": 1,
+        "last_ok_ms": None,
+        "last_reason": "ok",
+        "used_weight_1m": None,
+    }
     _write_status(tmp_path, {"extra": 1})
     assert not (tmp_path / "writer_status.json").exists()
-    monkeypatch.setattr(os, "replace", lambda *_args: (_ for _ in ()).throw(OSError("replace")))
-    monkeypatch.setattr(Path, "unlink", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("unlink")))
-    _write_status(
-        tmp_path,
-        {
-            "consecutive_failures": 0,
-            "last_attempt_ms": 1,
-            "last_ok_ms": None,
-            "last_reason": "ok",
-            "used_weight_1m": None,
-        },
-    )
+    _write_status(tmp_path / "missing-parent" / "book", payload)
+    assert not (tmp_path / "missing-parent").exists()
+    monkeypatch.setattr(os, "replace", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("replace")))
+    _write_status(tmp_path, payload)
+    monkeypatch.setattr(os, "unlink", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("unlink")))
+    _write_status(tmp_path, payload)
 
 
 def test_prepare_dir_chmod_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(os, "chmod", lambda *_args: (_ for _ in ()).throw(OSError("chmod")))
+    monkeypatch.setattr(os, "fchmod", lambda *_args: (_ for _ in ()).throw(OSError("chmod")))
     assert _prepare_dir(tmp_path / "fresh") is False
 
 
@@ -1034,10 +1035,16 @@ def test_defensive_parsers_and_prepare(tmp_path: Path, monkeypatch: pytest.Monke
         ("BTCUSDT", ""): Decimal("1")
     }
     target = tmp_path / "odd"
-    monkeypatch.setattr(Path, "mkdir", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(Path, "is_symlink", lambda _self: False)
-    monkeypatch.setattr(Path, "is_dir", lambda _self: False)
+    target.write_text("x", encoding="ascii")
     assert _prepare_dir(target) is False
+
+    def _anchor(*_args: object, **_kwargs: object) -> tuple[int, list[str]]:
+        from jarvise_trader.account_snapshot import AccountSnapshotError
+
+        raise AccountSnapshotError("not_a_directory")
+
+    monkeypatch.setattr("jarvise_trader_writer.service.open_anchor", _anchor)
+    assert _prepare_dir(tmp_path / "fresh") is False
     router = Router()
     service, _logs, _sleeps, _clock = _service(tmp_path, router)
     service._note_success({"positions": None}, "ok", 1, None, None, None, None)

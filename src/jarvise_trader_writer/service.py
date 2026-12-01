@@ -20,10 +20,15 @@ from jarvise_trader.account_snapshot import (
     SNAPSHOT_FILE_MODE,
     AccountSnapshotError,
     build_unusable_marker,
+    component_is_symlink,
     default_snapshot_dir,
+    open_anchor,
+    open_component,
+    open_directory,
     remove_account_snapshot,
     write_account_marker,
     write_account_snapshot,
+    write_file_no_follow,
 )
 from jarvise_trader.account_source import build_account_snapshot, is_resting_entry
 from jarvise_trader.read_settings import catalog_bool, catalog_int, catalog_str
@@ -617,26 +622,43 @@ def _due(stamp: int | None, now: int, seconds: int) -> bool:
 
 
 def _prepare_dir(folder: Path) -> bool:
-    if folder.is_symlink():
+    """Create ``folder`` without following a symlink in any component."""
+    try:
+        current, parts = open_anchor(folder)
+    except AccountSnapshotError:
         return False
     try:
-        folder.mkdir(parents=True, exist_ok=True, mode=_DIR_MODE)
-    except OSError:
+        for part in parts:
+            current = _open_or_make(current, part)
+        os.fchmod(current, _DIR_MODE)
+    except (AccountSnapshotError, OSError):
+        os.close(current)
         return False
-    if folder.is_symlink() or not folder.is_dir():
-        return False
-    try:
-        os.chmod(folder, _DIR_MODE)
-    except OSError:
-        return False
+    os.close(current)
     return True
+
+
+def _open_or_make(current: int, part: str) -> int:
+    """Open ``part``, creating a directory when it is absent.
+
+    On success ``current`` is closed and the child fd is returned. On failure
+    ``current`` stays open.
+    """
+    if component_is_symlink(current, part):
+        raise AccountSnapshotError("symlink")
+    try:
+        return open_component(current, part)
+    except AccountSnapshotError:
+        pass
+    try:
+        os.mkdir(part, _DIR_MODE, dir_fd=current)
+    except OSError as exc:
+        raise AccountSnapshotError("not_a_directory") from exc
+    return open_component(current, part)
 
 
 def _write_status(folder: Path, payload: Mapping[str, object]) -> None:
     if tuple(sorted(payload)) != _STATUS_FIELDS:
-        return
-    target = folder / _STATUS_NAME
-    if target.is_symlink():
         return
     blob = json.dumps(
         payload,
@@ -644,21 +666,22 @@ def _write_status(folder: Path, payload: Mapping[str, object]) -> None:
         separators=(",", ":"),
         ensure_ascii=True,
     ).encode("ascii")
-    temporary = folder / (".writer-status." + os.urandom(4).hex() + ".tmp")
     try:
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, SNAPSHOT_FILE_MODE)
+        dirfd = open_directory(folder)
+    except AccountSnapshotError:
+        return
+    temporary = ".writer-status." + os.urandom(4).hex() + ".tmp"
+    try:
         try:
-            os.write(fd, blob)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.chmod(temporary, SNAPSHOT_FILE_MODE)
-        os.replace(temporary, target)
-    except OSError:
-        try:
-            temporary.unlink(missing_ok=True)
+            write_file_no_follow(dirfd, temporary, blob, SNAPSHOT_FILE_MODE)
+            os.replace(temporary, _STATUS_NAME, src_dir_fd=dirfd, dst_dir_fd=dirfd)
         except OSError:
-            return
+            try:
+                os.unlink(temporary, dir_fd=dirfd)
+            except OSError:
+                return
+    finally:
+        os.close(dirfd)
 
 
 def _rows(timed: TimedBody | None) -> list[dict[str, object]] | None:
