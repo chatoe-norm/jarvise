@@ -218,6 +218,13 @@ function AuthPage({ meta }: { meta: Meta | null }) {
   return (
     <div className="shell auth-shell">
       <div className="auth-panel">
+        <img
+          className="brand-logo brand-logo-auth"
+          src="/logo-round-256.png"
+          alt="NormFintech"
+          width={72}
+          height={72}
+        />
         <p className="brand">NormFintech</p>
         <h1 className="auth-title">Partner</h1>
         {phase === "wait" ? <p className="lede">กำลังเปิด LINE…</p> : null}
@@ -538,6 +545,13 @@ function Dashboard() {
       <div className="card dash-head">
         <div className="row dash-head-row">
           <div className="center-copy" style={{ flex: 1 }}>
+            <img
+              className="brand-logo brand-logo-dash"
+              src="/logo-round-256.png"
+              alt="NormFintech"
+              width={48}
+              height={48}
+            />
             <p className="eyebrow">พอร์ตพาร์ทเนอร์</p>
             <h1 style={{ marginBottom: 0 }}>{displayName}</h1>
           </div>

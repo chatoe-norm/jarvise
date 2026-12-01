@@ -73,6 +73,25 @@ a {
   text-align: left;
 }
 
+.brand-logo {
+  display: block;
+  margin-left: auto;
+  margin-right: auto;
+  object-fit: contain;
+}
+
+.brand-logo-auth {
+  width: 72px;
+  height: 72px;
+  margin-bottom: 12px;
+}
+
+.brand-logo-dash {
+  width: 48px;
+  height: 48px;
+  margin-bottom: 8px;
+}
+
 .brand {
   margin: 0;
   font-size: 1.55rem;
