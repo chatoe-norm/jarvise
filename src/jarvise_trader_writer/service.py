@@ -138,6 +138,7 @@ class WriterService:
         auth: BinanceAuth | None,
         transport: GetTransport,
         clock: Callable[[], int],
+        monotonic: Callable[[], int] | None = None,
         sleep: Callable[[float], None],
         rng: object,
         log: Callable[[str], None],
@@ -145,6 +146,7 @@ class WriterService:
     ) -> None:
         self._settings = settings
         self._clock = clock
+        self._mono_fn = clock if monotonic is None else monotonic
         self._sleep = sleep
         self._rng = rng
         self._log = log
@@ -165,6 +167,9 @@ class WriterService:
         self._told_disabled = False
         self._config_checked = False
         self._config_bad = False
+        self._prev_wall: int | None = None
+        self._prev_mono: int | None = None
+        self._force_audit = False
         self._audit_at: int | None = None
         self._clock_at: int | None = None
         self._multi: _FlagCache | None = None
@@ -205,8 +210,9 @@ class WriterService:
             return
         if self._config_bad:
             return
-        now = self._clock()
-        self._cycle_now = now
+        wall, mono = self._sample_clocks()
+        self._note_step(wall, mono)
+        self._cycle_now = mono
         self._hold_ms = 0
         self._planned_sleep_ms = None
         try:
@@ -224,42 +230,60 @@ class WriterService:
                 if not _config_fits(self._settings):
                     self._config_bad = True
                     self._log("config_invalid")
-                    self._publish_failure(now, "writer_failed", log=False)
+                    self._publish_failure(wall, "writer_failed", log=False)
                     return
             if self._stopped:
                 return
-            if now < self._backoff_until:
-                self._write_status(now, "rate_limited")
+            if mono < self._backoff_until:
+                self._write_status(wall, "rate_limited")
                 self._log("rate_limited")
                 return
-            if now < self._key_retry_until:
+            if mono < self._key_retry_until:
                 return
-            if self._over_budget(now):
-                wait = self._budget_wait_ms(now)
+            if self._over_budget(mono):
+                wait = self._budget_wait_ms(mono)
                 sleep_ms = max(self._interval_ms() + self._jitter_ms(), wait)
                 self._planned_sleep_ms = sleep_ms
-                if self._sleep_stales(now, sleep_ms):
-                    self._publish_failure(now, "rate_limited")
+                if self._sleep_stales(wall, sleep_ms):
+                    self._publish_failure(wall, "rate_limited")
                 return
             try:
-                self._publish(now)
+                self._publish(wall, mono)
             except _Abort as exc:
-                self._arm_backoff(now, exc.retry_after_s)
-                self._publish_failure(now, "rate_limited")
+                self._arm_backoff(mono, exc.retry_after_s)
+                self._publish_failure(wall, "rate_limited")
             except _KeyStop:
                 self._stopped = True
-                self._publish_failure(now, "key_unsafe")
+                self._publish_failure(wall, "key_unsafe")
             except _KeyRetry:
-                self._arm_key_retry(now)
-                self._publish_failure(now, "key_unsafe")
+                self._arm_key_retry(mono)
+                self._publish_failure(wall, "key_unsafe")
             except AccountSnapshotError:
-                self._publish_failure(now, "writer_failed")
+                self._publish_failure(wall, "writer_failed")
         except Exception as exc:
             self._log(type(exc).__name__)
             try:
-                self._publish_failure(now, "writer_failed")
+                self._publish_failure(wall, "writer_failed")
             except Exception as inner:
                 self._log(type(inner).__name__)
+
+    def _sample_clocks(self) -> tuple[int, int]:
+        wall = self._clock()
+        if self._mono_fn is self._clock:
+            return wall, wall
+        return wall, self._mono_fn()
+
+    def _note_step(self, wall: int, mono: int) -> None:
+        previous_wall = self._prev_wall
+        previous_mono = self._prev_mono
+        self._prev_wall = wall
+        self._prev_mono = mono
+        if previous_wall is None or previous_mono is None:
+            return
+        gap = abs((wall - previous_wall) - (mono - previous_mono))
+        if gap > catalog_int(self._settings, "ACCOUNT_SNAPSHOT_CLOCK_STEP_MS"):
+            self._force_clock = True
+            self._force_audit = True
 
     def next_wait_ms(self) -> int:
         if self._backoff_until > self._cycle_now:
@@ -270,27 +294,27 @@ class WriterService:
             return self._planned_sleep_ms
         return max(self._interval_ms() + self._jitter_ms(), self._hold_ms)
 
-    def _publish(self, now: int) -> None:
+    def _publish(self, wall: int, mono: int) -> None:
         if self._force_clock:
             self._reader.allow_time_before_audit(True)
             self._clock_at = None
             try:
-                clock_ok = self._clock_ok(now)
+                clock_ok = self._clock_ok(mono)
             finally:
                 self._reader.allow_time_before_audit(False)
             if not clock_ok:
-                self._arm_key_retry(now)
-                self._publish_failure(now, "clock_skew")
+                self._arm_key_retry(mono)
+                self._publish_failure(wall, "clock_skew")
                 return
             self._force_clock = False
-        self._ensure_key(now)
-        if not self._clock_ok(now):
-            self._publish_failure(now, "clock_skew")
+        self._ensure_key(mono)
+        if not self._clock_ok(mono):
+            self._publish_failure(wall, "clock_skew")
             return
-        self._refresh_modes(now)
-        dual = self._fresh_flag(self._dual, now)
+        self._refresh_modes(mono)
+        dual = self._fresh_flag(self._dual, mono)
         if not isinstance(dual, bool):
-            self._publish_failure(now, "writer_failed")
+            self._publish_failure(wall, "writer_failed")
             return
 
         def _need(path: str, params: Mapping[str, str] | None, expect: str) -> TimedBody:
@@ -307,7 +331,7 @@ class WriterService:
                 else:
                     read.append(self._read(path, params, expect))
         except _SectionFailed:
-            self._publish_failure(now, "writer_failed")
+            self._publish_failure(wall, "writer_failed")
             return
         orders, algos, account, positions, configs, brackets, orders_after, algos_after = read
         written = self._clock()
@@ -345,7 +369,7 @@ class WriterService:
             account_summary=_summary(account),
             account_summary_ms=_send(account if _summary(account) is not None else None),
             account_summary_recv_ms=_recv(account if _summary(account) is not None else None),
-            multi_assets_mode=self._fresh_flag(self._multi, now),
+            multi_assets_mode=self._fresh_flag(self._multi, mono),
             dual_side_position=dual,
             settings=self._settings,
         )
@@ -353,7 +377,7 @@ class WriterService:
         assert folder is not None
         if not build.usable or build.document is None:
             self._note_failure()
-            self._publish_failure(now, "writer_failed")
+            self._publish_failure(wall, "writer_failed")
             return
         write_account_snapshot(build, folder, settings=self._settings)
         self._failures = 0
@@ -364,19 +388,25 @@ class WriterService:
         self._note_success(
             build.document,
             build.reason,
-            now,
+            mono,
             order_rows,
             algo_rows,
             order_rows_after,
             algo_rows_after,
         )
-        self._write_status(now, build.reason)
+        self._write_status(wall, build.reason)
         self._log(build.reason)
 
     def _ensure_key(self, now: int) -> None:
         if _trade_names(self._environ) or self._reader.auth is None:
             raise _KeyStop
-        if not _due(self._audit_at, now, self._seconds("ACCOUNT_SNAPSHOT_KEY_AUDIT_S")):
+        due = self._force_audit or _due(
+            self._audit_at,
+            now,
+            self._seconds("ACCOUNT_SNAPSHOT_KEY_AUDIT_S"),
+        )
+        self._force_audit = False
+        if not due:
             return
         body = self._read(_RESTRICTIONS, None, "dict")
         if body is None:
@@ -561,7 +591,8 @@ class WriterService:
 
     def _planned(self, now: int) -> int:
         total = steady_cycle_weight(self._settings)
-        if _due(self._audit_at, now, self._seconds("ACCOUNT_SNAPSHOT_KEY_AUDIT_S")):
+        audit_due = _due(self._audit_at, now, self._seconds("ACCOUNT_SNAPSHOT_KEY_AUDIT_S"))
+        if self._force_audit or audit_due:
             total += catalog_int(self._settings, "ACCOUNT_SNAPSHOT_WEIGHT_API_RESTRICTIONS")
         clock_due = _due(self._clock_at, now, self._seconds("ACCOUNT_SNAPSHOT_CLOCK_CHECK_S"))
         if self._force_clock or clock_due:
@@ -580,7 +611,8 @@ class WriterService:
         return sum(weight for _stamp, weight in self._events)
 
     def _note_send(self, send_ms: int, weight: int) -> None:
-        self._events.append((send_ms, weight))
+        stamp = send_ms if self._mono_fn is self._clock else self._mono_fn()
+        self._events.append((stamp, weight))
 
     def _note_header(self, weight: int | None) -> None:
         if weight is not None:

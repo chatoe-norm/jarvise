@@ -178,6 +178,8 @@ def _service(
     folder: Path,
     router: Router,
     clock: Clock | Frozen | None = None,
+    *,
+    monotonic: Clock | Frozen | None = None,
     **overrides: object,
 ) -> tuple[WriterService, list[str], list[float], Clock | Frozen]:
     used = Clock() if clock is None else clock
@@ -188,6 +190,7 @@ def _service(
         auth=AUTH,
         transport=router,
         clock=used,
+        monotonic=monotonic,
         sleep=sleeps.append,
         rng=_Fixed(0),
         log=logs.append,

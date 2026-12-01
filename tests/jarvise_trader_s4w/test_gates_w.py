@@ -11,7 +11,9 @@ import pytest
 from tests.jarvise_trader_s4w.test_pr2_fix1 import _PERMISSIONS, _assert_budget, _perm
 from tests.jarvise_trader_s4w.test_pr2_fix2 import _GOOD
 from tests.jarvise_trader_s4w.test_pr2_writer import (
+    START,
     Clock,
+    Frozen,
     Router,
     Scripted,
     _service,
@@ -24,6 +26,8 @@ from jarvise_trader_writer.service import _max_sequential_reads
 _RESTRICTIONS = "/sapi/v1/account/apiRestrictions"
 _TIME = "/fapi/v1/time"
 _ACCOUNT = "/fapi/v3/account"
+_ORDERS = "/fapi/v1/openOrders"
+_FIVE_HOURS_MS = 5 * 3_600_000
 _NEG_1021 = b'{"code":-1021,"msg":"outside-recvWindow"}'
 
 
@@ -197,6 +201,64 @@ def test_default_age_limit_still_publishes(tmp_path: Path) -> None:
     assert logs == ["ok"]
     assert len(router.calls) == _max_sequential_reads()
     assert not (tmp_path / MARKER_NAME).exists()
+
+
+@pytest.mark.parametrize("kind", ["ban", "key"])
+def test_wall_jump_back_does_not_stretch_backoff_or_key_retry(tmp_path: Path, kind: str) -> None:
+    wall = Frozen(START)
+    mono = Frozen(START)
+    router = Router()
+    if kind == "ban":
+        router.queue[_ORDERS] = [Scripted(status=429, body=b"{}")]
+    else:
+        router.queue[_RESTRICTIONS] = [Scripted(status=500, body=b"{}")]
+    service, _logs, _sleeps, _clock = _service(tmp_path, router, wall, monotonic=mono)
+    service.cycle()
+    wait = service.next_wait_ms()
+    assert wait == 30_000
+    calls = len(router.calls)
+    wall.now -= _FIVE_HOURS_MS
+    service.cycle()
+    assert service.next_wait_ms() == wait
+    assert len(router.calls) == calls
+
+
+@pytest.mark.parametrize("delta", [6_000, -6_000])
+def test_wall_step_past_the_threshold_rereads_audit_and_time(tmp_path: Path, delta: int) -> None:
+    wall = Frozen(START)
+    mono = Frozen(START)
+    router = Router()
+    service, _logs, _sleeps, _clock = _service(tmp_path, router, wall, monotonic=mono)
+    service.cycle()
+    wall.now += 10
+    mono.now += 10
+    before = len(router.calls)
+    service.cycle()
+    quiet = router.calls[before:]
+    assert _RESTRICTIONS not in quiet
+    assert _TIME not in quiet
+    wall.now += delta
+    mono.now += 10
+    before = len(router.calls)
+    service.cycle()
+    fresh = router.calls[before:]
+    assert _RESTRICTIONS in fresh
+    assert _TIME in fresh
+
+
+@pytest.mark.parametrize("delta", [4_000, 5_000])
+def test_wall_step_within_the_threshold_forces_nothing(tmp_path: Path, delta: int) -> None:
+    wall = Frozen(START)
+    mono = Frozen(START)
+    router = Router()
+    service, _logs, _sleeps, _clock = _service(tmp_path, router, wall, monotonic=mono)
+    service.cycle()
+    wall.now += delta
+    before = len(router.calls)
+    service.cycle()
+    fresh = router.calls[before:]
+    assert _RESTRICTIONS not in fresh
+    assert _TIME not in fresh
 
 
 def test_false_invented_flag_and_unknown_metadata_still_publish(tmp_path: Path) -> None:

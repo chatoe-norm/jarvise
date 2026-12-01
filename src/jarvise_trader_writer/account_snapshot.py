@@ -31,6 +31,7 @@ def build_service(
     auth: object = _MISSING,
     transport: object = _MISSING,
     clock: Callable[[], int] | None = None,
+    monotonic: Callable[[], int] | None = None,
     sleep: Callable[[float], None] | None = None,
     rng: object = _MISSING,
     log: Callable[[str], None] | None = None,
@@ -48,6 +49,7 @@ def build_service(
         auth=resolved,
         transport=cast(HttpxGetTransport, used_transport),
         clock=_wall_ms if clock is None else clock,
+        monotonic=_mono_ms if monotonic is None else monotonic,
         sleep=time.sleep if sleep is None else sleep,
         rng=random.Random() if rng is _MISSING else rng,
         log=_stderr if log is None else log,
@@ -61,6 +63,10 @@ def main() -> None:
 
 def _wall_ms() -> int:
     return int(time.time() * MS_PER_S)
+
+
+def _mono_ms() -> int:
+    return time.monotonic_ns() // 1_000_000
 
 
 def _stderr(code: str) -> None:
