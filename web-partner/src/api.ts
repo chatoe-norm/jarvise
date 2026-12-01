@@ -5,8 +5,10 @@ export type Meta = {
   terms_version: string;
   privacy_version: string;
   min_deposit_usdt: string;
-  /** Server default THB per 1 USDT (not a secret). */
+  /** Server current THB per 1 USDT (not a secret). */
   thb_per_usdt?: string;
+  /** `binance_th` or `env` fallback. */
+  source?: string;
   google_client_id: string | null;
   liff_id: string | null;
   line_login: boolean;
@@ -22,6 +24,10 @@ export type DepositGate = {
   kyc_required: boolean;
   request_pending: boolean;
   min_deposit_usdt: string;
+  thb_per_usdt?: string;
+  source?: string;
+  expires_at_ms?: number;
+  quote_token?: string;
 };
 
 export type CardPayload = {
@@ -112,15 +118,18 @@ export function submitAction(code: string, totp?: string) {
   });
 }
 
-export function deposit(amountThb: string, slip: File) {
+export function deposit(amountThb: string, slip: File, quoteToken?: string) {
   const form = new FormData();
   form.append("amount_thb", amountThb);
   form.append("slip", slip);
+  if (quoteToken) form.append("quote_token", quoteToken);
   return call<{
     ok: boolean;
     request_id: string;
     quoted_usdt: string;
     thb_per_usdt?: string;
+    source?: string;
+    quote_revalidated?: boolean;
   }>("/api/partner/deposit", {
     method: "POST",
     body: form,

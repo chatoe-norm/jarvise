@@ -1629,6 +1629,9 @@ def _send_pending(conn: sqlite3.Connection, req: sqlite3.Row, *, send: Any) -> N
         if satang is not None:
             thb = (Decimal(int(satang)) / Decimal(100)).quantize(Decimal("0.01"))
             thb_part = f" · {format(thb, 'f')} บาท"
+            if amt > 0:
+                eff = (thb / amt).quantize(Decimal("0.0001"))
+                thb_part += f" · เรท {format(eff, 'f')} บาท/USDT"
         send(
             f"{pname} · ฝาก · {fmt_usdt(amt)} USDT{thb_part} · ค้างยืนยัน",
             reply_markup=_deposit_buttons(str(req["id"])),

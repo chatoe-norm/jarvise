@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import logging
@@ -17,6 +18,7 @@ from webauthn import verify_authentication_response, verify_registration_respons
 from webauthn.helpers import base64url_to_bytes, bytes_to_base64url, parse_authentication_credential_json
 from webauthn.helpers.cose import COSEAlgorithmIdentifier
 
+from jarvise_assist import partner_fx_th as fx
 from jarvise_assist import partner_portal as portal
 from jarvise_assist import partner_profile as profile
 from jarvise_assist import partner_rules
@@ -105,24 +107,13 @@ def _rate_ok(key: str, *, limit: int = 10) -> bool:
     return True
 
 
-_RATE_DEFAULT = Decimal("36")
-
-
 def _env_thb_per_usdt() -> Decimal:
-    """Server deposit FX. Non-finite or non-positive values fall back to 36."""
-    rate_raw = (os.environ.get("JARVISE_PARTNER_THB_PER_USDT") or str(_RATE_DEFAULT)).strip()
-    try:
-        rate = Decimal(rate_raw)
-    except InvalidOperation:
-        return _RATE_DEFAULT
-    if not rate.is_finite() or rate <= 0:
-        return _RATE_DEFAULT
-    return rate
+    """Env-only FX (tests and fx module fallback)."""
+    return fx._env_thb_per_usdt()
 
 
-def _thb_to_usdt(thb: Decimal) -> Decimal:
-    use = _env_thb_per_usdt()
-    return (thb / use).quantize(Decimal("0.000001"))
+def _thb_to_usdt(thb: Decimal, rate: Decimal) -> Decimal:
+    return (thb / rate).quantize(Decimal("0.000001"))
 
 
 def _partner_request_pending(conn: Any, partner_id: str, *, now_ms: int) -> bool:
@@ -138,12 +129,23 @@ def _partner_request_pending(conn: Any, partner_id: str, *, now_ms: int) -> bool
 
 
 def _deposit_gate(conn: Any, row: Any, *, now_ms: int) -> dict[str, Any]:
-    """Read-only deposit UI facts. No ledger writes."""
+    """Read-only deposit UI facts + locked FX quote. No ledger writes."""
+    rate, source = fx.resolve_thb_per_usdt()
+    quote = auth.mint_deposit_fx_quote(
+        partner_id=str(row["id"]),
+        rate=rate,
+        source=source,
+        now_ms=int(now_ms),
+    )
     return {
         "active": str(row["status"]) == "active",
         "kyc_required": bool(ps.deposit_kyc_required(conn, row)),
         "request_pending": _partner_request_pending(conn, str(row["id"]), now_ms=now_ms),
         "min_deposit_usdt": format(ps.MIN_DEPOSIT_USDT, "f"),
+        "thb_per_usdt": quote["thb_per_usdt"],
+        "source": quote["source"],
+        "expires_at_ms": quote["expires_at_ms"],
+        "quote_token": quote["quote_token"],
     }
 
 
@@ -318,13 +320,15 @@ def _json(data: dict[str, Any], *, status_code: int = 200, token: str | None = N
 
 @router.get("/meta")
 def partner_meta() -> JSONResponse:
+    rate, source = fx.resolve_thb_per_usdt()
     return _json(
         {
             "ok": True,
             "terms_version": auth.TERMS_VERSION,
             "privacy_version": auth.PRIVACY_VERSION,
             "min_deposit_usdt": str(ps.MIN_DEPOSIT_USDT),
-            "thb_per_usdt": format(_env_thb_per_usdt(), "f"),
+            "thb_per_usdt": format(rate, "f"),
+            "source": source,
             "google_client_id": (os.environ.get("JARVISE_PARTNER_GOOGLE_CLIENT_ID") or "").strip() or None,
             "liff_id": (os.environ.get("JARVISE_PARTNER_LIFF_ID") or "").strip() or None,
             "line_login": auth.line_login_enabled(),
@@ -584,6 +588,7 @@ async def partner_deposit(
     request: Request,
     amount_thb: str = Form(...),
     slip: UploadFile = File(...),
+    quote_token: str | None = Form(None),
 ) -> JSONResponse:
     conn = open_db(_db_path())
     try:
@@ -601,8 +606,20 @@ async def partner_deposit(
             return _json({"ok": False, "reason": "bad_amount"}, status_code=400)
         if not thb.is_finite() or thb <= 0:
             return _json({"ok": False, "reason": "bad_amount"}, status_code=400)
-        rate = _env_thb_per_usdt()
-        usdt = _thb_to_usdt(thb)
+        now = auth.now_ms()
+        locked = auth.verify_deposit_fx_quote(
+            quote_token,
+            partner_id=str(row["id"]),
+            now_ms=now,
+        )
+        quote_flagged = False
+        if locked is not None:
+            rate = Decimal(locked["thb_per_usdt"])
+            source = str(locked["source"])
+        else:
+            rate, source = await asyncio.to_thread(fx.resolve_thb_per_usdt)
+            quote_flagged = True
+        usdt = _thb_to_usdt(thb, rate)
         if usdt < ps.MIN_DEPOSIT_USDT:
             return _json(
                 {
@@ -618,7 +635,6 @@ async def partner_deposit(
         data = await slip.read()
         if not data or len(data) > _SLIP_MAX_BYTES:
             return _json({"ok": False, "reason": "bad_slip_size"}, status_code=400)
-        now = auth.now_ms()
         created = ps.create_request(conn, str(row["id"]), "deposit", now, amount=usdt, source="portal")
         if not created.get("ok"):
             return _json(created, status_code=400)
@@ -644,9 +660,14 @@ async def partner_deposit(
                 """,
                 (satang, rel, rid),
             )
+        rate_note = f"เรท {format(rate, 'f')} บาท/USDT · แหล่ง {source}"
+        if source == fx.SOURCE_ENV:
+            rate_note += "\n⚠️ ใช้เรทจาก .env (ตลาดไม่พร้อม)"
+        if quote_flagged:
+            rate_note += "\n⚠️ quote หมดอายุ/ไม่ตรง — ใช้เรทปัจจุบัน"
         send_message(
             f"📥 {row['name']} แจ้งฝาก (เว็บ) {fmt_usdt(usdt)} USDT\n"
-            f"สลิป {thb} บาท · เรท {format(rate, 'f')} บาท/USDT · ไฟล์ {rel}\n"
+            f"สลิป {thb} บาท · {rate_note} · ไฟล์ {rel}\n"
             f"{_pk.deposit_kyc_line(conn, str(row['id']))}\n"
             f"กดบันทึกเมื่อเงินเข้า futures wallet แล้วเท่านั้น\n"
             f"ถ้ายอดเข้าจริงไม่เท่านี้ ให้ยกเลิก แล้วใช้ p dep {row['name']} <ยอดจริง>",
@@ -658,6 +679,8 @@ async def partner_deposit(
                 "request_id": rid,
                 "quoted_usdt": str(usdt),
                 "thb_per_usdt": format(rate, "f"),
+                "source": source,
+                "quote_revalidated": quote_flagged,
             }
         )
     finally:

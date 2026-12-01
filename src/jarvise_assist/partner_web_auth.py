@@ -12,6 +12,7 @@ import secrets
 import sqlite3
 import struct
 import time
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,8 @@ _SCRYPT_R = 8
 _SCRYPT_P = 1
 _SCRYPT_DKLEN = 32
 _TOTP_INFO = b"jarvise-partner-totp-v1"
+_DEPOSIT_FX_QUOTE_INFO = b"jarvise-partner-deposit-fx-quote-v1"
+DEPOSIT_FX_QUOTE_TTL_MS = 10 * 60 * 1000
 _DEFAULT_KEY_PATH = "/opt/jarvise/secrets/partner_web.key"
 
 
@@ -74,6 +77,79 @@ def _master_key() -> bytes:
 
 def _derive(info: bytes) -> bytes:
     return HKDF(algorithm=SHA256(), length=32, salt=None, info=info).derive(_master_key())
+
+
+def mint_deposit_fx_quote(
+    *,
+    partner_id: str,
+    rate: Decimal,
+    source: str,
+    now_ms: int,
+    ttl_ms: int = DEPOSIT_FX_QUOTE_TTL_MS,
+) -> dict[str, Any]:
+    """HMAC quote token for Mini App QR / deposit. Rate is THB per 1 USDT."""
+    expires_at_ms = int(now_ms) + int(ttl_ms)
+    rate_s = format(rate, "f")
+    payload = f"{partner_id}|{rate_s}|{source}|{expires_at_ms}"
+    key = _derive(_DEPOSIT_FX_QUOTE_INFO)
+    sig = hmac.new(key, payload.encode("utf-8"), hashlib.sha256).digest()
+    token = (
+        base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
+        + "."
+        + base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+    )
+    return {
+        "quote_token": token,
+        "thb_per_usdt": rate_s,
+        "source": source,
+        "expires_at_ms": expires_at_ms,
+    }
+
+
+def verify_deposit_fx_quote(
+    token: str | None,
+    *,
+    partner_id: str,
+    now_ms: int,
+) -> dict[str, Any] | None:
+    """Return locked quote fields or None when missing/expired/tampered/wrong partner."""
+    raw = (token or "").strip()
+    if not raw or "." not in raw:
+        return None
+    payload_b64, sig_b64 = raw.split(".", 1)
+    try:
+        pad_p = "=" * (-len(payload_b64) % 4)
+        pad_s = "=" * (-len(sig_b64) % 4)
+        payload = base64.urlsafe_b64decode(payload_b64 + pad_p).decode("utf-8")
+        sig = base64.urlsafe_b64decode(sig_b64 + pad_s)
+    except Exception:  # noqa: BLE001
+        return None
+    key = _derive(_DEPOSIT_FX_QUOTE_INFO)
+    expect = hmac.new(key, payload.encode("utf-8"), hashlib.sha256).digest()
+    if not hmac.compare_digest(sig, expect):
+        return None
+    parts = payload.split("|")
+    if len(parts) != 4:
+        return None
+    pid, rate_s, source, exp_s = parts
+    if pid != str(partner_id):
+        return None
+    try:
+        expires_at_ms = int(exp_s)
+        rate = Decimal(rate_s)
+    except (ValueError, InvalidOperation):
+        return None
+    if not rate.is_finite() or rate <= 0:
+        return None
+    if int(now_ms) >= expires_at_ms:
+        return None
+    if source not in {"binance_th", "env"}:
+        return None
+    return {
+        "thb_per_usdt": rate,
+        "source": source,
+        "expires_at_ms": expires_at_ms,
+    }
 
 
 def hash_password(password: str, *, salt: bytes | None = None) -> str:
