@@ -1602,6 +1602,18 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         "seconds",
         note="Cap on the apiRestrictions read-failure sleep. Not used for a parsed unsafe key.",
     ),
+    _int(
+        "ACCOUNT_SNAPSHOT_CLOCK_STEP_MS",
+        5000,
+        1000,
+        60_000,
+        "ms",
+        note=(
+            "Wall-clock jump, compared with monotonic time, that forces a key audit "
+            "and a clock check on that cycle. Deadlines, cache ages, and the weight "
+            "window use monotonic time."
+        ),
+    ),
 )
 
 

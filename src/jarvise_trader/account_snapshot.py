@@ -838,6 +838,31 @@ def _open_anchor(folder: Path) -> tuple[int, list[str]]:
         raise AccountSnapshotError("not_a_directory") from None
 
 
+def open_directory(directory: str | Path) -> int:
+    """Open every component without following symlinks. The caller closes the fd."""
+    return _open_directory(directory)
+
+
+def open_anchor(folder: Path) -> tuple[int, list[str]]:
+    """Open the anchor directory without following symlinks. The caller closes the fd."""
+    return _open_anchor(folder)
+
+
+def open_component(current: int, part: str) -> int:
+    """Open one child directory. A symlink raises. ``current`` is closed on success."""
+    return _open_component(current, part)
+
+
+def component_is_symlink(dirfd: int, part: str) -> bool:
+    """True when ``part`` is a symlink in the directory ``dirfd``."""
+    return _component_is_symlink(dirfd, part)
+
+
+def write_file_no_follow(dirfd: int, name: str, payload: bytes, mode: int) -> None:
+    """Create ``name`` under ``dirfd`` without following a symlink."""
+    _write_temp(dirfd, name, payload, mode)
+
+
 def _named_database(path: Path) -> bool:
     return any(part.lower() == "jarvise.db" for part in path.parts)
 

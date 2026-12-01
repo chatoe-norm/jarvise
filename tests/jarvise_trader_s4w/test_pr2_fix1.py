@@ -161,6 +161,7 @@ def test_expired_dual_cache_does_not_publish(tmp_path: Path) -> None:
         b"{}",
         _perm({key: value for key, value in _PERMISSIONS.items() if key != "enableFutures"}),
         _perm({**_PERMISSIONS, "enableReading": "false"}),
+        _perm({**_PERMISSIONS, "enableReading": False}),
     ],
 )
 def test_restrictions_body_must_be_exact_bools(tmp_path: Path, body: bytes) -> None:
@@ -289,7 +290,8 @@ def test_budget_wait_past_max_age_is_rate_limited(tmp_path: Path) -> None:
         tmp_path,
         router,
         ACCOUNT_SNAPSHOT_WEIGHT_BUDGET_1M=400,
-        ACCOUNT_SNAPSHOT_MAX_AGE_S=1,
+        ACCOUNT_SNAPSHOT_MAX_AGE_S=109,
+        ACCOUNT_SNAPSHOT_WEIGHT_WINDOW_MS=120_000,
     )
     service.cycle()
     assert logs == ["ok"]

@@ -178,6 +178,8 @@ def _service(
     folder: Path,
     router: Router,
     clock: Clock | Frozen | None = None,
+    *,
+    monotonic: Clock | Frozen | None = None,
     **overrides: object,
 ) -> tuple[WriterService, list[str], list[float], Clock | Frozen]:
     used = Clock() if clock is None else clock
@@ -188,6 +190,7 @@ def _service(
         auth=AUTH,
         transport=router,
         clock=used,
+        monotonic=used if monotonic is None else monotonic,
         sleep=sleeps.append,
         rng=_Fixed(0),
         log=logs.append,
@@ -277,11 +280,13 @@ def test_cold_cycle_is_get_only_and_ordered(tmp_path: Path) -> None:
 def test_trade_env_name_blocks_before_any_read(tmp_path: Path) -> None:
     router = Router()
     logs: list[str] = []
+    clock = Clock()
     service = WriterService(
         settings=_writer_settings(tmp_path),
         auth=AUTH,
         transport=router,
-        clock=Clock(),
+        clock=clock,
+        monotonic=clock,
         sleep=lambda _seconds: None,
         rng=_Fixed(0),
         log=logs.append,
@@ -731,11 +736,13 @@ def test_bad_directory_does_not_fetch(tmp_path: Path) -> None:
     relative = _writer_settings(tmp_path)
     values = dict(relative._values)
     values["ACCOUNT_SNAPSHOT_DIR"] = "relative/book"
+    clock = Clock()
     service = WriterService(
         settings=TraderSettings(_values=MappingProxyType(values)),
         auth=AUTH,
         transport=router,
-        clock=Clock(),
+        clock=clock,
+        monotonic=clock,
         sleep=lambda _seconds: None,
         rng=_Fixed(0),
         log=logs.append,
@@ -747,24 +754,25 @@ def test_bad_directory_does_not_fetch(tmp_path: Path) -> None:
 
 
 def test_status_write_errors_are_swallowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = {
+        "consecutive_failures": 0,
+        "last_attempt_ms": 1,
+        "last_ok_ms": None,
+        "last_reason": "ok",
+        "used_weight_1m": None,
+    }
     _write_status(tmp_path, {"extra": 1})
     assert not (tmp_path / "writer_status.json").exists()
-    monkeypatch.setattr(os, "replace", lambda *_args: (_ for _ in ()).throw(OSError("replace")))
-    monkeypatch.setattr(Path, "unlink", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("unlink")))
-    _write_status(
-        tmp_path,
-        {
-            "consecutive_failures": 0,
-            "last_attempt_ms": 1,
-            "last_ok_ms": None,
-            "last_reason": "ok",
-            "used_weight_1m": None,
-        },
-    )
+    _write_status(tmp_path / "missing-parent" / "book", payload)
+    assert not (tmp_path / "missing-parent").exists()
+    monkeypatch.setattr(os, "replace", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("replace")))
+    _write_status(tmp_path, payload)
+    monkeypatch.setattr(os, "unlink", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("unlink")))
+    _write_status(tmp_path, payload)
 
 
 def test_prepare_dir_chmod_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(os, "chmod", lambda *_args: (_ for _ in ()).throw(OSError("chmod")))
+    monkeypatch.setattr(os, "fchmod", lambda *_args: (_ for _ in ()).throw(OSError("chmod")))
     assert _prepare_dir(tmp_path / "fresh") is False
 
 
@@ -1034,10 +1042,16 @@ def test_defensive_parsers_and_prepare(tmp_path: Path, monkeypatch: pytest.Monke
         ("BTCUSDT", ""): Decimal("1")
     }
     target = tmp_path / "odd"
-    monkeypatch.setattr(Path, "mkdir", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(Path, "is_symlink", lambda _self: False)
-    monkeypatch.setattr(Path, "is_dir", lambda _self: False)
+    target.write_text("x", encoding="ascii")
     assert _prepare_dir(target) is False
+
+    def _anchor(*_args: object, **_kwargs: object) -> tuple[int, list[str]]:
+        from jarvise_trader.account_snapshot import AccountSnapshotError
+
+        raise AccountSnapshotError("not_a_directory")
+
+    monkeypatch.setattr("jarvise_trader_writer.service.open_anchor", _anchor)
+    assert _prepare_dir(tmp_path / "fresh") is False
     router = Router()
     service, _logs, _sleeps, _clock = _service(tmp_path, router)
     service._note_success({"positions": None}, "ok", 1, None, None, None, None)
