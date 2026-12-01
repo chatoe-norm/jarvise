@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="th">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=390, initial-scale=1" />
+    <title>dock-390</title>
+    <style>
+      :root {
+        --line: #cfe8d8;
+        --surface: #fff;
+        --bg1: #e8f7ee;
+        --dock-h: 180px;
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; font-family: system-ui, sans-serif; }
+      .shell {
+        max-width: 640px;
+        margin: 0 auto;
+        padding: 16px;
+      }
+      .shell-with-dock {
+        padding-bottom: calc(var(--dock-h, 180px) + env(safe-area-inset-bottom));
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 16px;
+        padding: 16px;
+        min-height: 120px;
+      }
+      #marker { background: #fecaca; padding: 8px; text-align: center; margin-top: 8px; }
+      .dock {
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 20;
+        padding: 10px 16px 12px;
+        background: color-mix(in srgb, var(--bg1) 88%, transparent);
+        border-top: 1px solid var(--line);
+      }
+      .dock-grid {
+        max-width: 640px;
+        margin: 0 auto;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+      .dock-grid button {
+        width: 100%;
+        min-height: 44px;
+        border-radius: 12px;
+        border: 1px solid var(--line);
+        background: var(--surface);
+      }
+      .dock-span { grid-column: 1 / -1; }
+      #out { padding: 12px; white-space: pre-wrap; font-family: monospace; }
+    </style>
+  </head>
+  <body>
+    <div class="shell shell-with-dock" id="shell">
+      <div class="card">
+        <h1>KPI</h1>
+        <p id="content-end">END OF CONTENT</p>
+      </div>
+      <div id="marker">MARKER UNDER CONTENT</div>
+      <nav class="dock" id="dock" aria-label="menu">
+        <div class="dock-grid">
+          <button type="button">1 ดูยอด</button>
+          <button type="button">2 แจ้งฝาก</button>
+          <button type="button">3 ทบกำไร</button>
+          <button type="button">4 ถอนกำไร</button>
+          <button type="button">5 ปิดพอร์ต</button>
+          <button type="button">6 ไม้ที่เปิด</button>
+          <button type="button">7 โปรไฟล์</button>
+          <button type="button" class="dock-span">8 ความปลอดภัย</button>
+        </div>
+      </nav>
+    </div>
+    <pre id="out"></pre>
+    <script>
+      const dock = document.getElementById("dock");
+      const marker = document.getElementById("marker");
+      const apply = () => {
+        document.documentElement.style.setProperty("--dock-h", dock.offsetHeight + "px");
+        const dr = dock.getBoundingClientRect();
+        const mr = marker.getBoundingClientRect();
+        const covered = mr.bottom > dr.top + 1;
+        const payload = {
+          dockH: dock.offsetHeight,
+          cssPad: getComputedStyle(document.getElementById("shell")).paddingBottom,
+          markerBottom: mr.bottom,
+          dockTop: dr.top,
+          covered,
+        };
+        document.getElementById("out").textContent = JSON.stringify(payload, null, 2);
+        document.title = covered ? "FAIL covered" : "OK clear";
+        document.body.dataset.covered = covered ? "1" : "0";
+      };
+      new ResizeObserver(apply).observe(dock);
+      apply();
+    </script>
+  </body>
+</html>
