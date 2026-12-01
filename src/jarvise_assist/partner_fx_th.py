@@ -12,9 +12,9 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-SOURCE_BINANCE_TH = "binance_th"
-SOURCE_ENV = "env"
 RateSource = Literal["binance_th", "env"]
+SOURCE_BINANCE_TH: RateSource = "binance_th"
+SOURCE_ENV: RateSource = "env"
 
 _TICKER_URL = "https://api.binance.th/api/v1/ticker/bookTicker"
 _SYMBOL = "USDTTHB"
