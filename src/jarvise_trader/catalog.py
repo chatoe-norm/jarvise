@@ -1113,8 +1113,8 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
     _enum(
         "ACCOUNT_SNAPSHOT_READER_MODE",
         "off",
-        ("off", "shadow", "advice"),
-        note="S4 reader mode. advice is refused until a later consumer PR.",
+        ("off", "shadow"),
+        note="S4 reader mode. advice is not accepted; an advice value falls back to off.",
     ),
     _bool(
         "ACCOUNT_SNAPSHOT_ALERTS_ON",
@@ -1285,6 +1285,17 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         10.0,
         "ATR",
         note="Minimum stop distance from liquidation in 1h ATR. The caller supplies ATR.",
+    ),
+    _int(
+        "STOP_LIQ_MIN_TICKS",
+        1,
+        1,
+        1000,
+        "ticks",
+        note=(
+            "When the tick size is known, covered distance must be strictly greater "
+            "than this many ticks. Both buffers at 0 with an unknown tick is thin."
+        ),
     ),
     _float(
         "ACCOUNT_SNAPSHOT_BALANCE_TOL_USDT",

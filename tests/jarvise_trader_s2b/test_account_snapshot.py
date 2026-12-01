@@ -121,6 +121,18 @@ def _build(**overrides: object) -> object:
         "risk_pct": 1.0,
     }
     args.update(overrides)
+    if "multi_assets_mode" not in overrides:
+        args["multi_assets_mode"] = False
+    if args.get("account_summary") is not None and "account_summary_ms" not in overrides:
+        stamp = NOW
+        fetched = args.get("fetched_at_ms")
+        if isinstance(fetched, dict):
+            balance_at = fetched.get("balance")
+            if isinstance(balance_at, int) and not isinstance(balance_at, bool):
+                stamp = balance_at
+        args["account_summary_ms"] = stamp
+        if "account_summary_recv_ms" not in overrides:
+            args["account_summary_recv_ms"] = stamp
     if "received_at_ms" not in overrides and isinstance(args.get("fetched_at_ms"), dict):
         args["received_at_ms"] = {
             key: value

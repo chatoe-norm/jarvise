@@ -72,6 +72,7 @@ from jarvise_trader.account_snapshot import (
     _ascii_int,
     _bytes_match_digest,
     _cmp,
+    _exact_apply,
     _exact_sub,
     _issue_seal,
     _limits,
@@ -104,6 +105,7 @@ from jarvise_trader.sources import SourceError, require_symbol
 _ACTIVE_STATUSES = frozenset({"NEW", "PARTIALLY_FILLED"})
 _ENTRY_TYPES = frozenset({"LIMIT", "MARKET"})
 _STOP_LIKE = frozenset({"STOP", "STOP_MARKET", "TRAILING_STOP_MARKET"})
+_ROW_SECTIONS = tuple(name for name in SECTION_NAMES if name != "account_summary")
 _TERMINAL_REGULAR = frozenset({"CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "FILLED", "REJECTED"})
 _TERMINAL_ALGO = _TERMINAL_REGULAR | frozenset({"CANCELLED", "FINISHED"})
 _EXECUTED_KEYS = ("executedQty", "cumQty")
@@ -126,6 +128,8 @@ _ALLOW: tuple[_Allow, ...] = (
     _Allow("open_orders", "STOP_MARKET", frozenset({"NEW", "PARTIALLY_FILLED"}), "protective"),
     _Allow("algo_orders", "TRAILING_STOP_MARKET", frozenset({"NEW"}), "protective"),
     _Allow("open_orders", "TRAILING_STOP_MARKET", frozenset({"NEW", "PARTIALLY_FILLED"}), "protective"),
+    _Allow("algo_orders", "TAKE_PROFIT_MARKET", frozenset({"NEW"}), "take_profit"),
+    _Allow("open_orders", "TAKE_PROFIT_MARKET", frozenset({"NEW"}), "take_profit"),
     _Allow("open_orders", "LIMIT", _ACTIVE_STATUSES, "entry"),
     _Allow("open_orders", "MARKET", _ACTIVE_STATUSES, "entry"),
     _Allow("algo_orders", "LIMIT", _ACTIVE_STATUSES, "entry"),
@@ -137,6 +141,8 @@ class _Kind(Enum):
     PROTECTIVE_ALGO = "protective_algo"
     PROTECTIVE_REGULAR = "protective_regular"
     PLAIN_ENTRY = "plain_entry"
+    TAKE_PROFIT = "take_profit"
+    ORPHAN = "orphan"
     TERMINAL = "terminal"
     UNKNOWN = "unknown"
 
@@ -317,6 +323,8 @@ def build_account_snapshot(
     algo_orders_after_recv_ms: int | None = None,
     received_at_ms: Mapping[str, int] | None = None,
     account_summary: Mapping[str, object] | None = None,
+    account_summary_ms: int | None = None,
+    account_summary_recv_ms: int | None = None,
     multi_assets_mode: bool | None = None,
     settings: TraderSettings | None = None,
 ) -> AccountSnapshotBuild:
@@ -353,6 +361,8 @@ def build_account_snapshot(
                 algo_orders_after_recv_ms=algo_orders_after_recv_ms,
                 received_at_ms=received_at_ms,
                 account_summary=account_summary,
+                account_summary_ms=account_summary_ms,
+                account_summary_recv_ms=account_summary_recv_ms,
                 multi_assets_mode=multi_assets_mode,
                 settings=loaded,
             )
@@ -393,6 +403,8 @@ def _build_with_limits(
     algo_orders_after_recv_ms: int | None = None,
     received_at_ms: Mapping[str, int] | None = None,
     account_summary: Mapping[str, object] | None = None,
+    account_summary_ms: int | None = None,
+    account_summary_recv_ms: int | None = None,
     multi_assets_mode: bool | None = None,
     settings: TraderSettings | None = None,
 ) -> AccountSnapshotBuild:
@@ -407,7 +419,7 @@ def _build_with_limits(
         "leverage_brackets": leverage_bracket_rows,
     }
     tables: dict[str, list[Mapping[str, object]] | None] = {}
-    for name in SECTION_NAMES:
+    for name in _ROW_SECTIONS:
         raw = supplied[name]
         if raw is None:
             tables[name] = None
@@ -422,15 +434,29 @@ def _build_with_limits(
         return _unusable("bad_time")
     times = _fetch_times(
         fetched_at_ms,
-        {name: tables[name] is not None for name in SECTION_NAMES},
+        {name: tables[name] is not None for name in _ROW_SECTIONS},
         written_at_ms,
     )
     if isinstance(times, str):
         return _unusable(times)
-    present = {name: tables[name] is not None for name in SECTION_NAMES}
+    present = {name: tables[name] is not None for name in _ROW_SECTIONS}
     received = _fetch_times(received_at_ms, present, written_at_ms, allow_missing=True)
     if isinstance(received, str):
         return _unusable(received)
+    summary_clock = _summary_clock(
+        account_summary,
+        account_summary_ms,
+        account_summary_recv_ms,
+        written_at_ms,
+    )
+    if summary_clock in {"bad_time", "future_time"}:
+        return _unusable(summary_clock)
+    summary_on = False
+    if isinstance(summary_clock, tuple):
+        times["account_summary"] = summary_clock[0]
+        received["account_summary"] = summary_clock[1]
+        present["account_summary"] = True
+        summary_on = True
     if multi_assets_mode is not None and not isinstance(multi_assets_mode, bool):
         return _unusable("bad_status")
     balance = tables["balance"]
@@ -452,6 +478,8 @@ def _build_with_limits(
     if isinstance(status, str):
         return _unusable(status)
     reasons: list[str] = []
+    if summary_clock == "order_window":
+        reasons.append("order_window")
     if not _receives_follow_sends(present, times, received):
         reasons.append("order_window")
     configs = _configs(tables["symbol_config"])
@@ -498,7 +526,8 @@ def _build_with_limits(
     crossed = _crossed_symbols(judged, opened)
     if crossed:
         reasons.append("conflicting_order")
-    section_flags = {name: tables[name] is not None for name in SECTION_NAMES}
+    section_flags = {name: tables[name] is not None for name in _ROW_SECTIONS}
+    section_flags["account_summary"] = summary_on
     reread_pair = None if reread is None else (reread.open_ms, reread.algo_ms)
     reread_recv, recv_problem = _reread_recv(
         reread_pair,
@@ -526,7 +555,9 @@ def _build_with_limits(
         window_bad = True
     if window_bad:
         reasons.append("order_window")
-    if multi_assets_mode is True:
+    if multi_assets_mode is None:
+        reasons.append("multi_assets_unknown")
+    elif multi_assets_mode is True:
         reasons.append("multi_assets_mode")
     fee_check = _resolve_fee(loaded, opened, status.liquidation_fee)
     if isinstance(fee_check, str):
@@ -535,15 +566,18 @@ def _build_with_limits(
     wallet_check = _wallet_figures(
         loaded,
         wallet,
-        account_summary,
-        multi_assets_mode is True,
+        account_summary if summary_on else None,
+        multi_assets_mode is not False,
     )
     if isinstance(wallet_check, str):
         return _unusable(wallet_check)
     wallet_amount, available_amount, balance_warnings = wallet_check
     warnings = _trigger_warnings(judged)
+    warnings.extend(_orphan_warnings(judged))
     if reread is not None:
-        warnings.extend(_trigger_warnings(_judge(reread.orders, opened)))
+        reread_judged = _judge(reread.orders, opened)
+        warnings.extend(_trigger_warnings(reread_judged))
+        warnings.extend(_orphan_warnings(reread_judged))
     warnings.extend(fee_warnings)
     warnings.extend(balance_warnings)
     pending = _pending(judged, configs)
@@ -563,7 +597,7 @@ def _build_with_limits(
         "written_at_ms": written_at_ms,
         "generated_at_ms": written_at_ms,
         "as_of_ms": min(times.values()),
-        "equity_as_of_ms": times["balance"],
+        "equity_as_of_ms": times["account_summary"] if summary_on else times["balance"],
         "wallet_usdt": _text(wallet_amount),
         "available_usdt": _text(available_amount),
         "positions": position_rows_out,
@@ -572,7 +606,8 @@ def _build_with_limits(
         "complete": complete,
         "incomplete_reasons": sorted(unique),
         "warnings": sorted(set(warnings)),
-        "sections": {name: tables[name] is not None for name in SECTION_NAMES},
+        "sections": {name: section_flags[name] for name in SECTION_NAMES},
+        "multi_assets_mode": multi_assets_mode,
         "fetched_at_ms": {name: stamp for name, stamp in times.items()},
         "received_at_ms": {name: stamp for name, stamp in received.items()},
         "pause_active": status.pause_active,
@@ -685,6 +720,29 @@ def _resolve_fee(
     return base, parsed, warnings
 
 
+def _summary_clock(
+    summary: Mapping[str, object] | None,
+    send: int | None,
+    recv: int | None,
+    written_at_ms: int,
+) -> str | tuple[int, int]:
+    """Bind the account-summary read. Missing stamps are ``order_window``."""
+    if summary is None:
+        if send is not None or recv is not None:
+            return "bad_time"
+        return "absent"
+    if send is None or recv is None:
+        return "order_window"
+    for stamp in (send, recv):
+        if isinstance(stamp, bool) or not isinstance(stamp, int) or stamp < 0:
+            return "bad_time"
+        if stamp > written_at_ms:
+            return "future_time"
+    if recv < send:
+        return "order_window"
+    return send, recv
+
+
 def _wallet_figures(
     loaded: TraderSettings,
     wallet: tuple[Decimal, Decimal],
@@ -702,19 +760,23 @@ def _wallet_figures(
     if not multi_assets:
         tol_usdt = Decimal(str(catalog_float(loaded, "ACCOUNT_SNAPSHOT_BALANCE_TOL_USDT")))
         tol_frac = Decimal(str(catalog_float(loaded, "ACCOUNT_SNAPSHOT_BALANCE_TOL_FRAC")))
-        scaled = tol_frac * abs(total)
-        tol = tol_usdt if tol_usdt >= scaled else scaled
-        room = total + (upnl if upnl > 0 else Decimal(0)) + tol
-        if available_amount > room:
+        zero = Decimal(0)
+
+        def _over() -> bool:
+            scaled = tol_frac * abs(total)
+            tol = tol_usdt if tol_usdt >= scaled else scaled
+            room = total + (upnl if upnl > 0 else zero) + tol
+            return available_amount > room
+
+        if _exact_apply((tol_usdt, tol_frac, total, upnl, available_amount, zero), 8, _over):
             warnings.append("balance_check_warn")
     return total, available_amount, warnings
 
 
 def _summary_numbers(summary: Mapping[str, object]) -> tuple[Decimal, Decimal, Decimal] | str:
+    """Read the three wallet fields. Extra response keys are ignored."""
     keys = ("totalWalletBalance", "totalUnrealizedProfit", "availableBalance")
     if not isinstance(summary, Mapping) or any(key not in summary for key in keys):
-        return "bad_balance"
-    if any(key not in keys for key in summary):
         return "bad_balance"
     numbers: list[Decimal] = []
     for key in keys:
@@ -723,6 +785,12 @@ def _summary_numbers(summary: Mapping[str, object]) -> tuple[Decimal, Decimal, D
             return "bad_balance"
         numbers.append(number)
     return numbers[0], numbers[1], numbers[2]
+
+
+def _orphan_warnings(judged: Sequence[tuple[_Facts, OrderClass]]) -> list[str]:
+    if any(verdict.kind is _Kind.ORPHAN for _order, verdict in judged):
+        return ["orphan_stop"]
+    return []
 
 
 def _trigger_warnings(judged: Sequence[tuple[_Facts, OrderClass]]) -> list[str]:
@@ -1662,7 +1730,7 @@ def _allow_hit(row: _Facts) -> _Allow | None:
     for rule in _ALLOW:
         if row.source != rule.source or row.otype != rule.otype or row.status not in rule.statuses:
             continue
-        if rule.role == "protective" and (_on(row.reduce_only) or _on(row.close_position)):
+        if rule.role in {"protective", "take_profit"} and (_on(row.reduce_only) or _on(row.close_position)):
             return rule
         if rule.role == "entry" and _off(row.reduce_only) and _off(row.close_position):
             return rule
@@ -1694,6 +1762,8 @@ def _classify_order(row: _Facts, book: Sequence[_Opened]) -> OrderClass:
     if row.price_protect != "off":
         return _unknown(("unknown_order_shape",), looking)
     if row.working_type == "bad":
+        if row.otype == "TAKE_PROFIT_MARKET":
+            return _unknown(("unknown_order_shape",), looking)
         return _unknown(("unknown_stop_trigger",), looking)
     if row.executed_state == "bad":
         return _unknown(("unknown_order_qty",), looking)
@@ -1704,6 +1774,8 @@ def _classify_order(row: _Facts, book: Sequence[_Opened]) -> OrderClass:
         return _unknown(_unknown_reasons(row), looking)
     if hit.role == "protective":
         return _protective_class(row, book)
+    if hit.role == "take_profit":
+        return _take_profit_class(row, book)
     return _entry_class(row)
 
 
@@ -1784,13 +1856,26 @@ def _protective_class(row: _Facts, book: Sequence[_Opened]) -> OrderClass:
         return _unknown(("missing_order_identity",), looking)
     if row.otype == "TRAILING_STOP_MARKET" and not _trailing_qualifies(row, book):
         return _unknown(("unverified_stop_type",), looking)
-    if not any(_closes(row, position) for position in book):
-        return _unknown(("unknown_order_shape",), looking)
     whole = _on(row.close_position)
+    if not any(_closes(row, position) for position in book):
+        if row.symbol is not None and all(position.symbol != row.symbol for position in book):
+            return OrderClass(_Kind.ORPHAN, (), _remaining_of(row), whole, False)
+        return _unknown(("unknown_order_shape",), looking)
     if whole and _close_all_exhausted(row):
         return _unknown(("unknown_order_qty",), looking)
     kind = _Kind.PROTECTIVE_ALGO if row.source == "algo_orders" else _Kind.PROTECTIVE_REGULAR
     return OrderClass(kind, (), _remaining_of(row), whole, False)
+
+
+def _take_profit_class(row: _Facts, book: Sequence[_Opened]) -> OrderClass:
+    """A closing reduce-only or close-all take-profit. It is not cover and not an entry."""
+    if row.working_type not in {"MARK_PRICE", "CONTRACT_PRICE"}:
+        return _unknown(("unknown_order_shape",), False)
+    if _quantity_reason(row) is not None or row.trigger_state != "value" or row.identity is None:
+        return _unknown(("unknown_order_shape",), False)
+    if row.symbol is None or not any(_closes(row, position) for position in book):
+        return _unknown(("unknown_order_shape",), False)
+    return OrderClass(_Kind.TAKE_PROFIT, (), _remaining_of(row), _on(row.close_position), False)
 
 
 def _entry_class(row: _Facts) -> OrderClass:
@@ -2071,7 +2156,9 @@ def _extra_shape(row: Mapping[str, object], source: str, otype: str | None) -> b
     tif, _ignored = _control_field(row, "timeInForce", allowed=_TIME_IN_FORCE_OK)
     if tif is _Control.INVALID or _numeric_control_blocks(row, "goodTillDate"):
         return True
-    if otype in _STOP_LIKE and any(_numeric_control_blocks(row, key) for key in _TRAILING_KEYS):
+    if otype in _STOP_LIKE | {"TAKE_PROFIT_MARKET"} and any(
+        _numeric_control_blocks(row, key) for key in _TRAILING_KEYS
+    ):
         return True
     return source == "algo_orders" and otype in _STOP_LIKE and _algo_type_rejected(row)
 

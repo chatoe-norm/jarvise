@@ -84,6 +84,7 @@ SECTION_NAMES: tuple[str, ...] = (
     "algo_orders",
     "symbol_config",
     "leverage_brackets",
+    "account_summary",
 )
 _REQUIRED_SECTIONS: frozenset[str] = frozenset({"balance", "positions", "open_orders", "algo_orders"})
 _ORDER_SOURCES: frozenset[str] = frozenset({"open_orders", "algo_orders"})
@@ -97,6 +98,7 @@ _TOP_KEYS: frozenset[str] = frozenset(
         "incomplete_reasons",
         "liquidation_fee_rate",
         "maintenance_margin_rate",
+        "multi_assets_mode",
         "new_margin_mode",
         "body_sha256",
         "generated_at_ms",
@@ -119,7 +121,9 @@ _TOP_KEYS: frozenset[str] = frozenset(
         "x4_remaining",
     }
 )
-_WARNING_CODES = frozenset({"balance_check_warn", "contract_price_trigger", "liq_fee_estimated"})
+_WARNING_CODES = frozenset(
+    {"balance_check_warn", "contract_price_trigger", "liq_fee_estimated", "orphan_stop"}
+)
 _POSITION_KEYS: frozenset[str] = frozenset(
     {
         "close_position",
@@ -184,6 +188,7 @@ INCOMPLETE_REASONS: frozenset[str] = frozenset(
         "stop_through_mark",
         "stop_partial_qty",
         "multi_assets_mode",
+        "multi_assets_unknown",
     }
 )
 _ASCII_DIGITS = re.compile(r"[0-9]+")
@@ -432,13 +437,15 @@ class _SnapshotDoc:
     received_at_ms: dict[str, int]
 
 
-def default_snapshot_dir() -> Path:
+def default_snapshot_dir(settings: TraderSettings | None = None) -> Path:
     """Return the absolute catalog directory. Does not create it.
 
-    ``load_trader_settings(None)`` does not read the process environment.
+    ``settings=None`` uses catalog defaults and does not read the process
+    environment. A passed snapshot overrides ``ACCOUNT_SNAPSHOT_DIR``.
     A relative catalog value is ``bad_path``.
     """
-    raw = catalog_str(load_trader_settings(None, quiet=True), "ACCOUNT_SNAPSHOT_DIR")
+    loaded = load_trader_settings(None, quiet=True) if settings is None else require_settings(settings)
+    raw = catalog_str(loaded, "ACCOUNT_SNAPSHOT_DIR")
     folder = Path(raw)
     if not folder.is_absolute() or ".." in folder.parts:
         raise AccountSnapshotError("bad_path")
@@ -1241,6 +1248,9 @@ def _interpret(
         return None, problem
     if reread is None and reread_recv is not None:
         return None, "bad_document"
+    mode_raw = payload.get("multi_assets_mode")
+    if not isinstance(mode_raw, bool) and mode_raw is not None:
+        return None, "bad_type"
     recomputed = _recompute_reasons(
         reasons,
         positions,
@@ -1251,9 +1261,13 @@ def _interpret(
         reread_recv,
         spread_ms,
         require_second=require_second,
+        equity_ms=equity_ms,
+        multi_assets=mode_raw,
     )
     as_of_used = min([as_of, *fetched.values()])
     equity_used = min(equity_ms, fetched["balance"]) if sections["balance"] else equity_ms
+    if sections.get("account_summary") and "account_summary" in received:
+        equity_used = min(equity_used, received["account_summary"])
     orders_complete = bool(stored_orders and sections["open_orders"] and sections["algo_orders"])
     structural = all(sections[name] for name in _REQUIRED_SECTIONS)
     complete = bool(stored_complete and structural and not recomputed and orders_complete)
@@ -1671,7 +1685,15 @@ def _spread_stamps(
     receive stamps both count, and so does a second order read.
     """
     stamps: list[int] = []
-    for name in ("balance", "positions", "open_orders", "algo_orders", "symbol_config", "leverage_brackets"):
+    for name in (
+        "balance",
+        "positions",
+        "open_orders",
+        "algo_orders",
+        "symbol_config",
+        "leverage_brackets",
+        "account_summary",
+    ):
         if sections.get(name):
             stamps.append(fetched[name])
             if received is not None and name in received:
@@ -1738,8 +1760,19 @@ def _recompute_reasons(
     spread_ms: int,
     *,
     require_second: bool,
+    equity_ms: int,
+    multi_assets: bool | None,
 ) -> set[str]:
     found = set(reasons)
+    if multi_assets is None:
+        found.add("multi_assets_unknown")
+    elif multi_assets is True:
+        found.add("multi_assets_mode")
+    if sections.get("account_summary"):
+        send = fetched["account_summary"]
+        recv = received.get("account_summary")
+        if recv is None or recv < send or equity_ms > recv:
+            found.add("order_window")
     if _spread_exceeds(_spread_stamps(sections, fetched, reread, received, reread_recv), spread_ms):
         found.add("fetch_spread")
     if not _receives_follow_sends(sections, fetched, received):
@@ -1876,6 +1909,8 @@ def _to_position(item: _PositionDoc, resting: set[str]) -> AccountPosition:
         mark=None if item.mark is None else _as_float(item.mark),
         has_resting_entry=item.symbol in resting,
         liq_fee_rate=_as_float(item.liq_fee_rate),
+        stop_exact=price,
+        liquidation_exact=item.liquidation_price,
     )
 
 
@@ -2228,6 +2263,7 @@ def load_and_assess(
     settings: object,
     now_ms: int,
     atr_1h_by_symbol: Mapping[str, float] | None = None,
+    tick_size_by_symbol: Mapping[str, Decimal | float] | None = None,
 ) -> AccountUse:
     """Load a snapshot and assess it on the caller's clock.
 
@@ -2247,8 +2283,14 @@ def load_and_assess(
     from jarvise_trader.portfolio import coverage_label
 
     atrs = {} if atr_1h_by_symbol is None else atr_1h_by_symbol
+    ticks = {} if tick_size_by_symbol is None else tick_size_by_symbol
     for position in result.context.positions:
-        labels[position.symbol] = coverage_label(position, loaded, atrs.get(position.symbol))
+        labels[position.symbol] = coverage_label(
+            position,
+            loaded,
+            atrs.get(position.symbol),
+            tick_size=ticks.get(position.symbol),
+        )
     max_age_ms = catalog_int(loaded, "ACCOUNT_SNAPSHOT_MAX_AGE_S") * 1000
     generated = result.generated_at_ms
     generated_stale = now_ms < generated or now_ms - generated > max_age_ms

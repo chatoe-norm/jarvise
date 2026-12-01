@@ -74,6 +74,17 @@ def _millis(value: object, name: str) -> int:
     return value
 
 
+def _exact_price(value: object, name: str) -> Decimal | None:
+    """Keep a snapshot price exact. Floats are not accepted on this field."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, Decimal):
+        raise TypeError(name)
+    if not value.is_finite() or value <= 0:
+        raise ValueError(name)
+    return value
+
+
 def _flag(value: object, name: str) -> bool:
     if not isinstance(value, bool):
         raise TypeError(name)
@@ -99,6 +110,8 @@ class AccountPosition:
     has_resting_entry: bool = False
     stop_risk_usdt: float | None = None
     liq_fee_rate: float | None = None
+    stop_exact: Decimal | None = None
+    liquidation_exact: Decimal | None = None
 
     def __post_init__(self) -> None:
         if self.side not in _SIDES:
@@ -142,6 +155,12 @@ class AccountPosition:
         if rate is not None and rate > 1:
             raise ValueError("liq_fee_rate")
         object.__setattr__(self, "liq_fee_rate", rate)
+        object.__setattr__(self, "stop_exact", _exact_price(self.stop_exact, "stop_exact"))
+        object.__setattr__(
+            self,
+            "liquidation_exact",
+            _exact_price(self.liquidation_exact, "liquidation_exact"),
+        )
 
 
 @dataclass(frozen=True, slots=True)

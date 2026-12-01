@@ -10,10 +10,12 @@ or empty; the caller's pre-admission size is not exported. Correlation
 returns are taken from the snapshot on every call, including a direct
 call that omits ``returns``. An override is kept only when it matches the
 snapshot book. Management actions are the typed actions from ``suggest_management``
-whenever an account is present, including when it is not sizeable, so a
-protective-stop warning is not dropped. A position whose own mark is
-stale is omitted. The 1h ATR already on the symbol view is passed into
-the coverage label.
+whenever an account is present, including when it is not sizeable.
+Directional actions require a market check of ``ok`` and a usable 4h
+regime. Coverage labels for the other fresh positions are on
+``GuardedResult.coverage``, not on a hold action. A position whose own
+mark is stale is omitted. The 1h ATR is passed only when that market
+check is ``ok`` and the 1h regime is usable.
 """
 
 from __future__ import annotations
@@ -31,11 +33,13 @@ from jarvise_trader.account import (
 )
 from jarvise_trader.plan import TradePlan
 from jarvise_trader.portfolio import (
+    CoverageNote,
     ManagementAction,
     PortfolioView,
     _merge_returns,
     build_portfolio,
     correlation_groups,
+    coverage_notes,
     suggest_management,
 )
 from jarvise_trader.read_settings import (
@@ -123,6 +127,7 @@ class GuardedResult:
     portfolio: PortfolioView
     management: tuple[ManagementAction, ...]
     warnings: tuple[str, ...]
+    coverage: tuple[CoverageNote, ...] = ()
 
 
 def apply_risk_guard(
@@ -170,16 +175,26 @@ def apply_risk_guard(
         now_ms,
         market_reasons,
     )
+    blocked = tuple(symbol for symbol, reason in market_reasons.items() if reason != "ok")
+    atrs = _atr_1h(symbols, market_reasons)
     if account is not None:
         management = suggest_management(
             account.positions,
             {view.symbol: view.regimes for view in symbols},
             settings,
             stale_symbols=tuple(assessment.stale_symbols),
-            atr_1h_by_symbol=_atr_1h(symbols),
+            blocked_symbols=blocked,
+            atr_1h_by_symbol=atrs,
+        )
+        coverage = coverage_notes(
+            account.positions,
+            settings,
+            atrs,
+            stale_symbols=assessment.stale_symbols,
         )
     else:
         management = ()
+        coverage = ()
     return GuardedResult(
         snapshot_id=snapshot.snapshot_id,
         as_of_ms=snapshot.as_of_ms,
@@ -191,20 +206,23 @@ def apply_risk_guard(
         portfolio=portfolio,
         management=management,
         warnings=_warnings(assessment, portfolio, overlay_warnings, market_reasons),
+        coverage=coverage,
     )
 
 
-def _atr_1h(symbols: Sequence[SymbolView]) -> dict[str, float]:
-    """Usable 1h ATR already computed for each symbol view."""
+def _atr_1h(symbols: Sequence[SymbolView], market_reasons: Mapping[str, str]) -> dict[str, float]:
+    """1h ATR only when the market check is ok and the 1h regime is usable."""
     found: dict[str, float] = {}
     for view in symbols:
+        if market_reasons.get(view.symbol) != "ok":
+            continue
         for regime in view.regimes:
-            if regime.interval != "1h":
+            if regime.interval != "1h" or regime.incomplete or regime.stale or regime.mixed:
                 continue
             atr = regime.atr
             if isinstance(atr, bool) or not isinstance(atr, (int, float)):
                 continue
-            if not math.isfinite(float(atr)) or float(atr) < 0:
+            if not math.isfinite(float(atr)) or float(atr) <= 0:
                 continue
             found[view.symbol] = float(atr)
     return found

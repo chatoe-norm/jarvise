@@ -123,6 +123,19 @@ class PortfolioView:
 
 
 @dataclass(frozen=True, slots=True)
+class CoverageNote:
+    """Stop label for one fresh position. This is not a management action.
+
+    Directional advice stays on ``ManagementAction``. A market check that is
+    not ``ok``, or a missing 4h regime, still produces one of these notes.
+    """
+
+    symbol: str
+    label: str
+    warnings: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class ManagementAction:
     """Typed advice. ``text`` is produced only by ``suggest_management``."""
 
@@ -372,6 +385,7 @@ def suggest_management(
     settings: TraderSettings,
     *,
     stale_symbols: Sequence[str] = (),
+    blocked_symbols: Sequence[str] = (),
     atr_1h_by_symbol: Mapping[str, float] | None = None,
 ) -> tuple[ManagementAction, ...]:
     """One action per fresh position that has a usable 4h regime.
@@ -380,14 +394,17 @@ def suggest_management(
     tighten stop (at least 1R in favor, never wider), then hold. A resting
     entry on that symbol produces hold. A protective stop does not. Coverage
     warnings stay on the action either way. A stale position is omitted.
+    ``blocked_symbols`` and a missing or unusable 4h regime get no directional
+    action. Their coverage labels are ``coverage_notes``.
     """
     require_settings(settings)
     stale = frozenset(stale_symbols)
+    blocked = frozenset(blocked_symbols)
     atrs = {} if atr_1h_by_symbol is None else atr_1h_by_symbol
     reduce_pct = catalog_int(settings, "MANAGE_REDUCE_PCT")
     actions: list[ManagementAction] = []
     for position in sorted(positions, key=lambda item: item.symbol):
-        if position.symbol in stale:
+        if position.symbol in stale or position.symbol in blocked:
             continue
         four, one = _frames(regimes.get(position.symbol, ()))
         if four is None or not _usable(four):
@@ -396,36 +413,115 @@ def suggest_management(
     return tuple(actions)
 
 
+def coverage_notes(
+    positions: Sequence[AccountPosition],
+    settings: TraderSettings,
+    atr_1h_by_symbol: Mapping[str, float] | None = None,
+    *,
+    stale_symbols: Sequence[str] = (),
+    tick_size_by_symbol: Mapping[str, Decimal | float] | None = None,
+) -> tuple[CoverageNote, ...]:
+    """Label every fresh position, including ones with no usable 4h regime."""
+    require_settings(settings)
+    stale = frozenset(stale_symbols)
+    atrs = {} if atr_1h_by_symbol is None else atr_1h_by_symbol
+    ticks = {} if tick_size_by_symbol is None else tick_size_by_symbol
+    notes: list[CoverageNote] = []
+    for position in sorted(positions, key=lambda item: item.symbol):
+        if position.symbol in stale:
+            continue
+        label = coverage_label(
+            position,
+            settings,
+            atrs.get(position.symbol),
+            tick_size=ticks.get(position.symbol),
+        )
+        warnings = () if label == "covered" else (label,)
+        notes.append(CoverageNote(position.symbol, label, warnings))
+    return tuple(notes)
+
+
 def coverage_label(
     position: AccountPosition,
     settings: TraderSettings,
     atr_1h: float | None,
+    *,
+    tick_size: Decimal | float | None = None,
 ) -> str:
-    """Label one stop against liquidation. Missing proof is ``thin`` or ``uncovered``."""
+    """Label one stop against liquidation. Missing proof is ``thin`` or ``uncovered``.
+
+    Exact snapshot prices are compared as ``Decimal``. A float on
+    ``AccountPosition`` is used only when the exact field is absent.
+    ATR at or below zero is unknown, so the label is ``thin``. When the tick
+    size is known, ``covered`` also requires a distance strictly greater than
+    ``STOP_LIQ_MIN_TICKS`` ticks. Both buffers at zero with an unknown tick
+    stay ``thin``.
+    """
     require_settings(settings)
-    if position.stop is None or not position.stop_covered:
+    stop = _decimal_price(position.stop_exact, position.stop)
+    if stop is None or not position.stop_covered:
         return "uncovered"
-    if position.mark is not None:
-        through = (
-            position.stop >= position.mark if position.side == "long" else position.stop <= position.mark
-        )
+    mark = _decimal_price(None, position.mark)
+    if mark is not None:
+        through = stop >= mark if position.side == "long" else stop <= mark
         if through:
             return "uncovered"
-    liquidation = position.liquidation_price
+    liquidation = _decimal_price(position.liquidation_exact, position.liquidation_price)
     if liquidation is not None:
-        beyond = position.stop <= liquidation if position.side == "long" else position.stop >= liquidation
+        beyond = stop <= liquidation if position.side == "long" else stop >= liquidation
         if beyond:
             return "uncovered"
-    if liquidation is None or atr_1h is None or isinstance(atr_1h, bool):
+    if liquidation is None or isinstance(atr_1h, bool) or not isinstance(atr_1h, (int, float)):
         return "thin"
-    if not isinstance(atr_1h, (int, float)) or not math.isfinite(float(atr_1h)) or float(atr_1h) < 0:
+    if not math.isfinite(float(atr_1h)) or float(atr_1h) <= 0:
         return "thin"
     percent = catalog_float(settings, "STOP_LIQ_BUFFER_PCT")
     multiple = catalog_float(settings, "STOP_LIQ_BUFFER_ATR_MULT")
-    return _coverage_gap(liquidation, position.stop, float(atr_1h), percent, multiple)
+    min_ticks = catalog_int(settings, "STOP_LIQ_MIN_TICKS")
+    return _coverage_gap(
+        liquidation,
+        stop,
+        Decimal(str(float(atr_1h))),
+        Decimal(str(percent)),
+        Decimal(str(multiple)),
+        _tick_size(tick_size),
+        min_ticks,
+    )
 
 
-def _coverage_gap(liquidation: float, stop: float, atr_1h: float, percent: float, multiple: float) -> str:
+def _decimal_price(exact: Decimal | None, fallback: float | None) -> Decimal | None:
+    """Prefer the snapshot decimal. Otherwise format the float that was stored."""
+    if exact is not None:
+        return exact
+    if fallback is None:
+        return None
+    return Decimal(str(fallback))
+
+
+def _tick_size(value: Decimal | float | None) -> Decimal | None:
+    """A positive tick, or None when the caller does not know one."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        number = value
+    elif isinstance(value, (int, float)) and math.isfinite(float(value)):
+        number = Decimal(str(value))
+    else:
+        return None
+    if not number.is_finite() or number <= 0:
+        return None
+    return number
+
+
+def _coverage_gap(
+    liquidation: Decimal,
+    stop: Decimal,
+    atr_1h: Decimal,
+    percent: Decimal,
+    multiple: Decimal,
+    tick: Decimal | None,
+    min_ticks: int,
+) -> str:
     """Compare stop and liquidation with private exact arithmetic.
 
     The caller's decimal context, including a precision of 2 or enabled
@@ -433,26 +529,32 @@ def _coverage_gap(liquidation: float, stop: float, atr_1h: float, percent: float
     """
     from jarvise_trader.account_snapshot import SnapshotNumberError, _exact_apply
 
-    numbers = (
-        Decimal(str(liquidation)),
-        Decimal(str(stop)),
-        Decimal(str(atr_1h)),
-        Decimal(str(percent)),
-        Decimal(str(multiple)),
-        Decimal(100),
-    )
+    hundred = Decimal(100)
+    tick_count = Decimal(min_ticks)
+    numbers = [liquidation, stop, atr_1h, percent, multiple, hundred, tick_count]
+    if tick is not None:
+        numbers.append(tick)
 
     def _run() -> str:
-        percent_gap = numbers[0] * numbers[3] / numbers[5]
-        atr_gap = numbers[4] * numbers[2]
+        percent_gap = liquidation * percent / hundred
+        atr_gap = multiple * atr_1h
         buffer = percent_gap if percent_gap >= atr_gap else atr_gap
-        distance = abs(numbers[1] - numbers[0])
+        distance = abs(stop - liquidation)
+        if distance <= 0:
+            return "thin"
+        if tick is None:
+            if buffer == 0:
+                return "thin"
+            return "covered" if distance >= buffer else "thin"
+        floor = tick_count * tick
+        if distance <= floor:
+            return "thin"
         if distance >= buffer:
             return "covered"
         return "thin"
 
     try:
-        return _exact_apply(numbers, 28, _run)
+        return _exact_apply(tuple(numbers), 28, _run)
     except SnapshotNumberError:
         return "thin"
 

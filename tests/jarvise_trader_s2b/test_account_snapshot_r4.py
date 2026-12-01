@@ -411,7 +411,6 @@ def test_r4_allowlist_unknown_shapes_are_unsizeable(tmp_path: Path) -> None:
                 )
             ],
         ),
-        ("stop-without-position", False, [_stop(orderId=93423)], []),
         ("zero-entry", False, [_entry(origQty="0", executedQty="0", orderId=93424)], []),
         ("market-without-price", False, [_entry(type="MARKET", price="", orderId=93425)], []),
         ("algo-take-profit", False, [], [_algo(orderType="TAKE_PROFIT", side="SELL", algoId=93426)]),
@@ -429,6 +428,11 @@ def test_r4_allowlist_unknown_shapes_are_unsizeable(tmp_path: Path) -> None:
             assert position["stop"] is None, name
             assert position["stop_qty"] is None, name
             assert position["close_position"] is False, name
+
+    orphan = _build(position_rows=[], open_order_rows=[_stop(orderId=93423)])
+    assert orphan.document is not None
+    assert orphan.document["complete"] is True
+    assert "orphan_stop" in orphan.document["warnings"]
 
 
 def test_r4_allowlist_protective_unknown_clears_only_that_coverage(tmp_path: Path) -> None:

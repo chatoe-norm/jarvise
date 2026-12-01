@@ -126,6 +126,7 @@ def test_fixtures_use_placeholders_only() -> None:
     assert names == [
         "fapi_v1_openAlgoOrders.otoco.json",
         "fapi_v1_openOrders.otoco_before.json",
+        "fapi_v3_account.full.json",
         "fapi_v3_positionRisk.hedge.json",
     ]
     for path in FIXTURES.glob("*.json"):
@@ -265,8 +266,9 @@ def test_cover_criteria_multiple_orphan_partial_and_none() -> None:
     assert short.document["positions"][0]["stop"] == "47000"
     orphan = _build(open_order_rows=[_stop(), _stop(symbol="ETHUSDT", orderId=15)])
     assert orphan.document is not None
-    assert orphan.document["complete"] is False
-    assert "unknown_order_shape" in orphan.document["incomplete_reasons"]
+    assert orphan.document["complete"] is True
+    assert "orphan_stop" in orphan.document["warnings"]
+    assert orphan.document["positions"][0]["stop"] == "49000"
     assert [row["symbol"] for row in orphan.document["positions"]] == ["BTCUSDT"]
     partial = _build(open_order_rows=[_stop(origQty="0.004")])
     assert partial.document is not None
@@ -330,7 +332,8 @@ def test_otoco_before_entry_rests_and_after_stop_covers_without_hold(tmp_path: P
     after_rows = _fixture("fapi_v1_openAlgoOrders.otoco.json")
     after = _build(open_order_rows=[], algo_order_rows=after_rows)
     assert after.document is not None
-    assert after.document["complete"] is False
+    assert after.document["incomplete_reasons"] == []
+    assert after.document["complete"] is True
     assert after.document["positions"][0]["stop"] == "49000"
     assert after.document["pending_orders"] == []
     folder = _folder(tmp_path, "otoco-after")
@@ -637,7 +640,9 @@ def test_liquidation_fee_rates_and_wallet_warning() -> None:
             "extra": "1",
         }
     )
-    assert extra.reason == "bad_balance"
+    assert extra.document is not None
+    assert extra.reason == "ok"
+    assert "extra" not in json.dumps(extra.document)
 
 
 def test_snapshot_risk_pct_is_bounds_checked_and_ignored_at_use(tmp_path: Path) -> None:
@@ -846,13 +851,19 @@ def test_load_and_assess_age_edges_and_coverage(tmp_path: Path) -> None:
 
 
 def test_defaults_do_not_depend_on_cwd_or_timezone() -> None:
+    root = Path(__file__).resolve().parents[2]
+    child_env = os.environ.copy()
+    child_env["PYTHONPATH"] = str(root / "src")
+    for name in list(child_env):
+        if name.startswith("BINANCE_"):
+            del child_env[name]
     script = (
         "from jarvise_trader.account_snapshot import default_snapshot_dir\nprint(default_snapshot_dir())\n"
     )
     done = subprocess.run(
         [sys.executable, "-c", script],
         cwd="/tmp",
-        env=os.environ.copy(),
+        env=child_env,
         capture_output=True,
         text=True,
         check=False,
@@ -862,18 +873,42 @@ def test_defaults_do_not_depend_on_cwd_or_timezone() -> None:
 
     compare = (
         "import json\n"
-        "from tests.jarvise_trader_s2b.test_account_snapshot import _document\n"
-        "doc = _document(position_rows=[], open_order_rows=[], algo_order_rows=[])\n"
+        "from jarvise_trader.account_source import build_account_snapshot\n"
+        "now = 1700000000000\n"
+        "times = {\n"
+        "    'balance': now,\n"
+        "    'positions': now - 2,\n"
+        "    'open_orders': now - 4,\n"
+        "    'algo_orders': now - 4,\n"
+        "    'symbol_config': now,\n"
+        "}\n"
+        "built = build_account_snapshot(\n"
+        "    balance_rows=[{'asset': 'USDT', 'balance': '10000', 'availableBalance': '9000'}],\n"
+        "    position_rows=[],\n"
+        "    open_order_rows=[],\n"
+        "    algo_order_rows=[],\n"
+        "    fetched_at_ms=times,\n"
+        "    received_at_ms=dict(times),\n"
+        "    written_at_ms=now,\n"
+        "    symbol_config_rows=[{'symbol': 'BTCUSDT', 'leverage': '5', 'marginType': 'isolated'}],\n"
+        "    open_order_rows_after=[],\n"
+        "    algo_order_rows_after=[],\n"
+        "    open_orders_after_ms=now - 1,\n"
+        "    algo_orders_after_ms=now - 1,\n"
+        "    open_orders_after_recv_ms=now - 1,\n"
+        "    algo_orders_after_recv_ms=now - 1,\n"
+        "    multi_assets_mode=False,\n"
+        ")\n"
+        "doc = built.document\n"
+        "if doc is None:\n"
+        "    raise SystemExit(built.reason)\n"
         "print(json.dumps({'complete': doc['complete'], 'wallet': doc['wallet_usdt'],"
         " 'as_of': doc['as_of_ms']}, sort_keys=True))\n"
     )
 
     def _run(tz: str) -> str:
-        env = os.environ.copy()
+        env = dict(child_env)
         env["TZ"] = tz
-        for name in list(env):
-            if name.startswith("BINANCE_"):
-                del env[name]
         completed = subprocess.run(
             [sys.executable, "-c", compare],
             cwd="/tmp",
