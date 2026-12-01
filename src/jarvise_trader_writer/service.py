@@ -67,12 +67,16 @@ _PERMISSION_BOOLS = (
     "enableSpotAndMarginTrading",
     "enableFutures",
 )
-# Present on current keys. Older keys omit them. A present value must be False.
-_EXTRA_TRADING_FALSE = (
-    "enableMargin",
-    "enableVanillaOptions",
-    "enableFixApiTrade",
-    "enablePortfolioMarginTrading",
+# Read and metadata fields keep their own rules. Every other enable* or
+# permits* key must be exactly False when Binance sends it.
+_READ_METADATA = frozenset(
+    {
+        "ipRestrict",
+        "createTime",
+        "enableReading",
+        "enableFixReadOnly",
+        "tradingAuthorityExpirationTime",
+    }
 )
 
 
@@ -752,11 +756,12 @@ def _put_recv(found: dict[str, int], name: str, timed: TimedBody | None) -> None
 def _permissions_ok(body: Mapping[str, object]) -> bool:
     if not all(isinstance(body.get(name), bool) for name in _PERMISSION_BOOLS):
         return False
-    for name in _EXTRA_TRADING_FALSE:
-        if name not in body:
+    for name, value in body.items():
+        if name in _READ_METADATA:
             continue
-        if body[name] is not False:
-            return False
+        if name.startswith("enable") or name.startswith("permits"):
+            if value is not False:
+                return False
     return True
 
 
