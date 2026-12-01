@@ -1,0 +1,16 @@
+[
+  {
+    "symbol": "BTCUSDT",
+    "positionAmt": "0.01",
+    "entryPrice": "50000",
+    "markPrice": "50100",
+    "liquidationPrice": "40000",
+    "isolatedMargin": "100",
+    "isolatedWallet": "100",
+    "positionSide": "LONG",
+    "marginAsset": "USDT",
+    "updateTime": 1,
+    "notional": "501",
+    "positionInitialMargin": "50.1"
+  }
+]
