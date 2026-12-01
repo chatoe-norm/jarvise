@@ -18,7 +18,8 @@ from tests.jarvise_trader_s4w.test_pr2_writer import (
     _status,
 )
 
-from jarvise_trader.account_snapshot import MARKER_NAME
+from jarvise_trader.account_snapshot import MARKER_NAME, MARKER_REASONS, load_account_context
+from jarvise_trader_writer.service import _max_sequential_reads
 
 _RESTRICTIONS = "/sapi/v1/account/apiRestrictions"
 _TIME = "/fapi/v1/time"
@@ -168,6 +169,33 @@ def test_repeated_skew_after_timestamp_error_stays_clock_skew(tmp_path: Path) ->
     clock.now += service.next_wait_ms()
     service.cycle()
     assert logs[-1] == "ok"
+    assert not (tmp_path / MARKER_NAME).exists()
+
+
+def test_max_age_shorter_than_a_slow_cycle_does_not_start(tmp_path: Path) -> None:
+    router = Router()
+    service, logs, _sleeps, clock = _service(
+        tmp_path,
+        router,
+        ACCOUNT_SNAPSHOT_MAX_AGE_S=1,
+    )
+    service.run(max_cycles=4)
+    assert logs == ["config_invalid"]
+    assert router.calls == []
+    assert _marker_reason(tmp_path) == "writer_failed"
+    assert _marker_reason(tmp_path) in MARKER_REASONS
+    assert _status(tmp_path)["last_reason"] == "writer_failed"
+    loaded = load_account_context(tmp_path, service._settings, clock.now + 1_000)
+    assert loaded.context is None
+    assert loaded.reason == "writer_failed"
+
+
+def test_default_age_limit_still_publishes(tmp_path: Path) -> None:
+    router = Router()
+    service, logs, _sleeps, _clock = _service(tmp_path, router)
+    service.cycle()
+    assert logs == ["ok"]
+    assert len(router.calls) == _max_sequential_reads()
     assert not (tmp_path / MARKER_NAME).exists()
 
 

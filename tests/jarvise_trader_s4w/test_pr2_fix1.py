@@ -289,7 +289,8 @@ def test_budget_wait_past_max_age_is_rate_limited(tmp_path: Path) -> None:
         tmp_path,
         router,
         ACCOUNT_SNAPSHOT_WEIGHT_BUDGET_1M=400,
-        ACCOUNT_SNAPSHOT_MAX_AGE_S=1,
+        ACCOUNT_SNAPSHOT_MAX_AGE_S=109,
+        ACCOUNT_SNAPSHOT_WEIGHT_WINDOW_MS=120_000,
     )
     service.cycle()
     assert logs == ["ok"]

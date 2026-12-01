@@ -21,7 +21,6 @@ from tests.jarvise_trader_s4w.test_pr2_writer import (
     Scripted,
     _document,
     _service,
-    _status,
 )
 
 from jarvise_trader.account_snapshot import ACCOUNT_SNAPSHOT_NAME, MARKER_NAME
@@ -134,7 +133,8 @@ def test_read_only_flags_true_still_publish(tmp_path: Path) -> None:
     assert logs == ["ok"]
 
 
-def test_max_jitter_budget_sleep_marks_rate_limited_before_it_stales(tmp_path: Path) -> None:
+def test_max_jitter_budget_sleep_stays_inside_a_valid_max_age(tmp_path: Path) -> None:
+    """60s + 30s jitter stays under a max age that still passes the startup check."""
     router = Router()
     clock = Clock()
     service, logs, sleeps, _clock = _service(
@@ -142,7 +142,7 @@ def test_max_jitter_budget_sleep_marks_rate_limited_before_it_stales(tmp_path: P
         router,
         clock,
         ACCOUNT_SNAPSHOT_WEIGHT_BUDGET_1M=400,
-        ACCOUNT_SNAPSHOT_MAX_AGE_S=60,
+        ACCOUNT_SNAPSHOT_MAX_AGE_S=139,
         ACCOUNT_SNAPSHOT_JITTER_MS=30000,
     )
     service._rng = _MaxJitter()
@@ -153,13 +153,12 @@ def test_max_jitter_budget_sleep_marks_rate_limited_before_it_stales(tmp_path: P
     assert isinstance(oldest, int)
     service.run(max_cycles=1)
     assert sleeps == []
-    assert logs[-1] == "rate_limited"
-    assert (tmp_path / MARKER_NAME).is_file()
-    assert _status(tmp_path)["last_reason"] == "rate_limited"
+    assert logs == ["ok"]
+    assert not (tmp_path / MARKER_NAME).exists()
     assert len(router.calls) == calls
     wait = service.next_wait_ms()
     assert wait == 90_000
-    assert clock.now - oldest + wait > 60_000
+    assert clock.now - oldest + wait < 139_000
 
 
 @pytest.mark.parametrize(

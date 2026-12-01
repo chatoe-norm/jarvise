@@ -64,6 +64,19 @@ _MULTI = "/fapi/v1/multiAssetsMargin"
 _DUAL = "/fapi/v1/positionSide/dual"
 _TIME = "/fapi/v1/time"
 _RESTRICTIONS = "/sapi/v1/account/apiRestrictions"
+# Cold-cycle reads, in call order. A forced clock check does not add a second
+# /time once that read succeeds, so this is the longest sequential plan.
+_PREFIX_READS = (_RESTRICTIONS, _TIME, _MULTI, _DUAL)
+_BODY_READS: tuple[tuple[str, Mapping[str, str] | None, str, bool], ...] = (
+    (_OPEN_ORDERS, None, "list", True),
+    (_OPEN_ALGO, _ALGO_PARAMS, "list", True),
+    (_ACCOUNT, None, "dict", True),
+    (_POSITIONS, None, "list", True),
+    (_SYMBOL_CONFIG, None, "list", True),
+    (_BRACKETS, None, "list", False),
+    (_OPEN_ORDERS, None, "list", True),
+    (_OPEN_ALGO, _ALGO_PARAMS, "list", True),
+)
 _PERMISSION_BOOLS = (
     "enableReading",
     "enableWithdrawals",
@@ -150,6 +163,8 @@ class WriterService:
         self._folder: Path | None = None
         self._stopped = False
         self._told_disabled = False
+        self._config_checked = False
+        self._config_bad = False
         self._audit_at: int | None = None
         self._clock_at: int | None = None
         self._multi: _FlagCache | None = None
@@ -188,6 +203,8 @@ class WriterService:
                 self._log("disabled")
                 self._told_disabled = True
             return
+        if self._config_bad:
+            return
         now = self._clock()
         self._cycle_now = now
         self._hold_ms = 0
@@ -202,6 +219,13 @@ class WriterService:
                 self._log("writer_failed")
                 return
             self._folder = folder
+            if not self._config_checked:
+                self._config_checked = True
+                if not _config_fits(self._settings):
+                    self._config_bad = True
+                    self._log("config_invalid")
+                    self._publish_failure(now, "writer_failed", log=False)
+                    return
             if self._stopped:
                 return
             if now < self._backoff_until:
@@ -276,17 +300,16 @@ class WriterService:
             return body
 
         try:
-            orders = _need(_OPEN_ORDERS, None, "list")
-            algos = _need(_OPEN_ALGO, _ALGO_PARAMS, "list")
-            account = _need(_ACCOUNT, None, "dict")
-            positions = _need(_POSITIONS, None, "list")
-            configs = _need(_SYMBOL_CONFIG, None, "list")
-            brackets = self._read(_BRACKETS, None, "list")
-            orders_after = _need(_OPEN_ORDERS, None, "list")
-            algos_after = _need(_OPEN_ALGO, _ALGO_PARAMS, "list")
+            read: list[TimedBody | None] = []
+            for path, params, expect, required in _BODY_READS:
+                if required:
+                    read.append(_need(path, params, expect))
+                else:
+                    read.append(self._read(path, params, expect))
         except _SectionFailed:
             self._publish_failure(now, "writer_failed")
             return
+        orders, algos, account, positions, configs, brackets, orders_after, algos_after = read
         written = self._clock()
         position_rows = _rows(positions)
         order_rows = _rows(orders)
@@ -434,7 +457,7 @@ class WriterService:
             raise _Abort from None
         return body
 
-    def _publish_failure(self, now: int, reason: str) -> None:
+    def _publish_failure(self, now: int, reason: str, *, log: bool = True) -> None:
         self._note_failure()
         folder = self._folder
         policy = catalog_str(self._settings, "ACCOUNT_SNAPSHOT_ON_FAIL")
@@ -449,7 +472,8 @@ class WriterService:
                 self._log("writer_failed")
         self._failures += 1
         self._write_status(now, reason)
-        self._log(reason)
+        if log:
+            self._log(reason)
 
     def _note_success(
         self,
@@ -615,6 +639,24 @@ class WriterService:
 
 def _trade_names(environ: Mapping[str, str]) -> bool:
     return any(name.startswith("BINANCE_TRADE_") for name in environ)
+
+
+def _max_sequential_reads() -> int:
+    """Longest chain of GETs one cycle can issue, taken from the read plan."""
+    return len(_PREFIX_READS) + len(_BODY_READS)
+
+
+def _config_fits(settings: TraderSettings) -> bool:
+    """True when a snapshot cannot go stale during one slow cycle of reads."""
+    age_ms = catalog_int(settings, "ACCOUNT_SNAPSHOT_MAX_AGE_S") * MS_PER_S
+    slow_s = max(
+        catalog_int(settings, "ACCOUNT_SNAPSHOT_WRITE_INTERVAL_S"),
+        catalog_int(settings, "ACCOUNT_SNAPSHOT_FAST_INTERVAL_S"),
+    )
+    jitter_ms = catalog_int(settings, "ACCOUNT_SNAPSHOT_JITTER_MS")
+    timeout_ms = catalog_int(settings, "ACCOUNT_SNAPSHOT_HTTP_TIMEOUT_MS")
+    limit_ms = slow_s * MS_PER_S + jitter_ms + _max_sequential_reads() * timeout_ms
+    return age_ms > limit_ms
 
 
 def _due(stamp: int | None, now: int, seconds: int) -> bool:
