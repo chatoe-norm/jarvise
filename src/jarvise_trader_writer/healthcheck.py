@@ -9,8 +9,13 @@ regular non-symlink file of sane size, its fields are the status allowlist,
 ``config_invalid`` and ``key_unsafe`` are terminal: the writer publishes
 them and then stops refreshing the file. A missing file is unhealthy. The
 writer does not create one while ``ACCOUNT_SNAPSHOT_WRITER_ON`` is false, so
-a started-but-dormant container stays unhealthy. The service is in the
-``acctsnap`` profile and is not started while dormant.
+a started-but-dormant container stays unhealthy. A process with effective
+uid 0 also writes nothing after the flag is on, so the same ``missing``
+result applies. The service is in the ``acctsnap`` profile and is not
+started while dormant.
+
+Every directory component is opened through a dir fd with ``O_NOFOLLOW``.
+A symlink in any component, including an ancestor, is ``symlink``.
 
 Prints a reason code on failure. Never prints the file or a secret.
 """
@@ -127,20 +132,61 @@ def _nonneg(value: object, *, allow_null: bool) -> object:
 
 
 def _read_status(directory: Path) -> tuple[bytes | None, str | None]:
-    if directory.is_symlink():
-        return None, "symlink"
-    try:
-        dirfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError as exc:
-        if exc.errno == errno.ENOENT:
-            return None, "missing"
-        if exc.errno == errno.ELOOP:
-            return None, "symlink"
+    dirfd, problem = _open_snapshot_dir(directory)
+    if problem is not None:
+        return None, problem
+    if dirfd is None:
         return None, "bad_file"
     try:
         return _read_at(dirfd)
     finally:
         os.close(dirfd)
+
+
+def _open_snapshot_dir(directory: Path) -> tuple[int | None, str | None]:
+    """Open ``directory`` without following a symlink in any component.
+
+    The caller closes the fd. On failure every fd opened here is closed.
+    """
+    parts = directory.parts
+    if not parts or not directory.is_absolute() or ".." in parts:
+        return None, "bad_path"
+    try:
+        current = os.open(parts[0], os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return None, "missing"
+        return None, "bad_file"
+    for part in parts[1:]:
+        opened, problem = _open_child(current, part)
+        if problem is not None or opened is None:
+            os.close(current)
+            return None, problem or "bad_file"
+        os.close(current)
+        current = opened
+    return current, None
+
+
+def _open_child(parent: int, part: str) -> tuple[int | None, str | None]:
+    """Open one child directory. ``parent`` stays open."""
+    try:
+        info = os.lstat(part, dir_fd=parent)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return None, "missing"
+        return None, "bad_file"
+    if stat.S_ISLNK(info.st_mode):
+        return None, "symlink"
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        opened = os.open(part, flags, dir_fd=parent)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, "symlink"
+        if exc.errno == errno.ENOENT:
+            return None, "missing"
+        return None, "bad_file"
+    return opened, None
 
 
 def _read_at(dirfd: int) -> tuple[bytes | None, str | None]:
