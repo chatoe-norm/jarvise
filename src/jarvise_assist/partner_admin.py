@@ -707,98 +707,128 @@ def _fee_if_closed(view: dict[str, Any]) -> Decimal:
     return Decimal(view.get("fee") or 0)
 
 
-def _overview_text(
+def overview_snapshot(
     conn: sqlite3.Connection,
     av: AccountValue | AccountValueError,
     *,
     now_ms: int,
     futures: Any = None,
-) -> str:
-    lines: list[str] = [f"พอร์ตร่วม · {_bangkok_stamp(now_ms)}"]
-    if not _has_events(conn):
-        lines.append("ยังไม่ได้ตั้งต้น")
-        if isinstance(av, AccountValue):
-            lines.append(f"V {fmt_usdt(av.value)} USDT")
-        elif isinstance(av, AccountValueError):
-            lines.append(thai_reason(av.reason, detail=av.detail))
-        lines.append("พิมพ์ p init")
-        return "\n".join(lines)
+    read_guard: bool = True,
+) -> dict[str, Any]:
+    """Numbers behind ``p``. ``read_guard`` false skips the live transfer check.
 
-    status, unrecorded_n = _open_unrecorded_overview(conn, futures, now_ms=now_ms)
-    show_partner_valuation = status == "clear" and isinstance(av, AccountValue)
-    if isinstance(av, AccountValueError):
-        lines.append(thai_reason(av.reason, detail=av.detail))
+    The Telegram formatter still prints only the first 40 active partners.
+    This dict keeps every active partner. A failed account read or a transfer
+    gate that is not ``clear`` leaves partner value, profit, and fee empty.
+    """
+    if isinstance(av, AccountValue):
+        account_ok = True
+        error_code: str | None = None
+        error_detail = ""
+        value: Decimal | None = av.value
+        wallet: Decimal | None = av.wallet
+        unrealized: Decimal | None = av.unrealized
+        open_positions: int | None = av.open_positions
+        read_at_ms: int | None = av.read_at_ms
     else:
-        lines.append(
-            f"V {fmt_usdt(av.value)} · wallet {fmt_usdt(av.wallet)} · ยังไม่ปิด {fmt_signed_usdt(av.unrealized)}"
-        )
-        lines.append(f"โพซิชันเปิด {av.open_positions}")
-        due = ps.payouts_due_total(conn)
-        lines.append(f"ค้างจ่าย {fmt_usdt(due)}")
-        if due > 0:
-            lines.append(f"⚠️ ค้างจ่าย {fmt_usdt(due)} — ถ้าโอน USDT ออกแล้วให้กด 📤 (p due)")
-        u_total = ps.total_units(conn)
-        pool = av.value - due
-        n = pl.nav(pool, u_total)
-        if isinstance(n, pl.Refusal):
-            lines.append(thai_reason(n.reason))
-        else:
-            lines.append(f"NAV {fmt_nav(n)} · หน่วยรวม {fmt_units(u_total)}")
+        account_ok = False
+        error_code = av.reason
+        error_detail = av.detail
+        value = None
+        wallet = None
+        unrealized = None
+        open_positions = None
+        read_at_ms = None
+    snap: dict[str, Any] = {
+        "now_ms": int(now_ms),
+        "stamp": _bangkok_stamp(now_ms),
+        "initialized": _has_events(conn),
+        "account_ok": account_ok,
+        "error_code": error_code,
+        "error_detail": error_detail,
+        "value": value,
+        "wallet": wallet,
+        "unrealized": unrealized,
+        "open_positions": open_positions,
+        "read_at_ms": read_at_ms,
+        "show_valuation": False,
+        "unrecorded_status": None,
+        "unrecorded_count": 0,
+        "due": None,
+        "units": None,
+        "nav": None,
+        "nav_error": None,
+        "awaiting_thb": 0,
+        "closed_count": 0,
+        "pending_count": 0,
+        "verify_ok": True,
+        "verify_mismatch_count": 0,
+        "partners": [],
+    }
+    if not snap["initialized"]:
+        return snap
 
-    if status == "unrecorded" and unrecorded_n > 0:
-        lines.append(f"⚠️ มีเงินโอนที่ยังไม่บันทึก {unrecorded_n} รายการ — ตัวเลข partner ยังไม่ถูกต้อง")
-    elif status == "unknown":
-        lines.append("⚠️ กำลังตรวจยอดโอน — ตัวเลข partner อาจยังไม่ถูกต้อง")
+    if read_guard:
+        status, unrecorded_n = _open_unrecorded_overview(conn, futures, now_ms=now_ms)
+    else:
+        status, unrecorded_n = "unknown", 0
+    snap["unrecorded_status"] = status
+    snap["unrecorded_count"] = int(unrecorded_n)
+    snap["show_valuation"] = status == "clear" and account_ok
 
-    waiting = fx.awaiting_thb(conn)
-    if waiting:
-        lines.append(f"รอบันทึกเงินบาท {len(waiting)} รายการ (p due)")
-
-    partners = [p for p in ps.list_partners(conn) if str(p["status"]) == "active"]
-    closed_n = sum(1 for p in ps.list_partners(conn) if str(p["status"]) == "closed")
-    shown = partners[:_MAX_PARTNERS_SHOWN]
-    total_fee = _ZERO
+    due = ps.payouts_due_total(conn)
     u_total = ps.total_units(conn)
-    account_for_view = av.value if isinstance(av, AccountValue) else _ZERO
+    snap["due"] = due
+    snap["units"] = u_total
+    if account_ok and value is not None:
+        pool = value - due
+        nav = pl.nav(pool, u_total)
+        if isinstance(nav, pl.Refusal):
+            snap["nav_error"] = nav.reason
+        else:
+            snap["nav"] = nav
 
-    for p in shown:
+    snap["awaiting_thb"] = len(fx.awaiting_thb(conn))
+    all_partners = list(ps.list_partners(conn))
+    active = [p for p in all_partners if str(p["status"]) == "active"]
+    snap["closed_count"] = sum(1 for p in all_partners if str(p["status"]) == "closed")
+    account_for_view = value if value is not None else _ZERO
+    rows: list[dict[str, Any]] = []
+    for p in active:
         pid = str(p["id"])
-        name = str(p["name"])
         units = ps.units_from_e8(int(p["units_e8"]))
         cost = ps.usdt_from_micro(int(p["cost_micro"]))
-        share = fmt_pct(units, u_total) if u_total > 0 else "—"
-        name_line = f"· {name}"
-        if p["telegram_user_id"] is not None:
-            name_line += " · TG ✅"
-        joined = partner_rules.joined_at_ms(conn, pid)
-        if joined is not None:
-            name_line += f" · เข้าร่วม {partner_rules.fmt_date(joined)}"
-        block = [name_line, f"  หน่วย {fmt_units(units)} · ส่วนแบ่ง {share} · ทุน {fmt_usdt(cost)}"]
-        if show_partner_valuation:
+        row: dict[str, Any] = {
+            "id": pid,
+            "name": str(p["name"]),
+            "state": None,
+            "bound": p["telegram_user_id"] is not None,
+            "joined_ms": partner_rules.joined_at_ms(conn, pid),
+            "units": units,
+            "cost": cost,
+            "share": fmt_pct(units, u_total) if u_total > 0 else "—",
+            "value": None,
+            "profit": None,
+            "fee_if_closed": None,
+            "gross": None,
+            "fee": None,
+            "net": None,
+            "view_ok": False,
+        }
+        if snap["show_valuation"]:
             view = ps.view_partner(conn, pid, account_for_view)
             if view.get("ok"):
-                fee = _fee_if_closed(view)
-                total_fee += fee
                 profit = Decimal(view["profit"])
-                if profit > 0:
-                    block.append(
-                        f"  กำไรก่อนหัก {fmt_usdt(view['gross'])} / ค่าธรรมเนียม {fmt_usdt(view['fee'])} / สุทธิ {fmt_usdt(view['net'])}"
-                    )
-                else:
-                    block.append(f"  มูลค่า {fmt_usdt(view['gross'])}")
-                pnl = Decimal(view["net"]) - cost
-                pct = fmt_pct(pnl, cost)
-                if pct != "—" and pnl > 0 and not pct.startswith("+"):
-                    pct = f"+{pct}"
-                block.append(f"  {_state_emoji(str(view['state']))} {fmt_signed_usdt(pnl)} ({pct})")
-        lines.extend(block)
-
-    if len(partners) > _MAX_PARTNERS_SHOWN:
-        lines.append(f"แสดง {_MAX_PARTNERS_SHOWN} จาก {len(partners)}")
-    if show_partner_valuation:
-        lines.append(f"ปิดแล้ว {closed_n} · ค่าธรรมเนียมถ้าปิดทั้งหมด {fmt_usdt(total_fee)}")
-    else:
-        lines.append(f"ปิดแล้ว {closed_n}")
+                row["view_ok"] = True
+                row["state"] = str(view["state"])
+                row["value"] = Decimal(view["gross"])
+                row["profit"] = profit
+                row["fee_if_closed"] = _fee_if_closed(view)
+                row["gross"] = Decimal(view["gross"])
+                row["fee"] = Decimal(view["fee"])
+                row["net"] = Decimal(view["net"])
+        rows.append(row)
+    snap["partners"] = rows
     pending_n = int(
         conn.execute(
             """
@@ -808,14 +838,252 @@ def _overview_text(
             (int(now_ms),),
         ).fetchone()["n"]
     )
-    lines.append(f"รายการค้าง {pending_n}")
+    snap["pending_count"] = pending_n
     verify = ps.verify_ledger(conn)
-    mism = len(verify.get("mismatches") or [])
-    if verify.get("ok"):
+    snap["verify_ok"] = bool(verify.get("ok"))
+    snap["verify_mismatch_count"] = len(verify.get("mismatches") or [])
+    return snap
+
+
+def _overview_text(
+    conn: sqlite3.Connection,
+    av: AccountValue | AccountValueError,
+    *,
+    now_ms: int,
+    futures: Any = None,
+) -> str:
+    return _format_overview(overview_snapshot(conn, av, now_ms=now_ms, futures=futures))
+
+
+def _format_overview(snap: dict[str, Any]) -> str:
+    lines: list[str] = [f"พอร์ตร่วม · {snap['stamp']}"]
+    if not snap["initialized"]:
+        lines.append("ยังไม่ได้ตั้งต้น")
+        if snap["account_ok"]:
+            lines.append(f"V {fmt_usdt(snap['value'])} USDT")
+        elif isinstance(snap["error_code"], str):
+            lines.append(thai_reason(snap["error_code"], detail=str(snap["error_detail"] or "")))
+        lines.append("พิมพ์ p init")
+        return "\n".join(lines)
+
+    if not snap["account_ok"]:
+        code = snap["error_code"]
+        if isinstance(code, str):
+            lines.append(thai_reason(code, detail=str(snap["error_detail"] or "")))
+    else:
+        lines.append(
+            f"V {fmt_usdt(snap['value'])} · wallet {fmt_usdt(snap['wallet'])} · "
+            f"ยังไม่ปิด {fmt_signed_usdt(snap['unrealized'])}"
+        )
+        lines.append(f"โพซิชันเปิด {snap['open_positions']}")
+        due = snap["due"]
+        lines.append(f"ค้างจ่าย {fmt_usdt(due)}")
+        if due > 0:
+            lines.append(f"⚠️ ค้างจ่าย {fmt_usdt(due)} — ถ้าโอน USDT ออกแล้วให้กด 📤 (p due)")
+        if snap["nav_error"]:
+            lines.append(thai_reason(str(snap["nav_error"])))
+        elif snap["nav"] is not None:
+            lines.append(f"NAV {fmt_nav(snap['nav'])} · หน่วยรวม {fmt_units(snap['units'])}")
+
+    status = snap["unrecorded_status"]
+    unrecorded_n = int(snap["unrecorded_count"] or 0)
+    if status == "unrecorded" and unrecorded_n > 0:
+        lines.append(f"⚠️ มีเงินโอนที่ยังไม่บันทึก {unrecorded_n} รายการ — ตัวเลข partner ยังไม่ถูกต้อง")
+    elif status == "unknown":
+        lines.append("⚠️ กำลังตรวจยอดโอน — ตัวเลข partner อาจยังไม่ถูกต้อง")
+
+    if snap["awaiting_thb"]:
+        lines.append(f"รอบันทึกเงินบาท {snap['awaiting_thb']} รายการ (p due)")
+
+    partners = list(snap["partners"])
+    shown = partners[:_MAX_PARTNERS_SHOWN]
+    total_fee = _ZERO
+    for p in shown:
+        name_line = f"· {p['name']}"
+        if p["bound"]:
+            name_line += " · TG ✅"
+        joined = p["joined_ms"]
+        if joined is not None:
+            name_line += f" · เข้าร่วม {partner_rules.fmt_date(int(joined))}"
+        block = [
+            name_line,
+            f"  หน่วย {fmt_units(p['units'])} · ส่วนแบ่ง {p['share']} · ทุน {fmt_usdt(p['cost'])}",
+        ]
+        if snap["show_valuation"] and p["view_ok"]:
+            fee = p["fee_if_closed"] if isinstance(p["fee_if_closed"], Decimal) else _ZERO
+            total_fee += fee
+            profit = p["profit"] if isinstance(p["profit"], Decimal) else _ZERO
+            if profit > 0:
+                block.append(
+                    "  กำไรก่อนหัก "
+                    f"{fmt_usdt(p['gross'])} / ค่าธรรมเนียม {fmt_usdt(p['fee'])} / สุทธิ {fmt_usdt(p['net'])}"
+                )
+            else:
+                block.append(f"  มูลค่า {fmt_usdt(p['gross'])}")
+            pnl = Decimal(p["net"]) - Decimal(p["cost"])
+            pct = fmt_pct(pnl, Decimal(p["cost"]))
+            if pct != "—" and pnl > 0 and not pct.startswith("+"):
+                pct = f"+{pct}"
+            block.append(f"  {_state_emoji(str(p['state']))} {fmt_signed_usdt(pnl)} ({pct})")
+        lines.extend(block)
+
+    if len(partners) > _MAX_PARTNERS_SHOWN:
+        lines.append(f"แสดง {_MAX_PARTNERS_SHOWN} จาก {len(partners)}")
+    if snap["show_valuation"]:
+        lines.append(f"ปิดแล้ว {snap['closed_count']} · ค่าธรรมเนียมถ้าปิดทั้งหมด {fmt_usdt(total_fee)}")
+    else:
+        lines.append(f"ปิดแล้ว {snap['closed_count']}")
+    lines.append(f"รายการค้าง {snap['pending_count']}")
+    if snap["verify_ok"]:
         lines.append("✅ ตรงกัน")
     else:
-        lines.append(f"⚠️ ไม่ตรง {mism} รายการ")
+        lines.append(f"⚠️ ไม่ตรง {snap['verify_mismatch_count']} รายการ")
     return "\n".join(lines)
+
+
+def due_snapshot(conn: sqlite3.Connection, *, now_ms: int) -> list[dict[str, Any]]:
+    """Rows behind ``p due``, without buttons or the payout-account line."""
+    settlements = fx.open_settlements(conn)
+    rows: list[dict[str, Any]] = []
+    for row in settlements:
+        stage = str(row.get("stage") or "")
+        name = str(row.get("partner_name") or "?")
+        if stage == "due":
+            decided = int(row.get("decided_at_ms") or row.get("created_at_ms") or now_ms)
+            rows.append(
+                {
+                    "section": "due",
+                    "name": name,
+                    "kind": str(row.get("kind") or ""),
+                    "amount": ps.usdt_from_micro(int(row.get("payout_micro") or 0)),
+                    "age_ms": max(0, int(now_ms) - decided),
+                    "expires_at_ms": None,
+                }
+            )
+        elif stage == "awaiting_thb":
+            paid = row.get("paid_at_ms")
+            stamp = int(paid) if paid is not None else int(now_ms)
+            rows.append(
+                {
+                    "section": "awaiting",
+                    "name": name,
+                    "kind": str(row.get("kind") or ""),
+                    "amount": ps.usdt_from_micro(int(row.get("payout_micro") or 0)),
+                    "age_ms": max(0, int(now_ms) - stamp),
+                    "expires_at_ms": None,
+                }
+            )
+        elif stage == "carry_closed":
+            rows.append(
+                {
+                    "section": "carry",
+                    "name": name,
+                    "kind": "carry",
+                    "amount": ps.usdt_from_micro(int(row.get("carry_micro") or 0)),
+                    "age_ms": None,
+                    "expires_at_ms": None,
+                }
+            )
+    for req in ps.list_pending_requests(conn, now_ms=now_ms):
+        partner = ps.get_partner(conn, str(req["partner_id"]))
+        kind = str(req["kind"])
+        amount = None
+        if kind == "deposit":
+            amount = ps.usdt_from_micro(int(req["quote_gross_micro"] or 0))
+        created = int(req["created_at_ms"])
+        rows.append(
+            {
+                "section": "pending",
+                "name": str(partner["name"]) if partner is not None else "?",
+                "kind": kind,
+                "amount": amount,
+                "age_ms": max(0, int(now_ms) - created),
+                "expires_at_ms": int(req["expires_at_ms"]),
+            }
+        )
+    return rows
+
+
+def _mismatch_code(row: dict[str, Any]) -> str:
+    """Short kind only. Never an id, a name, or an amount."""
+    inv = row.get("invariant")
+    if inv in {"I2", "I3", "I5", "I6"}:
+        return str(inv)
+    if "folded_units" in row:
+        return "units_fold"
+    if "expected_status" in row:
+        return "status"
+    if "payout_micro" in row or "cash_micro" in row:
+        return "payout_amount"
+    if "payout_state" in row:
+        return "payout_state"
+    if "matching_events" in row or "unexpected_events" in row or "event_id" in row:
+        return "request_event"
+    return "ledger"
+
+
+def verify_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
+    result = ps.verify_ledger(conn)
+    mismatches = result.get("mismatches") or []
+    return {"ok": bool(result.get("ok")), "codes": [_mismatch_code(row) for row in mismatches]}
+
+
+def kyc_list_snapshot(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Masked payout list. Does not reveal plaintext and does not purge drafts."""
+    out: list[dict[str, Any]] = []
+    for item in pk.list_kyc_status(conn):
+        name = str(item["name"])
+        if item["is_admin"]:
+            out.append(_kyc_public(name, is_admin=True, state="admin", label=f"{name} · แอดมินไม่ต้องกรอก"))
+            continue
+        if item["state"] == "none":
+            out.append(_kyc_public(name, is_admin=False, state="none", label=f"{name} · ยังไม่กรอก"))
+            continue
+        matches = bool(item.get("holder_matches"))
+        flag = "" if matches else " ⚠️ ชื่อบัญชีไม่ตรง"
+        bank = item.get("bank_code")
+        last4 = item.get("account_last4")
+        out.append(
+            _kyc_public(
+                name,
+                is_admin=False,
+                state="saved",
+                label=f"{name} · บันทึกแล้ว · {bank} ••••{last4}{flag}",
+                bank_code=None if bank is None else str(bank),
+                account_last4=None if last4 is None else str(last4),
+                holder_matches=matches,
+                real_name_mask=None if item.get("real_name_mask") is None else str(item["real_name_mask"]),
+                holder_name_mask=None
+                if item.get("holder_name_mask") is None
+                else str(item["holder_name_mask"]),
+            )
+        )
+    return out
+
+
+def _kyc_public(
+    name: str,
+    *,
+    is_admin: bool,
+    state: str,
+    label: str,
+    bank_code: str | None = None,
+    account_last4: str | None = None,
+    holder_matches: bool | None = None,
+    real_name_mask: str | None = None,
+    holder_name_mask: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "name": name,
+        "is_admin": is_admin,
+        "state": state,
+        "label": label,
+        "bank_code": bank_code,
+        "account_last4": account_last4,
+        "holder_matches": holder_matches,
+        "real_name_mask": real_name_mask,
+        "holder_name_mask": holder_name_mask,
+    }
 
 
 def _owner_event_id(tran_id: str) -> str:
@@ -1696,7 +1964,7 @@ def _render_closed(summaries: list[dict[str, Any]]) -> tuple[str, int]:
         shown -= 1
 
 
-def _handle_closed(conn: sqlite3.Connection, *, send: Any) -> dict[str, Any]:
+def _closed_summaries(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     summaries: list[dict[str, Any]] = []
     for row in ps.list_partners(conn):
         if str(row["status"]) != "closed":
@@ -1706,6 +1974,31 @@ def _handle_closed(conn: sqlite3.Connection, *, send: Any) -> dict[str, Any]:
             summary["close_awaiting_thb"] = _close_awaiting_thb(conn, str(row["id"]))
             summaries.append(summary)
     summaries.sort(key=_closed_sort_key)
+    return summaries
+
+
+def closed_snapshot(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Newest first. Same fields as the Telegram closed line, for every partner."""
+    out: list[dict[str, Any]] = []
+    for summary in _closed_summaries(conn):
+        cash = summary.get("close_cash")
+        if not isinstance(cash, Decimal):
+            cash = _ZERO
+        closed_at = summary.get("closed_at_ms")
+        out.append(
+            {
+                "id": str(summary.get("partner_id") or ""),
+                "name": str(summary.get("name") or ""),
+                "closed_at_ms": None if closed_at is None else int(closed_at),
+                "cash": cash,
+                "status": _closed_status(summary),
+            }
+        )
+    return out
+
+
+def _handle_closed(conn: sqlite3.Connection, *, send: Any) -> dict[str, Any]:
+    summaries = _closed_summaries(conn)
     if not summaries:
         send("ยังไม่มีพาร์ทเนอร์ที่ปิด")
         return {"ok": True, "cmd": "closed", "n": 0}
@@ -1755,20 +2048,11 @@ def _masked_kyc_bits(result: dict[str, Any]) -> str:
 
 def _handle_kyc_list(conn: sqlite3.Connection, *, send: Any, now_ms: int) -> dict[str, Any]:
     pk.purge_expired_drafts(conn, now_ms)
-    rows = pk.list_kyc_status(conn)
+    rows = kyc_list_snapshot(conn)
     if not rows:
         send("ยังไม่มีพาร์ทเนอร์")
         return {"ok": True, "cmd": "kyc_list", "n": 0}
-    lines = ["ข้อมูลรับเงิน"]
-    for item in rows:
-        name = str(item["name"])
-        if item["is_admin"]:
-            lines.append(f"{name} · แอดมินไม่ต้องกรอก")
-        elif item["state"] == "none":
-            lines.append(f"{name} · ยังไม่กรอก")
-        else:
-            flag = "" if item.get("holder_matches") else " ⚠️ ชื่อบัญชีไม่ตรง"
-            lines.append(f"{name} · บันทึกแล้ว · {item['bank_code']} ••••{item['account_last4']}{flag}")
+    lines = ["ข้อมูลรับเงิน", *[str(row["label"]) for row in rows]]
     send("\n".join(lines))
     return {"ok": True, "cmd": "kyc_list", "n": len(rows)}
 

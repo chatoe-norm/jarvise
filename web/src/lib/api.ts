@@ -1,3 +1,10 @@
+import type {
+  AdminClosedRow,
+  AdminDueRow,
+  AdminKycRow,
+  AdminOverview,
+  AdminVerify,
+} from "@/lib/adminPartner";
 import { errorMessage } from "@/lib/errors";
 import type { DashboardFreshness, DashboardRules } from "@/lib/dashboardRules";
 import { dashboardSchema, paperSchema, statusSchema } from "@/lib/schemas";
@@ -656,6 +663,11 @@ export const api = {
       method: "POST",
     }),
   getModelRouting: () => request<import("@/types/modelRouting").ModelRoutingMatrix>("/api/openclaw/model-routing"),
+  adminPartnerOverview: () => request<AdminOverview>("/api/admin/partner/overview"),
+  adminPartnerDue: () => request<{ rows: AdminDueRow[] }>("/api/admin/partner/due"),
+  adminPartnerClosed: () => request<{ rows: AdminClosedRow[] }>("/api/admin/partner/closed"),
+  adminPartnerKyc: () => request<{ rows: AdminKycRow[] }>("/api/admin/partner/kyc"),
+  adminPartnerVerify: () => request<AdminVerify>("/api/admin/partner/verify"),
 };
 
 export type RiskCapsPayload = {

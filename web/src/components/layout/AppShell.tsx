@@ -4,6 +4,7 @@ import {
   LayoutDashboard,
   LineChart,
   Shield,
+  Users,
   Wallet,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -17,6 +18,7 @@ const nav = [
   { to: "/decisions", label: "Decisions", icon: Activity },
   { to: "/exchange", label: "Exchange", icon: Wallet },
   { to: "/ops", label: "Ops", icon: Shield },
+  { to: "/admin", label: "Admin", icon: Users },
 ];
 
 type Noc = { tone: "ok" | "warn" | "danger" | "unknown"; label: string };

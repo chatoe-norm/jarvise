@@ -97,6 +97,7 @@ from jarvise_risk import (
     set_risk_cap,
 )
 from jarvise_trade import live_trading_enabled
+from jarvise_web.admin_partner_api import router as admin_partner_router
 from jarvise_web.outcomes import derive_outcome, empty_outcome_summary, summarize_outcomes
 from jarvise_web.partner_portal_api import router as partner_portal_router
 from jarvise_web.schemas import ApprovalsResponse, DashboardResponse
@@ -105,6 +106,7 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Jarvise Control", docs_url=None, redoc_url=None)
 app.include_router(partner_portal_router)
+app.include_router(admin_partner_router)
 security = HTTPBasic(auto_error=False)
 
 REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")
@@ -1940,6 +1942,7 @@ def analytics_legacy(_: None = Depends(require_auth)) -> FileResponse:
 @app.get("/decisions")
 @app.get("/exchange")
 @app.get("/ops")
+@app.get("/admin")
 def spa_routes(_: None = Depends(require_auth)) -> FileResponse:
     return spa_index()
 
