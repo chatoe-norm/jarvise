@@ -4,9 +4,26 @@ Reads the snapshot the writer already published, compares it with the watch
 book from this run, and appends reason codes to a separate sqlite. It does
 not place orders, write the main ledger, or change a watch decision.
 
-Normalized guards keep ``close_position``, ``price``, and ``qty``. They do
-not keep ``reduceOnly`` beside ``closePosition``, so this module does not
-count ``close_all_reduce_only_rows``.
+The shadow file must live in a directory named ``hermes-shadow``. A symlink
+at that file or its parent is refused, as is any path whose real inode is
+the main connection's database. Refusal logs a reason code and writes nothing.
+
+The pass clock is sampled immediately before the snapshot load. The ``now_ms``
+argument stays the watch observation time and is the row timestamp. ATR comes
+from ``gated_coverage_inputs``. When the caller has no market, this module
+reads ``market_technicals`` (the same table ``load_candles_in_range`` uses)
+for the newest closed 1d, 4h, and 1h bar and a closed-bar count. It does not
+call Binance and it does not write that table. Tick sizes are only the ones
+the watch already fetched in this run.
+
+``close_all_reduce_only_rows`` counts raw watch orders that have both
+``reduceOnly`` and ``closePosition`` strictly true (bool or the string
+``true``). It does not reject a book.
+
+A missing or unreadable snapshot keeps the watch open-position count, records
+agreement as zero, and does not extend the day gate. A watch-only symbol on a
+sizeable book is dangerous. A snapshot-only symbol is a position-set mismatch
+only.
 
 ``READER_MODE=off`` returns before any snapshot, database, or alert work.
 ``advice`` is refused: one reason line, then the same return.
@@ -25,13 +42,20 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from jarvise_assist.futures import is_protective_stop, protective_stop_coverage
 from jarvise_trader.account_snapshot import load_and_assess, open_directory
+from jarvise_trader.filter import FilteredBar
 from jarvise_trader.read_settings import catalog_bool, catalog_float, catalog_int, catalog_str
-from jarvise_trader.risk_guard import gated_coverage_inputs
+from jarvise_trader.regime import TimeframeRegime
+from jarvise_trader.risk_guard import SymbolView, gated_coverage_inputs
 from jarvise_trader.settings import TraderSettings, load_trader_settings
+from jarvise_trader.setup import SetupView
+from jarvise_trader.size import no_size
+from jarvise_trader.snapshot import MarketSnapshot, SeriesSnapshot
+from jarvise_trader.sources import INTERVAL_MS, bars_required
+from jarvise_trader.structure import MarketStructure
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +69,18 @@ _STATUS_FIELDS = (
     "used_weight_1m",
 )
 _STATUS_NAME = "writer_status.json"
-_STATUS_BYTES = 4096
+_ASSESSED = frozenset(
+    {
+        "ok",
+        "incomplete",
+        "snapshot_stale",
+        "equity_stale",
+        "position_stale",
+        "unknown_risk",
+    }
+)
+_EMPTY_STRUCTURE = MarketStructure(None, None, None, None, None, None)
+_COVERAGE_INTERVALS = ("1d", "4h", "1h")
 _DIR_SKIP = frozenset(
     {
         "bad_type",
@@ -82,7 +117,8 @@ CREATE TABLE IF NOT EXISTS jarvise_account_snapshot_shadow (
     unknown_assist_stops INTEGER NOT NULL DEFAULT 0,
     pause_active INTEGER NOT NULL DEFAULT 0,
     pause_reason TEXT NOT NULL DEFAULT '',
-    x4_mode TEXT NOT NULL DEFAULT 'unset'
+    x4_mode TEXT NOT NULL DEFAULT 'unset',
+    close_all_reduce_only_rows INTEGER NOT NULL DEFAULT 0
 );
 """
 _ALERT = """
@@ -99,6 +135,28 @@ CREATE TABLE IF NOT EXISTS jarvise_account_snapshot_shadow_alert (
 
 class _DuplicateKey(Exception):
     """The status object repeated a key."""
+
+
+class _Deadline:
+    """Monotonic budget for one shadow pass."""
+
+    def __init__(self, clock: Callable[[], float], budget_ms: int) -> None:
+        self._clock = clock
+        self._budget_ms = budget_ms
+        self._started = clock()
+
+    def over(self) -> bool:
+        return (self._clock() - self._started) * 1000 > self._budget_ms
+
+
+class _Run(NamedTuple):
+    observed_at_ms: int
+    open_count: int
+    agree_count: int
+    danger: int
+    unknown_assist_stops: int
+    reason: str
+    close_all_reduce_only_rows: int
 
 
 def settings_from_environ(environ: Mapping[str, str] | None = None) -> TraderSettings:
@@ -124,6 +182,7 @@ def observe_account_shadow(
     views: Sequence[Any] = (),
     tick_size_by_symbol: Mapping[str, Decimal | float] | None = None,
     clock: Callable[[], float] | None = None,
+    snapshot_now_ms: Callable[[], int] | None = None,
 ) -> None:
     """One shadow pass. Exceptions stay here and do not change the caller."""
     try:
@@ -140,6 +199,7 @@ def observe_account_shadow(
             views=views,
             tick_size_by_symbol=tick_size_by_symbol,
             clock=time.monotonic if clock is None else clock,
+            snapshot_now_ms=snapshot_now_ms,
         )
     except Exception:
         logger.warning("account_shadow reason=shadow_failed")
@@ -154,12 +214,15 @@ def shadow_summary(conn: sqlite3.Connection, settings: TraderSettings) -> dict[s
 def load_shadow_summary(settings: TraderSettings | None = None) -> dict[str, object]:
     """Open the shadow sqlite read-only and return :func:`shadow_summary`."""
     loaded = settings if settings is not None else settings_from_environ()
-    path = _db_path(loaded)
-    if path is None or not path.is_file():
+    path, path_reason = _db_path(loaded)
+    if path is None:
+        return _summarize((), loaded, reason=path_reason)
+    if not path.is_file():
         return _summarize((), loaded, reason="shadow_db_missing")
     uri = "file:" + path.as_posix() + "?mode=ro"
+    timeout = catalog_float(loaded, "ACCOUNT_SNAPSHOT_SHADOW_SQLITE_TIMEOUT_S")
     try:
-        db = sqlite3.connect(uri, uri=True, timeout=0.05)
+        db = sqlite3.connect(uri, uri=True, timeout=timeout)
     except sqlite3.Error:
         return _summarize((), loaded, reason="shadow_db")
     try:
@@ -184,6 +247,7 @@ def _observe(
     views: Sequence[Any],
     tick_size_by_symbol: Mapping[str, Decimal | float] | None,
     clock: Callable[[], float],
+    snapshot_now_ms: Callable[[], int] | None,
 ) -> None:
     mode = catalog_str(settings, "ACCOUNT_SNAPSHOT_READER_MODE")
     if mode == "off":
@@ -197,35 +261,46 @@ def _observe(
     if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
         logger.warning("account_shadow reason=bad_time")
         return
-    started = clock()
-    budget = catalog_int(settings, "ACCOUNT_SNAPSHOT_SHADOW_BUDGET_MS")
-
-    def over() -> bool:
-        return (clock() - started) * 1000 > budget
-
-    if over():
-        logger.warning("account_shadow reason=shadow_budget")
-        _store_budget(settings, now_ms)
+    deadline = _Deadline(clock, catalog_int(settings, "ACCOUNT_SNAPSHOT_SHADOW_BUDGET_MS"))
+    if _budget_stop(deadline):
+        return
+    shadow_path, path_reason = _db_path(settings, conn)
+    if shadow_path is None:
+        logger.warning("account_shadow reason=%s", path_reason)
+        return
+    snapshot_ms = _sample_snapshot_ms(now_ms, snapshot_now_ms)
+    if snapshot_ms is None:
+        logger.warning("account_shadow reason=bad_time")
+        return
+    if market is None:
+        market, views = _local_coverage_market(
+            conn,
+            positions,
+            settings,
+            snapshot_ms,
+            tick_size_by_symbol,
+        )
+    if _budget_stop(deadline):
         return
     folder = Path(catalog_str(settings, "ACCOUNT_SNAPSHOT_DIR"))
     atrs, ticks = gated_coverage_inputs(
         market,
         views,
         settings,
-        now_ms,
+        snapshot_ms,
         tick_size_by_symbol,
     )
-    use = load_and_assess(folder, settings, now_ms, atrs, ticks)
-    if over():
-        logger.warning("account_shadow reason=shadow_budget")
-        _store_budget(settings, now_ms)
+    use = load_and_assess(folder, settings, snapshot_ms, atrs, ticks)
+    if _budget_stop(deadline):
         return
-    pause_active, pause_reason = _pause(conn, now_ms)
+    pause_active, pause_reason = _pause(conn, snapshot_ms)
     logger.warning(
         "account_shadow reason=pause pause_active=%s pause_reason=%s x4_mode=unset",
         pause_active,
         pause_reason,
     )
+    rel = catalog_float(settings, "ACCOUNT_SNAPSHOT_QTY_REL_TOL")
+    abs_tol = catalog_float(settings, "ACCOUNT_SNAPSHOT_QTY_ABS_TOL")
     compared = _empty_compare()
     if watch_ready and use.load.context is not None:
         compared = _compare(
@@ -237,31 +312,45 @@ def _observe(
             orders=orders,
             coverage_by_symbol=coverage_by_symbol,
             unknown_codes=set(use.load.codes),
+            rel_tol=rel,
+            abs_tol=abs_tol,
+            deadline=deadline,
         )
     elif not watch_ready:
         compared["reason"] = "watch_not_ready"
     else:
         compared["reason"] = use.load.reason if _CODE.fullmatch(use.load.reason) else "bad_document"
+        compared["open_count"] = _watch_open_count(positions)
+        compared["agree_count"] = 0
     if watch_ready and use.load.context is not None:
         load_reason = use.assessment.reason
         compared["reason"] = load_reason if _CODE.fullmatch(load_reason) else "bad_document"
+    compared["close_all_reduce_only_rows"] = _close_all_reduce_only_rows(orders)
+    if _budget_stop(deadline):
+        return
+    fresh = _snapshot_fresh(use.load.reason, use.assessment.reason)
     failures = None
     if use.load.reason not in _DIR_SKIP:
-        failures = _failure_count(folder, catalog_int(settings, "ACCOUNT_SNAPSHOT_EXPECTED_UID"))
+        failures = _failure_count(
+            folder,
+            catalog_int(settings, "ACCOUNT_SNAPSHOT_EXPECTED_UID"),
+            catalog_int(settings, "ACCOUNT_SNAPSHOT_STATUS_MAX_BYTES"),
+        )
+    if _budget_stop(deadline):
+        return
     alert_codes, alert_state = _alert_codes(
         settings,
-        now_ms=now_ms,
+        now_ms=snapshot_ms,
         load_reason=use.load.reason,
-        assessment_reason=use.assessment.reason,
+        snapshot_fresh=fresh,
         codes=use.load.codes,
         failures=failures,
     )
-    if over():
-        logger.warning("account_shadow reason=shadow_budget")
-        compared["reason"] = "shadow_budget"
-        alert_codes = ()
+    if _budget_stop(deadline):
+        return
     _store(
         settings,
+        conn,
         now_ms=now_ms,
         compared=compared,
         pause_active=pause_active,
@@ -269,7 +358,9 @@ def _observe(
         alert_codes=alert_codes,
         alert_state=alert_state,
         send=send,
-        ok_snapshot=use.assessment.reason == "ok",
+        snapshot_fresh=fresh,
+        deadline=deadline,
+        alert_now_ms=snapshot_ms,
     )
 
 
@@ -283,6 +374,7 @@ def _empty_compare() -> dict[str, Any]:
         "danger_sizeable": 0,
         "exchange_mismatch": 0,
         "unknown_assist_stops": 0,
+        "close_all_reduce_only_rows": 0,
         "rows": [],
     }
 
@@ -297,11 +389,17 @@ def _compare(
     orders: Sequence[Any],
     coverage_by_symbol: Mapping[str, str],
     unknown_codes: set[str],
+    rel_tol: float,
+    abs_tol: float,
+    deadline: _Deadline,
 ) -> dict[str, Any]:
     result = _empty_compare()
     watch: dict[str, tuple[Any, str, float]] = {}
     hedged: set[str] = set()
     for pos in positions:
+        if deadline.over():
+            result["reason"] = "shadow_budget"
+            return result
         symbol = _symbol(getattr(pos, "symbol", ""))
         side = str(getattr(pos, "side", ""))
         if symbol is None or side not in {"long", "short"}:
@@ -324,6 +422,9 @@ def _compare(
         result["rows"].append((symbol, "hedge_position"))
     snap = {}
     for position in context.positions:
+        if deadline.over():
+            result["reason"] = "shadow_budget"
+            return result
         symbol = _symbol(position.symbol)
         if symbol is None:
             result["rows"].append(("", "bad_symbol"))
@@ -336,15 +437,14 @@ def _compare(
     danger_sizeable = 0
     dangerous: set[str] = set()
     for symbol in sorted(union):
+        if deadline.over():
+            result["reason"] = "shadow_budget"
+            return result
         if symbol in hedged:
             continue
         if symbol not in snap or symbol not in watch:
             result["rows"].append((symbol, "position_set"))
-            if symbol in snap and labels.get(symbol) == "covered":
-                danger_covered += 1
-                dangerous.add(symbol)
-                result["rows"].append((symbol, "danger_covered"))
-            if sizeable and symbol in snap and symbol not in watch:
+            if sizeable and symbol in watch and symbol not in snap:
                 danger_sizeable += 1
                 dangerous.add(symbol)
                 result["rows"].append((symbol, "danger_sizeable"))
@@ -353,7 +453,7 @@ def _compare(
         label = labels.get(symbol, "uncovered")
         watch_label = _watch_label(pos, orders, coverage_by_symbol)
         side_ok = snap[symbol].side == side
-        qty_ok = math.isclose(float(snap[symbol].qty), qty, rel_tol=1e-9, abs_tol=1e-8)
+        qty_ok = math.isclose(float(snap[symbol].qty), qty, rel_tol=rel_tol, abs_tol=abs_tol)
         cover_ok = _coverage_agrees(label, watch_label)
         if side_ok and qty_ok and cover_ok:
             agree += 1
@@ -372,14 +472,20 @@ def _compare(
             danger_sizeable += 1
             dangerous.add(symbol)
             result["rows"].append((symbol, "danger_sizeable"))
-        if _exchange_mismatch(conn, symbol, pos, qty, label, result):
+        if _exchange_mismatch(conn, symbol, pos, qty, label, result, rel_tol, abs_tol):
             result["exchange_mismatch"] += 1
     result["agree_count"] = agree
     result["danger"] = len(dangerous)
     result["danger_covered"] = danger_covered
     result["danger_sizeable"] = danger_sizeable
     if unknown_codes & _UNKNOWN_STOP:
-        result["unknown_assist_stops"] = _unknown_assist_stops(positions, orders)
+        if deadline.over():
+            result["reason"] = "shadow_budget"
+            return result
+        result["unknown_assist_stops"] = _unknown_assist_stops(positions, orders, deadline)
+        if deadline.over():
+            result["reason"] = "shadow_budget"
+            return result
     return result
 
 
@@ -418,6 +524,8 @@ def _exchange_mismatch(
     qty: float,
     label: str,
     result: dict[str, Any],
+    rel_tol: float,
+    abs_tol: float,
 ) -> bool:
     if result.get("exchange_blocked"):
         return False
@@ -443,7 +551,7 @@ def _exchange_mismatch(
         return True
     stop_price, position_qty = row
     mismatch = False
-    if position_qty is not None and not _close_number(position_qty, qty):
+    if position_qty is not None and not _close_number(position_qty, qty, rel_tol, abs_tol):
         result["rows"].append((symbol, "exchange_qty"))
         mismatch = True
     has_stop = stop_price is not None
@@ -456,9 +564,15 @@ def _exchange_mismatch(
     return mismatch
 
 
-def _unknown_assist_stops(positions: Sequence[Any], orders: Sequence[Any]) -> int:
+def _unknown_assist_stops(
+    positions: Sequence[Any],
+    orders: Sequence[Any],
+    deadline: _Deadline | None = None,
+) -> int:
     count = 0
     for order in orders:
+        if deadline is not None and deadline.over():
+            return count
         if not isinstance(order, dict):
             continue
         client_id = str(order.get("clientAlgoId") or order.get("clientOrderId") or "")
@@ -505,7 +619,7 @@ def _alert_codes(
     *,
     now_ms: int,
     load_reason: str,
-    assessment_reason: str,
+    snapshot_fresh: bool,
     codes: Sequence[str],
     failures: int | None,
 ) -> tuple[tuple[str, ...], dict[str, Any]]:
@@ -517,10 +631,10 @@ def _alert_codes(
     limit = catalog_int(settings, "ACCOUNT_SNAPSHOT_FAIL_ALERT_COUNT")
     if failures is not None and failures >= limit:
         found.add("writer_failures")
-    state = _alert_state(_db_path(settings))
-    ok = assessment_reason == "ok"
+    path, _reason = _db_path(settings)
+    state = _alert_state(path, settings)
     stale_ms = catalog_int(settings, "ACCOUNT_SNAPSHOT_STALE_ALERT_S") * 1000
-    if ok:
+    if snapshot_fresh:
         state["last_ok_ms"] = now_ms
     else:
         anchor = state.get("last_ok_ms")
@@ -535,7 +649,7 @@ def _alert_codes(
     return tuple(sorted(found)), state
 
 
-def _alert_state(path: Path | None) -> dict[str, Any]:
+def _alert_state(path: Path | None, settings: TraderSettings) -> dict[str, Any]:
     state: dict[str, Any] = {
         "last_key": "",
         "last_sent_ms": None,
@@ -545,8 +659,9 @@ def _alert_state(path: Path | None) -> dict[str, Any]:
     }
     if path is None or not path.is_file():
         return state
+    timeout = catalog_float(settings, "ACCOUNT_SNAPSHOT_SHADOW_SQLITE_TIMEOUT_S")
     try:
-        db = sqlite3.connect(path, timeout=0.05)
+        db = sqlite3.connect(path, timeout=timeout)
     except sqlite3.Error:
         return state
     try:
@@ -572,6 +687,7 @@ def _alert_state(path: Path | None) -> dict[str, Any]:
 
 def _store(
     settings: TraderSettings,
+    conn: Any,
     *,
     now_ms: int,
     compared: Mapping[str, Any],
@@ -580,56 +696,56 @@ def _store(
     alert_codes: Sequence[str],
     alert_state: Mapping[str, Any],
     send: Callable[..., Any] | None,
-    ok_snapshot: bool,
+    snapshot_fresh: bool,
+    deadline: _Deadline,
+    alert_now_ms: int,
 ) -> None:
-    path = _db_path(settings)
-    if path is None:
-        logger.warning("account_shadow reason=bad_path")
+    if _budget_stop(deadline):
         return
+    path, path_reason = _db_path(settings, conn)
+    if path is None:
+        logger.warning("account_shadow reason=%s", path_reason)
+        return
+    timeout = catalog_float(settings, "ACCOUNT_SNAPSHOT_SHADOW_SQLITE_TIMEOUT_S")
     try:
         path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
-        db = sqlite3.connect(path, timeout=0.05)
+        if path.is_symlink() or path.parent.is_symlink():
+            logger.warning("account_shadow reason=shadow_symlink")
+            return
+        db = sqlite3.connect(path, timeout=timeout)
     except (OSError, sqlite3.Error):
         logger.warning("account_shadow reason=shadow_db")
         return
     try:
         _chmod_new(path)
         db.executescript(_RUN + _ALERT)
+        if _budget_stop(deadline):
+            db.rollback()
+            return
         _write_rows(db, now_ms, compared, pause_active, pause_reason)
         keep = now_ms - catalog_int(settings, "ACCOUNT_SNAPSHOT_SHADOW_RETENTION_DAYS") * 86_400_000
         db.execute(
             "DELETE FROM jarvise_account_snapshot_shadow WHERE observed_at_ms < ?",
             (keep,),
         )
-        _write_alert(
+        if not _write_alert(
             db,
             settings,
-            now_ms=now_ms,
+            now_ms=alert_now_ms,
             codes=alert_codes,
             alert_state=alert_state,
             send=send,
-            ok_snapshot=ok_snapshot,
-        )
+            snapshot_fresh=snapshot_fresh,
+            deadline=deadline,
+        ):
+            db.rollback()
+            return
         db.commit()
     except sqlite3.Error:
         logger.warning("account_shadow reason=shadow_db")
         db.rollback()
     finally:
         db.close()
-
-
-def _store_budget(settings: TraderSettings, now_ms: int) -> None:
-    _store(
-        settings,
-        now_ms=now_ms,
-        compared=_empty_compare() | {"reason": "shadow_budget"},
-        pause_active=0,
-        pause_reason="",
-        alert_codes=(),
-        alert_state={},
-        send=None,
-        ok_snapshot=False,
-    )
 
 
 def _write_rows(
@@ -648,8 +764,8 @@ def _write_rows(
         INSERT INTO jarvise_account_snapshot_shadow (
             observed_at_ms, reason, symbol, open_count, agree_count, danger,
             danger_covered, danger_sizeable, exchange_mismatch, unknown_assist_stops,
-            pause_active, pause_reason, x4_mode
-        ) VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unset')
+            pause_active, pause_reason, x4_mode, close_all_reduce_only_rows
+        ) VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unset', ?)
         """,
         (
             now_ms,
@@ -663,6 +779,7 @@ def _write_rows(
             int(compared.get("unknown_assist_stops") or 0),
             1 if pause_active else 0,
             pause_text,
+            int(compared.get("close_all_reduce_only_rows") or 0),
         ),
     )
     for item in compared.get("rows") or ():
@@ -689,10 +806,14 @@ def _write_alert(
     codes: Sequence[str],
     alert_state: Mapping[str, Any],
     send: Callable[..., Any] | None,
-    ok_snapshot: bool,
-) -> None:
+    snapshot_fresh: bool,
+    deadline: _Deadline,
+) -> bool:
+    """Write alert state. False means the budget expired and the caller rolls back."""
+    if _budget_stop(deadline):
+        return False
     state = alert_state
-    last_ok = now_ms if ok_snapshot else state.get("last_ok_ms")
+    last_ok = now_ms if snapshot_fresh else state.get("last_ok_ms")
     first_seen = state.get("first_seen_ms")
     key = " ".join(code for code in codes if _CODE.fullmatch(code))
     last_key = state.get("last_key") if isinstance(state.get("last_key"), str) else ""
@@ -705,14 +826,24 @@ def _write_alert(
         fresh = last_key != key or last_sent is None or now_ms - last_sent >= dedup_ms
         if fresh:
             text = "account_snapshot " + key
-    elif alerts_on and active and not key:
+    elif alerts_on and active and not key and snapshot_fresh:
         text = "account_snapshot recovered"
+    delivered = not text or send is None
     if text and send is not None:
+        if _budget_stop(deadline):
+            return False
         try:
-            send(text)
+            delivered = bool(send(text))
         except Exception:
             logger.warning("account_shadow reason=alert_failed")
+            delivered = False
         else:
+            if not delivered:
+                logger.warning("account_shadow reason=alert_failed")
+            elif _budget_stop(deadline):
+                logger.warning("account_shadow reason=shadow_budget")
+                delivered = False
+        if delivered:
             last_key = key
             last_sent = now_ms
             active = 1 if key else 0
@@ -730,16 +861,17 @@ def _write_alert(
         """,
         (last_key, last_sent, last_ok, first_seen, active),
     )
+    return True
 
 
-def _failure_count(directory: Path, expected_uid: int) -> int | None:
+def _failure_count(directory: Path, expected_uid: int, max_bytes: int) -> int | None:
     try:
         dirfd = open_directory(directory)
     except Exception:
         logger.warning("account_shadow reason=status_unreadable")
         return None
     try:
-        blob = _read_status(dirfd, expected_uid)
+        blob = _read_status(dirfd, expected_uid, max_bytes)
     finally:
         os.close(dirfd)
     if blob is None:
@@ -767,7 +899,7 @@ def _failure_count(directory: Path, expected_uid: int) -> int | None:
     return count
 
 
-def _read_status(dirfd: int, expected_uid: int) -> bytes | None:
+def _read_status(dirfd: int, expected_uid: int, max_bytes: int) -> bytes | None:
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         info = os.lstat(_STATUS_NAME, dir_fd=dirfd)
@@ -779,7 +911,7 @@ def _read_status(dirfd: int, expected_uid: int) -> bytes | None:
     if info.st_uid != expected_uid or stat.S_IMODE(info.st_mode) & 0o022:
         logger.warning("account_shadow reason=status_bad")
         return None
-    if info.st_size > _STATUS_BYTES:
+    if info.st_size > max_bytes:
         logger.warning("account_shadow reason=status_bad")
         return None
     try:
@@ -788,13 +920,13 @@ def _read_status(dirfd: int, expected_uid: int) -> bytes | None:
         logger.warning("account_shadow reason=status_unreadable")
         return None
     try:
-        blob = os.read(opened, _STATUS_BYTES + 1)
+        blob = os.read(opened, max_bytes + 1)
     except OSError:
         logger.warning("account_shadow reason=status_unreadable")
         return None
     finally:
         os.close(opened)
-    if len(blob) > _STATUS_BYTES:
+    if len(blob) > max_bytes:
         logger.warning("account_shadow reason=status_bad")
         return None
     return blob
@@ -813,11 +945,12 @@ def _reject_constant(value: str) -> None:
     raise ValueError(value)
 
 
-def _select_runs(conn: sqlite3.Connection) -> list[tuple[int, int, int, int, int]]:
+def _select_runs(conn: sqlite3.Connection) -> list[_Run]:
     try:
         rows = conn.execute(
             """
-            SELECT observed_at_ms, open_count, agree_count, danger, unknown_assist_stops
+            SELECT observed_at_ms, open_count, agree_count, danger,
+                   unknown_assist_stops, reason, close_all_reduce_only_rows
             FROM jarvise_account_snapshot_shadow
             WHERE symbol=''
             ORDER BY observed_at_ms, id
@@ -825,24 +958,26 @@ def _select_runs(conn: sqlite3.Connection) -> list[tuple[int, int, int, int, int
         ).fetchall()
     except sqlite3.Error:
         return []
-    clean: list[tuple[int, int, int, int, int]] = []
-    for observed, open_count, agree_count, danger, unknown in rows:
+    clean: list[_Run] = []
+    for observed, open_count, agree_count, danger, unknown, row_reason, close_all in rows:
         if isinstance(observed, bool) or not isinstance(observed, int):
             continue
         clean.append(
-            (
+            _Run(
                 observed,
                 int(open_count or 0),
                 int(agree_count or 0),
                 int(danger or 0),
                 int(unknown or 0),
+                row_reason if isinstance(row_reason, str) else "",
+                int(close_all or 0),
             )
         )
     return clean
 
 
 def _summarize(
-    rows: Sequence[tuple[int, int, int, int, int]],
+    rows: Sequence[_Run],
     settings: TraderSettings,
     *,
     reason: str = "ok",
@@ -852,21 +987,22 @@ def _summarize(
     agree_minutes = 0.0
     danger = 0
     unknown = 0
+    close_all = 0
     for index, row in enumerate(rows):
-        observed, open_count, agree_count, row_danger, row_unknown = row
-        danger += row_danger
-        unknown += row_unknown
+        danger += row.danger
+        unknown += row.unknown_assist_stops
+        close_all += row.close_all_reduce_only_rows
         if index + 1 >= len(rows):
             continue
-        nxt = rows[index + 1][0]
-        gap = nxt - observed
-        if gap <= 0 or open_count <= 0:
+        gap = rows[index + 1].observed_at_ms - row.observed_at_ms
+        if gap <= 0 or row.open_count <= 0:
             continue
         capped = min(gap, gap_ms)
-        position_minutes += open_count * capped / 60_000
-        agree_minutes += min(agree_count, open_count) * capped / 60_000
-    if len(rows) >= 2:
-        days = (rows[-1][0] - rows[0][0]) / 86_400_000
+        position_minutes += row.open_count * capped / 60_000
+        agree_minutes += min(row.agree_count, row.open_count) * capped / 60_000
+    stamps = [row.observed_at_ms for row in rows if _counts_for_days(row.reason)]
+    if len(stamps) >= 2:
+        days = (stamps[-1] - stamps[0]) / 86_400_000
     else:
         days = 0.0
     agreement = None if position_minutes <= 0 else agree_minutes / position_minutes
@@ -887,6 +1023,7 @@ def _summarize(
         "days": days,
         "dangerous": danger,
         "unknown_assist_stops": unknown,
+        "close_all_reduce_only_rows": close_all,
         "min_position_min": minimum_minutes,
         "min_days": minimum_days,
         "agree_min": agree_min,
@@ -910,12 +1047,31 @@ def _select_one(conn: Any, sql: str, params: tuple[object, ...]) -> tuple[Any, .
     return tuple(row)
 
 
-def _db_path(settings: TraderSettings) -> Path | None:
+def _db_path(
+    settings: TraderSettings,
+    conn: Any | None = None,
+) -> tuple[Path | None, str]:
     raw = catalog_str(settings, "ACCOUNT_SNAPSHOT_SHADOW_DB_PATH")
     path = Path(raw)
     if not path.is_absolute() or ".." in path.parts or path.name == "jarvise.db":
-        return None
-    return path
+        return None, "bad_path"
+    if path.parent.name != "hermes-shadow":
+        return None, "bad_path"
+    try:
+        if path.is_symlink() or path.parent.is_symlink():
+            return None, "shadow_symlink"
+    except OSError:
+        return None, "bad_path"
+    if path.exists():
+        try:
+            info = os.stat(path.resolve())
+        except OSError:
+            return None, "bad_path"
+        if conn is not None:
+            identity = _identity_conflict(conn, info)
+            if identity is not None:
+                return None, identity
+    return path, "ok"
 
 
 def _symbol(value: object) -> str | None:
@@ -927,14 +1083,14 @@ def _symbol(value: object) -> str | None:
     return text
 
 
-def _close_number(left: object, right: float) -> bool:
+def _close_number(left: object, right: float, rel_tol: float, abs_tol: float) -> bool:
     try:
         number = float(left)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return False
     if isinstance(left, bool) or not math.isfinite(number):
         return False
-    return math.isclose(number, right, rel_tol=1e-9, abs_tol=1e-8)
+    return math.isclose(number, right, rel_tol=rel_tol, abs_tol=abs_tol)
 
 
 def _chmod_new(path: Path) -> None:
@@ -942,3 +1098,287 @@ def _chmod_new(path: Path) -> None:
         os.chmod(path, 0o640)
     except OSError:
         logger.warning("account_shadow reason=shadow_db")
+
+
+def _budget_stop(deadline: _Deadline) -> bool:
+    if not deadline.over():
+        return False
+    logger.warning("account_shadow reason=shadow_budget")
+    return True
+
+
+def _sample_snapshot_ms(now_ms: int, sampler: Callable[[], int] | None) -> int | None:
+    """Consumer clock for the snapshot. Direct callers keep the passed ``now_ms``."""
+    if sampler is None:
+        return now_ms
+    try:
+        sampled = sampler()
+    except Exception:
+        return None
+    if isinstance(sampled, bool) or not isinstance(sampled, int) or sampled < 0:
+        return None
+    return sampled
+
+
+def _snapshot_fresh(load_reason: str, assessment_reason: str) -> bool:
+    """Loaded and not past the snapshot age limit. A thin or unknown book can still be fresh."""
+    return load_reason in {"ok", "incomplete"} and assessment_reason != "snapshot_stale"
+
+
+def _counts_for_days(reason: str) -> bool:
+    """A usable observation. A missing snapshot does not extend the day gate."""
+    return reason in _ASSESSED or reason == "watch_not_ready"
+
+
+def _watch_open_count(positions: Sequence[Any]) -> int:
+    """Open symbols the watch already listed. Hedged names count once."""
+    seen: set[str] = set()
+    for pos in positions:
+        symbol = _symbol(getattr(pos, "symbol", ""))
+        side = str(getattr(pos, "side", ""))
+        if symbol is None or side not in {"long", "short"}:
+            continue
+        try:
+            qty = float(pos.qty)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(qty) or qty <= 0:
+            continue
+        seen.add(symbol)
+    return len(seen)
+
+
+def _strict_true(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    return isinstance(value, str) and value == "true"
+
+
+def _close_all_reduce_only_rows(orders: Sequence[Any]) -> int:
+    """Raw watch rows with both flags strictly true. This does not reject the book."""
+    count = 0
+    for order in orders:
+        if not isinstance(order, dict):
+            continue
+        if _strict_true(order.get("reduceOnly")) and _strict_true(order.get("closePosition")):
+            count += 1
+    return count
+
+
+def _identity_conflict(conn: Any, info: os.stat_result) -> str | None:
+    """``refusing_database`` when the shadow path is the main ledger. Unreadable fails closed."""
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+    except Exception:
+        logger.warning("account_shadow reason=shadow_db")
+        return "shadow_db"
+    for row in rows:
+        if len(row) < 3:
+            continue
+        file = row[2]
+        if not isinstance(file, str) or file == "":
+            continue
+        try:
+            main = os.stat(file)
+        except OSError:
+            continue
+        if main.st_dev == info.st_dev and main.st_ino == info.st_ino:
+            return "refusing_database"
+    return None
+
+
+def _local_coverage_market(
+    conn: Any,
+    positions: Sequence[Any],
+    settings: TraderSettings,
+    now_ms: int,
+    tick_size_by_symbol: Mapping[str, Decimal | float] | None,
+) -> tuple[MarketSnapshot | None, tuple[SymbolView, ...]]:
+    """ATR inputs from candles the watch already stores.
+
+    ``run_assist_watch`` keeps only the 1h bars since entry and one 4h ATR.
+    That slice cannot satisfy the 1d/4h/1h freshness gate, so this pass reads
+    ``market_technicals`` again: the newest closed bar and a closed-bar count
+    per frame. ``bars_required`` sets ``complete``. It does not rebuild
+    indicators, call Binance, or write the table. Tick sizes stay the ones
+    the watch fetched this run; they are not queried here.
+    """
+    del tick_size_by_symbol
+    symbols: list[str] = []
+    for pos in positions:
+        symbol = _symbol(getattr(pos, "symbol", ""))
+        if symbol is not None and symbol not in symbols:
+            symbols.append(symbol)
+    if not symbols:
+        return None, ()
+    try:
+        series: list[SeriesSnapshot] = []
+        views: list[SymbolView] = []
+        for symbol in symbols:
+            regimes: list[TimeframeRegime] = []
+            for interval in _COVERAGE_INTERVALS:
+                built, regime = _local_frame(conn, symbol, interval, settings, now_ms)
+                series.append(built)
+                regimes.append(regime)
+            views.append(
+                SymbolView(
+                    symbol=symbol,
+                    regimes=tuple(regimes),
+                    zones=(),
+                    setup=SetupView(
+                        symbol=symbol,
+                        state="NO_SETUP",
+                        side=None,
+                        reason="local_market",
+                        score=0,
+                        passes_score=False,
+                        chase=False,
+                        fresh_entry=False,
+                        zone=None,
+                        trigger_index=None,
+                    ),
+                    plan=None,
+                    solo_size=no_size("local_market"),
+                )
+            )
+        snapshot = MarketSnapshot(
+            snapshot_id="local",
+            as_of_ms=now_ms,
+            symbols=tuple(sorted(symbols)),
+            series=tuple(series),
+        )
+    except Exception:
+        logger.warning("account_shadow reason=local_market")
+        return None, ()
+    return snapshot, tuple(views)
+
+
+def _local_frame(
+    conn: Any,
+    symbol: str,
+    interval: str,
+    settings: TraderSettings,
+    now_ms: int,
+) -> tuple[SeriesSnapshot, TimeframeRegime]:
+    step = INTERVAL_MS[interval]
+    until = now_ms - step
+    required = bars_required(interval, settings)
+    counted = _select_one(
+        conn,
+        """
+        SELECT COUNT(*) FROM market_technicals
+        WHERE symbol=? AND timeframe=? AND timestamp<=?
+        """,
+        (symbol, interval, until),
+    )
+    latest = _select_one(
+        conn,
+        """
+        SELECT timestamp, open, high, low, close, volume, atr_14
+        FROM market_technicals
+        WHERE symbol=? AND timeframe=? AND timestamp<=?
+        ORDER BY timestamp DESC
+        LIMIT 1
+        """,
+        (symbol, interval, until),
+    )
+    count = int(counted[0]) if counted is not None else 0
+    bar = _closed_bar(latest, step)
+    complete = bar is not None and count >= required
+    stale = True
+    if bar is not None:
+        stale = (
+            now_ms < bar.close_time
+            or now_ms - bar.close_time > catalog_int(settings, "DATA_STALE_BARS") * step
+        )
+    atr = (
+        _positive_atr(latest[6])
+        if latest is not None and complete and not stale and interval == "1h"
+        else None
+    )
+    bars = () if bar is None else (bar,)
+    blank: tuple[float | None, ...] = tuple(None for _ in bars)
+    atr_values: tuple[float | None, ...] = (atr,) if atr is not None else blank
+    built = SeriesSnapshot(
+        source="binance_usdm_perp_trade",
+        venue="binance",
+        price_kind="trade",
+        symbol=symbol,
+        interval=interval,
+        bars=bars,
+        complete=complete,
+        stale=stale,
+        min_bars=required,
+        ema_fast=blank,
+        ema_mid=blank,
+        ema_slow=blank,
+        atr=atr_values,
+        plus_di=blank,
+        minus_di=blank,
+        adx=blank,
+        structure=_EMPTY_STRUCTURE,
+    )
+    regime = TimeframeRegime(
+        symbol=symbol,
+        interval=interval,
+        label="RANGE",
+        direction="RANGE",
+        high_vol=False,
+        incomplete=not complete,
+        stale=stale,
+        mixed=False,
+        tradable=False,
+        adx=None,
+        plus_di=None,
+        minus_di=None,
+        ema_slope=None,
+        ema_distance=None,
+        atr=atr,
+        atr_pct=None,
+        close=float(bar.close) if bar is not None else None,
+        source="binance_usdm_perp_trade",
+    )
+    return built, regime
+
+
+def _closed_bar(row: tuple[Any, ...] | None, step: int) -> FilteredBar | None:
+    if row is None or len(row) < 6:
+        return None
+    open_time = row[0]
+    if isinstance(open_time, bool) or not isinstance(open_time, int):
+        return None
+    prices = [_decimal_price(item) for item in row[1:6]]
+    if any(item is None for item in prices):
+        return None
+    opened, high, low, close, volume = prices
+    assert opened is not None and high is not None and low is not None and close is not None
+    return FilteredBar(
+        open_time=open_time,
+        close_time=open_time + step,
+        open=opened,
+        high=high,
+        low=low,
+        close=close if close is not None else opened,
+        volume=volume if volume is not None else Decimal(0),
+    )
+
+
+def _decimal_price(value: object) -> Decimal | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = Decimal(str(value))
+    except Exception:
+        return None
+    if not number.is_finite():
+        return None
+    return number
+
+
+def _positive_atr(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return number

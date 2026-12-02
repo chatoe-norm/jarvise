@@ -238,7 +238,8 @@ def gated_coverage_inputs(
     included only for a symbol whose market check is ``ok``. A stale,
     incomplete, or ambiguous market contributes neither, so both callers
     stay on the same label. ``snapshot is None`` withholds both. The watch
-    has no market of its own and calls it that way.
+    passes candles, ATR, and tick sizes it already has; a frame it did not
+    keep is read from ``market_technicals`` inside the shadow pass.
     """
     require_settings(settings)
     if snapshot is None:

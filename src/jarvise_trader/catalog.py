@@ -1494,6 +1494,38 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
             "Cap the gap credited between shadow runs. A longer gap does not count as extra position-minutes."
         ),
     ),
+    _float(
+        "ACCOUNT_SNAPSHOT_QTY_REL_TOL",
+        1e-9,
+        0.0,
+        1e-3,
+        "fraction",
+        note="Relative tolerance when the shadow compares a snapshot quantity with the watch.",
+    ),
+    _float(
+        "ACCOUNT_SNAPSHOT_QTY_ABS_TOL",
+        1e-8,
+        0.0,
+        1e-3,
+        "quantity",
+        note="Absolute tolerance when the shadow compares a snapshot quantity with the watch.",
+    ),
+    _float(
+        "ACCOUNT_SNAPSHOT_SHADOW_SQLITE_TIMEOUT_S",
+        0.05,
+        0.001,
+        1.0,
+        "seconds",
+        note="Lock wait for the shadow sqlite. The main ledger is never this file.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_STATUS_MAX_BYTES",
+        4096,
+        256,
+        65536,
+        "bytes",
+        note="Largest writer_status.json the shadow consumer will read.",
+    ),
     _int(
         "ACCOUNT_SNAPSHOT_WRITER_COV_MIN",
         95,

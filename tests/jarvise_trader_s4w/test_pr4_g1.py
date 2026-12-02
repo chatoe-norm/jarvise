@@ -69,3 +69,17 @@ def test_unusable_1h_cannot_create_reduce() -> None:
 def test_unusable_1h_does_not_remove_a_4h_reduce() -> None:
     result = _actions(_opposing_1h(stale=True), four_high_vol=True)
     assert [item.action for item in result.management] == ["reduce"]
+
+
+def test_stale_opposing_1h_does_not_tighten_a_profitable_short() -> None:
+    """Short 100, stop 110, mark 90 is 1R in favor. A stale opposing 1h stays hold."""
+    market, view = _with_1h(_opposing_1h(stale=True))
+    held = _position(mark=90, stop=110, entry=100, side="short", stop_covered=True)
+    result = apply_risk_guard(
+        market,
+        (view,),
+        SETTINGS,
+        _account(positions=(held,)),
+        now_ms=AS_OF,
+    )
+    assert [item.action for item in result.management] == ["hold"]

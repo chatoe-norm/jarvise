@@ -393,7 +393,9 @@ def suggest_management(
 
     Priority is early close (4h flipped), reduce (4h high vol, or a usable 1h
     flipped), tighten stop (at least 1R in favor, never wider), then hold.
-    A stale, incomplete, or mixed 1h regime cannot create a reduce. A resting
+    A stale, incomplete, or mixed 1h regime cannot create a reduce. When that
+    1h flip is suppressed, the action stays hold and does not fall through to
+    tighten. A 4h early close or 4h high-vol reduce is unchanged. A resting
     entry on that symbol produces hold. A protective stop does not. Coverage
     warnings stay on the action either way. A stale position is omitted.
     ``blocked_symbols`` and a missing or unusable 4h regime get no directional
@@ -589,13 +591,12 @@ def _advice(
         return _action(position.symbol, "early_close", coverage=label, warnings=warnings)
     if _agrees(four.direction, position.side) and four.high_vol:
         return _action(position.symbol, "reduce", reduce_pct=reduce_pct, coverage=label, warnings=warnings)
-    if (
-        _agrees(four.direction, position.side)
-        and one is not None
-        and _usable(one)
-        and _opposes(one.direction, position.side)
-    ):
-        return _action(position.symbol, "reduce", reduce_pct=reduce_pct, coverage=label, warnings=warnings)
+    if _agrees(four.direction, position.side) and one is not None and _opposes(one.direction, position.side):
+        if _usable(one):
+            return _action(
+                position.symbol, "reduce", reduce_pct=reduce_pct, coverage=label, warnings=warnings
+            )
+        return _action(position.symbol, "hold", coverage=label, warnings=warnings)
     tighter = _tighter_stop(position)
     if _agrees(four.direction, position.side) and tighter is not None:
         return _action(position.symbol, "tighten_stop", stop=tighter, coverage=label, warnings=warnings)

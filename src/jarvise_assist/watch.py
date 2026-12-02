@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
@@ -587,6 +588,7 @@ def _process_universe_position(
     send: SendFn,
     actions: list[dict[str, Any]],
     coverage_out: dict[str, str] | None = None,
+    ticks_out: dict[str, Decimal] | None = None,
 ) -> None:
     stored = _ensure_watch_row(conn, pos, now_ms=now_ms, in_universe=True)
     stored = _link_or_freeze_stop(conn, pos, stored, now_ms=now_ms)
@@ -620,6 +622,8 @@ def _process_universe_position(
     try:
         tick = client.symbol_filters(pos.symbol).tick_size
         warn_tick: Decimal | None = tick
+        if ticks_out is not None:
+            ticks_out[pos.symbol] = tick
     except Exception:  # noqa: BLE001
         tick = Decimal("0.01")
         warn_tick = None
@@ -1583,7 +1587,13 @@ def run_assist_watch(
     """Poll open futures positions and emit no-stop / move / exit advice."""
     ts = int(now_ms_value if now_ms_value is not None else now_ms())
     send_fn = send or _default_send
-    watched: dict[str, Any] = {"ready": False, "positions": (), "orders": (), "coverage": {}}
+    watched: dict[str, Any] = {
+        "ready": False,
+        "positions": (),
+        "orders": (),
+        "coverage": {},
+        "ticks": {},
+    }
     try:
         return _run_assist_watch_body(
             conn,
@@ -1604,6 +1614,8 @@ def run_assist_watch(
                 coverage_by_symbol=watched["coverage"],
                 watch_ready=bool(watched["ready"]),
                 send=send_fn,
+                tick_size_by_symbol=watched["ticks"],
+                snapshot_now_ms=lambda: int(time.time() * 1000),
             )
         except Exception:
             logger.warning("account_shadow reason=shadow_failed")
@@ -1739,6 +1751,7 @@ def _run_assist_watch_body(
             send=send_fn,
             actions=actions,
             coverage_out=None if watched is None else watched["coverage"],
+            ticks_out=None if watched is None else watched["ticks"],
         )
     closed = mark_watch_positions_closed(conn, open_keys=open_keys, now_ms=ts)
     orphan_cancelled: list[dict[str, str]] = []
