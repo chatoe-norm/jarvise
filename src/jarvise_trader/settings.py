@@ -13,7 +13,8 @@ Each key has its own env name. Names use the ``HERMES_`` prefix unless the
 key already starts with ``HERMES_`` or the plan names the env directly
 (``JARVISE_ASSIST_MAX_OPEN_IDEAS``, ``LLM_BUDGET_CAP_USD_MO``,
 ``LLM_BUDGET_ALERT_USD_MO``). This loader never reads live, execute, assist,
-or analyze flags, and it never reads API keys.
+or analyze flags, and it never reads ``BINANCE_API_KEY``. A catalog
+value marked secret is stored for its caller and redacted in the info log.
 
 | kind | min / max mean |
 | --- | --- |
@@ -99,6 +100,13 @@ class TraderSettings:
 
     def __contains__(self, key: object) -> bool:
         return isinstance(key, str) and key in self._values
+
+
+def _display(spec: SettingSpec, value: object) -> str:
+    """Format one catalog value. A set secret is never written in cleartext."""
+    if spec.secret and value not in ("", None):
+        return "<redacted>"
+    return _fmt(value)
 
 
 def _fmt(value: object) -> str:
@@ -313,8 +321,8 @@ def _log_catalog(resolved: Mapping[str, object]) -> None:
         logger.info(
             "hermes setting key=%s value=%s default=%s min=%s max=%s unit=%s env=%s",
             spec.key,
-            _fmt(resolved[spec.key]),
-            _fmt(spec.default),
+            _display(spec, resolved[spec.key]),
+            _display(spec, spec.default),
             _fmt(spec.minimum),
             _fmt(spec.maximum),
             spec.unit,
@@ -381,7 +389,7 @@ def load_trader_settings(env: Mapping[str, str] | None = None, *, quiet: bool = 
             logger.warning(
                 "hermes setting key=%s reason=bad_type fallback=%s",
                 spec.key,
-                _fmt(spec.default),
+                _display(spec, spec.default),
             )
             resolved[spec.key] = spec.default
             continue
@@ -395,7 +403,7 @@ def load_trader_settings(env: Mapping[str, str] | None = None, *, quiet: bool = 
                 "hermes setting key=%s reason=%s fallback=%s",
                 spec.key,
                 parsed.reason,
-                _fmt(spec.default),
+                _display(spec, spec.default),
             )
             resolved[spec.key] = spec.default
             continue

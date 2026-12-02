@@ -517,12 +517,12 @@ def test_build_service_does_not_resolve_when_auth_is_injected(
 
     assert quiet_auth(_explode) is None
 
-    def _forbidden() -> BinanceAuth:
-        raise AssertionError("resolve_binance_auth")
+    def _forbidden(_environ: object) -> BinanceAuth:
+        raise AssertionError("resolve_writer_read_auth")
 
     monkeypatch.setenv("HERMES_ACCOUNT_SNAPSHOT_WRITER_ON", "false")
     monkeypatch.setattr(
-        "jarvise_trader_writer.account_snapshot.resolve_binance_auth",
+        "jarvise_trader_writer.account_snapshot.resolve_writer_read_auth",
         _forbidden,
     )
     service = build_service(auth=None)
@@ -534,11 +534,9 @@ def test_build_service_does_not_resolve_when_auth_is_injected(
 
 def test_module_main_guard_does_not_resolve_a_real_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HERMES_ACCOUNT_SNAPSHOT_WRITER_ON", "false")
+    monkeypatch.setenv("HERMES_ACCOUNT_SNAPSHOT_API_KEY", "")
+    monkeypatch.setenv("HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH", "/no/such/read-key.pem")
     monkeypatch.setattr(WriterService, "run", lambda self, **_kwargs: None)
-    monkeypatch.setattr(
-        "jarvise_exchange.binance_spot.resolve_binance_auth",
-        lambda: None,
-    )
     import runpy
     import sys
 
