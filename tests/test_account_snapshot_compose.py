@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import stat
+import subprocess
 from pathlib import Path
 
 import yaml
@@ -41,16 +42,22 @@ _JOBS_HEALTH = (
     "      retries: 10\n"
     "      start_period: 40s\n"
 )
-_READ_KEYS = (
+_READ_KEYS = ("BINANCE_API_PRIVATE_KEY_PASSPHRASE",)
+_WRITER_KEY_ENV = (
+    "HERMES_ACCOUNT_SNAPSHOT_API_KEY",
+    "HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH",
+)
+_SHARED_BINANCE = (
     "BINANCE_API_KEY",
     "BINANCE_API_SECRET",
     "BINANCE_API_PRIVATE_KEY_PATH",
-    "BINANCE_API_PRIVATE_KEY_PASSPHRASE",
 )
 _EXPLICIT = {
     "HERMES_ACCOUNT_SNAPSHOT_WRITER_ON": "false",
     "HERMES_ACCOUNT_SNAPSHOT_DIR": "/var/lib/jarvise/account-snapshot",
     "HERMES_ACCOUNT_SNAPSHOT_HEALTH_MAX_AGE_S": "662",
+    "HERMES_ACCOUNT_SNAPSHOT_API_KEY": "",
+    "HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH": "/opt/jarvise/secrets/binance-ed25519-prv.pem",
 }
 _PASSTHROUGH = (
     "HERMES_ACCOUNT_SNAPSHOT_BACKOFF_BASE_S",
@@ -277,9 +284,18 @@ def test_writer_env_is_an_allowlist_without_secret_values() -> None:
     assert parsed["HERMES_ACCOUNT_SNAPSHOT_HEALTH_MAX_AGE_S"] == str(
         _catalog_default("ACCOUNT_SNAPSHOT_HEALTH_MAX_AGE_S")
     )
+    assert parsed["HERMES_ACCOUNT_SNAPSHOT_API_KEY"] == str(_catalog_default("ACCOUNT_SNAPSHOT_API_KEY"))
+    assert parsed["HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH"] == str(
+        _catalog_default("ACCOUNT_SNAPSHOT_READ_KEY_PATH")
+    )
+    for name in _WRITER_KEY_ENV:
+        assert name in parsed
     for key in _PASSTHROUGH:
         assert parsed[key] == ""
     blob = "\n".join(env)
+    for name in _SHARED_BINANCE:
+        assert name not in parsed
+        assert f"{name}=" not in blob
     for banned in _FORBIDDEN:
         assert banned not in blob
 
@@ -311,6 +327,33 @@ def test_snapshot_volume_is_private_and_jobs_mounts_it_read_only() -> None:
         rendered = yaml.dump(body.get("volumes"))
         assert "jarvise_account_snapshot" not in rendered
         assert "account-snapshot" not in rendered
+
+
+def _environment_block(text: str, service: str) -> str:
+    """Environment section, including comments, through the next service key."""
+    block = _service_block(text, service)
+    lines = block.splitlines(keepends=True)
+    start = next(i for i, line in enumerate(lines) if line.startswith("    environment:"))
+    end = start + 1
+    while end < len(lines) and re.match(r"^    [^ \n]", lines[end]) is None:
+        end += 1
+    assert end > start + 1, service
+    return "".join(lines[start:end])
+
+
+def test_jobs_web_worker_env_matches_origin_main() -> None:
+    """Shared services keep the HMAC key env. Only account-snapshot changed."""
+    main_text = subprocess.check_output(
+        ["git", "show", "origin/main:docker-compose.yml"],
+        cwd=ROOT,
+        text=True,
+    )
+    current = COMPOSE.read_text(encoding="utf-8")
+    for name in ("jobs", "web", "worker"):
+        block = _environment_block(current, name)
+        assert block == _environment_block(main_text, name)
+        for shared in _SHARED_BINANCE:
+            assert f"{shared}=${{{shared}:-}}" in block
 
 
 def test_other_services_and_deploy_do_not_select_the_writer() -> None:
@@ -391,8 +434,13 @@ def test_writer_uid_matches_the_secrets_owner_and_mounts_only_the_read_key() -> 
     assert _fill("${BINANCE_API_PRIVATE_KEY_PATH:-}", produced) == _READ_KEY_CONTAINER
     env = svc["environment"]
     assert isinstance(env, list)
-    path_row = next(item for item in env if str(item).startswith("BINANCE_API_PRIVATE_KEY_PATH="))
-    assert path_row == "BINANCE_API_PRIVATE_KEY_PATH=${BINANCE_API_PRIVATE_KEY_PATH:-}"
+    path_row = next(item for item in env if str(item).startswith("HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH="))
+    assert path_row == (
+        "HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH=${HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH:-"
+        f"{_READ_KEY_CONTAINER}}}"
+    )
+    for name in _SHARED_BINANCE:
+        assert not any(str(item).startswith(f"{name}=") for item in env)
     names = {item.key for item in settings_catalog()}
     assert "ACCOUNT_SNAPSHOT_READ_KEY_FILE" not in names
     doc = (ROOT / "docs" / "ops" / "hermes-account-snapshot.md").read_text(encoding="utf-8")
