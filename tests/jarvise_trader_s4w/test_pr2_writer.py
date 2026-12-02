@@ -180,6 +180,7 @@ def _service(
     clock: Clock | Frozen | None = None,
     *,
     monotonic: Clock | Frozen | None = None,
+    euid: int | None = None,
     **overrides: object,
 ) -> tuple[WriterService, list[str], list[float], Clock | Frozen]:
     used = Clock() if clock is None else clock
@@ -195,6 +196,7 @@ def _service(
         rng=_Fixed(0),
         log=logs.append,
         environ={},
+        euid=os.geteuid() if euid is None else euid,
     )
     return service, logs, sleeps, used
 
@@ -1071,3 +1073,115 @@ def test_defensive_parsers_and_prepare(tmp_path: Path, monkeypatch: pytest.Monke
     assert _section_resting(None, "open_orders", service._settings) is False
     service._events.clear()
     assert service._budget_wait_ms(1) == 60_000
+
+
+def test_root_euid_logs_config_invalid_and_writes_nothing(tmp_path: Path) -> None:
+    router = Router()
+    service, logs, _sleeps, _clock = _service(tmp_path, router, euid=0)
+    before = sorted(path.name for path in tmp_path.iterdir())
+    service.run(max_cycles=2)
+    assert logs == ["config_invalid"]
+    assert router.calls == []
+    assert sorted(path.name for path in tmp_path.iterdir()) == before
+
+
+def test_root_euid_stays_dormant_while_the_flag_is_off(tmp_path: Path) -> None:
+    router = Router()
+    service, logs, _sleeps, _clock = _service(
+        tmp_path,
+        router,
+        euid=0,
+        ACCOUNT_SNAPSHOT_WRITER_ON=False,
+    )
+    before = sorted(path.name for path in tmp_path.iterdir())
+    service.cycle()
+    service.cycle()
+    assert logs == ["disabled"]
+    assert router.calls == []
+    assert sorted(path.name for path in tmp_path.iterdir()) == before
+
+
+def test_nonzero_euid_still_publishes(tmp_path: Path) -> None:
+    router = Router()
+    service, logs, _sleeps, _clock = _service(tmp_path, router, euid=1000)
+    service.cycle()
+    assert tuple(router.calls) == _COLD
+    assert _status(tmp_path)["last_reason"] == "ok"
+    assert "config_invalid" not in logs
+
+
+def test_root_euid_leaves_a_preexisting_status_file_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _resolve() -> None:
+        raise AssertionError("resolve")
+
+    monkeypatch.setattr("jarvise_trader_writer.account_snapshot.resolve_binance_auth", _resolve)
+    status = tmp_path / "writer_status.json"
+    payload = b'{"last_reason":"ok"}\n'
+    status.write_bytes(payload)
+    before_mtime = status.stat().st_mtime_ns
+    before_names = sorted(path.name for path in tmp_path.iterdir())
+    logs: list[str] = []
+    router = Router()
+    service = build_service(
+        settings=_writer_settings(tmp_path),
+        transport=router,
+        clock=Frozen(),
+        monotonic=Frozen(),
+        sleep=lambda _seconds: None,
+        rng=_Fixed(0),
+        log=logs.append,
+        euid=0,
+    )
+    service.run(max_cycles=2)
+    assert logs == ["config_invalid"]
+    assert router.calls == []
+    assert status.read_bytes() == payload
+    assert status.stat().st_mtime_ns == before_mtime
+    assert sorted(path.name for path in tmp_path.iterdir()) == before_names
+
+
+def test_root_build_does_not_resolve_the_read_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def _resolve() -> None:
+        raise AssertionError("resolve")
+
+    monkeypatch.setattr("jarvise_trader_writer.account_snapshot.resolve_binance_auth", _resolve)
+    logs: list[str] = []
+    router = Router()
+    service = build_service(
+        settings=_writer_settings(tmp_path),
+        transport=router,
+        clock=Frozen(),
+        monotonic=Frozen(),
+        sleep=lambda _seconds: None,
+        rng=_Fixed(0),
+        log=logs.append,
+        euid=0,
+    )
+    before = sorted(path.name for path in tmp_path.iterdir())
+    service.cycle()
+    assert logs == ["config_invalid"]
+    assert router.calls == []
+    assert sorted(path.name for path in tmp_path.iterdir()) == before
+
+
+def test_nonzero_build_still_resolves_the_read_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[bool] = []
+
+    def _resolve() -> None:
+        seen.append(True)
+        return None
+
+    monkeypatch.setattr("jarvise_trader_writer.account_snapshot.resolve_binance_auth", _resolve)
+    build_service(
+        settings=_writer_settings(tmp_path),
+        transport=Router(),
+        clock=Frozen(),
+        monotonic=Frozen(),
+        sleep=lambda _seconds: None,
+        rng=_Fixed(0),
+        log=lambda _code: None,
+        euid=1000,
+    )
+    assert seen == [True]

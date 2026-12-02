@@ -208,7 +208,7 @@ def test_max_age_shorter_than_a_slow_cycle_does_not_start(tmp_path: Path, policy
     assert router.calls == []
     assert _marker_reason(tmp_path) == "writer_failed"
     assert _marker_reason(tmp_path) in MARKER_REASONS
-    assert _status(tmp_path)["last_reason"] == "writer_failed"
+    assert _status(tmp_path)["last_reason"] == "config_invalid"
     loaded = load_account_context(tmp_path, service._settings, clock.now + 1_000)
     assert loaded.context is None
     assert loaded.reason == "writer_failed"

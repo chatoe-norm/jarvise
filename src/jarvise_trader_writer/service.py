@@ -2,6 +2,13 @@
 
 The process uses no Redis, no database, and no Telegram. A failed section
 is omitted. The book is published only when the PR-1 builder seals one.
+
+Effective uid 0 is refused after ``ACCOUNT_SNAPSHOT_WRITER_ON`` is checked.
+The process logs ``config_invalid`` once, writes no file, and does not
+resolve the read key. A disabled flag still logs ``disabled``, including
+when the uid is 0, so dormancy is unchanged. The healthcheck reports
+``config_invalid`` for an enabled root process before it reads a status
+file. A disabled root process is assessed from the file.
 """
 
 from __future__ import annotations
@@ -143,6 +150,7 @@ class WriterService:
         rng: object,
         log: Callable[[str], None],
         environ: Mapping[str, str],
+        euid: int | None = None,
     ) -> None:
         self._settings = settings
         self._clock = clock
@@ -151,6 +159,7 @@ class WriterService:
         self._rng = rng
         self._log = log
         self._environ = environ
+        self._euid = os.geteuid() if euid is None else euid
         self._reader = SnapshotReader(
             auth=auth,
             settings=settings,
@@ -210,6 +219,13 @@ class WriterService:
             return
         if self._config_bad:
             return
+        # After the flag gate so a disabled container still logs disabled.
+        # Root writes no marker and no status. Health reports config_invalid
+        # for this case before it reads a leftover status file.
+        if self._euid == 0:
+            self._config_bad = True
+            self._log("config_invalid")
+            return
         wall, mono = self._sample_clocks()
         self._note_step(wall, mono)
         self._cycle_now = mono
@@ -232,6 +248,9 @@ class WriterService:
                     self._config_bad = True
                     self._log("config_invalid")
                     self._publish_failure(wall, "writer_failed", log=False, force_marker=True)
+                    # The marker stays writer_failed. Status uses config_invalid so a
+                    # fresh file is unhealthy: later cycles return before refreshing it.
+                    self._write_status(wall, "config_invalid")
                     return
             if self._stopped:
                 return

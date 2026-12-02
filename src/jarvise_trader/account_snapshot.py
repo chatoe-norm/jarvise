@@ -9,6 +9,9 @@ The directory is the absolute catalog path ``ACCOUNT_SNAPSHOT_DIR``.
 Relative paths are ``bad_path``. The reader requires the file owner uid
 ``ACCOUNT_SNAPSHOT_EXPECTED_UID``, refuses group or world write on the
 file, and refuses a directory the reader's effective credentials can write.
+``ST_RDONLY`` waives owner-write and ``os.access(W_OK)`` only. Group-write
+when the reader is in the directory group, and other-write, stay refused.
+If that flag cannot be read, the mode-bit check is unchanged.
 
 ``body_sha256`` is sha256 of the canonical JSON with that field removed.
 There is no HMAC. A mismatch is ``bad_digest``.
@@ -967,23 +970,49 @@ def _gid_can_write(gid: int) -> bool:
     return gid in os.getgroups()
 
 
+def _mount_readonly(dirfd: int) -> bool | None:
+    """Whether ``dirfd`` sits on a read-only filesystem.
+
+    ``True`` means ``ST_RDONLY`` is set, so the reader cannot create or
+    change a file there. ``None`` means the flag could not be read. Callers
+    then keep the mode-bit check and do not treat the mount as read-only.
+    """
+    readonly_bit = _os_flag("ST_RDONLY")
+    if readonly_bit is None:
+        return None
+    try:
+        info = os.fstatvfs(dirfd)
+    except OSError:
+        return None
+    bits = getattr(info, "f_flag", None)
+    if type(bits) is not int:
+        return None
+    return (bits & readonly_bit) != 0
+
+
 def _directory_writable(dirfd: int, directory: Path) -> bool | None:
     """Whether the reader's effective credentials can write ``directory``.
 
     ``None`` means the directory descriptor could not be stated. Callers
     refuse that case. Ownership of the snapshot file does not waive this.
+    ``ST_RDONLY`` waives owner-write and ``os.access(W_OK)`` only. Group
+    write, when the reader is in the directory group, and other-write stay
+    writable, so a loose mode is still refused.
     """
     try:
         info = os.fstat(dirfd)
     except OSError:
         return None
+    readonly = _mount_readonly(dirfd) is True
     mode = stat.S_IMODE(info.st_mode)
-    if os.geteuid() == info.st_uid and mode & stat.S_IWUSR:
+    if not readonly and os.geteuid() == info.st_uid and mode & stat.S_IWUSR:
         return True
     if mode & stat.S_IWGRP and _gid_can_write(info.st_gid):
         return True
     if mode & stat.S_IWOTH:
         return True
+    if readonly:
+        return False
     return os.access(os.fspath(directory), os.W_OK, effective_ids=True, follow_symlinks=False)
 
 

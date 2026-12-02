@@ -1132,7 +1132,12 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         1000,
         65534,
         "uid",
-        note="Unix uid the snapshot writer is expected to run as.",
+        note=(
+            "Recorded writer uid. Compose does not interpolate it. The process "
+            "uid is JARVISE_UID (default 1000), the secrets owner from "
+            "vps-deploy.sh, so the writer can read the read-key PEM. It shares "
+            "that uid with jobs. The primary gid is ACCOUNT_SNAPSHOT_SHARED_GID."
+        ),
     ),
     _int(
         "ACCOUNT_SNAPSHOT_WRITER_GID",
@@ -1140,7 +1145,12 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         1000,
         65534,
         "gid",
-        note="Unix gid the snapshot writer is expected to run as.",
+        note=(
+            "Recorded writer gid. Compose does not interpolate it and it is not "
+            "the process gid. The process user is JARVISE_UID and "
+            "ACCOUNT_SNAPSHOT_SHARED_GID. The writer never chgrp, so new 0640 "
+            "files inherit that primary gid."
+        ),
     ),
     _int(
         "ACCOUNT_SNAPSHOT_EXPECTED_UID",
@@ -1324,7 +1334,12 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         1000,
         65534,
         "gid",
-        note="Shared reader group. Unused until the compose PR.",
+        note=(
+            "Primary gid of the account-snapshot process and the jobs "
+            "supplementary group. Directory mode 0750 and file mode 0640 let "
+            "that group read. Jobs shares JARVISE_UID, so the owner-write bit "
+            "is waived only because jobs mounts the volume read-only."
+        ),
     ),
     _int(
         "ACCOUNT_SNAPSHOT_FAST_INTERVAL_S",
@@ -1438,7 +1453,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         64,
         2048,
         "MiB",
-        note="Writer memory cap. Unused until the compose PR.",
+        note="Compose mem_limit for account-snapshot, in MiB.",
     ),
     _float(
         "ACCOUNT_SNAPSHOT_WRITER_CPUS",
@@ -1446,7 +1461,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         0.05,
         2.0,
         "cpus",
-        note="Writer CPU cap. Unused until the compose PR.",
+        note="Compose cpus for account-snapshot.",
     ),
     _int(
         "ACCOUNT_SNAPSHOT_WEIGHT_OPEN_ORDERS",
@@ -1612,6 +1627,58 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
             "Wall-clock jump, compared with monotonic time, that forces a key audit "
             "and a clock check on that cycle. Deadlines, cache ages, and the weight "
             "window use monotonic time."
+        ),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WRITER_PIDS_LIMIT",
+        128,
+        32,
+        1024,
+        "pids",
+        note="Compose pids_limit for account-snapshot. Threads count toward this on Linux.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_HEALTH_INTERVAL_S",
+        30,
+        5,
+        300,
+        "seconds",
+        note="Compose healthcheck interval for account-snapshot.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_HEALTH_TIMEOUT_S",
+        5,
+        1,
+        30,
+        "seconds",
+        note="Compose healthcheck timeout for account-snapshot.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_HEALTH_RETRIES",
+        3,
+        1,
+        10,
+        "count",
+        note="Compose healthcheck retries for account-snapshot.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_HEALTH_START_PERIOD_S",
+        90,
+        0,
+        600,
+        "seconds",
+        note="Compose healthcheck start period for account-snapshot.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_HEALTH_MAX_AGE_S",
+        662,
+        62,
+        86400,
+        "seconds",
+        note=(
+            "Healthcheck accepts last_attempt_ms no older than this. "
+            "Default is the slow interval plus jitter rounded up to a second "
+            "plus the backoff cap: 60 + 2 + 600. A longer ban goes stale."
         ),
     ),
 )
