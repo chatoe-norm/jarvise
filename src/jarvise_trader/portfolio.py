@@ -387,6 +387,7 @@ def suggest_management(
     stale_symbols: Sequence[str] = (),
     blocked_symbols: Sequence[str] = (),
     atr_1h_by_symbol: Mapping[str, float] | None = None,
+    tick_size_by_symbol: Mapping[str, Decimal | float] | None = None,
 ) -> tuple[ManagementAction, ...]:
     """One action per fresh position that has a usable 4h regime.
 
@@ -402,6 +403,7 @@ def suggest_management(
     stale = frozenset(stale_symbols)
     blocked = frozenset(blocked_symbols)
     atrs = {} if atr_1h_by_symbol is None else atr_1h_by_symbol
+    ticks = {} if tick_size_by_symbol is None else tick_size_by_symbol
     reduce_pct = catalog_int(settings, "MANAGE_REDUCE_PCT")
     actions: list[ManagementAction] = []
     for position in sorted(positions, key=lambda item: item.symbol):
@@ -410,7 +412,17 @@ def suggest_management(
         four, one = _frames(regimes.get(position.symbol, ()))
         if four is None or not _usable(four):
             continue
-        actions.append(_advice(position, four, one, reduce_pct, settings, atrs.get(position.symbol)))
+        actions.append(
+            _advice(
+                position,
+                four,
+                one,
+                reduce_pct,
+                settings,
+                atrs.get(position.symbol),
+                ticks.get(position.symbol),
+            )
+        )
     return tuple(actions)
 
 
@@ -567,8 +579,9 @@ def _advice(
     reduce_pct: int,
     settings: TraderSettings,
     atr_1h: float | None,
+    tick_size: Decimal | float | None = None,
 ) -> ManagementAction:
-    label = coverage_label(position, settings, atr_1h)
+    label = coverage_label(position, settings, atr_1h, tick_size=tick_size)
     warnings = () if label == "covered" else (label,)
     if position.has_resting_entry:
         return _action(position.symbol, "hold", coverage=label, warnings=warnings)
