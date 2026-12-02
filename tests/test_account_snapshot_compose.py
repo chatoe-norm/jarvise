@@ -31,6 +31,8 @@ _UNCHANGED = (
     "hermes-ingest",
 )
 _UNCHANGED_SHA = "db75c11e7293d2fca3e1d1a2423093425f77dbbb08da96435445a3ce290ae2cc"
+# jobs, web, worker environment blocks at 3ec49cd, joined like _UNCHANGED_SHA.
+_JOBS_WEB_WORKER_ENV_SHA = "72dae7c9cbd74fa4c4ee56ef02fe62e91282dcdfe1af5a5d64d5cac52a200b90"
 _NETWORKS_SHA = "4039ae4b5346282c468311f5df91d9a57b394aab7b6a60aff55c4052a37910c5"
 _JOBS_HEALTH = (
     "    healthcheck:\n"
@@ -41,16 +43,22 @@ _JOBS_HEALTH = (
     "      retries: 10\n"
     "      start_period: 40s\n"
 )
-_READ_KEYS = (
+_READ_KEYS = ("BINANCE_API_PRIVATE_KEY_PASSPHRASE",)
+_WRITER_KEY_ENV = (
+    "HERMES_ACCOUNT_SNAPSHOT_API_KEY",
+    "HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH",
+)
+_SHARED_BINANCE = (
     "BINANCE_API_KEY",
     "BINANCE_API_SECRET",
     "BINANCE_API_PRIVATE_KEY_PATH",
-    "BINANCE_API_PRIVATE_KEY_PASSPHRASE",
 )
 _EXPLICIT = {
     "HERMES_ACCOUNT_SNAPSHOT_WRITER_ON": "false",
     "HERMES_ACCOUNT_SNAPSHOT_DIR": "/var/lib/jarvise/account-snapshot",
     "HERMES_ACCOUNT_SNAPSHOT_HEALTH_MAX_AGE_S": "662",
+    "HERMES_ACCOUNT_SNAPSHOT_API_KEY": "",
+    "HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH": "/opt/jarvise/secrets/binance-ed25519-prv.pem",
 }
 _PASSTHROUGH = (
     "HERMES_ACCOUNT_SNAPSHOT_BACKOFF_BASE_S",
@@ -180,7 +188,7 @@ def _read_key_mount(volumes: object) -> str:
     assert matches == [
         "${HERMES_ACCOUNT_SNAPSHOT_READ_KEY_FILE:-"
         f"{_READ_KEY_FILE}}}"
-        ":${BINANCE_API_PRIVATE_KEY_PATH:-"
+        ":${HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH:-"
         f"{_READ_KEY_CONTAINER}}}:ro"
     ]
     return matches[0]
@@ -277,9 +285,18 @@ def test_writer_env_is_an_allowlist_without_secret_values() -> None:
     assert parsed["HERMES_ACCOUNT_SNAPSHOT_HEALTH_MAX_AGE_S"] == str(
         _catalog_default("ACCOUNT_SNAPSHOT_HEALTH_MAX_AGE_S")
     )
+    assert parsed["HERMES_ACCOUNT_SNAPSHOT_API_KEY"] == str(_catalog_default("ACCOUNT_SNAPSHOT_API_KEY"))
+    assert parsed["HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH"] == str(
+        _catalog_default("ACCOUNT_SNAPSHOT_READ_KEY_PATH")
+    )
+    for name in _WRITER_KEY_ENV:
+        assert name in parsed
     for key in _PASSTHROUGH:
         assert parsed[key] == ""
     blob = "\n".join(env)
+    for name in _SHARED_BINANCE:
+        assert name not in parsed
+        assert f"{name}=" not in blob
     for banned in _FORBIDDEN:
         assert banned not in blob
 
@@ -311,6 +328,29 @@ def test_snapshot_volume_is_private_and_jobs_mounts_it_read_only() -> None:
         rendered = yaml.dump(body.get("volumes"))
         assert "jarvise_account_snapshot" not in rendered
         assert "account-snapshot" not in rendered
+
+
+def _environment_block(text: str, service: str) -> str:
+    """Environment section, including comments, through the next service key."""
+    block = _service_block(text, service)
+    lines = block.splitlines(keepends=True)
+    start = next(i for i, line in enumerate(lines) if line.startswith("    environment:"))
+    end = start + 1
+    while end < len(lines) and re.match(r"^    [^ \n]", lines[end]) is None:
+        end += 1
+    assert end > start + 1, service
+    return "".join(lines[start:end])
+
+
+def test_jobs_web_worker_env_unchanged() -> None:
+    """Jobs, web, and worker environment blocks stay at base 3ec49cd."""
+    current = COMPOSE.read_text(encoding="utf-8")
+    blocks = [_environment_block(current, name) for name in ("jobs", "web", "worker")]
+    blob = "\n".join(blocks)
+    assert hashlib.sha256(blob.encode()).hexdigest() == _JOBS_WEB_WORKER_ENV_SHA
+    for block in blocks:
+        for shared in _SHARED_BINANCE:
+            assert f"{shared}=${{{shared}:-}}" in block
 
 
 def test_other_services_and_deploy_do_not_select_the_writer() -> None:
@@ -380,19 +420,26 @@ def test_writer_uid_matches_the_secrets_owner_and_mounts_only_the_read_key() -> 
         assert source != "./secrets"
         assert _TRADE_KEY not in item
         assert "BINANCE_TRADE_PRIVATE_KEY" not in item
+    text = COMPOSE.read_text(encoding="utf-8")
+    assert "BINANCE_API_PRIVATE_KEY_PATH" not in _service_block(text, "account-snapshot")
     mount = _read_key_mount(volumes)
     source, target, readonly = _bind(mount)
     assert readonly is True
+    assert "HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH" in target
     assert _default_of(source) == _READ_KEY_FILE
     assert _default_of(target) == _READ_KEY_CONTAINER
+    assert _fill(target, {}) == _READ_KEY_CONTAINER
+    assert _fill(target, {"HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH": "/tmp/other.pem"}) == "/tmp/other.pem"
     assert not _default_of(source).endswith("/")
-    produced = {"BINANCE_API_PRIVATE_KEY_PATH": _READ_KEY_CONTAINER}
-    assert _fill(target, produced) == _READ_KEY_CONTAINER
-    assert _fill("${BINANCE_API_PRIVATE_KEY_PATH:-}", produced) == _READ_KEY_CONTAINER
     env = svc["environment"]
     assert isinstance(env, list)
-    path_row = next(item for item in env if str(item).startswith("BINANCE_API_PRIVATE_KEY_PATH="))
-    assert path_row == "BINANCE_API_PRIVATE_KEY_PATH=${BINANCE_API_PRIVATE_KEY_PATH:-}"
+    path_row = next(item for item in env if str(item).startswith("HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH="))
+    assert path_row == (
+        "HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH=${HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH:-"
+        f"{_READ_KEY_CONTAINER}}}"
+    )
+    for name in _SHARED_BINANCE:
+        assert not any(str(item).startswith(f"{name}=") for item in env)
     names = {item.key for item in settings_catalog()}
     assert "ACCOUNT_SNAPSHOT_READ_KEY_FILE" not in names
     doc = (ROOT / "docs" / "ops" / "hermes-account-snapshot.md").read_text(encoding="utf-8")
@@ -417,3 +464,10 @@ def test_writer_uid_matches_the_secrets_owner_and_mounts_only_the_read_key() -> 
     assert "Do not use `exec env` or `/proc/1/environ`" in doc
     assert "stays `missing`" not in doc
     assert "effective uid is 0" in doc
+    assert "HERMES_ACCOUNT_SNAPSHOT_API_KEY" in doc
+    assert "HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH" in doc
+    assert _READ_KEY_CONTAINER in doc
+    assert "Do not set `BINANCE_API_KEY`, `BINANCE_API_SECRET`, or `BINANCE_API_PRIVATE_KEY_PATH`" in doc
+    assert "The writer ignores all three even when they are set." in doc
+    assert "E3 sets the reader mode and does not set the read key." in doc
+    assert f"`{_catalog_default('ACCOUNT_SNAPSHOT_READ_KEY_PATH')}`" in doc

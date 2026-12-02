@@ -175,7 +175,7 @@ def test_catalog_default_matches_locked_table(key: str) -> None:
 def test_catalog_matches_locked_key_set_and_plan_order() -> None:
     keys = [spec.key for spec in settings_catalog()]
     assert keys == list(LOCKED_DEFAULTS)
-    assert len(keys) == len(set(keys)) == 473
+    assert len(keys) == len(set(keys)) == 475
     assert "TRADER_ENTRY_ESCALATE_MODEL" not in keys
 
 
@@ -215,7 +215,15 @@ def test_bounds_include_the_default_and_enums_allow_it() -> None:
             assert spec.maximum == "23:59"
         elif spec.kind in {"model", "token", "hostport"}:
             assert isinstance(spec.default, str)
-            assert spec.minimum <= len(spec.default) <= spec.maximum
+            assert isinstance(spec.minimum, int)
+            assert isinstance(spec.maximum, int)
+            if spec.key == "ACCOUNT_SNAPSHOT_API_KEY":
+                # Empty means unset. A configured value is still 1–256.
+                assert spec.default == ""
+                assert spec.minimum == 1
+                assert spec.maximum == 256
+            else:
+                assert spec.minimum <= len(spec.default) <= spec.maximum
         elif spec.kind == "path":
             assert isinstance(spec.default, str)
             assert spec.default.startswith("/")
@@ -288,7 +296,7 @@ def test_defaults_ignore_process_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert none_loaded.LLM_ON is False
     assert none_loaded.HERMES_TRADER_MODE == "off"
     assert isinstance(none_loaded, TraderSettings)
-    assert len(none_loaded) == 473
+    assert len(none_loaded) == 475
     assert list(none_loaded) == [spec.key for spec in settings_catalog()]
     assert none_loaded["LLM_ON"] is False
     assert "LLM_ON" in none_loaded
@@ -640,25 +648,44 @@ def test_load_logs_every_key_and_no_secrets(caplog: pytest.LogCaptureFixture) ->
         if record.name == "jarvise_trader.settings" and record.levelno == logging.INFO
     ]
     logged = [record.getMessage() for record in info]
-    assert len(logged) == 473
+    assert len(logged) == 475
     keys = {line.split(" ", 3)[2].split("=", 1)[1] for line in logged}
     assert keys == {spec.key for spec in settings_catalog()}
     blob = "\n".join(record.getMessage() for record in caplog.records)
     assert "key=LLM_ON value=false" in blob
     assert "key=AGENT_UNIVERSE_EXTRA value=-" in blob
     assert "unit=bool" in blob
+    known_path = "/opt/jarvise/secrets/binance-ed25519-prv.pem"
+    assert known_path in blob
     for banned in (
         _SENTINEL,
         "bad value",
         "invalid=",
         "OPENROUTER_API_KEY",
         "PRIVATE_KEY",
-        ".pem",
         "JARVISE_LIVE",
         "BINANCE_API_KEY",
     ):
         assert banned not in blob
+    assert ".pem" not in blob.replace(known_path, "")
     assert "reason=bad_bool" in blob
+
+
+def test_account_snapshot_api_key_is_redacted(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="jarvise_trader.settings")
+    loaded = load_trader_settings({"HERMES_ACCOUNT_SNAPSHOT_API_KEY": "TEST_READ_KEY_ID"})
+    assert loaded.ACCOUNT_SNAPSHOT_API_KEY == "TEST_READ_KEY_ID"
+    blob = _record_blob(caplog)
+    assert "key=ACCOUNT_SNAPSHOT_API_KEY value=<redacted>" in blob
+    assert "TEST_READ_KEY_ID" not in blob
+    caplog.clear()
+    rejected = load_trader_settings({"HERMES_ACCOUNT_SNAPSHOT_API_KEY": "has space"})
+    assert rejected.ACCOUNT_SNAPSHOT_API_KEY == ""
+    blob = _record_blob(caplog)
+    assert "key=ACCOUNT_SNAPSHOT_API_KEY" in blob
+    assert "reason=bad_token" in blob
+    assert "has space" not in blob
+    assert "TEST_READ_KEY_ID" not in blob
 
 
 def test_parser_guards_for_missing_bounds_and_unknown_kind() -> None:

@@ -113,6 +113,7 @@ class SettingSpec:
     item_min: float | None = None
     item_max: float | None = None
     exclusive_minimum: bool = False
+    secret: bool = False
 
     def __post_init__(self) -> None:
         if self.env == "":
@@ -1109,6 +1110,31 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         "ACCOUNT_SNAPSHOT_WRITER_ON",
         False,
         note="S4 writer switch. Off leaves the publisher idle.",
+    ),
+    SettingSpec(
+        key="ACCOUNT_SNAPSHOT_API_KEY",
+        kind="token",
+        default="",
+        unit="api key id",
+        minimum=1,
+        maximum=256,
+        pattern=r"[\x21-\x7e]{1,256}",
+        secret=True,
+        notes=_note(
+            False,
+            (
+                "Writer-only API key id of the read Ed25519 key. Empty means "
+                "not configured. The info log redacts a set value."
+            ),
+        ),
+    ),
+    _path(
+        "ACCOUNT_SNAPSHOT_READ_KEY_PATH",
+        "/opt/jarvise/secrets/binance-ed25519-prv.pem",
+        note=(
+            "Container path of the read Ed25519 PEM. The default is the "
+            "account-snapshot mount target. Relative paths are refused."
+        ),
     ),
     _enum(
         "ACCOUNT_SNAPSHOT_READER_MODE",

@@ -13,7 +13,7 @@ Both are required before any fetch. Either one leaves the writer idle.
 
 ## What a deploy does
 
-A deploy recreates `jobs`. That container gains the read-only snapshot mount and `group_add` of `HERMES_ACCOUNT_SNAPSHOT_SHARED_GID` (default `10011`). Jobs `/healthz` is unchanged. The writer status is not on that endpoint.
+PR #438 already added the read-only snapshot mount and `group_add` of `HERMES_ACCOUNT_SNAPSHOT_SHARED_GID` (default `10011`) on `jobs`. This branch does not change the jobs, web, or worker compose configuration. A normal deploy still rebuilds the worker image and may recreate those containers for that reason, but not because their compose config changed. Jobs `/healthz` is unchanged. The writer status is not on that endpoint.
 
 The same `up -d` does not select profile `acctsnap`. A writer container that was started earlier keeps the image it was created with until it is recreated with the single-service command in E5.
 
@@ -39,11 +39,21 @@ E4 must chown the volume root to `JARVISE_UID` and the shared gid (defaults `100
 
 ## Read key
 
-The production read key is a PEM file. `resolve_binance_auth` reads `BINANCE_API_PRIVATE_KEY_PATH` and does not need a sibling file. The writer mounts that one file read-only. It does not mount `./secrets`, so the trade-key PEM in that directory is not visible to the writer.
+The production read key is an Ed25519 PEM. The writer loads the PEM at `HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH` and sends `HERMES_ACCOUNT_SNAPSHOT_API_KEY` as the API key id (`X-MBX-APIKEY`). It does not call `resolve_binance_auth`. It does not read `BINANCE_API_KEY`, `BINANCE_API_SECRET`, or `BINANCE_API_PRIVATE_KEY_PATH`.
 
-Host path: `HERMES_ACCOUNT_SNAPSHOT_READ_KEY_FILE`, default `./secrets/binance-ed25519-prv.pem`. This name is compose-only. It is not a catalog key. Container path: `BINANCE_API_PRIVATE_KEY_PATH`, passed through as `${BINANCE_API_PRIVATE_KEY_PATH:-}`. The documented value is `/opt/jarvise/secrets/binance-ed25519-prv.pem`, which is also the mount target when the variable is unset in the mount spec. Set the variable to the container path before E5 so the process opens the mounted file. The worker image has no `/opt/jarvise` directory. The file bind is what places the PEM there.
+Do not set `BINANCE_API_KEY`, `BINANCE_API_SECRET`, or `BINANCE_API_PRIVATE_KEY_PATH` for the writer. Those names belong to jobs, web, and worker. Setting `BINANCE_API_PRIVATE_KEY_PATH` in the shared `.env` makes jobs, web, and worker sign with the PEM and the HMAC key id, which breaks them. The writer ignores all three even when they are set.
+
+Host path: `HERMES_ACCOUNT_SNAPSHOT_READ_KEY_FILE`, default `./secrets/binance-ed25519-prv.pem`. This name is compose-only. It is not a catalog key. The writer mounts that one file read-only. It does not mount `./secrets`, so the trade-key PEM in that directory is not visible to the writer.
+
+Container path: `HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH`, catalog default `/opt/jarvise/secrets/binance-ed25519-prv.pem`. The mount target and the path the process opens are this same setting. Changing `HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH` changes both. The worker image has no `/opt/jarvise` directory. The file bind is what places the PEM there.
+
+API key id: `HERMES_ACCOUNT_SNAPSHOT_API_KEY`. Empty means the writer is not configured. The owner types the id of the read-only Ed25519 key in the VPS `.env` at E2. Do not put the value in chat, tickets, pull requests, or logs.
+
+`BINANCE_API_PRIVATE_KEY_PASSPHRASE` is still passed into this service. It is only the optional passphrase for decrypting that PEM. It is not an HMAC secret and it does not select a key.
 
 The host file must already be a regular file before E4 and before E5. `docker compose config` does not check host paths. If the path is missing, docker compose `up` or `run` (E4) creates a root-owned directory there. `compose run` materialises every bind the service has, including this file. Confirm the host path is a regular file, not a directory, before E4 and again before E5.
+
+E1 and E4 check that host file. E3 sets the reader mode and does not set the read key. E2 sets the writer flag and the API key id. E5 starts the service after those values are in `.env`.
 
 ## Health
 
@@ -55,7 +65,7 @@ Exit 0 requires a regular non-symlink file of at most 4096 bytes, the allowliste
 | --- | --- |
 | exit 0 | Fresh non-terminal status (`ok`, `incomplete`, `writer_failed`, `rate_limited`, `clock_skew`) |
 | `config_invalid` | Settings cannot fit a slow cycle, or the process is enabled and its effective uid is 0. Unhealthy even when a leftover status file is fresh. A settings mismatch still publishes a marker whose reason stays `writer_failed`, then stops refreshing the status file. An enabled root process writes nothing, including when a status file is already there. |
-| `key_unsafe` | The key is unsafe and the writer has stopped, or a key-audit retry is in progress (timeout, HTTP 5xx, or `-1021`). Unhealthy even when the timestamp is new. A successful retry clears it. |
+| `key_unsafe` | The key is unsafe and the writer has stopped, or the read key is not configured or cannot be loaded (empty key id, PEM missing, unreadable, encrypted without passphrase, or not Ed25519); fix `.env` or the host file and recreate with the E5 command. A key-audit retry in progress (timeout, HTTP 5xx, or `-1021`) is the same result. Unhealthy even when the timestamp is new. A successful retry clears it. |
 | `missing` | No status file. This is also the result while the flag is off, because a disabled writer writes nothing. A disabled container whose effective uid is 0 is unchanged: no file is `missing`, and a leftover fresh file is assessed as usual. The writer still logs `disabled` when the flag is off, including uid 0. |
 | `stale` | `last_attempt_ms` is outside the age window |
 | `bad_path`, `symlink`, `bad_file`, `too_large`, `bad_json`, `bad_document` | The path or the file cannot be trusted |
@@ -70,13 +80,13 @@ Nothing in this list is done by the deploy. Each step needs an explicit owner ap
 
 | Step | What | When |
 | --- | --- | --- |
-| E1 | One-off read-only key audit on the VPS. This PR does not add an audit-only command and does not run one. The startup key audit inside the writer runs only after E2. Also confirm the read-key host path is a regular file, not a directory, before E4 (see Read key). | Before R1 |
-| E2 | Set `HERMES_ACCOUNT_SNAPSHOT_WRITER_ON=true` in the VPS `.env`. | R1 |
-| E3 | Set `HERMES_ACCOUNT_SNAPSHOT_READER_MODE=shadow`. | R2, later PR |
-| E4 | Confirm the read-key host path is a regular file, not a directory. Then chown the volume root to `JARVISE_UID` and the shared gid. Defaults `1000:10011`. See below. | After the volume exists and the host path is a file, before E5 |
-| E5 | Confirm the read-key path is still a regular file, not a directory, then start the single service with the command below. After start, inspect the process as described under that command. | R1 |
+| E1 | One-off read-only key audit on the VPS. This PR does not add an audit-only command and does not run one. The startup key audit inside the writer runs only after E2. Also confirm the read-key host path (`HERMES_ACCOUNT_SNAPSHOT_READ_KEY_FILE`, default `./secrets/binance-ed25519-prv.pem`) is a regular file, not a directory, before E4 (see Read key). The API key id is `HERMES_ACCOUNT_SNAPSHOT_API_KEY`, set in E2, not `BINANCE_API_KEY`. | Before R1 |
+| E2 | Set `HERMES_ACCOUNT_SNAPSHOT_WRITER_ON=true` and `HERMES_ACCOUNT_SNAPSHOT_API_KEY` (the API key id of the read-only Ed25519 key) in the VPS `.env`. The owner types the key id on the VPS. Do not set `BINANCE_API_KEY`, `BINANCE_API_SECRET`, or `BINANCE_API_PRIVATE_KEY_PATH` for the writer. | R1 |
+| E3 | Set `HERMES_ACCOUNT_SNAPSHOT_READER_MODE=shadow`. This step does not set the read key. | R2, later PR |
+| E4 | Confirm the read-key host path is a regular file, not a directory. The container opens `HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH` (default `/opt/jarvise/secrets/binance-ed25519-prv.pem`). Then chown the volume root to `JARVISE_UID` and the shared gid. Defaults `1000:10011`. See below. | After the volume exists and the host path is a file, before E5 |
+| E5 | Confirm the read-key path is still a regular file, not a directory, and that E2 set `HERMES_ACCOUNT_SNAPSHOT_WRITER_ON=true` and `HERMES_ACCOUNT_SNAPSHOT_API_KEY`. Then start the single service with the command below. After start, inspect the process as described under that command. | R1 |
 | E6 | Set `HERMES_ACCOUNT_SNAPSHOT_ALERTS_ON=true`. | R2, later PR |
-| E7 | Recreate `jobs` for the read-only mount and `group_add`. A normal deploy of this change does that. The writer stays stopped. | This deploy |
+| E7 | The read-only snapshot mount and `group_add` on `jobs` are already in place from PR #438. This branch adds no jobs, web, or worker compose configuration changes. The writer stays stopped. | Done in PR #438 |
 | E8 | Override a catalog default in `.env` only if needed. Names are `HERMES_` plus the catalog key. | Optional |
 | E9 | Roll back the flag: set E2 false and recreate with the E5 command, or stop the one service: `docker compose -f docker-compose.yml -f docker-compose.prod.yml stop account-snapshot`. Set E3 and E6 false when those later switches are on. Editing `.env` does not change a running container. | If needed |
 
@@ -108,6 +118,8 @@ Env names are `HERMES_` plus the key. Existing catalog defaults are unchanged.
 
 | Key | Default | Range | Used as |
 | --- | --- | --- | --- |
+| `ACCOUNT_SNAPSHOT_API_KEY` | empty | 1–256 printable when set | writer-only API key id; empty means not configured |
+| `ACCOUNT_SNAPSHOT_READ_KEY_PATH` | `/opt/jarvise/secrets/binance-ed25519-prv.pem` | absolute path | container path of the read PEM |
 | `ACCOUNT_SNAPSHOT_WRITER_PIDS_LIMIT` | 128 | 32–1024 | `pids_limit` |
 | `ACCOUNT_SNAPSHOT_HEALTH_INTERVAL_S` | 30 | 5–300 | healthcheck interval |
 | `ACCOUNT_SNAPSHOT_HEALTH_TIMEOUT_S` | 5 | 1–30 | healthcheck timeout |

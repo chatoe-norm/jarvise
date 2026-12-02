@@ -447,6 +447,8 @@ LOCKED_DEFAULTS: dict[str, object] = {
     "ACCOUNT_SNAPSHOT_MARGIN_SCALE": 8,
     "ACCOUNT_SNAPSHOT_MAX_FETCH_SPREAD_MS": 5000,
     "ACCOUNT_SNAPSHOT_WRITER_ON": False,
+    "ACCOUNT_SNAPSHOT_API_KEY": "",
+    "ACCOUNT_SNAPSHOT_READ_KEY_PATH": "/opt/jarvise/secrets/binance-ed25519-prv.pem",
     "ACCOUNT_SNAPSHOT_READER_MODE": "off",
     "ACCOUNT_SNAPSHOT_ALERTS_ON": False,
     "ACCOUNT_SNAPSHOT_DIR": "/var/lib/jarvise/account-snapshot",

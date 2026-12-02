@@ -916,11 +916,11 @@ def test_build_service_disabled_process(
 
     assert quiet_auth(_explode) is None
 
-    def _forbidden() -> BinanceAuth:
-        raise AssertionError("resolve_binance_auth")
+    def _forbidden(_settings: object, _environ: Mapping[str, str]) -> BinanceAuth:
+        raise AssertionError("resolve_writer_read_auth")
 
     monkeypatch.setattr(
-        "jarvise_trader_writer.account_snapshot.resolve_binance_auth",
+        "jarvise_trader_writer.account_snapshot.resolve_writer_read_auth",
         _forbidden,
     )
     service = build_service(auth=None)
@@ -938,8 +938,9 @@ def test_build_service_disabled_process(
 
 def test_module_main_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HERMES_ACCOUNT_SNAPSHOT_WRITER_ON", "false")
+    monkeypatch.setenv("HERMES_ACCOUNT_SNAPSHOT_API_KEY", "")
+    monkeypatch.setenv("HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH", "/no/such/read-key.pem")
     monkeypatch.setattr(WriterService, "run", lambda self, **_kwargs: None)
-    monkeypatch.setattr("jarvise_exchange.binance_spot.resolve_binance_auth", lambda: None)
     sys.modules.pop("jarvise_trader_writer.account_snapshot", None)
     import runpy
 
@@ -1113,10 +1114,10 @@ def test_nonzero_euid_still_publishes(tmp_path: Path) -> None:
 def test_root_euid_leaves_a_preexisting_status_file_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def _resolve() -> None:
+    def _resolve(_settings: object, _environ: Mapping[str, str]) -> None:
         raise AssertionError("resolve")
 
-    monkeypatch.setattr("jarvise_trader_writer.account_snapshot.resolve_binance_auth", _resolve)
+    monkeypatch.setattr("jarvise_trader_writer.account_snapshot.resolve_writer_read_auth", _resolve)
     status = tmp_path / "writer_status.json"
     payload = b'{"last_reason":"ok"}\n'
     status.write_bytes(payload)
@@ -1143,10 +1144,10 @@ def test_root_euid_leaves_a_preexisting_status_file_unchanged(
 
 
 def test_root_build_does_not_resolve_the_read_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def _resolve() -> None:
+    def _resolve(_settings: object, _environ: Mapping[str, str]) -> None:
         raise AssertionError("resolve")
 
-    monkeypatch.setattr("jarvise_trader_writer.account_snapshot.resolve_binance_auth", _resolve)
+    monkeypatch.setattr("jarvise_trader_writer.account_snapshot.resolve_writer_read_auth", _resolve)
     logs: list[str] = []
     router = Router()
     service = build_service(
@@ -1169,11 +1170,11 @@ def test_root_build_does_not_resolve_the_read_key(tmp_path: Path, monkeypatch: p
 def test_nonzero_build_still_resolves_the_read_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[bool] = []
 
-    def _resolve() -> None:
+    def _resolve(_settings: object, _environ: Mapping[str, str]) -> None:
         seen.append(True)
         return None
 
-    monkeypatch.setattr("jarvise_trader_writer.account_snapshot.resolve_binance_auth", _resolve)
+    monkeypatch.setattr("jarvise_trader_writer.account_snapshot.resolve_writer_read_auth", _resolve)
     build_service(
         settings=_writer_settings(tmp_path),
         transport=Router(),

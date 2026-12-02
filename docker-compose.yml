@@ -296,9 +296,8 @@ services:
     cpus: ${HERMES_ACCOUNT_SNAPSHOT_WRITER_CPUS:-0.25}
     pids_limit: ${HERMES_ACCOUNT_SNAPSHOT_WRITER_PIDS_LIMIT:-128}
     environment:
-      - BINANCE_API_KEY=${BINANCE_API_KEY:-}
-      - BINANCE_API_SECRET=${BINANCE_API_SECRET:-}
-      - BINANCE_API_PRIVATE_KEY_PATH=${BINANCE_API_PRIVATE_KEY_PATH:-}
+      - HERMES_ACCOUNT_SNAPSHOT_API_KEY=${HERMES_ACCOUNT_SNAPSHOT_API_KEY:-}
+      - HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH=${HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH:-/opt/jarvise/secrets/binance-ed25519-prv.pem}
       - BINANCE_API_PRIVATE_KEY_PASSPHRASE=${BINANCE_API_PRIVATE_KEY_PASSPHRASE:-}
       - HERMES_ACCOUNT_SNAPSHOT_WRITER_ON=${HERMES_ACCOUNT_SNAPSHOT_WRITER_ON:-false}
       - HERMES_ACCOUNT_SNAPSHOT_DIR=${HERMES_ACCOUNT_SNAPSHOT_DIR:-/var/lib/jarvise/account-snapshot}
@@ -356,7 +355,7 @@ services:
       # One read-key file. Do not mount ./secrets: that directory also holds
       # the trade-key PEM. The host file must exist before E5; a missing path
       # is created as a root-owned directory on up. config does not check it.
-      - ${HERMES_ACCOUNT_SNAPSHOT_READ_KEY_FILE:-./secrets/binance-ed25519-prv.pem}:${BINANCE_API_PRIVATE_KEY_PATH:-/opt/jarvise/secrets/binance-ed25519-prv.pem}:ro
+      - ${HERMES_ACCOUNT_SNAPSHOT_READ_KEY_FILE:-./secrets/binance-ed25519-prv.pem}:${HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH:-/opt/jarvise/secrets/binance-ed25519-prv.pem}:ro
     healthcheck:
       test: ["CMD", "python", "-m", "jarvise_trader_writer.healthcheck"]
       interval: ${HERMES_ACCOUNT_SNAPSHOT_HEALTH_INTERVAL_S:-30}s
