@@ -1180,11 +1180,14 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
     ),
     _int(
         "ACCOUNT_SNAPSHOT_EXPECTED_UID",
-        10010,
+        1000,
         0,
         65534,
         "uid",
-        note="File owner uid the reader requires. A mismatch is bad_owner.",
+        note=(
+            "File owner uid the reader requires. The default is JARVISE_UID "
+            "(1000), the uid the writer process runs as. A mismatch is bad_owner."
+        ),
     ),
     _int(
         "ACCOUNT_SNAPSHOT_WRITE_INTERVAL_S",

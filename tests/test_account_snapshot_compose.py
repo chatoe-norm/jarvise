@@ -9,6 +9,7 @@ import stat
 from pathlib import Path
 
 import yaml
+from tests.test_compose_env import _service_env
 
 from jarvise_trader.catalog import settings_catalog
 
@@ -30,12 +31,45 @@ _UNCHANGED = (
     "hermes",
     "hermes-ingest",
 )
-# Re-pinned for PR #434: web gains JARVISE_PARTNER_FX_SPREAD_BPS (deposit FX spread, default 0).
+# Re-pinned for PR #434 (on main): web gains JARVISE_PARTNER_FX_SPREAD_BPS (deposit FX spread, default 0).
 _UNCHANGED_SHA = "4d3ccdce7053c40cb60f00a9551430539efe3c7866156706da8aeb9e626c6106"
-# jobs, web, worker environment blocks at 3ec49cd, joined like _UNCHANGED_SHA.
-# Re-pinned for PR #434: jobs gains JARVISE_PARTNER_THB_PER_USDT and JARVISE_PARTNER_FX_SPREAD_BPS
-# (jarvise_assist.partner_fx_th reads both; test_compose_env requires jobs parity), web gains the spread.
-_JOBS_WEB_WORKER_ENV_SHA = "36ecf2552038ee46f11e2775707e01ec9f3b8d3a37c46db53bc366f9bf4b344b"
+# web and worker environment blocks (including the PR #434 FX env on main). Jobs is allowed to grow for the reader.
+_WEB_WORKER_ENV_SHA = "a6047522acd4f4ea1e7cad373f04736bfb2191f90b74f4667ea64307c44729a2"
+_JOBS_READER_EXPLICIT = {
+    "HERMES_ACCOUNT_SNAPSHOT_READER_MODE": "off",
+    "HERMES_ACCOUNT_SNAPSHOT_ALERTS_ON": "false",
+    "HERMES_ACCOUNT_SNAPSHOT_DIR": "/var/lib/jarvise/account-snapshot",
+    "HERMES_ACCOUNT_SNAPSHOT_SHARED_GID": "10011",
+}
+_JOBS_READER_EMPTY = (
+    "HERMES_ACCOUNT_SNAPSHOT_ALERT_DEDUP_MIN",
+    "HERMES_ACCOUNT_SNAPSHOT_AGREE_MIN",
+    "HERMES_ACCOUNT_SNAPSHOT_BALANCE_TOL_FRAC",
+    "HERMES_ACCOUNT_SNAPSHOT_BALANCE_TOL_USDT",
+    "HERMES_ACCOUNT_SNAPSHOT_DANGER_TOLERANCE",
+    "HERMES_ACCOUNT_SNAPSHOT_FAIL_ALERT_COUNT",
+    "HERMES_ACCOUNT_SNAPSHOT_LIQ_FEE_RATE_BY_SYMBOL",
+    "HERMES_ACCOUNT_SNAPSHOT_LIQ_FEE_RATE_DEFAULT",
+    "HERMES_ACCOUNT_SNAPSHOT_MARGIN_SCALE",
+    "HERMES_ACCOUNT_SNAPSHOT_MAX_AGE_S",
+    "HERMES_ACCOUNT_SNAPSHOT_MAX_BYTES",
+    "HERMES_ACCOUNT_SNAPSHOT_MAX_DECIMAL_EXP",
+    "HERMES_ACCOUNT_SNAPSHOT_MAX_DECIMAL_LEN",
+    "HERMES_ACCOUNT_SNAPSHOT_MAX_DEPTH",
+    "HERMES_ACCOUNT_SNAPSHOT_MAX_FETCH_SPREAD_MS",
+    "HERMES_ACCOUNT_SNAPSHOT_MAX_LEVERAGE",
+    "HERMES_ACCOUNT_SNAPSHOT_MAX_REASON_LEN",
+    "HERMES_ACCOUNT_SNAPSHOT_MAX_ROWS",
+    "HERMES_ACCOUNT_SNAPSHOT_SHADOW_MIN_DAYS",
+    "HERMES_ACCOUNT_SNAPSHOT_SHADOW_MIN_POSITION_MIN",
+    "HERMES_ACCOUNT_SNAPSHOT_SHADOW_RETENTION_DAYS",
+    "HERMES_ACCOUNT_SNAPSHOT_STALE_ALERT_S",
+    "HERMES_EQUITY_STALE_MIN",
+    "HERMES_POS_STALE_MIN",
+    "HERMES_STOP_LIQ_BUFFER_ATR_MULT",
+    "HERMES_STOP_LIQ_BUFFER_PCT",
+    "HERMES_STOP_LIQ_MIN_TICKS",
+)
 _NETWORKS_SHA = "4039ae4b5346282c468311f5df91d9a57b394aab7b6a60aff55c4052a37910c5"
 _JOBS_HEALTH = (
     "    healthcheck:\n"
@@ -345,15 +379,40 @@ def _environment_block(text: str, service: str) -> str:
     return "".join(lines[start:end])
 
 
-def test_jobs_web_worker_env_unchanged() -> None:
-    """Jobs, web, and worker environment blocks stay at base 3ec49cd plus the PR #434 FX env."""
+def test_web_and_worker_env_unchanged() -> None:
+    """Web and worker environment blocks stay put. Jobs carries the reader."""
     current = COMPOSE.read_text(encoding="utf-8")
-    blocks = [_environment_block(current, name) for name in ("jobs", "web", "worker")]
+    blocks = [_environment_block(current, name) for name in ("web", "worker")]
     blob = "\n".join(blocks)
-    assert hashlib.sha256(blob.encode()).hexdigest() == _JOBS_WEB_WORKER_ENV_SHA
-    for block in blocks:
+    assert hashlib.sha256(blob.encode()).hexdigest() == _WEB_WORKER_ENV_SHA
+    jobs = _environment_block(current, "jobs")
+    for block in (*blocks, jobs):
         for shared in _SHARED_BINANCE:
             assert f"{shared}=${{{shared}:-}}" in block
+
+
+def test_jobs_forwards_the_account_snapshot_reader() -> None:
+    """Reader flags live on jobs only. Compose v2 accepts the nested uid default."""
+    text = COMPOSE.read_text(encoding="utf-8")
+    jobs = _service_env(text, "jobs")
+    for key, default in _JOBS_READER_EXPLICIT.items():
+        assert jobs[key] == f"${{{key}:-{default}}}"
+    assert jobs["HERMES_ACCOUNT_SNAPSHOT_EXPECTED_UID"] == (
+        "${HERMES_ACCOUNT_SNAPSHOT_EXPECTED_UID:-${JARVISE_UID:-1000}}"
+    )
+    for key in _JOBS_READER_EMPTY:
+        assert jobs[key] == f"${{{key}:-}}"
+    for name in ("web", "worker", "account-snapshot", "hermes"):
+        env = _service_env(text, name)
+        assert "HERMES_ACCOUNT_SNAPSHOT_READER_MODE" not in env
+        assert "HERMES_ACCOUNT_SNAPSHOT_EXPECTED_UID" not in env
+    spec = next(item for item in settings_catalog() if item.key == "ACCOUNT_SNAPSHOT_EXPECTED_UID")
+    assert spec.default == 1000
+    assert spec.minimum == 0
+    assert spec.maximum == 65534
+    doc = (ROOT / "docs" / "ops" / "hermes-account-snapshot.md").read_text(encoding="utf-8")
+    assert "defaults to `1000`" in doc
+    assert "${HERMES_ACCOUNT_SNAPSHOT_EXPECTED_UID:-${JARVISE_UID:-1000}}" in doc
 
 
 def test_other_services_and_deploy_do_not_select_the_writer() -> None:
