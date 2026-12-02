@@ -27,9 +27,9 @@ The writer `fchmod`s its directory to `0750` and writes files as `0640`. It neve
 
 Compose sets `user` to `JARVISE_UID`:`HERMES_ACCOUNT_SNAPSHOT_SHARED_GID` (defaults `1000:10011`). `ACCOUNT_SNAPSHOT_WRITER_UID` and `ACCOUNT_SNAPSHOT_WRITER_GID` stay `10010` in the catalog. Neither is interpolated, and neither is the process id.
 
-`vps-deploy.sh` chowns `./secrets` to `JARVISE_UID`:`JARVISE_GID` on every deploy (defaults `1000:1000`), then sets directories to `0500` and files to `0400`. Those modes are owner-read (directories also owner-execute). The writer runs as that same uid, so it can read the read-key PEM. This change does not edit `vps-deploy.sh`.
+`vps-deploy.sh` chowns `./secrets` to `JARVISE_UID`:`JARVISE_GID` on every deploy (defaults `1000:1000`), then sets directories to `0500` and files to `0400`. Those modes are owner-read (directories also owner-execute). The writer runs as that same uid, so it can read the read-key PEM. The writer's uid owns `./secrets` on the host, trade PEM included (`0400`). Only the mount set keeps the trade key out of the writer. File permissions no longer do. This change does not edit `vps-deploy.sh`.
 
-The writer shares that uid with jobs. A separate uid is not what stops jobs from writing the snapshot. Jobs mounts the volume read-only, and the writer drops every capability and sets `no-new-privileges`. The directory is mode `0750` with the owner-write bit set, and jobs is that owner. The reader's directory check accepts this layout only because the mount is read-only (`ST_RDONLY` waives owner-write and `os.access(W_OK)`). Group-write, when the reader is in the directory group, and other-write stay refused.
+The writer shares that uid with jobs. A separate uid is not what stops jobs from writing the snapshot. Jobs cannot write because its mount is `:ro` and jobs itself has `cap_drop ALL` and `no-new-privileges`. The directory is mode `0750` with the owner-write bit set, and jobs is that owner. The reader's directory check accepts this layout only because the mount is read-only (`ST_RDONLY` waives owner-write and `os.access(W_OK)`). Group-write, when the reader is in the directory group, and other-write stay refused.
 
 `ACCOUNT_SNAPSHOT_EXPECTED_UID` stays default `10010`. This PR does not change jobs env and does not change that default. When a later PR turns the reader on, `ACCOUNT_SNAPSHOT_EXPECTED_UID` must equal `JARVISE_UID` or the reader reports `bad_owner`. That is a PR-4 gate.
 
@@ -43,20 +43,20 @@ The production read key is a PEM file. `resolve_binance_auth` reads `BINANCE_API
 
 Host path: `HERMES_ACCOUNT_SNAPSHOT_READ_KEY_FILE`, default `./secrets/binance-ed25519-prv.pem`. This name is compose-only. It is not a catalog key. Container path: `BINANCE_API_PRIVATE_KEY_PATH`, passed through as `${BINANCE_API_PRIVATE_KEY_PATH:-}`. The documented value is `/opt/jarvise/secrets/binance-ed25519-prv.pem`, which is also the mount target when the variable is unset in the mount spec. Set the variable to the container path before E5 so the process opens the mounted file. The worker image has no `/opt/jarvise` directory. The file bind is what places the PEM there.
 
-The host file must already be a regular file before E5. `docker compose config` does not check host paths. If the path is missing, `docker compose up` creates a root-owned directory there. E1 and E5 both check that the path is the read-key file and not a directory.
+The host file must already be a regular file before E4 and before E5. `docker compose config` does not check host paths. If the path is missing, docker compose `up` or `run` (E4) creates a root-owned directory there. `compose run` materialises every bind the service has, including this file. Confirm the host path is a regular file, not a directory, before E4 and again before E5.
 
 ## Health
 
-The compose healthcheck is `python -m jarvise_trader_writer.healthcheck`. It reads `writer_status.json` next to the snapshot. It does not use the network, Binance, or the key, and it does not write. On failure it prints one reason code on stderr and exits 1. It does not print the file. Exit 0 prints nothing.
+The compose healthcheck is `python -m jarvise_trader_writer.healthcheck`. It reads `writer_status.json` next to the snapshot, except when the process is enabled and its effective uid is 0: that case is `config_invalid` before the file is read, even when the file is a fresh `ok`. A disabled process, including uid 0, is judged only from the file. The check does not use the network, Binance, or the key, and it does not write. On failure it prints one reason code on stderr and exits 1. It does not print the file. Exit 0 prints nothing.
 
 Exit 0 requires a regular non-symlink file of at most 4096 bytes, the allowlisted fields only, `last_attempt_ms` within `HERMES_ACCOUNT_SNAPSHOT_HEALTH_MAX_AGE_S`, and `last_reason` outside the terminal set. A symlink in any directory component is `symlink`. The age default is 662 seconds (`60 + 2 + 600`: slow interval, jitter rounded up to a second, backoff cap). The catalog range is 62–86400. A timestamp exactly at the limit is healthy. Older than the limit, or in the future, is `stale`. A multi-day ban is stale on purpose.
 
 | Result | Meaning |
 | --- | --- |
 | exit 0 | Fresh non-terminal status (`ok`, `incomplete`, `writer_failed`, `rate_limited`, `clock_skew`) |
-| `config_invalid` | Settings cannot fit a slow cycle. Unhealthy even when the timestamp is new. The marker reason stays `writer_failed`. Later cycles do not refresh the file. |
+| `config_invalid` | Settings cannot fit a slow cycle, or the process is enabled and its effective uid is 0. Unhealthy even when a leftover status file is fresh. A settings mismatch still publishes a marker whose reason stays `writer_failed`, then stops refreshing the status file. An enabled root process writes nothing, including when a status file is already there. |
 | `key_unsafe` | The key is unsafe and the writer has stopped, or a key-audit retry is in progress (timeout, HTTP 5xx, or `-1021`). Unhealthy even when the timestamp is new. A successful retry clears it. |
-| `missing` | No status file. This is also the result while the flag is off, because a disabled writer writes nothing. Effective uid 0, after the flag is on, also writes nothing and stays `missing`. The root check is after the flag gate, so a disabled container still logs `disabled`. |
+| `missing` | No status file. This is also the result while the flag is off, because a disabled writer writes nothing. A disabled container whose effective uid is 0 is unchanged: no file is `missing`, and a leftover fresh file is assessed as usual. The writer still logs `disabled` when the flag is off, including uid 0. |
 | `stale` | `last_attempt_ms` is outside the age window |
 | `bad_path`, `symlink`, `bad_file`, `too_large`, `bad_json`, `bad_document` | The path or the file cannot be trusted |
 
@@ -70,17 +70,17 @@ Nothing in this list is done by the deploy. Each step needs an explicit owner ap
 
 | Step | What | When |
 | --- | --- | --- |
-| E1 | One-off read-only key audit on the VPS. This PR does not add an audit-only command and does not run one. The startup key audit inside the writer runs only after E2. Also confirm the read-key host path is a file (see Read key). | Before R1 |
+| E1 | One-off read-only key audit on the VPS. This PR does not add an audit-only command and does not run one. The startup key audit inside the writer runs only after E2. Also confirm the read-key host path is a regular file, not a directory, before E4 (see Read key). | Before R1 |
 | E2 | Set `HERMES_ACCOUNT_SNAPSHOT_WRITER_ON=true` in the VPS `.env`. | R1 |
 | E3 | Set `HERMES_ACCOUNT_SNAPSHOT_READER_MODE=shadow`. | R2, later PR |
-| E4 | Chown the volume root to `JARVISE_UID` and the shared gid. Defaults `1000:10011`. See below. | After the volume exists, before E5 |
-| E5 | Confirm the read-key path is still a file, then start the single service with the command below. | R1 |
+| E4 | Confirm the read-key host path is a regular file, not a directory. Then chown the volume root to `JARVISE_UID` and the shared gid. Defaults `1000:10011`. See below. | After the volume exists and the host path is a file, before E5 |
+| E5 | Confirm the read-key path is still a regular file, not a directory, then start the single service with the command below. After start, inspect the process as described under that command. | R1 |
 | E6 | Set `HERMES_ACCOUNT_SNAPSHOT_ALERTS_ON=true`. | R2, later PR |
 | E7 | Recreate `jobs` for the read-only mount and `group_add`. A normal deploy of this change does that. The writer stays stopped. | This deploy |
 | E8 | Override a catalog default in `.env` only if needed. Names are `HERMES_` plus the catalog key. | Optional |
 | E9 | Roll back the flag: set E2 false and recreate with the E5 command, or stop the one service: `docker compose -f docker-compose.yml -f docker-compose.prod.yml stop account-snapshot`. Set E3 and E6 false when those later switches are on. Editing `.env` does not change a running container. | If needed |
 
-E4, from `/opt/jarvise`, after the volume exists and before E5. This is not an init container and it is not part of `vps-deploy.sh`.
+E4, from `/opt/jarvise`, after the volume exists, after the host read-key path is a regular file, and before E5. This is not an init container and it is not part of `vps-deploy.sh`.
 
 ```text
 docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile acctsnap run --rm --no-deps --user 0:0 --cap-add CHOWN --entrypoint chown account-snapshot -R 1000:10011 /var/lib/jarvise/account-snapshot
@@ -93,6 +93,14 @@ E5 start command, from `/opt/jarvise`. It names one service. A profile flag with
 ```text
 docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile acctsnap up -d account-snapshot
 ```
+
+After E5, confirm the running process skipped the image entrypoint:
+
+```text
+docker inspect -f '{{.Path}} {{json .Args}}' <writer container>
+```
+
+The output must show `python` with `["-m","jarvise_trader_writer.account_snapshot"]` and must not show `/entrypoint.sh`. Do not use `exec env` or `/proc/1/environ` for this check. Those print secret values, and an exec'd process does not see PID 1's exports.
 
 ## Settings added for compose
 

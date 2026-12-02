@@ -404,3 +404,16 @@ def test_writer_uid_matches_the_secrets_owner_and_mounts_only_the_read_key() -> 
     assert "ACCOUNT_SNAPSHOT_EXPECTED_UID" in doc
     assert "entrypoint: []" in doc
     assert "REDIS_URL" in doc
+    assert "Jobs cannot write because its mount is `:ro`" in doc
+    assert "jobs itself has `cap_drop ALL` and `no-new-privileges`" in doc
+    assert "trade PEM included" in doc
+    assert "File permissions no longer do" in doc
+    assert "0750" in doc and "ST_RDONLY" in doc
+    assert "`up` or `run` (E4)" in doc
+    assert "regular file, not a directory, before E4" in doc
+    assert "docker inspect -f '{{.Path}} {{json .Args}}'" in doc
+    assert '["-m","jarvise_trader_writer.account_snapshot"]' in doc
+    assert "must not show `/entrypoint.sh`" in doc
+    assert "Do not use `exec env` or `/proc/1/environ`" in doc
+    assert "stays `missing`" not in doc
+    assert "effective uid is 0" in doc
