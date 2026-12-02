@@ -215,7 +215,15 @@ def test_bounds_include_the_default_and_enums_allow_it() -> None:
             assert spec.maximum == "23:59"
         elif spec.kind in {"model", "token", "hostport"}:
             assert isinstance(spec.default, str)
-            assert spec.minimum <= len(spec.default) <= spec.maximum
+            assert isinstance(spec.minimum, int)
+            assert isinstance(spec.maximum, int)
+            if spec.key == "ACCOUNT_SNAPSHOT_API_KEY":
+                # Empty means unset. A configured value is still 1–256.
+                assert spec.default == ""
+                assert spec.minimum == 1
+                assert spec.maximum == 256
+            else:
+                assert spec.minimum <= len(spec.default) <= spec.maximum
         elif spec.kind == "path":
             assert isinstance(spec.default, str)
             assert spec.default.startswith("/")

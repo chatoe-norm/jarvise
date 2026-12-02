@@ -137,6 +137,8 @@ def test_catalog_read_key_defaults() -> None:
     assert api.type_name == "str"
     assert api.env == "HERMES_ACCOUNT_SNAPSHOT_API_KEY"
     assert api.secret is True
+    assert api.minimum == 1
+    assert api.maximum == 256
     path = by_key["ACCOUNT_SNAPSHOT_READ_KEY_PATH"]
     assert path.default == _READ_PATH
     assert path.kind == "path"
