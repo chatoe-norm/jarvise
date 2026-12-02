@@ -5,10 +5,12 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import os
 from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
 from tests.jarvise_trader_s4w.test_pr2_writer import Clock, Router, _Fixed, _status, _writer_settings
@@ -53,6 +55,14 @@ def _write_pem(path: Path, key: ed25519.Ed25519PrivateKey | rsa.RSAPrivateKey) -
 def _ed25519_pem(path: Path) -> tuple[Path, ed25519.Ed25519PrivateKey]:
     key = ed25519.Ed25519PrivateKey.generate()
     return _write_pem(path, key), key
+
+
+def _raw_ed25519(key: ed25519.Ed25519PrivateKey) -> bytes:
+    return key.private_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PrivateFormat.Raw,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
 
 
 def _shared_names(folder: Path, pem: Path) -> dict[str, str]:
@@ -168,30 +178,30 @@ def test_writer_signs_with_the_read_key_and_ignores_shared_names(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    pem, key = _ed25519_pem(snap / "read.pem")
-    called = _poison_shared(monkeypatch, pem)
+    writer_pem, writer_key = _ed25519_pem(snap / "read.pem")
+    shared_pem, shared_key = _ed25519_pem(snap / "shared.pem")
+    assert _raw_ed25519(writer_key) != _raw_ed25519(shared_key)
+    called = _poison_shared(monkeypatch, shared_pem)
     headers: list[str] = []
-    environ = _shared_names(snap, pem)
+    environ = _shared_names(snap, shared_pem)
     environ["HERMES_ACCOUNT_SNAPSHOT_API_KEY"] = _KEY
-    environ["HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH"] = str(pem)
+    environ["HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH"] = str(writer_pem)
     service, logs, router = _service(snap, environ)
     auth = service.reader.auth
     assert isinstance(auth, BinanceAuth)
     assert auth.api_key == _KEY
     assert auth.hmac_secret is None
-    assert isinstance(auth.private_key, ed25519.Ed25519PrivateKey)
-    assert auth.private_key.private_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PrivateFormat.Raw,
-        encryption_algorithm=serialization.NoEncryption(),
-    ) == key.private_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PrivateFormat.Raw,
-        encryption_algorithm=serialization.NoEncryption(),
-    )
+    private_key = auth.private_key
+    assert isinstance(private_key, ed25519.Ed25519PrivateKey)
+    assert _raw_ed25519(private_key) == _raw_ed25519(writer_key)
+    assert _raw_ed25519(private_key) != _raw_ed25519(shared_key)
     payload = "timestamp=1&recvWindow=5000"
     signature = sign_payload(auth, payload)
-    auth.private_key.public_key().verify(base64.b64decode(signature), payload.encode("ASCII"))
+    material = payload.encode("ASCII")
+    decoded = base64.b64decode(signature)
+    writer_key.public_key().verify(decoded, material)
+    with pytest.raises(InvalidSignature):
+        shared_key.public_key().verify(decoded, material)
 
     def _request(
         method: str,
@@ -235,7 +245,7 @@ def test_missing_writer_key_ignores_shared_hmac_and_pem(
     _assert_clean(snap, logs, caplog)
 
 
-@pytest.mark.parametrize("kind", ["missing", "directory", "garbage", "rsa", "unreadable"])
+@pytest.mark.parametrize("kind", ["missing", "directory", "garbage", "rsa", "encrypted", "unreadable"])
 def test_bad_pem_is_unhealthy_without_escaping(
     snap: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -256,14 +266,29 @@ def test_bad_pem_is_unhealthy_without_escaping(
     elif kind == "rsa":
         rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         path = _write_pem(target, rsa_key)
-    else:
+    elif kind == "encrypted":
+        encrypted = ed25519.Ed25519PrivateKey.generate()
+        target.write_bytes(
+            encrypted.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.PKCS8,
+                encryption_algorithm=serialization.BestAvailableEncryption(b"pw"),
+            )
+        )
+        path = target
+    elif kind == "unreadable":
+        if os.geteuid() == 0:
+            pytest.skip("root can read a mode-0 file")
         path = _ed25519_pem(target)[0]
         path.chmod(0)
+    else:
+        raise AssertionError(kind)
     shared = _ed25519_pem(snap / "shared.pem")[0]
     called = _poison_shared(monkeypatch, shared)
     environ = _shared_names(snap, shared)
     environ["HERMES_ACCOUNT_SNAPSHOT_API_KEY"] = _KEY
     environ["HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH"] = str(path)
+    assert environ.get("BINANCE_API_PRIVATE_KEY_PASSPHRASE", "") == ""
     try:
         loaded = load_trader_settings(environ, quiet=True)
         assert quiet_auth(lambda: resolve_writer_read_auth(loaded, environ)) is None
@@ -278,6 +303,44 @@ def test_bad_pem_is_unhealthy_without_escaping(
     assert called == []
     _reject(snap, capsys)
     _assert_clean(snap, logs, caplog)
+    if kind == "encrypted":
+        logged = " ".join(logs) + "\n" + caplog.text
+        status_text = (snap / "writer_status.json").read_text(encoding="ascii")
+        assert "pw" not in logged
+        assert "pw" not in status_text
+
+
+@pytest.mark.parametrize("raw_key", ["", " \t"])
+def test_blank_key_id_is_unhealthy_without_escaping(
+    snap: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    raw_key: str,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    pem, _key = _ed25519_pem(snap / "read.pem")
+    shared = _ed25519_pem(snap / "shared.pem")[0]
+    called = _poison_shared(monkeypatch, shared)
+    environ = _shared_names(snap, shared)
+    environ["HERMES_ACCOUNT_SNAPSHOT_API_KEY"] = raw_key
+    environ["HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH"] = str(pem)
+    loaded = load_trader_settings(environ, quiet=True)
+    assert loaded.ACCOUNT_SNAPSHOT_API_KEY == ""
+    assert quiet_auth(lambda: resolve_writer_read_auth(loaded, environ)) is None
+    service, logs, router = _service(snap, environ)
+    assert service.reader.auth is None
+    service.run(max_cycles=2)
+    assert router.calls == []
+    assert logs == ["key_unsafe"]
+    assert called == []
+    _reject(snap, capsys)
+    _assert_clean(snap, logs, caplog)
+    if raw_key != "":
+        logged = " ".join(logs) + "\n" + caplog.text
+        status_text = (snap / "writer_status.json").read_text(encoding="ascii")
+        assert raw_key not in logged
+        assert raw_key not in status_text
 
 
 def test_root_euid_does_not_open_the_read_key(
