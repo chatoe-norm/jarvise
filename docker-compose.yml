@@ -269,9 +269,11 @@ services:
       retries: 10
       start_period: 40s
 
-  # Not started by a deploy. Process uid is WRITER_UID and primary gid is
-  # SHARED_GID, so 0640 files are readable by jobs. WRITER_GID is not the
-  # process group. A fresh volume is root-owned until the approved chown.
+  # Not started by a deploy. entrypoint is empty so /entrypoint.sh does not
+  # export REDIS_URL or QDRANT_URL. JARVISE_PAPER_ONLY stays the image ENV.
+  # Process uid is JARVISE_UID (secrets owner) and primary gid is SHARED_GID.
+  # WRITER_UID and WRITER_GID are not the process ids. A fresh volume is
+  # root-owned until the approved chown. The read key is one file, read-only.
   account-snapshot:
     build:
       context: .
@@ -282,13 +284,14 @@ services:
     image: jarvise-worker:local
     profiles: ["acctsnap"]
     restart: unless-stopped
+    entrypoint: []
     command: ["python", "-m", "jarvise_trader_writer.account_snapshot"]
     networks: [jarvise_net]
     read_only: true
     tmpfs: ["/tmp"]
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
-    user: "${HERMES_ACCOUNT_SNAPSHOT_WRITER_UID:-10010}:${HERMES_ACCOUNT_SNAPSHOT_SHARED_GID:-10011}"
+    user: "${JARVISE_UID:-1000}:${HERMES_ACCOUNT_SNAPSHOT_SHARED_GID:-10011}"
     mem_limit: ${HERMES_ACCOUNT_SNAPSHOT_WRITER_MEM_MB:-128}m
     cpus: ${HERMES_ACCOUNT_SNAPSHOT_WRITER_CPUS:-0.25}
     pids_limit: ${HERMES_ACCOUNT_SNAPSHOT_WRITER_PIDS_LIMIT:-128}
@@ -350,7 +353,10 @@ services:
     volumes:
       - jarvise_account_snapshot:${HERMES_ACCOUNT_SNAPSHOT_DIR:-/var/lib/jarvise/account-snapshot}
       - ./config:/app/config:ro
-      - ./secrets:/opt/jarvise/secrets:ro
+      # One read-key file. Do not mount ./secrets: that directory also holds
+      # the trade-key PEM. The host file must exist before E5; a missing path
+      # is created as a root-owned directory on up. config does not check it.
+      - ${HERMES_ACCOUNT_SNAPSHOT_READ_KEY_FILE:-./secrets/binance-ed25519-prv.pem}:${BINANCE_API_PRIVATE_KEY_PATH:-/opt/jarvise/secrets/binance-ed25519-prv.pem}:ro
     healthcheck:
       test: ["CMD", "python", "-m", "jarvise_trader_writer.healthcheck"]
       interval: ${HERMES_ACCOUNT_SNAPSHOT_HEALTH_INTERVAL_S:-30}s

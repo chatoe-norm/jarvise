@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
+import stat
 from pathlib import Path
 
 import yaml
@@ -104,12 +106,21 @@ _FORBIDDEN = (
     "TELEGRAM_",
     "OPENROUTER_",
     "REDIS_URL",
+    "QDRANT_URL",
     "JARVISE_LIVE_TRADING",
     "JARVISE_QUICK_EXECUTE",
     "JARVISE_ASSIST_",
     "JARVISE_PARTNER_",
     "JARVISE_JOBS_TOKEN",
 )
+_READ_KEY_FILE = "./secrets/binance-ed25519-prv.pem"
+_READ_KEY_CONTAINER = "/opt/jarvise/secrets/binance-ed25519-prv.pem"
+_TRADE_KEY = "binance-trade-ed25519-prv.pem"
+_ENTRY_EXPORT = re.compile(r"(?m)^export\s+([A-Z][A-Z0-9_]*)=")
+_DEPLOY_UID = re.compile(r'^uid="\$\(env_get JARVISE_UID\)"; uid="\$\{uid:-(\d+)\}"', re.M)
+_SECRETS_CHOWN = re.compile(r'^  chown -R "\$uid:\$gid" secrets$', re.M)
+_SECRETS_DIR_MODE = re.compile(r"find secrets -type d -exec chmod 0500 \{\} \+")
+_SECRETS_FILE_MODE = re.compile(r"find secrets -type f -exec chmod 0400 \{\} \+")
 _VALUE = re.compile(r"^\$\{([A-Z][A-Z0-9_]*):-(.*)\}$")
 _BARE_PROFILE = re.compile(r"docker\s+compose\s+--profile(?:=|\s+)(hermes|acctsnap)\s+up\s+-d\s*(#|$)")
 
@@ -131,6 +142,50 @@ def _catalog_default(key: str) -> object:
     return spec.default
 
 
+def _writer() -> dict[str, object]:
+    loaded = _compose()
+    services = loaded["services"]
+    assert isinstance(services, dict)
+    svc = services["account-snapshot"]
+    assert isinstance(svc, dict)
+    return svc
+
+
+def _bind(spec: str) -> tuple[str, str, bool]:
+    """Split ``source:target[:ro]``. Interpolation ``:-`` is not a separator."""
+    readonly = spec.endswith(":ro")
+    body = spec[: -len(":ro")] if readonly else spec
+    masked = body.replace(":-", "\x00")
+    source, sep, target = masked.rpartition(":")
+    assert sep == ":"
+    return source.replace("\x00", ":-"), target.replace("\x00", ":-"), readonly
+
+
+def _default_of(expr: str) -> str:
+    match = _VALUE.fullmatch(expr)
+    assert match is not None
+    return match.group(2)
+
+
+def _fill(expr: str, env: dict[str, str]) -> str:
+    match = _VALUE.fullmatch(expr)
+    assert match is not None
+    value = env.get(match.group(1), "")
+    return value if value else match.group(2)
+
+
+def _read_key_mount(volumes: object) -> str:
+    assert isinstance(volumes, list)
+    matches = [item for item in volumes if isinstance(item, str) and _READ_KEY_FILE in item]
+    assert matches == [
+        "${HERMES_ACCOUNT_SNAPSHOT_READ_KEY_FILE:-"
+        f"{_READ_KEY_FILE}}}"
+        ":${BINANCE_API_PRIVATE_KEY_PATH:-"
+        f"{_READ_KEY_CONTAINER}}}:ro"
+    ]
+    return matches[0]
+
+
 def test_account_snapshot_is_profile_gated_and_hardened() -> None:
     loaded = _compose()
     services = loaded["services"]
@@ -140,6 +195,7 @@ def test_account_snapshot_is_profile_gated_and_hardened() -> None:
     assert svc["profiles"] == ["acctsnap"]
     assert svc["image"] == "jarvise-worker:local"
     assert svc["build"] == services["jobs"]["build"]
+    assert svc["entrypoint"] == []
     assert svc["command"] == ["python", "-m", "jarvise_trader_writer.account_snapshot"]
     assert svc["networks"] == ["jarvise_net"]
     assert svc["read_only"] is True
@@ -150,11 +206,13 @@ def test_account_snapshot_is_profile_gated_and_hardened() -> None:
     assert "ports" not in svc
     assert "env_file" not in svc
     assert "depends_on" not in svc
-    uid = _catalog_default("ACCOUNT_SNAPSHOT_WRITER_UID")
+    deploy_uid = _DEPLOY_UID.search(DEPLOY.read_text(encoding="utf-8"))
+    assert deploy_uid is not None
     shared = _catalog_default("ACCOUNT_SNAPSHOT_SHARED_GID")
     assert svc["user"] == (
-        f"${{HERMES_ACCOUNT_SNAPSHOT_WRITER_UID:-{uid}}}:${{HERMES_ACCOUNT_SNAPSHOT_SHARED_GID:-{shared}}}"
+        f"${{JARVISE_UID:-{deploy_uid.group(1)}}}:${{HERMES_ACCOUNT_SNAPSHOT_SHARED_GID:-{shared}}}"
     )
+    assert "WRITER_UID" not in str(svc["user"])
     assert "WRITER_GID" not in str(svc["user"])
     assert (
         svc["mem_limit"]
@@ -240,8 +298,11 @@ def test_snapshot_volume_is_private_and_jobs_mounts_it_read_only() -> None:
     assert f"jarvise_account_snapshot:{target}" in writer
     assert f"jarvise_account_snapshot:{target}:ro" in jobs
     assert "./config:/app/config:ro" in writer
-    assert "./secrets:/opt/jarvise/secrets:ro" in writer
+    assert "./secrets:/opt/jarvise/secrets:ro" not in writer
     assert all(not str(item).startswith("./data") for item in writer)
+    assert all(not str(item).startswith("./secrets:") for item in writer)
+    read_key = _read_key_mount(writer)
+    assert read_key.endswith(":ro")
     assert services["jobs"]["group_add"] == ["${HERMES_ACCOUNT_SNAPSHOT_SHARED_GID:-10011}"]
     for name, body in services.items():
         assert isinstance(body, dict)
@@ -270,3 +331,76 @@ def test_other_services_and_deploy_do_not_select_the_writer() -> None:
         assert "acctsnap" not in deploy
         assert "--profile" not in deploy
         assert _BARE_PROFILE.search(deploy) is None
+
+
+def test_writer_entrypoint_does_not_export_redis_or_qdrant() -> None:
+    """The image entrypoint exports REDIS_URL and QDRANT_URL. This service skips it."""
+    script = (ROOT / "infra" / "docker" / "worker-entrypoint.sh").read_text(encoding="utf-8")
+    exported = set(_ENTRY_EXPORT.findall(script))
+    assert {"JARVISE_PAPER_ONLY", "REDIS_URL", "QDRANT_URL"} <= exported
+    image = (ROOT / "infra" / "docker" / "Dockerfile.worker").read_text(encoding="utf-8")
+    assert "JARVISE_PAPER_ONLY=true" in image
+    assert 'ENTRYPOINT ["/entrypoint.sh"]' in image
+    svc = _writer()
+    # An inherited or script entrypoint would put every exported name in the process.
+    assert "entrypoint" in svc
+    assert svc["entrypoint"] == []
+    assert "entrypoint.sh" not in json.dumps(svc["entrypoint"])
+    joined = "\n".join(item for item in svc["environment"] if isinstance(item, str))
+    for name in exported:
+        assert name not in json.dumps(svc["entrypoint"])
+        assert name not in joined
+
+
+def test_writer_uid_matches_the_secrets_owner_and_mounts_only_the_read_key() -> None:
+    """0500/0400 are owner-read. The writer uid is that owner, so it can read the PEM."""
+    deploy = DEPLOY.read_text(encoding="utf-8")
+    uid_match = _DEPLOY_UID.search(deploy)
+    assert uid_match is not None
+    assert _SECRETS_CHOWN.search(deploy) is not None
+    assert _SECRETS_DIR_MODE.search(deploy) is not None
+    assert _SECRETS_FILE_MODE.search(deploy) is not None
+    dir_mode = 0o500
+    file_mode = 0o400
+    assert stat.S_IMODE(dir_mode) & stat.S_IRUSR
+    assert stat.S_IMODE(dir_mode) & stat.S_IXUSR
+    assert stat.S_IMODE(file_mode) & stat.S_IRUSR
+    assert stat.S_IMODE(dir_mode) & 0o077 == 0
+    assert stat.S_IMODE(file_mode) & 0o077 == 0
+    svc = _writer()
+    shared = _catalog_default("ACCOUNT_SNAPSHOT_SHARED_GID")
+    assert svc["user"] == (
+        f"${{JARVISE_UID:-{uid_match.group(1)}}}:${{HERMES_ACCOUNT_SNAPSHOT_SHARED_GID:-{shared}}}"
+    )
+    volumes = svc["volumes"]
+    assert isinstance(volumes, list)
+    for item in volumes:
+        assert isinstance(item, str)
+        source, _target, _readonly = _bind(item)
+        assert source != "./secrets"
+        assert _TRADE_KEY not in item
+        assert "BINANCE_TRADE_PRIVATE_KEY" not in item
+    mount = _read_key_mount(volumes)
+    source, target, readonly = _bind(mount)
+    assert readonly is True
+    assert _default_of(source) == _READ_KEY_FILE
+    assert _default_of(target) == _READ_KEY_CONTAINER
+    assert not _default_of(source).endswith("/")
+    produced = {"BINANCE_API_PRIVATE_KEY_PATH": _READ_KEY_CONTAINER}
+    assert _fill(target, produced) == _READ_KEY_CONTAINER
+    assert _fill("${BINANCE_API_PRIVATE_KEY_PATH:-}", produced) == _READ_KEY_CONTAINER
+    env = svc["environment"]
+    assert isinstance(env, list)
+    path_row = next(item for item in env if str(item).startswith("BINANCE_API_PRIVATE_KEY_PATH="))
+    assert path_row == "BINANCE_API_PRIVATE_KEY_PATH=${BINANCE_API_PRIVATE_KEY_PATH:-}"
+    names = {item.key for item in settings_catalog()}
+    assert "ACCOUNT_SNAPSHOT_READ_KEY_FILE" not in names
+    doc = (ROOT / "docs" / "ops" / "hermes-account-snapshot.md").read_text(encoding="utf-8")
+    assert "JARVISE_UID" in doc
+    assert "0500" in doc and "0400" in doc
+    assert "owner-read" in doc
+    assert _READ_KEY_FILE in doc
+    assert "root-owned directory" in doc
+    assert "ACCOUNT_SNAPSHOT_EXPECTED_UID" in doc
+    assert "entrypoint: []" in doc
+    assert "REDIS_URL" in doc

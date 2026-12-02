@@ -1133,8 +1133,10 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         65534,
         "uid",
         note=(
-            "Unix uid of the account-snapshot process. Compose sets "
-            "user to this uid and ACCOUNT_SNAPSHOT_SHARED_GID."
+            "Recorded writer uid. Compose does not interpolate it. The process "
+            "uid is JARVISE_UID (default 1000), the secrets owner from "
+            "vps-deploy.sh, so the writer can read the read-key PEM. It shares "
+            "that uid with jobs. The primary gid is ACCOUNT_SNAPSHOT_SHARED_GID."
         ),
     ),
     _int(
@@ -1144,9 +1146,10 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         65534,
         "gid",
         note=(
-            "Recorded writer gid. Compose does not use it as the process gid. "
-            "The process primary gid is ACCOUNT_SNAPSHOT_SHARED_GID, because the "
-            "writer never chgrp and new 0640 files inherit the primary gid."
+            "Recorded writer gid. Compose does not interpolate it and it is not "
+            "the process gid. The process user is JARVISE_UID and "
+            "ACCOUNT_SNAPSHOT_SHARED_GID. The writer never chgrp, so new 0640 "
+            "files inherit that primary gid."
         ),
     ),
     _int(
@@ -1334,7 +1337,8 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         note=(
             "Primary gid of the account-snapshot process and the jobs "
             "supplementary group. Directory mode 0750 and file mode 0640 let "
-            "jobs read and keep the directory not writable by jobs."
+            "that group read. Jobs shares JARVISE_UID, so the owner-write bit "
+            "is waived only because jobs mounts the volume read-only."
         ),
     ),
     _int(
