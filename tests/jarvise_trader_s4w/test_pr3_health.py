@@ -193,9 +193,15 @@ def test_age_and_dir_env_fall_back_without_printing(snap: Path, capsys: pytest.C
 
 def test_stat_failure_is_unhealthy(snap: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write(snap)
+    real_fstat = os.fstat
+    wanted = (snap / STATUS_NAME).stat()
+    identity = (wanted.st_dev, wanted.st_ino)
 
-    def _boom(_fd: int) -> os.stat_result:
-        raise OSError("stat")
+    def _boom(fd: int) -> os.stat_result:
+        info = real_fstat(fd)
+        if (info.st_dev, info.st_ino) == identity:
+            raise OSError("stat")
+        return info
 
     monkeypatch.setattr(os, "fstat", _boom)
     assert assess(snap, _NOW, DEFAULT_MAX_AGE_S) == "bad_file"
