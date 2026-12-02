@@ -1453,7 +1453,10 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         1,
         90,
         "days",
-        note="Minimum span of shadow rows before the report day gate passes.",
+        note=(
+            "Minimum credited days before the report day gate passes. "
+            "Credit is the sum of capped gaps after an assessed loaded snapshot."
+        ),
     ),
     _float(
         "ACCOUNT_SNAPSHOT_OK_RATIO_MIN",
@@ -1491,7 +1494,8 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         3600,
         "seconds",
         note=(
-            "Cap the gap credited between shadow runs. A longer gap does not count as extra position-minutes."
+            "Cap one gap credited between shadow runs. A longer gap adds neither "
+            "position-minutes nor day-gate credit."
         ),
     ),
     _float(
