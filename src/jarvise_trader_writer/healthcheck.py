@@ -9,10 +9,12 @@ regular non-symlink file of sane size, its fields are the status allowlist,
 ``config_invalid`` and ``key_unsafe`` are terminal: the writer publishes
 them and then stops refreshing the file. A missing file is unhealthy. The
 writer does not create one while ``ACCOUNT_SNAPSHOT_WRITER_ON`` is false, so
-a started-but-dormant container stays unhealthy. A process with effective
-uid 0 also writes nothing after the flag is on, so the same ``missing``
-result applies. The service is in the ``acctsnap`` profile and is not
-started while dormant.
+a started-but-dormant container stays unhealthy. An enabled process whose
+effective uid is 0 is ``config_invalid`` before any status file is read,
+including when a leftover fresh file is present. A disabled process is
+assessed from the file, so uid 0 with the flag off is ``missing`` only when
+there is no file. The healthcheck writes nothing either way. The service is
+in the ``acctsnap`` profile and is not started while dormant.
 
 Every directory component is opened through a dir fd with ``O_NOFOLLOW``.
 A symlink in any component, including an ancestor, is ``symlink``.
@@ -34,6 +36,11 @@ from pathlib import Path
 
 DIR_ENV = "HERMES_ACCOUNT_SNAPSHOT_DIR"
 AGE_ENV = "HERMES_ACCOUNT_SNAPSHOT_HEALTH_MAX_AGE_S"
+WRITER_ON_ENV = "HERMES_ACCOUNT_SNAPSHOT_WRITER_ON"
+# Catalog bool tokens (jarvise_trader.settings). Duplicated so this module
+# stays stdlib-only and does not import the catalog.
+_TRUE = frozenset({"1", "true", "yes", "t"})
+_FALSE = frozenset({"0", "false", "no", "f"})
 DEFAULT_DIR = "/var/lib/jarvise/account-snapshot"
 # Slow interval 60s + jitter 2s + backoff cap 600s. Kept equal to the catalog.
 DEFAULT_MAX_AGE_S = 662
@@ -108,9 +115,44 @@ def assess(directory: Path, now_ms: int, age_s: int) -> str | None:
     return None
 
 
-def main(env: Mapping[str, str] | None = None, now_ms: int | None = None) -> int:
-    """Exit 0 when the status file is healthy. Prints one reason code otherwise."""
+def _writer_enabled(env: Mapping[str, str]) -> bool:
+    """Whether an enabled-root healthcheck must refuse before reading status.
+
+    Missing and blank match the catalog default (off). True and false tokens
+    match catalog bool parsing, after strip and case fold. Any other value is
+    on, so a root process fails closed instead of trusting a leftover file.
+    A non-root process does not use this result.
+    """
+    if WRITER_ON_ENV not in env:
+        return False
+    raw = env[WRITER_ON_ENV]
+    if not isinstance(raw, str):
+        return True
+    text = raw.strip().lower()
+    if text in _TRUE:
+        return True
+    if text == "" or text in _FALSE:
+        return False
+    return True
+
+
+def main(
+    env: Mapping[str, str] | None = None,
+    now_ms: int | None = None,
+    euid: int | None = None,
+) -> int:
+    """Exit 0 when the status file is healthy. Prints one reason code otherwise.
+
+    ``euid`` defaults to ``os.geteuid``. Effective uid 0 with the writer flag
+    on (or an unparseable flag) is ``config_invalid`` and does not read the
+    status file. A disabled flag keeps today's file assessment, including
+    when the uid is 0.
+    """
     names: Mapping[str, str] = os.environ if env is None else env
+    effective = os.geteuid() if euid is None else euid
+    if effective == 0 and _writer_enabled(names):
+        print("config_invalid", file=sys.stderr)
+        return 1
     folder = snapshot_dir(names)
     if folder is None:
         print("bad_path", file=sys.stderr)

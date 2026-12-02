@@ -1110,6 +1110,38 @@ def test_nonzero_euid_still_publishes(tmp_path: Path) -> None:
     assert "config_invalid" not in logs
 
 
+def test_root_euid_leaves_a_preexisting_status_file_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _resolve() -> None:
+        raise AssertionError("resolve")
+
+    monkeypatch.setattr("jarvise_trader_writer.account_snapshot.resolve_binance_auth", _resolve)
+    status = tmp_path / "writer_status.json"
+    payload = b'{"last_reason":"ok"}\n'
+    status.write_bytes(payload)
+    before_mtime = status.stat().st_mtime_ns
+    before_names = sorted(path.name for path in tmp_path.iterdir())
+    logs: list[str] = []
+    router = Router()
+    service = build_service(
+        settings=_writer_settings(tmp_path),
+        transport=router,
+        clock=Frozen(),
+        monotonic=Frozen(),
+        sleep=lambda _seconds: None,
+        rng=_Fixed(0),
+        log=logs.append,
+        euid=0,
+    )
+    service.run(max_cycles=2)
+    assert logs == ["config_invalid"]
+    assert router.calls == []
+    assert status.read_bytes() == payload
+    assert status.stat().st_mtime_ns == before_mtime
+    assert sorted(path.name for path in tmp_path.iterdir()) == before_names
+
+
 def test_root_build_does_not_resolve_the_read_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def _resolve() -> None:
         raise AssertionError("resolve")

@@ -6,8 +6,9 @@ is omitted. The book is published only when the PR-1 builder seals one.
 Effective uid 0 is refused after ``ACCOUNT_SNAPSHOT_WRITER_ON`` is checked.
 The process logs ``config_invalid`` once, writes no file, and does not
 resolve the read key. A disabled flag still logs ``disabled``, including
-when the uid is 0, so dormancy is unchanged. A missing status file is how
-the healthcheck reports the root refusal.
+when the uid is 0, so dormancy is unchanged. The healthcheck reports
+``config_invalid`` for an enabled root process before it reads a status
+file. A disabled root process is assessed from the file.
 """
 
 from __future__ import annotations
@@ -219,7 +220,8 @@ class WriterService:
         if self._config_bad:
             return
         # After the flag gate so a disabled container still logs disabled.
-        # Root writes no marker and no status. A missing status file is unhealthy.
+        # Root writes no marker and no status. Health reports config_invalid
+        # for this case before it reads a leftover status file.
         if self._euid == 0:
             self._config_bad = True
             self._log("config_invalid")

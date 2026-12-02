@@ -18,6 +18,7 @@ from jarvise_trader_writer.healthcheck import (
     MAX_STATUS_BYTES,
     MIN_MAX_AGE_S,
     STATUS_NAME,
+    WRITER_ON_ENV,
     assess,
     main,
     max_age_s,
@@ -218,6 +219,63 @@ def test_config_invalid_writer_stays_unhealthy(snap: Path, capsys: pytest.Captur
     assert captured.err.strip() == "config_invalid"
     assert captured.out == ""
     assert "balance" not in captured.err
+
+
+def _freeze(folder: Path) -> tuple[bytes, int, list[str]]:
+    path = folder / STATUS_NAME
+    return path.read_bytes(), path.stat().st_mtime_ns, sorted(item.name for item in folder.iterdir())
+
+
+def test_enabled_root_rejects_a_fresh_status_without_writing(
+    snap: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A leftover ok file must not keep an enabled root process healthy."""
+    _write(snap)
+    before = _freeze(snap)
+    env = {DIR_ENV: str(snap), WRITER_ON_ENV: "true"}
+    code = main(env, now_ms=_NOW, euid=0)
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.err.strip() == "config_invalid"
+    assert captured.out == ""
+    assert _freeze(snap) == before
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    assert main(env, now_ms=_NOW) == 1
+    assert capsys.readouterr().err.strip() == "config_invalid"
+    assert _freeze(snap) == before
+    for flag in ("TRUE", "1", "yes", "t", " yes ", "on", "enabled"):
+        assert main({DIR_ENV: str(snap), WRITER_ON_ENV: flag}, now_ms=_NOW, euid=0) == 1
+        assert capsys.readouterr().err.strip() == "config_invalid"
+        assert _freeze(snap) == before
+
+
+def test_disabled_root_keeps_todays_file_assessment(snap: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Flag off does not become the new root refusal, with or without a file."""
+    env = {DIR_ENV: str(snap), WRITER_ON_ENV: "false"}
+    assert main(env, now_ms=_NOW, euid=0) == 1
+    assert capsys.readouterr().err.strip() == "missing"
+    _write(snap)
+    before = _freeze(snap)
+    assert main(env, now_ms=_NOW, euid=0) == 0
+    assert capsys.readouterr().err == ""
+    assert _freeze(snap) == before
+    for flag in ("FALSE", "0", "no", "f", " false ", ""):
+        assert main({DIR_ENV: str(snap), WRITER_ON_ENV: flag}, now_ms=_NOW, euid=0) == 0
+        assert capsys.readouterr().err == ""
+    assert main({DIR_ENV: str(snap)}, now_ms=_NOW, euid=0) == 0
+    assert _freeze(snap) == before
+
+
+def test_nonzero_euid_with_a_fresh_ok_stays_healthy(snap: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _write(snap)
+    before = _freeze(snap)
+    env = {DIR_ENV: str(snap), WRITER_ON_ENV: "true"}
+    assert main(env, now_ms=_NOW, euid=1000) == 0
+    assert capsys.readouterr().err == ""
+    assert main({DIR_ENV: str(snap), WRITER_ON_ENV: "on"}, now_ms=_NOW, euid=1000) == 0
+    assert _freeze(snap) == before
 
 
 def test_disabled_writer_has_no_status_file(snap: Path) -> None:
