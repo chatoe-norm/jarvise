@@ -2,6 +2,12 @@
 
 The process uses no Redis, no database, and no Telegram. A failed section
 is omitted. The book is published only when the PR-1 builder seals one.
+
+Effective uid 0 is refused after ``ACCOUNT_SNAPSHOT_WRITER_ON`` is checked.
+The process logs ``config_invalid`` once, writes no file, and does not
+resolve the read key. A disabled flag still logs ``disabled``, including
+when the uid is 0, so dormancy is unchanged. A missing status file is how
+the healthcheck reports the root refusal.
 """
 
 from __future__ import annotations
@@ -143,6 +149,7 @@ class WriterService:
         rng: object,
         log: Callable[[str], None],
         environ: Mapping[str, str],
+        euid: int | None = None,
     ) -> None:
         self._settings = settings
         self._clock = clock
@@ -151,6 +158,7 @@ class WriterService:
         self._rng = rng
         self._log = log
         self._environ = environ
+        self._euid = os.geteuid() if euid is None else euid
         self._reader = SnapshotReader(
             auth=auth,
             settings=settings,
@@ -209,6 +217,12 @@ class WriterService:
                 self._told_disabled = True
             return
         if self._config_bad:
+            return
+        # After the flag gate so a disabled container still logs disabled.
+        # Root writes no marker and no status. A missing status file is unhealthy.
+        if self._euid == 0:
+            self._config_bad = True
+            self._log("config_invalid")
             return
         wall, mono = self._sample_clocks()
         self._note_step(wall, mono)

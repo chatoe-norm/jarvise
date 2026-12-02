@@ -36,11 +36,14 @@ def build_service(
     rng: object = _MISSING,
     log: Callable[[str], None] | None = None,
     environ: Mapping[str, str] | None = None,
+    euid: int | None = None,
 ) -> WriterService:
+    effective = os.geteuid() if euid is None else euid
     names = os.environ if environ is None else environ
     loaded = load_trader_settings(names, quiet=True) if settings is None else settings
     if auth is _MISSING:
-        resolved: BinanceAuth | None = quiet_auth(resolve_binance_auth)
+        # Root must not open the PEM. cycle() then refuses before any fetch.
+        resolved = None if effective == 0 else quiet_auth(resolve_binance_auth)
     else:
         resolved = cast(BinanceAuth | None, auth)
     used_transport = HttpxGetTransport() if transport is _MISSING else transport
@@ -54,6 +57,7 @@ def build_service(
         rng=random.Random() if rng is _MISSING else rng,
         log=_stderr if log is None else log,
         environ=names,
+        euid=effective,
     )
 
 
