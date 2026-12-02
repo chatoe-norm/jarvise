@@ -465,3 +465,10 @@ def test_writer_uid_matches_the_secrets_owner_and_mounts_only_the_read_key() -> 
     assert "Do not use `exec env` or `/proc/1/environ`" in doc
     assert "stays `missing`" not in doc
     assert "effective uid is 0" in doc
+    assert "HERMES_ACCOUNT_SNAPSHOT_API_KEY" in doc
+    assert "HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH" in doc
+    assert _READ_KEY_CONTAINER in doc
+    assert "Do not set `BINANCE_API_KEY`, `BINANCE_API_SECRET`, or `BINANCE_API_PRIVATE_KEY_PATH`" in doc
+    assert "The writer ignores all three even when they are set." in doc
+    assert "E3 sets the reader mode and does not set the read key." in doc
+    assert f"`{_catalog_default('ACCOUNT_SNAPSHOT_READ_KEY_PATH')}`" in doc
