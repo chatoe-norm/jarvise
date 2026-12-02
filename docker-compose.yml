@@ -355,9 +355,7 @@ services:
       # One read-key file. Do not mount ./secrets: that directory also holds
       # the trade-key PEM. The host file must exist before E5; a missing path
       # is created as a root-owned directory on up. config does not check it.
-      # The process opens HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH. Leave
-      # BINANCE_API_PRIVATE_KEY_PATH unset so this target stays the default.
-      - ${HERMES_ACCOUNT_SNAPSHOT_READ_KEY_FILE:-./secrets/binance-ed25519-prv.pem}:${BINANCE_API_PRIVATE_KEY_PATH:-/opt/jarvise/secrets/binance-ed25519-prv.pem}:ro
+      - ${HERMES_ACCOUNT_SNAPSHOT_READ_KEY_FILE:-./secrets/binance-ed25519-prv.pem}:${HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH:-/opt/jarvise/secrets/binance-ed25519-prv.pem}:ro
     healthcheck:
       test: ["CMD", "python", "-m", "jarvise_trader_writer.healthcheck"]
       interval: ${HERMES_ACCOUNT_SNAPSHOT_HEALTH_INTERVAL_S:-30}s

@@ -6,7 +6,6 @@ import hashlib
 import json
 import re
 import stat
-import subprocess
 from pathlib import Path
 
 import yaml
@@ -32,6 +31,8 @@ _UNCHANGED = (
     "hermes-ingest",
 )
 _UNCHANGED_SHA = "db75c11e7293d2fca3e1d1a2423093425f77dbbb08da96435445a3ce290ae2cc"
+# jobs, web, worker environment blocks at 3ec49cd, joined like _UNCHANGED_SHA.
+_JOBS_WEB_WORKER_ENV_SHA = "72dae7c9cbd74fa4c4ee56ef02fe62e91282dcdfe1af5a5d64d5cac52a200b90"
 _NETWORKS_SHA = "4039ae4b5346282c468311f5df91d9a57b394aab7b6a60aff55c4052a37910c5"
 _JOBS_HEALTH = (
     "    healthcheck:\n"
@@ -187,7 +188,7 @@ def _read_key_mount(volumes: object) -> str:
     assert matches == [
         "${HERMES_ACCOUNT_SNAPSHOT_READ_KEY_FILE:-"
         f"{_READ_KEY_FILE}}}"
-        ":${BINANCE_API_PRIVATE_KEY_PATH:-"
+        ":${HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH:-"
         f"{_READ_KEY_CONTAINER}}}:ro"
     ]
     return matches[0]
@@ -341,17 +342,13 @@ def _environment_block(text: str, service: str) -> str:
     return "".join(lines[start:end])
 
 
-def test_jobs_web_worker_env_matches_origin_main() -> None:
-    """Shared services keep the HMAC key env. Only account-snapshot changed."""
-    main_text = subprocess.check_output(
-        ["git", "show", "origin/main:docker-compose.yml"],
-        cwd=ROOT,
-        text=True,
-    )
+def test_jobs_web_worker_env_unchanged() -> None:
+    """Jobs, web, and worker environment blocks stay at base 3ec49cd."""
     current = COMPOSE.read_text(encoding="utf-8")
-    for name in ("jobs", "web", "worker"):
-        block = _environment_block(current, name)
-        assert block == _environment_block(main_text, name)
+    blocks = [_environment_block(current, name) for name in ("jobs", "web", "worker")]
+    blob = "\n".join(blocks)
+    assert hashlib.sha256(blob.encode()).hexdigest() == _JOBS_WEB_WORKER_ENV_SHA
+    for block in blocks:
         for shared in _SHARED_BINANCE:
             assert f"{shared}=${{{shared}:-}}" in block
 
@@ -423,15 +420,17 @@ def test_writer_uid_matches_the_secrets_owner_and_mounts_only_the_read_key() -> 
         assert source != "./secrets"
         assert _TRADE_KEY not in item
         assert "BINANCE_TRADE_PRIVATE_KEY" not in item
+    text = COMPOSE.read_text(encoding="utf-8")
+    assert "BINANCE_API_PRIVATE_KEY_PATH" not in _service_block(text, "account-snapshot")
     mount = _read_key_mount(volumes)
     source, target, readonly = _bind(mount)
     assert readonly is True
+    assert "HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH" in target
     assert _default_of(source) == _READ_KEY_FILE
     assert _default_of(target) == _READ_KEY_CONTAINER
+    assert _fill(target, {}) == _READ_KEY_CONTAINER
+    assert _fill(target, {"HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH": "/tmp/other.pem"}) == "/tmp/other.pem"
     assert not _default_of(source).endswith("/")
-    produced = {"BINANCE_API_PRIVATE_KEY_PATH": _READ_KEY_CONTAINER}
-    assert _fill(target, produced) == _READ_KEY_CONTAINER
-    assert _fill("${BINANCE_API_PRIVATE_KEY_PATH:-}", produced) == _READ_KEY_CONTAINER
     env = svc["environment"]
     assert isinstance(env, list)
     path_row = next(item for item in env if str(item).startswith("HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH="))
