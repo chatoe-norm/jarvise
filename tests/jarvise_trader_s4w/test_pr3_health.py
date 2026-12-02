@@ -1,0 +1,198 @@
+"""Healthcheck for the account-snapshot writer. Files in tmp_path only."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+from tests.jarvise_trader_s4w.test_pr2_writer import Router, _service, _status
+
+from jarvise_trader.catalog import settings_catalog
+from jarvise_trader_writer.healthcheck import (
+    AGE_ENV,
+    DEFAULT_MAX_AGE_S,
+    DIR_ENV,
+    MAX_MAX_AGE_S,
+    MAX_STATUS_BYTES,
+    MIN_MAX_AGE_S,
+    STATUS_NAME,
+    assess,
+    main,
+    max_age_s,
+    snapshot_dir,
+)
+
+_NOW = 1_700_000_000_000
+_SECRET = "super-secret-token"
+
+
+def _write(folder: Path, **overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "consecutive_failures": 0,
+        "last_attempt_ms": _NOW,
+        "last_ok_ms": _NOW,
+        "last_reason": "ok",
+        "used_weight_1m": 10,
+    }
+    payload.update(overrides)
+    (folder / STATUS_NAME).write_text(json.dumps(payload), encoding="ascii")
+    return payload
+
+
+def _catalog() -> dict[str, object]:
+    return {spec.key: spec for spec in settings_catalog()}
+
+
+def test_health_max_age_matches_the_slow_cycle_and_backoff() -> None:
+    catalog = _catalog()
+    write_s = catalog["ACCOUNT_SNAPSHOT_WRITE_INTERVAL_S"].default
+    jitter_ms = catalog["ACCOUNT_SNAPSHOT_JITTER_MS"].default
+    backoff_s = catalog["ACCOUNT_SNAPSHOT_BACKOFF_MAX_S"].default
+    assert isinstance(write_s, int)
+    assert isinstance(jitter_ms, int)
+    assert isinstance(backoff_s, int)
+    expected = write_s + (jitter_ms + 999) // 1000 + backoff_s
+    spec = catalog["ACCOUNT_SNAPSHOT_HEALTH_MAX_AGE_S"]
+    assert spec.default == expected == DEFAULT_MAX_AGE_S == 662
+    assert spec.minimum == MIN_MAX_AGE_S
+    assert spec.maximum == MAX_MAX_AGE_S
+    assert spec.env == AGE_ENV
+
+
+def test_fresh_ok_null_weight_and_nonterminal_reasons_are_healthy(tmp_path: Path) -> None:
+    _write(tmp_path, last_ok_ms=None, used_weight_1m=None)
+    assert assess(tmp_path, _NOW, DEFAULT_MAX_AGE_S) is None
+    assert assess(tmp_path, _NOW + DEFAULT_MAX_AGE_S * 1000, DEFAULT_MAX_AGE_S) is None
+    for reason in ("writer_failed", "rate_limited", "clock_skew", "incomplete"):
+        _write(tmp_path, last_reason=reason, consecutive_failures=2)
+        assert assess(tmp_path, _NOW, DEFAULT_MAX_AGE_S) is None
+
+
+def test_stale_future_and_terminal_reasons(tmp_path: Path) -> None:
+    _write(tmp_path)
+    assert assess(tmp_path, _NOW + DEFAULT_MAX_AGE_S * 1000 + 1, DEFAULT_MAX_AGE_S) == "stale"
+    assert assess(tmp_path, _NOW - 1, DEFAULT_MAX_AGE_S) == "stale"
+    _write(tmp_path, last_reason="key_unsafe")
+    assert assess(tmp_path, _NOW, DEFAULT_MAX_AGE_S) == "key_unsafe"
+    _write(tmp_path, last_reason="config_invalid")
+    assert assess(tmp_path, _NOW, DEFAULT_MAX_AGE_S) == "config_invalid"
+
+
+def test_missing_symlink_and_non_regular_files(tmp_path: Path) -> None:
+    assert assess(tmp_path / "absent", _NOW, DEFAULT_MAX_AGE_S) == "missing"
+    assert assess(tmp_path, _NOW, DEFAULT_MAX_AGE_S) == "missing"
+    folder = tmp_path / "book"
+    folder.mkdir()
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}", encoding="ascii")
+    (folder / STATUS_NAME).symlink_to(outside)
+    assert assess(folder, _NOW, DEFAULT_MAX_AGE_S) == "symlink"
+    (folder / STATUS_NAME).unlink()
+    (folder / STATUS_NAME).mkdir()
+    assert assess(folder, _NOW, DEFAULT_MAX_AGE_S) == "bad_file"
+    linked = tmp_path / "linked"
+    linked.symlink_to(folder, target_is_directory=True)
+    assert assess(linked, _NOW, DEFAULT_MAX_AGE_S) == "symlink"
+    fifo = tmp_path / "fifo"
+    fifo.mkdir()
+    os.mkfifo(fifo / STATUS_NAME)
+    assert assess(fifo, _NOW, DEFAULT_MAX_AGE_S) == "bad_file"
+
+
+def test_bad_documents_do_not_echo_the_body(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / STATUS_NAME).write_text("{", encoding="ascii")
+    assert assess(tmp_path, _NOW, DEFAULT_MAX_AGE_S) == "bad_json"
+    (tmp_path / STATUS_NAME).write_bytes(b"\xef\xbb\xbf{}")
+    assert assess(tmp_path, _NOW, DEFAULT_MAX_AGE_S) == "bad_json"
+    (tmp_path / STATUS_NAME).write_text('{"last_reason": NaN}', encoding="ascii")
+    assert assess(tmp_path, _NOW, DEFAULT_MAX_AGE_S) == "bad_json"
+    duplicated = (
+        '{"consecutive_failures":0,"consecutive_failures":1,'
+        '"last_attempt_ms":1,"last_ok_ms":1,"last_reason":"ok","used_weight_1m":1}'
+    )
+    (tmp_path / STATUS_NAME).write_text(duplicated, encoding="ascii")
+    assert assess(tmp_path, _NOW, DEFAULT_MAX_AGE_S) == "bad_document"
+    _write(tmp_path, extra=_SECRET)
+    assert assess(tmp_path, _NOW, DEFAULT_MAX_AGE_S) == "bad_document"
+    _write(tmp_path, last_reason=_SECRET)
+    assert main({DIR_ENV: str(tmp_path)}, now_ms=_NOW) == 1
+    captured = capsys.readouterr()
+    assert captured.err.strip() == "bad_document"
+    assert _SECRET not in captured.err
+    assert _SECRET not in captured.out
+    _write(tmp_path, last_attempt_ms=True)
+    assert assess(tmp_path, _NOW, DEFAULT_MAX_AGE_S) == "bad_document"
+    _write(tmp_path, consecutive_failures=-1)
+    assert assess(tmp_path, _NOW, DEFAULT_MAX_AGE_S) == "bad_document"
+    _write(tmp_path, used_weight_1m=1.5)
+    assert assess(tmp_path, _NOW, DEFAULT_MAX_AGE_S) == "bad_document"
+    _write(tmp_path, last_ok_ms=-1)
+    assert assess(tmp_path, _NOW, DEFAULT_MAX_AGE_S) == "bad_document"
+    _write(tmp_path, last_reason="")
+    assert assess(tmp_path, _NOW, DEFAULT_MAX_AGE_S) == "bad_document"
+    (tmp_path / STATUS_NAME).write_bytes(b"x" * (MAX_STATUS_BYTES + 1))
+    assert assess(tmp_path, _NOW, DEFAULT_MAX_AGE_S) == "too_large"
+
+
+def test_age_and_dir_env_fall_back_without_printing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert snapshot_dir({}) == Path("/var/lib/jarvise/account-snapshot")
+    assert snapshot_dir({DIR_ENV: "relative/book"}) is None
+    assert snapshot_dir({DIR_ENV: "/tmp/book/../escape"}) is None
+    assert max_age_s({}) == DEFAULT_MAX_AGE_S
+    assert max_age_s({AGE_ENV: ""}) == DEFAULT_MAX_AGE_S
+    assert max_age_s({AGE_ENV: "nope"}) == DEFAULT_MAX_AGE_S
+    assert max_age_s({AGE_ENV: "1"}) == DEFAULT_MAX_AGE_S
+    assert max_age_s({AGE_ENV: "62"}) == 62
+    _write(tmp_path)
+    assert main({DIR_ENV: "data/hermes", AGE_ENV: _SECRET}, now_ms=_NOW) == 1
+    captured = capsys.readouterr()
+    assert captured.err.strip() == "bad_path"
+    assert _SECRET not in captured.err
+    assert main({DIR_ENV: str(tmp_path), AGE_ENV: "662"}, now_ms=_NOW) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_stat_failure_is_unhealthy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write(tmp_path)
+
+    def _boom(_fd: int) -> os.stat_result:
+        raise OSError("stat")
+
+    monkeypatch.setattr(os, "fstat", _boom)
+    assert assess(tmp_path, _NOW, DEFAULT_MAX_AGE_S) == "bad_file"
+
+
+def test_config_invalid_writer_stays_unhealthy(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    service, logs, _sleeps, _clock = _service(
+        tmp_path,
+        Router(),
+        ACCOUNT_SNAPSHOT_MAX_AGE_S=1,
+    )
+    service.run(max_cycles=3)
+    assert logs == ["config_invalid"]
+    status = _status(tmp_path)
+    assert status["last_reason"] == "config_invalid"
+    before = sorted(path.name for path in tmp_path.iterdir())
+    code = main({DIR_ENV: str(tmp_path), AGE_ENV: "662"}, now_ms=int(status["last_attempt_ms"]))
+    assert sorted(path.name for path in tmp_path.iterdir()) == before
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.err.strip() == "config_invalid"
+    assert captured.out == ""
+    assert "balance" not in captured.err
+
+
+def test_disabled_writer_has_no_status_file(tmp_path: Path) -> None:
+    service, logs, _sleeps, _clock = _service(
+        tmp_path,
+        Router(),
+        ACCOUNT_SNAPSHOT_WRITER_ON=False,
+    )
+    service.cycle()
+    assert logs == ["disabled"]
+    assert not (tmp_path / STATUS_NAME).exists()
+    assert assess(tmp_path, _NOW, DEFAULT_MAX_AGE_S) == "missing"

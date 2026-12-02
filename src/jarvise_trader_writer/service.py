@@ -232,6 +232,9 @@ class WriterService:
                     self._config_bad = True
                     self._log("config_invalid")
                     self._publish_failure(wall, "writer_failed", log=False, force_marker=True)
+                    # The marker stays writer_failed. Status uses config_invalid so a
+                    # fresh file is unhealthy: later cycles return before refreshing it.
+                    self._write_status(wall, "config_invalid")
                     return
             if self._stopped:
                 return
