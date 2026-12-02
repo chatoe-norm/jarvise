@@ -916,7 +916,7 @@ def test_build_service_disabled_process(
 
     assert quiet_auth(_explode) is None
 
-    def _forbidden(_environ: Mapping[str, str]) -> BinanceAuth:
+    def _forbidden(_settings: object, _environ: Mapping[str, str]) -> BinanceAuth:
         raise AssertionError("resolve_writer_read_auth")
 
     monkeypatch.setattr(
@@ -1114,7 +1114,7 @@ def test_nonzero_euid_still_publishes(tmp_path: Path) -> None:
 def test_root_euid_leaves_a_preexisting_status_file_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def _resolve(_environ: Mapping[str, str]) -> None:
+    def _resolve(_settings: object, _environ: Mapping[str, str]) -> None:
         raise AssertionError("resolve")
 
     monkeypatch.setattr("jarvise_trader_writer.account_snapshot.resolve_writer_read_auth", _resolve)
@@ -1144,7 +1144,7 @@ def test_root_euid_leaves_a_preexisting_status_file_unchanged(
 
 
 def test_root_build_does_not_resolve_the_read_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def _resolve(_environ: Mapping[str, str]) -> None:
+    def _resolve(_settings: object, _environ: Mapping[str, str]) -> None:
         raise AssertionError("resolve")
 
     monkeypatch.setattr("jarvise_trader_writer.account_snapshot.resolve_writer_read_auth", _resolve)
@@ -1170,7 +1170,7 @@ def test_root_build_does_not_resolve_the_read_key(tmp_path: Path, monkeypatch: p
 def test_nonzero_build_still_resolves_the_read_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[bool] = []
 
-    def _resolve(_environ: Mapping[str, str]) -> None:
+    def _resolve(_settings: object, _environ: Mapping[str, str]) -> None:
         seen.append(True)
         return None
 

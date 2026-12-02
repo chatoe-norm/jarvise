@@ -28,18 +28,17 @@ def quiet_auth(resolve: Callable[[], BinanceAuth | None]) -> BinanceAuth | None:
         return None
 
 
-def resolve_writer_read_auth(environ: Mapping[str, str]) -> BinanceAuth | None:
-    """Ed25519 read key from the writer settings in ``environ``.
+def resolve_writer_read_auth(settings: TraderSettings, environ: Mapping[str, str]) -> BinanceAuth | None:
+    """Ed25519 read key from an already loaded settings snapshot.
 
-    The key id and PEM path come from that mapping. A blank key id keeps the
-    catalog default (empty, not configured). A blank path keeps the catalog
-    default, the account-snapshot mount target. Shared ``BINANCE_API_KEY``,
+    The key id and PEM path come from ``settings``. An empty key id is not
+    configured. An empty path does not open a file. Shared ``BINANCE_API_KEY``,
     ``BINANCE_API_SECRET``, and ``BINANCE_API_PRIVATE_KEY_PATH`` are not read.
-    ``BINANCE_API_PRIVATE_KEY_PASSPHRASE`` is the optional PEM passphrase.
+    ``BINANCE_API_PRIVATE_KEY_PASSPHRASE`` is the optional PEM passphrase, and
+    it is the only value read from ``environ``.
     """
-    loaded = load_trader_settings(environ, quiet=True)
-    api_key = loaded.ACCOUNT_SNAPSHOT_API_KEY
-    raw_path = loaded.ACCOUNT_SNAPSHOT_READ_KEY_PATH
+    api_key = settings.ACCOUNT_SNAPSHOT_API_KEY
+    raw_path = settings.ACCOUNT_SNAPSHOT_READ_KEY_PATH
     if not isinstance(api_key, str) or api_key == "":
         return None
     if not isinstance(raw_path, str) or raw_path == "":
@@ -72,7 +71,7 @@ def build_service(
     loaded = load_trader_settings(names, quiet=True) if settings is None else settings
     if auth is _MISSING:
         # Root must not open the PEM. cycle() then refuses before any fetch.
-        resolved = None if effective == 0 else quiet_auth(lambda: resolve_writer_read_auth(names))
+        resolved = None if effective == 0 else quiet_auth(lambda: resolve_writer_read_auth(loaded, names))
     else:
         resolved = cast(BinanceAuth | None, auth)
     used_transport = HttpxGetTransport() if transport is _MISSING else transport

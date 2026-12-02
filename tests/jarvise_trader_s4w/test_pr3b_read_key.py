@@ -15,6 +15,7 @@ from tests.jarvise_trader_s4w.test_pr2_writer import Clock, Router, _Fixed, _sta
 
 from jarvise_exchange.binance_spot import BinanceAuth, sign_payload
 from jarvise_trader.catalog import settings_catalog
+from jarvise_trader.settings import TraderSettings, load_trader_settings
 from jarvise_trader_writer import account_snapshot as writer_auth
 from jarvise_trader_writer.account_snapshot import build_service, quiet_auth, resolve_writer_read_auth
 from jarvise_trader_writer.healthcheck import AGE_ENV, DIR_ENV, main
@@ -79,6 +80,16 @@ def _poison_shared(monkeypatch: pytest.MonkeyPatch, pem: Path) -> list[bool]:
     return called
 
 
+def _loaded_settings(folder: Path, environ: Mapping[str, str]) -> TraderSettings:
+    """Catalog snapshot for ``environ``, with the test directory overrides."""
+    loaded = load_trader_settings(environ, quiet=True)
+    return _writer_settings(
+        folder,
+        ACCOUNT_SNAPSHOT_API_KEY=loaded.ACCOUNT_SNAPSHOT_API_KEY,
+        ACCOUNT_SNAPSHOT_READ_KEY_PATH=loaded.ACCOUNT_SNAPSHOT_READ_KEY_PATH,
+    )
+
+
 def _service(
     folder: Path,
     environ: Mapping[str, str],
@@ -89,7 +100,7 @@ def _service(
     router = Router()
     clock = Clock()
     service = build_service(
-        settings=_writer_settings(folder),
+        settings=_loaded_settings(folder, environ),
         transport=router,
         clock=clock,
         monotonic=clock,
@@ -118,15 +129,19 @@ def _assert_clean(folder: Path, logs: list[str], caplog: pytest.LogCaptureFixtur
         assert secret not in logged
 
 
-def test_blank_loaded_path_is_no_auth(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A settings object with an empty path does not open a file."""
-
-    class _Loaded:
-        ACCOUNT_SNAPSHOT_API_KEY = _KEY
-        ACCOUNT_SNAPSHOT_READ_KEY_PATH = ""
-
-    monkeypatch.setattr(writer_auth, "load_trader_settings", lambda *_args, **_kwargs: _Loaded())
-    assert resolve_writer_read_auth({}) is None
+def test_blank_loaded_path_is_no_auth(snap: Path) -> None:
+    """An injected empty path does not open a file, even when environ names one."""
+    pem, _key = _ed25519_pem(snap / "ignored.pem")
+    loaded = _writer_settings(
+        snap,
+        ACCOUNT_SNAPSHOT_API_KEY=_KEY,
+        ACCOUNT_SNAPSHOT_READ_KEY_PATH="",
+    )
+    environ = {
+        "HERMES_ACCOUNT_SNAPSHOT_API_KEY": _KEY,
+        "HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH": str(pem),
+    }
+    assert resolve_writer_read_auth(loaded, environ) is None
 
 
 def test_catalog_read_key_defaults() -> None:
@@ -208,7 +223,8 @@ def test_missing_writer_key_ignores_shared_hmac_and_pem(
     pem, _key = _ed25519_pem(snap / "shared.pem")
     called = _poison_shared(monkeypatch, pem)
     environ = _shared_names(snap, pem)
-    assert quiet_auth(lambda: resolve_writer_read_auth(environ)) is None
+    loaded = load_trader_settings(environ, quiet=True)
+    assert quiet_auth(lambda: resolve_writer_read_auth(loaded, environ)) is None
     service, logs, router = _service(snap, environ)
     assert service.reader.auth is None
     service.run(max_cycles=3)
@@ -249,7 +265,8 @@ def test_bad_pem_is_unhealthy_without_escaping(
     environ["HERMES_ACCOUNT_SNAPSHOT_API_KEY"] = _KEY
     environ["HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH"] = str(path)
     try:
-        assert quiet_auth(lambda: resolve_writer_read_auth(environ)) is None
+        loaded = load_trader_settings(environ, quiet=True)
+        assert quiet_auth(lambda: resolve_writer_read_auth(loaded, environ)) is None
         service, logs, router = _service(snap, environ)
         assert service.reader.auth is None
         service.run(max_cycles=2)
@@ -270,7 +287,7 @@ def test_root_euid_does_not_open_the_read_key(
     pem, _key = _ed25519_pem(snap / "read.pem")
     opened: list[bool] = []
 
-    def _resolve(_environ: Mapping[str, str]) -> BinanceAuth:
+    def _resolve(_settings: object, _environ: Mapping[str, str]) -> BinanceAuth:
         opened.append(True)
         raise AssertionError("resolve")
 

@@ -517,7 +517,7 @@ def test_build_service_does_not_resolve_when_auth_is_injected(
 
     assert quiet_auth(_explode) is None
 
-    def _forbidden(_environ: object) -> BinanceAuth:
+    def _forbidden(_settings: object, _environ: object) -> BinanceAuth:
         raise AssertionError("resolve_writer_read_auth")
 
     monkeypatch.setenv("HERMES_ACCOUNT_SNAPSHOT_WRITER_ON", "false")
