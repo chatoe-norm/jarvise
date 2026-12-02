@@ -43,7 +43,7 @@ def test_stale_market_atr_does_not_upgrade_coverage_or_advise() -> None:
     book = _account(positions=(held,), as_of_ms=later, equity_as_of_ms=later)
     result = apply_risk_guard(market, (view,), SETTINGS, book, now_ms=later)
     assert result.admissions[0].reason == "market_stale"
-    assert all(action.action not in _DIRECTIONAL for action in result.management)
+    assert result.management == ()
     notes = [note for note in result.coverage if note.symbol == "XRPUSDT"]
     assert notes
     assert notes[0].label == "thin"

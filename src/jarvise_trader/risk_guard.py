@@ -12,7 +12,9 @@ call that omits ``returns``. An override is kept only when it matches the
 snapshot book. Management actions are the typed actions from ``suggest_management``
 whenever an account is present, including when it is not sizeable.
 Directional actions require a market check of ``ok`` and a usable 4h
-regime. Coverage labels for the other fresh positions are on
+regime. A reduce that comes from the 1h trend also requires that 1h regime
+to be usable: stale, incomplete, or mixed 1h can only suppress that reduce.
+Coverage labels for the other fresh positions are on
 ``GuardedResult.coverage``, not on a hold action. A position whose own
 mark is stale is omitted. The 1h ATR is passed only when that market
 check is ``ok`` and the 1h regime is usable.
