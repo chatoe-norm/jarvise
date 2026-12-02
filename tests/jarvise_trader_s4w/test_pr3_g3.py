@@ -172,6 +172,61 @@ def test_jobs_group_reads_0750_and_refuses_a_group_writable_dir(
 
 
 @pytest.mark.raw_reader
+def test_readonly_mount_refuses_group_write_for_a_gid_the_reader_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = _folder(tmp_path)
+    folder.chmod(0o770)
+    gid = folder.stat().st_gid
+    monkeypatch.setattr(os, "geteuid", lambda: folder.stat().st_uid + 1)
+    monkeypatch.setattr(os, "getegid", lambda: gid)
+    monkeypatch.setattr(os, "getgroups", lambda: [])
+    monkeypatch.setattr(os, "fstatvfs", _vfs(os.ST_RDONLY))
+    assert load_account_context(folder, _settings(), NOW).reason == "bad_mode"
+
+
+@pytest.mark.raw_reader
+def test_readonly_mount_refuses_other_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = _folder(tmp_path)
+    folder.chmod(0o777)
+    monkeypatch.setattr(os, "geteuid", lambda: folder.stat().st_uid + 1)
+    monkeypatch.setattr(os, "getegid", lambda: folder.stat().st_gid + 1)
+    monkeypatch.setattr(os, "getgroups", lambda: [])
+    monkeypatch.setattr(os, "fstatvfs", _vfs(os.ST_RDONLY))
+    assert load_account_context(folder, _settings(), NOW).reason == "bad_mode"
+
+
+@pytest.mark.raw_reader
+def test_readonly_mount_loads_0750_owned_by_the_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Jobs shares the writer uid, so 0750 on ST_RDONLY must still load."""
+    folder = _folder(tmp_path)
+    folder.chmod(0o750)
+    assert os.geteuid() == folder.stat().st_uid
+    assert stat.S_IMODE(folder.stat().st_mode) & stat.S_IWUSR
+    monkeypatch.setattr(os, "fstatvfs", _vfs(os.ST_RDONLY))
+    loaded = load_account_context(folder, _settings(), NOW)
+    assert loaded.context is not None
+    assert loaded.reason == "ok"
+
+
+@pytest.mark.raw_reader
+def test_readonly_mount_loads_0750_owned_by_someone_else(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = _folder(tmp_path)
+    folder.chmod(0o750)
+    monkeypatch.setattr(os, "geteuid", lambda: folder.stat().st_uid + 1)
+    monkeypatch.setattr(os, "getegid", lambda: folder.stat().st_gid + 1)
+    monkeypatch.setattr(os, "getgroups", lambda: [])
+    monkeypatch.setattr(os, "fstatvfs", _vfs(os.ST_RDONLY))
+    loaded = load_account_context(folder, _settings(), NOW)
+    assert loaded.context is not None
+    assert loaded.reason == "ok"
+
+
+@pytest.mark.raw_reader
 def test_reader_path_does_not_write_create_lock_or_chmod(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -9,8 +9,9 @@ The directory is the absolute catalog path ``ACCOUNT_SNAPSHOT_DIR``.
 Relative paths are ``bad_path``. The reader requires the file owner uid
 ``ACCOUNT_SNAPSHOT_EXPECTED_UID``, refuses group or world write on the
 file, and refuses a directory the reader's effective credentials can write.
-A read-only mount (``ST_RDONLY``) is not writable. If that flag cannot be
-read, the mode-bit check is unchanged.
+``ST_RDONLY`` waives owner-write and ``os.access(W_OK)`` only. Group-write
+when the reader is in the directory group, and other-write, stay refused.
+If that flag cannot be read, the mode-bit check is unchanged.
 
 ``body_sha256`` is sha256 of the canonical JSON with that field removed.
 There is no HMAC. A mismatch is ``bad_digest``.
@@ -994,21 +995,24 @@ def _directory_writable(dirfd: int, directory: Path) -> bool | None:
 
     ``None`` means the directory descriptor could not be stated. Callers
     refuse that case. Ownership of the snapshot file does not waive this.
-    A read-only mount is not writable even when the mode bits look writable.
+    ``ST_RDONLY`` waives owner-write and ``os.access(W_OK)`` only. Group
+    write, when the reader is in the directory group, and other-write stay
+    writable, so a loose mode is still refused.
     """
     try:
         info = os.fstat(dirfd)
     except OSError:
         return None
-    if _mount_readonly(dirfd) is True:
-        return False
+    readonly = _mount_readonly(dirfd) is True
     mode = stat.S_IMODE(info.st_mode)
-    if os.geteuid() == info.st_uid and mode & stat.S_IWUSR:
+    if not readonly and os.geteuid() == info.st_uid and mode & stat.S_IWUSR:
         return True
     if mode & stat.S_IWGRP and _gid_can_write(info.st_gid):
         return True
     if mode & stat.S_IWOTH:
         return True
+    if readonly:
+        return False
     return os.access(os.fspath(directory), os.W_OK, effective_ids=True, follow_symlinks=False)
 
 
