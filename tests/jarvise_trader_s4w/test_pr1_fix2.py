@@ -554,11 +554,11 @@ def test_malformed_take_profit_fields_stay_unknown() -> None:
         assert "unknown_order_shape" in built.document["incomplete_reasons"]
 
 
-def test_reader_mode_rejects_advice_and_dir_honours_settings() -> None:
+def test_reader_mode_stores_advice_and_dir_honours_settings() -> None:
     spec = next(item for item in settings_catalog() if item.key == "ACCOUNT_SNAPSHOT_READER_MODE")
-    assert spec.allowed == ("off", "shadow")
+    assert spec.allowed == ("off", "shadow", "advice")
     loaded = load_trader_settings({spec.env: "advice"}, quiet=True)
-    assert loaded._values["ACCOUNT_SNAPSHOT_READER_MODE"] == "off"
+    assert loaded._values["ACCOUNT_SNAPSHOT_READER_MODE"] == "advice"
     from jarvise_trader.account_snapshot import default_snapshot_dir
 
     override = _settings(ACCOUNT_SNAPSHOT_DIR="/var/lib/jarvise/account-snapshot-override")

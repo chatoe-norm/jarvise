@@ -133,7 +133,7 @@ An empty pass-through in the container env keeps the catalog default.
 
 ## Jobs reader env
 
-Only the `jobs` service receives these. `READER_MODE` defaults to `off` and `ALERTS_ON` defaults to `false`, so a deploy does not read the snapshot or send an alert until those are set. `DIR` defaults to `/var/lib/jarvise/account-snapshot`. `EXPECTED_UID` uses the nested default above. `SHARED_GID` defaults to `10011`. The other reader keys are empty pass-throughs (`${NAME:-}`), so an unset value keeps the catalog default.
+Only the `jobs` service receives these. `READER_MODE` defaults to `off` and `ALERTS_ON` defaults to `false`, so a deploy does not read the snapshot or send an alert until those are set. `advice` is a stored mode the consumer refuses. `DIR` defaults to `/var/lib/jarvise/account-snapshot`. `EXPECTED_UID` uses the nested default above. `SHARED_GID` defaults to `10011`. The shadow sqlite defaults to `/app/data/hermes-shadow/account_shadow.sqlite`, the pass budget to `250` ms, and the position-minute gap cap to `900` s. The other reader keys are empty pass-throughs (`${NAME:-}`), so an unset value keeps the catalog default.
 
 ## Networks
 

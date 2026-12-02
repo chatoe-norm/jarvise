@@ -593,6 +593,18 @@ def assist_real_report(
         raise typer.Exit(code=1)
 
 
+@assist_app.command("account-shadow-summary")
+def assist_account_shadow_summary() -> None:
+    """Print the account-snapshot shadow report. Reads that sqlite only.
+
+    Sends nothing and places no orders. Not scheduled.
+    """
+    from jarvise_assist.account_shadow import load_shadow_summary
+
+    payload = load_shadow_summary()
+    typer.echo(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+
+
 @assist_app.command("partner-audit")
 def assist_partner_audit(
     days: Annotated[

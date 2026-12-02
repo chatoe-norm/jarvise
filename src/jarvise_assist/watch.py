@@ -586,6 +586,7 @@ def _process_universe_position(
     now_ms: int,
     send: SendFn,
     actions: list[dict[str, Any]],
+    coverage_out: dict[str, str] | None = None,
 ) -> None:
     stored = _ensure_watch_row(conn, pos, now_ms=now_ms, in_universe=True)
     stored = _link_or_freeze_stop(conn, pos, stored, now_ms=now_ms)
@@ -630,6 +631,8 @@ def _process_universe_position(
         position_qty=pos.qty,
         step_size=step,
     )
+    if coverage_out is not None:
+        coverage_out[pos.symbol] = coverage
     protective = find_protective_stop(
         orders,
         symbol=pos.symbol,
@@ -1580,6 +1583,43 @@ def run_assist_watch(
     """Poll open futures positions and emit no-stop / move / exit advice."""
     ts = int(now_ms_value if now_ms_value is not None else now_ms())
     send_fn = send or _default_send
+    watched: dict[str, Any] = {"ready": False, "positions": (), "orders": (), "coverage": {}}
+    try:
+        return _run_assist_watch_body(
+            conn,
+            futures=futures,
+            now_ms_value=ts,
+            send=send_fn,
+            watched=watched,
+        )
+    finally:
+        try:
+            from jarvise_assist.account_shadow import observe_account_shadow
+
+            observe_account_shadow(
+                conn,
+                now_ms=ts,
+                positions=watched["positions"],
+                orders=watched["orders"],
+                coverage_by_symbol=watched["coverage"],
+                watch_ready=bool(watched["ready"]),
+                send=send_fn,
+            )
+        except Exception:
+            logger.warning("account_shadow reason=shadow_failed")
+
+
+def _run_assist_watch_body(
+    conn: Any,
+    *,
+    futures: BinanceFuturesClient | None = None,
+    now_ms_value: int | None = None,
+    send: SendFn | None = None,
+    watched: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Watch body. The shadow pass runs after this returns."""
+    ts = int(now_ms_value if now_ms_value is not None else now_ms())
+    send_fn = send or _default_send
     try:
         settings = ensure_settings(conn)
     except Exception:
@@ -1646,6 +1686,11 @@ def run_assist_watch(
         _merge_quick_cutoff(out, cutoff)
         return out
 
+    if watched is not None:
+        watched["ready"] = True
+        watched["positions"] = tuple(positions)
+        watched["orders"] = tuple(orders)
+
     quick_info: dict[str, Any] = {}
     quick_sync_ok = True
     try:
@@ -1693,6 +1738,7 @@ def run_assist_watch(
             now_ms=ts,
             send=send_fn,
             actions=actions,
+            coverage_out=None if watched is None else watched["coverage"],
         )
     closed = mark_watch_positions_closed(conn, open_keys=open_keys, now_ms=ts)
     orphan_cancelled: list[dict[str, str]] = []

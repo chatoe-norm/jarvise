@@ -378,6 +378,7 @@ class AccountLoad:
     reason: str
     generated_at_ms: int | None = None
     warnings: tuple[str, ...] = ()
+    codes: tuple[str, ...] = ()
 
     def __repr__(self) -> str:
         present = self.context is not None
@@ -768,7 +769,13 @@ def _load_bound(directory: str | Path, loaded: TraderSettings, now_ms: int) -> A
     except (ValueError, TypeError, OverflowError) as exc:
         return AccountLoad(None, _public_data_reason(exc, default="bad_document"))
     outcome = "ok" if context.complete else "incomplete"
-    return AccountLoad(context, outcome, parsed.generated_at_ms, parsed.warnings)
+    return AccountLoad(
+        context,
+        outcome,
+        parsed.generated_at_ms,
+        parsed.warnings,
+        parsed.reasons,
+    )
 
 
 def _os_flag(name: str) -> int | None:

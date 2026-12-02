@@ -1139,13 +1139,16 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
     _enum(
         "ACCOUNT_SNAPSHOT_READER_MODE",
         "off",
-        ("off", "shadow"),
-        note="S4 reader mode. advice is not accepted; an advice value falls back to off.",
+        ("off", "shadow", "advice"),
+        note=(
+            "S4 reader mode. advice is stored and refused by the consumer, "
+            "which logs advice_not_enabled_in_s4 and does nothing else."
+        ),
     ),
     _bool(
         "ACCOUNT_SNAPSHOT_ALERTS_ON",
         False,
-        note="S4 stale and failure alerts. Off until a later wiring PR.",
+        note="Shadow alerts. Off sends nothing. Text is reason codes only.",
     ),
     _path(
         "ACCOUNT_SNAPSHOT_DIR",
@@ -1392,7 +1395,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         50,
         100000,
         "minutes",
-        note="Shadow comparison minimum. Unused until the shadow PR.",
+        note="Shadow comparison minimum, in position-minutes. Flat time is excluded.",
     ),
     _int(
         "ACCOUNT_SNAPSHOT_DANGER_TOLERANCE",
@@ -1410,7 +1413,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         60,
         86400,
         "seconds",
-        note="Stale-file alert age. Unused until alerts are wired.",
+        note="Alert when no ok snapshot has been seen for this many seconds.",
     ),
     _int(
         "ACCOUNT_SNAPSHOT_FAIL_ALERT_COUNT",
@@ -1418,7 +1421,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         1,
         100,
         "count",
-        note="Consecutive writer failures before an alert. Unused until alerts are wired.",
+        note="Alert when writer_status consecutive_failures reaches this count.",
     ),
     _int(
         "ACCOUNT_SNAPSHOT_ALERT_DEDUP_MIN",
@@ -1426,7 +1429,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         1,
         1440,
         "minutes",
-        note="Alert dedup window. Unused until alerts are wired.",
+        note="Do not repeat the same alert reason set inside this window.",
     ),
     _int(
         "ACCOUNT_SNAPSHOT_SHADOW_RETENTION_DAYS",
@@ -1434,7 +1437,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         1,
         365,
         "days",
-        note="Shadow sample retention. Unused until the shadow PR.",
+        note="Delete shadow rows older than this many days.",
     ),
     _int(
         "ACCOUNT_SNAPSHOT_R1_MIN_HOURS",
@@ -1450,7 +1453,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         1,
         90,
         "days",
-        note="Minimum shadow days before a reader promotion. Unused until that gate.",
+        note="Minimum span of shadow rows before the report day gate passes.",
     ),
     _float(
         "ACCOUNT_SNAPSHOT_OK_RATIO_MIN",
@@ -1466,7 +1469,30 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         0.5,
         1.0,
         "fraction",
-        note="Minimum shadow agreement. Unused until the shadow gate.",
+        note="Minimum position-minute agreement on set, side, qty, and coverage.",
+    ),
+    _path(
+        "ACCOUNT_SNAPSHOT_SHADOW_DB_PATH",
+        "/app/data/hermes-shadow/account_shadow.sqlite",
+        note=("Separate sqlite for shadow rows. Never the main jarvise.db. A relative path is refused."),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_SHADOW_BUDGET_MS",
+        250,
+        10,
+        2000,
+        "ms",
+        note="Stop the shadow pass when it has used this many milliseconds.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_SHADOW_GAP_MAX_S",
+        900,
+        60,
+        3600,
+        "seconds",
+        note=(
+            "Cap the gap credited between shadow runs. A longer gap does not count as extra position-minutes."
+        ),
     ),
     _int(
         "ACCOUNT_SNAPSHOT_WRITER_COV_MIN",

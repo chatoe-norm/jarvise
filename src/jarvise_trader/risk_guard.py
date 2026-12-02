@@ -225,7 +225,7 @@ def apply_risk_guard(
 
 
 def gated_coverage_inputs(
-    snapshot: MarketSnapshot,
+    snapshot: MarketSnapshot | None,
     views: Sequence[SymbolView],
     settings: TraderSettings,
     now_ms: int,
@@ -237,9 +237,12 @@ def gated_coverage_inputs(
     1h regime is usable with a positive finite ATR. A supplied tick is
     included only for a symbol whose market check is ``ok``. A stale,
     incomplete, or ambiguous market contributes neither, so both callers
-    stay on the same label.
+    stay on the same label. ``snapshot is None`` withholds both. The watch
+    has no market of its own and calls it that way.
     """
     require_settings(settings)
+    if snapshot is None:
+        return {}, {}
     if not isinstance(snapshot, MarketSnapshot):
         raise TypeError("market_type")
     if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
