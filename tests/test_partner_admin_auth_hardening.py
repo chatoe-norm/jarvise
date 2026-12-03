@@ -720,5 +720,9 @@ def test_get_snapshot_refuses_a_file_that_is_not_a_database(
 )
 def test_public_host_setting_tolerates_a_pasted_url(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
     monkeypatch.setenv("JARVISE_PARTNER_PUBLIC_HOST", value)
-    resp = TestClient(app).get("/healthz", headers={"Host": "partner-api.normfintech.cloud"})
+    http = TestClient(app)
+    public = {"Host": "partner-api.normfintech.cloud"}
+    resp = http.get("/healthz", headers=public)
     assert resp.status_code == 404
+    # Partner routes still pass the guard with the pasted value.
+    assert http.get("/api/partner/meta", headers=public).json() != {"detail": "Not Found"}

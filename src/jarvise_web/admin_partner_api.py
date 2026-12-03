@@ -232,8 +232,8 @@ def partner_overview(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
     try:
         av, futures, guard = _account(conn, now_ms=now_ms)
         snap = pa.overview_snapshot(conn, av, now_ms=now_ms, futures=futures, read_guard=guard)
-    except sqlite3.Error:
-        logger.warning("admin partner read-only query failed")
+    except sqlite3.Error as e:
+        logger.warning("admin partner read-only query failed (%s)", type(e).__name__)
         raise _db_unavailable("db_unreadable") from None
     except Exception:
         logger.warning("admin partner overview read failed")
@@ -249,8 +249,8 @@ def partner_due(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
     conn = _open_read_only()
     try:
         rows = pa.due_snapshot(conn, now_ms=now_ms)
-    except sqlite3.Error:
-        logger.warning("admin partner read-only query failed")
+    except sqlite3.Error as e:
+        logger.warning("admin partner read-only query failed (%s)", type(e).__name__)
         raise _db_unavailable("db_unreadable") from None
     except Exception:
         logger.warning("admin partner due read failed")
@@ -265,8 +265,8 @@ def partner_closed(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
     conn = _open_read_only()
     try:
         rows = pa.closed_snapshot(conn)
-    except sqlite3.Error:
-        logger.warning("admin partner read-only query failed")
+    except sqlite3.Error as e:
+        logger.warning("admin partner read-only query failed (%s)", type(e).__name__)
         raise _db_unavailable("db_unreadable") from None
     except Exception:
         logger.warning("admin partner closed read failed")
@@ -281,8 +281,8 @@ def payout_list(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
     conn = _open_read_only()
     try:
         rows = pa.kyc_list_snapshot(conn)
-    except sqlite3.Error:
-        logger.warning("admin partner read-only query failed")
+    except sqlite3.Error as e:
+        logger.warning("admin partner read-only query failed (%s)", type(e).__name__)
         raise _db_unavailable("db_unreadable") from None
     except Exception:
         logger.warning("admin partner kyc read failed")
@@ -297,8 +297,8 @@ def partner_verify(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
     conn = _open_read_only()
     try:
         body = pa.verify_snapshot(conn)
-    except sqlite3.Error:
-        logger.warning("admin partner read-only query failed")
+    except sqlite3.Error as e:
+        logger.warning("admin partner read-only query failed (%s)", type(e).__name__)
         raise _db_unavailable("db_unreadable") from None
     except Exception:
         logger.warning("admin partner verify read failed")
@@ -339,8 +339,8 @@ def partner_commands(limit: int = 50, _auth: None = Depends(_require_auth)) -> d
     conn = _open_read_only()
     try:
         rows = pa.list_web_commands(conn, limit=cap, now_ms=_now_ms())
-    except sqlite3.Error:
-        logger.warning("admin partner read-only query failed")
+    except sqlite3.Error as e:
+        logger.warning("admin partner read-only query failed (%s)", type(e).__name__)
         raise _db_unavailable("db_unreadable") from None
     except Exception:
         logger.warning("admin partner commands read failed")
