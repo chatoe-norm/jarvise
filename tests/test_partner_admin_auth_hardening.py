@@ -130,7 +130,10 @@ def test_public_host_guard_is_a_noop_when_unset(monkeypatch: pytest.MonkeyPatch)
     "path",
     ("/api/admin/partner/overview", "/admin", "/healthz", "/api/owner/partner", "/api/partnerx"),
 )
-@pytest.mark.parametrize("host", ("partner-api.normfintech.cloud", "Partner-API.normfintech.cloud:443"))
+@pytest.mark.parametrize(
+    "host",
+    ("partner-api.normfintech.cloud", "Partner-API.normfintech.cloud:443", "partner-api.normfintech.cloud."),
+)
 def test_public_host_guard_404s_everything_but_the_partner_api(
     monkeypatch: pytest.MonkeyPatch, path: str, host: str
 ) -> None:
@@ -321,7 +324,10 @@ def test_ungated_command_reports_telegram_down(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr("jarvise_web.admin_partner_api.send_message", lambda *_a, **_k: None)
     resp = TestClient(app).post("/api/admin/partner/command", json={"cmd": "init"}, headers=_headers())
     assert resp.status_code == 200
-    assert resp.json() == {"ok": False, "reason": "telegram_unavailable", "message_th": "ส่ง Telegram ไม่ได้"}
+    body = resp.json()
+    assert body["ok"] is False
+    assert body["reason"] == "telegram_unavailable_staged"
+    assert "status" not in body
     row = conn.execute("SELECT status, reason FROM partner_web_commands").fetchone()
     assert (row["status"], row["reason"]) == ("failed", "telegram_unavailable")
     conn.close()
@@ -609,4 +615,61 @@ def test_post_command_keeps_the_write_path(tmp_path: Path, monkeypatch: pytest.M
     )
     assert resp.status_code == 200, resp.text
     assert calls
+    conn.close()
+
+
+def test_public_host_guard_handles_ipv6_and_ignores_forwarded_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WEB_BASIC_AUTH_USER", "owner")
+    monkeypatch.setenv("WEB_BASIC_AUTH_PASSWORD", "pw")
+    http = TestClient(app)
+    monkeypatch.setenv("JARVISE_PARTNER_PUBLIC_HOST", "[2001:db8::1]")
+    assert http.get("/api/admin/partner/overview", headers={"Host": "[2001:db8::1]:8080"}).status_code == 404
+    monkeypatch.setenv("JARVISE_PARTNER_PUBLIC_HOST", "partner-api.normfintech.cloud")
+    spoof = {"Host": "jarvise.tailnet.ts.net", "X-Forwarded-Host": "partner-api.normfintech.cloud"}
+    assert http.get("/api/admin/partner/overview", headers=spoof).status_code == 401
+
+
+def test_public_host_guard_keeps_partner_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_PARTNER_PUBLIC_HOST", "partner-api.normfintech.cloud")
+    resp = TestClient(app).options(
+        "/api/partner/me",
+        headers={
+            "Host": "partner-api.normfintech.cloud",
+            "Origin": "https://normfintech.cloud",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    assert resp.status_code != 404
+
+
+def test_compose_error_inside_the_worker_thread_is_a_400(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn, _client = _ready(tmp_path, monkeypatch)
+    sent = _capture_telegram(monkeypatch)
+    resp = TestClient(app).post("/api/admin/partner/command", json={"cmd": "kyc"}, headers=_headers())
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == pa.HELP_TEXT
+    assert sent == []
+    conn.close()
+
+
+def test_staged_command_with_telegram_down_says_a_request_may_remain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn, _client = _ready(tmp_path, monkeypatch)
+    monkeypatch.setattr("jarvise_web.admin_partner_api.send_message", lambda *_a, **_k: None)
+    resp = TestClient(app).post(
+        "/api/admin/partner/command", json={"cmd": "cv", "name": "Bob"}, headers=_headers()
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is False
+    assert body["reason"] == "telegram_unavailable_staged", body
+    assert "อาจมีรายการค้างอยู่" in body["message_th"]
+    row = conn.execute("SELECT status, reason FROM partner_web_commands").fetchone()
+    assert (row["status"], row["reason"]) == ("failed", "telegram_unavailable")
+    # cv staged its pending request before the card failed; it is still there to inspect.
+    pending = conn.execute("SELECT COUNT(*) AS n FROM partner_request WHERE status = 'pending'").fetchone()
+    assert int(pending["n"]) == 1
     conn.close()

@@ -118,7 +118,7 @@ def _request_host(raw: str) -> str:
     host = raw.strip().lower()
     if host.startswith("["):
         return host.split("]", 1)[0] + "]"
-    return host.split(":", 1)[0]
+    return host.split(":", 1)[0].rstrip(".")
 
 
 @app.middleware("http")

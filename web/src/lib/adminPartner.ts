@@ -11,6 +11,33 @@ export function adminPollMs(tab: AdminTabId): number {
   return tab === "overview" ? ADMIN_OVERVIEW_POLL_MS : ADMIN_POLL_MS;
 }
 
+/** Coming back to the browser tab does not re-run the overview audit within this window. */
+export const ADMIN_OVERVIEW_VISIBLE_MIN_MS = 60_000;
+
+export function refreshOnVisible(tab: AdminTabId, lastOverviewMs: number | null, nowMs: number): boolean {
+  if (tab !== "overview" || lastOverviewMs == null) return true;
+  return nowMs - lastOverviewMs >= ADMIN_OVERVIEW_VISIBLE_MIN_MS;
+}
+
+/**
+ * Only the newest refresh for the tab on screen may write page state.
+ * A refresh asked for a tab that is no longer on screen is refused up front, so it cannot
+ * invalidate the current tab's request (or leave the page stuck loading).
+ */
+export class RefreshGate {
+  private seq = 0;
+
+  begin(active: AdminTabId, onScreen: AdminTabId): number | null {
+    if (active !== onScreen) return null;
+    this.seq += 1;
+    return this.seq;
+  }
+
+  isCurrent(token: number, active: AdminTabId, onScreen: AdminTabId): boolean {
+    return token === this.seq && active === onScreen;
+  }
+}
+
 export const ADMIN_TABS: { id: AdminTabId; label: string }[] = [
   { id: "overview", label: "ภาพรวม" },
   { id: "due", label: "ค้างจ่าย" },

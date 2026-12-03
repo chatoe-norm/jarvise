@@ -2551,7 +2551,7 @@ def _handle_web_gate_callback(
     want = "confirmed" if confirm is not None else "cancelled"
     if want == "confirmed" and not _web_gate_cmd_ok(row):
         with transaction(conn):
-            conn.execute(
+            refused = conn.execute(
                 """
                 UPDATE partner_web_commands
                 SET status = 'failed', reason = 'bad_cmd', decided_ms = ?
@@ -2559,6 +2559,10 @@ def _handle_web_gate_callback(
                 """,
                 (int(now_ms), row_id),
             )
+            refused_now = int(refused.rowcount) == 1
+        if not refused_now:
+            answer(_GATE_CLOSED_MSG)
+            return {"ok": False, "reason": "closed"}
         answer(_GATE_BAD_MSG)
         if mid is not None:
             edit(int(mid), _GATE_BAD_MSG, reply_markup={"inline_keyboard": []})

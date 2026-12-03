@@ -32,6 +32,13 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/admin/partner")
 _TELEGRAM_DOWN = {"ok": False, "reason": "telegram_unavailable", "message_th": "ส่ง Telegram ไม่ได้"}
+# The command already staged a pending request / draft / preview token, and the send may have been
+# a timeout that Telegram still delivered. Tell the owner to check before repeating.
+_TELEGRAM_DOWN_STAGED = {
+    "ok": False,
+    "reason": "telegram_unavailable_staged",
+    "message_th": "ส่งการ์ดไม่ถึง Telegram — อาจมีรายการค้างอยู่ ตรวจ Telegram หรือรอหมดอายุก่อนสั่งซ้ำ",
+}
 
 
 def _require_auth(request: Request) -> None:
@@ -425,8 +432,8 @@ def _run_command(body: Any) -> dict[str, Any]:
         )
         logger.info("admin partner command cmd=%s status=%s id=%s", cmd, status, row_id)
         if telegram_down:
-            # The preview never reached the owner; do not claim it was sent.
-            return dict(_TELEGRAM_DOWN)
+            # Never claim sent_to_telegram when an owner-chat send failed.
+            return dict(_TELEGRAM_DOWN_STAGED if result.get("ok") else _TELEGRAM_DOWN)
         if not result.get("ok"):
             return _public_failure(captured, result)
         return {"ok": True, "status": "sent_to_telegram"}

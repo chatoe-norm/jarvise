@@ -3,6 +3,8 @@ import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import {
   adminPollMs,
+  refreshOnVisible,
+  RefreshGate,
   ADMIN_TABS,
   accountBanner,
   buildCommand,
@@ -241,20 +243,22 @@ export function AdminPage() {
   const [now, setNow] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
   const activeTab = useRef<AdminTabId>(tab);
-  const refreshSeq = useRef(0);
+  const gate = useRef(new RefreshGate());
+  const lastOverviewAt = useRef<number | null>(null);
 
   const refresh = useCallback(async (active: AdminTabId) => {
-    setLoading(true);
     // Only the newest refresh for the tab on screen may write state: a late answer for a tab the
     // owner already left, or an older overlapping poll, must not overwrite newer data.
-    refreshSeq.current += 1;
-    const mine = refreshSeq.current;
-    const stale = () => mine !== refreshSeq.current || activeTab.current !== active;
+    const token = gate.current.begin(active, activeTab.current);
+    if (token == null) return;
+    const stale = () => !gate.current.isCurrent(token, active, activeTab.current);
+    setLoading(true);
     try {
       const commandRows = api.adminPartnerCommands();
       if (active === "overview") {
         const [data, listed] = await Promise.all([api.adminPartnerOverview(), commandRows]);
         if (stale()) return;
+        lastOverviewAt.current = Date.now();
         setLoad({ tab: "overview", data });
         setCommands(listed.rows);
       } else if (active === "due") {
@@ -300,7 +304,8 @@ export function AdminPage() {
       if (document.visibilityState === "visible") void refresh(tab);
     }, adminPollMs(tab));
     const onVisible = () => {
-      if (document.visibilityState === "visible") void refresh(tab);
+      if (document.visibilityState !== "visible") return;
+      if (refreshOnVisible(tab, lastOverviewAt.current, Date.now())) void refresh(tab);
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
@@ -337,7 +342,7 @@ export function AdminPage() {
         result.status === "awaiting_telegram_confirm" && result.expires_at_ms != null ? result.expires_at_ms : null,
       );
       setDraft(null);
-      void refresh(tab);
+      void refresh(activeTab.current);
     } catch (err) {
       setNotice(err instanceof Error ? err.message : "ทำไม่สำเร็จ");
       setExpiresAt(null);
