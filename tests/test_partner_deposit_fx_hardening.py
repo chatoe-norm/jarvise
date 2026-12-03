@@ -747,3 +747,25 @@ def test_unreadable_web_key_keeps_card_and_deposit_working(
     resp = _deposit(client, amount_thb="3600", extra={"quote_token": token})
     assert resp.status_code == 200
     assert resp.json()["quote_revalidated"] is True and resp.json()["requote_reason"] == "invalid_or_expired"
+
+
+def test_create_request_error_removes_the_slip_and_writes_nothing(
+    client: TestClient, monkeypatch: Any
+) -> None:
+    import sqlite3
+
+    _mock_ask(monkeypatch, "36.00")
+    _signup_approved(client, "boom@example.com")
+    root = Path(os.environ["JARVISE_PARTNER_SLIP_DIR"])
+    before = _slip_files(root)
+
+    def boom(*_a: Any, **_k: Any) -> dict[str, Any]:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(ps, "create_request", boom)
+    with pytest.raises(sqlite3.OperationalError):
+        _deposit(client, amount_thb="3600")
+    assert _slip_files(root) == before
+    conn = _db()
+    assert conn.execute("SELECT COUNT(*) FROM partner_request").fetchone()[0] == 0
+    conn.close()

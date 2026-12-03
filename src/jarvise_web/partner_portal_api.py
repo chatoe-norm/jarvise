@@ -717,7 +717,7 @@ async def partner_deposit(
             ext = ".pdf"
         # Store the slip first, then create the complete request in one INSERT,
         # so a disk failure never leaves a pending request without its slip.
-        rid = ps._new_request_id()
+        rid = ps.new_request_id()
         rel = f"{row['id']}/{rid}{ext}"
         dest = _slip_root() / rel
         try:
@@ -744,10 +744,16 @@ async def partner_deposit(
                 request_id=rid,
             )
         except Exception:
-            dest.unlink(missing_ok=True)
+            try:
+                dest.unlink(missing_ok=True)
+            except OSError as unlink_exc:
+                logger.warning("partner deposit slip cleanup failed type=%s", type(unlink_exc).__name__)
             raise
         if not created.get("ok"):
-            dest.unlink(missing_ok=True)
+            try:
+                dest.unlink(missing_ok=True)
+            except OSError as unlink_exc:
+                logger.warning("partner deposit slip cleanup failed type=%s", type(unlink_exc).__name__)
             if created.get("reason") == "quote_used":
                 return _json({"ok": False, "reason": "quote_used"}, status_code=409)
             return _json(created, status_code=400)

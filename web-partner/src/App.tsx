@@ -772,7 +772,7 @@ function Dashboard() {
             disabled={lockedRate == null}
             onChange={(e) => setSlip(e.target.files?.[0] || null)}
           />
-          {quoteExpired ? (
+          {quoteExpired || !card?.deposit?.quote_token ? (
             <p className="muted center-copy">
               ถ้าโอนแล้วและส่งสลิปตอนนี้ ระบบจะคำนวณเรทใหม่ตอนส่ง (จำนวนบาทไม่เปลี่ยน)
             </p>

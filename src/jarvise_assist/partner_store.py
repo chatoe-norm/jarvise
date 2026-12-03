@@ -93,6 +93,11 @@ def _new_request_id() -> str:
     return f"pr_{uuid.uuid4().hex[:16]}"
 
 
+def new_request_id() -> str:
+    """Public request id generator (callers that name files after the request)."""
+    return _new_request_id()
+
+
 def fee_rate_from_bps(bps: int) -> Decimal:
     return Decimal(int(bps)) / BPS
 
