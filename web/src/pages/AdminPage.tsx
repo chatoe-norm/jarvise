@@ -252,13 +252,14 @@ export function AdminPage() {
     const token = gate.current.begin(active, activeTab.current);
     if (token == null) return;
     const stale = () => !gate.current.isCurrent(token, active, activeTab.current);
+    // Stamp at start: a failing overview still ran the server-side audit.
+    if (active === "overview") lastOverviewAt.current = Date.now();
     setLoading(true);
     try {
       const commandRows = api.adminPartnerCommands();
       if (active === "overview") {
         const [data, listed] = await Promise.all([api.adminPartnerOverview(), commandRows]);
         if (stale()) return;
-        lastOverviewAt.current = Date.now();
         setLoad({ tab: "overview", data });
         setCommands(listed.rows);
       } else if (active === "due") {

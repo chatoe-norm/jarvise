@@ -505,15 +505,7 @@ def test_overview_second_golden(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
 
 # ---- GET snapshots open the ledger read-only (mode=ro + query_only, never open_db) ----
 
-_WRITE_ACTIONS = {
-    sqlite3.SQLITE_INSERT,
-    sqlite3.SQLITE_UPDATE,
-    sqlite3.SQLITE_DELETE,
-    sqlite3.SQLITE_CREATE_TABLE,
-    sqlite3.SQLITE_CREATE_INDEX,
-    sqlite3.SQLITE_DROP_TABLE,
-    sqlite3.SQLITE_ALTER_TABLE,
-}
+_READ_ACTIONS = {sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION}
 
 
 def _file_digest(path: Path) -> str:
@@ -544,9 +536,13 @@ def test_get_snapshots_use_a_write_rejecting_connection(
         with pytest.raises(sqlite3.OperationalError):
             ro.execute("UPDATE partner SET name = name")
 
-        def auth(action: int, *_rest: Any) -> int:
-            if action in _WRITE_ACTIONS:
-                writes.append(action)
+        def auth(action: int, arg1: Any, arg2: Any, *_rest: Any) -> int:
+            # Allowlist: plain reads, functions, and argument-less PRAGMA reads only.
+            if action in _READ_ACTIONS:
+                return sqlite3.SQLITE_OK
+            if action == sqlite3.SQLITE_PRAGMA and arg2 is None:
+                return sqlite3.SQLITE_OK
+            writes.append(action)
             return sqlite3.SQLITE_OK
 
         ro.set_authorizer(auth)
@@ -575,15 +571,16 @@ def test_get_snapshots_refuse_a_missing_db_without_creating_it(
     assert not missing.parent.exists()
 
 
+@pytest.mark.parametrize("delta", (-1, 1))
 @pytest.mark.parametrize("route", GET_ROUTES)
 def test_get_snapshots_refuse_an_unsupported_schema_without_migrating(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, delta: int
 ) -> None:
     conn, client = _seed(tmp_path, monkeypatch)
     _patch_admin_read(monkeypatch, client, _value())
     from jarvise_ingest.db import SCHEMA_VERSION
 
-    old = SCHEMA_VERSION - 1
+    old = SCHEMA_VERSION + delta
     conn.execute(f"PRAGMA user_version = {old}")
     conn.commit()
     conn.close()
@@ -673,3 +670,55 @@ def test_staged_command_with_telegram_down_says_a_request_may_remain(
     pending = conn.execute("SELECT COUNT(*) AS n FROM partner_request WHERE status = 'pending'").fetchone()
     assert int(pending["n"]) == 1
     conn.close()
+
+
+@pytest.mark.parametrize("route", GET_ROUTES)
+def test_get_snapshot_sqlite_error_is_a_503(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    conn, client = _seed(tmp_path, monkeypatch)
+    _patch_admin_read(monkeypatch, client, _value())
+    conn.close()
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise sqlite3.OperationalError("database is locked")
+
+    for name in (
+        "overview_snapshot",
+        "due_snapshot",
+        "closed_snapshot",
+        "kyc_list_snapshot",
+        "verify_snapshot",
+    ):
+        monkeypatch.setattr(pa, name, boom)
+    monkeypatch.setattr(pa, "list_web_commands", boom)
+    resp = TestClient(app).get(route, headers=_auth_headers())
+    assert resp.status_code == 503
+    assert resp.json()["detail"]["reason"] == "db_unreadable"
+
+
+def test_get_snapshot_refuses_a_file_that_is_not_a_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad = tmp_path / "odd name #1.db"
+    bad.write_bytes(b"not a sqlite file at all" * 10)
+    monkeypatch.setenv("JARVISE_DB", str(bad))
+    monkeypatch.setenv("WEB_BASIC_AUTH_USER", "owner")
+    monkeypatch.setenv("WEB_BASIC_AUTH_PASSWORD", "pw")
+    resp = TestClient(app).get("/api/admin/partner/closed", headers=_auth_headers())
+    assert resp.status_code == 503
+    assert resp.json()["detail"]["reason"] == "db_unreadable"
+
+
+@pytest.mark.parametrize(
+    "value",
+    (
+        "https://partner-api.normfintech.cloud",
+        "https://partner-api.normfintech.cloud/",
+        "PARTNER-API.normfintech.cloud",
+    ),
+)
+def test_public_host_setting_tolerates_a_pasted_url(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("JARVISE_PARTNER_PUBLIC_HOST", value)
+    resp = TestClient(app).get("/healthz", headers={"Host": "partner-api.normfintech.cloud"})
+    assert resp.status_code == 404
