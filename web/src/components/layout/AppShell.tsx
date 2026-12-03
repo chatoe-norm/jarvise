@@ -19,6 +19,7 @@ const nav = [
   { to: "/exchange", label: "Exchange", icon: Wallet },
   { to: "/partner", label: "Partner", icon: Users },
   { to: "/ops", label: "Ops", icon: Shield },
+  { to: "/admin", label: "Admin", icon: Users },
 ];
 
 type Noc = { tone: "ok" | "warn" | "danger" | "unknown"; label: string };

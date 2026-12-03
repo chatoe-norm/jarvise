@@ -96,6 +96,7 @@ from jarvise_risk import (
     set_risk_cap,
 )
 from jarvise_trade import live_trading_enabled
+from jarvise_web.admin_partner_api import router as admin_partner_router
 from jarvise_web.outcomes import derive_outcome, empty_outcome_summary, summarize_outcomes
 from jarvise_web.partner_admin_api import _BASIC_CHALLENGE, _ct_equal
 from jarvise_web.partner_admin_api import router as partner_admin_router
@@ -106,6 +107,7 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Jarvise Control", docs_url=None, redoc_url=None)
 app.include_router(partner_portal_router)
+app.include_router(admin_partner_router)
 app.include_router(partner_admin_router)
 security = HTTPBasic(auto_error=False)
 
@@ -1944,6 +1946,7 @@ def analytics_legacy(_: None = Depends(require_auth)) -> FileResponse:
 @app.get("/exchange")
 @app.get("/partner")
 @app.get("/ops")
+@app.get("/admin")
 def spa_routes(_: None = Depends(require_auth)) -> FileResponse:
     return spa_index()
 
