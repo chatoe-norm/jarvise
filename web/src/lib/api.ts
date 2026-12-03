@@ -660,7 +660,7 @@ export const api = {
   partnerSetWebApproval: async (
     partnerId: string,
     status: "approved" | "rejected",
-    expectedStatus: "pending" | "approved" | "rejected" | string,
+    expectedStatus: string,
   ) => {
     const resp = await fetch(
       `/api/owner/partner/web-accounts/${encodeURIComponent(partnerId)}/approval`,
@@ -715,14 +715,11 @@ export type PartnerWebAccount = {
   partner_id: string;
   display_name: string;
   email: string | null;
-  line_sub: string | null;
-  google_sub: string | null;
-  approval_status: "pending" | "approved" | "rejected" | string;
+  has_line: boolean;
+  has_google: boolean;
+  approval_status: string;
   created_at_ms: number;
-  updated_at_ms: number;
-  totp_enabled: boolean;
   ledger_name: string | null;
-  ledger_status: string | null;
 };
 
 export type PartnerOwnerOverview = {
