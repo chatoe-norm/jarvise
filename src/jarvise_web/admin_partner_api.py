@@ -1,7 +1,7 @@
-"""Read-only partner ledger for the Ops Admin page.
+"""Partner ledger for the Ops Admin page.
 
-GET only. Basic Auth on every route. Nothing here writes, and nothing here
-lives under ``/api/partner``.
+GET routes are read-only. POST routes compose a partner command and send it
+to the owner Telegram chat. Nothing here lives under ``/api/partner``.
 """
 
 from __future__ import annotations
@@ -12,15 +12,19 @@ import time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 from jarvise_assist import partner_admin as pa
+from jarvise_assist import partner_fx as fx
 from jarvise_assist import partner_portal as portal
+from jarvise_assist import partner_thb as thb
 from jarvise_assist.futures import build_futures_client
 from jarvise_assist.partner_value import AccountValue, AccountValueError
 from jarvise_ingest.db import open_db
+from jarvise_notify.telegram import edit_message, send_message
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +36,29 @@ def _require_auth(credentials: HTTPBasicCredentials | None = Depends(_security))
     from jarvise_web.app import require_auth
 
     require_auth(credentials)
+
+
+def _host_matches(source: str, host: str) -> bool:
+    return urlparse(source).netloc.lower() == host
+
+
+def _require_write(
+    request: Request,
+    credentials: HTTPBasicCredentials | None = Depends(_security),
+) -> None:
+    """Basic Auth first (401), then the admin CSRF checks (403)."""
+    _require_auth(credentials)
+    if (request.headers.get("x-jarvise-admin") or "").strip() != "1":
+        raise HTTPException(status_code=403, detail="csrf")
+    ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if ctype != "application/json":
+        raise HTTPException(status_code=403, detail="csrf")
+    host = (request.headers.get("host") or "").strip().lower()
+    origin = request.headers.get("origin")
+    referer = request.headers.get("referer")
+    source = origin if origin else referer
+    if not host or not source or not _host_matches(source, host):
+        raise HTTPException(status_code=403, detail="csrf")
 
 
 def _db_path() -> Path:
@@ -130,6 +157,8 @@ def _due_body(rows: list[dict[str, Any]]) -> dict[str, Any]:
                 "expires_at_ms": None if row["expires_at_ms"] is None else int(row["expires_at_ms"]),
             }
         )
+        if row["section"] == "due" and row.get("request_id"):
+            out[-1]["request_id"] = str(row["request_id"])
     return {"rows": out}
 
 
@@ -214,3 +243,159 @@ def partner_verify(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
     finally:
         conn.close()
     return body
+
+
+def _owner_send(text: str, **kwargs: Any) -> int | None:
+    reply_markup = kwargs.get("reply_markup")
+    return send_message(text, reply_markup=reply_markup)
+
+
+def _owner_edit(message_id: int, text: str, **kwargs: Any) -> bool:
+    reply_markup = kwargs.get("reply_markup")
+    return edit_message(message_id, text, reply_markup=reply_markup)
+
+
+def _public_failure(captured: list[str], result: dict[str, Any]) -> dict[str, Any]:
+    message = captured[-1] if captured else pa.thai_reason(str(result.get("reason") or ""))
+    if "/start " in message:
+        message = "ทำไม่สำเร็จ"
+    return {"ok": False, "reason": str(result.get("reason") or "failed"), "message_th": message}
+
+
+@router.get("/commands")
+def partner_commands(limit: int = 50, _auth: None = Depends(_require_auth)) -> dict[str, Any]:
+    cap = 50 if limit > 50 else limit
+    if cap < 1:
+        cap = 1
+    conn = open_db(_db_path())
+    try:
+        rows = pa.list_web_commands(conn, limit=cap)
+    except Exception:
+        logger.warning("admin partner commands read failed")
+        raise HTTPException(status_code=500, detail="read_failed") from None
+    finally:
+        conn.close()
+    return {"rows": rows}
+
+
+@router.post("/command")
+async def partner_command(request: Request, _auth: None = Depends(_require_write)) -> dict[str, Any]:
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail=pa.HELP_TEXT) from None
+    composed = pa.compose_web_command(body)
+    if not composed.get("ok"):
+        raise HTTPException(status_code=400, detail=str(composed.get("message_th") or pa.HELP_TEXT))
+    cmd = str(composed["cmd"])
+    cmd_text = str(composed["cmd_text"])
+    partner_name = composed.get("partner_name")
+    name = None if partner_name is None else str(partner_name)
+    now_ms = _now_ms()
+    conn = open_db(_db_path())
+    try:
+        if cmd in pa.WEB_GATED_CMDS:
+            token = pa.new_web_token()
+            row_id = pa.record_web_command(
+                conn,
+                cmd_text=cmd_text,
+                cmd=cmd,
+                partner_name=name,
+                status="pending",
+                reason=None,
+                now_ms=now_ms,
+                token=token,
+                expires_ms=now_ms + 600_000,
+                decided_ms=None,
+            )
+            try:
+                markup = pa.web_gate_markup(row_id, token)
+            except ValueError:
+                pa.mark_web_command(conn, row_id, "failed", reason="callback_too_long", now_ms=now_ms)
+                logger.info("admin partner command cmd=%s status=failed id=%s", cmd, row_id)
+                return {"ok": False, "reason": "callback_too_long", "message_th": "ทำไม่สำเร็จ"}
+            sent = _owner_send(pa.web_gate_text(cmd_text), reply_markup=markup)
+            if sent is None:
+                pa.mark_web_command(conn, row_id, "failed", reason="telegram_unavailable", now_ms=now_ms)
+                logger.info("admin partner command cmd=%s status=failed id=%s", cmd, row_id)
+                return {
+                    "ok": False,
+                    "reason": "telegram_unavailable",
+                    "message_th": "ส่ง Telegram ไม่ได้",
+                }
+            logger.info("admin partner command cmd=%s status=pending id=%s", cmd, row_id)
+            return {
+                "ok": True,
+                "status": "awaiting_telegram_confirm",
+                "expires_at_ms": now_ms + 600_000,
+            }
+        captured: list[str] = []
+
+        def _send(text: str, **kwargs: Any) -> int | None:
+            captured.append(str(text))
+            return _owner_send(text, **kwargs)
+
+        try:
+            futures = build_futures_client()
+        except Exception:
+            logger.warning("admin partner command client unavailable")
+            futures = None
+        result = pa.dispatch_admin_command(
+            conn,
+            cmd_text,
+            send=_send,
+            edit=_owner_edit,
+            futures=futures,
+            now_ms=now_ms,
+            entered_by="web",
+        )
+        status = "dispatched" if result.get("ok") else "failed"
+        reason = None if result.get("ok") else str(result.get("reason") or "failed")
+        if reason is not None and not reason.replace("_", "").isalnum():
+            reason = "failed"
+        row_id = pa.record_web_command(
+            conn,
+            cmd_text=cmd_text,
+            cmd=cmd,
+            partner_name=name,
+            status=status,
+            reason=None if status == "dispatched" else reason,
+            now_ms=now_ms,
+            token=None,
+            expires_ms=now_ms,
+            decided_ms=now_ms,
+        )
+        logger.info("admin partner command cmd=%s status=%s id=%s", cmd, status, row_id)
+        if not result.get("ok"):
+            return _public_failure(captured, result)
+        return {"ok": True, "status": "sent_to_telegram"}
+    finally:
+        conn.close()
+
+
+@router.post("/due/{request_id}/resend")
+def partner_due_resend(
+    request_id: str,
+    _auth: None = Depends(_require_write),
+) -> dict[str, Any]:
+    conn = open_db(_db_path())
+    try:
+        match = None
+        for row in fx.open_settlements(conn):
+            if str(row.get("stage") or "") == "due" and str(row.get("id") or "") == request_id:
+                match = row
+                break
+        if match is None:
+            raise HTTPException(status_code=404, detail="not_due")
+        sent = _owner_send(thb.due_line(conn, match, _now_ms()), reply_markup=pa._paid_button(request_id))
+    except HTTPException:
+        raise
+    except Exception:
+        logger.warning("admin partner due resend failed")
+        raise HTTPException(status_code=500, detail="read_failed") from None
+    finally:
+        conn.close()
+    if sent is None:
+        return {"ok": False, "reason": "telegram_unavailable", "message_th": "ส่ง Telegram ไม่ได้"}
+    logger.info("admin partner command cmd=due_resend status=sent id=%s", request_id)
+    return {"ok": True, "status": "sent_to_telegram"}

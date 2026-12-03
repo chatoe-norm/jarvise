@@ -1,4 +1,4 @@
-/** Read-only partner Admin tab. Poll matches the dashboard interval. */
+/** Partner Admin tab. Ledger writes are confirmed in Telegram, not in the browser. */
 export const ADMIN_POLL_MS = 30_000;
 
 export const ADMIN_TAB_IDS = ["overview", "due", "closed", "kyc", "verify"] as const;
@@ -88,6 +88,7 @@ export type AdminDueRow = {
   amount: string | null;
   age_ms: number | null;
   expires_at_ms: number | null;
+  request_id?: string;
 };
 
 export type AdminClosedRow = {
@@ -215,3 +216,112 @@ export function sectionLabel(section: string): string {
 export function verifyLabel(code: string): string {
   return VERIFY_LABEL[code] ?? code;
 }
+
+export const GATED_COMMANDS = ["add", "cost", "invite", "unbind"] as const;
+
+export type AdminCommandBody =
+  | { cmd: "init" }
+  | { cmd: "add"; name: string }
+  | { cmd: "dep"; name: string; amount: string }
+  | { cmd: "cost"; name: string; new_cost: string; reason: string }
+  | { cmd: "invite" | "unbind" | "cv" | "wd" | "close"; name: string }
+  | { cmd: "owner"; side: "dep" | "wd"; amount: string; tran_id?: string }
+  | {
+      cmd: "paid";
+      target: string;
+      sold: string;
+      rate: string;
+      trade: string;
+      net: string;
+      chain?: string;
+      wd?: string;
+      bank?: string;
+      slip?: string;
+      sale?: string;
+      note?: string;
+    }
+  | {
+      cmd: "fix";
+      target: string;
+      reason: string;
+      sold?: string;
+      rate?: string;
+      trade?: string;
+      net?: string;
+      chain?: string;
+      wd?: string;
+      bank?: string;
+      slip?: string;
+      sale?: string;
+    }
+  | { cmd: "carry"; name: string; amount: string; rate: string; reason: string };
+
+export type AdminCommandResult = {
+  ok: boolean;
+  status?: string;
+  expires_at_ms?: number;
+  reason?: string;
+  message_th?: string;
+};
+
+export type AdminWebCommand = {
+  id: number;
+  cmd: string;
+  partner_name: string | null;
+  status: string;
+  reason: string | null;
+  created_ms: number;
+  expires_ms: number;
+  decided_ms: number | null;
+};
+
+const COMMAND_STATUS: Record<string, string> = {
+  pending: "รอการกดใน Telegram",
+  confirmed: "ยืนยันแล้ว",
+  cancelled: "ยกเลิก",
+  expired: "หมดอายุ",
+  dispatched: "ส่งไป Telegram แล้ว",
+  failed: "ไม่สำเร็จ",
+};
+
+export function adminPostHeaders(): Record<string, string> {
+  return { "Content-Type": "application/json", "X-Jarvise-Admin": "1" };
+}
+
+export function showInitAction(initialized: boolean): boolean {
+  return !initialized;
+}
+
+export function countdownLabel(expiresAtMs: number, nowMs: number): string {
+  const left = Math.max(0, expiresAtMs - nowMs);
+  const total = Math.ceil(left / 1000);
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+export function commandStatusLabel(status: string): string {
+  return COMMAND_STATUS[status] ?? status;
+}
+
+export function isGatedCommand(cmd: string): boolean {
+  return (GATED_COMMANDS as readonly string[]).includes(cmd);
+}
+
+/** Drop blank optional keys so the server builds the same `p` line as Telegram. */
+export function buildCommand(body: AdminCommandBody): AdminCommandBody {
+  if (body.cmd === "paid" || body.cmd === "fix") {
+    const next: Record<string, string> = { cmd: body.cmd };
+    for (const [key, value] of Object.entries(body)) {
+      if (key === "cmd") continue;
+      if (typeof value === "string" && value.trim() !== "") next[key] = value.trim();
+    }
+    return next as AdminCommandBody;
+  }
+  if (body.cmd === "owner") {
+    const tran = body.tran_id?.trim();
+    return tran ? { ...body, tran_id: tran } : { cmd: "owner", side: body.side, amount: body.amount.trim() };
+  }
+  return body;
+}
+

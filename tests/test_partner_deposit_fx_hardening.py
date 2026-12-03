@@ -534,7 +534,7 @@ def _kyc_schema(conn: Any) -> list[tuple[str, str]]:
 
 def test_fresh_db_is_schema_44_with_fx_columns(tmp_path: Path) -> None:
     conn = open_db(tmp_path / "fresh.db")
-    assert SCHEMA_VERSION == 44 and schema_version(conn) == 44
+    assert SCHEMA_VERSION == 45 and schema_version(conn) == 44
     cols = _cols(conn, "partner_request")
     for name in _FX_COLS:
         assert name in cols
