@@ -20,6 +20,7 @@ import {
   type Meta,
 } from "./api";
 import { BANK_OPTIONS, buildKycFormText } from "./banks";
+import { MAX_DEPOSIT_THB_DEFAULT, canonicalThb } from "./depositAmount";
 import { PRIVACY_BODY, TERMS_BODY } from "./legal";
 import {
   PROMPTPAY_PHONE_DISPLAY,
@@ -44,6 +45,7 @@ const DEPOSIT_ERR_TH: Record<string, string> = {
   bad_amount_precision: "ใส่จำนวนบาทได้ไม่เกิน 2 ตำแหน่งทศนิยม",
   above_max_deposit: "ยอดเกินเพดานต่อครั้ง (10,000,000 บาท)",
   quote_used: "เรทนี้ถูกใช้ไปแล้ว กดโหลดเรทใหม่แล้วส่งอีกครั้ง",
+  slip_store_failed: "บันทึกสลิปไม่สำเร็จ ยังไม่มีรายการฝาก ลองส่งอีกครั้ง",
 };
 
 function depositErrorTh(raw: string): string {
@@ -383,10 +385,14 @@ function Dashboard() {
       ? Math.max(1, Math.ceil((quoteExpiresLocal - nowMs) / 60_000))
       : null;
 
-  const amountNum = useMemo(() => {
-    const n = Number(String(amountThb).replace(/,/g, "").trim());
-    return Number.isFinite(n) && n > 0 ? n : null;
-  }, [amountThb]);
+  const maxDepositThb = useMemo(() => {
+    const n = Number(card?.deposit?.max_deposit_thb ?? "");
+    return Number.isFinite(n) && n > 0 ? n : MAX_DEPOSIT_THB_DEFAULT;
+  }, [card?.deposit?.max_deposit_thb]);
+
+  // Same rules as the server: <= 2 decimals and <= the ceiling. QR, preview and POST use this.
+  const amountCheck = useMemo(() => canonicalThb(amountThb, maxDepositThb), [amountThb, maxDepositThb]);
+  const amountNum = amountCheck.ok ? amountCheck.thb : null;
 
   const quotedUsdtPreview = useMemo(() => {
     if (!amountNum || lockedRate == null) return null;
@@ -401,13 +407,13 @@ function Dashboard() {
   }, [card?.deposit?.min_deposit_usdt, meta?.min_deposit_usdt]);
 
   const canShowQr = useMemo(() => {
-    if (quoteExpired) return false;
+    if (quoteExpired || !amountCheck.ok) return false;
     if (lockedRate == null || quotedUsdtPreview == null || minDepositUsdt == null) return false;
     if (quotedUsdtPreview < minDepositUsdt) return false;
     const gate = card?.deposit;
     if (!gate) return false;
     return gate.active && !gate.kyc_required && !gate.request_pending;
-  }, [quoteExpired, lockedRate, quotedUsdtPreview, minDepositUsdt, card?.deposit]);
+  }, [quoteExpired, amountCheck.ok, lockedRate, quotedUsdtPreview, minDepositUsdt, card?.deposit]);
 
   const qrSvg = useMemo(
     () => (canShowQr && amountNum != null ? promptpayQrSvg(amountNum) : null),
@@ -709,6 +715,9 @@ function Dashboard() {
               setDepositError(null);
             }}
           />
+          {!amountCheck.ok && amountCheck.reason !== "empty" ? (
+            <p className="error center-copy">{depositErrorTh(amountCheck.reason)}</p>
+          ) : null}
           {quotedUsdtPreview != null && !quoteExpired ? (
             <p className="muted center-copy">อ้างอิง ≈ {quotedUsdtPreview.toFixed(2)} USDT</p>
           ) : null}
@@ -763,6 +772,11 @@ function Dashboard() {
             disabled={lockedRate == null}
             onChange={(e) => setSlip(e.target.files?.[0] || null)}
           />
+          {quoteExpired ? (
+            <p className="muted center-copy">
+              ถ้าโอนแล้วและส่งสลิปตอนนี้ ระบบจะคำนวณเรทใหม่ตอนส่ง (จำนวนบาทไม่เปลี่ยน)
+            </p>
+          ) : null}
           <div className="row">
             <button
               className="primary"
@@ -773,8 +787,12 @@ function Dashboard() {
                 setBusySafe(true);
                 setDepositError(null);
                 try {
+                  if (!amountCheck.ok) {
+                    setDepositError(depositErrorTh(amountCheck.reason === "empty" ? "bad_amount" : amountCheck.reason));
+                    return;
+                  }
                   // The server decides whether the quote is still valid.
-                  const out = await deposit(amountThb, slip, card?.deposit?.quote_token);
+                  const out = await deposit(amountCheck.text, slip, card?.deposit?.quote_token);
                   setMessage(
                     out.quote_revalidated
                       ? `ส่งสลิปแล้ว · เรทถูกคำนวณใหม่เป็น ${out.thb_per_usdt ?? "?"} บาท/USDT (เรทล็อกหมดอายุหรือใช้ไปแล้ว) · อ้างอิง ≈ ${out.quoted_usdt} USDT · รอแอดมิน`
