@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  ADMIN_OVERVIEW_POLL_MS,
   ADMIN_POLL_MS,
   ADMIN_TABS,
+  adminPollMs,
+  refreshOnVisible,
+  RefreshGate,
   accountBanner,
   defaultAdminTab,
   fmtNav,
@@ -68,6 +72,14 @@ describe("overview banners", () => {
   it("polls on the same interval as the dashboard", () => {
     assert.equal(ADMIN_POLL_MS, 30_000);
   });
+
+  it("polls the overview every 5 minutes because each read runs a Binance transfer audit", () => {
+    assert.equal(ADMIN_OVERVIEW_POLL_MS, 300_000);
+    assert.equal(adminPollMs("overview"), 300_000);
+    for (const tab of ["due", "closed", "kyc", "verify"] as const) {
+      assert.equal(adminPollMs(tab), 30_000);
+    }
+  });
 });
 
 describe("verifyLabel", () => {
@@ -107,5 +119,38 @@ describe("partner command forms", () => {
       side: "wd",
       amount: "5",
     });
+  });
+});
+
+describe("RefreshGate", () => {
+  it("a refresh for a tab the owner left neither runs nor invalidates the current tab", () => {
+    const gate = new RefreshGate();
+    const overview = gate.begin("overview", "overview");
+    assert.notEqual(overview, null);
+    // Owner switches to "due"; the due refresh starts.
+    const due = gate.begin("due", "due");
+    assert.notEqual(due, null);
+    // A command submitted on overview finishes and asks to refresh the old tab.
+    assert.equal(gate.begin("overview", "due"), null);
+    // The due refresh is still the current one; the late overview answer is stale.
+    assert.equal(gate.isCurrent(due as number, "due", "due"), true);
+    assert.equal(gate.isCurrent(overview as number, "overview", "due"), false);
+  });
+
+  it("an older overlapping poll on the same tab is stale", () => {
+    const gate = new RefreshGate();
+    const first = gate.begin("kyc", "kyc") as number;
+    const second = gate.begin("kyc", "kyc") as number;
+    assert.equal(gate.isCurrent(first, "kyc", "kyc"), false);
+    assert.equal(gate.isCurrent(second, "kyc", "kyc"), true);
+  });
+});
+
+describe("refreshOnVisible", () => {
+  it("skips the overview audit when the last overview read is under a minute old", () => {
+    assert.equal(refreshOnVisible("overview", 1_000_000, 1_030_000), false);
+    assert.equal(refreshOnVisible("overview", 1_000_000, 1_060_000), true);
+    assert.equal(refreshOnVisible("overview", null, 1_000_000), true);
+    assert.equal(refreshOnVisible("due", 1_000_000, 1_000_001), true);
   });
 });

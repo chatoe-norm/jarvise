@@ -540,6 +540,8 @@ services:
       - JARVISE_PARTNER_THB_PER_USDT=${JARVISE_PARTNER_THB_PER_USDT:-36}
       - JARVISE_PARTNER_FX_SPREAD_BPS=${JARVISE_PARTNER_FX_SPREAD_BPS:-0}
       - JARVISE_PARTNER_SLIP_DIR=${JARVISE_PARTNER_SLIP_DIR:-/data/partner-slips}
+      # Public partner tunnel hostname. Set => every non-/api/partner path on that Host is 404. Empty = off.
+      - JARVISE_PARTNER_PUBLIC_HOST=${JARVISE_PARTNER_PUBLIC_HOST:-}
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
     volumes:

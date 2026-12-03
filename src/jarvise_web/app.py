@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import json
 import logging
 import math
@@ -11,6 +12,7 @@ import os
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, status
@@ -110,6 +112,49 @@ app.include_router(partner_portal_router)
 app.include_router(admin_partner_router)
 app.include_router(partner_admin_router)
 security = HTTPBasic(auto_error=False)
+
+_PARTNER_PUBLIC_PREFIX = "/api/partner"
+
+
+def _request_host(raw: str) -> str:
+    host = raw.strip().lower()
+    if host.startswith("["):
+        return host.split("]", 1)[0] + "]"
+    return host.split(":", 1)[0].rstrip(".")
+
+
+@functools.lru_cache(maxsize=8)
+def _public_host_setting(raw: str) -> str:
+    """Hostname from JARVISE_PARTNER_PUBLIC_HOST; tolerate a pasted https:// URL."""
+    value = raw.strip()
+    if "//" in value:
+        try:
+            value = urlsplit(value).netloc
+        except ValueError:
+            value = ""
+    host = _request_host(value)
+    if "/" in host:
+        logger.warning("JARVISE_PARTNER_PUBLIC_HOST is not a hostname; public host guard off")
+        return ""
+    return host
+
+
+@app.middleware("http")
+async def partner_public_host_guard(request: Request, call_next: Any) -> Any:
+    """On the public partner host only /api/partner/* exists; everything else is a plain 404.
+
+    Defense in depth behind the tunnel path rule. Strict no-op while
+    JARVISE_PARTNER_PUBLIC_HOST is unset or empty.
+    """
+    public = _public_host_setting(os.environ.get("JARVISE_PARTNER_PUBLIC_HOST") or "")
+    if public:
+        host = _request_host(request.headers.get("host") or "")
+        path = request.url.path
+        allowed = path == _PARTNER_PUBLIC_PREFIX or path.startswith(_PARTNER_PUBLIC_PREFIX + "/")
+        if host == public and not allowed:
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+    return await call_next(request)
+
 
 REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")
 QDRANT_URL = os.environ.get("QDRANT_URL", "http://qdrant:6333")

@@ -56,6 +56,9 @@ _WEB_REJECTED_CMDS = frozenset({"kyc", "help", "overview", "due", "closed"})
 _GATE_EXPIRED_MSG = "คำสั่งจากเว็บหมดอายุแล้ว — ส่งใหม่จากหน้าแอดมิน"
 _GATE_CLOSED_MSG = "คำสั่งนี้ปิดไปแล้ว"
 _GATE_BAD_MSG = "ปุ่มไม่ถูกต้อง"
+# Free text from the web (cost/carry/fix reason, paid note); matches partner_thb.parse_paid_command.
+_WEB_TEXT_MAX = 200
+_WEB_TEXT_LONG_MSG = f"ข้อความยาวเกิน {_WEB_TEXT_MAX} ตัวอักษร"
 _TRAN_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
 _OWNER_STALE_MSG = "การ์ดหมดอายุแล้ว — พิมพ์คำสั่งใหม่"
 _GUARD_OVERRIDE_S = 900
@@ -893,7 +896,7 @@ def _format_overview(snap: dict[str, Any]) -> str:
         lines.append(f"ค้างจ่าย {fmt_usdt(due)}")
         if due > 0:
             lines.append(f"⚠️ ค้างจ่าย {fmt_usdt(due)} — ถ้าโอน USDT ออกแล้วให้กด 📤 (p due)")
-        if snap["nav_error"]:
+        if snap["nav_error"] is not None:
             lines.append(thai_reason(str(snap["nav_error"])))
         elif snap["nav"] is not None:
             lines.append(f"NAV {fmt_nav(snap['nav'])} · หน่วยรวม {fmt_units(snap['units'])}")
@@ -2238,7 +2241,7 @@ def _amount_canonical(raw: Any, *, allow_zero: bool) -> str | None:
 
 
 def _web_name(raw: Any) -> str | None:
-    if not isinstance(raw, str) or not _NAME_RE.match(raw):
+    if not isinstance(raw, str) or not _NAME_RE.fullmatch(raw):
         return None
     return raw
 
@@ -2288,6 +2291,8 @@ def _paid_line(body: dict[str, Any], *, fix: bool) -> dict[str, Any]:
         note = body.get(note_key)
         if not isinstance(note, str) or "\r" in note:
             return _compose_fail(thb._FIX_USAGE if fix else thb._PAID_USAGE)
+        if len(note.strip()) > _WEB_TEXT_MAX:
+            return _compose_fail(_WEB_TEXT_LONG_MSG)
         text = text + "\n" + note.strip()
     if fix and len(text.partition("\n")[2].strip()) < 10:
         return _compose_fail(thb._REASON_NEED)
@@ -2342,6 +2347,8 @@ def compose_web_command(body: Any) -> dict[str, Any]:
             return _compose_fail(HELP_TEXT)
         if len(reason) < 10:
             return _compose_fail(thai_reason("reason_short"))
+        if len(reason) > _WEB_TEXT_MAX:
+            return _compose_fail(_WEB_TEXT_LONG_MSG)
         text = f"p cost {name} {new_cost} {reason}"
         partner_name = name
     elif cmd == "carry":
@@ -2353,6 +2360,8 @@ def compose_web_command(body: Any) -> dict[str, Any]:
             return _compose_fail(thb._CARRY_USAGE)
         if len(reason.strip()) < 10 or "\r" in reason:
             return _compose_fail(thb._REASON_NEED)
+        if len(reason.strip()) > _WEB_TEXT_MAX:
+            return _compose_fail(_WEB_TEXT_LONG_MSG)
         text = f"p carry {name} settle {amount} {rate}\n{reason.strip()}"
         first = text.split("\n", 1)[0].split()
         if len(first) != 6 or first[3].lower() != "settle":
@@ -2369,7 +2378,7 @@ def compose_web_command(body: Any) -> dict[str, Any]:
         if tran in (None, ""):
             text = f"p owner {side} {amount}"
         else:
-            if not isinstance(tran, str) or not _TRAN_ID_RE.match(tran):
+            if not isinstance(tran, str) or not _TRAN_ID_RE.fullmatch(tran):
                 return _compose_fail(HELP_TEXT)
             text = f"p owner {side} {amount} {tran}"
         partner_name = None
@@ -2486,6 +2495,15 @@ def _reason_code(result: dict[str, Any]) -> str:
     return "failed"
 
 
+def _web_gate_cmd_ok(row: sqlite3.Row) -> bool:
+    """A tap may only run a gated command whose stored text still parses to the stored cmd."""
+    cmd = str(row["cmd"] or "")
+    if cmd not in WEB_GATED_CMDS:
+        return False
+    parsed = parse_partner_command(str(row["cmd_text"] or ""))
+    return isinstance(parsed, dict) and not parsed.get("error") and parsed.get("cmd") == cmd
+
+
 def _handle_web_gate_callback(
     conn: sqlite3.Connection,
     data: str,
@@ -2531,6 +2549,25 @@ def _handle_web_gate_callback(
             edit(int(mid), _GATE_EXPIRED_MSG, reply_markup={"inline_keyboard": []})
         return {"ok": False, "reason": "expired"}
     want = "confirmed" if confirm is not None else "cancelled"
+    if want == "confirmed" and not _web_gate_cmd_ok(row):
+        with transaction(conn):
+            refused = conn.execute(
+                """
+                UPDATE partner_web_commands
+                SET status = 'failed', reason = 'bad_cmd', decided_ms = ?
+                WHERE id = ? AND status = 'pending'
+                """,
+                (int(now_ms), row_id),
+            )
+            refused_now = int(refused.rowcount) == 1
+        if not refused_now:
+            answer(_GATE_CLOSED_MSG)
+            return {"ok": False, "reason": "closed"}
+        answer(_GATE_BAD_MSG)
+        if mid is not None:
+            edit(int(mid), _GATE_BAD_MSG, reply_markup={"inline_keyboard": []})
+        logger.warning("partner web gate refused a stored command id=%s", row_id)
+        return {"ok": False, "reason": "bad_cmd"}
     with transaction(conn):
         cur = conn.execute(
             """
@@ -2552,7 +2589,9 @@ def _handle_web_gate_callback(
     captured: list[str] = []
 
     def _send(text: str, **kwargs: Any) -> Any:
-        captured.append(str(text))
+        # Only owner-chat text may become the card body; partner messages carry chat_id.
+        if kwargs.get("chat_id") is None:
+            captured.append(str(text))
         return send(text, **kwargs)
 
     result = dispatch_admin_command(

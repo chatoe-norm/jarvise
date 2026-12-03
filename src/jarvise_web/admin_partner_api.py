@@ -8,14 +8,15 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 import time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from starlette.concurrency import run_in_threadpool
 
 from jarvise_assist import partner_admin as pa
 from jarvise_assist import partner_fx as fx
@@ -23,31 +24,39 @@ from jarvise_assist import partner_portal as portal
 from jarvise_assist import partner_thb as thb
 from jarvise_assist.futures import build_futures_client
 from jarvise_assist.partner_value import AccountValue, AccountValueError
-from jarvise_ingest.db import open_db
+from jarvise_ingest.db import BUSY_TIMEOUT_MS, SCHEMA_VERSION, open_db, schema_version
 from jarvise_notify.telegram import edit_message, send_message
+from jarvise_web.partner_admin_api import require_owner
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/admin/partner")
-_security = HTTPBasic(auto_error=False)
+_TELEGRAM_DOWN = {"ok": False, "reason": "telegram_unavailable", "message_th": "ส่ง Telegram ไม่ได้"}
+# The command already staged a pending request / draft / preview token, and the send may have been
+# a timeout that Telegram still delivered. Tell the owner to check before repeating.
+_TELEGRAM_DOWN_STAGED = {
+    "ok": False,
+    "reason": "telegram_unavailable_staged",
+    "message_th": "ส่งการ์ดไม่ถึง Telegram — อาจมีรายการค้างอยู่ ตรวจ Telegram หรือรอหมดอายุก่อนสั่งซ้ำ",
+}
 
 
-def _require_auth(credentials: HTTPBasicCredentials | None = Depends(_security)) -> None:
-    from jarvise_web.app import require_auth
-
-    require_auth(credentials)
+def _require_auth(request: Request) -> None:
+    """Same owner gate as /api/owner/partner: 404 via the tunnel, 503 when auth is unset."""
+    require_owner(request)
 
 
 def _host_matches(source: str, host: str) -> bool:
-    return urlparse(source).netloc.lower() == host
+    try:
+        netloc = urlparse(source).netloc.lower()
+    except ValueError:  # e.g. "http://[" is never same-origin
+        return False
+    return bool(netloc) and netloc == host
 
 
-def _require_write(
-    request: Request,
-    credentials: HTTPBasicCredentials | None = Depends(_security),
-) -> None:
-    """Basic Auth first (401), then the admin CSRF checks (403)."""
-    _require_auth(credentials)
+def _require_write(request: Request) -> None:
+    """Owner gate first (404/503/401), then the admin CSRF checks (403)."""
+    _require_auth(request)
     if (request.headers.get("x-jarvise-admin") or "").strip() != "1":
         raise HTTPException(status_code=403, detail="csrf")
     ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
@@ -64,6 +73,45 @@ def _require_write(
 def _db_path() -> Path:
     raw = os.environ.get("JARVISE_DB") or "data/analytics/jarvise.db"
     return Path(raw)
+
+
+_DB_NOT_READY_TH = "ฐานข้อมูลยังไม่พร้อม — หน้านี้อ่านอย่างเดียว ไม่สร้างหรืออัปเกรดฐานข้อมูล"
+
+
+def _db_unavailable(reason: str) -> HTTPException:
+    return HTTPException(status_code=503, detail={"reason": reason, "message": _DB_NOT_READY_TH})
+
+
+def _open_read_only() -> sqlite3.Connection:
+    """Open the existing ledger for a GET snapshot: mode=ro + query_only, never open_db().
+
+    No file creation, no migrations or repairs. A missing file or a schema other than
+    this build's SCHEMA_VERSION is a 503 instead of a silent create/upgrade.
+    """
+    path = _db_path()
+    if not path.is_file():
+        logger.warning("admin partner read-only db missing")
+        raise _db_unavailable("db_missing")
+    uri = "file:" + quote(path.resolve().as_posix()) + "?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_MS / 1000.0)
+    except sqlite3.Error as e:
+        logger.warning("admin partner read-only db open failed (%s)", type(e).__name__)
+        raise _db_unavailable("db_unreadable") from None
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA query_only = ON")
+        version = schema_version(conn)
+    except sqlite3.Error as e:
+        conn.close()
+        logger.warning("admin partner read-only db unreadable (%s)", type(e).__name__)
+        raise _db_unavailable("db_unreadable") from None
+    if version != SCHEMA_VERSION:
+        conn.close()
+        logger.warning("admin partner db schema %s != %s", version, SCHEMA_VERSION)
+        raise _db_unavailable("db_schema_unsupported")
+    return conn
 
 
 def _now_ms() -> int:
@@ -180,10 +228,13 @@ def _closed_body(rows: list[dict[str, Any]]) -> dict[str, Any]:
 @router.get("/overview")
 def partner_overview(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
     now_ms = _now_ms()
-    conn = open_db(_db_path())
+    conn = _open_read_only()
     try:
         av, futures, guard = _account(conn, now_ms=now_ms)
         snap = pa.overview_snapshot(conn, av, now_ms=now_ms, futures=futures, read_guard=guard)
+    except sqlite3.Error as e:
+        logger.warning("admin partner read-only query failed (%s)", type(e).__name__)
+        raise _db_unavailable("db_unreadable") from None
     except Exception:
         logger.warning("admin partner overview read failed")
         raise HTTPException(status_code=500, detail="read_failed") from None
@@ -195,9 +246,12 @@ def partner_overview(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
 @router.get("/due")
 def partner_due(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
     now_ms = _now_ms()
-    conn = open_db(_db_path())
+    conn = _open_read_only()
     try:
         rows = pa.due_snapshot(conn, now_ms=now_ms)
+    except sqlite3.Error as e:
+        logger.warning("admin partner read-only query failed (%s)", type(e).__name__)
+        raise _db_unavailable("db_unreadable") from None
     except Exception:
         logger.warning("admin partner due read failed")
         raise HTTPException(status_code=500, detail="read_failed") from None
@@ -208,9 +262,12 @@ def partner_due(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
 
 @router.get("/closed")
 def partner_closed(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
-    conn = open_db(_db_path())
+    conn = _open_read_only()
     try:
         rows = pa.closed_snapshot(conn)
+    except sqlite3.Error as e:
+        logger.warning("admin partner read-only query failed (%s)", type(e).__name__)
+        raise _db_unavailable("db_unreadable") from None
     except Exception:
         logger.warning("admin partner closed read failed")
         raise HTTPException(status_code=500, detail="read_failed") from None
@@ -221,9 +278,12 @@ def partner_closed(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
 
 @router.get("/kyc")
 def payout_list(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
-    conn = open_db(_db_path())
+    conn = _open_read_only()
     try:
         rows = pa.kyc_list_snapshot(conn)
+    except sqlite3.Error as e:
+        logger.warning("admin partner read-only query failed (%s)", type(e).__name__)
+        raise _db_unavailable("db_unreadable") from None
     except Exception:
         logger.warning("admin partner kyc read failed")
         raise HTTPException(status_code=500, detail="read_failed") from None
@@ -234,9 +294,12 @@ def payout_list(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
 
 @router.get("/verify")
 def partner_verify(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
-    conn = open_db(_db_path())
+    conn = _open_read_only()
     try:
         body = pa.verify_snapshot(conn)
+    except sqlite3.Error as e:
+        logger.warning("admin partner read-only query failed (%s)", type(e).__name__)
+        raise _db_unavailable("db_unreadable") from None
     except Exception:
         logger.warning("admin partner verify read failed")
         raise HTTPException(status_code=500, detail="read_failed") from None
@@ -246,8 +309,14 @@ def partner_verify(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
 
 
 def _owner_send(text: str, **kwargs: Any) -> int | None:
-    reply_markup = kwargs.get("reply_markup")
-    return send_message(text, reply_markup=reply_markup)
+    """Owner chat by default. A partner send (chat_id) keeps its chat and protect_content."""
+    chat_id = kwargs.get("chat_id")
+    return send_message(
+        text,
+        reply_markup=kwargs.get("reply_markup"),
+        chat_id=None if chat_id is None else str(chat_id),
+        protect_content=bool(kwargs.get("protect_content", False)),
+    )
 
 
 def _owner_edit(message_id: int, text: str, **kwargs: Any) -> bool:
@@ -267,9 +336,12 @@ def partner_commands(limit: int = 50, _auth: None = Depends(_require_auth)) -> d
     cap = 50 if limit > 50 else limit
     if cap < 1:
         cap = 1
-    conn = open_db(_db_path())
+    conn = _open_read_only()
     try:
         rows = pa.list_web_commands(conn, limit=cap, now_ms=_now_ms())
+    except sqlite3.Error as e:
+        logger.warning("admin partner read-only query failed (%s)", type(e).__name__)
+        raise _db_unavailable("db_unreadable") from None
     except Exception:
         logger.warning("admin partner commands read failed")
         raise HTTPException(status_code=500, detail="read_failed") from None
@@ -284,6 +356,12 @@ async def partner_command(request: Request, _auth: None = Depends(_require_write
         body = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail=pa.HELP_TEXT) from None
+    # DB, Binance and Telegram calls block; keep them off the event loop (public portal, /healthz).
+    result: dict[str, Any] = await run_in_threadpool(_run_command, body)
+    return result
+
+
+def _run_command(body: Any) -> dict[str, Any]:
     composed = pa.compose_web_command(body)
     if not composed.get("ok"):
         raise HTTPException(status_code=400, detail=str(composed.get("message_th") or pa.HELP_TEXT))
@@ -318,11 +396,7 @@ async def partner_command(request: Request, _auth: None = Depends(_require_write
             if sent is None:
                 pa.mark_web_command(conn, row_id, "failed", reason="telegram_unavailable", now_ms=now_ms)
                 logger.info("admin partner command cmd=%s status=failed id=%s", cmd, row_id)
-                return {
-                    "ok": False,
-                    "reason": "telegram_unavailable",
-                    "message_th": "ส่ง Telegram ไม่ได้",
-                }
+                return dict(_TELEGRAM_DOWN)
             logger.info("admin partner command cmd=%s status=pending id=%s", cmd, row_id)
             return {
                 "ok": True,
@@ -330,10 +404,15 @@ async def partner_command(request: Request, _auth: None = Depends(_require_write
                 "expires_at_ms": now_ms + 600_000,
             }
         captured: list[str] = []
+        owner_failed: list[bool] = []
 
         def _send(text: str, **kwargs: Any) -> int | None:
-            captured.append(str(text))
-            return _owner_send(text, **kwargs)
+            sent = _owner_send(text, **kwargs)
+            if kwargs.get("chat_id") is None:
+                captured.append(str(text))
+                if sent is None:
+                    owner_failed.append(True)
+            return sent
 
         try:
             futures = build_futures_client()
@@ -349,8 +428,12 @@ async def partner_command(request: Request, _auth: None = Depends(_require_write
             now_ms=now_ms,
             entered_by="web",
         )
-        status = "dispatched" if result.get("ok") else "failed"
-        reason = None if result.get("ok") else str(result.get("reason") or "failed")
+        telegram_down = bool(owner_failed)
+        status = "dispatched" if result.get("ok") and not telegram_down else "failed"
+        if telegram_down:
+            reason: str | None = "telegram_unavailable"
+        else:
+            reason = None if result.get("ok") else str(result.get("reason") or "failed")
         if reason is not None and not reason.replace("_", "").isalnum():
             reason = "failed"
         row_id = pa.record_web_command(
@@ -366,6 +449,9 @@ async def partner_command(request: Request, _auth: None = Depends(_require_write
             decided_ms=now_ms,
         )
         logger.info("admin partner command cmd=%s status=%s id=%s", cmd, status, row_id)
+        if telegram_down:
+            # Never claim sent_to_telegram when an owner-chat send failed.
+            return dict(_TELEGRAM_DOWN_STAGED if result.get("ok") else _TELEGRAM_DOWN)
         if not result.get("ok"):
             return _public_failure(captured, result)
         return {"ok": True, "status": "sent_to_telegram"}
@@ -396,6 +482,6 @@ def partner_due_resend(
     finally:
         conn.close()
     if sent is None:
-        return {"ok": False, "reason": "telegram_unavailable", "message_th": "ส่ง Telegram ไม่ได้"}
+        return dict(_TELEGRAM_DOWN)
     logger.info("admin partner command cmd=due_resend status=sent id=%s", request_id)
     return {"ok": True, "status": "sent_to_telegram"}

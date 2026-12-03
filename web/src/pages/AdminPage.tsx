@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import {
-  ADMIN_POLL_MS,
+  adminPollMs,
+  refreshOnVisible,
+  RefreshGate,
   ADMIN_TABS,
   accountBanner,
   buildCommand,
@@ -240,37 +242,53 @@ export function AdminPage() {
   const [expiresAt, setExpiresAt] = useState<number | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
+  const activeTab = useRef<AdminTabId>(tab);
+  const gate = useRef(new RefreshGate());
+  const lastOverviewAt = useRef<number | null>(null);
 
   const refresh = useCallback(async (active: AdminTabId) => {
+    // Only the newest refresh for the tab on screen may write state: a late answer for a tab the
+    // owner already left, or an older overlapping poll, must not overwrite newer data.
+    const token = gate.current.begin(active, activeTab.current);
+    if (token == null) return;
+    const stale = () => !gate.current.isCurrent(token, active, activeTab.current);
+    // Stamp at start: a failing overview still ran the server-side audit.
+    if (active === "overview") lastOverviewAt.current = Date.now();
     setLoading(true);
     try {
       const commandRows = api.adminPartnerCommands();
       if (active === "overview") {
         const [data, listed] = await Promise.all([api.adminPartnerOverview(), commandRows]);
+        if (stale()) return;
         setLoad({ tab: "overview", data });
         setCommands(listed.rows);
       } else if (active === "due") {
         const [data, listed] = await Promise.all([api.adminPartnerDue(), commandRows]);
+        if (stale()) return;
         setLoad({ tab: "due", data: data.rows });
         setCommands(listed.rows);
       } else if (active === "closed") {
         const [data, listed] = await Promise.all([api.adminPartnerClosed(), commandRows]);
+        if (stale()) return;
         setLoad({ tab: "closed", data: data.rows });
         setCommands(listed.rows);
       } else if (active === "kyc") {
         const [data, listed] = await Promise.all([api.adminPartnerKyc(), commandRows]);
+        if (stale()) return;
         setLoad({ tab: "kyc", data: data.rows });
         setCommands(listed.rows);
       } else {
         const [data, listed] = await Promise.all([api.adminPartnerVerify(), commandRows]);
+        if (stale()) return;
         setLoad({ tab: "verify", data });
         setCommands(listed.rows);
       }
       setError(null);
     } catch (err) {
+      if (stale()) return;
       setError(err instanceof Error ? err.message : "อ่านข้อมูลไม่ได้");
     } finally {
-      setLoading(false);
+      if (!stale()) setLoading(false);
     }
   }, []);
 
@@ -281,12 +299,14 @@ export function AdminPage() {
   }, []);
 
   useEffect(() => {
+    activeTab.current = tab;
     void refresh(tab);
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void refresh(tab);
-    }, ADMIN_POLL_MS);
+    }, adminPollMs(tab));
     const onVisible = () => {
-      if (document.visibilityState === "visible") void refresh(tab);
+      if (document.visibilityState !== "visible") return;
+      if (refreshOnVisible(tab, lastOverviewAt.current, Date.now())) void refresh(tab);
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
@@ -323,7 +343,7 @@ export function AdminPage() {
         result.status === "awaiting_telegram_confirm" && result.expires_at_ms != null ? result.expires_at_ms : null,
       );
       setDraft(null);
-      void refresh(tab);
+      void refresh(activeTab.current);
     } catch (err) {
       setNotice(err instanceof Error ? err.message : "ทำไม่สำเร็จ");
       setExpiresAt(null);

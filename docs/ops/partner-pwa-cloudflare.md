@@ -49,6 +49,7 @@ Env on VPS `web` / jobs (owner edits `.env`; agents only name keys):
 - `JARVISE_PARTNER_THB_PER_USDT=36` (fallback THB/USDT when Binance TH is unreachable; must be 20..80, otherwise 36 is used)
 - `JARVISE_PARTNER_FX_SPREAD_BPS=0` (owner deposit spread in basis points, integer 0..500, default 0; values above 500 are capped, invalid means 0; it raises THB/USDT so the partner gets fewer USDT)
 - `JARVISE_PARTNER_SLIP_DIR=/opt/jarvise/data/partner-slips`
+- `JARVISE_PARTNER_PUBLIC_HOST=partner-api.normfintech.cloud` (optional, web only; empty = off). When set, the web app answers a plain 404 for every path on that Host except `/api/partner/*`, behind the tunnel path rule. Set it only to the exact tunnel hostname. It relies on cloudflared passing the public Host through: check that the `partner-api` ingress rule has no `originRequest.httpHostHeader` override (the tunnel path rule already 404s `/healthz`, so a curl through the tunnel cannot prove this), and that `/api/partner/meta` still answers after setting it.
 
 Passkey RP id must match the Pages hostname. Cookie `SameSite=Lax` works when API is a subdomain of `normfintech.cloud` only if you later share a parent cookie domain; preferred setup is same-site via a Worker that proxies `/api/partner` to the tunnel while Pages serves the SPA on the apex.
 
