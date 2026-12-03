@@ -185,7 +185,7 @@ def require_auth(credentials: HTTPBasicCredentials | None = Depends(security)) -
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Auth required",
-            headers={"WWW-Authenticate": "Basic"},
+            headers=_BASIC_CHALLENGE,
         )
     # Compare UTF-8 bytes: str compare_digest raises TypeError (500) on non-ASCII config.
     user_ok = _ct_equal(credentials.username, user)
@@ -194,7 +194,7 @@ def require_auth(credentials: HTTPBasicCredentials | None = Depends(security)) -
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid credentials",
-            headers={"WWW-Authenticate": "Basic"},
+            headers=_BASIC_CHALLENGE,
         )
 
 
