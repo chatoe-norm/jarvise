@@ -269,7 +269,7 @@ def partner_commands(limit: int = 50, _auth: None = Depends(_require_auth)) -> d
         cap = 1
     conn = open_db(_db_path())
     try:
-        rows = pa.list_web_commands(conn, limit=cap)
+        rows = pa.list_web_commands(conn, limit=cap, now_ms=_now_ms())
     except Exception:
         logger.warning("admin partner commands read failed")
         raise HTTPException(status_code=500, detail="read_failed") from None

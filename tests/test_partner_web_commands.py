@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 
@@ -478,6 +479,41 @@ def test_resend_sends_the_paid_button_and_writes_nothing(
         "SELECT payout_micro, status, payout_state FROM partner_request WHERE id = ?", (rid,)
     ).fetchone()
     assert tuple(after) == tuple(before)
+    conn.close()
+
+
+def test_stale_pending_lists_as_expired_without_a_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "web.db"
+    _env(monkeypatch, path)
+    conn = open_db(path)
+    now = int(time.time() * 1000)
+    conn.executemany(
+        """
+        INSERT INTO partner_web_commands (
+            token_hash, cmd_text, cmd, partner_name, status,
+            created_ms, expires_ms
+        ) VALUES (?, ?, 'add', ?, 'pending', ?, ?)
+        """,
+        (
+            ("a" * 64, "p add Old", "Old", now - 700_000, now - 1),
+            ("b" * 64, "p add New", "New", now, now + 600_000),
+        ),
+    )
+    conn.commit()
+    before = conn.execute(
+        "SELECT id, status, decided_ms, expires_ms FROM partner_web_commands ORDER BY id"
+    ).fetchall()
+    listed = TestClient(app).get("/api/admin/partner/commands", headers=_auth_headers())
+    assert listed.status_code == 200
+    by_name = {row["partner_name"]: row["status"] for row in listed.json()["rows"]}
+    assert by_name == {"Old": "expired", "New": "pending"}
+    after = conn.execute(
+        "SELECT id, status, decided_ms, expires_ms FROM partner_web_commands ORDER BY id"
+    ).fetchall()
+    assert [tuple(row) for row in after] == [tuple(row) for row in before]
+    assert all(row["status"] == "pending" for row in after)
     conn.close()
 
 

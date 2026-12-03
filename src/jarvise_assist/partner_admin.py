@@ -2401,8 +2401,14 @@ def mark_web_command(
         )
 
 
-def list_web_commands(conn: sqlite3.Connection, *, limit: int) -> list[dict[str, Any]]:
+def list_web_commands(conn: sqlite3.Connection, *, limit: int, now_ms: int) -> list[dict[str, Any]]:
+    """Read the audit list. A pending row past ``expires_ms`` is reported expired.
+
+    This does not write. A late tap still records ``expired`` in
+    ``_handle_web_gate_callback``.
+    """
     cap = max(1, min(int(limit), 50))
+    clock = int(now_ms)
     rows = conn.execute(
         """
         SELECT id, cmd, partner_name, status, reason, created_ms, expires_ms, decided_ms
@@ -2414,12 +2420,15 @@ def list_web_commands(conn: sqlite3.Connection, *, limit: int) -> list[dict[str,
     ).fetchall()
     out: list[dict[str, Any]] = []
     for row in rows:
+        status = str(row["status"])
+        if status == "pending" and int(row["expires_ms"]) <= clock:
+            status = "expired"
         out.append(
             {
                 "id": int(row["id"]),
                 "cmd": str(row["cmd"]),
                 "partner_name": None if row["partner_name"] is None else str(row["partner_name"]),
-                "status": str(row["status"]),
+                "status": status,
                 "reason": None if row["reason"] is None else str(row["reason"]),
                 "created_ms": int(row["created_ms"]),
                 "expires_ms": int(row["expires_ms"]),
