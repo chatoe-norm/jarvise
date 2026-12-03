@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import logging
@@ -21,6 +22,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from jarvise_assist import partner_fx_th as fx
 from jarvise_assist import partner_store as ps
 from jarvise_ingest.db import transaction
 
@@ -79,18 +81,45 @@ def _derive(info: bytes) -> bytes:
     return HKDF(algorithm=SHA256(), length=32, salt=None, info=info).derive(_master_key())
 
 
+_QUOTE_VERSION = "v2"
+_QUOTE_MAX_LEN = 512
+_QUOTE_SIG_LEN = 32
+_B64URL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+
+
+def _b64url_decode_strict(part: str) -> bytes | None:
+    if not part or any(ch not in _B64URL_CHARS for ch in part):
+        return None
+    try:
+        return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+    except (ValueError, binascii.Error):
+        return None
+
+
 def mint_deposit_fx_quote(
     *,
     partner_id: str,
-    rate: Decimal,
+    base_rate: Decimal,
     source: str,
+    spread_bps: int,
     now_ms: int,
     ttl_ms: int = DEPOSIT_FX_QUOTE_TTL_MS,
+    quote_id: str | None = None,
 ) -> dict[str, Any]:
-    """HMAC quote token for Mini App QR / deposit. Rate is THB per 1 USDT."""
+    """HMAC quote token for Mini App QR / deposit. Rates are THB per 1 USDT.
+
+    The token carries the pre-spread base rate and the spread, so the server
+    recomputes the final rate the same way on submit. ``quote_id`` makes each
+    token single-use once a deposit request stores it.
+    """
+    if source not in fx.RATE_SOURCES:
+        raise ValueError("bad_source")
+    if not fx.rate_in_bounds(base_rate) or not fx.spread_in_bounds(spread_bps):
+        raise ValueError("bad_rate")
+    qid = quote_id or secrets.token_hex(12)
     expires_at_ms = int(now_ms) + int(ttl_ms)
-    rate_s = format(rate, "f")
-    payload = f"{partner_id}|{rate_s}|{source}|{expires_at_ms}"
+    base_s = format(base_rate, "f")
+    payload = f"{_QUOTE_VERSION}|{partner_id}|{base_s}|{source}|{int(spread_bps)}|{expires_at_ms}|{qid}"
     key = _derive(_DEPOSIT_FX_QUOTE_INFO)
     sig = hmac.new(key, payload.encode("utf-8"), hashlib.sha256).digest()
     token = (
@@ -98,11 +127,16 @@ def mint_deposit_fx_quote(
         + "."
         + base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
     )
+    rate = fx.apply_spread(base_rate, int(spread_bps))
     return {
         "quote_token": token,
-        "thb_per_usdt": rate_s,
+        "quote_id": qid,
+        "thb_per_usdt": format(rate, "f"),
+        "base_thb_per_usdt": base_s,
+        "spread_bps": int(spread_bps),
         "source": source,
         "expires_at_ms": expires_at_ms,
+        "ttl_ms": int(ttl_ms),
     }
 
 
@@ -112,41 +146,46 @@ def verify_deposit_fx_quote(
     partner_id: str,
     now_ms: int,
 ) -> dict[str, Any] | None:
-    """Return locked quote fields or None when missing/expired/tampered/wrong partner."""
+    """Return locked quote fields or None when missing/expired/tampered/wrong partner/out of bounds."""
     raw = (token or "").strip()
-    if not raw or "." not in raw:
+    if not raw or len(raw) > _QUOTE_MAX_LEN or raw.count(".") != 1:
         return None
     payload_b64, sig_b64 = raw.split(".", 1)
-    try:
-        pad_p = "=" * (-len(payload_b64) % 4)
-        pad_s = "=" * (-len(sig_b64) % 4)
-        payload = base64.urlsafe_b64decode(payload_b64 + pad_p).decode("utf-8")
-        sig = base64.urlsafe_b64decode(sig_b64 + pad_s)
-    except Exception:  # noqa: BLE001
+    payload_b = _b64url_decode_strict(payload_b64)
+    sig = _b64url_decode_strict(sig_b64)
+    if payload_b is None or sig is None or len(sig) != _QUOTE_SIG_LEN:
         return None
     key = _derive(_DEPOSIT_FX_QUOTE_INFO)
-    expect = hmac.new(key, payload.encode("utf-8"), hashlib.sha256).digest()
+    expect = hmac.new(key, payload_b, hashlib.sha256).digest()
     if not hmac.compare_digest(sig, expect):
         return None
-    parts = payload.split("|")
-    if len(parts) != 4:
+    try:
+        payload = payload_b.decode("utf-8")
+    except UnicodeDecodeError:
         return None
-    pid, rate_s, source, exp_s = parts
-    if pid != str(partner_id):
+    parts = payload.split("|")
+    if len(parts) != 7 or parts[0] != _QUOTE_VERSION:
+        return None
+    _v, pid, base_s, source, bps_s, exp_s, qid = parts
+    if pid != str(partner_id) or not qid:
         return None
     try:
         expires_at_ms = int(exp_s)
-        rate = Decimal(rate_s)
+        bps = int(bps_s)
+        base_rate = Decimal(base_s)
     except (ValueError, InvalidOperation):
         return None
-    if not rate.is_finite() or rate <= 0:
+    if source not in fx.RATE_SOURCES:
+        return None
+    if not fx.rate_in_bounds(base_rate) or not fx.spread_in_bounds(bps):
         return None
     if int(now_ms) >= expires_at_ms:
         return None
-    if source not in {"binance_th", "env"}:
-        return None
     return {
-        "thb_per_usdt": rate,
+        "quote_id": qid,
+        "base_thb_per_usdt": base_rate,
+        "thb_per_usdt": fx.apply_spread(base_rate, bps),
+        "spread_bps": bps,
         "source": source,
         "expires_at_ms": expires_at_ms,
     }

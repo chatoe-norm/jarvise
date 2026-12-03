@@ -6,11 +6,13 @@ import base64
 import os
 import secrets
 import socket
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from jarvise_assist import partner_fx as fx
+from jarvise_assist import partner_fx_th
 from jarvise_assist import partner_kyc as pk
 from jarvise_assist import partner_store as ps
 from network_blocked import NetworkBlockedError
@@ -220,3 +222,15 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "raw_reader: load account snapshots without making the directory read-only",
     )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_partner_fx(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The deposit FX cache is process-wide; clear it around every test.
+
+    The owner spread env is also unset so a dev shell value never changes quotes.
+    """
+    monkeypatch.delenv("JARVISE_PARTNER_FX_SPREAD_BPS", raising=False)
+    partner_fx_th.clear_fx_cache()
+    yield
+    partner_fx_th.clear_fx_cache()

@@ -245,15 +245,17 @@ def test_expired_tampered_other_partner_tokens_requote(
     assert login.status_code == 200
     expired = auth.mint_deposit_fx_quote(
         partner_id=pid,
-        rate=Decimal("36"),
+        base_rate=Decimal("36"),
         source="binance_th",
+        spread_bps=0,
         now_ms=auth.now_ms() - auth.DEPOSIT_FX_QUOTE_TTL_MS - 1,
     )["quote_token"]
     tampered = token_a[:-4] + ("AAAA" if not token_a.endswith("AAAA") else "BBBB")
     other_tok = auth.mint_deposit_fx_quote(
         partner_id=other,
-        rate=Decimal("36"),
+        base_rate=Decimal("36"),
         source="binance_th",
+        spread_bps=0,
         now_ms=auth.now_ms(),
     )["quote_token"]
     conn = open_db(Path(os.environ["JARVISE_DB"]))
