@@ -42,8 +42,8 @@ _MSG_AUTH_NOT_CONFIGURED = "ยังไม่ได้ตั้ง WEB_BASIC_AU
 def _ct_equal(supplied: str, configured: str) -> bool:
     """Constant-time compare on UTF-8 bytes (``str`` compare_digest rejects non-ASCII)."""
     return hmac.compare_digest(
-        supplied.encode("utf-8", "surrogatepass"),
-        configured.encode("utf-8", "surrogatepass"),
+        supplied.encode("utf-8", "surrogateescape"),
+        configured.encode("utf-8", "surrogateescape"),
     )
 
 
@@ -103,7 +103,11 @@ def require_same_origin(request: Request) -> None:
     origin = request.headers.get("origin")
     if origin is not None:
         host = (request.headers.get("host") or "").lower()
-        if origin.lower() == "null" or urlsplit(origin).netloc.lower() != host:
+        try:
+            origin_host = urlsplit(origin).netloc.lower()
+        except ValueError:  # e.g. "http://[" — malformed Origin is never same-origin
+            origin_host = ""
+        if origin.lower() == "null" or not origin_host or origin_host != host:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="cross_site_blocked")
 
 

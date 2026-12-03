@@ -556,15 +556,53 @@ def test_csrf_cross_site_post_blocked_even_with_valid_auth(
     assert telegram_sent == []
 
 
-def test_same_origin_post_allowed(client: TestClient, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("host", "origin"),
+    [
+        ("testserver", "http://testserver"),
+        ("100.64.0.1:8080", "http://100.64.0.1:8080"),
+        ("[fd7a::1]:8080", "http://[fd7a::1]:8080"),
+        ("jarvise:8080", "http://jarvise:8080"),
+        ("jarvise.tail1234.ts.net:8080", "http://JARVISE.tail1234.ts.net:8080"),
+        ("localhost:5173", "http://localhost:5173"),
+    ],
+)
+def test_same_origin_post_allowed(client: TestClient, tmp_path: Path, host: str, origin: str) -> None:
     pid = _signup(client, email="same-origin@example.com")
     resp = client.post(
         _approval_url(pid),
-        headers={**_auth_headers(), "origin": "http://testserver", "sec-fetch-site": "same-origin"},
+        headers={**_auth_headers(), "host": host, "origin": origin, "sec-fetch-site": "same-origin"},
         json={"status": "approved", "expected_status": "pending"},
     )
     assert resp.status_code == 200
     assert _db_status(tmp_path, pid) == auth.APPROVAL_APPROVED
+
+
+@pytest.mark.parametrize("origin", ["http://[", "", "http:///", "://bad"])
+def test_malformed_origin_is_403_not_500(client: TestClient, tmp_path: Path, origin: str) -> None:
+    pid = _signup(client, email="bad-origin@example.com")
+    resp = client.post(
+        _approval_url(pid),
+        headers={**_auth_headers(), "origin": origin},
+        json={"status": "approved", "expected_status": "pending"},
+    )
+    assert resp.status_code == 403
+    assert _db_status(tmp_path, pid) == auth.APPROVAL_PENDING
+
+
+def test_assets_gate_non_ascii_credentials_never_raise() -> None:
+    from jarvise_web.app import _basic_header_ok
+
+    def header(raw: str) -> str:
+        return "Basic " + base64.b64encode(raw.encode()).decode()
+
+    user, password = "เจ้าของ", "รหัสลับ🔐"
+    assert _basic_header_ok(header(f"{user}:{password}"), user, password) is True
+    assert _basic_header_ok(header(f"{user}:wrong"), user, password) is False
+    assert _basic_header_ok(header(f"wrong:{password}"), user, password) is False
+    assert _basic_header_ok(header("owner:secret"), user, password) is False
+    assert _basic_header_ok("Basic !!!", user, password) is False
+    assert _basic_header_ok(None, user, password) is False
 
 
 def test_unauthenticated_post_never_changes_anything(

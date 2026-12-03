@@ -105,7 +105,7 @@ export function PartnerPage() {
       if (err instanceof PartnerApprovalConflictError) {
         await load();
         const current = err.approvalStatus
-          ? `สถานะปัจจุบัน: ${err.approvalStatus}`
+          ? `สถานะปัจจุบัน: ${approvalBadge(err.approvalStatus).label}`
           : err.message;
         setError(current);
       } else {
@@ -208,7 +208,7 @@ export function PartnerPage() {
             <Card>
               <CardContent className="pt-4">
                 <p className="text-xs text-[var(--color-muted)]">รออนุมัติเว็บ</p>
-                <p className="text-2xl font-semibold tabular-nums">{pending.length}</p>
+                <p className="text-2xl font-semibold tabular-nums">{data ? pending.length : "—"}</p>
               </CardContent>
             </Card>
             <Card>
