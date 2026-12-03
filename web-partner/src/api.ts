@@ -7,6 +7,10 @@ export type Meta = {
   min_deposit_usdt: string;
   /** Server current THB per 1 USDT (not a secret). */
   thb_per_usdt?: string;
+  /** Pre-spread market/env rate. */
+  base_thb_per_usdt?: string;
+  /** Owner deposit spread in basis points (already included in thb_per_usdt). */
+  spread_bps?: number;
   /** `binance_th` or `env` fallback. */
   source?: string;
   google_client_id: string | null;
@@ -24,9 +28,15 @@ export type DepositGate = {
   kyc_required: boolean;
   request_pending: boolean;
   min_deposit_usdt: string;
+  max_deposit_thb?: string;
   thb_per_usdt?: string;
+  base_thb_per_usdt?: string;
+  spread_bps?: number;
   source?: string;
   expires_at_ms?: number;
+  /** Quote lifetime and the server clock at mint time; the client never trusts its own clock for expiry. */
+  ttl_ms?: number;
+  server_now_ms?: number;
   quote_token?: string;
 };
 
@@ -127,9 +137,13 @@ export function deposit(amountThb: string, slip: File, quoteToken?: string) {
     ok: boolean;
     request_id: string;
     quoted_usdt: string;
+    amount_thb?: string;
     thb_per_usdt?: string;
+    base_thb_per_usdt?: string;
+    spread_bps?: number;
     source?: string;
     quote_revalidated?: boolean;
+    requote_reason?: string | null;
   }>("/api/partner/deposit", {
     method: "POST",
     body: form,

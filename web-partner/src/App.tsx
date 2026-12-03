@@ -41,6 +41,9 @@ const DEPOSIT_ERR_TH: Record<string, string> = {
   closed: "พอร์ตปิดแล้ว ไม่สามารถฝากได้",
   pending_approval: "รอแอดมินอนุมัติบัญชีก่อน",
   rejected: "บัญชีถูกปฏิเสธ",
+  bad_amount_precision: "ใส่จำนวนบาทได้ไม่เกิน 2 ตำแหน่งทศนิยม",
+  above_max_deposit: "ยอดเกินเพดานต่อครั้ง (10,000,000 บาท)",
+  quote_used: "เรทนี้ถูกใช้ไปแล้ว กดโหลดเรทใหม่แล้วส่งอีกครั้ง",
 };
 
 function depositErrorTh(raw: string): string {
@@ -323,9 +326,14 @@ function Dashboard() {
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusySafe] = useState(false);
 
+  // Local time the card (and its quote) arrived. Expiry = this + server-side remaining time,
+  // so a device clock that is wrong does not hide the QR forever.
+  const [cardReceivedAt, setCardReceivedAt] = useState<number | null>(null);
+
   async function refresh() {
     const data = await fetchCard();
     setCard(data);
+    setCardReceivedAt(Date.now());
   }
 
   useEffect(() => {
@@ -355,9 +363,25 @@ function Dashboard() {
   }, [card?.deposit?.thb_per_usdt, meta?.thb_per_usdt]);
 
   const rateSource = card?.deposit?.source ?? meta?.source ?? null;
-  const quoteExpiresAt = card?.deposit?.expires_at_ms ?? null;
-  const quoteExpired =
-    quoteExpiresAt != null && Number.isFinite(quoteExpiresAt) && nowMs >= Number(quoteExpiresAt);
+  const spreadBps = Number(card?.deposit?.spread_bps ?? meta?.spread_bps ?? 0) || 0;
+  const baseRate = card?.deposit?.base_thb_per_usdt ?? meta?.base_thb_per_usdt ?? null;
+  const quoteExpiresLocal = useMemo(() => {
+    const gate = card?.deposit;
+    if (!gate || cardReceivedAt == null) return null;
+    let remaining: number | null = null;
+    if (gate.expires_at_ms != null && gate.server_now_ms != null) {
+      remaining = Number(gate.expires_at_ms) - Number(gate.server_now_ms);
+    } else if (gate.ttl_ms != null) {
+      remaining = Number(gate.ttl_ms);
+    }
+    if (remaining == null || !Number.isFinite(remaining)) return null;
+    return cardReceivedAt + Math.max(0, remaining);
+  }, [card?.deposit, cardReceivedAt]);
+  const quoteExpired = quoteExpiresLocal != null && nowMs >= quoteExpiresLocal;
+  const quoteMinutesLeft =
+    quoteExpiresLocal != null && !quoteExpired
+      ? Math.max(1, Math.ceil((quoteExpiresLocal - nowMs) / 60_000))
+      : null;
 
   const amountNum = useMemo(() => {
     const n = Number(String(amountThb).replace(/,/g, "").trim());
@@ -393,7 +417,8 @@ function Dashboard() {
   function applyUsdtShortcut(usdt: number) {
     if (lockedRate == null || quoteExpired) return;
     setSelectedUsdt(usdt);
-    setAmountThb(String(Math.round(usdt * lockedRate * 100) / 100));
+    // Round THB up so the server (which rounds USDT down) never lands below the shortcut.
+    setAmountThb(String(Math.ceil(usdt * lockedRate * 100 - 1e-6) / 100));
   }
 
   useEffect(() => {
@@ -643,6 +668,14 @@ function Dashboard() {
           ) : rateSource === "binance_th" ? (
             <p className="muted center-copy">เรทจาก Binance TH (ask)</p>
           ) : null}
+          {spreadBps > 0 ? (
+            <p className="muted center-copy">
+              รวมสเปรด {spreadBps} bps{baseRate ? ` (ตลาด ${baseRate})` : ""}
+            </p>
+          ) : null}
+          {quoteMinutesLeft != null ? (
+            <p className="muted center-copy">ล็อกเรทนี้อีกประมาณ {quoteMinutesLeft} นาที</p>
+          ) : null}
           {quoteExpired ? (
             <p className="error center-copy">
               เรทล็อกหมดอายุ — QR ถูกซ่อน โหลดเรทใหม่ได้ (จำนวนบาทไม่เปลี่ยน)
@@ -740,8 +773,13 @@ function Dashboard() {
                 setBusySafe(true);
                 setDepositError(null);
                 try {
+                  // The server decides whether the quote is still valid.
                   const out = await deposit(amountThb, slip, card?.deposit?.quote_token);
-                  setMessage(`ส่งสลิปแล้ว · อ้างอิง ≈ ${out.quoted_usdt} USDT · รอแอดมิน`);
+                  setMessage(
+                    out.quote_revalidated
+                      ? `ส่งสลิปแล้ว · เรทถูกคำนวณใหม่เป็น ${out.thb_per_usdt ?? "?"} บาท/USDT (เรทล็อกหมดอายุหรือใช้ไปแล้ว) · อ้างอิง ≈ ${out.quoted_usdt} USDT · รอแอดมิน`
+                      : `ส่งสลิปแล้ว · เรท ${out.thb_per_usdt ?? "?"} บาท/USDT · อ้างอิง ≈ ${out.quoted_usdt} USDT · รอแอดมิน`,
+                  );
                   setView("home");
                   await refresh();
                 } catch (err) {
