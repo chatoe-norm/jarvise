@@ -32,11 +32,12 @@ _UNCHANGED = (
     "hermes-ingest",
 )
 # Re-pinned for PR #434 (on main): web gains JARVISE_PARTNER_FX_SPREAD_BPS (deposit FX spread, default 0).
-_UNCHANGED_SHA = "4d3ccdce7053c40cb60f00a9551430539efe3c7866156706da8aeb9e626c6106"
+# Re-pinned for fix/partner-admin-auth-hardening: web gains JARVISE_PARTNER_PUBLIC_HOST (empty = off).
+_UNCHANGED_SHA = "10480725c68e047369ff06b4b4f9073df7cbffbfc8c31480186dcc461c6a1fe0"
 # web and worker environment blocks (including the PR #434 FX env on main). Jobs is allowed to grow for the reader.
 # Jobs environment block on main 2da7575 (PR #441 base), without the reader lines this branch adds.
 _JOBS_BASE_ENV_SHA = "ef42af80c2309161c418cda62edd2a9a2f42a6ce351fda0794b9b671eeb855ad"
-_WEB_WORKER_ENV_SHA = "a6047522acd4f4ea1e7cad373f04736bfb2191f90b74f4667ea64307c44729a2"
+_WEB_WORKER_ENV_SHA = "75ed56c05be7253f57cb5f661700538812810bb1f0867b87e2a5ccaf5f3c6060"
 _JOBS_READER_EXPLICIT = {
     "HERMES_ACCOUNT_SNAPSHOT_READER_MODE": "off",
     "HERMES_ACCOUNT_SNAPSHOT_ALERTS_ON": "false",
@@ -418,6 +419,9 @@ def test_web_and_worker_env_unchanged() -> None:
     assert "JARVISE_PARTNER_THB_PER_USDT=${JARVISE_PARTNER_THB_PER_USDT:-36}" in jobs
     for block in (jobs, blocks[0]):
         assert "JARVISE_PARTNER_FX_SPREAD_BPS=${JARVISE_PARTNER_FX_SPREAD_BPS:-0}" in block
+    # Public-host guard: web only, empty default keeps it off.
+    assert "JARVISE_PARTNER_PUBLIC_HOST=${JARVISE_PARTNER_PUBLIC_HOST:-}" in blocks[0]
+    assert "JARVISE_PARTNER_PUBLIC_HOST" not in jobs
 
 
 def test_jobs_forwards_the_account_snapshot_reader() -> None:

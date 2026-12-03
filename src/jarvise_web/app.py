@@ -111,6 +111,33 @@ app.include_router(admin_partner_router)
 app.include_router(partner_admin_router)
 security = HTTPBasic(auto_error=False)
 
+_PARTNER_PUBLIC_PREFIX = "/api/partner"
+
+
+def _request_host(raw: str) -> str:
+    host = raw.strip().lower()
+    if host.startswith("["):
+        return host.split("]", 1)[0] + "]"
+    return host.split(":", 1)[0]
+
+
+@app.middleware("http")
+async def partner_public_host_guard(request: Request, call_next: Any) -> Any:
+    """On the public partner host only /api/partner/* exists; everything else is a plain 404.
+
+    Defense in depth behind the tunnel path rule. Strict no-op while
+    JARVISE_PARTNER_PUBLIC_HOST is unset or empty.
+    """
+    public = _request_host(os.environ.get("JARVISE_PARTNER_PUBLIC_HOST") or "")
+    if public:
+        host = _request_host(request.headers.get("host") or "")
+        path = request.url.path
+        allowed = path == _PARTNER_PUBLIC_PREFIX or path.startswith(_PARTNER_PUBLIC_PREFIX + "/")
+        if host == public and not allowed:
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+    return await call_next(request)
+
+
 REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")
 QDRANT_URL = os.environ.get("QDRANT_URL", "http://qdrant:6333")
 COLLECTION = os.environ.get("QDRANT_COLLECTION", "jarvise_doctrine")
