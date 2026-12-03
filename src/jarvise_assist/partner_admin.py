@@ -49,9 +49,15 @@ _OWNER_CONFIRM_RE = re.compile(r"^pa:oy:([0-9a-f]{32})$")
 _OWNER_CANCEL_RE = re.compile(r"^pa:on:([0-9a-f]{32})$")
 _WEB_CONFIRM_RE = re.compile(r"^pa:wy:([0-9]+):([0-9a-f]{32})$")
 _WEB_CANCEL_RE = re.compile(r"^pa:wn:([0-9]+):([0-9a-f]{32})$")
+_FEE_CONFIRM_RE = re.compile(r"^pa:sy:([0-9]+):([0-9a-f]{32})$")
+_FEE_CANCEL_RE = re.compile(r"^pa:sn:([0-9]+):([0-9a-f]{32})$")
+_LIMIT_CONFIRM_RE = re.compile(r"^pa:ly:([0-9]+):([0-9a-f]{32})$")
+_LIMIT_CANCEL_RE = re.compile(r"^pa:ln:([0-9]+):([0-9a-f]{32})$")
 _WEB_GATE_MS = 600_000
 WEB_GATED_CMDS = frozenset({"add", "cost", "invite", "unbind"})
-WEB_OWN_CMDS = frozenset({"init", "dep", "cv", "wd", "close", "paid", "fix", "carry", "owner"})
+WEB_OWN_CMDS = frozenset(
+    {"init", "dep", "cv", "wd", "close", "paid", "fix", "carry", "owner", "fee", "limits"}
+)
 _WEB_REJECTED_CMDS = frozenset({"kyc", "help", "overview", "due", "closed"})
 _GATE_EXPIRED_MSG = "คำสั่งจากเว็บหมดอายุแล้ว — ส่งใหม่จากหน้าแอดมิน"
 _GATE_CLOSED_MSG = "คำสั่งนี้ปิดไปแล้ว"
@@ -88,7 +94,12 @@ HELP_TEXT = (
     "p — สรุปพอร์ต\n"
     "p help — รายการคำสั่ง\n"
     "p init — ตั้งต้นครั้งแรก\n"
-    "p add <ชื่อ> — เพิ่มพาร์ทเนอร์ (ค่าธรรมเนียม 50%)\n"
+    "p add <ชื่อ> — เพิ่มพาร์ทเนอร์ (ใช้ส่วนแบ่งค่าเริ่มต้น)\n"
+    "p fee — ดูส่วนแบ่งแอดมิน\n"
+    "p fee default <เปอร์เซ็นต์> — เปลี่ยนค่าเริ่มต้น (ยืนยันก่อน)\n"
+    "p fee <ชื่อ> <เปอร์เซ็นต์|default> — กำหนดส่วนแบ่งรายคน (ยืนยันก่อน)\n"
+    "p limits — ดูขั้นต่ำ\n"
+    "p limits <convert|withdraw|deposit|close> <ค่า> — เปลี่ยนขั้นต่ำ (ยืนยันก่อน)\n"
     "p dep <ชื่อ> <จำนวน> — บันทึกฝาก (ยืนยันก่อน)\n"
     "p cost <ชื่อ> <ทุนใหม่> <เหตุผล> — ปรับทุน (เหตุผลอย่างน้อย 10 ตัวอักษร)\n"
     "p invite <ชื่อ> — ออกลิงก์เชิญผูก Telegram\n"
@@ -352,6 +363,31 @@ def parse_partner_command(text: str) -> dict[str, Any] | None:
                 return {"error": "usage"}
             tran_id = parts[4]
         return {"cmd": "owner", "side": side, "amount": amount, "tran_id": tran_id}
+    if head == "fee":
+        if len(parts) == 2:
+            return {"cmd": "fee", "mode": "show"}
+        if len(parts) == 4 and parts[2].lower() == "default":
+            bps = ps.canonical_fee_percent(parts[3])
+            if bps is None:
+                return {"error": "usage"}
+            return {"cmd": "fee", "mode": "default", "bps": bps}
+        if len(parts) == 4 and _NAME_RE.match(parts[2]):
+            if parts[3].lower() == "default":
+                return {"cmd": "fee", "mode": "partner", "name": parts[2], "bps": None}
+            bps = ps.canonical_fee_percent(parts[3])
+            if bps is None:
+                return {"error": "usage"}
+            return {"cmd": "fee", "mode": "partner", "name": parts[2], "bps": bps}
+        return {"error": "usage"}
+    if head == "limits":
+        if len(parts) == 2:
+            return {"cmd": "limits", "mode": "show"}
+        if len(parts) == 4 and parts[2].lower() in ("convert", "withdraw", "deposit", "close"):
+            canonical = ps.canonical_limit_value(parts[2].lower(), parts[3])
+            if canonical is None:
+                return {"error": "usage"}
+            return {"cmd": "limits", "mode": "set", "kind": parts[2].lower(), "value": canonical}
+        return {"error": "usage"}
     return {"error": "usage"}
 
 
@@ -826,6 +862,14 @@ def overview_snapshot(
             "value": None,
             "profit": None,
             "fee_if_closed": None,
+            "fee_bps": ps.effective_fee_bps(conn, p),
+            "fee_source": (
+                "admin"
+                if int(p["is_admin"] or 0) == 1
+                else "override"
+                if ps.fee_is_override(p)
+                else "default"
+            ),
             "gross": None,
             "fee": None,
             "net": None,
@@ -1398,7 +1442,7 @@ def _handle_add(conn: sqlite3.Connection, name: str, *, send: Any, now_ms: int) 
         send(_name_taken_text(str(existing["name"]), closed=str(existing["status"]) == "closed"))
         return {"ok": False, "reason": "duplicate_name"}
     try:
-        created = ps.create_partner(conn, name=name, fee_rate_bps=5000, now_ms=now_ms)
+        created = ps.create_partner(conn, name=name, now_ms=now_ms)
     except sqlite3.IntegrityError:
         again = _find_partner_by_name(conn, name)
         label = str(again["name"]) if again is not None else name
@@ -1412,7 +1456,9 @@ def _handle_add(conn: sqlite3.Connection, name: str, *, send: Any, now_ms: int) 
         label = str(again["name"]) if again is not None else name
         send(_name_taken_text(label, closed=closed) if reason == "duplicate_name" else thai_reason(reason))
         return {"ok": False, "reason": reason}
-    send(f"เพิ่ม {name} แล้ว · ค่าธรรมเนียม 50% · ยังไม่มีเงิน")
+    added = ps.get_partner(conn, str(created["partner_id"]))
+    shown = ps.fee_default_bps(conn) if added is None else ps.effective_fee_bps(conn, added)
+    send(f"เพิ่ม {name} แล้ว · ค่าธรรมเนียม {ps.bps_percent_text(shown)}% · ยังไม่มีเงิน")
     return {"ok": True, "cmd": "add", "name": name}
 
 
@@ -1750,7 +1796,11 @@ def _admin_request_message(
         return {"ok": False, "reason": av.reason}
     created = ps.create_request(conn, str(row["id"]), kind, now_ms, source="admin")
     if not created.get("ok"):
-        send(thai_reason(str(created.get("reason") or "")))
+        reason = str(created.get("reason") or "")
+        if reason == "below_min_deposit":
+            send(f"ฝากขั้นต่ำ {ps.min_deposit_usdt(conn)} USDT")
+        else:
+            send(thai_reason(reason))
         return {"ok": False, "reason": created.get("reason")}
     rid = str(created["request_id"])
     due = ps.payouts_due_total(conn)
@@ -1761,7 +1811,7 @@ def _admin_request_message(
     if not isinstance(n, pl.Refusal):
         units = ps.units_from_e8(int(row["units_e8"]))
         cost = ps.usdt_from_micro(int(row["cost_micro"]))
-        fee_rate = ps.fee_rate_from_bps(int(row["fee_rate_bps"]))
+        fee_rate = ps.fee_rate_from_bps(ps.effective_fee_bps(conn, row))
         if kind == "convert":
             cv = pl.plan_convert(units=units, cost=cost, fee_rate=fee_rate, nav=n)
             if not isinstance(cv, pl.Refusal):
@@ -2382,6 +2432,30 @@ def compose_web_command(body: Any) -> dict[str, Any]:
                 return _compose_fail(HELP_TEXT)
             text = f"p owner {side} {amount} {tran}"
         partner_name = None
+    elif cmd == "fee":
+        mode = body.get("mode")
+        if mode == "default":
+            percent = body.get("percent")
+            if not isinstance(percent, str):
+                return _compose_fail(HELP_TEXT)
+            text = f"p fee default {percent.strip()}"
+            partner_name = None
+        elif mode == "partner":
+            name = _web_name(body.get("name"))
+            percent = body.get("percent")
+            if name is None or not isinstance(percent, str):
+                return _compose_fail(HELP_TEXT)
+            text = f"p fee {name} {percent.strip()}"
+            partner_name = name
+        else:
+            return _compose_fail(HELP_TEXT)
+    elif cmd == "limits":
+        kind = body.get("kind")
+        value = body.get("value")
+        if kind not in ("convert", "withdraw", "deposit", "close") or not isinstance(value, str):
+            return _compose_fail(HELP_TEXT)
+        text = f"p limits {kind} {value.strip()}"
+        partner_name = None
     elif cmd == "paid":
         return _paid_line(body, fix=False)
     elif cmd == "fix":
@@ -2752,6 +2826,23 @@ def dispatch_admin_command(
                 entered_by=entered_by,
                 now_ms=now_ms,
             )
+        if cmd == "fee":
+            return _handle_fee(
+                conn,
+                parsed,
+                send=send,
+                futures=futures,
+                now_ms=now_ms,
+                entered_by=entered_by,
+            )
+        if cmd == "limits":
+            return _handle_limits(
+                conn,
+                parsed,
+                send=send,
+                now_ms=now_ms,
+                entered_by=entered_by,
+            )
         if cmd == "kyc_list":
             return _handle_kyc_list(conn, send=send, now_ms=now_ms)
         if cmd == "kyc_show":
@@ -2794,6 +2885,401 @@ _APPROVAL_STATUS_TH = {
 }
 
 
+_LIMIT_LABELS = {
+    "convert": "ทบกำไรขั้นต่ำ (ส่วนแบ่งหลังหักค่าธรรมเนียม)",
+    "withdraw": "ถอนกำไรขั้นต่ำ",
+    "deposit": "ฝากขั้นต่ำ",
+    "close": "ปิดพอร์ตได้หลัง",
+}
+_PREVIEW_LIMIT = 3500
+
+
+def _split_preview(header: str, lines: list[str]) -> list[str]:
+    chunks: list[str] = []
+    current = header
+    for line in lines:
+        nxt = line if not current else f"{current}\n{line}"
+        if len(nxt) > _PREVIEW_LIMIT and current:
+            chunks.append(current)
+            current = line
+        else:
+            current = nxt
+    if current:
+        chunks.append(current)
+    return chunks or [header]
+
+
+def _setting_markup(yes_prefix: str, no_prefix: str, row_id: int, token: str) -> dict[str, Any]:
+    yes = f"{yes_prefix}:{int(row_id)}:{token}"
+    no = f"{no_prefix}:{int(row_id)}:{token}"
+    if len(yes.encode("utf-8")) > 64 or len(no.encode("utf-8")) > 64:
+        raise ValueError("callback_too_long")
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "✅ ยืนยัน", "callback_data": yes},
+                {"text": "✖️ ยกเลิก", "callback_data": no},
+            ]
+        ]
+    }
+
+
+def _send_setting_preview(
+    conn: sqlite3.Connection,
+    *,
+    cmd: str,
+    cmd_text: str,
+    partner_name: str | None,
+    messages: list[str],
+    yes_prefix: str,
+    no_prefix: str,
+    now_ms: int,
+    entered_by: str,
+    send: Any,
+) -> dict[str, Any]:
+    source = "web" if entered_by == "web" else "admin"
+    token = new_web_token()
+    row_id = record_web_command(
+        conn,
+        cmd_text=cmd_text,
+        cmd=cmd,
+        partner_name=partner_name,
+        status="pending",
+        reason=source,
+        now_ms=now_ms,
+        token=token,
+        expires_ms=int(now_ms) + _WEB_GATE_MS,
+        decided_ms=None,
+    )
+    try:
+        markup = _setting_markup(yes_prefix, no_prefix, row_id, token)
+    except ValueError:
+        mark_web_command(conn, row_id, "failed", reason="callback_too_long", now_ms=now_ms)
+        send(_FAIL_MSG)
+        return {"ok": False, "reason": "callback_too_long"}
+    body = messages or ["ยืนยันการเปลี่ยนแปลง"]
+    for text in body[:-1]:
+        if send(text) is None:
+            mark_web_command(conn, row_id, "failed", reason="telegram_unavailable", now_ms=now_ms)
+            return {"ok": False, "reason": "telegram_unavailable"}
+    if send(body[-1], reply_markup=markup) is None:
+        mark_web_command(conn, row_id, "failed", reason="telegram_unavailable", now_ms=now_ms)
+        return {"ok": False, "reason": "telegram_unavailable"}
+    return {"ok": True, "cmd": cmd, "status": "awaiting_telegram_confirm"}
+
+
+def _fee_preview_line(item: dict[str, Any]) -> str:
+    old_t = ps.bps_percent_text(int(item["old_bps"]))
+    new_t = ps.bps_percent_text(int(item["new_bps"]))
+    name = str(item["name"])
+    change = f"{old_t}% → {new_t}%"
+    if str(item["status"]) != "active":
+        return f"{name} · ปิดแล้ว · {change} · ไม่ตัดรอบ"
+    if int(item["old_bps"]) == int(item["new_bps"]):
+        return f"{name} · {change} · อัตราเท่าเดิม"
+    if not item.get("settle"):
+        profit = item.get("profit")
+        shown = "—" if profit is None else fmt_usdt(Decimal(profit))
+        return f"{name} · {change} · กำไร {shown} · ไม่ตัดรอบ"
+    return (
+        f"{name} · {change} · กำไร {fmt_usdt(Decimal(item['profit']))}"
+        f" · ค่าธรรมเนียม {fmt_usdt(Decimal(item['fee']))}"
+        f" (หน่วย {fmt_units(Decimal(item['fee_units']))})"
+        f" · ทุนใหม่ {fmt_usdt(Decimal(item['cost_after']))}"
+    )
+
+
+def _handle_fee(
+    conn: sqlite3.Connection,
+    parsed: dict[str, Any],
+    *,
+    send: Any,
+    futures: Any,
+    now_ms: int,
+    entered_by: str,
+) -> dict[str, Any]:
+    if parsed.get("mode") == "show":
+        try:
+            default_bps = ps.fee_default_bps(conn)
+        except ValueError:
+            send("ตั้งค่าส่วนแบ่งใช้ไม่ได้")
+            return {"ok": False, "reason": "bad_fee"}
+        lines = [f"ส่วนแบ่งแอดมินค่าเริ่มต้น {ps.bps_percent_text(default_bps)}%"]
+        for row in ps.list_partners(conn):
+            if int(row["is_admin"] or 0) == 1:
+                continue
+            bps = ps.effective_fee_bps(conn, row)
+            label = "กำหนดเอง" if ps.fee_is_override(row) else "ค่าเริ่มต้น"
+            lines.append(f"{row['name']} · {ps.bps_percent_text(bps)}% · {label}")
+        send("\n".join(lines))
+        return {"ok": True, "cmd": "fee"}
+    client = _resolve_client(futures)
+    av = _read_v(client, now_ms=now_ms)
+    if isinstance(av, AccountValueError):
+        send(thai_reason(av.reason, detail=av.detail))
+        return {"ok": False, "reason": av.reason}
+    partner_id: str | None = None
+    stored_name: str | None = None
+    if parsed.get("mode") == "partner":
+        found = _find_partner_by_name(conn, str(parsed["name"]))
+        if found is None:
+            send(thai_reason("not_found"))
+            return {"ok": False, "reason": "not_found"}
+        partner_id = str(found["id"])
+        stored_name = str(found["name"])
+    described = ps.describe_fee_change(
+        conn,
+        mode=str(parsed["mode"]),
+        partner_id=partner_id,
+        new_bps=parsed.get("bps"),
+        account_value=av.value,
+    )
+    if not described.get("ok"):
+        send(thai_reason(str(described.get("reason") or "")))
+        return {"ok": False, "reason": described.get("reason")}
+    if parsed["mode"] == "default":
+        cmd_text = f"p fee default {ps.bps_percent_text(int(parsed['bps']))}"
+        header = f"เปลี่ยนส่วนแบ่งค่าเริ่มต้นเป็น {ps.bps_percent_text(int(parsed['bps']))}%"
+    elif parsed.get("bps") is None:
+        cmd_text = f"p fee {stored_name} default"
+        header = f"ให้ {stored_name} ใช้ส่วนแบ่งค่าเริ่มต้น"
+    else:
+        cmd_text = f"p fee {stored_name} {ps.bps_percent_text(int(parsed['bps']))}"
+        header = f"กำหนดส่วนแบ่ง {stored_name} เป็น {ps.bps_percent_text(int(parsed['bps']))}%"
+    detail = [_fee_preview_line(item) for item in described["lines"]]
+    if not detail:
+        detail = ["ไม่มีพาร์ทเนอร์ที่ใช้อัตราค่าเริ่มต้น"]
+    messages = _split_preview(header + "\nกดยืนยันภายใน 10 นาที · ตัวเลขคำนวณใหม่ตอนกด", detail)
+    return _send_setting_preview(
+        conn,
+        cmd="fee",
+        cmd_text=cmd_text,
+        partner_name=stored_name,
+        messages=messages,
+        yes_prefix="pa:sy",
+        no_prefix="pa:sn",
+        now_ms=now_ms,
+        entered_by=entered_by,
+        send=send,
+    )
+
+
+def _limit_current(conn: sqlite3.Connection, kind: str) -> str:
+    if kind == "convert":
+        return format(ps.min_convert_share_usdt(conn), "f")
+    if kind == "withdraw":
+        return format(ps.min_withdraw_cash_usdt(conn), "f")
+    if kind == "deposit":
+        return format(ps.min_deposit_usdt(conn), "f")
+    return str(ps.close_min_days(conn))
+
+
+def _handle_limits(
+    conn: sqlite3.Connection,
+    parsed: dict[str, Any],
+    *,
+    send: Any,
+    now_ms: int,
+    entered_by: str,
+) -> dict[str, Any]:
+    try:
+        if parsed.get("mode") == "show":
+            send(
+                "\n".join(
+                    [
+                        f"ทบกำไรขั้นต่ำ {ps.min_convert_share_usdt(conn)} USDT (ส่วนแบ่งหลังหักค่าธรรมเนียม)",
+                        f"ถอนกำไรขั้นต่ำ {ps.min_withdraw_cash_usdt(conn)} USDT",
+                        f"ฝากขั้นต่ำ {ps.min_deposit_usdt(conn)} USDT",
+                        f"ปิดพอร์ตได้หลัง {ps.close_min_days(conn)} วัน",
+                    ]
+                )
+            )
+            return {"ok": True, "cmd": "limits"}
+        kind = str(parsed["kind"])
+        new_value = str(parsed["value"])
+        old_value = _limit_current(conn, kind)
+        unit = "วัน" if kind == "close" else "USDT"
+        label = _LIMIT_LABELS[kind]
+        text = f"{label}: {old_value} → {new_value} {unit}\nกดยืนยันภายใน 10 นาที"
+        return _send_setting_preview(
+            conn,
+            cmd="limits",
+            cmd_text=f"p limits {kind} {new_value}",
+            partner_name=None,
+            messages=[text],
+            yes_prefix="pa:ly",
+            no_prefix="pa:ln",
+            now_ms=now_ms,
+            entered_by=entered_by,
+            send=send,
+        )
+    except ValueError:
+        send("ตั้งค่าพอร์ตใช้ไม่ได้")
+        return {"ok": False, "reason": "bad_limit"}
+
+
+def _expire_setting_row(conn: sqlite3.Connection, row_id: int, now_ms: int) -> None:
+    with transaction(conn):
+        conn.execute(
+            """
+            UPDATE partner_web_commands
+            SET status = 'expired', decided_ms = ?
+            WHERE id = ? AND status = 'pending'
+            """,
+            (int(now_ms), int(row_id)),
+        )
+
+
+def _cancel_setting_row(conn: sqlite3.Connection, row_id: int, token_hash: str, now_ms: int) -> bool:
+    with transaction(conn):
+        cur = conn.execute(
+            """
+            UPDATE partner_web_commands
+            SET status = 'cancelled', decided_ms = ?
+            WHERE id = ? AND status = 'pending' AND expires_ms > ? AND token_hash = ?
+            """,
+            (int(now_ms), int(row_id), int(now_ms), token_hash),
+        )
+        return int(cur.rowcount) == 1
+
+
+def _notify_fee_change(conn: sqlite3.Connection, send: Any, notices: list[dict[str, Any]]) -> None:
+    for item in notices:
+        row = ps.get_partner(conn, str(item["id"]))
+        if row is None:
+            continue
+        old_t = ps.bps_percent_text(int(item["old_bps"]))
+        new_t = ps.bps_percent_text(int(item["new_bps"]))
+        send_to_partner(
+            send,
+            row,
+            f"ส่วนแบ่งแอดมินเปลี่ยนจาก {old_t}% เป็น {new_t}% ตั้งแต่วันนี้ · กำไรก่อนหน้านี้ตัดรอบที่ {old_t}% แล้ว",
+        )
+
+
+def _handle_setting_callback(
+    conn: sqlite3.Connection,
+    data: str,
+    *,
+    send: Any,
+    edit: Any,
+    answer: Any,
+    futures: Any,
+    now_ms: int,
+    mid: Any,
+    card_text: str,
+) -> dict[str, Any]:
+    fee_yes = _FEE_CONFIRM_RE.match(data)
+    fee_no = _FEE_CANCEL_RE.match(data)
+    limit_yes = _LIMIT_CONFIRM_RE.match(data)
+    limit_no = _LIMIT_CANCEL_RE.match(data)
+    match = fee_yes or fee_no or limit_yes or limit_no
+    if match is None:
+        answer(_GATE_BAD_MSG)
+        return {"ok": False, "reason": "bad_token"}
+    want = "fee" if fee_yes is not None or fee_no is not None else "limits"
+    confirming = fee_yes is not None or limit_yes is not None
+    row_id = int(match.group(1))
+    digest = _sha256_token(match.group(2))
+    row = conn.execute("SELECT * FROM partner_web_commands WHERE id = ?", (row_id,)).fetchone()
+    stored = "" if row is None or row["token_hash"] is None else str(row["token_hash"])
+    if row is None or len(stored) != len(digest) or not hmac.compare_digest(stored, digest):
+        answer(_GATE_BAD_MSG)
+        return {"ok": False, "reason": "bad_token"}
+    if str(row["cmd"]) != want:
+        answer(_GATE_BAD_MSG)
+        return {"ok": False, "reason": "bad_token"}
+    if str(row["status"]) != "pending":
+        answer(_GATE_CLOSED_MSG)
+        return {"ok": False, "reason": "closed"}
+    if int(row["expires_ms"]) <= int(now_ms):
+        _expire_setting_row(conn, row_id, now_ms)
+        answer("รายการหมดอายุแล้ว — ส่งคำสั่งใหม่")
+        if mid is not None:
+            edit(int(mid), card_text, reply_markup={"inline_keyboard": []})
+        return {"ok": False, "reason": "expired"}
+    if not confirming:
+        if not _cancel_setting_row(conn, row_id, digest, now_ms):
+            answer(_GATE_CLOSED_MSG)
+            return {"ok": False, "reason": "closed"}
+        answer()
+        if mid is not None:
+            edit(int(mid), "ยกเลิกแล้ว", reply_markup={"inline_keyboard": []})
+        return {"ok": True, "cmd": f"{want}_cancel"}
+    parsed = parse_partner_command(str(row["cmd_text"] or ""))
+    if not isinstance(parsed, dict) or parsed.get("error") or parsed.get("cmd") != want:
+        answer(_GATE_BAD_MSG)
+        return {"ok": False, "reason": "bad_token"}
+    if want == "limits":
+        result = ps.commit_limit_change(
+            conn,
+            row_id=row_id,
+            token_hash=digest,
+            now_ms=now_ms,
+            kind=str(parsed["kind"]),
+            new_value=str(parsed["value"]),
+        )
+        if not result.get("ok"):
+            answer(_GATE_CLOSED_MSG if result.get("reason") == "closed" else "ทำไม่สำเร็จ — ยังไม่บันทึกอะไร")
+            return result
+        answer()
+        if mid is not None:
+            edit(
+                int(mid),
+                f"บันทึกแล้ว {result['old_value']} → {result['new_value']}",
+                reply_markup={"inline_keyboard": []},
+            )
+        return {"ok": True, "cmd": "limits"}
+    due_total = ps.payouts_due_total(conn)
+    if due_total > 0:
+        answer(f"มียอดค้างจ่าย {fmt_usdt(due_total)} — โอน USDT ออกแล้วกด 📤 ก่อน (p due)")
+        return {"ok": False, "reason": "payout_due"}
+    client = _resolve_client(futures)
+    guard_result, guard_text = _transfer_guard(conn, client, now_ms=now_ms, req={"kind": "convert"})
+    if _blocks_on_unrecorded(guard_result):
+        answer(_UNRECORDED_MSG)
+        text = _merge_guard_text(card_text, guard_text)
+        kept = _setting_markup("pa:sy", "pa:sn", row_id, match.group(2))
+        edited_ok = False
+        if mid is not None:
+            edited_ok = bool(edit(int(mid), text, reply_markup=kept))
+        if mid is None or not edited_ok:
+            send(text, reply_markup=kept)
+        return {"ok": False, "reason": "unrecorded_transfer"}
+    av = _read_v(client, now_ms=now_ms)
+    if isinstance(av, AccountValueError):
+        answer(thai_reason(av.reason, detail=av.detail))
+        return {"ok": False, "reason": av.reason}
+    partner_id: str | None = None
+    if parsed.get("mode") == "partner":
+        found = _find_partner_by_name(conn, str(parsed["name"]))
+        if found is None:
+            answer(thai_reason("not_found"))
+            return {"ok": False, "reason": "not_found"}
+        partner_id = str(found["id"])
+    result = ps.commit_fee_change(
+        conn,
+        row_id=row_id,
+        token_hash=digest,
+        account_value=av.value,
+        now_ms=now_ms,
+        mode=str(parsed["mode"]),
+        partner_id=partner_id,
+        new_bps=parsed.get("bps"),
+    )
+    if not result.get("ok"):
+        if result.get("reason") == "closed":
+            answer(_GATE_CLOSED_MSG)
+        else:
+            answer(thai_reason(str(result.get("reason") or "")))
+        return result
+    _notify_fee_change(conn, send, list(result.get("notices") or []))
+    answer()
+    if mid is not None:
+        edit(int(mid), "บันทึกส่วนแบ่งแล้ว", reply_markup={"inline_keyboard": []})
+    return {"ok": True, "cmd": "fee"}
+
+
 def handle_partner_callback(
     conn: sqlite3.Connection,
     data: str,
@@ -2825,6 +3311,18 @@ def handle_partner_callback(
             return {"ok": False, "refused": "not_private"}
 
         mid = msg.get("message_id")
+        if data.startswith(("pa:sy:", "pa:sn:", "pa:ly:", "pa:ln:")):
+            return _handle_setting_callback(
+                conn,
+                data,
+                send=send,
+                edit=edit,
+                answer=_answer,
+                futures=futures,
+                now_ms=int(now_ms),
+                mid=mid,
+                card_text=str(msg.get("text") or ""),
+            )
         if data.startswith("pa:wy:") or data.startswith("pa:wn:"):
             return _handle_web_gate_callback(
                 conn,

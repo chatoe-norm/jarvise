@@ -1380,7 +1380,7 @@ def test_emergency_close_reduce_only_on_sl_fail(tmp_path: Path, monkeypatch: pyt
 def test_schema_version_stays_39() -> None:
     from jarvise_ingest.db import SCHEMA_VERSION
 
-    assert SCHEMA_VERSION == 45
+    assert SCHEMA_VERSION == 46
 
 
 def test_flag_off_minlot_markup_identical(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

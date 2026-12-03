@@ -19,11 +19,17 @@ logger = logging.getLogger(__name__)
 _KYC_LEGACY = pk._KYC_LEGACY
 
 
-def _fee_line(bps: int) -> str:
+def _fee_line(bps: int, *, source: str) -> str:
     text = format(Decimal(int(bps)) / Decimal(100), "f")
     if "." in text:
         text = text.rstrip("0").rstrip(".")
-    return f"ค่าธรรมเนียม {text}%"
+    if source == "override":
+        label = " (กำหนดเอง)"
+    elif source == "default":
+        label = " (ค่าเริ่มต้น)"
+    else:
+        label = ""
+    return f"ค่าธรรมเนียม {text}%{label}"
 
 
 def _stamp(now_ms: int) -> str:
@@ -65,7 +71,14 @@ def profile_data(
         "status": status,
         "updated_ms": int(now_ms),
         "joined_at_ms": joined,
-        "fee_rate_bps": int(row["fee_rate_bps"]),
+        "fee_rate_bps": ps.effective_fee_bps(conn, row),
+        "fee_source": (
+            "admin"
+            if int(row["is_admin"] or 0) == 1
+            else "override"
+            if ps.fee_is_override(row)
+            else "default"
+        ),
         "dues": dues,
         "awaiting_thb": awaiting,
         "kyc": kyc,
@@ -119,7 +132,7 @@ def render_profile(data: dict[str, Any]) -> str:
         lines.append("เข้าร่วม: ยังไม่ฝาก")
     else:
         lines.append(f"เข้าร่วม {partner_rules.fmt_date(int(joined))}")
-    lines.append(_fee_line(int(data["fee_rate_bps"])))
+    lines.append(_fee_line(int(data["fee_rate_bps"]), source=str(data.get("fee_source") or "")))
     if status == "closed":
         if data.get("close_cash") is not None:
             lines.append(f"ยอดปิด {fmt_usdt(Decimal(data['close_cash']))} USDT")

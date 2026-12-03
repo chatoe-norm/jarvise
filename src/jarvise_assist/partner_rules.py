@@ -48,10 +48,11 @@ def fmt_date(ms: int) -> str:
     return datetime.fromtimestamp(int(ms) / 1000.0, tz=BANGKOK).strftime("%d/%m/%Y")
 
 
-def close_open_date(joined_ms: int) -> date:
-    """Bangkok calendar date when ปิดพอร์ต becomes available (join date + CLOSE_MIN_DAYS)."""
+def close_open_date(joined_ms: int, *, days: int | None = None) -> date:
+    """Bangkok calendar date when ปิดพอร์ต becomes available (join date + the close-day limit)."""
+    span = CLOSE_MIN_DAYS if days is None else int(days)
     joined = datetime.fromtimestamp(int(joined_ms) / 1000.0, tz=BANGKOK).date()
-    return joined + timedelta(days=int(CLOSE_MIN_DAYS))
+    return joined + timedelta(days=span)
 
 
 def _pending(conn: sqlite3.Connection, partner_id: str, now_ms: int) -> bool:
@@ -123,13 +124,17 @@ def block(
                 toast="ยังไม่มีเงินในพอร์ต",
                 label="🔒 ปิดพอร์ต",
             )
-        open_d = close_open_date(joined)
+        try:
+            min_days = ps.close_min_days(conn)
+        except ValueError:
+            return Block(code="bad_setting", toast="ตั้งค่าพอร์ตใช้ไม่ได้", label="🔒 ปิดพอร์ต")
+        open_d = close_open_date(joined, days=min_days)
         today = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=BANGKOK).date()
         days_left = (open_d - today).days
         if days_left > 0:
             return Block(
                 code="close_too_soon",
-                toast=(f"ปิดพอร์ตได้เมื่อเข้าร่วมครบ {CLOSE_MIN_DAYS} วัน · ตั้งแต่ {open_d.strftime('%d/%m/%Y')}"),
+                toast=(f"ปิดพอร์ตได้เมื่อเข้าร่วมครบ {min_days} วัน · ตั้งแต่ {open_d.strftime('%d/%m/%Y')}"),
                 label=f"🔒 ปิดพอร์ต · อีก {days_left} วัน",
             )
         return None
@@ -139,7 +144,13 @@ def block(
 
     units = ps.units_from_e8(int(row["units_e8"]))
     cost = ps.usdt_from_micro(int(row["cost_micro"]))
-    fee_rate = ps.fee_rate_from_bps(int(row["fee_rate_bps"]))
+    try:
+        fee_rate = ps.fee_rate_from_bps(ps.effective_fee_bps(conn, row))
+        min_share = ps.min_convert_share_usdt(conn)
+        min_cash = ps.min_withdraw_cash_usdt(conn)
+    except ValueError:
+        label = "🔒 ทบกำไร" if kind == "convert" else "🔒 ถอนกำไร"
+        return Block(code="bad_setting", toast="ตั้งค่าพอร์ตใช้ไม่ได้", label=label)
     n = Decimal(nav)
 
     if kind == "convert":
@@ -150,10 +161,10 @@ def block(
                 toast="ยังไม่มีกำไร ทำรายการนี้ไม่ได้",
                 label="🔒 ทบกำไร",
             )
-        if plan.profit < MIN_CONVERT_PROFIT:
+        if plan.share < min_share:
             return Block(
                 code="convert_min",
-                toast=f"ทบกำไรได้เมื่อกำไรก่อนหักค่าธรรมเนียมถึง {MIN_CONVERT_PROFIT} USDT",
+                toast=f"ทบกำไรได้เมื่อส่วนแบ่งหลังหักค่าธรรมเนียมถึง {min_share} USDT",
                 label="🔒 ทบกำไร",
             )
         return None
@@ -169,13 +180,13 @@ def block(
             )
         return Block(
             code="withdraw_min",
-            toast=f"ถอนกำไรได้เมื่อยอดถอนถึง {MIN_WITHDRAW_CASH} USDT",
+            toast=f"ถอนกำไรได้เมื่อยอดถอนถึง {min_cash} USDT",
             label="🔒 ถอนกำไร",
         )
-    if plan_w.cash < MIN_WITHDRAW_CASH:
+    if plan_w.cash < min_cash:
         return Block(
             code="withdraw_min",
-            toast=f"ถอนกำไรได้เมื่อยอดถอนถึง {MIN_WITHDRAW_CASH} USDT",
+            toast=f"ถอนกำไรได้เมื่อยอดถอนถึง {min_cash} USDT",
             label="🔒 ถอนกำไร",
         )
     return None

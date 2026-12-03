@@ -11,6 +11,7 @@ import {
   commandStatusLabel,
   countdownLabel,
   defaultAdminTab,
+  feeShareLabel,
   fmtAge,
   fmtBangkok,
   fmtNav,
@@ -28,6 +29,7 @@ import {
   type AdminDueRow,
   type AdminKycRow,
   type AdminOverview,
+  type AdminPartnerSettings,
   type AdminTabId,
   type AdminVerify,
   type AdminWebCommand,
@@ -327,29 +329,34 @@ export function AdminPage() {
     setTab(next);
   }
 
-  async function submit() {
-    if (!draft || busy || !requiredReady(draft) || !reasonReady(draft)) return;
+  async function postCommand(body: AdminCommandBody): Promise<boolean> {
     setBusy(true);
     try {
-      const body = buildCommand(toBody(draft));
-      const result = await api.adminPartnerCommand(body);
+      const result = await api.adminPartnerCommand(buildCommand(body));
       if (!result.ok) {
         setNotice(result.message_th || "ทำไม่สำเร็จ");
         setExpiresAt(null);
-        return;
+        return false;
       }
       setNotice("ส่งไปยืนยันใน Telegram แล้ว");
       setExpiresAt(
         result.status === "awaiting_telegram_confirm" && result.expires_at_ms != null ? result.expires_at_ms : null,
       );
-      setDraft(null);
       void refresh(activeTab.current);
+      return true;
     } catch (err) {
       setNotice(err instanceof Error ? err.message : "ทำไม่สำเร็จ");
       setExpiresAt(null);
+      return false;
     } finally {
       setBusy(false);
     }
+  }
+
+  async function submit() {
+    if (!draft || busy || !requiredReady(draft) || !reasonReady(draft)) return;
+    const ok = await postCommand(toBody(draft));
+    if (ok) setDraft(null);
   }
 
   async function resend(requestId: string) {
@@ -405,7 +412,14 @@ export function AdminPage() {
       ) : null}
       {loading && load?.tab !== tab ? <p className="text-sm text-[var(--color-muted)]">กำลังโหลด…</p> : null}
       {tab === "overview" && load?.tab === "overview" ? (
-        <Overview data={load.data} onDraft={setDraft} />
+        <Overview
+          data={load.data}
+          onDraft={setDraft}
+          busy={busy}
+          onCommand={(body) => {
+            void postCommand(body);
+          }}
+        />
       ) : null}
       {tab === "due" && load?.tab === "due" ? (
         <Due rows={load.data} busy={busy} onDraft={setDraft} onResend={(id) => void resend(id)} />
@@ -436,7 +450,176 @@ function Banner({ text, tone }: { text: string; tone: "danger" | "warn" }) {
   );
 }
 
-function Overview({ data, onDraft }: { data: AdminOverview; onDraft: (draft: Draft) => void }) {
+const fieldClass = "mt-1 w-full rounded-md border border-[var(--color-border)] bg-transparent px-3 py-2";
+
+function ShareSettings({
+  busy,
+  onCommand,
+}: {
+  busy: boolean;
+  onCommand: (body: AdminCommandBody) => void;
+}) {
+  const [settings, setSettings] = useState<AdminPartnerSettings | null>(null);
+  const [defaultPct, setDefaultPct] = useState("");
+  const [convert, setConvert] = useState("");
+  const [withdraw, setWithdraw] = useState("");
+  const [deposit, setDeposit] = useState("");
+  const [closeDays, setCloseDays] = useState("");
+
+  useEffect(() => {
+    let live = true;
+    void api.adminPartnerSettings().then((body) => {
+      if (!live) return;
+      setSettings(body);
+      const next = body.settings;
+      setDefaultPct(String(next.fee_default_bps / 100));
+      setConvert(next.min_convert_share_usdt);
+      setWithdraw(next.min_withdraw_cash_usdt);
+      setDeposit(next.min_deposit_usdt);
+      setCloseDays(String(next.close_min_days));
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  return (
+    <section className="rounded-xl border border-[var(--color-border)] bg-[var(--color-card)] p-3">
+      <h2 className="text-sm font-semibold">ตั้งค่าพอร์ตร่วม</h2>
+      <p className="mt-1 text-xs text-[var(--color-muted)]">การเปลี่ยนค่าส่งไปยืนยันใน Telegram ก่อนบันทึก</p>
+      <div className="mt-3 grid gap-3 sm:grid-cols-2">
+        <label className="text-xs">
+          ส่วนแบ่งค่าเริ่มต้น (%)
+          <input className={fieldClass} value={defaultPct} onChange={(event) => setDefaultPct(event.target.value)} />
+        </label>
+        <label className="text-xs">
+          ทบกำไรขั้นต่ำ (ส่วนแบ่ง USDT)
+          <input className={fieldClass} value={convert} onChange={(event) => setConvert(event.target.value)} />
+        </label>
+        <label className="text-xs">
+          ถอนกำไรขั้นต่ำ (USDT)
+          <input className={fieldClass} value={withdraw} onChange={(event) => setWithdraw(event.target.value)} />
+        </label>
+        <label className="text-xs">
+          ฝากขั้นต่ำ (USDT)
+          <input className={fieldClass} value={deposit} onChange={(event) => setDeposit(event.target.value)} />
+        </label>
+        <label className="text-xs">
+          ปิดพอร์ตได้หลัง (วัน)
+          <input className={fieldClass} value={closeDays} onChange={(event) => setCloseDays(event.target.value)} />
+        </label>
+      </div>
+      <div className="mt-3 flex flex-wrap gap-2">
+        <Button
+          type="button"
+          size="sm"
+          disabled={busy || defaultPct.trim() === ""}
+          onClick={() => onCommand({ cmd: "fee", mode: "default", percent: defaultPct.trim() })}
+        >
+          ส่งส่วนแบ่งค่าเริ่มต้น
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={busy || convert.trim() === ""}
+          onClick={() => onCommand({ cmd: "limits", kind: "convert", value: convert.trim() })}
+        >
+          ส่งขั้นต่ำทบกำไร
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={busy || withdraw.trim() === ""}
+          onClick={() => onCommand({ cmd: "limits", kind: "withdraw", value: withdraw.trim() })}
+        >
+          ส่งขั้นต่ำถอน
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={busy || deposit.trim() === ""}
+          onClick={() => onCommand({ cmd: "limits", kind: "deposit", value: deposit.trim() })}
+        >
+          ส่งขั้นต่ำฝาก
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={busy || closeDays.trim() === ""}
+          onClick={() => onCommand({ cmd: "limits", kind: "close", value: closeDays.trim() })}
+        >
+          ส่งจำนวนวันปิดพอร์ต
+        </Button>
+      </div>
+      {settings && settings.log.length > 0 ? (
+        <ul className="mt-3 flex flex-col gap-1 text-xs text-[var(--color-muted)]">
+          {settings.log.slice(0, 5).map((row) => (
+            <li key={row.id}>
+              {row.partner_name ? `${row.partner_name} · ` : ""}
+              {row.key} {row.old_value ?? "—"} → {row.new_value ?? "—"}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </section>
+  );
+}
+
+function PartnerShare({
+  name,
+  bps,
+  busy,
+  onCommand,
+}: {
+  name: string;
+  bps: number | undefined;
+  busy: boolean;
+  onCommand: (body: AdminCommandBody) => void;
+}) {
+  const [custom, setCustom] = useState(false);
+  const [pct, setPct] = useState(bps == null ? "" : String(bps / 100));
+  return (
+    <form
+      className="mt-2 flex flex-wrap items-end gap-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        onCommand({ cmd: "fee", mode: "partner", name, percent: custom ? pct.trim() : "default" });
+      }}
+    >
+      <span className="text-xs font-medium">ส่วนแบ่ง</span>
+      <label className="flex items-center gap-1 text-xs">
+        <input type="radio" name={`${name}-share`} checked={!custom} onChange={() => setCustom(false)} />
+        ใช้ค่าเริ่มต้น
+      </label>
+      <label className="flex items-center gap-1 text-xs">
+        <input type="radio" name={`${name}-share`} checked={custom} onChange={() => setCustom(true)} />
+        กำหนดเอง %
+      </label>
+      {custom ? (
+        <input className="w-24 rounded-md border border-[var(--color-border)] bg-transparent px-2 py-1 text-sm" value={pct} onChange={(event) => setPct(event.target.value)} />
+      ) : null}
+      <Button type="submit" size="sm" variant="outline" disabled={busy || (custom && pct.trim() === "")}>
+        ส่งส่วนแบ่ง
+      </Button>
+    </form>
+  );
+}
+
+function Overview({
+  data,
+  onDraft,
+  onCommand,
+  busy,
+}: {
+  data: AdminOverview;
+  onDraft: (draft: Draft) => void;
+  onCommand: (body: AdminCommandBody) => void;
+  busy: boolean;
+}) {
   const failed = accountBanner(data);
   const warning = warningBanner(data);
   const showMoney = data.show_valuation && data.account_ok;
@@ -481,6 +664,7 @@ function Overview({ data, onDraft }: { data: AdminOverview; onDraft: (draft: Dra
           <Stat label="ค้างจ่าย" value={data.due == null ? "—" : fmtUsdt(data.due)} />
         </div>
       ) : null}
+      <ShareSettings busy={busy} onCommand={onCommand} />
       <div className="flex flex-col gap-2">
         {data.partners.map((row) => (
           <article
@@ -499,6 +683,12 @@ function Overview({ data, onDraft }: { data: AdminOverview; onDraft: (draft: Dra
               {stateMark(showMoney ? row.state : null)} มูลค่า {partnerMoney(row.value, showMoney)} · กำไร{" "}
               {partnerMoney(row.profit, showMoney)} · ค่าธรรมเนียมถ้าปิด {partnerMoney(row.fee_if_closed, showMoney)}
             </p>
+            <p className="mt-1 text-xs text-[var(--color-muted)]">
+              ค่าธรรมเนียม {feeShareLabel(row.fee_bps, row.fee_source)}
+            </p>
+            {row.fee_source === "admin" ? null : (
+              <PartnerShare name={row.name} bps={row.fee_bps} busy={busy} onCommand={onCommand} />
+            )}
             <div className="mt-2 flex flex-wrap gap-2">
               <Button type="button" size="sm" variant="outline" onClick={() => onDraft({ kind: "dep", name: row.name, amount: "" })}>
                 ฝาก

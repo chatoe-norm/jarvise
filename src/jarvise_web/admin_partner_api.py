@@ -21,6 +21,7 @@ from starlette.concurrency import run_in_threadpool
 from jarvise_assist import partner_admin as pa
 from jarvise_assist import partner_fx as fx
 from jarvise_assist import partner_portal as portal
+from jarvise_assist import partner_store as ps
 from jarvise_assist import partner_thb as thb
 from jarvise_assist.futures import build_futures_client
 from jarvise_assist.partner_value import AccountValue, AccountValueError
@@ -159,6 +160,8 @@ def _overview_body(snap: dict[str, Any]) -> dict[str, Any]:
                 "value": _dec(row["value"]),
                 "profit": _dec(row["profit"]),
                 "fee_if_closed": _dec(row["fee_if_closed"]),
+                "fee_bps": int(row["fee_bps"]),
+                "fee_source": str(row["fee_source"]),
             }
         )
     return {
@@ -329,6 +332,22 @@ def _public_failure(captured: list[str], result: dict[str, Any]) -> dict[str, An
     if "/start " in message:
         message = "ทำไม่สำเร็จ"
     return {"ok": False, "reason": str(result.get("reason") or "failed"), "message_th": message}
+
+
+@router.get("/settings")
+def partner_settings(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
+    conn = _open_read_only()
+    try:
+        body = ps.settings_snapshot(conn)
+    except sqlite3.Error as e:
+        logger.warning("admin partner read-only query failed (%s)", type(e).__name__)
+        raise _db_unavailable("db_unreadable") from None
+    except Exception:
+        logger.warning("admin partner settings read failed")
+        raise HTTPException(status_code=500, detail="read_failed") from None
+    finally:
+        conn.close()
+    return body
 
 
 @router.get("/commands")

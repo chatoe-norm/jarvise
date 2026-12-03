@@ -6,6 +6,7 @@ import {
   type AdminDueRow,
   type AdminKycRow,
   type AdminOverview,
+  type AdminPartnerSettings,
   type AdminVerify,
   type AdminWebCommand,
 } from "@/lib/adminPartner";
@@ -715,6 +716,7 @@ export const api = {
     }
     return data as { ok: boolean; partner_id?: string; approval_status?: string };
   },
+  adminPartnerSettings: () => request<AdminPartnerSettings>("/api/admin/partner/settings"),
   adminPartnerCommands: () => request<{ rows: AdminWebCommand[] }>("/api/admin/partner/commands?limit=50"),
   adminPartnerCommand: (body: AdminCommandBody) =>
     request<AdminCommandResult>("/api/admin/partner/command", {
