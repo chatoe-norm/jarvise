@@ -973,6 +973,40 @@ def _migrate_partner_web_line(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_partner_web_commands(conn: sqlite3.Connection) -> None:
+    """Audit trail for Ops web partner commands (migration 44). Additive only.
+
+    The plain confirm token is never stored. Invite rows keep the partner name
+    only; ``cmd_text`` has no invite code.
+    """
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS partner_web_commands (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            token_hash TEXT,
+            cmd_text TEXT NOT NULL,
+            cmd TEXT NOT NULL,
+            partner_name TEXT,
+            status TEXT NOT NULL CHECK (
+                status IN (
+                    'pending', 'confirmed', 'cancelled', 'expired', 'dispatched', 'failed'
+                )
+            ),
+            reason TEXT,
+            created_ms INTEGER NOT NULL,
+            expires_ms INTEGER NOT NULL,
+            decided_ms INTEGER
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS ix_partner_web_commands_created
+        ON partner_web_commands (created_ms)
+        """
+    )
+
+
 def _migrate_partner_web_verified_auth(conn: sqlite3.Connection) -> None:
     """Quarantine keys and sessions created by the unverified PWA prototype.
 
@@ -2261,6 +2295,7 @@ MIGRATIONS: tuple[tuple[int, str, Any, bool], ...] = (
     (41, "partner_web_approval", _migrate_partner_web_approval, True),
     (42, "partner_web_verified_auth", _migrate_partner_web_verified_auth, False),
     (43, "partner_web_line", _migrate_partner_web_line, True),
+    (44, "partner_web_commands", _migrate_partner_web_commands, True),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 
