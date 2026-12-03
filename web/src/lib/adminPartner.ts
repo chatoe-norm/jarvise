@@ -1,9 +1,15 @@
 /** Partner Admin tab. Ledger writes are confirmed in Telegram, not in the browser. */
 export const ADMIN_POLL_MS = 30_000;
+/** Overview runs a fresh Binance transfer audit per read; poll it less often. */
+export const ADMIN_OVERVIEW_POLL_MS = 300_000;
 
 export const ADMIN_TAB_IDS = ["overview", "due", "closed", "kyc", "verify"] as const;
 
 export type AdminTabId = (typeof ADMIN_TAB_IDS)[number];
+
+export function adminPollMs(tab: AdminTabId): number {
+  return tab === "overview" ? ADMIN_OVERVIEW_POLL_MS : ADMIN_POLL_MS;
+}
 
 export const ADMIN_TABS: { id: AdminTabId; label: string }[] = [
   { id: "overview", label: "ภาพรวม" },

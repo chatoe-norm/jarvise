@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  ADMIN_OVERVIEW_POLL_MS,
   ADMIN_POLL_MS,
   ADMIN_TABS,
+  adminPollMs,
   accountBanner,
   defaultAdminTab,
   fmtNav,
@@ -67,6 +69,14 @@ describe("overview banners", () => {
 
   it("polls on the same interval as the dashboard", () => {
     assert.equal(ADMIN_POLL_MS, 30_000);
+  });
+
+  it("polls the overview every 5 minutes because each read runs a Binance transfer audit", () => {
+    assert.equal(ADMIN_OVERVIEW_POLL_MS, 300_000);
+    assert.equal(adminPollMs("overview"), 300_000);
+    for (const tab of ["due", "closed", "kyc", "verify"] as const) {
+      assert.equal(adminPollMs(tab), 30_000);
+    }
   });
 });
 

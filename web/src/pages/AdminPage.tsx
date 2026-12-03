@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import {
-  ADMIN_POLL_MS,
+  adminPollMs,
   ADMIN_TABS,
   accountBanner,
   buildCommand,
@@ -240,37 +240,50 @@ export function AdminPage() {
   const [expiresAt, setExpiresAt] = useState<number | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
+  const activeTab = useRef<AdminTabId>(tab);
+  const refreshSeq = useRef(0);
 
   const refresh = useCallback(async (active: AdminTabId) => {
     setLoading(true);
+    // Only the newest refresh for the tab on screen may write state: a late answer for a tab the
+    // owner already left, or an older overlapping poll, must not overwrite newer data.
+    refreshSeq.current += 1;
+    const mine = refreshSeq.current;
+    const stale = () => mine !== refreshSeq.current || activeTab.current !== active;
     try {
       const commandRows = api.adminPartnerCommands();
       if (active === "overview") {
         const [data, listed] = await Promise.all([api.adminPartnerOverview(), commandRows]);
+        if (stale()) return;
         setLoad({ tab: "overview", data });
         setCommands(listed.rows);
       } else if (active === "due") {
         const [data, listed] = await Promise.all([api.adminPartnerDue(), commandRows]);
+        if (stale()) return;
         setLoad({ tab: "due", data: data.rows });
         setCommands(listed.rows);
       } else if (active === "closed") {
         const [data, listed] = await Promise.all([api.adminPartnerClosed(), commandRows]);
+        if (stale()) return;
         setLoad({ tab: "closed", data: data.rows });
         setCommands(listed.rows);
       } else if (active === "kyc") {
         const [data, listed] = await Promise.all([api.adminPartnerKyc(), commandRows]);
+        if (stale()) return;
         setLoad({ tab: "kyc", data: data.rows });
         setCommands(listed.rows);
       } else {
         const [data, listed] = await Promise.all([api.adminPartnerVerify(), commandRows]);
+        if (stale()) return;
         setLoad({ tab: "verify", data });
         setCommands(listed.rows);
       }
       setError(null);
     } catch (err) {
+      if (stale()) return;
       setError(err instanceof Error ? err.message : "อ่านข้อมูลไม่ได้");
     } finally {
-      setLoading(false);
+      if (!stale()) setLoading(false);
     }
   }, []);
 
@@ -281,10 +294,11 @@ export function AdminPage() {
   }, []);
 
   useEffect(() => {
+    activeTab.current = tab;
     void refresh(tab);
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void refresh(tab);
-    }, ADMIN_POLL_MS);
+    }, adminPollMs(tab));
     const onVisible = () => {
       if (document.visibilityState === "visible") void refresh(tab);
     };
