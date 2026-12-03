@@ -1824,19 +1824,22 @@ def test_stale_file_left_by_a_dead_writer_does_not_fill_the_day_gate(tmp_path: P
     last = NOW + (count - 1) * step
     healthy = _fresh_flags(path)
     assert {row[2] for row in healthy} == {1}
-    for day in range(1, 8):
+    for index in range(1, 7 * 96 + 1):
         observe_account_shadow(
             _conn(),
-            now_ms=last + day * 86_400_000,
+            now_ms=last + index * step,
             positions=(held,),
             coverage_by_symbol={"BTCUSDT": "none"},
             watch_ready=True,
             settings=settings,
         )
     flags = _fresh_flags(path)
-    assert len(flags) == count + 7
+    assert len(flags) == count + 7 * 96
     assert all(row[1] == 1 and row[2] == 0 for row in flags[count:])
     report = _report(path, settings)
+    assert report["position_minutes_ok"] is True
+    assert report["agreement_ok"] is True
+    assert report["danger_ok"] is True
     assert report["days"] < 1
     assert report["days_ok"] is False
     assert report["ready"] is False
@@ -2051,6 +2054,19 @@ def test_position_set_lag_is_summed_and_printed_without_changing_ready(
     assert report["position_set_lag"] == 3
     assert report["dangerous"] == 0
     assert report["danger_ok"] is True
+    copy = _shadow_db(tmp_path, "lag-sum-baseline.sqlite")
+    copy.write_bytes(path.read_bytes())
+    db = sqlite3.connect(copy)
+    try:
+        db.execute("UPDATE jarvise_account_snapshot_shadow SET position_set_lag=0")
+        db.commit()
+        baseline = shadow_summary(db, settings)
+    finally:
+        db.close()
+    assert baseline["position_set_lag"] == 0
+    for key, value in report.items():
+        if key != "position_set_lag":
+            assert baseline[key] == value
     monkeypatch.setenv("HERMES_ACCOUNT_SNAPSHOT_SHADOW_DB_PATH", str(path))
     from jarvise.cli import assist_account_shadow_summary
 
@@ -2058,6 +2074,16 @@ def test_position_set_lag_is_summed_and_printed_without_changing_ready(
     printed = json.loads(capsys.readouterr().out)
     assert printed["position_set_lag"] == 3
     assert printed["dangerous"] == 0
+
+
+def _first_seen(path: Path) -> Any:
+    db = sqlite3.connect(path)
+    try:
+        return db.execute(
+            "SELECT first_seen_ms FROM jarvise_account_snapshot_shadow_alert WHERE id=1"
+        ).fetchone()
+    finally:
+        db.close()
 
 
 def test_unreadable_alert_row_sends_nothing_and_keeps_the_stored_dedup(
@@ -2082,6 +2108,7 @@ def test_unreadable_alert_row_sends_nothing_and_keeps_the_stored_dedup(
     assert sent == ["account_snapshot key_unsafe"]
     before = _alert_row(path)
     assert before[1] == NOW
+    before_seen = _first_seen(path)
     runs_before = len(_fresh_flags(path))
 
     real_connect = sqlite3.connect
@@ -2103,6 +2130,7 @@ def test_unreadable_alert_row_sends_nothing_and_keeps_the_stored_dedup(
     monkeypatch.setattr(sqlite3, "connect", real_connect)
     assert sent == ["account_snapshot key_unsafe"]
     assert _alert_row(path) == before
+    assert _first_seen(path) == before_seen
     assert len(_fresh_flags(path)) == runs_before + 1
 
     observe_account_shadow(
