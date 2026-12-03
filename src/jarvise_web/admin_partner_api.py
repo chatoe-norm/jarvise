@@ -95,17 +95,17 @@ def _open_read_only() -> sqlite3.Connection:
     uri = "file:" + quote(path.resolve().as_posix()) + "?mode=ro"
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_MS / 1000.0)
-    except sqlite3.Error:
-        logger.warning("admin partner read-only db open failed")
+    except sqlite3.Error as e:
+        logger.warning("admin partner read-only db open failed (%s)", type(e).__name__)
         raise _db_unavailable("db_unreadable") from None
     try:
         conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
         conn.execute("PRAGMA query_only = ON")
         version = schema_version(conn)
-    except sqlite3.Error:
+    except sqlite3.Error as e:
         conn.close()
-        logger.warning("admin partner read-only db unreadable")
+        logger.warning("admin partner read-only db unreadable (%s)", type(e).__name__)
         raise _db_unavailable("db_unreadable") from None
     if version != SCHEMA_VERSION:
         conn.close()

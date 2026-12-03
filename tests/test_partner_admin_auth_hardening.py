@@ -25,6 +25,7 @@ from tests.test_partner_admin import (
 from tests.test_partner_web_commands import _capture_telegram, _headers, _partners, _ready
 
 from jarvise_assist import partner_admin as pa
+from jarvise_assist import partner_fx_th as fx
 from jarvise_assist import partner_store as ps
 from jarvise_web import admin_partner_api as api
 from jarvise_web.app import app
@@ -720,6 +721,11 @@ def test_get_snapshot_refuses_a_file_that_is_not_a_database(
 )
 def test_public_host_setting_tolerates_a_pasted_url(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
     monkeypatch.setenv("JARVISE_PARTNER_PUBLIC_HOST", value)
+
+    def _no_fx_network() -> Any:
+        raise RuntimeError("fx fetch disabled")
+
+    monkeypatch.setattr(fx, "_fetch_binance_th_ask", _no_fx_network)
     http = TestClient(app)
     public = {"Host": "partner-api.normfintech.cloud"}
     resp = http.get("/healthz", headers=public)
