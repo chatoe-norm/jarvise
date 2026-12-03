@@ -9,7 +9,11 @@ import {
   fmtUnits,
   fmtUsdt,
   partnerMoney,
+  showInitAction,
   verifyLabel,
+  adminPostHeaders,
+  buildCommand,
+  countdownLabel,
   type AdminOverview,
 } from "./adminPartner.ts";
 
@@ -70,5 +74,38 @@ describe("verifyLabel", () => {
   it("names a code without inventing an amount", () => {
     assert.equal(verifyLabel("units_fold"), "หน่วยไม่พับตรง");
     assert.equal(verifyLabel("I2"), "โซ่หน่วยรวม");
+  });
+});
+
+describe("partner command forms", () => {
+  it("sends the admin header on every post", () => {
+    assert.deepEqual(adminPostHeaders(), {
+      "Content-Type": "application/json",
+      "X-Jarvise-Admin": "1",
+    });
+  });
+
+  it("shows ตั้งต้น only before the ledger has events", () => {
+    assert.equal(showInitAction(false), true);
+    assert.equal(showInitAction(true), false);
+  });
+
+  it("counts down a gated command", () => {
+    assert.equal(countdownLabel(90_000, 0), "01:30");
+    assert.equal(countdownLabel(1_000, 5_000), "00:00");
+  });
+
+  it("builds the cost body and drops a blank owner tran id", () => {
+    assert.deepEqual(buildCommand({ cmd: "cost", name: "Bob", new_cost: "10", reason: "ปรับตามยอดจริง" }), {
+      cmd: "cost",
+      name: "Bob",
+      new_cost: "10",
+      reason: "ปรับตามยอดจริง",
+    });
+    assert.deepEqual(buildCommand({ cmd: "owner", side: "wd", amount: " 5 ", tran_id: "  " }), {
+      cmd: "owner",
+      side: "wd",
+      amount: "5",
+    });
   });
 });

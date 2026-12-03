@@ -5,9 +5,12 @@ Owner private chat only. Decimal only. Partner notifications go through send_to_
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import os
 import re
+import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
@@ -27,6 +30,7 @@ from jarvise_assist.partner_value import (
     AccountValueError,
     read_account_value,
 )
+from jarvise_ingest.db import transaction
 
 if TYPE_CHECKING:
     from jarvise_assist.partner_audit import GuardResult
@@ -43,6 +47,15 @@ _GUARD_FORCE_RE = re.compile(r"^(pr_[0-9a-f]{16}):([0-9]{10})$")
 # Confirm binds to a single-use preview token (fits Telegram's 64-byte limit).
 _OWNER_CONFIRM_RE = re.compile(r"^pa:oy:([0-9a-f]{32})$")
 _OWNER_CANCEL_RE = re.compile(r"^pa:on:([0-9a-f]{32})$")
+_WEB_CONFIRM_RE = re.compile(r"^pa:wy:([0-9]+):([0-9a-f]{32})$")
+_WEB_CANCEL_RE = re.compile(r"^pa:wn:([0-9]+):([0-9a-f]{32})$")
+_WEB_GATE_MS = 600_000
+WEB_GATED_CMDS = frozenset({"add", "cost", "invite", "unbind"})
+WEB_OWN_CMDS = frozenset({"init", "dep", "cv", "wd", "close", "paid", "fix", "carry", "owner"})
+_WEB_REJECTED_CMDS = frozenset({"kyc", "help", "overview", "due", "closed"})
+_GATE_EXPIRED_MSG = "คำสั่งจากเว็บหมดอายุแล้ว — ส่งใหม่จากหน้าแอดมิน"
+_GATE_CLOSED_MSG = "คำสั่งนี้ปิดไปแล้ว"
+_GATE_BAD_MSG = "ปุ่มไม่ถูกต้อง"
 _TRAN_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
 _OWNER_STALE_MSG = "การ์ดหมดอายุแล้ว — พิมพ์คำสั่งใหม่"
 _GUARD_OVERRIDE_S = 900
@@ -953,6 +966,7 @@ def due_snapshot(conn: sqlite3.Connection, *, now_ms: int) -> list[dict[str, Any
             rows.append(
                 {
                     "section": "due",
+                    "request_id": str(row.get("id") or ""),
                     "name": name,
                     "kind": str(row.get("kind") or ""),
                     "amount": ps.usdt_from_micro(int(row.get("payout_micro") or 0)),
@@ -2183,6 +2197,398 @@ def _handle_kyc_set(
     return {"ok": True, "cmd": "kyc_set", "kyc_id": result.get("kyc_id"), "version": result.get("version")}
 
 
+def _sha256_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def new_web_token() -> str:
+    """32 hex chars. The plain value is only for the Telegram button."""
+    return secrets.token_hex(16)
+
+
+def web_gate_text(cmd_text: str) -> str:
+    return f"🖥 คำสั่งจากเว็บ: {cmd_text}"
+
+
+def web_gate_markup(row_id: int, token: str) -> dict[str, Any]:
+    yes = f"pa:wy:{int(row_id)}:{token}"
+    no = f"pa:wn:{int(row_id)}:{token}"
+    if len(yes.encode("utf-8")) > 64 or len(no.encode("utf-8")) > 64:
+        raise ValueError("callback_too_long")
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "✅ ทำต่อ", "callback_data": yes},
+                {"text": "✖️ ยกเลิก", "callback_data": no},
+            ]
+        ]
+    }
+
+
+def _amount_canonical(raw: Any, *, allow_zero: bool) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    value = parse_amount(raw.strip(), allow_zero=allow_zero)
+    if value is None:
+        return None
+    canonical = format(value, "f")
+    if parse_amount(canonical, allow_zero=allow_zero) != value:
+        return None
+    return canonical
+
+
+def _web_name(raw: Any) -> str | None:
+    if not isinstance(raw, str) or not _NAME_RE.match(raw):
+        return None
+    return raw
+
+
+def _one_line(raw: Any) -> str | None:
+    if not isinstance(raw, str) or "\n" in raw or "\r" in raw:
+        return None
+    return raw.strip()
+
+
+def _key_token(raw: Any) -> str | None:
+    text = _one_line(raw)
+    if text is None or not text or any(ch.isspace() for ch in text) or "=" in text:
+        return None
+    return text
+
+
+def _compose_fail(message_th: str) -> dict[str, Any]:
+    return {"ok": False, "message_th": message_th}
+
+
+def _paid_line(body: dict[str, Any], *, fix: bool) -> dict[str, Any]:
+    target = _one_line(body.get("target"))
+    if target is None or not target or any(ch.isspace() for ch in target):
+        return _compose_fail(thb._FIX_USAGE if fix else thb._PAID_USAGE)
+    keys = ("sold", "rate", "trade", "net") if not fix else ()
+    optional: tuple[str, ...] = ("chain", "wd", "bank", "slip", "sale")
+    if fix:
+        optional = ("sold", "rate", "trade", "net", "chain", "wd", "bank", "slip", "sale")
+    bits = [f"p fix {target}" if fix else f"p paid {target}"]
+    if not fix:
+        for key in keys:
+            token = _key_token(body.get(key))
+            if token is None:
+                return _compose_fail(thb._PAID_USAGE)
+            bits.append(f"{key}={token}")
+    for key in optional:
+        if key not in body or body.get(key) in (None, ""):
+            continue
+        token = _key_token(body.get(key))
+        if token is None:
+            return _compose_fail(thb._FIX_USAGE if fix else thb._PAID_USAGE)
+        bits.append(f"{key}={token}")
+    text = " ".join(bits)
+    note_key = "reason" if fix else "note"
+    if note_key in body and body.get(note_key) not in (None, ""):
+        note = body.get(note_key)
+        if not isinstance(note, str) or "\r" in note:
+            return _compose_fail(thb._FIX_USAGE if fix else thb._PAID_USAGE)
+        text = text + "\n" + note.strip()
+    if fix and len(text.partition("\n")[2].strip()) < 10:
+        return _compose_fail(thb._REASON_NEED)
+    parsed = parse_partner_command(text)
+    if not isinstance(parsed, dict) or parsed.get("cmd") != ("fix" if fix else "paid"):
+        return _compose_fail(thb._FIX_USAGE if fix else thb._PAID_USAGE)
+    if fix:
+        first = text.split("\n", 1)[0]
+        pairs = thb._fix_pairs(first.split()[3:])
+        if pairs is None:
+            return _compose_fail(thb._FIX_USAGE)
+        return {"ok": True, "cmd": "fix", "cmd_text": text, "partner_name": target}
+    paid = thb.parse_paid_command(text)
+    if paid == "usage":
+        return _compose_fail(thb._PAID_USAGE)
+    if paid == "decimals" or not isinstance(paid, dict):
+        return _compose_fail(thb._DECIMALS)
+    return {"ok": True, "cmd": "paid", "cmd_text": text, "partner_name": target}
+
+
+def compose_web_command(body: Any) -> dict[str, Any]:
+    """Build one canonical ``p`` line from an allowlisted body. Never accepts raw text."""
+    if not isinstance(body, dict):
+        return _compose_fail(HELP_TEXT)
+    raw_cmd = body.get("cmd")
+    if not isinstance(raw_cmd, str):
+        return _compose_fail(HELP_TEXT)
+    cmd = raw_cmd.strip().lower()
+    if cmd in _WEB_REJECTED_CMDS or cmd.startswith("kyc"):
+        return _compose_fail(HELP_TEXT)
+    if cmd == "init":
+        text = "p init"
+        partner_name = None
+    elif cmd in {"add", "invite", "unbind", "cv", "wd", "close"}:
+        name = _web_name(body.get("name"))
+        if name is None:
+            return _compose_fail(HELP_TEXT)
+        text = f"p {cmd} {name}"
+        partner_name = name
+    elif cmd == "dep":
+        name = _web_name(body.get("name"))
+        amount = _amount_canonical(body.get("amount"), allow_zero=False)
+        if name is None or amount is None:
+            return _compose_fail(HELP_TEXT)
+        text = f"p dep {name} {amount}"
+        partner_name = name
+    elif cmd == "cost":
+        name = _web_name(body.get("name"))
+        new_cost = _amount_canonical(body.get("new_cost"), allow_zero=True)
+        reason = _one_line(body.get("reason"))
+        if name is None or new_cost is None or reason is None or not reason:
+            return _compose_fail(HELP_TEXT)
+        if len(reason) < 10:
+            return _compose_fail(thai_reason("reason_short"))
+        text = f"p cost {name} {new_cost} {reason}"
+        partner_name = name
+    elif cmd == "carry":
+        name = _web_name(body.get("name"))
+        amount = _key_token(body.get("amount"))
+        rate = _key_token(body.get("rate"))
+        reason = body.get("reason")
+        if name is None or amount is None or rate is None or not isinstance(reason, str):
+            return _compose_fail(thb._CARRY_USAGE)
+        if len(reason.strip()) < 10 or "\r" in reason:
+            return _compose_fail(thb._REASON_NEED)
+        text = f"p carry {name} settle {amount} {rate}\n{reason.strip()}"
+        first = text.split("\n", 1)[0].split()
+        if len(first) != 6 or first[3].lower() != "settle":
+            return _compose_fail(thb._CARRY_USAGE)
+        if thb._money(amount, "usdt") is None or thb._money(rate, "rate") is None:
+            return _compose_fail(thb._DECIMALS)
+        partner_name = name
+    elif cmd == "owner":
+        side = body.get("side")
+        amount = _amount_canonical(body.get("amount"), allow_zero=False)
+        if side not in ("dep", "wd") or amount is None:
+            return _compose_fail(HELP_TEXT)
+        tran = body.get("tran_id")
+        if tran in (None, ""):
+            text = f"p owner {side} {amount}"
+        else:
+            if not isinstance(tran, str) or not _TRAN_ID_RE.match(tran):
+                return _compose_fail(HELP_TEXT)
+            text = f"p owner {side} {amount} {tran}"
+        partner_name = None
+    elif cmd == "paid":
+        return _paid_line(body, fix=False)
+    elif cmd == "fix":
+        return _paid_line(body, fix=True)
+    else:
+        return _compose_fail(HELP_TEXT)
+    parsed = parse_partner_command(text)
+    if not isinstance(parsed, dict) or parsed.get("error") or parsed.get("cmd") != cmd:
+        usage = thb._CARRY_USAGE if cmd == "carry" else HELP_TEXT
+        return _compose_fail(usage)
+    return {"ok": True, "cmd": cmd, "cmd_text": text, "partner_name": partner_name}
+
+
+def record_web_command(
+    conn: sqlite3.Connection,
+    *,
+    cmd_text: str,
+    cmd: str,
+    partner_name: str | None,
+    status: str,
+    reason: str | None,
+    now_ms: int,
+    token: str | None,
+    expires_ms: int,
+    decided_ms: int | None,
+) -> int:
+    digest = None if token is None else _sha256_token(token)
+    with transaction(conn):
+        cur = conn.execute(
+            """
+            INSERT INTO partner_web_commands (
+                token_hash, cmd_text, cmd, partner_name, status, reason,
+                created_ms, expires_ms, decided_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                digest,
+                cmd_text,
+                cmd,
+                partner_name,
+                status,
+                reason,
+                int(now_ms),
+                int(expires_ms),
+                decided_ms,
+            ),
+        )
+        return int(cur.lastrowid or 0)
+
+
+def mark_web_command(
+    conn: sqlite3.Connection,
+    row_id: int,
+    status: str,
+    *,
+    reason: str | None,
+    now_ms: int,
+) -> None:
+    with transaction(conn):
+        conn.execute(
+            """
+            UPDATE partner_web_commands
+            SET status = ?, reason = ?, decided_ms = ?
+            WHERE id = ?
+            """,
+            (status, reason, int(now_ms), int(row_id)),
+        )
+
+
+def list_web_commands(conn: sqlite3.Connection, *, limit: int, now_ms: int) -> list[dict[str, Any]]:
+    """Read the audit list. A pending row past ``expires_ms`` is reported expired.
+
+    This does not write. A late tap still records ``expired`` in
+    ``_handle_web_gate_callback``.
+    """
+    cap = max(1, min(int(limit), 50))
+    clock = int(now_ms)
+    rows = conn.execute(
+        """
+        SELECT id, cmd, partner_name, status, reason, created_ms, expires_ms, decided_ms
+        FROM partner_web_commands
+        ORDER BY created_ms DESC, id DESC
+        LIMIT ?
+        """,
+        (cap,),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        status = str(row["status"])
+        if status == "pending" and int(row["expires_ms"]) <= clock:
+            status = "expired"
+        out.append(
+            {
+                "id": int(row["id"]),
+                "cmd": str(row["cmd"]),
+                "partner_name": None if row["partner_name"] is None else str(row["partner_name"]),
+                "status": status,
+                "reason": None if row["reason"] is None else str(row["reason"]),
+                "created_ms": int(row["created_ms"]),
+                "expires_ms": int(row["expires_ms"]),
+                "decided_ms": None if row["decided_ms"] is None else int(row["decided_ms"]),
+            }
+        )
+    return out
+
+
+def _reason_code(result: dict[str, Any]) -> str:
+    raw = str(result.get("reason") or "failed")
+    if re.fullmatch(r"[a-z0-9_]{1,40}", raw):
+        return raw
+    return "failed"
+
+
+def _handle_web_gate_callback(
+    conn: sqlite3.Connection,
+    data: str,
+    *,
+    send: Any,
+    edit: Any,
+    answer: Any,
+    futures: Any,
+    now_ms: int,
+    mid: Any,
+) -> dict[str, Any]:
+    confirm = _WEB_CONFIRM_RE.match(data)
+    cancel = _WEB_CANCEL_RE.match(data)
+    if confirm is None and cancel is None:
+        answer(_GATE_BAD_MSG)
+        return {"ok": False, "reason": "bad_token"}
+    match = confirm if confirm is not None else cancel
+    assert match is not None
+    row_id = int(match.group(1))
+    digest = _sha256_token(match.group(2))
+    row = conn.execute("SELECT * FROM partner_web_commands WHERE id = ?", (row_id,)).fetchone()
+    stored = "" if row is None or row["token_hash"] is None else str(row["token_hash"])
+    if row is None or len(stored) != len(digest) or not hmac.compare_digest(stored, digest):
+        answer(_GATE_BAD_MSG)
+        return {"ok": False, "reason": "bad_token"}
+    assert row is not None
+    status = str(row["status"])
+    if status != "pending":
+        answer(_GATE_CLOSED_MSG)
+        return {"ok": False, "reason": "closed"}
+    if int(row["expires_ms"]) <= int(now_ms):
+        with transaction(conn):
+            conn.execute(
+                """
+                UPDATE partner_web_commands
+                SET status = 'expired', decided_ms = ?
+                WHERE id = ? AND status = 'pending'
+                """,
+                (int(now_ms), row_id),
+            )
+        answer()
+        if mid is not None:
+            edit(int(mid), _GATE_EXPIRED_MSG, reply_markup={"inline_keyboard": []})
+        return {"ok": False, "reason": "expired"}
+    want = "confirmed" if confirm is not None else "cancelled"
+    with transaction(conn):
+        cur = conn.execute(
+            """
+            UPDATE partner_web_commands
+            SET status = ?, decided_ms = ?
+            WHERE id = ? AND status = 'pending' AND expires_ms > ? AND token_hash = ?
+            """,
+            (want, int(now_ms), row_id, int(now_ms), digest),
+        )
+        claimed = int(cur.rowcount) == 1
+    if not claimed:
+        answer(_GATE_CLOSED_MSG)
+        return {"ok": False, "reason": "closed"}
+    if want == "cancelled":
+        answer()
+        if mid is not None:
+            edit(int(mid), "ยกเลิกแล้ว", reply_markup={"inline_keyboard": []})
+        return {"ok": True, "cmd": "web_cancel"}
+    captured: list[str] = []
+
+    def _send(text: str, **kwargs: Any) -> Any:
+        captured.append(str(text))
+        return send(text, **kwargs)
+
+    result = dispatch_admin_command(
+        conn,
+        str(row["cmd_text"]),
+        send=_send,
+        edit=edit,
+        futures=futures,
+        now_ms=int(now_ms),
+        entered_by="web",
+    )
+    if not result.get("ok"):
+        mark_web_command(conn, row_id, "failed", reason=_reason_code(result), now_ms=int(now_ms))
+    answer()
+    body = captured[-1] if captured else ("✅ ทำแล้ว" if result.get("ok") else _FAIL_MSG)
+    if mid is not None:
+        edit(int(mid), body, reply_markup={"inline_keyboard": []})
+    outcome = "confirmed" if result.get("ok") else "failed"
+    logger.info("partner web gate cmd=%s status=%s id=%s", row["cmd"], outcome, row_id)
+    return result
+
+
+def _fx_callback_entered_by(conn: sqlite3.Connection, data: str) -> str:
+    """Keep typed drafts as admin. A web-composed draft stores created_by web."""
+    if not data.startswith(("pa:fy:", "pa:fn:", "pa:fs:", "pa:fc:")):
+        return "admin"
+    rest = data.split(":", 2)[2]
+    rid = rest.split(":", 1)[0]
+    if not rid:
+        return "admin"
+    row = fx.fx_draft_row(conn, rid)
+    if row is not None and str(row.get("created_by") or "") == "web":
+        return "web"
+    return "admin"
+
+
 def handle_partner_text(
     conn: sqlite3.Connection,
     text: str,
@@ -2193,12 +2599,34 @@ def handle_partner_text(
     now_ms: int,
     edit: Any = None,
 ) -> dict[str, Any]:
+    """Owner private chat only. Routing lives in ``dispatch_admin_command``."""
+    chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+    from_user = message.get("from") if isinstance(message.get("from"), dict) else {}
+    if not is_admin_private(chat, from_user):
+        send(_GATE_MSG)
+        return {"ok": False, "refused": "not_private"}
+    return dispatch_admin_command(
+        conn,
+        text,
+        send=send,
+        edit=edit,
+        futures=futures,
+        now_ms=now_ms,
+    )
+
+
+def dispatch_admin_command(
+    conn: sqlite3.Connection,
+    text: str,
+    *,
+    send: Any,
+    edit: Any = None,
+    futures: Any = None,
+    now_ms: int,
+    entered_by: str = "admin",
+) -> dict[str, Any]:
+    """Route one admin ``p`` command. Typed Telegram leaves ``entered_by`` as ``admin``."""
     try:
-        chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
-        from_user = message.get("from") if isinstance(message.get("from"), dict) else {}
-        if not is_admin_private(chat, from_user):
-            send(_GATE_MSG)
-            return {"ok": False, "refused": "not_private"}
         parsed = parse_partner_command(text)
         if parsed is None:
             return {"ok": False, "reason": "not_partner"}
@@ -2264,7 +2692,7 @@ def handle_partner_text(
                 str(parsed.get("raw") or ""),
                 send=send,
                 edit=edit or (lambda *_a, **_k: False),
-                entered_by="admin",
+                entered_by=entered_by,
                 now_ms=now_ms,
             )
         if cmd == "fix":
@@ -2273,7 +2701,7 @@ def handle_partner_text(
                 str(parsed.get("raw") or ""),
                 send=send,
                 edit=edit or (lambda *_a, **_k: False),
-                entered_by="admin",
+                entered_by=entered_by,
                 now_ms=now_ms,
             )
         if cmd == "carry":
@@ -2282,7 +2710,7 @@ def handle_partner_text(
                 str(parsed.get("raw") or ""),
                 send=send,
                 edit=edit or (lambda *_a, **_k: False),
-                entered_by="admin",
+                entered_by=entered_by,
                 now_ms=now_ms,
             )
         if cmd == "kyc_list":
@@ -2358,6 +2786,17 @@ def handle_partner_callback(
             return {"ok": False, "refused": "not_private"}
 
         mid = msg.get("message_id")
+        if data.startswith("pa:wy:") or data.startswith("pa:wn:"):
+            return _handle_web_gate_callback(
+                conn,
+                data,
+                send=send,
+                edit=edit,
+                answer=_answer,
+                futures=futures,
+                now_ms=int(now_ms),
+                mid=mid,
+            )
         if data.startswith("pa:wa:") or data.startswith("pa:wr:"):
             from jarvise_assist import partner_web_auth as web_auth
 
@@ -3014,7 +3453,7 @@ def handle_partner_callback(
                 conn,
                 data,
                 now_ms=now_ms,
-                entered_by="admin",
+                entered_by=_fx_callback_entered_by(conn, data),
                 answer=_answer,
                 edit=edit,
                 send=send,

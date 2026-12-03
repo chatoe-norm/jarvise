@@ -1,9 +1,13 @@
-import type {
-  AdminClosedRow,
-  AdminDueRow,
-  AdminKycRow,
-  AdminOverview,
-  AdminVerify,
+import {
+  adminPostHeaders,
+  type AdminClosedRow,
+  type AdminCommandBody,
+  type AdminCommandResult,
+  type AdminDueRow,
+  type AdminKycRow,
+  type AdminOverview,
+  type AdminVerify,
+  type AdminWebCommand,
 } from "@/lib/adminPartner";
 import { errorMessage } from "@/lib/errors";
 import type { DashboardFreshness, DashboardRules } from "@/lib/dashboardRules";
@@ -711,6 +715,19 @@ export const api = {
     }
     return data as { ok: boolean; partner_id?: string; approval_status?: string };
   },
+  adminPartnerCommands: () => request<{ rows: AdminWebCommand[] }>("/api/admin/partner/commands?limit=50"),
+  adminPartnerCommand: (body: AdminCommandBody) =>
+    request<AdminCommandResult>("/api/admin/partner/command", {
+      method: "POST",
+      headers: adminPostHeaders(),
+      body: JSON.stringify(body),
+    }),
+  adminPartnerResend: (requestId: string) =>
+    request<AdminCommandResult>(`/api/admin/partner/due/${encodeURIComponent(requestId)}/resend`, {
+      method: "POST",
+      headers: adminPostHeaders(),
+      body: "{}",
+    }),
 };
 
 export class PartnerApprovalConflictError extends Error {
