@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 from tests.test_admin_partner_api import PATHS, _auth_headers, _seed, _value
+from tests.test_admin_partner_api import _patch_read as _patch_admin_read
 from tests.test_partner_admin import (
     NOW,
     FakeValueClient,
@@ -492,4 +494,119 @@ def test_overview_second_golden(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         texts[status] = text
     assert texts["unrecorded"] == GOLDEN_UNRECORDED
     assert texts["clear"] == GOLDEN_CLEAR
+    conn.close()
+
+
+# ---- GET snapshots open the ledger read-only (mode=ro + query_only, never open_db) ----
+
+_WRITE_ACTIONS = {
+    sqlite3.SQLITE_INSERT,
+    sqlite3.SQLITE_UPDATE,
+    sqlite3.SQLITE_DELETE,
+    sqlite3.SQLITE_CREATE_TABLE,
+    sqlite3.SQLITE_CREATE_INDEX,
+    sqlite3.SQLITE_DROP_TABLE,
+    sqlite3.SQLITE_ALTER_TABLE,
+}
+
+
+def _file_digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("route", GET_ROUTES)
+def test_get_snapshots_use_a_write_rejecting_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    conn, client = _seed(tmp_path, monkeypatch)
+    _patch_admin_read(monkeypatch, client, _value())
+    conn.close()
+
+    def _no_open_db(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("GET must not call open_db")
+
+    monkeypatch.setattr(api, "open_db", _no_open_db)
+    real = api._open_read_only
+    writes: list[int] = []
+    opened: list[sqlite3.Connection] = []
+
+    def spy() -> sqlite3.Connection:
+        ro = real()
+        assert ro.execute("PRAGMA query_only").fetchone()[0] == 1
+        with pytest.raises(sqlite3.OperationalError):
+            ro.execute("CREATE TABLE probe_write (a INTEGER)")
+        with pytest.raises(sqlite3.OperationalError):
+            ro.execute("UPDATE partner SET name = name")
+
+        def auth(action: int, *_rest: Any) -> int:
+            if action in _WRITE_ACTIONS:
+                writes.append(action)
+            return sqlite3.SQLITE_OK
+
+        ro.set_authorizer(auth)
+        opened.append(ro)
+        return ro
+
+    monkeypatch.setattr(api, "_open_read_only", spy)
+    resp = TestClient(app).get(route, headers=_auth_headers())
+    assert resp.status_code == 200, resp.text
+    assert opened, "GET did not use the read-only opener"
+    assert writes == []
+
+
+@pytest.mark.parametrize("route", GET_ROUTES)
+def test_get_snapshots_refuse_a_missing_db_without_creating_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    missing = tmp_path / "nope" / "jarvise.db"
+    monkeypatch.setenv("JARVISE_DB", str(missing))
+    monkeypatch.setenv("WEB_BASIC_AUTH_USER", "owner")
+    monkeypatch.setenv("WEB_BASIC_AUTH_PASSWORD", "pw")
+    resp = TestClient(app).get(route, headers=_auth_headers())
+    assert resp.status_code == 503
+    assert resp.json()["detail"]["reason"] == "db_missing"
+    assert not missing.exists()
+    assert not missing.parent.exists()
+
+
+@pytest.mark.parametrize("route", GET_ROUTES)
+def test_get_snapshots_refuse_an_unsupported_schema_without_migrating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    conn, client = _seed(tmp_path, monkeypatch)
+    _patch_admin_read(monkeypatch, client, _value())
+    from jarvise_ingest.db import SCHEMA_VERSION
+
+    old = SCHEMA_VERSION - 1
+    conn.execute(f"PRAGMA user_version = {old}")
+    conn.commit()
+    conn.close()
+    db = tmp_path / "admin.db"
+    before = _file_digest(db)
+    resp = TestClient(app).get(route, headers=_auth_headers())
+    assert resp.status_code == 503
+    assert resp.json()["detail"]["reason"] == "db_schema_unsupported"
+    check = sqlite3.connect(db)
+    assert check.execute("PRAGMA user_version").fetchone()[0] == old
+    check.close()
+    assert _file_digest(db) == before
+
+
+def test_post_command_keeps_the_write_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """POST routes still open the ledger with open_db (unchanged write path)."""
+    conn, _client = _ready(tmp_path, monkeypatch)
+    _capture_telegram(monkeypatch)
+    calls: list[Any] = []
+    real = api.open_db
+
+    def spy(path: Any) -> Any:
+        calls.append(path)
+        return real(path)
+
+    monkeypatch.setattr(api, "open_db", spy)
+    resp = TestClient(app).post(
+        "/api/admin/partner/command", json={"cmd": "add", "name": "Pia"}, headers=_headers()
+    )
+    assert resp.status_code == 200, resp.text
+    assert calls
     conn.close()

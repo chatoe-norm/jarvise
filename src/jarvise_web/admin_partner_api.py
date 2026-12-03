@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 import time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
@@ -23,7 +24,7 @@ from jarvise_assist import partner_portal as portal
 from jarvise_assist import partner_thb as thb
 from jarvise_assist.futures import build_futures_client
 from jarvise_assist.partner_value import AccountValue, AccountValueError
-from jarvise_ingest.db import open_db
+from jarvise_ingest.db import BUSY_TIMEOUT_MS, SCHEMA_VERSION, open_db, schema_version
 from jarvise_notify.telegram import edit_message, send_message
 from jarvise_web.partner_admin_api import require_owner
 
@@ -65,6 +66,45 @@ def _require_write(request: Request) -> None:
 def _db_path() -> Path:
     raw = os.environ.get("JARVISE_DB") or "data/analytics/jarvise.db"
     return Path(raw)
+
+
+_DB_NOT_READY_TH = "ฐานข้อมูลยังไม่พร้อม — หน้านี้อ่านอย่างเดียว ไม่สร้างหรืออัปเกรดฐานข้อมูล"
+
+
+def _db_unavailable(reason: str) -> HTTPException:
+    return HTTPException(status_code=503, detail={"reason": reason, "message": _DB_NOT_READY_TH})
+
+
+def _open_read_only() -> sqlite3.Connection:
+    """Open the existing ledger for a GET snapshot: mode=ro + query_only, never open_db().
+
+    No file creation, no migrations or repairs. A missing file or a schema other than
+    this build's SCHEMA_VERSION is a 503 instead of a silent create/upgrade.
+    """
+    path = _db_path()
+    if not path.is_file():
+        logger.warning("admin partner read-only db missing")
+        raise _db_unavailable("db_missing")
+    uri = "file:" + quote(path.resolve().as_posix()) + "?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_MS / 1000.0)
+    except sqlite3.Error:
+        logger.warning("admin partner read-only db open failed")
+        raise _db_unavailable("db_unreadable") from None
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA query_only = ON")
+        version = schema_version(conn)
+    except sqlite3.Error:
+        conn.close()
+        logger.warning("admin partner read-only db unreadable")
+        raise _db_unavailable("db_unreadable") from None
+    if version != SCHEMA_VERSION:
+        conn.close()
+        logger.warning("admin partner db schema %s != %s", version, SCHEMA_VERSION)
+        raise _db_unavailable("db_schema_unsupported")
+    return conn
 
 
 def _now_ms() -> int:
@@ -181,7 +221,7 @@ def _closed_body(rows: list[dict[str, Any]]) -> dict[str, Any]:
 @router.get("/overview")
 def partner_overview(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
     now_ms = _now_ms()
-    conn = open_db(_db_path())
+    conn = _open_read_only()
     try:
         av, futures, guard = _account(conn, now_ms=now_ms)
         snap = pa.overview_snapshot(conn, av, now_ms=now_ms, futures=futures, read_guard=guard)
@@ -196,7 +236,7 @@ def partner_overview(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
 @router.get("/due")
 def partner_due(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
     now_ms = _now_ms()
-    conn = open_db(_db_path())
+    conn = _open_read_only()
     try:
         rows = pa.due_snapshot(conn, now_ms=now_ms)
     except Exception:
@@ -209,7 +249,7 @@ def partner_due(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
 
 @router.get("/closed")
 def partner_closed(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
-    conn = open_db(_db_path())
+    conn = _open_read_only()
     try:
         rows = pa.closed_snapshot(conn)
     except Exception:
@@ -222,7 +262,7 @@ def partner_closed(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
 
 @router.get("/kyc")
 def payout_list(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
-    conn = open_db(_db_path())
+    conn = _open_read_only()
     try:
         rows = pa.kyc_list_snapshot(conn)
     except Exception:
@@ -235,7 +275,7 @@ def payout_list(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
 
 @router.get("/verify")
 def partner_verify(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
-    conn = open_db(_db_path())
+    conn = _open_read_only()
     try:
         body = pa.verify_snapshot(conn)
     except Exception:
@@ -274,7 +314,7 @@ def partner_commands(limit: int = 50, _auth: None = Depends(_require_auth)) -> d
     cap = 50 if limit > 50 else limit
     if cap < 1:
         cap = 1
-    conn = open_db(_db_path())
+    conn = _open_read_only()
     try:
         rows = pa.list_web_commands(conn, limit=cap, now_ms=_now_ms())
     except Exception:
