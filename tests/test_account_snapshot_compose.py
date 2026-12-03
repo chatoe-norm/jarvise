@@ -396,6 +396,10 @@ def test_web_and_worker_env_unchanged() -> None:
     for block in (*blocks, jobs):
         for shared in _SHARED_BINANCE:
             assert f"{shared}=${{{shared}:-}}" in block
+    # Kept from PR #434 on main: jobs and web both carry the deposit FX env.
+    assert "JARVISE_PARTNER_THB_PER_USDT=${JARVISE_PARTNER_THB_PER_USDT:-36}" in jobs
+    for block in (jobs, blocks[0]):
+        assert "JARVISE_PARTNER_FX_SPREAD_BPS=${JARVISE_PARTNER_FX_SPREAD_BPS:-0}" in block
 
 
 def test_jobs_forwards_the_account_snapshot_reader() -> None:
