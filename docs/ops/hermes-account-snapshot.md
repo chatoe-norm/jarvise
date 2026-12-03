@@ -13,7 +13,7 @@ Both are required before any fetch. Either one leaves the writer idle.
 
 ## What a deploy does
 
-PR #438 already added the read-only snapshot mount and `group_add` of `HERMES_ACCOUNT_SNAPSHOT_SHARED_GID` (default `10011`) on `jobs`. This branch does not change the jobs, web, or worker compose configuration. A normal deploy still rebuilds the worker image and may recreate those containers for that reason, but not because their compose config changed. Jobs `/healthz` is unchanged. The writer status is not on that endpoint.
+PR #438 already added the read-only snapshot mount and `group_add` of `HERMES_ACCOUNT_SNAPSHOT_SHARED_GID` (default `10011`) on `jobs`. Jobs now also receives the reader settings listed below. Web, worker, hermes, and LearningYard are unchanged. A normal deploy still rebuilds the worker image and may recreate jobs because that environment changed. Jobs `/healthz` is unchanged. The writer status is not on that endpoint.
 
 The same `up -d` does not select profile `acctsnap`. A writer container that was started earlier keeps the image it was created with until it is recreated with the single-service command in E5.
 
@@ -31,7 +31,7 @@ Compose sets `user` to `JARVISE_UID`:`HERMES_ACCOUNT_SNAPSHOT_SHARED_GID` (defau
 
 The writer shares that uid with jobs. A separate uid is not what stops jobs from writing the snapshot. Jobs cannot write because its mount is `:ro` and jobs itself has `cap_drop ALL` and `no-new-privileges`. The directory is mode `0750` with the owner-write bit set, and jobs is that owner. The reader's directory check accepts this layout only because the mount is read-only (`ST_RDONLY` waives owner-write and `os.access(W_OK)`). Group-write, when the reader is in the directory group, and other-write stay refused.
 
-`ACCOUNT_SNAPSHOT_EXPECTED_UID` stays default `10010`. This PR does not change jobs env and does not change that default. When a later PR turns the reader on, `ACCOUNT_SNAPSHOT_EXPECTED_UID` must equal `JARVISE_UID` or the reader reports `bad_owner`. That is a PR-4 gate.
+`ACCOUNT_SNAPSHOT_EXPECTED_UID` defaults to `1000`, the same number as `JARVISE_UID`, which is the uid the writer process runs as. The range stays `0–65534`. Jobs forwards `HERMES_ACCOUNT_SNAPSHOT_EXPECTED_UID` as `${HERMES_ACCOUNT_SNAPSHOT_EXPECTED_UID:-${JARVISE_UID:-1000}}`. A file owner that is not that uid is `bad_owner`. `ACCOUNT_SNAPSHOT_WRITER_UID` and `ACCOUNT_SNAPSHOT_WRITER_GID` stay `10010` and are still not the process id.
 
 E4 must chown the volume root to `JARVISE_UID` and the shared gid (defaults `1000:10011`). A chown to `10010:10010` or `10010:10011` leaves the directory owned by `ACCOUNT_SNAPSHOT_WRITER_UID`. The writer process is `JARVISE_UID` and cannot prepare that directory.
 
@@ -86,7 +86,7 @@ Nothing in this list is done by the deploy. Each step needs an explicit owner ap
 | E4 | Confirm the read-key host path is a regular file, not a directory. The container opens `HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH` (default `/opt/jarvise/secrets/binance-ed25519-prv.pem`). Then chown the volume root to `JARVISE_UID` and the shared gid. Defaults `1000:10011`. See below. | After the volume exists and the host path is a file, before E5 |
 | E5 | Confirm the read-key path is still a regular file, not a directory, and that E2 set `HERMES_ACCOUNT_SNAPSHOT_WRITER_ON=true` and `HERMES_ACCOUNT_SNAPSHOT_API_KEY`. Then start the single service with the command below. After start, inspect the process as described under that command. | R1 |
 | E6 | Set `HERMES_ACCOUNT_SNAPSHOT_ALERTS_ON=true`. | R2, later PR |
-| E7 | The read-only snapshot mount and `group_add` on `jobs` are already in place from PR #438. This branch adds no jobs, web, or worker compose configuration changes. The writer stays stopped. | Done in PR #438 |
+| E7 | The read-only snapshot mount and `group_add` on `jobs` are already in place from PR #438. Jobs now forwards the reader settings. Web and worker are unchanged. The writer stays stopped. | Jobs recreate on deploy |
 | E8 | Override a catalog default in `.env` only if needed. Names are `HERMES_` plus the catalog key. | Optional |
 | E9 | Roll back the flag: set E2 false and recreate with the E5 command, or stop the one service: `docker compose -f docker-compose.yml -f docker-compose.prod.yml stop account-snapshot`. Set E3 and E6 false when those later switches are on. Editing `.env` does not change a running container. | If needed |
 
@@ -114,7 +114,7 @@ The output must show `python` with `["-m","jarvise_trader_writer.account_snapsho
 
 ## Settings added for compose
 
-Env names are `HERMES_` plus the key. Existing catalog defaults are unchanged.
+Env names are `HERMES_` plus the key. The reader default `ACCOUNT_SNAPSHOT_EXPECTED_UID` is `1000`. The other catalog defaults in this table are unchanged.
 
 | Key | Default | Range | Used as |
 | --- | --- | --- | --- |
@@ -130,6 +130,10 @@ Env names are `HERMES_` plus the key. Existing catalog defaults are unchanged.
 Uid, shared gid, memory, and cpu were already in the catalog. Compose `user` is `JARVISE_UID` (default 1000) and `HERMES_ACCOUNT_SNAPSHOT_SHARED_GID` (10011). `HERMES_ACCOUNT_SNAPSHOT_WRITER_UID` and `HERMES_ACCOUNT_SNAPSHOT_WRITER_GID` are not interpolated. Memory and cpu are `HERMES_ACCOUNT_SNAPSHOT_WRITER_MEM_MB` (128) and `HERMES_ACCOUNT_SNAPSHOT_WRITER_CPUS` (0.25).
 
 An empty pass-through in the container env keeps the catalog default.
+
+## Jobs reader env
+
+Only the `jobs` service receives these. `READER_MODE` defaults to `off` and `ALERTS_ON` defaults to `false`, so a deploy does not read the snapshot or send an alert until those are set. `advice` is a stored mode the consumer refuses. `DIR` defaults to `/var/lib/jarvise/account-snapshot`. `EXPECTED_UID` uses the nested default above. `SHARED_GID` defaults to `10011`. The shadow sqlite defaults to `/app/data/hermes-shadow/account_shadow.sqlite`, the pass budget to `250` ms, and the gap cap to `900` s. That cap limits both position-minutes and day-gate credit. A gap counts toward the day gate only when the earlier row is an assessed snapshot with `snapshot_loaded=1` and `snapshot_fresh=1`. Older rows, and a shadow file that has no `snapshot_fresh` column, count as not fresh. `position_set_lag` on the summary is the sum of those lag rows and does not change `ready`. A symbol the watch holds and the snapshot lacks counts as lag, not danger, when the snapshot was generated after the watch's position read; other lag checks use the time of the open-orders read. The budget decides whether a Telegram send starts; the send itself stops at the Telegram client timeout. A failed read of the alert row (`alert_state_unreadable`) skips that pass's alert write and send and leaves the stored dedup row unchanged. Quantity compare tolerances default to relative `1e-9` and absolute `1e-8`. The shadow sqlite lock wait defaults to `0.05` s. The consumer reads at most `4096` bytes of `writer_status.json`. Those four keys are empty pass-throughs, as are the other reader keys (`${NAME:-}`), so an unset value keeps the catalog default.
 
 ## Networks
 

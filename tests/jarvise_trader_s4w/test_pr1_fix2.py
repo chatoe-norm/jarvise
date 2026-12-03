@@ -43,7 +43,7 @@ def test_stale_market_atr_does_not_upgrade_coverage_or_advise() -> None:
     book = _account(positions=(held,), as_of_ms=later, equity_as_of_ms=later)
     result = apply_risk_guard(market, (view,), SETTINGS, book, now_ms=later)
     assert result.admissions[0].reason == "market_stale"
-    assert all(action.action not in _DIRECTIONAL for action in result.management)
+    assert result.management == ()
     notes = [note for note in result.coverage if note.symbol == "XRPUSDT"]
     assert notes
     assert notes[0].label == "thin"
@@ -554,11 +554,11 @@ def test_malformed_take_profit_fields_stay_unknown() -> None:
         assert "unknown_order_shape" in built.document["incomplete_reasons"]
 
 
-def test_reader_mode_rejects_advice_and_dir_honours_settings() -> None:
+def test_reader_mode_stores_advice_and_dir_honours_settings() -> None:
     spec = next(item for item in settings_catalog() if item.key == "ACCOUNT_SNAPSHOT_READER_MODE")
-    assert spec.allowed == ("off", "shadow")
+    assert spec.allowed == ("off", "shadow", "advice")
     loaded = load_trader_settings({spec.env: "advice"}, quiet=True)
-    assert loaded._values["ACCOUNT_SNAPSHOT_READER_MODE"] == "off"
+    assert loaded._values["ACCOUNT_SNAPSHOT_READER_MODE"] == "advice"
     from jarvise_trader.account_snapshot import default_snapshot_dir
 
     override = _settings(ACCOUNT_SNAPSHOT_DIR="/var/lib/jarvise/account-snapshot-override")

@@ -387,11 +387,15 @@ def suggest_management(
     stale_symbols: Sequence[str] = (),
     blocked_symbols: Sequence[str] = (),
     atr_1h_by_symbol: Mapping[str, float] | None = None,
+    tick_size_by_symbol: Mapping[str, Decimal | float] | None = None,
 ) -> tuple[ManagementAction, ...]:
     """One action per fresh position that has a usable 4h regime.
 
-    Priority is early close (4h flipped), reduce (4h high vol, or 1h flipped),
-    tighten stop (at least 1R in favor, never wider), then hold. A resting
+    Priority is early close (4h flipped), reduce (4h high vol, or a usable 1h
+    flipped), tighten stop (at least 1R in favor, never wider), then hold.
+    A stale, incomplete, or mixed 1h regime cannot create a reduce. When that
+    1h flip is suppressed, the action stays hold and does not fall through to
+    tighten. A 4h early close or 4h high-vol reduce is unchanged. A resting
     entry on that symbol produces hold. A protective stop does not. Coverage
     warnings stay on the action either way. A stale position is omitted.
     ``blocked_symbols`` and a missing or unusable 4h regime get no directional
@@ -401,6 +405,7 @@ def suggest_management(
     stale = frozenset(stale_symbols)
     blocked = frozenset(blocked_symbols)
     atrs = {} if atr_1h_by_symbol is None else atr_1h_by_symbol
+    ticks = {} if tick_size_by_symbol is None else tick_size_by_symbol
     reduce_pct = catalog_int(settings, "MANAGE_REDUCE_PCT")
     actions: list[ManagementAction] = []
     for position in sorted(positions, key=lambda item: item.symbol):
@@ -409,7 +414,17 @@ def suggest_management(
         four, one = _frames(regimes.get(position.symbol, ()))
         if four is None or not _usable(four):
             continue
-        actions.append(_advice(position, four, one, reduce_pct, settings, atrs.get(position.symbol)))
+        actions.append(
+            _advice(
+                position,
+                four,
+                one,
+                reduce_pct,
+                settings,
+                atrs.get(position.symbol),
+                ticks.get(position.symbol),
+            )
+        )
     return tuple(actions)
 
 
@@ -566,8 +581,9 @@ def _advice(
     reduce_pct: int,
     settings: TraderSettings,
     atr_1h: float | None,
+    tick_size: Decimal | float | None = None,
 ) -> ManagementAction:
-    label = coverage_label(position, settings, atr_1h)
+    label = coverage_label(position, settings, atr_1h, tick_size=tick_size)
     warnings = () if label == "covered" else (label,)
     if position.has_resting_entry:
         return _action(position.symbol, "hold", coverage=label, warnings=warnings)
@@ -576,7 +592,11 @@ def _advice(
     if _agrees(four.direction, position.side) and four.high_vol:
         return _action(position.symbol, "reduce", reduce_pct=reduce_pct, coverage=label, warnings=warnings)
     if _agrees(four.direction, position.side) and one is not None and _opposes(one.direction, position.side):
-        return _action(position.symbol, "reduce", reduce_pct=reduce_pct, coverage=label, warnings=warnings)
+        if _usable(one):
+            return _action(
+                position.symbol, "reduce", reduce_pct=reduce_pct, coverage=label, warnings=warnings
+            )
+        return _action(position.symbol, "hold", coverage=label, warnings=warnings)
     tighter = _tighter_stop(position)
     if _agrees(four.direction, position.side) and tighter is not None:
         return _action(position.symbol, "tighten_stop", stop=tighter, coverage=label, warnings=warnings)

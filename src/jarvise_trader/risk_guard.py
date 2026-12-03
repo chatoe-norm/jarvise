@@ -12,10 +12,14 @@ call that omits ``returns``. An override is kept only when it matches the
 snapshot book. Management actions are the typed actions from ``suggest_management``
 whenever an account is present, including when it is not sizeable.
 Directional actions require a market check of ``ok`` and a usable 4h
-regime. Coverage labels for the other fresh positions are on
+regime. A reduce that comes from the 1h trend also requires that 1h regime
+to be usable: stale, incomplete, or mixed 1h can only suppress that reduce.
+Coverage labels for the other fresh positions are on
 ``GuardedResult.coverage``, not on a hold action. A position whose own
 mark is stale is omitted. The 1h ATR is passed only when that market
-check is ``ok`` and the 1h regime is usable.
+check is ``ok`` and the 1h regime is usable. Tick sizes are passed for
+those same fresh symbols. ``gated_coverage_inputs`` is the shared source
+for this path and for ``load_and_assess`` callers.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from decimal import Decimal
 
 from jarvise_trader.account import (
     AccountAssessment,
@@ -139,6 +144,7 @@ def apply_risk_guard(
     overlay: Sequence[LevelOverlay] | None = None,
     returns: Mapping[str, object] | None = None,
     now_ms: int,
+    tick_size_by_symbol: Mapping[str, Decimal | float] | None = None,
 ) -> GuardedResult:
     """Recalculate size and admission. Prices in the result are the plan's.
 
@@ -176,7 +182,13 @@ def apply_risk_guard(
         market_reasons,
     )
     blocked = tuple(symbol for symbol, reason in market_reasons.items() if reason != "ok")
-    atrs = _atr_1h(symbols, market_reasons)
+    atrs, ticks = gated_coverage_inputs(
+        snapshot,
+        symbols,
+        settings,
+        now_ms,
+        tick_size_by_symbol,
+    )
     if account is not None:
         management = suggest_management(
             account.positions,
@@ -185,12 +197,14 @@ def apply_risk_guard(
             stale_symbols=tuple(assessment.stale_symbols),
             blocked_symbols=blocked,
             atr_1h_by_symbol=atrs,
+            tick_size_by_symbol=ticks,
         )
         coverage = coverage_notes(
             account.positions,
             settings,
             atrs,
             stale_symbols=assessment.stale_symbols,
+            tick_size_by_symbol=ticks,
         )
     else:
         management = ()
@@ -208,6 +222,45 @@ def apply_risk_guard(
         warnings=_warnings(assessment, portfolio, overlay_warnings, market_reasons),
         coverage=coverage,
     )
+
+
+def gated_coverage_inputs(
+    snapshot: MarketSnapshot | None,
+    views: Sequence[SymbolView],
+    settings: TraderSettings,
+    now_ms: int,
+    tick_size_by_symbol: Mapping[str, Decimal | float] | None = None,
+) -> tuple[dict[str, float], dict[str, Decimal | float]]:
+    """ATR and tick sizes for one coverage pass.
+
+    ATR is included only when the symbol's market check is ``ok`` and its
+    1h regime is usable with a positive finite ATR. A supplied tick is
+    included only for a symbol whose market check is ``ok``. A stale,
+    incomplete, or ambiguous market contributes neither, so both callers
+    stay on the same label. ``snapshot is None`` withholds both. The watch
+    passes candles, ATR, and tick sizes it already has; a frame it did not
+    keep is read from ``market_technicals`` inside the shadow pass.
+    """
+    require_settings(settings)
+    if snapshot is None:
+        return {}, {}
+    if not isinstance(snapshot, MarketSnapshot):
+        raise TypeError("market_type")
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+        raise ValueError("bad_time")
+    symbols = _views(views)
+    market_reasons = {view.symbol: _market_reason(snapshot, view, settings, now_ms) for view in symbols}
+    atrs = _atr_1h(symbols, market_reasons)
+    supplied = {} if tick_size_by_symbol is None else tick_size_by_symbol
+    ticks: dict[str, Decimal | float] = {}
+    for view in symbols:
+        if market_reasons.get(view.symbol) != "ok":
+            continue
+        tick = supplied.get(view.symbol)
+        if tick is None:
+            continue
+        ticks[view.symbol] = tick
+    return atrs, ticks
 
 
 def _atr_1h(symbols: Sequence[SymbolView], market_reasons: Mapping[str, str]) -> dict[str, float]:
