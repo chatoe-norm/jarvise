@@ -46,7 +46,8 @@ Env on VPS `web` / jobs (owner edits `.env`; agents only name keys):
 - `JARVISE_PARTNER_RP_ID=normfintech.cloud`
 - `JARVISE_PARTNER_GOOGLE_CLIENT_ID=` (Google Cloud OAuth Web client; authorized origin `https://normfintech.cloud`)
 - `JARVISE_PARTNER_WEB_KEY_PATH=/opt/jarvise/secrets/partner_web.key` (32-byte key, base64)
-- `JARVISE_PARTNER_THB_PER_USDT=36` (provisional quote for slip deposits)
+- `JARVISE_PARTNER_THB_PER_USDT=36` (fallback THB/USDT when Binance TH is unreachable; must be 20..80, otherwise 36 is used)
+- `JARVISE_PARTNER_FX_SPREAD_BPS=0` (owner deposit spread in basis points, integer 0..500, default 0; values above 500 are capped, invalid means 0; it raises THB/USDT so the partner gets fewer USDT)
 - `JARVISE_PARTNER_SLIP_DIR=/opt/jarvise/data/partner-slips`
 
 Passkey RP id must match the Pages hostname. Cookie `SameSite=Lax` works when API is a subdomain of `normfintech.cloud` only if you later share a parent cookie domain; preferred setup is same-site via a Worker that proxies `/api/partner` to the tunnel while Pages serves the SPA on the apex.
