@@ -6,14 +6,16 @@ Fail-closed Basic Auth (unlike the rest of :8080 when env is empty).
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hmac
 import importlib
 import logging
 import os
-import secrets
 from typing import Any
+from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from jarvise_assist import partner_store as ps
@@ -27,33 +29,82 @@ _pk = importlib.import_module("jarvise_assist." + "partner_" + "kyc")
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/owner/partner", tags=["owner-partner"])
-security = HTTPBasic(auto_error=False)
+
+# Request headers Cloudflare adds when traffic arrives through the public partner tunnel.
+# The owner API is Tailscale-only; anything that came through the tunnel gets a plain 404.
+_TUNNEL_HEADERS = ("cf-ray", "cf-connecting-ip")
+_BASIC_CHALLENGE = {"WWW-Authenticate": 'Basic realm="Jarvise owner", charset="UTF-8"'}
+_MSG_AUTH_REQUIRED = "ต้องเข้าสู่ระบบเจ้าของระบบ"
+_MSG_AUTH_INVALID = "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง"
+_MSG_AUTH_NOT_CONFIGURED = "ยังไม่ได้ตั้ง WEB_BASIC_AUTH_USER / WEB_BASIC_AUTH_PASSWORD บนเซิร์ฟเวอร์ — หน้านี้ถูกปิดไว้"
 
 
-def require_owner(credentials: HTTPBasicCredentials | None = Depends(security)) -> str:
-    """Fail closed when Basic Auth is unset; return the authenticated username."""
+def _ct_equal(supplied: str, configured: str) -> bool:
+    """Constant-time compare on UTF-8 bytes (``str`` compare_digest rejects non-ASCII)."""
+    return hmac.compare_digest(
+        supplied.encode("utf-8", "surrogatepass"),
+        configured.encode("utf-8", "surrogatepass"),
+    )
+
+
+def _basic_credentials(request: Request) -> tuple[str, str] | None:
+    """Parse ``Authorization: Basic`` as UTF-8 (RFC 7617). Malformed input counts as missing."""
+    header = request.headers.get("authorization") or ""
+    scheme, _, param = header.partition(" ")
+    if scheme.lower() != "basic" or not param.strip():
+        return None
+    try:
+        decoded = base64.b64decode(param.strip(), validate=True).decode("utf-8")
+    except (binascii.Error, ValueError):
+        return None
+    username, sep, password = decoded.partition(":")
+    if not sep:
+        return None
+    return username, password
+
+
+def _unauthorized(reason: str, message: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail={"reason": reason, "message": message},
+        headers=_BASIC_CHALLENGE,
+    )
+
+
+def require_owner(request: Request) -> str:
+    """Owner-only gate: not via the public tunnel, fail closed when unset, return the username."""
+    if any(request.headers.get(h) for h in _TUNNEL_HEADERS):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
     user = os.environ.get("WEB_BASIC_AUTH_USER") or ""
     password = os.environ.get("WEB_BASIC_AUTH_PASSWORD") or ""
     if not user or not password:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={"reason": "owner_auth_not_configured"},
+            detail={"reason": "owner_auth_not_configured", "message": _MSG_AUTH_NOT_CONFIGURED},
         )
-    if credentials is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Auth required",
-            headers={"WWW-Authenticate": "Basic"},
-        )
-    user_ok = secrets.compare_digest(credentials.username, user)
-    pass_ok = secrets.compare_digest(credentials.password, password)
+    creds = _basic_credentials(request)
+    if creds is None:
+        raise _unauthorized("auth_required", _MSG_AUTH_REQUIRED)
+    user_ok = _ct_equal(creds[0], user)
+    pass_ok = _ct_equal(creds[1], password)
     if not (user_ok and pass_ok):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid credentials",
-            headers={"WWW-Authenticate": "Basic"},
-        )
-    return credentials.username
+        raise _unauthorized("invalid_credentials", _MSG_AUTH_INVALID)
+    return creds[0]
+
+
+def require_same_origin(request: Request) -> None:
+    """Defense in depth for state-changing calls: refuse browser cross-site requests.
+
+    Basic credentials are cached by the browser, so a hostile page could otherwise try to
+    ride them. Non-browser callers send neither header and pass through.
+    """
+    if (request.headers.get("sec-fetch-site") or "").lower() == "cross-site":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="cross_site_blocked")
+    origin = request.headers.get("origin")
+    if origin is not None:
+        host = (request.headers.get("host") or "").lower()
+        if origin.lower() == "null" or urlsplit(origin).netloc.lower() != host:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="cross_site_blocked")
 
 
 class ApprovalBody(BaseModel):
@@ -74,7 +125,7 @@ def _web_accounts(conn: Any) -> list[dict[str, Any]]:
     rows = conn.execute(
         """
         SELECT partner_id, email, display_name, line_sub, google_sub,
-               approval_status, created_at_ms, updated_at_ms, totp_enabled
+               approval_status, created_at_ms, updated_at_ms
         FROM partner_web_account
         ORDER BY created_at_ms DESC, partner_id
         """
@@ -95,14 +146,12 @@ def _web_accounts(conn: Any) -> list[dict[str, Any]]:
                 "partner_id": pid,
                 "display_name": str(row["display_name"] or ""),
                 "email": row["email"],
-                "line_sub": _row_get(row, "line_sub"),
-                "google_sub": _row_get(row, "google_sub"),
+                # Provider subject ids stay server-side; the page only needs to know they exist.
+                "has_line": bool(_row_get(row, "line_sub")),
+                "has_google": bool(_row_get(row, "google_sub")),
                 "approval_status": status_raw,
                 "created_at_ms": int(row["created_at_ms"] or 0),
-                "updated_at_ms": int(row["updated_at_ms"] or 0),
-                "totp_enabled": int(row["totp_enabled"] or 0) == 1,
                 "ledger_name": str(partner["name"]) if partner is not None else None,
-                "ledger_status": str(partner["status"]) if partner is not None else None,
             }
         )
     return out
@@ -131,9 +180,18 @@ def _partners_summary(conn: Any) -> dict[str, Any]:
     }
 
 
+# Only what the Partner page shows. Masked names, phone suffix, kyc_id and holder_match stay
+# server-side, and a field added to the KYC helper later cannot leak through this API.
+_KYC_FIELDS = ("partner_id", "name", "is_admin", "status", "state", "bank_code", "account_last4")
+
+
 def _kyc_holding_units(conn: Any) -> list[dict[str, Any]]:
     holding_ids = {str(p["id"]) for p in ps.list_partners(conn) if int(p["units_e8"] or 0) > 0}
-    return [row for row in _pk.list_kyc_status(conn) if str(row["partner_id"]) in holding_ids]
+    return [
+        {key: row[key] for key in _KYC_FIELDS if key in row}
+        for row in _pk.list_kyc_status(conn)
+        if str(row["partner_id"]) in holding_ids
+    ]
 
 
 def _pending_requests(conn: Any, *, now_ms: int) -> list[dict[str, Any]]:
@@ -189,7 +247,8 @@ def owner_partner_overview(_owner: str = Depends(require_owner)) -> dict[str, An
 def owner_set_web_approval(
     partner_id: str,
     body: ApprovalBody,
-    owner: str = Depends(require_owner),
+    _owner: str = Depends(require_owner),
+    _same_origin: None = Depends(require_same_origin),
 ) -> dict[str, Any]:
     want = str(body.status or "").strip().lower()
     expected = str(body.expected_status or "").strip().lower()
@@ -207,9 +266,10 @@ def owner_set_web_approval(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="expected_status must be pending, approved, or rejected",
         )
+    if want == expected:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="no_change")
     conn = _conn()
     try:
-        old_status = auth.approval_status(conn, partner_id)
         result = auth.set_approval_status(
             conn,
             partner_id,
@@ -241,12 +301,12 @@ def owner_set_web_approval(
             partner = ps.get_partner(conn, partner_id)
             display = str(partner["name"]) if partner is not None else str(partner_id)
         label = "อนุมัติ" if want == auth.APPROVAL_APPROVED else "ปฏิเสธ"
+        # The compare-and-set matched, so the previous status was exactly ``expected``.
         logger.info(
-            "owner partner approval partner_id=%s old=%s new=%s user=%s",
+            "owner partner approval partner_id=%s old=%s new=%s actor=owner-dashboard",
             partner_id,
-            old_status,
+            expected,
             want,
-            owner,
         )
         try:
             send_message(f"เว็บแดชบอร์ด: {display} -> {label}")

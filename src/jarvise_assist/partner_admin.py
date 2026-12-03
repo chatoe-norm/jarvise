@@ -1994,6 +1994,14 @@ def handle_partner_text(
         return {"ok": False, "reason": "exception"}
 
 
+# Keys mirror partner_web_auth.APPROVAL_* (that module is imported lazily inside the handler).
+_APPROVAL_STATUS_TH = {
+    "pending": "รออนุมัติ",
+    "approved": "อนุมัติแล้ว",
+    "rejected": "ปฏิเสธแล้ว",
+}
+
+
 def handle_partner_callback(
     conn: sqlite3.Connection,
     data: str,
@@ -2044,7 +2052,8 @@ def handle_partner_callback(
                     if mid is not None:
                         partner = ps.get_partner(conn, pid)
                         name = str(partner["name"]) if partner is not None else pid
-                        current = str(result.get("approval_status") or "")
+                        current_raw = str(result.get("approval_status") or "")
+                        current = _APPROVAL_STATUS_TH.get(current_raw, current_raw)
                         edit(
                             int(mid),
                             f"รายการนี้ตัดสินแล้ว\n{name}\nid {pid}\nสถานะ {current}",

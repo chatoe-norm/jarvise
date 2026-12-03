@@ -187,8 +187,9 @@ def require_auth(credentials: HTTPBasicCredentials | None = Depends(security)) -
             detail="Auth required",
             headers={"WWW-Authenticate": "Basic"},
         )
-    user_ok = secrets.compare_digest(credentials.username, user)
-    pass_ok = secrets.compare_digest(credentials.password, password)
+    # Compare UTF-8 bytes: str compare_digest raises TypeError (500) on non-ASCII config.
+    user_ok = secrets.compare_digest(credentials.username.encode(), user.encode("utf-8", "surrogatepass"))
+    pass_ok = secrets.compare_digest(credentials.password.encode(), password.encode("utf-8", "surrogatepass"))
     if not (user_ok and pass_ok):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
