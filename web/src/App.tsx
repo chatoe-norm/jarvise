@@ -10,6 +10,7 @@ const PaperPage = lazy(() => import("@/pages/PaperPage").then((m) => ({ default:
 const DecisionsPage = lazy(() => import("@/pages/DecisionsPage").then((m) => ({ default: m.DecisionsPage })));
 const ExchangePage = lazy(() => import("@/pages/ExchangePage").then((m) => ({ default: m.ExchangePage })));
 const OpsPage = lazy(() => import("@/pages/OpsPage").then((m) => ({ default: m.OpsPage })));
+const PartnerPage = lazy(() => import("@/pages/PartnerPage").then((m) => ({ default: m.PartnerPage })));
 const AdminPage = lazy(() => import("@/pages/AdminPage").then((m) => ({ default: m.AdminPage })));
 
 function PageLoad({ children }: { children: ReactNode }) {
@@ -80,6 +81,7 @@ export default function App() {
         <Route path="/paper" element={<PageLoad><PaperPage onPositionsChanged={() => void refresh()} /></PageLoad>} />
         <Route path="/decisions" element={<PageLoad><DecisionsPage /></PageLoad>} />
         <Route path="/exchange" element={<PageLoad><ExchangePage dashboard={dash} /></PageLoad>} />
+        <Route path="/partner" element={<PageLoad><PartnerPage /></PageLoad>} />
         <Route path="/ops" element={<PageLoad><OpsPage onStatusChange={() => void refresh()} /></PageLoad>} />
         <Route path="/admin" element={<PageLoad><AdminPage /></PageLoad>} />
         <Route path="/analytics" element={<Navigate to="/" replace />} />

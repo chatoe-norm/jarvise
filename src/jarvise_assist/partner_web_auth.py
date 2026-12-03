@@ -330,20 +330,45 @@ def set_approval_status(
     status: str,
     *,
     now_ms: int,
+    expected: str | None = None,
 ) -> dict[str, Any]:
     if status not in _APPROVAL_VALUES:
         return {"ok": False, "reason": "bad_status"}
+    if expected is not None and expected not in _APPROVAL_VALUES:
+        return {"ok": False, "reason": "bad_status"}
     with transaction(conn):
-        cur = conn.execute(
-            """
-            UPDATE partner_web_account
-            SET approval_status = ?, updated_at_ms = ?
-            WHERE partner_id = ?
-            """,
-            (status, int(now_ms), str(partner_id)),
-        )
-        if int(cur.rowcount or 0) != 1:
-            return {"ok": False, "reason": "not_found"}
+        if expected is None:
+            cur = conn.execute(
+                """
+                UPDATE partner_web_account
+                SET approval_status = ?, updated_at_ms = ?
+                WHERE partner_id = ?
+                """,
+                (status, int(now_ms), str(partner_id)),
+            )
+            if int(cur.rowcount or 0) != 1:
+                return {"ok": False, "reason": "not_found"}
+        else:
+            cur = conn.execute(
+                """
+                UPDATE partner_web_account
+                SET approval_status = ?, updated_at_ms = ?
+                WHERE partner_id = ? AND approval_status = ?
+                """,
+                (status, int(now_ms), str(partner_id), expected),
+            )
+            if int(cur.rowcount or 0) != 1:
+                row = conn.execute(
+                    "SELECT approval_status FROM partner_web_account WHERE partner_id = ?",
+                    (str(partner_id),),
+                ).fetchone()
+                if row is None:
+                    return {"ok": False, "reason": "not_found"}
+                return {
+                    "ok": False,
+                    "reason": "status_changed",
+                    "approval_status": str(row["approval_status"]),
+                }
     return {"ok": True, "partner_id": str(partner_id), "approval_status": status}
 
 

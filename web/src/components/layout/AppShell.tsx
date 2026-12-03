@@ -17,6 +17,7 @@ const nav = [
   { to: "/paper", label: "Paper", icon: LineChart },
   { to: "/decisions", label: "Decisions", icon: Activity },
   { to: "/exchange", label: "Exchange", icon: Wallet },
+  { to: "/partner", label: "Partner", icon: Users },
   { to: "/ops", label: "Ops", icon: Shield },
   { to: "/admin", label: "Admin", icon: Users },
 ];

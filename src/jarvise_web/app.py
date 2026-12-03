@@ -8,7 +8,6 @@ import json
 import logging
 import math
 import os
-import secrets
 import time
 from pathlib import Path
 from typing import Any
@@ -99,6 +98,8 @@ from jarvise_risk import (
 from jarvise_trade import live_trading_enabled
 from jarvise_web.admin_partner_api import router as admin_partner_router
 from jarvise_web.outcomes import derive_outcome, empty_outcome_summary, summarize_outcomes
+from jarvise_web.partner_admin_api import _BASIC_CHALLENGE, _ct_equal
+from jarvise_web.partner_admin_api import router as partner_admin_router
 from jarvise_web.partner_portal_api import router as partner_portal_router
 from jarvise_web.schemas import ApprovalsResponse, DashboardResponse
 
@@ -107,6 +108,7 @@ logger = logging.getLogger(__name__)
 app = FastAPI(title="Jarvise Control", docs_url=None, redoc_url=None)
 app.include_router(partner_portal_router)
 app.include_router(admin_partner_router)
+app.include_router(partner_admin_router)
 security = HTTPBasic(auto_error=False)
 
 REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")
@@ -185,15 +187,16 @@ def require_auth(credentials: HTTPBasicCredentials | None = Depends(security)) -
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Auth required",
-            headers={"WWW-Authenticate": "Basic"},
+            headers=_BASIC_CHALLENGE,
         )
-    user_ok = secrets.compare_digest(credentials.username, user)
-    pass_ok = secrets.compare_digest(credentials.password, password)
+    # Compare UTF-8 bytes: str compare_digest raises TypeError (500) on non-ASCII config.
+    user_ok = _ct_equal(credentials.username, user)
+    pass_ok = _ct_equal(credentials.password, password)
     if not (user_ok and pass_ok):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid credentials",
-            headers={"WWW-Authenticate": "Basic"},
+            headers=_BASIC_CHALLENGE,
         )
 
 
@@ -1941,6 +1944,7 @@ def analytics_legacy(_: None = Depends(require_auth)) -> FileResponse:
 @app.get("/paper")
 @app.get("/decisions")
 @app.get("/exchange")
+@app.get("/partner")
 @app.get("/ops")
 @app.get("/admin")
 def spa_routes(_: None = Depends(require_auth)) -> FileResponse:
@@ -2000,12 +2004,14 @@ class _AssetsBasicAuth(StaticFiles):
         user = os.environ.get("WEB_BASIC_AUTH_USER") or ""
         password = os.environ.get("WEB_BASIC_AUTH_PASSWORD") or ""
         if (user or password) and scope.get("type") == "http":
-            headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers") or []}
+            headers = {
+                k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []
+            }
             if not _basic_header_ok(headers.get("authorization"), user, password):
                 response = JSONResponse(
                     {"detail": "Auth required"},
                     status_code=status.HTTP_401_UNAUTHORIZED,
-                    headers={"WWW-Authenticate": "Basic"},
+                    headers={"WWW-Authenticate": _BASIC_CHALLENGE["WWW-Authenticate"]},
                 )
                 await response(scope, receive, send)
                 return
@@ -2020,7 +2026,10 @@ def _basic_header_ok(header: str | None, user: str, password: str) -> bool:
     except (ValueError, UnicodeDecodeError):
         return False
     given_user, _, given_pass = raw.partition(":")
-    return secrets.compare_digest(given_user, user) and secrets.compare_digest(given_pass, password)
+    # Byte-wise compare (str compare_digest raises on non-ASCII); evaluate both before combining.
+    user_ok = _ct_equal(given_user, user)
+    pass_ok = _ct_equal(given_pass, password)
+    return user_ok and pass_ok
 
 
 _static = static_dir()
