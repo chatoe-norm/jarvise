@@ -534,7 +534,7 @@ def _kyc_schema(conn: Any) -> list[tuple[str, str]]:
 
 def test_fresh_db_is_schema_44_with_fx_columns(tmp_path: Path) -> None:
     conn = open_db(tmp_path / "fresh.db")
-    assert SCHEMA_VERSION == 45 and schema_version(conn) == 44
+    assert SCHEMA_VERSION == 45 and schema_version(conn) == SCHEMA_VERSION
     cols = _cols(conn, "partner_request")
     for name in _FX_COLS:
         assert name in cols
@@ -567,7 +567,7 @@ def test_upgrade_43_to_44_is_additive_and_leaves_kyc_alone(tmp_path: Path, monke
     conn.close()
 
     conn = open_db(path)
-    assert schema_version(conn) == 44
+    assert schema_version(conn) == SCHEMA_VERSION
     assert [
         tuple(r) for r in conn.execute(f"SELECT {', '.join(before_cols)} FROM partner_request")
     ] == before_rows
