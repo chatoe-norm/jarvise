@@ -1607,12 +1607,18 @@ def run_assist_watch(
             from jarvise_assist.account_shadow import observe_account_shadow
 
             raw_fetched = watched.get("fetched_ms")
+            raw_positions_fetched = watched.get("positions_fetched_ms")
             observe_account_shadow(
                 conn,
                 now_ms=ts,
                 fetched_ms=(
                     raw_fetched
                     if isinstance(raw_fetched, int) and not isinstance(raw_fetched, bool)
+                    else None
+                ),
+                positions_fetched_ms=(
+                    raw_positions_fetched
+                    if isinstance(raw_positions_fetched, int) and not isinstance(raw_positions_fetched, bool)
                     else None
                 ),
                 positions=watched["positions"],
@@ -1688,6 +1694,8 @@ def _run_assist_watch_body(
     try:
         client.usdt_wallet_balance()
         positions = client.position_risk()
+        if watched is not None:
+            watched["positions_fetched_ms"] = now_ms()
         try:
             orders = client.all_open_orders()
         except AttributeError:

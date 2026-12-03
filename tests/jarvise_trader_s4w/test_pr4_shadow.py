@@ -2003,6 +2003,42 @@ def test_fetch_time_decides_whether_a_newer_snapshot_is_position_set_lag(tmp_pat
     assert "position_set_lag" in _detail_reasons(missing)
 
 
+def test_position_closing_between_the_two_reads_is_lag_not_danger(tmp_path: Path) -> None:
+    def _watch_only(name: str, positions_fetched: int | None) -> Path:
+        folder = _folder(tmp_path, name)
+        _save_at(folder, NOW, position_rows=[], open_order_rows=[], algo_order_rows=[])
+        path = _shadow_db(tmp_path, f"{name}.sqlite")
+        observe_account_shadow(
+            _conn(),
+            now_ms=NOW - 10_000,
+            fetched_ms=NOW + 1_000,
+            positions_fetched_ms=positions_fetched,
+            positions=(_Pos(update_time_ms=NOW - 60_000),),
+            watch_ready=True,
+            settings=_shadow_settings(
+                tmp_path,
+                folder,
+                ACCOUNT_SNAPSHOT_SHADOW_DB_PATH=str(path),
+                ACCOUNT_SNAPSHOT_SHADOW_BUDGET_MS=2000,
+            ),
+            snapshot_now_ms=lambda: NOW + 2_000,
+        )
+        return path
+
+    closed = _watch_only("closed-between-reads", NOW - 500)
+    assert _runs(closed)[0][3:6] == (0, 0, 0)
+    closed_reasons = _detail_reasons(closed)
+    assert "position_set_lag" in closed_reasons
+    assert "danger_sizeable" not in closed_reasons
+
+    still_open = _watch_only("positions-read-after-snapshot", NOW + 500)
+    assert _runs(still_open)[0][3:6] == (1, 0, 1)
+    assert "danger_sizeable" in _detail_reasons(still_open)
+
+    unknown = _watch_only("positions-read-time-missing", None)
+    assert _runs(unknown)[0][3:6] == (1, 0, 1)
+
+
 def test_watch_records_the_fetch_time_after_the_exchange_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2018,14 +2054,26 @@ def test_watch_records_the_fetch_time_after_the_exchange_reads(
         seen.append(dict(kwargs))
 
     monkeypatch.setattr("jarvise_assist.account_shadow.observe_account_shadow", _capture)
-    monkeypatch.setattr("jarvise_assist.watch.now_ms", lambda: NOW + 777)
+    clock = {"t": NOW + 100}
+    monkeypatch.setattr("jarvise_assist.watch.now_ms", lambda: clock["t"])
+
+    class _Timed(FakeFutures):
+        def position_risk(self, *, symbol: str | None = None) -> Any:
+            found = super().position_risk(symbol=symbol)
+            clock["t"] = NOW + 200
+            return found
+
+        def all_open_orders(self) -> list[Any]:
+            clock["t"] = NOW + 300
+            return []
 
     def _send(_text: str, reply_markup: dict[str, object] | None = None) -> bool:
         return True
 
-    run_assist_watch(conn, futures=FakeFutures(positions=[]), now_ms_value=NOW, send=_send)
+    run_assist_watch(conn, futures=_Timed(positions=[]), now_ms_value=NOW, send=_send)
     assert seen[-1]["now_ms"] == NOW
-    assert seen[-1]["fetched_ms"] == NOW + 777
+    assert seen[-1]["positions_fetched_ms"] == NOW + 200
+    assert seen[-1]["fetched_ms"] == NOW + 300
 
 
 def test_position_set_lag_is_summed_and_printed_without_changing_ready(

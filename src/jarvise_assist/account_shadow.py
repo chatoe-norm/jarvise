@@ -34,7 +34,10 @@ fresh (``snapshot_fresh``). An older shadow file without that column counts
 as not fresh. ``watch_not_ready`` does not count. A watch-only symbol on a
 sizeable book is dangerous unless the snapshot time lags the position update
 or the watch fetch, which is ``position_set_lag``. The fetch clock is
-``fetched_ms`` when the watch recorded it, otherwise the row time. That lag
+``fetched_ms`` (after the open-orders read) when the watch recorded it,
+otherwise the row time. A watch-only symbol is judged against
+``positions_fetched_ms`` (right after the position read) instead, so a
+position that closes between the two reads is lag, not danger. That lag
 count is summed on the report and does not change ``ready``. A snapshot-only
 symbol is a position-set mismatch only.
 
@@ -203,6 +206,7 @@ def observe_account_shadow(
     *,
     now_ms: int,
     fetched_ms: int | None = None,
+    positions_fetched_ms: int | None = None,
     positions: Sequence[Any] = (),
     orders: Sequence[Any] = (),
     coverage_by_symbol: Mapping[str, str] | None = None,
@@ -221,6 +225,7 @@ def observe_account_shadow(
             conn,
             now_ms=now_ms,
             fetched_ms=fetched_ms,
+            positions_fetched_ms=positions_fetched_ms,
             positions=positions,
             orders=orders,
             coverage_by_symbol={} if coverage_by_symbol is None else coverage_by_symbol,
@@ -270,6 +275,7 @@ def _observe(
     *,
     now_ms: int,
     fetched_ms: int | None,
+    positions_fetched_ms: int | None,
     positions: Sequence[Any],
     orders: Sequence[Any],
     coverage_by_symbol: Mapping[str, str],
@@ -350,6 +356,7 @@ def _observe(
             deadline=deadline,
             generated_at_ms=use.load.generated_at_ms,
             fetch_ms=_fetch_clock(fetched_ms, now_ms),
+            positions_fetch_ms=_fetch_clock(positions_fetched_ms, _fetch_clock(fetched_ms, now_ms)),
         )
     elif not watch_ready:
         compared["reason"] = "watch_not_ready"
@@ -432,6 +439,7 @@ def _compare(
     deadline: _Deadline,
     generated_at_ms: int | None,
     fetch_ms: int,
+    positions_fetch_ms: int,
 ) -> dict[str, Any]:
     result = _empty_compare()
     watch: dict[str, tuple[Any, str, float]] = {}
@@ -485,7 +493,7 @@ def _compare(
         if symbol not in snap or symbol not in watch:
             result["rows"].append((symbol, "position_set"))
             if sizeable and symbol in watch and symbol not in snap:
-                if _position_set_lag(generated_at_ms, watch[symbol][0], fetch_ms):
+                if _position_set_lag(generated_at_ms, watch[symbol][0], positions_fetch_ms):
                     result["rows"].append((symbol, "position_set_lag"))
                 else:
                     danger_sizeable += 1
