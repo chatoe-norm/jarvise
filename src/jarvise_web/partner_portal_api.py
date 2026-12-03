@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import logging
 import os
 import secrets
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -17,12 +18,13 @@ from webauthn import verify_authentication_response, verify_registration_respons
 from webauthn.helpers import base64url_to_bytes, bytes_to_base64url, parse_authentication_credential_json
 from webauthn.helpers.cose import COSEAlgorithmIdentifier
 
+from jarvise_assist import partner_fx_th as fx
 from jarvise_assist import partner_portal as portal
 from jarvise_assist import partner_profile as profile
 from jarvise_assist import partner_rules
 from jarvise_assist import partner_store as ps
 from jarvise_assist import partner_web_auth as auth
-from jarvise_assist.partner_admin import fmt_usdt, kind_th
+from jarvise_assist.partner_admin import fmt_usdt, fx_note_th, kind_th
 from jarvise_assist.partner_positions import render_partner_positions
 from jarvise_assist.partner_value import AccountValue, AccountValueError
 from jarvise_ingest.db import open_db, transaction
@@ -105,24 +107,40 @@ def _rate_ok(key: str, *, limit: int = 10) -> bool:
     return True
 
 
-_RATE_DEFAULT = Decimal("36")
+MAX_DEPOSIT_THB = Decimal("10000000")
+_THB_QUANT = Decimal("0.01")
+_USDT_QUANT = Decimal("0.000001")
 
 
 def _env_thb_per_usdt() -> Decimal:
-    """Server deposit FX. Non-finite or non-positive values fall back to 36."""
-    rate_raw = (os.environ.get("JARVISE_PARTNER_THB_PER_USDT") or str(_RATE_DEFAULT)).strip()
+    """Env-only FX (tests and fx module fallback)."""
+    return fx._env_thb_per_usdt()
+
+
+def _thb_to_usdt(thb: Decimal, rate: Decimal) -> Decimal:
+    """USDT for a canonical THB amount, rounded down (never in the partner's favour)."""
+    return (thb / rate).quantize(_USDT_QUANT, rounding=ROUND_DOWN)
+
+
+def _canonical_thb(raw: str) -> tuple[Decimal | None, dict[str, Any] | None]:
+    """Parse ``amount_thb`` to a 2-decimal amount, or return a 400 body.
+
+    Rejects non-numbers, non-finite, <= 0, more than 2 decimal places and
+    anything above ``MAX_DEPOSIT_THB``. The ceiling is checked before any
+    quantize so huge inputs never raise.
+    """
     try:
-        rate = Decimal(rate_raw)
+        thb = Decimal(str(raw).replace(",", "").strip())
     except InvalidOperation:
-        return _RATE_DEFAULT
-    if not rate.is_finite() or rate <= 0:
-        return _RATE_DEFAULT
-    return rate
-
-
-def _thb_to_usdt(thb: Decimal) -> Decimal:
-    use = _env_thb_per_usdt()
-    return (thb / use).quantize(Decimal("0.000001"))
+        return None, {"ok": False, "reason": "bad_amount"}
+    if not thb.is_finite() or thb <= 0:
+        return None, {"ok": False, "reason": "bad_amount"}
+    if thb > MAX_DEPOSIT_THB:
+        return None, {"ok": False, "reason": "above_max_deposit", "max_thb": format(MAX_DEPOSIT_THB, "f")}
+    canon = thb.quantize(_THB_QUANT, rounding=ROUND_DOWN)
+    if canon != thb or canon <= 0:
+        return None, {"ok": False, "reason": "bad_amount_precision"}
+    return canon, None
 
 
 def _partner_request_pending(conn: Any, partner_id: str, *, now_ms: int) -> bool:
@@ -138,12 +156,42 @@ def _partner_request_pending(conn: Any, partner_id: str, *, now_ms: int) -> bool
 
 
 def _deposit_gate(conn: Any, row: Any, *, now_ms: int) -> dict[str, Any]:
-    """Read-only deposit UI facts. No ledger writes."""
+    """Read-only deposit UI facts + locked FX quote. No ledger writes."""
+    q = fx.resolve_quote()
+    try:
+        quote = auth.mint_deposit_fx_quote(
+            partner_id=str(row["id"]),
+            base_rate=q.base_rate,
+            source=q.source,
+            spread_bps=q.spread_bps,
+            now_ms=int(now_ms),
+        )
+    except (ValueError, OSError) as exc:
+        # Web key unreadable: keep the card working; deposits re-quote at submit.
+        logger.warning("partner deposit quote mint failed type=%s", type(exc).__name__)
+        quote = {
+            "thb_per_usdt": format(q.rate, "f"),
+            "base_thb_per_usdt": format(q.base_rate, "f"),
+            "spread_bps": q.spread_bps,
+            "source": q.source,
+            "expires_at_ms": None,
+            "ttl_ms": None,
+            "quote_token": None,
+        }
     return {
         "active": str(row["status"]) == "active",
         "kyc_required": bool(ps.deposit_kyc_required(conn, row)),
         "request_pending": _partner_request_pending(conn, str(row["id"]), now_ms=now_ms),
         "min_deposit_usdt": format(ps.MIN_DEPOSIT_USDT, "f"),
+        "max_deposit_thb": format(MAX_DEPOSIT_THB, "f"),
+        "thb_per_usdt": quote["thb_per_usdt"],
+        "base_thb_per_usdt": quote["base_thb_per_usdt"],
+        "spread_bps": quote["spread_bps"],
+        "source": quote["source"],
+        "expires_at_ms": quote["expires_at_ms"],
+        "ttl_ms": quote["ttl_ms"],
+        "server_now_ms": int(now_ms),
+        "quote_token": quote["quote_token"],
     }
 
 
@@ -318,13 +366,17 @@ def _json(data: dict[str, Any], *, status_code: int = 200, token: str | None = N
 
 @router.get("/meta")
 def partner_meta() -> JSONResponse:
+    q = fx.resolve_quote()
     return _json(
         {
             "ok": True,
             "terms_version": auth.TERMS_VERSION,
             "privacy_version": auth.PRIVACY_VERSION,
             "min_deposit_usdt": str(ps.MIN_DEPOSIT_USDT),
-            "thb_per_usdt": format(_env_thb_per_usdt(), "f"),
+            "thb_per_usdt": format(q.rate, "f"),
+            "base_thb_per_usdt": format(q.base_rate, "f"),
+            "spread_bps": q.spread_bps,
+            "source": q.source,
             "google_client_id": (os.environ.get("JARVISE_PARTNER_GOOGLE_CLIENT_ID") or "").strip() or None,
             "liff_id": (os.environ.get("JARVISE_PARTNER_LIFF_ID") or "").strip() or None,
             "line_login": auth.line_login_enabled(),
@@ -584,6 +636,7 @@ async def partner_deposit(
     request: Request,
     amount_thb: str = Form(...),
     slip: UploadFile = File(...),
+    quote_token: str | None = Form(None),
 ) -> JSONResponse:
     conn = open_db(_db_path())
     try:
@@ -595,14 +648,41 @@ async def partner_deposit(
             return _json({"ok": False, "reason": "closed"}, status_code=400)
         if ps.deposit_kyc_required(conn, row):
             return _json({"ok": False, "reason": "kyc_required"}, status_code=400)
+        thb, bad = _canonical_thb(amount_thb)
+        if bad is not None or thb is None:
+            return _json(bad or {"ok": False, "reason": "bad_amount"}, status_code=400)
+        satang = int(thb * 100)
+        now = auth.now_ms()
         try:
-            thb = Decimal(str(amount_thb).replace(",", "").strip())
-        except InvalidOperation:
-            return _json({"ok": False, "reason": "bad_amount"}, status_code=400)
-        if not thb.is_finite() or thb <= 0:
-            return _json({"ok": False, "reason": "bad_amount"}, status_code=400)
-        rate = _env_thb_per_usdt()
-        usdt = _thb_to_usdt(thb)
+            locked = auth.verify_deposit_fx_quote(
+                quote_token,
+                partner_id=str(row["id"]),
+                now_ms=now,
+            )
+        except (ValueError, OSError) as exc:
+            logger.warning("partner deposit quote verify failed type=%s", type(exc).__name__)
+            locked = None
+        requote_reason: str | None = None
+        if quote_token and locked is None:
+            requote_reason = "invalid_or_expired"
+        elif not quote_token:
+            requote_reason = "missing"
+        elif locked is not None and ps.deposit_quote_used(conn, str(locked["quote_id"])):
+            locked = None
+            requote_reason = "used"
+        if locked is not None:
+            rate = Decimal(locked["thb_per_usdt"])
+            base_rate = Decimal(locked["base_thb_per_usdt"])
+            source = str(locked["source"])
+            spread = int(locked["spread_bps"])
+            quote_id: str | None = str(locked["quote_id"])
+            quote_expires: int | None = int(locked["expires_at_ms"])
+        else:
+            q = await asyncio.to_thread(fx.resolve_quote)
+            rate, base_rate, source, spread = q.rate, q.base_rate, q.source, q.spread_bps
+            quote_id = None
+            quote_expires = None
+        usdt = _thb_to_usdt(Decimal(satang) / Decimal(100), rate)
         if usdt < ps.MIN_DEPOSIT_USDT:
             return _json(
                 {
@@ -618,11 +698,16 @@ async def partner_deposit(
         data = await slip.read()
         if not data or len(data) > _SLIP_MAX_BYTES:
             return _json({"ok": False, "reason": "bad_slip_size"}, status_code=400)
-        now = auth.now_ms()
-        created = ps.create_request(conn, str(row["id"]), "deposit", now, amount=usdt, source="portal")
-        if not created.get("ok"):
-            return _json(created, status_code=400)
-        rid = str(created["request_id"])
+        requoted = requote_reason is not None
+        fx_record: dict[str, Any] = {
+            "rate": format(rate, "f"),
+            "base_rate": format(base_rate, "f"),
+            "source": source,
+            "spread_bps": spread,
+            "quote_id": quote_id,
+            "quote_expires_at_ms": quote_expires,
+            "requoted": 1 if requoted else 0,
+        }
         ext = ".jpg"
         if content_type == "image/png":
             ext = ".png"
@@ -630,23 +715,64 @@ async def partner_deposit(
             ext = ".webp"
         elif content_type == "application/pdf":
             ext = ".pdf"
+        # Store the slip first, then create the complete request in one INSERT,
+        # so a disk failure never leaves a pending request without its slip.
+        rid = ps.new_request_id()
         rel = f"{row['id']}/{rid}{ext}"
         dest = _slip_root() / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-        satang = int((thb * Decimal(100)).to_integral_value())
-        with transaction(conn):
-            conn.execute(
-                """
-                UPDATE partner_request
-                SET deposit_thb_satang = ?, slip_relpath = ?
-                WHERE id = ?
-                """,
-                (satang, rel, rid),
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+        except OSError as exc:
+            logger.warning("partner deposit slip write failed type=%s", type(exc).__name__)
+            try:
+                dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return _json({"ok": False, "reason": "slip_store_failed"}, status_code=503)
+        try:
+            created = ps.create_request(
+                conn,
+                str(row["id"]),
+                "deposit",
+                now,
+                amount=usdt,
+                source="portal",
+                deposit_thb_satang=satang,
+                deposit_fx=fx_record,
+                slip_relpath=rel,
+                request_id=rid,
             )
+        except Exception:
+            try:
+                dest.unlink(missing_ok=True)
+            except OSError as unlink_exc:
+                logger.warning("partner deposit slip cleanup failed type=%s", type(unlink_exc).__name__)
+            raise
+        if not created.get("ok"):
+            try:
+                dest.unlink(missing_ok=True)
+            except OSError as unlink_exc:
+                logger.warning("partner deposit slip cleanup failed type=%s", type(unlink_exc).__name__)
+            if created.get("reason") == "quote_used":
+                return _json({"ok": False, "reason": "quote_used"}, status_code=409)
+            return _json(created, status_code=400)
+        logger.info(
+            "partner_deposit_fx rid=%s partner=%s thb=%s usdt=%s rate=%s base_rate=%s source=%s spread_bps=%s requoted=%s reason=%s",
+            rid,
+            row["id"],
+            format(thb, "f"),
+            format(usdt, "f"),
+            format(rate, "f"),
+            format(base_rate, "f"),
+            source,
+            spread,
+            int(requoted),
+            requote_reason or "-",
+        )
         send_message(
             f"📥 {row['name']} แจ้งฝาก (เว็บ) {fmt_usdt(usdt)} USDT\n"
-            f"สลิป {thb} บาท · เรท {format(rate, 'f')} บาท/USDT · ไฟล์ {rel}\n"
+            f"สลิป {format(thb, 'f')} บาท · {fx_note_th(fx_record)} · ไฟล์ {rel}\n"
             f"{_pk.deposit_kyc_line(conn, str(row['id']))}\n"
             f"กดบันทึกเมื่อเงินเข้า futures wallet แล้วเท่านั้น\n"
             f"ถ้ายอดเข้าจริงไม่เท่านี้ ให้ยกเลิก แล้วใช้ p dep {row['name']} <ยอดจริง>",
@@ -656,8 +782,14 @@ async def partner_deposit(
             {
                 "ok": True,
                 "request_id": rid,
+                "amount_thb": format(thb, "f"),
                 "quoted_usdt": str(usdt),
                 "thb_per_usdt": format(rate, "f"),
+                "base_thb_per_usdt": format(base_rate, "f"),
+                "spread_bps": spread,
+                "source": source,
+                "quote_revalidated": requoted,
+                "requote_reason": requote_reason,
             }
         )
     finally:

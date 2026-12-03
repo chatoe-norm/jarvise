@@ -93,6 +93,11 @@ def _new_request_id() -> str:
     return f"pr_{uuid.uuid4().hex[:16]}"
 
 
+def new_request_id() -> str:
+    """Public request id generator (callers that name files after the request)."""
+    return _new_request_id()
+
+
 def fee_rate_from_bps(bps: int) -> Decimal:
     return Decimal(int(bps)) / BPS
 
@@ -1225,6 +1230,27 @@ def apply_adjust_cost(
         )
 
 
+# Portal deposit FX audit fields (migration 44) -> partner_request columns.
+DEPOSIT_FX_COLUMNS: dict[str, str] = {
+    "rate": "deposit_fx_rate",
+    "base_rate": "deposit_fx_base_rate",
+    "source": "deposit_fx_source",
+    "spread_bps": "deposit_fx_spread_bps",
+    "quote_id": "deposit_fx_quote_id",
+    "quote_expires_at_ms": "deposit_fx_quote_expires_at_ms",
+    "requoted": "deposit_fx_requoted",
+}
+
+
+def deposit_quote_used(conn: sqlite3.Connection, quote_id: str) -> bool:
+    """True when a locked FX quote id is already stored on any request (any status)."""
+    row = conn.execute(
+        "SELECT 1 FROM partner_request WHERE deposit_fx_quote_id = ? LIMIT 1",
+        (str(quote_id),),
+    ).fetchone()
+    return row is not None
+
+
 def create_request(
     conn: sqlite3.Connection,
     partner_id: str,
@@ -1233,6 +1259,10 @@ def create_request(
     amount: Decimal | None = None,
     *,
     source: str,
+    deposit_thb_satang: int | None = None,
+    deposit_fx: dict[str, Any] | None = None,
+    slip_relpath: str | None = None,
+    request_id: str | None = None,
 ) -> dict[str, Any]:
     """Create a pending partner_request.
 
@@ -1240,6 +1270,13 @@ def create_request(
     states; all other quote_* columns stay NULL in this phase. ``source`` is
     required: ``portal`` when the partner submitted it, ``admin`` for owner
     commands. Unknown values return ``bad_source``.
+
+    Portal deposits may pass ``deposit_thb_satang`` and ``deposit_fx`` (keys of
+    ``DEPOSIT_FX_COLUMNS``) so the THB amount and the FX decision are stored in
+    the same INSERT as the request, together with ``slip_relpath`` when the
+    slip file is already on disk (callers pre-pick ``request_id`` for its name).
+    A ``quote_id`` already stored on any request returns ``quote_used``; each
+    locked quote serves one request only.
     """
     if kind not in _REQUEST_KINDS:
         return {"ok": False, "reason": "bad_kind"}
@@ -1288,17 +1325,62 @@ def create_request(
         if pending is not None:
             return {"ok": False, "reason": "request_pending"}
 
-        rid = _new_request_id()
+        extra_cols: list[str] = []
+        extra_vals: list[Any] = []
+        if kind == "deposit" and deposit_thb_satang is not None:
+            extra_cols.append("deposit_thb_satang")
+            extra_vals.append(int(deposit_thb_satang))
+        if kind == "deposit" and slip_relpath is not None:
+            extra_cols.append("slip_relpath")
+            extra_vals.append(str(slip_relpath))
+        if kind == "deposit" and deposit_fx:
+            unknown = set(deposit_fx) - set(DEPOSIT_FX_COLUMNS)
+            if unknown:
+                return {"ok": False, "reason": "bad_args"}
+            quote_id = deposit_fx.get("quote_id")
+            if quote_id is not None and deposit_quote_used(conn, str(quote_id)):
+                return {"ok": False, "reason": "quote_used"}
+            for key, column in DEPOSIT_FX_COLUMNS.items():
+                if key in deposit_fx:
+                    extra_cols.append(column)
+                    extra_vals.append(deposit_fx[key])
+
+        rid = str(request_id) if request_id else _new_request_id()
         expires = ts + REQUEST_TTL_MS
-        conn.execute(
-            """
-            INSERT INTO partner_request (
-                id, partner_id, kind, status, payout_state,
-                quote_gross_micro, created_at_ms, expires_at_ms, source
-            ) VALUES (?, ?, ?, 'pending', 'none', ?, ?, ?, ?)
-            """,
-            (rid, partner_id, kind, quote_gross, ts, expires, source),
-        )
+        cols = [
+            "id",
+            "partner_id",
+            "kind",
+            "status",
+            "payout_state",
+            "quote_gross_micro",
+            "created_at_ms",
+            "expires_at_ms",
+            "source",
+            *extra_cols,
+        ]
+        vals: list[Any] = [
+            rid,
+            partner_id,
+            kind,
+            "pending",
+            "none",
+            quote_gross,
+            ts,
+            expires,
+            source,
+            *extra_vals,
+        ]
+        marks = ", ".join("?" for _ in cols)
+        try:
+            conn.execute(
+                f"INSERT INTO partner_request ({', '.join(cols)}) VALUES ({marks})",  # column names are fixed above
+                tuple(vals),
+            )
+        except sqlite3.IntegrityError as exc:
+            if deposit_fx and deposit_fx.get("quote_id") is not None and "deposit_fx_quote_id" in str(exc):
+                return {"ok": False, "reason": "quote_used"}
+            raise
         return {"ok": True, "request_id": rid, "expires_at_ms": expires}
 
 

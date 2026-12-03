@@ -973,6 +973,44 @@ def _migrate_partner_web_line(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_partner_deposit_fx(conn: sqlite3.Connection) -> None:
+    """Deposit FX audit columns on partner_request (migration 44). Additive only.
+
+    All columns are nullable and only portal deposits created after this step
+    fill them. Existing rows, admin deposits and non-deposit requests stay NULL.
+    Rates are THB per 1 USDT as exact decimal text:
+    ``deposit_fx_rate`` is the final rate used (base plus spread),
+    ``deposit_fx_base_rate`` the market or env rate before the spread,
+    ``deposit_fx_source`` ``binance_th`` or ``env``,
+    ``deposit_fx_spread_bps`` the owner spread in basis points,
+    ``deposit_fx_quote_id`` the single-use id of the locked quote token (NULL when re-quoted),
+    ``deposit_fx_quote_expires_at_ms`` that token's expiry,
+    ``deposit_fx_requoted`` 1 when the locked quote was missing, expired, invalid or already used.
+    The partial unique index makes each quote token usable for one request only.
+    No partner_kyc* table, partner balance, ledger or unit column is touched.
+
+    Rollback: reverting the code leaves these columns and the index unused; old
+    INSERTs that do not name them keep working. Dropping them is a manual owner
+    step. Like earlier steps, code rolled back to schema 43 on a database at
+    user_version 44 makes commands that check ``user_version != SCHEMA_VERSION``
+    exit with "schema mismatch". A repair re-run writes nothing once the
+    columns and index exist.
+    """
+    _add_column_if_missing(conn, "partner_request", "deposit_fx_rate", "TEXT DEFAULT NULL")
+    _add_column_if_missing(conn, "partner_request", "deposit_fx_base_rate", "TEXT DEFAULT NULL")
+    _add_column_if_missing(conn, "partner_request", "deposit_fx_source", "TEXT DEFAULT NULL")
+    _add_column_if_missing(conn, "partner_request", "deposit_fx_spread_bps", "INTEGER DEFAULT NULL")
+    _add_column_if_missing(conn, "partner_request", "deposit_fx_quote_id", "TEXT DEFAULT NULL")
+    _add_column_if_missing(conn, "partner_request", "deposit_fx_quote_expires_at_ms", "INTEGER DEFAULT NULL")
+    _add_column_if_missing(conn, "partner_request", "deposit_fx_requoted", "INTEGER DEFAULT NULL")
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_partner_request_fx_quote
+        ON partner_request (deposit_fx_quote_id) WHERE deposit_fx_quote_id IS NOT NULL
+        """
+    )
+
+
 def _migrate_partner_web_verified_auth(conn: sqlite3.Connection) -> None:
     """Quarantine keys and sessions created by the unverified PWA prototype.
 
@@ -2261,6 +2299,7 @@ MIGRATIONS: tuple[tuple[int, str, Any, bool], ...] = (
     (41, "partner_web_approval", _migrate_partner_web_approval, True),
     (42, "partner_web_verified_auth", _migrate_partner_web_verified_auth, False),
     (43, "partner_web_line", _migrate_partner_web_line, True),
+    (44, "partner_deposit_fx", _migrate_partner_deposit_fx, True),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 

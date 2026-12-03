@@ -1615,6 +1615,41 @@ def _awaiting_due_text(conn: sqlite3.Connection, rows: list[dict[str, Any]], now
     return pack(shown, len(bits) - len(shown))
 
 
+def fx_note_th(record: dict[str, Any]) -> str:
+    """Thai FX line for a deposit: final rate, source, spread and warnings."""
+    rate = str(record.get("rate") or "?")
+    source = str(record.get("source") or "?")
+    note = f"เรท {rate} บาท/USDT · แหล่ง {source}"
+    try:
+        bps = int(record.get("spread_bps") or 0)
+    except (TypeError, ValueError):
+        bps = 0
+    if bps > 0:
+        note += f" (ตลาด {record.get('base_rate') or '?'} + สเปรด {bps} bps)"
+    if source == "env":
+        note += "\n⚠️ ใช้เรทจาก .env (ตลาดไม่พร้อม)"
+    if int(record.get("requoted") or 0):
+        note += "\n⚠️ quote หมดอายุ/ไม่ตรง/ใช้แล้ว — ใช้เรทปัจจุบัน"
+    return note
+
+
+def _stored_fx_record(req: sqlite3.Row | dict[str, Any]) -> dict[str, Any] | None:
+    """FX fields stored on the request (migration 44), or None for older rows."""
+    try:
+        rate = req["deposit_fx_rate"]
+    except (KeyError, IndexError):
+        return None
+    if rate is None:
+        return None
+    return {
+        "rate": rate,
+        "base_rate": req["deposit_fx_base_rate"],
+        "source": req["deposit_fx_source"],
+        "spread_bps": req["deposit_fx_spread_bps"],
+        "requoted": req["deposit_fx_requoted"],
+    }
+
+
 def _send_pending(conn: sqlite3.Connection, req: sqlite3.Row, *, send: Any) -> None:
     partner = ps.get_partner(conn, str(req["partner_id"]))
     pname = str(partner["name"]) if partner is not None else "?"
@@ -1629,6 +1664,12 @@ def _send_pending(conn: sqlite3.Connection, req: sqlite3.Row, *, send: Any) -> N
         if satang is not None:
             thb = (Decimal(int(satang)) / Decimal(100)).quantize(Decimal("0.01"))
             thb_part = f" · {format(thb, 'f')} บาท"
+            record = _stored_fx_record(req)
+            if record is not None:
+                thb_part += f" · {fx_note_th(record)}"
+            elif amt > 0:
+                eff = (thb / amt).quantize(Decimal("0.0001"))
+                thb_part += f" · เรท {format(eff, 'f')} บาท/USDT"
         send(
             f"{pname} · ฝาก · {fmt_usdt(amt)} USDT{thb_part} · ค้างยืนยัน",
             reply_markup=_deposit_buttons(str(req["id"])),

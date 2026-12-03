@@ -30,9 +30,12 @@ _UNCHANGED = (
     "hermes",
     "hermes-ingest",
 )
-_UNCHANGED_SHA = "db75c11e7293d2fca3e1d1a2423093425f77dbbb08da96435445a3ce290ae2cc"
+# Re-pinned for PR #434: web gains JARVISE_PARTNER_FX_SPREAD_BPS (deposit FX spread, default 0).
+_UNCHANGED_SHA = "4d3ccdce7053c40cb60f00a9551430539efe3c7866156706da8aeb9e626c6106"
 # jobs, web, worker environment blocks at 3ec49cd, joined like _UNCHANGED_SHA.
-_JOBS_WEB_WORKER_ENV_SHA = "72dae7c9cbd74fa4c4ee56ef02fe62e91282dcdfe1af5a5d64d5cac52a200b90"
+# Re-pinned for PR #434: jobs gains JARVISE_PARTNER_THB_PER_USDT and JARVISE_PARTNER_FX_SPREAD_BPS
+# (jarvise_assist.partner_fx_th reads both; test_compose_env requires jobs parity), web gains the spread.
+_JOBS_WEB_WORKER_ENV_SHA = "36ecf2552038ee46f11e2775707e01ec9f3b8d3a37c46db53bc366f9bf4b344b"
 _NETWORKS_SHA = "4039ae4b5346282c468311f5df91d9a57b394aab7b6a60aff55c4052a37910c5"
 _JOBS_HEALTH = (
     "    healthcheck:\n"
@@ -343,7 +346,7 @@ def _environment_block(text: str, service: str) -> str:
 
 
 def test_jobs_web_worker_env_unchanged() -> None:
-    """Jobs, web, and worker environment blocks stay at base 3ec49cd."""
+    """Jobs, web, and worker environment blocks stay at base 3ec49cd plus the PR #434 FX env."""
     current = COMPOSE.read_text(encoding="utf-8")
     blocks = [_environment_block(current, name) for name in ("jobs", "web", "worker")]
     blob = "\n".join(blocks)
