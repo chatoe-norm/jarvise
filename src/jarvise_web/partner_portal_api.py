@@ -158,13 +158,26 @@ def _partner_request_pending(conn: Any, partner_id: str, *, now_ms: int) -> bool
 def _deposit_gate(conn: Any, row: Any, *, now_ms: int) -> dict[str, Any]:
     """Read-only deposit UI facts + locked FX quote. No ledger writes."""
     q = fx.resolve_quote()
-    quote = auth.mint_deposit_fx_quote(
-        partner_id=str(row["id"]),
-        base_rate=q.base_rate,
-        source=q.source,
-        spread_bps=q.spread_bps,
-        now_ms=int(now_ms),
-    )
+    try:
+        quote = auth.mint_deposit_fx_quote(
+            partner_id=str(row["id"]),
+            base_rate=q.base_rate,
+            source=q.source,
+            spread_bps=q.spread_bps,
+            now_ms=int(now_ms),
+        )
+    except (ValueError, OSError) as exc:
+        # Web key unreadable: keep the card working; deposits re-quote at submit.
+        logger.warning("partner deposit quote mint failed type=%s", type(exc).__name__)
+        quote = {
+            "thb_per_usdt": format(q.rate, "f"),
+            "base_thb_per_usdt": format(q.base_rate, "f"),
+            "spread_bps": q.spread_bps,
+            "source": q.source,
+            "expires_at_ms": None,
+            "ttl_ms": None,
+            "quote_token": None,
+        }
     return {
         "active": str(row["status"]) == "active",
         "kyc_required": bool(ps.deposit_kyc_required(conn, row)),
@@ -640,11 +653,15 @@ async def partner_deposit(
             return _json(bad or {"ok": False, "reason": "bad_amount"}, status_code=400)
         satang = int(thb * 100)
         now = auth.now_ms()
-        locked = auth.verify_deposit_fx_quote(
-            quote_token,
-            partner_id=str(row["id"]),
-            now_ms=now,
-        )
+        try:
+            locked = auth.verify_deposit_fx_quote(
+                quote_token,
+                partner_id=str(row["id"]),
+                now_ms=now,
+            )
+        except (ValueError, OSError) as exc:
+            logger.warning("partner deposit quote verify failed type=%s", type(exc).__name__)
+            locked = None
         requote_reason: str | None = None
         if quote_token and locked is None:
             requote_reason = "invalid_or_expired"
@@ -691,21 +708,6 @@ async def partner_deposit(
             "quote_expires_at_ms": quote_expires,
             "requoted": 1 if requoted else 0,
         }
-        created = ps.create_request(
-            conn,
-            str(row["id"]),
-            "deposit",
-            now,
-            amount=usdt,
-            source="portal",
-            deposit_thb_satang=satang,
-            deposit_fx=fx_record,
-        )
-        if not created.get("ok") and created.get("reason") == "quote_used":
-            return _json({"ok": False, "reason": "quote_used"}, status_code=409)
-        if not created.get("ok"):
-            return _json(created, status_code=400)
-        rid = str(created["request_id"])
         ext = ".jpg"
         if content_type == "image/png":
             ext = ".png"
@@ -713,15 +715,42 @@ async def partner_deposit(
             ext = ".webp"
         elif content_type == "application/pdf":
             ext = ".pdf"
+        # Store the slip first, then create the complete request in one INSERT,
+        # so a disk failure never leaves a pending request without its slip.
+        rid = ps._new_request_id()
         rel = f"{row['id']}/{rid}{ext}"
         dest = _slip_root() / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-        with transaction(conn):
-            conn.execute(
-                "UPDATE partner_request SET slip_relpath = ? WHERE id = ?",
-                (rel, rid),
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+        except OSError as exc:
+            logger.warning("partner deposit slip write failed type=%s", type(exc).__name__)
+            try:
+                dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return _json({"ok": False, "reason": "slip_store_failed"}, status_code=503)
+        try:
+            created = ps.create_request(
+                conn,
+                str(row["id"]),
+                "deposit",
+                now,
+                amount=usdt,
+                source="portal",
+                deposit_thb_satang=satang,
+                deposit_fx=fx_record,
+                slip_relpath=rel,
+                request_id=rid,
             )
+        except Exception:
+            dest.unlink(missing_ok=True)
+            raise
+        if not created.get("ok"):
+            dest.unlink(missing_ok=True)
+            if created.get("reason") == "quote_used":
+                return _json({"ok": False, "reason": "quote_used"}, status_code=409)
+            return _json(created, status_code=400)
         logger.info(
             "partner_deposit_fx rid=%s partner=%s thb=%s usdt=%s rate=%s base_rate=%s source=%s spread_bps=%s requoted=%s reason=%s",
             rid,

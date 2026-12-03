@@ -77,6 +77,10 @@ def _env_thb_per_usdt() -> Decimal:
     if not rate_in_bounds(rate):
         logger.warning("partner_fx_th env rate outside %s..%s; using default", RATE_MIN, RATE_MAX)
         return RATE_DEFAULT
+    # Keep quote tokens short: at most 8 decimals, rounded up (fewer USDT for the partner).
+    exponent = rate.as_tuple().exponent
+    if isinstance(exponent, int) and exponent < -8:
+        rate = rate.quantize(_RATE_QUANT, rounding=ROUND_UP)
     return rate
 
 

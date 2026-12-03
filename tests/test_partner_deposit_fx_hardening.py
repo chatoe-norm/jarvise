@@ -462,11 +462,10 @@ def test_requote_reason_is_reported(client: TestClient, monkeypatch: Any, extra:
     assert resp.json()["quote_revalidated"] is True and resp.json()["requote_reason"] == reason
 
 
-def test_store_refuses_a_stored_quote_id(tmp_path: Path, web_key: None) -> None:
+def test_store_refuses_a_stored_quote_id(tmp_path: Path, web_key: None, monkeypatch: Any) -> None:
     conn = open_db(tmp_path / "q.db")
     pid = str(ps.create_partner(conn, name="qq", is_admin=False, now_ms=1)["partner_id"])
-    original = ps.deposit_kyc_required
-    ps.deposit_kyc_required = lambda *_a, **_k: False  # type: ignore[assignment]
+    monkeypatch.setattr(ps, "deposit_kyc_required", lambda *_a, **_k: False)
     try:
         fxr = {
             "rate": "36",
@@ -488,15 +487,13 @@ def test_store_refuses_a_stored_quote_id(tmp_path: Path, web_key: None) -> None:
         )
         assert bad == {"ok": False, "reason": "bad_args"}
     finally:
-        ps.deposit_kyc_required = original  # type: ignore[assignment]
         conn.close()
 
 
-def test_send_pending_renders_the_stored_fx_record(tmp_path: Path, web_key: None) -> None:
+def test_send_pending_renders_the_stored_fx_record(tmp_path: Path, web_key: None, monkeypatch: Any) -> None:
     conn = open_db(tmp_path / "s.db")
     pid = str(ps.create_partner(conn, name="pend", is_admin=False, now_ms=1)["partner_id"])
-    original = ps.deposit_kyc_required
-    ps.deposit_kyc_required = lambda *_a, **_k: False  # type: ignore[assignment]
+    monkeypatch.setattr(ps, "deposit_kyc_required", lambda *_a, **_k: False)
     try:
         fxr = {"rate": "37.80000000", "base_rate": "36", "source": "env", "spread_bps": 500, "requoted": 1}
         req = ps.create_request(
@@ -516,7 +513,6 @@ def test_send_pending_renders_the_stored_fx_record(tmp_path: Path, web_key: None
         assert "เรท 37.80000000 บาท/USDT · แหล่ง env (ตลาด 36 + สเปรด 500 bps)" in sent[0]
         assert "ใช้เรทจาก .env" in sent[0] and "ใช้แล้ว" in sent[0]
     finally:
-        ps.deposit_kyc_required = original  # type: ignore[assignment]
         conn.close()
 
 
@@ -547,7 +543,7 @@ def test_fresh_db_is_schema_44_with_fx_columns(tmp_path: Path) -> None:
     conn.close()
 
 
-def test_upgrade_43_to_44_is_additive_and_leaves_kyc_alone(tmp_path: Path) -> None:
+def test_upgrade_43_to_44_is_additive_and_leaves_kyc_alone(tmp_path: Path, monkeypatch: Any) -> None:
     path = tmp_path / "up.db"
     conn = open_db(path)
     conn.execute("DROP INDEX ux_partner_request_fx_quote")
@@ -557,14 +553,11 @@ def test_upgrade_43_to_44_is_additive_and_leaves_kyc_alone(tmp_path: Path) -> No
     conn.commit()
     assert not set(_FX_COLS) & set(_cols(conn, "partner_request"))
     pid = str(ps.create_partner(conn, name="legacy", is_admin=False, now_ms=1)["partner_id"])
-    original = ps.deposit_kyc_required
-    ps.deposit_kyc_required = lambda *_a, **_k: False  # type: ignore[assignment]
-    try:
+    with monkeypatch.context() as m:
+        m.setattr(ps, "deposit_kyc_required", lambda *_a, **_k: False)
         # Old-shape writes (no FX kwargs) work on a schema-43 table.
         made = ps.create_request(conn, pid, "deposit", 10, amount=D("100"), source="portal")
         assert made["ok"] is True
-    finally:
-        ps.deposit_kyc_required = original  # type: ignore[assignment]
     with transaction(conn):
         conn.execute("UPDATE partner_request SET deposit_thb_satang = 360000, slip_relpath = 'a/b.png'")
     before_cols = _cols(conn, "partner_request")
@@ -592,3 +585,165 @@ def test_upgrade_43_to_44_is_additive_and_leaves_kyc_alone(tmp_path: Path) -> No
     assert migrate(raw) == []
     assert raw.total_changes == start
     raw.close()
+
+
+# ---------------------------------------------------------------- fix round 2
+
+
+def test_env_rate_with_more_than_8_decimals_rounds_up(monkeypatch: Any) -> None:
+    monkeypatch.setenv("JARVISE_PARTNER_THB_PER_USDT", "33.123456781")
+    assert fx._env_thb_per_usdt() == D("33.12345679")
+
+
+def test_unique_index_rejects_a_raw_duplicate_quote_id(tmp_path: Path) -> None:
+    import sqlite3
+
+    conn = open_db(tmp_path / "u.db")
+    pid = str(ps.create_partner(conn, name="uu", is_admin=False, now_ms=1)["partner_id"])
+    sql = (
+        "INSERT INTO partner_request (id, partner_id, kind, status, payout_state, created_at_ms, expires_at_ms, "
+        "source, deposit_fx_quote_id) VALUES (?, ?, 'deposit', 'cancelled', 'none', 1, 2, 'portal', ?)"
+    )
+    conn.execute(sql, ("pr_a", pid, None))
+    conn.execute(sql, ("pr_b", pid, None))
+    conn.execute(sql, ("pr_c", pid, "q-dup"))
+    with pytest.raises(sqlite3.IntegrityError, match="deposit_fx_quote_id"):
+        conn.execute(sql, ("pr_d", pid, "q-dup"))
+    conn.close()
+
+
+def _kyc_off(monkeypatch: Any) -> None:
+    monkeypatch.setattr(ps, "deposit_kyc_required", lambda *_a, **_k: False)
+
+
+def test_integrity_error_on_quote_id_maps_to_quote_used(tmp_path: Path, monkeypatch: Any) -> None:
+    conn = open_db(tmp_path / "ie.db")
+    pid = str(ps.create_partner(conn, name="ie", is_admin=False, now_ms=1)["partner_id"])
+    _kyc_off(monkeypatch)
+    fxr = {
+        "rate": "36",
+        "base_rate": "36",
+        "source": "env",
+        "spread_bps": 0,
+        "quote_id": "q-ie",
+        "requoted": 0,
+    }
+    assert ps.create_request(conn, pid, "deposit", 10, amount=D("100"), source="portal", deposit_fx=fxr)["ok"]
+    with transaction(conn):
+        conn.execute("UPDATE partner_request SET status = 'cancelled'")
+    # Skip the pre-check so only the unique index can stop the second use.
+    monkeypatch.setattr(ps, "deposit_quote_used", lambda *_a, **_k: False)
+    out = ps.create_request(conn, pid, "deposit", 20, amount=D("100"), source="portal", deposit_fx=fxr)
+    assert out == {"ok": False, "reason": "quote_used"}
+    assert conn.execute("SELECT COUNT(*) FROM partner_request").fetchone()[0] == 1
+    conn.close()
+
+
+def test_concurrent_requests_with_one_quote_id_only_one_wins(tmp_path: Path, monkeypatch: Any) -> None:
+    path = tmp_path / "cc.db"
+    conn = open_db(path)
+    pids = [
+        str(ps.create_partner(conn, name=f"c{i}", is_admin=False, now_ms=1)["partner_id"]) for i in range(2)
+    ]
+    conn.close()
+    _kyc_off(monkeypatch)
+    fxr = {
+        "rate": "36",
+        "base_rate": "36",
+        "source": "env",
+        "spread_bps": 0,
+        "quote_id": "q-race",
+        "requoted": 0,
+    }
+    barrier = threading.Barrier(2)
+    results: list[dict[str, Any]] = []
+
+    def run(pid: str) -> None:
+        c = open_db(path)
+        try:
+            barrier.wait()
+            results.append(
+                ps.create_request(c, pid, "deposit", 10, amount=D("100"), source="portal", deposit_fx=fxr)
+            )
+        finally:
+            c.close()
+
+    threads = [threading.Thread(target=run, args=(p,)) for p in pids]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(bool(r.get("ok")) for r in results) == [False, True]
+    assert [r for r in results if not r.get("ok")] == [{"ok": False, "reason": "quote_used"}]
+
+
+def _slip_files(root: Path) -> list[Path]:
+    return [p for p in root.rglob("*") if p.is_file()] if root.exists() else []
+
+
+def test_endpoint_maps_store_quote_used_to_409_and_removes_the_slip(
+    client: TestClient, monkeypatch: Any
+) -> None:
+    _mock_ask(monkeypatch, "36.00")
+    pid = _signup_approved(client, "race409@example.com")
+    token = _gate(client)["quote_token"]
+    assert _deposit(client, amount_thb="3600", extra={"quote_token": token}).status_code == 200
+    _cancel_pending(pid)
+    root = Path(os.environ["JARVISE_PARTNER_SLIP_DIR"])
+    before = _slip_files(root)
+    # Simulate the race: the endpoint pre-check and the store pre-check both miss.
+    monkeypatch.setattr(ps, "deposit_quote_used", lambda *_a, **_k: False)
+    resp = _deposit(client, amount_thb="3600", extra={"quote_token": token})
+    assert resp.status_code == 409 and resp.json()["reason"] == "quote_used"
+    assert _slip_files(root) == before
+
+
+def test_slip_write_failure_creates_no_request_and_keeps_the_quote(
+    client: TestClient, monkeypatch: Any, tmp_path: Path
+) -> None:
+    _mock_ask(monkeypatch, "36.00")
+    _signup_approved(client, "slipfail@example.com")
+    token = _gate(client)["quote_token"]
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    with monkeypatch.context() as m:
+        m.setattr(portal_api, "_slip_root", lambda: blocker)
+        resp = _deposit(client, amount_thb="3600", extra={"quote_token": token})
+    assert resp.status_code == 503 and resp.json()["reason"] == "slip_store_failed"
+    conn = _db()
+    assert conn.execute("SELECT COUNT(*) FROM partner_request").fetchone()[0] == 0
+    conn.close()
+    retry = _deposit(client, amount_thb="3600", extra={"quote_token": token})
+    assert retry.status_code == 200 and retry.json()["quote_revalidated"] is False
+
+
+def test_refused_request_leaves_no_orphan_slip(client: TestClient, monkeypatch: Any) -> None:
+    _mock_ask(monkeypatch, "36.00")
+    _signup_approved(client, "orphan@example.com")
+    assert _deposit(client, amount_thb="3600").status_code == 200
+    root = Path(os.environ["JARVISE_PARTNER_SLIP_DIR"])
+    before = _slip_files(root)
+    assert len(before) == 1
+    second = _deposit(client, amount_thb="3600")
+    assert second.status_code == 400 and second.json()["reason"] == "request_pending"
+    assert _slip_files(root) == before
+
+
+def test_unreadable_web_key_keeps_card_and_deposit_working(
+    client: TestClient, monkeypatch: Any, tmp_path: Path
+) -> None:
+    _mock_ask(monkeypatch, "36.00")
+    _signup_approved(client, "nokey@example.com")
+    token = _gate(client)["quote_token"]
+
+    def broken() -> bytes:
+        raise ValueError("bad_web_key")
+
+    monkeypatch.setattr(auth, "_master_key", broken)
+    me = client.get("/api/partner/me")
+    assert me.status_code == 200
+    gate = me.json()["deposit"]
+    assert gate["quote_token"] is None and gate["thb_per_usdt"] == "36.00000000"
+    resp = _deposit(client, amount_thb="3600", extra={"quote_token": token})
+    assert resp.status_code == 200
+    assert resp.json()["quote_revalidated"] is True and resp.json()["requote_reason"] == "invalid_or_expired"
