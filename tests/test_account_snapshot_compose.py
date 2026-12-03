@@ -34,6 +34,8 @@ _UNCHANGED = (
 # Re-pinned for PR #434 (on main): web gains JARVISE_PARTNER_FX_SPREAD_BPS (deposit FX spread, default 0).
 _UNCHANGED_SHA = "4d3ccdce7053c40cb60f00a9551430539efe3c7866156706da8aeb9e626c6106"
 # web and worker environment blocks (including the PR #434 FX env on main). Jobs is allowed to grow for the reader.
+# Jobs environment block on main 2da7575 (PR #441 base), without the reader lines this branch adds.
+_JOBS_BASE_ENV_SHA = "ef42af80c2309161c418cda62edd2a9a2f42a6ce351fda0794b9b671eeb855ad"
 _WEB_WORKER_ENV_SHA = "a6047522acd4f4ea1e7cad373f04736bfb2191f90b74f4667ea64307c44729a2"
 _JOBS_READER_EXPLICIT = {
     "HERMES_ACCOUNT_SNAPSHOT_READER_MODE": "off",
@@ -396,6 +398,22 @@ def test_web_and_worker_env_unchanged() -> None:
     for block in (*blocks, jobs):
         for shared in _SHARED_BINANCE:
             assert f"{shared}=${{{shared}:-}}" in block
+    # Everything on jobs except the reader lines stays exactly what main had.
+    base = "".join(
+        line
+        for line in jobs.splitlines(keepends=True)
+        if not any(
+            marker in line
+            for marker in (
+                "HERMES_ACCOUNT_SNAPSHOT_",
+                "HERMES_EQUITY_STALE_MIN",
+                "HERMES_POS_STALE_MIN",
+                "HERMES_STOP_LIQ_",
+                "Account-snapshot reader.",
+            )
+        )
+    )
+    assert hashlib.sha256(base.encode()).hexdigest() == _JOBS_BASE_ENV_SHA
     # Kept from PR #434 on main: jobs and web both carry the deposit FX env.
     assert "JARVISE_PARTNER_THB_PER_USDT=${JARVISE_PARTNER_THB_PER_USDT:-36}" in jobs
     for block in (jobs, blocks[0]):
