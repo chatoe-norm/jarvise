@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from starlette.concurrency import run_in_threadpool
 
 from jarvise_assist import partner_admin as pa
 from jarvise_assist import partner_fx as fx
@@ -25,29 +25,30 @@ from jarvise_assist.futures import build_futures_client
 from jarvise_assist.partner_value import AccountValue, AccountValueError
 from jarvise_ingest.db import open_db
 from jarvise_notify.telegram import edit_message, send_message
+from jarvise_web.partner_admin_api import require_owner
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/admin/partner")
-_security = HTTPBasic(auto_error=False)
+_TELEGRAM_DOWN = {"ok": False, "reason": "telegram_unavailable", "message_th": "ส่ง Telegram ไม่ได้"}
 
 
-def _require_auth(credentials: HTTPBasicCredentials | None = Depends(_security)) -> None:
-    from jarvise_web.app import require_auth
-
-    require_auth(credentials)
+def _require_auth(request: Request) -> None:
+    """Same owner gate as /api/owner/partner: 404 via the tunnel, 503 when auth is unset."""
+    require_owner(request)
 
 
 def _host_matches(source: str, host: str) -> bool:
-    return urlparse(source).netloc.lower() == host
+    try:
+        netloc = urlparse(source).netloc.lower()
+    except ValueError:  # e.g. "http://[" is never same-origin
+        return False
+    return bool(netloc) and netloc == host
 
 
-def _require_write(
-    request: Request,
-    credentials: HTTPBasicCredentials | None = Depends(_security),
-) -> None:
-    """Basic Auth first (401), then the admin CSRF checks (403)."""
-    _require_auth(credentials)
+def _require_write(request: Request) -> None:
+    """Owner gate first (404/503/401), then the admin CSRF checks (403)."""
+    _require_auth(request)
     if (request.headers.get("x-jarvise-admin") or "").strip() != "1":
         raise HTTPException(status_code=403, detail="csrf")
     ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
@@ -246,8 +247,14 @@ def partner_verify(_auth: None = Depends(_require_auth)) -> dict[str, Any]:
 
 
 def _owner_send(text: str, **kwargs: Any) -> int | None:
-    reply_markup = kwargs.get("reply_markup")
-    return send_message(text, reply_markup=reply_markup)
+    """Owner chat by default. A partner send (chat_id) keeps its chat and protect_content."""
+    chat_id = kwargs.get("chat_id")
+    return send_message(
+        text,
+        reply_markup=kwargs.get("reply_markup"),
+        chat_id=None if chat_id is None else str(chat_id),
+        protect_content=bool(kwargs.get("protect_content", False)),
+    )
 
 
 def _owner_edit(message_id: int, text: str, **kwargs: Any) -> bool:
@@ -284,6 +291,12 @@ async def partner_command(request: Request, _auth: None = Depends(_require_write
         body = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail=pa.HELP_TEXT) from None
+    # DB, Binance and Telegram calls block; keep them off the event loop (public portal, /healthz).
+    result: dict[str, Any] = await run_in_threadpool(_run_command, body)
+    return result
+
+
+def _run_command(body: Any) -> dict[str, Any]:
     composed = pa.compose_web_command(body)
     if not composed.get("ok"):
         raise HTTPException(status_code=400, detail=str(composed.get("message_th") or pa.HELP_TEXT))
@@ -318,11 +331,7 @@ async def partner_command(request: Request, _auth: None = Depends(_require_write
             if sent is None:
                 pa.mark_web_command(conn, row_id, "failed", reason="telegram_unavailable", now_ms=now_ms)
                 logger.info("admin partner command cmd=%s status=failed id=%s", cmd, row_id)
-                return {
-                    "ok": False,
-                    "reason": "telegram_unavailable",
-                    "message_th": "ส่ง Telegram ไม่ได้",
-                }
+                return dict(_TELEGRAM_DOWN)
             logger.info("admin partner command cmd=%s status=pending id=%s", cmd, row_id)
             return {
                 "ok": True,
@@ -330,10 +339,15 @@ async def partner_command(request: Request, _auth: None = Depends(_require_write
                 "expires_at_ms": now_ms + 600_000,
             }
         captured: list[str] = []
+        owner_failed: list[bool] = []
 
         def _send(text: str, **kwargs: Any) -> int | None:
-            captured.append(str(text))
-            return _owner_send(text, **kwargs)
+            sent = _owner_send(text, **kwargs)
+            if kwargs.get("chat_id") is None:
+                captured.append(str(text))
+                if sent is None:
+                    owner_failed.append(True)
+            return sent
 
         try:
             futures = build_futures_client()
@@ -349,8 +363,12 @@ async def partner_command(request: Request, _auth: None = Depends(_require_write
             now_ms=now_ms,
             entered_by="web",
         )
-        status = "dispatched" if result.get("ok") else "failed"
-        reason = None if result.get("ok") else str(result.get("reason") or "failed")
+        telegram_down = bool(owner_failed)
+        status = "dispatched" if result.get("ok") and not telegram_down else "failed"
+        if telegram_down:
+            reason: str | None = "telegram_unavailable"
+        else:
+            reason = None if result.get("ok") else str(result.get("reason") or "failed")
         if reason is not None and not reason.replace("_", "").isalnum():
             reason = "failed"
         row_id = pa.record_web_command(
@@ -366,6 +384,9 @@ async def partner_command(request: Request, _auth: None = Depends(_require_write
             decided_ms=now_ms,
         )
         logger.info("admin partner command cmd=%s status=%s id=%s", cmd, status, row_id)
+        if telegram_down:
+            # The preview never reached the owner; do not claim it was sent.
+            return dict(_TELEGRAM_DOWN)
         if not result.get("ok"):
             return _public_failure(captured, result)
         return {"ok": True, "status": "sent_to_telegram"}
@@ -396,6 +417,6 @@ def partner_due_resend(
     finally:
         conn.close()
     if sent is None:
-        return {"ok": False, "reason": "telegram_unavailable", "message_th": "ส่ง Telegram ไม่ได้"}
+        return dict(_TELEGRAM_DOWN)
     logger.info("admin partner command cmd=due_resend status=sent id=%s", request_id)
     return {"ok": True, "status": "sent_to_telegram"}
