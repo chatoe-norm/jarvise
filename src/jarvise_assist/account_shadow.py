@@ -29,11 +29,18 @@ state even when the send was slow.
 
 A missing or unreadable snapshot keeps the watch open-position count, records
 agreement as zero, and does not extend the day gate. Day credit is the sum of
-capped gaps whose earlier row is an assessed snapshot that actually loaded.
-``watch_not_ready`` does not count. A watch-only symbol on a sizeable book is
-dangerous unless the snapshot time lags the position update or the watch
-fetch, which is ``position_set_lag``. A snapshot-only symbol is a position-set
-mismatch only.
+capped gaps whose earlier row is an assessed snapshot that loaded and was
+fresh (``snapshot_fresh``). An older shadow file without that column counts
+as not fresh. ``watch_not_ready`` does not count. A watch-only symbol on a
+sizeable book is dangerous unless the snapshot time lags the position update
+or the watch fetch, which is ``position_set_lag``. The fetch clock is
+``fetched_ms`` when the watch recorded it, otherwise the row time. That lag
+count is summed on the report and does not change ``ready``. A snapshot-only
+symbol is a position-set mismatch only.
+
+A failed read of the alert row (``alert_state_unreadable``) skips the alert
+write and the send for that pass. Stored dedup stays as it was. The run row
+is still stored when the shadow connection itself works.
 
 ``READER_MODE=off`` returns before any snapshot, database, or alert work.
 ``advice`` is refused: one reason line, then the same return.
@@ -129,7 +136,9 @@ CREATE TABLE IF NOT EXISTS jarvise_account_snapshot_shadow (
     pause_reason TEXT NOT NULL DEFAULT '',
     x4_mode TEXT NOT NULL DEFAULT 'unset',
     close_all_reduce_only_rows INTEGER NOT NULL DEFAULT 0,
-    snapshot_loaded INTEGER NOT NULL DEFAULT 0
+    snapshot_loaded INTEGER NOT NULL DEFAULT 0,
+    snapshot_fresh INTEGER NOT NULL DEFAULT 0,
+    position_set_lag INTEGER NOT NULL DEFAULT 0
 );
 """
 _ALERT = """
@@ -176,6 +185,8 @@ class _Run(NamedTuple):
     reason: str
     close_all_reduce_only_rows: int
     snapshot_loaded: int
+    snapshot_fresh: int
+    position_set_lag: int
 
 
 def settings_from_environ(environ: Mapping[str, str] | None = None) -> TraderSettings:
@@ -191,6 +202,7 @@ def observe_account_shadow(
     conn: Any,
     *,
     now_ms: int,
+    fetched_ms: int | None = None,
     positions: Sequence[Any] = (),
     orders: Sequence[Any] = (),
     coverage_by_symbol: Mapping[str, str] | None = None,
@@ -208,6 +220,7 @@ def observe_account_shadow(
         _observe(
             conn,
             now_ms=now_ms,
+            fetched_ms=fetched_ms,
             positions=positions,
             orders=orders,
             coverage_by_symbol={} if coverage_by_symbol is None else coverage_by_symbol,
@@ -256,6 +269,7 @@ def _observe(
     conn: Any,
     *,
     now_ms: int,
+    fetched_ms: int | None,
     positions: Sequence[Any],
     orders: Sequence[Any],
     coverage_by_symbol: Mapping[str, str],
@@ -335,7 +349,7 @@ def _observe(
             abs_tol=abs_tol,
             deadline=deadline,
             generated_at_ms=use.load.generated_at_ms,
-            fetch_ms=now_ms,
+            fetch_ms=_fetch_clock(fetched_ms, now_ms),
         )
     elif not watch_ready:
         compared["reason"] = "watch_not_ready"
@@ -351,6 +365,7 @@ def _observe(
     if _budget_stop(deadline):
         return
     fresh = _snapshot_fresh(use, settings, snapshot_ms)
+    compared["snapshot_fresh"] = 1 if fresh else 0
     failures = None
     if use.load.reason not in _DIR_SKIP:
         failures = _failure_count(
@@ -527,6 +542,13 @@ def _position_update_ms(pos: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
     return value
+
+
+def _fetch_clock(fetched_ms: int | None, now_ms: int) -> int:
+    """Watch fetch time for the lag rule. Missing values use the row clock."""
+    if isinstance(fetched_ms, bool) or not isinstance(fetched_ms, int) or fetched_ms < 0:
+        return now_ms
+    return fetched_ms
 
 
 def _position_set_lag(generated_at_ms: int | None, pos: Any, fetch_ms: int) -> bool:
@@ -720,7 +742,8 @@ def _alert_state(path: Path | None, settings: TraderSettings, deadline: _Deadlin
     try:
         db = sqlite3.connect(path, timeout=timeout)
     except sqlite3.Error:
-        return state
+        logger.warning("account_shadow reason=alert_state_unreadable")
+        return _unreadable_alert_state()
     try:
         row = db.execute(
             """
@@ -729,7 +752,8 @@ def _alert_state(path: Path | None, settings: TraderSettings, deadline: _Deadlin
             """
         ).fetchone()
     except sqlite3.Error:
-        return state
+        logger.warning("account_shadow reason=alert_state_unreadable")
+        return _unreadable_alert_state()
     finally:
         db.close()
     if row is None:
@@ -740,6 +764,18 @@ def _alert_state(path: Path | None, settings: TraderSettings, deadline: _Deadlin
     state["first_seen_ms"] = row[3] if isinstance(row[3], int) else None
     state["alert_active"] = 1 if row[4] else 0
     return state
+
+
+def _unreadable_alert_state() -> dict[str, Any]:
+    """Dedup is unknown. The caller must not send or overwrite the stored row."""
+    return {
+        "last_key": "",
+        "last_sent_ms": None,
+        "last_ok_ms": None,
+        "first_seen_ms": None,
+        "alert_active": 0,
+        "unreadable": True,
+    }
 
 
 def _store(
@@ -825,8 +861,9 @@ def _write_rows(
         INSERT INTO jarvise_account_snapshot_shadow (
             observed_at_ms, reason, symbol, open_count, agree_count, danger,
             danger_covered, danger_sizeable, exchange_mismatch, unknown_assist_stops,
-            pause_active, pause_reason, x4_mode, close_all_reduce_only_rows, snapshot_loaded
-        ) VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unset', ?, ?)
+            pause_active, pause_reason, x4_mode, close_all_reduce_only_rows, snapshot_loaded,
+            snapshot_fresh, position_set_lag
+        ) VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unset', ?, ?, ?, ?)
         """,
         (
             now_ms,
@@ -842,6 +879,8 @@ def _write_rows(
             pause_text,
             int(compared.get("close_all_reduce_only_rows") or 0),
             1 if compared.get("snapshot_loaded") else 0,
+            1 if compared.get("snapshot_fresh") else 0,
+            _position_set_lag_count(compared),
         ),
     )
     for item in compared.get("rows") or ():
@@ -878,7 +917,12 @@ def _write_alert(
     budget. A truthy return updates dedup, sent, and active state even when
     the send was slow. False, an exception, or ``send is None`` is not
     delivery: that state stays unchanged so a later pass can retry.
+
+    An unreadable alert row skips both the send and this upsert. The stored
+    dedup row stays untouched, and the caller still commits the run rows.
     """
+    if alert_state.get("unreadable") is True:
+        return True
     if _budget_stop(deadline):
         return False
     state = alert_state
@@ -1012,6 +1056,14 @@ def _reject_constant(value: str) -> None:
 
 
 def _select_runs(conn: sqlite3.Connection) -> list[_Run]:
+    full_sql = """
+        SELECT observed_at_ms, open_count, agree_count, danger,
+               unknown_assist_stops, reason, close_all_reduce_only_rows,
+               snapshot_loaded, snapshot_fresh, position_set_lag
+        FROM jarvise_account_snapshot_shadow
+        WHERE symbol=''
+        ORDER BY observed_at_ms, id
+    """
     loaded_sql = """
         SELECT observed_at_ms, open_count, agree_count, danger,
                unknown_assist_stops, reason, close_all_reduce_only_rows, snapshot_loaded
@@ -1026,13 +1078,19 @@ def _select_runs(conn: sqlite3.Connection) -> list[_Run]:
         WHERE symbol=''
         ORDER BY observed_at_ms, id
     """
-    has_loaded = True
+    width = "full"
     try:
-        rows = conn.execute(loaded_sql).fetchall()
+        rows = conn.execute(full_sql).fetchall()
     except sqlite3.OperationalError:
-        has_loaded = False
         try:
-            rows = conn.execute(plain_sql).fetchall()
+            rows = conn.execute(loaded_sql).fetchall()
+            width = "loaded"
+        except sqlite3.OperationalError:
+            width = "plain"
+            try:
+                rows = conn.execute(plain_sql).fetchall()
+            except sqlite3.Error:
+                return []
         except sqlite3.Error:
             return []
     except sqlite3.Error:
@@ -1042,7 +1100,18 @@ def _select_runs(conn: sqlite3.Connection) -> list[_Run]:
         observed = row[0]
         if isinstance(observed, bool) or not isinstance(observed, int):
             continue
-        loaded = row[7] if has_loaded else 0
+        if width == "full":
+            loaded = row[7]
+            fresh = row[8]
+            lag = row[9]
+        elif width == "loaded":
+            loaded = row[7]
+            fresh = 0
+            lag = 0
+        else:
+            loaded = 0
+            fresh = 0
+            lag = 0
         clean.append(
             _Run(
                 observed,
@@ -1053,6 +1122,8 @@ def _select_runs(conn: sqlite3.Connection) -> list[_Run]:
                 row[5] if isinstance(row[5], str) else "",
                 int(row[6] or 0),
                 1 if loaded else 0,
+                1 if fresh else 0,
+                int(lag or 0),
             )
         )
     return clean
@@ -1070,10 +1141,12 @@ def _summarize(
     danger = 0
     unknown = 0
     close_all = 0
+    position_set_lag = 0
     for index, row in enumerate(rows):
         danger += row.danger
         unknown += row.unknown_assist_stops
         close_all += row.close_all_reduce_only_rows
+        position_set_lag += row.position_set_lag
         if index + 1 >= len(rows):
             continue
         gap = rows[index + 1].observed_at_ms - row.observed_at_ms
@@ -1108,6 +1181,7 @@ def _summarize(
         "agreement": agreement,
         "days": days,
         "dangerous": danger,
+        "position_set_lag": position_set_lag,
         "unknown_assist_stops": unknown,
         "close_all_reduce_only_rows": close_all,
         "min_position_min": minimum_minutes,
@@ -1209,11 +1283,20 @@ def _sqlite_timeout(settings: TraderSettings, deadline: _Deadline) -> float | No
 def _ensure_snapshot_loaded(db: sqlite3.Connection) -> None:
     rows = db.execute("PRAGMA table_info(jarvise_account_snapshot_shadow)").fetchall()
     names = {str(row[1]) for row in rows}
-    if "snapshot_loaded" in names:
-        return
-    db.execute(
-        "ALTER TABLE jarvise_account_snapshot_shadow ADD COLUMN snapshot_loaded INTEGER NOT NULL DEFAULT 0"
-    )
+    if "snapshot_loaded" not in names:
+        db.execute(
+            "ALTER TABLE jarvise_account_snapshot_shadow ADD COLUMN snapshot_loaded "
+            "INTEGER NOT NULL DEFAULT 0"
+        )
+    if "snapshot_fresh" not in names:
+        db.execute(
+            "ALTER TABLE jarvise_account_snapshot_shadow ADD COLUMN snapshot_fresh INTEGER NOT NULL DEFAULT 0"
+        )
+    if "position_set_lag" not in names:
+        db.execute(
+            "ALTER TABLE jarvise_account_snapshot_shadow ADD COLUMN position_set_lag "
+            "INTEGER NOT NULL DEFAULT 0"
+        )
 
 
 def _sample_snapshot_ms(now_ms: int, sampler: Callable[[], int] | None) -> int | None:
@@ -1249,8 +1332,23 @@ def _snapshot_fresh(use: Any, settings: TraderSettings, now_ms: int) -> bool:
 
 
 def _counts_for_days(row: _Run) -> bool:
-    """Assessed row whose snapshot loaded. A watch outage or a failed load does not count."""
-    return row.reason in _ASSESSED and row.snapshot_loaded == 1
+    """Assessed row whose snapshot loaded and was fresh.
+
+    A watch outage, a failed load, or a stale file left on disk does not count.
+    A row from a shadow file that has no ``snapshot_fresh`` column is not fresh.
+    """
+    return row.reason in _ASSESSED and row.snapshot_loaded == 1 and row.snapshot_fresh == 1
+
+
+def _position_set_lag_count(compared: Mapping[str, Any]) -> int:
+    rows = compared.get("rows") or ()
+    if isinstance(rows, str) or not isinstance(rows, Sequence):
+        return 0
+    count = 0
+    for item in rows:
+        if isinstance(item, tuple) and len(item) >= 2 and item[1] == "position_set_lag":
+            count += 1
+    return count
 
 
 def _watch_open_count(positions: Sequence[Any]) -> int:

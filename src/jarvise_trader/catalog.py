@@ -1455,7 +1455,7 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         "days",
         note=(
             "Minimum credited days before the report day gate passes. "
-            "Credit is the sum of capped gaps after an assessed loaded snapshot."
+            "Credit is the sum of capped gaps after an assessed snapshot that loaded and was fresh."
         ),
     ),
     _float(

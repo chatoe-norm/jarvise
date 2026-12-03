@@ -397,7 +397,9 @@ def test_summary_uses_position_minutes_and_caps_the_gap(tmp_path: Path) -> None:
             pause_reason TEXT NOT NULL DEFAULT '',
             x4_mode TEXT NOT NULL DEFAULT 'unset',
             close_all_reduce_only_rows INTEGER NOT NULL DEFAULT 0,
-            snapshot_loaded INTEGER NOT NULL DEFAULT 0
+            snapshot_loaded INTEGER NOT NULL DEFAULT 0,
+            snapshot_fresh INTEGER NOT NULL DEFAULT 0,
+            position_set_lag INTEGER NOT NULL DEFAULT 0
         )
         """
     )
@@ -406,16 +408,17 @@ def test_summary_uses_position_minutes_and_caps_the_gap(tmp_path: Path) -> None:
         """
         INSERT INTO jarvise_account_snapshot_shadow (
             observed_at_ms, reason, symbol, open_count, agree_count, danger,
-            unknown_assist_stops, snapshot_loaded
-        ) VALUES (?, 'ok', '', 1, 1, 0, 0, 1)
+            unknown_assist_stops, snapshot_loaded, snapshot_fresh, position_set_lag
+        ) VALUES (?, 'ok', '', 1, 1, 0, 0, 1, 1, 2)
         """,
         (NOW,),
     )
     db.execute(
         """
         INSERT INTO jarvise_account_snapshot_shadow (
-            observed_at_ms, reason, symbol, open_count, agree_count, snapshot_loaded
-        ) VALUES (?, 'ok', '', 0, 0, 1)
+            observed_at_ms, reason, symbol, open_count, agree_count, snapshot_loaded,
+            snapshot_fresh, position_set_lag
+        ) VALUES (?, 'ok', '', 0, 0, 1, 1, 3)
         """,
         (NOW + day,),
     )
@@ -431,6 +434,7 @@ def test_summary_uses_position_minutes_and_caps_the_gap(tmp_path: Path) -> None:
     assert report["position_minutes"] == 15
     assert report["agreement"] == 1
     assert report["days"] == pytest.approx(900 / 86_400)
+    assert report["position_set_lag"] == 5
     assert report["days_ok"] is False
     assert report["ready"] is False
     db.execute(
@@ -1502,7 +1506,9 @@ def test_seven_healthy_days_are_ready(tmp_path: Path) -> None:
             danger INTEGER NOT NULL DEFAULT 0,
             unknown_assist_stops INTEGER NOT NULL DEFAULT 0,
             close_all_reduce_only_rows INTEGER NOT NULL DEFAULT 0,
-            snapshot_loaded INTEGER NOT NULL DEFAULT 0
+            snapshot_loaded INTEGER NOT NULL DEFAULT 0,
+            snapshot_fresh INTEGER NOT NULL DEFAULT 0,
+            position_set_lag INTEGER NOT NULL DEFAULT 0
         )
         """
     )
@@ -1512,8 +1518,8 @@ def test_seven_healthy_days_are_ready(tmp_path: Path) -> None:
             """
             INSERT INTO jarvise_account_snapshot_shadow (
                 observed_at_ms, reason, symbol, open_count, agree_count, danger,
-                unknown_assist_stops, snapshot_loaded
-            ) VALUES (?, 'ok', '', 1, 1, 0, 0, 1)
+                unknown_assist_stops, snapshot_loaded, snapshot_fresh
+            ) VALUES (?, 'ok', '', 1, 1, 0, 0, 1, 1)
             """,
             (NOW + index * hour,),
         )
@@ -1781,6 +1787,330 @@ def test_position_set_lag_is_not_dangerous(tmp_path: Path) -> None:
     assert "danger_sizeable" in danger_reasons
     assert "position_set_lag" not in danger_reasons
     assert "position_set" in danger_reasons
+
+
+def _fresh_flags(path: Path) -> list[tuple[Any, ...]]:
+    db = sqlite3.connect(path)
+    try:
+        return db.execute(
+            """
+            SELECT reason, snapshot_loaded, snapshot_fresh, position_set_lag
+            FROM jarvise_account_snapshot_shadow
+            WHERE symbol=''
+            ORDER BY observed_at_ms, id
+            """
+        ).fetchall()
+    finally:
+        db.close()
+
+
+def _report(path: Path, settings: Any) -> dict[str, object]:
+    db = sqlite3.connect(path)
+    try:
+        return shadow_summary(db, settings)
+    finally:
+        db.close()
+
+
+def test_stale_file_left_by_a_dead_writer_does_not_fill_the_day_gate(tmp_path: Path) -> None:
+    folder = _folder(tmp_path, "dead-writer")
+    path = _shadow_db(tmp_path, "dead-writer.sqlite")
+    settings = _gate_settings(tmp_path, folder, path)
+    held = _Pos(coverage="none")
+    step = 900_000
+    count = 40
+    for index in range(count):
+        _agreeing_sample(folder, settings, NOW + index * step, held)
+    last = NOW + (count - 1) * step
+    healthy = _fresh_flags(path)
+    assert {row[2] for row in healthy} == {1}
+    for day in range(1, 8):
+        observe_account_shadow(
+            _conn(),
+            now_ms=last + day * 86_400_000,
+            positions=(held,),
+            coverage_by_symbol={"BTCUSDT": "none"},
+            watch_ready=True,
+            settings=settings,
+        )
+    flags = _fresh_flags(path)
+    assert len(flags) == count + 7
+    assert all(row[1] == 1 and row[2] == 0 for row in flags[count:])
+    report = _report(path, settings)
+    assert report["days"] < 1
+    assert report["days_ok"] is False
+    assert report["ready"] is False
+
+
+def test_seven_fresh_days_from_the_consumer_are_ready(tmp_path: Path) -> None:
+    folder = _folder(tmp_path, "fresh-week")
+    path = _shadow_db(tmp_path, "fresh-week.sqlite")
+    settings = _gate_settings(tmp_path, folder, path)
+    held = _Pos(coverage="none")
+    step = 900_000
+    for index in range(7 * 96 + 1):
+        _agreeing_sample(folder, settings, NOW + index * step, held)
+    flags = _fresh_flags(path)
+    assert {row[2] for row in flags} == {1}
+    report = _report(path, settings)
+    assert report["days"] == 7
+    assert report["days_ok"] is True
+    assert report["ready"] is True
+
+
+def test_old_shadow_file_without_the_fresh_column_still_reads_as_not_fresh(tmp_path: Path) -> None:
+    hour = 3_600_000
+    settings = _settings(
+        ACCOUNT_SNAPSHOT_SHADOW_GAP_MAX_S=3600,
+        ACCOUNT_SNAPSHOT_SHADOW_MIN_POSITION_MIN=500,
+        ACCOUNT_SNAPSHOT_SHADOW_MIN_DAYS=7,
+        ACCOUNT_SNAPSHOT_AGREE_MIN=0.99,
+    )
+    for name, extra in (("loaded", ", snapshot_loaded INTEGER NOT NULL DEFAULT 0"), ("plain", "")):
+        path = _shadow_db(tmp_path, f"old-{name}.sqlite")
+        db = sqlite3.connect(path)
+        db.execute(
+            f"""
+            CREATE TABLE jarvise_account_snapshot_shadow (
+                id INTEGER PRIMARY KEY,
+                observed_at_ms INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                symbol TEXT NOT NULL DEFAULT '',
+                open_count INTEGER NOT NULL DEFAULT 0,
+                agree_count INTEGER NOT NULL DEFAULT 0,
+                danger INTEGER NOT NULL DEFAULT 0,
+                unknown_assist_stops INTEGER NOT NULL DEFAULT 0,
+                close_all_reduce_only_rows INTEGER NOT NULL DEFAULT 0
+                {extra}
+            )
+            """
+        )
+        for index in range(7 * 24 + 1):
+            if name == "loaded":
+                db.execute(
+                    """
+                    INSERT INTO jarvise_account_snapshot_shadow (
+                        observed_at_ms, reason, symbol, open_count, agree_count, snapshot_loaded
+                    ) VALUES (?, 'ok', '', 1, 1, 1)
+                    """,
+                    (NOW + index * hour,),
+                )
+            else:
+                db.execute(
+                    """
+                    INSERT INTO jarvise_account_snapshot_shadow (
+                        observed_at_ms, reason, symbol, open_count, agree_count
+                    ) VALUES (?, 'ok', '', 1, 1)
+                    """,
+                    (NOW + index * hour,),
+                )
+        db.commit()
+        try:
+            report = shadow_summary(db, settings)
+        finally:
+            db.close()
+        assert report["position_minutes"] == 7 * 24 * 60
+        assert report["days"] == 0
+        assert report["position_set_lag"] == 0
+        assert report["ready"] is False
+
+
+def test_observe_adds_the_new_columns_to_an_old_shadow_file(tmp_path: Path) -> None:
+    folder = _book(tmp_path, "migrate")
+    path = _shadow_db(tmp_path, "migrate.sqlite")
+    db = sqlite3.connect(path)
+    db.execute(
+        """
+        CREATE TABLE jarvise_account_snapshot_shadow (
+            id INTEGER PRIMARY KEY,
+            observed_at_ms INTEGER NOT NULL,
+            reason TEXT NOT NULL,
+            symbol TEXT NOT NULL DEFAULT '',
+            open_count INTEGER NOT NULL DEFAULT 0,
+            agree_count INTEGER NOT NULL DEFAULT 0,
+            danger INTEGER NOT NULL DEFAULT 0,
+            danger_covered INTEGER NOT NULL DEFAULT 0,
+            danger_sizeable INTEGER NOT NULL DEFAULT 0,
+            exchange_mismatch INTEGER NOT NULL DEFAULT 0,
+            unknown_assist_stops INTEGER NOT NULL DEFAULT 0,
+            pause_active INTEGER NOT NULL DEFAULT 0,
+            pause_reason TEXT NOT NULL DEFAULT '',
+            x4_mode TEXT NOT NULL DEFAULT 'unset',
+            close_all_reduce_only_rows INTEGER NOT NULL DEFAULT 0,
+            snapshot_loaded INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    db.execute(
+        """
+        INSERT INTO jarvise_account_snapshot_shadow (observed_at_ms, reason, snapshot_loaded)
+        VALUES (?, 'ok', 1)
+        """,
+        (NOW - 1_000,),
+    )
+    db.commit()
+    db.close()
+    observe_account_shadow(
+        _conn(),
+        now_ms=NOW,
+        watch_ready=False,
+        settings=_shadow_settings(tmp_path, folder, ACCOUNT_SNAPSHOT_SHADOW_DB_PATH=str(path)),
+    )
+    flags = _fresh_flags(path)
+    assert flags[0] == ("ok", 1, 0, 0)
+    assert len(flags) == 2
+
+
+def test_fetch_time_decides_whether_a_newer_snapshot_is_position_set_lag(tmp_path: Path) -> None:
+    def _watch_only(name: str, fetched: int | None) -> Path:
+        folder = _folder(tmp_path, name)
+        _save_at(folder, NOW, position_rows=[], open_order_rows=[], algo_order_rows=[])
+        path = _shadow_db(tmp_path, f"{name}.sqlite")
+        observe_account_shadow(
+            _conn(),
+            now_ms=NOW - 10_000,
+            fetched_ms=fetched,
+            positions=(_Pos(update_time_ms=NOW - 60_000),),
+            watch_ready=True,
+            settings=_shadow_settings(
+                tmp_path,
+                folder,
+                ACCOUNT_SNAPSHOT_SHADOW_DB_PATH=str(path),
+                ACCOUNT_SNAPSHOT_SHADOW_BUDGET_MS=2000,
+            ),
+            snapshot_now_ms=lambda: NOW + 2_000,
+        )
+        return path
+
+    after_row = _watch_only("fetch-after-snapshot", NOW + 1_000)
+    assert _runs(after_row)[0][3:6] == (1, 0, 1)
+    after_reasons = _detail_reasons(after_row)
+    assert "danger_sizeable" in after_reasons
+    assert "position_set_lag" not in after_reasons
+    assert _fresh_flags(after_row)[0][3] == 0
+
+    before_row = _watch_only("fetch-before-snapshot", NOW - 5_000)
+    assert _runs(before_row)[0][3:6] == (0, 0, 0)
+    before_reasons = _detail_reasons(before_row)
+    assert "position_set_lag" in before_reasons
+    assert "danger_sizeable" not in before_reasons
+    assert _fresh_flags(before_row)[0][3] == 1
+
+    missing = _watch_only("fetch-missing", None)
+    assert "position_set_lag" in _detail_reasons(missing)
+
+
+def test_watch_records_the_fetch_time_after_the_exchange_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_assist import FakeFutures
+
+    from jarvise_assist.watch import run_assist_watch
+    from jarvise_ingest.db import open_db
+
+    conn = open_db(tmp_path / "fetch-ledger.db")
+    seen: list[dict[str, object]] = []
+
+    def _capture(*_args: object, **kwargs: object) -> None:
+        seen.append(dict(kwargs))
+
+    monkeypatch.setattr("jarvise_assist.account_shadow.observe_account_shadow", _capture)
+    monkeypatch.setattr("jarvise_assist.watch.now_ms", lambda: NOW + 777)
+
+    def _send(_text: str, reply_markup: dict[str, object] | None = None) -> bool:
+        return True
+
+    run_assist_watch(conn, futures=FakeFutures(positions=[]), now_ms_value=NOW, send=_send)
+    assert seen[-1]["now_ms"] == NOW
+    assert seen[-1]["fetched_ms"] == NOW + 777
+
+
+def test_position_set_lag_is_summed_and_printed_without_changing_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = _folder(tmp_path, "lag-sum")
+    _save_at(folder, NOW, position_rows=[], open_order_rows=[], algo_order_rows=[])
+    path = _shadow_db(tmp_path, "lag-sum.sqlite")
+    settings = _shadow_settings(
+        tmp_path,
+        folder,
+        ACCOUNT_SNAPSHOT_SHADOW_DB_PATH=str(path),
+        ACCOUNT_SNAPSHOT_SHADOW_BUDGET_MS=2000,
+    )
+    for index in range(3):
+        observe_account_shadow(
+            _conn(),
+            now_ms=NOW + 10_000 + index * 1_000,
+            positions=(_Pos(update_time_ms=NOW + 5_000),),
+            watch_ready=True,
+            settings=settings,
+        )
+    flags = _fresh_flags(path)
+    assert [row[3] for row in flags] == [1, 1, 1]
+    report = _report(path, settings)
+    assert report["position_set_lag"] == 3
+    assert report["dangerous"] == 0
+    assert report["danger_ok"] is True
+    monkeypatch.setenv("HERMES_ACCOUNT_SNAPSHOT_SHADOW_DB_PATH", str(path))
+    from jarvise.cli import assist_account_shadow_summary
+
+    assist_account_shadow_summary()
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["position_set_lag"] == 3
+    assert printed["dangerous"] == 0
+
+
+def test_unreadable_alert_row_sends_nothing_and_keeps_the_stored_dedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = _folder(tmp_path, "alert-unreadable")
+    _save(folder)
+    write_account_marker(
+        build_unusable_marker("key_unsafe", written_at_ms=NOW),
+        folder,
+        settings=_settings(),
+    )
+    path = _shadow_db(tmp_path, "alert-unreadable.sqlite")
+    settings = _shadow_settings(
+        tmp_path,
+        folder,
+        ACCOUNT_SNAPSHOT_SHADOW_DB_PATH=str(path),
+        ACCOUNT_SNAPSHOT_ALERTS_ON=True,
+    )
+    sent: list[str] = []
+    observe_account_shadow(_conn(), now_ms=NOW, watch_ready=False, send=_deliver(sent), settings=settings)
+    assert sent == ["account_snapshot key_unsafe"]
+    before = _alert_row(path)
+    assert before[1] == NOW
+    runs_before = len(_fresh_flags(path))
+
+    real_connect = sqlite3.connect
+    broken = {"on": True}
+
+    class _Locked(sqlite3.Connection):
+        def execute(self, sql: str, *args: Any, **kwargs: Any) -> sqlite3.Cursor:
+            if broken["on"] and "FROM jarvise_account_snapshot_shadow_alert" in sql:
+                raise sqlite3.OperationalError("database is locked")
+            return super().execute(sql, *args, **kwargs)
+
+    def _connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        return real_connect(*args, factory=_Locked, **kwargs)
+
+    later = NOW + 10 * 86_400_000
+    monkeypatch.setattr(sqlite3, "connect", _connect)
+    observe_account_shadow(_conn(), now_ms=later, watch_ready=False, send=_deliver(sent), settings=settings)
+    broken["on"] = False
+    monkeypatch.setattr(sqlite3, "connect", real_connect)
+    assert sent == ["account_snapshot key_unsafe"]
+    assert _alert_row(path) == before
+    assert len(_fresh_flags(path)) == runs_before + 1
+
+    observe_account_shadow(
+        _conn(), now_ms=later + 1_000, watch_ready=False, send=_deliver(sent), settings=settings
+    )
+    assert len(sent) == 2
+    assert sent[1].startswith("account_snapshot key_unsafe")
+    assert _alert_row(path)[1] == later + 1_000
 
 
 def test_shadow_source_imports_no_order_path_or_quickfeed() -> None:

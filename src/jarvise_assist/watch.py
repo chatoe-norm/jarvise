@@ -1606,9 +1606,15 @@ def run_assist_watch(
         try:
             from jarvise_assist.account_shadow import observe_account_shadow
 
+            raw_fetched = watched.get("fetched_ms")
             observe_account_shadow(
                 conn,
                 now_ms=ts,
+                fetched_ms=(
+                    raw_fetched
+                    if isinstance(raw_fetched, int) and not isinstance(raw_fetched, bool)
+                    else None
+                ),
                 positions=watched["positions"],
                 orders=watched["orders"],
                 coverage_by_symbol=watched["coverage"],
@@ -1686,6 +1692,8 @@ def _run_assist_watch_body(
             orders = client.all_open_orders()
         except AttributeError:
             orders = [*client.open_orders(), *client.open_algo_orders()]
+        if watched is not None:
+            watched["fetched_ms"] = now_ms()
         recovered = _handle_futures_ok(conn, send=send_fn)
     except FuturesPermissionError as exc:
         cutoff = _emit_quick_cutoff(conn, now_ms=ts, send=send_fn, sync_ok=False)
