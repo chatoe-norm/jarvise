@@ -1994,6 +1994,14 @@ def handle_partner_text(
         return {"ok": False, "reason": "exception"}
 
 
+# Keys mirror partner_web_auth.APPROVAL_* (that module is imported lazily inside the handler).
+_APPROVAL_STATUS_TH = {
+    "pending": "รออนุมัติ",
+    "approved": "อนุมัติแล้ว",
+    "rejected": "ปฏิเสธแล้ว",
+}
+
+
 def handle_partner_callback(
     conn: sqlite3.Connection,
     data: str,
@@ -2030,10 +2038,34 @@ def handle_partner_callback(
 
             pid = data.split(":", 2)[-1].strip()
             want = web_auth.APPROVAL_APPROVED if data.startswith("pa:wa:") else web_auth.APPROVAL_REJECTED
-            result = web_auth.set_approval_status(conn, pid, want, now_ms=int(now_ms))
+            result = web_auth.set_approval_status(
+                conn,
+                pid,
+                want,
+                now_ms=int(now_ms),
+                expected=web_auth.APPROVAL_PENDING,
+            )
             if not result.get("ok"):
+                reason = result.get("reason")
+                if reason == "status_changed":
+                    _answer("รายการนี้ตัดสินแล้ว")
+                    if mid is not None:
+                        partner = ps.get_partner(conn, pid)
+                        name = str(partner["name"]) if partner is not None else pid
+                        current_raw = str(result.get("approval_status") or "")
+                        current = _APPROVAL_STATUS_TH.get(current_raw, current_raw)
+                        edit(
+                            int(mid),
+                            f"รายการนี้ตัดสินแล้ว\n{name}\nid {pid}\nสถานะ {current}",
+                            reply_markup={"inline_keyboard": []},
+                        )
+                    return {
+                        "ok": False,
+                        "reason": "status_changed",
+                        "approval_status": result.get("approval_status"),
+                    }
                 _answer("ไม่พบบัญชีเว็บ")
-                return {"ok": False, "reason": result.get("reason")}
+                return {"ok": False, "reason": reason}
             partner = ps.get_partner(conn, pid)
             name = str(partner["name"]) if partner is not None else pid
             label = "อนุมัติแล้ว" if want == web_auth.APPROVAL_APPROVED else "ปฏิเสธแล้ว"

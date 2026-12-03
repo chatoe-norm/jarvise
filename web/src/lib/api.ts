@@ -656,6 +656,108 @@ export const api = {
       method: "POST",
     }),
   getModelRouting: () => request<import("@/types/modelRouting").ModelRoutingMatrix>("/api/openclaw/model-routing"),
+  partnerOwnerOverview: () => request<PartnerOwnerOverview>("/api/owner/partner"),
+  partnerSetWebApproval: async (
+    partnerId: string,
+    status: "approved" | "rejected",
+    expectedStatus: string,
+  ) => {
+    const resp = await fetch(
+      `/api/owner/partner/web-accounts/${encodeURIComponent(partnerId)}/approval`,
+      {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ status, expected_status: expectedStatus }),
+      },
+    );
+    const text = await resp.text();
+    let data: unknown = {};
+    if (text) {
+      try {
+        data = JSON.parse(text) as unknown;
+      } catch {
+        data = { detail: text };
+      }
+    }
+    if (resp.status === 409) {
+      const detail =
+        data && typeof data === "object" && "detail" in data
+          ? (data as { detail: unknown }).detail
+          : data;
+      const approvalStatus =
+        detail && typeof detail === "object" && "approval_status" in detail
+          ? String((detail as { approval_status: unknown }).approval_status ?? "")
+          : undefined;
+      throw new PartnerApprovalConflictError(
+        approvalStatus ? `สถานะเปลี่ยนแล้วเป็น ${approvalStatus}` : "สถานะเปลี่ยนแล้ว",
+        approvalStatus,
+      );
+    }
+    if (!resp.ok) {
+      throw new Error(errorMessage(text, resp.status));
+    }
+    return data as { ok: boolean; partner_id?: string; approval_status?: string };
+  },
+};
+
+export class PartnerApprovalConflictError extends Error {
+  readonly approvalStatus?: string;
+
+  constructor(message: string, approvalStatus?: string) {
+    super(message);
+    this.name = "PartnerApprovalConflictError";
+    this.approvalStatus = approvalStatus;
+  }
+}
+
+export type PartnerWebAccount = {
+  partner_id: string;
+  display_name: string;
+  email: string | null;
+  has_line: boolean;
+  has_google: boolean;
+  approval_status: string;
+  created_at_ms: number;
+  ledger_name: string | null;
+};
+
+export type PartnerOwnerOverview = {
+  ok: boolean;
+  note_th?: string;
+  web_accounts: PartnerWebAccount[];
+  portfolio: {
+    active_count: number;
+    closed_count: number;
+    active: Array<{
+      partner_id: string;
+      name: string;
+      is_admin: boolean;
+      units_e8: number;
+      cost_usdt: string;
+      telegram_bound: boolean;
+    }>;
+  };
+  pending_requests: Array<{
+    request_id: string;
+    partner_id: string;
+    partner_name: string;
+    kind: string;
+    created_at_ms: number;
+    expires_at_ms: number;
+    confirm_on: string;
+  }>;
+  kyc: Array<{
+    partner_id: string;
+    name: string;
+    is_admin: boolean;
+    status: string;
+    state: string;
+    bank_code?: string;
+    account_last4?: string;
+  }>;
+  ledger: { ok: boolean; mismatch_count: number };
+  at_ms: number;
 };
 
 export type RiskCapsPayload = {
