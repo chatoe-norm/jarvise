@@ -5,10 +5,13 @@ from __future__ import annotations
 import hashlib
 import inspect
 import logging
+import sqlite3
 from pathlib import Path
 
 import pytest
 
+import jarvise_assist.quick_live.identity as identity_mod
+import jarvise_ingest.db as ingest_db
 from jarvise_assist.quick_live.identity import (
     FP_HEX_LEN,
     ExecIdentity,
@@ -155,14 +158,48 @@ def test_fingerprint_vectors() -> None:
         account_fingerprint("live", "email", "123456")
 
 
+def _assert_no_secret(text: str, secrets: tuple[str, ...]) -> None:
+    """Raise if ``text`` contains any secret. The positive control calls this on a known leak."""
+    for secret in secrets:
+        if secret and secret in text:
+            raise AssertionError(f"secret leaked ({len(secret)} chars) in {text!r}")
+
+
+def _log_blob(records: list[logging.LogRecord]) -> str:
+    parts: list[str] = []
+    for record in records:
+        try:
+            parts.append(record.getMessage())
+        except Exception:
+            parts.append(str(record.msg))
+        parts.append(str(record.msg))
+        if record.args:
+            parts.append(repr(record.args))
+    return "\n".join(parts)
+
+
 def test_secrets_absent_from_rows_logs_and_repr(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    # 64-char alphanumeric, Binance-style. The 32-char key contains 'Z', so a hex
+    # fingerprint cannot hide it: if key_fingerprint returned the input, repr would.
+    raw_key = "BinanceStyleApiKey" + ("A9f3" * 11) + "Zz"
+    fp_len_key = "OwnerFpLenKey" + ("Z" * 19)
+    label = "OwnerDeskLabel9"
+    assert len(raw_key) == 64 and raw_key.isalnum()
+    assert len(fp_len_key) == FP_HEX_LEN and any(ch not in "0123456789abcdef" for ch in fp_len_key)
+    inner_key = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+    inner_fp_len = hashlib.sha256(fp_len_key.encode("utf-8")).hexdigest()
+    secrets = (raw_key, fp_len_key, label, inner_key, inner_fp_len)
+    with pytest.raises(AssertionError, match="secret leaked"):
+        _assert_no_secret(f"prefix {raw_key} suffix", secrets)
+
     caplog.set_level(logging.DEBUG)
-    raw_key = "test-api-key"
-    label = "Main"
+    caplog.set_level(logging.DEBUG, logger="jarvise_assist.quick_live")
+    caplog.clear()
+
     trade_fp = key_fingerprint("live", raw_key)
-    read_fp = key_fingerprint("demo", raw_key)
+    read_fp = key_fingerprint("demo", fp_len_key)
     account_fp = account_fingerprint("live", "label", label)
-    inner = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+    assert normalise_account_label(f"  {label}  ") == label
     ident = ExecIdentity(
         venue="live",
         account_fp=account_fp,
@@ -178,15 +215,45 @@ def test_secrets_absent_from_rows_logs_and_repr(tmp_path: Path, caplog: pytest.L
         symbol="BTCUSDT",
         intent_id="intent-1",
     )
-    logged = " ".join(record.getMessage() for record in caplog.records)
-    visible = repr(ident) + logged
-    assert raw_key not in visible
-    assert inner not in visible
-    assert label not in account_fp
-    assert label not in repr(ident)
+    round_tripped = ExecIdentity.from_dict(ident.to_dict())
+    assert rotation_policy(0, "protective", None, 0) == "allow"
+    assert keys_accepted(trade_fp, read_fp, trade_fp, read_fp, 0) is True
+
+    cf_label = f"\u200b{label}"
+    empty_labelled = f"   {label}   "
+    refusal_messages: list[str] = []
+    for bad in (cf_label, f"{label}\u200b", f"  \u200b{label}  "):
+        with pytest.raises(ValueError, match="format character") as raised:
+            normalise_account_label(bad)
+        refusal_messages.append(str(raised.value))
+        with pytest.raises(ValueError, match="format character") as raised_fp:
+            account_fingerprint("live", "label", bad)
+        refusal_messages.append(str(raised_fp.value))
+    for bad in ("", "   ", "\t\n", empty_labelled.replace(label, "")):
+        with pytest.raises(ValueError, match="empty") as raised_empty:
+            normalise_account_label(bad)
+        refusal_messages.append(str(raised_empty.value))
+        with pytest.raises(ValueError, match="empty") as raised_empty_fp:
+            account_fingerprint("live", "label", bad)
+        refusal_messages.append(str(raised_empty_fp.value))
+
+    visible = "\n".join(
+        [
+            repr(ident),
+            str(ident),
+            repr(round_tripped),
+            str(round_tripped),
+            _log_blob(list(caplog.records)),
+            *refusal_messages,
+        ]
+    )
+    _assert_no_secret(visible, secrets)
+    _assert_no_secret(account_fp, secrets)
+    _assert_no_secret(trade_fp, secrets)
+    _assert_no_secret(read_fp, secrets)
 
     before = key_fingerprint("live", raw_key)
-    after = key_fingerprint("live", "rotated-api-key")
+    after = key_fingerprint("live", fp_len_key)
     assert before != after
     assert account_fingerprint("live", "label", "123456") == _LIVE_LABEL
     assert "api_key" not in inspect.signature(account_fingerprint).parameters
@@ -210,17 +277,29 @@ def test_secrets_absent_from_rows_logs_and_repr(tmp_path: Path, caplog: pytest.L
             """,
             (account_fp, trade_fp, read_fp),
         )
-        stored = []
+        stored: list[str] = []
         for table in ("assist_quick_account", "assist_quick_identity"):
             for row in conn.execute(f'SELECT * FROM "{table}"'):
                 stored.extend("" if value is None else str(value) for value in tuple(row))
         blob = " ".join(stored)
-        assert raw_key not in blob
-        assert inner not in blob
-        assert label not in blob
+        _assert_no_secret(blob, secrets)
         assert account_fp in blob
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("action", ("Entry", "bogus", "trim", "", None))
+@pytest.mark.parametrize("pending", (False, True, 0, 1))
+@pytest.mark.parametrize("token", (None, 3, 4, 5))
+def test_rotation_policy_unknown_action_class_refuses(
+    action: str | None,
+    pending: bool | int,
+    token: int | None,
+) -> None:
+    # Equal era (4) and a missing token would allow a real class. Unknown still refuses.
+    assert rotation_policy(pending, action, token, 4) == "refuse"  # type: ignore[arg-type]
+    assert rotation_policy(True, "Entry", None, 1) == "refuse"
+    assert rotation_policy(True, "bogus", None, 1) == "refuse"
 
 
 @pytest.mark.parametrize(("pending", "action", "token", "current", "expected"), _ROTATION)
@@ -270,7 +349,7 @@ def test_keys_accepted(
     assert keys_accepted(cur_t, cur_r, acc_t, acc_r, pending) is expected
 
 
-def test_keys_accepted_ignores_stamp_fingerprints() -> None:
+def test_keys_accepted_ignores_stamp_fingerprints(monkeypatch: pytest.MonkeyPatch) -> None:
     params = tuple(inspect.signature(keys_accepted).parameters)
     assert params == (
         "current_trade_key_fp",
@@ -279,7 +358,47 @@ def test_keys_accepted_ignores_stamp_fingerprints() -> None:
         "accepted_read_key_fp",
         "rotation_pending",
     )
-    assert "stamp" not in params
-    # Equal accepted keys stay accepted or not only from those inputs.
-    assert keys_accepted("new", "new", "new", "new", 0) is True
-    assert keys_accepted("new", "new", "new", "new", 1) is False
+    pairs = (
+        ("cur-trade", "cur-read", "cur-trade", "cur-read", 0, True),
+        ("cur-trade", "cur-read", "acc-trade", "cur-read", 0, False),
+        ("cur-trade", "cur-read", "cur-trade", "acc-read", 0, False),
+        ("acc-trade", "acc-read", "acc-trade", "acc-read", 0, True),
+        ("cur-trade", "cur-read", "acc-trade", "acc-read", 0, False),
+        ("cur-trade", "cur-read", "cur-trade", "cur-read", 1, False),
+        ("cur-trade", "cur-read", "acc-trade", "acc-read", 1, False),
+        ("cur-trade", "cur-read", "cur-trade", "cur-read", False, True),
+        ("cur-trade", "cur-read", "cur-trade", "cur-read", True, False),
+    )
+    for cur_t, cur_r, acc_t, acc_r, pending, expected in pairs:
+        assert keys_accepted(cur_t, cur_r, acc_t, acc_r, pending) is expected
+    with pytest.raises(TypeError):
+        keys_accepted(  # type: ignore[call-arg]
+            "cur-trade",
+            "cur-read",
+            "cur-trade",
+            "cur-read",
+            0,
+            stamp_trade_key_fp="stamp-trade",
+        )
+
+    def _forbidden(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("keys_accepted touched the database")
+
+    monkeypatch.setattr(sqlite3, "connect", _forbidden)
+    monkeypatch.setattr(ingest_db, "open_db", _forbidden)
+    monkeypatch.setattr(ingest_db, "connect", _forbidden)
+    if hasattr(identity_mod, "sqlite3"):
+        monkeypatch.setattr(identity_mod.sqlite3, "connect", _forbidden)
+    if hasattr(identity_mod, "connect"):
+        monkeypatch.setattr(identity_mod, "connect", _forbidden)
+    if hasattr(identity_mod, "open_db"):
+        monkeypatch.setattr(identity_mod, "open_db", _forbidden)
+    assert keys_accepted("cur-trade", "cur-read", "cur-trade", "cur-read", 0) is True
+
+    code = keys_accepted.__code__
+    names = set(code.co_names) | set(code.co_varnames)
+    assert not any("stamp" in name.lower() for name in names)
+    assert names.isdisjoint({"open_db", "connect", "execute", "sqlite3", "cursor"})
+    consts = " ".join(str(item) for item in code.co_consts).lower()
+    assert "assist_quick_identity" not in consts
+    assert "sqlite" not in consts

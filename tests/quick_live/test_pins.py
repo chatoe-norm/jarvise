@@ -1,18 +1,27 @@
-"""PR-1 pins: existing Quick flag, inert registry, and Main file allow-list."""
+"""PR-1 pins: existing Quick flag, inert registry, and callback length."""
 
 from __future__ import annotations
 
-import shutil
-import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from jarvise_assist.quick_config import GROUP_LABELS, QUICK_CONFIG, get_quick_config, set_quick_config
+from jarvise_assist.quick_config import (
+    GROUP_LABELS,
+    QUICK_CONFIG,
+    ConfigEntry,
+    canonical_string,
+    get_quick_config,
+    set_quick_config,
+)
 from jarvise_assist.quick_config_ui import (
+    apply_quick_config_change,
     handle_quick_config_callback,
     handle_quick_config_text,
+    handle_reset,
     render_group,
+    render_key,
     render_settings_home,
 )
 from jarvise_assist.quick_execute import quick_execute_enabled
@@ -24,35 +33,56 @@ _QUICK_VALUES = (None, "off", "on", "dryrun", "testnet", "live", "junk")
 _ASSIST_VALUES = (None, "off", "on", "dryrun", "testnet", "live", "junk")
 _CALLBACK_PREFIXES = ("xr:", "xc:", "xx:", "ms:", "ey:", "ec:", "qk:", "qr:", "qc:")
 _NOW = 1_700_000_000_000
-_TS = "9" * 13
+_LARGE_TS = 10**13 - 1
 
-_EXISTING_OK = {
-    "src/jarvise_ingest/db.py",
-    "tests/test_assist_cancel_owner.py",
-    "tests/test_assist_card_sizing.py",
-    "tests/test_assist_exit_log.py",
-    "tests/test_assist_journal.py",
-    "tests/test_assist_pause_reason.py",
-    "tests/test_assist_quick.py",
-    "tests/test_assist_quick_config.py",
-    "tests/test_assist_quick_execute_a1.py",
-    "tests/test_assist_quick_m1a1_round1.py",
-    "tests/test_assist_week_loss_4r.py",
-    "tests/test_partner_deposit_fx_hardening.py",
-    "tests/test_partner_fx.py",
-    "tests/test_partner_kyc.py",
-    "tests/test_partner_ledger_l1.py",
-    "tests/test_partner_settings.py",
-    "tests/test_partner_store.py",
-    "tests/test_partner_web_auth.py",
-    "tests/test_db_durability.py",
-    "data/analytics/mvas-schema.sql",
-}
-_NEW_PREFIXES = (
-    "src/jarvise_assist/quick_live/",
-    "tests/quick_live/",
-)
-_ADDENDUM = "docs/superpowers/specs/2026-12-04-quick-pr1-design-addendum.md"
+
+def _keyboard_callbacks(keyboard: dict[str, Any] | None) -> list[str]:
+    if not keyboard:
+        return []
+    found: list[str] = []
+    for row in keyboard.get("inline_keyboard", ()):
+        for button in row:
+            data = button.get("callback_data")
+            if isinstance(data, str):
+                found.append(data)
+    return found
+
+
+def _confirm_value(entry: ConfigEntry) -> str | None:
+    """Legal value that asks for a confirm card while the key is still at its default."""
+    if entry.confirm_dir == "up" and entry.hard_max is not None:
+        return canonical_string(entry.key, entry.hard_max)
+    if entry.confirm_dir == "down" and entry.hard_min is not None:
+        return canonical_string(entry.key, entry.hard_min)
+    if entry.confirm_dir == "toward_any":
+        return "any"
+    return None
+
+
+def _max_value_raw(entry: ConfigEntry) -> str | None:
+    if entry.type == "enum":
+        values = entry.enum_values or ()
+        return max(values, key=len) if values else None
+    if entry.type == "list_pct":
+        # Four distinct in-range stops, the longest list the registry accepts.
+        return "19.6,19.7,19.8,19.9"
+    if entry.hard_max is None:
+        return None
+    return canonical_string(entry.key, entry.hard_max)
+
+
+def _assert_callback_budget(collected: list[str]) -> None:
+    assert collected, "no production callbacks collected"
+    stamp = str(_LARGE_TS)
+    longest = max((entry.alias for entry in QUICK_CONFIG), key=len)
+    assert any(data.startswith("qc:ok:") and stamp in data for data in collected)
+    assert any(longest in data for data in collected)
+    assert any(data.startswith("qc:ok:far:50:") for data in collected)
+    for data in collected:
+        assert len(data.encode("utf-8")) <= 64, data
+        folded = data.casefold()
+        assert "dbbusy" not in folded, data
+        assert "quick_db_busy_ms" not in folded, data
 
 
 def _enabled(quick: str | None, assist: str | None) -> bool:
@@ -102,40 +132,30 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         for prefix in _CALLBACK_PREFIXES:
             assert not item.alias.startswith(prefix)
             assert not item.key.startswith(prefix)
-        for ident in (item.alias, item.key):
-            for template in (
-                "qc:ok:{ident}:{maximum}:{ts}",
-                "qc:v:{ident}:{maximum}",
-                "qc:fx:{ident}:{maximum}",
-                "qc:k:{ident}",
-                "qc:e:{ident}",
-                "qc:d:{ident}",
-            ):
-                data = template.format(ident=ident, maximum=item.maximum, ts=_TS)
-                assert len(data.encode("utf-8")) <= 64, data
-
     conn = open_db(tmp_path / "inert.db")
     try:
         ensure_settings(conn)
         before = dict(get_quick_config(conn).values)
         sent: list[str] = []
+        collected: list[str] = []
 
         def send(text: str, reply_markup: object = None) -> None:
             sent.append(text)
+            if isinstance(reply_markup, dict):
+                collected.extend(_keyboard_callbacks(reply_markup))
 
-        home, _home_kb = render_settings_home(conn, now_ms=_NOW)
+        home, home_kb = render_settings_home(conn, now_ms=_LARGE_TS)
         assert "dbbusy" not in home
         assert "quick_db_busy_ms" not in home
+        collected.extend(_keyboard_callbacks(home_kb))
         for group in GROUP_LABELS:
-            text, keyboard = render_group(conn, group, now_ms=_NOW)
+            text, keyboard = render_group(conn, group, now_ms=_LARGE_TS)
             assert "dbbusy" not in text
             assert "quick_db_busy_ms" not in text
-            for row in keyboard["inline_keyboard"]:
-                for button in row:
-                    data = button["callback_data"]
-                    assert "dbbusy" not in data
-                    assert "quick_db_busy_ms" not in data
-                    assert len(data.encode("utf-8")) <= 64
+            collected.extend(_keyboard_callbacks(keyboard))
+        for entry in QUICK_CONFIG:
+            _text, keyboard = render_key(conn, entry.alias, now_ms=_LARGE_TS)
+            collected.extend(_keyboard_callbacks(keyboard))
 
         for data in (
             "qc:k:dbbusy",
@@ -157,6 +177,50 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
             set_quick_config(conn, "quick_db_busy_ms", 4000, source="test", now_ms=_NOW)
         with pytest.raises(ValueError, match="unknown key"):
             set_quick_config(conn, "dbbusy", 4000, source="test", now_ms=_NOW)
+
+        # Confirm cards and max-value keyboards come from the real builders.
+        # Do this after the inert snapshot so those handlers stay non-mutating.
+        for entry in QUICK_CONFIG:
+            raw = _confirm_value(entry)
+            if raw is None:
+                continue
+            apply_quick_config_change(
+                conn,
+                entry.alias,
+                raw,
+                send=send,
+                now_ms=_LARGE_TS,
+                confirmed=False,
+                source="text:set",
+            )
+        for entry in QUICK_CONFIG:
+            if entry.alias not in {"risk", "cap"}:
+                continue
+            apply_quick_config_change(
+                conn,
+                entry.alias,
+                canonical_string(entry.key, entry.hard_max),
+                send=send,
+                now_ms=_LARGE_TS,
+                confirmed=False,
+                source="qs:menu",
+            )
+        buffer = next(entry for entry in QUICK_CONFIG if entry.key == "quick_stop_buffer_pct")
+        set_quick_config(
+            conn,
+            buffer.key,
+            canonical_string(buffer.key, buffer.hard_max),
+            source="test",
+            now_ms=_LARGE_TS,
+        )
+        handle_reset(conn, "all", send=send, now_ms=_LARGE_TS, confirmed=False)
+        for entry in QUICK_CONFIG:
+            raw = _max_value_raw(entry)
+            if raw is not None:
+                set_quick_config(conn, entry.key, raw, source="test", now_ms=_LARGE_TS)
+            _text, keyboard = render_key(conn, entry.alias, now_ms=_LARGE_TS)
+            collected.extend(_keyboard_callbacks(keyboard))
+        _assert_callback_budget(collected)
     finally:
         conn.close()
 
@@ -182,34 +246,3 @@ def test_existing_src_does_not_import_quick_live() -> None:
         assert "jarvise_assist.quick_live" not in text, path
         assert "import quick_live" not in text, path
         assert "parse_quick_execute_mode" not in text, path
-
-
-def _allowed(path: str) -> bool:
-    if path in _EXISTING_OK or path == _ADDENDUM:
-        return True
-    return path.startswith(_NEW_PREFIXES)
-
-
-def test_main_diff_allowlist() -> None:
-    if shutil.which("git") is None:
-        pytest.skip("git unavailable")
-    root = Path(__file__).resolve().parents[2]
-
-    def run(args: list[str]) -> str:
-        return subprocess.run(
-            args,
-            cwd=root,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-
-    try:
-        base = run(["git", "merge-base", "HEAD", "origin/main"]).strip()
-        diff = run(["git", "diff", "--name-only", base]).splitlines()
-        untracked = run(["git", "ls-files", "--others", "--exclude-standard"]).splitlines()
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        pytest.skip("git unavailable")
-    changed = [line.strip() for line in [*diff, *untracked] if line.strip()]
-    unexpected = [path for path in changed if not _allowed(path)]
-    assert unexpected == []

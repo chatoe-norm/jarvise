@@ -242,8 +242,13 @@ _TEXT_PKS = (
     ("assist_quick_heartbeat", "worker"),
 )
 
+# Flag REPLACE INTO assist_quick_attempt, including a quoted, backticked, or
+# bracketed name, any case, and newlines between the keywords. Also flag a
+# dynamic target in that position (`{`, `%s`, `?`, or `||`), because a helper
+# could resolve it to this table. REPLACE INTO of any other literal table is
+# not a hit: the placeholder has to sit where the table name goes, not in VALUES.
 _REPLACE_ATTEMPT = re.compile(
-    r"\b(?:INSERT\s+OR\s+REPLACE|REPLACE)\s+INTO\s+assist_quick_attempt\b",
+    r"""(?:INSERT\s+OR\s+)?REPLACE\s+INTO\s+(?:["'`\[]\s*assist_quick_attempt\b|assist_quick_attempt\b|["'`]\s*\|\||\{|%s|\?|\|\|)""",
     re.IGNORECASE,
 )
 
@@ -593,8 +598,43 @@ def test_attempt_delete_rejected_and_replace_needs_recursive_triggers(tmp_path: 
 
     root = Path(__file__).resolve().parents[2] / "src"
     for path in root.rglob("*.py"):
-        squashed = re.sub(r"\s+", " ", path.read_text(encoding="utf-8"))
-        assert _REPLACE_ATTEMPT.search(squashed) is None, path
+        # The pattern itself allows whitespace and newlines; do not pre-squash.
+        assert _REPLACE_ATTEMPT.search(path.read_text(encoding="utf-8")) is None, path
+
+
+def test_replace_attempt_pattern_samples() -> None:
+    positive = (
+        "REPLACE INTO assist_quick_attempt",
+        "insert or replace into assist_quick_attempt (attempt_id) values ('a')",
+        "INSERT\nOR\nREPLACE\nINTO\nassist_quick_attempt",
+        'INSERT OR REPLACE INTO "assist_quick_attempt"',
+        "REPLACE INTO `assist_quick_attempt`",
+        "REPLACE INTO [assist_quick_attempt]",
+        "REPLACE INTO {table}",
+        'sql = f"INSERT OR REPLACE INTO {name} VALUES (?)"',
+        "REPLACE INTO %s",
+        "REPLACE INTO ?",
+        'sql = "REPLACE INTO " || table_name',
+        "REPLACE INTO ' || table_name",
+        "RePlAcE iNtO ASSIST_QUICK_ATTEMPT",
+    )
+    negative = (
+        "INSERT INTO assist_quick_attempt",
+        "INSERT OR IGNORE INTO assist_quick_attempt",
+        "INSERT OR REPLACE INTO assist_quick_settings (id, risk_pct) VALUES (?, ?)",
+        "REPLACE INTO assist_quick_account",
+        "REPLACE INTO assist_quick_attempt_log",
+        'REPLACE INTO "assist_quick_attempt_log"',
+        "INSERT OR REPLACE / REPLACE on this table",
+        "UPDATE assist_quick_attempt SET state = 'SENT'",
+        "SELECT * FROM assist_quick_attempt",
+        'conn.execute("INSERT INTO assist_quick_attempt VALUES (?)")',
+        "",
+    )
+    for sample in positive:
+        assert _REPLACE_ATTEMPT.search(sample), sample
+    for sample in negative:
+        assert _REPLACE_ATTEMPT.search(sample) is None, sample
 
 
 def test_ledger_unique_exposure_and_realised(tmp_path: Path) -> None:
@@ -825,5 +865,246 @@ def test_watermark_and_rate_primary_keys(tmp_path: Path) -> None:
                 ) VALUES ('live', 'account', 'fp', 'ip_weight', 10, 2)
                 """
             )
+    finally:
+        conn.close()
+
+
+def _expect_check(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...] = (), *, match: str) -> None:
+    with pytest.raises(sqlite3.IntegrityError, match=match):
+        conn.execute(sql, params)
+
+
+def test_check_constraints_reject_invalid_rows(tmp_path: Path) -> None:
+    """Negative insert and update for CHECKs that the schema text test only names."""
+    conn = open_db(tmp_path / "checks.db")
+    try:
+        _insert_attempt(conn, attempt_id="rec", client_order_id="rec", state="RECORDED")
+        _insert_attempt(
+            conn,
+            attempt_id="term",
+            client_order_id="term",
+            state="TERMINAL",
+            terminal_outcome="FILLED",
+        )
+        _insert_attempt(
+            conn,
+            attempt_id="plan",
+            client_order_id="plan",
+            intent_id="plan-intent",
+            state="PLANNED",
+            planned_slot="sl0",
+        )
+
+        with pytest.raises(sqlite3.IntegrityError, match="TERMINAL"):
+            _insert_attempt(conn, attempt_id="term-bare", client_order_id="term-bare", state="TERMINAL")
+        with pytest.raises(sqlite3.IntegrityError, match="TERMINAL"):
+            _insert_attempt(
+                conn,
+                attempt_id="rec-out",
+                client_order_id="rec-out",
+                state="RECORDED",
+                terminal_outcome="FILLED",
+            )
+        _expect_check(
+            conn,
+            "UPDATE assist_quick_attempt SET state = 'TERMINAL' WHERE attempt_id = 'rec'",
+            match="TERMINAL",
+        )
+        _expect_check(
+            conn,
+            "UPDATE assist_quick_attempt SET terminal_outcome = 'CANCELED' WHERE attempt_id = 'rec'",
+            match="TERMINAL",
+        )
+        _expect_check(
+            conn,
+            "UPDATE assist_quick_attempt SET terminal_outcome = NULL WHERE attempt_id = 'term'",
+            match="TERMINAL",
+        )
+        _expect_check(
+            conn,
+            """
+            UPDATE assist_quick_attempt
+            SET state = 'RECORDED', terminal_outcome = 'FILLED'
+            WHERE attempt_id = 'term'
+            """,
+            match="TERMINAL",
+        )
+
+        with pytest.raises(sqlite3.IntegrityError, match="planned_slot"):
+            _insert_attempt(
+                conn,
+                attempt_id="plan-bad",
+                client_order_id="plan-bad",
+                intent_id="plan-bad",
+                state="PLANNED",
+            )
+        _expect_check(
+            conn,
+            "UPDATE assist_quick_attempt SET state = 'PLANNED' WHERE attempt_id = 'rec'",
+            match="planned_slot",
+        )
+        _expect_check(
+            conn,
+            "UPDATE assist_quick_attempt SET planned_slot = NULL WHERE attempt_id = 'plan'",
+            match="planned_slot",
+        )
+
+        with pytest.raises(sqlite3.IntegrityError, match="planned_used"):
+            _insert_attempt(
+                conn,
+                attempt_id="used-bad",
+                client_order_id="used-bad",
+                planned_used=1,
+            )
+        _expect_check(
+            conn,
+            "UPDATE assist_quick_attempt SET planned_used = 1 WHERE attempt_id = 'rec'",
+            match="planned_used",
+        )
+
+        conn.execute(
+            """
+            INSERT INTO assist_quick_identity (
+                intent_id, venue, account_fp, trade_key_fp, read_key_fp,
+                trade_key_id, read_key_id, credential_era, origin, cfg_version,
+                symbol, stamped_at_ms
+            ) VALUES ('id1', 'live', 'a', 'b', 'c', 'd', 'e', 0, 'quick', 1, 'BTCUSDT', 1)
+            """
+        )
+        _expect_check(
+            conn,
+            """
+            INSERT INTO assist_quick_identity (
+                intent_id, venue, account_fp, trade_key_fp, read_key_fp,
+                trade_key_id, read_key_id, credential_era, origin, cfg_version,
+                symbol, stamped_at_ms
+            ) VALUES ('id-bad', 'spot', 'a', 'b', 'c', 'd', 'e', 0, 'quick', 1, 'BTCUSDT', 1)
+            """,
+            match="venue",
+        )
+        _expect_check(
+            conn,
+            "UPDATE assist_quick_identity SET venue = 'spot' WHERE intent_id = 'id1'",
+            match="venue",
+        )
+
+        conn.execute(
+            """
+            INSERT INTO assist_quick_account (
+                venue, account_fp, fp_source, fp_scheme, trade_key_fp, read_key_fp, updated_at_ms
+            ) VALUES ('paper', 'a', 'label', 'jvq-acctfp-v1', 't', 'r', 1)
+            """
+        )
+        _expect_check(
+            conn,
+            """
+            INSERT INTO assist_quick_account (
+                venue, account_fp, fp_source, fp_scheme, trade_key_fp, read_key_fp, updated_at_ms
+            ) VALUES ('spot', 'a', 'label', 'jvq-acctfp-v1', 't', 'r', 1)
+            """,
+            match="venue",
+        )
+        _expect_check(
+            conn,
+            "UPDATE assist_quick_account SET venue = 'spot' WHERE venue = 'paper'",
+            match="venue",
+        )
+
+        with pytest.raises(sqlite3.IntegrityError, match="venue"):
+            _insert_attempt(conn, attempt_id="ven", client_order_id="ven", venue="spot")
+        _expect_check(
+            conn,
+            "UPDATE assist_quick_attempt SET venue = 'spot' WHERE attempt_id = 'rec'",
+            match="venue",
+        )
+
+        conn.execute("INSERT INTO assist_quick_event (kind, created_at_ms) VALUES ('note', 1)")
+        _expect_check(
+            conn,
+            "INSERT INTO assist_quick_event (kind, venue, created_at_ms) VALUES ('note', 'spot', 1)",
+            match="venue",
+        )
+
+        conn.execute(
+            """
+            INSERT INTO assist_quick_rate_state (
+                venue, scope, scope_id, kind, interval_s, updated_at_ms
+            ) VALUES ('demo', 'ip', 'edge', 'ip_weight', 10, 1)
+            """
+        )
+        _expect_check(
+            conn,
+            """
+            INSERT INTO assist_quick_rate_state (
+                venue, scope, scope_id, kind, interval_s, updated_at_ms
+            ) VALUES ('spot', 'ip', 'edge', 'ip_weight', 10, 1)
+            """,
+            match="venue",
+        )
+        _expect_check(
+            conn,
+            """
+            UPDATE assist_quick_rate_state
+            SET venue = 'spot'
+            WHERE venue = 'demo' AND scope = 'ip' AND scope_id = 'edge'
+            """,
+            match="venue",
+        )
+        for bad_interval in (0, -1):
+            _expect_check(
+                conn,
+                """
+                INSERT INTO assist_quick_rate_state (
+                    venue, scope, scope_id, kind, interval_s, updated_at_ms
+                ) VALUES ('live', 'ip', 'edge', 'ip_weight', ?, 1)
+                """,
+                (bad_interval,),
+                match="interval_s",
+            )
+            _expect_check(
+                conn,
+                """
+                UPDATE assist_quick_rate_state
+                SET interval_s = ?
+                WHERE venue = 'demo' AND scope = 'ip' AND scope_id = 'edge'
+                """,
+                (bad_interval,),
+                match="interval_s",
+            )
+
+        _insert_ledger(conn, source_id="venue-ok")
+        with pytest.raises(sqlite3.IntegrityError, match="venue"):
+            _insert_ledger(conn, source_id="venue-bad", venue="spot")
+        _expect_check(
+            conn,
+            "UPDATE assist_quick_ledger_entry SET venue = 'spot' WHERE source_id = 'venue-ok'",
+            match="venue",
+        )
+
+        conn.execute(
+            """
+            INSERT INTO assist_quick_ledger_watermark (
+                venue, account_fp, symbol, stream, updated_at_ms
+            ) VALUES ('live', 'fp', 'BTCUSDT', 'positions', 1)
+            """
+        )
+        _expect_check(
+            conn,
+            """
+            INSERT INTO assist_quick_ledger_watermark (
+                venue, account_fp, symbol, stream, updated_at_ms
+            ) VALUES ('spot', 'fp', 'BTCUSDT', 'positions', 1)
+            """,
+            match="venue",
+        )
+        _expect_check(
+            conn,
+            """
+            UPDATE assist_quick_ledger_watermark
+            SET venue = 'spot'
+            WHERE venue = 'live' AND account_fp = 'fp' AND symbol = 'BTCUSDT' AND stream = 'positions'
+            """,
+            match="venue",
+        )
     finally:
         conn.close()

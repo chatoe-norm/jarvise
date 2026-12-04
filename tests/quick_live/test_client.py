@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import socket
+import typing
 from decimal import Decimal
 from pathlib import Path
 
@@ -11,7 +13,7 @@ import pytest
 from tests.quick_live.fake_binance import FakeBinance
 
 from jarvise_assist.futures import FuturesPosition, SymbolFilters
-from jarvise_assist.quick_live.client import PaperAdapter, SignedWriteRefused
+from jarvise_assist.quick_live.client import PaperAdapter, QuickExecClient, SignedWriteRefused
 
 READS = (
     "position_risk",
@@ -143,6 +145,46 @@ def test_fake_binance_records_writes_without_network(monkeypatch: pytest.MonkeyP
         )
     ]
     assert fake.query_order_by_client_id(symbol="BTCUSDT", client_id="c1")["clientOrderId"] == "c1"
+
+
+def _accepts_quick_exec_client(client: QuickExecClient) -> None:
+    """A type checker rejects a client that does not satisfy QuickExecClient."""
+    del client
+
+
+def _public_methods(cls: type) -> dict[str, object]:
+    methods: dict[str, object] = {}
+    for klass in reversed(cls.__mro__):
+        for name, value in vars(klass).items():
+            if name.startswith("_") or not inspect.isfunction(value):
+                continue
+            methods[name] = value
+    return methods
+
+
+def _signature_shape(func: object) -> tuple[object, ...]:
+    signature = inspect.signature(func)  # type: ignore[arg-type]
+    hints = typing.get_type_hints(func)
+    params = tuple(
+        (name, param.kind, param.default, hints.get(name)) for name, param in signature.parameters.items()
+    )
+    return params, hints.get("return")
+
+
+def test_protocol_signatures_match() -> None:
+    adapter = PaperAdapter(FakeBinance())
+    fake = FakeBinance()
+    _accepts_quick_exec_client(adapter)
+    _accepts_quick_exec_client(fake)
+    protocol = _public_methods(QuickExecClient)
+    paper = _public_methods(PaperAdapter)
+    recorded = _public_methods(FakeBinance)
+    assert protocol
+    assert set(protocol) <= set(paper)
+    assert set(protocol) <= set(recorded)
+    for name, proto_fn in protocol.items():
+        assert _signature_shape(paper[name]) == _signature_shape(proto_fn), name
+        assert _signature_shape(recorded[name]) == _signature_shape(proto_fn), name
 
 
 def test_protocol_surface_and_no_binance_adapter() -> None:

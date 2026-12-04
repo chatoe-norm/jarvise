@@ -19,7 +19,8 @@ _KEY_TAG = b"jvq-keyfp-v1"
 _ACCOUNT_TAG = b"jvq-acctfp-v1"
 _FP_SOURCES = frozenset({"uid", "label"})
 _INT_FIELDS = frozenset({"credential_era", "cfg_version", "position_gen", "audit_degraded"})
-_ENTRY_INCREASE = frozenset({"entry", "increase"})
+_ACTION_CLASSES = frozenset({"entry", "increase", "protective"})
+_ENTRY_INCREASE = _ACTION_CLASSES - {"protective"}
 
 Decision = Literal["allow", "refuse"]
 
@@ -81,10 +82,18 @@ def rotation_policy(
 ) -> Decision:
     """Pure rotation decision. No I/O.
 
-    Rules, in order: a token era that is older or newer than ``current_era``
-    refuses; a pending rotation refuses ``entry`` and ``increase``; otherwise
-    allow. ``token_era`` is ``None`` for guard or worker actions.
+    ``action_class`` must be ``entry``, ``increase``, or ``protective``.
+    Any other value (including a different case, an empty string, or a
+    non-string) refuses first, before the era and pending rules, so a typo
+    cannot slip through while a rotation is pending.
+
+    For those three classes the rules are unchanged, in order: a token era
+    that is older or newer than ``current_era`` refuses; a pending rotation
+    refuses ``entry`` and ``increase``; otherwise allow. ``token_era`` is
+    ``None`` for guard or worker actions.
     """
+    if action_class not in _ACTION_CLASSES:
+        return "refuse"
     pending = _as_pending(rotation_pending)
     if token_era is not None and token_era != current_era:
         return "refuse"

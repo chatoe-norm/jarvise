@@ -7,7 +7,7 @@ Reads come from an injected provider and do not open a network connection.
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from jarvise_assist.futures import FuturesPosition, SymbolFilters
 
@@ -148,3 +148,10 @@ class PaperAdapter:
 
     def cancel_algo_by_client_id(self, *, symbol: str, client_algo_id: str) -> Any:
         return _refuse("cancel_algo_by_client_id")
+
+
+if TYPE_CHECKING:
+
+    def _paper_adapter_is_quick_exec_client(adapter: PaperAdapter) -> QuickExecClient:
+        """mypy sees this return. The function is not defined at runtime."""
+        return adapter
