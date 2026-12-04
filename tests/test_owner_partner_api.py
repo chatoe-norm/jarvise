@@ -329,9 +329,10 @@ def test_get_partner_spa_shell(client: TestClient, monkeypatch: Any, tmp_path: P
     (dist / "index.html").write_text("<!doctype html><title>Jarvise</title>", encoding="utf-8")
     (dist / "assets").mkdir()
     monkeypatch.setenv("JARVISE_WEB_DIST", str(dist))
-    # SPA shell uses global require_auth (open when unset is fine for this path).
+    # SPA shell uses global require_auth. The dev opt-out opens that gate only.
     monkeypatch.delenv("WEB_BASIC_AUTH_USER", raising=False)
     monkeypatch.delenv("WEB_BASIC_AUTH_PASSWORD", raising=False)
+    monkeypatch.setenv("WEB_BASIC_AUTH_DEV_OPEN", "1")
     resp = client.get("/partner")
     assert resp.status_code == 200
     assert "Jarvise" in resp.text

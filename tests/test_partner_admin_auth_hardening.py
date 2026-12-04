@@ -90,11 +90,13 @@ def test_admin_routes_404_through_the_tunnel(
 
 
 def test_admin_html_shell_keeps_require_auth(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The /admin page itself stays on app.require_auth (unchanged by this fix)."""
+    """The /admin page itself stays on app.require_auth and fails closed with that detail."""
     monkeypatch.delenv("WEB_BASIC_AUTH_USER", raising=False)
     monkeypatch.delenv("WEB_BASIC_AUTH_PASSWORD", raising=False)
+    monkeypatch.delenv("WEB_BASIC_AUTH_DEV_OPEN", raising=False)
     resp = TestClient(app).get("/admin")
-    assert resp.status_code != 503
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == "auth_not_configured"
 
 
 @pytest.mark.parametrize("origin", ("http://[", "null", ""))

@@ -224,11 +224,66 @@ def live_auth_gap() -> str | None:
     return None
 
 
-def require_auth(credentials: HTTPBasicCredentials | None = Depends(security)) -> None:
+_DEV_OPEN_VALUES = frozenset({"1", "true", "yes", "on"})
+_logged_auth_unconfigured = False
+_logged_auth_dev_open = False
+
+
+def _web_basic_credentials() -> tuple[str, str]:
     user = os.environ.get("WEB_BASIC_AUTH_USER") or ""
     password = os.environ.get("WEB_BASIC_AUTH_PASSWORD") or ""
-    if not user and not password:
+    return user, password
+
+
+def _web_auth_dev_open() -> bool:
+    raw = (os.environ.get("WEB_BASIC_AUTH_DEV_OPEN") or "").strip().lower()
+    return raw in _DEV_OPEN_VALUES
+
+
+def _warn_auth_unconfigured_once() -> None:
+    global _logged_auth_unconfigured
+    if _logged_auth_unconfigured:
         return
+    _logged_auth_unconfigured = True
+    logger.warning("web basic auth is not configured; denying the request")
+
+
+def _warn_auth_dev_open_once() -> None:
+    global _logged_auth_dev_open
+    if _logged_auth_dev_open:
+        return
+    _logged_auth_dev_open = True
+    logger.warning("WEB_BASIC_AUTH_DEV_OPEN is on; serving while basic auth is not configured")
+
+
+def _unconfigured_auth_open() -> bool:
+    """Dev opt-out opens only when both credentials are empty.
+
+    It never opens a half-filled config and never skips a fully configured pair.
+    """
+    user, password = _web_basic_credentials()
+    if user or password:
+        return False
+    if _web_auth_dev_open():
+        _warn_auth_dev_open_once()
+        return True
+    _warn_auth_unconfigured_once()
+    return False
+
+
+def require_auth(credentials: HTTPBasicCredentials | None = Depends(security)) -> None:
+    user, password = _web_basic_credentials()
+    both_empty = not user and not password
+    if not (user and password):
+        # Opt-out may open only when both are empty. One set credential stays 503.
+        if both_empty and _unconfigured_auth_open():
+            return
+        if not both_empty:
+            _warn_auth_unconfigured_once()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="auth_not_configured",
+        )
     if credentials is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -2085,17 +2140,27 @@ class _AssetsBasicAuth(StaticFiles):
     """StaticFiles cannot take Depends(); enforce the same Basic Auth on bundled assets."""
 
     async def __call__(self, scope, receive, send) -> None:  # type: ignore[override]
-        user = os.environ.get("WEB_BASIC_AUTH_USER") or ""
-        password = os.environ.get("WEB_BASIC_AUTH_PASSWORD") or ""
-        if (user or password) and scope.get("type") == "http":
-            headers = {
-                k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []
-            }
-            if not _basic_header_ok(headers.get("authorization"), user, password):
+        if scope.get("type") == "http":
+            user, password = _web_basic_credentials()
+            both_empty = not user and not password
+            if user and password:
+                headers = {
+                    k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []
+                }
+                if not _basic_header_ok(headers.get("authorization"), user, password):
+                    response = JSONResponse(
+                        {"detail": "Auth required"},
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        headers={"WWW-Authenticate": _BASIC_CHALLENGE["WWW-Authenticate"]},
+                    )
+                    await response(scope, receive, send)
+                    return
+            elif not (both_empty and _unconfigured_auth_open()):
+                if not both_empty:
+                    _warn_auth_unconfigured_once()
                 response = JSONResponse(
-                    {"detail": "Auth required"},
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    headers={"WWW-Authenticate": _BASIC_CHALLENGE["WWW-Authenticate"]},
+                    {"detail": "auth_not_configured"},
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 )
                 await response(scope, receive, send)
                 return

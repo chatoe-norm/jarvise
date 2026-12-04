@@ -246,3 +246,77 @@ def test_referer_fallback_when_origin_missing(client: TestClient) -> None:
     resp = client.post("/paper/metrics/persist", json={}, headers=headers)
     assert resp.status_code == 200
     assert resp.json().get("detail") != "csrf"
+
+
+def test_admin_write_sec_fetch_cross_site_is_csrf(client: TestClient) -> None:
+    resp = client.post(
+        "/api/admin/partner/command",
+        json={"cmd": "init"},
+        headers=_allow_headers(**{"Sec-Fetch-Site": "cross-site"}),
+    )
+    _assert_csrf(resp)
+
+
+def test_sec_fetch_site_cross_site_is_csrf_even_with_matching_origin(client: TestClient) -> None:
+    resp = client.post(
+        "/paper/metrics/persist",
+        json={},
+        headers=_allow_headers(**{"Sec-Fetch-Site": "cross-site"}),
+    )
+    _assert_csrf(resp)
+
+
+def test_sec_fetch_site_same_origin_with_matching_origin_passes(client: TestClient) -> None:
+    resp = client.post(
+        "/paper/metrics/persist",
+        json={},
+        headers=_allow_headers(**{"Sec-Fetch-Site": "same-origin"}),
+    )
+    assert resp.status_code == 200
+    assert resp.json().get("detail") != "csrf"
+
+
+def test_sec_fetch_site_none_with_matching_origin_passes(client: TestClient) -> None:
+    resp = client.post(
+        "/paper/metrics/persist",
+        json={},
+        headers=_allow_headers(**{"Sec-Fetch-Site": "none"}),
+    )
+    assert resp.status_code == 200
+    assert resp.json().get("detail") != "csrf"
+
+
+def test_sec_fetch_site_absent_with_matching_origin_passes(client: TestClient) -> None:
+    resp = client.post("/paper/metrics/persist", json={}, headers=_allow_headers())
+    assert resp.status_code == 200
+    assert resp.json().get("detail") != "csrf"
+
+
+@pytest.mark.parametrize("origin", [None, "http://evil.example"])
+def test_sec_fetch_site_absent_rejects_missing_or_mismatched_origin(
+    client: TestClient, origin: str | None
+) -> None:
+    headers = _allow_headers()
+    headers.pop("Sec-Fetch-Site", None)
+    if origin is None:
+        del headers["Origin"]
+    else:
+        headers["Origin"] = origin
+    resp = client.post("/paper/metrics/persist", json={}, headers=headers)
+    _assert_csrf(resp)
+
+
+def test_sec_fetch_site_same_site_still_checks_origin(client: TestClient) -> None:
+    allowed = client.post(
+        "/paper/metrics/persist",
+        json={},
+        headers=_allow_headers(**{"Sec-Fetch-Site": "same-site"}),
+    )
+    assert allowed.status_code == 200
+    assert allowed.json().get("detail") != "csrf"
+    blocked = client.post(
+        "/paper/metrics/persist",
+        json={},
+        headers=_allow_headers(Origin="http://evil.example", **{"Sec-Fetch-Site": "same-site"}),
+    )
+    _assert_csrf(blocked)

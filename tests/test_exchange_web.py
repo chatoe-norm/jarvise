@@ -1,12 +1,23 @@
+import base64
 from decimal import Decimal
 from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 from jarvise_exchange.models import SpotBalance, SyncResult, ValuationResult, ValuedBalance
 from jarvise_web.app import app
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _dashboard_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WEB_BASIC_AUTH_USER", "owner")
+    monkeypatch.setenv("WEB_BASIC_AUTH_PASSWORD", "pw")
+    monkeypatch.delenv("WEB_BASIC_AUTH_DEV_OPEN", raising=False)
+    token = base64.b64encode(b"owner:pw").decode()
+    client.headers["Authorization"] = f"Basic {token}"
 
 
 def test_exchange_api_hides_without_keys(monkeypatch):

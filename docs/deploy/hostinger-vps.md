@@ -65,7 +65,7 @@ Edit `.env`:
 - `OPENROUTER_API_KEY=sk-or-...`
 - `N8N_BASIC_AUTH_PASSWORD=` strong password
 - `FIRECRAWL_API_KEY=` if using Firecrawl RAG ingest
-- `WEB_BASIC_AUTH_USER` / `WEB_BASIC_AUTH_PASSWORD` optional second factor
+- `WEB_BASIC_AUTH_USER` and `WEB_BASIC_AUTH_PASSWORD` are both required for the dashboard and bundled assets. If either is empty the dashboard returns 503 `auth_not_configured`. Dev-only `WEB_BASIC_AUTH_DEV_OPEN` (default off) opens the dashboard only when both credentials are empty. It never opens a half-filled config and never skips a fully configured pair.
 - `TAILSCALE_IP=` output of `tailscale ip -4`
 
 ## 4. Start the stack
@@ -230,5 +230,5 @@ Set `JARVISE_BACKUP_DEST` in `/opt/jarvise/.env` for the off-box rsync copy. Det
 ## Hard rules
 
 - Paper mode only until live is explicitly gated elsewhere.
-- Tailscale is the perimeter; optional web basic auth is a second factor.
+- Tailscale is the perimeter. `WEB_BASIC_AUTH_USER` and `WEB_BASIC_AUTH_PASSWORD` are both required for the dashboard and bundled assets. If either is empty the dashboard returns 503 `auth_not_configured`. Dev-only `WEB_BASIC_AUTH_DEV_OPEN` (default off) opens the dashboard only when both credentials are empty. It never opens a half-filled config and never skips a fully configured pair.
 - Never publish Redis or Qdrant on `0.0.0.0`.

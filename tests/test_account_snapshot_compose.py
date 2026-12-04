@@ -33,11 +33,13 @@ _UNCHANGED = (
 )
 # Re-pinned for PR #434 (on main): web gains JARVISE_PARTNER_FX_SPREAD_BPS (deposit FX spread, default 0).
 # Re-pinned for fix/partner-admin-auth-hardening: web gains JARVISE_PARTNER_PUBLIC_HOST (empty = off).
-_UNCHANGED_SHA = "10480725c68e047369ff06b4b4f9073df7cbffbfc8c31480186dcc461c6a1fe0"
+# Re-pinned for fix/web-auth-fail-closed: web gains WEB_BASIC_AUTH_DEV_OPEN (empty = off).
+_UNCHANGED_SHA = "220488925fa2214e6b6ac0d56053fdbac43bdecad0389cf85b00bf268f28b2bc"
 # web and worker environment blocks (including the PR #434 FX env on main). Jobs is allowed to grow for the reader.
 # Jobs environment block on main 2da7575 (PR #441 base), without the reader lines this branch adds.
 _JOBS_BASE_ENV_SHA = "ef42af80c2309161c418cda62edd2a9a2f42a6ce351fda0794b9b671eeb855ad"
-_WEB_WORKER_ENV_SHA = "75ed56c05be7253f57cb5f661700538812810bb1f0867b87e2a5ccaf5f3c6060"
+# Re-pinned for fix/web-auth-fail-closed: web gains WEB_BASIC_AUTH_DEV_OPEN (empty = off).
+_WEB_WORKER_ENV_SHA = "46209bb03f336a04a3703ad6874c4a2b4f0fc01328ab28f9be3e699810628434"
 _JOBS_READER_EXPLICIT = {
     "HERMES_ACCOUNT_SNAPSHOT_READER_MODE": "off",
     "HERMES_ACCOUNT_SNAPSHOT_ALERTS_ON": "false",
