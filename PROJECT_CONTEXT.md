@@ -162,7 +162,7 @@ Per doctrine these are **context that lowers/raises confidence or vetoes**, neve
 - Spot MARKET POST allowlist only (`POST /api/v3/order`); trade keys `BINANCE_TRADE_*` distinct from read keys; wired from `approve_approval` when `JARVISE_LIVE_TRADING=true`; audits `live_orders`; no paper ledger mirror on live path; withdraw-scoped keys refused.
 - Kill-switch **flatten** (`flatten.py`): when live is **on** and kill-switch is known-engaged, cancel Jarvise’s own stops then MARKET SELL held spot (`jrv-f…`). Unreadable Redis never sells. **Dormant** while `JARVISE_LIVE_TRADING=false`. CLI `jarvise trade flatten [--dry-run]`. Approval-timeout venue flatten is still out of scope.
 
-**Web** (`src/jarvise_web/app.py` + `web/` SPA, FastAPI, port 8080, optional basic auth, Tailscale-bound in prod)
+**Web** (`src/jarvise_web/app.py` + `web/` SPA, FastAPI, port 8080, Tailscale-bound in prod). Basic auth is required for the dashboard and bundled assets: both `WEB_BASIC_AUTH_USER` and `WEB_BASIC_AUTH_PASSWORD` must be set. If either is empty the dashboard returns 503 `auth_not_configured`. Dev-only `WEB_BASIC_AUTH_DEV_OPEN` (default off) opens the dashboard only when both credentials are empty. It never opens a half-filled config and never skips a fully configured pair.
 - Command Dashboard: Home (approval-first KPIs), Paper (ledger + feedback card), Decisions, Exchange (RO balances), Ops (risk caps, Grafana link, kill-switch).
 - JSON: `GET /api/analysis`, `/api/paper`, `/api/paper/metrics`, `/api/status`, `/healthz`, `GET /metrics` (Prometheus text).
 - Legacy `/analytics` HTML may still exist for compatibility; SPA is the owner surface.

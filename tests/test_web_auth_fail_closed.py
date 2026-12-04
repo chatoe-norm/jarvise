@@ -56,6 +56,20 @@ def test_dev_open_serves_when_auth_unset(monkeypatch: pytest.MonkeyPatch, flag: 
     assert resp.status_code == 200
 
 
+@pytest.mark.parametrize(
+    ("user", "password"),
+    [("owner", ""), ("", "pw")],
+)
+def test_dev_open_half_filled_is_503(monkeypatch: pytest.MonkeyPatch, user: str, password: str) -> None:
+    _clear_auth(monkeypatch)
+    monkeypatch.setenv("WEB_BASIC_AUTH_DEV_OPEN", "1")
+    monkeypatch.setenv("WEB_BASIC_AUTH_USER", user)
+    monkeypatch.setenv("WEB_BASIC_AUTH_PASSWORD", password)
+    resp = TestClient(app).get("/api/status")
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == "auth_not_configured"
+
+
 def test_dev_open_false_stays_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_auth(monkeypatch)
     monkeypatch.setenv("WEB_BASIC_AUTH_DEV_OPEN", "false")
@@ -74,7 +88,7 @@ def test_healthz_stays_open_when_auth_unset(monkeypatch: pytest.MonkeyPatch) -> 
 def test_metrics_stays_open_when_auth_unset(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_auth(monkeypatch)
     resp = TestClient(app).get("/metrics")
-    assert resp.status_code != 503
+    assert resp.status_code == 200
 
 
 def test_dev_open_does_not_open_owner_api(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -94,12 +108,27 @@ def test_configured_auth_stays_401_when_dev_open(monkeypatch: pytest.MonkeyPatch
     assert anon.status_code == 401
     token = base64.b64encode(b"owner:pw").decode()
     authed = TestClient(app).get("/api/status", headers={"Authorization": f"Basic {token}"})
-    assert authed.status_code != 401
-    assert authed.status_code != 503
+    assert authed.status_code == 200
 
 
 def test_assets_unset_is_503(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     _clear_auth(monkeypatch)
+    resp = _asset_client(tmp_path).get("/app.js")
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == "auth_not_configured"
+
+
+@pytest.mark.parametrize(
+    ("user", "password"),
+    [("owner", ""), ("", "pw")],
+)
+def test_assets_dev_open_half_filled_is_503(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, user: str, password: str
+) -> None:
+    _clear_auth(monkeypatch)
+    monkeypatch.setenv("WEB_BASIC_AUTH_DEV_OPEN", "1")
+    monkeypatch.setenv("WEB_BASIC_AUTH_USER", user)
+    monkeypatch.setenv("WEB_BASIC_AUTH_PASSWORD", password)
     resp = _asset_client(tmp_path).get("/app.js")
     assert resp.status_code == 503
     assert resp.json()["detail"] == "auth_not_configured"

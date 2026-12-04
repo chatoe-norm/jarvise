@@ -257,7 +257,13 @@ def _warn_auth_dev_open_once() -> None:
 
 
 def _unconfigured_auth_open() -> bool:
-    """Dev opt-out re-opens only the unconfigured case. It never skips a set password."""
+    """Dev opt-out opens only when both credentials are empty.
+
+    It never opens a half-filled config and never skips a fully configured pair.
+    """
+    user, password = _web_basic_credentials()
+    if user or password:
+        return False
     if _web_auth_dev_open():
         _warn_auth_dev_open_once()
         return True
@@ -267,9 +273,13 @@ def _unconfigured_auth_open() -> bool:
 
 def require_auth(credentials: HTTPBasicCredentials | None = Depends(security)) -> None:
     user, password = _web_basic_credentials()
-    if not user or not password:
-        if _unconfigured_auth_open():
+    both_empty = not user and not password
+    if not (user and password):
+        # Opt-out may open only when both are empty. One set credential stays 503.
+        if both_empty and _unconfigured_auth_open():
             return
+        if not both_empty:
+            _warn_auth_unconfigured_once()
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="auth_not_configured",
@@ -2132,15 +2142,8 @@ class _AssetsBasicAuth(StaticFiles):
     async def __call__(self, scope, receive, send) -> None:  # type: ignore[override]
         if scope.get("type") == "http":
             user, password = _web_basic_credentials()
-            if not user or not password:
-                if not _unconfigured_auth_open():
-                    response = JSONResponse(
-                        {"detail": "auth_not_configured"},
-                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    )
-                    await response(scope, receive, send)
-                    return
-            else:
+            both_empty = not user and not password
+            if user and password:
                 headers = {
                     k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []
                 }
@@ -2152,6 +2155,15 @@ class _AssetsBasicAuth(StaticFiles):
                     )
                     await response(scope, receive, send)
                     return
+            elif not (both_empty and _unconfigured_auth_open()):
+                if not both_empty:
+                    _warn_auth_unconfigured_once()
+                response = JSONResponse(
+                    {"detail": "auth_not_configured"},
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+                await response(scope, receive, send)
+                return
         await super().__call__(scope, receive, send)
 
 
