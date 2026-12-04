@@ -339,6 +339,27 @@ def test_typed_command_text_is_unchanged() -> None:
     assert pa.parse_partner_command("p cv Bob") == {"cmd": "cv", "name": "Bob"}
 
 
+def test_p_dep_below_min_shows_live_floor_and_writes_no_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    conn = open_db(tmp_path / "dep_min.db")
+    _seed(conn, names=[("Bob", "100", "100")])
+    bob = [row for row in ps.list_partners(conn) if row["name"] == "Bob"][0]
+    # One confirmed deposit so the ledger is init and KYC is not required for Bob.
+    assert ps.apply_deposit(conn, str(bob["id"]), D("1"), D("201"), NOW)["ok"]
+    conn.execute("UPDATE partner_settings SET value = '70' WHERE key = 'min_deposit_usdt'")
+    conn.commit()
+    _patch_reads(monkeypatch, "261")
+    sent, send = _send_capture()
+    out = pa.dispatch_admin_command(conn, "p dep Bob 60", send=send, futures=object(), now_ms=NOW + 1)
+    assert out == {"ok": False, "reason": "below_min_deposit"}
+    assert sent[-1]["text"] == "ฝากขั้นต่ำ 70 USDT"
+    assert conn.execute("SELECT COUNT(*) AS n FROM partner_request").fetchone()["n"] == 0
+    assert "50" not in sent[-1]["text"]
+    conn.close()
+
+
 def test_two_line_p_limits_gets_one_line_reply_and_writes_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

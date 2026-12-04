@@ -130,7 +130,7 @@ _STORE_TH: dict[str, str] = {
     "bad_name": "ชื่อว่างไม่ได้",
     "nav_not_positive": "ยอดพอร์ตน้อยกว่าเงินฝาก — เงินเข้า futures wallet แล้วหรือยัง",
     "amount_not_positive": "จำนวนต้องมากกว่าศูนย์",
-    "below_min_deposit": "ฝากขั้นต่ำ 50 USDT",
+    "below_min_deposit": "ต่ำกว่ายอดฝากขั้นต่ำ",
     "request_pending": "มีรายการค้างอยู่",
     "request_not_pending": "รายการนี้ปิดไปแล้ว",
     "reason_short": "เหตุผลสั้นเกินไป (อย่างน้อย 10 ตัวอักษร)",
@@ -1540,7 +1540,10 @@ def _handle_dep(
                     reply_markup=_deposit_buttons(str(pending2["id"])),
                 )
                 return {"ok": False, "reason": "request_pending"}
-        send(thai_reason(reason))
+        if reason == "below_min_deposit":
+            send(f"ฝากขั้นต่ำ {ps.min_deposit_usdt(conn)} USDT")
+        else:
+            send(thai_reason(reason))
         return {"ok": False, "reason": reason}
 
     rid = str(created["request_id"])
