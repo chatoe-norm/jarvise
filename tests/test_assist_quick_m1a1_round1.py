@@ -473,7 +473,7 @@ def test_migration_34_adds_quick_card(tmp_path: Any) -> None:
     conn.commit()
     conn.close()
     conn = open_db(path)
-    assert schema_version(conn) == SCHEMA_VERSION == 47
+    assert schema_version(conn) == SCHEMA_VERSION == 48
     assert conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='assist_quick_card'"
     ).fetchone()
