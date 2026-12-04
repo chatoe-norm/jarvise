@@ -314,12 +314,24 @@ export function AdminPage() {
           break;
         }
         case "kyc": {
-          const [data, owner] = await Promise.all([api.adminPartnerKyc(), api.partnerOwnerOverview()]);
+          const [kycResult, ownerResult] = await Promise.allSettled([
+            api.adminPartnerKyc(),
+            api.partnerOwnerOverview(),
+          ]);
           if (stale()) return;
-          const status: Record<string, string> = {};
-          for (const row of owner.kyc) status[row.name] = row.status;
-          setPortfolioStatus(status);
-          setLoad({ tab: "kyc", data: data.rows });
+          if (ownerResult.status === "fulfilled") {
+            const status: Record<string, string> = {};
+            for (const row of ownerResult.value.kyc) status[row.name] = row.status;
+            setPortfolioStatus(status);
+          } else {
+            setPortfolioStatus({});
+          }
+          if (kycResult.status === "rejected") {
+            throw kycResult.reason instanceof Error
+              ? kycResult.reason
+              : new Error("อ่านข้อมูลไม่ได้");
+          }
+          setLoad({ tab: "kyc", data: kycResult.value.rows });
           break;
         }
         case "verify": {
