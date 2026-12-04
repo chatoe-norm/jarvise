@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import os
 import sqlite3
 import subprocess
@@ -232,6 +233,62 @@ def test_covered_while_watch_is_open_is_dangerous_and_pause_does_not_clear_it(tm
     assert danger == 1
     assert covered == 1
     assert sizeable == 1
+    assert paused == 1
+    assert pause_reason == "streak"
+    assert x4 == "unset"
+
+
+def _pause_log_messages(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "jarvise_assist.account_shadow" and record.levelno >= logging.WARNING
+    ]
+
+
+def test_inactive_pause_is_not_logged(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    folder = _book(tmp_path)
+    settings = _shadow_settings(tmp_path, folder)
+    market, view = _fresh_view()
+    caplog.set_level("WARNING", logger="jarvise_assist.account_shadow")
+    observe_account_shadow(
+        _conn(),
+        now_ms=NOW,
+        positions=(_Pos(),),
+        coverage_by_symbol={"BTCUSDT": "full"},
+        watch_ready=True,
+        settings=settings,
+        market=market,
+        views=(view,),
+    )
+    messages = _pause_log_messages(caplog)
+    assert messages == []
+    _reason, _open, _agree, _danger, _covered, _sizeable, _ex, _unknown, paused, pause_reason, x4 = _runs(
+        _shadow_db(tmp_path)
+    )[0]
+    assert (paused, pause_reason, x4) == (0, "", "unset")
+
+
+def test_pause_in_force_is_logged_once(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    folder = _book(tmp_path)
+    settings = _shadow_settings(tmp_path, folder)
+    market, view = _fresh_view()
+    caplog.set_level("WARNING", logger="jarvise_assist.account_shadow")
+    observe_account_shadow(
+        _conn(paused_until=NOW + 60_000, pause_reason="streak"),
+        now_ms=NOW,
+        positions=(_Pos(coverage="none"),),
+        coverage_by_symbol={"BTCUSDT": "none"},
+        watch_ready=True,
+        settings=settings,
+        market=market,
+        views=(view,),
+    )
+    messages = _pause_log_messages(caplog)
+    assert messages == ["account_shadow pause_in_force reason=streak"]
+    _reason, _open, _agree, _danger, _covered, _sizeable, _ex, _unknown, paused, pause_reason, x4 = _runs(
+        _shadow_db(tmp_path)
+    )[0]
     assert paused == 1
     assert pause_reason == "streak"
     assert x4 == "unset"

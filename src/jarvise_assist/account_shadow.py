@@ -333,11 +333,8 @@ def _observe(
     if _budget_stop(deadline):
         return
     pause_active, pause_reason = _pause(conn, snapshot_ms)
-    logger.warning(
-        "account_shadow reason=pause pause_active=%s pause_reason=%s x4_mode=unset",
-        pause_active,
-        pause_reason,
-    )
+    if pause_active:
+        logger.warning("account_shadow pause_in_force reason=%s", pause_reason)
     rel = catalog_float(settings, "ACCOUNT_SNAPSHOT_QTY_REL_TOL")
     abs_tol = catalog_float(settings, "ACCOUNT_SNAPSHOT_QTY_ABS_TOL")
     compared = _empty_compare()
