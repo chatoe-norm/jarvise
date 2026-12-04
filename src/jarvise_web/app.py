@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
-from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
@@ -99,6 +99,7 @@ from jarvise_risk import (
 )
 from jarvise_trade import live_trading_enabled
 from jarvise_web.admin_partner_api import router as admin_partner_router
+from jarvise_web.csrf import require_admin_csrf
 from jarvise_web.outcomes import derive_outcome, empty_outcome_summary, summarize_outcomes
 from jarvise_web.partner_admin_api import _BASIC_CHALLENGE, _ct_equal
 from jarvise_web.partner_admin_api import router as partner_admin_router
@@ -250,6 +251,56 @@ def wants_json(request: Request) -> bool:
     if "application/json" in accept:
         return True
     return (request.query_params.get("format") or "").lower() == "json"
+
+
+def _json_field_missing(key: str) -> HTTPException:
+    return HTTPException(
+        status_code=422,
+        detail=[
+            {
+                "type": "missing",
+                "loc": ["body", key],
+                "msg": "Field required",
+                "input": None,
+            }
+        ],
+    )
+
+
+async def _read_json_object(request: Request) -> dict[str, Any]:
+    """JSON object body. An empty body counts as {} so a no-payload POST still runs."""
+    raw = await request.body()
+    if not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid JSON body") from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=422, detail="JSON object required")
+    return parsed
+
+
+def _json_required_str(body: dict[str, Any], key: str) -> str:
+    if key not in body or body[key] is None:
+        raise _json_field_missing(key)
+    return str(body[key])
+
+
+def _json_optional_str(body: dict[str, Any], key: str, default: str) -> str:
+    if key not in body or body[key] is None:
+        return default
+    return str(body[key])
+
+
+def _json_flag(body: dict[str, Any], key: str, *, default: bool = False) -> bool:
+    """Accept a JSON boolean or the old form strings (true/on/1/yes)."""
+    if key not in body or body[key] is None:
+        return default
+    raw = body[key]
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() in {"1", "true", "on", "yes"}
 
 
 def parse_status_payload(raw: str) -> Any:
@@ -839,16 +890,12 @@ def api_paper_metrics(_: None = Depends(require_auth)) -> dict[str, Any]:
 async def api_paper_ev_gate_reset(
     request: Request,
     _: None = Depends(require_auth),
+    _csrf: None = Depends(require_admin_csrf),
 ) -> dict[str, Any]:
     """Clear the EV-gate latch. The body must include confirm=true."""
-    confirmed = False
-    reason = ""
-    ct = request.headers.get("content-type", "")
-    if "application/json" in ct:
-        body = await request.json()
-        if isinstance(body, dict):
-            confirmed = body.get("confirm") is True
-            reason = str(body.get("reason") or "")
+    body = await _read_json_object(request)
+    confirmed = body.get("confirm") is True
+    reason = str(body.get("reason") or "")
     if not confirmed:
         raise HTTPException(status_code=400, detail="confirm=true is required")
     path = db_path()
@@ -1141,10 +1188,12 @@ def _sync_market_symbols(symbols: list[str], path: Path, timeframe: str, htf: st
 @app.post("/api/universe/add")
 async def api_universe_add(
     request: Request,
-    symbol: str = Form(...),
-    asset_class: str = Form("crypto"),
     _: None = Depends(require_auth),
+    _csrf: None = Depends(require_admin_csrf),
 ) -> Any:
+    body = await _read_json_object(request)
+    symbol = _json_required_str(body, "symbol")
+    asset_class = _json_optional_str(body, "asset_class", "crypto")
     sym = symbol.strip().upper()
     if not sym or len(sym) < 3 or not sym.isalnum():
         raise HTTPException(status_code=400, detail="Invalid symbol format")
@@ -1188,9 +1237,11 @@ async def api_universe_add(
 @app.post("/api/universe/sync")
 async def api_universe_sync(
     request: Request,
-    symbol: str | None = Form(None),
     _: None = Depends(require_auth),
+    _csrf: None = Depends(require_admin_csrf),
 ) -> Any:
+    body = await _read_json_object(request)
+    symbol = _json_optional_str(body, "symbol", "")
     path = db_path()
     if not path.exists():
         raise HTTPException(status_code=404, detail="Database not found")
@@ -1230,6 +1281,7 @@ async def api_universe_sync(
 async def api_rag_sync(
     request: Request,
     _: None = Depends(require_auth),
+    _csrf: None = Depends(require_admin_csrf),
 ) -> Any:
     jobs_url = os.environ.get("JARVISE_JOBS_URL") or "http://jobs:8090"
     headers = jobs_auth_headers()
@@ -1315,9 +1367,11 @@ async def api_doctrine_query(
 @app.post("/api/universe/remove")
 async def api_universe_remove(
     request: Request,
-    symbol: str = Form(...),
     _: None = Depends(require_auth),
+    _csrf: None = Depends(require_admin_csrf),
 ) -> Any:
+    body = await _read_json_object(request)
+    symbol = _json_required_str(body, "symbol")
     sym = symbol.strip().upper()
     if not sym:
         raise HTTPException(status_code=400, detail="Symbol required")
@@ -1342,10 +1396,11 @@ async def api_universe_remove(
 @app.post("/api/universe/reset")
 async def api_universe_reset(
     request: Request,
-    preset: str = Form("paper_liquid"),
     _: None = Depends(require_auth),
+    _csrf: None = Depends(require_admin_csrf),
 ) -> Any:
-    preset = preset.strip().lower()
+    body = await _read_json_object(request)
+    preset = _json_optional_str(body, "preset", "paper_liquid").strip().lower()
     if preset not in (PAPER_CORE, PAPER_LIQUID):
         raise HTTPException(status_code=400, detail=f"Unsupported preset {preset}")
     path = db_path()
@@ -1399,29 +1454,22 @@ async def api_openclaw_model_routing(_: None = Depends(require_auth)) -> Any:
 async def api_paper_auto_decide_save_config(
     request: Request,
     _: None = Depends(require_auth),
+    _csrf: None = Depends(require_admin_csrf),
 ) -> Any:
     enabled_val: bool | None = None
     risk_val: float | None = None
-    ct = request.headers.get("content-type", "")
-    if "application/json" in ct:
-        body = await request.json()
-        if isinstance(body, dict):
-            if "enabled" in body:
-                enabled_val = bool(body["enabled"])
-            if "max_risk_per_trade_pct" in body and body["max_risk_per_trade_pct"] is not None:
-                try:
-                    risk_val = float(body["max_risk_per_trade_pct"])
-                except (ValueError, TypeError):
-                    pass
-    else:
-        form = await request.form()
-        if "enabled" in form:
-            enabled_val = str(form["enabled"]).lower() in {"1", "true", "on"}
-        if "max_risk_per_trade_pct" in form:
-            try:
-                risk_val = float(str(form["max_risk_per_trade_pct"]))
-            except (ValueError, TypeError):
-                pass
+    body = await _read_json_object(request)
+    if "enabled" in body:
+        raw_enabled = body["enabled"]
+        if isinstance(raw_enabled, str):
+            enabled_val = raw_enabled.strip().lower() in {"1", "true", "on"}
+        else:
+            enabled_val = bool(raw_enabled)
+    if "max_risk_per_trade_pct" in body and body["max_risk_per_trade_pct"] is not None:
+        try:
+            risk_val = float(body["max_risk_per_trade_pct"])
+        except (ValueError, TypeError):
+            pass
 
     if enabled_val is not None:
         set_paper_auto_decide_enabled(enabled_val)
@@ -1443,6 +1491,7 @@ async def api_paper_auto_decide_save_config(
 async def api_paper_auto_decide_run(
     request: Request,
     _: None = Depends(require_auth),
+    _csrf: None = Depends(require_admin_csrf),
 ) -> Any:
     jobs_url = os.environ.get("JARVISE_JOBS_URL") or "http://jobs:8090"
     headers = jobs_auth_headers()
@@ -1477,16 +1526,9 @@ def api_risk_caps_get(_: None = Depends(require_auth)) -> dict[str, Any]:
 async def api_risk_caps_save(
     request: Request,
     _: None = Depends(require_auth),
+    _csrf: None = Depends(require_admin_csrf),
 ) -> Any:
-    updates: dict[str, Any] = {}
-    ct = request.headers.get("content-type", "")
-    if "application/json" in ct:
-        body = await request.json()
-        if isinstance(body, dict):
-            updates = body
-    else:
-        form = await request.form()
-        updates = dict(form)
+    updates = await _read_json_object(request)
 
     parsed, field_errors = validate_risk_cap_updates(updates)
     if field_errors:
@@ -1513,16 +1555,10 @@ async def api_risk_caps_save(
 async def api_pipeline_run(
     request: Request,
     _: None = Depends(require_auth),
+    _csrf: None = Depends(require_admin_csrf),
 ) -> Any:
-    job_name = ""
-    ct = request.headers.get("content-type", "")
-    if "application/json" in ct:
-        body = await request.json()
-        if isinstance(body, dict):
-            job_name = str(body.get("job") or "").strip()
-    else:
-        form = await request.form()
-        job_name = str(form.get("job") or "").strip()
+    body = await _read_json_object(request)
+    job_name = str(body.get("job") or "").strip()
 
     job_route_map = {
         "ingest": "/jobs/ingest",
@@ -1596,6 +1632,7 @@ async def api_pipeline_run(
 async def api_ingest_health_run(
     request: Request,
     _: None = Depends(require_auth),
+    _csrf: None = Depends(require_admin_csrf),
 ) -> Any:
     jobs_url = os.environ.get("JARVISE_JOBS_URL") or "http://jobs:8090"
     token = os.environ.get("JARVISE_JOBS_TOKEN") or ""
@@ -1629,28 +1666,19 @@ async def api_ingest_health_run(
 async def api_ingest_backfill(
     request: Request,
     _: None = Depends(require_auth),
+    _csrf: None = Depends(require_admin_csrf),
 ) -> Any:
     symbols: list[str] = []
     timeframe = ""
     since = ""
-    ct = request.headers.get("content-type", "")
-    if "application/json" in ct:
-        body = await request.json()
-        if isinstance(body, dict):
-            raw_syms = body.get("symbols")
-            if isinstance(raw_syms, list):
-                symbols = [str(s).strip().upper() for s in raw_syms if str(s).strip()]
-            elif isinstance(raw_syms, str) and raw_syms.strip():
-                symbols = [s.strip().upper() for s in raw_syms.split(",") if s.strip()]
-            timeframe = str(body.get("timeframe") or "").strip()
-            since = str(body.get("since") or "").strip()
-    else:
-        form = await request.form()
-        raw_syms = form.get("symbols")
-        if raw_syms:
-            symbols = [s.strip().upper() for s in str(raw_syms).split(",") if s.strip()]
-        timeframe = str(form.get("timeframe") or "").strip()
-        since = str(form.get("since") or "").strip()
+    body = await _read_json_object(request)
+    raw_syms = body.get("symbols")
+    if isinstance(raw_syms, list):
+        symbols = [str(s).strip().upper() for s in raw_syms if str(s).strip()]
+    elif isinstance(raw_syms, str) and raw_syms.strip():
+        symbols = [s.strip().upper() for s in raw_syms.split(",") if s.strip()]
+    timeframe = str(body.get("timeframe") or "").strip()
+    since = str(body.get("since") or "").strip()
 
     path = db_path()
     if not path.exists():
@@ -1775,6 +1803,7 @@ def api_observability_preview(
 async def api_observability_persist(
     request: Request,
     _: None = Depends(require_auth),
+    _csrf: None = Depends(require_admin_csrf),
 ) -> Any:
     path = db_path()
     report: dict[str, Any] | None = None
@@ -1794,10 +1823,12 @@ async def api_observability_persist(
 @app.post("/kill-switch")
 async def set_kill_switch(
     request: Request,
-    state: str = Form(...),
-    reason: str = Form(""),
     _: None = Depends(require_auth),
+    _csrf: None = Depends(require_admin_csrf),
 ) -> Any:
+    body = await _read_json_object(request)
+    state = _json_required_str(body, "state")
+    reason = _json_optional_str(body, "reason", "")
     gap = live_auth_gap()
     if gap:
         if wants_json(request):
@@ -1830,11 +1861,12 @@ async def set_kill_switch(
 @app.post("/api/notify/quiet")
 async def api_notify_quiet(
     request: Request,
-    enabled: str = Form("false"),
     _: None = Depends(require_auth),
+    _csrf: None = Depends(require_admin_csrf),
 ) -> Any:
     """Toggle quiet mode. Pending alerts wait; critical alerts still send."""
-    on = enabled.strip().lower() in {"1", "true", "on", "yes"}
+    body = await _read_json_object(request)
+    on = _json_flag(body, "enabled", default=False)
     try:
         set_quiet_mode(on)
     except Exception as exc:  # noqa: BLE001
@@ -1868,12 +1900,14 @@ def _log_owner_kill_switch(*, kind: str, reason: str | None, payload: dict[str, 
 @app.post("/approvals/approve")
 async def approvals_approve(
     request: Request,
-    id: str = Form(...),
     _: None = Depends(require_auth),
+    _csrf: None = Depends(require_admin_csrf),
 ) -> Any:
+    body = await _read_json_object(request)
+    approval_id = _json_required_str(body, "id")
     gap = live_auth_gap()
     if gap:
-        detail = {"ok": False, "error": gap, "id": id}
+        detail = {"ok": False, "error": gap, "id": approval_id}
         if wants_json(request):
             return JSONResponse(detail, status_code=403)
         raise HTTPException(status_code=403, detail=gap)
@@ -1884,18 +1918,18 @@ async def approvals_approve(
             "ok": False,
             "error": f"kill_switch unreadable ({ks.get('error') or 'redis'}); approve blocked",
             "kill_switch_state": ks,
-            "id": id,
+            "id": approval_id,
         }
         if wants_json(request):
             return JSONResponse(detail, status_code=503)
         return RedirectResponse("/", status_code=303)
     conn = open_db(db_path())
     try:
-        result = approve_approval(conn, id, kill_switch=bool(ks["engaged"]))
+        result = approve_approval(conn, approval_id, kill_switch=bool(ks["engaged"]))
     finally:
         conn.close()
     if wants_json(request):
-        payload = result if isinstance(result, dict) else {"id": id}
+        payload = result if isinstance(result, dict) else {"id": approval_id}
         ok = bool(payload.get("ok", True))
         body = {"ok": ok, "error": None if ok else payload.get("error"), "result": payload}
         # 409 so the dashboard can never show a refused approve as a success.
@@ -1906,17 +1940,19 @@ async def approvals_approve(
 @app.post("/approvals/reject")
 async def approvals_reject(
     request: Request,
-    id: str = Form(...),
     _: None = Depends(require_auth),
+    _csrf: None = Depends(require_admin_csrf),
 ) -> Any:
+    body = await _read_json_object(request)
+    approval_id = _json_required_str(body, "id")
     conn = open_db(db_path())
     try:
-        result = reject_approval(conn, id, reason="ui")
+        result = reject_approval(conn, approval_id, reason="ui")
     finally:
         conn.close()
     if wants_json(request):
         ok = bool(result.get("ok"))
-        body = {"ok": ok, "id": id, "error": None if ok else result.get("error")}
+        body = {"ok": ok, "id": approval_id, "error": None if ok else result.get("error")}
         return JSONResponse(body, status_code=200 if ok else 409)
     return RedirectResponse("/", status_code=303)
 
@@ -1924,9 +1960,11 @@ async def approvals_reject(
 @app.post("/paper/close")
 async def paper_close(
     request: Request,
-    symbol: str = Form(...),
     _: None = Depends(require_auth),
+    _csrf: None = Depends(require_admin_csrf),
 ) -> Any:
+    body = await _read_json_object(request)
+    symbol = _json_required_str(body, "symbol")
     if live_trading_enabled():
         detail = {"ok": False, "error": "live_trading_enabled", "symbol": symbol}
         if wants_json(request):
@@ -1950,6 +1988,7 @@ async def paper_close(
 async def paper_metrics_persist(
     request: Request,
     _: None = Depends(require_auth),
+    _csrf: None = Depends(require_admin_csrf),
 ) -> Any:
     path = db_path()
     report: dict[str, Any] | None = None

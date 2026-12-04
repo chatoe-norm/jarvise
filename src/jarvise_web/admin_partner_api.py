@@ -13,7 +13,7 @@ import time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
@@ -27,6 +27,7 @@ from jarvise_assist.futures import build_futures_client
 from jarvise_assist.partner_value import AccountValue, AccountValueError
 from jarvise_ingest.db import BUSY_TIMEOUT_MS, SCHEMA_VERSION, open_db, schema_version
 from jarvise_notify.telegram import edit_message, send_message
+from jarvise_web.csrf import require_admin_csrf
 from jarvise_web.partner_admin_api import require_owner
 
 logger = logging.getLogger(__name__)
@@ -47,28 +48,10 @@ def _require_auth(request: Request) -> None:
     require_owner(request)
 
 
-def _host_matches(source: str, host: str) -> bool:
-    try:
-        netloc = urlparse(source).netloc.lower()
-    except ValueError:  # e.g. "http://[" is never same-origin
-        return False
-    return bool(netloc) and netloc == host
-
-
 def _require_write(request: Request) -> None:
     """Owner gate first (404/503/401), then the admin CSRF checks (403)."""
     _require_auth(request)
-    if (request.headers.get("x-jarvise-admin") or "").strip() != "1":
-        raise HTTPException(status_code=403, detail="csrf")
-    ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
-    if ctype != "application/json":
-        raise HTTPException(status_code=403, detail="csrf")
-    host = (request.headers.get("host") or "").strip().lower()
-    origin = request.headers.get("origin")
-    referer = request.headers.get("referer")
-    source = origin if origin else referer
-    if not host or not source or not _host_matches(source, host):
-        raise HTTPException(status_code=403, detail="csrf")
+    require_admin_csrf(request)
 
 
 def _db_path() -> Path:

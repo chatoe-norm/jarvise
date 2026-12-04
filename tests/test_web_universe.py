@@ -2,6 +2,7 @@
 
 import pytest
 from fastapi.testclient import TestClient
+from tests.web_csrf import ops_csrf_headers
 
 from jarvise_ingest.db import open_db
 from jarvise_ingest.universe import seed_named_universe
@@ -17,6 +18,10 @@ def client(tmp_path, monkeypatch):
 
     monkeypatch.setenv("JARVISE_DB", str(db_file))
     monkeypatch.setenv("JARVISE_PAPER_UNIVERSE", "paper_liquid")
+    monkeypatch.setattr(
+        "jarvise_web.app._sync_market_symbols",
+        lambda symbols, path, timeframe, htf: {"synced": list(symbols), "warnings": [], "failed": []},
+    )
     return TestClient(app)
 
 
@@ -43,8 +48,8 @@ def test_api_universe_add_and_remove(client):
     # Add ADAUSDT
     resp = client.post(
         "/api/universe/add",
-        data={"symbol": "ADAUSDT", "asset_class": "crypto"},
-        headers={"accept": "application/json"},
+        json={"symbol": "ADAUSDT", "asset_class": "crypto"},
+        headers=ops_csrf_headers({"accept": "application/json"}),
     )
     assert resp.status_code == 200
     data = resp.json()
@@ -58,8 +63,8 @@ def test_api_universe_add_and_remove(client):
     # Remove ADAUSDT
     rem_resp = client.post(
         "/api/universe/remove",
-        data={"symbol": "ADAUSDT"},
-        headers={"accept": "application/json"},
+        json={"symbol": "ADAUSDT"},
+        headers=ops_csrf_headers({"accept": "application/json"}),
     )
     assert rem_resp.status_code == 200
     assert "ADAUSDT" not in rem_resp.json()["active_symbols"]
@@ -68,7 +73,9 @@ def test_api_universe_add_and_remove(client):
 def test_api_universe_removed_preset_symbol_stays_removed(client):
     """GET /api/universe re-seeds the preset; a removed member must not come back."""
     rem = client.post(
-        "/api/universe/remove", data={"symbol": "BNBUSDT"}, headers={"accept": "application/json"}
+        "/api/universe/remove",
+        json={"symbol": "BNBUSDT"},
+        headers=ops_csrf_headers({"accept": "application/json"}),
     )
     assert "BNBUSDT" not in rem.json()["active_symbols"]
     again = client.get("/api/universe").json()
@@ -78,8 +85,8 @@ def test_api_universe_removed_preset_symbol_stays_removed(client):
 def test_api_universe_reset(client):
     resp = client.post(
         "/api/universe/reset",
-        data={"preset": "paper_core"},
-        headers={"accept": "application/json"},
+        json={"preset": "paper_core"},
+        headers=ops_csrf_headers({"accept": "application/json"}),
     )
     assert resp.status_code == 200
     body = resp.json()
