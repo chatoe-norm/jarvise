@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useState, type ReactNode } from "react";
-import { Navigate, Route, Routes } from "react-router-dom";
+import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { AppShell } from "@/components/layout/AppShell";
 import { api, type DashboardPayload } from "@/lib/api";
 import { HomePage } from "@/pages/HomePage";
@@ -10,8 +10,12 @@ const PaperPage = lazy(() => import("@/pages/PaperPage").then((m) => ({ default:
 const DecisionsPage = lazy(() => import("@/pages/DecisionsPage").then((m) => ({ default: m.DecisionsPage })));
 const ExchangePage = lazy(() => import("@/pages/ExchangePage").then((m) => ({ default: m.ExchangePage })));
 const OpsPage = lazy(() => import("@/pages/OpsPage").then((m) => ({ default: m.OpsPage })));
-const PartnerPage = lazy(() => import("@/pages/PartnerPage").then((m) => ({ default: m.PartnerPage })));
 const AdminPage = lazy(() => import("@/pages/AdminPage").then((m) => ({ default: m.AdminPage })));
+
+function LegacyAdminRedirect() {
+  const { hash } = useLocation();
+  return <Navigate to={{ pathname: "/partner", hash }} replace />;
+}
 
 function PageLoad({ children }: { children: ReactNode }) {
   return (
@@ -81,9 +85,9 @@ export default function App() {
         <Route path="/paper" element={<PageLoad><PaperPage onPositionsChanged={() => void refresh()} /></PageLoad>} />
         <Route path="/decisions" element={<PageLoad><DecisionsPage /></PageLoad>} />
         <Route path="/exchange" element={<PageLoad><ExchangePage dashboard={dash} /></PageLoad>} />
-        <Route path="/partner" element={<PageLoad><PartnerPage /></PageLoad>} />
+        <Route path="/partner" element={<PageLoad><AdminPage /></PageLoad>} />
         <Route path="/ops" element={<PageLoad><OpsPage onStatusChange={() => void refresh()} /></PageLoad>} />
-        <Route path="/admin" element={<PageLoad><AdminPage /></PageLoad>} />
+        <Route path="/admin" element={<LegacyAdminRedirect />} />
         <Route path="/analytics" element={<Navigate to="/" replace />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>

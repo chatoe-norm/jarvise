@@ -44,6 +44,9 @@ describe("defaultAdminTab", () => {
   it("reads the hash and falls back to overview", () => {
     assert.equal(defaultAdminTab("#due"), "due");
     assert.equal(defaultAdminTab("KYC"), "kyc");
+    assert.equal(defaultAdminTab("#accounts"), "accounts");
+    assert.equal(defaultAdminTab("#commands"), "commands");
+    assert.equal(defaultAdminTab("#settings"), "settings");
     assert.equal(defaultAdminTab("#nope"), "overview");
     assert.equal(defaultAdminTab(""), "overview");
   });
@@ -51,7 +54,7 @@ describe("defaultAdminTab", () => {
   it("keeps the Thai tab order", () => {
     assert.deepEqual(
       ADMIN_TABS.map((tab) => tab.label),
-      ["ภาพรวม", "ค้างจ่าย", "ปิดแล้ว", "KYC", "ตรวจสมุด"],
+      ["ภาพรวม", "บัญชีเว็บ", "ค้างจ่าย", "ปิดแล้ว", "KYC", "ตรวจสมุด", "คำสั่งจากเว็บ", "ตั้งค่า"],
     );
   });
 });
@@ -76,7 +79,7 @@ describe("overview banners", () => {
   it("polls the overview every 5 minutes because each read runs a Binance transfer audit", () => {
     assert.equal(ADMIN_OVERVIEW_POLL_MS, 300_000);
     assert.equal(adminPollMs("overview"), 300_000);
-    for (const tab of ["due", "closed", "kyc", "verify"] as const) {
+    for (const tab of ["accounts", "due", "closed", "kyc", "verify", "commands", "settings"] as const) {
       assert.equal(adminPollMs(tab), 30_000);
     }
   });

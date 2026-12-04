@@ -1,6 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api } from "@/lib/api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  api,
+  PartnerApprovalConflictError,
+  type PartnerOwnerOverview,
+  type PartnerWebAccount,
+} from "@/lib/api";
+import { ActionMenu } from "@/components/ui/action-menu";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useConfirm } from "@/components/ui/confirm-dialog";
+import { DataTable } from "@/components/ui/data-table";
+import { dueMenuActions, partnerMenuEntries, webApprovalActions } from "@/lib/partnerMenus";
 import {
   adminPollMs,
   refreshOnVisible,
@@ -34,7 +44,7 @@ import {
   type AdminVerify,
   type AdminWebCommand,
 } from "@/lib/adminPartner";
-import { cn } from "@/lib/utils";
+import { cn, formatDecisionStamp } from "@/lib/utils";
 
 type Load =
   | { tab: "overview"; data: AdminOverview }
@@ -237,6 +247,11 @@ export function AdminPage() {
   );
   const [load, setLoad] = useState<Load | null>(null);
   const [commands, setCommands] = useState<AdminWebCommand[]>([]);
+  const [commandsReady, setCommandsReady] = useState(false);
+  const [accounts, setAccounts] = useState<PartnerOwnerOverview | null>(null);
+  const [accountsFailed, setAccountsFailed] = useState(false);
+  const [portfolioStatus, setPortfolioStatus] = useState<Record<string, string>>({});
+  const [shareTarget, setShareTarget] = useState<{ name: string; bps: number | undefined } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -256,38 +271,84 @@ export function AdminPage() {
     const stale = () => !gate.current.isCurrent(token, active, activeTab.current);
     // Stamp at start: a failing overview still ran the server-side audit.
     if (active === "overview") lastOverviewAt.current = Date.now();
+    if (active === "settings") {
+      if (!stale()) {
+        setLoading(false);
+        setError(null);
+      }
+      return;
+    }
     setLoading(true);
     try {
-      const commandRows = api.adminPartnerCommands();
-      if (active === "overview") {
-        const [data, listed] = await Promise.all([api.adminPartnerOverview(), commandRows]);
-        if (stale()) return;
-        setLoad({ tab: "overview", data });
-        setCommands(listed.rows);
-      } else if (active === "due") {
-        const [data, listed] = await Promise.all([api.adminPartnerDue(), commandRows]);
-        if (stale()) return;
-        setLoad({ tab: "due", data: data.rows });
-        setCommands(listed.rows);
-      } else if (active === "closed") {
-        const [data, listed] = await Promise.all([api.adminPartnerClosed(), commandRows]);
-        if (stale()) return;
-        setLoad({ tab: "closed", data: data.rows });
-        setCommands(listed.rows);
-      } else if (active === "kyc") {
-        const [data, listed] = await Promise.all([api.adminPartnerKyc(), commandRows]);
-        if (stale()) return;
-        setLoad({ tab: "kyc", data: data.rows });
-        setCommands(listed.rows);
-      } else {
-        const [data, listed] = await Promise.all([api.adminPartnerVerify(), commandRows]);
-        if (stale()) return;
-        setLoad({ tab: "verify", data });
-        setCommands(listed.rows);
+      switch (active) {
+        case "accounts": {
+          const data = await api.partnerOwnerOverview();
+          if (stale()) return;
+          setAccounts(data);
+          setAccountsFailed(false);
+          break;
+        }
+        case "commands": {
+          const listed = await api.adminPartnerCommands();
+          if (stale()) return;
+          setCommands(listed.rows);
+          setCommandsReady(true);
+          break;
+        }
+        case "overview": {
+          const data = await api.adminPartnerOverview();
+          if (stale()) return;
+          setLoad({ tab: "overview", data });
+          break;
+        }
+        case "due": {
+          const data = await api.adminPartnerDue();
+          if (stale()) return;
+          setLoad({ tab: "due", data: data.rows });
+          break;
+        }
+        case "closed": {
+          const data = await api.adminPartnerClosed();
+          if (stale()) return;
+          setLoad({ tab: "closed", data: data.rows });
+          break;
+        }
+        case "kyc": {
+          const [kycResult, ownerResult] = await Promise.allSettled([
+            api.adminPartnerKyc(),
+            api.partnerOwnerOverview(),
+          ]);
+          if (stale()) return;
+          if (ownerResult.status === "fulfilled") {
+            const status: Record<string, string> = {};
+            for (const row of ownerResult.value.kyc) status[row.name] = row.status;
+            setPortfolioStatus(status);
+          } else {
+            setPortfolioStatus({});
+          }
+          if (kycResult.status === "rejected") {
+            throw kycResult.reason instanceof Error
+              ? kycResult.reason
+              : new Error("อ่านข้อมูลไม่ได้");
+          }
+          setLoad({ tab: "kyc", data: kycResult.value.rows });
+          break;
+        }
+        case "verify": {
+          const data = await api.adminPartnerVerify();
+          if (stale()) return;
+          setLoad({ tab: "verify", data });
+          break;
+        }
+        default: {
+          const _never: never = active;
+          return _never;
+        }
       }
       setError(null);
     } catch (err) {
       if (stale()) return;
+      if (active === "accounts") setAccountsFailed(true);
       setError(err instanceof Error ? err.message : "อ่านข้อมูลไม่ได้");
     } finally {
       if (!stale()) setLoading(false);
@@ -295,7 +356,11 @@ export function AdminPage() {
   }, []);
 
   useEffect(() => {
-    const onHash = () => setTab(defaultAdminTab(window.location.hash));
+    const onHash = () => {
+      const next = defaultAdminTab(window.location.hash);
+      if (next !== activeTab.current) setLoading(true);
+      setTab(next);
+    };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
@@ -326,6 +391,7 @@ export function AdminPage() {
   function choose(next: AdminTabId) {
     const url = `${window.location.pathname}${window.location.search}#${next}`;
     window.history.replaceState(null, "", url);
+    if (next !== tab) setLoading(true);
     setTab(next);
   }
 
@@ -372,8 +438,15 @@ export function AdminPage() {
     }
   }
 
+  const tabReady =
+    tab === "settings" ||
+    (tab === "accounts" && accounts != null) ||
+    (tab === "commands" && commandsReady) ||
+    load?.tab === tab;
+  const showLoading = loading && !tabReady;
+
   return (
-    <div className="mx-auto flex max-w-5xl flex-col gap-4">
+    <div className="mx-auto flex max-w-7xl flex-col gap-4">
       <header>
         <h1 className="text-lg font-semibold text-[var(--color-foreground)]">พาร์ทเนอร์</h1>
         <p className="text-sm text-[var(--color-muted)]">ทุกการบันทึกต้องกดยืนยันใน Telegram</p>
@@ -405,29 +478,41 @@ export function AdminPage() {
           {expiresAt != null ? ` · เหลือ ${countdownLabel(expiresAt, now)}` : ""}
         </p>
       ) : null}
-      {error ? (
+      {error && tab !== "accounts" ? (
         <p className="rounded-lg border border-[var(--color-danger)]/40 bg-[var(--color-danger)]/10 px-3 py-2 text-sm text-[var(--color-danger)]">
           {error}
         </p>
       ) : null}
-      {loading && load?.tab !== tab ? <p className="text-sm text-[var(--color-muted)]">กำลังโหลด…</p> : null}
+      {showLoading ? <p className="text-sm text-[var(--color-muted)]">กำลังโหลด…</p> : null}
       {tab === "overview" && load?.tab === "overview" ? (
-        <Overview
-          data={load.data}
-          onDraft={setDraft}
-          busy={busy}
-          onCommand={(body) => {
-            void postCommand(body);
-          }}
+        <Overview data={load.data} onDraft={setDraft} onShare={setShareTarget} />
+      ) : null}
+      {tab === "accounts" && !showLoading ? (
+        <Accounts
+          data={accounts}
+          failed={accountsFailed}
+          error={error}
+          loading={loading}
+          onRefresh={() => refresh("accounts")}
         />
       ) : null}
       {tab === "due" && load?.tab === "due" ? (
         <Due rows={load.data} busy={busy} onDraft={setDraft} onResend={(id) => void resend(id)} />
       ) : null}
       {tab === "closed" && load?.tab === "closed" ? <Closed rows={load.data} /> : null}
-      {tab === "kyc" && load?.tab === "kyc" ? <Kyc rows={load.data} /> : null}
+      {tab === "kyc" && load?.tab === "kyc" ? (
+        <Kyc rows={load.data} statusByName={portfolioStatus} />
+      ) : null}
       {tab === "verify" && load?.tab === "verify" ? <Verify data={load.data} /> : null}
-      <CommandList rows={commands} />
+      {tab === "commands" && commandsReady ? <CommandList rows={commands} /> : null}
+      {tab === "settings" ? (
+        <ShareSettings
+          busy={busy}
+          onCommand={(body) => {
+            void postCommand(body);
+          }}
+        />
+      ) : null}
       {draft ? (
         <CommandDialog
           draft={draft}
@@ -435,6 +520,17 @@ export function AdminPage() {
           onChange={setDraft}
           onClose={() => setDraft(null)}
           onSubmit={() => void submit()}
+        />
+      ) : null}
+      {shareTarget ? (
+        <ShareDialog
+          name={shareTarget.name}
+          bps={shareTarget.bps}
+          busy={busy}
+          onClose={() => setShareTarget(null)}
+          onCommand={(body) => {
+            void postCommand(body);
+          }}
         />
       ) : null}
     </div>
@@ -677,16 +773,248 @@ function PartnerShare({
   );
 }
 
+function approvalBadge(status: string): { label: string; variant: "ok" | "danger" | "outline" | "muted" } {
+  if (status === "approved") return { label: "อนุมัติแล้ว", variant: "ok" };
+  if (status === "rejected") return { label: "ปฏิเสธ", variant: "danger" };
+  if (status === "pending") return { label: "รออนุมัติ", variant: "outline" };
+  return { label: status || "—", variant: "muted" };
+}
+
+function Accounts({
+  data,
+  failed,
+  error,
+  loading,
+  onRefresh,
+}: {
+  data: PartnerOwnerOverview | null;
+  failed: boolean;
+  error: string | null;
+  loading: boolean;
+  onRefresh: () => Promise<void>;
+}) {
+  const [query, setQuery] = useState("");
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const { confirm, dialog } = useConfirm();
+  const accounts = useMemo(() => {
+    const rows = data?.web_accounts ?? [];
+    const q = query.trim().toLowerCase();
+    if (!q) return rows;
+    return rows.filter((row) => {
+      const hay = [row.display_name, row.email ?? "", row.partner_id, row.ledger_name ?? "", row.approval_status]
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [data?.web_accounts, query]);
+  const pending = useMemo(
+    () => (data?.web_accounts ?? []).filter((row) => row.approval_status === "pending"),
+    [data?.web_accounts],
+  );
+
+  async function setApproval(row: PartnerWebAccount, status: "approved" | "rejected") {
+    const label = row.display_name || row.partner_id;
+    const ok = await confirm(
+      status === "approved"
+        ? {
+            title: `อนุมัติ ${label}?`,
+            body: "บัญชีเว็บจะฝาก/ถอน/KYC ได้หลังอนุมัติ — ใช้ฟังก์ชันเดียวกับปุ่ม Telegram",
+            confirmLabel: "อนุมัติ",
+          }
+        : {
+            title: `ปฏิเสธ ${label}?`,
+            body: "บัญชีจะเข้าไม่ได้สำหรับเงินและ KYC จนกว่าจะอนุมัติใหม่",
+            confirmLabel: "ปฏิเสธ",
+            tone: "danger",
+          },
+    );
+    if (!ok) return;
+    setBusyId(row.partner_id);
+    setActionError(null);
+    try {
+      await api.partnerSetWebApproval(row.partner_id, status, row.approval_status);
+      await onRefresh();
+    } catch (err) {
+      if (err instanceof PartnerApprovalConflictError) {
+        await onRefresh();
+        const current = err.approvalStatus
+          ? `สถานะปัจจุบัน: ${approvalBadge(err.approvalStatus).label}`
+          : err.message;
+        setActionError(current);
+      } else {
+        setActionError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  const emptyAccountsLabel = query.trim() ? "ไม่พบที่ตรงกับคำค้น" : "ยังไม่มีบัญชีเว็บ";
+
+  if (!data && !failed) {
+    return <p className="text-sm text-[var(--color-muted)]">กำลังโหลด…</p>;
+  }
+
+  return (
+    <div className="flex flex-col gap-3">
+      {dialog}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="text-sm text-[var(--color-muted)]">อนุมัติบัญชีเว็บ — ยืนยันเงินยังอยู่ที่ Telegram</p>
+        <Button type="button" variant="outline" size="sm" onClick={onRefresh} disabled={loading}>
+          {loading ? "กำลังโหลด…" : "รีเฟรช"}
+        </Button>
+      </div>
+      {error || actionError ? (
+        <div className="space-y-1 rounded-lg border border-[var(--color-danger)]/40 bg-[var(--color-danger)]/10 px-3 py-2 text-sm text-[var(--color-danger)]">
+          {error ? <p>{error}</p> : null}
+          {actionError ? <p>{actionError}</p> : null}
+          {failed && data ? (
+            <p className="text-xs">
+              โหลดข้อมูลล่าสุดไม่สำเร็จ — ข้อมูลที่แสดงอาจไม่เป็นปัจจุบัน และปุ่มอนุมัติ/ปฏิเสธถูกปิดไว้จนกว่าจะรีเฟรชสำเร็จ
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+      {failed && !data ? (
+        <p className="text-sm text-[var(--color-muted)]">
+          ยังโหลดข้อมูล Partner ไม่ได้ จึงไม่แสดงตัวเลข — กดรีเฟรชเมื่อแก้ปัญหาแล้ว
+        </p>
+      ) : null}
+      {data?.note_th ? <p className="text-sm text-[var(--color-muted)]">{data.note_th}</p> : null}
+      {failed && !data ? null : (
+        <>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Stat label="รออนุมัติเว็บ" value={data ? String(pending.length) : "—"} />
+            <Stat label="บัญชีเว็บทั้งหมด" value={data ? String(data.web_accounts.length) : "—"} />
+          </div>
+          <div className="flex justify-end">
+            <input
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="ค้นชื่อ / id"
+              className="h-9 w-full max-w-[14rem] rounded-md border border-[var(--color-border)] bg-transparent px-3 text-sm"
+            />
+          </div>
+          <DataTable
+            columns={[
+              {
+                id: "name",
+                header: "ชื่อ",
+                cell: (row) => (
+                  <div>
+                    <div className="font-medium">{row.display_name || "—"}</div>
+                    <div className="text-xs text-[var(--color-muted)]">{row.partner_id}</div>
+                    {row.email ? <div className="text-xs text-[var(--color-muted)]">{row.email}</div> : null}
+                    {row.has_line || row.has_google ? (
+                      <div className="text-xs text-[var(--color-muted)]">
+                        เชื่อมแล้ว:{" "}
+                        {[row.has_line ? "LINE" : "", row.has_google ? "Google" : ""].filter(Boolean).join(" · ")}
+                      </div>
+                    ) : null}
+                  </div>
+                ),
+              },
+              {
+                id: "status",
+                header: "สถานะ",
+                cell: (row) => {
+                  const badge = approvalBadge(row.approval_status);
+                  return <Badge variant={badge.variant}>{badge.label}</Badge>;
+                },
+              },
+              {
+                id: "created",
+                header: "สมัคร",
+                numeric: true,
+                cell: (row) => {
+                  const stamp = formatDecisionStamp(row.created_at_ms);
+                  return (
+                    <div className="text-xs">
+                      <div>{stamp.date}</div>
+                      <div className="text-[var(--color-muted)]">{stamp.time}</div>
+                    </div>
+                  );
+                },
+              },
+              {
+                id: "actions",
+                header: "การทำงาน",
+                cell: (row) => {
+                  const locked = busyId === row.partner_id || failed;
+                  const actions = webApprovalActions(row.approval_status, locked);
+                  if (actions.length === 0) return <span className="text-xs text-[var(--color-muted)]">—</span>;
+                  return (
+                    <ActionMenu
+                      items={actions.map((action) => ({
+                        label: action.label,
+                        disabled: action.disabled,
+                        onSelect: () => void setApproval(row, action.status),
+                      }))}
+                    />
+                  );
+                },
+              },
+            ]}
+            rows={accounts}
+            rowKey={(row) => row.partner_id}
+            emptyText={emptyAccountsLabel}
+            pageResetKey={query}
+          />
+        </>
+      )}
+    </div>
+  );
+}
+
+function ShareDialog({
+  name,
+  bps,
+  busy,
+  onCommand,
+  onClose,
+}: {
+  name: string;
+  bps: number | undefined;
+  busy: boolean;
+  onCommand: (body: AdminCommandBody) => void;
+  onClose: () => void;
+}) {
+  return (
+    <div
+      className="fixed inset-0 z-[70] flex items-end bg-black/70 backdrop-blur-sm sm:items-center sm:justify-center sm:p-4"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="partner-share-title"
+        className="max-h-[90vh] w-full overflow-y-auto rounded-t-2xl border border-[var(--color-border)] bg-[var(--color-card)] p-5 shadow-2xl sm:max-w-md sm:rounded-xl"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <h2 id="partner-share-title" className="text-base font-semibold">
+          ตั้งส่วนแบ่ง
+        </h2>
+        <p className="mt-1 text-xs text-[var(--color-muted)]">{name} · ส่งไปให้กดยืนยันใน Telegram</p>
+        <PartnerShare name={name} bps={bps} busy={busy} onCommand={onCommand} />
+        <div className="mt-4 flex justify-end">
+          <Button type="button" variant="outline" onClick={onClose}>
+            ปิด
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function Overview({
   data,
   onDraft,
-  onCommand,
-  busy,
+  onShare,
 }: {
   data: AdminOverview;
   onDraft: (draft: Draft) => void;
-  onCommand: (body: AdminCommandBody) => void;
-  busy: boolean;
+  onShare: (target: { name: string; bps: number | undefined }) => void;
 }) {
   const failed = accountBanner(data);
   const warning = warningBanner(data);
@@ -732,62 +1060,83 @@ function Overview({
           <Stat label="ค้างจ่าย" value={data.due == null ? "—" : fmtUsdt(data.due)} />
         </div>
       ) : null}
-      <ShareSettings busy={busy} onCommand={onCommand} />
-      <div className="flex flex-col gap-2">
-        {data.partners.map((row) => (
-          <article
-            key={row.id}
-            className="rounded-xl border border-[var(--color-border)] bg-[var(--color-card)] p-3"
-          >
-            <h2 className="text-sm font-semibold">
-              {row.name}
-              {row.bound ? <span className="ml-2 text-xs font-normal text-[var(--color-muted)]">TG</span> : null}
-            </h2>
-            <p className="mt-1 text-xs text-[var(--color-muted)]">
-              เข้าร่วม {fmtBangkok(row.joined_ms)} · หน่วย {fmtUnits(row.units)} · ส่วนแบ่ง {row.share} · ทุน{" "}
-              {fmtUsdt(row.cost)}
-            </p>
-            <p className="mt-1 text-sm">
-              {stateMark(showMoney ? row.state : null)} มูลค่า {partnerMoney(row.value, showMoney)} · กำไร{" "}
-              {partnerMoney(row.profit, showMoney)} · ค่าธรรมเนียมถ้าปิด {partnerMoney(row.fee_if_closed, showMoney)}
-            </p>
-            <p className="mt-1 text-xs text-[var(--color-muted)]">
-              ค่าธรรมเนียม {feeShareLabel(row.fee_bps, row.fee_source)}
-            </p>
-            {row.fee_source === "admin" ? null : (
-              <PartnerShare name={row.name} bps={row.fee_bps} busy={busy} onCommand={onCommand} />
-            )}
-            <div className="mt-2 flex flex-wrap gap-2">
-              <Button type="button" size="sm" variant="outline" onClick={() => onDraft({ kind: "dep", name: row.name, amount: "" })}>
-                ฝาก
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => onDraft({ kind: "cost", name: row.name, new_cost: "", reason: "" })}
-              >
-                ปรับทุน
-              </Button>
-              <Button type="button" size="sm" variant="outline" onClick={() => onDraft({ kind: "invite", name: row.name })}>
-                เชิญ
-              </Button>
-              <Button type="button" size="sm" variant="outline" onClick={() => onDraft({ kind: "unbind", name: row.name })}>
-                ยกเลิกผูก
-              </Button>
-              <Button type="button" size="sm" variant="outline" onClick={() => onDraft({ kind: "cv", name: row.name })}>
-                ทบกำไร
-              </Button>
-              <Button type="button" size="sm" variant="outline" onClick={() => onDraft({ kind: "wd", name: row.name })}>
-                ถอนกำไร
-              </Button>
-              <Button type="button" size="sm" variant="outline" onClick={() => onDraft({ kind: "close", name: row.name })}>
-                ปิดพอร์ต
-              </Button>
-            </div>
-          </article>
-        ))}
-      </div>
+      <DataTable
+        columns={[
+          {
+            id: "name",
+            header: "ชื่อ",
+            cell: (row) => (
+              <div className="font-medium">
+                {row.name}
+                {row.bound ? <span className="ml-2 text-xs font-normal text-[var(--color-muted)]">TG</span> : null}
+                {row.fee_source === "admin" ? (
+                  <span className="ml-2 text-xs font-normal text-[var(--color-muted)]">แอดมิน</span>
+                ) : null}
+              </div>
+            ),
+          },
+          {
+            id: "joined",
+            header: "เข้าร่วม",
+            numeric: true,
+            cell: (row) => fmtBangkok(row.joined_ms),
+          },
+          {
+            id: "units",
+            header: "หน่วย",
+            numeric: true,
+            cell: (row) => (
+              <div>
+                <div>{fmtUnits(row.units)}</div>
+                <div className="text-xs text-[var(--color-muted)]">สัดส่วน {row.share}</div>
+              </div>
+            ),
+          },
+          { id: "cost", header: "ทุน", numeric: true, cell: (row) => fmtUsdt(row.cost) },
+          {
+            id: "value",
+            header: "มูลค่า",
+            numeric: true,
+            cell: (row) => `${stateMark(showMoney ? row.state : null)} ${partnerMoney(row.value, showMoney)}`,
+          },
+          {
+            id: "profit",
+            header: "กำไร",
+            numeric: true,
+            cell: (row) => partnerMoney(row.profit, showMoney),
+          },
+          {
+            id: "fee",
+            header: "ค่าธรรมเนียมถ้าปิด",
+            numeric: true,
+            cell: (row) => partnerMoney(row.fee_if_closed, showMoney),
+          },
+          {
+            id: "share",
+            header: "ส่วนแบ่ง",
+            cell: (row) => feeShareLabel(row.fee_bps, row.fee_source),
+          },
+          {
+            id: "actions",
+            header: "",
+            cell: (row) => (
+              <ActionMenu
+                items={partnerMenuEntries(row.name, row.fee_source).map((entry) => ({
+                  label: entry.label,
+                  onSelect: () => {
+                    if (entry.draft.kind === "share") onShare({ name: row.name, bps: row.fee_bps });
+                    else onDraft(entry.draft);
+                  },
+                }))}
+              />
+            ),
+          },
+        ]}
+        rows={data.partners}
+        rowKey={(row) => row.id}
+        emptyText="ยังไม่มีพาร์ทเนอร์"
+        pageResetKey="overview"
+      />
       <p className="text-xs text-[var(--color-muted)]">
         รายการค้าง {data.pending_count}
         {data.awaiting_thb > 0 ? ` · รอบันทึกเงินบาท ${data.awaiting_thb}` : ""}
@@ -817,127 +1166,129 @@ function Due({
   onDraft: (draft: Draft) => void;
   onResend: (requestId: string) => void;
 }) {
-  if (rows.length === 0) return <p className="text-sm text-[var(--color-muted)]">ไม่มีรายการค้าง</p>;
+  const items = rows.map((row, index) => ({
+    ...row,
+    key: `${row.section}-${row.name}-${row.request_id ?? index}`,
+  }));
   return (
-    <div className="flex flex-col gap-2">
-      {rows.map((row, index) => (
-        <article
-          key={`${row.section}-${row.name}-${row.request_id ?? index}`}
-          className="rounded-xl border border-[var(--color-border)] bg-[var(--color-card)] p-3"
-        >
-          <p className="text-xs text-[var(--color-muted)]">{sectionLabel(row.section)}</p>
-          <h2 className="text-sm font-semibold">
-            {row.name} · {row.kind_label}
-          </h2>
-          <p className="mt-1 font-mono text-sm">{row.amount == null ? "—" : `${fmtUsdt(row.amount)} USDT`}</p>
-          <p className="text-xs text-[var(--color-muted)]">
-            อายุ {fmtAge(row.age_ms)}
-            {row.expires_at_ms != null ? ` · หมดอายุ ${fmtBangkok(row.expires_at_ms)}` : ""}
-          </p>
-          <div className="mt-2 flex flex-wrap gap-2">
-            {row.section === "due" && row.request_id ? (
-              <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => onResend(row.request_id ?? "")}>
-                ส่งปุ่ม 📤 อีกครั้ง
-              </Button>
-            ) : null}
-            {row.section === "awaiting" ? (
-              <>
-                <Button type="button" size="sm" variant="outline" onClick={() => onDraft(blankPaid(row.name))}>
-                  บันทึกโอนบาท
-                </Button>
-                <Button type="button" size="sm" variant="outline" onClick={() => onDraft(blankFix(row.name))}>
-                  แก้รายการ
-                </Button>
-              </>
-            ) : null}
-            {row.section === "carry" ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() =>
-                  onDraft({ kind: "carry", name: row.name, amount: row.amount ?? "", rate: "", reason: "" })
-                }
-              >
-                ชำระเศษ
-              </Button>
-            ) : null}
-          </div>
-        </article>
-      ))}
-    </div>
+    <DataTable
+      columns={[
+        { id: "section", header: "กลุ่ม", cell: (row) => sectionLabel(row.section) },
+        { id: "name", header: "ชื่อ", cell: (row) => row.name },
+        { id: "kind", header: "ประเภท", cell: (row) => row.kind_label },
+        {
+          id: "amount",
+          header: "จำนวน",
+          numeric: true,
+          cell: (row) => (row.amount == null ? "—" : `${fmtUsdt(row.amount)} USDT`),
+        },
+        { id: "age", header: "อายุ", numeric: true, cell: (row) => fmtAge(row.age_ms) },
+        {
+          id: "expires",
+          header: "หมดอายุ",
+          numeric: true,
+          cell: (row) => (row.expires_at_ms == null ? "—" : fmtBangkok(row.expires_at_ms)),
+        },
+        { id: "request", header: "รหัสคำขอ", cell: (row) => row.request_id ?? "—" },
+        {
+          id: "actions",
+          header: "",
+          cell: (row) => {
+            const actions = dueMenuActions(row.section, row.request_id);
+            if (actions.length === 0) return <span className="text-xs text-[var(--color-muted)]">—</span>;
+            return (
+              <ActionMenu
+                items={actions.map((action) => ({
+                  label: action.label,
+                  disabled: action.kind === "resend" && busy,
+                  onSelect: () => {
+                    if (action.kind === "resend") onResend(row.request_id ?? "");
+                    else if (action.kind === "paid") onDraft(blankPaid(row.name));
+                    else if (action.kind === "fix") onDraft(blankFix(row.name));
+                    else {
+                      onDraft({ kind: "carry", name: row.name, amount: row.amount ?? "", rate: "", reason: "" });
+                    }
+                  },
+                }))}
+              />
+            );
+          },
+        },
+      ]}
+      rows={items}
+      rowKey={(row) => row.key}
+      emptyText="ไม่มีรายการค้าง"
+      pageResetKey="due"
+    />
   );
 }
 
 function Closed({ rows }: { rows: AdminClosedRow[] }) {
-  if (rows.length === 0) return <p className="text-sm text-[var(--color-muted)]">ยังไม่มีพาร์ทเนอร์ที่ปิด</p>;
   return (
-    <div className="flex flex-col gap-2">
-      {rows.map((row) => (
-        <article key={row.id} className="rounded-xl border border-[var(--color-border)] bg-[var(--color-card)] p-3">
-          <h2 className="text-sm font-semibold">{row.name}</h2>
-          <p className="mt-1 text-sm">
-            ปิด {fmtBangkok(row.closed_at_ms)} · {fmtUsdt(row.cash)} USDT
-          </p>
-          <p className="text-xs text-[var(--color-muted)]">{row.status}</p>
-        </article>
-      ))}
-    </div>
+    <DataTable
+      columns={[
+        { id: "name", header: "ชื่อ", cell: (row) => row.name },
+        { id: "closed", header: "ปิดเมื่อ", numeric: true, cell: (row) => fmtBangkok(row.closed_at_ms) },
+        { id: "cash", header: "เงินสด", numeric: true, cell: (row) => `${fmtUsdt(row.cash)} USDT` },
+        { id: "status", header: "สถานะ", cell: (row) => row.status },
+      ]}
+      rows={rows}
+      rowKey={(row) => row.id}
+      emptyText="ยังไม่มีพาร์ทเนอร์ที่ปิด"
+      pageResetKey="closed"
+    />
   );
 }
 
-function Kyc({ rows }: { rows: AdminKycRow[] }) {
-  if (rows.length === 0) return <p className="text-sm text-[var(--color-muted)]">ยังไม่มีพาร์ทเนอร์</p>;
+function Kyc({ rows, statusByName }: { rows: AdminKycRow[]; statusByName: Record<string, string> }) {
   return (
-    <div className="flex flex-col gap-2">
-      {rows.map((row) => (
-        <article key={row.name} className="rounded-xl border border-[var(--color-border)] bg-[var(--color-card)] p-3">
-          <p className="text-sm">{row.label}</p>
-          {row.real_name_mask || row.holder_name_mask ? (
-            <p className="mt-1 text-xs text-[var(--color-muted)]">
-              {row.real_name_mask ?? "—"} · {row.holder_name_mask ?? "—"}
-            </p>
-          ) : null}
-        </article>
-      ))}
-    </div>
+    <DataTable
+      columns={[
+        { id: "label", header: "รายการ", cell: (row) => row.label },
+        { id: "real", header: "ชื่อจริง", cell: (row) => row.real_name_mask ?? "—" },
+        { id: "holder", header: "ชื่อบัญชี", cell: (row) => row.holder_name_mask ?? "—" },
+        { id: "status", header: "สถานะพอร์ต", cell: (row) => statusByName[row.name] ?? "—" },
+      ]}
+      rows={rows}
+      rowKey={(row) => row.name}
+      emptyText="ยังไม่มีพาร์ทเนอร์"
+      pageResetKey="kyc"
+    />
   );
 }
 
 function Verify({ data }: { data: AdminVerify }) {
   if (data.ok) return <p className="text-sm">ตรงกัน</p>;
+  const rows = data.codes.map((code, index) => ({ code, key: `${code}-${index}` }));
   return (
     <div className="flex flex-col gap-2">
       <p className="text-sm">ไม่ตรง {data.codes.length} รายการ</p>
-      <ul className="flex flex-col gap-1">
-        {data.codes.map((code, index) => (
-          <li key={`${code}-${index}`} className="rounded-lg border border-[var(--color-border)] px-3 py-2 text-sm">
-            {verifyLabel(code)}
-          </li>
-        ))}
-      </ul>
+      <DataTable
+        columns={[{ id: "code", header: "รายการ", cell: (row) => verifyLabel(row.code) }]}
+        rows={rows}
+        rowKey={(row) => row.key}
+        emptyText="ตรงกัน"
+        pageResetKey="verify"
+      />
     </div>
   );
 }
 
 function CommandList({ rows }: { rows: AdminWebCommand[] }) {
   return (
-    <section className="flex flex-col gap-2">
-      <h2 className="text-sm font-semibold">คำสั่งจากเว็บ</h2>
-      {rows.length === 0 ? <p className="text-sm text-[var(--color-muted)]">ยังไม่มีคำสั่งจากเว็บ</p> : null}
-      {rows.map((row) => (
-        <article key={row.id} className="rounded-lg border border-[var(--color-border)] px-3 py-2 text-sm">
-          <p>
-            {row.cmd}
-            {row.partner_name ? ` · ${row.partner_name}` : ""} · {commandStatusLabel(row.status)}
-          </p>
-          <p className="text-xs text-[var(--color-muted)]">
-            {fmtBangkok(row.created_ms)}
-            {row.reason ? ` · ${row.reason}` : ""}
-          </p>
-        </article>
-      ))}
-    </section>
+    <DataTable
+      columns={[
+        { id: "cmd", header: "คำสั่ง", cell: (row) => row.cmd },
+        { id: "name", header: "ชื่อ", cell: (row) => row.partner_name ?? "—" },
+        { id: "status", header: "สถานะ", cell: (row) => commandStatusLabel(row.status) },
+        { id: "time", header: "เวลา", numeric: true, cell: (row) => fmtBangkok(row.created_ms) },
+        { id: "reason", header: "เหตุผล", cell: (row) => row.reason ?? "—" },
+      ]}
+      rows={rows}
+      rowKey={(row) => String(row.id)}
+      emptyText="ยังไม่มีคำสั่งจากเว็บ"
+      pageResetKey="commands"
+    />
   );
 }
 

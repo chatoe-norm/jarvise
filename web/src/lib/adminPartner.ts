@@ -3,7 +3,16 @@ export const ADMIN_POLL_MS = 30_000;
 /** Overview runs a fresh Binance transfer audit per read; poll it less often. */
 export const ADMIN_OVERVIEW_POLL_MS = 300_000;
 
-export const ADMIN_TAB_IDS = ["overview", "due", "closed", "kyc", "verify"] as const;
+export const ADMIN_TAB_IDS = [
+  "overview",
+  "accounts",
+  "due",
+  "closed",
+  "kyc",
+  "verify",
+  "commands",
+  "settings",
+] as const;
 
 export type AdminTabId = (typeof ADMIN_TAB_IDS)[number];
 
@@ -40,10 +49,13 @@ export class RefreshGate {
 
 export const ADMIN_TABS: { id: AdminTabId; label: string }[] = [
   { id: "overview", label: "ภาพรวม" },
+  { id: "accounts", label: "บัญชีเว็บ" },
   { id: "due", label: "ค้างจ่าย" },
   { id: "closed", label: "ปิดแล้ว" },
   { id: "kyc", label: "KYC" },
   { id: "verify", label: "ตรวจสมุด" },
+  { id: "commands", label: "คำสั่งจากเว็บ" },
+  { id: "settings", label: "ตั้งค่า" },
 ];
 
 const SECTION_LABEL: Record<string, string> = {
