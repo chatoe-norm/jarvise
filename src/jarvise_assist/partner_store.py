@@ -51,7 +51,16 @@ USDT_QUANT = Decimal("0.000001")
 
 REQUEST_TTL_MS = 86_400_000
 INVITE_TTL_MS = 86_400_000
+REQUEST_TTL_HOURS_DEFAULT = 24
+INVITE_TTL_HOURS_DEFAULT = 24
 MIN_DEPOSIT_USDT = Decimal("50")
+MIN_CONVERT_SHARE_USDT = Decimal("10")
+MIN_WITHDRAW_CASH_USDT = Decimal("10")
+CLOSE_MIN_DAYS_DEFAULT = 30
+FEE_DEFAULT_BPS = 5000
+MAX_DEPOSIT_THB = Decimal("10000000")
+FX_SPREAD_BPS_DEFAULT = 0
+MS_PER_HOUR = 3_600_000
 _REQUEST_KINDS = frozenset({"deposit", "convert", "withdraw_profit", "close"})
 _REQUEST_SOURCES = frozenset({"admin", "portal"})
 _CANCEL_ON_CONFIRM = frozenset({"no_profit", "below_min"})
@@ -107,6 +116,10 @@ MIN_CONVERT_KEY = "min_convert_share_usdt"
 MIN_WITHDRAW_KEY = "min_withdraw_cash_usdt"
 MIN_DEPOSIT_KEY = "min_deposit_usdt"
 CLOSE_DAYS_KEY = "close_min_days"
+REQUEST_TTL_KEY = "request_ttl_hours"
+INVITE_TTL_KEY = "invite_ttl_hours"
+MAX_DEPOSIT_KEY = "max_deposit_thb"
+FX_SPREAD_KEY = "fx_spread_bps"
 _BACKFILL_KEY = "_fee_override_backfilled"
 FEE_CHANGE_NOTE = "fee change crystallize"
 PUBLIC_SETTING_KEYS = (
@@ -115,12 +128,28 @@ PUBLIC_SETTING_KEYS = (
     MIN_WITHDRAW_KEY,
     MIN_DEPOSIT_KEY,
     CLOSE_DAYS_KEY,
+    REQUEST_TTL_KEY,
+    INVITE_TTL_KEY,
+    MAX_DEPOSIT_KEY,
+    FX_SPREAD_KEY,
 )
 _LIMIT_KIND_KEY = {
     "convert": MIN_CONVERT_KEY,
     "withdraw": MIN_WITHDRAW_KEY,
     "deposit": MIN_DEPOSIT_KEY,
     "close": CLOSE_DAYS_KEY,
+    "request": REQUEST_TTL_KEY,
+    "invite": INVITE_TTL_KEY,
+    "maxthb": MAX_DEPOSIT_KEY,
+    "spread": FX_SPREAD_KEY,
+}
+_LIMIT_INT_KINDS = frozenset({"close", "request", "invite", "maxthb", "spread"})
+_LIMIT_KIND_BOUNDS: dict[str, tuple[int, int]] = {
+    "close": (0, 365),
+    "request": (1, 168),
+    "invite": (1, 168),
+    "maxthb": (1000, 10_000_000),
+    "spread": (0, 500),
 }
 
 
@@ -156,27 +185,122 @@ def _require_usdt_limit(raw: str, *, low: Decimal, high: Decimal) -> Decimal:
     return value
 
 
+def _require_int_limit(raw: str, *, low: int, high: int) -> int:
+    value = int(str(raw).strip())
+    if value < low or value > high:
+        raise ValueError("int_limit")
+    return value
+
+
 def fee_default_bps(conn: sqlite3.Connection) -> int:
-    return _require_fee_bps(_setting_raw(conn, FEE_DEFAULT_KEY))
+    try:
+        return _require_fee_bps(_setting_raw(conn, FEE_DEFAULT_KEY))
+    except (ValueError, TypeError, sqlite3.Error):
+        logger.warning("partner_settings %s missing or invalid; using %s", FEE_DEFAULT_KEY, FEE_DEFAULT_BPS)
+        return FEE_DEFAULT_BPS
 
 
 def min_convert_share_usdt(conn: sqlite3.Connection) -> Decimal:
-    return _require_usdt_limit(_setting_raw(conn, MIN_CONVERT_KEY), low=Decimal("1"), high=Decimal("1000"))
+    try:
+        return _require_usdt_limit(
+            _setting_raw(conn, MIN_CONVERT_KEY), low=Decimal("1"), high=Decimal("1000")
+        )
+    except (ValueError, TypeError, InvalidOperation, sqlite3.Error):
+        logger.warning(
+            "partner_settings %s missing or invalid; using %s",
+            MIN_CONVERT_KEY,
+            MIN_CONVERT_SHARE_USDT,
+        )
+        return MIN_CONVERT_SHARE_USDT
 
 
 def min_withdraw_cash_usdt(conn: sqlite3.Connection) -> Decimal:
-    return _require_usdt_limit(_setting_raw(conn, MIN_WITHDRAW_KEY), low=Decimal("1"), high=Decimal("1000"))
+    try:
+        return _require_usdt_limit(
+            _setting_raw(conn, MIN_WITHDRAW_KEY), low=Decimal("1"), high=Decimal("1000")
+        )
+    except (ValueError, TypeError, InvalidOperation, sqlite3.Error):
+        logger.warning(
+            "partner_settings %s missing or invalid; using %s",
+            MIN_WITHDRAW_KEY,
+            MIN_WITHDRAW_CASH_USDT,
+        )
+        return MIN_WITHDRAW_CASH_USDT
 
 
 def min_deposit_usdt(conn: sqlite3.Connection) -> Decimal:
-    return _require_usdt_limit(_setting_raw(conn, MIN_DEPOSIT_KEY), low=Decimal("10"), high=Decimal("10000"))
+    try:
+        return _require_usdt_limit(
+            _setting_raw(conn, MIN_DEPOSIT_KEY), low=Decimal("10"), high=Decimal("10000")
+        )
+    except (ValueError, TypeError, InvalidOperation, sqlite3.Error):
+        logger.warning("partner_settings %s missing or invalid; using %s", MIN_DEPOSIT_KEY, MIN_DEPOSIT_USDT)
+        return MIN_DEPOSIT_USDT
 
 
 def close_min_days(conn: sqlite3.Connection) -> int:
-    value = int(str(_setting_raw(conn, CLOSE_DAYS_KEY)).strip())
-    if value < 0 or value > 365:
-        raise ValueError("close_min_days")
-    return value
+    try:
+        return _require_int_limit(_setting_raw(conn, CLOSE_DAYS_KEY), low=0, high=365)
+    except (ValueError, TypeError, sqlite3.Error):
+        logger.warning(
+            "partner_settings %s missing or invalid; using %s",
+            CLOSE_DAYS_KEY,
+            CLOSE_MIN_DAYS_DEFAULT,
+        )
+        return CLOSE_MIN_DAYS_DEFAULT
+
+
+def request_ttl_hours(conn: sqlite3.Connection) -> int:
+    try:
+        return _require_int_limit(_setting_raw(conn, REQUEST_TTL_KEY), low=1, high=168)
+    except (ValueError, TypeError, sqlite3.Error):
+        logger.warning(
+            "partner_settings %s missing or invalid; using %s",
+            REQUEST_TTL_KEY,
+            REQUEST_TTL_HOURS_DEFAULT,
+        )
+        return REQUEST_TTL_HOURS_DEFAULT
+
+
+def invite_ttl_hours(conn: sqlite3.Connection) -> int:
+    try:
+        return _require_int_limit(_setting_raw(conn, INVITE_TTL_KEY), low=1, high=168)
+    except (ValueError, TypeError, sqlite3.Error):
+        logger.warning(
+            "partner_settings %s missing or invalid; using %s",
+            INVITE_TTL_KEY,
+            INVITE_TTL_HOURS_DEFAULT,
+        )
+        return INVITE_TTL_HOURS_DEFAULT
+
+
+def request_ttl_ms(conn: sqlite3.Connection) -> int:
+    return int(request_ttl_hours(conn)) * MS_PER_HOUR
+
+
+def invite_ttl_ms(conn: sqlite3.Connection) -> int:
+    return int(invite_ttl_hours(conn)) * MS_PER_HOUR
+
+
+def max_deposit_thb(conn: sqlite3.Connection) -> Decimal:
+    try:
+        value = _require_int_limit(_setting_raw(conn, MAX_DEPOSIT_KEY), low=1000, high=10_000_000)
+        return Decimal(value)
+    except (ValueError, TypeError, sqlite3.Error):
+        logger.warning("partner_settings %s missing or invalid; using %s", MAX_DEPOSIT_KEY, MAX_DEPOSIT_THB)
+        return MAX_DEPOSIT_THB
+
+
+def fx_spread_bps(conn: sqlite3.Connection) -> int:
+    try:
+        return _require_int_limit(_setting_raw(conn, FX_SPREAD_KEY), low=0, high=500)
+    except (ValueError, TypeError, sqlite3.Error):
+        logger.warning(
+            "partner_settings %s missing or invalid; using %s",
+            FX_SPREAD_KEY,
+            FX_SPREAD_BPS_DEFAULT,
+        )
+        return FX_SPREAD_BPS_DEFAULT
 
 
 def effective_fee_bps(conn: sqlite3.Connection, row: sqlite3.Row) -> int:
@@ -215,13 +339,18 @@ def canonical_limit_value(kind: str, raw: str) -> str | None:
         return None
     text = str(raw).strip()
     try:
-        if kind == "close":
-            if not re.fullmatch(r"(?:0|[1-9]\d{0,2})", text):
-                return None
-            value = int(text)
-            if value < 0 or value > 365:
-                return None
-            return str(value)
+        if kind in _LIMIT_INT_KINDS:
+            low, high = _LIMIT_KIND_BOUNDS[kind]
+            if kind == "maxthb":
+                if not re.fullmatch(r"(?:0|[1-9]\d{0,9})", text):
+                    return None
+            elif kind == "spread":
+                if not re.fullmatch(r"(?:0|[1-9]\d{0,2})", text):
+                    return None
+            else:
+                if not re.fullmatch(r"(?:0|[1-9]\d{0,2})", text):
+                    return None
+            return str(_require_int_limit(text, low=low, high=high))
         if not re.fullmatch(r"(?:0|[1-9]\d{0,8})(?:\.\d{1,6})?", text):
             return None
         amount = Decimal(text)
@@ -257,13 +386,17 @@ def _log_setting(
 
 
 def settings_snapshot(conn: sqlite3.Connection, *, log_limit: int = 50) -> dict[str, Any]:
-    """The five live settings and the latest log rows. No Telegram id."""
+    """The live partner condition settings and the latest log rows. No Telegram id."""
     settings = {
         "fee_default_bps": fee_default_bps(conn),
         "min_convert_share_usdt": format(min_convert_share_usdt(conn), "f"),
         "min_withdraw_cash_usdt": format(min_withdraw_cash_usdt(conn), "f"),
         "min_deposit_usdt": format(min_deposit_usdt(conn), "f"),
         "close_min_days": close_min_days(conn),
+        "request_ttl_hours": request_ttl_hours(conn),
+        "invite_ttl_hours": invite_ttl_hours(conn),
+        "max_deposit_thb": format(max_deposit_thb(conn), "f"),
+        "fx_spread_bps": fx_spread_bps(conn),
     }
     cap = max(1, min(int(log_limit), 50))
     rows = conn.execute(
@@ -709,7 +842,7 @@ def create_invite(conn: sqlite3.Connection, partner_id: str, *, now_ms: int) -> 
         return {"ok": False, "reason": "already_bound"}
     code = secrets.token_urlsafe(24)
     digest = hashlib.sha256(code.encode()).hexdigest()
-    expires = int(now_ms) + INVITE_TTL_MS
+    expires = int(now_ms) + invite_ttl_ms(conn)
     with transaction(conn):
         conn.execute(
             """
@@ -1849,7 +1982,7 @@ def create_request(
                     extra_vals.append(deposit_fx[key])
 
         rid = str(request_id) if request_id else _new_request_id()
-        expires = ts + REQUEST_TTL_MS
+        expires = ts + request_ttl_ms(conn)
         cols = [
             "id",
             "partner_id",

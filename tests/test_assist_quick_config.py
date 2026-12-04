@@ -81,7 +81,7 @@ def test_night_window_on_write(tmp_path: Path) -> None:
 
 def test_migration_39_fresh_and_38_upgrade(tmp_path: Path) -> None:
     fresh = open_db(tmp_path / "fresh39.db")
-    assert SCHEMA_VERSION == 46
+    assert SCHEMA_VERSION == 47
     assert schema_version(fresh) == SCHEMA_VERSION
     for table in ("assist_quick_config", "assist_quick_config_log"):
         assert fresh.execute(

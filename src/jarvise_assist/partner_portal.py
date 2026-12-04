@@ -969,7 +969,8 @@ def _submit_request(
             cash, fee, _ = est
     mid = msg.get("message_id")
     partner_chat = str(row["telegram_user_id"])
-    done = "ส่งคำขอแล้ว รอแอดมินยืนยัน · หมดอายุใน 24 ชม."
+    hours = ps.request_ttl_hours(conn)
+    done = f"ส่งคำขอแล้ว รอแอดมินยืนยัน · หมดอายุใน {hours} ชม."
     if mid is not None:
         try:
             edit(int(mid), done, reply_markup={"inline_keyboard": []}, chat_id=partner_chat)
@@ -985,7 +986,7 @@ def _submit_request(
         kyc_line = _request_kyc_line(conn, row, kind)
         if kyc_line:
             notice += "\n" + kyc_line
-        notice += "\nกดยืนยัน = ล็อกตัวเลขตามยอดพอร์ตตอนกด และตั้งเป็นยอดค้างจ่าย\nหมดอายุใน 24 ชม."
+        notice += f"\nกดยืนยัน = ล็อกตัวเลขตามยอดพอร์ตตอนกด และตั้งเป็นยอดค้างจ่าย\nหมดอายุใน {hours} ชม."
         send(notice, reply_markup=_admin_request_buttons(rid))
     except Exception:  # noqa: BLE001
         logger.warning("portal admin request notice failed: %s", "Exception")

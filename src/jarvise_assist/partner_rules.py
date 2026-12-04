@@ -17,8 +17,8 @@ from jarvise_assist import partner_store as ps
 from jarvise_assist.partner_kyc import kyc_state
 from jarvise_assist.pause import BANGKOK
 
-MIN_CONVERT_PROFIT = Decimal("20")
-MIN_WITHDRAW_CASH = Decimal("20")
+MIN_CONVERT_PROFIT = Decimal("10")
+MIN_WITHDRAW_CASH = Decimal("10")
 CLOSE_MIN_DAYS = 30
 
 

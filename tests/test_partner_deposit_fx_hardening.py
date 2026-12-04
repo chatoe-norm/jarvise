@@ -409,6 +409,10 @@ def test_locked_quote_is_stored_with_the_request(client: TestClient, monkeypatch
 
 def test_spread_end_to_end_quote_telegram_and_log(client: TestClient, monkeypatch: Any, caplog: Any) -> None:
     monkeypatch.setenv("JARVISE_PARTNER_FX_SPREAD_BPS", "100")
+    conn = _db()
+    conn.execute("UPDATE partner_settings SET value = '100' WHERE key = 'fx_spread_bps'")
+    conn.commit()
+    conn.close()
     _mock_ask(monkeypatch, "36.00")
     sent: list[str] = []
     monkeypatch.setattr(portal_api, "send_message", lambda text, **_k: sent.append(text))
@@ -534,7 +538,7 @@ def _kyc_schema(conn: Any) -> list[tuple[str, str]]:
 
 def test_fresh_db_is_schema_44_with_fx_columns(tmp_path: Path) -> None:
     conn = open_db(tmp_path / "fresh.db")
-    assert SCHEMA_VERSION == 46 and schema_version(conn) == SCHEMA_VERSION
+    assert SCHEMA_VERSION == 47 and schema_version(conn) == SCHEMA_VERSION
     cols = _cols(conn, "partner_request")
     for name in _FX_COLS:
         assert name in cols

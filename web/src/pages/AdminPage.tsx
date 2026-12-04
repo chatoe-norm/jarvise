@@ -465,6 +465,10 @@ function ShareSettings({
   const [withdraw, setWithdraw] = useState("");
   const [deposit, setDeposit] = useState("");
   const [closeDays, setCloseDays] = useState("");
+  const [requestHours, setRequestHours] = useState("");
+  const [inviteHours, setInviteHours] = useState("");
+  const [maxThb, setMaxThb] = useState("");
+  const [spreadBps, setSpreadBps] = useState("");
 
   useEffect(() => {
     let live = true;
@@ -477,6 +481,10 @@ function ShareSettings({
       setWithdraw(next.min_withdraw_cash_usdt);
       setDeposit(next.min_deposit_usdt);
       setCloseDays(String(next.close_min_days));
+      setRequestHours(String(next.request_ttl_hours));
+      setInviteHours(String(next.invite_ttl_hours));
+      setMaxThb(next.max_deposit_thb);
+      setSpreadBps(String(next.fx_spread_bps));
     });
     return () => {
       live = false;
@@ -507,6 +515,30 @@ function ShareSettings({
         <label className="text-xs">
           ปิดพอร์ตได้หลัง (วัน)
           <input className={fieldClass} value={closeDays} onChange={(event) => setCloseDays(event.target.value)} />
+        </label>
+        <label className="text-xs">
+          คำขอหมดอายุ (ชม.)
+          <input
+            className={fieldClass}
+            value={requestHours}
+            onChange={(event) => setRequestHours(event.target.value)}
+          />
+        </label>
+        <label className="text-xs">
+          ลิงก์เชิญหมดอายุ (ชม.)
+          <input
+            className={fieldClass}
+            value={inviteHours}
+            onChange={(event) => setInviteHours(event.target.value)}
+          />
+        </label>
+        <label className="text-xs">
+          ฝากสูงสุด (THB)
+          <input className={fieldClass} value={maxThb} onChange={(event) => setMaxThb(event.target.value)} />
+        </label>
+        <label className="text-xs">
+          สเปรดเรทฝาก (bps)
+          <input className={fieldClass} value={spreadBps} onChange={(event) => setSpreadBps(event.target.value)} />
         </label>
       </div>
       <div className="mt-3 flex flex-wrap gap-2">
@@ -553,6 +585,42 @@ function ShareSettings({
           onClick={() => onCommand({ cmd: "limits", kind: "close", value: closeDays.trim() })}
         >
           ส่งจำนวนวันปิดพอร์ต
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={busy || requestHours.trim() === ""}
+          onClick={() => onCommand({ cmd: "limits", kind: "request", value: requestHours.trim() })}
+        >
+          ส่งอายุคำขอ
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={busy || inviteHours.trim() === ""}
+          onClick={() => onCommand({ cmd: "limits", kind: "invite", value: inviteHours.trim() })}
+        >
+          ส่งอายุลิงก์เชิญ
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={busy || maxThb.trim() === ""}
+          onClick={() => onCommand({ cmd: "limits", kind: "maxthb", value: maxThb.trim() })}
+        >
+          ส่งฝากสูงสุด
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={busy || spreadBps.trim() === ""}
+          onClick={() => onCommand({ cmd: "limits", kind: "spread", value: spreadBps.trim() })}
+        >
+          ส่งสเปรดเรท
         </Button>
       </div>
       {settings && settings.log.length > 0 ? (

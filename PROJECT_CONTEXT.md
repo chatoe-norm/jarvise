@@ -12,7 +12,7 @@
 | Ladder | **P0–P4-C (gated)** on `main` + paper excellence Tier 0–2 (#60, #83). Flatten #111 dormant. |
 | Autotrade coverage | **Paper + gated Approve path: yes.** **Unattended live (P5): no** — see §5.1. |
 | Live trading | **Off** — flag `JARVISE_LIVE_TRADING=false`. Kill-switch flatten code present; no venue HTTP while flag off. |
-| Shipped UX | Command Dashboard SPA (`web/`: Home / Paper / Decisions / Exchange / Ops) + FastAPI JSON; approval-first Home; confidence ladders + Exchange dust/Earn labels (#92). Ops has a partner Admin tab (`/admin`). Admin can compose partner commands; a Telegram tap confirms every ledger write. The admin share is a default plus a per-partner override; changing it settles accrued profit at the old rate after a Telegram tap. |
+| Shipped UX | Command Dashboard SPA (`web/`: Home / Paper / Decisions / Exchange / Ops) + FastAPI JSON; approval-first Home; confidence ladders + Exchange dust/Earn labels (#92). Ops has a partner Admin tab (`/admin`). Admin can compose partner commands; a Telegram tap confirms every ledger write. The admin share is a default plus a per-partner override; changing it settles accrued profit at the old rate after a Telegram tap. Partner condition numbers (limits, TTLs, max deposit, FX spread) live in partner_settings (migration 47). |
 | Paper path | `paper run` → enqueue → manual Approve **or** auto-decide (+ soft EV gate) → paper fill when flag off. |
 | Paper universe | Default `paper_core` (BTC+ETH). VPS opt-in `paper_liquid` (BTC/ETH/SOL/BNB) + matching ingest (#112). |
 | Doctrine | Pullback-entry note indexed in Qdrant; `doctrine_query` includes `pullback EMA20` on VPS jobs/web (#96/#97). |
