@@ -1,0 +1,148 @@
+"""In-memory QuickExecClient. Records calls. Does not touch the network."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from typing import Any
+
+from jarvise_assist.futures import FuturesPosition, SymbolFilters
+
+
+class FakeBinance:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.positions: list[FuturesPosition] = []
+        self.orders: list[dict[str, Any]] = []
+        self.algo_orders: list[dict[str, Any]] = []
+        self.order_by_client: dict[tuple[str, str], dict[str, Any]] = {}
+        self.algo_by_client: dict[tuple[str, str], dict[str, Any]] = {}
+        self.marks: dict[str, Decimal] = {}
+        self.filters: dict[str, SymbolFilters] = {}
+        self.wallet: tuple[Decimal, Decimal] = (Decimal("0"), Decimal("0"))
+
+    def _rec(self, name: str, **kwargs: Any) -> None:
+        self.calls.append((name, kwargs))
+
+    def position_risk(self, *, symbol: str | None = None) -> list[FuturesPosition]:
+        self._rec("position_risk", symbol=symbol)
+        if symbol is None:
+            return list(self.positions)
+        wanted = symbol.upper()
+        return [row for row in self.positions if row.symbol.upper() == wanted]
+
+    def open_orders(self, *, symbol: str | None = None, strict: bool = False) -> list[dict[str, Any]]:
+        self._rec("open_orders", symbol=symbol, strict=strict)
+        return _filter_symbol(self.orders, symbol)
+
+    def open_algo_orders(self, *, symbol: str | None = None, strict: bool = False) -> list[dict[str, Any]]:
+        self._rec("open_algo_orders", symbol=symbol, strict=strict)
+        return _filter_symbol(self.algo_orders, symbol)
+
+    def query_order_by_client_id(self, *, symbol: str, client_id: str) -> dict[str, Any]:
+        self._rec("query_order_by_client_id", symbol=symbol, client_id=client_id)
+        return dict(self.order_by_client[(symbol.upper(), client_id)])
+
+    def query_algo_by_client_id(self, *, symbol: str, client_id: str) -> dict[str, Any]:
+        self._rec("query_algo_by_client_id", symbol=symbol, client_id=client_id)
+        return dict(self.algo_by_client[(symbol.upper(), client_id)])
+
+    def mark_price(self, symbol: str) -> Decimal:
+        self._rec("mark_price", symbol=symbol)
+        return self.marks.get(symbol.upper(), Decimal("0"))
+
+    def symbol_filters(self, symbol: str) -> SymbolFilters:
+        self._rec("symbol_filters", symbol=symbol)
+        cached = self.filters.get(symbol.upper())
+        if cached is not None:
+            return cached
+        return SymbolFilters(
+            step_size=Decimal("0.001"),
+            min_qty=Decimal("0.001"),
+            min_notional=Decimal("5"),
+            tick_size=Decimal("0.01"),
+        )
+
+    def usdt_wallet_and_available(self) -> tuple[Decimal, Decimal]:
+        self._rec("usdt_wallet_and_available")
+        return self.wallet
+
+    def set_isolated(self, symbol: str) -> Any:
+        self._rec("set_isolated", symbol=symbol)
+        return {"symbol": symbol.upper(), "marginType": "ISOLATED"}
+
+    def set_leverage(self, symbol: str, leverage: int) -> Any:
+        self._rec("set_leverage", symbol=symbol, leverage=leverage)
+        return {"symbol": symbol.upper(), "leverage": int(leverage)}
+
+    def market_order(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        qty: Decimal,
+        reduce_only: bool = False,
+        client_id: str,
+    ) -> dict[str, Any]:
+        self._rec(
+            "market_order",
+            symbol=symbol,
+            side=side,
+            qty=qty,
+            reduce_only=reduce_only,
+            client_id=client_id,
+        )
+        body = {
+            "symbol": symbol.upper(),
+            "side": side.upper(),
+            "clientOrderId": client_id,
+            "status": "FILLED",
+        }
+        self.order_by_client[(symbol.upper(), client_id)] = body
+        return dict(body)
+
+    def place_algo_stop(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        qty: Decimal,
+        trigger: Decimal,
+        order_type: str,
+        client_id: str,
+    ) -> dict[str, Any]:
+        self._rec(
+            "place_algo_stop",
+            symbol=symbol,
+            side=side,
+            qty=qty,
+            trigger=trigger,
+            order_type=order_type,
+            client_id=client_id,
+        )
+        body = {
+            "symbol": symbol.upper(),
+            "side": side.upper(),
+            "clientAlgoId": client_id,
+            "type": order_type,
+        }
+        self.algo_by_client[(symbol.upper(), client_id)] = body
+        return dict(body)
+
+    def cancel_order(self, *, symbol: str, order_id: str | int) -> Any:
+        self._rec("cancel_order", symbol=symbol, order_id=order_id)
+        return {"symbol": symbol.upper(), "orderId": order_id, "status": "CANCELED"}
+
+    def cancel_algo(self, *, symbol: str, algo_id: str | int) -> Any:
+        self._rec("cancel_algo", symbol=symbol, algo_id=algo_id)
+        return {"symbol": symbol.upper(), "algoId": algo_id, "status": "CANCELED"}
+
+    def cancel_algo_by_client_id(self, *, symbol: str, client_algo_id: str) -> Any:
+        self._rec("cancel_algo_by_client_id", symbol=symbol, client_algo_id=client_algo_id)
+        return {"symbol": symbol.upper(), "clientAlgoId": client_algo_id, "status": "CANCELED"}
+
+
+def _filter_symbol(rows: list[dict[str, Any]], symbol: str | None) -> list[dict[str, Any]]:
+    if symbol is None:
+        return [dict(row) for row in rows]
+    wanted = symbol.upper()
+    return [dict(row) for row in rows if str(row.get("symbol") or "").upper() == wanted]

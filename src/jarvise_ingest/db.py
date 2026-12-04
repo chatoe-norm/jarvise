@@ -2440,6 +2440,184 @@ def _migrate_partner_ledger_owner_flows(conn: sqlite3.Connection) -> None:
         raise
 
 
+_ASSIST_QUICK_LIVE_FOUNDATIONS_SQL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS assist_quick_identity (
+    intent_id        TEXT NOT NULL PRIMARY KEY,  -- assist_exec_intent.id, no FK (§7 Q5)
+    venue            TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp       TEXT NOT NULL,             -- stable account fingerprint (§3.2)
+    trade_key_fp     TEXT NOT NULL,             -- key fingerprint (§3.1)
+    read_key_fp      TEXT NOT NULL,
+    trade_key_id     TEXT NOT NULL,             -- short non-secret label
+    read_key_id      TEXT NOT NULL,
+    credential_era   INTEGER NOT NULL CHECK (credential_era >= 0),
+    origin           TEXT NOT NULL,             -- 'quick'; grows when Main stamps (PR-2c)
+    cfg_version      INTEGER NOT NULL,
+    position_gen     INTEGER NOT NULL DEFAULT 0 CHECK (position_gen >= 0),
+    audit_degraded   INTEGER NOT NULL DEFAULT 0 CHECK (audit_degraded IN (0,1)),  -- §3.2 DB-failure flag
+    symbol           TEXT NOT NULL,
+    stamped_at_ms    INTEGER NOT NULL
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_identity_acct_symbol
+    ON assist_quick_identity (venue, account_fp, symbol)""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_account (
+    venue               TEXT NOT NULL PRIMARY KEY CHECK (venue IN ('demo','live','paper')),
+    account_fp          TEXT NOT NULL,
+    fp_source           TEXT NOT NULL CHECK (fp_source IN ('uid','label')),
+    fp_scheme           TEXT NOT NULL,           -- 'jvq-acctfp-v1'
+    trade_key_fp        TEXT NOT NULL,
+    read_key_fp         TEXT NOT NULL,
+    credential_era      INTEGER NOT NULL DEFAULT 0 CHECK (credential_era >= 0),  -- per venue (§3.3)
+    rotation_pending    INTEGER NOT NULL DEFAULT 0 CHECK (rotation_pending IN (0,1)),  -- §3.3
+    confirmed_by_owner  INTEGER NOT NULL DEFAULT 0 CHECK (confirmed_by_owner IN (0,1)),
+    confirmed_at_ms     INTEGER,
+    updated_at_ms       INTEGER NOT NULL
+)""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_attempt (
+    attempt_id            TEXT NOT NULL PRIMARY KEY,
+    intent_id             TEXT NOT NULL,
+    venue                 TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp            TEXT NOT NULL,
+    symbol                TEXT NOT NULL,
+    leg                   TEXT NOT NULL CHECK (leg IN ('entry','sl','tp1','tp2','close','limit','cancel','trim')),
+    leg_gen               INTEGER NOT NULL DEFAULT 0,
+    position_gen          INTEGER NOT NULL DEFAULT 0,
+    epoch                 INTEGER,              -- lease epoch, PR-2a
+    client_order_id       TEXT NOT NULL,        -- id prefix decided by §13d M-1; not fixed here
+    state                 TEXT NOT NULL CHECK (state IN (
+                              'PLANNED','RECORDED','SENT','ACCEPTED_NOT_TERMINAL',
+                              'TERMINAL','UNKNOWN_HELD','ABORTED','WRITTEN_OFF')),
+    terminal_outcome      TEXT CHECK (terminal_outcome IN ('FILLED','CANCELED','EXPIRED','REJECTED')
+                                      OR terminal_outcome IS NULL),
+    planned_slot          TEXT CHECK (planned_slot IN ('sl0','sl1','c0') OR planned_slot IS NULL),
+    planned_used          INTEGER NOT NULL DEFAULT 0 CHECK (planned_used IN (0,1)),
+    dispatch_signed_ts_ms INTEGER,              -- immutable dispatch record (§3.2 item 1)
+    dispatch_recv_window_ms INTEGER,
+    dispatch_payload_hash TEXT,                 -- sha256 of signed payload, never the payload
+    dispatch_lease_expires_mono_ms INTEGER,     -- local fence within one process
+    dispatch_lease_expires_wall_ms INTEGER,     -- audit/takeover view after restart
+    exchange_order_id     TEXT,                 -- the order this attempt created; 'algo:' prefix for algo ids (see note below)
+    target_client_order_id   TEXT,              -- cancel only: client id of the targeted order; never in a UNIQUE
+    target_exchange_order_id TEXT,              -- cancel only: exchange id of the targeted order; never in a UNIQUE
+    created_at_ms         INTEGER NOT NULL,
+    updated_at_ms         INTEGER NOT NULL,
+    CHECK (leg = 'cancel' OR (target_client_order_id IS NULL AND target_exchange_order_id IS NULL)),
+    CHECK (leg <> 'cancel' OR target_client_order_id IS NOT NULL OR target_exchange_order_id IS NOT NULL),
+    CHECK (leg <> 'cancel' OR exchange_order_id IS NULL),  -- a cancel has no exchange id of its own (Claude r3 MINOR 4)
+    CHECK (state <> 'PLANNED' OR planned_slot IS NOT NULL),
+    CHECK (planned_used = 0 OR planned_slot IS NOT NULL),
+    CHECK ((state = 'TERMINAL') = (terminal_outcome IS NOT NULL)),
+    UNIQUE (venue, account_fp, client_order_id)
+)""",
+    """-- PLANNED slots (sl0, sl1, c0) exist once per intent: no entry retry under the same intent,
+-- and not per position_gen.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_assist_quick_attempt_planned_slot
+    ON assist_quick_attempt (intent_id, planned_slot)""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS uq_assist_quick_attempt_exchange_order
+    ON assist_quick_attempt (venue, account_fp, symbol, exchange_order_id)
+    WHERE exchange_order_id IS NOT NULL""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_attempt_intent ON assist_quick_attempt (intent_id)""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_attempt_symbol_state
+    ON assist_quick_attempt (venue, account_fp, symbol, state)""",
+    """-- Immutable dispatch record: once any dispatch_* column is set it cannot change.
+CREATE TRIGGER IF NOT EXISTS assist_quick_attempt_dispatch_immutable
+BEFORE UPDATE OF dispatch_signed_ts_ms, dispatch_recv_window_ms, dispatch_payload_hash,
+                 dispatch_lease_expires_mono_ms, dispatch_lease_expires_wall_ms
+ON assist_quick_attempt
+WHEN (OLD.dispatch_signed_ts_ms IS NOT NULL AND NEW.dispatch_signed_ts_ms IS NOT OLD.dispatch_signed_ts_ms)
+  OR (OLD.dispatch_recv_window_ms IS NOT NULL AND NEW.dispatch_recv_window_ms IS NOT OLD.dispatch_recv_window_ms)
+  OR (OLD.dispatch_payload_hash IS NOT NULL AND NEW.dispatch_payload_hash IS NOT OLD.dispatch_payload_hash)
+  OR (OLD.dispatch_lease_expires_mono_ms IS NOT NULL AND NEW.dispatch_lease_expires_mono_ms IS NOT OLD.dispatch_lease_expires_mono_ms)
+  OR (OLD.dispatch_lease_expires_wall_ms IS NOT NULL AND NEW.dispatch_lease_expires_wall_ms IS NOT OLD.dispatch_lease_expires_wall_ms)
+BEGIN SELECT RAISE(ABORT, 'dispatch record is immutable'); END""",
+    """-- Attempts are never deleted: a PLANNED id is never reused, and the dispatch record cannot be
+-- removed by deleting its row. Known SQLite limit: INSERT OR REPLACE deletes without firing
+-- BEFORE DELETE triggers unless PRAGMA recursive_triggers = ON, so repo never uses
+-- INSERT OR REPLACE / REPLACE on this table (test 5b).
+CREATE TRIGGER IF NOT EXISTS assist_quick_attempt_no_delete
+BEFORE DELETE ON assist_quick_attempt
+BEGIN SELECT RAISE(ABORT, 'attempts are never deleted'); END""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_event (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    intent_id     TEXT,
+    attempt_id    TEXT,
+    venue         TEXT CHECK (venue IN ('demo','live','paper') OR venue IS NULL),
+    symbol        TEXT,
+    kind          TEXT NOT NULL,
+    epoch         INTEGER,
+    detail_json   TEXT,                         -- no secrets
+    created_at_ms INTEGER NOT NULL
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_event_intent ON assist_quick_event (intent_id, id)""",
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_event_no_update
+    BEFORE UPDATE ON assist_quick_event BEGIN SELECT RAISE(ABORT, 'append-only'); END""",
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_event_no_delete
+    BEFORE DELETE ON assist_quick_event BEGIN SELECT RAISE(ABORT, 'append-only'); END""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_heartbeat (
+    worker        TEXT NOT NULL PRIMARY KEY,    -- e.g. 'quick_guard'
+    last_ok_ms    INTEGER NOT NULL,
+    quick_mode    TEXT,
+    guard_mode    TEXT,
+    updated_at_ms INTEGER NOT NULL
+)""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_rate_state (
+    venue             TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    scope             TEXT NOT NULL CHECK (scope IN ('ip','account')),
+    scope_id          TEXT NOT NULL,            -- account_fp for 'account'; egress IP label for 'ip'
+    kind              TEXT NOT NULL,            -- 'ip_weight' | 'account_orders' (grows)
+    interval_s        INTEGER NOT NULL CHECK (interval_s > 0),
+    used              INTEGER NOT NULL DEFAULT 0,
+    limit_value       INTEGER,
+    window_start_ms   INTEGER,
+    cooldown_until_ms INTEGER,
+    ban_until_ms      INTEGER,
+    updated_at_ms     INTEGER NOT NULL,
+    PRIMARY KEY (venue, scope, scope_id, kind, interval_s)
+)""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_ledger_entry (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    venue                 TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp            TEXT NOT NULL,
+    symbol                TEXT NOT NULL,        -- '' for account-wide resources
+    resource              TEXT NOT NULL CHECK (resource IN ('risk','margin','slot','algo_slot')),
+    source                TEXT NOT NULL CHECK (source IN ('intent','trade','snapshot','income')),
+    source_id             TEXT NOT NULL,        -- intent_id | trade_id | snapshot_server_ts | income tranId
+    entry_kind            TEXT NOT NULL CHECK (entry_kind IN ('reservation','exposure','realised')),
+    amount                TEXT NOT NULL,        -- decimal string
+    state                 TEXT NOT NULL CHECK (state IN ('open','consumed','released')),
+    exchange_event_ts_ms  INTEGER,              -- required for entry_kind='realised'
+    created_at_ms         INTEGER NOT NULL,
+    updated_at_ms         INTEGER NOT NULL,
+    UNIQUE (venue, account_fp, symbol, resource, source, source_id, entry_kind),
+    CHECK (entry_kind <> 'realised' OR exchange_event_ts_ms IS NOT NULL)
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_ledger_symbol
+    ON assist_quick_ledger_entry (venue, account_fp, symbol, resource)""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_ledger_watermark (
+    venue            TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp       TEXT NOT NULL,
+    symbol           TEXT NOT NULL,             -- '' for account-wide streams
+    stream           TEXT NOT NULL CHECK (stream IN ('positions','open_orders','algo_orders','trades','income')),
+    server_ts        INTEGER,
+    last_trade_id    INTEGER,
+    applied_trade_id INTEGER,                   -- last trade id reflected in the ledger (§4.5)
+    updated_at_ms    INTEGER NOT NULL,
+    PRIMARY KEY (venue, account_fp, symbol, stream)
+)""",
+)
+
+
+def _migrate_assist_quick_live_foundations(conn: sqlite3.Connection) -> None:
+    """Quick live foundations (migration 48). Additive and idempotent.
+
+    Identity, account, attempts (dispatch record and one-shot PLANNED slots),
+    append-only events, heartbeat, rate state, and ledger tables. Each statement
+    is ``CREATE ... IF NOT EXISTS`` via ``conn.execute``. No ``executescript``
+    (it commits), no ``ALTER`` of existing tables, and no data writes.
+    """
+    for statement in _ASSIST_QUICK_LIVE_FOUNDATIONS_SQL:
+        conn.execute(statement)
+
+
 # Ordered, numbered migrations. PRAGMA user_version records the last applied step so a
 # multi-step evolution runs exactly once per database. ``repair=True`` marks cheap,
 # idempotent additive steps (column sniff + ALTER ADD) that also re-run on every open so
@@ -2494,6 +2672,7 @@ MIGRATIONS: tuple[tuple[int, str, Any, bool], ...] = (
     (45, "partner_web_commands", _migrate_partner_web_commands, True),
     (46, "partner_fee_settings", _migrate_partner_fee_settings, True),
     (47, "partner_condition_settings", _migrate_partner_condition_settings, True),
+    (48, "assist_quick_live_foundations", _migrate_assist_quick_live_foundations, True),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 
