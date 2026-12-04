@@ -166,3 +166,4 @@ Jarvise is software for research, analytics, and controlled trading workflows. I
 - [docs/superpowers/plans/2026-09-23-p2-paper-auto-trade.md](docs/superpowers/plans/2026-09-23-p2-paper-auto-trade.md) — P2 paper auto-trade ledger
 - [docs/superpowers/specs/2026-09-21-paper-ingest-design.md](docs/superpowers/specs/2026-09-21-paper-ingest-design.md)
 - [docs/superpowers/specs/2026-09-22-openclaw-intelligence-audit.md](docs/superpowers/specs/2026-09-22-openclaw-intelligence-audit.md)
+- [docs/superpowers/specs/2026-12-04-quick-live-execution-design.md](docs/superpowers/specs/2026-12-04-quick-live-execution-design.md) — Quick live execution design (draft from plan v6.1 final; flag off; Main-touching proposals need owner approval)
