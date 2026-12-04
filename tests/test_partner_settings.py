@@ -182,6 +182,7 @@ def test_fee_change_settles_profit_at_the_old_rate(tmp_path: Path, monkeypatch: 
     assert len(notices) == 1
     assert notices[0]["chat_id"] == "100"
     assert "เปลี่ยนจาก 50% เป็น 30%" in notices[0]["text"]
+    assert "ตัดรอบที่ 50%" in notices[0]["text"]
     conn.close()
 
 
@@ -205,6 +206,35 @@ def test_default_change_skips_an_override(tmp_path: Path, monkeypatch: pytest.Mo
     assert ps.effective_fee_bps(conn, bob) == 3000
     assert ps.effective_fee_bps(conn, cara) == 4000
     assert [item["chat_id"] for item in _partner_notices(sent)] == ["100"]
+    conn.close()
+
+
+def test_fee_notice_only_for_active_and_settle_text_only_when_converted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    conn = open_db(tmp_path / "notice.db")
+    _seed(conn, names=[("Closed", "10", "10"), ("Loss", "100", "200"), ("Gain", "200", "100")])
+    closed = [row for row in ps.list_partners(conn) if row["name"] == "Closed"][0]
+    conn.execute("UPDATE partner SET status = 'closed' WHERE id = ?", (closed["id"],))
+    conn.commit()
+    chats = {
+        str(row["name"]): str(row["telegram_user_id"])
+        for row in ps.list_partners(conn)
+        if int(row["is_admin"] or 0) == 0
+    }
+    _patch_reads(monkeypatch, "300")
+    sent, send = _send_capture()
+    assert pa.dispatch_admin_command(conn, "p fee default 30", send=send, futures=object(), now_ms=NOW)["ok"]
+    assert _tap(conn, sent, send)["ok"] is True
+    notices = _partner_notices(sent)
+    by_chat = {str(item["chat_id"]): str(item["text"]) for item in notices}
+    assert chats["Closed"] not in by_chat
+    short = "ส่วนแบ่งแอดมินเปลี่ยนจาก 50% เป็น 30% ตั้งแต่วันนี้"
+    assert by_chat[chats["Loss"]] == short
+    assert "ตัดรอบ" not in by_chat[chats["Loss"]]
+    gain = [text for chat, text in by_chat.items() if chat == chats["Gain"]]
+    assert gain == [f"{short} · กำไรก่อนหน้านี้ตัดรอบที่ 50% แล้ว"]
     conn.close()
 
 

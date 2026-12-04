@@ -481,7 +481,10 @@ def _write_fee_change(
             return {"ok": False, "reason": "not_found"}
         old_bps = effective_fee_bps(conn, current)
         new_rate = fee_default_bps(conn) if stored_new is None else stored_new
-        if str(current["status"]) == "active" and old_bps != new_rate:
+        rate_changed = old_bps != new_rate
+        active = str(current["status"]) == "active"
+        settled_ok = False
+        if active and rate_changed:
             profit = _partner_profit(conn, current, account_value)
             if isinstance(profit, Refusal):
                 return {"ok": False, "reason": profit.reason}
@@ -495,12 +498,13 @@ def _write_fee_change(
                 )
                 if not settled.get("ok") and settled.get("reason") != "no_profit":
                     return settled
-        if old_bps != new_rate:
+                settled_ok = bool(settled.get("ok"))
             notices.append(
                 {
                     "id": str(current["id"]),
                     "old_bps": old_bps,
                     "new_bps": new_rate,
+                    "settled": settled_ok,
                 }
             )
     if mode == "default":

@@ -3150,11 +3150,10 @@ def _notify_fee_change(conn: sqlite3.Connection, send: Any, notices: list[dict[s
             continue
         old_t = ps.bps_percent_text(int(item["old_bps"]))
         new_t = ps.bps_percent_text(int(item["new_bps"]))
-        send_to_partner(
-            send,
-            row,
-            f"ส่วนแบ่งแอดมินเปลี่ยนจาก {old_t}% เป็น {new_t}% ตั้งแต่วันนี้ · กำไรก่อนหน้านี้ตัดรอบที่ {old_t}% แล้ว",
-        )
+        text = f"ส่วนแบ่งแอดมินเปลี่ยนจาก {old_t}% เป็น {new_t}% ตั้งแต่วันนี้"
+        if item.get("settled"):
+            text = f"{text} · กำไรก่อนหน้านี้ตัดรอบที่ {old_t}% แล้ว"
+        send_to_partner(send, row, text)
 
 
 def _handle_setting_callback(
