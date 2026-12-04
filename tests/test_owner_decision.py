@@ -82,6 +82,7 @@ def test_cli_reset_requires_a_long_reason(tmp_path: Path) -> None:
 def _client(monkeypatch, db: Path) -> tuple[TestClient, _Redis]:
     monkeypatch.delenv("WEB_BASIC_AUTH_USER", raising=False)
     monkeypatch.delenv("WEB_BASIC_AUTH_PASSWORD", raising=False)
+    monkeypatch.setenv("WEB_BASIC_AUTH_DEV_OPEN", "1")
     monkeypatch.delenv("JARVISE_LIVE_TRADING", raising=False)
     open_db(db).close()
     monkeypatch.setenv("JARVISE_DB", str(db))

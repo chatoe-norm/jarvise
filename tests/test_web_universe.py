@@ -1,5 +1,7 @@
 """Test universe and suitability endpoints on Jarvise web API."""
 
+import base64
+
 import pytest
 from fastapi.testclient import TestClient
 from tests.web_csrf import ops_csrf_headers
@@ -18,11 +20,17 @@ def client(tmp_path, monkeypatch):
 
     monkeypatch.setenv("JARVISE_DB", str(db_file))
     monkeypatch.setenv("JARVISE_PAPER_UNIVERSE", "paper_liquid")
+    monkeypatch.setenv("WEB_BASIC_AUTH_USER", "owner")
+    monkeypatch.setenv("WEB_BASIC_AUTH_PASSWORD", "pw")
+    monkeypatch.delenv("WEB_BASIC_AUTH_DEV_OPEN", raising=False)
     monkeypatch.setattr(
         "jarvise_web.app._sync_market_symbols",
         lambda symbols, path, timeframe, htf: {"synced": list(symbols), "warnings": [], "failed": []},
     )
-    return TestClient(app)
+    client = TestClient(app)
+    token = base64.b64encode(b"owner:pw").decode()
+    client.headers["Authorization"] = f"Basic {token}"
+    return client
 
 
 def test_api_universe_returns_symbols_and_suitability(client):

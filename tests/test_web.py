@@ -68,6 +68,7 @@ def _stub_control_deps(monkeypatch) -> None:
 
     monkeypatch.delenv("WEB_BASIC_AUTH_USER", raising=False)
     monkeypatch.delenv("WEB_BASIC_AUTH_PASSWORD", raising=False)
+    monkeypatch.setenv("WEB_BASIC_AUTH_DEV_OPEN", "1")
     monkeypatch.setenv("JARVISE_JOBS_URL", "http://127.0.0.1:9")
     monkeypatch.setattr(jarvise_web_app_module, "JOBS_URL", "http://127.0.0.1:9")
 
@@ -88,8 +89,13 @@ def _stub_control_deps(monkeypatch) -> None:
 
 def test_kill_switch_unreadable_blocks_approve_and_reports_unknown(monkeypatch, tmp_path: Path) -> None:
     """Redis down must never read as 'kill-switch off'."""
-    monkeypatch.delenv("WEB_BASIC_AUTH_USER", raising=False)
-    monkeypatch.delenv("WEB_BASIC_AUTH_PASSWORD", raising=False)
+    import base64
+
+    monkeypatch.setenv("WEB_BASIC_AUTH_USER", "owner")
+    monkeypatch.setenv("WEB_BASIC_AUTH_PASSWORD", "pw")
+    monkeypatch.delenv("WEB_BASIC_AUTH_DEV_OPEN", raising=False)
+    token = base64.b64encode(b"owner:pw").decode()
+    auth = {"Authorization": f"Basic {token}"}
 
     def boom(key: str):
         raise ConnectionError("redis down")
@@ -121,14 +127,14 @@ def test_kill_switch_unreadable_blocks_approve_and_reports_unknown(monkeypatch, 
     monkeypatch.setenv("JARVISE_DB", str(db))
     client = TestClient(app)
 
-    status = client.get("/api/status").json()
+    status = client.get("/api/status", headers=auth).json()
     assert status["kill_switch"] is True
     assert status["kill_switch_state"]["known"] is False
 
     resp = client.post(
         "/approvals/approve",
         json={"id": "ks1"},
-        headers=ops_csrf_headers({"accept": "application/json"}),
+        headers=ops_csrf_headers({"accept": "application/json", **auth}),
     )
     assert resp.status_code == 503
     body = resp.json()
@@ -397,6 +403,7 @@ def test_parse_status_payload_json_and_legacy_text() -> None:
 def test_api_status_includes_paper_keys(monkeypatch) -> None:
     monkeypatch.delenv("WEB_BASIC_AUTH_USER", raising=False)
     monkeypatch.delenv("WEB_BASIC_AUTH_PASSWORD", raising=False)
+    monkeypatch.setenv("WEB_BASIC_AUTH_DEV_OPEN", "1")
 
     def fake_json(key: str):
         return {"ok": True, "key": key}
@@ -428,6 +435,7 @@ def test_api_status_includes_paper_keys(monkeypatch) -> None:
 def test_api_status_rules_and_freshness(monkeypatch) -> None:
     monkeypatch.delenv("WEB_BASIC_AUTH_USER", raising=False)
     monkeypatch.delenv("WEB_BASIC_AUTH_PASSWORD", raising=False)
+    monkeypatch.setenv("WEB_BASIC_AUTH_DEV_OPEN", "1")
     monkeypatch.setenv("JARVISE_PAPER_FEE_BPS", "12")
     monkeypatch.setenv("JARVISE_MARKET_SAFETY_MAX_AGE_MIN", "45")
     monkeypatch.setenv("JARVISE_PAPER_TIMEFRAME", "1h")
@@ -454,6 +462,7 @@ def test_api_status_rules_and_freshness(monkeypatch) -> None:
 def test_api_universe_preset_sizes(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.delenv("WEB_BASIC_AUTH_USER", raising=False)
     monkeypatch.delenv("WEB_BASIC_AUTH_PASSWORD", raising=False)
+    monkeypatch.setenv("WEB_BASIC_AUTH_DEV_OPEN", "1")
     monkeypatch.setattr("jarvise_web.app.db_path", lambda: tmp_path / "missing.db")
     client = TestClient(app)
     data = client.get("/api/universe").json()

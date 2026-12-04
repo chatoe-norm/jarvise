@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from pathlib import Path
 
 import httpx
@@ -28,8 +29,9 @@ from jarvise_web.app import app
 def test_paper_order_journey_stop_exit(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("JARVISE_MARKET_SAFETY", "0")
     monkeypatch.delenv("JARVISE_LIVE_TRADING", raising=False)
-    monkeypatch.delenv("WEB_BASIC_AUTH_USER", raising=False)
-    monkeypatch.delenv("WEB_BASIC_AUTH_PASSWORD", raising=False)
+    monkeypatch.setenv("WEB_BASIC_AUTH_USER", "owner")
+    monkeypatch.setenv("WEB_BASIC_AUTH_PASSWORD", "pw")
+    monkeypatch.delenv("WEB_BASIC_AUTH_DEV_OPEN", raising=False)
     monkeypatch.setattr("jarvise_web.app.redis_get_strict", lambda key: "0")
     monkeypatch.setattr("jarvise_web.app.redis_get", lambda key: None)
     monkeypatch.setattr("jarvise_web.app.redis_get_json", lambda key: {"ok": True})
@@ -78,10 +80,11 @@ def test_paper_order_journey_stop_exit(tmp_path: Path, monkeypatch) -> None:
     conn.close()
 
     client = TestClient(app)
+    token = base64.b64encode(b"owner:pw").decode()
     resp = client.post(
         "/approvals/approve",
         json={"id": row["id"]},
-        headers=ops_csrf_headers({"Accept": "application/json"}),
+        headers=ops_csrf_headers({"Accept": "application/json", "Authorization": f"Basic {token}"}),
     )
     assert resp.status_code == 200
     body = resp.json()
