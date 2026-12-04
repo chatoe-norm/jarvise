@@ -113,7 +113,7 @@ CREATE TABLE IF NOT EXISTS assist_quick_attempt (
     dispatch_payload_hash TEXT,                 -- sha256 of signed payload, never the payload
     dispatch_lease_expires_mono_ms INTEGER,     -- local fence within one process
     dispatch_lease_expires_wall_ms INTEGER,     -- audit/takeover view after restart
-    exchange_order_id     TEXT,                 -- the order this attempt created
+    exchange_order_id     TEXT,                 -- the order this attempt created; 'algo:' prefix for algo ids (see note below)
     target_client_order_id   TEXT,              -- cancel only: client id of the targeted order; never in a UNIQUE
     target_exchange_order_id TEXT,              -- cancel only: exchange id of the targeted order; never in a UNIQUE
     created_at_ms         INTEGER NOT NULL,
@@ -157,6 +157,8 @@ CREATE TRIGGER IF NOT EXISTS assist_quick_attempt_no_delete
 BEFORE DELETE ON assist_quick_attempt
 BEGIN SELECT RAISE(ABORT, 'attempts are never deleted'); END;
 ```
+
+**`orderId` vs `algoId` in one column (Claude r4 NIT).** `exchange_order_id` and `target_exchange_order_id`, and the partial unique index `uq_assist_quick_attempt_exchange_order`, hold both regular order ids and algo order ids, like the existing `order_or_algo_id` (`execute.py:806`, `:874`). Whether the two id spaces can overlap numerically for one symbol is unverified. Rule for PR-2a, which records ids: a regular order id is stored as its decimal string; an **algo order id is stored with the prefix `algo:`** (e.g. `algo:12345`), in both columns. The prefix keeps the two id spaces apart inside the UNIQUE. PR-1 only creates the columns.
 
 **Cancel attempts (Codex r2 F2).** A `leg='cancel'` row records the order it cancels in `target_client_order_id` / `target_exchange_order_id`. Those columns are in no UNIQUE index, so a cancel can target an order whose creation attempt already holds the same `exchange_order_id`, and a cancel retry gets its own row. A Binance cancel response returns the **target's** `orderId`, never an id of its own. That `orderId` goes **only** into `target_exchange_order_id`; a cancel row's own `exchange_order_id` is always NULL, enforced by `CHECK (leg <> 'cancel' OR exchange_order_id IS NULL)`. Without it, storing the response `orderId` on the cancel row would hit `uq_assist_quick_attempt_exchange_order` against the creation attempt, and the cancel could not be recorded. The CHECKs enforce: only cancel rows carry targets, every cancel row names at least one target, and no cancel row has its own `exchange_order_id`. A cancel row's own `client_order_id` (NOT NULL) is a fresh id for the cancel attempt, never the target's client id; otherwise it would collide with the creation attempt's `UNIQUE (venue, account_fp, client_order_id)`.
 
@@ -347,7 +349,7 @@ After confirmation, the **baseline for the key check is `assist_quick_account`**
 | 1 | `protective` | token older | refuse |
 | 0 or 1 | any | token newer | refuse (fail closed) |
 
-**`keys_accepted` helper (Claude r3 MINOR 3).** PR-1 also ships a second pure function in `quick_live/identity.py`: `keys_accepted(current_trade_key_fp, current_read_key_fp, accepted_trade_key_fp, accepted_read_key_fp, rotation_pending) -> bool`. It returns true only when both current key fingerprints equal the accepted ones **and** `rotation_pending = 0`. So a rotation that is pending is never "accepted", even if the env keys reverted (NIT 2). Stamp key fingerprints are not inputs: they are audit-only. `rotation_policy` decides the action class; `keys_accepted` decides whether the current credentials are usable at all. An action needs both.
+**`keys_accepted` helper (Claude r3 MINOR 3).** PR-1 also ships a second pure function in `quick_live/identity.py`: `keys_accepted(current_trade_key_fp, current_read_key_fp, accepted_trade_key_fp, accepted_read_key_fp, rotation_pending) -> bool`. It returns true only when both current key fingerprints equal the accepted ones **and** `rotation_pending = 0`. So a rotation that is pending is never "accepted", even if the env keys reverted (NIT 2). Stamp key fingerprints are not inputs: they are audit-only. `rotation_policy` decides the action class; `keys_accepted` gates **entry, increase and normal management** (after the owner confirmed the rotation). **While a rotation is pending, a protective action needs `rotation_policy` = allow plus the §3.5.3 checkpoint, not `keys_accepted`** (Claude r4 MINOR): `keys_accepted` is false whenever `rotation_pending = 1`, and protective writes while pending are signed with the currently configured keys.
 
 Neither function detects rotations, writes the account row or sends writes; the caller passes the values read from `assist_quick_account`. The guard and CLI use them from PR-2a/PR-4b.
 
