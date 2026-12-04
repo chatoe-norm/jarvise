@@ -262,9 +262,11 @@ def test_inactive_pause_is_not_logged(tmp_path: Path, caplog: pytest.LogCaptureF
         views=(view,),
     )
     messages = _pause_log_messages(caplog)
-    assert not any("account_shadow reason=pause" in message for message in messages)
-    assert not any("account_shadow pause_in_force" in message for message in messages)
-    assert _runs(_shadow_db(tmp_path))
+    assert messages == []
+    _reason, _open, _agree, _danger, _covered, _sizeable, _ex, _unknown, paused, pause_reason, x4 = _runs(
+        _shadow_db(tmp_path)
+    )[0]
+    assert (paused, pause_reason, x4) == (0, "", "unset")
 
 
 def test_pause_in_force_is_logged_once(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -283,8 +285,7 @@ def test_pause_in_force_is_logged_once(tmp_path: Path, caplog: pytest.LogCapture
         views=(view,),
     )
     messages = _pause_log_messages(caplog)
-    assert messages.count("account_shadow pause_in_force reason=streak") == 1
-    assert not any("account_shadow reason=pause" in message for message in messages)
+    assert messages == ["account_shadow pause_in_force reason=streak"]
     _reason, _open, _agree, _danger, _covered, _sizeable, _ex, _unknown, paused, pause_reason, x4 = _runs(
         _shadow_db(tmp_path)
     )[0]
