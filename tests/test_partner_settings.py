@@ -20,12 +20,19 @@ from tests.test_partner_admin import (
 )
 
 from jarvise_assist import partner_admin as pa
+from jarvise_assist import partner_fx_th as fx_th
 from jarvise_assist import partner_ledger as pl
 from jarvise_assist import partner_rules
 from jarvise_assist import partner_store as ps
 from jarvise_assist.partner_audit import GuardResult
 from jarvise_assist.partner_value import AccountValue
-from jarvise_ingest.db import SCHEMA_VERSION, _migrate_partner_fee_settings, open_db
+from jarvise_ingest.db import (
+    SCHEMA_VERSION,
+    _migrate_partner_condition_settings,
+    _migrate_partner_fee_settings,
+    open_db,
+)
+from jarvise_web import partner_portal_api as portal_api
 from jarvise_web.app import app
 
 D = Decimal
@@ -115,8 +122,8 @@ def _partner_notices(sent: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [item for item in sent if item.get("chat_id") is not None]
 
 
-def test_schema_is_46() -> None:
-    assert SCHEMA_VERSION == 46
+def test_schema_is_47() -> None:
+    assert SCHEMA_VERSION == 47
 
 
 def test_override_beats_default_and_backfill_copies_only_a_custom_rate(tmp_path: Path) -> None:
@@ -351,7 +358,7 @@ def test_two_line_p_limits_gets_one_line_reply_and_writes_nothing(
     assert out == {"ok": False, "reason": "one_line"}
     assert sent == [{"text": pa._ONE_LINE_MSG, "reply_markup": None, "message_id": 1}]
     assert conn.execute("SELECT COUNT(*) AS n FROM partner_web_commands").fetchone()["n"] == 0
-    assert ps.min_convert_share_usdt(conn) == D("20")
+    assert ps.min_convert_share_usdt(conn) == D("10")
     conn.close()
 
 
@@ -392,7 +399,193 @@ def test_web_post_waits_for_the_tap_and_settings_get_does_not_write(
     assert got.status_code == 200
     body = got.json()
     assert body["settings"]["fee_default_bps"] == 5000
+    assert body["settings"]["request_ttl_hours"] == 24
+    assert body["settings"]["invite_ttl_hours"] == 24
+    assert body["settings"]["max_deposit_thb"] == "10000000"
+    assert body["settings"]["fx_spread_bps"] == 0
     assert "telegram" not in str(body).lower()
     still = conn.execute("SELECT key, value, updated_ms FROM partner_settings ORDER BY key").fetchall()
     assert [tuple(row) for row in still] == [tuple(row) for row in before_settings]
+    conn.close()
+
+
+def test_fresh_db_seeds_condition_defaults_and_ten_usdt_minimums(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("JARVISE_PARTNER_FX_SPREAD_BPS", raising=False)
+    conn = open_db(tmp_path / "fresh.db")
+    keys = {
+        str(row["key"]): str(row["value"])
+        for row in conn.execute("SELECT key, value FROM partner_settings").fetchall()
+    }
+    assert keys["min_convert_share_usdt"] == "10"
+    assert keys["min_withdraw_cash_usdt"] == "10"
+    assert keys["request_ttl_hours"] == "24"
+    assert keys["invite_ttl_hours"] == "24"
+    assert keys["max_deposit_thb"] == "10000000"
+    assert keys["fx_spread_bps"] == "0"
+    assert ps.min_convert_share_usdt(conn) == D("10")
+    assert ps.min_withdraw_cash_usdt(conn) == D("10")
+    assert ps.request_ttl_hours(conn) == 24
+    assert ps.invite_ttl_hours(conn) == 24
+    assert ps.max_deposit_thb(conn) == D("10000000")
+    assert ps.fx_spread_bps(conn) == 0
+    snap = ps.settings_snapshot(conn)
+    assert snap["settings"]["fx_spread_bps"] == 0
+    conn.close()
+
+
+def test_migration_47_leaves_existing_46_values_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_PARTNER_FX_SPREAD_BPS", "50")
+    conn = open_db(tmp_path / "existing.db")
+    conn.execute("UPDATE partner_settings SET value = '25' WHERE key = 'min_convert_share_usdt'")
+    conn.execute("UPDATE partner_settings SET value = '35' WHERE key = 'min_withdraw_cash_usdt'")
+    conn.execute("UPDATE partner_settings SET value = '60' WHERE key = 'min_deposit_usdt'")
+    conn.execute("UPDATE partner_settings SET value = '40' WHERE key = 'close_min_days'")
+    conn.execute("UPDATE partner_settings SET value = '4000' WHERE key = 'fee_default_bps'")
+    for key in ("request_ttl_hours", "invite_ttl_hours", "max_deposit_thb", "fx_spread_bps"):
+        conn.execute("DELETE FROM partner_settings WHERE key = ?", (key,))
+    conn.commit()
+    _migrate_partner_condition_settings(conn)
+    conn.commit()
+    keys = {
+        str(row["key"]): str(row["value"])
+        for row in conn.execute("SELECT key, value FROM partner_settings").fetchall()
+    }
+    assert keys["min_convert_share_usdt"] == "25"
+    assert keys["min_withdraw_cash_usdt"] == "35"
+    assert keys["min_deposit_usdt"] == "60"
+    assert keys["close_min_days"] == "40"
+    assert keys["fee_default_bps"] == "4000"
+    assert keys["request_ttl_hours"] == "24"
+    assert keys["invite_ttl_hours"] == "24"
+    assert keys["max_deposit_thb"] == "10000000"
+    assert keys["fx_spread_bps"] == "50"
+    conn.close()
+
+
+def test_env_spread_copied_once_then_settings_win(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_PARTNER_FX_SPREAD_BPS", "100")
+    conn = open_db(tmp_path / "spread.db")
+    assert ps.fx_spread_bps(conn) == 100
+    assert fx_th.spread_bps(conn) == 100
+    monkeypatch.setenv("JARVISE_PARTNER_FX_SPREAD_BPS", "200")
+    assert fx_th.spread_bps() == 200
+    assert fx_th.spread_bps(conn) == 100
+    assert fx_th.resolve_quote(conn=conn).spread_bps == 100
+    _migrate_partner_condition_settings(conn)
+    conn.commit()
+    assert ps.fx_spread_bps(conn) == 100
+    conn.close()
+
+
+def test_condition_bounds_and_fallback(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "bounds.db")
+    assert pa.parse_partner_command("p limits request 0") == {"error": "usage"}
+    assert pa.parse_partner_command("p limits invite 169") == {"error": "usage"}
+    assert pa.parse_partner_command("p limits maxthb 999") == {"error": "usage"}
+    assert pa.parse_partner_command("p limits spread 501") == {"error": "usage"}
+    assert ps.canonical_limit_value("request", "12") == "12"
+    assert ps.canonical_limit_value("maxthb", "1000") == "1000"
+    assert ps.canonical_limit_value("spread", "0") == "0"
+    conn.execute("UPDATE partner_settings SET value = 'nope' WHERE key = 'request_ttl_hours'")
+    conn.execute("DELETE FROM partner_settings WHERE key = 'fx_spread_bps'")
+    conn.commit()
+    assert ps.request_ttl_hours(conn) == 24
+    assert ps.fx_spread_bps(conn) == 0
+    conn.close()
+
+
+def test_new_limit_kinds_wait_for_tap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    conn = open_db(tmp_path / "tap.db")
+    _seed(conn, names=[("Bob", "100", "100")])
+    for kind, value, getter, expected in (
+        ("request", "6", ps.request_ttl_hours, 6),
+        ("invite", "8", ps.invite_ttl_hours, 8),
+        ("maxthb", "5000", ps.max_deposit_thb, D("5000")),
+        ("spread", "25", ps.fx_spread_bps, 25),
+    ):
+        before = getter(conn)
+        sent, send = _send_capture()
+        preview = pa.dispatch_admin_command(
+            conn, f"p limits {kind} {value}", send=send, futures=object(), now_ms=NOW
+        )
+        assert preview["ok"] is True
+        assert getter(conn) == before
+        assert _tap(conn, sent, send)["ok"] is True
+        assert getter(conn) == expected
+    conn.close()
+
+
+def test_request_invite_expiry_and_max_deposit_follow_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    conn = open_db(tmp_path / "live.db")
+    _seed(conn, names=[("Bob", "100", "100")])
+    bob = [row for row in ps.list_partners(conn) if row["name"] == "Bob"][0]
+    conn.execute("UPDATE partner SET telegram_user_id = NULL WHERE id = ?", (bob["id"],))
+    conn.execute("UPDATE partner_settings SET value = '2' WHERE key = 'request_ttl_hours'")
+    conn.execute("UPDATE partner_settings SET value = '3' WHERE key = 'invite_ttl_hours'")
+    conn.execute("UPDATE partner_settings SET value = '2500' WHERE key = 'max_deposit_thb'")
+    conn.commit()
+    created = ps.create_request(conn, str(bob["id"]), "convert", NOW, source="admin")
+    assert created["ok"] is True
+    assert int(created["expires_at_ms"]) == NOW + 2 * ps.MS_PER_HOUR
+    invite = ps.create_invite(conn, str(bob["id"]), now_ms=NOW + 1)
+    assert invite["ok"] is True
+    assert int(invite["expires_at_ms"]) == NOW + 1 + 3 * ps.MS_PER_HOUR
+    thb, bad = portal_api._canonical_thb("2500.01", max_thb=ps.max_deposit_thb(conn))
+    assert thb is None and bad is not None
+    assert bad["reason"] == "above_max_deposit"
+    assert bad["max_thb"] == "2500"
+    ok, none = portal_api._canonical_thb("2500", max_thb=ps.max_deposit_thb(conn))
+    assert none is None and ok == D("2500")
+    conn.close()
+
+
+def test_each_of_eight_settings_changes_its_check_by_row_only(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "eight.db")
+    _seed(conn, names=[("Bob", "200", "100")])
+    bob_id = str([row for row in ps.list_partners(conn) if row["name"] == "Bob"][0]["id"])
+    conn.execute("UPDATE partner SET telegram_user_id = NULL WHERE id = ?", (bob_id,))
+    for key, value in (
+        ("min_convert_share_usdt", "900"),
+        ("min_withdraw_cash_usdt", "900"),
+        ("min_deposit_usdt", "500"),
+        ("close_min_days", "365"),
+        ("request_ttl_hours", "5"),
+        ("invite_ttl_hours", "7"),
+        ("max_deposit_thb", "1500"),
+        ("fx_spread_bps", "40"),
+    ):
+        conn.execute("UPDATE partner_settings SET value = ? WHERE key = ?", (value, key))
+    conn.commit()
+    bob = ps.get_partner(conn, bob_id)
+    assert bob is not None
+    blocked_convert = partner_rules.block(conn, bob, "convert", nav=D("1"), now_ms=NOW)
+    assert blocked_convert is not None and blocked_convert.code == "convert_min"
+    blocked_wd = partner_rules.block(conn, bob, "withdraw_profit", nav=D("1"), now_ms=NOW)
+    assert blocked_wd is not None and blocked_wd.code == "withdraw_min"
+    dep = ps.create_request(conn, bob_id, "deposit", NOW, amount=D("100"), source="admin")
+    assert dep.get("reason") == "below_min_deposit"
+    conn.execute("UPDATE partner_settings SET value = '10' WHERE key = 'min_deposit_usdt'")
+    conn.commit()
+    assert ps.apply_deposit(conn, bob_id, D("100"), D("200"), NOW)["ok"]
+    bob = ps.get_partner(conn, bob_id)
+    assert bob is not None
+    blocked_close = partner_rules.block(conn, bob, "close", nav=None, now_ms=NOW)
+    assert blocked_close is not None and blocked_close.code == "close_too_soon"
+    req = ps.create_request(conn, bob_id, "convert", NOW + 30, source="admin")
+    assert req["ok"] is True
+    assert int(req["expires_at_ms"]) == NOW + 30 + 5 * ps.MS_PER_HOUR
+    inv = ps.create_invite(conn, bob_id, now_ms=NOW + 40)
+    assert inv["ok"] is True
+    assert int(inv["expires_at_ms"]) == NOW + 40 + 7 * ps.MS_PER_HOUR
+    _, bad = portal_api._canonical_thb("1500.01", max_thb=ps.max_deposit_thb(conn))
+    assert bad is not None and bad["reason"] == "above_max_deposit"
+    assert fx_th.spread_bps(conn) == 40
     conn.close()

@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import os
 import sqlite3
 import time
 from collections.abc import Iterator
@@ -20,6 +22,8 @@ from pathlib import Path
 from typing import Any
 
 from jarvise_ingest.timeframes import INTERVAL_MS
+
+logger = logging.getLogger(__name__)
 
 SCHEMA_SQL = """
 -- Timestamps: INTEGER Unix milliseconds (UTC)
@@ -1074,8 +1078,8 @@ def _migrate_partner_fee_settings(conn: sqlite3.Connection) -> None:
     )
     seeds = (
         ("fee_default_bps", "5000"),
-        ("min_convert_share_usdt", "20"),
-        ("min_withdraw_cash_usdt", "20"),
+        ("min_convert_share_usdt", "10"),
+        ("min_withdraw_cash_usdt", "10"),
         ("min_deposit_usdt", "50"),
         ("close_min_days", "30"),
     )
@@ -1104,6 +1108,63 @@ def _migrate_partner_fee_settings(conn: sqlite3.Connection) -> None:
             INSERT INTO partner_settings (key, value, updated_ms, updated_by)
             VALUES ('_fee_override_backfilled', '1', 0, 'migration')
             """
+        )
+
+
+def _partner_fx_spread_seed() -> str:
+    """Copy the current env spread once. Invalid or out of range → 0."""
+    raw = (os.environ.get("JARVISE_PARTNER_FX_SPREAD_BPS") or "").strip()
+    if not raw:
+        return "0"
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("partner condition seed fx_spread_bps: env not an integer; using 0")
+        return "0"
+    if value < 0 or value > 500:
+        logger.warning("partner condition seed fx_spread_bps: env %s out of 0..500; using 0", value)
+        return "0"
+    return str(value)
+
+
+def _migrate_partner_condition_settings(conn: sqlite3.Connection) -> None:
+    """Request/invite TTL, max deposit THB, FX spread (migration 47).
+
+    Additive only. A second open probes and returns before any write. Existing
+    migration-46 rows are never rewritten. The FX spread is copied from
+    ``JARVISE_PARTNER_FX_SPREAD_BPS`` once when the row is first inserted.
+    """
+    names = {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+            ("partner_settings",),
+        ).fetchall()
+    }
+    if "partner_settings" not in names:
+        return
+    keys = {str(row[0]) for row in conn.execute("SELECT key FROM partner_settings").fetchall()}
+    needed = {
+        "request_ttl_hours",
+        "invite_ttl_hours",
+        "max_deposit_thb",
+        "fx_spread_bps",
+    }
+    if needed <= keys:
+        return
+    seeds = (
+        ("request_ttl_hours", "24"),
+        ("invite_ttl_hours", "24"),
+        ("max_deposit_thb", "10000000"),
+        ("fx_spread_bps", _partner_fx_spread_seed()),
+    )
+    for key, value in seeds:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO partner_settings (key, value, updated_ms, updated_by)
+            VALUES (?, ?, 0, 'migration')
+            """,
+            (key, value),
         )
 
 
@@ -2432,6 +2493,7 @@ MIGRATIONS: tuple[tuple[int, str, Any, bool], ...] = (
     (44, "partner_deposit_fx", _migrate_partner_deposit_fx, True),
     (45, "partner_web_commands", _migrate_partner_web_commands, True),
     (46, "partner_fee_settings", _migrate_partner_fee_settings, True),
+    (47, "partner_condition_settings", _migrate_partner_condition_settings, True),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 

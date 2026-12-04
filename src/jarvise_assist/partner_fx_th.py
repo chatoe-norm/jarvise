@@ -84,8 +84,8 @@ def _env_thb_per_usdt() -> Decimal:
     return rate
 
 
-def spread_bps() -> int:
-    """Owner spread in basis points, 0..500. Invalid means 0; above 500 is capped."""
+def _env_spread_bps() -> int:
+    """Owner spread from env, 0..500. Invalid means 0; above 500 is capped."""
     raw = (os.environ.get("JARVISE_PARTNER_FX_SPREAD_BPS") or "").strip()
     if not raw:
         return SPREAD_BPS_DEFAULT
@@ -101,6 +101,18 @@ def spread_bps() -> int:
         logger.warning("partner_fx_th %s above %s; capped", SPREAD_ENV, SPREAD_BPS_MAX)
         return SPREAD_BPS_MAX
     return value
+
+
+def spread_bps(conn: Any | None = None) -> int:
+    """Owner spread in basis points. Settings first when ``conn`` is readable; else env."""
+    if conn is not None:
+        try:
+            from jarvise_assist import partner_store as ps
+
+            return int(ps.fx_spread_bps(conn))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("partner_fx_th settings spread unread type=%s; using env", type(exc).__name__)
+    return _env_spread_bps()
 
 
 def spread_in_bounds(bps: int) -> bool:
@@ -159,11 +171,11 @@ def _resolve_base(ts: float) -> tuple[Decimal, RateSource]:
             return rate, SOURCE_ENV
 
 
-def resolve_quote(*, now: float | None = None) -> FxQuote:
+def resolve_quote(*, now: float | None = None, conn: Any | None = None) -> FxQuote:
     """Current deposit quote: market or env base rate, plus the owner spread."""
     ts = time.monotonic() if now is None else float(now)
     base, source = _resolve_base(ts)
-    bps = spread_bps()
+    bps = spread_bps(conn)
     return FxQuote(base_rate=base, source=source, spread_bps=bps, rate=apply_spread(base, bps))
 
 

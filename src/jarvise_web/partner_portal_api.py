@@ -124,21 +124,26 @@ def _thb_to_usdt(thb: Decimal, rate: Decimal) -> Decimal:
     return (thb / rate).quantize(_USDT_QUANT, rounding=ROUND_DOWN)
 
 
-def _canonical_thb(raw: str) -> tuple[Decimal | None, dict[str, Any] | None]:
+def _canonical_thb(
+    raw: str,
+    *,
+    max_thb: Decimal | None = None,
+) -> tuple[Decimal | None, dict[str, Any] | None]:
     """Parse ``amount_thb`` to a 2-decimal amount, or return a 400 body.
 
     Rejects non-numbers, non-finite, <= 0, more than 2 decimal places and
-    anything above ``MAX_DEPOSIT_THB``. The ceiling is checked before any
+    anything above the live max deposit. The ceiling is checked before any
     quantize so huge inputs never raise.
     """
+    ceiling = MAX_DEPOSIT_THB if max_thb is None else Decimal(max_thb)
     try:
         thb = Decimal(str(raw).replace(",", "").strip())
     except InvalidOperation:
         return None, {"ok": False, "reason": "bad_amount"}
     if not thb.is_finite() or thb <= 0:
         return None, {"ok": False, "reason": "bad_amount"}
-    if thb > MAX_DEPOSIT_THB:
-        return None, {"ok": False, "reason": "above_max_deposit", "max_thb": format(MAX_DEPOSIT_THB, "f")}
+    if thb > ceiling:
+        return None, {"ok": False, "reason": "above_max_deposit", "max_thb": format(ceiling, "f")}
     canon = thb.quantize(_THB_QUANT, rounding=ROUND_DOWN)
     if canon != thb or canon <= 0:
         return None, {"ok": False, "reason": "bad_amount_precision"}
@@ -159,7 +164,7 @@ def _partner_request_pending(conn: Any, partner_id: str, *, now_ms: int) -> bool
 
 def _deposit_gate(conn: Any, row: Any, *, now_ms: int) -> dict[str, Any]:
     """Read-only deposit UI facts + locked FX quote. No ledger writes."""
-    q = fx.resolve_quote()
+    q = fx.resolve_quote(conn=conn)
     try:
         quote = auth.mint_deposit_fx_quote(
             partner_id=str(row["id"]),
@@ -185,7 +190,7 @@ def _deposit_gate(conn: Any, row: Any, *, now_ms: int) -> dict[str, Any]:
         "kyc_required": bool(ps.deposit_kyc_required(conn, row)),
         "request_pending": _partner_request_pending(conn, str(row["id"]), now_ms=now_ms),
         "min_deposit_usdt": format(ps.min_deposit_usdt(conn), "f"),
-        "max_deposit_thb": format(MAX_DEPOSIT_THB, "f"),
+        "max_deposit_thb": format(ps.max_deposit_thb(conn), "f"),
         "thb_per_usdt": quote["thb_per_usdt"],
         "base_thb_per_usdt": quote["base_thb_per_usdt"],
         "spread_bps": quote["spread_bps"],
@@ -366,17 +371,25 @@ def _json(data: dict[str, Any], *, status_code: int = 200, token: str | None = N
     return resp
 
 
-def _public_min_deposit() -> str:
-    """Live deposit minimum when the ledger is already there. Does not create or migrate it."""
+def _open_partner_ro() -> sqlite3.Connection | None:
+    """Read-only ledger when the file exists. Does not create or migrate it."""
     path = _db_path()
     if not path.is_file():
-        return format(ps.MIN_DEPOSIT_USDT, "f")
+        return None
     uri = "file:" + quote(path.resolve().as_posix()) + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=2)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only = ON")
+    return conn
+
+
+def _public_min_deposit() -> str:
+    """Live deposit minimum when the ledger is already there. Does not create or migrate it."""
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=2)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only = ON")
+        conn = _open_partner_ro()
+        if conn is None:
+            return format(ps.MIN_DEPOSIT_USDT, "f")
         return format(ps.min_deposit_usdt(conn), "f")
     except (ValueError, OSError, sqlite3.Error):
         return format(ps.MIN_DEPOSIT_USDT, "f")
@@ -387,25 +400,38 @@ def _public_min_deposit() -> str:
 
 @router.get("/meta")
 def partner_meta() -> JSONResponse:
-    q = fx.resolve_quote()
-    return _json(
-        {
-            "ok": True,
-            "terms_version": auth.TERMS_VERSION,
-            "privacy_version": auth.PRIVACY_VERSION,
-            "min_deposit_usdt": _public_min_deposit(),
-            "thb_per_usdt": format(q.rate, "f"),
-            "base_thb_per_usdt": format(q.base_rate, "f"),
-            "spread_bps": q.spread_bps,
-            "source": q.source,
-            "google_client_id": (os.environ.get("JARVISE_PARTNER_GOOGLE_CLIENT_ID") or "").strip() or None,
-            "liff_id": (os.environ.get("JARVISE_PARTNER_LIFF_ID") or "").strip() or None,
-            "line_login": auth.line_login_enabled(),
-            # Portfolio UI (/app): phone/tablet only. Entry is the LINE Mini App.
-            "mobile_only": True,
-            "max_width_px": 1024,
-        }
-    )
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _open_partner_ro()
+    except (OSError, sqlite3.Error):
+        conn = None
+    try:
+        q = fx.resolve_quote(conn=conn)
+        min_deposit = (
+            format(ps.min_deposit_usdt(conn), "f") if conn is not None else format(ps.MIN_DEPOSIT_USDT, "f")
+        )
+        return _json(
+            {
+                "ok": True,
+                "terms_version": auth.TERMS_VERSION,
+                "privacy_version": auth.PRIVACY_VERSION,
+                "min_deposit_usdt": min_deposit,
+                "thb_per_usdt": format(q.rate, "f"),
+                "base_thb_per_usdt": format(q.base_rate, "f"),
+                "spread_bps": q.spread_bps,
+                "source": q.source,
+                "google_client_id": (os.environ.get("JARVISE_PARTNER_GOOGLE_CLIENT_ID") or "").strip()
+                or None,
+                "liff_id": (os.environ.get("JARVISE_PARTNER_LIFF_ID") or "").strip() or None,
+                "line_login": auth.line_login_enabled(),
+                # Portfolio UI (/app): phone/tablet only. Entry is the LINE Mini App.
+                "mobile_only": True,
+                "max_width_px": 1024,
+            }
+        )
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 @router.post("/signup")
@@ -669,7 +695,7 @@ async def partner_deposit(
             return _json({"ok": False, "reason": "closed"}, status_code=400)
         if ps.deposit_kyc_required(conn, row):
             return _json({"ok": False, "reason": "kyc_required"}, status_code=400)
-        thb, bad = _canonical_thb(amount_thb)
+        thb, bad = _canonical_thb(amount_thb, max_thb=ps.max_deposit_thb(conn))
         if bad is not None or thb is None:
             return _json(bad or {"ok": False, "reason": "bad_amount"}, status_code=400)
         satang = int(thb * 100)
@@ -699,7 +725,7 @@ async def partner_deposit(
             quote_id: str | None = str(locked["quote_id"])
             quote_expires: int | None = int(locked["expires_at_ms"])
         else:
-            q = await asyncio.to_thread(fx.resolve_quote)
+            q = await asyncio.to_thread(fx.resolve_quote, conn=conn)
             rate, base_rate, source, spread = q.rate, q.base_rate, q.source, q.spread_bps
             quote_id = None
             quote_expires = None

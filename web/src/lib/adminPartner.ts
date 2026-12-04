@@ -94,6 +94,10 @@ export type AdminPartnerSettings = {
     min_withdraw_cash_usdt: string;
     min_deposit_usdt: string;
     close_min_days: number;
+    request_ttl_hours: number;
+    invite_ttl_hours: number;
+    max_deposit_thb: string;
+    fx_spread_bps: number;
   };
   log: {
     id: number;
@@ -320,7 +324,11 @@ export type AdminCommandBody =
   | { cmd: "carry"; name: string; amount: string; rate: string; reason: string }
   | { cmd: "fee"; mode: "default"; percent: string }
   | { cmd: "fee"; mode: "partner"; name: string; percent: string }
-  | { cmd: "limits"; kind: "convert" | "withdraw" | "deposit" | "close"; value: string };
+  | {
+      cmd: "limits";
+      kind: "convert" | "withdraw" | "deposit" | "close" | "request" | "invite" | "maxthb" | "spread";
+      value: string;
+    };
 
 export type AdminCommandResult = {
   ok: boolean;

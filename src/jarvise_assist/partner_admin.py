@@ -98,8 +98,8 @@ HELP_TEXT = (
     "p fee — ดูส่วนแบ่งแอดมิน\n"
     "p fee default <เปอร์เซ็นต์> — เปลี่ยนค่าเริ่มต้น (ยืนยันก่อน)\n"
     "p fee <ชื่อ> <เปอร์เซ็นต์|default> — กำหนดส่วนแบ่งรายคน (ยืนยันก่อน)\n"
-    "p limits — ดูขั้นต่ำ\n"
-    "p limits <convert|withdraw|deposit|close> <ค่า> — เปลี่ยนขั้นต่ำ (ยืนยันก่อน)\n"
+    "p limits — ดูเงื่อนไขพอร์ต\n"
+    "p limits <convert|withdraw|deposit|close|request|invite|maxthb|spread> <ค่า> — เปลี่ยนเงื่อนไข (ยืนยันก่อน)\n"
     "p dep <ชื่อ> <จำนวน> — บันทึกฝาก (ยืนยันก่อน)\n"
     "p cost <ชื่อ> <ทุนใหม่> <เหตุผล> — ปรับทุน (เหตุผลอย่างน้อย 10 ตัวอักษร)\n"
     "p invite <ชื่อ> — ออกลิงก์เชิญผูก Telegram\n"
@@ -383,7 +383,8 @@ def parse_partner_command(text: str) -> dict[str, Any] | None:
     if head == "limits":
         if len(parts) == 2:
             return {"cmd": "limits", "mode": "show"}
-        if len(parts) == 4 and parts[2].lower() in ("convert", "withdraw", "deposit", "close"):
+        kinds = ("convert", "withdraw", "deposit", "close", "request", "invite", "maxthb", "spread")
+        if len(parts) == 4 and parts[2].lower() in kinds:
             canonical = ps.canonical_limit_value(parts[2].lower(), parts[3])
             if canonical is None:
                 return {"error": "usage"}
@@ -1548,7 +1549,7 @@ def _handle_dep(
         f"V {fmt_usdt(av.value)} · NAV ก่อนฝาก {fmt_nav(plan.nav_pre)}",
         f"หน่วยโดยประมาณ {fmt_units(plan.units_issued)} · ทุนหลัง {fmt_usdt(plan.cost_after)}",
         pk.deposit_kyc_line(conn, partner_id),
-        "ตัวเลขจริงคิดใหม่ตอนกดยืนยัน · หมดอายุใน 24 ชม.",
+        f"ตัวเลขจริงคิดใหม่ตอนกดยืนยัน · หมดอายุใน {ps.request_ttl_hours(conn)} ชม.",
     ]
     last = _latest_nav(conn)
     if last is not None and plan.nav_pre > 0 and last[0] > 0:
@@ -1837,7 +1838,9 @@ def _admin_request_message(
             payout_kyc_id=None if current is None else str(current["id"]),
             partner_name=str(row["name"]),
         )
-    notice += "\nกดยืนยัน = ล็อกตัวเลขตามยอดพอร์ตตอนกด และตั้งเป็นยอดค้างจ่าย\nหมดอายุใน 24 ชม."
+    notice += (
+        f"\nกดยืนยัน = ล็อกตัวเลขตามยอดพอร์ตตอนกด และตั้งเป็นยอดค้างจ่าย\nหมดอายุใน {ps.request_ttl_hours(conn)} ชม."
+    )
     send(notice, reply_markup=_request_buttons(rid))
     return {"ok": True, "cmd": kind, "request_id": rid}
 
@@ -2453,7 +2456,16 @@ def compose_web_command(body: Any) -> dict[str, Any]:
     elif cmd == "limits":
         kind = body.get("kind")
         value = body.get("value")
-        if kind not in ("convert", "withdraw", "deposit", "close") or not isinstance(value, str):
+        if kind not in (
+            "convert",
+            "withdraw",
+            "deposit",
+            "close",
+            "request",
+            "invite",
+            "maxthb",
+            "spread",
+        ) or not isinstance(value, str):
             return _compose_fail(HELP_TEXT)
         text = f"p limits {kind} {value.strip()}"
         partner_name = None
@@ -2908,6 +2920,10 @@ _LIMIT_LABELS = {
     "withdraw": "ถอนกำไรขั้นต่ำ",
     "deposit": "ฝากขั้นต่ำ",
     "close": "ปิดพอร์ตได้หลัง",
+    "request": "คำขอหมดอายุ",
+    "invite": "ลิงก์เชิญหมดอายุ",
+    "maxthb": "ฝากสูงสุด",
+    "spread": "สเปรดเรทฝาก",
 }
 _PREVIEW_LIMIT = 3500
 
@@ -3089,7 +3105,27 @@ def _limit_current(conn: sqlite3.Connection, kind: str) -> str:
         return format(ps.min_withdraw_cash_usdt(conn), "f")
     if kind == "deposit":
         return format(ps.min_deposit_usdt(conn), "f")
-    return str(ps.close_min_days(conn))
+    if kind == "close":
+        return str(ps.close_min_days(conn))
+    if kind == "request":
+        return str(ps.request_ttl_hours(conn))
+    if kind == "invite":
+        return str(ps.invite_ttl_hours(conn))
+    if kind == "maxthb":
+        return format(ps.max_deposit_thb(conn), "f")
+    return str(ps.fx_spread_bps(conn))
+
+
+def _limit_unit(kind: str) -> str:
+    if kind == "close":
+        return "วัน"
+    if kind in ("request", "invite"):
+        return "ชม."
+    if kind == "maxthb":
+        return "THB"
+    if kind == "spread":
+        return "bps"
+    return "USDT"
 
 
 def _handle_limits(
@@ -3109,6 +3145,10 @@ def _handle_limits(
                         f"ถอนกำไรขั้นต่ำ {ps.min_withdraw_cash_usdt(conn)} USDT",
                         f"ฝากขั้นต่ำ {ps.min_deposit_usdt(conn)} USDT",
                         f"ปิดพอร์ตได้หลัง {ps.close_min_days(conn)} วัน",
+                        f"คำขอหมดอายุ {ps.request_ttl_hours(conn)} ชม.",
+                        f"ลิงก์เชิญหมดอายุ {ps.invite_ttl_hours(conn)} ชม.",
+                        f"ฝากสูงสุด {ps.max_deposit_thb(conn)} THB",
+                        f"สเปรดเรทฝาก {ps.fx_spread_bps(conn)} bps",
                     ]
                 )
             )
@@ -3116,7 +3156,7 @@ def _handle_limits(
         kind = str(parsed["kind"])
         new_value = str(parsed["value"])
         old_value = _limit_current(conn, kind)
-        unit = "วัน" if kind == "close" else "USDT"
+        unit = _limit_unit(kind)
         label = _LIMIT_LABELS[kind]
         text = f"{label}: {old_value} → {new_value} {unit}\nกดยืนยันภายใน 10 นาที"
         return _send_setting_preview(
