@@ -1,7 +1,7 @@
 # Quick live PR-1 (foundations): design addendum
 
 Status: Draft for team review. Docs only; no code in this commit.
-Parent spec: `docs/superpowers/specs/2026-12-04-quick-live-execution-design.md` (v6.1), §9 PR-1 row (line 812). Base: origin/main `677abab`.
+Parent spec: `docs/superpowers/specs/2026-12-04-quick-live-execution-design.md` (v6.1), §9 PR-1 row (line 812). Base: branch point origin/main `677abab`; latest origin/main `6c7284a` (PR #453 added migration 47).
 Review folded in: Project Architecture's review of the five PR-1 design points (2026-12-04). Differences from the parent spec are listed in §8.
 
 PR-1 row: `quick_live/` skeleton, `ExecIdentity` (both key fingerprints, credential era), client protocol + `PaperAdapter` + `FakeBinance`, migration (identity, attempts incl. dispatch records and one-shot `PLANNED` rows, events, heartbeat, `rate_state`, ledger tables with namespaced dedup keys and watermarks; additive), mode parsing, inert registry keys (§5). Exit: Main byte-identical; migration idempotent; adapter-raises pin.
@@ -10,18 +10,18 @@ Out of scope: PR-1b, PR-2a (leases, fencing, stamping), PR-2b (ledger logic), PR
 
 ## 1. Migration number
 
-`MIGRATIONS` in `src/jarvise_ingest/db.py` on origin/main ends at **46 `partner_fee_settings`**, so the spec's "migration 46" is taken. PR-1 plans **47**, but takes **whatever number is free at merge**; re-check right before merge.
+`MIGRATIONS` in `src/jarvise_ingest/db.py` on the branch point `677abab` ended at 46 `partner_fee_settings`. Latest origin/main `6c7284a` ends at **47 `partner_condition_settings`** (PR #453). The spec's "migration 46" is taken, and so is 47. PR-1 plans **48**, but takes **whatever number is free at merge**; re-check right before merge.
 
 Strictly additive and idempotent: `CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`, `CREATE TRIGGER IF NOT EXISTS`; no `ALTER` of existing tables; no data writes. `repair=True`, so a partial apply is completed on the next open.
 
-**Rollback risk.** `src/jarvise/cli.py` has strict `user_version != SCHEMA_VERSION` checks (around lines 573, 658, 835; see the rollback note in `db.py` near line 2293). After migration 47 runs, code from before PR-1 sees `user_version` 47 while its `SCHEMA_VERSION` is 46 and exits with "schema mismatch". Jobs, web and cli must be deployed together, and a rollback must roll back all of them together (or restore a DB backup taken before 47).
+**Rollback risk.** `src/jarvise/cli.py` has strict `user_version != SCHEMA_VERSION` checks (around lines 573, 658, 835; see the rollback note in `db.py` near line 2354 on `6c7284a`). After the PR-1 migration runs, code from before PR-1 sees the new `user_version` (48 if 48 is used) while its own `SCHEMA_VERSION` is 47 and exits with "schema mismatch". Jobs, web and cli must be deployed together, and a rollback must roll back all of them together (or restore a DB backup taken before it).
 
-### SCHEMA_VERSION re-pin list (46 → new number), 15 files
+### SCHEMA_VERSION re-pin list (47 → new number, currently 48)
 
-tests/test_assist_cancel_owner.py:58, tests/test_assist_card_sizing.py:350, tests/test_assist_exit_log.py:483, tests/test_assist_journal.py:48, tests/test_assist_pause_reason.py:35, tests/test_assist_quick.py:113, tests/test_assist_quick_config.py:84, tests/test_assist_quick_execute_a1.py:1383, tests/test_assist_quick_m1a1_round1.py:476, tests/test_assist_week_loss_4r.py:375, tests/test_partner_deposit_fx_hardening.py:537, tests/test_partner_fx.py:202, tests/test_partner_kyc.py:77, tests/test_partner_ledger_l1.py:199, tests/test_partner_settings.py:119, tests/test_partner_store.py:40, tests/test_partner_web_auth.py:111.
+tests/test_assist_cancel_owner.py:58, tests/test_assist_card_sizing.py:350, tests/test_assist_exit_log.py:483, tests/test_assist_journal.py:48, tests/test_assist_pause_reason.py:35, tests/test_assist_quick.py:113, tests/test_assist_quick_config.py:84, tests/test_assist_quick_execute_a1.py:1383, tests/test_assist_quick_m1a1_round1.py:476, tests/test_assist_week_loss_4r.py:375, tests/test_partner_deposit_fx_hardening.py:541, tests/test_partner_fx.py:202, tests/test_partner_kyc.py:77, tests/test_partner_ledger_l1.py:199, tests/test_partner_settings.py:126, tests/test_partner_store.py:40, tests/test_partner_web_auth.py:111.
 Not changed: tests/test_partner_ledger_l1.py:101 and tests/test_partner_owner_deposit_a2.py:96 pin 36.
 
-## 2. DDL (migration 47)
+## 2. DDL (PR-1 migration, planned 48)
 
 Conventions: epoch-ms `INTEGER` timestamps. Prices, qty and U amounts are `TEXT` decimal strings (as `assist_exec_intent.ref_price`). Enums are `CHECK` constraints. Venue: `CHECK (venue IN ('demo','live','paper'))`.
 
@@ -224,7 +224,7 @@ Not called from `quick_execute_enabled()` or any existing path. `quick_execute_e
 `FakeBinance` only under `tests/quick_live/`. No `BinanceAdapter`, no empty stubs. Nothing in `src/` imports a trade client from `quick_live/`.
 
 Tests:
-1. Migration: fresh DB → new version; running `migrate` twice is a no-op; upgrade from 46 leaves existing tables' schema unchanged.
+1. Migration: fresh DB → new version; running `migrate` twice is a no-op; upgrade from 47 leaves existing tables' schema unchanged.
 2. Schema introspection matches §2 (columns, CHECKs, indexes, UNIQUE).
 3. Append-only triggers reject UPDATE/DELETE on events.
 4. Ledger UNIQUE dedup; planned-slot unique index.
@@ -249,6 +249,6 @@ Tests:
 
 ## 8. Differences from the parent spec
 
-- Migration number 47 (or next free at merge), not 46.
+- Migration number 48 (or next free at merge), not the spec's 46.
 - Table/column definitions are new.
 - "Both key fingerprints" in the PR-1 row are **key** fingerprints; the stable `account_fp` is added separately (Project Architecture).
