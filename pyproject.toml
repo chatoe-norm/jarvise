@@ -23,6 +23,8 @@ dev = [
   "pytest>=9.1.1",
   "pytest-cov>=7.1.0",
   "fastapi>=0.163.2",
+  # fastapi 0.165.x telemetry breaks on opentelemetry-api 1.46.0
+  "opentelemetry-api<1.46",
   "httpx>=0.28.1",
   "python-multipart>=0.0.34",
   "ruff>=0.17.1",
@@ -40,6 +42,8 @@ rag = [
 web = [
   "webauthn>=3.0.1,<4",
   "fastapi>=0.163.2",
+  # fastapi 0.165.x telemetry breaks on opentelemetry-api 1.46.0
+  "opentelemetry-api<1.46",
   "uvicorn[standard]>=0.54.0",
   "python-multipart>=0.0.34",
   "redis>=6.0,<9",
