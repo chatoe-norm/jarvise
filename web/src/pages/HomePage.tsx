@@ -527,6 +527,7 @@ export function HomePage({
         rows={data.approvals}
         killSwitch={data.status.kill_switch}
         openSymbols={openSymbols}
+        liveTrading={data.status.live_trading}
         onChanged={onRefresh}
         emptyExtra={
           queueEmpty ? (

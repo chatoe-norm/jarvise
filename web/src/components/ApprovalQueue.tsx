@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { useConfirm } from "@/components/ui/confirm-dialog";
+import { approveConfirmBody } from "@/lib/approvalConfirm";
 import { expiresIn, formatNum } from "@/lib/utils";
 
 function approveLabel(card: RecommendationPayload | undefined): string {
@@ -45,6 +46,7 @@ export function ApprovalQueue({
   rows,
   killSwitch,
   openSymbols,
+  liveTrading,
   onChanged,
   emptyExtra,
 }: {
@@ -52,6 +54,8 @@ export function ApprovalQueue({
   killSwitch: boolean;
   /** Symbols with an open paper position; FLAT cards for other symbols are no-ops. */
   openSymbols: ReadonlySet<string>;
+  /** From status.live_trading. Paper copy when false. */
+  liveTrading: boolean;
   onChanged: () => void;
   /** Shown inside this card when the queue has no rows. */
   emptyExtra?: ReactNode;
@@ -72,7 +76,7 @@ export function ApprovalQueue({
       title: symbol ? `${verb} ${symbol}?` : `${verb}รายการนี้?`,
       body:
         kind === "approve"
-          ? "ระบบจะจำลองการเปิดไม้ตามการ์ดนี้"
+          ? approveConfirmBody(row?.action, liveTrading)
           : "การ์ดนี้จะถูกปฏิเสธ และจะไม่เปิดไม้",
       confirmLabel: verb,
       tone: kind === "approve" ? "default" : "danger",

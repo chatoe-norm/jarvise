@@ -231,6 +231,14 @@ def test_empty_body_with_json_content_type_is_accepted(client: TestClient) -> No
     assert metrics.json()["ok"] is True
 
 
+def test_invalid_utf8_json_is_422(client: TestClient) -> None:
+    headers = _allow_headers()
+    headers["Content-Type"] = "application/json"
+    resp = client.post("/kill-switch", content=b'{"state":"\xff"}', headers=headers)
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == "Invalid JSON body"
+
+
 def test_referer_fallback_when_origin_missing(client: TestClient) -> None:
     headers = _allow_headers()
     del headers["Origin"]

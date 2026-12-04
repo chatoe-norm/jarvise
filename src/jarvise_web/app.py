@@ -274,7 +274,7 @@ async def _read_json_object(request: Request) -> dict[str, Any]:
         return {}
     try:
         parsed = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise HTTPException(status_code=422, detail="Invalid JSON body") from exc
     if not isinstance(parsed, dict):
         raise HTTPException(status_code=422, detail="JSON object required")
