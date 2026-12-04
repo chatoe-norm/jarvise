@@ -4,6 +4,7 @@ import { RecommendationCard } from "@/components/RecommendationCard";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { useConfirm } from "@/components/ui/confirm-dialog";
 import { expiresIn, formatNum } from "@/lib/utils";
 
 function approveLabel(card: RecommendationPayload | undefined): string {
@@ -55,6 +56,7 @@ export function ApprovalQueue({
   /** Shown inside this card when the queue has no rows. */
   emptyExtra?: ReactNode;
 }) {
+  const { confirm, dialog } = useConfirm();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<Record<string, boolean>>({});
@@ -63,6 +65,19 @@ export function ApprovalQueue({
   const [cardError, setCardError] = useState<Record<string, string>>({});
 
   async function act(id: string, kind: "approve" | "reject") {
+    const row = rows.find((item) => item.id === id);
+    const symbol = row?.symbol ? String(row.symbol) : "";
+    const verb = kind === "approve" ? "อนุมัติ" : "ปฏิเสธ";
+    const ok = await confirm({
+      title: symbol ? `${verb} ${symbol}?` : `${verb}รายการนี้?`,
+      body:
+        kind === "approve"
+          ? "ระบบจะจำลองการเปิดไม้ตามการ์ดนี้"
+          : "การ์ดนี้จะถูกปฏิเสธ และจะไม่เปิดไม้",
+      confirmLabel: verb,
+      tone: kind === "approve" ? "default" : "danger",
+    });
+    if (!ok) return;
     setBusy(id + kind);
     setError(null);
     try {
@@ -128,7 +143,7 @@ export function ApprovalQueue({
           // Expired cards are refused server-side; don't offer the click.
           disabled={killSwitch || busy !== null || isExpired(r)}
           title={isExpired(r) ? "การ์ดหมดอายุแล้ว — รอรอบสแกนถัดไป" : undefined}
-          onClick={() => act(r.id, "approve")}
+          onClick={() => void act(r.id, "approve")}
         >
           {busy === r.id + "approve" ? "…" : approveLabel(card)}
         </Button>
@@ -137,7 +152,7 @@ export function ApprovalQueue({
           variant="outline"
           className={btn}
           disabled={busy !== null}
-          onClick={() => act(r.id, "reject")}
+          onClick={() => void act(r.id, "reject")}
         >
           {busy === r.id + "reject" ? "…" : rejectLabel(card)}
         </Button>
@@ -244,6 +259,7 @@ export function ApprovalQueue({
 
   return (
     <Card id="approval-queue">
+      {dialog}
       <CardHeader>
         <CardTitle>Approval queue</CardTitle>
         <CardDescription>

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import httpx
 from fastapi.testclient import TestClient
+from tests.web_csrf import ops_csrf_headers
 
 from jarvise_analyze.engine import analyze_snapshot
 from jarvise_ingest.db import (
@@ -79,8 +80,8 @@ def test_paper_order_journey_stop_exit(tmp_path: Path, monkeypatch) -> None:
     client = TestClient(app)
     resp = client.post(
         "/approvals/approve",
-        data={"id": row["id"]},
-        headers={"Accept": "application/json"},
+        json={"id": row["id"]},
+        headers=ops_csrf_headers({"Accept": "application/json"}),
     )
     assert resp.status_code == 200
     body = resp.json()
