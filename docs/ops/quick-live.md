@@ -104,7 +104,7 @@ Main never leaves live. Use this path only with a written waiver or deferral fro
 - [ ] `quick_stage_live_risk_pct` 0.25 for the first `quick_stage_live_trades` (5) live trades.
 - [ ] `quick_max_concurrent` forced to `quick_stage_max_concurrent` (1) during the ramp.
 - [ ] An unknown 4xx is UNKNOWN and is queried, not treated as a clear reject.
-- [ ] Chana reviews the first 5 trades. The ramp ends only on her tap.
+- [ ] Chana reviews the first 5 trades. The ramp ends only on Chana's tap.
 
 ## D-1…D-5 evidence
 

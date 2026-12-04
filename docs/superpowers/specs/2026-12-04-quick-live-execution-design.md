@@ -220,7 +220,7 @@ Detach (sign flip) and quarantine: same accounting — they keep exposure, slot 
    - **priceProtect (v6 clarification).** Two settings: `quick_sl_price_protect` (whether **our** stops are sent with `priceProtect=true`; default off) and `quick_guard_accept_price_protect` (whether a stop with `priceProtect=true` counts as coverage; default off). A price-protected stop can be skipped when mark and last diverge, so it is conditional protection. **Invariant:** our own stops are unconditional, so `quick_sl_price_protect` must be **off** unless `quick_guard_accept_price_protect` is on; with the defaults both are off and the guard never adds a stop because of its own priceProtect flag. Neither setting can silently replace required unconditional coverage.
    - Trigger source acceptance: `quick_guard_accept_owner_trigger` default `mark,last` (values `mark` = MARK_PRICE, `last` = CONTRACT_PRICE). Alerts about an owner stop are deduplicated per stop id.
    - An owner **STOP-limit** (`STOP`) does **not** count. The guard adds its own STOP_MARKET and alerts.
-   - An owner STOP_MARKET that covers is accepted (`quick_guard_accept_owner_stop`, default on). Our stop plus his: keep both.
+   - An owner STOP_MARKET that covers is accepted (`quick_guard_accept_owner_stop`, default on). Our stop plus the owner's: keep both.
 3. **Ownership proof (v6).** Position size alone is not proof. `ownership.py` keeps a per-symbol, per-generation state `(positionAmt, entryPrice, updateTime, last_trade_id, bot_qty, owner_qty)`.
    - **Trade source and identity.** `userTrades(symbol, fromId=last_trade_id)`, **paged** (`quick_trades_page_limit` per page, at most `quick_trades_max_pages` pages per pass) and **deduplicated by (venue, account, symbol, trade id)**. `/fapi/v1/userTrades` returns `orderId` but no `clientOrderId`, so a trade is classified **by `orderId` only**. Before classifying, the code resolves every attempt's `orderId`, and for triggered algo stops/TPs the child `actualOrderId`. A trade whose `orderId` is not mapped while any attempt on that symbol is unresolved is `pending`, not owner.
    - **Allocation of reductions (v6, by the origin of the reducing trade).**
@@ -360,7 +360,7 @@ Main never leaves live. D-1 from the ledger copy is not affirmative evidence. O-
 - **Market-only:** `quick_entry_types = market` (this is also the v6 default independent of (a)/(b)).
 - `quick_stage_live_risk_pct` 0.25 for the first `quick_stage_live_trades` 5 live trades; `quick_max_concurrent` forced to `quick_stage_max_concurrent` (1).
 - An unknown 4xx is UNKNOWN and is queried.
-- Chana reviews the first 5 trades (ramp ends only on her tap).
+- Chana reviews the first 5 trades (ramp ends only on Chana's tap).
 
 **Recommendation: (a).** Order: dry-run soak → if (a), the window and restore → first live ramp.
 
