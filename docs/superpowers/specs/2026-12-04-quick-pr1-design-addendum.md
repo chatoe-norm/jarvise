@@ -1,15 +1,19 @@
 # Quick live PR-1 (foundations): design addendum
 
-Status: Draft, fix round 1 (Chana approved t578u). Docs only; no code in this commit.
+Status: Draft, fix round 2 of max 3 (Chana approved). Docs only; no code in this commit.
 Parent spec: `docs/superpowers/specs/2026-12-04-quick-live-execution-design.md` (v6.1), §9 PR-1 row (line 812).
 Base: origin/main `6c7284a` (branch rebased onto it).
-Reviews folded in: Project Architecture (five design points), Claude design r1, Codex design r1. Fix mapping in §9.
+Reviews folded in: Project Architecture (five design points), Claude design r1, Codex design r1, Claude design r2, Codex design r2. Fix mappings in §9.
 
 PR-1 row: `quick_live/` skeleton, `ExecIdentity` (both key fingerprints, credential era), client protocol + `PaperAdapter` + `FakeBinance`, migration (identity, attempts incl. dispatch records and one-shot `PLANNED` rows, events, heartbeat, `rate_state`, ledger tables with namespaced dedup keys and watermarks; additive), mode parsing, inert registry keys (§5). Exit: Main byte-identical; migration idempotent; adapter-raises pin.
 
 Out of scope: PR-1b, PR-2a (leases, fencing, stamping), PR-2b (ledger logic), PR-2c/2d/2e (§13d), PR-3 (transport, `BinanceAdapter`).
 
-Two decisions are written as defaults **pending Chana confirmation**: Q1 account-uid source (§3.2) and Q2 key rotation with an open Quick trade (§3.3).
+**Chana's decisions (2026-12-04), recorded as decided:**
+- **Q1 — account identity source:** the **owner-confirmed label** path is used for this stage. The uid path is **deferred** until a supported futures endpoint that returns the account uid is verified (§3.2).
+- **Q2 — key rotation with an open Quick trade:**
+  - (1) While the owner's rotation confirmation is pending, **only protective actions** are allowed: re-place/restore a stop, reduce, close. **No new entry and no increase** (§3.3).
+  - (2) After the owner confirms it is the same account, the current key fingerprints are compared against **`assist_quick_account`** (the current canonical row). The stamp key fingerprints in `assist_quick_identity` are **audit-only** from then on. Old previews/callbacks are still rejected after rotation (§3.3).
 
 ## 1. Migration number
 
@@ -17,7 +21,7 @@ Two decisions are written as defaults **pending Chana confirmation**: Q1 account
 
 Strictly additive and idempotent: `CREATE TABLE IF NOT EXISTS`, `CREATE [UNIQUE] INDEX IF NOT EXISTS`, `CREATE TRIGGER IF NOT EXISTS`; no `ALTER` of existing tables; no data writes. `repair=True`.
 
-**Rollback plan.** `src/jarvise/cli.py` has strict `user_version != SCHEMA_VERSION` checks (lines 573, 658, 835, 929, 1043; rollback note in `db.py` near line 2354). `src/jarvise_ingest/db_cli.py`, `src/jarvise_web/admin_partner_api.py` and `src/jarvise_assist/watch.py` also import `SCHEMA_VERSION`.
+**Rollback plan.** `src/jarvise/cli.py` has strict `user_version != SCHEMA_VERSION` checks (lines 573, 658, 835, 929, 1043; rollback note in `db.py` near line 2354). `src/jarvise_ingest/db_cli.py` and `src/jarvise_web/admin_partner_api.py` also import `SCHEMA_VERSION`. (`src/jarvise_assist/watch.py` only mentions it in a comment at line 1431; it does not import it.)
 - After the PR-1 migration runs, the DB has `user_version = 48`. Code from before PR-1 expects 47 and exits with "schema mismatch".
 - Deploy jobs, web and cli together.
 - **Rolling back code alone is not enough**: the DB stays at 48. A rollback needs either (a) a **coordinated DB restore** of a backup taken before migration 48, together with the old code, or (b) schema-compatible code (old behaviour with `SCHEMA_VERSION = 48`). The additive new tables are ignored by old code, so (b) is possible, but it is a code change.
@@ -65,7 +69,7 @@ CREATE INDEX IF NOT EXISTS idx_assist_quick_identity_acct_symbol
 
 ### 2.2 Account identity and credential era — `assist_quick_account` (new)
 
-One row per venue. Holds the current canonical account identity, its source, the current key fingerprints and the durable credential-era counter (§4.2 (a) "bump"). The raw uid and any key are never stored.
+One row per venue. Holds the current canonical account identity, its source, the **current accepted** key fingerprints and the durable **per-venue** credential-era counter (§4.2 (a) "bump"; per-venue rule in §3.3). The raw uid, the raw label and any key are never stored.
 
 ```sql
 CREATE TABLE IF NOT EXISTS assist_quick_account (
@@ -75,7 +79,7 @@ CREATE TABLE IF NOT EXISTS assist_quick_account (
     fp_scheme           TEXT NOT NULL,           -- 'jvq-acctfp-v1'
     trade_key_fp        TEXT NOT NULL,
     read_key_fp         TEXT NOT NULL,
-    credential_era      INTEGER NOT NULL DEFAULT 0 CHECK (credential_era >= 0),
+    credential_era      INTEGER NOT NULL DEFAULT 0 CHECK (credential_era >= 0),  -- per venue (§3.3)
     rotation_pending    INTEGER NOT NULL DEFAULT 0 CHECK (rotation_pending IN (0,1)),  -- §3.3
     confirmed_by_owner  INTEGER NOT NULL DEFAULT 0 CHECK (confirmed_by_owner IN (0,1)),
     confirmed_at_ms     INTEGER,
@@ -109,9 +113,13 @@ CREATE TABLE IF NOT EXISTS assist_quick_attempt (
     dispatch_payload_hash TEXT,                 -- sha256 of signed payload, never the payload
     dispatch_lease_expires_mono_ms INTEGER,     -- local fence within one process
     dispatch_lease_expires_wall_ms INTEGER,     -- audit/takeover view after restart
-    exchange_order_id     TEXT,
+    exchange_order_id     TEXT,                 -- the order this attempt created
+    target_client_order_id   TEXT,              -- cancel only: client id of the targeted order; never in a UNIQUE
+    target_exchange_order_id TEXT,              -- cancel only: exchange id of the targeted order; never in a UNIQUE
     created_at_ms         INTEGER NOT NULL,
     updated_at_ms         INTEGER NOT NULL,
+    CHECK (leg = 'cancel' OR (target_client_order_id IS NULL AND target_exchange_order_id IS NULL)),
+    CHECK (leg <> 'cancel' OR target_client_order_id IS NOT NULL OR target_exchange_order_id IS NOT NULL),
     CHECK (state <> 'PLANNED' OR planned_slot IS NOT NULL),
     CHECK (planned_used = 0 OR planned_slot IS NOT NULL),
     CHECK ((state = 'TERMINAL') = (terminal_outcome IS NOT NULL)),
@@ -139,7 +147,17 @@ WHEN (OLD.dispatch_signed_ts_ms IS NOT NULL AND NEW.dispatch_signed_ts_ms IS NOT
   OR (OLD.dispatch_lease_expires_mono_ms IS NOT NULL AND NEW.dispatch_lease_expires_mono_ms IS NOT OLD.dispatch_lease_expires_mono_ms)
   OR (OLD.dispatch_lease_expires_wall_ms IS NOT NULL AND NEW.dispatch_lease_expires_wall_ms IS NOT OLD.dispatch_lease_expires_wall_ms)
 BEGIN SELECT RAISE(ABORT, 'dispatch record is immutable'); END;
+
+-- Attempts are never deleted: a PLANNED id is never reused, and the dispatch record cannot be
+-- removed by deleting its row. Known SQLite limit: INSERT OR REPLACE deletes without firing
+-- BEFORE DELETE triggers unless PRAGMA recursive_triggers = ON, so repo never uses
+-- INSERT OR REPLACE / REPLACE on this table (test 5b).
+CREATE TRIGGER IF NOT EXISTS assist_quick_attempt_no_delete
+BEFORE DELETE ON assist_quick_attempt
+BEGIN SELECT RAISE(ABORT, 'attempts are never deleted'); END;
 ```
+
+**Cancel attempts (Codex r2 F2).** A `leg='cancel'` row records the order it cancels in `target_client_order_id` / `target_exchange_order_id`. Those columns are in no UNIQUE index, so a cancel can target an order whose creation attempt already holds the same `exchange_order_id`, and a cancel retry gets its own row. `client_order_id` and `exchange_order_id` on a cancel row identify the cancel request itself, if it has an id, and stay under the existing UNIQUE rules. The CHECKs enforce: only cancel rows carry targets, and every cancel row names at least one target. A cancel row's own `client_order_id` (NOT NULL) is a fresh id for the cancel attempt, never the target's client id; otherwise it would collide with the creation attempt's `UNIQUE (venue, account_fp, client_order_id)`.
 
 - `ABORTED`: fenced abort, persisted but never sent (§8b fencing). `WRITTEN_OFF`: an UNKNOWN attempt written off (§3.2 item 7); late materialisation is adopted into its own row, never duplicated (the UNIQUE on client/exchange order id enforces this).
 - One-shot flip (PR-2a): `UPDATE assist_quick_attempt SET planned_used = 1 WHERE attempt_id = ? AND planned_used = 0`; zero rows updated → nothing is sent.
@@ -204,6 +222,11 @@ CREATE TABLE IF NOT EXISTS assist_quick_rate_state (
 
 The spec's dedup key is `(venue, account_fp, symbol, resource, source, source_id)`. `entry_kind` is **added** to it so one fill can carry both an exposure change and a realised segment. Funding payments are income events and use `source='income'`. Realised rows carry the exchange event time for day attribution (§4.3: segment belongs to the day of its exchange event time, by `quick_day_reset_time`).
 
+**Realised and income rows (Claude r2 MINOR 5).**
+- **One net signed row per exchange trade** (`source='trade'`, `source_id` = that `userTrades` trade id): `amount = realizedPnl + fee_signed`, with `fee_signed = −abs(fee)` (spec §4.3 "Signed cash flows"; "fees are costs"). Worked example: realizedPnl −10, commission 1 → `amount = −11`. PnL and commission are never two rows. "Trade" here is one `userTrades` fill, i.e. one spec §4.3 segment. Several fills of one Quick position are several rows, one per trade id, so each keeps its own `exchange_event_ts_ms` for day attribution.
+- A funding payment is its own row: `source='income'`, `source_id` = income `tranId`, `entry_kind='realised'`.
+- **State:** realised and income rows are booked facts, not reservations, so they are inserted with `state='consumed'` and never move to `open` or `released`. (`open`/`released` describe reservations; `consumed` on a reservation means it moved to exposure.)
+
 ```sql
 CREATE TABLE IF NOT EXISTS assist_quick_ledger_entry (
     id                    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -247,33 +270,73 @@ Ledger and (later) leases are keyed by the stable `account_fp`.
 - Length is a **code constant** `FP_HEX_LEN = 32` (128 bits), with scheme tag `jvq-keyfp-v1`. Not a runtime setting.
 - Byte encoding (UTF-8 text parts, `\x00` separators, inner digest as **raw 32 bytes**):
   `trade_key_fp = hex(sha256(b"jvq-keyfp-v1\x00" + venue + b"\x00" + sha256(api_key_utf8).digest()))[:32]`
-  `read_key_fp` likewise from `BINANCE_API_KEY`.
+  where `api_key` = `BINANCE_TRADE_API_KEY`. `read_key_fp` likewise from `BINANCE_API_KEY`.
 - No signed call. Raw key and inner hash are never stored or logged.
 - Known-answer vectors (api_key = `test-api-key`):
   - live: `6f9a0b10275f4e7e1d9ba6385a734978`
   - demo: `43cf4aea3bcb70b68e827467886886f2`
 
-### 3.2 Stable account fingerprint — Q1 default, pending Chana confirmation
+### 3.2 Stable account fingerprint — Q1 decided by Chana (2026-12-04): owner-confirmed label
 
-- Encoding: `account_fp = hex(sha256(b"jvq-acctfp-v1\x00" + venue + b"\x00" + fp_source + b"\x00" + value))[:32]`, `fp_source ∈ {uid, label}`. Including `fp_source` makes uid and label namespaces distinct.
-- **Path A (uid):** fetched **once** at `check-key`/onboarding via a signed **read**, never on a hot path; only the derived `account_fp` is persisted in `assist_quick_account`. Whether futures endpoints on fapi/demo-fapi return a uid is unverified (spot `GET /api/v3/account` does). If no futures uid exists, only Path B is available.
-- **Path B (label fallback):** a per-venue account label that the owner confirms. Written only by an **owner-only CLI step** (not a Telegram callback, not `q settings`), which sets `confirmed_by_owner = 1`. An **empty or whitespace label is refused**; no fingerprint is computed.
-- A label does **not** bind to the actual exchange account; it is weaker than a uid. Say so in the owner prompt.
-- `fp_source` is recorded in `assist_quick_account`. The canonical `account_fp` is **persisted once and never recomputed** from a changed length or a changed source. Switching label → uid is an explicit owner-confirmed migration that rewrites ledger/lease/rate keys in one transaction (later PR; not PR-1).
-- **Pending Chana confirmation:** default = Path A if a futures uid endpoint exists on both hosts, else Path B.
+- Encoding: `account_fp = hex(sha256(b"jvq-acctfp-v1\x00" + venue + b"\x00" + fp_source + b"\x00" + value))[:32]`, `fp_source ∈ {uid, label}`. Including `fp_source` makes uid and label namespaces distinct. For this stage `fp_source = 'label'`.
+- **Decision (Q1, Chana, 2026-12-04):** account identity uses the **owner-confirmed label** path for this stage.
+- **Label path (this stage):** a per-venue account label that the owner chooses and confirms.
+  - **Normalisation before hashing, in this order:**
+    1. Unicode NFC normalisation;
+    2. trim leading and trailing whitespace (Unicode `str.strip()`, which also removes NBSP and ideographic space);
+    3. **case is preserved** (no case folding). Reason: case folding (especially `.lower()`) is locale-dependent for some scripts, and a label is an owner-chosen token. Consequence: `"Main"` and `"main"` are different labels and give different fingerprints. The owner prompt shows the exact normalised label that will be stored.
+  - An **empty label after normalisation is refused**; no fingerprint is computed.
+  - Written only by an **owner-only CLI step** (not a Telegram callback, not `q settings`), which sets `confirmed_by_owner = 1` and `confirmed_at_ms`.
+  - A label does **not** bind to the actual exchange account; it is weaker than a uid. The owner prompt says so. This is why a key-fingerprint change always needs the owner's "same account" confirmation (§3.3).
+- **uid path (deferred):** a one-time signed READ at `check-key` that returns the exchange account uid. It is **not used in this stage**: no supported futures endpoint on fapi/demo-fapi that returns a uid has been verified (the documented USD-M futures account responses do not expose one). It can be enabled later only after such an endpoint is verified on both hosts. Switching label → uid is then an explicit owner-confirmed migration that rewrites ledger/lease/rate keys in one transaction (later PR; not PR-1).
+- `fp_source` is recorded in `assist_quick_account`. The canonical `account_fp` is **persisted once and never recomputed** from a changed length, normalisation or source.
 
-Vectors (value = `123456`): live uid `161c61d658b8301820f7024eed2d3448`, live label `6676042254d670a4faeb8ea8c89fc384`, demo uid `7c98d65fcbf97acbbdd86eaa55568844`, demo label `9d90c81999cd723dd0f143c2df8fafa0`.
+**Which PR writes the account row (Claude r2 MINOR 4).** PR-1 only creates `assist_quick_account` (empty). The owner-only label CLI is **PR-2a**, together with identity stamping, because a stamp needs the canonical `account_fp` and the CLI is a Quick-only command (no Main file changes). **Before the venue's row exists** (or while `confirmed_by_owner = 0`): Quick is not armed on that venue. No Quick intent is stamped and no Quick write is sent; reads and alerts only. Existing Main behaviour is unaffected.
 
-### 3.3 Key rotation with an open Quick trade — Q2 default, pending Chana confirmation
+Vectors (`fp_source = label`, value = `123456`): live `6676042254d670a4faeb8ea8c89fc384`, demo `9d90c81999cd723dd0f143c2df8fafa0`.
+Normalisation vectors (live, label): `"  123456  "` → `6676042254d670a4faeb8ea8c89fc384` (same as `123456`); `"Main"` → `8bfe55a949bb1441a7e09959505abbbc`; `"main"` → `6f7969f1bacbbf4378c36781e9501616` (case preserved, so different).
+Deferred uid vectors (encoding only, not used in this stage; value = `123456`): live uid `161c61d658b8301820f7024eed2d3448`, demo uid `7c98d65fcbf97acbbdd86eaa55568844`.
 
-- `account_fp` and venue unchanged, but `trade_key_fp`/`read_key_fp` differ, or `credential_era` differs:
-  - set `rotation_pending = 1` in `assist_quick_account`;
-  - **refuse new actions** (entries, new management writes, callbacks/confirms from the old era);
-  - **keep protective stops** already on the exchange; the guard does not cancel them;
-  - alert the owner.
-- Management continues **only after the owner confirms it is the same account**. On confirm: `rotation_pending = 0`, update stored key fps, and the stamped intents keep their `account_fp`.
-- Venue or `account_fp` mismatch → refuse (no write), alert. No owner override in this addendum.
-- **Pending Chana confirmation.**
+### 3.3 Key rotation with an open Quick trade — Q2 decided by Chana (2026-12-04)
+
+**Credential era is per venue.** `assist_quick_account` has one row per venue, so `credential_era` is a per-venue counter. It is bumped **only** when the owner confirms a key rotation for that venue (below). A live→demo→live mode window is not a key swap of either venue: it bumps neither row, unless the key fingerprints of that venue changed, which is handled as a rotation of that venue. Stamps record the era of their own venue at stamp time.
+
+**Detection.** For the venue's `assist_quick_account` row, compare the key fingerprints computed from the current env (`BINANCE_TRADE_API_KEY`, `BINANCE_API_KEY`) with the row's accepted `trade_key_fp`/`read_key_fp`. If `account_fp` and venue match but a key fingerprint differs: set `rotation_pending = 1` (if not already) and alert the owner. Detection never bumps the era and never changes the accepted key fingerprints.
+
+**While `rotation_pending = 1` (decision 1):**
+- **Allowed: protective actions only** — re-place/restore a protective stop (including resizing it after a TP or partial fill), reduce, close.
+- **Refused: new entry and increase**, including entry/increase previews, callbacks and confirms. The era is not bumped until confirmation, so while pending these are refused by action class, not by era.
+- Protective stops already on the exchange stay; the guard does not cancel them.
+- Protective actions are signed with the **currently configured** keys. If a protective write fails (for example because the new key belongs to another account or lacks permission), the guard raises an **urgent repeating alert** and retries on the next pass; it never stops trying to protect. Consistent with spec §0(e) "No naked-position 'pause'" (line 37) and O-7 "no path that leaves a managed Quick naked on purpose" (line 988), and with `freeze_new`, where "new exposure is refused ... but protective and exit writes stay allowed" (lines 326-328).
+
+**Owner confirmation (decision 2, option (a)).** Management continues normally **only after the owner confirms it is the same account**, through an owner-only CLI step (PR-2a, same command family as the label step). In one transaction:
+- `rotation_pending = 0`;
+- `trade_key_fp`/`read_key_fp` ← the current key fingerprints (they become the accepted keys);
+- `credential_era` ← `credential_era + 1`;
+- `account_fp` unchanged.
+
+After confirmation, the **baseline for the key check is `assist_quick_account`**: an action is allowed when the current key fingerprints equal the accepted ones in that row (and venue and `account_fp` match). The stamp's `trade_key_fp`, `read_key_fp`, `trade_key_id`, `read_key_id` and `credential_era` in `assist_quick_identity` are **audit-only** from detection onward (while pending and after confirmation): they record what was current at stamp time and are never rewritten and never used to refuse an action. Otherwise the protective actions allowed while pending would be refused by a stamp-vs-current key mismatch. This refines spec §3.1 line 122 ("builds its client from the stamp ... fingerprint differs → refuse") for key fingerprints and era; the venue and `account_fp` checks of that line stay (listed in §8).
+
+**Old previews, callbacks and confirms stay rejected.** Every preview/callback/confirm token carries the `credential_era` current when it was issued (the era of the venue's `assist_quick_account` row at issue time). At use, it is refused when that era is lower than the row's current `credential_era`. Because the era is bumped at confirmation, tokens issued before the rotation — and tokens issued while it was pending, which carry the pre-rotation era — are refused after confirmation, including after a restart (the era is in the DB).
+
+**Restart.** `rotation_pending`, the accepted key fingerprints and `credential_era` are persisted in `assist_quick_account`, so the same decisions hold after a restart.
+
+**Mismatch.** Venue or `account_fp` mismatch → refuse (no write), alert. No owner override in this addendum.
+
+**PR-1 scope.** PR-1 ships the schema and a **pure policy function** `rotation_policy(rotation_pending, action_class, token_era, current_era)` in `quick_live/identity.py` (no I/O):
+- `action_class` ∈ {`entry`, `increase`, `protective` (re-place/restore stop, reduce, close)}, classified by what the action does, whether it comes from the guard or from a preview/callback/confirm.
+- `token_era`: the era carried by the preview/callback/confirm token, or `None` for guard/worker actions.
+- Rules, in order: (1) `token_era` is not `None` and `token_era < current_era` → `refuse`; (2) `rotation_pending` and `action_class` ∈ {`entry`, `increase`} → `refuse`; (3) otherwise → `allow`.
+
+| rotation_pending | action_class | token era vs current | Result |
+|---|---|---|---|
+| 0 | any | none / equal | allow |
+| 0 | any | token older | refuse |
+| 1 | `protective` | none / equal | allow |
+| 1 | `entry`, `increase` | any | refuse |
+| 1 | `protective` | token older | refuse |
+
+The function does not detect rotations, compare key fingerprints, write the account row or send writes; the caller passes `rotation_pending` and the eras from `assist_quick_account`. The guard and CLI use it from PR-2a/PR-4b.
 
 ## 4. Inert registry keys (PR-1 only)
 
@@ -311,13 +374,17 @@ Not called from `quick_execute_enabled()` (`quick_execute.py:84`, re-exported at
 | read | `query_order_by_client_id(symbol, client_id)` | `query_order_by_client_id` |
 | read | `query_algo_by_client_id(symbol, client_id)` | `query_algo_by_client_id` |
 | read | `mark_price(symbol)` | `mark_price` (public) |
+| read | `symbol_filters(symbol)` | `symbol_filters` (public `exchangeInfo`; sizing) |
+| signed read | `usdt_wallet_and_available()` | `usdt_wallet_and_available` (sizing) |
+| signed write | `set_isolated(symbol)` | `set_isolated` (entry path) |
+| signed write | `set_leverage(symbol, leverage)` | `set_leverage` (entry path) |
 | signed write | `market_order(...)` | `market_order` |
 | signed write | `place_algo_stop(...)` | `place_algo_stop` |
 | signed write | `cancel_order(...)` | `cancel_order` |
 | signed write | `cancel_algo(...)` | `cancel_algo` |
 | signed write | `cancel_algo_by_client_id(...)` | `cancel_algo_by_client_id` |
 
-`userTrades` and income reads are added when PR-2b/PR-4a need them. `PaperAdapter`: raises `SignedWriteRefused` on every signed-write method; **no network I/O in PR-1**. The dry-run mark (§4.2) is supplied by an injected read-only mark provider; in PR-1 tests it is a stub.
+`userTrades` and income reads are added when PR-2b/PR-4a need them. `PaperAdapter`: raises `SignedWriteRefused` on every **signed-write** method in the table (`set_isolated`, `set_leverage`, `market_order`, `place_algo_stop`, `cancel_order`, `cancel_algo`, `cancel_algo_by_client_id`); **no network I/O in PR-1**. Signed and public reads are served from injected stubs in PR-1 tests. The dry-run mark (§4.2) is supplied by an injected read-only mark provider; in PR-1 tests it is a stub.
 
 Tests:
 1. Migration: fresh DB → new version; `migrate` twice is a no-op; upgrade from 47 leaves existing tables unchanged.
@@ -325,24 +392,31 @@ Tests:
 3. Text PK NULL rejected (identity, attempt, heartbeat, account).
 4. Append-only triggers reject UPDATE/DELETE on events; `db prune` unaffected.
 5. Dispatch-record trigger rejects changing a set `dispatch_*` column; allows setting a NULL one once.
-6. Ledger UNIQUE: exposure + realised for the same trade coexist; income funding row stored with event time; realised without event time rejected.
-7. Attempt order-id UNIQUE and exchange-order partial unique; planned-slot unique.
+5b. No-delete trigger rejects DELETE on attempts. `INSERT OR REPLACE` on an existing attempt is rejected only with `PRAGMA recursive_triggers = ON`; test documents the default-pragma behaviour and `repo` has no `REPLACE` on attempts (grep pin).
+6. Ledger UNIQUE: exposure + realised for the same trade coexist; income funding row stored with event time; realised without event time rejected; a second realised row for the same trade id rejected; realised/income rows inserted with `state='consumed'`.
+7. Attempt order-id UNIQUE and exchange-order partial unique; planned-slot unique. Cancel: creation attempt with `exchange_order_id=X`, then a `leg='cancel'` attempt with `target_exchange_order_id=X` succeeds, then a cancel retry (new attempt, same target) succeeds; cancel row without a target rejected; non-cancel row with a target rejected.
 8. Watermark PK includes `stream`; rate PK includes `scope`, `interval_s`.
 9. `ExecIdentity` round-trip.
-10. Fingerprints: known-answer vectors (§3.1, §3.2); demo ≠ live; length 32; raw key/inner hash absent from rows, logs, repr; `account_fp` unchanged across key rotation; empty label refused.
+10. Fingerprints: known-answer vectors (§3.1, §3.2, including normalisation vectors); demo ≠ live; length 32; raw key/inner hash/raw label absent from rows, logs, repr; `account_fp` unchanged across key rotation; label trim (`"  123456  "` = `"123456"`); case preserved (`"Main"` ≠ `"main"`); empty/whitespace-only label refused.
 11. Adapter-raises pin: `PaperAdapter` raises on every signed-write method in the table; no network.
 12. Mode parser table.
 13. Pin: `quick_execute_enabled()` unchanged for every `JARVISE_QUICK_EXECUTE` value (`unset`, `off`, `on`, `dryrun`, `testnet`, `live`, junk) × `JARVISE_ASSIST_EXECUTE` values.
 14. Aliases unique; do not collide with `xr: xc: xx: ms: ey: ec: qk: qr:`; callback ≤ 64 bytes at max id length; no callback writes hidden keys; `q settings` does not list them.
 15. Main byte-identical: no diff in existing files except `src/jarvise_ingest/db.py` (migration list), the SCHEMA_VERSION pins, `tests/test_db_durability.py` repair list and `data/analytics/mvas-schema.sql` version comment.
-16. Rotation default (§3.3): pending rotation refuses new actions, keeps protective stops.
+16. Rotation policy (§3.3), pure function `rotation_policy` in `identity.py`:
+    - pending: `entry` and `increase` refused; `protective` (re-place/restore stop, reduce, close) allowed;
+    - not pending, current key fps = accepted: all classes allowed except stale-era tokens;
+    - Codex's sequence: detect rotation (pending) → protective allowed, entry refused → owner confirms (accepted keys updated, era + 1) → management action with the new keys allowed although the stamp keeps the old key fps → restart (reopen DB) → still allowed, and a preview/callback issued before confirmation (old era) still refused.
 17. ruff format/check, mypy, full pytest with coverage.
 
-## 7. Open questions
+## 7. Questions
 
-- **Q1 (pending Chana confirmation):** account uid via one-time signed READ at `check-key`, with owner-confirmed label fallback. Both paths in §3.2; `fp_source` recorded. Futures uid availability on fapi/demo-fapi unverified.
-- **Q2 (pending Chana confirmation):** key rotation with open Quick trade: continue management only after owner confirms same account; until then refuse new actions, keep protective stops (§3.3).
-- **Q3:** event retention for `assist_quick_event` (append-only triggers block DELETE); not in `db prune` list today.
+**Decided by Chana (2026-12-04):**
+- **Q1:** account identity uses the owner-confirmed label path for this stage; uid path deferred until a supported futures endpoint is verified (§3.2).
+- **Q2:** while a rotation confirmation is pending, only protective actions (re-place/restore stop, reduce, close); no new entry, no increase. After the owner confirms the same account, compare against `assist_quick_account`; stamp key fps are audit-only; old previews/callbacks stay rejected (§3.3).
+
+**Open:**
+- **Q3:** event retention for `assist_quick_event` (append-only triggers block DELETE); not in `db prune` list today. Attempts are never deleted (no-delete trigger, §2.3).
 - **Q4:** parse `JARVISE_QUICK_GUARD` in PR-1 or PR-4a? Proposal: PR-4a.
 - **Q5:** no FK from identity to `assist_exec_intent`; `cfg_version` type INTEGER.
 - **Q6:** protocol method list (§6) is proposed; confirm.
@@ -357,6 +431,8 @@ Tests:
 - Inert keys are in a separate registry, while §5 says the `quick_config` registry; PR-1 registers one key.
 - `assist_exec_log` gaining `epoch`/`attempt_id` (§7) is deferred (would `ALTER` an existing table).
 - Ledger tables are named `assist_quick_*` although §4.5 describes one ledger shared by Main and Quick.
+- Key rotation (Chana, 2026-12-04): after the owner confirms the same account, the key-fingerprint/era check uses the accepted keys in `assist_quick_account`, not the stamp (spec §3.1 line 122). Old previews/callbacks are refused by the era carried in the token (§3.3).
+- Account identity uses an owner-confirmed label for this stage; the spec's "derived from the key's account" uid derivation is deferred (§3.2).
 
 ## 9. Fix mapping (r1 → this revision)
 
@@ -390,3 +466,21 @@ Tests:
 | Codex M ledger incomplete | §2.7 entry_kind, income, event ts |
 | Codex M rollback | §1 DB restore / compatible code |
 | Codex m text PK NOT NULL | §2 explicit NOT NULL |
+
+### Fix round 2 (r2 → this revision)
+
+| r2 finding | Fix |
+|---|---|
+| Claude r2 MAJOR 1 pending rotation blocks protection | §3.3 decision 1: protective actions allowed while pending (re-place/restore stop, reduce, close); no entry/increase; urgent repeating alert if a protective write fails |
+| Claude r2 MAJOR 2 / Codex r2 F1 baseline after confirmation | §3.3 decision 2 option (a): compare against `assist_quick_account`; stamp key fps/era audit-only; token era check rejects old previews/callbacks; test 16 Codex sequence incl. restart |
+| Claude r2 MINOR 1 protocol list | §6 adds `symbol_filters`, `usdt_wallet_and_available`, `set_isolated`, `set_leverage` |
+| Claude r2 MINOR 2 test 16 not testable | test 16 tests pure `rotation_policy` in `identity.py` |
+| Claude r2 MINOR 3 per-venue era | §2.2 comment, §3.3 "per venue" |
+| Claude r2 MINOR 4 which PR writes account row | §3.2: PR-2a owner-only CLI; before row exists Quick not armed (no stamp, no write) |
+| Claude r2 MINOR 5 realised rows | §2.7 one net signed row per exchange trade; `state='consumed'` |
+| Claude r2 NIT 1 watch.py | §1 removed from import list |
+| Claude r2 NIT 2 trade key env | §3.1 names `BINANCE_TRADE_API_KEY` |
+| Claude r2 NIT 3 label normalisation | §3.2 NFC, trim, case preserved + vectors |
+| Claude r2 NIT 4 attempt delete | §2.3 no-delete trigger; REPLACE limitation noted; test 5b |
+| Codex r2 F2 cancel targets | §2.3 `target_client_order_id`, `target_exchange_order_id`, CHECKs; test 7 |
+| Codex r2 F3 uid path conditional | §3.2 Q1 decision: label path; uid deferred |
