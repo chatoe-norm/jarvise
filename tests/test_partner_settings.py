@@ -10,7 +10,14 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 from tests.test_admin_partner_api import _auth_headers
-from tests.test_partner_admin import NOW, _answer_capture, _edit_capture, _owner_cb, _send_capture
+from tests.test_partner_admin import (
+    NOW,
+    _answer_capture,
+    _edit_capture,
+    _owner_cb,
+    _owner_msg,
+    _send_capture,
+)
 
 from jarvise_assist import partner_admin as pa
 from jarvise_assist import partner_ledger as pl
@@ -323,6 +330,29 @@ def test_typed_command_text_is_unchanged() -> None:
     dep = pa.parse_partner_command("p dep Bob 100")
     assert dep is not None and dep["cmd"] == "dep" and dep["name"] == "Bob"
     assert pa.parse_partner_command("p cv Bob") == {"cmd": "cv", "name": "Bob"}
+
+
+def test_two_line_p_limits_gets_one_line_reply_and_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    conn = open_db(tmp_path / "one_line.db")
+    _seed(conn, names=[("Bob", "100", "100")])
+    text = "p limits convert 25\np limits withdraw 30"
+    sent, send = _send_capture()
+    out = pa.handle_partner_text(
+        conn,
+        text,
+        message=_owner_msg(text=text),
+        send=send,
+        futures=object(),
+        now_ms=NOW,
+    )
+    assert out == {"ok": False, "reason": "one_line"}
+    assert sent == [{"text": pa._ONE_LINE_MSG, "reply_markup": None, "message_id": 1}]
+    assert conn.execute("SELECT COUNT(*) AS n FROM partner_web_commands").fetchone()["n"] == 0
+    assert ps.min_convert_share_usdt(conn) == D("20")
+    conn.close()
 
 
 def test_web_post_waits_for_the_tap_and_settings_get_does_not_write(

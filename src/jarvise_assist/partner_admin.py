@@ -121,6 +121,7 @@ HELP_TEXT = (
 
 _GATE_MSG = "คำสั่งพอร์ตร่วมใช้ได้เฉพาะแชทส่วนตัวกับบอท"
 _FAIL_MSG = "ทำไม่สำเร็จ — ยังไม่บันทึกอะไร"
+_ONE_LINE_MSG = "ส่งทีละคำสั่ง (1 บรรทัดต่อข้อความ)"
 
 _STORE_TH: dict[str, str] = {
     "not_found": "ไม่พบพาร์ทเนอร์",
@@ -2728,6 +2729,17 @@ def handle_partner_text(
     )
 
 
+def _allows_multiline_p(first_line: str) -> bool:
+    """Commands that already take a body after the first line (KYC form, paid/fix/carry note)."""
+    parts = first_line.strip().split()
+    if len(parts) < 2 or parts[0].lower() != "p":
+        return False
+    head = parts[1].lower()
+    if head in ("paid", "fix", "carry"):
+        return True
+    return len(parts) >= 5 and head == "kyc" and parts[3].lower() == "set" and bool(_NAME_RE.match(parts[2]))
+
+
 def dispatch_admin_command(
     conn: sqlite3.Connection,
     text: str,
@@ -2740,6 +2752,12 @@ def dispatch_admin_command(
 ) -> dict[str, Any]:
     """Route one admin ``p`` command. Typed Telegram leaves ``entered_by`` as ``admin``."""
     try:
+        raw = text or ""
+        if _CMD_RE.match(raw):
+            non_empty = [line for line in raw.splitlines() if line.strip()]
+            if len(non_empty) > 1 and not _allows_multiline_p(non_empty[0]):
+                send(_ONE_LINE_MSG)
+                return {"ok": False, "reason": "one_line"}
         parsed = parse_partner_command(text)
         if parsed is None:
             return {"ok": False, "reason": "not_partner"}
