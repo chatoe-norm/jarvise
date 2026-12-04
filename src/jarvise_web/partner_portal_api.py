@@ -8,9 +8,11 @@ import json
 import logging
 import os
 import secrets
+import sqlite3
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
@@ -182,7 +184,7 @@ def _deposit_gate(conn: Any, row: Any, *, now_ms: int) -> dict[str, Any]:
         "active": str(row["status"]) == "active",
         "kyc_required": bool(ps.deposit_kyc_required(conn, row)),
         "request_pending": _partner_request_pending(conn, str(row["id"]), now_ms=now_ms),
-        "min_deposit_usdt": format(ps.MIN_DEPOSIT_USDT, "f"),
+        "min_deposit_usdt": format(ps.min_deposit_usdt(conn), "f"),
         "max_deposit_thb": format(MAX_DEPOSIT_THB, "f"),
         "thb_per_usdt": quote["thb_per_usdt"],
         "base_thb_per_usdt": quote["base_thb_per_usdt"],
@@ -364,6 +366,25 @@ def _json(data: dict[str, Any], *, status_code: int = 200, token: str | None = N
     return resp
 
 
+def _public_min_deposit() -> str:
+    """Live deposit minimum when the ledger is already there. Does not create or migrate it."""
+    path = _db_path()
+    if not path.is_file():
+        return format(ps.MIN_DEPOSIT_USDT, "f")
+    uri = "file:" + quote(path.resolve().as_posix()) + "?mode=ro"
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=2)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        return format(ps.min_deposit_usdt(conn), "f")
+    except (ValueError, OSError, sqlite3.Error):
+        return format(ps.MIN_DEPOSIT_USDT, "f")
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 @router.get("/meta")
 def partner_meta() -> JSONResponse:
     q = fx.resolve_quote()
@@ -372,7 +393,7 @@ def partner_meta() -> JSONResponse:
             "ok": True,
             "terms_version": auth.TERMS_VERSION,
             "privacy_version": auth.PRIVACY_VERSION,
-            "min_deposit_usdt": str(ps.MIN_DEPOSIT_USDT),
+            "min_deposit_usdt": _public_min_deposit(),
             "thb_per_usdt": format(q.rate, "f"),
             "base_thb_per_usdt": format(q.base_rate, "f"),
             "spread_bps": q.spread_bps,
@@ -683,12 +704,13 @@ async def partner_deposit(
             quote_id = None
             quote_expires = None
         usdt = _thb_to_usdt(Decimal(satang) / Decimal(100), rate)
-        if usdt < ps.MIN_DEPOSIT_USDT:
+        floor = ps.min_deposit_usdt(conn)
+        if usdt < floor:
             return _json(
                 {
                     "ok": False,
                     "reason": "below_min_deposit",
-                    "min_usdt": str(ps.MIN_DEPOSIT_USDT),
+                    "min_usdt": format(floor, "f"),
                 },
                 status_code=400,
             )

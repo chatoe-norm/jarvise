@@ -48,7 +48,8 @@ const DEPOSIT_ERR_TH: Record<string, string> = {
   slip_store_failed: "บันทึกสลิปไม่สำเร็จ ยังไม่มีรายการฝาก ลองส่งอีกครั้ง",
 };
 
-function depositErrorTh(raw: string): string {
+function depositErrorTh(raw: string, minUsdt?: number | null): string {
+  if (raw === "below_min_deposit" && minUsdt != null) return `ยอดต่ำกว่าขั้นต่ำ ${minUsdt} USDT`;
   return DEPOSIT_ERR_TH[raw] || "ส่งสลิปไม่สำเร็จ ลองใหม่หรือติดต่อแอดมิน";
 }
 
@@ -716,7 +717,7 @@ function Dashboard() {
             }}
           />
           {!amountCheck.ok && amountCheck.reason !== "empty" ? (
-            <p className="error center-copy">{depositErrorTh(amountCheck.reason)}</p>
+            <p className="error center-copy">{depositErrorTh(amountCheck.reason, minDepositUsdt)}</p>
           ) : null}
           {quotedUsdtPreview != null && !quoteExpired ? (
             <p className="muted center-copy">อ้างอิง ≈ {quotedUsdtPreview.toFixed(2)} USDT</p>
@@ -755,7 +756,7 @@ function Dashboard() {
                   await refresh();
                   setNowMs(Date.now());
                 } catch (err) {
-                  setDepositError(depositErrorTh(err instanceof Error ? err.message : "error"));
+                  setDepositError(depositErrorTh(err instanceof Error ? err.message : "error", minDepositUsdt));
                 } finally {
                   setBusySafe(false);
                 }
@@ -788,7 +789,7 @@ function Dashboard() {
                 setDepositError(null);
                 try {
                   if (!amountCheck.ok) {
-                    setDepositError(depositErrorTh(amountCheck.reason === "empty" ? "bad_amount" : amountCheck.reason));
+                    setDepositError(depositErrorTh(amountCheck.reason === "empty" ? "bad_amount" : amountCheck.reason, minDepositUsdt));
                     return;
                   }
                   // The server decides whether the quote is still valid.
@@ -801,7 +802,7 @@ function Dashboard() {
                   setView("home");
                   await refresh();
                 } catch (err) {
-                  setDepositError(depositErrorTh(err instanceof Error ? err.message : "error"));
+                  setDepositError(depositErrorTh(err instanceof Error ? err.message : "error", minDepositUsdt));
                 } finally {
                   setBusySafe(false);
                 }

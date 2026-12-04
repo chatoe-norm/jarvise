@@ -102,6 +102,494 @@ def fee_rate_from_bps(bps: int) -> Decimal:
     return Decimal(int(bps)) / BPS
 
 
+FEE_DEFAULT_KEY = "fee_default_bps"
+MIN_CONVERT_KEY = "min_convert_share_usdt"
+MIN_WITHDRAW_KEY = "min_withdraw_cash_usdt"
+MIN_DEPOSIT_KEY = "min_deposit_usdt"
+CLOSE_DAYS_KEY = "close_min_days"
+_BACKFILL_KEY = "_fee_override_backfilled"
+FEE_CHANGE_NOTE = "fee change crystallize"
+PUBLIC_SETTING_KEYS = (
+    FEE_DEFAULT_KEY,
+    MIN_CONVERT_KEY,
+    MIN_WITHDRAW_KEY,
+    MIN_DEPOSIT_KEY,
+    CLOSE_DAYS_KEY,
+)
+_LIMIT_KIND_KEY = {
+    "convert": MIN_CONVERT_KEY,
+    "withdraw": MIN_WITHDRAW_KEY,
+    "deposit": MIN_DEPOSIT_KEY,
+    "close": CLOSE_DAYS_KEY,
+}
+
+
+class _SettingAbort(Exception):
+    def __init__(self, result: dict[str, Any]) -> None:
+        self.result = result
+
+
+def bps_percent_text(bps: int) -> str:
+    """3000 → ``30``, 3050 → ``30.5``. Trailing zeros are dropped."""
+    text = f"{Decimal(int(bps)) / Decimal(100):.2f}"
+    return text.rstrip("0").rstrip(".")
+
+
+def _setting_raw(conn: sqlite3.Connection, key: str) -> str:
+    row = conn.execute("SELECT value FROM partner_settings WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        raise ValueError(key)
+    return str(row["value"])
+
+
+def _require_fee_bps(raw: str) -> int:
+    value = int(str(raw).strip())
+    if value < 0 or value > 9000:
+        raise ValueError("fee_bps")
+    return value
+
+
+def _require_usdt_limit(raw: str, *, low: Decimal, high: Decimal) -> Decimal:
+    value = Decimal(str(raw).strip())
+    if not value.is_finite() or value < low or value > high:
+        raise ValueError("usdt_limit")
+    return value
+
+
+def fee_default_bps(conn: sqlite3.Connection) -> int:
+    return _require_fee_bps(_setting_raw(conn, FEE_DEFAULT_KEY))
+
+
+def min_convert_share_usdt(conn: sqlite3.Connection) -> Decimal:
+    return _require_usdt_limit(_setting_raw(conn, MIN_CONVERT_KEY), low=Decimal("1"), high=Decimal("1000"))
+
+
+def min_withdraw_cash_usdt(conn: sqlite3.Connection) -> Decimal:
+    return _require_usdt_limit(_setting_raw(conn, MIN_WITHDRAW_KEY), low=Decimal("1"), high=Decimal("1000"))
+
+
+def min_deposit_usdt(conn: sqlite3.Connection) -> Decimal:
+    return _require_usdt_limit(_setting_raw(conn, MIN_DEPOSIT_KEY), low=Decimal("10"), high=Decimal("10000"))
+
+
+def close_min_days(conn: sqlite3.Connection) -> int:
+    value = int(str(_setting_raw(conn, CLOSE_DAYS_KEY)).strip())
+    if value < 0 or value > 365:
+        raise ValueError("close_min_days")
+    return value
+
+
+def effective_fee_bps(conn: sqlite3.Connection, row: sqlite3.Row) -> int:
+    """Admin is 0. An override wins. Otherwise the live default."""
+    if int(row["is_admin"] or 0) == 1:
+        return 0
+    override = row["fee_rate_override_bps"]
+    if override is not None:
+        return _require_fee_bps(str(override))
+    return fee_default_bps(conn)
+
+
+def fee_is_override(row: sqlite3.Row) -> bool:
+    return int(row["is_admin"] or 0) == 0 and row["fee_rate_override_bps"] is not None
+
+
+def _row_fee_rate(conn: sqlite3.Connection, row: sqlite3.Row) -> Decimal:
+    return fee_rate_from_bps(effective_fee_bps(conn, row))
+
+
+def canonical_fee_percent(raw: str) -> int | None:
+    """Percent with at most two decimal places, as integer bps. ``30`` → 3000."""
+    text = str(raw).strip()
+    if not re.fullmatch(r"(?:0|[1-9]\d{0,2})(?:\.\d{1,2})?", text):
+        return None
+    bps = int((Decimal(text) * 100).to_integral_value())
+    if bps < 0 or bps > 9000:
+        return None
+    return bps
+
+
+def canonical_limit_value(kind: str, raw: str) -> str | None:
+    """Canonical setting text, or None when the kind or the value is out of range."""
+    key = _LIMIT_KIND_KEY.get(kind)
+    if key is None:
+        return None
+    text = str(raw).strip()
+    try:
+        if kind == "close":
+            if not re.fullmatch(r"(?:0|[1-9]\d{0,2})", text):
+                return None
+            value = int(text)
+            if value < 0 or value > 365:
+                return None
+            return str(value)
+        if not re.fullmatch(r"(?:0|[1-9]\d{0,8})(?:\.\d{1,6})?", text):
+            return None
+        amount = Decimal(text)
+        if kind == "deposit":
+            _require_usdt_limit(text, low=Decimal("10"), high=Decimal("10000"))
+        else:
+            _require_usdt_limit(text, low=Decimal("1"), high=Decimal("1000"))
+    except (ValueError, InvalidOperation):
+        return None
+    rendered = format(amount, "f")
+    if "." in rendered:
+        rendered = rendered.rstrip("0").rstrip(".")
+    return rendered
+
+
+def _log_setting(
+    conn: sqlite3.Connection,
+    *,
+    key: str,
+    partner_id: str | None,
+    old_value: str | None,
+    new_value: str | None,
+    source: str,
+    now_ms: int,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO partner_settings_log (key, partner_id, old_value, new_value, source, at_ms)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (key, partner_id, old_value, new_value, source, int(now_ms)),
+    )
+
+
+def settings_snapshot(conn: sqlite3.Connection, *, log_limit: int = 50) -> dict[str, Any]:
+    """The five live settings and the latest log rows. No Telegram id."""
+    settings = {
+        "fee_default_bps": fee_default_bps(conn),
+        "min_convert_share_usdt": format(min_convert_share_usdt(conn), "f"),
+        "min_withdraw_cash_usdt": format(min_withdraw_cash_usdt(conn), "f"),
+        "min_deposit_usdt": format(min_deposit_usdt(conn), "f"),
+        "close_min_days": close_min_days(conn),
+    }
+    cap = max(1, min(int(log_limit), 50))
+    rows = conn.execute(
+        """
+        SELECT l.id, l.key, l.partner_id, p.name AS partner_name,
+               l.old_value, l.new_value, l.source, l.at_ms
+        FROM partner_settings_log l
+        LEFT JOIN partner p ON p.id = l.partner_id
+        ORDER BY l.at_ms DESC, l.id DESC
+        LIMIT ?
+        """,
+        (cap,),
+    ).fetchall()
+    log = [
+        {
+            "id": int(row["id"]),
+            "key": str(row["key"]),
+            "partner_id": None if row["partner_id"] is None else str(row["partner_id"]),
+            "partner_name": None if row["partner_name"] is None else str(row["partner_name"]),
+            "old_value": None if row["old_value"] is None else str(row["old_value"]),
+            "new_value": None if row["new_value"] is None else str(row["new_value"]),
+            "source": str(row["source"]),
+            "at_ms": int(row["at_ms"]),
+        }
+        for row in rows
+    ]
+    return {"settings": settings, "log": log}
+
+
+def _partner_profit(conn: sqlite3.Connection, row: sqlite3.Row, account_value: Decimal) -> Decimal | Refusal:
+    bad = _bad_number(account_value)
+    if bad:
+        return Refusal("bad_number")
+    v_raw = _q_usdt(Decimal(account_value))
+    n = nav(_pool_value(v_raw, payouts_due_total(conn)), total_units(conn))
+    if isinstance(n, Refusal):
+        return n
+    valued = value_of(
+        units=units_from_e8(int(row["units_e8"])),
+        cost=usdt_from_micro(int(row["cost_micro"])),
+        fee_rate=_row_fee_rate(conn, row),
+        nav=n,
+    )
+    return valued.profit
+
+
+def _fee_target_rows(
+    conn: sqlite3.Connection, *, mode: str, partner_id: str | None
+) -> list[sqlite3.Row] | dict[str, Any]:
+    if mode == "default":
+        return [
+            row
+            for row in list_partners(conn)
+            if int(row["is_admin"] or 0) == 0 and row["fee_rate_override_bps"] is None
+        ]
+    if mode != "partner" or not partner_id:
+        return {"ok": False, "reason": "bad_args"}
+    row = get_partner(conn, partner_id)
+    if row is None:
+        return {"ok": False, "reason": "not_found"}
+    if int(row["is_admin"] or 0) == 1:
+        return {"ok": False, "reason": "admin_fee_fixed"}
+    return [row]
+
+
+def _new_fee_bps(conn: sqlite3.Connection, row: sqlite3.Row, *, mode: str, new_bps: int | None) -> int:
+    if mode == "partner" and new_bps is None:
+        return fee_default_bps(conn)
+    if new_bps is None:
+        raise ValueError("fee_bps")
+    return _require_fee_bps(str(new_bps))
+
+
+def describe_fee_change(
+    conn: sqlite3.Connection,
+    *,
+    mode: str,
+    partner_id: str | None,
+    new_bps: int | None,
+    account_value: Decimal,
+) -> dict[str, Any]:
+    """Preview only. Numbers match ``plan_convert`` at the rate still in force."""
+    targets = _fee_target_rows(conn, mode=mode, partner_id=partner_id)
+    if isinstance(targets, dict):
+        return targets
+    lines: list[dict[str, Any]] = []
+    for row in targets:
+        try:
+            old_bps = effective_fee_bps(conn, row)
+            new_rate = _new_fee_bps(conn, row, mode=mode, new_bps=new_bps)
+        except ValueError:
+            return {"ok": False, "reason": "bad_fee"}
+        item: dict[str, Any] = {
+            "id": str(row["id"]),
+            "name": str(row["name"]),
+            "status": str(row["status"]),
+            "telegram_user_id": row["telegram_user_id"],
+            "is_admin": int(row["is_admin"] or 0),
+            "old_bps": old_bps,
+            "new_bps": new_rate,
+            "profit": None,
+            "fee": None,
+            "fee_units": None,
+            "cost_after": None,
+            "settle": False,
+        }
+        if str(row["status"]) == "active" and old_bps != new_rate:
+            profit = _partner_profit(conn, row, account_value)
+            if isinstance(profit, Refusal):
+                return {"ok": False, "reason": profit.reason}
+            item["profit"] = profit
+            if profit > 0:
+                v_raw = _q_usdt(Decimal(account_value))
+                n = nav(_pool_value(v_raw, payouts_due_total(conn)), total_units(conn))
+                if isinstance(n, Refusal):
+                    return {"ok": False, "reason": n.reason}
+                plan = plan_convert(
+                    units=units_from_e8(int(row["units_e8"])),
+                    cost=usdt_from_micro(int(row["cost_micro"])),
+                    fee_rate=fee_rate_from_bps(old_bps),
+                    nav=n,
+                )
+                if isinstance(plan, Refusal):
+                    if plan.reason != "no_profit":
+                        return {"ok": False, "reason": plan.reason}
+                else:
+                    item["settle"] = True
+                    item["fee"] = plan.fee
+                    item["fee_units"] = plan.fee_units
+                    item["cost_after"] = plan.cost_after
+        lines.append(item)
+    return {"ok": True, "lines": lines}
+
+
+def _claim_setting_row(
+    conn: sqlite3.Connection, *, row_id: int, token_hash: str, now_ms: int
+) -> sqlite3.Row | None:
+    cur = conn.execute(
+        """
+        UPDATE partner_web_commands
+        SET status = 'confirmed', decided_ms = ?
+        WHERE id = ? AND status = 'pending' AND expires_ms > ? AND token_hash = ?
+        """,
+        (int(now_ms), int(row_id), int(now_ms), token_hash),
+    )
+    if int(cur.rowcount) != 1:
+        return None
+    return conn.execute("SELECT * FROM partner_web_commands WHERE id = ?", (int(row_id),)).fetchone()
+
+
+def _setting_source(row: sqlite3.Row) -> str:
+    source = str(row["reason"] or "admin")
+    return source if source in ("admin", "web") else "admin"
+
+
+def commit_fee_change(
+    conn: sqlite3.Connection,
+    *,
+    row_id: int,
+    token_hash: str,
+    account_value: Decimal,
+    now_ms: int,
+    mode: str,
+    partner_id: str | None,
+    new_bps: int | None,
+) -> dict[str, Any]:
+    """Claim the pending row, settle accrued profit, then store the new rate. One transaction."""
+    try:
+        with transaction(conn):
+            claimed = _claim_setting_row(conn, row_id=row_id, token_hash=token_hash, now_ms=now_ms)
+            if claimed is None:
+                return {"ok": False, "reason": "closed"}
+            applied = _write_fee_change(
+                conn,
+                account_value=account_value,
+                now_ms=now_ms,
+                mode=mode,
+                partner_id=partner_id,
+                new_bps=new_bps,
+                source=_setting_source(claimed),
+            )
+            if not applied.get("ok"):
+                raise _SettingAbort(applied)
+            return applied
+    except _SettingAbort as exc:
+        return exc.result
+
+
+def _write_fee_change(
+    conn: sqlite3.Connection,
+    *,
+    account_value: Decimal,
+    now_ms: int,
+    mode: str,
+    partner_id: str | None,
+    new_bps: int | None,
+    source: str,
+) -> dict[str, Any]:
+    targets = _fee_target_rows(conn, mode=mode, partner_id=partner_id)
+    if isinstance(targets, dict):
+        return targets
+    notices: list[dict[str, Any]] = []
+    try:
+        if mode == "default":
+            stored_new = _require_fee_bps(str(new_bps))
+        elif new_bps is None:
+            stored_new = None
+        else:
+            stored_new = _require_fee_bps(str(new_bps))
+    except ValueError:
+        return {"ok": False, "reason": "bad_fee"}
+    for row in targets:
+        current = get_partner(conn, str(row["id"]))
+        if current is None:
+            return {"ok": False, "reason": "not_found"}
+        old_bps = effective_fee_bps(conn, current)
+        new_rate = fee_default_bps(conn) if stored_new is None else stored_new
+        if str(current["status"]) == "active" and old_bps != new_rate:
+            profit = _partner_profit(conn, current, account_value)
+            if isinstance(profit, Refusal):
+                return {"ok": False, "reason": profit.reason}
+            if profit > 0:
+                settled = _apply_convert_tx(
+                    conn,
+                    str(current["id"]),
+                    account_value,
+                    now_ms,
+                    note=FEE_CHANGE_NOTE,
+                )
+                if not settled.get("ok") and settled.get("reason") != "no_profit":
+                    return settled
+        if old_bps != new_rate:
+            notices.append(
+                {
+                    "id": str(current["id"]),
+                    "old_bps": old_bps,
+                    "new_bps": new_rate,
+                }
+            )
+    if mode == "default":
+        old_raw = _setting_raw(conn, FEE_DEFAULT_KEY)
+        conn.execute(
+            """
+            UPDATE partner_settings
+            SET value = ?, updated_ms = ?, updated_by = ?
+            WHERE key = ?
+            """,
+            (str(stored_new), int(now_ms), source, FEE_DEFAULT_KEY),
+        )
+        _log_setting(
+            conn,
+            key=FEE_DEFAULT_KEY,
+            partner_id=None,
+            old_value=old_raw,
+            new_value=str(stored_new),
+            source=source,
+            now_ms=now_ms,
+        )
+    else:
+        assert partner_id is not None
+        current = get_partner(conn, partner_id)
+        if current is None:
+            return {"ok": False, "reason": "not_found"}
+        old_override = current["fee_rate_override_bps"]
+        conn.execute(
+            """
+            UPDATE partner
+            SET fee_rate_override_bps = ?, updated_at_ms = ?
+            WHERE id = ?
+            """,
+            (stored_new, int(now_ms), partner_id),
+        )
+        _log_setting(
+            conn,
+            key="fee_rate_override_bps",
+            partner_id=partner_id,
+            old_value=None if old_override is None else str(int(old_override)),
+            new_value=None if stored_new is None else str(stored_new),
+            source=source,
+            now_ms=now_ms,
+        )
+    return {"ok": True, "notices": notices}
+
+
+def commit_limit_change(
+    conn: sqlite3.Connection,
+    *,
+    row_id: int,
+    token_hash: str,
+    now_ms: int,
+    kind: str,
+    new_value: str,
+) -> dict[str, Any]:
+    canonical = canonical_limit_value(kind, new_value)
+    key = _LIMIT_KIND_KEY.get(kind)
+    if canonical is None or key is None:
+        return {"ok": False, "reason": "bad_limit"}
+    try:
+        with transaction(conn):
+            claimed = _claim_setting_row(conn, row_id=row_id, token_hash=token_hash, now_ms=now_ms)
+            if claimed is None:
+                return {"ok": False, "reason": "closed"}
+            old_raw = _setting_raw(conn, key)
+            source = _setting_source(claimed)
+            conn.execute(
+                """
+                UPDATE partner_settings
+                SET value = ?, updated_ms = ?, updated_by = ?
+                WHERE key = ?
+                """,
+                (canonical, int(now_ms), source, key),
+            )
+            _log_setting(
+                conn,
+                key=key,
+                partner_id=None,
+                old_value=old_raw,
+                new_value=canonical,
+                source=source,
+                now_ms=now_ms,
+            )
+            return {"ok": True, "key": key, "old_value": old_raw, "new_value": canonical}
+    except _SettingAbort as exc:
+        return exc.result
+
+
 def _bad_number(value: Decimal) -> dict[str, Any] | None:
     if not Decimal(value).is_finite():
         return {"ok": False, "reason": "bad_number"}
@@ -139,10 +627,11 @@ def create_partner(
     name: str,
     is_admin: bool = False,
     now_ms: int,
-    fee_rate_bps: int = 5000,
+    fee_rate_bps: int | None = None,
 ) -> dict[str, Any]:
     """Insert a partner row. Admin forces fee_rate_bps = 0.
 
+    An omitted rate stores the current default and leaves the override NULL.
     The name check and the insert share one transaction. A second admin still
     raises ``IntegrityError`` from the single-admin index.
     """
@@ -151,20 +640,28 @@ def create_partner(
     if not key:
         return {"ok": False, "reason": "bad_name"}
     pid = _new_partner_id()
-    fee = 0 if is_admin else int(fee_rate_bps)
     ts = int(now_ms)
     with transaction(conn):
+        if is_admin:
+            fee = 0
+            override = None
+        elif fee_rate_bps is None:
+            fee = fee_default_bps(conn)
+            override = None
+        else:
+            fee = int(fee_rate_bps)
+            override = None if fee == fee_default_bps(conn) else fee
         taken = conn.execute("SELECT name FROM partner").fetchall()
         if any(name_key(str(row["name"])) == key for row in taken):
             return {"ok": False, "reason": "duplicate_name"}
         conn.execute(
             """
             INSERT INTO partner (
-                id, name, is_admin, fee_rate_bps, units_e8, cost_micro, status,
-                created_at_ms, updated_at_ms
-            ) VALUES (?, ?, ?, ?, 0, 0, 'active', ?, ?)
+                id, name, is_admin, fee_rate_bps, fee_rate_override_bps,
+                units_e8, cost_micro, status, created_at_ms, updated_at_ms
+            ) VALUES (?, ?, ?, ?, ?, 0, 0, 'active', ?, ?)
             """,
-            (pid, stored, 1 if is_admin else 0, fee, ts, ts),
+            (pid, stored, 1 if is_admin else 0, fee, override, ts, ts),
         )
     return {"ok": True, "partner_id": pid}
 
@@ -456,7 +953,7 @@ def view_partner(conn: sqlite3.Connection, partner_id: str, account_value: Decim
     v = value_of(
         units=units_from_e8(int(row["units_e8"])),
         cost=usdt_from_micro(int(row["cost_micro"])),
-        fee_rate=fee_rate_from_bps(int(row["fee_rate_bps"])),
+        fee_rate=_row_fee_rate(conn, row),
         nav=n,
     )
     return {
@@ -788,6 +1285,7 @@ def _apply_convert_tx(
     now_ms: int,
     request_id: str | None = None,
     origin: str | None = None,
+    note: str | None = None,
 ) -> dict[str, Any]:
     bad = _bad_number(account_value)
     if bad:
@@ -801,7 +1299,7 @@ def _apply_convert_tx(
         return closed
     if _has_pending_deposit(conn, now_ms):
         return {"ok": False, "reason": "deposit_pending"}
-    no_admin = _require_admin_for_fee(conn, int(row["fee_rate_bps"]))
+    no_admin = _require_admin_for_fee(conn, effective_fee_bps(conn, row))
     if no_admin:
         return no_admin
     u_before = total_units(conn)
@@ -813,7 +1311,7 @@ def _apply_convert_tx(
     plan = plan_convert(
         units=units_from_e8(int(row["units_e8"])),
         cost=usdt_from_micro(int(row["cost_micro"])),
-        fee_rate=fee_rate_from_bps(int(row["fee_rate_bps"])),
+        fee_rate=_row_fee_rate(conn, row),
         nav=n,
     )
     if isinstance(plan, Refusal):
@@ -847,6 +1345,7 @@ def _apply_convert_tx(
         payouts_due=due,
         request_id=request_id,
         origin=origin,
+        note=note,
     )
     fee_eid = _credit_fee_to_admin(
         conn,
@@ -893,7 +1392,7 @@ def _apply_withdraw_profit_tx(
         return closed
     if _has_pending_deposit(conn, now_ms):
         return {"ok": False, "reason": "deposit_pending"}
-    no_admin = _require_admin_for_fee(conn, int(row["fee_rate_bps"]))
+    no_admin = _require_admin_for_fee(conn, effective_fee_bps(conn, row))
     if no_admin:
         return no_admin
     u_before = total_units(conn)
@@ -905,7 +1404,7 @@ def _apply_withdraw_profit_tx(
     plan = plan_withdraw_profit(
         units=units_from_e8(int(row["units_e8"])),
         cost=usdt_from_micro(int(row["cost_micro"])),
-        fee_rate=fee_rate_from_bps(int(row["fee_rate_bps"])),
+        fee_rate=_row_fee_rate(conn, row),
         nav=n,
     )
     if isinstance(plan, Refusal):
@@ -997,7 +1496,7 @@ def _apply_close_tx(
         return closed
     if _has_pending_deposit(conn, now_ms):
         return {"ok": False, "reason": "deposit_pending"}
-    no_admin = _require_admin_for_fee(conn, int(row["fee_rate_bps"]))
+    no_admin = _require_admin_for_fee(conn, effective_fee_bps(conn, row))
     if no_admin:
         return no_admin
     if int(row["is_admin"]) == 1:
@@ -1022,7 +1521,7 @@ def _apply_close_tx(
     plan = plan_close(
         units=partner_units,
         cost=partner_cost,
-        fee_rate=fee_rate_from_bps(int(row["fee_rate_bps"])),
+        fee_rate=_row_fee_rate(conn, row),
         nav=n,
     )
     if isinstance(plan, Refusal):
@@ -1291,7 +1790,7 @@ def create_request(
             if bad:
                 return bad
             amount_q = _q_usdt(amount)
-            if amount_q < MIN_DEPOSIT_USDT:
+            if amount_q < min_deposit_usdt(conn):
                 return {"ok": False, "reason": "below_min_deposit"}
             quote_gross = usdt_to_micro(amount_q)
         elif amount is not None:

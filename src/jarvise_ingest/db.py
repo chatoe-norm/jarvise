@@ -1011,6 +1011,102 @@ def _migrate_partner_deposit_fx(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_partner_fee_settings(conn: sqlite3.Connection) -> None:
+    """Default admin share, per-partner override, and portal limits (migration 46).
+
+    Additive only. A second open probes and returns before any write, so an
+    up-to-date database does not take the WAL write lock. The backfill runs
+    once: a later NULL override means "use the default", and a repair must not
+    copy ``fee_rate_bps`` back into it.
+    """
+    cols = _table_columns(conn, "partner")
+    has_column = "fee_rate_override_bps" in cols
+    seeded = False
+    if has_column:
+        names = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?)",
+                ("partner_settings", "partner_settings_log"),
+            ).fetchall()
+        }
+        if names == {"partner_settings", "partner_settings_log"}:
+            keys = {str(row[0]) for row in conn.execute("SELECT key FROM partner_settings").fetchall()}
+            seeded = {
+                "fee_default_bps",
+                "min_convert_share_usdt",
+                "min_withdraw_cash_usdt",
+                "min_deposit_usdt",
+                "close_min_days",
+                "_fee_override_backfilled",
+            } <= keys
+    if has_column and seeded:
+        return
+    _add_column_if_missing(conn, "partner", "fee_rate_override_bps", "INTEGER")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS partner_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_ms INTEGER NOT NULL,
+            updated_by TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS partner_settings_log (
+            id INTEGER PRIMARY KEY,
+            key TEXT NOT NULL,
+            partner_id TEXT,
+            old_value TEXT,
+            new_value TEXT,
+            source TEXT NOT NULL,
+            at_ms INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS ix_partner_settings_log_at
+        ON partner_settings_log (at_ms)
+        """
+    )
+    seeds = (
+        ("fee_default_bps", "5000"),
+        ("min_convert_share_usdt", "20"),
+        ("min_withdraw_cash_usdt", "20"),
+        ("min_deposit_usdt", "50"),
+        ("close_min_days", "30"),
+    )
+    for key, value in seeds:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO partner_settings (key, value, updated_ms, updated_by)
+            VALUES (?, ?, 0, 'migration')
+            """,
+            (key, value),
+        )
+    already = conn.execute(
+        "SELECT 1 FROM partner_settings WHERE key = ?",
+        ("_fee_override_backfilled",),
+    ).fetchone()
+    if already is None:
+        conn.execute(
+            """
+            UPDATE partner
+            SET fee_rate_override_bps = fee_rate_bps
+            WHERE is_admin = 0 AND fee_rate_bps != 5000 AND fee_rate_override_bps IS NULL
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO partner_settings (key, value, updated_ms, updated_by)
+            VALUES ('_fee_override_backfilled', '1', 0, 'migration')
+            """
+        )
+
+
 def _migrate_partner_web_commands(conn: sqlite3.Connection) -> None:
     """Audit trail for Ops web partner commands (migration 45). Additive only.
 
@@ -2335,6 +2431,7 @@ MIGRATIONS: tuple[tuple[int, str, Any, bool], ...] = (
     (43, "partner_web_line", _migrate_partner_web_line, True),
     (44, "partner_deposit_fx", _migrate_partner_deposit_fx, True),
     (45, "partner_web_commands", _migrate_partner_web_commands, True),
+    (46, "partner_fee_settings", _migrate_partner_fee_settings, True),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 

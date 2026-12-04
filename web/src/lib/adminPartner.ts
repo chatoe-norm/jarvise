@@ -83,7 +83,37 @@ export type AdminPartnerRow = {
   value: string | null;
   profit: string | null;
   fee_if_closed: string | null;
+  fee_bps?: number;
+  fee_source?: "default" | "override" | "admin";
 };
+
+export type AdminPartnerSettings = {
+  settings: {
+    fee_default_bps: number;
+    min_convert_share_usdt: string;
+    min_withdraw_cash_usdt: string;
+    min_deposit_usdt: string;
+    close_min_days: number;
+  };
+  log: {
+    id: number;
+    key: string;
+    partner_id: string | null;
+    partner_name: string | null;
+    old_value: string | null;
+    new_value: string | null;
+    source: string;
+    at_ms: number;
+  }[];
+};
+
+export function feeShareLabel(bps: number | undefined, source: string | undefined): string {
+  if (bps == null || !Number.isFinite(bps)) return "—";
+  const text = (bps / 100).toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+  if (source === "override") return `${text}% (กำหนดเอง)`;
+  if (source === "admin") return `${text}%`;
+  return `${text}% (ค่าเริ่มต้น)`;
+}
 
 export type AdminOverview = {
   initialized: boolean;
@@ -287,7 +317,10 @@ export type AdminCommandBody =
       slip?: string;
       sale?: string;
     }
-  | { cmd: "carry"; name: string; amount: string; rate: string; reason: string };
+  | { cmd: "carry"; name: string; amount: string; rate: string; reason: string }
+  | { cmd: "fee"; mode: "default"; percent: string }
+  | { cmd: "fee"; mode: "partner"; name: string; percent: string }
+  | { cmd: "limits"; kind: "convert" | "withdraw" | "deposit" | "close"; value: string };
 
 export type AdminCommandResult = {
   ok: boolean;

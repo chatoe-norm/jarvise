@@ -46,7 +46,9 @@ def _zero_close_min_days(monkeypatch: Any) -> None:
     """Partner rules are covered in test_partner_rules.py; keep legacy flows clean."""
     import jarvise_assist.partner_rules as partner_rules
 
-    monkeypatch.setattr(partner_rules, "CLOSE_MIN_DAYS", 0)
+    monkeypatch.setattr(partner_rules.ps, "close_min_days", lambda _conn: 0)
+    monkeypatch.setattr(partner_rules.ps, "min_convert_share_usdt", lambda _conn: Decimal("0.01"))
+    monkeypatch.setattr(partner_rules.ps, "min_withdraw_cash_usdt", lambda _conn: Decimal("0.01"))
 
 
 class FakeValueClient:

@@ -108,7 +108,7 @@ def test_line_channel_refuses_email_login(client: TestClient, monkeypatch: Any) 
 
 def test_schema_version_includes_partner_web(tmp_path: Path) -> None:
     conn = open_db(tmp_path / "v.db")
-    assert SCHEMA_VERSION == 45
+    assert SCHEMA_VERSION == 46
     assert schema_version(conn) == SCHEMA_VERSION
     cols = {row[1] for row in conn.execute("PRAGMA table_info(partner_request)").fetchall()}
     assert "deposit_thb_satang" in cols
