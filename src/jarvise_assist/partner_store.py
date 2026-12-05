@@ -120,6 +120,8 @@ REQUEST_TTL_KEY = "request_ttl_hours"
 INVITE_TTL_KEY = "invite_ttl_hours"
 MAX_DEPOSIT_KEY = "max_deposit_thb"
 FX_SPREAD_KEY = "fx_spread_bps"
+TELEGRAM_PARTNER_KEY = "telegram_partner_enabled"
+TELEGRAM_PARTNER_DEFAULT = "1"
 _BACKFILL_KEY = "_fee_override_backfilled"
 FEE_CHANGE_NOTE = "fee change crystallize"
 PUBLIC_SETTING_KEYS = (
@@ -142,8 +144,12 @@ _LIMIT_KIND_KEY = {
     "invite": INVITE_TTL_KEY,
     "maxthb": MAX_DEPOSIT_KEY,
     "spread": FX_SPREAD_KEY,
+    "telegram": TELEGRAM_PARTNER_KEY,
 }
+LIMIT_KINDS = frozenset(_LIMIT_KIND_KEY)
 _LIMIT_INT_KINDS = frozenset({"close", "request", "invite", "maxthb", "spread"})
+_TELEGRAM_ON = frozenset({"1", "true", "yes", "on"})
+_TELEGRAM_OFF = frozenset({"0", "false", "no", "off"})
 _LIMIT_KIND_BOUNDS: dict[str, tuple[int, int]] = {
     "close": (0, 365),
     "request": (1, 168),
@@ -291,6 +297,28 @@ def max_deposit_thb(conn: sqlite3.Connection) -> Decimal:
         return MAX_DEPOSIT_THB
 
 
+def get_telegram_partner_enabled(conn: sqlite3.Connection) -> bool:
+    """Partner-facing Telegram is on unless a valid stored row says off.
+
+    A missing or invalid row keeps today's behaviour and logs a warning.
+    Read at call time; nothing here is cached.
+    """
+    try:
+        raw = _setting_raw(conn, TELEGRAM_PARTNER_KEY).strip().lower()
+        if raw in _TELEGRAM_ON:
+            return True
+        if raw in _TELEGRAM_OFF:
+            return False
+        raise ValueError("telegram_partner")
+    except (ValueError, TypeError, sqlite3.Error):
+        logger.warning(
+            "partner_settings %s missing or invalid; using %s",
+            TELEGRAM_PARTNER_KEY,
+            TELEGRAM_PARTNER_DEFAULT,
+        )
+        return True
+
+
 def fx_spread_bps(conn: sqlite3.Connection) -> int:
     try:
         return _require_int_limit(_setting_raw(conn, FX_SPREAD_KEY), low=0, high=500)
@@ -338,6 +366,13 @@ def canonical_limit_value(kind: str, raw: str) -> str | None:
     if key is None:
         return None
     text = str(raw).strip()
+    if kind == "telegram":
+        folded = text.lower()
+        if folded in _TELEGRAM_ON:
+            return "1"
+        if folded in _TELEGRAM_OFF:
+            return "0"
+        return None
     try:
         if kind in _LIMIT_INT_KINDS:
             low, high = _LIMIT_KIND_BOUNDS[kind]
@@ -397,6 +432,7 @@ def settings_snapshot(conn: sqlite3.Connection, *, log_limit: int = 50) -> dict[
         "invite_ttl_hours": invite_ttl_hours(conn),
         "max_deposit_thb": format(max_deposit_thb(conn), "f"),
         "fx_spread_bps": fx_spread_bps(conn),
+        "telegram_partner_enabled": get_telegram_partner_enabled(conn),
     }
     cap = max(1, min(int(log_limit), 50))
     rows = conn.execute(
@@ -703,16 +739,33 @@ def commit_limit_change(
             claimed = _claim_setting_row(conn, row_id=row_id, token_hash=token_hash, now_ms=now_ms)
             if claimed is None:
                 return {"ok": False, "reason": "closed"}
-            old_raw = _setting_raw(conn, key)
             source = _setting_source(claimed)
-            conn.execute(
-                """
-                UPDATE partner_settings
-                SET value = ?, updated_ms = ?, updated_by = ?
-                WHERE key = ?
-                """,
-                (canonical, int(now_ms), source, key),
-            )
+            try:
+                old_raw = _setting_raw(conn, key)
+                missing = False
+            except ValueError:
+                # No migration: the telegram row is created on the first confirmed change.
+                if kind != "telegram":
+                    raise
+                old_raw = TELEGRAM_PARTNER_DEFAULT
+                missing = True
+            if missing:
+                conn.execute(
+                    """
+                    INSERT INTO partner_settings (key, value, updated_ms, updated_by)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (key, canonical, int(now_ms), source),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE partner_settings
+                    SET value = ?, updated_ms = ?, updated_by = ?
+                    WHERE key = ?
+                    """,
+                    (canonical, int(now_ms), source, key),
+                )
             _log_setting(
                 conn,
                 key=key,
@@ -870,7 +923,11 @@ def bind_invite(
     commit together. A due payout returns ``closed_payout_due`` and writes
     nothing (the new invite hash and the old binding stay as they are).
     There is no reopen: the new row is a separate account.
+
+    When partner Telegram is off, refuse before any write.
     """
+    if not get_telegram_partner_enabled(conn):
+        return {"ok": False, "reason": "telegram_partner_off"}
     tg = str(telegram_user_id)
     if tg == str(admin_chat_id):
         return {"ok": False, "reason": "admin_id"}
