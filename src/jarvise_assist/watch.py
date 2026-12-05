@@ -58,7 +58,6 @@ from jarvise_assist.messages import (
 )
 from jarvise_assist.pause import evaluate_day_loss_pause, evaluate_pause, maybe_auto_resume
 from jarvise_assist.quick import sync_quick_trades
-from jarvise_assist.quick_cutoff import maybe_send_cutoff_alerts
 from jarvise_assist.quick_tags import quick_symbols
 from jarvise_assist.real_trades import refresh_incomplete_income
 from jarvise_assist.signals import (
@@ -1408,25 +1407,6 @@ def flush_held_watch_advice(
     return {"sent": sent, "dropped": dropped}
 
 
-def _emit_quick_cutoff(
-    conn: Any,
-    *,
-    now_ms: int,
-    send: SendFn,
-    sync_ok: bool,
-) -> dict[str, int]:
-    try:
-        return maybe_send_cutoff_alerts(conn, now_ms=now_ms, send=send, sync_ok=sync_ok)
-    except Exception:  # noqa: BLE001
-        logger.exception("assist quick cutoff failed")
-        return {}
-
-
-def _merge_quick_cutoff(payload: dict[str, Any], counts: dict[str, int]) -> None:
-    if counts:
-        payload["quick_cutoff"] = counts
-
-
 # assist_exec_log step marking that intent-scoped jv- leftover cleanup ran.
 # SCHEMA_VERSION 39 — no new table/column; derive pending from closed trades
 # lacking this step.
@@ -1644,31 +1624,21 @@ def _run_assist_watch_body(
     """Watch body. The shadow pass runs after this returns."""
     ts = int(now_ms_value if now_ms_value is not None else now_ms())
     send_fn = send or _default_send
-    try:
-        settings = ensure_settings(conn)
-    except Exception:
-        # Settings are required; emit degraded cutoff (Binance never reached) then re-raise.
-        _emit_quick_cutoff(conn, now_ms=ts, send=send_fn, sync_ok=False)
-        raise
+    settings = ensure_settings(conn)
     assist_enabled = bool(settings["enabled"])
     # Off = no new signals / no pause auto-resume; protective watch still runs.
     if assist_enabled:
         try:
             maybe_auto_resume(conn, now_ms=ts, send=send_fn)
-        except Exception:  # noqa: BLE001 — resume must not skip cutoff or protective watch
+        except Exception:  # noqa: BLE001 — resume must not skip protective watch
             logger.exception("assist maybe_auto_resume failed")
     else:
         _log_decision(decision="watch_only", reason="assist_disabled")
 
-    try:
-        client = futures if futures is not None else build_futures_client()
-    except Exception:
-        _emit_quick_cutoff(conn, now_ms=ts, send=send_fn, sync_ok=False)
-        raise
+    client = futures if futures is not None else build_futures_client()
 
     if client is None:
-        cutoff = _emit_quick_cutoff(conn, now_ms=ts, send=send_fn, sync_ok=False)
-        out = _strip_secrets(
+        return _strip_secrets(
             {
                 "ok": False,
                 "error": "no_binance_auth",
@@ -1677,19 +1647,11 @@ def _run_assist_watch_body(
                 "assist_enabled": assist_enabled,
             }
         )
-        _merge_quick_cutoff(out, cutoff)
-        return out
 
     try:
         client.assert_key_safe()
     except FuturesKeyUnsafeError as exc:
-        cutoff = _emit_quick_cutoff(conn, now_ms=ts, send=send_fn, sync_ok=False)
-        out = _strip_secrets(_alert_key_unsafe(conn, send=send_fn, detail=str(exc), now=ts))
-        _merge_quick_cutoff(out, cutoff)
-        return out
-    except Exception:
-        cutoff = _emit_quick_cutoff(conn, now_ms=ts, send=send_fn, sync_ok=False)
-        raise
+        return _strip_secrets(_alert_key_unsafe(conn, send=send_fn, detail=str(exc), now=ts))
 
     try:
         client.usdt_wallet_balance()
@@ -1704,15 +1666,9 @@ def _run_assist_watch_body(
             watched["fetched_ms"] = now_ms()
         recovered = _handle_futures_ok(conn, send=send_fn)
     except FuturesPermissionError as exc:
-        cutoff = _emit_quick_cutoff(conn, now_ms=ts, send=send_fn, sync_ok=False)
-        out = _strip_secrets(_alert_permission(conn, send=send_fn, detail=str(exc), now=ts))
-        _merge_quick_cutoff(out, cutoff)
-        return out
+        return _strip_secrets(_alert_permission(conn, send=send_fn, detail=str(exc), now=ts))
     except Exception as exc:  # noqa: BLE001
-        cutoff = _emit_quick_cutoff(conn, now_ms=ts, send=send_fn, sync_ok=False)
-        out = _strip_secrets(_handle_futures_down(conn, now=ts, send=send_fn, error=type(exc).__name__))
-        _merge_quick_cutoff(out, cutoff)
-        return out
+        return _strip_secrets(_handle_futures_down(conn, now=ts, send=send_fn, error=type(exc).__name__))
 
     if watched is not None:
         watched["ready"] = True
@@ -1720,12 +1676,10 @@ def _run_assist_watch_body(
         watched["orders"] = tuple(orders)
 
     quick_info: dict[str, Any] = {}
-    quick_sync_ok = True
     try:
         quick_info = sync_quick_trades(conn, client, now_ms=ts, send=send_fn) or {}
     except Exception:  # noqa: BLE001 — quick sync must not stop advice, journal, or pauses
         logger.exception("assist quick sync failed")
-        quick_sync_ok = False
     # A1: jv- leftover cleanup for exec-linked Quick closes (independent of CANCEL_OWNER).
     try:
         _cleanup_exec_linked_quick_jv(
@@ -1736,7 +1690,6 @@ def _run_assist_watch_body(
         )
     except Exception:  # noqa: BLE001
         logger.exception("exec-linked quick jv- cleanup failed")
-    cutoff_after_sync = _emit_quick_cutoff(conn, now_ms=ts, send=send_fn, sync_ok=quick_sync_ok)
     quick = quick_symbols(conn)
 
     # Pause may engage here; watch still emits advice for open positions.
@@ -1929,5 +1882,4 @@ def _run_assist_watch_body(
     }
     if quick_info:
         result["quick"] = quick_info
-    _merge_quick_cutoff(result, cutoff_after_sync)
     return _strip_secrets(result)

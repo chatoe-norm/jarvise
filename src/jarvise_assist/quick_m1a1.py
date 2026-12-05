@@ -38,7 +38,6 @@ from jarvise_assist.quick_config import (
     get_quick_config,
     stop_far_limit,
 )
-from jarvise_assist.quick_cutoff import cutoff_block_text, in_entry_block
 from jarvise_assist.quick_errors import (
     STOP_STEP_HINT,
     e_draft_stop_pct_range,
@@ -545,7 +544,6 @@ def _handle_qk_ex(
         build_bot_plan,
         check_quick_and_portfolio_caps,
         format_quick_confirm_text,
-        in_quick_bot_night,
         pause_blocks_bot,
         quick_execute_enabled,
         quick_stop_buffer_ok,
@@ -598,18 +596,6 @@ def _handle_qk_ex(
         answer(None)
         send("⏸ ระบบหลักพักอยู่ — บอทเข้าไม้ quick ไม่ได้")
         return {"ok": False, "reason": "paused"}
-
-    night_start = str(values["quick_night_start"])
-    night_end = str(values["quick_night_end"])
-    if in_quick_bot_night(now_ms, start=night_start, end=night_end):
-        answer(None)
-        send(f"🌙 ช่วงคืนของบอท ({night_start}–{night_end}) — เข้าไม้ไม่ได้")
-        return {"ok": False, "reason": "night"}
-
-    if in_entry_block(now_ms):
-        send(cutoff_block_text(now_ms))
-        answer(None)
-        return {"ok": False, "reason": "cutoff_block"}
 
     busy = symbol_busy_for_bot(conn, sym)
     if busy:
@@ -922,11 +908,6 @@ def _handle_qk_register(
         edit(body, _refresh_only_markup(card_id))
         answer(MSG_CARD_QUOTE_EXPIRED)
         return {"ok": False, "quote_expired": True}
-
-    if in_entry_block(now_ms):
-        send(cutoff_block_text(now_ms))
-        answer(None)
-        return {"ok": False, "reason": "cutoff_block"}
 
     sym = str(row["symbol"]).upper()
     side = str(row["side"])
@@ -1587,10 +1568,6 @@ def handle_quick_trade_callback(
         if pct_s not in allowed:
             answer(MSG_BAD_BUTTON)
             return {"ok": False, "stale": True}
-        if in_entry_block(now_ms):
-            answer(None)
-            send(cutoff_block_text(now_ms), reply_markup=_stop_step_markup_for(conn, card_id))
-            return {"ok": False, "reason": "cutoff_block"}
         cur = conn.execute(
             """
             UPDATE assist_quick_card
@@ -1645,13 +1622,6 @@ def handle_quick_trade_callback(
             return {"ok": False, "stop_wrong_side": True}
         if not rebuilt.get("ok"):
             reason = rebuilt.get("reason")
-            if reason == "cutoff_block":
-                send(
-                    str(rebuilt.get("text") or cutoff_block_text(now_ms)),
-                    reply_markup=_refresh_only_markup(card_id),
-                )
-                answer(None)
-                return {"ok": False, "reason": "cutoff_block"}
             body = _decorate_card_text(str(rebuilt.get("text") or REFUSAL.get("read_failed", "")))
             _edit(body, _refresh_only_markup(card_id))
             answer(None)
@@ -1823,9 +1793,6 @@ def handle_quick_draft_text(
                     edit=edit,
                 )
                 return {"handled": True, "rejected": True}
-            if in_entry_block(now_ms):
-                send(cutoff_block_text(now_ms), reply_markup=_stop_step_markup_for(conn, card_id))
-                return {"handled": True, "rejected": True}
             cur = conn.execute(
                 """
                 UPDATE assist_quick_card
@@ -1873,9 +1840,6 @@ def handle_quick_draft_text(
                 send(e_draft_stop_token(token))
                 return {"handled": True, "rejected": True}
             return None
-        if in_entry_block(now_ms):
-            send(cutoff_block_text(now_ms), reply_markup=_stop_step_markup_for(conn, card_id))
-            return {"handled": True, "rejected": True}
         far_pct: Decimal | None = None
         far_limit = stop_far_limit(conn)
         if futures is not None:

@@ -79,7 +79,7 @@ def _fmt_display(entry: ConfigEntry, value: Any) -> str:
         return f"{_fmt_one(value)}bps"
     if entry.unit == "ticks":
         return f"{int(value)}ticks"
-    return str(value) if entry.type in {"hhmm", "autobe", "enum"} else _fmt_one(value)
+    return str(value) if entry.type in {"hhmm", "enum"} else _fmt_one(value)
 
 
 def _encode_val(entry: ConfigEntry, value: Any) -> str:
@@ -89,17 +89,13 @@ def _encode_val(entry: ConfigEntry, value: Any) -> str:
         return "_".join(_fmt_one(x) for x in value)
     if entry.type == "hhmm":
         return str(value).replace(":", "")
-    if entry.type == "autobe":
-        if value == "night":
-            return "night"
-        return str(value).replace(":", "")
     return _fmt_one(value)
 
 
 def _decode_val(entry: ConfigEntry, raw: str) -> tuple[Any | None, str | None]:
     if entry.type == "list_pct":
         return parse_value(entry.key, raw.replace("_", ","))
-    if entry.type in {"hhmm", "autobe"} and raw.isdigit() and len(raw) == 4:
+    if entry.type == "hhmm" and raw.isdigit() and len(raw) == 4:
         return parse_value(entry.key, f"{raw[:2]}:{raw[2:]}")
     return parse_value(entry.key, raw)
 
@@ -179,10 +175,14 @@ def render_history(conn: Any) -> str:
         at = datetime.fromtimestamp(int(r["at_ms"]) / 1000.0, tz=_BANGKOK).strftime("%m-%d %H:%M")
         key = str(r["key"])
         entry = _BY_KEY.get(key)
-        alias = entry.alias if entry else key
+        if entry is None:
+            continue
+        alias = entry.alias
         old = r["old_value"] if r["old_value"] is not None else "—"
         new = r["new_value"] if r["new_value"] is not None else "—"
         lines.append(f"{at} · {alias} {old} → {new} · {r['source']}")
+    if len(lines) == 1:
+        return "ยังไม่มีประวัติการตั้งค่า quick"
     return "\n".join(lines)
 
 
@@ -250,10 +250,6 @@ def _step_value(entry: ConfigEntry, value: Any, direction: int) -> Any | None:
         mins = int(value[:2]) * 60 + int(value[3:])
         mins = (mins + direction * 30) % (24 * 60)
         return f"{mins // 60:02d}:{mins % 60:02d}"
-    if entry.type == "autobe":
-        if value == "night":
-            return "23:30"
-        return "night"
     if entry.type == "int":
         iv = int(value) + direction
         lo, hi = int(entry.hard_min), int(entry.hard_max)  # type: ignore[arg-type]
@@ -355,8 +351,6 @@ def _preset_buttons(entry: ConfigEntry) -> list[Any]:
         return [30, 60, 90]
     if entry.key == "quick_max_leverage":
         return [3, 4, 5]
-    if entry.type == "autobe":
-        return ["night", "23:30"]
     if entry.type == "list_pct":
         return [entry.default]
     return []

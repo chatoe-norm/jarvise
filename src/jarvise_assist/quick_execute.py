@@ -1,7 +1,7 @@
 """Quick Plan A1: bot-placed Quick entry helpers (flag-gated, default off).
 
 No exchange writes live here except what callers invoke. Pure/flag helpers plus
-confirm-card / guard / universe / night / snapshot / cap checks used by
+confirm-card / guard / universe / snapshot / cap checks used by
 ``qk:ex``, ``ey:`` (origin=quick), and ``run_entry_sequence``.
 """
 
@@ -11,7 +11,6 @@ import logging
 import math
 import os
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -25,7 +24,6 @@ from jarvise_assist.quick_config import (
     get_quick_config,
     stop_far_limit,
 )
-from jarvise_assist.quick_cutoff import in_entry_block
 from jarvise_assist.quick_regime import quick_side_risk, quick_trend_4h
 from jarvise_assist.quick_tags import quick_symbols
 from jarvise_assist.signals import build_existing_ideas
@@ -45,12 +43,7 @@ from jarvise_assist.store import (
     symbol_has_in_flight_exec,
 )
 
-# Re-export so execute.py never names quick_cutoff (menu_reduce pin).
-in_entry_block_for_bot = in_entry_block
-
 logger = logging.getLogger(__name__)
-
-_BANGKOK = timezone(timedelta(hours=7), name="Asia/Bangkok")
 
 BTN_QUICK_BOT_ENTER = "⚡ ให้บอทเข้าไม้"
 MSG_CFG_CHANGED = "ค่าตั้งเปลี่ยน — กด 🔄 อัปเดตราคา"
@@ -67,8 +60,6 @@ _SNAPSHOT_KEYS: tuple[str, ...] = (
     "quick_exec_universe",
     "quick_tp1_r",
     "quick_tp1_close_pct",
-    "quick_night_start",
-    "quick_night_end",
     "quick_confirm_ttl_s",
     "quick_chase_r",
     "quick_stop_buffer_pct",
@@ -87,29 +78,6 @@ def quick_execute_enabled() -> bool:
         return False
     mode = (os.environ.get("JARVISE_ASSIST_EXECUTE") or "off").strip().lower()
     return mode in {"testnet", "live"}
-
-
-def _hhmm_minutes(hhmm: str) -> int:
-    h, m = str(hhmm).split(":")
-    return int(h) * 60 + int(m)
-
-
-def in_quick_bot_night(
-    now_ms: int,
-    *,
-    start: str = "23:30",
-    end: str = "07:30",
-) -> bool:
-    """True when Asia/Bangkok local time is inside [start, end) (midnight wrap OK)."""
-    local = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=_BANGKOK)
-    cur = local.hour * 60 + local.minute
-    s = _hhmm_minutes(start)
-    e = _hhmm_minutes(end)
-    if s == e:
-        return False
-    if s < e:
-        return s <= cur < e
-    return cur >= s or cur < e
 
 
 def universe_line_for_mode(mode: str) -> str:
@@ -206,12 +174,6 @@ def cfg_became_stricter(frozen: dict[str, Any], live: dict[str, Any]) -> bool:
         frozen["quick_stop_far_pct"]
     ):
         return True
-    # Night window: any newly blocked minute is stricter (coverage, not just width).
-    if "quick_night_start" in frozen and "quick_night_end" in frozen:
-        frozen_block = night_blocked_minutes(str(frozen["quick_night_start"]), str(frozen["quick_night_end"]))
-        live_block = night_blocked_minutes(str(live["quick_night_start"]), str(live["quick_night_end"]))
-        if live_block - frozen_block:
-            return True
     # Universe narrower: core < core_explore < any
     if "quick_exec_universe" in frozen:
         try:
@@ -725,17 +687,6 @@ def symbol_busy_for_bot(conn: Any, symbol: str, *, exclude_id: str | None = None
     if symbol_has_in_flight_exec(conn, sym, exclude_id=exclude_id):
         return "in_flight"
     return None
-
-
-def night_blocked_minutes(start: str, end: str) -> set[int]:
-    """Set of Asia/Bangkok minute-of-day values blocked by [start, end)."""
-    s = _hhmm_minutes(start)
-    e = _hhmm_minutes(end)
-    if s == e:
-        return set()
-    if s < e:
-        return set(range(s, e))
-    return set(range(s, 24 * 60)) | set(range(0, e))
 
 
 def cfg_val(frozen: dict[str, Any], key: str, live: Any) -> Any:
