@@ -62,6 +62,14 @@ def _keep(bucket: list[str]) -> Any:
     return capture
 
 
+def _markup_capture(bucket: list[dict[str, Any]]) -> Any:
+    def capture(text: str, reply_markup: dict[str, Any] | None = None) -> bool:
+        bucket.append({"text": text, "reply_markup": reply_markup})
+        return True
+
+    return capture
+
+
 def test_default_off_at_the_old_boundaries() -> None:
     for hour, minute in ((23, 30), (0, 0), (3, 0), (7, 29), (7, 30), (8, 20), (12, 0)):
         day = 26 if hour == 23 else 27
@@ -92,24 +100,30 @@ def test_max_1439_keeps_a_window_the_default_max_resets(monkeypatch: pytest.Monk
 
 
 @pytest.mark.parametrize(
-    ("start", "end", "held_at", "open_at"),
+    ("start", "end", "inside_at", "before_start", "exclusive_end"),
     [
-        ("01:00", "02:00", (1, 0), (1, 59)),
-        ("22:00", "01:00", (22, 0), (0, 30)),
+        ("01:00", "02:00", (1, 59, 27), (0, 59, 27), (2, 0, 27)),
+        ("22:00", "01:00", (0, 30, 27), (21, 59, 26), (1, 0, 27)),
     ],
 )
 def test_custom_windows(
     monkeypatch: pytest.MonkeyPatch,
     start: str,
     end: str,
-    held_at: tuple[int, int],
-    open_at: tuple[int, int],
+    inside_at: tuple[int, int, int],
+    before_start: tuple[int, int, int],
+    exclusive_end: tuple[int, int, int],
 ) -> None:
     monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", "true")
     monkeypatch.setenv("HERMES_NIGHT_START", start)
     monkeypatch.setenv("HERMES_NIGHT_END", end)
-    assert is_night_hold(now_ms=_at(*held_at, day=26 if held_at[0] >= 22 else 27)) is True
-    assert is_night_hold(now_ms=_at(*open_at)) is True
+
+    def at(point: tuple[int, int, int]) -> int:
+        return _at(point[0], point[1], day=point[2])
+
+    assert is_night_hold(now_ms=at(inside_at)) is True
+    assert is_night_hold(now_ms=at(before_start)) is False
+    assert is_night_hold(now_ms=at(exclusive_end)) is False
     assert is_night_hold(now_ms=_at(8, 20)) is False
 
 
@@ -142,13 +156,15 @@ def test_rejected_window_uses_the_default_clocks(
 
 
 def test_signals_at_2345_follow_the_switch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
     night = _ms_bangkok(2026, 10, 26, 23, 45)
     for switch, expect_held in (("false", False), ("true", True)):
         monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", switch)
         conn = open_db(tmp_path / f"sig-{switch}.db")
+        write_settings(conn, enabled=True)
         fake = _seed_doge(conn, night)
-        sent: list[str] = []
-        payload = run_assist_signals(conn, futures=fake, now_ms_value=night, send=_keep(sent))
+        sent: list[dict[str, Any]] = []
+        payload = run_assist_signals(conn, futures=fake, now_ms_value=night, send=_markup_capture(sent))
         assert payload["night_hold"] is expect_held
         if expect_held:
             assert sent == []
@@ -156,6 +172,7 @@ def test_signals_at_2345_follow_the_switch(tmp_path: Path, monkeypatch: pytest.M
         else:
             assert sent
             assert _signal_statuses(conn) == ["sent"]
+            assert any(data.startswith("ec:") for data in _callbacks(sent))
         conn.close()
 
 
@@ -212,6 +229,16 @@ def _button_labels(sent: list[dict[str, Any]]) -> list[str]:
     ]
 
 
+def _callbacks(sent: list[dict[str, Any]]) -> list[str]:
+    return [
+        str(button["callback_data"])
+        for row in sent
+        if row.get("reply_markup")
+        for line in row["reply_markup"]["inline_keyboard"]
+        for button in line
+    ]
+
+
 def test_watch_night_off_sends_advice_and_live_buttons(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -255,6 +282,64 @@ def test_watch_night_on_holds_and_skips_live_buttons(tmp_path: Path, monkeypatch
     advice = conn.execute("SELECT kind, status FROM assist_watch_advice WHERE symbol='DOGEUSDT'").fetchall()
     assert [(str(row[0]), str(row[1])) for row in advice] == [("move_stop", "held")]
     assert conn.execute("SELECT COUNT(*) FROM assist_exec_intent").fetchone()[0] == 0
+    conn.close()
+
+
+def test_watch_night_off_sends_live_exit_button(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", "false")
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    conn = open_db(tmp_path / "watch-exit-off.db")
+    ts = _ms_bangkok(2026, 11, 14, 23, 40)
+    entry_ts = ts - 2 * 3_600_000
+    _seed_move(conn, entry_ts)
+    _seed_analysis(
+        conn,
+        symbol="DOGEUSDT",
+        action="flat",
+        confidence=0.9,
+        invalidation=None,
+        ts=ts - 60_000,
+    )
+    sent: list[dict[str, Any]] = []
+    payload = run_assist_watch(
+        conn, futures=_doge_futures(entry_ts), now_ms_value=ts, send=_markup_capture(sent)
+    )
+    assert payload["night_hold"] is False
+    assert any(data.startswith("xx:") for data in _callbacks(sent))
+    advice = conn.execute(
+        "SELECT status FROM assist_watch_advice WHERE symbol='DOGEUSDT' AND kind='exit'"
+    ).fetchall()
+    assert [str(row[0]) for row in advice] == ["sent"]
+    assert conn.execute("SELECT COUNT(*) FROM assist_exec_intent WHERE kind='exit'").fetchone()[0] >= 1
+    conn.close()
+
+
+def test_watch_night_on_holds_exit_without_buttons(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", "true")
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    conn = open_db(tmp_path / "watch-exit-on.db")
+    ts = _ms_bangkok(2026, 11, 14, 23, 40)
+    entry_ts = ts - 2 * 3_600_000
+    _seed_move(conn, entry_ts)
+    _seed_analysis(
+        conn,
+        symbol="DOGEUSDT",
+        action="flat",
+        confidence=0.9,
+        invalidation=None,
+        ts=ts - 60_000,
+    )
+    sent: list[dict[str, Any]] = []
+    payload = run_assist_watch(
+        conn, futures=_doge_futures(entry_ts), now_ms_value=ts, send=_markup_capture(sent)
+    )
+    assert payload["night_hold"] is True
+    assert sent == []
+    advice = conn.execute(
+        "SELECT status FROM assist_watch_advice WHERE symbol='DOGEUSDT' AND kind='exit'"
+    ).fetchall()
+    assert [str(row[0]) for row in advice] == ["held"]
+    assert conn.execute("SELECT COUNT(*) FROM assist_exec_intent WHERE kind='exit'").fetchone()[0] == 0
     conn.close()
 
 
@@ -330,17 +415,26 @@ def test_send_pending_off_sends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     conn.close()
 
 
-@pytest.mark.parametrize("switch", ["false", "true"])
+@pytest.mark.parametrize(
+    ("switch", "night_end"),
+    [("false", None), ("true", None), ("true", "08:20")],
+)
 def test_morning_releases_held_main_signals(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, switch: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    switch: str,
+    night_end: str | None,
 ) -> None:
     monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", "true")
-    conn = open_db(tmp_path / f"morning-{switch}.db")
+    label = switch if night_end is None else f"{switch}-end"
+    conn = open_db(tmp_path / f"morning-{label}.db")
     night = _ms_bangkok(2026, 10, 26, 23, 45)
     fake = _seed_doge(conn, night)
     run_assist_signals(conn, futures=fake, now_ms_value=night, send=lambda _text: True)
     assert [row["status"] for row in list_held_signals(conn)] == ["held"]
     monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", switch)
+    if night_end is not None:
+        monkeypatch.setenv("HERMES_NIGHT_END", night_end)
     morning = _ms_bangkok(2026, 10, 27, 8, 20)
     _seed_analysis(
         conn,
@@ -357,6 +451,8 @@ def test_morning_releases_held_main_signals(
     assert payload["sent"]
     assert sent
     assert list_held_signals(conn) == []
+    if night_end == "08:20":
+        assert is_night_hold(now_ms=_ms_bangkok(2026, 10, 27, 8, 19)) is True
     assert is_night_hold(now_ms=morning) is False
     conn.close()
 
@@ -591,7 +687,7 @@ def test_enforce_night_window_property() -> None:
         logging.disable(previous)
 
 
-def test_unparseable_clock_resets_then_stabilizes() -> None:
+def test_unparseable_clock_resets_then_stabilizes(caplog: pytest.LogCaptureFixture) -> None:
     by_key = {spec.key: spec for spec in settings_catalog()}
     resolved: dict[str, object] = {
         "NIGHT_START": "nope",
@@ -599,18 +695,20 @@ def test_unparseable_clock_resets_then_stabilizes() -> None:
         "NIGHT_HOLD_MAX_MINUTES": 60,
         "NIGHT_HOLD_ENABLED": False,
     }
-    previous = logging.root.manager.disable
-    logging.disable(logging.WARNING)
-    try:
+    with caplog.at_level(logging.WARNING, logger="jarvise_trader.settings"):
         _enforce_night_window(resolved, by_key)
-        assert resolved["NIGHT_START"] == "23:30"
-        assert resolved["NIGHT_END"] == "07:30"
-        assert resolved["NIGHT_HOLD_MAX_MINUTES"] == 60
-        assert resolved["NIGHT_HOLD_ENABLED"] is False
-        _enforce_night_window(resolved, by_key)
-        assert resolved["NIGHT_HOLD_MAX_MINUTES"] == 720
-        again = dict(resolved)
-        _enforce_night_window(again, by_key)
-        assert again == resolved
-    finally:
-        logging.disable(previous)
+    assert resolved["NIGHT_START"] == "23:30"
+    assert resolved["NIGHT_END"] == "07:30"
+    assert resolved["NIGHT_HOLD_MAX_MINUTES"] == 60
+    assert resolved["NIGHT_HOLD_ENABLED"] is False
+    warnings = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert "reason=bad_window_state" in warnings[0]
+    assert "nope" not in warnings[0]
+    assert "rejected" not in warnings[0]
+    caplog.clear()
+    _enforce_night_window(resolved, by_key)
+    assert resolved["NIGHT_HOLD_MAX_MINUTES"] == 720
+    again = dict(resolved)
+    _enforce_night_window(again, by_key)
+    assert again == resolved

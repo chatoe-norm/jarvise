@@ -150,15 +150,6 @@ def _night_hold_env() -> dict[str, str]:
     return picked
 
 
-def _clock_minutes(clock: str) -> int:
-    hour_text, minute_text = clock.split(":", 1)
-    hour = int(hour_text)
-    minute = int(minute_text)
-    if len(hour_text) != 2 or len(minute_text) != 2 or hour > 23 or minute > 59:
-        raise ValueError("bad_clock")
-    return hour * 60 + minute
-
-
 def is_night_hold(*, now_ms: int) -> bool:
     """True when night hold is on and Bangkok local time is inside the window.
 
@@ -166,17 +157,16 @@ def is_night_hold(*, now_ms: int) -> bool:
     inclusive through 07:30 exclusive. A read that raises is off.
     """
     try:
-        from jarvise_trader.read_settings import catalog_bool, catalog_int, catalog_str
-        from jarvise_trader.settings import load_trader_settings
+        from jarvise_trader.read_settings import catalog_bool, catalog_str
+        from jarvise_trader.settings import _clock_minutes, load_trader_settings
 
         settings = load_trader_settings(_night_hold_env(), quiet=True)
         if not catalog_bool(settings, "NIGHT_HOLD_ENABLED"):
             return False
         start = _clock_minutes(catalog_str(settings, "NIGHT_START"))
         end = _clock_minutes(catalog_str(settings, "NIGHT_END"))
-        # The loader already capped the window. A non-int snapshot is a bad read.
-        if catalog_int(settings, "NIGHT_HOLD_MAX_MINUTES") < 60:
-            return False
+        if start is None or end is None:
+            raise ValueError("bad_clock")
         local = datetime.fromtimestamp(now_ms / 1000.0, tz=BANGKOK)
         minutes = local.hour * 60 + local.minute
         if start > end:

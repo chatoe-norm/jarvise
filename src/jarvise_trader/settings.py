@@ -443,7 +443,7 @@ def _enforce_night_window(resolved: dict[str, object], by_key: Mapping[str, Sett
         or isinstance(maximum, bool)
         or not isinstance(maximum, int)
     ):
-        _reset_night_clocks(resolved, by_key, reason="end_after_morning_batch", maximum=None)
+        _reset_night_clocks(resolved, by_key, reason="bad_window_state", maximum=None)
         return
     reason: str | None = None
     if end > batch:

@@ -547,16 +547,13 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         "MORNING_RECHECK",
         "08:20",
         s7=True,
-        note=(
-            "Used only when NIGHT_HOLD_ENABLED is true. "
-            "Not wired; the 08:20 batch is a fixed schedule (code constant MORNING_BATCH_CLOCK)."
-        ),
+        note="Not wired; the 08:20 batch is a fixed schedule (code constant MORNING_BATCH_CLOCK).",
     ),
     _bool(
         "NIGHT_HOLD_ENABLED",
         False,
         note=(
-            "R8 night-hold was cancelled; default false. S1 does not change is_night_hold. "
+            "R8 night-hold was cancelled; default false. "
             "Wired (default off): is_night_hold reads this switch. "
             "NIGHT_END must be <= 08:20, the window must not contain 08:20, "
             "and the length must not exceed NIGHT_HOLD_MAX_MINUTES, "
