@@ -300,23 +300,37 @@ def max_deposit_thb(conn: sqlite3.Connection) -> Decimal:
 def get_telegram_partner_enabled(conn: sqlite3.Connection) -> bool:
     """Partner-facing Telegram is on unless a valid stored row says off.
 
-    A missing or invalid row keeps today's behaviour and logs a warning.
-    Read at call time; nothing here is cached.
+    A missing row is the normal state until the first confirmed
+    ``p limits telegram`` and logs at DEBUG. A stored value that is not on
+    or off logs a warning. Both stay enabled. A database error stays enabled
+    and logs a warning. Read at call time; nothing here is cached.
     """
     try:
         raw = _setting_raw(conn, TELEGRAM_PARTNER_KEY).strip().lower()
-        if raw in _TELEGRAM_ON:
-            return True
-        if raw in _TELEGRAM_OFF:
-            return False
-        raise ValueError("telegram_partner")
-    except (ValueError, TypeError, sqlite3.Error):
+    except ValueError:
+        logger.debug(
+            "partner_settings %s missing; using %s",
+            TELEGRAM_PARTNER_KEY,
+            TELEGRAM_PARTNER_DEFAULT,
+        )
+        return True
+    except (TypeError, sqlite3.Error):
         logger.warning(
             "partner_settings %s missing or invalid; using %s",
             TELEGRAM_PARTNER_KEY,
             TELEGRAM_PARTNER_DEFAULT,
         )
         return True
+    if raw in _TELEGRAM_ON:
+        return True
+    if raw in _TELEGRAM_OFF:
+        return False
+    logger.warning(
+        "partner_settings %s missing or invalid; using %s",
+        TELEGRAM_PARTNER_KEY,
+        TELEGRAM_PARTNER_DEFAULT,
+    )
+    return True
 
 
 def fx_spread_bps(conn: sqlite3.Connection) -> int:

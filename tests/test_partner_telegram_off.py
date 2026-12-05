@@ -45,6 +45,7 @@ from jarvise_assist.partner_admin import (
     handle_partner_callback,
     parse_partner_command,
     partner_send_failed,
+    partner_send_ok,
     send_to_partner,
 )
 from jarvise_ingest.db import open_db
@@ -94,11 +95,15 @@ def _log_count(conn: sqlite3.Connection) -> int:
 
 def test_missing_or_invalid_row_stays_enabled(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     conn = open_db(tmp_path / "missing.db")
-    caplog.set_level(logging.WARNING)
+    caplog.set_level(logging.DEBUG, logger="jarvise_assist.partner_store")
+    caplog.clear()
     assert ps.get_telegram_partner_enabled(conn) is True
+    assert not any(record.levelno >= logging.WARNING for record in caplog.records)
+    assert any(
+        record.levelno == logging.DEBUG and ps.TELEGRAM_PARTNER_KEY in record.getMessage()
+        for record in caplog.records
+    )
     assert ps.settings_snapshot(conn)["settings"]["telegram_partner_enabled"] is True
-    assert ps.TELEGRAM_PARTNER_KEY in caplog.text
-    assert "missing or invalid" in caplog.text
     conn.execute(
         """
         INSERT INTO partner_settings (key, value, updated_ms, updated_by)
@@ -109,7 +114,10 @@ def test_missing_or_invalid_row_stays_enabled(tmp_path: Path, caplog: pytest.Log
     conn.commit()
     caplog.clear()
     assert ps.get_telegram_partner_enabled(conn) is True
-    assert "missing or invalid" in caplog.text
+    warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert warnings
+    assert ps.TELEGRAM_PARTNER_KEY in warnings[0].getMessage()
+    assert "missing or invalid" in warnings[0].getMessage()
     conn.close()
 
 
@@ -220,6 +228,43 @@ def test_send_skipped_is_not_a_failure(
     assert "partner telegram notice skipped" in caplog.text
     assert "501" not in caplog.text
     assert "SECRET-PARTNER-BODY" not in caplog.text
+    conn.close()
+
+
+def test_wrapped_skip_is_not_a_send_and_does_not_unbind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inner sentinel stays skipped when the switch flips between the two reads."""
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    conn = open_db(tmp_path / "wrap.db")
+    made = ps.create_partner(conn, name="Nok", now_ms=NOW)
+    pid = str(made["partner_id"])
+    conn.execute(
+        "UPDATE partner SET telegram_user_id = ?, status = 'closed' WHERE id = ?",
+        ("501", pid),
+    )
+    conn.commit()
+    calls: list[str] = []
+
+    def send(text: str, **kwargs: Any) -> Any:
+        calls.append(str(kwargs.get("chat_id")))
+        return PARTNER_SEND_SKIPPED
+
+    outer = send_to_partner(send, {"telegram_user_id": "501", "is_admin": 0}, "note", conn=conn)
+    assert calls == ["501"]
+    assert outer is PARTNER_SEND_SKIPPED
+    assert partner_send_ok(outer) is False
+    assert partner_send_failed(outer) is False
+
+    warnings = pa._release_closed_binding(
+        conn,
+        ps.get_partner(conn, pid),
+        send=send,
+        note="ปิดแล้ว",
+        now_ms=NOW + 1,
+    )
+    assert warnings == []
+    assert ps.get_partner(conn, pid)["telegram_user_id"] == "501"
     conn.close()
 
 

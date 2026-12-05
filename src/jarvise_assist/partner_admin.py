@@ -318,7 +318,9 @@ def send_to_partner(
     """Send to a bound non-admin partner. All callback_data must start with pp:.
 
     When partner Telegram is off, return ``PARTNER_SEND_SKIPPED`` without calling
-    ``send``. The log line has no chat id and no message body.
+    ``send``. If ``send`` itself returns that sentinel, return it unchanged so a
+    nested call is not reported as a successful send. The log line has no chat
+    id and no message body.
     """
     try:
         tg = row["telegram_user_id"] if not isinstance(row, dict) else row.get("telegram_user_id")
@@ -339,6 +341,8 @@ def send_to_partner(
             logger.info("partner telegram notice skipped")
             return PARTNER_SEND_SKIPPED
         result = send(text, reply_markup=reply_markup, chat_id=str(tg), protect_content=True)
+        if partner_send_skipped(result):
+            return PARTNER_SEND_SKIPPED
         return result is not None and result is not False
     except Exception as exc:  # noqa: BLE001
         logger.warning("partner send failed: %s", type(exc).__name__)
