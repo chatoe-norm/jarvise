@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from jarvise_assist import partner_store as ps
+from jarvise_assist import partner_username as uname
 from jarvise_assist import partner_web_auth as auth
 from jarvise_ingest.db import open_db
 from jarvise_notify.telegram import send_message
@@ -116,6 +117,10 @@ class ApprovalBody(BaseModel):
     expected_status: str = Field(..., description="status the dashboard displayed")
 
 
+class UsernameBody(BaseModel):
+    username: str
+
+
 def _row_get(row: Any, key: str, default: Any = None) -> Any:
     try:
         if key in row.keys():
@@ -129,7 +134,8 @@ def _web_accounts(conn: Any) -> list[dict[str, Any]]:
     rows = conn.execute(
         """
         SELECT partner_id, email, display_name, line_sub, google_sub,
-               approval_status, created_at_ms, updated_at_ms
+               approval_status, created_at_ms, updated_at_ms,
+               username_change_count, username_set_at_ms
         FROM partner_web_account
         ORDER BY created_at_ms DESC, partner_id
         """
@@ -156,6 +162,8 @@ def _web_accounts(conn: Any) -> list[dict[str, Any]]:
                 "approval_status": status_raw,
                 "created_at_ms": int(row["created_at_ms"] or 0),
                 "ledger_name": str(partner["name"]) if partner is not None else None,
+                "username_change_count": int(_row_get(row, "username_change_count") or 0),
+                "username_set_at_ms": _row_get(row, "username_set_at_ms"),
             }
         )
     return out
@@ -317,5 +325,54 @@ def owner_set_web_approval(
         except Exception:  # noqa: BLE001
             logger.exception("owner partner approval telegram notify failed")
         return {"ok": True, **result}
+    finally:
+        conn.close()
+
+
+def _username_http(exc: uname.UsernameError) -> HTTPException:
+    code = {"taken": status.HTTP_409_CONFLICT, "not_allowed": status.HTTP_403_FORBIDDEN}.get(
+        exc.code,
+        status.HTTP_400_BAD_REQUEST,
+    )
+    if exc.code == "not_found":
+        code = status.HTTP_404_NOT_FOUND
+    detail: dict[str, Any] = {"ok": False, "error": exc.code}
+    if exc.cooldown_until_ms is not None:
+        detail["cooldown_until_ms"] = exc.cooldown_until_ms
+    return HTTPException(status_code=code, detail=detail)
+
+
+@router.post("/web-accounts/{partner_id}/username")
+def owner_set_web_username(
+    partner_id: str,
+    body: UsernameBody,
+    owner: str = Depends(require_owner),
+    _same_origin: None = Depends(require_same_origin),
+) -> dict[str, Any]:
+    """Admin override. Same Basic Auth and same-origin gate as ``/approval``.
+
+    Does not spend the partner's self-change budget.
+    """
+    conn = _conn()
+    try:
+        try:
+            result = uname.set_username(
+                conn,
+                partner_id,
+                body.username,
+                source="admin",
+                actor=owner,
+                now_ms=auth.now_ms(),
+            )
+        except uname.UsernameError as exc:
+            raise _username_http(exc) from exc
+        logger.info("owner partner username partner_id=%s source=admin", result.partner_id)
+        return {
+            "ok": True,
+            "partner_id": result.partner_id,
+            "username": result.new_name,
+            "change_count": result.change_count,
+            "set_at_ms": result.set_at_ms,
+        }
     finally:
         conn.close()
