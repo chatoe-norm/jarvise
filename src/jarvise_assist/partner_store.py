@@ -2291,8 +2291,10 @@ def _owner_tx_already_in_ledger(
     note: str | None,
 ) -> bool:
     if event_id is not None:
-        # partner-event: all-history
-        row = conn.execute("SELECT 1 AS n FROM partner_event WHERE id = ?", (event_id,)).fetchone()
+        row = conn.execute(
+            "SELECT 1 AS n FROM partner_event WHERE id = ? -- partner-event: all-history",
+            (event_id,),
+        ).fetchone()
         if row is not None:
             return True
     tran_id = _note_tran_id(note)

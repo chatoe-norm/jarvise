@@ -92,8 +92,10 @@ def _pub(value: Any) -> Any:
 
 
 def _fetch_hist(conn: sqlite3.Connection) -> sqlite3.Row | None:
-    # partner-event: one-off
-    return conn.execute("SELECT * FROM partner_event WHERE id = ?", (HIST_EVENT_ID,)).fetchone()
+    return conn.execute(
+        "SELECT * FROM partner_event WHERE id = ? -- partner-event: one-off",
+        (HIST_EVENT_ID,),
+    ).fetchone()
 
 
 def _pinned_nav() -> Decimal:
@@ -236,8 +238,10 @@ def _pinned_golden_values(nav_pre: Decimal) -> dict[str, Any]:
 def _prior_hist_diffs(conn: sqlite3.Connection) -> list[dict[str, object]]:
     """Validate the permitted 19 Nov hist row. Compare every column except created_at_ms."""
     diffs: list[dict[str, object]] = []
-    # partner-event: one-off
-    row = conn.execute("SELECT * FROM partner_event WHERE id = ?", (PRIOR_HIST_EVENT_ID,)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM partner_event WHERE id = ? -- partner-event: one-off",
+        (PRIOR_HIST_EVENT_ID,),
+    ).fetchone()
     if row is None:
         diffs.append(_diff("prior_hist_event", PRIOR_HIST_EVENT_ID, None))
         return diffs
