@@ -136,11 +136,55 @@ def _default_send(text: str, *, reply_markup: dict[str, Any] | None = None) -> i
     return send_message(text, reply_markup=reply_markup)
 
 
+def _night_hold_env() -> dict[str, str]:
+    """The four night-hold names only. Other process env is not passed through."""
+    picked: dict[str, str] = {}
+    if "HERMES_NIGHT_HOLD_ENABLED" in os.environ:
+        picked["HERMES_NIGHT_HOLD_ENABLED"] = os.environ["HERMES_NIGHT_HOLD_ENABLED"]
+    if "HERMES_NIGHT_START" in os.environ:
+        picked["HERMES_NIGHT_START"] = os.environ["HERMES_NIGHT_START"]
+    if "HERMES_NIGHT_END" in os.environ:
+        picked["HERMES_NIGHT_END"] = os.environ["HERMES_NIGHT_END"]
+    if "HERMES_NIGHT_HOLD_MAX_MINUTES" in os.environ:
+        picked["HERMES_NIGHT_HOLD_MAX_MINUTES"] = os.environ["HERMES_NIGHT_HOLD_MAX_MINUTES"]
+    return picked
+
+
+def _clock_minutes(clock: str) -> int:
+    hour_text, minute_text = clock.split(":", 1)
+    hour = int(hour_text)
+    minute = int(minute_text)
+    if len(hour_text) != 2 or len(minute_text) != 2 or hour > 23 or minute > 59:
+        raise ValueError("bad_clock")
+    return hour * 60 + minute
+
+
 def is_night_hold(*, now_ms: int) -> bool:
-    """True from 23:30 inclusive through 07:30 exclusive Asia/Bangkok."""
-    local = datetime.fromtimestamp(now_ms / 1000.0, tz=BANGKOK)
-    minutes = local.hour * 60 + local.minute
-    return minutes >= 23 * 60 + 30 or minutes < 7 * 60 + 30
+    """True when night hold is on and Bangkok local time is inside the window.
+
+    The switch defaults to off. On, with catalog defaults, the window is 23:30
+    inclusive through 07:30 exclusive. A read that raises is off.
+    """
+    try:
+        from jarvise_trader.read_settings import catalog_bool, catalog_int, catalog_str
+        from jarvise_trader.settings import load_trader_settings
+
+        settings = load_trader_settings(_night_hold_env(), quiet=True)
+        if not catalog_bool(settings, "NIGHT_HOLD_ENABLED"):
+            return False
+        start = _clock_minutes(catalog_str(settings, "NIGHT_START"))
+        end = _clock_minutes(catalog_str(settings, "NIGHT_END"))
+        # The loader already capped the window. A non-int snapshot is a bad read.
+        if catalog_int(settings, "NIGHT_HOLD_MAX_MINUTES") < 60:
+            return False
+        local = datetime.fromtimestamp(now_ms / 1000.0, tz=BANGKOK)
+        minutes = local.hour * 60 + local.minute
+        if start > end:
+            return minutes >= start or minutes < end
+        return start <= minutes < end
+    except Exception as exc:
+        logger.warning("night hold settings unreadable type=%s", type(exc).__name__)
+        return False
 
 
 def _strip_secrets(payload: dict[str, Any]) -> dict[str, Any]:

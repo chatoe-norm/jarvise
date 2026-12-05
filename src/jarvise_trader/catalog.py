@@ -526,24 +526,56 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         "NIGHT_START",
         "23:30",
         s7=True,
-        note="Used only when NIGHT_HOLD_ENABLED is true.",
+        note=(
+            "Used only when NIGHT_HOLD_ENABLED is true. "
+            "is_night_hold uses this clock when the switch is on. "
+            "The 08:20 morning batch is the fixed code constant MORNING_BATCH_CLOCK."
+        ),
     ),
     _clock(
         "NIGHT_END",
         "07:30",
         s7=True,
-        note="Used only when NIGHT_HOLD_ENABLED is true.",
+        note=(
+            "Used only when NIGHT_HOLD_ENABLED is true. "
+            "Morning batch is fixed at 08:20; keep end <= 08:20. "
+            "A window that contains 08:20 or is longer than NIGHT_HOLD_MAX_MINUTES "
+            "resets both clocks to 23:30/07:30."
+        ),
     ),
     _clock(
         "MORNING_RECHECK",
         "08:20",
         s7=True,
-        note="Used only when NIGHT_HOLD_ENABLED is true.",
+        note=(
+            "Used only when NIGHT_HOLD_ENABLED is true. "
+            "Not wired; the 08:20 batch is a fixed schedule (code constant MORNING_BATCH_CLOCK)."
+        ),
     ),
     _bool(
         "NIGHT_HOLD_ENABLED",
         False,
-        note="R8 night-hold was cancelled; default false. S1 does not change is_night_hold.",
+        note=(
+            "R8 night-hold was cancelled; default false. S1 does not change is_night_hold. "
+            "Wired (default off): is_night_hold reads this switch. "
+            "NIGHT_END must be <= 08:20, the window must not contain 08:20, "
+            "and the length must not exceed NIGHT_HOLD_MAX_MINUTES, "
+            "otherwise both clocks reset to the defaults and ON is kept."
+        ),
+    ),
+    _int(
+        "NIGHT_HOLD_MAX_MINUTES",
+        720,
+        60,
+        1439,
+        "minutes",
+        s7=True,
+        note=(
+            "Longest allowed NIGHT_START..NIGHT_END window when NIGHT_HOLD_ENABLED is true. "
+            "A longer window resets both clocks to 23:30/07:30. Morning batch is fixed at 08:20. "
+            "A max below 480 needs a shorter custom window, otherwise the clocks and the max "
+            "reset (warning on every loader call)."
+        ),
     ),
     _int("PAUSE_STREAK_N", 3, 1, 100, "trades", s7=True),
     _clock("PAUSE_RESUME_AT", "08:20", s7=True),

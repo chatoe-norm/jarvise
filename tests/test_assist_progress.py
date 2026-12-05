@@ -320,7 +320,10 @@ def test_progress_jump_sends_only_the_highest_new_level(tmp_path: Path) -> None:
     conn.close()
 
 
-def test_progress_silent_through_night_hold_then_sends_by_day(tmp_path: Path) -> None:
+def test_progress_silent_through_night_hold_then_sends_by_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", "true")
     conn = open_db(tmp_path / "night.db")
     night = _ms_bangkok(2026, 11, 13, 23, 30)
     morning = _ms_bangkok(2026, 11, 14, 7, 30)

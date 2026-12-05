@@ -4,6 +4,7 @@ Importing this package does not read the process environment, open a database,
 or contact the network. S1–S3 stay unwired from Main, assist, analyze, ingest,
 trade, jobs, web, and compose. ``coin_trend_gates`` is called by assist in
 shadow mode to log a verdict per card. That call does not change the card.
+Main night hold reads ``NIGHT_HOLD_ENABLED`` and its window through ``load_trader_settings``.
 """
 
 import importlib

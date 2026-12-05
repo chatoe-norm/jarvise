@@ -453,6 +453,7 @@ def test_watch_no_auth_sends_cutoff(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
 
 def test_watch_night_hold_still_alerts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", "true")
     conn = open_db(tmp_path / "nh.db")
     assert is_night_hold(now_ms=T_233100)
     _insert_trade(conn)

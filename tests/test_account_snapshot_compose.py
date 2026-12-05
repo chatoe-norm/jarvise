@@ -412,6 +412,7 @@ def test_web_and_worker_env_unchanged() -> None:
                 "HERMES_EQUITY_STALE_MIN",
                 "HERMES_POS_STALE_MIN",
                 "HERMES_STOP_LIQ_",
+                "HERMES_NIGHT_",
                 "Account-snapshot reader.",
             )
         )
@@ -424,6 +425,26 @@ def test_web_and_worker_env_unchanged() -> None:
     # Public-host guard: web only, empty default keeps it off.
     assert "JARVISE_PARTNER_PUBLIC_HOST=${JARVISE_PARTNER_PUBLIC_HOST:-}" in blocks[0]
     assert "JARVISE_PARTNER_PUBLIC_HOST" not in jobs
+
+
+_NIGHT_HOLD_ENV = (
+    "HERMES_NIGHT_HOLD_ENABLED",
+    "HERMES_NIGHT_START",
+    "HERMES_NIGHT_END",
+    "HERMES_NIGHT_HOLD_MAX_MINUTES",
+)
+
+
+def test_jobs_forwards_night_hold_env() -> None:
+    """Night-hold knobs reach jobs only, blank so the catalog default stays off."""
+    text = COMPOSE.read_text(encoding="utf-8")
+    jobs = _service_env(text, "jobs")
+    web = _service_env(text, "web")
+    worker = _service_env(text, "worker")
+    for key in _NIGHT_HOLD_ENV:
+        assert jobs[key] == f"${{{key}:-}}"
+        assert key not in web
+        assert key not in worker
 
 
 def test_jobs_forwards_the_account_snapshot_reader() -> None:

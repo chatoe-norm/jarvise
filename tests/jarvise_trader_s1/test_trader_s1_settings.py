@@ -62,6 +62,7 @@ _S7_KEYS = frozenset(
         "MAX_SIZE_PCT",
         "MORNING_RECHECK",
         "NIGHT_END",
+        "NIGHT_HOLD_MAX_MINUTES",
         "NIGHT_START",
         "PAUSE_RESUME_AT",
         "PAUSE_STREAK_N",
@@ -81,6 +82,7 @@ _HAND_DEFAULTS: dict[str, object] = {
     "NEWS_INPUT_ON": False,
     "CHART_IMAGE_ON": False,
     "NIGHT_HOLD_ENABLED": False,
+    "NIGHT_HOLD_MAX_MINUTES": 720,
     "AGENT_UNIVERSE": (
         "BTCUSDT",
         "ETHUSDT",
@@ -175,7 +177,7 @@ def test_catalog_default_matches_locked_table(key: str) -> None:
 def test_catalog_matches_locked_key_set_and_plan_order() -> None:
     keys = [spec.key for spec in settings_catalog()]
     assert keys == list(LOCKED_DEFAULTS)
-    assert len(keys) == len(set(keys)) == 482
+    assert len(keys) == len(set(keys)) == 483
     assert "TRADER_ENTRY_ESCALATE_MODEL" not in keys
 
 
@@ -296,7 +298,7 @@ def test_defaults_ignore_process_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert none_loaded.LLM_ON is False
     assert none_loaded.HERMES_TRADER_MODE == "off"
     assert isinstance(none_loaded, TraderSettings)
-    assert len(none_loaded) == 482
+    assert len(none_loaded) == 483
     assert list(none_loaded) == [spec.key for spec in settings_catalog()]
     assert none_loaded["LLM_ON"] is False
     assert "LLM_ON" in none_loaded
@@ -648,7 +650,7 @@ def test_load_logs_every_key_and_no_secrets(caplog: pytest.LogCaptureFixture) ->
         if record.name == "jarvise_trader.settings" and record.levelno == logging.INFO
     ]
     logged = [record.getMessage() for record in info]
-    assert len(logged) == 482
+    assert len(logged) == 483
     keys = {line.split(" ", 3)[2].split("=", 1)[1] for line in logged}
     assert keys == {spec.key for spec in settings_catalog()}
     blob = "\n".join(record.getMessage() for record in caplog.records)
@@ -824,3 +826,424 @@ def test_package_source_does_not_touch_live_code() -> None:
         "write_account_marker",
         "write_account_snapshot",
     }
+
+
+def _night_case(
+    case_id: str,
+    env: dict[str, str],
+    start: str,
+    end: str,
+    maximum: int,
+    enabled: bool,
+    reason: str | None = None,
+    *,
+    max_reset: bool = False,
+    forbid: tuple[str, ...] = (),
+) -> dict[str, object]:
+    return {
+        "id": case_id,
+        "env": env,
+        "start": start,
+        "end": end,
+        "maximum": maximum,
+        "enabled": enabled,
+        "reason": reason,
+        "max_reset": max_reset,
+        "forbid": forbid,
+    }
+
+
+_ON = {"HERMES_NIGHT_HOLD_ENABLED": "true"}
+
+_NIGHT_CASES = [
+    _night_case("defaults_on", _ON, "23:30", "07:30", 720, True),
+    _night_case("unset_switch", {}, "23:30", "07:30", 720, False),
+    _night_case("blank_switch", {"HERMES_NIGHT_HOLD_ENABLED": "   "}, "23:30", "07:30", 720, False),
+    _night_case(
+        "malformed_switch",
+        {"HERMES_NIGHT_HOLD_ENABLED": "maybe"},
+        "23:30",
+        "07:30",
+        720,
+        False,
+        forbid=("maybe",),
+    ),
+    _night_case("end_equals_batch", {**_ON, "HERMES_NIGHT_END": "08:20"}, "23:30", "08:20", 720, True),
+    _night_case(
+        "end_0821",
+        {**_ON, "HERMES_NIGHT_END": "08:21"},
+        "23:30",
+        "07:30",
+        720,
+        True,
+        "end_after_morning_batch",
+        forbid=("08:21",),
+    ),
+    _night_case(
+        "end_0900",
+        {**_ON, "HERMES_NIGHT_END": "09:00"},
+        "23:30",
+        "07:30",
+        720,
+        True,
+        "end_after_morning_batch",
+        forbid=("09:00",),
+    ),
+    _night_case(
+        "end_1200",
+        {**_ON, "HERMES_NIGHT_END": "12:00"},
+        "23:30",
+        "07:30",
+        720,
+        True,
+        "end_after_morning_batch",
+        forbid=("12:00",),
+    ),
+    _night_case(
+        "wrap_0800_0700",
+        {**_ON, "HERMES_NIGHT_START": "08:00", "HERMES_NIGHT_END": "07:00"},
+        "23:30",
+        "07:30",
+        720,
+        True,
+        "window_contains_morning_batch",
+        forbid=("08:00", "07:00"),
+    ),
+    _night_case(
+        "wrap_0800_0730",
+        {**_ON, "HERMES_NIGHT_START": "08:00", "HERMES_NIGHT_END": "07:30"},
+        "23:30",
+        "07:30",
+        720,
+        True,
+        "window_contains_morning_batch",
+        forbid=("08:00",),
+    ),
+    _night_case(
+        "wrap_0820_0730",
+        {**_ON, "HERMES_NIGHT_START": "08:20", "HERMES_NIGHT_END": "07:30"},
+        "23:30",
+        "07:30",
+        720,
+        True,
+        "window_contains_morning_batch",
+        forbid=("08:20",),
+    ),
+    _night_case(
+        "bad_end_then_wrap",
+        {**_ON, "HERMES_NIGHT_START": "07:45", "HERMES_NIGHT_END": "7:30"},
+        "23:30",
+        "07:30",
+        720,
+        True,
+        "window_contains_morning_batch",
+        forbid=("07:45", "7:30"),
+    ),
+    _night_case(
+        "wrap_over_default_max",
+        {**_ON, "HERMES_NIGHT_START": "08:21", "HERMES_NIGHT_END": "08:20"},
+        "23:30",
+        "07:30",
+        720,
+        True,
+        "window_too_long",
+        forbid=("08:21", "08:20"),
+    ),
+    _night_case(
+        "wrap_0830_0800",
+        {**_ON, "HERMES_NIGHT_START": "08:30", "HERMES_NIGHT_END": "08:00"},
+        "23:30",
+        "07:30",
+        720,
+        True,
+        "window_too_long",
+        forbid=("08:30", "08:00"),
+    ),
+    _night_case(
+        "exact_720",
+        {**_ON, "HERMES_NIGHT_START": "20:00", "HERMES_NIGHT_END": "08:00"},
+        "20:00",
+        "08:00",
+        720,
+        True,
+    ),
+    _night_case(
+        "dur_721",
+        {**_ON, "HERMES_NIGHT_START": "19:59", "HERMES_NIGHT_END": "08:00"},
+        "23:30",
+        "07:30",
+        720,
+        True,
+        "window_too_long",
+        forbid=("19:59", "08:00"),
+    ),
+    _night_case(
+        "max_60_short_ok",
+        {
+            **_ON,
+            "HERMES_NIGHT_HOLD_MAX_MINUTES": "60",
+            "HERMES_NIGHT_START": "02:00",
+            "HERMES_NIGHT_END": "03:00",
+        },
+        "02:00",
+        "03:00",
+        60,
+        True,
+    ),
+    _night_case(
+        "max_60_one_minute_over",
+        {
+            **_ON,
+            "HERMES_NIGHT_HOLD_MAX_MINUTES": "60",
+            "HERMES_NIGHT_START": "02:00",
+            "HERMES_NIGHT_END": "03:01",
+        },
+        "23:30",
+        "07:30",
+        720,
+        True,
+        "window_too_long",
+        max_reset=True,
+        forbid=("02:00", "03:01", "60"),
+    ),
+    _night_case(
+        "max_300_default_window",
+        {**_ON, "HERMES_NIGHT_HOLD_MAX_MINUTES": "300"},
+        "23:30",
+        "07:30",
+        720,
+        True,
+        "window_too_long",
+        max_reset=True,
+        forbid=("300",),
+    ),
+    _night_case(
+        "max_479_default_window",
+        {**_ON, "HERMES_NIGHT_HOLD_MAX_MINUTES": "479"},
+        "23:30",
+        "07:30",
+        720,
+        True,
+        "window_too_long",
+        max_reset=True,
+        forbid=("479",),
+    ),
+    _night_case(
+        "max_480_default_window",
+        {**_ON, "HERMES_NIGHT_HOLD_MAX_MINUTES": "480"},
+        "23:30",
+        "07:30",
+        480,
+        True,
+    ),
+    _night_case(
+        "max_1439_keeps_long_wrap",
+        {
+            **_ON,
+            "HERMES_NIGHT_HOLD_MAX_MINUTES": "1439",
+            "HERMES_NIGHT_START": "08:21",
+            "HERMES_NIGHT_END": "08:20",
+        },
+        "08:21",
+        "08:20",
+        1439,
+        True,
+    ),
+    _night_case(
+        "max_59",
+        {**_ON, "HERMES_NIGHT_HOLD_MAX_MINUTES": "59"},
+        "23:30",
+        "07:30",
+        720,
+        True,
+        forbid=("59",),
+    ),
+    _night_case(
+        "max_1440",
+        {**_ON, "HERMES_NIGHT_HOLD_MAX_MINUTES": "1440"},
+        "23:30",
+        "07:30",
+        720,
+        True,
+        forbid=("1440",),
+    ),
+    _night_case(
+        "max_0",
+        {**_ON, "HERMES_NIGHT_HOLD_MAX_MINUTES": "0"},
+        "23:30",
+        "07:30",
+        720,
+        True,
+        forbid=("0",),
+    ),
+    _night_case(
+        "max_abc",
+        {**_ON, "HERMES_NIGHT_HOLD_MAX_MINUTES": "abc"},
+        "23:30",
+        "07:30",
+        720,
+        True,
+        forbid=("abc",),
+    ),
+    _night_case("max_blank", {**_ON, "HERMES_NIGHT_HOLD_MAX_MINUTES": "   "}, "23:30", "07:30", 720, True),
+    _night_case(
+        "bad_start_good_end",
+        {**_ON, "HERMES_NIGHT_START": "7:30", "HERMES_NIGHT_END": "06:00"},
+        "23:30",
+        "06:00",
+        720,
+        True,
+        forbid=("7:30",),
+    ),
+    _night_case(
+        "bad_start_end_after_batch",
+        {**_ON, "HERMES_NIGHT_START": "7:30", "HERMES_NIGHT_END": "09:00"},
+        "23:30",
+        "07:30",
+        720,
+        True,
+        "end_after_morning_batch",
+        forbid=("7:30", "09:00"),
+    ),
+    _night_case(
+        "bad_end_clock",
+        {**_ON, "HERMES_NIGHT_END": "7:30"},
+        "23:30",
+        "07:30",
+        720,
+        True,
+        forbid=("7:30",),
+    ),
+    _night_case("whitespace_end", {**_ON, "HERMES_NIGHT_END": " 07:30 "}, "23:30", "07:30", 720, True),
+    _night_case(
+        "off_stray_end",
+        {"HERMES_NIGHT_END": "09:00"},
+        "23:30",
+        "07:30",
+        720,
+        False,
+        "end_after_morning_batch",
+        forbid=("09:00",),
+    ),
+    _night_case(
+        "empty_0700",
+        {**_ON, "HERMES_NIGHT_START": "07:00", "HERMES_NIGHT_END": "07:00"},
+        "07:00",
+        "07:00",
+        720,
+        True,
+    ),
+    _night_case(
+        "empty_0820",
+        {**_ON, "HERMES_NIGHT_START": "08:20", "HERMES_NIGHT_END": "08:20"},
+        "08:20",
+        "08:20",
+        720,
+        True,
+    ),
+    _night_case(
+        "empty_0821",
+        {**_ON, "HERMES_NIGHT_START": "08:21", "HERMES_NIGHT_END": "08:21"},
+        "23:30",
+        "07:30",
+        720,
+        True,
+        "end_after_morning_batch",
+        forbid=("08:21",),
+    ),
+    _night_case(
+        "empty_1200",
+        {**_ON, "HERMES_NIGHT_START": "12:00", "HERMES_NIGHT_END": "12:00"},
+        "23:30",
+        "07:30",
+        720,
+        True,
+        "end_after_morning_batch",
+        forbid=("12:00",),
+    ),
+]
+
+
+@pytest.mark.parametrize("case", _NIGHT_CASES, ids=[str(case["id"]) for case in _NIGHT_CASES])
+def test_night_window_rules(case: dict[str, object], caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING, logger="jarvise_trader.settings")
+    loaded = load_trader_settings(case["env"], quiet=True)  # type: ignore[arg-type]
+    assert loaded.NIGHT_START == case["start"]
+    assert loaded.NIGHT_END == case["end"]
+    assert loaded.NIGHT_HOLD_MAX_MINUTES == case["maximum"]
+    assert loaded.NIGHT_HOLD_ENABLED is case["enabled"]
+    pair_lines = [
+        record.getMessage()
+        for record in caplog.records
+        if "pair=NIGHT_START/NIGHT_END" in record.getMessage()
+    ]
+    reason = case["reason"]
+    if reason is None:
+        assert pair_lines == []
+    else:
+        assert len(pair_lines) == 1
+        assert f"reason={reason}" in pair_lines[0]
+        if case["max_reset"]:
+            assert "max=720" in pair_lines[0]
+        else:
+            assert "max=" not in pair_lines[0]
+    visible = caplog.text.replace("23:30", "").replace("07:30", "").replace("720", "")
+    for token in case["forbid"]:  # type: ignore[union-attr]
+        assert token not in visible
+    assert "rejected" not in caplog.text
+
+
+def test_short_max_warns_on_every_load(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING, logger="jarvise_trader.settings")
+    env = {"HERMES_NIGHT_HOLD_ENABLED": "true", "HERMES_NIGHT_HOLD_MAX_MINUTES": "300"}
+    first = load_trader_settings(env, quiet=True)
+    second = load_trader_settings(env, quiet=True)
+    assert first.NIGHT_HOLD_ENABLED is True
+    assert second.NIGHT_HOLD_ENABLED is True
+    assert first.NIGHT_HOLD_MAX_MINUTES == second.NIGHT_HOLD_MAX_MINUTES == 720
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if "pair=NIGHT_START/NIGHT_END" in record.getMessage()
+    ]
+    assert len(lines) == 2
+    assert all("max=720" in line and "reason=window_too_long" in line for line in lines)
+    assert "300" not in caplog.text
+    assert "rejected" not in caplog.text
+
+
+def test_night_hold_max_catalog_shape() -> None:
+    spec = _by_key()["NIGHT_HOLD_MAX_MINUTES"]
+    assert spec.default == 720
+    assert spec.minimum == 60
+    assert spec.maximum == 1439
+    assert spec.unit == "minutes"
+    assert spec.env == "HERMES_NIGHT_HOLD_MAX_MINUTES"
+    assert spec.notes.startswith("Registered for later S7")
+    assert "not consulted by live code in S1" in spec.notes
+    assert "480" in spec.notes
+    assert "NIGHT_HOLD_MAX_MINUTES" in _S7_KEYS
+    notes = _by_key()
+    enabled = notes["NIGHT_HOLD_ENABLED"].notes
+    assert "S1" in enabled
+    assert "R8" in enabled
+    assert "is_night_hold" in enabled
+    assert "Wired (default off)" in enabled
+    assert "MORNING_BATCH_CLOCK" in notes["NIGHT_START"].notes
+    assert "keep end <= 08:20" in notes["NIGHT_END"].notes
+    assert "Not wired" in notes["MORNING_RECHECK"].notes
+    assert "MORNING_BATCH_CLOCK" in notes["MORNING_RECHECK"].notes
+    assert notes["NIGHT_HOLD_ENABLED"].default is False
+
+
+def test_morning_batch_clock_stays_local_and_pairs_unchanged() -> None:
+    import jarvise_trader
+
+    assert settings_mod.MORNING_BATCH_CLOCK == "08:20"
+    assert "MORNING_BATCH_CLOCK" not in jarvise_trader.__all__
+    assert len(ORDERED_PAIRS) == 16
+    flat = {key for pair in ORDERED_PAIRS for key in pair}
+    assert "NIGHT_START" not in flat
+    assert "NIGHT_END" not in flat
+    assert "NIGHT_HOLD_ENABLED" not in flat
+    assert "NIGHT_HOLD_MAX_MINUTES" not in flat

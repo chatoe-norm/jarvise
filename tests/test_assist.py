@@ -493,7 +493,8 @@ def test_format_signal_message_style_a() -> None:
     assert "api_key" not in text.lower()
 
 
-def test_night_hold_window() -> None:
+def test_night_hold_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", "true")
     assert is_night_hold(now_ms=_ms_bangkok(2026, 10, 26, 23, 30))
     assert is_night_hold(now_ms=_ms_bangkok(2026, 10, 27, 0, 0))
     assert is_night_hold(now_ms=_ms_bangkok(2026, 10, 27, 7, 29))
@@ -556,7 +557,8 @@ def test_scan_logs_candidate_and_skip_summary(tmp_path: Path, caplog: pytest.Log
     conn.close()
 
 
-def test_night_hold_then_morning_send(tmp_path: Path) -> None:
+def test_night_hold_then_morning_send(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", "true")
     conn = open_db(tmp_path / "c.db")
     night = _ms_bangkok(2026, 10, 26, 23, 45)
     _seed_analysis(
@@ -622,7 +624,8 @@ def test_night_hold_then_morning_send(tmp_path: Path) -> None:
     conn.close()
 
 
-def test_morning_expires_on_chase(tmp_path: Path) -> None:
+def test_morning_expires_on_chase(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", "true")
     conn = open_db(tmp_path / "d.db")
     night = _ms_bangkok(2026, 10, 26, 23, 45)
     _seed_analysis(
@@ -677,7 +680,8 @@ def test_stale_analysis_skipped(tmp_path: Path) -> None:
     conn.close()
 
 
-def test_morning_dedupes_two_held(tmp_path: Path) -> None:
+def test_morning_dedupes_two_held(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", "true")
     conn = open_db(tmp_path / "dup.db")
     night1 = _ms_bangkok(2026, 10, 27, 0, 25)
     night2 = _ms_bangkok(2026, 10, 27, 4, 25)
@@ -1278,8 +1282,9 @@ def test_older_higher_pct_position_binds_cap(tmp_path: Path) -> None:
     assert not any(s.get("symbol") == "ADAUSDT" and s.get("reason") == "risk_cap" for s in at_3["skipped"])
 
 
-def test_morning_admits_second_idea_at_3pct_cap(tmp_path: Path) -> None:
+def test_morning_admits_second_idea_at_3pct_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """08:20 admit: open 2.5% position; held ADA expires at 2% (cap 4), sends at 3% (cap 6)."""
+    monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", "true")
     # qty=0.25, entry=100, stop=90 → risk 2.5 USDT = 2.5% of 100
     btc = FuturesPosition(
         symbol="BTCUSDT",
@@ -2096,7 +2101,10 @@ def test_exit_on_flat_opposite_and_2r(tmp_path: Path) -> None:
     conn3.close()
 
 
-def test_morning_drops_held_advice_when_position_closed(tmp_path: Path) -> None:
+def test_morning_drops_held_advice_when_position_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", "true")
     conn = open_db(tmp_path / "drop.db")
     night = _ms_bangkok(2026, 10, 27, 0, 0)
     morning = _ms_bangkok(2026, 10, 27, 8, 0)
@@ -2189,8 +2197,11 @@ def test_outside_universe_is_stored_without_advice(tmp_path: Path) -> None:
     conn.close()
 
 
-def test_unsent_held_or_expired_signal_does_not_block_resend(tmp_path: Path) -> None:
+def test_unsent_held_or_expired_signal_does_not_block_resend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Regression 2026-10-27: an idea the owner never saw must not count as same_idea."""
+    monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", "true")
     conn = open_db(tmp_path / "unsent.db")
     night = _ms_bangkok(2026, 10, 27, 0, 25)
     fake = FakeFutures(marks={"DOGEUSDT": Decimal("0.0800")}, steps={"DOGEUSDT": Decimal("1")})
@@ -2223,8 +2234,11 @@ def test_unsent_held_or_expired_signal_does_not_block_resend(tmp_path: Path) -> 
     assert any(s.get("reason") == "same_idea" for s in p2["skipped"])
 
 
-def test_morning_batch_after_paper_run_sends_held_signal(tmp_path: Path) -> None:
+def test_morning_batch_after_paper_run_sends_held_signal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Regression 2026-10-27: at 08:00 the newest analysis is 9 h old (stale); at 08:20 it is fresh."""
+    monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", "true")
     conn = open_db(tmp_path / "morning_fresh.db")
     held_at = _ms_bangkok(2026, 10, 27, 4, 25)  # 21:25 UTC
     fake = FakeFutures(marks={"DOGEUSDT": Decimal("0.0800")}, steps={"DOGEUSDT": Decimal("1")})

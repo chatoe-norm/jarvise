@@ -6902,6 +6902,7 @@ def test_move_stop_tick_price_on_button_confirm_and_cancel(
 
 def test_move_stop_card_held_at_night_no_buttons(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Night hold keeps move-stop advice; live buttons and intents stay off."""
+    monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", "true")
     monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
     conn = open_db(tmp_path / "night-hold.db")
     ts = _ms_bangkok(2026, 11, 14, 23, 40)
