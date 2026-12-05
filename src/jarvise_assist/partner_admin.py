@@ -405,6 +405,7 @@ def is_admin_private(chat: dict[str, Any] | None, from_user: dict[str, Any] | No
 
 
 def _has_events(conn: sqlite3.Connection) -> bool:
+    # partner-event: all-history — any row blocks p init, including a seed.
     row = conn.execute("SELECT 1 FROM partner_event LIMIT 1").fetchone()
     return row is not None
 
@@ -437,13 +438,17 @@ def _pending_request(conn: sqlite3.Connection, partner_id: str, *, now_ms: int) 
 
 
 def _latest_nav(conn: sqlite3.Connection) -> tuple[Decimal, int] | None:
+    from jarvise_assist.partner_epoch import event_floor_rowid
+
     row = conn.execute(
         """
         SELECT nav, COALESCE(effective_at_ms, created_at_ms) AS t
-        FROM partner_event
+        FROM partner_event -- partner-event: floor
+        WHERE rowid > ?
         ORDER BY t DESC, rowid DESC
         LIMIT 1
-        """
+        """,
+        (event_floor_rowid(conn),),
     ).fetchone()
     if row is None:
         return None
@@ -1170,12 +1175,13 @@ def _owner_note(tran_id: str) -> str:
 
 def _owner_already_recorded(conn: sqlite3.Connection, *, side: str, tran_id: str) -> bool:
     eid = _owner_event_id(tran_id)
+    # partner-event: all-history
     if conn.execute("SELECT 1 AS n FROM partner_event WHERE id = ?", (eid,)).fetchone() is not None:
         return True
     kind = "owner_deposit" if side == "dep" else "owner_redeem"
     rows = conn.execute(
         """
-        SELECT note FROM partner_event
+        SELECT note FROM partner_event -- partner-event: all-history
         WHERE kind = ? AND note IS NOT NULL
         """,
         (kind,),

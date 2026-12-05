@@ -92,6 +92,7 @@ def _pub(value: Any) -> Any:
 
 
 def _fetch_hist(conn: sqlite3.Connection) -> sqlite3.Row | None:
+    # partner-event: one-off
     return conn.execute("SELECT * FROM partner_event WHERE id = ?", (HIST_EVENT_ID,)).fetchone()
 
 
@@ -150,7 +151,7 @@ def _idempotent(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
 def _partner_row_counts(conn: sqlite3.Connection, partner_id: str) -> tuple[int, int]:
     ev_n = int(
         conn.execute(
-            "SELECT COUNT(*) AS n FROM partner_event WHERE partner_id = ?",
+            "SELECT COUNT(*) AS n FROM partner_event WHERE partner_id = ?",  # partner-event: one-off
             (partner_id,),
         ).fetchone()["n"]
     )
@@ -235,6 +236,7 @@ def _pinned_golden_values(nav_pre: Decimal) -> dict[str, Any]:
 def _prior_hist_diffs(conn: sqlite3.Connection) -> list[dict[str, object]]:
     """Validate the permitted 19 Nov hist row. Compare every column except created_at_ms."""
     diffs: list[dict[str, object]] = []
+    # partner-event: one-off
     row = conn.execute("SELECT * FROM partner_event WHERE id = ?", (PRIOR_HIST_EVENT_ID,)).fetchone()
     if row is None:
         diffs.append(_diff("prior_hist_event", PRIOR_HIST_EVENT_ID, None))
@@ -280,7 +282,7 @@ def pre_state_diffs(conn: sqlite3.Connection, effective_at_ms: int) -> list[dict
     """Field-by-field diff against the pinned 23 Nov pre-state. Empty means it matches."""
     diffs: list[dict[str, object]] = []
     events = conn.execute(
-        "SELECT id, kind, created_at_ms, effective_at_ms FROM partner_event ORDER BY rowid"
+        "SELECT id, kind, created_at_ms, effective_at_ms FROM partner_event ORDER BY rowid"  # partner-event: one-off
     ).fetchall()
     if any(str(row["id"]) == HIST_EVENT_ID for row in events):
         diffs.append(_diff("hist_event", "absent", "present"))
@@ -330,7 +332,7 @@ def pre_state_diffs(conn: sqlite3.Connection, effective_at_ms: int) -> list[dict
     # Still enforce chronology for every other event; prior effective is checked above.
     late_ev = conn.execute(
         """
-        SELECT COUNT(*) AS n FROM partner_event
+        SELECT COUNT(*) AS n FROM partner_event -- partner-event: one-off
         WHERE id != ?
           AND (
             created_at_ms > ?

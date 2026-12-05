@@ -80,6 +80,7 @@ def _pub(value: Any) -> Any:
 
 
 def _fetch_hist(conn: sqlite3.Connection) -> sqlite3.Row | None:
+    # partner-event: one-off
     return conn.execute("SELECT * FROM partner_event WHERE id = ?", (HIST_EVENT_ID,)).fetchone()
 
 
@@ -138,7 +139,7 @@ def _idempotent(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
 def _partner_row_counts(conn: sqlite3.Connection, partner_id: str) -> tuple[int, int]:
     ev_n = int(
         conn.execute(
-            "SELECT COUNT(*) AS n FROM partner_event WHERE partner_id = ?",
+            "SELECT COUNT(*) AS n FROM partner_event WHERE partner_id = ?",  # partner-event: one-off
             (partner_id,),
         ).fetchone()["n"]
     )
@@ -224,7 +225,7 @@ def pre_state_diffs(conn: sqlite3.Connection, effective_at_ms: int) -> list[dict
     """Field-by-field diff against the pinned 19 Nov pre-state. Empty means it matches."""
     diffs: list[dict[str, object]] = []
     events = conn.execute(
-        "SELECT id, kind, created_at_ms, effective_at_ms FROM partner_event ORDER BY rowid"
+        "SELECT id, kind, created_at_ms, effective_at_ms FROM partner_event ORDER BY rowid"  # partner-event: one-off
     ).fetchall()
     if any(str(row["id"]) == HIST_EVENT_ID for row in events):
         diffs.append(_diff("hist_event", "absent", "present"))
@@ -266,7 +267,7 @@ def pre_state_diffs(conn: sqlite3.Connection, effective_at_ms: int) -> list[dict
         diffs.append(_diff("pending_requests", 0, int(pending["n"])))
     late_ev = conn.execute(
         """
-        SELECT COUNT(*) AS n FROM partner_event
+        SELECT COUNT(*) AS n FROM partner_event -- partner-event: one-off
         WHERE created_at_ms > ?
            OR COALESCE(effective_at_ms, created_at_ms) > ?
         """,

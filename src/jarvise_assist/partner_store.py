@@ -975,19 +975,32 @@ def close_summary(conn: sqlite3.Connection, partner_id: str) -> dict[str, Any]:
     row = get_partner(conn, pid)
     if row is None:
         return {"ok": False, "reason": "not_found"}
-    joined = conn.execute(
-        """
-        SELECT MIN(created_at_ms) AS m
-        FROM partner_event
-        WHERE partner_id = ? AND kind = 'deposit'
-        """,
-        (pid,),
-    ).fetchone()
+    from jarvise_assist.partner_epoch import join_event_floor
+
+    join_floor = join_event_floor(conn)
+    if join_floor is None:
+        joined = conn.execute(
+            """
+            SELECT MIN(created_at_ms) AS m
+            FROM partner_event -- partner-event: all-history
+            WHERE partner_id = ? AND kind = 'deposit'
+            """,
+            (pid,),
+        ).fetchone()
+    else:
+        joined = conn.execute(
+            """
+            SELECT MIN(created_at_ms) AS m
+            FROM partner_event -- partner-event: floor
+            WHERE partner_id = ? AND kind = 'deposit' AND rowid > ?
+            """,
+            (pid, join_floor),
+        ).fetchone()
     joined_at = int(joined["m"]) if joined is not None and joined["m"] is not None else None
     close_ev = conn.execute(
         """
         SELECT created_at_ms, cash_micro
-        FROM partner_event
+        FROM partner_event -- partner-event: all-history
         WHERE partner_id = ? AND kind = 'close'
         ORDER BY rowid DESC
         LIMIT 1
@@ -1327,7 +1340,7 @@ def deposit_kyc_required(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
         return False
     hit = conn.execute(
         """
-        SELECT 1 FROM partner_event
+        SELECT 1 FROM partner_event -- partner-event: all-history
         WHERE partner_id = ? AND kind = 'deposit'
         LIMIT 1
         """,
@@ -2278,6 +2291,7 @@ def _owner_tx_already_in_ledger(
     note: str | None,
 ) -> bool:
     if event_id is not None:
+        # partner-event: all-history
         row = conn.execute("SELECT 1 AS n FROM partner_event WHERE id = ?", (event_id,)).fetchone()
         if row is not None:
             return True
@@ -2286,7 +2300,7 @@ def _owner_tx_already_in_ledger(
         return False
     rows = conn.execute(
         """
-        SELECT id, note FROM partner_event
+        SELECT id, note FROM partner_event -- partner-event: all-history
         WHERE kind IN ('owner_deposit', 'owner_redeem') AND note IS NOT NULL
         """
     ).fetchall()
@@ -2342,7 +2356,7 @@ def owner_events_after(conn: sqlite3.Connection, t_ms: int, *, historical: bool 
     if historical:
         late_ev = conn.execute(
             """
-            SELECT COUNT(*) AS n FROM partner_event
+            SELECT COUNT(*) AS n FROM partner_event -- partner-event: all-history
             WHERE CASE
                 WHEN kind IN ('owner_deposit', 'owner_redeem')
                  AND effective_at_ms IS NOT NULL
@@ -2358,7 +2372,7 @@ def owner_events_after(conn: sqlite3.Connection, t_ms: int, *, historical: bool 
     else:
         late_ev = conn.execute(
             """
-            SELECT COUNT(*) AS n FROM partner_event
+            SELECT COUNT(*) AS n FROM partner_event -- partner-event: all-history
             WHERE created_at_ms > ?
                OR COALESCE(effective_at_ms, created_at_ms) > ?
             """,
@@ -2489,6 +2503,11 @@ def _apply_owner_tx(
         conn, event_id=eid if event_id is not None else None, kind=kind, note=note
     ):
         return {"ok": True, "reason": "already_recorded", "event_ids": [eid], "kind": kind}
+    if effective_at_ms is not None:
+        from jarvise_assist.partner_epoch import transfer_before_epoch
+
+        if transfer_before_epoch(conn, int(effective_at_ms)):
+            return {"ok": False, "reason": "transfer_before_epoch"}
     if refuse_events_after_ms is not None:
         late = owner_events_after(conn, int(refuse_events_after_ms), historical=True)
         if late is not None:
@@ -2635,8 +2654,16 @@ def apply_owner_deposit(
 
 
 def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Fold partner_event by rowid and compare to cached partner rows."""
+    """Fold partner_event by rowid and compare to cached partner rows.
+
+    After an epoch, the fold starts at zero on rows above the cutover. With no
+    epoch the floor is 0, and ``rowid > 0`` is every stored row.
+    """
+    from jarvise_assist.partner_epoch import event_floor_rowid, retire_event_ids
+
     mismatches: list[dict[str, Any]] = []
+    floor = event_floor_rowid(conn)
+    retire_ids = retire_event_ids(conn)
     partners = list_partners(conn)
     for p in partners:
         pid = str(p["id"])
@@ -2646,11 +2673,11 @@ def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
             """
             SELECT id, kind, units_delta_e8, cost_delta_micro,
                    units_after_e8, cost_after_micro
-            FROM partner_event
-            WHERE partner_id = ?
+            FROM partner_event -- partner-event: floor
+            WHERE partner_id = ? AND rowid > ?
             ORDER BY rowid
             """,
-            (pid,),
+            (pid, floor),
         ).fetchall()
         last_kind: str | None = None
         for ev in events:
@@ -2675,6 +2702,18 @@ def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
             cached_u = units_from_e8(int(p["units_e8"]))
             cached_c = usdt_from_micro(int(p["cost_micro"]))
             status = str(p["status"])
+            if not events and floor > 0 and status == "closed" and cached_u == 0 and cached_c == 0:
+                prior = conn.execute(
+                    """
+                    SELECT 1
+                    FROM partner_event -- partner-event: all-history
+                    WHERE partner_id = ? AND rowid <= ?
+                    LIMIT 1
+                    """,
+                    (pid, floor),
+                ).fetchone()
+                if prior is not None:
+                    continue
             expect_closed = last_kind == "close"
             if expect_closed:
                 if status != "closed" or cached_u != 0 or cached_c != 0:
@@ -2715,7 +2754,7 @@ def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
         status = str(req["status"])
         matching = conn.execute(
             """
-            SELECT id, kind FROM partner_event
+            SELECT id, kind FROM partner_event -- partner-event: all-history
             WHERE request_id = ? AND kind != 'fee_credit'
             """,
             (rid,),
@@ -2733,7 +2772,7 @@ def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
             event = (
                 conn.execute(
                     """
-                    SELECT cash_micro FROM partner_event
+                    SELECT cash_micro FROM partner_event -- partner-event: all-history
                     WHERE request_id = ? AND kind = ?
                     """,
                     (rid, kind),
@@ -2796,8 +2835,9 @@ def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
 
     events_all = conn.execute(
         """
-        SELECT id, partner_id, kind, request_id
-        FROM partner_event
+        SELECT id, partner_id, kind, request_id, rowid, cash_micro,
+               units_delta_e8, note, actor
+        FROM partner_event -- partner-event: all-history
         ORDER BY rowid
         """
     ).fetchall()
@@ -2809,6 +2849,17 @@ def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
             # Owner flows have no request_id. Do not flag them as withdraw/close.
             continue
         if kind in ("withdraw_profit", "close") and rid is None:
+            note = str(ev["note"] or "")
+            # A later epoch moves the floor past this close. The stored id still marks it.
+            if (
+                kind == "close"
+                and eid in retire_ids
+                and int(ev["cash_micro"]) == 0
+                and int(ev["units_delta_e8"]) == 0
+                and str(ev["actor"]) == "owner_reset"
+                and note.startswith("epoch_retire:")
+            ):
+                continue
             mismatches.append({"event_id": eid, "kind": kind, "request_id": None})
             continue
         if rid is None:
@@ -2842,16 +2893,20 @@ def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
 
 def _owner_flow_invariants(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """I2 total-units chain, I3 owner NAV identity, I5 non-negative, I6 admin-only."""
+    from jarvise_assist.partner_epoch import event_floor_rowid
+
     rows = conn.execute(
         """
         SELECT e.id, e.partner_id, e.kind, e.related_event_id,
                e.total_units_before_e8, e.units_delta_e8, e.units_after_e8,
                e.cost_after_micro, e.nav, e.account_value_micro, e.cash_micro,
                e.payouts_due_micro, p.is_admin
-        FROM partner_event e
+        FROM partner_event e -- partner-event: floor
         JOIN partner p ON p.id = e.partner_id
+        WHERE e.rowid > ?
         ORDER BY e.rowid
-        """
+        """,
+        (event_floor_rowid(conn),),
     ).fetchall()
     out: list[dict[str, Any]] = []
     running = 0
