@@ -32,7 +32,7 @@ def test_label_requires_yes_and_stores_fingerprint_only(tmp_path: Path) -> None:
             "--venue",
             "live",
             "--label",
-            "Main",
+            "  Main  ",
             "--trade-key-fp",
             TRADE_FP,
             "--read-key-fp",
@@ -42,7 +42,9 @@ def test_label_requires_yes_and_stores_fingerprint_only(tmp_path: Path) -> None:
         ],
     )
     assert refused.exit_code == 2
-    assert json.loads(refused.stdout)["reason"] == "confirm_with_yes"
+    preview = json.loads(refused.stdout)
+    assert preview["reason"] == "confirm_with_yes"
+    assert preview["normalised_label"] == "Main"
     conn = open_db(db)
     try:
         assert conn.execute("SELECT COUNT(*) FROM assist_quick_account").fetchone()[0] == 0

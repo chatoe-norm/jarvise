@@ -13,17 +13,17 @@ from tests.quick_live.support import Clock, arm, attempt, connect, identity
 from jarvise_assist.quick_live.fence import (
     DISPATCH_ORDER,
     CloseDupInputs,
-    DispatchOrderError,
     OutcomeView,
     load_fence_settings,
-    note_dispatch_step,
 )
 from jarvise_assist.quick_live.repo import (
     adopt_late_order,
     consume_planned,
     ingest_outcome,
     leg_send_allowed,
+    quick_symbol_busy,
     record_attempt,
+    release_lease,
     run_fenced_dispatch,
     stamp_intent,
 )
@@ -131,16 +131,46 @@ def test_dispatch_order_stores_signed_hash_not_unsigned(tmp_path: Path) -> None:
         conn.close()
 
 
-def test_swapped_send_before_persist_sends_nothing() -> None:
-    sent: list[bytes] = []
-    trace: list[str] = []
-    note_dispatch_step(trace, "build")
-    note_dispatch_step(trace, "sign")
-    with pytest.raises(DispatchOrderError):
-        note_dispatch_step(trace, "send")
-        sent.append(b"swapped")
-    assert sent == []
-    assert trace == ["build", "sign"]
+def test_swapped_persist_and_recheck_does_not_send(tmp_path: Path) -> None:
+    """Persist then recheck. Swapping those two steps inside run_fenced_dispatch fails this.
+
+    The first monotonic sample is inside the dispatch window and the second is not.
+    Persist keeps the first and records the attempt. Recheck sees the second and
+    aborts with ``fence``. A swapped recheck would pass, and persist would then
+    refuse with ``margin``.
+    """
+    conn, fp, clock, grant = _ready(tmp_path)
+    try:
+        assert grant.expires_mono_ms is not None
+        sent: list[bytes] = []
+        samples = 0
+
+        def mono_ms() -> int:
+            nonlocal samples
+            samples += 1
+            if samples == 1:
+                return clock.mono
+            return grant.expires_mono_ms or 0
+
+        result = run_fenced_dispatch(
+            conn,
+            attempt(account_fp=fp, attempt_id="order-1", client_order_id="cid-order"),
+            build=lambda: b"body",
+            signer=lambda body: b"signed:" + body,
+            sender=lambda body: sent.append(body) or OutcomeView(status="FILLED"),
+            signed_ts_ms=clock.wall,
+            recv_window_ms=5000,
+            wall_ms=clock.wall_ms,
+            mono_ms=mono_ms,
+        )
+        assert result.sent is False and result.reason == "fence"
+        assert result.trace == ("build", "sign", "persist", "recheck")
+        assert sent == []
+        assert samples == 2
+        stored = conn.execute("SELECT state FROM assist_quick_attempt WHERE attempt_id='order-1'").fetchone()
+        assert stored["state"] == "ABORTED"
+    finally:
+        conn.close()
 
 
 def test_persist_failure_sends_nothing(tmp_path: Path) -> None:
@@ -409,6 +439,10 @@ def test_planned_one_shot_and_flip_failure_sends_nothing(tmp_path: Path) -> None
         if first.send:
             sent.append("sl0")
         assert first.send is True and first.reason == "ok"
+        consumed = conn.execute(
+            "SELECT state, planned_used FROM assist_quick_attempt WHERE attempt_id='intent-plan:sl0'"
+        ).fetchone()
+        assert consumed["state"] == "RECORDED" and int(consumed["planned_used"]) == 1
         second = consume_planned(conn, "intent-plan:sl0", clock.wall + 2)
         if second.send:
             sent.append("sl0-again")
@@ -431,13 +465,13 @@ def test_planned_one_shot_and_flip_failure_sends_nothing(tmp_path: Path) -> None
             BEGIN SELECT RAISE(ABORT, 'flip boom'); END
             """
         )
-        failed = consume_planned(conn, "intent-plan:sl1", clock.wall + 3)
+        failed = consume_planned(conn, "intent-plan:c0", clock.wall + 3)
         if failed.send:
             sent.append("sl1")
         assert failed.send is False and failed.reason == "flip_failed"
         assert sent == ["sl0"]
         still = conn.execute(
-            "SELECT planned_used FROM assist_quick_attempt WHERE attempt_id='intent-plan:sl1'"
+            "SELECT planned_used FROM assist_quick_attempt WHERE attempt_id='intent-plan:c0'"
         ).fetchone()
         assert int(still["planned_used"]) == 0
     finally:
@@ -544,5 +578,349 @@ def test_late_materialisation_adopts_once_with_algo_prefix(tmp_path: Path) -> No
         )
         kinds = {str(item["kind"]) for item in conn.execute("SELECT kind FROM assist_quick_event").fetchall()}
         assert "adopt" in kinds and "unknown" in kinds
+    finally:
+        conn.close()
+
+
+def test_dispatch_clocks_are_sampled_inside_the_transaction(tmp_path: Path) -> None:
+    conn, fp, clock, _grant = _ready(tmp_path)
+    try:
+        sent = False
+        mono_inside: list[bool] = []
+        wall_inside: list[bool] = []
+
+        def wall_ms() -> int:
+            if not sent:
+                wall_inside.append(conn.in_transaction)
+            return clock.wall
+
+        def mono_ms() -> int:
+            if not sent:
+                mono_inside.append(conn.in_transaction)
+            return clock.mono
+
+        def sender(body: bytes) -> OutcomeView:
+            nonlocal sent
+            sent = True
+            assert body == b"signed:body"
+            return OutcomeView(status="FILLED")
+
+        result = run_fenced_dispatch(
+            conn,
+            attempt(account_fp=fp, attempt_id="clk-1", client_order_id="cid-clk"),
+            build=lambda: b"body",
+            signer=lambda body: b"signed:" + body,
+            sender=sender,
+            signed_ts_ms=clock.wall,
+            recv_window_ms=5000,
+            wall_ms=wall_ms,
+            mono_ms=mono_ms,
+        )
+        assert result.sent is True
+        assert mono_inside == [True, True]
+        assert wall_inside == [True, True]
+    finally:
+        conn.close()
+
+
+def test_consumed_planned_outcome_occupies_the_symbol(tmp_path: Path) -> None:
+    conn, fp, clock, _grant = _ready(tmp_path)
+    try:
+        recorded = _send(
+            conn,
+            fp,
+            clock,
+            attempt(account_fp=fp, intent_id="intent-fb", client_order_id="cid-fb"),
+            OutcomeView(status="FILLED"),
+            with_planned=True,
+        )
+        assert recorded.sent is True
+        assert stamp_intent(conn, identity(fp, intent_id="intent-fb"), clock.wall).ok
+        flipped = consume_planned(conn, "intent-fb:sl0", clock.wall + 1)
+        assert flipped.send is True and flipped.reason == "ok"
+        row = conn.execute(
+            "SELECT state, planned_used FROM assist_quick_attempt WHERE attempt_id='intent-fb:sl0'"
+        ).fetchone()
+        assert row["state"] == "RECORDED" and int(row["planned_used"]) == 1
+        assert quick_symbol_busy(conn, "live", fp, "BTCUSDT") is True
+        state = ingest_outcome(
+            conn,
+            "intent-fb:sl0",
+            OutcomeView(transport="timeout"),
+            now_ms=clock.wall + 2,
+        )
+        assert state == "UNKNOWN_HELD"
+        held = conn.execute(
+            "SELECT state FROM assist_quick_attempt WHERE attempt_id='intent-fb:sl0'"
+        ).fetchone()
+        assert held["state"] == "UNKNOWN_HELD"
+        assert quick_symbol_busy(conn, "live", fp, "BTCUSDT") is True
+    finally:
+        conn.close()
+
+
+def test_attach_promotes_a_consumed_planned_row(tmp_path: Path) -> None:
+    conn, fp, clock, _grant = _ready(tmp_path)
+    try:
+        recorded = _send(
+            conn,
+            fp,
+            clock,
+            attempt(account_fp=fp, intent_id="intent-ad", client_order_id="cid-ad"),
+            OutcomeView(status="FILLED"),
+            with_planned=True,
+        )
+        assert recorded.sent is True
+        assert stamp_intent(conn, identity(fp, intent_id="intent-ad"), clock.wall).ok
+        flipped = consume_planned(conn, "intent-ad:sl0", clock.wall + 1)
+        assert flipped.send is True
+        client = conn.execute(
+            "SELECT client_order_id FROM assist_quick_attempt WHERE attempt_id='intent-ad:sl0'"
+        ).fetchone()
+        attached = adopt_late_order(
+            conn,
+            venue="live",
+            account_fp=fp,
+            symbol="BTCUSDT",
+            exchange_order_id="78",
+            algo=False,
+            intent_id="intent-ad",
+            leg="sl",
+            now_ms=clock.wall + 2,
+            client_order_id=str(client["client_order_id"]),
+        )
+        assert attached.ok and attached.attempt_id == "intent-ad:sl0"
+        adopted = conn.execute(
+            "SELECT state, exchange_order_id FROM assist_quick_attempt WHERE attempt_id='intent-ad:sl0'"
+        ).fetchone()
+        assert adopted["state"] == "ACCEPTED_NOT_TERMINAL" and adopted["exchange_order_id"] == "78"
+        assert quick_symbol_busy(conn, "live", fp, "BTCUSDT") is True
+    finally:
+        conn.close()
+
+
+def test_second_planned_consume_past_protective_dup_max_is_refused(tmp_path: Path) -> None:
+    conn, fp, clock, _grant = _ready(tmp_path)
+    try:
+        entry = _send(
+            conn,
+            fp,
+            clock,
+            attempt(account_fp=fp, intent_id="intent-dup", client_order_id="cid-entry"),
+            OutcomeView(status="FILLED"),
+            with_planned=True,
+        )
+        assert entry.sent is True
+        assert stamp_intent(conn, identity(fp, intent_id="intent-dup"), clock.wall).ok
+        for index in (1, 2):
+            sent = _send(
+                conn,
+                fp,
+                clock,
+                attempt(
+                    account_fp=fp,
+                    attempt_id=f"sl-live-{index}",
+                    intent_id="intent-dup",
+                    leg="sl",
+                    client_order_id=f"cid-sl-live-{index}",
+                ),
+                OutcomeView(not_found=True),
+            )
+            assert sent.state == "UNKNOWN_HELD"
+        refused = consume_planned(conn, "intent-dup:sl0", clock.wall + 1)
+        assert refused.send is False and refused.reason == "protective_dup_max"
+        untouched = conn.execute(
+            "SELECT state, planned_used FROM assist_quick_attempt WHERE attempt_id='intent-dup:sl0'"
+        ).fetchone()
+        assert untouched["state"] == "PLANNED" and int(untouched["planned_used"]) == 0
+    finally:
+        conn.close()
+
+
+def test_missing_identity_does_not_undo_a_planned_consume(tmp_path: Path) -> None:
+    conn, fp, clock, _grant = _ready(tmp_path)
+    try:
+        recorded = _send(
+            conn,
+            fp,
+            clock,
+            attempt(account_fp=fp, intent_id="intent-gap", client_order_id="cid-gap"),
+            OutcomeView(status="FILLED"),
+            with_planned=True,
+        )
+        assert recorded.sent is True
+        release = conn.execute("SELECT COUNT(*) FROM assist_quick_identity").fetchone()[0]
+        assert release == 0
+        flipped = consume_planned(conn, "intent-gap:sl0", clock.wall + 1)
+        assert flipped.send is True and flipped.reason == "ok"
+        row = conn.execute(
+            "SELECT state, planned_used FROM assist_quick_attempt WHERE attempt_id='intent-gap:sl0'"
+        ).fetchone()
+        assert row["state"] == "RECORDED" and int(row["planned_used"]) == 1
+        assert conn.execute("SELECT COUNT(*) FROM assist_quick_identity").fetchone()[0] == 0
+        events = conn.execute(
+            "SELECT detail_json FROM assist_quick_event WHERE attempt_id='intent-gap:sl0'"
+        ).fetchall()
+        assert any(
+            item["detail_json"] is not None and "audit_degraded" in item["detail_json"] for item in events
+        )
+    finally:
+        conn.close()
+
+
+def test_consume_planned_does_not_require_the_lease(tmp_path: Path) -> None:
+    conn, fp, clock, grant = _ready(tmp_path)
+    try:
+        recorded = _send(
+            conn,
+            fp,
+            clock,
+            attempt(account_fp=fp, intent_id="intent-free", client_order_id="cid-free"),
+            OutcomeView(status="FILLED"),
+            with_planned=True,
+        )
+        assert recorded.sent is True
+        assert stamp_intent(conn, identity(fp, intent_id="intent-free"), clock.wall).ok
+        assert grant.epoch is not None
+        released = release_lease(conn, "live", fp, "BTCUSDT", "entry-1", grant.epoch, clock.wall + 1)
+        assert released.ok
+        flipped = consume_planned(conn, "intent-free:sl0", clock.wall + 2)
+        assert flipped.send is True
+        row = conn.execute(
+            "SELECT state, planned_used FROM assist_quick_attempt WHERE attempt_id='intent-free:sl0'"
+        ).fetchone()
+        assert row["state"] == "RECORDED" and int(row["planned_used"]) == 1
+    finally:
+        conn.close()
+
+
+def test_accepted_attempt_is_not_downgraded_by_a_later_timeout(tmp_path: Path) -> None:
+    conn, fp, clock, _grant = _ready(tmp_path)
+    try:
+        sent = _send(
+            conn,
+            fp,
+            clock,
+            attempt(account_fp=fp, attempt_id="keep-1", client_order_id="cid-keep"),
+            OutcomeView(status="NEW"),
+        )
+        assert sent.state == "ACCEPTED_NOT_TERMINAL"
+        before = conn.execute("SELECT COUNT(*) FROM assist_quick_event WHERE kind='unknown'").fetchone()[0]
+        later = ingest_outcome(
+            conn,
+            "keep-1",
+            OutcomeView(transport="timeout"),
+            now_ms=clock.wall + 5,
+        )
+        assert later == "ACCEPTED_NOT_TERMINAL"
+        row = conn.execute("SELECT state FROM assist_quick_attempt WHERE attempt_id='keep-1'").fetchone()
+        assert row["state"] == "ACCEPTED_NOT_TERMINAL"
+        after = conn.execute("SELECT COUNT(*) FROM assist_quick_event WHERE kind='unknown'").fetchone()[0]
+        assert after == before
+        assert (
+            ingest_outcome(conn, "keep-1", OutcomeView(status="FILLED"), now_ms=clock.wall + 6) == "TERMINAL"
+        )
+    finally:
+        conn.close()
+
+
+def test_sender_exception_is_recorded_unknown_then_reraised(tmp_path: Path) -> None:
+    conn, fp, clock, _grant = _ready(tmp_path)
+    try:
+        calls: list[bytes] = []
+
+        def sender(body: bytes) -> OutcomeView:
+            calls.append(body)
+            raise RuntimeError("socket blew up")
+
+        with pytest.raises(RuntimeError, match="socket blew up"):
+            run_fenced_dispatch(
+                conn,
+                attempt(account_fp=fp, attempt_id="boom-1", client_order_id="cid-boom"),
+                build=lambda: b"body",
+                signer=lambda body: b"signed:" + body,
+                sender=sender,
+                signed_ts_ms=clock.wall,
+                recv_window_ms=5000,
+                wall_ms=clock.wall_ms,
+                mono_ms=clock.mono_ms,
+            )
+        assert calls == [b"signed:body"]
+        row = conn.execute("SELECT state FROM assist_quick_attempt WHERE attempt_id='boom-1'").fetchone()
+        assert row["state"] == "UNKNOWN_HELD"
+    finally:
+        conn.close()
+
+
+def test_adopting_an_aborted_attempt_occupies_the_symbol(tmp_path: Path) -> None:
+    conn, fp, clock, _grant = _ready(tmp_path)
+    try:
+        aborted = record_attempt(
+            conn,
+            attempt(account_fp=fp, attempt_id="ab-1", client_order_id="cid-ab", holder="nobody", epoch=1),
+            signed=b"signed:ab",
+            signed_ts_ms=clock.wall,
+            recv_window_ms=5000,
+            now_wall_ms=clock.wall,
+            now_mono_ms=clock.mono,
+        )
+        assert aborted.ok is False
+        stored = conn.execute("SELECT state FROM assist_quick_attempt WHERE attempt_id='ab-1'").fetchone()
+        assert stored["state"] == "ABORTED"
+        blind = adopt_late_order(
+            conn,
+            venue="live",
+            account_fp=fp,
+            symbol="BTCUSDT",
+            exchange_order_id="502",
+            algo=False,
+            intent_id="intent-1",
+            leg="entry",
+            now_ms=clock.wall + 1,
+            client_order_id="cid-ab",
+        )
+        assert blind.ok and blind.attempt_id == "ab-1"
+        blind_row = conn.execute("SELECT state FROM assist_quick_attempt WHERE attempt_id='ab-1'").fetchone()
+        assert blind_row["state"] == "UNKNOWN_HELD"
+        assert quick_symbol_busy(conn, "live", fp, "BTCUSDT") is True
+        alerts = conn.execute(
+            "SELECT kind FROM assist_quick_event WHERE attempt_id='ab-1' AND kind='alert'"
+        ).fetchall()
+        assert alerts
+
+        unknown = record_attempt(
+            conn,
+            attempt(
+                account_fp=fp,
+                attempt_id="ab-2",
+                client_order_id="cid-ab-2",
+                holder="nobody",
+                epoch=1,
+                leg="sl",
+            ),
+            signed=b"signed:ab2",
+            signed_ts_ms=clock.wall,
+            recv_window_ms=5000,
+            now_wall_ms=clock.wall,
+            now_mono_ms=clock.mono,
+        )
+        assert unknown.ok is False
+        known = adopt_late_order(
+            conn,
+            venue="live",
+            account_fp=fp,
+            symbol="BTCUSDT",
+            exchange_order_id="501",
+            algo=False,
+            intent_id="intent-1",
+            leg="sl",
+            now_ms=clock.wall + 2,
+            client_order_id="cid-ab-2",
+            status="NEW",
+        )
+        assert known.ok and known.attempt_id == "ab-2"
+        known_row = conn.execute("SELECT state FROM assist_quick_attempt WHERE attempt_id='ab-2'").fetchone()
+        assert known_row["state"] == "ACCEPTED_NOT_TERMINAL"
+        assert quick_symbol_busy(conn, "live", fp, "BTCUSDT") is True
     finally:
         conn.close()

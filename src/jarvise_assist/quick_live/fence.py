@@ -49,9 +49,18 @@ class FenceSettings:
     db_busy_ms: int
 
 
+_LEASE_INVARIANT = (
+    "lease invariant: quick_guard_lease_s must be at least "
+    "quick_dispatch_valid_ms/1000 + 2 * quick_lease_renew_s"
+)
+
+
 def load_fence_settings() -> FenceSettings:
-    """Read every PR-2a fencing key from the inert registry."""
-    return FenceSettings(
+    """Read every PR-2a fencing key from the inert registry.
+
+    Fails closed when the stored numbers break the lease invariant.
+    """
+    settings = FenceSettings(
         guard_lease_ms=inert_int("quick_guard_lease_s") * 1000,
         lease_renew_s=inert_int("quick_lease_renew_s"),
         dispatch_valid_ms=inert_int("quick_dispatch_valid_ms"),
@@ -64,11 +73,26 @@ def load_fence_settings() -> FenceSettings:
         reject_codes=parse_reject_codes(inert_default("quick_reject_codes")),
         db_busy_ms=inert_int("quick_db_busy_ms"),
     )
+    return require_lease_invariant(settings)
 
 
 def lease_invariant_holds(settings: FenceSettings) -> bool:
     """``quick_guard_lease_s >= dispatch_valid_ms/1000 + 2 * quick_lease_renew_s``."""
     return settings.guard_lease_ms >= settings.dispatch_valid_ms + 2 * settings.lease_renew_s * 1000
+
+
+def require_lease_invariant(settings: FenceSettings) -> FenceSettings:
+    """Return ``settings`` or raise when the lease cannot cover a dispatch plus two renewals."""
+    if not lease_invariant_holds(settings):
+        raise ValueError(_LEASE_INVARIANT)
+    return settings
+
+
+def resolve_fence_settings(settings: FenceSettings | None = None) -> FenceSettings:
+    """Registry defaults, or a caller-supplied bundle. Both must satisfy the invariant."""
+    if settings is None:
+        return load_fence_settings()
+    return require_lease_invariant(settings)
 
 
 def renew_is_due(renewed_at_ms: int, now_ms: int, renew_s: int) -> bool:
@@ -151,6 +175,10 @@ def decide_leg_send(
     Entry and TP have no duplicate exception. A protective or close duplicate is
     allowed only while earlier attempts of that leg are UNKNOWN_HELD, and only
     inside the configured extra-send bound.
+
+    One UNKNOWN_HELD, RECORDED, or SENT cancel, trim, or limit blocks every
+    later send of that same leg on the symbol, whatever order it targets.
+    PR-2a leaves that over-block in place.
     """
     if leg not in _LEGS:
         return SendDecision(False, "leg")

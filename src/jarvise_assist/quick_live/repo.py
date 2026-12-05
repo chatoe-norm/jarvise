@@ -23,8 +23,8 @@ from jarvise_assist.quick_live.fence import (
     classify_outcome,
     decide_leg_send,
     dispatch_margin_ok,
-    load_fence_settings,
     note_dispatch_step,
+    resolve_fence_settings,
     store_exchange_id,
     unknown_attention,
 )
@@ -42,7 +42,19 @@ _PURPOSES = frozenset({"entry", "guard"})
 _LEGS = frozenset({"entry", "sl", "tp1", "tp2", "close", "limit", "cancel", "trim"})
 _ENTRY_LEGS = frozenset({"entry", "limit"})
 _EVENT_KINDS = frozenset(
-    {"acquire", "renew", "release", "takeover", "handoff", "refusal", "unknown", "adopt"}
+    {
+        "acquire",
+        "renew",
+        "release",
+        "takeover",
+        "handoff",
+        "refusal",
+        "unknown",
+        "adopt",
+        "reacquire",
+        "degraded",
+        "alert",
+    }
 )
 _BUSY_STATES = (
     "WORKING_LIMIT",
@@ -210,10 +222,12 @@ def acquire_symbol_lease(
 ) -> LeaseResult:
     """Take the symbol lease. Entry purpose refuses while the symbol is busy.
 
-    An unexpired lease held by someone else is refused. After expiry the epoch
-    increases and the new holder inherits outstanding attempts.
+    An unexpired lease held by someone else is refused. Every acquire, including
+    one by the current holder, bumps the epoch and sets a new monotonic expiry.
+    After expiry the new holder inherits outstanding attempts. RECORDED and SENT
+    attempts from an older epoch become UNKNOWN_HELD in this same transaction.
     """
-    settings = settings or load_fence_settings()
+    settings = resolve_fence_settings(settings)
     venue_s, account_s, symbol_s, holder_s = _scope(venue, account_fp, symbol, holder)
     if purpose not in _PURPOSES:
         raise ValueError("purpose")
@@ -222,7 +236,48 @@ def acquire_symbol_lease(
     with _quick_tx(conn, settings):
         row = _lease_row(conn, venue_s, account_s, symbol_s)
         if row is not None and _row_held(row, wall) and str(row["holder_id"]) == holder_s:
-            return _grant(row, "held", _inherited(conn, venue_s, account_s, symbol_s))
+            new_epoch = int(row["epoch"]) + 1
+            expires_wall = wall + settings.guard_lease_ms
+            expires_mono = mono + settings.guard_lease_ms
+            _promote_older_wire(conn, venue_s, account_s, symbol_s, new_epoch, wall)
+            conn.execute(
+                """
+                UPDATE assist_quick_lease
+                SET holder_id=?, epoch=?, expires_at_ms=?, expires_mono_ms=?,
+                    acquired_at_ms=?, renewed_at_ms=?, released_at_ms=NULL
+                WHERE venue=? AND account_fp=? AND symbol=?
+                """,
+                (
+                    holder_s,
+                    new_epoch,
+                    expires_wall,
+                    expires_mono,
+                    wall,
+                    wall,
+                    venue_s,
+                    account_s,
+                    symbol_s,
+                ),
+            )
+            inherited = _inherited(conn, venue_s, account_s, symbol_s)
+            _event(
+                conn,
+                kind="reacquire",
+                now_ms=wall,
+                venue=venue_s,
+                symbol=symbol_s,
+                epoch=new_epoch,
+                detail={"holder": holder_s, "purpose": purpose},
+            )
+            return LeaseResult(
+                True,
+                "reacquire",
+                new_epoch,
+                expires_wall,
+                expires_mono,
+                inherited[0],
+                inherited[1],
+            )
         if row is not None and _row_held(row, wall):
             _event(
                 conn,
@@ -246,7 +301,6 @@ def acquire_symbol_lease(
                 detail={"reason": "busy", "holder": holder_s, "purpose": purpose},
             )
             return LeaseResult(False, "busy", epoch=epoch)
-        inherited = _inherited(conn, venue_s, account_s, symbol_s)
         expires_wall = wall + settings.guard_lease_ms
         expires_mono = mono + settings.guard_lease_ms
         if row is None:
@@ -270,6 +324,8 @@ def acquire_symbol_lease(
             )
             return LeaseResult(True, "acquire", 1, expires_wall, expires_mono)
         new_epoch = int(row["epoch"]) + 1
+        _promote_older_wire(conn, venue_s, account_s, symbol_s, new_epoch, wall)
+        inherited = _inherited(conn, venue_s, account_s, symbol_s)
         kind = "takeover" if row["holder_id"] is not None else "acquire"
         conn.execute(
             """
@@ -330,7 +386,7 @@ def renew_lease(
     settings: FenceSettings | None = None,
 ) -> LeaseResult:
     """Extend the lease only for the current holder at the current epoch."""
-    settings = settings or load_fence_settings()
+    settings = resolve_fence_settings(settings)
     venue_s, account_s, symbol_s, holder_s = _scope(venue, account_fp, symbol, holder)
     epoch_i = _epoch(epoch)
     wall = _ms(now_wall_ms, "now_wall_ms")
@@ -383,7 +439,7 @@ def release_lease(
     settings: FenceSettings | None = None,
 ) -> LeaseResult:
     """Drop the holder. The epoch stays so the next acquire still increases it."""
-    settings = settings or load_fence_settings()
+    settings = resolve_fence_settings(settings)
     venue_s, account_s, symbol_s, holder_s = _scope(venue, account_fp, symbol, holder)
     epoch_i = _epoch(epoch)
     wall = _ms(now_wall_ms, "now_wall_ms")
@@ -439,7 +495,7 @@ def transfer_lease_to_guard(
     settings: FenceSettings | None = None,
 ) -> LeaseResult:
     """Hand the lease to the guard in this transaction and bump the epoch."""
-    settings = settings or load_fence_settings()
+    settings = resolve_fence_settings(settings)
     venue_s, account_s, symbol_s, holder_s = _scope(venue, account_fp, symbol, holder)
     guard_s = _holder(guard_holder)
     epoch_i = _epoch(epoch)
@@ -462,6 +518,7 @@ def transfer_lease_to_guard(
         new_epoch = epoch_i + 1
         expires_wall = wall + settings.guard_lease_ms
         expires_mono = mono + settings.guard_lease_ms
+        _promote_older_wire(conn, venue_s, account_s, symbol_s, new_epoch, wall)
         inherited = _inherited(conn, venue_s, account_s, symbol_s)
         conn.execute(
             """
@@ -504,16 +561,17 @@ def transfer_lease_to_guard(
         )
 
 
-def symbol_busy_for_bot(
+def quick_symbol_busy(
     conn: sqlite3.Connection,
     venue: str,
     account_fp: str,
     symbol: str,
 ) -> bool:
-    """Busy when a non-flat Quick intent is in a busy state, or a dispatch is open.
+    """Busy when any Quick intent on the symbol is not flat, or a dispatch is open.
 
-    ``assist_exec_intent`` is not read. Flat does not clear UNKNOWN_HELD or
-    ACCEPTED_NOT_TERMINAL.
+    Open dispatches are UNKNOWN_HELD, ACCEPTED_NOT_TERMINAL, RECORDED, SENT,
+    and a PLANNED row whose one-shot flag is already used. ``assist_exec_intent``
+    is not read. A flat position does not clear an open dispatch.
     """
     venue_s = _venue(venue)
     account_s = _account_fp(account_fp)
@@ -535,7 +593,7 @@ def set_intent_state(
     settings: FenceSettings | None = None,
 ) -> None:
     """Upsert one Quick intent's lifecycle state. Origin must be ``quick``."""
-    settings = settings or load_fence_settings()
+    settings = resolve_fence_settings(settings)
     if origin != "quick":
         raise ValueError("origin")
     if state not in _INTENT_STATES:
@@ -575,7 +633,7 @@ def leg_send_allowed(
     settings: FenceSettings | None = None,
 ) -> SendDecision:
     """Read this symbol's attempts for ``leg`` and apply the replacement rule."""
-    settings = settings or load_fence_settings()
+    settings = resolve_fence_settings(settings)
     states = _leg_states(conn, _venue(venue), _account_fp(account_fp), _symbol(symbol), leg)
     return decide_leg_send(
         states,
@@ -593,22 +651,23 @@ def record_attempt(
     signed: bytes,
     signed_ts_ms: int,
     recv_window_ms: int,
-    now_wall_ms: int,
-    now_mono_ms: int,
+    now_wall_ms: int | Callable[[], int],
+    now_mono_ms: int | Callable[[], int],
     with_planned: bool = False,
     close: CloseDupInputs | None = None,
     settings: FenceSettings | None = None,
 ) -> RecordResult:
     """Re-check the lease and persist the dispatch record in one transaction.
 
+    ``now_wall_ms`` and ``now_mono_ms`` may be callables. They are read inside
+    the transaction, after ``BEGIN IMMEDIATE`` has the write lock.
+
     A failed persist, a lost lease, or a blocked replacement returns not-ok.
     The caller must not send. Planned ``sl0`` / ``sl1`` / ``c0`` rows are inserted
     only with a recorded entry or limit attempt.
     """
-    settings = settings or load_fence_settings()
+    settings = resolve_fence_settings(settings)
     scoped = _spec(spec)
-    wall = _ms(now_wall_ms, "now_wall_ms")
-    mono = _ms(now_mono_ms, "now_mono_ms")
     signed_ts = _ms(signed_ts_ms, "signed_ts_ms")
     recv_window = _ms(recv_window_ms, "recv_window_ms")
     digest = signed_payload_hash(signed)
@@ -616,6 +675,8 @@ def record_attempt(
         raise ValueError("with_planned")
     try:
         with _quick_tx(conn, settings):
+            wall = _read_clock(now_wall_ms, "now_wall_ms")
+            mono = _read_clock(now_mono_ms, "now_mono_ms")
             if _attempt_exists(conn, scoped.attempt_id):
                 return RecordResult(False, "stale_attempt", scoped.attempt_id)
             row = _lease_row(conn, scoped.venue, scoped.account_fp, scoped.symbol)
@@ -709,7 +770,7 @@ def run_fenced_dispatch(
     Swapping a step raises ``DispatchOrderError`` before the send. A failed
     persist or a failed re-check does not call ``sender``.
     """
-    settings = settings or load_fence_settings()
+    settings = resolve_fence_settings(settings)
     scoped = _spec(spec)
     if _attempt_exists(conn, scoped.attempt_id):
         return DispatchResult(False, "stale_attempt", scoped.attempt_id, ())
@@ -740,8 +801,8 @@ def run_fenced_dispatch(
         signed=signed,
         signed_ts_ms=signed_ts_ms,
         recv_window_ms=recv_window_ms,
-        now_wall_ms=wall_ms(),
-        now_mono_ms=mono_ms(),
+        now_wall_ms=wall_ms,
+        now_mono_ms=mono_ms,
         with_planned=with_planned,
         close=close,
         settings=settings,
@@ -754,8 +815,8 @@ def run_fenced_dispatch(
     if not _recheck(
         conn,
         scoped,
-        now_wall_ms=wall_ms(),
-        now_mono_ms=mono_ms(),
+        now_wall_ms=wall_ms,
+        now_mono_ms=mono_ms,
         settings=settings,
     ):
         return DispatchResult(False, "fence", scoped.attempt_id, tuple(trace))
@@ -766,6 +827,16 @@ def run_fenced_dispatch(
         view = OutcomeView(transport="timeout")
     except (ConnectionError, OSError):
         view = OutcomeView(transport="lost")
+    except Exception:
+        ingest_outcome(
+            conn,
+            scoped.attempt_id,
+            OutcomeView(transport="lost"),
+            now_ms=wall_ms(),
+            late=False,
+            settings=settings,
+        )
+        raise
     if not isinstance(view, OutcomeView):
         raise TypeError("sender must return OutcomeView")
     state = ingest_outcome(
@@ -793,7 +864,7 @@ def ingest_outcome(
     ``late`` does not change the classification. NOT_FOUND stays UNKNOWN_HELD.
     A terminal attempt is not reopened.
     """
-    settings = settings or load_fence_settings()
+    settings = resolve_fence_settings(settings)
     classified = classify_outcome(view, settings.reject_codes)
     wall = _ms(now_ms, "now_ms")
     attempt = _text(attempt_id, "attempt_id")
@@ -806,6 +877,8 @@ def ingest_outcome(
             return "missing"
         current = str(row["state"])
         if current == "TERMINAL":
+            return current
+        if current == "ACCEPTED_NOT_TERMINAL" and classified.state == "UNKNOWN_HELD":
             return current
         if current not in {"RECORDED", "SENT", "UNKNOWN_HELD", "ACCEPTED_NOT_TERMINAL", "WRITTEN_OFF"}:
             return current
@@ -842,33 +915,71 @@ def consume_planned(
     *,
     settings: FenceSettings | None = None,
 ) -> PlannedFlip:
-    """One-shot flip. Zero rows, or a failed commit, means nothing may be sent."""
-    settings = settings or load_fence_settings()
+    """One-shot flip of a pre-recorded protective or close row.
+
+    There is no lease or epoch fence. Spec §3.2 keeps this path for the
+    reduce-only protective fallback: the PLANNED row was committed with the
+    entry, and it may still be sent when a later attempt row cannot be written.
+    The conditional flip is the only gate, so a worker that has lost the lease
+    may flip it.
+
+    In this transaction ``decide_leg_send`` runs for the row's leg, including
+    ``quick_protective_dup_max``. When the send is allowed, ``planned_used``
+    becomes 1 and the state becomes RECORDED together. A missing identity row
+    does not undo that flip: ``audit_degraded`` is set when the identity exists,
+    and an event records the gap when it does not. Zero rows, a refused leg, or
+    a failed commit means nothing may be sent.
+    """
+    settings = resolve_fence_settings(settings)
     attempt = _text(attempt_id, "attempt_id")
     wall = _ms(now_ms, "now_ms")
     try:
         with _quick_tx(conn, settings):
+            row = conn.execute(
+                """
+                SELECT intent_id, venue, account_fp, symbol, leg, state, planned_used
+                FROM assist_quick_attempt WHERE attempt_id=?
+                """,
+                (attempt,),
+            ).fetchone()
+            if row is None or str(row["state"]) != "PLANNED" or int(row["planned_used"]) != 0:
+                return PlannedFlip(False, "not_unused")
+            leg = str(row["leg"])
+            decision = decide_leg_send(
+                _leg_states(conn, str(row["venue"]), str(row["account_fp"]), str(row["symbol"]), leg),
+                leg=leg,
+                close=None,
+                protective_dup_max=settings.protective_dup_max,
+                close_dup_max=settings.close_dup_max,
+            )
+            if not decision.allowed:
+                return PlannedFlip(False, decision.reason)
             cur = conn.execute(
                 """
                 UPDATE assist_quick_attempt
-                SET planned_used=1, updated_at_ms=?
+                SET planned_used=1, state='RECORDED', updated_at_ms=?
                 WHERE attempt_id=? AND planned_used=0 AND state='PLANNED'
                 """,
                 (wall, attempt),
             )
             if cur.rowcount != 1:
                 return PlannedFlip(False, "not_unused")
-            intent_row = conn.execute(
-                "SELECT intent_id FROM assist_quick_attempt WHERE attempt_id=?",
-                (attempt,),
-            ).fetchone()
-            intent_id = "" if intent_row is None else str(intent_row["intent_id"])
+            intent_id = str(row["intent_id"])
             flagged = conn.execute(
                 "UPDATE assist_quick_identity SET audit_degraded=1 WHERE intent_id=?",
                 (intent_id,),
             )
             if flagged.rowcount != 1:
-                raise sqlite3.OperationalError("identity missing")
+                _event(
+                    conn,
+                    kind="degraded",
+                    now_ms=wall,
+                    venue=str(row["venue"]),
+                    symbol=str(row["symbol"]),
+                    intent_id=intent_id,
+                    attempt_id=attempt,
+                    detail={"audit_degraded": 1, "reason": "identity_missing"},
+                )
             return PlannedFlip(True, "ok")
     except sqlite3.Error:
         _rollback_quietly(conn)
@@ -889,10 +1000,11 @@ def adopt_late_order(
     now_ms: int,
     client_order_id: str | None = None,
     attempt_id: str | None = None,
+    status: str | None = None,
     settings: FenceSettings | None = None,
 ) -> AdoptResult:
     """Attach a materialised order to one attempt row. A second call does not insert."""
-    settings = settings or load_fence_settings()
+    settings = resolve_fence_settings(settings)
     venue_s = _venue(venue)
     account_s = _account_fp(account_fp)
     symbol_s = _symbol(symbol)
@@ -921,7 +1033,7 @@ def adopt_late_order(
                 (venue_s, account_s, client),
             ).fetchone()
             if match is not None:
-                return _attach_exchange_id(conn, match, stored, wall, venue_s, symbol_s)
+                return _attach_exchange_id(conn, match, stored, wall, venue_s, symbol_s, status)
         client = client_order_id or f"adopt-{stored.replace(':', '-')}"
         new_id = attempt_id or f"adopt-{stored.replace(':', '-')}"
         if _attempt_exists(conn, new_id):
@@ -968,7 +1080,7 @@ def stamp_intent(
     settings: FenceSettings | None = None,
 ) -> StampResult:
     """Write the identity stamp. Refuses when that venue is not owner-confirmed."""
-    settings = settings or load_fence_settings()
+    settings = resolve_fence_settings(settings)
     wall = _ms(now_ms, "now_ms")
     if identity.origin != "quick":
         return StampResult(False, "origin")
@@ -1030,7 +1142,7 @@ def set_account_label(
     settings: FenceSettings | None = None,
 ) -> AccountResult:
     """Owner label for one venue. Stores the fingerprint, never the label."""
-    settings = settings or load_fence_settings()
+    settings = resolve_fence_settings(settings)
     venue_s = _venue(venue)
     normalised = normalise_account_label(label)
     fingerprint = account_fingerprint(venue_s, "label", normalised)
@@ -1081,7 +1193,7 @@ def bump_credential_era(
     settings: FenceSettings | None = None,
 ) -> AccountResult:
     """Add one to this venue's era. Accepted keys and the pending flag stay."""
-    settings = settings or load_fence_settings()
+    settings = resolve_fence_settings(settings)
     venue_s = _venue(venue)
     wall = _ms(now_ms, "now_ms")
     with _quick_tx(conn, settings):
@@ -1119,7 +1231,7 @@ def confirm_rotation(
     settings: FenceSettings | None = None,
 ) -> AccountResult:
     """Accept the current key fingerprints, clear pending, and bump the era."""
-    settings = settings or load_fence_settings()
+    settings = resolve_fence_settings(settings)
     venue_s = _venue(venue)
     trade_fp = _fingerprint(trade_key_fp)
     read_fp = _fingerprint(read_key_fp)
@@ -1128,6 +1240,8 @@ def confirm_rotation(
         row = _account_row(conn, venue_s)
         if row is None or int(row["confirmed_by_owner"]) != 1:
             return AccountResult(False, "not_armed")
+        if int(row["rotation_pending"]) != 1:
+            return AccountResult(False, "not_pending")
         kept = str(row["account_fp"])
         conn.execute(
             """
@@ -1155,7 +1269,7 @@ def observe_keys(
     settings: FenceSettings | None = None,
 ) -> AccountResult:
     """If the fingerprints differ, mark rotation pending. Never bumps the era."""
-    settings = settings or load_fence_settings()
+    settings = resolve_fence_settings(settings)
     venue_s = _venue(venue)
     trade_fp = _fingerprint(trade_key_fp)
     read_fp = _fingerprint(read_key_fp)
@@ -1206,18 +1320,16 @@ def _recheck(
     conn: sqlite3.Connection,
     spec: AttemptSpec,
     *,
-    now_wall_ms: int,
-    now_mono_ms: int,
+    now_wall_ms: int | Callable[[], int],
+    now_mono_ms: int | Callable[[], int],
     settings: FenceSettings,
 ) -> bool:
     with _quick_tx(conn, settings):
+        wall = _read_clock(now_wall_ms, "now_wall_ms")
+        mono = _read_clock(now_mono_ms, "now_mono_ms")
         row = _lease_row(conn, spec.venue, spec.account_fp, spec.symbol)
-        reason = _holder_epoch_reason(row, spec.holder, spec.epoch, now_wall_ms)
-        if (
-            reason is None
-            and row is not None
-            and not _margin_ok(row, now_mono_ms, settings.dispatch_valid_ms)
-        ):
+        reason = _holder_epoch_reason(row, spec.holder, spec.epoch, wall)
+        if reason is None and row is not None and not _margin_ok(row, mono, settings.dispatch_valid_ms):
             reason = "margin"
         if reason is None:
             return True
@@ -1227,12 +1339,12 @@ def _recheck(
             SET state='ABORTED', updated_at_ms=?
             WHERE attempt_id=? AND state='RECORDED'
             """,
-            (now_wall_ms, spec.attempt_id),
+            (wall, spec.attempt_id),
         )
         _event(
             conn,
             kind="refusal",
-            now_ms=now_wall_ms,
+            now_ms=wall,
             venue=spec.venue,
             symbol=spec.symbol,
             epoch=spec.epoch,
@@ -1267,6 +1379,7 @@ def _attach_exchange_id(
     now_ms: int,
     venue: str,
     symbol: str,
+    status: str | None = None,
 ) -> AdoptResult:
     current = match["exchange_order_id"]
     attempt_id = str(match["attempt_id"])
@@ -1274,9 +1387,7 @@ def _attach_exchange_id(
         return AdoptResult(False, "conflict", attempt_id, False, stored)
     if current is None:
         state = str(match["state"])
-        next_state = (
-            "ACCEPTED_NOT_TERMINAL" if state in {"UNKNOWN_HELD", "WRITTEN_OFF", "RECORDED"} else state
-        )
+        next_state = _state_after_adopt(state, status)
         conn.execute(
             """
             UPDATE assist_quick_attempt
@@ -1292,9 +1403,30 @@ def _attach_exchange_id(
             venue=venue,
             symbol=symbol,
             attempt_id=attempt_id,
-            detail={"exchange_order_id": stored, "created": False},
+            detail={"exchange_order_id": stored, "created": False, "state": next_state},
         )
+        if state == "ABORTED":
+            _event(
+                conn,
+                kind="alert",
+                now_ms=now_ms,
+                venue=venue,
+                symbol=symbol,
+                attempt_id=attempt_id,
+                detail={"from": "ABORTED", "state": next_state, "exchange_order_id": stored},
+            )
     return AdoptResult(True, "attached", attempt_id, False, stored)
+
+
+def _state_after_adopt(state: str, status: str | None) -> str:
+    """An aborted attempt that shows up on the exchange is no longer aborted."""
+    if state == "ABORTED":
+        if status in {"NEW", "PARTIALLY_FILLED"}:
+            return "ACCEPTED_NOT_TERMINAL"
+        return "UNKNOWN_HELD"
+    if state in {"UNKNOWN_HELD", "WRITTEN_OFF", "RECORDED", "SENT"}:
+        return "ACCEPTED_NOT_TERMINAL"
+    return state
 
 
 def _insert_attempt(
@@ -1361,25 +1493,28 @@ def _insert_planned(conn: sqlite3.Connection, spec: AttemptSpec, *, now_ms: int)
         )
 
 
+_OPEN_DISPATCH = "('UNKNOWN_HELD', 'ACCEPTED_NOT_TERMINAL', 'RECORDED', 'SENT')"
+_OPEN_DISPATCH_SQL = f"state IN {_OPEN_DISPATCH} OR (state = 'PLANNED' AND planned_used = 1)"
+
+
 def _busy(conn: sqlite3.Connection, venue: str, account_fp: str, symbol: str) -> bool:
-    marks = ",".join("?" for _ in _BUSY_STATES)
     intent = conn.execute(
-        f"""
+        """
         SELECT 1 FROM assist_quick_intent
         WHERE venue=? AND account_fp=? AND symbol=? AND origin='quick'
-          AND position_flat=0 AND state IN ({marks})
+          AND position_flat=0
         LIMIT 1
         """,
-        (venue, account_fp, symbol, *_BUSY_STATES),
+        (venue, account_fp, symbol),
     ).fetchone()
     if intent is not None:
         return True
     # Main assist_exec_intent rows are intentionally not queried.
     attempt = conn.execute(
-        """
+        f"""
         SELECT 1 FROM assist_quick_attempt
         WHERE venue=? AND account_fp=? AND symbol=?
-          AND state IN ('UNKNOWN_HELD', 'ACCEPTED_NOT_TERMINAL')
+          AND ({_OPEN_DISPATCH_SQL})
         LIMIT 1
         """,
         (venue, account_fp, symbol),
@@ -1391,10 +1526,10 @@ def _inherited(
     conn: sqlite3.Connection, venue: str, account_fp: str, symbol: str
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     rows = conn.execute(
-        """
+        f"""
         SELECT attempt_id, leg FROM assist_quick_attempt
         WHERE venue=? AND account_fp=? AND symbol=?
-          AND state IN ('UNKNOWN_HELD', 'ACCEPTED_NOT_TERMINAL')
+          AND ({_OPEN_DISPATCH_SQL})
         ORDER BY created_at_ms, attempt_id
         """,
         (venue, account_fp, symbol),
@@ -1402,18 +1537,66 @@ def _inherited(
     return tuple(str(row["attempt_id"]) for row in rows), tuple(str(row["leg"]) for row in rows)
 
 
+def _promote_older_wire(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    new_epoch: int,
+    now_ms: int,
+) -> None:
+    """Move older-epoch RECORDED and SENT attempts to UNKNOWN_HELD before the epoch commit."""
+    rows = conn.execute(
+        """
+        SELECT attempt_id, state, intent_id FROM assist_quick_attempt
+        WHERE venue=? AND account_fp=? AND symbol=?
+          AND epoch IS NOT NULL AND epoch < ?
+          AND state IN ('RECORDED', 'SENT')
+        ORDER BY created_at_ms, attempt_id
+        """,
+        (venue, account_fp, symbol, new_epoch),
+    ).fetchall()
+    for row in rows:
+        conn.execute(
+            """
+            UPDATE assist_quick_attempt
+            SET state='UNKNOWN_HELD', updated_at_ms=?
+            WHERE attempt_id=? AND state IN ('RECORDED', 'SENT')
+            """,
+            (now_ms, str(row["attempt_id"])),
+        )
+        _event(
+            conn,
+            kind="unknown",
+            now_ms=now_ms,
+            venue=venue,
+            symbol=symbol,
+            epoch=new_epoch,
+            intent_id=str(row["intent_id"]),
+            attempt_id=str(row["attempt_id"]),
+            detail={"promoted_from": str(row["state"]), "reason": "older_epoch"},
+        )
+
+
 def _leg_states(conn: sqlite3.Connection, venue: str, account_fp: str, symbol: str, leg: str) -> list[str]:
     if leg not in _LEGS:
         raise ValueError("leg")
     rows = conn.execute(
         """
-        SELECT state FROM assist_quick_attempt
+        SELECT state, planned_used FROM assist_quick_attempt
         WHERE venue=? AND account_fp=? AND symbol=? AND leg=?
         ORDER BY created_at_ms, attempt_id
         """,
         (venue, account_fp, symbol, leg),
     ).fetchall()
-    return [str(row["state"]) for row in rows]
+    states: list[str] = []
+    for row in rows:
+        state = str(row["state"])
+        if state == "PLANNED" and int(row["planned_used"]) == 1:
+            states.append("RECORDED")
+        else:
+            states.append(state)
+    return states
 
 
 def _grant(row: sqlite3.Row, reason: str, inherited: tuple[tuple[str, ...], tuple[str, ...]]) -> LeaseResult:
@@ -1581,6 +1764,13 @@ def _ms(value: object, name: str) -> int:
     if type(value) is not int:
         raise TypeError(name)
     return value
+
+
+def _read_clock(clock: int | Callable[[], int], name: str) -> int:
+    """Read an int, or call a clock. Callers sample inside ``BEGIN IMMEDIATE``."""
+    if isinstance(clock, int):
+        return _ms(clock, name)
+    return _ms(clock(), name)
 
 
 def _fingerprint(value: object) -> str:

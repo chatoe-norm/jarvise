@@ -4,20 +4,33 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 
-from tests.quick_live.support import LIVE_MAIN_FP, Clock, arm, attempt, connect, identity
+import pytest
+from tests.quick_live.support import (
+    LIVE_MAIN_FP,
+    NEW_READ_FP,
+    NEW_TRADE_FP,
+    TRADE_FP,
+    Clock,
+    arm,
+    attempt,
+    connect,
+    identity,
+)
 
-from jarvise_assist.quick_live.fence import OutcomeView
+from jarvise_assist.quick_live.fence import OutcomeView, lease_invariant_holds, load_fence_settings
 from jarvise_assist.quick_live.repo import (
     acquire_symbol_lease,
+    confirm_rotation,
+    quick_symbol_busy,
     record_attempt,
     release_lease,
     renew_lease,
     run_fenced_dispatch,
     set_intent_state,
     stamp_intent,
-    symbol_busy_for_bot,
     transfer_lease_to_guard,
     verify_stamp,
 )
@@ -137,7 +150,7 @@ def test_one_quick_per_symbol_including_flat_unknown_and_main_ignored(tmp_path: 
         )
         conn.commit()
         before = conn.execute("SELECT COUNT(*) FROM assist_exec_intent").fetchone()[0]
-        assert symbol_busy_for_bot(conn, "live", fp, "BTCUSDT") is False
+        assert quick_symbol_busy(conn, "live", fp, "BTCUSDT") is False
         set_intent_state(
             conn,
             intent_id="intent-busy",
@@ -148,7 +161,7 @@ def test_one_quick_per_symbol_including_flat_unknown_and_main_ignored(tmp_path: 
             position_flat=False,
             now_ms=10,
         )
-        assert symbol_busy_for_bot(conn, "live", fp, "BTCUSDT") is True
+        assert quick_symbol_busy(conn, "live", fp, "BTCUSDT") is True
         busy = acquire_symbol_lease(conn, "live", fp, "BTCUSDT", "entry-1", 20, 20, purpose="entry")
         assert busy.ok is False and busy.reason == "busy"
         set_intent_state(
@@ -161,7 +174,7 @@ def test_one_quick_per_symbol_including_flat_unknown_and_main_ignored(tmp_path: 
             position_flat=True,
             now_ms=30,
         )
-        assert symbol_busy_for_bot(conn, "live", fp, "BTCUSDT") is False
+        assert quick_symbol_busy(conn, "live", fp, "BTCUSDT") is False
         clock, grant = _grant(conn, fp)
         assert grant.ok
         run_fenced_dispatch(
@@ -176,7 +189,7 @@ def test_one_quick_per_symbol_including_flat_unknown_and_main_ignored(tmp_path: 
             mono_ms=clock.mono_ms,
         )
         release_lease(conn, "live", fp, "BTCUSDT", "entry-1", 1, clock.wall + 1)
-        assert symbol_busy_for_bot(conn, "live", fp, "BTCUSDT") is True
+        assert quick_symbol_busy(conn, "live", fp, "BTCUSDT") is True
         refused = acquire_symbol_lease(
             conn, "live", fp, "BTCUSDT", "entry-2", clock.wall + 2, clock.mono, purpose="entry"
         )
@@ -220,7 +233,7 @@ def test_accepted_not_terminal_blocks_entry_while_flat(tmp_path: Path) -> None:
             now_ms=clock.wall,
         )
         release_lease(conn, "live", fp, "BTCUSDT", "entry-1", 1, clock.wall + 1)
-        assert symbol_busy_for_bot(conn, "live", fp, "BTCUSDT") is True
+        assert quick_symbol_busy(conn, "live", fp, "BTCUSDT") is True
         refused = acquire_symbol_lease(
             conn, "live", fp, "BTCUSDT", "entry-2", clock.wall + 2, clock.mono, purpose="entry"
         )
@@ -394,3 +407,236 @@ def test_restart_keeps_lease_until_expiry_and_takeover_inherits_unknown(tmp_path
         assert calls == [b"signed:body"]
     finally:
         again.close()
+
+
+class _SendCrash(BaseException):
+    """Process death after the signed bytes were handed to the sender."""
+
+
+def test_crash_after_send_before_ingest_is_inherited(tmp_path: Path) -> None:
+    path = tmp_path / "crash-recorded.db"
+    conn = open_db(path)
+    fp = arm(conn).account_fp or ""
+    clock, grant = _grant(conn, fp)
+    assert grant.expires_at_ms is not None
+    calls: list[bytes] = []
+
+    def sender(body: bytes) -> OutcomeView:
+        calls.append(body)
+        raise _SendCrash()
+
+    with pytest.raises(_SendCrash):
+        run_fenced_dispatch(
+            conn,
+            attempt(account_fp=fp),
+            build=lambda: b"body",
+            signer=lambda body: b"signed:" + body,
+            sender=sender,
+            signed_ts_ms=clock.wall,
+            recv_window_ms=5000,
+            wall_ms=clock.wall_ms,
+            mono_ms=clock.mono_ms,
+        )
+    assert calls == [b"signed:body"]
+    conn.close()
+
+    again = open_db(path)
+    try:
+        stored = again.execute(
+            "SELECT state FROM assist_quick_attempt WHERE attempt_id='attempt-1'"
+        ).fetchone()
+        assert stored["state"] == "RECORDED"
+        assert quick_symbol_busy(again, "live", fp, "BTCUSDT") is True
+        taken = acquire_symbol_lease(
+            again,
+            "live",
+            fp,
+            "BTCUSDT",
+            "guard-1",
+            grant.expires_at_ms,
+            1,
+            purpose="guard",
+        )
+        assert taken.ok and taken.epoch == 2
+        assert taken.inherited_attempt_ids == ("attempt-1",)
+        assert taken.inherited_legs == ("entry",)
+        promoted = again.execute(
+            "SELECT state FROM assist_quick_attempt WHERE attempt_id='attempt-1'"
+        ).fetchone()
+        assert promoted["state"] == "UNKNOWN_HELD"
+        assert quick_symbol_busy(again, "live", fp, "BTCUSDT") is True
+        unknown = again.execute(
+            """
+            SELECT detail_json FROM assist_quick_event
+            WHERE kind='unknown' AND attempt_id='attempt-1'
+            """
+        ).fetchone()
+        assert unknown is not None
+        resent = run_fenced_dispatch(
+            again,
+            attempt(
+                account_fp=fp,
+                attempt_id="attempt-2",
+                client_order_id="cid-2",
+                holder="guard-1",
+                epoch=2,
+            ),
+            build=lambda: b"body",
+            signer=lambda body: b"signed:" + body,
+            sender=sender,
+            signed_ts_ms=grant.expires_at_ms,
+            recv_window_ms=5000,
+            wall_ms=lambda: (taken.expires_at_ms or 0) - 1,
+            mono_ms=lambda: 1,
+        )
+        assert resent.sent is False
+        assert calls == [b"signed:body"]
+    finally:
+        again.close()
+
+
+def test_handoff_promotes_sent_attempts_from_the_older_epoch(tmp_path: Path) -> None:
+    conn = connect(tmp_path)
+    try:
+        fp = arm(conn).account_fp or ""
+        clock, grant = _grant(conn, fp)
+        assert grant.ok
+        recorded = record_attempt(
+            conn,
+            attempt(account_fp=fp),
+            signed=b"signed:body",
+            signed_ts_ms=clock.wall,
+            recv_window_ms=5000,
+            now_wall_ms=clock.wall,
+            now_mono_ms=clock.mono,
+        )
+        assert recorded.ok
+        conn.execute("UPDATE assist_quick_attempt SET state='SENT' WHERE attempt_id='attempt-1'")
+        conn.commit()
+        assert quick_symbol_busy(conn, "live", fp, "BTCUSDT") is True
+        handoff = transfer_lease_to_guard(
+            conn,
+            "live",
+            fp,
+            "BTCUSDT",
+            "entry-1",
+            1,
+            "guard-1",
+            clock.wall + 20,
+            clock.mono + 20,
+        )
+        assert handoff.ok and handoff.epoch == 2
+        assert handoff.inherited_attempt_ids == ("attempt-1",)
+        assert handoff.inherited_legs == ("entry",)
+        row = conn.execute("SELECT state FROM assist_quick_attempt WHERE attempt_id='attempt-1'").fetchone()
+        assert row["state"] == "UNKNOWN_HELD"
+        event = conn.execute(
+            "SELECT kind FROM assist_quick_event WHERE attempt_id='attempt-1' AND kind='unknown'"
+        ).fetchone()
+        assert event is not None
+        assert quick_symbol_busy(conn, "live", fp, "BTCUSDT") is True
+    finally:
+        conn.close()
+
+
+def test_same_holder_reacquire_bumps_epoch_and_resets_monotonic_expiry(tmp_path: Path) -> None:
+    conn = connect(tmp_path)
+    try:
+        fp = arm(conn).account_fp or ""
+        clock, grant = _grant(conn, fp)
+        assert grant.ok and grant.epoch == 1
+        assert grant.expires_mono_ms == clock.mono + 15_000
+        restart_mono = 80
+        again = acquire_symbol_lease(
+            conn,
+            "live",
+            fp,
+            "BTCUSDT",
+            "entry-1",
+            clock.wall + 10,
+            restart_mono,
+            purpose="entry",
+        )
+        assert again.ok and again.epoch == 2
+        assert again.expires_mono_ms == restart_mono + 15_000
+        assert again.expires_at_ms == clock.wall + 10 + 15_000
+        stale = record_attempt(
+            conn,
+            attempt(account_fp=fp, attempt_id="old-epoch", client_order_id="cid-old", epoch=1),
+            signed=b"signed:old",
+            signed_ts_ms=clock.wall + 10,
+            recv_window_ms=5000,
+            now_wall_ms=clock.wall + 10,
+            now_mono_ms=restart_mono,
+        )
+        assert stale.ok is False and stale.reason == "stale_epoch"
+    finally:
+        conn.close()
+
+
+def test_any_non_flat_intent_occupies_the_symbol(tmp_path: Path) -> None:
+    conn = connect(tmp_path)
+    try:
+        fp = arm(conn).account_fp or ""
+        for state in ("OPEN", "PROTECTED", "CLAIMED", "ENTRY_ATTEMPTED"):
+            set_intent_state(
+                conn,
+                intent_id="intent-open",
+                venue="live",
+                account_fp=fp,
+                symbol="BTCUSDT",
+                state=state,
+                position_flat=False,
+                now_ms=10,
+            )
+            assert quick_symbol_busy(conn, "live", fp, "BTCUSDT") is True
+            refused = acquire_symbol_lease(conn, "live", fp, "BTCUSDT", "entry-1", 20, 20, purpose="entry")
+            assert refused.ok is False and refused.reason == "busy"
+            set_intent_state(
+                conn,
+                intent_id="intent-open",
+                venue="live",
+                account_fp=fp,
+                symbol="BTCUSDT",
+                state="FLAT",
+                position_flat=True,
+                now_ms=30,
+            )
+            assert quick_symbol_busy(conn, "live", fp, "BTCUSDT") is False
+    finally:
+        conn.close()
+
+
+def test_lease_invariant_fails_closed(tmp_path: Path) -> None:
+    conn = connect(tmp_path)
+    try:
+        fp = arm(conn).account_fp or ""
+        bad = replace(
+            load_fence_settings(),
+            guard_lease_ms=10_000,
+            dispatch_valid_ms=10_000,
+            lease_renew_s=60,
+        )
+        assert lease_invariant_holds(bad) is False
+        with pytest.raises(ValueError, match="lease invariant"):
+            acquire_symbol_lease(conn, "live", fp, "BTCUSDT", "entry-1", 1, 1, settings=bad)
+        assert conn.execute("SELECT COUNT(*) FROM assist_quick_lease").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_confirm_rotation_requires_pending_flag(tmp_path: Path) -> None:
+    conn = connect(tmp_path)
+    try:
+        fp = arm(conn).account_fp or ""
+        refused = confirm_rotation(conn, "live", NEW_TRADE_FP, NEW_READ_FP, 5_000)
+        assert refused.ok is False and refused.reason == "not_pending"
+        row = conn.execute(
+            "SELECT credential_era, trade_key_fp, rotation_pending FROM assist_quick_account"
+        ).fetchone()
+        assert int(row["credential_era"]) == 0
+        assert row["trade_key_fp"] == TRADE_FP
+        assert int(row["rotation_pending"]) == 0
+        assert fp
+    finally:
+        conn.close()

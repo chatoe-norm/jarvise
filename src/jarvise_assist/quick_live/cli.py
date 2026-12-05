@@ -12,6 +12,7 @@ from typing import Annotated
 import typer
 
 from jarvise.charts import analytics_db_path
+from jarvise_assist.quick_live.identity import normalise_account_label
 from jarvise_assist.quick_live.repo import (
     AccountResult,
     bump_credential_era,
@@ -46,6 +47,11 @@ def label_command(
     yes: Annotated[bool, typer.Option("--yes", help="Write the account row.")] = False,
 ) -> None:
     """Set the owner-confirmed label for one venue."""
+    try:
+        normalised = normalise_account_label(label)
+    except (TypeError, ValueError) as exc:
+        _emit({"ok": False, "reason": str(exc)})
+        raise typer.Exit(code=2) from None
 
     def write(conn: sqlite3.Connection) -> AccountResult:
         return set_account_label(
@@ -57,7 +63,7 @@ def label_command(
             now_ms=_wall_ms(),
         )
 
-    _run(db, yes, write)
+    _run(db, yes, write, preview={"normalised_label": normalised})
 
 
 @quick_account_app.command("bump-era")
@@ -98,9 +104,13 @@ def _run(
     db: Path | None,
     yes: bool,
     write: Callable[[sqlite3.Connection], AccountResult],
+    preview: dict[str, object] | None = None,
 ) -> None:
     if not yes:
-        _emit({"ok": False, "reason": "confirm_with_yes"})
+        payload: dict[str, object] = {"ok": False, "reason": "confirm_with_yes"}
+        if preview:
+            payload.update(preview)
+        _emit(payload)
         raise typer.Exit(code=2)
     try:
         conn = open_db(db if db is not None else analytics_db_path())
