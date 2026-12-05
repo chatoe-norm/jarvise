@@ -16,7 +16,8 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from jarvise_assist import partner_store as ps
-from jarvise_assist.partner_owner_settings import HOUR_MS, bounded_int_env
+from jarvise_assist.partner_admin import _NAME_RE as _COMMAND_NAME_RE
+from jarvise_assist.partner_owner_settings import DAY_MS, HOUR_MS, bounded_int_env
 from jarvise_ingest.db import transaction
 
 logger = logging.getLogger(__name__)
@@ -47,7 +48,9 @@ COOLDOWN_HOURS_HI: Final = 24 * 365 * 5
 ALLOW_PENDING_ENV: Final = "JARVISE_PARTNER_USERNAME_ALLOW_PENDING"
 
 RESERVED_ENV: Final = "JARVISE_PARTNER_USERNAME_RESERVED"
-DEFAULT_RESERVED: Final = "admin,jarvise,owner,system,root,support,official,partner,help,api,www,login"
+DEFAULT_RESERVED: Final = (
+    "admin,jarvise,owner,system,root,support,official,partner,help,api,www,login,default"
+)
 
 RATE_LIMIT_ENV: Final = "JARVISE_PARTNER_USERNAME_RATE_LIMIT"
 RATE_LIMIT_DEFAULT: Final = 10
@@ -58,6 +61,14 @@ RATE_WINDOW_S_ENV: Final = "JARVISE_PARTNER_USERNAME_RATE_WINDOW_S"
 RATE_WINDOW_S_DEFAULT: Final = 3600
 RATE_WINDOW_S_LO: Final = 1
 RATE_WINDOW_S_HI: Final = 7 * 24 * 3600
+
+RELEASE_HOLD_DAYS_ENV: Final = "JARVISE_PARTNER_USERNAME_RELEASE_HOLD_DAYS"
+RELEASE_HOLD_DAYS_DEFAULT: Final = 14
+RELEASE_HOLD_DAYS_LO: Final = 0
+RELEASE_HOLD_DAYS_HI: Final = 3650
+
+# At least one ASCII letter/digit or Thai consonant. Marks and ._ - alone are not a name.
+_HAS_LETTER_RE: Final = re.compile(r"[A-Za-z0-9\u0E01-\u0E2E]")
 
 _SOURCE_PARTNER: Final = "partner"
 _SOURCE_ADMIN: Final = "admin"
@@ -146,6 +157,16 @@ def rate_window_s() -> int:
 
 def rate_window_ms() -> int:
     return rate_window_s() * 1000
+
+
+def release_hold_days() -> int:
+    """Days a freed name stays taken. ``0`` turns the hold off."""
+    return _bounded(
+        RELEASE_HOLD_DAYS_ENV,
+        default=RELEASE_HOLD_DAYS_DEFAULT,
+        lo=RELEASE_HOLD_DAYS_LO,
+        hi=RELEASE_HOLD_DAYS_HI,
+    )
 
 
 def reserved_keys() -> frozenset[str]:
@@ -271,7 +292,10 @@ def _require_shape(canonical: str, key: str, current_key: str) -> None:
     hi = max_len()
     if not lo <= len(canonical) <= hi:
         raise UsernameError("invalid_length")
-    if _charset_pattern().fullmatch(canonical) is None:
+    # The env class may narrow ``_COMMAND_NAME_RE``. It must not widen it, or ``p <name>`` cannot parse.
+    if _charset_pattern().fullmatch(canonical) is None or _COMMAND_NAME_RE.fullmatch(canonical) is None:
+        raise UsernameError("invalid_chars")
+    if _HAS_LETTER_RE.search(canonical) is None:
         raise UsernameError("invalid_chars")
     folded = canonical.casefold()
     if folded.startswith(_LINE_PREFIX) or folded.startswith(_ID_PREFIX):
@@ -295,6 +319,32 @@ def _taken(conn: sqlite3.Connection, partner_id: str, key: str) -> bool:
         if str(row["id"]) == partner_id:
             continue
         if ps.name_key(str(row["name"])) == key:
+            return True
+    return False
+
+
+def _held_by_someone_else(conn: sqlite3.Connection, partner_id: str, key: str, *, now_ms: int) -> bool:
+    """True when another partner freed this ``name_key`` inside the hold window.
+
+    A row counts while ``at_ms >= now_ms - days``. The partner who freed the name
+    may take it back. ``0`` days disables the hold. Partner and admin both use this.
+    """
+    days = release_hold_days()
+    if days <= 0:
+        return False
+    cutoff = int(now_ms) - days * DAY_MS
+    rows = conn.execute(
+        """
+        SELECT partner_id, old_name
+        FROM partner_username_log
+        WHERE at_ms >= ?
+        """,
+        (cutoff,),
+    ).fetchall()
+    for row in rows:
+        if str(row["partner_id"]) == partner_id:
+            continue
+        if ps.name_key(str(row["old_name"])) == key:
             return True
     return False
 
@@ -334,7 +384,7 @@ def set_username(
         _require_shape(canonical, key, current_key)
         if source == _SOURCE_PARTNER:
             _require_budget(count, set_at, now_ms=int(now_ms))
-        if _taken(conn, pid, key):
+        if _taken(conn, pid, key) or _held_by_someone_else(conn, pid, key, now_ms=int(now_ms)):
             raise UsernameError("taken")
         old_name = str(partner["name"])
         try:

@@ -654,10 +654,8 @@ async def partner_set_username(request: Request) -> JSONResponse:
         now = auth.now_ms()
         limit = uname.rate_limit()
         window_ms = uname.rate_window_ms()
-        client = request.client.host if request.client else "unknown"
-        if not _username_rate_ok(
-            f"un:{row['id']}", limit=limit, window_ms=window_ms, now_ms=now
-        ) or not _username_rate_ok(f"ip:{client}", limit=limit, window_ms=window_ms, now_ms=now):
+        # One bucket per partner. The proxy address is shared, so a per-IP bucket would lock everyone.
+        if not _username_rate_ok(f"un:{row['id']}", limit=limit, window_ms=window_ms, now_ms=now):
             return _json(
                 {"ok": False, "error": "rate_limited", "reason": "rate_limited"},
                 status_code=429,

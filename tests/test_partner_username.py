@@ -18,7 +18,7 @@ from jarvise_assist import partner_username as uname
 from jarvise_assist import partner_web_auth as auth
 from jarvise_assist.partner_admin import _find_partner_by_name
 from jarvise_assist.partner_fx_th import SOURCE_ENV, FxQuote
-from jarvise_assist.partner_owner_settings import HOUR_MS
+from jarvise_assist.partner_owner_settings import DAY_MS, HOUR_MS
 from jarvise_ingest.db import MIGRATIONS, SCHEMA_SQL, connect, migrate, open_db, schema_version
 from jarvise_web.app import app
 from jarvise_web.partner_portal_api import _username_hits
@@ -133,6 +133,8 @@ def test_validation_table(
         ("a" * 25, "invalid_length"),
         ("bad name", "invalid_chars"),
         ("Admin", "reserved"),
+        ("default", "reserved"),
+        ("Default", "reserved"),
         ("jarvise", "reserved"),
         ("line-hello", "reserved"),
         ("LINE-HELLO", "reserved"),
@@ -145,6 +147,29 @@ def test_validation_table(
     _raises(conn, pid, "ทดสอบ", "unchanged", now_ms=NOW + 4)
     assert ps.get_partner(conn, other)["name"] == "line-bbbbbbbb"
     assert ps.get_partner(conn, closed_id)["name"] == "ToTo"
+    conn.close()
+
+
+def test_charset_cannot_widen_past_command_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_CHARSET", r"A-Za-z0-9\s")
+    conn = _db(tmp_path)
+    pid, _token = _seed(conn, "line-shape0001")
+    assert uname._charset_pattern().fullmatch("a b")
+    _raises(conn, pid, "a b", "invalid_chars")
+    assert ps.get_partner(conn, pid)["name"] == "line-shape0001"
+    conn.close()
+
+
+def test_blank_names_need_a_letter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_MAX_CHANGES", "3")
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_COOLDOWN_HOURS", "0")
+    conn = _db(tmp_path)
+    pid, _token = _seed(conn, "line-shape0002")
+    for blank in ("่่่", "...", "_-_"):
+        _raises(conn, pid, blank, "invalid_chars")
+    assert _set(conn, pid, "ก__", now_ms=NOW + 1).new_name == "ก__"
+    other, _token = _seed(conn, "line-shape0003", now_ms=NOW + 2)
+    assert _set(conn, other, "a..", now_ms=NOW + 3).new_name == "a.."
     conn.close()
 
 
@@ -261,6 +286,50 @@ def test_admin_override_skips_budget_not_rules(tmp_path: Path, monkeypatch: pyte
     assert logs[0]["old_name"] == "line-ffffffff"
     assert logs[0]["new_name"] == "AdminPick"
     assert ps.get_partner(conn, taken_id)["name"] == "TakenName"
+    conn.close()
+
+
+def test_freed_name_is_held_for_partner_and_admin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_MAX_CHANGES", "5")
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_COOLDOWN_HOURS", "0")
+    assert uname.release_hold_days() == 14
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_RELEASE_HOLD_DAYS", "99999")
+    assert uname.release_hold_days() == 3650
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_RELEASE_HOLD_DAYS", "nope")
+    assert uname.release_hold_days() == 14
+    monkeypatch.delenv("JARVISE_PARTNER_USERNAME_RELEASE_HOLD_DAYS", raising=False)
+
+    conn = _db(tmp_path)
+    alice, _token = _seed(conn, "line-hold0001")
+    bob, _token = _seed(conn, "line-hold0002", now_ms=NOW + 1)
+    freed_at = NOW + 10
+    _set(conn, alice, "KeepA", now_ms=NOW + 2)
+    _set(conn, alice, "NextA", now_ms=freed_at)
+    _raises(conn, bob, "keepa", "taken", now_ms=freed_at + 1)
+    _raises(conn, bob, "KeepA", "taken", source="admin", actor="owner", now_ms=freed_at + 2)
+    assert _set(conn, alice, "KeepA", now_ms=freed_at + 3).new_name == "KeepA"
+    ed, _token = _seed(conn, "line-hold0005", now_ms=NOW + 30)
+    _set(conn, ed, "MineE", now_ms=NOW + 31)
+    _set(conn, ed, "NextE", now_ms=NOW + 32)
+    assert _set(conn, ed, "MineE", source="admin", actor="owner", now_ms=NOW + 33).new_name == "MineE"
+
+    cara, _token = _seed(conn, "line-hold0003", now_ms=NOW + 20)
+    release_at = NOW + 22
+    _set(conn, cara, "OldFree", now_ms=NOW + 21)
+    _set(conn, cara, "NewFree", now_ms=release_at)
+    still_held = release_at + 14 * DAY_MS
+    _raises(conn, bob, "OldFree", "taken", now_ms=still_held)
+    free_at = release_at + 14 * DAY_MS + 1
+    assert _set(conn, bob, "OldFree", now_ms=free_at).new_name == "OldFree"
+
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_RELEASE_HOLD_DAYS", "0")
+    assert uname.release_hold_days() == 0
+    dave, _token = _seed(conn, "line-hold0004", now_ms=free_at + 1)
+    _set(conn, dave, "GoneNow", now_ms=free_at + 2)
+    _set(conn, dave, "StayDave", now_ms=free_at + 3)
+    assert (
+        _set(conn, cara, "GoneNow", source="admin", actor="owner", now_ms=free_at + 4).new_name == "GoneNow"
+    )
     conn.close()
 
 
@@ -462,6 +531,7 @@ def test_partner_username_rate_limit(
     monkeypatch.setenv("JARVISE_PARTNER_USERNAME_RATE_LIMIT", "2")
     conn = open_db(tmp_path / "api.db")
     _pid, token = _seed(conn, "line-api00003")
+    _other, other_token = _seed(conn, "line-api00007", now_ms=NOW + 1)
     conn.close()
     headers = _session(token)
     assert client.post("/api/partner/username", json={"username": "ab"}, headers=headers).status_code == 400
@@ -469,6 +539,35 @@ def test_partner_username_rate_limit(
     limited = client.post("/api/partner/username", json={"username": "abcd"}, headers=headers)
     assert limited.status_code == 429
     assert _err(limited) == "rate_limited"
+    # Same client address as the locked partner. The bucket is per partner, not per IP.
+    other = client.post("/api/partner/username", json={"username": "OtherOk"}, headers=_session(other_token))
+    assert other.status_code == 200
+    assert other.json()["username"] == "OtherOk"
+
+
+def test_partner_api_cooldown_and_fullwidth_reserved(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_MAX_CHANGES", "3")
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_COOLDOWN_HOURS", "10")
+    conn = open_db(tmp_path / "api.db")
+    now = auth.now_ms()
+    _pid, token = _seed(conn, "line-api00008", count=1, set_at=now)
+    _pid2, token2 = _seed(conn, "line-api00009", now_ms=now + 1)
+    conn.close()
+    cooled = client.post("/api/partner/username", json={"username": "NextName"}, headers=_session(token))
+    assert cooled.status_code == 400
+    assert _err(cooled) == "cooldown"
+    assert cooled.json()["cooldown_until_ms"] == now + 10 * HOUR_MS
+    fullwidth_admin = "\uff41\uff44\uff4d\uff49\uff4e"
+    assert ps.name_key(fullwidth_admin) == "admin"
+    reserved = client.post(
+        "/api/partner/username",
+        json={"username": fullwidth_admin},
+        headers=_session(token2),
+    )
+    assert reserved.status_code == 400
+    assert _err(reserved) == "reserved"
 
 
 def test_admin_username_requires_basic_and_same_origin(client: TestClient, tmp_path: Path) -> None:

@@ -52,10 +52,10 @@ const DEPOSIT_ERR_TH: Record<string, string> = {
 
 const USERNAME_ERR_TH: Record<string, string> = {
   invalid_length: "ความยาวชื่อไม่ถูกต้อง",
-  invalid_chars: "ใช้ได้เฉพาะตัวอักษร ตัวเลข _ . - และภาษาไทย",
+  invalid_chars: "ต้องมีตัวอักษร ตัวเลข หรือพยัญชนะไทยอย่างน้อย 1 ตัว ใช้ได้ A–Z, 0–9, _ . - และภาษาไทย",
   reserved: "ชื่อนี้สงวนไว้",
   taken: "ชื่อนี้ถูกใช้แล้ว",
-  unchanged: "ชื่อนี้เป็นชื่อปัจจุบันอยู่แล้ว",
+  unchanged: "ชื่อนี้เป็นชื่อปัจจุบันอยู่แล้ว เปลี่ยนเฉพาะตัวพิมพ์ไม่นับเป็นชื่อใหม่",
   limit_reached: "ตั้งชื่อได้ครบจำนวนแล้ว",
   cooldown: "ยังไม่ถึงเวลาเปลี่ยนชื่อ",
   not_allowed: "ยังตั้งชื่อไม่ได้",
@@ -78,7 +78,7 @@ function UsernameEditor({
 }: {
   status: UsernameStatus | undefined;
   busy: boolean;
-  onSave: (name: string) => Promise<void>;
+  onSave: (name: string) => Promise<boolean>;
 }) {
   const [value, setValue] = useState("");
   if (!status?.can_set) {
@@ -97,7 +97,9 @@ function UsernameEditor({
       noValidate
       onSubmit={(event) => {
         event.preventDefault();
-        void onSave(value);
+        void onSave(value).then((saved) => {
+          if (saved) setValue("");
+        });
       }}
     >
       <label htmlFor="partner-username">{title}</label>
@@ -113,6 +115,7 @@ function UsernameEditor({
       <p className="muted">
         {status.min_len}–{status.max_len} ตัวอักษร
       </p>
+      <p className="muted">เปลี่ยนเฉพาะตัวพิมพ์ใหญ่-เล็กไม่นับเป็นชื่อใหม่</p>
       {status.remaining === 1 ? <p className="muted">ตั้งได้ครั้งเดียว</p> : null}
       <button className="primary" type="submit" disabled={busy}>
         บันทึก
@@ -574,7 +577,7 @@ function Dashboard() {
     }
   }
 
-  async function onSaveUsername(name: string) {
+  async function onSaveUsername(name: string): Promise<boolean> {
     setBusySafe(true);
     setError(null);
     setMessage(null);
@@ -582,9 +585,11 @@ function Dashboard() {
       await setUsername(name);
       setMessage("บันทึกชื่อผู้ใช้แล้ว");
       await refresh();
+      return true;
     } catch (err) {
       const code = err instanceof Error ? err.message : "";
       setError(USERNAME_ERR_TH[code] || "บันทึกชื่อไม่สำเร็จ");
+      return false;
     } finally {
       setBusySafe(false);
     }
@@ -644,6 +649,7 @@ function Dashboard() {
             <UsernameEditor status={card.username} busy={busy} onSave={onSaveUsername} />
           ) : null}
           {error ? <p className="error">{error}</p> : null}
+          {message ? <p className="ok">{message}</p> : null}
           <button
             className="primary"
             type="button"
