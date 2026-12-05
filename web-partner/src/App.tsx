@@ -12,12 +12,14 @@ import {
   passkeyRegisterFinish,
   passkeyRegisterOptions,
   previewAction,
+  setUsername,
   signup,
   submitAction,
   totpEnable,
   totpSetup,
   type CardPayload,
   type Meta,
+  type UsernameStatus,
 } from "./api";
 import { BANK_OPTIONS, buildKycFormText } from "./banks";
 import { MAX_DEPOSIT_THB_DEFAULT, canonicalThb } from "./depositAmount";
@@ -47,6 +49,77 @@ const DEPOSIT_ERR_TH: Record<string, string> = {
   quote_used: "เรทนี้ถูกใช้ไปแล้ว กดโหลดเรทใหม่แล้วส่งอีกครั้ง",
   slip_store_failed: "บันทึกสลิปไม่สำเร็จ ยังไม่มีรายการฝาก ลองส่งอีกครั้ง",
 };
+
+const USERNAME_ERR_TH: Record<string, string> = {
+  invalid_length: "ความยาวชื่อไม่ถูกต้อง",
+  invalid_chars: "ใช้ได้เฉพาะตัวอักษร ตัวเลข _ . - และภาษาไทย",
+  reserved: "ชื่อนี้สงวนไว้",
+  taken: "ชื่อนี้ถูกใช้แล้ว",
+  unchanged: "ชื่อนี้เป็นชื่อปัจจุบันอยู่แล้ว",
+  limit_reached: "ตั้งชื่อได้ครบจำนวนแล้ว",
+  cooldown: "ยังไม่ถึงเวลาเปลี่ยนชื่อ",
+  not_allowed: "ยังตั้งชื่อไม่ได้",
+  rate_limited: "ลองใหม่ภายหลัง",
+};
+
+function cooldownRemaining(untilMs: number | null): string | null {
+  if (untilMs == null) return null;
+  const left = untilMs - Date.now();
+  if (left <= 0) return null;
+  const hours = Math.ceil(left / 3_600_000);
+  if (hours >= 48) return `อีกประมาณ ${Math.ceil(hours / 24)} วัน`;
+  return `อีกประมาณ ${hours} ชั่วโมง`;
+}
+
+function UsernameEditor({
+  status,
+  busy,
+  onSave,
+}: {
+  status: UsernameStatus | undefined;
+  busy: boolean;
+  onSave: (name: string) => Promise<void>;
+}) {
+  const [value, setValue] = useState("");
+  if (!status?.can_set) {
+    const wait = status && status.remaining > 0 ? cooldownRemaining(status.cooldown_until_ms) : null;
+    if (!wait) return null;
+    return (
+      <p className="muted username-box">
+        เปลี่ยนชื่อ · {wait}
+      </p>
+    );
+  }
+  const title = status.change_count > 0 ? "เปลี่ยนชื่อ" : "ตั้งชื่อผู้ใช้";
+  return (
+    <form
+      className="stack username-box"
+      noValidate
+      onSubmit={(event) => {
+        event.preventDefault();
+        void onSave(value);
+      }}
+    >
+      <label htmlFor="partner-username">{title}</label>
+      <input
+        id="partner-username"
+        value={value}
+        maxLength={status.max_len}
+        autoComplete="off"
+        autoCapitalize="none"
+        spellCheck={false}
+        onChange={(event) => setValue(event.target.value)}
+      />
+      <p className="muted">
+        {status.min_len}–{status.max_len} ตัวอักษร
+      </p>
+      {status.remaining === 1 ? <p className="muted">ตั้งได้ครั้งเดียว</p> : null}
+      <button className="primary" type="submit" disabled={busy}>
+        บันทึก
+      </button>
+    </form>
+  );
+}
 
 function depositErrorTh(raw: string, minUsdt?: number | null): string {
   if (raw === "below_min_deposit" && minUsdt != null) return `ยอดต่ำกว่าขั้นต่ำ ${minUsdt} USDT`;
@@ -501,6 +574,22 @@ function Dashboard() {
     }
   }
 
+  async function onSaveUsername(name: string) {
+    setBusySafe(true);
+    setError(null);
+    setMessage(null);
+    try {
+      await setUsername(name);
+      setMessage("บันทึกชื่อผู้ใช้แล้ว");
+      await refresh();
+    } catch (err) {
+      const code = err instanceof Error ? err.message : "";
+      setError(USERNAME_ERR_TH[code] || "บันทึกชื่อไม่สำเร็จ");
+    } finally {
+      setBusySafe(false);
+    }
+  }
+
   async function onSubmitPreview() {
     if (!preview) return;
     setBusySafe(true);
@@ -551,6 +640,9 @@ function Dashboard() {
               ? "บัญชีนี้ถูกปฏิเสธการสมัครเว็บ ติดต่อแอดมินหากคิดว่าผิดพลาด"
               : "สมัครแล้ว — ยังใช้พอร์ต ฝาก หรือถอนไม่ได้จนกว่าแอดมินยืนยันใน Telegram"}
           </p>
+          {card ? (
+            <UsernameEditor status={card.username} busy={busy} onSave={onSaveUsername} />
+          ) : null}
           {error ? <p className="error">{error}</p> : null}
           <button
             className="primary"
@@ -609,6 +701,7 @@ function Dashboard() {
             ออก
           </button>
         </div>
+        {card ? <UsernameEditor status={card.username} busy={busy} onSave={onSaveUsername} /> : null}
         <div className="kpi-strip">
           <div className="kpi">
             <span className="kpi-label">ทุน</span>

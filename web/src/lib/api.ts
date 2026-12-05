@@ -655,6 +655,27 @@ export const api = {
     }
     return data as { ok: boolean; partner_id?: string; approval_status?: string };
   },
+  partnerSetWebUsername: async (partnerId: string, username: string) => {
+    const resp = await fetch(
+      `/api/owner/partner/web-accounts/${encodeURIComponent(partnerId)}/username`,
+      {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ username }),
+      },
+    );
+    const text = await resp.text();
+    if (!resp.ok) {
+      throw new Error(errorMessage(text, resp.status));
+    }
+    return JSON.parse(text) as {
+      ok: boolean;
+      partner_id?: string;
+      username?: string;
+      change_count?: number;
+    };
+  },
   adminPartnerSettings: () => request<AdminPartnerSettings>("/api/admin/partner/settings"),
   adminPartnerCommands: () => request<{ rows: AdminWebCommand[] }>("/api/admin/partner/commands?limit=50"),
   adminPartnerCommand: (body: AdminCommandBody) =>
@@ -690,6 +711,8 @@ export type PartnerWebAccount = {
   approval_status: string;
   created_at_ms: number;
   ledger_name: string | null;
+  username_change_count?: number;
+  username_set_at_ms?: number | null;
 };
 
 export type PartnerOwnerOverview = {
