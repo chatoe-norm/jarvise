@@ -54,6 +54,9 @@ def test_epoch_migration_is_head_and_idempotent(tmp_path) -> None:
             assert table in names
             count = conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()
             assert count is not None and int(count[0]) == 0
+        epoch_cols = {row[1] for row in conn.execute("PRAGMA table_info(partner_epoch)")}
+        assert "cutover_event_id" in epoch_cols
+        assert "cutover_event_rowid" in epoch_cols
         for trigger in TRIGGERS:
             assert trigger in names
         assert migrate(conn) == []

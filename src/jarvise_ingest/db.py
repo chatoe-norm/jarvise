@@ -2674,6 +2674,7 @@ _PARTNER_LEDGER_EPOCH_SQL: tuple[str, ...] = (
         epoch_id INTEGER PRIMARY KEY AUTOINCREMENT,
         reset_id TEXT NOT NULL UNIQUE,
         cutover_event_rowid INTEGER NOT NULL,
+        cutover_event_id TEXT,
         cutover_at_ms INTEGER NOT NULL,
         applied_at_ms INTEGER NOT NULL,
         nav_seed TEXT NOT NULL,
