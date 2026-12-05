@@ -24,6 +24,7 @@ import {
 import { BANK_OPTIONS, buildKycFormText } from "./banks";
 import { MAX_DEPOSIT_THB_DEFAULT, canonicalThb } from "./depositAmount";
 import { PRIVACY_BODY, TERMS_BODY } from "./legal";
+import { cooldownRefreshDelay } from "./usernameCooldown";
 import {
   PROMPTPAY_PHONE_DISPLAY,
   promptpayQrSvg,
@@ -75,12 +76,37 @@ function UsernameEditor({
   status,
   busy,
   onSave,
+  onCooldownEnded,
 }: {
   status: UsernameStatus | undefined;
   busy: boolean;
   onSave: (name: string) => Promise<boolean>;
+  onCooldownEnded: () => void;
 }) {
   const [value, setValue] = useState("");
+  const fired = useRef<number | null>(null);
+  const endedRef = useRef(onCooldownEnded);
+  endedRef.current = onCooldownEnded;
+  useEffect(() => {
+    const until = status?.cooldown_until_ms ?? null;
+    if (cooldownRefreshDelay(status, Date.now()) == null || until == null || fired.current === until) {
+      return;
+    }
+    let timer = 0;
+    const arm = () => {
+      const left = cooldownRefreshDelay(status, Date.now());
+      if (left == null || fired.current === until) return;
+      if (left === 0) {
+        fired.current = until;
+        endedRef.current();
+        return;
+      }
+      // Re-arm inside the browser timer cap so a long cooldown still fires at expiry.
+      timer = window.setTimeout(arm, Math.min(left, 60 * 60 * 1000));
+    };
+    arm();
+    return () => window.clearTimeout(timer);
+  }, [status]);
   if (!status?.can_set) {
     const wait = status && status.remaining > 0 ? cooldownRemaining(status.cooldown_until_ms) : null;
     if (!wait) return null;
@@ -415,6 +441,16 @@ function Dashboard() {
     setCardReceivedAt(Date.now());
   }
 
+  function onCooldownEnded() {
+    refresh().catch((err: unknown) => {
+      if (err instanceof Error && err.message === "login_required") {
+        nav("/");
+        return;
+      }
+      setError(err instanceof Error ? err.message : "error");
+    });
+  }
+
   useEffect(() => {
     fetchMeta()
       .then((m) => setMeta(m))
@@ -646,7 +682,12 @@ function Dashboard() {
               : "สมัครแล้ว — ยังใช้พอร์ต ฝาก หรือถอนไม่ได้จนกว่าแอดมินยืนยันใน Telegram"}
           </p>
           {card ? (
-            <UsernameEditor status={card.username} busy={busy} onSave={onSaveUsername} />
+            <UsernameEditor
+              status={card.username}
+              busy={busy}
+              onSave={onSaveUsername}
+              onCooldownEnded={onCooldownEnded}
+            />
           ) : null}
           {error ? <p className="error">{error}</p> : null}
           {message ? <p className="ok">{message}</p> : null}
@@ -707,7 +748,14 @@ function Dashboard() {
             ออก
           </button>
         </div>
-        {card ? <UsernameEditor status={card.username} busy={busy} onSave={onSaveUsername} /> : null}
+        {card ? (
+          <UsernameEditor
+            status={card.username}
+            busy={busy}
+            onSave={onSaveUsername}
+            onCooldownEnded={onCooldownEnded}
+          />
+        ) : null}
         <div className="kpi-strip">
           <div className="kpi">
             <span className="kpi-label">ทุน</span>
