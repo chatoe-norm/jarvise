@@ -110,7 +110,7 @@ def test_upgrade_from_48_is_additive(tmp_path: Path) -> None:
     again = open_db(path)
     try:
         version = again.execute("PRAGMA user_version").fetchone()
-        assert version is not None and int(version[0]) == 49
+        assert version is not None and int(version[0]) == 50
         kept = again.execute("SELECT state FROM assist_quick_attempt WHERE attempt_id='keep-1'").fetchone()
         assert kept is not None and kept["state"] == "ABORTED"
         assert again.execute("SELECT COUNT(*) FROM assist_quick_lease").fetchone()[0] == 0

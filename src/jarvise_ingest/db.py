@@ -2668,6 +2668,30 @@ def _migrate_assist_quick_live_lease(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+_ASSIST_QUICK_LIVE_LEDGER_SQL: tuple[str, ...] = (
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_lease_no_delete
+BEFORE DELETE ON assist_quick_lease
+BEGIN SELECT RAISE(ABORT, 'lease rows are never deleted'); END""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_inert_setting (
+    key           TEXT NOT NULL PRIMARY KEY,
+    value         TEXT NOT NULL,
+    source        TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+)""",
+)
+
+
+def _migrate_assist_quick_live_ledger(conn: sqlite3.Connection) -> None:
+    """Quick ledger guards (migration 50). Additive and idempotent.
+
+    No-delete trigger on the symbol lease, and the hidden override table for
+    inert settings. ``CREATE ... IF NOT EXISTS`` via ``conn.execute`` only.
+    No ``executescript``, no ``ALTER`` of existing tables, and no data writes.
+    """
+    for statement in _ASSIST_QUICK_LIVE_LEDGER_SQL:
+        conn.execute(statement)
+
+
 # Ordered, numbered migrations. PRAGMA user_version records the last applied step so a
 # multi-step evolution runs exactly once per database. ``repair=True`` marks cheap,
 # idempotent additive steps (column sniff + ALTER ADD) that also re-run on every open so
@@ -2724,6 +2748,7 @@ MIGRATIONS: tuple[tuple[int, str, Any, bool], ...] = (
     (47, "partner_condition_settings", _migrate_partner_condition_settings, True),
     (48, "assist_quick_live_foundations", _migrate_assist_quick_live_foundations, True),
     (49, "assist_quick_live_lease", _migrate_assist_quick_live_lease, True),
+    (50, "assist_quick_live_ledger", _migrate_assist_quick_live_ledger, True),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 
