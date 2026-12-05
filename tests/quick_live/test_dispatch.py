@@ -17,10 +17,14 @@ from jarvise_assist.quick_live.fence import (
     load_fence_settings,
 )
 from jarvise_assist.quick_live.repo import (
+    AttemptSpec,
+    LeaseResult,
+    acquire_symbol_lease,
     adopt_late_order,
     consume_planned,
     ingest_outcome,
     leg_send_allowed,
+    planned_client_id,
     quick_symbol_busy,
     record_attempt,
     release_lease,
@@ -75,8 +79,6 @@ def _ready(tmp_path: Path):
     conn = connect(tmp_path)
     fp = arm(conn).account_fp or ""
     clock = Clock(1_000_000, 5_000_000)
-    from jarvise_assist.quick_live.repo import acquire_symbol_lease
-
     grant = acquire_symbol_lease(
         conn, "live", fp, "BTCUSDT", "entry-1", clock.wall, clock.mono, purpose="entry"
     )
@@ -922,5 +924,341 @@ def test_adopting_an_aborted_attempt_occupies_the_symbol(tmp_path: Path) -> None
         known_row = conn.execute("SELECT state FROM assist_quick_attempt WHERE attempt_id='ab-2'").fetchone()
         assert known_row["state"] == "ACCEPTED_NOT_TERMINAL"
         assert quick_symbol_busy(conn, "live", fp, "BTCUSDT") is True
+    finally:
+        conn.close()
+
+
+def test_unknown_or_accepted_entry_blocks_the_other_entry_leg(tmp_path: Path) -> None:
+    conn, fp, clock, _grant = _ready(tmp_path)
+    try:
+        market = _send(
+            conn,
+            fp,
+            clock,
+            attempt(account_fp=fp, attempt_id="mkt-1", client_order_id="cid-mkt"),
+            OutcomeView(not_found=True),
+        )
+        assert market.state == "UNKNOWN_HELD"
+        blocked = leg_send_allowed(conn, venue="live", account_fp=fp, symbol="BTCUSDT", leg="limit")
+        assert blocked.allowed is False and blocked.reason == "no_duplicate"
+        refused = record_attempt(
+            conn,
+            attempt(
+                account_fp=fp,
+                attempt_id="lim-btc",
+                client_order_id="cid-lim-btc",
+                leg="limit",
+            ),
+            signed=b"signed:limit",
+            signed_ts_ms=clock.wall,
+            recv_window_ms=5000,
+            now_wall_ms=clock.wall,
+            now_mono_ms=clock.mono,
+        )
+        assert refused.ok is False and refused.reason == "no_duplicate"
+        assert (
+            conn.execute("SELECT COUNT(*) FROM assist_quick_attempt WHERE attempt_id='lim-btc'").fetchone()[0]
+            == 0
+        )
+
+        eth = acquire_symbol_lease(
+            conn, "live", fp, "ETHUSDT", "entry-1", clock.wall, clock.mono, purpose="entry"
+        )
+        assert eth.ok
+        limit = _send(
+            conn,
+            fp,
+            clock,
+            attempt(
+                account_fp=fp,
+                attempt_id="lim-eth",
+                intent_id="intent-lim",
+                leg="limit",
+                client_order_id="cid-lim-eth",
+                symbol="ETHUSDT",
+            ),
+            OutcomeView(status="NEW"),
+        )
+        assert limit.state == "ACCEPTED_NOT_TERMINAL"
+        blocked_entry = leg_send_allowed(conn, venue="live", account_fp=fp, symbol="ETHUSDT", leg="entry")
+        assert blocked_entry.allowed is False and blocked_entry.reason == "not_terminal"
+
+        sol = acquire_symbol_lease(
+            conn, "live", fp, "SOLUSDT", "entry-1", clock.wall, clock.mono, purpose="entry"
+        )
+        assert sol.ok
+        filled = _send(
+            conn,
+            fp,
+            clock,
+            attempt(
+                account_fp=fp,
+                attempt_id="mkt-sol",
+                intent_id="intent-sol",
+                client_order_id="cid-sol",
+                symbol="SOLUSDT",
+            ),
+            OutcomeView(status="FILLED"),
+        )
+        assert filled.state == "TERMINAL"
+        allowed = leg_send_allowed(conn, venue="live", account_fp=fp, symbol="SOLUSDT", leg="limit")
+        assert allowed.allowed is True
+    finally:
+        conn.close()
+
+
+def test_cancel_records_with_a_target_and_rejects_without_one(tmp_path: Path) -> None:
+    conn, fp, clock, _grant = _ready(tmp_path)
+    try:
+        missing = record_attempt(
+            conn,
+            attempt(account_fp=fp, attempt_id="can-none", client_order_id="cid-can-none", leg="cancel"),
+            signed=b"signed:cancel",
+            signed_ts_ms=clock.wall,
+            recv_window_ms=5000,
+            now_wall_ms=clock.wall,
+            now_mono_ms=clock.mono,
+        )
+        assert missing.ok is False and missing.reason == "cancel_target"
+        assert (
+            conn.execute("SELECT COUNT(*) FROM assist_quick_attempt WHERE attempt_id='can-none'").fetchone()[
+                0
+            ]
+            == 0
+        )
+        recorded = record_attempt(
+            conn,
+            AttemptSpec(
+                attempt_id="can-1",
+                intent_id="intent-can",
+                venue="live",
+                account_fp=fp,
+                symbol="BTCUSDT",
+                leg="cancel",
+                leg_gen=0,
+                position_gen=0,
+                client_order_id="cid-can-1",
+                holder="entry-1",
+                epoch=1,
+                target_exchange_order_id="4242",
+            ),
+            signed=b"signed:cancel-1",
+            signed_ts_ms=clock.wall,
+            recv_window_ms=5000,
+            now_wall_ms=clock.wall,
+            now_mono_ms=clock.mono,
+        )
+        assert recorded.ok is True and recorded.reason == "recorded"
+        row = conn.execute(
+            """
+            SELECT state, exchange_order_id, target_client_order_id, target_exchange_order_id
+            FROM assist_quick_attempt WHERE attempt_id='can-1'
+            """
+        ).fetchone()
+        assert row["state"] == "RECORDED"
+        assert row["exchange_order_id"] is None
+        assert row["target_client_order_id"] is None
+        assert row["target_exchange_order_id"] == "4242"
+
+        eth = acquire_symbol_lease(
+            conn, "live", fp, "ETHUSDT", "entry-1", clock.wall, clock.mono, purpose="entry"
+        )
+        assert eth.ok
+        by_client = record_attempt(
+            conn,
+            AttemptSpec(
+                attempt_id="can-2",
+                intent_id="intent-can-2",
+                venue="live",
+                account_fp=fp,
+                symbol="ETHUSDT",
+                leg="cancel",
+                leg_gen=0,
+                position_gen=0,
+                client_order_id="cid-can-2",
+                holder="entry-1",
+                epoch=1,
+                target_client_order_id="cid-target",
+            ),
+            signed=b"signed:cancel-2",
+            signed_ts_ms=clock.wall,
+            recv_window_ms=5000,
+            now_wall_ms=clock.wall,
+            now_mono_ms=clock.mono,
+        )
+        assert by_client.ok is True
+        client_row = conn.execute(
+            """
+            SELECT exchange_order_id, target_client_order_id, target_exchange_order_id
+            FROM assist_quick_attempt WHERE attempt_id='can-2'
+            """
+        ).fetchone()
+        assert client_row["exchange_order_id"] is None
+        assert client_row["target_client_order_id"] == "cid-target"
+        assert client_row["target_exchange_order_id"] is None
+
+        adopted = adopt_late_order(
+            conn,
+            venue="live",
+            account_fp=fp,
+            symbol="BTCUSDT",
+            exchange_order_id="77",
+            algo=False,
+            intent_id="intent-can",
+            leg="cancel",
+            now_ms=clock.wall + 1,
+        )
+        assert adopted.ok is True and adopted.created is True
+        adopted_row = conn.execute(
+            """
+            SELECT exchange_order_id, target_exchange_order_id, state
+            FROM assist_quick_attempt WHERE attempt_id=?
+            """,
+            (adopted.attempt_id,),
+        ).fetchone()
+        assert adopted_row["exchange_order_id"] is None
+        assert adopted_row["target_exchange_order_id"] == "77"
+        again = adopt_late_order(
+            conn,
+            venue="live",
+            account_fp=fp,
+            symbol="BTCUSDT",
+            exchange_order_id="77",
+            algo=False,
+            intent_id="intent-can",
+            leg="cancel",
+            now_ms=clock.wall + 2,
+        )
+        assert again.created is False and again.attempt_id == adopted.attempt_id
+    finally:
+        conn.close()
+
+
+def test_takeover_between_persist_and_recheck_aborts_the_unsent_attempt(tmp_path: Path) -> None:
+    conn, fp, clock, grant = _ready(tmp_path)
+    try:
+        assert grant.expires_at_ms is not None
+        calls: list[bytes] = []
+        taken: list[LeaseResult] = []
+        promoted: list[str] = []
+
+        def on_persisted() -> None:
+            result = acquire_symbol_lease(
+                conn,
+                "live",
+                fp,
+                "BTCUSDT",
+                "guard-1",
+                grant.expires_at_ms,
+                clock.mono,
+                purpose="guard",
+            )
+            taken.append(result)
+            row = conn.execute(
+                "SELECT state FROM assist_quick_attempt WHERE attempt_id='attempt-1'"
+            ).fetchone()
+            promoted.append(str(row["state"]))
+
+        result = run_fenced_dispatch(
+            conn,
+            attempt(account_fp=fp),
+            build=lambda: b"body",
+            signer=lambda body: b"signed:" + body,
+            sender=lambda body: calls.append(body) or OutcomeView(status="NEW"),
+            signed_ts_ms=clock.wall,
+            recv_window_ms=5000,
+            wall_ms=clock.wall_ms,
+            mono_ms=clock.mono_ms,
+            on_persisted=on_persisted,
+        )
+        lease = taken[0]
+        assert lease.ok is True and lease.reason == "takeover"
+        assert lease.epoch is not None
+        assert promoted == ["UNKNOWN_HELD"]
+        assert result.sent is False and result.reason == "fence"
+        assert calls == []
+        final = conn.execute("SELECT state FROM assist_quick_attempt WHERE attempt_id='attempt-1'").fetchone()
+        assert final["state"] == "ABORTED"
+        assert quick_symbol_busy(conn, "live", fp, "BTCUSDT") is False
+        released = release_lease(
+            conn,
+            "live",
+            fp,
+            "BTCUSDT",
+            "guard-1",
+            lease.epoch,
+            grant.expires_at_ms,
+        )
+        assert released.ok
+        fresh = acquire_symbol_lease(
+            conn,
+            "live",
+            fp,
+            "BTCUSDT",
+            "entry-2",
+            grant.expires_at_ms,
+            clock.mono,
+            purpose="entry",
+        )
+        assert fresh.ok is True and fresh.reason == "acquire"
+    finally:
+        conn.close()
+
+
+def test_unused_planned_row_adopted_from_the_exchange_cannot_be_consumed(tmp_path: Path) -> None:
+    conn, fp, clock, _grant = _ready(tmp_path)
+    try:
+        recorded = _send(
+            conn,
+            fp,
+            clock,
+            attempt(account_fp=fp, intent_id="intent-late", client_order_id="cid-late"),
+            OutcomeView(status="FILLED"),
+            with_planned=True,
+        )
+        assert recorded.sent is True
+        sl0 = planned_client_id("intent-late", "sl0")
+        unknown = adopt_late_order(
+            conn,
+            venue="live",
+            account_fp=fp,
+            symbol="BTCUSDT",
+            exchange_order_id="55",
+            algo=False,
+            intent_id="intent-late",
+            leg="sl",
+            now_ms=clock.wall + 1,
+            client_order_id=sl0,
+        )
+        assert unknown.ok and unknown.attempt_id == "intent-late:sl0"
+        row = conn.execute(
+            "SELECT state, planned_used, exchange_order_id FROM assist_quick_attempt WHERE attempt_id='intent-late:sl0'"
+        ).fetchone()
+        assert row["state"] == "UNKNOWN_HELD" and int(row["planned_used"]) == 1
+        assert row["exchange_order_id"] == "55"
+        consumed = consume_planned(conn, "intent-late:sl0", clock.wall + 2)
+        assert consumed.send is False and consumed.reason == "not_unused"
+
+        sl1 = planned_client_id("intent-late", "sl1")
+        accepted = adopt_late_order(
+            conn,
+            venue="live",
+            account_fp=fp,
+            symbol="BTCUSDT",
+            exchange_order_id="56",
+            algo=False,
+            intent_id="intent-late",
+            leg="sl",
+            now_ms=clock.wall + 3,
+            client_order_id=sl1,
+            status="NEW",
+        )
+        assert accepted.ok and accepted.attempt_id == "intent-late:sl1"
+        other = conn.execute(
+            "SELECT state, planned_used FROM assist_quick_attempt WHERE attempt_id='intent-late:sl1'"
+        ).fetchone()
+        assert other["state"] == "ACCEPTED_NOT_TERMINAL" and int(other["planned_used"]) == 1
+        again = consume_planned(conn, "intent-late:sl1", clock.wall + 4)
+        assert again.send is False and again.reason == "not_unused"
     finally:
         conn.close()

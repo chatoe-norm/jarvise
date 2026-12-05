@@ -15,6 +15,14 @@ ACCEPTED_STATUSES: frozenset[str] = frozenset({"NEW", "PARTIALLY_FILLED"})
 UNKNOWN_CODES: frozenset[int] = frozenset({-1006, -1007})
 _LEGS: frozenset[str] = frozenset({"entry", "sl", "tp1", "tp2", "close", "limit", "cancel", "trim"})
 _IN_FLIGHT: frozenset[str] = frozenset({"RECORDED", "SENT"})
+ENTRY_LEGS: frozenset[str] = frozenset({"entry", "limit"})
+
+
+def family_legs(leg: str) -> frozenset[str]:
+    """Legs that share one in-flight slot. Market entry and limit entry are one family."""
+    if leg in ENTRY_LEGS:
+        return ENTRY_LEGS
+    return frozenset({leg})
 
 
 class DispatchOrderError(Exception):
@@ -172,16 +180,23 @@ def decide_leg_send(
 ) -> SendDecision:
     """Whether a new attempt for ``leg`` may be recorded.
 
+    ``entry`` and ``limit`` are one family (``ENTRY_LEGS``). ``states`` for
+    either leg is every attempt of both. An UNKNOWN_HELD, accepted-not-terminal,
+    RECORDED, or SENT attempt of one blocks the other. There is no duplicate
+    exception for that family. A terminal attempt does not block the next one.
+
     Entry and TP have no duplicate exception. A protective or close duplicate is
     allowed only while earlier attempts of that leg are UNKNOWN_HELD, and only
     inside the configured extra-send bound.
 
-    One UNKNOWN_HELD, RECORDED, or SENT cancel, trim, or limit blocks every
-    later send of that same leg on the symbol, whatever order it targets.
-    PR-2a leaves that over-block in place.
+    One UNKNOWN_HELD, RECORDED, or SENT cancel or trim blocks every later send
+    of that same leg on the symbol, whatever order it targets. PR-2a leaves
+    that over-block in place.
     """
     if leg not in _LEGS:
         return SendDecision(False, "leg")
+    if family_legs(leg) == ENTRY_LEGS:
+        return _decide_entry_family(states)
     unknown = sum(1 for state in states if state == "UNKNOWN_HELD")
     if any(state == "ACCEPTED_NOT_TERMINAL" or state in _IN_FLIGHT for state in states):
         return SendDecision(False, "not_terminal")
@@ -195,6 +210,15 @@ def decide_leg_send(
     if leg == "close":
         return _close_dup(close, extras, close_dup_max)
     return SendDecision(False, "no_duplicate")
+
+
+def _decide_entry_family(states: Sequence[str]) -> SendDecision:
+    """One in-flight slot for market entry and limit entry."""
+    if any(state == "ACCEPTED_NOT_TERMINAL" or state in _IN_FLIGHT for state in states):
+        return SendDecision(False, "not_terminal")
+    if any(state == "UNKNOWN_HELD" for state in states):
+        return SendDecision(False, "no_duplicate")
+    return SendDecision(True, "ok")
 
 
 def _close_dup(close: CloseDupInputs | None, extras: int, dup_max: int) -> SendDecision:

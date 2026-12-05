@@ -216,6 +216,20 @@ def test_replacement_and_duplicate_bounds() -> None:
     assert second_close.allowed is False and second_close.reason == "close_dup_max"
 
 
+def test_entry_and_limit_share_one_family() -> None:
+    from jarvise_assist.quick_live.fence import ENTRY_LEGS, family_legs
+
+    assert family_legs("entry") == family_legs("limit") == ENTRY_LEGS
+    unknown = decide_leg_send(
+        ["UNKNOWN_HELD"], leg="limit", close=None, protective_dup_max=1, close_dup_max=1
+    )
+    assert unknown.allowed is False and unknown.reason == "no_duplicate"
+    accepted = decide_leg_send(
+        ["ACCEPTED_NOT_TERMINAL"], leg="entry", close=None, protective_dup_max=1, close_dup_max=1
+    )
+    assert accepted.allowed is False and accepted.reason == "not_terminal"
+
+
 def test_store_exchange_id_prefix() -> None:
     assert store_exchange_id("12345", algo=False) == "12345"
     assert store_exchange_id("12345", algo=True) == "algo:12345"

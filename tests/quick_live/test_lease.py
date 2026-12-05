@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from dataclasses import replace
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from tests.quick_live.support import (
     LIVE_MAIN_FP,
     NEW_READ_FP,
     NEW_TRADE_FP,
+    READ_FP,
     TRADE_FP,
     Clock,
     arm,
@@ -22,6 +24,7 @@ from tests.quick_live.support import (
 
 from jarvise_assist.quick_live.fence import OutcomeView, lease_invariant_holds, load_fence_settings
 from jarvise_assist.quick_live.repo import (
+    LeaseResult,
     acquire_symbol_lease,
     confirm_rotation,
     quick_symbol_busy,
@@ -29,6 +32,7 @@ from jarvise_assist.quick_live.repo import (
     release_lease,
     renew_lease,
     run_fenced_dispatch,
+    set_account_label,
     set_intent_state,
     stamp_intent,
     transfer_lease_to_guard,
@@ -640,3 +644,205 @@ def test_confirm_rotation_requires_pending_flag(tmp_path: Path) -> None:
         assert fp
     finally:
         conn.close()
+
+
+def test_same_holder_entry_reacquire_refuses_while_the_symbol_is_busy(tmp_path: Path) -> None:
+    """A restarted entry worker resumes on the guard path, not a fresh entry acquire."""
+    conn = connect(tmp_path)
+    try:
+        fp = arm(conn).account_fp or ""
+        clock, grant = _grant(conn, fp)
+        assert grant.ok and grant.epoch == 1
+        set_intent_state(
+            conn,
+            intent_id="intent-open",
+            venue="live",
+            account_fp=fp,
+            symbol="BTCUSDT",
+            state="OPEN",
+            position_flat=False,
+            now_ms=clock.wall,
+        )
+        refused = acquire_symbol_lease(
+            conn,
+            "live",
+            fp,
+            "BTCUSDT",
+            "entry-1",
+            clock.wall + 10,
+            clock.mono + 10,
+            purpose="entry",
+        )
+        assert refused.ok is False and refused.reason == "busy"
+        held = conn.execute(
+            "SELECT epoch, holder_id FROM assist_quick_lease WHERE symbol='BTCUSDT'"
+        ).fetchone()
+        assert int(held["epoch"]) == 1 and held["holder_id"] == "entry-1"
+        resumed = acquire_symbol_lease(
+            conn,
+            "live",
+            fp,
+            "BTCUSDT",
+            "entry-1",
+            clock.wall + 11,
+            clock.mono + 11,
+            purpose="guard",
+        )
+        assert resumed.ok and resumed.reason == "reacquire" and resumed.epoch == 2
+
+        eth = acquire_symbol_lease(
+            conn, "live", fp, "ETHUSDT", "entry-1", clock.wall, clock.mono, purpose="entry"
+        )
+        assert eth.ok and eth.epoch == 1
+        unknown = run_fenced_dispatch(
+            conn,
+            attempt(account_fp=fp, attempt_id="eth-1", client_order_id="cid-eth", symbol="ETHUSDT"),
+            build=lambda: b"body",
+            signer=lambda body: b"signed:" + body,
+            sender=lambda _body: OutcomeView(not_found=True),
+            signed_ts_ms=clock.wall,
+            recv_window_ms=5000,
+            wall_ms=clock.wall_ms,
+            mono_ms=clock.mono_ms,
+        )
+        assert unknown.state == "UNKNOWN_HELD"
+        again = acquire_symbol_lease(
+            conn,
+            "live",
+            fp,
+            "ETHUSDT",
+            "entry-1",
+            clock.wall + 5,
+            clock.mono + 5,
+            purpose="entry",
+        )
+        assert again.ok is False and again.reason == "busy"
+        eth_epoch = conn.execute("SELECT epoch FROM assist_quick_lease WHERE symbol='ETHUSDT'").fetchone()
+        assert int(eth_epoch["epoch"]) == 1
+        assert quick_symbol_busy(conn, "live", fp, "ETHUSDT") is True
+    finally:
+        conn.close()
+
+
+def test_relabel_with_different_keys_reports_keys_unchanged(tmp_path: Path) -> None:
+    conn = connect(tmp_path)
+    try:
+        created = arm(conn)
+        assert created.reason == "created"
+        changed = set_account_label(
+            conn,
+            venue="live",
+            label="123456",
+            trade_key_fp=NEW_TRADE_FP,
+            read_key_fp=NEW_READ_FP,
+            now_ms=2_000,
+        )
+        assert changed.ok is True and changed.reason == "already_set_keys_unchanged"
+        row = conn.execute(
+            "SELECT trade_key_fp, read_key_fp, credential_era FROM assist_quick_account"
+        ).fetchone()
+        assert row["trade_key_fp"] == TRADE_FP
+        assert row["read_key_fp"] == READ_FP
+        assert int(row["credential_era"]) == 0
+        same = set_account_label(
+            conn,
+            venue="live",
+            label="123456",
+            trade_key_fp=TRADE_FP,
+            read_key_fp=READ_FP,
+            now_ms=3_000,
+        )
+        assert same.ok is True and same.reason == "already"
+    finally:
+        conn.close()
+
+
+def test_begin_immediate_serialises_two_acquires_of_one_symbol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "two.db"
+    setup = open_db(path)
+    fp = arm(setup).account_fp or ""
+    setup.close()
+    entered = threading.Event()
+    release = threading.Event()
+    ready_b = threading.Event()
+    go_b = threading.Event()
+    done_a = threading.Event()
+    done_b = threading.Event()
+    box: dict[str, LeaseResult] = {}
+    errors: dict[str, BaseException] = {}
+    state = {"held": False}
+
+    from jarvise_assist.quick_live import repo as quick_repo
+
+    real_event = quick_repo._event
+
+    def hold_first_acquire(conn: sqlite3.Connection, **kwargs: object) -> None:
+        hold = False
+        if kwargs.get("kind") == "acquire" and not state["held"]:
+            state["held"] = True
+            hold = True
+        real_event(conn, **kwargs)  # type: ignore[arg-type]
+        if hold:
+            entered.set()
+            assert release.wait(5)
+
+    monkeypatch.setattr(quick_repo, "_event", hold_first_acquire)
+
+    def run_b() -> None:
+        other = open_db(path)
+        ready_b.set()
+        assert go_b.wait(5)
+        try:
+            box["b"] = acquire_symbol_lease(
+                other, "live", fp, "BTCUSDT", "entry-b", 1_000_000, 5_000_000, purpose="entry"
+            )
+        except BaseException as exc:
+            errors["b"] = exc
+        finally:
+            other.close()
+            done_b.set()
+
+    def run_a() -> None:
+        first = open_db(path)
+        try:
+            box["a"] = acquire_symbol_lease(
+                first, "live", fp, "BTCUSDT", "entry-a", 1_000_000, 5_000_000, purpose="entry"
+            )
+        except BaseException as exc:
+            errors["a"] = exc
+        finally:
+            first.close()
+            done_a.set()
+
+    worker_b = threading.Thread(target=run_b)
+    worker_a = threading.Thread(target=run_a)
+    worker_b.start()
+    try:
+        assert ready_b.wait(5)
+        worker_a.start()
+        assert entered.wait(5)
+        go_b.set()
+        assert done_b.wait(0.4) is False
+        release.set()
+        assert done_a.wait(5)
+        assert done_b.wait(5)
+    finally:
+        release.set()
+        go_b.set()
+        worker_a.join(timeout=5)
+        worker_b.join(timeout=5)
+
+    assert errors == {}
+    first_result = box["a"]
+    second_result = box["b"]
+    assert first_result.ok is True and first_result.reason == "acquire" and first_result.epoch == 1
+    assert second_result.ok is False and second_result.reason == "held"
+    check = open_db(path)
+    try:
+        rows = check.execute("SELECT holder_id, epoch FROM assist_quick_lease").fetchall()
+        assert len(rows) == 1
+        assert rows[0]["holder_id"] == "entry-a" and int(rows[0]["epoch"]) == 1
+    finally:
+        check.close()
