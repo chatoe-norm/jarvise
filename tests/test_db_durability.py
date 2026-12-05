@@ -146,7 +146,8 @@ def test_repair_backfills_still_apply(tmp_path: Path) -> None:
 
 def test_migrations_are_numbered_and_idempotent(tmp_path: Path) -> None:
     versions = [v for v, _, _, _ in MIGRATIONS]
-    assert versions == list(range(1, len(MIGRATIONS) + 1))
+    # 50 and 51 belong to other branches (PR-2b, PR-B). migrate() walks the tuple.
+    assert versions == [*range(1, 50), 52]
     # Version-gated steps: derivatives/owner-flow rebuilds and legacy web auth invalidation.
     # Additive steps self-heal.
     assert [repair for _, _, _, repair in MIGRATIONS] == [
@@ -192,6 +193,7 @@ def test_migrations_are_numbered_and_idempotent(tmp_path: Path) -> None:
         True,
         True,
         False,
+        True,
         True,
         True,
         True,

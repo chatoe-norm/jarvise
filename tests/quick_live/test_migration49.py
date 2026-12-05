@@ -12,6 +12,7 @@ from tests.quick_live.support import Clock, arm, connect
 from jarvise_assist.quick_live.repo import acquire_symbol_lease
 from jarvise_ingest.db import (
     _ASSIST_QUICK_LIVE_LEASE_SQL,
+    SCHEMA_VERSION,
     _migrate_assist_quick_live_lease,
     open_db,
 )
@@ -110,7 +111,7 @@ def test_upgrade_from_48_is_additive(tmp_path: Path) -> None:
     again = open_db(path)
     try:
         version = again.execute("PRAGMA user_version").fetchone()
-        assert version is not None and int(version[0]) == 49
+        assert version is not None and int(version[0]) == SCHEMA_VERSION
         kept = again.execute("SELECT state FROM assist_quick_attempt WHERE attempt_id='keep-1'").fetchone()
         assert kept is not None and kept["state"] == "ABORTED"
         assert again.execute("SELECT COUNT(*) FROM assist_quick_lease").fetchone()[0] == 0
