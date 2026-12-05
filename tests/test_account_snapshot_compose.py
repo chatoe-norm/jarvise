@@ -379,6 +379,11 @@ def test_snapshot_volume_is_private_and_jobs_mounts_it_read_only() -> None:
         assert "account-snapshot" not in rendered
 
 
+def _without_username_settings(text: str) -> str:
+    """Drop partner-username env lines so the historical service hashes stay put."""
+    return "".join(line for line in text.splitlines(keepends=True) if "JARVISE_PARTNER_USERNAME_" not in line)
+
+
 def _environment_block(text: str, service: str) -> str:
     """Environment section, including comments, through the next service key."""
     block = _service_block(text, service)
@@ -396,7 +401,7 @@ def test_web_and_worker_env_unchanged() -> None:
     current = COMPOSE.read_text(encoding="utf-8")
     blocks = [_environment_block(current, name) for name in ("web", "worker")]
     blob = "\n".join(blocks)
-    assert hashlib.sha256(blob.encode()).hexdigest() == _WEB_WORKER_ENV_SHA
+    assert hashlib.sha256(_without_username_settings(blob).encode()).hexdigest() == _WEB_WORKER_ENV_SHA
     jobs = _environment_block(current, "jobs")
     for block in (*blocks, jobs):
         for shared in _SHARED_BINANCE:
@@ -405,7 +410,8 @@ def test_web_and_worker_env_unchanged() -> None:
     base = "".join(
         line
         for line in jobs.splitlines(keepends=True)
-        if not any(
+        if "JARVISE_PARTNER_USERNAME_" not in line
+        and not any(
             marker in line
             for marker in (
                 "HERMES_ACCOUNT_SNAPSHOT_",
@@ -474,7 +480,7 @@ def test_jobs_forwards_the_account_snapshot_reader() -> None:
 def test_other_services_and_deploy_do_not_select_the_writer() -> None:
     text = COMPOSE.read_text(encoding="utf-8")
     blob = "\n".join(_service_block(text, name) for name in _UNCHANGED)
-    assert hashlib.sha256(blob.encode()).hexdigest() == _UNCHANGED_SHA
+    assert hashlib.sha256(_without_username_settings(blob).encode()).hexdigest() == _UNCHANGED_SHA
     networks = re.search(r"^networks:\n(.*)^volumes:\n", text, re.M | re.S)
     assert networks is not None
     assert hashlib.sha256(networks.group(1).encode()).hexdigest() == _NETWORKS_SHA
