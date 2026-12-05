@@ -480,7 +480,7 @@ def test_migration_32_keeps_existing_fees(tmp_path: Path) -> None:
     conn.close()
 
     conn = open_db(path)
-    assert SCHEMA_VERSION == 48
+    assert SCHEMA_VERSION == 49
     assert schema_version(conn) == SCHEMA_VERSION
     row = conn.execute(
         "SELECT commission_usdt, funding_usdt, exit_source, atr_at_entry FROM assist_real_trade"

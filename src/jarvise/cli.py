@@ -13,6 +13,7 @@ from jarvise import __version__
 from jarvise import config as store
 from jarvise.charts import analytics_db_path, export_candle_graphs
 from jarvise_assist.explore import run_explore_cli
+from jarvise_assist.quick_live.cli import register_quick_account
 from jarvise_exchange.cli import exchange_app
 from jarvise_ingest.db_cli import db_app
 from jarvise_ingest.universe_cli import universe_app
@@ -519,6 +520,7 @@ assist_app = typer.Typer(
     pretty_exceptions_show_locals=False,
 )
 app.add_typer(assist_app, name="assist")
+register_quick_account(assist_app)
 
 
 @assist_app.command("explore")

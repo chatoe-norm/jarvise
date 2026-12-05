@@ -110,7 +110,19 @@ def test_quick_execute_enabled_unchanged(
 
 
 def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> None:
-    assert [entry.key for entry in INERT_REGISTRY] == ["quick_db_busy_ms"]
+    assert [entry.key for entry in INERT_REGISTRY] == [
+        "quick_db_busy_ms",
+        "quick_guard_lease_s",
+        "quick_lease_renew_s",
+        "quick_dispatch_valid_ms",
+        "quick_fence_margin_ms",
+        "quick_takeover_budget_s",
+        "quick_protective_dup_max",
+        "quick_close_dup_max",
+        "quick_unknown_poll_s",
+        "quick_unknown_alert_s",
+        "quick_reject_codes",
+    ]
     entry = INERT_REGISTRY[0]
     assert entry.alias == "dbbusy"
     assert entry.default == 3000
@@ -231,18 +243,36 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "src/jarvise_assist/quick_execute.py",
     ):
         text = (root / rel).read_text(encoding="utf-8")
-        assert "quick_db_busy_ms" not in text
-        assert "dbbusy" not in text
+        for item in INERT_REGISTRY:
+            assert item.key not in text
+            assert item.alias not in text
         assert "parse_quick_execute_mode" not in text
         assert "jarvise_assist.quick_live" not in text
 
 
 def test_existing_src_does_not_import_quick_live() -> None:
     root = Path(__file__).resolve().parents[2] / "src"
+    allowed = root / "jarvise" / "cli.py"
     for path in root.rglob("*.py"):
         if "quick_live" in path.parts:
             continue
         text = path.read_text(encoding="utf-8")
+        if path == allowed:
+            assert text.count("jarvise_assist.quick_live") == 1
+            assert "from jarvise_assist.quick_live.cli import register_quick_account" in text
+            assert "quick_live.repo" not in text
+            continue
         assert "jarvise_assist.quick_live" not in text, path
         assert "import quick_live" not in text, path
         assert "parse_quick_execute_mode" not in text, path
+
+
+def test_main_paths_do_not_import_quick_repo() -> None:
+    root = Path(__file__).resolve().parents[2] / "src" / "jarvise_assist"
+    for name in ("execute.py", "watch.py", "store.py", "quick_execute.py"):
+        text = (root / name).read_text(encoding="utf-8")
+        assert "quick_live" not in text, name
+        assert "acquire_symbol_lease" not in text, name
+    store = (root / "store.py").read_text(encoding="utf-8")
+    assert "def claim_exec_intent_for_recovery(" in store
+    assert "def renew_exec_recovery_lease(" in store

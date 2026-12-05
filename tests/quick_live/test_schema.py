@@ -364,11 +364,13 @@ def _apply_through(conn: sqlite3.Connection, stop_before: int) -> None:
     conn.commit()
 
 
-def test_fresh_migration_is_48_and_idempotent(tmp_path: Path) -> None:
-    assert MIGRATIONS[-1][0] == 48
-    assert MIGRATIONS[-1][1] == "assist_quick_live_foundations"
+def test_fresh_migration_is_49_and_idempotent(tmp_path: Path) -> None:
+    assert MIGRATIONS[-2][0] == 48
+    assert MIGRATIONS[-2][1] == "assist_quick_live_foundations"
+    assert MIGRATIONS[-1][0] == 49
+    assert MIGRATIONS[-1][1] == "assist_quick_live_lease"
     assert MIGRATIONS[-1][3] is True
-    assert SCHEMA_VERSION == MIGRATIONS[-1][0] == 48
+    assert SCHEMA_VERSION == MIGRATIONS[-1][0] == 49
     source = inspect.getsource(_migrate_assist_quick_live_foundations)
     assert ".executescript(" not in source
     blob = "\n".join(_ASSIST_QUICK_LIVE_FOUNDATIONS_SQL)
@@ -381,14 +383,14 @@ def test_fresh_migration_is_48_and_idempotent(tmp_path: Path) -> None:
 
     conn = open_db(tmp_path / "fresh.db")
     try:
-        assert schema_version(conn) == 48
+        assert schema_version(conn) == 49
         names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         for table in NEW_TABLES:
             assert table in names
             count = conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()
             assert count is not None and count[0] == 0
         assert migrate(conn) == []
-        assert schema_version(conn) == 48
+        assert schema_version(conn) == 49
     finally:
         conn.close()
 
@@ -403,8 +405,11 @@ def test_upgrade_from_47_leaves_existing_objects(tmp_path: Path) -> None:
             assert table not in before
         before_info = {name: _columns(conn, name) for name, spec in before.items() if spec[0] == "table"}
         applied = migrate(conn)
-        assert applied == ["48:assist_quick_live_foundations"]
-        assert schema_version(conn) == 48
+        assert applied == [
+            "48:assist_quick_live_foundations",
+            "49:assist_quick_live_lease",
+        ]
+        assert schema_version(conn) == 49
         after = _master(conn)
         for name, spec in before.items():
             assert after[name] == spec, name
