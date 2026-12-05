@@ -1072,6 +1072,194 @@ def assist_partner_record_owner_tx(
     _echo(payload, _code(payload))
 
 
+_PARTNER_RESET_EXIT_2 = frozenset(
+    {
+        "bad_reset_id",
+        "bad_seed",
+        "bad_account_value",
+        "bad_args",
+        "schema_mismatch",
+        "db_error",
+    }
+)
+
+
+@assist_app.command("partner-reset")
+def assist_partner_reset(
+    db: Annotated[Path, typer.Option("--db", help="SQLite file. Required; no default and no env fallback.")],
+    reset_id: Annotated[str, typer.Option("--reset-id", help="Id of this fresh start.")],
+    seed: Annotated[
+        list[str] | None,
+        typer.Option("--seed", help="partner id or unique name = USDT. Repeatable."),
+    ] = None,
+    retire: Annotated[
+        list[str] | None,
+        typer.Option("--retire", help="Partner id or unique name to close. Repeatable."),
+    ] = None,
+    retire_default: Annotated[
+        bool,
+        typer.Option("--retire-default", help="Also close active non-admin partners with no web account."),
+    ] = False,
+    admin_remainder: Annotated[
+        bool,
+        typer.Option("--admin-remainder", help="Admin seed is V minus the other seeds."),
+    ] = False,
+    account_value: Annotated[
+        str | None,
+        typer.Option("--account-value", help="V override. Must match the live read within tolerance."),
+    ] = None,
+    cutover_at: Annotated[
+        int | None,
+        typer.Option("--cutover-at", help="Cutover time in epoch ms. Default is now."),
+    ] = None,
+    cancel_pending: Annotated[
+        bool,
+        typer.Option("--cancel-pending", help="Cancel live pending requests inside the reset."),
+    ] = False,
+    allow_no_kyc: Annotated[
+        bool,
+        typer.Option("--allow-no-kyc", help="Seed a partner with no saved KYC and no prior deposit."),
+    ] = False,
+    do_apply: Annotated[bool, typer.Option("--apply", help="Write the reset. Default is dry-run.")] = False,
+    confirm: Annotated[
+        str | None, typer.Option("--confirm", help="Exact phrase printed by the dry-run.")
+    ] = None,
+    reason: Annotated[
+        str | None, typer.Option("--reason", help="Owner reason stored on the decision log.")
+    ] = None,
+    backup_dir: Annotated[
+        Path | None,
+        typer.Option("--backup-dir", help="Directory for the pre-apply backup. Default is under the DB."),
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Print the preview or result as JSON.")] = False,
+) -> None:
+    """Fresh-start the partner ledger. Dry-run unless ``--apply``.
+
+    Exit 0 ok, 1 refused, 2 bad input / db / schema, 3 already applied (same id and inputs).
+    """
+    import sqlite3
+    import time
+
+    from jarvise_assist.futures import build_futures_client
+    from jarvise_assist.partner_epoch import backup_dir_for, reason_min_chars
+    from jarvise_assist.partner_reset import apply_reset, create_backup, preview_reset
+    from jarvise_ingest.db import SCHEMA_VERSION, open_db
+    from jarvise_ingest.universe_cli import connect_readonly
+
+    mode = "apply" if do_apply else "dry-run"
+
+    def _echo(payload: dict[str, Any], code: int) -> None:
+        if json_output:
+            typer.echo(json.dumps(payload, ensure_ascii=False))
+        elif payload.get("ok") and payload.get("confirm_phrase"):
+            typer.echo(str(payload["confirm_phrase"]))
+        elif payload.get("ok"):
+            typer.echo(str(payload.get("reason") or "ok"))
+        else:
+            typer.echo(str(payload.get("reason") or "refused"), err=True)
+        raise typer.Exit(code=code)
+
+    def _code(payload: dict[str, Any]) -> int:
+        if payload.get("ok"):
+            return 0
+        reason_code = str(payload.get("reason") or "")
+        if reason_code == "already_applied":
+            return 3
+        if reason_code in _PARTNER_RESET_EXIT_2:
+            return 2
+        return 1
+
+    if not db.is_file():
+        typer.echo("analytics db missing", err=True)
+        raise typer.Exit(code=2)
+    try:
+        probe = connect_readonly(db)
+        try:
+            user_version = int(probe.execute("PRAGMA user_version").fetchone()[0] or 0)
+        finally:
+            probe.close()
+    except sqlite3.Error:
+        _echo({"ok": False, "reason": "db_error", "mode": mode}, 2)
+        return
+    if user_version != SCHEMA_VERSION:
+        typer.echo(f"schema mismatch: user_version={user_version} expected={SCHEMA_VERSION}", err=True)
+        raise typer.Exit(code=2)
+
+    now_ms = int(time.time() * 1000)
+    client = build_futures_client()
+    seeds = list(seed or [])
+    retires = list(retire or [])
+    try:
+        preview_conn = connect_readonly(db)
+        preview_conn.row_factory = sqlite3.Row
+        try:
+            preview = preview_reset(
+                preview_conn,
+                reset_id=reset_id,
+                seeds=seeds,
+                retires=retires,
+                retire_default=retire_default,
+                admin_remainder=admin_remainder,
+                account_value=account_value,
+                cutover_at_ms=cutover_at,
+                cancel_pending=cancel_pending,
+                allow_no_kyc=allow_no_kyc,
+                reason=reason,
+                now_ms=now_ms,
+                client=client,
+            )
+        finally:
+            preview_conn.close()
+    except sqlite3.Error:
+        _echo({"ok": False, "reason": "db_error", "mode": mode}, 2)
+        return
+    if not do_apply:
+        _echo(preview, _code(preview))
+        return
+    if not preview.get("ok"):
+        _echo(preview, _code(preview))
+        return
+    if len((reason or "").strip()) < reason_min_chars():
+        _echo({"ok": False, "reason": "reason_too_short", "mode": mode}, 1)
+        return
+    phrase = str(preview.get("confirm_phrase") or "")
+    if confirm is None or str(confirm) != phrase:
+        _echo({"ok": False, "reason": "bad_confirm", "mode": mode, "confirm_phrase": phrase}, 1)
+        return
+    dest = backup_dir if backup_dir is not None else backup_dir_for(db)
+    backup = create_backup(db, dest, reset_id, now_ms=now_ms)
+    if not backup.get("ok"):
+        _echo({**backup, "mode": mode}, 1)
+        return
+    try:
+        conn = open_db(db)
+        try:
+            payload = apply_reset(
+                conn,
+                reset_id=reset_id,
+                seeds=seeds,
+                retires=retires,
+                retire_default=retire_default,
+                admin_remainder=admin_remainder,
+                account_value=account_value,
+                cutover_at_ms=cutover_at,
+                cancel_pending=cancel_pending,
+                allow_no_kyc=allow_no_kyc,
+                reason=reason,
+                confirm=confirm,
+                now_ms=now_ms,
+                client=client,
+                backup_path=Path(str(backup["path"])),
+            )
+        except sqlite3.Error:
+            payload = {"ok": False, "reason": "db_error", "mode": "apply"}
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        payload = {"ok": False, "reason": "db_error", "mode": "apply"}
+    _echo(payload, _code(payload))
+
+
 report_app = typer.Typer(help="Read-only owner reports. No orders.")
 app.add_typer(report_app, name="report")
 
