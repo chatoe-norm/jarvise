@@ -12,6 +12,7 @@ from jarvise_assist.quick import get_quick_settings, write_quick_settings
 from jarvise_assist.quick_config import (
     QUICK_CONFIG,
     Advice,
+    _parse_hhmm,
     canonical_string,
     effective_quick_values,
     get_quick_config,
@@ -57,25 +58,30 @@ def test_parse_bound_edges(key: str, ok: str, bad: str) -> None:
     assert v2 is None and err2 is not None and "ขอบเขต" in err2
 
 
-def test_parse_presets_and_night() -> None:
+def test_parse_presets_and_hhmm() -> None:
     v, err = parse_value("quick_stop_presets", "0.3,0.5,1")
     assert err is None and v == (Decimal("0.3"), Decimal("0.5"), Decimal("1"))
     _, err = parse_value("quick_stop_presets", "0.3,0.5,1,1.5,2")
     assert err is not None
     _, err = parse_value("quick_stop_presets", "1,0.5")
     assert err is not None
-    v, err = parse_value("quick_night_start", "23:30")
-    assert v == "23:30" and err is None
+    # hhmm stays for a later day-reset clock. No registry key uses it yet.
+    assert _parse_hhmm("23:30") == "23:30"
+    assert _parse_hhmm("2330") == "23:30"
+    assert _parse_hhmm("7:05") == "07:05"
+    assert _parse_hhmm("24:00") is None
+    for key in ("nightstart", "nightend", "autobe", "quick_night_start", "quick_auto_be_time"):
+        parsed, err = parse_value(key, "23:30")
+        assert parsed is None and err is not None and "ไม่รู้จัก" in err
 
 
-def test_night_window_on_write(tmp_path: Path) -> None:
+def test_removed_night_keys_unknown(tmp_path: Path) -> None:
     conn = open_db(tmp_path / "night.db")
-    set_quick_config(conn, "quick_night_start", "20:00", source="t", now_ms=1)
-    set_quick_config(conn, "quick_night_end", "08:00", source="t", now_ms=2)  # 12h
-    with pytest.raises(ValueError, match="12"):
-        set_quick_config(conn, "quick_night_end", "08:30", source="t", now_ms=3)
-    with pytest.raises(ValueError, match="เท่า"):
-        set_quick_config(conn, "quick_night_end", "20:00", source="t", now_ms=4)
+    for key in ("quick_night_start", "quick_night_end", "quick_auto_be_time", "nightstart", "autobe"):
+        with pytest.raises(ValueError, match="unknown"):
+            set_quick_config(conn, key, "23:30", source="t", now_ms=1)
+    with pytest.raises(ValueError, match="unknown"):
+        reset_quick_config(conn, "nightstart", source="t", now_ms=2)
     conn.close()
 
 
@@ -304,16 +310,17 @@ def test_reset_key_and_all(tmp_path: Path) -> None:
     conn.close()
 
 
-def test_reset_all_validates_final_night_pair(tmp_path: Path) -> None:
-    """01:00–12:00 → reset-all must not fail on intermediate 23:30–12:00 (#5)."""
+def test_reset_all_without_night_pair(tmp_path: Path) -> None:
+    """Reset-all no longer special-cases a night window."""
     conn = open_db(tmp_path / "night_reset.db")
-    set_quick_config(conn, "quick_night_start", "01:00", source="t", now_ms=1)
-    set_quick_config(conn, "quick_night_end", "12:00", source="t", now_ms=2)
-    changes = reset_quick_config(conn, "all", source="reset_all", now_ms=3)
-    assert any(c[0] == "quick_night_start" for c in changes)
+    set_quick_config(conn, "quick_confirm_ttl_s", "90", source="t", now_ms=1)
+    changes = reset_quick_config(conn, "all", source="reset_all", now_ms=2)
+    assert any(c[0] == "quick_confirm_ttl_s" for c in changes)
     view = get_quick_config(conn)
-    assert view.values["quick_night_start"] == "23:30"
-    assert view.values["quick_night_end"] == "07:30"
+    assert "quick_night_start" not in view.values
+    assert "quick_night_end" not in view.values
+    assert "quick_auto_be_time" not in view.values
+    assert view.values["quick_confirm_ttl_s"] == 30
     conn.close()
 
 
@@ -408,17 +415,7 @@ def test_advice_rules() -> None:
         main=Decimal("1"),
         expect_substr="ไม่มีวันเตือน",
     )
-    # 13 night
-    _advice_case(
-        change={"quick_night_start": "01:00", "quick_night_end": "03:00"},
-        expect_substr="ช่วงคืนสั้น",
-    )
-    _advice_case(
-        change={"quick_auto_be_time": "22:00"},
-        expect_substr="autobe",
-        fix=("quick_auto_be_time", "night"),
-    )
-    # 14–18
+    # 13–17 (night / autobe advice removed)
     _advice_case(change={"quick_confirm_ttl_s": 90}, expect_substr="TTL")
     _advice_case(change={"quick_chase_r": Decimal("0.6")}, expect_substr="chase สูง")
     _advice_case(change={"quick_max_fee_r": Decimal("0.6")}, expect_substr="fee กิน")
