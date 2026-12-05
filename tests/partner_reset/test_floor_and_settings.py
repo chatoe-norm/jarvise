@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import re
 import subprocess
 from decimal import Decimal
 from pathlib import Path
+
+import pytest
 
 from jarvise_assist import partner_epoch as pe
 
@@ -23,15 +26,31 @@ LOCKED = (
 
 
 def test_partner_event_reads_are_marked() -> None:
+    """The marker sits on the query's own SQL string, not on an earlier comment."""
     missing: list[str] = []
     for path in (ROOT / "src").rglob("*.py"):
-        lines = path.read_text(encoding="utf-8").splitlines()
-        for index, line in enumerate(lines):
-            if not QUERY.search(line):
+        text = path.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        tree = ast.parse(text)
+        covered: set[int] = set()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
                 continue
-            window = "\n".join(lines[max(0, index - 15) : index + 1])
-            if not any(marker in window for marker in MARKERS):
-                missing.append(f"{path.relative_to(ROOT)}:{index + 1}:{line.strip()}")
+            if QUERY.search(node.value) is None:
+                continue
+            start = node.lineno - 1
+            end = node.end_lineno or node.lineno
+            segment = "\n".join(lines[start:end])
+            if not any(marker in segment for marker in MARKERS):
+                missing.append(f"{path.relative_to(ROOT)}:{node.lineno}")
+                continue
+            covered.update(range(start, end))
+        for index, line in enumerate(lines):
+            if index in covered or QUERY.search(line) is None:
+                continue
+            if any(marker in line for marker in MARKERS):
+                continue
+            missing.append(f"{path.relative_to(ROOT)}:{index + 1}:{line.strip()}")
     assert missing == []
 
 
@@ -71,10 +90,17 @@ def test_settings_defaults_and_bounds(monkeypatch) -> None:
     assert pe.reason_min_chars() == 10
     assert pe.retire_name_suffix() == "-closed"
     assert pe.retire_name_max_len() == 24
-    monkeypatch.setenv(pe.NAV_SEED_ENV, "999")
+    monkeypatch.setenv(pe.NAV_SEED_ENV, "2.5")
+    assert pe.nav_seed() == Decimal("2.5")
+    monkeypatch.setenv(pe.NAV_SEED_ENV, "0.01")
+    assert pe.nav_seed() == Decimal("0.01")
+    monkeypatch.setenv(pe.NAV_SEED_ENV, "100")
     assert pe.nav_seed() == Decimal("100")
-    monkeypatch.setenv(pe.NAV_SEED_ENV, "nope")
-    assert pe.nav_seed() == Decimal("1.00")
+    for bad in ("999", "0.001", "nope", "NaN", "Infinity"):
+        monkeypatch.setenv(pe.NAV_SEED_ENV, bad)
+        with pytest.raises(pe.NavSeedError):
+            pe.nav_seed()
+    monkeypatch.delenv(pe.NAV_SEED_ENV, raising=False)
     monkeypatch.setenv(pe.TOLERANCE_ENV, "-3")
     assert pe.tolerance_usdt() == Decimal("0")
     monkeypatch.setenv(pe.RETIRE_MAX_LEN_ENV, "3")

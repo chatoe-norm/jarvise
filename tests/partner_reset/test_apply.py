@@ -244,13 +244,14 @@ def test_retire_refusals(tmp_path: Path) -> None:
                 created_at_ms, expires_at_ms, decided_at_ms, source
             ) VALUES ('pr_due', ?, 'close', 'confirmed', 'due', 1000000, 1, 2, 2, 'admin')
             """,
-            (web,),
+            (plain,),
         )
         conn.commit()
         assert (
-            run_apply(conn, path, client, reset_id="f", seeds=["Admin=1000"], retires=[web])["reason"]
-            == "payouts_due"
+            run_apply(conn, path, client, reset_id="f", seeds=["Admin=1000"], retires=[plain])["reason"]
+            == "retire_payout_due"
         )
+        assert run_apply(conn, path, client, reset_id="g", seeds=["Admin=1000"])["reason"] == "payouts_due"
     finally:
         conn.close()
 
@@ -430,7 +431,7 @@ def test_failpoint_and_lock_roll_back(tmp_path: Path) -> None:
             client=_client(),
             backup_path=Path(str(made["path"])),
             cutover_at_ms=CUTOVER,
-            fail_after="seed_events",
+            _fail_after="seed_events",
         )
         assert failed["reason"] == "aborted"
         assert conn.execute("SELECT COUNT(*) FROM partner_epoch").fetchone()[0] == 0

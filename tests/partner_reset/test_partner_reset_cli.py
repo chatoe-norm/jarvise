@@ -57,6 +57,7 @@ def test_dry_run_is_readonly_and_apply_exits(tmp_path: Path, monkeypatch) -> Non
     assert dry.exit_code == 0, dry.output
     payload = json.loads(dry.stdout)
     assert payload["confirm_phrase"] == "RESET PARTNER LEDGER cli 1000 RETIRE 1"
+    assert payload["nav_seed"] == "1.00"
     assert opened
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before
     assert not (path.parent / "backups").exists()

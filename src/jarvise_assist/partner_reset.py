@@ -39,22 +39,20 @@ CONFIRM_PREFIX = "RESET PARTNER LEDGER"
 _MICRO = Decimal("0.000001")
 _UNIT = Decimal("0.00000001")
 _HOUR_MS = 3_600_000
-_COUNT_TABLES = (
+# Ledger tables only. Web session rows change on login and must not fail the
+# backup match. Never count partner_kyc*.
+_LEDGER_COUNT_TABLES = (
     "partner",
     "partner_event",
     "partner_request",
+    "partner_payout_fx",
+    "partner_usdt_carry",
     "partner_epoch",
     "partner_epoch_partner",
     "partner_epoch_request",
-    "partner_web_account",
-    "partner_web_session",
-    "partner_web_passkey",
-    "partner_web_acceptance",
-    "partner_web_challenge",
-    "partner_web_commands",
-    "partner_payout_fx",
-    "partner_usdt_carry",
+    "owner_decision_log",
 )
+_HASH_CHUNK = 1024 * 1024
 
 
 class _Failpoint(Exception):
@@ -301,6 +299,21 @@ def _live_value(client: Any, *, now_ms: int) -> tuple[AccountValue | None, dict[
     return read, None
 
 
+def _external_snapshot(
+    client: Any, *, now_ms: int, mode: str
+) -> tuple[AccountValue | None, list[Any] | None, dict[str, Any] | None]:
+    """Account value, flatness, and open orders. Call this before ``BEGIN IMMEDIATE``."""
+    live, err = _live_value(client, now_ms=int(now_ms))
+    if err is not None or live is None:
+        refusal = err if err is not None else _no(mode, "value_unreadable")
+        refusal["mode"] = mode
+        return None, None, refusal
+    orders = _open_orders(client)
+    if orders is None and pe.require_flat():
+        return None, None, _no(mode, "orders_unreadable")
+    return live, orders, None
+
+
 def _existing_epoch(conn: sqlite3.Connection, reset_id: str) -> sqlite3.Row | None:
     if not pe._table_exists(conn, "partner_epoch"):
         return None
@@ -308,6 +321,14 @@ def _existing_epoch(conn: sqlite3.Connection, reset_id: str) -> sqlite3.Row | No
         "SELECT reset_id, inputs_digest, applied_at_ms FROM partner_epoch WHERE reset_id = ?",
         (reset_id,),
     ).fetchone()
+
+
+def _nav_refusal(mode: str) -> dict[str, Any] | None:
+    try:
+        pe.nav_seed()
+    except pe.NavSeedError:
+        return _no(mode, "bad_nav_seed")
+    return None
 
 
 def _schema_refusal(conn: sqlite3.Connection, mode: str) -> dict[str, Any] | None:
@@ -383,25 +404,36 @@ def _evaluate(  # noqa: PLR0911 — each return is a distinct refusal the CLI ma
     client: Any,
     digest: str,
     reason: str | None,
+    live: AccountValue | None = None,
+    orders: list[Any] | None = None,
+    include_pre_init: bool = True,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     mode = "dry-run"
     if cutover_at_ms is not None and int(cutover_at_ms) > int(now_ms):
         return None, _no(mode, "cutover_in_future")
+    if cutover_at_ms is not None:
+        latest_cutover = pe.epoch_start_ms(conn)
+        if latest_cutover is not None and int(cutover_at_ms) < int(latest_cutover):
+            return None, _no(mode, "cutover_before_epoch")
     cutover = int(now_ms) if cutover_at_ms is None else int(cutover_at_ms)
     allow = effective_allow_no_kyc(allow_no_kyc)
     tolerance = pe.tolerance_usdt()
-    nav = pe.nav_seed()
+    try:
+        nav = pe.nav_seed()
+    except pe.NavSeedError:
+        return None, _no(mode, "bad_nav_seed")
 
-    live, live_err = _live_value(client, now_ms=now_ms)
-    if live_err is not None or live is None:
-        return None, live_err if live_err is not None else _no(mode, "value_unreadable")
+    if live is None:
+        live, live_err = _live_value(client, now_ms=now_ms)
+        if live_err is not None or live is None:
+            return None, live_err if live_err is not None else _no(mode, "value_unreadable")
     if pe.require_flat() and int(live.open_positions) > 0:
         return None, _no(mode, "wallet_not_flat")
     if pe.require_flat():
-        orders = _open_orders(client)
-        if orders is None:
+        open_orders = orders if orders is not None else _open_orders(client)
+        if open_orders is None:
             return None, _no(mode, "orders_unreadable")
-        if orders:
+        if open_orders:
             return None, _no(mode, "orders_open")
     used = _coerce_value(live.value, tolerance)
     if used is None or used <= 0:
@@ -414,8 +446,6 @@ def _evaluate(  # noqa: PLR0911 — each return is a distinct refusal the CLI ma
         used = typed
         source = "override"
 
-    if ps.payouts_due_total(conn) != 0:
-        return None, _no(mode, "payouts_due")
     for partner in ps.list_partners(conn):
         if fx.carry_balance(conn, str(partner["id"])) != 0:
             return None, _no(mode, "carry_outstanding", partner_id=str(partner["id"]))
@@ -458,6 +488,9 @@ def _evaluate(  # noqa: PLR0911 — each return is a distinct refusal the CLI ma
         if due is not None:
             return None, _no(mode, "retire_payout_due", partner_id=pid)
         retire_rows.append(row)
+
+    if ps.payouts_due_total(conn) != 0:
+        return None, _no(mode, "payouts_due")
 
     seed_rows: list[tuple[sqlite3.Row, Decimal]] = []
     seen_seed: set[str] = set()
@@ -617,7 +650,9 @@ def _evaluate(  # noqa: PLR0911 — each return is a distinct refusal the CLI ma
         "cancel_request_ids": [str(row["id"]) for row in cancel_rows],
         "partners": partner_view,
         "settings": pe.settings_snapshot(allow_no_kyc=allow),
-        "pre_init_ignored": _pre_init_count(client, cutover_at_ms=cutover, now_ms=now_ms),
+        "pre_init_ignored": (
+            _pre_init_count(client, cutover_at_ms=cutover, now_ms=now_ms) if include_pre_init else None
+        ),
         "reason": (reason or "").strip(),
         "restart_join_clock": pe.restart_join_clock(),
     }
@@ -671,6 +706,9 @@ def preview_reset(
     schema_err = _schema_refusal(conn, mode)
     if schema_err is not None:
         return schema_err
+    nav_err = _nav_refusal(mode)
+    if nav_err is not None:
+        return nav_err
     parsed, err = _parse_inputs(
         reset_id=reset_id,
         seeds=seeds,
@@ -716,9 +754,26 @@ def preview_reset(
     return _publish(plan)
 
 
-def _table_counts(conn: sqlite3.Connection) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for name in _COUNT_TABLES:
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(_HASH_CHUNK)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _ledger_markers(conn: sqlite3.Connection) -> dict[str, int]:
+    """Row counts of ledger tables plus ``MAX(rowid)`` of ``partner_event``.
+
+    Web session, challenge, and command tables are omitted. ``partner_kyc*`` is never read.
+    """
+    markers: dict[str, int] = {}
+    for name in _LEDGER_COUNT_TABLES:
+        if "kyc" in name:
+            continue
         exists = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
             (name,),
@@ -726,24 +781,42 @@ def _table_counts(conn: sqlite3.Connection) -> dict[str, int]:
         if exists is None:
             continue
         row = conn.execute(f'SELECT COUNT(*) AS n FROM "{name}"').fetchone()
-        counts[name] = int(row[0] if row is not None else 0)
-    return counts
+        markers[name] = int(row[0] if row is not None else 0)
+    event = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'partner_event'"
+    ).fetchone()
+    if event is not None:
+        # partner-event: all-history — backup marker is the archive high-water, not the floor.
+        row = conn.execute(
+            "SELECT MAX(rowid) AS r FROM partner_event -- partner-event: all-history"
+        ).fetchone()
+        markers["partner_event_max_rowid"] = int(row[0] or 0) if row is not None and row[0] is not None else 0
+    return markers
 
 
 def inspect_backup(path: Path, *, now_s: float | None = None) -> dict[str, Any]:
-    """Integrity, sha256, and row counts of a backup file. Does not open the live DB."""
+    """Integrity, chunked sha256, and ledger markers. Does not open the live DB."""
     if not path.is_file():
         return {"ok": False, "reason": "backup_missing"}
     age_s = (time.time() if now_s is None else float(now_s)) - path.stat().st_mtime
     if age_s > pe.backup_max_age_min() * 60:
         return {"ok": False, "reason": "backup_stale", "path": str(path)}
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    conn = sqlite3.connect(f"file:{path.resolve().as_posix()}?mode=ro", uri=True)
     try:
-        checked = conn.execute("PRAGMA integrity_check").fetchone()
+        digest = _sha256_file(path)
+    except OSError:
+        return {"ok": False, "reason": "backup_corrupt", "path": str(path)}
+    try:
+        conn = sqlite3.connect(f"file:{path.resolve().as_posix()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return {"ok": False, "reason": "backup_corrupt", "path": str(path)}
+    try:
+        try:
+            checked = conn.execute("PRAGMA integrity_check").fetchone()
+        except sqlite3.Error:
+            return {"ok": False, "reason": "backup_corrupt", "path": str(path)}
         if checked is None or str(checked[0]) != "ok":
             return {"ok": False, "reason": "backup_corrupt", "path": str(path)}
-        counts = _table_counts(conn)
+        counts = _ledger_markers(conn)
     finally:
         conn.close()
     return {"ok": True, "path": str(path), "sha256": digest, "row_counts": counts}
@@ -772,7 +845,7 @@ def create_backup(db_path: Path, dest_dir: Path, reset_id: str, *, now_ms: int) 
 def _backup_matches(conn: sqlite3.Connection, info: dict[str, Any]) -> dict[str, Any] | None:
     if not info.get("ok"):
         return _no("apply", str(info.get("reason") or "backup_missing"))
-    live = _table_counts(conn)
+    live = _ledger_markers(conn)
     stored = info.get("row_counts") or {}
     if live != stored:
         return _no("apply", "backup_mismatch")
@@ -780,9 +853,9 @@ def _backup_matches(conn: sqlite3.Connection, info: dict[str, Any]) -> dict[str,
 
 
 def _latest_nav_text(conn: sqlite3.Connection) -> str | None:
-    # partner-event: all-history
-    # partner-event: all-history
-    row = conn.execute("SELECT nav FROM partner_event ORDER BY rowid DESC LIMIT 1").fetchone()
+    row = conn.execute(
+        "SELECT nav FROM partner_event ORDER BY rowid DESC LIMIT 1 -- partner-event: all-history"
+    ).fetchone()
     if row is None:
         return None
     return str(row["nav"] if hasattr(row, "keys") else row[0])
@@ -804,8 +877,8 @@ def _pre_value_micro(units_e8: int, nav_text: str | None) -> int | None:
         return None
 
 
-def _touch(fail_after: str | None, step: str) -> None:
-    if fail_after == step:
+def _touch(_fail_after: str | None, step: str) -> None:
+    if _fail_after == step:
         raise _Failpoint(step)
 
 
@@ -815,12 +888,20 @@ def _write_reset(
     *,
     now_ms: int,
     backup: dict[str, Any],
-    fail_after: str | None,
+    _fail_after: str | None,
 ) -> dict[str, Any]:
-    # partner-event: all-history — cutover is the max rowid of the archive, before new rows.
-    # partner-event: all-history
-    floor_row = conn.execute("SELECT MAX(rowid) AS r FROM partner_event").fetchone()
+    floor_row = conn.execute(
+        "SELECT MAX(rowid) AS r FROM partner_event -- partner-event: all-history"
+    ).fetchone()
     floor = int(floor_row["r"] or 0) if floor_row is not None and floor_row["r"] is not None else 0
+    cutover_event_id: str | None = None
+    if floor > 0:
+        id_row = conn.execute(
+            "SELECT id FROM partner_event WHERE rowid = ? -- partner-event: all-history",
+            (floor,),
+        ).fetchone()
+        if id_row is not None:
+            cutover_event_id = str(id_row["id"] if hasattr(id_row, "keys") else id_row[0])
     nav = plan["nav_seed"]
     value = plan["account_value"]
     reset_id = str(plan["reset_id"])
@@ -874,14 +955,15 @@ def _write_reset(
     conn.execute(
         """
         INSERT INTO partner_epoch (
-            reset_id, cutover_event_rowid, cutover_at_ms, applied_at_ms, nav_seed,
-            account_value_micro, seed_total_units_e8, restart_join_clock, inputs_digest,
-            settings_json, backup_path, backup_sha256, decision_log_id, note
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            reset_id, cutover_event_rowid, cutover_event_id, cutover_at_ms, applied_at_ms,
+            nav_seed, account_value_micro, seed_total_units_e8, restart_join_clock,
+            inputs_digest, settings_json, backup_path, backup_sha256, decision_log_id, note
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             reset_id,
             floor,
+            cutover_event_id,
             int(plan["cutover_at_ms"]),
             int(now_ms),
             format(nav, "f"),
@@ -897,7 +979,7 @@ def _write_reset(
         ),
     )
     epoch_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
-    _touch(fail_after, "epoch_row")
+    _touch(_fail_after, "epoch_row")
 
     seed_by = {item["partner_id"]: item for item in seeds}
     retire_by = {item["partner_id"]: item for item in retires}
@@ -990,7 +1072,7 @@ def _write_reset(
             effective_at_ms=int(plan["cutover_at_ms"]),
             origin="manual",
         )
-    _touch(fail_after, "seed_events")
+    _touch(_fail_after, "seed_events")
 
     for item in retires:
         renamed = conn.execute(
@@ -1026,7 +1108,7 @@ def _write_reset(
             effective_at_ms=int(plan["cutover_at_ms"]),
             origin="manual",
         )
-    _touch(fail_after, "retire_events")
+    _touch(_fail_after, "retire_events")
 
     verified = ps.verify_ledger(conn)
     if not verified["ok"]:
@@ -1052,7 +1134,7 @@ def _write_reset(
             return _no("apply", "ledger_check_failed", partner_id=item["partner_id"])
         if row["telegram_user_id"] is not None or row["invite_hash"] is not None:
             return _no("apply", "ledger_check_failed", partner_id=item["partner_id"])
-    _touch(fail_after, "verify")
+    _touch(_fail_after, "verify")
     return {
         "ok": True,
         "mode": "apply",
@@ -1064,6 +1146,7 @@ def _write_reset(
         "account_value": format(value, "f"),
         "nav_seed": format(nav, "f"),
         "cutover_event_rowid": floor,
+        "cutover_event_id": cutover_event_id,
         "cutover_at_ms": int(plan["cutover_at_ms"]),
         "backup_path": backup.get("path"),
         "backup_sha256": backup.get("sha256"),
@@ -1090,13 +1173,21 @@ def apply_reset(
     now_ms: int,
     client: Any,
     backup_path: Path | None = None,
-    fail_after: str | None = None,
+    _fail_after: str | None = None,
 ) -> dict[str, Any]:
-    """Apply inside one immediate transaction. Any refusal rolls back."""
+    """Apply inside one immediate transaction. Any refusal rolls back.
+
+    Account value, positions, and open orders are read once, immediately before
+    ``BEGIN IMMEDIATE``. Backup hashing and ``integrity_check`` also run before
+    the lock. The locked re-check reads the database only.
+    """
     mode = "apply"
     schema_err = _schema_refusal(conn, mode)
     if schema_err is not None:
         return schema_err
+    nav_err = _nav_refusal(mode)
+    if nav_err is not None:
+        return nav_err
     parsed, err = _parse_inputs(
         reset_id=reset_id,
         seeds=seeds,
@@ -1128,6 +1219,14 @@ def apply_reset(
         return _no(mode, "reason_too_short")
     if conn.in_transaction:
         conn.commit()
+    if backup_path is None:
+        return _no(mode, "backup_missing")
+    info = inspect_backup(Path(backup_path))
+    if not info.get("ok"):
+        return _no(mode, str(info.get("reason") or "backup_missing"))
+    live, orders, snap_err = _external_snapshot(client, now_ms=int(now_ms), mode=mode)
+    if snap_err is not None or live is None:
+        return snap_err if snap_err is not None else _no(mode, "value_unreadable")
     written: dict[str, Any] = _no(mode, "aborted")
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -1155,6 +1254,9 @@ def apply_reset(
             client=client,
             digest=digest,
             reason=reason_text,
+            live=live,
+            orders=orders,
+            include_pre_init=False,
         )
         if plan_err is not None or plan is None:
             conn.rollback()
@@ -1164,15 +1266,11 @@ def apply_reset(
         if confirm is None or str(confirm) != str(plan["confirm_phrase"]):
             conn.rollback()
             return _no(mode, "bad_confirm", confirm_phrase=plan["confirm_phrase"])
-        if backup_path is None:
-            conn.rollback()
-            return _no(mode, "backup_missing")
-        info = inspect_backup(Path(backup_path))
         mismatch = _backup_matches(conn, info)
         if mismatch is not None:
             conn.rollback()
             return mismatch
-        written = _write_reset(conn, plan, now_ms=now_ms, backup=info, fail_after=fail_after)
+        written = _write_reset(conn, plan, now_ms=now_ms, backup=info, _fail_after=_fail_after)
     except _Failpoint:
         conn.rollback()
         return _no(mode, "aborted")
@@ -1186,9 +1284,9 @@ def apply_reset(
                 return _no(mode, "already_applied", reset_id=reset_id, inputs_digest=digest)
             return _no(mode, "reset_id_conflict", reset_id=reset_id)
         return _no(mode, "aborted")
-    except Exception:
+    except Exception as exc:
         conn.rollback()
-        logger.warning("partner reset aborted")
+        logger.warning("partner reset aborted type=%s", type(exc).__name__)
         return _no(mode, "aborted")
     if written.get("ok"):
         conn.commit()

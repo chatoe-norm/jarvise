@@ -55,24 +55,72 @@ def _cell(row: sqlite3.Row | tuple[Any, ...], index: int) -> Any:
     return row[index]
 
 
-def event_floor_rowid(conn: sqlite3.Connection) -> int:
-    """Latest epoch's ``cutover_event_rowid``, or 0 when there is no epoch."""
+def _rowid_of_event(conn: sqlite3.Connection, event_id: str) -> int | None:
+    try:
+        row = conn.execute(
+            "SELECT rowid FROM partner_event WHERE id = ? -- partner-event: all-history",
+            (event_id,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if row is None:
+        return None
+    return int(_cell(row, 0))
+
+
+def _resolve_floor(conn: sqlite3.Connection, event_id: Any, stored_rowid: int) -> int:
+    """Current rowid of ``event_id`` when that id is stored, else the stored rowid."""
+    if event_id is not None and str(event_id) != "":
+        found = _rowid_of_event(conn, str(event_id))
+        if found is not None:
+            return found
+    return int(stored_rowid)
+
+
+def _latest_cut(conn: sqlite3.Connection) -> tuple[Any, int, int] | None:
+    """Latest epoch as ``(event id or None, stored rowid, restart flag)``."""
     if not _table_exists(conn, "partner_epoch"):
-        return 0
+        return None
     try:
         row = conn.execute(
             """
-            SELECT cutover_event_rowid
+            SELECT cutover_event_id, cutover_event_rowid, restart_join_clock
             FROM partner_epoch
             ORDER BY epoch_id DESC
             LIMIT 1
             """
         ).fetchone()
     except sqlite3.OperationalError:
-        return 0
+        try:
+            row = conn.execute(
+                """
+                SELECT cutover_event_rowid, restart_join_clock
+                FROM partner_epoch
+                ORDER BY epoch_id DESC
+                LIMIT 1
+                """
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        if row is None:
+            return None
+        return None, int(_cell(row, 0)), int(_cell(row, 1))
     if row is None:
+        return None
+    return _cell(row, 0), int(_cell(row, 1)), int(_cell(row, 2))
+
+
+def event_floor_rowid(conn: sqlite3.Connection) -> int:
+    """Rowid of the latest epoch's cutover event, or 0 when there is no epoch.
+
+    When ``cutover_event_id`` is stored, the floor is that event's current rowid
+    so a VACUUM that renumbers implicit rowids still lands on the same event.
+    A missing id, or an id that no longer resolves, uses ``cutover_event_rowid``.
+    """
+    cut = _latest_cut(conn)
+    if cut is None:
         return 0
-    return int(_cell(row, 0))
+    return _resolve_floor(conn, cut[0], cut[1])
 
 
 def epoch_start_ms(conn: sqlite3.Connection) -> int | None:
@@ -99,23 +147,12 @@ def join_event_floor(conn: sqlite3.Connection) -> int | None:
     """Rowid floor for join-date reads when the epoch restarts the close clock.
 
     None keeps the all-history SQL (no epoch, or ``restart_join_clock`` is off).
+    The rowid is resolved the same way as ``event_floor_rowid``.
     """
-    if not _table_exists(conn, "partner_epoch"):
+    cut = _latest_cut(conn)
+    if cut is None or int(cut[2]) != 1:
         return None
-    try:
-        row = conn.execute(
-            """
-            SELECT cutover_event_rowid, restart_join_clock
-            FROM partner_epoch
-            ORDER BY epoch_id DESC
-            LIMIT 1
-            """
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return None
-    if row is None or int(_cell(row, 1)) != 1:
-        return None
-    return int(_cell(row, 0))
+    return _resolve_floor(conn, cut[0], cut[1])
 
 
 _ID_SQL = {
@@ -187,8 +224,29 @@ def bounded_bool_env(name: str, *, default: bool) -> bool:
     return default
 
 
+class NavSeedError(ValueError):
+    """``JARVISE_PARTNER_RESET_NAV_SEED`` is unparsable or outside 0.01–100.
+
+    This setting is not clamped. A typo must not change every partner's units.
+    """
+
+
 def nav_seed() -> Decimal:
-    return bounded_decimal_env(NAV_SEED_ENV, default=_NAV_DEFAULT, lo=_NAV_LO, hi=_NAV_HI)
+    """NAV used to turn a seed amount into units. Unset uses 1.00.
+
+    An unparsable value, a non-finite value, or a value outside 0.01–100 raises
+    ``NavSeedError``. Other reset settings still clamp.
+    """
+    raw = (os.environ.get(NAV_SEED_ENV) or "").strip()
+    if not raw:
+        return _NAV_DEFAULT
+    try:
+        value = Decimal(raw)
+    except InvalidOperation as exc:
+        raise NavSeedError(NAV_SEED_ENV) from exc
+    if not value.is_finite() or value < _NAV_LO or value > _NAV_HI:
+        raise NavSeedError(NAV_SEED_ENV)
+    return value
 
 
 def tolerance_usdt() -> Decimal:

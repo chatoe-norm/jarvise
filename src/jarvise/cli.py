@@ -1078,6 +1078,7 @@ _PARTNER_RESET_EXIT_2 = frozenset(
         "bad_seed",
         "bad_account_value",
         "bad_args",
+        "bad_nav_seed",
         "schema_mismatch",
         "db_error",
     }
@@ -1110,7 +1111,10 @@ def assist_partner_reset(
     ] = None,
     cutover_at: Annotated[
         int | None,
-        typer.Option("--cutover-at", help="Cutover time in epoch ms. Default is now."),
+        typer.Option(
+            "--cutover-at",
+            help="Cutover time in epoch ms. Default is apply time. Refuses a time after now or before the latest epoch cutover.",
+        ),
     ] = None,
     cancel_pending: Annotated[
         bool,
@@ -1152,7 +1156,13 @@ def assist_partner_reset(
         if json_output:
             typer.echo(json.dumps(payload, ensure_ascii=False))
         elif payload.get("ok") and payload.get("confirm_phrase"):
-            typer.echo(str(payload["confirm_phrase"]))
+            phrase = str(payload["confirm_phrase"])
+            nav = payload.get("nav_seed")
+            if payload.get("mode") == "dry-run" and nav is not None:
+                typer.echo(phrase)
+                typer.echo(f"nav_seed={nav}")
+            else:
+                typer.echo(phrase)
         elif payload.get("ok"):
             typer.echo(str(payload.get("reason") or "ok"))
         else:
@@ -1231,6 +1241,7 @@ def assist_partner_reset(
     if not backup.get("ok"):
         _echo({**backup, "mode": mode}, 1)
         return
+    apply_now_ms = int(time.time() * 1000)
     try:
         conn = open_db(db)
         try:
@@ -1247,7 +1258,7 @@ def assist_partner_reset(
                 allow_no_kyc=allow_no_kyc,
                 reason=reason,
                 confirm=confirm,
-                now_ms=now_ms,
+                now_ms=apply_now_ms,
                 client=client,
                 backup_path=Path(str(backup["path"])),
             )
