@@ -836,8 +836,9 @@ def create_partner(
     """Insert a partner row. Admin forces fee_rate_bps = 0.
 
     An omitted rate stores the current default and leaves the override NULL.
-    The name check and the insert share one transaction. A second admin still
-    raises ``IntegrityError`` from the single-admin index.
+    The name check and the insert share one transaction. A name that is in use,
+    or still inside the freed-name hold, is ``duplicate_name``. A second admin
+    still raises ``IntegrityError`` from the single-admin index.
     """
     stored = str(name).strip()
     key = name_key(stored)
@@ -857,6 +858,11 @@ def create_partner(
             override = None if fee == fee_default_bps(conn) else fee
         taken = conn.execute("SELECT name FROM partner").fetchall()
         if any(name_key(str(row["name"])) == key for row in taken):
+            return {"ok": False, "reason": "duplicate_name"}
+        # Local import: partner_username imports this module at load time.
+        from jarvise_assist.partner_username import name_is_held
+
+        if name_is_held(conn, key, ts):
             return {"ok": False, "reason": "duplicate_name"}
         conn.execute(
             """

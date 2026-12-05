@@ -13,10 +13,11 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from jarvise_assist import partner_admin as pa
 from jarvise_assist import partner_store as ps
 from jarvise_assist import partner_username as uname
 from jarvise_assist import partner_web_auth as auth
-from jarvise_assist.partner_admin import _find_partner_by_name
+from jarvise_assist.partner_admin import TELEGRAM_PARTNER_OFF_MSG, _find_partner_by_name
 from jarvise_assist.partner_fx_th import SOURCE_ENV, FxQuote
 from jarvise_assist.partner_owner_settings import DAY_MS, HOUR_MS
 from jarvise_ingest.db import MIGRATIONS, SCHEMA_SQL, connect, migrate, open_db, schema_version
@@ -608,3 +609,174 @@ def test_admin_username_requires_basic_and_same_origin(client: TestClient, tmp_p
     row = next(item for item in overview.json()["web_accounts"] if item["partner_id"] == pid)
     assert row["ledger_name"] == "FromAdmin"
     assert row["username_change_count"] == 1
+
+
+def _signup(conn: sqlite3.Connection, email: str, now_ms: int) -> dict[str, Any]:
+    return auth.signup_email(
+        conn,
+        email=email,
+        password="password1234",
+        terms_version=auth.TERMS_VERSION,
+        privacy_version=auth.PRIVACY_VERSION,
+        now_ms=now_ms,
+    )
+
+
+def _mark_started(conn: sqlite3.Connection, partner_id: str, now_ms: int) -> None:
+    conn.execute(
+        """
+        INSERT INTO partner_event (
+            id, partner_id, kind, account_value_micro, total_units_before_e8,
+            nav, units_delta_e8, cost_delta_micro, units_after_e8, cost_after_micro,
+            actor, created_at_ms
+        ) VALUES (?, ?, 'deposit', 0, 0, '1', 0, 0, 0, 0, 'admin', ?)
+        """,
+        (f"pe-{partner_id}", partner_id, int(now_ms)),
+    )
+    conn.commit()
+
+
+def _send() -> tuple[list[str], Any]:
+    sent: list[str] = []
+
+    def send(text: str, **_kwargs: Any) -> None:
+        sent.append(str(text))
+
+    return sent, send
+
+
+def test_blank_username_env_keeps_code_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An empty compose value must not change a setting. Blank is the code default."""
+    for key in (
+        uname.MIN_LEN_ENV,
+        uname.MAX_LEN_ENV,
+        uname.CHARSET_ENV,
+        uname.MAX_CHANGES_ENV,
+        uname.COOLDOWN_HOURS_ENV,
+        uname.ALLOW_PENDING_ENV,
+        uname.RESERVED_ENV,
+        uname.RELEASE_HOLD_DAYS_ENV,
+        uname.RATE_LIMIT_ENV,
+        uname.RATE_WINDOW_S_ENV,
+    ):
+        monkeypatch.setenv(key, "")
+    assert uname.min_len() == uname.MIN_LEN_DEFAULT
+    assert uname.max_len() == uname.MAX_LEN_DEFAULT
+    assert uname.charset_body() == uname.DEFAULT_CHARSET
+    assert uname.max_changes() == uname.MAX_CHANGES_DEFAULT
+    assert uname.cooldown_hours() == uname.COOLDOWN_HOURS_DEFAULT
+    assert uname.allow_pending() is True
+    assert uname.release_hold_days() == uname.RELEASE_HOLD_DAYS_DEFAULT
+    assert uname.rate_limit() == uname.RATE_LIMIT_DEFAULT
+    assert uname.rate_window_s() == uname.RATE_WINDOW_S_DEFAULT
+    assert uname.reserved_keys() == frozenset(
+        ps.name_key(part) for part in uname.DEFAULT_RESERVED.split(",") if ps.name_key(part)
+    )
+
+
+def test_signup_during_hold_gets_a_different_name(tmp_path: Path) -> None:
+    conn = _db(tmp_path)
+    alice, _token = _seed(conn, "Bob")
+    freed = NOW + 10
+    _set(conn, alice, "Alice", now_ms=freed)
+    assert uname.name_is_held(conn, "bob", freed + 1) is True
+    assert uname.name_is_held(conn, "bob", freed + 1, partner_id=alice) is False
+
+    out = _signup(conn, "bob@example.invalid", freed + 1)
+    assert out["ok"] is True
+    newbie = ps.get_partner(conn, str(out["partner_id"]))
+    assert newbie is not None
+    assert str(newbie["name"]) == "bob-2"
+    shown = conn.execute(
+        "SELECT display_name FROM partner_web_account WHERE partner_id = ?",
+        (out["partner_id"],),
+    ).fetchone()
+    assert str(shown["display_name"]) == "bob-2"
+
+    google = auth.signup_google(
+        conn,
+        claims={"sub": "gsub-bob", "email": "bob@other.invalid"},
+        terms_version=auth.TERMS_VERSION,
+        privacy_version=auth.PRIVACY_VERSION,
+        now_ms=freed + 2,
+    )
+    assert google["ok"] is True
+    assert str(ps.get_partner(conn, str(google["partner_id"]))["name"]) == "bob-3"
+
+    _seed(conn, "Sam", now_ms=freed + 3)
+    same = _signup(conn, "sam@example.invalid", freed + 4)
+    assert same["ok"] is True
+    assert str(ps.get_partner(conn, str(same["partner_id"]))["name"]) == "sam-2"
+
+    label = auth.display_name_from_line_sub("Udeadbeefcafe12")
+    conn.execute(
+        """
+        INSERT INTO partner_username_log (
+            partner_id, old_name, new_name, source, actor, at_ms
+        ) VALUES (?, ?, 'Keep', 'partner', NULL, ?)
+        """,
+        (alice, label, freed + 5),
+    )
+    conn.commit()
+    line = auth.signup_line(
+        conn,
+        claims={"sub": "Udeadbeefcafe12"},
+        terms_version=auth.TERMS_VERSION,
+        privacy_version=auth.PRIVACY_VERSION,
+        now_ms=freed + 6,
+    )
+    assert line["ok"] is True
+    assert str(ps.get_partner(conn, str(line["partner_id"]))["name"]) == f"{label}-2"
+    conn.close()
+
+
+def test_p_add_refuses_a_held_name_until_hold_is_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = _db(tmp_path)
+    alice, _token = _seed(conn, "Bob")
+    freed = NOW + 10
+    _set(conn, alice, "Alice", now_ms=freed)
+    _mark_started(conn, alice, freed)
+    conn.execute(
+        """
+        INSERT INTO partner_settings (key, value, updated_ms, updated_by)
+        VALUES (?, '0', 0, 'test')
+        """,
+        (ps.TELEGRAM_PARTNER_KEY,),
+    )
+    conn.commit()
+    sent, send = _send()
+    off = pa.dispatch_admin_command(conn, "p add Bob", send=send, futures=object(), now_ms=freed + 1)
+    assert off == {"ok": False, "reason": "telegram_partner_off"}
+    assert TELEGRAM_PARTNER_OFF_MSG in sent[-1]
+    assert [str(row["name"]) for row in ps.list_partners(conn)] == ["Alice"]
+
+    conn.execute("DELETE FROM partner_settings WHERE key = ?", (ps.TELEGRAM_PARTNER_KEY,))
+    conn.commit()
+    sent.clear()
+    refused = pa.dispatch_admin_command(conn, "p add bob", send=send, futures=object(), now_ms=freed + 2)
+    assert refused == {"ok": False, "reason": "duplicate_name"}
+    assert "อยู่แล้ว" in sent[-1]
+    assert [str(row["name"]) for row in ps.list_partners(conn)] == ["Alice"]
+
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_RELEASE_HOLD_DAYS", "0")
+    assert uname.release_hold_days() == 0
+    assert uname.name_is_held(conn, "bob", freed + 3) is False
+    sent.clear()
+    allowed = pa.dispatch_admin_command(conn, "p add Bob", send=send, futures=object(), now_ms=freed + 3)
+    assert allowed["ok"] is True
+    assert "เพิ่ม Bob แล้ว" in sent[-1]
+    names = {str(row["name"]) for row in ps.list_partners(conn)}
+    assert names == {"Alice", "Bob"}
+    conn.close()
+
+
+def test_signup_hold_zero_keeps_the_derived_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_RELEASE_HOLD_DAYS", "0")
+    conn = _db(tmp_path)
+    alice, _token = _seed(conn, "Bob")
+    freed = NOW + 10
+    _set(conn, alice, "Alice", now_ms=freed)
+    out = _signup(conn, "bob@example.invalid", freed + 1)
+    assert out["ok"] is True
+    assert str(ps.get_partner(conn, str(out["partner_id"]))["name"]) == "bob"
+    conn.close()

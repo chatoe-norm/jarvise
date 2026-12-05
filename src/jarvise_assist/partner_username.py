@@ -323,14 +323,33 @@ def _taken(conn: sqlite3.Connection, partner_id: str, key: str) -> bool:
     return False
 
 
-def _held_by_someone_else(conn: sqlite3.Connection, partner_id: str, key: str, *, now_ms: int) -> bool:
-    """True when another partner freed this ``name_key`` inside the hold window.
+def _username_log_ready(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'partner_username_log'"
+    ).fetchone()
+    return row is not None
 
-    A row counts while ``at_ms >= now_ms - days``. The partner who freed the name
-    may take it back. ``0`` days disables the hold. Partner and admin both use this.
+
+def name_is_held(
+    conn: sqlite3.Connection,
+    key: str,
+    now_ms: int,
+    *,
+    partner_id: str | None = None,
+) -> bool:
+    """True when ``key`` is a freed name still inside the release hold.
+
+    Call this in the same transaction as the insert that claims the name.
+    ``partner_id`` set: that partner's own log rows do not hold the name, so
+    they may take it back. ``None``: any partner's row holds it, which is what
+    a new account sees. A row counts while ``at_ms >= now_ms - days``. ``0``
+    days disables the hold. A database from before migration 52 has no log, so
+    nothing is held.
     """
+    if not key:
+        return False
     days = release_hold_days()
-    if days <= 0:
+    if days <= 0 or not _username_log_ready(conn):
         return False
     cutoff = int(now_ms) - days * DAY_MS
     rows = conn.execute(
@@ -341,12 +360,18 @@ def _held_by_someone_else(conn: sqlite3.Connection, partner_id: str, key: str, *
         """,
         (cutoff,),
     ).fetchall()
+    owner = None if partner_id is None else str(partner_id)
     for row in rows:
-        if str(row["partner_id"]) == partner_id:
+        if owner is not None and str(row["partner_id"]) == owner:
             continue
         if ps.name_key(str(row["old_name"])) == key:
             return True
     return False
+
+
+def _held_by_someone_else(conn: sqlite3.Connection, partner_id: str, key: str, *, now_ms: int) -> bool:
+    """Rename path. The partner who freed the name may take it back."""
+    return name_is_held(conn, key, now_ms, partner_id=partner_id)
 
 
 def set_username(

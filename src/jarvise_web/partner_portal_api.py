@@ -517,12 +517,14 @@ async def partner_signup(request: Request) -> JSONResponse:
             return _json(out, status_code=400)
         approval = str(out.get("approval_status") or auth.APPROVAL_PENDING)
         if not out.get("existing"):
+            ledger = ps.get_partner(conn, str(out["partner_id"]))
             if line_token and claims is not None:
                 email = str(claims.get("email") or "")
-                display = auth.display_name_from_line_sub(str(claims.get("sub") or ""))
+                fallback = auth.display_name_from_line_sub(str(claims.get("sub") or ""))
             else:
                 email = str((claims or {}).get("email") or body.get("email") or "")
-                display = auth.display_name_from_email(email)
+                fallback = auth.display_name_from_email(email)
+            display = str(ledger["name"]) if ledger is not None else fallback
             _notify_web_signup(
                 conn,
                 str(out["partner_id"]),
