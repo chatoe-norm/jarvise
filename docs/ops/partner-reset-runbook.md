@@ -57,19 +57,22 @@ jarvise assist partner-reset \
   --json
 ```
 
-Read `confirm_phrase`. It looks like:
+Read `confirm_phrase`. The text preview prints that line and the NAV seed beside it:
 
 ```text
 RESET PARTNER LEDGER fresh-2026-12-06 1000 RETIRE 3
+nav_seed=1.00
 ```
 
-The amount is the sum of the seed USDT values. `RETIRE` is how many partners will be closed. Copy the line exactly.
+The amount is the sum of the seed USDT values. `RETIRE` is how many partners will be closed. `--confirm` is the first line only. `nav_seed` is display, not part of the phrase. JSON includes both `confirm_phrase` and `nav_seed`.
 
 Exit 0 means the preview is acceptable. Exit 1 is a refusal. Exit 2 is bad input or a schema mismatch. Exit 3 means this reset id was already applied with the same inputs.
 
 ## Apply
 
-Run the same arguments plus `--apply`, `--reason`, and `--confirm` set to the dry-run phrase. The command first checks the phrase and the reason, then takes a SQLite online backup, then writes in one transaction. A wrong phrase or a short reason does not create that backup.
+Run the same arguments plus `--apply`, `--reason`, and `--confirm` set to the dry-run phrase. The command first checks the phrase and the reason, then takes a SQLite online backup, then reads the account once more and writes in one transaction. Event times and the minimum-interval check use a fresh clock taken after that backup, not the clock from the start of the command. When `--cutover-at` is omitted, the cutover is that apply-time clock. A wrong phrase or a short reason does not create that backup.
+
+The backup match compares ledger tables only (`partner`, `partner_event`, `partner_request`, `partner_payout_fx`, `partner_usdt_carry`, `partner_epoch*`, and `owner_decision_log`) plus `MAX(rowid)` of `partner_event`. A web login between the backup and the lock does not fail the match. `partner_kyc*` is not counted.
 
 ```bash
 jarvise assist partner-reset \
@@ -107,7 +110,7 @@ If apply committed and the result is wrong:
 2. Move the live database aside, including its `-wal` and `-shm` files.
 3. Copy the backup file from the epoch row's `backup_path` into place. Check `backup_sha256` first.
 4. Start jobs and web from the restored file.
-5. Do not `VACUUM` the ledger. Vacuum can renumber rowids.
+5. The epoch stores `cutover_event_id` (the last `partner_event` id at cutover, or NULL when there was none). Readers resolve the floor from that id, and use the stored rowid only when the id is absent. A vacuum that renumbers implicit rowids still finds the same event when the id is stored.
 
 ## Settings
 
@@ -115,7 +118,7 @@ Each value is an environment variable, read when the command runs.
 
 | Variable | Default | Bounds |
 | --- | --- | --- |
-| `JARVISE_PARTNER_RESET_NAV_SEED` | 1.00 | 0.01–100 |
+| `JARVISE_PARTNER_RESET_NAV_SEED` | 1.00 | 0.01–100, refuse outside |
 | `JARVISE_PARTNER_RESET_TOLERANCE_USDT` | 1.00 | 0–50 |
 | `JARVISE_PARTNER_RESET_BACKUP_MAX_AGE_MIN` | 30 | 1–1440 |
 | `JARVISE_PARTNER_RESET_MIN_INTERVAL_HOURS` | 24 | 1–720 |
@@ -128,6 +131,16 @@ Each value is an environment variable, read when the command runs.
 | `JARVISE_PARTNER_RETIRE_NAME_MAX_LEN` | 24 | 8–64 |
 
 The values used for an apply are stored on `partner_epoch.settings_json`.
+
+`JARVISE_PARTNER_RESET_NAV_SEED` is not clamped. An unparsable value, or a value outside 0.01–100, exits 2 with `bad_nav_seed` and writes nothing. The other settings in this table still fall back or clamp. A seed uses this NAV for every partner's units, so a typo must stop the command.
+
+## Cutover time
+
+`--cutover-at` is epoch milliseconds. Omit it to use the apply-time clock. The command refuses a value later than that clock (`cutover_in_future`) and, when an epoch already exists, a value earlier than that epoch's cutover (`cutover_before_epoch`). A value equal to the latest cutover is accepted. This flag is not an environment setting.
+
+## KYC and a seed deposit
+
+A seed appends a `deposit` event, including a seed of 0. `deposit_kyc_required` treats any deposit event as proof the partner has deposited, so that partner is exempt from the first-deposit KYC gate afterwards. `--allow-no-kyc` (or `JARVISE_PARTNER_RESET_ALLOW_NO_KYC`) is what lets a partner with no saved KYC and no prior deposit receive that seed. The exemption is permanent for that partner: later deposits do not ask for first-deposit KYC again. Use the flag only when that permanent exemption is what you want.
 
 Names ending in the retire suffix should stay reserved for retired rows. `partner.name` is already unique, so an exact reuse is refused.
 
