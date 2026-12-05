@@ -1371,7 +1371,7 @@ def flush_held_watch_advice(
             if send(text):
                 mark_watch_advice_sent(conn, str(row["id"]), sent_at_ms=now_ms_value)
                 sent.append(str(row["id"]))
-                # No 🛡 button on the 07:30 card. Record that the stop was left for the app.
+                # No 🛡 button on the 08:20 card. Record that the stop was left for the app.
                 card_id = log_card(
                     conn,
                     symbol=pos.symbol,

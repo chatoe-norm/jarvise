@@ -146,6 +146,7 @@ LOCKED_DEFAULTS: dict[str, object] = {
     "NIGHT_END": "07:30",
     "MORNING_RECHECK": "08:20",
     "NIGHT_HOLD_ENABLED": False,
+    "NIGHT_HOLD_MAX_MINUTES": 720,
     "PAUSE_STREAK_N": 3,
     "PAUSE_RESUME_AT": "08:20",
     "PAUSE_COUNT_QUICK": False,

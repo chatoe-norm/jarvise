@@ -134,7 +134,8 @@ def test_quick_clock_does_not_gate(
     """
     _ey_env(monkeypatch)
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
-    # Main night hold stays. Quick must not borrow it.
+    # Main night hold stays (switch on). Quick must not borrow it.
+    monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", "true")
     assert is_night_hold(now_ms=when) is (label != "23:29")
 
     conn = open_db(tmp_path / "sweep.db")

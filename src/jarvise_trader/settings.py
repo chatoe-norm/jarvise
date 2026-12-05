@@ -6,8 +6,9 @@ override. Unknown mapping keys are ignored. Invalid values (non-finite,
 out of range, bad enum, empty list items, or a min/max pair in the wrong
 order) fall back to that key's default and log a warning. Parsing does not
 raise. A warning names the key, the reason, and the fallback, and it does
-not include the rejected text. Importing this package does not log and does
-not change process behavior.
+not include the rejected text. A night window that ends after 08:20, contains
+08:20, or exceeds ``NIGHT_HOLD_MAX_MINUTES`` resets both clocks to their defaults.
+Importing this package does not log and does not change process behavior.
 
 Each key has its own env name. Names use the ``HERMES_`` prefix unless the
 key already starts with ``HERMES_`` or the plan names the env directly
@@ -40,6 +41,10 @@ from types import MappingProxyType
 from jarvise_trader.catalog import SettingSpec, settings_catalog
 
 logger = logging.getLogger(__name__)
+
+# Fixed n8n cron `20 8 * * *`; not a setting; change only together with the cron.
+MORNING_BATCH_CLOCK = "08:20"
+_MINUTES_PER_DAY = 1440
 
 # Low value must be <= high value after parsing. A violation resets both keys.
 ORDERED_PAIRS: tuple[tuple[str, str], ...] = (
@@ -367,6 +372,91 @@ def _enforce_pairs(resolved: dict[str, object], by_key: Mapping[str, SettingSpec
         resolved[high_key] = by_key[high_key].default
 
 
+def _clock_minutes(value: object) -> int | None:
+    if not isinstance(value, str) or _CLOCK.fullmatch(value) is None:
+        return None
+    hour_text, minute_text = value.split(":", 1)
+    return int(hour_text) * 60 + int(minute_text)
+
+
+def _night_duration(start: int, end: int) -> int:
+    """Minutes in the window. ``start == end`` is empty. A wrap counts across midnight."""
+    if start > end:
+        return (_MINUTES_PER_DAY - start) + end
+    return end - start
+
+
+def _reset_night_clocks(
+    resolved: dict[str, object],
+    by_key: Mapping[str, SettingSpec],
+    *,
+    reason: str,
+    maximum: int | None,
+) -> None:
+    """Put both clocks back. Reset the max when the default window would still exceed it."""
+    start_default = by_key["NIGHT_START"].default
+    end_default = by_key["NIGHT_END"].default
+    resolved["NIGHT_START"] = start_default
+    resolved["NIGHT_END"] = end_default
+    default_start = _clock_minutes(start_default)
+    default_end = _clock_minutes(end_default)
+    default_duration = (
+        _night_duration(default_start, default_end)
+        if default_start is not None and default_end is not None
+        else _MINUTES_PER_DAY
+    )
+    if maximum is not None and default_duration > maximum:
+        max_default = by_key["NIGHT_HOLD_MAX_MINUTES"].default
+        resolved["NIGHT_HOLD_MAX_MINUTES"] = max_default
+        logger.warning(
+            "hermes setting pair=NIGHT_START/NIGHT_END reason=%s fallback=%s,%s max=%s",
+            reason,
+            _fmt(start_default),
+            _fmt(end_default),
+            _fmt(max_default),
+        )
+        return
+    logger.warning(
+        "hermes setting pair=NIGHT_START/NIGHT_END reason=%s fallback=%s,%s",
+        reason,
+        _fmt(start_default),
+        _fmt(end_default),
+    )
+
+
+def _enforce_night_window(resolved: dict[str, object], by_key: Mapping[str, SettingSpec]) -> None:
+    """Reset a night window that would hold through 08:20 or run longer than the max.
+
+    Checked once, after per-key fallback, in order: end after the morning batch,
+    wrap that contains 08:20, then duration over the max. The first violation is
+    the warning reason. ``NIGHT_HOLD_ENABLED`` is left as resolved. One warning,
+    with no rejected text.
+    """
+    start = _clock_minutes(resolved.get("NIGHT_START"))
+    end = _clock_minutes(resolved.get("NIGHT_END"))
+    batch = _clock_minutes(MORNING_BATCH_CLOCK)
+    maximum = resolved.get("NIGHT_HOLD_MAX_MINUTES")
+    if (
+        start is None
+        or end is None
+        or batch is None
+        or isinstance(maximum, bool)
+        or not isinstance(maximum, int)
+    ):
+        _reset_night_clocks(resolved, by_key, reason="bad_window_state", maximum=None)
+        return
+    reason: str | None = None
+    if end > batch:
+        reason = "end_after_morning_batch"
+    elif start > end and start <= batch:
+        reason = "window_contains_morning_batch"
+    elif _night_duration(start, end) > maximum:
+        reason = "window_too_long"
+    if reason is None:
+        return
+    _reset_night_clocks(resolved, by_key, reason=reason, maximum=maximum)
+
+
 def load_trader_settings(env: Mapping[str, str] | None = None, *, quiet: bool = False) -> TraderSettings:
     """Return a frozen settings snapshot.
 
@@ -409,6 +499,7 @@ def load_trader_settings(env: Mapping[str, str] | None = None, *, quiet: bool = 
             continue
         resolved[spec.key] = parsed
     _enforce_pairs(resolved, by_key)
+    _enforce_night_window(resolved, by_key)
     if not quiet:
         _log_catalog(resolved)
     return TraderSettings(_values=MappingProxyType(resolved))

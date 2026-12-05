@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 from decimal import Decimal
 from pathlib import Path
@@ -661,6 +662,20 @@ def _drive_day(path: Path) -> tuple[list[str], list[tuple[object, ...]], list[tu
 
 
 def _drive_morning(path: Path) -> tuple[list[str], list[tuple[object, ...]]]:
+    """Night scan must hold, so the morning job still has a row to release."""
+    key = "HERMES_NIGHT_HOLD_ENABLED"
+    previous = os.environ.get(key)
+    os.environ[key] = "true"
+    try:
+        return _drive_morning_held(path)
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+
+
+def _drive_morning_held(path: Path) -> tuple[list[str], list[tuple[object, ...]]]:
     conn = open_db(path)
     night = _ms_bangkok(2026, 10, 26, 23, 45)
     _seed_analysis(

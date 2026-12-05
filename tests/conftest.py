@@ -211,6 +211,21 @@ _OPERATOR_DEFAULT_ENV = (
 )
 
 
+_NIGHT_HOLD_ENV = (
+    "HERMES_NIGHT_HOLD_ENABLED",
+    "HERMES_NIGHT_START",
+    "HERMES_NIGHT_END",
+    "HERMES_NIGHT_HOLD_MAX_MINUTES",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_night_hold_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drop night-hold env so a dev shell cannot leak into the default-off suite."""
+    for name in _NIGHT_HOLD_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture(autouse=True)
 def _clear_operator_registration_and_isolation_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in _OPERATOR_DEFAULT_ENV:

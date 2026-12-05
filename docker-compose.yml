@@ -288,6 +288,11 @@ services:
       - HERMES_STOP_LIQ_BUFFER_ATR_MULT=${HERMES_STOP_LIQ_BUFFER_ATR_MULT:-}
       - HERMES_STOP_LIQ_BUFFER_PCT=${HERMES_STOP_LIQ_BUFFER_PCT:-}
       - HERMES_STOP_LIQ_MIN_TICKS=${HERMES_STOP_LIQ_MIN_TICKS:-}
+      # Main night-hold switch. HERMES_NIGHT_* blank keeps catalog defaults (off).
+      - HERMES_NIGHT_HOLD_ENABLED=${HERMES_NIGHT_HOLD_ENABLED:-}
+      - HERMES_NIGHT_START=${HERMES_NIGHT_START:-}
+      - HERMES_NIGHT_END=${HERMES_NIGHT_END:-}
+      - HERMES_NIGHT_HOLD_MAX_MINUTES=${HERMES_NIGHT_HOLD_MAX_MINUTES:-}
     # Supplementary group for the account snapshot. Files are 0640 and the
     # directory is 0750, so this group can read and cannot write.
     group_add:
