@@ -2618,6 +2618,56 @@ def _migrate_assist_quick_live_foundations(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+_ASSIST_QUICK_LIVE_LEASE_SQL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS assist_quick_lease (
+    venue           TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp      TEXT NOT NULL,
+    symbol          TEXT NOT NULL,
+    holder_id       TEXT,
+    epoch           INTEGER NOT NULL CHECK (epoch >= 1),
+    expires_at_ms   INTEGER,
+    expires_mono_ms INTEGER,
+    acquired_at_ms  INTEGER,
+    renewed_at_ms   INTEGER,
+    released_at_ms  INTEGER,
+    PRIMARY KEY (venue, account_fp, symbol),
+    CHECK (length(holder_id) > 0 OR holder_id IS NULL),
+    CHECK ((holder_id IS NULL) = (expires_at_ms IS NULL)),
+    CHECK ((holder_id IS NULL) = (expires_mono_ms IS NULL))
+)""",
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_lease_epoch_monotonic
+BEFORE UPDATE OF epoch ON assist_quick_lease
+WHEN NEW.epoch < OLD.epoch
+BEGIN SELECT RAISE(ABORT, 'lease epoch never decreases'); END""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_intent (
+    intent_id     TEXT NOT NULL PRIMARY KEY,
+    venue         TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp    TEXT NOT NULL,
+    symbol        TEXT NOT NULL,
+    origin        TEXT NOT NULL,
+    state         TEXT NOT NULL CHECK (state IN (
+                      'WORKING_LIMIT','EXITING','SETTLING','SETTLE_PENDING',
+                      'RELEASED_OPEN','DETACHED','QUARANTINED','FLAT','OPEN',
+                      'CLEANED','CLAIMED','PROTECTED','ENTRY_ATTEMPTED')),
+    position_flat INTEGER NOT NULL DEFAULT 0 CHECK (position_flat IN (0,1)),
+    updated_at_ms INTEGER NOT NULL
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_intent_symbol
+    ON assist_quick_intent (venue, account_fp, symbol, state)""",
+)
+
+
+def _migrate_assist_quick_live_lease(conn: sqlite3.Connection) -> None:
+    """Quick symbol lease and intent state (migration 49). Additive and idempotent.
+
+    ``CREATE ... IF NOT EXISTS`` via ``conn.execute`` only. No ``executescript``,
+    no ``ALTER`` of existing tables, and no data writes. Epochs already stored
+    are not modified; the trigger rejects an update that would lower one.
+    """
+    for statement in _ASSIST_QUICK_LIVE_LEASE_SQL:
+        conn.execute(statement)
+
+
 # Ordered, numbered migrations. PRAGMA user_version records the last applied step so a
 # multi-step evolution runs exactly once per database. ``repair=True`` marks cheap,
 # idempotent additive steps (column sniff + ALTER ADD) that also re-run on every open so
@@ -2673,6 +2723,7 @@ MIGRATIONS: tuple[tuple[int, str, Any, bool], ...] = (
     (46, "partner_fee_settings", _migrate_partner_fee_settings, True),
     (47, "partner_condition_settings", _migrate_partner_condition_settings, True),
     (48, "assist_quick_live_foundations", _migrate_assist_quick_live_foundations, True),
+    (49, "assist_quick_live_lease", _migrate_assist_quick_live_lease, True),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 

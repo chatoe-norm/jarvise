@@ -1,0 +1,214 @@
+"""Pure Quick fencing decisions. No I/O and no network."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from jarvise_assist.quick_live.settings_inert import inert_default, inert_int, parse_reject_codes
+
+# Fixed order before every signed write (§3.2 item 1). A swapped step is an error.
+DISPATCH_ORDER: tuple[str, ...] = ("build", "sign", "persist", "recheck", "send")
+
+TERMINAL_STATUSES: frozenset[str] = frozenset({"FILLED", "CANCELED", "EXPIRED", "REJECTED"})
+ACCEPTED_STATUSES: frozenset[str] = frozenset({"NEW", "PARTIALLY_FILLED"})
+UNKNOWN_CODES: frozenset[int] = frozenset({-1006, -1007})
+_LEGS: frozenset[str] = frozenset({"entry", "sl", "tp1", "tp2", "close", "limit", "cancel", "trim"})
+_IN_FLIGHT: frozenset[str] = frozenset({"RECORDED", "SENT"})
+
+
+class DispatchOrderError(Exception):
+    """The signed-write steps were not build → sign → persist → recheck → send."""
+
+    def __init__(self, trace: tuple[str, ...]) -> None:
+        self.trace = trace
+        super().__init__("dispatch order")
+
+
+def note_dispatch_step(trace: list[str], name: str) -> None:
+    """Append ``name`` only when it is the next step of ``DISPATCH_ORDER``."""
+    if len(trace) >= len(DISPATCH_ORDER) or name != DISPATCH_ORDER[len(trace)]:
+        raise DispatchOrderError((*trace, name))
+    trace.append(name)
+
+
+@dataclass(frozen=True)
+class FenceSettings:
+    """Resolved fencing numbers. Defaults come from the inert registry."""
+
+    guard_lease_ms: int
+    lease_renew_s: int
+    dispatch_valid_ms: int
+    fence_margin_ms: int
+    takeover_budget_s: int
+    protective_dup_max: int
+    close_dup_max: int
+    unknown_poll_s: int
+    unknown_alert_s: int
+    reject_codes: tuple[int, ...]
+    db_busy_ms: int
+
+
+def load_fence_settings() -> FenceSettings:
+    """Read every PR-2a fencing key from the inert registry."""
+    return FenceSettings(
+        guard_lease_ms=inert_int("quick_guard_lease_s") * 1000,
+        lease_renew_s=inert_int("quick_lease_renew_s"),
+        dispatch_valid_ms=inert_int("quick_dispatch_valid_ms"),
+        fence_margin_ms=inert_int("quick_fence_margin_ms"),
+        takeover_budget_s=inert_int("quick_takeover_budget_s"),
+        protective_dup_max=inert_int("quick_protective_dup_max"),
+        close_dup_max=inert_int("quick_close_dup_max"),
+        unknown_poll_s=inert_int("quick_unknown_poll_s"),
+        unknown_alert_s=inert_int("quick_unknown_alert_s"),
+        reject_codes=parse_reject_codes(inert_default("quick_reject_codes")),
+        db_busy_ms=inert_int("quick_db_busy_ms"),
+    )
+
+
+def lease_invariant_holds(settings: FenceSettings) -> bool:
+    """``quick_guard_lease_s >= dispatch_valid_ms/1000 + 2 * quick_lease_renew_s``."""
+    return settings.guard_lease_ms >= settings.dispatch_valid_ms + 2 * settings.lease_renew_s * 1000
+
+
+def renew_is_due(renewed_at_ms: int, now_ms: int, renew_s: int) -> bool:
+    """True when the holder should call renew. An early renew is still valid."""
+    return now_ms - renewed_at_ms >= renew_s * 1000
+
+
+def dispatch_margin_ok(remaining_ms: int, valid_ms: int) -> bool:
+    """Local fence: at least ``quick_dispatch_valid_ms`` left. Margin is not added."""
+    return remaining_ms >= valid_ms
+
+
+@dataclass(frozen=True)
+class OutcomeView:
+    """One send or query result. No payload bytes."""
+
+    status: str | None = None
+    code: int | None = None
+    http_status: int | None = None
+    not_found: bool = False
+    transport: str | None = None
+
+
+@dataclass(frozen=True)
+class ClassifiedOutcome:
+    state: str
+    terminal_outcome: str | None
+
+
+def classify_outcome(view: OutcomeView, reject_codes: Sequence[int]) -> ClassifiedOutcome:
+    """Map a response to accepted-not-terminal, terminal, or UNKNOWN_HELD.
+
+    NOT_FOUND, timeout, 5xx, −1006/−1007, and a lost connection stay UNKNOWN_HELD
+    no matter how many times they are seen. A late success uses this same map.
+    """
+    if view.not_found or view.transport in {"timeout", "lost", "http_5xx"}:
+        return ClassifiedOutcome("UNKNOWN_HELD", None)
+    if view.http_status is not None and view.http_status >= 500:
+        return ClassifiedOutcome("UNKNOWN_HELD", None)
+    status = view.status.upper() if type(view.status) is str else None
+    if status in TERMINAL_STATUSES:
+        return ClassifiedOutcome("TERMINAL", status)
+    if status in ACCEPTED_STATUSES:
+        return ClassifiedOutcome("ACCEPTED_NOT_TERMINAL", None)
+    if view.code in UNKNOWN_CODES:
+        return ClassifiedOutcome("UNKNOWN_HELD", None)
+    if view.code is not None and view.code in reject_codes:
+        return ClassifiedOutcome("TERMINAL", "REJECTED")
+    return ClassifiedOutcome("UNKNOWN_HELD", None)
+
+
+@dataclass(frozen=True)
+class CloseDupInputs:
+    """Fresh-read inputs for the bounded close exception. The caller did the reads."""
+
+    checkpoint_complete: bool
+    owner_qty_zero: bool
+    mixed: bool
+    generation_unchanged: bool
+    residual_unchanged: bool
+    position_open: bool
+
+
+@dataclass(frozen=True)
+class SendDecision:
+    allowed: bool
+    reason: str
+
+
+def decide_leg_send(
+    states: Sequence[str],
+    *,
+    leg: str,
+    close: CloseDupInputs | None,
+    protective_dup_max: int,
+    close_dup_max: int,
+) -> SendDecision:
+    """Whether a new attempt for ``leg`` may be recorded.
+
+    Entry and TP have no duplicate exception. A protective or close duplicate is
+    allowed only while earlier attempts of that leg are UNKNOWN_HELD, and only
+    inside the configured extra-send bound.
+    """
+    if leg not in _LEGS:
+        return SendDecision(False, "leg")
+    unknown = sum(1 for state in states if state == "UNKNOWN_HELD")
+    if any(state == "ACCEPTED_NOT_TERMINAL" or state in _IN_FLIGHT for state in states):
+        return SendDecision(False, "not_terminal")
+    if unknown == 0:
+        return SendDecision(True, "ok")
+    extras = unknown - 1
+    if leg == "sl":
+        if extras < protective_dup_max:
+            return SendDecision(True, "protective_dup")
+        return SendDecision(False, "protective_dup_max")
+    if leg == "close":
+        return _close_dup(close, extras, close_dup_max)
+    return SendDecision(False, "no_duplicate")
+
+
+def _close_dup(close: CloseDupInputs | None, extras: int, dup_max: int) -> SendDecision:
+    if close is None:
+        return SendDecision(False, "close_inputs")
+    if close.mixed or not close.owner_qty_zero:
+        return SendDecision(False, "mixed")
+    if not close.checkpoint_complete:
+        return SendDecision(False, "checkpoint")
+    if not close.generation_unchanged:
+        return SendDecision(False, "generation")
+    if not close.residual_unchanged:
+        return SendDecision(False, "residual")
+    if not close.position_open:
+        return SendDecision(False, "position")
+    if extras < dup_max:
+        return SendDecision(True, "close_dup")
+    return SendDecision(False, "close_dup_max")
+
+
+def unknown_attention(age_ms: int, settings: FenceSettings) -> dict[str, int | bool]:
+    """Poll and alert flags for an UNKNOWN_HELD attempt. No I/O."""
+    return {
+        "poll_s": settings.unknown_poll_s,
+        "alert_s": settings.unknown_alert_s,
+        "poll_due": age_ms >= settings.unknown_poll_s * 1000,
+        "alert_due": age_ms >= settings.unknown_alert_s * 1000,
+    }
+
+
+def store_exchange_id(raw: str, *, algo: bool) -> str:
+    """Decimal order id, or ``algo:`` plus the algo id. Never a doubled prefix."""
+    if type(raw) is not str:
+        raise TypeError("exchange id")
+    text = raw.strip()
+    if text.startswith("algo:"):
+        rest = text[5:]
+        if rest == "" or not rest.isdigit() or rest.startswith("algo:"):
+            raise ValueError("exchange id")
+        return text
+    if not text.isdigit():
+        raise ValueError("exchange id")
+    if algo:
+        return f"algo:{text}"
+    return text
