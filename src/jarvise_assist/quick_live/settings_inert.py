@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-InertKind = Literal["int", "codes"]
+InertKind = Literal["int", "codes", "enum"]
 
 # Spec §5.3 default reject list. Band codes stay out until D-4.
 DEFAULT_REJECT_CODES: tuple[int, ...] = (-1111, -2019, -4164, -4045, -4120, -5022)
@@ -35,14 +35,16 @@ class InertSetting:
 
     ``kind="int"`` stores an integer inside ``minimum``..``maximum``.
     ``kind="codes"`` stores a non-empty tuple of distinct negative Binance codes.
+    ``kind="enum"`` stores one of ``choices``.
     """
 
     key: str
     alias: str
-    default: int | tuple[int, ...]
+    default: int | str | tuple[int, ...]
     minimum: int | None = None
     maximum: int | None = None
     kind: InertKind = "int"
+    choices: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.kind == "int":
@@ -53,6 +55,10 @@ class InertSetting:
             return
         if self.kind == "codes":
             parse_reject_codes(self.default)
+            return
+        if self.kind == "enum":
+            if type(self.default) is not str or self.default not in self.choices:
+                raise ValueError(self.key)
             return
         raise ValueError(self.kind)
 
@@ -164,8 +170,81 @@ def inert_int(key: str) -> int:
     return parse_inert_int(key, inert_default(key))
 
 
-def inert_default(key: str) -> int | tuple[int, ...]:
+def inert_default(key: str) -> int | str | tuple[int, ...]:
     entry = inert_by_name(key)
     if entry is None:
         raise KeyError(key)
     return entry.default
+
+
+def inert_text(key: str) -> str:
+    """Registry default for an enum setting."""
+    entry = inert_by_name(key)
+    if entry is None or entry.kind != "enum" or type(entry.default) is not str:
+        raise KeyError(key)
+    return entry.default
+
+
+def default_inert_text(key: str) -> str:
+    """Canonical text of the registry default. Used by the override table and the CLI."""
+    entry = inert_by_name(key)
+    if entry is None:
+        raise KeyError(key)
+    return canonical_inert_text(entry.key, entry.default)
+
+
+def canonical_inert_text(key: str, value: object) -> str:
+    """Validate ``value`` and return the text stored in the override table."""
+    entry = inert_by_name(key)
+    if entry is None:
+        raise ValueError(key)
+    if entry.kind == "int":
+        if type(value) is str:
+            if value != value.strip() or not _plain_int(value):
+                raise ValueError(entry.key)
+            value = int(value)
+        return str(parse_inert_int(entry.key, value))
+    if entry.kind == "enum":
+        if type(value) is not str or value not in entry.choices:
+            raise ValueError(entry.key)
+        return value
+    if entry.kind == "codes":
+        parsed = value
+        if type(value) is str:
+            if value.strip() == "":
+                raise ValueError(entry.key)
+            try:
+                parsed = tuple(int(part) for part in value.split(","))
+            except ValueError as exc:
+                raise ValueError(entry.key) from exc
+        codes = parse_reject_codes(parsed)
+        return ",".join(str(code) for code in codes)
+    raise ValueError(entry.key)
+
+
+def parse_stored_inert(key: str, raw: str) -> int | str | tuple[int, ...]:
+    """Parse one override-table value. A bad value raises; it is never a default."""
+    entry = inert_by_name(key)
+    if entry is None:
+        raise ValueError(key)
+    if type(raw) is not str:
+        raise ValueError(entry.key)
+    if entry.kind == "int":
+        if not _plain_int(raw):
+            raise ValueError(entry.key)
+        return parse_inert_int(entry.key, int(raw))
+    if entry.kind == "enum":
+        if raw not in entry.choices:
+            raise ValueError(entry.key)
+        return raw
+    if entry.kind == "codes":
+        text = canonical_inert_text(entry.key, raw)
+        return parse_reject_codes(tuple(int(part) for part in text.split(",")))
+    raise ValueError(entry.key)
+
+
+def _plain_int(raw: str) -> bool:
+    """Digits only, no sign, no leading zero. Bool text is not an int."""
+    if raw == "0":
+        return True
+    return raw.isdigit() and raw[0] != "0"

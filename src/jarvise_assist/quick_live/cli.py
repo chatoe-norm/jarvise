@@ -15,10 +15,15 @@ from jarvise.charts import analytics_db_path
 from jarvise_assist.quick_live.identity import normalise_account_label
 from jarvise_assist.quick_live.repo import (
     AccountResult,
+    SettingResult,
     bump_credential_era,
+    clear_inert_override,
     confirm_rotation,
+    inert_overrides,
     set_account_label,
+    set_inert_override,
 )
+from jarvise_assist.quick_live.settings_inert import INERT_REGISTRY, default_inert_text, inert_by_name
 from jarvise_ingest.db import open_db
 
 quick_account_app = typer.Typer(
@@ -98,6 +103,93 @@ def confirm_rotation_command(
         return confirm_rotation(conn, venue, trade_key_fp, read_key_fp, _wall_ms())
 
     _run(db, yes, write)
+
+
+@quick_account_app.command("setting")
+def setting_command(
+    action: Annotated[str, typer.Argument(help="show, set, or clear.")],
+    key: Annotated[str | None, typer.Argument(help="Setting key or alias.")] = None,
+    value: Annotated[str | None, typer.Argument(help="New value for set.")] = None,
+    db: Annotated[
+        Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
+    ] = None,
+    yes: Annotated[bool, typer.Option("--yes", help="Write or clear the override.")] = False,
+) -> None:
+    """Show, set, or clear one hidden inert setting. Writes need --yes."""
+    verb = action.strip().lower()
+    if verb not in {"show", "set", "clear"}:
+        _emit({"ok": False, "reason": "action"})
+        raise typer.Exit(code=2)
+    if verb == "show" and value is not None:
+        _emit({"ok": False, "reason": "unexpected_value"})
+        raise typer.Exit(code=2)
+    if verb == "clear" and value is not None:
+        _emit({"ok": False, "reason": "unexpected_value"})
+        raise typer.Exit(code=2)
+    if verb == "set" and (key is None or value is None):
+        _emit({"ok": False, "reason": "value" if key is not None else "unknown"})
+        raise typer.Exit(code=2)
+    if verb in {"set", "clear"} and key is None:
+        _emit({"ok": False, "reason": "unknown"})
+        raise typer.Exit(code=2)
+    conn = _open_conn(db)
+    try:
+        if verb == "show":
+            _show_setting(conn, key)
+            return
+        assert key is not None
+        result: SettingResult
+        if verb == "set":
+            assert value is not None
+            result = set_inert_override(conn, key, value, _wall_ms(), apply=yes)
+        else:
+            result = clear_inert_override(conn, key, _wall_ms(), apply=yes)
+    except ValueError as exc:
+        _emit({"ok": False, "reason": str(exc)})
+        raise typer.Exit(code=2) from None
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    finally:
+        conn.close()
+    if not result.ok or result.key is None or result.value is None:
+        _emit({"ok": False, "reason": result.reason})
+        raise typer.Exit(code=2)
+    if not yes:
+        _emit(
+            {
+                "ok": False,
+                "reason": "confirm_with_yes",
+                "key": result.key,
+                "value": result.value,
+            }
+        )
+        raise typer.Exit(code=2)
+    _emit({"key": result.key, "value": result.value})
+
+
+def _show_setting(conn: sqlite3.Connection, key: str | None) -> None:
+    stored = inert_overrides(conn)
+    if key is None:
+        rows = [
+            {"key": entry.key, "value": stored.get(entry.key, default_inert_text(entry.key))}
+            for entry in INERT_REGISTRY
+        ]
+        _emit({"settings": rows})
+        return
+    entry = inert_by_name(key)
+    if entry is None:
+        _emit({"ok": False, "reason": "unknown"})
+        raise typer.Exit(code=2)
+    _emit({"key": entry.key, "value": stored.get(entry.key, default_inert_text(entry.key))})
+
+
+def _open_conn(db: Path | None) -> sqlite3.Connection:
+    try:
+        return open_db(db if db is not None else analytics_db_path())
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
 
 
 def _run(

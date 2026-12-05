@@ -31,6 +31,7 @@ from jarvise_assist.quick_live.repo import (
     run_fenced_dispatch,
     stamp_intent,
 )
+from jarvise_assist.quick_live.settings_inert import inert_int
 
 
 def _close(**overrides: bool) -> CloseDupInputs:
@@ -1149,7 +1150,7 @@ def test_takeover_between_persist_and_recheck_aborts_the_unsent_attempt(tmp_path
                 fp,
                 "BTCUSDT",
                 "guard-1",
-                grant.expires_at_ms,
+                grant.expires_at_ms + inert_int("quick_fence_margin_ms"),
                 clock.mono,
                 purpose="guard",
             )

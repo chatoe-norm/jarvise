@@ -1,11 +1,18 @@
-"""Pure Quick fencing decisions. No I/O and no network."""
+"""Quick fencing decisions. Reading stored overrides is the only I/O. No network."""
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from jarvise_assist.quick_live.settings_inert import inert_default, inert_int, parse_reject_codes
+from jarvise_assist.quick_live.settings_inert import (
+    inert_by_name,
+    inert_default,
+    inert_int,
+    parse_reject_codes,
+    parse_stored_inert,
+)
 
 # Fixed order before every signed write (§3.2 item 1). A swapped step is an error.
 DISPATCH_ORDER: tuple[str, ...] = ("build", "sign", "persist", "recheck", "send")
@@ -59,47 +66,110 @@ class FenceSettings:
 
 _LEASE_INVARIANT = (
     "lease invariant: quick_guard_lease_s must be at least "
-    "quick_dispatch_valid_ms/1000 + 2 * quick_lease_renew_s"
+    "quick_dispatch_valid_ms/1000 + 2 * quick_lease_renew_s, "
+    "and quick_takeover_budget_s must be shorter than quick_guard_lease_s"
 )
 
+# Seconds to milliseconds. Unit conversion, not a policy threshold.
+_MS_PER_S = 1000
 
-def load_fence_settings() -> FenceSettings:
-    """Read every PR-2a fencing key from the inert registry.
 
-    Fails closed when the stored numbers break the lease invariant.
-    """
+def load_inert_overrides(conn: sqlite3.Connection) -> dict[str, str]:
+    """Read stored overrides. A missing table or a bad row fails closed."""
+    try:
+        rows = conn.execute("SELECT key, value FROM assist_quick_inert_setting").fetchall()
+    except sqlite3.Error as exc:
+        raise ValueError("inert overrides") from exc
+    found: dict[str, str] = {}
+    for row in rows:
+        key = str(row["key"])
+        if inert_by_name(key) is None:
+            raise ValueError(key)
+        raw = str(row["value"])
+        parse_stored_inert(key, raw)
+        found[key] = raw
+    return found
+
+
+def _resolved_int(key: str, overrides: dict[str, str]) -> int:
+    if key not in overrides:
+        return inert_int(key)
+    parsed = parse_stored_inert(key, overrides[key])
+    if type(parsed) is not int:
+        raise ValueError(key)
+    return parsed
+
+
+def _resolved_codes(overrides: dict[str, str]) -> tuple[int, ...]:
+    key = "quick_reject_codes"
+    if key not in overrides:
+        return parse_reject_codes(inert_default(key))
+    parsed = parse_stored_inert(key, overrides[key])
+    return parse_reject_codes(parsed)
+
+
+def build_fence_settings(overrides: dict[str, str] | None = None) -> FenceSettings:
+    """Registry defaults merged with override text. Bad text raises ValueError."""
+    raw = overrides or {}
+    for key, value in raw.items():
+        parse_stored_inert(key, value)
     settings = FenceSettings(
-        guard_lease_ms=inert_int("quick_guard_lease_s") * 1000,
-        lease_renew_s=inert_int("quick_lease_renew_s"),
-        dispatch_valid_ms=inert_int("quick_dispatch_valid_ms"),
-        fence_margin_ms=inert_int("quick_fence_margin_ms"),
-        takeover_budget_s=inert_int("quick_takeover_budget_s"),
-        protective_dup_max=inert_int("quick_protective_dup_max"),
-        close_dup_max=inert_int("quick_close_dup_max"),
-        unknown_poll_s=inert_int("quick_unknown_poll_s"),
-        unknown_alert_s=inert_int("quick_unknown_alert_s"),
-        reject_codes=parse_reject_codes(inert_default("quick_reject_codes")),
-        db_busy_ms=inert_int("quick_db_busy_ms"),
+        guard_lease_ms=_resolved_int("quick_guard_lease_s", raw) * _MS_PER_S,
+        lease_renew_s=_resolved_int("quick_lease_renew_s", raw),
+        dispatch_valid_ms=_resolved_int("quick_dispatch_valid_ms", raw),
+        fence_margin_ms=_resolved_int("quick_fence_margin_ms", raw),
+        takeover_budget_s=_resolved_int("quick_takeover_budget_s", raw),
+        protective_dup_max=_resolved_int("quick_protective_dup_max", raw),
+        close_dup_max=_resolved_int("quick_close_dup_max", raw),
+        unknown_poll_s=_resolved_int("quick_unknown_poll_s", raw),
+        unknown_alert_s=_resolved_int("quick_unknown_alert_s", raw),
+        reject_codes=_resolved_codes(raw),
+        db_busy_ms=_resolved_int("quick_db_busy_ms", raw),
     )
     return require_lease_invariant(settings)
 
 
+def load_fence_settings(conn: sqlite3.Connection | None = None) -> FenceSettings:
+    """Read fencing keys from the registry, then from overrides when ``conn`` is set.
+
+    Fails closed when the merged numbers break the lease invariant or a stored
+    value is not a legal setting. A bad row is never replaced with the default.
+    """
+    overrides = load_inert_overrides(conn) if conn is not None else None
+    return build_fence_settings(overrides)
+
+
 def lease_invariant_holds(settings: FenceSettings) -> bool:
     """``quick_guard_lease_s >= dispatch_valid_ms/1000 + 2 * quick_lease_renew_s``."""
-    return settings.guard_lease_ms >= settings.dispatch_valid_ms + 2 * settings.lease_renew_s * 1000
+    return settings.guard_lease_ms >= settings.dispatch_valid_ms + 2 * settings.lease_renew_s * _MS_PER_S
+
+
+def takeover_budget_within_lease(settings: FenceSettings) -> bool:
+    """``quick_takeover_budget_s * 1000 < quick_guard_lease_s * 1000``."""
+    return settings.takeover_budget_s * _MS_PER_S < settings.guard_lease_ms
 
 
 def require_lease_invariant(settings: FenceSettings) -> FenceSettings:
-    """Return ``settings`` or raise when the lease cannot cover a dispatch plus two renewals."""
-    if not lease_invariant_holds(settings):
+    """Return ``settings`` or raise when the lease cannot cover a dispatch plus two renewals.
+
+    An override must also keep the takeover budget shorter than the guard lease.
+    """
+    if not lease_invariant_holds(settings) or not takeover_budget_within_lease(settings):
         raise ValueError(_LEASE_INVARIANT)
     return settings
 
 
-def resolve_fence_settings(settings: FenceSettings | None = None) -> FenceSettings:
-    """Registry defaults, or a caller-supplied bundle. Both must satisfy the invariant."""
+def resolve_fence_settings(
+    settings: FenceSettings | None = None,
+    conn: sqlite3.Connection | None = None,
+) -> FenceSettings:
+    """Registry defaults, or a caller-supplied bundle. Both must satisfy the invariant.
+
+    When ``settings`` is omitted and ``conn`` is set, stored overrides are merged in.
+    A caller-supplied bundle is not overwritten by the table.
+    """
     if settings is None:
-        return load_fence_settings()
+        return load_fence_settings(conn)
     return require_lease_invariant(settings)
 
 
