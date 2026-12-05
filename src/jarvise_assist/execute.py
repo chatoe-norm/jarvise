@@ -1535,8 +1535,6 @@ _REASON_TH: dict[str, str] = {
     "not_tighter": "ระดับใหม่ไม่กระชับกว่าเดิม",
     "no_position": "ไม่มีไม้นี้แล้ว",
     "wrong_side": "ด้านไม่ตรงกับไม้ที่เปิด",
-    "night": "ช่วงคืนของบอท — เข้าไม้ไม่ได้",
-    "cutoff_block": "ช่วงตัดรอบ — เข้าไม้ไม่ได้",
     "universe": "เหรียญนี้อยู่นอกจักรวาลบอทเข้าไม้",
     "non_jv_order": "มีออเดอร์ที่ไม่ใช่ jv- บนสัญลักษณ์นี้",
     "quick_open": MSG_QUICK_OPEN,
@@ -2127,8 +2125,6 @@ def _confirm_guards_quick_entry(
         any_non_jv_open_order,
         cfg_became_stricter,
         check_quick_and_portfolio_caps,
-        in_entry_block_for_bot,
-        in_quick_bot_night,
         pause_blocks_bot,
         quick_chase_exceeded,
         quick_execute_enabled,
@@ -2157,18 +2153,6 @@ def _confirm_guards_quick_entry(
     side = str(intent["side"])
     cfg_raw = preview.get("cfg")
     frozen_cfg: dict[str, Any] = cfg_raw if isinstance(cfg_raw, dict) else {}
-
-    live_night_start = str(values["quick_night_start"])
-    live_night_end = str(values["quick_night_end"])
-    frozen_night_start = str(cfg_val(frozen_cfg, "quick_night_start", live_night_start))
-    frozen_night_end = str(cfg_val(frozen_cfg, "quick_night_end", live_night_end))
-    # Enforce union of frozen and live night windows (either blocked → refuse).
-    if in_quick_bot_night(now_ms_value, start=live_night_start, end=live_night_end) or in_quick_bot_night(
-        now_ms_value, start=frozen_night_start, end=frozen_night_end
-    ):
-        return "night"
-    if in_entry_block_for_bot(now_ms_value):
-        return "cutoff_block"
 
     if frozen_cfg and cfg_became_stricter(frozen_cfg, values):
         return "cfg_changed"

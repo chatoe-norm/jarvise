@@ -448,7 +448,8 @@ def test_b_guard_pause_any_reason_zero_writes(
     conn.close()
 
 
-def test_b_guard_bot_night_zero_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_b_guard_bot_night_allows_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """01:00 Asia/Bangkok used to be inside the bot night window. Entry is allowed."""
     _ey_env(monkeypatch)
     conn = open_db(tmp_path / "b_night.db")
     _seed_settings(conn)
@@ -456,8 +457,8 @@ def test_b_guard_bot_night_zero_writes(tmp_path: Path, monkeypatch: pytest.Monke
     tz = timezone(timedelta(hours=7))
     night = datetime(2026, 11, 26, 1, 0, tzinfo=tz)
     ts = int(night.timestamp() * 1000)
-    iid, _, _ = _insert_ready_intent(conn, ts=ts)
-    trade = RecordingTrade(mark=Decimal("100"))
+    iid, _, _ = _insert_ready_intent(conn, qty="0.2", ts=ts)
+    trade = RecordingTrade(mark=Decimal("100"), fill_qty=Decimal("0.2"))
     out = handle_exec_callback(
         conn,
         f"ey:{iid}",
@@ -467,31 +468,27 @@ def test_b_guard_bot_night_zero_writes(tmp_path: Path, monkeypatch: pytest.Monke
         trade=trade,
         now_ms_value=ts + 1_000,
     )
-    assert out.get("ok") is False
-    assert out.get("reason") == "night"
-    assert _mutating_calls(trade) == []
+    assert out.get("reason") not in {"night", "cutoff_block", "disabled", "expired", "paused", "cfg_changed"}
+    assert out.get("ok") is True, out
     conn.close()
 
 
-def test_b_guard_frozen_night_union_blocks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Frozen night still blocks even when live window was shortened."""
+def test_b_guard_frozen_night_keys_do_not_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pending intent whose frozen cfg still has night keys confirms at 07:00."""
     from jarvise_assist.execute import _confirm_guards_quick_entry
 
     _ey_env(monkeypatch)
     conn = open_db(tmp_path / "b_fnight.db")
     _seed_settings(conn)
     _seed_quick_settings(conn)
-    # Live config: shorter night ending 06:30; frozen still ends 07:30.
-    from jarvise_assist.quick_config import set_quick_config
-
-    ts_day = _daytime_ms()
-    set_quick_config(conn, "quick_night_end", "06:30", source="test", now_ms=ts_day)
     tz = timezone(timedelta(hours=7))
-    # 07:00 is free under live 06:30 end, but blocked under frozen 07:30.
     at = datetime(2026, 11, 26, 7, 0, tzinfo=tz)
     ts = int(at.timestamp() * 1000)
-    preview = _quick_preview()
-    preview["cfg"] = _full_cfg(quick_night_start="23:30", quick_night_end="07:30")
+    preview = _quick_preview(qty="0.2")
+    cfg = dict(preview["cfg"])
+    cfg["quick_night_start"] = "23:30"
+    cfg["quick_night_end"] = "07:30"
+    preview["cfg"] = cfg
     iid = insert_exec_intent(
         conn,
         kind="entry",
@@ -505,7 +502,7 @@ def test_b_guard_frozen_night_union_blocks(tmp_path: Path, monkeypatch: pytest.M
     intent = get_exec_intent(conn, iid)
     assert intent is not None
     trade = RecordingTrade(mark=Decimal("100"))
-    assert _confirm_guards_quick_entry(conn, intent, trade, now_ms_value=ts + 1) == "night"
+    assert _confirm_guards_quick_entry(conn, intent, trade, now_ms_value=ts + 1) is None
     conn.close()
 
 
