@@ -131,6 +131,8 @@ def test_web_and_jobs_forward_partner_username_settings() -> None:
         RELEASE_HOLD_DAYS_DEFAULT,
         RELEASE_HOLD_DAYS_ENV,
         RESERVED_ENV,
+        RETIRE_SUFFIX_DEFAULT,
+        RETIRE_SUFFIX_ENV,
     )
 
     text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
@@ -155,6 +157,11 @@ def test_web_and_jobs_forward_partner_username_settings() -> None:
     worker = _service_env(text, "worker")
     for key in expected:
         assert key not in worker
+    # set_username runs in web. The retire suffix is forwarded there.
+    web = _service_env(text, "web")
+    assert web[RETIRE_SUFFIX_ENV] == f"${{{RETIRE_SUFFIX_ENV}:-{RETIRE_SUFFIX_DEFAULT}}}"
+    assert RETIRE_SUFFIX_ENV not in _service_env(text, "jobs")
+    assert RETIRE_SUFFIX_ENV not in worker
 
 
 def test_assist_trade_key_env_is_jobs_only() -> None:

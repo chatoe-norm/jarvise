@@ -52,6 +52,10 @@ DEFAULT_RESERVED: Final = (
     "admin,jarvise,owner,system,root,support,official,partner,help,api,www,login,default"
 )
 
+# Same env name the retire path uses for a retired row. Username checks only.
+RETIRE_SUFFIX_ENV: Final = "JARVISE_PARTNER_RETIRE_NAME_SUFFIX"
+RETIRE_SUFFIX_DEFAULT: Final = "-closed"
+
 RATE_LIMIT_ENV: Final = "JARVISE_PARTNER_USERNAME_RATE_LIMIT"
 RATE_LIMIT_DEFAULT: Final = 10
 RATE_LIMIT_LO: Final = 1
@@ -181,6 +185,22 @@ def reserved_keys() -> frozenset[str]:
     return frozenset(keys)
 
 
+def retire_name_suffix() -> str:
+    """Suffix of a retired label. Blank or whitespace keeps ``-closed``. Read at call time."""
+    raw = (os.environ.get(RETIRE_SUFFIX_ENV) or "").strip()
+    if not raw:
+        return RETIRE_SUFFIX_DEFAULT
+    return raw
+
+
+def _retire_suffix_key() -> str:
+    """``name_key`` of the suffix, so case and NFKC variants match. Empty folds back to the default."""
+    key = ps.name_key(retire_name_suffix())
+    if key:
+        return key
+    return ps.name_key(RETIRE_SUFFIX_DEFAULT)
+
+
 def _charset_compiles(body: str) -> bool:
     if not body or len(body) > _CHARSET_MAX_BODY:
         return False
@@ -300,7 +320,8 @@ def _require_shape(canonical: str, key: str, current_key: str) -> None:
     folded = canonical.casefold()
     if folded.startswith(_LINE_PREFIX) or folded.startswith(_ID_PREFIX):
         raise UsernameError("reserved")
-    if key in reserved_keys():
+    suffix_key = _retire_suffix_key()
+    if key in reserved_keys() or (bool(suffix_key) and key.endswith(suffix_key)):
         raise UsernameError("reserved")
 
 

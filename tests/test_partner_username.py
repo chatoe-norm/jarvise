@@ -43,6 +43,7 @@ def _reset_username_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in list(os.environ):
         if key.startswith("JARVISE_PARTNER_USERNAME_"):
             monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv(uname.RETIRE_SUFFIX_ENV, raising=False)
     monkeypatch.setattr("jarvise_web.partner_portal_api.fx.resolve_quote", _offline_quote)
 
 
@@ -148,6 +149,48 @@ def test_validation_table(
     _raises(conn, pid, "ทดสอบ", "unchanged", now_ms=NOW + 4)
     assert ps.get_partner(conn, other)["name"] == "line-bbbbbbbb"
     assert ps.get_partner(conn, closed_id)["name"] == "ToTo"
+    conn.close()
+
+
+def _fullwidth_ascii(text: str) -> str:
+    return "".join(chr(ord(ch) + 0xFEE0) if "!" <= ch <= "~" else ch for ch in text)
+
+
+def test_retire_suffix_is_reserved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Names that end in the retire suffix are reserved. A name that only contains the word is not."""
+    suffix_env = uname.RETIRE_SUFFIX_ENV
+    monkeypatch.delenv(suffix_env, raising=False)
+    conn = _db(tmp_path)
+    partner, _token = _seed(conn, "line-retire0001")
+    admin_row, _token = _seed(conn, "line-retire0002", now_ms=NOW + 1)
+    # Retire itself renames outside set_username. A direct insert may still use the suffix.
+    inserted = ps.create_partner(conn, name="Kept-closed", now_ms=NOW + 2)
+    assert inserted["ok"] is True
+    fullwidth = _fullwidth_ascii("ToTo-closed")
+    assert ps.name_key(fullwidth) == "toto-closed"
+    for name in ("ToTo-closed", "toto-CLOSED", fullwidth):
+        _raises(conn, partner, name, "reserved")
+        _raises(conn, admin_row, name, "reserved", source="admin", actor="owner")
+    assert _set(conn, partner, "closedtoto").new_name == "closedtoto"
+    assert _set(conn, admin_row, "closedtoto2", source="admin", actor="owner").new_name == "closedtoto2"
+
+    monkeypatch.setenv(suffix_env, "-old")
+    overridden, _token = _seed(conn, "line-retire0003", now_ms=NOW + 3)
+    _raises(conn, overridden, "ToTo-old", "reserved")
+    _raises(conn, overridden, "toto-OLD", "reserved", source="admin", actor="owner")
+    assert _set(conn, overridden, "toto-closed", source="admin", actor="owner").new_name == "toto-closed"
+    partner_old, _token = _seed(conn, "line-retire0004", now_ms=NOW + 4)
+    _raises(conn, partner_old, "Mali-old", "reserved")
+    assert _set(conn, partner_old, "mali-closed").new_name == "mali-closed"
+
+    monkeypatch.setenv(suffix_env, "")
+    assert uname.retire_name_suffix() == uname.RETIRE_SUFFIX_DEFAULT
+    monkeypatch.setenv(suffix_env, "   ")
+    assert uname.retire_name_suffix() == uname.RETIRE_SUFFIX_DEFAULT
+    blank, _token = _seed(conn, "line-retire0005", now_ms=NOW + 5)
+    _raises(conn, blank, "Nana-closed", "reserved")
+    _raises(conn, blank, "nana-CLOSED", "reserved", source="admin", actor="owner")
+    assert _set(conn, blank, "nana-old").new_name == "nana-old"
     conn.close()
 
 

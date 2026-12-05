@@ -381,7 +381,11 @@ def test_snapshot_volume_is_private_and_jobs_mounts_it_read_only() -> None:
 
 def _without_username_settings(text: str) -> str:
     """Drop partner-username env lines so the historical service hashes stay put."""
-    return "".join(line for line in text.splitlines(keepends=True) if "JARVISE_PARTNER_USERNAME_" not in line)
+    return "".join(
+        line
+        for line in text.splitlines(keepends=True)
+        if "JARVISE_PARTNER_USERNAME_" not in line and "JARVISE_PARTNER_RETIRE_NAME_SUFFIX" not in line
+    )
 
 
 def _environment_block(text: str, service: str) -> str:
