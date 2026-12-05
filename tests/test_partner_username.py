@@ -1,0 +1,511 @@
+"""Partner self-set username: rules, migration 52, partner API, admin override."""
+
+from __future__ import annotations
+
+import base64
+import logging
+import os
+import sqlite3
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from jarvise_assist import partner_store as ps
+from jarvise_assist import partner_username as uname
+from jarvise_assist import partner_web_auth as auth
+from jarvise_assist.partner_admin import _find_partner_by_name
+from jarvise_assist.partner_fx_th import SOURCE_ENV, FxQuote
+from jarvise_assist.partner_owner_settings import HOUR_MS
+from jarvise_ingest.db import MIGRATIONS, SCHEMA_SQL, connect, migrate, open_db, schema_version
+from jarvise_web.app import app
+from jarvise_web.partner_portal_api import _username_hits
+
+NOW = 1_700_000_000_000
+
+
+def _offline_quote(**_kwargs: Any) -> FxQuote:
+    return FxQuote(
+        base_rate=Decimal("36"),
+        source=SOURCE_ENV,
+        spread_bps=0,
+        rate=Decimal("36"),
+    )
+
+
+@pytest.fixture(autouse=True)
+def _reset_username_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    uname._charset_warned = None
+    _username_hits.clear()
+    for key in list(os.environ):
+        if key.startswith("JARVISE_PARTNER_USERNAME_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr("jarvise_web.partner_portal_api.fx.resolve_quote", _offline_quote)
+
+
+def _db(tmp_path: Path) -> sqlite3.Connection:
+    return open_db(tmp_path / "username.db")
+
+
+def _seed(
+    conn: sqlite3.Connection,
+    name: str,
+    *,
+    approval: str = "approved",
+    status: str = "active",
+    count: int = 0,
+    set_at: int | None = None,
+    now_ms: int = NOW,
+) -> tuple[str, str]:
+    made = ps.create_partner(conn, name=name, now_ms=now_ms)
+    assert made["ok"] is True, made
+    pid = str(made["partner_id"])
+    if status != "active":
+        conn.execute("UPDATE partner SET status = ? WHERE id = ?", (status, pid))
+    conn.execute(
+        """
+        INSERT INTO partner_web_account (
+            partner_id, email, display_name, approval_status,
+            username_change_count, username_set_at_ms,
+            created_at_ms, updated_at_ms
+        ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?)
+        """,
+        (pid, name, approval, count, set_at, now_ms, now_ms),
+    )
+    token = auth.create_session(conn, pid, now_ms=auth.now_ms())
+    conn.commit()
+    return pid, token
+
+
+def _set(
+    conn: sqlite3.Connection,
+    pid: str,
+    name: str,
+    *,
+    source: str = "partner",
+    now_ms: int = NOW,
+    actor: str | None = None,
+) -> uname.UsernameSet:
+    return uname.set_username(
+        conn,
+        pid,
+        name,
+        source=source,
+        actor=actor if actor is not None else pid,
+        now_ms=now_ms,
+    )
+
+
+def _raises(conn: sqlite3.Connection, pid: str, name: str, code: str, **kwargs: Any) -> uname.UsernameError:
+    with pytest.raises(uname.UsernameError) as caught:
+        _set(conn, pid, name, **kwargs)
+    assert caught.value.code == code
+    return caught.value
+
+
+def _logs(conn: sqlite3.Connection, pid: str) -> list[sqlite3.Row]:
+    return list(
+        conn.execute(
+            "SELECT * FROM partner_username_log WHERE partner_id = ? ORDER BY id",
+            (pid,),
+        )
+    )
+
+
+def test_validation_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    conn = _db(tmp_path)
+    closed_id, _token = _seed(conn, "ToTo", status="closed", now_ms=NOW)
+    pid, _token = _seed(conn, "line-aaaaaaaa", now_ms=NOW + 1)
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_CHARSET", "A-Z]")
+    caplog.set_level(logging.WARNING)
+    thai = _set(conn, pid, "ทดสอบ", now_ms=NOW + 2)
+    assert thai.new_name == "ทดสอบ"
+    assert "not a usable character class" in caplog.text
+    assert uname.charset_body() == uname.DEFAULT_CHARSET
+
+    other, _token = _seed(conn, "line-bbbbbbbb", now_ms=NOW + 3)
+    cases = [
+        ("ab", "invalid_length"),
+        ("a" * 25, "invalid_length"),
+        ("bad name", "invalid_chars"),
+        ("Admin", "reserved"),
+        ("jarvise", "reserved"),
+        ("line-hello", "reserved"),
+        ("LINE-HELLO", "reserved"),
+        ("pt_abc", "reserved"),
+        ("PT_abc", "reserved"),
+        ("toto", "taken"),
+    ]
+    for name, code in cases:
+        _raises(conn, other, name, code, now_ms=NOW + 4)
+    _raises(conn, pid, "ทดสอบ", "unchanged", now_ms=NOW + 4)
+    assert ps.get_partner(conn, other)["name"] == "line-bbbbbbbb"
+    assert ps.get_partner(conn, closed_id)["name"] == "ToTo"
+    conn.close()
+
+
+def test_length_follows_env_and_clamps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_MIN_LEN", "5")
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_MAX_LEN", "8")
+    assert uname.min_len() == 5 and uname.max_len() == 8
+    conn = _db(tmp_path)
+    pid, _token = _seed(conn, "line-cccccccc")
+    _raises(conn, pid, "abcd", "invalid_length")
+    _raises(conn, pid, "abcdefghi", "invalid_length")
+    assert _set(conn, pid, "abcde").new_name == "abcde"
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_MAX_LEN", "100")
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_MIN_LEN", "0")
+    assert uname.max_len() == 24
+    assert uname.min_len() == 1
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_MAX_LEN", "2")
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_MIN_LEN", "10")
+    assert uname.max_len() == 2 and uname.min_len() == 2
+    conn.close()
+
+
+def test_one_time_limit_and_same_name_does_not_spend_it(tmp_path: Path) -> None:
+    conn = _db(tmp_path)
+    pid, _token = _seed(conn, "line-dddddddd")
+    _raises(conn, pid, "line-dddddddd", "unchanged")
+    assert _set(conn, pid, "Nicha").change_count == 1
+    _raises(conn, pid, "Nicha", "unchanged", now_ms=NOW + 5)
+    _raises(conn, pid, "Other", "limit_reached", now_ms=NOW + 5)
+    row = conn.execute(
+        "SELECT username_change_count, username_set_at_ms, display_name FROM partner_web_account WHERE partner_id = ?",
+        (pid,),
+    ).fetchone()
+    assert row["username_change_count"] == 1
+    assert row["username_set_at_ms"] == NOW
+    assert row["display_name"] == "Nicha"
+    assert ps.get_partner(conn, pid)["id"] == pid
+    assert len(_logs(conn, pid)) == 1
+    conn.close()
+
+
+def test_cooldown_when_more_than_one_change_is_allowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_MAX_CHANGES", "3")
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_COOLDOWN_HOURS", "10")
+    conn = _db(tmp_path)
+    pid, _token = _seed(conn, "line-eeeeeeee")
+    assert _set(conn, pid, "First", now_ms=NOW).change_count == 1
+    early = _raises(conn, pid, "Second", "cooldown", now_ms=NOW + HOUR_MS)
+    assert early.cooldown_until_ms == NOW + 10 * HOUR_MS
+    assert _set(conn, pid, "Second", now_ms=NOW + 10 * HOUR_MS).change_count == 2
+    assert _set(conn, pid, "Third", now_ms=NOW + 20 * HOUR_MS).change_count == 3
+    _raises(conn, pid, "Fourth", "limit_reached", now_ms=NOW + 40 * HOUR_MS)
+    conn.close()
+
+
+def test_allow_pending_rejected_and_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = _db(tmp_path)
+    pending, _token = _seed(conn, "line-pending1", approval="pending")
+    assert _set(conn, pending, "PendingOk").new_name == "PendingOk"
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_ALLOW_PENDING", "false")
+    blocked, _token = _seed(conn, "line-pending2", approval="pending", now_ms=NOW + 1)
+    _raises(conn, blocked, "Nope", "not_allowed")
+    approved, _token = _seed(conn, "line-approved", approval="approved", now_ms=NOW + 2)
+    assert _set(conn, approved, "ApprovedOk").new_name == "ApprovedOk"
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_ALLOW_PENDING", "maybe")
+    fallback, _token = _seed(conn, "line-pending3", approval="pending", now_ms=NOW + 3)
+    assert allow_name(conn, fallback, "FallbackOk")
+    rejected, _token = _seed(conn, "line-rejected", approval="rejected", now_ms=NOW + 4)
+    _raises(conn, rejected, "Nope2", "not_allowed")
+    closed, _token = _seed(conn, "line-closed01", status="closed", now_ms=NOW + 5)
+    _raises(conn, closed, "Nope3", "not_allowed")
+    conn.close()
+
+
+def allow_name(conn: sqlite3.Connection, pid: str, name: str) -> str:
+    return _set(conn, pid, name).new_name
+
+
+def test_admin_override_skips_budget_not_rules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_ALLOW_PENDING", "false")
+    conn = _db(tmp_path)
+    pid, _token = _seed(conn, "line-ffffffff", count=1, set_at=NOW - 10)
+    _raises(conn, pid, "Again", "limit_reached", now_ms=NOW)
+    result = _set(conn, pid, "AdminPick", source="admin", actor="owner", now_ms=NOW + 50)
+    assert result.change_count == 1
+    assert result.set_at_ms == NOW - 10
+    assert result.source == "admin"
+    row = conn.execute(
+        "SELECT display_name, username_change_count, username_set_at_ms FROM partner_web_account WHERE partner_id = ?",
+        (pid,),
+    ).fetchone()
+    assert row["display_name"] == "AdminPick"
+    assert row["username_change_count"] == 1
+    assert row["username_set_at_ms"] == NOW - 10
+    assert ps.get_partner(conn, pid)["id"] == pid
+    _raises(conn, pid, "bad name", "invalid_chars", source="admin", actor="owner")
+    _raises(conn, pid, "line-nope", "reserved", source="admin", actor="owner")
+    _raises(conn, pid, "pt_nope", "reserved", source="admin", actor="owner")
+    taken_id, _token = _seed(conn, "TakenName", now_ms=NOW + 2)
+    _raises(conn, pid, "takenname", "taken", source="admin", actor="owner")
+    closed, _token = _seed(conn, "line-closed99", status="closed", now_ms=NOW + 3)
+    _raises(conn, closed, "StillNo", "not_allowed", source="admin", actor="owner")
+    pending, _token = _seed(conn, "line-pendadm", approval="pending", now_ms=NOW + 4)
+    _raises(conn, pending, "SelfNo", "not_allowed")
+    assert _set(conn, pending, "AdminYes", source="admin", actor="owner", now_ms=NOW + 6).change_count == 0
+    with pytest.raises(uname.UsernameError) as missing:
+        uname.set_username(conn, "pt_missing", "Nope", source="admin", actor="owner", now_ms=NOW)
+    assert missing.value.code == "not_found"
+    logs = _logs(conn, pid)
+    assert [row["source"] for row in logs] == ["admin"]
+    assert logs[0]["actor"] == "owner"
+    assert logs[0]["old_name"] == "line-ffffffff"
+    assert logs[0]["new_name"] == "AdminPick"
+    assert ps.get_partner(conn, taken_id)["name"] == "TakenName"
+    conn.close()
+
+
+def test_log_is_append_only_and_lookup_follows_the_new_name(tmp_path: Path) -> None:
+    conn = _db(tmp_path)
+    pid, _token = _seed(conn, "line-11111111")
+    _set(conn, pid, "Mali")
+    with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+        conn.execute("UPDATE partner_username_log SET new_name = 'nope'")
+    conn.rollback()
+    with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+        conn.execute("DELETE FROM partner_username_log")
+    conn.rollback()
+    found = _find_partner_by_name(conn, "mali")
+    assert found is not None and str(found["id"]) == pid
+    assert _find_partner_by_name(conn, "line-11111111") is None
+    conn.close()
+
+
+def test_unique_race_maps_to_taken(tmp_path: Path) -> None:
+    conn = _db(tmp_path)
+    pid, _token = _seed(conn, "line-22222222")
+    conn.execute(
+        """
+        CREATE TRIGGER partner_name_race BEFORE UPDATE OF name ON partner
+        BEGIN
+            SELECT RAISE(ABORT, 'UNIQUE constraint failed: partner.name');
+        END
+        """
+    )
+    conn.commit()
+    _raises(conn, pid, "RaceName", "taken")
+    assert ps.get_partner(conn, pid)["name"] == "line-22222222"
+    assert _logs(conn, pid) == []
+    conn.close()
+
+
+def test_migration_52_upgrade_and_repair_write_nothing(tmp_path: Path) -> None:
+    path = tmp_path / "up.db"
+    conn = connect(path)
+    conn.executescript(SCHEMA_SQL)
+    for version, _name, fn, _repair in MIGRATIONS:
+        if version >= 52:
+            break
+        fn(conn)
+        conn.execute(f"PRAGMA user_version = {int(version)}")
+    conn.commit()
+    assert schema_version(conn) == 49
+    made = ps.create_partner(conn, name="line-legacy01", now_ms=NOW)
+    pid = str(made["partner_id"])
+    conn.execute(
+        """
+        INSERT INTO partner_web_account (
+            partner_id, display_name, approval_status, created_at_ms, updated_at_ms
+        ) VALUES (?, 'line-legacy01', 'approved', ?, ?)
+        """,
+        (pid, NOW, NOW),
+    )
+    conn.commit()
+    before = [tuple(row) for row in conn.execute("SELECT * FROM partner ORDER BY id")]
+    applied = migrate(conn)
+    assert applied == ["52:partner_username"]
+    assert schema_version(conn) == 52
+    cols = {str(row["name"]) for row in conn.execute("PRAGMA table_info(partner_web_account)")}
+    assert {"username_change_count", "username_set_at_ms"} <= cols
+    assert [tuple(row) for row in conn.execute("SELECT * FROM partner ORDER BY id")] == before
+    added = conn.execute(
+        """
+        SELECT display_name, username_change_count, username_set_at_ms
+        FROM partner_web_account WHERE partner_id = ?
+        """,
+        (pid,),
+    ).fetchone()
+    assert added["display_name"] == "line-legacy01"
+    assert added["username_change_count"] == 0
+    assert added["username_set_at_ms"] is None
+    names = {str(row["name"]) for row in conn.execute("SELECT name FROM sqlite_master")}
+    assert "partner_username_log_no_update" in names
+    assert "partner_username_log_no_delete" in names
+    start = conn.total_changes
+    cookie = conn.execute("PRAGMA schema_version").fetchone()[0]
+    assert migrate(conn) == []
+    assert conn.total_changes == start
+    assert conn.execute("PRAGMA schema_version").fetchone()[0] == cookie
+    conn.close()
+
+    fresh = open_db(tmp_path / "fresh.db")
+    try:
+        assert schema_version(fresh) == 52
+        again = fresh.total_changes
+        cookie2 = fresh.execute("PRAGMA schema_version").fetchone()[0]
+        assert migrate(fresh) == []
+        assert fresh.total_changes == again
+        assert fresh.execute("PRAGMA schema_version").fetchone()[0] == cookie2
+    finally:
+        fresh.close()
+
+
+def _session(token: str) -> dict[str, str]:
+    return {"Cookie": f"{auth.SESSION_COOKIE}={token}"}
+
+
+def _err(resp: Any) -> str:
+    body = resp.json()
+    if isinstance(body.get("error"), str):
+        return str(body["error"])
+    detail = body.get("detail")
+    if isinstance(detail, dict):
+        return str(detail.get("error"))
+    return str(detail)
+
+
+@pytest.fixture()
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    monkeypatch.setenv("JARVISE_DB", str(tmp_path / "api.db"))
+    monkeypatch.setenv("JARVISE_PARTNER_COOKIE_SECURE", "false")
+    monkeypatch.setenv("JARVISE_PARTNER_WEB_ORIGIN", "https://normfintech.cloud")
+    monkeypatch.setenv("JARVISE_PARTNER_THB_PER_USDT", "36")
+    monkeypatch.setenv("WEB_BASIC_AUTH_USER", "owner")
+    monkeypatch.setenv("WEB_BASIC_AUTH_PASSWORD", "secret")
+    key = base64.b64encode(os.urandom(32)).decode()
+    monkeypatch.setenv("JARVISE_PARTNER_WEB_KEY", key)
+    open_db(tmp_path / "api.db").close()
+    return TestClient(app)
+
+
+def _auth_headers(*, origin: str | None = "http://testserver", host: str = "testserver") -> dict[str, str]:
+    token = base64.b64encode(b"owner:secret").decode()
+    headers = {
+        "Authorization": f"Basic {token}",
+        "Content-Type": "application/json",
+        "Host": host,
+    }
+    if origin is not None:
+        headers["Origin"] = origin
+    return headers
+
+
+def test_partner_api_requires_session_and_pending_can_set(client: TestClient, tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "api.db")
+    pid, token = _seed(conn, "line-api00001", approval="pending")
+    conn.close()
+    naked = client.post("/api/partner/username", json={"username": "ApiName"})
+    assert naked.status_code == 401
+    me = client.get("/api/partner/me", headers=_session(token))
+    assert me.status_code == 200
+    status = me.json()["username"]
+    assert status["can_set"] is True
+    assert status["remaining"] == 1
+    assert status["change_count"] == 0
+    assert status["min_len"] == 3 and status["max_len"] == 24
+    assert status["charset_hint"] == uname.DEFAULT_CHARSET
+    positions = client.get("/api/partner/positions", headers=_session(token))
+    assert positions.status_code == 403
+    assert positions.json()["reason"] == "pending_approval"
+    saved = client.post("/api/partner/username", json={"username": "ApiName"}, headers=_session(token))
+    assert saved.status_code == 200
+    assert saved.json()["username"] == "ApiName"
+    assert saved.json()["change_count"] == 1
+    again = client.get("/api/partner/me", headers=_session(token))
+    assert again.json()["profile"]["name"] == "ApiName"
+    assert again.json()["username"]["can_set"] is False
+    assert again.json()["username"]["remaining"] == 0
+    blocked = client.post("/api/partner/username", json={"username": "Other"}, headers=_session(token))
+    assert blocked.status_code == 400
+    assert _err(blocked) == "limit_reached"
+    conn = open_db(tmp_path / "api.db")
+    assert ps.get_partner(conn, pid)["id"] == pid
+    assert ps.get_partner(conn, pid)["name"] == "ApiName"
+    conn.close()
+
+
+def test_partner_api_error_codes(client: TestClient, tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "api.db")
+    _closed, _token = _seed(conn, "TakenApi", status="closed")
+    _pid, token = _seed(conn, "line-api00002", now_ms=NOW + 1)
+    conn.close()
+    samples = [
+        ("x", 400, "invalid_length"),
+        ("has space", 400, "invalid_chars"),
+        ("support", 400, "reserved"),
+        ("line-zzzz", 400, "reserved"),
+        ("pt_zzzz", 400, "reserved"),
+        ("takenapi", 409, "taken"),
+        ("line-api00002", 400, "unchanged"),
+    ]
+    for name, status, code in samples:
+        resp = client.post("/api/partner/username", json={"username": name}, headers=_session(token))
+        assert resp.status_code == status, name
+        assert _err(resp) == code
+    assert (
+        client.post("/api/partner/username", json={"username": 1}, headers=_session(token)).status_code == 400
+    )
+
+
+def test_partner_username_rate_limit(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_RATE_LIMIT", "2")
+    conn = open_db(tmp_path / "api.db")
+    _pid, token = _seed(conn, "line-api00003")
+    conn.close()
+    headers = _session(token)
+    assert client.post("/api/partner/username", json={"username": "ab"}, headers=headers).status_code == 400
+    assert client.post("/api/partner/username", json={"username": "cd"}, headers=headers).status_code == 400
+    limited = client.post("/api/partner/username", json={"username": "abcd"}, headers=headers)
+    assert limited.status_code == 429
+    assert _err(limited) == "rate_limited"
+
+
+def test_admin_username_requires_basic_and_same_origin(client: TestClient, tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "api.db")
+    pid, _token = _seed(conn, "line-api00004", count=1, set_at=NOW)
+    conn.close()
+    url = f"/api/owner/partner/web-accounts/{pid}/username"
+    missing = client.post(url, json={"username": "FromAdmin"})
+    assert missing.status_code == 401
+    foreign = client.post(
+        url, json={"username": "FromAdmin"}, headers=_auth_headers(origin="https://evil.example")
+    )
+    assert foreign.status_code == 403
+    cross = client.post(
+        url,
+        json={"username": "FromAdmin"},
+        headers={**_auth_headers(origin=None), "sec-fetch-site": "cross-site"},
+    )
+    assert cross.status_code == 403
+    conn = open_db(tmp_path / "api.db")
+    assert ps.get_partner(conn, pid)["name"] == "line-api00004"
+    conn.close()
+    ok = client.post(url, json={"username": "FromAdmin"}, headers=_auth_headers())
+    assert ok.status_code == 200
+    assert ok.json()["username"] == "FromAdmin"
+    assert ok.json()["change_count"] == 1
+    bad = client.post(url, json={"username": "pt_nope"}, headers=_auth_headers())
+    assert bad.status_code == 400
+    assert _err(bad) == "reserved"
+    missing_partner = client.post(
+        "/api/owner/partner/web-accounts/pt_missing/username",
+        json={"username": "Nope"},
+        headers=_auth_headers(),
+    )
+    assert missing_partner.status_code == 404
+    assert _err(missing_partner) == "not_found"
+    overview = client.get("/api/owner/partner", headers=_auth_headers(origin=None))
+    row = next(item for item in overview.json()["web_accounts"] if item["partner_id"] == pid)
+    assert row["ledger_name"] == "FromAdmin"
+    assert row["username_change_count"] == 1
