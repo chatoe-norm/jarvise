@@ -253,7 +253,7 @@ def test_setting_cli_shows_and_writes_key_and_value_only(tmp_path: Path) -> None
     payload = json.loads(shown.stdout)
     rows = {item["key"]: item["value"] for item in payload["settings"]}
     assert rows["quick_fence_margin_ms"] == "500"
-    assert "quick_ledger_snapshot_max_age_s" not in rows
+    assert rows["quick_ledger_snapshot_max_age_s"] == "10"
     assert set(payload) == {"settings"}
     for item in payload["settings"]:
         assert set(item) == {"key", "value"}

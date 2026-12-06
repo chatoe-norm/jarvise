@@ -122,6 +122,21 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "quick_unknown_poll_s",
         "quick_unknown_alert_s",
         "quick_reject_codes",
+        "quick_ledger_snapshot_max_age_s",
+        "quick_ledger_retry_max",
+        "quick_ledger_snapshot_pair_retries",
+        "quick_ledger_shared_admission",
+        "quick_main_headroom_risk_u",
+        "quick_main_headroom_algo",
+        "quick_weight_budget_pct",
+        "quick_protect_reserve_pct",
+        "quick_rate_trust_mode",
+        "quick_backoff_s",
+        "quick_backoff_mult",
+        "quick_backoff_max_s",
+        "quick_ratelimit_refresh_min",
+        "quick_algo_cap",
+        "quick_algo_headroom",
     ]
     entry = INERT_REGISTRY[0]
     assert entry.alias == "dbbusy"
@@ -160,11 +175,17 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         assert "dbbusy" not in home
         assert "quick_db_busy_ms" not in home
         collected.extend(_keyboard_callbacks(home_kb))
+        rendered = [home]
         for group in GROUP_LABELS:
             text, keyboard = render_group(conn, group, now_ms=_LARGE_TS)
             assert "dbbusy" not in text
             assert "quick_db_busy_ms" not in text
+            rendered.append(text)
             collected.extend(_keyboard_callbacks(keyboard))
+        for item in INERT_REGISTRY:
+            for text in rendered:
+                assert item.key not in text
+                assert item.alias not in text
         for entry in QUICK_CONFIG:
             _text, keyboard = render_key(conn, entry.alias, now_ms=_LARGE_TS)
             collected.extend(_keyboard_callbacks(keyboard))
