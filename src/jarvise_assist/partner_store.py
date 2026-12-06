@@ -612,13 +612,26 @@ def commit_fee_change(
     mode: str,
     partner_id: str | None,
     new_bps: int | None,
+    expected_epoch_id: int | None = None,
 ) -> dict[str, Any]:
-    """Claim the pending row, settle accrued profit, then store the new rate. One transaction."""
+    """Claim the pending row, settle accrued profit, then store the new rate. One transaction.
+
+    ``expected_epoch_id`` is the epoch captured before the account read. None
+    means there was no epoch. A different id now refuses ``stale_epoch`` and
+    writes nothing, including the claim.
+    """
     try:
         with transaction(conn):
+            changed = _changed_epoch_refusal(conn, expected_epoch_id)
+            if changed is not None:
+                raise _SettingAbort(changed)
             claimed = _claim_setting_row(conn, row_id=row_id, token_hash=token_hash, now_ms=now_ms)
             if claimed is None:
                 return {"ok": False, "reason": "closed"}
+            from jarvise_assist.partner_epoch import command_before_cutover
+
+            if command_before_cutover(conn, int(claimed["created_ms"])):
+                raise _SettingAbort({"ok": False, "reason": "stale_epoch"})
             applied = _write_fee_change(
                 conn,
                 account_value=account_value,
@@ -743,16 +756,29 @@ def commit_limit_change(
     now_ms: int,
     kind: str,
     new_value: str,
+    expected_epoch_id: int | None = None,
 ) -> dict[str, Any]:
+    """Claim the pending row and store the limit. One transaction.
+
+    ``expected_epoch_id`` is the epoch captured before the confirm does any
+    external read. A different id refuses ``stale_epoch`` and writes nothing.
+    """
     canonical = canonical_limit_value(kind, new_value)
     key = _LIMIT_KIND_KEY.get(kind)
     if canonical is None or key is None:
         return {"ok": False, "reason": "bad_limit"}
     try:
         with transaction(conn):
+            changed = _changed_epoch_refusal(conn, expected_epoch_id)
+            if changed is not None:
+                raise _SettingAbort(changed)
             claimed = _claim_setting_row(conn, row_id=row_id, token_hash=token_hash, now_ms=now_ms)
             if claimed is None:
                 return {"ok": False, "reason": "closed"}
+            from jarvise_assist.partner_epoch import command_before_cutover
+
+            if command_before_cutover(conn, int(claimed["created_ms"])):
+                raise _SettingAbort({"ok": False, "reason": "stale_epoch"})
             source = _setting_source(claimed)
             try:
                 old_raw = _setting_raw(conn, key)
@@ -825,6 +851,57 @@ def name_key(name: str) -> str:
     return unicodedata.normalize("NFKC", str(name)).strip().casefold()
 
 
+def _changed_epoch_refusal(conn: sqlite3.Connection, expected_epoch_id: int | None) -> dict[str, Any] | None:
+    """Refuse when the latest epoch is not the one captured before the read.
+
+    None matches only when there is still no epoch. This only reads.
+    """
+    from jarvise_assist.partner_epoch import latest_epoch_id
+
+    if latest_epoch_id(conn) != expected_epoch_id:
+        return {"ok": False, "reason": "stale_epoch"}
+    return None
+
+
+def _stored_command_refusal(
+    conn: sqlite3.Connection,
+    *,
+    command_id: int | None,
+    command_created_ms: int | None,
+    expected_epoch_id: int | None = None,
+) -> dict[str, Any] | None:
+    """Refuse a stored web command inside the caller's immediate transaction.
+
+    Typed owner chat passes no row, and this returns None. A stored command
+    must still be ``confirmed``, must have been created at or after the latest
+    cutover, and must still see the epoch id captured before dispatch. The
+    passed creation time and the row's own time are both checked, so a newer
+    stamp cannot carry an older row. This only reads.
+    """
+    if command_id is None and command_created_ms is None:
+        return None
+    if command_id is None or command_created_ms is None:
+        return {"ok": False, "reason": "command_cancelled"}
+    changed = _changed_epoch_refusal(conn, expected_epoch_id)
+    if changed is not None:
+        return changed
+    from jarvise_assist.partner_epoch import command_before_cutover
+
+    if command_before_cutover(conn, int(command_created_ms)):
+        return {"ok": False, "reason": "stale_epoch"}
+    row = conn.execute(
+        "SELECT status, created_ms FROM partner_web_commands WHERE id = ?",
+        (int(command_id),),
+    ).fetchone()
+    if row is None or str(row["status"]) != "confirmed":
+        return {"ok": False, "reason": "command_cancelled"}
+    if command_before_cutover(conn, int(row["created_ms"])):
+        return {"ok": False, "reason": "stale_epoch"}
+    if int(row["created_ms"]) != int(command_created_ms):
+        return {"ok": False, "reason": "command_cancelled"}
+    return None
+
+
 def create_partner(
     conn: sqlite3.Connection,
     *,
@@ -832,6 +909,9 @@ def create_partner(
     is_admin: bool = False,
     now_ms: int,
     fee_rate_bps: int | None = None,
+    command_id: int | None = None,
+    command_created_ms: int | None = None,
+    expected_epoch_id: int | None = None,
 ) -> dict[str, Any]:
     """Insert a partner row. Admin forces fee_rate_bps = 0.
 
@@ -847,6 +927,14 @@ def create_partner(
     pid = _new_partner_id()
     ts = int(now_ms)
     with transaction(conn):
+        refused = _stored_command_refusal(
+            conn,
+            command_id=command_id,
+            command_created_ms=command_created_ms,
+            expected_epoch_id=expected_epoch_id,
+        )
+        if refused is not None:
+            return refused
         if is_admin:
             fee = 0
             override = None
@@ -902,7 +990,15 @@ def payouts_due_total(conn: sqlite3.Connection) -> Decimal:
     return usdt_from_micro(int(row["s"]))
 
 
-def create_invite(conn: sqlite3.Connection, partner_id: str, *, now_ms: int) -> dict[str, Any]:
+def create_invite(
+    conn: sqlite3.Connection,
+    partner_id: str,
+    *,
+    now_ms: int,
+    command_id: int | None = None,
+    command_created_ms: int | None = None,
+    expected_epoch_id: int | None = None,
+) -> dict[str, Any]:
     """Issue a one-time invite code; store only the sha256 hash."""
     row = get_partner(conn, partner_id)
     if row is None:
@@ -917,6 +1013,14 @@ def create_invite(conn: sqlite3.Connection, partner_id: str, *, now_ms: int) -> 
     digest = hashlib.sha256(code.encode()).hexdigest()
     expires = int(now_ms) + invite_ttl_ms(conn)
     with transaction(conn):
+        refused = _stored_command_refusal(
+            conn,
+            command_id=command_id,
+            command_created_ms=command_created_ms,
+            expected_epoch_id=expected_epoch_id,
+        )
+        if refused is not None:
+            return refused
         conn.execute(
             """
             UPDATE partner
@@ -998,8 +1102,24 @@ def bind_invite(
         return {"ok": False, "reason": "tg_in_use"}
 
 
-def unbind_partner(conn: sqlite3.Connection, partner_id: str, *, now_ms: int) -> dict[str, Any]:
+def unbind_partner(
+    conn: sqlite3.Connection,
+    partner_id: str,
+    *,
+    now_ms: int,
+    command_id: int | None = None,
+    command_created_ms: int | None = None,
+    expected_epoch_id: int | None = None,
+) -> dict[str, Any]:
     with transaction(conn):
+        refused = _stored_command_refusal(
+            conn,
+            command_id=command_id,
+            command_created_ms=command_created_ms,
+            expected_epoch_id=expected_epoch_id,
+        )
+        if refused is not None:
+            return refused
         row = get_partner(conn, partner_id)
         if row is None:
             return {"ok": False, "reason": "not_found"}
@@ -1052,19 +1172,32 @@ def close_summary(conn: sqlite3.Connection, partner_id: str) -> dict[str, Any]:
     row = get_partner(conn, pid)
     if row is None:
         return {"ok": False, "reason": "not_found"}
-    joined = conn.execute(
-        """
-        SELECT MIN(created_at_ms) AS m
-        FROM partner_event
-        WHERE partner_id = ? AND kind = 'deposit'
-        """,
-        (pid,),
-    ).fetchone()
+    from jarvise_assist.partner_epoch import join_event_floor
+
+    join_floor = join_event_floor(conn)
+    if join_floor is None:
+        joined = conn.execute(
+            """
+            SELECT MIN(created_at_ms) AS m
+            FROM partner_event -- partner-event: all-history
+            WHERE partner_id = ? AND kind = 'deposit'
+            """,
+            (pid,),
+        ).fetchone()
+    else:
+        joined = conn.execute(
+            """
+            SELECT MIN(created_at_ms) AS m
+            FROM partner_event -- partner-event: floor
+            WHERE partner_id = ? AND kind = 'deposit' AND rowid > ?
+            """,
+            (pid, join_floor),
+        ).fetchone()
     joined_at = int(joined["m"]) if joined is not None and joined["m"] is not None else None
     close_ev = conn.execute(
         """
         SELECT created_at_ms, cash_micro
-        FROM partner_event
+        FROM partner_event -- partner-event: all-history
         WHERE partner_id = ? AND kind = 'close'
         ORDER BY rowid DESC
         LIMIT 1
@@ -1404,7 +1537,7 @@ def deposit_kyc_required(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
         return False
     hit = conn.execute(
         """
-        SELECT 1 FROM partner_event
+        SELECT 1 FROM partner_event -- partner-event: all-history
         WHERE partner_id = ? AND kind = 'deposit'
         LIMIT 1
         """,
@@ -1936,8 +2069,20 @@ def apply_adjust_cost(
     reason: str,
     account_value: Decimal,
     now_ms: int,
+    *,
+    command_id: int | None = None,
+    command_created_ms: int | None = None,
+    expected_epoch_id: int | None = None,
 ) -> dict[str, Any]:
     with transaction(conn):
+        refused = _stored_command_refusal(
+            conn,
+            command_id=command_id,
+            command_created_ms=command_created_ms,
+            expected_epoch_id=expected_epoch_id,
+        )
+        if refused is not None:
+            return refused
         return _apply_adjust_cost_tx(
             conn, partner_id, new_cost, reason, account_value, now_ms, origin="manual"
         )
@@ -2355,7 +2500,10 @@ def _owner_tx_already_in_ledger(
     note: str | None,
 ) -> bool:
     if event_id is not None:
-        row = conn.execute("SELECT 1 AS n FROM partner_event WHERE id = ?", (event_id,)).fetchone()
+        row = conn.execute(
+            "SELECT 1 AS n FROM partner_event WHERE id = ? -- partner-event: all-history",
+            (event_id,),
+        ).fetchone()
         if row is not None:
             return True
     tran_id = _note_tran_id(note)
@@ -2363,7 +2511,7 @@ def _owner_tx_already_in_ledger(
         return False
     rows = conn.execute(
         """
-        SELECT id, note FROM partner_event
+        SELECT id, note FROM partner_event -- partner-event: all-history
         WHERE kind IN ('owner_deposit', 'owner_redeem') AND note IS NOT NULL
         """
     ).fetchall()
@@ -2419,7 +2567,7 @@ def owner_events_after(conn: sqlite3.Connection, t_ms: int, *, historical: bool 
     if historical:
         late_ev = conn.execute(
             """
-            SELECT COUNT(*) AS n FROM partner_event
+            SELECT COUNT(*) AS n FROM partner_event -- partner-event: all-history
             WHERE CASE
                 WHEN kind IN ('owner_deposit', 'owner_redeem')
                  AND effective_at_ms IS NOT NULL
@@ -2435,7 +2583,7 @@ def owner_events_after(conn: sqlite3.Connection, t_ms: int, *, historical: bool 
     else:
         late_ev = conn.execute(
             """
-            SELECT COUNT(*) AS n FROM partner_event
+            SELECT COUNT(*) AS n FROM partner_event -- partner-event: all-history
             WHERE created_at_ms > ?
                OR COALESCE(effective_at_ms, created_at_ms) > ?
             """,
@@ -2566,6 +2714,11 @@ def _apply_owner_tx(
         conn, event_id=eid if event_id is not None else None, kind=kind, note=note
     ):
         return {"ok": True, "reason": "already_recorded", "event_ids": [eid], "kind": kind}
+    if effective_at_ms is not None:
+        from jarvise_assist.partner_epoch import transfer_before_epoch
+
+        if transfer_before_epoch(conn, int(effective_at_ms)):
+            return {"ok": False, "reason": "transfer_before_epoch"}
     if refuse_events_after_ms is not None:
         late = owner_events_after(conn, int(refuse_events_after_ms), historical=True)
         if late is not None:
@@ -2712,8 +2865,16 @@ def apply_owner_deposit(
 
 
 def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Fold partner_event by rowid and compare to cached partner rows."""
+    """Fold partner_event by rowid and compare to cached partner rows.
+
+    After an epoch, the fold starts at zero on rows above the cutover. With no
+    epoch the floor is 0, and ``rowid > 0`` is every stored row.
+    """
+    from jarvise_assist.partner_epoch import event_floor_rowid, retire_event_ids
+
     mismatches: list[dict[str, Any]] = []
+    floor = event_floor_rowid(conn)
+    retire_ids = retire_event_ids(conn)
     partners = list_partners(conn)
     for p in partners:
         pid = str(p["id"])
@@ -2723,11 +2884,11 @@ def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
             """
             SELECT id, kind, units_delta_e8, cost_delta_micro,
                    units_after_e8, cost_after_micro
-            FROM partner_event
-            WHERE partner_id = ?
+            FROM partner_event -- partner-event: floor
+            WHERE partner_id = ? AND rowid > ?
             ORDER BY rowid
             """,
-            (pid,),
+            (pid, floor),
         ).fetchall()
         last_kind: str | None = None
         for ev in events:
@@ -2752,6 +2913,18 @@ def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
             cached_u = units_from_e8(int(p["units_e8"]))
             cached_c = usdt_from_micro(int(p["cost_micro"]))
             status = str(p["status"])
+            if not events and floor > 0 and status == "closed" and cached_u == 0 and cached_c == 0:
+                prior = conn.execute(
+                    """
+                    SELECT 1
+                    FROM partner_event -- partner-event: all-history
+                    WHERE partner_id = ? AND rowid <= ?
+                    LIMIT 1
+                    """,
+                    (pid, floor),
+                ).fetchone()
+                if prior is not None:
+                    continue
             expect_closed = last_kind == "close"
             if expect_closed:
                 if status != "closed" or cached_u != 0 or cached_c != 0:
@@ -2792,7 +2965,7 @@ def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
         status = str(req["status"])
         matching = conn.execute(
             """
-            SELECT id, kind FROM partner_event
+            SELECT id, kind FROM partner_event -- partner-event: all-history
             WHERE request_id = ? AND kind != 'fee_credit'
             """,
             (rid,),
@@ -2810,7 +2983,7 @@ def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
             event = (
                 conn.execute(
                     """
-                    SELECT cash_micro FROM partner_event
+                    SELECT cash_micro FROM partner_event -- partner-event: all-history
                     WHERE request_id = ? AND kind = ?
                     """,
                     (rid, kind),
@@ -2873,8 +3046,9 @@ def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
 
     events_all = conn.execute(
         """
-        SELECT id, partner_id, kind, request_id
-        FROM partner_event
+        SELECT id, partner_id, kind, request_id, rowid, cash_micro,
+               units_delta_e8, note, actor
+        FROM partner_event -- partner-event: all-history
         ORDER BY rowid
         """
     ).fetchall()
@@ -2886,6 +3060,17 @@ def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
             # Owner flows have no request_id. Do not flag them as withdraw/close.
             continue
         if kind in ("withdraw_profit", "close") and rid is None:
+            note = str(ev["note"] or "")
+            # A later epoch moves the floor past this close. The stored id still marks it.
+            if (
+                kind == "close"
+                and eid in retire_ids
+                and int(ev["cash_micro"]) == 0
+                and int(ev["units_delta_e8"]) == 0
+                and str(ev["actor"]) == "owner_reset"
+                and note.startswith("epoch_retire:")
+            ):
+                continue
             mismatches.append({"event_id": eid, "kind": kind, "request_id": None})
             continue
         if rid is None:
@@ -2919,16 +3104,20 @@ def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
 
 def _owner_flow_invariants(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """I2 total-units chain, I3 owner NAV identity, I5 non-negative, I6 admin-only."""
+    from jarvise_assist.partner_epoch import event_floor_rowid
+
     rows = conn.execute(
         """
         SELECT e.id, e.partner_id, e.kind, e.related_event_id,
                e.total_units_before_e8, e.units_delta_e8, e.units_after_e8,
                e.cost_after_micro, e.nav, e.account_value_micro, e.cash_micro,
                e.payouts_due_micro, p.is_admin
-        FROM partner_event e
+        FROM partner_event e -- partner-event: floor
         JOIN partner p ON p.id = e.partner_id
+        WHERE e.rowid > ?
         ORDER BY e.rowid
-        """
+        """,
+        (event_floor_rowid(conn),),
     ).fetchall()
     out: list[dict[str, Any]] = []
     running = 0

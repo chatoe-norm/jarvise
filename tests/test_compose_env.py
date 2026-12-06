@@ -64,6 +64,30 @@ def _bounded_int_env_names(root: Path) -> set[str]:
     return names
 
 
+def test_jobs_forwards_partner_reset_settings() -> None:
+    """Epoch-reset knobs reach jobs with the code defaults. Web does not run the reset."""
+    text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    jobs = _service_env(text, "jobs")
+    web = _service_env(text, "web")
+    expected = {
+        "JARVISE_PARTNER_RESET_NAV_SEED": "1.00",
+        "JARVISE_PARTNER_RESET_TOLERANCE_USDT": "1.00",
+        "JARVISE_PARTNER_RESET_BACKUP_MAX_AGE_MIN": "30",
+        "JARVISE_PARTNER_RESET_MIN_INTERVAL_HOURS": "24",
+        "JARVISE_PARTNER_RESET_REQUIRE_FLAT": "true",
+        "JARVISE_PARTNER_RESET_RESTART_JOIN_CLOCK": "true",
+        "JARVISE_PARTNER_RESET_ALLOW_NO_KYC": "false",
+        "JARVISE_PARTNER_RESET_BACKUP_DIR": "",
+        "JARVISE_PARTNER_RESET_REASON_MIN_CHARS": "10",
+        "JARVISE_PARTNER_RETIRE_NAME_SUFFIX": "",
+        "JARVISE_PARTNER_RETIRE_NAME_MAX_LEN": "24",
+    }
+    for key, default in expected.items():
+        assert jobs[key] == f"${{{key}:-{default}}}"
+        if key != "JARVISE_PARTNER_RETIRE_NAME_SUFFIX":
+            assert key not in web
+
+
 def test_jobs_forwards_owner_tx_bounds() -> None:
     """Owner hist/live age settings are forwarded with the code defaults."""
     from jarvise_assist.partner_owner_settings import (
@@ -131,7 +155,6 @@ def test_web_and_jobs_forward_partner_username_settings() -> None:
         RELEASE_HOLD_DAYS_DEFAULT,
         RELEASE_HOLD_DAYS_ENV,
         RESERVED_ENV,
-        RETIRE_SUFFIX_DEFAULT,
         RETIRE_SUFFIX_ENV,
     )
 
@@ -157,10 +180,12 @@ def test_web_and_jobs_forward_partner_username_settings() -> None:
     worker = _service_env(text, "worker")
     for key in expected:
         assert key not in worker
-    # set_username runs in web. The retire suffix is forwarded there.
+    # Same blank default on web and jobs. An empty value keeps the code fallback.
+    form = f"${{{RETIRE_SUFFIX_ENV}:-}}"
     web = _service_env(text, "web")
-    assert web[RETIRE_SUFFIX_ENV] == f"${{{RETIRE_SUFFIX_ENV}:-{RETIRE_SUFFIX_DEFAULT}}}"
-    assert RETIRE_SUFFIX_ENV not in _service_env(text, "jobs")
+    jobs = _service_env(text, "jobs")
+    assert web[RETIRE_SUFFIX_ENV] == form
+    assert jobs[RETIRE_SUFFIX_ENV] == form
     assert RETIRE_SUFFIX_ENV not in worker
 
 

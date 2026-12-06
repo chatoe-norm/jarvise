@@ -19,6 +19,12 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from jarvise_assist import partner_store as ps
+from jarvise_assist.partner_epoch import (
+    RETIRE_SUFFIX_ENV as RETIRE_SUFFIX_ENV,
+)
+from jarvise_assist.partner_epoch import (
+    retire_name_suffix as _epoch_retire_name_suffix,
+)
 from jarvise_assist.partner_owner_settings import DAY_MS, HOUR_MS, bounded_int_env
 from jarvise_ingest.db import transaction
 
@@ -58,8 +64,7 @@ DEFAULT_RESERVED: Final = (
     "admin,jarvise,owner,system,root,support,official,partner,help,api,www,login,default"
 )
 
-# Same env name the retire path uses for a retired row. Username checks only.
-RETIRE_SUFFIX_ENV: Final = "JARVISE_PARTNER_RETIRE_NAME_SUFFIX"
+# Env name is ``partner_epoch.RETIRE_SUFFIX_ENV``. Validation and the fallback live there.
 RETIRE_SUFFIX_DEFAULT: Final = "-closed"
 
 RATE_LIMIT_ENV: Final = "JARVISE_PARTNER_USERNAME_RATE_LIMIT"
@@ -189,11 +194,8 @@ def reserved_keys() -> frozenset[str]:
 
 
 def retire_name_suffix() -> str:
-    """Suffix of a retired label. Blank or whitespace keeps ``-closed``. Read at call time."""
-    raw = (os.environ.get(RETIRE_SUFFIX_ENV) or "").strip()
-    if not raw:
-        return RETIRE_SUFFIX_DEFAULT
-    return raw
+    """Suffix of a retired label. Blank or invalid values keep ``-closed``. Read at call time."""
+    return _epoch_retire_name_suffix()
 
 
 def _retire_suffix_key() -> str:
@@ -411,7 +413,7 @@ def name_is_held(
     ``partner_id`` set: that partner's own log rows do not hold the name, so
     they may take it back. ``None``: any partner's row holds it, which is what
     a new account sees. A row counts while ``at_ms >= now_ms - days``. ``0``
-    days disables the hold. A database from before migration 52 has no log, so
+    days disables the hold. A database from before migration 51 has no log, so
     nothing is held.
     """
     if not key:
