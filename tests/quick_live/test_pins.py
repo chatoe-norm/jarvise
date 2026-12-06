@@ -137,6 +137,7 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "quick_ratelimit_refresh_min",
         "quick_algo_cap",
         "quick_algo_headroom",
+        "quick_ban_default_s",
     ]
     entry = INERT_REGISTRY[0]
     assert entry.alias == "dbbusy"

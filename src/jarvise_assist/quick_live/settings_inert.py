@@ -45,6 +45,7 @@ class InertSetting:
     maximum: int | None = None
     kind: InertKind = "int"
     choices: tuple[str, ...] = ()
+    help: str = ""
 
     def __post_init__(self) -> None:
         if self.kind == "int":
@@ -154,6 +155,7 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         default=3,
         minimum=1,
         maximum=10,
+        help="Total attempts, including the first. 1 means no retry.",
     ),
     InertSetting(
         key="quick_ledger_snapshot_pair_retries",
@@ -245,6 +247,14 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         default=5,
         minimum=1,
         maximum=50,
+    ),
+    InertSetting(
+        key="quick_ban_default_s",
+        alias="bandef",
+        default=120,
+        minimum=30,
+        maximum=3600,
+        help="Ban length when a 418 response has no Retry-After.",
     ),
 )
 
@@ -349,7 +359,10 @@ def parse_stored_inert(key: str, raw: str) -> int | str | tuple[int, ...]:
 
 
 def _plain_int(raw: str) -> bool:
-    """Digits only, no sign, no leading zero. Bool text is not an int."""
+    """ASCII digits only, no sign, no leading zero. Bool text is not an int.
+
+    ``str.isdigit`` is true for non-ASCII digits. Those are rejected.
+    """
     if raw == "0":
         return True
-    return raw.isdigit() and raw[0] != "0"
+    return raw.isascii() and raw.isdigit() and raw[0] != "0"
