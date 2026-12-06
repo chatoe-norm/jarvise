@@ -33,7 +33,7 @@ def test_migration_52_sql_is_create_if_not_exists_only() -> None:
     assert "INSERT " not in upper
     assert "DELETE FROM" not in upper
     assert "BEFORE DELETE" in upper
-    assert len(_ASSIST_QUICK_LIVE_LEDGER_SQL) == 13
+    assert len(_ASSIST_QUICK_LIVE_LEDGER_SQL) == 14
     for statement in _ASSIST_QUICK_LIVE_LEDGER_SQL:
         assert "IF NOT EXISTS" in statement
 
@@ -212,6 +212,32 @@ def test_fact_tables_reject_mutation_and_a_prefixed_order_id(tmp_path: Path) -> 
         conn.rollback()
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute("UPDATE assist_quick_fill SET intent_id='other' WHERE trade_id=7")
+        conn.rollback()
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE assist_quick_fill SET trade_id=8 WHERE trade_id=7")
+        conn.rollback()
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE assist_quick_fill SET venue='paper' WHERE trade_id=7")
+        conn.rollback()
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE assist_quick_fill SET account_fp='other-fp' WHERE trade_id=7")
+        conn.rollback()
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE assist_quick_fill SET symbol='ETHUSDT' WHERE trade_id=7")
+        conn.rollback()
+        conn.execute(
+            """
+            INSERT INTO assist_quick_fill (
+                venue, account_fp, symbol, trade_id, order_id, qty_signed, price,
+                realized_pnl, commission, commission_asset, asset_price, event_ts_ms,
+                intent_id, attempt_id, leg, first_seen_at_ms
+            ) VALUES ('demo',?,'BTCUSDT',8,'56','1',NULL,'0','0','USDT',NULL,1,NULL,NULL,NULL,1)
+            """,
+            (fp,),
+        )
+        conn.commit()
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE assist_quick_fill SET intent_id='intent-1' WHERE trade_id=8")
         conn.rollback()
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute("DELETE FROM assist_quick_fill")

@@ -2907,6 +2907,15 @@ WHEN NEW.order_id IS NOT OLD.order_id
   OR (OLD.leg IS NOT NULL AND NEW.leg IS NOT OLD.leg)
   OR (OLD.asset_price IS NOT NULL AND NEW.asset_price IS NOT OLD.asset_price)
 BEGIN SELECT RAISE(ABORT, 'fill facts are immutable'); END""",
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_fill_identity_immutable
+BEFORE UPDATE ON assist_quick_fill
+WHEN NEW.venue IS NOT OLD.venue
+  OR NEW.account_fp IS NOT OLD.account_fp
+  OR NEW.symbol IS NOT OLD.symbol
+  OR NEW.trade_id IS NOT OLD.trade_id
+  OR (NEW.intent_id IS NOT NULL AND NEW.leg IS NULL)
+  OR (NEW.attempt_id IS NOT NULL AND NEW.leg IS NULL)
+BEGIN SELECT RAISE(ABORT, 'fill identity is immutable'); END""",
     """CREATE TRIGGER IF NOT EXISTS assist_quick_fill_no_delete
 BEFORE DELETE ON assist_quick_fill
 BEGIN SELECT RAISE(ABORT, 'fill rows are never deleted'); END""",
