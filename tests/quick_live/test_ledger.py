@@ -342,6 +342,9 @@ def _fill(
     *,
     order_id: str = "55",
     risk: str = "1",
+    margin: str = "0",
+    slot: str = "0",
+    algo: str = "0",
     pnl: str = "-10",
     commission: str = "1",
     asset: str = "USDT",
@@ -357,10 +360,17 @@ def _fill(
         asset,
         SERVER,
         risk=risk,
+        margin=margin,
+        slot=slot,
+        algo_slot=algo,
         entry_fee_risk=fee_risk,
         terminal=terminal,
         asset_price=price,
     )
+
+
+def _sid(symbol: str, raw: object) -> str:
+    return f"{symbol}:{raw}"
 
 
 def _weight(limit: int, used: int = 0, cost: int = 1) -> RateWindow:
@@ -380,6 +390,10 @@ def test_fee_sign_matches_the_worked_example() -> None:
     assert priced == "-2" and priced_tag is None
     missing, missing_tag = net_trade_amount("-10", "1", "BNB")
     assert missing is None and missing_tag == "BNB:1"
+    blank, blank_tag = net_trade_amount("0", "1", "")
+    assert blank is None and blank_tag == "fee"
+    free, free_tag = net_trade_amount("0", "0", "")
+    assert free == "0" and free_tag is None
     pegged, pegged_tag = net_trade_amount("0", "1.5", "USDC")
     assert pegged == "-1.5" and pegged_tag is None
     source = (
@@ -418,7 +432,7 @@ def test_settings_defaults_aliases_bounds_and_hidden_surface(
         parse_stored_inert("quick_backoff_s", "٥")
     assert loaded.ratelimit_refresh_min == 60
     assert loaded.algo_cap == 200 and loaded.algo_headroom == 5
-    assert rate_refresh_after_ms(loaded) == 60_000
+    assert rate_refresh_after_ms(loaded) == 3_600_000
     aliases = [item.alias.lower() for item in INERT_REGISTRY]
     assert len(aliases) == len(set(aliases))
     quick_aliases = {item.alias.lower() for item in QUICK_CONFIG}
@@ -745,7 +759,7 @@ def test_position_mismatch_and_stale_age_store_nothing(tmp_path: Path) -> None:
         aged = _admit(conn, held, fp)
         assert aged.ok
         snaps = [row for row in _rows(conn) if row["source"] == "snapshot"]
-        assert [row["source_id"] for row in snaps] == [str(SERVER - 11_000)]
+        assert [row["source_id"] for row in snaps] == [_sid("BTCUSDT", SERVER - 11_000)]
         mark = conn.execute(
             "SELECT server_ts FROM assist_quick_ledger_watermark WHERE stream='positions'"
         ).fetchone()
@@ -808,7 +822,7 @@ def test_stale_snapshot_is_ignored_and_a_released_reservation_stays_released(tmp
         second = _admit(conn, book, fp, proposal=_proposal("intent-2"))
         assert second.ok
         snapshots = [row for row in _rows(conn) if row["source"] == "snapshot"]
-        assert [row["source_id"] for row in snapshots] == [str(SERVER)]
+        assert [row["source_id"] for row in snapshots] == [_sid("BTCUSDT", SERVER)]
         released = [
             row
             for row in _rows(conn)
@@ -890,7 +904,9 @@ def test_partial_fill_keeps_the_remainder_until_terminal_release(tmp_path: Path)
         )
         assert again.ok and again.reason == "booked"
         assert alerts == [("book_mismatch", "released")]
-        late = [row for row in _rows(conn) if row["source"] == "trade" and row["source_id"] == "8"]
+        late = [
+            row for row in _rows(conn) if row["source"] == "trade" and row["source_id"] == _sid("BTCUSDT", 8)
+        ]
         assert {row["entry_kind"] for row in late} == {"realised", "exposure"}
         still = [
             row
@@ -943,7 +959,7 @@ def test_duplicate_exposure_does_not_keep_a_partial_consume(tmp_path: Path) -> N
             INSERT INTO assist_quick_ledger_entry (
                 venue, account_fp, symbol, resource, source, source_id, entry_kind,
                 amount, state, exchange_event_ts_ms, created_at_ms, updated_at_ms
-            ) VALUES (?, ?, 'BTCUSDT', 'risk', 'trade', '9', 'exposure', '1', 'open', NULL, ?, ?)
+            ) VALUES (?, ?, 'BTCUSDT', 'risk', 'trade', 'BTCUSDT:9', 'exposure', '1', 'open', NULL, ?, ?)
             """,
             (VENUE, fp, WALL, WALL),
         )
@@ -994,8 +1010,9 @@ def test_incomplete_fee_books_nothing_and_blocks_admission(tmp_path: Path) -> No
         )
         assert missing.reason == "fee_incomplete"
         assert [row for row in _rows(conn) if row["source"] == "trade"] == []
+        _attach_order(conn, fp, "77", symbol="ETHUSDT", intent="intent-eth")
         blocked = ExchangeBook()
-        blocked.add_trade(3, "1", symbol="ETHUSDT", asset="BNB", commission="1")
+        blocked.add_trade(3, "1", symbol="ETHUSDT", order_id="77", asset="BNB", commission="1")
         blocked.set_position("1", symbol="ETHUSDT")
         blocked.risk_by_symbol["BTCUSDT"] = "0"
         refused = _admit(
@@ -1037,7 +1054,7 @@ def test_funding_is_its_own_realised_row(tmp_path: Path) -> None:
         assert _admit(conn, book, fp).ok
         income_rows = [row for row in _rows(conn) if row["source"] == "income"]
         assert len(income_rows) == 1
-        assert income_rows[0]["source_id"] == "2"
+        assert income_rows[0]["source_id"] == _sid("BTCUSDT", "2")
         assert income_rows[0]["entry_kind"] == "realised"
         assert income_rows[0]["state"] == "consumed"
         assert income_rows[0]["amount"] == "-0.4"
@@ -1527,7 +1544,7 @@ def test_hour_old_held_position_repairs_and_admits(tmp_path: Path) -> None:
         )
         assert repaired.ok
         snap = next(row for row in _rows(conn) if row["source"] == "snapshot")
-        assert snap["source_id"] == str(old)
+        assert snap["source_id"] == _sid("BTCUSDT", old)
         mark = conn.execute(
             "SELECT server_ts FROM assist_quick_ledger_watermark WHERE stream='positions'"
         ).fetchone()
@@ -1564,8 +1581,16 @@ def test_repair_books_a_crashed_quick_fill_once(tmp_path: Path) -> None:
         exposure = [
             row for row in _rows(conn) if row["source"] == "trade" and row["entry_kind"] == "exposure"
         ]
-        assert len(realised) == 1 and realised[0]["amount"] == "-11" and realised[0]["source_id"] == "9"
-        assert len(exposure) == 1 and exposure[0]["amount"] == "2" and exposure[0]["source_id"] == "9"
+        assert (
+            len(realised) == 1
+            and realised[0]["amount"] == "-11"
+            and realised[0]["source_id"] == _sid("BTCUSDT", 9)
+        )
+        assert (
+            len(exposure) == 1
+            and exposure[0]["amount"] == "2"
+            and exposure[0]["source_id"] == _sid("BTCUSDT", 9)
+        )
         reserved = next(
             row for row in _rows(conn) if row["entry_kind"] == "reservation" and row["resource"] == "risk"
         )
@@ -1615,7 +1640,7 @@ def test_apply_new_trades_books_quick_and_skips_interleaved_main(tmp_path: Path)
         realised = [
             row for row in _rows(conn) if row["source"] == "trade" and row["entry_kind"] == "realised"
         ]
-        assert {row["source_id"] for row in realised} == {"10", "12"}
+        assert {row["source_id"] for row in realised} == {_sid("BTCUSDT", 10), _sid("BTCUSDT", 12)}
         assert int(_trades_mark(conn)["applied_trade_id"]) == 12
     finally:
         conn.close()
@@ -1647,7 +1672,11 @@ def test_applied_does_not_skip_unbooked_quick_ids(tmp_path: Path) -> None:
         realised = [
             row for row in _rows(conn) if row["source"] == "trade" and row["entry_kind"] == "realised"
         ]
-        assert {row["source_id"] for row in realised} == {"101", "102", "105"}
+        assert {row["source_id"] for row in realised} == {
+            _sid("BTCUSDT", 101),
+            _sid("BTCUSDT", 102),
+            _sid("BTCUSDT", 105),
+        }
         assert int(_trades_mark(conn)["applied_trade_id"]) == 105
     finally:
         conn.close()
@@ -2115,11 +2144,11 @@ def test_attempt_row_owns_the_trade_not_the_client_prefix(tmp_path: Path) -> Non
             for row in _rows(conn)
             if row["source"] == "trade" and row["entry_kind"] == "realised"
         }
-        assert realised == {"8"}
+        assert realised == {_sid("BTCUSDT", 8)}
         exposure = next(
             row for row in _rows(conn) if row["source"] == "trade" and row["entry_kind"] == "exposure"
         )
-        assert exposure["amount"] == "0.4" and exposure["source_id"] == "8"
+        assert exposure["amount"] == "0.4" and exposure["source_id"] == _sid("BTCUSDT", 8)
     finally:
         conn.close()
 
@@ -2185,7 +2214,7 @@ def test_apply_new_trades_matches_book_fill_on_reservation_gaps(tmp_path: Path) 
             for row in _rows(over)
             if row["source"] == "trade" and row["entry_kind"] == "realised"
         }
-        assert realised == {"4", "5"}
+        assert realised == {_sid("BTCUSDT", 4), _sid("BTCUSDT", 5)}
         risk = next(
             row for row in _rows(over) if row["entry_kind"] == "reservation" and row["resource"] == "risk"
         )
@@ -2205,7 +2234,7 @@ def test_apply_new_trades_matches_book_fill_on_reservation_gaps(tmp_path: Path) 
         exposure = next(
             row for row in _rows(missing) if row["source"] == "trade" and row["entry_kind"] == "exposure"
         )
-        assert exposure["amount"] == "1.5" and exposure["source_id"] == "6"
+        assert exposure["amount"] == "1.5" and exposure["source_id"] == _sid("BTCUSDT", 6)
         risk = next(
             row for row in _rows(missing) if row["entry_kind"] == "reservation" and row["resource"] == "risk"
         )
@@ -2239,7 +2268,7 @@ def test_booked_trade_does_not_look_fee_incomplete(tmp_path: Path) -> None:
             for row in _rows(conn)
             if row["source"] == "trade" and row["entry_kind"] == "realised"
         }
-        assert realised == {"4", "5"}
+        assert realised == {_sid("BTCUSDT", 4), _sid("BTCUSDT", 5)}
         follow = ExchangeBook()
         follow.add_trade(4, "0", asset="BNB", commission="1")
         follow.set_position("0")
@@ -2412,7 +2441,7 @@ def test_unbooked_stop_and_funding_count_in_the_day_check(tmp_path: Path) -> Non
             for row in _rows(stopped)
             if row["source"] == "trade" and row["entry_kind"] == "realised"
         }
-        assert realised == {"3": Decimal("0"), "4": Decimal("-0.05")}
+        assert realised == {_sid("BTCUSDT", 3): Decimal("0"), _sid("BTCUSDT", 4): Decimal("-0.05")}
     finally:
         stopped.close()
 
@@ -2439,7 +2468,7 @@ def test_unbooked_stop_and_funding_count_in_the_day_check(tmp_path: Path) -> Non
             for row in _rows(funded)
             if row["source"] == "income"
         }
-        assert incomes == {"up": Decimal("10"), "down": Decimal("-0.05")}
+        assert incomes == {_sid("BTCUSDT", "up"): Decimal("10"), _sid("BTCUSDT", "down"): Decimal("-0.05")}
     finally:
         funded.close()
 
@@ -2579,6 +2608,350 @@ def test_repair_skips_an_aborted_unused_planned_attempt(tmp_path: Path) -> None:
         assert stored["abort-client"] is None
         assert stored["planned-client"] is None
         assert stored["reject-client"] is None
+    finally:
+        conn.close()
+
+
+def _entry_keys(conn: sqlite3.Connection) -> list[tuple[str, str, str, str, str, str, str]]:
+    return [
+        (
+            str(row["symbol"]),
+            str(row["resource"]),
+            str(row["source"]),
+            str(row["source_id"]),
+            str(row["entry_kind"]),
+            str(row["amount"]),
+            str(row["state"]),
+        )
+        for row in _rows(conn)
+    ]
+
+
+def _mark_keys(conn: sqlite3.Connection) -> list[tuple[object, ...]]:
+    return [
+        tuple(row)
+        for row in conn.execute(
+            """
+            SELECT symbol, stream, server_ts, last_trade_id, applied_trade_id
+            FROM assist_quick_ledger_watermark
+            ORDER BY symbol, stream
+            """
+        )
+    ]
+
+
+def _open_algo(conn: sqlite3.Connection) -> Decimal:
+    total = Decimal("0")
+    for row in _rows(conn):
+        if row["resource"] != "algo_slot" or row["entry_kind"] != "exposure" or row["state"] != "open":
+            continue
+        if row["source"] != "trade":
+            continue
+        total += Decimal(str(row["amount"]))
+    return total
+
+
+def _release(conn: sqlite3.Connection, fp: str, symbol: str, intent: str) -> LedgerResult:
+    return release_remainder(
+        conn,
+        venue=VENUE,
+        account_fp=fp,
+        symbol=symbol,
+        intent_id=intent,
+        status="CANCELED",
+        now_ms=WALL,
+    )
+
+
+def test_same_trade_id_on_two_symbols_keeps_both_algo_exposures(tmp_path: Path) -> None:
+    def _check(conn: sqlite3.Connection) -> None:
+        cash = {
+            str(row["symbol"])
+            for row in _rows(conn)
+            if row["source"] == "trade" and row["entry_kind"] == "realised"
+        }
+        algo = {
+            str(row["source_id"])
+            for row in _rows(conn)
+            if row["resource"] == "algo_slot" and row["entry_kind"] == "exposure"
+        }
+        assert cash == {"BTCUSDT", "ETHUSDT"}
+        assert algo == {_sid("BTCUSDT", 7), _sid("ETHUSDT", 7)}
+        assert _open_algo(conn) == Decimal("2")
+        assert all(str(row["symbol"]) == "" for row in _rows(conn) if row["resource"] == "algo_slot")
+
+    filled, filled_fp = _account(tmp_path, "book-fill.db")
+    try:
+        assert _admit(
+            filled, ExchangeBook(), filled_fp, proposal=_proposal("intent-btc", risk="2", algo="1")
+        ).ok
+        assert _admit(
+            filled,
+            ExchangeBook(),
+            filled_fp,
+            symbol="ETHUSDT",
+            holder="entry-2",
+            proposal=_proposal("intent-eth", risk="2", algo="1"),
+        ).ok
+        _attach_order(filled, filled_fp, "55", symbol="BTCUSDT", intent="intent-btc")
+        _attach_order(filled, filled_fp, "55", symbol="ETHUSDT", intent="intent-eth")
+        fill = _fill(trade_id=7, risk="1", algo="1", pnl="0", commission="0")
+        assert book_fill(
+            filled, venue=VENUE, account_fp=filled_fp, symbol="BTCUSDT", fill=fill, now_ms=WALL
+        ).ok
+        assert book_fill(
+            filled, venue=VENUE, account_fp=filled_fp, symbol="ETHUSDT", fill=fill, now_ms=WALL
+        ).ok
+        assert _release(filled, filled_fp, "BTCUSDT", "intent-btc").ok
+        assert _release(filled, filled_fp, "ETHUSDT", "intent-eth").ok
+        _check(filled)
+    finally:
+        filled.close()
+
+    scanned, scanned_fp = _account(tmp_path, "scan.db")
+    try:
+        assert _admit(
+            scanned, ExchangeBook(), scanned_fp, proposal=_proposal("intent-btc", risk="2", algo="1")
+        ).ok
+        assert _admit(
+            scanned,
+            ExchangeBook(),
+            scanned_fp,
+            symbol="ETHUSDT",
+            holder="entry-2",
+            proposal=_proposal("intent-eth", risk="2", algo="1"),
+        ).ok
+        _attach_order(scanned, scanned_fp, "55", symbol="BTCUSDT", intent="intent-btc")
+        _attach_order(scanned, scanned_fp, "55", symbol="ETHUSDT", intent="intent-eth")
+        book = ExchangeBook()
+        book.add_trade(7, "0", symbol="BTCUSDT", pnl="0", commission="0", risk_u="1")
+        book.add_trade(7, "0", symbol="ETHUSDT", pnl="0", commission="0", risk_u="1")
+        assert apply_new_trades(
+            scanned, venue=VENUE, account_fp=scanned_fp, symbol="BTCUSDT", reader=book, now_ms=WALL
+        ).ok
+        assert apply_new_trades(
+            scanned, venue=VENUE, account_fp=scanned_fp, symbol="ETHUSDT", reader=book, now_ms=WALL
+        ).ok
+        assert _release(scanned, scanned_fp, "BTCUSDT", "intent-btc").ok
+        assert _release(scanned, scanned_fp, "ETHUSDT", "intent-eth").ok
+        _check(scanned)
+    finally:
+        scanned.close()
+
+    repaired, repaired_fp = _account(tmp_path, "repair.db")
+    try:
+        assert _admit(
+            repaired, ExchangeBook(), repaired_fp, proposal=_proposal("intent-btc", risk="2", algo="1")
+        ).ok
+        assert _admit(
+            repaired,
+            ExchangeBook(),
+            repaired_fp,
+            symbol="ETHUSDT",
+            holder="entry-2",
+            proposal=_proposal("intent-eth", risk="2", algo="1"),
+        ).ok
+        _attach_order(repaired, repaired_fp, "55", symbol="BTCUSDT", intent="intent-btc")
+        _attach_order(repaired, repaired_fp, "55", symbol="ETHUSDT", intent="intent-eth")
+        book = ExchangeBook()
+        book.add_trade(7, "0", symbol="BTCUSDT", pnl="0", commission="0", risk_u="1")
+        book.add_trade(7, "0", symbol="ETHUSDT", pnl="0", commission="0", risk_u="1")
+        assert repair_ledger(
+            repaired,
+            venue=VENUE,
+            account_fp=repaired_fp,
+            symbols=("BTCUSDT", "ETHUSDT"),
+            reader=book,
+            now_ms=WALL,
+        ).ok
+        assert _release(repaired, repaired_fp, "BTCUSDT", "intent-btc").ok
+        assert _release(repaired, repaired_fp, "ETHUSDT", "intent-eth").ok
+        _check(repaired)
+    finally:
+        repaired.close()
+
+
+def test_same_order_id_on_another_symbol_still_counts_as_main(tmp_path: Path) -> None:
+    settings = replace(build_ledger_settings(), account_risk_cap_u=Decimal("3"))
+    conn, fp = _account(tmp_path)
+    try:
+        _attach_order(conn, fp, "55", symbol="BTCUSDT", intent="intent-btc")
+        book = ExchangeBook()
+        book.orders = [{"symbol": "ETHUSDT", "orderId": "55", "risk_u": "9"}]
+        refused = _admit(
+            conn,
+            book,
+            fp,
+            proposal=_proposal("intent-new", risk="1", cap="10"),
+            settings=settings,
+        )
+        assert refused.reason == "account_cap"
+        assert _rows(conn) == []
+    finally:
+        conn.close()
+
+    owned, owned_fp = _account(tmp_path, "owned.db")
+    try:
+        _attach_order(owned, owned_fp, "55", symbol="BTCUSDT", intent="intent-btc")
+        book = ExchangeBook()
+        book.orders = [{"symbol": "BTCUSDT", "orderId": "55", "risk_u": "9"}]
+        assert _admit(
+            owned,
+            book,
+            owned_fp,
+            proposal=_proposal("intent-new", risk="1", cap="10"),
+            settings=settings,
+        ).ok
+    finally:
+        owned.close()
+
+    algo, algo_fp = _account(tmp_path, "algo-ns.db")
+    try:
+        _attach_order(algo, algo_fp, "algo:55", symbol="ETHUSDT", intent="intent-algo")
+        book = ExchangeBook()
+        book.orders = [{"symbol": "ETHUSDT", "orderId": "55", "risk_u": "9"}]
+        refused = _admit(
+            algo,
+            book,
+            algo_fp,
+            symbol="BTCUSDT",
+            proposal=_proposal("intent-new", risk="1", cap="10"),
+            settings=settings,
+        )
+        assert refused.reason == "account_cap"
+        assert _rows(algo) == []
+    finally:
+        algo.close()
+
+
+def test_cap_sees_exposure_restored_from_a_released_fill(tmp_path: Path) -> None:
+    def _prepare(name: str) -> tuple[sqlite3.Connection, str, ExchangeBook]:
+        conn, fp = _account(tmp_path, name)
+        first = _admit(conn, ExchangeBook(), fp, proposal=_proposal("intent-old", risk="1", cap="10"))
+        assert first.ok and first.epoch is not None
+        _attach_order(conn, fp, "55", intent="intent-old")
+        assert _release(conn, fp, "BTCUSDT", "intent-old").ok
+        assert release_lease(conn, VENUE, fp, "BTCUSDT", "entry-1", first.epoch, WALL).ok
+        book = ExchangeBook()
+        book.add_trade(7, "1", order_id="55", pnl="0", commission="0", risk_u="3")
+        book.set_position("1")
+        book.risk_by_symbol["BTCUSDT"] = "0"
+        return conn, fp, book
+
+    day, day_fp, day_book = _prepare("day.db")
+    try:
+        rows_before = _entry_keys(day)
+        marks_before = _mark_keys(day)
+        refused = _admit(day, day_book, day_fp, proposal=_proposal("intent-new", risk="1", cap="2"))
+        assert refused.reason == "day_cap"
+        assert _entry_keys(day) == rows_before
+        assert _mark_keys(day) == marks_before
+    finally:
+        day.close()
+
+    account, account_fp, account_book = _prepare("account.db")
+    try:
+        rows_before = _entry_keys(account)
+        marks_before = _mark_keys(account)
+        settings = replace(build_ledger_settings(), account_risk_cap_u=Decimal("2"))
+        refused = _admit(
+            account,
+            account_book,
+            account_fp,
+            proposal=_proposal("intent-new", risk="1", cap="10"),
+            settings=settings,
+        )
+        assert refused.reason == "account_cap"
+        assert _entry_keys(account) == rows_before
+        assert _mark_keys(account) == marks_before
+    finally:
+        account.close()
+
+
+def test_repair_books_filled_and_partial_canceled_attempts_without_an_order_id(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path)
+    try:
+        _attach_order(
+            conn,
+            fp,
+            None,
+            intent="intent-filled",
+            client_id="filled-client",
+            state="TERMINAL",
+            outcome="FILLED",
+        )
+        _attach_order(
+            conn,
+            fp,
+            None,
+            symbol="ETHUSDT",
+            intent="intent-cancel",
+            client_id="cancel-client",
+            state="TERMINAL",
+            outcome="CANCELED",
+        )
+        _attach_order(
+            conn,
+            fp,
+            None,
+            intent="intent-reject",
+            client_id="reject-client",
+            state="TERMINAL",
+            outcome="REJECTED",
+        )
+        book = ExchangeBook()
+        book.orders_by_client[("BTCUSDT", "filled-client")] = {"orderId": "4242", "status": "FILLED"}
+        book.orders_by_client[("ETHUSDT", "cancel-client")] = {
+            "orderId": "4243",
+            "status": "CANCELED",
+            "executedQty": "0.4",
+        }
+        book.add_trade(7, "1", symbol="BTCUSDT", order_id="4242", pnl="0", commission="0")
+        book.add_trade(8, "0.4", symbol="ETHUSDT", order_id="4243", pnl="0", commission="0")
+        book.set_position("1", symbol="BTCUSDT")
+        book.set_position("0.4", symbol="ETHUSDT")
+        assert repair_ledger(
+            conn,
+            venue=VENUE,
+            account_fp=fp,
+            symbols=("BTCUSDT", "ETHUSDT"),
+            reader=book,
+            now_ms=WALL,
+        ).ok
+        stored = {
+            str(row["client_order_id"]): row["exchange_order_id"]
+            for row in conn.execute("SELECT client_order_id, exchange_order_id FROM assist_quick_attempt")
+        }
+        assert book.calls.count("query_order") == 2
+        assert stored["filled-client"] == "4242"
+        assert stored["cancel-client"] == "4243"
+        assert stored["reject-client"] is None
+        cash = {
+            (str(row["symbol"]), str(row["amount"]))
+            for row in _rows(conn)
+            if row["source"] == "trade" and row["entry_kind"] == "realised"
+        }
+        assert cash == {("BTCUSDT", "0"), ("ETHUSDT", "0")}
+    finally:
+        conn.close()
+
+
+def test_nonzero_commission_without_an_asset_blocks_admission(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path)
+    try:
+        _attach_order(conn, fp, "55")
+        missing = ExchangeBook()
+        missing.add_trade(3, "1", order_id="55", pnl="0", commission="1", asset="")
+        missing.set_position("1")
+        missing.risk_by_symbol["BTCUSDT"] = "0"
+        refused = _admit(conn, missing, fp)
+        assert refused.reason == "fee_incomplete"
+        assert _rows(conn) == []
+        priced = ExchangeBook()
+        priced.add_trade(3, "1", order_id="55", pnl="0", commission="0", asset="")
+        priced.set_position("1")
+        priced.risk_by_symbol["BTCUSDT"] = "0"
+        assert _admit(conn, priced, fp).ok
     finally:
         conn.close()
 
