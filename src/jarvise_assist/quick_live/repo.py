@@ -761,11 +761,15 @@ def set_inert_override(
 
     The merged fence settings must still satisfy the lease invariant. A value
     outside the registry, or a merge that breaks that invariant, raises
-    ``ValueError`` and writes nothing.
+    ``ValueError`` and writes nothing. ``None`` raises ``ValueError`` as well.
+    Clearing an override is ``clear_inert_override``. The empty display text
+    of an unset decimal default stays in ``default_inert_text``.
     """
     entry = inert_by_name(key)
     if entry is None:
         return SettingResult(False, "unknown")
+    if value is None:
+        raise ValueError(entry.key)
     source_s = _source(source)
     wall = _ms(now_ms, "now_ms")
     text = canonical_inert_text(entry.key, value)

@@ -6,11 +6,14 @@ Functions that run inside an open transaction do not start another one and do
 not call the client.
 
 Streak, group, and ``proposed_U`` formulas are PR-7. This module reserves the
-caller's amounts and the caller's ``U``. The day check compares
-``gross_loss + open Quick risk + proposed`` with the caller-supplied
-``risk_cap_u``. The account check compares Main risk, Quick headroom, open
-Quick risk, and the proposal with ``account_risk_cap_u`` when that hidden
-setting is set, and is skipped when it is unset.
+caller's amounts and the caller's ``U``. The day check compares booked gross
+loss, the Quick losses and funding this pre-read would book, open Quick risk,
+and the proposal with the caller-supplied ``risk_cap_u``. That preview writes
+nothing; booking still happens later in the same transaction. Gross loss sums
+the USDT losses and divides by the proposal's ``U`` once. The account check
+compares Main risk, Quick headroom, open Quick risk, and the proposal with
+``account_risk_cap_u`` when that hidden setting is set, and is skipped when
+it is unset.
 ``algo_slot`` rows use ``symbol=''`` (account-wide). Snapshot ``amount`` is the
 signed position quantity and is excluded from U sums.
 
@@ -42,6 +45,8 @@ position read and a second sample taken after the open-order, algo, income,
 and account position reads. ``updateTime`` is only the snapshot version stamp. ``release_remainder`` does not book fills: a
 positive ``executed_qty`` is refused until those trade ids already have
 realised rows. Reducing exposure (SETTLING) is not in this module.
+``query_order`` looks up a regular order by its planned client id. Algo legs
+are not looked up by client id in this PR.
 
 Policy numbers live in the inert registry. The literals below are not thresholds:
 ``0`` empty sentinel, ``100`` percent base, ``1000`` milliseconds per second,
@@ -126,12 +131,14 @@ class LedgerReader(Protocol):
       still bound the read with a time window: the real futures ``userTrades``
       call requires one when ``fromId`` is absent. Rows are for ``symbol`` only.
       Optional ``clientOrderId`` is the Quick client id when the adapter has it.
-    - ``query_order`` looks up one order by ``origClientOrderId`` (the planned
-      client id stored on the attempt before send). It returns the order
-      payload, including ``orderId``, or ``None`` when the exchange has no
-      such order. Repair calls it before ``BEGIN IMMEDIATE`` for an attempt
+    - ``query_order`` looks up one regular order by ``origClientOrderId`` (the
+      planned client id stored on the attempt before send). It returns the
+      order payload, including ``orderId``, or ``None`` when the exchange has
+      no such order. Repair calls it before ``BEGIN IMMEDIATE`` for an attempt
       whose exchange order id was never stored. It must not run inside a
-      ledger transaction.
+      ledger transaction. Algo legs are not looked up by client id in this PR
+      (no ``clientAlgoId`` query; a repaired order is adopted with ``algo``
+      false).
     - Open orders that are not Quick must carry ``risk_u`` (decimal string).
       A missing or unparsable ``risk_u`` refuses admission (``main_unpriced``).
     - ``position_risk_u(symbol)`` is optional. The ledger reads it with
@@ -984,8 +991,13 @@ def _gross_loss_u(
     venue: str,
     account_fp: str,
     unit: Decimal,
+    extra_usdt: Decimal,
 ) -> Decimal:
-    """Sum of realised losses in U. Profits do not reduce it. Day windows are PR-7."""
+    """Realised losses in U. Profits do not reduce the sum. Day windows are PR-7.
+
+    USDT losses are added first, including ``extra_usdt`` from rows this
+    transaction has not written yet, and that total is divided by ``unit`` once.
+    """
     rows = conn.execute(
         """
         SELECT amount FROM assist_quick_ledger_entry
@@ -995,12 +1007,12 @@ def _gross_loss_u(
         """,
         (venue, account_fp),
     ).fetchall()
-    total = Decimal("0")
+    total = extra_usdt
     for row in rows:
         amount = Decimal(str(row["amount"]))
         if amount < 0:
-            total += (-amount) / unit
-    return total
+            total -= amount
+    return total / unit
 
 
 def _sum_open(
@@ -1499,8 +1511,9 @@ def _book_prefix_realised(
     """Book cash and exposure for Quick trades with id <= ``trade_S`` above ``applied``.
 
     Ids at or below ``applied`` are already in the booked prefix and are not
-    priced again. A trade without ``risk_u`` takes the intent's open
-    reservation. Returns the contiguous booked Quick prefix, or
+    priced again. ``risk_u`` sets the risk portion when it is present. Margin,
+    slot, and algo_slot come from the open reservation, as does risk when
+    ``risk_u`` is absent. Returns the contiguous booked Quick prefix, or
     ``fee_incomplete`` when a new Quick fee cannot be priced.
     """
     order_ids, client_ids = _quick_ids(conn, venue, account_fp)
@@ -1725,6 +1738,72 @@ def _book_incomes(
             event_ts=income.time_ms,
             now_ms=now_ms,
         )
+
+
+def _unbooked_loss_usdt(
+    conn: sqlite3.Connection,
+    pre: _Pre,
+    *,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    applied: int,
+    generation_start: int,
+) -> Decimal:
+    """USDT losses ``_book_prefix_realised`` and ``_book_incomes`` would insert.
+
+    Quick trades above ``applied`` and the generation start, at or below
+    ``trade_S``, owned by an attempt row, plus funding rows in this pre-read
+    that do not already have a realised row. Profits are not subtracted.
+    Writes nothing.
+    """
+    total = Decimal("0")
+    order_ids, client_ids = _quick_ids(conn, venue, account_fp)
+    for trade in pre.bound.trades:
+        if trade.trade_id <= applied or trade.trade_id <= generation_start:
+            continue
+        if trade.trade_id > pre.bound.trade_s:
+            continue
+        if not _trade_is_quick(trade, order_ids, client_ids):
+            continue
+        if _has_entry(
+            conn,
+            venue,
+            account_fp,
+            symbol,
+            "risk",
+            "trade",
+            str(trade.trade_id),
+            "realised",
+        ):
+            continue
+        amount, other = net_trade_amount(
+            trade.realized_pnl,
+            trade.commission,
+            trade.asset,
+            trade.asset_price,
+        )
+        if other is not None or amount is None:
+            continue
+        value = Decimal(amount)
+        if value < 0:
+            total -= value
+    for income in pre.incomes:
+        if _has_entry(
+            conn,
+            venue,
+            account_fp,
+            income.symbol,
+            "risk",
+            "income",
+            income.tran_id,
+            "realised",
+        ):
+            continue
+        value = Decimal(income.amount)
+        if value < 0:
+            total -= value
+    return total
 
 
 def _intent_for_order(
@@ -1999,7 +2078,17 @@ def _admit_locked(
     quick_risk = _sum_open(conn, venue, account_fp, "risk")
     proposed_risk = amounts.get("risk", Decimal("0"))
     # Day check is Quick only. Main risk and the headroom are not in it.
-    day_used = _gross_loss_u(conn, venue, account_fp, unit) + quick_risk + proposed_risk
+    # The extra USDT is what this same transaction would book. Nothing is inserted here.
+    pending_usdt = _unbooked_loss_usdt(
+        conn,
+        pre,
+        venue=venue,
+        account_fp=account_fp,
+        symbol=symbol,
+        applied=_applied(marks),
+        generation_start=generation_start_trade_id,
+    )
+    day_used = _gross_loss_u(conn, venue, account_fp, unit, pending_usdt) + quick_risk + proposed_risk
     if day_used > risk_cap:
         return LedgerResult(False, "day_cap")
     account_cap = settings.account_risk_cap_u
@@ -2097,27 +2186,29 @@ def _portions_for_trade(
     intent_id: str | None,
     risk_u: str | None,
 ) -> dict[str, Decimal]:
-    """Risk from the trade, or the intent's open reservation when risk is absent.
+    """One rule for every resource, whether or not ``risk_u`` is present.
 
-    A present ``risk_u`` of zero books no exposure. A missing ``risk_u`` uses
-    the open reservation, which is the figure a full fill would hand to
-    ``book_fill``. A released reservation has no open figure.
+    Margin, slot, and algo_slot come from the intent's open reservation.
+    Risk does too when ``risk_u`` is absent. A positive ``risk_u`` replaces
+    only the risk amount. Zero ``risk_u`` adds no risk exposure. A released
+    reservation has no open figure.
     """
-    if risk_u is not None:
-        amount = Decimal(risk_u)
-        if amount > 0:
-            return {"risk": amount}
-        return {}
-    if intent_id is None:
-        return {}
     found: dict[str, Decimal] = {}
-    for resource in _RESOURCES:
-        row = _open_reservation(conn, venue, account_fp, symbol, resource, intent_id)
-        if row is None:
-            continue
-        amount = Decimal(str(row["amount"]))
-        if amount > 0:
-            found[resource] = amount
+    if intent_id is not None:
+        for resource in _RESOURCES:
+            row = _open_reservation(conn, venue, account_fp, symbol, resource, intent_id)
+            if row is None:
+                continue
+            amount = Decimal(str(row["amount"]))
+            if amount > 0:
+                found[resource] = amount
+    if risk_u is None:
+        return found
+    amount = Decimal(risk_u)
+    if amount > 0:
+        found["risk"] = amount
+    else:
+        found.pop("risk", None)
     return found
 
 
@@ -2534,8 +2625,9 @@ def apply_new_trades(
     realised row is not priced again. The fill transfer matches ``book_fill``:
     a released or missing reservation still writes exposure and alerts
     ``book_mismatch``, and an over-consume clamps without rolling the batch
-    back. A missing ``risk_u`` uses the open reservation. ``applied`` advances
-    only over the contiguous booked Quick prefix.
+    back. A missing ``risk_u`` uses the open reservation for risk. A present
+    ``risk_u`` sets that risk portion and still moves margin, slot, and
+    algo_slot. ``applied`` advances only over the contiguous booked Quick prefix.
     """
     resolved = resolve_ledger_settings(settings, conn)
     venue_s = _venue(venue)
@@ -2774,9 +2866,12 @@ def _attach_missing_orders(
     symbols: tuple[str, ...],
     now_ms: int,
 ) -> None:
-    """Attach exchange order ids for attempts that only have a planned client id.
+    """Attach exchange order ids for attempts that could have been sent.
 
-    The lookup runs before the ledger transaction. The repo writes the attempt row.
+    A terminal outcome, an aborted attempt, and a PLANNED row that was never
+    used are not queried. The lookup is a regular order: algo legs are not
+    looked up by client id in this PR. It runs before the ledger transaction.
+    The repo writes the attempt row.
     """
     wanted = set(symbols)
     rows = conn.execute(
@@ -2787,6 +2882,9 @@ def _attach_missing_orders(
           AND leg != 'cancel'
           AND client_order_id IS NOT NULL AND client_order_id != ''
           AND (exchange_order_id IS NULL OR exchange_order_id = '')
+          AND terminal_outcome IS NULL
+          AND state != 'ABORTED'
+          AND NOT (state = 'PLANNED' AND planned_used = 0)
         """,
         (venue, account_fp),
     ).fetchall()

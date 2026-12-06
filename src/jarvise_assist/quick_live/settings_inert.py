@@ -31,10 +31,15 @@ def parse_reject_codes(value: object) -> tuple[int, ...]:
 
 
 def _decimal_literal(raw: str) -> Decimal | None:
-    """A plain positive decimal. No sign, exponent, or surrounding space."""
-    if raw == "" or raw != raw.strip() or any(mark in raw for mark in "eE+-"):
+    """ASCII digits and at most one ``.``.
+
+    No sign, exponent, underscore, or surrounding space. ``Decimal`` would
+    accept ``1_5`` and non-ASCII digits such as ``١.٥``. Those are refused.
+    """
+    if raw == "" or raw.count(".") > 1:
         return None
-    if raw.count(".") > 1:
+    body = raw.replace(".", "", 1)
+    if not body.isascii() or not body.isdigit():
         return None
     try:
         number = Decimal(raw)

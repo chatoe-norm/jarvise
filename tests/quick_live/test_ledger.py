@@ -59,6 +59,7 @@ from jarvise_assist.quick_live.repo import (
 from jarvise_assist.quick_live.settings_inert import (
     INERT_REGISTRY,
     canonical_inert_text,
+    default_inert_text,
     inert_by_name,
     parse_stored_inert,
 )
@@ -289,15 +290,17 @@ def _attach_order(
     client_id: str | None = None,
     state: str = "TERMINAL",
     outcome: str | None = "FILLED",
+    leg: str = "entry",
+    planned_slot: str | None = None,
 ) -> None:
     stored_client = client_id if client_id is not None else planned_client_id(intent, "mkt")
     conn.execute(
         """
         INSERT INTO assist_quick_attempt (
             attempt_id, intent_id, venue, account_fp, symbol, leg, leg_gen, position_gen,
-            client_order_id, state, terminal_outcome, planned_used, exchange_order_id,
-            created_at_ms, updated_at_ms
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            client_order_id, state, terminal_outcome, planned_slot, planned_used,
+            exchange_order_id, created_at_ms, updated_at_ms
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
             f"att-{symbol}-{order_id or stored_client}",
@@ -305,12 +308,13 @@ def _attach_order(
             venue,
             fp,
             symbol,
-            "entry",
+            leg,
             0,
             0,
             stored_client,
             state,
             outcome,
+            planned_slot,
             0,
             order_id,
             WALL,
@@ -440,9 +444,24 @@ def test_settings_defaults_aliases_bounds_and_hidden_surface(
     with pytest.raises(ValueError):
         canonical_inert_text("account_risk_cap_u", 1.5)
     with pytest.raises(ValueError):
+        parse_stored_inert("account_risk_cap_u", "1_5")
+    with pytest.raises(ValueError):
+        parse_stored_inert("account_risk_cap_u", "١.٥")
+    assert canonical_inert_text("account_risk_cap_u", None) == ""
+    assert default_inert_text("account_risk_cap_u") == ""
+    with pytest.raises(ValueError):
         parse_stored_inert("quick_backoff_reset_s", "29")
     conn, _fp = _account(tmp_path)
     try:
+        with pytest.raises(ValueError):
+            set_inert_override(conn, "account_risk_cap_u", None, WALL)
+        assert (
+            conn.execute(
+                "SELECT value FROM assist_quick_inert_setting WHERE key=?",
+                ("account_risk_cap_u",),
+            ).fetchone()
+            is None
+        )
         set_inert_override(conn, "ledage", 120, WALL)
         set_inert_override(conn, "acctcap", "4.5", WALL)
         overridden = load_ledger_settings(conn)
@@ -2346,6 +2365,222 @@ def test_backoff_resets_after_a_quiet_gap_and_418_keeps_the_ladder(tmp_path: Pat
         assert int(row["cooldown_until_ms"]) == quiet_at + 5_000
     finally:
         quiet.close()
+
+
+def _booked(conn: sqlite3.Connection, kind: str, resource: str) -> tuple[Decimal, str]:
+    source = "trade" if kind == "exposure" else "intent"
+    row = next(
+        item
+        for item in _rows(conn)
+        if item["entry_kind"] == kind and item["resource"] == resource and item["source"] == source
+    )
+    return Decimal(str(row["amount"])), str(row["state"])
+
+
+def test_unbooked_stop_and_funding_count_in_the_day_check(tmp_path: Path) -> None:
+    plain, plain_fp = _account(tmp_path, "plain-cap.db")
+    try:
+        assert _admit(plain, ExchangeBook(), plain_fp, proposal=_proposal(risk="2", cap="2.04")).ok
+    finally:
+        plain.close()
+
+    stopped, stopped_fp = _account(tmp_path, "stopped.db")
+    try:
+        _attach_order(stopped, stopped_fp, "55", intent="intent-stopped")
+        book = ExchangeBook()
+        book.add_trade(3, "1", order_id="55", pnl="0", commission="0")
+        book.add_trade(4, "-1", order_id="55", pnl="-0.05", commission="0")
+        book.add_trade(5, "0", order_id="999", pnl="-100", commission="0")
+        refused = _admit(
+            stopped,
+            book,
+            stopped_fp,
+            holder="entry-next",
+            proposal=_proposal("intent-next", risk="2", cap="2.04"),
+        )
+        assert refused.reason == "day_cap"
+        assert _rows(stopped) == []
+        assert _admit(
+            stopped,
+            book,
+            stopped_fp,
+            holder="entry-next",
+            proposal=_proposal("intent-next", risk="1", cap="2.04"),
+        ).ok
+        realised = {
+            row["source_id"]: Decimal(str(row["amount"]))
+            for row in _rows(stopped)
+            if row["source"] == "trade" and row["entry_kind"] == "realised"
+        }
+        assert realised == {"3": Decimal("0"), "4": Decimal("-0.05")}
+    finally:
+        stopped.close()
+
+    funded, funded_fp = _account(tmp_path, "funded.db")
+    try:
+        book = ExchangeBook()
+        book.incomes = [
+            {"symbol": "BTCUSDT", "incomeType": "COMMISSION", "tranId": "fee", "income": "-100", "time": 10},
+            {"symbol": "BTCUSDT", "incomeType": "FUNDING_FEE", "tranId": "up", "income": "10", "time": 20},
+            {
+                "symbol": "BTCUSDT",
+                "incomeType": "FUNDING_FEE",
+                "tranId": "down",
+                "income": "-0.05",
+                "time": 30,
+            },
+        ]
+        refused = _admit(funded, book, funded_fp, proposal=_proposal(risk="2", cap="2.04"))
+        assert refused.reason == "day_cap"
+        assert _rows(funded) == []
+        assert _admit(funded, book, funded_fp, proposal=_proposal(risk="1", cap="2.04")).ok
+        incomes = {
+            row["source_id"]: Decimal(str(row["amount"]))
+            for row in _rows(funded)
+            if row["source"] == "income"
+        }
+        assert incomes == {"up": Decimal("10"), "down": Decimal("-0.05")}
+    finally:
+        funded.close()
+
+
+def test_day_cap_counts_a_usdt_loss_in_u(tmp_path: Path) -> None:
+    admitted, admitted_fp = _account(tmp_path, "u-admit.db")
+    try:
+        assert book_income(
+            admitted,
+            venue=VENUE,
+            account_fp=admitted_fp,
+            income=Income("loss-3", "-3", SERVER, "BTCUSDT"),
+            now_ms=WALL,
+        ).ok
+        assert _admit(
+            admitted,
+            ExchangeBook(),
+            admitted_fp,
+            proposal=_proposal(risk="1", cap="2.5", u="2"),
+        ).ok
+        stored = next(row for row in _rows(admitted) if row["source"] == "income")
+        assert Decimal(str(stored["amount"])) == Decimal("-3")
+    finally:
+        admitted.close()
+
+    refused, refused_fp = _account(tmp_path, "u-refuse.db")
+    try:
+        assert book_income(
+            refused,
+            venue=VENUE,
+            account_fp=refused_fp,
+            income=Income("loss-3", "-3", SERVER, "BTCUSDT"),
+            now_ms=WALL,
+        ).ok
+        result = _admit(
+            refused,
+            ExchangeBook(),
+            refused_fp,
+            proposal=_proposal(risk="1", cap="2.49", u="2"),
+        )
+        assert result.reason == "day_cap"
+        assert [row for row in _rows(refused) if row["entry_kind"] == "reservation"] == []
+    finally:
+        refused.close()
+
+
+def test_fill_moves_every_resource_with_or_without_risk_u(tmp_path: Path) -> None:
+    priced, priced_fp = _account(tmp_path, "priced.db")
+    try:
+        assert _admit(
+            priced,
+            ExchangeBook(),
+            priced_fp,
+            proposal=_proposal(risk="1", margin="2", slot="1", algo="1"),
+        ).ok
+        _attach_order(priced, priced_fp, "55")
+        book = ExchangeBook()
+        book.add_trade(4, "0", pnl="0", commission="0", risk_u="0.4")
+        assert repair_ledger(
+            priced, venue=VENUE, account_fp=priced_fp, symbols=("BTCUSDT",), reader=book, now_ms=WALL
+        ).ok
+        assert _booked(priced, "exposure", "risk") == (Decimal("0.4"), "open")
+        assert _booked(priced, "exposure", "margin") == (Decimal("2"), "open")
+        assert _booked(priced, "exposure", "slot") == (Decimal("1"), "open")
+        assert _booked(priced, "exposure", "algo_slot") == (Decimal("1"), "open")
+        assert _booked(priced, "reservation", "risk") == (Decimal("0.6"), "open")
+        assert _booked(priced, "reservation", "margin") == (Decimal("0"), "consumed")
+        assert _booked(priced, "reservation", "slot") == (Decimal("0"), "consumed")
+        assert _booked(priced, "reservation", "algo_slot") == (Decimal("0"), "consumed")
+    finally:
+        priced.close()
+
+    plain, plain_fp = _account(tmp_path, "plain-fill.db")
+    try:
+        assert _admit(
+            plain,
+            ExchangeBook(),
+            plain_fp,
+            proposal=_proposal(risk="1", margin="2", slot="1", algo="1"),
+        ).ok
+        _attach_order(plain, plain_fp, "55")
+        book = ExchangeBook()
+        book.add_trade(4, "0", pnl="0", commission="0")
+        assert apply_new_trades(
+            plain, venue=VENUE, account_fp=plain_fp, symbol="BTCUSDT", reader=book, now_ms=WALL
+        ).ok
+        assert _booked(plain, "exposure", "risk") == (Decimal("1"), "open")
+        assert _booked(plain, "exposure", "margin") == (Decimal("2"), "open")
+        assert _booked(plain, "exposure", "slot") == (Decimal("1"), "open")
+        assert _booked(plain, "exposure", "algo_slot") == (Decimal("1"), "open")
+        for resource in ("risk", "margin", "slot", "algo_slot"):
+            assert _booked(plain, "reservation", resource) == (Decimal("0"), "consumed")
+    finally:
+        plain.close()
+
+
+def test_repair_skips_an_aborted_unused_planned_attempt(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path)
+    try:
+        _attach_order(
+            conn, fp, None, intent="intent-abort", client_id="abort-client", state="ABORTED", outcome=None
+        )
+        _attach_order(
+            conn,
+            fp,
+            None,
+            intent="intent-plan",
+            client_id="planned-client",
+            state="PLANNED",
+            outcome=None,
+            leg="sl",
+            planned_slot="sl0",
+        )
+        _attach_order(
+            conn,
+            fp,
+            None,
+            intent="intent-reject",
+            client_id="reject-client",
+            state="TERMINAL",
+            outcome="REJECTED",
+        )
+        _attach_order(
+            conn, fp, None, intent="intent-sent", client_id="sent-client", state="SENT", outcome=None
+        )
+        book = ExchangeBook()
+        book.orders_by_client[("BTCUSDT", "sent-client")] = {"orderId": "4242", "status": "FILLED"}
+        assert repair_ledger(
+            conn, venue=VENUE, account_fp=fp, symbols=("BTCUSDT",), reader=book, now_ms=WALL
+        ).ok
+        stored = {
+            str(row["client_order_id"]): row["exchange_order_id"]
+            for row in conn.execute("SELECT client_order_id, exchange_order_id FROM assist_quick_attempt")
+        }
+        assert book.calls.count("query_order") == 1
+        assert stored["sent-client"] == "4242"
+        assert stored["abort-client"] is None
+        assert stored["planned-client"] is None
+        assert stored["reject-client"] is None
+    finally:
+        conn.close()
 
 
 def test_main_modules_do_not_import_the_ledger() -> None:
