@@ -42,6 +42,14 @@ class FakeBinance:
         self._rec("query_order_by_client_id", symbol=symbol, client_id=client_id)
         return dict(self.order_by_client[(symbol.upper(), client_id)])
 
+    def query_order(self, *, symbol: str, orig_client_order_id: str) -> dict[str, Any] | None:
+        """Ledger repair lookup by the planned client id. No network."""
+        self._rec("query_order", symbol=symbol, orig_client_order_id=orig_client_order_id)
+        found = self.order_by_client.get((symbol.upper(), orig_client_order_id))
+        if found is None:
+            return None
+        return dict(found)
+
     def query_algo_by_client_id(self, *, symbol: str, client_id: str) -> dict[str, Any]:
         self._rec("query_algo_by_client_id", symbol=symbol, client_id=client_id)
         return dict(self.algo_by_client[(symbol.upper(), client_id)])

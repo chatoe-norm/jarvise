@@ -7,9 +7,10 @@ reads or writes these keys.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Literal
 
-InertKind = Literal["int", "codes", "enum"]
+InertKind = Literal["int", "codes", "enum", "decimal"]
 
 # Spec §5.3 default reject list. Band codes stay out until D-4.
 DEFAULT_REJECT_CODES: tuple[int, ...] = (-1111, -2019, -4164, -4045, -4120, -5022)
@@ -29,6 +30,21 @@ def parse_reject_codes(value: object) -> tuple[int, ...]:
     return tuple(codes)
 
 
+def _decimal_literal(raw: str) -> Decimal | None:
+    """A plain positive decimal. No sign, exponent, or surrounding space."""
+    if raw == "" or raw != raw.strip() or any(mark in raw for mark in "eE+-"):
+        return None
+    if raw.count(".") > 1:
+        return None
+    try:
+        number = Decimal(raw)
+    except InvalidOperation:
+        return None
+    if not number.is_finite():
+        return None
+    return number
+
+
 @dataclass(frozen=True)
 class InertSetting:
     """One hidden setting.
@@ -36,16 +52,20 @@ class InertSetting:
     ``kind="int"`` stores an integer inside ``minimum``..``maximum``.
     ``kind="codes"`` stores a non-empty tuple of distinct negative Binance codes.
     ``kind="enum"`` stores one of ``choices``.
+    ``kind="decimal"`` stores a decimal string inside ``decimal_min``..``decimal_max``.
+    A default of ``None`` means the setting is unset until an override is stored.
     """
 
     key: str
     alias: str
-    default: int | str | tuple[int, ...]
+    default: int | str | tuple[int, ...] | None
     minimum: int | None = None
     maximum: int | None = None
     kind: InertKind = "int"
     choices: tuple[str, ...] = ()
     help: str = ""
+    decimal_min: str | None = None
+    decimal_max: str | None = None
 
     def __post_init__(self) -> None:
         if self.kind == "int":
@@ -59,6 +79,14 @@ class InertSetting:
             return
         if self.kind == "enum":
             if type(self.default) is not str or self.default not in self.choices:
+                raise ValueError(self.key)
+            return
+        if self.kind == "decimal":
+            if self.default is not None or self.decimal_min is None or self.decimal_max is None:
+                raise ValueError(self.key)
+            low = _decimal_literal(self.decimal_min)
+            high = _decimal_literal(self.decimal_max)
+            if low is None or high is None or low <= 0 or high < low:
                 raise ValueError(self.key)
             return
         raise ValueError(self.kind)
@@ -256,6 +284,23 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         maximum=3600,
         help="Ban length when a 418 response has no Retry-After.",
     ),
+    InertSetting(
+        key="quick_backoff_reset_s",
+        alias="bakreset",
+        default=300,
+        minimum=30,
+        maximum=3600,
+        help="Quiet seconds after a cooldown ends before the next delay starts at quick_backoff_s.",
+    ),
+    InertSetting(
+        key="account_risk_cap_u",
+        alias="acctcap",
+        default=None,
+        kind="decimal",
+        decimal_min="0.1",
+        decimal_max="100",
+        help="Account ceiling in U. Unset skips the Main-plus-Quick account check.",
+    ),
 )
 
 
@@ -285,7 +330,7 @@ def inert_int(key: str) -> int:
     return parse_inert_int(key, inert_default(key))
 
 
-def inert_default(key: str) -> int | str | tuple[int, ...]:
+def inert_default(key: str) -> int | str | tuple[int, ...] | None:
     entry = inert_by_name(key)
     if entry is None:
         raise KeyError(key)
@@ -334,10 +379,14 @@ def canonical_inert_text(key: str, value: object) -> str:
                 raise ValueError(entry.key) from exc
         codes = parse_reject_codes(parsed)
         return ",".join(str(code) for code in codes)
+    if entry.kind == "decimal":
+        if value is None:
+            return ""
+        return _decimal_text(parse_inert_decimal(entry.key, value))
     raise ValueError(entry.key)
 
 
-def parse_stored_inert(key: str, raw: str) -> int | str | tuple[int, ...]:
+def parse_stored_inert(key: str, raw: str) -> int | str | tuple[int, ...] | Decimal:
     """Parse one override-table value. A bad value raises; it is never a default."""
     entry = inert_by_name(key)
     if entry is None:
@@ -355,7 +404,39 @@ def parse_stored_inert(key: str, raw: str) -> int | str | tuple[int, ...]:
     if entry.kind == "codes":
         text = canonical_inert_text(entry.key, raw)
         return parse_reject_codes(tuple(int(part) for part in text.split(",")))
+    if entry.kind == "decimal":
+        return parse_inert_decimal(entry.key, raw)
     raise ValueError(entry.key)
+
+
+def parse_inert_decimal(key: str, value: object) -> Decimal:
+    """Accept an in-range decimal for a decimal setting. Floats are refused."""
+    entry = inert_by_name(key)
+    if entry is None or entry.kind != "decimal" or entry.decimal_min is None or entry.decimal_max is None:
+        raise KeyError(key)
+    if type(value) is Decimal:
+        number = value
+    elif type(value) is str:
+        number_or_none = _decimal_literal(value)
+        if number_or_none is None:
+            raise ValueError(entry.key)
+        number = number_or_none
+    else:
+        raise ValueError(entry.key)
+    if not number.is_finite():
+        raise ValueError(entry.key)
+    low = Decimal(entry.decimal_min)
+    high = Decimal(entry.decimal_max)
+    if number < low or number > high:
+        raise ValueError(entry.key)
+    return number
+
+
+def _decimal_text(number: Decimal) -> str:
+    text = format(number, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
 
 
 def _plain_int(raw: str) -> bool:

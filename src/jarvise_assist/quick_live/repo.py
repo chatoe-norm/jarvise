@@ -209,11 +209,10 @@ def planned_client_id(intent_id: str, slot: str) -> str:
 
 
 def is_quick_client_id(client_id: str) -> bool:
-    """True when ``client_id`` carries the planned Quick prefix.
+    """True when ``client_id`` starts with the planned ``jv-`` prefix.
 
-    The prefix is ``QUICK_CLIENT_PREFIX`` (``jv-``), the same rule as
-    ``planned_client_id``. A Main id can share that shape; Quick ownership is
-    the attempt row whose stored client id uses this prefix.
+    Main can mint the same shape. Quick ownership is the attempt row, including
+    an ``adopt-`` id, not this prefix.
     """
     return client_id.startswith(QUICK_CLIENT_PREFIX)
 
