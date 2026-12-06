@@ -119,7 +119,20 @@ If a bump misbehaves, restore the previous image tags in `docker-compose.yml` / 
 
 ## Kill switch
 
-Control UI → Engage kill switch, or:
+Control UI → Ops → Engage Kill-Switch or Clear & Resume. The page asks twice.
+Engaging asks for the confirm word (default `KILL`, `JARVISE_KILL_CONFIRM_WORD`,
+2–16 characters A–Z and 0–9; anything else stays `KILL`). Clearing still needs a
+written reason of at least 10 characters, then a second confirm that shows the
+current state and that reason.
+
+The browser calls `POST /kill-switch/prepare`, then `POST /kill-switch` with
+`confirm_token`. The token is random, stored as a sha256 only, single-use, and
+bound to the signed-in user, the action, and the switch state at prepare time.
+It lives for `JARVISE_KILL_CONFIRM_TTL_SEC` seconds (default 60, allowed 10–600;
+a bad value stays 60). A missing, expired, reused, or mismatched token leaves
+the switch unchanged. Start again from the button.
+
+Emergency only. This command bypasses the web two-step confirm:
 
 ```bash
 docker compose exec redis redis-cli set jarvise:kill_switch 1
