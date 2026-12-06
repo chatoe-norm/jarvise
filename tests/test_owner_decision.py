@@ -15,7 +15,28 @@ from jarvise_paper.feedback import (
     read_ev_gate_latch,
     reset_ev_gate_latch,
 )
+from jarvise_web import kill_confirm
 from jarvise_web.app import app
+
+
+def _eval_apply(store: object, script: str, numkeys: int, args: tuple[object, ...]) -> str:
+    """Compare-and-apply for fakes that have no Lua. The write still goes through ``set``."""
+    del script
+    switch_key = str(args[0])
+    reason_key = str(args[1])
+    snap_on = str(args[numkeys])
+    snap_reason = str(args[numkeys + 1])
+    target = str(args[numkeys + 2])
+    outcome, write = kill_confirm._plan_apply(
+        store.get(switch_key),  # type: ignore[attr-defined]
+        store.get(reason_key),  # type: ignore[attr-defined]
+        snap_on=snap_on,
+        snap_reason=snap_reason,
+        target=target,
+    )
+    if write is not None:
+        store.set(switch_key, write)  # type: ignore[attr-defined]
+    return outcome
 
 
 class _Redis:
@@ -31,6 +52,9 @@ class _Redis:
 
     def getdel(self, key: str) -> str | None:
         return self.data.pop(key, None)
+
+    def eval(self, script: str, numkeys: int, *args: object) -> str:
+        return _eval_apply(self, script, numkeys, args)
 
 
 def _prepare_token(client: TestClient, state: str, headers: dict[str, str]) -> str:
@@ -211,6 +235,9 @@ def test_kill_switch_off_logs_failure_without_clearing(monkeypatch, tmp_path: Pa
             if key == "jarvise:kill_switch":
                 raise ConnectionError("redis down")
             self.data[key] = value
+
+        def eval(self, script: str, numkeys: int, *args: object) -> str:
+            return _eval_apply(self, script, numkeys, args)
 
     monkeypatch.setattr("jarvise_web.app._redis", lambda: _Down(store.data))
     failed = client.post(
