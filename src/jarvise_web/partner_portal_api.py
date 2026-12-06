@@ -25,6 +25,7 @@ from jarvise_assist import partner_portal as portal
 from jarvise_assist import partner_profile as profile
 from jarvise_assist import partner_rules
 from jarvise_assist import partner_store as ps
+from jarvise_assist import partner_username as uname
 from jarvise_assist import partner_web_auth as auth
 from jarvise_assist.partner_admin import fmt_usdt, fx_note_th, kind_th
 from jarvise_assist.partner_positions import render_partner_positions
@@ -44,6 +45,7 @@ _SLIP_MAX_BYTES = 5 * 1024 * 1024
 _SLIP_TYPES = frozenset({"image/jpeg", "image/png", "image/webp", "application/pdf"})
 _RATE_WINDOW_MS = 3_600_000
 _signup_hits: dict[str, list[int]] = {}
+_username_hits: dict[str, list[int]] = {}
 _PASSKEY_COOKIE = "jv_partner_passkey_challenge"
 
 
@@ -107,6 +109,26 @@ def _rate_ok(key: str, *, limit: int = 10) -> bool:
     hits.append(now)
     _signup_hits[key] = hits
     return True
+
+
+def _username_rate_ok(key: str, *, limit: int, window_ms: int, now_ms: int) -> bool:
+    hits = [t for t in _username_hits.get(key, []) if now_ms - t < window_ms]
+    if len(hits) >= limit:
+        _username_hits[key] = hits
+        return False
+    hits.append(now_ms)
+    _username_hits[key] = hits
+    return True
+
+
+def _username_error(exc: uname.UsernameError) -> JSONResponse:
+    status = {"taken": 409, "not_allowed": 403, "not_found": 404}.get(exc.code, 400)
+    body: dict[str, Any] = {"ok": False, "error": exc.code, "reason": exc.code}
+    if exc.code == "invalid_chars":
+        body["message"] = uname.INVALID_CHARS_TH
+    if exc.cooldown_until_ms is not None:
+        body["cooldown_until_ms"] = exc.cooldown_until_ms
+    return _json(body, status_code=status)
 
 
 MAX_DEPOSIT_THB = Decimal("10000000")
@@ -262,6 +284,7 @@ def _card_payload(conn: Any, row: Any, *, now_ms: int) -> dict[str, Any]:
         "terms_version": auth.TERMS_VERSION,
         "privacy_version": auth.PRIVACY_VERSION,
     }
+    username = uname.public_status(conn, row, now_ms=now_ms)
     if approval != auth.APPROVAL_APPROVED:
         if approval == auth.APPROVAL_REJECTED:
             text = f"{row['name']}\nสถานะ: ถูกปฏิเสธการสมัครเว็บ\nติดต่อแอดมินหากคิดว่าผิดพลาด"
@@ -283,6 +306,7 @@ def _card_payload(conn: Any, row: Any, *, now_ms: int) -> dict[str, Any]:
             "google_client_id": google_client_id,
             "approval_status": approval,
             "deposit": _deposit_gate(conn, row, now_ms=now_ms),
+            "username": username,
         }
     futures = None
     try:
@@ -327,6 +351,7 @@ def _card_payload(conn: Any, row: Any, *, now_ms: int) -> dict[str, Any]:
         "google_client_id": google_client_id,
         "approval_status": approval,
         "deposit": _deposit_gate(conn, row, now_ms=now_ms),
+        "username": username,
     }
 
 
@@ -494,12 +519,14 @@ async def partner_signup(request: Request) -> JSONResponse:
             return _json(out, status_code=400)
         approval = str(out.get("approval_status") or auth.APPROVAL_PENDING)
         if not out.get("existing"):
+            ledger = ps.get_partner(conn, str(out["partner_id"]))
             if line_token and claims is not None:
                 email = str(claims.get("email") or "")
-                display = auth.display_name_from_line_sub(str(claims.get("sub") or ""))
+                fallback = auth.display_name_from_line_sub(str(claims.get("sub") or ""))
             else:
                 email = str((claims or {}).get("email") or body.get("email") or "")
-                display = auth.display_name_from_email(email)
+                fallback = auth.display_name_from_email(email)
+            display = str(ledger["name"]) if ledger is not None else fallback
             _notify_web_signup(
                 conn,
                 str(out["partner_id"]),
@@ -616,6 +643,55 @@ def partner_me(request: Request) -> JSONResponse:
 @router.get("/card")
 def partner_card(request: Request) -> JSONResponse:
     return partner_me(request)
+
+
+@router.post("/username")
+async def partner_set_username(request: Request) -> JSONResponse:
+    """Self-set username. Same cookie session as the other partner POSTs.
+
+    Pending sessions are allowed when ``JARVISE_PARTNER_USERNAME_ALLOW_PENDING``
+    is on. Money routes still refuse them.
+    """
+    conn = open_db(_db_path())
+    try:
+        row = _require_partner(request, conn)
+        now = auth.now_ms()
+        limit = uname.rate_limit()
+        window_ms = uname.rate_window_ms()
+        # One bucket per partner. The proxy address is shared, so a per-IP bucket would lock everyone.
+        if not _username_rate_ok(f"un:{row['id']}", limit=limit, window_ms=window_ms, now_ms=now):
+            return _json(
+                {"ok": False, "error": "rate_limited", "reason": "rate_limited"},
+                status_code=429,
+            )
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return _username_error(uname.UsernameError("invalid_chars"))
+        raw = body.get("username") if isinstance(body, dict) else None
+        if not isinstance(raw, str):
+            return _username_error(uname.UsernameError("invalid_chars"))
+        try:
+            result = uname.set_username(
+                conn,
+                str(row["id"]),
+                raw,
+                source="partner",
+                actor=str(row["id"]),
+                now_ms=now,
+            )
+        except uname.UsernameError as exc:
+            return _username_error(exc)
+        return _json(
+            {
+                "ok": True,
+                "username": result.new_name,
+                "change_count": result.change_count,
+                "set_at_ms": result.set_at_ms,
+            }
+        )
+    finally:
+        conn.close()
 
 
 @router.get("/positions")

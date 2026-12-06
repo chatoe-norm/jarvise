@@ -1544,6 +1544,13 @@ def _handle_add(
     if existing is not None:
         send(_name_taken_text(str(existing["name"]), closed=str(existing["status"]) == "closed"))
         return {"ok": False, "reason": "duplicate_name"}
+    # Local import: partner_username imports this module at load time.
+    # Telegram-off is refused in the dispatcher before this function runs.
+    from jarvise_assist.partner_username import name_is_held
+
+    if name_is_held(conn, ps.name_key(name), int(now_ms)):
+        send(_name_taken_text(name, closed=False))
+        return {"ok": False, "reason": "duplicate_name"}
     try:
         created = ps.create_partner(
             conn,

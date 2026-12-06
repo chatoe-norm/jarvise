@@ -110,7 +110,7 @@ def _income(
 
 def test_migration_27_fresh_and_from_26(tmp_path: Path) -> None:
     fresh = open_db(tmp_path / "fresh.db")
-    assert SCHEMA_VERSION == 50
+    assert SCHEMA_VERSION == 51
     assert schema_version(fresh) == SCHEMA_VERSION
     for table in (
         "assist_quick_settings",

@@ -2772,6 +2772,52 @@ def _migrate_partner_ledger_epoch(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _migrate_partner_username(conn: sqlite3.Connection) -> None:
+    """Partner self-set username (migration 51). Additive and idempotent.
+
+    Column sniff + ``ALTER ADD`` only when missing, then
+    ``CREATE ... IF NOT EXISTS``. No INSERT/UPDATE when nothing is missing.
+    """
+    _add_column_if_missing(
+        conn,
+        "partner_web_account",
+        "username_change_count",
+        "INTEGER NOT NULL DEFAULT 0",
+    )
+    _add_column_if_missing(conn, "partner_web_account", "username_set_at_ms", "INTEGER")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS partner_username_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            partner_id TEXT NOT NULL REFERENCES partner (id),
+            old_name TEXT NOT NULL,
+            new_name TEXT NOT NULL,
+            source TEXT NOT NULL CHECK (source IN ('partner', 'admin')),
+            actor TEXT,
+            at_ms INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS partner_username_log_no_update
+        BEFORE UPDATE ON partner_username_log
+        BEGIN
+            SELECT RAISE(ABORT, 'append-only');
+        END
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS partner_username_log_no_delete
+        BEFORE DELETE ON partner_username_log
+        BEGIN
+            SELECT RAISE(ABORT, 'append-only');
+        END
+        """
+    )
+
+
 # Ordered, numbered migrations. PRAGMA user_version records the last applied step so a
 # multi-step evolution runs exactly once per database. ``repair=True`` marks cheap,
 # idempotent additive steps (column sniff + ALTER ADD) that also re-run on every open so
@@ -2829,6 +2875,7 @@ MIGRATIONS: tuple[tuple[int, str, Any, bool], ...] = (
     (48, "assist_quick_live_foundations", _migrate_assist_quick_live_foundations, True),
     (49, "assist_quick_live_lease", _migrate_assist_quick_live_lease, True),
     (50, "partner_ledger_epoch", _migrate_partner_ledger_epoch, True),
+    (51, "partner_username", _migrate_partner_username, True),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 

@@ -492,6 +492,8 @@ def test_overview_is_trimmed_to_fields_the_page_uses(
         "approval_status",
         "created_at_ms",
         "ledger_name",
+        "username_change_count",
+        "username_set_at_ms",
     }
     assert row["has_line"] is True and row["has_google"] is True
     assert body["kyc"] == [

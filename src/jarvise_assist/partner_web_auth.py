@@ -24,6 +24,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from jarvise_assist import partner_fx_th as fx
 from jarvise_assist import partner_store as ps
+from jarvise_assist import partner_username as uname
 from jarvise_ingest.db import transaction
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,8 @@ MIN_PASSWORD_LEN = 10
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 TERMS_VERSION = "2026-11-28"
 PRIVACY_VERSION = "2026-11-28"
+# Same cap ``display_name_from_email`` and ``display_name_from_line_sub`` already use.
+_LABEL_MAX = 64
 APPROVAL_PENDING = "pending"
 APPROVAL_APPROVED = "approved"
 APPROVAL_REJECTED = "rejected"
@@ -59,7 +62,7 @@ def display_name_from_email(email: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "", local).strip("._-")
     if not cleaned:
         cleaned = "partner"
-    return cleaned[:64]
+    return cleaned[:_LABEL_MAX]
 
 
 def _master_key() -> bytes:
@@ -319,7 +322,7 @@ def display_name_from_line_sub(sub: str) -> str:
     """System account label. Partners do not type a name; LINE profile name is not used."""
     tail = re.sub(r"[^A-Za-z0-9]", "", sub).lower()
     label = tail[-8:] if tail else "partner"
-    return f"line-{label}"[:64]
+    return f"line-{label}"[:_LABEL_MAX]
 
 
 def verify_line_id_token(id_token: str) -> dict[str, Any] | None:
@@ -487,6 +490,30 @@ def set_approval_status(
     return {"ok": True, "partner_id": str(partner_id), "approval_status": status}
 
 
+def _claim_system_label(conn: sqlite3.Connection, display: str, *, now_ms: int) -> dict[str, Any]:
+    """Insert the partner row for a system label.
+
+    ``create_partner`` returns ``duplicate_name`` when that label is already a
+    partner name or is still inside the release hold. Both collisions use the
+    next free ``{stem}-2``, ``{stem}-3``, ... label. The number of alternates
+    follows the username max-length setting, so there is no separate retry
+    cap. The caller stores the chosen label as ``display_name``. Signup does
+    not ask the person to pick a name.
+    """
+    label = display
+    made = ps.create_partner(conn, name=label, now_ms=now_ms)
+    n = 2
+    while not made.get("ok") and str(made.get("reason") or "") == "duplicate_name" and n <= uname.max_len():
+        suffix = f"-{n}"
+        stem = display[: max(1, _LABEL_MAX - len(suffix))].rstrip("._-") or "p"
+        label = f"{stem}{suffix}"
+        made = ps.create_partner(conn, name=label, now_ms=now_ms)
+        n += 1
+    if made.get("ok"):
+        return {**made, "name": label}
+    return made
+
+
 def signup_email(
     conn: sqlite3.Connection,
     *,
@@ -515,9 +542,10 @@ def signup_email(
         ).fetchone()
         if taken is not None:
             return {"ok": False, "reason": "email_taken"}
-        made = ps.create_partner(conn, name=display, now_ms=now_ms)
+        made = _claim_system_label(conn, display, now_ms=now_ms)
         if not made.get("ok"):
             return {"ok": False, "reason": str(made.get("reason") or "create_failed")}
+        display = str(made["name"])
         pid = str(made["partner_id"])
         ref = str(referrer_partner_id) if referrer_partner_id else None
         if ref is not None and ps.get_partner(conn, ref) is None:
@@ -590,9 +618,10 @@ def signup_google(
                 "existing": True,
                 "approval_status": status if status in _APPROVAL_VALUES else APPROVAL_APPROVED,
             }
-        made = ps.create_partner(conn, name=display, now_ms=now_ms)
+        made = _claim_system_label(conn, display, now_ms=now_ms)
         if not made.get("ok"):
             return {"ok": False, "reason": str(made.get("reason") or "create_failed")}
+        display = str(made["name"])
         pid = str(made["partner_id"])
         ref = str(referrer_partner_id) if referrer_partner_id else None
         if ref is not None and ps.get_partner(conn, ref) is None:
@@ -670,9 +699,10 @@ def signup_line(
                 "existing": True,
                 "approval_status": status if status in _APPROVAL_VALUES else APPROVAL_APPROVED,
             }
-        made = ps.create_partner(conn, name=display, now_ms=now_ms)
+        made = _claim_system_label(conn, display, now_ms=now_ms)
         if not made.get("ok"):
             return {"ok": False, "reason": str(made.get("reason") or "create_failed")}
+        display = str(made["name"])
         pid = str(made["partner_id"])
         ref = str(referrer_partner_id) if referrer_partner_id else None
         if ref is not None and ps.get_partner(conn, ref) is None:

@@ -364,15 +364,17 @@ def _apply_through(conn: sqlite3.Connection, stop_before: int) -> None:
     conn.commit()
 
 
-def test_fresh_migration_is_50_and_idempotent(tmp_path: Path) -> None:
-    assert MIGRATIONS[-3][0] == 48
-    assert MIGRATIONS[-3][1] == "assist_quick_live_foundations"
-    assert MIGRATIONS[-2][0] == 49
-    assert MIGRATIONS[-2][1] == "assist_quick_live_lease"
-    assert MIGRATIONS[-1][0] == 50
-    assert MIGRATIONS[-1][1] == "partner_ledger_epoch"
+def test_fresh_migration_is_51_and_idempotent(tmp_path: Path) -> None:
+    assert MIGRATIONS[-4][0] == 48
+    assert MIGRATIONS[-4][1] == "assist_quick_live_foundations"
+    assert MIGRATIONS[-3][0] == 49
+    assert MIGRATIONS[-3][1] == "assist_quick_live_lease"
+    assert MIGRATIONS[-2][0] == 50
+    assert MIGRATIONS[-2][1] == "partner_ledger_epoch"
+    assert MIGRATIONS[-1][0] == 51
+    assert MIGRATIONS[-1][1] == "partner_username"
     assert MIGRATIONS[-1][3] is True
-    assert SCHEMA_VERSION == MIGRATIONS[-1][0] == 50
+    assert SCHEMA_VERSION == MIGRATIONS[-1][0] == 51
     source = inspect.getsource(_migrate_assist_quick_live_foundations)
     assert ".executescript(" not in source
     blob = "\n".join(_ASSIST_QUICK_LIVE_FOUNDATIONS_SQL)
@@ -385,14 +387,14 @@ def test_fresh_migration_is_50_and_idempotent(tmp_path: Path) -> None:
 
     conn = open_db(tmp_path / "fresh.db")
     try:
-        assert schema_version(conn) == 50
+        assert schema_version(conn) == 51
         names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         for table in NEW_TABLES:
             assert table in names
             count = conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()
             assert count is not None and count[0] == 0
         assert migrate(conn) == []
-        assert schema_version(conn) == 50
+        assert schema_version(conn) == 51
     finally:
         conn.close()
 
@@ -411,13 +413,21 @@ def test_upgrade_from_47_leaves_existing_objects(tmp_path: Path) -> None:
             "48:assist_quick_live_foundations",
             "49:assist_quick_live_lease",
             "50:partner_ledger_epoch",
+            "51:partner_username",
         ]
-        assert schema_version(conn) == 50
+        assert schema_version(conn) == 51
         after = _master(conn)
         for name, spec in before.items():
+            if name == "partner_web_account":
+                continue
             assert after[name] == spec, name
         for name, info in before_info.items():
+            if name == "partner_web_account":
+                continue
             assert _columns(conn, name) == info, name
+        web_cols = {col[0] for col in _columns(conn, "partner_web_account")}
+        assert {"username_change_count", "username_set_at_ms"} <= web_cols
+        assert "partner_username_log" in after
         assert migrate(conn) == []
     finally:
         conn.close()

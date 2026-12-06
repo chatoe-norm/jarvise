@@ -31,10 +31,19 @@ TRIGGERS = (
 )
 
 
+def _step(version: int) -> tuple[int, str, object, bool]:
+    found = [row for row in MIGRATIONS if row[0] == version]
+    assert len(found) == 1, version
+    return found[0]
+
+
 def test_epoch_migration_is_head_and_idempotent(tmp_path) -> None:
-    assert MIGRATIONS[-1][1] == "partner_ledger_epoch"
-    assert MIGRATIONS[-1][3] is True
-    assert SCHEMA_VERSION == MIGRATIONS[-1][0]
+    version, name, _fn, repair = _step(50)
+    assert version == 50
+    assert name == "partner_ledger_epoch"
+    assert repair is True
+    username = _step(51)
+    assert username[1] == "partner_username"
     source = inspect.getsource(_migrate_partner_ledger_epoch)
     assert ".executescript(" not in source
     blob = "\n".join(_PARTNER_LEDGER_EPOCH_SQL)
@@ -49,6 +58,7 @@ def test_epoch_migration_is_head_and_idempotent(tmp_path) -> None:
     conn = open_db(tmp_path / "fresh.db")
     try:
         assert schema_version(conn) == SCHEMA_VERSION
+        assert SCHEMA_VERSION >= 51
         names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
         for table in TABLES:
             assert table in names
@@ -69,19 +79,25 @@ def test_upgrade_from_49_keeps_rows_and_rejects_mutation(tmp_path) -> None:
     conn = connect(path)
     try:
         conn.executescript(SCHEMA_SQL)
+        epoch = _step(50)
+        username = _step(51)
         for version, _name, fn, _repair in MIGRATIONS:
-            if version >= SCHEMA_VERSION:
+            if version >= epoch[0]:
                 break
             fn(conn)
             conn.execute(f"PRAGMA user_version = {int(version)}")
         conn.commit()
-        assert schema_version(conn) == SCHEMA_VERSION - 1
+        assert schema_version(conn) == 49
         created = ps.create_partner(conn, name="Keep", is_admin=True, now_ms=1)
         assert created["ok"]
         partner_id = str(created["partner_id"])
         applied = migrate(conn)
-        assert applied == [f"{SCHEMA_VERSION}:partner_ledger_epoch"]
+        assert applied == [
+            f"{epoch[0]}:{epoch[1]}",
+            f"{username[0]}:{username[1]}",
+        ]
         assert schema_version(conn) == SCHEMA_VERSION
+        assert SCHEMA_VERSION >= username[0]
         kept = ps.get_partner(conn, partner_id)
         assert kept is not None and str(kept["name"]) == "Keep"
         assert migrate(conn) == []
