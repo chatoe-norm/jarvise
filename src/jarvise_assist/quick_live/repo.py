@@ -70,6 +70,7 @@ _EVENT_KINDS = frozenset(
         "quarantine_off",
         "resolve_defer",
         "owner_clear",
+        "generation_flat",
     }
 )
 # Binance newClientOrderId limit. Same rule as Main ``client_order_id``
@@ -955,6 +956,10 @@ def record_attempt(
         with _quick_tx(conn, settings):
             wall = _read_clock(now_wall_ms, "now_wall_ms")
             mono = _read_clock(now_mono_ms, "now_mono_ms")
+            from jarvise_assist.quick_live.ledger import plan_expired
+
+            if plan_expired(conn, scoped.intent_id, now_ms=wall):
+                return RecordResult(False, "plan_expired", scoped.attempt_id)
             if _attempt_exists(conn, scoped.attempt_id):
                 return RecordResult(False, "stale_attempt", scoped.attempt_id)
             row = _lease_row(conn, scoped.venue, scoped.account_fp, scoped.symbol)
@@ -1314,14 +1319,18 @@ def _stored_canonical(stored: object) -> tuple[str, str] | None:
 
 
 def _conflict_already_recorded(
-    conn: sqlite3.Connection, attempt_id: str, kind: str, exchange_id: str
+    conn: sqlite3.Connection,
+    attempt_id: str,
+    kind: str,
+    exchange_id: str,
+    role: str,
 ) -> bool:
+    """True when this attempt already recorded this contested ref and role."""
     rows = conn.execute(
         """
         SELECT detail_json FROM assist_quick_event
         WHERE attempt_id=? AND kind='contradiction'
-        ORDER BY id DESC
-        LIMIT 20
+        ORDER BY id
         """,
         (attempt_id,),
     ).fetchall()
@@ -1338,6 +1347,7 @@ def _conflict_already_recorded(
             detail.get("op") == "ref_conflict"
             and detail.get("kind") == kind
             and detail.get("exchange_id") == exchange_id
+            and detail.get("role") == role
         ):
             return True
     return False
@@ -1434,7 +1444,7 @@ def attach_ref_in_tx(
     if stored is None:
         return "missing"
     if str(stored["attempt_id"]) != attempt:
-        if not _conflict_already_recorded(conn, attempt, kind, bare):
+        if not _conflict_already_recorded(conn, attempt, kind, bare, role):
             _event(
                 conn,
                 kind="contradiction",
@@ -1447,6 +1457,7 @@ def attach_ref_in_tx(
                     "op": "ref_conflict",
                     "kind": kind,
                     "exchange_id": bare,
+                    "role": role,
                     "other_attempt_id": str(stored["attempt_id"]),
                 },
             )

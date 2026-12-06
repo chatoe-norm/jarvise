@@ -13,7 +13,6 @@ import typer
 
 from jarvise.charts import analytics_db_path
 from jarvise_assist.quick_live.identity import normalise_account_label
-from jarvise_assist.quick_live.ledger import clear_unresolved_attempt
 from jarvise_assist.quick_live.repo import (
     AccountResult,
     SettingResult,
@@ -178,6 +177,8 @@ def clear_unresolved_command(
     ] = None,
 ) -> None:
     """Clear one stuck unresolved attempt. The confirm string must match exactly."""
+    from jarvise_assist.quick_live.ledger import clear_unresolved_attempt
+
     conn = _open_conn(db)
     try:
         result = clear_unresolved_attempt(conn, attempt_id=attempt_id, confirm=confirm, now_ms=_wall_ms())
@@ -193,6 +194,74 @@ def clear_unresolved_command(
         _emit({"ok": False, "reason": result.reason})
         raise typer.Exit(code=2)
     _emit({"ok": True, "reason": result.reason, "attempt_id": attempt_id})
+
+
+@quick_account_app.command("list-unresolved")
+def list_unresolved_command(
+    db: Annotated[
+        Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
+    ] = None,
+) -> None:
+    """List stuck maybe-sent attempts that have no order ref. No secrets."""
+    from jarvise_assist.quick_live.ledger import list_unresolved_attempts
+
+    conn = _open_conn(db)
+    try:
+        rows = list_unresolved_attempts(conn)
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    finally:
+        conn.close()
+    _emit({"attempts": list(rows)})
+
+
+@quick_account_app.command("clear-external")
+def clear_external_command(
+    venue: Annotated[str, typer.Option("--venue", help="demo, live, or paper.")],
+    symbol: Annotated[str, typer.Option("--symbol", help="Symbol Quick held.")],
+    confirm: Annotated[str, typer.Option("--confirm", help="Exact confirm string for this symbol.")],
+    db: Annotated[
+        Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
+    ] = None,
+) -> None:
+    """Acknowledge external activity on one symbol. The confirm string must match exactly."""
+    from jarvise_assist.quick_live.ledger import clear_external_ownership
+
+    conn = _open_conn(db)
+    try:
+        row = conn.execute(
+            """
+            SELECT account_fp FROM assist_quick_intent_plan
+            WHERE venue=? AND symbol=?
+            ORDER BY created_at_ms DESC
+            LIMIT 1
+            """,
+            (venue.strip().lower(), symbol.strip().upper()),
+        ).fetchone()
+        if row is None:
+            _emit({"ok": False, "reason": "missing"})
+            raise typer.Exit(code=2)
+        result = clear_external_ownership(
+            conn,
+            venue=venue,
+            account_fp=str(row["account_fp"]),
+            symbol=symbol,
+            confirm=confirm,
+            now_ms=_wall_ms(),
+        )
+    except ValueError as exc:
+        _emit({"ok": False, "reason": str(exc)})
+        raise typer.Exit(code=2) from None
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    finally:
+        conn.close()
+    if not result.ok:
+        _emit({"ok": False, "reason": result.reason})
+        raise typer.Exit(code=2)
+    _emit({"ok": True, "reason": result.reason, "symbol": symbol.strip().upper()})
 
 
 def _show_setting(conn: sqlite3.Connection, key: str | None) -> None:

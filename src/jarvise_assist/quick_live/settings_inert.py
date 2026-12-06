@@ -353,7 +353,10 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         default="derived",
         kind="enum",
         choices=("derived", "sticky"),
-        help="derived clears when the contradiction clears. sticky stays until an owner command.",
+        help=(
+            "derived clears when the contradiction clears. "
+            "sticky stays latched; this PR has no owner command that clears a sticky quarantine."
+        ),
     ),
     InertSetting(
         key="quick_ledger_quarantine_scope",
@@ -410,6 +413,28 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         minimum=60,
         maximum=86400,
         help="Seconds a plan with no attempt, ref, or fill stays reserved. Then it is flat.",
+    ),
+    InertSetting(
+        key="quick_ledger_flat_settle_s",
+        alias="ledflat",
+        default=300,
+        minimum=30,
+        maximum=86400,
+        help=(
+            "Seconds a flat generation stays in read-back. "
+            "Losses are complete and the symbol drops from read-back after this window."
+        ),
+    ),
+    InertSetting(
+        key="quick_ledger_algo_parent_query_s",
+        alias="ledaqry",
+        default=60,
+        minimum=0,
+        maximum=3600,
+        help=(
+            "Minimum seconds between queries of one childless algo parent. "
+            "0 queries every reconcile. A parent already seen terminal without a child is not queried again."
+        ),
     ),
 )
 

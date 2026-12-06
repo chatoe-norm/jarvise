@@ -97,6 +97,8 @@ _LEDGER_ALIASES = {
     "ledhedge": ("quick_ledger_hedge_mode_action", "refuse"),
     "ledflag": ("quick_ledger_algo_flag_missing_action", "refuse"),
     "lednottl": ("quick_ledger_plan_no_attempt_ttl_s", 900),
+    "ledflat": ("quick_ledger_flat_settle_s", 300),
+    "ledaqry": ("quick_ledger_algo_parent_query_s", 60),
 }
 
 # Successful admits use demo. Venue live is refused until shared admission exists.
