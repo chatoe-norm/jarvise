@@ -68,6 +68,9 @@ _EVENT_KINDS = frozenset(
 # Binance newClientOrderId limit. Same rule as Main ``client_order_id``
 # (spec §5.5). Not imported from execute.py.
 CLIENT_ID_MAX = 36
+# Planned Quick ids use this prefix. Main uses the same ``jv-`` shape.
+# Quick does not invent a second prefix. Not a threshold.
+QUICK_CLIENT_PREFIX = "jv-"
 # Seconds to milliseconds. Unit conversion, not a policy threshold.
 _MS_PER_S = 1000
 _BUSY_STATES = (
@@ -202,7 +205,17 @@ def planned_attempt_id(intent_id: str, slot: str) -> str:
 def planned_client_id(intent_id: str, slot: str) -> str:
     """Main's client-id rule: strip ``aei_``, keep 12 chars, ``jv-`` prefix, 36-char cap."""
     short = intent_id.replace("aei_", "")[:12]
-    return f"jv-{short}-{slot}"[:CLIENT_ID_MAX]
+    return f"{QUICK_CLIENT_PREFIX}{short}-{slot}"[:CLIENT_ID_MAX]
+
+
+def is_quick_client_id(client_id: str) -> bool:
+    """True when ``client_id`` carries the planned Quick prefix.
+
+    The prefix is ``QUICK_CLIENT_PREFIX`` (``jv-``), the same rule as
+    ``planned_client_id``. A Main id can share that shape; Quick ownership is
+    the attempt row whose stored client id uses this prefix.
+    """
+    return client_id.startswith(QUICK_CLIENT_PREFIX)
 
 
 def verify_stamp(
