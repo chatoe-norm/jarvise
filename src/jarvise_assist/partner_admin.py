@@ -5,6 +5,7 @@ Owner private chat only. Decimal only. Partner notifications go through send_to_
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import hmac
 import logging
@@ -12,6 +13,8 @@ import os
 import re
 import secrets
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from pathlib import Path
@@ -36,6 +39,12 @@ if TYPE_CHECKING:
     from jarvise_assist.partner_audit import GuardResult
 
 logger = logging.getLogger(__name__)
+
+# Connection for this call stack only. The on/off flag is still read from SQLite
+# at each send; this does not cache the flag.
+_PARTNER_DB: contextvars.ContextVar[sqlite3.Connection | None] = contextvars.ContextVar(
+    "jarvise_partner_db", default=None
+)
 
 BANGKOK = timezone(timedelta(hours=7), name="Asia/Bangkok")
 
@@ -99,7 +108,8 @@ HELP_TEXT = (
     "p fee default <เปอร์เซ็นต์> — เปลี่ยนค่าเริ่มต้น (ยืนยันก่อน)\n"
     "p fee <ชื่อ> <เปอร์เซ็นต์|default> — กำหนดส่วนแบ่งรายคน (ยืนยันก่อน)\n"
     "p limits — ดูเงื่อนไขพอร์ต\n"
-    "p limits <convert|withdraw|deposit|close|request|invite|maxthb|spread> <ค่า> — เปลี่ยนเงื่อนไข (ยืนยันก่อน)\n"
+    "p limits <convert|withdraw|deposit|close|request|invite|maxthb|spread|telegram> "
+    "<ค่า|on|off> — เปลี่ยนเงื่อนไข (ยืนยันก่อน)\n"
     "p dep <ชื่อ> <จำนวน> — บันทึกฝาก (ยืนยันก่อน)\n"
     "p cost <ชื่อ> <ทุนใหม่> <เหตุผล> — ปรับทุน (เหตุผลอย่างน้อย 10 ตัวอักษร)\n"
     "p invite <ชื่อ> — ออกลิงก์เชิญผูก Telegram\n"
@@ -121,6 +131,9 @@ HELP_TEXT = (
 
 _GATE_MSG = "คำสั่งพอร์ตร่วมใช้ได้เฉพาะแชทส่วนตัวกับบอท"
 _FAIL_MSG = "ทำไม่สำเร็จ — ยังไม่บันทึกอะไร"
+TELEGRAM_PARTNER_OFF_MSG = (
+    "สร้างบัญชีพาร์ทเนอร์ผ่าน LINE MiniApp เท่านั้น\nCreate partner accounts in the LINE MiniApp only."
+)
 _ONE_LINE_MSG = "ส่งทีละคำสั่ง (1 บรรทัดต่อข้อความ)"
 
 _STORE_TH: dict[str, str] = {
@@ -237,6 +250,54 @@ def parse_amount(raw: str, *, allow_zero: bool) -> Decimal | None:
     return value
 
 
+@contextmanager
+def bind_partner_conn(conn: sqlite3.Connection) -> Iterator[None]:
+    """Expose ``conn`` to ``send_to_partner`` for the current call stack."""
+    token = _PARTNER_DB.set(conn)
+    try:
+        yield
+    finally:
+        _PARTNER_DB.reset(token)
+
+
+def _partner_channel_on(conn: sqlite3.Connection) -> bool:
+    """Today's behaviour when the switch cannot be read. Never raises."""
+    try:
+        return ps.get_telegram_partner_enabled(conn)
+    except Exception:  # noqa: BLE001
+        logger.warning("partner telegram switch unreadable; keeping partner routes")
+        return True
+
+
+class PartnerSendSkipped:
+    """Partner Telegram is off. Falsy, so it is not a successful send, and not a failure."""
+
+    skipped = True
+
+    def __bool__(self) -> bool:
+        return False
+
+    def __repr__(self) -> str:
+        return "PartnerSendSkipped()"
+
+
+PARTNER_SEND_SKIPPED = PartnerSendSkipped()
+
+
+def partner_send_skipped(result: Any) -> bool:
+    return bool(getattr(result, "skipped", False))
+
+
+def partner_send_failed(result: Any) -> bool:
+    """A real send failure. A skipped (channel off) result is not a failure."""
+    return not partner_send_skipped(result) and not result
+
+
+def partner_send_ok(result: Any) -> bool:
+    """True only when a partner message was actually handed to Telegram."""
+    return bool(result) and not partner_send_skipped(result)
+
+
 def kind_th(kind: str) -> str:
     return {
         "deposit": "ฝาก",
@@ -252,8 +313,15 @@ def send_to_partner(
     text: str,
     *,
     reply_markup: dict[str, Any] | None = None,
-) -> bool:
-    """Send to a bound non-admin partner. All callback_data must start with pp:."""
+    conn: sqlite3.Connection | None = None,
+) -> bool | PartnerSendSkipped:
+    """Send to a bound non-admin partner. All callback_data must start with pp:.
+
+    When partner Telegram is off, return ``PARTNER_SEND_SKIPPED`` without calling
+    ``send``. If ``send`` itself returns that sentinel, return it unchanged so a
+    nested call is not reported as a successful send. The log line has no chat
+    id and no message body.
+    """
     try:
         tg = row["telegram_user_id"] if not isinstance(row, dict) else row.get("telegram_user_id")
         is_admin = int(row["is_admin"] if not isinstance(row, dict) else row.get("is_admin") or 0)
@@ -268,7 +336,13 @@ def send_to_partner(
                     data = str(btn.get("callback_data") or "")
                     if not data.startswith("pp:"):
                         return False
+        db = conn if conn is not None else _PARTNER_DB.get()
+        if db is not None and not _partner_channel_on(db):
+            logger.info("partner telegram notice skipped")
+            return PARTNER_SEND_SKIPPED
         result = send(text, reply_markup=reply_markup, chat_id=str(tg), protect_content=True)
+        if partner_send_skipped(result):
+            return PARTNER_SEND_SKIPPED
         return result is not None and result is not False
     except Exception as exc:  # noqa: BLE001
         logger.warning("partner send failed: %s", type(exc).__name__)
@@ -383,8 +457,7 @@ def parse_partner_command(text: str) -> dict[str, Any] | None:
     if head == "limits":
         if len(parts) == 2:
             return {"cmd": "limits", "mode": "show"}
-        kinds = ("convert", "withdraw", "deposit", "close", "request", "invite", "maxthb", "spread")
-        if len(parts) == 4 and parts[2].lower() in kinds:
+        if len(parts) == 4 and parts[2].lower() in ps.LIMIT_KINDS:
             canonical = ps.canonical_limit_value(parts[2].lower(), parts[3])
             if canonical is None:
                 return {"error": "usage"}
@@ -1753,16 +1826,17 @@ def _release_closed_binding(
     tg = partner["telegram_user_id"]
     if tg is None or int(partner["is_admin"] or 0) == 1:
         return []
-    sent_ok = send_to_partner(send, partner, note)
+    sent = send_to_partner(send, partner, note, conn=conn)
     if str(partner["status"]) != "closed":
         return []
     name = str(partner["name"])
     dues = _due_for(conn, str(partner["id"]))
-    if sent_ok and not dues:
+    # A skipped send is not delivery, so the bind stays. It is also not a failure.
+    if partner_send_ok(sent) and not dues:
         ps.unbind_partner(conn, str(partner["id"]), now_ms=now_ms)
         return []
     warnings: list[str] = []
-    if not sent_ok:
+    if partner_send_failed(sent):
         warnings.append(_warn_send_fail_due() if dues else _warn_send_fail(name))
     if dues:
         warnings.append(_warn_still_due())
@@ -2469,16 +2543,7 @@ def compose_web_command(body: Any) -> dict[str, Any]:
     elif cmd == "limits":
         kind = body.get("kind")
         value = body.get("value")
-        if kind not in (
-            "convert",
-            "withdraw",
-            "deposit",
-            "close",
-            "request",
-            "invite",
-            "maxthb",
-            "spread",
-        ) or not isinstance(value, str):
+        if not isinstance(kind, str) or kind not in ps.LIMIT_KINDS or not isinstance(value, str):
             return _compose_fail(HELP_TEXT)
         text = f"p limits {kind} {value.strip()}"
         partner_name = None
@@ -2776,6 +2841,28 @@ def dispatch_admin_command(
     entered_by: str = "admin",
 ) -> dict[str, Any]:
     """Route one admin ``p`` command. Typed Telegram leaves ``entered_by`` as ``admin``."""
+    with bind_partner_conn(conn):
+        return _dispatch_admin_command(
+            conn,
+            text,
+            send=send,
+            edit=edit,
+            futures=futures,
+            now_ms=now_ms,
+            entered_by=entered_by,
+        )
+
+
+def _dispatch_admin_command(
+    conn: sqlite3.Connection,
+    text: str,
+    *,
+    send: Any,
+    edit: Any = None,
+    futures: Any = None,
+    now_ms: int,
+    entered_by: str = "admin",
+) -> dict[str, Any]:
     try:
         raw = text or ""
         if _CMD_RE.match(raw):
@@ -2790,6 +2877,9 @@ def dispatch_admin_command(
             send(HELP_TEXT)
             return {"ok": False, "reason": "usage"}
         cmd = str(parsed.get("cmd") or "")
+        if cmd in ("add", "invite") and not _partner_channel_on(conn):
+            send(TELEGRAM_PARTNER_OFF_MSG)
+            return {"ok": False, "reason": "telegram_partner_off"}
         if cmd == "overview":
             return _handle_overview(conn, send=send, futures=futures, now_ms=now_ms)
         if cmd == "help":
@@ -2937,6 +3027,7 @@ _LIMIT_LABELS = {
     "invite": "ลิงก์เชิญหมดอายุ",
     "maxthb": "ฝากสูงสุด",
     "spread": "สเปรดเรทฝาก",
+    "telegram": "ช่อง Telegram พาร์ทเนอร์",
 }
 _PREVIEW_LIMIT = 3500
 
@@ -3126,6 +3217,8 @@ def _limit_current(conn: sqlite3.Connection, kind: str) -> str:
         return str(ps.invite_ttl_hours(conn))
     if kind == "maxthb":
         return format(ps.max_deposit_thb(conn), "f")
+    if kind == "telegram":
+        return "1" if ps.get_telegram_partner_enabled(conn) else "0"
     return str(ps.fx_spread_bps(conn))
 
 
@@ -3138,6 +3231,8 @@ def _limit_unit(kind: str) -> str:
         return "THB"
     if kind == "spread":
         return "bps"
+    if kind == "telegram":
+        return ""
     return "USDT"
 
 
@@ -3162,6 +3257,7 @@ def _handle_limits(
                         f"ลิงก์เชิญหมดอายุ {ps.invite_ttl_hours(conn)} ชม.",
                         f"ฝากสูงสุด {ps.max_deposit_thb(conn)} THB",
                         f"สเปรดเรทฝาก {ps.fx_spread_bps(conn)} bps",
+                        "ช่อง Telegram พาร์ทเนอร์ " + ("เปิด" if ps.get_telegram_partner_enabled(conn) else "ปิด"),
                     ]
                 )
             )
@@ -3171,7 +3267,14 @@ def _handle_limits(
         old_value = _limit_current(conn, kind)
         unit = _limit_unit(kind)
         label = _LIMIT_LABELS[kind]
-        text = f"{label}: {old_value} → {new_value} {unit}\nกดยืนยันภายใน 10 นาที"
+        if kind == "telegram":
+            shown = {"1": "เปิด", "0": "ปิด"}
+            text = (
+                f"{label}: {shown.get(old_value, old_value)} → {shown.get(new_value, new_value)}\n"
+                "กดยืนยันภายใน 10 นาที"
+            )
+        else:
+            text = f"{label}: {old_value} → {new_value} {unit}\nกดยืนยันภายใน 10 นาที"
         return _send_setting_preview(
             conn,
             cmd="limits",
@@ -3351,6 +3454,30 @@ def _handle_setting_callback(
 
 
 def handle_partner_callback(
+    conn: sqlite3.Connection,
+    data: str,
+    *,
+    callback: dict[str, Any],
+    send: Any,
+    answer: Any,
+    edit: Any,
+    futures: Any = None,
+    now_ms: int,
+) -> dict[str, Any]:
+    with bind_partner_conn(conn):
+        return _handle_partner_callback(
+            conn,
+            data,
+            callback=callback,
+            send=send,
+            answer=answer,
+            edit=edit,
+            futures=futures,
+            now_ms=now_ms,
+        )
+
+
+def _handle_partner_callback(
     conn: sqlite3.Connection,
     data: str,
     *,
@@ -4041,8 +4168,8 @@ def handle_partner_callback(
                     )
                     card_warnings.extend(release_warnings)
                 elif partner is not None:
-                    sent_ok = send_to_partner(send, partner, note)
-                    if not sent_ok and partner["telegram_user_id"] is not None:
+                    sent = send_to_partner(send, partner, note, conn=conn)
+                    if partner_send_failed(sent) and partner["telegram_user_id"] is not None:
                         card_warnings.append("⚠️ แจ้งพาร์ทเนอร์ไม่สำเร็จ")
                 body = thb.step1_admin(conn, rid)
                 if card_warnings:
@@ -4064,7 +4191,7 @@ def handle_partner_callback(
                 answer=_answer,
                 edit=edit,
                 send=send,
-                notify=lambda partner, text: send_to_partner(send, partner, text),
+                notify=lambda partner, text: send_to_partner(send, partner, text, conn=conn),
                 release=_release_closed_binding,
                 close_facts=_close_fact_lines,
                 mid=mid,

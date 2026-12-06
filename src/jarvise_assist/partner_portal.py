@@ -741,6 +741,8 @@ def handle_portal_text(
     now_ms: int,
     delete: Any = None,
 ) -> dict[str, Any]:
+    if not ps.get_telegram_partner_enabled(conn):
+        return {"ignored": "partner_telegram_off"}
     raw_chat = message.get("chat")
     chat: dict[str, Any] = raw_chat if isinstance(raw_chat, dict) else {}
     raw_from = message.get("from")
@@ -1005,6 +1007,8 @@ def handle_portal_callback(
     now_ms: int,
     delete: Any = None,
 ) -> dict[str, Any]:
+    if not ps.get_telegram_partner_enabled(conn):
+        return {"ignored": "partner_telegram_off"}
     raw_msg = callback.get("message")
     msg: dict[str, Any] = raw_msg if isinstance(raw_msg, dict) else {}
     raw_from = callback.get("from")
