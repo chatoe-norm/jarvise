@@ -22,9 +22,11 @@ batch), ``418`` and ``429`` HTTP limit statuses, ``-1003`` Binance
 too-many-requests.
 
 A live or still-settling generation re-reads user trades from that
-generation's start, including an explicit ``0``. Flat generations stay in
-that set until ``quick_ledger_flat_settle_s`` has elapsed, then their losses
-are complete and the symbol drops out of read-back. A symbol with no live or
+generation's start, including an explicit ``0``. A flat generation stays in
+that set until a reconcile has read it from that floor after
+``quick_ledger_flat_settle_s`` and has recorded ``losses_complete``. Until
+that record exists, the symbol stays in read-back. A later flat episode,
+after the intent leaves FLAT, starts a new window. A symbol with no live or
 settling plan is not anchored on an older plan. A flat position with no live
 plan and no unresolved attempt is a proven flat boundary: the trade cursor is
 the next read, and the recent window is not summed again. A first-seen symbol
@@ -211,6 +213,7 @@ class LedgerSettings:
     plan_no_attempt_ttl_s: int
     flat_settle_s: int
     algo_parent_query_s: int
+    parent_query_keep: int
 
 
 @dataclass(frozen=True)
@@ -358,6 +361,7 @@ class IntentView:
     derived: bool
     latched: bool
     contradicted: bool
+    external: bool
     open_qty: Decimal
     signed_qty: Decimal
     exposure: Decimal
@@ -516,6 +520,7 @@ def build_ledger_settings(overrides: Mapping[str, str] | None = None) -> LedgerS
         plan_no_attempt_ttl_s=_int_setting("quick_ledger_plan_no_attempt_ttl_s", raw),
         flat_settle_s=_int_setting("quick_ledger_flat_settle_s", raw),
         algo_parent_query_s=_int_setting("quick_ledger_algo_parent_query_s", raw),
+        parent_query_keep=_int_setting("quick_ledger_parent_query_keep", raw),
     )
     if built.backoff_s > built.backoff_max_s:
         raise ValueError("quick_backoff_s")
@@ -847,8 +852,17 @@ def _read_from_id(last_known: int, generation_start: int | None) -> int | None:
     return last_known
 
 
-def _flat_seen(conn: sqlite3.Connection, venue: str) -> dict[str, int]:
-    """First time each intent was observed flat, in milliseconds."""
+@dataclass
+class _Episode:
+    """One intent's latest flat episode. One query feeds every caller."""
+
+    seen_ms: int | None = None
+    complete: bool = False
+    left: bool = False
+
+
+def _episodes(conn: sqlite3.Connection, venue: str) -> dict[str, _Episode]:
+    """Latest flat episode per intent. One scan, no per-intent follow-up."""
     rows = conn.execute(
         """
         SELECT intent_id, created_at_ms, detail_json
@@ -858,49 +872,38 @@ def _flat_seen(conn: sqlite3.Connection, venue: str) -> dict[str, int]:
         """,
         (venue,),
     ).fetchall()
-    found: dict[str, int] = {}
+    found: dict[str, _Episode] = {}
     for row in rows:
         if row["intent_id"] is None:
             continue
         intent_id = str(row["intent_id"])
-        if intent_id in found:
-            continue
-        if _event_detail(row["detail_json"]).get("op") not in {None, "flat_seen"}:
-            continue
-        found[intent_id] = int(row["created_at_ms"])
+        episode = found.setdefault(intent_id, _Episode())
+        op = _event_detail(row["detail_json"]).get("op")
+        if op in {None, "flat_seen"}:
+            episode.seen_ms = int(row["created_at_ms"])
+            episode.complete = False
+            episode.left = False
+        elif op == "flat_left":
+            episode.left = True
+            episode.complete = False
+        elif op == "losses_complete":
+            episode.complete = True
+            episode.left = False
     return found
 
 
-def _losses_marked(conn: sqlite3.Connection, intent_id: str) -> bool:
-    rows = conn.execute(
-        """
-        SELECT detail_json FROM assist_quick_event
-        WHERE kind='generation_flat' AND intent_id=?
-        ORDER BY id
-        """,
-        (intent_id,),
-    ).fetchall()
-    for row in rows:
-        if _event_detail(row["detail_json"]).get("op") == "losses_complete":
-            return True
-    return False
+def _settling(phase: str, intent_id: str, episodes: Mapping[str, _Episode]) -> bool:
+    """True until this flat episode has ``losses_complete``.
 
-
-def _settling(
-    phase: str,
-    intent_id: str,
-    seen: Mapping[str, int],
-    *,
-    now_ms: int | None,
-    settle_ms: int,
-) -> bool:
-    """True while a flat generation must stay in read-back."""
+    A flat intent with no episode yet stays in read-back. ``losses_complete``
+    from an earlier episode does not close a new one.
+    """
     if phase != "FLAT":
         return False
-    since = seen.get(intent_id)
-    if since is None or now_ms is None:
+    episode = episodes.get(intent_id)
+    if episode is None:
         return True
-    return now_ms - since < settle_ms
+    return not episode.complete or episode.left
 
 
 def _generation_floors(
@@ -914,17 +917,15 @@ def _generation_floors(
 ) -> dict[str, int | None]:
     """Earliest live or still-settling ``generation_start`` on each symbol.
 
-    A flat generation outside the settle window is not an anchor. A symbol
+    A flat generation with ``losses_complete`` is not an anchor. A symbol
     with no live or settling plan gets ``None``.
     """
     view = project(conn, venue, account_fp, settings, now_ms=now_ms)
-    seen = _flat_seen(conn, venue)
-    settle_ms = settings.flat_settle_s * _MS_PER_S
+    episodes = _episodes(conn, venue)
     active = {
         item.intent_id
         for item in view.intents
-        if item.phase != "FLAT"
-        or _settling(item.phase, item.intent_id, seen, now_ms=now_ms, settle_ms=settle_ms)
+        if item.phase != "FLAT" or _settling(item.phase, item.intent_id, episodes)
     }
     floors: dict[str, int | None] = {symbol: None for symbol in symbols}
     if not symbols:
@@ -1056,12 +1057,42 @@ def _figures(reader: LedgerReader, positions: tuple[Any, ...]) -> dict[str, Deci
     return found
 
 
+def _account_version(snap: _Snap, symbol: str) -> tuple[bool, int | None]:
+    """``(comparable, updateTime)`` for the account read of one symbol.
+
+    No row is a flat version of ``None``. A row without ``updateTime`` is not
+    comparable. Several rows use the newest stamp.
+    """
+    version: int | None = None
+    saw = False
+    for position in snap.positions:
+        if str(position.symbol).upper() != symbol:
+            continue
+        saw = True
+        stamp = position.update_time_ms
+        if stamp is None or type(stamp) is not int:
+            return False, None
+        if version is None or stamp > version:
+            version = stamp
+    if not saw:
+        return True, None
+    return True, version
+
+
 def _position_gaps(snap: _Snap, symbols: tuple[str, ...]) -> set[str]:
-    """Symbols whose bound position and later account position disagree."""
+    """Symbols whose bound position and later account position disagree.
+
+    Quantity and ``updateTime`` both have to match. An equal quantity with a
+    newer version is a close and reopen, not the same position.
+    """
     found: set[str] = set()
     for symbol in symbols:
-        bound = _bound_position(snap, symbol)
-        if bound is None or bound != _account_position(snap, symbol):
+        bound = snap.bounds.get(symbol)
+        if bound is None or bound.position_amt != _account_position(snap, symbol):
+            found.add(symbol)
+            continue
+        comparable, version = _account_version(snap, symbol)
+        if not comparable or version != bound.version_ms:
             found.add(symbol)
     return found
 
@@ -1626,6 +1657,31 @@ def _attach_children(
         )
 
 
+def _note_bound_position(
+    conn: sqlite3.Connection,
+    *,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    qty: Decimal,
+    version_ms: int | None,
+    now_ms: int,
+) -> None:
+    """Latest bound quantity for one account and symbol. Replaces the previous row."""
+    conn.execute(
+        """
+        INSERT INTO assist_quick_bound_position (
+            venue, account_fp, symbol, position_qty, version_ms, updated_at_ms
+        ) VALUES (?,?,?,?,?,?)
+        ON CONFLICT(venue, account_fp, symbol) DO UPDATE SET
+            position_qty=excluded.position_qty,
+            version_ms=excluded.version_ms,
+            updated_at_ms=excluded.updated_at_ms
+        """,
+        (venue, account_fp, symbol, _text_amount(qty), version_ms, now_ms),
+    )
+
+
 def _note_watermark(
     conn: sqlite3.Connection,
     *,
@@ -1701,6 +1757,22 @@ def _stored_qty(
     return total
 
 
+def _parent_query_count(conn: sqlite3.Connection, attempt_id: str, algo_id: str) -> int:
+    rows = conn.execute(
+        """
+        SELECT detail_json FROM assist_quick_event
+        WHERE attempt_id=? AND kind='resolve_defer'
+        """,
+        (attempt_id,),
+    ).fetchall()
+    count = 0
+    for row in rows:
+        detail = _defer_detail(row["detail_json"])
+        if detail.get("op") == "parent_query" and detail.get("algo_id") == algo_id:
+            count += 1
+    return count
+
+
 def _remember_parent(
     conn: sqlite3.Connection,
     *,
@@ -1710,22 +1782,48 @@ def _remember_parent(
     algo_id: str,
     payload: Mapping[str, Any] | None,
     venue: str,
+    account_fp: str,
     now_ms: int,
     query_s: int,
+    keep: int,
 ) -> None:
-    """Remember a childless parent so the next reconcile can skip or wait."""
+    """Remember a childless parent. The mark row is the latest one.
+
+    Audit events stop once ``keep`` parent-query rows exist for this attempt
+    and algo id. The throttle reads the mark, not the event history.
+    """
     status = None if payload is None else _status_text(payload)
     child = _child_order_id(payload)
     if child != "":
         return
     if status in _ALGO_CHILDLESS_TERMINAL:
-        detail: dict[str, object] = {"op": "parent_terminal", "algo_id": algo_id, "status": status}
+        op = "parent_terminal"
+        nxt: int | None = None
+        detail: dict[str, object] = {"op": op, "algo_id": algo_id, "status": status}
     else:
-        detail = {
-            "op": "parent_query",
-            "algo_id": algo_id,
-            "next_ms": now_ms + query_s * _MS_PER_S,
-        }
+        op = "parent_query"
+        nxt = now_ms + query_s * _MS_PER_S
+        detail = {"op": op, "algo_id": algo_id, "next_ms": nxt}
+    conn.execute(
+        """
+        INSERT INTO assist_quick_parent_mark (
+            attempt_id, algo_id, venue, account_fp, symbol, intent_id,
+            op, status, next_ms, updated_at_ms
+        ) VALUES (?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(attempt_id, algo_id) DO UPDATE SET
+            venue=excluded.venue,
+            account_fp=excluded.account_fp,
+            symbol=excluded.symbol,
+            intent_id=excluded.intent_id,
+            op=excluded.op,
+            status=excluded.status,
+            next_ms=excluded.next_ms,
+            updated_at_ms=excluded.updated_at_ms
+        """,
+        (attempt_id, algo_id, venue, account_fp, symbol, intent_id, op, status, nxt, now_ms),
+    )
+    if op == "parent_query" and _parent_query_count(conn, attempt_id, algo_id) >= keep:
+        return
     append_event_in_tx(
         conn,
         kind="resolve_defer",
@@ -1746,6 +1844,7 @@ def _apply_algo_child(
     account_fp: str,
     now_ms: int,
     query_s: int,
+    keep: int,
 ) -> None:
     """Persist a proven execution child. The caller holds the transaction."""
     symbol, algo_id, attempt_id, intent_id, payload = item
@@ -1758,8 +1857,10 @@ def _apply_algo_child(
             algo_id=algo_id,
             payload=None,
             venue=venue,
+            account_fp=account_fp,
             now_ms=now_ms,
             query_s=query_s,
+            keep=keep,
         )
         return
     reported = _id_text(payload.get("algoId", payload.get("algo_id")))
@@ -1773,8 +1874,10 @@ def _apply_algo_child(
         algo_id=algo_id,
         payload=payload,
         venue=venue,
+        account_fp=account_fp,
         now_ms=now_ms,
         query_s=query_s,
+        keep=keep,
     )
     actual = _child_order_id(payload)
     if actual == "":
@@ -1826,6 +1929,15 @@ def reconcile_symbol_in_tx(
     if not conn.in_transaction:
         raise RuntimeError("reconcile_symbol_in_tx requires an open transaction")
     symbol = bound.symbol
+    _note_bound_position(
+        conn,
+        venue=venue,
+        account_fp=account_fp,
+        symbol=symbol,
+        qty=bound.position_amt,
+        version_ms=bound.version_ms,
+        now_ms=now_ms,
+    )
     _backfill_refs(conn, venue, account_fp, symbol, now_ms)
     for item in children:
         if item[0] == symbol:
@@ -1836,6 +1948,7 @@ def reconcile_symbol_in_tx(
                 account_fp=account_fp,
                 now_ms=now_ms,
                 query_s=settings.algo_parent_query_s,
+                keep=settings.parent_query_keep,
             )
     for trade in bound.trades:
         if trade.trade_id > bound.trade_s:
@@ -1868,11 +1981,17 @@ def reconcile_symbol_in_tx(
         view = project(conn, venue, account_fp, settings, now_ms=now_ms)
         # Attributed open qty, not the pricing sign. An external close can zero
         # the sign and still leave Quick holding quantity the exchange no longer has.
+        # Once that symbol is E2-quarantined, the quarantine scope refuses it.
+        # The mismatch does not refuse the rest of the account.
         attributed = Decimal("0")
+        external = False
         for intent in view.intents:
-            if intent.symbol == symbol:
-                attributed += intent.open_qty
-        if bound.position_amt == 0 and _abs(attributed) > settings.qty_epsilon:
+            if intent.symbol != symbol:
+                continue
+            attributed += intent.open_qty
+            if intent.external:
+                external = True
+        if bound.position_amt == 0 and _abs(attributed) > settings.qty_epsilon and not external:
             reason = "position_mismatch"
         else:
             reason = None
@@ -2027,7 +2146,11 @@ def _fee_loss(fill: sqlite3.Row) -> tuple[Decimal, bool]:
 
 
 def _fact_token(conn: sqlite3.Connection, venue: str, account_fp: str) -> tuple[object, ...]:
-    """Identity of the rows ``project`` reads. A rolled-back savepoint changes it."""
+    """Identity of the rows ``project`` reads. A rolled-back savepoint changes it.
+
+    Fill attribution and commission price are included, not only the row count.
+    An UPDATE of those columns does not move ``total_changes`` back on rollback.
+    """
     intents = tuple(
         (str(row["intent_id"]), str(row["state"]))
         for row in conn.execute(
@@ -2048,19 +2171,57 @@ def _fact_token(conn: sqlite3.Connection, venue: str, account_fp: str) -> tuple[
             (venue, account_fp),
         )
     )
+    fills = tuple(
+        (
+            str(row["symbol"]),
+            int(row["trade_id"]),
+            str(row["qty_signed"]),
+            None if row["intent_id"] is None else str(row["intent_id"]),
+            None if row["attempt_id"] is None else str(row["attempt_id"]),
+            None if row["leg"] is None else str(row["leg"]),
+            None if row["asset_price"] is None else str(row["asset_price"]),
+            None if row["realized_pnl"] is None else str(row["realized_pnl"]),
+            None if row["commission"] is None else str(row["commission"]),
+            None if row["commission_asset"] is None else str(row["commission_asset"]),
+        )
+        for row in conn.execute(
+            """
+            SELECT symbol, trade_id, qty_signed, intent_id, attempt_id, leg,
+                   asset_price, realized_pnl, commission, commission_asset
+            FROM assist_quick_fill
+            WHERE venue=? AND account_fp=?
+            ORDER BY symbol, trade_id
+            """,
+            (venue, account_fp),
+        )
+    )
+    bounds = tuple(
+        (
+            str(row["symbol"]),
+            str(row["position_qty"]),
+            None if row["version_ms"] is None else int(row["version_ms"]),
+        )
+        for row in conn.execute(
+            """
+            SELECT symbol, position_qty, version_ms FROM assist_quick_bound_position
+            WHERE venue=? AND account_fp=?
+            ORDER BY symbol
+            """,
+            (venue, account_fp),
+        )
+    )
     counts = conn.execute(
         """
         SELECT
           (SELECT COUNT(*) FROM assist_quick_intent_plan WHERE venue=? AND account_fp=?),
-          (SELECT COUNT(*) FROM assist_quick_fill WHERE venue=? AND account_fp=?),
           (SELECT COUNT(*) FROM assist_quick_order_ref WHERE venue=? AND account_fp=?),
           (SELECT COUNT(*) FROM assist_quick_ledger_entry WHERE venue=? AND account_fp=?),
           (SELECT COUNT(*) FROM assist_quick_event WHERE venue=? OR venue IS NULL)
         """,
-        (venue, account_fp, venue, account_fp, venue, account_fp, venue, account_fp, venue),
+        (venue, account_fp, venue, account_fp, venue, account_fp, venue),
     ).fetchone()
     assert counts is not None
-    return (intents, attempts, tuple(counts))
+    return (intents, attempts, fills, bounds, tuple(counts))
 
 
 def _clear_project_cache() -> None:
@@ -2128,6 +2289,15 @@ def project(
     return view
 
 
+def _event_symbol(event: sqlite3.Row, detail: Mapping[str, object]) -> str | None:
+    named = detail.get("symbol")
+    if type(named) is str:
+        return named
+    if event["symbol"] is None:
+        return None
+    return str(event["symbol"])
+
+
 def _event_detail(raw: object) -> dict[str, object]:
     if raw is None:
         return {}
@@ -2154,6 +2324,14 @@ def _active_ref_conflicts(
     """
     owners: dict[tuple[str, str, str], str] = {}
     canonical: set[str] = set()
+    cleared_children: set[tuple[str, str]] = set()
+    for event in events:
+        if str(event["kind"]) != "owner_clear" or event["attempt_id"] is None:
+            continue
+        detail = _event_detail(event["detail_json"])
+        exchange_id = detail.get("exchange_id")
+        if detail.get("op") == "clear_algo_child" and type(exchange_id) is str:
+            cleared_children.add((str(event["attempt_id"]), exchange_id))
     for ref in refs:
         owners[(str(ref["symbol"]), str(ref["kind"]), str(ref["exchange_id"]))] = str(ref["attempt_id"])
         if str(ref["role"]) in {"created", "adopted"}:
@@ -2175,6 +2353,8 @@ def _active_ref_conflicts(
             continue
         owner = owners.get((symbol, kind, exchange_id))
         if role == "algo_child":
+            if (attempt_id, exchange_id) in cleared_children:
+                continue
             if owner is None or owner == attempt_id:
                 continue
         elif attempt_id in canonical or owner is None or owner == attempt_id:
@@ -2202,28 +2382,35 @@ def _external_ownership_hit(
     fills: list[sqlite3.Row],
     ack_through: int,
     eps: Decimal,
-    *,
-    open_qty: Decimal,
 ) -> bool:
-    """True when a non-Quick fill reduces, closes, or reopens a symbol Quick holds.
+    """True when a non-Quick fill reduces a quantity Quick held at that fill.
 
+    The prefix is this intent's attributed quantity before the fill, not the
+    quantity it holds now. Main activity before Quick opened is not a hit.
     Same-direction Main quantity is not a hit. The fill stays unattributed.
     """
-    if open_qty <= eps:
-        return False
     start = int(plan["generation_start_trade_id"])
     symbol = str(plan["symbol"])
-    direction = Decimal("1") if str(plan["side"]) == "long" else Decimal("-1")
-    held = direction * open_qty
-    for fill in fills:
-        if str(fill["symbol"]) != symbol or fill["intent_id"] is not None:
-            continue
+    intent_id = str(plan["intent_id"])
+    ordered = sorted(
+        (fill for fill in fills if str(fill["symbol"]) == symbol),
+        key=lambda fill: (int(fill["event_ts_ms"]), int(fill["trade_id"])),
+    )
+    running = Decimal("0")
+    for fill in ordered:
         trade_id = int(fill["trade_id"])
-        if trade_id <= start or trade_id <= ack_through:
-            continue
         qty = Decimal(str(fill["qty_signed"]))
-        if qty * held < 0:
+        owned = fill["intent_id"] is not None and str(fill["intent_id"]) == intent_id
+        if (
+            not owned
+            and trade_id > start
+            and trade_id > ack_through
+            and _abs(running) > eps
+            and qty * running < 0
+        ):
             return True
+        if owned and fill["leg"] is not None:
+            running += qty
     return False
 
 
@@ -2275,34 +2462,56 @@ def _project_facts(
     events = conn.execute(
         """
         SELECT id, intent_id, attempt_id, symbol, kind, detail_json FROM assist_quick_event
-        WHERE kind IN ('contradiction', 'quarantine_on', 'quarantine_off', 'owner_clear')
+        WHERE kind IN (
+            'contradiction', 'quarantine_on', 'quarantine_off', 'owner_clear', 'external_settle'
+        )
           AND (venue=? OR venue IS NULL)
         ORDER BY id
         """,
         (venue_s,),
     ).fetchall()
+    plan_ids = {str(plan["intent_id"]) for plan in plans}
+    # Acknowledgements are (venue, account, symbol). Another account's event
+    # for the same symbol is not this account's ack.
+    account_events = [
+        event for event in events if event["intent_id"] is not None and str(event["intent_id"]) in plan_ids
+    ]
+    observed = {
+        str(row["symbol"]): Decimal(str(row["position_qty"]))
+        for row in conn.execute(
+            """
+            SELECT symbol, position_qty FROM assist_quick_bound_position
+            WHERE venue=? AND account_fp=?
+            """,
+            (venue_s, account_s),
+        )
+    }
     latch: dict[str, str] = {}
     cleared: set[str] = set()
     external_ack: dict[str, int] = {}
-    for event in events:
+    settled: set[str] = set()
+    for event in account_events:
         kind = str(event["kind"])
+        detail = _event_detail(event["detail_json"])
+        if kind == "external_settle":
+            named = _event_symbol(event, detail)
+            if named is not None:
+                settled.add(named)
+            continue
         if kind == "owner_clear":
-            detail = _event_detail(event["detail_json"])
             op = detail.get("op")
             if event["attempt_id"] is not None and op in {None, "clear_unresolved"}:
                 cleared.add(str(event["attempt_id"]))
             if op == "clear_external":
-                named = detail.get("symbol")
-                if type(named) is not str and event["symbol"] is not None:
-                    named = str(event["symbol"])
+                named = _event_symbol(event, detail)
                 through = detail.get("through_trade_id")
-                if type(named) is str and type(through) is int:
+                if named is not None and type(through) is int:
                     external_ack[named] = max(external_ack.get(named, 0), through)
             continue
-        if event["intent_id"] is None or kind == "contradiction":
+        if kind == "contradiction":
             continue
         latch[str(event["intent_id"])] = kind
-    ref_conflicts = _active_ref_conflicts(list(attempts), list(refs), list(events))
+    ref_conflicts = _active_ref_conflicts(list(attempts), list(refs), account_events)
     ref_attempts = {str(row["attempt_id"]) for row in refs}
     ref_intents = {str(row["intent_id"]) for row in refs}
     by_intent_attempts: dict[str, list[sqlite3.Row]] = {}
@@ -2323,7 +2532,6 @@ def _project_facts(
         if fill["intent_id"] is None:
             continue
         by_intent_fills.setdefault(str(fill["intent_id"]), []).append(fill)
-    plan_ids = {str(plan["intent_id"]) for plan in plans}
     orphan_symbols: set[str] = set()
     for fill in fills:
         if fill["intent_id"] is not None and str(fill["intent_id"]) not in plan_ids:
@@ -2356,6 +2564,12 @@ def _project_facts(
             if bad:
                 fee_bad = True
         open_qty = entry - exit_qty
+        if symbol in settled:
+            bound_qty = observed.get(symbol)
+            if bound_qty is not None and _abs(bound_qty) < open_qty:
+                # The exchange holds less than Quick attributed. The gap was
+                # closed outside Quick, so that quantity and its cash stay Main's.
+                open_qty = _abs(bound_qty)
         attempt_rows = by_intent_attempts.get(intent_id, [])
         pending = any(
             _maybe_sent(row)
@@ -2367,7 +2581,7 @@ def _project_facts(
             str(row["state"]) == "UNKNOWN_HELD" and str(row["attempt_id"]) not in cleared
             for row in attempt_rows
         )
-        external = _external_ownership_hit(plan, fills, external_ack.get(symbol, 0), eps, open_qty=open_qty)
+        external = _external_ownership_hit(plan, fills, external_ack.get(symbol, 0), eps)
         derived = exit_qty > entry + eps or intent_id in ref_conflicts or external
         latched = latch.get(intent_id) == "quarantine_on"
         if resolved.quarantine_mode == "sticky":
@@ -2453,6 +2667,7 @@ def _project_facts(
                 derived,
                 latched,
                 contradicted,
+                external,
                 open_qty,
                 signed,
                 held_risk,
@@ -2490,15 +2705,32 @@ def _note_generation_flat(
     *,
     venue: str,
     now_ms: int,
+    floor_symbols: frozenset[str],
+    read_symbols: frozenset[str],
 ) -> None:
-    """Record when a generation first goes flat, and when its settle window ends."""
-    seen = _flat_seen(conn, venue)
+    """Stamp a flat episode, and complete it only after a real floor read.
+
+    ``losses_complete`` is written only when this reconcile read the symbol
+    from its generation floor at or after ``flat_seen + ledflat``. Leaving
+    FLAT closes the episode so the next flat observation starts again.
+    """
+    episodes = _episodes(conn, venue)
     settle_ms = settings.flat_settle_s * _MS_PER_S
     for intent in view.intents:
+        episode = episodes.get(intent.intent_id, _Episode())
         if intent.phase != "FLAT":
+            if episode.seen_ms is not None and not episode.left:
+                append_event_in_tx(
+                    conn,
+                    kind="generation_flat",
+                    now_ms=now_ms,
+                    venue=venue,
+                    symbol=intent.symbol,
+                    intent_id=intent.intent_id,
+                    detail={"op": "flat_left"},
+                )
             continue
-        since = seen.get(intent.intent_id)
-        if since is None:
+        if episode.seen_ms is None or episode.left:
             append_event_in_tx(
                 conn,
                 kind="generation_flat",
@@ -2509,7 +2741,11 @@ def _note_generation_flat(
                 detail={"op": "flat_seen"},
             )
             continue
-        if now_ms - since < settle_ms or _losses_marked(conn, intent.intent_id):
+        if episode.complete:
+            continue
+        if now_ms - episode.seen_ms < settle_ms:
+            continue
+        if intent.symbol not in floor_symbols or intent.symbol not in read_symbols:
             continue
         append_event_in_tx(
             conn,
@@ -2565,13 +2801,10 @@ def _tracked_symbols(
     now_ms: int | None,
 ) -> set[str]:
     view = project(conn, venue, account_fp, settings, now_ms=now_ms)
-    seen = _flat_seen(conn, venue)
-    settle_ms = settings.flat_settle_s * _MS_PER_S
+    episodes = _episodes(conn, venue)
     names = set(view.unresolved_symbols)
     for intent in view.intents:
-        if intent.phase != "FLAT" or _settling(
-            intent.phase, intent.intent_id, seen, now_ms=now_ms, settle_ms=settle_ms
-        ):
+        if intent.phase != "FLAT" or _settling(intent.phase, intent.intent_id, episodes):
             names.add(intent.symbol)
     return names
 
@@ -2942,6 +3175,7 @@ def admit_quick_entry(
                     alert=alert,
                     store_income=True,
                     children=snap.children,
+                    floor_symbols=frozenset(name for name, start in floors.items() if start is not None),
                 )
                 if reason is not None:
                     return LedgerResult(False, reason)
@@ -3034,9 +3268,22 @@ def _parent_skipped(
 ) -> bool:
     """Skip a childless parent that is terminal, or still inside the query gap.
 
-    ``force`` is an unexplained order in the observed trade prefix. It does not
-    override a parent already seen terminal without a child.
+    The latest parent mark wins. ``force`` is an unexplained order in the
+    observed trade prefix. It does not override a parent already seen terminal
+    without a child.
     """
+    row = conn.execute(
+        """
+        SELECT op, next_ms FROM assist_quick_parent_mark
+        WHERE attempt_id=? AND algo_id=?
+        """,
+        (attempt_id, algo_id),
+    ).fetchone()
+    if row is not None:
+        if str(row["op"]) == "parent_terminal":
+            return True
+        nxt = row["next_ms"]
+        return type(nxt) is int and int(nxt) > now_ms and not force
     rows = conn.execute(
         """
         SELECT detail_json FROM assist_quick_event
@@ -3047,8 +3294,8 @@ def _parent_skipped(
     ).fetchall()
     terminal = False
     throttled = False
-    for row in rows:
-        detail = _defer_detail(row["detail_json"])
+    for event in rows:
+        detail = _defer_detail(event["detail_json"])
         if detail.get("algo_id") != algo_id:
             continue
         if detail.get("op") == "parent_terminal":
@@ -3111,8 +3358,10 @@ def _resolve_algo_children(
 ) -> tuple[_ChildFact, ...] | LedgerResult:
     """Query childless algo parents against the trades already observed.
 
-    A child id counts only when that order is in the trade prefix. One rebind
-    is tried when it is not. Ownership that is still unexplained is refused.
+    A child must be in the trade prefix only when the algo status is executed
+    and the prefix contains an order id Quick does not own. Otherwise the ref
+    is attached and the reconcile continues. One rebind is tried before
+    ``ownership_unexplained``.
     """
     wanted = set(symbols)
     parents: dict[tuple[str, str], tuple[str, str]] = {}
@@ -3187,7 +3436,9 @@ def _resolve_algo_children(
         status = None if payload is None else _status_text(payload)
         current = bounds.get(symbol)
         seen_ids = set() if current is None else _trade_order_ids(current)
-        if child != "" and child not in seen_ids:
+        executed = status in _ALGO_EXECUTED
+        unknown = symbol in forced
+        if executed and unknown and child != "" and child not in seen_ids:
             rebound = _bind_symbol(
                 reader,
                 symbol=symbol,
@@ -3202,7 +3453,7 @@ def _resolve_algo_children(
             seen_ids = _trade_order_ids(rebound)
             if child not in seen_ids:
                 return LedgerResult(False, "ownership_unexplained")
-        if status in _ALGO_EXECUTED and child == "" and symbol in forced:
+        if executed and unknown and child == "":
             return LedgerResult(False, "ownership_unexplained")
         found.append((symbol, algo_id, attempt_id, intent_id, payload))
     return tuple(found)
@@ -3352,6 +3603,7 @@ def _run_facts(
     alert: AlertHook | None,
     store_income: bool,
     children: tuple[_ChildFact, ...] = (),
+    floor_symbols: frozenset[str] = frozenset(),
 ) -> str | None:
     for row, payload in lookups:
         _apply_lookup(
@@ -3374,7 +3626,15 @@ def _run_facts(
     if store_income:
         _store_incomes(conn, snap.incomes, venue=venue, account_fp=account_fp, now_ms=now_ms)
     view = project(conn, venue, account_fp, settings, now_ms=now_ms)
-    _note_generation_flat(conn, view, settings, venue=venue, now_ms=now_ms)
+    _note_generation_flat(
+        conn,
+        view,
+        settings,
+        venue=venue,
+        now_ms=now_ms,
+        floor_symbols=floor_symbols,
+        read_symbols=frozenset(snap.bounds),
+    )
     _sync_quarantine(conn, view, settings, venue=venue, now_ms=now_ms, alert=alert)
     return reason
 
@@ -3449,6 +3709,7 @@ def ingest_fills(
                     alert=alert,
                     store_income=False,
                     children=snap.children,
+                    floor_symbols=frozenset(name for name, start in floors.items() if start is not None),
                 )
             if reason is not None:
                 _alert(alert, reason, "ingest_fills", reason)
@@ -3545,6 +3806,7 @@ def repair_ledger(
                     alert=alert,
                     store_income=True,
                     children=snap.children,
+                    floor_symbols=frozenset(name for name, start in floors.items() if start is not None),
                 )
                 pending = bool(project(conn, venue_s, account_s, resolved, now_ms=wall).unresolved_symbols)
             if reason is not None:
@@ -3611,6 +3873,13 @@ def unresolved_confirm(attempt_id: str) -> str:
 def external_confirm(symbol: str) -> str:
     """Exact owner confirm text for ``clear_external_ownership``. Not a threshold."""
     return f"clear-external:{_symbol(symbol)}"
+
+
+def algo_child_confirm(attempt_id: str, exchange_id: str) -> str:
+    """Exact owner confirm text for ``clear_algo_child_conflict``. Not a threshold."""
+    attempt = _text(attempt_id, "attempt_id")
+    exchange = _text(exchange_id, "exchange_id")
+    return f"clear-algo-child:{attempt}:{exchange}"
 
 
 def plan_expired(
@@ -3774,11 +4043,14 @@ def clear_external_ownership(
     now_ms: int,
     settings: LedgerSettings | None = None,
 ) -> LedgerResult:
-    """Acknowledge external activity on a symbol Quick held.
+    """Acknowledge external activity on one account's symbol.
 
     ``confirm`` must equal ``external_confirm(symbol)``. A mismatch writes
-    nothing. Fills are not attributed to Quick, no order is sent, and there is
-    no retry. A later external reduce quarantines the symbol again.
+    nothing. The ack and the ``external_settle`` fact are scoped to
+    ``(venue, account_fp, symbol)``. Fills are not attributed to Quick, no
+    order is sent, and there is no retry. After the settle, projection caps
+    Quick's open quantity at the bound exchange position. A later external
+    reduce quarantines the symbol again.
     """
     venue_s = _venue(venue)
     account_s = _text(account_fp, "account_fp")
@@ -3812,11 +4084,18 @@ def clear_external_ownership(
             through = 0 if trade_row is None or trade_row["trade_id"] is None else int(trade_row["trade_id"])
             previous = conn.execute(
                 """
-                SELECT detail_json FROM assist_quick_event
-                WHERE kind='owner_clear' AND symbol=? AND (venue=? OR venue IS NULL)
-                ORDER BY id
+                SELECT event.detail_json AS detail_json
+                FROM assist_quick_event AS event
+                JOIN assist_quick_intent_plan AS plan ON plan.intent_id = event.intent_id
+                WHERE event.kind='owner_clear'
+                  AND event.symbol=?
+                  AND (event.venue=? OR event.venue IS NULL)
+                  AND plan.venue=?
+                  AND plan.account_fp=?
+                  AND plan.symbol=?
+                ORDER BY event.id
                 """,
-                (symbol_s, venue_s),
+                (symbol_s, venue_s, venue_s, account_s, symbol_s),
             ).fetchall()
             acked = 0
             for event in previous:
@@ -3841,10 +4120,114 @@ def clear_external_ownership(
                     "prior_state": prior_state,
                     "through_trade_id": through,
                     "symbol": symbol_s,
+                    "account_fp": account_s,
+                },
+            )
+            append_event_in_tx(
+                conn,
+                kind="external_settle",
+                now_ms=wall,
+                venue=venue_s,
+                symbol=symbol_s,
+                intent_id=str(plan["intent_id"]),
+                detail={
+                    "op": "external_settle",
+                    "confirm": confirm,
+                    "prior_state": prior_state,
+                    "through_trade_id": through,
+                    "symbol": symbol_s,
+                    "account_fp": account_s,
                 },
             )
             view = project(conn, venue_s, account_s, resolved, now_ms=wall)
             _sync_quarantine(conn, view, resolved, venue=venue_s, now_ms=wall, alert=None)
+    except sqlite3.Error:
+        _rollback_quietly(conn)
+        return LedgerResult(False, "db_failed")
+    return LedgerResult(True, "cleared")
+
+
+def clear_algo_child_conflict(
+    conn: sqlite3.Connection,
+    *,
+    attempt_id: str,
+    exchange_id: str,
+    confirm: str,
+    now_ms: int,
+    settings: LedgerSettings | None = None,
+) -> LedgerResult:
+    """Stop one permanent algo-child conflict from blocking its intent.
+
+    ``confirm`` must equal ``algo_child_confirm(attempt_id, exchange_id)``.
+    A mismatch writes nothing. The order ref is not changed, no order is sent,
+    and a second call does not append another event.
+    """
+    attempt = _text(attempt_id, "attempt_id")
+    exchange = _text(exchange_id, "exchange_id")
+    if confirm != algo_child_confirm(attempt, exchange):
+        return LedgerResult(False, "confirm")
+    resolved = resolve_ledger_settings(settings, conn)
+    wall = _ms(now_ms, "now_ms")
+    try:
+        with _ledger_tx(conn, resolved):
+            row = conn.execute(
+                """
+                SELECT attempt_id, intent_id, venue, account_fp, symbol
+                FROM assist_quick_attempt WHERE attempt_id=?
+                """,
+                (attempt,),
+            ).fetchone()
+            if row is None:
+                return LedgerResult(False, "missing")
+            conflict = conn.execute(
+                """
+                SELECT detail_json FROM assist_quick_event
+                WHERE attempt_id=? AND kind='contradiction'
+                ORDER BY id
+                """,
+                (attempt,),
+            ).fetchall()
+            matched = False
+            for event in conflict:
+                detail = _event_detail(event["detail_json"])
+                if (
+                    detail.get("op") == "ref_conflict"
+                    and detail.get("role") == "algo_child"
+                    and detail.get("exchange_id") == exchange
+                ):
+                    matched = True
+                    break
+            if not matched:
+                return LedgerResult(False, "not_conflict")
+            prior = conn.execute(
+                """
+                SELECT detail_json FROM assist_quick_event
+                WHERE attempt_id=? AND kind='owner_clear'
+                ORDER BY id
+                """,
+                (attempt,),
+            ).fetchall()
+            for event in prior:
+                detail = _event_detail(event["detail_json"])
+                if detail.get("op") == "clear_algo_child" and detail.get("exchange_id") == exchange:
+                    return LedgerResult(True, "cleared")
+            append_event_in_tx(
+                conn,
+                kind="owner_clear",
+                now_ms=wall,
+                venue=str(row["venue"]),
+                symbol=str(row["symbol"]),
+                intent_id=str(row["intent_id"]),
+                attempt_id=attempt,
+                detail={
+                    "op": "clear_algo_child",
+                    "confirm": confirm,
+                    "exchange_id": exchange,
+                    "account_fp": str(row["account_fp"]),
+                },
+            )
+            view = project(conn, str(row["venue"]), str(row["account_fp"]), resolved, now_ms=wall)
+            _sync_quarantine(conn, view, resolved, venue=str(row["venue"]), now_ms=wall, alert=None)
     except sqlite3.Error:
         _rollback_quietly(conn)
         return LedgerResult(False, "db_failed")

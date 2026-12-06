@@ -164,12 +164,13 @@ def test_high_2_stop_during_the_position_read_is_attributed(tmp_path: Path) -> N
 
 
 def test_high_2_child_missing_from_the_prefix_is_unexplained(tmp_path: Path) -> None:
-    """A child id that never appears in the bound trades is not attached."""
+    """An executed child missing from a prefix that has an unknown order is not attached."""
     conn, fp = _account(tmp_path)
     try:
         assert _admit(conn, ExchangeBook(), fp, proposal=_deal(cap="100")).ok
         _plant(conn, fp, attempt_id="sl-1", client_id="cid-sl", leg="sl", state="SENT", order_id="algo:77")
         book = ExchangeBook()
+        _trade(book, 50, "1", order_id="999")
         book.algos_by_id[("BTCUSDT", "77")] = {
             "symbol": "BTCUSDT",
             "algoId": "77",
@@ -223,7 +224,7 @@ def test_e1_flat_generation_stays_in_read_back_for_the_settle_window(tmp_path: P
 
 
 def test_e1_flat_symbol_drops_after_the_settle_window(tmp_path: Path) -> None:
-    """After the settle window a new loss on the flat symbol is not read."""
+    """Losses complete only after a floor read past the window. Then the symbol drops."""
     conn, fp = _account(tmp_path)
     try:
         assert _admit(conn, ExchangeBook(), fp, proposal=_deal(cap="100")).ok
@@ -234,10 +235,20 @@ def test_e1_flat_symbol_drops_after_the_settle_window(tmp_path: Path) -> None:
         _trade(book, 105, "-1", order_id="88")
         book.set_position("0")
         assert _ingest(conn, fp, book).ok
+        assert (
+            conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM assist_quick_event
+                WHERE kind='generation_flat' AND detail_json LIKE '%losses_complete%'
+                """
+            ).fetchone()["n"]
+            == 0
+        )
         later = WALL + _SETTLE_MS
-        _trade(book, 200, "-1", order_id="88", pnl="-9")
+        _trade(book, 101, "1", order_id="55")
+        _trade(book, 102, "-1", order_id="88", pnl="-3")
         book.reads.clear()
-        opened = _admit(
+        refused = _admit(
             conn,
             book,
             fp,
@@ -247,10 +258,32 @@ def test_e1_flat_symbol_drops_after_the_settle_window(tmp_path: Path) -> None:
             wall=later,
             mono=MONO + _SETTLE_MS,
         )
+        assert refused.reason == "day_cap"
+        assert _stored(conn, 101) is not None and _stored(conn, 102) is not None
+        assert ("BTCUSDT", 0) in book.reads
+        assert project(conn, VENUE, fp, None, now_ms=later).gross_loss_usdt == Decimal("3")
+        assert (
+            conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM assist_quick_event
+                WHERE kind='generation_flat' AND detail_json LIKE '%losses_complete%'
+                """
+            ).fetchone()["n"]
+            == 1
+        )
+        book.reads.clear()
+        opened = _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth-2",
+            proposal=_deal("intent-eth-2", risk="1", cap="100"),
+            wall=later,
+            mono=MONO + _SETTLE_MS,
+        )
         assert opened.ok
-        assert _stored(conn, 200) is None
         assert all(symbol != "BTCUSDT" for symbol, _from_id in book.reads)
-        assert project(conn, VENUE, fp, None, now_ms=later).gross_loss_usdt == Decimal("0")
     finally:
         conn.close()
 
@@ -925,9 +958,15 @@ def test_ledger_import_stays_inside_the_quick_command() -> None:
         node
         for node in tree.body
         if isinstance(node, ast.FunctionDef)
-        and node.name in {"clear_unresolved_command", "list_unresolved_command", "clear_external_command"}
+        and node.name
+        in {
+            "clear_unresolved_command",
+            "list_unresolved_command",
+            "clear_external_command",
+            "clear_algo_child_command",
+        }
     ]
-    assert len(commands) == 3
+    assert len(commands) == 4
     for command in commands:
         found = False
         for child in ast.walk(command):

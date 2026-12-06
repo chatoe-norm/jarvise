@@ -1819,22 +1819,27 @@ def _spec_exposure(
     overlay: bool = False,
     mode: str = "proportional",
 ) -> Decimal:
-    """Exposure from the approved rule. Overlay is max(plan, filled plan)."""
-    open_qty = entry - exit_qty
+    """P3 oracle. Products, not the ledger helper.
+
+    The plan is the larger product unless the filled product is larger.
+    Proportional OPEN is the open share. This function does not call the ledger.
+    """
     if phase == "FLAT":
         return Decimal("0")
-    if overlay:
-        if planned_qty == 0 or entry == 0:
+    open_units = entry - exit_qty
+    plan_product = planned_risk * planned_qty
+    fill_product = planned_risk * entry
+    if planned_qty == 0 or entry == 0 or plan_product >= fill_product:
+        greater = planned_risk
+    else:
+        greater = fill_product / planned_qty
+    if phase == "OPEN" and not overlay:
+        if mode != "proportional" or planned_qty == 0:
             return planned_risk
-        return max(planned_risk, planned_risk * entry / planned_qty)
-    ratio = planned_risk * entry / planned_qty
-    open_part = planned_risk * open_qty / planned_qty
-    table = {
-        "OPEN": open_part if mode == "proportional" else planned_risk,
-        "WORKING": planned_risk if entry == 0 else max(planned_risk, ratio),
-        "PLANNED": planned_risk,
-    }
-    return table[phase]
+        return planned_risk * open_units / planned_qty
+    if phase == "PLANNED":
+        return planned_risk
+    return greater
 
 
 def _assert_floor(conn: sqlite3.Connection, fp: str, planned_risk: Decimal, planned_qty: Decimal) -> None:

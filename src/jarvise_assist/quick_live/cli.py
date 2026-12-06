@@ -221,31 +221,50 @@ def clear_external_command(
     venue: Annotated[str, typer.Option("--venue", help="demo, live, or paper.")],
     symbol: Annotated[str, typer.Option("--symbol", help="Symbol Quick held.")],
     confirm: Annotated[str, typer.Option("--confirm", help="Exact confirm string for this symbol.")],
+    account_fp: Annotated[
+        str | None,
+        typer.Option(
+            "--account-fp", help="Account fingerprint. Required when the symbol is on more than one."
+        ),
+    ] = None,
     db: Annotated[
         Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
     ] = None,
 ) -> None:
-    """Acknowledge external activity on one symbol. The confirm string must match exactly."""
+    """Acknowledge external activity on one account's symbol. The confirm string must match exactly."""
     from jarvise_assist.quick_live.ledger import clear_external_ownership
 
     conn = _open_conn(db)
     try:
-        row = conn.execute(
+        rows = conn.execute(
             """
-            SELECT account_fp FROM assist_quick_intent_plan
+            SELECT DISTINCT account_fp FROM assist_quick_intent_plan
             WHERE venue=? AND symbol=?
-            ORDER BY created_at_ms DESC
-            LIMIT 1
+            ORDER BY account_fp
             """,
             (venue.strip().lower(), symbol.strip().upper()),
-        ).fetchone()
-        if row is None:
+        ).fetchall()
+        accounts = [str(row["account_fp"]) for row in rows]
+        chosen = None if account_fp is None else account_fp.strip()
+        if chosen is not None:
+            if chosen not in accounts:
+                _emit({"ok": False, "reason": "missing"})
+                raise typer.Exit(code=2)
+        elif len(accounts) == 1:
+            chosen = accounts[0]
+        elif len(accounts) == 0:
+            _emit({"ok": False, "reason": "missing"})
+            raise typer.Exit(code=2)
+        else:
+            _emit({"ok": False, "reason": "ambiguous"})
+            raise typer.Exit(code=2)
+        if chosen is None:
             _emit({"ok": False, "reason": "missing"})
             raise typer.Exit(code=2)
         result = clear_external_ownership(
             conn,
             venue=venue,
-            account_fp=str(row["account_fp"]),
+            account_fp=chosen,
             symbol=symbol,
             confirm=confirm,
             now_ms=_wall_ms(),
@@ -262,6 +281,41 @@ def clear_external_command(
         _emit({"ok": False, "reason": result.reason})
         raise typer.Exit(code=2)
     _emit({"ok": True, "reason": result.reason, "symbol": symbol.strip().upper()})
+
+
+@quick_account_app.command("clear-algo-child")
+def clear_algo_child_command(
+    attempt_id: Annotated[str, typer.Option("--attempt-id", help="Attempt that lost the child id.")],
+    exchange_id: Annotated[str, typer.Option("--exchange-id", help="Contested child order id.")],
+    confirm: Annotated[str, typer.Option("--confirm", help="Exact confirm string for this child.")],
+    db: Annotated[
+        Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
+    ] = None,
+) -> None:
+    """Clear one permanent algo-child conflict. Does not send or change the ref."""
+    from jarvise_assist.quick_live.ledger import clear_algo_child_conflict
+
+    conn = _open_conn(db)
+    try:
+        result = clear_algo_child_conflict(
+            conn,
+            attempt_id=attempt_id,
+            exchange_id=exchange_id,
+            confirm=confirm,
+            now_ms=_wall_ms(),
+        )
+    except ValueError as exc:
+        _emit({"ok": False, "reason": str(exc)})
+        raise typer.Exit(code=2) from None
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    finally:
+        conn.close()
+    if not result.ok:
+        _emit({"ok": False, "reason": result.reason})
+        raise typer.Exit(code=2)
+    _emit({"ok": True, "reason": result.reason, "attempt_id": attempt_id})
 
 
 def _show_setting(conn: sqlite3.Connection, key: str | None) -> None:

@@ -71,6 +71,7 @@ _EVENT_KINDS = frozenset(
         "resolve_defer",
         "owner_clear",
         "generation_flat",
+        "external_settle",
     }
 )
 # Binance newClientOrderId limit. Same rule as Main ``client_order_id``

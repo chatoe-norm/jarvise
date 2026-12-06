@@ -436,6 +436,17 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
             "0 queries every reconcile. A parent already seen terminal without a child is not queried again."
         ),
     ),
+    InertSetting(
+        key="quick_ledger_parent_query_keep",
+        alias="ledaqkp",
+        default=1,
+        minimum=1,
+        maximum=64,
+        help=(
+            "Parent-query audit rows kept per attempt and algo id. "
+            "The latest mark is the one that throttles. 1 keeps a single row."
+        ),
+    ),
 )
 
 

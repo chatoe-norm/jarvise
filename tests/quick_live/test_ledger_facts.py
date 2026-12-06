@@ -317,7 +317,8 @@ def test_partial_exit_does_not_quarantine(tmp_path: Path) -> None:
         conn.close()
 
 
-def test_flat_position_with_open_quick_qty_is_a_mismatch(tmp_path: Path) -> None:
+def test_external_flat_quarantines_the_symbol_without_a_position_mismatch(tmp_path: Path) -> None:
+    """An external close to flat is an ownership hit, not an account-wide mismatch."""
     conn, fp = _account(tmp_path)
     try:
         assert _admit(conn, ExchangeBook(), fp).ok
@@ -327,8 +328,11 @@ def test_flat_position_with_open_quick_qty_is_a_mismatch(tmp_path: Path) -> None
         book.add_trade(10, "-1", order_id="999", pnl="0", commission="0")
         book.set_position("0")
         result = ingest_fills(conn, venue=VENUE, account_fp=fp, symbol="BTCUSDT", reader=book, now_ms=WALL)
-        assert result.reason == "position_mismatch"
+        assert result.ok and result.reason == "ingested"
         assert conn.execute("SELECT COUNT(*) AS n FROM assist_quick_fill").fetchone()["n"] == 2
+        view = project(conn, VENUE, fp, None, now_ms=WALL)
+        assert "BTCUSDT" in view.contradicted_symbols
+        assert view.intents[0].open_qty == Decimal("1")
     finally:
         conn.close()
 

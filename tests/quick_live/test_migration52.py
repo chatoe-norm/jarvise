@@ -33,7 +33,7 @@ def test_migration_52_sql_is_create_if_not_exists_only() -> None:
     assert "INSERT " not in upper
     assert "DELETE FROM" not in upper
     assert "BEFORE DELETE" in upper
-    assert len(_ASSIST_QUICK_LIVE_LEDGER_SQL) == 14
+    assert len(_ASSIST_QUICK_LIVE_LEDGER_SQL) == 16
     for statement in _ASSIST_QUICK_LIVE_LEDGER_SQL:
         assert "IF NOT EXISTS" in statement
 
