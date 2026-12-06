@@ -11,6 +11,7 @@ import {
   type AdminWebCommand,
 } from "@/lib/adminPartner";
 import { errorMessage } from "@/lib/errors";
+import { KILL_CONFIRM_FAILED_TEXT, killRefusalMessage, type KillSwitchPrepare } from "@/lib/killConfirm";
 import type { DashboardFreshness, DashboardRules } from "@/lib/dashboardRules";
 import { dashboardSchema, paperSchema, statusSchema } from "@/lib/schemas";
 
@@ -489,6 +490,29 @@ function postJson<T>(path: string, body: unknown = {}): Promise<T> {
   });
 }
 
+/** Kill-switch refusals carry a Thai `detail` beside the error code. */
+async function postKillJson<T>(path: string, body: unknown): Promise<T> {
+  const headers = new Headers(adminPostHeaders());
+  headers.set("Accept", "application/json");
+  const resp = await fetch(path, {
+    method: "POST",
+    headers,
+    credentials: "include",
+    body: JSON.stringify(body),
+  });
+  const raw = await resp.text();
+  let data: unknown = null;
+  if (raw) {
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      data = null;
+    }
+  }
+  if (!resp.ok) throw new Error(killRefusalMessage(data, raw, resp.status));
+  return data as T;
+}
+
 export const api = {
   dashboard: () => request<DashboardPayload>("/api/dashboard", undefined, dashboardSchema),
   status: () => request<StatusPayload>("/api/status", undefined, statusSchema),
@@ -526,11 +550,19 @@ export const api = {
     postJson<{ ok: boolean; error?: string | null }>("/approvals/approve", { id }).then(requireOk),
   reject: (id: string) =>
     postJson<{ ok: boolean; error?: string | null }>("/approvals/reject", { id }).then(requireOk),
-  killSwitch: (state: "on" | "off", reason?: string) =>
-    postJson<{ ok: boolean; kill_switch: boolean }>(
-      "/kill-switch",
-      reason ? { state, reason } : { state },
-    ),
+  killSwitchPrepare: async (state: "on" | "off") => {
+    const data = await postKillJson<KillSwitchPrepare>("/kill-switch/prepare", { state });
+    if (!data || data.ok !== true || typeof data.token !== "string" || data.token.length === 0) {
+      throw new Error(KILL_CONFIRM_FAILED_TEXT);
+    }
+    return data;
+  },
+  killSwitch: (state: "on" | "off", reason: string | undefined, confirmToken: string) =>
+    postKillJson<{ ok: boolean; kill_switch: boolean }>("/kill-switch", {
+      state,
+      confirm_token: confirmToken,
+      ...(reason ? { reason } : {}),
+    }),
   setQuietMode: (enabled: boolean) =>
     postJson<{ ok: boolean; notify_quiet: boolean }>("/api/notify/quiet", { enabled }),
   persistMetrics: () => postJson<{ ok: boolean }>("/paper/metrics/persist"),
