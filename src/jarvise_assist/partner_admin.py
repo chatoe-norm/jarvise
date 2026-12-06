@@ -168,6 +168,8 @@ _STORE_TH: dict[str, str] = {
     "kyc_invalid": "ข้อมูลรับเงินไม่ครบหรือไม่ถูกต้อง",
     "kyc_key": "ยังไม่ได้ตั้งคีย์ข้อมูลรับเงิน",
     "admin_exempt": "แอดมินไม่ต้องกรอก",
+    "stale_epoch": "คำสั่งนี้สร้างก่อนรีเซ็ตบัญชี — ส่งใหม่",
+    "command_cancelled": "คำสั่งนี้สร้างก่อนรีเซ็ตบัญชี — ส่งใหม่",
 }
 
 _VALUE_TH: dict[str, str] = {
@@ -1518,7 +1520,15 @@ def _handle_init(conn: sqlite3.Connection, *, send: Any, futures: Any, now_ms: i
     return {"ok": True, "cmd": "init", "preview": True}
 
 
-def _handle_add(conn: sqlite3.Connection, name: str, *, send: Any, now_ms: int) -> dict[str, Any]:
+def _handle_add(
+    conn: sqlite3.Connection,
+    name: str,
+    *,
+    send: Any,
+    now_ms: int,
+    command_id: int | None = None,
+    command_created_ms: int | None = None,
+) -> dict[str, Any]:
     if not _has_events(conn):
         send("ยังไม่ได้ตั้งต้น\nพิมพ์ p init")
         return {"ok": False, "reason": "not_init"}
@@ -1527,7 +1537,13 @@ def _handle_add(conn: sqlite3.Connection, name: str, *, send: Any, now_ms: int) 
         send(_name_taken_text(str(existing["name"]), closed=str(existing["status"]) == "closed"))
         return {"ok": False, "reason": "duplicate_name"}
     try:
-        created = ps.create_partner(conn, name=name, now_ms=now_ms)
+        created = ps.create_partner(
+            conn,
+            name=name,
+            now_ms=now_ms,
+            command_id=command_id,
+            command_created_ms=command_created_ms,
+        )
     except sqlite3.IntegrityError:
         again = _find_partner_by_name(conn, name)
         label = str(again["name"]) if again is not None else name
@@ -1655,6 +1671,8 @@ def _handle_cost(
     send: Any,
     futures: Any,
     now_ms: int,
+    command_id: int | None = None,
+    command_created_ms: int | None = None,
 ) -> dict[str, Any]:
     if not _has_events(conn):
         send("ยังไม่ได้ตั้งต้น\nพิมพ์ p init")
@@ -1680,7 +1698,16 @@ def _handle_cost(
         return {"ok": False, "reason": av.reason}
 
     fee_before = _fee_if_closed(ps.view_partner(conn, str(row["id"]), av.value))
-    result = ps.apply_adjust_cost(conn, str(row["id"]), new_cost, reason.strip(), av.value, now_ms)
+    result = ps.apply_adjust_cost(
+        conn,
+        str(row["id"]),
+        new_cost,
+        reason.strip(),
+        av.value,
+        now_ms,
+        command_id=command_id,
+        command_created_ms=command_created_ms,
+    )
     if not result.get("ok"):
         send(thai_reason(str(result.get("reason") or "")))
         return {"ok": False, "reason": result.get("reason")}
@@ -1702,7 +1729,15 @@ def _handle_cost(
     return {"ok": True, "cmd": "cost"}
 
 
-def _handle_invite(conn: sqlite3.Connection, name: str, *, send: Any, now_ms: int) -> dict[str, Any]:
+def _handle_invite(
+    conn: sqlite3.Connection,
+    name: str,
+    *,
+    send: Any,
+    now_ms: int,
+    command_id: int | None = None,
+    command_created_ms: int | None = None,
+) -> dict[str, Any]:
     if not _has_events(conn):
         send("ยังไม่ได้ตั้งต้น\nพิมพ์ p init")
         return {"ok": False, "reason": "not_init"}
@@ -1734,7 +1769,13 @@ def _handle_invite(conn: sqlite3.Connection, name: str, *, send: Any, now_ms: in
     if row["telegram_user_id"] is not None:
         send(f"{name} ผูกอยู่แล้ว — พิมพ์ p unbind {name} ก่อน")
         return {"ok": False, "reason": "already_bound"}
-    out = ps.create_invite(conn, str(row["id"]), now_ms=now_ms)
+    out = ps.create_invite(
+        conn,
+        str(row["id"]),
+        now_ms=now_ms,
+        command_id=command_id,
+        command_created_ms=command_created_ms,
+    )
     if not out.get("ok"):
         send(thai_reason(str(out.get("reason") or "")))
         return {"ok": False, "reason": out.get("reason")}
@@ -1849,7 +1890,15 @@ def _append_warnings(body: str, warnings: list[str]) -> str:
     return body + "\n" + "\n".join(warnings)
 
 
-def _handle_unbind(conn: sqlite3.Connection, name: str, *, send: Any, now_ms: int) -> dict[str, Any]:
+def _handle_unbind(
+    conn: sqlite3.Connection,
+    name: str,
+    *,
+    send: Any,
+    now_ms: int,
+    command_id: int | None = None,
+    command_created_ms: int | None = None,
+) -> dict[str, Any]:
     row = _find_partner_by_name(conn, name)
     if row is None:
         send(thai_reason("not_found"))
@@ -1865,7 +1914,17 @@ def _handle_unbind(conn: sqlite3.Connection, name: str, *, send: Any, now_ms: in
         if any(item.get("stage") == "carry_closed" for item in open_rows):
             send(f"{name} ปิดแล้วและยังมีเศษค้าง — ใช้ p carry ก่อน")
             return {"ok": False, "reason": "payout_due"}
-    ps.unbind_partner(conn, str(row["id"]), now_ms=now_ms)
+    unbound = ps.unbind_partner(
+        conn,
+        str(row["id"]),
+        now_ms=now_ms,
+        command_id=command_id,
+        command_created_ms=command_created_ms,
+    )
+    if not unbound.get("ok"):
+        reason = str(unbound.get("reason") or "")
+        send(thai_reason(reason))
+        return {"ok": False, "reason": reason}
     send(f"ยกเลิกการผูก {name} แล้ว")
     return {"ok": True, "cmd": "unbind"}
 
@@ -2667,19 +2726,21 @@ def _command_before_cutover(conn: sqlite3.Connection, created_ms: int) -> bool:
     return command_before_cutover(conn, int(created_ms))
 
 
-def _mark_stale_claim(conn: sqlite3.Connection, row_id: int, now_ms: int) -> None:
+def _mark_stale_claim(
+    conn: sqlite3.Connection, row_id: int, now_ms: int, *, reason: str = "stale_epoch"
+) -> None:
     """Mark a claimed web command failed only while it is still ``confirmed``.
 
-    A reset that already cancelled the row keeps ``epoch_reset`` as the reason.
+    A row that is already ``cancelled`` keeps that status and its reason.
     """
     with transaction(conn):
         conn.execute(
             """
             UPDATE partner_web_commands
-            SET status = 'failed', reason = 'stale_epoch', decided_ms = ?
+            SET status = 'failed', reason = ?, decided_ms = ?
             WHERE id = ? AND status = 'confirmed'
             """,
-            (int(now_ms), int(row_id)),
+            (reason, int(now_ms), int(row_id)),
         )
 
 
@@ -2801,10 +2862,12 @@ def _handle_web_gate_callback(
         now_ms=int(now_ms),
         entered_by="web",
         command_created_ms=int(row["created_ms"]),
+        command_id=row_id,
     )
     if not result.get("ok"):
-        if str(result.get("reason") or "") == "stale_epoch":
-            _mark_stale_claim(conn, row_id, int(now_ms))
+        reason = str(result.get("reason") or "")
+        if reason in ("stale_epoch", "command_cancelled"):
+            _mark_stale_claim(conn, row_id, int(now_ms), reason=reason)
         else:
             mark_web_command(conn, row_id, "failed", reason=_reason_code(result), now_ms=int(now_ms))
     answer()
@@ -2877,12 +2940,15 @@ def dispatch_admin_command(
     now_ms: int,
     entered_by: str = "admin",
     command_created_ms: int | None = None,
+    command_id: int | None = None,
 ) -> dict[str, Any]:
     """Route one admin ``p`` command. Typed Telegram leaves ``entered_by`` as ``admin``.
 
-    ``command_created_ms`` is set only for a stored web command. A command
-    created before the latest cutover is refused. Typed owner chat passes
-    nothing, so it is unchanged. With no epoch the check is a no-op.
+    ``command_created_ms`` and ``command_id`` are set together only for a stored
+    web command. A command created before the latest cutover is refused here,
+    and the mutation checks the same cutover and the claimed row again inside
+    its own immediate transaction. Typed owner chat passes neither, so it is
+    unchanged. With no epoch the cutover check is a no-op.
     """
     with bind_partner_conn(conn):
         return _dispatch_admin_command(
@@ -2894,7 +2960,19 @@ def dispatch_admin_command(
             now_ms=now_ms,
             entered_by=entered_by,
             command_created_ms=command_created_ms,
+            command_id=command_id,
         )
+
+
+def _stored_command_kwargs(command_id: int | None, command_created_ms: int | None) -> dict[str, int | None]:
+    """Pass a stored claim into a mutation only when the gate supplied its row id.
+
+    A creation time without a row id is the dispatch-level stale check. The
+    mutation must not treat that pair as a stored command.
+    """
+    if command_id is None:
+        return {"command_id": None, "command_created_ms": None}
+    return {"command_id": int(command_id), "command_created_ms": command_created_ms}
 
 
 def _dispatch_admin_command(
@@ -2907,6 +2985,7 @@ def _dispatch_admin_command(
     now_ms: int,
     entered_by: str = "admin",
     command_created_ms: int | None = None,
+    command_id: int | None = None,
 ) -> dict[str, Any]:
     try:
         if command_created_ms is not None and _command_before_cutover(conn, int(command_created_ms)):
@@ -2934,7 +3013,13 @@ def _dispatch_admin_command(
         if cmd == "init":
             return _handle_init(conn, send=send, futures=futures, now_ms=now_ms)
         if cmd == "add":
-            return _handle_add(conn, str(parsed["name"]), send=send, now_ms=now_ms)
+            return _handle_add(
+                conn,
+                str(parsed["name"]),
+                send=send,
+                now_ms=now_ms,
+                **_stored_command_kwargs(command_id, command_created_ms),
+            )
         if cmd == "dep":
             return _handle_dep(
                 conn,
@@ -2953,11 +3038,24 @@ def _dispatch_admin_command(
                 send=send,
                 futures=futures,
                 now_ms=now_ms,
+                **_stored_command_kwargs(command_id, command_created_ms),
             )
         if cmd == "invite":
-            return _handle_invite(conn, str(parsed["name"]), send=send, now_ms=now_ms)
+            return _handle_invite(
+                conn,
+                str(parsed["name"]),
+                send=send,
+                now_ms=now_ms,
+                **_stored_command_kwargs(command_id, command_created_ms),
+            )
         if cmd == "unbind":
-            return _handle_unbind(conn, str(parsed["name"]), send=send, now_ms=now_ms)
+            return _handle_unbind(
+                conn,
+                str(parsed["name"]),
+                send=send,
+                now_ms=now_ms,
+                **_stored_command_kwargs(command_id, command_created_ms),
+            )
         if cmd == "cv":
             return _handle_cv_wd_close(
                 conn, str(parsed["name"]), "convert", send=send, futures=futures, now_ms=now_ms

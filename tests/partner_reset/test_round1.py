@@ -635,6 +635,7 @@ def test_cli_prints_nav_and_stamps_apply_after_the_backup(tmp_path: Path, monkey
     lines = text.stdout.splitlines()
     assert lines[0] == "RESET PARTNER LEDGER clock 1000 RETIRE 1"
     assert lines[1] == "nav_seed=1.00"
+    assert lines[2] == f"retire {ids['toto']} ToTo ToTo-closed"
     monkeypatch.setenv("JARVISE_PARTNER_RESET_NAV_SEED", "999")
     bad = runner.invoke(app, [*args, "--json"])
     assert bad.exit_code == 2, bad.output

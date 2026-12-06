@@ -9,9 +9,10 @@ a due payout, a THB-awaiting row, or a carry row. ``verify_ledger`` exempts
 the retire event id stored on ``partner_epoch_partner``.
 
 This module does not read or write ``partner_kyc*``. KYC for a seed uses
-``partner_store.deposit_kyc_required``. A live web-command confirmation
-(``pending`` or ``confirmed``, not expired) refuses the reset unless
-``--cancel-pending`` cancels it in the same transaction.
+``partner_store.deposit_kyc_required``. A live ``pending`` web command refuses
+the reset unless ``--cancel-pending`` cancels it in the same transaction. A
+``confirmed`` row is left alone: a finished command already wrote, and one
+still running is refused inside that command's own write.
 """
 
 from __future__ import annotations
@@ -825,10 +826,14 @@ def _ledger_markers(conn: sqlite3.Connection) -> dict[str, str]:
 
 
 def _live_web_commands(conn: sqlite3.Connection, now_ms: int) -> list[sqlite3.Row]:
-    """Pending or confirmed web commands that have not expired.
+    """Pending web commands that have not expired.
 
-    ``confirmed`` is the claim state of a gated tap. ``dispatched`` already ran.
-    A row past ``expires_ms`` cannot be tapped.
+    ``confirmed`` is not a reset blocker. A gated command that already ran stays
+    ``confirmed`` until expiry, and cancelling it would say the write did not
+    happen. A tap that is still between the claim and the ledger write also
+    stays ``confirmed``; that write re-checks the cutover and the claim inside
+    its own immediate transaction and writes nothing if this reset commits
+    first. ``dispatched`` is history. A row past ``expires_ms`` cannot be tapped.
     """
     exists = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'partner_web_commands'"
@@ -840,7 +845,7 @@ def _live_web_commands(conn: sqlite3.Connection, now_ms: int) -> list[sqlite3.Ro
             """
             SELECT id, cmd, status, created_ms
             FROM partner_web_commands
-            WHERE status IN ('pending', 'confirmed')
+            WHERE status = 'pending'
               AND expires_ms > ?
             ORDER BY id
             """,
@@ -1113,7 +1118,7 @@ def _write_reset(
             """
             UPDATE partner_web_commands
             SET status = 'cancelled', reason = ?, decided_ms = ?
-            WHERE id = ? AND status IN ('pending', 'confirmed') AND expires_ms > ?
+            WHERE id = ? AND status = 'pending' AND expires_ms > ?
             """,
             (f"epoch_reset:{reset_id}", int(now_ms), command_id, int(now_ms)),
         )

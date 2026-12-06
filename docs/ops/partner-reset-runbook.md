@@ -36,12 +36,12 @@ still in flight can land on the wrong side of the cut.
 4. Every partner with units greater than 0 is either in `--seed` or in `--retire`.
 5. A seed target is active. If they have a web account, its approval is `approved`.
 6. A retire target is not admin, not already closed, not also seeded, has no web account, and has no due payout.
-7. Live pending requests are listed. Expired pending requests are cancelled by the apply. A live one needs `--cancel-pending`. The same flag cancels live web-command confirmations (`partner_web_commands` still `pending` or `confirmed`, and not expired). Without it the reset exits 1 with `web_commands_pending`.
+7. Live pending requests are listed. Expired pending requests are cancelled by the apply. A live one needs `--cancel-pending`. The same flag cancels live web commands that are still `pending` and not expired. A `confirmed` row is not cancelled and does not block: a finished command already wrote, and a command still running is refused inside its own write if the reset commits first. Without the flag a live pending web command exits 1 with `web_commands_pending`.
 8. The reason is at least 10 characters (`JARVISE_PARTNER_RESET_REASON_MIN_CHARS`).
 
 `--retire-default` adds every active non-admin partner who has no `partner_web_account` row. Dry-run prints the resolved names. Explicit `--retire` rows are merged with that list.
 
-A retired partner is renamed to `<name>-closed` (`JARVISE_PARTNER_RETIRE_NAME_SUFFIX`). The base name is shortened to fit `JARVISE_PARTNER_RETIRE_NAME_MAX_LEN` (default 24). If that name is taken, the command appends a short piece of the partner id. Telegram id and invite hash are cleared. A partner with a web account cannot be retired. `partner.name` is the live name. Live web-command rows are cancelled with `--cancel-pending` (reason `epoch_reset:<reset_id>`) and listed on the dry-run. A stored command created before the cutover cannot be confirmed afterwards (`stale_epoch`). Owner chat `p` commands and `pa:` taps created after the cutover are unchanged. Finished web-command rows stay as history and keep their old command text.
+A retired partner is renamed to `<name>-closed` (`JARVISE_PARTNER_RETIRE_NAME_SUFFIX`). The base name is shortened to fit `JARVISE_PARTNER_RETIRE_NAME_MAX_LEN` (default 24). If that name is taken, the command appends a short piece of the partner id. Telegram id and invite hash are cleared. A partner with a web account cannot be retired. `partner.name` is the live name. Pending web-command rows are cancelled with `--cancel-pending` (reason `epoch_reset:<reset_id>`) and listed on the dry-run. A `confirmed` row stays as it is. A stored command created before the cutover cannot be confirmed afterwards (`stale_epoch`). Owner chat `p` commands and `pa:` taps created after the cutover are unchanged. Finished web-command rows stay as history and keep their old command text.
 
 ## Dry-run
 
@@ -57,14 +57,15 @@ jarvise assist partner-reset \
   --json
 ```
 
-Read `confirm_phrase`. The text preview prints that line and the NAV seed beside it:
+Read `confirm_phrase`. The text preview prints that line, the NAV seed, and one line per resolved retire target (id, current name, resulting name), including every name `--retire-default` selected:
 
 ```text
 RESET PARTNER LEDGER fresh-2026-12-06 1000 RETIRE 3
 nav_seed=1.00
+retire pt_9447212ea5a94fc1 ToTo ToTo-closed
 ```
 
-The amount is the sum of the seed USDT values. `RETIRE` is how many partners will be closed. `--confirm` is the first line only. `nav_seed` is display, not part of the phrase. JSON includes both `confirm_phrase` and `nav_seed`.
+The amount is the sum of the seed USDT values. `RETIRE` is how many partners will be closed. `--confirm` is the first line only. `nav_seed` and the `retire` lines are display, not part of the phrase. JSON includes `confirm_phrase`, `nav_seed`, and `retires`.
 
 Exit 0 means the preview is acceptable. Exit 1 is a refusal. Exit 2 is bad input or a schema mismatch. Exit 3 means this reset id was already applied with the same inputs.
 
