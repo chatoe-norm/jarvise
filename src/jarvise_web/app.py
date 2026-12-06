@@ -1991,12 +1991,14 @@ async def set_kill_switch(
         return _confirm_refusal(request, "confirm_state_changed", 409)
     kind = "kill_switch_off" if action == "off" else "kill_switch_on"
     try:
-        # Already at the target: log only. Redis SET is skipped.
-        kill_confirm.commit_confirmed_switch(
+        # One Redis step re-reads the snapshot and writes 1 or 0, or neither.
+        outcome = kill_confirm.commit_confirmed_switch(
             client,
             key=KILL_SWITCH_KEY,
+            reason_key=KILL_SWITCH_REASON_KEY,
             action=action,
-            engaged=bool(current["engaged"]),
+            snapshot_engaged=bool(ticket["engaged"]),
+            snapshot_reason=ticket.get("reason") if isinstance(ticket.get("reason"), str) else None,
         )
     except Exception as exc:  # noqa: BLE001
         _log_owner_kill_switch(
@@ -2005,6 +2007,8 @@ async def set_kill_switch(
             payload={"ok": False, "error": type(exc).__name__},
         )
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+    if outcome == "stale":
+        return _confirm_refusal(request, "confirm_state_changed", 409)
     _log_owner_kill_switch(kind=kind, reason=note, payload={"ok": True})
     if wants_json(request):
         return JSONResponse({"ok": True, "kill_switch": action == "on"})

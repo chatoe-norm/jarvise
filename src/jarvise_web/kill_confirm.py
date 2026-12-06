@@ -19,8 +19,13 @@ The HTTP handler still requires the OFF owner reason after a successful
 redeem, so a short reason cannot skip the token check. That 422 leaves the
 switch unchanged and the token already spent.
 
-Idempotent apply: when the live switch already matches the requested action
-and the snapshot, the handler returns ok and writes the owner log only.
+Apply: the live switch and its reason are compared to the prepare snapshot
+and the target is written in one Redis step (``EVAL``, or ``WATCH`` /
+``MULTI`` when ``EVAL`` is missing). ``stale`` writes nothing. ``noop``
+means the snapshot still matches and the switch is already the target, so
+nothing is written. ``applied`` is the one ``SET`` of ``1`` or ``0``. The
+reason key is only read. The handler writes one success owner-decision row
+for ``applied`` and ``noop``, and none for ``stale``.
 
 TTL and the confirm word read the environment at call time. Out of range or
 unparseable values fall back to the default. This is stricter than
@@ -84,6 +89,44 @@ if value then
 end
 return value
 """
+
+# Same read as kill_switch_state: missing or any other word is off.
+# Keep this script in step with _live_switch_view / _plan_apply.
+# KEYS: switch, reason. ARGV: snapshot on-flag ("1"/"0"), snapshot reason
+# ("" when none), target ("1" or "0"). The reason key is never written.
+_APPLY_LUA = """
+local switch_raw = redis.call('GET', KEYS[1])
+local reason_raw = redis.call('GET', KEYS[2])
+local snap_on = ARGV[1]
+local snap_reason = ARGV[2]
+local target = ARGV[3]
+local live_on = '0'
+if switch_raw then
+  local trimmed = string.match(switch_raw, '^%s*(.-)%s*$')
+  local v = string.lower(trimmed)
+  if v == '1' or v == 'true' or v == 'on' or v == 'yes' then
+    live_on = '1'
+  end
+end
+local live_reason = ''
+if live_on == '1' then
+  if reason_raw then
+    if reason_raw ~= '' then
+      live_reason = reason_raw
+    end
+  end
+end
+if live_on ~= snap_on or live_reason ~= snap_reason then
+  return 'stale'
+end
+if live_on == target then
+  return 'noop'
+end
+redis.call('SET', KEYS[1], target)
+return 'applied'
+"""
+
+_SWITCH_ON = frozenset({"1", "true", "on", "yes"})
 
 
 class KillConfirmError(Exception):
@@ -247,17 +290,148 @@ def snapshots_match(ticket: Mapping[str, Any], current: Mapping[str, Any]) -> bo
     return _snapshot_reason(ticket) == _snapshot_reason(current)
 
 
-def commit_confirmed_switch(client: Any, *, key: str, action: str, engaged: bool) -> bool:
-    """Write the switch only when it is not already the requested value.
+def before_confirmed_apply(client: Any) -> None:
+    """Test seam. Production does nothing.
 
-    Returns True after a write. Returns False when the value already matches,
-    without calling ``SET``. Redis errors propagate to the caller.
+    Runs after the handler's snapshot recheck and before the atomic
+    compare-and-apply, so a test can engage or clear the switch in that window.
     """
-    target_on = action == "on"
-    if bool(engaged) == target_on:
-        return False
-    client.set(key, "1" if target_on else "0")
-    return True
+    del client
+
+
+def commit_confirmed_switch(
+    client: Any,
+    *,
+    key: str,
+    reason_key: str,
+    action: str,
+    snapshot_engaged: bool,
+    snapshot_reason: str | None,
+) -> str:
+    """Compare the snapshot and write the target in one Redis step.
+
+    Returns ``applied``, ``noop``, or ``stale``. ``stale`` means the live
+    switch or reason moved and nothing was written. Redis errors propagate.
+    """
+    if action not in {"on", "off"}:
+        raise KillConfirmUnavailable("action")
+    before_confirmed_apply(client)
+    snap_on = "1" if snapshot_engaged else "0"
+    # Reason is part of the snapshot only while the switch is on.
+    snap_reason = ""
+    if snapshot_engaged and isinstance(snapshot_reason, str) and snapshot_reason != "":
+        snap_reason = snapshot_reason
+    target = "1" if action == "on" else "0"
+    return _atomic_apply(client, key, reason_key, snap_on, snap_reason, target)
+
+
+def _atomic_apply(
+    client: Any,
+    switch_key: str,
+    reason_key: str,
+    snap_on: str,
+    snap_reason: str,
+    target: str,
+) -> str:
+    eval_cmd = getattr(client, "eval", None)
+    if callable(eval_cmd):
+        try:
+            raw = eval_cmd(_APPLY_LUA, 2, switch_key, reason_key, snap_on, snap_reason, target)
+        except Exception as exc:
+            if not _command_missing(exc, "eval"):
+                raise
+        else:
+            return _outcome(raw)
+    return _apply_watch(client, switch_key, reason_key, snap_on, snap_reason, target)
+
+
+def _apply_watch(
+    client: Any,
+    switch_key: str,
+    reason_key: str,
+    snap_on: str,
+    snap_reason: str,
+    target: str,
+) -> str:
+    factory = getattr(client, "pipeline", None)
+    if not callable(factory):
+        raise KillConfirmUnavailable("no_atomic_apply")
+    last: Exception | None = None
+    for _ in range(8):
+        try:
+            with factory() as pipe:
+                pipe.watch(switch_key, reason_key)
+                switch_raw = pipe.get(switch_key)
+                reason_raw = pipe.get(reason_key)
+                outcome, write = _plan_apply(
+                    switch_raw,
+                    reason_raw,
+                    snap_on=snap_on,
+                    snap_reason=snap_reason,
+                    target=target,
+                )
+                if write is None:
+                    unwatch = getattr(pipe, "unwatch", None)
+                    if callable(unwatch):
+                        unwatch()
+                    return outcome
+                pipe.multi()
+                pipe.set(switch_key, write)
+                pipe.execute()
+                return outcome
+        except KillConfirmUnavailable:
+            raise
+        except Exception as exc:
+            if type(exc).__name__ != "WatchError":
+                raise
+            last = exc
+    raise KillConfirmUnavailable("watch") from last
+
+
+def _live_switch_view(switch_raw: Any, reason_raw: Any) -> tuple[str, str]:
+    """``('1'|'0', reason)``. Reason is empty unless the switch is on."""
+    text = _decode_redis(switch_raw)
+    engaged = text is not None and text.strip().lower() in _SWITCH_ON
+    if not engaged:
+        return "0", ""
+    reason = _decode_redis(reason_raw)
+    if reason is None or reason == "":
+        return "1", ""
+    return "1", reason
+
+
+def _plan_apply(
+    switch_raw: Any,
+    reason_raw: Any,
+    *,
+    snap_on: str,
+    snap_reason: str,
+    target: str,
+) -> tuple[str, str | None]:
+    """WATCH-path twin of ``_APPLY_LUA``. The second item is the value to SET."""
+    live_on, live_reason = _live_switch_view(switch_raw, reason_raw)
+    if live_on != snap_on or live_reason != snap_reason:
+        return "stale", None
+    if live_on == target:
+        return "noop", None
+    return "applied", target
+
+
+def _decode_redis(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    if isinstance(value, str):
+        return value
+    return str(value)
+
+
+def _outcome(value: Any) -> str:
+    text = _text(value)
+    if text in {"stale", "applied", "noop"}:
+        return text
+    raise KillConfirmUnavailable("apply")
 
 
 def atomic_take(client: Any, key: str) -> str | None:

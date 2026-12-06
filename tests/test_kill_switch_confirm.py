@@ -32,18 +32,13 @@ class _Redis:
 
     def set(self, key: str, value: str, ex: int | None = None) -> None:
         with self._lock:
-            if key == SWITCH:
-                self.switch_writes += 1
-            self.data[key] = value
-            if ex is None:
-                self.deadline.pop(key, None)
-            else:
+            self._set_locked(key, value)
+            if ex is not None:
                 self.deadline[key] = time.monotonic() + float(ex)
 
     def get(self, key: str) -> str | None:
         with self._lock:
-            self._expire(key)
-            return self.data.get(key)
+            return self._get_locked(key)
 
     def getdel(self, key: str) -> str | None:
         with self._lock:
@@ -52,11 +47,201 @@ class _Redis:
             self._expire(key)
             return self.data.pop(key, None)
 
+    def eval(self, script: str, numkeys: int, *args: str) -> str:
+        """Run the confirm compare-and-apply script atomically."""
+        with self._lock:
+            keys = [str(args[i]) for i in range(numkeys)]
+            argv = [str(args[i]) for i in range(numkeys, len(args))]
+            return _exec_apply_lua(script, keys, argv, get=self._get_locked, set_value=self._set_locked)
+
+    def _get_locked(self, key: str) -> str | None:
+        self._expire(key)
+        return self.data.get(key)
+
+    def _set_locked(self, key: str, value: str) -> None:
+        if key == SWITCH:
+            self.switch_writes += 1
+        self.data[key] = value
+        self.deadline.pop(key, None)
+
     def _expire(self, key: str) -> None:
         deadline = self.deadline.get(key)
         if deadline is not None and time.monotonic() >= deadline:
             self.data.pop(key, None)
             self.deadline.pop(key, None)
+
+
+def _lua_lines(script: str) -> list[str]:
+    lines: list[str] = []
+    for raw in script.splitlines():
+        code = raw.split("--", 1)[0].strip()
+        if code:
+            lines.append(code)
+    return lines
+
+
+def _split_lua_args(text: str) -> list[str]:
+    args: list[str] = []
+    buf: list[str] = []
+    quote = False
+    for char in text:
+        if char == "'":
+            quote = not quote
+            buf.append(char)
+        elif char == "," and not quote:
+            args.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(char)
+    tail = "".join(buf).strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+def _lua_expr(
+    expr: str, env: dict[str, object], keys: list[str], argv: list[str], get: object, set_value: object
+) -> object:
+    expr = expr.strip()
+    if len(expr) >= 2 and expr[0] == "'" and expr[-1] == "'" and expr.count("'") == 2:
+        return expr[1:-1]
+    if expr.startswith("redis.call(") and expr.endswith(")"):
+        args = _split_lua_args(expr[len("redis.call(") : -1])
+        command = _lua_expr(args[0], env, keys, argv, get, set_value)
+        if command == "GET":
+            key = _lua_expr(args[1], env, keys, argv, get, set_value)
+            return get(str(key))  # type: ignore[operator]
+        if command == "SET":
+            key = _lua_expr(args[1], env, keys, argv, get, set_value)
+            value = _lua_expr(args[2], env, keys, argv, get, set_value)
+            set_value(str(key), str(value))  # type: ignore[operator]
+            return "OK"
+        raise AssertionError(command)
+    if expr.startswith("string.lower(") and expr.endswith(")"):
+        value = _lua_expr(expr[len("string.lower(") : -1], env, keys, argv, get, set_value)
+        return str(value).lower()
+    if expr.startswith("string.match(") and expr.endswith(")"):
+        args = _split_lua_args(expr[len("string.match(") : -1])
+        raw = _lua_expr(args[0], env, keys, argv, get, set_value)
+        pattern = _lua_expr(args[1], env, keys, argv, get, set_value)
+        if raw is None:
+            return None
+        if pattern != "^%s*(.-)%s*$":
+            raise AssertionError(pattern)
+        return str(raw).strip()
+    if expr.startswith("KEYS["):
+        return keys[int(expr[len("KEYS[") : -1]) - 1]
+    if expr.startswith("ARGV["):
+        return argv[int(expr[len("ARGV[") : -1]) - 1]
+    if expr in env:
+        return env[expr]
+    raise AssertionError(expr)
+
+
+def _lua_truthy(value: object) -> bool:
+    return value is not None and value is not False
+
+
+def _lua_cond(
+    expr: str, env: dict[str, object], keys: list[str], argv: list[str], get: object, set_value: object
+) -> bool:
+    parts = _split_top(expr, " or ")
+    if len(parts) > 1:
+        return any(_lua_cond(part, env, keys, argv, get, set_value) for part in parts)
+    parts = _split_top(expr, " and ")
+    if len(parts) > 1:
+        return all(_lua_cond(part, env, keys, argv, get, set_value) for part in parts)
+    for op in ("~=", "=="):
+        if op in expr:
+            left, right = expr.split(op, 1)
+            same = _lua_expr(left, env, keys, argv, get, set_value) == _lua_expr(
+                right, env, keys, argv, get, set_value
+            )
+            return not same if op == "~=" else same
+    return _lua_truthy(_lua_expr(expr, env, keys, argv, get, set_value))
+
+
+def _split_top(expr: str, sep: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    quote = False
+    i = 0
+    while i < len(expr):
+        if expr[i] == "'":
+            quote = not quote
+            buf.append(expr[i])
+            i += 1
+            continue
+        if not quote and expr.startswith(sep, i):
+            parts.append("".join(buf).strip())
+            buf = []
+            i += len(sep)
+            continue
+        buf.append(expr[i])
+        i += 1
+    parts.append("".join(buf).strip())
+    return parts
+
+
+def _skip_lua_block(lines: list[str], index: int) -> int:
+    depth = 1
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith("if ") and line.endswith(" then"):
+            depth += 1
+        elif line == "end":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    raise AssertionError("unclosed if")
+
+
+def _exec_lua_block(
+    lines: list[str],
+    index: int,
+    env: dict[str, object],
+    keys: list[str],
+    argv: list[str],
+    get: object,
+    set_value: object,
+) -> tuple[str | None, int]:
+    while index < len(lines):
+        line = lines[index]
+        if line == "end":
+            return None, index + 1
+        if line.startswith("return "):
+            value = _lua_expr(line[len("return ") :], env, keys, argv, get, set_value)
+            return str(value), index + 1
+        if line.startswith("if ") and line.endswith(" then"):
+            cond = line[3:-5].strip()
+            if _lua_cond(cond, env, keys, argv, get, set_value):
+                result, index = _exec_lua_block(lines, index + 1, env, keys, argv, get, set_value)
+                if result is not None:
+                    return result, index
+            else:
+                index = _skip_lua_block(lines, index + 1)
+            continue
+        body = line[6:].strip() if line.startswith("local ") else line
+        name, sep, raw_expr = body.partition("=")
+        if sep != "=" or not name.strip().isidentifier():
+            if line.startswith("redis.call("):
+                _lua_expr(line, env, keys, argv, get, set_value)
+                index += 1
+                continue
+            raise AssertionError(line)
+        env[name.strip()] = _lua_expr(raw_expr, env, keys, argv, get, set_value)
+        index += 1
+    return None, index
+
+
+def _exec_apply_lua(script: str, keys: list[str], argv: list[str], *, get: object, set_value: object) -> str:
+    if "return 'stale'" not in script or "return 'applied'" not in script:
+        raise AssertionError("confirm apply script required")
+    result, _index = _exec_lua_block(_lua_lines(script), 0, {}, keys, argv, get, set_value)
+    if result not in {"stale", "applied", "noop"}:
+        raise AssertionError(result)
+    return result
 
 
 def _client(monkeypatch: pytest.MonkeyPatch, db: Path) -> tuple[TestClient, _Redis]:
@@ -453,8 +638,10 @@ def test_concurrent_redeem_applies_the_switch_once() -> None:
         kill_confirm.commit_confirmed_switch(
             store,
             key=SWITCH,
+            reason_key=KILL_SWITCH_REASON_KEY,
             action="on",
-            engaged=False,
+            snapshot_engaged=False,
+            snapshot_reason=None,
         )
         with lock:
             results.append("ok")
@@ -468,6 +655,262 @@ def test_concurrent_redeem_applies_the_switch_once() -> None:
     assert results.count("ok") == 1
     assert store.data[SWITCH] == "1"
     assert store.switch_writes == 1
+
+
+def _wire_engage(monkeypatch: pytest.MonkeyPatch, store: _Redis) -> None:
+    monkeypatch.setenv("REDIS_URL", "redis://example.invalid/0")
+    monkeypatch.setattr("jarvise_risk.caps._redis_client", lambda url: store)
+    monkeypatch.setattr("jarvise_risk.caps.notify_kill_switch", lambda *_args, **_kwargs: None)
+
+
+def test_manual_off_refuses_an_engage_that_lands_after_prepare(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db = tmp_path / "after-prepare.db"
+    client, store = _client(monkeypatch, db)
+    _wire_engage(monkeypatch, store)
+    token = str(_prepare(client, "off")["token"])
+    assert engage_kill_switch(reason="market_safety") is True
+    resp = _post_confirm(client, "off", token, reason="reviewed the halt cause")
+    assert resp.status_code == 409
+    assert resp.json()["error"] == "confirm_state_changed"
+    assert store.data[SWITCH] == "1"
+    assert store.data[KILL_SWITCH_REASON_KEY] == "market_safety"
+    assert _payloads(db) == []
+    _no_retry(resp)
+
+
+def test_manual_off_refuses_an_engage_between_recheck_and_apply(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db = tmp_path / "window.db"
+    client, store = _client(monkeypatch, db)
+    store.set(SWITCH, "1")
+    store.set(KILL_SWITCH_REASON_KEY, "earlier")
+    _wire_engage(monkeypatch, store)
+
+    def engage(redis: object) -> None:
+        assert redis is store
+        assert engage_kill_switch(reason="market_safety") is True
+
+    monkeypatch.setattr(kill_confirm, "before_confirmed_apply", engage)
+    token = str(_prepare(client, "off")["token"])
+    resp = _post_confirm(client, "off", token, reason="reviewed the halt cause")
+    assert resp.status_code == 409
+    assert resp.json()["error"] == "confirm_state_changed"
+    assert store.data[SWITCH] == "1"
+    assert store.data[KILL_SWITCH_REASON_KEY] == "market_safety"
+    assert _payloads(db) == []
+    _no_retry(resp)
+
+
+def test_on_idempotent_refuses_a_clear_between_recheck_and_apply(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db = tmp_path / "cleared.db"
+    client, store = _client(monkeypatch, db)
+    assert _post_confirm(client, "on", str(_prepare(client, "on")["token"])).status_code == 200
+    writes = store.switch_writes
+
+    def clear(redis: object) -> None:
+        assert redis is store
+        store.set(SWITCH, "0")
+
+    monkeypatch.setattr(kill_confirm, "before_confirmed_apply", clear)
+    resp = _post_confirm(client, "on", str(_prepare(client, "on")["token"]))
+    assert resp.status_code == 409
+    assert resp.json()["error"] == "confirm_state_changed"
+    assert store.data[SWITCH] == "0"
+    assert store.switch_writes == writes + 1
+    assert _successes(db) == [("kill_switch_on", '{"ok":true}')]
+    _no_retry(resp)
+
+
+def test_clear_writes_zero_and_leaves_the_reason_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    client, store = _client(monkeypatch, tmp_path / "reason-key.db")
+    store.set(SWITCH, "1")
+    store.set(KILL_SWITCH_REASON_KEY, "drawdown")
+    token = str(_prepare(client, "off")["token"])
+    resp = _post_confirm(client, "off", token, reason="reviewed the halt cause")
+    assert resp.status_code == 200
+    assert store.data[SWITCH] == "0"
+    assert store.data[KILL_SWITCH_REASON_KEY] == "drawdown"
+
+
+class _WatchRedis:
+    """No EVAL. Compare-and-apply must use WATCH / MULTI."""
+
+    def __init__(self) -> None:
+        self.data: dict[str, str] = {}
+
+    def eval(self, *_args: object) -> None:
+        raise RuntimeError("unknown command 'EVAL'")
+
+    def pipeline(self) -> _WatchPipe:
+        return _WatchPipe(self)
+
+
+class _WatchPipe:
+    def __init__(self, parent: _WatchRedis) -> None:
+        self.parent = parent
+        self.watching: set[str] = set()
+        self.queued: list[tuple[str, str]] | None = None
+
+    def __enter__(self) -> _WatchPipe:
+        return self
+
+    def __exit__(self, *_args: object) -> bool:
+        return False
+
+    def watch(self, *keys: str) -> None:
+        self.watching.update(keys)
+
+    def get(self, key: str) -> str | None:
+        assert key in self.watching
+        assert self.queued is None
+        return self.parent.data.get(key)
+
+    def unwatch(self) -> None:
+        self.watching.clear()
+
+    def multi(self) -> None:
+        assert self.watching
+        self.queued = []
+
+    def set(self, key: str, value: str) -> None:
+        assert self.queued is not None
+        assert key in self.watching
+        self.queued.append((key, value))
+
+    def execute(self) -> list[str]:
+        assert self.queued is not None
+        for key, value in self.queued:
+            self.parent.data[key] = value
+        self.queued = None
+        return ["OK"]
+
+
+class _WatchErrorRedis(_WatchRedis):
+    """First EXEC loses the watch after another writer changes the keys."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lost = False
+
+    def pipeline(self) -> _WatchErrorPipe:
+        return _WatchErrorPipe(self)
+
+
+class _WatchErrorPipe(_WatchPipe):
+    def __init__(self, parent: _WatchErrorRedis) -> None:
+        super().__init__(parent)
+        self.parent: _WatchErrorRedis = parent
+
+    def execute(self) -> list[str]:
+        if not self.parent.lost:
+            self.parent.lost = True
+            self.parent.data[SWITCH] = "yes"
+            self.parent.data[KILL_SWITCH_REASON_KEY] = "market_safety"
+            self.queued = None
+            raise WatchError("watched key changed")
+        return super().execute()
+
+
+class WatchError(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("switch", "reason", "snap_on", "snap_reason", "target", "expect", "switch_after", "reason_after"),
+    [
+        (None, None, "0", "", "0", "noop", None, None),
+        (None, "leftover", "0", "", "1", "applied", "1", "leftover"),
+        ("1", "drawdown", "1", "drawdown", "0", "applied", "0", "drawdown"),
+        ("1", "drawdown", "1", "macro", "0", "stale", "1", "drawdown"),
+        ("true", None, "1", "", "1", "noop", "true", None),
+        (" yes ", "halt", "1", "halt", "0", "applied", "0", "halt"),
+        ("0", "halt", "0", "", "0", "noop", "0", "halt"),
+        ("1", "", "1", "", "1", "noop", "1", ""),
+    ],
+)
+def test_eval_and_watch_apply_agree(
+    switch: str | None,
+    reason: str | None,
+    snap_on: str,
+    snap_reason: str,
+    target: str,
+    expect: str,
+    switch_after: str | None,
+    reason_after: str | None,
+) -> None:
+    def load(data: dict[str, str]) -> None:
+        if switch is not None:
+            data[SWITCH] = switch
+        if reason is not None:
+            data[KILL_SWITCH_REASON_KEY] = reason
+
+    eval_store = _Redis()
+    load(eval_store.data)
+    eval_result = eval_store.eval(
+        kill_confirm._APPLY_LUA,
+        2,
+        SWITCH,
+        KILL_SWITCH_REASON_KEY,
+        snap_on,
+        snap_reason,
+        target,
+    )
+    watch_store = _WatchRedis()
+    load(watch_store.data)
+    watch_result = kill_confirm.commit_confirmed_switch(
+        watch_store,
+        key=SWITCH,
+        reason_key=KILL_SWITCH_REASON_KEY,
+        action="on" if target == "1" else "off",
+        snapshot_engaged=snap_on == "1",
+        snapshot_reason=snap_reason or None,
+    )
+    assert eval_result == expect
+    assert watch_result == expect
+    assert eval_store.data.get(SWITCH) == switch_after
+    assert watch_store.data.get(SWITCH) == switch_after
+    assert eval_store.data.get(KILL_SWITCH_REASON_KEY) == reason_after
+    assert watch_store.data.get(KILL_SWITCH_REASON_KEY) == reason_after
+
+
+def test_watch_retry_does_not_overwrite_a_new_halt() -> None:
+    store = _WatchErrorRedis()
+    result = kill_confirm.commit_confirmed_switch(
+        store,
+        key=SWITCH,
+        reason_key=KILL_SWITCH_REASON_KEY,
+        action="on",
+        snapshot_engaged=False,
+        snapshot_reason=None,
+    )
+    assert result == "stale"
+    assert store.data[SWITCH] == "yes"
+    assert store.data[KILL_SWITCH_REASON_KEY] == "market_safety"
+    assert store.lost is True
+
+
+def test_apply_eval_connection_error_does_not_fall_through() -> None:
+    class _Boom:
+        def eval(self, *_args: object) -> None:
+            raise ConnectionError("redis down")
+
+        def pipeline(self) -> None:
+            raise AssertionError("must not watch")
+
+    with pytest.raises(ConnectionError):
+        kill_confirm.commit_confirmed_switch(
+            _Boom(),
+            key=SWITCH,
+            reason_key=KILL_SWITCH_REASON_KEY,
+            action="off",
+            snapshot_engaged=True,
+            snapshot_reason="drawdown",
+        )
 
 
 def test_eval_and_watch_fallbacks_consume_once() -> None:
