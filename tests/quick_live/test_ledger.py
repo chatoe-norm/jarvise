@@ -686,9 +686,8 @@ def test_fill_between_the_first_trade_read_and_the_position_is_rebound(tmp_path:
         book.on_position = between
         book.risk_by_symbol["BTCUSDT"] = "0"
         result = _admit(conn, book, fp)
-        assert result.ok
-        snapshot = [row for row in _rows(conn) if row["source"] == "snapshot"]
-        assert len(snapshot) == 1 and snapshot[0]["amount"] == "0.25"
+        assert result.reason == "symbol_not_exclusive"
+        assert _rows(conn) == []
         assert book.calls.count("user_trades") == 4
     finally:
         conn.close()
@@ -730,9 +729,7 @@ def test_fill_between_the_reads_is_inside_the_bound_prefix(tmp_path: Path) -> No
         book.on_user_trades = between_position_and_after
         book.risk_by_symbol["BTCUSDT"] = "0"
         result = _admit(conn, book, fp)
-        assert result.ok
-        snapshot = [row for row in _rows(conn) if row["source"] == "snapshot"]
-        assert len(snapshot) == 1 and snapshot[0]["amount"] == "0.25"
+        assert result.reason == "symbol_not_exclusive"
         assert [row for row in _rows(conn) if row["source"] == "trade"] == []
         applied = apply_new_trades(
             conn, venue=VENUE, account_fp=fp, symbol="BTCUSDT", reader=book, now_ms=WALL
@@ -753,7 +750,8 @@ def test_position_mismatch_and_stale_age_store_nothing(tmp_path: Path) -> None:
         assert refused.reason == "position_mismatch"
         assert _rows(conn) == []
         held = ExchangeBook()
-        held.add_trade(1, "1")
+        _attach_order(conn, fp, "55")
+        held.add_trade(1, "1", order_id="55", risk_u="1", pnl="0", commission="0")
         held.set_position("1", update_ms=SERVER - 11_000)
         held.risk_by_symbol["BTCUSDT"] = "0"
         aged = _admit(conn, held, fp)
@@ -816,7 +814,8 @@ def test_stale_snapshot_is_ignored_and_a_released_reservation_stays_released(tmp
         ).ok
         book = ExchangeBook()
         book.server_ms = SERVER - 1_000
-        book.add_trade(2, "1")
+        _attach_order(conn, fp, "55", intent="intent-1")
+        book.add_trade(2, "1", order_id="55", pnl="0", commission="0", risk_u="1")
         book.set_position("1")
         book.risk_by_symbol["BTCUSDT"] = "0"
         second = _admit(conn, book, fp, proposal=_proposal("intent-2"))
@@ -1615,9 +1614,7 @@ def test_main_bnb_fee_does_not_block_quick_admission(tmp_path: Path) -> None:
     conn, fp = _account(tmp_path)
     try:
         book = ExchangeBook()
-        book.add_trade(3, "1", order_id="77", asset="BNB", commission="1")
-        book.set_position("1")
-        book.risk_by_symbol["BTCUSDT"] = "0"
+        book.add_trade(3, "0", order_id="77", asset="BNB", commission="1")
         assert _admit(conn, book, fp).ok
         assert [row for row in _rows(conn) if row["source"] == "trade"] == []
     finally:
@@ -2128,9 +2125,7 @@ def test_attempt_row_owns_the_trade_not_the_client_prefix(tmp_path: Path) -> Non
     conn, fp = _account(tmp_path)
     try:
         book = ExchangeBook()
-        book.add_trade(3, "1", order_id="77", asset="BNB", commission="1", client_id="jv-main-mkt")
-        book.set_position("1")
-        book.risk_by_symbol["BTCUSDT"] = "0"
+        book.add_trade(3, "0", order_id="77", asset="BNB", commission="1", client_id="jv-main-mkt")
         assert _admit(conn, book, fp).ok
         assert [row for row in _rows(conn) if row["source"] == "trade"] == []
         _attach_order(conn, fp, "88", client_id="adopt-88")
@@ -2417,8 +2412,8 @@ def test_unbooked_stop_and_funding_count_in_the_day_check(tmp_path: Path) -> Non
     try:
         _attach_order(stopped, stopped_fp, "55", intent="intent-stopped")
         book = ExchangeBook()
-        book.add_trade(3, "1", order_id="55", pnl="0", commission="0")
-        book.add_trade(4, "-1", order_id="55", pnl="-0.05", commission="0")
+        book.add_trade(3, "1", order_id="55", pnl="0", commission="0", risk_u="0")
+        book.add_trade(4, "-1", order_id="55", pnl="-0.05", commission="0", risk_u="0")
         book.add_trade(5, "0", order_id="999", pnl="-100", commission="0")
         refused = _admit(
             stopped,
@@ -2948,10 +2943,311 @@ def test_nonzero_commission_without_an_asset_blocks_admission(tmp_path: Path) ->
         assert refused.reason == "fee_incomplete"
         assert _rows(conn) == []
         priced = ExchangeBook()
-        priced.add_trade(3, "1", order_id="55", pnl="0", commission="0", asset="")
+        priced.add_trade(3, "1", order_id="55", pnl="0", commission="0", asset="", risk_u="0")
         priced.set_position("1")
         priced.risk_by_symbol["BTCUSDT"] = "0"
         assert _admit(conn, priced, fp).ok
+    finally:
+        conn.close()
+
+
+def _account_cap(cap: str = "3"):
+    return replace(build_ledger_settings(), account_risk_cap_u=Decimal(cap))
+
+
+def test_manual_position_refuses_quick_admission(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path)
+    try:
+        book = ExchangeBook()
+        book.add_trade(1, "1", order_id="77", pnl="0", commission="0")
+        book.set_position("1")
+        refused = _admit(conn, book, fp)
+        assert refused.reason == "symbol_not_exclusive"
+        assert _rows(conn) == []
+    finally:
+        conn.close()
+
+
+def test_main_open_order_and_algo_refuse_the_symbol(tmp_path: Path) -> None:
+    regular, regular_fp = _account(tmp_path, "regular.db")
+    try:
+        book = ExchangeBook()
+        book.orders = [{"symbol": "BTCUSDT", "orderId": "9", "risk_u": "1"}]
+        refused = _admit(regular, book, regular_fp)
+        assert refused.reason == "symbol_not_exclusive"
+        assert _rows(regular) == []
+    finally:
+        regular.close()
+
+    algo, algo_fp = _account(tmp_path, "algo.db")
+    try:
+        book = ExchangeBook()
+        book.algos = [{"symbol": "BTCUSDT", "algoId": "9", "reduceOnly": True}]
+        refused = _admit(algo, book, algo_fp)
+        assert refused.reason == "symbol_not_exclusive"
+        assert _rows(algo) == []
+    finally:
+        algo.close()
+
+
+def test_position_explained_by_quick_fills_is_admitted(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path)
+    try:
+        _attach_order(conn, fp, "55")
+        book = ExchangeBook()
+        book.add_trade(1, "1", order_id="55", pnl="0", commission="0", risk_u="1")
+        book.set_position("1")
+        assert _admit(conn, book, fp).ok
+    finally:
+        conn.close()
+
+
+def test_main_position_on_a_quick_symbol_still_counts_in_account_risk(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path)
+    try:
+        assert _admit(conn, ExchangeBook(), fp, proposal=_proposal(risk="1", cap="10")).ok
+        book = ExchangeBook()
+        book.set_position("2", symbol="BTCUSDT")
+        book.risk_by_symbol["BTCUSDT"] = "9"
+        refused = _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-2",
+            proposal=_proposal("intent-eth", risk="1", cap="10"),
+            settings=_account_cap(),
+        )
+        assert refused.reason == "account_cap"
+        assert [row for row in _rows(conn) if row["symbol"] == "ETHUSDT"] == []
+    finally:
+        conn.close()
+
+
+def test_opening_main_algo_counts_its_risk_and_an_unpriced_one_refuses(tmp_path: Path) -> None:
+    counted, counted_fp = _account(tmp_path, "counted.db")
+    try:
+        book = ExchangeBook()
+        book.algos = [
+            {
+                "symbol": "ETHUSDT",
+                "algoId": "3",
+                "reduceOnly": False,
+                "closePosition": False,
+                "risk_u": "9",
+            }
+        ]
+        refused = _admit(
+            counted, book, counted_fp, proposal=_proposal(risk="1", cap="10"), settings=_account_cap()
+        )
+        assert refused.reason == "account_cap"
+        assert _rows(counted) == []
+    finally:
+        counted.close()
+
+    protective, protective_fp = _account(tmp_path, "protective.db")
+    try:
+        book = ExchangeBook()
+        book.algos = [{"symbol": "ETHUSDT", "algoId": "3", "reduceOnly": True, "risk_u": "9"}]
+        assert _admit(
+            protective,
+            book,
+            protective_fp,
+            proposal=_proposal(risk="1", cap="10"),
+            settings=_account_cap(),
+        ).ok
+    finally:
+        protective.close()
+
+    missing, missing_fp = _account(tmp_path, "unpriced-algo.db")
+    try:
+        book = ExchangeBook()
+        book.algos = [{"symbol": "ETHUSDT", "algoId": "3", "reduceOnly": False, "closePosition": False}]
+        refused = _admit(
+            missing, book, missing_fp, proposal=_proposal(risk="1", cap="10"), settings=_account_cap()
+        )
+        assert refused.reason == "main_unpriced"
+        assert _rows(missing) == []
+    finally:
+        missing.close()
+
+    position, position_fp = _account(tmp_path, "unpriced-position.db")
+    try:
+        book = ExchangeBook()
+        book.set_position("1", symbol="ETHUSDT")
+        refused = _admit(
+            position, book, position_fp, proposal=_proposal(risk="1", cap="10"), settings=_account_cap()
+        )
+        assert refused.reason == "main_unpriced"
+        assert _rows(position) == []
+    finally:
+        position.close()
+
+
+def test_client_only_fill_keeps_exposure_after_terminal_release(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path)
+    try:
+        first = _admit(conn, ExchangeBook(), fp, proposal=_proposal(risk="1", cap="1"))
+        assert first.ok and first.epoch is not None
+        client = planned_client_id("intent-1", "mkt")
+        _attach_order(conn, fp, None, state="SENT", outcome=None, client_id=client)
+        book = ExchangeBook()
+        book.add_trade(7, "1", order_id="4242", pnl="0", commission="0", client_id=client)
+        book.set_position("1")
+        book.orders_by_client[("BTCUSDT", client)] = {"orderId": "4242", "status": "FILLED"}
+        assert apply_new_trades(
+            conn, venue=VENUE, account_fp=fp, symbol="BTCUSDT", reader=book, now_ms=WALL
+        ).ok
+        assert repair_ledger(
+            conn, venue=VENUE, account_fp=fp, symbols=("BTCUSDT",), reader=book, now_ms=WALL
+        ).ok
+        released = release_remainder(
+            conn,
+            venue=VENUE,
+            account_fp=fp,
+            symbol="BTCUSDT",
+            intent_id="intent-1",
+            status="FILLED",
+            now_ms=WALL,
+            executed_qty="1",
+            trade_ids=(7,),
+        )
+        assert released.reason == "none"
+        exposure = [
+            row
+            for row in _rows(conn)
+            if row["source"] == "trade" and row["entry_kind"] == "exposure" and row["resource"] == "risk"
+        ]
+        assert len(exposure) == 1 and exposure[0]["amount"] == "1" and exposure[0]["state"] == "open"
+        assert release_lease(conn, VENUE, fp, "BTCUSDT", "entry-1", first.epoch, WALL).ok
+        second = _admit(
+            conn,
+            book,
+            fp,
+            holder="entry-2",
+            proposal=_proposal("intent-2", risk="1", cap="1"),
+        )
+        assert second.reason == "day_cap"
+        assert _open_risk(conn) == Decimal("1")
+    finally:
+        conn.close()
+
+
+def test_client_id_does_not_own_a_regular_order_from_an_algo_attempt(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path)
+    try:
+        _attach_order(
+            conn,
+            fp,
+            "algo:55",
+            symbol="BTCUSDT",
+            intent="intent-algo",
+            client_id="same-client",
+        )
+        book = ExchangeBook()
+        book.orders = [{"symbol": "BTCUSDT", "orderId": "9", "clientOrderId": "same-client", "risk_u": "9"}]
+        refused = _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-2",
+            proposal=_proposal("intent-eth", risk="1", cap="10"),
+            settings=_account_cap(),
+        )
+        assert refused.reason == "account_cap"
+        assert _rows(conn) == []
+    finally:
+        conn.close()
+
+
+def test_blank_exchange_order_id_is_recovered_and_booked(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path)
+    try:
+        assert _admit(conn, ExchangeBook(), fp, proposal=_proposal(risk="1")).ok
+        _attach_order(
+            conn,
+            fp,
+            "",
+            state="TERMINAL",
+            outcome="FILLED",
+            client_id="filled-client",
+        )
+        book = ExchangeBook()
+        book.orders_by_client[("BTCUSDT", "filled-client")] = {"orderId": 55, "status": "FILLED"}
+        book.add_trade(7, "0", order_id="55", pnl="-1", commission="0")
+        assert repair_ledger(
+            conn, venue=VENUE, account_fp=fp, symbols=("BTCUSDT",), reader=book, now_ms=WALL
+        ).ok
+        stored = conn.execute(
+            "SELECT exchange_order_id FROM assist_quick_attempt WHERE client_order_id='filled-client'"
+        ).fetchone()
+        assert stored is not None and stored["exchange_order_id"] == "55"
+        realised = [
+            row for row in _rows(conn) if row["source"] == "trade" and row["entry_kind"] == "realised"
+        ]
+        assert len(realised) == 1 and realised[0]["amount"] == "-1"
+    finally:
+        conn.close()
+
+
+def test_late_fill_restores_exposure_from_the_released_reservation(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path)
+    try:
+        assert _admit(conn, ExchangeBook(), fp, proposal=_proposal(risk="1")).ok
+        _attach_order(conn, fp, "55")
+        assert _release(conn, fp, "BTCUSDT", "intent-1").ok
+        book = ExchangeBook()
+        book.add_trade(4, "0", order_id="55", pnl="0", commission="0")
+        assert apply_new_trades(
+            conn, venue=VENUE, account_fp=fp, symbol="BTCUSDT", reader=book, now_ms=WALL
+        ).ok
+        exposure = next(
+            row
+            for row in _rows(conn)
+            if row["source"] == "trade" and row["entry_kind"] == "exposure" and row["resource"] == "risk"
+        )
+        assert exposure["amount"] == "1" and exposure["state"] == "open"
+        reserved = [
+            row for row in _rows(conn) if row["entry_kind"] == "reservation" and row["resource"] == "risk"
+        ]
+        assert reserved and all(row["state"] == "released" for row in reserved)
+    finally:
+        conn.close()
+
+
+def test_late_fill_without_a_planned_amount_quarantines_the_symbol(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path)
+    try:
+        _attach_order(conn, fp, "55")
+        book = ExchangeBook()
+        book.add_trade(4, "0", order_id="55", pnl="0", commission="0")
+        alerts: list[str] = []
+        assert apply_new_trades(
+            conn,
+            venue=VENUE,
+            account_fp=fp,
+            symbol="BTCUSDT",
+            reader=book,
+            now_ms=WALL,
+            alert=lambda kind, detail: alerts.append(f"{kind}:{detail.get('reason')}"),
+        ).ok
+        assert "exposure_quarantine:no_planned_amount" in alerts
+        marker = [
+            row for row in _rows(conn) if row["source"] == "intent" and row["source_id"] == "quarantine"
+        ]
+        assert len(marker) == 1 and marker[0]["entry_kind"] == "exposure" and marker[0]["state"] == "open"
+        refused = _admit(conn, ExchangeBook(), fp, holder="entry-2", proposal=_proposal("intent-2"))
+        assert refused.reason == "exposure_quarantine"
+        assert [row for row in _rows(conn) if row["source_id"] == "intent-2"] == []
+        assert _admit(
+            conn,
+            ExchangeBook(),
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-3",
+            proposal=_proposal("intent-eth"),
+        ).ok
     finally:
         conn.close()
 

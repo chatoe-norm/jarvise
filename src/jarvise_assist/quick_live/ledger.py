@@ -13,7 +13,9 @@ staging back. Losses the snapshot does not book stay in the unbooked preview.
 Gross loss sums the USDT losses and divides by the proposal's ``U`` once.
 The account check compares Main risk, Quick headroom, open Quick risk, and
 the proposal with ``account_risk_cap_u`` when that hidden setting is set,
-and is skipped when it is unset.
+and is skipped when it is unset. It runs after the snapshot is staged, so a
+restored Quick fill is already in the Quick total and is not also priced as
+Main. A reservation alone does not own the position under it.
 ``algo_slot`` rows use ``symbol=''`` (account-wide). Trade, snapshot, income,
 and algo exposure source ids are the originating symbol plus the raw id, so
 the same id on two symbols does not share a row. Snapshot ``amount`` is the
@@ -49,7 +51,18 @@ and account position reads. ``updateTime`` is only the snapshot version stamp. `
 positive ``executed_qty`` is refused until those trade ids already have
 realised rows. Reducing exposure (SETTLING) is not in this module.
 ``query_order`` looks up a regular order by its planned client id. Algo legs
-are not looked up by client id in this PR.
+are not looked up by client id in this PR. A client id matches only inside
+the same namespace: a missing exchange id is the regular namespace, and an
+``algo:`` id is the algo namespace. An empty exchange order id is missing.
+Admission refuses ``symbol_not_exclusive`` when the symbol has an order or a
+position change that Quick fills do not explain. The unexplained part of
+another symbol's position counts as Main risk. A Main algo with ``reduceOnly``
+false and ``closePosition`` not true adds its ``risk_u`` as well as a slot.
+A fill with no ``risk_u`` reuses the open reservation, or the released
+reservation amount. If neither exists the symbol is quarantined
+(``exposure_quarantine``). ``applied`` stays put while an attempt on the
+symbol has no exchange order id, and a booked fill whose exposure is missing
+is transferred on a later pass.
 
 Policy numbers live in the inert registry. The literals below are not thresholds:
 ``0`` empty sentinel, ``60`` seconds per minute, ``100`` percent base,
@@ -95,6 +108,7 @@ _ACCOUNT_SYMBOL = ""
 _ALGO_PREFIX = "algo:"
 _NS_ORDER = "order"
 _NS_ALGO = "algo"
+_QUARANTINE_ID = "quarantine"
 _STREAMS = ("positions", "open_orders", "algo_orders", "trades", "income")
 _SYMBOL_RESOURCES = ("risk", "margin", "slot")
 _RESOURCES = ("risk", "margin", "slot", "algo_slot")
@@ -148,6 +162,11 @@ class LedgerReader(Protocol):
       false).
     - Open orders that are not Quick must carry ``risk_u`` (decimal string).
       A missing or unparsable ``risk_u`` refuses admission (``main_unpriced``).
+      The same is required for a Main algo that opens exposure
+      (``reduceOnly`` false and ``closePosition`` not true). A protective
+      algo (``reduceOnly`` or ``closePosition`` true) is a slot only. An algo
+      that carries neither flag stays a slot. An unreadable flag is
+      ``main_unpriced``.
     - ``position_risk_u(symbol)`` is optional. The ledger reads it with
       ``getattr`` and does not require it on the protocol. It returns the
       Main position's risk in U for that symbol, or ``None`` when unknown.
@@ -311,6 +330,7 @@ class _Pre:
     positions: tuple[Any, ...]
     incomes: tuple[_IncomeRow, ...]
     position_risk_u: dict[str, Decimal | None]
+    other_trades: dict[str, tuple[_Trade, ...]]
 
 
 def _alert(alert: AlertHook | None, kind: str, op: str, reason: str | None = None) -> None:
@@ -784,6 +804,19 @@ def _pread(
         return incomes
     _guard("position_risk")
     positions = tuple(reader.position_risk(symbol=None))
+    other_trades: dict[str, tuple[_Trade, ...]] = {}
+    seen_names: set[str] = set()
+    for position in positions:
+        name = str(position.symbol).upper()
+        if name == "" or name == symbol or name in seen_names or _position_qty(position) == 0:
+            continue
+        seen_names.add(name)
+        _guard("user_trades")
+        other_rows = reader.user_trades(symbol=name, from_id=None)
+        parsed = _parse_trades(list(other_rows))
+        if parsed is None:
+            return LedgerResult(False, "trade")
+        other_trades[name] = parsed
     _guard("server_time_ms")
     end_ms = reader.server_time_ms()
     if type(end_ms) is not int:
@@ -798,6 +831,7 @@ def _pread(
         positions,
         incomes,
         _risk_figures(reader, positions),
+        other_trades,
     )
 
 
@@ -816,7 +850,6 @@ def _risk_figures(reader: LedgerReader, positions: tuple[Any, ...]) -> dict[str,
 def _fee_blocks(
     conn: sqlite3.Connection,
     trades: tuple[_Trade, ...],
-    applied: int,
     *,
     venue: str,
     account_fp: str,
@@ -830,7 +863,7 @@ def _fee_blocks(
     """
     order_ids, client_ids = _quick_ids(conn, venue, account_fp)
     for trade in trades:
-        if trade.trade_id <= applied or trade.trade_id <= generation_start:
+        if trade.trade_id <= generation_start:
             continue
         if not _trade_is_quick(trade, symbol, order_ids, client_ids):
             continue
@@ -856,20 +889,46 @@ def _fee_blocks(
     return False
 
 
+def _namespace_of_id(order_id: str) -> str:
+    if order_id.startswith(_ALGO_PREFIX):
+        return _NS_ALGO
+    return _NS_ORDER
+
+
+def _stored_client_namespace(stored: object) -> str:
+    """Namespace of a client id stored on an attempt.
+
+    An ``algo:`` exchange id is the algo namespace. A regular id, or no id yet,
+    is the order namespace. Algo legs are not matched by client id, so a fill
+    that arrives before the exchange id is stored is a regular trade.
+    """
+    if stored is None:
+        return _NS_ORDER
+    text = str(stored).strip()
+    if text == "":
+        return _NS_ORDER
+    return _namespace_of_id(text)
+
+
+def _trade_namespace(trade: _Trade) -> str:
+    return _namespace_of_id(trade.order_id.strip())
+
+
 def _trade_is_quick(
     trade: _Trade,
     symbol: str,
     order_ids: set[tuple[str, str, str]],
-    client_ids: set[tuple[str, str]],
+    client_ids: set[tuple[str, str, str]],
 ) -> bool:
     """A trade is Quick when its order or client id is on an attempt for this symbol.
 
     The ``jv-`` prefix is not the discriminator. An ``adopt-`` attempt with a
     stored exchange order id is Quick. A Main order with the same id on another
-    symbol is not. A fill does not say which namespace it came from, so the
-    order id matches the regular namespace or the algo namespace on this symbol.
+    symbol is not. A client id matches only in the trade's namespace. A fill
+    does not say which namespace an order id came from, so the order id matches
+    the regular namespace or the algo namespace on this symbol.
     """
-    if trade.client_id != "" and (symbol, trade.client_id) in client_ids:
+    if trade.client_id != "" and (symbol, _trade_namespace(trade), trade.client_id) in client_ids:
         return True
     token = trade.order_id.strip()
     if token == "":
@@ -882,11 +941,12 @@ def _trade_is_quick(
 
 def _quick_ids(
     conn: sqlite3.Connection, venue: str, account_fp: str
-) -> tuple[set[tuple[str, str, str]], set[tuple[str, str]]]:
-    """``(symbol, namespace, order id)`` and ``(symbol, client id)``.
+) -> tuple[set[tuple[str, str, str]], set[tuple[str, str, str]]]:
+    """``(symbol, namespace, order id)`` and ``(symbol, namespace, client id)``.
 
     The namespace is ``order`` or ``algo``. A regular id does not own the algo
-    id with the same digits, and neither owns that id on another symbol.
+    id with the same digits, and neither owns that id on another symbol. A
+    client id does not cross namespaces.
     """
     rows = conn.execute(
         """
@@ -897,7 +957,7 @@ def _quick_ids(
         (venue, account_fp),
     ).fetchall()
     order_ids: set[tuple[str, str, str]] = set()
-    client_ids: set[tuple[str, str]] = set()
+    client_ids: set[tuple[str, str, str]] = set()
     for row in rows:
         name = str(row["symbol"]).strip().upper()
         if name == "":
@@ -915,7 +975,7 @@ def _quick_ids(
                 order_ids.add((name, _NS_ORDER, text))
         client = row["client_order_id"]
         if client is not None and str(client).strip() != "":
-            client_ids.add((name, str(client).strip()))
+            client_ids.add((name, _stored_client_namespace(row["exchange_order_id"]), str(client).strip()))
     return order_ids, client_ids
 
 
@@ -943,20 +1003,22 @@ def _order_symbol(order: Mapping[str, Any]) -> str:
 def _owned(
     order: Mapping[str, Any],
     order_ids: set[tuple[str, str, str]],
-    client_ids: set[tuple[str, str]],
+    client_ids: set[tuple[str, str, str]],
     *,
     algo: bool,
 ) -> bool:
     """True when this order is a Quick attempt on the same symbol and namespace.
 
     A missing symbol is not Quick. Regular orders do not match an algo id, and
-    algo orders do not match a regular id.
+    algo orders do not match a regular id. A client id matches only in this
+    order's namespace.
     """
     symbol = _order_symbol(order)
     if symbol == "":
         return False
+    namespace = _NS_ALGO if algo else _NS_ORDER
     client = _client_token(order)
-    if client != "" and (symbol, client) in client_ids:
+    if client != "" and (symbol, namespace, client) in client_ids:
         return True
     token = _order_token(order)
     if token == "":
@@ -964,29 +1026,131 @@ def _owned(
     if token.startswith(_ALGO_PREFIX):
         plain = token[len(_ALGO_PREFIX) :]
         return plain != "" and (symbol, _NS_ALGO, plain) in order_ids
-    namespace = _NS_ALGO if algo else _NS_ORDER
     return (symbol, namespace, token) in order_ids
-
-
-def _quick_symbols(conn: sqlite3.Connection, venue: str, account_fp: str) -> set[str]:
-    rows = conn.execute(
-        """
-        SELECT symbol FROM assist_quick_ledger_entry
-        WHERE venue=? AND account_fp=? AND state='open'
-          AND entry_kind IN ('reservation', 'exposure')
-          AND source IN ('intent', 'trade')
-          AND symbol != ''
-        UNION
-        SELECT symbol FROM assist_quick_intent
-        WHERE venue=? AND account_fp=? AND origin='quick' AND position_flat=0
-        """,
-        (venue, account_fp, venue, account_fp),
-    ).fetchall()
-    return {str(row["symbol"]) for row in rows}
 
 
 def _position_qty(position: Any) -> Decimal:
     return abs(Decimal(str(position.position_amt)))
+
+
+def _abs(value: Decimal) -> Decimal:
+    if value < 0:
+        return -value
+    return value
+
+
+def _bool_flag(order: Mapping[str, Any], key: str) -> bool | None:
+    """True or false when the flag is present and readable. None otherwise."""
+    if key not in order or order.get(key) is None:
+        return None
+    raw = order[key]
+    if type(raw) is bool:
+        return raw
+    if type(raw) is not str:
+        return None
+    text = raw.strip().lower()
+    if text == "true":
+        return True
+    if text == "false":
+        return False
+    return None
+
+
+def _algo_effect(order: Mapping[str, Any]) -> str:
+    """``opening``, ``protective``, or ``ambiguous``.
+
+    ``reduceOnly`` false with ``closePosition`` not true opens exposure.
+    Either flag true is protective and counts as a slot only. An algo that
+    carries neither flag stays a slot. A present flag that is not a boolean
+    is ambiguous.
+    """
+    reduce_set = "reduceOnly" in order and order.get("reduceOnly") is not None
+    close_set = "closePosition" in order and order.get("closePosition") is not None
+    reduce_only = _bool_flag(order, "reduceOnly")
+    close_pos = _bool_flag(order, "closePosition")
+    if reduce_set and reduce_only is None:
+        return "ambiguous"
+    if close_set and close_pos is None:
+        return "ambiguous"
+    if reduce_only is True or close_pos is True:
+        return "protective"
+    if reduce_only is False and close_pos is not True:
+        return "opening"
+    return "protective"
+
+
+def _quick_signed_qty(
+    trades: tuple[_Trade, ...],
+    symbol: str,
+    order_ids: set[tuple[str, str, str]],
+    client_ids: set[tuple[str, str, str]],
+    generation_start: int,
+) -> Decimal:
+    """Signed sum of Quick fills with id above ``generation_start``."""
+    total = Decimal("0")
+    for trade in trades:
+        if trade.trade_id <= generation_start:
+            continue
+        if not _trade_is_quick(trade, symbol, order_ids, client_ids):
+            continue
+        total += trade.qty
+    return total
+
+
+def _nonquick_share(
+    position_amt: Decimal,
+    quick_qty: Decimal,
+    figure: Decimal | None,
+) -> LedgerResult | Decimal:
+    """Main risk for the position quantity Quick fills do not explain."""
+    if position_amt == quick_qty:
+        return Decimal("0")
+    if figure is None:
+        return LedgerResult(False, "main_unpriced")
+    if position_amt == 0:
+        return Decimal("0")
+    gap = position_amt - quick_qty
+    return figure * (_abs(gap) / _abs(position_amt))
+
+
+def _symbol_exclusive(
+    conn: sqlite3.Connection,
+    pre: _Pre,
+    *,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    generation_start_amt: Decimal,
+    generation_start_trade_id: int,
+) -> LedgerResult | None:
+    """Refuse when this symbol has a position or order Quick does not own.
+
+    The position change since generation start must equal the signed sum of
+    Quick fills after that id. The caller's ``generation_start_amt`` is the
+    position at the start, so a flat change admits. An order matches only on
+    symbol, namespace, and id, and a client id only inside that namespace.
+    """
+    order_ids, client_ids = _quick_ids(conn, venue, account_fp)
+    for order in pre.orders:
+        if _order_symbol(order) != symbol:
+            continue
+        if not _owned(order, order_ids, client_ids, algo=False):
+            return LedgerResult(False, "symbol_not_exclusive")
+    for order in pre.algo_orders:
+        if _order_symbol(order) != symbol:
+            continue
+        if not _owned(order, order_ids, client_ids, algo=True):
+            return LedgerResult(False, "symbol_not_exclusive")
+    quick = _quick_signed_qty(
+        pre.bound.trades,
+        symbol,
+        order_ids,
+        client_ids,
+        generation_start_trade_id,
+    )
+    if quick != pre.bound.position_amt - generation_start_amt:
+        return LedgerResult(False, "symbol_not_exclusive")
+    return None
 
 
 def _main_risk(
@@ -997,11 +1161,19 @@ def _main_risk(
     account_fp: str,
     symbol: str,
 ) -> LedgerResult | tuple[Decimal, Decimal]:
-    """Return ``(main_risk_u, main_algo)`` or a refusal. Fail closed when unpriced."""
+    """Return ``(main_risk_u, main_algo)`` or a refusal. Fail closed when unpriced.
+
+    The admission symbol's position is not priced here: exclusivity already
+    required Quick fills to explain its change. Another symbol contributes
+    only the quantity those fills do not explain. An open reservation is not
+    that proof. An opening Main algo adds ``risk_u`` and one slot. A
+    protective algo adds the slot only.
+    """
     order_ids, client_ids = _quick_ids(conn, venue, account_fp)
-    quick_symbols = _quick_symbols(conn, venue, account_fp)
     main_risk = Decimal("0")
     for order in pre.orders:
+        if _order_symbol(order) == symbol:
+            continue
         if _owned(order, order_ids, client_ids, algo=False):
             continue
         if "risk_u" not in order:
@@ -1010,31 +1182,44 @@ def _main_risk(
         if parsed is None:
             return LedgerResult(False, "main_unpriced")
         main_risk += parsed
-    seen = {symbol}
-    if _position_qty_from_bound(pre) != 0 and symbol not in quick_symbols:
-        figure = pre.position_risk_u.get(symbol)
-        if figure is None:
-            return LedgerResult(False, "main_unpriced")
-        main_risk += figure
+    held: dict[str, Decimal] = {}
     for position in pre.positions:
         name = str(position.symbol).upper()
-        if name in seen or name in quick_symbols or _position_qty(position) == 0:
+        if name == "" or name == symbol:
             continue
-        seen.add(name)
-        figure = pre.position_risk_u.get(name)
-        if figure is None:
-            return LedgerResult(False, "main_unpriced")
-        main_risk += figure
+        held[name] = held.get(name, Decimal("0")) + Decimal(str(position.position_amt))
+    for name, qty in held.items():
+        if qty == 0:
+            continue
+        quick = _quick_signed_qty(
+            pre.other_trades.get(name, ()),
+            name,
+            order_ids,
+            client_ids,
+            0,
+        )
+        share = _nonquick_share(qty, quick, pre.position_risk_u.get(name))
+        if isinstance(share, LedgerResult):
+            return share
+        main_risk += share
     main_algo = Decimal("0")
     for order in pre.algo_orders:
+        if _order_symbol(order) == symbol:
+            continue
         if _owned(order, order_ids, client_ids, algo=True):
             continue
+        effect = _algo_effect(order)
+        if effect == "ambiguous":
+            return LedgerResult(False, "main_unpriced")
+        if effect == "opening":
+            if "risk_u" not in order:
+                return LedgerResult(False, "main_unpriced")
+            parsed = _decimal(str(order["risk_u"]), signed=False)
+            if parsed is None:
+                return LedgerResult(False, "main_unpriced")
+            main_risk += parsed
         main_algo += Decimal("1")
     return main_risk, main_algo
-
-
-def _position_qty_from_bound(pre: _Pre) -> Decimal:
-    return abs(pre.bound.position_amt)
 
 
 def _figure(risk_lookup: object, symbol: str) -> Decimal | None:
@@ -1575,6 +1760,96 @@ def _insert_realised(
     )
 
 
+def _settle_trade(
+    conn: sqlite3.Connection,
+    trade: _Trade,
+    *,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    now_ms: int,
+    applied: int,
+    generation_start: int,
+    trade_ceiling: int | None,
+    order_ids: set[tuple[str, str, str]],
+    client_ids: set[tuple[str, str, str]],
+    alert: AlertHook | None,
+    op: str,
+) -> tuple[bool, LedgerResult | None]:
+    """Book one Quick trade. ``(True, None)`` when the trade is Quick.
+
+    A trade at or below ``applied`` is still settled when its cash or its
+    exposure is missing. ``risk_u`` wins when it is present. Otherwise the
+    open or released reservation supplies the exposure. No planned amount
+    quarantines the symbol. A fee that cannot be priced returns
+    ``fee_incomplete`` and writes nothing further for this trade.
+    """
+    if trade.trade_id <= generation_start:
+        return False, None
+    if trade_ceiling is not None and trade.trade_id > trade_ceiling:
+        return False, None
+    if not _trade_is_quick(trade, symbol, order_ids, client_ids):
+        return False, None
+    source_id = _scoped_id(symbol, str(trade.trade_id))
+    cash_booked = _has_entry(conn, venue, account_fp, symbol, "risk", "trade", source_id, "realised")
+    intent = _intent_for_order(conn, venue, account_fp, symbol, trade.order_id, trade.client_id)
+    portions = _portions_for_trade(conn, venue, account_fp, symbol, intent, trade.risk_u)
+    missing = _exposure_missing(conn, venue, account_fp, symbol, source_id, portions)
+    if trade.trade_id <= applied and cash_booked and not missing and _has_positive_portion(portions):
+        return True, None
+    amount: str | None = None
+    if not cash_booked:
+        amount, other = net_trade_amount(
+            trade.realized_pnl,
+            trade.commission,
+            trade.asset,
+            trade.asset_price,
+        )
+        if other is not None or amount is None:
+            return True, LedgerResult(False, "fee_incomplete")
+    quarantined = False
+    exposed = _has_entry(conn, venue, account_fp, symbol, "risk", "trade", source_id, "exposure")
+    if intent is not None and trade.risk_u is None and not _has_positive_portion(portions) and not exposed:
+        _mark_quarantine(conn, venue=venue, account_fp=account_fp, symbol=symbol, now_ms=now_ms)
+        _alert(alert, "exposure_quarantine", op, "no_planned_amount")
+        quarantined = True
+    if missing:
+        mismatch = _move_reservation_to_exposure(
+            conn,
+            venue=venue,
+            account_fp=account_fp,
+            symbol=symbol,
+            intent_id=intent,
+            source_id=source_id,
+            portions=portions,
+            fee_part=Decimal("0"),
+            terminal=False,
+            now_ms=now_ms,
+        )
+        if mismatch is not None:
+            _alert(alert, "book_mismatch", op, mismatch)
+    elif (
+        not quarantined
+        and intent is not None
+        and trade.risk_u is None
+        and not cash_booked
+        and _released_open(conn, venue, account_fp, symbol, intent)
+    ):
+        _alert(alert, "book_mismatch", op, "released")
+    if amount is not None:
+        _insert_realised(
+            conn,
+            venue=venue,
+            account_fp=account_fp,
+            symbol=symbol,
+            trade_id=trade.trade_id,
+            amount=amount,
+            event_ts=trade.time_ms,
+            now_ms=now_ms,
+        )
+    return True, None
+
+
 def _book_prefix_realised(
     conn: sqlite3.Connection,
     pre: _Pre,
@@ -1587,65 +1862,38 @@ def _book_prefix_realised(
     generation_start: int,
     alert: AlertHook | None = None,
 ) -> LedgerResult | int:
-    """Book cash and exposure for Quick trades with id <= ``trade_S`` above ``applied``.
+    """Book cash and exposure for Quick trades at or below ``trade_S``.
 
-    Ids at or below ``applied`` are already in the booked prefix and are not
-    priced again. ``risk_u`` sets the risk portion when it is present. Margin,
-    slot, and algo_slot come from the open reservation, as does risk when
-    ``risk_u`` is absent. Returns the contiguous booked Quick prefix, or
-    ``fee_incomplete`` when a new Quick fee cannot be priced.
+    A fill at or below ``applied`` is revisited when its exposure was never
+    transferred. ``risk_u`` sets the risk portion when it is present. The
+    reservation supplies it otherwise, including a released planned amount.
+    Returns the contiguous booked Quick prefix, held back while an attempt
+    still has no exchange order id, or ``fee_incomplete``.
     """
     order_ids, client_ids = _quick_ids(conn, venue, account_fp)
     quick: list[_Trade] = []
     for trade in pre.bound.trades:
-        if trade.trade_id <= applied or trade.trade_id <= generation_start:
-            continue
-        if trade.trade_id > pre.bound.trade_s:
-            continue
-        if not _trade_is_quick(trade, symbol, order_ids, client_ids):
-            continue
-        quick.append(trade)
-    for trade in quick:
-        source_id = _scoped_id(symbol, str(trade.trade_id))
-        cash_booked = _has_entry(conn, venue, account_fp, symbol, "risk", "trade", source_id, "realised")
-        amount: str | None = None
-        if not cash_booked:
-            amount, other = net_trade_amount(
-                trade.realized_pnl,
-                trade.commission,
-                trade.asset,
-                trade.asset_price,
-            )
-            if other is not None or amount is None:
-                return LedgerResult(False, "fee_incomplete")
-        intent = _intent_for_order(conn, venue, account_fp, symbol, trade.order_id)
-        portions = _portions_for_trade(conn, venue, account_fp, symbol, intent, trade.risk_u)
-        if _exposure_missing(conn, venue, account_fp, symbol, source_id, portions):
-            mismatch = _move_reservation_to_exposure(
-                conn,
-                venue=venue,
-                account_fp=account_fp,
-                symbol=symbol,
-                intent_id=intent,
-                source_id=source_id,
-                portions=portions,
-                fee_part=Decimal("0"),
-                terminal=False,
-                now_ms=now_ms,
-            )
-            if mismatch is not None:
-                _alert(alert, "book_mismatch", "snapshot", mismatch)
-        if amount is not None:
-            _insert_realised(
-                conn,
-                venue=venue,
-                account_fp=account_fp,
-                symbol=symbol,
-                trade_id=trade.trade_id,
-                amount=amount,
-                event_ts=trade.time_ms,
-                now_ms=now_ms,
-            )
+        counted, failed = _settle_trade(
+            conn,
+            trade,
+            venue=venue,
+            account_fp=account_fp,
+            symbol=symbol,
+            now_ms=now_ms,
+            applied=applied,
+            generation_start=generation_start,
+            trade_ceiling=pre.bound.trade_s,
+            order_ids=order_ids,
+            client_ids=client_ids,
+            alert=alert,
+            op="snapshot",
+        )
+        if failed is not None:
+            return failed
+        if counted:
+            quick.append(trade)
+    if _attempt_missing_exchange_id(conn, venue, account_fp, symbol):
+        return applied
     booked = _booked_trade_ids(conn, venue, account_fp, symbol)
     return _prefix_applied(applied, tuple(trade.trade_id for trade in quick), booked)
 
@@ -1893,32 +2141,127 @@ def _intent_for_order(
     account_fp: str,
     symbol: str,
     order_id: str,
+    client_id: str = "",
 ) -> str | None:
+    """Intent for this fill. Client id matches only in the fill's namespace.
+
+    A regular fill does not take an algo attempt's client id. An attempt whose
+    exchange id is not stored yet is the regular namespace, so a client-id-only
+    fill still finds it.
+    """
     token = order_id.strip()
-    if token == "":
+    namespace = _namespace_of_id(token) if token != "" else _NS_ORDER
+    if token != "":
+        if token.startswith(_ALGO_PREFIX):
+            plain = token[len(_ALGO_PREFIX) :]
+            algo = token
+        else:
+            plain = token
+            algo = f"{_ALGO_PREFIX}{token}"
+        row = conn.execute(
+            """
+            SELECT intent_id FROM assist_quick_attempt
+            WHERE venue=? AND account_fp=? AND symbol=?
+              AND (
+                exchange_order_id IN (?, ?)
+                OR target_exchange_order_id IN (?, ?)
+              )
+            ORDER BY created_at_ms DESC
+            LIMIT 1
+            """,
+            (venue, account_fp, symbol, plain, algo, plain, algo),
+        ).fetchone()
+        if row is not None:
+            return str(row["intent_id"])
+    client = client_id.strip()
+    if client == "":
         return None
-    if token.startswith(_ALGO_PREFIX):
-        plain = token[len(_ALGO_PREFIX) :]
-        algo = token
-    else:
-        plain = token
-        algo = f"{_ALGO_PREFIX}{token}"
-    row = conn.execute(
+    matched = conn.execute(
         """
-        SELECT intent_id FROM assist_quick_attempt
-        WHERE venue=? AND account_fp=? AND symbol=?
-          AND (
-            exchange_order_id IN (?, ?)
-            OR target_exchange_order_id IN (?, ?)
-          )
+        SELECT intent_id, exchange_order_id FROM assist_quick_attempt
+        WHERE venue=? AND account_fp=? AND symbol=? AND client_order_id=?
         ORDER BY created_at_ms DESC
         LIMIT 1
         """,
-        (venue, account_fp, symbol, plain, algo, plain, algo),
+        (venue, account_fp, symbol, client),
     ).fetchone()
-    if row is None:
+    if matched is None:
         return None
-    return str(row["intent_id"])
+    if _stored_client_namespace(matched["exchange_order_id"]) != namespace:
+        return None
+    return str(matched["intent_id"])
+
+
+def _symbol_quarantined(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+) -> bool:
+    return _has_entry(
+        conn,
+        venue,
+        account_fp,
+        symbol,
+        "risk",
+        "intent",
+        _QUARANTINE_ID,
+        "exposure",
+    )
+
+
+def _mark_quarantine(
+    conn: sqlite3.Connection,
+    *,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    now_ms: int,
+) -> None:
+    """Remember that this symbol's exposure could not be reconstructed."""
+    if _symbol_quarantined(conn, venue, account_fp, symbol):
+        return
+    _insert_entry(
+        conn,
+        venue=venue,
+        account_fp=account_fp,
+        symbol=symbol,
+        resource="risk",
+        source="intent",
+        source_id=_QUARANTINE_ID,
+        entry_kind="exposure",
+        amount="0",
+        state="open",
+        event_ts=None,
+        now_ms=now_ms,
+    )
+
+
+def _attempt_missing_exchange_id(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+) -> bool:
+    """True when a fill might still belong to an attempt with no exchange id.
+
+    Rejected, aborted, and unused planned rows cannot gain a fill. ``applied``
+    must not move past trades while one of these rows is open, or a later
+    attach would find the fill already behind the watermark.
+    """
+    row = conn.execute(
+        """
+        SELECT 1 FROM assist_quick_attempt
+        WHERE venue=? AND account_fp=? AND symbol=?
+          AND (exchange_order_id IS NULL OR TRIM(exchange_order_id) = '')
+          AND state != 'ABORTED'
+          AND (terminal_outcome IS NULL OR terminal_outcome != 'REJECTED')
+          AND NOT (state = 'PLANNED' AND planned_used = 0)
+        LIMIT 1
+        """,
+        (venue, account_fp, symbol),
+    ).fetchone()
+    return row is not None
 
 
 def _open_reservation(
@@ -2085,6 +2428,7 @@ def admit_quick_entry(
                     purpose=purpose,
                     rate_windows=rate_windows,
                     generation_start_trade_id=generation_start_trade_id,
+                    generation_start_amt=start_amt,
                     on_locked=on_locked,
                     alert=alert,
                 )
@@ -2124,6 +2468,7 @@ def _admit_locked(
     purpose: Purpose,
     rate_windows: tuple[RateWindow, ...],
     generation_start_trade_id: int,
+    generation_start_amt: Decimal,
     on_locked: Callable[[], None] | None,
     alert: AlertHook | None,
 ) -> LedgerResult:
@@ -2133,7 +2478,6 @@ def _admit_locked(
     if _fee_blocks(
         conn,
         pre.bound.trades,
-        _applied(marks),
         venue=venue,
         account_fp=account_fp,
         symbol=symbol,
@@ -2146,19 +2490,23 @@ def _admit_locked(
     budget = _budget_block(conn, venue, rate_windows, settings, now_wall_ms)
     if budget is not None:
         return LedgerResult(False, budget)
-    observed = _main_risk(
+    if _symbol_quarantined(conn, venue, account_fp, symbol):
+        return LedgerResult(False, "exposure_quarantine")
+    exclusive = _symbol_exclusive(
         conn,
         pre,
         venue=venue,
         account_fp=account_fp,
         symbol=symbol,
+        generation_start_amt=generation_start_amt,
+        generation_start_trade_id=generation_start_trade_id,
     )
-    if isinstance(observed, LedgerResult):
-        return observed
-    main_risk, main_algo = observed
+    if exclusive is not None:
+        return exclusive
     # Stage the book this pre-read would restore, then judge the caps against
-    # that state. A later refusal rolls the stage back with the rest of the
-    # transaction. No client read runs here.
+    # that state. Main risk is priced after the stage so a restored Quick fill
+    # is already in the Quick total. A later refusal rolls the stage back.
+    # No client read runs here.
     snap = _apply_snapshot(
         conn,
         pre,
@@ -2185,6 +2533,18 @@ def _admit_locked(
             applied_trade_id=None,
             now_ms=now_wall_ms,
         )
+    if _symbol_quarantined(conn, venue, account_fp, symbol):
+        return LedgerResult(False, "exposure_quarantine")
+    observed = _main_risk(
+        conn,
+        pre,
+        venue=venue,
+        account_fp=account_fp,
+        symbol=symbol,
+    )
+    if isinstance(observed, LedgerResult):
+        return observed
+    main_risk, main_algo = observed
     quick_risk = _sum_open(conn, venue, account_fp, "risk")
     proposed_risk = amounts.get("risk", Decimal("0"))
     # Day check is Quick only. Main risk and the headroom are not in it.
@@ -2263,6 +2623,40 @@ def _admit_locked(
     return LedgerResult(True, "admitted", lease.epoch)
 
 
+def _planned_reservation_amount(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    resource: str,
+    intent_id: str,
+) -> Decimal | None:
+    """Positive open amount, or the released amount when that is all that remains."""
+    stored = _resource_symbol(resource, symbol)
+    rows = conn.execute(
+        """
+        SELECT amount, state FROM assist_quick_ledger_entry
+        WHERE venue=? AND account_fp=? AND symbol=? AND resource=?
+          AND source='intent' AND source_id=? AND entry_kind='reservation'
+          AND state IN ('open', 'released')
+        """,
+        (venue, account_fp, stored, resource, intent_id),
+    ).fetchall()
+    open_amount: Decimal | None = None
+    released_amount: Decimal | None = None
+    for row in rows:
+        amount = Decimal(str(row["amount"]))
+        if amount <= 0:
+            continue
+        if str(row["state"]) == "open":
+            open_amount = amount
+        elif str(row["state"]) == "released":
+            released_amount = amount
+    if open_amount is not None:
+        return open_amount
+    return released_amount
+
+
 def _portions_for_trade(
     conn: sqlite3.Connection,
     venue: str,
@@ -2273,20 +2667,19 @@ def _portions_for_trade(
 ) -> dict[str, Decimal]:
     """One rule for every resource, whether or not ``risk_u`` is present.
 
-    Margin, slot, and algo_slot come from the intent's open reservation.
-    Risk does too when ``risk_u`` is absent. A positive ``risk_u`` replaces
-    only the risk amount. Zero ``risk_u`` adds no risk exposure. A released
-    reservation has no open figure.
+    Margin, slot, and algo_slot come from the intent's reservation. Risk does
+    too when ``risk_u`` is absent. A positive open amount wins. Otherwise the
+    released amount is the planned figure, so a late fill can restore exposure.
+    A positive ``risk_u`` replaces only the risk amount. Zero ``risk_u`` adds
+    no risk exposure.
     """
     found: dict[str, Decimal] = {}
     if intent_id is not None:
         for resource in _RESOURCES:
-            row = _open_reservation(conn, venue, account_fp, symbol, resource, intent_id)
-            if row is None:
+            amount = _planned_reservation_amount(conn, venue, account_fp, symbol, resource, intent_id)
+            if amount is None or amount <= 0:
                 continue
-            amount = Decimal(str(row["amount"]))
-            if amount > 0:
-                found[resource] = amount
+            found[resource] = amount
     if risk_u is None:
         return found
     amount = Decimal(risk_u)
@@ -2295,6 +2688,13 @@ def _portions_for_trade(
     else:
         found.pop("risk", None)
     return found
+
+
+def _has_positive_portion(portions: Mapping[str, Decimal]) -> bool:
+    for amount in portions.values():
+        if amount > 0:
+            return True
+    return False
 
 
 def _exposure_missing(
@@ -2732,66 +3132,31 @@ def apply_new_trades(
             order_ids, client_ids = _quick_ids(conn, venue_s, account_s)
             quick_ids: list[int] = []
             for trade in trades:
-                if trade.trade_id <= applied or trade.trade_id <= generation_start_trade_id:
-                    continue
-                if not _trade_is_quick(trade, symbol_s, order_ids, client_ids):
-                    continue
-                source_id = _scoped_id(symbol_s, str(trade.trade_id))
-                cash_booked = _has_entry(
-                    conn, venue_s, account_s, symbol_s, "risk", "trade", source_id, "realised"
+                counted, failed = _settle_trade(
+                    conn,
+                    trade,
+                    venue=venue_s,
+                    account_fp=account_s,
+                    symbol=symbol_s,
+                    now_ms=wall,
+                    applied=applied,
+                    generation_start=generation_start_trade_id,
+                    trade_ceiling=None,
+                    order_ids=order_ids,
+                    client_ids=client_ids,
+                    alert=alert,
+                    op="apply_new_trades",
                 )
-                amount: str | None = None
-                if not cash_booked:
-                    priced, other = net_trade_amount(
-                        trade.realized_pnl,
-                        trade.commission,
-                        trade.asset,
-                        trade.asset_price,
-                    )
-                    if other is not None or priced is None:
-                        raise _Refused(LedgerResult(False, "fee_incomplete"))
-                    amount = priced
-                intent = _intent_for_order(conn, venue_s, account_s, symbol_s, trade.order_id)
-                portions = _portions_for_trade(conn, venue_s, account_s, symbol_s, intent, trade.risk_u)
-                if _exposure_missing(conn, venue_s, account_s, symbol_s, source_id, portions):
-                    mismatch = _move_reservation_to_exposure(
-                        conn,
-                        venue=venue_s,
-                        account_fp=account_s,
-                        symbol=symbol_s,
-                        intent_id=intent,
-                        source_id=source_id,
-                        portions=portions,
-                        fee_part=Decimal("0"),
-                        terminal=False,
-                        now_ms=wall,
-                    )
-                    if mismatch is not None:
-                        _alert(alert, "book_mismatch", "apply_new_trades", mismatch)
-                elif (
-                    intent is not None
-                    and trade.risk_u is None
-                    and not cash_booked
-                    and _released_open(conn, venue_s, account_s, symbol_s, intent)
-                ):
-                    _alert(alert, "book_mismatch", "apply_new_trades", "released")
-                if amount is not None:
-                    _insert_realised(
-                        conn,
-                        venue=venue_s,
-                        account_fp=account_s,
-                        symbol=symbol_s,
-                        trade_id=trade.trade_id,
-                        amount=amount,
-                        event_ts=trade.time_ms,
-                        now_ms=wall,
-                    )
-                quick_ids.append(trade.trade_id)
+                if failed is not None:
+                    raise _Refused(failed)
+                if counted:
+                    quick_ids.append(trade.trade_id)
             if quick_ids:
                 last_quick = 0
                 for seen_id in quick_ids:
                     if seen_id > last_quick:
                         last_quick = seen_id
+                frozen = _attempt_missing_exchange_id(conn, venue_s, account_s, symbol_s)
                 _advance_applied(
                     conn,
                     venue_s,
@@ -2799,7 +3164,7 @@ def apply_new_trades(
                     symbol_s,
                     last_quick,
                     wall,
-                    quick_ids=tuple(quick_ids),
+                    quick_ids=None if frozen else tuple(quick_ids),
                 )
         return LedgerResult(True, "applied")
     except _Refused as refused:
@@ -2950,8 +3315,11 @@ def _attach_missing_orders(
     account_fp: str,
     symbols: tuple[str, ...],
     now_ms: int,
-) -> None:
+) -> str | None:
     """Attach exchange order ids for attempts that could have a fill.
+
+    Returns the first adopt failure. A blank exchange id is missing and is
+    still looked up. A failed adopt is not ignored.
 
     ``REJECTED`` cannot have a fill, so it is not queried. ``FILLED``,
     ``CANCELED``, and ``EXPIRED`` are queried even when terminal, because the
@@ -2968,7 +3336,7 @@ def _attach_missing_orders(
         WHERE venue=? AND account_fp=?
           AND leg != 'cancel'
           AND client_order_id IS NOT NULL AND client_order_id != ''
-          AND (exchange_order_id IS NULL OR exchange_order_id = '')
+          AND (exchange_order_id IS NULL OR TRIM(exchange_order_id) = '')
           AND (terminal_outcome IS NULL OR terminal_outcome <> 'REJECTED')
           AND state != 'ABORTED'
           AND NOT (state = 'PLANNED' AND planned_used = 0)
@@ -2987,7 +3355,7 @@ def _attach_missing_orders(
             continue
         raw_status = payload.get("status")
         status = raw_status if type(raw_status) is str else None
-        adopt_late_order(
+        adopted = adopt_late_order(
             conn,
             venue=venue,
             account_fp=account_fp,
@@ -3000,6 +3368,9 @@ def _attach_missing_orders(
             client_order_id=client_id,
             status=status,
         )
+        if not adopted.ok:
+            return adopted.reason
+    return None
 
 
 def repair_ledger(
@@ -3046,7 +3417,7 @@ def repair_ledger(
             _alert(alert, "snapshot", "repair")
             return pre
         prepared.append((symbol_s, pre))
-    _attach_missing_orders(
+    failed = _attach_missing_orders(
         conn,
         reader,
         venue=venue_s,
@@ -3054,6 +3425,9 @@ def repair_ledger(
         symbols=tuple(symbol_s for symbol_s, _pre in prepared),
         now_ms=wall,
     )
+    if failed is not None:
+        _alert(alert, "adopt_failed", "repair", failed)
+        return LedgerResult(False, "adopt_failed")
     try:
         with _ledger_tx(conn, resolved):
             for symbol_s, pre in prepared:

@@ -1705,6 +1705,20 @@ def _flag_degraded_after_failure(conn: sqlite3.Connection, attempt_id: str, sett
         _rollback_quietly(conn)
 
 
+def _missing_exchange_id(value: object) -> bool:
+    """NULL and blank text are both a missing exchange id."""
+    if value is None:
+        return True
+    return str(value).strip() == ""
+
+
+def _normalise_exchange_id(value: str | None) -> str | None:
+    """Store a blank id as NULL. The repo is the only attempt writer."""
+    if _missing_exchange_id(value):
+        return None
+    return str(value).strip()
+
+
 def _attach_exchange_id(
     conn: sqlite3.Connection,
     match: sqlite3.Row,
@@ -1717,17 +1731,19 @@ def _attach_exchange_id(
 ) -> AdoptResult:
     current = match["exchange_order_id"]
     attempt_id = str(match["attempt_id"])
-    if current is not None and str(current) != stored:
+    if not _missing_exchange_id(current) and str(current).strip() != stored:
         return AdoptResult(False, "conflict", attempt_id, False, stored)
-    if current is None:
+    if _missing_exchange_id(current):
         state = str(match["state"])
         next_state, outcome = _resolved_adopt_state(match, status, reject_codes)
+        before = conn.total_changes
         conn.execute(
             """
             UPDATE assist_quick_attempt
             SET exchange_order_id=?, state=?, terminal_outcome=?, updated_at_ms=?,
                 planned_used=CASE WHEN ?=1 THEN 1 ELSE planned_used END
-            WHERE attempt_id=? AND (exchange_order_id IS NULL OR exchange_order_id=?)
+            WHERE attempt_id=?
+              AND (exchange_order_id IS NULL OR TRIM(exchange_order_id) = '')
             """,
             (
                 stored,
@@ -1736,9 +1752,10 @@ def _attach_exchange_id(
                 now_ms,
                 1 if state == "PLANNED" else 0,
                 attempt_id,
-                stored,
             ),
         )
+        if conn.total_changes - before != 1:
+            return AdoptResult(False, "not_attached", attempt_id, False, stored)
         _event(
             conn,
             kind="adopt",
@@ -1776,19 +1793,23 @@ def _attach_cancel_target(
     """A cancel has no exchange id of its own. The sighted id is the target."""
     attempt_id = str(match["attempt_id"])
     current = match["target_exchange_order_id"]
-    if current is not None and str(current) != stored:
+    if not _missing_exchange_id(current) and str(current).strip() != stored:
         return AdoptResult(False, "conflict", attempt_id, False, stored)
-    if current is None:
+    if _missing_exchange_id(current):
         state = str(match["state"])
         next_state, outcome = _resolved_adopt_state(match, status, reject_codes)
+        before = conn.total_changes
         conn.execute(
             """
             UPDATE assist_quick_attempt
             SET target_exchange_order_id=?, state=?, terminal_outcome=?, updated_at_ms=?
-            WHERE attempt_id=? AND target_exchange_order_id IS NULL
+            WHERE attempt_id=?
+              AND (target_exchange_order_id IS NULL OR TRIM(target_exchange_order_id) = '')
             """,
             (stored, next_state, outcome, now_ms, attempt_id),
         )
+        if conn.total_changes - before != 1:
+            return AdoptResult(False, "not_attached", attempt_id, False, stored)
         _event(
             conn,
             kind="adopt",
@@ -1921,9 +1942,9 @@ def _insert_attempt(
             digest,
             expires_mono,
             expires_wall,
-            exchange_order_id,
+            _normalise_exchange_id(exchange_order_id),
             None if planned_slot is not None else spec.target_client_order_id,
-            None if planned_slot is not None else spec.target_exchange_order_id,
+            None if planned_slot is not None else _normalise_exchange_id(spec.target_exchange_order_id),
             now_ms,
             now_ms,
         ),
