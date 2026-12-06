@@ -34,7 +34,7 @@ from jarvise_assist import partner_admin as pa
 from jarvise_assist import partner_store as ps
 from jarvise_assist import partner_web_auth as auth
 from jarvise_assist.partner_audit import GuardResult, audit_report, export_events_csv, ledger_cash
-from jarvise_assist.partner_epoch import command_before_cutover
+from jarvise_assist.partner_epoch import command_before_cutover, latest_epoch_id
 from jarvise_assist.partner_reset import apply_reset, create_backup, preview_reset
 
 HOUR = 3_600_000
@@ -258,6 +258,7 @@ def test_pre_cutover_command_is_refused_and_changes_nothing(tmp_path: Path, env_
             mode="default",
             partner_id=None,
             new_bps=1500,
+            expected_epoch_id=latest_epoch_id(conn),
         )
         assert fee["reason"] == "stale_epoch"
         assert (

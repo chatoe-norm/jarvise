@@ -24,6 +24,7 @@ from typer.testing import CliRunner
 from jarvise.cli import app
 from jarvise_assist import partner_admin as pa
 from jarvise_assist import partner_store as ps
+from jarvise_assist.partner_epoch import latest_epoch_id
 from jarvise_assist.partner_reset import preview_reset
 
 THAI = "คำสั่งนี้สร้างก่อนรีเซ็ตบัญชี — ส่งใหม่"
@@ -304,6 +305,7 @@ def test_fresher_stamp_cannot_carry_an_older_command(tmp_path: Path) -> None:
             RACE_AT + 1000,
             command_id=cost_id,
             command_created_ms=RACE_AT,
+            expected_epoch_id=latest_epoch_id(conn),
         )
         assert refused["reason"] == "stale_epoch"
         assert _cost(conn, admin) == Decimal("1000")

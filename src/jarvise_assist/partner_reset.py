@@ -831,9 +831,11 @@ def _live_web_commands(conn: sqlite3.Connection, now_ms: int) -> list[sqlite3.Ro
     ``confirmed`` is not a reset blocker. A gated command that already ran stays
     ``confirmed`` until expiry, and cancelling it would say the write did not
     happen. A tap that is still between the claim and the ledger write also
-    stays ``confirmed``; that write re-checks the cutover and the claim inside
-    its own immediate transaction and writes nothing if this reset commits
-    first. ``dispatched`` is history. A row past ``expires_ms`` cannot be tapped.
+    stays ``confirmed``. That write re-checks the epoch id captured before its
+    external read, then the cutover and the claim, inside its own immediate
+    transaction, and writes nothing if this reset commits first. A creation
+    time after the cutover is not enough when the epoch id changed.
+    ``dispatched`` is history. A row past ``expires_ms`` cannot be tapped.
     """
     exists = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'partner_web_commands'"

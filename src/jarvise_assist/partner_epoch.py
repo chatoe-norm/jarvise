@@ -143,6 +143,31 @@ def epoch_start_ms(conn: sqlite3.Connection) -> int | None:
     return int(_cell(row, 0))
 
 
+def latest_epoch_id(conn: sqlite3.Connection) -> int | None:
+    """Latest ``partner_epoch.epoch_id``, or None when there is no epoch.
+
+    None is an identity. A stored command captures it before any external read
+    and requires the same value inside the write. The first reset changes None
+    to an id, and a later reset changes the id.
+    """
+    if not _table_exists(conn, "partner_epoch"):
+        return None
+    try:
+        row = conn.execute(
+            """
+            SELECT epoch_id
+            FROM partner_epoch
+            ORDER BY epoch_id DESC
+            LIMIT 1
+            """
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if row is None:
+        return None
+    return int(_cell(row, 0))
+
+
 def join_event_floor(conn: sqlite3.Connection) -> int | None:
     """Rowid floor for join-date reads when the epoch restarts the close clock.
 

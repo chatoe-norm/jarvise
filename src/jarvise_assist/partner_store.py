@@ -612,10 +612,19 @@ def commit_fee_change(
     mode: str,
     partner_id: str | None,
     new_bps: int | None,
+    expected_epoch_id: int | None = None,
 ) -> dict[str, Any]:
-    """Claim the pending row, settle accrued profit, then store the new rate. One transaction."""
+    """Claim the pending row, settle accrued profit, then store the new rate. One transaction.
+
+    ``expected_epoch_id`` is the epoch captured before the account read. None
+    means there was no epoch. A different id now refuses ``stale_epoch`` and
+    writes nothing, including the claim.
+    """
     try:
         with transaction(conn):
+            changed = _changed_epoch_refusal(conn, expected_epoch_id)
+            if changed is not None:
+                raise _SettingAbort(changed)
             claimed = _claim_setting_row(conn, row_id=row_id, token_hash=token_hash, now_ms=now_ms)
             if claimed is None:
                 return {"ok": False, "reason": "closed"}
@@ -747,13 +756,22 @@ def commit_limit_change(
     now_ms: int,
     kind: str,
     new_value: str,
+    expected_epoch_id: int | None = None,
 ) -> dict[str, Any]:
+    """Claim the pending row and store the limit. One transaction.
+
+    ``expected_epoch_id`` is the epoch captured before the confirm does any
+    external read. A different id refuses ``stale_epoch`` and writes nothing.
+    """
     canonical = canonical_limit_value(kind, new_value)
     key = _LIMIT_KIND_KEY.get(kind)
     if canonical is None or key is None:
         return {"ok": False, "reason": "bad_limit"}
     try:
         with transaction(conn):
+            changed = _changed_epoch_refusal(conn, expected_epoch_id)
+            if changed is not None:
+                raise _SettingAbort(changed)
             claimed = _claim_setting_row(conn, row_id=row_id, token_hash=token_hash, now_ms=now_ms)
             if claimed is None:
                 return {"ok": False, "reason": "closed"}
@@ -833,23 +851,40 @@ def name_key(name: str) -> str:
     return unicodedata.normalize("NFKC", str(name)).strip().casefold()
 
 
+def _changed_epoch_refusal(conn: sqlite3.Connection, expected_epoch_id: int | None) -> dict[str, Any] | None:
+    """Refuse when the latest epoch is not the one captured before the read.
+
+    None matches only when there is still no epoch. This only reads.
+    """
+    from jarvise_assist.partner_epoch import latest_epoch_id
+
+    if latest_epoch_id(conn) != expected_epoch_id:
+        return {"ok": False, "reason": "stale_epoch"}
+    return None
+
+
 def _stored_command_refusal(
     conn: sqlite3.Connection,
     *,
     command_id: int | None,
     command_created_ms: int | None,
+    expected_epoch_id: int | None = None,
 ) -> dict[str, Any] | None:
     """Refuse a stored web command inside the caller's immediate transaction.
 
     Typed owner chat passes no row, and this returns None. A stored command
-    must still be ``confirmed`` and must have been created at or after the
-    latest cutover. The passed creation time and the row's own time are both
-    checked, so a newer stamp cannot carry an older row. This only reads.
+    must still be ``confirmed``, must have been created at or after the latest
+    cutover, and must still see the epoch id captured before dispatch. The
+    passed creation time and the row's own time are both checked, so a newer
+    stamp cannot carry an older row. This only reads.
     """
     if command_id is None and command_created_ms is None:
         return None
     if command_id is None or command_created_ms is None:
         return {"ok": False, "reason": "command_cancelled"}
+    changed = _changed_epoch_refusal(conn, expected_epoch_id)
+    if changed is not None:
+        return changed
     from jarvise_assist.partner_epoch import command_before_cutover
 
     if command_before_cutover(conn, int(command_created_ms)):
@@ -876,6 +911,7 @@ def create_partner(
     fee_rate_bps: int | None = None,
     command_id: int | None = None,
     command_created_ms: int | None = None,
+    expected_epoch_id: int | None = None,
 ) -> dict[str, Any]:
     """Insert a partner row. Admin forces fee_rate_bps = 0.
 
@@ -890,7 +926,12 @@ def create_partner(
     pid = _new_partner_id()
     ts = int(now_ms)
     with transaction(conn):
-        refused = _stored_command_refusal(conn, command_id=command_id, command_created_ms=command_created_ms)
+        refused = _stored_command_refusal(
+            conn,
+            command_id=command_id,
+            command_created_ms=command_created_ms,
+            expected_epoch_id=expected_epoch_id,
+        )
         if refused is not None:
             return refused
         if is_admin:
@@ -950,6 +991,7 @@ def create_invite(
     now_ms: int,
     command_id: int | None = None,
     command_created_ms: int | None = None,
+    expected_epoch_id: int | None = None,
 ) -> dict[str, Any]:
     """Issue a one-time invite code; store only the sha256 hash."""
     row = get_partner(conn, partner_id)
@@ -965,7 +1007,12 @@ def create_invite(
     digest = hashlib.sha256(code.encode()).hexdigest()
     expires = int(now_ms) + invite_ttl_ms(conn)
     with transaction(conn):
-        refused = _stored_command_refusal(conn, command_id=command_id, command_created_ms=command_created_ms)
+        refused = _stored_command_refusal(
+            conn,
+            command_id=command_id,
+            command_created_ms=command_created_ms,
+            expected_epoch_id=expected_epoch_id,
+        )
         if refused is not None:
             return refused
         conn.execute(
@@ -1056,9 +1103,15 @@ def unbind_partner(
     now_ms: int,
     command_id: int | None = None,
     command_created_ms: int | None = None,
+    expected_epoch_id: int | None = None,
 ) -> dict[str, Any]:
     with transaction(conn):
-        refused = _stored_command_refusal(conn, command_id=command_id, command_created_ms=command_created_ms)
+        refused = _stored_command_refusal(
+            conn,
+            command_id=command_id,
+            command_created_ms=command_created_ms,
+            expected_epoch_id=expected_epoch_id,
+        )
         if refused is not None:
             return refused
         row = get_partner(conn, partner_id)
@@ -2013,9 +2066,15 @@ def apply_adjust_cost(
     *,
     command_id: int | None = None,
     command_created_ms: int | None = None,
+    expected_epoch_id: int | None = None,
 ) -> dict[str, Any]:
     with transaction(conn):
-        refused = _stored_command_refusal(conn, command_id=command_id, command_created_ms=command_created_ms)
+        refused = _stored_command_refusal(
+            conn,
+            command_id=command_id,
+            command_created_ms=command_created_ms,
+            expected_epoch_id=expected_epoch_id,
+        )
         if refused is not None:
             return refused
         return _apply_adjust_cost_tx(

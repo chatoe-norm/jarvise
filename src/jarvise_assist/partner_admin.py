@@ -64,6 +64,13 @@ _LIMIT_CONFIRM_RE = re.compile(r"^pa:ly:([0-9]+):([0-9a-f]{32})$")
 _LIMIT_CANCEL_RE = re.compile(r"^pa:ln:([0-9]+):([0-9a-f]{32})$")
 _WEB_GATE_MS = 600_000
 WEB_GATED_CMDS = frozenset({"add", "cost", "invite", "unbind"})
+
+
+class _EpochNotCaptured:
+    """The caller did not read the epoch yet. Dispatch reads it before any external work."""
+
+
+_EPOCH_NOT_CAPTURED = _EpochNotCaptured()
 WEB_OWN_CMDS = frozenset(
     {"init", "dep", "cv", "wd", "close", "paid", "fix", "carry", "owner", "fee", "limits"}
 )
@@ -1528,6 +1535,7 @@ def _handle_add(
     now_ms: int,
     command_id: int | None = None,
     command_created_ms: int | None = None,
+    expected_epoch_id: int | None = None,
 ) -> dict[str, Any]:
     if not _has_events(conn):
         send("ยังไม่ได้ตั้งต้น\nพิมพ์ p init")
@@ -1543,6 +1551,7 @@ def _handle_add(
             now_ms=now_ms,
             command_id=command_id,
             command_created_ms=command_created_ms,
+            expected_epoch_id=expected_epoch_id,
         )
     except sqlite3.IntegrityError:
         again = _find_partner_by_name(conn, name)
@@ -1673,6 +1682,7 @@ def _handle_cost(
     now_ms: int,
     command_id: int | None = None,
     command_created_ms: int | None = None,
+    expected_epoch_id: int | None = None,
 ) -> dict[str, Any]:
     if not _has_events(conn):
         send("ยังไม่ได้ตั้งต้น\nพิมพ์ p init")
@@ -1707,6 +1717,7 @@ def _handle_cost(
         now_ms,
         command_id=command_id,
         command_created_ms=command_created_ms,
+        expected_epoch_id=expected_epoch_id,
     )
     if not result.get("ok"):
         send(thai_reason(str(result.get("reason") or "")))
@@ -1737,6 +1748,7 @@ def _handle_invite(
     now_ms: int,
     command_id: int | None = None,
     command_created_ms: int | None = None,
+    expected_epoch_id: int | None = None,
 ) -> dict[str, Any]:
     if not _has_events(conn):
         send("ยังไม่ได้ตั้งต้น\nพิมพ์ p init")
@@ -1775,6 +1787,7 @@ def _handle_invite(
         now_ms=now_ms,
         command_id=command_id,
         command_created_ms=command_created_ms,
+        expected_epoch_id=expected_epoch_id,
     )
     if not out.get("ok"):
         send(thai_reason(str(out.get("reason") or "")))
@@ -1898,6 +1911,7 @@ def _handle_unbind(
     now_ms: int,
     command_id: int | None = None,
     command_created_ms: int | None = None,
+    expected_epoch_id: int | None = None,
 ) -> dict[str, Any]:
     row = _find_partner_by_name(conn, name)
     if row is None:
@@ -1920,6 +1934,7 @@ def _handle_unbind(
         now_ms=now_ms,
         command_id=command_id,
         command_created_ms=command_created_ms,
+        expected_epoch_id=expected_epoch_id,
     )
     if not unbound.get("ok"):
         reason = str(unbound.get("reason") or "")
@@ -2726,6 +2741,16 @@ def _command_before_cutover(conn: sqlite3.Connection, created_ms: int) -> bool:
     return command_before_cutover(conn, int(created_ms))
 
 
+def _latest_epoch_id(conn: sqlite3.Connection) -> int | None:
+    """Epoch id to capture before a stored command does any external read.
+
+    None means there was no epoch. A reset that commits later changes it.
+    """
+    from jarvise_assist.partner_epoch import latest_epoch_id
+
+    return latest_epoch_id(conn)
+
+
 def _mark_stale_claim(
     conn: sqlite3.Connection, row_id: int, now_ms: int, *, reason: str = "stale_epoch"
 ) -> None:
@@ -2825,8 +2850,12 @@ def _handle_web_gate_callback(
             edit(int(mid), _GATE_BAD_MSG, reply_markup={"inline_keyboard": []})
         logger.warning("partner web gate refused a stored command id=%s", row_id)
         return {"ok": False, "reason": "bad_cmd"}
-    if confirm is not None and _command_before_cutover(conn, int(row["created_ms"])):
-        return _refuse_stale_command(answer, edit, mid)
+    expected_epoch_id: int | None = None
+    if confirm is not None:
+        # Before the claim and before the handler's account read.
+        expected_epoch_id = _latest_epoch_id(conn)
+        if _command_before_cutover(conn, int(row["created_ms"])):
+            return _refuse_stale_command(answer, edit, mid)
     with transaction(conn):
         cur = conn.execute(
             """
@@ -2863,6 +2892,7 @@ def _handle_web_gate_callback(
         entered_by="web",
         command_created_ms=int(row["created_ms"]),
         command_id=row_id,
+        expected_epoch_id=expected_epoch_id,
     )
     if not result.get("ok"):
         reason = str(result.get("reason") or "")
@@ -2941,14 +2971,17 @@ def dispatch_admin_command(
     entered_by: str = "admin",
     command_created_ms: int | None = None,
     command_id: int | None = None,
+    expected_epoch_id: int | None | _EpochNotCaptured = _EPOCH_NOT_CAPTURED,
 ) -> dict[str, Any]:
     """Route one admin ``p`` command. Typed Telegram leaves ``entered_by`` as ``admin``.
 
     ``command_created_ms`` and ``command_id`` are set together only for a stored
-    web command. A command created before the latest cutover is refused here,
-    and the mutation checks the same cutover and the claimed row again inside
-    its own immediate transaction. Typed owner chat passes neither, so it is
-    unchanged. With no epoch the cutover check is a no-op.
+    web command. The gate passes the epoch id it captured before the claim.
+    Omitting it captures the id here, still before any external read. The
+    mutation requires that id, the cutover, and the claimed row inside its own
+    immediate transaction. Typed owner chat passes neither id, so it is
+    unchanged. With no epoch the captured id is None and stays a no-op until a
+    reset inserts one.
     """
     with bind_partner_conn(conn):
         return _dispatch_admin_command(
@@ -2961,18 +2994,28 @@ def dispatch_admin_command(
             entered_by=entered_by,
             command_created_ms=command_created_ms,
             command_id=command_id,
+            expected_epoch_id=expected_epoch_id,
         )
 
 
-def _stored_command_kwargs(command_id: int | None, command_created_ms: int | None) -> dict[str, int | None]:
+def _stored_command_kwargs(
+    command_id: int | None,
+    command_created_ms: int | None,
+    expected_epoch_id: int | None,
+) -> dict[str, int | None]:
     """Pass a stored claim into a mutation only when the gate supplied its row id.
 
     A creation time without a row id is the dispatch-level stale check. The
-    mutation must not treat that pair as a stored command.
+    mutation must not treat that pair as a stored command. ``expected_epoch_id``
+    may be None: that is the captured identity when there was no epoch.
     """
     if command_id is None:
         return {"command_id": None, "command_created_ms": None}
-    return {"command_id": int(command_id), "command_created_ms": command_created_ms}
+    return {
+        "command_id": int(command_id),
+        "command_created_ms": command_created_ms,
+        "expected_epoch_id": expected_epoch_id,
+    }
 
 
 def _dispatch_admin_command(
@@ -2986,8 +3029,17 @@ def _dispatch_admin_command(
     entered_by: str = "admin",
     command_created_ms: int | None = None,
     command_id: int | None = None,
+    expected_epoch_id: int | None | _EpochNotCaptured = _EPOCH_NOT_CAPTURED,
 ) -> dict[str, Any]:
     try:
+        # Capture before the cutover read's callers do any external work. A
+        # value passed in was captured even earlier, before the claim.
+        epoch_for_write: int | None = None
+        if command_id is not None:
+            if isinstance(expected_epoch_id, _EpochNotCaptured):
+                epoch_for_write = _latest_epoch_id(conn)
+            else:
+                epoch_for_write = expected_epoch_id
         if command_created_ms is not None and _command_before_cutover(conn, int(command_created_ms)):
             return {"ok": False, "reason": "stale_epoch"}
         raw = text or ""
@@ -3018,7 +3070,7 @@ def _dispatch_admin_command(
                 str(parsed["name"]),
                 send=send,
                 now_ms=now_ms,
-                **_stored_command_kwargs(command_id, command_created_ms),
+                **_stored_command_kwargs(command_id, command_created_ms, epoch_for_write),
             )
         if cmd == "dep":
             return _handle_dep(
@@ -3038,7 +3090,7 @@ def _dispatch_admin_command(
                 send=send,
                 futures=futures,
                 now_ms=now_ms,
-                **_stored_command_kwargs(command_id, command_created_ms),
+                **_stored_command_kwargs(command_id, command_created_ms, epoch_for_write),
             )
         if cmd == "invite":
             return _handle_invite(
@@ -3046,7 +3098,7 @@ def _dispatch_admin_command(
                 str(parsed["name"]),
                 send=send,
                 now_ms=now_ms,
-                **_stored_command_kwargs(command_id, command_created_ms),
+                **_stored_command_kwargs(command_id, command_created_ms, epoch_for_write),
             )
         if cmd == "unbind":
             return _handle_unbind(
@@ -3054,7 +3106,7 @@ def _dispatch_admin_command(
                 str(parsed["name"]),
                 send=send,
                 now_ms=now_ms,
-                **_stored_command_kwargs(command_id, command_created_ms),
+                **_stored_command_kwargs(command_id, command_created_ms, epoch_for_write),
             )
         if cmd == "cv":
             return _handle_cv_wd_close(
@@ -3524,6 +3576,8 @@ def _handle_setting_callback(
         if mid is not None:
             edit(int(mid), "ยกเลิกแล้ว", reply_markup={"inline_keyboard": []})
         return {"ok": True, "cmd": f"{want}_cancel"}
+    # Before the fee path's transfer guard and account read, and before the limit claim.
+    expected_epoch_id = _latest_epoch_id(conn)
     if _command_before_cutover(conn, int(row["created_ms"])):
         return _refuse_stale_command(answer, edit, mid)
     parsed = parse_partner_command(str(row["cmd_text"] or ""))
@@ -3538,9 +3592,16 @@ def _handle_setting_callback(
             now_ms=now_ms,
             kind=str(parsed["kind"]),
             new_value=str(parsed["value"]),
+            expected_epoch_id=expected_epoch_id,
         )
         if not result.get("ok"):
-            answer(_GATE_CLOSED_MSG if result.get("reason") == "closed" else "ทำไม่สำเร็จ — ยังไม่บันทึกอะไร")
+            reason = str(result.get("reason") or "")
+            if reason == "closed":
+                answer(_GATE_CLOSED_MSG)
+            elif reason == "stale_epoch":
+                answer(thai_reason("stale_epoch"))
+            else:
+                answer("ทำไม่สำเร็จ — ยังไม่บันทึกอะไร")
             return result
         answer()
         if mid is not None:
@@ -3586,6 +3647,7 @@ def _handle_setting_callback(
         mode=str(parsed["mode"]),
         partner_id=partner_id,
         new_bps=parsed.get("bps"),
+        expected_epoch_id=expected_epoch_id,
     )
     if not result.get("ok"):
         if result.get("reason") == "closed":
