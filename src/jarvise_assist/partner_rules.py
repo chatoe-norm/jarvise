@@ -31,14 +31,28 @@ class Block:
 
 def joined_at_ms(conn: sqlite3.Connection, partner_id: str) -> int | None:
     """First confirmed deposit event time, or None when the partner has never deposited."""
-    row = conn.execute(
-        """
-        SELECT MIN(created_at_ms) AS m
-        FROM partner_event
-        WHERE partner_id = ? AND kind = 'deposit'
-        """,
-        (str(partner_id),),
-    ).fetchone()
+    from jarvise_assist.partner_epoch import join_event_floor
+
+    pid = str(partner_id)
+    floor = join_event_floor(conn)
+    if floor is None:
+        row = conn.execute(
+            """
+            SELECT MIN(created_at_ms) AS m
+            FROM partner_event -- partner-event: all-history
+            WHERE partner_id = ? AND kind = 'deposit'
+            """,
+            (pid,),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            """
+            SELECT MIN(created_at_ms) AS m
+            FROM partner_event -- partner-event: floor
+            WHERE partner_id = ? AND kind = 'deposit' AND rowid > ?
+            """,
+            (pid, floor),
+        ).fetchone()
     if row is None or row["m"] is None:
         return None
     return int(row["m"])

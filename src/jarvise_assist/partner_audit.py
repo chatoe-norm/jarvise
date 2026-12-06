@@ -182,12 +182,11 @@ def _csv_text(value: str) -> str:
     return value
 
 
-def ledger_start_ms(conn: sqlite3.Connection) -> int | None:
-    """Created_at_ms of the first partner_event (p init), or None if not initialized."""
+def _first_event_ms(conn: sqlite3.Connection) -> int | None:
     row = conn.execute(
         """
         SELECT created_at_ms
-        FROM partner_event
+        FROM partner_event -- partner-event: all-history
         ORDER BY created_at_ms ASC, rowid ASC
         LIMIT 1
         """
@@ -197,18 +196,70 @@ def ledger_start_ms(conn: sqlite3.Connection) -> int | None:
     return int(row["created_at_ms"] if hasattr(row, "keys") else row[0])
 
 
+def _widen_fetch_for_epoch(conn: sqlite3.Connection, fetch_from: int) -> int:
+    """With an epoch, still fetch from the first event so pre-cutover transfers count as pre_init.
+
+    Without an epoch this returns ``fetch_from`` unchanged.
+    """
+    from jarvise_assist.partner_epoch import epoch_start_ms
+
+    if epoch_start_ms(conn) is None:
+        return int(fetch_from)
+    first = _first_event_ms(conn)
+    if first is None:
+        return int(fetch_from)
+    return min(int(fetch_from), int(first))
+
+
+def ledger_start_ms(conn: sqlite3.Connection) -> int | None:
+    """Start of the cash window: max(first event, epoch cutover).
+
+    With no epoch this is the first event's created_at_ms, same as before.
+    """
+    from jarvise_assist.partner_epoch import epoch_start_ms
+
+    first = _first_event_ms(conn)
+    cutover = epoch_start_ms(conn)
+    if first is None:
+        return cutover
+    if cutover is None:
+        return first
+    return max(first, cutover)
+
+
 def _init_event_id(conn: sqlite3.Connection) -> str | None:
-    row = conn.execute(
+    """Opening deposit exempt from cash matching.
+
+    With no epoch this is the first event, same as before.
+    With an epoch, only a non-seed event at or before the cutover floor can be
+    that opening deposit. A reset that starts an empty ledger has none, so the
+    first ordinary deposit after the reset stays in the match.
+    """
+    from jarvise_assist.partner_epoch import (
+        epoch_start_ms,
+        event_floor_rowid,
+        retire_event_ids,
+        seed_event_ids,
+    )
+
+    skip = seed_event_ids(conn) | retire_event_ids(conn)
+    floor = event_floor_rowid(conn) if epoch_start_ms(conn) is not None else None
+    rows = conn.execute(
         """
-        SELECT id
-        FROM partner_event
+        SELECT id, rowid
+        FROM partner_event -- partner-event: all-history
         ORDER BY created_at_ms ASC, rowid ASC
-        LIMIT 1
         """
-    ).fetchone()
-    if row is None:
-        return None
-    return str(row["id"] if hasattr(row, "keys") else row[0])
+    ).fetchall()
+    for row in rows:
+        eid = str(row["id"] if hasattr(row, "keys") else row[0])
+        rid = int(row["rowid"] if hasattr(row, "keys") else row[1])
+        if eid in skip:
+            continue
+        if floor is not None and rid > floor:
+            continue
+        return eid
+    return None
 
 
 def fetch_transfers(
@@ -305,23 +356,30 @@ def fetch_transfers(
 
 def ledger_cash(conn: sqlite3.Connection, from_ms: int, now_ms: int) -> list[LedgerCash]:
     """SELECT-only cash flows used for matching. Never writes."""
+    from jarvise_assist.partner_epoch import event_floor_rowid, retire_event_ids, seed_event_ids
+
     init_id = _init_event_id(conn)
+    skip_ids = seed_event_ids(conn) | retire_event_ids(conn)
+    if init_id is not None:
+        skip_ids.add(init_id)
+    floor = event_floor_rowid(conn)
     items: list[LedgerCash] = []
     dep_rows = conn.execute(
         """
         SELECT e.id, e.created_at_ms, e.cash_micro, p.name AS partner_name
-        FROM partner_event e
+        FROM partner_event e -- partner-event: floor
         JOIN partner p ON p.id = e.partner_id
         WHERE e.kind = 'deposit'
           AND e.created_at_ms >= ?
           AND e.created_at_ms <= ?
+          AND e.rowid > ?
         ORDER BY e.created_at_ms ASC, e.rowid ASC
         """,
-        (int(from_ms), int(now_ms)),
+        (int(from_ms), int(now_ms), floor),
     ).fetchall()
     for row in dep_rows:
         eid = str(row["id"])
-        if init_id is not None and eid == init_id:
+        if eid in skip_ids:
             continue
         amount = usdt_from_micro(int(row["cash_micro"]))
         if amount <= 0:
@@ -357,9 +415,15 @@ def ledger_cash(conn: sqlite3.Connection, from_ms: int, now_ms: int) -> list[Led
             OR (r.decided_at_ms IS NOT NULL AND r.decided_at_ms >= ? AND r.decided_at_ms <= ?)
             OR (r.paid_at_ms IS NOT NULL AND r.paid_at_ms >= ? AND r.paid_at_ms <= ?)
           )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM partner_event pe -- partner-event: floor
+            WHERE pe.request_id = r.id
+              AND pe.rowid <= ?
+          )
         ORDER BY r.decided_at_ms ASC, r.id ASC
         """,
-        (int(from_ms), int(now_ms), int(from_ms), int(now_ms)),
+        (int(from_ms), int(now_ms), int(from_ms), int(now_ms), floor),
     ).fetchall()
     for row in pay_rows:
         decided = row["decided_at_ms"]
@@ -392,16 +456,19 @@ def ledger_cash(conn: sqlite3.Connection, from_ms: int, now_ms: int) -> list[Led
         SELECT e.id, e.kind, e.cash_micro,
                COALESCE(e.effective_at_ms, e.created_at_ms) AS t_ref,
                p.name AS partner_name
-        FROM partner_event e
+        FROM partner_event e -- partner-event: floor
         JOIN partner p ON p.id = e.partner_id
         WHERE e.kind IN ('owner_redeem', 'owner_deposit')
           AND COALESCE(e.effective_at_ms, e.created_at_ms) >= ?
           AND COALESCE(e.effective_at_ms, e.created_at_ms) <= ?
+          AND e.rowid > ?
         ORDER BY t_ref ASC, e.rowid ASC
         """,
-        (int(from_ms), int(now_ms)),
+        (int(from_ms), int(now_ms), floor),
     ).fetchall()
     for row in owner_rows:
+        if str(row["id"]) in skip_ids:
+            continue
         amount = abs(usdt_from_micro(int(row["cash_micro"])))
         if amount == 0:
             continue
@@ -963,7 +1030,10 @@ def run_partner_audit_job(
     alert_sent = False
 
     items = ledger_cash(conn, pad_from, int(now_ms))
-    fetch_from = _fetch_from_ms(items, pad_from=pad_from, report_start=report_start, ledger_start=start)
+    fetch_from = _widen_fetch_for_epoch(
+        conn,
+        _fetch_from_ms(items, pad_from=pad_from, report_start=report_start, ledger_start=start),
+    )
     fetched = fetch_transfers(client, fetch_from, int(now_ms), now_ms=int(now_ms))
     if fetched.status != "ok":
         from jarvise_assist.partner_json_store import locked_json_update
@@ -1101,7 +1171,10 @@ def audit_report(
             report_start_ms=report_start,
         )
     items = ledger_cash(conn, pad_from, int(now_ms))
-    fetch_from = _fetch_from_ms(items, pad_from=pad_from, report_start=report_start, ledger_start=start)
+    fetch_from = _widen_fetch_for_epoch(
+        conn,
+        _fetch_from_ms(items, pad_from=pad_from, report_start=report_start, ledger_start=start),
+    )
     fetched = fetch_transfers(client, fetch_from, int(now_ms), now_ms=int(now_ms))
     if fetched.status != "ok":
         return AuditResult(
@@ -1312,14 +1385,20 @@ def export_events_csv(conn: sqlite3.Connection, path: Path) -> None:
         "actor",
         "note",
     ]
+    from jarvise_assist.partner_epoch import epoch_start_ms, event_floor_rowid
+
+    has_epoch = epoch_start_ms(conn) is not None
+    if has_epoch:
+        headers.append("epoch")
+    floor = event_floor_rowid(conn)
     rows = conn.execute(
         """
-        SELECT e.id, e.created_at_ms, e.kind, e.units_delta_e8, e.units_after_e8,
-               e.cost_delta_micro, e.cost_after_micro, e.cash_micro, e.fee_micro,
-               e.nav, e.account_value_micro, e.request_id, e.actor, e.note,
+        SELECT e.rowid AS event_rowid, e.id, e.created_at_ms, e.kind, e.units_delta_e8,
+               e.units_after_e8, e.cost_delta_micro, e.cost_after_micro, e.cash_micro,
+               e.fee_micro, e.nav, e.account_value_micro, e.request_id, e.actor, e.note,
                p.name AS partner_name, p.is_admin,
                r.payout_state, r.payout_micro, r.paid_at_ms
-        FROM partner_event e
+        FROM partner_event e -- partner-event: all-history
         JOIN partner p ON p.id = e.partner_id
         LEFT JOIN partner_request r ON r.id = e.request_id
         ORDER BY e.created_at_ms ASC, e.rowid ASC
@@ -1334,27 +1413,28 @@ def export_events_csv(conn: sqlite3.Connection, path: Path) -> None:
             paid_at = row["paid_at_ms"]
             note = str(row["note"] or "")
             name = str(row["partner_name"] or "")
-            writer.writerow(
-                [
-                    str(row["id"]),
-                    _fmt_utc(created),
-                    datetime.fromtimestamp(created / 1000.0, tz=BANGKOK).strftime("%Y-%m-%d %H:%M:%S"),
-                    _csv_text(name),
-                    int(row["is_admin"]),
-                    str(row["kind"]),
-                    str(units_from_e8(int(row["units_delta_e8"]))),
-                    str(units_from_e8(int(row["units_after_e8"]))),
-                    str(usdt_from_micro(int(row["cost_delta_micro"]))),
-                    str(usdt_from_micro(int(row["cost_after_micro"]))),
-                    str(usdt_from_micro(int(row["cash_micro"]))),
-                    str(usdt_from_micro(int(row["fee_micro"]))),
-                    str(row["nav"]),
-                    str(usdt_from_micro(int(row["account_value_micro"]))),
-                    str(row["request_id"] or ""),
-                    str(row["payout_state"] or ""),
-                    str(usdt_from_micro(int(payout_micro))) if payout_micro is not None else "",
-                    _fmt_utc(int(paid_at) if paid_at is not None else None),
-                    str(row["actor"] or ""),
-                    _csv_text(note),
-                ]
-            )
+            csv_row = [
+                str(row["id"]),
+                _fmt_utc(created),
+                datetime.fromtimestamp(created / 1000.0, tz=BANGKOK).strftime("%Y-%m-%d %H:%M:%S"),
+                _csv_text(name),
+                int(row["is_admin"]),
+                str(row["kind"]),
+                str(units_from_e8(int(row["units_delta_e8"]))),
+                str(units_from_e8(int(row["units_after_e8"]))),
+                str(usdt_from_micro(int(row["cost_delta_micro"]))),
+                str(usdt_from_micro(int(row["cost_after_micro"]))),
+                str(usdt_from_micro(int(row["cash_micro"]))),
+                str(usdt_from_micro(int(row["fee_micro"]))),
+                str(row["nav"]),
+                str(usdt_from_micro(int(row["account_value_micro"]))),
+                str(row["request_id"] or ""),
+                str(row["payout_state"] or ""),
+                str(usdt_from_micro(int(payout_micro))) if payout_micro is not None else "",
+                _fmt_utc(int(paid_at) if paid_at is not None else None),
+                str(row["actor"] or ""),
+                _csv_text(note),
+            ]
+            if has_epoch:
+                csv_row.append(1 if int(row["event_rowid"]) > floor else 0)
+            writer.writerow(csv_row)

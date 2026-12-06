@@ -133,6 +133,10 @@ def preview_owner_tx(conn: sqlite3.Connection, params: dict[str, Any], *, now_ms
     out = _base(params, "dry-run")
     if _already_booked(conn, params["tran_id"]):
         return _pub({**out, "ok": False, "reason": CONFLICT})
+    from jarvise_assist.partner_epoch import transfer_before_epoch
+
+    if transfer_before_epoch(conn, int(params["effective_at_ms"])):
+        return _pub({**out, "ok": False, "reason": "transfer_before_epoch"})
     late = ps.owner_events_after(conn, params["effective_at_ms"], historical=True)
     if late is not None:
         return _pub({**out, "ok": False, "reason": late})
@@ -154,6 +158,10 @@ def apply_owner_tx(conn: sqlite3.Connection, params: dict[str, Any], *, now_ms: 
     if _already_booked(conn, params["tran_id"]):
         return _pub({**out, "ok": False, "reason": CONFLICT})
     # Same order as the dry-run; the store re-checks inside its transaction.
+    from jarvise_assist.partner_epoch import transfer_before_epoch
+
+    if transfer_before_epoch(conn, int(params["effective_at_ms"])):
+        return _pub({**out, "ok": False, "reason": "transfer_before_epoch"})
     late = ps.owner_events_after(conn, params["effective_at_ms"], historical=True)
     if late is not None:
         return _pub({**out, "ok": False, "reason": late})

@@ -414,6 +414,9 @@ def test_web_and_worker_env_unchanged() -> None:
                 "HERMES_STOP_LIQ_",
                 "HERMES_NIGHT_",
                 "Account-snapshot reader.",
+                "JARVISE_PARTNER_RESET_",
+                "JARVISE_PARTNER_RETIRE_",
+                "Partner ledger epoch reset.",
             )
         )
     )

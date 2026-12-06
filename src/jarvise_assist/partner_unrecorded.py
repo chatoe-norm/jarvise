@@ -156,7 +156,7 @@ def ledger_cache_key(conn: sqlite3.Connection) -> tuple[str, int, int, int]:
     db_file = _db_file(conn)
     units = ps.units_to_e8(ps.total_units(conn))
     due = ps.usdt_to_micro(ps.payouts_due_total(conn))
-    row = conn.execute("SELECT MAX(rowid) AS r FROM partner_event").fetchone()
+    row = conn.execute("SELECT MAX(rowid) AS r FROM partner_event -- partner-event: all-history").fetchone()
     latest = int(row["r"] or 0) if row is not None else 0
     return (db_file, int(units), int(due), latest)
 
