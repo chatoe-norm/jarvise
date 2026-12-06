@@ -124,6 +124,8 @@ def _username_rate_ok(key: str, *, limit: int, window_ms: int, now_ms: int) -> b
 def _username_error(exc: uname.UsernameError) -> JSONResponse:
     status = {"taken": 409, "not_allowed": 403, "not_found": 404}.get(exc.code, 400)
     body: dict[str, Any] = {"ok": False, "error": exc.code, "reason": exc.code}
+    if exc.code == "invalid_chars":
+        body["message"] = uname.INVALID_CHARS_TH
     if exc.cooldown_until_ms is not None:
         body["cooldown_until_ms"] = exc.cooldown_until_ms
     return _json(body, status_code=status)
@@ -665,16 +667,10 @@ async def partner_set_username(request: Request) -> JSONResponse:
         try:
             body = await request.json()
         except Exception:  # noqa: BLE001
-            return _json(
-                {"ok": False, "error": "invalid_chars", "reason": "invalid_chars"},
-                status_code=400,
-            )
+            return _username_error(uname.UsernameError("invalid_chars"))
         raw = body.get("username") if isinstance(body, dict) else None
         if not isinstance(raw, str):
-            return _json(
-                {"ok": False, "error": "invalid_chars", "reason": "invalid_chars"},
-                status_code=400,
-            )
+            return _username_error(uname.UsernameError("invalid_chars"))
         try:
             result = uname.set_username(
                 conn,

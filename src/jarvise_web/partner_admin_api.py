@@ -337,6 +337,8 @@ def _username_http(exc: uname.UsernameError) -> HTTPException:
     if exc.code == "not_found":
         code = status.HTTP_404_NOT_FOUND
     detail: dict[str, Any] = {"ok": False, "error": exc.code}
+    if exc.code == "invalid_chars":
+        detail["message"] = uname.INVALID_CHARS_TH
     if exc.cooldown_until_ms is not None:
         detail["cooldown_until_ms"] = exc.cooldown_until_ms
     return HTTPException(status_code=code, detail=detail)

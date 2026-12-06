@@ -782,7 +782,7 @@ function approvalBadge(status: string): { label: string; variant: "ok" | "danger
 
 const USERNAME_ADMIN_TH: Record<string, string> = {
   invalid_length: "ความยาวชื่อไม่ถูกต้อง",
-  invalid_chars: "ต้องมีตัวอักษร ตัวเลข หรือพยัญชนะไทยอย่างน้อย 1 ตัว ใช้ได้ A–Z, 0–9, _ . - และภาษาไทย",
+  invalid_chars: "ใช้ได้เฉพาะตัวอักษรภาษาอังกฤษ (A-Z, a-z) และตัวเลข (0-9) เท่านั้น",
   reserved: "ชื่อนี้สงวนไว้",
   taken: "ชื่อนี้ถูกใช้แล้ว",
   unchanged: "ชื่อนี้เป็นชื่อปัจจุบันอยู่แล้ว เปลี่ยนเฉพาะตัวพิมพ์ไม่นับเป็นชื่อใหม่",

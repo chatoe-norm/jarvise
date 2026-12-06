@@ -124,16 +124,33 @@ def test_validation_table(
     pid, _token = _seed(conn, "line-aaaaaaaa", now_ms=NOW + 1)
     monkeypatch.setenv("JARVISE_PARTNER_USERNAME_CHARSET", "A-Z]")
     caplog.set_level(logging.WARNING)
-    thai = _set(conn, pid, "ทดสอบ", now_ms=NOW + 2)
-    assert thai.new_name == "ทดสอบ"
-    assert "not a usable character class" in caplog.text
     assert uname.charset_body() == uname.DEFAULT_CHARSET
+    assert "not a usable character class" in caplog.text
+    _raises(conn, pid, "ทดสอบ", "invalid_chars", now_ms=NOW + 2)
+    assert _set(conn, pid, "Chana", now_ms=NOW + 2).new_name == "Chana"
+    _raises(conn, pid, "chana", "unchanged", now_ms=NOW + 4)
+    _raises(conn, pid, "  chana  ", "unchanged", now_ms=NOW + 4)
 
     other, _token = _seed(conn, "line-bbbbbbbb", now_ms=NOW + 3)
+    fullwidth_admin = _fullwidth_ascii("admin")
+    assert ps.name_key(fullwidth_admin) == "admin"
     cases = [
         ("ab", "invalid_length"),
         ("a" * 25, "invalid_length"),
         ("bad name", "invalid_chars"),
+        ("a.b", "invalid_chars"),
+        ("a_b", "invalid_chars"),
+        ("a-b", "invalid_chars"),
+        ("a b", "invalid_chars"),
+        ("😀", "invalid_chars"),
+        ("ทดสอบ", "invalid_chars"),
+        ("ชนา", "invalid_chars"),
+        ("่่่", "invalid_chars"),
+        ("...", "invalid_chars"),
+        ("_-_", "invalid_chars"),
+        ("ก__", "invalid_chars"),
+        ("ﬁle", "invalid_chars"),
+        (fullwidth_admin, "invalid_chars"),
         ("Admin", "reserved"),
         ("default", "reserved"),
         ("Default", "reserved"),
@@ -143,11 +160,18 @@ def test_validation_table(
         ("pt_abc", "reserved"),
         ("PT_abc", "reserved"),
         ("toto", "taken"),
+        ("ToTo", "taken"),
+        ("TOTO", "taken"),
     ]
     for name, code in cases:
         _raises(conn, other, name, code, now_ms=NOW + 4)
-    _raises(conn, pid, "ทดสอบ", "unchanged", now_ms=NOW + 4)
-    assert ps.get_partner(conn, other)["name"] == "line-bbbbbbbb"
+    assert _set(conn, other, "toto99", now_ms=NOW + 5).new_name == "toto99"
+    third, _token = _seed(conn, "line-ccccccc1", now_ms=NOW + 6)
+    _raises(conn, third, "Toto99", "taken", now_ms=NOW + 7)
+    assert _set(conn, third, "ABC123", now_ms=NOW + 8).new_name == "ABC123"
+    fourth, _token = _seed(conn, "line-ccccccc2", now_ms=NOW + 9)
+    assert _set(conn, fourth, "  Nicha  ", now_ms=NOW + 10).new_name == "Nicha"
+    assert ps.get_partner(conn, other)["name"] == "toto99"
     assert ps.get_partner(conn, closed_id)["name"] == "ToTo"
     conn.close()
 
@@ -157,7 +181,12 @@ def _fullwidth_ascii(text: str) -> str:
 
 
 def test_retire_suffix_is_reserved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Names that end in the retire suffix are reserved. A name that only contains the word is not."""
+    """The default suffix is ``-closed``.
+
+    A hyphen cannot pass the fixed ASCII rule, and the charset env cannot widen
+    the rule to allow one, so those names are ``invalid_chars`` before the
+    suffix check. An ASCII suffix still reserves names that end with it.
+    """
     suffix_env = uname.RETIRE_SUFFIX_ENV
     monkeypatch.delenv(suffix_env, raising=False)
     conn = _db(tmp_path)
@@ -169,51 +198,49 @@ def test_retire_suffix_is_reserved(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     fullwidth = _fullwidth_ascii("ToTo-closed")
     assert ps.name_key(fullwidth) == "toto-closed"
     for name in ("ToTo-closed", "toto-CLOSED", fullwidth):
-        _raises(conn, partner, name, "reserved")
-        _raises(conn, admin_row, name, "reserved", source="admin", actor="owner")
+        _raises(conn, partner, name, "invalid_chars")
+        _raises(conn, admin_row, name, "invalid_chars", source="admin", actor="owner")
     assert _set(conn, partner, "closedtoto").new_name == "closedtoto"
     assert _set(conn, admin_row, "closedtoto2", source="admin", actor="owner").new_name == "closedtoto2"
 
-    monkeypatch.setenv(suffix_env, "-old")
+    monkeypatch.setenv(suffix_env, "zz")
     overridden, _token = _seed(conn, "line-retire0003", now_ms=NOW + 3)
-    _raises(conn, overridden, "ToTo-old", "reserved")
-    _raises(conn, overridden, "toto-OLD", "reserved", source="admin", actor="owner")
-    assert _set(conn, overridden, "toto-closed", source="admin", actor="owner").new_name == "toto-closed"
-    partner_old, _token = _seed(conn, "line-retire0004", now_ms=NOW + 4)
-    _raises(conn, partner_old, "Mali-old", "reserved")
-    assert _set(conn, partner_old, "mali-closed").new_name == "mali-closed"
+    _raises(conn, overridden, "HelloZZ", "reserved")
+    _raises(conn, overridden, "hellozz", "reserved", source="admin", actor="owner")
+    contained, _token = _seed(conn, "line-retire0004", now_ms=NOW + 4)
+    assert _set(conn, contained, "zzHello").new_name == "zzHello"
+    assert _set(conn, overridden, "TotoClosed", source="admin", actor="owner").new_name == "TotoClosed"
 
     monkeypatch.setenv(suffix_env, "")
     assert uname.retire_name_suffix() == uname.RETIRE_SUFFIX_DEFAULT
     monkeypatch.setenv(suffix_env, "   ")
     assert uname.retire_name_suffix() == uname.RETIRE_SUFFIX_DEFAULT
     blank, _token = _seed(conn, "line-retire0005", now_ms=NOW + 5)
-    _raises(conn, blank, "Nana-closed", "reserved")
-    _raises(conn, blank, "nana-CLOSED", "reserved", source="admin", actor="owner")
-    assert _set(conn, blank, "nana-old").new_name == "nana-old"
+    _raises(conn, blank, "Nana-closed", "invalid_chars")
+    _raises(conn, blank, "nana-CLOSED", "invalid_chars", source="admin", actor="owner")
+    monkeypatch.setenv(uname.CHARSET_ENV, r"A-Za-z0-9\-")
+    assert uname.charset_body() == "A-Za-z0-9"
+    assert uname._charset_pattern().fullmatch("Nana-closed") is None
+    _raises(conn, blank, "Nana-closed", "invalid_chars")
     conn.close()
 
 
-def test_charset_cannot_widen_past_command_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_charset_can_only_narrow_the_ascii_rule(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("JARVISE_PARTNER_USERNAME_CHARSET", r"A-Za-z0-9\s")
     conn = _db(tmp_path)
     pid, _token = _seed(conn, "line-shape0001")
-    assert uname._charset_pattern().fullmatch("a b")
+    assert uname.charset_body() == uname.DEFAULT_CHARSET
+    assert uname._charset_pattern().fullmatch("a b") is None
+    assert uname._charset_pattern().fullmatch("Chana")
     _raises(conn, pid, "a b", "invalid_chars")
-    assert ps.get_partner(conn, pid)["name"] == "line-shape0001"
-    conn.close()
-
-
-def test_blank_names_need_a_letter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_MAX_CHANGES", "3")
-    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_COOLDOWN_HOURS", "0")
-    conn = _db(tmp_path)
-    pid, _token = _seed(conn, "line-shape0002")
-    for blank in ("่่่", "...", "_-_"):
-        _raises(conn, pid, blank, "invalid_chars")
-    assert _set(conn, pid, "ก__", now_ms=NOW + 1).new_name == "ก__"
-    other, _token = _seed(conn, "line-shape0003", now_ms=NOW + 2)
-    assert _set(conn, other, "a..", now_ms=NOW + 3).new_name == "a.."
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_CHARSET", r"A-Za-z0-9_.\-")
+    assert uname.charset_body() == "A-Za-z0-9"
+    _raises(conn, pid, "a-b", "invalid_chars")
+    monkeypatch.setenv("JARVISE_PARTNER_USERNAME_CHARSET", "A-Z")
+    assert uname.charset_body() == "A-Z"
+    _raises(conn, pid, "abcde", "invalid_chars")
+    assert _set(conn, pid, "ABCDE").new_name == "ABCDE"
+    assert ps.get_partner(conn, pid)["name"] == "ABCDE"
     conn.close()
 
 
@@ -312,6 +339,9 @@ def test_admin_override_skips_budget_not_rules(tmp_path: Path, monkeypatch: pyte
     assert row["username_set_at_ms"] == NOW - 10
     assert ps.get_partner(conn, pid)["id"] == pid
     _raises(conn, pid, "bad name", "invalid_chars", source="admin", actor="owner")
+    _raises(conn, pid, "ทดสอบ", "invalid_chars", source="admin", actor="owner")
+    _raises(conn, pid, "a-b", "invalid_chars", source="admin", actor="owner")
+    _raises(conn, pid, _fullwidth_ascii("admin"), "invalid_chars", source="admin", actor="owner")
     _raises(conn, pid, "line-nope", "reserved", source="admin", actor="owner")
     _raises(conn, pid, "pt_nope", "reserved", source="admin", actor="owner")
     taken_id, _token = _seed(conn, "TakenName", now_ms=NOW + 2)
@@ -554,6 +584,8 @@ def test_partner_api_error_codes(client: TestClient, tmp_path: Path) -> None:
     samples = [
         ("x", 400, "invalid_length"),
         ("has space", 400, "invalid_chars"),
+        ("a-b", 400, "invalid_chars"),
+        ("ทดสอบ", 400, "invalid_chars"),
         ("support", 400, "reserved"),
         ("line-zzzz", 400, "reserved"),
         ("pt_zzzz", 400, "reserved"),
@@ -564,6 +596,8 @@ def test_partner_api_error_codes(client: TestClient, tmp_path: Path) -> None:
         resp = client.post("/api/partner/username", json={"username": name}, headers=_session(token))
         assert resp.status_code == status, name
         assert _err(resp) == code
+        if code == "invalid_chars":
+            assert resp.json()["message"] == uname.INVALID_CHARS_TH
     assert (
         client.post("/api/partner/username", json={"username": 1}, headers=_session(token)).status_code == 400
     )
@@ -589,7 +623,7 @@ def test_partner_username_rate_limit(
     assert other.json()["username"] == "OtherOk"
 
 
-def test_partner_api_cooldown_and_fullwidth_reserved(
+def test_partner_api_cooldown_and_fullwidth_chars(
     client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("JARVISE_PARTNER_USERNAME_MAX_CHANGES", "3")
@@ -605,13 +639,14 @@ def test_partner_api_cooldown_and_fullwidth_reserved(
     assert cooled.json()["cooldown_until_ms"] == now + 10 * HOUR_MS
     fullwidth_admin = "\uff41\uff44\uff4d\uff49\uff4e"
     assert ps.name_key(fullwidth_admin) == "admin"
-    reserved = client.post(
+    rejected = client.post(
         "/api/partner/username",
         json={"username": fullwidth_admin},
         headers=_session(token2),
     )
-    assert reserved.status_code == 400
-    assert _err(reserved) == "reserved"
+    assert rejected.status_code == 400
+    assert _err(rejected) == "invalid_chars"
+    assert rejected.json()["message"] == uname.INVALID_CHARS_TH
 
 
 def test_admin_username_requires_basic_and_same_origin(client: TestClient, tmp_path: Path) -> None:
@@ -641,6 +676,10 @@ def test_admin_username_requires_basic_and_same_origin(client: TestClient, tmp_p
     bad = client.post(url, json={"username": "pt_nope"}, headers=_auth_headers())
     assert bad.status_code == 400
     assert _err(bad) == "reserved"
+    chars = client.post(url, json={"username": "a-b"}, headers=_auth_headers())
+    assert chars.status_code == 400
+    assert _err(chars) == "invalid_chars"
+    assert chars.json()["detail"]["message"] == uname.INVALID_CHARS_TH
     missing_partner = client.post(
         "/api/owner/partner/web-accounts/pt_missing/username",
         json={"username": "Nope"},
@@ -715,6 +754,35 @@ def test_blank_username_env_keeps_code_defaults(monkeypatch: pytest.MonkeyPatch)
     assert uname.reserved_keys() == frozenset(
         ps.name_key(part) for part in uname.DEFAULT_RESERVED.split(",") if ps.name_key(part)
     )
+
+
+def test_signup_collision_keeps_the_suffixed_system_label(tmp_path: Path) -> None:
+    """Signup, ``create_partner``, and ``p add`` do not use the self-set ASCII rule."""
+    conn = _db(tmp_path)
+    live, _token = _seed(conn, "bob")
+    out = _signup(conn, "bob@example.invalid", NOW + 1)
+    assert out["ok"] is True
+    newbie = ps.get_partner(conn, str(out["partner_id"]))
+    assert newbie is not None
+    assert str(newbie["name"]) == "bob-2"
+    shown = conn.execute(
+        "SELECT display_name FROM partner_web_account WHERE partner_id = ?",
+        (out["partner_id"],),
+    ).fetchone()
+    assert str(shown["display_name"]) == "bob-2"
+    _raises(conn, live, "bob-2", "invalid_chars")
+
+    line = ps.create_partner(conn, name="line-abcd1234", now_ms=NOW + 2)
+    assert line["ok"] is True
+    retired = ps.create_partner(conn, name="Kept-closed", now_ms=NOW + 3)
+    assert retired["ok"] is True
+    _mark_started(conn, live, NOW + 3)
+    sent, send = _send()
+    added = pa.dispatch_admin_command(conn, "p add Mali-2", send=send, futures=object(), now_ms=NOW + 4)
+    assert added["ok"] is True
+    assert "เพิ่ม Mali-2 แล้ว" in sent[-1]
+    assert "Mali-2" in {str(row["name"]) for row in ps.list_partners(conn)}
+    conn.close()
 
 
 def test_signup_during_hold_gets_a_different_name(tmp_path: Path) -> None:

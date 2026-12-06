@@ -25,6 +25,7 @@ import { BANK_OPTIONS, buildKycFormText } from "./banks";
 import { MAX_DEPOSIT_THB_DEFAULT, canonicalThb } from "./depositAmount";
 import { PRIVACY_BODY, TERMS_BODY } from "./legal";
 import { cooldownRefreshDelay } from "./usernameCooldown";
+import { USERNAME_INVALID_CHARS_TH, usernameCharsetOk, usernameHint } from "./usernameRule";
 import {
   PROMPTPAY_PHONE_DISPLAY,
   promptpayQrSvg,
@@ -53,7 +54,7 @@ const DEPOSIT_ERR_TH: Record<string, string> = {
 
 const USERNAME_ERR_TH: Record<string, string> = {
   invalid_length: "ความยาวชื่อไม่ถูกต้อง",
-  invalid_chars: "ต้องมีตัวอักษร ตัวเลข หรือพยัญชนะไทยอย่างน้อย 1 ตัว ใช้ได้ A–Z, 0–9, _ . - และภาษาไทย",
+  invalid_chars: USERNAME_INVALID_CHARS_TH,
   reserved: "ชื่อนี้สงวนไว้",
   taken: "ชื่อนี้ถูกใช้แล้ว",
   unchanged: "ชื่อนี้เป็นชื่อปัจจุบันอยู่แล้ว เปลี่ยนเฉพาะตัวพิมพ์ไม่นับเป็นชื่อใหม่",
@@ -133,14 +134,14 @@ function UsernameEditor({
         id="partner-username"
         value={value}
         maxLength={status.max_len}
+        inputMode="text"
         autoComplete="off"
         autoCapitalize="none"
+        autoCorrect="off"
         spellCheck={false}
         onChange={(event) => setValue(event.target.value)}
       />
-      <p className="muted">
-        {status.min_len}–{status.max_len} ตัวอักษร
-      </p>
+      <p className="muted">{usernameHint(status.min_len, status.max_len)}</p>
       <p className="muted">เปลี่ยนเฉพาะตัวพิมพ์ใหญ่-เล็กไม่นับเป็นชื่อใหม่</p>
       {status.remaining === 1 ? <p className="muted">ตั้งได้ครั้งเดียว</p> : null}
       <button className="primary" type="submit" disabled={busy}>
@@ -614,6 +615,11 @@ function Dashboard() {
   }
 
   async function onSaveUsername(name: string): Promise<boolean> {
+    if (name.trim() && !usernameCharsetOk(name)) {
+      setError(USERNAME_INVALID_CHARS_TH);
+      setMessage(null);
+      return false;
+    }
     setBusySafe(true);
     setError(null);
     setMessage(null);

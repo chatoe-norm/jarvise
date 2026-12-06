@@ -3,6 +3,10 @@
 The stable identity is ``partner.id``. ``partner.name`` and
 ``partner_web_account.display_name`` move together. The initial ``line-xxx``
 label does not increment ``username_change_count``.
+
+A self-set or admin name must match ``^[A-Za-z0-9]+$`` on the trimmed text.
+``name_key`` (NFKC + casefold) is for uniqueness, the reserved list, the
+release hold, and the retire suffix. System labels do not use this rule.
 """
 
 from __future__ import annotations
@@ -11,12 +15,10 @@ import logging
 import os
 import re
 import sqlite3
-import unicodedata
 from dataclasses import dataclass
 from typing import Any, Final
 
 from jarvise_assist import partner_store as ps
-from jarvise_assist.partner_admin import _NAME_RE as _COMMAND_NAME_RE
 from jarvise_assist.partner_owner_settings import DAY_MS, HOUR_MS, bounded_int_env
 from jarvise_ingest.db import transaction
 
@@ -32,8 +34,12 @@ MAX_LEN_DEFAULT: Final = 24
 MAX_LEN_HI: Final = 24
 
 CHARSET_ENV: Final = "JARVISE_PARTNER_USERNAME_CHARSET"
-DEFAULT_CHARSET: Final = r"A-Za-z0-9_.\-\u0E00-\u0E7F"
+# Fixed rule. The env class may only narrow this set. It cannot add symbols or Thai.
+DEFAULT_CHARSET: Final = "A-Za-z0-9"
+_ASCII_CHARS: Final = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+_FIXED_ASCII_RE: Final = re.compile(r"^[A-Za-z0-9]+$")
 _CHARSET_MAX_BODY: Final = 128
+INVALID_CHARS_TH: Final = "ใช้ได้เฉพาะตัวอักษรภาษาอังกฤษ (A-Z, a-z) และตัวเลข (0-9) เท่านั้น"
 
 MAX_CHANGES_ENV: Final = "JARVISE_PARTNER_USERNAME_MAX_CHANGES"
 MAX_CHANGES_DEFAULT: Final = 1
@@ -70,9 +76,6 @@ RELEASE_HOLD_DAYS_ENV: Final = "JARVISE_PARTNER_USERNAME_RELEASE_HOLD_DAYS"
 RELEASE_HOLD_DAYS_DEFAULT: Final = 14
 RELEASE_HOLD_DAYS_LO: Final = 0
 RELEASE_HOLD_DAYS_HI: Final = 3650
-
-# At least one ASCII letter/digit or Thai consonant. Marks and ._ - alone are not a name.
-_HAS_LETTER_RE: Final = re.compile(r"[A-Za-z0-9\u0E01-\u0E2E]")
 
 _SOURCE_PARTNER: Final = "partner"
 _SOURCE_ADMIN: Final = "admin"
@@ -213,14 +216,46 @@ def _charset_compiles(body: str) -> bool:
     return True
 
 
+def _compress_ascii(chars: set[str]) -> str:
+    """Turn a subset of ``A-Za-z0-9`` into a class body such as ``A-Z`` or ``A-Za-z0-9``."""
+    ordered = [ch for ch in _ASCII_CHARS if ch in chars]
+    if not ordered:
+        return ""
+    parts: list[str] = []
+    start = prev = ordered[0]
+    for ch in ordered[1:]:
+        if ord(ch) == ord(prev) + 1:
+            prev = ch
+            continue
+        parts.append(start if start == prev else f"{start}-{prev}")
+        start = prev = ch
+    parts.append(start if start == prev else f"{start}-{prev}")
+    return "".join(parts)
+
+
+def _narrow_to_ascii(body: str) -> str | None:
+    """Intersect ``body`` with ``A-Za-z0-9``. ``None`` when the class is unusable or empty."""
+    if not _charset_compiles(body):
+        return None
+    try:
+        extra = re.compile(f"[{body}]")
+    except re.error:
+        return None
+    kept = {ch for ch in _ASCII_CHARS if extra.fullmatch(ch)}
+    if not kept:
+        return None
+    return _compress_ascii(kept)
+
+
 def charset_body() -> str:
-    """Character-class body. An unusable env value falls back to the default and is logged once."""
+    """Effective class body. An unusable env value, or one that shares nothing with ASCII, falls back."""
     global _charset_warned
     raw = (os.environ.get(CHARSET_ENV) or "").strip()
     if not raw:
         return DEFAULT_CHARSET
-    if _charset_compiles(raw):
-        return raw
+    narrowed = _narrow_to_ascii(raw)
+    if narrowed is not None:
+        return narrowed
     if _charset_warned != raw:
         _charset_warned = raw
         logger.warning(
@@ -239,8 +274,14 @@ def _charset_pattern() -> re.Pattern[str]:
         return re.compile(f"^(?:[{DEFAULT_CHARSET}])+$")
 
 
-def _canonical(raw: str) -> str:
-    return unicodedata.normalize("NFKC", raw).strip()
+def _same_spelling(left: str, right: str) -> bool:
+    """Same letters ignoring ASCII case.
+
+    ``str.casefold`` maps compatibility characters (a ligature, for example)
+    onto ASCII. This check must not do that. The charset gate runs on the
+    trimmed input itself.
+    """
+    return left.strip().lower() == right.strip().lower()
 
 
 def _approval(account: sqlite3.Row) -> str:
@@ -303,26 +344,32 @@ def public_status(conn: sqlite3.Connection, partner: sqlite3.Row, *, now_ms: int
     }
 
 
-def _require_shape(canonical: str, key: str, current_key: str) -> None:
-    if not canonical:
+def _require_shape(trimmed: str, current_name: str) -> str:
+    """Return ``name_key`` of an acceptable name.
+
+    The ASCII rule sees ``trimmed`` with no NFKC pass, so fullwidth text is
+    ``invalid_chars``. ``line-`` and ``pt_`` are ``reserved`` even though the
+    hyphen and underscore also fail the ASCII rule. Resubmitting the current
+    spelling, including a system label, is ``unchanged``.
+    """
+    if not trimmed:
         raise UsernameError("invalid_length")
-    if key == current_key:
+    if _same_spelling(trimmed, current_name):
         raise UsernameError("unchanged")
+    lowered = trimmed.lower()
+    if lowered.startswith(_LINE_PREFIX) or lowered.startswith(_ID_PREFIX):
+        raise UsernameError("reserved")
+    if _FIXED_ASCII_RE.fullmatch(trimmed) is None or _charset_pattern().fullmatch(trimmed) is None:
+        raise UsernameError("invalid_chars")
     lo = min_len()
     hi = max_len()
-    if not lo <= len(canonical) <= hi:
+    if not lo <= len(trimmed) <= hi:
         raise UsernameError("invalid_length")
-    # The env class may narrow ``_COMMAND_NAME_RE``. It must not widen it, or ``p <name>`` cannot parse.
-    if _charset_pattern().fullmatch(canonical) is None or _COMMAND_NAME_RE.fullmatch(canonical) is None:
-        raise UsernameError("invalid_chars")
-    if _HAS_LETTER_RE.search(canonical) is None:
-        raise UsernameError("invalid_chars")
-    folded = canonical.casefold()
-    if folded.startswith(_LINE_PREFIX) or folded.startswith(_ID_PREFIX):
-        raise UsernameError("reserved")
+    key = ps.name_key(trimmed)
     suffix_key = _retire_suffix_key()
     if key in reserved_keys() or (bool(suffix_key) and key.endswith(suffix_key)):
         raise UsernameError("reserved")
+    return key
 
 
 def _require_budget(count: int, set_at: int | None, *, now_ms: int) -> None:
@@ -423,11 +470,9 @@ def set_username(
             raise UsernameError("not_allowed")
         if source == _SOURCE_PARTNER and not _self_allowed(partner, account):
             raise UsernameError("not_allowed")
-        canonical = _canonical(new_name)
-        current_key = ps.name_key(str(partner["name"]))
-        key = ps.name_key(canonical)
+        trimmed = new_name.strip()
         count, set_at = _count_and_set_at(account)
-        _require_shape(canonical, key, current_key)
+        key = _require_shape(trimmed, str(partner["name"]))
         if source == _SOURCE_PARTNER:
             _require_budget(count, set_at, now_ms=int(now_ms))
         if _taken(conn, pid, key) or _held_by_someone_else(conn, pid, key, now_ms=int(now_ms)):
@@ -436,7 +481,7 @@ def set_username(
         try:
             conn.execute(
                 "UPDATE partner SET name = ?, updated_at_ms = ? WHERE id = ?",
-                (canonical, int(now_ms), pid),
+                (trimmed, int(now_ms), pid),
             )
             conn.execute(
                 """
@@ -444,7 +489,7 @@ def set_username(
                 SET display_name = ?, updated_at_ms = ?
                 WHERE partner_id = ?
                 """,
-                (canonical, int(now_ms), pid),
+                (trimmed, int(now_ms), pid),
             )
             if source == _SOURCE_PARTNER:
                 conn.execute(
@@ -464,7 +509,7 @@ def set_username(
                     partner_id, old_name, new_name, source, actor, at_ms
                 ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (pid, old_name, canonical, source, actor_s, int(now_ms)),
+                (pid, old_name, trimmed, source, actor_s, int(now_ms)),
             )
         except sqlite3.IntegrityError as exc:
             if "unique" in str(exc).lower():
@@ -476,7 +521,7 @@ def set_username(
         return UsernameSet(
             partner_id=pid,
             old_name=old_name,
-            new_name=canonical,
+            new_name=trimmed,
             change_count=count,
             set_at_ms=set_at,
             source=source,
