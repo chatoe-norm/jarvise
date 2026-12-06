@@ -55,6 +55,14 @@ def test_partner_event_reads_are_marked() -> None:
 
 
 def test_locked_trading_files_are_unchanged() -> None:
+    ref = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "origin/main"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if ref.returncode != 0:
+        pytest.skip("origin/main ref is not available in this checkout")
     diff = subprocess.run(
         ["git", "diff", "--name-only", "origin/main", "--", *LOCKED],
         cwd=ROOT,
