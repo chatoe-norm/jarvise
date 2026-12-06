@@ -63,6 +63,10 @@ _EVENT_KINDS = frozenset(
         "degraded",
         "alert",
         "setting",
+        "contradiction",
+        "quarantine_on",
+        "quarantine_off",
+        "resolve_defer",
     }
 )
 # Binance newClientOrderId limit. Same rule as Main ``client_order_id``
@@ -1119,6 +1123,57 @@ def run_fenced_dispatch(
     return DispatchResult(True, state, scoped.attempt_id, tuple(trace), state)
 
 
+def _apply_outcome(
+    conn: sqlite3.Connection,
+    attempt: str,
+    view: OutcomeView,
+    *,
+    now_ms: int,
+    late: bool,
+    settings: FenceSettings,
+) -> str:
+    """Outcome body. The caller already holds the transaction."""
+    classified = classify_outcome(view, settings.reject_codes)
+    wall = _ms(now_ms, "now_ms")
+    row = conn.execute(
+        "SELECT state, created_at_ms, venue, symbol, epoch, intent_id FROM assist_quick_attempt WHERE attempt_id=?",
+        (attempt,),
+    ).fetchone()
+    if row is None:
+        return "missing"
+    current = str(row["state"])
+    if current == "TERMINAL":
+        return current
+    if current == "ACCEPTED_NOT_TERMINAL" and classified.state == "UNKNOWN_HELD":
+        return current
+    if current not in {"RECORDED", "SENT", "UNKNOWN_HELD", "ACCEPTED_NOT_TERMINAL", "WRITTEN_OFF"}:
+        return current
+    conn.execute(
+        """
+        UPDATE assist_quick_attempt
+        SET state=?, terminal_outcome=?, updated_at_ms=?
+        WHERE attempt_id=? AND state<>'TERMINAL'
+        """,
+        (classified.state, classified.terminal_outcome, wall, attempt),
+    )
+    if classified.state == "UNKNOWN_HELD" and current != "UNKNOWN_HELD":
+        age = wall - int(row["created_at_ms"])
+        detail: dict[str, object] = dict(unknown_attention(age, settings))
+        detail["late"] = late
+        _event(
+            conn,
+            kind="unknown",
+            now_ms=wall,
+            venue=str(row["venue"]),
+            symbol=str(row["symbol"]),
+            epoch=None if row["epoch"] is None else int(row["epoch"]),
+            intent_id=str(row["intent_id"]),
+            attempt_id=attempt,
+            detail=detail,
+        )
+    return classified.state
+
+
 def ingest_outcome(
     conn: sqlite3.Connection,
     attempt_id: str,
@@ -1134,47 +1189,210 @@ def ingest_outcome(
     A terminal attempt is not reopened.
     """
     settings = resolve_fence_settings(settings, conn)
-    classified = classify_outcome(view, settings.reject_codes)
-    wall = _ms(now_ms, "now_ms")
     attempt = _text(attempt_id, "attempt_id")
     with _quick_tx(conn, settings):
-        row = conn.execute(
-            "SELECT state, created_at_ms, venue, symbol, epoch, intent_id FROM assist_quick_attempt WHERE attempt_id=?",
-            (attempt,),
-        ).fetchone()
-        if row is None:
-            return "missing"
-        current = str(row["state"])
-        if current == "TERMINAL":
-            return current
-        if current == "ACCEPTED_NOT_TERMINAL" and classified.state == "UNKNOWN_HELD":
-            return current
-        if current not in {"RECORDED", "SENT", "UNKNOWN_HELD", "ACCEPTED_NOT_TERMINAL", "WRITTEN_OFF"}:
-            return current
-        conn.execute(
-            """
-            UPDATE assist_quick_attempt
-            SET state=?, terminal_outcome=?, updated_at_ms=?
-            WHERE attempt_id=? AND state<>'TERMINAL'
-            """,
-            (classified.state, classified.terminal_outcome, wall, attempt),
+        return _apply_outcome(conn, attempt, view, now_ms=now_ms, late=late, settings=settings)
+
+
+def ingest_outcome_in_tx(
+    conn: sqlite3.Connection,
+    attempt_id: str,
+    view: OutcomeView,
+    *,
+    now_ms: int,
+    late: bool = False,
+    settings: FenceSettings | None = None,
+) -> str:
+    """``ingest_outcome`` for a transaction the ledger already opened. Does not commit."""
+    if not conn.in_transaction:
+        raise RuntimeError("ingest_outcome_in_tx requires an open transaction")
+    settings = resolve_fence_settings(settings, conn)
+    attempt = _text(attempt_id, "attempt_id")
+    return _apply_outcome(conn, attempt, view, now_ms=now_ms, late=late, settings=settings)
+
+
+def append_event_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    kind: str,
+    now_ms: int,
+    venue: str | None = None,
+    symbol: str | None = None,
+    epoch: int | None = None,
+    intent_id: str | None = None,
+    attempt_id: str | None = None,
+    detail: dict[str, object] | None = None,
+) -> None:
+    """Append one event inside the caller's transaction. Does not commit."""
+    if not conn.in_transaction:
+        raise RuntimeError("append_event_in_tx requires an open transaction")
+    _event(
+        conn,
+        kind=kind,
+        now_ms=now_ms,
+        venue=venue,
+        symbol=symbol,
+        epoch=epoch,
+        intent_id=intent_id,
+        attempt_id=attempt_id,
+        detail=detail,
+    )
+
+
+def insert_plan_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    intent_id: str,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    side: str,
+    planned_qty: str,
+    planned_risk_u: str,
+    planned_margin: str,
+    planned_algo_slots: int,
+    unit_usdt: str,
+    generation_start_trade_id: int,
+    now_ms: int,
+) -> None:
+    """Insert one immutable plan. The caller holds the transaction."""
+    if not conn.in_transaction:
+        raise RuntimeError("insert_plan_in_tx requires an open transaction")
+    if side not in {"long", "short"}:
+        raise ValueError("side")
+    if type(planned_algo_slots) is not int or planned_algo_slots < 0:
+        raise ValueError("planned_algo_slots")
+    if type(generation_start_trade_id) is not int or generation_start_trade_id < 0:
+        raise ValueError("generation_start_trade_id")
+    conn.execute(
+        """
+        INSERT INTO assist_quick_intent_plan (
+            intent_id, venue, account_fp, symbol, side, planned_qty, planned_risk_u,
+            planned_margin, planned_algo_slots, unit_usdt, generation_start_trade_id,
+            created_at_ms
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            _text(intent_id, "intent_id"),
+            _venue(venue),
+            _account_fp(account_fp),
+            _symbol(symbol),
+            side,
+            planned_qty,
+            planned_risk_u,
+            planned_margin,
+            planned_algo_slots,
+            unit_usdt,
+            generation_start_trade_id,
+            _ms(now_ms, "now_ms"),
+        ),
+    )
+
+
+def attach_ref_in_tx(
+    conn: sqlite3.Connection,
+    *,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    kind: str,
+    exchange_id: str,
+    attempt_id: str,
+    intent_id: str,
+    role: str,
+    now_ms: int,
+    parent_exchange_id: str | None = None,
+) -> str:
+    """Insert one order ref. Same attempt is success. A different attempt is ``conflict``.
+
+    The bare exchange id is stored. ``algo:`` prefixes are rejected. When ``role``
+    is ``created`` or ``adopted``, the attempt's ``exchange_order_id`` is written
+    if it is still empty. Does not commit.
+    """
+    if not conn.in_transaction:
+        raise RuntimeError("attach_ref_in_tx requires an open transaction")
+    if kind not in {"regular", "algo"}:
+        raise ValueError("kind")
+    if role not in {"created", "adopted", "algo_child"}:
+        raise ValueError("role")
+    venue_s = _venue(venue)
+    account_s = _account_fp(account_fp)
+    symbol_s = _symbol(symbol)
+    attempt = _text(attempt_id, "attempt_id")
+    intent = _text(intent_id, "intent_id")
+    bare = exchange_id.strip() if type(exchange_id) is str else ""
+    if bare == "" or bare.startswith("algo:") or not bare.isascii() or not bare.isdigit():
+        return "bad_id"
+    parent = None if parent_exchange_id is None else parent_exchange_id.strip()
+    if parent == "":
+        parent = None
+    wall = _ms(now_ms, "now_ms")
+    row = conn.execute(
+        """
+        SELECT intent_id, venue, account_fp, symbol, exchange_order_id
+        FROM assist_quick_attempt WHERE attempt_id=?
+        """,
+        (attempt,),
+    ).fetchone()
+    if row is None:
+        return "missing"
+    if (
+        str(row["intent_id"]) != intent
+        or str(row["venue"]) != venue_s
+        or str(row["account_fp"]) != account_s
+        or str(row["symbol"]) != symbol_s
+    ):
+        return "mismatch"
+    conn.execute(
+        """
+        INSERT INTO assist_quick_order_ref (
+            venue, account_fp, symbol, kind, exchange_id, attempt_id, intent_id,
+            role, parent_exchange_id, created_at_ms
+        ) VALUES (?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(venue, account_fp, symbol, kind, exchange_id) DO NOTHING
+        """,
+        (venue_s, account_s, symbol_s, kind, bare, attempt, intent, role, parent, wall),
+    )
+    stored = conn.execute(
+        """
+        SELECT attempt_id FROM assist_quick_order_ref
+        WHERE venue=? AND account_fp=? AND symbol=? AND kind=? AND exchange_id=?
+        """,
+        (venue_s, account_s, symbol_s, kind, bare),
+    ).fetchone()
+    if stored is None:
+        return "missing"
+    if str(stored["attempt_id"]) != attempt:
+        _event(
+            conn,
+            kind="contradiction",
+            now_ms=wall,
+            venue=venue_s,
+            symbol=symbol_s,
+            intent_id=intent,
+            attempt_id=attempt,
+            detail={
+                "op": "ref_conflict",
+                "kind": kind,
+                "exchange_id": bare,
+                "other_attempt_id": str(stored["attempt_id"]),
+            },
         )
-        if classified.state == "UNKNOWN_HELD" and current != "UNKNOWN_HELD":
-            age = wall - int(row["created_at_ms"])
-            detail: dict[str, object] = dict(unknown_attention(age, settings))
-            detail["late"] = late
-            _event(
-                conn,
-                kind="unknown",
-                now_ms=wall,
-                venue=str(row["venue"]),
-                symbol=str(row["symbol"]),
-                epoch=None if row["epoch"] is None else int(row["epoch"]),
-                intent_id=str(row["intent_id"]),
-                attempt_id=attempt,
-                detail=detail,
+        return "conflict"
+    if role != "algo_child":
+        wanted = store_exchange_id(bare, algo=kind == "algo")
+        current = row["exchange_order_id"]
+        if current is None or str(current).strip() == "":
+            conn.execute(
+                """
+                UPDATE assist_quick_attempt
+                SET exchange_order_id=?, updated_at_ms=?
+                WHERE attempt_id=?
+                  AND (exchange_order_id IS NULL OR TRIM(exchange_order_id) = '')
+                """,
+                (wanted, wall, attempt),
             )
-        return classified.state
+    return "ok"
 
 
 def consume_planned(
