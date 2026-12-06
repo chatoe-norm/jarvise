@@ -664,7 +664,7 @@ def test_cursor_not_skip_rule(tmp_path: Path) -> None:
             """
         ).fetchone()
         assert int(applied["applied_trade_id"]) == 200
-        assert None in seen and 200 not in seen
+        assert 0 in seen and 200 not in seen
     finally:
         conn.close()
 

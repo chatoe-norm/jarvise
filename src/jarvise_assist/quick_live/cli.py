@@ -13,6 +13,7 @@ import typer
 
 from jarvise.charts import analytics_db_path
 from jarvise_assist.quick_live.identity import normalise_account_label
+from jarvise_assist.quick_live.ledger import clear_unresolved_attempt
 from jarvise_assist.quick_live.repo import (
     AccountResult,
     SettingResult,
@@ -166,6 +167,32 @@ def setting_command(
         )
         raise typer.Exit(code=2)
     _emit({"key": result.key, "value": result.value})
+
+
+@quick_account_app.command("clear-unresolved")
+def clear_unresolved_command(
+    attempt_id: Annotated[str, typer.Option("--attempt-id", help="Stuck attempt id.")],
+    confirm: Annotated[str, typer.Option("--confirm", help="Exact confirm string for this attempt.")],
+    db: Annotated[
+        Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
+    ] = None,
+) -> None:
+    """Clear one stuck unresolved attempt. The confirm string must match exactly."""
+    conn = _open_conn(db)
+    try:
+        result = clear_unresolved_attempt(conn, attempt_id=attempt_id, confirm=confirm, now_ms=_wall_ms())
+    except ValueError as exc:
+        _emit({"ok": False, "reason": str(exc)})
+        raise typer.Exit(code=2) from None
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    finally:
+        conn.close()
+    if not result.ok:
+        _emit({"ok": False, "reason": result.reason})
+        raise typer.Exit(code=2)
+    _emit({"ok": True, "reason": result.reason, "attempt_id": attempt_id})
 
 
 def _show_setting(conn: sqlite3.Connection, key: str | None) -> None:

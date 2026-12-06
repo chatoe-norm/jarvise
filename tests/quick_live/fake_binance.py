@@ -16,6 +16,7 @@ class FakeBinance:
         self.algo_orders: list[dict[str, Any]] = []
         self.order_by_client: dict[tuple[str, str], dict[str, Any]] = {}
         self.algo_by_client: dict[tuple[str, str], dict[str, Any]] = {}
+        self.algo_by_id: dict[tuple[str, str], dict[str, Any]] = {}
         self.trades: list[dict[str, Any]] = []
         self.incomes: list[dict[str, Any]] = []
         self.server_ms = 0
@@ -71,6 +72,8 @@ class FakeBinance:
         if client_algo_id is not None:
             found = self.algo_by_client.get((symbol.upper(), client_algo_id))
         if found is None and algo_id is not None:
+            found = self.algo_by_id.get((symbol.upper(), algo_id))
+        if found is None and algo_id is not None:
             for row in self.algo_orders:
                 if (
                     str(row.get("algoId") or "") == algo_id
@@ -114,6 +117,10 @@ class FakeBinance:
     def server_time_ms(self) -> int:
         self._rec("server_time_ms")
         return self.server_ms
+
+    def position_risk_u(self, symbol: str) -> str | None:
+        self._rec("position_risk_u", symbol=symbol)
+        return None
 
     def query_algo_by_client_id(self, *, symbol: str, client_id: str) -> dict[str, Any]:
         self._rec("query_algo_by_client_id", symbol=symbol, client_id=client_id)

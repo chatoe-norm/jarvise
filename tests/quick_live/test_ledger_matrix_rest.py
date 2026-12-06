@@ -50,6 +50,7 @@ from jarvise_assist.quick_live.repo import (
     ingest_outcome,
     record_attempt,
     set_inert_override,
+    set_intent_state,
 )
 from jarvise_ingest.db import transaction
 
@@ -707,18 +708,20 @@ def test_duplicate_trade_and_tranid_rows_ingested_once(tmp_path: Path) -> None:
 
 
 def test_projection_is_only_reader(tmp_path: Path) -> None:
-    """Row 43. project is the only LedgerView constructor. The transfer helpers are gone."""
+    """Row 43. project builds the view. Fact readers stay inside the projection and reconcile."""
     del tmp_path
     source = Path(ledger_mod.__file__).read_text(encoding="utf-8")
     tree = ast.parse(source)
-    callers: list[str] = []
+    callers: dict[str, list[str]] = {"LedgerView": [], "_funding_loss": [], "_stored_qty": []}
     for node in tree.body:
         if isinstance(node, ast.FunctionDef):
             for child in ast.walk(node):
                 if isinstance(child, ast.Call) and isinstance(child.func, ast.Name):
-                    if child.func.id == "LedgerView":
-                        callers.append(node.name)
-    assert callers == ["project"]
+                    if child.func.id in callers:
+                        callers[child.func.id].append(node.name)
+    assert callers["LedgerView"] == ["project"]
+    assert callers["_funding_loss"] == ["_project_facts"]
+    assert set(callers["_stored_qty"]) == {"reconcile_symbol_in_tx"}
     assert "release_remainder" not in source
     assert "def book_fill" not in source
     assert "def apply_new_trades" not in source
@@ -1549,7 +1552,7 @@ def test_funding_attribution_open_window_not_the_whole_symbol(tmp_path: Path) ->
 
 
 class _AllTrades(ExchangeBook):
-    """Returns every trade currently on the book. The property is about fact order."""
+    """Every trade at or after from_id. None still means the whole book."""
 
     def user_trades(self, *, symbol: str, from_id: int | None = None, limit: int | None = None):
         self._hit("user_trades")
@@ -1557,10 +1560,23 @@ class _AllTrades(ExchangeBook):
             self.on_user_trades(from_id)
         wanted = symbol.upper()
         rows = [dict(row) for row in self.trades if str(row.get("symbol") or "").upper() == wanted]
+        if from_id is not None:
+            rows = [row for row in rows if int(row["id"]) >= from_id]
         rows.sort(key=lambda row: int(row["id"]))
         if limit is not None:
             return rows[:limit]
         return rows
+
+
+def test_p1_reader_honours_from_id() -> None:
+    """P1 harness. A cursor must hide older ids. Returning the whole book is a bypass."""
+    book = _AllTrades()
+    _trade(book, 10, "1")
+    _trade(book, 20, "1")
+    bounded = [int(row["id"]) for row in book.user_trades(symbol="BTCUSDT", from_id=15, limit=1000)]
+    entire = [int(row["id"]) for row in book.user_trades(symbol="BTCUSDT", from_id=None, limit=1000)]
+    assert bounded == [20]
+    assert entire == [10, 20]
 
 
 _P1_FILLS = {
@@ -1766,24 +1782,36 @@ def _expected_phase(conn: sqlite3.Connection, intent: str, entry: Decimal, exit_
     return "WORKING"
 
 
-def _i10(
-    planned_risk: Decimal, planned_qty: Decimal, entry: Decimal, exit_qty: Decimal, phase: str
+def _spec_exposure(
+    planned_risk: Decimal,
+    planned_qty: Decimal,
+    entry: Decimal,
+    exit_qty: Decimal,
+    phase: str,
+    *,
+    overlay: bool = False,
+    mode: str = "proportional",
 ) -> Decimal:
+    """Exposure from the approved rule. Overlay is the full plan, before any open reduction."""
     open_qty = entry - exit_qty
     if phase == "FLAT":
         return Decimal("0")
-    if phase == "OPEN":
-        return planned_risk * open_qty / planned_qty
-    if entry == 0:
+    if overlay:
         return planned_risk
-    filled = planned_risk * entry / planned_qty
-    return planned_risk if planned_risk > filled else filled
+    ratio = planned_risk * entry / planned_qty
+    open_part = planned_risk * open_qty / planned_qty
+    table = {
+        "OPEN": open_part if mode == "proportional" else planned_risk,
+        "WORKING": planned_risk if entry == 0 else max(planned_risk, ratio),
+        "PLANNED": planned_risk,
+    }
+    return table[phase]
 
 
 def _assert_floor(conn: sqlite3.Connection, fp: str, planned_risk: Decimal, planned_qty: Decimal) -> None:
     entry, exit_qty = _raw_qty(conn, "intent-1")
     phase = _expected_phase(conn, "intent-1", entry, exit_qty)
-    floor = _i10(planned_risk, planned_qty, entry, exit_qty, phase)
+    floor = _spec_exposure(planned_risk, planned_qty, entry, exit_qty, phase)
     item = _one(conn, fp)
     assert item.phase == phase
     assert item.exposure == floor
@@ -1847,3 +1875,82 @@ def test_p3_exposure_never_below_i10_floor(tmp_path: Path) -> None:
             assert held.intents[0].exposure == planned_risk
         finally:
             conn.close()
+    _p3_overlay_keeps_the_full_plan(tmp_path)
+
+
+def _open_quarter(tmp_path: Path, name: str):
+    """4U plan reduced to a 1 qty open. Proportional exposure would be 1U."""
+    conn, fp = _account(tmp_path, name)
+    assert _admit(conn, ExchangeBook(), fp, proposal=_deal(qty="4", risk="4", cap="100")).ok
+    _own(conn, fp, "55", client_id="cid-quarter")
+    _own(conn, fp, "56", leg="trim", client_id="cid-quarter-trim")
+    book = ExchangeBook()
+    _trade(book, 1, "4", order_id="55")
+    _trade(book, 2, "-3", order_id="56")
+    book.set_position("1")
+    assert _ingest(conn, fp, book).ok
+    item = _one(conn, fp)
+    assert item.phase == "OPEN"
+    assert item.exposure == Decimal("1")
+    return conn, fp, book
+
+
+def _p3_overlay_keeps_the_full_plan(tmp_path: Path) -> None:
+    """HOLD, unresolved, and contradicted keep the full plan, not the open fraction."""
+    conn, fp, _book = _open_quarter(tmp_path, "p3-hold.db")
+    try:
+        set_intent_state(
+            conn,
+            intent_id="intent-1",
+            venue=VENUE,
+            account_fp=fp,
+            symbol="BTCUSDT",
+            state="DETACHED",
+            position_flat=False,
+            now_ms=WALL,
+        )
+        held = _one(conn, fp)
+        assert held.hold
+        assert held.exposure == Decimal("4")
+    finally:
+        conn.close()
+
+    conn, fp, _book = _open_quarter(tmp_path, "p3-pending.db")
+    try:
+        _plant(
+            conn,
+            fp,
+            attempt_id="pend-1",
+            client_id="cid-pend",
+            leg="sl",
+            state="SENT",
+            dispatch=True,
+        )
+        pending = _one(conn, fp)
+        assert pending.pending
+        assert pending.exposure == Decimal("4")
+    finally:
+        conn.close()
+
+    conn, fp, _book = _open_quarter(tmp_path, "p3-conflict.db")
+    try:
+        _plant(conn, fp, attempt_id="other-1", client_id="cid-other", leg="sl", state="SENT")
+        with transaction(conn):
+            clash = attach_ref_in_tx(
+                conn,
+                venue=VENUE,
+                account_fp=fp,
+                symbol="BTCUSDT",
+                kind="regular",
+                exchange_id="55",
+                attempt_id="other-1",
+                intent_id="intent-1",
+                role="created",
+                now_ms=WALL,
+            )
+        assert clash == "conflict"
+        contradicted = _one(conn, fp)
+        assert contradicted.contradicted
+        assert contradicted.exposure == Decimal("4")
+    finally:
+        conn.close()
