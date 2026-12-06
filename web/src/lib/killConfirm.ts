@@ -59,9 +59,9 @@ export function currentStateLine(current: KillSwitchCurrent): string {
   if (current.known === false) return "ตอนนี้: ไม่ทราบสถานะ";
   if (current.engaged) {
     const reason = (current.reason ?? "").trim();
-    return reason ? `ตอนนี้: เปิดอยู่ (${reason})` : "ตอนนี้: เปิดอยู่";
+    return reason ? `Kill-Switch ทำงานอยู่ (${reason})` : "Kill-Switch ทำงานอยู่";
   }
-  return "ตอนนี้: ปิดอยู่";
+  return "Kill-Switch ไม่ทำงานอยู่";
 }
 
 export function killStep2(prep: KillStep2Input, ownerReason: string | null): KillStep2 {
@@ -86,6 +86,11 @@ export function killStep2(prep: KillStep2Input, ownerReason: string | null): Kil
     typedWordLabel: null,
     readonlyReason: ownerReason,
   };
+}
+
+/** Server TTL, started when the prepare response arrives on this browser. */
+export function confirmExpiresAtMs(ttlSec: number, nowMs: number): number {
+  return nowMs + ttlSec * 1000;
 }
 
 export function confirmExpiry(

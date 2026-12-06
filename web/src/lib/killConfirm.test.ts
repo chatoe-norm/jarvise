@@ -5,6 +5,7 @@ import {
   CONFIRM_EXPIRED_TEXT,
   KILL_CONFIRM_FAILED_TEXT,
   KILL_ERROR_TEXT,
+  confirmExpiresAtMs,
   confirmExpiry,
   confirmWordMatches,
   currentStateLine,
@@ -25,11 +26,11 @@ describe("confirmWordMatches", () => {
 
 describe("currentStateLine", () => {
   it("names the live switch and an engaged reason", () => {
-    assert.equal(currentStateLine({ engaged: false, known: true }), "ตอนนี้: ปิดอยู่");
-    assert.equal(currentStateLine({ engaged: true, known: true, reason: null }), "ตอนนี้: เปิดอยู่");
+    assert.equal(currentStateLine({ engaged: false, known: true }), "Kill-Switch ไม่ทำงานอยู่");
+    assert.equal(currentStateLine({ engaged: true, known: true, reason: null }), "Kill-Switch ทำงานอยู่");
     assert.equal(
       currentStateLine({ engaged: true, known: true, reason: "drawdown" }),
-      "ตอนนี้: เปิดอยู่ (drawdown)",
+      "Kill-Switch ทำงานอยู่ (drawdown)",
     );
     assert.equal(currentStateLine({ engaged: true, known: false }), "ตอนนี้: ไม่ทราบสถานะ");
   });
@@ -51,7 +52,7 @@ describe("killStep2", () => {
     assert.equal(step.typedWordLabel, "พิมพ์ STOP เพื่อยืนยัน");
     assert.equal(step.confirmLabel, "ยืนยันอีกครั้ง");
     assert.equal(step.readonlyReason, null);
-    assert.ok(step.lines.some((line) => line.includes("ตอนนี้: ปิดอยู่")));
+    assert.ok(step.lines.some((line) => line.includes("Kill-Switch ไม่ทำงานอยู่")));
   });
 
   it("shows the current state and the step-1 reason when clearing", () => {
@@ -67,7 +68,21 @@ describe("killStep2", () => {
     assert.equal(step.typedWord, null);
     assert.equal(step.readonlyReason, "reviewed the halt");
     assert.equal(step.confirmLabel, "ยืนยันอีกครั้ง");
-    assert.ok(step.lines.some((line) => line.includes("ตอนนี้: เปิดอยู่") && line.includes("drawdown")));
+    assert.ok(step.lines.some((line) => line.includes("Kill-Switch ทำงานอยู่") && line.includes("drawdown")));
+  });
+});
+
+describe("confirmExpiresAtMs", () => {
+  it("starts the server TTL when the prepare response arrives", () => {
+    assert.equal(confirmExpiresAtMs(60, 10_000), 70_000);
+    assert.deepEqual(confirmExpiry(confirmExpiresAtMs(60, 10_000), 10_000), {
+      expired: false,
+      remainingSec: 60,
+    });
+    assert.deepEqual(confirmExpiry(confirmExpiresAtMs(15, 5_000), 19_000), {
+      expired: false,
+      remainingSec: 1,
+    });
   });
 });
 
