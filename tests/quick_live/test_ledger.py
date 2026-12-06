@@ -46,6 +46,7 @@ from jarvise_assist.quick_live.ledger import (
 )
 from jarvise_assist.quick_live.repo import (
     acquire_symbol_lease,
+    insert_plan_in_tx,
     planned_client_id,
     record_attempt,
     release_lease,
@@ -61,6 +62,7 @@ from jarvise_assist.quick_live.settings_inert import (
     parse_stored_inert,
 )
 from jarvise_assist.store import ensure_settings
+from jarvise_ingest.db import transaction
 
 WALL = 1_000_000
 MONO = 5_000_000
@@ -846,6 +848,23 @@ def test_main_headroom_refuses_what_does_not_fit_and_writes_no_main_rows(tmp_pat
         unpriced.orders = [{"symbol": "ETHUSDT", "orderId": "8"}]
         assert _admit(conn, unpriced, fp).reason == "main_unpriced"
         _attach_order(conn, fp, "9", symbol="ETHUSDT", intent="intent-own")
+        # A ref counts as Quick only when its intent has a plan. No plan is Main.
+        with transaction(conn):
+            insert_plan_in_tx(
+                conn,
+                intent_id="intent-own",
+                venue=VENUE,
+                account_fp=fp,
+                symbol="ETHUSDT",
+                side="long",
+                planned_qty="1",
+                planned_risk_u="1",
+                planned_margin="0",
+                planned_algo_slots=0,
+                unit_usdt="1",
+                generation_start_trade_id=0,
+                now_ms=WALL,
+            )
         owned = ExchangeBook()
         owned.orders = [{"symbol": "ETHUSDT", "orderId": "9", "risk_u": "2"}]
         assert _admit(conn, owned, fp, proposal=_proposal(risk="1", cap="3"), settings=account).ok

@@ -329,7 +329,7 @@ def test_e2_external_close_and_reopen_is_not_quick(tmp_path: Path) -> None:
 
 
 def test_e2_owner_clear_is_exact_and_a_later_reduce_quarantines_again(tmp_path: Path) -> None:
-    """External clear needs the exact confirm, records the prior state, and does not retry."""
+    """External clear needs the exact confirm and refuses while the symbol is not flat."""
     assert "retry" not in external_confirm.__code__.co_varnames
     conn, fp = _account(tmp_path)
     db = tmp_path / "quick.db"
@@ -358,43 +358,25 @@ def test_e2_owner_clear_is_exact_and_a_later_reduce_quarantines_again(tmp_path: 
             ]
             == 0
         )
-        cleared = clear_external_ownership(
+        refused = clear_external_ownership(
             conn,
             venue=VENUE,
             account_fp=fp,
             symbol="BTCUSDT",
             confirm=external_confirm("BTCUSDT"),
             now_ms=WALL,
+            reader=book,
         )
-        assert cleared.ok
-        row = conn.execute("SELECT detail_json FROM assist_quick_event WHERE kind='owner_clear'").fetchone()
-        detail = json.loads(str(row["detail_json"]))
-        assert detail["op"] == "clear_external"
-        assert detail["confirm"] == "clear-external:BTCUSDT"
-        assert detail["prior_state"] == "contradicted"
-        assert detail["through_trade_id"] == 13
-        assert conn.execute("SELECT state FROM assist_quick_attempt").fetchone()["state"] == state["state"]
-        assert "BTCUSDT" not in project(conn, VENUE, fp, None, now_ms=WALL).contradicted_symbols
-        again = clear_external_ownership(
-            conn,
-            venue=VENUE,
-            account_fp=fp,
-            symbol="BTCUSDT",
-            confirm=external_confirm("BTCUSDT"),
-            now_ms=WALL,
-        )
-        assert again.ok
+        assert refused.reason == "not_flat"
         assert (
             conn.execute("SELECT COUNT(*) AS n FROM assist_quick_event WHERE kind='owner_clear'").fetchone()[
                 "n"
             ]
-            == 1
+            == 0
         )
-        _trade(book, 20, "-1", order_id="997")
-        _trade(book, 21, "1", order_id="996")
-        assert _ingest(conn, fp, book).ok
+        assert conn.execute("SELECT state FROM assist_quick_attempt").fetchone()["state"] == state["state"]
         assert "BTCUSDT" in project(conn, VENUE, fp, None, now_ms=WALL).contradicted_symbols
-        assert _stored(conn, 20)["intent_id"] is None
+        assert _stored(conn, 13)["intent_id"] is None
     finally:
         conn.close()
     refused = runner.invoke(

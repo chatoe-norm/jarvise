@@ -110,6 +110,7 @@ def test_f1_external_close_to_flat_then_clear_admits(tmp_path: Path) -> None:
             symbol="BTCUSDT",
             confirm=external_confirm("BTCUSDT"),
             now_ms=WALL,
+            reader=book,
         )
         assert cleared.ok
         settle = conn.execute(
@@ -120,7 +121,8 @@ def test_f1_external_close_to_flat_then_clear_admits(tmp_path: Path) -> None:
         assert detail["op"] == "external_settle"
         assert detail["confirm"] == "clear-external:BTCUSDT"
         assert detail["account_fp"] == fp
-        assert detail["closed_qty"] == "1"
+        assert detail["known_trade_ids"] == [11, 12]
+        assert "closed_qty" not in detail
         again = clear_external_ownership(
             conn,
             venue=VENUE,
@@ -128,6 +130,7 @@ def test_f1_external_close_to_flat_then_clear_admits(tmp_path: Path) -> None:
             symbol="BTCUSDT",
             confirm=external_confirm("BTCUSDT"),
             now_ms=WALL,
+            reader=book,
         )
         assert again.ok
         assert (
@@ -181,7 +184,7 @@ def test_f1_quarantine_scope_account_refuses_every_symbol(tmp_path: Path) -> Non
 
 
 def test_f1_partial_external_reduce_caps_at_the_bound_qty(tmp_path: Path) -> None:
-    """F1. After the ack, open qty is the exchange qty and the external loss stays Main's."""
+    """H1. A partial external reduce stays quarantined and clear writes nothing."""
     conn, fp = _account(tmp_path, "partial.db")
     try:
         assert _admit(conn, ExchangeBook(), fp, proposal=_deal(qty="1", risk="4", cap="100")).ok
@@ -192,18 +195,23 @@ def test_f1_partial_external_reduce_caps_at_the_bound_qty(tmp_path: Path) -> Non
         book.set_position("0.5")
         assert _ingest(conn, fp, book).ok
         assert project(conn, VENUE, fp, None, now_ms=WALL).gross_loss_usdt == Decimal("0")
-        assert clear_external_ownership(
+        before = conn.execute("SELECT COUNT(*) AS n FROM assist_quick_event").fetchone()["n"]
+        refused = clear_external_ownership(
             conn,
             venue=VENUE,
             account_fp=fp,
             symbol="BTCUSDT",
             confirm=external_confirm("BTCUSDT"),
             now_ms=WALL,
-        ).ok
+            reader=book,
+        )
+        assert refused.reason == "not_flat"
+        assert conn.execute("SELECT COUNT(*) AS n FROM assist_quick_event").fetchone()["n"] == before
         item = project(conn, VENUE, fp, None, now_ms=WALL).intents[0]
-        assert item.open_qty == Decimal("0.5")
+        assert item.open_qty == Decimal("1")
         assert item.phase == "OPEN"
-        assert item.exposure == Decimal("2")
+        assert item.contradicted
+        assert item.exposure == Decimal("4")
         assert _stored_intent(conn, 12) is None
     finally:
         conn.close()
@@ -302,9 +310,7 @@ def test_high_external_clear_is_scoped_to_the_account(tmp_path: Path) -> None:
         book_b = ExchangeBook()
         _trade(book_a, 1001, "1", order_id="55")
         _trade(book_a, 1002, "-1", order_id="999")
-        _trade(book_a, 1003, "1", order_id="998")
-        book_a.set_position("1")
-        book_a.risk_by_symbol["BTCUSDT"] = "9"
+        book_a.set_position("0")
         _trade(book_b, 11, "1", order_id="65")
         _trade(book_b, 12, "-1", order_id="997")
         _trade(book_b, 13, "1", order_id="996")
@@ -324,6 +330,7 @@ def test_high_external_clear_is_scoped_to_the_account(tmp_path: Path) -> None:
             symbol="BTCUSDT",
             confirm=external_confirm("BTCUSDT"),
             now_ms=WALL,
+            reader=book_a,
         ).ok
         after = project(conn, VENUE, fp_b, None, now_ms=WALL)
         assert "BTCUSDT" in after.contradicted_symbols
@@ -697,11 +704,12 @@ def test_low_clear_external_refuses_an_ambiguous_account(tmp_path: Path) -> None
             str(db),
         ],
     )
-    assert chosen.exit_code == 0, chosen.stdout
+    assert chosen.exit_code == 2, chosen.stdout
+    assert json.loads(chosen.stdout)["reason"] == "reader_required"
     assert fp_a not in chosen.stdout
     conn = open_db(db)
     try:
-        assert "BTCUSDT" not in project(conn, VENUE, fp_a, None, now_ms=WALL).contradicted_symbols
+        assert "BTCUSDT" in project(conn, VENUE, fp_a, None, now_ms=WALL).contradicted_symbols
         assert "BTCUSDT" in project(conn, VENUE, fp_b, None, now_ms=WALL).contradicted_symbols
     finally:
         conn.close()

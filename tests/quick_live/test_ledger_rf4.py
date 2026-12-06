@@ -58,6 +58,7 @@ def _settle_flat(conn, fp) -> ExchangeBook:
         symbol="BTCUSDT",
         confirm=external_confirm("BTCUSDT"),
         now_ms=_ACK,
+        reader=book,
     )
     assert cleared.ok, cleared.reason
     return book
@@ -89,7 +90,8 @@ def test_g1_main_rebuy_after_ack_does_not_revive_quick(tmp_path: Path) -> None:
         assert row is not None
         assert str(row["intent_id"]) == "intent-1"
         detail = _detail(row["detail_json"])
-        assert detail["closed_qty"] == "1"
+        assert detail["known_trade_ids"] == [11, 12]
+        assert "closed_qty" not in detail
         assert detail["through_trade_id"] == 12
         assert detail["boundary_ts_ms"] == _ACK
         _trade(book, 13, "1", order_id="1000")
@@ -181,7 +183,11 @@ def test_g1_position_lag_on_the_next_intent_is_a_mismatch(tmp_path: Path) -> Non
 
 
 def test_g1_opposite_bound_is_not_remaining_quick_qty(tmp_path: Path) -> None:
-    """Claude r10 #1. A short exchange quantity is not a cap on a long Quick."""
+    """H1. A short exchange quantity does not settle a long Quick.
+
+    The symbol is not flat, so clear writes nothing and the attributed
+    quantity stays the Quick fill.
+    """
     conn, fp = _account(tmp_path)
     try:
         assert _admit(conn, ExchangeBook(), fp, proposal=_deal(cap="100")).ok
@@ -191,23 +197,21 @@ def test_g1_opposite_bound_is_not_remaining_quick_qty(tmp_path: Path) -> None:
         _trade(book, 12, "-1.5", order_id="999", pnl="-3")
         book.set_position("-0.5")
         assert _ingest(conn, fp, book).ok
-        assert clear_external_ownership(
+        before = conn.execute("SELECT COUNT(*) AS n FROM assist_quick_event").fetchone()["n"]
+        refused = clear_external_ownership(
             conn,
             venue=VENUE,
             account_fp=fp,
             symbol="BTCUSDT",
             confirm=external_confirm("BTCUSDT"),
             now_ms=_ACK,
-        ).ok
-        item = _intent(conn, fp, "intent-1")
-        assert item.open_qty == Decimal("0")
-        assert item.phase == "FLAT"
-        detail = _detail(
-            conn.execute(
-                "SELECT detail_json FROM assist_quick_event WHERE kind='external_settle'"
-            ).fetchone()["detail_json"]
+            reader=book,
         )
-        assert detail["closed_qty"] == "1"
+        assert refused.reason == "not_flat"
+        assert conn.execute("SELECT COUNT(*) AS n FROM assist_quick_event").fetchone()["n"] == before
+        item = _intent(conn, fp, "intent-1")
+        assert item.open_qty == Decimal("1")
+        assert item.contradicted
         assert project(conn, VENUE, fp, None, now_ms=_ACK).gross_loss_usdt == Decimal("0")
     finally:
         conn.close()
@@ -231,6 +235,7 @@ def test_g1_clear_without_an_external_hit_writes_nothing(tmp_path: Path) -> None
             symbol="BTCUSDT",
             confirm=external_confirm("BTCUSDT"),
             now_ms=_ACK,
+            reader=book,
         )
         assert refused.reason == "not_contradicted"
         assert conn.execute("SELECT COUNT(*) AS n FROM assist_quick_event").fetchone()["n"] == before
@@ -275,7 +280,7 @@ def test_g1_funding_after_the_ack_stays_with_main(tmp_path: Path) -> None:
 
 
 def test_low_contradicted_flat_is_not_an_account_mismatch(tmp_path: Path) -> None:
-    """Claude r10 LOW 2. A ref-conflict quarantine does not mismatch the account.
+    """H3. A ref-conflict quarantine on a flat exchange is an account mismatch.
 
     The generation window is flat. Quick still attributes a boundary fill, and
     the intent is quarantined for a ref conflict rather than an external close.
@@ -309,8 +314,8 @@ def test_low_contradicted_flat_is_not_an_account_mismatch(tmp_path: Path) -> Non
             holder="entry-eth",
             proposal=_deal("intent-eth", cap="100"),
         )
-        assert opened.ok, opened.reason
-        assert _plans(conn, "ETHUSDT") == 1
+        assert opened.reason == "position_mismatch"
+        assert _plans(conn, "ETHUSDT") == 0
         assert _intent(conn, fp, "intent-1").contradicted
     finally:
         conn.close()

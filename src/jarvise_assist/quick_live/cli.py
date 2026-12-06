@@ -231,7 +231,7 @@ def clear_external_command(
         Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
     ] = None,
 ) -> None:
-    """Acknowledge external activity on one account's symbol. The confirm string must match exactly."""
+    """Acknowledge a flat external close. Refuses without a fresh account read."""
     from jarvise_assist.quick_live.ledger import clear_external_ownership
 
     conn = _open_conn(db)
