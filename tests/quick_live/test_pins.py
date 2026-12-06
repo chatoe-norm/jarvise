@@ -140,6 +140,17 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "quick_ban_default_s",
         "quick_backoff_reset_s",
         "account_risk_cap_u",
+        "quick_ledger_reconcile_max_symbols",
+        "quick_ledger_trade_pages_max",
+        "quick_ledger_qty_epsilon",
+        "quick_ledger_unresolved_scope",
+        "quick_ledger_quarantine_mode",
+        "quick_ledger_quarantine_scope",
+        "quick_ledger_open_exposure",
+        "quick_ledger_resolve_retry_s",
+        "quick_ledger_funding_attribution",
+        "quick_ledger_hedge_mode_action",
+        "quick_ledger_algo_flag_missing_action",
     ]
     entry = INERT_REGISTRY[0]
     assert entry.alias == "dbbusy"

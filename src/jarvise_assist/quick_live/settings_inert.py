@@ -59,6 +59,7 @@ class InertSetting:
     ``kind="enum"`` stores one of ``choices``.
     ``kind="decimal"`` stores a decimal string inside ``decimal_min``..``decimal_max``.
     A default of ``None`` means the setting is unset until an override is stored.
+    A string default is the value used when no override is stored.
     """
 
     key: str
@@ -87,11 +88,18 @@ class InertSetting:
                 raise ValueError(self.key)
             return
         if self.kind == "decimal":
-            if self.default is not None or self.decimal_min is None or self.decimal_max is None:
+            if self.decimal_min is None or self.decimal_max is None:
                 raise ValueError(self.key)
             low = _decimal_literal(self.decimal_min)
             high = _decimal_literal(self.decimal_max)
-            if low is None or high is None or low <= 0 or high < low:
+            if low is None or high is None or low < 0 or high < low:
+                raise ValueError(self.key)
+            if self.default is None:
+                return
+            if type(self.default) is not str:
+                raise ValueError(self.key)
+            parsed = _decimal_literal(self.default)
+            if parsed is None or parsed < low or parsed > high:
                 raise ValueError(self.key)
             return
         raise ValueError(self.kind)
@@ -305,6 +313,95 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         decimal_min="0.1",
         decimal_max="100",
         help="Account ceiling in U. Unset skips the Main-plus-Quick account check.",
+    ),
+    InertSetting(
+        key="quick_ledger_reconcile_max_symbols",
+        alias="ledsyms",
+        default=6,
+        minimum=1,
+        maximum=20,
+        help="Tracked symbols reconciled on one admission. Above this, refuse reconcile_budget.",
+    ),
+    InertSetting(
+        key="quick_ledger_trade_pages_max",
+        alias="ledpages",
+        default=5,
+        minimum=1,
+        maximum=50,
+        help="userTrades pages per symbol per read. A full last page refuses the read.",
+    ),
+    InertSetting(
+        key="quick_ledger_qty_epsilon",
+        alias="ledeps",
+        default="0",
+        kind="decimal",
+        decimal_min="0",
+        decimal_max="1",
+        help="Quantity tolerance. 0 means exact Decimal equality.",
+    ),
+    InertSetting(
+        key="quick_ledger_unresolved_scope",
+        alias="ledunres",
+        default="account",
+        kind="enum",
+        choices=("account", "symbol"),
+        help="Where an unresolved maybe-sent attempt blocks admission.",
+    ),
+    InertSetting(
+        key="quick_ledger_quarantine_mode",
+        alias="ledqmode",
+        default="derived",
+        kind="enum",
+        choices=("derived", "sticky"),
+        help="derived clears when the contradiction clears. sticky stays until an owner command.",
+    ),
+    InertSetting(
+        key="quick_ledger_quarantine_scope",
+        alias="ledqscope",
+        default="symbol",
+        kind="enum",
+        choices=("symbol", "account"),
+        help="Where a contradicted intent blocks admission.",
+    ),
+    InertSetting(
+        key="quick_ledger_open_exposure",
+        alias="ledexp",
+        default="proportional",
+        kind="enum",
+        choices=("proportional", "hold_planned"),
+        help="OPEN-phase exposure. proportional follows open qty. hold_planned keeps the plan until flat.",
+    ),
+    InertSetting(
+        key="quick_ledger_resolve_retry_s",
+        alias="ledresol",
+        default=60,
+        minimum=10,
+        maximum=3600,
+        help="Minimum seconds before repair queries an attempt the exchange returned NOT_FOUND.",
+    ),
+    InertSetting(
+        key="quick_ledger_funding_attribution",
+        alias="ledfund",
+        default="open_window",
+        kind="enum",
+        choices=("open_window", "symbol_all"),
+        help="open_window counts a funding row only while a Quick on that symbol is open.",
+    ),
+    InertSetting(
+        key="quick_ledger_hedge_mode_action",
+        alias="ledhedge",
+        default="refuse",
+        kind="enum",
+        choices=("refuse",),
+        help="Hedge mode (positionSide other than BOTH) refuses Quick admission.",
+    ),
+    InertSetting(
+        key="quick_ledger_algo_flag_missing_action",
+        alias="ledflag",
+        default="refuse",
+        kind="enum",
+        choices=("refuse",),
+        help="An algo without explicit reduceOnly or closePosition true is main_unpriced.",
     ),
 )
 

@@ -16,6 +16,9 @@ class FakeBinance:
         self.algo_orders: list[dict[str, Any]] = []
         self.order_by_client: dict[tuple[str, str], dict[str, Any]] = {}
         self.algo_by_client: dict[tuple[str, str], dict[str, Any]] = {}
+        self.trades: list[dict[str, Any]] = []
+        self.incomes: list[dict[str, Any]] = []
+        self.server_ms = 0
         self.marks: dict[str, Decimal] = {}
         self.filters: dict[str, SymbolFilters] = {}
         self.wallet: tuple[Decimal, Decimal] = (Decimal("0"), Decimal("0"))
@@ -49,6 +52,68 @@ class FakeBinance:
         if found is None:
             return None
         return dict(found)
+
+    def query_algo_order(
+        self,
+        *,
+        symbol: str,
+        client_algo_id: str | None = None,
+        algo_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Algo lookup by clientAlgoId or algoId. No network."""
+        self._rec(
+            "query_algo_order",
+            symbol=symbol,
+            client_algo_id=client_algo_id,
+            algo_id=algo_id,
+        )
+        found: dict[str, Any] | None = None
+        if client_algo_id is not None:
+            found = self.algo_by_client.get((symbol.upper(), client_algo_id))
+        if found is None and algo_id is not None:
+            for row in self.algo_orders:
+                if (
+                    str(row.get("algoId") or "") == algo_id
+                    and str(row.get("symbol") or "").upper() == symbol.upper()
+                ):
+                    found = row
+                    break
+        if found is None:
+            return None
+        body = dict(found)
+        body.setdefault("algoId", body.get("algoId", ""))
+        body.setdefault("clientAlgoId", client_algo_id or body.get("clientAlgoId", ""))
+        body.setdefault("reduceOnly", body.get("reduceOnly"))
+        body.setdefault("closePosition", body.get("closePosition"))
+        body.setdefault("algoStatus", body.get("algoStatus", body.get("status")))
+        body.setdefault("actualOrderId", body.get("actualOrderId"))
+        return body
+
+    def user_trades(
+        self,
+        *,
+        symbol: str,
+        from_id: int | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Trades at or after ``from_id``. One call is one page. No network."""
+        self._rec("user_trades", symbol=symbol, from_id=from_id, limit=limit)
+        wanted = symbol.upper()
+        rows = [dict(row) for row in self.trades if str(row.get("symbol") or "").upper() == wanted]
+        if from_id is not None:
+            rows = [row for row in rows if int(row["id"]) >= from_id]
+        rows.sort(key=lambda row: int(row["id"]))
+        if limit is not None:
+            return rows[:limit]
+        return rows
+
+    def income(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
+        self._rec("income", symbol=symbol)
+        return _filter_symbol(self.incomes, symbol)
+
+    def server_time_ms(self) -> int:
+        self._rec("server_time_ms")
+        return self.server_ms
 
     def query_algo_by_client_id(self, *, symbol: str, client_id: str) -> dict[str, Any]:
         self._rec("query_algo_by_client_id", symbol=symbol, client_id=client_id)
