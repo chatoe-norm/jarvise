@@ -69,6 +69,7 @@ _EVENT_KINDS = frozenset(
         "quarantine_on",
         "quarantine_off",
         "resolve_defer",
+        "owner_clear",
     }
 )
 # Binance newClientOrderId limit. Same rule as Main ``client_order_id``
@@ -1298,6 +1299,50 @@ def insert_plan_in_tx(
     )
 
 
+def _stored_canonical(stored: object) -> tuple[str, str] | None:
+    """``(kind, bare id)`` from an attempt's persisted exchange id. ``None`` when empty."""
+    if stored is None:
+        return None
+    text = str(stored).strip()
+    if text.startswith("algo:"):
+        kind, bare = "algo", text[5:]
+    else:
+        kind, bare = "regular", text
+    if bare == "" or not bare.isascii() or not bare.isdigit():
+        return None
+    return kind, bare
+
+
+def _conflict_already_recorded(
+    conn: sqlite3.Connection, attempt_id: str, kind: str, exchange_id: str
+) -> bool:
+    rows = conn.execute(
+        """
+        SELECT detail_json FROM assist_quick_event
+        WHERE attempt_id=? AND kind='contradiction'
+        ORDER BY id DESC
+        LIMIT 20
+        """,
+        (attempt_id,),
+    ).fetchall()
+    for row in rows:
+        if row["detail_json"] is None:
+            continue
+        try:
+            detail = json.loads(str(row["detail_json"]))
+        except json.JSONDecodeError:
+            continue
+        if type(detail) is not dict:
+            continue
+        if (
+            detail.get("op") == "ref_conflict"
+            and detail.get("kind") == kind
+            and detail.get("exchange_id") == exchange_id
+        ):
+            return True
+    return False
+
+
 def attach_ref_in_tx(
     conn: sqlite3.Connection,
     *,
@@ -1352,6 +1397,23 @@ def attach_ref_in_tx(
         or str(row["symbol"]) != symbol_s
     ):
         return "mismatch"
+    canonical = _stored_canonical(row["exchange_order_id"])
+    if role == "algo_child":
+        if parent is None or not parent.isascii() or not parent.isdigit():
+            return "parent_mismatch"
+        if canonical is not None and canonical != ("algo", parent):
+            return "parent_mismatch"
+        owner = conn.execute(
+            """
+            SELECT attempt_id FROM assist_quick_order_ref
+            WHERE venue=? AND account_fp=? AND symbol=? AND kind='algo' AND exchange_id=?
+            """,
+            (venue_s, account_s, symbol_s, parent),
+        ).fetchone()
+        if owner is None or str(owner["attempt_id"]) != attempt:
+            return "parent_mismatch"
+    elif canonical is not None and canonical != (kind, bare):
+        return "parent_mismatch"
     conn.execute(
         """
         INSERT INTO assist_quick_order_ref (
@@ -1372,21 +1434,22 @@ def attach_ref_in_tx(
     if stored is None:
         return "missing"
     if str(stored["attempt_id"]) != attempt:
-        _event(
-            conn,
-            kind="contradiction",
-            now_ms=wall,
-            venue=venue_s,
-            symbol=symbol_s,
-            intent_id=intent,
-            attempt_id=attempt,
-            detail={
-                "op": "ref_conflict",
-                "kind": kind,
-                "exchange_id": bare,
-                "other_attempt_id": str(stored["attempt_id"]),
-            },
-        )
+        if not _conflict_already_recorded(conn, attempt, kind, bare):
+            _event(
+                conn,
+                kind="contradiction",
+                now_ms=wall,
+                venue=venue_s,
+                symbol=symbol_s,
+                intent_id=intent,
+                attempt_id=attempt,
+                detail={
+                    "op": "ref_conflict",
+                    "kind": kind,
+                    "exchange_id": bare,
+                    "other_attempt_id": str(stored["attempt_id"]),
+                },
+            )
         return "conflict"
     if role != "algo_child":
         wanted = store_exchange_id(bare, algo=kind == "algo")
