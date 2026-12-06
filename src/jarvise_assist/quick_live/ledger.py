@@ -11,8 +11,9 @@ caller-supplied ``risk_cap_u`` because this PR does not compute the day cap.
 ``algo_slot`` rows use ``symbol=''`` (account-wide). Snapshot ``amount`` is the
 signed position quantity and is excluded from U sums.
 
-``quick_ledger_shared_admission=enforced`` does not hook Main. A live admit in
-that mode fails closed. Other venues stay observe-only. 418 sets ``ban_until_ms``;
+``quick_ledger_shared_admission`` does not hook Main. A live admit fails closed
+in both ``observe`` and ``enforced`` (reason ``live_admission_unavailable``)
+before any read. Demo and paper are unchanged. 418 sets ``ban_until_ms``;
 ``dispatch_blocked`` is the gate. ``run_fenced_dispatch`` is not wrapped here.
 
 Algo fit is observed Main algo orders, plus ``quick_main_headroom_algo``, plus
@@ -20,10 +21,21 @@ Algo fit is observed Main algo orders, plus ``quick_main_headroom_algo``, plus
 against ``quick_algo_cap``. A refused admit rolls the transaction back, so a
 lease change and a reservation commit together or not at all.
 
-Backoff for one limit event is ``min(quick_backoff_max_s, quick_backoff_s *
-quick_backoff_mult)`` seconds, then the later of that delay and ``Retry-After``.
-An existing later timer is not shortened. ``quick_ratelimit_refresh_min`` is
-exposed for a later exchangeInfo fetch; this module does not fetch it.
+Cooldown starts at ``quick_backoff_s`` and then multiplies the previous delay
+(``cooldown_until_ms - updated_at_ms`` on that rate row) by
+``quick_backoff_mult``, capped at ``quick_backoff_max_s``. The later of that
+delay and ``Retry-After`` wins. An existing later timer is not shortened. A
+418 with no ``Retry-After`` bans for ``quick_ban_default_s``. A window record
+does not move ``updated_at_ms`` while a cooldown or ban is stored, so the next
+limit can still read that delay. ``quick_ratelimit_refresh_min`` is exposed
+for a later exchangeInfo fetch; this module does not fetch it.
+
+``quick_ledger_retry_max`` is the total number of pre-read plus lock attempts.
+``1`` means no retry. Snapshot age is the gap between two server-time samples
+around the position read, not the position's ``updateTime``. ``updateTime`` is
+only the snapshot version stamp. ``release_remainder`` does not book fills: a
+positive ``executed_qty`` is refused until those trade ids already have
+realised rows. Reducing exposure (SETTLING) is not in this module.
 
 Policy numbers live in the inert registry. The literals below are not thresholds:
 ``0`` empty sentinel, ``100`` percent base, ``1000`` milliseconds per second,
@@ -36,7 +48,7 @@ import sqlite3
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 
@@ -44,6 +56,7 @@ from jarvise_assist.quick_live.fence import TERMINAL_STATUSES, load_inert_overri
 from jarvise_assist.quick_live.repo import (
     Purpose,
     acquire_symbol_lease_in_tx,
+    is_quick_client_id,
     quick_symbol_busy_in_tx,
 )
 from jarvise_assist.quick_live.settings_inert import inert_int, inert_text, parse_stored_inert
@@ -91,7 +104,26 @@ class _Refused(Exception):
 
 
 class LedgerReader(Protocol):
-    """Reads used before a ledger transaction. No signed writes."""
+    """Reads used before a ledger transaction. No signed writes.
+
+    This is the ledger's reader contract. No adapter in this PR implements it
+    against Binance. Callers inject a fake or a later adapter.
+
+    - ``user_trades`` ``qty`` is signed (buy positive, sell negative). The
+      exchange payload's quantity is unsigned; the adapter must sign it.
+      ``from_id`` is inclusive. When ``from_id`` is omitted the adapter must
+      still bound the read with a time window: the real futures ``userTrades``
+      call requires one when ``fromId`` is absent. Rows are for ``symbol`` only.
+      Optional ``clientOrderId`` is the Quick client id when the adapter has it.
+    - Open orders that are not Quick must carry ``risk_u`` (decimal string).
+      A missing or unparsable ``risk_u`` refuses admission (``main_unpriced``).
+    - ``position_risk_u(symbol)`` is optional. The ledger reads it with
+      ``getattr`` and does not require it on the protocol. It returns the
+      Main position's risk in U for that symbol, or ``None`` when unknown.
+      Unknown risk on a non-Quick position refuses admission.
+    - ``server_time_ms`` is the exchange clock in milliseconds. Snapshot age
+      uses two samples of it, not ``updateTime``.
+    """
 
     def position_risk(self, *, symbol: str | None = None) -> list[Any]: ...
 
@@ -124,6 +156,7 @@ class LedgerSettings:
     backoff_s: int
     backoff_mult: int
     backoff_max_s: int
+    ban_default_s: int
     ratelimit_refresh_min: int
     algo_cap: int
     algo_headroom: int
@@ -206,14 +239,23 @@ class _Trade:
     time_ms: int
     risk_u: str | None
     asset_price: str | None
+    client_id: str
 
 
 @dataclass(frozen=True)
 class _Bound:
+    """One bound snapshot.
+
+    ``server_ts`` is the exchange clock sampled immediately before the position
+    read. ``version_ms`` is the position ``updateTime``, used only as the
+    snapshot dedup id. A flat book has no ``updateTime``.
+    """
+
     server_ts: int | None
     trade_s: int
     position_amt: Decimal
     trades: tuple[_Trade, ...]
+    version_ms: int | None
 
 
 @dataclass(frozen=True)
@@ -235,9 +277,13 @@ class _Pre:
     position_risk_u: dict[str, Decimal | None]
 
 
-def _alert(alert: AlertHook | None, kind: str, op: str) -> None:
-    if alert is not None:
-        alert(kind, {"op": op})
+def _alert(alert: AlertHook | None, kind: str, op: str, reason: str | None = None) -> None:
+    if alert is None:
+        return
+    payload = {"op": op}
+    if reason is not None:
+        payload["reason"] = reason
+    alert(kind, payload)
 
 
 def _guard(method: str) -> None:
@@ -315,6 +361,7 @@ def build_ledger_settings(overrides: Mapping[str, str] | None = None) -> LedgerS
         backoff_s=_int_setting("quick_backoff_s", raw),
         backoff_mult=_int_setting("quick_backoff_mult", raw),
         backoff_max_s=_int_setting("quick_backoff_max_s", raw),
+        ban_default_s=_int_setting("quick_ban_default_s", raw),
         ratelimit_refresh_min=_int_setting("quick_ratelimit_refresh_min", raw),
         algo_cap=_int_setting("quick_algo_cap", raw),
         algo_headroom=_int_setting("quick_algo_headroom", raw),
@@ -483,6 +530,7 @@ def _parse_trade(raw: Mapping[str, Any]) -> _Trade | None:
     if risk_u is not None and _decimal(str(risk_u), signed=False) is None:
         return None
     price = raw.get("asset_price")
+    client = raw.get("clientOrderId")
     return _Trade(
         trade_id,
         order_id,
@@ -493,6 +541,7 @@ def _parse_trade(raw: Mapping[str, Any]) -> _Trade | None:
         when,
         None if risk_u is None else str(risk_u),
         None if price is None else str(price),
+        "" if client is None else str(client).strip(),
     )
 
 
@@ -550,6 +599,10 @@ def _bind(
         trade_before = _highest(before)
         if trade_before is None:
             trade_before = last_known
+        _guard("server_time_ms")
+        read_at = reader.server_time_ms()
+        if type(read_at) is not int:
+            raise TypeError("server_time_ms")
         _guard("position_risk")
         positions = reader.position_risk(symbol=symbol)
         _guard("user_trades")
@@ -563,11 +616,12 @@ def _bind(
         if trade_after != trade_before:
             continue
         scoped = [row for row in positions if str(row.symbol).upper() == symbol]
+        version_ms: int | None = None
         if not scoped:
-            amt, server_ts = Decimal("0"), None
+            amt = Decimal("0")
         else:
-            amt, server_ts = _position_view(scoped)
-            if server_ts is None:
+            amt, version_ms = _position_view(scoped)
+            if version_ms is None:
                 return LedgerResult(False, "snapshot_time")
         total = Decimal("0")
         for trade in before:
@@ -575,7 +629,7 @@ def _bind(
                 total += trade.qty
         if total != amt - generation_start_amt:
             return LedgerResult(False, "position_mismatch")
-        return _Bound(server_ts, trade_before, amt, before)
+        return _Bound(read_at, trade_before, amt, before, version_ms)
     return LedgerResult(False, "snapshot_unbound")
 
 
@@ -668,11 +722,10 @@ def _pread(
     server_ms = reader.server_time_ms()
     if type(server_ms) is not int:
         raise TypeError("server_time_ms")
-    # A flat book has no position stamp. The server clock is the snapshot time.
-    stamp = server_ms if bound.server_ts is None else bound.server_ts
-    if server_ms - stamp > settings.snapshot_max_age_s * _MS_PER_S:
+    # Age is the read, for a flat book and a held book. updateTime is not the age.
+    read_at = bound.server_ts
+    if read_at is None or server_ms - read_at > settings.snapshot_max_age_s * _MS_PER_S:
         return LedgerResult(False, "snapshot_age")
-    bound = replace(bound, server_ts=stamp)
     _guard("open_orders")
     orders = tuple(reader.open_orders(symbol=None))
     _guard("open_algo_orders")
@@ -707,9 +760,24 @@ def _risk_figures(reader: LedgerReader, positions: tuple[Any, ...]) -> dict[str,
     return figures
 
 
-def _fee_blocks(trades: tuple[_Trade, ...], applied: int) -> bool:
+def _fee_blocks(
+    conn: sqlite3.Connection,
+    trades: tuple[_Trade, ...],
+    applied: int,
+    *,
+    venue: str,
+    account_fp: str,
+    generation_start: int,
+) -> bool:
+    """Incomplete fee on a Quick trade above the generation start refuses entries.
+
+    Main trades and ids at or below ``generation_start`` are not Quick's book.
+    """
+    order_ids, client_ids = _quick_owned_ids(conn, venue, account_fp)
     for trade in trades:
-        if trade.trade_id <= applied:
+        if trade.trade_id <= applied or trade.trade_id <= generation_start:
+            continue
+        if not _trade_is_quick(trade, order_ids, client_ids):
             continue
         amount, other = net_trade_amount(
             trade.realized_pnl,
@@ -720,6 +788,45 @@ def _fee_blocks(trades: tuple[_Trade, ...], applied: int) -> bool:
         if other is not None or amount is None:
             return True
     return False
+
+
+def _quick_owned_ids(conn: sqlite3.Connection, venue: str, account_fp: str) -> tuple[set[str], set[str]]:
+    """Order ids and client ids whose attempt uses the Quick client-id prefix."""
+    rows = conn.execute(
+        """
+        SELECT exchange_order_id, target_exchange_order_id, client_order_id
+        FROM assist_quick_attempt
+        WHERE venue=? AND account_fp=?
+        """,
+        (venue, account_fp),
+    ).fetchall()
+    order_ids: set[str] = set()
+    client_ids: set[str] = set()
+    for row in rows:
+        client = row["client_order_id"]
+        if client is None or not is_quick_client_id(str(client)):
+            continue
+        client_ids.add(str(client))
+        for column in ("exchange_order_id", "target_exchange_order_id"):
+            value = row[column]
+            if value is None or str(value) == "":
+                continue
+            text = str(value)
+            order_ids.add(text)
+            if text.startswith(_ALGO_PREFIX):
+                order_ids.add(text[len(_ALGO_PREFIX) :])
+            else:
+                order_ids.add(f"{_ALGO_PREFIX}{text}")
+    return order_ids, client_ids
+
+
+def _trade_is_quick(trade: _Trade, order_ids: set[str], client_ids: set[str]) -> bool:
+    """A trade is Quick only when its order or client id is on a prefixed attempt."""
+    if trade.client_id != "" and is_quick_client_id(trade.client_id) and trade.client_id in client_ids:
+        return True
+    if trade.order_id == "":
+        return False
+    return trade.order_id in order_ids or f"{_ALGO_PREFIX}{trade.order_id}" in order_ids
 
 
 def _quick_ids(conn: sqlite3.Connection, venue: str, account_fp: str) -> tuple[set[str], set[str]]:
@@ -902,11 +1009,12 @@ def _symbol_reserved(
     other = conn.execute(
         """
         SELECT 1 FROM assist_quick_ledger_entry
-        WHERE venue=? AND account_fp=? AND entry_kind='reservation' AND state='open'
+        WHERE venue=? AND account_fp=? AND symbol=?
+          AND entry_kind='reservation' AND state='open'
           AND source='intent' AND source_id != ?
         LIMIT 1
         """,
-        (venue, account_fp, intent_id),
+        (venue, account_fp, symbol, intent_id),
     ).fetchone()
     return other is not None
 
@@ -974,7 +1082,7 @@ def _rate_row(
 ) -> sqlite3.Row | None:
     return conn.execute(
         """
-        SELECT used, limit_value, window_start_ms, cooldown_until_ms, ban_until_ms
+        SELECT used, limit_value, window_start_ms, cooldown_until_ms, ban_until_ms, updated_at_ms
         FROM assist_quick_rate_state
         WHERE venue=? AND scope=? AND scope_id=? AND kind=? AND interval_s=?
         """,
@@ -1099,13 +1207,17 @@ def _record_windows(
             used += window.cost
         cooldown = None if row is None else row["cooldown_until_ms"]
         ban = None if row is None else row["ban_until_ms"]
+        # Keep the limit-event stamp so the next cooldown can read the last delay.
+        stamp = now_ms
+        if row is not None and (cooldown is not None or ban is not None):
+            stamp = int(row["updated_at_ms"])
         _save_rate(
             conn,
             venue,
             window,
             used=used,
             start_ms=start,
-            now_ms=now_ms,
+            now_ms=stamp,
             cooldown_until_ms=None if cooldown is None else int(cooldown),
             ban_until_ms=None if ban is None else int(ban),
         )
@@ -1262,6 +1374,130 @@ def _insert_reservations(
         )
 
 
+def _booked_trade_ids(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+) -> set[int]:
+    rows = conn.execute(
+        """
+        SELECT source_id FROM assist_quick_ledger_entry
+        WHERE venue=? AND account_fp=? AND symbol=?
+          AND resource='risk' AND source='trade' AND entry_kind='realised'
+        """,
+        (venue, account_fp, symbol),
+    ).fetchall()
+    found: set[int] = set()
+    for row in rows:
+        text = str(row["source_id"])
+        if text == "0" or (text.isascii() and text.isdigit() and text[0] != "0"):
+            found.add(int(text))
+    return found
+
+
+def _prefix_applied(current: int, quick_ids: tuple[int, ...], booked: set[int]) -> int:
+    """Highest Quick id at or below which every known Quick id is booked.
+
+    Ids that are not in ``quick_ids`` are not holes. An unbooked Quick id stops
+    the prefix so a later id cannot hide it.
+    """
+    cursor = current
+    for trade_id in sorted(set(quick_ids)):
+        if trade_id <= cursor:
+            continue
+        if trade_id not in booked:
+            break
+        cursor = trade_id
+    return cursor
+
+
+def _insert_realised(
+    conn: sqlite3.Connection,
+    *,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    trade_id: int,
+    amount: str,
+    event_ts: int,
+    now_ms: int,
+) -> None:
+    _insert_entry(
+        conn,
+        venue=venue,
+        account_fp=account_fp,
+        symbol=symbol,
+        resource="risk",
+        source="trade",
+        source_id=str(trade_id),
+        entry_kind="realised",
+        amount=amount,
+        state="consumed",
+        event_ts=event_ts,
+        now_ms=now_ms,
+    )
+
+
+def _book_prefix_realised(
+    conn: sqlite3.Connection,
+    pre: _Pre,
+    *,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    now_ms: int,
+    applied: int,
+    generation_start: int,
+) -> LedgerResult | int:
+    """Book cash rows for unbooked Quick trades with id <= ``trade_S``.
+
+    Does not insert exposure. The snapshot quantity is the position authority,
+    so those trades are not added again as exposure. Returns the contiguous
+    booked Quick prefix, or ``fee_incomplete`` when a Quick fee cannot be priced.
+    """
+    order_ids, client_ids = _quick_owned_ids(conn, venue, account_fp)
+    quick: list[_Trade] = []
+    for trade in pre.bound.trades:
+        if trade.trade_id <= generation_start or trade.trade_id > pre.bound.trade_s:
+            continue
+        if not _trade_is_quick(trade, order_ids, client_ids):
+            continue
+        quick.append(trade)
+    for trade in quick:
+        if _has_entry(
+            conn,
+            venue,
+            account_fp,
+            symbol,
+            "risk",
+            "trade",
+            str(trade.trade_id),
+            "realised",
+        ):
+            continue
+        amount, other = net_trade_amount(
+            trade.realized_pnl,
+            trade.commission,
+            trade.asset,
+            trade.asset_price,
+        )
+        if other is not None or amount is None:
+            return LedgerResult(False, "fee_incomplete")
+        _insert_realised(
+            conn,
+            venue=venue,
+            account_fp=account_fp,
+            symbol=symbol,
+            trade_id=trade.trade_id,
+            amount=amount,
+            event_ts=trade.time_ms,
+            now_ms=now_ms,
+        )
+    booked = _booked_trade_ids(conn, venue, account_fp, symbol)
+    return _prefix_applied(applied, tuple(trade.trade_id for trade in quick), booked)
+
+
 def _apply_snapshot(
     conn: sqlite3.Connection,
     pre: _Pre,
@@ -1271,15 +1507,18 @@ def _apply_snapshot(
     symbol: str,
     now_ms: int,
     marks: tuple[tuple[str, int | None, int | None, int | None], ...],
-) -> None:
-    """Store a bound snapshot when it is not older than the stored watermark.
+    generation_start: int,
+) -> LedgerResult | None:
+    """Store a bound snapshot when its read is not older than the stored watermark.
 
-    Trades with id at or below ``trade_S`` stay inside the snapshot and are not
-    inserted again. ``amount`` on the snapshot row is signed quantity, not U.
+    ``server_ts`` is the read clock. The dedup id is ``updateTime`` when the
+    book is held, and the read clock when it is flat. Quick trades at or below
+    ``trade_S`` get a realised cash row before ``applied`` moves. Their exposure
+    is not inserted again. ``amount`` on the snapshot row is signed quantity, not U.
     """
     stamp = pre.bound.server_ts
     if stamp is None:
-        return
+        return None
     stored_ts = _positions_ts(marks)
     if stored_ts is not None and stamp < stored_ts:
         _upsert_watermark(
@@ -1304,11 +1543,20 @@ def _apply_snapshot(
             applied_trade_id=None,
             now_ms=now_ms,
         )
-        return
-    applied = _applied(marks)
-    if pre.bound.trade_s > applied:
-        applied = pre.bound.trade_s
-    source_id = str(stamp)
+        return None
+    applied = _book_prefix_realised(
+        conn,
+        pre,
+        venue=venue,
+        account_fp=account_fp,
+        symbol=symbol,
+        now_ms=now_ms,
+        applied=_applied(marks),
+        generation_start=generation_start,
+    )
+    if isinstance(applied, LedgerResult):
+        return applied
+    source_id = str(pre.bound.version_ms if pre.bound.version_ms is not None else stamp)
     if not _has_entry(
         conn,
         venue,
@@ -1377,6 +1625,7 @@ def _apply_snapshot(
         applied_trade_id=None,
         now_ms=now_ms,
     )
+    return None
 
 
 def _book_incomes(
@@ -1545,8 +1794,10 @@ def admit_quick_entry(
 ) -> LedgerResult:
     """Reserve one Quick intent. Lease confirm and the reservation share one transaction.
 
-    Exchange reads run before ``BEGIN IMMEDIATE``. A watermark change rolls back
-    and retries at most ``quick_ledger_retry_max`` times, then refuses.
+    Exchange reads run before ``BEGIN IMMEDIATE``. ``quick_ledger_retry_max`` is
+    the total number of attempts. ``1`` does not retry. A watermark change rolls
+    back and the loop tries again until that count is spent, then refuses.
+    Venue ``live`` is refused before any read.
     ``on_before_lock`` runs after the pre-read and before the write lock.
     ``on_locked`` runs inside the lock after the reservation is staged.
     """
@@ -1567,8 +1818,8 @@ def admit_quick_entry(
     if isinstance(parts, LedgerResult):
         return parts
     amounts, risk_cap = parts
-    if resolved.shared_admission == "enforced" and venue_s == "live":
-        return LedgerResult(False, "shared_admission_unavailable")
+    if venue_s == "live":
+        return LedgerResult(False, "live_admission_unavailable")
     for window in rate_windows:
         _check_window(window)
     for index in range(resolved.retry_max):
@@ -1608,6 +1859,7 @@ def admit_quick_entry(
                     now_mono_ms=mono,
                     purpose=purpose,
                     rate_windows=rate_windows,
+                    generation_start_trade_id=generation_start_trade_id,
                     on_locked=on_locked,
                 )
                 if not result.ok:
@@ -1644,17 +1896,26 @@ def _admit_locked(
     now_mono_ms: int,
     purpose: Purpose,
     rate_windows: tuple[RateWindow, ...],
+    generation_start_trade_id: int,
     on_locked: Callable[[], None] | None,
 ) -> LedgerResult:
+    if _intent_has_open(conn, venue, account_fp, intent_id):
+        return LedgerResult(False, "duplicate")
     marks = _watermark_tuple(conn, venue, account_fp, symbol)
-    if _fee_blocks(pre.bound.trades, _applied(marks)):
+    if _fee_blocks(
+        conn,
+        pre.bound.trades,
+        _applied(marks),
+        venue=venue,
+        account_fp=account_fp,
+        generation_start=generation_start_trade_id,
+    ):
         return LedgerResult(False, "fee_incomplete")
     blocked = rate_block_reason(conn, venue, now_wall_ms)
     if blocked is not None:
         return LedgerResult(False, blocked)
     budget = _budget_block(conn, venue, rate_windows, settings, now_wall_ms)
     if budget is not None:
-        _record_windows(conn, venue, rate_windows, now_wall_ms, add_cost=False)
         return LedgerResult(False, budget)
     observed = _main_risk(
         conn,
@@ -1699,8 +1960,6 @@ def _admit_locked(
         return LedgerResult(False, reason, lease.epoch)
     if _symbol_reserved(conn, venue, account_fp, symbol, holder, now_wall_ms, intent_id):
         return LedgerResult(False, "symbol_reserved")
-    if _intent_has_open(conn, venue, account_fp, intent_id):
-        return LedgerResult(False, "duplicate")
     lease = acquire_symbol_lease_in_tx(
         conn,
         venue,
@@ -1723,7 +1982,7 @@ def _admit_locked(
         amounts=amounts,
         now_ms=now_wall_ms,
     )
-    _apply_snapshot(
+    snap = _apply_snapshot(
         conn,
         pre,
         venue=venue,
@@ -1731,7 +1990,10 @@ def _admit_locked(
         symbol=symbol,
         now_ms=now_wall_ms,
         marks=marks,
+        generation_start=generation_start_trade_id,
     )
+    if isinstance(snap, LedgerResult):
+        return snap
     _book_incomes(conn, pre.incomes, venue=venue, account_fp=account_fp, now_ms=now_wall_ms)
     if pre.incomes:
         _upsert_watermark(
@@ -1764,8 +2026,13 @@ def book_fill(
 ) -> LedgerResult:
     """Move one fill from its intent reservation to exposure, and book the cash segment.
 
-    The entry-fee reduction and the realised row are the same transaction.
-    A released reservation is not reopened. An incomplete fee writes nothing.
+    The entry-fee reduction and the realised row are the same transaction when
+    the reservation can absorb the fill. A released reservation, a missing
+    reservation, or an over-consume still books the realised row and the
+    exposure, alerts ``book_mismatch``, and does not drive a reservation
+    negative or reopen a released one. An incomplete fee or an unmapped order
+    writes nothing. One fill does not move ``applied`` across a gap; a later
+    scan advances it over the contiguous booked Quick prefix.
     """
     resolved = resolve_ledger_settings(settings, conn)
     venue_s = _venue(venue)
@@ -1807,21 +2074,38 @@ def book_fill(
             source_id = str(fill.trade_id)
             if _has_entry(conn, venue_s, account_s, symbol_s, "risk", "trade", source_id, "realised"):
                 raise _Refused(LedgerResult(False, "duplicate"))
-            if _released_open(conn, venue_s, account_s, symbol_s, intent):
-                raise _Refused(LedgerResult(False, "released"))
+            for resource, portion in portions.items():
+                if portion == 0:
+                    continue
+                if _has_entry(
+                    conn,
+                    venue_s,
+                    account_s,
+                    _resource_symbol(resource, symbol_s),
+                    resource,
+                    "trade",
+                    source_id,
+                    "exposure",
+                ):
+                    raise _Refused(LedgerResult(False, "duplicate"))
+            released = _released_open(conn, venue_s, account_s, symbol_s, intent)
+            mismatch: str | None = "released" if released else None
             planned: list[tuple[str, Decimal, str]] = []
             for resource, portion in portions.items():
                 consume = portion + fee_part if resource == "risk" else portion
                 if consume == 0 and not fill.terminal:
                     continue
+                if released:
+                    continue
                 row = _open_reservation(conn, venue_s, account_s, symbol_s, resource, intent)
                 if row is None:
                     if consume > 0:
-                        raise _Refused(LedgerResult(False, "no_reservation"))
+                        mismatch = mismatch or "no_reservation"
                     continue
                 remaining = Decimal(str(row["amount"])) - consume
                 if remaining < 0:
-                    raise _Refused(LedgerResult(False, "over_consume"))
+                    mismatch = "over_consume"
+                    remaining = Decimal("0")
                 if remaining == 0:
                     state = "consumed"
                 elif fill.terminal:
@@ -1844,17 +2128,6 @@ def book_fill(
             for resource, portion in portions.items():
                 if portion == 0:
                     continue
-                if _has_entry(
-                    conn,
-                    venue_s,
-                    account_s,
-                    _resource_symbol(resource, symbol_s),
-                    resource,
-                    "trade",
-                    source_id,
-                    "exposure",
-                ):
-                    raise _Refused(LedgerResult(False, "duplicate"))
                 _insert_entry(
                     conn,
                     venue=venue_s,
@@ -1869,21 +2142,19 @@ def book_fill(
                     event_ts=None,
                     now_ms=wall,
                 )
-            _insert_entry(
+            _insert_realised(
                 conn,
                 venue=venue_s,
                 account_fp=account_s,
                 symbol=symbol_s,
-                resource="risk",
-                source="trade",
-                source_id=source_id,
-                entry_kind="realised",
+                trade_id=fill.trade_id,
                 amount=amount,
-                state="consumed",
                 event_ts=fill.event_ts_ms,
                 now_ms=wall,
             )
             _advance_applied(conn, venue_s, account_s, symbol_s, fill.trade_id, wall)
+            if mismatch is not None:
+                _alert(alert, "book_mismatch", "book_fill", mismatch)
         return LedgerResult(True, "booked")
     except _Refused as refused:
         return refused.result
@@ -1900,7 +2171,25 @@ def _advance_applied(
     symbol: str,
     trade_id: int,
     now_ms: int,
+    *,
+    quick_ids: tuple[int, ...] | None = None,
 ) -> None:
+    """Move ``applied`` only across a contiguous booked Quick prefix.
+
+    A single fill passes no ``quick_ids`` and does not raise ``applied``, so an
+    id gap cannot hide an unbooked Quick trade. A scan passes the Quick ids it
+    saw. Dedup stays on the trade id.
+    """
+    marks = _watermark_tuple(conn, venue, account_fp, symbol)
+    current = _applied(marks)
+    if quick_ids is None:
+        new_applied = current
+    else:
+        booked = _booked_trade_ids(conn, venue, account_fp, symbol)
+        new_applied = _prefix_applied(current, quick_ids, booked)
+    last = _last_known(marks)
+    if trade_id > last:
+        last = trade_id
     _upsert_watermark(
         conn,
         venue=venue,
@@ -1908,8 +2197,8 @@ def _advance_applied(
         symbol=symbol,
         stream="trades",
         server_ts=now_ms,
-        last_trade_id=trade_id,
-        applied_trade_id=trade_id,
+        last_trade_id=last,
+        applied_trade_id=new_applied,
         now_ms=now_ms,
     )
 
@@ -1924,34 +2213,67 @@ def release_remainder(
     status: str,
     now_ms: int,
     settings: LedgerSettings | None = None,
+    executed_qty: str = "0",
+    trade_ids: tuple[int, ...] = (),
 ) -> LedgerResult:
     """Release open reservations for one intent when the entry is terminal by query.
 
-    Does not read the exchange. A non-terminal status writes nothing.
-    Lease expiry alone does not call this.
+    Does not read the exchange and does not book fills. Fail closed: a positive
+    ``executed_qty`` is refused (``fills_unbooked``) unless every id in
+    ``trade_ids`` already has a realised row. An empty id list with a positive
+    quantity is refused. Callers book the fills first. ``executed_qty`` of ``0``
+    is an unfilled cancel and may release the remainder. A non-terminal status
+    writes nothing. Lease expiry alone does not call this.
     """
     resolved = resolve_ledger_settings(settings, conn)
     if type(status) is not str or status not in TERMINAL_STATUSES:
         return LedgerResult(False, "not_terminal")
+    qty = _decimal(executed_qty, signed=False)
+    if qty is None:
+        return LedgerResult(False, "amount")
+    if type(trade_ids) is not tuple:
+        raise TypeError("trade_ids")
+    for trade_id in trade_ids:
+        if type(trade_id) is not int or trade_id < 0:
+            raise ValueError("trade_ids")
     venue_s = _venue(venue)
     account_s = _text(account_fp, "account_fp")
     symbol_s = _symbol(symbol)
     intent_s = _text(intent_id, "intent_id")
     wall = _ms(now_ms, "now_ms")
-    with _ledger_tx(conn, resolved):
-        updated = conn.execute(
-            """
-            UPDATE assist_quick_ledger_entry
-            SET state='released', updated_at_ms=?
-            WHERE venue=? AND account_fp=? AND source='intent' AND source_id=?
-              AND entry_kind='reservation' AND state='open'
-              AND (symbol=? OR symbol='')
-            """,
-            (wall, venue_s, account_s, intent_s, symbol_s),
-        )
-        if updated.rowcount == 0:
-            return LedgerResult(False, "none")
-    return LedgerResult(True, "released")
+    try:
+        with _ledger_tx(conn, resolved):
+            if qty > 0:
+                if not trade_ids:
+                    return LedgerResult(False, "fills_unbooked")
+                for trade_id in trade_ids:
+                    if not _has_entry(
+                        conn,
+                        venue_s,
+                        account_s,
+                        symbol_s,
+                        "risk",
+                        "trade",
+                        str(trade_id),
+                        "realised",
+                    ):
+                        return LedgerResult(False, "fills_unbooked")
+            updated = conn.execute(
+                """
+                UPDATE assist_quick_ledger_entry
+                SET state='released', updated_at_ms=?
+                WHERE venue=? AND account_fp=? AND source='intent' AND source_id=?
+                  AND entry_kind='reservation' AND state='open'
+                  AND (symbol=? OR symbol='')
+                """,
+                (wall, venue_s, account_s, intent_s, symbol_s),
+            )
+            if updated.rowcount == 0:
+                return LedgerResult(False, "none")
+        return LedgerResult(True, "released")
+    except sqlite3.Error:
+        _rollback_quietly(conn)
+        return LedgerResult(False, "db_failed")
 
 
 def book_income(
@@ -2011,17 +2333,21 @@ def apply_new_trades(
     now_ms: int,
     settings: LedgerSettings | None = None,
     alert: AlertHook | None = None,
+    generation_start_trade_id: int = 0,
 ) -> LedgerResult:
-    """Apply trades with id above the stored watermark, once each.
+    """Apply Quick trades above the watermark and the generation start, once each.
 
-    Reads happen first. Trades already inside a snapshot (id <= applied) are
-    not added again. A released reservation stays released.
+    Reads happen first. Main trades are skipped: they do not roll the batch
+    back and they do not make a fee incomplete. ``applied`` advances only over
+    the contiguous booked Quick prefix. A released reservation stays released.
     """
     resolved = resolve_ledger_settings(settings, conn)
     venue_s = _venue(venue)
     account_s = _text(account_fp, "account_fp")
     symbol_s = _symbol(symbol)
     wall = _ms(now_ms, "now_ms")
+    if type(generation_start_trade_id) is not int or generation_start_trade_id < 0:
+        raise ValueError("generation_start_trade_id")
     _guard("user_trades")
     rows = reader.user_trades(symbol=symbol_s, from_id=None)
     trades = _parse_trades(list(rows))
@@ -2030,8 +2356,12 @@ def apply_new_trades(
     try:
         with _ledger_tx(conn, resolved):
             applied = _applied(_watermark_tuple(conn, venue_s, account_s, symbol_s))
+            order_ids, client_ids = _quick_owned_ids(conn, venue_s, account_s)
+            quick_ids: list[int] = []
             for trade in trades:
-                if trade.trade_id <= applied:
+                if trade.trade_id <= applied or trade.trade_id <= generation_start_trade_id:
+                    continue
+                if not _trade_is_quick(trade, order_ids, client_ids):
                     continue
                 amount, other = net_trade_amount(
                     trade.realized_pnl,
@@ -2041,29 +2371,22 @@ def apply_new_trades(
                 )
                 if other is not None or amount is None:
                     raise _Refused(LedgerResult(False, "fee_incomplete"))
-                if trade.order_id == "":
-                    raise _Refused(LedgerResult(False, "unmapped"))
                 intent = _intent_for_order(conn, venue_s, account_s, symbol_s, trade.order_id)
-                if intent is None:
-                    raise _Refused(LedgerResult(False, "unmapped"))
                 source_id = str(trade.trade_id)
                 if not _has_entry(conn, venue_s, account_s, symbol_s, "risk", "trade", source_id, "realised"):
-                    _insert_entry(
+                    _insert_realised(
                         conn,
                         venue=venue_s,
                         account_fp=account_s,
                         symbol=symbol_s,
-                        resource="risk",
-                        source="trade",
-                        source_id=source_id,
-                        entry_kind="realised",
+                        trade_id=trade.trade_id,
                         amount=amount,
-                        state="consumed",
                         event_ts=trade.time_ms,
                         now_ms=wall,
                     )
                 if (
-                    trade.risk_u is not None
+                    intent is not None
+                    and trade.risk_u is not None
                     and not _released_open(conn, venue_s, account_s, symbol_s, intent)
                     and not _has_entry(
                         conn, venue_s, account_s, symbol_s, "risk", "trade", source_id, "exposure"
@@ -2101,8 +2424,21 @@ def apply_new_trades(
                             event_ts=None,
                             now_ms=wall,
                         )
-                _advance_applied(conn, venue_s, account_s, symbol_s, trade.trade_id, wall)
-                applied = trade.trade_id
+                quick_ids.append(trade.trade_id)
+            if quick_ids:
+                last_quick = 0
+                for seen_id in quick_ids:
+                    if seen_id > last_quick:
+                        last_quick = seen_id
+                _advance_applied(
+                    conn,
+                    venue_s,
+                    account_s,
+                    symbol_s,
+                    last_quick,
+                    wall,
+                    quick_ids=tuple(quick_ids),
+                )
         return LedgerResult(True, "applied")
     except _Refused as refused:
         return refused.result
@@ -2112,19 +2448,48 @@ def apply_new_trades(
         return LedgerResult(False, "db_failed")
 
 
-def _backoff_ms(settings: LedgerSettings, retry_after_s: int | None) -> int:
-    computed_s = settings.backoff_s * settings.backoff_mult
-    if computed_s > settings.backoff_max_s:
-        computed_s = settings.backoff_max_s
-    computed_ms = computed_s * _MS_PER_S
+def _previous_delay_ms(row: sqlite3.Row | None) -> int | None:
+    """Last cooldown length, from ``cooldown_until_ms - updated_at_ms``."""
+    if row is None or row["cooldown_until_ms"] is None:
+        return None
+    until = int(row["cooldown_until_ms"])
+    updated = int(row["updated_at_ms"])
+    if until <= updated:
+        return None
+    return until - updated
+
+
+def _retry_after_ms(retry_after_s: int | None) -> int | None:
     if retry_after_s is None:
-        return computed_ms
+        return None
     if type(retry_after_s) is not int or retry_after_s < 0:
         raise ValueError("retry_after_s")
-    retry_ms = retry_after_s * _MS_PER_S
-    if retry_ms > computed_ms:
-        return retry_ms
-    return computed_ms
+    return retry_after_s * _MS_PER_S
+
+
+def _limit_delay_ms(
+    settings: LedgerSettings,
+    row: sqlite3.Row | None,
+    *,
+    ban: bool,
+    retry_after_s: int | None,
+) -> int:
+    """Cooldown escalates from the stored delay. A 418 with no header uses the ban default."""
+    if ban:
+        delay = settings.ban_default_s * _MS_PER_S
+    else:
+        previous = _previous_delay_ms(row)
+        if previous is None:
+            delay = settings.backoff_s * _MS_PER_S
+        else:
+            delay = previous * settings.backoff_mult
+        cap = settings.backoff_max_s * _MS_PER_S
+        if delay > cap:
+            delay = cap
+    header = _retry_after_ms(retry_after_s)
+    if header is not None and header > delay:
+        return header
+    return delay
 
 
 def apply_exchange_limit(
@@ -2151,34 +2516,38 @@ def apply_exchange_limit(
         raise ValueError("windows")
     for window in windows:
         _check_window(window)
-    delay = _backoff_ms(resolved, retry_after_s)
-    until = wall + delay
-    with _ledger_tx(conn, resolved):
-        for window in windows:
-            row = _rate_row(conn, venue_s, window)
-            used, start = _window_used(row, window, wall)
-            cooldown = None if row is None else row["cooldown_until_ms"]
-            ban = None if row is None else row["ban_until_ms"]
-            if banned:
-                ban_until = until
-                if ban is not None and int(ban) > ban_until:
-                    ban_until = int(ban)
-                ban = ban_until
-            else:
-                cool_until = until
-                if cooldown is not None and int(cooldown) > cool_until:
-                    cool_until = int(cooldown)
-                cooldown = cool_until
-            _save_rate(
-                conn,
-                venue_s,
-                window,
-                used=used,
-                start_ms=start,
-                now_ms=wall,
-                cooldown_until_ms=None if cooldown is None else int(cooldown),
-                ban_until_ms=None if ban is None else int(ban),
-            )
+    try:
+        with _ledger_tx(conn, resolved):
+            for window in windows:
+                row = _rate_row(conn, venue_s, window)
+                delay = _limit_delay_ms(resolved, row, ban=banned, retry_after_s=retry_after_s)
+                until = wall + delay
+                used, start = _window_used(row, window, wall)
+                cooldown = None if row is None else row["cooldown_until_ms"]
+                ban = None if row is None else row["ban_until_ms"]
+                if banned:
+                    ban_until = until
+                    if ban is not None and int(ban) > ban_until:
+                        ban_until = int(ban)
+                    ban = ban_until
+                else:
+                    cool_until = until
+                    if cooldown is not None and int(cooldown) > cool_until:
+                        cool_until = int(cooldown)
+                    cooldown = cool_until
+                _save_rate(
+                    conn,
+                    venue_s,
+                    window,
+                    used=used,
+                    start_ms=start,
+                    now_ms=wall,
+                    cooldown_until_ms=None if cooldown is None else int(cooldown),
+                    ban_until_ms=None if ban is None else int(ban),
+                )
+    except sqlite3.Error:
+        _rollback_quietly(conn)
+        return LedgerResult(False, "db_failed")
     if banned:
         _alert(alert, "ban", "rate")
     return LedgerResult(True, "recorded")
@@ -2228,7 +2597,7 @@ def repair_ledger(
         with _ledger_tx(conn, resolved):
             for symbol_s, pre in prepared:
                 marks = _watermark_tuple(conn, venue_s, account_s, symbol_s)
-                _apply_snapshot(
+                snap = _apply_snapshot(
                     conn,
                     pre,
                     venue=venue_s,
@@ -2236,7 +2605,10 @@ def repair_ledger(
                     symbol=symbol_s,
                     now_ms=wall,
                     marks=marks,
+                    generation_start=generation_start_trade_id,
                 )
+                if isinstance(snap, LedgerResult):
+                    raise _Refused(snap)
                 _book_incomes(
                     conn,
                     pre.incomes,
@@ -2245,6 +2617,8 @@ def repair_ledger(
                     now_ms=wall,
                 )
         return LedgerResult(True, "repaired")
+    except _Refused as refused:
+        return refused.result
     except sqlite3.Error:
         _rollback_quietly(conn)
         _alert(alert, "db", "repair")
