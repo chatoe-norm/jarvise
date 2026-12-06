@@ -98,6 +98,7 @@ from jarvise_risk import (
     set_risk_cap,
 )
 from jarvise_trade import live_trading_enabled
+from jarvise_web import kill_confirm
 from jarvise_web.admin_partner_api import router as admin_partner_router
 from jarvise_web.csrf import require_admin_csrf
 from jarvise_web.outcomes import derive_outcome, empty_outcome_summary, summarize_outcomes
@@ -1875,31 +1876,128 @@ async def api_observability_persist(
     return RedirectResponse("/ops", status_code=303)
 
 
+def _kill_confirm_actor(credentials: HTTPBasicCredentials | None) -> str:
+    """Name bound into the confirm token. Dev-open has no basic-auth user."""
+    user, password = _web_basic_credentials()
+    if not user and not password and _web_auth_dev_open():
+        return kill_confirm.DEV_OPEN_ACTOR
+    if credentials is None or not credentials.username:
+        return ""
+    return credentials.username
+
+
+def _confirm_refusal(request: Request, code: str, status_code: int) -> JSONResponse:
+    detail = kill_confirm.confirm_detail(code)
+    if wants_json(request):
+        return JSONResponse({"ok": False, "error": code, "detail": detail}, status_code=status_code)
+    raise HTTPException(status_code=status_code, detail=detail)
+
+
+def _confirm_unavailable(request: Request) -> JSONResponse:
+    detail = kill_confirm.UNAVAILABLE_DETAIL
+    payload = {"ok": False, "error": kill_confirm.UNAVAILABLE_CODE, "detail": detail}
+    if wants_json(request):
+        return JSONResponse(payload, status_code=503)
+    raise HTTPException(status_code=503, detail=detail)
+
+
+def _reject_live_auth_gap(request: Request) -> JSONResponse | None:
+    gap = live_auth_gap()
+    if not gap:
+        return None
+    if wants_json(request):
+        return JSONResponse({"ok": False, "error": gap}, status_code=403)
+    raise HTTPException(status_code=403, detail=gap)
+
+
+@app.post("/kill-switch/prepare")
+async def prepare_kill_switch(
+    request: Request,
+    credentials: HTTPBasicCredentials | None = Depends(security),
+    _: None = Depends(require_auth),
+    _csrf: None = Depends(require_admin_csrf),
+) -> Any:
+    """Mint a single-use confirm token. Does not change the kill switch."""
+    body = await _read_json_object(request)
+    state = _json_required_str(body, "state")
+    blocked = _reject_live_auth_gap(request)
+    if blocked is not None:
+        return blocked
+    current = kill_switch_state()
+    if current.get("known") is not True:
+        return _confirm_unavailable(request)
+    try:
+        issued = kill_confirm.issue_confirm(
+            _redis(),
+            actor=_kill_confirm_actor(credentials),
+            action=kill_confirm.normalize_kill_action(state),
+            current=current,
+            ttl_sec=kill_confirm.kill_confirm_ttl_sec(),
+            word=kill_confirm.kill_confirm_word(),
+            now_ms=kill_confirm.now_ms(),
+        )
+    except kill_confirm.KillConfirmUnavailable as exc:
+        logger.warning("kill confirm prepare failed: %s", exc.reason)
+        return _confirm_unavailable(request)
+    if wants_json(request):
+        return JSONResponse(issued)
+    return RedirectResponse("/ops", status_code=303)
+
+
 @app.post("/kill-switch")
 async def set_kill_switch(
     request: Request,
+    credentials: HTTPBasicCredentials | None = Depends(security),
     _: None = Depends(require_auth),
     _csrf: None = Depends(require_admin_csrf),
 ) -> Any:
     body = await _read_json_object(request)
     state = _json_required_str(body, "state")
     reason = _json_optional_str(body, "reason", "")
-    gap = live_auth_gap()
-    if gap:
-        if wants_json(request):
-            return JSONResponse({"ok": False, "error": gap}, status_code=403)
-        raise HTTPException(status_code=403, detail=gap)
-    value = "1" if state.lower() in {"on", "1", "true", "engage"} else "0"
-    clearing = value == "0"
+    token = _json_optional_str(body, "confirm_token", "").strip()
+    blocked = _reject_live_auth_gap(request)
+    if blocked is not None:
+        return blocked
+    if not token:
+        return _confirm_refusal(request, "confirm_token_required", 400)
+    current = kill_switch_state()
+    if current.get("known") is not True:
+        return _confirm_unavailable(request)
+    action = kill_confirm.normalize_kill_action(state)
+    try:
+        client = _redis()
+        ticket = kill_confirm.redeem_confirm(
+            client,
+            raw_token=token,
+            actor=_kill_confirm_actor(credentials),
+            action=action,
+            current=current,
+            now_ms=kill_confirm.now_ms(),
+        )
+    except kill_confirm.KillConfirmError as exc:
+        return _confirm_refusal(request, exc.code, exc.status_code)
+    except kill_confirm.KillConfirmUnavailable as exc:
+        logger.warning("kill confirm redeem failed: %s", exc.reason)
+        return _confirm_unavailable(request)
+    # Token is already spent. A short OFF reason must not skip that check.
     note = optional_owner_reason(reason)
-    if clearing:
+    if action == "off":
         try:
             note = require_owner_reason(reason)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-    kind = "kill_switch_off" if clearing else "kill_switch_on"
+    current = kill_switch_state()
+    if not kill_confirm.snapshots_match(ticket, current):
+        return _confirm_refusal(request, "confirm_state_changed", 409)
+    kind = "kill_switch_off" if action == "off" else "kill_switch_on"
     try:
-        _redis().set(KILL_SWITCH_KEY, value)
+        # Already at the target: log only. Redis SET is skipped.
+        kill_confirm.commit_confirmed_switch(
+            client,
+            key=KILL_SWITCH_KEY,
+            action=action,
+            engaged=bool(current["engaged"]),
+        )
     except Exception as exc:  # noqa: BLE001
         _log_owner_kill_switch(
             kind=kind,
@@ -1909,7 +2007,7 @@ async def set_kill_switch(
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     _log_owner_kill_switch(kind=kind, reason=note, payload={"ok": True})
     if wants_json(request):
-        return JSONResponse({"ok": True, "kill_switch": value == "1"})
+        return JSONResponse({"ok": True, "kill_switch": action == "on"})
     return RedirectResponse("/", status_code=303)
 
 

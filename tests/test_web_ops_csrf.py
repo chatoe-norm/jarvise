@@ -27,6 +27,7 @@ WRITE_CALLS: list[tuple[str, dict[str, Any]]] = [
     ("/api/ingest/health/run", {}),
     ("/api/ingest/backfill", {"symbols": ["BTCUSDT"], "timeframe": "4h", "since": "2024-01-01"}),
     ("/api/observability/persist", {}),
+    ("/kill-switch/prepare", {"state": "on"}),
     ("/kill-switch", {"state": "on"}),
     ("/api/notify/quiet", {"enabled": False}),
     ("/approvals/approve", {"id": "missing"}),
@@ -50,7 +51,8 @@ EXPECT_STATUS = {
     "/api/ingest/health/run": 200,
     "/api/ingest/backfill": 200,
     "/api/observability/persist": 200,
-    "/kill-switch": 200,
+    "/kill-switch/prepare": 200,
+    "/kill-switch": 400,
     "/api/notify/quiet": 200,
     "/approvals/approve": 409,
     "/approvals/reject": 409,
@@ -63,7 +65,8 @@ class _Redis:
     def __init__(self) -> None:
         self.data: dict[str, str] = {}
 
-    def set(self, key: str, value: str) -> None:
+    def set(self, key: str, value: str, ex: int | None = None) -> None:
+        del ex
         self.data[key] = value
 
     def get(self, key: str) -> str | None:
@@ -195,6 +198,7 @@ def test_get_is_not_csrf_gated(client: TestClient) -> None:
     [
         ("/api/universe/add", "symbol"),
         ("/api/universe/remove", "symbol"),
+        ("/kill-switch/prepare", "state"),
         ("/kill-switch", "state"),
         ("/approvals/approve", "id"),
         ("/approvals/reject", "id"),

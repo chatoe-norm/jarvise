@@ -22,8 +22,37 @@ class _Redis:
     def __init__(self) -> None:
         self.data: dict[str, str] = {}
 
-    def set(self, key: str, value: str) -> None:
+    def set(self, key: str, value: str, ex: int | None = None) -> None:
+        del ex
         self.data[key] = value
+
+    def get(self, key: str) -> str | None:
+        return self.data.get(key)
+
+    def getdel(self, key: str) -> str | None:
+        return self.data.pop(key, None)
+
+
+def _prepare_token(client: TestClient, state: str, headers: dict[str, str]) -> str:
+    prepared = client.post("/kill-switch/prepare", json={"state": state}, headers=headers)
+    assert prepared.status_code == 200, prepared.text
+    token = prepared.json()["token"]
+    assert isinstance(token, str) and token
+    return token
+
+
+def _confirm(
+    client: TestClient,
+    state: str,
+    headers: dict[str, str],
+    *,
+    reason: str | None = None,
+) -> object:
+    token = _prepare_token(client, state, headers)
+    body: dict[str, str] = {"state": state, "confirm_token": token}
+    if reason is not None:
+        body["reason"] = reason
+    return client.post("/kill-switch", json=body, headers=headers)
 
 
 def test_reset_rejects_short_reason_and_logs_the_sample(tmp_path: Path) -> None:
@@ -121,21 +150,17 @@ def test_api_reset_returns_422_until_the_reason_is_long(monkeypatch, tmp_path: P
 def test_kill_switch_engage_is_never_blocked_by_a_missing_reason(monkeypatch, tmp_path: Path) -> None:
     client, store = _client(monkeypatch, tmp_path / "ks.db")
     headers = ops_csrf_headers({"Accept": "application/json"})
-    engaged = client.post("/kill-switch", json={"state": "on"}, headers=headers)
+    engaged = _confirm(client, "on", headers)
     assert engaged.status_code == 200
     assert engaged.json()["kill_switch"] is True
     assert store.data["jarvise:kill_switch"] == "1"
-    refused = client.post("/kill-switch", json={"state": "off", "reason": "no"}, headers=headers)
+    refused = _confirm(client, "off", headers, reason="no")
     assert refused.status_code == 422
     assert store.data["jarvise:kill_switch"] == "1"
-    empty = client.post("/kill-switch", json={"state": "off"}, headers=headers)
+    empty = _confirm(client, "off", headers)
     assert empty.status_code == 422
     assert store.data["jarvise:kill_switch"] == "1"
-    cleared = client.post(
-        "/kill-switch",
-        json={"state": "off", "reason": "reviewed the halt cause"},
-        headers=headers,
-    )
+    cleared = _confirm(client, "off", headers, reason="reviewed the halt cause")
     assert cleared.status_code == 200
     assert cleared.json()["kill_switch"] is False
     assert store.data["jarvise:kill_switch"] == "0"
@@ -159,11 +184,7 @@ def test_kill_switch_engage_survives_a_log_failure(monkeypatch, tmp_path: Path) 
         raise OSError("ledger busy")
 
     monkeypatch.setattr("jarvise_web.app.open_db", _boom)
-    engaged = client.post(
-        "/kill-switch",
-        json={"state": "on"},
-        headers=ops_csrf_headers({"Accept": "application/json"}),
-    )
+    engaged = _confirm(client, "on", ops_csrf_headers({"Accept": "application/json"}))
     assert engaged.status_code == 200
     assert store.data["jarvise:kill_switch"] == "1"
 
@@ -171,17 +192,30 @@ def test_kill_switch_engage_survives_a_log_failure(monkeypatch, tmp_path: Path) 
 def test_kill_switch_off_logs_failure_without_clearing(monkeypatch, tmp_path: Path) -> None:
     client, store = _client(monkeypatch, tmp_path / "ks-redis.db")
     headers = ops_csrf_headers({"Accept": "application/json"})
-    assert client.post("/kill-switch", json={"state": "on"}, headers=headers).status_code == 200
+    assert _confirm(client, "on", headers).status_code == 200
     assert store.data["jarvise:kill_switch"] == "1"
+    token = _prepare_token(client, "off", headers)
 
     class _Down:
-        def set(self, key: str, value: str) -> None:
-            raise ConnectionError("redis down")
+        def __init__(self, data: dict[str, str]) -> None:
+            self.data = data
 
-    monkeypatch.setattr("jarvise_web.app._redis", lambda: _Down())
+        def get(self, key: str) -> str | None:
+            return self.data.get(key)
+
+        def getdel(self, key: str) -> str | None:
+            return self.data.pop(key, None)
+
+        def set(self, key: str, value: str, ex: int | None = None) -> None:
+            del ex
+            if key == "jarvise:kill_switch":
+                raise ConnectionError("redis down")
+            self.data[key] = value
+
+    monkeypatch.setattr("jarvise_web.app._redis", lambda: _Down(store.data))
     failed = client.post(
         "/kill-switch",
-        json={"state": "off", "reason": "reviewed the halt cause"},
+        json={"state": "off", "reason": "reviewed the halt cause", "confirm_token": token},
         headers=headers,
     )
     assert failed.status_code == 500
