@@ -2315,7 +2315,7 @@ def _partner_event_checksum(conn: sqlite3.Connection) -> tuple[int, str]:
     rows = conn.execute(
         """
         SELECT rowid, id, units_after_e8, cost_after_micro
-        FROM partner_event
+        FROM partner_event -- partner-event: one-off
         ORDER BY rowid
         """
     ).fetchall()
@@ -2410,7 +2410,7 @@ def _migrate_partner_ledger_owner_flows(conn: sqlite3.Connection) -> None:
                 rowid, {col_list}, payouts_due_micro
             )
             SELECT rowid, {col_list}, {_PARTNER_EVENT_DUE_BACKFILL}
-            FROM partner_event
+            FROM partner_event -- partner-event: one-off
             ORDER BY rowid
             """
         )
@@ -2668,6 +2668,156 @@ def _migrate_assist_quick_live_lease(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+_PARTNER_LEDGER_EPOCH_SQL: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS partner_epoch (
+        epoch_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        reset_id TEXT NOT NULL UNIQUE,
+        cutover_event_rowid INTEGER NOT NULL,
+        cutover_event_id TEXT,
+        cutover_at_ms INTEGER NOT NULL,
+        applied_at_ms INTEGER NOT NULL,
+        nav_seed TEXT NOT NULL,
+        account_value_micro INTEGER NOT NULL,
+        seed_total_units_e8 INTEGER NOT NULL,
+        restart_join_clock INTEGER NOT NULL CHECK (restart_join_clock IN (0, 1)),
+        inputs_digest TEXT NOT NULL,
+        settings_json TEXT NOT NULL,
+        backup_path TEXT NOT NULL,
+        backup_sha256 TEXT NOT NULL,
+        decision_log_id INTEGER NOT NULL REFERENCES owner_decision_log (id),
+        note TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS partner_epoch_partner (
+        epoch_id INTEGER NOT NULL REFERENCES partner_epoch (epoch_id),
+        partner_id TEXT NOT NULL REFERENCES partner (id),
+        pre_units_e8 INTEGER NOT NULL,
+        pre_cost_micro INTEGER NOT NULL,
+        pre_status TEXT NOT NULL,
+        pre_nav TEXT,
+        pre_value_micro INTEGER,
+        seed_amount_micro INTEGER NOT NULL DEFAULT 0,
+        seed_units_e8 INTEGER NOT NULL DEFAULT 0,
+        seed_event_id TEXT,
+        retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1)),
+        pre_name TEXT,
+        retired_name TEXT,
+        retire_event_id TEXT,
+        pre_telegram_bound INTEGER,
+        PRIMARY KEY (epoch_id, partner_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS partner_epoch_request (
+        epoch_id INTEGER NOT NULL REFERENCES partner_epoch (epoch_id),
+        request_id TEXT NOT NULL REFERENCES partner_request (id),
+        prior_status TEXT NOT NULL,
+        PRIMARY KEY (epoch_id, request_id)
+    )
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS partner_epoch_no_update
+    BEFORE UPDATE ON partner_epoch
+    BEGIN
+        SELECT RAISE(ABORT, 'partner_epoch immutable');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS partner_epoch_no_delete
+    BEFORE DELETE ON partner_epoch
+    BEGIN
+        SELECT RAISE(ABORT, 'partner_epoch immutable');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS partner_epoch_partner_no_update
+    BEFORE UPDATE ON partner_epoch_partner
+    BEGIN
+        SELECT RAISE(ABORT, 'partner_epoch_partner immutable');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS partner_epoch_partner_no_delete
+    BEFORE DELETE ON partner_epoch_partner
+    BEGIN
+        SELECT RAISE(ABORT, 'partner_epoch_partner immutable');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS partner_epoch_request_no_update
+    BEFORE UPDATE ON partner_epoch_request
+    BEGIN
+        SELECT RAISE(ABORT, 'partner_epoch_request immutable');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS partner_epoch_request_no_delete
+    BEFORE DELETE ON partner_epoch_request
+    BEGIN
+        SELECT RAISE(ABORT, 'partner_epoch_request immutable');
+    END
+    """,
+)
+
+
+def _migrate_partner_ledger_epoch(conn: sqlite3.Connection) -> None:
+    """Partner-ledger epoch marker. Additive and idempotent.
+
+    ``CREATE ... IF NOT EXISTS`` via ``conn.execute`` only. No ``executescript``,
+    no ``ALTER``, and no data writes. The version number lives in ``MIGRATIONS``.
+    """
+    for statement in _PARTNER_LEDGER_EPOCH_SQL:
+        conn.execute(statement)
+
+
+def _migrate_partner_username(conn: sqlite3.Connection) -> None:
+    """Partner self-set username (migration 51). Additive and idempotent.
+
+    Column sniff + ``ALTER ADD`` only when missing, then
+    ``CREATE ... IF NOT EXISTS``. No INSERT/UPDATE when nothing is missing.
+    """
+    _add_column_if_missing(
+        conn,
+        "partner_web_account",
+        "username_change_count",
+        "INTEGER NOT NULL DEFAULT 0",
+    )
+    _add_column_if_missing(conn, "partner_web_account", "username_set_at_ms", "INTEGER")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS partner_username_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            partner_id TEXT NOT NULL REFERENCES partner (id),
+            old_name TEXT NOT NULL,
+            new_name TEXT NOT NULL,
+            source TEXT NOT NULL CHECK (source IN ('partner', 'admin')),
+            actor TEXT,
+            at_ms INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS partner_username_log_no_update
+        BEFORE UPDATE ON partner_username_log
+        BEGIN
+            SELECT RAISE(ABORT, 'append-only');
+        END
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS partner_username_log_no_delete
+        BEFORE DELETE ON partner_username_log
+        BEGIN
+            SELECT RAISE(ABORT, 'append-only');
+        END
+        """
+    )
+
+
 _ASSIST_QUICK_LIVE_LEDGER_SQL: tuple[str, ...] = (
     """CREATE TRIGGER IF NOT EXISTS assist_quick_lease_no_delete
 BEFORE DELETE ON assist_quick_lease
@@ -2682,7 +2832,7 @@ BEGIN SELECT RAISE(ABORT, 'lease rows are never deleted'); END""",
 
 
 def _migrate_assist_quick_live_ledger(conn: sqlite3.Connection) -> None:
-    """Quick ledger guards (migration 50). Additive and idempotent.
+    """Quick ledger guards (migration 52). Additive and idempotent.
 
     No-delete trigger on the symbol lease, and the hidden override table for
     inert settings. ``CREATE ... IF NOT EXISTS`` via ``conn.execute`` only.
@@ -2748,7 +2898,9 @@ MIGRATIONS: tuple[tuple[int, str, Any, bool], ...] = (
     (47, "partner_condition_settings", _migrate_partner_condition_settings, True),
     (48, "assist_quick_live_foundations", _migrate_assist_quick_live_foundations, True),
     (49, "assist_quick_live_lease", _migrate_assist_quick_live_lease, True),
-    (50, "assist_quick_live_ledger", _migrate_assist_quick_live_ledger, True),
+    (50, "partner_ledger_epoch", _migrate_partner_ledger_epoch, True),
+    (51, "partner_username", _migrate_partner_username, True),
+    (52, "assist_quick_live_ledger", _migrate_assist_quick_live_ledger, True),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 

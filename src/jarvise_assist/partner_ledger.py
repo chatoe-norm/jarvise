@@ -8,7 +8,7 @@ for NAV. Plan helpers take the pool (or pre-cash) value directly.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import ROUND_DOWN, ROUND_UP, Decimal, getcontext
+from decimal import ROUND_DOWN, ROUND_UP, Decimal, InvalidOperation, getcontext
 
 getcontext().prec = max(getcontext().prec, 28)
 
@@ -36,6 +36,16 @@ class PartnerValue:
     fee: Decimal
     net: Decimal
     state: str  # up | down | flat
+
+
+@dataclass(frozen=True)
+class SeedPlan:
+    """One partner's fresh-start units at a chosen NAV. Cost equals the amount."""
+
+    amount: Decimal
+    nav_seed: Decimal
+    units: Decimal
+    cost: Decimal
 
 
 @dataclass(frozen=True)
@@ -177,6 +187,29 @@ def value_of(
         net=net,
         state=state,
     )
+
+
+def plan_seed(*, amount: Decimal, nav_seed: Decimal) -> SeedPlan | Refusal:
+    """Units for a fresh start: floor(amount / nav_seed, 1e-8). Zero amount is allowed.
+
+    ``plan_deposit`` cannot be reused: its first deposit must equal V, which forces NAV 1.
+    Cost basis is the amount, which is this ledger's profit-share high-water mark.
+    """
+    try:
+        amt = Decimal(amount)
+        nav_v = Decimal(nav_seed)
+    except (InvalidOperation, ValueError, TypeError):
+        return Refusal("bad_amount")
+    if not amt.is_finite() or not nav_v.is_finite():
+        return Refusal("bad_amount")
+    if nav_v <= ZERO:
+        return Refusal("nav_not_positive")
+    if amt < ZERO:
+        return Refusal("amount_negative")
+    units = _q_down(amt / nav_v, UNIT)
+    if units < ZERO:
+        return Refusal("bad_amount")
+    return SeedPlan(amount=amt, nav_seed=nav_v, units=units, cost=amt)
 
 
 def plan_deposit(

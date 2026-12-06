@@ -30,6 +30,8 @@ from jarvise_assist.menu import (
     match_menu_label,
 )
 from jarvise_assist.partner_admin import (
+    _partner_channel_on,
+    bind_partner_conn,
     handle_partner_callback,
     handle_partner_text,
     parse_partner_command,
@@ -103,6 +105,34 @@ def process_update(
     delete: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Handle one Telegram update. Ignores foreign chats with no reply."""
+    with bind_partner_conn(conn):
+        return _process_update(
+            conn,
+            update,
+            send=send,
+            answer=answer,
+            edit=edit,
+            futures=futures,
+            now_ms_value=now_ms_value,
+            explore_lookup=explore_lookup,
+            explore_fetch=explore_fetch,
+            delete=delete,
+        )
+
+
+def _process_update(
+    conn: Any,
+    update: dict[str, Any],
+    *,
+    send: Callable[..., Any] | None = None,
+    answer: Callable[..., Any] | None = None,
+    edit: Callable[..., Any] | None = None,
+    futures: Any = None,
+    now_ms_value: int | None = None,
+    explore_lookup: Callable[[str], dict[str, Any] | None] | None = None,
+    explore_fetch: Callable[[str, str, int], list[dict[str, Any]]] | None = None,
+    delete: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
     ts = int(now_ms_value if now_ms_value is not None else now_ms())
     send_fn = send or send_message
     answer_fn = answer or answer_callback
@@ -120,6 +150,8 @@ def process_update(
         cq_id = str(callback.get("id") or "")
         if str(chat) != expected:
             if data.startswith("pp:"):
+                if not _partner_channel_on(conn):
+                    return {"ignored": "partner_telegram_off"}
                 return handle_portal_callback(
                     conn,
                     data,
@@ -250,6 +282,8 @@ def process_update(
         return {"ignored": "no_message"}
     chat = (message.get("chat") or {}).get("id")
     if str(chat) != expected:
+        if not _partner_channel_on(conn):
+            return {"ignored": "partner_telegram_off"}
         return handle_portal_text(
             conn,
             message,

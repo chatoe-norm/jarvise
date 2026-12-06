@@ -1,4 +1,4 @@
-"""Migration 50: lease no-delete trigger and inert override table."""
+"""Migration 52: lease no-delete trigger and inert override table."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ _REPLACE_LEASE = re.compile(
 )
 
 
-def test_migration_50_sql_is_create_if_not_exists_only() -> None:
+def test_migration_52_sql_is_create_if_not_exists_only() -> None:
     source = inspect.getsource(_migrate_assist_quick_live_ledger)
     blob = "\n".join(_ASSIST_QUICK_LIVE_LEDGER_SQL)
     upper = blob.upper()
@@ -38,11 +38,11 @@ def test_migration_50_sql_is_create_if_not_exists_only() -> None:
         assert "IF NOT EXISTS" in statement
 
 
-def test_fresh_db_is_50_and_rerun_writes_nothing(tmp_path: Path) -> None:
+def test_fresh_db_is_52_and_rerun_writes_nothing(tmp_path: Path) -> None:
     conn = connect(tmp_path)
     try:
         version = conn.execute("PRAGMA user_version").fetchone()
-        assert version is not None and int(version[0]) == 50
+        assert version is not None and int(version[0]) == 52
         armed = arm(conn)
         grant = acquire_symbol_lease(
             conn,
@@ -70,9 +70,9 @@ def test_fresh_db_is_50_and_rerun_writes_nothing(tmp_path: Path) -> None:
         conn.close()
 
 
-def test_upgrade_from_49_keeps_lease_rows(tmp_path: Path) -> None:
-    path = tmp_path / "from49.db"
-    conn = connect(tmp_path, "from49.db")
+def test_upgrade_from_51_keeps_lease_rows(tmp_path: Path) -> None:
+    path = tmp_path / "from51.db"
+    conn = connect(tmp_path, "from51.db")
     try:
         armed = arm(conn)
         acquire_symbol_lease(
@@ -80,14 +80,14 @@ def test_upgrade_from_49_keeps_lease_rows(tmp_path: Path) -> None:
         )
         conn.execute("DROP TRIGGER IF EXISTS assist_quick_lease_no_delete")
         conn.execute("DROP TABLE IF EXISTS assist_quick_inert_setting")
-        conn.execute("PRAGMA user_version = 49")
+        conn.execute("PRAGMA user_version = 51")
         conn.commit()
     finally:
         conn.close()
     again = open_db(path)
     try:
         version = again.execute("PRAGMA user_version").fetchone()
-        assert version is not None and int(version[0]) == 50
+        assert version is not None and int(version[0]) == 52
         row = again.execute("SELECT epoch, holder_id FROM assist_quick_lease").fetchone()
         assert row is not None and int(row["epoch"]) == 1 and row["holder_id"] == "holder"
         assert again.execute("SELECT COUNT(*) FROM assist_quick_inert_setting").fetchone()[0] == 0

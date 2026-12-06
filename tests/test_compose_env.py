@@ -64,6 +64,30 @@ def _bounded_int_env_names(root: Path) -> set[str]:
     return names
 
 
+def test_jobs_forwards_partner_reset_settings() -> None:
+    """Epoch-reset knobs reach jobs with the code defaults. Web does not run the reset."""
+    text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    jobs = _service_env(text, "jobs")
+    web = _service_env(text, "web")
+    expected = {
+        "JARVISE_PARTNER_RESET_NAV_SEED": "1.00",
+        "JARVISE_PARTNER_RESET_TOLERANCE_USDT": "1.00",
+        "JARVISE_PARTNER_RESET_BACKUP_MAX_AGE_MIN": "30",
+        "JARVISE_PARTNER_RESET_MIN_INTERVAL_HOURS": "24",
+        "JARVISE_PARTNER_RESET_REQUIRE_FLAT": "true",
+        "JARVISE_PARTNER_RESET_RESTART_JOIN_CLOCK": "true",
+        "JARVISE_PARTNER_RESET_ALLOW_NO_KYC": "false",
+        "JARVISE_PARTNER_RESET_BACKUP_DIR": "",
+        "JARVISE_PARTNER_RESET_REASON_MIN_CHARS": "10",
+        "JARVISE_PARTNER_RETIRE_NAME_SUFFIX": "",
+        "JARVISE_PARTNER_RETIRE_NAME_MAX_LEN": "24",
+    }
+    for key, default in expected.items():
+        assert jobs[key] == f"${{{key}:-{default}}}"
+        if key != "JARVISE_PARTNER_RETIRE_NAME_SUFFIX":
+            assert key not in web
+
+
 def test_jobs_forwards_owner_tx_bounds() -> None:
     """Owner hist/live age settings are forwarded with the code defaults."""
     from jarvise_assist.partner_owner_settings import (
@@ -107,6 +131,62 @@ def test_jobs_and_web_forward_assist_idea_caps_blank() -> None:
             body = path.read_text(encoding="utf-8")
             for key in keys:
                 assert key not in body, path
+
+
+def test_web_and_jobs_forward_partner_username_settings() -> None:
+    """Username settings reach web (/api/partner) and jobs (p add). Blank stays the code default."""
+    from jarvise_assist.partner_username import (
+        ALLOW_PENDING_ENV,
+        CHARSET_ENV,
+        COOLDOWN_HOURS_DEFAULT,
+        COOLDOWN_HOURS_ENV,
+        DEFAULT_CHARSET,
+        DEFAULT_RESERVED,
+        MAX_CHANGES_DEFAULT,
+        MAX_CHANGES_ENV,
+        MAX_LEN_DEFAULT,
+        MAX_LEN_ENV,
+        MIN_LEN_DEFAULT,
+        MIN_LEN_ENV,
+        RATE_LIMIT_DEFAULT,
+        RATE_LIMIT_ENV,
+        RATE_WINDOW_S_DEFAULT,
+        RATE_WINDOW_S_ENV,
+        RELEASE_HOLD_DAYS_DEFAULT,
+        RELEASE_HOLD_DAYS_ENV,
+        RESERVED_ENV,
+        RETIRE_SUFFIX_ENV,
+    )
+
+    text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    expected = {
+        MIN_LEN_ENV: str(MIN_LEN_DEFAULT),
+        MAX_LEN_ENV: str(MAX_LEN_DEFAULT),
+        CHARSET_ENV: DEFAULT_CHARSET,
+        MAX_CHANGES_ENV: str(MAX_CHANGES_DEFAULT),
+        COOLDOWN_HOURS_ENV: str(COOLDOWN_HOURS_DEFAULT),
+        ALLOW_PENDING_ENV: "true",
+        RESERVED_ENV: DEFAULT_RESERVED,
+        RELEASE_HOLD_DAYS_ENV: str(RELEASE_HOLD_DAYS_DEFAULT),
+        RATE_LIMIT_ENV: str(RATE_LIMIT_DEFAULT),
+        RATE_WINDOW_S_ENV: str(RATE_WINDOW_S_DEFAULT),
+    }
+    assert "$" not in DEFAULT_CHARSET
+    for service in ("web", "jobs"):
+        env = _service_env(text, service)
+        for key, default in expected.items():
+            assert env[key] == f"${{{key}:-{default}}}", f"{service} {key}"
+            assert not env[key].endswith(":-}")
+    worker = _service_env(text, "worker")
+    for key in expected:
+        assert key not in worker
+    # Same blank default on web and jobs. An empty value keeps the code fallback.
+    form = f"${{{RETIRE_SUFFIX_ENV}:-}}"
+    web = _service_env(text, "web")
+    jobs = _service_env(text, "jobs")
+    assert web[RETIRE_SUFFIX_ENV] == form
+    assert jobs[RETIRE_SUFFIX_ENV] == form
+    assert RETIRE_SUFFIX_ENV not in worker
 
 
 def test_assist_trade_key_env_is_jobs_only() -> None:

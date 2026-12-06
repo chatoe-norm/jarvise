@@ -87,7 +87,7 @@ def test_removed_night_keys_unknown(tmp_path: Path) -> None:
 
 def test_migration_39_fresh_and_38_upgrade(tmp_path: Path) -> None:
     fresh = open_db(tmp_path / "fresh39.db")
-    assert SCHEMA_VERSION == 50
+    assert SCHEMA_VERSION == 52
     assert schema_version(fresh) == SCHEMA_VERSION
     for table in ("assist_quick_config", "assist_quick_config_log"):
         assert fresh.execute(

@@ -5,6 +5,7 @@ Owner private chat only. Decimal only. Partner notifications go through send_to_
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import hmac
 import logging
@@ -12,6 +13,8 @@ import os
 import re
 import secrets
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from pathlib import Path
@@ -37,6 +40,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Connection for this call stack only. The on/off flag is still read from SQLite
+# at each send; this does not cache the flag.
+_PARTNER_DB: contextvars.ContextVar[sqlite3.Connection | None] = contextvars.ContextVar(
+    "jarvise_partner_db", default=None
+)
+
 BANGKOK = timezone(timedelta(hours=7), name="Asia/Bangkok")
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.\-\u0E00-\u0E7F]{1,24}$")
@@ -55,6 +64,13 @@ _LIMIT_CONFIRM_RE = re.compile(r"^pa:ly:([0-9]+):([0-9a-f]{32})$")
 _LIMIT_CANCEL_RE = re.compile(r"^pa:ln:([0-9]+):([0-9a-f]{32})$")
 _WEB_GATE_MS = 600_000
 WEB_GATED_CMDS = frozenset({"add", "cost", "invite", "unbind"})
+
+
+class _EpochNotCaptured:
+    """The caller did not read the epoch yet. Dispatch reads it before any external work."""
+
+
+_EPOCH_NOT_CAPTURED = _EpochNotCaptured()
 WEB_OWN_CMDS = frozenset(
     {"init", "dep", "cv", "wd", "close", "paid", "fix", "carry", "owner", "fee", "limits"}
 )
@@ -99,7 +115,8 @@ HELP_TEXT = (
     "p fee default <เปอร์เซ็นต์> — เปลี่ยนค่าเริ่มต้น (ยืนยันก่อน)\n"
     "p fee <ชื่อ> <เปอร์เซ็นต์|default> — กำหนดส่วนแบ่งรายคน (ยืนยันก่อน)\n"
     "p limits — ดูเงื่อนไขพอร์ต\n"
-    "p limits <convert|withdraw|deposit|close|request|invite|maxthb|spread> <ค่า> — เปลี่ยนเงื่อนไข (ยืนยันก่อน)\n"
+    "p limits <convert|withdraw|deposit|close|request|invite|maxthb|spread|telegram> "
+    "<ค่า|on|off> — เปลี่ยนเงื่อนไข (ยืนยันก่อน)\n"
     "p dep <ชื่อ> <จำนวน> — บันทึกฝาก (ยืนยันก่อน)\n"
     "p cost <ชื่อ> <ทุนใหม่> <เหตุผล> — ปรับทุน (เหตุผลอย่างน้อย 10 ตัวอักษร)\n"
     "p invite <ชื่อ> — ออกลิงก์เชิญผูก Telegram\n"
@@ -121,6 +138,9 @@ HELP_TEXT = (
 
 _GATE_MSG = "คำสั่งพอร์ตร่วมใช้ได้เฉพาะแชทส่วนตัวกับบอท"
 _FAIL_MSG = "ทำไม่สำเร็จ — ยังไม่บันทึกอะไร"
+TELEGRAM_PARTNER_OFF_MSG = (
+    "สร้างบัญชีพาร์ทเนอร์ผ่าน LINE MiniApp เท่านั้น\nCreate partner accounts in the LINE MiniApp only."
+)
 _ONE_LINE_MSG = "ส่งทีละคำสั่ง (1 บรรทัดต่อข้อความ)"
 
 _STORE_TH: dict[str, str] = {
@@ -155,6 +175,8 @@ _STORE_TH: dict[str, str] = {
     "kyc_invalid": "ข้อมูลรับเงินไม่ครบหรือไม่ถูกต้อง",
     "kyc_key": "ยังไม่ได้ตั้งคีย์ข้อมูลรับเงิน",
     "admin_exempt": "แอดมินไม่ต้องกรอก",
+    "stale_epoch": "คำสั่งนี้สร้างก่อนรีเซ็ตบัญชี — ส่งใหม่",
+    "command_cancelled": "คำสั่งนี้สร้างก่อนรีเซ็ตบัญชี — ส่งใหม่",
 }
 
 _VALUE_TH: dict[str, str] = {
@@ -237,6 +259,54 @@ def parse_amount(raw: str, *, allow_zero: bool) -> Decimal | None:
     return value
 
 
+@contextmanager
+def bind_partner_conn(conn: sqlite3.Connection) -> Iterator[None]:
+    """Expose ``conn`` to ``send_to_partner`` for the current call stack."""
+    token = _PARTNER_DB.set(conn)
+    try:
+        yield
+    finally:
+        _PARTNER_DB.reset(token)
+
+
+def _partner_channel_on(conn: sqlite3.Connection) -> bool:
+    """Today's behaviour when the switch cannot be read. Never raises."""
+    try:
+        return ps.get_telegram_partner_enabled(conn)
+    except Exception:  # noqa: BLE001
+        logger.warning("partner telegram switch unreadable; keeping partner routes")
+        return True
+
+
+class PartnerSendSkipped:
+    """Partner Telegram is off. Falsy, so it is not a successful send, and not a failure."""
+
+    skipped = True
+
+    def __bool__(self) -> bool:
+        return False
+
+    def __repr__(self) -> str:
+        return "PartnerSendSkipped()"
+
+
+PARTNER_SEND_SKIPPED = PartnerSendSkipped()
+
+
+def partner_send_skipped(result: Any) -> bool:
+    return bool(getattr(result, "skipped", False))
+
+
+def partner_send_failed(result: Any) -> bool:
+    """A real send failure. A skipped (channel off) result is not a failure."""
+    return not partner_send_skipped(result) and not result
+
+
+def partner_send_ok(result: Any) -> bool:
+    """True only when a partner message was actually handed to Telegram."""
+    return bool(result) and not partner_send_skipped(result)
+
+
 def kind_th(kind: str) -> str:
     return {
         "deposit": "ฝาก",
@@ -252,8 +322,15 @@ def send_to_partner(
     text: str,
     *,
     reply_markup: dict[str, Any] | None = None,
-) -> bool:
-    """Send to a bound non-admin partner. All callback_data must start with pp:."""
+    conn: sqlite3.Connection | None = None,
+) -> bool | PartnerSendSkipped:
+    """Send to a bound non-admin partner. All callback_data must start with pp:.
+
+    When partner Telegram is off, return ``PARTNER_SEND_SKIPPED`` without calling
+    ``send``. If ``send`` itself returns that sentinel, return it unchanged so a
+    nested call is not reported as a successful send. The log line has no chat
+    id and no message body.
+    """
     try:
         tg = row["telegram_user_id"] if not isinstance(row, dict) else row.get("telegram_user_id")
         is_admin = int(row["is_admin"] if not isinstance(row, dict) else row.get("is_admin") or 0)
@@ -268,7 +345,13 @@ def send_to_partner(
                     data = str(btn.get("callback_data") or "")
                     if not data.startswith("pp:"):
                         return False
+        db = conn if conn is not None else _PARTNER_DB.get()
+        if db is not None and not _partner_channel_on(db):
+            logger.info("partner telegram notice skipped")
+            return PARTNER_SEND_SKIPPED
         result = send(text, reply_markup=reply_markup, chat_id=str(tg), protect_content=True)
+        if partner_send_skipped(result):
+            return PARTNER_SEND_SKIPPED
         return result is not None and result is not False
     except Exception as exc:  # noqa: BLE001
         logger.warning("partner send failed: %s", type(exc).__name__)
@@ -383,8 +466,7 @@ def parse_partner_command(text: str) -> dict[str, Any] | None:
     if head == "limits":
         if len(parts) == 2:
             return {"cmd": "limits", "mode": "show"}
-        kinds = ("convert", "withdraw", "deposit", "close", "request", "invite", "maxthb", "spread")
-        if len(parts) == 4 and parts[2].lower() in kinds:
+        if len(parts) == 4 and parts[2].lower() in ps.LIMIT_KINDS:
             canonical = ps.canonical_limit_value(parts[2].lower(), parts[3])
             if canonical is None:
                 return {"error": "usage"}
@@ -405,7 +487,7 @@ def is_admin_private(chat: dict[str, Any] | None, from_user: dict[str, Any] | No
 
 
 def _has_events(conn: sqlite3.Connection) -> bool:
-    row = conn.execute("SELECT 1 FROM partner_event LIMIT 1").fetchone()
+    row = conn.execute("SELECT 1 FROM partner_event LIMIT 1 -- partner-event: all-history").fetchone()
     return row is not None
 
 
@@ -437,13 +519,17 @@ def _pending_request(conn: sqlite3.Connection, partner_id: str, *, now_ms: int) 
 
 
 def _latest_nav(conn: sqlite3.Connection) -> tuple[Decimal, int] | None:
+    from jarvise_assist.partner_epoch import event_floor_rowid
+
     row = conn.execute(
         """
         SELECT nav, COALESCE(effective_at_ms, created_at_ms) AS t
-        FROM partner_event
+        FROM partner_event -- partner-event: floor
+        WHERE rowid > ?
         ORDER BY t DESC, rowid DESC
         LIMIT 1
-        """
+        """,
+        (event_floor_rowid(conn),),
     ).fetchone()
     if row is None:
         return None
@@ -1170,12 +1256,18 @@ def _owner_note(tran_id: str) -> str:
 
 def _owner_already_recorded(conn: sqlite3.Connection, *, side: str, tran_id: str) -> bool:
     eid = _owner_event_id(tran_id)
-    if conn.execute("SELECT 1 AS n FROM partner_event WHERE id = ?", (eid,)).fetchone() is not None:
+    if (
+        conn.execute(
+            "SELECT 1 AS n FROM partner_event WHERE id = ? -- partner-event: all-history",
+            (eid,),
+        ).fetchone()
+        is not None
+    ):
         return True
     kind = "owner_deposit" if side == "dep" else "owner_redeem"
     rows = conn.execute(
         """
-        SELECT note FROM partner_event
+        SELECT note FROM partner_event -- partner-event: all-history
         WHERE kind = ? AND note IS NOT NULL
         """,
         (kind,),
@@ -1435,7 +1527,16 @@ def _handle_init(conn: sqlite3.Connection, *, send: Any, futures: Any, now_ms: i
     return {"ok": True, "cmd": "init", "preview": True}
 
 
-def _handle_add(conn: sqlite3.Connection, name: str, *, send: Any, now_ms: int) -> dict[str, Any]:
+def _handle_add(
+    conn: sqlite3.Connection,
+    name: str,
+    *,
+    send: Any,
+    now_ms: int,
+    command_id: int | None = None,
+    command_created_ms: int | None = None,
+    expected_epoch_id: int | None = None,
+) -> dict[str, Any]:
     if not _has_events(conn):
         send("ยังไม่ได้ตั้งต้น\nพิมพ์ p init")
         return {"ok": False, "reason": "not_init"}
@@ -1443,8 +1544,22 @@ def _handle_add(conn: sqlite3.Connection, name: str, *, send: Any, now_ms: int) 
     if existing is not None:
         send(_name_taken_text(str(existing["name"]), closed=str(existing["status"]) == "closed"))
         return {"ok": False, "reason": "duplicate_name"}
+    # Local import: partner_username imports this module at load time.
+    # Telegram-off is refused in the dispatcher before this function runs.
+    from jarvise_assist.partner_username import name_is_held
+
+    if name_is_held(conn, ps.name_key(name), int(now_ms)):
+        send(_name_taken_text(name, closed=False))
+        return {"ok": False, "reason": "duplicate_name"}
     try:
-        created = ps.create_partner(conn, name=name, now_ms=now_ms)
+        created = ps.create_partner(
+            conn,
+            name=name,
+            now_ms=now_ms,
+            command_id=command_id,
+            command_created_ms=command_created_ms,
+            expected_epoch_id=expected_epoch_id,
+        )
     except sqlite3.IntegrityError:
         again = _find_partner_by_name(conn, name)
         label = str(again["name"]) if again is not None else name
@@ -1572,6 +1687,9 @@ def _handle_cost(
     send: Any,
     futures: Any,
     now_ms: int,
+    command_id: int | None = None,
+    command_created_ms: int | None = None,
+    expected_epoch_id: int | None = None,
 ) -> dict[str, Any]:
     if not _has_events(conn):
         send("ยังไม่ได้ตั้งต้น\nพิมพ์ p init")
@@ -1597,7 +1715,17 @@ def _handle_cost(
         return {"ok": False, "reason": av.reason}
 
     fee_before = _fee_if_closed(ps.view_partner(conn, str(row["id"]), av.value))
-    result = ps.apply_adjust_cost(conn, str(row["id"]), new_cost, reason.strip(), av.value, now_ms)
+    result = ps.apply_adjust_cost(
+        conn,
+        str(row["id"]),
+        new_cost,
+        reason.strip(),
+        av.value,
+        now_ms,
+        command_id=command_id,
+        command_created_ms=command_created_ms,
+        expected_epoch_id=expected_epoch_id,
+    )
     if not result.get("ok"):
         send(thai_reason(str(result.get("reason") or "")))
         return {"ok": False, "reason": result.get("reason")}
@@ -1619,7 +1747,16 @@ def _handle_cost(
     return {"ok": True, "cmd": "cost"}
 
 
-def _handle_invite(conn: sqlite3.Connection, name: str, *, send: Any, now_ms: int) -> dict[str, Any]:
+def _handle_invite(
+    conn: sqlite3.Connection,
+    name: str,
+    *,
+    send: Any,
+    now_ms: int,
+    command_id: int | None = None,
+    command_created_ms: int | None = None,
+    expected_epoch_id: int | None = None,
+) -> dict[str, Any]:
     if not _has_events(conn):
         send("ยังไม่ได้ตั้งต้น\nพิมพ์ p init")
         return {"ok": False, "reason": "not_init"}
@@ -1651,7 +1788,14 @@ def _handle_invite(conn: sqlite3.Connection, name: str, *, send: Any, now_ms: in
     if row["telegram_user_id"] is not None:
         send(f"{name} ผูกอยู่แล้ว — พิมพ์ p unbind {name} ก่อน")
         return {"ok": False, "reason": "already_bound"}
-    out = ps.create_invite(conn, str(row["id"]), now_ms=now_ms)
+    out = ps.create_invite(
+        conn,
+        str(row["id"]),
+        now_ms=now_ms,
+        command_id=command_id,
+        command_created_ms=command_created_ms,
+        expected_epoch_id=expected_epoch_id,
+    )
     if not out.get("ok"):
         send(thai_reason(str(out.get("reason") or "")))
         return {"ok": False, "reason": out.get("reason")}
@@ -1743,16 +1887,17 @@ def _release_closed_binding(
     tg = partner["telegram_user_id"]
     if tg is None or int(partner["is_admin"] or 0) == 1:
         return []
-    sent_ok = send_to_partner(send, partner, note)
+    sent = send_to_partner(send, partner, note, conn=conn)
     if str(partner["status"]) != "closed":
         return []
     name = str(partner["name"])
     dues = _due_for(conn, str(partner["id"]))
-    if sent_ok and not dues:
+    # A skipped send is not delivery, so the bind stays. It is also not a failure.
+    if partner_send_ok(sent) and not dues:
         ps.unbind_partner(conn, str(partner["id"]), now_ms=now_ms)
         return []
     warnings: list[str] = []
-    if not sent_ok:
+    if partner_send_failed(sent):
         warnings.append(_warn_send_fail_due() if dues else _warn_send_fail(name))
     if dues:
         warnings.append(_warn_still_due())
@@ -1765,7 +1910,16 @@ def _append_warnings(body: str, warnings: list[str]) -> str:
     return body + "\n" + "\n".join(warnings)
 
 
-def _handle_unbind(conn: sqlite3.Connection, name: str, *, send: Any, now_ms: int) -> dict[str, Any]:
+def _handle_unbind(
+    conn: sqlite3.Connection,
+    name: str,
+    *,
+    send: Any,
+    now_ms: int,
+    command_id: int | None = None,
+    command_created_ms: int | None = None,
+    expected_epoch_id: int | None = None,
+) -> dict[str, Any]:
     row = _find_partner_by_name(conn, name)
     if row is None:
         send(thai_reason("not_found"))
@@ -1781,7 +1935,18 @@ def _handle_unbind(conn: sqlite3.Connection, name: str, *, send: Any, now_ms: in
         if any(item.get("stage") == "carry_closed" for item in open_rows):
             send(f"{name} ปิดแล้วและยังมีเศษค้าง — ใช้ p carry ก่อน")
             return {"ok": False, "reason": "payout_due"}
-    ps.unbind_partner(conn, str(row["id"]), now_ms=now_ms)
+    unbound = ps.unbind_partner(
+        conn,
+        str(row["id"]),
+        now_ms=now_ms,
+        command_id=command_id,
+        command_created_ms=command_created_ms,
+        expected_epoch_id=expected_epoch_id,
+    )
+    if not unbound.get("ok"):
+        reason = str(unbound.get("reason") or "")
+        send(thai_reason(reason))
+        return {"ok": False, "reason": reason}
     send(f"ยกเลิกการผูก {name} แล้ว")
     return {"ok": True, "cmd": "unbind"}
 
@@ -2459,16 +2624,7 @@ def compose_web_command(body: Any) -> dict[str, Any]:
     elif cmd == "limits":
         kind = body.get("kind")
         value = body.get("value")
-        if kind not in (
-            "convert",
-            "withdraw",
-            "deposit",
-            "close",
-            "request",
-            "invite",
-            "maxthb",
-            "spread",
-        ) or not isinstance(value, str):
+        if not isinstance(kind, str) or kind not in ps.LIMIT_KINDS or not isinstance(value, str):
             return _compose_fail(HELP_TEXT)
         text = f"p limits {kind} {value.strip()}"
         partner_name = None
@@ -2585,6 +2741,49 @@ def _reason_code(result: dict[str, Any]) -> str:
     return "failed"
 
 
+def _command_before_cutover(conn: sqlite3.Connection, created_ms: int) -> bool:
+    """Stored command created before the latest epoch. No epoch is never stale."""
+    from jarvise_assist.partner_epoch import command_before_cutover
+
+    return command_before_cutover(conn, int(created_ms))
+
+
+def _latest_epoch_id(conn: sqlite3.Connection) -> int | None:
+    """Epoch id to capture before a stored command does any external read.
+
+    None means there was no epoch. A reset that commits later changes it.
+    """
+    from jarvise_assist.partner_epoch import latest_epoch_id
+
+    return latest_epoch_id(conn)
+
+
+def _mark_stale_claim(
+    conn: sqlite3.Connection, row_id: int, now_ms: int, *, reason: str = "stale_epoch"
+) -> None:
+    """Mark a claimed web command failed only while it is still ``confirmed``.
+
+    A row that is already ``cancelled`` keeps that status and its reason.
+    """
+    with transaction(conn):
+        conn.execute(
+            """
+            UPDATE partner_web_commands
+            SET status = 'failed', reason = ?, decided_ms = ?
+            WHERE id = ? AND status = 'confirmed'
+            """,
+            (reason, int(now_ms), int(row_id)),
+        )
+
+
+def _refuse_stale_command(answer: Any, edit: Any, mid: Any) -> dict[str, Any]:
+    text = thai_reason("stale_epoch")
+    answer(text)
+    if mid is not None:
+        edit(int(mid), text, reply_markup={"inline_keyboard": []})
+    return {"ok": False, "reason": "stale_epoch"}
+
+
 def _web_gate_cmd_ok(row: sqlite3.Row) -> bool:
     """A tap may only run a gated command whose stored text still parses to the stored cmd."""
     cmd = str(row["cmd"] or "")
@@ -2658,6 +2857,12 @@ def _handle_web_gate_callback(
             edit(int(mid), _GATE_BAD_MSG, reply_markup={"inline_keyboard": []})
         logger.warning("partner web gate refused a stored command id=%s", row_id)
         return {"ok": False, "reason": "bad_cmd"}
+    expected_epoch_id: int | None = None
+    if confirm is not None:
+        # Before the claim and before the handler's account read.
+        expected_epoch_id = _latest_epoch_id(conn)
+        if _command_before_cutover(conn, int(row["created_ms"])):
+            return _refuse_stale_command(answer, edit, mid)
     with transaction(conn):
         cur = conn.execute(
             """
@@ -2692,9 +2897,16 @@ def _handle_web_gate_callback(
         futures=futures,
         now_ms=int(now_ms),
         entered_by="web",
+        command_created_ms=int(row["created_ms"]),
+        command_id=row_id,
+        expected_epoch_id=expected_epoch_id,
     )
     if not result.get("ok"):
-        mark_web_command(conn, row_id, "failed", reason=_reason_code(result), now_ms=int(now_ms))
+        reason = str(result.get("reason") or "")
+        if reason in ("stale_epoch", "command_cancelled"):
+            _mark_stale_claim(conn, row_id, int(now_ms), reason=reason)
+        else:
+            mark_web_command(conn, row_id, "failed", reason=_reason_code(result), now_ms=int(now_ms))
     answer()
     body = captured[-1] if captured else ("✅ ทำแล้ว" if result.get("ok") else _FAIL_MSG)
     if mid is not None:
@@ -2764,9 +2976,79 @@ def dispatch_admin_command(
     futures: Any = None,
     now_ms: int,
     entered_by: str = "admin",
+    command_created_ms: int | None = None,
+    command_id: int | None = None,
+    expected_epoch_id: int | None | _EpochNotCaptured = _EPOCH_NOT_CAPTURED,
 ) -> dict[str, Any]:
-    """Route one admin ``p`` command. Typed Telegram leaves ``entered_by`` as ``admin``."""
+    """Route one admin ``p`` command. Typed Telegram leaves ``entered_by`` as ``admin``.
+
+    ``command_created_ms`` and ``command_id`` are set together only for a stored
+    web command. The gate passes the epoch id it captured before the claim.
+    Omitting it captures the id here, still before any external read. The
+    mutation requires that id, the cutover, and the claimed row inside its own
+    immediate transaction. Typed owner chat passes neither id, so it is
+    unchanged. With no epoch the captured id is None and stays a no-op until a
+    reset inserts one.
+    """
+    with bind_partner_conn(conn):
+        return _dispatch_admin_command(
+            conn,
+            text,
+            send=send,
+            edit=edit,
+            futures=futures,
+            now_ms=now_ms,
+            entered_by=entered_by,
+            command_created_ms=command_created_ms,
+            command_id=command_id,
+            expected_epoch_id=expected_epoch_id,
+        )
+
+
+def _stored_command_kwargs(
+    command_id: int | None,
+    command_created_ms: int | None,
+    expected_epoch_id: int | None,
+) -> dict[str, int | None]:
+    """Pass a stored claim into a mutation only when the gate supplied its row id.
+
+    A creation time without a row id is the dispatch-level stale check. The
+    mutation must not treat that pair as a stored command. ``expected_epoch_id``
+    may be None: that is the captured identity when there was no epoch.
+    """
+    if command_id is None:
+        return {"command_id": None, "command_created_ms": None}
+    return {
+        "command_id": int(command_id),
+        "command_created_ms": command_created_ms,
+        "expected_epoch_id": expected_epoch_id,
+    }
+
+
+def _dispatch_admin_command(
+    conn: sqlite3.Connection,
+    text: str,
+    *,
+    send: Any,
+    edit: Any = None,
+    futures: Any = None,
+    now_ms: int,
+    entered_by: str = "admin",
+    command_created_ms: int | None = None,
+    command_id: int | None = None,
+    expected_epoch_id: int | None | _EpochNotCaptured = _EPOCH_NOT_CAPTURED,
+) -> dict[str, Any]:
     try:
+        # Capture before the cutover read's callers do any external work. A
+        # value passed in was captured even earlier, before the claim.
+        epoch_for_write: int | None = None
+        if command_id is not None:
+            if isinstance(expected_epoch_id, _EpochNotCaptured):
+                epoch_for_write = _latest_epoch_id(conn)
+            else:
+                epoch_for_write = expected_epoch_id
+        if command_created_ms is not None and _command_before_cutover(conn, int(command_created_ms)):
+            return {"ok": False, "reason": "stale_epoch"}
         raw = text or ""
         if _CMD_RE.match(raw):
             non_empty = [line for line in raw.splitlines() if line.strip()]
@@ -2780,6 +3062,9 @@ def dispatch_admin_command(
             send(HELP_TEXT)
             return {"ok": False, "reason": "usage"}
         cmd = str(parsed.get("cmd") or "")
+        if cmd in ("add", "invite") and not _partner_channel_on(conn):
+            send(TELEGRAM_PARTNER_OFF_MSG)
+            return {"ok": False, "reason": "telegram_partner_off"}
         if cmd == "overview":
             return _handle_overview(conn, send=send, futures=futures, now_ms=now_ms)
         if cmd == "help":
@@ -2787,7 +3072,13 @@ def dispatch_admin_command(
         if cmd == "init":
             return _handle_init(conn, send=send, futures=futures, now_ms=now_ms)
         if cmd == "add":
-            return _handle_add(conn, str(parsed["name"]), send=send, now_ms=now_ms)
+            return _handle_add(
+                conn,
+                str(parsed["name"]),
+                send=send,
+                now_ms=now_ms,
+                **_stored_command_kwargs(command_id, command_created_ms, epoch_for_write),
+            )
         if cmd == "dep":
             return _handle_dep(
                 conn,
@@ -2806,11 +3097,24 @@ def dispatch_admin_command(
                 send=send,
                 futures=futures,
                 now_ms=now_ms,
+                **_stored_command_kwargs(command_id, command_created_ms, epoch_for_write),
             )
         if cmd == "invite":
-            return _handle_invite(conn, str(parsed["name"]), send=send, now_ms=now_ms)
+            return _handle_invite(
+                conn,
+                str(parsed["name"]),
+                send=send,
+                now_ms=now_ms,
+                **_stored_command_kwargs(command_id, command_created_ms, epoch_for_write),
+            )
         if cmd == "unbind":
-            return _handle_unbind(conn, str(parsed["name"]), send=send, now_ms=now_ms)
+            return _handle_unbind(
+                conn,
+                str(parsed["name"]),
+                send=send,
+                now_ms=now_ms,
+                **_stored_command_kwargs(command_id, command_created_ms, epoch_for_write),
+            )
         if cmd == "cv":
             return _handle_cv_wd_close(
                 conn, str(parsed["name"]), "convert", send=send, futures=futures, now_ms=now_ms
@@ -2927,6 +3231,7 @@ _LIMIT_LABELS = {
     "invite": "ลิงก์เชิญหมดอายุ",
     "maxthb": "ฝากสูงสุด",
     "spread": "สเปรดเรทฝาก",
+    "telegram": "ช่อง Telegram พาร์ทเนอร์",
 }
 _PREVIEW_LIMIT = 3500
 
@@ -3116,6 +3421,8 @@ def _limit_current(conn: sqlite3.Connection, kind: str) -> str:
         return str(ps.invite_ttl_hours(conn))
     if kind == "maxthb":
         return format(ps.max_deposit_thb(conn), "f")
+    if kind == "telegram":
+        return "1" if ps.get_telegram_partner_enabled(conn) else "0"
     return str(ps.fx_spread_bps(conn))
 
 
@@ -3128,6 +3435,8 @@ def _limit_unit(kind: str) -> str:
         return "THB"
     if kind == "spread":
         return "bps"
+    if kind == "telegram":
+        return ""
     return "USDT"
 
 
@@ -3152,6 +3461,7 @@ def _handle_limits(
                         f"ลิงก์เชิญหมดอายุ {ps.invite_ttl_hours(conn)} ชม.",
                         f"ฝากสูงสุด {ps.max_deposit_thb(conn)} THB",
                         f"สเปรดเรทฝาก {ps.fx_spread_bps(conn)} bps",
+                        "ช่อง Telegram พาร์ทเนอร์ " + ("เปิด" if ps.get_telegram_partner_enabled(conn) else "ปิด"),
                     ]
                 )
             )
@@ -3161,7 +3471,14 @@ def _handle_limits(
         old_value = _limit_current(conn, kind)
         unit = _limit_unit(kind)
         label = _LIMIT_LABELS[kind]
-        text = f"{label}: {old_value} → {new_value} {unit}\nกดยืนยันภายใน 10 นาที"
+        if kind == "telegram":
+            shown = {"1": "เปิด", "0": "ปิด"}
+            text = (
+                f"{label}: {shown.get(old_value, old_value)} → {shown.get(new_value, new_value)}\n"
+                "กดยืนยันภายใน 10 นาที"
+            )
+        else:
+            text = f"{label}: {old_value} → {new_value} {unit}\nกดยืนยันภายใน 10 นาที"
         return _send_setting_preview(
             conn,
             cmd="limits",
@@ -3266,6 +3583,10 @@ def _handle_setting_callback(
         if mid is not None:
             edit(int(mid), "ยกเลิกแล้ว", reply_markup={"inline_keyboard": []})
         return {"ok": True, "cmd": f"{want}_cancel"}
+    # Before the fee path's transfer guard and account read, and before the limit claim.
+    expected_epoch_id = _latest_epoch_id(conn)
+    if _command_before_cutover(conn, int(row["created_ms"])):
+        return _refuse_stale_command(answer, edit, mid)
     parsed = parse_partner_command(str(row["cmd_text"] or ""))
     if not isinstance(parsed, dict) or parsed.get("error") or parsed.get("cmd") != want:
         answer(_GATE_BAD_MSG)
@@ -3278,9 +3599,16 @@ def _handle_setting_callback(
             now_ms=now_ms,
             kind=str(parsed["kind"]),
             new_value=str(parsed["value"]),
+            expected_epoch_id=expected_epoch_id,
         )
         if not result.get("ok"):
-            answer(_GATE_CLOSED_MSG if result.get("reason") == "closed" else "ทำไม่สำเร็จ — ยังไม่บันทึกอะไร")
+            reason = str(result.get("reason") or "")
+            if reason == "closed":
+                answer(_GATE_CLOSED_MSG)
+            elif reason == "stale_epoch":
+                answer(thai_reason("stale_epoch"))
+            else:
+                answer("ทำไม่สำเร็จ — ยังไม่บันทึกอะไร")
             return result
         answer()
         if mid is not None:
@@ -3326,6 +3654,7 @@ def _handle_setting_callback(
         mode=str(parsed["mode"]),
         partner_id=partner_id,
         new_bps=parsed.get("bps"),
+        expected_epoch_id=expected_epoch_id,
     )
     if not result.get("ok"):
         if result.get("reason") == "closed":
@@ -3341,6 +3670,30 @@ def _handle_setting_callback(
 
 
 def handle_partner_callback(
+    conn: sqlite3.Connection,
+    data: str,
+    *,
+    callback: dict[str, Any],
+    send: Any,
+    answer: Any,
+    edit: Any,
+    futures: Any = None,
+    now_ms: int,
+) -> dict[str, Any]:
+    with bind_partner_conn(conn):
+        return _handle_partner_callback(
+            conn,
+            data,
+            callback=callback,
+            send=send,
+            answer=answer,
+            edit=edit,
+            futures=futures,
+            now_ms=now_ms,
+        )
+
+
+def _handle_partner_callback(
     conn: sqlite3.Connection,
     data: str,
     *,
@@ -4031,8 +4384,8 @@ def handle_partner_callback(
                     )
                     card_warnings.extend(release_warnings)
                 elif partner is not None:
-                    sent_ok = send_to_partner(send, partner, note)
-                    if not sent_ok and partner["telegram_user_id"] is not None:
+                    sent = send_to_partner(send, partner, note, conn=conn)
+                    if partner_send_failed(sent) and partner["telegram_user_id"] is not None:
                         card_warnings.append("⚠️ แจ้งพาร์ทเนอร์ไม่สำเร็จ")
                 body = thb.step1_admin(conn, rid)
                 if card_warnings:
@@ -4054,7 +4407,7 @@ def handle_partner_callback(
                 answer=_answer,
                 edit=edit,
                 send=send,
-                notify=lambda partner, text: send_to_partner(send, partner, text),
+                notify=lambda partner, text: send_to_partner(send, partner, text, conn=conn),
                 release=_release_closed_binding,
                 close_facts=_close_fact_lines,
                 mid=mid,

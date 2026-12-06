@@ -584,8 +584,26 @@ def handle_paid_text(
     return {"ok": True, "cmd": "paid_preview", "request_id": str(req["id"]), "token": token}
 
 
+def _partner_notices_on(conn: Any) -> bool:
+    """Today's behaviour when the switch cannot be read. Never raises."""
+    try:
+        return bool(ps.get_telegram_partner_enabled(conn))
+    except Exception:  # noqa: BLE001
+        logger.warning("partner telegram switch unreadable; keeping notices")
+        return True
+
+
+def _skip_partner_notice(conn: Any) -> bool:
+    if _partner_notices_on(conn):
+        return False
+    logger.info("partner telegram notice skipped")
+    return True
+
+
 def partner_notice(conn: Any, request_id: str) -> str:
     """Partner THB notice rendered from the stored row. Never shows a reference rate."""
+    if _skip_partner_notice(conn):
+        return ""
     row = fx.current_fx(conn, request_id)
     if row is None:
         return ""
@@ -696,6 +714,8 @@ def _first_later_v1_kind(conn: Any, partner_id: str, request_id: str) -> str | N
 
 
 def correction_notice(conn: Any, request_id: str, previous: dict[str, Any]) -> str:
+    if _skip_partner_notice(conn):
+        return ""
     row = fx.current_fx(conn, request_id)
     if row is None:
         return ""
@@ -1083,6 +1103,8 @@ def _carry_settled_line(conn: Any, rid: str) -> str | None:
 
 def carry_notice_from_db(conn: Any, partner_id: str) -> str:
     """Partner carry notice from the latest settle row, not from the draft payload."""
+    if _skip_partner_notice(conn):
+        return ""
     row = conn.execute(
         """
         SELECT amount_micro, reason FROM partner_usdt_carry
@@ -1132,7 +1154,10 @@ def _after_commit(
         note = correction_notice(conn, rid, previous)
     else:
         note = partner_notice(conn, rid)
+    channel_on = _partner_notices_on(conn)
     sent_ok = False
+    notify_skipped = False
+    release_warnings: list[str] = []
     no_chat = partner is None or partner["telegram_user_id"] is None
     if (
         partner is not None
@@ -1146,16 +1171,34 @@ def _after_commit(
         if no_chat:
             sent_ok = False
         else:
-            warnings = release(
-                conn, partner, send=notify and _notify_send(notify, partner), note=note, now_ms=now_ms
+            release_warnings = list(
+                release(
+                    conn,
+                    partner,
+                    send=notify and _notify_send(notify, partner),
+                    note=note,
+                    now_ms=now_ms,
+                )
+                or []
             )
-            sent_ok = not warnings
+            sent_ok = not release_warnings
     elif partner is not None and not no_chat:
-        sent_ok = bool(notify(partner, note))
+        result = notify(partner, note)
+        notify_skipped = bool(getattr(result, "skipped", False))
+        sent_ok = bool(result) and not notify_skipped
     head = carry_head or _settled_line(conn, rid)
-    if sent_ok:
-        card = head + "\n✅ แจ้งพาร์ทเนอร์แล้ว"
+    # Off is not a failed send and must not leave a resend button. The payout
+    # row is already committed; ``notified`` stays false because nothing was sent.
+    if (not channel_on) or notify_skipped:
+        kept = [line for line in release_warnings if "แจ้งพาร์ทเนอร์ไม่สำเร็จ" not in line]
+        card = head + "\nข้ามแจ้ง Telegram — ช่องพาร์ทเนอร์ปิดอยู่"
+        if kept:
+            card += "\n" + "\n".join(kept)
         markup: dict[str, Any] = {"inline_keyboard": []}
+        sent_ok = False
+    elif sent_ok:
+        card = head + "\n✅ แจ้งพาร์ทเนอร์แล้ว"
+        markup = {"inline_keyboard": []}
     elif _resend_finished(conn, partner, already_toasted=already_toasted):
         card = head + "\nℹ️ พาร์ทเนอร์ไม่ได้ผูกแชทแล้ว — ไม่ต้องส่งซ้ำ"
         markup = {"inline_keyboard": []}

@@ -123,7 +123,7 @@ def _partner_notices(sent: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def test_schema_is_47() -> None:
-    assert SCHEMA_VERSION == 50
+    assert SCHEMA_VERSION == 52
 
 
 def test_override_beats_default_and_backfill_copies_only_a_custom_rate(tmp_path: Path) -> None:
@@ -424,7 +424,9 @@ def test_web_post_waits_for_the_tap_and_settings_get_does_not_write(
     assert body["settings"]["invite_ttl_hours"] == 24
     assert body["settings"]["max_deposit_thb"] == "10000000"
     assert body["settings"]["fx_spread_bps"] == 0
-    assert "telegram" not in str(body).lower()
+    assert body["settings"]["telegram_partner_enabled"] is True
+    leaked = str(body).lower().replace("telegram_partner_enabled", "")
+    assert "telegram" not in leaked
     still = conn.execute("SELECT key, value, updated_ms FROM partner_settings ORDER BY key").fetchall()
     assert [tuple(row) for row in still] == [tuple(row) for row in before_settings]
     conn.close()

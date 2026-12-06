@@ -40,6 +40,17 @@ export type DepositGate = {
   quote_token?: string;
 };
 
+export type UsernameStatus = {
+  change_count: number;
+  set_at_ms: number | null;
+  can_set: boolean;
+  remaining: number;
+  cooldown_until_ms: number | null;
+  min_len: number;
+  max_len: number;
+  charset_hint: string;
+};
+
 export type CardPayload = {
   ok: boolean;
   card_text: string;
@@ -49,6 +60,7 @@ export type CardPayload = {
   google_client_id: string | null;
   approval_status?: ApprovalStatus;
   deposit?: DepositGate;
+  username?: UsernameStatus;
 };
 
 export type AuthResult = {
@@ -102,6 +114,13 @@ export function logout() {
 
 export function fetchCard() {
   return call<CardPayload>("/api/partner/me");
+}
+
+export function setUsername(username: string) {
+  return call<{ ok: boolean; username: string; change_count: number; set_at_ms: number | null }>(
+    "/api/partner/username",
+    { method: "POST", body: JSON.stringify({ username }) },
+  );
 }
 
 export function fetchPositions() {

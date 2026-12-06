@@ -410,6 +410,15 @@ button:disabled {
   margin-bottom: 8px;
 }
 
+.username-box {
+  margin-top: 10px;
+  text-align: start;
+}
+
+.username-box button.primary {
+  width: 100%;
+}
+
 .center-copy {
   text-align: center;
 }

@@ -780,6 +780,18 @@ function approvalBadge(status: string): { label: string; variant: "ok" | "danger
   return { label: status || "—", variant: "muted" };
 }
 
+const USERNAME_ADMIN_TH: Record<string, string> = {
+  invalid_length: "ความยาวชื่อไม่ถูกต้อง",
+  invalid_chars: "ใช้ได้เฉพาะตัวอักษรภาษาอังกฤษ (A-Z, a-z) และตัวเลข (0-9) เท่านั้น",
+  reserved: "ชื่อนี้สงวนไว้",
+  taken: "ชื่อนี้ถูกใช้แล้ว",
+  unchanged: "ชื่อนี้เป็นชื่อปัจจุบันอยู่แล้ว เปลี่ยนเฉพาะตัวพิมพ์ไม่นับเป็นชื่อใหม่",
+  limit_reached: "ตั้งชื่อได้ครบจำนวนแล้ว",
+  cooldown: "ยังไม่ถึงเวลาเปลี่ยนชื่อ",
+  not_allowed: "ยังตั้งชื่อไม่ได้",
+  not_found: "ไม่พบบัญชีนี้",
+};
+
 function Accounts({
   data,
   failed,
@@ -796,6 +808,7 @@ function Accounts({
   const [query, setQuery] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [nameDraft, setNameDraft] = useState<Record<string, string>>({});
   const { confirm, dialog } = useConfirm();
   const accounts = useMemo(() => {
     const rows = data?.web_accounts ?? [];
@@ -813,8 +826,28 @@ function Accounts({
     [data?.web_accounts],
   );
 
+  async function setUsername(row: PartnerWebAccount) {
+    const username = (nameDraft[row.partner_id] || "").trim();
+    if (!username) {
+      setActionError("ใส่ชื่อผู้ใช้");
+      return;
+    }
+    setBusyId(row.partner_id);
+    setActionError(null);
+    try {
+      await api.partnerSetWebUsername(row.partner_id, username);
+      setNameDraft((prev) => ({ ...prev, [row.partner_id]: "" }));
+      await onRefresh();
+    } catch (err) {
+      const code = err instanceof Error ? err.message : "";
+      setActionError(USERNAME_ADMIN_TH[code] || code || "ตั้งชื่อไม่สำเร็จ");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   async function setApproval(row: PartnerWebAccount, status: "approved" | "rejected") {
-    const label = row.display_name || row.partner_id;
+    const label = row.ledger_name || row.display_name || row.partner_id;
     const ok = await confirm(
       status === "approved"
         ? {
@@ -903,7 +936,10 @@ function Accounts({
                 header: "ชื่อ",
                 cell: (row) => (
                   <div>
-                    <div className="font-medium">{row.display_name || "—"}</div>
+                    <div className="font-medium">{row.ledger_name || row.display_name || "—"}</div>
+                    <div className="text-xs text-[var(--color-muted)]">
+                      ตั้งชื่อเอง {row.username_change_count ?? 0} ครั้ง
+                    </div>
                     <div className="text-xs text-[var(--color-muted)]">{row.partner_id}</div>
                     {row.email ? <div className="text-xs text-[var(--color-muted)]">{row.email}</div> : null}
                     {row.has_line || row.has_google ? (
@@ -912,6 +948,28 @@ function Accounts({
                         {[row.has_line ? "LINE" : "", row.has_google ? "Google" : ""].filter(Boolean).join(" · ")}
                       </div>
                     ) : null}
+                    <form
+                      className="mt-2 flex flex-col gap-1"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        void setUsername(row);
+                      }}
+                    >
+                      <input
+                        value={nameDraft[row.partner_id] ?? ""}
+                        onChange={(event) =>
+                          setNameDraft((prev) => ({ ...prev, [row.partner_id]: event.target.value }))
+                        }
+                        placeholder="ชื่อผู้ใช้ใหม่"
+                        aria-label={`ตั้งชื่อให้ ${row.ledger_name || row.display_name || row.partner_id}`}
+                        autoComplete="off"
+                        disabled={busyId !== null || failed}
+                        className="h-9 w-full max-w-[14rem] rounded-md border border-[var(--color-border)] bg-transparent px-3 text-sm"
+                      />
+                      <Button type="submit" size="sm" variant="outline" disabled={busyId !== null || failed}>
+                        ตั้งชื่อ
+                      </Button>
+                    </form>
                   </div>
                 ),
               },
