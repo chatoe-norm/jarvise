@@ -33,7 +33,7 @@ def test_migration_52_sql_is_create_if_not_exists_only() -> None:
     assert "INSERT " not in upper
     assert "DELETE FROM" not in upper
     assert "BEFORE DELETE" in upper
-    assert len(_ASSIST_QUICK_LIVE_LEDGER_SQL) == 2
+    assert len(_ASSIST_QUICK_LIVE_LEDGER_SQL) == 13
     for statement in _ASSIST_QUICK_LIVE_LEDGER_SQL:
         assert "IF NOT EXISTS" in statement
 
@@ -149,6 +149,75 @@ def test_lease_delete_rejected_and_replace_needs_recursive_triggers(tmp_path: Pa
     root = Path(__file__).resolve().parents[2] / "src"
     for path in root.rglob("*.py"):
         assert _REPLACE_LEASE.search(path.read_text(encoding="utf-8")) is None, path
+
+
+def test_fact_tables_reject_mutation_and_a_prefixed_order_id(tmp_path: Path) -> None:
+    conn = connect(tmp_path)
+    try:
+        armed = arm(conn)
+        fp = armed.account_fp or ""
+        conn.execute(
+            """
+            INSERT INTO assist_quick_intent_plan (
+                intent_id, venue, account_fp, symbol, side, planned_qty, planned_risk_u,
+                planned_margin, planned_algo_slots, unit_usdt, generation_start_trade_id,
+                created_at_ms
+            ) VALUES ('intent-1','demo',?,'BTCUSDT','long','1','1','0',0,'1',0,1)
+            """,
+            (fp,),
+        )
+        conn.commit()
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE assist_quick_intent_plan SET planned_qty='2'")
+        conn.rollback()
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("DELETE FROM assist_quick_intent_plan")
+        conn.rollback()
+        conn.execute(
+            """
+            INSERT INTO assist_quick_order_ref (
+                venue, account_fp, symbol, kind, exchange_id, attempt_id, intent_id,
+                role, parent_exchange_id, created_at_ms
+            ) VALUES ('demo',?,'BTCUSDT','regular','55','attempt-1','intent-1','created',NULL,1)
+            """,
+            (fp,),
+        )
+        conn.commit()
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO assist_quick_order_ref (venue, account_fp, symbol, kind, exchange_id, attempt_id, intent_id, role, parent_exchange_id, created_at_ms) VALUES ('demo',?,'BTCUSDT','regular','algo:9','attempt-1','intent-1','created',NULL,1)",
+                (fp,),
+            )
+        conn.rollback()
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("DELETE FROM assist_quick_order_ref")
+        conn.rollback()
+        conn.execute(
+            """
+            INSERT INTO assist_quick_fill (
+                venue, account_fp, symbol, trade_id, order_id, qty_signed, price,
+                realized_pnl, commission, commission_asset, asset_price, event_ts_ms,
+                intent_id, attempt_id, leg, first_seen_at_ms
+            ) VALUES ('demo',?,'BTCUSDT',7,'55','1',NULL,'0','0','USDT',NULL,1,NULL,NULL,NULL,1)
+            """,
+            (fp,),
+        )
+        conn.commit()
+        conn.execute(
+            "UPDATE assist_quick_fill SET intent_id='intent-1', attempt_id='attempt-1', leg='entry' WHERE trade_id=7"
+        )
+        conn.commit()
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE assist_quick_fill SET qty_signed='2' WHERE trade_id=7")
+        conn.rollback()
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE assist_quick_fill SET intent_id='other' WHERE trade_id=7")
+        conn.rollback()
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("DELETE FROM assist_quick_fill")
+        conn.rollback()
+    finally:
+        conn.close()
 
 
 def _master(conn: sqlite3.Connection) -> list[tuple[str, str, str | None]]:

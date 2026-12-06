@@ -2828,15 +2828,98 @@ BEGIN SELECT RAISE(ABORT, 'lease rows are never deleted'); END""",
     source        TEXT NOT NULL,
     updated_at_ms INTEGER NOT NULL
 )""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_intent_plan (
+    intent_id                 TEXT NOT NULL PRIMARY KEY,
+    venue                     TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp                TEXT NOT NULL,
+    symbol                    TEXT NOT NULL,
+    side                      TEXT NOT NULL CHECK (side IN ('long','short')),
+    planned_qty               TEXT NOT NULL CHECK (CAST(planned_qty AS NUMERIC) > 0),
+    planned_risk_u            TEXT NOT NULL CHECK (CAST(planned_risk_u AS NUMERIC) > 0),
+    planned_margin            TEXT NOT NULL CHECK (CAST(planned_margin AS NUMERIC) >= 0),
+    planned_algo_slots        INTEGER NOT NULL CHECK (planned_algo_slots >= 0),
+    unit_usdt                 TEXT NOT NULL CHECK (CAST(unit_usdt AS NUMERIC) > 0),
+    generation_start_trade_id INTEGER NOT NULL,
+    created_at_ms             INTEGER NOT NULL
+)""",
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_intent_plan_no_update
+BEFORE UPDATE ON assist_quick_intent_plan
+BEGIN SELECT RAISE(ABORT, 'plan rows are immutable'); END""",
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_intent_plan_no_delete
+BEFORE DELETE ON assist_quick_intent_plan
+BEGIN SELECT RAISE(ABORT, 'plan rows are immutable'); END""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_order_ref (
+    venue              TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp         TEXT NOT NULL,
+    symbol             TEXT NOT NULL,
+    kind               TEXT NOT NULL CHECK (kind IN ('regular','algo')),
+    exchange_id        TEXT NOT NULL CHECK (
+                           length(trim(exchange_id)) > 0 AND exchange_id NOT LIKE 'algo:%'
+                       ),
+    attempt_id         TEXT NOT NULL,
+    intent_id          TEXT NOT NULL,
+    role               TEXT NOT NULL CHECK (role IN ('created','adopted','algo_child')),
+    parent_exchange_id TEXT,
+    created_at_ms      INTEGER NOT NULL,
+    PRIMARY KEY (venue, account_fp, symbol, kind, exchange_id)
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_order_ref_attempt
+ON assist_quick_order_ref (attempt_id)""",
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_order_ref_no_update
+BEFORE UPDATE ON assist_quick_order_ref
+BEGIN SELECT RAISE(ABORT, 'order refs are immutable'); END""",
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_order_ref_no_delete
+BEFORE DELETE ON assist_quick_order_ref
+BEGIN SELECT RAISE(ABORT, 'order refs are immutable'); END""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_fill (
+    venue            TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp       TEXT NOT NULL,
+    symbol           TEXT NOT NULL,
+    trade_id         INTEGER NOT NULL,
+    order_id         TEXT NOT NULL,
+    qty_signed       TEXT NOT NULL,
+    price            TEXT,
+    realized_pnl     TEXT,
+    commission       TEXT,
+    commission_asset TEXT,
+    asset_price      TEXT,
+    event_ts_ms      INTEGER NOT NULL,
+    intent_id        TEXT,
+    attempt_id       TEXT,
+    leg              TEXT,
+    first_seen_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (venue, account_fp, symbol, trade_id)
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_fill_open
+ON assist_quick_fill (venue, account_fp, symbol, intent_id)""",
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_fill_facts_immutable
+BEFORE UPDATE ON assist_quick_fill
+WHEN NEW.order_id IS NOT OLD.order_id
+  OR NEW.qty_signed IS NOT OLD.qty_signed
+  OR NEW.price IS NOT OLD.price
+  OR NEW.realized_pnl IS NOT OLD.realized_pnl
+  OR NEW.commission IS NOT OLD.commission
+  OR NEW.commission_asset IS NOT OLD.commission_asset
+  OR NEW.event_ts_ms IS NOT OLD.event_ts_ms
+  OR NEW.first_seen_at_ms IS NOT OLD.first_seen_at_ms
+  OR (OLD.intent_id IS NOT NULL AND NEW.intent_id IS NOT OLD.intent_id)
+  OR (OLD.attempt_id IS NOT NULL AND NEW.attempt_id IS NOT OLD.attempt_id)
+  OR (OLD.leg IS NOT NULL AND NEW.leg IS NOT OLD.leg)
+  OR (OLD.asset_price IS NOT NULL AND NEW.asset_price IS NOT OLD.asset_price)
+BEGIN SELECT RAISE(ABORT, 'fill facts are immutable'); END""",
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_fill_no_delete
+BEFORE DELETE ON assist_quick_fill
+BEGIN SELECT RAISE(ABORT, 'fill rows are never deleted'); END""",
 )
 
 
 def _migrate_assist_quick_live_ledger(conn: sqlite3.Connection) -> None:
-    """Quick ledger guards (migration 52). Additive and idempotent.
+    """Quick ledger guards and fact tables (migration 52). Additive and idempotent.
 
-    No-delete trigger on the symbol lease, and the hidden override table for
-    inert settings. ``CREATE ... IF NOT EXISTS`` via ``conn.execute`` only.
-    No ``executescript``, no ``ALTER`` of existing tables, and no data writes.
+    Lease no-delete trigger, hidden inert overrides, and the fact store:
+    immutable plans, order refs, and fills. ``CREATE ... IF NOT EXISTS`` via
+    ``conn.execute`` only. No ``executescript``, no ``ALTER`` of existing
+    tables, and no data writes.
     """
     for statement in _ASSIST_QUICK_LIVE_LEDGER_SQL:
         conn.execute(statement)
