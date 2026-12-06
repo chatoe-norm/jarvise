@@ -403,6 +403,14 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         choices=("refuse",),
         help="An algo without explicit reduceOnly or closePosition true is main_unpriced.",
     ),
+    InertSetting(
+        key="quick_ledger_plan_no_attempt_ttl_s",
+        alias="lednottl",
+        default=900,
+        minimum=60,
+        maximum=86400,
+        help="Seconds a plan with no attempt, ref, or fill stays reserved. Then it is flat.",
+    ),
 )
 
 

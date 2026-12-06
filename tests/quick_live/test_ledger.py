@@ -96,6 +96,7 @@ _LEDGER_ALIASES = {
     "ledfund": ("quick_ledger_funding_attribution", "open_window"),
     "ledhedge": ("quick_ledger_hedge_mode_action", "refuse"),
     "ledflag": ("quick_ledger_algo_flag_missing_action", "refuse"),
+    "lednottl": ("quick_ledger_plan_no_attempt_ttl_s", 900),
 }
 
 # Successful admits use demo. Venue live is refused until shared admission exists.
@@ -123,6 +124,7 @@ class ExchangeBook:
         self.server_ms = SERVER
         self.risk_by_symbol: dict[str, str | None] = {}
         self.orders_by_client: dict[tuple[str, str], dict[str, Any]] = {}
+        self.algos_by_id: dict[tuple[str, str], dict[str, Any]] = {}
         self.on_user_trades: Callable[[int | None], None] | None = None
         self.on_position: Callable[[str | None], None] | None = None
         self._seq = 0
@@ -175,6 +177,8 @@ class ExchangeBook:
         found: dict[str, Any] | None = None
         if client_algo_id is not None:
             found = self.orders_by_client.get((symbol.upper(), client_algo_id))
+        if found is None and algo_id is not None:
+            found = self.algos_by_id.get((symbol.upper(), algo_id))
         if found is None and algo_id is not None:
             for row in self.algos:
                 if (
