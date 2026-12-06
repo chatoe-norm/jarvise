@@ -42,6 +42,8 @@ from jarvise_assist.quick_live.settings_inert import (
     canonical_inert_text,
     default_inert_text,
     inert_by_name,
+    inert_int,
+    parse_stored_inert,
 )
 from jarvise_ingest.db import transaction
 
@@ -72,6 +74,9 @@ _EVENT_KINDS = frozenset(
 # Binance newClientOrderId limit. Same rule as Main ``client_order_id``
 # (spec §5.5). Not imported from execute.py.
 CLIENT_ID_MAX = 36
+# Override source label and lease holder. Length caps, not thresholds.
+_SOURCE_MAX = 32
+_HOLDER_MAX = 128
 # Planned Quick ids use this prefix. Main uses the same ``jv-`` shape.
 # Quick does not invent a second prefix. Not a threshold.
 QUICK_CLIENT_PREFIX = "jv-"
@@ -777,11 +782,15 @@ def set_inert_override(
     source_s = _source(source)
     wall = _ms(now_ms, "now_ms")
     text = canonical_inert_text(entry.key, value)
-    merged = build_fence_settings({**load_inert_overrides(conn), entry.key: text})
+    trial = {**load_inert_overrides(conn), entry.key: text}
+    _require_backoff_pair(trial)
+    merged = build_fence_settings(trial)
     if not apply:
         return SettingResult(True, "preview", entry.key, text)
     with _quick_tx(conn, merged):
-        build_fence_settings({**load_inert_overrides(conn), entry.key: text})
+        trial = {**load_inert_overrides(conn), entry.key: text}
+        _require_backoff_pair(trial)
+        build_fence_settings(trial)
         conn.execute(
             """
             INSERT INTO assist_quick_inert_setting (key, value, source, updated_at_ms)
@@ -2500,16 +2509,35 @@ def _symbol(value: object) -> str:
     return _text(value, "symbol").upper()
 
 
+def _merged_int(key: str, overrides: dict[str, str]) -> int:
+    if key not in overrides:
+        return inert_int(key)
+    parsed = parse_stored_inert(key, overrides[key])
+    if type(parsed) is not int:
+        raise ValueError(key)
+    return parsed
+
+
+def _require_backoff_pair(overrides: dict[str, str]) -> None:
+    """``quick_backoff_s`` cannot sit above ``quick_backoff_max_s``.
+
+    Each key's own range still allows that pair. The first cooldown would
+    then be shorter than the base the operator stored.
+    """
+    if _merged_int("quick_backoff_s", overrides) > _merged_int("quick_backoff_max_s", overrides):
+        raise ValueError("quick_backoff_s")
+
+
 def _source(value: object) -> str:
     text = _text(value, "source")
-    if len(text) > 32 or any(ch.isspace() for ch in text):
+    if len(text) > _SOURCE_MAX or any(ch.isspace() for ch in text):
         raise ValueError("source")
     return text
 
 
 def _holder(value: object) -> str:
     text = _text(value, "holder")
-    if len(text) > 128:
+    if len(text) > _HOLDER_MAX:
         raise ValueError("holder")
     return text
 

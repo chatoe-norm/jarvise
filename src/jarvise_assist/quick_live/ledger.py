@@ -73,7 +73,7 @@ from jarvise_ingest.db import transaction
 # See the module docstring. Not policy thresholds.
 _ALLOWED_LITERALS = frozenset({0, 60, 100, 1000, 418, 429, -1003})
 _MS_PER_S = 1000
-_MS_PER_MIN = 60
+_S_PER_MIN = 60
 _PCT = 100
 _HTTP_BAN = 418
 _HTTP_TOO_MANY = 429
@@ -112,9 +112,16 @@ class LedgerReader(Protocol):
     """Reads used before a ledger transaction. No signed writes.
 
     No adapter in this PR implements it against Binance. Callers inject a fake.
-    ``user_trades`` ``qty`` is signed. ``from_id`` is inclusive. ``limit`` is the
-    page length. ``query_order`` and ``query_algo_order`` run only before
-    ``BEGIN IMMEDIATE``. ``updateTime`` is a version stamp, never an age.
+    ``user_trades`` ``qty`` is signed (buy positive, sell negative). ``from_id``
+    is inclusive. ``limit`` is the page length. Pages run to the end.
+    ``query_order`` and ``query_algo_order`` run only before ``BEGIN IMMEDIATE``.
+    ``updateTime`` is a version stamp, never an age.
+
+    An algo row carries ``algoId``, ``clientAlgoId``, ``reduceOnly``,
+    ``closePosition``, ``algoStatus``, and ``actualOrderId``. A position carries
+    ``positionSide`` (``BOTH`` is one-way). A trade may carry ``asset_price``
+    for a non-stable commission. An open order or opening algo may carry
+    ``risk_u``. ``position_risk_u`` is optional and is not part of this protocol.
     """
 
     def position_risk(self, *, symbol: str | None = None) -> list[Any]: ...
@@ -445,7 +452,7 @@ def build_ledger_settings(overrides: Mapping[str, str] | None = None) -> LedgerS
     raw = overrides or {}
     for key, value in raw.items():
         parse_stored_inert(key, value)
-    return LedgerSettings(
+    built = LedgerSettings(
         snapshot_max_age_s=_int_setting("quick_ledger_snapshot_max_age_s", raw),
         retry_max=_int_setting("quick_ledger_retry_max", raw),
         snapshot_pair_retries=_int_setting("quick_ledger_snapshot_pair_retries", raw),
@@ -477,6 +484,9 @@ def build_ledger_settings(overrides: Mapping[str, str] | None = None) -> LedgerS
         hedge_mode_action=_enum_setting("quick_ledger_hedge_mode_action", raw),
         algo_flag_missing_action=_enum_setting("quick_ledger_algo_flag_missing_action", raw),
     )
+    if built.backoff_s > built.backoff_max_s:
+        raise ValueError("quick_backoff_s")
+    return built
 
 
 def load_ledger_settings(conn: sqlite3.Connection | None = None) -> LedgerSettings:
@@ -509,7 +519,7 @@ def rate_refresh_after_ms(settings: LedgerSettings | None = None) -> int:
     minutes in milliseconds.
     """
     resolved = settings if settings is not None else load_ledger_settings(None)
-    return resolved.ratelimit_refresh_min * _MS_PER_MIN * _MS_PER_S
+    return resolved.ratelimit_refresh_min * _S_PER_MIN * _MS_PER_S
 
 
 def _venue(value: object) -> str:
