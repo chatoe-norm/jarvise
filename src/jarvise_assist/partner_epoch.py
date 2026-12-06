@@ -192,6 +192,18 @@ def transfer_before_epoch(conn: sqlite3.Connection, t_ms: int) -> bool:
     return int(t_ms) < int(start)
 
 
+def command_before_cutover(conn: sqlite3.Connection, created_ms: int) -> bool:
+    """True when a stored command was created strictly before the latest cutover.
+
+    No epoch is False, so a caller that always checks this stays on the
+    pre-epoch path. A command created at the cutover millisecond is not stale.
+    """
+    start = epoch_start_ms(conn)
+    if start is None:
+        return False
+    return int(created_ms) < int(start)
+
+
 def bounded_decimal_env(name: str, *, default: Decimal, lo: Decimal, hi: Decimal) -> Decimal:
     """Decimal env setting: unset/invalid -> ``default``; else clamped to ``[lo, hi]``."""
     if not lo <= default <= hi:

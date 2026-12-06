@@ -619,6 +619,10 @@ def commit_fee_change(
             claimed = _claim_setting_row(conn, row_id=row_id, token_hash=token_hash, now_ms=now_ms)
             if claimed is None:
                 return {"ok": False, "reason": "closed"}
+            from jarvise_assist.partner_epoch import command_before_cutover
+
+            if command_before_cutover(conn, int(claimed["created_ms"])):
+                raise _SettingAbort({"ok": False, "reason": "stale_epoch"})
             applied = _write_fee_change(
                 conn,
                 account_value=account_value,
@@ -753,6 +757,10 @@ def commit_limit_change(
             claimed = _claim_setting_row(conn, row_id=row_id, token_hash=token_hash, now_ms=now_ms)
             if claimed is None:
                 return {"ok": False, "reason": "closed"}
+            from jarvise_assist.partner_epoch import command_before_cutover
+
+            if command_before_cutover(conn, int(claimed["created_ms"])):
+                raise _SettingAbort({"ok": False, "reason": "stale_epoch"})
             source = _setting_source(claimed)
             try:
                 old_raw = _setting_raw(conn, key)

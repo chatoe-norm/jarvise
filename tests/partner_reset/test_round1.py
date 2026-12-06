@@ -166,9 +166,9 @@ def test_backup_markers_ignore_web_and_kyc(tmp_path: Path) -> None:
         made = create_backup(path, path.parent / "backups", "marks", now_ms=NOW)
         assert made["ok"], made
         counts = made["row_counts"]
-        assert "partner_event_max_rowid" in counts
         assert "partner" in counts
-        assert "owner_decision_log" in counts
+        assert len(str(counts["partner"])) == 64
+        assert "owner_decision_log" not in counts
         assert "partner_web_session" not in counts
         assert "partner_web_challenge" not in counts
         assert "partner_web_commands" not in counts

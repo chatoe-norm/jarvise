@@ -2660,6 +2660,37 @@ def _reason_code(result: dict[str, Any]) -> str:
     return "failed"
 
 
+def _command_before_cutover(conn: sqlite3.Connection, created_ms: int) -> bool:
+    """Stored command created before the latest epoch. No epoch is never stale."""
+    from jarvise_assist.partner_epoch import command_before_cutover
+
+    return command_before_cutover(conn, int(created_ms))
+
+
+def _mark_stale_claim(conn: sqlite3.Connection, row_id: int, now_ms: int) -> None:
+    """Mark a claimed web command failed only while it is still ``confirmed``.
+
+    A reset that already cancelled the row keeps ``epoch_reset`` as the reason.
+    """
+    with transaction(conn):
+        conn.execute(
+            """
+            UPDATE partner_web_commands
+            SET status = 'failed', reason = 'stale_epoch', decided_ms = ?
+            WHERE id = ? AND status = 'confirmed'
+            """,
+            (int(now_ms), int(row_id)),
+        )
+
+
+def _refuse_stale_command(answer: Any, edit: Any, mid: Any) -> dict[str, Any]:
+    text = thai_reason("stale_epoch")
+    answer(text)
+    if mid is not None:
+        edit(int(mid), text, reply_markup={"inline_keyboard": []})
+    return {"ok": False, "reason": "stale_epoch"}
+
+
 def _web_gate_cmd_ok(row: sqlite3.Row) -> bool:
     """A tap may only run a gated command whose stored text still parses to the stored cmd."""
     cmd = str(row["cmd"] or "")
@@ -2733,6 +2764,8 @@ def _handle_web_gate_callback(
             edit(int(mid), _GATE_BAD_MSG, reply_markup={"inline_keyboard": []})
         logger.warning("partner web gate refused a stored command id=%s", row_id)
         return {"ok": False, "reason": "bad_cmd"}
+    if confirm is not None and _command_before_cutover(conn, int(row["created_ms"])):
+        return _refuse_stale_command(answer, edit, mid)
     with transaction(conn):
         cur = conn.execute(
             """
@@ -2767,9 +2800,13 @@ def _handle_web_gate_callback(
         futures=futures,
         now_ms=int(now_ms),
         entered_by="web",
+        command_created_ms=int(row["created_ms"]),
     )
     if not result.get("ok"):
-        mark_web_command(conn, row_id, "failed", reason=_reason_code(result), now_ms=int(now_ms))
+        if str(result.get("reason") or "") == "stale_epoch":
+            _mark_stale_claim(conn, row_id, int(now_ms))
+        else:
+            mark_web_command(conn, row_id, "failed", reason=_reason_code(result), now_ms=int(now_ms))
     answer()
     body = captured[-1] if captured else ("✅ ทำแล้ว" if result.get("ok") else _FAIL_MSG)
     if mid is not None:
@@ -2839,8 +2876,14 @@ def dispatch_admin_command(
     futures: Any = None,
     now_ms: int,
     entered_by: str = "admin",
+    command_created_ms: int | None = None,
 ) -> dict[str, Any]:
-    """Route one admin ``p`` command. Typed Telegram leaves ``entered_by`` as ``admin``."""
+    """Route one admin ``p`` command. Typed Telegram leaves ``entered_by`` as ``admin``.
+
+    ``command_created_ms`` is set only for a stored web command. A command
+    created before the latest cutover is refused. Typed owner chat passes
+    nothing, so it is unchanged. With no epoch the check is a no-op.
+    """
     with bind_partner_conn(conn):
         return _dispatch_admin_command(
             conn,
@@ -2850,6 +2893,7 @@ def dispatch_admin_command(
             futures=futures,
             now_ms=now_ms,
             entered_by=entered_by,
+            command_created_ms=command_created_ms,
         )
 
 
@@ -2862,8 +2906,11 @@ def _dispatch_admin_command(
     futures: Any = None,
     now_ms: int,
     entered_by: str = "admin",
+    command_created_ms: int | None = None,
 ) -> dict[str, Any]:
     try:
+        if command_created_ms is not None and _command_before_cutover(conn, int(command_created_ms)):
+            return {"ok": False, "reason": "stale_epoch"}
         raw = text or ""
         if _CMD_RE.match(raw):
             non_empty = [line for line in raw.splitlines() if line.strip()]
@@ -3379,6 +3426,8 @@ def _handle_setting_callback(
         if mid is not None:
             edit(int(mid), "ยกเลิกแล้ว", reply_markup={"inline_keyboard": []})
         return {"ok": True, "cmd": f"{want}_cancel"}
+    if _command_before_cutover(conn, int(row["created_ms"])):
+        return _refuse_stale_command(answer, edit, mid)
     parsed = parse_partner_command(str(row["cmd_text"] or ""))
     if not isinstance(parsed, dict) or parsed.get("error") or parsed.get("cmd") != want:
         answer(_GATE_BAD_MSG)

@@ -1118,7 +1118,10 @@ def assist_partner_reset(
     ] = None,
     cancel_pending: Annotated[
         bool,
-        typer.Option("--cancel-pending", help="Cancel live pending requests inside the reset."),
+        typer.Option(
+            "--cancel-pending",
+            help="Cancel live pending requests and live web-command confirmations inside the reset.",
+        ),
     ] = False,
     allow_no_kyc: Annotated[
         bool,
@@ -1161,12 +1164,19 @@ def assist_partner_reset(
             if payload.get("mode") == "dry-run" and nav is not None:
                 typer.echo(phrase)
                 typer.echo(f"nav_seed={nav}")
+                for item in payload.get("cancel_web_commands") or []:
+                    typer.echo(f"web command {item.get('id')} {item.get('cmd')} {item.get('status')}")
             else:
                 typer.echo(phrase)
         elif payload.get("ok"):
             typer.echo(str(payload.get("reason") or "ok"))
         else:
             typer.echo(str(payload.get("reason") or "refused"), err=True)
+            for item in payload.get("web_commands") or []:
+                typer.echo(
+                    f"web command {item.get('id')} {item.get('cmd')} {item.get('status')}",
+                    err=True,
+                )
         raise typer.Exit(code=code)
 
     def _code(payload: dict[str, Any]) -> int:

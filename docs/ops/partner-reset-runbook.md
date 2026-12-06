@@ -36,12 +36,12 @@ still in flight can land on the wrong side of the cut.
 4. Every partner with units greater than 0 is either in `--seed` or in `--retire`.
 5. A seed target is active. If they have a web account, its approval is `approved`.
 6. A retire target is not admin, not already closed, not also seeded, has no web account, and has no due payout.
-7. Live pending requests are listed. Expired pending requests are cancelled by the apply. A live one needs `--cancel-pending`.
+7. Live pending requests are listed. Expired pending requests are cancelled by the apply. A live one needs `--cancel-pending`. The same flag cancels live web-command confirmations (`partner_web_commands` still `pending` or `confirmed`, and not expired). Without it the reset exits 1 with `web_commands_pending`.
 8. The reason is at least 10 characters (`JARVISE_PARTNER_RESET_REASON_MIN_CHARS`).
 
 `--retire-default` adds every active non-admin partner who has no `partner_web_account` row. Dry-run prints the resolved names. Explicit `--retire` rows are merged with that list.
 
-A retired partner is renamed to `<name>-closed` (`JARVISE_PARTNER_RETIRE_NAME_SUFFIX`). The base name is shortened to fit `JARVISE_PARTNER_RETIRE_NAME_MAX_LEN` (default 24). If that name is taken, the command appends a short piece of the partner id. Telegram id and invite hash are cleared. `partner_web_commands` keeps the old command text; those rows are history, and a partner with a web account cannot be retired. `partner.name` is the live name.
+A retired partner is renamed to `<name>-closed` (`JARVISE_PARTNER_RETIRE_NAME_SUFFIX`). The base name is shortened to fit `JARVISE_PARTNER_RETIRE_NAME_MAX_LEN` (default 24). If that name is taken, the command appends a short piece of the partner id. Telegram id and invite hash are cleared. A partner with a web account cannot be retired. `partner.name` is the live name. Live web-command rows are cancelled with `--cancel-pending` (reason `epoch_reset:<reset_id>`) and listed on the dry-run. A stored command created before the cutover cannot be confirmed afterwards (`stale_epoch`). Owner chat `p` commands and `pa:` taps created after the cutover are unchanged. Finished web-command rows stay as history and keep their old command text.
 
 ## Dry-run
 
@@ -72,7 +72,7 @@ Exit 0 means the preview is acceptable. Exit 1 is a refusal. Exit 2 is bad input
 
 Run the same arguments plus `--apply`, `--reason`, and `--confirm` set to the dry-run phrase. The command first checks the phrase and the reason, then takes a SQLite online backup, then reads the account once more and writes in one transaction. Event times and the minimum-interval check use a fresh clock taken after that backup, not the clock from the start of the command. When `--cutover-at` is omitted, the cutover is that apply-time clock. A wrong phrase or a short reason does not create that backup.
 
-The backup match compares ledger tables only (`partner`, `partner_event`, `partner_request`, `partner_payout_fx`, `partner_usdt_carry`, `partner_epoch*`, and `owner_decision_log`) plus `MAX(rowid)` of `partner_event`. A web login between the backup and the lock does not fail the match. `partner_kyc*` is not counted.
+The backup match fingerprints ledger tables only (`partner`, `partner_event`, `partner_request`, `partner_payout_fx`, `partner_usdt_carry`, `partner_epoch*`). Each fingerprint is a sha256 of the rows in rowid order, so an update with no new row is a mismatch. `owner_decision_log`, web session tables, and `partner_kyc*` are not part of the match. A web login between the backup and the lock does not fail the match.
 
 ```bash
 jarvise assist partner-reset \

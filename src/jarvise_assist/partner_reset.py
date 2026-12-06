@@ -9,7 +9,9 @@ a due payout, a THB-awaiting row, or a carry row. ``verify_ledger`` exempts
 the retire event id stored on ``partner_epoch_partner``.
 
 This module does not read or write ``partner_kyc*``. KYC for a seed uses
-``partner_store.deposit_kyc_required``.
+``partner_store.deposit_kyc_required``. A live web-command confirmation
+(``pending`` or ``confirmed``, not expired) refuses the reset unless
+``--cancel-pending`` cancels it in the same transaction.
 """
 
 from __future__ import annotations
@@ -40,7 +42,8 @@ _MICRO = Decimal("0.000001")
 _UNIT = Decimal("0.00000001")
 _HOUR_MS = 3_600_000
 # Ledger tables only. Web session rows change on login and must not fail the
-# backup match. Never count partner_kyc*.
+# backup match. Never read partner_kyc*. owner_decision_log is written by other
+# paths between the backup and the lock, so it is not part of the fingerprint.
 _LEDGER_COUNT_TABLES = (
     "partner",
     "partner_event",
@@ -50,7 +53,6 @@ _LEDGER_COUNT_TABLES = (
     "partner_epoch",
     "partner_epoch_partner",
     "partner_epoch_request",
-    "owner_decision_log",
 )
 _HASH_CHUNK = 1024 * 1024
 
@@ -571,6 +573,14 @@ def _evaluate(  # noqa: PLR0911 — each return is a distinct refusal the CLI ma
     ).fetchall()
     if live_pending and not cancel_pending:
         return None, _no(mode, "pending_request", request_id=str(live_pending[0]["id"]))
+    live_web = _live_web_commands(conn, int(now_ms))
+    if live_web and not cancel_pending:
+        return None, _no(
+            mode,
+            "web_commands_pending",
+            command_id=int(live_web[0]["id"]),
+            web_commands=_web_command_view(live_web),
+        )
     expired = conn.execute(
         """
         SELECT id, partner_id, status FROM partner_request
@@ -648,6 +658,7 @@ def _evaluate(  # noqa: PLR0911 — each return is a distinct refusal the CLI ma
             for row in retire_rows
         ],
         "cancel_request_ids": [str(row["id"]) for row in cancel_rows],
+        "cancel_web_commands": _web_command_view(live_web) if cancel_pending else [],
         "partners": partner_view,
         "settings": pe.settings_snapshot(allow_no_kyc=allow),
         "pre_init_ignored": (
@@ -765,12 +776,41 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _ledger_markers(conn: sqlite3.Connection) -> dict[str, int]:
-    """Row counts of ledger tables plus ``MAX(rowid)`` of ``partner_event``.
+def _table_fingerprint(conn: sqlite3.Connection, name: str) -> str:
+    """sha256 over column order then rowid order. An update changes the digest."""
+    if name not in _LEDGER_COUNT_TABLES or "kyc" in name:
+        raise ValueError("not a ledger table")
+    info = conn.execute(f'PRAGMA table_info("{name}")').fetchall()
+    cols = [str(row[1]) for row in info]
+    digest = hashlib.sha256()
+    digest.update(name.encode())
+    digest.update(b"\n")
+    digest.update("|".join(cols).encode())
+    digest.update(b"\n")
+    if cols:
+        quoted = ", ".join(f'"{col}"' for col in cols)
+        rows = conn.execute(f'SELECT {quoted} FROM "{name}" ORDER BY rowid').fetchall()
+        for row in rows:
+            for cell in row:
+                if cell is None:
+                    digest.update(b"\\N")
+                elif isinstance(cell, bytes):
+                    digest.update(b"b:")
+                    digest.update(cell)
+                else:
+                    digest.update(str(cell).encode())
+                digest.update(b"\x1f")
+            digest.update(b"\n")
+    return digest.hexdigest()
 
-    Web session, challenge, and command tables are omitted. ``partner_kyc*`` is never read.
+
+def _ledger_markers(conn: sqlite3.Connection) -> dict[str, str]:
+    """Fingerprint of each ledger table.
+
+    Web session, challenge, and command tables are omitted. ``partner_kyc*`` is
+    never read. ``owner_decision_log`` is omitted.
     """
-    markers: dict[str, int] = {}
+    markers: dict[str, str] = {}
     for name in _LEDGER_COUNT_TABLES:
         if "kyc" in name:
             continue
@@ -780,18 +820,45 @@ def _ledger_markers(conn: sqlite3.Connection) -> dict[str, int]:
         ).fetchone()
         if exists is None:
             continue
-        row = conn.execute(f'SELECT COUNT(*) AS n FROM "{name}"').fetchone()
-        markers[name] = int(row[0] if row is not None else 0)
-    event = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'partner_event'"
-    ).fetchone()
-    if event is not None:
-        # partner-event: all-history — backup marker is the archive high-water, not the floor.
-        row = conn.execute(
-            "SELECT MAX(rowid) AS r FROM partner_event -- partner-event: all-history"
-        ).fetchone()
-        markers["partner_event_max_rowid"] = int(row[0] or 0) if row is not None and row[0] is not None else 0
+        markers[name] = _table_fingerprint(conn, name)
     return markers
+
+
+def _live_web_commands(conn: sqlite3.Connection, now_ms: int) -> list[sqlite3.Row]:
+    """Pending or confirmed web commands that have not expired.
+
+    ``confirmed`` is the claim state of a gated tap. ``dispatched`` already ran.
+    A row past ``expires_ms`` cannot be tapped.
+    """
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'partner_web_commands'"
+    ).fetchone()
+    if exists is None:
+        return []
+    return list(
+        conn.execute(
+            """
+            SELECT id, cmd, status, created_ms
+            FROM partner_web_commands
+            WHERE status IN ('pending', 'confirmed')
+              AND expires_ms > ?
+            ORDER BY id
+            """,
+            (int(now_ms),),
+        ).fetchall()
+    )
+
+
+def _web_command_view(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": int(row["id"]),
+            "cmd": str(row["cmd"]),
+            "status": str(row["status"]),
+            "created_ms": int(row["created_ms"]),
+        }
+        for row in rows
+    ]
 
 
 def inspect_backup(path: Path, *, now_s: float | None = None) -> dict[str, Any]:
@@ -1039,6 +1106,19 @@ def _write_reset(
         )
         if updated.rowcount != 1:
             return _no("apply", "pending_changed", request_id=request_id)
+
+    for command in plan["cancel_web_commands"]:
+        command_id = int(command["id"])
+        updated = conn.execute(
+            """
+            UPDATE partner_web_commands
+            SET status = 'cancelled', reason = ?, decided_ms = ?
+            WHERE id = ? AND status IN ('pending', 'confirmed') AND expires_ms > ?
+            """,
+            (f"epoch_reset:{reset_id}", int(now_ms), command_id, int(now_ms)),
+        )
+        if updated.rowcount != 1:
+            return _no("apply", "web_commands_pending", command_id=command_id)
 
     running = Decimal("0")
     for item in seeds:
