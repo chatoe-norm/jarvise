@@ -27,6 +27,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import { api, type StatusPayload } from "@/lib/api";
+import { killStep2 } from "@/lib/killConfirm";
 import { cn, formatDecisionStamp } from "@/lib/utils";
 
 interface OpsTab {
@@ -92,9 +93,30 @@ export function OpsPage({ onStatusChange }: { onStatusChange?: () => void }) {
           },
     );
     if (!ok) return;
+    const reason = typeof ok === "string" ? ok : undefined;
+    setError(null);
     setBusy(true);
     try {
-      await api.killSwitch(state, typeof ok === "string" ? ok : undefined);
+      const prep = await api.killSwitchPrepare(state);
+      const step = killStep2(prep, reason ?? null);
+      const again = await confirm({
+        title: step.title,
+        body: (
+          <div className="space-y-1">
+            {step.lines.map((line) => (
+              <p key={line}>{line}</p>
+            ))}
+          </div>
+        ),
+        confirmLabel: step.confirmLabel,
+        tone: step.tone,
+        typedWord: step.typedWord ?? undefined,
+        typedWordLabel: step.typedWordLabel ?? undefined,
+        readonlyReason: step.readonlyReason ?? undefined,
+        expiresAtMs: prep.expires_at_ms,
+      });
+      if (!again) return;
+      await api.killSwitch(state, reason, prep.token);
       await load();
       onStatusChange?.();
     } catch (err) {
