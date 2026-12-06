@@ -1749,6 +1749,33 @@ def test_p2_quick_open_qty_matches_main_subtraction(tmp_path: Path) -> None:
             conn.close()
 
 
+def test_p2_external_reduction_quarantines_the_symbol(tmp_path: Path) -> None:
+    """P2. An external reduce is not Quick qty, and it quarantines the symbol."""
+    conn, fp = _account(tmp_path, "p2-external.db")
+    try:
+        assert _admit(conn, ExchangeBook(), fp, proposal=_deal(qty="1", risk="1", cap="100")).ok
+        _own(conn, fp, "55", client_id="cid-entry")
+        book = ExchangeBook()
+        _trade(book, 11, "1", order_id="55")
+        _trade(book, 12, "-0.5", order_id="999")
+        book.set_position("0.5")
+        book.risk_by_symbol["BTCUSDT"] = "9"
+        assert _ingest(conn, fp, book).ok
+        assert _fill_intent(conn, 12)["intent_id"] is None
+        assert "BTCUSDT" in _view(conn, fp).contradicted_symbols
+        same = _admit(
+            conn,
+            book,
+            fp,
+            holder="entry-again",
+            proposal=_deal("intent-again", cap="100"),
+        )
+        assert same.reason == "exposure_quarantine"
+        assert _plans(conn, "BTCUSDT") == 1
+    finally:
+        conn.close()
+
+
 def _raw_qty(conn: sqlite3.Connection, intent: str) -> tuple[Decimal, Decimal]:
     entry = Decimal("0")
     exit_qty = Decimal("0")
@@ -1792,12 +1819,14 @@ def _spec_exposure(
     overlay: bool = False,
     mode: str = "proportional",
 ) -> Decimal:
-    """Exposure from the approved rule. Overlay is the full plan, before any open reduction."""
+    """Exposure from the approved rule. Overlay is max(plan, filled plan)."""
     open_qty = entry - exit_qty
     if phase == "FLAT":
         return Decimal("0")
     if overlay:
-        return planned_risk
+        if planned_qty == 0 or entry == 0:
+            return planned_risk
+        return max(planned_risk, planned_risk * entry / planned_qty)
     ratio = planned_risk * entry / planned_qty
     open_part = planned_risk * open_qty / planned_qty
     table = {
@@ -1952,5 +1981,36 @@ def _p3_overlay_keeps_the_full_plan(tmp_path: Path) -> None:
         contradicted = _one(conn, fp)
         assert contradicted.contradicted
         assert contradicted.exposure == Decimal("4")
+    finally:
+        conn.close()
+    _p3_overfill_overlay_keeps_filled_risk(tmp_path)
+
+
+def _p3_overfill_overlay_keeps_filled_risk(tmp_path: Path) -> None:
+    """An overfilled contradicted plan keeps filled risk, not the bare plan."""
+    conn, fp = _account(tmp_path, "p3-overfill.db")
+    try:
+        assert _admit(conn, ExchangeBook(), fp, proposal=_deal(qty="4", risk="4", cap="100")).ok
+        _own(conn, fp, "55", client_id="cid-over")
+        book = ExchangeBook()
+        _trade(book, 1, "8", order_id="55")
+        book.set_position("8")
+        assert _ingest(conn, fp, book).ok
+        set_intent_state(
+            conn,
+            intent_id="intent-1",
+            venue=VENUE,
+            account_fp=fp,
+            symbol="BTCUSDT",
+            state="DETACHED",
+            position_flat=False,
+            now_ms=WALL,
+        )
+        held = _one(conn, fp)
+        assert held.hold
+        assert held.exposure == Decimal("8")
+        assert _spec_exposure(
+            Decimal("4"), Decimal("4"), Decimal("8"), Decimal("0"), "OPEN", overlay=True
+        ) == (Decimal("8"))
     finally:
         conn.close()
