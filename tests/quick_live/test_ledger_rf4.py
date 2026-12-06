@@ -182,7 +182,7 @@ def test_g1_position_lag_on_the_next_intent_is_a_mismatch(tmp_path: Path) -> Non
         conn.close()
 
 
-def test_g1_opposite_bound_is_not_remaining_quick_qty(tmp_path: Path) -> None:
+def test_h1_opposite_position_does_not_settle(tmp_path: Path) -> None:
     """H1. A short exchange quantity does not settle a long Quick.
 
     The symbol is not flat, so clear writes nothing and the attributed
@@ -279,7 +279,7 @@ def test_g1_funding_after_the_ack_stays_with_main(tmp_path: Path) -> None:
         conn.close()
 
 
-def test_low_contradicted_flat_is_not_an_account_mismatch(tmp_path: Path) -> None:
+def test_h3_ref_conflict_flat_is_an_account_mismatch(tmp_path: Path) -> None:
     """H3. A ref-conflict quarantine on a flat exchange is an account mismatch.
 
     The generation window is flat. Quick still attributes a boundary fill, and

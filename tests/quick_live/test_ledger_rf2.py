@@ -328,7 +328,7 @@ def test_e2_external_close_and_reopen_is_not_quick(tmp_path: Path) -> None:
         conn.close()
 
 
-def test_e2_owner_clear_is_exact_and_a_later_reduce_quarantines_again(tmp_path: Path) -> None:
+def test_e2_owner_clear_is_exact_and_refuses_while_not_flat(tmp_path: Path) -> None:
     """External clear needs the exact confirm and refuses while the symbol is not flat."""
     assert "retry" not in external_confirm.__code__.co_varnames
     conn, fp = _account(tmp_path)

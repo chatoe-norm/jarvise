@@ -183,7 +183,7 @@ def test_f1_quarantine_scope_account_refuses_every_symbol(tmp_path: Path) -> Non
         conn.close()
 
 
-def test_f1_partial_external_reduce_caps_at_the_bound_qty(tmp_path: Path) -> None:
+def test_h1_partial_external_reduce_stays_quarantined(tmp_path: Path) -> None:
     """H1. A partial external reduce stays quarantined and clear writes nothing."""
     conn, fp = _account(tmp_path, "partial.db")
     try:
