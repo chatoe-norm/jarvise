@@ -120,7 +120,7 @@ def test_f1_external_close_to_flat_then_clear_admits(tmp_path: Path) -> None:
         assert detail["op"] == "external_settle"
         assert detail["confirm"] == "clear-external:BTCUSDT"
         assert detail["account_fp"] == fp
-        assert "retry" not in clear_external_ownership.__code__.co_varnames
+        assert detail["closed_qty"] == "1"
         again = clear_external_ownership(
             conn,
             venue=VENUE,
@@ -334,14 +334,18 @@ def test_high_external_clear_is_scoped_to_the_account(tmp_path: Path) -> None:
 
 
 def test_medium_main_round_trip_before_quick_does_not_quarantine(tmp_path: Path) -> None:
-    """Codex r7 MEDIUM. Main's earlier round trip does not quarantine a later Quick entry."""
+    """Codex r7 MEDIUM. Main's round trip inside this generation does not quarantine Quick.
+
+    Admit first, then Main's round trip, then Quick's entry. Both Main fills are
+    inside the generation boundary. A check against the final quantity treats
+    that round trip as Quick's and quarantines the symbol.
+    """
     conn, fp = _account(tmp_path)
     try:
+        assert _admit(conn, ExchangeBook(), fp, proposal=_deal(cap="100")).ok
         book = ExchangeBook()
         _trade(book, 1, "-1", order_id="999")
         _trade(book, 2, "1", order_id="998")
-        book.set_position("0")
-        assert _admit(conn, book, fp, proposal=_deal(cap="100")).ok
         _own(conn, fp, "55", client_id="cid-entry")
         _trade(book, 3, "1", order_id="55")
         book.set_position("1")

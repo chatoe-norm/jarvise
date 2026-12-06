@@ -713,7 +713,11 @@ def test_reduce_only_needs_no_risk_and_empty_symbol_is_unpriced(tmp_path: Path) 
 
 
 def test_symbol_exclusive_uses_the_bound_read(tmp_path: Path) -> None:
-    """Account-wide flat does not hide a position on the bound read."""
+    """An account-wide flat that disagrees with the bound read is a position gap.
+
+    The admission symbol is not an exception. The old skip reached
+    symbol_not_exclusive after ignoring that gap.
+    """
     conn, fp = _account(tmp_path)
 
     class _AccountFlat(ExchangeBook):
@@ -728,34 +732,49 @@ def test_symbol_exclusive_uses_the_bound_read(tmp_path: Path) -> None:
         book = _AccountFlat()
         _trade(book, 1, "1", order_id="55")
         book.set_position("1")
-        assert _admit(conn, book, fp).reason == "symbol_not_exclusive"
+        assert _admit(conn, book, fp).reason == "position_disagreement"
         assert _plans(conn) == 0
     finally:
         conn.close()
 
 
-def test_projection_is_memoized_inside_the_ledger_transaction(tmp_path: Path) -> None:
+def test_rolled_back_terminal_outcome_stays_unresolved(tmp_path: Path) -> None:
+    """Codex r8 LOW 5. A rolled-back terminal outcome is not a cleared attempt.
+
+    ROLLBACK TO does not move total_changes. A projection memo that omitted
+    terminal_outcome kept the REJECTED view and dropped the pending entry.
+    """
     conn, fp = _account(tmp_path)
     try:
-        assert _admit(conn, ExchangeBook(), fp).ok
+        assert _admit(conn, ExchangeBook(), fp, proposal=_deal(cap="100")).ok
+        _plant(
+            conn,
+            fp,
+            attempt_id="sent-1",
+            client_id="cid-sent",
+            state="TERMINAL",
+            outcome="FILLED",
+            dispatch=True,
+        )
         settings = build_ledger_settings()
         with ledger_mod._ledger_tx(conn, settings):
-            first = project(conn, VENUE, fp, settings, now_ms=WALL)
-            second = project(conn, VENUE, fp, settings, now_ms=WALL)
-            assert first is second
-            changed = conn.execute(
+            before = project(conn, VENUE, fp, settings, now_ms=WALL)
+            assert "BTCUSDT" in before.unresolved_symbols
+            assert before.quick_exposure == Decimal("1")
+            conn.execute("SAVEPOINT probe")
+            conn.execute(
                 """
-                UPDATE assist_quick_ledger_watermark SET server_ts=?
-                WHERE symbol='BTCUSDT' AND stream='trades'
-                """,
-                (WALL + 1,),
-            ).rowcount
-            assert changed == 1
-            third = project(conn, VENUE, fp, settings, now_ms=WALL)
-            assert third is not first
-        left = project(conn, VENUE, fp, settings, now_ms=WALL)
-        again = project(conn, VENUE, fp, settings, now_ms=WALL)
-        assert left is not again
+                UPDATE assist_quick_attempt
+                SET terminal_outcome='REJECTED'
+                WHERE attempt_id='sent-1'
+                """
+            )
+            mid = project(conn, VENUE, fp, settings, now_ms=WALL)
+            assert "BTCUSDT" not in mid.unresolved_symbols
+            conn.execute("ROLLBACK TO probe")
+            after = project(conn, VENUE, fp, settings, now_ms=WALL)
+            assert "BTCUSDT" in after.unresolved_symbols
+            assert after.quick_exposure == Decimal("1")
     finally:
         conn.close()
 

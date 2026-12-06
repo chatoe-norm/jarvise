@@ -715,7 +715,7 @@ def test_row_done_is_per_attempt_and_a_cleared_stop_can_finish(tmp_path: Path) -
 
 
 def test_projection_memo_drops_a_rolled_back_savepoint(tmp_path: Path) -> None:
-    """Codex LOW 8. A savepoint rollback is not served from the projection cache."""
+    """A savepoint rollback is visible to the next projection."""
     conn, fp = _account(tmp_path)
     try:
         assert _admit(conn, ExchangeBook(), fp).ok
@@ -738,7 +738,7 @@ def test_projection_memo_drops_a_rolled_back_savepoint(tmp_path: Path) -> None:
 
 
 def test_projection_cache_key_includes_settings(tmp_path: Path) -> None:
-    """Two setting bundles in one transaction do not share a projection."""
+    """Each projection reads the rows again, including a repeated settings bundle."""
     conn, fp = _account(tmp_path)
     calls = {"n": 0}
     real = ledger_mod._project_facts
@@ -757,7 +757,7 @@ def test_projection_cache_key_includes_settings(tmp_path: Path) -> None:
             project(conn, VENUE, fp, settings, now_ms=WALL)
             project(conn, VENUE, fp, settings, now_ms=WALL)
             project(conn, VENUE, fp, other, now_ms=WALL)
-        assert calls["n"] == 2
+        assert calls["n"] == 3
     finally:
         ledger_mod._project_facts = real
         conn.close()

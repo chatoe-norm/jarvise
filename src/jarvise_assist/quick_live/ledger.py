@@ -54,7 +54,7 @@ import sqlite3
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import astuple, dataclass
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 
@@ -99,9 +99,6 @@ _STREAMS = ("positions", "open_orders", "algo_orders", "trades", "income")
 _USDT = "USDT"
 _PEGGED = frozenset({"BNFCR", "USDC", "FDUSD", "BFUSD"})
 _LEDGER_TX: ContextVar[bool] = ContextVar("quick_ledger_tx", default=False)
-_PROJECT_CACHE: ContextVar[dict[tuple[object, ...], LedgerView] | None] = ContextVar(
-    "quick_ledger_project", default=None
-)
 _ENTRY_LEGS = ENTRY_LEGS
 _REDUCING_LEGS = frozenset({"sl", "tp1", "tp2", "close", "trim"})
 _ALGO_LEGS = frozenset({"sl", "tp1", "tp2"})
@@ -424,11 +421,9 @@ def _ledger_tx(conn: sqlite3.Connection, settings: LedgerSettings) -> Iterator[s
     try:
         with transaction(conn):
             token = _LEDGER_TX.set(True)
-            cache_token = _PROJECT_CACHE.set({})
             try:
                 yield conn
             finally:
-                _PROJECT_CACHE.reset(cache_token)
                 _LEDGER_TX.reset(token)
     finally:
         conn.execute(f"PRAGMA busy_timeout = {int(previous)}")
@@ -1979,19 +1974,18 @@ def reconcile_symbol_in_tx(
         reason: str | None = "position_mismatch"
     else:
         view = project(conn, venue, account_fp, settings, now_ms=now_ms)
-        # Attributed open qty, not the pricing sign. An external close can zero
-        # the sign and still leave Quick holding quantity the exchange no longer has.
-        # Once that symbol is E2-quarantined, the quarantine scope refuses it.
-        # The mismatch does not refuse the rest of the account.
+        # A flat exchange while Quick still attributes quantity is a mismatch,
+        # unless that intent is already quarantined. Quarantine scope then
+        # refuses the symbol. The mismatch does not refuse the rest of the account.
         attributed = Decimal("0")
-        external = False
+        quarantined = False
         for intent in view.intents:
             if intent.symbol != symbol:
                 continue
             attributed += intent.open_qty
-            if intent.external:
-                external = True
-        if bound.position_amt == 0 and _abs(attributed) > settings.qty_epsilon and not external:
+            if intent.contradicted:
+                quarantined = True
+        if bound.position_amt == 0 and _abs(attributed) > settings.qty_epsilon and not quarantined:
             reason = "position_mismatch"
         else:
             reason = None
@@ -2070,7 +2064,72 @@ def _fills(conn: sqlite3.Connection, venue: str, account_fp: str) -> list[sqlite
     )
 
 
-def _open_at(fills: list[sqlite3.Row], ts: int, eps: Decimal) -> bool:
+@dataclass(frozen=True)
+class _Settle:
+    """External quantity closed for one intent at one acknowledgement.
+
+    ``closed_qty`` is cumulative for that intent. ``through_trade_id`` and
+    ``boundary_ts_ms`` are the trade and time cutoffs at the ack. Later
+    projection does not read the exchange position again.
+    """
+
+    closed_qty: Decimal
+    through_trade_id: int
+    boundary_ts_ms: int
+
+
+def _apply_closed(open_qty: Decimal, closed: Decimal) -> Decimal:
+    """Subtract an acknowledged external close. A negative open stays negative."""
+    if closed <= 0 or open_qty <= 0:
+        return open_qty
+    reduced = open_qty - closed
+    if reduced > 0:
+        return reduced
+    return Decimal("0")
+
+
+def _closed_covering(settles: tuple[_Settle, ...], *, trade_id: int | None, ts: int | None) -> Decimal:
+    """Largest acknowledged close whose boundary is already behind this point.
+
+    A later, smaller record does not give the quantity back.
+    """
+    closed = Decimal("0")
+    for item in settles:
+        if trade_id is not None and trade_id <= item.through_trade_id:
+            continue
+        if ts is not None and ts < item.boundary_ts_ms:
+            continue
+        if item.closed_qty > closed:
+            closed = item.closed_qty
+    return closed
+
+
+def _reduce_signed(running: Decimal, closed: Decimal) -> Decimal:
+    """Drop ``closed`` of absolute size from a signed open quantity."""
+    if closed <= 0 or running == 0:
+        return running
+    if running > 0:
+        reduced = running - closed
+        return reduced if reduced > 0 else Decimal("0")
+    reduced = running + closed
+    return reduced if reduced < 0 else Decimal("0")
+
+
+def _same_side_qty(bound_qty: Decimal, side: str) -> Decimal:
+    """Exchange quantity that can still be this intent's side. The other side is zero."""
+    if side == "long" and bound_qty > 0:
+        return bound_qty
+    if side == "short" and bound_qty < 0:
+        return -bound_qty
+    return Decimal("0")
+
+
+def _open_at(
+    fills: list[sqlite3.Row],
+    ts: int,
+    eps: Decimal,
+    settles: tuple[_Settle, ...] = (),
+) -> bool:
     entry = Decimal("0")
     exit_qty = Decimal("0")
     for fill in fills:
@@ -2082,7 +2141,8 @@ def _open_at(fills: list[sqlite3.Row], ts: int, eps: Decimal) -> bool:
             entry += qty
         elif leg in _REDUCING_LEGS:
             exit_qty += qty
-    return entry - exit_qty > eps
+    open_qty = _apply_closed(entry - exit_qty, _closed_covering(settles, trade_id=None, ts=ts))
+    return open_qty > eps
 
 
 def _funding_loss(
@@ -2092,6 +2152,7 @@ def _funding_loss(
     settings: LedgerSettings,
     plans: list[sqlite3.Row],
     fills: list[sqlite3.Row],
+    settles: Mapping[str, tuple[_Settle, ...]],
 ) -> Decimal:
     by_intent: dict[str, list[sqlite3.Row]] = {}
     for fill in fills:
@@ -2124,7 +2185,13 @@ def _funding_loss(
             total -= amount
             continue
         for plan in owned:
-            if _open_at(by_intent.get(str(plan["intent_id"]), []), when, settings.qty_epsilon):
+            intent_id = str(plan["intent_id"])
+            if _open_at(
+                by_intent.get(intent_id, []),
+                when,
+                settings.qty_epsilon,
+                settles.get(intent_id, ()),
+            ):
                 total -= amount
                 break
     return total
@@ -2145,91 +2212,6 @@ def _fee_loss(fill: sqlite3.Row) -> tuple[Decimal, bool]:
     return Decimal("0"), False
 
 
-def _fact_token(conn: sqlite3.Connection, venue: str, account_fp: str) -> tuple[object, ...]:
-    """Identity of the rows ``project`` reads. A rolled-back savepoint changes it.
-
-    Fill attribution and commission price are included, not only the row count.
-    An UPDATE of those columns does not move ``total_changes`` back on rollback.
-    """
-    intents = tuple(
-        (str(row["intent_id"]), str(row["state"]))
-        for row in conn.execute(
-            """
-            SELECT intent_id, state FROM assist_quick_intent
-            WHERE venue=? AND account_fp=? ORDER BY intent_id
-            """,
-            (venue, account_fp),
-        )
-    )
-    attempts = tuple(
-        (str(row["attempt_id"]), str(row["state"]), int(row["planned_used"]))
-        for row in conn.execute(
-            """
-            SELECT attempt_id, state, planned_used FROM assist_quick_attempt
-            WHERE venue=? AND account_fp=? ORDER BY attempt_id
-            """,
-            (venue, account_fp),
-        )
-    )
-    fills = tuple(
-        (
-            str(row["symbol"]),
-            int(row["trade_id"]),
-            str(row["qty_signed"]),
-            None if row["intent_id"] is None else str(row["intent_id"]),
-            None if row["attempt_id"] is None else str(row["attempt_id"]),
-            None if row["leg"] is None else str(row["leg"]),
-            None if row["asset_price"] is None else str(row["asset_price"]),
-            None if row["realized_pnl"] is None else str(row["realized_pnl"]),
-            None if row["commission"] is None else str(row["commission"]),
-            None if row["commission_asset"] is None else str(row["commission_asset"]),
-        )
-        for row in conn.execute(
-            """
-            SELECT symbol, trade_id, qty_signed, intent_id, attempt_id, leg,
-                   asset_price, realized_pnl, commission, commission_asset
-            FROM assist_quick_fill
-            WHERE venue=? AND account_fp=?
-            ORDER BY symbol, trade_id
-            """,
-            (venue, account_fp),
-        )
-    )
-    bounds = tuple(
-        (
-            str(row["symbol"]),
-            str(row["position_qty"]),
-            None if row["version_ms"] is None else int(row["version_ms"]),
-        )
-        for row in conn.execute(
-            """
-            SELECT symbol, position_qty, version_ms FROM assist_quick_bound_position
-            WHERE venue=? AND account_fp=?
-            ORDER BY symbol
-            """,
-            (venue, account_fp),
-        )
-    )
-    counts = conn.execute(
-        """
-        SELECT
-          (SELECT COUNT(*) FROM assist_quick_intent_plan WHERE venue=? AND account_fp=?),
-          (SELECT COUNT(*) FROM assist_quick_order_ref WHERE venue=? AND account_fp=?),
-          (SELECT COUNT(*) FROM assist_quick_ledger_entry WHERE venue=? AND account_fp=?),
-          (SELECT COUNT(*) FROM assist_quick_event WHERE venue=? OR venue IS NULL)
-        """,
-        (venue, account_fp, venue, account_fp, venue, account_fp, venue),
-    ).fetchone()
-    assert counts is not None
-    return (intents, attempts, fills, bounds, tuple(counts))
-
-
-def _clear_project_cache() -> None:
-    cache = _PROJECT_CACHE.get()
-    if cache is not None:
-        cache.clear()
-
-
 def project(
     conn: sqlite3.Connection,
     venue: str,
@@ -2240,26 +2222,12 @@ def project(
 ) -> LedgerView:
     """Pure projection of stored facts. Does not write and does not call the client.
 
-    Inside a ledger transaction the result is reused until the stored facts,
-    the settings, or ``now_ms`` change. A savepoint rollback changes the fact
-    token even when ``total_changes`` does not. ``now_ms`` is the clock for the
-    no-attempt plan TTL. ``None`` does not expire a plan.
+    Each call reads the current rows. ``now_ms`` is the clock for the no-attempt
+    plan TTL. ``None`` does not expire a plan.
     """
     resolved = resolve_ledger_settings(settings, conn)
     venue_s = _venue(venue)
     account_s = _text(account_fp, "account_fp")
-    cache = _PROJECT_CACHE.get()
-    cache_key = (
-        id(conn),
-        venue_s,
-        account_s,
-        conn.total_changes,
-        now_ms,
-        astuple(resolved),
-        _fact_token(conn, venue_s, account_s),
-    )
-    if cache is not None and cache_key in cache:
-        return cache[cache_key]
     (
         intents,
         open_qty,
@@ -2272,7 +2240,7 @@ def project(
         quick_orders,
         quick_algos,
     ) = _project_facts(conn, venue_s, account_s, resolved, now_ms)
-    view = LedgerView(
+    return LedgerView(
         intents,
         open_qty,
         exposure,
@@ -2284,9 +2252,6 @@ def project(
         quick_orders,
         quick_algos,
     )
-    if cache is not None:
-        cache[cache_key] = view
-    return view
 
 
 def _event_symbol(event: sqlite3.Row, detail: Mapping[str, object]) -> str | None:
@@ -2382,12 +2347,15 @@ def _external_ownership_hit(
     fills: list[sqlite3.Row],
     ack_through: int,
     eps: Decimal,
+    settles: tuple[_Settle, ...] = (),
 ) -> bool:
     """True when a non-Quick fill reduces a quantity Quick held at that fill.
 
     The prefix is this intent's attributed quantity before the fill, not the
-    quantity it holds now. Main activity before Quick opened is not a hit.
-    Same-direction Main quantity is not a hit. The fill stays unattributed.
+    quantity it holds now. An acknowledged close is applied at its trade
+    boundary, so later Main activity is not Quick's. Main activity before
+    Quick opened is not a hit. Same-direction Main quantity is not a hit.
+    The fill stays unattributed.
     """
     start = int(plan["generation_start_trade_id"])
     symbol = str(plan["symbol"])
@@ -2400,18 +2368,23 @@ def _external_ownership_hit(
     for fill in ordered:
         trade_id = int(fill["trade_id"])
         qty = Decimal(str(fill["qty_signed"]))
+        held = _reduce_signed(running, _closed_covering(settles, trade_id=trade_id, ts=None))
         owned = fill["intent_id"] is not None and str(fill["intent_id"]) == intent_id
-        if (
-            not owned
-            and trade_id > start
-            and trade_id > ack_through
-            and _abs(running) > eps
-            and qty * running < 0
-        ):
+        if not owned and trade_id > start and trade_id > ack_through and _abs(held) > eps and qty * held < 0:
             return True
         if owned and fill["leg"] is not None:
             running += qty
     return False
+
+
+def _parse_settle(event: sqlite3.Row) -> _Settle | None:
+    detail = _event_detail(event["detail_json"])
+    closed = _decimal(detail.get("closed_qty"), signed=False)
+    through = detail.get("through_trade_id")
+    boundary = detail.get("boundary_ts_ms")
+    if closed is None or type(through) is not int or type(boundary) is not int:
+        return None
+    return _Settle(closed, through, boundary)
 
 
 def _project_facts(
@@ -2471,32 +2444,30 @@ def _project_facts(
         (venue_s,),
     ).fetchall()
     plan_ids = {str(plan["intent_id"]) for plan in plans}
-    # Acknowledgements are (venue, account, symbol). Another account's event
-    # for the same symbol is not this account's ack.
+    attempt_ids = {str(row["attempt_id"]) for row in attempts}
+    # Plan events stay on this account's plans. A plan-less attempt is still
+    # this venue and account: its owner_clear is scoped by the attempt id.
     account_events = [
-        event for event in events if event["intent_id"] is not None and str(event["intent_id"]) in plan_ids
-    ]
-    observed = {
-        str(row["symbol"]): Decimal(str(row["position_qty"]))
-        for row in conn.execute(
-            """
-            SELECT symbol, position_qty FROM assist_quick_bound_position
-            WHERE venue=? AND account_fp=?
-            """,
-            (venue_s, account_s),
+        event
+        for event in events
+        if (event["intent_id"] is not None and str(event["intent_id"]) in plan_ids)
+        or (
+            str(event["kind"]) == "owner_clear"
+            and event["attempt_id"] is not None
+            and str(event["attempt_id"]) in attempt_ids
         )
-    }
+    ]
     latch: dict[str, str] = {}
     cleared: set[str] = set()
     external_ack: dict[str, int] = {}
-    settled: set[str] = set()
+    settle_rows: dict[str, list[_Settle]] = {}
     for event in account_events:
         kind = str(event["kind"])
         detail = _event_detail(event["detail_json"])
         if kind == "external_settle":
-            named = _event_symbol(event, detail)
-            if named is not None:
-                settled.add(named)
+            parsed = _parse_settle(event)
+            if parsed is not None and event["intent_id"] is not None:
+                settle_rows.setdefault(str(event["intent_id"]), []).append(parsed)
             continue
         if kind == "owner_clear":
             op = detail.get("op")
@@ -2511,6 +2482,7 @@ def _project_facts(
         if kind == "contradiction":
             continue
         latch[str(event["intent_id"])] = kind
+    settles = {key: tuple(value) for key, value in settle_rows.items()}
     ref_conflicts = _active_ref_conflicts(list(attempts), list(refs), account_events)
     ref_attempts = {str(row["attempt_id"]) for row in refs}
     ref_intents = {str(row["intent_id"]) for row in refs}
@@ -2540,7 +2512,7 @@ def _project_facts(
     signed_by_symbol: dict[str, Decimal] = {}
     exposure = Decimal("0")
     algo_slots = 0
-    gross = _funding_loss(conn, venue_s, account_s, resolved, plans, fills)
+    gross = _funding_loss(conn, venue_s, account_s, resolved, plans, fills, settles)
     fee_bad = False
     for plan in plans:
         intent_id = str(plan["intent_id"])
@@ -2563,13 +2535,12 @@ def _project_facts(
             gross += loss
             if bad:
                 fee_bad = True
-        open_qty = entry - exit_qty
-        if symbol in settled:
-            bound_qty = observed.get(symbol)
-            if bound_qty is not None and _abs(bound_qty) < open_qty:
-                # The exchange holds less than Quick attributed. The gap was
-                # closed outside Quick, so that quantity and its cash stay Main's.
-                open_qty = _abs(bound_qty)
+        # The ack freezes how much of this intent was closed outside Quick.
+        # A later exchange quantity does not give that quantity back.
+        open_qty = _apply_closed(
+            entry - exit_qty,
+            _closed_covering(settles.get(intent_id, ()), trade_id=None, ts=None),
+        )
         attempt_rows = by_intent_attempts.get(intent_id, [])
         pending = any(
             _maybe_sent(row)
@@ -2581,7 +2552,9 @@ def _project_facts(
             str(row["state"]) == "UNKNOWN_HELD" and str(row["attempt_id"]) not in cleared
             for row in attempt_rows
         )
-        external = _external_ownership_hit(plan, fills, external_ack.get(symbol, 0), eps)
+        external = _external_ownership_hit(
+            plan, fills, external_ack.get(symbol, 0), eps, settles.get(intent_id, ())
+        )
         derived = exit_qty > entry + eps or intent_id in ref_conflicts or external
         latched = latch.get(intent_id) == "quarantine_on"
         if resolved.quarantine_mode == "sticky":
@@ -3149,7 +3122,9 @@ def admit_quick_entry(
         gaps = _position_gaps(snap, symbols)
         if gaps and index + 1 < resolved.retry_max:
             continue
-        if gaps - {symbol_s}:
+        # A gap on the symbol being admitted is the same refusal as any other.
+        # Equal quantity with a newer updateTime is not this generation.
+        if gaps:
             return LedgerResult(False, "position_disagreement")
         if on_before_lock is not None:
             on_before_lock(index)
@@ -3200,7 +3175,6 @@ def admit_quick_entry(
                 )
                 if not decided.ok:
                     conn.execute("ROLLBACK TO decide")
-                    _clear_project_cache()
                     return decided
                 conn.execute("RELEASE decide")
                 return decided
@@ -4033,6 +4007,62 @@ def clear_unresolved_attempt(
     return LedgerResult(True, "cleared")
 
 
+def _attributed_open(conn: sqlite3.Connection, venue: str, account_fp: str, intent_id: str) -> Decimal:
+    """Entry minus reducing fills for one intent. External closes are not in here."""
+    rows = conn.execute(
+        """
+        SELECT qty_signed, leg FROM assist_quick_fill
+        WHERE venue=? AND account_fp=? AND intent_id=?
+        """,
+        (venue, account_fp, intent_id),
+    ).fetchall()
+    entry = Decimal("0")
+    exit_qty = Decimal("0")
+    for row in rows:
+        if row["leg"] is None:
+            continue
+        qty = _abs(Decimal(str(row["qty_signed"])))
+        leg = str(row["leg"])
+        if leg in _ENTRY_LEGS:
+            entry += qty
+        elif leg in _REDUCING_LEGS:
+            exit_qty += qty
+    return entry - exit_qty
+
+
+def _recorded_closed(conn: sqlite3.Connection, venue: str, intent_id: str) -> Decimal:
+    """Largest ``closed_qty`` already acknowledged for this intent."""
+    rows = conn.execute(
+        """
+        SELECT detail_json FROM assist_quick_event
+        WHERE kind='external_settle' AND intent_id=? AND (venue=? OR venue IS NULL)
+        """,
+        (intent_id, venue),
+    ).fetchall()
+    closed = Decimal("0")
+    for row in rows:
+        amount = _decimal(_event_detail(row["detail_json"]).get("closed_qty"), signed=False)
+        if amount is not None and amount > closed:
+            closed = amount
+    return closed
+
+
+def _bound_qty(conn: sqlite3.Connection, venue: str, account_fp: str, symbol: str) -> Decimal:
+    row = conn.execute(
+        """
+        SELECT position_qty FROM assist_quick_bound_position
+        WHERE venue=? AND account_fp=? AND symbol=?
+        """,
+        (venue, account_fp, symbol),
+    ).fetchone()
+    if row is None:
+        return Decimal("0")
+    parsed = _decimal(str(row["position_qty"]), signed=True)
+    if parsed is None:
+        return Decimal("0")
+    return parsed
+
+
 def clear_external_ownership(
     conn: sqlite3.Connection,
     *,
@@ -4046,11 +4076,12 @@ def clear_external_ownership(
     """Acknowledge external activity on one account's symbol.
 
     ``confirm`` must equal ``external_confirm(symbol)``. A mismatch writes
-    nothing. The ack and the ``external_settle`` fact are scoped to
-    ``(venue, account_fp, symbol)``. Fills are not attributed to Quick, no
-    order is sent, and there is no retry. After the settle, projection caps
-    Quick's open quantity at the bound exchange position. A later external
-    reduce quarantines the symbol again.
+    nothing. With no external hit, the result is ``not_contradicted`` and
+    nothing is written. The ack and one ``external_settle`` per hit intent are
+    scoped to ``(venue, account_fp, intent)``. Each settle stores that intent's
+    closed quantity and the trade and time cutoff at this ack. Fills are not
+    attributed to Quick, no order is sent, and there is no retry. A later
+    external reduce quarantines the symbol again.
     """
     venue_s = _venue(venue)
     account_s = _text(account_fp, "account_fp")
@@ -4061,19 +4092,11 @@ def clear_external_ownership(
     wall = _ms(now_ms, "now_ms")
     try:
         with _ledger_tx(conn, resolved):
-            plan = conn.execute(
-                """
-                SELECT intent_id FROM assist_quick_intent_plan
-                WHERE venue=? AND account_fp=? AND symbol=?
-                ORDER BY created_at_ms DESC
-                LIMIT 1
-                """,
-                (venue_s, account_s, symbol_s),
-            ).fetchone()
-            if plan is None:
-                return LedgerResult(False, "missing")
             prior_view = project(conn, venue_s, account_s, resolved, now_ms=wall)
-            prior_state = "contradicted" if symbol_s in prior_view.contradicted_symbols else "clear"
+            symbol_intents = [item for item in prior_view.intents if item.symbol == symbol_s]
+            if not symbol_intents:
+                return LedgerResult(False, "missing")
+            hits = [item for item in symbol_intents if item.external]
             trade_row = conn.execute(
                 """
                 SELECT MAX(trade_id) AS trade_id FROM assist_quick_fill
@@ -4105,40 +4128,53 @@ def clear_external_ownership(
                 stored = detail.get("through_trade_id")
                 if type(stored) is int and stored > acked:
                     acked = stored
+            if not hits:
+                if acked > 0 and through <= acked:
+                    return LedgerResult(True, "cleared")
+                return LedgerResult(False, "not_contradicted")
             if through <= acked:
                 return LedgerResult(True, "cleared")
-            append_event_in_tx(
-                conn,
-                kind="owner_clear",
-                now_ms=wall,
-                venue=venue_s,
-                symbol=symbol_s,
-                intent_id=str(plan["intent_id"]),
-                detail={
+            prior_state = "contradicted" if symbol_s in prior_view.contradicted_symbols else "clear"
+            bound_qty = _bound_qty(conn, venue_s, account_s, symbol_s)
+            for hit in hits:
+                fill_open = _attributed_open(conn, venue_s, account_s, hit.intent_id)
+                if fill_open < 0:
+                    fill_open = Decimal("0")
+                gap = fill_open - _same_side_qty(bound_qty, hit.side)
+                if gap < 0:
+                    gap = Decimal("0")
+                already = _recorded_closed(conn, venue_s, hit.intent_id)
+                closed = already if already > gap else gap
+                detail_body = {
                     "op": "clear_external",
                     "confirm": confirm,
                     "prior_state": prior_state,
                     "through_trade_id": through,
+                    "boundary_ts_ms": wall,
+                    "closed_qty": _text_amount(closed),
                     "symbol": symbol_s,
                     "account_fp": account_s,
-                },
-            )
-            append_event_in_tx(
-                conn,
-                kind="external_settle",
-                now_ms=wall,
-                venue=venue_s,
-                symbol=symbol_s,
-                intent_id=str(plan["intent_id"]),
-                detail={
-                    "op": "external_settle",
-                    "confirm": confirm,
-                    "prior_state": prior_state,
-                    "through_trade_id": through,
-                    "symbol": symbol_s,
-                    "account_fp": account_s,
-                },
-            )
+                }
+                append_event_in_tx(
+                    conn,
+                    kind="owner_clear",
+                    now_ms=wall,
+                    venue=venue_s,
+                    symbol=symbol_s,
+                    intent_id=hit.intent_id,
+                    detail=detail_body,
+                )
+                settle_body = dict(detail_body)
+                settle_body["op"] = "external_settle"
+                append_event_in_tx(
+                    conn,
+                    kind="external_settle",
+                    now_ms=wall,
+                    venue=venue_s,
+                    symbol=symbol_s,
+                    intent_id=hit.intent_id,
+                    detail=settle_body,
+                )
             view = project(conn, venue_s, account_s, resolved, now_ms=wall)
             _sync_quarantine(conn, view, resolved, venue=venue_s, now_ms=wall, alert=None)
     except sqlite3.Error:
