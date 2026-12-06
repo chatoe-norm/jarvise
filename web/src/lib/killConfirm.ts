@@ -46,6 +46,7 @@ export const KILL_ERROR_TEXT: Record<string, string> = {
   confirm_token_wrong_action: "รหัสนี้สำหรับคนละคำสั่ง — กดปุ่ม Kill-Switch แล้วเริ่มใหม่",
   confirm_token_wrong_user: "รหัสนี้ไม่ตรงกับผู้ใช้ที่กดปุ่ม — กดปุ่ม Kill-Switch แล้วเริ่มใหม่",
   confirm_state_changed: "สถานะ Kill-Switch เปลี่ยนไปแล้ว — กดปุ่มแล้วเริ่มใหม่",
+  confirm_action_invalid: "คำสั่ง Kill-Switch ไม่ถูกต้อง — กดปุ่ม Kill-Switch แล้วเริ่มใหม่",
   kill_confirm_unavailable:
     "ยืนยันไม่ได้ตอนนี้ เพราะอ่านหรือเก็บสถานะไม่สำเร็จ — Kill-Switch ไม่ถูกเปลี่ยน",
 };

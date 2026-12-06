@@ -1923,6 +1923,10 @@ async def prepare_kill_switch(
     blocked = _reject_live_auth_gap(request)
     if blocked is not None:
         return blocked
+    try:
+        action = kill_confirm.normalize_kill_action(state)
+    except kill_confirm.KillConfirmError as exc:
+        return _confirm_refusal(request, exc.code, exc.status_code)
     current = kill_switch_state()
     if current.get("known") is not True:
         return _confirm_unavailable(request)
@@ -1930,7 +1934,7 @@ async def prepare_kill_switch(
         issued = kill_confirm.issue_confirm(
             _redis(),
             actor=_kill_confirm_actor(credentials),
-            action=kill_confirm.normalize_kill_action(state),
+            action=action,
             current=current,
             ttl_sec=kill_confirm.kill_confirm_ttl_sec(),
             word=kill_confirm.kill_confirm_word(),
@@ -1960,10 +1964,13 @@ async def set_kill_switch(
         return blocked
     if not token:
         return _confirm_refusal(request, "confirm_token_required", 400)
+    try:
+        action = kill_confirm.normalize_kill_action(state)
+    except kill_confirm.KillConfirmError as exc:
+        return _confirm_refusal(request, exc.code, exc.status_code)
     current = kill_switch_state()
     if current.get("known") is not True:
         return _confirm_unavailable(request)
-    action = kill_confirm.normalize_kill_action(state)
     try:
         client = _redis()
         ticket = kill_confirm.redeem_confirm(

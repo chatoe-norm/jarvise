@@ -1126,6 +1126,57 @@ def test_automatic_engage_sets_the_key_without_a_confirm_token(monkeypatch: pyte
     assert not any(key.startswith(kill_confirm.CONFIRM_KEY_PREFIX) for key in store)
 
 
+@pytest.mark.parametrize(
+    "state",
+    ["foo", "", "1", "true", "engage", "yes", "0", "false", "clear", "disengage", " on", "off "],
+)
+def test_unknown_action_is_422_and_changes_nothing(
+    state: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db = tmp_path / "action.db"
+    client, store = _client(monkeypatch, db)
+    prepared = client.post("/kill-switch/prepare", json={"state": state}, headers=_headers())
+    assert prepared.status_code == 422
+    assert prepared.json()["error"] == "confirm_action_invalid"
+    assert "token" not in prepared.json()
+    _no_retry(prepared)
+    token = str(_prepare(client, "on")["token"])
+    key = kill_confirm.confirm_key(token)
+    refused = _post_confirm(client, state, token)
+    assert refused.status_code == 422
+    assert refused.json()["error"] == "confirm_action_invalid"
+    assert key in store.data
+    assert SWITCH not in store.data
+    assert _payloads(db) == []
+    _no_retry(refused)
+    applied = _post_confirm(client, "on", token)
+    assert applied.status_code == 200
+    assert store.data[SWITCH] == "1"
+    assert key not in store.data
+
+
+def test_missing_token_stays_400_when_the_action_is_unknown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    client, store = _client(monkeypatch, tmp_path / "missing-action.db")
+    resp = client.post("/kill-switch", json={"state": "foo"}, headers=_headers())
+    assert resp.status_code == 400
+    assert resp.json()["error"] == "confirm_token_required"
+    assert store.data == {}
+
+
+def test_on_and_off_are_case_insensitive(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    client, store = _client(monkeypatch, tmp_path / "case.db")
+    prepared = _prepare(client, "ON")
+    assert prepared["action"] == "on"
+    assert _post_confirm(client, "On", str(prepared["token"])).status_code == 200
+    cleared = _prepare(client, "OFF")
+    assert cleared["action"] == "off"
+    resp = _post_confirm(client, "Off", str(cleared["token"]), reason="reviewed the halt cause")
+    assert resp.status_code == 200
+    assert store.data[SWITCH] == "0"
+
+
 def test_user_facing_copy_has_no_retry_word() -> None:
     root = Path(__file__).resolve().parents[1]
     ts = (root / "web/src/lib/killConfirm.ts").read_text(encoding="utf-8")

@@ -67,6 +67,7 @@ CONFIRM_DETAIL: dict[str, str] = {
     "confirm_token_wrong_action": "รหัสนี้สำหรับคนละคำสั่ง — กดปุ่ม Kill-Switch แล้วเริ่มใหม่",
     "confirm_token_wrong_user": "รหัสนี้ไม่ตรงกับผู้ใช้ที่กดปุ่ม — กดปุ่ม Kill-Switch แล้วเริ่มใหม่",
     "confirm_state_changed": "สถานะ Kill-Switch เปลี่ยนไปแล้ว — กดปุ่มแล้วเริ่มใหม่",
+    "confirm_action_invalid": "คำสั่ง Kill-Switch ไม่ถูกต้อง — กดปุ่ม Kill-Switch แล้วเริ่มใหม่",
 }
 
 CONFIRM_STATUS: dict[str, int] = {
@@ -77,9 +78,9 @@ CONFIRM_STATUS: dict[str, int] = {
     "confirm_token_wrong_action": 400,
     "confirm_token_wrong_user": 400,
     "confirm_state_changed": 409,
+    "confirm_action_invalid": 422,
 }
 
-_ON_STATES = frozenset({"on", "1", "true", "engage"})
 _WORD_RE = re.compile(r"^[A-Z0-9]{2,16}$")
 
 _CONSUME_LUA = """
@@ -155,8 +156,18 @@ def now_ms() -> int:
 
 
 def normalize_kill_action(state: str) -> str:
-    """Same on/off parse as the old ``POST /kill-switch`` body."""
-    return "on" if state.lower() in _ON_STATES else "off"
+    """Accept only ``on`` and ``off``.
+
+    The Ops page and the deploy note send those two words. The check is
+    case-insensitive and does not strip, same as the old ``state.lower()``.
+    Any other string is refused before a token is stored or spent.
+    """
+    lowered = state.lower()
+    if lowered == "on":
+        return "on"
+    if lowered == "off":
+        return "off"
+    raise KillConfirmError("confirm_action_invalid")
 
 
 def kill_confirm_ttl_sec(env: Mapping[str, str] | None = None) -> int:
