@@ -2948,6 +2948,50 @@ def _migrate_assist_quick_live_ledger(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+_ASSIST_VENUE_WINDOW_SQL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS assist_main_venue_tag (
+    row_kind        TEXT NOT NULL CHECK (row_kind IN ('exec_intent', 'watch_position')),
+    row_id          TEXT NOT NULL,
+    venue           TEXT NOT NULL CHECK (venue IN ('live', 'demo')),
+    credential_era  INTEGER NOT NULL CHECK (credential_era >= 0),
+    created_at_ms   INTEGER NOT NULL,
+    PRIMARY KEY (row_kind, row_id)
+)""",
+    """CREATE TABLE IF NOT EXISTS assist_venue_window (
+    id          INTEGER PRIMARY KEY CHECK (id = 1),
+    state       TEXT NOT NULL CHECK (state IN ('closed', 'freeze_new', 'blocked')),
+    set_at_ms   INTEGER NOT NULL,
+    set_by      TEXT NOT NULL,
+    reason      TEXT NOT NULL
+)""",
+    """CREATE TABLE IF NOT EXISTS assist_venue_window_audit (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    state       TEXT NOT NULL CHECK (state IN ('closed', 'freeze_new', 'blocked')),
+    set_at_ms   INTEGER NOT NULL,
+    set_by      TEXT NOT NULL,
+    reason      TEXT NOT NULL
+)""",
+    """CREATE TRIGGER IF NOT EXISTS assist_venue_window_audit_no_update
+BEFORE UPDATE ON assist_venue_window_audit
+BEGIN SELECT RAISE(ABORT, 'venue window audit is append-only'); END""",
+    """CREATE TRIGGER IF NOT EXISTS assist_venue_window_audit_no_delete
+BEFORE DELETE ON assist_venue_window_audit
+BEGIN SELECT RAISE(ABORT, 'venue window audit is append-only'); END""",
+)
+
+
+def _migrate_assist_venue_window(conn: sqlite3.Connection) -> None:
+    """Main venue-window gate (migration 53). Additive and idempotent.
+
+    Side table for Main intent and watch-position venue/era stamps, one window
+    row, and an append-only audit. ``CREATE ... IF NOT EXISTS`` via
+    ``conn.execute`` only. No ``executescript``, no ``ALTER`` of existing
+    tables, and no data writes. A missing window row means closed.
+    """
+    for statement in _ASSIST_VENUE_WINDOW_SQL:
+        conn.execute(statement)
+
+
 # Ordered, numbered migrations. PRAGMA user_version records the last applied step so a
 # multi-step evolution runs exactly once per database. ``repair=True`` marks cheap,
 # idempotent additive steps (column sniff + ALTER ADD) that also re-run on every open so
@@ -3007,6 +3051,7 @@ MIGRATIONS: tuple[tuple[int, str, Any, bool], ...] = (
     (50, "partner_ledger_epoch", _migrate_partner_ledger_epoch, True),
     (51, "partner_username", _migrate_partner_username, True),
     (52, "assist_quick_live_ledger", _migrate_assist_quick_live_ledger, True),
+    (53, "assist_venue_window", _migrate_assist_venue_window, True),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 
