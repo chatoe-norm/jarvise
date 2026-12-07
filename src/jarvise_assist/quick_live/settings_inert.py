@@ -586,6 +586,19 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         help=(
             "Minutes a protective, close, or cancel leg may keep using a clock estimate "
             "after a time refresh fails. An entry never signs with a stale offset. "
+            "Must be at least quick_time_sync_min. "
+            "A missing or garbled value uses the default."
+        ),
+    ),
+    InertSetting(
+        key="quick_protect_stale_alert_min",
+        alias="qpalert",
+        default=15,
+        minimum=1,
+        maximum=120,
+        help=(
+            "Minutes between repeated alerts that a protective leg is using a stale "
+            "clock or exchangeInfo cache, per venue and kind. "
             "A missing or garbled value uses the default."
         ),
     ),

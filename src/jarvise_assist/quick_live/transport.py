@@ -5,8 +5,16 @@ import the Main trade client or any private helper from ``execute``.
 
 A signed write builds the query once. Those bytes are the bytes that are
 hashed and the bytes on the wire. Nothing re-encodes them and nothing signs
-them again. A response that arrives after ``recvWindow`` is still that
-response: a late success is ingested as success.
+them again.
+
+The total write deadline (``quick_write_timeout_s``) is checked after the
+response, on the monotonic clock. It is post-hoc, not a hard cut-off of the
+socket: httpx timeouts are per phase, so a slow reply can outlast the
+deadline. A reply that arrives past the deadline is ``timeout``, which is
+UNKNOWN, then one query by client id when that call has a query path. A
+success inside the deadline is ingested normally, including one that is late
+for ``recvWindow``. Leverage and marginType have no query path, so a timeout
+on those stays UNKNOWN_HELD until the next authoritative read.
 
 ``/fapi/v1/time`` and ``/fapi/v1/exchangeInfo`` are unsigned. Signed calls use
 ``recvWindow`` from settings. The monotonic clock decides whether an estimate
@@ -83,9 +91,13 @@ ALLOW_VENUE_REFUSED = "บัญชีของคำสั่งไม่ตร
 STALE_EXINFO_ALERT = "ข้อมูลสัญญาเก่า — ใช้ค่าที่จำไว้เพื่อปกป้องหรือปิดไม้"
 STALE_CLOCK_ALERT = "เวลาตลาดเก่า — ใช้ค่าที่จำไว้เพื่อปกป้องหรือปิดไม้"
 
-# Demo futures host. The same literal as ``execute.DEMO_FAPI_BASE``. The
-# transport does not import the Main trade client.
+# Demo and live futures hosts. The same literals as ``execute.DEMO_FAPI_BASE``
+# and ``futures.FAPI_BASE`` (what ``trade_base_url`` returns). The transport
+# does not import the Main trade client.
 DEMO_FAPI_BASE = "https://demo-fapi.binance.com"
+LIVE_FAPI_BASE = "https://fapi.binance.com"
+# SQLite stores a signed 64-bit integer. A larger header is not a rate window.
+_HEADER_INT_MAX = 2**63 - 1
 _IP_SCOPE_ID = "quick"
 _LIFECYCLE_PATHS = frozenset({"/fapi/v1/leverage", "/fapi/v1/marginType"})
 
@@ -293,20 +305,21 @@ def _interval_from_header(suffix: str) -> int | None:
 
 
 def _header_int(raw: str) -> int | None:
+    """A non-negative header integer that fits in SQLite. Anything else is ignored."""
     text = raw.strip()
-    if not text.isdigit():
+    if not text.isdigit() or len(text) > len(str(_HEADER_INT_MAX)):
         return None
-    return int(text)
+    value = int(text)
+    if value > _HEADER_INT_MAX:
+        return None
+    return value
 
 
 def _retry_after(raw: str | None) -> int | None:
-    """Integer seconds. An HTTP-date is ignored so the ledger backoff applies."""
+    """Integer seconds. An HTTP-date or an out-of-range value is ignored."""
     if raw is None:
         return None
-    text = raw.strip()
-    if not text.isdigit():
-        return None
-    return int(text)
+    return _header_int(raw)
 
 
 def _info_interval_s(row: Mapping[str, Any]) -> int | None:
@@ -421,8 +434,9 @@ def windows_from_headers(
     """Build rate windows from ``X-MBX-USED-WEIGHT-*`` and ``X-MBX-ORDER-COUNT-*``.
 
     A header whose exchange limit is not cached yet is skipped. No limit is
-    invented from the used count. A cooldown or ban with no header window is
-    recorded separately and does not use this function.
+    invented from the used count. A garbled or oversized used count is ignored
+    for the window. A cooldown or ban with no header window is recorded
+    separately and does not use this function.
     """
     found: list[RateWindow] = []
     for key, value in headers.items():
@@ -489,7 +503,12 @@ def _rate_category(token: str) -> tuple[str, str]:
 
 
 def _explicit_status(body: Mapping[str, Any]) -> str | None:
-    raw = body.get("status")
+    """``status`` when that key is present, otherwise ``algoStatus``.
+
+    A present ``status`` wins even when it is empty, matching the ledger. An
+    algo order often has only ``algoStatus``.
+    """
+    raw = body.get("status") if "status" in body else body.get("algoStatus")
     if type(raw) is str and raw.strip() != "":
         return raw.strip().upper()
     return None
@@ -510,9 +529,10 @@ def success_view(method: str, path: str, body: Any, http_status: int | None) -> 
     """Map an accepted body to a fence view.
 
     A body that is not a dict is not an acknowledgement. The caller queries
-    by client id and the fence keeps the attempt unknown. ``NEW`` needs an
-    echoed id or an explicit status. A cancel needs a status or an id echo.
-    Leverage and margin are accepted only when the body is a dict.
+    by client id and the fence keeps the attempt unknown. ``status`` is used
+    when present, otherwise ``algoStatus``. ``NEW`` needs an echoed id or an
+    explicit status. A cancel needs a status or an id echo. Leverage and
+    margin are accepted only when the body is a dict.
     """
     if not isinstance(body, dict):
         return OutcomeView(transport="lost", http_status=http_status)
@@ -553,6 +573,19 @@ def _json_body(response: httpx.Response) -> Any:
         return None
 
 
+def require_venue_host(venue: str, base_url: str) -> None:
+    """Refuse a venue that is not bound to its Binance USDⓈ-M host.
+
+    ``demo`` is only ``DEMO_FAPI_BASE``. ``live`` is only ``LIVE_FAPI_BASE``.
+    The demo host, any other host, and any other venue are refused.
+    """
+    if venue == "demo" and base_url == DEMO_FAPI_BASE:
+        return
+    if venue == "live" and base_url == LIVE_FAPI_BASE:
+        return
+    raise ValueError("venue host")
+
+
 def open_quick_client(settings: TransportSettings) -> httpx.Client:
     """Owner-run client. Does not inherit ``HTTP(S)_PROXY`` and does not follow redirects."""
     return httpx.Client(
@@ -578,6 +611,7 @@ class QuickTransport:
         mono_ms: Callable[[], int] | None = None,
         alert: AlertHook | None = None,
     ) -> None:
+        require_venue_host(venue, base_url)
         self.base_url = base_url
         self.venue = venue
         self.account_fp = account_fp
@@ -593,6 +627,7 @@ class QuickTransport:
         self._info_mono: int | None = None
         self._force_used = False
         self._local_hold: tuple[str, int] | None = None
+        self._stale_alert_at: dict[tuple[str, str], int] = {}
 
     def wall_ms(self) -> int:
         return self._wall()
@@ -679,9 +714,10 @@ class QuickTransport:
 
         A forced refresh while the cache is still inside its TTL runs at most
         once. The next force waits until the TTL passes or the cache is stale.
-        After the TTL, a failed or non-dict body is not treated as fresh. A
-        protective leg may keep the previous cache inside
-        ``quick_protect_stale_exinfo_max_min``. An entry fails closed.
+        After the TTL, a failed body, a non-dict body, or a dict without a
+        non-empty ``symbols`` list is not treated as fresh and does not
+        replace a previous good cache. A protective leg may keep that cache
+        inside ``quick_protect_stale_exinfo_max_min``. An entry fails closed.
         """
         now = self.mono_ms()
         ttl = self.settings.ratelimit_refresh_min * _S_PER_MIN * _MS_PER_S
@@ -697,7 +733,11 @@ class QuickTransport:
             return self._info_after_failure(fresh=fresh, allow_stale=allow_stale)
         if not isinstance(body, dict):
             return self._info_after_failure(fresh=fresh, allow_stale=allow_stale)
-        self._info = parse_exchange_info(body)
+        symbols = body.get("symbols")
+        parsed = parse_exchange_info(body)
+        if not isinstance(symbols, list) or not symbols or not parsed.symbols:
+            return self._info_after_failure(fresh=fresh, allow_stale=allow_stale)
+        self._info = parsed
         self._info_mono = self.mono_ms()
         if not (fresh and force):
             self._force_used = False
@@ -714,12 +754,20 @@ class QuickTransport:
         raise QuickReadError(reason_th(READ_FAIL_CLOSED))
 
     def _alert_protect(self, text: str, op: str) -> None:
+        """Alert at most once per ``quick_protect_stale_alert_min`` for this venue and kind."""
+        key = (self.venue, op)
+        now = self.mono_ms()
+        window_ms = self.settings.protect_stale_alert_min * _S_PER_MIN * _MS_PER_S
+        last = self._stale_alert_at.get(key)
+        if last is not None and now - last < window_ms:
+            return
+        self._stale_alert_at[key] = now
         logger.warning("%s", text)
         if self._alert is not None:
             self._alert("protect_stale", {"op": op, "reason": text})
 
-    def symbol_limits(self, symbol: str) -> SymbolLimits:
-        snapshot = self.ensure_exchange_info()
+    def symbol_limits(self, symbol: str, *, allow_stale: bool = False) -> SymbolLimits:
+        snapshot = self.ensure_exchange_info(allow_stale=allow_stale)
         found = snapshot.symbols.get(symbol.upper())
         if found is None:
             raise QuickReadError(reason_th(READ_FAIL_CLOSED))
@@ -728,12 +776,20 @@ class QuickTransport:
     def rate_limits(self) -> tuple[RateLimit, ...]:
         return self.ensure_exchange_info().limits
 
-    def signed_read(self, auth: BinanceAuth, path: str, pairs: list[tuple[str, str]]) -> Any:
+    def signed_read(
+        self,
+        auth: BinanceAuth,
+        path: str,
+        pairs: list[tuple[str, str]],
+        *,
+        allow_stale: bool = False,
+    ) -> Any:
         """Symbol-scoped read. ``recvWindow`` is ``quick_recv_window_ms``.
 
         ``-1021`` resyncs and then raises. The read is not sent again.
+        ``allow_stale`` may use the protective clock bound. The default is strict.
         """
-        estimate = self.ensure_clock()
+        estimate = self.ensure_clock(allow_stale=allow_stale)
         if estimate is None:
             raise QuickReadError(NO_CLOCK_SEND, category=CLOCK)
         blocked = self._rate_error()
@@ -1006,7 +1062,7 @@ class QuickTransport:
                 ban=banned,
                 retry_after_s=retry_after_s,
             )
-        except (sqlite3.Error, ValueError):
+        except (sqlite3.Error, ValueError, ArithmeticError):
             seconds = inert_int("quick_ban_default_s" if banned else "quick_backoff_s")
             until = self.wall_ms() + seconds * _MS_PER_S
         kind = "rate_ban" if banned else "rate_cooldown"
@@ -1053,7 +1109,7 @@ class QuickTransport:
                 retry_after_s=retry_after_s,
                 alert=self._alert,
             )
-        except sqlite3.Error:
+        except (sqlite3.Error, ValueError, ArithmeticError):
             result = LedgerResult(False, "db_failed")
         if not limited:
             return
@@ -1064,7 +1120,11 @@ class QuickTransport:
 
 
 def _phase_timeout(seconds: int) -> httpx.Timeout:
-    """One budget on every httpx phase. Writes also check the monotonic total."""
+    """One budget on every httpx phase.
+
+    Writes also check the monotonic total after the response. That check is
+    post-hoc: a slow phase can finish after ``quick_write_timeout_s``.
+    """
     value = float(seconds)
     return httpx.Timeout(connect=value, read=value, write=value, pool=value)
 

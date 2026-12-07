@@ -31,6 +31,7 @@ import httpx
 import typer
 
 from jarvise.charts import analytics_db_path
+from jarvise_assist.quick_live.client import parse_usdt_wallet
 from jarvise_assist.quick_live.errors import reason_th
 from jarvise_assist.quick_live.identity import key_fingerprint
 from jarvise_assist.quick_live.repo import signed_payload_hash
@@ -60,6 +61,7 @@ _REASON_TH = {
     "db": "อ่านบัญชี demo ไม่ได้ — ไม่ได้ส่งคำสั่ง",
     "clock": "ยังไม่มีเวลาตลาด — ไม่ได้ส่งคำสั่ง",
     "persist": "บันทึก probe ไม่ได้ — ไม่ได้ส่งคำสั่ง",
+    "rate": "ถูกจำกัดอัตราคำขอ — ไม่ได้ส่งคำสั่ง",
 }
 
 
@@ -294,12 +296,12 @@ def _run_reads(
         rate_limits = transport.rate_limits()
         open_positions = _count_open(positions)
         mark = _mark_decimal(mark_body)
+        balance, available = _wallet(wallet_body)
     except QuickReadError as exc:
         return _fail("read", symbol=symbol, reason_th=exc.reason_th, category=exc.category)
     estimate = transport.estimate
     if estimate is None:
         return _fail("clock", symbol=symbol)
-    balance, available = _wallet(wallet_body)
     payload: dict[str, object] = {
         "ok": True,
         "venue": "demo",
@@ -360,7 +362,7 @@ def _run_reads(
         query_pairs=[("symbol", symbol), ("origClientOrderId", place_id)],
     )
     if place is None or place.record is None:
-        return _fail("persist", symbol=symbol)
+        return _fail(_place_reason(place), symbol=symbol)
     writes = 1 if place.sent else 0
     canceled = False
     order_id = _order_id(place.body)
@@ -390,9 +392,10 @@ def _run_reads(
         "canceled": canceled,
     }
     if not place.sent:
+        reason = _place_reason(place)
         payload["ok"] = False
-        payload["reason"] = "persist"
-        payload["reason_th"] = _REASON_TH["persist"]
+        payload["reason"] = reason
+        payload["reason_th"] = _REASON_TH[reason]
     return payload
 
 
@@ -555,16 +558,19 @@ def _count_open(body: Any) -> int:
     return count
 
 
+_RATE_REASONS = frozenset({"rate", "BANNED", "RATE_COOLDOWN"})
+
+
+def _place_reason(place: _Sent | None) -> str:
+    """A rate refusal keeps its own reason. Every other unsent place is persist."""
+    if place is not None and place.category in _RATE_REASONS:
+        return "rate"
+    return "persist"
+
+
 def _wallet(body: Any) -> tuple[Decimal, Decimal]:
-    if not isinstance(body, list):
-        return Decimal("0"), Decimal("0")
-    for row in body:
-        if isinstance(row, dict) and str(row.get("asset") or "") == "USDT":
-            balance = Decimal(str(row.get("balance") or "0"))
-            raw = row.get("availableBalance")
-            available = balance if raw in (None, "") else Decimal(str(raw))
-            return balance, available
-    return Decimal("0"), Decimal("0")
+    """USDT wallet. A missing row or field raises ``QuickReadError``."""
+    return parse_usdt_wallet(body)
 
 
 def _fail(reason: str, **extra: object) -> dict[str, object]:

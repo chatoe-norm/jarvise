@@ -33,12 +33,14 @@ _INT_KEYS = (
     "quick_dispatch_valid_ms",
     "quick_protect_stale_exinfo_max_min",
     "quick_protect_stale_clock_max_min",
+    "quick_protect_stale_alert_min",
 )
 
 _TRANSPORT_INVARIANT = (
     "transport invariant: quick_write_timeout_s must be at most "
-    "quick_write_recv_window_ms/1000, and quick_dispatch_valid_ms must be "
-    "at least quick_write_recv_window_ms"
+    "quick_write_recv_window_ms/1000, quick_dispatch_valid_ms must be "
+    "at least quick_write_recv_window_ms, and "
+    "quick_protect_stale_clock_max_min must be at least quick_time_sync_min"
 )
 
 
@@ -57,6 +59,7 @@ class TransportSettings:
     dispatch_valid_ms: int
     protect_stale_exinfo_max_min: int
     protect_stale_clock_max_min: int
+    protect_stale_alert_min: int
     reject_codes: tuple[int, ...]
 
 
@@ -78,10 +81,12 @@ def _strict_codes(overrides: Mapping[str, str]) -> tuple[int, ...]:
 
 
 def require_transport_invariant(settings: TransportSettings) -> TransportSettings:
-    """Return ``settings`` or raise when the write timeout cannot fit the recvWindow."""
+    """Return ``settings`` or raise when a transport pair cannot be used together."""
     if settings.write_timeout_s * _MS_PER_S > settings.write_recv_window_ms:
         raise ValueError(_TRANSPORT_INVARIANT)
     if settings.dispatch_valid_ms < settings.write_recv_window_ms:
+        raise ValueError(_TRANSPORT_INVARIANT)
+    if settings.protect_stale_clock_max_min < settings.time_sync_min:
         raise ValueError(_TRANSPORT_INVARIANT)
     return settings
 
@@ -101,6 +106,7 @@ def build_transport_settings(overrides: Mapping[str, str] | None = None) -> Tran
         dispatch_valid_ms=_strict_int("quick_dispatch_valid_ms", raw),
         protect_stale_exinfo_max_min=_strict_int("quick_protect_stale_exinfo_max_min", raw),
         protect_stale_clock_max_min=_strict_int("quick_protect_stale_clock_max_min", raw),
+        protect_stale_alert_min=_strict_int("quick_protect_stale_alert_min", raw),
         reject_codes=_strict_codes(raw),
     )
     return require_transport_invariant(settings)

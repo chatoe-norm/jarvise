@@ -35,8 +35,10 @@ from jarvise_assist.quick_live.transport import (
     plain_decimal,
     sign_form,
 )
-from jarvise_assist.venue_window import BlockedWrite, gate_signed_write
+from jarvise_assist.venue_window import BlockedWrite, classify_signed_write, gate_signed_write
 from jarvise_exchange.binance_spot import BinanceAuth
+
+PROTECT_MARKET_REFUSED = "ไม้ปกป้องต้องเป็น reduce-only — ไม่ส่งคำสั่ง"
 
 
 class SignedWriteRefused(Exception):
@@ -215,9 +217,9 @@ class BinanceAdapter:
         self._trade = trade_auth
         self._read = read_auth
 
-    def position_risk(self, *, symbol: str | None = None) -> list[FuturesPosition]:
+    def position_risk(self, *, symbol: str | None = None, allow_stale: bool = False) -> list[FuturesPosition]:
         name = _required_symbol(symbol)
-        body = self._read_json("/fapi/v3/positionRisk", [("symbol", name)])
+        body = self._read_json("/fapi/v3/positionRisk", [("symbol", name)], allow_stale=allow_stale)
         if not isinstance(body, list):
             raise QuickReadError(reason_th("READ_FAIL_CLOSED"))
         found: list[FuturesPosition] = []
@@ -226,32 +228,43 @@ class BinanceAdapter:
                 found.append(_position(row))
         return found
 
-    def open_orders(self, *, symbol: str | None = None, strict: bool = False) -> list[dict[str, Any]]:
+    def open_orders(
+        self, *, symbol: str | None = None, strict: bool = False, allow_stale: bool = False
+    ) -> list[dict[str, Any]]:
         del strict
         name = _required_symbol(symbol)
-        body = self._read_json("/fapi/v1/openOrders", [("symbol", name)])
+        body = self._read_json("/fapi/v1/openOrders", [("symbol", name)], allow_stale=allow_stale)
         return _dict_list(body)
 
-    def open_algo_orders(self, *, symbol: str | None = None, strict: bool = False) -> list[dict[str, Any]]:
+    def open_algo_orders(
+        self, *, symbol: str | None = None, strict: bool = False, allow_stale: bool = False
+    ) -> list[dict[str, Any]]:
         del strict
         name = _required_symbol(symbol)
         body = self._read_json(
             "/fapi/v1/openAlgoOrders",
             [("symbol", name), ("algoType", "CONDITIONAL")],
+            allow_stale=allow_stale,
         )
         return _dict_list(body)
 
-    def query_order_by_client_id(self, *, symbol: str, client_id: str) -> dict[str, Any]:
+    def query_order_by_client_id(
+        self, *, symbol: str, client_id: str, allow_stale: bool = False
+    ) -> dict[str, Any]:
         body = self._read_json(
             "/fapi/v1/order",
             [("symbol", _required_symbol(symbol)), ("origClientOrderId", _required_client(client_id))],
+            allow_stale=allow_stale,
         )
         return _dict_body(body)
 
-    def query_algo_by_client_id(self, *, symbol: str, client_id: str) -> dict[str, Any]:
+    def query_algo_by_client_id(
+        self, *, symbol: str, client_id: str, allow_stale: bool = False
+    ) -> dict[str, Any]:
         body = self._read_json(
             "/fapi/v1/algoOrder",
             [("symbol", _required_symbol(symbol)), ("clientAlgoId", _required_client(client_id))],
+            allow_stale=allow_stale,
         )
         return _dict_body(body)
 
@@ -261,8 +274,8 @@ class BinanceAdapter:
             raise QuickReadError(reason_th("READ_FAIL_CLOSED"))
         return _required_decimal(body.get("markPrice"))
 
-    def symbol_filters(self, symbol: str) -> SymbolFilters:
-        limits = self._transport.symbol_limits(_required_symbol(symbol))
+    def symbol_filters(self, symbol: str, *, allow_stale: bool = False) -> SymbolFilters:
+        limits = self._transport.symbol_limits(_required_symbol(symbol), allow_stale=allow_stale)
         return SymbolFilters(
             step_size=limits.step_size,
             min_qty=limits.min_qty,
@@ -271,16 +284,7 @@ class BinanceAdapter:
         )
 
     def usdt_wallet_and_available(self) -> tuple[Decimal, Decimal]:
-        body = self._read_json("/fapi/v3/balance", [])
-        if not isinstance(body, list):
-            raise QuickReadError(reason_th("READ_FAIL_CLOSED"))
-        for row in body:
-            if isinstance(row, dict) and str(row.get("asset") or "") == "USDT":
-                balance = Decimal(str(row.get("balance") or "0"))
-                raw = row.get("availableBalance")
-                available = balance if raw in (None, "") else Decimal(str(raw))
-                return balance, available
-        return Decimal("0"), Decimal("0")
+        return parse_usdt_wallet(self._read_json("/fapi/v3/balance", []))
 
     def set_isolated(self, symbol: str, *, dispatch: DispatchContext | None = None) -> Any:
         name = _required_symbol(symbol)
@@ -438,8 +442,8 @@ class BinanceAdapter:
             query_pairs=[("symbol", name), ("clientAlgoId", cid)],
         )
 
-    def _read_json(self, path: str, pairs: list[tuple[str, str]]) -> Any:
-        return self._transport.signed_read(self._read, path, pairs)
+    def _read_json(self, path: str, pairs: list[tuple[str, str]], *, allow_stale: bool = False) -> Any:
+        return self._transport.signed_read(self._read, path, pairs, allow_stale=allow_stale)
 
     def _write(
         self,
@@ -568,10 +572,19 @@ class BinanceAdapter:
                 reason_th=reason_th(category),
                 category=category,
             )
-        refusal = gate_signed_write(method, path, dict(pairs), allow=checked)
+        params = dict(pairs)
+        refusal = gate_signed_write(method, path, params, allow=checked)
         if refusal is not None:
             raise QuickTransportError("venue_window", sent=False, reason_th=refusal, category="venue_window")
-        protective = dispatch.spec.leg in PROTECT_STALE_LEGS
+        kind = classify_signed_write(method, path, params)
+        if _mislabelled_protective_market(dispatch.spec.leg, method, path, params, kind):
+            raise QuickTransportError(
+                "protect_shape",
+                sent=False,
+                reason_th=PROTECT_MARKET_REFUSED,
+                category=NOT_SENT,
+            )
+        protective = dispatch.spec.leg in PROTECT_STALE_LEGS and kind == "protective"
         estimate = self._transport.ensure_clock(allow_stale=protective)
         if estimate is None:
             raise QuickTransportError(
@@ -607,10 +620,49 @@ def _read_fail() -> QuickReadError:
     return QuickReadError(reason_th("READ_FAIL_CLOSED"))
 
 
+def _mislabelled_protective_market(
+    leg: str,
+    method: str,
+    path: str,
+    params: dict[str, str],
+    kind: str | None,
+) -> bool:
+    """A market order on a protective leg that is not reduce-only or close-position."""
+    if leg not in PROTECT_STALE_LEGS or kind == "protective":
+        return False
+    endpoint = path.split("?", 1)[0]
+    return (
+        method.upper() == "POST"
+        and endpoint == "/fapi/v1/order"
+        and str(params.get("type") or "").upper() == "MARKET"
+    )
+
+
+def parse_usdt_wallet(body: Any) -> tuple[Decimal, Decimal]:
+    """USDT balance and available balance. A missing or junk field fails closed."""
+    if not isinstance(body, list):
+        raise _read_fail()
+    for row in body:
+        if not isinstance(row, dict):
+            raise _read_fail()
+        if str(row.get("asset") or "") != "USDT":
+            continue
+        return (
+            _required_decimal(row.get("balance")),
+            _required_decimal(row.get("availableBalance")),
+        )
+    raise _read_fail()
+
+
 def _dict_list(body: Any) -> list[dict[str, Any]]:
     if not isinstance(body, list):
         raise _read_fail()
-    return [row for row in body if isinstance(row, dict)]
+    rows: list[dict[str, Any]] = []
+    for row in body:
+        if not isinstance(row, dict):
+            raise _read_fail()
+        rows.append(row)
+    return rows
 
 
 def _dict_body(body: Any) -> dict[str, Any]:

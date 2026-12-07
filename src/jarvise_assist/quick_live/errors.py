@@ -1,8 +1,13 @@
 """Quick error table. Pure: no I/O and no retry.
 
-A response that arrives after ``recvWindow`` is classified by the same rules
-as one that arrives immediately. A late success is a success. Lateness does
-not turn it into UNKNOWN, and nothing here offers a retry.
+The total write deadline is checked after the response comes back. It is
+post-hoc, not a hard cut-off: httpx timeouts are per phase, so a slow reply
+can outlast ``quick_write_timeout_s``. The transport then marks that reply
+``timeout``. That is UNKNOWN, and a query follows when the call has a query
+path. A success that arrives within the deadline is ingested as that body,
+including one that is late for ``recvWindow``. Leverage and marginType have
+no query path, so a timeout on those stays UNKNOWN_HELD until the next
+authoritative read. Nothing here offers a retry.
 
 ``write_before_send`` means the bytes were not handed to the socket.
 ``write_after_send`` means they were. An unlisted code, a 5xx, a timeout, a
@@ -139,8 +144,11 @@ def binance_code(body: object) -> int | None:
 def is_success(http_status: int | None, code: int | None) -> bool:
     """True for a 2xx body. A negative Binance code is not success.
 
-    Redirects are not success. The client does not follow them. Arrival after
-    ``recvWindow`` does not change this. A late 200 is ingested as the body it is.
+    Redirects are not success. The client does not follow them. This function
+    does not see the write deadline. A 2xx that the transport has already
+    marked past that deadline is not passed here as success. A 2xx inside the
+    deadline is ingested as the body it is, even when it is late for
+    ``recvWindow``.
     """
     if http_status is None or http_status < _HTTP_OK or http_status >= 300:
         return False

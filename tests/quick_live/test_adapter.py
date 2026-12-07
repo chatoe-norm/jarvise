@@ -28,7 +28,7 @@ from jarvise_assist.quick_live.repo import (
     signed_payload_hash,
 )
 from jarvise_assist.quick_live.settings_inert import inert_int
-from jarvise_assist.quick_live.transport import QuickTransport, sign_form
+from jarvise_assist.quick_live.transport import DEMO_FAPI_BASE, LIVE_FAPI_BASE, QuickTransport, sign_form
 from jarvise_assist.venue_window import VENUE_WINDOW_MSG, BlockedWrite
 from jarvise_exchange.binance_spot import BinanceAuth
 from jarvise_ingest.db import open_db
@@ -101,7 +101,7 @@ def _ready(tmp_path: Path, venue: str = "live"):
 def _adapter(conn, clock: Clock, handler: object, venue: str, fp: str) -> tuple[BinanceAdapter, Capture]:
     capture = Capture(handler)
     transport = QuickTransport(
-        base_url="https://quick.test",
+        base_url=DEMO_FAPI_BASE if venue == "demo" else LIVE_FAPI_BASE,
         client=capture,  # type: ignore[arg-type]
         venue=venue,
         conn=conn,

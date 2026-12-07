@@ -21,6 +21,7 @@ from jarvise_assist.quick_live.ledger import (
 from jarvise_assist.quick_live.repo import set_inert_override
 from jarvise_assist.quick_live.settings_inert import inert_int
 from jarvise_assist.quick_live.transport import (
+    DEMO_FAPI_BASE,
     NO_CLOCK_ENTRY,
     SKEW_ENTRY,
     QuickReadError,
@@ -125,7 +126,7 @@ def test_lazy_resync_and_read_clock_error(tmp_path: Path) -> None:
         return httpx.Response(200, json=[])
 
     transport = QuickTransport(
-        base_url="https://quick.test",
+        base_url=DEMO_FAPI_BASE,
         client=_client(httpx.MockTransport(handler)),
         venue="demo",
         conn=connect(tmp_path),
@@ -183,7 +184,7 @@ def test_exchange_info_refreshes_on_ttl_and_once_per_force(tmp_path: Path) -> No
 
     settings = replace(build_transport_settings(), ratelimit_refresh_min=5)
     transport = QuickTransport(
-        base_url="https://quick.test",
+        base_url=DEMO_FAPI_BASE,
         client=_client(httpx.MockTransport(handler)),
         venue="demo",
         conn=connect(tmp_path),
@@ -233,7 +234,7 @@ def test_rate_headers_cooldown_and_no_io_inside_a_ledger_tx(tmp_path: Path) -> N
     monkeypatch.setattr(transport_mod, "record_rate_observation", spy)
     try:
         transport = QuickTransport(
-            base_url="https://quick.test",
+            base_url=DEMO_FAPI_BASE,
             client=_client(httpx.MockTransport(handler)),
             venue="demo",
             conn=conn,
@@ -277,7 +278,7 @@ def test_rate_headers_cooldown_and_no_io_inside_a_ledger_tx(tmp_path: Path) -> N
         )
 
     limited_transport = QuickTransport(
-        base_url="https://quick.test",
+        base_url=DEMO_FAPI_BASE,
         client=_client(httpx.MockTransport(limited)),
         venue="demo",
         conn=conn,

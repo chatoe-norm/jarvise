@@ -30,6 +30,7 @@ from jarvise_assist.quick_live.settings_inert import inert_int
 from jarvise_assist.quick_live.transport import (
     ALLOW_VENUE_REFUSED,
     DEMO_FAPI_BASE,
+    LIVE_FAPI_BASE,
     PROBE_ALLOW_REFUSED,
     STALE_CLOCK_ALERT,
     STALE_EXINFO_ALERT,
@@ -102,7 +103,7 @@ def _world(
     handler,
     *,
     settings=None,
-    base_url: str = "https://quick.test",
+    base_url: str = LIVE_FAPI_BASE,
     venue: str = "live",
     alerts: list | None = None,
     trade_auth: BinanceAuth | None = None,
@@ -189,7 +190,7 @@ def _limited_read(tmp_path: Path, response: httpx.Response, *, load_info: bool =
         return response
 
     transport = QuickTransport(
-        base_url="https://quick.test",
+        base_url=LIVE_FAPI_BASE,
         client=_client(handler),
         venue="live",
         conn=conn,
@@ -287,7 +288,7 @@ def test_failed_limit_record_fails_closed_until_the_hold_passes(tmp_path: Path) 
         return httpx.Response(429, json={"msg": "slow"})
 
     transport = QuickTransport(
-        base_url="https://quick.test",
+        base_url=LIVE_FAPI_BASE,
         client=_client(handler),
         venue="live",
         conn=conn,
@@ -324,7 +325,7 @@ def test_known_limit_is_not_replaced_by_the_used_count(tmp_path: Path) -> None:
         return httpx.Response(200, json=[], headers=headers)
 
     transport = QuickTransport(
-        base_url="https://quick.test",
+        base_url=LIVE_FAPI_BASE,
         client=_client(handler),
         venue="live",
         conn=conn,
@@ -358,7 +359,7 @@ def test_newer_header_window_replaces_a_higher_used_count(tmp_path: Path) -> Non
         return httpx.Response(200, json=[], headers={"X-MBX-USED-WEIGHT-1M": used["n"]})
 
     transport = QuickTransport(
-        base_url="https://quick.test",
+        base_url=LIVE_FAPI_BASE,
         client=_client(handler),
         venue="live",
         conn=conn,
@@ -393,7 +394,7 @@ def test_caller_begin_immediate_refuses_before_http(tmp_path: Path) -> None:
         return httpx.Response(200, json={"serverTime": clock.wall})
 
     transport = QuickTransport(
-        base_url="https://quick.test",
+        base_url=LIVE_FAPI_BASE,
         client=_client(handler),
         venue="live",
         conn=conn,
@@ -423,19 +424,9 @@ def test_probe_allow_on_a_live_host_sends_nothing(tmp_path: Path) -> None:
     assert box.seen == []
 
 
-def test_probe_allow_on_the_demo_host_with_a_live_venue_sends_nothing(tmp_path: Path) -> None:
-    box = _world(tmp_path, _ok(Clock(0, 0)), base_url=DEMO_FAPI_BASE, venue="live")
-    spec = attempt(account_fp=box.fp, venue="live", attempt_id="probe-venue", client_order_id="cid-probe-2")
-    with pytest.raises(QuickTransportError) as raised:
-        box.adapter.market_order(
-            symbol="BTCUSDT",
-            side="BUY",
-            qty=Decimal("0.001"),
-            client_id=spec.client_order_id,
-            dispatch=DispatchContext(spec=spec, allow=probe_allow()),
-        )
-    assert raised.value.reason_th == PROBE_ALLOW_REFUSED
-    assert box.seen == []
+def test_live_venue_refuses_the_demo_host(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="venue host"):
+        _world(tmp_path, _ok(Clock(0, 0)), base_url=DEMO_FAPI_BASE, venue="live")
 
 
 def test_mismatched_allow_venue_sends_nothing(tmp_path: Path) -> None:
@@ -912,7 +903,7 @@ def test_write_past_the_total_deadline_is_not_a_fill(tmp_path: Path) -> None:
     assert raised.value.sent is True
     assert _state(box.conn, "deadline") == ("UNKNOWN_HELD", None)
     direct = QuickTransport(
-        base_url="https://quick.test",
+        base_url=LIVE_FAPI_BASE,
         client=_client(handler),
         venue="live",
         conn=box.conn,
