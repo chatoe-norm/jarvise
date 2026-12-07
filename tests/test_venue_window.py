@@ -61,7 +61,7 @@ from jarvise_ingest.db import (
     open_db,
     schema_version,
 )
-from jarvise_trade.auth import resolve_trade_auth
+from jarvise_trade.auth import SpotWindowRefused, resolve_trade_auth
 
 _RANK = {"closed": 0, "freeze_new": 1, "blocked": 2}
 runner = CliRunner()
@@ -267,10 +267,12 @@ def test_classification() -> None:
     assert classify_signed_write("DELETE", "/fapi/v1/leverage", {"reduceOnly": "true"}) == "risk_adding"
     assert classify_signed_write("DELETE", "/api/v3/order", {}) == "risk_adding"
     assert classify_signed_write("POST", order, {"reduceOnly": "true"}) == "protective"
-    assert classify_signed_write("POST", order, {"reduceOnly": " TRUE "}) == "protective"
+    assert classify_signed_write("POST", order, {"reduceOnly": " TRUE "}) == "risk_adding"
+    assert classify_signed_write("POST", order, {"reduceOnly": "True"}) == "risk_adding"
+    assert classify_signed_write("POST", order, {"reduceOnly": " true "}) == "risk_adding"
     assert classify_signed_write("POST", order, {"closePosition": True}) == "protective"
     assert classify_signed_write("POST", algo, {"closePosition": "true"}) == "protective"
-    assert classify_signed_write("POST", order, {"closePosition": "TRUE"}) == "protective"
+    assert classify_signed_write("POST", order, {"closePosition": "TRUE"}) == "risk_adding"
     assert classify_signed_write("POST", order, {"reduceOnly": "false"}) == "risk_adding"
     assert classify_signed_write("POST", order, {"reduceOnly": "0"}) == "risk_adding"
     assert classify_signed_write("POST", order, {"reduceOnly": "1"}) == "risk_adding"
@@ -284,7 +286,8 @@ def test_classification() -> None:
     assert classify_signed_write("POST", "/api/v3/order", {"reduceOnly": "true"}) == "risk_adding"
     assert classify_signed_write("POST", "/fapi/v1/unknown", {"reduceOnly": "true"}) == "risk_adding"
     assert classify_signed_write("PUT", order, {"reduceOnly": "true"}) == "risk_adding"
-    members = [{"reduceOnly": "true"}, {"closePosition": "TRUE"}]
+    members = [{"reduceOnly": "true"}, {"closePosition": "true"}]
+    loose = [{"reduceOnly": "true"}, {"closePosition": "TRUE"}]
     assert classify_signed_write("POST", "/fapi/v1/batchOrders", {"batchOrders": members}) == "protective"
     assert (
         classify_signed_write(
@@ -293,6 +296,14 @@ def test_classification() -> None:
             {"batchOrders": json.dumps(members)},
         )
         == "protective"
+    )
+    assert (
+        classify_signed_write(
+            "POST",
+            "/fapi/v1/batchOrders",
+            {"batchOrders": loose},
+        )
+        == "risk_adding"
     )
     mixed = [{"reduceOnly": "true"}, {"side": "BUY"}]
     assert (
@@ -581,13 +592,15 @@ def test_spot_auth_refused_unless_closed(monkeypatch: pytest.MonkeyPatch, tmp_pa
     _window(conn, "freeze_new")
     conn.close()
     _point_db(monkeypatch, path)
-    assert resolve_trade_auth() is None
+    with pytest.raises(SpotWindowRefused, match=re.escape(VENUE_WINDOW_MSG)):
+        resolve_trade_auth()
 
     conn = open_db(path)
     conn.execute("UPDATE assist_venue_window SET state = 'blocked' WHERE id = 1")
     conn.commit()
     conn.close()
-    assert resolve_trade_auth() is None
+    with pytest.raises(SpotWindowRefused, match=re.escape(VENUE_WINDOW_MSG)):
+        resolve_trade_auth()
 
 
 def _intent(conn: sqlite3.Connection, *, symbol: str = "DOGEUSDT") -> str:
@@ -916,8 +929,8 @@ def test_refusal_log_has_no_env(
     _window(conn, "blocked")
     conn.close()
     _point_db(monkeypatch, path)
-    with caplog.at_level(logging.ERROR):
-        assert resolve_trade_auth() is None
+    with caplog.at_level(logging.ERROR), pytest.raises(SpotWindowRefused, match=re.escape(VENUE_WINDOW_MSG)):
+        resolve_trade_auth()
     assert VENUE_WINDOW_MSG in caplog.text
     assert "secret-host" not in caplog.text
 
@@ -1214,4 +1227,427 @@ def test_blocked_after_fill_refuses_stop_once_and_leaves_the_intent(
     ]
     assert "stop" not in steps
     assert not any(step.startswith("emergency_close") for step in steps)
+    conn.close()
+
+
+def _watch_tag(conn: sqlite3.Connection) -> tuple[str, int] | None:
+    row = conn.execute(
+        """
+        SELECT venue, credential_era FROM assist_main_venue_tag
+        WHERE row_kind = 'watch_position' AND row_id = 'DOGEUSDT|BOTH'
+        """
+    ).fetchone()
+    if row is None:
+        return None
+    return str(row["venue"]), int(row["credential_era"])
+
+
+def _insert_untagged_watch(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        INSERT INTO assist_watch_position (
+            symbol, position_side, side, entry, qty, in_universe, signal_id,
+            initial_stop, initial_stop_source, entry_time_ms, no_stop_latched,
+            last_seen_ms, closed_at_ms
+        ) VALUES (
+            'DOGEUSDT', 'BOTH', 'short', 0.08, 1, 1, NULL,
+            0.09, 'signal', 1, 0, 5, NULL
+        )
+        """
+    )
+    conn.commit()
+
+
+def _run_live_entry(conn: sqlite3.Connection) -> None:
+    from tests.test_assist_execute import RecordingTransport, _base_entry_handlers
+    from tests.test_assist_execute import _client as exec_client
+    from tests.test_assist_execute import _entry_intent as make_entry
+
+    intent_id = make_entry(conn)
+    transport = RecordingTransport(_base_entry_handlers(intent_id=intent_id))
+    result = run_entry_sequence(
+        conn,
+        intent_id,
+        trade=exec_client(transport),
+        sleep=lambda _seconds: None,
+    )
+    assert isinstance(result, ExecResult)
+    assert result.status == "done"
+
+
+def test_live_entry_restamps_a_closed_demo_watch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    conn = open_db(tmp_path / "gen-a.db")
+    try:
+        _account(conn, "live", 4)
+        upsert_watch_position(conn, _watch_row())
+        conn.execute("UPDATE assist_watch_position SET closed_at_ms = 1")
+        conn.commit()
+        assert _watch_tag(conn) == ("demo", 0)
+        monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+        _run_live_entry(conn)
+        assert _watch_tag(conn) == ("live", 4)
+        assert row_in_scope(conn, kind="watch_position", row_id="DOGEUSDT|BOTH") is True
+        monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+        assert row_in_scope(conn, kind="watch_position", row_id="DOGEUSDT|BOTH") is False
+    finally:
+        conn.close()
+
+
+def test_live_entry_restamps_the_current_era(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    conn = open_db(tmp_path / "gen-c.db")
+    try:
+        _account(conn, "live", 2)
+        upsert_watch_position(conn, _watch_row())
+        conn.execute("UPDATE assist_watch_position SET closed_at_ms = 1")
+        conn.execute("UPDATE assist_quick_account SET credential_era = 5 WHERE venue = 'live'")
+        conn.commit()
+        assert _watch_tag(conn) == ("live", 2)
+        _run_live_entry(conn)
+        assert _watch_tag(conn) == ("live", 5)
+    finally:
+        conn.close()
+
+
+def test_legacy_watch_update_stays_untagged(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    conn = open_db(tmp_path / "legacy-watch.db")
+    try:
+        _insert_untagged_watch(conn)
+        upsert_watch_position(conn, _watch_row(qty=2.0, seen_ms=9))
+        assert _watch_tag(conn) is None
+        assert row_in_scope(conn, kind="watch_position", row_id="DOGEUSDT|BOTH") is False
+        monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+        assert row_in_scope(conn, kind="watch_position", row_id="DOGEUSDT|BOTH") is True
+    finally:
+        conn.close()
+
+
+def test_tag_failure_refuses_a_non_live_insert(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+
+    def _boom(*_args: object, **_kwargs: object) -> None:
+        raise sqlite3.OperationalError("secret-table")
+
+    monkeypatch.setattr("jarvise_assist.store.tag_main_row", _boom)
+    conn = open_db(tmp_path / "tag-refuse.db")
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="secret-table"):
+            insert_exec_intent(
+                conn,
+                kind="entry",
+                symbol="DOGEUSDT",
+                side="short",
+                preview={"qty": "1"},
+                created_at_ms=10,
+                expires_at_ms=20,
+            )
+        assert conn.execute("SELECT COUNT(*) FROM assist_exec_intent").fetchone()[0] == 0
+        with pytest.raises(sqlite3.OperationalError, match="secret-table"):
+            upsert_watch_position(conn, _watch_row())
+        assert conn.execute("SELECT COUNT(*) FROM assist_watch_position").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_tag_failure_on_live_stays_untagged(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+
+    def _boom(*_args: object, **_kwargs: object) -> None:
+        raise sqlite3.OperationalError("secret-table")
+
+    monkeypatch.setattr("jarvise_assist.store.tag_main_row", _boom)
+    conn = open_db(tmp_path / "tag-live.db")
+    try:
+        with caplog.at_level(logging.WARNING):
+            intent_id = insert_exec_intent(
+                conn,
+                kind="entry",
+                symbol="DOGEUSDT",
+                side="short",
+                preview={"qty": "1"},
+                created_at_ms=10,
+                expires_at_ms=20,
+            )
+            upsert_watch_position(conn, _watch_row())
+        assert intent_id.startswith("aei_")
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM assist_main_venue_tag WHERE row_id = ?",
+                (intent_id,),
+            ).fetchone()[0]
+            == 0
+        )
+        assert _watch_tag(conn) is None
+        assert conn.execute("SELECT COUNT(*) FROM assist_watch_position").fetchone()[0] == 1
+        assert "venue-window tag write failed: OperationalError" in caplog.text
+        assert "secret-table" not in caplog.text
+    finally:
+        conn.close()
+
+
+def test_refused_cancel_is_not_logged_as_a_send(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from jarvise_assist.execute import _cancel_algo_client_ok
+
+    path = tmp_path / "cancel.db"
+    conn = open_db(path)
+    _window(conn, "blocked")
+    _point_db(monkeypatch, path)
+    intent_id = _intent(conn)
+    transport = _Rec()
+    try:
+        ok = _cancel_algo_client_ok(
+            _client(transport),
+            symbol="BTCUSDT",
+            client_algo_id="jv-cancel",
+            conn=conn,
+            intent_id=intent_id,
+            step="orphan_cancel",
+        )
+        assert ok is False
+        assert transport.calls == []
+        logged = conn.execute(
+            "SELECT step, http_status FROM assist_exec_log WHERE intent_id = ?",
+            (intent_id,),
+        ).fetchall()
+        assert logged == []
+    finally:
+        conn.close()
+
+
+def test_recovery_holds_a_refused_stop_until_the_window_closes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from tests.test_assist_execute import RecordingTransport, _exchange_info, _open_pos, _verified_stop
+    from tests.test_assist_execute import _client as exec_client
+    from tests.test_assist_execute import _entry_intent as make_entry
+
+    from jarvise_assist.execute import RECOVER_LEASE_MS
+
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    path = tmp_path / "recover-hold.db"
+    conn = open_db(path)
+    _window(conn, "blocked")
+    _point_db(monkeypatch, path)
+    intent_id = make_entry(conn)
+    assert finish_exec_intent(
+        conn, intent_id, status="unknown", result_text="held", expect_status="confirmed"
+    )
+    created = int(
+        conn.execute(
+            "SELECT created_at_ms FROM assist_exec_intent WHERE id = ?",
+            (intent_id,),
+        ).fetchone()["created_at_ms"]
+    )
+    posted: dict[str, str | None] = {"id": None}
+
+    def _algos(_clean: dict[str, str]) -> tuple[int, list[dict[str, object]]]:
+        client_id = posted["id"]
+        if client_id is None:
+            return (200, [])
+        return (200, [_verified_stop(client_id=client_id)])
+
+    def _place(clean: dict[str, str]) -> tuple[int, dict[str, int]]:
+        posted["id"] = clean.get("clientAlgoId")
+        return (200, {"algoId": 11})
+
+    handlers = {
+        ("GET", "/fapi/v1/order"): (
+            200,
+            {
+                "orderId": 1,
+                "executedQty": "100",
+                "avgPrice": "0.08",
+                "status": "FILLED",
+            },
+        ),
+        ("GET", "/fapi/v3/positionRisk"): (200, [_open_pos()]),
+        ("GET", "/fapi/v1/premiumIndex"): (200, {"markPrice": "0.08"}),
+        ("GET", "/fapi/v1/exchangeInfo"): (200, _exchange_info()),
+        ("GET", "/fapi/v1/openAlgoOrders"): _algos,
+        ("POST", "/fapi/v1/algoOrder"): _place,
+    }
+    transport = RecordingTransport(handlers)
+    trade = exec_client(transport)
+    sent: list[str] = []
+
+    def _send(text: str) -> bool:
+        sent.append(text)
+        return True
+
+    def _posts() -> list[tuple[str, str, dict[str, object]]]:
+        return [call for call in transport.calls if call[0] == "POST" and call[1] == "/fapi/v1/algoOrder"]
+
+    try:
+        first = created + 1_000
+        run_exec_recovery(conn, trade, first, send=_send, sleep=lambda _seconds: None)
+        status = conn.execute(
+            "SELECT status FROM assist_exec_intent WHERE id = ?",
+            (intent_id,),
+        ).fetchone()
+        assert status is not None and str(status["status"]) == "recovering"
+        assert len(sent) == 1
+        assert "ยังไม่มี stop" in sent[0]
+        assert _posts() == []
+        second = first + RECOVER_LEASE_MS + 1
+        run_exec_recovery(conn, trade, second, send=_send, sleep=lambda _seconds: None)
+        assert len(sent) == 1
+        status = conn.execute(
+            "SELECT status FROM assist_exec_intent WHERE id = ?",
+            (intent_id,),
+        ).fetchone()
+        assert status is not None and str(status["status"]) == "recovering"
+        assert _posts() == []
+        conn.execute("UPDATE assist_venue_window SET state = 'closed' WHERE id = 1")
+        conn.commit()
+        third = second + RECOVER_LEASE_MS + 1
+        run_exec_recovery(conn, trade, third, send=_send, sleep=lambda _seconds: None)
+        assert len(_posts()) == 1
+        status = conn.execute(
+            "SELECT status FROM assist_exec_intent WHERE id = ?",
+            (intent_id,),
+        ).fetchone()
+        assert status is not None and str(status["status"]) == "done"
+    finally:
+        conn.close()
+
+
+def test_set_refuses_a_missing_database(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    path = tmp_path / "missing-set.db"
+    _point_db(monkeypatch, path)
+    result = runner.invoke(
+        app,
+        [
+            "assist",
+            "venue-window",
+            "set",
+            "closed",
+            "--confirm",
+            "venue-window:closed",
+            "--reason",
+            "checklist",
+        ],
+    )
+    assert result.exit_code == 2
+    assert "database missing" in result.stderr
+    assert not path.exists()
+
+
+def test_show_reports_a_missing_database_without_creating_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "missing-show.db"
+    _point_db(monkeypatch, path)
+    result = runner.invoke(app, ["assist", "venue-window", "show"])
+    assert result.exit_code == 0
+    assert "db: unreadable" in result.stdout
+    assert "effective: blocked" in result.stdout
+    assert not path.exists()
+
+
+def test_exchange_trade_check_prints_the_window_refusal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("BINANCE_TRADE_API_KEY", "spot-key")
+    monkeypatch.setenv("BINANCE_TRADE_API_SECRET", "spot-secret")
+    path = tmp_path / "exchange-window.db"
+    conn = open_db(path)
+    _window(conn, "blocked")
+    conn.close()
+    _point_db(monkeypatch, path)
+    result = runner.invoke(app, ["exchange", "check-key", "--trade"])
+    assert result.exit_code == 2
+    assert VENUE_WINDOW_MSG in result.output
+    assert "Missing BINANCE_TRADE_API_KEY" not in result.output
+    assert "spot-key" not in result.output
+    assert "spot-secret" not in result.output
+
+
+def test_exchange_trade_check_still_reports_a_missing_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BINANCE_TRADE_API_KEY", raising=False)
+    monkeypatch.delenv("BINANCE_TRADE_API_SECRET", raising=False)
+    monkeypatch.delenv("BINANCE_TRADE_PRIVATE_KEY_PATH", raising=False)
+    result = runner.invoke(app, ["exchange", "check-key", "--trade"])
+    assert result.exit_code == 2
+    assert "Missing BINANCE_TRADE_API_KEY (+ secret or PEM)" in result.output
+
+
+def test_flatten_and_reconcile_report_the_window_refusal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from jarvise_ingest.db import insert_live_order
+    from jarvise_trade.flatten import _resolve_auth
+    from jarvise_trade.reconcile import reconcile_live_orders
+
+    monkeypatch.setenv("BINANCE_TRADE_API_KEY", "spot-key")
+    monkeypatch.setenv("BINANCE_TRADE_API_SECRET", "spot-secret")
+    path = tmp_path / "spot-window.db"
+    conn = open_db(path)
+    _window(conn, "blocked")
+    _point_db(monkeypatch, path)
+    errors: list[str] = []
+    assert _resolve_auth(errors) is None
+    assert errors and VENUE_WINDOW_MSG in errors[0]
+    assert "cannot flatten" not in errors[0]
+    assert "spot-key" not in errors[0]
+    insert_live_order(
+        conn,
+        {
+            "id": "o1",
+            "created_at_ms": 1,
+            "venue": "binance",
+            "symbol": "BTCUSDT",
+            "side": "BUY",
+            "order_type": "MARKET",
+            "status": "submitted",
+            "kill_switch_clear": 1,
+            "caps_ok": 1,
+            "client_order_id": "jrv-o1",
+        },
+    )
+    rec = reconcile_live_orders(conn, now_ms=2)
+    assert rec["ok"] is False
+    assert VENUE_WINDOW_MSG in rec["errors"][0]
+    assert "credentials" not in rec["errors"][0]
+    conn.close()
+
+
+def test_approve_live_window_refusal_is_not_a_missing_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from jarvise_ingest.db import ensure_paper_account
+    from jarvise_paper.approval import approve_approval, enqueue_approval
+
+    monkeypatch.setenv("JARVISE_LIVE_TRADING", "true")
+    monkeypatch.setenv("JARVISE_LIVE_EQUITY_USD", "10000")
+    monkeypatch.setenv("JARVISE_MAX_SYMBOL_NOTIONAL_PCT", "50")
+    monkeypatch.setenv("JARVISE_MAX_GROSS_NOTIONAL_PCT", "50")
+    monkeypatch.setenv("JARVISE_MAX_CORRELATED_BUCKET_PCT", "50")
+    monkeypatch.setenv("JARVISE_MAX_OPEN_POSITIONS", "10")
+    monkeypatch.setenv("BINANCE_TRADE_API_KEY", "spot-key")
+    monkeypatch.setenv("BINANCE_TRADE_API_SECRET", "spot-secret")
+    path = tmp_path / "approve-window.db"
+    conn = open_db(path)
+    _window(conn, "blocked")
+    _point_db(monkeypatch, path)
+    ensure_paper_account(conn)
+    row = enqueue_approval(
+        conn,
+        analysis={
+            "analysis_id": "a-window",
+            "symbol": "BTCUSDT",
+            "action": "long",
+            "invalidation_price": 97.0,
+            "size_pct_equity": 5.0,
+        },
+        timeframe="4h",
+        now_ms=1_000,
+    )
+    result = approve_approval(conn, row["id"], kill_switch=False, now_ms=2_000)
+    assert result["ok"] is False
+    assert result["error"] == VENUE_WINDOW_MSG
+    assert "spot-key" not in str(result["error"])
     conn.close()

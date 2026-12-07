@@ -21,8 +21,8 @@ QUERY = re.compile(r"(FROM|JOIN)\s+partner_event\b|\bpartner_event\s+e\b")
 # signing in jarvise_trade/auth.py unless the venue window is closed.
 # Those two paths are the only approved edits inside the locked trees.
 LOCKED = (
-    "src/jarvise_assist/quick_execute.py",
     "src/jarvise_assist/store.py",
+    "src/jarvise_assist/quick_execute.py",
     "src/jarvise_risk",
     "src/jarvise_trade",
 )

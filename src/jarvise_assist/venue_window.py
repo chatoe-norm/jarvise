@@ -203,12 +203,10 @@ def effective_window_state() -> str:
 
 
 def _flag_true(value: object) -> bool:
-    """Bool True, or the string ``true`` in any case. ``1`` and ``false`` are not."""
+    """Bool True, or the exact Binance string ``true``. ``True``, `` true ``, and ``1`` are not."""
     if value is True:
         return True
-    if isinstance(value, str) and value.strip().lower() == "true":
-        return True
-    return False
+    return value == "true"
 
 
 def _request_path(path: str) -> str:
@@ -353,6 +351,32 @@ def watch_row_id(symbol: str, position_side: str) -> str:
     return f"{symbol.upper()}|{position_side.upper()}"
 
 
+def _insert_main_tag(
+    conn: sqlite3.Connection,
+    *,
+    kind: str,
+    row_id: str,
+    now_ms: int,
+    ignore: bool,
+) -> None:
+    venue = acting_venue()
+    era = credential_era(conn, venue)
+    sql = (
+        """
+        INSERT OR IGNORE INTO assist_main_venue_tag (
+            row_kind, row_id, venue, credential_era, created_at_ms
+        ) VALUES (?, ?, ?, ?, ?)
+        """
+        if ignore
+        else """
+        INSERT INTO assist_main_venue_tag (
+            row_kind, row_id, venue, credential_era, created_at_ms
+        ) VALUES (?, ?, ?, ?, ?)
+        """
+    )
+    conn.execute(sql, (kind, row_id, venue, era, int(now_ms)))
+
+
 def tag_main_row(conn: sqlite3.Connection, *, kind: str, row_id: str, now_ms: int) -> None:
     """Stamp a new Main row once. An existing tag is left as it was at creation."""
     existing = conn.execute(
@@ -361,15 +385,16 @@ def tag_main_row(conn: sqlite3.Connection, *, kind: str, row_id: str, now_ms: in
     ).fetchone()
     if existing is not None:
         return
-    venue = acting_venue()
-    era = credential_era(conn, venue)
+    _insert_main_tag(conn, kind=kind, row_id=row_id, now_ms=now_ms, ignore=True)
+
+
+def restamp_main_row(conn: sqlite3.Connection, *, kind: str, row_id: str, now_ms: int) -> None:
+    """Replace the tag for a new generation. The caller owns the transaction."""
     conn.execute(
-        """
-        INSERT INTO assist_main_venue_tag (row_kind, row_id, venue, credential_era, created_at_ms)
-        VALUES (?, ?, ?, ?, ?)
-        """,
-        (kind, row_id, venue, era, int(now_ms)),
+        "DELETE FROM assist_main_venue_tag WHERE row_kind = ? AND row_id = ?",
+        (kind, row_id),
     )
+    _insert_main_tag(conn, kind=kind, row_id=row_id, now_ms=now_ms, ignore=False)
 
 
 def row_in_scope(conn: sqlite3.Connection, *, kind: str, row_id: str) -> bool:

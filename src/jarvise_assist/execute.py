@@ -117,8 +117,8 @@ from jarvise_assist.trail_advice import current_trail_advice
 from jarvise_assist.venue_window import (
     VENUE_WINDOW_MSG,
     gate_signed_write,
+    restamp_main_row,
     row_in_scope,
-    tag_main_row,
     watch_row_id,
 )
 from jarvise_exchange.binance_spot import (
@@ -883,9 +883,11 @@ class ExecResult(str):
     def __new__(cls, text: str, *, status: str) -> ExecResult:
         obj = str.__new__(cls, text)
         obj.status = status
+        obj.venue_window_refused = False
         return obj
 
     status: str
+    venue_window_refused: bool
 
 
 def _exec_result(text: str, *, status: str) -> ExecResult:
@@ -933,14 +935,13 @@ def _query_fill_after_unknown(
             )
             return
         if isinstance(exc, TradeClientError):
-            _log_write(
+            _log_exchange_error(
                 conn,
+                exc,
                 intent_id=intent_id,
                 step=step,
                 endpoint="/fapi/v1/order",
                 client_order_id=client_id,
-                http_status=exc.http_status,
-                binance_code=exc.binance_code,
             )
         elif exc is not None:
             logger.exception("order query failed for %s", client_id)
@@ -1383,7 +1384,7 @@ def _emergency_close_verified(
                 client_order_id=ccid,
             )
             if getattr(exc, "venue_window_refused", False):
-                return False
+                raise
             if not _is_clear_rejection(exc):
                 recovered = _query_fill_after_unknown(
                     trade,
@@ -1446,15 +1447,16 @@ def _cancel_algo_client_ok(
         )
         return True
     except TradeClientError as exc:
-        _log_write(
+        _log_exchange_error(
             conn,
+            exc,
             intent_id=intent_id,
             step=step,
             endpoint="/fapi/v1/algoOrder",
             client_order_id=client_algo_id,
-            http_status=exc.http_status,
-            binance_code=exc.binance_code,
         )
+        if getattr(exc, "venue_window_refused", False):
+            return False
         if exc.binance_code in {-2011, -2013}:
             return True
         logger.warning(
@@ -2895,15 +2897,20 @@ def _emergency_close_reply(
     mkt_client_id: str | None = None,
     keep_unknown_if_not_final: bool = False,
 ) -> ExecResult:
-    closed = _emergency_close_verified(
-        trade,
-        conn=conn,
-        intent_id=intent_id,
-        symbol=symbol,
-        side=side,
-        qty=qty,
-        sleep=sleep,
-    )
+    try:
+        closed = _emergency_close_verified(
+            trade,
+            conn=conn,
+            intent_id=intent_id,
+            symbol=symbol,
+            side=side,
+            qty=qty,
+            sleep=sleep,
+        )
+        window_refused = False
+    except VenueWindowRefused:
+        closed = False
+        window_refused = True
     if closed:
         # Quick: resolve market orderId after confirmed flat so sync can tag fills.
         if mkt_client_id:
@@ -2926,10 +2933,13 @@ def _emergency_close_reply(
     except Exception:  # noqa: BLE001
         pass
     # Unresolved close may leave exposure — keep unknown for recovery when requested.
-    return _exec_result(
+    result = _exec_result(
         _msg_close_unconfirmed(symbol, side, qty=remain_qty, stop=stop),
         status="unknown" if unresolved_as_unknown else "failed",
     )
+    if window_refused:
+        result.venue_window_refused = True
+    return result
 
 
 def run_entry_sequence(
@@ -3438,7 +3448,7 @@ def run_entry_sequence(
                             int(now_ms()),
                         ),
                     )
-                    tag_main_row(
+                    restamp_main_row(
                         conn,
                         kind="watch_position",
                         row_id=watch_row_id(symbol, "BOTH"),
@@ -6054,6 +6064,44 @@ def _recovery_notify(
         send(text)
 
 
+def _hold_recovery_for_window(
+    send: Callable[..., Any] | None,
+    conn: Any,
+    intent_id: str,
+    text: str,
+) -> None:
+    """Owner alert once. The intent stays recoverable, the same as an unverifiable stop."""
+    if _has_log_step(conn, intent_id, "recover_window_alert"):
+        return
+    _log_write(
+        conn,
+        intent_id=intent_id,
+        step="recover_window_alert",
+        endpoint="local",
+    )
+    if send is not None:
+        send(text)
+
+
+def _notify_recovery_unless_window(
+    send: Callable[..., Any] | None,
+    conn: Any,
+    intent_id: str,
+    reply: ExecResult,
+) -> None:
+    if getattr(reply, "venue_window_refused", False):
+        _hold_recovery_for_window(send, conn, intent_id, str(reply))
+        return
+    _recovery_notify(
+        send,
+        conn,
+        intent_id,
+        status=reply.status,
+        text=str(reply),
+        expect_status="recovering",
+    )
+
+
 def _recover_entry_intent(
     conn: Any,
     trade: BinanceTradeClient,
@@ -6277,6 +6325,14 @@ def _recover_entry_intent(
             endpoint="/fapi/v1/algoOrder",
             client_order_id=slr,
         )
+        if getattr(exc, "venue_window_refused", False):
+            _hold_recovery_for_window(
+                send,
+                conn,
+                intent_id,
+                _msg_close_unconfirmed(symbol, side, qty=qty, stop=stop),
+            )
+            return
         vr_err = verify_our_stop(
             trade,
             symbol=symbol,
@@ -6316,14 +6372,7 @@ def _recover_entry_intent(
             mkt_client_id=cid if is_quick_recover else None,
             keep_unknown_if_not_final=is_quick_recover and not order_final,
         )
-        _recovery_notify(
-            send,
-            conn,
-            intent_id,
-            status=reply.status,
-            text=str(reply),
-            expect_status="recovering",
-        )
+        _notify_recovery_unless_window(send, conn, intent_id, reply)
         return
 
     vr2 = verify_our_stop(
@@ -6365,14 +6414,7 @@ def _recover_entry_intent(
         mkt_client_id=cid if is_quick_recover else None,
         keep_unknown_if_not_final=is_quick_recover and not order_final,
     )
-    _recovery_notify(
-        send,
-        conn,
-        intent_id,
-        status=reply.status,
-        text=str(reply),
-        expect_status="recovering",
-    )
+    _notify_recovery_unless_window(send, conn, intent_id, reply)
 
 
 def _recover_move_stop_intent(

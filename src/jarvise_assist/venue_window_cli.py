@@ -8,6 +8,7 @@ from typing import Annotated
 import typer
 
 from jarvise.charts import analytics_db_path
+from jarvise_assist import venue_window as venue_window_mod
 from jarvise_assist.venue_window import (
     read_db_window,
     read_redis_mirror,
@@ -32,9 +33,21 @@ def register_venue_window(parent: typer.Typer) -> None:
     parent.add_typer(venue_window_app, name="venue-window")
 
 
+def _db_file_missing() -> bool:
+    return not analytics_db_path().is_file()
+
+
 @venue_window_app.command("show")
 def venue_window_show() -> None:
-    """Print DB, Redis, and effective window state. Read-only."""
+    """Print DB, Redis, and effective window state. Read-only. Does not create a database."""
+    if _db_file_missing():
+        typer.echo(
+            venue_window_mod.format_show(
+                venue_window_mod.WindowRead(kind="unreadable"),
+                venue_window_mod.read_redis_mirror(),
+            )
+        )
+        return
     typer.echo(show_window())
 
 
@@ -48,6 +61,9 @@ def venue_window_set(
     rejection = window_set_rejection(state, confirm, reason)
     if rejection is not None:
         typer.echo(rejection, err=True)
+        raise typer.Exit(code=2)
+    if _db_file_missing():
+        typer.echo("database missing", err=True)
         raise typer.Exit(code=2)
     conn = open_db(analytics_db_path())
     try:

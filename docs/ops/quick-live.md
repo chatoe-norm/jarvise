@@ -57,8 +57,8 @@ Store rules (approved option A, plus H-C option 1 for a missing file or table):
 - DB unreadable, or a DB value that is not one of the three states: the DB side is `blocked`.
 
 - effective `closed`: normal operation. Main matches today's requests, order, results, and copy.
-- effective `freeze_new`: **new exposure is refused**, but protective and exit writes stay allowed. Protective means an HTTP DELETE of a futures order, algo order, batch cancel, or all-open-orders cancel, or a POST to a futures order or algo-order endpoint whose `reduceOnly` or `closePosition` is true (the string `true` in any case, or boolean true). A batch order is protective only when every member is. Leverage, margin, position mode, spot, and any other path stay risk-adding even if they carry those flags. `freeze_new` is not a blanket block. An entry that fills during the drain can still get its stop.
-- effective `blocked`: every signed write is refused except the allow-list. Signed GET reads are never gated. Spot `resolve_trade_auth` returns no credentials unless the effective state is `closed`.
+- effective `freeze_new`: **new exposure is refused**, but protective and exit writes stay allowed. Protective means an HTTP DELETE of a futures order, algo order, batch cancel, or all-open-orders cancel, or a POST to a futures order or algo-order endpoint whose `reduceOnly` or `closePosition` is true (the exact string `true`, or boolean true). A batch order is protective only when every member is. Leverage, margin, position mode, spot, and any other path stay risk-adding even if they carry those flags. `freeze_new` is not a blanket block. An entry that fills during the drain can still get its stop.
+- effective `blocked`: every signed write is refused except the allow-list. Signed GET reads are never gated. Spot `resolve_trade_auth` refuses unless the effective state is `closed`. The refusal is a fixed message with no key material. A missing key, while the window is closed, still returns no credentials.
 
 M-2 (§13d) is approved and the gate is in the shared futures client and the spot auth path. Option (a) still cannot run: the other preconditions below are not done, and this page does not open a window. The window is time-boxed and does not restore the live key by itself. It keeps Main blocked until the post-window checklist is signed.
 
@@ -168,7 +168,7 @@ The exempt set is read after the exchange open-algo list. `_orphan_cancel_after_
 
 `off` still reads the `assist_quick_inert_setting` row (one SELECT). It does not read `assist_quick_attempt` or `assist_quick_order_ref`. Those sweeps then cancel every `jv-` algo id.
 
-A database without the migration 52 Quick tables fail-closes these Main `jv-` sweeps. The failure is logged with the exception class name only. The deployed database is at migration 53. Migration 53 adds the venue-window tables only. A missing window row is `closed`. A missing database file or a missing window table is `blocked`.
+A database without the migration 52 Quick tables fail-closes these Main `jv-` sweeps. The failure is logged with the exception class name only. Migration 53 runs on the first open_db in each process (repair=True). It adds the venue-window tables only. A missing window row is `closed`. A missing database file or a missing window table is `blocked`. `venue-window set` and `show` do not create a database file.
 
 After a failed read, the close-triggered sweeps (the flat-check and the watch orphan cancel) are one-shot. The next Main pre-market sweep on that symbol is the retry. The flat site already sends its leftover notice.
 

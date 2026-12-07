@@ -281,18 +281,49 @@ def _venue_window_db_closed(
     request: pytest.FixtureRequest,
     tmp_path_factory: pytest.TempPathFactory,
     _venue_window_db_template: Path,
-) -> None:
+) -> Iterator[None]:
     """Point JARVISE_DB at a migrated copy so tests do not read data/analytics/jarvise.db.
 
-    The copy lives outside the test's ``tmp_path``. A test that sets JARVISE_DB
-    afterwards uses its own path. Opt out with ``@pytest.mark.venue_window_db``
-    when the test must leave the variable unset.
+    The copy lives outside the test's ``tmp_path`` and is removed at teardown.
+    A test that sets JARVISE_DB afterwards uses its own path. Opt out with
+    ``@pytest.mark.venue_window_db`` when the test must leave the variable unset.
     """
     if request.node.get_closest_marker("venue_window_db") is not None:
+        yield
         return
-    dest = tmp_path_factory.mktemp("venue-window-db") / "closed.db"
+    dest_dir = tmp_path_factory.mktemp("venue-window-db")
+    dest = dest_dir / "closed.db"
     shutil.copy(_venue_window_db_template, dest)
     monkeypatch.setenv("JARVISE_DB", str(dest))
+    # A reader test replaces os.unlink for the whole test, and this fixture
+    # tears down before that patch is undone. Remove the copy with the originals.
+    unlink = os.unlink
+    rmdir = os.rmdir
+    scandir = os.scandir
+
+    def _drop(path: Path) -> None:
+        try:
+            with scandir(path) as children:
+                names = [Path(entry.path) for entry in children]
+        except NotADirectoryError:
+            try:
+                unlink(path)
+            except OSError:
+                pass
+            return
+        except FileNotFoundError:
+            return
+        for name in names:
+            _drop(name)
+        try:
+            rmdir(path)
+        except OSError:
+            pass
+
+    try:
+        yield
+    finally:
+        _drop(dest_dir)
 
 
 @pytest.fixture(autouse=True)
