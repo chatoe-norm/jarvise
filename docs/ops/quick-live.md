@@ -8,7 +8,7 @@ Design spec: [docs/superpowers/specs/2026-12-04-quick-live-execution-design.md](
 
 This page is the PR-9 skeleton from that spec §9, §4.2 and §13d. It is not an approval to open a testnet window, swap a key, enable limits, or enable Quick.
 
-The spec body is the final plan v6.1. The two round-6 text items are closed in that spec: (1) the §8d cap test matches the all-in `proposed_U`; (2) restore is a separate per-symbol task, and the pass never waits on a restore. M-1 and M-2 are approved (M-1 on 2026-12-07 as option A; M-2 on 2026-12-07 12:22 with design decisions D1–D5, and the Redis unreadability rule as option A on 2026-12-07 13:11). M-3 and M-4 still need Chana's approval. Do not run a stage below, and do not treat this skeleton as approval to open a window, swap a key, or flip a flag. See [Open items pending v6 / Chana approval](../superpowers/specs/2026-12-04-quick-live-execution-design.md#open-items-pending-v6--chana-approval).
+The spec body is the final plan v6.1. The two round-6 text items are closed in that spec: (1) the §8d cap test matches the all-in `proposed_U`; (2) restore is a separate per-symbol task, and the pass never waits on a restore. M-1, M-2 and M-3 are approved (M-1 on 2026-12-07 as option A; M-2 on 2026-12-07 12:22 with design decisions D1–D5, and the Redis unreadability rule as option A on 2026-12-07 13:11; M-3 on 2026-12-07 18:07 with design decisions D0–D10, default `observe`). M-4 still needs Chana's approval. Do not run a stage below, and do not treat this skeleton as approval to open a window, swap a key, or flip a flag. See [Open items pending v6 / Chana approval](../superpowers/specs/2026-12-04-quick-live-execution-design.md#open-items-pending-v6--chana-approval).
 
 ## Safety
 
@@ -23,13 +23,13 @@ The spec body is the final plan v6.1. The two round-6 text items are closed in t
 
 ## Proposals that touch Main
 
-Copied from spec §13d (plan v6.1 final). M-1 was approved by Chana on 2026-12-07 as option A (read-only skip, no lease) and is the `quick_main_sweep_exempt` setting below. M-2 was approved by Chana on 2026-12-07 12:22 (D1–D5; Redis unreadability is option A, 2026-12-07 13:11) and is the venue-window gate below. M-3 and M-4 are not assumed approved. Safest default if that item is not approved:
+Copied from spec §13d (plan v6.1 final). M-1 was approved by Chana on 2026-12-07 as option A (read-only skip, no lease) and is the `quick_main_sweep_exempt` setting below. M-2 was approved by Chana on 2026-12-07 12:22 (D1–D5; Redis unreadability is option A, 2026-12-07 13:11) and is the venue-window gate below. M-3 was approved by Chana on 2026-12-07 18:07 (D0–D10) and is the shared-admission gate below. The shipped default stays `observe`. M-4 is not assumed approved. Safest default if that item is not approved:
 
 | # | Proposal | Safest default if not approved |
 |---|---|---|
 | M-1 | Exempt Quick-owned ids from the Main `jv-` sweeps (`watch.py:190`, `watch.py:1784`, `execute.py:1430` `_orphan_cancel_after_close`, `execute.py:2885` pre-market). PR-2e. | Main unchanged; **limit entries stay disabled** (market-only). |
 | M-2 | Window gate in the shared trade client (`venue_window` = `freeze_new` / `blocked`), covering futures and the spot `resolve_trade_auth` path. PR-2c. Approved 2026-12-07. | Gate is shipped. Option (a) still cannot run until the other preconditions below are done. |
-| M-3 | Enforced shared admission: every Main and Quick entry checks combined resources and reserves atomically in one `BEGIN IMMEDIATE` transaction. PR-2d. | Main unchanged (observe-only ledger); **live Quick stays disabled**; dry-run/testnet only. |
+| M-3 | Shared admission for Main new entries and Quick headroom. Approved 2026-12-07 18:07 (D0–D10). Default `observe`: Main entry confirms stay as they are today. `enforced` is an owner CLI change, not the shipped default. Live Quick stays refused in both modes. | Live Quick stays disabled until the owner sets `enforced` and the other live gates are met. |
 | M-4 | Report change: existing Quick report (`quick.py:1140`) uses the ledger's day and gross-loss definition. | Report unchanged (display only). |
 
 The PR-7 report change applies only if M-4 is approved. Until then the existing Quick report stays unchanged (display only). The card's cap line and enforcement read the ledger either way (spec §4.3, §9). Do not treat PR-7's report line as approved.
@@ -81,6 +81,32 @@ jarvise assist venue-window set blocked --confirm venue-window:blocked --reason 
 
 `set` checks the state, confirm, and reason before it opens the database. It then writes the DB row and an append-only audit row in one transaction, then one Redis `SET` of `jarvise:venue_window`. If that Redis write fails, the command reports `redis: failed` or `redis: unset` and stops. There is no retry. The DB row stays. The printed effective state is a fresh read of both stores after the write, using the store rules above (`REDIS_URL` unset or a failed mirror read counts as `freeze_new`). `show` is read-only and uses the same labels: DB, Redis, and effective.
 
+### Shared admission
+
+Owner-only. Approved 2026-12-07 18:07 with D0–D10. The default is `observe`. Nothing in this runbook switches it to `enforced`.
+
+```text
+jarvise assist shared-admission show
+jarvise assist shared-admission set <observe|enforced> --confirm shared-admission:<mode> --reason "..."
+```
+
+`set` checks the mode, the confirm text, and the reason before it opens the database. A missing database file exits 2 and writes nothing. A wrong confirm exits 2 and writes nothing. There is no retry. One transaction writes `assist_quick_inert_setting` (`quick_ledger_shared_admission`) and one append-only row in `assist_shared_admission_audit`. `show` is read-only, prints `shared-admission: unreadable` when the file is missing, and does not create a database. The generic `q settings` setter cannot change this key; it returns `locked`.
+
+| Setting | Default | Range | What it is |
+|---|---|---|---|
+| `quick_ledger_shared_admission` | observe | observe, enforced | Missing row is observe. Unreadable DB or unknown stored text is enforced. |
+| `shared_reservation_ttl_s` | 600 | 60–3600 | Age after which a held Main reservation is ignored, and only when its intent is terminal or missing. |
+
+`observe`: a Main new-entry confirm (`ey:` that is not origin quick) reads the mode row only. It does not read or write `assist_shared_reservation`, does not add a refusal, and keeps the same exchange calls and the same owner text. Quick admission does not add held Main reservations.
+
+`enforced`: after the existing Main checks pass, and after the exchange reads, one `BEGIN IMMEDIATE` (busy timeout from `quick_db_busy_ms`) re-checks risk, margin, and algo slots, then inserts one `assist_shared_reservation` row (`source='main'`, `source_id` = the Main intent id). The row is in-flight headroom only. A filled position or a resting order is not reserved again. Release sets `released_at_ms` and `release_reason` and does not delete the row: `done` when the entry sequence finishes with the position visible, `failed` when a market order was logged, `not_sent` when the sequence failed before that, and `expired` or `cancelled` when that entry intent ends first. `unknown` keeps the row until recovery writes a terminal status. A reservation older than `shared_reservation_ttl_s` is ignored by readers only when that intent is terminal or missing; a non-terminal intent keeps counting. A release that hits a database error is logged by exception class and leaves the row held. It does not change the owner text or the exchange calls.
+
+Only that Main new-entry path is gated. Reduce, exit, move-stop, order cancel, recovery stop placement, watch, spot, and origin-quick confirms are not.
+
+Quick, when the mode is enforced, adds held Main `risk_usdt / unit` and `algo_slots` on top of its own headroom numbers. Live Quick admission still returns `live_admission_unavailable` before any of that, in both modes.
+
+Known limitation, unchanged: Quick's Main price step returns `main_unpriced` for a non-reducing Main order, or an opening algo, that has no `risk_u`. Exchange orders do not carry `risk_u`, so a resting Main limit or opening algo would refuse every Quick admission. Main entries are market orders, so this stays latent.
+
 | Setting | Default | Range | What it is |
 |---|---|---|---|
 | `JARVISE_VENUE_WINDOW_READ_TIMEOUT_S` | 3 | 0.2–30 | Redis socket timeout and SQLite busy wait for the window read. No cache. An invalid, non-finite, or out-of-range value uses 3 and logs a warning without the value. Jobs and web forward it. |
@@ -91,7 +117,7 @@ See [Waiver requirements](#b-waiver-requirements-option-b). Main never leaves li
 
 ### 3. First live ramp
 
-- Live Quick entries also require `ASSIST_EXECUTE=live`, `check-key --assist-trade` ok, `JARVISE_QUICK_GUARD=on`, the external watchdog enabled, and `quick_ledger_shared_admission=enforced` (spec §4.1, §4.5, §13d M-3). Enforced admission is PR-2d and needs Chana's explicit approval. If M-3 is not approved, live Quick stays disabled (dry-run and testnet only).
+- Live Quick entries also require `ASSIST_EXECUTE=live`, `check-key --assist-trade` ok, `JARVISE_QUICK_GUARD=on`, the external watchdog enabled, and `quick_ledger_shared_admission=enforced` (spec §4.1, §4.5, §13d M-3). M-3 is approved, and the shipped default remains `observe`, so live Quick stays refused until the owner sets `enforced` with the shared-admission command above. This page does not set it.
 - Under option (b): `quick_stage_live_risk_pct` 0.25 for the first `quick_stage_live_trades` (5) live trades, and `quick_max_concurrent` forced to `quick_stage_max_concurrent` (1). Chana reviews the first 5 trades. The first live ramp ends only on the owner's tap (spec §4.2 (b)).
 - Spread defaults must already have passed [Spread-default validation](#spread-default-validation).
 - Affirmative D-1…D-4, or a written waiver. D-5 is recorded with them. Limits stay disabled unless L-1, L-2 and L-3 hold.
