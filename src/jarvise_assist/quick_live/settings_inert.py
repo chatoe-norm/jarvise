@@ -447,6 +447,17 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
             "The latest mark is the one that throttles. 1 keeps a single row."
         ),
     ),
+    InertSetting(
+        key="quick_ledger_settle_known_ids_max",
+        alias="ledkids",
+        default=1000,
+        minimum=1,
+        maximum=10000,
+        help=(
+            "Trade ids stored on an external-settle ack. Only ids at or above "
+            "the generation floor count. Above this, clear is refused."
+        ),
+    ),
 )
 
 

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 
-from tests.quick_live.test_ledger import MONO, VENUE, WALL, ExchangeBook, _account
+from tests.quick_live.test_ledger import MONO, SERVER, VENUE, WALL, ExchangeBook, _account, _Pos
 from tests.quick_live.test_ledger_matrix import (
     _account_cap,
     _admit,
@@ -40,6 +41,62 @@ _ACK = WALL + 1_000
 
 def _attempts(conn) -> int:
     return int(conn.execute("SELECT COUNT(*) AS n FROM assist_quick_attempt").fetchone()["n"])
+
+
+def _events(conn) -> int:
+    return int(conn.execute("SELECT COUNT(*) AS n FROM assist_quick_event").fetchone()["n"])
+
+
+def _details(conn, kind: str) -> list[dict[str, object]]:
+    rows = conn.execute(
+        "SELECT detail_json FROM assist_quick_event WHERE kind=? ORDER BY id",
+        (kind,),
+    ).fetchall()
+    return [json.loads(str(row["detail_json"])) for row in rows]
+
+
+def _external_book(conn, fp) -> ExchangeBook:
+    """Quick buy, then an unattributed sell that leaves the exchange flat."""
+    assert _admit(conn, ExchangeBook(), fp, proposal=_deal(cap="100")).ok
+    _own(conn, fp, "55", client_id="cid-entry")
+    book = ExchangeBook()
+    _trade(book, 11, "1", order_id="55")
+    _trade(book, 12, "-1", order_id="999")
+    book.set_position("0")
+    assert _ingest(conn, fp, book).ok
+    return book
+
+
+def _clash_entry(conn, fp) -> None:
+    """A second attempt claims the entry order. The ref stays with the first."""
+    conn.execute(
+        """
+        INSERT INTO assist_quick_attempt (
+            attempt_id, intent_id, venue, account_fp, symbol, leg, leg_gen, position_gen,
+            client_order_id, state, terminal_outcome, planned_slot, planned_used,
+            exchange_order_id, created_at_ms, updated_at_ms
+        ) VALUES (
+            'other-1','intent-1',?,?, 'BTCUSDT','sl',0,0,'cid-other','TERMINAL','REJECTED',
+            NULL,0,NULL,?,?
+        )
+        """,
+        (VENUE, fp, WALL, WALL),
+    )
+    conn.commit()
+    with transaction(conn):
+        clash = attach_ref_in_tx(
+            conn,
+            venue=VENUE,
+            account_fp=fp,
+            symbol="BTCUSDT",
+            kind="regular",
+            exchange_id="55",
+            attempt_id="other-1",
+            intent_id="intent-1",
+            role="created",
+            now_ms=WALL,
+        )
+    assert clash == "conflict"
 
 
 def _closed_flat(conn, fp) -> tuple[ExchangeBook, int]:
@@ -333,5 +390,319 @@ def test_symbol_scope_keeps_exposure_floor_for_a_held_closed_generation(tmp_path
         )
         assert eth.reason == "account_cap"
         assert _plans(conn, "ETHUSDT") == 0
+    finally:
+        conn.close()
+
+
+def test_clear_refuses_while_a_ref_conflict_is_pending(tmp_path: Path) -> None:
+    """Codex r10 MEDIUM. An external clear does not ack a separate ownership conflict."""
+    conn, fp = _account(tmp_path)
+    try:
+        book = _external_book(conn, fp)
+        _clash_entry(conn, fp)
+        before = _events(conn)
+        refused = clear_external_ownership(
+            conn,
+            venue=VENUE,
+            account_fp=fp,
+            symbol="BTCUSDT",
+            confirm=external_confirm("BTCUSDT"),
+            now_ms=_ACK,
+            reader=book,
+        )
+        assert refused.reason == "ref_conflict"
+        assert refused.ok is False
+        assert _events(conn) == before
+        assert _details(conn, "external_settle") == []
+        eth = _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", cap="100"),
+        )
+        assert eth.reason == "position_mismatch"
+        assert _plans(conn, "ETHUSDT") == 0
+    finally:
+        conn.close()
+
+
+def test_ref_conflict_at_zero_qty_is_an_account_mismatch(tmp_path: Path) -> None:
+    """C3. A flat exchange with Quick quantity 0 still refuses on a ref conflict."""
+    conn, fp = _account(tmp_path)
+    try:
+        book = ExchangeBook()
+        _trade(book, 10, "1", order_id="55")
+        _trade(book, 11, "-1", order_id="999")
+        book.set_position("0")
+        assert _admit(conn, book, fp, proposal=_deal(cap="100")).ok
+        _own(conn, fp, "55", client_id="cid-entry")
+        assert _ingest(conn, fp, book).ok
+        conn.execute(
+            """
+            UPDATE assist_quick_fill
+            SET intent_id='intent-1', attempt_id='att-BTCUSDT-55', leg='entry'
+            WHERE trade_id=10 AND intent_id IS NULL
+            """
+        )
+        conn.execute(
+            """
+            UPDATE assist_quick_fill
+            SET intent_id='intent-1', attempt_id='att-BTCUSDT-55', leg='close'
+            WHERE trade_id=11 AND intent_id IS NULL
+            """
+        )
+        conn.commit()
+        _clash_entry(conn, fp)
+        owned = next(
+            item
+            for item in project(conn, VENUE, fp, None, now_ms=_ACK).intents
+            if item.intent_id == "intent-1"
+        )
+        assert owned.open_qty == Decimal("0")
+        assert owned.ref_conflict
+        eth = _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", cap="100"),
+        )
+        assert eth.reason == "position_mismatch"
+        assert _plans(conn, "ETHUSDT") == 0
+    finally:
+        conn.close()
+
+
+def test_clear_refuses_in_hedge_mode(tmp_path: Path) -> None:
+    """Claude r12 LOW. A long and a short that net to zero are not flat."""
+    conn, fp = _account(tmp_path)
+    try:
+        book = _external_book(conn, fp)
+        book.positions = [
+            _Pos("BTCUSDT", Decimal("1"), SERVER, "LONG"),
+            _Pos("BTCUSDT", Decimal("-1"), SERVER, "SHORT"),
+        ]
+        before = _events(conn)
+        refused = clear_external_ownership(
+            conn,
+            venue=VENUE,
+            account_fp=fp,
+            symbol="BTCUSDT",
+            confirm=external_confirm("BTCUSDT"),
+            now_ms=_ACK,
+            reader=book,
+        )
+        assert refused.reason == "not_flat"
+        assert refused.ok is False
+        assert _events(conn) == before
+        book.set_position("0")
+        cleared = clear_external_ownership(
+            conn,
+            venue=VENUE,
+            account_fp=fp,
+            symbol="BTCUSDT",
+            confirm=external_confirm("BTCUSDT"),
+            now_ms=_ACK,
+            reader=book,
+        )
+        assert cleared.reason == "cleared"
+        assert cleared.ok
+    finally:
+        conn.close()
+
+
+def test_clear_refuses_when_a_snapshot_trade_is_unstored(tmp_path: Path) -> None:
+    """Claude r12 LOW. A zero-qty trade the ledger has not stored blocks the ack."""
+    conn, fp = _account(tmp_path)
+    try:
+        book = _external_book(conn, fp)
+        _trade(book, 13, "0", order_id="1000")
+        before = _events(conn)
+        refused = clear_external_ownership(
+            conn,
+            venue=VENUE,
+            account_fp=fp,
+            symbol="BTCUSDT",
+            confirm=external_confirm("BTCUSDT"),
+            now_ms=_ACK,
+            reader=book,
+        )
+        assert refused.reason == "stale_facts"
+        assert refused.ok is False
+        assert _events(conn) == before
+        assert "BTCUSDT" in project(conn, VENUE, fp, None, now_ms=_ACK).contradicted_symbols
+    finally:
+        conn.close()
+
+
+def test_clear_refuses_when_position_versions_disagree(tmp_path: Path) -> None:
+    """Claude r12 LOW. Equal quantity with a newer account version is not the same flat."""
+    conn, fp = _account(tmp_path)
+    try:
+        book = _external_book(conn, fp)
+
+        def _bump(symbol: str | None) -> None:
+            if symbol is not None:
+                return
+            for row in book.positions:
+                row.update_time_ms = SERVER + 5
+
+        book.on_position = _bump
+        before = _events(conn)
+        refused = clear_external_ownership(
+            conn,
+            venue=VENUE,
+            account_fp=fp,
+            symbol="BTCUSDT",
+            confirm=external_confirm("BTCUSDT"),
+            now_ms=_ACK,
+            reader=book,
+        )
+        assert refused.reason == "position_disagreement"
+        assert refused.ok is False
+        assert _events(conn) == before
+    finally:
+        conn.close()
+
+
+def test_repeat_clear_is_already_cleared(tmp_path: Path) -> None:
+    """A second ack writes nothing and is not reported as cleared."""
+    conn, fp = _account(tmp_path)
+    try:
+        book, _epoch = _closed_flat(conn, fp)
+        assert "BTCUSDT" not in project(conn, VENUE, fp, None, now_ms=_ACK).contradicted_symbols
+        before = _events(conn)
+        again = clear_external_ownership(
+            conn,
+            venue=VENUE,
+            account_fp=fp,
+            symbol="BTCUSDT",
+            confirm=external_confirm("BTCUSDT"),
+            now_ms=_ACK,
+            reader=book,
+        )
+        assert again.reason == "already_cleared"
+        assert again.ok is False
+        assert _events(conn) == before
+    finally:
+        conn.close()
+
+
+def test_late_preclear_fill_makes_a_repeat_clear_settlement_contradicted(tmp_path: Path) -> None:
+    """A no-op ack of a still-quarantined close is not 'cleared'."""
+    conn, fp = _account(tmp_path)
+    try:
+        assert _admit(conn, ExchangeBook(), fp, proposal=_deal(cap="100")).ok
+        _own(conn, fp, "55", client_id="cid-entry")
+        book = ExchangeBook()
+        _trade(book, 11, "1", order_id="55")
+        _trade(book, 15, "-1", order_id="999")
+        book.set_position("0")
+        assert _ingest(conn, fp, book).ok
+        cleared = clear_external_ownership(
+            conn,
+            venue=VENUE,
+            account_fp=fp,
+            symbol="BTCUSDT",
+            confirm=external_confirm("BTCUSDT"),
+            now_ms=_ACK,
+            reader=book,
+        )
+        assert cleared.reason == "cleared"
+        _trade(book, 12, "0.5", order_id="55", time_ms=WALL)
+        _trade(book, 13, "-0.5", order_id="998", time_ms=WALL)
+        book.set_position("0")
+        assert _ingest(conn, fp, book).ok
+        assert "BTCUSDT" in project(conn, VENUE, fp, None, now_ms=_ACK).contradicted_symbols
+        before = _events(conn)
+        again = clear_external_ownership(
+            conn,
+            venue=VENUE,
+            account_fp=fp,
+            symbol="BTCUSDT",
+            confirm=external_confirm("BTCUSDT"),
+            now_ms=_ACK + 1,
+            reader=book,
+        )
+        assert again.reason == "settlement_contradicted"
+        assert again.ok is False
+        assert _events(conn) == before
+        assert "BTCUSDT" in project(conn, VENUE, fp, None, now_ms=_ACK).contradicted_symbols
+    finally:
+        conn.close()
+
+
+def test_clear_stores_ids_at_or_above_the_generation_floor(tmp_path: Path) -> None:
+    """Known ids omit fills below the floor, and the ack records the prior state."""
+    conn, fp = _account(tmp_path)
+    try:
+        book = ExchangeBook()
+        _trade(book, 20, "0")
+        assert _admit(conn, book, fp, proposal=_deal(cap="100")).ok
+        start = conn.execute(
+            "SELECT generation_start_trade_id FROM assist_quick_intent_plan WHERE intent_id='intent-1'"
+        ).fetchone()
+        assert start is not None and int(start["generation_start_trade_id"]) == 20
+        _own(conn, fp, "55", client_id="cid-entry")
+        _trade(book, 21, "1", order_id="55")
+        _trade(book, 22, "-1", order_id="999")
+        book.set_position("0")
+        assert _ingest(conn, fp, book).ok
+        conn.execute(
+            """
+            INSERT INTO assist_quick_fill (
+                venue, account_fp, symbol, trade_id, order_id, qty_signed, price,
+                realized_pnl, commission, commission_asset, asset_price, event_ts_ms,
+                intent_id, attempt_id, leg, first_seen_at_ms
+            ) VALUES (?,?, 'BTCUSDT', 4, '1', '0', NULL, '0', '0', 'USDT', NULL, ?, NULL, NULL, NULL, ?)
+            """,
+            (VENUE, fp, WALL, WALL),
+        )
+        conn.commit()
+        cleared = clear_external_ownership(
+            conn,
+            venue=VENUE,
+            account_fp=fp,
+            symbol="BTCUSDT",
+            confirm=external_confirm("BTCUSDT"),
+            now_ms=_ACK,
+            reader=book,
+        )
+        assert cleared.reason == "cleared"
+        assert cleared.ok
+        for kind in ("owner_clear", "external_settle"):
+            detail = _details(conn, kind)[-1]
+            assert detail["prior_state"] == "contradicted"
+            assert detail["known_trade_ids"] == [20, 21, 22]
+        released = project(conn, VENUE, fp, None, now_ms=_ACK)
+        assert "BTCUSDT" not in released.contradicted_symbols
+    finally:
+        conn.close()
+
+
+def test_clear_refuses_when_known_ids_exceed_the_cap(tmp_path: Path) -> None:
+    """More ids than quick_ledger_settle_known_ids_max refuses. Nothing is truncated."""
+    conn, fp = _account(tmp_path)
+    try:
+        book = _external_book(conn, fp)
+        before = _events(conn)
+        capped = replace(build_ledger_settings(), settle_known_ids_max=1)
+        refused = clear_external_ownership(
+            conn,
+            venue=VENUE,
+            account_fp=fp,
+            symbol="BTCUSDT",
+            confirm=external_confirm("BTCUSDT"),
+            now_ms=_ACK,
+            reader=book,
+            settings=capped,
+        )
+        assert refused.reason == "known_ids"
+        assert refused.ok is False
+        assert _events(conn) == before
+        assert "BTCUSDT" in project(conn, VENUE, fp, None, now_ms=_ACK).contradicted_symbols
     finally:
         conn.close()

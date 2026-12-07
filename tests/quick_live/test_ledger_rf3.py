@@ -132,7 +132,8 @@ def test_f1_external_close_to_flat_then_clear_admits(tmp_path: Path) -> None:
             now_ms=WALL,
             reader=book,
         )
-        assert again.ok
+        assert again.reason == "already_cleared"
+        assert again.ok is False
         assert (
             conn.execute(
                 "SELECT COUNT(*) AS n FROM assist_quick_event WHERE kind='external_settle'"
@@ -792,7 +793,8 @@ def test_flat_seen_restarts_after_a_working_gap(tmp_path: Path) -> None:
                 == "conflict"
             )
         later = WALL + _SETTLE_MS + 1_000
-        assert _repair(conn, fp, book, now_ms=later).ok
+        blocked = _repair(conn, fp, book, now_ms=later)
+        assert blocked.reason == "position_mismatch"
         assert project(conn, VENUE, fp, None, now_ms=later).intents[0].phase == "WORKING"
         assert clear_algo_child_conflict(
             conn,

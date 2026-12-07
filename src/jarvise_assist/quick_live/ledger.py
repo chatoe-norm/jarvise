@@ -127,6 +127,10 @@ class _WatermarkConflict(Exception):
     """Stored watermarks moved between the pre-read and the write lock."""
 
 
+class _ClearNotReleased(Exception):
+    """The ack was written but the symbol is still quarantined. Roll it back."""
+
+
 class LedgerReader(Protocol):
     """Reads used before a ledger transaction. No signed writes.
 
@@ -211,6 +215,7 @@ class LedgerSettings:
     flat_settle_s: int
     algo_parent_query_s: int
     parent_query_keep: int
+    settle_known_ids_max: int
 
 
 @dataclass(frozen=True)
@@ -518,6 +523,7 @@ def build_ledger_settings(overrides: Mapping[str, str] | None = None) -> LedgerS
         flat_settle_s=_int_setting("quick_ledger_flat_settle_s", raw),
         algo_parent_query_s=_int_setting("quick_ledger_algo_parent_query_s", raw),
         parent_query_keep=_int_setting("quick_ledger_parent_query_keep", raw),
+        settle_known_ids_max=_int_setting("quick_ledger_settle_known_ids_max", raw),
     )
     if built.backoff_s > built.backoff_max_s:
         raise ValueError("quick_backoff_s")
@@ -1910,9 +1916,10 @@ def _trade_cursor(conn: sqlite3.Connection, venue: str, account_fp: str, symbol:
 def _flat_refuses_account(view: LedgerView, symbol: str, eps: Decimal) -> bool:
     """True when a flat exchange still has Quick quantity the account must refuse.
 
-    An external close or an overfill is exempt: quarantine already covers that
-    symbol. A ref conflict is not exempt, including when one of those is also
-    present. No contradiction at all is a mismatch too.
+    A ref conflict always refuses, including when Quick's attributed quantity
+    is zero. An external close or an overfill is exempt only when there is no
+    ref conflict: quarantine already covers that symbol. No contradiction at
+    all, while Quick still attributes quantity, is a mismatch too.
     """
     attributed = Decimal("0")
     external_or_overfill = False
@@ -1925,9 +1932,11 @@ def _flat_refuses_account(view: LedgerView, symbol: str, eps: Decimal) -> bool:
             external_or_overfill = True
         if intent.ref_conflict:
             ref_conflict = True
+    if ref_conflict:
+        return True
     if _abs(attributed) <= eps:
         return False
-    if external_or_overfill and not ref_conflict:
+    if external_or_overfill:
         return False
     return True
 
@@ -2412,17 +2421,20 @@ def _settlement_contradicted(
     symbol: str,
     intent_id: str,
     settle: _Settle,
+    floor: int,
 ) -> bool:
     """True when a fill disagrees with a permanent close.
 
     A fill at or before the cutoff that was not in the ack, or any later
-    fill attributed to this intent, re-quarantines the symbol. The open
-    quantity stays zero.
+    fill attributed to this intent, re-quarantines the symbol. Fills below
+    the generation floor are outside this ack. The open quantity stays zero.
     """
     for fill in fills:
         if str(fill["symbol"]) != symbol:
             continue
         trade_id = int(fill["trade_id"])
+        if trade_id < floor:
+            continue
         if trade_id <= settle.through_trade_id and trade_id not in settle.known_trade_ids:
             return True
         if (
@@ -2586,7 +2598,13 @@ def _project_facts(
             open_qty = Decimal("0")
             external = False
             overfill = False
-            settlement_bad = _settlement_contradicted(fills, symbol, intent_id, latest)
+            settlement_bad = _settlement_contradicted(
+                fills,
+                symbol,
+                intent_id,
+                latest,
+                int(plan["generation_start_trade_id"]),
+            )
         else:
             open_qty = entry - exit_qty
             overfill = exit_qty > entry + eps
@@ -4096,7 +4114,12 @@ def clear_unresolved_attempt(
 
 
 def _clear_flat_block(snap: _Snap, symbol: str) -> str | None:
-    """Why this symbol is not a flat account with no open orders. ``None`` when it is."""
+    """Why this symbol is not a flat one-way account with no open orders.
+
+    ``None`` when it is. Hedge mode nets to zero and is still not flat.
+    """
+    if _hedge(snap):
+        return "not_flat"
     bound = snap.bounds.get(symbol)
     if bound is None or bound.position_amt != 0 or _account_position(snap, symbol) != 0:
         return "not_flat"
@@ -4161,11 +4184,16 @@ def clear_external_ownership(
     and nothing is written. The read runs before ``BEGIN IMMEDIATE``.
 
     Clear is allowed only when this symbol is flat on the fresh bound read and
-    the account read, with no open regular or algo order, and no unattributed
-    fill after the hit adds to Quick's side. Anything else refuses and writes
-    nothing. The ack closes the whole generation. A later fill inside that
-    cutoff, or a new fill on this intent, re-quarantines it and does not
-    return the quantity. No order is sent.
+    the account read, the account is not in hedge mode, no reference conflict
+    is open, and there is no open regular or algo order. A same-side
+    unattributed fill after the hit refuses. Trade ids at or above the
+    generation floor are stored, and a count above
+    ``quick_ledger_settle_known_ids_max`` refuses. Anything else writes
+    nothing. ``cleared`` means the symbol left quarantine. A repeat is
+    ``already_cleared``. A closed generation that is still quarantined is
+    ``settlement_contradicted`` and is not released. The ack closes the whole
+    generation. A later fill inside that cutoff, or a new fill on this intent,
+    re-quarantines it and does not return the quantity. No order is sent.
     """
     venue_s = _venue(venue)
     account_s = _text(account_fp, "account_fp")
@@ -4210,6 +4238,8 @@ def clear_external_ownership(
                     )
             except _WatermarkConflict:
                 continue
+            except _ClearNotReleased:
+                return LedgerResult(False, "settlement_contradicted")
     except LedgerIoError:
         _rollback_quietly(conn)
         return LedgerResult(False, "reader_io")
@@ -4235,6 +4265,8 @@ def _ack_external_close(
     symbol_intents = [item for item in prior_view.intents if item.symbol == symbol]
     if not symbol_intents:
         return LedgerResult(False, "missing")
+    if any(item.ref_conflict for item in symbol_intents):
+        return LedgerResult(False, "ref_conflict")
     hits = [item for item in symbol_intents if item.external]
     stored_ids = _symbol_trade_ids(conn, venue, account_fp, symbol)
     through = max(stored_ids) if stored_ids else 0
@@ -4263,7 +4295,9 @@ def _ack_external_close(
             acked = stored
     if not hits:
         if acked > 0 and through <= acked:
-            return LedgerResult(True, "cleared")
+            if symbol in prior_view.contradicted_symbols:
+                return LedgerResult(False, "settlement_contradicted")
+            return LedgerResult(False, "already_cleared")
         return LedgerResult(False, "not_contradicted")
     blocked = _clear_flat_block(snap, symbol)
     if blocked is not None:
@@ -4272,6 +4306,7 @@ def _ack_external_close(
         return LedgerResult(False, "stale_facts")
     plans = {str(row["intent_id"]): row for row in _plan_rows(conn, venue, account_fp)}
     fills = _fills(conn, venue, account_fp)
+    prepared: list[tuple[str, list[int]]] = []
     for hit in hits:
         plan = plans.get(hit.intent_id)
         if plan is None:
@@ -4281,9 +4316,13 @@ def _ack_external_close(
             return LedgerResult(False, "not_contradicted")
         if _same_side_add_after(fills, symbol, hit.side, hit_id):
             return LedgerResult(False, "external_after_hit")
+        floor = int(plan["generation_start_trade_id"])
+        known = sorted(trade_id for trade_id in stored_ids if trade_id >= floor)
+        if len(known) > settings.settle_known_ids_max:
+            return LedgerResult(False, "known_ids")
+        prepared.append((hit.intent_id, known))
     prior_state = "contradicted" if symbol in prior_view.contradicted_symbols else "clear"
-    known = sorted(stored_ids)
-    for hit in hits:
+    for intent_id, known in prepared:
         detail_body: dict[str, object] = {
             "op": "clear_external",
             "confirm": confirm,
@@ -4300,7 +4339,7 @@ def _ack_external_close(
             now_ms=now_ms,
             venue=venue,
             symbol=symbol,
-            intent_id=hit.intent_id,
+            intent_id=intent_id,
             detail=detail_body,
         )
         settle_body = dict(detail_body)
@@ -4311,11 +4350,13 @@ def _ack_external_close(
             now_ms=now_ms,
             venue=venue,
             symbol=symbol,
-            intent_id=hit.intent_id,
+            intent_id=intent_id,
             detail=settle_body,
         )
     view = project(conn, venue, account_fp, settings, now_ms=now_ms)
     _sync_quarantine(conn, view, settings, venue=venue, now_ms=now_ms, alert=None)
+    if symbol in view.contradicted_symbols:
+        raise _ClearNotReleased()
     return LedgerResult(True, "cleared")
 
 

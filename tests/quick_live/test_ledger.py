@@ -102,6 +102,7 @@ _LEDGER_ALIASES = {
     "ledflat": ("quick_ledger_flat_settle_s", 300),
     "ledaqry": ("quick_ledger_algo_parent_query_s", 60),
     "ledaqkp": ("quick_ledger_parent_query_keep", 1),
+    "ledkids": ("quick_ledger_settle_known_ids_max", 1000),
 }
 
 # Successful admits use demo. Venue live is refused until shared admission exists.

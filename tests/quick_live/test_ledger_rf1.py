@@ -352,7 +352,8 @@ def test_d5_derived_clears_and_sticky_stays(tmp_path: Path) -> None:
             )
         assert _events(conn, "contradiction") == ["contradiction"]
         assert _one(conn, fp).contradicted
-        assert _repair(conn, fp, ExchangeBook()).ok
+        blocked = _repair(conn, fp, ExchangeBook())
+        assert blocked.reason == "position_mismatch"
         assert "quarantine_on" in _events(conn)
         return conn, fp
 

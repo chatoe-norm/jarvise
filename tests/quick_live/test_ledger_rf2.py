@@ -494,7 +494,8 @@ def test_medium_algo_child_conflict_survives_the_parent_ref(tmp_path: Path) -> N
                 == "conflict"
             )
         assert _one(conn, fp).contradicted
-        assert _repair(conn, fp, ExchangeBook()).ok
+        blocked = _repair(conn, fp, ExchangeBook())
+        assert blocked.reason == "position_mismatch"
         assert (
             conn.execute(
                 "SELECT COUNT(*) AS n FROM assist_quick_event WHERE kind='quarantine_on'"
