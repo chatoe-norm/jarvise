@@ -2254,8 +2254,9 @@ def _active_ref_conflicts(
     """Intents whose contested id is still owned by another attempt.
 
     Every contradiction event is checked. A ``created`` or ``adopted`` claim
-    clears once the complaining attempt holds any canonical ref. An
-    ``algo_child`` claim clears only when that attempt owns the contested
+    has no owner release. It stays active, and under C3 the whole account
+    stays refused, until the complaining attempt holds any canonical ref.
+    ``owner_clear`` releases only an ``algo_child`` claim, and only that
     child id. Owning the algo parent does not clear it.
     """
     owners: dict[tuple[str, str, str], str] = {}
@@ -3928,9 +3929,10 @@ def algo_child_confirm(attempt_id: str, exchange_id: str) -> str:
 def generation_closed(conn: sqlite3.Connection, intent_id: str) -> bool:
     """True when an external settle permanently closed this plan.
 
-    Dispatch of a closed generation is refused. The check matches projection:
-    only a settle whose detail parses counts. Order refs on that generation
-    are priced as Main.
+    Dispatch refuses every leg of a closed generation, including cancel and a
+    risk-reducing leg. Fail closed: the order is priced as Main, and nothing
+    sends on a generation the owner has given up. The check matches
+    projection: only a settle whose detail parses counts.
     """
     intent = _text(intent_id, "intent_id")
     rows = conn.execute(

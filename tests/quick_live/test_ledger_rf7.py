@@ -8,7 +8,7 @@ from pathlib import Path
 
 from tests.quick_live.test_ledger import MONO, VENUE, WALL, ExchangeBook, _account
 from tests.quick_live.test_ledger_matrix import _admit, _deal, _ingest, _own, _plans, _trade
-from tests.quick_live.test_ledger_rf6 import _clash_entry, _closed_flat, _events
+from tests.quick_live.test_ledger_rf6 import _clash_entry, _closed_flat, _events, _external_book
 
 from jarvise_assist.quick_live.ledger import (
     build_ledger_settings,
@@ -36,6 +36,15 @@ def _flat_ops(conn) -> list[str]:
         op = detail.get("op")
         found.append("flat_seen" if op is None else str(op))
     return found
+
+
+def _kind_count(conn, kind: str) -> int:
+    row = conn.execute(
+        "SELECT COUNT(*) AS n FROM assist_quick_event WHERE kind=?",
+        (kind,),
+    ).fetchone()
+    assert row is not None
+    return int(row["n"])
 
 
 def _insert_zero_fill(conn, fp: str, trade_id: int) -> None:
@@ -116,6 +125,34 @@ def test_ref_conflict_blocks_the_account_after_the_settle_window(tmp_path: Path)
         )
         assert owned.ref_conflict
         assert owned.contradicted
+    finally:
+        conn.close()
+
+
+def test_clear_rolls_back_when_sticky_quarantine_stays(tmp_path: Path) -> None:
+    """Claude r13 LOW 3. A post-write ack that leaves quarantine rolls back."""
+    conn, fp = _account(tmp_path)
+    try:
+        book = _external_book(conn, fp)
+        assert "BTCUSDT" in project(conn, VENUE, fp, None, now_ms=_ACK).contradicted_symbols
+        before = _events(conn)
+        sticky = replace(build_ledger_settings(), quarantine_mode="sticky")
+        refused = clear_external_ownership(
+            conn,
+            venue=VENUE,
+            account_fp=fp,
+            symbol="BTCUSDT",
+            confirm=external_confirm("BTCUSDT"),
+            now_ms=_ACK,
+            reader=book,
+            settings=sticky,
+        )
+        assert refused.reason == "settlement_contradicted"
+        assert refused.ok is False
+        assert _events(conn) == before
+        assert _kind_count(conn, "external_settle") == 0
+        assert _kind_count(conn, "owner_clear") == 0
+        assert "BTCUSDT" in project(conn, VENUE, fp, None, now_ms=_ACK).contradicted_symbols
     finally:
         conn.close()
 

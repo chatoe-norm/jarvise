@@ -941,8 +941,9 @@ def record_attempt(
     the transaction, after ``BEGIN IMMEDIATE`` has the write lock.
 
     A failed persist, a lost lease, or a blocked replacement returns not-ok.
-    The caller must not send. Planned ``sl0`` / ``sl1`` / ``c0`` rows are inserted
-    only with a recorded entry or limit attempt.
+    The caller must not send. A permanently closed generation refuses every
+    leg, including cancel and a risk-reducing leg. Planned ``sl0`` / ``sl1`` /
+    ``c0`` rows are inserted only with a recorded entry or limit attempt.
     """
     settings = resolve_fence_settings(settings, conn)
     scoped = _spec(spec)
@@ -1953,8 +1954,8 @@ def _recheck(
 ) -> str | None:
     """``None`` when the signed attempt may be sent. Otherwise the refusal reason.
 
-    A permanently closed generation is the same pre-send refusal as an expired
-    plan: the attempt is aborted and the sender is not called.
+    A permanently closed generation refuses every leg, including cancel and a
+    risk-reducing leg, before the sender runs. The attempt is aborted.
     """
     with _quick_tx(conn, settings):
         wall = _read_clock(now_wall_ms, "now_wall_ms")
