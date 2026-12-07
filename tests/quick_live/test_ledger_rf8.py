@@ -7,12 +7,16 @@ from decimal import Decimal
 from pathlib import Path
 
 from tests.quick_live.test_ledger import MONO, VENUE, WALL, ExchangeBook, _account
-from tests.quick_live.test_ledger_matrix import _admit, _deal, _ingest, _trade
+from tests.quick_live.test_ledger_matrix import _admit, _deal, _ingest, _plans, _trade
+from tests.quick_live.test_ledger_rf6 import _clash_entry, _closed_flat
+from tests.quick_live.test_ledger_rf7 import _flat_ops
 
 from jarvise_assist.quick_live.ledger import (
+    build_ledger_settings,
     clear_external_ownership,
     external_confirm,
     project,
+    repair_ledger,
 )
 from jarvise_assist.quick_live.repo import (
     AttemptSpec,
@@ -141,5 +145,62 @@ def test_open_generation_still_flips_a_planned_slot(tmp_path: Path) -> None:
         assert flipped.reason == "ok"
         assert _slot(conn, "intent-1:sl0") == ("RECORDED", 1)
         assert _slot(conn, "intent-1:c0") == ("PLANNED", 0)
+    finally:
+        conn.close()
+
+
+def test_ref_conflict_after_losses_complete_blocks_the_account(tmp_path: Path) -> None:
+    """Claude r14 LOW / Codex r12 LOW. A late ref conflict stays on the account read.
+
+    Losses are already complete. The conflict is introduced after that. ETH is
+    refused. Dropping ``intent.ref_conflict or`` from ``_tracked_symbols`` admits ETH.
+    """
+    conn, fp = _account(tmp_path)
+    try:
+        book, _epoch = _closed_flat(conn, fp)
+        settle_ms = build_ledger_settings().flat_settle_s * 1000
+        opened = repair_ledger(
+            conn,
+            venue=VENUE,
+            account_fp=fp,
+            symbols=("BTCUSDT",),
+            reader=book,
+            now_ms=_ACK,
+        )
+        assert opened.ok, opened.reason
+        assert "flat_seen" in _flat_ops(conn)
+        assert "losses_complete" not in _flat_ops(conn)
+        later = _ACK + settle_ms
+        finished = repair_ledger(
+            conn,
+            venue=VENUE,
+            account_fp=fp,
+            symbols=("BTCUSDT",),
+            reader=book,
+            now_ms=later,
+        )
+        assert finished.ok, finished.reason
+        assert _flat_ops(conn).count("losses_complete") == 1
+        _clash_entry(conn, fp)
+        eth = _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", cap="100"),
+            wall=later,
+            mono=MONO + settle_ms,
+        )
+        assert eth.ok is False
+        assert eth.reason == "position_mismatch"
+        assert _plans(conn, "ETHUSDT") == 0
+        assert _flat_ops(conn).count("losses_complete") == 1
+        owned = next(
+            item
+            for item in project(conn, VENUE, fp, None, now_ms=later).intents
+            if item.intent_id == "intent-1"
+        )
+        assert owned.ref_conflict
     finally:
         conn.close()
