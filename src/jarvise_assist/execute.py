@@ -2310,6 +2310,7 @@ def _confirm_guards_entry(
             final_qty=final.qty,
             risk_usdt=sized_real_risk_usdt(final),
             margin_usdt=margin_usdt,
+            leverage=leverage,
             algo_slots=slots,
             symbol=symbol,
             side=side,

@@ -178,6 +178,7 @@ def _snap(sized: SizedSignal | None = None) -> AdmissionSnap:
         final_qty=signal.qty,
         risk_usdt=sized_real_risk_usdt(signal),
         margin_usdt=signal.notional / Decimal(signal.leverage),
+        leverage=int(signal.leverage),
         algo_slots=1,
         symbol=signal.symbol,
         side=signal.side,
@@ -1806,6 +1807,7 @@ def test_main_reserve_and_quick_admit_cannot_both_pass(
         final_qty=signal.qty,
         risk_usdt=Decimal("1"),
         margin_usdt=Decimal("1"),
+        leverage=int(signal.leverage),
         algo_slots=1,
         symbol="DOGEUSDT",
         side="short",
@@ -2310,6 +2312,37 @@ def test_window_released_main_row_takes_an_idea_slot(tmp_path: Path, monkeypatch
         assert passed.ok is True
     finally:
         before.close()
+
+
+def test_recheck_refuses_when_leverage_rises_above_the_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    conn = open_db(tmp_path / "lev.db")
+    try:
+        _mode(conn, "enforced")
+        fp = arm(conn, venue="demo").account_fp
+        assert isinstance(fp, str)
+        _hold(
+            conn,
+            venue="demo",
+            account_fp=fp,
+            source_id="held",
+            created_at_ms=NOW,
+            risk="0",
+            margin="150",
+            algo=0,
+        )
+        signal = _sized(qty="1", entry="100", stop="90")
+        snap = replace(_snap(signal), available=Decimal("200"))
+        assert snap.leverage == 1
+        assert snap.margin_usdt == Decimal("100")
+        refused = reserve_main_entry(conn, intent_id="new", snap=snap, now_ms=NOW)
+        assert refused.ok is False and refused.reason == "margin_cap"
+        inserted = conn.execute("SELECT 1 FROM assist_shared_reservation WHERE source_id = 'new'").fetchone()
+        assert inserted is None
+    finally:
+        conn.close()
 
 
 def _eth_on_book(transport: RecordingTransport, intent_id: str) -> None:

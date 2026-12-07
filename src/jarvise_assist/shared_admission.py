@@ -102,6 +102,7 @@ class AdmissionSnap:
     final_qty: Decimal
     risk_usdt: Decimal
     margin_usdt: Decimal
+    leverage: int
     algo_slots: int
     symbol: str
     side: str
@@ -653,6 +654,8 @@ def _recheck_and_insert(
         raise _Refuse(REASON_RISK)
     sized_rows, dropped = assign_shared_leverage(admitted, available_balance=available)
     if dropped or not sized_rows:
+        raise _Refuse(REASON_MARGIN)
+    if int(sized_rows[0].sized.leverage) > snap.leverage:
         raise _Refuse(REASON_MARGIN)
     if sized_rows[0].sized.qty != snap.final_qty:
         raise _Refuse(REASON_MARGIN)
