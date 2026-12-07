@@ -8,7 +8,7 @@ Design spec: [docs/superpowers/specs/2026-12-04-quick-live-execution-design.md](
 
 This page is the PR-9 skeleton from that spec §9, §4.2 and §13d. It is not an approval to open a testnet window, swap a key, enable limits, or enable Quick.
 
-The spec body is the final plan v6.1. The two round-6 text items are closed in that spec: (1) the §8d cap test matches the all-in `proposed_U`; (2) restore is a separate per-symbol task, and the pass never waits on a restore. M-1…M-4 still need Chana's approval. Do not run a stage below, and do not treat this skeleton as approval to open a window, swap a key, or flip a flag. See [Open items pending v6 / Chana approval](../superpowers/specs/2026-12-04-quick-live-execution-design.md#open-items-pending-v6--chana-approval).
+The spec body is the final plan v6.1. The two round-6 text items are closed in that spec: (1) the §8d cap test matches the all-in `proposed_U`; (2) restore is a separate per-symbol task, and the pass never waits on a restore. M-1 and M-2 are approved (M-1 on 2026-12-07 as option A; M-2 on 2026-12-07 12:22 with design decisions D1–D5, and the Redis unreadability rule as option A on 2026-12-07 13:11). M-3 and M-4 still need Chana's approval. Do not run a stage below, and do not treat this skeleton as approval to open a window, swap a key, or flip a flag. See [Open items pending v6 / Chana approval](../superpowers/specs/2026-12-04-quick-live-execution-design.md#open-items-pending-v6--chana-approval).
 
 ## Safety
 
@@ -23,12 +23,12 @@ The spec body is the final plan v6.1. The two round-6 text items are closed in t
 
 ## Proposals that touch Main
 
-Copied from spec §13d (plan v6.1 final). M-1 was approved by Chana on 2026-12-07 as option A (read-only skip, no lease) and is the `quick_main_sweep_exempt` setting below. M-2, M-3, and M-4 are not assumed approved. Safest default if that item is not approved:
+Copied from spec §13d (plan v6.1 final). M-1 was approved by Chana on 2026-12-07 as option A (read-only skip, no lease) and is the `quick_main_sweep_exempt` setting below. M-2 was approved by Chana on 2026-12-07 12:22 (D1–D5; Redis unreadability is option A, 2026-12-07 13:11) and is the venue-window gate below. M-3 and M-4 are not assumed approved. Safest default if that item is not approved:
 
 | # | Proposal | Safest default if not approved |
 |---|---|---|
 | M-1 | Exempt Quick-owned ids from the Main `jv-` sweeps (`watch.py:190`, `watch.py:1784`, `execute.py:1430` `_orphan_cancel_after_close`, `execute.py:2885` pre-market). PR-2e. | Main unchanged; **limit entries stay disabled** (market-only). |
-| M-2 | Window gate in the shared trade client (`venue_window` = `freeze_new` / `blocked`), covering futures and the spot `resolve_trade_auth` path. PR-2c. | Main unchanged; option (a) cannot run; use option (b) or dry-run only. |
+| M-2 | Window gate in the shared trade client (`venue_window` = `freeze_new` / `blocked`), covering futures and the spot `resolve_trade_auth` path. PR-2c. Approved 2026-12-07. | Gate is shipped. Option (a) still cannot run until the other preconditions below are done. |
 | M-3 | Enforced shared admission: every Main and Quick entry checks combined resources and reserves atomically in one `BEGIN IMMEDIATE` transaction. PR-2d. | Main unchanged (observe-only ledger); **live Quick stays disabled**; dry-run/testnet only. |
 | M-4 | Report change: existing Quick report (`quick.py:1140`) uses the ledger's day and gross-loss definition. | Report unchanged (display only). |
 
@@ -47,19 +47,43 @@ Order from the spec: dry-run soak (Main stays live) → if (a), the window and r
 
 ### 2a. Testnet window (option (a), recommended)
 
-Length `quick_testnet_window_min` (default 90, range 30–180). Window states (spec §4.2 (a), plan v6.1 final): `closed → freeze_new → blocked → closed`. Stored in the DB and mirrored in Redis. Order the states `closed < freeze_new < blocked` and use `effective_state = max(DB state, Redis state)`. If either store is unreadable or holds an unknown value, `effective_state = blocked`.
+Length `quick_testnet_window_min` (default 90, range 30–180). Window states (spec §4.2 (a), plan v6.1 final, with D2 option A where the spec differs): `closed → freeze_new → blocked → closed`. Stored in the DB and mirrored in Redis. Order the states `closed < freeze_new < blocked` and use `effective_state = max(DB state, Redis state)`. The DB row is authoritative.
 
-- effective `closed`: normal operation.
-- effective `freeze_new`: **new exposure is refused**, but protective and exit writes stay allowed for stamped live positions. `freeze_new` is not a blanket block.
-- effective `blocked`: only the allow-list in spec §4.2 (a).
+Store rules (approved option A, plus H-C option 1 for a missing file or table):
 
-The hard block is PR-2c (§13d M-2) and needs Chana's explicit approval before that work starts. If M-2 is not approved, option (a) cannot run. The window is time-boxed and does not restore the live key by itself. It keeps Main blocked until the post-window checklist is signed.
+- Window table present and no row, or Redis readable and missing key: that side is `closed`. A migrated database with no window row is `closed`.
+- A missing database file or a missing window table: the DB side is `blocked`. `show` prints `db: unreadable` and `effective: blocked`.
+- `REDIS_URL` unset, a Redis GET failure, or an unknown Redis value: the Redis side is `freeze_new`.
+- DB unreadable, or a DB value that is not one of the three states: the DB side is `blocked`.
+
+- effective `closed`: normal operation. Main matches today's requests, order, results, and copy.
+- effective `freeze_new`: **new exposure is refused**, but protective and exit writes stay allowed. Protective means an HTTP DELETE of a futures order, algo order, batch cancel, or all-open-orders cancel, or a POST to a futures order or algo-order endpoint whose `reduceOnly` or `closePosition` is true (the exact string `true`, or boolean true). A batch order is protective only when every member is. Leverage, margin, position mode, spot, and any other path stay risk-adding even if they carry those flags. `freeze_new` is not a blanket block. An entry that fills during the drain can still get its stop.
+- effective `blocked`: every signed write is refused except the allow-list. Signed GET reads are never gated. Spot `resolve_trade_auth` refuses unless the effective state is `closed`. The refusal is a fixed message with no key material. A missing key, while the window is closed, still returns no credentials.
+
+M-2 (§13d) is approved and the gate is in the shared futures client and the spot auth path. Option (a) still cannot run: the other preconditions below are not done, and this page does not open a window. The window is time-boxed and does not restore the live key by itself. It keeps Main blocked until the post-window checklist is signed.
 
 Preconditions in the spec, none of which this document performs: PR-1, PR-1b, PR-2a, PR-2b, PR-2c, PR-3, PR-4a, PR-4b, PR-5, PR-7 and PR-8 merged, and the dry-run soak done. PR-6a and PR-6b are preconditions only if limits are enabled. PR-2c touches Main execution (§13d M-2).
 
 Run D-1…D-5. Run L-1 and L-2 only if limits are to be enabled. L-3 is M-1 (`quick_main_sweep_exempt`, approved 2026-12-07, option A, no lease).
 
-Probe orders, when that stage exists, are placed only by the owner-run `quick-demo-probe` CLI. It is demo-only. While the window is `blocked`, signed writes are limited to the spec §4.2 (a) allow-list: the probe, and origin=quick with stamped venue=demo and both fingerprints verified. Extend the window only by a new, explicit window.
+Probe orders, when that stage exists, are placed only by the owner-run `quick-demo-probe` CLI. That CLI is not in this change (PR-3). The name is a stub hook: nothing sends a probe order. While the window is `blocked`, signed writes are limited to the spec §4.2 (a) allow-list: the probe stub, and origin=quick with stamped venue=demo and both fingerprints verified. Quick has no signed transport on the shared futures client yet, so that allow-list is a pure check and is not wired to a Binance write. Extend the window only by a new, explicit window.
+
+### Venue-window commands
+
+Owner-only, on the same `jarvise assist` CLI as the other owner commands. They do not place orders and they never print env values. A wrong confirm writes nothing.
+
+```text
+jarvise assist venue-window show
+jarvise assist venue-window set closed --confirm venue-window:closed --reason "checklist signed"
+jarvise assist venue-window set freeze_new --confirm venue-window:freeze_new --reason "drain"
+jarvise assist venue-window set blocked --confirm venue-window:blocked --reason "key swap"
+```
+
+`set` checks the state, confirm, and reason before it opens the database. It then writes the DB row and an append-only audit row in one transaction, then one Redis `SET` of `jarvise:venue_window`. If that Redis write fails, the command reports `redis: failed` or `redis: unset` and stops. There is no retry. The DB row stays. The printed effective state is a fresh read of both stores after the write, using the store rules above (`REDIS_URL` unset or a failed mirror read counts as `freeze_new`). `show` is read-only and uses the same labels: DB, Redis, and effective.
+
+| Setting | Default | Range | What it is |
+|---|---|---|---|
+| `JARVISE_VENUE_WINDOW_READ_TIMEOUT_S` | 3 | 0.2–30 | Redis socket timeout and SQLite busy wait for the window read. No cache. An invalid, non-finite, or out-of-range value uses 3 and logs a warning without the value. Jobs and web forward it. |
 
 ### 2b. Waiver (option (b))
 
@@ -75,12 +99,12 @@ See [Waiver requirements](#b-waiver-requirements-option-b). Main never leaves li
 
 ## (a) Pre-window checklist
 
-Copied from the spec §4.2 (a). Order is the safety property: freeze new exposure first, then drain, then the flat checks, then the complete block. Effective state is `max(DB, Redis)` under `closed < freeze_new < blocked`. An unreadable or unknown store is `blocked`. Do not start the key swap until the earlier steps are signed. Never print the `.env` backup.
+Copied from the spec §4.2 (a). Order is the safety property: freeze new exposure first, then drain, then the flat checks, then the complete block. Effective state is `max(DB, Redis)` under `closed < freeze_new < blocked`, with the store rules in [2a](#2a-testnet-window-option-a-recommended). Do not start the key swap until the earlier steps are signed. Never print the `.env` backup. These boxes are not a licence to run option (a); the preconditions above are still open.
 
-- [ ] **1. Freeze new exposure first.** Set `venue_window=freeze_new`. From this instant no new entry (Main or Quick) can start. Protective and exit writes stay allowed for stamped live positions: SL placement and replacement, reduce-only closes, TP management, and cancels of Main's own orders.
+- [ ] **1. Freeze new exposure first.** `jarvise assist venue-window set freeze_new --confirm venue-window:freeze_new --reason "..."`. From this instant no new entry (Main or Quick) can start. Protective and exit writes stay allowed: SL placement and replacement (`reduceOnly`), reduce-only closes, `closePosition`, and cancels.
 - [ ] **2. Drain in-flight entries.** Wait for in-flight Main and Quick entry writes to reach a terminal outcome (spec §3.2), bounded by `quick_window_drain_s`. If an entry fills during the drain, its SL or emergency close is still allowed (`freeze_new`). Anything still UNKNOWN keeps the window from proceeding.
 - [ ] **3. Authoritative checks.** Live positions = 0, open orders = 0, open algo orders = 0, non-terminal intents = 0, no `SETTLE_PENDING`, no armed legacy row, no pending preview or held callback. If a Main position is still open, the window does not proceed (protection stays allowed).
-- [ ] **4. Then the complete block.** Set `venue_window=blocked`. Quiesce workers (jobs, listen, recovery, watch, scheduled auto-assist). While `blocked`, signed writes are only the allow-list in spec §4.2 (a): `quick-demo-probe`, and origin=quick with venue=demo and both fingerprints verified. The gate covers futures and the spot `resolve_trade_auth` path.
+- [ ] **4. Then the complete block.** `jarvise assist venue-window set blocked --confirm venue-window:blocked --reason "..."`. Quiesce workers (jobs, listen, recovery, watch, scheduled auto-assist). While `blocked`, signed writes are only the allow-list in spec §4.2 (a): the `quick-demo-probe` stub (no CLI until PR-3), and origin=quick with venue=demo and both fingerprints verified. The gate covers futures and the spot `resolve_trade_auth` path. Main stop placement is refused too.
 - [ ] **5. Record fingerprints, not secrets.** Record the live fingerprints of both keys (trade and read) and their key ids. Take an `.env` backup (never printed). Note the current credential era.
 - [ ] **6. Owner-only key swap.** Bump the credential era. Swap the key to the demo key (owner-only). Set `ASSIST_EXECUTE=testnet` / `QUICK_EXECUTE=testnet`. Restart workers. Chana's OK is required before any VPS `.env` edit.
 - [ ] **7. Both keys on demo.** `check-key` for **both** keys must report the **demo** fingerprints, different from the live ones recorded in step 5. Otherwise abort and restore.
@@ -93,7 +117,7 @@ All required before the block lifts. Copied from the spec §4.2 (a).
 - [ ] **2. Owner-only restore.** Stop workers. Restore the live key (owner-only). Bump the credential era again. Set `ASSIST_EXECUTE=live`, `QUICK_EXECUTE=off`. Restart. Chana's OK is required before any VPS `.env` edit.
 - [ ] **3. Fingerprint match.** `check-key` for both keys returns the **live fingerprints recorded in pre-window step 5**. A mismatch keeps Main blocked.
 - [ ] **4. SQL audit (read-only).** No exec intent, watch registration or `assist_quick_trade` row created during the window is still non-terminal or armed. A demo callback replay is refused.
-- [ ] **5. Owner lifts the block.** Only then `venue_window=closed`. The lift is logged with the checklist result.
+- [ ] **5. Owner lifts the block.** Only then `jarvise assist venue-window set closed --confirm venue-window:closed --reason "..."`. The lift is the audit row. Confirm with `jarvise assist venue-window show`.
 
 ## (b) Waiver requirements (option b)
 
@@ -144,7 +168,7 @@ The exempt set is read after the exchange open-algo list. `_orphan_cancel_after_
 
 `off` still reads the `assist_quick_inert_setting` row (one SELECT). It does not read `assist_quick_attempt` or `assist_quick_order_ref`. Those sweeps then cancel every `jv-` algo id.
 
-A database without the migration 52 Quick tables fail-closes these Main `jv-` sweeps. The failure is logged with the exception class name only. The deployed database is at migration 52.
+A database without the migration 52 Quick tables fail-closes these Main `jv-` sweeps. The failure is logged with the exception class name only. Migration 53 runs on the first open_db in each process (repair=True). It adds the venue-window tables only. A missing window row is `closed`. A missing database file or a missing window table is `blocked`. `venue-window set` and `show` do not create a database file.
 
 After a failed read, the close-triggered sweeps (the flat-check and the watch orphan cancel) are one-shot. The next Main pre-market sweep on that symbol is the retry. The flat site already sends its leftover notice.
 
@@ -179,5 +203,6 @@ After each merge, the existing read-only post-deploy check stays. It does not fl
 
 - [ ] Deploy head matches the merge. Confirm with a read-only `git log -1` on the host. Do not print `.env`.
 - [ ] `GET /healthz` is ok and `paper_only` is true. `JARVISE_LIVE_TRADING` is still off. `JARVISE_QUICK_EXECUTE` is still off.
+- [ ] Before enabling the venue window, and again after deploy, `jarvise assist venue-window show` on jobs and on web reports Redis readable (not `unset`).
 - [ ] No Quick trade-write traffic was introduced by the docs deploy. This PR changes no code.
 - [ ] Do not edit VPS `.env` unless Chana has just approved that specific change.

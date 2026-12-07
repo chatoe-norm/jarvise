@@ -465,8 +465,12 @@ def test_migration_51_upgrade_and_repair_write_nothing(tmp_path: Path) -> None:
     conn.commit()
     before = [tuple(row) for row in conn.execute("SELECT * FROM partner ORDER BY id")]
     applied = migrate(conn)
-    assert applied == ["51:partner_username", "52:assist_quick_live_ledger"]
-    assert schema_version(conn) == 52
+    assert applied == [
+        "51:partner_username",
+        "52:assist_quick_live_ledger",
+        "53:assist_venue_window",
+    ]
+    assert schema_version(conn) == 53
     cols = {str(row["name"]) for row in conn.execute("PRAGMA table_info(partner_web_account)")}
     assert {"username_change_count", "username_set_at_ms"} <= cols
     assert [tuple(row) for row in conn.execute("SELECT * FROM partner ORDER BY id")] == before
@@ -492,7 +496,7 @@ def test_migration_51_upgrade_and_repair_write_nothing(tmp_path: Path) -> None:
 
     fresh = open_db(tmp_path / "fresh.db")
     try:
-        assert schema_version(fresh) == 52
+        assert schema_version(fresh) == 53
         again = fresh.total_changes
         cookie2 = fresh.execute("PRAGMA schema_version").fetchone()[0]
         assert migrate(fresh) == []

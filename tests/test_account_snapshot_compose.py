@@ -382,11 +382,13 @@ def test_snapshot_volume_is_private_and_jobs_mounts_it_read_only() -> None:
 
 
 def _without_username_settings(text: str) -> str:
-    """Drop partner-username env lines so the historical service hashes stay put."""
+    """Drop later env lines so the historical service hashes stay put."""
     return "".join(
         line
         for line in text.splitlines(keepends=True)
-        if "JARVISE_PARTNER_USERNAME_" not in line and "JARVISE_PARTNER_RETIRE_NAME_SUFFIX" not in line
+        if "JARVISE_PARTNER_USERNAME_" not in line
+        and "JARVISE_PARTNER_RETIRE_NAME_SUFFIX" not in line
+        and "JARVISE_VENUE_WINDOW_READ_TIMEOUT_S" not in line
     )
 
 
@@ -417,6 +419,7 @@ def test_web_and_worker_env_unchanged() -> None:
         line
         for line in jobs.splitlines(keepends=True)
         if "JARVISE_PARTNER_USERNAME_" not in line
+        and "JARVISE_VENUE_WINDOW_READ_TIMEOUT_S" not in line
         and not any(
             marker in line
             for marker in (

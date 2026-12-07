@@ -17,6 +17,9 @@ MARKERS = ("partner-event: floor", "partner-event: all-history", "partner-event:
 QUERY = re.compile(r"(FROM|JOIN)\s+partner_event\b|\bpartner_event\s+e\b")
 # PR-2e (spec §13d M-1) edits the unscoped jv- sweeps in execute.py and
 # watch.py. That behaviour is pinned in tests/test_assist_sweep_exempt.py.
+# PR-2c (spec §13d M-2) tags new Main rows in store.py and refuses spot
+# signing in jarvise_trade/auth.py unless the venue window is closed.
+# Those two paths are the only approved edits inside the locked trees.
 LOCKED = (
     "src/jarvise_assist/store.py",
     "src/jarvise_assist/quick_execute.py",
@@ -64,7 +67,16 @@ def test_locked_trading_files_are_unchanged() -> None:
     if ref.returncode != 0:
         pytest.skip("origin/main ref is not available in this checkout")
     diff = subprocess.run(
-        ["git", "diff", "--name-only", "origin/main", "--", *LOCKED],
+        [
+            "git",
+            "diff",
+            "--name-only",
+            "origin/main",
+            "--",
+            *LOCKED,
+            ":(exclude)src/jarvise_trade/auth.py",
+            ":(exclude)src/jarvise_assist/store.py",
+        ],
         cwd=ROOT,
         check=True,
         capture_output=True,

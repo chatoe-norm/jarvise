@@ -111,6 +111,17 @@ def test_jobs_forwards_owner_tx_bounds() -> None:
     assert OWNER_HIST_MAX_LOOKBACK_DAYS_DEFAULT == 30
 
 
+def test_jobs_and_web_forward_venue_window_read_timeout() -> None:
+    """The gate runs in jobs and web, so both receive the read-timeout default."""
+    from jarvise_assist.venue_window import READ_TIMEOUT_DEFAULT_S, READ_TIMEOUT_ENV
+
+    text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    expected = f"${{{READ_TIMEOUT_ENV}:-{int(READ_TIMEOUT_DEFAULT_S)}}}"
+    for service in ("jobs", "web"):
+        env = _service_env(text, service)
+        assert env[READ_TIMEOUT_ENV] == expected
+
+
 def test_jobs_and_web_forward_assist_idea_caps_blank() -> None:
     """Empty compose default so a blank host value stays unset and the loader keeps 2."""
     text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")

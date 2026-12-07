@@ -100,6 +100,8 @@ def is_clear_rejection_code(code: int | None, *, http_status: int | None = None)
 
 def classify_exception(exc: BaseException) -> OrderOutcome:
     """Map a send exception to FILLED / NOT_FILLED / UNKNOWN. Never FILLED here."""
+    if getattr(exc, "venue_window_refused", False):
+        return OrderOutcome.NOT_FILLED
     code = getattr(exc, "binance_code", None)
     http_status = getattr(exc, "http_status", None)
     if is_clear_rejection_code(code if isinstance(code, int) else None, http_status=http_status):
