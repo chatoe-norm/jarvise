@@ -10,17 +10,20 @@ second record.
 
 ``blocked_write_allowed`` accepts the probe name without a venue check. This
 command refuses every base URL other than ``DEMO_FAPI_BASE`` before any
-signed call, including when that allow would have passed.
+signed call, including when that allow would have passed. The transport
+refuses the same allow unless its own base URL is that host and its venue
+is demo.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import secrets
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
-from decimal import ROUND_DOWN, Decimal
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -28,6 +31,7 @@ import httpx
 import typer
 
 from jarvise.charts import analytics_db_path
+from jarvise_assist.quick_live.errors import reason_th
 from jarvise_assist.quick_live.identity import key_fingerprint
 from jarvise_assist.quick_live.repo import signed_payload_hash
 from jarvise_assist.quick_live.transport import (
@@ -288,12 +292,13 @@ def _run_reads(
         wallet_body = transport.signed_read(read_auth, "/fapi/v3/balance", [])
         limits = transport.symbol_limits(symbol)
         rate_limits = transport.rate_limits()
+        open_positions = _count_open(positions)
+        mark = _mark_decimal(mark_body)
     except QuickReadError as exc:
         return _fail("read", symbol=symbol, reason_th=exc.reason_th, category=exc.category)
     estimate = transport.estimate
-    if estimate is None or not isinstance(mark_body, dict):
+    if estimate is None:
         return _fail("clock", symbol=symbol)
-    mark = Decimal(str(mark_body.get("markPrice") or "0"))
     balance, available = _wallet(wallet_body)
     payload: dict[str, object] = {
         "ok": True,
@@ -317,7 +322,7 @@ def _run_reads(
             "min_qty": plain_decimal(limits.min_qty),
             "min_notional": plain_decimal(limits.min_notional),
         },
-        "positions": _count_open(positions),
+        "positions": open_positions,
         "open_orders": _count_list(orders),
         "open_algo_orders": _count_list(algos),
         "mark": plain_decimal(mark),
@@ -330,7 +335,8 @@ def _run_reads(
     qty = limits.min_qty if limits.min_qty > 0 else limits.step_size
     if price <= 0 or qty <= 0:
         return _fail("order", symbol=symbol, reason_th="ราคาหรือจำนวนไม่พอ — ไม่ได้ส่งคำสั่ง")
-    place_id = _probe_client_id(symbol, "b")
+    suffix = _probe_run_suffix()
+    place_id = _probe_client_id(symbol, "b", suffix)
     place = _probe_send(
         transport,
         trade_auth=trade_auth,
@@ -359,7 +365,7 @@ def _run_reads(
     canceled = False
     order_id = _order_id(place.body)
     if place.sent and place.category is None and order_id is not None:
-        cancel_id = _probe_client_id(symbol, "x")
+        cancel_id = _probe_client_id(symbol, "x", suffix)
         cancel = _probe_send(
             transport,
             trade_auth=trade_auth,
@@ -420,7 +426,7 @@ def _probe_send(
     estimate = transport.ensure_clock()
     if estimate is None:
         return None
-    signed_ts = transport.wall_ms() + estimate.offset_ms
+    signed_ts = transport.timestamp_ms(estimate)
     signed = sign_form(
         trade_auth,
         pairs,
@@ -485,8 +491,25 @@ def _clean_symbol(symbol: str) -> str | None:
     return text
 
 
-def _probe_client_id(symbol: str, kind: str) -> str:
-    return f"qdp{symbol}{kind}"[:36]
+_PROBE_ID_MAX = 36
+_PROBE_SUFFIX_BYTES = 4
+
+
+def _probe_run_suffix() -> str:
+    """8 hex characters. Unique per probe run. Inside the client-id charset."""
+    return secrets.token_hex(_PROBE_SUFFIX_BYTES)
+
+
+def _probe_client_id(symbol: str, kind: str, suffix: str) -> str:
+    """``qdp`` + symbol + kind + per-run suffix, at most 36 characters."""
+    tail = f"{kind}{suffix}"
+    head = f"qdp{symbol}"
+    if len(head) + len(tail) <= _PROBE_ID_MAX:
+        return f"{head}{tail}"
+    keep = _PROBE_ID_MAX - len(tail)
+    if keep < 1:
+        return tail[:_PROBE_ID_MAX]
+    return f"{head[:keep]}{tail}"
 
 
 def _order_id(body: Any) -> str | None:
@@ -501,17 +524,32 @@ def _count_list(body: Any) -> int:
     return len([row for row in body if isinstance(row, dict)])
 
 
+def _mark_decimal(body: Any) -> Decimal:
+    if not isinstance(body, dict) or "markPrice" not in body:
+        raise QuickReadError(reason_th("READ_FAIL_CLOSED"))
+    return _required_decimal(body.get("markPrice"))
+
+
+def _required_decimal(raw: object) -> Decimal:
+    if raw is None or raw == "":
+        raise QuickReadError(reason_th("READ_FAIL_CLOSED"))
+    try:
+        number = Decimal(str(raw))
+    except (InvalidOperation, ValueError):
+        raise QuickReadError(reason_th("READ_FAIL_CLOSED")) from None
+    if not number.is_finite():
+        raise QuickReadError(reason_th("READ_FAIL_CLOSED"))
+    return number
+
+
 def _count_open(body: Any) -> int:
     if not isinstance(body, list):
-        return 0
+        raise QuickReadError(reason_th("READ_FAIL_CLOSED"))
     count = 0
     for row in body:
-        if not isinstance(row, dict):
-            continue
-        try:
-            amount = Decimal(str(row.get("positionAmt") or "0"))
-        except Exception:  # noqa: BLE001
-            continue
+        if not isinstance(row, dict) or "positionAmt" not in row:
+            raise QuickReadError(reason_th("READ_FAIL_CLOSED"))
+        amount = _required_decimal(row.get("positionAmt"))
         if amount != 0:
             count += 1
     return count

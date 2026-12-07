@@ -31,6 +31,8 @@ _INT_KEYS = (
     "quick_probe_limit_dev_pct",
     "quick_ratelimit_refresh_min",
     "quick_dispatch_valid_ms",
+    "quick_protect_stale_exinfo_max_min",
+    "quick_protect_stale_clock_max_min",
 )
 
 _TRANSPORT_INVARIANT = (
@@ -53,6 +55,8 @@ class TransportSettings:
     probe_limit_dev_pct: int
     ratelimit_refresh_min: int
     dispatch_valid_ms: int
+    protect_stale_exinfo_max_min: int
+    protect_stale_clock_max_min: int
     reject_codes: tuple[int, ...]
 
 
@@ -95,6 +99,8 @@ def build_transport_settings(overrides: Mapping[str, str] | None = None) -> Tran
         probe_limit_dev_pct=_strict_int("quick_probe_limit_dev_pct", raw),
         ratelimit_refresh_min=_strict_int("quick_ratelimit_refresh_min", raw),
         dispatch_valid_ms=_strict_int("quick_dispatch_valid_ms", raw),
+        protect_stale_exinfo_max_min=_strict_int("quick_protect_stale_exinfo_max_min", raw),
+        protect_stale_clock_max_min=_strict_int("quick_protect_stale_clock_max_min", raw),
         reject_codes=_strict_codes(raw),
     )
     return require_transport_invariant(settings)

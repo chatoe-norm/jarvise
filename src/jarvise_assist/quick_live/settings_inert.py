@@ -565,6 +565,30 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
             "A missing or garbled value uses the default."
         ),
     ),
+    InertSetting(
+        key="quick_protect_stale_exinfo_max_min",
+        alias="qpexinfo",
+        default=1440,
+        minimum=60,
+        maximum=10080,
+        help=(
+            "Minutes a protective, close, or cancel leg may keep using a cached exchangeInfo "
+            "after a refresh fails. An entry stays on a fresh cache. "
+            "A missing or garbled value uses the default."
+        ),
+    ),
+    InertSetting(
+        key="quick_protect_stale_clock_max_min",
+        alias="qpclock",
+        default=60,
+        minimum=10,
+        maximum=1440,
+        help=(
+            "Minutes a protective, close, or cancel leg may keep using a clock estimate "
+            "after a time refresh fails. An entry never signs with a stale offset. "
+            "A missing or garbled value uses the default."
+        ),
+    ),
 )
 
 

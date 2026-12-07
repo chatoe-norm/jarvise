@@ -18,6 +18,7 @@ No network call runs inside a ledger ``BEGIN IMMEDIATE``.
 
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 import time
@@ -34,6 +35,7 @@ from jarvise_assist.quick_live.errors import (
     CLOCK,
     RATE_COOLDOWN,
     READ_FAIL_CLOSED,
+    UNKNOWN,
     Phase,
     binance_code,
     classify_exchange_error,
@@ -41,16 +43,22 @@ from jarvise_assist.quick_live.errors import (
     reason_th,
 )
 from jarvise_assist.quick_live.fence import OutcomeView
+from jarvise_assist.quick_live.identity import key_fingerprint
 from jarvise_assist.quick_live.ledger import (
     AlertHook,
+    LedgerResult,
     RateWindow,
     assert_no_ledger_io,
+    exchange_limit_until_ms,
     rate_block_reason,
     record_rate_observation,
 )
+from jarvise_assist.quick_live.settings_inert import inert_int
 from jarvise_assist.quick_live.transport_settings import TransportSettings, resolve_transport_settings
-from jarvise_assist.venue_window import BlockedWrite, gate_signed_write
+from jarvise_assist.venue_window import PROBE_NAME, BlockedWrite, gate_signed_write
 from jarvise_exchange.binance_spot import BinanceAuth, signature_for_query
+
+logger = logging.getLogger(__name__)
 
 # Unit conversions, not policy thresholds.
 _MS_PER_S = 1000
@@ -70,6 +78,16 @@ NO_CLOCK_ENTRY = "ยังไม่มีเวลาตลาด — ไม่
 NO_CLOCK_SEND = "ยังไม่มีเวลาตลาด — ไม่ส่งคำสั่ง"
 SKEW_ENTRY = "นาฬิกาคลาดเกินเกณฑ์ — ไม่เปิดไม้ใหม่"
 SYMBOL_REQUIRED = "ต้องระบุสัญลักษณ์ — ไม่ได้อ่านทั้งบัญชี"
+PROBE_ALLOW_REFUSED = "โพรบใช้ได้เฉพาะเดโม — ไม่ส่งคำสั่ง"
+ALLOW_VENUE_REFUSED = "บัญชีของคำสั่งไม่ตรงกับช่องทาง — ไม่ส่งคำสั่ง"
+STALE_EXINFO_ALERT = "ข้อมูลสัญญาเก่า — ใช้ค่าที่จำไว้เพื่อปกป้องหรือปิดไม้"
+STALE_CLOCK_ALERT = "เวลาตลาดเก่า — ใช้ค่าที่จำไว้เพื่อปกป้องหรือปิดไม้"
+
+# Demo futures host. The same literal as ``execute.DEMO_FAPI_BASE``. The
+# transport does not import the Main trade client.
+DEMO_FAPI_BASE = "https://demo-fapi.binance.com"
+_IP_SCOPE_ID = "quick"
+_LIFECYCLE_PATHS = frozenset({"/fapi/v1/leverage", "/fapi/v1/marginType"})
 
 # Same fallback ``SymbolFilters`` uses when PRICE_FILTER is absent.
 _DEFAULT_TICK = Decimal("0.01")
@@ -103,13 +121,19 @@ class QuickReadError(QuickTransportError):
 
 @dataclass(frozen=True)
 class ClockEstimate:
-    """One in-process offset. Not stored. ``synced_mono_ms`` ages it."""
+    """One in-process offset. Not stored. ``synced_mono_ms`` ages it.
+
+    ``synced_wall_ms`` is the wall clock at the sample. The signed timestamp
+    walks forward on the monotonic clock from that pair, so a later wall step
+    does not move it.
+    """
 
     offset_ms: int
     uncertainty_ms: int
     rtt_ms: int
     server_ms: int
     synced_mono_ms: int
+    synced_wall_ms: int
 
 
 @dataclass(frozen=True)
@@ -182,7 +206,26 @@ def clock_offset(
         rtt_ms=rtt,
         server_ms=server_ms,
         synced_mono_ms=t_recv_mono,
+        synced_wall_ms=t_recv_wall,
     )
+
+
+def _mono_elapsed(estimate: ClockEstimate, mono_now: int) -> int:
+    elapsed = mono_now - estimate.synced_mono_ms
+    if elapsed < 0:
+        return 0
+    return elapsed
+
+
+def signing_timestamp_ms(estimate: ClockEstimate, mono_now: int) -> int:
+    """Exchange timestamp anchored to the sync sample, not the current wall clock."""
+    return estimate.synced_wall_ms + _mono_elapsed(estimate, mono_now) + estimate.offset_ms
+
+
+def wall_step_ms(estimate: ClockEstimate, *, wall_now: int, mono_now: int) -> int:
+    """How far the wall clock has moved from the monotonic elapsed since sync."""
+    expected = estimate.synced_wall_ms + _mono_elapsed(estimate, mono_now)
+    return abs(wall_now - expected)
 
 
 def entry_clock_ok(estimate: ClockEstimate | None, settings: TransportSettings) -> bool | str:
@@ -377,18 +420,19 @@ def windows_from_headers(
 ) -> tuple[RateWindow, ...]:
     """Build rate windows from ``X-MBX-USED-WEIGHT-*`` and ``X-MBX-ORDER-COUNT-*``.
 
-    A missing cached limit uses the header used count when that count is
-    positive, so a 429 still has a window to attach. No policy limit is invented.
+    A header whose exchange limit is not cached yet is skipped. No limit is
+    invented from the used count. A cooldown or ban with no header window is
+    recorded separately and does not use this function.
     """
     found: list[RateWindow] = []
     for key, value in headers.items():
         name = key.upper()
         if name.startswith("X-MBX-USED-WEIGHT-"):
             suffix = name.removeprefix("X-MBX-USED-WEIGHT-")
-            scope, scope_id, kind = "ip", "quick", "ip_weight"
+            scope, scope_id, kind = "ip", _IP_SCOPE_ID, "ip_weight"
         elif name.startswith("X-MBX-ORDER-COUNT-"):
             suffix = name.removeprefix("X-MBX-ORDER-COUNT-")
-            scope, scope_id, kind = "account", account_fp or "quick", "account_orders"
+            scope, scope_id, kind = "account", account_fp or _IP_SCOPE_ID, "account_orders"
         else:
             continue
         interval = _interval_from_header(suffix)
@@ -396,12 +440,44 @@ def windows_from_headers(
         if interval is None or used is None:
             continue
         limit_value = _match_limit(limits, kind, interval)
-        if limit_value is None and used > 0:
-            limit_value = used
         if limit_value is None or limit_value <= 0:
             continue
         found.append(RateWindow(scope, scope_id, kind, interval, limit_value, used, cost=0))
     return tuple(found)
+
+
+def checked_allow(
+    allow: BlockedWrite,
+    *,
+    base_url: str,
+    venue: str,
+    trade_key: str | None,
+    read_key: str | None,
+) -> BlockedWrite | str:
+    """Refuse a probe allow off the demo host, and a venue that is not ours.
+
+    Trade and read fingerprints are taken from this transport's keys. The
+    caller's copies are not trusted. A refusal is Thai text.
+    """
+    if allow.venue is not None and allow.venue != venue:
+        return ALLOW_VENUE_REFUSED
+    if allow.probe == PROBE_NAME and (base_url != DEMO_FAPI_BASE or venue != "demo"):
+        return PROBE_ALLOW_REFUSED
+    trade_fp = allow.trade_key_fp
+    read_fp = allow.read_key_fp
+    if trade_key is not None:
+        trade_fp = key_fingerprint(venue, trade_key)
+    if read_key is not None:
+        read_fp = key_fingerprint(venue, read_key)
+    return BlockedWrite(
+        origin=allow.origin,
+        venue=allow.venue,
+        trade_key_fp=trade_fp,
+        read_key_fp=read_fp,
+        expected_trade_fp=allow.expected_trade_fp,
+        expected_read_fp=allow.expected_read_fp,
+        probe=allow.probe,
+    )
 
 
 def _rate_category(token: str) -> tuple[str, str]:
@@ -412,32 +488,55 @@ def _rate_category(token: str) -> tuple[str, str]:
     return READ_FAIL_CLOSED, reason_th(READ_FAIL_CLOSED)
 
 
+def _explicit_status(body: Mapping[str, Any]) -> str | None:
+    raw = body.get("status")
+    if type(raw) is str and raw.strip() != "":
+        return raw.strip().upper()
+    return None
+
+
+def _id_echo(body: Mapping[str, Any]) -> bool:
+    """True when the body echoes a positive ``orderId`` or ``algoId``."""
+    for key in ("orderId", "algoId"):
+        raw = body.get(key)
+        if type(raw) is int and raw > 0:
+            return True
+        if type(raw) is str and raw.strip().isdigit() and int(raw.strip()) > 0:
+            return True
+    return False
+
+
 def success_view(method: str, path: str, body: Any, http_status: int | None) -> OutcomeView:
     """Map an accepted body to a fence view.
 
-    A resting order or algo without ``status`` stays ``NEW``. Leverage and
-    margin have no order lifecycle, so an accepted call is terminal.
-    A cancel without ``status`` is ``CANCELED``.
+    A body that is not a dict is not an acknowledgement. The caller queries
+    by client id and the fence keeps the attempt unknown. ``NEW`` needs an
+    echoed id or an explicit status. A cancel needs a status or an id echo.
+    Leverage and margin are accepted only when the body is a dict.
     """
-    status = None
-    if isinstance(body, dict):
-        raw = body.get("status")
-        if type(raw) is str and raw.strip() != "":
-            status = raw.strip().upper()
+    if not isinstance(body, dict):
+        return OutcomeView(transport="lost", http_status=http_status)
+    status = _explicit_status(body)
     if status is not None:
         return OutcomeView(status=status, http_status=http_status)
-    if method.upper() == "DELETE":
-        return OutcomeView(status="CANCELED", http_status=http_status)
-    if path in {"/fapi/v1/leverage", "/fapi/v1/marginType"}:
+    if path in _LIFECYCLE_PATHS:
         return OutcomeView(status="FILLED", http_status=http_status)
-    return OutcomeView(status="NEW", http_status=http_status)
+    if method.upper() == "DELETE":
+        if _id_echo(body):
+            return OutcomeView(status="CANCELED", http_status=http_status)
+        return OutcomeView(transport="lost", http_status=http_status)
+    if _id_echo(body):
+        return OutcomeView(status="NEW", http_status=http_status)
+    return OutcomeView(transport="lost", http_status=http_status)
 
 
 def _outcome_view(method: str, path: str, result: HttpResult, category: str | None) -> OutcomeView:
     if category is None:
         return success_view(method, path, result.body, result.http_status)
-    if category in {"TERMINAL_REJECT", "STOP_WOULD_TRIGGER", "REDUCE_ONLY_REJECTED"}:
+    if category == "TERMINAL_REJECT":
         return OutcomeView(status="REJECTED", code=result.code, http_status=result.http_status)
+    if category in {"STOP_WOULD_TRIGGER", "REDUCE_ONLY_REJECTED"}:
+        return OutcomeView(code=result.code, http_status=result.http_status)
     if result.transport == "timeout":
         return OutcomeView(transport="timeout", code=result.code, http_status=result.http_status)
     if result.transport == "connect":
@@ -489,9 +588,11 @@ class QuickTransport:
         self._mono = mono_ms if mono_ms is not None else _mono_clock
         self._alert = alert
         self._estimate: ClockEstimate | None = None
+        self._last_clock: ClockEstimate | None = None
         self._info: _Snapshot | None = None
         self._info_mono: int | None = None
         self._force_used = False
+        self._local_hold: tuple[str, int] | None = None
 
     def wall_ms(self) -> int:
         return self._wall()
@@ -505,6 +606,9 @@ class QuickTransport:
 
     def rate_refusal(self) -> str | None:
         """``rate_ban``, ``rate_cooldown``, or ``rate_state``. None when a send may proceed."""
+        local = self._local_refusal()
+        if local is not None:
+            return local
         if self._conn is None:
             return "rate_state"
         try:
@@ -513,29 +617,71 @@ class QuickTransport:
             return "rate_state"
         return reason
 
-    def ensure_clock(self, *, force: bool = False) -> ClockEstimate | None:
-        """Return the estimate, refreshing it when it is missing, stale, or forced.
+    def timestamp_ms(self, estimate: ClockEstimate) -> int:
+        """Signed timestamp for ``estimate`` at the current monotonic time."""
+        return signing_timestamp_ms(estimate, self.mono_ms())
 
-        Age is monotonic. A failed refresh does not keep a stale estimate and
-        does not sign with the local clock alone.
+    def _clock_ttl_ms(self) -> int:
+        return self.settings.time_sync_min * _S_PER_MIN * _MS_PER_S
+
+    def _clock_within_ttl(self, estimate: ClockEstimate) -> bool:
+        return self.mono_ms() - estimate.synced_mono_ms < self._clock_ttl_ms()
+
+    def _clock_stepped(self, estimate: ClockEstimate) -> bool:
+        step = wall_step_ms(estimate, wall_now=self.wall_ms(), mono_now=self.mono_ms())
+        return step > self.settings.max_clock_skew_ms
+
+    def ensure_clock(self, *, force: bool = False, allow_stale: bool = False) -> ClockEstimate | None:
+        """Return the estimate, refreshing it when it is missing, stale, stepped, or forced.
+
+        Age is monotonic. A failed refresh past the TTL drops the fresh estimate
+        so an entry cannot sign with it. A protective leg may still use the last
+        sample while it is inside ``quick_protect_stale_clock_max_min``. A wall
+        step larger than ``quick_max_clock_skew_ms`` forces a resync.
         """
-        now = self.mono_ms()
-        ttl = self.settings.time_sync_min * _S_PER_MIN * _MS_PER_S
-        if not force and self._estimate is not None and now - self._estimate.synced_mono_ms < ttl:
+        now_fresh = (
+            self._estimate is not None
+            and self._clock_within_ttl(self._estimate)
+            and not self._clock_stepped(self._estimate)
+        )
+        if not force and now_fresh:
             return self._estimate
+        if self.rate_refusal() is not None:
+            if now_fresh and self._estimate is not None:
+                return self._estimate
+            if allow_stale:
+                return self._stale_clock()
+            return None
         fetched = self._fetch_time()
         if fetched is None:
-            if force or self._estimate is None:
-                self._estimate = None
+            if self._estimate is not None:
+                self._last_clock = self._estimate
+            self._estimate = None
+            if allow_stale:
+                return self._stale_clock()
             return None
         self._estimate = fetched
+        self._last_clock = fetched
         return fetched
 
-    def ensure_exchange_info(self, *, force: bool = False) -> _Snapshot:
+    def _stale_clock(self) -> ClockEstimate | None:
+        stale = self._last_clock
+        if stale is None:
+            return None
+        max_ms = self.settings.protect_stale_clock_max_min * _S_PER_MIN * _MS_PER_S
+        if self.mono_ms() - stale.synced_mono_ms > max_ms:
+            return None
+        self._alert_protect(STALE_CLOCK_ALERT, "clock")
+        return stale
+
+    def ensure_exchange_info(self, *, force: bool = False, allow_stale: bool = False) -> _Snapshot:
         """Refresh rate limits and filters together.
 
         A forced refresh while the cache is still inside its TTL runs at most
         once. The next force waits until the TTL passes or the cache is stale.
+        After the TTL, a failed or non-dict body is not treated as fresh. A
+        protective leg may keep the previous cache inside
+        ``quick_protect_stale_exinfo_max_min``. An entry fails closed.
         """
         now = self.mono_ms()
         ttl = self.settings.ratelimit_refresh_min * _S_PER_MIN * _MS_PER_S
@@ -545,16 +691,32 @@ class QuickTransport:
             return self._info
         if fresh and force:
             self._force_used = True
-        body = self._public_json("/fapi/v1/exchangeInfo")
+        try:
+            body = self._public_json("/fapi/v1/exchangeInfo")
+        except QuickReadError:
+            return self._info_after_failure(fresh=fresh, allow_stale=allow_stale)
         if not isinstance(body, dict):
-            if self._info is None:
-                raise QuickReadError(reason_th(READ_FAIL_CLOSED))
-            return self._info
+            return self._info_after_failure(fresh=fresh, allow_stale=allow_stale)
         self._info = parse_exchange_info(body)
         self._info_mono = self.mono_ms()
         if not (fresh and force):
             self._force_used = False
         return self._info
+
+    def _info_after_failure(self, *, fresh: bool, allow_stale: bool) -> _Snapshot:
+        if fresh and self._info is not None:
+            return self._info
+        if allow_stale and self._info is not None and self._info_mono is not None:
+            max_ms = self.settings.protect_stale_exinfo_max_min * _S_PER_MIN * _MS_PER_S
+            if self.mono_ms() - self._info_mono <= max_ms:
+                self._alert_protect(STALE_EXINFO_ALERT, "exchangeInfo")
+                return self._info
+        raise QuickReadError(reason_th(READ_FAIL_CLOSED))
+
+    def _alert_protect(self, text: str, op: str) -> None:
+        logger.warning("%s", text)
+        if self._alert is not None:
+            self._alert("protect_stale", {"op": op, "reason": text})
 
     def symbol_limits(self, symbol: str) -> SymbolLimits:
         snapshot = self.ensure_exchange_info()
@@ -580,7 +742,7 @@ class QuickTransport:
         signed = sign_form(
             auth,
             pairs,
-            timestamp_ms=self.wall_ms() + estimate.offset_ms,
+            timestamp_ms=self.timestamp_ms(estimate),
             recv_window_ms=self.settings.recv_window_ms,
         )
         result = self._request(
@@ -590,6 +752,11 @@ class QuickTransport:
             timeout_s=self.settings.http_timeout_s,
             headers=_api_headers(auth),
         )
+        if not result.handed_off:
+            blocked = self._rate_error()
+            if blocked is not None:
+                raise blocked
+            raise QuickReadError(reason_th(READ_FAIL_CLOSED))
         decision = self._decision(result, phase="read")
         if decision is None:
             return result.body
@@ -626,7 +793,22 @@ class QuickTransport:
                 reason_th=text,
                 refused=blocked,
             )
-        refusal = gate_signed_write(method, path, gate_params, allow=allow)
+        checked = checked_allow(
+            allow,
+            base_url=self.base_url,
+            venue=self.venue,
+            trade_key=auth.api_key,
+            read_key=None if read_auth is None else read_auth.api_key,
+        )
+        if isinstance(checked, str):
+            return SignedDelivery(
+                False,
+                OutcomeView(),
+                decision_category="venue_window",
+                reason_th=checked,
+                refused=checked,
+            )
+        refusal = gate_signed_write(method, path, gate_params, allow=checked)
         if refusal is not None:
             return SignedDelivery(
                 False,
@@ -641,26 +823,41 @@ class QuickTransport:
             query=signed,
             timeout_s=self.settings.write_timeout_s,
             headers=_api_headers(auth),
+            total_ms=self.settings.write_timeout_s * _MS_PER_S,
         )
+        if not result.handed_off:
+            token = self.rate_refusal() or "rate_state"
+            category, text = _rate_category(token)
+            return SignedDelivery(
+                False,
+                OutcomeView(),
+                decision_category=category,
+                reason_th=text,
+                refused=token,
+            )
         decision = self._decision(result, phase="write_after_send")
         if decision is not None and decision.refresh_filters:
             self._refresh_filters()
         if decision is not None and decision.category == CLOCK:
             self.ensure_clock(force=True)
-        if (
-            decision is not None
-            and decision.query_after
-            and query_path is not None
-            and query_pairs is not None
-            and read_auth is not None
-        ):
+        lost_body = (
+            decision is None
+            and success_view(method, path, result.body, result.http_status).transport == "lost"
+        )
+        wants_query = lost_body or (decision is not None and decision.query_after)
+        if wants_query and query_path is not None and query_pairs is not None and read_auth is not None:
             queried = self._query(read_auth, query_path, query_pairs)
             if queried is not None and self._decision(queried, phase="read") is None:
+                viewed = success_view("GET", query_path, queried.body, queried.http_status)
+                if viewed.transport != "lost":
+                    return SignedDelivery(True, viewed, body=queried.body, decision_category=None)
+            if lost_body:
                 return SignedDelivery(
                     True,
-                    success_view("GET", query_path, queried.body, queried.http_status),
-                    body=queried.body,
-                    decision_category=None,
+                    OutcomeView(transport="lost", http_status=result.http_status, code=result.code),
+                    body=result.body,
+                    decision_category=UNKNOWN,
+                    reason_th=reason_th(UNKNOWN),
                 )
             if queried is not None:
                 result = queried
@@ -682,7 +879,7 @@ class QuickTransport:
 
     def _query(self, auth: BinanceAuth, path: str, pairs: list[tuple[str, str]]) -> HttpResult | None:
         estimate = self._estimate
-        if estimate is None:
+        if estimate is None or not self._clock_within_ttl(estimate) or self._clock_stepped(estimate):
             return None
         blocked = self.rate_refusal()
         if blocked is not None:
@@ -690,7 +887,7 @@ class QuickTransport:
         signed = sign_form(
             auth,
             pairs,
-            timestamp_ms=self.wall_ms() + estimate.offset_ms,
+            timestamp_ms=self.timestamp_ms(estimate),
             recv_window_ms=self.settings.recv_window_ms,
         )
         return self._request(
@@ -765,43 +962,111 @@ class QuickTransport:
         query: bytes | None,
         timeout_s: int,
         headers: dict[str, str] | None,
+        total_ms: int | None = None,
     ) -> HttpResult:
-        assert_no_ledger_io("quick_transport_send")
+        assert_no_ledger_io("quick_transport_send", self._conn)
+        if self.rate_refusal() is not None:
+            return HttpResult(handed_off=False)
         url = _join(self.base_url, path, query)
+        started = self.mono_ms()
         try:
-            response = self._client.request(method, url, headers=headers, timeout=float(timeout_s))
+            response = self._client.request(method, url, headers=headers, timeout=_phase_timeout(timeout_s))
         except httpx.TimeoutException:
             return HttpResult(handed_off=True, transport="timeout")
         except httpx.RequestError:
             return HttpResult(handed_off=True, transport="connect")
         body = _json_body(response)
         self._observe(response, body)
+        over = total_ms is not None and self.mono_ms() - started > total_ms
         return HttpResult(
             handed_off=True,
             http_status=response.status_code,
             body=body,
             code=binance_code(body),
+            transport="timeout" if over else None,
         )
 
+    def _fallback_weight_window(self) -> RateWindow:
+        """1-minute IP weight window used when a limit reply has no header window."""
+        limit: int | None = None
+        if self._info is not None:
+            for item in self._info.limits:
+                if item.kind == _WEIGHT and item.interval_s == _S_PER_MIN:
+                    limit = item.limit_value
+                    break
+        return RateWindow("ip", _IP_SCOPE_ID, "ip_weight", _S_PER_MIN, limit, 0)
+
+    def _arm_local_hold(self, *, banned: bool, retry_after_s: int | None, window: RateWindow) -> None:
+        try:
+            until = exchange_limit_until_ms(
+                self._conn,
+                venue=self.venue,
+                now_ms=self.wall_ms(),
+                window=window,
+                ban=banned,
+                retry_after_s=retry_after_s,
+            )
+        except (sqlite3.Error, ValueError):
+            seconds = inert_int("quick_ban_default_s" if banned else "quick_backoff_s")
+            until = self.wall_ms() + seconds * _MS_PER_S
+        kind = "rate_ban" if banned else "rate_cooldown"
+        current = self._local_hold
+        if current is not None and self.wall_ms() < current[1]:
+            if current[0] == "rate_ban":
+                kind = "rate_ban"
+            if current[1] > until:
+                until = current[1]
+        self._local_hold = (kind, until)
+
+    def _local_refusal(self) -> str | None:
+        hold = self._local_hold
+        if hold is None:
+            return None
+        if self.wall_ms() >= hold[1]:
+            self._local_hold = None
+            return None
+        return hold[0]
+
     def _observe(self, response: httpx.Response, body: Any) -> None:
-        if self._conn is None:
-            return
         code = binance_code(body)
-        limited = response.status_code in {_HTTP_BAN, _HTTP_TOO_MANY} or code == _TOO_MANY
+        banned = response.status_code == _HTTP_BAN
+        limited = banned or response.status_code == _HTTP_TOO_MANY or code == _TOO_MANY
         limits = () if self._info is None else self._info.limits
         windows = windows_from_headers(response.headers, limits=limits, account_fp=self.account_fp)
+        if limited and not windows:
+            windows = (self._fallback_weight_window(),)
+        retry_after_s = _retry_after(response.headers.get("Retry-After"))
+        if self._conn is None:
+            if limited:
+                self._arm_local_hold(banned=banned, retry_after_s=retry_after_s, window=windows[0])
+            return
         if not windows and not limited:
             return
-        record_rate_observation(
-            self._conn,
-            venue=self.venue,
-            now_ms=self.wall_ms(),
-            windows=windows,
-            http_status=response.status_code,
-            code=code,
-            retry_after_s=_retry_after(response.headers.get("Retry-After")),
-            alert=self._alert,
-        )
+        try:
+            result = record_rate_observation(
+                self._conn,
+                venue=self.venue,
+                now_ms=self.wall_ms(),
+                windows=windows,
+                http_status=response.status_code,
+                code=code,
+                retry_after_s=retry_after_s,
+                alert=self._alert,
+            )
+        except sqlite3.Error:
+            result = LedgerResult(False, "db_failed")
+        if not limited:
+            return
+        if result.ok:
+            self._local_hold = None
+            return
+        self._arm_local_hold(banned=banned, retry_after_s=retry_after_s, window=windows[0])
+
+
+def _phase_timeout(seconds: int) -> httpx.Timeout:
+    """One budget on every httpx phase. Writes also check the monotonic total."""
+    value = float(seconds)
+    return httpx.Timeout(connect=value, read=value, write=value, pool=value)
 
 
 def _join(base_url: str, path: str, query: bytes | None) -> str:

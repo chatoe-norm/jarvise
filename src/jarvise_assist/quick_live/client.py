@@ -10,13 +10,13 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import urlencode
 
 from jarvise_assist.futures import FuturesPosition, SymbolFilters
 from jarvise_assist.quick_live.errors import BANNED, NOT_SENT, RATE_COOLDOWN, UNKNOWN, reason_th
-from jarvise_assist.quick_live.fence import ENTRY_LEGS, OutcomeView
+from jarvise_assist.quick_live.fence import ENTRY_LEGS, PROTECT_STALE_LEGS, OutcomeView
 from jarvise_assist.quick_live.repo import (
     CLIENT_ID_MAX,
     AttemptSpec,
@@ -25,10 +25,12 @@ from jarvise_assist.quick_live.repo import (
 )
 from jarvise_assist.quick_live.transport import (
     SYMBOL_REQUIRED,
+    ClockEstimate,
     QuickReadError,
     QuickTransport,
     QuickTransportError,
     SignedDelivery,
+    checked_allow,
     entry_clock_ok,
     plain_decimal,
     sign_form,
@@ -179,14 +181,14 @@ class PaperAdapter:
 class DispatchContext:
     """One fenced write. There is no send without this context.
 
-    ``after_persist`` runs after the immutable dispatch row is stored and
+    ``_after_persist`` runs after the immutable dispatch row is stored and
     before the lease is checked again. Tests use it to drop the lease or to
     move the monotonic clock. It must not open a socket.
     """
 
     spec: AttemptSpec
     allow: BlockedWrite
-    after_persist: Callable[[], None] | None = None
+    _after_persist: Callable[[], None] | None = None
 
 
 class UnfencedWrite(Exception):
@@ -218,7 +220,11 @@ class BinanceAdapter:
         body = self._read_json("/fapi/v3/positionRisk", [("symbol", name)])
         if not isinstance(body, list):
             raise QuickReadError(reason_th("READ_FAIL_CLOSED"))
-        return [_position(row) for row in body if _open_amount(row) != 0]
+        found: list[FuturesPosition] = []
+        for row in body:
+            if _open_amount(row) != 0:
+                found.append(_position(row))
+        return found
 
     def open_orders(self, *, symbol: str | None = None, strict: bool = False) -> list[dict[str, Any]]:
         del strict
@@ -251,9 +257,9 @@ class BinanceAdapter:
 
     def mark_price(self, symbol: str) -> Decimal:
         body = self._read_json("/fapi/v1/premiumIndex", [("symbol", _required_symbol(symbol))])
-        if not isinstance(body, dict):
+        if not isinstance(body, dict) or "markPrice" not in body:
             raise QuickReadError(reason_th("READ_FAIL_CLOSED"))
-        return Decimal(str(body.get("markPrice") or "0"))
+        return _required_decimal(body.get("markPrice"))
 
     def symbol_filters(self, symbol: str) -> SymbolFilters:
         limits = self._transport.symbol_limits(_required_symbol(symbol))
@@ -453,11 +459,8 @@ class BinanceAdapter:
             raise QuickTransportError(
                 "client_id", sent=False, reason_th=reason_th(NOT_SENT), category=NOT_SENT
             )
-        self._before_send(method, path, pairs, dispatch)
-        estimate = self._transport.estimate
-        if estimate is None:
-            raise QuickTransportError("clock", sent=False, reason_th=reason_th(NOT_SENT), category=NOT_SENT)
-        signed_ts = self._transport.wall_ms() + estimate.offset_ms
+        estimate = self._before_send(method, path, pairs, dispatch)
+        signed_ts = self._transport.timestamp_ms(estimate)
         recv_window = self._transport.settings.write_recv_window_ms
         box: dict[str, SignedDelivery] = {}
 
@@ -505,7 +508,7 @@ class BinanceAdapter:
             recv_window_ms=recv_window,
             wall_ms=self._transport.wall_ms,
             mono_ms=self._transport.mono_ms,
-            on_persisted=dispatch.after_persist,
+            on_persisted=dispatch._after_persist,
         )
         delivery = box.get("delivery")
         if delivery is not None and not delivery.handed_off:
@@ -529,6 +532,13 @@ class BinanceAdapter:
                 reason_th=delivery.reason_th,
                 category=delivery.decision_category,
             )
+        if delivery.view.transport == "lost":
+            raise QuickTransportError(
+                UNKNOWN,
+                sent=True,
+                reason_th=reason_th(UNKNOWN),
+                category=UNKNOWN,
+            )
         return delivery.body
 
     def _before_send(
@@ -537,7 +547,16 @@ class BinanceAdapter:
         path: str,
         pairs: list[tuple[str, str]],
         dispatch: DispatchContext,
-    ) -> None:
+    ) -> ClockEstimate:
+        checked = checked_allow(
+            dispatch.allow,
+            base_url=self._transport.base_url,
+            venue=self._transport.venue,
+            trade_key=self._trade.api_key,
+            read_key=self._read.api_key,
+        )
+        if isinstance(checked, str):
+            raise QuickTransportError("venue_window", sent=False, reason_th=checked, category="venue_window")
         blocked = self._transport.rate_refusal()
         if blocked is not None:
             category = BANNED if blocked == "rate_ban" else RATE_COOLDOWN
@@ -549,10 +568,11 @@ class BinanceAdapter:
                 reason_th=reason_th(category),
                 category=category,
             )
-        refusal = gate_signed_write(method, path, dict(pairs), allow=dispatch.allow)
+        refusal = gate_signed_write(method, path, dict(pairs), allow=checked)
         if refusal is not None:
             raise QuickTransportError("venue_window", sent=False, reason_th=refusal, category="venue_window")
-        estimate = self._transport.ensure_clock()
+        protective = dispatch.spec.leg in PROTECT_STALE_LEGS
+        estimate = self._transport.ensure_clock(allow_stale=protective)
         if estimate is None:
             raise QuickTransportError(
                 "clock",
@@ -564,7 +584,8 @@ class BinanceAdapter:
             clock = entry_clock_ok(estimate, self._transport.settings)
             if isinstance(clock, str):
                 raise QuickTransportError("skew", sent=False, reason_th=clock, category="CLOCK")
-        self._transport.ensure_exchange_info()
+        self._transport.ensure_exchange_info(allow_stale=protective)
+        return estimate
 
 
 def _required_symbol(symbol: str | None) -> str:
@@ -598,26 +619,38 @@ def _dict_body(body: Any) -> dict[str, Any]:
     return body
 
 
-def _open_amount(row: Any) -> Decimal:
-    if not isinstance(row, dict):
-        return Decimal("0")
+def _required_decimal(raw: object) -> Decimal:
+    if raw is None or raw == "":
+        raise _read_fail()
     try:
-        return Decimal(str(row.get("positionAmt") or "0"))
-    except Exception:  # noqa: BLE001
-        return Decimal("0")
+        number = Decimal(str(raw))
+    except (InvalidOperation, ValueError):
+        raise _read_fail() from None
+    if not number.is_finite():
+        raise _read_fail()
+    return number
+
+
+def _open_amount(row: Any) -> Decimal:
+    if not isinstance(row, dict) or "positionAmt" not in row:
+        raise _read_fail()
+    return _required_decimal(row.get("positionAmt"))
 
 
 def _position(row: Any) -> FuturesPosition:
     if not isinstance(row, dict):
         raise _read_fail()
+    for key in ("positionAmt", "entryPrice", "markPrice"):
+        if key not in row:
+            raise _read_fail()
     update_raw = row.get("updateTime")
     update_ms = int(update_raw) if type(update_raw) is int else None
     return FuturesPosition(
         symbol=str(row.get("symbol") or "").upper(),
         position_side=str(row.get("positionSide") or "BOTH").upper(),
-        position_amt=Decimal(str(row.get("positionAmt") or "0")),
-        entry_price=Decimal(str(row.get("entryPrice") or "0")),
-        mark_price=Decimal(str(row.get("markPrice") or "0")),
+        position_amt=_required_decimal(row.get("positionAmt")),
+        entry_price=_required_decimal(row.get("entryPrice")),
+        mark_price=_required_decimal(row.get("markPrice")),
         update_time_ms=update_ms,
     )
 

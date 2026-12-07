@@ -46,8 +46,9 @@ CATEGORIES: tuple[str, ...] = (
 )
 
 # Binance protocol codes. Not settings. Filter codes force one exchangeInfo
-# refresh per TTL window. Terminal reject is still only ``quick_reject_codes``
-# plus the special rows below.
+# refresh per TTL window. The fence marks an attempt terminal only for a
+# status from a query or a code in ``quick_reject_codes``. ``-2021`` and
+# ``-2022`` stay categories for the caller and are not fence-terminal.
 FILTER_CODES: frozenset[int] = frozenset({-1013, -1111, -4014, -4131, -4164})
 _CANCEL_CODES: frozenset[int] = frozenset({-2011, -2013})
 _UNKNOWN_CODES: frozenset[int] = frozenset({-1006, -1007})
@@ -136,12 +137,12 @@ def binance_code(body: object) -> int | None:
 
 
 def is_success(http_status: int | None, code: int | None) -> bool:
-    """True for an accepted HTTP body. A negative Binance code is not success.
+    """True for a 2xx body. A negative Binance code is not success.
 
-    Arrival after ``recvWindow`` does not change this. A late 200 is ingested
-    as the body it is.
+    Redirects are not success. The client does not follow them. Arrival after
+    ``recvWindow`` does not change this. A late 200 is ingested as the body it is.
     """
-    if http_status is None or http_status >= 400 or http_status < _HTTP_OK:
+    if http_status is None or http_status < _HTTP_OK or http_status >= 300:
         return False
     if code is None or code in {0, _ALGO_OK}:
         return True
@@ -199,6 +200,14 @@ def classify_exchange_error(
             refresh_filters=refresh,
         )
     sent = phase == "write_after_send"
+    if sent and http_status is not None and (http_status < _HTTP_OK or http_status >= 300):
+        return _decision(
+            UNKNOWN,
+            code=code,
+            http_status=http_status,
+            refresh_filters=refresh,
+            query_after=True,
+        )
     http_error = http_status is not None and http_status >= 400
     if _ambiguous(http_status=http_status, code=code, transport=transport, not_found=not_found) or (
         sent and http_error
