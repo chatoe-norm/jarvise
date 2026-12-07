@@ -2919,15 +2919,6 @@ BEGIN SELECT RAISE(ABORT, 'fill identity is immutable'); END""",
     """CREATE TRIGGER IF NOT EXISTS assist_quick_fill_no_delete
 BEFORE DELETE ON assist_quick_fill
 BEGIN SELECT RAISE(ABORT, 'fill rows are never deleted'); END""",
-    """CREATE TABLE IF NOT EXISTS assist_quick_bound_position (
-    venue         TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
-    account_fp    TEXT NOT NULL,
-    symbol        TEXT NOT NULL,
-    position_qty  TEXT NOT NULL,
-    version_ms    INTEGER,
-    updated_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (venue, account_fp, symbol)
-)""",
     """CREATE TABLE IF NOT EXISTS assist_quick_parent_mark (
     attempt_id    TEXT NOT NULL,
     algo_id       TEXT NOT NULL,
@@ -2948,8 +2939,8 @@ def _migrate_assist_quick_live_ledger(conn: sqlite3.Connection) -> None:
     """Quick ledger guards and fact tables (migration 52). Additive and idempotent.
 
     Lease no-delete trigger, hidden inert overrides, and the fact store:
-    immutable plans, order refs, and fills, plus the latest bound position and
-    the latest algo-parent mark. ``CREATE ... IF NOT EXISTS`` via
+    immutable plans, order refs, and fills, plus the latest algo-parent mark.
+    ``CREATE ... IF NOT EXISTS`` via
     ``conn.execute`` only. No ``executescript``, no ``ALTER`` of existing
     tables, and no data writes.
     """

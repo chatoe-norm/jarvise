@@ -1660,31 +1660,6 @@ def _attach_children(
         )
 
 
-def _note_bound_position(
-    conn: sqlite3.Connection,
-    *,
-    venue: str,
-    account_fp: str,
-    symbol: str,
-    qty: Decimal,
-    version_ms: int | None,
-    now_ms: int,
-) -> None:
-    """Latest bound quantity for one account and symbol. Replaces the previous row."""
-    conn.execute(
-        """
-        INSERT INTO assist_quick_bound_position (
-            venue, account_fp, symbol, position_qty, version_ms, updated_at_ms
-        ) VALUES (?,?,?,?,?,?)
-        ON CONFLICT(venue, account_fp, symbol) DO UPDATE SET
-            position_qty=excluded.position_qty,
-            version_ms=excluded.version_ms,
-            updated_at_ms=excluded.updated_at_ms
-        """,
-        (venue, account_fp, symbol, _text_amount(qty), version_ms, now_ms),
-    )
-
-
 def _note_watermark(
     conn: sqlite3.Connection,
     *,
@@ -1960,15 +1935,6 @@ def reconcile_symbol_in_tx(
     if not conn.in_transaction:
         raise RuntimeError("reconcile_symbol_in_tx requires an open transaction")
     symbol = bound.symbol
-    _note_bound_position(
-        conn,
-        venue=venue,
-        account_fp=account_fp,
-        symbol=symbol,
-        qty=bound.position_amt,
-        version_ms=bound.version_ms,
-        now_ms=now_ms,
-    )
     _backfill_refs(conn, venue, account_fp, symbol, now_ms)
     for item in children:
         if item[0] == symbol:
