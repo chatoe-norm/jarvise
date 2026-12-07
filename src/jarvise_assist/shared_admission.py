@@ -44,8 +44,6 @@ REASON_MARGIN = "margin_cap"
 _MODES = frozenset({OBSERVE, ENFORCED})
 _VENUES = frozenset({"demo", "live", "paper"})
 _HELD_STATUSES = frozenset({"preview", "confirmed", "unknown", "recovering"})
-_DONE_ATTEMPTS = frozenset({"TERMINAL", "ABORTED", "WRITTEN_OFF"})
-_ENTRY_LEGS = frozenset({"entry", "limit"})
 _RELEASE_REASONS = frozenset(
     {
         "done",
@@ -428,20 +426,18 @@ def quick_inflight(
     """Quick plans that are not yet on the exchange. None when a number cannot be read.
 
     An unbound account contributes zero. An unreadable plan-age setting does
-    not expire untouched plans.
+    not expire untouched plans. Finished plans are filtered in SQL. Plan
+    numbers are parsed only for plans that still count.
     """
     if account_fp == UNBOUND:
         return Inflight.zero()
     ttl_s = read_int_setting(conn, "quick_ledger_plan_no_attempt_ttl_s")
+    ttl_on = 0 if ttl_s is None else 1
+    ttl_ms = 0 if ttl_s is None else ttl_s * 1000
     try:
         plans = conn.execute(
-            """
-            SELECT intent_id, planned_risk_u, planned_margin, planned_algo_slots,
-                   unit_usdt, created_at_ms
-            FROM assist_quick_intent_plan
-            WHERE venue = ? AND account_fp = ?
-            """,
-            (venue, account_fp),
+            _QUICK_INFLIGHT_SQL,
+            (venue, account_fp, ttl_on, int(now_ms), ttl_ms),
         ).fetchall()
     except sqlite3.Error:
         return None
@@ -449,17 +445,17 @@ def quick_inflight(
     margin = Decimal("0")
     algo = 0
     for plan in plans:
-        take = _plan_take(conn, plan, now_ms=now_ms, ttl_s=ttl_s)
-        if take is None:
+        counted = _counted_plan(plan, now_ms=now_ms, ttl_s=ttl_s)
+        if counted is None:
             return None
-        parsed = _plan_amounts(plan)
-        if parsed is None:
-            return None
-        plan_risk, plan_margin, plan_algo = parsed
-        if take[0]:
+        count_risk, count_algo, amounts = counted
+        if amounts is None:
+            continue
+        plan_risk, plan_margin, plan_algo = amounts
+        if count_risk:
             risk += plan_risk
             margin += plan_margin
-        if take[1]:
+        if count_algo:
             algo += plan_algo
     return Inflight(risk_usdt=risk, margin_usdt=margin, algo_slots=algo)
 
@@ -621,61 +617,157 @@ def _book_ideas(count: int, risk: Decimal) -> list[ExistingIdea]:
     return ideas
 
 
-def _plan_take(
-    conn: sqlite3.Connection,
-    plan: sqlite3.Row,
+# Plans that can still be in flight, with one grouped attempt read and one grouped
+# fill read. A clean terminal entry, and an untouched plan past the TTL, stay out.
+_QUICK_INFLIGHT_SQL = """
+WITH candidate AS (
+    SELECT p.intent_id, p.planned_risk_u, p.planned_margin, p.planned_algo_slots,
+           p.unit_usdt, p.created_at_ms
+    FROM assist_quick_intent_plan p
+    WHERE p.venue = ? AND p.account_fp = ?
+    AND NOT (
+        NOT EXISTS (
+            SELECT 1 FROM assist_quick_attempt a WHERE a.intent_id = p.intent_id
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM assist_quick_fill f WHERE f.intent_id = p.intent_id
+        )
+        AND ? = 1
+        AND (? - p.created_at_ms) >= ?
+    )
+    AND NOT (
+        EXISTS (
+            SELECT 1 FROM assist_quick_attempt a WHERE a.intent_id = p.intent_id
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM assist_quick_attempt a
+            WHERE a.intent_id = p.intent_id
+              AND a.state NOT IN ('TERMINAL', 'ABORTED', 'WRITTEN_OFF')
+        )
+        AND EXISTS (
+            SELECT 1 FROM assist_quick_attempt a
+            WHERE a.intent_id = p.intent_id AND a.leg IN ('entry', 'limit')
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM assist_quick_attempt a
+            WHERE a.intent_id = p.intent_id
+              AND a.leg IN ('entry', 'limit')
+              AND a.state <> 'TERMINAL'
+        )
+    )
+)
+SELECT
+    c.intent_id,
+    c.planned_risk_u,
+    c.planned_margin,
+    c.planned_algo_slots,
+    c.unit_usdt,
+    c.created_at_ms,
+    COALESCE(a.n_attempts, 0),
+    COALESCE(a.n_open, 0),
+    COALESCE(a.n_entry, 0),
+    COALESCE(a.n_entry_terminal, 0),
+    COALESCE(f.n_fills, 0),
+    f.entry_qtys
+FROM candidate c
+LEFT JOIN (
+    SELECT intent_id,
+           COUNT(*) AS n_attempts,
+           SUM(
+               CASE
+                   WHEN state NOT IN ('TERMINAL', 'ABORTED', 'WRITTEN_OFF') THEN 1
+                   ELSE 0
+               END
+           ) AS n_open,
+           SUM(CASE WHEN leg IN ('entry', 'limit') THEN 1 ELSE 0 END) AS n_entry,
+           SUM(
+               CASE
+                   WHEN leg IN ('entry', 'limit') AND state = 'TERMINAL' THEN 1
+                   ELSE 0
+               END
+           ) AS n_entry_terminal
+    FROM assist_quick_attempt
+    WHERE intent_id IN (SELECT intent_id FROM candidate)
+    GROUP BY intent_id
+) a ON a.intent_id = c.intent_id
+LEFT JOIN (
+    SELECT intent_id,
+           COUNT(*) AS n_fills,
+           group_concat(
+               CASE WHEN leg IN ('entry', 'limit') THEN qty_signed END,
+               char(31)
+           ) AS entry_qtys
+    FROM assist_quick_fill
+    WHERE intent_id IN (SELECT intent_id FROM candidate)
+    GROUP BY intent_id
+) f ON f.intent_id = c.intent_id
+"""
+
+
+def _counted_plan(
+    plan: Any,
+    *,
+    now_ms: int,
+    ttl_s: int | None,
+) -> tuple[bool, bool, tuple[Decimal, Decimal, int] | None] | None:
+    """(count risk, count algo, amounts). Amounts are None when the plan does not count.
+
+    None for the whole result means the read failed. Plan numbers are parsed
+    only when the plan counts.
+    """
+    take = _take_from_facts(plan, now_ms=now_ms, ttl_s=ttl_s)
+    if take is None:
+        return None
+    if not take[0] and not take[1]:
+        return (False, False, None)
+    amounts = _plan_amounts(plan)
+    if amounts is None:
+        return None
+    return (take[0], take[1], amounts)
+
+
+def _take_from_facts(
+    plan: Any,
     *,
     now_ms: int,
     ttl_s: int | None,
 ) -> tuple[bool, bool] | None:
-    """(count risk and margin, count algo). None on a read or conversion error."""
-    intent_id = str(plan["intent_id"])
-    try:
-        attempts = conn.execute(
-            "SELECT state, leg FROM assist_quick_attempt WHERE intent_id = ?",
-            (intent_id,),
-        ).fetchall()
-        entry_fills = conn.execute(
-            """
-            SELECT qty_signed FROM assist_quick_fill
-            WHERE intent_id = ? AND leg IN ('entry', 'limit')
-            """,
-            (intent_id,),
-        ).fetchall()
-        any_fill = conn.execute(
-            "SELECT 1 FROM assist_quick_fill WHERE intent_id = ? LIMIT 1",
-            (intent_id,),
-        ).fetchone()
-    except sqlite3.Error:
+    """Same classification as the per-plan read. None on a conversion error."""
+    n_attempts = _parse_count(_at(plan, 6))
+    n_open = _parse_count(_at(plan, 7))
+    n_entry = _parse_count(_at(plan, 8))
+    n_entry_terminal = _parse_count(_at(plan, 9))
+    n_fills = _parse_count(_at(plan, 10))
+    entry_qty = _entry_qty(_at(plan, 11))
+    if (
+        n_attempts is None
+        or n_open is None
+        or n_entry is None
+        or n_entry_terminal is None
+        or n_fills is None
+        or entry_qty is None
+    ):
         return None
-    entry_qty = Decimal("0")
-    for fill in entry_fills:
-        qty = _parse_decimal(fill["qty_signed"])
-        if qty is None:
-            return None
-        entry_qty += abs(qty)
-    if not attempts and any_fill is None:
-        created = _parse_int(plan["created_at_ms"])
+    if n_attempts == 0 and n_fills == 0:
+        created = _parse_int(_at(plan, 5))
         if created is None:
             return None
         if ttl_s is not None and now_ms - created >= ttl_s * 1000:
             return (False, False)
         return (True, True)
-    entry_attempts = [row for row in attempts if str(row["leg"]) in _ENTRY_LEGS]
-    entry_terminal = bool(entry_attempts) and all(str(row["state"]) == "TERMINAL" for row in entry_attempts)
+    entry_terminal = n_entry > 0 and n_entry == n_entry_terminal
     if entry_qty > 0 and entry_terminal:
-        pending = any(str(row["state"]) not in _DONE_ATTEMPTS for row in attempts)
-        return (False, pending)
-    if attempts and entry_qty == 0 and all(str(row["state"]) in _DONE_ATTEMPTS for row in attempts):
+        return (False, n_open > 0)
+    if n_attempts > 0 and entry_qty == 0 and n_open == 0:
         return (False, False)
     return (True, True)
 
 
-def _plan_amounts(plan: sqlite3.Row) -> tuple[Decimal, Decimal, int] | None:
-    unit = _parse_decimal(plan["unit_usdt"])
-    planned_risk = _parse_decimal(plan["planned_risk_u"])
-    planned_margin = _parse_decimal(plan["planned_margin"])
-    slots = _parse_int(plan["planned_algo_slots"])
+def _plan_amounts(plan: Any) -> tuple[Decimal, Decimal, int] | None:
+    unit = _parse_decimal(_at(plan, 4))
+    planned_risk = _parse_decimal(_at(plan, 1))
+    planned_margin = _parse_decimal(_at(plan, 2))
+    slots = _parse_int(_at(plan, 3))
     if unit is None or planned_risk is None or planned_margin is None or slots is None:
         return None
     if unit <= 0 or planned_risk <= 0 or planned_margin < 0 or slots < 0:
@@ -715,6 +807,39 @@ def _parse_decimal(raw: object) -> Decimal | None:
     if not value.is_finite():
         return None
     return value
+
+
+def _at(row: Any, index: int) -> Any:
+    try:
+        return row[index]
+    except Exception:  # noqa: BLE001 — a bad row is an unreadable plan
+        return _READ_ERROR
+
+
+def _parse_count(raw: object) -> int | None:
+    if raw is _READ_ERROR:
+        return None
+    if type(raw) is float:
+        if not raw.is_integer():
+            return None
+        return int(raw)
+    return _parse_int(raw)
+
+
+def _entry_qty(raw: object) -> Decimal | None:
+    if raw is _READ_ERROR:
+        return None
+    if raw is None:
+        return Decimal("0")
+    total = Decimal("0")
+    for part in str(raw).split("\x1f"):
+        if part == "":
+            continue
+        qty = _parse_decimal(part)
+        if qty is None:
+            return None
+        total += abs(qty)
+    return total
 
 
 def _parse_int(raw: object) -> int | None:

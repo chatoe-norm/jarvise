@@ -3021,6 +3021,8 @@ BEGIN SELECT RAISE(ABORT, 'shared admission audit is append-only'); END""",
     """CREATE TRIGGER IF NOT EXISTS assist_shared_admission_audit_no_delete
 BEFORE DELETE ON assist_shared_admission_audit
 BEGIN SELECT RAISE(ABORT, 'shared admission audit is append-only'); END""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_fill_intent
+ON assist_quick_fill (intent_id)""",
 )
 
 
@@ -3029,7 +3031,7 @@ def _migrate_assist_shared_reservation(conn: sqlite3.Connection) -> None:
 
     ``CREATE ... IF NOT EXISTS`` via ``conn.execute`` only. No ``executescript``,
     no ``ALTER`` of existing tables, and no data writes. A missing admission
-    setting row means observe.
+    setting row means observe. The fill index is additive on the ledger table.
     """
     for statement in _ASSIST_SHARED_RESERVATION_SQL:
         conn.execute(statement)

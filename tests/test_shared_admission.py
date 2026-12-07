@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
@@ -291,6 +292,13 @@ def test_migration_54_is_idempotent_and_additive(tmp_path: Path) -> None:
         assert schema_version(conn) == 54
         assert conn.execute("SELECT COUNT(*) FROM assist_shared_reservation").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM assist_shared_admission_audit").fetchone()[0] == 0
+        index = conn.execute(
+            """
+            SELECT name FROM sqlite_master
+            WHERE type = 'index' AND name = 'idx_assist_quick_fill_intent'
+            """
+        ).fetchone()
+        assert index is not None
         changes = conn.total_changes
         _migrate_assist_shared_reservation(conn)
         conn.commit()
@@ -985,6 +993,250 @@ def test_quick_plan_classifier_counts_uncertain_rows(tmp_path: Path) -> None:
         assert young is not None and young.risk_usdt == Decimal("10") and young.algo_slots == 4
         unbound = quick_inflight(conn, "demo", "unbound", NOW)
         assert unbound is not None and unbound.algo_slots == 0 and unbound.risk_usdt == Decimal("0")
+    finally:
+        conn.close()
+
+
+def _attempt(
+    conn: sqlite3.Connection,
+    *,
+    attempt_id: str,
+    intent_id: str,
+    fp: str,
+    leg: str,
+    state: str,
+    outcome: str | None,
+    updated_at_ms: int = NOW,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO assist_quick_attempt (
+            attempt_id, intent_id, venue, account_fp, symbol, leg,
+            client_order_id, state, terminal_outcome, created_at_ms, updated_at_ms
+        ) VALUES (?, ?, 'demo', ?, 'ETHUSDT', ?, ?, ?, ?, ?, ?)
+        """,
+        (attempt_id, intent_id, fp, leg, f"cid-{attempt_id}", state, outcome, NOW, updated_at_ms),
+    )
+
+
+def _fill(
+    conn: sqlite3.Connection,
+    *,
+    fp: str,
+    intent_id: str,
+    trade_id: int,
+    qty: str,
+    event_ts_ms: int = NOW,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO assist_quick_fill (
+            venue, account_fp, symbol, trade_id, order_id, qty_signed,
+            event_ts_ms, intent_id, leg, first_seen_at_ms
+        ) VALUES ('demo', ?, 'ETHUSDT', ?, ?, ?, ?, ?, 'entry', ?)
+        """,
+        (fp, trade_id, f"ord-{trade_id}", qty, event_ts_ms, intent_id, event_ts_ms),
+    )
+
+
+def test_quick_inflight_keeps_the_conservative_classes(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "classes.db")
+    try:
+        fp = "fp-demo"
+        with transaction(conn):
+            for intent_id, created in (
+                ("open", NOW),
+                ("filled-pending", NOW),
+                ("filled-done", NOW),
+                ("aborted-flat", NOW),
+                ("aborted-filled", NOW),
+            ):
+                insert_plan_in_tx(
+                    conn,
+                    intent_id=intent_id,
+                    venue="demo",
+                    account_fp=fp,
+                    symbol="ETHUSDT",
+                    side="long",
+                    planned_qty="1",
+                    planned_risk_u="2",
+                    planned_margin="3",
+                    planned_algo_slots=4,
+                    unit_usdt="5",
+                    generation_start_trade_id=0,
+                    now_ms=created,
+                )
+        _attempt(conn, attempt_id="a-open", intent_id="open", fp=fp, leg="entry", state="SENT", outcome=None)
+        _attempt(
+            conn,
+            attempt_id="a-fill",
+            intent_id="filled-pending",
+            fp=fp,
+            leg="entry",
+            state="TERMINAL",
+            outcome="FILLED",
+        )
+        _attempt(
+            conn,
+            attempt_id="a-sl",
+            intent_id="filled-pending",
+            fp=fp,
+            leg="sl",
+            state="RECORDED",
+            outcome=None,
+        )
+        _fill(conn, fp=fp, intent_id="filled-pending", trade_id=1, qty="1")
+        _attempt(
+            conn,
+            attempt_id="a-done",
+            intent_id="filled-done",
+            fp=fp,
+            leg="entry",
+            state="TERMINAL",
+            outcome="FILLED",
+        )
+        _fill(conn, fp=fp, intent_id="filled-done", trade_id=2, qty="nope")
+        _attempt(
+            conn,
+            attempt_id="a-abort",
+            intent_id="aborted-flat",
+            fp=fp,
+            leg="entry",
+            state="ABORTED",
+            outcome=None,
+        )
+        _attempt(
+            conn,
+            attempt_id="a-abort-fill",
+            intent_id="aborted-filled",
+            fp=fp,
+            leg="entry",
+            state="ABORTED",
+            outcome=None,
+        )
+        _fill(conn, fp=fp, intent_id="aborted-filled", trade_id=3, qty="2")
+        conn.commit()
+        counted = quick_inflight(conn, "demo", fp, NOW)
+        # open SENT and aborted-with-fill stay in flight (2 * 5 each). Filled
+        # entry with a pending stop counts algo only. A bad qty on a finished
+        # plan is not read.
+        assert counted is not None
+        assert counted.risk_usdt == Decimal("20")
+        assert counted.algo_slots == 12
+    finally:
+        conn.close()
+
+
+def test_unparsable_counted_plan_fails_and_finished_plans_are_not_parsed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = open_db(tmp_path / "parse.db")
+    try:
+        fp = "fp-demo"
+        with transaction(conn):
+            insert_plan_in_tx(
+                conn,
+                intent_id="young",
+                venue="demo",
+                account_fp=fp,
+                symbol="ETHUSDT",
+                side="long",
+                planned_qty="1",
+                planned_risk_u="2",
+                planned_margin="3",
+                planned_algo_slots=4,
+                unit_usdt="5",
+                generation_start_trade_id=0,
+                now_ms=NOW,
+            )
+            insert_plan_in_tx(
+                conn,
+                intent_id="done-1",
+                venue="demo",
+                account_fp=fp,
+                symbol="ETHUSDT",
+                side="long",
+                planned_qty="1",
+                planned_risk_u="2",
+                planned_margin="3",
+                planned_algo_slots=4,
+                unit_usdt="5",
+                generation_start_trade_id=0,
+                now_ms=NOW,
+            )
+        _attempt(
+            conn,
+            attempt_id="a-done",
+            intent_id="done-1",
+            fp=fp,
+            leg="entry",
+            state="TERMINAL",
+            outcome="FILLED",
+        )
+        conn.commit()
+        seen: list[str] = []
+        real = quick_inflight
+
+        def amounts(plan: Any) -> None:
+            seen.append(str(plan[0]))
+            return None
+
+        monkeypatch.setattr("jarvise_assist.shared_admission._plan_amounts", amounts)
+        assert real(conn, "demo", fp, NOW) is None
+        assert seen == ["young"]
+    finally:
+        conn.close()
+
+
+def test_thousands_of_finished_plans_stay_fast(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "scale.db")
+    try:
+        fp = "fp-scale"
+        with transaction(conn):
+            insert_plan_in_tx(
+                conn,
+                intent_id="young",
+                venue="demo",
+                account_fp=fp,
+                symbol="ETHUSDT",
+                side="long",
+                planned_qty="1",
+                planned_risk_u="2",
+                planned_margin="3",
+                planned_algo_slots=4,
+                unit_usdt="5",
+                generation_start_trade_id=0,
+                now_ms=NOW,
+            )
+        finished = 3000
+        conn.executemany(
+            """
+            INSERT INTO assist_quick_intent_plan (
+                intent_id, venue, account_fp, symbol, side, planned_qty,
+                planned_risk_u, planned_margin, planned_algo_slots, unit_usdt,
+                generation_start_trade_id, created_at_ms
+            ) VALUES (?, 'demo', ?, 'ETHUSDT', 'long', '1', '9', '9', 9, '9', 0, ?)
+            """,
+            [(f"done-{index}", fp, 1) for index in range(finished)],
+        )
+        conn.executemany(
+            """
+            INSERT INTO assist_quick_attempt (
+                attempt_id, intent_id, venue, account_fp, symbol, leg,
+                client_order_id, state, terminal_outcome, created_at_ms, updated_at_ms
+            ) VALUES (?, ?, 'demo', ?, 'ETHUSDT', 'entry', ?, 'TERMINAL', 'FILLED', 1, 1)
+            """,
+            [(f"a-{index}", f"done-{index}", fp, f"cid-{index}") for index in range(finished)],
+        )
+        conn.commit()
+        started = time.perf_counter()
+        first = quick_inflight(conn, "demo", fp, NOW)
+        elapsed = time.perf_counter() - started
+        second = quick_inflight(conn, "demo", fp, NOW)
+        assert first is not None and second is not None
+        assert first.risk_usdt == second.risk_usdt == Decimal("10")
+        assert first.algo_slots == second.algo_slots == 4
+        assert elapsed < 1.0
     finally:
         conn.close()
 
