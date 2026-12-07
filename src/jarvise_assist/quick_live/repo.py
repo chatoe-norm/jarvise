@@ -1495,15 +1495,16 @@ def consume_planned(
     There is no lease or epoch fence. Spec §3.2 keeps this path for the
     reduce-only protective fallback: the PLANNED row was committed with the
     entry, and it may still be sent when a later attempt row cannot be written.
-    The conditional flip is the only gate, so a worker that has lost the lease
-    may flip it.
+    A permanently closed generation refuses the flip before the slot changes,
+    including a risk-reducing leg. Otherwise the conditional flip is the send
+    gate, so a worker that has lost the lease may still flip an open generation.
 
     In this transaction ``decide_leg_send`` runs for the row's leg, including
     ``quick_protective_dup_max``. When the send is allowed, ``planned_used``
     becomes 1 and the state becomes RECORDED together. A missing identity row
     does not undo that flip: ``audit_degraded`` is set when the identity exists,
-    and an event records the gap when it does not. Zero rows, a refused leg, or
-    a failed commit means nothing may be sent.
+    and an event records the gap when it does not. Zero rows, a refused leg, a
+    closed generation, or a failed commit means nothing may be sent.
 
     A consumed ``sl0`` stays ``RECORDED`` when the outcome ingest cannot be
     written, which is the case this fallback exists for. ``sl1`` then stays
@@ -1526,6 +1527,10 @@ def consume_planned(
                 return PlannedFlip(False, "entry_aborted")
             if row is None or str(row["state"]) != "PLANNED" or int(row["planned_used"]) != 0:
                 return PlannedFlip(False, "not_unused")
+            from jarvise_assist.quick_live.ledger import generation_closed
+
+            if generation_closed(conn, str(row["intent_id"])):
+                return PlannedFlip(False, "generation_closed")
             leg = str(row["leg"])
             decision = decide_leg_send(
                 _leg_states(conn, str(row["venue"]), str(row["account_fp"]), str(row["symbol"]), leg),
