@@ -1502,8 +1502,12 @@ def test_recheck_counts_a_main_done_release_inside_the_snapshot_window(
         failed.close()
 
 
+@pytest.mark.parametrize(
+    "reason",
+    ["expired", "cancelled", "stale", "not_found", "declined", "not_sent"],
+)
 def test_snapshot_window_counts_failed_and_ignores_not_sent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
     monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
     failed = open_db(tmp_path / "failed-plus.db")
@@ -1522,7 +1526,7 @@ def test_snapshot_window_counts_failed_and_ignores_not_sent(
         _mode(quiet, "enforced")
         fp = arm(quiet, venue="demo").account_fp
         assert isinstance(fp, str)
-        _release_hold(quiet, fp, when=NOW + 5, reason="not_sent", source_id="gone")
+        _release_hold(quiet, fp, when=NOW + 5, reason=reason, source_id="gone")
         passed = reserve_main_entry(quiet, intent_id="main-new", snap=_snap(), now_ms=NOW)
         assert passed.ok is True
     finally:
@@ -2188,6 +2192,92 @@ def test_tuple_rows_read_admission_without_raising(tmp_path: Path, monkeypatch: 
         assert stored is not None and stored[0] == "new"
     finally:
         conn.close()
+
+
+def test_short_or_non_numeric_held_row_is_unreadable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+
+    class _ShortRows:
+        def __init__(self, rows: list[tuple[object, ...]]) -> None:
+            self._rows = rows
+
+        def fetchall(self) -> list[tuple[object, ...]]:
+            return self._rows
+
+        def fetchone(self) -> tuple[object, ...] | None:
+            return self._rows[0] if self._rows else None
+
+    class _ShortSelect:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        @property
+        def in_transaction(self) -> bool:
+            return self._inner.in_transaction
+
+        def execute(self, sql: str, *args: object, **kwargs: object) -> Any:
+            text = str(sql)
+            if "assist_shared_reservation" in text and "release_reason" in text:
+                return _ShortRows([("held-short",)])
+            return self._inner.execute(sql, *args, **kwargs)  # type: ignore[arg-type]
+
+        def commit(self) -> None:
+            self._inner.commit()
+
+        def rollback(self) -> None:
+            self._inner.rollback()
+
+    short = open_db(tmp_path / "short-row.db")
+    try:
+        _mode(short, "enforced")
+        fp = arm(short, venue="demo").account_fp
+        assert isinstance(fp, str)
+        short.row_factory = None
+        wrapped = _ShortSelect(short)
+        assert held_main(wrapped, "demo", fp, NOW) is None  # type: ignore[arg-type]
+        refused = reserve_main_entry(
+            wrapped,  # type: ignore[arg-type]
+            intent_id="new-short",
+            snap=_snap(),
+            now_ms=NOW,
+            mode="enforced",
+        )
+        assert refused.ok is False and refused.reason == "shared_unavailable"
+        assert short.in_transaction is False
+        stored = short.execute(
+            "SELECT 1 FROM assist_shared_reservation WHERE source_id = 'new-short'"
+        ).fetchone()
+        assert stored is None
+    finally:
+        short.close()
+
+    garbled = open_db(tmp_path / "garbled-risk.db")
+    try:
+        _mode(garbled, "enforced")
+        fp = arm(garbled, venue="demo").account_fp
+        assert isinstance(fp, str)
+        _hold(
+            garbled,
+            venue="demo",
+            account_fp=fp,
+            source_id="bad-risk",
+            created_at_ms=NOW,
+            risk="abc",
+            margin="1",
+            algo=1,
+        )
+        garbled.row_factory = None
+        assert held_main(garbled, "demo", fp, NOW) is None
+        refused = reserve_main_entry(
+            garbled, intent_id="new-garbled", snap=_snap(), now_ms=NOW, mode="enforced"
+        )
+        assert refused.ok is False and refused.reason == "shared_unavailable"
+        stored = garbled.execute(
+            "SELECT source_id FROM assist_shared_reservation WHERE source_id = 'new-garbled'"
+        ).fetchone()
+        assert stored is None
+    finally:
+        garbled.close()
 
 
 def test_release_selects_first_and_writes_only_a_held_row(
