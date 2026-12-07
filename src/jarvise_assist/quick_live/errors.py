@@ -57,6 +57,12 @@ CATEGORIES: tuple[str, ...] = (
 FILTER_CODES: frozenset[int] = frozenset({-1013, -1111, -4014, -4131, -4164})
 _CANCEL_CODES: frozenset[int] = frozenset({-2011, -2013})
 _UNKNOWN_CODES: frozenset[int] = frozenset({-1006, -1007})
+
+# Format limit for a decimal digit string taken from an exchange response.
+# 19 is the number of digits in a signed 64-bit integer (2**63 - 1). It is a
+# parsing bound so ``int`` is not called on a multi-thousand-digit string.
+# It is not a policy number and it does not change any trading limit.
+MAX_DIGIT_CHARS = 19
 _CLOCK = -1021
 _STOP = -2021
 _REDUCE = -2022
@@ -131,7 +137,8 @@ def binance_code(body: object) -> int | None:
     """Binance ``code`` when it is an int or an ASCII integer string.
 
     Booleans and other types are ignored. A non-ASCII digit is not a code,
-    and ``int`` is not called on it.
+    and ``int`` is not called on it. A digit string longer than
+    ``MAX_DIGIT_CHARS`` is unparsable and returns None.
     """
     if not isinstance(body, dict) or "code" not in body:
         return None
@@ -143,7 +150,7 @@ def binance_code(body: object) -> int | None:
     text = raw.strip()
     sign = -1 if text.startswith("-") else 1
     digits = text[1:] if sign < 0 else text
-    if digits == "" or not digits.isascii() or not digits.isdigit():
+    if digits == "" or len(digits) > MAX_DIGIT_CHARS or not digits.isascii() or not digits.isdigit():
         return None
     return sign * int(digits)
 

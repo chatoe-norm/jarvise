@@ -41,6 +41,7 @@ import httpx
 from jarvise_assist.quick_live.errors import (
     BANNED,
     CLOCK,
+    MAX_DIGIT_CHARS,
     RATE_COOLDOWN,
     READ_FAIL_CLOSED,
     UNKNOWN,
@@ -186,6 +187,7 @@ class HttpResult:
     body: Any = None
     code: int | None = None
     transport: str | None = None
+    headers_unparsed: bool = False
 
 
 @dataclass(frozen=True)
@@ -298,7 +300,10 @@ def _interval_from_header(suffix: str) -> int | None:
     match = _HEADER_INTERVAL.fullmatch(suffix)
     if match is None:
         return None
-    count = int(match.group(1))
+    digits = match.group(1)
+    if len(digits) > MAX_DIGIT_CHARS:
+        return None
+    count = int(digits)
     if count <= 0:
         return None
     return count * _HEADER_UNIT_S[match.group(2)]
@@ -308,14 +313,16 @@ def _header_int(raw: str) -> int | None:
     """A non-negative ASCII header integer that fits in SQLite.
 
     Anything else is ignored. A non-ASCII digit raises ``ValueError`` and
-    ``int`` is not called on it.
+    ``int`` is not called on it. A digit string longer than
+    ``MAX_DIGIT_CHARS`` is unparsable and returns None. That constant is a
+    parsing bound, the same width as a signed 64-bit integer, not a policy.
     """
     text = raw.strip()
     if not text.isascii():
         if any(ch.isdigit() for ch in text):
             raise ValueError("non-ascii digits")
         return None
-    if not text.isdigit() or len(text) > len(str(_HEADER_INT_MAX)):
+    if not text.isdigit() or len(text) > MAX_DIGIT_CHARS:
         return None
     value = int(text)
     if value > _HEADER_INT_MAX:
@@ -337,7 +344,7 @@ def _info_interval_s(row: Mapping[str, Any]) -> int | None:
     raw = row.get("intervalNum")
     if type(raw) is str:
         text = raw.strip()
-        if not text.isascii() or not text.isdigit():
+        if not text.isascii() or not text.isdigit() or len(text) > MAX_DIGIT_CHARS:
             return None
         count = int(text)
     elif type(raw) is int:
@@ -534,7 +541,9 @@ def _id_echo(body: Mapping[str, Any]) -> bool:
             return True
         if type(raw) is str:
             text = raw.strip()
-            if text.isascii() and text.isdigit() and int(text) > 0:
+            if len(text) > MAX_DIGIT_CHARS or not text.isascii() or not text.isdigit():
+                continue
+            if int(text) > 0:
                 return True
     return False
 
@@ -849,6 +858,8 @@ class QuickTransport:
             raise QuickReadError(reason_th(READ_FAIL_CLOSED))
         decision = self._decision(result, phase="read")
         if decision is None:
+            if result.headers_unparsed:
+                raise QuickReadError(reason_th(READ_FAIL_CLOSED))
             return result.body
         if decision.category == CLOCK:
             self.ensure_clock(force=True)
@@ -1021,6 +1032,8 @@ class QuickTransport:
             headers=None,
         )
         decision = self._decision(result, phase="read")
+        if decision is None and result.headers_unparsed:
+            raise QuickReadError(reason_th(READ_FAIL_CLOSED))
         if decision is not None:
             raise QuickReadError(decision.reason_th, category=decision.category)
         return result.body
@@ -1066,7 +1079,7 @@ class QuickTransport:
         except httpx.RequestError:
             return HttpResult(handed_off=True, transport="connect")
         body = _json_body(response)
-        self._observe(response, body)
+        unparsed = self._observe(response, body)
         over = total_ms is not None and self.mono_ms() - started > total_ms
         return HttpResult(
             handed_off=True,
@@ -1074,6 +1087,7 @@ class QuickTransport:
             body=body,
             code=binance_code(body),
             transport="timeout" if over else None,
+            headers_unparsed=unparsed,
         )
 
     def _fallback_weight_window(self) -> RateWindow:
@@ -1126,13 +1140,16 @@ class QuickTransport:
         except Exception as exc:
             logger.warning("%s", type(exc).__name__)
 
-    def _observe(self, response: httpx.Response, body: Any) -> None:
-        """Record rate headers. Parsing shares the ledger write's catch.
+    def _observe(self, response: httpx.Response, body: Any) -> bool:
+        """Record rate headers. Returns True when a header could not be parsed.
 
         A non-ASCII digit in a header raises before ``int`` and is caught
         here. On 418, 429, or a parsed ``-1003`` the local hold is still
-        armed. Any other parse failure becomes ``QuickReadError``. A failed
-        record of a normal reply does not escape and does not arm a hold.
+        armed and this returns False. Any other parse failure returns True
+        and does not raise. ``signed_read`` and ``_public_json`` turn that
+        into ``QuickReadError``. A write, a follow-up query, and ``/time``
+        keep the body. A failed record of a normal reply returns False, does
+        not escape, and does not arm a hold.
         """
         status = response.status_code
         banned = status == _HTTP_BAN
@@ -1155,9 +1172,9 @@ class QuickTransport:
             if self._conn is None:
                 if limited:
                     self._arm_local_hold(banned=banned, retry_after_s=retry_after_s, window=windows[0])
-                return
+                return False
             if not windows and not limited:
-                return
+                return False
             result = record_rate_observation(
                 self._conn,
                 venue=self.venue,
@@ -1174,16 +1191,17 @@ class QuickTransport:
                 if not windows:
                     windows = (self._fallback_weight_window(),)
                 self._arm_local_hold(banned=banned, retry_after_s=retry_after_s, window=windows[0])
-                return
+                return False
             if not parsed:
-                raise QuickReadError(reason_th(READ_FAIL_CLOSED)) from None
-            return
+                return True
+            return False
         if not limited:
-            return
+            return False
         if result.ok:
             self._local_hold = None
-            return
+            return False
         self._arm_local_hold(banned=banned, retry_after_s=retry_after_s, window=windows[0])
+        return False
 
 
 def _phase_timeout(seconds: int) -> httpx.Timeout:
