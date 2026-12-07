@@ -2103,11 +2103,6 @@ def _main_entry_intent(intent: dict[str, Any] | None) -> bool:
     return not (isinstance(preview, dict) and preview.get("origin") == "quick")
 
 
-def _release_entry_if_main(conn: Any, intent: dict[str, Any] | None, intent_id: str, reason: str) -> None:
-    if _main_entry_intent(intent):
-        _release_shared(conn, intent_id, reason)
-
-
 def _release_after_entry_result(conn: Any, intent_id: str, result: str) -> None:
     try:
         status = result.status if isinstance(result, ExecResult) else ""
@@ -5391,7 +5386,6 @@ def handle_exec_callback(
         intent_id = data[3:]
         intent = get_exec_intent(conn, intent_id)
         cancel_exec_intent(conn, intent_id)
-        _release_entry_if_main(conn, intent, intent_id, "cancelled")
         advice_body = None
         if intent is not None:
             preview = intent.get("preview") or {}
@@ -5524,8 +5518,6 @@ def handle_exec_callback(
             answer()
             if not wrote:
                 return {"ok": False, "reason": "lost_write"}
-            if prefix == "ey:":
-                _release_entry_if_main(conn, intent, intent_id, "expired")
             if prefix == "ms:":
                 record_intent_action(conn, intent, action="ignore", action_at_ms=ts)
             advice_body = None

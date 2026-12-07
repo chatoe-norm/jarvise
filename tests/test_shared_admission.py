@@ -576,6 +576,80 @@ def test_failed_not_sent_and_unknown_release_rules(tmp_path: Path, monkeypatch: 
     conn.close()
 
 
+def test_cancel_after_unknown_keeps_the_reservation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn, now = _prepare(tmp_path, monkeypatch, "cancel-unknown.db")
+    _mode(conn, "enforced")
+    trade = _client(_entry_transport())
+    preview = create_entry_preview(conn, symbol="DOGEUSDT", side="short", trade=trade, now_ms_value=now)
+    intent_id = str(preview["intent_id"])
+    monkeypatch.setattr(
+        "jarvise_assist.execute.run_entry_sequence",
+        lambda *_a, **_k: ExecResult("ไม่ทราบผล", status="unknown"),
+    )
+    handle_exec_callback(
+        conn,
+        f"ey:{intent_id}",
+        send=lambda text, **_: True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        trade=trade,
+        now_ms_value=now + 1_000,
+    )
+    handle_exec_callback(
+        conn,
+        f"en:{intent_id}",
+        send=lambda text, **_: True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        trade=trade,
+        now_ms_value=now + 2_000,
+    )
+    held = conn.execute(
+        "SELECT released_at_ms FROM assist_shared_reservation WHERE source_id = ?",
+        (intent_id,),
+    ).fetchone()
+    assert held is not None and held["released_at_ms"] is None
+    stored = get_exec_intent(conn, intent_id)
+    assert stored is not None and stored["status"] == "unknown"
+    conn.close()
+
+
+def test_preview_cancel_and_expiry_do_not_touch_reservations_under_observe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn, now = _prepare(tmp_path, monkeypatch, "preview-observe.db")
+    trade = _client(_entry_transport())
+    preview = create_entry_preview(conn, symbol="DOGEUSDT", side="short", trade=trade, now_ms_value=now)
+    cancel_id = str(preview["intent_id"])
+    expired_id = _second_preview(conn, trade, now)
+    conn.execute(
+        "UPDATE assist_exec_intent SET expires_at_ms = ? WHERE id = ?",
+        (now - 1, expired_id),
+    )
+    conn.commit()
+    sql = _trace(conn)
+    handle_exec_callback(
+        conn,
+        f"en:{cancel_id}",
+        send=lambda text, **_: True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        trade=trade,
+        now_ms_value=now + 1_000,
+    )
+    handle_exec_callback(
+        conn,
+        f"ey:{expired_id}",
+        send=lambda text, **_: True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        trade=trade,
+        now_ms_value=now + 2_000,
+    )
+    assert "assist_shared_reservation" not in "\n".join(sql)
+    conn.close()
+
+
 def _logged_failure(conn: sqlite3.Connection, intent_id: str) -> ExecResult:
     insert_exec_log(
         conn,
