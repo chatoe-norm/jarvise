@@ -128,17 +128,24 @@ def _decision(
 
 
 def binance_code(body: object) -> int | None:
-    """Binance ``code`` when it is an int. Booleans and other types are ignored."""
+    """Binance ``code`` when it is an int or an ASCII integer string.
+
+    Booleans and other types are ignored. A non-ASCII digit is not a code,
+    and ``int`` is not called on it.
+    """
     if not isinstance(body, dict) or "code" not in body:
         return None
     raw = body.get("code")
     if type(raw) is int:
         return raw
-    if type(raw) is str:
-        text = raw.strip()
-        if text.lstrip("-").isdigit() and text not in {"", "-", "+"}:
-            return int(text)
-    return None
+    if type(raw) is not str:
+        return None
+    text = raw.strip()
+    sign = -1 if text.startswith("-") else 1
+    digits = text[1:] if sign < 0 else text
+    if digits == "" or not digits.isascii() or not digits.isdigit():
+        return None
+    return sign * int(digits)
 
 
 def is_success(http_status: int | None, code: int | None) -> bool:

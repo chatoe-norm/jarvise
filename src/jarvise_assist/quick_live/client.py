@@ -16,7 +16,7 @@ from urllib.parse import urlencode
 
 from jarvise_assist.futures import FuturesPosition, SymbolFilters
 from jarvise_assist.quick_live.errors import BANNED, NOT_SENT, RATE_COOLDOWN, UNKNOWN, reason_th
-from jarvise_assist.quick_live.fence import ENTRY_LEGS, PROTECT_STALE_LEGS, OutcomeView
+from jarvise_assist.quick_live.fence import PROTECT_STALE_LEGS, OutcomeView
 from jarvise_assist.quick_live.repo import (
     CLIENT_ID_MAX,
     AttemptSpec,
@@ -35,10 +35,11 @@ from jarvise_assist.quick_live.transport import (
     plain_decimal,
     sign_form,
 )
-from jarvise_assist.venue_window import BlockedWrite, classify_signed_write, gate_signed_write
+from jarvise_assist.venue_window import PROBE_NAME, BlockedWrite, classify_signed_write, gate_signed_write
 from jarvise_exchange.binance_spot import BinanceAuth
 
 PROTECT_MARKET_REFUSED = "ไม้ปกป้องต้องเป็น reduce-only — ไม่ส่งคำสั่ง"
+ADAPTER_PROBE_REFUSED = "ช่องทาง Quick ไม่รับโทเคนโพรบ — ไม่ส่งคำสั่ง"
 
 
 class SignedWriteRefused(Exception):
@@ -552,6 +553,13 @@ class BinanceAdapter:
         pairs: list[tuple[str, str]],
         dispatch: DispatchContext,
     ) -> ClockEstimate:
+        if dispatch.allow.probe == PROBE_NAME:
+            raise QuickTransportError(
+                "adapter_probe",
+                sent=False,
+                reason_th=ADAPTER_PROBE_REFUSED,
+                category="venue_window",
+            )
         checked = checked_allow(
             dispatch.allow,
             base_url=self._transport.base_url,
@@ -593,7 +601,7 @@ class BinanceAdapter:
                 reason_th="ยังไม่มีเวลาตลาด — ไม่ส่งคำสั่ง",
                 category="CLOCK",
             )
-        if dispatch.spec.leg in ENTRY_LEGS:
+        if not protective:
             clock = entry_clock_ok(estimate, self._transport.settings)
             if isinstance(clock, str):
                 raise QuickTransportError("skew", sent=False, reason_th=clock, category="CLOCK")

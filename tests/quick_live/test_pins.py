@@ -6,7 +6,11 @@ import ast
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
+from tests.quick_live.http_guard import install_socket_guard
+from tests.quick_live.test_adapter import _INFO
+from tests.quick_live.test_transport_rf1 import _dispatch, _world
 
 from jarvise_assist.quick_config import (
     GROUP_LABELS,
@@ -26,8 +30,11 @@ from jarvise_assist.quick_config_ui import (
     render_settings_home,
 )
 from jarvise_assist.quick_execute import quick_execute_enabled
+from jarvise_assist.quick_live.client import ADAPTER_PROBE_REFUSED, DispatchContext, QuickTransportError
 from jarvise_assist.quick_live.settings_inert import INERT_REGISTRY, inert_by_name
+from jarvise_assist.quick_live.transport import DEMO_FAPI_BASE
 from jarvise_assist.store import ensure_settings
+from jarvise_assist.venue_window import PROBE_NAME, BlockedWrite
 from jarvise_ingest.db import open_db
 
 _QUICK_VALUES = (None, "off", "on", "dryrun", "testnet", "live", "junk")
@@ -170,6 +177,7 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "quick_protect_stale_exinfo_max_min",
         "quick_protect_stale_clock_max_min",
         "quick_protect_stale_alert_min",
+        "quick_exchange_info_fail_backoff_s",
     ]
     entry = INERT_REGISTRY[0]
     assert entry.alias == "dbbusy"
@@ -432,12 +440,42 @@ def test_quick_live_imports_no_execute_private() -> None:
 def test_only_probe_calls_probe_allow() -> None:
     root = Path(__file__).resolve().parents[2] / "src"
     callers: list[str] = []
+    constructors: list[str] = []
     for path in root.rglob("*.py"):
         text = path.read_text(encoding="utf-8")
-        if "probe_allow" not in text:
-            continue
-        callers.append(str(path.relative_to(root)))
+        relative = str(path.relative_to(root))
+        if "probe_allow" in text:
+            callers.append(relative)
+        if "BlockedWrite(probe=" in text:
+            constructors.append(relative)
     assert sorted(callers) == [
         "jarvise_assist/quick_live/probe.py",
         "jarvise_assist/venue_window.py",
     ]
+    assert constructors == ["jarvise_assist/venue_window.py"]
+    client = (root / "jarvise_assist/quick_live/client.py").read_text(encoding="utf-8")
+    assert "dispatch.allow.probe == PROBE_NAME" in client
+
+
+def test_adapter_refuses_a_probe_blocked_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A probe token passed to the adapter sends nothing, including on demo."""
+    install_socket_guard(monkeypatch)
+    posted: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posted.append(request.url.path)
+        if request.url.path == "/fapi/v1/time":
+            return httpx.Response(200, json={"serverTime": 1_700_000_000_000})
+        if request.url.path == "/fapi/v1/exchangeInfo":
+            return httpx.Response(200, json=_INFO)
+        return httpx.Response(200, json={})
+
+    box = _world(tmp_path, handler, base_url=DEMO_FAPI_BASE, venue="demo")
+    spec = _dispatch(box, leg="close", attempt_id="probe-adapt", client_order_id="cidprobeadapt").spec
+    allow = BlockedWrite(probe=PROBE_NAME, origin="quick", venue="demo")
+    with pytest.raises(QuickTransportError) as raised:
+        box.adapter.set_leverage("BTCUSDT", 5, dispatch=DispatchContext(spec=spec, allow=allow))
+    assert raised.value.sent is False
+    assert raised.value.reason_th == ADAPTER_PROBE_REFUSED
+    assert posted == []

@@ -16,7 +16,11 @@ from tests.quick_live.support import Clock, arm, attempt, connect
 from tests.quick_live.test_adapter import _INFO
 
 from jarvise_assist.execute import DEMO_FAPI_BASE as MAIN_DEMO_FAPI_BASE
-from jarvise_assist.quick_live.client import BinanceAdapter, DispatchContext
+from jarvise_assist.quick_live.client import (
+    ADAPTER_PROBE_REFUSED,
+    BinanceAdapter,
+    DispatchContext,
+)
 from jarvise_assist.quick_live.errors import (
     READ_FAIL_CLOSED,
     REDUCE_ONLY_REJECTED,
@@ -31,7 +35,6 @@ from jarvise_assist.quick_live.transport import (
     ALLOW_VENUE_REFUSED,
     DEMO_FAPI_BASE,
     LIVE_FAPI_BASE,
-    PROBE_ALLOW_REFUSED,
     STALE_CLOCK_ALERT,
     STALE_EXINFO_ALERT,
     QuickReadError,
@@ -420,7 +423,7 @@ def test_probe_allow_on_a_live_host_sends_nothing(tmp_path: Path) -> None:
             dispatch=DispatchContext(spec=spec, allow=probe_allow()),
         )
     assert raised.value.sent is False
-    assert raised.value.reason_th == PROBE_ALLOW_REFUSED
+    assert raised.value.reason_th == ADAPTER_PROBE_REFUSED
     assert box.seen == []
 
 

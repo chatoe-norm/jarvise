@@ -12,7 +12,7 @@ second record.
 command refuses every base URL other than ``DEMO_FAPI_BASE`` before any
 signed call, including when that allow would have passed. The transport
 refuses the same allow unless its own base URL is that host and its venue
-is demo.
+is demo. The Binance adapter refuses that allow on every host.
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ from jarvise_assist.quick_live.transport import (
     sign_form,
 )
 from jarvise_assist.quick_live.transport_settings import TransportSettings, resolve_transport_settings
-from jarvise_assist.venue_window import gate_signed_write, probe_allow
+from jarvise_assist.venue_window import VENUE_WINDOW_MSG, gate_signed_write, probe_allow
 from jarvise_exchange.binance_spot import BinanceAuth
 from jarvise_ingest.db import open_db
 
@@ -62,6 +62,7 @@ _REASON_TH = {
     "clock": "ยังไม่มีเวลาตลาด — ไม่ได้ส่งคำสั่ง",
     "persist": "บันทึก probe ไม่ได้ — ไม่ได้ส่งคำสั่ง",
     "rate": "ถูกจำกัดอัตราคำขอ — ไม่ได้ส่งคำสั่ง",
+    "venue_window": f"{VENUE_WINDOW_MSG} — ไม่ได้ส่งคำสั่ง",
 }
 
 
@@ -521,10 +522,13 @@ def _order_id(body: Any) -> str | None:
     return str(body.get("orderId"))
 
 
-def _count_list(body: Any) -> int:
+def _count_list(body: Any) -> int | str:
+    """Count dict rows. A non-list body or a non-dict row is ``unknown``."""
     if not isinstance(body, list):
-        return 0
-    return len([row for row in body if isinstance(row, dict)])
+        return "unknown"
+    if any(not isinstance(row, dict) for row in body):
+        return "unknown"
+    return len(body)
 
 
 def _mark_decimal(body: Any) -> Decimal:
@@ -562,9 +566,13 @@ _RATE_REASONS = frozenset({"rate", "BANNED", "RATE_COOLDOWN"})
 
 
 def _place_reason(place: _Sent | None) -> str:
-    """A rate refusal keeps its own reason. Every other unsent place is persist."""
-    if place is not None and place.category in _RATE_REASONS:
+    """Rate, a missing clock, and a venue-window refusal keep their own reasons."""
+    if place is None:
+        return "clock"
+    if place.category in _RATE_REASONS:
         return "rate"
+    if place.category == "venue_window":
+        return "venue_window"
     return "persist"
 
 

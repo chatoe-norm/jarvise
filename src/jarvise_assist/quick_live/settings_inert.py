@@ -530,8 +530,8 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         minimum=100,
         maximum=5000,
         help=(
-            "Refuse a new Quick entry when |offset| + uncertainty exceeds this many milliseconds. "
-            "A missing or garbled value uses the default."
+            "Refuse a Quick write that is not protective when |offset| + uncertainty "
+            "exceeds this many milliseconds. A missing or garbled value uses the default."
         ),
     ),
     InertSetting(
@@ -600,6 +600,18 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
             "Minutes between repeated alerts that a protective leg is using a stale "
             "clock or exchangeInfo cache, per venue and kind. "
             "A missing or garbled value uses the default."
+        ),
+    ),
+    InertSetting(
+        key="quick_exchange_info_fail_backoff_s",
+        alias="qxback",
+        default=60,
+        minimum=5,
+        maximum=600,
+        help=(
+            "Seconds to wait after a failed exchangeInfo refresh before fetching again. "
+            "A strict caller during the wait fails closed. A protective caller may keep "
+            "a stale cache inside its own bound. A missing or garbled value uses the default."
         ),
     ),
 )

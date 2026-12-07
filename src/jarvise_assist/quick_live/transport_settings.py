@@ -34,6 +34,7 @@ _INT_KEYS = (
     "quick_protect_stale_exinfo_max_min",
     "quick_protect_stale_clock_max_min",
     "quick_protect_stale_alert_min",
+    "quick_exchange_info_fail_backoff_s",
 )
 
 _TRANSPORT_INVARIANT = (
@@ -60,6 +61,7 @@ class TransportSettings:
     protect_stale_exinfo_max_min: int
     protect_stale_clock_max_min: int
     protect_stale_alert_min: int
+    exchange_info_fail_backoff_s: int
     reject_codes: tuple[int, ...]
 
 
@@ -107,6 +109,7 @@ def build_transport_settings(overrides: Mapping[str, str] | None = None) -> Tran
         protect_stale_exinfo_max_min=_strict_int("quick_protect_stale_exinfo_max_min", raw),
         protect_stale_clock_max_min=_strict_int("quick_protect_stale_clock_max_min", raw),
         protect_stale_alert_min=_strict_int("quick_protect_stale_alert_min", raw),
+        exchange_info_fail_backoff_s=_strict_int("quick_exchange_info_fail_backoff_s", raw),
         reject_codes=_strict_codes(raw),
     )
     return require_transport_invariant(settings)

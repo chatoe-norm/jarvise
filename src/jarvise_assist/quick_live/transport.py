@@ -75,7 +75,7 @@ _S_PER_HOUR = 3600
 _S_PER_DAY = 86400
 _HEADER_UNIT_S = {"S": 1, "M": _S_PER_MIN, "H": _S_PER_HOUR, "D": _S_PER_DAY}
 _INFO_UNIT_S = {"SECOND": 1, "MINUTE": _S_PER_MIN, "HOUR": _S_PER_HOUR, "DAY": _S_PER_DAY}
-_HEADER_INTERVAL = re.compile(r"^(\d+)([SMHD])$")
+_HEADER_INTERVAL = re.compile(r"^([0-9]+)([SMHD])$")
 _TOO_MANY = -1003
 _HTTP_BAN = 418
 _HTTP_TOO_MANY = 429
@@ -305,8 +305,16 @@ def _interval_from_header(suffix: str) -> int | None:
 
 
 def _header_int(raw: str) -> int | None:
-    """A non-negative header integer that fits in SQLite. Anything else is ignored."""
+    """A non-negative ASCII header integer that fits in SQLite.
+
+    Anything else is ignored. A non-ASCII digit raises ``ValueError`` and
+    ``int`` is not called on it.
+    """
     text = raw.strip()
+    if not text.isascii():
+        if any(ch.isdigit() for ch in text):
+            raise ValueError("non-ascii digits")
+        return None
     if not text.isdigit() or len(text) > len(str(_HEADER_INT_MAX)):
         return None
     value = int(text)
@@ -327,11 +335,15 @@ def _info_interval_s(row: Mapping[str, Any]) -> int | None:
     if unit not in _INFO_UNIT_S:
         return None
     raw = row.get("intervalNum")
-    if type(raw) is bool or not isinstance(raw, (int, str)):
+    if type(raw) is str:
+        text = raw.strip()
+        if not text.isascii() or not text.isdigit():
+            return None
+        count = int(text)
+    elif type(raw) is int:
+        count = raw
+    else:
         return None
-    if type(raw) is str and not raw.strip().isdigit():
-        return None
-    count = int(raw)
     if count <= 0:
         return None
     return count * _INFO_UNIT_S[unit]
@@ -520,8 +532,10 @@ def _id_echo(body: Mapping[str, Any]) -> bool:
         raw = body.get(key)
         if type(raw) is int and raw > 0:
             return True
-        if type(raw) is str and raw.strip().isdigit() and int(raw.strip()) > 0:
-            return True
+        if type(raw) is str:
+            text = raw.strip()
+            if text.isascii() and text.isdigit() and int(text) > 0:
+                return True
     return False
 
 
@@ -625,6 +639,7 @@ class QuickTransport:
         self._last_clock: ClockEstimate | None = None
         self._info: _Snapshot | None = None
         self._info_mono: int | None = None
+        self._info_fail_mono: int | None = None
         self._force_used = False
         self._local_hold: tuple[str, int] | None = None
         self._stale_alert_at: dict[tuple[str, str], int] = {}
@@ -716,8 +731,10 @@ class QuickTransport:
         once. The next force waits until the TTL passes or the cache is stale.
         After the TTL, a failed body, a non-dict body, or a dict without a
         non-empty ``symbols`` list is not treated as fresh and does not
-        replace a previous good cache. A protective leg may keep that cache
-        inside ``quick_protect_stale_exinfo_max_min``. An entry fails closed.
+        replace a previous good cache. That failure starts
+        ``quick_exchange_info_fail_backoff_s``. Until it ends, no caller
+        fetches again. A strict caller fails closed. A protective caller may
+        keep the previous cache inside ``quick_protect_stale_exinfo_max_min``.
         """
         now = self.mono_ms()
         ttl = self.settings.ratelimit_refresh_min * _S_PER_MIN * _MS_PER_S
@@ -725,23 +742,41 @@ class QuickTransport:
         if fresh and not (force and not self._force_used):
             assert self._info is not None
             return self._info
+        if self._info_fail_blocked(now):
+            if fresh and self._info is not None:
+                return self._info
+            return self._info_after_failure(fresh=False, allow_stale=allow_stale)
+        if self.rate_refusal() is not None:
+            return self._info_after_failure(fresh=fresh, allow_stale=allow_stale)
         if fresh and force:
             self._force_used = True
         try:
             body = self._public_json("/fapi/v1/exchangeInfo")
         except QuickReadError:
-            return self._info_after_failure(fresh=fresh, allow_stale=allow_stale)
+            return self._failed_info(fresh=fresh, allow_stale=allow_stale)
         if not isinstance(body, dict):
-            return self._info_after_failure(fresh=fresh, allow_stale=allow_stale)
+            return self._failed_info(fresh=fresh, allow_stale=allow_stale)
         symbols = body.get("symbols")
         parsed = parse_exchange_info(body)
         if not isinstance(symbols, list) or not symbols or not parsed.symbols:
-            return self._info_after_failure(fresh=fresh, allow_stale=allow_stale)
+            return self._failed_info(fresh=fresh, allow_stale=allow_stale)
         self._info = parsed
         self._info_mono = self.mono_ms()
+        self._info_fail_mono = None
         if not (fresh and force):
             self._force_used = False
         return self._info
+
+    def _info_fail_blocked(self, now: int) -> bool:
+        failed = self._info_fail_mono
+        if failed is None:
+            return False
+        window_ms = self.settings.exchange_info_fail_backoff_s * _MS_PER_S
+        return now - failed < window_ms
+
+    def _failed_info(self, *, fresh: bool, allow_stale: bool) -> _Snapshot:
+        self._info_fail_mono = self.mono_ms()
+        return self._info_after_failure(fresh=fresh, allow_stale=allow_stale)
 
     def _info_after_failure(self, *, fresh: bool, allow_stale: bool) -> _Snapshot:
         if fresh and self._info is not None:
@@ -763,8 +798,7 @@ class QuickTransport:
             return
         self._stale_alert_at[key] = now
         logger.warning("%s", text)
-        if self._alert is not None:
-            self._alert("protect_stale", {"op": op, "reason": text})
+        self._notify_alert("protect_stale", {"op": op, "reason": text})
 
     def symbol_limits(self, symbol: str, *, allow_stale: bool = False) -> SymbolLimits:
         snapshot = self.ensure_exchange_info(allow_stale=allow_stale)
@@ -1083,34 +1117,67 @@ class QuickTransport:
             return None
         return hold[0]
 
-    def _observe(self, response: httpx.Response, body: Any) -> None:
-        code = binance_code(body)
-        banned = response.status_code == _HTTP_BAN
-        limited = banned or response.status_code == _HTTP_TOO_MANY or code == _TOO_MANY
-        limits = () if self._info is None else self._info.limits
-        windows = windows_from_headers(response.headers, limits=limits, account_fp=self.account_fp)
-        if limited and not windows:
-            windows = (self._fallback_weight_window(),)
-        retry_after_s = _retry_after(response.headers.get("Retry-After"))
-        if self._conn is None:
-            if limited:
-                self._arm_local_hold(banned=banned, retry_after_s=retry_after_s, window=windows[0])
-            return
-        if not windows and not limited:
+    def _notify_alert(self, kind: str, payload: dict[str, str]) -> None:
+        """Run the owner hook. A raising hook is logged by class name and ignored."""
+        if self._alert is None:
             return
         try:
+            self._alert(kind, payload)
+        except Exception as exc:
+            logger.warning("%s", type(exc).__name__)
+
+    def _observe(self, response: httpx.Response, body: Any) -> None:
+        """Record rate headers. Parsing shares the ledger write's catch.
+
+        A non-ASCII digit in a header raises before ``int`` and is caught
+        here. On 418, 429, or a parsed ``-1003`` the local hold is still
+        armed. Any other parse failure becomes ``QuickReadError``. A failed
+        record of a normal reply does not escape and does not arm a hold.
+        """
+        status = response.status_code
+        banned = status == _HTTP_BAN
+        status_limited = banned or status == _HTTP_TOO_MANY
+        code: int | None = None
+        windows: tuple[RateWindow, ...] = ()
+        retry_after_s: int | None = None
+        limited = status_limited
+        parsed = False
+        result = LedgerResult(True, "empty")
+        try:
+            code = binance_code(body)
+            limited = status_limited or code == _TOO_MANY
+            limits = () if self._info is None else self._info.limits
+            windows = windows_from_headers(response.headers, limits=limits, account_fp=self.account_fp)
+            if limited and not windows:
+                windows = (self._fallback_weight_window(),)
+            retry_after_s = _retry_after(response.headers.get("Retry-After"))
+            parsed = True
+            if self._conn is None:
+                if limited:
+                    self._arm_local_hold(banned=banned, retry_after_s=retry_after_s, window=windows[0])
+                return
+            if not windows and not limited:
+                return
             result = record_rate_observation(
                 self._conn,
                 venue=self.venue,
                 now_ms=self.wall_ms(),
                 windows=windows,
-                http_status=response.status_code,
+                http_status=status,
                 code=code,
                 retry_after_s=retry_after_s,
-                alert=self._alert,
+                alert=self._notify_alert,
             )
         except (sqlite3.Error, ValueError, ArithmeticError):
-            result = LedgerResult(False, "db_failed")
+            limited = status_limited or code == _TOO_MANY
+            if limited:
+                if not windows:
+                    windows = (self._fallback_weight_window(),)
+                self._arm_local_hold(banned=banned, retry_after_s=retry_after_s, window=windows[0])
+                return
+            if not parsed:
+                raise QuickReadError(reason_th(READ_FAIL_CLOSED)) from None
+            return
         if not limited:
             return
         if result.ok:
