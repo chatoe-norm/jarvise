@@ -343,8 +343,78 @@ def test_missing_row_is_observe_and_unknown_text_is_enforced(tmp_path: Path) -> 
 
         with pytest.raises(ValueError):
             parse_stored_inert("quick_ledger_shared_admission", "nope")
+        _mode(conn, " observe ")
+        assert stored_admission_mode(conn) == "observe"
+        assert admission_mode(conn) == "observe"
+        from jarvise_assist.quick_live.fence import load_inert_overrides
+
+        padded = build_ledger_settings(load_inert_overrides(conn))
+        assert padded.shared_admission == "observe"
+        _mode(conn, "ENFORCED")
+        assert stored_admission_mode(conn) == "enforced"
+        assert build_ledger_settings(load_inert_overrides(conn)).shared_admission == "enforced"
     finally:
         conn.close()
+
+
+def test_int_settings_match_the_inert_registry() -> None:
+    from jarvise_assist.quick_live.settings_inert import INERT_REGISTRY
+    from jarvise_assist.shared_admission import _INT_SETTINGS
+
+    registry = {item.key: item for item in INERT_REGISTRY}
+    assert set(_INT_SETTINGS) == {
+        "quick_db_busy_ms",
+        "quick_algo_cap",
+        "quick_algo_headroom",
+        "quick_ledger_plan_no_attempt_ttl_s",
+        "shared_reservation_ttl_s",
+    }
+    for key, (default, low, high) in _INT_SETTINGS.items():
+        item = registry[key]
+        assert item.kind == "int"
+        assert (item.default, item.minimum, item.maximum) == (default, low, high)
+
+
+def test_unreadable_mode_fails_closed_while_observe_is_stored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn, now = _prepare(tmp_path, monkeypatch, "unreadable-mode.db")
+    _mode(conn, "observe")
+    transport = _entry_transport()
+    trade = _client(transport)
+    preview = create_entry_preview(conn, symbol="DOGEUSDT", side="short", trade=trade, now_ms_value=now)
+    assert preview["ok"] is True
+    intent_id = str(preview["intent_id"])
+    _arm_fill(transport, intent_id)
+
+    def deny_mode(action: int, arg1: str | None, _arg2: str | None, _db: str | None, _src: str | None) -> int:
+        if action == sqlite3.SQLITE_READ and arg1 == "assist_quick_inert_setting":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    conn.set_authorizer(deny_mode)
+    mark = len(transport.calls)
+    sent: list[str] = []
+    out = handle_exec_callback(
+        conn,
+        f"ey:{intent_id}",
+        send=lambda text, **_: sent.append(str(text)) or True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        trade=trade,
+        now_ms_value=now + 1_000,
+    )
+    conn.set_authorizer(None)
+    if conn.in_transaction:
+        conn.rollback()
+    assert out.get("reason") == "shared_unavailable"
+    posts = [path for method, path, _payload in transport.calls[mark:] if method == "POST"]
+    assert posts == []
+    stored = conn.execute(
+        "SELECT value FROM assist_quick_inert_setting WHERE key = 'quick_ledger_shared_admission'"
+    ).fetchone()
+    assert stored is not None and stored["value"] == "observe"
+    conn.close()
 
 
 def test_inert_setter_cannot_change_the_mode(tmp_path: Path) -> None:

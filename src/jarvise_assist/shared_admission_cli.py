@@ -36,7 +36,7 @@ def _db_file_missing() -> bool:
 
 @shared_admission_app.command("show")
 def shared_admission_show() -> None:
-    """Print the admission mode. Read-only. Does not create a database."""
+    """Print the admission mode. A missing file is not created. An existing database is migrated."""
     if _db_file_missing():
         typer.echo(format_show(None))
         return

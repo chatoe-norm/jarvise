@@ -114,6 +114,14 @@ class ReserveOutcome:
     reason: str
 
 
+def normalize_stored_mode(raw: object) -> str:
+    """Strip and accept only the two mode names. Anything else is enforced."""
+    text = str(raw).strip()
+    if text in _MODES:
+        return text
+    return ENFORCED
+
+
 def stored_admission_mode(conn: sqlite3.Connection) -> str | None:
     """``observe``, ``enforced``, or None when the read fails.
 
@@ -126,12 +134,10 @@ def stored_admission_mode(conn: sqlite3.Connection) -> str | None:
         ).fetchone()
         if row is None:
             return OBSERVE
-        value = str(row[0]).strip()
+        value = normalize_stored_mode(row[0])
     except Exception:  # noqa: BLE001 — any read failure is unreadable
         return None
-    if value in _MODES:
-        return value
-    return ENFORCED
+    return value
 
 
 def admission_mode(conn: sqlite3.Connection) -> str:
