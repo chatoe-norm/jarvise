@@ -15,14 +15,31 @@ from jarvise_assist import partner_epoch as pe
 ROOT = Path(__file__).resolve().parents[2]
 MARKERS = ("partner-event: floor", "partner-event: all-history", "partner-event: one-off")
 QUERY = re.compile(r"(FROM|JOIN)\s+partner_event\b|\bpartner_event\s+e\b")
-# execute.py and watch.py are outside this list: the approved Main sweep
-# exemption (spec §13d M-1) edits their unscoped jv- cancels. The rest stay
-# frozen against origin/main.
+# Frozen against origin/main. execute.py and watch.py stay in SWEEP_LOCKED:
+# the only allowed diff is the Main jv- sweep exemption (spec §13d M-1).
 LOCKED = (
     "src/jarvise_assist/store.py",
     "src/jarvise_assist/quick_execute.py",
     "src/jarvise_risk",
     "src/jarvise_trade",
+)
+SWEEP_LOCKED = (
+    "src/jarvise_assist/execute.py",
+    "src/jarvise_assist/watch.py",
+)
+_SWEEP_CONTEXT = re.compile(
+    r"def _orphan_cancel_after_close\(|"
+    r"def cancel_jv_orders_for_symbol\(|"
+    r"def run_entry_sequence\(|"
+    r"def _cleanup_flat_symbol_leftovers\(|"
+    r"def _run_assist_watch_body\(|"
+    r"from jarvise_assist\.pause import is_paused|"
+    r"from jarvise_assist\.quick import sync_quick_trades|"
+    r"from jarvise_assist\.quick_live\.main_sweep import"
+)
+_SWEEP_MARK = re.compile(
+    r"quick_sweep_|QuickSweepReadError|skip_client_ids|without_exempt_ids|"
+    r"quick_live\.main_sweep|read_failed|exempt"
 )
 
 
@@ -72,6 +89,55 @@ def test_locked_trading_files_are_unchanged() -> None:
         text=True,
     )
     assert diff.stdout.strip() == ""
+
+
+def _diff_hunks(paths: tuple[str, ...]) -> list[list[str]]:
+    diff = subprocess.run(
+        ["git", "diff", "-U0", "origin/main", "--", *paths],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    hunks: list[list[str]] = []
+    current: list[str] = []
+    for line in diff.stdout.splitlines():
+        if line.startswith("@@"):
+            if current:
+                hunks.append(current)
+            current = [line]
+        elif current:
+            current.append(line)
+    if current:
+        hunks.append(current)
+    return hunks
+
+
+def test_sweep_files_change_only_on_exemption_hunks() -> None:
+    """execute.py and watch.py stay locked except the sweep-exemption diff."""
+    ref = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "origin/main"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if ref.returncode != 0:
+        pytest.skip("origin/main ref is not available in this checkout")
+    bad: list[str] = []
+    for hunk in _diff_hunks(SWEEP_LOCKED):
+        header = hunk[0]
+        changed = [
+            line[1:]
+            for line in hunk[1:]
+            if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))
+        ]
+        if not changed:
+            continue
+        blob = "\n".join(changed)
+        if _SWEEP_CONTEXT.search(header) and _SWEEP_MARK.search(blob):
+            continue
+        bad.append(header + "\n" + blob)
+    assert bad == []
 
 
 def test_settings_defaults_and_bounds(monkeypatch) -> None:

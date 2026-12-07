@@ -220,7 +220,7 @@ def test_off_live_daytime_watch_emits_protective_advice_with_buttons(
     # Close journaling + orphan jv- cancel still run while off.
     order: list[str] = []
 
-    def cancel(_trade: Any, _symbol: str) -> tuple[list[str], bool]:
+    def cancel(_trade: Any, _symbol: str, **_k: Any) -> tuple[list[str], bool]:
         order.append("cancel")
         return (["algo-1"], True)
 

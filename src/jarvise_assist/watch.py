@@ -58,7 +58,11 @@ from jarvise_assist.messages import (
 )
 from jarvise_assist.pause import evaluate_day_loss_pause, evaluate_pause, maybe_auto_resume
 from jarvise_assist.quick import sync_quick_trades
-from jarvise_assist.quick_live.main_sweep import QuickSweepReadError, quick_sweep_exempt_ids
+from jarvise_assist.quick_live.main_sweep import (
+    QuickSweepReadError,
+    quick_sweep_exempt_ids,
+    quick_sweep_exemption_on,
+)
 from jarvise_assist.quick_tags import quick_symbols
 from jarvise_assist.real_trades import refresh_incomplete_income
 from jarvise_assist.signals import (
@@ -174,7 +178,7 @@ def _cleanup_flat_symbol_leftovers(
         jv_failed = False
         if also_cancel_jv:
             # Flat check before jv- DELETE (Quick closes come from fills, not
-            # this tick's open_keys).
+            # this tick's open_keys). quick_sweep exempt ids are read after the list.
             try:
                 still_open = trade.position_risk(symbol=symbol)
             except Exception:  # noqa: BLE001 — never treat a failed read as flat
@@ -186,16 +190,26 @@ def _cleanup_flat_symbol_leftovers(
             elif still_open:
                 logger.info("watch jv- skip %s: position still open", symbol)
             else:
+                # Exempt ids are read after the exchange list, inside the cancel helper.
+                def _load_flat() -> frozenset[str]:
+                    try:
+                        return quick_sweep_exempt_ids(conn, symbol=symbol)
+                    except QuickSweepReadError as exc:
+                        logger.warning("watch jv- cancel failed for %s: %s", symbol, exc.cause_type)
+                        raise
+
                 try:
-                    exempt = quick_sweep_exempt_ids(conn, symbol=symbol)
+                    active = quick_sweep_exemption_on(conn)
                 except QuickSweepReadError as exc:
                     logger.warning("watch jv- cancel failed for %s: %s", symbol, exc.cause_type)
                     jv_ids = []
                     jv_failed = True
                 else:
                     try:
-                        if exempt:
-                            jv_ids, jv_ok = cancel_jv_orders_for_symbol(trade, symbol, skip_client_ids=exempt)
+                        if active:
+                            jv_ids, jv_ok = cancel_jv_orders_for_symbol(
+                                trade, symbol, skip_client_ids=_load_flat
+                            )
                         else:
                             jv_ids, jv_ok = cancel_jv_orders_for_symbol(trade, symbol)
                         if not jv_ok:
@@ -1743,16 +1757,29 @@ def _run_assist_watch_body(
         if need_trade:
             trade, _auth_reason = build_trade_client()
         if trade is not None:
+
+            def _orphan_source(symbol: str) -> Callable[[], frozenset[str]]:
+                def _load() -> frozenset[str]:
+                    try:
+                        return quick_sweep_exempt_ids(conn, symbol=symbol)
+                    except QuickSweepReadError as exc:
+                        logger.warning("orphan jv- cancel failed for %s: %s", symbol, exc.cause_type)
+                        raise
+
+                return _load
+
             for sym, ps in closed:
+                ids: list[str] = []  # quick_sweep_exempt: empty until a confirmed cancel
                 try:
-                    exempt = quick_sweep_exempt_ids(conn, symbol=sym)
+                    active = quick_sweep_exemption_on(conn)
                 except QuickSweepReadError as exc:
                     logger.warning("orphan jv- cancel failed for %s: %s", sym, exc.cause_type)
-                    ids: list[str] = []
                 else:
                     try:
-                        if exempt:
-                            ids, _ok = cancel_jv_orders_for_symbol(trade, sym, skip_client_ids=exempt)
+                        if active:
+                            ids, _ok = cancel_jv_orders_for_symbol(
+                                trade, sym, skip_client_ids=_orphan_source(sym)
+                            )
                         else:
                             ids, _ok = cancel_jv_orders_for_symbol(trade, sym)
                     except Exception:  # noqa: BLE001

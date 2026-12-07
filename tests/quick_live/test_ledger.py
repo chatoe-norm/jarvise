@@ -1824,11 +1824,14 @@ def test_client_id_does_not_own_a_regular_order_from_an_algo_attempt(tmp_path: P
 _EXECUTE_SWEEP_IMPORT = """from jarvise_assist.quick_live.main_sweep import (
     QuickSweepReadError,
     quick_sweep_exempt_ids,
+    quick_sweep_exemption_on,
     without_exempt_ids,
 )"""
-_WATCH_SWEEP_IMPORT = (
-    "from jarvise_assist.quick_live.main_sweep import QuickSweepReadError, quick_sweep_exempt_ids"
-)
+_WATCH_SWEEP_IMPORT = """from jarvise_assist.quick_live.main_sweep import (
+    QuickSweepReadError,
+    quick_sweep_exempt_ids,
+    quick_sweep_exemption_on,
+)"""
 
 
 def test_main_modules_do_not_import_the_ledger() -> None:

@@ -24,6 +24,7 @@ from jarvise_assist.execute import (
     client_order_id,
     run_entry_sequence,
 )
+from jarvise_assist.quick_live.main_sweep import QuickSweepReadError
 from jarvise_assist.quick_live.repo import set_inert_override
 from jarvise_assist.store import upsert_watch_position
 from jarvise_assist.watch import _cleanup_flat_symbol_leftovers, run_assist_watch
@@ -309,23 +310,6 @@ def test_premarket_does_not_cancel_live_quick_sl_while_main_enters(
     try:
         _seed_entry(conn)
         _attempt(conn, state="ACCEPTED_NOT_TERMINAL")
-        _attempt_entry = {
-            "attempt_id": "att-mkt",
-            "intent_id": "intent-mkt",
-            "venue": "demo",
-            "account_fp": "fp",
-            "symbol": "DOGEUSDT",
-            "leg": "entry",
-            "client_order_id": "jv-quickmkt0000-mkt",
-            "state": "SENT",
-            "created_at_ms": 1,
-            "updated_at_ms": 1,
-        }
-        cols = list(_attempt_entry)
-        conn.execute(
-            f"INSERT INTO assist_quick_attempt ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
-            tuple(_attempt_entry[col] for col in cols),
-        )
         conn.commit()
         transport = _entry_transport(_ENTRY, _algos())
         result = _enter(conn, transport)
@@ -419,7 +403,14 @@ def test_close_orphan_read_error_cancels_nothing(tmp_path: Path, caplog: pytest.
         book = SweepBook(_algos())
         ok = _orphan_cancel_after_close(book, conn=conn, intent_id=_ENTRY, symbol="DOGEUSDT")
         assert ok is False
-        assert book.calls == []
+        assert _cancelled(book) == []
+        assert ("open_algo_orders", "DOGEUSDT", False) in book.calls
+        assert not any(call[0] == "cancel_algo_by_client_id" for call in book.calls)
+        logged = conn.execute(
+            "SELECT step FROM assist_exec_log WHERE intent_id = ?",
+            (_ENTRY,),
+        ).fetchall()
+        assert [row[0] for row in logged] == ["orphan_cancel"]
         _assert_class_only(caplog)
     finally:
         conn.close()
@@ -588,3 +579,131 @@ def test_intent_scoped_cancel_ignores_skip() -> None:
     assert ok is True
     assert ids == ["1"]
     assert ("open_algo_orders", "DOGEUSDT", True) in book.calls
+
+
+def test_attempt_committed_during_the_list_is_skipped(tmp_path: Path) -> None:
+    """A Quick row committed after the list returns, before cancels, is kept."""
+    conn = _db(tmp_path, "late-list.db")
+    try:
+
+        class _Late(SweepBook):
+            def open_algo_orders(
+                self, *, symbol: str | None = None, strict: bool = False
+            ) -> list[dict[str, Any]]:
+                self.calls.append(("open_algo_orders", symbol, strict))
+                _attempt(conn)
+                conn.commit()
+                return [dict(row) for row in self.algos]
+
+        book = _Late(_algos())
+        out = _flat(conn, book)
+        assert _cancelled(book) == ["88"]
+        assert out["jv_cancelled"] == ["88"]
+        assert out["jv_failed"] is False
+    finally:
+        conn.close()
+
+
+def test_close_orphan_rereads_before_direct_sl_cancel(tmp_path: Path) -> None:
+    """An id recorded during the list cancels is skipped on the direct sl0 call."""
+    conn = _db(tmp_path, "reread.db")
+    try:
+        sl0 = client_order_id(_COLLIDE, "sl0")
+        sl1 = client_order_id(_COLLIDE, "sl1")
+        inserted = {"done": False}
+
+        class _Late(SweepBook):
+            def cancel_algo(self, *, symbol: str, algo_id: str | int) -> dict[str, str]:
+                self.calls.append(("cancel_algo", symbol, str(algo_id)))
+                if not inserted["done"]:
+                    _attempt(conn, client_order_id=sl0)
+                    conn.commit()
+                    inserted["done"] = True
+                return {"algoId": str(algo_id)}
+
+        book = _Late(_algos(quick_id=sl0))
+        ok = _orphan_cancel_after_close(book, conn=conn, intent_id=_COLLIDE, symbol="DOGEUSDT")
+        assert ok is True
+        assert ("cancel_algo", "DOGEUSDT", "77") in book.calls
+        assert ("cancel_algo_by_client_id", "DOGEUSDT", sl0) not in book.calls
+        assert ("cancel_algo_by_client_id", "DOGEUSDT", sl1) in book.calls
+    finally:
+        conn.close()
+
+
+def test_skip_callable_read_error_lists_then_cancels_nothing() -> None:
+    def _boom() -> frozenset[str]:
+        raise QuickSweepReadError("OperationalError")
+
+    book = SweepBook(_algos())
+    ids, ok = cancel_jv_orders_for_symbol(book, "DOGEUSDT", skip_client_ids=_boom)
+    assert (ids, ok) == ([], False)
+    assert book.calls == [("open_algo_orders", "DOGEUSDT", False)]
+
+
+def test_close_orphan_read_and_audit_failure_does_not_escape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="jarvise_assist.execute")
+    conn = _db(tmp_path, "both-fail.db")
+    try:
+        _drop_attempts(conn)
+
+        def _boom(*_args: object, **_kwargs: object) -> None:
+            raise sqlite3.OperationalError("disk")
+
+        monkeypatch.setattr("jarvise_assist.execute.insert_exec_log", _boom)
+        book = SweepBook(_algos())
+        ok = _orphan_cancel_after_close(book, conn=conn, intent_id=_ENTRY, symbol="DOGEUSDT")
+        assert ok is False
+        assert _cancelled(book) == []
+        assert not any(call[0] == "cancel_algo_by_client_id" for call in book.calls)
+        assert "disk" not in caplog.text
+        _assert_class_only(caplog)
+    finally:
+        conn.close()
+
+
+def _store_setting(conn: sqlite3.Connection, value: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO assist_quick_inert_setting (key, value, source, updated_at_ms)
+        VALUES ('quick_main_sweep_exempt', ?, 'test', 1)
+        """,
+        (value,),
+    )
+    conn.commit()
+
+
+def test_flat_bad_setting_cancels_nothing(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING, logger="jarvise_assist.watch")
+    conn = _db(tmp_path, "bad-setting.db")
+    try:
+        _store_setting(conn, "ON")
+        book = SweepBook(_algos())
+        out = _flat(conn, book)
+        assert _cancelled(book) == []
+        assert ("open_algo_orders", "DOGEUSDT", False) not in book.calls
+        assert out["jv_failed"] is True
+        matched = [rec for rec in caplog.records if "ValueError" in rec.message]
+        assert matched
+        assert all(rec.exc_info is None for rec in matched)
+        assert "ON" not in caplog.text
+    finally:
+        conn.close()
+
+
+def test_flat_missing_setting_table_cancels_nothing(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING, logger="jarvise_assist.watch")
+    conn = _db(tmp_path, "no-setting.db")
+    try:
+        conn.execute("DROP TABLE assist_quick_inert_setting")
+        conn.commit()
+        book = SweepBook(_algos())
+        out = _flat(conn, book)
+        assert _cancelled(book) == []
+        assert ("open_algo_orders", "DOGEUSDT", False) not in book.calls
+        assert out["jv_failed"] is True
+        _assert_class_only(caplog)
+    finally:
+        conn.close()

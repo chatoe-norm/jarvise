@@ -136,9 +136,17 @@ Hidden inert setting (not shown in `q settings`). Approved M-1, option A: no sym
 |---|---|---|---|
 | `quick_main_sweep_exempt` | `qswex` | `on` | `on` / `off` |
 
-`on`: the four unscoped Main `jv-` sweeps (`watch.py` flat-check, `watch.py` orphan cancel, `execute.py` `_orphan_cancel_after_close`, `execute.py` pre-market) skip client ids of Quick attempts on that symbol whose `state` is not `TERMINAL` (`terminal_outcome` is null). An `assist_quick_order_ref` on the symbol contributes the same ids from its attempt. The read is a SELECT on the caller's connection. A failed read cancels nothing on that symbol for the cycle.
+`on`: the four unscoped Main `jv-` sweeps (`watch.py` flat-check, `watch.py` orphan cancel, `execute.py` `_orphan_cancel_after_close`, `execute.py` pre-market) skip client ids Quick may still own on that symbol. Exempt states are `PLANNED` (including an unused slot), `RECORDED`, `SENT`, `ACCEPTED_NOT_TERMINAL`, `UNKNOWN_HELD`, and `WRITTEN_OFF`. `TERMINAL` is not exempt. `ABORTED` is not exempt: that row is written only before dispatch, so no order was sent.
 
-`off`: those sweeps cancel every `jv-` algo id and do not read `assist_quick_attempt` or `assist_quick_order_ref`.
+`WRITTEN_OFF` stays exempt on purpose. Spec §3.2 item 7 adopts a written-off attempt that later shows up as an order, so Main must not delete it. `qswex off` is the global escape hatch.
+
+The exempt set is read after the exchange open-algo list. `_orphan_cancel_after_close` reads it again before the direct sl0/sl1 cancels. An `assist_quick_order_ref` on the symbol contributes the same ids from its attempt when that attempt is exempt. The read is a SELECT on the caller's connection. A failed read cancels nothing on that symbol for that call.
+
+`off` still reads the `assist_quick_inert_setting` row (one SELECT). It does not read `assist_quick_attempt` or `assist_quick_order_ref`. Those sweeps then cancel every `jv-` algo id.
+
+A database without the migration 52 Quick tables fail-closes these Main `jv-` sweeps. The failure is logged with the exception class name only. The deployed database is at migration 52.
+
+After a failed read, the close-triggered sweeps (the flat-check and the watch orphan cancel) are one-shot. The next Main pre-market sweep on that symbol is the retry. The flat site already sends its leftover notice.
 
 The intent-scoped cleanup (`cancel_jv_orders_for_symbol` with `intent_id`) is unchanged. Limit entries stay disabled until L-1, L-2, and L-3 all hold.
 

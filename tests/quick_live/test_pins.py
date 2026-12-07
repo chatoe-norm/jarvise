@@ -294,11 +294,14 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
 _EXECUTE_SWEEP_IMPORT = """from jarvise_assist.quick_live.main_sweep import (
     QuickSweepReadError,
     quick_sweep_exempt_ids,
+    quick_sweep_exemption_on,
     without_exempt_ids,
 )"""
-_WATCH_SWEEP_IMPORT = (
-    "from jarvise_assist.quick_live.main_sweep import QuickSweepReadError, quick_sweep_exempt_ids"
-)
+_WATCH_SWEEP_IMPORT = """from jarvise_assist.quick_live.main_sweep import (
+    QuickSweepReadError,
+    quick_sweep_exempt_ids,
+    quick_sweep_exemption_on,
+)"""
 
 
 def test_existing_src_does_not_import_quick_live() -> None:
