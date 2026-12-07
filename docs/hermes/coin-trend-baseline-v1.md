@@ -19,7 +19,7 @@ The golden calls `evaluate_cards`. It does not place orders, write the ledger, o
 
 ## Gate map
 
-Lines are the pinned file. `In v1` means the check is part of this baseline. A log-only row is computed for the shadow log and leaves `passed` unchanged. An absent row has no code in this file.
+Lines are the pinned file. `In v1` means the check is part of this baseline. A log-only row is computed for the shadow log and leaves `passed` unchanged. An absent row has no code in this file. `sha only` means the check is in the pinned file but no golden case exercises it, so only the sha256 pin guards it.
 
 | Gate | Symbol | Line | Kind | In v1 |
 | --- | --- | --- | --- | --- |
