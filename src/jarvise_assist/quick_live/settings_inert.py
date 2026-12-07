@@ -454,7 +454,7 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         minimum=1,
         maximum=10000,
         help=(
-            "Trade ids stored on an external-settle ack. Only ids at or above "
+            "Trade ids stored on an external-settle ack. Only ids above "
             "the generation floor count. Above this, clear is refused."
         ),
     ),

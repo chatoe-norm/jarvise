@@ -2067,9 +2067,9 @@ class _Settle:
 
     The generation stays flat after this ack. ``through_trade_id`` and
     ``boundary_ts_ms`` are the trade and time cutoffs. ``known_trade_ids``
-    are the symbol's fills that were already stored. A later fill inside
-    that cutoff, or a new fill attributed to this intent, contradicts the
-    settlement and does not return the quantity.
+    are the fills already stored with a trade id above the generation floor.
+    A later fill inside that cutoff, or a new fill attributed to this intent,
+    contradicts the settlement and does not return the quantity.
     """
 
     through_trade_id: int
@@ -2394,14 +2394,15 @@ def _settlement_contradicted(
     """True when a fill disagrees with a permanent close.
 
     A fill at or before the cutoff that was not in the ack, or any later
-    fill attributed to this intent, re-quarantines the symbol. Fills below
-    the generation floor are outside this ack. The open quantity stays zero.
+    fill attributed to this intent, re-quarantines the symbol. A fill with
+    trade id at or below the generation floor is outside this generation,
+    matching attribution (``trade_id > floor``). The open quantity stays zero.
     """
     for fill in fills:
         if str(fill["symbol"]) != symbol:
             continue
         trade_id = int(fill["trade_id"])
-        if trade_id < floor:
+        if trade_id <= floor:
             continue
         if trade_id <= settle.through_trade_id and trade_id not in settle.known_trade_ids:
             return True
@@ -4167,8 +4168,8 @@ def clear_external_ownership(
     Clear is allowed only when this symbol is flat on the fresh bound read and
     the account read, the account is not in hedge mode, no reference conflict
     is open, and there is no open regular or algo order. A same-side
-    unattributed fill after the hit refuses. Trade ids at or above the
-    generation floor are stored, and a count above
+    unattributed fill after the hit refuses. Trade ids above the generation
+    floor are stored, and a count above
     ``quick_ledger_settle_known_ids_max`` refuses. Anything else writes
     nothing. ``cleared`` means the symbol left quarantine. A repeat is
     ``already_cleared``. A closed generation that is still quarantined is
@@ -4298,7 +4299,7 @@ def _ack_external_close(
         if _same_side_add_after(fills, symbol, hit.side, hit_id):
             return LedgerResult(False, "external_after_hit")
         floor = int(plan["generation_start_trade_id"])
-        known = sorted(trade_id for trade_id in stored_ids if trade_id >= floor)
+        known = sorted(trade_id for trade_id in stored_ids if trade_id > floor)
         if len(known) > settings.settle_known_ids_max:
             return LedgerResult(False, "known_ids")
         prepared.append((hit.intent_id, known))

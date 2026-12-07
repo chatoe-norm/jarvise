@@ -635,8 +635,8 @@ def test_late_preclear_fill_makes_a_repeat_clear_settlement_contradicted(tmp_pat
         conn.close()
 
 
-def test_clear_stores_ids_at_or_above_the_generation_floor(tmp_path: Path) -> None:
-    """Known ids omit fills below the floor, and the ack records the prior state."""
+def test_clear_stores_ids_above_the_generation_floor(tmp_path: Path) -> None:
+    """Known ids are strictly above the floor. The floor id does not re-quarantine."""
     conn, fp = _account(tmp_path)
     try:
         book = ExchangeBook()
@@ -673,10 +673,13 @@ def test_clear_stores_ids_at_or_above_the_generation_floor(tmp_path: Path) -> No
         )
         assert cleared.reason == "cleared"
         assert cleared.ok
+        stored_floor = conn.execute("SELECT trade_id FROM assist_quick_fill WHERE trade_id=20").fetchone()
+        assert stored_floor is not None
         for kind in ("owner_clear", "external_settle"):
             detail = _details(conn, kind)[-1]
             assert detail["prior_state"] == "contradicted"
-            assert detail["known_trade_ids"] == [20, 21, 22]
+            assert detail["known_trade_ids"] == [21, 22]
+            assert 20 not in detail["known_trade_ids"]
         released = project(conn, VENUE, fp, None, now_ms=_ACK)
         assert "BTCUSDT" not in released.contradicted_symbols
     finally:

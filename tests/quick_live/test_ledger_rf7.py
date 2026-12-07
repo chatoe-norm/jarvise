@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
-from tests.quick_live.test_ledger import MONO, VENUE, WALL, _account
-from tests.quick_live.test_ledger_matrix import _admit, _deal, _plans
-from tests.quick_live.test_ledger_rf6 import _clash_entry, _closed_flat
+from tests.quick_live.test_ledger import MONO, VENUE, WALL, ExchangeBook, _account
+from tests.quick_live.test_ledger_matrix import _admit, _deal, _ingest, _own, _plans, _trade
+from tests.quick_live.test_ledger_rf6 import _clash_entry, _closed_flat, _events
 
-from jarvise_assist.quick_live.ledger import project, repair_ledger
+from jarvise_assist.quick_live.ledger import (
+    build_ledger_settings,
+    clear_external_ownership,
+    external_confirm,
+    project,
+    repair_ledger,
+)
 
 _ACK = WALL + 1_000
 _SETTLE_MS = 300_000
@@ -29,6 +36,20 @@ def _flat_ops(conn) -> list[str]:
         op = detail.get("op")
         found.append("flat_seen" if op is None else str(op))
     return found
+
+
+def _insert_zero_fill(conn, fp: str, trade_id: int) -> None:
+    conn.execute(
+        """
+        INSERT INTO assist_quick_fill (
+            venue, account_fp, symbol, trade_id, order_id, qty_signed, price,
+            realized_pnl, commission, commission_asset, asset_price, event_ts_ms,
+            intent_id, attempt_id, leg, first_seen_at_ms
+        ) VALUES (?,?, 'BTCUSDT', ?, '1', '0', NULL, '0', '0', 'USDT', NULL, ?, NULL, NULL, NULL, ?)
+        """,
+        (VENUE, fp, trade_id, WALL, WALL),
+    )
+    conn.commit()
 
 
 def test_ref_conflict_blocks_the_account_after_the_settle_window(tmp_path: Path) -> None:
@@ -95,5 +116,55 @@ def test_ref_conflict_blocks_the_account_after_the_settle_window(tmp_path: Path)
         )
         assert owned.ref_conflict
         assert owned.contradicted
+    finally:
+        conn.close()
+
+
+def test_known_ids_below_the_floor_do_not_count_toward_the_cap(tmp_path: Path) -> None:
+    """Claude r13 LOW 4. The cap is applied after the floor filter.
+
+    Three ids below the floor plus the floor id itself stay under a cap of
+    two, which is the number of ids strictly above the floor. Counting the
+    lower ids refuses the ack.
+    """
+    conn, fp = _account(tmp_path)
+    try:
+        book = ExchangeBook()
+        _trade(book, 20, "0")
+        assert _admit(conn, book, fp, proposal=_deal(cap="100")).ok
+        _own(conn, fp, "55", client_id="cid-entry")
+        _trade(book, 21, "1", order_id="55")
+        _trade(book, 22, "-1", order_id="999")
+        book.set_position("0")
+        assert _ingest(conn, fp, book).ok
+        for trade_id in (4, 5, 6):
+            _insert_zero_fill(conn, fp, trade_id)
+        before = _events(conn)
+        capped = replace(build_ledger_settings(), settle_known_ids_max=2)
+        cleared = clear_external_ownership(
+            conn,
+            venue=VENUE,
+            account_fp=fp,
+            symbol="BTCUSDT",
+            confirm=external_confirm("BTCUSDT"),
+            now_ms=_ACK,
+            reader=book,
+            settings=capped,
+        )
+        assert cleared.reason == "cleared", cleared.reason
+        assert cleared.ok
+        assert _events(conn) > before
+        row = conn.execute(
+            """
+            SELECT detail_json FROM assist_quick_event
+            WHERE kind='external_settle'
+            ORDER BY id DESC
+            LIMIT 1
+            """
+        ).fetchone()
+        assert row is not None
+        detail = json.loads(str(row["detail_json"]))
+        assert detail["known_trade_ids"] == [21, 22]
+        assert all(trade_id not in detail["known_trade_ids"] for trade_id in (4, 5, 6, 20))
     finally:
         conn.close()
