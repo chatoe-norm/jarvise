@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 from typing import Any
 
@@ -166,6 +167,8 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "quick_http_timeout_s",
         "quick_write_timeout_s",
         "quick_probe_limit_dev_pct",
+        "quick_protect_stale_exinfo_max_min",
+        "quick_protect_stale_clock_max_min",
     ]
     entry = INERT_REGISTRY[0]
     assert entry.alias == "dbbusy"
@@ -366,9 +369,47 @@ def test_main_paths_do_not_import_quick_repo() -> None:
     assert "def renew_exec_recovery_lease(" in store
 
 
-def test_quick_live_imports_no_execute_private() -> None:
-    import ast
+def _private_execute_attrs(tree: ast.AST) -> list[str]:
+    """Names like ``x._sign_params`` after ``import jarvise_assist.execute as x``."""
+    module_aliases: set[str] = set()
+    package_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "jarvise_assist.execute":
+                    if alias.asname:
+                        module_aliases.add(alias.asname)
+                    else:
+                        package_aliases.add("jarvise_assist")
+        if isinstance(node, ast.ImportFrom) and node.module == "jarvise_assist":
+            for alias in node.names:
+                if alias.name == "execute":
+                    module_aliases.add(alias.asname or "execute")
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Attribute) or not node.attr.startswith("_"):
+            continue
+        value = node.value
+        if isinstance(value, ast.Name) and value.id in module_aliases:
+            found.append(node.attr)
+        if (
+            isinstance(value, ast.Attribute)
+            and value.attr == "execute"
+            and isinstance(value.value, ast.Name)
+            and value.value.id in package_aliases
+        ):
+            found.append(node.attr)
+    return found
 
+
+def test_execute_alias_private_attribute_is_caught() -> None:
+    tree = ast.parse("import jarvise_assist.execute as x\nvalue = x._sign_params\n")
+    assert _private_execute_attrs(tree) == ["_sign_params"]
+    direct = ast.parse("import jarvise_assist.execute\nvalue = jarvise_assist.execute._request\n")
+    assert _private_execute_attrs(direct) == ["_request"]
+
+
+def test_quick_live_imports_no_execute_private() -> None:
     root = Path(__file__).resolve().parents[2] / "src" / "jarvise_assist" / "quick_live"
     assert (root / "transport.py").is_file()
     for path in root.rglob("*.py"):
@@ -378,9 +419,24 @@ def test_quick_live_imports_no_execute_private() -> None:
         assert "execute._" not in text, path
         assert "ลองใหม่" not in text, path
         tree = ast.parse(text)
+        assert _private_execute_attrs(tree) == [], path
         for node in ast.walk(tree):
             if not isinstance(node, ast.ImportFrom) or node.module != "jarvise_assist.execute":
                 continue
             for alias in node.names:
                 assert not alias.name.startswith("_"), (path, alias.name)
                 assert alias.name != "BinanceTradeClient"
+
+
+def test_only_probe_calls_probe_allow() -> None:
+    root = Path(__file__).resolve().parents[2] / "src"
+    callers: list[str] = []
+    for path in root.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        if "probe_allow" not in text:
+            continue
+        callers.append(str(path.relative_to(root)))
+    assert sorted(callers) == [
+        "jarvise_assist/quick_live/probe.py",
+        "jarvise_assist/venue_window.py",
+    ]

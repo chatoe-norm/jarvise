@@ -20,6 +20,7 @@ from jarvise_assist.quick_live.client import (
     SignedWriteRefused,
     UnfencedWrite,
 )
+from jarvise_assist.quick_live.identity import key_fingerprint
 from jarvise_assist.quick_live.ledger import RateWindow, apply_exchange_limit
 from jarvise_assist.quick_live.repo import (
     acquire_symbol_lease,
@@ -132,14 +133,23 @@ def _routes(clock: Clock, orders: list[httpx.Response]) -> tuple[list[httpx.Requ
     return seen, handler
 
 
-def _send(adapter: BinanceAdapter, fp: str, venue: str = "live", **kwargs: object) -> dict[str, object]:
+def _send(
+    adapter: BinanceAdapter,
+    fp: str,
+    venue: str = "live",
+    allow: BlockedWrite | None = None,
+    **kwargs: object,
+) -> dict[str, object]:
     spec = attempt(account_fp=fp, venue=venue, **kwargs)  # type: ignore[arg-type]
     body = adapter.market_order(
         symbol="BTCUSDT",
         side="BUY",
         qty=Decimal("0.001"),
         client_id=spec.client_order_id,
-        dispatch=DispatchContext(spec=spec, allow=_allow("demo" if venue == "demo" else "live")),
+        dispatch=DispatchContext(
+            spec=spec,
+            allow=allow if allow is not None else _allow("demo" if venue == "demo" else "live"),
+        ),
     )
     return body
 
@@ -175,8 +185,15 @@ def test_sign_once_wire_bytes_match_the_hash_and_windows_differ(
     got = next(request for request in seen if request.url.path == "/fapi/v3/positionRisk")
     assert f"recvWindow={inert_int('quick_recv_window_ms')}".encode() in _query(got)
     assert b"symbol=BTCUSDT" in _query(got)
-    assert ("POST", float(inert_int("quick_write_timeout_s"))) in capture.timeouts
-    assert ("GET", float(inert_int("quick_http_timeout_s"))) in capture.timeouts
+    write_s = float(inert_int("quick_write_timeout_s"))
+    read_s = float(inert_int("quick_http_timeout_s"))
+    posted = next(item for item in capture.timeouts if item[0] == "POST")
+    read = next(item for item in capture.timeouts if item[0] == "GET")
+    assert isinstance(posted[1], httpx.Timeout)
+    assert posted[1].connect == write_s
+    assert posted[1].read == write_s and posted[1].write == write_s and posted[1].pool == write_s
+    assert isinstance(read[1], httpx.Timeout)
+    assert read[1].connect == read_s and read[1].read == read_s
     with pytest.raises(QuickTransportError) as stale:
         _send(adapter, fp)
     assert stale.value.sent is False
@@ -215,7 +232,7 @@ def test_unfenced_persist_failure_and_lease_loss_send_nothing(tmp_path: Path) ->
             side="BUY",
             qty=Decimal("0.001"),
             client_id=spec.client_order_id,
-            dispatch=DispatchContext(spec=spec, allow=_allow("live"), after_persist=lose),
+            dispatch=DispatchContext(spec=spec, allow=_allow("live"), _after_persist=lose),
         )
     assert leased.value.sent is False
     assert leased.value.reason == "fence"
@@ -241,7 +258,7 @@ def test_margin_and_released_lease_are_not_sent(tmp_path: Path) -> None:
             side="BUY",
             qty=Decimal("0.001"),
             client_id=spec.client_order_id,
-            dispatch=DispatchContext(spec=spec, allow=_allow("live"), after_persist=tight),
+            dispatch=DispatchContext(spec=spec, allow=_allow("live"), _after_persist=tight),
         )
     assert margin.value.reason == "fence"
     assert not any(request.method == "POST" for request in seen)
@@ -257,7 +274,7 @@ def test_margin_and_released_lease_are_not_sent(tmp_path: Path) -> None:
             side="BUY",
             qty=Decimal("0.001"),
             client_id=spec2.client_order_id,
-            dispatch=DispatchContext(spec=spec2, allow=_allow("live"), after_persist=drop),
+            dispatch=DispatchContext(spec=spec2, allow=_allow("live"), _after_persist=drop),
         )
     assert released.value.reason == "fence"
     assert not any(request.method == "POST" for request in seen)
@@ -441,7 +458,7 @@ def test_rate_ban_refuses_before_send_and_after_persist(tmp_path: Path) -> None:
             side="BUY",
             qty=Decimal("0.001"),
             client_id=spec.client_order_id,
-            dispatch=DispatchContext(spec=spec, allow=_allow("live"), after_persist=plant),
+            dispatch=DispatchContext(spec=spec, allow=_allow("live"), _after_persist=plant),
         )
     assert late.value.sent is False
     assert "POST" not in seen2
@@ -491,7 +508,22 @@ def test_blocked_window_refuses_live_and_allows_verified_demo(
     grant2 = acquire_symbol_lease(conn, "demo", demo_fp, "BTCUSDT", "entry-1", clock.wall, clock.mono)
     assert grant2.ok
     adapter2, capture2 = _adapter(conn, clock, handler, "demo", demo_fp)
-    body = _send(adapter2, demo_fp, venue="demo", attempt_id="attempt-demo", client_order_id="cid-demo")
+    trusted = BlockedWrite(
+        origin="quick",
+        venue="demo",
+        trade_key_fp="not-the-key",
+        read_key_fp="not-the-key",
+        expected_trade_fp=key_fingerprint("demo", "trade-key-demo"),
+        expected_read_fp=key_fingerprint("demo", "read-key-demo"),
+    )
+    body = _send(
+        adapter2,
+        demo_fp,
+        venue="demo",
+        allow=trusted,
+        attempt_id="attempt-demo",
+        client_order_id="cid-demo",
+    )
     assert body["status"] == "FILLED"
     assert "POST" in seen
     capture2.close()

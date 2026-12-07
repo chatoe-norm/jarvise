@@ -46,11 +46,20 @@ def test_every_category_has_thai_and_no_retry() -> None:
 
 def test_success_ignores_lateness() -> None:
     assert is_success(200, None) is True
+    assert is_success(201, None) is True
+    assert is_success(299, None) is True
     assert is_success(200, 0) is True
     assert is_success(200, 200) is True
     assert is_success(200, -1111) is False
+    assert is_success(302, None) is False
+    assert is_success(300, None) is False
     assert is_success(400, None) is False
     assert is_success(500, None) is False
+    redirect = classify_exchange_error(
+        phase="write_after_send", http_status=302, reject_codes=DEFAULT_REJECT_CODES
+    )
+    assert redirect.category == UNKNOWN
+    assert redirect.query_after is True
     assert binance_code({"code": "200"}) == 200
     assert binance_code({"code": "-1111"}) == -1111
     assert binance_code({"code": True}) is None
