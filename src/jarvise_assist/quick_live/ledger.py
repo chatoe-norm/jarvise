@@ -421,6 +421,15 @@ def guarded_call(reader: LedgerReader, method: str, /, **kwargs: Any) -> Any:
     return getattr(reader, method)(**kwargs)
 
 
+def assert_no_ledger_io(method: str) -> None:
+    """Raise ``LedgerIoError`` when a ledger transaction is open.
+
+    Network code calls this before a socket and before a rate write so a
+    request cannot run inside ``BEGIN IMMEDIATE``.
+    """
+    _guard(method)
+
+
 def _read(reader: LedgerReader, method: str, /, **kwargs: Any) -> Any:
     return guarded_call(reader, method, **kwargs)
 
@@ -1461,6 +1470,57 @@ def apply_exchange_limit(
         return LedgerResult(False, "db_failed")
     if banned:
         _alert(alert, "ban", "rate")
+    return LedgerResult(True, "recorded")
+
+
+def record_rate_observation(
+    conn: sqlite3.Connection,
+    *,
+    venue: str,
+    now_ms: int,
+    windows: tuple[RateWindow, ...],
+    http_status: int | None = None,
+    code: int | None = None,
+    retry_after_s: int | None = None,
+    alert: AlertHook | None = None,
+    settings: LedgerSettings | None = None,
+) -> LedgerResult:
+    """Record weight and order-count headers, or a 429 / -1003 / 418.
+
+    Header ``used`` is absolute (``add_cost`` stays off). A 418 or 429 uses
+    ``apply_exchange_limit``. No network, and no write while a ledger
+    transaction is already open. An empty non-limit observation is a no-op.
+    """
+    assert_no_ledger_io("record_rate_observation")
+    banned = http_status == _HTTP_BAN
+    limited = http_status == _HTTP_TOO_MANY or code == _CODE_TOO_MANY
+    if not windows and not banned and not limited:
+        return LedgerResult(True, "empty")
+    if banned or limited:
+        if not windows:
+            return LedgerResult(False, "no_window")
+        return apply_exchange_limit(
+            conn,
+            venue=venue,
+            now_ms=now_ms,
+            windows=windows,
+            http_status=http_status,
+            code=code,
+            retry_after_s=retry_after_s,
+            alert=alert,
+            settings=settings,
+        )
+    resolved = resolve_ledger_settings(settings, conn)
+    venue_s = _venue(venue)
+    wall = _ms(now_ms, "now_ms")
+    for window in windows:
+        _check_window(window)
+    try:
+        with _ledger_tx(conn, resolved):
+            _record_windows(conn, venue_s, windows, wall, add_cost=False)
+    except sqlite3.Error:
+        _rollback_quietly(conn)
+        return LedgerResult(False, "db_failed")
     return LedgerResult(True, "recorded")
 
 

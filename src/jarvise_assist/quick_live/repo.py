@@ -45,6 +45,7 @@ from jarvise_assist.quick_live.settings_inert import (
     inert_int,
     parse_stored_inert,
 )
+from jarvise_assist.quick_live.transport_settings import build_transport_settings
 from jarvise_ingest.db import transaction
 
 Purpose = Literal["entry", "guard"]
@@ -771,9 +772,11 @@ def set_inert_override(
 ) -> SettingResult:
     """Validate one override and, when ``apply`` is set, store it.
 
-    The merged fence settings must still satisfy the lease invariant. A value
-    outside the registry, or a merge that breaks that invariant, raises
-    ``ValueError`` and writes nothing. ``None`` raises ``ValueError`` as well.
+    The merged fence settings must still satisfy the lease invariant, and the
+    merged transport settings must still satisfy the write-timeout invariant.
+    A value outside the registry, or a merge that breaks either invariant,
+    raises ``ValueError`` and writes nothing. ``None`` raises ``ValueError``
+    as well.
     Clearing an override is ``clear_inert_override``. The empty display text
     of an unset decimal default stays in ``default_inert_text``.
     """
@@ -790,12 +793,14 @@ def set_inert_override(
     trial = {**load_inert_overrides(conn), entry.key: text}
     _require_backoff_pair(trial)
     merged = build_fence_settings(trial)
+    build_transport_settings(trial)
     if not apply:
         return SettingResult(True, "preview", entry.key, text)
     with _quick_tx(conn, merged):
         trial = {**load_inert_overrides(conn), entry.key: text}
         _require_backoff_pair(trial)
         build_fence_settings(trial)
+        build_transport_settings(trial)
         conn.execute(
             """
             INSERT INTO assist_quick_inert_setting (key, value, source, updated_at_ms)
@@ -839,6 +844,7 @@ def clear_inert_override(
     trial = dict(current)
     del trial[entry.key]
     merged = build_fence_settings(trial)
+    build_transport_settings(trial)
     if not apply:
         return SettingResult(True, "preview", entry.key, restored)
     with _quick_tx(conn, merged):
@@ -848,6 +854,7 @@ def clear_inert_override(
         trial = dict(current)
         del trial[entry.key]
         build_fence_settings(trial)
+        build_transport_settings(trial)
         conn.execute("DELETE FROM assist_quick_inert_setting WHERE key=?", (entry.key,))
         _event(
             conn,
@@ -1040,6 +1047,55 @@ def record_attempt(
     except sqlite3.Error:
         _rollback_quietly(conn)
         return RecordResult(False, "persist_failed", spec.attempt_id)
+
+
+def abort_recorded_attempt(
+    conn: sqlite3.Connection,
+    attempt_id: str,
+    *,
+    now_ms: int,
+    reason: str,
+    settings: FenceSettings | None = None,
+) -> bool:
+    """Abort one ``RECORDED`` attempt that was not handed to the socket.
+
+    A row in any other state is left as it is. Returns True only when this
+    call changed the row. No network.
+    """
+    settings = resolve_fence_settings(settings, conn)
+    attempt = _text(attempt_id, "attempt_id")
+    wall = _ms(now_ms, "now_ms")
+    why = _text(reason, "reason")
+    with _quick_tx(conn, settings):
+        row = conn.execute(
+            """
+            SELECT venue, symbol, epoch, intent_id, state
+            FROM assist_quick_attempt WHERE attempt_id=?
+            """,
+            (attempt,),
+        ).fetchone()
+        if row is None or str(row["state"]) != "RECORDED":
+            return False
+        conn.execute(
+            """
+            UPDATE assist_quick_attempt
+            SET state='ABORTED', updated_at_ms=?
+            WHERE attempt_id=? AND state='RECORDED'
+            """,
+            (wall, attempt),
+        )
+        _event(
+            conn,
+            kind="refusal",
+            now_ms=wall,
+            venue=str(row["venue"]),
+            symbol=str(row["symbol"]),
+            epoch=None if row["epoch"] is None else int(row["epoch"]),
+            intent_id=str(row["intent_id"]),
+            attempt_id=attempt,
+            detail={"reason": why},
+        )
+        return True
 
 
 def run_fenced_dispatch(

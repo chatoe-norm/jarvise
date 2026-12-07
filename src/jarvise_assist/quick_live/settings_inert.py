@@ -495,6 +495,76 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
             "uses the default. Alert only: no order, and the 2 hour stale report stays."
         ),
     ),
+    InertSetting(
+        key="quick_recv_window_ms",
+        alias="qrecv",
+        default=5000,
+        minimum=1000,
+        maximum=10000,
+        help="recvWindow on Quick reads, in milliseconds. A missing or garbled value uses the default.",
+    ),
+    InertSetting(
+        key="quick_write_recv_window_ms",
+        alias="qwrecv",
+        default=3000,
+        minimum=500,
+        maximum=10000,
+        help=(
+            "recvWindow on Quick writes, in milliseconds. "
+            "quick_dispatch_valid_ms must be at least this value. "
+            "A missing or garbled value uses the default."
+        ),
+    ),
+    InertSetting(
+        key="quick_time_sync_min",
+        alias="qsync",
+        default=10,
+        minimum=1,
+        maximum=60,
+        help="Minutes a Quick clock estimate may be reused. A missing or garbled value uses the default.",
+    ),
+    InertSetting(
+        key="quick_max_clock_skew_ms",
+        alias="qskew",
+        default=1000,
+        minimum=100,
+        maximum=5000,
+        help=(
+            "Refuse a new Quick entry when |offset| + uncertainty exceeds this many milliseconds. "
+            "A missing or garbled value uses the default."
+        ),
+    ),
+    InertSetting(
+        key="quick_http_timeout_s",
+        alias="qhttp",
+        default=10,
+        minimum=3,
+        maximum=30,
+        help="HTTP timeout for Quick reads and public calls, in seconds. A missing or garbled value uses the default.",
+    ),
+    InertSetting(
+        key="quick_write_timeout_s",
+        alias="qwhttp",
+        default=3,
+        minimum=1,
+        maximum=10,
+        help=(
+            "HTTP timeout for Quick writes, in seconds. "
+            "It must be at most quick_write_recv_window_ms/1000. "
+            "A missing or garbled value uses the default."
+        ),
+    ),
+    InertSetting(
+        key="quick_probe_limit_dev_pct",
+        alias="qfar",
+        default=20,
+        minimum=5,
+        maximum=50,
+        help=(
+            "Percent the demo probe limit sits away from the mark, on the non-marketable side. "
+            "A missing or garbled value uses the default."
+        ),
+    ),
 )
 
 
