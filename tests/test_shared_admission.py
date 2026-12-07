@@ -788,6 +788,58 @@ def test_locked_database_refuses_without_a_row(tmp_path: Path, monkeypatch: pyte
     conn.close()
 
 
+def _busy_ms(conn: sqlite3.Connection) -> int:
+    row = conn.execute("PRAGMA busy_timeout").fetchone()
+    assert row is not None
+    return int(row[0])
+
+
+def test_busy_timeout_is_restored_after_pass_refuse_and_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    path = tmp_path / "timeout.db"
+    conn = open_db(path)
+    _mode(conn, "enforced")
+    conn.execute(
+        """
+        INSERT INTO assist_quick_inert_setting (key, value, source, updated_at_ms)
+        VALUES ('quick_db_busy_ms', '4000', 'test', 1)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """
+    )
+    conn.commit()
+    arm(conn, venue="demo")
+    conn.execute("PRAGMA busy_timeout = 8000")
+    seen: list[int] = []
+
+    def on_locked() -> None:
+        seen.append(_busy_ms(conn))
+
+    passed = reserve_main_entry(conn, intent_id="busy-pass", snap=_snap(), now_ms=NOW, on_locked=on_locked)
+    assert passed.ok is True and passed.reason == "reserved"
+    assert seen == [4000]
+    assert _busy_ms(conn) == 8000
+
+    refused = reserve_main_entry(
+        conn,
+        intent_id="busy-refuse",
+        snap=replace(_snap(), risk_usdt=Decimal("15")),
+        now_ms=NOW,
+    )
+    assert refused.ok is False and refused.reason == "risk_cap"
+    assert _busy_ms(conn) == 8000
+
+    def locked(_conn: sqlite3.Connection) -> Any:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr("jarvise_assist.shared_admission.transaction", locked)
+    errored = reserve_main_entry(conn, intent_id="busy-error", snap=_snap(), now_ms=NOW)
+    assert errored.ok is False and errored.reason == "shared_unavailable"
+    assert _busy_ms(conn) == 8000
+    conn.close()
+
+
 def test_confirm_maps_database_error_to_thai_without_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

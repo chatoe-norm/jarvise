@@ -313,7 +313,12 @@ def reserve_main_entry(
     busy = read_int_setting(conn, "quick_db_busy_ms")
     if busy is None:
         return ReserveOutcome(False, REASON_UNAVAILABLE)
+    previous: int | None = None
     try:
+        row = conn.execute("PRAGMA busy_timeout").fetchone()
+        if row is None:
+            return ReserveOutcome(False, REASON_UNAVAILABLE)
+        previous = int(row[0])
         conn.execute(f"PRAGMA busy_timeout = {int(busy)}")
         with transaction(conn):
             _recheck_and_insert(conn, intent_id=intent_id, snap=snap, now_ms=now_ms, on_locked=on_locked)
@@ -321,6 +326,12 @@ def reserve_main_entry(
         return ReserveOutcome(False, exc.reason)
     except sqlite3.Error:
         return ReserveOutcome(False, REASON_UNAVAILABLE)
+    finally:
+        if previous is not None:
+            try:
+                conn.execute(f"PRAGMA busy_timeout = {int(previous)}")
+            except sqlite3.Error:
+                pass
     return ReserveOutcome(True, "reserved")
 
 
