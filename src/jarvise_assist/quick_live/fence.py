@@ -13,6 +13,7 @@ from jarvise_assist.quick_live.settings_inert import (
     parse_reject_codes,
     parse_stored_inert,
 )
+from jarvise_assist.shared_admission import MODE_KEY, normalize_stored_mode
 
 # Fixed order before every signed write (§3.2 item 1). A swapped step is an error.
 DISPATCH_ORDER: tuple[str, ...] = ("build", "sign", "persist", "recheck", "send")
@@ -86,6 +87,11 @@ def load_inert_overrides(conn: sqlite3.Connection) -> dict[str, str]:
         if inert_by_name(key) is None:
             raise ValueError(key)
         raw = str(row["value"])
+        if key == MODE_KEY:
+            # Unknown or padded text fails closed as enforced. The stored
+            # value is the normalized mode, which parse_stored_inert accepts.
+            found[key] = normalize_stored_mode(raw)
+            continue
         parse_stored_inert(key, raw)
         found[key] = raw
     return found

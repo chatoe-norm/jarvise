@@ -42,7 +42,7 @@ def test_fresh_db_is_52_and_rerun_writes_nothing(tmp_path: Path) -> None:
     conn = connect(tmp_path)
     try:
         version = conn.execute("PRAGMA user_version").fetchone()
-        assert version is not None and int(version[0]) == 53
+        assert version is not None and int(version[0]) == 54
         armed = arm(conn)
         grant = acquire_symbol_lease(
             conn,
@@ -87,7 +87,7 @@ def test_upgrade_from_51_keeps_lease_rows(tmp_path: Path) -> None:
     again = open_db(path)
     try:
         version = again.execute("PRAGMA user_version").fetchone()
-        assert version is not None and int(version[0]) == 53
+        assert version is not None and int(version[0]) == 54
         row = again.execute("SELECT epoch, holder_id FROM assist_quick_lease").fetchone()
         assert row is not None and int(row["epoch"]) == 1 and row["holder_id"] == "holder"
         assert again.execute("SELECT COUNT(*) FROM assist_quick_inert_setting").fetchone()[0] == 0

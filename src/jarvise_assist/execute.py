@@ -72,6 +72,17 @@ from jarvise_assist.quick_live.main_sweep import (
     without_exempt_ids,
 )
 from jarvise_assist.quick_tags import MSG_QUICK_OPEN, quick_symbols
+from jarvise_assist.shared_admission import (
+    AdmissionSnap,
+    admission_mode,
+    algo_block_reason,
+    count_open_algos,
+    entry_algo_slots,
+    fold_headroom,
+    read_entry_headroom,
+    release_main_reservation,
+    reserve_main_entry,
+)
 from jarvise_assist.sizing import (
     MAX_LEVERAGE,
     ExistingIdea,
@@ -89,6 +100,7 @@ from jarvise_assist.sizing import (
     real_stop_loss_usdt,
     round_level_to_tick,
     size_signal,
+    sized_real_risk_usdt,
 )
 from jarvise_assist.store import (
     advice_already_sent,
@@ -1596,11 +1608,13 @@ def _existing_ideas_from_trade(
     risk_pct: Decimal,
     now_ms_value: int,
     positions: list[FuturesPosition] | None = None,
+    on_orders: Callable[[list[dict[str, Any]], bool], None] | None = None,
 ) -> list[ExistingIdea]:
     """Reuse signals.build_existing_ideas with trade-account positions/orders.
 
     ``positions`` skips a second ``position_risk`` when the caller already read them.
-    Other callers keep the old read.
+    Other callers keep the old read. ``on_orders`` sees the same order list, or
+    a failure flag when that read raises.
     """
     from jarvise_assist.signals import build_existing_ideas
 
@@ -1608,8 +1622,12 @@ def _existing_ideas_from_trade(
         positions = trade.position_risk()
     try:
         orders = trade.all_open_orders()
+        failed = False
     except Exception:  # noqa: BLE001
         orders = []
+        failed = True
+    if on_orders is not None:
+        on_orders(orders, failed)
     return build_existing_ideas(
         conn,
         positions=positions,
@@ -1663,6 +1681,8 @@ _REASON_TH: dict[str, str] = {
     "portfolio_cap": "เต็มเพดานความเสี่ยงรวม",
     "cfg_changed": "ค่าตั้งเปลี่ยน — กด 🔄 อัปเดตราคา",
     "budget_exceeded": "ความเสี่ยงที่ stop (รวมค่าธรรมเนียม) เกินงบ risk — ไม่ส่ง",
+    "algo_cap": "algo order เต็ม",
+    "shared_unavailable": "ตรวจทรัพยากรร่วมไม่ได้ — ไม่ส่ง",
 }
 
 
@@ -2065,6 +2085,49 @@ def _stale_card_levels(
     return None
 
 
+_RECOVERY_RELEASE = frozenset({"done", "failed", "expired", "cancelled", "stale", "not_found", "declined"})
+
+
+def _release_shared(conn: Any, intent_id: str, reason: str) -> None:
+    """Release a Main reservation. A failure stays held and does not change the reply."""
+    try:
+        release_main_reservation(conn, source_id=intent_id, reason=reason, now_ms=now_ms())
+    except Exception as exc:  # noqa: BLE001 — release must not change the owner reply
+        logger.warning("shared reservation release failed type=%s", type(exc).__name__)
+
+
+def _main_entry_intent(intent: dict[str, Any] | None) -> bool:
+    if not isinstance(intent, dict) or str(intent.get("kind") or "") != "entry":
+        return False
+    preview = intent.get("preview")
+    return not (isinstance(preview, dict) and preview.get("origin") == "quick")
+
+
+def _release_after_entry_result(conn: Any, intent_id: str, result: str) -> None:
+    try:
+        status = result.status if isinstance(result, ExecResult) else ""
+        if status in {"unknown", "recovering", "confirmed", "preview"}:
+            return
+        if status == "done":
+            _release_shared(conn, intent_id, "done")
+            return
+        if status == "failed":
+            logged = conn.execute(
+                """
+                SELECT 1 FROM assist_exec_log
+                WHERE intent_id=? AND step IN ('market', 'market_attempt')
+                LIMIT 1
+                """,
+                (intent_id,),
+            ).fetchone()
+            _release_shared(conn, intent_id, "failed" if logged is not None else "not_sent")
+            return
+        if status:
+            _release_shared(conn, intent_id, status)
+    except Exception as exc:  # noqa: BLE001 — release must not change the owner reply
+        logger.warning("shared reservation release failed type=%s", type(exc).__name__)
+
+
 def _confirm_guards_entry(
     conn: Any,
     intent: dict[str, Any],
@@ -2094,6 +2157,7 @@ def _confirm_guards_entry(
         return "expired"
     if not analysis_is_fresh(analysis, now_ms=now_ms_value):
         return "stale_analysis"
+    exchange_snap_ms = now_ms_value
     try:
         positions = trade.position_risk()
     except Exception as exc:  # noqa: BLE001
@@ -2172,27 +2236,86 @@ def _confirm_guards_entry(
     budget = balance * (risk_pct / Decimal("100")) if balance > 0 else Decimal("0")
     if budget > 0 and real_stop_loss_usdt(qty=qty, entry=mark, stop=stop) > budget:
         return "below_min_notional"
-    existing = _existing_ideas_from_trade(
+    book_orders: list[dict[str, Any]] = []
+    orders_failed = False
+
+    def _capture_orders(orders: list[dict[str, Any]], failed: bool) -> None:
+        nonlocal orders_failed
+        orders_failed = failed
+        book_orders.extend(orders)
+
+    mode = admission_mode(conn)
+    intent["_admission_mode"] = mode
+    book_existing = _existing_ideas_from_trade(
         conn,
         trade,
         balance=balance,
         risk_pct=risk_pct,
         now_ms_value=now_ms_value,
         positions=positions,
+        on_orders=_capture_orders if mode == "enforced" else None,
     )
+    existing = book_existing
+    available_for_margin = available
+    shared_head = None
+    idea_cap: int | None = None
+    if mode == "enforced":
+        if orders_failed:
+            return "shared_unavailable"
+        shared_head = read_entry_headroom(conn, now_ms=now_ms_value)
+        if shared_head is None:
+            return "shared_unavailable"
+        existing, available_for_margin, idea_cap = fold_headroom(
+            book_existing,
+            available,
+            shared_head.risk_usdt,
+            shared_head.margin_usdt,
+            idea_slots=shared_head.idea_slots,
+            slot_risk=shared_head.slot_risk_usdt,
+        )
     cand = SignalCandidate(sized=sized, confidence=1.0, symbol_rank=0)
     admitted, rejected = admit_signals(
         existing=existing,
         candidates=[cand],
         balance=balance,
         max_risk_pct=portfolio_risk_cap_pct(risk_pct),
+        max_ideas=idea_cap,
     )
     if rejected:
         return "risk_cap"
-    admitted, dropped = assign_shared_leverage(admitted, available_balance=available)
+    admitted, dropped = assign_shared_leverage(admitted, available_balance=available_for_margin)
     if dropped:
         return "margin_cap"
     final = admitted[0].sized
+    if shared_head is not None:
+        slots = entry_algo_slots(preview_target)
+        block = algo_block_reason(
+            conn,
+            open_algos=count_open_algos(book_orders),
+            inflight_algos=shared_head.algo_slots,
+            this_slots=slots,
+        )
+        if block is not None:
+            return block
+        leverage = int(final.leverage)
+        margin_usdt = final.notional / Decimal(leverage) if leverage > 0 else final.notional
+        intent["_admission"] = AdmissionSnap(
+            balance=balance,
+            available=available,
+            risk_pct=risk_pct,
+            exchange_risk_usdt=sum((item.risk_usdt for item in book_existing), Decimal("0")),
+            exchange_count=len(book_existing),
+            open_algo_count=count_open_algos(book_orders),
+            pre_leverage=cand,
+            final_qty=final.qty,
+            risk_usdt=sized_real_risk_usdt(final),
+            margin_usdt=margin_usdt,
+            leverage=leverage,
+            algo_slots=slots,
+            symbol=symbol,
+            side=side,
+            snap_ms=exchange_snap_ms,
+        )
     # Persist resized confirm fields before run_entry_sequence reads preview["qty"].
     # Keep card entry for signal-drift analytics; confirm_entry is the live mark used to size.
     updated_preview = {
@@ -5794,6 +5917,32 @@ def handle_exec_callback(
                             )
                             send(text)
                             return {"ok": False, "reason": "registration_failed"}
+                    if not is_quick_ey:
+                        carried = intent.get("_admission_mode")
+                        reserved = reserve_main_entry(
+                            conn,
+                            intent_id=intent_id,
+                            snap=intent.get("_admission")
+                            if isinstance(intent.get("_admission"), AdmissionSnap)
+                            else None,
+                            now_ms=ts,
+                            mode=carried if isinstance(carried, str) else None,
+                        )
+                        if not reserved.ok:
+                            text = _reason_th(reserved.reason)
+                            finish_exec_intent(
+                                conn,
+                                intent_id,
+                                status="failed",
+                                result_text=text,
+                                expect_status="confirmed",
+                            )
+                            if mid is not None:
+                                edit(int(mid), text, reply_markup={"inline_keyboard": []})
+                                send(text)
+                            else:
+                                send(text)
+                            return {"ok": False, "reason": reserved.reason}
                     result = run_entry_sequence(
                         conn,
                         intent_id,
@@ -5810,6 +5959,7 @@ def handle_exec_callback(
 
                         maybe_expire_quick_registration(conn, intent_id, now_ms=ts)
                         return out
+                    _release_after_entry_result(conn, intent_id, result)
                     return _finish_send(result)
 
                 if prefix == "ms:":
@@ -5860,6 +6010,8 @@ def handle_exec_callback(
                         result_text=text,
                         expect_status="confirmed",
                     )
+                    if prefix == "ey:" and _main_entry_intent(intent):
+                        _release_shared(conn, intent_id, "not_sent")
                 if prefix == "ms:":
                     _strip_ms_buttons()
                 # Quick ey: after live registration committed, a pre-market audit
@@ -6060,6 +6212,8 @@ def _recovery_notify(
             from jarvise_assist.quick_execute import maybe_expire_quick_registration
 
             maybe_expire_quick_registration(conn, intent_id, now_ms=now_ms())
+    if wrote and status in _RECOVERY_RELEASE and _main_entry_intent(prev):
+        _release_shared(conn, intent_id, status)
     if wrote and send is not None and text != prev_text:
         send(text)
 

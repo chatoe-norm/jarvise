@@ -471,6 +471,18 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
             "off still reads this setting row."
         ),
     ),
+    InertSetting(
+        key="shared_reservation_ttl_s",
+        alias="rsvttl",
+        default=600,
+        minimum=60,
+        maximum=3600,
+        help=(
+            "Seconds a held Main reservation stays visible after it was created. "
+            "Readers ignore an older row only when its Main intent is terminal or missing. "
+            "A non-terminal intent keeps counting. Readers never delete the row."
+        ),
+    ),
 )
 
 
