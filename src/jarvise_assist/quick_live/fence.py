@@ -86,6 +86,11 @@ def load_inert_overrides(conn: sqlite3.Connection) -> dict[str, str]:
         if inert_by_name(key) is None:
             raise ValueError(key)
         raw = str(row["value"])
+        if key == "quick_ledger_shared_admission" and raw not in {"observe", "enforced"}:
+            # Unknown stored text fails closed as enforced. parse_stored_inert
+            # still rejects that text; only this loader substitutes it.
+            found[key] = "enforced"
+            continue
         parse_stored_inert(key, raw)
         found[key] = raw
     return found

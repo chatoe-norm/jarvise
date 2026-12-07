@@ -2992,6 +2992,49 @@ def _migrate_assist_venue_window(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+_ASSIST_SHARED_RESERVATION_SQL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS assist_shared_reservation (
+    venue          TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp     TEXT NOT NULL,
+    source         TEXT NOT NULL CHECK (source = 'main'),
+    source_id      TEXT NOT NULL,
+    symbol         TEXT NOT NULL,
+    side           TEXT NOT NULL CHECK (side IN ('long','short')),
+    risk_usdt      TEXT NOT NULL,
+    margin_usdt    TEXT NOT NULL,
+    algo_slots     INTEGER NOT NULL CHECK (algo_slots >= 0),
+    created_at_ms  INTEGER NOT NULL,
+    released_at_ms INTEGER,
+    release_reason TEXT,
+    PRIMARY KEY (venue, account_fp, source, source_id)
+)""",
+    """CREATE TABLE IF NOT EXISTS assist_shared_admission_audit (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode      TEXT NOT NULL CHECK (mode IN ('observe','enforced')),
+    set_at_ms INTEGER NOT NULL,
+    set_by    TEXT NOT NULL,
+    reason    TEXT NOT NULL
+)""",
+    """CREATE TRIGGER IF NOT EXISTS assist_shared_admission_audit_no_update
+BEFORE UPDATE ON assist_shared_admission_audit
+BEGIN SELECT RAISE(ABORT, 'shared admission audit is append-only'); END""",
+    """CREATE TRIGGER IF NOT EXISTS assist_shared_admission_audit_no_delete
+BEFORE DELETE ON assist_shared_admission_audit
+BEGIN SELECT RAISE(ABORT, 'shared admission audit is append-only'); END""",
+)
+
+
+def _migrate_assist_shared_reservation(conn: sqlite3.Connection) -> None:
+    """Main in-flight reservations (migration 54). Additive and idempotent.
+
+    ``CREATE ... IF NOT EXISTS`` via ``conn.execute`` only. No ``executescript``,
+    no ``ALTER`` of existing tables, and no data writes. A missing admission
+    setting row means observe.
+    """
+    for statement in _ASSIST_SHARED_RESERVATION_SQL:
+        conn.execute(statement)
+
+
 # Ordered, numbered migrations. PRAGMA user_version records the last applied step so a
 # multi-step evolution runs exactly once per database. ``repair=True`` marks cheap,
 # idempotent additive steps (column sniff + ALTER ADD) that also re-run on every open so
@@ -3052,6 +3095,7 @@ MIGRATIONS: tuple[tuple[int, str, Any, bool], ...] = (
     (51, "partner_username", _migrate_partner_username, True),
     (52, "assist_quick_live_ledger", _migrate_assist_quick_live_ledger, True),
     (53, "assist_venue_window", _migrate_assist_venue_window, True),
+    (54, "assist_shared_reservation", _migrate_assist_shared_reservation, True),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 

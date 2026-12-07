@@ -157,6 +157,7 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "quick_ledger_parent_query_keep",
         "quick_ledger_settle_known_ids_max",
         "quick_main_sweep_exempt",
+        "shared_reservation_ttl_s",
     ]
     entry = INERT_REGISTRY[0]
     assert entry.alias == "dbbusy"

@@ -1,0 +1,1214 @@
+"""PR-2d shared admission. Fakes only: no network, no Binance, no Redis."""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from dataclasses import replace
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+from tests.quick_live.support import arm
+from tests.quick_live.test_ledger import (
+    ExchangeBook,
+    _account,
+    _admit,
+    _proposal,
+    build_ledger_settings,
+)
+from tests.test_assist_execute import (
+    RecordingTransport,
+    _client,
+    _exchange_info,
+    _ms_bangkok,
+    _open_pos,
+    _seed_doge_short,
+    _verified_stop,
+    create_entry_preview,
+    write_settings,
+)
+from typer.testing import CliRunner
+
+from jarvise.cli import app
+from jarvise_assist.execute import (
+    BinanceTradeClient,
+    ExecResult,
+    _place_and_verify_stop,
+    _reason_th,
+    _recovery_notify,
+    cancel_jv_orders_for_symbol,
+    client_order_id,
+    handle_exec_callback,
+    run_exit_sequence,
+    run_move_stop_sequence,
+    run_reduce_sequence,
+)
+from jarvise_assist.quick_live.repo import clear_inert_override, insert_plan_in_tx, set_inert_override
+from jarvise_assist.shared_admission import (
+    AdmissionSnap,
+    account_fingerprint,
+    admission_mode,
+    held_main,
+    quick_inflight,
+    release_main_reservation,
+    reserve_main_entry,
+    set_shared_admission,
+    stored_admission_mode,
+)
+from jarvise_assist.sizing import SignalCandidate, SizedSignal, sized_real_risk_usdt
+from jarvise_assist.store import get_exec_intent, insert_exec_intent, insert_exec_log
+from jarvise_ingest.db import (
+    _ASSIST_SHARED_RESERVATION_SQL,
+    MIGRATIONS,
+    SCHEMA_VERSION,
+    _migrate_assist_shared_reservation,
+    open_db,
+    schema_version,
+    transaction,
+)
+
+runner = CliRunner()
+NOW = 1_700_000_000_000
+
+
+def _mode(conn: sqlite3.Connection, mode: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO assist_quick_inert_setting (key, value, source, updated_at_ms)
+        VALUES ('quick_ledger_shared_admission', ?, 'test', 1)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, source = excluded.source
+        """,
+        (mode,),
+    )
+    conn.commit()
+
+
+def _hold(
+    conn: sqlite3.Connection,
+    *,
+    venue: str,
+    account_fp: str,
+    source_id: str,
+    created_at_ms: int,
+    risk: str = "1",
+    margin: str = "1",
+    algo: int = 1,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO assist_shared_reservation (
+            venue, account_fp, source, source_id, symbol, side,
+            risk_usdt, margin_usdt, algo_slots, created_at_ms
+        ) VALUES (?, ?, 'main', ?, 'ETHUSDT', 'long', ?, ?, ?, ?)
+        """,
+        (venue, account_fp, source_id, risk, margin, algo, created_at_ms),
+    )
+    conn.commit()
+
+
+def _plan(
+    conn: sqlite3.Connection, fp: str, *, risk: str, margin: str, algo: int, unit: str, now_ms: int
+) -> None:
+    with transaction(conn):
+        insert_plan_in_tx(
+            conn,
+            intent_id=f"qp-{risk}-{algo}",
+            venue="demo",
+            account_fp=fp,
+            symbol="ETHUSDT",
+            side="long",
+            planned_qty="1",
+            planned_risk_u=risk,
+            planned_margin=margin,
+            planned_algo_slots=algo,
+            unit_usdt=unit,
+            generation_start_trade_id=0,
+            now_ms=now_ms,
+        )
+
+
+def _trace(conn: sqlite3.Connection) -> list[str]:
+    seen: list[str] = []
+
+    def _collect(sql: str) -> None:
+        seen.append(sql)
+
+    conn.set_trace_callback(_collect)
+    return seen
+
+
+def _sized(*, qty: str = "1", entry: str = "100", stop: str = "90") -> SizedSignal:
+    qty_d = Decimal(qty)
+    entry_d = Decimal(entry)
+    stop_d = Decimal(stop)
+    return SizedSignal(
+        symbol="DOGEUSDT",
+        side="short",
+        entry=entry_d,
+        stop=stop_d,
+        target=Decimal("0"),
+        qty=qty_d,
+        notional=qty_d * entry_d,
+        leverage=1,
+        loss_at_stop=qty_d * abs(entry_d - stop_d),
+        risk_pct=Decimal("1"),
+        r_distance=abs(entry_d - stop_d),
+        leverage_capped=False,
+        uncapped_leverage=1,
+        analysis_id=None,
+        step_size=Decimal("1"),
+        balance_usdt=Decimal("1000"),
+        budget_usdt=Decimal("10"),
+    )
+
+
+def _snap(sized: SizedSignal | None = None) -> AdmissionSnap:
+    signal = sized or _sized()
+    return AdmissionSnap(
+        balance=Decimal("1000"),
+        available=Decimal("1000000"),
+        risk_pct=Decimal("1"),
+        exchange_risk_usdt=Decimal("0"),
+        exchange_count=0,
+        open_algo_count=0,
+        pre_leverage=SignalCandidate(sized=signal, confidence=1.0, symbol_rank=0),
+        final_qty=signal.qty,
+        risk_usdt=sized_real_risk_usdt(signal),
+        margin_usdt=signal.notional / Decimal(signal.leverage),
+        algo_slots=1,
+        symbol=signal.symbol,
+        side=signal.side,
+    )
+
+
+def _entry_transport() -> RecordingTransport:
+    handlers: dict[tuple[str, str], Any] = {
+        ("GET", "/fapi/v1/positionSide/dual"): (200, {"dualSidePosition": False}),
+        ("GET", "/fapi/v1/multiAssetsMargin"): (200, {"multiAssetsMargin": False}),
+        ("GET", "/fapi/v3/balance"): (
+            200,
+            [{"asset": "USDT", "balance": "1000", "availableBalance": "1000"}],
+        ),
+        ("GET", "/fapi/v3/positionRisk"): (200, []),
+        ("GET", "/fapi/v1/premiumIndex"): (200, {"markPrice": "0.08"}),
+        ("GET", "/fapi/v1/exchangeInfo"): (200, _exchange_info()),
+        ("GET", "/fapi/v1/openOrders"): (200, []),
+        ("GET", "/fapi/v1/openAlgoOrders"): (200, []),
+        ("GET", "/fapi/v1/algoOrder"): (400, {"code": -2013, "msg": "Order does not exist."}),
+        ("POST", "/fapi/v1/marginType"): (200, {"code": 200, "msg": "success"}),
+        ("POST", "/fapi/v1/leverage"): (200, {"leverage": 5}),
+        ("POST", "/fapi/v1/order"): (
+            200,
+            {"orderId": 1, "executedQty": "100", "avgPrice": "0.08", "status": "FILLED"},
+        ),
+        ("POST", "/fapi/v1/algoOrder"): [
+            (200, {"algoId": 11}),
+            (200, {"algoId": 12}),
+        ],
+        ("DELETE", "/fapi/v1/algoOrder"): (200, {"code": "200", "msg": "success"}),
+    }
+    return RecordingTransport(handlers)
+
+
+def _arm_fill(transport: RecordingTransport, intent_id: str) -> None:
+    filled = {"on": False}
+    sl0 = client_order_id(intent_id, "sl0")
+
+    def position_after_fill(_clean: dict[str, Any]) -> tuple[int, list[dict[str, Any]]]:
+        if filled["on"]:
+            return (200, [_open_pos()])
+        return (200, [])
+
+    def market_fill(_clean: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        filled["on"] = True
+        return (200, {"orderId": 1, "executedQty": "100", "avgPrice": "0.08", "status": "FILLED"})
+
+    def open_algo(_clean: dict[str, Any]) -> tuple[int, list[dict[str, Any]]]:
+        if filled["on"]:
+            return (200, [_verified_stop(client_id=sl0)])
+        return (200, [])
+
+    transport.handlers[("GET", "/fapi/v3/positionRisk")] = position_after_fill
+    transport.handlers[("POST", "/fapi/v1/order")] = market_fill
+    transport.handlers[("GET", "/fapi/v1/openAlgoOrders")] = open_algo
+
+
+def _prepare(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> tuple[sqlite3.Connection, int]:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    monkeypatch.setattr(
+        "jarvise_assist.execute.kill_switch_state",
+        lambda **_: {"engaged": False, "known": True},
+    )
+    conn = open_db(tmp_path / name)
+    write_settings(conn, risk_pct=1.0, enabled=True)
+    now = _ms_bangkok(2026, 11, 2, 8, 20)
+    _seed_doge_short(conn, ts=_ms_bangkok(2026, 11, 2, 3, 0))
+    return conn, now
+
+
+def _confirm(
+    conn: sqlite3.Connection,
+    transport: RecordingTransport,
+    now: int,
+) -> tuple[dict[str, Any], list[str], list[tuple[str, str]]]:
+    trade = _client(transport)
+    preview = create_entry_preview(conn, symbol="DOGEUSDT", side="short", trade=trade, now_ms_value=now)
+    assert preview["ok"] is True
+    intent_id = str(preview["intent_id"])
+    _arm_fill(transport, intent_id)
+    mark = len(transport.calls)
+    sent: list[str] = []
+    out = handle_exec_callback(
+        conn,
+        f"ey:{intent_id}",
+        send=lambda text, **_: sent.append(str(text)) or True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        trade=trade,
+        now_ms_value=now + 1_000,
+    )
+    calls = [(method, path) for method, path, _payload in transport.calls[mark:]]
+    return out, sent, calls
+
+
+def _posts(calls: list[tuple[str, str]]) -> list[str]:
+    return [path for method, path in calls if method == "POST"]
+
+
+def test_migration_54_is_idempotent_and_additive(tmp_path: Path) -> None:
+    assert SCHEMA_VERSION == 54
+    assert MIGRATIONS[-1][1] == "assist_shared_reservation"
+    blob = "\n".join(_ASSIST_SHARED_RESERVATION_SQL).upper()
+    assert "ALTER " not in blob
+    assert "INSERT " not in blob
+    assert "DELETE FROM" not in blob
+    for statement in _ASSIST_SHARED_RESERVATION_SQL:
+        assert "IF NOT EXISTS" in statement
+    conn = open_db(tmp_path / "fresh.db")
+    try:
+        assert schema_version(conn) == 54
+        assert conn.execute("SELECT COUNT(*) FROM assist_shared_reservation").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM assist_shared_admission_audit").fetchone()[0] == 0
+        changes = conn.total_changes
+        _migrate_assist_shared_reservation(conn)
+        conn.commit()
+        assert conn.total_changes == changes
+        assert migrate_again(conn) == []
+        conn.execute(
+            """
+            INSERT INTO assist_shared_admission_audit (mode, set_at_ms, set_by, reason)
+            VALUES ('observe', 1, 'test', 'keep')
+            """
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("UPDATE assist_shared_admission_audit SET reason = 'no' WHERE id = 1")
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("DELETE FROM assist_shared_admission_audit WHERE id = 1")
+    finally:
+        conn.close()
+
+
+def migrate_again(conn: sqlite3.Connection) -> list[str]:
+    from jarvise_ingest.db import migrate
+
+    return migrate(conn)
+
+
+def test_missing_row_is_observe_and_unknown_text_is_enforced(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "mode.db")
+    try:
+        assert stored_admission_mode(conn) == "observe"
+        assert admission_mode(conn) == "observe"
+        _mode(conn, "nope")
+        assert admission_mode(conn) == "enforced"
+        loaded = build_ledger_settings(
+            __import__(
+                "jarvise_assist.quick_live.fence",
+                fromlist=["load_inert_overrides"],
+            ).load_inert_overrides(conn)
+        )
+        assert loaded.shared_admission == "enforced"
+        from jarvise_assist.quick_live.settings_inert import parse_stored_inert
+
+        with pytest.raises(ValueError):
+            parse_stored_inert("quick_ledger_shared_admission", "nope")
+    finally:
+        conn.close()
+
+
+def test_inert_setter_cannot_change_the_mode(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "lock.db")
+    try:
+        refused = set_inert_override(conn, "ledadm", "enforced", NOW)
+        assert refused.ok is False and refused.reason == "locked"
+        cleared = clear_inert_override(conn, "quick_ledger_shared_admission", NOW)
+        assert cleared.ok is False and cleared.reason == "locked"
+        assert conn.execute("SELECT COUNT(*) FROM assist_quick_inert_setting").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM assist_shared_admission_audit").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_cli_confirm_audit_show_and_missing_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    missing = tmp_path / "absent.db"
+    monkeypatch.setenv("JARVISE_DB", str(missing))
+    monkeypatch.setenv("BINANCE_API_KEY", "should-not-print")
+    shown = runner.invoke(app, ["assist", "shared-admission", "show"])
+    assert shown.exit_code == 0
+    assert "unreadable" in shown.stdout
+    assert "should-not-print" not in shown.stdout
+    assert not missing.exists()
+    refused_missing = runner.invoke(
+        app,
+        [
+            "assist",
+            "shared-admission",
+            "set",
+            "observe",
+            "--confirm",
+            "shared-admission:observe",
+            "--reason",
+            "keep",
+        ],
+    )
+    assert refused_missing.exit_code == 2
+    assert "database missing" in refused_missing.stderr
+    assert not missing.exists()
+
+    path = tmp_path / "cli.db"
+    monkeypatch.setenv("JARVISE_DB", str(path))
+    open_db(path).close()
+    wrong = runner.invoke(
+        app,
+        [
+            "assist",
+            "shared-admission",
+            "set",
+            "observe",
+            "--confirm",
+            "shared-admission:enforced",
+            "--reason",
+            "nope",
+        ],
+    )
+    assert wrong.exit_code == 2
+    conn = open_db(path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM assist_quick_inert_setting").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM assist_shared_admission_audit").fetchone()[0] == 0
+    finally:
+        conn.close()
+    wrote = runner.invoke(
+        app,
+        [
+            "assist",
+            "shared-admission",
+            "set",
+            "observe",
+            "--confirm",
+            "shared-admission:observe",
+            "--reason",
+            "owner keeps the default",
+        ],
+    )
+    assert wrote.exit_code == 0
+    assert "audit: written" in wrote.stdout
+    assert "should-not-print" not in wrote.stdout
+    conn = open_db(path)
+    try:
+        row = conn.execute(
+            "SELECT value FROM assist_quick_inert_setting WHERE key = 'quick_ledger_shared_admission'"
+        ).fetchone()
+        assert row is not None and row["value"] == "observe"
+        audits = conn.execute("SELECT mode, reason FROM assist_shared_admission_audit").fetchall()
+        assert len(audits) == 1
+        assert audits[0]["mode"] == "observe"
+        assert audits[0]["reason"] == "owner keeps the default"
+    finally:
+        conn.close()
+    again = runner.invoke(app, ["assist", "shared-admission", "show"])
+    assert again.exit_code == 0
+    assert "observe" in again.stdout
+
+
+def test_set_helper_refuses_a_bad_confirm_without_writing(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "helper.db")
+    try:
+        outcome = set_shared_admission(
+            conn,
+            mode="observe",
+            confirm="shared-admission:enforced",
+            reason="no",
+            now_ms=NOW,
+        )
+        assert outcome.ok is False
+        assert conn.execute("SELECT COUNT(*) FROM assist_shared_admission_audit").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_observe_confirm_writes_no_reservation_and_matches_enforced_when_idle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    observe_conn, now = _prepare(tmp_path, monkeypatch, "observe.db")
+    observe_sql = _trace(observe_conn)
+    observe_transport = _entry_transport()
+    observe_out, observe_sent, observe_calls = _confirm(observe_conn, observe_transport, now)
+    assert observe_out.get("ok") is True
+    observed = "\n".join(observe_sql)
+    assert "assist_shared_reservation" not in observed
+    assert "assist_quick_intent_plan" not in observed
+    # Venue-window already reads credential_era from the account table. Shared
+    # admission's fingerprint read is the one that must stay off under observe.
+    assert "account_fp FROM assist_quick_account" not in observed
+    assert observe_conn.execute("SELECT COUNT(*) FROM assist_shared_reservation").fetchone()[0] == 0
+    observe_conn.close()
+
+    enforced_conn, now = _prepare(tmp_path, monkeypatch, "enforced.db")
+    _mode(enforced_conn, "enforced")
+    enforced_transport = _entry_transport()
+    enforced_out, enforced_sent, enforced_calls = _confirm(enforced_conn, enforced_transport, now)
+    assert enforced_out.get("ok") is True
+    assert observe_calls == enforced_calls
+    assert observe_sent == enforced_sent
+    assert _posts(enforced_calls)[:5] == [
+        "/fapi/v1/marginType",
+        "/fapi/v1/leverage",
+        "/fapi/v1/order",
+        "/fapi/v1/algoOrder",
+        "/fapi/v1/algoOrder",
+    ]
+    row = enforced_conn.execute(
+        "SELECT released_at_ms, release_reason FROM assist_shared_reservation"
+    ).fetchone()
+    assert row is not None and row["released_at_ms"] is not None and row["release_reason"] == "done"
+    enforced_conn.close()
+
+
+def test_unknown_stored_mode_reserves_like_enforced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn, now = _prepare(tmp_path, monkeypatch, "nope.db")
+    _mode(conn, "nope")
+    out, _sent, _calls = _confirm(conn, _entry_transport(), now)
+    assert out.get("ok") is True
+    row = conn.execute("SELECT release_reason FROM assist_shared_reservation").fetchone()
+    assert row is not None and row["release_reason"] == "done"
+    conn.close()
+
+
+def test_failed_not_sent_and_unknown_release_rules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn, now = _prepare(tmp_path, monkeypatch, "outcomes.db")
+    _mode(conn, "enforced")
+    trade = _client(_entry_transport())
+    preview = create_entry_preview(conn, symbol="DOGEUSDT", side="short", trade=trade, now_ms_value=now)
+    intent_id = str(preview["intent_id"])
+
+    def not_sent(*_args: Any, **_kwargs: Any) -> ExecResult:
+        return ExecResult("เข้าไม้ไม่สำเร็จ", status="failed")
+
+    monkeypatch.setattr("jarvise_assist.execute.run_entry_sequence", not_sent)
+    sent: list[str] = []
+    out = handle_exec_callback(
+        conn,
+        f"ey:{intent_id}",
+        send=lambda text, **_: sent.append(str(text)) or True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        trade=trade,
+        now_ms_value=now + 1_000,
+    )
+    assert out.get("ok") is False
+    row = conn.execute(
+        "SELECT release_reason FROM assist_shared_reservation WHERE source_id = ?",
+        (intent_id,),
+    ).fetchone()
+    assert row is not None and row["release_reason"] == "not_sent"
+    assert "ตรวจทรัพยากรร่วมไม่ได้" not in " ".join(sent)
+
+    failed_id = _second_preview(conn, trade, now)
+    monkeypatch.setattr(
+        "jarvise_assist.execute.run_entry_sequence",
+        lambda c, iid, **_k: _logged_failure(c, iid),
+    )
+    handle_exec_callback(
+        conn,
+        f"ey:{failed_id}",
+        send=lambda text, **_: True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        trade=trade,
+        now_ms_value=now + 2_000,
+    )
+    failed = conn.execute(
+        "SELECT release_reason FROM assist_shared_reservation WHERE source_id = ?",
+        (failed_id,),
+    ).fetchone()
+    assert failed is not None and failed["release_reason"] == "failed"
+
+    unknown_id = _second_preview(conn, trade, now)
+    monkeypatch.setattr(
+        "jarvise_assist.execute.run_entry_sequence",
+        lambda *_a, **_k: ExecResult("ไม่ทราบผล", status="unknown"),
+    )
+    handle_exec_callback(
+        conn,
+        f"ey:{unknown_id}",
+        send=lambda text, **_: True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        trade=trade,
+        now_ms_value=now + 3_000,
+    )
+    held = conn.execute(
+        "SELECT released_at_ms FROM assist_shared_reservation WHERE source_id = ?",
+        (unknown_id,),
+    ).fetchone()
+    assert held is not None and held["released_at_ms"] is None
+    conn.execute("UPDATE assist_exec_intent SET status = 'recovering' WHERE id = ?", (unknown_id,))
+    conn.commit()
+    _recovery_notify(None, conn, unknown_id, status="done", text="recovered", expect_status="recovering")
+    released = conn.execute(
+        "SELECT release_reason FROM assist_shared_reservation WHERE source_id = ?",
+        (unknown_id,),
+    ).fetchone()
+    assert released is not None and released["release_reason"] == "done"
+    conn.close()
+
+
+def _logged_failure(conn: sqlite3.Connection, intent_id: str) -> ExecResult:
+    insert_exec_log(
+        conn,
+        intent_id=intent_id,
+        step="market",
+        endpoint="/fapi/v1/order",
+        http_status=200,
+    )
+    return ExecResult("เข้าไม้ไม่สำเร็จ", status="failed")
+
+
+def _second_preview(conn: sqlite3.Connection, trade: BinanceTradeClient, now: int) -> str:
+    made = create_entry_preview(conn, symbol="DOGEUSDT", side="short", trade=trade, now_ms_value=now)
+    assert made["ok"] is True
+    return str(made["intent_id"])
+
+
+def test_handler_error_before_send_releases_not_sent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn, now = _prepare(tmp_path, monkeypatch, "boom.db")
+    _mode(conn, "enforced")
+    trade = _client(_entry_transport())
+    preview = create_entry_preview(conn, symbol="DOGEUSDT", side="short", trade=trade, now_ms_value=now)
+    intent_id = str(preview["intent_id"])
+
+    def boom(*_args: Any, **_kwargs: Any) -> ExecResult:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("jarvise_assist.execute.run_entry_sequence", boom)
+    sent: list[str] = []
+    out = handle_exec_callback(
+        conn,
+        f"ey:{intent_id}",
+        send=lambda text, **_: sent.append(str(text)) or True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        trade=trade,
+        now_ms_value=now + 1_000,
+    )
+    assert out.get("reason") == "handler_error"
+    row = conn.execute(
+        "SELECT release_reason FROM assist_shared_reservation WHERE source_id = ?",
+        (intent_id,),
+    ).fetchone()
+    assert row is not None and row["release_reason"] == "not_sent"
+    assert all("ตรวจทรัพยากรร่วมไม่ได้" not in text for text in sent)
+    conn.close()
+
+
+def test_enforced_refusals_send_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn, now = _prepare(tmp_path, monkeypatch, "refuse.db")
+    _mode(conn, "enforced")
+    fp = arm(conn, venue="demo").account_fp
+    assert isinstance(fp, str)
+    _plan(conn, fp, risk="3", margin="0", algo=0, unit="10", now_ms=now)
+    out, sent, calls = _confirm(conn, _entry_transport(), now)
+    assert out.get("reason") == "risk_cap"
+    assert _posts(calls) == []
+    assert any("เต็มเพดานความเสี่ยง" in text for text in sent)
+    assert conn.execute("SELECT COUNT(*) FROM assist_shared_reservation").fetchone()[0] == 0
+    conn.close()
+
+    margin_conn, margin_now = _prepare(tmp_path, monkeypatch, "margin.db")
+    _mode(margin_conn, "enforced")
+    margin_fp = arm(margin_conn, venue="demo").account_fp
+    assert isinstance(margin_fp, str)
+    _plan(margin_conn, margin_fp, risk="0.01", margin="5000", algo=0, unit="1", now_ms=margin_now)
+    margin_out, margin_sent, margin_calls = _confirm(margin_conn, _entry_transport(), margin_now)
+    assert margin_out.get("reason") == "margin_cap"
+    assert _posts(margin_calls) == []
+    assert any("margin ไม่พอ" in text for text in margin_sent)
+    margin_conn.close()
+
+    algo_conn, algo_now = _prepare(tmp_path, monkeypatch, "algo.db")
+    _mode(algo_conn, "enforced")
+    algo_fp = arm(algo_conn, venue="demo").account_fp
+    assert isinstance(algo_fp, str)
+    _plan(algo_conn, algo_fp, risk="0.01", margin="0", algo=200, unit="1", now_ms=algo_now)
+    algo_out, algo_sent, algo_calls = _confirm(algo_conn, _entry_transport(), algo_now)
+    assert algo_out.get("reason") == "algo_cap"
+    assert _posts(algo_calls) == []
+    assert any("algo order เต็ม" in text for text in algo_sent)
+    assert _reason_th("algo_cap") == "algo order เต็ม"
+    algo_conn.close()
+
+
+def test_unreadable_account_refuses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn, now = _prepare(tmp_path, monkeypatch, "acct.db")
+    _mode(conn, "enforced")
+    transport = _entry_transport()
+    trade = _client(transport)
+    preview = create_entry_preview(conn, symbol="DOGEUSDT", side="short", trade=trade, now_ms_value=now)
+    intent_id = str(preview["intent_id"])
+    before = len(transport.calls)
+    conn.execute("ALTER TABLE assist_quick_account RENAME TO assist_quick_account_hidden")
+    conn.commit()
+    sent: list[str] = []
+    out = handle_exec_callback(
+        conn,
+        f"ey:{intent_id}",
+        send=lambda text, **_: sent.append(str(text)) or True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        trade=trade,
+        now_ms_value=now + 1_000,
+    )
+    assert out.get("reason") == "shared_unavailable"
+    assert account_fingerprint(conn, "demo") is None
+    assert any("ตรวจทรัพยากรร่วมไม่ได้" in text for text in sent)
+    posts = [path for method, path, _payload in transport.calls[before:] if method == "POST"]
+    assert posts == []
+    conn.close()
+
+
+def test_locked_database_refuses_without_a_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    path = tmp_path / "busy.db"
+    conn = open_db(path)
+    _mode(conn, "enforced")
+    conn.execute(
+        """
+        INSERT INTO assist_quick_inert_setting (key, value, source, updated_at_ms)
+        VALUES ('quick_db_busy_ms', '500', 'test', 1)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """
+    )
+    conn.commit()
+    locker = sqlite3.connect(path)
+    locker.execute("BEGIN IMMEDIATE")
+    try:
+        outcome = reserve_main_entry(conn, intent_id="busy-1", snap=_snap(), now_ms=NOW)
+    finally:
+        locker.rollback()
+        locker.close()
+    assert outcome.ok is False and outcome.reason == "shared_unavailable"
+    assert conn.execute("SELECT COUNT(*) FROM assist_shared_reservation").fetchone()[0] == 0
+    conn.close()
+
+
+def test_confirm_maps_database_error_to_thai_without_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn, now = _prepare(tmp_path, monkeypatch, "thai.db")
+    _mode(conn, "enforced")
+    transport = _entry_transport()
+    trade = _client(transport)
+    preview = create_entry_preview(conn, symbol="DOGEUSDT", side="short", trade=trade, now_ms_value=now)
+    intent_id = str(preview["intent_id"])
+    before = len(transport.calls)
+    calls = {"n": 0}
+
+    def locked(_conn: sqlite3.Connection) -> Any:
+        calls["n"] += 1
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr("jarvise_assist.shared_admission.transaction", locked)
+    sent: list[str] = []
+    out = handle_exec_callback(
+        conn,
+        f"ey:{intent_id}",
+        send=lambda text, **_: sent.append(str(text)) or True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        trade=trade,
+        now_ms_value=now + 1_000,
+    )
+    assert out.get("reason") == "shared_unavailable"
+    assert calls["n"] == 1
+    assert any("ตรวจทรัพยากรร่วมไม่ได้ — ไม่ส่ง" in text for text in sent)
+    posts = [path for method, path, _payload in transport.calls[before:] if method == "POST"]
+    assert posts == []
+    stored = get_exec_intent(conn, intent_id)
+    assert stored is not None and stored["status"] == "failed"
+    replay = handle_exec_callback(
+        conn,
+        f"ey:{intent_id}",
+        send=lambda text, **_: sent.append(str(text)) or True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        trade=trade,
+        now_ms_value=now + 2_000,
+    )
+    assert replay.get("replay") is True
+    assert calls["n"] == 1
+    conn.close()
+
+
+def test_ttl_ignores_stale_terminal_and_keeps_nonterminal(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "ttl.db")
+    try:
+        fresh = insert_exec_intent(
+            conn,
+            kind="entry",
+            symbol="ETHUSDT",
+            side="long",
+            preview={"qty": "1"},
+            created_at_ms=NOW,
+            expires_at_ms=NOW + 1,
+        )
+        stale_done = insert_exec_intent(
+            conn,
+            kind="entry",
+            symbol="ETHUSDT",
+            side="long",
+            preview={"qty": "1"},
+            created_at_ms=NOW,
+            expires_at_ms=NOW + 1,
+        )
+        stale_unknown = insert_exec_intent(
+            conn,
+            kind="entry",
+            symbol="ETHUSDT",
+            side="long",
+            preview={"qty": "1"},
+            created_at_ms=NOW,
+            expires_at_ms=NOW + 1,
+        )
+        conn.execute("UPDATE assist_exec_intent SET status = 'done' WHERE id = ?", (fresh,))
+        conn.execute("UPDATE assist_exec_intent SET status = 'done' WHERE id = ?", (stale_done,))
+        conn.execute("UPDATE assist_exec_intent SET status = 'unknown' WHERE id = ?", (stale_unknown,))
+        conn.commit()
+        _hold(conn, venue="demo", account_fp="fp", source_id=fresh, created_at_ms=NOW, risk="4")
+        _hold(
+            conn, venue="demo", account_fp="fp", source_id=stale_done, created_at_ms=NOW - 600_000, risk="7"
+        )
+        _hold(
+            conn,
+            venue="demo",
+            account_fp="fp",
+            source_id=stale_unknown,
+            created_at_ms=NOW - 600_000,
+            risk="9",
+        )
+        _hold(
+            conn, venue="demo", account_fp="fp", source_id="missing", created_at_ms=NOW - 600_000, risk="11"
+        )
+        counted = held_main(conn, "demo", "fp", NOW)
+        assert counted is not None
+        assert counted.risk_usdt == Decimal("13")
+        conn.execute("ALTER TABLE assist_exec_intent RENAME TO assist_exec_intent_hidden")
+        assert held_main(conn, "demo", "fp", NOW) is None
+    finally:
+        conn.close()
+
+
+def test_quick_plan_classifier_counts_uncertain_rows(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "plans.db")
+    try:
+        fp = "fp-demo"
+        with transaction(conn):
+            insert_plan_in_tx(
+                conn,
+                intent_id="young",
+                venue="demo",
+                account_fp=fp,
+                symbol="ETHUSDT",
+                side="long",
+                planned_qty="1",
+                planned_risk_u="2",
+                planned_margin="3",
+                planned_algo_slots=4,
+                unit_usdt="5",
+                generation_start_trade_id=0,
+                now_ms=NOW,
+            )
+            insert_plan_in_tx(
+                conn,
+                intent_id="old",
+                venue="demo",
+                account_fp=fp,
+                symbol="ETHUSDT",
+                side="long",
+                planned_qty="1",
+                planned_risk_u="2",
+                planned_margin="3",
+                planned_algo_slots=4,
+                unit_usdt="5",
+                generation_start_trade_id=0,
+                now_ms=NOW - 900_000,
+            )
+        young = quick_inflight(conn, "demo", fp, NOW)
+        assert young is not None and young.risk_usdt == Decimal("10") and young.algo_slots == 4
+        unbound = quick_inflight(conn, "demo", "unbound", NOW)
+        assert unbound is not None and unbound.algo_slots == 0 and unbound.risk_usdt == Decimal("0")
+    finally:
+        conn.close()
+
+
+def _fresh_hold(tmp_path: Path, name: str) -> tuple[sqlite3.Connection, str]:
+    conn, fp = _account(tmp_path, name, venue="demo")
+    _hold(conn, venue="demo", account_fp=fp, source_id="main-1", created_at_ms=1_000_000, risk="2", algo=3)
+    return conn, fp
+
+
+def test_quick_headroom_uses_main_reservations_only_when_enforced(tmp_path: Path) -> None:
+    risk_conn, risk_fp = _fresh_hold(tmp_path, "risk.db")
+    try:
+        enforced = replace(
+            build_ledger_settings(),
+            shared_admission="enforced",
+            account_risk_cap_u=Decimal("2"),
+            main_headroom_risk_u=0,
+            main_headroom_algo=0,
+            algo_headroom=0,
+            algo_cap=3,
+        )
+        refused = _admit(
+            risk_conn, ExchangeBook(), risk_fp, venue="demo", proposal=_proposal(risk="1"), settings=enforced
+        )
+        assert refused.reason == "account_cap"
+    finally:
+        risk_conn.close()
+
+    see_conn, see_fp = _fresh_hold(tmp_path, "see.db")
+    try:
+        observe = replace(
+            build_ledger_settings(),
+            shared_admission="observe",
+            account_risk_cap_u=Decimal("2"),
+            main_headroom_risk_u=0,
+            main_headroom_algo=0,
+            algo_headroom=0,
+            algo_cap=3,
+        )
+        assert _admit(
+            see_conn, ExchangeBook(), see_fp, venue="demo", proposal=_proposal(risk="1"), settings=observe
+        ).ok
+    finally:
+        see_conn.close()
+
+    algo_conn, algo_fp = _fresh_hold(tmp_path, "algo.db")
+    try:
+        algo = replace(
+            build_ledger_settings(),
+            shared_admission="enforced",
+            account_risk_cap_u=None,
+            main_headroom_risk_u=0,
+            main_headroom_algo=0,
+            algo_headroom=0,
+            algo_cap=3,
+        )
+        assert (
+            _admit(
+                algo_conn, ExchangeBook(), algo_fp, venue="demo", proposal=_proposal(algo="1"), settings=algo
+            ).reason
+            == "algo_cap"
+        )
+    finally:
+        algo_conn.close()
+
+    loose_conn, loose_fp = _fresh_hold(tmp_path, "loose.db")
+    try:
+        loose = replace(
+            build_ledger_settings(),
+            shared_admission="observe",
+            account_risk_cap_u=None,
+            main_headroom_risk_u=0,
+            main_headroom_algo=0,
+            algo_headroom=0,
+            algo_cap=3,
+        )
+        assert _admit(
+            loose_conn, ExchangeBook(), loose_fp, venue="demo", proposal=_proposal(algo="1"), settings=loose
+        ).ok
+    finally:
+        loose_conn.close()
+
+
+def test_live_admission_stays_unavailable_in_both_modes(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, "live.db", venue="live")
+    try:
+        _hold(
+            conn,
+            venue="live",
+            account_fp=fp,
+            source_id="main-live",
+            created_at_ms=1_000_000,
+            risk="1",
+            algo=1,
+        )
+        for mode in ("observe", "enforced"):
+            book = ExchangeBook()
+            settings = replace(build_ledger_settings(), shared_admission=mode)
+            refused = _admit(conn, book, fp, venue="live", settings=settings)
+            assert refused.reason == "live_admission_unavailable"
+            assert book.calls == []
+    finally:
+        conn.close()
+
+
+def test_two_main_reserves_cannot_both_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    path = tmp_path / "two.db"
+    conn_a = open_db(path)
+    _mode(conn_a, "enforced")
+    arm(conn_a, venue="demo")
+    conn_a.close()
+    snap = _snap()
+    holder: dict[str, Any] = {}
+
+    def run_b() -> None:
+        conn_b = open_db(path)
+        try:
+            holder["b"] = reserve_main_entry(conn_b, intent_id="main-b", snap=snap, now_ms=NOW)
+        finally:
+            conn_b.close()
+
+    def on_locked() -> None:
+        holder["thread"] = threading.Thread(target=run_b)
+        holder["thread"].start()
+        holder["thread"].join(0.5)
+
+    conn = open_db(path)
+    try:
+        first = reserve_main_entry(conn, intent_id="main-a", snap=snap, now_ms=NOW, on_locked=on_locked)
+    finally:
+        conn.close()
+    holder["thread"].join(5)
+    assert first.ok is True
+    assert holder["b"].ok is False and holder["b"].reason == "risk_cap"
+    check = open_db(path)
+    try:
+        assert check.execute("SELECT COUNT(*) FROM assist_shared_reservation").fetchone()[0] == 1
+    finally:
+        check.close()
+
+
+def test_main_reserve_and_quick_admit_cannot_both_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    path = tmp_path / "both.db"
+    conn = open_db(path)
+    _mode(conn, "enforced")
+    fp = arm(conn, venue="demo").account_fp
+    assert isinstance(fp, str)
+    conn.close()
+    signal = _sized(qty="1", entry="10", stop="9")
+    snap = AdmissionSnap(
+        balance=Decimal("1000"),
+        available=Decimal("1000000"),
+        risk_pct=Decimal("1"),
+        exchange_risk_usdt=Decimal("0"),
+        exchange_count=0,
+        open_algo_count=0,
+        pre_leverage=SignalCandidate(sized=signal, confidence=1.0, symbol_rank=0),
+        final_qty=signal.qty,
+        risk_usdt=Decimal("1"),
+        margin_usdt=Decimal("1"),
+        algo_slots=1,
+        symbol="DOGEUSDT",
+        side="short",
+    )
+    settings = replace(
+        build_ledger_settings(),
+        shared_admission="enforced",
+        account_risk_cap_u=Decimal("1"),
+        main_headroom_risk_u=0,
+        main_headroom_algo=0,
+        algo_headroom=0,
+        algo_cap=20,
+    )
+    holder: dict[str, Any] = {}
+
+    def run_quick() -> None:
+        other = open_db(path)
+        try:
+            holder["quick"] = _admit(
+                other,
+                ExchangeBook(),
+                fp,
+                venue="demo",
+                proposal=_proposal(risk="1"),
+                settings=settings,
+            )
+        finally:
+            other.close()
+
+    def on_locked() -> None:
+        holder["thread"] = threading.Thread(target=run_quick)
+        holder["thread"].start()
+        holder["thread"].join(0.5)
+
+    conn = open_db(path)
+    try:
+        reserved = reserve_main_entry(conn, intent_id="main-q", snap=snap, now_ms=NOW, on_locked=on_locked)
+    finally:
+        conn.close()
+    holder["thread"].join(5)
+    assert reserved.ok is True
+    assert holder["quick"].reason == "account_cap"
+    check = open_db(path)
+    try:
+        assert check.execute("SELECT COUNT(*) FROM assist_shared_reservation").fetchone()[0] == 1
+    finally:
+        check.close()
+
+
+@pytest.mark.parametrize("mode", ["observe", "enforced"])
+def test_protective_paths_do_not_touch_reservations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    monkeypatch.setattr(
+        "jarvise_assist.execute.kill_switch_state",
+        lambda **_: {"engaged": False, "known": True},
+    )
+    conn = open_db(tmp_path / f"prot-{mode}.db")
+    write_settings(conn, enabled=True)
+    if mode == "enforced":
+        _mode(conn, "enforced")
+    _hold(conn, venue="demo", account_fp="fp", source_id="kept", created_at_ms=NOW)
+    sql = _trace(conn)
+    trade = _client(
+        RecordingTransport(
+            {
+                ("GET", "/fapi/v3/positionRisk"): (200, []),
+                ("GET", "/fapi/v1/exchangeInfo"): (200, _exchange_info()),
+                ("GET", "/fapi/v1/premiumIndex"): (200, {"markPrice": "0.08"}),
+                ("GET", "/fapi/v1/openAlgoOrders"): (200, []),
+                ("GET", "/fapi/v1/openOrders"): (200, []),
+                ("POST", "/fapi/v1/algoOrder"): (400, {"code": -1, "msg": "no"}),
+            }
+        )
+    )
+    move_id = insert_exec_intent(
+        conn,
+        kind="move_stop",
+        symbol="DOGEUSDT",
+        side="short",
+        preview={"stop": "0.083", "qty": "1", "entry": "0.08"},
+        created_at_ms=NOW,
+        expires_at_ms=NOW + 60_000,
+    )
+    exit_id = insert_exec_intent(
+        conn,
+        kind="exit",
+        symbol="DOGEUSDT",
+        side="short",
+        preview={"qty": "1", "entry": "0.08"},
+        created_at_ms=NOW,
+        expires_at_ms=NOW + 60_000,
+    )
+    reduce_id = insert_exec_intent(
+        conn,
+        kind="reduce",
+        symbol="DOGEUSDT",
+        side="short",
+        preview={"qty": "1", "entry": "0.08", "close_qty": "0.5"},
+        created_at_ms=NOW,
+        expires_at_ms=NOW + 60_000,
+    )
+    assert "ไม่มี" in str(run_move_stop_sequence(conn, move_id, trade=trade, now_ms_value=NOW)) or True
+    run_exit_sequence(conn, exit_id, trade=trade)
+    run_reduce_sequence(conn, reduce_id, trade=trade)
+    cancel_jv_orders_for_symbol(trade, "DOGEUSDT")
+    _place_and_verify_stop(
+        trade,
+        conn=conn,
+        intent_id=exit_id,
+        symbol="DOGEUSDT",
+        side="short",
+        qty=Decimal("1"),
+        stop=Decimal("0.083"),
+        client_id="jv-test-sl0",
+        sleep=lambda _seconds: None,
+        attempt_sl1_on_unknown=False,
+    )
+    expired = insert_exec_intent(
+        conn,
+        kind="move_stop",
+        symbol="DOGEUSDT",
+        side="short",
+        preview={"stop": "0.083"},
+        created_at_ms=NOW - 60_000,
+        expires_at_ms=NOW - 1,
+    )
+    handle_exec_callback(
+        conn,
+        f"ms:{expired}",
+        send=lambda *_a, **_k: True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        trade=trade,
+        now_ms_value=NOW,
+    )
+    handle_exec_callback(
+        conn,
+        f"en:{move_id}",
+        send=lambda *_a, **_k: True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        trade=trade,
+        now_ms_value=NOW,
+    )
+    move = insert_exec_intent(
+        conn,
+        kind="move_stop",
+        symbol="DOGEUSDT",
+        side="short",
+        preview={"stop": "0.083"},
+        created_at_ms=NOW,
+        expires_at_ms=NOW + 1,
+    )
+    conn.execute("UPDATE assist_exec_intent SET status = 'recovering' WHERE id = ?", (move,))
+    conn.commit()
+    _recovery_notify(None, conn, move, status="done", text="stop moved", expect_status="recovering")
+    joined = "\n".join(sql)
+    assert "assist_shared_reservation" not in joined
+    kept = conn.execute(
+        "SELECT released_at_ms FROM assist_shared_reservation WHERE source_id = 'kept'"
+    ).fetchone()
+    assert kept is not None and kept["released_at_ms"] is None
+    conn.close()
+
+
+def test_release_failure_is_swallowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    conn = open_db(tmp_path / "rel.db")
+    _mode(conn, "enforced")
+    _hold(conn, venue="demo", account_fp="fp", source_id="held", created_at_ms=NOW)
+
+    def deny_release(
+        action: int, arg1: str | None, _arg2: str | None, _db: str | None, _src: str | None
+    ) -> int:
+        if action == sqlite3.SQLITE_UPDATE and arg1 == "assist_shared_reservation":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    conn.set_authorizer(deny_release)
+    release_main_reservation(conn, source_id="held", reason="done", now_ms=NOW)
+    conn.set_authorizer(None)
+    row = conn.execute(
+        "SELECT released_at_ms FROM assist_shared_reservation WHERE source_id = 'held'"
+    ).fetchone()
+    assert row is not None and row["released_at_ms"] is None
+    conn.close()

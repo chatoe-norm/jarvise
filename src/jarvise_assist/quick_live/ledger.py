@@ -10,9 +10,11 @@ Exchange reads happen before ``BEGIN IMMEDIATE``. A refusal after the facts
 are written rolls back only the ``decide`` savepoint (plan, lease, rate
 cost). A client call or a database error rolls the whole transaction back.
 
-``quick_ledger_shared_admission`` does not hook Main. A live admit fails
-closed in both ``observe`` and ``enforced`` (reason ``live_admission_unavailable``)
-before any read. Demo and paper are unchanged.
+``quick_ledger_shared_admission`` defaults to observe. Under observe this
+module does not read Main reservations. Under enforced, held Main
+reservations are added on top of the priced Main book before the headroom
+numbers. A live admit fails closed in both modes (reason
+``live_admission_unavailable``) before any read.
 
 Policy numbers live in the inert registry. The literals below are not
 thresholds: ``0`` empty sentinel, ``1`` unit step (one trade id, one read
@@ -83,6 +85,7 @@ from jarvise_assist.quick_live.settings_inert import (
     parse_inert_decimal,
     parse_stored_inert,
 )
+from jarvise_assist.shared_admission import main_hold_for_quick
 from jarvise_ingest.db import transaction
 
 # See the module docstring. Not policy thresholds.
@@ -3009,6 +3012,19 @@ def _decide(
     if isinstance(priced, LedgerResult):
         return priced
     main_risk, main_algo = priced
+    if settings.shared_admission == "enforced":
+        held = main_hold_for_quick(
+            conn,
+            venue=venue,
+            account_fp=account_fp,
+            unit=bundle.unit,
+            now_ms=now_wall_ms,
+        )
+        if held is None:
+            return LedgerResult(False, "shared_unavailable")
+        held_risk, held_algo = held
+        main_risk += held_risk
+        main_algo += Decimal(held_algo)
     gross_u = view.gross_loss_usdt / bundle.unit
     if gross_u + view.quick_exposure + bundle.risk > bundle.cap:
         return LedgerResult(False, "day_cap")

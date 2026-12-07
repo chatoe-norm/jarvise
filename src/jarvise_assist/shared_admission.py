@@ -1,0 +1,735 @@
+"""Shared in-flight headroom for Main entry and Quick admission.
+
+Neutral module: SQL only, no Quick package import. Both sides call these
+readers. Under observe the Main confirm path reads only the mode row. Under
+enforced it also reads Quick plans and Main reservations.
+
+A missing mode row is observe. An unreadable database or an unknown stored
+mode is enforced. Readers never delete reservation rows.
+"""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+from jarvise_assist.sizing import (
+    ExistingIdea,
+    SignalCandidate,
+    admit_signals,
+    assign_shared_leverage,
+    max_open_ideas,
+    portfolio_risk_cap_pct,
+)
+from jarvise_assist.venue_window import acting_venue
+from jarvise_ingest.db import transaction
+
+logger = logging.getLogger(__name__)
+
+MODE_KEY = "quick_ledger_shared_admission"
+OBSERVE = "observe"
+ENFORCED = "enforced"
+CONFIRM_PREFIX = "shared-admission:"
+SOURCE_MAIN = "main"
+UNBOUND = "unbound"
+REASON_UNAVAILABLE = "shared_unavailable"
+REASON_ALGO = "algo_cap"
+REASON_RISK = "risk_cap"
+REASON_MARGIN = "margin_cap"
+
+_MODES = frozenset({OBSERVE, ENFORCED})
+_VENUES = frozenset({"demo", "live", "paper"})
+_HELD_STATUSES = frozenset({"preview", "confirmed", "unknown", "recovering"})
+_DONE_ATTEMPTS = frozenset({"TERMINAL", "ABORTED", "WRITTEN_OFF"})
+_ENTRY_LEGS = frozenset({"entry", "limit"})
+_RELEASE_REASONS = frozenset(
+    {
+        "done",
+        "failed",
+        "not_sent",
+        "expired",
+        "cancelled",
+        "stale",
+        "not_found",
+        "declined",
+    }
+)
+
+# Defaults duplicated from the inert registry so this module stays import-neutral.
+_INT_SETTINGS: dict[str, tuple[int, int, int]] = {
+    "quick_db_busy_ms": (3000, 500, 15000),
+    "quick_algo_cap": (200, 10, 1000),
+    "quick_algo_headroom": (5, 1, 50),
+    "quick_ledger_plan_no_attempt_ttl_s": (900, 60, 86400),
+    "shared_reservation_ttl_s": (600, 60, 3600),
+}
+
+_READ_ERROR = object()
+
+
+class _Refuse(Exception):
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class Inflight:
+    risk_usdt: Decimal
+    margin_usdt: Decimal
+    algo_slots: int
+
+    @staticmethod
+    def zero() -> Inflight:
+        return Inflight(risk_usdt=Decimal("0"), margin_usdt=Decimal("0"), algo_slots=0)
+
+
+@dataclass(frozen=True)
+class AdmissionSnap:
+    """In-memory confirm snapshot. Not written into preview JSON."""
+
+    balance: Decimal
+    available: Decimal
+    risk_pct: Decimal
+    exchange_risk_usdt: Decimal
+    exchange_count: int
+    open_algo_count: int
+    pre_leverage: SignalCandidate
+    final_qty: Decimal
+    risk_usdt: Decimal
+    margin_usdt: Decimal
+    algo_slots: int
+    symbol: str
+    side: str
+
+
+@dataclass(frozen=True)
+class ReserveOutcome:
+    ok: bool
+    reason: str
+
+
+def stored_admission_mode(conn: sqlite3.Connection) -> str | None:
+    """``observe``, ``enforced``, or None when the read fails.
+
+    A missing row is observe. Stored text outside the two modes is enforced.
+    """
+    try:
+        row = conn.execute(
+            "SELECT value FROM assist_quick_inert_setting WHERE key = ?",
+            (MODE_KEY,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return OBSERVE
+    value = str(row["value"]).strip()
+    if value in _MODES:
+        return value
+    return ENFORCED
+
+
+def admission_mode(conn: sqlite3.Connection) -> str:
+    """Mode for a decision. A failed read is enforced.
+
+    A read that opens its own transaction is committed, so a later write does
+    not share that transaction. A caller that is already inside a transaction
+    keeps it.
+    """
+    pending = not conn.in_transaction
+    mode = stored_admission_mode(conn)
+    if pending and conn.in_transaction:
+        conn.commit()
+    if mode is None:
+        return ENFORCED
+    return mode
+
+
+def read_int_setting(conn: sqlite3.Connection, key: str) -> int | None:
+    """Registry default when the row is missing. None when the read is unusable."""
+    default, low, high = _INT_SETTINGS[key]
+    try:
+        row = conn.execute(
+            "SELECT value FROM assist_quick_inert_setting WHERE key = ?",
+            (key,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return default
+    try:
+        value = int(str(row["value"]).strip())
+    except ValueError:
+        return None
+    if value < low or value > high:
+        return None
+    return value
+
+
+def account_fingerprint(conn: sqlite3.Connection, venue: str) -> str | None:
+    """Stored fingerprint, ``unbound`` when the venue has no row, None on a bad read."""
+    try:
+        row = conn.execute(
+            "SELECT account_fp FROM assist_quick_account WHERE venue = ?",
+            (venue,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return UNBOUND
+    fp = str(row["account_fp"] or "").strip()
+    if fp == "":
+        return None
+    return fp
+
+
+def entry_algo_slots(target: object) -> int:
+    """Stop plus a take-profit when the target is a positive number.
+
+    An unreadable target counts both orders.
+    """
+    try:
+        value = Decimal(str(target))
+    except (InvalidOperation, ValueError, TypeError):
+        return 2
+    if not value.is_finite():
+        return 2
+    if value > 0:
+        return 2
+    return 1
+
+
+def count_open_algos(orders: Sequence[Mapping[str, Any]]) -> int:
+    """Algo rows already returned by the account's open-order read."""
+    count = 0
+    for order in orders:
+        if not isinstance(order, dict):
+            continue
+        if (
+            _present(order.get("algoId"))
+            or _present(order.get("clientAlgoId"))
+            or _present(order.get("algoStatus"))
+        ):
+            count += 1
+    return count
+
+
+def fold_headroom(
+    existing: list[ExistingIdea],
+    available: Decimal,
+    extra_risk: Decimal,
+    extra_margin: Decimal,
+) -> tuple[list[ExistingIdea], Decimal, int | None]:
+    """Add in-flight risk without a new slot, and subtract in-flight margin.
+
+    A zero extra risk returns the same idea list and no slot override.
+    """
+    ideas = existing
+    cap: int | None = None
+    if extra_risk > 0:
+        if ideas:
+            first = ideas[0]
+            ideas = [replace(first, risk_usdt=first.risk_usdt + extra_risk), *ideas[1:]]
+        else:
+            ideas = [ExistingIdea(symbol="shared-inflight", side="long", risk_usdt=extra_risk)]
+            cap = max_open_ideas() + 1
+    left = available
+    if extra_margin > 0:
+        left = available - extra_margin
+    return ideas, left, cap
+
+
+def read_entry_headroom(conn: sqlite3.Connection, *, now_ms: int) -> Inflight | None:
+    """Quick in-flight plus other held Main reservations. None refuses."""
+    venue = acting_venue()
+    fp = account_fingerprint(conn, venue)
+    if fp is None:
+        return None
+    quick = quick_inflight(conn, venue, fp, now_ms)
+    held = held_main(conn, venue, fp, now_ms)
+    if quick is None or held is None:
+        return None
+    return Inflight(
+        risk_usdt=quick.risk_usdt + held.risk_usdt,
+        margin_usdt=quick.margin_usdt + held.margin_usdt,
+        algo_slots=quick.algo_slots + held.algo_slots,
+    )
+
+
+def algo_block_reason(
+    conn: sqlite3.Connection,
+    *,
+    open_algos: int,
+    inflight_algos: int,
+    this_slots: int,
+) -> str | None:
+    """``algo_cap`` when the sum exceeds the cap, or unavailable when a cap cannot be read."""
+    cap = read_int_setting(conn, "quick_algo_cap")
+    headroom = read_int_setting(conn, "quick_algo_headroom")
+    if cap is None or headroom is None:
+        return REASON_UNAVAILABLE
+    if open_algos + inflight_algos + this_slots + headroom > cap:
+        return REASON_ALGO
+    return None
+
+
+def main_hold_for_quick(
+    conn: sqlite3.Connection,
+    *,
+    venue: str,
+    account_fp: str,
+    unit: Decimal,
+    now_ms: int,
+) -> tuple[Decimal, int] | None:
+    """Held Main risk in Quick units, and algo slots. None when the read fails."""
+    if unit <= 0:
+        return None
+    held = held_main(conn, venue, account_fp, now_ms)
+    if held is None:
+        return None
+    return (held.risk_usdt / unit, held.algo_slots)
+
+
+def reserve_main_entry(
+    conn: sqlite3.Connection,
+    *,
+    intent_id: str,
+    snap: AdmissionSnap | None,
+    now_ms: int,
+    on_locked: Callable[[], None] | None = None,
+) -> ReserveOutcome:
+    """Insert one Main reservation under enforced. Observe writes nothing.
+
+    One ``BEGIN IMMEDIATE``. No network inside it. A database error refuses
+    and does not retry.
+    """
+    if admission_mode(conn) != ENFORCED:
+        return ReserveOutcome(True, OBSERVE)
+    if not isinstance(snap, AdmissionSnap):
+        return ReserveOutcome(False, REASON_UNAVAILABLE)
+    busy = read_int_setting(conn, "quick_db_busy_ms")
+    if busy is None:
+        return ReserveOutcome(False, REASON_UNAVAILABLE)
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {int(busy)}")
+        with transaction(conn):
+            _recheck_and_insert(conn, intent_id=intent_id, snap=snap, now_ms=now_ms, on_locked=on_locked)
+    except _Refuse as exc:
+        return ReserveOutcome(False, exc.reason)
+    except sqlite3.Error:
+        return ReserveOutcome(False, REASON_UNAVAILABLE)
+    return ReserveOutcome(True, "reserved")
+
+
+def release_main_reservation(
+    conn: sqlite3.Connection,
+    *,
+    source_id: str,
+    reason: str,
+    now_ms: int,
+) -> None:
+    """Mark one Main row released. Observe does not touch the table.
+
+    A database error is logged by class name and leaves the row held.
+    """
+    try:
+        if admission_mode(conn) != ENFORCED:
+            return
+        conn.execute(
+            """
+            UPDATE assist_shared_reservation
+            SET released_at_ms = ?, release_reason = ?
+            WHERE source = ? AND source_id = ? AND released_at_ms IS NULL
+            """,
+            (int(now_ms), _release_reason(reason), SOURCE_MAIN, source_id),
+        )
+        conn.commit()
+    except sqlite3.Error as exc:
+        logger.warning("shared reservation release failed type=%s", type(exc).__name__)
+
+
+def set_rejection(mode: str, confirm: str, reason: str) -> str | None:
+    """Owner-facing refusal before any database open. None means the command is valid."""
+    if mode not in _MODES:
+        return "mode must be observe or enforced"
+    if confirm != f"{CONFIRM_PREFIX}{mode}":
+        return "confirm must equal shared-admission:<mode>"
+    text = reason.strip()
+    if text == "" or len(text) > 200 or any(ord(ch) < 32 for ch in text):
+        return "reason required"
+    return None
+
+
+def set_shared_admission(
+    conn: sqlite3.Connection,
+    *,
+    mode: str,
+    confirm: str,
+    reason: str,
+    now_ms: int,
+    set_by: str = "cli",
+) -> ReserveOutcome:
+    """Write the mode and one audit row in a single transaction. No retry."""
+    rejection = set_rejection(mode, confirm, reason)
+    if rejection is not None:
+        return ReserveOutcome(False, rejection)
+    text = reason.strip()
+    try:
+        with transaction(conn):
+            conn.execute(
+                """
+                INSERT INTO assist_quick_inert_setting (key, value, source, updated_at_ms)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    source = excluded.source,
+                    updated_at_ms = excluded.updated_at_ms
+                """,
+                (MODE_KEY, mode, "cli", int(now_ms)),
+            )
+            conn.execute(
+                """
+                INSERT INTO assist_shared_admission_audit (mode, set_at_ms, set_by, reason)
+                VALUES (?, ?, ?, ?)
+                """,
+                (mode, int(now_ms), set_by, text),
+            )
+    except sqlite3.Error:
+        return ReserveOutcome(False, "database error")
+    return ReserveOutcome(True, mode)
+
+
+def format_show(mode: str | None) -> str:
+    if mode is None:
+        return "shared-admission: unreadable"
+    return f"shared-admission: {mode}"
+
+
+def quick_inflight(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    now_ms: int,
+) -> Inflight | None:
+    """Quick plans that are not yet on the exchange. None when a number cannot be read.
+
+    An unbound account contributes zero. An unreadable plan-age setting does
+    not expire untouched plans.
+    """
+    if account_fp == UNBOUND:
+        return Inflight.zero()
+    ttl_s = read_int_setting(conn, "quick_ledger_plan_no_attempt_ttl_s")
+    try:
+        plans = conn.execute(
+            """
+            SELECT intent_id, planned_risk_u, planned_margin, planned_algo_slots,
+                   unit_usdt, created_at_ms
+            FROM assist_quick_intent_plan
+            WHERE venue = ? AND account_fp = ?
+            """,
+            (venue, account_fp),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    risk = Decimal("0")
+    margin = Decimal("0")
+    algo = 0
+    for plan in plans:
+        take = _plan_take(conn, plan, now_ms=now_ms, ttl_s=ttl_s)
+        if take is None:
+            return None
+        parsed = _plan_amounts(plan)
+        if parsed is None:
+            return None
+        plan_risk, plan_margin, plan_algo = parsed
+        if take[0]:
+            risk += plan_risk
+            margin += plan_margin
+        if take[1]:
+            algo += plan_algo
+    return Inflight(risk_usdt=risk, margin_usdt=margin, algo_slots=algo)
+
+
+def held_main(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    now_ms: int,
+    *,
+    exclude_source_id: str | None = None,
+) -> Inflight | None:
+    """Unreleased Main reservations that still count. None when the read fails.
+
+    A row older than the TTL is ignored only when its intent is missing or
+    terminal. Readers do not delete it.
+    """
+    ttl_s = read_int_setting(conn, "shared_reservation_ttl_s")
+    if ttl_s is None:
+        return None
+    try:
+        rows = conn.execute(
+            """
+            SELECT source_id, risk_usdt, margin_usdt, algo_slots, created_at_ms
+            FROM assist_shared_reservation
+            WHERE venue = ? AND account_fp = ? AND source = ? AND released_at_ms IS NULL
+            """,
+            (venue, account_fp, SOURCE_MAIN),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    risk = Decimal("0")
+    margin = Decimal("0")
+    algo = 0
+    limit_ms = ttl_s * 1000
+    for row in rows:
+        source_id = str(row["source_id"])
+        if exclude_source_id is not None and source_id == exclude_source_id:
+            continue
+        created = _parse_int(row["created_at_ms"])
+        if created is None:
+            return None
+        if now_ms - created >= limit_ms:
+            status = _intent_status(conn, source_id)
+            if status is _READ_ERROR:
+                return None
+            if status is None or status not in _HELD_STATUSES:
+                continue
+        amounts = _held_amounts(row)
+        if amounts is None:
+            return None
+        row_risk, row_margin, row_algo = amounts
+        risk += row_risk
+        margin += row_margin
+        algo += row_algo
+    return Inflight(risk_usdt=risk, margin_usdt=margin, algo_slots=algo)
+
+
+def _recheck_and_insert(
+    conn: sqlite3.Connection,
+    *,
+    intent_id: str,
+    snap: AdmissionSnap,
+    now_ms: int,
+    on_locked: Callable[[], None] | None,
+) -> None:
+    venue = acting_venue()
+    if venue not in _VENUES:
+        raise _Refuse(REASON_UNAVAILABLE)
+    fp = account_fingerprint(conn, venue)
+    if fp is None:
+        raise _Refuse(REASON_UNAVAILABLE)
+    quick = quick_inflight(conn, venue, fp, now_ms)
+    held = held_main(conn, venue, fp, now_ms, exclude_source_id=intent_id)
+    if quick is None or held is None:
+        raise _Refuse(REASON_UNAVAILABLE)
+    extra_risk = quick.risk_usdt + held.risk_usdt
+    extra_margin = quick.margin_usdt + held.margin_usdt
+    ideas = _book_ideas(snap.exchange_count, snap.exchange_risk_usdt)
+    ideas, available, cap = fold_headroom(ideas, snap.available, extra_risk, extra_margin)
+    admitted, rejected = admit_signals(
+        existing=ideas,
+        candidates=[snap.pre_leverage],
+        balance=snap.balance,
+        max_risk_pct=portfolio_risk_cap_pct(snap.risk_pct),
+        max_ideas=cap,
+    )
+    if rejected or not admitted:
+        raise _Refuse(REASON_RISK)
+    sized_rows, dropped = assign_shared_leverage(admitted, available_balance=available)
+    if dropped or not sized_rows:
+        raise _Refuse(REASON_MARGIN)
+    if sized_rows[0].sized.qty != snap.final_qty:
+        raise _Refuse(REASON_MARGIN)
+    block = algo_block_reason(
+        conn,
+        open_algos=snap.open_algo_count,
+        inflight_algos=quick.algo_slots + held.algo_slots,
+        this_slots=snap.algo_slots,
+    )
+    if block is not None:
+        raise _Refuse(block)
+    if on_locked is not None:
+        on_locked()
+    _insert_held(conn, venue=venue, account_fp=fp, intent_id=intent_id, snap=snap, now_ms=now_ms)
+
+
+def _insert_held(
+    conn: sqlite3.Connection,
+    *,
+    venue: str,
+    account_fp: str,
+    intent_id: str,
+    snap: AdmissionSnap,
+    now_ms: int,
+) -> None:
+    if snap.side not in {"long", "short"} or snap.symbol.strip() == "":
+        raise _Refuse(REASON_UNAVAILABLE)
+    conn.execute(
+        """
+        INSERT INTO assist_shared_reservation (
+            venue, account_fp, source, source_id, symbol, side,
+            risk_usdt, margin_usdt, algo_slots, created_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(venue, account_fp, source, source_id) DO NOTHING
+        """,
+        (
+            venue,
+            account_fp,
+            SOURCE_MAIN,
+            intent_id,
+            snap.symbol,
+            snap.side,
+            _money(snap.risk_usdt),
+            _money(snap.margin_usdt),
+            int(snap.algo_slots),
+            int(now_ms),
+        ),
+    )
+    row = conn.execute(
+        """
+        SELECT released_at_ms FROM assist_shared_reservation
+        WHERE venue = ? AND account_fp = ? AND source = ? AND source_id = ?
+        """,
+        (venue, account_fp, SOURCE_MAIN, intent_id),
+    ).fetchone()
+    if row is None or row["released_at_ms"] is not None:
+        raise _Refuse(REASON_UNAVAILABLE)
+
+
+def _book_ideas(count: int, risk: Decimal) -> list[ExistingIdea]:
+    ideas = [
+        ExistingIdea(symbol=f"book-{index}", side="long", risk_usdt=Decimal("0")) for index in range(count)
+    ]
+    if ideas and risk > 0:
+        ideas[0] = replace(ideas[0], risk_usdt=risk)
+    elif risk > 0:
+        ideas = [ExistingIdea(symbol="book-0", side="long", risk_usdt=risk)]
+    return ideas
+
+
+def _plan_take(
+    conn: sqlite3.Connection,
+    plan: sqlite3.Row,
+    *,
+    now_ms: int,
+    ttl_s: int | None,
+) -> tuple[bool, bool] | None:
+    """(count risk and margin, count algo). None on a read or conversion error."""
+    intent_id = str(plan["intent_id"])
+    try:
+        attempts = conn.execute(
+            "SELECT state, leg FROM assist_quick_attempt WHERE intent_id = ?",
+            (intent_id,),
+        ).fetchall()
+        entry_fills = conn.execute(
+            """
+            SELECT qty_signed FROM assist_quick_fill
+            WHERE intent_id = ? AND leg IN ('entry', 'limit')
+            """,
+            (intent_id,),
+        ).fetchall()
+        any_fill = conn.execute(
+            "SELECT 1 FROM assist_quick_fill WHERE intent_id = ? LIMIT 1",
+            (intent_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    entry_qty = Decimal("0")
+    for fill in entry_fills:
+        qty = _parse_decimal(fill["qty_signed"])
+        if qty is None:
+            return None
+        entry_qty += abs(qty)
+    if not attempts and any_fill is None:
+        created = _parse_int(plan["created_at_ms"])
+        if created is None:
+            return None
+        if ttl_s is not None and now_ms - created >= ttl_s * 1000:
+            return (False, False)
+        return (True, True)
+    entry_attempts = [row for row in attempts if str(row["leg"]) in _ENTRY_LEGS]
+    entry_terminal = bool(entry_attempts) and all(str(row["state"]) == "TERMINAL" for row in entry_attempts)
+    if entry_qty > 0 and entry_terminal:
+        pending = any(str(row["state"]) not in _DONE_ATTEMPTS for row in attempts)
+        return (False, pending)
+    if attempts and entry_qty == 0 and all(str(row["state"]) in _DONE_ATTEMPTS for row in attempts):
+        return (False, False)
+    return (True, True)
+
+
+def _plan_amounts(plan: sqlite3.Row) -> tuple[Decimal, Decimal, int] | None:
+    unit = _parse_decimal(plan["unit_usdt"])
+    planned_risk = _parse_decimal(plan["planned_risk_u"])
+    planned_margin = _parse_decimal(plan["planned_margin"])
+    slots = _parse_int(plan["planned_algo_slots"])
+    if unit is None or planned_risk is None or planned_margin is None or slots is None:
+        return None
+    if unit <= 0 or planned_risk <= 0 or planned_margin < 0 or slots < 0:
+        return None
+    return (planned_risk * unit, planned_margin, slots)
+
+
+def _held_amounts(row: sqlite3.Row) -> tuple[Decimal, Decimal, int] | None:
+    risk = _parse_decimal(row["risk_usdt"])
+    margin = _parse_decimal(row["margin_usdt"])
+    slots = _parse_int(row["algo_slots"])
+    if risk is None or margin is None or slots is None:
+        return None
+    if risk < 0 or margin < 0 or slots < 0:
+        return None
+    return (risk, margin, slots)
+
+
+def _intent_status(conn: sqlite3.Connection, source_id: str) -> str | None | object:
+    try:
+        row = conn.execute(
+            "SELECT status FROM assist_exec_intent WHERE id = ?",
+            (source_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        return _READ_ERROR
+    if row is None:
+        return None
+    return str(row["status"])
+
+
+def _parse_decimal(raw: object) -> Decimal | None:
+    try:
+        value = Decimal(str(raw))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if not value.is_finite():
+        return None
+    return value
+
+
+def _parse_int(raw: object) -> int | None:
+    if type(raw) is bool:
+        return None
+    if type(raw) is int:
+        return raw
+    try:
+        text = str(raw).strip()
+        if text == "":
+            return None
+        return int(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _money(value: Decimal) -> str:
+    return format(value, "f")
+
+
+def _present(raw: object) -> bool:
+    return raw not in (None, "")
+
+
+def _release_reason(reason: str) -> str:
+    text = reason.strip()
+    if text in _RELEASE_REASONS:
+        return text
+    return text[:80] if text else "failed"

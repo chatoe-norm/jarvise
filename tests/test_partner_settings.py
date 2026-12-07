@@ -123,7 +123,7 @@ def _partner_notices(sent: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def test_schema_is_47() -> None:
-    assert SCHEMA_VERSION == 53
+    assert SCHEMA_VERSION == 54
 
 
 def test_override_beats_default_and_backfill_copies_only_a_custom_rate(tmp_path: Path) -> None:

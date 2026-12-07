@@ -347,7 +347,7 @@ def test_migration_26_is_additive(tmp_path: Path) -> None:
     conn.close()
 
     conn = open_db(path)
-    assert SCHEMA_VERSION == 53
+    assert SCHEMA_VERSION == 54
     assert schema_version(conn) == SCHEMA_VERSION
     row = conn.execute(
         """

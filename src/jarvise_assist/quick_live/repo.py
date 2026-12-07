@@ -780,6 +780,8 @@ def set_inert_override(
     entry = inert_by_name(key)
     if entry is None:
         return SettingResult(False, "unknown")
+    if entry.key == "quick_ledger_shared_admission":
+        return SettingResult(False, "locked", entry.key)
     if value is None:
         raise ValueError(entry.key)
     source_s = _source(source)
@@ -826,6 +828,8 @@ def clear_inert_override(
     entry = inert_by_name(key)
     if entry is None:
         return SettingResult(False, "unknown")
+    if entry.key == "quick_ledger_shared_admission":
+        return SettingResult(False, "locked", entry.key)
     source_s = _source(source)
     wall = _ms(now_ms, "now_ms")
     current = load_inert_overrides(conn)
