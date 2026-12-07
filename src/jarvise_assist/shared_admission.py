@@ -234,10 +234,11 @@ def fold_headroom(
     idea_slots: int = 0,
     slot_risk: Decimal = Decimal("0"),
 ) -> tuple[list[ExistingIdea], Decimal, int | None]:
-    """Fold Quick and window risk without a slot, then add held Main idea slots.
+    """Fold Quick risk without a slot, then add Main idea slots.
 
     Slotless risk sits on the book, or on one extra idea when the book is empty.
-    That extra idea does not consume a real slot. Held Main rows do.
+    That extra idea does not consume a real slot. Held Main rows do, and so does
+    a Main row released inside the snapshot window.
     """
     slots = idea_slots if idea_slots > 0 else 0
     reserved = slot_risk if slots and slot_risk > 0 else Decimal("0")
@@ -313,7 +314,7 @@ def main_hold_for_quick(
 ) -> tuple[Decimal, int] | None:
     """Held Main risk in Quick units, and algo slots. None when the read fails.
 
-    ``snap_ms`` also counts Main rows released ``done`` at or after that time.
+    ``snap_ms`` also counts Main rows released ``done`` or ``failed`` at or after that time.
     """
     if unit <= 0:
         return None
@@ -532,7 +533,9 @@ def held_main(
 
     A row older than the TTL is ignored only when its intent is missing or
     terminal. Readers do not delete it. ``snap_ms`` also counts a row released
-    ``done`` at or after that exchange-read time.
+    ``done`` or ``failed`` at or after that exchange-read time. That row takes
+    an idea slot, the same as a row that is still held. ``not_sent`` and the
+    other pre-send reasons stay out.
     """
     ttl_s = read_int_setting(conn, "shared_reservation_ttl_s")
     if ttl_s is None:
@@ -548,7 +551,7 @@ def held_main(
             WHERE venue = ? AND account_fp = ? AND source = ?
             AND (
                 released_at_ms IS NULL
-                OR (? = 1 AND release_reason = 'done' AND released_at_ms >= ?)
+                OR (? = 1 AND release_reason IN ('done', 'failed') AND released_at_ms >= ?)
             )
             """,
             (venue, account_fp, SOURCE_MAIN, window_on, snap_compare),
@@ -573,6 +576,8 @@ def held_main(
             risk += row_risk
             margin += row_margin
             algo += row_algo
+            slots += 1
+            slot_risk += row_risk
             continue
         created = _parse_int(row["created_at_ms"])
         if created is None:

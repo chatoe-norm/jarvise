@@ -1451,10 +1451,37 @@ def test_recheck_counts_a_main_done_release_inside_the_snapshot_window(
         fp = arm(failed, venue="demo").account_fp
         assert isinstance(fp, str)
         _release_hold(failed, fp, when=NOW, reason="failed")
-        passed = reserve_main_entry(failed, intent_id="main-new", snap=_snap(), now_ms=NOW)
-        assert passed.ok is True
+        refused = reserve_main_entry(failed, intent_id="main-new", snap=_snap(), now_ms=NOW)
+        assert refused.ok is False and refused.reason == "risk_cap"
     finally:
         failed.close()
+
+
+def test_snapshot_window_counts_failed_and_ignores_not_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    failed = open_db(tmp_path / "failed-plus.db")
+    try:
+        _mode(failed, "enforced")
+        fp = arm(failed, venue="demo").account_fp
+        assert isinstance(fp, str)
+        _release_hold(failed, fp, when=NOW + 5, reason="failed", source_id="gone")
+        refused = reserve_main_entry(failed, intent_id="main-new", snap=_snap(), now_ms=NOW)
+        assert refused.ok is False and refused.reason == "risk_cap"
+    finally:
+        failed.close()
+
+    quiet = open_db(tmp_path / "not-sent-plus.db")
+    try:
+        _mode(quiet, "enforced")
+        fp = arm(quiet, venue="demo").account_fp
+        assert isinstance(fp, str)
+        _release_hold(quiet, fp, when=NOW + 5, reason="not_sent", source_id="gone")
+        passed = reserve_main_entry(quiet, intent_id="main-new", snap=_snap(), now_ms=NOW)
+        assert passed.ok is True
+    finally:
+        quiet.close()
 
 
 def test_quick_counts_a_main_done_release_inside_the_snapshot_window(tmp_path: Path) -> None:
@@ -1556,7 +1583,7 @@ def test_quick_counts_a_main_done_release_inside_the_snapshot_window(tmp_path: P
             (wall,),
         )
         failed_conn.commit()
-        assert _admit(
+        refused = _admit(
             failed_conn,
             ExchangeBook(),
             failed_fp,
@@ -1564,7 +1591,8 @@ def test_quick_counts_a_main_done_release_inside_the_snapshot_window(tmp_path: P
             proposal=_proposal(risk="1"),
             settings=settings,
             wall=wall,
-        ).ok
+        )
+        assert refused.reason == "account_cap"
     finally:
         failed_conn.close()
 
@@ -2219,6 +2247,69 @@ def test_held_main_row_takes_an_idea_slot_and_quick_does_not(
         assert passed.ok is True
     finally:
         quick.close()
+
+
+def test_window_released_main_row_takes_an_idea_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    monkeypatch.setenv("JARVISE_ASSIST_MAX_OPEN_IDEAS", "2")
+
+    def _open(name: str) -> tuple[sqlite3.Connection, str]:
+        conn = open_db(tmp_path / name)
+        _mode(conn, "enforced")
+        fp = arm(conn, venue="demo").account_fp
+        assert isinstance(fp, str)
+        return conn, fp
+
+    def _row(conn: sqlite3.Connection, fp: str, released_at: int | None) -> None:
+        _hold(
+            conn,
+            venue="demo",
+            account_fp=fp,
+            source_id="main-a",
+            created_at_ms=NOW,
+            risk="0.5",
+            margin="0",
+            algo=0,
+        )
+        if released_at is None:
+            return
+        conn.execute(
+            """
+            UPDATE assist_shared_reservation
+            SET released_at_ms = ?, release_reason = 'done'
+            WHERE source_id = 'main-a'
+            """,
+            (released_at,),
+        )
+        conn.commit()
+
+    held, held_fp = _open("slot-held.db")
+    try:
+        _row(held, held_fp, None)
+        refused_held = reserve_main_entry(held, intent_id="new", snap=_booked(_snap()), now_ms=NOW)
+        assert refused_held.ok is False and refused_held.reason == "risk_cap"
+    finally:
+        held.close()
+
+    inside, inside_fp = _open("slot-inside.db")
+    try:
+        _row(inside, inside_fp, NOW + 5)
+        refused = reserve_main_entry(inside, intent_id="new", snap=_booked(_snap()), now_ms=NOW)
+        assert refused.ok is False and refused.reason == "risk_cap"
+        inserted = inside.execute(
+            "SELECT 1 FROM assist_shared_reservation WHERE source_id = 'new'"
+        ).fetchone()
+        assert inserted is None
+    finally:
+        inside.close()
+
+    before, before_fp = _open("slot-before.db")
+    try:
+        _row(before, before_fp, NOW - 1)
+        passed = reserve_main_entry(before, intent_id="new", snap=_booked(_snap()), now_ms=NOW)
+        assert passed.ok is True
+    finally:
+        before.close()
 
 
 def _eth_on_book(transport: RecordingTransport, intent_id: str) -> None:
