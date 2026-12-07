@@ -2270,6 +2270,8 @@ def _confirm_guards_entry(
             available,
             shared_head.risk_usdt,
             shared_head.margin_usdt,
+            idea_slots=shared_head.idea_slots,
+            slot_risk=shared_head.slot_risk_usdt,
         )
     cand = SignalCandidate(sized=sized, confidence=1.0, symbol_rank=0)
     admitted, rejected = admit_signals(

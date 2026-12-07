@@ -2084,3 +2084,172 @@ def test_release_selects_first_and_writes_only_a_held_row(
         noisy.rollback()
     finally:
         noisy.close()
+
+
+def _booked(snap: AdmissionSnap) -> AdmissionSnap:
+    return replace(snap, exchange_count=1, exchange_risk_usdt=Decimal("0.01"))
+
+
+def test_held_main_row_takes_an_idea_slot_and_quick_does_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    monkeypatch.setenv("JARVISE_ASSIST_MAX_OPEN_IDEAS", "2")
+    held = open_db(tmp_path / "slot.db")
+    try:
+        _mode(held, "enforced")
+        fp = arm(held, venue="demo").account_fp
+        assert isinstance(fp, str)
+        _hold(
+            held,
+            venue="demo",
+            account_fp=fp,
+            source_id="other",
+            created_at_ms=NOW,
+            risk="0",
+            margin="0",
+            algo=0,
+        )
+        refused = reserve_main_entry(held, intent_id="new", snap=_booked(_snap()), now_ms=NOW)
+        assert refused.ok is False and refused.reason == "risk_cap"
+    finally:
+        held.close()
+
+    clear = open_db(tmp_path / "clear.db")
+    try:
+        _mode(clear, "enforced")
+        arm(clear, venue="demo")
+        passed = reserve_main_entry(clear, intent_id="new", snap=_booked(_snap()), now_ms=NOW)
+        assert passed.ok is True
+    finally:
+        clear.close()
+
+    quick = open_db(tmp_path / "quick-slot.db")
+    try:
+        _mode(quick, "enforced")
+        fp = arm(quick, venue="demo").account_fp
+        assert isinstance(fp, str)
+        with transaction(quick):
+            insert_plan_in_tx(
+                quick,
+                intent_id="young",
+                venue="demo",
+                account_fp=fp,
+                symbol="ETHUSDT",
+                side="long",
+                planned_qty="1",
+                planned_risk_u="1",
+                planned_margin="0",
+                planned_algo_slots=0,
+                unit_usdt="1",
+                generation_start_trade_id=0,
+                now_ms=NOW,
+            )
+        passed = reserve_main_entry(quick, intent_id="new", snap=_booked(_snap()), now_ms=NOW)
+        assert passed.ok is True
+    finally:
+        quick.close()
+
+
+def _eth_on_book(transport: RecordingTransport, intent_id: str) -> None:
+    filled = {"on": False}
+    eth = _open_pos(amt="0.001", entry="3000", mark="3000", symbol="ETHUSDT")
+    eth_stop = _verified_stop(
+        client_id="eth-sl",
+        algo_id=90,
+        trigger="2999",
+        qty="0.001",
+        side="SELL",
+        symbol="ETHUSDT",
+    )
+    sl0 = client_order_id(intent_id, "sl0")
+
+    def positions(clean: dict[str, Any]) -> tuple[int, list[dict[str, Any]]]:
+        rows = [eth]
+        if filled["on"]:
+            rows.append(_open_pos())
+        wanted = str(clean.get("symbol") or "").upper()
+        if wanted:
+            rows = [row for row in rows if str(row["symbol"]).upper() == wanted]
+        return (200, rows)
+
+    def market(_clean: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        filled["on"] = True
+        return (200, {"orderId": 1, "executedQty": "100", "avgPrice": "0.08", "status": "FILLED"})
+
+    def algos(_clean: dict[str, Any]) -> tuple[int, list[dict[str, Any]]]:
+        rows = [eth_stop]
+        if filled["on"]:
+            rows.append(_verified_stop(client_id=sl0))
+        return (200, rows)
+
+    transport.handlers[("GET", "/fapi/v3/positionRisk")] = positions
+    transport.handlers[("POST", "/fapi/v1/order")] = market
+    transport.handlers[("GET", "/fapi/v1/openAlgoOrders")] = algos
+
+
+def _callback_posts(
+    conn: sqlite3.Connection,
+    transport: RecordingTransport,
+    intent_id: str,
+    now: int,
+) -> tuple[dict[str, Any], list[str]]:
+    trade = _client(transport)
+    mark = len(transport.calls)
+    out = handle_exec_callback(
+        conn,
+        f"ey:{intent_id}",
+        send=lambda text, **_: True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        trade=trade,
+        now_ms_value=now + 1_000,
+    )
+    posts = [path for method, path, _payload in transport.calls[mark:] if method == "POST"]
+    return out, posts
+
+
+def test_confirm_counts_a_held_main_row_as_an_idea_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_MAX_OPEN_IDEAS", "2")
+    conn, now = _prepare(tmp_path, monkeypatch, "confirm-slot.db")
+    _mode(conn, "enforced")
+    fp = arm(conn, venue="demo").account_fp
+    assert isinstance(fp, str)
+    _hold(
+        conn,
+        venue="demo",
+        account_fp=fp,
+        source_id="other",
+        created_at_ms=now,
+        risk="0",
+        margin="0",
+        algo=0,
+    )
+    transport = _entry_transport()
+    trade = _client(transport)
+    preview = create_entry_preview(conn, symbol="DOGEUSDT", side="short", trade=trade, now_ms_value=now)
+    assert preview["ok"] is True
+    intent_id = str(preview["intent_id"])
+    _eth_on_book(transport, intent_id)
+    refused, posts = _callback_posts(conn, transport, intent_id, now)
+    assert refused.get("reason") == "risk_cap"
+    assert posts == []
+    conn.close()
+
+    clear, clear_now = _prepare(tmp_path, monkeypatch, "confirm-clear.db")
+    _mode(clear, "enforced")
+    arm(clear, venue="demo")
+    clear_transport = _entry_transport()
+    clear_trade = _client(clear_transport)
+    made = create_entry_preview(
+        clear, symbol="DOGEUSDT", side="short", trade=clear_trade, now_ms_value=clear_now
+    )
+    assert made["ok"] is True
+    clear_id = str(made["intent_id"])
+    _eth_on_book(clear_transport, clear_id)
+    admitted, clear_posts = _callback_posts(clear, clear_transport, clear_id, clear_now)
+    assert admitted.get("ok") is True
+    assert "/fapi/v1/order" in clear_posts
+    clear.close()

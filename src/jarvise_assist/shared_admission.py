@@ -80,6 +80,8 @@ class Inflight:
     risk_usdt: Decimal
     margin_usdt: Decimal
     algo_slots: int
+    idea_slots: int = 0
+    slot_risk_usdt: Decimal = Decimal("0")
 
     @staticmethod
     def zero() -> Inflight:
@@ -222,20 +224,36 @@ def fold_headroom(
     available: Decimal,
     extra_risk: Decimal,
     extra_margin: Decimal,
+    *,
+    idea_slots: int = 0,
+    slot_risk: Decimal = Decimal("0"),
 ) -> tuple[list[ExistingIdea], Decimal, int | None]:
-    """Add in-flight risk without a new slot, and subtract in-flight margin.
+    """Fold Quick and window risk without a slot, then add held Main idea slots.
 
-    A zero extra risk returns the same idea list and no slot override.
+    Slotless risk sits on the book, or on one extra idea when the book is empty.
+    That extra idea does not consume a real slot. Held Main rows do.
     """
+    slots = idea_slots if idea_slots > 0 else 0
+    reserved = slot_risk if slots and slot_risk > 0 else Decimal("0")
+    slotless = extra_risk - reserved
+    if slotless < 0:
+        slotless = Decimal("0")
     ideas = existing
     cap: int | None = None
-    if extra_risk > 0:
+    if slotless > 0:
         if ideas:
             first = ideas[0]
-            ideas = [replace(first, risk_usdt=first.risk_usdt + extra_risk), *ideas[1:]]
+            ideas = [replace(first, risk_usdt=first.risk_usdt + slotless), *ideas[1:]]
         else:
-            ideas = [ExistingIdea(symbol="shared-inflight", side="long", risk_usdt=extra_risk)]
+            ideas = [ExistingIdea(symbol="shared-inflight", side="long", risk_usdt=slotless)]
             cap = max_open_ideas() + 1
+    if slots:
+        held_ideas = [
+            ExistingIdea(symbol=f"shared-slot-{index}", side="long", risk_usdt=Decimal("0"))
+            for index in range(slots)
+        ]
+        held_ideas[0] = replace(held_ideas[0], risk_usdt=reserved)
+        ideas = [*ideas, *held_ideas]
     left = available
     if extra_margin > 0:
         left = available - extra_margin
@@ -256,6 +274,8 @@ def read_entry_headroom(conn: sqlite3.Connection, *, now_ms: int) -> Inflight | 
         risk_usdt=quick.risk_usdt + held.risk_usdt,
         margin_usdt=quick.margin_usdt + held.margin_usdt,
         algo_slots=quick.algo_slots + held.algo_slots,
+        idea_slots=held.idea_slots,
+        slot_risk_usdt=held.slot_risk_usdt,
     )
 
 
@@ -532,6 +552,8 @@ def held_main(
     risk = Decimal("0")
     margin = Decimal("0")
     algo = 0
+    slots = 0
+    slot_risk = Decimal("0")
     limit_ms = ttl_s * 1000
     for row in rows:
         source_id = str(row["source_id"])
@@ -562,7 +584,15 @@ def held_main(
         risk += row_risk
         margin += row_margin
         algo += row_algo
-    return Inflight(risk_usdt=risk, margin_usdt=margin, algo_slots=algo)
+        slots += 1
+        slot_risk += row_risk
+    return Inflight(
+        risk_usdt=risk,
+        margin_usdt=margin,
+        algo_slots=algo,
+        idea_slots=slots,
+        slot_risk_usdt=slot_risk,
+    )
 
 
 def _recheck_and_insert(
@@ -593,7 +623,14 @@ def _recheck_and_insert(
     extra_risk = quick.risk_usdt + held.risk_usdt
     extra_margin = quick.margin_usdt + held.margin_usdt
     ideas = _book_ideas(snap.exchange_count, snap.exchange_risk_usdt)
-    ideas, available, cap = fold_headroom(ideas, snap.available, extra_risk, extra_margin)
+    ideas, available, cap = fold_headroom(
+        ideas,
+        snap.available,
+        extra_risk,
+        extra_margin,
+        idea_slots=held.idea_slots,
+        slot_risk=held.slot_risk_usdt,
+    )
     admitted, rejected = admit_signals(
         existing=ideas,
         candidates=[snap.pre_leverage],
