@@ -13,7 +13,12 @@ import pytest
 from tests.quick_live.fake_binance import FakeBinance
 
 from jarvise_assist.futures import FuturesPosition, SymbolFilters
-from jarvise_assist.quick_live.client import PaperAdapter, QuickExecClient, SignedWriteRefused
+from jarvise_assist.quick_live.client import (
+    BinanceAdapter,
+    PaperAdapter,
+    QuickExecClient,
+    SignedWriteRefused,
+)
 
 READS = (
     "position_risk",
@@ -187,18 +192,26 @@ def test_protocol_signatures_match() -> None:
         assert _signature_shape(recorded[name]) == _signature_shape(proto_fn), name
 
 
-def test_protocol_surface_and_no_binance_adapter() -> None:
+def test_protocol_surface_and_transport_is_isolated() -> None:
     for name in READS + WRITES:
         assert callable(getattr(PaperAdapter, name))
         assert callable(getattr(FakeBinance, name))
+        assert callable(getattr(BinanceAdapter, name))
     root = Path(__file__).resolve().parents[2]
     package = root / "src" / "jarvise_assist" / "quick_live"
+    httpx_files = set()
+    adapter_files = set()
     for path in package.rglob("*.py"):
         text = path.read_text(encoding="utf-8")
-        assert "class BinanceAdapter" not in text
-        assert "httpx" not in text
-        assert "socket" not in text
+        if "import httpx" in text or "from httpx" in text:
+            httpx_files.add(path.name)
+        if "class BinanceAdapter" in text:
+            adapter_files.add(path.name)
+        assert "import socket" not in text
+        assert "from socket" not in text
+    assert httpx_files == {"transport.py", "probe.py"}
+    assert adapter_files == {"client.py"}
     fake_text = (root / "tests" / "quick_live" / "fake_binance.py").read_text(encoding="utf-8")
     assert "httpx" not in fake_text
-    assert "socket" not in fake_text
+    assert "import socket" not in fake_text
     assert "urllib" not in fake_text

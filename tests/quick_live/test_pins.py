@@ -159,6 +159,13 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "quick_main_sweep_exempt",
         "shared_reservation_ttl_s",
         "venue_window_hold_alert_min",
+        "quick_recv_window_ms",
+        "quick_write_recv_window_ms",
+        "quick_time_sync_min",
+        "quick_max_clock_skew_ms",
+        "quick_http_timeout_s",
+        "quick_write_timeout_s",
+        "quick_probe_limit_dev_pct",
     ]
     entry = INERT_REGISTRY[0]
     assert entry.alias == "dbbusy"
@@ -357,3 +364,23 @@ def test_main_paths_do_not_import_quick_repo() -> None:
     store = (root / "store.py").read_text(encoding="utf-8")
     assert "def claim_exec_intent_for_recovery(" in store
     assert "def renew_exec_recovery_lease(" in store
+
+
+def test_quick_live_imports_no_execute_private() -> None:
+    import ast
+
+    root = Path(__file__).resolve().parents[2] / "src" / "jarvise_assist" / "quick_live"
+    assert (root / "transport.py").is_file()
+    for path in root.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        assert "BinanceTradeClient" not in text, path
+        assert "_sign_params" not in text, path
+        assert "execute._" not in text, path
+        assert "ลองใหม่" not in text, path
+        tree = ast.parse(text)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom) or node.module != "jarvise_assist.execute":
+                continue
+            for alias in node.names:
+                assert not alias.name.startswith("_"), (path, alias.name)
+                assert alias.name != "BinanceTradeClient"
