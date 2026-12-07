@@ -8,6 +8,7 @@ import re
 import sqlite3
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -1214,7 +1215,8 @@ def test_blocked_after_fill_refuses_stop_once_and_leaves_the_intent(
 
     result = run_entry_sequence(conn, intent_id, trade=trade, sleep=_sleep)
     assert isinstance(result, ExecResult)
-    assert result.status == "failed"
+    assert result.status == "unknown"
+    assert result.venue_window_refused is True
     assert "ยังไม่มี stop" in result
     assert stops["n"] == 1
     assert closes["n"] == 1
@@ -1232,6 +1234,237 @@ def test_blocked_after_fill_refuses_stop_once_and_leaves_the_intent(
     assert "stop" not in steps
     assert not any(step.startswith("emergency_close") for step in steps)
     conn.close()
+
+
+def _algo_posts(transport: Any) -> list[tuple[str, str, dict[str, Any]]]:
+    return [call for call in transport.calls if call[0] == "POST" and call[1] == "/fapi/v1/algoOrder"]
+
+
+def _intent_status(conn: sqlite3.Connection, intent_id: str) -> str:
+    row = conn.execute("SELECT status FROM assist_exec_intent WHERE id = ?", (intent_id,)).fetchone()
+    assert row is not None
+    return str(row["status"])
+
+
+def _hold_gap_ms(minutes: int | None = None) -> int:
+    from jarvise_assist.shared_admission import _INT_SETTINGS
+
+    default, low, high = _INT_SETTINGS["venue_window_hold_alert_min"]
+    chosen = default if minutes is None else minutes
+    assert low <= chosen <= high
+    return chosen * 60_000
+
+
+def _store_hold_minutes(conn: sqlite3.Connection, raw: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO assist_quick_inert_setting (key, value, source, updated_at_ms)
+        VALUES ('venue_window_hold_alert_min', ?, 'test', 1)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """,
+        (raw,),
+    )
+    conn.commit()
+
+
+def _blocked_unknown_recovery(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str) -> dict[str, Any]:
+    from tests.test_assist_execute import RecordingTransport, _exchange_info, _open_pos, _verified_stop
+    from tests.test_assist_execute import _client as exec_client
+    from tests.test_assist_execute import _entry_intent as make_entry
+
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    path = tmp_path / name
+    conn = open_db(path)
+    _window(conn, "blocked")
+    _point_db(monkeypatch, path)
+    intent_id = make_entry(conn)
+    assert finish_exec_intent(
+        conn, intent_id, status="unknown", result_text="held", expect_status="confirmed"
+    )
+    created = int(
+        conn.execute(
+            "SELECT created_at_ms FROM assist_exec_intent WHERE id = ?",
+            (intent_id,),
+        ).fetchone()["created_at_ms"]
+    )
+    posted: dict[str, str | None] = {"id": None}
+
+    def _algos(_clean: dict[str, str]) -> tuple[int, list[dict[str, object]]]:
+        client_id = posted["id"]
+        if client_id is None:
+            return (200, [])
+        return (200, [_verified_stop(client_id=client_id)])
+
+    def _place(clean: dict[str, str]) -> tuple[int, dict[str, int]]:
+        posted["id"] = clean.get("clientAlgoId")
+        return (200, {"algoId": 11})
+
+    handlers = {
+        ("GET", "/fapi/v1/order"): (
+            200,
+            {"orderId": 1, "executedQty": "100", "avgPrice": "0.08", "status": "FILLED"},
+        ),
+        ("GET", "/fapi/v3/positionRisk"): (200, [_open_pos()]),
+        ("GET", "/fapi/v1/premiumIndex"): (200, {"markPrice": "0.08"}),
+        ("GET", "/fapi/v1/exchangeInfo"): (200, _exchange_info()),
+        ("GET", "/fapi/v1/openOrders"): (200, []),
+        ("GET", "/fapi/v1/openAlgoOrders"): _algos,
+        ("POST", "/fapi/v1/algoOrder"): _place,
+    }
+    transport = RecordingTransport(handlers)
+    sent: list[str] = []
+
+    def _send(text: str) -> bool:
+        sent.append(text)
+        return True
+
+    return {
+        "conn": conn,
+        "trade": exec_client(transport),
+        "transport": transport,
+        "intent_id": intent_id,
+        "created": created,
+        "sent": sent,
+        "send": _send,
+    }
+
+
+def _reservation_release(conn: sqlite3.Connection, intent_id: str) -> sqlite3.Row | None:
+    return conn.execute(
+        """
+        SELECT released_at_ms, release_reason FROM assist_shared_reservation
+        WHERE source_id = ?
+        """,
+        (intent_id,),
+    ).fetchone()
+
+
+def test_blocked_fill_stays_unknown_and_recovery_places_the_stop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from tests.test_assist_execute import (
+        RecordingTransport,
+        _base_entry_handlers,
+        _entry_intent,
+        _exchange_info,
+        _flat_then_open,
+        _open_pos,
+        _verified_stop,
+    )
+    from tests.test_assist_execute import _client as exec_client
+
+    from jarvise_assist.execute import RECOVER_LEASE_MS, _release_after_entry_result
+
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    path = tmp_path / "after-fill-recover.db"
+    conn = open_db(path)
+    _point_db(monkeypatch, path)
+    intent_id = _entry_intent(conn)
+    created = int(
+        conn.execute(
+            "SELECT created_at_ms FROM assist_exec_intent WHERE id = ?",
+            (intent_id,),
+        ).fetchone()["created_at_ms"]
+    )
+    handlers = _base_entry_handlers()
+    handlers[("GET", "/fapi/v3/positionRisk")] = _flat_then_open([_open_pos()])
+    handlers[("GET", "/fapi/v1/exchangeInfo")] = (200, _exchange_info())
+    handlers[("GET", "/fapi/v1/order")] = (
+        200,
+        {"orderId": 1, "executedQty": "100", "avgPrice": "0.08", "status": "FILLED"},
+    )
+    handlers[("GET", "/fapi/v1/openOrders")] = (200, [])
+
+    def _entry_then_block(clean: dict[str, str]) -> tuple[int, dict[str, str]]:
+        if str(clean.get("reduceOnly") or "").lower() == "true":
+            return (200, {"orderId": "2", "executedQty": "100", "avgPrice": "0.08", "status": "FILLED"})
+        other = sqlite3.connect(path)
+        try:
+            other.execute(
+                """
+                INSERT INTO assist_venue_window (id, state, set_at_ms, set_by, reason)
+                VALUES (1, 'blocked', 1, 'test', 'after fill')
+                """
+            )
+            other.commit()
+        finally:
+            other.close()
+        return (200, {"orderId": "1", "executedQty": "100", "avgPrice": "0.08", "status": "FILLED"})
+
+    posted: dict[str, str | None] = {"id": None}
+
+    def _algos(_clean: dict[str, str]) -> tuple[int, list[dict[str, object]]]:
+        client_id = posted["id"]
+        if client_id is None:
+            return (200, [])
+        return (200, [_verified_stop(client_id=client_id)])
+
+    def _place(clean: dict[str, str]) -> tuple[int, dict[str, int]]:
+        posted["id"] = clean.get("clientAlgoId")
+        return (200, {"algoId": 11})
+
+    handlers[("POST", "/fapi/v1/order")] = _entry_then_block
+    handlers[("GET", "/fapi/v1/openAlgoOrders")] = _algos
+    handlers[("POST", "/fapi/v1/algoOrder")] = _place
+    transport = RecordingTransport(handlers)
+    trade = exec_client(transport)
+    sent: list[str] = []
+
+    def _send(text: str) -> bool:
+        sent.append(text)
+        return True
+
+    conn.execute(
+        """
+        INSERT INTO assist_shared_reservation (
+            venue, account_fp, source, source_id, symbol, side,
+            risk_usdt, margin_usdt, algo_slots, created_at_ms
+        ) VALUES ('live', 'fp', 'main', ?, 'DOGEUSDT', 'short', '1', '1', 1, ?)
+        """,
+        (intent_id, created),
+    )
+    conn.commit()
+    try:
+        result = run_entry_sequence(conn, intent_id, trade=trade, sleep=lambda _seconds: None)
+        assert isinstance(result, ExecResult)
+        assert result.status == "unknown"
+        assert result.venue_window_refused is True
+        _release_after_entry_result(conn, intent_id, result)
+        held = _reservation_release(conn, intent_id)
+        assert held is not None and held["released_at_ms"] is None
+        assert finish_exec_intent(
+            conn,
+            intent_id,
+            status="unknown",
+            result_text=str(result),
+            expect_status="confirmed",
+        )
+        assert _algo_posts(transport) == []
+        first = created + 1_000
+        run_exec_recovery(conn, trade, first, send=_send, sleep=lambda _seconds: None)
+        assert _intent_status(conn, intent_id) == "recovering"
+        assert len(sent) == 1
+        assert "ยังไม่มี stop" in sent[0]
+        assert _algo_posts(transport) == []
+        assert _reservation_release(conn, intent_id)["released_at_ms"] is None
+        second = first + RECOVER_LEASE_MS + 1
+        run_exec_recovery(conn, trade, second, send=_send, sleep=lambda _seconds: None)
+        assert len(sent) == 1
+        assert _intent_status(conn, intent_id) == "recovering"
+        assert _algo_posts(transport) == []
+        assert _reservation_release(conn, intent_id)["released_at_ms"] is None
+        conn.execute("UPDATE assist_venue_window SET state = 'closed' WHERE id = 1")
+        conn.commit()
+        third = second + RECOVER_LEASE_MS + 1
+        run_exec_recovery(conn, trade, third, send=_send, sleep=lambda _seconds: None)
+        assert len(_algo_posts(transport)) == 1
+        assert _intent_status(conn, intent_id) == "done"
+        released = _reservation_release(conn, intent_id)
+        assert released is not None
+        assert released["released_at_ms"] is not None
+        assert released["release_reason"] == "done"
+    finally:
+        conn.close()
 
 
 def _watch_tag(conn: sqlite3.Connection) -> tuple[str, int] | None:
@@ -1515,6 +1748,114 @@ def test_recovery_holds_a_refused_stop_until_the_window_closes(
             (intent_id,),
         ).fetchone()
         assert status is not None and str(status["status"]) == "done"
+    finally:
+        conn.close()
+
+
+def _recover_at(world: dict[str, Any], now: int) -> None:
+    run_exec_recovery(
+        world["conn"],
+        world["trade"],
+        now,
+        send=world["send"],
+        sleep=lambda _seconds: None,
+    )
+
+
+def test_hold_alert_repeats_after_the_interval_and_places_no_order(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from jarvise_assist.execute import RECOVER_LEASE_MS
+
+    world = _blocked_unknown_recovery(monkeypatch, tmp_path, "hold-repeat.db")
+    conn = world["conn"]
+    try:
+        gap = _hold_gap_ms()
+        first = world["created"] + 1_000
+        assert gap > RECOVER_LEASE_MS
+        _recover_at(world, first)
+        assert len(world["sent"]) == 1
+        assert "ยังไม่มี stop" in world["sent"][0]
+        assert _algo_posts(world["transport"]) == []
+        assert _intent_status(conn, world["intent_id"]) == "recovering"
+        _recover_at(world, first + gap - 1)
+        assert len(world["sent"]) == 1
+        assert _algo_posts(world["transport"]) == []
+        assert _intent_status(conn, world["intent_id"]) == "recovering"
+        _recover_at(world, first + gap)
+        assert len(world["sent"]) == 2
+        assert world["sent"][1] == world["sent"][0]
+        assert _algo_posts(world["transport"]) == []
+        assert _intent_status(conn, world["intent_id"]) == "recovering"
+    finally:
+        conn.close()
+
+
+def test_hold_alert_honors_the_interval_setting(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from jarvise_assist.execute import RECOVER_LEASE_MS
+
+    world = _blocked_unknown_recovery(monkeypatch, tmp_path, "hold-five.db")
+    conn = world["conn"]
+    try:
+        _store_hold_minutes(conn, "5")
+        gap = _hold_gap_ms(5)
+        first = world["created"] + 1_000
+        assert gap > RECOVER_LEASE_MS
+        _recover_at(world, first)
+        assert len(world["sent"]) == 1
+        _recover_at(world, first + gap - 1)
+        assert len(world["sent"]) == 1
+        _recover_at(world, first + gap)
+        assert len(world["sent"]) == 2
+        assert world["sent"][1] == world["sent"][0]
+        assert _algo_posts(world["transport"]) == []
+        assert _intent_status(conn, world["intent_id"]) == "recovering"
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("raw", ["nope", "4", "181", ""])
+def test_hold_alert_garbled_setting_uses_the_default(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, raw: str
+) -> None:
+    from jarvise_assist.execute import RECOVER_LEASE_MS
+
+    world = _blocked_unknown_recovery(monkeypatch, tmp_path, f"hold-garbled-{raw or 'empty'}.db")
+    conn = world["conn"]
+    try:
+        _store_hold_minutes(conn, raw)
+        gap = _hold_gap_ms()
+        first = world["created"] + 1_000
+        assert gap > RECOVER_LEASE_MS
+        _recover_at(world, first)
+        assert len(world["sent"]) == 1
+        _recover_at(world, first + gap - 1)
+        assert len(world["sent"]) == 1
+        _recover_at(world, first + gap)
+        assert len(world["sent"]) == 2
+        assert _algo_posts(world["transport"]) == []
+    finally:
+        conn.close()
+
+
+def test_hold_past_two_hours_still_reports_stale_without_an_order(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from jarvise_assist.execute import RECOVER_MAX_AGE_MS
+
+    world = _blocked_unknown_recovery(monkeypatch, tmp_path, "hold-stale.db")
+    conn = world["conn"]
+    try:
+        first = world["created"] + 1_000
+        _recover_at(world, first)
+        assert len(world["sent"]) == 1
+        assert _intent_status(conn, world["intent_id"]) == "recovering"
+        aged = world["created"] + RECOVER_MAX_AGE_MS + 1
+        _recover_at(world, aged)
+        assert _intent_status(conn, world["intent_id"]) == "stale"
+        assert _algo_posts(world["transport"]) == []
+        assert any("บอทหยุดติดตามแล้ว" in text for text in world["sent"])
+        assert len(world["sent"]) == 2
     finally:
         conn.close()
 

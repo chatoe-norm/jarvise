@@ -82,6 +82,7 @@ from jarvise_assist.shared_admission import (
     read_entry_headroom,
     release_main_reservation,
     reserve_main_entry,
+    window_hold_alert_ms,
 )
 from jarvise_assist.sizing import (
     MAX_LEVERAGE,
@@ -840,6 +841,7 @@ def _log_write(
     http_status: int | None = None,
     binance_code: int | None = None,
     order_or_algo_id: str | None = None,
+    created_at_ms: int | None = None,
 ) -> None:
     try:
         insert_exec_log(
@@ -851,6 +853,7 @@ def _log_write(
             http_status=http_status,
             binance_code=binance_code,
             order_or_algo_id=str(order_or_algo_id) if order_or_algo_id is not None else None,
+            created_at_ms=created_at_ms,
         )
     except Exception as exc:  # noqa: BLE001 — Quick post-send: never abort protection for audit
         if _BEST_EFFORT_EXEC_LOG.get():
@@ -3056,9 +3059,10 @@ def _emergency_close_reply(
     except Exception:  # noqa: BLE001
         pass
     # Unresolved close may leave exposure — keep unknown for recovery when requested.
+    # A window refusal is not terminal: recovery holds, then places the stop.
     result = _exec_result(
         _msg_close_unconfirmed(symbol, side, qty=remain_qty, stop=stop),
-        status="unknown" if unresolved_as_unknown else "failed",
+        status="unknown" if unresolved_as_unknown or window_refused else "failed",
     )
     if window_refused:
         result.venue_window_refused = True
@@ -6223,15 +6227,25 @@ def _hold_recovery_for_window(
     conn: Any,
     intent_id: str,
     text: str,
+    *,
+    now_ms_value: int,
 ) -> None:
-    """Owner alert once. The intent stays recoverable, the same as an unverifiable stop."""
-    if _has_log_step(conn, intent_id, "recover_window_alert"):
+    """Owner alert while the window blocks the stop. The intent stays recoverable.
+
+    The first alert is immediate. A later one reuses the same text and is sent
+    once at least the hold-alert interval has passed, measured from the latest
+    ``recover_window_alert`` log row. This does not place or cancel an order
+    and does not finish the intent.
+    """
+    latest = _latest_log_ms(conn, intent_id, "recover_window_alert")
+    if latest is not None and int(now_ms_value) - latest < window_hold_alert_ms(conn):
         return
     _log_write(
         conn,
         intent_id=intent_id,
         step="recover_window_alert",
         endpoint="local",
+        created_at_ms=int(now_ms_value),
     )
     if send is not None:
         send(text)
@@ -6242,9 +6256,11 @@ def _notify_recovery_unless_window(
     conn: Any,
     intent_id: str,
     reply: ExecResult,
+    *,
+    now_ms_value: int,
 ) -> None:
     if getattr(reply, "venue_window_refused", False):
-        _hold_recovery_for_window(send, conn, intent_id, str(reply))
+        _hold_recovery_for_window(send, conn, intent_id, str(reply), now_ms_value=now_ms_value)
         return
     _recovery_notify(
         send,
@@ -6485,6 +6501,7 @@ def _recover_entry_intent(
                 conn,
                 intent_id,
                 _msg_close_unconfirmed(symbol, side, qty=qty, stop=stop),
+                now_ms_value=now_ms_value,
             )
             return
         vr_err = verify_our_stop(
@@ -6526,7 +6543,7 @@ def _recover_entry_intent(
             mkt_client_id=cid if is_quick_recover else None,
             keep_unknown_if_not_final=is_quick_recover and not order_final,
         )
-        _notify_recovery_unless_window(send, conn, intent_id, reply)
+        _notify_recovery_unless_window(send, conn, intent_id, reply, now_ms_value=now_ms_value)
         return
 
     vr2 = verify_our_stop(
@@ -6568,7 +6585,7 @@ def _recover_entry_intent(
         mkt_client_id=cid if is_quick_recover else None,
         keep_unknown_if_not_final=is_quick_recover and not order_final,
     )
-    _notify_recovery_unless_window(send, conn, intent_id, reply)
+    _notify_recovery_unless_window(send, conn, intent_id, reply, now_ms_value=now_ms_value)
 
 
 def _recover_move_stop_intent(

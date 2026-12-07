@@ -112,6 +112,7 @@ Known limitation, unchanged: Quick's Main price step returns `main_unpriced` for
 | Setting | Default | Range | What it is |
 |---|---|---|---|
 | `JARVISE_VENUE_WINDOW_READ_TIMEOUT_S` | 3 | 0.2–30 | Redis socket timeout and SQLite busy wait for the window read. No cache. An invalid, non-finite, or out-of-range value uses 3 and logs a warning without the value. Jobs and web forward it. |
+| `venue_window_hold_alert_min` | 30 | 5–180 | Minutes between repeat owner alerts while recovery holds a stop because the window is blocked. A missing or garbled value uses 30. Alert only: no order, and the 2 hour stale report stays. |
 
 ### 2b. Waiver (option (b))
 
@@ -132,7 +133,7 @@ Copied from the spec §4.2 (a). Order is the safety property: freeze new exposur
 - [ ] **1. Freeze new exposure first.** `jarvise assist venue-window set freeze_new --confirm venue-window:freeze_new --reason "..."`. From this instant no new entry (Main or Quick) can start. Protective and exit writes stay allowed: SL placement and replacement (`reduceOnly`), reduce-only closes, `closePosition`, and cancels.
 - [ ] **2. Drain in-flight entries.** Wait for in-flight Main and Quick entry writes to reach a terminal outcome (spec §3.2), bounded by `quick_window_drain_s`. If an entry fills during the drain, its SL or emergency close is still allowed (`freeze_new`). Anything still UNKNOWN keeps the window from proceeding.
 - [ ] **3. Authoritative checks.** Live positions = 0, open orders = 0, open algo orders = 0, non-terminal intents = 0, no `SETTLE_PENDING`, no armed legacy row, no pending preview or held callback. If a Main position is still open, the window does not proceed (protection stays allowed).
-- [ ] **4. Then the complete block.** `jarvise assist venue-window set blocked --confirm venue-window:blocked --reason "..."`. Quiesce workers (jobs, listen, recovery, watch, scheduled auto-assist). While `blocked`, signed writes are only the allow-list in spec §4.2 (a): the `quick-demo-probe` stub (no CLI until PR-3), and origin=quick with venue=demo and both fingerprints verified. The gate covers futures and the spot `resolve_trade_auth` path. Main stop placement is refused too.
+- [ ] **4. Then the complete block.** `jarvise assist venue-window set blocked --confirm venue-window:blocked --reason "..."`. Quiesce workers (jobs, listen, recovery, watch, scheduled auto-assist). While `blocked`, signed writes are only the allow-list in spec §4.2 (a): the `quick-demo-probe` stub (no CLI until PR-3), and origin=quick with venue=demo and both fingerprints verified. The gate covers futures and the spot `resolve_trade_auth` path. Main stop placement is refused too. No filled position without a stop may be open when the window goes `blocked`.
 - [ ] **5. Record fingerprints, not secrets.** Record the live fingerprints of both keys (trade and read) and their key ids. Take an `.env` backup (never printed). Note the current credential era.
 - [ ] **6. Owner-only key swap.** Bump the credential era. Swap the key to the demo key (owner-only). Set `ASSIST_EXECUTE=testnet` / `QUICK_EXECUTE=testnet`. Restart workers. Chana's OK is required before any VPS `.env` edit.
 - [ ] **7. Both keys on demo.** `check-key` for **both** keys must report the **demo** fingerprints, different from the live ones recorded in step 5. Otherwise abort and restore.

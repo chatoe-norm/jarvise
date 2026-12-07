@@ -370,11 +370,54 @@ def test_int_settings_match_the_inert_registry() -> None:
         "quick_algo_headroom",
         "quick_ledger_plan_no_attempt_ttl_s",
         "shared_reservation_ttl_s",
+        "venue_window_hold_alert_min",
     }
+    assert _INT_SETTINGS["venue_window_hold_alert_min"] == (30, 5, 180)
     for key, (default, low, high) in _INT_SETTINGS.items():
         item = registry[key]
         assert item.kind == "int"
         assert (item.default, item.minimum, item.maximum) == (default, low, high)
+
+
+def test_window_hold_alert_ms_uses_the_setting_or_the_default(tmp_path: Path) -> None:
+    from jarvise_assist.shared_admission import _INT_SETTINGS, window_hold_alert_ms
+
+    default, low, high = _INT_SETTINGS["venue_window_hold_alert_min"]
+    assert (default, low, high) == (30, 5, 180)
+    conn = open_db(tmp_path / "hold-alert.db")
+    try:
+        assert window_hold_alert_ms(conn) == default * 60_000
+
+        def _store(raw: str) -> None:
+            conn.execute(
+                """
+                INSERT INTO assist_quick_inert_setting (key, value, source, updated_at_ms)
+                VALUES ('venue_window_hold_alert_min', ?, 'test', 1)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (raw,),
+            )
+            conn.commit()
+
+        for raw, minutes in (
+            ("5", low),
+            ("180", high),
+            ("30", default),
+            ("nope", default),
+            ("4", default),
+            ("181", default),
+            ("", default),
+        ):
+            _store(raw)
+            assert window_hold_alert_ms(conn) == minutes * 60_000, raw
+    finally:
+        conn.close()
+
+    class _Unread:
+        def execute(self, *_args: object, **_kwargs: object) -> None:
+            raise sqlite3.OperationalError("unreadable")
+
+    assert window_hold_alert_ms(_Unread()) == default * 60_000  # type: ignore[arg-type]
 
 
 def test_unreadable_mode_fails_closed_while_observe_is_stored(
@@ -1459,8 +1502,12 @@ def test_recheck_counts_a_main_done_release_inside_the_snapshot_window(
         failed.close()
 
 
+@pytest.mark.parametrize(
+    "reason",
+    ["expired", "cancelled", "stale", "not_found", "declined", "not_sent"],
+)
 def test_snapshot_window_counts_failed_and_ignores_not_sent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
     monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
     failed = open_db(tmp_path / "failed-plus.db")
@@ -1479,7 +1526,7 @@ def test_snapshot_window_counts_failed_and_ignores_not_sent(
         _mode(quiet, "enforced")
         fp = arm(quiet, venue="demo").account_fp
         assert isinstance(fp, str)
-        _release_hold(quiet, fp, when=NOW + 5, reason="not_sent", source_id="gone")
+        _release_hold(quiet, fp, when=NOW + 5, reason=reason, source_id="gone")
         passed = reserve_main_entry(quiet, intent_id="main-new", snap=_snap(), now_ms=NOW)
         assert passed.ok is True
     finally:
@@ -2147,6 +2194,92 @@ def test_tuple_rows_read_admission_without_raising(tmp_path: Path, monkeypatch: 
         conn.close()
 
 
+def test_short_or_non_numeric_held_row_is_unreadable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+
+    class _ShortRows:
+        def __init__(self, rows: list[tuple[object, ...]]) -> None:
+            self._rows = rows
+
+        def fetchall(self) -> list[tuple[object, ...]]:
+            return self._rows
+
+        def fetchone(self) -> tuple[object, ...] | None:
+            return self._rows[0] if self._rows else None
+
+    class _ShortSelect:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        @property
+        def in_transaction(self) -> bool:
+            return self._inner.in_transaction
+
+        def execute(self, sql: str, *args: object, **kwargs: object) -> Any:
+            text = str(sql)
+            if "assist_shared_reservation" in text and "release_reason" in text:
+                return _ShortRows([("held-short",)])
+            return self._inner.execute(sql, *args, **kwargs)  # type: ignore[arg-type]
+
+        def commit(self) -> None:
+            self._inner.commit()
+
+        def rollback(self) -> None:
+            self._inner.rollback()
+
+    short = open_db(tmp_path / "short-row.db")
+    try:
+        _mode(short, "enforced")
+        fp = arm(short, venue="demo").account_fp
+        assert isinstance(fp, str)
+        short.row_factory = None
+        wrapped = _ShortSelect(short)
+        assert held_main(wrapped, "demo", fp, NOW) is None  # type: ignore[arg-type]
+        refused = reserve_main_entry(
+            wrapped,  # type: ignore[arg-type]
+            intent_id="new-short",
+            snap=_snap(),
+            now_ms=NOW,
+            mode="enforced",
+        )
+        assert refused.ok is False and refused.reason == "shared_unavailable"
+        assert short.in_transaction is False
+        stored = short.execute(
+            "SELECT 1 FROM assist_shared_reservation WHERE source_id = 'new-short'"
+        ).fetchone()
+        assert stored is None
+    finally:
+        short.close()
+
+    garbled = open_db(tmp_path / "garbled-risk.db")
+    try:
+        _mode(garbled, "enforced")
+        fp = arm(garbled, venue="demo").account_fp
+        assert isinstance(fp, str)
+        _hold(
+            garbled,
+            venue="demo",
+            account_fp=fp,
+            source_id="bad-risk",
+            created_at_ms=NOW,
+            risk="abc",
+            margin="1",
+            algo=1,
+        )
+        garbled.row_factory = None
+        assert held_main(garbled, "demo", fp, NOW) is None
+        refused = reserve_main_entry(
+            garbled, intent_id="new-garbled", snap=_snap(), now_ms=NOW, mode="enforced"
+        )
+        assert refused.ok is False and refused.reason == "shared_unavailable"
+        stored = garbled.execute(
+            "SELECT source_id FROM assist_shared_reservation WHERE source_id = 'new-garbled'"
+        ).fetchone()
+        assert stored is None
+    finally:
+        garbled.close()
+
+
 def test_release_selects_first_and_writes_only_a_held_row(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -2245,6 +2378,121 @@ def test_release_selects_first_and_writes_only_a_held_row(
         noisy.rollback()
     finally:
         noisy.close()
+
+
+def test_reserve_rolls_back_when_its_commit_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+
+    class _CommitRaises:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+            self.inserts = 0
+
+        @property
+        def in_transaction(self) -> bool:
+            return self._inner.in_transaction
+
+        def execute(self, sql: str, *args: object, **kwargs: object) -> sqlite3.Cursor:
+            if "INSERT INTO assist_shared_reservation" in str(sql):
+                self.inserts += 1
+            return self._inner.execute(sql, *args, **kwargs)  # type: ignore[arg-type]
+
+        def commit(self) -> None:
+            raise sqlite3.OperationalError("commit secret")
+
+        def rollback(self) -> None:
+            self._inner.rollback()
+
+    conn = open_db(tmp_path / "commit-fails.db")
+    try:
+        _mode(conn, "enforced")
+        fp = arm(conn, venue="demo").account_fp
+        assert isinstance(fp, str)
+        assert conn.in_transaction is False
+        proxy = _CommitRaises(conn)
+        outcome = reserve_main_entry(
+            proxy,  # type: ignore[arg-type]
+            intent_id="new-commit",
+            snap=_snap(),
+            now_ms=NOW,
+            mode="enforced",
+        )
+        assert outcome.ok is False and outcome.reason == "shared_unavailable"
+        assert proxy.inserts == 1
+        assert proxy.in_transaction is False
+        stored = conn.execute("SELECT COUNT(*) FROM assist_shared_reservation").fetchone()
+        assert stored is not None and stored[0] == 0
+    finally:
+        conn.close()
+
+
+def test_release_rolls_back_only_a_transaction_it_opened(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    class _CommitRaises:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+            self.rollbacks = 0
+
+        @property
+        def in_transaction(self) -> bool:
+            return self._inner.in_transaction
+
+        def execute(self, sql: str, *args: object, **kwargs: object) -> sqlite3.Cursor:
+            return self._inner.execute(sql, *args, **kwargs)  # type: ignore[arg-type]
+
+        def commit(self) -> None:
+            raise sqlite3.OperationalError("commit secret")
+
+        def rollback(self) -> None:
+            self.rollbacks += 1
+            self._inner.rollback()
+
+    caller = open_db(tmp_path / "caller-pending.db")
+    try:
+        _hold(caller, venue="demo", account_fp="fp", source_id="held", created_at_ms=NOW)
+        caller.execute("BEGIN")
+        caller.execute(
+            """
+            INSERT INTO assist_shared_reservation (
+                venue, account_fp, source, source_id, symbol, side,
+                risk_usdt, margin_usdt, algo_slots, created_at_ms
+            ) VALUES ('demo', 'fp', 'main', 'pending-write', 'ETHUSDT', 'long', '1', '1', 1, ?)
+            """,
+            (NOW,),
+        )
+        proxy = _CommitRaises(caller)
+        caplog.set_level("WARNING")
+        release_main_reservation(proxy, source_id="held", reason="done", now_ms=NOW)  # type: ignore[arg-type]
+        assert proxy.rollbacks == 0
+        assert caller.in_transaction is True
+        pending = caller.execute(
+            "SELECT 1 FROM assist_shared_reservation WHERE source_id = 'pending-write'"
+        ).fetchone()
+        assert pending is not None
+        assert "OperationalError" in caplog.text
+        assert "commit secret" not in caplog.text
+        caller.rollback()
+    finally:
+        caller.close()
+
+    opened = open_db(tmp_path / "opened-release.db")
+    try:
+        _hold(opened, venue="demo", account_fp="fp", source_id="held", created_at_ms=NOW)
+        assert opened.in_transaction is False
+        proxy = _CommitRaises(opened)
+        caplog.clear()
+        release_main_reservation(proxy, source_id="held", reason="done", now_ms=NOW)  # type: ignore[arg-type]
+        assert proxy.rollbacks == 1
+        assert opened.in_transaction is False
+        row = opened.execute(
+            "SELECT released_at_ms FROM assist_shared_reservation WHERE source_id = 'held'"
+        ).fetchone()
+        assert row is not None and row["released_at_ms"] is None
+        assert "OperationalError" in caplog.text
+        assert "commit secret" not in caplog.text
+    finally:
+        opened.close()
 
 
 def _booked(snap: AdmissionSnap) -> AdmissionSnap:
