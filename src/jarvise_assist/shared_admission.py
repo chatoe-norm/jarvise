@@ -1,8 +1,9 @@
 """Shared in-flight headroom for Main entry and Quick admission.
 
 Neutral module: SQL only, no Quick package import. Both sides call these
-readers. Under observe the Main confirm path reads only the mode row. Under
-enforced it also reads Quick plans and Main reservations.
+readers. Under observe the Main confirm path reads the mode row and, on release,
+looks for a held row without writing one. Under enforced it also reads
+Quick plans and Main reservations.
 
 A missing mode row is observe. An unreadable database or an unknown stored
 mode is enforced. Readers never delete reservation rows.
@@ -121,11 +122,11 @@ def stored_admission_mode(conn: sqlite3.Connection) -> str | None:
             "SELECT value FROM assist_quick_inert_setting WHERE key = ?",
             (MODE_KEY,),
         ).fetchone()
-    except sqlite3.Error:
+        if row is None:
+            return OBSERVE
+        value = str(row[0]).strip()
+    except Exception:  # noqa: BLE001 — any read failure is unreadable
         return None
-    if row is None:
-        return OBSERVE
-    value = str(row["value"]).strip()
     if value in _MODES:
         return value
     return ENFORCED
@@ -302,14 +303,17 @@ def reserve_main_entry(
     intent_id: str,
     snap: AdmissionSnap | None,
     now_ms: int,
+    mode: str | None = None,
     on_locked: Callable[[], None] | None = None,
 ) -> ReserveOutcome:
     """Insert one Main reservation under enforced. Observe writes nothing.
 
-    One ``BEGIN IMMEDIATE``. No network inside it. A database error refuses
-    and does not retry.
+    ``mode`` is the confirm's already-read mode. A missing or unknown value
+    reads the row. One ``BEGIN IMMEDIATE``. No network inside it. A database
+    error refuses and does not retry.
     """
-    if admission_mode(conn) != ENFORCED:
+    chosen = mode if mode in _MODES else admission_mode(conn)
+    if chosen != ENFORCED:
         return ReserveOutcome(True, OBSERVE)
     if not isinstance(snap, AdmissionSnap):
         return ReserveOutcome(False, REASON_UNAVAILABLE)
@@ -345,12 +349,22 @@ def release_main_reservation(
     reason: str,
     now_ms: int,
 ) -> None:
-    """Mark one Main row released. Observe does not touch the table.
+    """Release one held Main row in either mode. No held row does no write.
 
     A database error is logged by class name and leaves the row held.
     """
+    opened = not conn.in_transaction
     try:
-        if admission_mode(conn) != ENFORCED:
+        row = conn.execute(
+            """
+            SELECT 1 FROM assist_shared_reservation
+            WHERE source = ? AND source_id = ? AND released_at_ms IS NULL
+            """,
+            (SOURCE_MAIN, source_id),
+        ).fetchone()
+        if row is None:
+            if opened and conn.in_transaction:
+                _rollback_quietly(conn)
             return
         conn.execute(
             """
@@ -361,8 +375,17 @@ def release_main_reservation(
             (int(now_ms), _release_reason(reason), SOURCE_MAIN, source_id),
         )
         conn.commit()
-    except sqlite3.Error as exc:
+    except Exception as exc:  # noqa: BLE001 — release must not raise
+        _rollback_quietly(conn)
         logger.warning("shared reservation release failed type=%s", type(exc).__name__)
+
+
+def _rollback_quietly(conn: sqlite3.Connection) -> None:
+    try:
+        if conn.in_transaction:
+            conn.rollback()
+    except Exception:  # noqa: BLE001 — a failed rollback stays logged as the original error
+        return
 
 
 def set_rejection(mode: str, confirm: str, reason: str) -> str | None:

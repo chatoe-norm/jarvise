@@ -2245,6 +2245,7 @@ def _confirm_guards_entry(
         book_orders.extend(orders)
 
     mode = admission_mode(conn)
+    intent["_admission_mode"] = mode
     book_existing = _existing_ideas_from_trade(
         conn,
         trade,
@@ -5914,6 +5915,7 @@ def handle_exec_callback(
                             send(text)
                             return {"ok": False, "reason": "registration_failed"}
                     if not is_quick_ey:
+                        carried = intent.get("_admission_mode")
                         reserved = reserve_main_entry(
                             conn,
                             intent_id=intent_id,
@@ -5921,6 +5923,7 @@ def handle_exec_callback(
                             if isinstance(intent.get("_admission"), AdmissionSnap)
                             else None,
                             now_ms=ts,
+                            mode=carried if isinstance(carried, str) else None,
                         )
                         if not reserved.ok:
                             text = _reason_th(reserved.reason)

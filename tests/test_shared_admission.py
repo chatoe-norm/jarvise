@@ -467,7 +467,13 @@ def test_observe_confirm_writes_no_reservation_and_matches_enforced_when_idle(
     observe_out, observe_sent, observe_calls = _confirm(observe_conn, observe_transport, now)
     assert observe_out.get("ok") is True
     observed = "\n".join(observe_sql)
-    assert "assist_shared_reservation" not in observed
+    reservation_writes = [
+        statement
+        for statement in observe_sql
+        if "assist_shared_reservation" in statement
+        and statement.lstrip()[:6].upper() in {"INSERT", "UPDATE", "DELETE"}
+    ]
+    assert reservation_writes == []
     assert "assist_quick_intent_plan" not in observed
     # Venue-window already reads credential_era from the account table. Shared
     # admission's fingerprint read is the one that must stay off under observe.
@@ -1891,3 +1897,190 @@ def test_release_failure_is_swallowed(tmp_path: Path, monkeypatch: pytest.Monkey
     ).fetchone()
     assert row is not None and row["released_at_ms"] is None
     conn.close()
+
+
+def test_confirm_reads_admission_mode_once_and_does_not_store_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn, now = _prepare(tmp_path, monkeypatch, "once.db")
+    _mode(conn, "enforced")
+    transport = _entry_transport()
+    trade = _client(transport)
+    preview = create_entry_preview(conn, symbol="DOGEUSDT", side="short", trade=trade, now_ms_value=now)
+    assert preview["ok"] is True
+    intent_id = str(preview["intent_id"])
+    _arm_fill(transport, intent_id)
+    calls = {"n": 0}
+    real = admission_mode
+
+    def counting(db: sqlite3.Connection) -> str:
+        calls["n"] += 1
+        return real(db)
+
+    monkeypatch.setattr("jarvise_assist.shared_admission.admission_mode", counting)
+    monkeypatch.setattr("jarvise_assist.execute.admission_mode", counting)
+    out = handle_exec_callback(
+        conn,
+        f"ey:{intent_id}",
+        send=lambda text, **_: True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: None,
+        trade=trade,
+        now_ms_value=now + 1_000,
+    )
+    assert out.get("ok") is True
+    assert calls["n"] == 1
+    raw = conn.execute("SELECT preview_json FROM assist_exec_intent WHERE id = ?", (intent_id,)).fetchone()
+    assert raw is not None and "_admission_mode" not in str(raw[0])
+    conn.close()
+
+
+def test_reserve_uses_the_carried_mode_without_reading_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    conn = open_db(tmp_path / "carried.db")
+    try:
+        _mode(conn, "observe")
+        arm(conn, venue="demo")
+        calls = {"n": 0}
+        real = admission_mode
+
+        def counting(db: sqlite3.Connection) -> str:
+            calls["n"] += 1
+            return real(db)
+
+        monkeypatch.setattr("jarvise_assist.shared_admission.admission_mode", counting)
+        reserved = reserve_main_entry(conn, intent_id="carried", snap=_snap(), now_ms=NOW, mode="enforced")
+        assert reserved.ok is True and reserved.reason == "reserved"
+        assert calls["n"] == 0
+        assert conn.execute("SELECT COUNT(*) FROM assist_shared_reservation").fetchone()[0] == 1
+        skipped = reserve_main_entry(conn, intent_id="reread", snap=_snap(), now_ms=NOW)
+        assert skipped.ok is True and skipped.reason == "observe"
+        assert calls["n"] == 1
+    finally:
+        conn.close()
+
+
+def test_tuple_rows_and_read_errors_resolve_the_mode(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    conn = open_db(tmp_path / "tuple.db")
+    try:
+        _mode(conn, "enforced")
+        conn.row_factory = None
+        assert stored_admission_mode(conn) == "enforced"
+        assert admission_mode(conn) == "enforced"
+    finally:
+        conn.close()
+
+    class Boom:
+        in_transaction = False
+
+        def execute(self, *_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("mode secret")
+
+    caplog.set_level("DEBUG")
+    assert stored_admission_mode(Boom()) is None  # type: ignore[arg-type]
+    assert admission_mode(Boom()) == "enforced"  # type: ignore[arg-type]
+    assert "mode secret" not in caplog.text
+
+
+def test_release_selects_first_and_writes_only_a_held_row(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    missing = open_db(tmp_path / "missing.db")
+    try:
+        sql = _trace(missing)
+        release_main_reservation(missing, source_id="none", reason="done", now_ms=NOW)
+        assert any("assist_shared_reservation" in statement for statement in sql)
+        assert not any(statement.lstrip()[:6].upper() == "UPDATE" for statement in sql)
+        assert missing.in_transaction is False
+    finally:
+        missing.close()
+
+    flipped = open_db(tmp_path / "flip.db")
+    try:
+        _mode(flipped, "enforced")
+        _hold(flipped, venue="demo", account_fp="fp", source_id="held", created_at_ms=NOW)
+        _mode(flipped, "observe")
+        release_main_reservation(flipped, source_id="held", reason="done", now_ms=NOW)
+        row = flipped.execute(
+            "SELECT released_at_ms, release_reason FROM assist_shared_reservation WHERE source_id = 'held'"
+        ).fetchone()
+        assert row is not None and row["released_at_ms"] == NOW and row["release_reason"] == "done"
+    finally:
+        flipped.close()
+
+    open_tx = open_db(tmp_path / "open-tx.db")
+    try:
+        open_tx.execute("BEGIN")
+        open_tx.execute(
+            """
+            INSERT INTO assist_shared_reservation (
+                venue, account_fp, source, source_id, symbol, side,
+                risk_usdt, margin_usdt, algo_slots, created_at_ms
+            ) VALUES ('demo', 'fp', 'main', 'pending', 'ETHUSDT', 'long', '1', '1', 1, ?)
+            """,
+            (NOW,),
+        )
+        release_main_reservation(open_tx, source_id="other", reason="done", now_ms=NOW)
+        assert open_tx.in_transaction is True
+        pending = open_tx.execute(
+            "SELECT 1 FROM assist_shared_reservation WHERE source_id = 'pending'"
+        ).fetchone()
+        assert pending is not None
+        open_tx.rollback()
+    finally:
+        open_tx.close()
+
+    class ReleaseConn:
+        def __init__(self, inner: sqlite3.Connection, *, rollback_error: bool) -> None:
+            self._inner = inner
+            self.rollback_error = rollback_error
+            self.rollbacks = 0
+
+        @property
+        def in_transaction(self) -> bool:
+            return self._inner.in_transaction
+
+        def execute(self, *args: object, **kwargs: object) -> sqlite3.Cursor:
+            return self._inner.execute(*args, **kwargs)  # type: ignore[arg-type]
+
+        def commit(self) -> None:
+            raise sqlite3.OperationalError("disk full secret")
+
+        def rollback(self) -> None:
+            self.rollbacks += 1
+            if self.rollback_error:
+                raise sqlite3.OperationalError("rollback secret")
+            self._inner.rollback()
+
+    failing = open_db(tmp_path / "commit.db")
+    try:
+        _hold(failing, venue="demo", account_fp="fp", source_id="held", created_at_ms=NOW)
+        proxy = ReleaseConn(failing, rollback_error=False)
+        caplog.set_level("WARNING")
+        release_main_reservation(proxy, source_id="held", reason="done", now_ms=NOW)  # type: ignore[arg-type]
+        assert proxy.rollbacks == 1
+        held = failing.execute(
+            "SELECT released_at_ms FROM assist_shared_reservation WHERE source_id = 'held'"
+        ).fetchone()
+        assert held is not None and held["released_at_ms"] is None
+        assert "OperationalError" in caplog.text
+        assert "disk full secret" not in caplog.text
+    finally:
+        failing.close()
+
+    noisy = open_db(tmp_path / "rollback.db")
+    try:
+        _hold(noisy, venue="demo", account_fp="fp", source_id="held", created_at_ms=NOW)
+        proxy = ReleaseConn(noisy, rollback_error=True)
+        caplog.clear()
+        release_main_reservation(proxy, source_id="held", reason="done", now_ms=NOW)  # type: ignore[arg-type]
+        assert proxy.rollbacks == 1
+        assert "rollback secret" not in caplog.text
+        assert "OperationalError" in caplog.text
+        noisy.rollback()
+    finally:
+        noisy.close()
