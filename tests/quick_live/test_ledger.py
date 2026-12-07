@@ -1821,10 +1821,30 @@ def test_client_id_does_not_own_a_regular_order_from_an_algo_attempt(tmp_path: P
         conn.close()
 
 
+_EXECUTE_SWEEP_IMPORT = """from jarvise_assist.quick_live.main_sweep import (
+    QuickSweepReadError,
+    quick_sweep_exempt_ids,
+    without_exempt_ids,
+)"""
+_WATCH_SWEEP_IMPORT = (
+    "from jarvise_assist.quick_live.main_sweep import QuickSweepReadError, quick_sweep_exempt_ids"
+)
+
+
 def test_main_modules_do_not_import_the_ledger() -> None:
     root = Path(__file__).resolve().parents[2] / "src" / "jarvise_assist"
+    sweep_imports = {
+        "execute.py": _EXECUTE_SWEEP_IMPORT,
+        "watch.py": _WATCH_SWEEP_IMPORT,
+    }
     for name in ("execute.py", "watch.py", "store.py", "quick_execute.py"):
         text = (root / name).read_text(encoding="utf-8")
-        assert "quick_live" not in text
-        assert "admit_quick_entry" not in text
-        assert "ledger" not in text
+        if name in sweep_imports:
+            assert text.count("jarvise_assist.quick_live") == 1, name
+            assert sweep_imports[name] in text, name
+            assert "quick_live.repo" not in text, name
+            assert "quick_live.ledger" not in text, name
+        else:
+            assert "quick_live" not in text, name
+        assert "admit_quick_entry" not in text, name
+        assert "ledger" not in text, name

@@ -15,9 +15,10 @@ from jarvise_assist import partner_epoch as pe
 ROOT = Path(__file__).resolve().parents[2]
 MARKERS = ("partner-event: floor", "partner-event: all-history", "partner-event: one-off")
 QUERY = re.compile(r"(FROM|JOIN)\s+partner_event\b|\bpartner_event\s+e\b")
+# execute.py and watch.py are outside this list: the approved Main sweep
+# exemption (spec §13d M-1) edits their unscoped jv- cancels. The rest stay
+# frozen against origin/main.
 LOCKED = (
-    "src/jarvise_assist/execute.py",
-    "src/jarvise_assist/watch.py",
     "src/jarvise_assist/store.py",
     "src/jarvise_assist/quick_execute.py",
     "src/jarvise_risk",

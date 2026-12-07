@@ -65,6 +65,11 @@ from jarvise_assist.messages import (
     progress_alert_after_tap,
 )
 from jarvise_assist.pause import is_paused
+from jarvise_assist.quick_live.main_sweep import (
+    QuickSweepReadError,
+    quick_sweep_exempt_ids,
+    without_exempt_ids,
+)
 from jarvise_assist.quick_tags import MSG_QUICK_OPEN, quick_symbols
 from jarvise_assist.sizing import (
     MAX_LEVERAGE,
@@ -1423,16 +1428,31 @@ def _orphan_cancel_after_close(
     intent_id: str,
     symbol: str,
 ) -> bool:
-    """List-cancel jv- orders, then always try sl0/sl1 by clientAlgoId. True when all ok."""
+    """List-cancel jv- orders, then try sl0/sl1 by clientAlgoId. True when all ok.
+
+    sl0/sl1 use the same ``jv-{12}-slot`` shape as Quick planned ids, so an id
+    in the exempt set is not cancelled. A failed Quick read cancels nothing.
+    """
     all_ok = True
     list_failed = False
+    read_failed = False
+    exempt: frozenset[str] = frozenset()
     try:
-        _cancelled, list_ok = cancel_jv_orders_for_symbol(trade, symbol)
-        if not list_ok:
-            all_ok = False
-    except Exception as exc:  # noqa: BLE001
-        list_failed = True
-        logger.warning("orphan list cancel failed %s: %s", symbol, type(exc).__name__)
+        exempt = quick_sweep_exempt_ids(conn, symbol=symbol)
+    except QuickSweepReadError as exc:
+        read_failed = True
+        logger.warning("orphan list cancel failed %s: %s", symbol, exc.cause_type)
+    if not read_failed:
+        try:
+            if exempt:
+                _cancelled, list_ok = cancel_jv_orders_for_symbol(trade, symbol, skip_client_ids=exempt)
+            else:
+                _cancelled, list_ok = cancel_jv_orders_for_symbol(trade, symbol)
+            if not list_ok:
+                all_ok = False
+        except Exception as exc:  # noqa: BLE001
+            list_failed = True
+            logger.warning("orphan list cancel failed %s: %s", symbol, type(exc).__name__)
     _log_write(
         conn,
         intent_id=intent_id,
@@ -1440,9 +1460,14 @@ def _orphan_cancel_after_close(
         endpoint="/fapi/v1/openAlgoOrders",
         client_order_id=None,
     )
+    if read_failed:
+        return False
     direct_ok = True
-    for tag in ("sl0", "sl1"):
-        cid = client_order_id(intent_id, tag)
+    # Same id shape as a Quick planned stop, so an exempt id is left in place.
+    for cid in without_exempt_ids(
+        (client_order_id(intent_id, tag) for tag in ("sl0", "sl1")),
+        exempt,
+    ):
         if not _cancel_algo_client_ok(
             trade,
             symbol=symbol,
@@ -2866,9 +2891,17 @@ def run_entry_sequence(
 
     # Clear stale jv- stop/TP before opening (never blocks the entry).
     try:
-        cancel_jv_orders_for_symbol(trade, symbol)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("pre-market jv- cancel failed %s: %s", symbol, type(exc).__name__)
+        exempt = quick_sweep_exempt_ids(conn, symbol=symbol)
+    except QuickSweepReadError as exc:
+        logger.warning("pre-market jv- cancel failed %s: %s", symbol, exc.cause_type)
+    else:
+        try:
+            if exempt:
+                cancel_jv_orders_for_symbol(trade, symbol, skip_client_ids=exempt)
+            else:
+                cancel_jv_orders_for_symbol(trade, symbol)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("pre-market jv- cancel failed %s: %s", symbol, type(exc).__name__)
 
     try:
         trade.set_isolated(symbol)
@@ -4356,11 +4389,16 @@ def cancel_jv_orders_for_symbol(
     symbol: str,
     *,
     intent_id: str | None = None,
+    skip_client_ids: frozenset[str] | None = None,
 ) -> tuple[list[str], bool]:
     """Cancel leftover jv- reduce-only algo orders. Never touches non-jv ids.
 
     When ``intent_id`` is set, only cancels that intent's ``jv-<short>-…`` client
-    ids (so a reopened position's new protection is not wiped).
+    ids (so a reopened position's new protection is not wiped). ``skip_client_ids``
+    is not applied on that path.
+
+    When ``intent_id`` is None, client ids in ``skip_client_ids`` are left in
+    place. ``None`` and an empty set cancel the same ids.
 
     Returns (cancelled_algo_ids, all_confirmed). Unknown-order (-2011/-2013) counts
     as confirmed. Any other failure logs the exception class and is not confirmed.
@@ -4368,6 +4406,7 @@ def cancel_jv_orders_for_symbol(
     cancelled: list[str] = []
     all_ok = True
     prefix: str | None = None
+    skip = None if intent_id is not None else skip_client_ids
     if intent_id is not None:
         short = str(intent_id).replace("aei_", "")[:12]
         prefix = f"jv-{short}-"
@@ -4391,6 +4430,8 @@ def cancel_jv_orders_for_symbol(
             if not cid.startswith(prefix):
                 continue
         elif not cid.startswith("jv-"):
+            continue
+        if skip and cid in skip:
             continue
         algo_id = order.get("algoId")
         if algo_id is None:

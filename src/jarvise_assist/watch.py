@@ -58,6 +58,7 @@ from jarvise_assist.messages import (
 )
 from jarvise_assist.pause import evaluate_day_loss_pause, evaluate_pause, maybe_auto_resume
 from jarvise_assist.quick import sync_quick_trades
+from jarvise_assist.quick_live.main_sweep import QuickSweepReadError, quick_sweep_exempt_ids
 from jarvise_assist.quick_tags import quick_symbols
 from jarvise_assist.real_trades import refresh_incomplete_income
 from jarvise_assist.signals import (
@@ -173,7 +174,7 @@ def _cleanup_flat_symbol_leftovers(
         jv_failed = False
         if also_cancel_jv:
             # Flat check before jv- DELETE (Quick closes come from fills, not
-            # this tick's open_keys). Keep cancel_jv_orders_for_symbol unchanged.
+            # this tick's open_keys).
             try:
                 still_open = trade.position_risk(symbol=symbol)
             except Exception:  # noqa: BLE001 — never treat a failed read as flat
@@ -186,13 +187,23 @@ def _cleanup_flat_symbol_leftovers(
                 logger.info("watch jv- skip %s: position still open", symbol)
             else:
                 try:
-                    jv_ids, jv_ok = cancel_jv_orders_for_symbol(trade, symbol)
-                    if not jv_ok:
-                        jv_failed = True
-                except Exception:  # noqa: BLE001
-                    logger.exception("watch jv- cancel failed for %s", symbol)
+                    exempt = quick_sweep_exempt_ids(conn, symbol=symbol)
+                except QuickSweepReadError as exc:
+                    logger.warning("watch jv- cancel failed for %s: %s", symbol, exc.cause_type)
                     jv_ids = []
                     jv_failed = True
+                else:
+                    try:
+                        if exempt:
+                            jv_ids, jv_ok = cancel_jv_orders_for_symbol(trade, symbol, skip_client_ids=exempt)
+                        else:
+                            jv_ids, jv_ok = cancel_jv_orders_for_symbol(trade, symbol)
+                        if not jv_ok:
+                            jv_failed = True
+                    except Exception:  # noqa: BLE001
+                        logger.exception("watch jv- cancel failed for %s", symbol)
+                        jv_ids = []
+                        jv_failed = True
         owner_cancelled: list[str] = []
         already_gone: list[str] = []
         leftover: list[dict[str, Any]] = []
@@ -1734,10 +1745,19 @@ def _run_assist_watch_body(
         if trade is not None:
             for sym, ps in closed:
                 try:
-                    ids, _ok = cancel_jv_orders_for_symbol(trade, sym)
-                except Exception:  # noqa: BLE001
-                    logger.exception("orphan jv- cancel failed for %s", sym)
-                    ids = []
+                    exempt = quick_sweep_exempt_ids(conn, symbol=sym)
+                except QuickSweepReadError as exc:
+                    logger.warning("orphan jv- cancel failed for %s: %s", sym, exc.cause_type)
+                    ids: list[str] = []
+                else:
+                    try:
+                        if exempt:
+                            ids, _ok = cancel_jv_orders_for_symbol(trade, sym, skip_client_ids=exempt)
+                        else:
+                            ids, _ok = cancel_jv_orders_for_symbol(trade, sym)
+                    except Exception:  # noqa: BLE001
+                        logger.exception("orphan jv- cancel failed for %s", sym)
+                        ids = []
                 for algo_id in ids:
                     orphan_cancelled.append({"symbol": sym, "algo_id": algo_id})
                 if assist_cancel_owner_enabled():

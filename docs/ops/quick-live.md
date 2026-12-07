@@ -23,7 +23,7 @@ The spec body is the final plan v6.1. The two round-6 text items are closed in t
 
 ## Proposals that touch Main
 
-Copied from spec §13d (plan v6.1 final). Default for every item: **Main unchanged.** None is assumed approved. Safest default if that item is not approved:
+Copied from spec §13d (plan v6.1 final). M-1 was approved by Chana on 2026-12-07 as option A (read-only skip, no lease) and is the `quick_main_sweep_exempt` setting below. M-2, M-3, and M-4 are not assumed approved. Safest default if that item is not approved:
 
 | # | Proposal | Safest default if not approved |
 |---|---|---|
@@ -57,7 +57,7 @@ The hard block is PR-2c (§13d M-2) and needs Chana's explicit approval before t
 
 Preconditions in the spec, none of which this document performs: PR-1, PR-1b, PR-2a, PR-2b, PR-2c, PR-3, PR-4a, PR-4b, PR-5, PR-7 and PR-8 merged, and the dry-run soak done. PR-6a and PR-6b are preconditions only if limits are enabled. PR-2c touches Main execution (§13d M-2).
 
-Run D-1…D-5. Run L-1 and L-2 only if limits are to be enabled. L-3 is M-1, which also needs Chana's approval.
+Run D-1…D-5. Run L-1 and L-2 only if limits are to be enabled. L-3 is M-1 (`quick_main_sweep_exempt`, approved 2026-12-07, option A, no lease).
 
 Probe orders, when that stage exists, are placed only by the owner-run `quick-demo-probe` CLI. It is demo-only. While the window is `blocked`, signed writes are limited to the spec §4.2 (a) allow-list: the probe, and origin=quick with stamped venue=demo and both fingerprints verified. Extend the window only by a new, explicit window.
 
@@ -126,7 +126,21 @@ Limits stay disabled until all three hold, for GTD and for GTX (spec §3.4). Evi
 |---|---|---|
 | L-1. Venue-backed protection before the limit | Affirmative demo evidence that a reduce-only stop exists on the venue **before** the entry limit can fill: the stop is placed and verified first, and only then is the limit sent. | Limits stay disabled. |
 | L-2. Consumed-stop coverage, including a bot outage | Affirmative evidence for a pre-stop that triggers (zero or partial fill) while the entry remainder is still working, including during a bot outage: either the venue itself cancels the remainder, or a second venue-resident stop covers later remainder fills. | Limits stay disabled. |
-| L-3. No Main sweep of the Quick pre-stop | §13d M-1 is approved by Chana and merged (exempt Quick-owned ids, or an id prefix Main sweeps exclude). | Limits stay disabled. Main stays unchanged. |
+| L-3. No Main sweep of the Quick pre-stop | §13d M-1 is approved by Chana and merged (exempt Quick-owned ids, or an id prefix Main sweeps exclude). The exemption is `quick_main_sweep_exempt` (below). | Limits stay disabled until L-1 and L-2 hold as well. |
+
+## Main sweep exemption
+
+Hidden inert setting (not shown in `q settings`). Approved M-1, option A: no symbol lease.
+
+| Setting | Alias | Default | Values |
+|---|---|---|---|
+| `quick_main_sweep_exempt` | `qswex` | `on` | `on` / `off` |
+
+`on`: the four unscoped Main `jv-` sweeps (`watch.py` flat-check, `watch.py` orphan cancel, `execute.py` `_orphan_cancel_after_close`, `execute.py` pre-market) skip client ids of Quick attempts on that symbol whose `state` is not `TERMINAL` (`terminal_outcome` is null). An `assist_quick_order_ref` on the symbol contributes the same ids from its attempt. The read is a SELECT on the caller's connection. A failed read cancels nothing on that symbol for the cycle.
+
+`off`: those sweeps cancel every `jv-` algo id and do not read `assist_quick_attempt` or `assist_quick_order_ref`.
+
+The intent-scoped cleanup (`cancel_jv_orders_for_symbol` with `intent_id`) is unchanged. Limit entries stay disabled until L-1, L-2, and L-3 all hold.
 
 ## Spread-default validation
 
