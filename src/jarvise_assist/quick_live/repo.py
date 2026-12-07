@@ -957,10 +957,12 @@ def record_attempt(
         with _quick_tx(conn, settings):
             wall = _read_clock(now_wall_ms, "now_wall_ms")
             mono = _read_clock(now_mono_ms, "now_mono_ms")
-            from jarvise_assist.quick_live.ledger import plan_expired
+            from jarvise_assist.quick_live.ledger import generation_closed, plan_expired
 
             if plan_expired(conn, scoped.intent_id, now_ms=wall):
                 return RecordResult(False, "plan_expired", scoped.attempt_id)
+            if generation_closed(conn, scoped.intent_id):
+                return RecordResult(False, "generation_closed", scoped.attempt_id)
             if _attempt_exists(conn, scoped.attempt_id):
                 return RecordResult(False, "stale_attempt", scoped.attempt_id)
             row = _lease_row(conn, scoped.venue, scoped.account_fp, scoped.symbol)
@@ -1098,14 +1100,15 @@ def run_fenced_dispatch(
     if on_persisted is not None:
         on_persisted()
     note_dispatch_step(trace, "recheck")
-    if not _recheck(
+    blocked = _recheck(
         conn,
         scoped,
         now_wall_ms=wall_ms,
         now_mono_ms=mono_ms,
         settings=settings,
-    ):
-        return DispatchResult(False, "fence", scoped.attempt_id, tuple(trace))
+    )
+    if blocked is not None:
+        return DispatchResult(False, blocked, scoped.attempt_id, tuple(trace))
     note_dispatch_step(trace, "send")
     try:
         view = sender(signed)
@@ -1947,18 +1950,30 @@ def _recheck(
     now_wall_ms: int | Callable[[], int],
     now_mono_ms: int | Callable[[], int],
     settings: FenceSettings,
-) -> bool:
+) -> str | None:
+    """``None`` when the signed attempt may be sent. Otherwise the refusal reason.
+
+    A permanently closed generation is the same pre-send refusal as an expired
+    plan: the attempt is aborted and the sender is not called.
+    """
     with _quick_tx(conn, settings):
         wall = _read_clock(now_wall_ms, "now_wall_ms")
         mono = _read_clock(now_mono_ms, "now_mono_ms")
+        from jarvise_assist.quick_live.ledger import generation_closed
+
+        reason: str | None = None
+        if generation_closed(conn, spec.intent_id):
+            reason = "generation_closed"
         row = _lease_row(conn, spec.venue, spec.account_fp, spec.symbol)
-        reason = _holder_epoch_reason(row, spec.holder, spec.epoch, wall)
+        if reason is None:
+            reason = _holder_epoch_reason(row, spec.holder, spec.epoch, wall)
         if reason is None and row is not None and not _margin_ok(row, mono, settings.dispatch_valid_ms):
             reason = "margin"
         if reason is None:
-            return True
+            return None
         # This worker has not sent. Takeover may already have marked the row
         # UNKNOWN_HELD; abort that too so the symbol is not stuck.
+        reported = "generation_closed" if reason == "generation_closed" else "fence"
         aborted = conn.execute(
             """
             UPDATE assist_quick_attempt
@@ -1985,9 +2000,9 @@ def _recheck(
             epoch=spec.epoch,
             intent_id=spec.intent_id,
             attempt_id=spec.attempt_id,
-            detail={"reason": "fence", "fence_margin_ms": settings.fence_margin_ms, "detail": reason},
+            detail={"reason": reported, "fence_margin_ms": settings.fence_margin_ms, "detail": reason},
         )
-        return False
+        return reported
 
 
 def _flag_degraded_after_failure(conn: sqlite3.Connection, attempt_id: str, settings: FenceSettings) -> None:

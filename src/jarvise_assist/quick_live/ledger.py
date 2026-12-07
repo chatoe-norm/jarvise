@@ -2555,6 +2555,7 @@ def _project_facts(
     for fill in fills:
         if fill["intent_id"] is not None and str(fill["intent_id"]) not in plan_ids:
             orphan_symbols.add(str(fill["symbol"]))
+    closed_ids: set[str] = set()
     intents: list[IntentView] = []
     signed_by_symbol: dict[str, Decimal] = {}
     exposure = Decimal("0")
@@ -2580,6 +2581,7 @@ def _project_facts(
         latest = _latest_settle(settles.get(intent_id, ()))
         permanent = latest is not None
         if permanent:
+            closed_ids.add(intent_id)
             assert latest is not None
             open_qty = Decimal("0")
             external = False
@@ -2652,7 +2654,15 @@ def _project_facts(
         if not permanent and phase == "FLAT" and (pending or hold or contradicted):
             phase = "WORKING"
         overlay = pending or hold or contradicted
-        if permanent or phase == "FLAT":
+        # A permanent close drops the position. A maybe-sent or held attempt
+        # still reserves the exposure floor, so symbol scope cannot hide it.
+        if permanent and (pending or hold):
+            held_risk = _exposure_floor(planned_risk, planned_qty, entry)
+            held_margin = Decimal("0")
+            held_slot = 0
+            held_algo = 0
+            signed = Decimal("0")
+        elif permanent or phase == "FLAT":
             held_risk = Decimal("0")
             held_margin = Decimal("0")
             held_slot = 0
@@ -2705,12 +2715,16 @@ def _project_facts(
     quick_orders = frozenset(
         (str(row["symbol"]), str(row["exchange_id"]))
         for row in refs
-        if str(row["kind"]) == "regular" and str(row["intent_id"]) in plan_ids
+        if str(row["kind"]) == "regular"
+        and str(row["intent_id"]) in plan_ids
+        and str(row["intent_id"]) not in closed_ids
     )
     quick_algos = frozenset(
         (str(row["symbol"]), str(row["exchange_id"]))
         for row in refs
-        if str(row["kind"]) == "algo" and str(row["intent_id"]) in plan_ids
+        if str(row["kind"]) == "algo"
+        and str(row["intent_id"]) in plan_ids
+        and str(row["intent_id"]) not in closed_ids
     )
     return (
         tuple(intents),
@@ -3909,6 +3923,25 @@ def algo_child_confirm(attempt_id: str, exchange_id: str) -> str:
     attempt = _text(attempt_id, "attempt_id")
     exchange = _text(exchange_id, "exchange_id")
     return f"clear-algo-child:{attempt}:{exchange}"
+
+
+def generation_closed(conn: sqlite3.Connection, intent_id: str) -> bool:
+    """True when an external settle permanently closed this plan.
+
+    Dispatch of a closed generation is refused. The check matches projection:
+    only a settle whose detail parses counts. Order refs on that generation
+    are priced as Main.
+    """
+    intent = _text(intent_id, "intent_id")
+    rows = conn.execute(
+        """
+        SELECT detail_json FROM assist_quick_event
+        WHERE intent_id=? AND kind='external_settle'
+        ORDER BY id
+        """,
+        (intent,),
+    ).fetchall()
+    return any(_parse_settle(row) is not None for row in rows)
 
 
 def plan_expired(
