@@ -15,9 +15,9 @@ from jarvise_assist import partner_epoch as pe
 ROOT = Path(__file__).resolve().parents[2]
 MARKERS = ("partner-event: floor", "partner-event: all-history", "partner-event: one-off")
 QUERY = re.compile(r"(FROM|JOIN)\s+partner_event\b|\bpartner_event\s+e\b")
+# PR-2e (spec §13d M-1) edits the unscoped jv- sweeps in execute.py and
+# watch.py. That behaviour is pinned in tests/test_assist_sweep_exempt.py.
 LOCKED = (
-    "src/jarvise_assist/execute.py",
-    "src/jarvise_assist/watch.py",
     "src/jarvise_assist/store.py",
     "src/jarvise_assist/quick_execute.py",
     "src/jarvise_risk",

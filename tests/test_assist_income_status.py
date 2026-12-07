@@ -778,7 +778,7 @@ def test_refresh_failure_does_not_block_watch(tmp_path: Path, monkeypatch: pytes
     conn.commit()
     order: list[str] = []
 
-    def cancel(_trade: Any, _symbol: str) -> tuple[list[str], bool]:
+    def cancel(_trade: Any, _symbol: str, **_k: Any) -> tuple[list[str], bool]:
         order.append("cancel")
         return (["algo-1"], True)
 

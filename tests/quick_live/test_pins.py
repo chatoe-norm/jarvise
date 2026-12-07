@@ -156,6 +156,7 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "quick_ledger_algo_parent_query_s",
         "quick_ledger_parent_query_keep",
         "quick_ledger_settle_known_ids_max",
+        "quick_main_sweep_exempt",
     ]
     entry = INERT_REGISTRY[0]
     assert entry.alias == "dbbusy"
@@ -290,9 +291,26 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         assert "jarvise_assist.quick_live" not in text
 
 
+_EXECUTE_SWEEP_IMPORT = """from jarvise_assist.quick_live.main_sweep import (
+    QuickSweepReadError,
+    quick_sweep_exempt_ids,
+    quick_sweep_exemption_on,
+    without_exempt_ids,
+)"""
+_WATCH_SWEEP_IMPORT = """from jarvise_assist.quick_live.main_sweep import (
+    QuickSweepReadError,
+    quick_sweep_exempt_ids,
+    quick_sweep_exemption_on,
+)"""
+
+
 def test_existing_src_does_not_import_quick_live() -> None:
     root = Path(__file__).resolve().parents[2] / "src"
     allowed = root / "jarvise" / "cli.py"
+    sweep_imports = {
+        root / "jarvise_assist" / "execute.py": _EXECUTE_SWEEP_IMPORT,
+        root / "jarvise_assist" / "watch.py": _WATCH_SWEEP_IMPORT,
+    }
     for path in root.rglob("*.py"):
         if "quick_live" in path.parts:
             continue
@@ -302,6 +320,17 @@ def test_existing_src_does_not_import_quick_live() -> None:
             assert "from jarvise_assist.quick_live.cli import register_quick_account" in text
             assert "quick_live.repo" not in text
             continue
+        if path in sweep_imports:
+            assert text.count("jarvise_assist.quick_live") == 1, path
+            assert sweep_imports[path] in text, path
+            assert "quick_live.repo" not in text, path
+            assert "quick_live.ledger" not in text, path
+            assert "import quick_live" not in text, path
+            assert "parse_quick_execute_mode" not in text, path
+            for item in INERT_REGISTRY:
+                assert item.key not in text, (path, item.key)
+                assert item.alias not in text, (path, item.alias)
+            continue
         assert "jarvise_assist.quick_live" not in text, path
         assert "import quick_live" not in text, path
         assert "parse_quick_execute_mode" not in text, path
@@ -309,9 +338,19 @@ def test_existing_src_does_not_import_quick_live() -> None:
 
 def test_main_paths_do_not_import_quick_repo() -> None:
     root = Path(__file__).resolve().parents[2] / "src" / "jarvise_assist"
+    sweep_imports = {
+        "execute.py": _EXECUTE_SWEEP_IMPORT,
+        "watch.py": _WATCH_SWEEP_IMPORT,
+    }
     for name in ("execute.py", "watch.py", "store.py", "quick_execute.py"):
         text = (root / name).read_text(encoding="utf-8")
-        assert "quick_live" not in text, name
+        if name in sweep_imports:
+            assert text.count("jarvise_assist.quick_live") == 1, name
+            assert sweep_imports[name] in text, name
+            assert "quick_live.repo" not in text, name
+            assert "quick_live.ledger" not in text, name
+        else:
+            assert "quick_live" not in text, name
         assert "acquire_symbol_lease" not in text, name
     store = (root / "store.py").read_text(encoding="utf-8")
     assert "def claim_exec_intent_for_recovery(" in store

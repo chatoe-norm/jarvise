@@ -65,6 +65,12 @@ from jarvise_assist.messages import (
     progress_alert_after_tap,
 )
 from jarvise_assist.pause import is_paused
+from jarvise_assist.quick_live.main_sweep import (
+    QuickSweepReadError,
+    quick_sweep_exempt_ids,
+    quick_sweep_exemption_on,
+    without_exempt_ids,
+)
 from jarvise_assist.quick_tags import MSG_QUICK_OPEN, quick_symbols
 from jarvise_assist.sizing import (
     MAX_LEVERAGE,
@@ -1423,16 +1429,68 @@ def _orphan_cancel_after_close(
     intent_id: str,
     symbol: str,
 ) -> bool:
-    """List-cancel jv- orders, then always try sl0/sl1 by clientAlgoId. True when all ok."""
+    """List-cancel jv- orders, then try sl0/sl1 by clientAlgoId. True when all ok.
+
+    sl0/sl1 use the same ``jv-{12}-slot`` shape as Quick planned ids, so an id
+    in the exempt set is not cancelled. The set is read after the exchange
+    list and again before the direct cancels. A failed Quick read cancels nothing.
+    """
     all_ok = True
     list_failed = False
+    read_failed = False
+    exempt: frozenset[str] = frozenset()
+
+    def _warn(exc: QuickSweepReadError) -> None:
+        logger.warning("orphan list cancel failed %s: %s", symbol, exc.cause_type)
+
+    def _load() -> frozenset[str]:
+        nonlocal read_failed
+        try:
+            return quick_sweep_exempt_ids(conn, symbol=symbol)
+        except QuickSweepReadError as exc:
+            read_failed = True
+            _warn(exc)
+            raise
+
+    def _audit_contained() -> None:
+        try:
+            _log_write(
+                conn,
+                intent_id=intent_id,
+                step="orphan_cancel",
+                endpoint="/fapi/v1/openAlgoOrders",
+                client_order_id=None,
+            )
+        except Exception as exc:  # noqa: BLE001 — read-fail audit must not escape
+            logger.warning("orphan list cancel failed %s: %s", symbol, type(exc).__name__)
+
     try:
-        _cancelled, list_ok = cancel_jv_orders_for_symbol(trade, symbol)
-        if not list_ok:
-            all_ok = False
-    except Exception as exc:  # noqa: BLE001
-        list_failed = True
-        logger.warning("orphan list cancel failed %s: %s", symbol, type(exc).__name__)
+        active = quick_sweep_exemption_on(conn)
+    except QuickSweepReadError as exc:
+        read_failed = True
+        active = False
+        _warn(exc)
+    if not read_failed:
+        try:
+            if active:
+                _cancelled, list_ok = cancel_jv_orders_for_symbol(trade, symbol, skip_client_ids=_load)
+            else:
+                _cancelled, list_ok = cancel_jv_orders_for_symbol(trade, symbol)
+            if not read_failed and not list_ok:
+                all_ok = False
+        except Exception as exc:  # noqa: BLE001
+            list_failed = True
+            logger.warning("orphan list cancel failed %s: %s", symbol, type(exc).__name__)
+    if read_failed:
+        _audit_contained()
+        return False
+    if active:
+        try:
+            exempt = quick_sweep_exempt_ids(conn, symbol=symbol)
+        except QuickSweepReadError as exc:
+            _warn(exc)
+            _audit_contained()
+            return False
     _log_write(
         conn,
         intent_id=intent_id,
@@ -1441,8 +1499,11 @@ def _orphan_cancel_after_close(
         client_order_id=None,
     )
     direct_ok = True
-    for tag in ("sl0", "sl1"):
-        cid = client_order_id(intent_id, tag)
+    # Same id shape as a Quick planned stop, so an exempt id is left in place.
+    for cid in without_exempt_ids(
+        (client_order_id(intent_id, tag) for tag in ("sl0", "sl1")),
+        exempt,
+    ):
         if not _cancel_algo_client_ok(
             trade,
             symbol=symbol,
@@ -2865,10 +2926,26 @@ def run_entry_sequence(
     )
 
     # Clear stale jv- stop/TP before opening (never blocks the entry).
+    # The exempt set is read after the exchange list, inside the cancel helper.
+    def _load_premarket() -> frozenset[str]:
+        try:
+            return quick_sweep_exempt_ids(conn, symbol=symbol)
+        except QuickSweepReadError as exc:
+            logger.warning("pre-market jv- cancel failed %s: %s", symbol, exc.cause_type)
+            raise
+
     try:
-        cancel_jv_orders_for_symbol(trade, symbol)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("pre-market jv- cancel failed %s: %s", symbol, type(exc).__name__)
+        active = quick_sweep_exemption_on(conn)
+    except QuickSweepReadError as exc:
+        logger.warning("pre-market jv- cancel failed %s: %s", symbol, exc.cause_type)
+    else:
+        try:
+            if active:
+                cancel_jv_orders_for_symbol(trade, symbol, skip_client_ids=_load_premarket)
+            else:
+                cancel_jv_orders_for_symbol(trade, symbol)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("pre-market jv- cancel failed %s: %s", symbol, type(exc).__name__)
 
     try:
         trade.set_isolated(symbol)
@@ -4356,15 +4433,39 @@ def cancel_jv_orders_for_symbol(
     symbol: str,
     *,
     intent_id: str | None = None,
+    skip_client_ids: frozenset[str] | Callable[[], frozenset[str]] | None = None,
 ) -> tuple[list[str], bool]:
     """Cancel leftover jv- reduce-only algo orders. Never touches non-jv ids.
 
     When ``intent_id`` is set, only cancels that intent's ``jv-<short>-…`` client
-    ids (so a reopened position's new protection is not wiped).
+    ids (so a reopened position's new protection is not wiped). ``skip_client_ids``
+    is not applied on that path.
+
+    When ``intent_id`` is None, client ids in ``skip_client_ids`` are left in
+    place. The value may be a frozenset or a zero-arg callable that returns
+    one. The callable runs after ``open_algo_orders`` and before the cancel
+    loop. ``None`` and an empty set cancel the same ids. A
+    ``QuickSweepReadError`` from the callable cancels nothing and returns
+    ``([], False)``. The caller logs that failure with the cause class name.
 
     Returns (cancelled_algo_ids, all_confirmed). Unknown-order (-2011/-2013) counts
     as confirmed. Any other failure logs the exception class and is not confirmed.
     """
+
+    def _resolve_skip(
+        source: frozenset[str] | Callable[[], frozenset[str]] | None,
+    ) -> frozenset[str] | None:
+        if source is None:
+            return None
+        if type(source) is frozenset:
+            return source
+        if not callable(source):
+            raise TypeError("skip_client_ids")
+        resolved = source()
+        if type(resolved) is not frozenset:
+            raise TypeError("skip_client_ids")
+        return resolved
+
     cancelled: list[str] = []
     all_ok = True
     prefix: str | None = None
@@ -4383,14 +4484,21 @@ def cancel_jv_orders_for_symbol(
                 type(exc).__name__,
             )
             return [], False
+        exempt_ids = None
     else:
         algo_orders = trade.open_algo_orders(symbol=symbol)
+        try:
+            exempt_ids = _resolve_skip(skip_client_ids)
+        except QuickSweepReadError:
+            return [], False
     for order in algo_orders:
         cid = str(order.get("clientAlgoId") or order.get("clientOrderId") or "")
         if prefix is not None:
             if not cid.startswith(prefix):
                 continue
         elif not cid.startswith("jv-"):
+            continue
+        if exempt_ids and cid in exempt_ids:
             continue
         algo_id = order.get("algoId")
         if algo_id is None:

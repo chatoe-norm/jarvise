@@ -458,6 +458,19 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
             "the generation floor count. Above this, clear is refused."
         ),
     ),
+    InertSetting(
+        key="quick_main_sweep_exempt",
+        alias="qswex",
+        default="on",
+        kind="enum",
+        choices=("on", "off"),
+        help=(
+            "on: unscoped Main jv- sweeps skip Quick client ids Quick may still "
+            "own (not TERMINAL, not ABORTED). off: those sweeps cancel every "
+            "jv- algo id and do not read Quick attempt or order-ref rows. "
+            "off still reads this setting row."
+        ),
+    ),
 )
 
 

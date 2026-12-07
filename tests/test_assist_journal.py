@@ -676,7 +676,7 @@ def test_journal_runs_after_orphan_cancel(tmp_path: Path, monkeypatch: pytest.Mo
     _watch(conn, closed_at_ms=None)
     order: list[str] = []
 
-    def cancel(_trade: Any, _symbol: str) -> tuple[list[str], bool]:
+    def cancel(_trade: Any, _symbol: str, **_k: Any) -> tuple[list[str], bool]:
         order.append("cancel")
         return (["algo-1"], True)
 
