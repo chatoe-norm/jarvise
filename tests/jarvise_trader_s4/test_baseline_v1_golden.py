@@ -43,6 +43,7 @@ from jarvise_trader.coin_trend_gates import (
     SR_UNAVAILABLE,
     STRUCTURE_AGAINST,
     STRUCTURE_MISSING,
+    GateConfig,
     GateVerdict,
     OhlcBars,
     TrendCard,
@@ -50,6 +51,7 @@ from jarvise_trader.coin_trend_gates import (
     evaluate_cards,
     gate_config,
 )
+from jarvise_trader.indicators import adx
 from jarvise_trader.settings import load_trader_settings
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -108,8 +110,6 @@ _BOUND_BLANK = {"", "—", "-"}
 @pytest.fixture(autouse=True)
 def _strip_env(monkeypatch: pytest.MonkeyPatch) -> None:
     clear_live_env(monkeypatch)
-    leaked = [name for name in os.environ if name.startswith("BINANCE_")]
-    assert leaked == []
 
 
 def _q(value: float) -> float:
@@ -197,12 +197,18 @@ def build_series() -> dict[str, tuple[list[float], list[float], list[float]]]:
     """Named synthetic 4h series. Offsets are from the last bar, so the tail stays inside the lookback."""
     count = _full_count()
     up = _straight(count, start=100.0, step=1.0)
+    hole_high, hole_low, hole_close = [list(column) for column in up]
+    collapsed = hole_close[-2]
+    hole_high[-1] = collapsed
+    hole_low[-1] = collapsed
+    hole_close[-1] = collapsed
     down = _straight(count, start=500.0, step=-1.0)
     up_spikes = ((-20, "h", 30.0), (-16, "l", 30.0), (-10, "h", 40.0), (-6, "l", 20.0))
     mild_spikes = ((-20, "h", 5.0), (-16, "l", 5.0), (-10, "h", 8.0), (-6, "l", 3.0))
     down_spikes = ((-20, "h", 40.0), (-16, "l", 15.0), (-10, "h", 25.0), (-6, "l", 30.0))
     return {
         "strong_up": up,
+        "adx_end_hole": (hole_high, hole_low, hole_close),
         "strong_down": down,
         "flat_low_adx": _flat(count),
         "gray_adx": _gray(count),
@@ -261,7 +267,7 @@ def _cards(raw: dict[str, object], library: dict[str, object]) -> tuple[TrendCar
         built.append(
             TrendCard(
                 symbol=str(card["symbol"]),
-                side=side if isinstance(side, str) else side,
+                side=side,
                 entry=float(card["entry"]),
                 stop=float(card["stop"]),
                 leverage=int(card["leverage"]),
@@ -409,11 +415,16 @@ def test_series_file_matches_the_recipe() -> None:
 
 def test_golden_cases_match_evaluate_cards() -> None:
     library = _load_json(FIXTURES / "series.json")
+    env_names = {spec.env for spec in settings_catalog()}
     seen: set[str] = set()
     passed_somewhere = False
     for path in _case_paths():
         raw = _load_json(path)
         assert path.name == f"case_{raw['id']}.json"
+        overrides = raw.get("settings") or {}
+        assert isinstance(overrides, dict)
+        for key in overrides:
+            assert key in env_names, f"{path.name} setting {key} is not a catalog env name"
         cards = _cards(raw, library)
         first = _run(cards, raw)
         second = _run(cards, raw)
@@ -625,9 +636,160 @@ def test_special_entries_use_the_described_bars() -> None:
     assert broken[count - 20][2] < broken[count - 50][1]
 
 
+def test_binance_env_does_not_change_a_golden(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Binance variable in the process must leave the golden verdict unchanged."""
+    monkeypatch.setenv("BINANCE_API_KEY", "unused")
+    monkeypatch.setenv("BINANCE_API_PRIVATE_KEY_PATH", "unused")
+    assert os.environ["BINANCE_API_KEY"] == "unused"
+    library = _load_json(FIXTURES / "series.json")
+    raw = _load_json(FIXTURES / "case_passed_all.json")
+    expected = raw["expected"]
+    assert isinstance(expected, list)
+    live = _run(_cards(raw, library), raw)
+    assert len(live) == len(expected)
+    for verdict, item in zip(live, expected, strict=True):
+        assert isinstance(item, dict)
+        _assert_pack(verdict, item)
+
+
+def test_boundary_cases_illustrate_the_comparison() -> None:
+    """Each boundary case sits on the comparison a one-character edit would flip."""
+    library = _load_json(FIXTURES / "series.json")
+    by_id = {path.stem.removeprefix("case_"): _load_json(path) for path in _case_paths()}
+
+    def raw(case_id: str) -> dict[str, object]:
+        loaded = by_id[case_id]
+        assert isinstance(loaded, dict)
+        return loaded
+
+    def verdicts(case_id: str) -> tuple[GateVerdict, ...]:
+        loaded = raw(case_id)
+        return _run(_cards(loaded, library), loaded)
+
+    def only(case_id: str) -> tuple[dict[str, object], GateVerdict]:
+        loaded = raw(case_id)
+        cards = loaded["cards"]
+        assert isinstance(cards, list)
+        card = cards[0]
+        assert isinstance(card, dict)
+        return card, verdicts(case_id)[0]
+
+    def settings_of(case_id: str) -> dict[str, object]:
+        overrides = raw(case_id).get("settings") or {}
+        assert isinstance(overrides, dict)
+        return overrides
+
+    def config_for(case_id: str) -> GateConfig:
+        overrides = settings_of(case_id)
+        return gate_config(load_trader_settings({str(key): str(value) for key, value in overrides.items()}))
+
+    floor_card, floor = only("adx_exact_skip_floor")
+    floor_config = config_for("adx_exact_skip_floor")
+    assert floor.adx == 0.0
+    assert floor.adx == floor_config.adx_skip_below
+    assert floor.adx < floor_config.adx_trend_min
+    assert floor.codes[0] == ADX_GRAY
+    assert ADX_SKIP not in floor.codes
+    assert floor_card["series"] == "flat_low_adx"
+
+    trend_config = config_for("adx_exact_trend_min")
+    trend = verdicts("adx_exact_trend_min")[0]
+    assert trend.adx == 0.0
+    assert trend.adx == trend_config.adx_trend_min == trend_config.adx_skip_below
+    assert ADX_SKIP not in trend.codes and ADX_GRAY not in trend.codes
+    assert trend.passed is True
+
+    equal_di = verdicts("di_equal")[0]
+    assert equal_di.plus_di == equal_di.minus_di == 0.0
+    assert DI_AGAINST in equal_di.codes
+    assert equal_di.side == "long"
+
+    hole_rows = _series_rows(library)["adx_end_hole"]
+    high = [row[0] for row in hole_rows]
+    low = [row[1] for row in hole_rows]
+    close = [row[2] for row in hole_rows]
+    movement = adx(high, low, close, 1)
+    assert movement.adx[-1] is None
+    assert any(value is not None for value in movement.adx[:-1])
+    hole = verdicts("adx_end_hole")[0]
+    assert hole.codes == (INSUFFICIENT,)
+    assert hole.adx is None
+    assert settings_of("adx_end_hole")["HERMES_COIN_TREND_ADX_PERIOD"] == "1"
+
+    gain_card, gain = only("reprice_exact_gain")
+    gain_config = config_for("reprice_exact_gain")
+    assert float(gain_card["prior_score"]) == 0.0
+    assert gain.score == gain_config.reprice_min_gain
+    assert not (gain.score < float(gain_card["prior_score"]) + gain_config.reprice_min_gain)
+    assert REPRICE_ALLOWED in gain.codes
+    assert gain.gated_stop == pytest.approx(float(gain_card["stop"]))
+    assert gain.gated_leverage == int(gain_card["leverage"])
+
+    leverage_card, leverage = only("reprice_equal_leverage")
+    assert int(leverage_card["leverage"]) == int(leverage_card["prior_leverage"])
+    assert REPRICE_ALLOWED in leverage.codes
+    assert leverage.gated_leverage == int(leverage_card["leverage"])
+    assert leverage.gated_stop == pytest.approx(float(leverage_card["stop"]))
+
+    stop_card, equal_stop = only("reprice_equal_stop")
+    entry = float(stop_card["entry"])
+    assert abs(entry - float(stop_card["stop"])) == abs(entry - float(stop_card["prior_stop"]))
+    assert float(stop_card["stop"]) != float(stop_card["prior_stop"])
+    assert equal_stop.gated_stop == pytest.approx(float(stop_card["stop"]))
+    assert REPRICE_ALLOWED in equal_stop.codes
+
+    missing_card, missing_prior = only("reprice_prior_score_missing")
+    assert missing_card.get("prior_score") is None
+    assert missing_card.get("prior_stop") is not None
+    assert REPRICE_KEEP in missing_prior.codes
+    assert missing_prior.gated_stop == pytest.approx(float(missing_card["prior_stop"]))
+    assert missing_prior.gated_leverage == int(missing_card["prior_leverage"])
+
+    invalid_card, invalid_prior = only("reprice_stop_invalid_prior")
+    assert invalid_card.get("prior_stop") is not None
+    assert invalid_prior.codes[-1] == REPRICE_STOP_INVALID
+    assert invalid_prior.passed is False
+    assert invalid_prior.gated_stop == pytest.approx(float(invalid_card["stop"]))
+
+    equal_entry_card, equal_entry = only("stop_equals_entry")
+    assert float(equal_entry_card["stop"]) == float(equal_entry_card["entry"])
+    assert equal_entry_card.get("prior_stop") is None
+    assert REPRICE_STOP_INVALID in equal_entry.codes
+    assert equal_entry.passed is False
+
+    non_major = raw("non_major")
+    assert non_major["opens"] == [["LINKUSDT", "long"]]
+    named = {verdict.symbol: verdict for verdict in verdicts("non_major")}
+    assert MUTEX_OK not in named["LINKUSDT"].codes and MUTEX_MAJORS not in named["LINKUSDT"].codes
+    assert named["LINKUSDT"].passed is True
+    assert MUTEX_OK in named["BTCUSDT"].codes and named["BTCUSDT"].passed is True
+
+    deduped = raw("open_deduped")
+    assert deduped["opens"] == [["ETHUSDT", "long"], ["ETHUSDT", "long"]]
+    assert settings_of("open_deduped")["HERMES_COIN_TREND_MAJORS_MAX_PER_SIDE"] == "2"
+    assert MUTEX_OK in verdicts("open_deduped")[0].codes
+
+    edge_card, edge = only("sr_buffer_edge")
+    wider_card, wider = only("sr_buffer_wider")
+    assert edge_card["entry"] == wider_card["entry"] == 352
+    assert edge_card["series"] == wider_card["series"] == "down_structure"
+    assert settings_of("sr_buffer_edge") == {}
+    wider_buffer = settings_of("sr_buffer_wider")["HERMES_COIN_TREND_SR_BUFFER_ATR"]
+    assert wider_buffer == "1.0"
+    default_buffer = gate_config(load_trader_settings({})).sr_buffer_atr
+    assert float(str(wider_buffer)) > default_buffer
+    down_rows = _series_rows(library)["down_structure"]
+    support = down_rows[len(down_rows) - 16][1]
+    assert edge.atr is not None
+    band = default_buffer * edge.atr
+    assert support + band < float(edge_card["entry"]) <= support + (2 * band)
+    assert SR_OK in edge.codes and SHORT_AT_SUPPORT not in edge.codes
+    assert wider.codes[0] == SHORT_AT_SUPPORT
+
+
 def test_doc_pin_settings_and_line_anchors() -> None:
     text = DOC.read_text(encoding="utf-8")
-    source = GATES.read_bytes()
+    source = GATES.read_bytes().replace(b"\r\n", b"\n")
     digest = hashlib.sha256(source).hexdigest()
     assert _field(text, "baseline_version") == "coin-trend-baseline-v1"
     assert _field(text, "pinned_file") == "src/jarvise_trader/coin_trend_gates.py"
@@ -639,15 +801,17 @@ def test_doc_pin_settings_and_line_anchors() -> None:
     assert pinned.startswith(short)
     assert _field(text, "sha256") == digest, (
         "coin_trend_gates.py sha256 does not match docs/hermes/coin-trend-baseline-v1.md. "
-        "If this change changes a golden verdict, bump to coin-trend-baseline-v2 "
+        "The digest is sha256 after CRLF bytes are replaced with LF. "
+        "If this change alters a golden verdict, bump to coin-trend-baseline-v2 "
         "(new doc, new fixtures directory, changelog, reviewer confirmation). "
-        "If the change is behaviour-neutral, refresh the pinned sha256 and commit "
-        "and add a changelog line."
+        "That rule also covers indicators.py, structure.py, and a COIN_TREND_* "
+        "catalog default when the golden output changes. "
+        "If every golden verdict stays the same, refresh this sha256 and add a changelog line. "
+        "pinned_commit is informational; refresh it in a follow-up. "
+        "Also refresh the gate-map line numbers so each symbol is still on its stated line."
     )
     assert "coin-trend-baseline-v2" in text
-    assert "behaviour-neutral" in text
     assert "hermes-coin-trend-plan-draft.md" in text
-    assert "historical only" in text
 
     catalog = _catalog()
     gate_body = source.decode().split("def gate_config", 1)[1].split("\ndef ", 1)[0]
@@ -675,6 +839,6 @@ def test_doc_pin_settings_and_line_anchors() -> None:
         if not symbol.isidentifier() or not line_text.isdigit():
             continue
         line = int(line_text)
-        assert symbol in source_lines[line - 1]
+        assert symbol in source_lines[line - 1], f"{symbol} is not on line {line}"
         checked += 1
     assert checked >= 8

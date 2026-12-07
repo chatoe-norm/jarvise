@@ -1,0 +1,44 @@
+{
+  "id": "adx_end_hole",
+  "illustrates": [
+    "insufficient_bars"
+  ],
+  "why": "ADX period is the catalog minimum, 1. The last bar has true range 0, so the newest ADX is missing while an older ADX exists. The verdict stays insufficient_bars and does not reuse that older sample.",
+  "settings": {
+    "HERMES_COIN_TREND_ADX_PERIOD": "1"
+  },
+  "opens": [],
+  "cards": [
+    {
+      "series": "adx_end_hole",
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "entry": 200,
+      "stop": 180,
+      "leverage": 2,
+      "confidence": 0.8
+    }
+  ],
+  "expected": [
+    {
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "codes": [
+        "insufficient_bars"
+      ],
+      "passed": false,
+      "structure": "missing",
+      "ema_slope": "up",
+      "gated_leverage": 2,
+      "score": 0.0,
+      "confidence": 0.8,
+      "adx": null,
+      "plus_di": null,
+      "minus_di": null,
+      "atr": null,
+      "sr_level": null,
+      "ema50": 225.460784,
+      "gated_stop": 180.0
+    }
+  ]
+}

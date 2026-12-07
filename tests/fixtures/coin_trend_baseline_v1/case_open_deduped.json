@@ -1,0 +1,54 @@
+{
+  "id": "open_deduped",
+  "illustrates": [
+    "mutex_ok"
+  ],
+  "why": "The same ETH long open is listed twice, and two majors slots are allowed. The repeated pair fills one slot, so this eligible BTC long still passes.",
+  "settings": {
+    "HERMES_COIN_TREND_MAJORS_MAX_PER_SIDE": "2"
+  },
+  "opens": [
+    [
+      "ETHUSDT",
+      "long"
+    ],
+    [
+      "ETHUSDT",
+      "long"
+    ]
+  ],
+  "cards": [
+    {
+      "series": "up_structure",
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "entry": 200,
+      "stop": 180,
+      "leverage": 2,
+      "confidence": 0.8
+    }
+  ],
+  "expected": [
+    {
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "codes": [
+        "sr_ok",
+        "mutex_ok"
+      ],
+      "passed": true,
+      "structure": "HH+HL",
+      "ema_slope": "up",
+      "gated_leverage": 2,
+      "score": 64.853307,
+      "confidence": 0.8,
+      "adx": 51.212162,
+      "plus_di": 50.326771,
+      "minus_di": 28.484558,
+      "atr": 5.681929,
+      "sr_level": null,
+      "ema50": 225.5,
+      "gated_stop": 180.0
+    }
+  ]
+}
