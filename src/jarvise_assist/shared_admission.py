@@ -169,8 +169,11 @@ def read_int_setting(conn: sqlite3.Connection, key: str) -> int | None:
         return None
     if row is None:
         return default
+    raw = _at(row, 0)
+    if raw is _READ_ERROR:
+        return None
     try:
-        value = int(str(row["value"]).strip())
+        value = int(str(raw).strip())
     except ValueError:
         return None
     if value < low or value > high:
@@ -189,7 +192,10 @@ def account_fingerprint(conn: sqlite3.Connection, venue: str) -> str | None:
         return None
     if row is None:
         return UNBOUND
-    fp = str(row["account_fp"] or "").strip()
+    raw = _at(row, 0)
+    if raw is _READ_ERROR:
+        return None
+    fp = str(raw or "").strip()
     if fp == "":
         return None
     return fp
@@ -566,10 +572,16 @@ def held_main(
     slot_risk = Decimal("0")
     limit_ms = ttl_s * 1000
     for row in rows:
-        source_id = str(row["source_id"])
+        source_raw = _at(row, 0)
+        if source_raw is _READ_ERROR:
+            return None
+        source_id = str(source_raw)
         if exclude_source_id is not None and source_id == exclude_source_id:
             continue
-        if row["released_at_ms"] is not None:
+        released_at = _at(row, 5)
+        if released_at is _READ_ERROR:
+            return None
+        if released_at is not None:
             amounts = _held_amounts(row)
             if amounts is None:
                 return None
@@ -580,7 +592,7 @@ def held_main(
             slots += 1
             slot_risk += row_risk
             continue
-        created = _parse_int(row["created_at_ms"])
+        created = _parse_int(_at(row, 4))
         if created is None:
             return None
         if now_ms - created >= limit_ms:
@@ -711,7 +723,10 @@ def _insert_held(
         """,
         (venue, account_fp, SOURCE_MAIN, intent_id),
     ).fetchone()
-    if row is None or row["released_at_ms"] is not None:
+    if row is None:
+        raise _Refuse(REASON_UNAVAILABLE)
+    released_at = _at(row, 0)
+    if released_at is _READ_ERROR or released_at is not None:
         raise _Refuse(REASON_UNAVAILABLE)
 
 
@@ -978,10 +993,11 @@ def _plan_amounts(plan: Any) -> tuple[Decimal, Decimal, int] | None:
     return (planned_risk * unit, planned_margin, slots)
 
 
-def _held_amounts(row: sqlite3.Row) -> tuple[Decimal, Decimal, int] | None:
-    risk = _parse_decimal(row["risk_usdt"])
-    margin = _parse_decimal(row["margin_usdt"])
-    slots = _parse_int(row["algo_slots"])
+def _held_amounts(row: Any) -> tuple[Decimal, Decimal, int] | None:
+    # Column order of the held_main SELECT: risk, margin, algo slots.
+    risk = _parse_decimal(_at(row, 1))
+    margin = _parse_decimal(_at(row, 2))
+    slots = _parse_int(_at(row, 3))
     if risk is None or margin is None or slots is None:
         return None
     if risk < 0 or margin < 0 or slots < 0:
@@ -999,7 +1015,10 @@ def _intent_status(conn: sqlite3.Connection, source_id: str) -> str | None | obj
         return _READ_ERROR
     if row is None:
         return None
-    return str(row["status"])
+    status = _at(row, 0)
+    if status is _READ_ERROR:
+        return _READ_ERROR
+    return str(status)
 
 
 def _parse_decimal(raw: object) -> Decimal | None:

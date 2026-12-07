@@ -53,6 +53,7 @@ from jarvise_assist.shared_admission import (
     admission_mode,
     held_main,
     quick_inflight,
+    read_int_setting,
     release_main_reservation,
     reserve_main_entry,
     set_shared_admission,
@@ -2084,6 +2085,66 @@ def test_tuple_rows_and_read_errors_resolve_the_mode(
     assert stored_admission_mode(Boom()) is None  # type: ignore[arg-type]
     assert admission_mode(Boom()) == "enforced"  # type: ignore[arg-type]
     assert "mode secret" not in caplog.text
+
+
+def test_tuple_rows_read_admission_without_raising(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    conn = open_db(tmp_path / "tuple-rows.db")
+    try:
+        _mode(conn, "enforced")
+        fp = arm(conn, venue="demo").account_fp
+        assert isinstance(fp, str)
+        stale = insert_exec_intent(
+            conn,
+            kind="entry",
+            symbol="ETHUSDT",
+            side="long",
+            preview={"qty": "1"},
+            created_at_ms=NOW,
+            expires_at_ms=NOW + 1,
+        )
+        conn.execute("UPDATE assist_exec_intent SET status = 'done' WHERE id = ?", (stale,))
+        conn.execute(
+            """
+            INSERT INTO assist_quick_inert_setting (key, value, source, updated_at_ms)
+            VALUES ('shared_reservation_ttl_s', '601', 'test', 1)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """
+        )
+        conn.commit()
+        _hold(
+            conn,
+            venue="demo",
+            account_fp=fp,
+            source_id=stale,
+            created_at_ms=NOW - 601_000,
+            risk="7",
+        )
+        _hold(
+            conn,
+            venue="demo",
+            account_fp=fp,
+            source_id="live",
+            created_at_ms=NOW,
+            risk="0",
+            margin="0",
+            algo=0,
+        )
+        conn.row_factory = None
+        assert read_int_setting(conn, "shared_reservation_ttl_s") == 601
+        assert account_fingerprint(conn, "demo") == fp
+        counted = held_main(conn, "demo", fp, NOW)
+        assert counted is not None
+        assert counted.risk_usdt == Decimal("0")
+        assert counted.idea_slots == 1
+        reserved = reserve_main_entry(conn, intent_id="new", snap=_snap(), now_ms=NOW)
+        assert reserved.ok is True and reserved.reason == "reserved"
+        stored = conn.execute(
+            "SELECT source_id FROM assist_shared_reservation WHERE source_id = 'new'"
+        ).fetchone()
+        assert stored is not None and stored[0] == "new"
+    finally:
+        conn.close()
 
 
 def test_release_selects_first_and_writes_only_a_held_row(
