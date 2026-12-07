@@ -1,0 +1,47 @@
+{
+  "id": "reprice_leverage_capped",
+  "illustrates": [
+    "reprice_leverage_capped"
+  ],
+  "why": "The score clears the reprice minimum and the stop tightens, but leverage would rise, so it stays at the prior leverage.",
+  "settings": {},
+  "opens": [],
+  "cards": [
+    {
+      "series": "up_structure",
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "entry": 200,
+      "stop": 190,
+      "leverage": 5,
+      "confidence": 0.8,
+      "prior_stop": 170,
+      "prior_leverage": 2,
+      "prior_score": 0
+    }
+  ],
+  "expected": [
+    {
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "codes": [
+        "sr_ok",
+        "reprice_leverage_capped",
+        "mutex_ok"
+      ],
+      "passed": true,
+      "structure": "HH+HL",
+      "ema_slope": "up",
+      "gated_leverage": 2,
+      "score": 64.853307,
+      "confidence": 0.8,
+      "adx": 51.212162,
+      "plus_di": 50.326771,
+      "minus_di": 28.484558,
+      "atr": 5.681929,
+      "sr_level": null,
+      "ema50": 225.5,
+      "gated_stop": 190.0
+    }
+  ]
+}

@@ -1,0 +1,49 @@
+{
+  "id": "adx_exact_trend_min",
+  "illustrates": [
+    "sr_ok",
+    "mutex_ok"
+  ],
+  "why": "Flat bars have ADX 0. Both the skip floor and the trend minimum are 0, so the value is not below either threshold and the band is a trend.",
+  "settings": {
+    "HERMES_COIN_TREND_REQUIRE_STRUCTURE": "false",
+    "HERMES_COIN_TREND_REQUIRE_DI_ALIGN": "false",
+    "HERMES_COIN_TREND_ADX_SKIP_BELOW": "0.0",
+    "HERMES_COIN_TREND_ADX_TREND_MIN": "0.0"
+  },
+  "opens": [],
+  "cards": [
+    {
+      "series": "flat_low_adx",
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "entry": 100,
+      "stop": 98,
+      "leverage": 2,
+      "confidence": 0.8
+    }
+  ],
+  "expected": [
+    {
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "codes": [
+        "sr_ok",
+        "mutex_ok"
+      ],
+      "passed": true,
+      "structure": "missing",
+      "ema_slope": "flat",
+      "gated_leverage": 2,
+      "score": 15.0,
+      "confidence": 0.8,
+      "adx": 0.0,
+      "plus_di": 0.0,
+      "minus_di": 0.0,
+      "atr": 2.0,
+      "sr_level": null,
+      "ema50": 100.0,
+      "gated_stop": 98.0
+    }
+  ]
+}

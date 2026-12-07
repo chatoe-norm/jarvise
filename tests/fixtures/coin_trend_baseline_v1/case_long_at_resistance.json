@@ -1,0 +1,42 @@
+{
+  "id": "long_at_resistance",
+  "illustrates": [
+    "long_at_resistance"
+  ],
+  "why": "The long entry is the later swing high. Later closes stay below it, so the level stays locked.",
+  "settings": {},
+  "opens": [],
+  "cards": [
+    {
+      "series": "up_structure",
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "entry": 282.0,
+      "stop": 260.0,
+      "leverage": 2,
+      "confidence": 0.8
+    }
+  ],
+  "expected": [
+    {
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "codes": [
+        "long_at_resistance"
+      ],
+      "passed": false,
+      "structure": "HH+HL",
+      "ema_slope": "up",
+      "gated_leverage": 2,
+      "score": 49.853307,
+      "confidence": 0.8,
+      "adx": 51.212162,
+      "plus_di": 50.326771,
+      "minus_di": 28.484558,
+      "atr": 5.681929,
+      "sr_level": 282.0,
+      "ema50": 225.5,
+      "gated_stop": 260.0
+    }
+  ]
+}
