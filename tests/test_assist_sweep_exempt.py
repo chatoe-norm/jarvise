@@ -395,6 +395,28 @@ def test_watch_read_error_cancels_nothing_and_still_journals(
         conn.close()
 
 
+def test_watch_setting_read_failure_cancels_nothing_and_still_journals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A bad setting never lists orders. The close is still journalled."""
+    caplog.set_level(logging.WARNING, logger="jarvise_assist.watch")
+    conn = _db(tmp_path, "watch-setting.db")
+    try:
+        _store_setting(conn, "ON")
+        book = SweepBook(_algos())
+        result, journalled = _watch(conn, book, monkeypatch)
+        assert result["ok"] is True
+        assert journalled == [1]
+        assert book.calls == []
+        assert result["orphan_cancelled"] == []
+        matched = [rec for rec in caplog.records if "ValueError" in rec.message]
+        assert matched
+        assert all(rec.exc_info is None for rec in matched)
+        assert "ON" not in caplog.text
+    finally:
+        conn.close()
+
+
 def test_close_orphan_read_error_cancels_nothing(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.WARNING, logger="jarvise_assist.execute")
     conn = _db(tmp_path, "close-fail.db")
@@ -458,7 +480,15 @@ def test_setting_off_cancels_quick_ids_without_reading_attempts(
 
         close_book = SweepBook(_algos())
         assert _orphan_cancel_after_close(close_book, conn=conn, intent_id=_ENTRY, symbol="DOGEUSDT") is True
-        assert _cancelled(close_book) == ["77", "88"]
+        sl0 = client_order_id(_ENTRY, "sl0")
+        sl1 = client_order_id(_ENTRY, "sl1")
+        assert close_book.calls == [
+            ("open_algo_orders", "DOGEUSDT", False),
+            ("cancel_algo", "DOGEUSDT", "77"),
+            ("cancel_algo", "DOGEUSDT", "88"),
+            ("cancel_algo_by_client_id", "DOGEUSDT", sl0),
+            ("cancel_algo_by_client_id", "DOGEUSDT", sl1),
+        ]
         joined = "\n".join(sqls)
         assert "assist_quick_inert_setting" in joined
         assert "assist_quick_attempt" not in joined
