@@ -1769,7 +1769,7 @@ def _run_assist_watch_body(
                 return _load
 
             for sym, ps in closed:
-                ids: list[str] = []  # quick_sweep_exempt: empty until a confirmed cancel
+                ids: list[str] = []
                 try:
                     active = quick_sweep_exemption_on(conn)
                 except QuickSweepReadError as exc:

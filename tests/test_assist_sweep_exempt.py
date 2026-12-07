@@ -519,13 +519,27 @@ def test_quick_unused_matches_setting_off_on_flat_watch_and_close(
 
     on_flat, on_watch, on_close = run("unused-on.db", off=False)
     off_flat, off_watch, off_close = run("unused-off.db", off=True)
-    assert on_flat == off_flat
-    assert on_watch == off_watch
-    assert on_close == off_close
-    assert [c for c in on_flat if c[0] == "cancel_algo"] == [
+    flat_calls = [
+        ("position_risk", "DOGEUSDT"),
+        ("open_algo_orders", "DOGEUSDT", False),
         ("cancel_algo", "DOGEUSDT", "77"),
         ("cancel_algo", "DOGEUSDT", "88"),
     ]
+    watch_calls = [
+        ("open_algo_orders", "DOGEUSDT", False),
+        ("cancel_algo", "DOGEUSDT", "77"),
+        ("cancel_algo", "DOGEUSDT", "88"),
+    ]
+    close_calls = [
+        ("open_algo_orders", "DOGEUSDT", False),
+        ("cancel_algo", "DOGEUSDT", "77"),
+        ("cancel_algo", "DOGEUSDT", "88"),
+        ("cancel_algo_by_client_id", "DOGEUSDT", "jv-mainentry000-sl0"),
+        ("cancel_algo_by_client_id", "DOGEUSDT", "jv-mainentry000-sl1"),
+    ]
+    assert on_flat == off_flat == flat_calls
+    assert on_watch == off_watch == watch_calls
+    assert on_close == off_close == close_calls
 
 
 def test_quick_unused_premarket_matches_setting_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -545,11 +559,65 @@ def test_quick_unused_premarket_matches_setting_off(tmp_path: Path, monkeypatch:
 
     on_result, on_calls = run("pre-on.db", off=False)
     off_result, off_calls = run("pre-off.db", off=True)
+    entry_calls = [
+        ("GET", "/fapi/v1/exchangeInfo", {}),
+        ("GET", "/fapi/v3/positionRisk", {"symbol": "DOGEUSDT"}),
+        ("GET", "/fapi/v1/openAlgoOrders", {"algoType": "CONDITIONAL", "symbol": "DOGEUSDT"}),
+        ("DELETE", "/fapi/v1/algoOrder", {"symbol": "DOGEUSDT", "algoId": "77"}),
+        ("DELETE", "/fapi/v1/algoOrder", {"symbol": "DOGEUSDT", "algoId": "88"}),
+        ("POST", "/fapi/v1/marginType", {"symbol": "DOGEUSDT", "marginType": "ISOLATED"}),
+        ("POST", "/fapi/v1/leverage", {"symbol": "DOGEUSDT", "leverage": "5"}),
+        (
+            "POST",
+            "/fapi/v1/order",
+            {
+                "symbol": "DOGEUSDT",
+                "side": "SELL",
+                "type": "MARKET",
+                "quantity": "100",
+                "newClientOrderId": "jv-mainentry000-mkt",
+                "newOrderRespType": "RESULT",
+            },
+        ),
+        ("GET", "/fapi/v1/premiumIndex", {"symbol": "DOGEUSDT"}),
+        (
+            "POST",
+            "/fapi/v1/algoOrder",
+            {
+                "algoType": "CONDITIONAL",
+                "symbol": "DOGEUSDT",
+                "side": "BUY",
+                "positionSide": "BOTH",
+                "type": "STOP_MARKET",
+                "triggerPrice": "0.083",
+                "quantity": "100",
+                "reduceOnly": "true",
+                "workingType": "MARK_PRICE",
+                "clientAlgoId": "jv-mainentry000-sl0",
+            },
+        ),
+        ("GET", "/fapi/v1/openAlgoOrders", {"algoType": "CONDITIONAL", "symbol": "DOGEUSDT"}),
+        ("GET", "/fapi/v3/positionRisk", {"symbol": "DOGEUSDT"}),
+        ("GET", "/fapi/v1/openAlgoOrders", {"algoType": "CONDITIONAL", "symbol": "DOGEUSDT"}),
+        (
+            "POST",
+            "/fapi/v1/algoOrder",
+            {
+                "algoType": "CONDITIONAL",
+                "symbol": "DOGEUSDT",
+                "side": "BUY",
+                "positionSide": "BOTH",
+                "type": "TAKE_PROFIT_MARKET",
+                "triggerPrice": "0.07",
+                "quantity": "100",
+                "reduceOnly": "true",
+                "workingType": "MARK_PRICE",
+                "clientAlgoId": "jv-mainentry000-tp",
+            },
+        ),
+    ]
     assert on_result == off_result
-    assert on_calls == off_calls
-    deleted = _deleted_algos(on_calls)
-    assert deleted[0] == "77"
-    assert "88" in deleted
+    assert on_calls == off_calls == entry_calls
 
 
 def test_empty_skip_matches_omitted_keyword() -> None:
@@ -705,5 +773,77 @@ def test_flat_missing_setting_table_cancels_nothing(tmp_path: Path, caplog: pyte
         assert ("open_algo_orders", "DOGEUSDT", False) not in book.calls
         assert out["jv_failed"] is True
         _assert_class_only(caplog)
+    finally:
+        conn.close()
+
+
+def test_close_setting_read_failure_skips_list_and_contains_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A bad setting never lists orders. The audit row is written, and a failed write stays inside."""
+    caplog.set_level(logging.WARNING, logger="jarvise_assist.execute")
+    conn = _db(tmp_path, "close-setting.db")
+    try:
+        _store_setting(conn, "ON")
+        book = SweepBook(_algos())
+        ok = _orphan_cancel_after_close(book, conn=conn, intent_id=_ENTRY, symbol="DOGEUSDT")
+        assert ok is False
+        assert book.calls == []
+        logged = conn.execute(
+            "SELECT step FROM assist_exec_log WHERE intent_id = ?",
+            (_ENTRY,),
+        ).fetchall()
+        assert [row[0] for row in logged] == ["orphan_cancel"]
+        matched = [rec for rec in caplog.records if "ValueError" in rec.message]
+        assert matched
+        assert all(rec.exc_info is None for rec in matched)
+        assert "ON" not in caplog.text
+    finally:
+        conn.close()
+
+    caplog.clear()
+    conn = _db(tmp_path, "close-setting-audit.db")
+    try:
+        _store_setting(conn, "ON")
+
+        def _boom(*_args: object, **_kwargs: object) -> None:
+            raise sqlite3.OperationalError("disk")
+
+        monkeypatch.setattr("jarvise_assist.execute.insert_exec_log", _boom)
+        book = SweepBook(_algos())
+        ok = _orphan_cancel_after_close(book, conn=conn, intent_id=_ENTRY, symbol="DOGEUSDT")
+        assert ok is False
+        assert book.calls == []
+        assert "disk" not in caplog.text
+        assert any("OperationalError" in rec.message for rec in caplog.records)
+        assert all(rec.exc_info is None for rec in caplog.records)
+    finally:
+        conn.close()
+
+
+def test_premarket_setting_read_failure_skips_sweep_and_enters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    caplog.set_level(logging.WARNING, logger="jarvise_assist.execute")
+    conn = _db(tmp_path, "pre-setting.db")
+    try:
+        _seed_entry(conn)
+        _store_setting(conn, "ON")
+        transport = _entry_transport(_ENTRY, _algos())
+        result = _enter(conn, transport)
+        assert _deleted_algos(transport.calls) == []
+        prefix = [(method, path) for method, path, _params in transport.calls[:3]]
+        assert prefix == [
+            ("GET", "/fapi/v1/exchangeInfo"),
+            ("GET", "/fapi/v3/positionRisk"),
+            ("POST", "/fapi/v1/marginType"),
+        ]
+        assert ("POST", "/fapi/v1/order") in {(method, path) for method, path, _params in transport.calls}
+        assert result.startswith("✅")
+        matched = [rec for rec in caplog.records if "ValueError" in rec.message]
+        assert matched
+        assert all(rec.exc_info is None for rec in matched)
+        assert "ON" not in caplog.text
     finally:
         conn.close()
