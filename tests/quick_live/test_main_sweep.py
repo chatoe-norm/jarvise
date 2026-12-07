@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import ast
+import re
 import sqlite3
 from pathlib import Path
 
 import pytest
 
+from jarvise_assist.quick_live import main_sweep
 from jarvise_assist.quick_live.main_sweep import (
+    _ATTEMPT_STATES,
+    _EXEMPT_STATES,
+    _OUTCOMES,
     QuickSweepReadError,
     quick_sweep_exempt_ids,
+    quick_sweep_exemption_on,
     without_exempt_ids,
 )
 from jarvise_assist.quick_live.repo import set_inert_override
@@ -123,16 +130,20 @@ def test_default_on_exempts_non_terminal_and_not_terminal(tmp_path: Path) -> Non
         ids = quick_sweep_exempt_ids(conn, symbol="dogeusdt")
         assert conn.total_changes == before
         assert conn.in_transaction is False
+        assert _EXEMPT_STATES == _ATTEMPT_STATES - {"TERMINAL", "ABORTED"}
+        assert "ABORTED" not in _EXEMPT_STATES
+        assert "WRITTEN_OFF" in _EXEMPT_STATES
+        assert "PLANNED" in _EXEMPT_STATES
         assert ids == frozenset(
             {
                 "jv-quicklive000-sl0",
                 "jv-planned00000-sl1",
-                "jv-aborted00000-sl0",
                 "jv-written00000-sl0",
                 "jv-cancelown000-c0",
                 "jv-canceltarget-sl0",
             }
         )
+        assert "jv-aborted00000-sl0" not in ids
         assert "jv-terminal0000-sl0" not in ids
         assert "jv-ethonly00000-sl0" not in ids
     finally:
@@ -226,6 +237,107 @@ def test_missing_table_and_bad_client_id_fail_closed(tmp_path: Path) -> None:
         assert "jv-" not in str(exc.value)
     finally:
         bad.close()
+
+
+def test_bad_client_id_on_terminal_or_aborted_does_not_fail_closed(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "bad-terminal.db")
+    try:
+        _attempt(
+            conn,
+            attempt_id="bad-term",
+            client_order_id="",
+            state="TERMINAL",
+            terminal_outcome="CANCELED",
+        )
+        _attempt(
+            conn,
+            attempt_id="bad-abort",
+            client_order_id=" ",
+            state="ABORTED",
+            leg="entry",
+        )
+        _attempt(conn, attempt_id="live", client_order_id="jv-quicklive000-sl0")
+        conn.commit()
+        assert quick_sweep_exempt_ids(conn, symbol="DOGEUSDT") == frozenset({"jv-quicklive000-sl0"})
+    finally:
+        conn.close()
+
+
+def test_state_and_outcome_sets_match_schema(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "schema.db")
+    try:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'assist_quick_attempt'"
+        ).fetchone()
+        assert row is not None
+        sql = str(row[0])
+        assert _in_list(sql, "state") == _ATTEMPT_STATES
+        assert _in_list(sql, "terminal_outcome") == _OUTCOMES
+    finally:
+        conn.close()
+
+
+def test_symbol_predicate_is_equality_on_the_column() -> None:
+    assert "UPPER(" not in main_sweep._ATTEMPT_SQL
+    assert "WHERE symbol = ?" in main_sweep._ATTEMPT_SQL
+    assert "UPPER(" not in main_sweep._REF_SQL
+    assert "WHERE r.symbol = ?" in main_sweep._REF_SQL
+
+
+def test_main_sweep_imports_are_stdlib_and_settings_inert() -> None:
+    path = Path(__file__).resolve().parents[2] / "src" / "jarvise_assist" / "quick_live" / "main_sweep.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    modules: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            modules.append(node.module or "")
+    allowed = {
+        "__future__",
+        "sqlite3",
+        "collections.abc",
+        "contextlib",
+        "jarvise_assist.quick_live.settings_inert",
+    }
+    assert set(modules) <= allowed
+    assert modules
+    joined = "\n".join(modules)
+    assert "repo" not in joined
+    assert "ledger" not in joined
+
+
+def test_exemption_on_is_one_setting_read(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "on.db")
+    try:
+        assert quick_sweep_exemption_on(conn) is True
+        assert set_inert_override(conn, "qswex", "off", _NOW).ok is True
+
+        class _Spy:
+            def __init__(self, inner: sqlite3.Connection) -> None:
+                self._inner = inner
+                self.sqls: list[str] = []
+
+            def execute(self, sql: str, params: object = ()) -> sqlite3.Cursor:
+                self.sqls.append(str(sql))
+                return self._inner.execute(sql, params)
+
+        spy = _Spy(conn)
+        assert quick_sweep_exemption_on(spy) is False  # type: ignore[arg-type]
+        joined = "\n".join(spy.sqls)
+        assert joined.count("assist_quick_inert_setting") == 1
+        assert "assist_quick_attempt" not in joined
+        assert "assist_quick_order_ref" not in joined
+    finally:
+        conn.close()
+
+
+def _in_list(sql: str, column: str) -> frozenset[str]:
+    match = re.search(rf"\b{column}\b\s+TEXT\b.*?\)", sql, re.DOTALL)
+    assert match is not None, column
+    found = re.findall(r"'([A-Z_]+)'", match.group(0))
+    assert found, column
+    return frozenset(found)
 
 
 def test_without_exempt_ids_keeps_order_and_empty_is_identity() -> None:
