@@ -60,12 +60,13 @@ def attempt(
     holder: str = "entry-1",
     epoch: int = 1,
     symbol: str = "BTCUSDT",
+    venue: str = "live",
     account_fp: str,
 ) -> AttemptSpec:
     return AttemptSpec(
         attempt_id=attempt_id,
         intent_id=intent_id,
-        venue="live",
+        venue=venue,
         account_fp=account_fp,
         symbol=symbol,
         leg=leg,

@@ -23,6 +23,7 @@ from jarvise_assist.quick_live.repo import (
     adopt_late_order,
     consume_planned,
     ingest_outcome,
+    is_quick_client_id,
     leg_send_allowed,
     planned_client_id,
     quick_symbol_busy,
@@ -31,6 +32,8 @@ from jarvise_assist.quick_live.repo import (
     run_fenced_dispatch,
     stamp_intent,
 )
+from jarvise_assist.quick_live.settings_inert import inert_int
+from jarvise_ingest.db import open_db
 
 
 def _close(**overrides: bool) -> CloseDupInputs:
@@ -129,6 +132,46 @@ def test_dispatch_order_stores_signed_hash_not_unsigned(tmp_path: Path) -> None:
         assert stored["dispatch_payload_hash"] == hashlib.sha256(b"signed:body").hexdigest()
         assert stored["dispatch_payload_hash"] != hashlib.sha256(b"body").hexdigest()
         assert stored["state"] == "TERMINAL"
+    finally:
+        conn.close()
+
+
+def test_quick_client_id_is_committed_before_send(tmp_path: Path) -> None:
+    conn, fp, clock, _grant = _ready(tmp_path)
+    client_id = planned_client_id("intent-1", "mkt")
+    spec = attempt(account_fp=fp, client_order_id=client_id)
+    try:
+
+        def sender(_body: bytes) -> OutcomeView:
+            other = open_db(tmp_path / "quick.db")
+            try:
+                row = other.execute(
+                    """
+                    SELECT client_order_id, exchange_order_id
+                    FROM assist_quick_attempt WHERE attempt_id=?
+                    """,
+                    (spec.attempt_id,),
+                ).fetchone()
+                assert row is not None
+                assert row["client_order_id"] == client_id
+                assert is_quick_client_id(str(row["client_order_id"]))
+                assert row["exchange_order_id"] is None
+            finally:
+                other.close()
+            return OutcomeView(status="FILLED")
+
+        result = run_fenced_dispatch(
+            conn,
+            spec,
+            build=lambda: b"body",
+            signer=lambda body: b"signed:" + body,
+            sender=sender,
+            signed_ts_ms=clock.wall,
+            recv_window_ms=5000,
+            wall_ms=clock.wall_ms,
+            mono_ms=clock.mono_ms,
+        )
+        assert result.sent is True
     finally:
         conn.close()
 
@@ -1149,7 +1192,7 @@ def test_takeover_between_persist_and_recheck_aborts_the_unsent_attempt(tmp_path
                 fp,
                 "BTCUSDT",
                 "guard-1",
-                grant.expires_at_ms,
+                grant.expires_at_ms + inert_int("quick_fence_margin_ms"),
                 clock.mono,
                 purpose="guard",
             )

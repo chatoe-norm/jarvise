@@ -92,10 +92,11 @@ def test_upgrade_from_49_keeps_rows_and_rejects_mutation(tmp_path) -> None:
         assert created["ok"]
         partner_id = str(created["partner_id"])
         applied = migrate(conn)
-        assert applied == [
+        assert applied[:2] == [
             f"{epoch[0]}:{epoch[1]}",
             f"{username[0]}:{username[1]}",
         ]
+        assert applied == [f"{v}:{n}" for v, n, _fn, _r in MIGRATIONS if v >= epoch[0]]
         assert schema_version(conn) == SCHEMA_VERSION
         assert SCHEMA_VERSION >= username[0]
         kept = ps.get_partner(conn, partner_id)

@@ -7,9 +7,10 @@ reads or writes these keys.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Literal
 
-InertKind = Literal["int", "codes"]
+InertKind = Literal["int", "codes", "enum", "decimal"]
 
 # Spec §5.3 default reject list. Band codes stay out until D-4.
 DEFAULT_REJECT_CODES: tuple[int, ...] = (-1111, -2019, -4164, -4045, -4120, -5022)
@@ -29,20 +30,48 @@ def parse_reject_codes(value: object) -> tuple[int, ...]:
     return tuple(codes)
 
 
+def _decimal_literal(raw: str) -> Decimal | None:
+    """ASCII digits and at most one ``.``.
+
+    No sign, exponent, underscore, or surrounding space. ``Decimal`` would
+    accept ``1_5`` and non-ASCII digits such as ``١.٥``. Those are refused.
+    """
+    if raw == "" or raw.count(".") > 1:
+        return None
+    body = raw.replace(".", "", 1)
+    if not body.isascii() or not body.isdigit():
+        return None
+    try:
+        number = Decimal(raw)
+    except InvalidOperation:
+        return None
+    if not number.is_finite():
+        return None
+    return number
+
+
 @dataclass(frozen=True)
 class InertSetting:
     """One hidden setting.
 
     ``kind="int"`` stores an integer inside ``minimum``..``maximum``.
     ``kind="codes"`` stores a non-empty tuple of distinct negative Binance codes.
+    ``kind="enum"`` stores one of ``choices``.
+    ``kind="decimal"`` stores a decimal string inside ``decimal_min``..``decimal_max``.
+    A default of ``None`` means the setting is unset until an override is stored.
+    A string default is the value used when no override is stored.
     """
 
     key: str
     alias: str
-    default: int | tuple[int, ...]
+    default: int | str | tuple[int, ...] | None
     minimum: int | None = None
     maximum: int | None = None
     kind: InertKind = "int"
+    choices: tuple[str, ...] = ()
+    help: str = ""
+    decimal_min: str | None = None
+    decimal_max: str | None = None
 
     def __post_init__(self) -> None:
         if self.kind == "int":
@@ -53,6 +82,25 @@ class InertSetting:
             return
         if self.kind == "codes":
             parse_reject_codes(self.default)
+            return
+        if self.kind == "enum":
+            if type(self.default) is not str or self.default not in self.choices:
+                raise ValueError(self.key)
+            return
+        if self.kind == "decimal":
+            if self.decimal_min is None or self.decimal_max is None:
+                raise ValueError(self.key)
+            low = _decimal_literal(self.decimal_min)
+            high = _decimal_literal(self.decimal_max)
+            if low is None or high is None or low < 0 or high < low:
+                raise ValueError(self.key)
+            if self.default is None:
+                return
+            if type(self.default) is not str:
+                raise ValueError(self.key)
+            parsed = _decimal_literal(self.default)
+            if parsed is None or parsed < low or parsed > high:
+                raise ValueError(self.key)
             return
         raise ValueError(self.kind)
 
@@ -135,6 +183,281 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         default=DEFAULT_REJECT_CODES,
         kind="codes",
     ),
+    InertSetting(
+        key="quick_ledger_snapshot_max_age_s",
+        alias="ledage",
+        default=10,
+        minimum=1,
+        maximum=120,
+    ),
+    InertSetting(
+        key="quick_ledger_retry_max",
+        alias="ledretry",
+        default=3,
+        minimum=1,
+        maximum=10,
+        help="Total attempts, including the first. 1 means no retry.",
+    ),
+    InertSetting(
+        key="quick_ledger_snapshot_pair_retries",
+        alias="ledpair",
+        default=3,
+        minimum=1,
+        maximum=10,
+    ),
+    InertSetting(
+        key="quick_ledger_shared_admission",
+        alias="ledadm",
+        default="observe",
+        kind="enum",
+        choices=("observe", "enforced"),
+    ),
+    InertSetting(
+        key="quick_main_headroom_risk_u",
+        alias="mhrisk",
+        default=1,
+        minimum=0,
+        maximum=10,
+    ),
+    InertSetting(
+        key="quick_main_headroom_algo",
+        alias="mhalgo",
+        default=5,
+        minimum=0,
+        maximum=50,
+    ),
+    InertSetting(
+        key="quick_weight_budget_pct",
+        alias="wgtpct",
+        default=40,
+        minimum=10,
+        maximum=80,
+    ),
+    InertSetting(
+        key="quick_protect_reserve_pct",
+        alias="protres",
+        default=20,
+        minimum=5,
+        maximum=50,
+    ),
+    InertSetting(
+        key="quick_rate_trust_mode",
+        alias="ratetrust",
+        default="enforce",
+        kind="enum",
+        choices=("observe", "enforce"),
+    ),
+    InertSetting(
+        key="quick_backoff_s",
+        alias="bakoff",
+        default=5,
+        minimum=1,
+        maximum=60,
+    ),
+    InertSetting(
+        key="quick_backoff_mult",
+        alias="bakmul",
+        default=2,
+        minimum=1,
+        maximum=4,
+    ),
+    InertSetting(
+        key="quick_backoff_max_s",
+        alias="bakmax",
+        default=60,
+        minimum=10,
+        maximum=600,
+    ),
+    InertSetting(
+        key="quick_ratelimit_refresh_min",
+        alias="rlimref",
+        default=60,
+        minimum=5,
+        maximum=1440,
+    ),
+    InertSetting(
+        key="quick_algo_cap",
+        alias="algocap",
+        default=200,
+        minimum=10,
+        maximum=1000,
+    ),
+    InertSetting(
+        key="quick_algo_headroom",
+        alias="algohead",
+        default=5,
+        minimum=1,
+        maximum=50,
+    ),
+    InertSetting(
+        key="quick_ban_default_s",
+        alias="bandef",
+        default=120,
+        minimum=30,
+        maximum=3600,
+        help="Ban length when a 418 response has no Retry-After.",
+    ),
+    InertSetting(
+        key="quick_backoff_reset_s",
+        alias="bakreset",
+        default=300,
+        minimum=30,
+        maximum=3600,
+        help="Quiet seconds after a cooldown ends before the next delay starts at quick_backoff_s.",
+    ),
+    InertSetting(
+        key="account_risk_cap_u",
+        alias="acctcap",
+        default=None,
+        kind="decimal",
+        decimal_min="0.1",
+        decimal_max="100",
+        help="Account ceiling in U. Unset skips the Main-plus-Quick account check.",
+    ),
+    InertSetting(
+        key="quick_ledger_reconcile_max_symbols",
+        alias="ledsyms",
+        default=6,
+        minimum=1,
+        maximum=20,
+        help="Tracked symbols reconciled on one admission. Above this, refuse reconcile_budget.",
+    ),
+    InertSetting(
+        key="quick_ledger_trade_pages_max",
+        alias="ledpages",
+        default=5,
+        minimum=1,
+        maximum=50,
+        help="userTrades pages per symbol per read. A full last page refuses the read.",
+    ),
+    InertSetting(
+        key="quick_ledger_qty_epsilon",
+        alias="ledeps",
+        default="0",
+        kind="decimal",
+        decimal_min="0",
+        decimal_max="1",
+        help="Quantity tolerance. 0 means exact Decimal equality.",
+    ),
+    InertSetting(
+        key="quick_ledger_unresolved_scope",
+        alias="ledunres",
+        default="account",
+        kind="enum",
+        choices=("account", "symbol"),
+        help="Where an unresolved maybe-sent attempt blocks admission.",
+    ),
+    InertSetting(
+        key="quick_ledger_quarantine_mode",
+        alias="ledqmode",
+        default="derived",
+        kind="enum",
+        choices=("derived", "sticky"),
+        help=(
+            "derived clears when the contradiction clears. "
+            "sticky stays latched; this PR has no owner command that clears a sticky quarantine."
+        ),
+    ),
+    InertSetting(
+        key="quick_ledger_quarantine_scope",
+        alias="ledqscope",
+        default="symbol",
+        kind="enum",
+        choices=("symbol", "account"),
+        help="Where a contradicted intent blocks admission.",
+    ),
+    InertSetting(
+        key="quick_ledger_open_exposure",
+        alias="ledexp",
+        default="proportional",
+        kind="enum",
+        choices=("proportional", "hold_planned"),
+        help="OPEN-phase exposure. proportional follows open qty. hold_planned keeps the plan until flat.",
+    ),
+    InertSetting(
+        key="quick_ledger_resolve_retry_s",
+        alias="ledresol",
+        default=60,
+        minimum=10,
+        maximum=3600,
+        help="Minimum seconds before repair queries an attempt the exchange returned NOT_FOUND.",
+    ),
+    InertSetting(
+        key="quick_ledger_funding_attribution",
+        alias="ledfund",
+        default="open_window",
+        kind="enum",
+        choices=("open_window", "symbol_all"),
+        help="open_window counts a funding row only while a Quick on that symbol is open.",
+    ),
+    InertSetting(
+        key="quick_ledger_hedge_mode_action",
+        alias="ledhedge",
+        default="refuse",
+        kind="enum",
+        choices=("refuse",),
+        help="Hedge mode (positionSide other than BOTH) refuses Quick admission.",
+    ),
+    InertSetting(
+        key="quick_ledger_algo_flag_missing_action",
+        alias="ledflag",
+        default="refuse",
+        kind="enum",
+        choices=("refuse",),
+        help="An algo without explicit reduceOnly or closePosition true is main_unpriced.",
+    ),
+    InertSetting(
+        key="quick_ledger_plan_no_attempt_ttl_s",
+        alias="lednottl",
+        default=900,
+        minimum=60,
+        maximum=86400,
+        help="Seconds a plan with no attempt, ref, or fill stays reserved. Then it is flat.",
+    ),
+    InertSetting(
+        key="quick_ledger_flat_settle_s",
+        alias="ledflat",
+        default=300,
+        minimum=30,
+        maximum=86400,
+        help=(
+            "Seconds a flat generation stays in read-back. "
+            "Losses are complete and the symbol drops from read-back after this window."
+        ),
+    ),
+    InertSetting(
+        key="quick_ledger_algo_parent_query_s",
+        alias="ledaqry",
+        default=60,
+        minimum=0,
+        maximum=3600,
+        help=(
+            "Minimum seconds between queries of one childless algo parent. "
+            "0 queries every reconcile. A parent already seen terminal without a child is not queried again."
+        ),
+    ),
+    InertSetting(
+        key="quick_ledger_parent_query_keep",
+        alias="ledaqkp",
+        default=1,
+        minimum=1,
+        maximum=64,
+        help=(
+            "Parent-query audit rows kept per attempt and algo id. "
+            "The latest mark is the one that throttles. 1 keeps a single row."
+        ),
+    ),
+    InertSetting(
+        key="quick_ledger_settle_known_ids_max",
+        alias="ledkids",
+        default=1000,
+        minimum=1,
+        maximum=10000,
+        help=(
+            "Trade ids stored on an external-settle ack. Only ids above "
+            "the generation floor count. Above this, clear is refused."
+        ),
+    ),
 )
 
 
@@ -164,8 +487,120 @@ def inert_int(key: str) -> int:
     return parse_inert_int(key, inert_default(key))
 
 
-def inert_default(key: str) -> int | tuple[int, ...]:
+def inert_default(key: str) -> int | str | tuple[int, ...] | None:
     entry = inert_by_name(key)
     if entry is None:
         raise KeyError(key)
     return entry.default
+
+
+def inert_text(key: str) -> str:
+    """Registry default for an enum setting."""
+    entry = inert_by_name(key)
+    if entry is None or entry.kind != "enum" or type(entry.default) is not str:
+        raise KeyError(key)
+    return entry.default
+
+
+def default_inert_text(key: str) -> str:
+    """Canonical text of the registry default. Used by the override table and the CLI."""
+    entry = inert_by_name(key)
+    if entry is None:
+        raise KeyError(key)
+    return canonical_inert_text(entry.key, entry.default)
+
+
+def canonical_inert_text(key: str, value: object) -> str:
+    """Validate ``value`` and return the text stored in the override table."""
+    entry = inert_by_name(key)
+    if entry is None:
+        raise ValueError(key)
+    if entry.kind == "int":
+        if type(value) is str:
+            if value != value.strip() or not _plain_int(value):
+                raise ValueError(entry.key)
+            value = int(value)
+        return str(parse_inert_int(entry.key, value))
+    if entry.kind == "enum":
+        if type(value) is not str or value not in entry.choices:
+            raise ValueError(entry.key)
+        return value
+    if entry.kind == "codes":
+        parsed = value
+        if type(value) is str:
+            if value.strip() == "":
+                raise ValueError(entry.key)
+            try:
+                parsed = tuple(int(part) for part in value.split(","))
+            except ValueError as exc:
+                raise ValueError(entry.key) from exc
+        codes = parse_reject_codes(parsed)
+        return ",".join(str(code) for code in codes)
+    if entry.kind == "decimal":
+        if value is None:
+            return ""
+        return _decimal_text(parse_inert_decimal(entry.key, value))
+    raise ValueError(entry.key)
+
+
+def parse_stored_inert(key: str, raw: str) -> int | str | tuple[int, ...] | Decimal:
+    """Parse one override-table value. A bad value raises; it is never a default."""
+    entry = inert_by_name(key)
+    if entry is None:
+        raise ValueError(key)
+    if type(raw) is not str:
+        raise ValueError(entry.key)
+    if entry.kind == "int":
+        if not _plain_int(raw):
+            raise ValueError(entry.key)
+        return parse_inert_int(entry.key, int(raw))
+    if entry.kind == "enum":
+        if raw not in entry.choices:
+            raise ValueError(entry.key)
+        return raw
+    if entry.kind == "codes":
+        text = canonical_inert_text(entry.key, raw)
+        return parse_reject_codes(tuple(int(part) for part in text.split(",")))
+    if entry.kind == "decimal":
+        return parse_inert_decimal(entry.key, raw)
+    raise ValueError(entry.key)
+
+
+def parse_inert_decimal(key: str, value: object) -> Decimal:
+    """Accept an in-range decimal for a decimal setting. Floats are refused."""
+    entry = inert_by_name(key)
+    if entry is None or entry.kind != "decimal" or entry.decimal_min is None or entry.decimal_max is None:
+        raise KeyError(key)
+    if type(value) is Decimal:
+        number = value
+    elif type(value) is str:
+        number_or_none = _decimal_literal(value)
+        if number_or_none is None:
+            raise ValueError(entry.key)
+        number = number_or_none
+    else:
+        raise ValueError(entry.key)
+    if not number.is_finite():
+        raise ValueError(entry.key)
+    low = Decimal(entry.decimal_min)
+    high = Decimal(entry.decimal_max)
+    if number < low or number > high:
+        raise ValueError(entry.key)
+    return number
+
+
+def _decimal_text(number: Decimal) -> str:
+    text = format(number, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
+
+
+def _plain_int(raw: str) -> bool:
+    """ASCII digits only, no sign, no leading zero. Bool text is not an int.
+
+    ``str.isdigit`` is true for non-ASCII digits. Those are rejected.
+    """
+    if raw == "0":
+        return True
+    return raw.isascii() and raw.isdigit() and raw[0] != "0"

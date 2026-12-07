@@ -122,6 +122,40 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "quick_unknown_poll_s",
         "quick_unknown_alert_s",
         "quick_reject_codes",
+        "quick_ledger_snapshot_max_age_s",
+        "quick_ledger_retry_max",
+        "quick_ledger_snapshot_pair_retries",
+        "quick_ledger_shared_admission",
+        "quick_main_headroom_risk_u",
+        "quick_main_headroom_algo",
+        "quick_weight_budget_pct",
+        "quick_protect_reserve_pct",
+        "quick_rate_trust_mode",
+        "quick_backoff_s",
+        "quick_backoff_mult",
+        "quick_backoff_max_s",
+        "quick_ratelimit_refresh_min",
+        "quick_algo_cap",
+        "quick_algo_headroom",
+        "quick_ban_default_s",
+        "quick_backoff_reset_s",
+        "account_risk_cap_u",
+        "quick_ledger_reconcile_max_symbols",
+        "quick_ledger_trade_pages_max",
+        "quick_ledger_qty_epsilon",
+        "quick_ledger_unresolved_scope",
+        "quick_ledger_quarantine_mode",
+        "quick_ledger_quarantine_scope",
+        "quick_ledger_open_exposure",
+        "quick_ledger_resolve_retry_s",
+        "quick_ledger_funding_attribution",
+        "quick_ledger_hedge_mode_action",
+        "quick_ledger_algo_flag_missing_action",
+        "quick_ledger_plan_no_attempt_ttl_s",
+        "quick_ledger_flat_settle_s",
+        "quick_ledger_algo_parent_query_s",
+        "quick_ledger_parent_query_keep",
+        "quick_ledger_settle_known_ids_max",
     ]
     entry = INERT_REGISTRY[0]
     assert entry.alias == "dbbusy"
@@ -160,11 +194,17 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         assert "dbbusy" not in home
         assert "quick_db_busy_ms" not in home
         collected.extend(_keyboard_callbacks(home_kb))
+        rendered = [home]
         for group in GROUP_LABELS:
             text, keyboard = render_group(conn, group, now_ms=_LARGE_TS)
             assert "dbbusy" not in text
             assert "quick_db_busy_ms" not in text
+            rendered.append(text)
             collected.extend(_keyboard_callbacks(keyboard))
+        for item in INERT_REGISTRY:
+            for text in rendered:
+                assert item.key not in text
+                assert item.alias not in text
         for entry in QUICK_CONFIG:
             _text, keyboard = render_key(conn, entry.alias, now_ms=_LARGE_TS)
             collected.extend(_keyboard_callbacks(keyboard))

@@ -38,6 +38,7 @@ from jarvise_assist.quick_live.repo import (
     transfer_lease_to_guard,
     verify_stamp,
 )
+from jarvise_assist.quick_live.settings_inert import inert_int
 from jarvise_ingest.db import open_db
 
 
@@ -99,7 +100,7 @@ def test_other_holder_refused_until_expiry_then_takeover_bumps_epoch(tmp_path: P
             fp,
             "BTCUSDT",
             "guard-1",
-            grant.expires_at_ms,
+            grant.expires_at_ms + inert_int("quick_fence_margin_ms"),
             clock.mono + 1,
             purpose="guard",
         )
@@ -383,7 +384,7 @@ def test_restart_keeps_lease_until_expiry_and_takeover_inherits_unknown(tmp_path
             fp,
             "BTCUSDT",
             "guard-1",
-            grant.expires_at_ms,
+            grant.expires_at_ms + inert_int("quick_fence_margin_ms"),
             1,
             purpose="guard",
         )
@@ -457,7 +458,7 @@ def test_crash_after_send_before_ingest_is_inherited(tmp_path: Path) -> None:
             fp,
             "BTCUSDT",
             "guard-1",
-            grant.expires_at_ms,
+            grant.expires_at_ms + inert_int("quick_fence_margin_ms"),
             1,
             purpose="guard",
         )
