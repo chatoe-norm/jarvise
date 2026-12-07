@@ -2989,6 +2989,7 @@ def _decide(
     now_mono_ms: int,
     purpose: Purpose,
     windows: tuple[RateWindow, ...],
+    snap_ms: int,
     on_locked: Callable[[], None] | None,
 ) -> LedgerResult:
     if _blocked(view, settings, symbol, pending=True):
@@ -3019,6 +3020,7 @@ def _decide(
             account_fp=account_fp,
             unit=bundle.unit,
             now_ms=now_wall_ms,
+            snap_ms=snap_ms,
         )
         if held is None:
             return LedgerResult(False, "shared_unavailable")
@@ -3183,6 +3185,8 @@ def admit_quick_entry(
             return symbols
         seen = _marks(conn, venue_s, account_s, symbols)
         floors = _generation_floors(conn, venue_s, account_s, symbols, resolved, now_ms=wall)
+        # Admission clock, sampled before this attempt's exchange read.
+        exchange_snap_ms = wall
         snap = _read_account(
             reader,
             resolved,
@@ -3257,6 +3261,7 @@ def admit_quick_entry(
                     now_mono_ms=mono,
                     purpose=purpose,
                     windows=rate_windows,
+                    snap_ms=exchange_snap_ms,
                     on_locked=on_locked,
                 )
                 if not decided.ok:

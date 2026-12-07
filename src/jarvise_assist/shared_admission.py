@@ -102,6 +102,7 @@ class AdmissionSnap:
     algo_slots: int
     symbol: str
     side: str
+    snap_ms: int
 
 
 @dataclass(frozen=True)
@@ -281,11 +282,15 @@ def main_hold_for_quick(
     account_fp: str,
     unit: Decimal,
     now_ms: int,
+    snap_ms: int | None = None,
 ) -> tuple[Decimal, int] | None:
-    """Held Main risk in Quick units, and algo slots. None when the read fails."""
+    """Held Main risk in Quick units, and algo slots. None when the read fails.
+
+    ``snap_ms`` also counts Main rows released ``done`` at or after that time.
+    """
     if unit <= 0:
         return None
-    held = held_main(conn, venue, account_fp, now_ms)
+    held = held_main(conn, venue, account_fp, now_ms, snap_ms=snap_ms)
     if held is None:
         return None
     return (held.risk_usdt / unit, held.algo_slots)
@@ -422,22 +427,27 @@ def quick_inflight(
     venue: str,
     account_fp: str,
     now_ms: int,
+    *,
+    snap_ms: int | None = None,
 ) -> Inflight | None:
     """Quick plans that are not yet on the exchange. None when a number cannot be read.
 
     An unbound account contributes zero. An unreadable plan-age setting does
     not expire untouched plans. Finished plans are filtered in SQL. Plan
-    numbers are parsed only for plans that still count.
+    numbers are parsed only for plans that still count. ``snap_ms`` also counts
+    an entry that became terminal and filled at or after that time.
     """
     if account_fp == UNBOUND:
         return Inflight.zero()
     ttl_s = read_int_setting(conn, "quick_ledger_plan_no_attempt_ttl_s")
     ttl_on = 0 if ttl_s is None else 1
     ttl_ms = 0 if ttl_s is None else ttl_s * 1000
+    window_off = 1 if snap_ms is None else 0
+    snap_compare = 0 if snap_ms is None else int(snap_ms)
     try:
         plans = conn.execute(
             _QUICK_INFLIGHT_SQL,
-            (venue, account_fp, ttl_on, int(now_ms), ttl_ms),
+            (venue, account_fp, ttl_on, int(now_ms), ttl_ms, window_off, snap_compare),
         ).fetchall()
     except sqlite3.Error:
         return None
@@ -445,7 +455,7 @@ def quick_inflight(
     margin = Decimal("0")
     algo = 0
     for plan in plans:
-        counted = _counted_plan(plan, now_ms=now_ms, ttl_s=ttl_s)
+        counted = _counted_plan(plan, now_ms=now_ms, ttl_s=ttl_s, snap_ms=snap_ms)
         if counted is None:
             return None
         count_risk, count_algo, amounts = counted
@@ -467,23 +477,32 @@ def held_main(
     now_ms: int,
     *,
     exclude_source_id: str | None = None,
+    snap_ms: int | None = None,
 ) -> Inflight | None:
     """Unreleased Main reservations that still count. None when the read fails.
 
     A row older than the TTL is ignored only when its intent is missing or
-    terminal. Readers do not delete it.
+    terminal. Readers do not delete it. ``snap_ms`` also counts a row released
+    ``done`` at or after that exchange-read time.
     """
     ttl_s = read_int_setting(conn, "shared_reservation_ttl_s")
     if ttl_s is None:
         return None
+    window_on = 0 if snap_ms is None else 1
+    snap_compare = 0 if snap_ms is None else int(snap_ms)
     try:
         rows = conn.execute(
             """
-            SELECT source_id, risk_usdt, margin_usdt, algo_slots, created_at_ms
+            SELECT source_id, risk_usdt, margin_usdt, algo_slots, created_at_ms,
+                   released_at_ms, release_reason
             FROM assist_shared_reservation
-            WHERE venue = ? AND account_fp = ? AND source = ? AND released_at_ms IS NULL
+            WHERE venue = ? AND account_fp = ? AND source = ?
+            AND (
+                released_at_ms IS NULL
+                OR (? = 1 AND release_reason = 'done' AND released_at_ms >= ?)
+            )
             """,
-            (venue, account_fp, SOURCE_MAIN),
+            (venue, account_fp, SOURCE_MAIN, window_on, snap_compare),
         ).fetchall()
     except sqlite3.Error:
         return None
@@ -494,6 +513,15 @@ def held_main(
     for row in rows:
         source_id = str(row["source_id"])
         if exclude_source_id is not None and source_id == exclude_source_id:
+            continue
+        if row["released_at_ms"] is not None:
+            amounts = _held_amounts(row)
+            if amounts is None:
+                return None
+            row_risk, row_margin, row_algo = amounts
+            risk += row_risk
+            margin += row_margin
+            algo += row_algo
             continue
         created = _parse_int(row["created_at_ms"])
         if created is None:
@@ -528,8 +556,15 @@ def _recheck_and_insert(
     fp = account_fingerprint(conn, venue)
     if fp is None:
         raise _Refuse(REASON_UNAVAILABLE)
-    quick = quick_inflight(conn, venue, fp, now_ms)
-    held = held_main(conn, venue, fp, now_ms, exclude_source_id=intent_id)
+    quick = quick_inflight(conn, venue, fp, now_ms, snap_ms=snap.snap_ms)
+    held = held_main(
+        conn,
+        venue,
+        fp,
+        now_ms,
+        exclude_source_id=intent_id,
+        snap_ms=snap.snap_ms,
+    )
     if quick is None or held is None:
         raise _Refuse(REASON_UNAVAILABLE)
     extra_risk = quick.risk_usdt + held.risk_usdt
@@ -619,6 +654,7 @@ def _book_ideas(count: int, risk: Decimal) -> list[ExistingIdea]:
 
 # Plans that can still be in flight, with one grouped attempt read and one grouped
 # fill read. A clean terminal entry, and an untouched plan past the TTL, stay out.
+# A clean terminal entry filled at or after snap_ms stays in.
 _QUICK_INFLIGHT_SQL = """
 WITH candidate AS (
     SELECT p.intent_id, p.planned_risk_u, p.planned_margin, p.planned_algo_slots,
@@ -654,6 +690,56 @@ WITH candidate AS (
               AND a.leg IN ('entry', 'limit')
               AND a.state <> 'TERMINAL'
         )
+        AND (
+            ? = 1
+            OR (
+                NOT EXISTS (
+                    SELECT 1 FROM assist_quick_attempt a
+                    WHERE a.intent_id = p.intent_id
+                      AND a.leg IN ('entry', 'limit')
+                      AND a.state = 'TERMINAL'
+                      AND typeof(a.updated_at_ms) <> 'integer'
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM assist_quick_fill f
+                    WHERE f.intent_id = p.intent_id
+                      AND f.leg IN ('entry', 'limit')
+                      AND typeof(f.event_ts_ms) <> 'integer'
+                )
+                AND (
+                    SELECT MAX(v) FROM (
+                        SELECT a.updated_at_ms AS v
+                        FROM assist_quick_attempt a
+                        WHERE a.intent_id = p.intent_id
+                          AND a.leg IN ('entry', 'limit')
+                          AND a.state = 'TERMINAL'
+                          AND typeof(a.updated_at_ms) = 'integer'
+                        UNION ALL
+                        SELECT f.event_ts_ms AS v
+                        FROM assist_quick_fill f
+                        WHERE f.intent_id = p.intent_id
+                          AND f.leg IN ('entry', 'limit')
+                          AND typeof(f.event_ts_ms) = 'integer'
+                    )
+                ) IS NOT NULL
+                AND (
+                    SELECT MAX(v) FROM (
+                        SELECT a.updated_at_ms AS v
+                        FROM assist_quick_attempt a
+                        WHERE a.intent_id = p.intent_id
+                          AND a.leg IN ('entry', 'limit')
+                          AND a.state = 'TERMINAL'
+                          AND typeof(a.updated_at_ms) = 'integer'
+                        UNION ALL
+                        SELECT f.event_ts_ms AS v
+                        FROM assist_quick_fill f
+                        WHERE f.intent_id = p.intent_id
+                          AND f.leg IN ('entry', 'limit')
+                          AND typeof(f.event_ts_ms) = 'integer'
+                    )
+                ) < ?
+            )
+        )
     )
 )
 SELECT
@@ -668,7 +754,9 @@ SELECT
     COALESCE(a.n_entry, 0),
     COALESCE(a.n_entry_terminal, 0),
     COALESCE(f.n_fills, 0),
-    f.entry_qtys
+    f.entry_qtys,
+    a.entry_terminal_ms,
+    f.entry_fill_ms
 FROM candidate c
 LEFT JOIN (
     SELECT intent_id,
@@ -685,7 +773,12 @@ LEFT JOIN (
                    WHEN leg IN ('entry', 'limit') AND state = 'TERMINAL' THEN 1
                    ELSE 0
                END
-           ) AS n_entry_terminal
+           ) AS n_entry_terminal,
+           MAX(
+               CASE
+                   WHEN leg IN ('entry', 'limit') AND state = 'TERMINAL' THEN updated_at_ms
+               END
+           ) AS entry_terminal_ms
     FROM assist_quick_attempt
     WHERE intent_id IN (SELECT intent_id FROM candidate)
     GROUP BY intent_id
@@ -696,7 +789,8 @@ LEFT JOIN (
            group_concat(
                CASE WHEN leg IN ('entry', 'limit') THEN qty_signed END,
                char(31)
-           ) AS entry_qtys
+           ) AS entry_qtys,
+           MAX(CASE WHEN leg IN ('entry', 'limit') THEN event_ts_ms END) AS entry_fill_ms
     FROM assist_quick_fill
     WHERE intent_id IN (SELECT intent_id FROM candidate)
     GROUP BY intent_id
@@ -709,6 +803,7 @@ def _counted_plan(
     *,
     now_ms: int,
     ttl_s: int | None,
+    snap_ms: int | None = None,
 ) -> tuple[bool, bool, tuple[Decimal, Decimal, int] | None] | None:
     """(count risk, count algo, amounts). Amounts are None when the plan does not count.
 
@@ -718,12 +813,46 @@ def _counted_plan(
     take = _take_from_facts(plan, now_ms=now_ms, ttl_s=ttl_s)
     if take is None:
         return None
-    if not take[0] and not take[1]:
+    window = False if snap_ms is None else _snapshot_window(plan, snap_ms)
+    if window is None:
+        return None
+    count_risk = take[0] or window
+    count_algo = take[1] or window
+    if not count_risk and not count_algo:
         return (False, False, None)
     amounts = _plan_amounts(plan)
     if amounts is None:
         return None
-    return (take[0], take[1], amounts)
+    return (count_risk, count_algo, amounts)
+
+
+def _snapshot_window(plan: Any, snap_ms: int) -> bool | None:
+    """True when a terminal filled entry should still count after ``snap_ms``.
+
+    None when the entry facts cannot be read. A missing or unusable time counts.
+    """
+    n_entry = _parse_count(_at(plan, 8))
+    n_entry_terminal = _parse_count(_at(plan, 9))
+    entry_qty = _entry_qty(_at(plan, 11))
+    if n_entry is None or n_entry_terminal is None or entry_qty is None:
+        return None
+    if entry_qty <= 0 or n_entry == 0 or n_entry != n_entry_terminal:
+        return False
+    attempt_raw = _at(plan, 12)
+    fill_raw = _at(plan, 13)
+    # A terminal filled entry with either time missing cannot be proved old.
+    if attempt_raw is None or fill_raw is None:
+        return True
+    latest: int | None = None
+    for raw in (attempt_raw, fill_raw):
+        parsed = _parse_int(raw)
+        if parsed is None:
+            return True
+        if latest is None or parsed > latest:
+            latest = parsed
+    if latest is None:
+        return True
+    return latest >= snap_ms
 
 
 def _take_from_facts(

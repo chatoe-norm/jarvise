@@ -2157,6 +2157,7 @@ def _confirm_guards_entry(
         return "expired"
     if not analysis_is_fresh(analysis, now_ms=now_ms_value):
         return "stale_analysis"
+    exchange_snap_ms = now_ms_value
     try:
         positions = trade.position_risk()
     except Exception as exc:  # noqa: BLE001
@@ -2309,6 +2310,7 @@ def _confirm_guards_entry(
             algo_slots=slots,
             symbol=symbol,
             side=side,
+            snap_ms=exchange_snap_ms,
         )
     # Persist resized confirm fields before run_entry_sequence reads preview["qty"].
     # Keep card entry for signal-drift analytics; confirm_entry is the live mark used to size.

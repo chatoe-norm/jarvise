@@ -181,6 +181,7 @@ def _snap(sized: SizedSignal | None = None) -> AdmissionSnap:
         algo_slots=1,
         symbol=signal.symbol,
         side=signal.side,
+        snap_ms=NOW,
     )
 
 
@@ -1237,6 +1238,305 @@ def test_thousands_of_finished_plans_stay_fast(tmp_path: Path) -> None:
         assert first.risk_usdt == second.risk_usdt == Decimal("10")
         assert first.algo_slots == second.algo_slots == 4
         assert elapsed < 1.0
+        started = time.perf_counter()
+        windowed = quick_inflight(conn, "demo", fp, NOW, snap_ms=NOW)
+        window_elapsed = time.perf_counter() - started
+        assert windowed is not None
+        assert windowed.risk_usdt == Decimal("10")
+        assert windowed.algo_slots == 4
+        assert window_elapsed < 1.0
+    finally:
+        conn.close()
+
+
+def _terminal_fill(
+    conn: sqlite3.Connection,
+    fp: str,
+    intent_id: str,
+    *,
+    when: int,
+    trade_id: int,
+) -> None:
+    with transaction(conn):
+        insert_plan_in_tx(
+            conn,
+            intent_id=intent_id,
+            venue="demo",
+            account_fp=fp,
+            symbol="ETHUSDT",
+            side="long",
+            planned_qty="1",
+            planned_risk_u="3",
+            planned_margin="0",
+            planned_algo_slots=0,
+            unit_usdt="10",
+            generation_start_trade_id=0,
+            now_ms=when,
+        )
+    _attempt(
+        conn,
+        attempt_id=f"a-{intent_id}",
+        intent_id=intent_id,
+        fp=fp,
+        leg="entry",
+        state="TERMINAL",
+        outcome="FILLED",
+        updated_at_ms=when,
+    )
+    _fill(conn, fp=fp, intent_id=intent_id, trade_id=trade_id, qty="1", event_ts_ms=when)
+    conn.commit()
+
+
+def _release_hold(
+    conn: sqlite3.Connection,
+    fp: str,
+    *,
+    when: int,
+    reason: str,
+    source_id: str = "main-1",
+) -> None:
+    _hold(
+        conn,
+        venue="demo",
+        account_fp=fp,
+        source_id=source_id,
+        created_at_ms=when,
+        risk="30",
+        margin="0",
+        algo=0,
+    )
+    conn.execute(
+        """
+        UPDATE assist_shared_reservation
+        SET released_at_ms = ?, release_reason = ?
+        WHERE source_id = ?
+        """,
+        (when, reason, source_id),
+    )
+    conn.commit()
+
+
+def test_recheck_counts_a_quick_fill_inside_the_snapshot_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    conn = open_db(tmp_path / "quick-at.db")
+    try:
+        _mode(conn, "enforced")
+        fp = arm(conn, venue="demo").account_fp
+        assert isinstance(fp, str)
+        _terminal_fill(conn, fp, "filled-at", when=NOW, trade_id=11)
+        refused = reserve_main_entry(conn, intent_id="main-at", snap=_snap(), now_ms=NOW)
+        assert refused.ok is False and refused.reason == "risk_cap"
+    finally:
+        conn.close()
+
+    older = open_db(tmp_path / "quick-before.db")
+    try:
+        _mode(older, "enforced")
+        fp = arm(older, venue="demo").account_fp
+        assert isinstance(fp, str)
+        _terminal_fill(older, fp, "filled-before", when=NOW - 1, trade_id=12)
+        passed = reserve_main_entry(older, intent_id="main-before", snap=_snap(), now_ms=NOW)
+        assert passed.ok is True
+    finally:
+        older.close()
+
+
+def test_recheck_counts_a_main_done_release_inside_the_snapshot_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    at_snap = open_db(tmp_path / "main-at.db")
+    try:
+        _mode(at_snap, "enforced")
+        fp = arm(at_snap, venue="demo").account_fp
+        assert isinstance(fp, str)
+        _release_hold(at_snap, fp, when=NOW, reason="done")
+        refused = reserve_main_entry(at_snap, intent_id="main-new", snap=_snap(), now_ms=NOW)
+        assert refused.ok is False and refused.reason == "risk_cap"
+    finally:
+        at_snap.close()
+
+    before = open_db(tmp_path / "main-before.db")
+    try:
+        _mode(before, "enforced")
+        fp = arm(before, venue="demo").account_fp
+        assert isinstance(fp, str)
+        _release_hold(before, fp, when=NOW - 1, reason="done")
+        passed = reserve_main_entry(before, intent_id="main-new", snap=_snap(), now_ms=NOW)
+        assert passed.ok is True
+    finally:
+        before.close()
+
+    failed = open_db(tmp_path / "main-failed.db")
+    try:
+        _mode(failed, "enforced")
+        fp = arm(failed, venue="demo").account_fp
+        assert isinstance(fp, str)
+        _release_hold(failed, fp, when=NOW, reason="failed")
+        passed = reserve_main_entry(failed, intent_id="main-new", snap=_snap(), now_ms=NOW)
+        assert passed.ok is True
+    finally:
+        failed.close()
+
+
+def test_quick_counts_a_main_done_release_inside_the_snapshot_window(tmp_path: Path) -> None:
+    wall = 1_000_000
+    settings = replace(
+        build_ledger_settings(),
+        shared_admission="enforced",
+        account_risk_cap_u=Decimal("2"),
+        main_headroom_risk_u=0,
+        main_headroom_algo=0,
+        algo_headroom=0,
+        algo_cap=50,
+    )
+    at_conn, at_fp = _account(tmp_path, "q-at.db", venue="demo")
+    try:
+        _hold(
+            at_conn,
+            venue="demo",
+            account_fp=at_fp,
+            source_id="main-1",
+            created_at_ms=wall,
+            risk="2",
+            margin="0",
+            algo=0,
+        )
+        at_conn.execute(
+            """
+            UPDATE assist_shared_reservation
+            SET released_at_ms = ?, release_reason = 'done'
+            WHERE source_id = 'main-1'
+            """,
+            (wall,),
+        )
+        at_conn.commit()
+        refused = _admit(
+            at_conn,
+            ExchangeBook(),
+            at_fp,
+            venue="demo",
+            proposal=_proposal(risk="1"),
+            settings=settings,
+            wall=wall,
+        )
+        assert refused.reason == "account_cap"
+    finally:
+        at_conn.close()
+
+    before_conn, before_fp = _account(tmp_path, "q-before.db", venue="demo")
+    try:
+        _hold(
+            before_conn,
+            venue="demo",
+            account_fp=before_fp,
+            source_id="main-1",
+            created_at_ms=wall - 1,
+            risk="2",
+            margin="0",
+            algo=0,
+        )
+        before_conn.execute(
+            """
+            UPDATE assist_shared_reservation
+            SET released_at_ms = ?, release_reason = 'done'
+            WHERE source_id = 'main-1'
+            """,
+            (wall - 1,),
+        )
+        before_conn.commit()
+        assert _admit(
+            before_conn,
+            ExchangeBook(),
+            before_fp,
+            venue="demo",
+            proposal=_proposal(risk="1"),
+            settings=settings,
+            wall=wall,
+        ).ok
+    finally:
+        before_conn.close()
+
+    failed_conn, failed_fp = _account(tmp_path, "q-failed.db", venue="demo")
+    try:
+        _hold(
+            failed_conn,
+            venue="demo",
+            account_fp=failed_fp,
+            source_id="main-1",
+            created_at_ms=wall,
+            risk="2",
+            margin="0",
+            algo=0,
+        )
+        failed_conn.execute(
+            """
+            UPDATE assist_shared_reservation
+            SET released_at_ms = ?, release_reason = 'failed'
+            WHERE source_id = 'main-1'
+            """,
+            (wall,),
+        )
+        failed_conn.commit()
+        assert _admit(
+            failed_conn,
+            ExchangeBook(),
+            failed_fp,
+            venue="demo",
+            proposal=_proposal(risk="1"),
+            settings=settings,
+            wall=wall,
+        ).ok
+    finally:
+        failed_conn.close()
+
+
+def test_unreliable_terminal_time_still_counts_after_the_snapshot(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "text-time.db")
+    try:
+        fp = "fp-text-time"
+        with transaction(conn):
+            insert_plan_in_tx(
+                conn,
+                intent_id="bad-time",
+                venue="demo",
+                account_fp=fp,
+                symbol="ETHUSDT",
+                side="long",
+                planned_qty="1",
+                planned_risk_u="3",
+                planned_margin="0",
+                planned_algo_slots=0,
+                unit_usdt="10",
+                generation_start_trade_id=0,
+                now_ms=1,
+            )
+        conn.execute(
+            """
+            INSERT INTO assist_quick_attempt (
+                attempt_id, intent_id, venue, account_fp, symbol, leg,
+                client_order_id, state, terminal_outcome, created_at_ms, updated_at_ms
+            ) VALUES ('a-bad', 'bad-time', 'demo', ?, 'ETHUSDT', 'entry', 'cid-bad',
+                      'TERMINAL', 'FILLED', 1, 'later')
+            """,
+            (fp,),
+        )
+        conn.execute(
+            """
+            INSERT INTO assist_quick_fill (
+                venue, account_fp, symbol, trade_id, order_id, qty_signed,
+                event_ts_ms, intent_id, leg, first_seen_at_ms
+            ) VALUES ('demo', ?, 'ETHUSDT', 77, 'ord-77', '1', 'later', 'bad-time', 'entry', 1)
+            """,
+            (fp,),
+        )
+        conn.commit()
+        counted = quick_inflight(conn, "demo", fp, NOW, snap_ms=NOW + 10**12)
+        quiet = quick_inflight(conn, "demo", fp, NOW)
+        assert counted is not None and counted.risk_usdt == Decimal("30")
+        assert quiet is not None and quiet.risk_usdt == Decimal("0")
     finally:
         conn.close()
 
@@ -1405,6 +1705,7 @@ def test_main_reserve_and_quick_admit_cannot_both_pass(
         algo_slots=1,
         symbol="DOGEUSDT",
         side="short",
+        snap_ms=NOW,
     )
     settings = replace(
         build_ledger_settings(),
