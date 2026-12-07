@@ -370,11 +370,54 @@ def test_int_settings_match_the_inert_registry() -> None:
         "quick_algo_headroom",
         "quick_ledger_plan_no_attempt_ttl_s",
         "shared_reservation_ttl_s",
+        "venue_window_hold_alert_min",
     }
+    assert _INT_SETTINGS["venue_window_hold_alert_min"] == (30, 5, 180)
     for key, (default, low, high) in _INT_SETTINGS.items():
         item = registry[key]
         assert item.kind == "int"
         assert (item.default, item.minimum, item.maximum) == (default, low, high)
+
+
+def test_window_hold_alert_ms_uses_the_setting_or_the_default(tmp_path: Path) -> None:
+    from jarvise_assist.shared_admission import _INT_SETTINGS, window_hold_alert_ms
+
+    default, low, high = _INT_SETTINGS["venue_window_hold_alert_min"]
+    assert (default, low, high) == (30, 5, 180)
+    conn = open_db(tmp_path / "hold-alert.db")
+    try:
+        assert window_hold_alert_ms(conn) == default * 60_000
+
+        def _store(raw: str) -> None:
+            conn.execute(
+                """
+                INSERT INTO assist_quick_inert_setting (key, value, source, updated_at_ms)
+                VALUES ('venue_window_hold_alert_min', ?, 'test', 1)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (raw,),
+            )
+            conn.commit()
+
+        for raw, minutes in (
+            ("5", low),
+            ("180", high),
+            ("30", default),
+            ("nope", default),
+            ("4", default),
+            ("181", default),
+            ("", default),
+        ):
+            _store(raw)
+            assert window_hold_alert_ms(conn) == minutes * 60_000, raw
+    finally:
+        conn.close()
+
+    class _Unread:
+        def execute(self, *_args: object, **_kwargs: object) -> None:
+            raise sqlite3.OperationalError("unreadable")
+
+    assert window_hold_alert_ms(_Unread()) == default * 60_000  # type: ignore[arg-type]
 
 
 def test_unreadable_mode_fails_closed_while_observe_is_stored(

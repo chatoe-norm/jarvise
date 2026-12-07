@@ -10,7 +10,7 @@ no key is closed.
 Signed GET reads are never gated. A write is protective only on a futures
 cancel (DELETE of order, algoOrder, batchOrders, or allOpenOrders) or a
 POST to a futures order or algoOrder endpoint whose ``reduceOnly`` or
-``closePosition`` is bool True or the string ``true`` (any case). A
+``closePosition`` is bool True or the exact string ``true``. A
 batchOrders POST is protective only when every member is. Anything else,
 including leverage, margin, position mode, spot, and unknown paths, is
 risk-adding.

@@ -483,6 +483,18 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
             "A non-terminal intent keeps counting. Readers never delete the row."
         ),
     ),
+    InertSetting(
+        key="venue_window_hold_alert_min",
+        alias="vwhold",
+        default=30,
+        minimum=5,
+        maximum=180,
+        help=(
+            "Minutes between repeat owner alerts while recovery holds a stop "
+            "because the venue window is blocked. A missing or garbled value "
+            "uses the default. Alert only: no order, and the 2 hour stale report stays."
+        ),
+    ),
 )
 
 

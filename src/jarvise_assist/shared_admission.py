@@ -65,7 +65,11 @@ _INT_SETTINGS: dict[str, tuple[int, int, int]] = {
     "quick_algo_headroom": (5, 1, 50),
     "quick_ledger_plan_no_attempt_ttl_s": (900, 60, 86400),
     "shared_reservation_ttl_s": (600, 60, 3600),
+    "venue_window_hold_alert_min": (30, 5, 180),
 }
+
+# Minutes to milliseconds. Unit conversion, not a policy threshold.
+_MS_PER_MIN = 60_000
 
 _READ_ERROR = object()
 
@@ -179,6 +183,19 @@ def read_int_setting(conn: sqlite3.Connection, key: str) -> int | None:
     if value < low or value > high:
         return None
     return value
+
+
+def window_hold_alert_ms(conn: sqlite3.Connection) -> int:
+    """Milliseconds between repeat venue-window hold alerts. Alert timing only.
+
+    A missing row uses the registry default. A garbled, out-of-range, or
+    unreadable row uses that default too. This never places or cancels an order.
+    """
+    default_min, _low, _high = _INT_SETTINGS["venue_window_hold_alert_min"]
+    minutes = read_int_setting(conn, "venue_window_hold_alert_min")
+    if minutes is None:
+        minutes = default_min
+    return minutes * _MS_PER_MIN
 
 
 def account_fingerprint(conn: sqlite3.Connection, venue: str) -> str | None:
