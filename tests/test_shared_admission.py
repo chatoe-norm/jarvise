@@ -2380,6 +2380,121 @@ def test_release_selects_first_and_writes_only_a_held_row(
         noisy.close()
 
 
+def test_reserve_rolls_back_when_its_commit_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+
+    class _CommitRaises:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+            self.inserts = 0
+
+        @property
+        def in_transaction(self) -> bool:
+            return self._inner.in_transaction
+
+        def execute(self, sql: str, *args: object, **kwargs: object) -> sqlite3.Cursor:
+            if "INSERT INTO assist_shared_reservation" in str(sql):
+                self.inserts += 1
+            return self._inner.execute(sql, *args, **kwargs)  # type: ignore[arg-type]
+
+        def commit(self) -> None:
+            raise sqlite3.OperationalError("commit secret")
+
+        def rollback(self) -> None:
+            self._inner.rollback()
+
+    conn = open_db(tmp_path / "commit-fails.db")
+    try:
+        _mode(conn, "enforced")
+        fp = arm(conn, venue="demo").account_fp
+        assert isinstance(fp, str)
+        assert conn.in_transaction is False
+        proxy = _CommitRaises(conn)
+        outcome = reserve_main_entry(
+            proxy,  # type: ignore[arg-type]
+            intent_id="new-commit",
+            snap=_snap(),
+            now_ms=NOW,
+            mode="enforced",
+        )
+        assert outcome.ok is False and outcome.reason == "shared_unavailable"
+        assert proxy.inserts == 1
+        assert proxy.in_transaction is False
+        stored = conn.execute("SELECT COUNT(*) FROM assist_shared_reservation").fetchone()
+        assert stored is not None and stored[0] == 0
+    finally:
+        conn.close()
+
+
+def test_release_rolls_back_only_a_transaction_it_opened(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    class _CommitRaises:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+            self.rollbacks = 0
+
+        @property
+        def in_transaction(self) -> bool:
+            return self._inner.in_transaction
+
+        def execute(self, sql: str, *args: object, **kwargs: object) -> sqlite3.Cursor:
+            return self._inner.execute(sql, *args, **kwargs)  # type: ignore[arg-type]
+
+        def commit(self) -> None:
+            raise sqlite3.OperationalError("commit secret")
+
+        def rollback(self) -> None:
+            self.rollbacks += 1
+            self._inner.rollback()
+
+    caller = open_db(tmp_path / "caller-pending.db")
+    try:
+        _hold(caller, venue="demo", account_fp="fp", source_id="held", created_at_ms=NOW)
+        caller.execute("BEGIN")
+        caller.execute(
+            """
+            INSERT INTO assist_shared_reservation (
+                venue, account_fp, source, source_id, symbol, side,
+                risk_usdt, margin_usdt, algo_slots, created_at_ms
+            ) VALUES ('demo', 'fp', 'main', 'pending-write', 'ETHUSDT', 'long', '1', '1', 1, ?)
+            """,
+            (NOW,),
+        )
+        proxy = _CommitRaises(caller)
+        caplog.set_level("WARNING")
+        release_main_reservation(proxy, source_id="held", reason="done", now_ms=NOW)  # type: ignore[arg-type]
+        assert proxy.rollbacks == 0
+        assert caller.in_transaction is True
+        pending = caller.execute(
+            "SELECT 1 FROM assist_shared_reservation WHERE source_id = 'pending-write'"
+        ).fetchone()
+        assert pending is not None
+        assert "OperationalError" in caplog.text
+        assert "commit secret" not in caplog.text
+        caller.rollback()
+    finally:
+        caller.close()
+
+    opened = open_db(tmp_path / "opened-release.db")
+    try:
+        _hold(opened, venue="demo", account_fp="fp", source_id="held", created_at_ms=NOW)
+        assert opened.in_transaction is False
+        proxy = _CommitRaises(opened)
+        caplog.clear()
+        release_main_reservation(proxy, source_id="held", reason="done", now_ms=NOW)  # type: ignore[arg-type]
+        assert proxy.rollbacks == 1
+        assert opened.in_transaction is False
+        row = opened.execute(
+            "SELECT released_at_ms FROM assist_shared_reservation WHERE source_id = 'held'"
+        ).fetchone()
+        assert row is not None and row["released_at_ms"] is None
+        assert "OperationalError" in caplog.text
+        assert "commit secret" not in caplog.text
+    finally:
+        opened.close()
+
+
 def _booked(snap: AdmissionSnap) -> AdmissionSnap:
     return replace(snap, exchange_count=1, exchange_risk_usdt=Decimal("0.01"))
 

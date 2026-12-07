@@ -361,7 +361,8 @@ def reserve_main_entry(
 
     ``mode`` is the confirm's already-read mode. A missing or unknown value
     reads the row. One ``BEGIN IMMEDIATE``. No network inside it. A database
-    error refuses and does not retry.
+    error refuses and does not retry. A failed commit is rolled back, so the
+    insert is not left pending.
     """
     chosen = mode if mode in _MODES else admission_mode(conn)
     if chosen != ENFORCED:
@@ -383,6 +384,7 @@ def reserve_main_entry(
     except _Refuse as exc:
         return ReserveOutcome(False, exc.reason)
     except sqlite3.Error:
+        _rollback_quietly(conn)
         return ReserveOutcome(False, REASON_UNAVAILABLE)
     finally:
         if previous is not None:
@@ -403,6 +405,7 @@ def release_main_reservation(
     """Release one held Main row in either mode. No held row does no write.
 
     A database error is logged by class name and leaves the row held.
+    The rollback runs only when this function opened the transaction.
     """
     opened = not conn.in_transaction
     try:
@@ -427,7 +430,8 @@ def release_main_reservation(
         )
         conn.commit()
     except Exception as exc:  # noqa: BLE001 — release must not raise
-        _rollback_quietly(conn)
+        if opened:
+            _rollback_quietly(conn)
         logger.warning("shared reservation release failed type=%s", type(exc).__name__)
 
 
