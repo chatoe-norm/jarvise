@@ -8,7 +8,14 @@ from typing import Annotated
 import typer
 
 from jarvise.charts import analytics_db_path
-from jarvise_assist.venue_window import combine_states, set_window_state, show_window
+from jarvise_assist.venue_window import (
+    read_db_window,
+    read_redis_mirror,
+    set_window_state,
+    show_window,
+    window_labels,
+    window_set_rejection,
+)
 from jarvise_ingest.db import open_db
 
 venue_window_app = typer.Typer(
@@ -38,6 +45,10 @@ def venue_window_set(
     reason: Annotated[str, typer.Option("--reason", help="Audit reason. Not a secret.")],
 ) -> None:
     """Write the window row and audit row, then the Redis mirror once. No retry."""
+    rejection = window_set_rejection(state, confirm, reason)
+    if rejection is not None:
+        typer.echo(rejection, err=True)
+        raise typer.Exit(code=2)
     conn = open_db(analytics_db_path())
     try:
         outcome = set_window_state(
@@ -52,9 +63,8 @@ def venue_window_set(
     if not outcome.wrote:
         typer.echo(outcome.message, err=True)
         raise typer.Exit(code=2)
-    redis_state = state if outcome.redis == "ok" else "freeze_new"
-    effective = combine_states(state, redis_state)
-    typer.echo(f"db: {state}")
+    db_label, _, effective = window_labels(read_db_window(), read_redis_mirror())
+    typer.echo(f"db: {db_label}")
     typer.echo("audit: written")
     typer.echo(f"redis: {outcome.redis}")
     typer.echo(f"effective: {effective}")

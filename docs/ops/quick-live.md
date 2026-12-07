@@ -49,14 +49,15 @@ Order from the spec: dry-run soak (Main stays live) → if (a), the window and r
 
 Length `quick_testnet_window_min` (default 90, range 30–180). Window states (spec §4.2 (a), plan v6.1 final, with D2 option A where the spec differs): `closed → freeze_new → blocked → closed`. Stored in the DB and mirrored in Redis. Order the states `closed < freeze_new < blocked` and use `effective_state = max(DB state, Redis state)`. The DB row is authoritative.
 
-Store rules (approved option A, not the spec sentence that any unreadable store is `blocked`):
+Store rules (approved option A, plus H-C option 1 for a missing file or table):
 
-- DB missing row, or Redis readable and missing key: that side is `closed`. A fresh database is `closed`.
+- Window table present and no row, or Redis readable and missing key: that side is `closed`. A migrated database with no window row is `closed`.
+- A missing database file or a missing window table: the DB side is `blocked`. `show` prints `db: unreadable` and `effective: blocked`.
 - `REDIS_URL` unset, a Redis GET failure, or an unknown Redis value: the Redis side is `freeze_new`.
 - DB unreadable, or a DB value that is not one of the three states: the DB side is `blocked`.
 
 - effective `closed`: normal operation. Main matches today's requests, order, results, and copy.
-- effective `freeze_new`: **new exposure is refused**, but protective and exit writes stay allowed. Protective means an HTTP DELETE (order, algo order, or batch cancel) or an order with `reduceOnly` or `closePosition` true, classified from the request at the signing point. `freeze_new` is not a blanket block. An entry that fills during the drain can still get its stop.
+- effective `freeze_new`: **new exposure is refused**, but protective and exit writes stay allowed. Protective means an HTTP DELETE of a futures order, algo order, batch cancel, or all-open-orders cancel, or a POST to a futures order or algo-order endpoint whose `reduceOnly` or `closePosition` is true (the string `true` in any case, or boolean true). A batch order is protective only when every member is. Leverage, margin, position mode, spot, and any other path stay risk-adding even if they carry those flags. `freeze_new` is not a blanket block. An entry that fills during the drain can still get its stop.
 - effective `blocked`: every signed write is refused except the allow-list. Signed GET reads are never gated. Spot `resolve_trade_auth` returns no credentials unless the effective state is `closed`.
 
 M-2 (§13d) is approved and the gate is in the shared futures client and the spot auth path. Option (a) still cannot run: the other preconditions below are not done, and this page does not open a window. The window is time-boxed and does not restore the live key by itself. It keeps Main blocked until the post-window checklist is signed.
@@ -78,11 +79,11 @@ jarvise assist venue-window set freeze_new --confirm venue-window:freeze_new --r
 jarvise assist venue-window set blocked --confirm venue-window:blocked --reason "key swap"
 ```
 
-`set` writes the DB row and an append-only audit row in one transaction, then one Redis `SET` of `jarvise:venue_window`. If that Redis write fails, the command reports `redis: failed` or `redis: unset` and stops. There is no retry. The DB row stays, and the effective state follows the store rules above (`REDIS_URL` unset or a failed mirror read counts as `freeze_new`). `show` is read-only: DB, Redis, and effective.
+`set` checks the state, confirm, and reason before it opens the database. It then writes the DB row and an append-only audit row in one transaction, then one Redis `SET` of `jarvise:venue_window`. If that Redis write fails, the command reports `redis: failed` or `redis: unset` and stops. There is no retry. The DB row stays. The printed effective state is a fresh read of both stores after the write, using the store rules above (`REDIS_URL` unset or a failed mirror read counts as `freeze_new`). `show` is read-only and uses the same labels: DB, Redis, and effective.
 
 | Setting | Default | Range | What it is |
 |---|---|---|---|
-| `JARVISE_VENUE_WINDOW_READ_TIMEOUT_S` | 3 | 0.2–30 | Redis socket timeout and SQLite busy wait for the window read. No cache. An invalid or out-of-range value uses 3 and logs a warning without the value. |
+| `JARVISE_VENUE_WINDOW_READ_TIMEOUT_S` | 3 | 0.2–30 | Redis socket timeout and SQLite busy wait for the window read. No cache. An invalid, non-finite, or out-of-range value uses 3 and logs a warning without the value. Jobs and web forward it. |
 
 ### 2b. Waiver (option (b))
 
@@ -167,7 +168,7 @@ The exempt set is read after the exchange open-algo list. `_orphan_cancel_after_
 
 `off` still reads the `assist_quick_inert_setting` row (one SELECT). It does not read `assist_quick_attempt` or `assist_quick_order_ref`. Those sweeps then cancel every `jv-` algo id.
 
-A database without the migration 52 Quick tables fail-closes these Main `jv-` sweeps. The failure is logged with the exception class name only. The deployed database is at migration 53. Migration 53 adds the venue-window tables only. A missing window row is `closed`.
+A database without the migration 52 Quick tables fail-closes these Main `jv-` sweeps. The failure is logged with the exception class name only. The deployed database is at migration 53. Migration 53 adds the venue-window tables only. A missing window row is `closed`. A missing database file or a missing window table is `blocked`.
 
 After a failed read, the close-triggered sweeps (the flat-check and the watch orphan cancel) are one-shot. The next Main pre-market sweep on that symbol is the retry. The flat site already sends its leftover notice.
 
@@ -202,5 +203,6 @@ After each merge, the existing read-only post-deploy check stays. It does not fl
 
 - [ ] Deploy head matches the merge. Confirm with a read-only `git log -1` on the host. Do not print `.env`.
 - [ ] `GET /healthz` is ok and `paper_only` is true. `JARVISE_LIVE_TRADING` is still off. `JARVISE_QUICK_EXECUTE` is still off.
+- [ ] Before enabling the venue window, and again after deploy, `jarvise assist venue-window show` on jobs and on web reports Redis readable (not `unset`).
 - [ ] No Quick trade-write traffic was introduced by the docs deploy. This PR changes no code.
 - [ ] Do not edit VPS `.env` unless Chana has just approved that specific change.

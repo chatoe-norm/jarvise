@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import sqlite3
@@ -13,8 +14,19 @@ import pytest
 from typer.testing import CliRunner
 
 from jarvise.cli import app
-from jarvise_assist.execute import BinanceTradeClient, VenueWindowRefused, run_exec_recovery
-from jarvise_assist.store import finish_exec_intent, insert_exec_intent, upsert_watch_position
+from jarvise_assist.execute import (
+    BinanceTradeClient,
+    ExecResult,
+    VenueWindowRefused,
+    run_entry_sequence,
+    run_exec_recovery,
+)
+from jarvise_assist.store import (
+    finish_exec_intent,
+    insert_exec_intent,
+    reset_watch_position,
+    upsert_watch_position,
+)
 from jarvise_assist.venue_window import (
     READ_TIMEOUT_DEFAULT_S,
     READ_TIMEOUT_ENV,
@@ -28,6 +40,7 @@ from jarvise_assist.venue_window import (
     credential_era,
     db_contribution,
     effective_window_state,
+    format_show,
     gate_signed_write,
     probe_allow,
     read_timeout_s,
@@ -35,6 +48,7 @@ from jarvise_assist.venue_window import (
     row_in_scope,
     set_window_state,
     show_window,
+    window_labels,
 )
 from jarvise_assist.watch import _cleanup_exec_linked_quick_jv
 from jarvise_exchange.binance_spot import BinanceAuth
@@ -216,6 +230,10 @@ def test_read_timeout_setting(monkeypatch: pytest.MonkeyPatch) -> None:
     assert read_timeout_s() == READ_TIMEOUT_DEFAULT_S
     monkeypatch.setenv(READ_TIMEOUT_ENV, "nope")
     assert read_timeout_s() == READ_TIMEOUT_DEFAULT_S
+    monkeypatch.setenv(READ_TIMEOUT_ENV, "nan")
+    assert read_timeout_s() == READ_TIMEOUT_DEFAULT_S
+    monkeypatch.setenv(READ_TIMEOUT_ENV, "inf")
+    assert read_timeout_s() == READ_TIMEOUT_DEFAULT_S
 
 
 @pytest.mark.parametrize("db_state", ["closed", "freeze_new", "blocked"])
@@ -238,13 +256,63 @@ def test_store_failure_rules() -> None:
 
 
 def test_classification() -> None:
-    assert classify_signed_write("GET", {"reduceOnly": "true"}) is None
-    assert classify_signed_write("DELETE", {"symbol": "BTCUSDT"}) == "protective"
-    assert classify_signed_write("POST", {"reduceOnly": "true"}) == "protective"
-    assert classify_signed_write("POST", {"closePosition": True}) == "protective"
-    assert classify_signed_write("POST", {"leverage": 5}) == "risk_adding"
-    assert classify_signed_write("POST", {"marginType": "ISOLATED"}) == "risk_adding"
-    assert classify_signed_write("PUT", {}) == "risk_adding"
+    order = "/fapi/v1/order"
+    algo = "/fapi/v1/algoOrder"
+    assert classify_signed_write("GET", order, {"reduceOnly": "true"}) is None
+    assert classify_signed_write("HEAD", order, {"reduceOnly": "TRUE"}) is None
+    assert classify_signed_write("DELETE", order, {"symbol": "BTCUSDT"}) == "protective"
+    assert classify_signed_write("DELETE", algo, {}) == "protective"
+    assert classify_signed_write("DELETE", "/fapi/v1/batchOrders", {}) == "protective"
+    assert classify_signed_write("DELETE", "/fapi/v1/allOpenOrders", {}) == "protective"
+    assert classify_signed_write("DELETE", "/fapi/v1/leverage", {"reduceOnly": "true"}) == "risk_adding"
+    assert classify_signed_write("DELETE", "/api/v3/order", {}) == "risk_adding"
+    assert classify_signed_write("POST", order, {"reduceOnly": "true"}) == "protective"
+    assert classify_signed_write("POST", order, {"reduceOnly": " TRUE "}) == "protective"
+    assert classify_signed_write("POST", order, {"closePosition": True}) == "protective"
+    assert classify_signed_write("POST", algo, {"closePosition": "true"}) == "protective"
+    assert classify_signed_write("POST", order, {"closePosition": "TRUE"}) == "protective"
+    assert classify_signed_write("POST", order, {"reduceOnly": "false"}) == "risk_adding"
+    assert classify_signed_write("POST", order, {"reduceOnly": "0"}) == "risk_adding"
+    assert classify_signed_write("POST", order, {"reduceOnly": "1"}) == "risk_adding"
+    assert classify_signed_write("POST", order, {"closePosition": "false"}) == "risk_adding"
+    assert classify_signed_write("POST", order, {"closePosition": False}) == "risk_adding"
+    assert classify_signed_write("POST", "/fapi/v1/leverage", {"reduceOnly": "true", "leverage": 5}) == (
+        "risk_adding"
+    )
+    assert classify_signed_write("POST", "/fapi/v1/marginType", {"closePosition": "true"}) == "risk_adding"
+    assert classify_signed_write("POST", "/fapi/v1/positionSide/dual", {"reduceOnly": True}) == "risk_adding"
+    assert classify_signed_write("POST", "/api/v3/order", {"reduceOnly": "true"}) == "risk_adding"
+    assert classify_signed_write("POST", "/fapi/v1/unknown", {"reduceOnly": "true"}) == "risk_adding"
+    assert classify_signed_write("PUT", order, {"reduceOnly": "true"}) == "risk_adding"
+    members = [{"reduceOnly": "true"}, {"closePosition": "TRUE"}]
+    assert classify_signed_write("POST", "/fapi/v1/batchOrders", {"batchOrders": members}) == "protective"
+    assert (
+        classify_signed_write(
+            "POST",
+            "/fapi/v1/batchOrders",
+            {"batchOrders": json.dumps(members)},
+        )
+        == "protective"
+    )
+    mixed = [{"reduceOnly": "true"}, {"side": "BUY"}]
+    assert (
+        classify_signed_write(
+            "POST",
+            "/fapi/v1/batchOrders",
+            {"batchOrders": mixed, "reduceOnly": "true"},
+        )
+        == "risk_adding"
+    )
+    assert (
+        classify_signed_write(
+            "POST",
+            "/fapi/v1/batchOrders",
+            {"batchOrders": "not-json", "closePosition": "true"},
+        )
+        == "risk_adding"
+    )
+    assert classify_signed_write("POST", "/fapi/v1/batchOrders", {"batchOrders": []}) == "risk_adding"
+    assert classify_signed_write("POST", f"{order}?recvWindow=5000", {"reduceOnly": "true"}) == "protective"
 
 
 def test_allow_list_is_pure() -> None:
@@ -313,8 +381,15 @@ def test_allow_list_is_pure() -> None:
     assert blocked_write_allowed(BlockedWrite(probe="quick-demo-probe-extra")) is False
 
 
+def _migrated_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> Path:
+    path = tmp_path / name
+    open_db(path).close()
+    _point_db(monkeypatch, path)
+    return path
+
+
 def test_closed_window_request_list_matches_today(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    _point_db(monkeypatch, tmp_path / "absent.db")
+    _migrated_db(tmp_path, monkeypatch, "empty.db")
     assert effective_window_state() == "closed"
     transport = _Rec()
     _exercise(_client(transport))
@@ -409,18 +484,19 @@ def test_blocked_refuses_every_signed_write(monkeypatch: pytest.MonkeyPatch, tmp
     assert (
         gate_signed_write(
             "POST",
+            "/fapi/v1/order",
             {"reduceOnly": "true"},
             allow=probe_allow(),
         )
         is None
     )
-    assert gate_signed_write("POST", {"reduceOnly": "true"}) == VENUE_WINDOW_MSG
+    assert gate_signed_write("POST", "/fapi/v1/order", {"reduceOnly": "true"}) == VENUE_WINDOW_MSG
 
 
 @pytest.mark.venue_window_redis
 def test_redis_unset_is_freeze_new(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("REDIS_URL", raising=False)
-    _point_db(monkeypatch, tmp_path / "absent.db")
+    _migrated_db(tmp_path, monkeypatch, "empty.db")
     assert effective_window_state() == "freeze_new"
     transport = _Rec()
     trade = _client(transport)
@@ -444,7 +520,7 @@ def test_redis_unset_is_freeze_new(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
 @pytest.mark.venue_window_redis
 def test_redis_get_failure_is_freeze_new(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:9/0")
-    _point_db(monkeypatch, tmp_path / "absent.db")
+    _migrated_db(tmp_path, monkeypatch, "empty.db")
 
     class _Down:
         def get(self, _key: str) -> str:
@@ -497,7 +573,7 @@ def test_spot_auth_refused_unless_closed(monkeypatch: pytest.MonkeyPatch, tmp_pa
     monkeypatch.delenv("BINANCE_TRADE_PRIVATE_KEY_PATH", raising=False)
     monkeypatch.setenv("BINANCE_TRADE_API_KEY", "spot-key")
     monkeypatch.setenv("BINANCE_TRADE_API_SECRET", "spot-secret")
-    _point_db(monkeypatch, tmp_path / "absent.db")
+    _migrated_db(tmp_path, monkeypatch, "empty.db")
     assert resolve_trade_auth() is not None
 
     path = tmp_path / "spot.db"
@@ -619,7 +695,7 @@ def _claimed(conn: sqlite3.Connection, intent_id: str) -> bool:
     return row is not None
 
 
-def test_recovery_keeps_untagged_legacy_on_live_and_testnet(
+def test_recovery_claims_untagged_legacy_only_on_live(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
@@ -628,6 +704,7 @@ def test_recovery_keeps_untagged_legacy_on_live_and_testnet(
         legacy = _intent(conn)
         conn.execute("DELETE FROM assist_main_venue_tag WHERE row_id = ?", (legacy,))
         conn.commit()
+        assert row_in_scope(conn, kind="exec_intent", row_id=legacy) is True
         out, _transport = _recover(conn, monkeypatch)
         assert out["claimed"] == 1
         assert _claimed(conn, legacy)
@@ -640,9 +717,10 @@ def test_recovery_keeps_untagged_legacy_on_live_and_testnet(
         legacy = _intent(conn)
         conn.execute("DELETE FROM assist_main_venue_tag WHERE row_id = ?", (legacy,))
         conn.commit()
+        assert row_in_scope(conn, kind="exec_intent", row_id=legacy) is False
         out, _transport = _recover(conn, monkeypatch)
-        assert out["claimed"] == 1
-        assert _claimed(conn, legacy)
+        assert out["claimed"] == 0
+        assert _claimed(conn, legacy) is False
     finally:
         conn.close()
 
@@ -842,3 +920,298 @@ def test_refusal_log_has_no_env(
         assert resolve_trade_auth() is None
     assert VENUE_WINDOW_MSG in caplog.text
     assert "secret-host" not in caplog.text
+
+
+def test_show_uses_shared_labels() -> None:
+    db = WindowRead(kind="ok", state="freeze_new", set_at_ms=1, set_by="cli", reason="drain")
+    redis = WindowRead(kind="ok", state="blocked")
+    db_label, redis_label, effective = window_labels(db, redis)
+    assert format_show(db, redis).splitlines()[:3] == [
+        f"db: {db_label}",
+        f"redis: {redis_label}",
+        f"effective: {effective}",
+    ]
+
+
+def test_missing_file_or_table_is_blocked(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    missing = tmp_path / "absent.db"
+    _point_db(monkeypatch, missing)
+    assert not missing.exists()
+    assert effective_window_state() == "blocked"
+    shown = show_window()
+    assert "db: unreadable" in shown
+    assert "effective: blocked" in shown
+    transport = _Rec()
+    with pytest.raises(VenueWindowRefused):
+        _client(transport).cancel_order(symbol="BTCUSDT", order_id=1)
+    assert transport.calls == []
+
+    path = tmp_path / "notable.db"
+    conn = open_db(path)
+    conn.execute("DROP TABLE assist_venue_window")
+    conn.commit()
+    conn.close()
+    _point_db(monkeypatch, path)
+    assert effective_window_state() == "blocked"
+    assert "db: unreadable" in show_window()
+
+
+def test_empty_window_table_is_closed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _migrated_db(tmp_path, monkeypatch, "empty-row.db")
+    assert effective_window_state() == "closed"
+    assert show_window().splitlines()[0] == "db: closed"
+    transport = _Rec()
+    _client(transport).cancel_order(symbol="BTCUSDT", order_id=1)
+    assert _paths(transport) == [("DELETE", "/fapi/v1/order")]
+
+
+def test_nonsqlite_db_error_stays_inside_the_request(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "boom.db"
+    path.write_bytes(b"x")
+    _point_db(monkeypatch, path)
+
+    def _boom(*_args: object, **_kwargs: object) -> sqlite3.Connection:
+        raise RuntimeError("db-secret")
+
+    monkeypatch.setattr("jarvise_assist.venue_window.sqlite3.connect", _boom)
+    transport = _Rec()
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(VenueWindowRefused, match=re.escape(VENUE_WINDOW_MSG)):
+            _client(transport).cancel_order(symbol="BTCUSDT", order_id=1)
+    assert transport.calls == []
+    assert "RuntimeError" in caplog.text
+    assert "db-secret" not in caplog.text
+
+
+@pytest.mark.venue_window_redis
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("blocked", "blocked"), ("freeze_new", "freeze_new"), ("garbage", "freeze_new")],
+)
+def test_redis_reader_uses_the_mirror_value(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, raw: str, expected: str
+) -> None:
+    _migrated_db(tmp_path, monkeypatch, "redis-value.db")
+    monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:9/0")
+
+    class _Mirror:
+        def get(self, _key: str) -> str:
+            return raw
+
+    monkeypatch.setattr("jarvise_assist.venue_window._redis_client", lambda _url: _Mirror())
+    assert effective_window_state() == expected
+
+
+def test_scope_skips_when_tag_or_era_read_fails(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    conn = open_db(tmp_path / "tag-down.db")
+    try:
+        intent_id = _intent(conn)
+        conn.execute("DROP TABLE assist_main_venue_tag")
+        conn.commit()
+        caplog.set_level(logging.WARNING)
+        assert row_in_scope(conn, kind="exec_intent", row_id=intent_id) is False
+        assert "OperationalError" in caplog.text
+        assert "assist_main_venue_tag" not in caplog.text
+        out, transport = _recover(conn, monkeypatch)
+        assert out["claimed"] == 0
+        assert transport.calls == []
+        assert _claimed(conn, intent_id) is False
+    finally:
+        conn.close()
+
+    conn = open_db(tmp_path / "era-down.db")
+    try:
+        intent_id = _intent(conn)
+
+        def _boom(_conn: sqlite3.Connection, _venue: str) -> int:
+            raise RuntimeError("era-secret")
+
+        monkeypatch.setattr("jarvise_assist.venue_window.credential_era", _boom)
+        caplog.clear()
+        assert row_in_scope(conn, kind="exec_intent", row_id=intent_id) is False
+        assert "RuntimeError" in caplog.text
+        assert "era-secret" not in caplog.text
+        out, transport = _recover(conn, monkeypatch)
+        assert out["claimed"] == 0
+        assert transport.calls == []
+        assert _claimed(conn, intent_id) is False
+    finally:
+        conn.close()
+
+
+def _watch_row(*, qty: float = 1.0, seen_ms: int = 5) -> dict[str, object]:
+    return {
+        "symbol": "DOGEUSDT",
+        "position_side": "BOTH",
+        "side": "short",
+        "entry": 0.08,
+        "qty": qty,
+        "in_universe": 1,
+        "signal_id": None,
+        "initial_stop": 0.09,
+        "initial_stop_source": "signal",
+        "entry_time_ms": 1,
+        "no_stop_latched": 0,
+        "last_seen_ms": seen_ms,
+        "closed_at_ms": None,
+    }
+
+
+def _watch_venue(conn: sqlite3.Connection) -> str | None:
+    row = conn.execute(
+        """
+        SELECT venue FROM assist_main_venue_tag
+        WHERE row_kind = 'watch_position' AND row_id = 'DOGEUSDT|BOTH'
+        """
+    ).fetchone()
+    return None if row is None else str(row["venue"])
+
+
+def test_watch_tag_follows_the_watch_generation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    conn = open_db(tmp_path / "watch-gen.db")
+    try:
+        upsert_watch_position(conn, _watch_row())
+        assert _watch_venue(conn) == "demo"
+        monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+        upsert_watch_position(conn, _watch_row(qty=2.0, seen_ms=9))
+        assert _watch_venue(conn) == "demo"
+        reset_watch_position(conn, "DOGEUSDT", "BOTH")
+        assert _watch_venue(conn) is None
+        upsert_watch_position(conn, _watch_row(qty=3.0, seen_ms=11))
+        assert _watch_venue(conn) == "live"
+    finally:
+        conn.close()
+
+
+def test_cli_rejects_before_creating_the_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    path = tmp_path / "never.db"
+    _point_db(monkeypatch, path)
+    calls = (
+        ["nope", "--confirm", "venue-window:nope", "--reason", "because"],
+        ["closed", "--confirm", "venue-window:blocked", "--reason", "because"],
+        ["closed", "--confirm", "venue-window:closed", "--reason", "   "],
+    )
+    for args in calls:
+        result = runner.invoke(app, ["assist", "venue-window", "set", *args])
+        assert result.exit_code == 2
+        assert not path.exists()
+
+
+@pytest.mark.venue_window_redis
+def test_cli_set_prints_the_reread_effective_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _migrated_db(tmp_path, monkeypatch, "reread.db")
+    monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:9/0")
+
+    class _Mirror:
+        def set(self, _key: str, _value: str) -> None:
+            raise RuntimeError("set failed")
+
+        def get(self, _key: str) -> str:
+            return "blocked"
+
+    monkeypatch.setattr("jarvise_assist.venue_window._redis_client", lambda _url: _Mirror())
+    result = runner.invoke(
+        app,
+        [
+            "assist",
+            "venue-window",
+            "set",
+            "closed",
+            "--confirm",
+            "venue-window:closed",
+            "--reason",
+            "checklist",
+        ],
+    )
+    assert result.exit_code == 1
+    assert "redis: failed" in result.stdout
+    assert "db: closed" in result.stdout
+    assert "effective: blocked" in result.stdout
+    assert "effective: freeze_new" not in result.stdout
+
+
+def test_blocked_after_fill_refuses_stop_once_and_leaves_the_intent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from tests.test_assist_execute import (
+        RecordingTransport,
+        _base_entry_handlers,
+        _entry_intent,
+        _flat_then_open,
+        _open_pos,
+    )
+    from tests.test_assist_execute import _client as exec_client
+
+    path = tmp_path / "after-fill.db"
+    conn = open_db(path)
+    _point_db(monkeypatch, path)
+    intent_id = _entry_intent(conn)
+    handlers = _base_entry_handlers()
+    handlers[("GET", "/fapi/v3/positionRisk")] = _flat_then_open([_open_pos()])
+
+    def _entry_then_block(clean: dict[str, str]) -> tuple[int, dict[str, str]]:
+        if str(clean.get("reduceOnly") or "").lower() == "true":
+            return (200, {"orderId": "2", "executedQty": "100", "avgPrice": "0.08", "status": "FILLED"})
+        other = sqlite3.connect(path)
+        try:
+            other.execute(
+                """
+                INSERT INTO assist_venue_window (id, state, set_at_ms, set_by, reason)
+                VALUES (1, 'blocked', 1, 'test', 'after fill')
+                """
+            )
+            other.commit()
+        finally:
+            other.close()
+        return (200, {"orderId": "1", "executedQty": "100", "avgPrice": "0.08", "status": "FILLED"})
+
+    handlers[("POST", "/fapi/v1/order")] = _entry_then_block
+    transport = RecordingTransport(handlers)
+    trade = exec_client(transport)
+    stops = {"n": 0}
+    closes = {"n": 0}
+    sleeps = {"n": 0}
+    orig_stop = trade.place_algo_stop
+    orig_market = trade.market_order
+
+    def _stop(**kwargs: object) -> object:
+        stops["n"] += 1
+        return orig_stop(**kwargs)  # type: ignore[arg-type]
+
+    def _market(**kwargs: object) -> object:
+        if kwargs.get("reduce_only"):
+            closes["n"] += 1
+        return orig_market(**kwargs)  # type: ignore[arg-type]
+
+    trade.place_algo_stop = _stop  # type: ignore[method-assign]
+    trade.market_order = _market  # type: ignore[method-assign]
+
+    def _sleep(_seconds: float) -> None:
+        sleeps["n"] += 1
+
+    result = run_entry_sequence(conn, intent_id, trade=trade, sleep=_sleep)
+    assert isinstance(result, ExecResult)
+    assert result.status == "failed"
+    assert "ยังไม่มี stop" in result
+    assert stops["n"] == 1
+    assert closes["n"] == 1
+    assert sleeps["n"] == 0
+    assert [call for call in transport.calls if call[0] == "POST" and call[1] == "/fapi/v1/algoOrder"] == []
+    row = conn.execute("SELECT status FROM assist_exec_intent WHERE id = ?", (intent_id,)).fetchone()
+    assert row is not None and str(row["status"]) == "confirmed"
+    steps = [
+        str(item[0])
+        for item in conn.execute(
+            "SELECT step FROM assist_exec_log WHERE intent_id = ?",
+            (intent_id,),
+        )
+    ]
+    assert "stop" not in steps
+    assert not any(step.startswith("emergency_close") for step in steps)
+    conn.close()

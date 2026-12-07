@@ -153,6 +153,7 @@ services:
     pids_limit: 512
     environment:
       - REDIS_URL=redis://redis:6379/0
+      - JARVISE_VENUE_WINDOW_READ_TIMEOUT_S=${JARVISE_VENUE_WINDOW_READ_TIMEOUT_S:-3}
       - QDRANT_URL=http://qdrant:6333
       - FIRECRAWL_API_KEY=${FIRECRAWL_API_KEY:-}
       - COINGECKO_API_KEY=${COINGECKO_API_KEY:-}
@@ -499,6 +500,7 @@ services:
       - "127.0.0.1:${WEB_PORT:-8080}:8080"
     environment:
       - REDIS_URL=redis://redis:6379/0
+      - JARVISE_VENUE_WINDOW_READ_TIMEOUT_S=${JARVISE_VENUE_WINDOW_READ_TIMEOUT_S:-3}
       - QDRANT_URL=http://qdrant:6333
       - JARVISE_PAPER_ONLY=true
       - JARVISE_LIVE_TRADING=${JARVISE_LIVE_TRADING:-false}

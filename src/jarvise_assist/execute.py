@@ -433,7 +433,7 @@ class BinanceTradeClient:
         *,
         base: str | None = None,
     ) -> tuple[int, dict[str, Any] | list[Any] | Any]:
-        refusal = gate_signed_write(method, params)
+        refusal = gate_signed_write(method, path, params)
         if refusal is not None:
             raise VenueWindowRefused(refusal)
         root = (base or self._base_url).rstrip("/")
@@ -850,6 +850,31 @@ def _log_write(
             )
             return
         raise
+
+
+def _log_exchange_error(
+    conn: Any,
+    exc: BaseException,
+    *,
+    intent_id: str,
+    step: str,
+    endpoint: str,
+    client_order_id: str | None = None,
+    order_or_algo_id: str | None = None,
+) -> None:
+    """Record a venue response. A window refusal never left this process, so it is not an attempt."""
+    if getattr(exc, "venue_window_refused", False):
+        return
+    _log_write(
+        conn,
+        intent_id=intent_id,
+        step=step,
+        endpoint=endpoint,
+        client_order_id=client_order_id,
+        http_status=exc.http_status if isinstance(exc, TradeClientError) else None,
+        binance_code=exc.binance_code if isinstance(exc, TradeClientError) else None,
+        order_or_algo_id=order_or_algo_id,
+    )
 
 
 class ExecResult(str):
@@ -1349,15 +1374,13 @@ def _emergency_close_verified(
                 # Partial reduce-only fill: do not resend -cls or treat as closed.
                 return False
         except Exception as exc:  # noqa: BLE001
-            code = exc.binance_code if isinstance(exc, TradeClientError) else None
-            _log_write(
+            _log_exchange_error(
                 conn,
+                exc,
                 intent_id=intent_id,
                 step=step,
                 endpoint="/fapi/v1/order",
                 client_order_id=ccid,
-                http_status=exc.http_status if isinstance(exc, TradeClientError) else None,
-                binance_code=code,
             )
             if getattr(exc, "venue_window_refused", False):
                 return False
@@ -2771,15 +2794,13 @@ def _place_and_verify_stop(
             continue
         except Exception as exc:  # noqa: BLE001
             stop_err = str(exc)
-            code = exc.binance_code if isinstance(exc, TradeClientError) else None
-            _log_write(
+            _log_exchange_error(
                 conn,
+                exc,
                 intent_id=intent_id,
                 step="stop",
                 endpoint="/fapi/v1/algoOrder",
                 client_order_id=scid,
-                http_status=exc.http_status if isinstance(exc, TradeClientError) else None,
-                binance_code=code,
             )
             if getattr(exc, "venue_window_refused", False):
                 return StopVerifyResult.NOT_PROTECTED, None, VENUE_WINDOW_MSG
@@ -2987,13 +3008,12 @@ def run_entry_sequence(
         logger.warning("pre-market marginType network error %s", type(exc).__name__)
         return _exec_result(MSG_BINANCE_NOT_SENT, status="failed")
     except TradeClientError as exc:
-        _log_write(
+        _log_exchange_error(
             conn,
+            exc,
             intent_id=intent_id,
             step="marginType",
             endpoint="/fapi/v1/marginType",
-            http_status=exc.http_status,
-            binance_code=exc.binance_code,
         )
         refused = _window_result(exc)
         if refused is not None:
@@ -3008,13 +3028,12 @@ def run_entry_sequence(
         logger.warning("pre-market leverage network error %s", type(exc).__name__)
         return _exec_result(MSG_BINANCE_NOT_SENT, status="failed")
     except TradeClientError as exc:
-        _log_write(
+        _log_exchange_error(
             conn,
+            exc,
             intent_id=intent_id,
             step="leverage",
             endpoint="/fapi/v1/leverage",
-            http_status=exc.http_status,
-            binance_code=exc.binance_code,
         )
         refused = _window_result(exc)
         if refused is not None:
@@ -3106,15 +3125,13 @@ def run_entry_sequence(
                     else:
                         return _exec_result(MSG_OUTCOME_UNKNOWN, status="unknown")
         except Exception as exc:  # noqa: BLE001
-            code = exc.binance_code if isinstance(exc, TradeClientError) else None
-            _log_write(
+            _log_exchange_error(
                 conn,
+                exc,
                 intent_id=intent_id,
                 step="market",
                 endpoint="/fapi/v1/order",
                 client_order_id=cid,
-                http_status=exc.http_status if isinstance(exc, TradeClientError) else None,
-                binance_code=code,
             )
             refused = _window_result(exc)
             if refused is not None:
@@ -3280,15 +3297,13 @@ def run_entry_sequence(
                         order_or_algo_id=str(algo_tp.get("algoId") or ""),
                     )
                 except Exception as exc:  # noqa: BLE001
-                    code = exc.binance_code if isinstance(exc, TradeClientError) else None
-                    _log_write(
+                    _log_exchange_error(
                         conn,
+                        exc,
                         intent_id=intent_id,
                         step="tp",
                         endpoint="/fapi/v1/algoOrder",
                         client_order_id=tcid,
-                        http_status=exc.http_status if isinstance(exc, TradeClientError) else None,
-                        binance_code=code,
                     )
                     if not _is_clear_rejection(exc):
                         found_tp = _safe_find_algo(trade, symbol=symbol, client_id=tcid)
@@ -3338,15 +3353,13 @@ def run_entry_sequence(
                     order_or_algo_id=str(algo_tp.get("algoId") or ""),
                 )
             except Exception as exc:  # noqa: BLE001
-                code = exc.binance_code if isinstance(exc, TradeClientError) else None
-                _log_write(
+                _log_exchange_error(
                     conn,
+                    exc,
                     intent_id=intent_id,
                     step="tp",
                     endpoint="/fapi/v1/algoOrder",
                     client_order_id=tcid,
-                    http_status=exc.http_status if isinstance(exc, TradeClientError) else None,
-                    binance_code=code,
                 )
                 if not _is_clear_rejection(exc):
                     found_tp = _safe_find_algo(trade, symbol=symbol, client_id=tcid)
@@ -3746,14 +3759,13 @@ def run_move_stop_sequence(
         )
     except Exception as exc:  # noqa: BLE001
         code = exc.binance_code if isinstance(exc, TradeClientError) else None
-        _log_write(
+        _log_exchange_error(
             conn,
+            exc,
             intent_id=intent_id,
             step="move_stop_place",
             endpoint="/fapi/v1/algoOrder",
             client_order_id=cid,
-            http_status=exc.http_status if isinstance(exc, TradeClientError) else None,
-            binance_code=code,
         )
         refused = _window_result(exc)
         if refused is not None:
@@ -3847,14 +3859,12 @@ def run_move_stop_sequence(
             )
             cancelled.append(label)
         except Exception as exc:  # noqa: BLE001
-            code = exc.binance_code if isinstance(exc, TradeClientError) else None
-            _log_write(
+            _log_exchange_error(
                 conn,
+                exc,
                 intent_id=intent_id,
                 step="move_stop_cancel",
                 endpoint="/fapi/v1/algoOrder",
-                http_status=exc.http_status if isinstance(exc, TradeClientError) else None,
-                binance_code=code,
                 order_or_algo_id=str(algo_id),
             )
             if isinstance(exc, TradeClientError) and exc.binance_code in {-2011, -2013}:
@@ -3995,13 +4005,12 @@ def _cancel_exit_stops_and_tp(
                 order_or_algo_id=str(algo_id),
             )
         except TradeClientError as exc:
-            _log_write(
+            _log_exchange_error(
                 conn,
+                exc,
                 intent_id=intent_id,
                 step="exit_cancel",
                 endpoint="/fapi/v1/algoOrder",
-                http_status=exc.http_status,
-                binance_code=exc.binance_code,
                 order_or_algo_id=str(algo_id),
             )
             if exc.binance_code not in {-2011, -2013}:
@@ -4212,15 +4221,13 @@ def run_exit_sequence(
             order_or_algo_id=str(fill.get("orderId") or ""),
         )
     except Exception as exc:  # noqa: BLE001
-        code = exc.binance_code if isinstance(exc, TradeClientError) else None
-        _log_write(
+        _log_exchange_error(
             conn,
+            exc,
             intent_id=intent_id,
             step="exit_market",
             endpoint="/fapi/v1/order",
             client_order_id=cid,
-            http_status=exc.http_status if isinstance(exc, TradeClientError) else None,
-            binance_code=code,
         )
         refused = _window_result(exc)
         if refused is not None:
@@ -4358,15 +4365,13 @@ def run_reduce_sequence(
             order_or_algo_id=str(fill.get("orderId") or ""),
         )
     except Exception as exc:  # noqa: BLE001
-        code = exc.binance_code if isinstance(exc, TradeClientError) else None
-        _log_write(
+        _log_exchange_error(
             conn,
+            exc,
             intent_id=intent_id,
             step="reduce_market",
             endpoint="/fapi/v1/order",
             client_order_id=cid,
-            http_status=exc.http_status if isinstance(exc, TradeClientError) else None,
-            binance_code=code,
         )
         refused = _window_result(exc)
         if refused is not None:
@@ -4722,13 +4727,12 @@ def cancel_owner_reducing_orders_for_symbol(
                 )
         except TradeClientError as exc:
             if conn is not None and intent_id is not None:
-                _log_write(
+                _log_exchange_error(
                     conn,
+                    exc,
                     intent_id=intent_id,
                     step=step,
                     endpoint=("/fapi/v1/algoOrder" if source == "algo" else "/fapi/v1/order"),
-                    http_status=exc.http_status,
-                    binance_code=exc.binance_code,
                     order_or_algo_id=str(
                         order.get("algoId") if source == "algo" else order.get("orderId") or ""
                     ),
@@ -6265,15 +6269,13 @@ def _recover_entry_intent(
             order_or_algo_id=str(algo.get("algoId") or ""),
         )
     except Exception as exc:  # noqa: BLE001
-        code = exc.binance_code if isinstance(exc, TradeClientError) else None
-        _log_write(
+        _log_exchange_error(
             conn,
+            exc,
             intent_id=intent_id,
             step="recover_slr",
             endpoint="/fapi/v1/algoOrder",
             client_order_id=slr,
-            http_status=exc.http_status if isinstance(exc, TradeClientError) else None,
-            binance_code=code,
         )
         vr_err = verify_our_stop(
             trade,

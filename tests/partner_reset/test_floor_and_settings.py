@@ -19,18 +19,12 @@ QUERY = re.compile(r"(FROM|JOIN)\s+partner_event\b|\bpartner_event\s+e\b")
 # watch.py. That behaviour is pinned in tests/test_assist_sweep_exempt.py.
 # PR-2c (spec §13d M-2) tags new Main rows in store.py and refuses spot
 # signing in jarvise_trade/auth.py unless the venue window is closed.
-# The rest of the trade package stays unchanged.
+# Those two paths are the only approved edits inside the locked trees.
 LOCKED = (
     "src/jarvise_assist/quick_execute.py",
+    "src/jarvise_assist/store.py",
     "src/jarvise_risk",
-    "src/jarvise_trade/__init__.py",
-    "src/jarvise_trade/binance_market.py",
-    "src/jarvise_trade/cli.py",
-    "src/jarvise_trade/flags.py",
-    "src/jarvise_trade/flatten.py",
-    "src/jarvise_trade/pnl.py",
-    "src/jarvise_trade/reconcile.py",
-    "src/jarvise_trade/submit.py",
+    "src/jarvise_trade",
 )
 
 
@@ -73,7 +67,16 @@ def test_locked_trading_files_are_unchanged() -> None:
     if ref.returncode != 0:
         pytest.skip("origin/main ref is not available in this checkout")
     diff = subprocess.run(
-        ["git", "diff", "--name-only", "origin/main", "--", *LOCKED],
+        [
+            "git",
+            "diff",
+            "--name-only",
+            "origin/main",
+            "--",
+            *LOCKED,
+            ":(exclude)src/jarvise_trade/auth.py",
+            ":(exclude)src/jarvise_assist/store.py",
+        ],
         cwd=ROOT,
         check=True,
         capture_output=True,

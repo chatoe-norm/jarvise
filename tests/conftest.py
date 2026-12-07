@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import os
 import secrets
+import shutil
 import socket
 from collections.abc import Iterator
 from pathlib import Path
@@ -241,6 +242,10 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "venue_window_redis: do not fake the venue-window Redis mirror as closed",
     )
+    config.addinivalue_line(
+        "markers",
+        "venue_window_db: do not point JARVISE_DB at the migrated closed copy",
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -258,6 +263,36 @@ def _venue_window_redis_closed(monkeypatch: pytest.MonkeyPatch, request: pytest.
         "jarvise_assist.venue_window.read_redis_mirror",
         lambda: WindowRead(kind="ok", state="closed"),
     )
+
+
+@pytest.fixture(scope="session")
+def _venue_window_db_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """One migrated database with the window table and no row (closed)."""
+    from jarvise_ingest.db import open_db
+
+    path = tmp_path_factory.mktemp("venue-window") / "template.db"
+    open_db(path).close()
+    return path
+
+
+@pytest.fixture(autouse=True)
+def _venue_window_db_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+    _venue_window_db_template: Path,
+) -> None:
+    """Point JARVISE_DB at a migrated copy so tests do not read data/analytics/jarvise.db.
+
+    The copy lives outside the test's ``tmp_path``. A test that sets JARVISE_DB
+    afterwards uses its own path. Opt out with ``@pytest.mark.venue_window_db``
+    when the test must leave the variable unset.
+    """
+    if request.node.get_closest_marker("venue_window_db") is not None:
+        return
+    dest = tmp_path_factory.mktemp("venue-window-db") / "closed.db"
+    shutil.copy(_venue_window_db_template, dest)
+    monkeypatch.setenv("JARVISE_DB", str(dest))
 
 
 @pytest.fixture(autouse=True)

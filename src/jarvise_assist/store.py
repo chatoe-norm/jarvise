@@ -971,6 +971,13 @@ def reset_watch_position(conn: Any, symbol: str, position_side: str) -> None:
     conn.execute("DELETE FROM assist_watch_position WHERE symbol=? AND position_side=?", key)
     conn.execute(
         """
+        DELETE FROM assist_main_venue_tag
+        WHERE row_kind = 'watch_position' AND row_id = ?
+        """,
+        (watch_row_id(key[0], key[1]),),
+    )
+    conn.execute(
+        """
         UPDATE assist_watch_advice SET status='dropped'
         WHERE symbol=? AND position_side=? AND status='held'
         """,
