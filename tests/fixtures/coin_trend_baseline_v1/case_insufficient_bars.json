@@ -1,0 +1,42 @@
+{
+  "id": "insufficient_bars",
+  "illustrates": [
+    "insufficient_bars"
+  ],
+  "why": "Ten flat bars end before ADX is defined, so the verdict stops at insufficient_bars.",
+  "settings": {},
+  "opens": [],
+  "cards": [
+    {
+      "series": "short_series",
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "entry": 100,
+      "stop": 98,
+      "leverage": 2,
+      "confidence": 0.8
+    }
+  ],
+  "expected": [
+    {
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "codes": [
+        "insufficient_bars"
+      ],
+      "passed": false,
+      "structure": "missing",
+      "ema_slope": null,
+      "gated_leverage": 2,
+      "score": 0.0,
+      "confidence": 0.8,
+      "adx": null,
+      "plus_di": null,
+      "minus_di": null,
+      "atr": null,
+      "sr_level": null,
+      "ema50": null,
+      "gated_stop": 98.0
+    }
+  ]
+}

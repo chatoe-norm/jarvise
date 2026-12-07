@@ -1,0 +1,74 @@
+{
+  "id": "mutex_by_score",
+  "illustrates": [
+    "mutex_ok",
+    "mutex_majors"
+  ],
+  "why": "Both longs are eligible. The mild series scores higher, so ETH keeps the slot even though its confidence is lower.",
+  "settings": {},
+  "opens": [],
+  "cards": [
+    {
+      "series": "up_structure_mild",
+      "symbol": "ETHUSDT",
+      "side": "long",
+      "entry": 200,
+      "stop": 180,
+      "leverage": 2,
+      "confidence": 0.2
+    },
+    {
+      "series": "up_structure",
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "entry": 200,
+      "stop": 180,
+      "leverage": 2,
+      "confidence": 0.95
+    }
+  ],
+  "expected": [
+    {
+      "symbol": "ETHUSDT",
+      "side": "long",
+      "codes": [
+        "sr_ok",
+        "mutex_ok"
+      ],
+      "passed": true,
+      "structure": "HH+HL",
+      "ema_slope": "up",
+      "gated_leverage": 2,
+      "score": 80.036253,
+      "confidence": 0.2,
+      "adx": 80.119471,
+      "plus_di": 47.222107,
+      "minus_di": 7.279787,
+      "atr": 2.6461,
+      "sr_level": null,
+      "ema50": 225.5,
+      "gated_stop": 180.0
+    },
+    {
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "codes": [
+        "sr_ok",
+        "mutex_majors"
+      ],
+      "passed": false,
+      "structure": "HH+HL",
+      "ema_slope": "up",
+      "gated_leverage": 2,
+      "score": 64.853307,
+      "confidence": 0.95,
+      "adx": 51.212162,
+      "plus_di": 50.326771,
+      "minus_di": 28.484558,
+      "atr": 5.681929,
+      "sr_level": null,
+      "ema50": 225.5,
+      "gated_stop": 180.0
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "id": "sr_unavailable",
+  "illustrates": [
+    "sr_unavailable"
+  ],
+  "why": "ATR period is the catalog maximum, so this series has no ATR on the last bar while ADX is present. Structure is off because a straight rise has no swings.",
+  "settings": {
+    "HERMES_COIN_TREND_REQUIRE_STRUCTURE": "false",
+    "HERMES_COIN_TREND_ATR_PERIOD": "500"
+  },
+  "opens": [],
+  "cards": [
+    {
+      "series": "strong_up",
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "entry": 200,
+      "stop": 180,
+      "leverage": 2,
+      "confidence": 0.8
+    }
+  ],
+  "expected": [
+    {
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "codes": [
+        "sr_unavailable"
+      ],
+      "passed": false,
+      "structure": "missing",
+      "ema_slope": "up",
+      "gated_leverage": 2,
+      "score": 50.0,
+      "confidence": 0.8,
+      "adx": 100.0,
+      "plus_di": 50.0,
+      "minus_di": 0.0,
+      "atr": null,
+      "sr_level": null,
+      "ema50": 225.5,
+      "gated_stop": 180.0
+    }
+  ]
+}

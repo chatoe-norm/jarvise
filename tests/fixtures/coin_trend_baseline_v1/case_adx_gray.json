@@ -1,0 +1,43 @@
+{
+  "id": "adx_gray",
+  "illustrates": [
+    "adx_gray"
+  ],
+  "why": "The repeating step cycle leaves ADX in the gray band. Structure is HH+HL and DI agrees with the long, so adx_gray is the blocking code.",
+  "settings": {},
+  "opens": [],
+  "cards": [
+    {
+      "series": "gray_adx",
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "entry": 120,
+      "stop": 110,
+      "leverage": 2,
+      "confidence": 0.8
+    }
+  ],
+  "expected": [
+    {
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "codes": [
+        "adx_gray",
+        "sr_ok"
+      ],
+      "passed": false,
+      "structure": "HH+HL",
+      "ema_slope": "up",
+      "gated_leverage": 2,
+      "score": 42.677779,
+      "confidence": 0.8,
+      "adx": 24.722106,
+      "plus_di": 48.040267,
+      "minus_di": 34.651374,
+      "atr": 1.155511,
+      "sr_level": null,
+      "ema50": 131.244192,
+      "gated_stop": 110.0
+    }
+  ]
+}

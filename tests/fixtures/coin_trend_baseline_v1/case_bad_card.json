@@ -1,0 +1,42 @@
+{
+  "id": "bad_card",
+  "illustrates": [
+    "bad_card"
+  ],
+  "why": "Side is not text, so evaluate_cards records bad_card and does not score the bars.",
+  "settings": {},
+  "opens": [],
+  "cards": [
+    {
+      "series": "flat_low_adx",
+      "symbol": "BTCUSDT",
+      "side": 1,
+      "entry": 100,
+      "stop": 90,
+      "leverage": 2,
+      "confidence": 0.5
+    }
+  ],
+  "expected": [
+    {
+      "symbol": "BTCUSDT",
+      "side": "1",
+      "codes": [
+        "bad_card"
+      ],
+      "passed": false,
+      "structure": "missing",
+      "ema_slope": null,
+      "gated_leverage": 2,
+      "score": 0.0,
+      "confidence": 0.5,
+      "adx": null,
+      "plus_di": null,
+      "minus_di": null,
+      "atr": null,
+      "sr_level": null,
+      "ema50": null,
+      "gated_stop": 90.0
+    }
+  ]
+}

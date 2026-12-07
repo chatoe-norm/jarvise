@@ -1,0 +1,75 @@
+{
+  "id": "mutex_input_order",
+  "illustrates": [
+    "mutex_ok",
+    "mutex_majors"
+  ],
+  "why": "Score, confidence, and symbol all tie. The stable sort keeps the earlier card. Reversing the list swaps the slot.",
+  "settings": {},
+  "opens": [],
+  "cards": [
+    {
+      "series": "up_structure",
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "entry": 200,
+      "stop": 180,
+      "leverage": 2,
+      "confidence": 0.5
+    },
+    {
+      "series": "up_structure",
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "entry": 210,
+      "stop": 190,
+      "leverage": 2,
+      "confidence": 0.5
+    }
+  ],
+  "order_sensitive": true,
+  "expected": [
+    {
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "codes": [
+        "sr_ok",
+        "mutex_ok"
+      ],
+      "passed": true,
+      "structure": "HH+HL",
+      "ema_slope": "up",
+      "gated_leverage": 2,
+      "score": 64.853307,
+      "confidence": 0.5,
+      "adx": 51.212162,
+      "plus_di": 50.326771,
+      "minus_di": 28.484558,
+      "atr": 5.681929,
+      "sr_level": null,
+      "ema50": 225.5,
+      "gated_stop": 180.0
+    },
+    {
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "codes": [
+        "sr_ok",
+        "mutex_majors"
+      ],
+      "passed": false,
+      "structure": "HH+HL",
+      "ema_slope": "up",
+      "gated_leverage": 2,
+      "score": 64.853307,
+      "confidence": 0.5,
+      "adx": 51.212162,
+      "plus_di": 50.326771,
+      "minus_di": 28.484558,
+      "atr": 5.681929,
+      "sr_level": null,
+      "ema50": 225.5,
+      "gated_stop": 190.0
+    }
+  ]
+}

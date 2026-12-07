@@ -1,0 +1,46 @@
+{
+  "id": "adx_skip",
+  "illustrates": [
+    "adx_skip"
+  ],
+  "why": "Flat bars have ADX 0. DI alignment and structure are off so the only blocking code is adx_skip. With both on, the same bars also emit di_against and structure_missing.",
+  "settings": {
+    "HERMES_COIN_TREND_REQUIRE_STRUCTURE": "false",
+    "HERMES_COIN_TREND_REQUIRE_DI_ALIGN": "false"
+  },
+  "opens": [],
+  "cards": [
+    {
+      "series": "flat_low_adx",
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "entry": 100,
+      "stop": 98,
+      "leverage": 2,
+      "confidence": 0.8
+    }
+  ],
+  "expected": [
+    {
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "codes": [
+        "adx_skip",
+        "sr_ok"
+      ],
+      "passed": false,
+      "structure": "missing",
+      "ema_slope": "flat",
+      "gated_leverage": 2,
+      "score": 15.0,
+      "confidence": 0.8,
+      "adx": 0.0,
+      "plus_di": 0.0,
+      "minus_di": 0.0,
+      "atr": 2.0,
+      "sr_level": null,
+      "ema50": 100.0,
+      "gated_stop": 98.0
+    }
+  ]
+}

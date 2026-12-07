@@ -1,0 +1,74 @@
+{
+  "id": "mutex_by_symbol",
+  "illustrates": [
+    "mutex_ok",
+    "mutex_majors"
+  ],
+  "why": "Score and confidence tie. ADAUSDT sorts before XRPUSDT, so ADA keeps the slot even though it is second in the file.",
+  "settings": {},
+  "opens": [],
+  "cards": [
+    {
+      "series": "up_structure",
+      "symbol": "XRPUSDT",
+      "side": "long",
+      "entry": 200,
+      "stop": 180,
+      "leverage": 2,
+      "confidence": 0.5
+    },
+    {
+      "series": "up_structure",
+      "symbol": "ADAUSDT",
+      "side": "long",
+      "entry": 200,
+      "stop": 180,
+      "leverage": 2,
+      "confidence": 0.5
+    }
+  ],
+  "expected": [
+    {
+      "symbol": "XRPUSDT",
+      "side": "long",
+      "codes": [
+        "sr_ok",
+        "mutex_majors"
+      ],
+      "passed": false,
+      "structure": "HH+HL",
+      "ema_slope": "up",
+      "gated_leverage": 2,
+      "score": 64.853307,
+      "confidence": 0.5,
+      "adx": 51.212162,
+      "plus_di": 50.326771,
+      "minus_di": 28.484558,
+      "atr": 5.681929,
+      "sr_level": null,
+      "ema50": 225.5,
+      "gated_stop": 180.0
+    },
+    {
+      "symbol": "ADAUSDT",
+      "side": "long",
+      "codes": [
+        "sr_ok",
+        "mutex_ok"
+      ],
+      "passed": true,
+      "structure": "HH+HL",
+      "ema_slope": "up",
+      "gated_leverage": 2,
+      "score": 64.853307,
+      "confidence": 0.5,
+      "adx": 51.212162,
+      "plus_di": 50.326771,
+      "minus_di": 28.484558,
+      "atr": 5.681929,
+      "sr_level": null,
+      "ema50": 225.5,
+      "gated_stop": 180.0
+    }
+  ]
+}
