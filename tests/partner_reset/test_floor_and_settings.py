@@ -17,11 +17,20 @@ MARKERS = ("partner-event: floor", "partner-event: all-history", "partner-event:
 QUERY = re.compile(r"(FROM|JOIN)\s+partner_event\b|\bpartner_event\s+e\b")
 # PR-2e (spec §13d M-1) edits the unscoped jv- sweeps in execute.py and
 # watch.py. That behaviour is pinned in tests/test_assist_sweep_exempt.py.
+# PR-2c (spec §13d M-2) tags new Main rows in store.py and refuses spot
+# signing in jarvise_trade/auth.py unless the venue window is closed.
+# The rest of the trade package stays unchanged.
 LOCKED = (
-    "src/jarvise_assist/store.py",
     "src/jarvise_assist/quick_execute.py",
     "src/jarvise_risk",
-    "src/jarvise_trade",
+    "src/jarvise_trade/__init__.py",
+    "src/jarvise_trade/binance_market.py",
+    "src/jarvise_trade/cli.py",
+    "src/jarvise_trade/flags.py",
+    "src/jarvise_trade/flatten.py",
+    "src/jarvise_trade/pnl.py",
+    "src/jarvise_trade/reconcile.py",
+    "src/jarvise_trade/submit.py",
 )
 
 

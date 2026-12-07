@@ -114,6 +114,13 @@ from jarvise_assist.store import (
     update_exec_intent_preview,
 )
 from jarvise_assist.trail_advice import current_trail_advice
+from jarvise_assist.venue_window import (
+    VENUE_WINDOW_MSG,
+    gate_signed_write,
+    row_in_scope,
+    tag_main_row,
+    watch_row_id,
+)
 from jarvise_exchange.binance_spot import (
     BinanceAuth,
     load_private_key_pem,
@@ -372,6 +379,14 @@ class TradeClientError(RuntimeError):
         self.body = body or {}
 
 
+class VenueWindowRefused(TradeClientError):
+    """Signed write refused before any HTTP. Callers treat this as a failed write."""
+
+    def __init__(self, message: str = VENUE_WINDOW_MSG) -> None:
+        super().__init__(message)
+        self.venue_window_refused = True
+
+
 class BinanceTradeClient:
     """Signed futures client for assist writes. Separate from the read-only client."""
 
@@ -418,6 +433,9 @@ class BinanceTradeClient:
         *,
         base: str | None = None,
     ) -> tuple[int, dict[str, Any] | list[Any] | Any]:
+        refusal = gate_signed_write(method, params)
+        if refusal is not None:
+            raise VenueWindowRefused(refusal)
         root = (base or self._base_url).rstrip("/")
         signed = self._sign_params(dict(params or {}))
         url = f"{root}{path}"
@@ -849,8 +867,17 @@ def _exec_result(text: str, *, status: str) -> ExecResult:
     return ExecResult(text, status=status)
 
 
+def _window_result(exc: BaseException) -> ExecResult | None:
+    """Owner copy for a window refusal. Nothing was sent, so this is a failed write."""
+    if getattr(exc, "venue_window_refused", False):
+        return _exec_result(VENUE_WINDOW_MSG, status="failed")
+    return None
+
+
 def _is_clear_rejection(exc: BaseException) -> bool:
     """True when Binance returned an allowlisted final rejection (safe as not filled)."""
+    if getattr(exc, "venue_window_refused", False):
+        return True
     if not isinstance(exc, TradeClientError):
         return False
     return is_clear_rejection_code(exc.binance_code, http_status=exc.http_status)
@@ -1332,6 +1359,8 @@ def _emergency_close_verified(
                 http_status=exc.http_status if isinstance(exc, TradeClientError) else None,
                 binance_code=code,
             )
+            if getattr(exc, "venue_window_refused", False):
+                return False
             if not _is_clear_rejection(exc):
                 recovered = _query_fill_after_unknown(
                     trade,
@@ -2752,6 +2781,8 @@ def _place_and_verify_stop(
                 http_status=exc.http_status if isinstance(exc, TradeClientError) else None,
                 binance_code=code,
             )
+            if getattr(exc, "venue_window_refused", False):
+                return StopVerifyResult.NOT_PROTECTED, None, VENUE_WINDOW_MSG
             if _is_clear_rejection(exc):
                 continue
             if index == 0 and len(attempts) > 1:
@@ -2964,6 +2995,9 @@ def run_entry_sequence(
             http_status=exc.http_status,
             binance_code=exc.binance_code,
         )
+        refused = _window_result(exc)
+        if refused is not None:
+            return refused
         if exc.binance_code != -4046:
             return _exec_result(f"ตั้ง isolated ไม่ได้: {_reason_th(str(exc))}", status="failed")
 
@@ -2982,6 +3016,9 @@ def run_entry_sequence(
             http_status=exc.http_status,
             binance_code=exc.binance_code,
         )
+        refused = _window_result(exc)
+        if refused is not None:
+            return refused
         return _exec_result(f"ตั้ง leverage ไม่ได้: {exc}", status="failed")
 
     cid = client_order_id(intent_id, "mkt")
@@ -3079,6 +3116,9 @@ def run_entry_sequence(
                 http_status=exc.http_status if isinstance(exc, TradeClientError) else None,
                 binance_code=code,
             )
+            refused = _window_result(exc)
+            if refused is not None:
+                return refused
             if _is_clear_rejection(exc):
                 return _exec_result(f"เข้าไม้ไม่สำเร็จ: {exc}", status="failed")
             recovered = _query_fill_after_unknown(
@@ -3384,6 +3424,12 @@ def run_entry_sequence(
                             int(now_ms()),
                             int(now_ms()),
                         ),
+                    )
+                    tag_main_row(
+                        conn,
+                        kind="watch_position",
+                        row_id=watch_row_id(symbol, "BOTH"),
+                        now_ms=int(now_ms()),
                     )
                     conn.commit()
                 except Exception:  # noqa: BLE001
@@ -3709,6 +3755,9 @@ def run_move_stop_sequence(
             http_status=exc.http_status if isinstance(exc, TradeClientError) else None,
             binance_code=code,
         )
+        refused = _window_result(exc)
+        if refused is not None:
+            return refused
         if _is_clear_rejection(exc):
             clear_reject_code = code
         # else fall through to verify
@@ -4173,6 +4222,9 @@ def run_exit_sequence(
             http_status=exc.http_status if isinstance(exc, TradeClientError) else None,
             binance_code=code,
         )
+        refused = _window_result(exc)
+        if refused is not None:
+            return refused
         if _is_clear_rejection(exc):
             return _exec_result(f"ปิดไม้ไม่สำเร็จ: {exc}", status="failed")
         # Fall through to query + position re-read.
@@ -4316,6 +4368,9 @@ def run_reduce_sequence(
             http_status=exc.http_status if isinstance(exc, TradeClientError) else None,
             binance_code=code,
         )
+        refused = _window_result(exc)
+        if refused is not None:
+            return refused
         if _is_clear_rejection(exc):
             return _exec_result(f"ปิดครึ่งไม่สำเร็จ: {exc}", status="failed")
 
@@ -7056,6 +7111,9 @@ def run_exec_recovery(
         if time.monotonic() - started >= RECOVER_PASS_BUDGET_S:
             break
         intent_id = str(intent["id"])
+        if not row_in_scope(conn, kind="exec_intent", row_id=intent_id):
+            logger.info("venue-window skip recovery intent_id=%s", intent_id)
+            continue
         created_at = int(intent.get("created_at_ms") or 0)
         try:
             token = claim_exec_intent_for_recovery(

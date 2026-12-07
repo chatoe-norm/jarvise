@@ -1,0 +1,62 @@
+"""Owner-only venue-window commands. No orders and no env values in the output."""
+
+from __future__ import annotations
+
+import time
+from typing import Annotated
+
+import typer
+
+from jarvise.charts import analytics_db_path
+from jarvise_assist.venue_window import combine_states, set_window_state, show_window
+from jarvise_ingest.db import open_db
+
+venue_window_app = typer.Typer(
+    name="venue-window",
+    help="Owner-only Main venue window. No orders.",
+    no_args_is_help=True,
+    add_completion=False,
+    pretty_exceptions_enable=False,
+    pretty_exceptions_show_locals=False,
+)
+
+
+def register_venue_window(parent: typer.Typer) -> None:
+    parent.add_typer(venue_window_app, name="venue-window")
+
+
+@venue_window_app.command("show")
+def venue_window_show() -> None:
+    """Print DB, Redis, and effective window state. Read-only."""
+    typer.echo(show_window())
+
+
+@venue_window_app.command("set")
+def venue_window_set(
+    state: Annotated[str, typer.Argument(help="closed, freeze_new, or blocked")],
+    confirm: Annotated[str, typer.Option("--confirm", help="Must equal venue-window:<state>")],
+    reason: Annotated[str, typer.Option("--reason", help="Audit reason. Not a secret.")],
+) -> None:
+    """Write the window row and audit row, then the Redis mirror once. No retry."""
+    conn = open_db(analytics_db_path())
+    try:
+        outcome = set_window_state(
+            conn,
+            state=state,
+            confirm=confirm,
+            reason=reason,
+            now_ms=int(time.time() * 1000),
+        )
+    finally:
+        conn.close()
+    if not outcome.wrote:
+        typer.echo(outcome.message, err=True)
+        raise typer.Exit(code=2)
+    redis_state = state if outcome.redis == "ok" else "freeze_new"
+    effective = combine_states(state, redis_state)
+    typer.echo(f"db: {state}")
+    typer.echo("audit: written")
+    typer.echo(f"redis: {outcome.redis}")
+    typer.echo(f"effective: {effective}")
+    if outcome.redis != "ok":
+        raise typer.Exit(code=1)

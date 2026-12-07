@@ -237,6 +237,27 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "raw_reader: load account snapshots without making the directory read-only",
     )
+    config.addinivalue_line(
+        "markers",
+        "venue_window_redis: do not fake the venue-window Redis mirror as closed",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _venue_window_redis_closed(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    """Readable Redis mirror = closed so existing Main and spot tests keep their requests.
+
+    Opt out with ``@pytest.mark.venue_window_redis`` and drive the real reader
+    with a fake client. This does not patch ``kill_switch_state``.
+    """
+    if request.node.get_closest_marker("venue_window_redis") is not None:
+        return
+    from jarvise_assist.venue_window import WindowRead
+
+    monkeypatch.setattr(
+        "jarvise_assist.venue_window.read_redis_mirror",
+        lambda: WindowRead(kind="ok", state="closed"),
+    )
 
 
 @pytest.fixture(autouse=True)

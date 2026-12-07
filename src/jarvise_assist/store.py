@@ -8,6 +8,7 @@ import uuid
 from typing import Any
 
 from jarvise_assist.sizing import SAME_IDEA_MS, SizedSignal
+from jarvise_assist.venue_window import tag_main_row, watch_row_id
 
 _UNSET: object = object()
 
@@ -936,6 +937,12 @@ def upsert_watch_position(conn: Any, row: dict[str, Any]) -> None:
         """,
         row,
     )
+    tag_main_row(
+        conn,
+        kind="watch_position",
+        row_id=watch_row_id(str(row["symbol"]), str(row["position_side"])),
+        now_ms=int(row.get("last_seen_ms") or 0),
+    )
     conn.commit()
 
 
@@ -1306,6 +1313,7 @@ def insert_exec_intent(
             telegram_message_id,
         ),
     )
+    tag_main_row(conn, kind="exec_intent", row_id=intent_id, now_ms=int(created_at_ms))
     conn.commit()
     return intent_id
 

@@ -102,6 +102,7 @@ from jarvise_assist.trail_advice import (
     loss_side_risk,
     post_entry_extremes,
 )
+from jarvise_assist.venue_window import row_in_scope, watch_row_id
 from jarvise_ingest.db import load_candles_in_range, load_latest_analysis
 from jarvise_notify.telegram import send_message
 
@@ -1528,11 +1529,17 @@ def _cleanup_exec_linked_quick_jv(
             (eid, QUICK_JV_CLEANUP_STEP),
         ).fetchone():
             continue
+        if not row_in_scope(conn, kind="exec_intent", row_id=eid):
+            logger.info("venue-window skip watch cleanup intent_id=%s", eid)
+            continue
         seen_intents.add(eid)
         exec_closed.append(r)
     for r in _pending_exec_linked_quick_cleanup(conn, now_ms_value=int(now_ms)):
         eid = str(r.get("exec_intent_id") or "")
         if not eid or eid in seen_intents:
+            continue
+        if not row_in_scope(conn, kind="exec_intent", row_id=eid):
+            logger.info("venue-window skip watch cleanup intent_id=%s", eid)
             continue
         seen_intents.add(eid)
         exec_closed.append(r)
@@ -1769,6 +1776,9 @@ def _run_assist_watch_body(
                 return _load
 
             for sym, ps in closed:
+                if not row_in_scope(conn, kind="watch_position", row_id=watch_row_id(sym, ps)):
+                    logger.info("venue-window skip watch cleanup %s %s", sym, ps)
+                    continue
                 ids: list[str] = []
                 try:
                     active = quick_sweep_exemption_on(conn)
@@ -1833,6 +1843,9 @@ def _run_assist_watch_body(
                         qside = str(qrow.get("side") or "") or None
                         q_anchor = qrow.get("closed_at_ms")
                         if not qsym:
+                            continue
+                        if not row_in_scope(conn, kind="watch_position", row_id=watch_row_id(qsym, "BOTH")):
+                            logger.info("venue-window skip watch cleanup %s BOTH", qsym)
                             continue
                         if qsym in open_syms:
                             logger.info(
