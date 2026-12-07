@@ -25,13 +25,15 @@ A live or still-settling generation re-reads user trades from that
 generation's start, including an explicit ``0``. A flat generation stays in
 that set until a reconcile has read it from that floor after
 ``quick_ledger_flat_settle_s`` and has recorded ``losses_complete``. Until
-that record exists, the symbol stays in read-back. A later flat episode,
-after the intent leaves FLAT, starts a new window. A symbol with no live or
-settling plan is not anchored on an older plan. A flat position with no live
-plan and no unresolved attempt is a proven flat boundary: the trade cursor is
-the next read, and the recent window is not summed again. A first-seen symbol
-(no plan and no trade cursor) passes ``from_id=None``. ``from_id=0`` is never
-implied by a missing cursor.
+that record exists, the symbol stays in read-back. An active reference
+conflict does not record ``losses_complete``. The symbol stays in read-back
+after settlement too, so the account-wide refusal keeps running. A later flat
+episode, after the intent leaves FLAT, starts a new window. A symbol with no
+live or settling plan is not anchored on an older plan. A flat position with
+no live plan and no unresolved attempt is a proven flat boundary: the trade
+cursor is the next read, and the recent window is not summed again. A
+first-seen symbol (no plan and no trade cursor) passes ``from_id=None``.
+``from_id=0`` is never implied by a missing cursor.
 
 Cooldown starts at ``quick_backoff_s`` and then multiplies the previous delay
 (``cooldown_until_ms - updated_at_ms`` on that rate row) by
@@ -2737,8 +2739,9 @@ def _note_generation_flat(
     """Stamp a flat episode, and complete it only after a real floor read.
 
     ``losses_complete`` is written only when this reconcile read the symbol
-    from its generation floor at or after ``flat_seen + ledflat``. Leaving
-    FLAT closes the episode so the next flat observation starts again.
+    from its generation floor at or after ``flat_seen + ledflat``. An active
+    reference conflict does not record it. Leaving FLAT closes the episode
+    so the next flat observation starts again.
     """
     episodes = _episodes(conn, venue)
     settle_ms = settings.flat_settle_s * _MS_PER_S
@@ -2768,6 +2771,8 @@ def _note_generation_flat(
             )
             continue
         if episode.complete:
+            continue
+        if intent.ref_conflict:
             continue
         if now_ms - episode.seen_ms < settle_ms:
             continue
@@ -2826,11 +2831,21 @@ def _tracked_symbols(
     *,
     now_ms: int | None,
 ) -> set[str]:
+    """Symbols admit and repair still read.
+
+    A flat generation stays until ``losses_complete``. An active reference
+    conflict stays after that record, so the account-wide check keeps running
+    whether or not settlement has completed.
+    """
     view = project(conn, venue, account_fp, settings, now_ms=now_ms)
     episodes = _episodes(conn, venue)
     names = set(view.unresolved_symbols)
     for intent in view.intents:
-        if intent.phase != "FLAT" or _settling(intent.phase, intent.intent_id, episodes):
+        if (
+            intent.ref_conflict
+            or intent.phase != "FLAT"
+            or _settling(intent.phase, intent.intent_id, episodes)
+        ):
             names.add(intent.symbol)
     return names
 
