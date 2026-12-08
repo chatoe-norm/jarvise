@@ -218,6 +218,35 @@ PR-4a logs spread, mark and last at every Quick confirm and every `quick_spread_
 
 Logging cadence and the quote-age keys are settings in spec §5.2 (`quick_quote_max_age_rest_ms` 3000; `quick_quote_max_age_ws_ms` 2000 stays inert until a WebSocket source exists). WebSocket quotes are a non-goal.
 
+## Risk policy settings (PR-7a, not wired)
+
+These hidden inert keys are the bot-Quick risk policy. Nothing on the entry path reads them yet. PR-7a does not enforce a cap, a streak, a slot limit, or a group. Ledger integration (PR-7b) and the later confirm call-out are what enforce a decision. Hand Quick is unchanged.
+
+`quick_day_reset_time` defaults to **00:00 Asia/Bangkok** (decision D2). That is one value away from the spec's 07:30. The day starts at this clock. A moment before it belongs to the previous calendar day's start.
+
+A value of `0` turns that leg off: `quick_day_loss_cap_r`, `quick_day_loss_cap_pct`, and `quick_max_consec_losses`. `quick_unmapped_symbol_action` is not a setting. The only legal action is the constant `refuse`.
+
+`quick_corr_groups` is `name=SYM,SYM;name=SYM`. Names are `[a-z0-9_]+`. Symbols are uppercase `[A-Z0-9]+USDT`. A symbol is in at most one group. The canonical text sorts groups by name and symbols by name. The default crypto group is the seven `ASSIST_SYMBOLS`. Gold is `PAXGUSDT`. A clock must be zero-padded `HH:MM` (`07:30`, not `7:30`).
+
+Decimal text stored by the CLI drops trailing zeros, so the percent-cap default `1.0` is shown as `1`.
+
+`jarvise assist quick-account setting set` and `clear` refuse one of these keys with `policy_invalid` when the merged values break either invariant against the current `quick_risk_pct` and `quick_fee_bps_per_side`: `cap_U >= quick_max_concurrent` over enabled legs, and `cap_U × (1 + tol/100) >= quick_max_concurrent × (1 + c)`. At the registry default risk `0.5` and fee `6` bps, the defaults pass (`2 >= 2`, `2.04 >= 2.026`). The percent leg in U is `quick_day_loss_cap_pct / quick_risk_pct`. Other hidden keys are not part of this check. A database whose stored `quick_risk_pct` is above `0.5` can make the default percent leg smaller than `quick_max_concurrent`, and the write is then refused until a leg or the slot cap is changed.
+
+| Key | Alias | Default | Range |
+|---|---|---|---|
+| `quick_day_loss_cap_r` | `qdcapr` | 2 | 0–10 (0 = leg off) |
+| `quick_day_loss_cap_pct` | `qdcapp` | 1.0 | 0–10 (0 = leg off) |
+| `quick_cap_tol_pct` | `qcaptol` | 2 | 0–10 |
+| `quick_day_reset_time` | `qdreset` | 00:00 Asia/Bangkok | `HH:MM` |
+| `quick_max_consec_losses` | `qstreak` | 2 | 0–20 (0 = off) |
+| `quick_streak_min_r` | `qstrmin` | 0.1 | 0–1 |
+| `quick_max_concurrent` | `qconc` | 2 | 1–5 |
+| `quick_corr_groups` | `qgroups` | crypto = 7 majors; gold = PAXGUSDT | group list |
+| `quick_group_same_dir_cap` | `qgrpcap` | 1 | 1–3 |
+| `quick_cost_notional_per_u` | `qcostu` | 10 | 1–100 |
+| `quick_funding_horizon_h` | `qfundh` | 8 | 0–24 |
+| `quick_funding_est_bps_per_8h` | `qfundb` | 1 | 0–50 |
+
 ## Rollback
 
 - Stop new Quick entries with `q bot off` or `JARVISE_QUICK_EXECUTE=off`.
