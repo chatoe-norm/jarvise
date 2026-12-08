@@ -1,8 +1,40 @@
 #!/bin/bash
 # Rebuild the paper stack from origin/main. Run as root on the VPS (self-hosted runner → sudo).
+# Usage: vps-deploy.sh [TESTED_SHA]
+#   With TESTED_SHA (GitHub Deploy passes the CI run's head_sha), deploy exactly that commit:
+#   skip if main has moved past it (the newer commit's CI run deploys), refuse if it is not
+#   on main. Without it (manual fallback), deploy the current origin/main as before.
 # Guards: refuse unsafe .env (default n8n password, missing Tailscale IP); fix bind-mount
 # ownership for the non-root container user; print image digests for rollback.
 set -euo pipefail
+
+# >>> deploy-sha (tests extract this block)
+# resolve_deploy_sha WANT FETCHED: print the commit to deploy, or nothing to skip.
+# Exit 2 on a malformed WANT or a WANT that is not an ancestor of FETCHED.
+resolve_deploy_sha() {
+  local want="$1" fetched="$2"
+  if [[ -z "$want" ]]; then
+    printf '%s\n' "$fetched"
+    return 0
+  fi
+  if [[ ! "$want" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "deploy refused: tested SHA must be 40 lowercase hex characters" >&2
+    return 2
+  fi
+  if [[ "$want" == "$fetched" ]]; then
+    printf '%s\n' "$want"
+    return 0
+  fi
+  if git merge-base --is-ancestor "$want" "$fetched" 2>/dev/null; then
+    echo "deploy skipped: main moved from tested $want to $fetched; that commit's CI run deploys it" >&2
+    return 0
+  fi
+  echo "deploy refused: tested $want is not on origin/main ($fetched)" >&2
+  return 2
+}
+# <<< deploy-sha
+
+want_sha="${1:-}"
 cd /opt/jarvise
 
 env_get() { awk -F= -v k="$1" '$1==k{sub(/^[^=]*=/,""); print; exit}' .env; }
@@ -19,7 +51,13 @@ if [[ "$(env_get JARVISE_LIVE_TRADING | tr '[:upper:]' '[:lower:]')" == "true" ]
 fi
 
 git fetch origin main
-git checkout -f -B main FETCH_HEAD
+fetched_sha="$(git rev-parse FETCH_HEAD)"
+deploy_sha="$(resolve_deploy_sha "$want_sha" "$fetched_sha")" || exit 2
+if [[ -z "$deploy_sha" ]]; then
+  exit 0
+fi
+git checkout -f -B main "$deploy_sha"
+echo "deploying $deploy_sha"
 
 bash infra/deploy/healthz-wait.sh --check-settings
 
