@@ -825,7 +825,7 @@ def _kill_blocks() -> bool:
     return bool(kill_switch_state(strict=True)["engaged"])
 
 
-# When True, audit-log write failures warn and continue (Quick post-send path only).
+# When True, audit-log write failures warn and continue (entry post-send path, Main and Quick).
 _BEST_EFFORT_EXEC_LOG: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_best_effort_exec_log", default=False
 )
@@ -855,7 +855,7 @@ def _log_write(
             order_or_algo_id=str(order_or_algo_id) if order_or_algo_id is not None else None,
             created_at_ms=created_at_ms,
         )
-    except Exception as exc:  # noqa: BLE001 — Quick post-send: never abort protection for audit
+    except Exception as exc:  # noqa: BLE001 — entry post-send: never abort protection for audit
         if _BEST_EFFORT_EXEC_LOG.get():
             logger.warning(
                 "exec log write failed step=%s intent=%s type=%s",
@@ -3179,26 +3179,28 @@ def run_entry_sequence(
 
     cid = client_order_id(intent_id, "mkt")
     fill: dict[str, Any] | None = None
-    # Quick: persist attempt evidence BEFORE send. Fail closed if the write fails
-    # (nothing reached the exchange). After send, audit writes are best-effort so
-    # a DB error cannot abort SL placement / leave an unprotected fill.
+    # Main and Quick: persist attempt evidence BEFORE send. Fail closed if the write
+    # fails (nothing reached the exchange). After send, audit writes are best-effort
+    # so a DB error cannot abort SL placement or leave an unprotected fill, and the
+    # attempt row keeps a later handler error at unknown (recoverable), never
+    # failed/not_sent (Astra A01).
     be_token: contextvars.Token[bool] | None = None
-    if is_quick:
-        try:
-            _log_write(
-                conn,
-                intent_id=intent_id,
-                step="market_attempt",
-                endpoint="/fapi/v1/order",
-                client_order_id=cid,
-            )
-        except Exception:  # noqa: BLE001
-            logger.warning(
-                "quick market_attempt log failed intent=%s — not sending",
-                intent_id,
-            )
-            return _exec_result(MSG_BINANCE_NOT_SENT, status="failed")
-        be_token = _BEST_EFFORT_EXEC_LOG.set(True)
+    try:
+        _log_write(
+            conn,
+            intent_id=intent_id,
+            step="market_attempt",
+            endpoint="/fapi/v1/order",
+            client_order_id=cid,
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "%s market_attempt log failed intent=%s — not sending",
+            "quick" if is_quick else "main",
+            intent_id,
+        )
+        return _exec_result(MSG_BINANCE_NOT_SENT, status="failed")
+    be_token = _BEST_EFFORT_EXEC_LOG.set(True)
     try:
         try:
             fill = trade.market_order(symbol=symbol, side=open_side, qty=qty, client_id=cid)
