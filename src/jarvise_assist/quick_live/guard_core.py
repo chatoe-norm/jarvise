@@ -255,6 +255,26 @@ def _blocks_resume(snap: GuardSnapshot) -> bool:
     return snap.bot_qty > 0 and snap.exchange_qty is not None and snap.exchange_qty > snap.bot_qty
 
 
+def _exchange_above_covering_qty(snap: GuardSnapshot, classes: list[str]) -> bool:
+    """True when covering reduce-only size leaves exchange units naked.
+
+    A covering ``close_position`` stop covers the book. Otherwise the largest
+    covering quantity is compared with ``exchange_qty`` by the same strict
+    less-than ``_covers`` uses. This module has no ledger epsilon. An equal
+    quantity still counts as covered.
+    """
+    exchange = snap.exchange_qty
+    if exchange is None or not exchange > 0:
+        return False
+    covering = [stop for stop, kind in zip(snap.stops, classes, strict=True) if kind == "covers"]
+    if any(stop.close_position for stop in covering):
+        return False
+    quantities = [stop.qty for stop in covering if stop.qty is not None]
+    if not quantities:
+        return False
+    return max(quantities) < exchange
+
+
 def decide(snap: GuardSnapshot, settings: GuardCoreSettings) -> tuple[GuardAction, ...]:
     """Planned actions for one symbol. Nothing here reads or writes."""
     if not snap.armed:
@@ -303,8 +323,11 @@ def decide(snap: GuardSnapshot, settings: GuardCoreSettings) -> tuple[GuardActio
     if _blocks_resume(snap):
         if covered:
             # A stop exists. The blocked resume is an incomplete checkpoint,
-            # not a missing stop.
+            # not a missing stop. Units above a reduce-only stop are still
+            # naked, so that alert stays immediate and skips the grace.
             actions.append(_action(snap, ALERT_ONLY, "incomplete_checkpoint"))
+            if _exchange_above_covering_qty(snap, classes):
+                actions.append(_action(snap, ALERT_ONLY, "unprotected"))
             return tuple(actions + alerts)
         if snap.bot_qty <= 0:
             actions.append(_action(snap, ALERT_ONLY, "no_bot_qty"))

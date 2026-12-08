@@ -1050,9 +1050,9 @@ def test_exchange_qty_above_bot_qty_alerts_incomplete(
         )
         details = _events(conn, "guard_would_act")
         assert any("incomplete_checkpoint" in detail for detail in details)
-        assert all('"reason": "covered"' not in detail for detail in details)
-        assert all('"reason": "unprotected"' not in detail for detail in details)
-        assert sent == []
+        assert any('"reason":"unprotected"' in detail for detail in details)
+        assert all('"reason":"covered"' not in detail for detail in details)
+        assert any("ไม่มี stop ครอบ" in text for text in sent)
     finally:
         conn.close()
 
@@ -1122,6 +1122,83 @@ def test_covered_block_alerts_only_after_grace(tmp_path: Path, monkeypatch: pyte
             )
         assert sent == []
         assert all("ไม่มี stop ครอบ" not in detail for detail in _events(conn, "guard_would_act"))
+        run_guard_pass(
+            conn,
+            now_ms=WALL,
+            factory=_factory(reader),
+            alerter=alerter,
+            incomplete_streak=streak,
+        )
+        assert any("อ่านเทรดไม่ครบ" in text for text in sent)
+        assert all("ไม่มี stop ครอบ" not in text for text in sent)
+    finally:
+        conn.close()
+
+
+def test_partly_naked_reduce_only_alerts_on_the_first_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cases = (
+        ("naked-5-8.db", Decimal("5"), "8", "5"),
+        ("naked-1-3.db", Decimal("1"), "3", "1"),
+    )
+    for name, bot_qty, exchange_qty, stop_qty in cases:
+        conn, _fp = _armed(tmp_path, name)
+        _patch_qty(monkeypatch, bot_qty)
+        reader = _OpenReader()
+        reader.positions = [_position(exchange_qty)]
+        reader.algos = [_stop_row(owner=False, qty=stop_qty)]
+        reader.trades = [{"id": 7, "qty": "0.01"}]
+        sent: list[str] = []
+
+        def _keep(text: str, *_extra: object, box: list[str] = sent) -> int:
+            del _extra
+            box.append(text)
+            return 1
+
+        try:
+            run_guard_pass(
+                conn,
+                now_ms=WALL,
+                factory=_factory(reader),
+                alerter=Alerter(_keep),
+            )
+            details = _events(conn, "guard_would_act")
+            assert any("incomplete_checkpoint" in detail for detail in details)
+            assert any('"reason":"unprotected"' in detail for detail in details)
+            assert any("ไม่มี stop ครอบ" in text for text in sent)
+        finally:
+            conn.close()
+
+
+def test_reduce_only_stop_matching_exchange_qty_waits_for_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvise_assist.quick_live.settings_inert import inert_int
+
+    conn, _fp = _armed(tmp_path, "matched-stop.db")
+    _patch_qty(monkeypatch, Decimal("5"))
+    reader = _OpenReader()
+    reader.positions = [_position("8")]
+    reader.algos = [_stop_row(owner=False, qty="8")]
+    reader.trades = [{"id": 7, "qty": "0.01"}]
+    sent: list[str] = []
+    streak: dict[str, int] = {}
+    grace = inert_int("quick_guard_incomplete_grace_passes")
+    alerter = Alerter(lambda text: sent.append(text) or 1)
+    try:
+        for _step in range(grace - 1):
+            run_guard_pass(
+                conn,
+                now_ms=WALL,
+                factory=_factory(reader),
+                alerter=alerter,
+                incomplete_streak=streak,
+            )
+        details = _events(conn, "guard_would_act")
+        assert any("incomplete_checkpoint" in detail for detail in details)
+        assert all('"reason":"unprotected"' not in detail for detail in details)
+        assert sent == []
         run_guard_pass(
             conn,
             now_ms=WALL,

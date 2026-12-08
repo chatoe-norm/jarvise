@@ -337,9 +337,79 @@ def test_exchange_qty_above_bot_qty_is_incomplete() -> None:
         _settings(),
     )
     reasons = [item.reason for item in actions]
-    assert reasons == ["incomplete_checkpoint"]
-    assert "unprotected" not in reasons
+    assert reasons == ["incomplete_checkpoint", "unprotected"]
     assert RESUME not in _kinds(actions)
+
+
+def test_reduce_only_short_of_exchange_qty_is_unprotected_while_blocked() -> None:
+    five = decide(
+        _snap(
+            bot_qty=Decimal("5"),
+            exchange_qty=Decimal("8"),
+            checkpoint_complete=False,
+            stops=(_stop(qty=Decimal("5")),),
+        ),
+        _settings(),
+    )
+    one = decide(
+        _snap(
+            bot_qty=Decimal("1"),
+            exchange_qty=Decimal("3"),
+            checkpoint_complete=False,
+            stops=(_stop(qty=Decimal("1")),),
+        ),
+        _settings(),
+    )
+    for actions in (five, one):
+        assert [item.reason for item in actions] == ["incomplete_checkpoint", "unprotected"]
+        assert RESUME not in _kinds(actions)
+
+
+def test_largest_covering_stop_qty_decides_the_naked_excess() -> None:
+    short = decide(
+        _snap(
+            bot_qty=Decimal("1"),
+            exchange_qty=Decimal("8"),
+            checkpoint_complete=False,
+            stops=(_stop(order_id="a", qty=Decimal("3")), _stop(order_id="b", qty=Decimal("6"))),
+        ),
+        _settings(),
+    )
+    assert [item.reason for item in short] == ["incomplete_checkpoint", "unprotected"]
+    full = decide(
+        _snap(
+            bot_qty=Decimal("1"),
+            exchange_qty=Decimal("8"),
+            checkpoint_complete=False,
+            stops=(_stop(order_id="a", qty=Decimal("3")), _stop(order_id="b", qty=Decimal("8"))),
+        ),
+        _settings(),
+    )
+    assert [item.reason for item in full] == ["incomplete_checkpoint"]
+
+
+def test_reduce_only_stop_at_exchange_qty_stays_checkpoint_only() -> None:
+    matched = decide(
+        _snap(
+            bot_qty=Decimal("5"),
+            exchange_qty=Decimal("5"),
+            checkpoint_complete=False,
+            stops=(_stop(qty=Decimal("5")),),
+        ),
+        _settings(),
+    )
+    wider = decide(
+        _snap(
+            bot_qty=Decimal("5"),
+            exchange_qty=Decimal("8"),
+            checkpoint_complete=False,
+            stops=(_stop(qty=Decimal("8")),),
+        ),
+        _settings(),
+    )
+    for actions in (matched, wider):
+        assert [item.reason for item in actions] == ["incomplete_checkpoint"]
+        assert "unprotected" not in [item.reason for item in actions]
 
 
 def test_pending_or_conflict_is_incomplete() -> None:
