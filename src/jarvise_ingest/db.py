@@ -3075,6 +3075,8 @@ ON assist_quick_equity_sample (venue, account_fp, ts_ms)""",
 )""",
     """CREATE INDEX IF NOT EXISTS idx_assist_quick_spread_sample_symbol
 ON assist_quick_spread_sample (symbol, ts_ms)""",
+    # `equity_sample:` keys are reserved by the feed. On those rows last_sent_ms
+    # is the last sample attempt, not the time an alert was sent.
     """CREATE TABLE IF NOT EXISTS assist_quick_alert_state (
     alert_key TEXT NOT NULL PRIMARY KEY,
     claim_ms INTEGER,
