@@ -588,7 +588,7 @@ def _report_decimal(raw: object) -> Decimal | None:
     except ArithmeticError:
         return None
     # Same size bound as the parser, so a corrupt row cannot expand on output.
-    if not value.is_finite() or (value != 0 and abs(value.adjusted()) > 30):
+    if not value.is_finite() or abs(value.adjusted()) > 30:
         return None
     return value
 

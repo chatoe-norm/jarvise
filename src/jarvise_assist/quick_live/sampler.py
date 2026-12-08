@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import sqlite3
 import threading
 import time
@@ -151,7 +152,7 @@ def run_sample_lane(
     except Exception as exc:
         _rollback(conn)
         logger.warning("quick spread sample prune failed: %s", type(exc).__name__)
-        inc_counter("jarvise_quick_spread_sample_total", result="prune_failed")
+        inc_counter("jarvise_quick_spread_prune_failed_total")
         pruned = 0
     inc_counter("jarvise_quick_spread_sample_total", result="ok")
     set_gauge("jarvise_quick_spread_sample_rows", float(written))
@@ -225,10 +226,13 @@ def schedule_confirm_sample(
 ) -> bool:
     """Best-effort one-symbol sample after the Quick confirm guards. Never raises.
 
-    Returns True when a background worker was started. Off, a symbol outside
-    the Quick universe, a busy worker slot, or any error returns False.
+    Returns True when a background worker was started. Off (the setting, or
+    ``JARVISE_QUICK_GUARD=off`` like the sample lane), a symbol outside the
+    Quick universe, a busy worker slot, or any error returns False.
     """
     try:
+        if _guard_env_off():
+            return False
         symbol = str(intent.get("symbol") or "").strip().upper()
         if symbol not in QUICK_UNIVERSE:
             return False
@@ -397,6 +401,11 @@ def _rollback(conn: sqlite3.Connection) -> None:
 def _spawn_daemon(work: Callable[[], None]) -> None:
     thread = threading.Thread(target=work, name="quick-confirm-sample", daemon=True)
     thread.start()
+
+
+def _guard_env_off() -> bool:
+    # Same "off" token as monitor.parse_guard_mode; monitor imports this module.
+    return os.environ.get("JARVISE_QUICK_GUARD", "").strip().lower() == "off"
 
 
 def _age_ms(started: float, now: float) -> int:

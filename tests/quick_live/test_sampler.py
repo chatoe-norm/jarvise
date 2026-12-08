@@ -744,3 +744,18 @@ def test_sample_lane_crash_alert_says_observation_only(tmp_path: Path) -> None:
     assert len(sent) == 2
     assert sent[0] != alert_text("lane_crash", "sample") and "สเปรด" in sent[0]
     assert sent[1] == alert_text("lane_crash", "guard")
+
+
+def test_guard_env_off_disables_the_confirm_hook(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = connect(tmp_path)
+    spawn = Spawn()
+    try:
+        _turn_on(conn)
+        monkeypatch.setenv("JARVISE_QUICK_GUARD", " OFF ")
+        assert schedule_confirm_sample(conn, {"symbol": "BTCUSDT"}, spawn=spawn) is False
+        assert spawn.works == []
+        monkeypatch.setenv("JARVISE_QUICK_GUARD", "alert")
+        assert schedule_confirm_sample(conn, {"symbol": "BTCUSDT"}, spawn=spawn) is True
+        assert len(spawn.works) == 1
+    finally:
+        conn.close()

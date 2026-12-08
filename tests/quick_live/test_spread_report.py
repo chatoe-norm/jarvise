@@ -153,6 +153,7 @@ def test_corrupt_rows_never_raise_or_expand(tmp_path: Path) -> None:
             "(ts_ms, venue, symbol, spread_bps, mark_last_dev_pct, quote_age_ms, source) VALUES (?,?,?,?,?,?,?)",
             [
                 (NOW, "live", "BTCUSDT", "1E+999999999", "x", "junk", "interval"),
+                (NOW, "live", "BTCUSDT", "0E-999999999", "0E+999999999", None, "interval"),
                 (NOW, "live", "BTCUSDT", "2", "0.01", 40, "interval"),
             ],
         )
@@ -165,6 +166,6 @@ def test_corrupt_rows_never_raise_or_expand(tmp_path: Path) -> None:
     finally:
         ro.close()
     btc = payload["symbols"]["BTCUSDT"]  # type: ignore[index]
-    assert btc["count"] == 2
+    assert btc["count"] == 3
     assert btc["spread_bps"]["max"] == "2"  # type: ignore[index]
     assert btc["quote_age_ms"]["max"] == "40"  # type: ignore[index]
