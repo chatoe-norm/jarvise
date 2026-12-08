@@ -13,7 +13,7 @@ import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Literal
 
 from jarvise_assist.quick_live.fence import (
@@ -958,6 +958,133 @@ def leg_send_allowed(
 
 
 _FLAT_LEGS = frozenset({"sl", "tp1", "tp2", "close", "trim"})
+_NO_FILL_OUTCOMES = frozenset({"REJECTED", "EXPIRED", "CANCELED"})
+_MAYBE_FLAT_STATES = frozenset({"SENT", "ACCEPTED_NOT_TERMINAL", "UNKNOWN_HELD", "TERMINAL"})
+_HOLD_INTENT = frozenset({"RELEASED_OPEN", "DETACHED", "QUARANTINED", "SETTLE_PENDING"})
+
+
+def _flat_amount(raw: object) -> Decimal | None:
+    if type(raw) is bool or raw is None:
+        return None
+    try:
+        number = Decimal(str(raw))
+    except (InvalidOperation, ValueError):
+        return None
+    if not number.is_finite():
+        return None
+    if number < 0:
+        return -number
+    return number
+
+
+def _flat_maybe_sent(row: sqlite3.Row) -> bool:
+    """Maybe-sent, copied from the ledger so a protective row is not a phase."""
+    if str(row["leg"]) == "cancel" or str(row["state"]) == "ABORTED":
+        return False
+    if row["terminal_outcome"] == "REJECTED":
+        return False
+    if row["dispatch_signed_ts_ms"] is not None or int(row["planned_used"] or 0) != 0:
+        return True
+    return str(row["state"]) in _MAYBE_FLAT_STATES
+
+
+def _flat_ignored(row: sqlite3.Row, checking: str | None) -> bool:
+    """The attempt under test, and an unused protective slot, do not keep it open."""
+    if checking is not None and str(row["attempt_id"]) == checking:
+        return True
+    return (
+        str(row["state"]) == "PLANNED"
+        and int(row["planned_used"] or 0) == 0
+        and str(row["leg"]) in _FLAT_LEGS
+    )
+
+
+def _entry_never_filled(
+    attempts: list[sqlite3.Row],
+    filled: dict[str, Decimal],
+    eps: Decimal,
+) -> bool:
+    """Every entry attempt ended with no fill. An empty list is not this case."""
+    rows = [row for row in attempts if str(row["leg"]) in ENTRY_LEGS]
+    if not rows:
+        return False
+    for row in rows:
+        if filled.get(str(row["attempt_id"]), Decimal("0")) > eps:
+            return False
+        state = str(row["state"])
+        outcome = row["terminal_outcome"]
+        ended = state == "ABORTED" or (state == "TERMINAL" and outcome in _NO_FILL_OUTCOMES)
+        if not ended:
+            return False
+    return True
+
+
+def _flat_blocked(
+    conn: sqlite3.Connection,
+    intent_id: str,
+    attempts: list[sqlite3.Row],
+    *,
+    open_qty: Decimal,
+    eps: Decimal,
+    checking: str | None,
+) -> bool:
+    """Pending, hold, contradicted, or unresolved on this intent. Overfill counts."""
+    if open_qty < -eps:
+        return True
+    intent = conn.execute(
+        "SELECT state FROM assist_quick_intent WHERE intent_id=?",
+        (intent_id,),
+    ).fetchone()
+    if intent is not None and str(intent["state"]) in _HOLD_INTENT:
+        return True
+    from jarvise_assist.quick_live.ledger import resolve_ledger_settings
+
+    if resolve_ledger_settings(None, conn).quarantine_mode == "sticky":
+        latch = conn.execute(
+            """
+            SELECT kind FROM assist_quick_event
+            WHERE intent_id=? AND kind IN ('quarantine_on', 'quarantine_off')
+            ORDER BY id DESC LIMIT 1
+            """,
+            (intent_id,),
+        ).fetchone()
+        if latch is not None and str(latch["kind"]) == "quarantine_on":
+            return True
+    contradicted = conn.execute(
+        """
+        SELECT 1 FROM assist_quick_event
+        WHERE intent_id=? AND kind='contradiction' LIMIT 1
+        """,
+        (intent_id,),
+    ).fetchone()
+    if contradicted is not None:
+        return True
+    refs = {
+        str(row["attempt_id"])
+        for row in conn.execute(
+            "SELECT attempt_id FROM assist_quick_order_ref WHERE intent_id=?",
+            (intent_id,),
+        )
+    }
+    cleared = {
+        str(row["attempt_id"])
+        for row in conn.execute(
+            """
+            SELECT attempt_id FROM assist_quick_event
+            WHERE intent_id=? AND kind='owner_clear' AND attempt_id IS NOT NULL
+            """,
+            (intent_id,),
+        )
+    }
+    for row in attempts:
+        if _flat_ignored(row, checking):
+            continue
+        attempt_id = str(row["attempt_id"])
+        if str(row["state"]) == "UNKNOWN_HELD" and attempt_id not in cleared:
+            return True
+        if _flat_maybe_sent(row) and attempt_id not in refs and attempt_id not in cleared:
+            return True
+    return False
 
 
 def _generation_flat(
@@ -968,23 +1095,84 @@ def _generation_flat(
     intent_id: str,
     leg: str,
     now_ms: int,
+    attempt_id: str | None = None,
 ) -> bool:
     """True when a protective or close leg must not run on a flat generation.
 
     Cancel, entry, and limit are never refused here. ``generation_closed``
-    still wins when both match. The phase is only as fresh as the stored
-    facts: a flat the feed has not ingested still projects OPEN, so this gate
-    allows the leg. ``now_ms`` is the plan TTL clock.
+    still wins when both match. An untouched plan that is both expired and
+    closed keeps the older ``plan_expired`` reason in ``record_attempt``.
+
+    Flat is read from this intent's attempts and fills only. A natural flat
+    has ingested entry quantity above the ledger epsilon, net open quantity
+    within that epsilon, and no pending, hold, contradicted, or unresolved
+    state. Unused PLANNED protective and close slots, and the attempt being
+    checked, are ignored. A never-filled flat is every entry attempt ended
+    REJECTED, EXPIRED, CANCELED, or ABORTED with no fill, or the plan TTL
+    elapsed with no attempt sent.
+
+    The stored rows are only as fresh as the feed, in both directions. A flat
+    the feed has not ingested still has open quantity, so this gate allows
+    the leg. A TERMINAL or FILLED entry whose fills are not ingested yet is
+    unknown, not flat, so a reduce-only leg is allowed. ``now_ms`` is the
+    plan TTL clock. ``venue`` and ``account_fp`` select no extra rows: the
+    intent id is the scope.
     """
+    del venue, account_fp
     if leg not in _FLAT_LEGS:
         return False
-    from jarvise_assist.quick_live.ledger import project
+    from jarvise_assist.quick_live.ledger import plan_expired, resolve_ledger_settings
 
-    view = project(conn, venue, account_fp, None, now_ms=now_ms)
-    for item in view.intents:
-        if item.intent_id == intent_id:
-            return item.phase == "FLAT"
-    return False
+    if plan_expired(conn, intent_id, now_ms=now_ms):
+        return True
+    eps = resolve_ledger_settings(None, conn).qty_epsilon
+    attempts = list(
+        conn.execute(
+            """
+            SELECT attempt_id, leg, state, terminal_outcome, planned_used, dispatch_signed_ts_ms
+            FROM assist_quick_attempt WHERE intent_id=?
+            """,
+            (intent_id,),
+        )
+    )
+    fills = list(
+        conn.execute(
+            """
+            SELECT attempt_id, leg, qty_signed FROM assist_quick_fill WHERE intent_id=?
+            """,
+            (intent_id,),
+        )
+    )
+    filled: dict[str, Decimal] = {}
+    entry = Decimal("0")
+    exit_qty = Decimal("0")
+    for fill in fills:
+        qty = _flat_amount(fill["qty_signed"])
+        if qty is None:
+            return False
+        if fill["attempt_id"] is not None:
+            key = str(fill["attempt_id"])
+            filled[key] = filled.get(key, Decimal("0")) + qty
+        name = None if fill["leg"] is None else str(fill["leg"])
+        if name in ENTRY_LEGS:
+            entry += qty
+        elif name in _FLAT_LEGS:
+            exit_qty += qty
+    if _entry_never_filled(attempts, filled, eps):
+        return True
+    if entry <= eps:
+        return False
+    open_qty = entry - exit_qty
+    if open_qty > eps:
+        return False
+    return not _flat_blocked(
+        conn,
+        intent_id,
+        attempts,
+        open_qty=open_qty,
+        eps=eps,
+        checking=attempt_id,
+    )
 
 
 def record_attempt(
@@ -1022,10 +1210,13 @@ def record_attempt(
     try:
         with _quick_tx(conn, settings):
             wall = _read_clock(now_wall_ms, "now_wall_ms")
-            mono = _read_clock(now_mono_ms, "now_mono_ms")
             from jarvise_assist.quick_live.ledger import generation_closed, plan_expired
 
-            if generation_closed(conn, scoped.intent_id):
+            expired = plan_expired(conn, scoped.intent_id, now_ms=wall)
+            closed = generation_closed(conn, scoped.intent_id)
+            if expired and closed:
+                return RecordResult(False, "plan_expired", scoped.attempt_id)
+            if closed:
                 return RecordResult(False, "generation_closed", scoped.attempt_id)
             if _generation_flat(
                 conn,
@@ -1034,14 +1225,16 @@ def record_attempt(
                 intent_id=scoped.intent_id,
                 leg=scoped.leg,
                 now_ms=wall,
+                attempt_id=scoped.attempt_id,
             ):
                 return RecordResult(False, "generation_flat", scoped.attempt_id)
-            if plan_expired(conn, scoped.intent_id, now_ms=wall):
+            if expired:
                 return RecordResult(False, "plan_expired", scoped.attempt_id)
             if _attempt_exists(conn, scoped.attempt_id):
                 return RecordResult(False, "stale_attempt", scoped.attempt_id)
             row = _lease_row(conn, scoped.venue, scoped.account_fp, scoped.symbol)
             reason = _holder_epoch_reason(row, scoped.holder, scoped.epoch, wall)
+            mono = _read_clock(now_mono_ms, "now_mono_ms")
             if reason is None and row is not None and not _margin_ok(row, mono, settings.dispatch_valid_ms):
                 reason = "margin"
             if reason is not None:
@@ -1661,6 +1854,7 @@ def consume_planned(
                 intent_id=str(row["intent_id"]),
                 leg=str(row["leg"]),
                 now_ms=wall,
+                attempt_id=attempt,
             ):
                 return PlannedFlip(False, "generation_flat")
             leg = str(row["leg"])
@@ -2098,7 +2292,6 @@ def _recheck(
     """
     with _quick_tx(conn, settings):
         wall = _read_clock(now_wall_ms, "now_wall_ms")
-        mono = _read_clock(now_mono_ms, "now_mono_ms")
         from jarvise_assist.quick_live.ledger import generation_closed
 
         reason: str | None = None
@@ -2111,11 +2304,13 @@ def _recheck(
             intent_id=spec.intent_id,
             leg=spec.leg,
             now_ms=wall,
+            attempt_id=spec.attempt_id,
         ):
             reason = "generation_flat"
         row = _lease_row(conn, spec.venue, spec.account_fp, spec.symbol)
         if reason is None:
             reason = _holder_epoch_reason(row, spec.holder, spec.epoch, wall)
+        mono = _read_clock(now_mono_ms, "now_mono_ms")
         if reason is None and row is not None and not _margin_ok(row, mono, settings.dispatch_valid_ms):
             reason = "margin"
         if reason is None:

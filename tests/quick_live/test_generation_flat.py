@@ -1,8 +1,7 @@
-"""Flat-generation gate. A removed check lets a protective leg through."""
+"""Flat-generation gate. Real rows only: a false predicate lets a protective leg through."""
 
 from __future__ import annotations
 
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -10,16 +9,18 @@ from tests.quick_live.http_guard import install_socket_guard
 from tests.quick_live.test_ledger import MONO, VENUE, WALL, ExchangeBook, _account, _admit
 from tests.quick_live.test_ledger_matrix import _deal, _ingest, _one, _own, _trade
 
-from jarvise_assist.quick_live import ledger as ledger_mod
 from jarvise_assist.quick_live.fence import OutcomeView
 from jarvise_assist.quick_live.ledger import project
 from jarvise_assist.quick_live.repo import (
     AttemptSpec,
     _generation_flat,
+    append_event_in_tx,
     consume_planned,
+    planned_attempt_id,
     record_attempt,
     run_fenced_dispatch,
 )
+from jarvise_ingest.db import transaction
 
 pytestmark = pytest.mark.usefixtures("_no_socket")
 
@@ -71,7 +72,9 @@ def _expect(result, leg: str, *, flat: bool) -> None:
 
 
 def test_docstring_names_the_staleness_caveat() -> None:
-    assert "has not ingested" in (_generation_flat.__doc__ or "")
+    text = _generation_flat.__doc__ or ""
+    assert "has not ingested" in text
+    assert "not ingested yet" in text
 
 
 def test_planned_and_ttl_matrix(tmp_path: Path) -> None:
@@ -157,28 +160,108 @@ def test_working_and_open_allow_a_protective_leg(tmp_path: Path) -> None:
         conn.close()
 
 
-def test_recheck_aborts_when_the_phase_becomes_flat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Removing the flat check lets the sender run."""
+def _natural_flat(tmp_path: Path, name: str):
+    """Entry and stop fills net to zero, with a leftover PLANNED tp1 slot."""
+    conn, fp = _account(tmp_path, name)
+    admitted = _admit(conn, ExchangeBook(), fp, proposal=_deal(cap="100"))
+    assert admitted.ok and admitted.epoch is not None
+    recorded = record_attempt(
+        conn,
+        _spec(fp, int(admitted.epoch), "entry", "flat-entry"),
+        signed=b"signed",
+        signed_ts_ms=WALL,
+        recv_window_ms=5000,
+        now_wall_ms=WALL,
+        now_mono_ms=MONO,
+        with_planned=True,
+    )
+    assert recorded.ok, recorded.reason
+    conn.execute(
+        """
+        UPDATE assist_quick_attempt
+        SET state='TERMINAL', terminal_outcome='FILLED', exchange_order_id='55'
+        WHERE attempt_id='flat-entry'
+        """
+    )
+    conn.execute(
+        """
+        UPDATE assist_quick_attempt SET leg='tp1'
+        WHERE intent_id='intent-1' AND planned_slot='sl1'
+        """
+    )
+    conn.commit()
+    _own(conn, fp, "56", leg="sl", client_id="cid-sl-fill")
+    book = ExchangeBook()
+    _trade(book, 9, "1", order_id="55")
+    _trade(book, 10, "-1", order_id="56")
+    book.set_position("0")
+    assert _ingest(conn, fp, book).ok
+    return conn, fp, int(admitted.epoch)
+
+
+def test_leftover_planned_tp1_is_refused_after_a_real_flat(tmp_path: Path) -> None:
+    """A false predicate lets consume_planned flip the leftover slot."""
+    conn, _fp, _epoch = _natural_flat(tmp_path, "leftover.db")
+    try:
+        assert _one(conn, _fp).phase == "WORKING"
+        slot = planned_attempt_id("intent-1", "sl1")
+        assert _generation_flat(
+            conn,
+            venue=VENUE,
+            account_fp=_fp,
+            intent_id="intent-1",
+            leg="tp1",
+            now_ms=WALL,
+            attempt_id=slot,
+        )
+        flipped = consume_planned(conn, slot, WALL + 1)
+        assert flipped.send is False
+        assert flipped.reason == "generation_flat"
+        kept = conn.execute(
+            "SELECT state, planned_used, leg FROM assist_quick_attempt WHERE attempt_id=?",
+            (slot,),
+        ).fetchone()
+        assert kept["leg"] == "tp1"
+        assert kept["state"] == "PLANNED" and int(kept["planned_used"]) == 0
+    finally:
+        conn.close()
+
+
+def test_close_after_natural_flat_refuses_and_cancel_does_not(tmp_path: Path) -> None:
+    conn, fp, epoch = _natural_flat(tmp_path, "close-flat.db")
+    try:
+        closed = _record(conn, fp, epoch, "close", WALL, "flat-close")
+        assert closed.ok is False and closed.reason == "generation_flat"
+        cancelled = _record(conn, fp, epoch, "cancel", WALL, "flat-cancel")
+        assert cancelled.reason != "generation_flat"
+    finally:
+        conn.close()
+
+
+def test_recheck_refuses_a_recorded_stop_after_the_fill(tmp_path: Path) -> None:
+    """The stop was recorded while the position was open. A false predicate sends it."""
     conn, fp = _account(tmp_path, "recheck.db")
     try:
         admitted = _admit(conn, ExchangeBook(), fp, proposal=_deal(cap="100"))
         assert admitted.ok and admitted.epoch is not None
-        flag = {"flat": False}
-        real = ledger_mod.project
-
-        def forced(conn, venue, account_fp, settings=None, *, now_ms):
-            view = real(conn, venue, account_fp, settings, now_ms=now_ms)
-            if not flag["flat"]:
-                return view
-            intents = tuple(replace(item, phase="FLAT") for item in view.intents)
-            return replace(view, intents=intents)
-
-        monkeypatch.setattr(ledger_mod, "project", forced)
+        _own(conn, fp, "55", client_id="cid-entry")
+        _own(conn, fp, "99", leg="close", client_id="cid-exit")
+        book = ExchangeBook()
+        _trade(book, 9, "1", order_id="55")
+        book.set_position("1")
+        assert _ingest(conn, fp, book).ok
+        assert _one(conn, fp).phase == "OPEN"
         sent = {"n": 0}
 
         def _sender(_body: bytes) -> OutcomeView:
             sent["n"] += 1
             return OutcomeView(status="FILLED")
+
+        def _flatten() -> None:
+            closing = ExchangeBook()
+            _trade(closing, 10, "-1", order_id="99")
+            closing.set_position("0")
+            assert _ingest(conn, fp, closing).ok
 
         dispatched = run_fenced_dispatch(
             conn,
@@ -190,7 +273,7 @@ def test_recheck_aborts_when_the_phase_becomes_flat(tmp_path: Path, monkeypatch:
             recv_window_ms=5000,
             wall_ms=lambda: WALL,
             mono_ms=lambda: MONO,
-            on_persisted=lambda: flag.__setitem__("flat", True),
+            on_persisted=_flatten,
         )
         assert dispatched.sent is False
         assert dispatched.reason == "generation_flat"
@@ -199,50 +282,74 @@ def test_recheck_aborts_when_the_phase_becomes_flat(tmp_path: Path, monkeypatch:
             "SELECT state FROM assist_quick_attempt WHERE attempt_id='recheck-sl'"
         ).fetchone()
         assert state["state"] == "ABORTED"
+        cancelled = _record(conn, fp, int(admitted.epoch), "cancel", WALL, "recheck-cancel")
+        assert cancelled.reason != "generation_flat"
     finally:
         conn.close()
 
 
-def test_consume_planned_stays_planned_when_phase_is_forced_flat(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    conn, fp = _account(tmp_path, "consume.db")
+def test_filled_entry_without_ingested_fills_allows_the_stop(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, "unfilled.db")
     try:
         admitted = _admit(conn, ExchangeBook(), fp, proposal=_deal(cap="100"))
         assert admitted.ok and admitted.epoch is not None
-        recorded = record_attempt(
-            conn,
-            _spec(fp, int(admitted.epoch), "entry", "consume-entry"),
-            signed=b"signed",
-            signed_ts_ms=WALL,
-            recv_window_ms=5000,
-            now_wall_ms=WALL,
-            now_mono_ms=MONO,
-            with_planned=True,
+        _own(conn, fp, "55", client_id="cid-entry")
+        assert conn.execute("SELECT COUNT(*) AS n FROM assist_quick_fill").fetchone()["n"] == 0
+        assert (
+            _generation_flat(
+                conn,
+                venue=VENUE,
+                account_fp=fp,
+                intent_id="intent-1",
+                leg="sl",
+                now_ms=WALL,
+                attempt_id="missing-fills",
+            )
+            is False
         )
-        assert recorded.ok, recorded.reason
-        slot = conn.execute(
-            """
-            SELECT attempt_id FROM assist_quick_attempt
-            WHERE leg='sl' AND state='PLANNED' AND planned_used=0
-            """
-        ).fetchone()
-        assert slot is not None
-        real = ledger_mod.project
+        follow = _record(conn, fp, int(admitted.epoch), "sl", WALL, "unfilled-sl")
+        assert follow.reason != "generation_flat"
+    finally:
+        conn.close()
 
-        def forced(conn, venue, account_fp, settings=None, *, now_ms):
-            view = real(conn, venue, account_fp, settings, now_ms=now_ms)
-            intents = tuple(replace(item, phase="FLAT") for item in view.intents)
-            return replace(view, intents=intents)
 
-        monkeypatch.setattr(ledger_mod, "project", forced)
-        flipped = consume_planned(conn, str(slot["attempt_id"]), WALL + 1)
-        assert flipped.send is False
-        assert flipped.reason == "generation_flat"
-        kept = conn.execute(
-            "SELECT state, planned_used FROM assist_quick_attempt WHERE attempt_id=?",
-            (slot["attempt_id"],),
-        ).fetchone()
-        assert kept["state"] == "PLANNED" and int(kept["planned_used"]) == 0
+def test_rejected_entry_refuses_a_protective_leg(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, "rejected.db")
+    try:
+        admitted = _admit(conn, ExchangeBook(), fp, proposal=_deal(cap="100"))
+        assert admitted.ok and admitted.epoch is not None
+        _own(conn, fp, "55", client_id="cid-entry", outcome="REJECTED")
+        refused = _record(conn, fp, int(admitted.epoch), "sl", WALL, "rejected-sl")
+        assert refused.ok is False and refused.reason == "generation_flat"
+        cancelled = _record(conn, fp, int(admitted.epoch), "cancel", WALL, "rejected-cancel")
+        assert cancelled.reason != "generation_flat"
+    finally:
+        conn.close()
+
+
+def test_expired_and_closed_keeps_plan_expired(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, "expired-closed.db")
+    try:
+        admitted = _admit(conn, ExchangeBook(), fp, proposal=_deal(cap="100"))
+        assert admitted.ok and admitted.epoch is not None
+        with transaction(conn):
+            append_event_in_tx(
+                conn,
+                kind="external_settle",
+                now_ms=WALL,
+                venue=VENUE,
+                symbol="BTCUSDT",
+                intent_id="intent-1",
+                detail={
+                    "op": "external_settle",
+                    "through_trade_id": 0,
+                    "boundary_ts_ms": WALL,
+                    "known_trade_ids": [],
+                },
+            )
+        later = WALL + _TTL_MS
+        for leg in ("entry", "sl", "cancel"):
+            result = _record(conn, fp, int(admitted.epoch), leg, later, f"both-{leg}")
+            assert result.reason == "plan_expired", leg
     finally:
         conn.close()
