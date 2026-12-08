@@ -222,7 +222,7 @@ Logging cadence and the quote-age keys are settings in spec §5.2 (`quick_quote_
 
 These hidden inert keys are the bot-Quick risk policy. Nothing on the entry path reads them yet. PR-7a does not enforce a cap, a streak, a slot limit, or a group. Ledger integration (PR-7b) and the later confirm call-out are what enforce a decision. Hand Quick is unchanged.
 
-`quick_day_reset_time` defaults to **00:00 Asia/Bangkok** (decision D2). That is one value away from the spec's 07:30. The day starts at this clock. A moment before it belongs to the previous calendar day's start.
+`quick_day_reset_time` defaults to **00:00 Asia/Bangkok** (decision D2). That is one value away from the spec's 07:30. The day starts at this clock. Before the reset time, the day is the previous calendar day.
 
 A value of `0` turns that leg off: `quick_day_loss_cap_r`, `quick_day_loss_cap_pct`, and `quick_max_consec_losses`. `quick_unmapped_symbol_action` is not a setting. The only legal action is the constant `refuse`.
 
@@ -230,7 +230,7 @@ A value of `0` turns that leg off: `quick_day_loss_cap_r`, `quick_day_loss_cap_p
 
 Decimal text stored by the CLI drops trailing zeros, so the percent-cap default `1.0` is shown as `1`.
 
-`jarvise assist quick-account setting set` and `clear` refuse one of these keys with `policy_invalid` when the merged values break either invariant against the current `quick_risk_pct` and `quick_fee_bps_per_side`: `cap_U >= quick_max_concurrent` over enabled legs, and `cap_U × (1 + tol/100) >= quick_max_concurrent × (1 + c)`. At the registry default risk `0.5` and fee `6` bps, the defaults pass (`2 >= 2`, `2.04 >= 2.026`). The percent leg in U is `quick_day_loss_cap_pct / quick_risk_pct`. Other hidden keys are not part of this check. A database whose stored `quick_risk_pct` is above `0.5` can make the default percent leg smaller than `quick_max_concurrent`, and the write is then refused until a leg or the slot cap is changed.
+`jarvise assist quick-account setting set` and `clear` run the invariant check only for `quick_day_loss_cap_r`, `quick_day_loss_cap_pct`, `quick_cap_tol_pct`, `quick_max_concurrent`, `quick_cost_notional_per_u`, `quick_funding_horizon_h`, and `quick_funding_est_bps_per_8h`. The check refuses the write when the merged values break either comparison against the current `quick_risk_pct` and `quick_fee_bps_per_side`: `cap_U >= quick_max_concurrent` over enabled legs, and `cap_U × (1 + tol/100) >= quick_max_concurrent × (1 + c)`. The command prints `reason` `policy_invalid`, `detail` as the list of failed comparisons, plus `risk_pct` and `fee_bps_per_side` as the values it read. Reset time, groups, the streak keys, and the group cap write normally even when the current numbers already fail that check. At the registry default risk `0.5` and fee `6` bps, the defaults pass (`2 >= 2`, `2.04 >= 2.026`). The percent leg in U is `quick_day_loss_cap_pct / quick_risk_pct`. A database whose stored `quick_risk_pct` is above `0.5` can make the default percent leg smaller than `quick_max_concurrent`. An invariant-key write is then refused until a leg or the slot cap is changed.
 
 | Key | Alias | Default | Range |
 |---|---|---|---|
