@@ -120,14 +120,14 @@ def test_supervisor_restarts_after_backoff_and_alerts(tmp_path: Path) -> None:
         assert first is not None and second is not None
         assert first is not second
         assert not first.is_alive()
-        assert recorded == [5.0, 5.0, 5.0]
+        assert recorded == [5.0, 10.0, 20.0]
         assert monitor.crashes("guard") == 3
         assert any("เธรดเฝ้าล้มซ้ำ" in text for text in sent)
     finally:
         monitor.stop()
 
 
-def test_a_successful_pass_resets_the_crash_count(tmp_path: Path) -> None:
+def test_one_healthy_pass_does_not_reset_the_crash_count(tmp_path: Path) -> None:
     state = {"n": 0}
 
     def wait(_seconds: float) -> bool:
@@ -155,8 +155,41 @@ def test_a_successful_pass_resets_the_crash_count(tmp_path: Path) -> None:
         monitor.reap()
         monitor.join_lane("guard", 2)
         assert state["n"] == 3
-        assert monitor.crashes("guard") == 0
+        assert monitor.crashes("guard") == 2
         monitor.reap()
+        assert monitor.crashes("guard") == 2
+    finally:
+        monitor.stop()
+
+
+def test_three_healthy_passes_reset_the_crash_count(tmp_path: Path) -> None:
+    state = {"n": 0}
+
+    def wait(_seconds: float) -> bool:
+        return state["n"] >= 5
+
+    def flaky(_conn: object, **_kwargs: object) -> None:
+        state["n"] += 1
+        if state["n"] < 3:
+            raise RuntimeError("boom")
+
+    monitor = start_quick_monitor(
+        db_path=tmp_path / "healthy.db",
+        wait=wait,
+        start_thread=False,
+        clock=lambda: 5_000,
+        guard_pass=flaky,
+        alerter=Alerter(lambda _text: 1),
+    )
+    assert monitor is not None
+    try:
+        monitor.start_lane("guard")
+        monitor.join_lane("guard", 2)
+        monitor.reap()
+        monitor.join_lane("guard", 2)
+        monitor.reap()
+        monitor.join_lane("guard", 2)
+        assert state["n"] == 5
         assert monitor.crashes("guard") == 0
     finally:
         monitor.stop()
@@ -216,3 +249,156 @@ def test_jobs_main_on_an_empty_database_builds_no_client(
                 handler.close()
         log.setLevel(level)
         log.propagate = propagate
+
+
+def test_open_db_failure_still_reaches_serve(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+
+    from jarvise import jobs
+
+    db = tmp_path / "boom.db"
+    monkeypatch.setenv("JARVISE_DB", str(db))
+    monkeypatch.delenv("JARVISE_QUICK_GUARD", raising=False)
+    for name in ("BINANCE_API_KEY", "BINANCE_API_SECRET", "BINANCE_API_PRIVATE_KEY_PATH"):
+        monkeypatch.delenv(name, raising=False)
+    callers: list[str] = []
+    opened = threading.Event()
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        callers.append(threading.current_thread().name)
+        opened.set()
+        raise sqlite3.OperationalError("locked")
+
+    monkeypatch.setattr("jarvise_assist.quick_live.monitor.open_db", boom)
+    order: list[str] = []
+    monkeypatch.setattr(jobs, "start_listener_thread", lambda: order.append("listener"))
+    monkeypatch.setattr(jobs, "serve", lambda port=8090: order.append(f"serve:{port}"))
+    found: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            found.append(record.getMessage())
+
+    log = logging.getLogger("jarvise_assist")
+    child = logging.getLogger("jarvise_assist.quick_live.monitor")
+    handler = _Capture()
+    level, propagate, handlers = log.level, log.propagate, list(log.handlers)
+    child.addHandler(handler)
+    child.setLevel(logging.WARNING)
+    monitor = None
+    try:
+        jobs.main()
+        assert order == ["listener", "serve:8090"]
+        assert opened.wait(2)
+        assert callers == ["quick-monitor"]
+        monitor = current_monitor()
+        assert monitor is not None
+        monitor.stop()
+        monitor = None
+        assert any("OperationalError" in message and "locked" in message for message in found)
+    finally:
+        child.removeHandler(handler)
+        running = current_monitor()
+        if running is not None:
+            running.stop()
+        for item in list(log.handlers):
+            if item not in handlers:
+                log.removeHandler(item)
+                item.close()
+        log.setLevel(level)
+        log.propagate = propagate
+
+
+def test_a_failing_database_open_does_not_kill_the_supervisor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    recorded: list[float] = []
+
+    def wait(seconds: float) -> bool:
+        recorded.append(seconds)
+        return True
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise sqlite3.OperationalError("locked")
+
+    monkeypatch.setattr("jarvise_assist.quick_live.monitor.open_db", boom)
+    monitor = start_quick_monitor(db_path=tmp_path / "supervisor.db", wait=wait, start_thread=True)
+    assert monitor is not None
+    try:
+        supervisor = monitor._supervisor
+        assert supervisor is not None
+        supervisor.join(2)
+        assert recorded == [1.0]
+        assert not supervisor.is_alive()
+    finally:
+        monitor.stop()
+
+
+def test_lane_open_failure_is_a_crash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+
+    recorded: list[float] = []
+
+    def wait(seconds: float) -> bool:
+        recorded.append(seconds)
+        return True
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise sqlite3.OperationalError("locked")
+
+    monkeypatch.setattr("jarvise_assist.quick_live.monitor.open_owned", boom)
+    monitor = start_quick_monitor(db_path=tmp_path / "lane-open.db", wait=wait, start_thread=False)
+    assert monitor is not None
+    try:
+        monitor.start_lane("guard")
+        monitor.join_lane("guard", 2)
+        monitor.reap()
+        assert monitor.crashes("guard") == 1
+        assert recorded == [5.0]
+    finally:
+        monitor.stop()
+
+
+def test_a_lane_that_returns_without_a_stop_is_a_crash(tmp_path: Path) -> None:
+    recorded: list[float] = []
+
+    def wait(seconds: float) -> bool:
+        recorded.append(seconds)
+        return True
+
+    monitor = start_quick_monitor(db_path=tmp_path / "bare.db", wait=wait, start_thread=False)
+    assert monitor is not None
+    monitor._loop = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
+    try:
+        monitor.start_lane("guard")
+        monitor.join_lane("guard", 2)
+        assert monitor.crashes("guard") == 0
+        monitor.reap()
+        assert monitor.crashes("guard") == 1
+        assert recorded == [5.0]
+    finally:
+        monitor.stop()
+
+
+def test_restart_helpers_fall_back_when_the_database_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise sqlite3.OperationalError("locked")
+
+    monkeypatch.setattr("jarvise_assist.quick_live.monitor.open_db", boom)
+    monitor = start_quick_monitor(db_path=tmp_path / "helpers.db", start_thread=False)
+    assert monitor is not None
+    try:
+        assert monitor._restart_backoff() == 5
+        assert monitor._restart_alert_after() == 3
+        assert monitor._healthy_reset() == 3
+        monitor._crashes["guard"] = 8
+        assert monitor._restart_delay("guard") == 300.0
+        monitor._maybe_alert("guard")
+    finally:
+        monitor.stop()
