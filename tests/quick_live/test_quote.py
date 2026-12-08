@@ -256,3 +256,23 @@ def test_sampling_is_off_and_ranges_follow_spec() -> None:
     assert on is not None and on.default == "off" and on.choices == ("on", "off")
     paxg = inert_by_name("quick_spread_bps_paxg")
     assert paxg is not None and (paxg.decimal_min, paxg.decimal_max, paxg.default) == ("0.5", "20", "5")
+
+
+@pytest.mark.parametrize("raw", ["1E+999999999", "1E-999999999", "1E+31", "1E-31", "1" * 41])
+def test_huge_exponent_or_long_text_is_an_error(raw: str) -> None:
+    book, premium, price = bodies(("BTCUSDT", "ETHUSDT"))
+    premium[0]["markPrice"] = raw
+    price[0]["price"] = raw
+    batch = parse_quotes(book, premium, price, age_ms=10, max_age_ms=3000, universe=("BTCUSDT", "ETHUSDT"))
+    assert [q.symbol for q in batch.quotes] == ["ETHUSDT"]
+    assert batch.errors >= 1
+
+
+def test_price_like_values_still_parse() -> None:
+    book, premium, price = bodies(("BTCUSDT",))
+    book[0]["bidPrice"] = "0.00001234"
+    book[0]["askPrice"] = "0.00001235"
+    premium[0]["markPrice"] = "0.00001234"
+    price[0]["price"] = "0.00001234"
+    batch = parse_quotes(book, premium, price, age_ms=10, max_age_ms=3000, universe=("BTCUSDT",))
+    assert batch.errors == 0 and len(batch.quotes) == 1

@@ -143,3 +143,28 @@ def test_source_filter_keeps_confirm_rows_apart(tmp_path: Path) -> None:
     assert sorted(confirm["symbols"]) == ["BTCUSDT", "PAXGUSDT"]  # type: ignore[call-overload]
     bad = CliRunner().invoke(quick_account_app, ["spread-report", "--db", str(db), "--source", "x"])
     assert bad.exit_code == 2 and json.loads(bad.output) == {"ok": False, "reason": "source"}
+
+
+def test_corrupt_rows_never_raise_or_expand(tmp_path: Path) -> None:
+    conn = connect(tmp_path)
+    try:
+        conn.executemany(
+            "INSERT INTO assist_quick_spread_sample "
+            "(ts_ms, venue, symbol, spread_bps, mark_last_dev_pct, quote_age_ms, source) VALUES (?,?,?,?,?,?,?)",
+            [
+                (NOW, "live", "BTCUSDT", "1E+999999999", "x", "junk", "interval"),
+                (NOW, "live", "BTCUSDT", "2", "0.01", 40, "interval"),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    ro = open_readonly(tmp_path / "quick.db")
+    try:
+        payload = spread_report_payload(ro, symbol=None, since_days=None, now_ms=NOW)
+    finally:
+        ro.close()
+    btc = payload["symbols"]["BTCUSDT"]  # type: ignore[index]
+    assert btc["count"] == 2
+    assert btc["spread_bps"]["max"] == "2"  # type: ignore[index]
+    assert btc["quote_age_ms"]["max"] == "40"  # type: ignore[index]

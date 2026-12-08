@@ -201,3 +201,12 @@ def test_zero_volume_bar_is_kept() -> None:
     body[1][5] = "0"
     out = closed_candles(body, "1m", server_now_ms=BASE + 10 * step, settings=SETTINGS)
     assert out.status != "error" and len(out.bars) == 3
+
+
+@pytest.mark.parametrize("raw", ["1E+999999999", "1" * 41])
+def test_huge_candle_value_is_an_error(raw: str) -> None:
+    step = INTERVAL_MS["1m"]
+    body = series(step, 3)
+    body[1][5] = raw
+    out = closed_candles(body, "1m", server_now_ms=BASE + 10 * step, settings=SETTINGS)
+    assert out.status == "error"

@@ -68,7 +68,7 @@ _CONFIRM_SLOT = threading.BoundedSemaphore(1)
 
 @dataclass(frozen=True)
 class SampleOutcome:
-    """``off``, ``ok``, ``read_failed``, ``setting_failed`` or ``db_failed``."""
+    """``off``, ``ok``, ``read_failed``, ``setting_failed``, ``parse_failed`` or ``db_failed``."""
 
     status: str
     rows: int = 0
@@ -93,7 +93,11 @@ def run_sample_lane(
     client_factory: ClientFactory | None = None,
     mono: MonoFn | None = None,
 ) -> SampleOutcome:
-    """One interval cycle. Off returns before any client is built."""
+    """One interval cycle. Off returns before any client is built.
+
+    ``now_ms`` is the supervisor's pass time and is not used for rows; each
+    row is stamped with ``clock()`` after the reads.
+    """
     wall = clock if clock is not None else _wall_ms
     monotonic = mono if mono is not None else time.monotonic
     if not sampling_on(conn):
@@ -107,9 +111,10 @@ def run_sample_lane(
         logger.warning("quick spread sample settings failed: %s", type(exc).__name__)
         inc_counter("jarvise_quick_spread_sample_total", result="setting_failed")
         return SampleOutcome("setting_failed")
-    started = monotonic()
     try:
-        bodies = _read_three(conn, (), client_factory=client_factory, timeout_s=None, deadline=None)
+        started, bodies = _read_three(
+            conn, (), client_factory=client_factory, timeout_s=None, deadline=None, mono=monotonic
+        )
     except Exception as exc:
         logger.warning("quick spread sample read failed: %s", type(exc).__name__)
         inc_counter("jarvise_quick_spread_sample_total", result="read_failed")
@@ -136,12 +141,18 @@ def run_sample_lane(
         return SampleOutcome("parse_failed", errors=batch.errors)
     try:
         written = insert_samples(conn, batch.quotes, ts_ms=stamp, source="interval")
-        pruned = prune_samples(conn, now_ms=stamp, retention_days=retention_days)
-    except sqlite3.Error as exc:
+    except Exception as exc:
         _rollback(conn)
         logger.warning("quick spread sample write failed: %s", type(exc).__name__)
         inc_counter("jarvise_quick_spread_sample_total", result="db_failed")
         return SampleOutcome("db_failed", errors=batch.errors)
+    try:
+        pruned = prune_samples(conn, now_ms=stamp, retention_days=retention_days)
+    except Exception as exc:
+        _rollback(conn)
+        logger.warning("quick spread sample prune failed: %s", type(exc).__name__)
+        inc_counter("jarvise_quick_spread_sample_total", result="prune_failed")
+        pruned = 0
     inc_counter("jarvise_quick_spread_sample_total", result="ok")
     set_gauge("jarvise_quick_spread_sample_rows", float(written))
     return SampleOutcome("ok", rows=written, errors=batch.errors, pruned=pruned)
@@ -190,12 +201,12 @@ def insert_samples(
 def prune_samples(conn: sqlite3.Connection, *, now_ms: int, retention_days: int) -> int:
     """Delete this table's rows older than the retention window. Nothing else.
 
-    One delete per symbol so the ``(symbol, ts_ms)`` index bounds each scan.
+    One delete per Quick symbol so the ``(symbol, ts_ms)`` index bounds each
+    scan. Only the sampler writes this table, and only Quick symbols.
     """
     cutoff = now_ms - retention_days * _DAY_MS
-    symbols = [str(row[0]) for row in conn.execute("SELECT DISTINCT symbol FROM assist_quick_spread_sample")]
     removed = 0
-    for symbol in symbols:
+    for symbol in QUICK_UNIVERSE:
         cursor = conn.execute(
             "DELETE FROM assist_quick_spread_sample WHERE symbol = ? AND ts_ms < ?",
             (symbol, cutoff),
@@ -275,18 +286,18 @@ def confirm_sample_worker(
     try:
         from jarvise_ingest.db import connect
 
-        started = monotonic()
-        deadline = started + budget_ms / _MS
+        deadline = monotonic() + budget_ms / _MS
         # No migrate: the confirm connection already migrated this file, and a
         # migrate here would run DDL next to the confirm's own transaction.
         conn = connect(path)
         timeout_s = max(1, math.ceil(budget_ms / _MS))
-        bodies = _read_three(
+        started, bodies = _read_three(
             conn,
             (("symbol", symbol),),
             client_factory=client_factory,
             timeout_s=timeout_s,
             deadline=(deadline, monotonic),
+            mono=monotonic,
         )
         if bodies is None or monotonic() > deadline:
             inc_counter("jarvise_quick_confirm_sample_total", result="over_budget")
@@ -298,8 +309,11 @@ def confirm_sample_worker(
             max_age_ms=max_age_ms,
             universe=(symbol,),
         )
+        if not batch.quotes:
+            inc_counter("jarvise_quick_confirm_sample_total", result="parse_failed")
+            return SampleOutcome("parse_failed", errors=batch.errors)
         written = insert_samples(conn, batch.quotes, ts_ms=stamp, source="confirm")
-        inc_counter("jarvise_quick_confirm_sample_total", result="ok" if written else "parse_failed")
+        inc_counter("jarvise_quick_confirm_sample_total", result="ok")
         return SampleOutcome("ok", rows=written, errors=batch.errors)
     except Exception as exc:
         logger.warning("quick confirm sample failed: %s", type(exc).__name__)
@@ -343,16 +357,22 @@ def _read_three(
     client_factory: ClientFactory | None,
     timeout_s: int | None,
     deadline: tuple[float, MonoFn] | None,
-) -> tuple[Any, Any, Any] | None:
-    """bookTicker, premiumIndex, ticker/price in that order. None when over the deadline."""
+    mono: MonoFn,
+) -> tuple[float, tuple[Any, Any, Any] | None]:
+    """bookTicker, premiumIndex, ticker/price in that order.
+
+    Returns the monotonic time just before the ``bookTicker`` send, and the
+    bodies, or None when over the deadline.
+    """
     public, client = open_live_public(conn, client_factory)
     try:
+        started = mono()
         bodies: list[Any] = []
         for path in (BOOK_PATH, PREMIUM_PATH, PRICE_PATH):
             if deadline is not None and deadline[1]() > deadline[0]:
-                return None
+                return started, None
             bodies.append(public.public_read(path, pairs, timeout_s=timeout_s))
-        return bodies[0], bodies[1], bodies[2]
+        return started, (bodies[0], bodies[1], bodies[2])
     finally:
         client.close()
 

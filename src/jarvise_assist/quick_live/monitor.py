@@ -676,13 +676,17 @@ class QuickMonitor:
                 intent="-",
                 generation=0,
                 now_ms=self._clock(),
-                text=alert_text("lane_crash", name),
+                text=_SAMPLE_CRASH_TEXT if name == "sample" else alert_text("lane_crash", name),
             )
         except Exception as exc:
             logger.warning("quick restart alert failed: %s: %s", type(exc).__name__, exc)
         finally:
             if conn is not None:
                 conn.close()
+
+
+# The sample lane is observation only; its crash must not read like a guard failure.
+_SAMPLE_CRASH_TEXT = "Quick ตัวสุ่มสเปรดล้มซ้ำ (สังเกตอย่างเดียว การเฝ้ายังทำงาน)"
 
 
 def _stored_int(conn: sqlite3.Connection, key: str) -> int:

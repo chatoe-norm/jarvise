@@ -4,14 +4,17 @@ Bodies are Binance USD-M public replies: ``/fapi/v1/ticker/bookTicker``,
 ``/fapi/v1/premiumIndex`` and ``/fapi/v1/ticker/price``, either the
 all-symbols list or one symbol's object. A symbol needs a valid row in all
 three bodies to become a quote. A malformed, crossed, or missing row is
-counted as an error and never becomes a row, and so is a value whose
+counted as an error and never becomes a row, and so is a value longer than
+``_MAX_TEXT`` characters, beyond ``_MAX_EXPONENT`` in magnitude, or whose
 arithmetic overflows. A stale quote is flagged, not dropped.
 
 ``quote_age_ms`` is the REST fetch age the caller measured: local monotonic
-time from sending the ``bookTicker`` request to recording the row. It is not
-the book row's ``time`` field, which is the last change of that book and is
-old on a quiet but current book. Thresholds come only from the hidden inert registry. The later
-price-guard PR reads the same functions.
+time from just before the ``bookTicker`` request to recording the row. It is
+not the book row's ``time`` field, which is the last change of that book and
+is old on a quiet but current book.
+
+Thresholds come only from the hidden inert registry. The later price-guard
+PR reads the same functions.
 """
 
 from __future__ import annotations
@@ -27,6 +30,10 @@ from jarvise_assist.quick_live.settings_inert import default_inert_text, parse_s
 
 PAXG_SYMBOL = "PAXGUSDT"
 # Spec §4.4: the seven majors plus PAXG.
+# Input bounds, not policy thresholds: exchange prices are short decimal text.
+_MAX_TEXT = 40
+_MAX_EXPONENT = 30
+
 QUICK_UNIVERSE: tuple[str, ...] = (*ASSIST_SYMBOLS, PAXG_SYMBOL)
 
 BOOK_PATH = "/fapi/v1/ticker/bookTicker"
@@ -269,14 +276,26 @@ def _rows_by_symbol(body: Any, wanted: Sequence[str]) -> tuple[dict[str, Mapping
     return found, errors
 
 
-def _positive(raw: Any) -> Decimal | None:
-    if type(raw) is not str:
+def plausible_decimal(raw: Any) -> Decimal | None:
+    """A finite Decimal of price-like size from exchange text, else None.
+
+    Bounds the text length and the exponent so a later ``decimal_text`` can
+    never expand a value into a huge string.
+    """
+    if type(raw) is not str or len(raw) > _MAX_TEXT:
         return None
     try:
         number = Decimal(raw)
     except InvalidOperation:
         return None
-    if not number.is_finite() or number <= 0:
+    if not number.is_finite() or abs(number.adjusted()) > _MAX_EXPONENT:
+        return None
+    return number
+
+
+def _positive(raw: Any) -> Decimal | None:
+    number = plausible_decimal(raw)
+    if number is None or number <= 0:
         return None
     return number
 

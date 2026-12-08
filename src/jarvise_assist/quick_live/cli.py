@@ -527,12 +527,12 @@ def spread_report_payload(
     for name, items in sorted(grouped.items()):
         spreads = [_report_decimal(item["spread_bps"]) for item in items]
         devs = [_report_decimal(item["mark_last_dev_pct"]) for item in items]
-        ages = [Decimal(int(item["quote_age_ms"])) for item in items if item["quote_age_ms"] is not None]
+        ages = [age for age in (_report_age(item["quote_age_ms"]) for item in items) if age is not None]
         over: dict[str, int] = {"spread": 0, "spread_hard": 0, "mark_last": 0, "stale": 0}
         sources: dict[str, int] = {}
         venues: set[str] = set()
         for item, spread, dev in zip(items, spreads, devs, strict=True):
-            age = item["quote_age_ms"]
+            age = _report_age(item["quote_age_ms"])
             for flag in quote_flags(
                 name,
                 spread_bps=spread,
@@ -587,7 +587,16 @@ def _report_decimal(raw: object) -> Decimal | None:
         value = Decimal(str(raw))
     except ArithmeticError:
         return None
-    return value if value.is_finite() else None
+    # Same size bound as the parser, so a corrupt row cannot expand on output.
+    if not value.is_finite() or (value != 0 and abs(value.adjusted()) > 30):
+        return None
+    return value
+
+
+def _report_age(raw: object) -> Decimal | None:
+    if type(raw) is not int:
+        return None
+    return Decimal(raw)
 
 
 def _percentiles(values: list[Decimal]) -> dict[str, str | None]:

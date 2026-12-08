@@ -15,10 +15,10 @@ from __future__ import annotations
 import re
 import sqlite3
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any, Literal, Protocol
 
-from jarvise_assist.quick_live.quote import read_inert
+from jarvise_assist.quick_live.quote import plausible_decimal, read_inert
 
 KLINES_PATH = "/fapi/v1/klines"
 INTERVAL_MS: dict[str, int] = {
@@ -124,6 +124,8 @@ def closed_candles(
             return CandleRead("error", (), "order")
         bars.append(bar)
     cutoff = server_now_ms - settings.close_grace_s * _MS
+    # Spec §3.5.11: close time <= server now - grace. With grace >= 0 a bar
+    # counts no earlier than its own close_ms.
     closed = tuple(bar for bar in bars if bar.close_ms <= cutoff)
     if not closed:
         return CandleRead("stale", (), "no_closed_bar")
@@ -153,14 +155,9 @@ def _bar(row: Any, step: int) -> Bar | None:
         return None
     prices: list[Decimal] = []
     for index, raw in enumerate(row[1:6]):
-        if type(raw) is not str:
-            return None
-        try:
-            value = Decimal(raw)
-        except InvalidOperation:
-            return None
+        value = plausible_decimal(raw)
         # OHLC must be positive; volume may be zero.
-        if not value.is_finite() or value < 0 or (index < 4 and value == 0):
+        if value is None or value < 0 or (index < 4 and value == 0):
             return None
         prices.append(value)
     open_p, high, low, close, volume = prices

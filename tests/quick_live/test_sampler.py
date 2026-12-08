@@ -502,7 +502,7 @@ def test_worker_failure_and_budget_write_nothing(tmp_path: Path) -> None:
         db, "BTCUSDT", budget_ms=1000, max_age_ms=3000, client_factory=exchange.factory
     )
     assert out.status == "read_failed"
-    ticks = iter([0.0, 0.5, 2.0, 2.0, 2.0])
+    ticks = iter([0.0, 0.0, 0.5, 2.0, 2.0, 2.0])
     slow = Exchange()
     out = confirm_sample_worker(
         db,
@@ -660,3 +660,87 @@ def test_spawn_that_ran_work_then_raised_releases_once(tmp_path: Path) -> None:
         sampler_mod._CONFIRM_SLOT.release()
     finally:
         conn.close()
+
+
+def test_serializer_fault_is_db_failed_not_a_crash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    exchange = Exchange()
+    conn = connect(tmp_path)
+    try:
+        _turn_on(conn)
+
+        def boom(_value: object) -> str:
+            raise MemoryError("huge")
+
+        monkeypatch.setattr(sampler_mod, "decimal_text", boom)
+        out = run_sample_lane(conn, now_ms=NOW, clock=lambda: NOW, client_factory=exchange.factory)
+        assert out.status == "db_failed"
+        assert _samples(conn) == []
+    finally:
+        conn.close()
+
+
+def test_prune_failure_keeps_written_rows_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    exchange = Exchange()
+    conn = connect(tmp_path)
+    try:
+        _turn_on(conn)
+
+        def boom(*_a: object, **_k: object) -> int:
+            raise sqlite3.OperationalError("locked")
+
+        monkeypatch.setattr(sampler_mod, "prune_samples", boom)
+        out = run_sample_lane(conn, now_ms=NOW, clock=lambda: NOW, client_factory=exchange.factory)
+        assert out.status == "ok" and out.rows == 8 and out.pruned == 0
+        assert len(_samples(conn)) == 8
+    finally:
+        conn.close()
+
+
+def test_worker_zero_valid_rows_is_parse_failed(tmp_path: Path) -> None:
+    exchange = Exchange()
+    original = exchange.handler
+
+    def crossed(request: httpx.Request) -> httpx.Response:
+        response = original(request)
+        if request.url.path == "/fapi/v1/ticker/bookTicker":
+            row = response.json()
+            row["askPrice"] = "1"
+            return httpx.Response(200, json=row)
+        return response
+
+    exchange.handler = crossed  # type: ignore[method-assign]
+    db = tmp_path / "w.db"
+    connect(tmp_path, "w.db").close()
+    out = confirm_sample_worker(
+        db, "BTCUSDT", budget_ms=1000, max_age_ms=3000, client_factory=exchange.factory
+    )
+    assert out.status == "parse_failed"
+    check = connect(tmp_path, "w.db")
+    try:
+        assert _samples(check) == []
+    finally:
+        check.close()
+
+
+def test_sample_lane_crash_alert_says_observation_only(tmp_path: Path) -> None:
+    from jarvise_assist.quick_live.alerts import Alerter, alert_text
+
+    sent: list[str] = []
+    monitor = start_quick_monitor(
+        db_path=tmp_path / "alert.db",
+        wait=lambda _s: True,
+        start_thread=False,
+        clock=lambda: NOW,
+        alerter=Alerter(lambda text: sent.append(text) or 1),
+    )
+    assert monitor is not None
+    try:
+        monitor._crashes["sample"] = 9
+        monitor._maybe_alert("sample")
+        monitor._crashes["guard"] = 9
+        monitor._maybe_alert("guard")
+    finally:
+        monitor.stop()
+    assert len(sent) == 2
+    assert sent[0] != alert_text("lane_crash", "sample") and "สเปรด" in sent[0]
+    assert sent[1] == alert_text("lane_crash", "guard")
