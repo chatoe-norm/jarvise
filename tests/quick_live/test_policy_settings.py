@@ -81,6 +81,20 @@ def test_policy_keys_are_appended_in_order() -> None:
         "quick_alert_flush_max",
         "quick_alert_send_timeout_s",
         "quick_guard_incomplete_grace_passes",
+        "quick_spread_sampling_on",
+        "quick_spread_sample_interval_s",
+        "quick_spread_retention_days",
+        "quick_confirm_sample_budget_ms",
+        "quick_spread_bps_major",
+        "quick_spread_bps_paxg",
+        "quick_spread_pct_of_stop",
+        "quick_spread_hard_bps",
+        "quick_mark_last_dev_pct",
+        "quick_mark_last_dev_pct_paxg",
+        "quick_quote_max_age_rest_ms",
+        "quick_candle_close_grace_s",
+        "quick_candle_max_age_mult",
+        "quick_candle_read_limit",
     )
     assert keys[-len(POLICY_KEYS) - len(tail) : -len(tail)] == list(POLICY_KEYS)
     assert tuple(keys[-len(tail) :]) == tail
