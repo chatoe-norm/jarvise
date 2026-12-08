@@ -8,7 +8,7 @@
 |------|--------|-----|
 | RPO (data loss) | ≤ 24 h | Nightly backup; paper fills at most every 4 h, live orders are also recorded on the venue |
 | RTO (time to serve) | ≤ 60 min | Scripts restore SQLite + volumes; redeploy from `main` rebuilds images |
-| Safety after restore | Kill-switch engaged until reviewed | Redis state returns with the backup; the owner clears it on Ops after a written review |
+| Safety after restore | Kill-switch engaged until reviewed | A SQLite or Redis restore engages the kill switch before any writer starts; the owner clears it on Ops after a written review |
 
 ## What is backed up
 
@@ -50,7 +50,17 @@ cd /opt/jarvise
 bash infra/backup/restore.sh --from backups/2026-10-03 --sqlite
 ```
 
-Stops `jobs`, `web`, `n8n`; keeps a `jarvise.db.pre-restore.<ts>` copy; removes stale `-wal/-shm`; starts services. Opening the DB re-applies pending migrations (`PRAGMA user_version`).
+It runs these steps in order:
+
+1. It refuses while `.env` has `JARVISE_LIVE_TRADING=true`: with live on, an engaged kill switch makes `risk_monitor` flatten live spot positions. Set it to `false` and redeploy first.
+2. It stops `jobs`, `web` and `n8n`.
+3. It keeps a `jarvise.db.pre-restore.<ts>` copy, removes stale `-wal/-shm`, and installs the DB owned by `JARVISE_UID:JARVISE_GID` (default `1000:1000`) so the containers can write WAL.
+4. It engages the kill switch in Redis and reads it back. A Redis restore (`--redis`, `--all`) runs first, so the backup's state cannot clear the switch.
+5. It starts the writers.
+
+If the switch cannot be engaged, the script exits 3 and leaves the writers stopped. Opening the DB re-applies pending migrations (`PRAGMA user_version`).
+
+A restored DB can be up to 24 h old, so it is missing recent intents and reservations. Venue-side stops persist. Reconcile against the venue (checklist step 5) before clearing the switch.
 
 ### B. Full VPS loss (rebuild)
 
@@ -73,7 +83,7 @@ Stops `jobs`, `web`, `n8n`; keeps a `jarvise.db.pre-restore.<ts>` copy; removes 
 ## After any restore — smoke checklist
 
 1. `docker compose ... ps` all healthy; `curl -fsS http://$TAILSCALE_IP:8080/healthz`.
-2. Ops page: **kill-switch state**. Expect engaged (restored from Redis) or `unknown` if Redis is still starting. Clear only after the written review; approve is blocked until then.
+2. Ops page: **kill-switch state**. After a `--sqlite`, `--redis` or `--all` restore the script engages the kill switch, so expect it engaged, with a reason that starts `restore from`. A `--qdrant` or `--openclaw` restore alone does not touch it. Clear the switch only after the written review; approve is blocked until then.
 3. `docker compose exec -T jobs jarvise db status --json` → `user_version` matches `schema_version_expected`, row counts sane.
 4. `docker compose exec -T jobs jarvise paper status --json` → ledger equity and positions match the last known state.
 5. If live was ever enabled: `jarvise trade reconcile --json` → `open: 0` or fills reconciled against the venue.
