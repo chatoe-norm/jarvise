@@ -190,6 +190,26 @@ def test_setting_command_adds_policy_invalid_detail(tmp_path: Path) -> None:
         conn.close()
 
 
+def test_seed_risk_refuses_a_higher_r_leg_and_accepts_percent_leg_two(tmp_path: Path) -> None:
+    conn = _open(tmp_path)
+    try:
+        risk, fee = _risk_and_fee(conn)
+        assert risk == Decimal(1)
+        assert fee == Decimal(6)
+        raised_r = load_policy_settings({"quick_day_loss_cap_r": "10"})
+        assert validate_invariants(raised_r, risk, fee) != ()
+        with pytest.raises(PolicyInvalid, match="^policy_invalid$"):
+            set_inert_override(conn, "quick_day_loss_cap_r", "10", _NOW)
+        assert "quick_day_loss_cap_r" not in inert_overrides(conn)
+        stored = set_inert_override(conn, "quick_day_loss_cap_pct", "2", _NOW)
+        assert stored.ok is True and stored.reason == "set"
+        merged = load_policy_settings(inert_overrides(conn))
+        assert validate_invariants(merged, risk, fee) == ()
+        assert merged.day_loss_cap_pct == Decimal(2)
+    finally:
+        conn.close()
+
+
 def test_bounds_still_fail_as_the_key_before_the_invariant(tmp_path: Path) -> None:
     conn = _open(tmp_path, risk="0.5")
     try:

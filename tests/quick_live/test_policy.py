@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import logging
+from collections import namedtuple
 from dataclasses import fields, replace
 from datetime import UTC, datetime
 from decimal import Context, Decimal, DefaultContext, InvalidOperation, localcontext
@@ -530,7 +531,7 @@ def test_evaluate_logs_the_exception_type_only(
     monkeypatch.setattr(policy_module, "validate_invariants", _boom)
     with caplog.at_level(logging.WARNING, logger="jarvise_assist.quick_live.policy"):
         assert evaluate(_input()) == PolicyDecision(False, "policy_invalid")
-    assert [record.message for record in caplog.records] == ["ValueError"]
+    assert [record.message for record in caplog.records] == ["quick_policy_refused exc=ValueError"]
     assert all(record.exc_info is None for record in caplog.records)
     assert "wallet-9.99" not in caplog.text
     assert "BTCUSDT" not in caplog.text
@@ -563,6 +564,60 @@ def test_negative_reenable_baseline_is_policy_invalid() -> None:
     assert evaluate(_input(reenable_baseline_ms=-5)).reason == "policy_invalid"
     assert evaluate(_input(reenable_baseline_ms=-1, symbol="SUIUSDT")).reason == "policy_invalid"
     assert evaluate(_input(reenable_baseline_ms=0)).ok is True
+
+
+def test_future_reenable_baseline_is_policy_invalid() -> None:
+    now = _bkk(2026, 12, 8, 12, 0)
+    losses = ((now - 2, Decimal("-1")), (now - 1, Decimal("-1")))
+    assert evaluate(_input(now_ms=now, closed_trades=losses)).reason == "streak_lock"
+    future = evaluate(
+        _input(now_ms=now, closed_trades=losses, reenable_baseline_ms=now + 1, symbol="SUIUSDT")
+    )
+    assert future.reason == "policy_invalid"
+    far = evaluate(_input(now_ms=now, closed_trades=losses, reenable_baseline_ms=10**15))
+    assert far.reason == "policy_invalid"
+    at_now = evaluate(_input(now_ms=now, closed_trades=losses, reenable_baseline_ms=now))
+    assert at_now.ok is True
+    closed_at_now = ((now, Decimal("-1")), (now, Decimal("-1")))
+    locked = evaluate(_input(now_ms=now, closed_trades=closed_at_now, reenable_baseline_ms=now))
+    assert locked.reason == "streak_lock"
+
+
+def test_evaluate_refuses_when_the_policy_log_raises() -> None:
+    class _Raise(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            raise RuntimeError("log down")
+
+    log = logging.getLogger("jarvise_assist.quick_live.policy")
+    filt = _Raise()
+    log.addFilter(filt)
+    try:
+        assert evaluate(_input(held_slots=-1)) == PolicyDecision(False, "policy_invalid")
+    finally:
+        log.removeFilter(filt)
+
+
+def test_consecutive_losses_accepts_a_two_item_sequence() -> None:
+    row = namedtuple("Row", "closed_ms net_r")
+    kwargs = {"day_start_ms": 0, "reenable_baseline_ms": 0, "min_r": _MIN_R}
+    trades = [
+        (1, Decimal("-1")),
+        [2, Decimal("-1")],
+        row(3, Decimal("-1")),
+    ]
+    assert consecutive_losses(trades, **kwargs) == 3
+    with pytest.raises(ValueError, match="^trade_row$"):
+        consecutive_losses(((1, Decimal("-1"), Decimal(0)),), **kwargs)
+    with pytest.raises(ValueError, match="^trade_row$"):
+        consecutive_losses((("no",),), **kwargs)
+    with pytest.raises(ValueError, match="^trade_row$"):
+        consecutive_losses(("ab",), **kwargs)
+    with pytest.raises(ValueError, match="^trade_row$"):
+        consecutive_losses((b"ab",), **kwargs)
+    with pytest.raises(ValueError, match="^net_r$"):
+        consecutive_losses(([1, "nope"],), **kwargs)
+    with pytest.raises(ValueError, match="^net_r$"):
+        consecutive_losses((row(1, Decimal("NaN")),), **kwargs)
 
 
 def test_consecutive_losses_checks_every_net_r_before_sorting() -> None:
