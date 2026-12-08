@@ -39,6 +39,9 @@ GUARD_WRITE_KEYS: frozenset[str] = frozenset(
         "quick_sla_detect_s",
         "quick_sla_restore_s",
         "quick_sla_crash_s",
+        "quick_guard_lease_s",
+        "quick_takeover_budget_s",
+        "quick_db_busy_ms",
     }
 )
 
@@ -84,6 +87,7 @@ class SlaBounds:
     t_restore_s: int
     t_crash_s: int
     feasible: bool
+    gap_pass_ms: int
 
 
 def _stored_int(overrides: Mapping[str, str], key: str) -> int:
@@ -147,7 +151,13 @@ def sla_bounds(settings: SlaInputs, n: int) -> SlaBounds:
         raise ValueError("n")
     if settings.parallel < 1:
         return SlaBounds(
-            n, 0, settings.sla_detect_s + 1, settings.sla_restore_s + 1, settings.sla_crash_s + 1, False
+            n,
+            0,
+            settings.sla_detect_s + 1,
+            settings.sla_restore_s + 1,
+            settings.sla_crash_s + 1,
+            False,
+            0,
         )
     waves = (n + settings.parallel - 1) // settings.parallel
     wave_ms = (
@@ -176,7 +186,7 @@ def sla_bounds(settings: SlaInputs, n: int) -> SlaBounds:
         and restore_s <= settings.sla_restore_s
         and crash_s <= settings.sla_crash_s
     )
-    return SlaBounds(n, waves, detect_s, restore_s, crash_s, feasible)
+    return SlaBounds(n, waves, detect_s, restore_s, crash_s, feasible, gap_ms + pass_ms)
 
 
 def max_feasible_n(settings: SlaInputs, *, limit: int = 32) -> int:

@@ -934,7 +934,7 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         default=4,
         minimum=1,
         maximum=8,
-        help="How many symbols a guard wave may cover before the reserve.",
+        help="Width of one alert-only guard wave. PR-4b restores use the reserve, not this pass.",
     ),
     InertSetting(
         key="quick_guard_pass_reserve",
@@ -942,7 +942,7 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         default=1,
         minimum=1,
         maximum=8,
-        help="Slots a pass keeps so a later restore can run.",
+        help="Slots PR-4b keeps for restores. The alert-only pass does not subtract them.",
     ),
     InertSetting(
         key="quick_restore_max_parallel",
@@ -1103,6 +1103,38 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         minimum=1,
         maximum=20,
         help="Consecutive lane crashes before one restart alert.",
+    ),
+    InertSetting(
+        key="quick_monitor_healthy_passes_reset",
+        alias="qhpass",
+        default=3,
+        minimum=1,
+        maximum=100,
+        help="Consecutive healthy lane passes before the crash count resets.",
+    ),
+    InertSetting(
+        key="quick_monitor_restart_backoff_max_s",
+        alias="qbmaxm",
+        default=300,
+        minimum=5,
+        maximum=3600,
+        help="Cap in seconds for the lane restart backoff. Must be at least the base.",
+    ),
+    InertSetting(
+        key="quick_alert_flush_max",
+        alias="qflush",
+        default=5,
+        minimum=1,
+        maximum=50,
+        help="Most queued Quick alerts one pass may send after its reads.",
+    ),
+    InertSetting(
+        key="quick_alert_send_timeout_s",
+        alias="qasnto",
+        default=3,
+        minimum=1,
+        maximum=15,
+        help="Per-send Telegram timeout in seconds. The pass flushes after its reads.",
     ),
 )
 

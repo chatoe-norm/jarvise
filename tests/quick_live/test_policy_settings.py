@@ -76,6 +76,10 @@ def test_policy_keys_are_appended_in_order() -> None:
         "quick_guard_accept_price_protect",
         "quick_monitor_restart_backoff_s",
         "quick_monitor_restart_alert_after",
+        "quick_monitor_healthy_passes_reset",
+        "quick_monitor_restart_backoff_max_s",
+        "quick_alert_flush_max",
+        "quick_alert_send_timeout_s",
     )
     assert keys[-len(POLICY_KEYS) - len(tail) : -len(tail)] == list(POLICY_KEYS)
     assert tuple(keys[-len(tail) :]) == tail

@@ -92,3 +92,30 @@ def test_existing_extreme_writes_still_store(tmp_path: Path) -> None:
             set_inert_override(conn, "quick_takeover_budget_s", 15, _WALL)
     finally:
         conn.close()
+
+
+def test_lease_that_makes_the_current_n_infeasible_is_refused(tmp_path: Path) -> None:
+    conn = connect(tmp_path, "lease.db")
+    try:
+        with pytest.raises(ValueError, match="guard_invariant:feasibility"):
+            set_inert_override(conn, "quick_guard_lease_s", 120, _WALL)
+        row = conn.execute(
+            "SELECT value FROM assist_quick_inert_setting WHERE key='quick_guard_lease_s'"
+        ).fetchone()
+        assert row is None
+    finally:
+        conn.close()
+
+
+def test_restart_cap_cannot_sit_below_the_base(tmp_path: Path) -> None:
+    conn = connect(tmp_path, "backoff.db")
+    try:
+        assert set_inert_override(conn, "quick_monitor_restart_backoff_s", 20, _WALL).ok
+        with pytest.raises(ValueError, match="guard_invariant:restart_backoff"):
+            set_inert_override(conn, "quick_monitor_restart_backoff_max_s", 10, _WALL)
+        row = conn.execute(
+            "SELECT value FROM assist_quick_inert_setting WHERE key='quick_monitor_restart_backoff_max_s'"
+        ).fetchone()
+        assert row is None
+    finally:
+        conn.close()

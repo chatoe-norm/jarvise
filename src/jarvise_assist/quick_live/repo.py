@@ -808,19 +808,21 @@ def set_inert_override(
     text = canonical_inert_text(entry.key, value)
     trial = {**load_inert_overrides(conn), entry.key: text}
     _require_backoff_pair(trial)
+    _require_monitor_backoff(entry.key, trial)
     _require_policy_invariants(conn, entry.key, trial)
-    _require_guard_invariants(entry.key, trial)
     merged = build_fence_settings(trial)
     build_transport_settings(trial)
+    _require_guard_invariants(entry.key, trial)
     if not apply:
         return SettingResult(True, "preview", entry.key, text)
     with _quick_tx(conn, merged):
         trial = {**load_inert_overrides(conn), entry.key: text}
         _require_backoff_pair(trial)
+        _require_monitor_backoff(entry.key, trial)
         _require_policy_invariants(conn, entry.key, trial)
-        _require_guard_invariants(entry.key, trial)
         build_fence_settings(trial)
         build_transport_settings(trial)
+        _require_guard_invariants(entry.key, trial)
         conn.execute(
             """
             INSERT INTO assist_quick_inert_setting (key, value, source, updated_at_ms)
@@ -870,9 +872,9 @@ def clear_inert_override(
     trial = dict(current)
     del trial[entry.key]
     _require_policy_invariants(conn, entry.key, trial)
-    _require_guard_invariants(entry.key, trial)
     merged = build_fence_settings(trial)
     build_transport_settings(trial)
+    _require_guard_invariants(entry.key, trial)
     if not apply:
         return SettingResult(True, "preview", entry.key, restored)
     with _quick_tx(conn, merged):
@@ -882,9 +884,9 @@ def clear_inert_override(
         trial = dict(current)
         del trial[entry.key]
         _require_policy_invariants(conn, entry.key, trial)
-        _require_guard_invariants(entry.key, trial)
         build_fence_settings(trial)
         build_transport_settings(trial)
+        _require_guard_invariants(entry.key, trial)
         conn.execute("DELETE FROM assist_quick_inert_setting WHERE key=?", (entry.key,))
         _event(
             conn,
@@ -3142,6 +3144,20 @@ def _require_backoff_pair(overrides: dict[str, str]) -> None:
     """
     if _merged_int("quick_backoff_s", overrides) > _merged_int("quick_backoff_max_s", overrides):
         raise ValueError("quick_backoff_s")
+
+
+def _require_monitor_backoff(key: str, overrides: dict[str, str]) -> None:
+    """The lane restart cap cannot sit below the base.
+
+    Both keys have ranges that allow that pair. A write of either key is
+    refused when the merged cap is smaller than the merged base.
+    """
+    if key not in {"quick_monitor_restart_backoff_s", "quick_monitor_restart_backoff_max_s"}:
+        return
+    if _merged_int("quick_monitor_restart_backoff_max_s", overrides) < _merged_int(
+        "quick_monitor_restart_backoff_s", overrides
+    ):
+        raise ValueError("guard_invariant:restart_backoff")
 
 
 def _source(value: object) -> str:
