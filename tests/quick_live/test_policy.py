@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import ast
-from dataclasses import replace
+import logging
+from dataclasses import fields, replace
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, DefaultContext, InvalidOperation, localcontext
 from pathlib import Path
+from typing import cast
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from jarvise_assist.quick_live import policy as policy_module
 from jarvise_assist.quick_live.policy import (
+    POLICY_DECIMAL_PREC,
     REFUSAL_ORDER,
     UNMAPPED_SYMBOL_ACTION,
     PolicyDecision,
@@ -31,6 +34,7 @@ from jarvise_assist.quick_live.policy import (
     streak_locked,
     validate_invariants,
 )
+from jarvise_assist.quick_live.settings_inert import INVARIANT_KEYS, POLICY_KEYS
 
 _BANGKOK = ZoneInfo("Asia/Bangkok")
 _MIN_R = Decimal("0.1")
@@ -90,6 +94,8 @@ def test_policy_module_imports_no_io() -> None:
     assert "Hand Quick" in doc
     assert "PR-7b" in doc
     assert "Any exception means refuse" in doc
+    assert "POLICY_DECIMAL_PREC" in doc
+    assert "type name" in doc
     assert "must persist the lock" in doc
     assert "one ledger read" in doc
     assert "separate check" in doc
@@ -513,3 +519,164 @@ def test_evaluate_never_raises_on_bad_inputs(monkeypatch: pytest.MonkeyPatch) ->
 
     monkeypatch.setattr(policy_module, "validate_invariants", _boom)
     assert evaluate(_input()) == PolicyDecision(False, "policy_invalid")
+
+
+def test_evaluate_logs_the_exception_type_only(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def _boom(*_args: object, **_kwargs: object) -> tuple[str, ...]:
+        raise ValueError("wallet-9.99")
+
+    monkeypatch.setattr(policy_module, "validate_invariants", _boom)
+    with caplog.at_level(logging.WARNING, logger="jarvise_assist.quick_live.policy"):
+        assert evaluate(_input()) == PolicyDecision(False, "policy_invalid")
+    assert [record.message for record in caplog.records] == ["ValueError"]
+    assert all(record.exc_info is None for record in caplog.records)
+    assert "wallet-9.99" not in caplog.text
+    assert "BTCUSDT" not in caplog.text
+
+
+def test_ambient_precision_does_not_change_a_cap_decision() -> None:
+    assert POLICY_DECIMAL_PREC == DefaultContext.prec
+    pct_only = _settings(quick_day_loss_cap_r="0")
+    with localcontext(Context(prec=POLICY_DECIMAL_PREC)):
+        expected = Decimal(1) / Decimal("0.3")
+    wide = _settings(quick_funding_est_bps_per_8h="50", quick_funding_horizon_h="24")
+    with localcontext(Context(prec=2)):
+        assert cap_u(pct_only, Decimal("0.3")) == expected
+        assert cost_margin_c(wide, _FEE) == Decimal("0.162")
+        assert day_cap_blocks(Decimal(0), Decimal(0), Decimal("2.04"), Decimal(2), Decimal(2)) is False
+        decision = evaluate(_input(proposed_u=Decimal("2.04")))
+    assert decision == PolicyDecision(True, "")
+
+
+def test_evaluate_rejects_a_bad_side_before_later_reasons(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="jarvise_assist.quick_live.policy"):
+        unmapped = evaluate(_input(side="up", symbol="SUIUSDT"))
+        full = evaluate(_input(side="LONG", held_slots=2))
+    assert unmapped.reason == "policy_invalid"
+    assert full.reason == "policy_invalid"
+    assert caplog.records == []
+
+
+def test_negative_reenable_baseline_is_policy_invalid() -> None:
+    assert evaluate(_input(reenable_baseline_ms=-5)).reason == "policy_invalid"
+    assert evaluate(_input(reenable_baseline_ms=-1, symbol="SUIUSDT")).reason == "policy_invalid"
+    assert evaluate(_input(reenable_baseline_ms=0)).ok is True
+
+
+def test_consecutive_losses_checks_every_net_r_before_sorting() -> None:
+    kwargs = {"day_start_ms": 100, "reenable_baseline_ms": 0, "min_r": _MIN_R}
+    text = cast(tuple[tuple[int, Decimal], ...], ((1, "nope"),))
+    with pytest.raises(ValueError, match="^net_r$"):
+        consecutive_losses(text, **kwargs)
+    with pytest.raises(ValueError, match="^net_r$"):
+        consecutive_losses(((1, Decimal("NaN")),), **kwargs)
+    with pytest.raises(ValueError, match="^net_r$"):
+        consecutive_losses(((1, Decimal("Infinity")),), **kwargs)
+    with pytest.raises(ValueError, match="^net_r$"):
+        consecutive_losses(((50, Decimal("-0.2")), (1, Decimal("sNaN"))), **kwargs)
+
+
+_SETTINGS_KEYS = {
+    "day_loss_cap_r": "quick_day_loss_cap_r",
+    "day_loss_cap_pct": "quick_day_loss_cap_pct",
+    "cap_tol_pct": "quick_cap_tol_pct",
+    "day_reset_time": "quick_day_reset_time",
+    "max_consec_losses": "quick_max_consec_losses",
+    "streak_min_r": "quick_streak_min_r",
+    "max_concurrent": "quick_max_concurrent",
+    "corr_groups": "quick_corr_groups",
+    "group_same_dir_cap": "quick_group_same_dir_cap",
+    "cost_notional_per_u": "quick_cost_notional_per_u",
+    "funding_horizon_h": "quick_funding_horizon_h",
+    "funding_est_bps_per_8h": "quick_funding_est_bps_per_8h",
+}
+_RISK_GRID = (Decimal("0.5"), Decimal("1"), Decimal("2"))
+_FEE_GRID = (Decimal("2"), Decimal("6"), Decimal("20"))
+_NON_INVARIANT_ENDS: dict[str, tuple[str, ...]] = {
+    "quick_day_reset_time": ("00:00", "23:59"),
+    "quick_max_consec_losses": ("0", "20"),
+    "quick_streak_min_r": ("0", "1"),
+    "quick_corr_groups": (
+        "crypto=ADAUSDT,BNBUSDT,BTCUSDT,DOGEUSDT,ETHUSDT,SOLUSDT,XRPUSDT;gold=PAXGUSDT",
+        "crypto=BTCUSDT;gold=PAXGUSDT",
+    ),
+    "quick_group_same_dir_cap": ("1", "3"),
+}
+_INVARIANT_FLIPS: dict[str, tuple[dict[str, str], dict[str, str]]] = {
+    "quick_day_loss_cap_r": (
+        {"quick_day_loss_cap_pct": "0", "quick_day_loss_cap_r": "2"},
+        {"quick_day_loss_cap_pct": "0", "quick_day_loss_cap_r": "1"},
+    ),
+    "quick_day_loss_cap_pct": (
+        {"quick_day_loss_cap_r": "0", "quick_day_loss_cap_pct": "1"},
+        {"quick_day_loss_cap_r": "0", "quick_day_loss_cap_pct": "0.5"},
+    ),
+    "quick_cap_tol_pct": (
+        {"quick_cap_tol_pct": "2"},
+        {"quick_cap_tol_pct": "0"},
+    ),
+    "quick_max_concurrent": (
+        {"quick_max_concurrent": "2"},
+        {"quick_max_concurrent": "5"},
+    ),
+    "quick_cost_notional_per_u": (
+        {"quick_cost_notional_per_u": "10"},
+        {"quick_cost_notional_per_u": "100"},
+    ),
+    "quick_funding_horizon_h": (
+        {"quick_funding_est_bps_per_8h": "50", "quick_funding_horizon_h": "0"},
+        {"quick_funding_est_bps_per_8h": "50", "quick_funding_horizon_h": "24"},
+    ),
+    "quick_funding_est_bps_per_8h": (
+        {"quick_funding_est_bps_per_8h": "1"},
+        {"quick_funding_est_bps_per_8h": "50"},
+    ),
+}
+
+
+def _settings_fields_read() -> set[str]:
+    path = policy_module.__file__
+    assert path is not None
+    tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+    names = {"cap_u", "cost_margin_c", "validate_invariants"}
+    defined = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+    assert names <= defined
+    found: set[str] = set()
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef) or node.name not in names:
+            continue
+        for child in ast.walk(node):
+            if (
+                isinstance(child, ast.Attribute)
+                and isinstance(child.value, ast.Name)
+                and child.value.id == "settings"
+            ):
+                found.add(child.attr)
+    return found
+
+
+def _invariant_grid(settings: PolicySettings) -> list[tuple[str, ...]]:
+    return [validate_invariants(settings, risk, fee) for risk in _RISK_GRID for fee in _FEE_GRID]
+
+
+def test_cap_fields_are_the_invariant_keys() -> None:
+    assert {item.name for item in fields(PolicySettings)} == set(_SETTINGS_KEYS)
+    assert set(_SETTINGS_KEYS.values()) == set(POLICY_KEYS)
+    assert {_SETTINGS_KEYS[name] for name in _settings_fields_read()} == set(INVARIANT_KEYS)
+
+
+def test_only_invariant_keys_change_validate_invariants() -> None:
+    assert set(_NON_INVARIANT_ENDS) == set(POLICY_KEYS) - set(INVARIANT_KEYS)
+    assert set(_INVARIANT_FLIPS) == set(INVARIANT_KEYS)
+    base = _invariant_grid(load_policy_settings(None))
+    for key, ends in _NON_INVARIANT_ENDS.items():
+        assert len(set(ends)) >= 2
+        for end in ends:
+            assert _invariant_grid(load_policy_settings({key: end})) == base
+    for key, (quiet, loud) in _INVARIANT_FLIPS.items():
+        assert set(quiet) - {key} == set(loud) - {key}
+        left = validate_invariants(load_policy_settings(quiet), _RISK, _FEE)
+        right = validate_invariants(load_policy_settings(loud), _RISK, _FEE)
+        assert left != right
