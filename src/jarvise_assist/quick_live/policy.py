@@ -51,17 +51,26 @@ Refusal order, first match wins: ``policy_invalid``, ``unmapped_symbol``,
 on the day cap is admitted (the test is strict ``>``).
 
 ``evaluate`` returns ``policy_invalid`` when ``proposed_u <= 0`` and when any
-money input is negative, NaN, or infinite. Any exception means refuse.
+money input is negative, NaN, or infinite. A ``side`` other than ``long`` or
+``short``, and a negative ``reenable_baseline_ms``, are ``policy_invalid``
+before the symbol check and the slot count. Any exception means refuse. The
+warning is the exception's type name and does not include values.
 ``day_cap_blocks`` still raises ``ValueError`` on a negative input when a
 caller uses it directly.
+
+The cap, the cost margin, the day-cap room, and a negated R run under
+``decimal.localcontext`` at ``POLICY_DECIMAL_PREC``. That constant is
+``decimal.DefaultContext.prec``, Decimal's working precision, not a trading
+setting. The ambient context cannot change a comparison.
 """
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Context, Decimal, localcontext
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -78,6 +87,8 @@ from jarvise_assist.quick_live.settings_inert import (
     parse_inert_int,
     parse_stored_inert,
 )
+
+logger = logging.getLogger(__name__)
 
 BANGKOK = ZoneInfo("Asia/Bangkok")
 
@@ -109,6 +120,12 @@ _TWO = Decimal(2)
 _EIGHT = Decimal(8)
 _HUNDRED = Decimal(100)
 _BPS = Decimal(10000)
+
+# decimal.DefaultContext.prec. Money functions run in a local context at this
+# precision so the caller's context cannot change a cap or a cost margin.
+# It is Decimal's working precision, not a trading setting.
+POLICY_DECIMAL_PREC = 28
+_POLICY_MONEY = Context(prec=POLICY_DECIMAL_PREC)
 
 TradeClass = Literal["loss", "win", "flat"]
 
@@ -179,6 +196,7 @@ class PolicyInput:
     ``gross_loss_u``, ``open_exposure_u``, and ``proposed_u`` are already the
     day's figures in the frozen U. This module does not attribute segments.
     ``held_slots`` and ``open_positions`` must come from one ledger read.
+    A negative ``reenable_baseline_ms`` is ``policy_invalid``.
     """
 
     settings: PolicySettings
@@ -364,32 +382,35 @@ def cap_u(settings: PolicySettings, risk_pct_frozen: Decimal) -> Decimal | None:
 
     ``risk_pct_frozen <= 0`` raises ``ValueError``. A disabled leg is omitted
     before the minimum, including when the percent leg would have divided by
-    the frozen risk.
+    the frozen risk. Division uses ``POLICY_DECIMAL_PREC``.
     """
-    risk = _decimal(risk_pct_frozen, _RISK_PCT)
-    if risk <= 0:
-        raise ValueError(_RISK_PCT)
-    legs: list[Decimal] = []
-    if settings.day_loss_cap_r > 0:
-        legs.append(settings.day_loss_cap_r)
-    if settings.day_loss_cap_pct > 0:
-        legs.append(settings.day_loss_cap_pct / risk)
-    if not legs:
-        return None
-    return min(legs)
+    with localcontext(_POLICY_MONEY):
+        risk = _decimal(risk_pct_frozen, _RISK_PCT)
+        if risk <= 0:
+            raise ValueError(_RISK_PCT)
+        legs: list[Decimal] = []
+        if settings.day_loss_cap_r > 0:
+            legs.append(settings.day_loss_cap_r)
+        if settings.day_loss_cap_pct > 0:
+            legs.append(settings.day_loss_cap_pct / risk)
+        if not legs:
+            return None
+        return min(legs)
 
 
 def cost_margin_c(settings: PolicySettings, fee_bps_per_side: Decimal) -> Decimal:
     """Settings-time cost allowance in U. A negative fee raises ``ValueError``.
 
     The 8 in the funding term is the hours in one funding interval. The 10000
-    converts basis points. Neither is a setting.
+    converts basis points. Neither is a setting. The product uses
+    ``POLICY_DECIMAL_PREC``.
     """
-    fee = _decimal(fee_bps_per_side, _FEE_BPS)
-    if fee < 0:
-        raise ValueError(_FEE_BPS)
-    funding = settings.funding_est_bps_per_8h * Decimal(settings.funding_horizon_h) / _EIGHT
-    return settings.cost_notional_per_u * (_TWO * fee + funding) / _BPS
+    with localcontext(_POLICY_MONEY):
+        fee = _decimal(fee_bps_per_side, _FEE_BPS)
+        if fee < 0:
+            raise ValueError(_FEE_BPS)
+        funding = settings.funding_est_bps_per_8h * Decimal(settings.funding_horizon_h) / _EIGHT
+        return settings.cost_notional_per_u * (_TWO * fee + funding) / _BPS
 
 
 def validate_invariants(
@@ -406,26 +427,27 @@ def validate_invariants(
     ``fee_bps_per_side`` the same way.
 
     At the registry defaults with risk 0.5 and fee 6 bps the comparisons are
-    ``2 >= 2`` and ``2.04 >= 2.026``.
+    ``2 >= 2`` and ``2.04 >= 2.026``. The products use ``POLICY_DECIMAL_PREC``.
     """
-    risk = _decimal(risk_pct, _RISK_PCT)
-    fee = _decimal(fee_bps_per_side, _FEE_BPS)
-    if risk <= 0:
-        return (_RISK_PCT,)
-    if fee < 0:
-        return (_FEE_BPS,)
-    limit = cap_u(settings, risk)
-    if limit is None:
-        return ()
-    reasons: list[str] = []
-    concurrent = Decimal(settings.max_concurrent)
-    if limit < concurrent:
-        reasons.append(_CAP_BELOW_CONCURRENT)
-    left = limit * (_ONE + settings.cap_tol_pct / _HUNDRED)
-    right = concurrent * (_ONE + cost_margin_c(settings, fee))
-    if left < right:
-        reasons.append(_CAP_MARGIN)
-    return tuple(reasons)
+    with localcontext(_POLICY_MONEY):
+        risk = _decimal(risk_pct, _RISK_PCT)
+        fee = _decimal(fee_bps_per_side, _FEE_BPS)
+        if risk <= 0:
+            return (_RISK_PCT,)
+        if fee < 0:
+            return (_FEE_BPS,)
+        limit = cap_u(settings, risk)
+        if limit is None:
+            return ()
+        reasons: list[str] = []
+        concurrent = Decimal(settings.max_concurrent)
+        if limit < concurrent:
+            reasons.append(_CAP_BELOW_CONCURRENT)
+        left = limit * (_ONE + settings.cap_tol_pct / _HUNDRED)
+        right = concurrent * (_ONE + cost_margin_c(settings, fee))
+        if left < right:
+            reasons.append(_CAP_MARGIN)
+        return tuple(reasons)
 
 
 def day_cap_blocks(
@@ -439,21 +461,23 @@ def day_cap_blocks(
 
     A tie is admitted. ``cap is None`` never blocks. A negative input raises
     ``ValueError``, including when the cap is off. A zero ``proposed_u`` is a
-    legal input here. ``evaluate`` refuses that zero on its own.
+    legal input here. ``evaluate`` refuses that zero on its own. The room uses
+    ``POLICY_DECIMAL_PREC``.
     """
-    gross = _decimal(gross_loss_u, "gross_loss_u")
-    exposure = _decimal(open_exposure_u, "open_exposure_u")
-    proposed = _decimal(proposed_u, "proposed_u")
-    tol = _decimal(tol_pct, "tol_pct")
-    if gross < 0 or exposure < 0 or proposed < 0 or tol < 0:
-        raise ValueError("day_cap")
-    if cap is None:
-        return False
-    limit = _decimal(cap, "cap")
-    if limit < 0:
-        raise ValueError("cap")
-    room = limit * (_ONE + tol / _HUNDRED)
-    return gross + exposure + proposed > room
+    with localcontext(_POLICY_MONEY):
+        gross = _decimal(gross_loss_u, "gross_loss_u")
+        exposure = _decimal(open_exposure_u, "open_exposure_u")
+        proposed = _decimal(proposed_u, "proposed_u")
+        tol = _decimal(tol_pct, "tol_pct")
+        if gross < 0 or exposure < 0 or proposed < 0 or tol < 0:
+            raise ValueError("day_cap")
+        if cap is None:
+            return False
+        limit = _decimal(cap, "cap")
+        if limit < 0:
+            raise ValueError("cap")
+        room = limit * (_ONE + tol / _HUNDRED)
+        return gross + exposure + proposed > room
 
 
 def classify_trade(net_r: Decimal, min_r: Decimal) -> TradeClass:
@@ -461,14 +485,16 @@ def classify_trade(net_r: Decimal, min_r: Decimal) -> TradeClass:
 
     ``net_r`` is already in the trade's own planned R. When both predicates
     match, which is only ``net_r == 0`` and ``min_r == 0``, the trade is
-    ``flat`` so an exact zero neither extends nor resets the streak.
+    ``flat`` so an exact zero neither extends nor resets the streak. The
+    negation uses ``POLICY_DECIMAL_PREC``.
     """
-    net = _decimal(net_r, "net_r")
-    band = _decimal(min_r, "min_r")
-    if band < 0:
-        raise ValueError("min_r")
-    is_loss = net <= -band
-    is_win = net >= band
+    with localcontext(_POLICY_MONEY):
+        net = _decimal(net_r, "net_r")
+        band = _decimal(min_r, "min_r")
+        if band < 0:
+            raise ValueError("min_r")
+        is_loss = net <= -band
+        is_win = net >= band
     if is_loss and is_win:
         return "flat"
     if is_loss:
@@ -497,23 +523,39 @@ def consecutive_losses(
 
     The count is history only. A later win resets it and would unlock the bot
     with no owner re-enable. PR-7b must persist the lock.
+
+    Every ``net_r`` is checked before ordering. It must be a finite
+    ``Decimal``. Anything else raises ``ValueError("net_r")``, including a
+    trade closed before the cutoff.
     """
     if type(day_start_ms) is not int or type(reenable_baseline_ms) is not int:
         raise TypeError("day_start_ms")
-    cutoff = day_start_ms if day_start_ms >= reenable_baseline_ms else reenable_baseline_ms
-    ordered = sorted(trades, key=lambda item: (item[0], -item[1]))
-    count = 0
-    for closed_ms, net_r in ordered:
-        if type(closed_ms) is not int:
-            raise TypeError("closed_ms")
-        if closed_ms < cutoff:
-            continue
-        kind = classify_trade(net_r, min_r)
-        if kind == "loss":
-            count += 1
-        elif kind == "win":
-            count = 0
-    return count
+    checked = tuple(_trade_row(item) for item in trades)
+    with localcontext(_POLICY_MONEY):
+        cutoff = day_start_ms if day_start_ms >= reenable_baseline_ms else reenable_baseline_ms
+        ordered = sorted(checked, key=lambda item: (item[0], -item[1]))
+        count = 0
+        for closed_ms, net_r in ordered:
+            if closed_ms < cutoff:
+                continue
+            kind = classify_trade(net_r, min_r)
+            if kind == "loss":
+                count += 1
+            elif kind == "win":
+                count = 0
+        return count
+
+
+def _trade_row(item: object) -> tuple[int, Decimal]:
+    """One ``(closed_ms, net_r)``. A non-finite ``net_r`` raises ``ValueError``."""
+    if type(item) is not tuple or len(item) != 2:
+        raise ValueError("net_r")
+    closed_ms, net_r = item
+    if type(closed_ms) is not int:
+        raise TypeError("closed_ms")
+    if type(net_r) is not Decimal or not net_r.is_finite():
+        raise ValueError("net_r")
+    return closed_ms, net_r
 
 
 def streak_locked(count: int, max_losses: int) -> bool:
@@ -596,14 +638,18 @@ def evaluate(proposal: PolicyInput) -> PolicyDecision:
     ``quick_fee_bps_per_side`` and ``quick_risk_pct`` are the caller's visible
     Quick-config values. This function does not load them. ``proposed_u`` must
     be positive. A negative, NaN, or infinite money input is ``policy_invalid``.
+    A ``side`` other than ``long`` or ``short``, and a negative
+    ``reenable_baseline_ms``, are ``policy_invalid`` before the symbol check.
 
     Any exception means refuse. ``ValueError``, ``TypeError``,
     ``ArithmeticError`` (including decimal errors), ``OverflowError``, and
-    ``OSError`` return ``PolicyDecision(False, "policy_invalid")``.
+    ``OSError`` return ``PolicyDecision(False, "policy_invalid")``. The
+    warning log is the exception type name only.
     """
     try:
         return _evaluate(proposal)
-    except Exception:
+    except Exception as exc:
+        logger.warning("%s", type(exc).__name__)
         return PolicyDecision(False, POLICY_INVALID)
 
 
@@ -615,6 +661,14 @@ def _money_invalid(value: object, *, require_positive: bool) -> bool:
     return value < 0
 
 
+def _side_invalid(side: object) -> bool:
+    return type(side) is not str or side not in _SIDES
+
+
+def _baseline_invalid(value: object) -> bool:
+    return type(value) is not int or value < 0
+
+
 def _evaluate(proposal: PolicyInput) -> PolicyDecision:
     if (
         _money_invalid(proposal.proposed_u, require_positive=True)
@@ -622,6 +676,8 @@ def _evaluate(proposal: PolicyInput) -> PolicyDecision:
         or _money_invalid(proposal.open_exposure_u, require_positive=False)
         or _money_invalid(proposal.risk_pct_frozen, require_positive=False)
         or _money_invalid(proposal.fee_bps_per_side, require_positive=False)
+        or _side_invalid(proposal.side)
+        or _baseline_invalid(proposal.reenable_baseline_ms)
     ):
         return PolicyDecision(False, POLICY_INVALID)
     reasons = validate_invariants(
