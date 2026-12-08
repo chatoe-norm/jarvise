@@ -1,0 +1,334 @@
+"""Alert-only Quick supervisor. One daemon thread, two lanes. No orders.
+
+``start_quick_monitor`` is what ``jobs.main`` calls. ``JARVISE_QUICK_GUARD=off``
+returns without a thread, a feed pass, or a heartbeat. ``on`` runs as ``alert``
+and logs once. Each lane opens its own SQLite connection.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import sqlite3
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from jarvise_assist.quick_live.alerts import Alerter, alert_text
+from jarvise_assist.quick_live.guard import run_feed_lane, run_guard_pass
+from jarvise_assist.quick_live.settings_inert import inert_int, parse_stored_inert
+from jarvise_ingest.db import open_db
+
+logger = logging.getLogger(__name__)
+
+_GUARD_LOGGED: set[str] = set()
+_CURRENT: QuickMonitor | None = None
+
+WaitFn = Callable[[float], bool]
+ClockFn = Callable[[], int]
+PassFn = Callable[..., None]
+
+
+def reset_guard_mode_log() -> None:
+    """Test hook. Production logs each non-alert token once per process."""
+    _GUARD_LOGGED.clear()
+
+
+def parse_guard_mode(raw: str | None) -> str:
+    """``off``, ``alert``, or ``on``. Blank is ``alert``. ``on`` and anything else act as ``alert``."""
+    if raw is None or raw.strip() == "":
+        return "alert"
+    token = raw.strip().lower()
+    if token == "off":
+        return "off"
+    if token == "alert":
+        return "alert"
+    if token not in _GUARD_LOGGED:
+        _GUARD_LOGGED.add(token)
+        logger.warning("JARVISE_QUICK_GUARD=%s runs as alert", token)
+    return "alert"
+
+
+def current_monitor() -> QuickMonitor | None:
+    return _CURRENT
+
+
+def start_quick_monitor(
+    *,
+    db_path: Path | None = None,
+    factory: Any = None,
+    alerter: Alerter | None = None,
+    clock: ClockFn | None = None,
+    wait: WaitFn | None = None,
+    guard_pass: PassFn | None = None,
+    feed_pass: PassFn | None = None,
+    start_thread: bool = True,
+) -> QuickMonitor | None:
+    """Start the monitor, or return ``None`` when the guard is off.
+
+    ``jobs.main`` calls this with no arguments. Tests pass the clock, the wait,
+    and the pass functions. Nothing here places an order.
+    """
+    global _CURRENT
+    mode = parse_guard_mode(os.environ.get("JARVISE_QUICK_GUARD"))
+    if mode == "off":
+        return None
+    previous = _CURRENT
+    if previous is not None:
+        previous.stop()
+    monitor = QuickMonitor(
+        db_path if db_path is not None else _db_path(),
+        mode=mode,
+        factory=factory,
+        alerter=alerter if alerter is not None else Alerter(),
+        clock=clock if clock is not None else _wall_ms,
+        wait=wait,
+        guard_pass=guard_pass if guard_pass is not None else run_guard_pass,
+        feed_pass=feed_pass if feed_pass is not None else run_feed_lane,
+    )
+    _CURRENT = monitor
+    if start_thread:
+        monitor.start()
+    return monitor
+
+
+class QuickMonitor:
+    """Owns the guard lane and the feed lane. Restarts a lane that died."""
+
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        mode: str,
+        factory: Any,
+        alerter: Alerter,
+        clock: ClockFn,
+        wait: WaitFn | None,
+        guard_pass: PassFn,
+        feed_pass: PassFn,
+    ) -> None:
+        self.db_path = db_path
+        self.mode = mode
+        self.factory = factory
+        self.alerter = alerter
+        self.ready = threading.Event()
+        self._clock = clock
+        self._wait_fn = wait
+        self._guard_pass = guard_pass
+        self._feed_pass = feed_pass
+        self._stop = threading.Event()
+        self._lane_stop = {name: threading.Event() for name in ("guard", "feed")}
+        self._threads: dict[str, threading.Thread] = {}
+        self._errors: dict[str, BaseException | None] = {"guard": None, "feed": None}
+        self._crashes = {"guard": 0, "feed": 0}
+        self._guard_failures: dict[str, int] = {}
+        self._db_ready = False
+        self._supervisor: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    def start(self) -> None:
+        self._ensure_db()
+        thread = threading.Thread(target=self._supervise, name="quick-monitor", daemon=True)
+        self._supervisor = thread
+        thread.start()
+
+    def stop(self, timeout: float = 5) -> None:
+        self._stop.set()
+        for event in self._lane_stop.values():
+            event.set()
+        if self._supervisor is not None:
+            self._supervisor.join(timeout)
+        for name in ("guard", "feed"):
+            self.join_lane(name, timeout)
+
+    def start_lane(self, name: str) -> None:
+        """Start one lane. Joins a previous thread for that name first."""
+        self._ensure_db()
+        previous = self._threads.get(name)
+        if previous is not None:
+            self._lane_stop[name].set()
+            previous.join(timeout=5)
+        self._lane_stop[name] = threading.Event()
+        self._errors[name] = None
+        target = self._guard_loop if name == "guard" else self._feed_loop
+        thread = threading.Thread(target=target, name=f"quick-{name}", daemon=True)
+        self._threads[name] = thread
+        thread.start()
+
+    def join_lane(self, name: str, timeout: float) -> None:
+        thread = self._threads.get(name)
+        if thread is not None:
+            thread.join(timeout)
+
+    def thread(self, name: str) -> threading.Thread | None:
+        return self._threads.get(name)
+
+    def crashes(self, name: str) -> int:
+        return self._crashes[name]
+
+    def reap(self) -> None:
+        """Restart a lane that exited with an error. A clean exit stays down."""
+        if self._stop.is_set():
+            return
+        for name in ("guard", "feed"):
+            thread = self._threads.get(name)
+            if thread is None or thread.is_alive():
+                continue
+            if self._errors.get(name) is None:
+                continue
+            self._errors[name] = None
+            self._crashes[name] += 1
+            self._maybe_alert(name)
+            if self._wait(float(self._restart_backoff())):
+                return
+            if self._stop.is_set():
+                return
+            self.start_lane(name)
+
+    def mark_healthy(self, name: str) -> None:
+        with self._lock:
+            self._crashes[name] = 0
+
+    def _supervise(self) -> None:
+        self.start_lane("guard")
+        self.start_lane("feed")
+        while not self._stop.is_set():
+            self.reap()
+            if self._wait(0.2):
+                break
+        for event in self._lane_stop.values():
+            event.set()
+        for name in ("guard", "feed"):
+            self.join_lane(name, 5)
+
+    def _guard_loop(self) -> None:
+        self._loop("guard", "quick_guard_interval_s", self._run_guard)
+
+    def _feed_loop(self) -> None:
+        self._loop("feed", "quick_feed_interval_s", self._run_feed)
+
+    def _loop(self, name: str, interval_key: str, body: Callable[[sqlite3.Connection], None]) -> None:
+        conn = open_db(self.db_path)
+        try:
+            while not self._lane_should_stop(name):
+                began = self._clock()
+                try:
+                    body(conn)
+                except Exception as exc:
+                    self._errors[name] = exc
+                    logger.warning("quick %s lane crashed: %s", name, type(exc).__name__)
+                    return
+                elapsed_s = max(0.0, (self._clock() - began) / 1000)
+                delay = max(0.0, self._interval(conn, interval_key) - elapsed_s)
+                if self._wait(delay) or self._lane_should_stop(name):
+                    return
+        finally:
+            conn.close()
+
+    def _run_guard(self, conn: sqlite3.Connection) -> None:
+        self._guard_pass(
+            conn,
+            now_ms=self._clock(),
+            guard_mode=self.mode,
+            factory=self.factory,
+            clock=self._clock,
+            alerter=self.alerter,
+            failures=self._guard_failures,
+        )
+        self.ready.set()
+        self.mark_healthy("guard")
+
+    def _run_feed(self, conn: sqlite3.Connection) -> None:
+        self._feed_pass(
+            conn,
+            now_ms=self._clock(),
+            guard_mode=self.mode,
+            factory=self.factory,
+            alerter=self.alerter,
+        )
+        self.mark_healthy("feed")
+
+    def _lane_should_stop(self, name: str) -> bool:
+        return self._stop.is_set() or self._lane_stop[name].is_set()
+
+    def _wait(self, seconds: float) -> bool:
+        if self._wait_fn is not None:
+            return self._wait_fn(seconds)
+        if seconds <= 0:
+            return self._stop.is_set()
+        return self._stop.wait(seconds)
+
+    def _ensure_db(self) -> None:
+        if self._db_ready:
+            return
+        conn = open_db(self.db_path)
+        conn.close()
+        self._db_ready = True
+
+    def _interval(self, conn: sqlite3.Connection, key: str) -> float:
+        try:
+            return float(_stored_int(conn, key))
+        except (ValueError, TypeError, sqlite3.Error):
+            return float(inert_int(key))
+
+    def _restart_backoff(self) -> int:
+        conn = open_db(self.db_path)
+        try:
+            return _stored_int(conn, "quick_monitor_restart_backoff_s")
+        except (ValueError, TypeError, sqlite3.Error):
+            return inert_int("quick_monitor_restart_backoff_s")
+        finally:
+            conn.close()
+
+    def _restart_alert_after(self) -> int:
+        conn = open_db(self.db_path)
+        try:
+            return _stored_int(conn, "quick_monitor_restart_alert_after")
+        except (ValueError, TypeError, sqlite3.Error):
+            return inert_int("quick_monitor_restart_alert_after")
+        finally:
+            conn.close()
+
+    def _maybe_alert(self, name: str) -> None:
+        if self._crashes[name] < self._restart_alert_after():
+            return
+        conn = open_db(self.db_path)
+        try:
+            self.alerter.try_send(
+                conn,
+                kind="lane_crash",
+                symbol=name,
+                intent="-",
+                generation=0,
+                now_ms=self._clock(),
+                text=alert_text("lane_crash", name),
+            )
+        except (ValueError, sqlite3.Error, TypeError):
+            logger.warning("quick restart alert failed")
+        finally:
+            conn.close()
+
+
+def _stored_int(conn: sqlite3.Connection, key: str) -> int:
+    from jarvise_assist.quick_live.repo import inert_overrides
+
+    stored = inert_overrides(conn)
+    if key not in stored:
+        return inert_int(key)
+    parsed = parse_stored_inert(key, stored[key])
+    if type(parsed) is not int:
+        raise ValueError(key)
+    return parsed
+
+
+def _db_path() -> Path:
+    raw = (os.environ.get("JARVISE_DB") or "").strip()
+    if raw:
+        return Path(raw)
+    return Path(__file__).resolve().parents[3] / "data" / "analytics" / "jarvise.db"
+
+
+def _wall_ms() -> int:
+    return int(time.time() * 1000)

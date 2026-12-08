@@ -34,6 +34,7 @@ from jarvise_assist.execute import (
 )
 from jarvise_assist.explore import execute_explore
 from jarvise_assist.listen import start_listener_thread
+from jarvise_assist.quick_live.monitor import start_quick_monitor
 from jarvise_assist.signals import run_assist_morning, run_assist_signals
 from jarvise_assist.watch import run_assist_watch
 from jarvise_assist.weekly import run_assist_weekly
@@ -1197,6 +1198,7 @@ def main() -> None:
     configure_process_logging()
     # Daemon thread: long-poll Telegram inside jobs (single SQLite writer process).
     start_listener_thread()
+    start_quick_monitor()
     port = int(os.environ.get("JOBS_PORT", "8090"))
     serve(port=port)
 
