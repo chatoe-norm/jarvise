@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 from tests.quick_live.http_guard import install_socket_guard
@@ -90,22 +91,29 @@ def test_feed_and_guard_cadence(tmp_path: Path) -> None:
         monitor.stop()
 
 
-def test_supervisor_restarts_after_backoff_and_alerts(tmp_path: Path) -> None:
-    recorded: list[float] = []
-    sent: list[str] = []
+def _due_restart(monitor: Any, now: dict[str, float], name: str = "guard") -> None:
+    """Schedule a dead lane, then start it once its own backoff is due."""
+    monitor.reap()
+    due = monitor._next_restart_at[name]
+    assert due is not None
+    now["mono"] = float(due)
+    monitor.reap()
+    monitor.join_lane(name, 2)
 
-    def wait(seconds: float) -> bool:
-        recorded.append(seconds)
-        return False
+
+def test_supervisor_restarts_after_backoff_and_alerts(tmp_path: Path) -> None:
+    sent: list[str] = []
+    now = {"mono": 0.0}
 
     def boom(_conn: object, **_kwargs: object) -> None:
         raise RuntimeError("boom")
 
     monitor = start_quick_monitor(
         db_path=tmp_path / "reap.db",
-        wait=wait,
+        wait=lambda _seconds: False,
         start_thread=False,
         clock=lambda: 5_000,
+        mono=lambda: now["mono"],
         guard_pass=boom,
         alerter=Alerter(lambda text: sent.append(text) or 1),
     )
@@ -113,14 +121,19 @@ def test_supervisor_restarts_after_backoff_and_alerts(tmp_path: Path) -> None:
     try:
         monitor.start_lane("guard")
         first = monitor.thread("guard")
-        for _step in range(3):
-            monitor.join_lane("guard", 2)
+        monitor.join_lane("guard", 2)
+        previous = first
+        for delay in (5.0, 10.0, 20.0):
             monitor.reap()
-        second = monitor.thread("guard")
-        assert first is not None and second is not None
-        assert first is not second
-        assert not first.is_alive()
-        assert recorded == [5.0, 10.0, 20.0]
+            assert monitor._next_restart_at["guard"] == now["mono"] + delay
+            now["mono"] += delay
+            monitor.reap()
+            monitor.join_lane("guard", 2)
+            current = monitor.thread("guard")
+            assert previous is not None and current is not None
+            assert current is not previous
+            assert not previous.is_alive()
+            previous = current
         assert monitor.crashes("guard") == 3
         assert any("เธรดเฝ้าล้มซ้ำ" in text for text in sent)
     finally:
@@ -129,6 +142,7 @@ def test_supervisor_restarts_after_backoff_and_alerts(tmp_path: Path) -> None:
 
 def test_one_healthy_pass_does_not_reset_the_crash_count(tmp_path: Path) -> None:
     state = {"n": 0}
+    now = {"mono": 0.0}
 
     def wait(_seconds: float) -> bool:
         return state["n"] >= 3
@@ -143,6 +157,7 @@ def test_one_healthy_pass_does_not_reset_the_crash_count(tmp_path: Path) -> None
         wait=wait,
         start_thread=False,
         clock=lambda: 5_000,
+        mono=lambda: now["mono"],
         guard_pass=flaky,
         alerter=Alerter(lambda _text: 1),
     )
@@ -150,10 +165,8 @@ def test_one_healthy_pass_does_not_reset_the_crash_count(tmp_path: Path) -> None
     try:
         monitor.start_lane("guard")
         monitor.join_lane("guard", 2)
-        monitor.reap()
-        monitor.join_lane("guard", 2)
-        monitor.reap()
-        monitor.join_lane("guard", 2)
+        _due_restart(monitor, now)
+        _due_restart(monitor, now)
         assert state["n"] == 3
         assert monitor.crashes("guard") == 2
         monitor.reap()
@@ -164,6 +177,7 @@ def test_one_healthy_pass_does_not_reset_the_crash_count(tmp_path: Path) -> None
 
 def test_three_healthy_passes_reset_the_crash_count(tmp_path: Path) -> None:
     state = {"n": 0}
+    now = {"mono": 0.0}
 
     def wait(_seconds: float) -> bool:
         return state["n"] >= 5
@@ -178,6 +192,7 @@ def test_three_healthy_passes_reset_the_crash_count(tmp_path: Path) -> None:
         wait=wait,
         start_thread=False,
         clock=lambda: 5_000,
+        mono=lambda: now["mono"],
         guard_pass=flaky,
         alerter=Alerter(lambda _text: 1),
     )
@@ -185,10 +200,8 @@ def test_three_healthy_passes_reset_the_crash_count(tmp_path: Path) -> None:
     try:
         monitor.start_lane("guard")
         monitor.join_lane("guard", 2)
-        monitor.reap()
-        monitor.join_lane("guard", 2)
-        monitor.reap()
-        monitor.join_lane("guard", 2)
+        _due_restart(monitor, now)
+        _due_restart(monitor, now)
         assert state["n"] == 5
         assert monitor.crashes("guard") == 0
     finally:
@@ -330,7 +343,7 @@ def test_a_failing_database_open_does_not_kill_the_supervisor(
         supervisor = monitor._supervisor
         assert supervisor is not None
         supervisor.join(2)
-        assert recorded == [1.0]
+        assert recorded == [5.0]
         assert not supervisor.is_alive()
     finally:
         monitor.stop()
@@ -356,7 +369,10 @@ def test_lane_open_failure_is_a_crash(tmp_path: Path, monkeypatch: pytest.Monkey
         monitor.join_lane("guard", 2)
         monitor.reap()
         assert monitor.crashes("guard") == 1
-        assert recorded == [5.0]
+        assert recorded == []
+        assert monitor._next_restart_at["guard"] is not None
+        assert monitor.thread("guard") is not None
+        assert not monitor.thread("guard").is_alive()  # type: ignore[union-attr]
     finally:
         monitor.stop()
 
@@ -377,7 +393,8 @@ def test_a_lane_that_returns_without_a_stop_is_a_crash(tmp_path: Path) -> None:
         assert monitor.crashes("guard") == 0
         monitor.reap()
         assert monitor.crashes("guard") == 1
-        assert recorded == [5.0]
+        assert recorded == []
+        assert monitor._next_restart_at["guard"] is not None
     finally:
         monitor.stop()
 
@@ -401,4 +418,173 @@ def test_restart_helpers_fall_back_when_the_database_raises(
         assert monitor._restart_delay("guard") == 300.0
         monitor._maybe_alert("guard")
     finally:
+        monitor.stop()
+
+
+def test_a_flapping_feed_does_not_delay_the_guard_restart(tmp_path: Path) -> None:
+    now = {"mono": 0.0}
+
+    def boom(_conn: object, **_kwargs: object) -> None:
+        raise RuntimeError("boom")
+
+    monitor = start_quick_monitor(
+        db_path=tmp_path / "flap.db",
+        wait=lambda _seconds: True,
+        start_thread=False,
+        clock=lambda: 5_000,
+        mono=lambda: now["mono"],
+        guard_pass=boom,
+        feed_pass=boom,
+    )
+    assert monitor is not None
+    try:
+        monitor.start_lane("guard")
+        monitor.start_lane("feed")
+        monitor.join_lane("guard", 2)
+        monitor.join_lane("feed", 2)
+        guard = monitor.thread("guard")
+        feed = monitor.thread("feed")
+        monitor._crashes["feed"] = 8
+        monitor.reap()
+        assert monitor._next_restart_at["guard"] == 5.0
+        assert monitor._next_restart_at["feed"] == 300.0
+        now["mono"] = 5.0
+        monitor.reap()
+        assert monitor.thread("guard") is not guard
+        assert monitor.thread("feed") is feed
+    finally:
+        monitor.stop()
+
+
+def test_lane_passes_do_not_open_the_database_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    opened = {"n": 0}
+
+    def counting(path: Path) -> object:
+        opened["n"] += 1
+        return open_db(path)
+
+    monkeypatch.setattr("jarvise_assist.quick_live.monitor.open_db", counting)
+    state = {"n": 0}
+    monitor = start_quick_monitor(
+        db_path=tmp_path / "opens.db",
+        wait=lambda _seconds: state["n"] >= 4,
+        start_thread=False,
+        clock=lambda: 5_000,
+        guard_pass=lambda _conn, **_kwargs: state.__setitem__("n", state["n"] + 1),
+        feed_pass=lambda _conn, **_kwargs: None,
+    )
+    assert monitor is not None
+    try:
+        monitor.start_lane("guard")
+        monitor.join_lane("guard", 2)
+        assert state["n"] == 4
+        assert opened["n"] == 1
+    finally:
+        monitor.stop()
+
+
+def test_database_open_retries_and_logs_once_per_streak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import sqlite3
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise sqlite3.OperationalError("locked")
+
+    monkeypatch.setattr("jarvise_assist.quick_live.monitor.open_db", boom)
+    monitor = start_quick_monitor(
+        db_path=tmp_path / "retry.db",
+        wait=lambda _seconds: True,
+        start_thread=False,
+        guard_pass=lambda _conn, **_kwargs: None,
+        feed_pass=lambda _conn, **_kwargs: None,
+    )
+    assert monitor is not None
+    try:
+        with caplog.at_level(logging.WARNING, logger="jarvise_assist.quick_live.monitor"):
+            assert monitor._step() == 5.0
+            assert monitor._step() == 10.0
+            assert monitor._step() == 20.0
+        failed = [record.message for record in caplog.records if "database failed" in record.message]
+        assert failed == ["quick monitor database failed: OperationalError: locked"]
+        monkeypatch.setattr("jarvise_assist.quick_live.monitor.open_db", open_db)
+        assert monitor._step() == 1.0
+        assert monitor._db_fails == 0
+        monkeypatch.setattr("jarvise_assist.quick_live.monitor.open_db", boom)
+        monitor._db_ready = False
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="jarvise_assist.quick_live.monitor"):
+            assert monitor._step() == 5.0
+        again = [record.message for record in caplog.records if "database failed" in record.message]
+        assert again == ["quick monitor database failed: OperationalError: locked"]
+    finally:
+        monitor.stop()
+
+
+def test_open_db_closes_when_migrate_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+
+    closed = {"n": 0}
+
+    class _Conn:
+        def close(self) -> None:
+            closed["n"] += 1
+
+    monkeypatch.setattr("jarvise_ingest.db.connect", lambda _path: _Conn())
+
+    def migrate(_conn: object) -> None:
+        raise sqlite3.OperationalError("locked")
+
+    monkeypatch.setattr("jarvise_ingest.db.migrate", migrate)
+    with pytest.raises(sqlite3.OperationalError):
+        open_db(tmp_path / "leak.db")
+    assert closed["n"] == 1
+
+
+def test_a_stuck_lane_is_fenced_and_restarted(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    from jarvise_assist.quick_live.repo import set_inert_override
+
+    release = threading.Event()
+    entered = threading.Event()
+    clock = {"ms": 5_000}
+    sent: list[str] = []
+    db = tmp_path / "stuck.db"
+
+    def guard(_conn: object, **_kwargs: object) -> None:
+        entered.set()
+        release.wait()
+
+    monitor = start_quick_monitor(
+        db_path=db,
+        wait=lambda _seconds: False,
+        start_thread=False,
+        clock=lambda: clock["ms"],
+        guard_pass=guard,
+        feed_pass=lambda _conn, **_kwargs: None,
+        alerter=Alerter(lambda text: sent.append(text) or 1),
+    )
+    assert monitor is not None
+    setup = open_db(db)
+    try:
+        assert set_inert_override(setup, "quick_monitor_restart_backoff_s", 1, 5_000).ok
+        assert set_inert_override(setup, "quick_monitor_restart_alert_after", 1, 5_000).ok
+    finally:
+        setup.close()
+    try:
+        monitor.start_lane("guard")
+        assert entered.wait(2)
+        first = monitor.thread("guard")
+        epoch = monitor._fences["guard"].token()
+        clock["ms"] += 80_000
+        with caplog.at_level(logging.WARNING, logger="jarvise_assist.quick_live.monitor"):
+            monitor.reap()
+        second = monitor.thread("guard")
+        assert first is not None and second is not None
+        assert first is not second
+        assert first.is_alive()
+        assert monitor._fences["guard"].token() == epoch + 1
+        assert any("เธรดเฝ้าล้มซ้ำ" in text for text in sent)
+        assert any("stalled" in record.message for record in caplog.records)
+    finally:
+        release.set()
         monitor.stop()

@@ -3186,7 +3186,11 @@ def migrate(conn: sqlite3.Connection) -> list[str]:
 
 def open_db(db_path: Path) -> sqlite3.Connection:
     conn = connect(db_path)
-    migrate(conn)
+    try:
+        migrate(conn)
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 

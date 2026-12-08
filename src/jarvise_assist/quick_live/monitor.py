@@ -39,6 +39,7 @@ _SUPERVISOR_IDLE_S = 1.0
 
 WaitFn = Callable[[float], bool]
 ClockFn = Callable[[], int]
+MonoFn = Callable[[], float]
 PassFn = Callable[..., None]
 
 
@@ -76,6 +77,7 @@ def start_quick_monitor(
     guard_pass: PassFn | None = None,
     feed_pass: PassFn | None = None,
     start_thread: bool = True,
+    mono: MonoFn | None = None,
 ) -> QuickMonitor | None:
     """Start the monitor, or return ``None`` when the guard is off.
 
@@ -99,6 +101,7 @@ def start_quick_monitor(
             wait=wait,
             guard_pass=guard_pass if guard_pass is not None else run_guard_pass,
             feed_pass=feed_pass if feed_pass is not None else run_feed_lane,
+            mono=mono,
         )
         _CURRENT = monitor
         if start_thread:
@@ -123,6 +126,7 @@ class QuickMonitor:
         wait: WaitFn | None,
         guard_pass: PassFn,
         feed_pass: PassFn,
+        mono: MonoFn | None = None,
     ) -> None:
         self.db_path = db_path
         self.mode = mode
@@ -133,6 +137,7 @@ class QuickMonitor:
         self._wait_fn = wait
         self._guard_pass = guard_pass
         self._feed_pass = feed_pass
+        self._mono = mono if mono is not None else time.monotonic
         self._stop = threading.Event()
         self._lane_stop = {name: threading.Event() for name in ("guard", "feed")}
         self._fences = {name: LaneFence() for name in ("guard", "feed")}
@@ -142,8 +147,12 @@ class QuickMonitor:
         self._clean_exit = {"guard": False, "feed": False}
         self._crashes = {"guard": 0, "feed": 0}
         self._healthy = {"guard": 0, "feed": 0}
+        self._next_restart_at: dict[str, float | None] = {"guard": None, "feed": None}
+        self._last_pass_ms: dict[str, int | None] = {"guard": None, "feed": None}
         self._guard_failures: dict[str, int] = {}
         self._db_ready = False
+        self._db_fails = 0
+        self._db_logged = False
         self._supervisor: threading.Thread | None = None
         self._lock = threading.Lock()
 
@@ -187,6 +196,7 @@ class QuickMonitor:
         target = self._guard_loop if name == "guard" else self._feed_loop
         thread = threading.Thread(target=target, name=f"quick-{name}", daemon=True)
         self._threads[name] = thread
+        self._touch(name)
         thread.start()
 
     def join_lane(self, name: str, timeout: float) -> None:
@@ -198,7 +208,8 @@ class QuickMonitor:
         return self._threads.get(name)
 
     def crashes(self, name: str) -> int:
-        return self._crashes[name]
+        with self._lock:
+            return self._crashes[name]
 
     def reap(self) -> None:
         """Restart a lane that crashed. A requested stop stays down."""
@@ -210,27 +221,56 @@ class QuickMonitor:
     def _reap_lanes(self) -> None:
         if self._stop.is_set():
             return
+        self._restart_stuck()
+        for name in ("guard", "feed"):
+            self._schedule_dead(name)
+
+    def _restart_stuck(self) -> None:
+        """Replace a lane whose last pass is older than ``quick_sla_crash_s``."""
         for name in ("guard", "feed"):
             thread = self._threads.get(name)
-            if thread is None or thread.is_alive():
+            if thread is None or not thread.is_alive() or not self._stale(name):
                 continue
-            if self._errors.get(name) is None and self._clean_exit.get(name):
-                continue
-            self._errors[name] = None
-            self._clean_exit[name] = False
-            self._healthy[name] = 0
-            self._crashes[name] += 1
+            self._count_crash(name)
             self._maybe_alert(name)
-            if self._wait(self._restart_delay(name)):
-                return
-            if self._stop.is_set():
-                return
+            logger.warning("quick %s lane stalled", name)
+            self._next_restart_at[name] = None
             self.start_lane(name)
 
-    def mark_healthy(self, name: str) -> None:
+    def _schedule_dead(self, name: str) -> None:
+        """Record one lane's restart time without waiting out the other lane."""
+        thread = self._threads.get(name)
+        if thread is None or thread.is_alive():
+            return
+        if self._errors.get(name) is None and self._clean_exit.get(name):
+            self._next_restart_at[name] = None
+            return
+        now = self._mono()
+        due = self._next_restart_at.get(name)
+        if due is None:
+            self._count_crash(name)
+            self._maybe_alert(name)
+            self._next_restart_at[name] = now + self._restart_delay(name)
+            return
+        if now < due or self._stop.is_set():
+            return
+        self._next_restart_at[name] = None
+        self._errors[name] = None
+        self._clean_exit[name] = False
+        self.start_lane(name)
+
+    def _count_crash(self, name: str) -> None:
+        with self._lock:
+            self._healthy[name] = 0
+            self._crashes[name] = self._crashes.get(name, 0) + 1
+
+    def mark_healthy(self, name: str, conn: sqlite3.Connection | None = None) -> None:
         """Count one good pass. The crash count resets only after enough of them."""
         try:
-            need = self._healthy_reset()
+            if conn is not None:
+                need = _stored_int(conn, "quick_monitor_healthy_passes_reset")
+            else:
+                need = self._healthy_reset()
         except Exception as exc:
             logger.warning("quick healthy reset failed: %s: %s", type(exc).__name__, exc)
             need = inert_int("quick_monitor_healthy_passes_reset")
@@ -242,27 +282,32 @@ class QuickMonitor:
 
     def _supervise(self) -> None:
         while not self._stop.is_set():
+            pause = _SUPERVISOR_IDLE_S
             try:
-                self._step()
+                pause = self._step()
             except Exception as exc:
                 logger.warning("quick monitor step failed: %s: %s", type(exc).__name__, exc)
-            if self._wait(_SUPERVISOR_IDLE_S):
+            if self._wait(pause):
                 break
         for event in self._lane_stop.values():
             event.set()
         for name in ("guard", "feed"):
             self.join_lane(name, 5)
 
-    def _step(self) -> None:
+    def _step(self) -> float:
         if not self._db_ready:
-            self._ensure_db()
+            try:
+                self._ensure_db()
+            except Exception:
+                return self._db_retry_delay()
         if not self._db_ready:
-            return
+            return self._db_retry_delay()
         if self.thread("guard") is None:
             self.start_lane("guard")
         if self.thread("feed") is None:
             self.start_lane("feed")
         self.reap()
+        return _SUPERVISOR_IDLE_S
 
     def _guard_loop(self) -> None:
         self._loop("guard", "quick_guard_interval_s", self._run_guard)
@@ -279,6 +324,7 @@ class QuickMonitor:
             token = push_write_gate(gate)
             conn = open_owned(self.db_path, gate)
             while self._lane_open(name, gate):
+                self._touch(name)
                 began = self._clock()
                 try:
                     body(conn)
@@ -334,7 +380,9 @@ class QuickMonitor:
             should_stop=should_stop,
         )
         self.ready.set()
-        self.mark_healthy("guard")
+        if self._stopped_lane("guard"):
+            return
+        self.mark_healthy("guard", conn)
 
     def _run_feed(self, conn: sqlite3.Connection) -> None:
         self._feed_pass(
@@ -344,7 +392,9 @@ class QuickMonitor:
             factory=self.factory,
             alerter=self.alerter,
         )
-        self.mark_healthy("feed")
+        if self._stopped_lane("feed"):
+            return
+        self.mark_healthy("feed", conn)
 
     def _lane_open(self, name: str, gate: WritePermit) -> bool:
         if not gate.allow():
@@ -353,6 +403,26 @@ class QuickMonitor:
 
     def _lane_should_stop(self, name: str) -> bool:
         return self._stop.is_set() or self._lane_stop[name].is_set()
+
+    def _stopped_lane(self, name: str) -> bool:
+        gate = current_write_gate()
+        if gate is not None and not gate.allow():
+            return True
+        return self._lane_should_stop(name)
+
+    def _touch(self, name: str) -> None:
+        with self._lock:
+            self._last_pass_ms[name] = self._clock()
+
+    def _stale(self, name: str) -> bool:
+        with self._lock:
+            stamp = self._last_pass_ms.get(name)
+        if stamp is None:
+            return False
+        return self._clock() - stamp > self._stall_bound_ms()
+
+    def _stall_bound_ms(self) -> int:
+        return self._read_setting("quick_sla_crash_s") * 1000
 
     def _mark_clean(self, name: str) -> None:
         """A stop, a fence, or a wait that asked to stop. Not a crash."""
@@ -373,9 +443,71 @@ class QuickMonitor:
     def _ensure_db(self) -> None:
         if self._db_ready:
             return
-        conn = open_db(self.db_path)
-        conn.close()
-        self._db_ready = True
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = open_db(self.db_path)
+            conn.close()
+            conn = None
+            self._db_ready = True
+            self._db_fails = 0
+            self._db_logged = False
+        except Exception as exc:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    logger.warning("quick monitor database close failed")
+            self._db_fails += 1
+            if not self._db_logged:
+                logger.warning("quick monitor database failed: %s: %s", type(exc).__name__, exc)
+                self._db_logged = True
+            raise
+
+    def _db_retry_delay(self) -> float:
+        """Capped exponential pause after ``open_db`` fails. One streak, one log."""
+        base, cap = self._backoff_limits()
+        steps = self._db_fails - 1
+        if steps < 0:
+            steps = 0
+        if steps > 16:
+            steps = 16
+        delay = base * (2**steps)
+        if delay > cap:
+            return float(cap)
+        return float(delay)
+
+    def _backoff_limits(self) -> tuple[int, int]:
+        conn: sqlite3.Connection | None = None
+        try:
+            from jarvise_ingest.db import connect
+
+            conn = connect(self.db_path)
+            base = _stored_int(conn, "quick_monitor_restart_backoff_s")
+            cap = _stored_int(conn, "quick_monitor_restart_backoff_max_s")
+        except Exception:
+            base = inert_int("quick_monitor_restart_backoff_s")
+            cap = inert_int("quick_monitor_restart_backoff_max_s")
+        finally:
+            if conn is not None:
+                conn.close()
+        if cap < base:
+            cap = base
+        return base, cap
+
+    def _read_setting(self, key: str) -> int:
+        """Read one inert int without running migrations. Supervisor ticks use this."""
+        conn: sqlite3.Connection | None = None
+        try:
+            from jarvise_ingest.db import connect
+
+            conn = connect(self.db_path)
+            return _stored_int(conn, key)
+        except Exception as exc:
+            logger.warning("quick monitor setting failed: %s: %s", type(exc).__name__, exc)
+            return inert_int(key)
+        finally:
+            if conn is not None:
+                conn.close()
 
     def _interval(self, conn: sqlite3.Connection, key: str) -> float:
         try:
@@ -410,7 +542,8 @@ class QuickMonitor:
         cap = self._restart_backoff_max()
         if cap < base:
             cap = base
-        steps = self._crashes[name] - 1
+        with self._lock:
+            steps = self._crashes[name] - 1
         if steps < 0:
             steps = 0
         if steps > 16:
@@ -429,7 +562,9 @@ class QuickMonitor:
     def _maybe_alert(self, name: str) -> None:
         conn: sqlite3.Connection | None = None
         try:
-            if self._crashes[name] < self._restart_alert_after():
+            with self._lock:
+                count = self._crashes[name]
+            if count < self._restart_alert_after():
                 return
             conn = open_db(self.db_path)
             self.alerter.try_send(
