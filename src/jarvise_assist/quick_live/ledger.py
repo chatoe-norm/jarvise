@@ -4567,3 +4567,16 @@ def clear_algo_child_conflict(
         _rollback_quietly(conn)
         return LedgerResult(False, "db_failed")
     return LedgerResult(True, "cleared")
+
+
+def tracked_symbols(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    settings: LedgerSettings | None = None,
+    *,
+    now_ms: int,
+) -> frozenset[str]:
+    """Symbols repair still reads. Same membership as ``_tracked_symbols``."""
+    resolved = resolve_ledger_settings(settings, conn)
+    return frozenset(_tracked_symbols(conn, venue, account_fp, resolved, now_ms=now_ms))

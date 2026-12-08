@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 
@@ -236,6 +236,96 @@ def list_unresolved_command(
     _emit({"attempts": list(rows)})
 
 
+def build_clear_external_reader(
+    venue: str,
+    conn: sqlite3.Connection,
+    account_fp: str | None = None,
+) -> tuple[Any, str | None]:
+    """``(reader, None)`` or ``(None, reason)``. Nothing here is written.
+
+    Paper, a missing read key, or a PEM that cannot be opened or parsed is
+    ``reader_unavailable``. A read key whose fingerprint is missing or does
+    not match ``assist_quick_account.read_key_fp`` for this venue and account
+    is ``credential_mismatch``. The key material is never printed. Demo uses
+    the same ``BINANCE_API_*`` names as live, and those values have to be
+    keys for the demo host.
+    """
+    name = venue.strip().lower()
+    if name not in {"demo", "live"}:
+        return None, "reader_unavailable"
+    from jarvise_assist.quick_live.probe import _auth_from_env
+
+    try:
+        auth = _auth_from_env(
+            "BINANCE_API_KEY",
+            "BINANCE_API_SECRET",
+            "BINANCE_API_PRIVATE_KEY_PATH",
+        )
+    except (OSError, ValueError):
+        return None, "reader_unavailable"
+    if auth is None:
+        return None, "reader_unavailable"
+    if not _read_key_matches(conn, name, account_fp, auth.api_key):
+        return None, "credential_mismatch"
+    from jarvise_assist.quick_live.reader import QuickLedgerReader
+    from jarvise_assist.quick_live.transport import (
+        DEMO_FAPI_BASE,
+        LIVE_FAPI_BASE,
+        QuickTransport,
+        open_quick_client,
+        require_venue_host,
+        resolve_transport_settings,
+    )
+
+    base = LIVE_FAPI_BASE if name == "live" else DEMO_FAPI_BASE
+    require_venue_host(name, base)
+    client = open_quick_client(resolve_transport_settings(conn))
+    try:
+        transport = QuickTransport(
+            base_url=base,
+            client=client,
+            venue=name,
+            conn=conn,
+            account_fp=account_fp or "quick",
+        )
+        return QuickLedgerReader(transport, auth), None
+    except Exception:
+        client.close()
+        raise
+
+
+def _read_key_matches(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str | None,
+    api_key: str,
+) -> bool:
+    """True when the stored read fingerprint is this key. Same compare as the probe."""
+    if account_fp is None or account_fp.strip() == "":
+        return False
+    from jarvise_assist.quick_live.identity import key_fingerprint
+
+    row = conn.execute(
+        """
+        SELECT read_key_fp FROM assist_quick_account
+        WHERE venue=? AND account_fp=?
+        """,
+        (venue, account_fp.strip()),
+    ).fetchone()
+    if row is None or row["read_key_fp"] is None or str(row["read_key_fp"]) == "":
+        return False
+    return str(row["read_key_fp"]) == key_fingerprint(venue, api_key)
+
+
+def _built_reader(built: Any) -> tuple[Any, str | None]:
+    """Accept the tuple this module returns, or a test double that returns the reader."""
+    if isinstance(built, tuple) and len(built) == 2 and (built[0] is None or built[1] is None):
+        return built
+    if built is None:
+        return None, "reader_unavailable"
+    return built, None
+
+
 @quick_account_app.command("clear-external")
 def clear_external_command(
     venue: Annotated[str, typer.Option("--venue", help="demo, live, or paper.")],
@@ -253,8 +343,13 @@ def clear_external_command(
 ) -> None:
     """Acknowledge a flat external close. Refuses without a fresh account read."""
     from jarvise_assist.quick_live.ledger import clear_external_ownership
+    from jarvise_assist.quick_live.transport import QuickReadError
 
+    if venue.strip().lower() == "paper":
+        _emit({"ok": False, "reason": "reader_unavailable"})
+        raise typer.Exit(code=2)
     conn = _open_conn(db)
+    reader: Any = None
     try:
         rows = conn.execute(
             """
@@ -281,14 +376,23 @@ def clear_external_command(
         if chosen is None:
             _emit({"ok": False, "reason": "missing"})
             raise typer.Exit(code=2)
-        result = clear_external_ownership(
-            conn,
-            venue=venue,
-            account_fp=chosen,
-            symbol=symbol,
-            confirm=confirm,
-            now_ms=_wall_ms(),
-        )
+        reader, blocked = _built_reader(build_clear_external_reader(venue, conn, chosen))
+        if reader is None:
+            _emit({"ok": False, "reason": blocked or "reader_unavailable"})
+            raise typer.Exit(code=2)
+        try:
+            result = clear_external_ownership(
+                conn,
+                venue=venue,
+                account_fp=chosen,
+                symbol=symbol,
+                confirm=confirm,
+                now_ms=_wall_ms(),
+                reader=reader,
+            )
+        except QuickReadError:
+            _emit({"ok": False, "reason": "reader_io"})
+            raise typer.Exit(code=2) from None
     except ValueError as exc:
         _emit({"ok": False, "reason": str(exc)})
         raise typer.Exit(code=2) from None
@@ -296,11 +400,186 @@ def clear_external_command(
         _emit({"ok": False, "reason": "db_error"})
         raise typer.Exit(code=2) from None
     finally:
+        closer = getattr(reader, "close", None)
+        if closer is not None:
+            closer()
         conn.close()
     if not result.ok:
         _emit({"ok": False, "reason": result.reason})
         raise typer.Exit(code=2)
     _emit({"ok": True, "reason": result.reason, "symbol": symbol.strip().upper()})
+
+
+@quick_account_app.command("policy-check")
+def policy_check_command(
+    db: Annotated[
+        Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
+    ] = None,
+) -> None:
+    """Read the Quick risk policy. Writes nothing. Exit 2 when an invariant fails."""
+    conn = open_readonly(db)
+    try:
+        payload = _policy_payload(conn)
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    finally:
+        conn.close()
+    _emit(payload)
+    if not payload["ok"]:
+        raise typer.Exit(code=2)
+
+
+@quick_account_app.command("ledger-copy-check")
+def ledger_copy_check_command(
+    db: Annotated[Path, typer.Option("--db", help="SQLite file opened read-only.")],
+) -> None:
+    """Count Quick ledger-copy rows. Writes nothing. A hint is not D-1 evidence."""
+    conn = open_readonly(db)
+    try:
+        payload = _ledger_copy_payload(conn)
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    finally:
+        conn.close()
+    _emit(payload)
+
+
+def open_readonly(db: Path | None) -> sqlite3.Connection:
+    """Open SQLite with ``mode=ro``. This does not migrate and does not write."""
+    from urllib.parse import quote
+
+    target = db if db is not None else analytics_db_path()
+    uri = "file:" + quote(str(target.resolve()), safe="/") + "?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True)
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+_LEDGER_COPY_TABLES_SQL = """
+SELECT name FROM sqlite_master
+WHERE type='table' AND (name LIKE 'assist_quick_%' OR name = 'assist_exec_log')
+ORDER BY name
+"""
+
+_UNRESOLVED_ATTEMPT_SQL = """
+SELECT COUNT(*) AS n FROM assist_quick_attempt
+WHERE leg != 'cancel'
+  AND state != 'ABORTED'
+  AND (terminal_outcome IS NULL OR terminal_outcome <> 'REJECTED')
+  AND (
+        dispatch_signed_ts_ms IS NOT NULL
+        OR planned_used != 0
+        OR state IN ('SENT', 'ACCEPTED_NOT_TERMINAL', 'UNKNOWN_HELD', 'TERMINAL')
+      )
+  AND NOT EXISTS (
+        SELECT 1 FROM assist_quick_order_ref AS ref
+        WHERE ref.attempt_id = assist_quick_attempt.attempt_id
+      )
+  AND NOT EXISTS (
+        SELECT 1 FROM assist_quick_event AS event
+        WHERE event.attempt_id = assist_quick_attempt.attempt_id
+          AND event.kind = 'owner_clear'
+      )
+"""
+
+
+def _copy_table_allowed(name: str) -> bool:
+    """True only for ``assist_quick_%`` and ``assist_exec_log``. ``partner_*`` is refused."""
+    if name.startswith("partner_"):
+        return False
+    return name.startswith("assist_quick_") or name == "assist_exec_log"
+
+
+def _policy_payload(conn: sqlite3.Connection) -> dict[str, object]:
+    from jarvise_assist.quick_config import get_quick_config
+    from jarvise_assist.quick_live.policy import cap_u, load_policy_settings, validate_invariants
+    from jarvise_assist.quick_live.repo import inert_overrides
+
+    try:
+        config = get_quick_config(conn)
+        overrides = inert_overrides(conn)
+        settings = load_policy_settings(overrides)
+        risk = Decimal(str(config.values["quick_risk_pct"]))
+        fee = Decimal(str(config.values["quick_fee_bps_per_side"]))
+        failed = list(validate_invariants(settings, risk, fee))
+        limit = cap_u(settings, risk)
+    except (sqlite3.Error, KeyError, ValueError):
+        return {
+            "ok": False,
+            "risk_pct": None,
+            "fee_bps_per_side": None,
+            "cap_u": None,
+            "max_concurrent": None,
+            "failed": ["settings_missing"],
+            "repair_hint": "",
+        }
+    hint = ""
+    if failed:
+        hint = (
+            "The seed quick_risk_pct is 1.0. Lower quick_max_concurrent, raise "
+            "quick_day_loss_cap_pct or quick_day_loss_cap_r to at least "
+            "max_concurrent times risk_pct, or set quick_risk_pct to 0.5."
+        )
+    return {
+        "ok": not failed,
+        "risk_pct": _plain_decimal(risk),
+        "fee_bps_per_side": _plain_decimal(fee),
+        "cap_u": None if limit is None else _plain_decimal(limit),
+        "max_concurrent": settings.max_concurrent,
+        "failed": failed,
+        "repair_hint": hint,
+    }
+
+
+def _ledger_copy_payload(conn: sqlite3.Connection) -> dict[str, object]:
+    present = [str(row["name"]) for row in conn.execute(_LEDGER_COPY_TABLES_SQL)]
+    for name in present:
+        if not _copy_table_allowed(name):
+            raise sqlite3.Error("table")
+    have = set(present)
+
+    def count(table: str, sql: str) -> object:
+        if table not in have:
+            return "missing"
+        row = conn.execute(sql).fetchone()
+        return 0 if row is None else int(row[0])
+
+    attempts: object
+    if "assist_quick_attempt" not in have:
+        attempts = "missing"
+    else:
+        attempts = {
+            str(row["state"]): int(row["n"])
+            for row in conn.execute(
+                "SELECT state, COUNT(*) AS n FROM assist_quick_attempt GROUP BY state ORDER BY state"
+            )
+        }
+    return {
+        "ok": True,
+        "note": "a ledger-copy hint is not D-1 evidence",
+        "open_quick_trade": count(
+            "assist_quick_trade",
+            "SELECT COUNT(*) FROM assist_quick_trade WHERE status='open'",
+        ),
+        "open_quick_registration": count(
+            "assist_quick_registration",
+            "SELECT COUNT(*) FROM assist_quick_registration WHERE status='open'",
+        ),
+        "plans": count("assist_quick_intent_plan", "SELECT COUNT(*) FROM assist_quick_intent_plan"),
+        "attempts_by_state": attempts,
+        "fills": count("assist_quick_fill", "SELECT COUNT(*) FROM assist_quick_fill"),
+        "unresolved_attempts": count("assist_quick_attempt", _UNRESOLVED_ATTEMPT_SQL),
+        "exec_log_algo_order": count(
+            "assist_exec_log",
+            "SELECT COUNT(*) FROM assist_exec_log WHERE endpoint LIKE '%algoOrder%'",
+        ),
+    }
 
 
 @quick_account_app.command("clear-algo-child")

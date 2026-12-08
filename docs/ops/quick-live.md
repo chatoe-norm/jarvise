@@ -247,6 +247,14 @@ Decimal text stored by the CLI drops trailing zeros, so the percent-cap default 
 | `quick_funding_horizon_h` | `qfundh` | 8 | 0–24 |
 | `quick_funding_est_bps_per_8h` | `qfundb` | 1 | 0–50 |
 
+## PR-4a-1 (read side, not wired)
+
+`QuickLedgerReader` and `run_feed_pass` are in the tree. Nothing schedules them yet: no jobs thread, no listen hook, and no confirm-path call. Migration 55 adds `assist_quick_feed_state`, `assist_quick_equity_sample`, `assist_quick_spread_sample`, and `assist_quick_alert_state`. The spread table stays empty until a later PR. The alert table holds the equity-sample failure streak: a failed sample alerts once and is not retried before `quick_equity_sample_interval_s`. The new inert keys are `quick_feed_interval_s` (30, range 5–600), `quick_equity_sample_interval_s` (300, range 0–3600, 0 = off), `quick_feed_stale_mult` (3, range 1–20), and `quick_alert_fail_passes` (3, range 1–20).
+
+`jarvise assist quick-account clear-external` now does a fresh read for `--venue demo` or `--venue live`. Demo and live both use `BINANCE_API_KEY` plus `BINANCE_API_SECRET` or `BINANCE_API_PRIVATE_KEY_PATH`. A demo venue needs demo-host keys in those same variables. A paper venue, a demo/live venue with those variables unset, or a PEM that cannot be opened, returns `reader_unavailable` and writes nothing. A read key whose fingerprint is missing or does not match the stored `read_key_fp` for that venue and account returns `credential_mismatch` and writes nothing.
+
+`policy-check` and `ledger-copy-check` open SQLite with `mode=ro` and write nothing. Their VPS runs are not done; Chana chooses the method. The seed `risk_pct` 1.0 check is `policy-check`: with the registry day-cap defaults it fails closed and prints a repair hint. `ledger-copy-check` counts open legacy Quick rows, plans, attempts, fills, unresolved attempts, and `assist_exec_log` rows whose endpoint mentions `algoOrder`. A ledger-copy hint is not D-1 evidence. It reads only tables named `assist_quick_%` plus `assist_exec_log`.
+
 ## Rollback
 
 - Stop new Quick entries with `q bot off` or `JARVISE_QUICK_EXECUTE=off`.
