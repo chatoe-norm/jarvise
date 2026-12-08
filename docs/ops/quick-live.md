@@ -265,6 +265,18 @@ Turning the monitor off needs `JARVISE_QUICK_GUARD=off` in the jobs environment.
 
 An attempt left at `ACCEPTED_NOT_TERMINAL` is queried and reported. The report can say it would mark the attempt terminal. This PR does not change the attempt state. An unarmed-position alert is raised only from positions a feed pass already read, and only while some other symbol is armed. With nothing armed there is no positions read and no such alert.
 
+## PR-4a-3 (spread sampling and candle reader, off by default)
+
+Spread sampling is **off** after merge: `quick_spread_sampling_on` defaults to `off`. While it is off, the monitor's third lane (`quick-sample`) wakes every `quick_spread_sample_interval_s` (300 s), reads the setting, and makes no request. The Quick confirm hook does nothing.
+
+When the owner turns it on (`jarvise assist quick-account setting set quick_spread_sampling_on on --yes`, an owner action that this PR does not take), each cycle makes three unsigned GETs to the **live** public host (`fapi.binance.com`): all-symbols `ticker/bookTicker`, `premiumIndex` and `ticker/price`. No key, no signature. It writes one `assist_quick_spread_sample` row per Quick symbol (seven majors plus PAXGUSDT) with `venue=live`, `source=interval`, and deletes rows older than `quick_spread_retention_days` (30). The live host is used whatever the Quick execute mode is, because testnet spreads cannot validate live defaults. Rate headers are recorded on the `live` venue, so a 418/429 holds later live reads too. That is the same IP. After the Quick confirm guards pass, a confirm also starts one background worker that reads the same three paths for that symbol within `quick_confirm_sample_budget_ms` (1000) and writes a `source=confirm` row. The confirm never waits for it, and a failure there never changes the confirm. `JARVISE_QUICK_GUARD=off` stops the sample lane with the rest of the monitor.
+
+`jarvise assist quick-account spread-report [--symbol BTCUSDT] [--since-days 7]` opens SQLite with `mode=ro` and prints per-symbol p50/p90/p99/max of spread bps, mark-last deviation % and quote age, plus how many rows are beyond each registry threshold. `quick_spread_pct_of_stop` needs a stop distance and is not evaluated on a sample. Use it to fill the "Result" column of the Spread-default validation table. Rollback: `setting set quick_spread_sampling_on off --yes`.
+
+New hidden keys: `quick_spread_sampling_on` (off), `quick_spread_sample_interval_s` (300, 30–3600), `quick_spread_retention_days` (30, 1–365), `quick_confirm_sample_budget_ms` (1000, 100–5000), the spec §5.2 thresholds `quick_spread_bps_major` / `_paxg` (3 / 5, 0.5–20), `quick_spread_pct_of_stop` (5, 1–25), `quick_spread_hard_bps` (10, 2–100), `quick_mark_last_dev_pct` / `_paxg` (0.15 / 0.25, 0.05–2), `quick_quote_max_age_rest_ms` (3000, 300–10000), and the candle keys `quick_candle_close_grace_s` (2, 0–30), `quick_candle_max_age_mult` (2, 1–5), `quick_candle_read_limit` (50, 5–1000). The thresholds are report-only in this PR. A write that puts `quick_spread_hard_bps` below either per-symbol threshold is refused with `spread_invariant:hard_bps`.
+
+`quick_live/candles.py` reads futures klines (`1m 3m 5m 15m 1h 4h`), keeps closed bars only, and reports a gap or an old series as stale. Nothing calls it yet. The time stop and post-fill ATR (PR-5) will.
+
 ## Rollback
 
 - Stop new Quick entries with `q bot off` or `JARVISE_QUICK_EXECUTE=off`.
