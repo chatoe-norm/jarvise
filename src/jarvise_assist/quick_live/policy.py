@@ -52,11 +52,13 @@ on the day cap is admitted (the test is strict ``>``).
 
 ``evaluate`` returns ``policy_invalid`` when ``proposed_u <= 0`` and when any
 money input is negative, NaN, or infinite. A ``side`` other than ``long`` or
-``short``, and a negative ``reenable_baseline_ms``, are ``policy_invalid``
-before the symbol check and the slot count. Any exception means refuse. The
-warning is the exception's type name and does not include values.
-``day_cap_blocks`` still raises ``ValueError`` on a negative input when a
-caller uses it directly.
+``short``, a negative ``reenable_baseline_ms``, and a baseline after
+``now_ms`` are ``policy_invalid`` before the symbol check and the slot count.
+A baseline equal to ``now_ms`` is a re-enable at the decision instant. Any
+exception means refuse. The warning is ``quick_policy_refused exc=`` plus the
+exception's type name and does not include values. A failure inside that log
+still returns ``policy_invalid``. ``day_cap_blocks`` still raises
+``ValueError`` on a negative input when a caller uses it directly.
 
 The cap, the cost margin, the day-cap room, and a negated R run under
 ``decimal.localcontext`` at ``POLICY_DECIMAL_PREC``. That constant is
@@ -190,13 +192,15 @@ class PolicySettings:
 class PolicyInput:
     """One bot-Quick admission question. The caller supplies every number.
 
-    ``closed_trades`` is ``(closed_ms, net_r)``. ``net_r`` is that trade's own
+    ``closed_trades`` rows are ``(closed_ms, net_r)``. A tuple, a list, or a
+    namedtuple of those two fields is accepted. ``net_r`` is that trade's own
     planned R. ``reenable_baseline_ms`` of 0 means there is no re-enable stamp.
     A trade closed exactly at ``reenable_baseline_ms`` still counts.
     ``gross_loss_u``, ``open_exposure_u``, and ``proposed_u`` are already the
     day's figures in the frozen U. This module does not attribute segments.
     ``held_slots`` and ``open_positions`` must come from one ledger read.
-    A negative ``reenable_baseline_ms`` is ``policy_invalid``.
+    A negative ``reenable_baseline_ms``, or one after ``now_ms``, is
+    ``policy_invalid``. A baseline equal to ``now_ms`` is allowed.
     """
 
     settings: PolicySettings
@@ -489,12 +493,17 @@ def classify_trade(net_r: Decimal, min_r: Decimal) -> TradeClass:
     negation uses ``POLICY_DECIMAL_PREC``.
     """
     with localcontext(_POLICY_MONEY):
-        net = _decimal(net_r, "net_r")
-        band = _decimal(min_r, "min_r")
-        if band < 0:
-            raise ValueError("min_r")
-        is_loss = net <= -band
-        is_win = net >= band
+        return _classify_trade(net_r, min_r)
+
+
+def _classify_trade(net_r: Decimal, min_r: Decimal) -> TradeClass:
+    """Same rules as ``classify_trade``. The caller owns the decimal context."""
+    net = _decimal(net_r, "net_r")
+    band = _decimal(min_r, "min_r")
+    if band < 0:
+        raise ValueError("min_r")
+    is_loss = net <= -band
+    is_win = net >= band
     if is_loss and is_win:
         return "flat"
     if is_loss:
@@ -505,7 +514,7 @@ def classify_trade(net_r: Decimal, min_r: Decimal) -> TradeClass:
 
 
 def consecutive_losses(
-    trades: Sequence[tuple[int, Decimal]],
+    trades: Sequence[object],
     *,
     day_start_ms: int,
     reenable_baseline_ms: int,
@@ -524,9 +533,12 @@ def consecutive_losses(
     The count is history only. A later win resets it and would unlock the bot
     with no owner re-enable. PR-7b must persist the lock.
 
-    Every ``net_r`` is checked before ordering. It must be a finite
-    ``Decimal``. Anything else raises ``ValueError("net_r")``, including a
-    trade closed before the cutoff.
+    Each row is a 2-item sequence: a tuple, a list, or a namedtuple. A wrong
+    shape raises ``ValueError("trade_row")``. Every ``net_r`` is checked
+    before ordering. It must be a finite ``Decimal``. Anything else raises
+    ``ValueError("net_r")``, including a trade closed before the cutoff.
+    The cutoff, the order, and each classification share one
+    ``decimal.localcontext`` at ``POLICY_DECIMAL_PREC``.
     """
     if type(day_start_ms) is not int or type(reenable_baseline_ms) is not int:
         raise TypeError("day_start_ms")
@@ -538,7 +550,7 @@ def consecutive_losses(
         for closed_ms, net_r in ordered:
             if closed_ms < cutoff:
                 continue
-            kind = classify_trade(net_r, min_r)
+            kind = _classify_trade(net_r, min_r)
             if kind == "loss":
                 count += 1
             elif kind == "win":
@@ -547,10 +559,17 @@ def consecutive_losses(
 
 
 def _trade_row(item: object) -> tuple[int, Decimal]:
-    """One ``(closed_ms, net_r)``. A non-finite ``net_r`` raises ``ValueError``."""
-    if type(item) is not tuple or len(item) != 2:
-        raise ValueError("net_r")
-    closed_ms, net_r = item
+    """One ``(closed_ms, net_r)`` row.
+
+    A tuple, a list, or a namedtuple of length 2 is accepted. ``str`` and
+    ``bytes`` are the wrong shape and raise ``ValueError("trade_row")``. A
+    non-finite ``net_r`` raises ``ValueError("net_r")``.
+    """
+    if isinstance(item, (str, bytes)) or not isinstance(item, Sequence):
+        raise ValueError("trade_row")
+    if len(item) != 2:
+        raise ValueError("trade_row")
+    closed_ms, net_r = item[0], item[1]
     if type(closed_ms) is not int:
         raise TypeError("closed_ms")
     if type(net_r) is not Decimal or not net_r.is_finite():
@@ -638,18 +657,24 @@ def evaluate(proposal: PolicyInput) -> PolicyDecision:
     ``quick_fee_bps_per_side`` and ``quick_risk_pct`` are the caller's visible
     Quick-config values. This function does not load them. ``proposed_u`` must
     be positive. A negative, NaN, or infinite money input is ``policy_invalid``.
-    A ``side`` other than ``long`` or ``short``, and a negative
-    ``reenable_baseline_ms``, are ``policy_invalid`` before the symbol check.
+    A ``side`` other than ``long`` or ``short``, a negative
+    ``reenable_baseline_ms``, and a baseline after ``now_ms`` are
+    ``policy_invalid`` before the symbol check. A baseline equal to ``now_ms``
+    is allowed. A future baseline must not drop today's losses.
 
     Any exception means refuse. ``ValueError``, ``TypeError``,
     ``ArithmeticError`` (including decimal errors), ``OverflowError``, and
     ``OSError`` return ``PolicyDecision(False, "policy_invalid")``. The
-    warning log is the exception type name only.
+    warning is ``quick_policy_refused exc=`` plus the exception type name and
+    does not include values. A failure inside that log still returns the refusal.
     """
     try:
         return _evaluate(proposal)
     except Exception as exc:
-        logger.warning("%s", type(exc).__name__)
+        try:
+            logger.warning("quick_policy_refused exc=%s", type(exc).__name__)
+        except Exception:
+            return PolicyDecision(False, POLICY_INVALID)
         return PolicyDecision(False, POLICY_INVALID)
 
 
@@ -665,8 +690,11 @@ def _side_invalid(side: object) -> bool:
     return type(side) is not str or side not in _SIDES
 
 
-def _baseline_invalid(value: object) -> bool:
-    return type(value) is not int or value < 0
+def _baseline_invalid(value: object, now_ms: object) -> bool:
+    """True when the baseline is not an int in ``0 .. now_ms`` inclusive."""
+    if type(value) is not int or value < 0 or type(now_ms) is not int:
+        return True
+    return value > now_ms
 
 
 def _evaluate(proposal: PolicyInput) -> PolicyDecision:
@@ -677,7 +705,7 @@ def _evaluate(proposal: PolicyInput) -> PolicyDecision:
         or _money_invalid(proposal.risk_pct_frozen, require_positive=False)
         or _money_invalid(proposal.fee_bps_per_side, require_positive=False)
         or _side_invalid(proposal.side)
-        or _baseline_invalid(proposal.reenable_baseline_ms)
+        or _baseline_invalid(proposal.reenable_baseline_ms, proposal.now_ms)
     ):
         return PolicyDecision(False, POLICY_INVALID)
     reasons = validate_invariants(
