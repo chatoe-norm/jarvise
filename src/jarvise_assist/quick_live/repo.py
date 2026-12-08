@@ -39,6 +39,7 @@ from jarvise_assist.quick_live.identity import (
     normalise_account_label,
 )
 from jarvise_assist.quick_live.settings_inert import (
+    POLICY_KEY_SET,
     canonical_inert_text,
     default_inert_text,
     inert_by_name,
@@ -774,9 +775,12 @@ def set_inert_override(
 
     The merged fence settings must still satisfy the lease invariant, and the
     merged transport settings must still satisfy the write-timeout invariant.
-    A value outside the registry, or a merge that breaks either invariant,
-    raises ``ValueError`` and writes nothing. ``None`` raises ``ValueError``
-    as well.
+    A PR-7 risk-policy key is also refused, with ``ValueError("policy_invalid")``,
+    when the merged policy breaks ``validate_invariants`` against the current
+    ``quick_risk_pct`` and ``quick_fee_bps_per_side``. Other keys do not run
+    that check. A value outside the registry, or a merge that breaks an
+    invariant, raises ``ValueError`` and writes nothing. ``None`` raises
+    ``ValueError`` as well.
     Clearing an override is ``clear_inert_override``. The empty display text
     of an unset decimal default stays in ``default_inert_text``.
     """
@@ -792,6 +796,7 @@ def set_inert_override(
     text = canonical_inert_text(entry.key, value)
     trial = {**load_inert_overrides(conn), entry.key: text}
     _require_backoff_pair(trial)
+    _require_policy_invariants(conn, entry.key, trial)
     merged = build_fence_settings(trial)
     build_transport_settings(trial)
     if not apply:
@@ -799,6 +804,7 @@ def set_inert_override(
     with _quick_tx(conn, merged):
         trial = {**load_inert_overrides(conn), entry.key: text}
         _require_backoff_pair(trial)
+        _require_policy_invariants(conn, entry.key, trial)
         build_fence_settings(trial)
         build_transport_settings(trial)
         conn.execute(
@@ -829,7 +835,12 @@ def clear_inert_override(
     source: str = "cli",
     apply: bool = True,
 ) -> SettingResult:
-    """Remove one override. The value in the result is the registry default."""
+    """Remove one override. The value in the result is the registry default.
+
+    Clearing a PR-7 key is refused with ``ValueError("policy_invalid")`` when
+    the restored default would break ``validate_invariants``. Other keys do
+    not run that check.
+    """
     entry = inert_by_name(key)
     if entry is None:
         return SettingResult(False, "unknown")
@@ -843,6 +854,7 @@ def clear_inert_override(
     restored = default_inert_text(entry.key)
     trial = dict(current)
     del trial[entry.key]
+    _require_policy_invariants(conn, entry.key, trial)
     merged = build_fence_settings(trial)
     build_transport_settings(trial)
     if not apply:
@@ -853,6 +865,7 @@ def clear_inert_override(
             return SettingResult(False, "missing", entry.key)
         trial = dict(current)
         del trial[entry.key]
+        _require_policy_invariants(conn, entry.key, trial)
         build_fence_settings(trial)
         build_transport_settings(trial)
         conn.execute("DELETE FROM assist_quick_inert_setting WHERE key=?", (entry.key,))
@@ -2672,6 +2685,34 @@ def _merged_int(key: str, overrides: dict[str, str]) -> int:
     if type(parsed) is not int:
         raise ValueError(key)
     return parsed
+
+
+def _require_policy_invariants(
+    conn: sqlite3.Connection,
+    key: str,
+    overrides: dict[str, str],
+) -> None:
+    """Refuse a PR-7 write whose merged settings break the cap invariants.
+
+    Other keys return before any Quick-config read, so their path is unchanged.
+    The visible risk percent and fee come from ``get_quick_config``.
+    """
+    if key not in POLICY_KEY_SET:
+        return
+    from decimal import Decimal
+
+    from jarvise_assist.quick_config import get_quick_config
+    from jarvise_assist.quick_live.policy import load_policy_settings, validate_invariants
+
+    view = get_quick_config(conn)
+    settings = load_policy_settings(overrides)
+    reasons = validate_invariants(
+        settings,
+        Decimal(str(view.values["quick_risk_pct"])),
+        Decimal(str(view.values["quick_fee_bps_per_side"])),
+    )
+    if reasons:
+        raise ValueError("policy_invalid")
 
 
 def _require_backoff_pair(overrides: dict[str, str]) -> None:
