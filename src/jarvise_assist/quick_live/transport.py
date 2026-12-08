@@ -30,7 +30,7 @@ import logging
 import re
 import sqlite3
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -101,6 +101,16 @@ LIVE_FAPI_BASE = "https://fapi.binance.com"
 _HEADER_INT_MAX = 2**63 - 1
 _IP_SCOPE_ID = "quick"
 _LIFECYCLE_PATHS = frozenset({"/fapi/v1/leverage", "/fapi/v1/marginType"})
+_PUBLIC_READ_PATHS = frozenset(
+    {
+        "/fapi/v1/klines",
+        "/fapi/v1/ticker/bookTicker",
+        "/fapi/v1/ticker/price",
+        "/fapi/v1/premiumIndex",
+        "/fapi/v1/time",
+        "/fapi/v1/exchangeInfo",
+    }
+)
 
 # Same fallback ``SymbolFilters`` uses when PRICE_FILTER is absent.
 _DEFAULT_TICK = Decimal("0.01")
@@ -126,10 +136,24 @@ class QuickTransportError(Exception):
 
 
 class QuickReadError(QuickTransportError):
-    """A read failed closed. Nothing was treated as a successful snapshot."""
+    """A read failed closed. Nothing was treated as a successful snapshot.
 
-    def __init__(self, reason_th: str, *, category: str = READ_FAIL_CLOSED) -> None:
+    ``code`` and ``http_status`` are set when the exchange body had them.
+    Both default to ``None``, so existing callers are unchanged. A query
+    treats ``-2011``, ``-2013``, and HTTP 404 as not found.
+    """
+
+    def __init__(
+        self,
+        reason_th: str,
+        *,
+        category: str = READ_FAIL_CLOSED,
+        code: int | None = None,
+        http_status: int | None = None,
+    ) -> None:
         super().__init__(category, sent=False, reason_th=reason_th, category=category)
+        self.code = code
+        self.http_status = http_status
 
 
 @dataclass(frozen=True)
@@ -826,11 +850,14 @@ class QuickTransport:
         pairs: list[tuple[str, str]],
         *,
         allow_stale: bool = False,
+        timeout_s: int | None = None,
     ) -> Any:
         """Symbol-scoped read. ``recvWindow`` is ``quick_recv_window_ms``.
 
         ``-1021`` resyncs and then raises. The read is not sent again.
         ``allow_stale`` may use the protective clock bound. The default is strict.
+        ``timeout_s`` overrides ``quick_http_timeout_s`` for this read only.
+        ``None`` keeps that setting.
         """
         estimate = self.ensure_clock(allow_stale=allow_stale)
         if estimate is None:
@@ -844,11 +871,12 @@ class QuickTransport:
             timestamp_ms=self.timestamp_ms(estimate),
             recv_window_ms=self.settings.recv_window_ms,
         )
+        chosen = self.settings.http_timeout_s if timeout_s is None else timeout_s
         result = self._request(
             "GET",
             path,
             query=signed,
-            timeout_s=self.settings.http_timeout_s,
+            timeout_s=chosen,
             headers=_api_headers(auth),
         )
         if not result.handed_off:
@@ -863,7 +891,49 @@ class QuickTransport:
             return result.body
         if decision.category == CLOCK:
             self.ensure_clock(force=True)
-        raise QuickReadError(decision.reason_th, category=decision.category)
+        raise QuickReadError(
+            decision.reason_th,
+            category=decision.category,
+            code=result.code,
+            http_status=result.http_status,
+        )
+
+    def public_read(
+        self,
+        path: str,
+        pairs: Sequence[tuple[str, str]] = (),
+        *,
+        timeout_s: int | None = None,
+    ) -> Any:
+        """Unsigned GET. Any path outside the public allow-list raises before I/O.
+
+        No API key, signature, or timestamp. Query pairs are encoded in sorted
+        order. Rate observation, the local hold, ``headers_unparsed``, and the
+        read decision match ``_public_json``. ``timeout_s`` overrides
+        ``quick_http_timeout_s`` for this read only.
+        """
+        if path not in _PUBLIC_READ_PATHS:
+            raise QuickReadError(reason_th(READ_FAIL_CLOSED))
+        query: bytes | None = None
+        if pairs:
+            ordered = sorted((key, value) for key, value in pairs)
+            query = urlencode(ordered).encode("ascii")
+        chosen = self.settings.http_timeout_s if timeout_s is None else timeout_s
+        blocked = self._rate_error()
+        if blocked is not None:
+            raise blocked
+        result = self._request("GET", path, query=query, timeout_s=chosen, headers=None)
+        decision = self._decision(result, phase="read")
+        if decision is None and result.headers_unparsed:
+            raise QuickReadError(reason_th(READ_FAIL_CLOSED))
+        if decision is not None:
+            raise QuickReadError(
+                decision.reason_th,
+                category=decision.category,
+                code=result.code,
+                http_status=result.http_status,
+            )
+        return result.body
 
     def deliver_signed(
         self,
