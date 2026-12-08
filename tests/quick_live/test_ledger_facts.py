@@ -25,6 +25,7 @@ from jarvise_assist.quick_live.ledger import (
     project,
     repair_ledger,
 )
+from jarvise_assist.quick_live.reader import _trade as map_trade
 from jarvise_assist.quick_live.repo import attach_ref_in_tx, record_attempt
 from jarvise_ingest.db import transaction
 
@@ -233,6 +234,44 @@ def test_incomplete_fee_blocks_only_an_attributed_fill(tmp_path: Path) -> None:
         assert _admit(other, book, other_fp).ok
     finally:
         other.close()
+
+
+def test_bnb_commission_without_a_price_fails_closed(tmp_path: Path) -> None:
+    """A Quick fill paid in BNB with no asset_price is fee_incomplete. No pricing is added."""
+    mapped = map_trade(
+        {
+            "id": 9,
+            "side": "BUY",
+            "qty": "1",
+            "time": WALL,
+            "orderId": "55",
+            "realizedPnl": "0",
+            "commission": "0.001",
+            "commissionAsset": "BNB",
+        }
+    )
+    assert mapped["commissionAsset"] == "BNB"
+    assert "asset_price" not in mapped
+    conn, fp = _account(tmp_path, "bnb-fee.db")
+    try:
+        assert _admit(conn, ExchangeBook(), fp, proposal=_proposal(risk="1", cap="10")).ok
+        _attach_order(conn, fp, "55")
+        book = ExchangeBook()
+        book.add_trade(9, "1", order_id="55", pnl="0", commission="0.001", asset="BNB")
+        book.set_position("1")
+        assert ingest_fills(conn, venue=VENUE, account_fp=fp, symbol="BTCUSDT", reader=book, now_ms=WALL).ok
+        assert _view(conn, fp).fee_incomplete is True
+        refused = _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-2",
+            proposal=_proposal("intent-eth", risk="1", cap="10"),
+        )
+        assert refused.reason == "fee_incomplete"
+    finally:
+        conn.close()
 
 
 def test_funding_counts_while_a_quick_is_open(tmp_path: Path) -> None:
