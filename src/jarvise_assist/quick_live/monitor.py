@@ -2,7 +2,10 @@
 
 ``start_quick_monitor`` is what ``jobs.main`` calls. ``JARVISE_QUICK_GUARD=off``
 returns without a thread, a feed pass, or a heartbeat. ``on`` runs as ``alert``
-and logs once. Each lane opens its own SQLite connection.
+and logs once. Each lane opens its own SQLite connection and its own epoch.
+Replacing a lane joins it for ``quick_monitor_restart_backoff_s``. If that
+thread is still running, the old epoch is bumped so its later writes fail,
+and only then does the new lane start.
 """
 
 from __future__ import annotations
@@ -16,8 +19,15 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from jarvise_assist.quick_live.alerts import Alerter, alert_text
-from jarvise_assist.quick_live.guard import run_feed_lane, run_guard_pass
+from jarvise_assist.quick_live.alerts import (
+    Alerter,
+    WritePermit,
+    alert_text,
+    current_write_gate,
+    pop_write_gate,
+    push_write_gate,
+)
+from jarvise_assist.quick_live.guard import LaneFence, LaneWork, open_owned, run_feed_lane, run_guard_pass
 from jarvise_assist.quick_live.settings_inert import inert_int, parse_stored_inert
 from jarvise_ingest.db import open_db
 
@@ -120,6 +130,8 @@ class QuickMonitor:
         self._feed_pass = feed_pass
         self._stop = threading.Event()
         self._lane_stop = {name: threading.Event() for name in ("guard", "feed")}
+        self._fences = {name: LaneFence() for name in ("guard", "feed")}
+        self._work = LaneWork()
         self._threads: dict[str, threading.Thread] = {}
         self._errors: dict[str, BaseException | None] = {"guard": None, "feed": None}
         self._crashes = {"guard": 0, "feed": 0}
@@ -138,18 +150,31 @@ class QuickMonitor:
         self._stop.set()
         for event in self._lane_stop.values():
             event.set()
+        for fence in self._fences.values():
+            fence.stop()
+        self._work.shutdown()
         if self._supervisor is not None:
             self._supervisor.join(timeout)
         for name in ("guard", "feed"):
             self.join_lane(name, timeout)
+            thread = self._threads.get(name)
+            if thread is not None and thread.is_alive():
+                logger.warning("quick %s lane did not stop within the join bound; fenced", name)
 
     def start_lane(self, name: str) -> None:
-        """Start one lane. Joins a previous thread for that name first."""
+        """Start one lane. The previous thread is joined, then fenced, before this one runs."""
         self._ensure_db()
         previous = self._threads.get(name)
         if previous is not None:
             self._lane_stop[name].set()
-            previous.join(timeout=5)
+            previous.join(self._join_bound())
+            epoch = self._fences[name].bump()
+            if previous.is_alive():
+                logger.warning(
+                    "quick %s lane did not stop within the join bound; fenced at epoch %s",
+                    name,
+                    epoch,
+                )
         self._lane_stop[name] = threading.Event()
         self._errors[name] = None
         target = self._guard_loop if name == "guard" else self._feed_loop
@@ -210,24 +235,53 @@ class QuickMonitor:
         self._loop("feed", "quick_feed_interval_s", self._run_feed)
 
     def _loop(self, name: str, interval_key: str, body: Callable[[sqlite3.Connection], None]) -> None:
-        conn = open_db(self.db_path)
+        gate: WritePermit | None = None
+        token = None
+        conn: sqlite3.Connection | None = None
         try:
-            while not self._lane_should_stop(name):
+            gate = self._fences[name].bind(self._fences[name].token())
+            token = push_write_gate(gate)
+            conn = open_owned(self.db_path, gate)
+            while self._lane_open(name, gate):
                 began = self._clock()
                 try:
                     body(conn)
                 except Exception as exc:
+                    if not gate.allow():
+                        logger.warning("quick %s lane fenced", name)
+                        return
                     self._errors[name] = exc
                     logger.warning("quick %s lane crashed: %s", name, type(exc).__name__)
                     return
+                if not self._lane_open(name, gate):
+                    return
                 elapsed_s = max(0.0, (self._clock() - began) / 1000)
                 delay = max(0.0, self._interval(conn, interval_key) - elapsed_s)
-                if self._wait(delay) or self._lane_should_stop(name):
+                if self._wait(delay) or not self._lane_open(name, gate):
                     return
+        except Exception as exc:
+            if gate is not None and not gate.allow():
+                logger.warning("quick %s lane fenced", name)
+                return
+            self._errors[name] = exc
+            logger.warning("quick %s lane crashed: %s", name, type(exc).__name__)
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
+            if token is not None:
+                pop_write_gate(token)
 
     def _run_guard(self, conn: sqlite3.Connection) -> None:
+        gate = current_write_gate()
+
+        def should_stop() -> bool:
+            if self._stop.is_set():
+                return True
+            if gate is not None and not gate.allow():
+                return True
+            event = self._lane_stop.get("guard")
+            return event is not None and event.is_set()
+
         self._guard_pass(
             conn,
             now_ms=self._clock(),
@@ -236,6 +290,8 @@ class QuickMonitor:
             clock=self._clock,
             alerter=self.alerter,
             failures=self._guard_failures,
+            lane_work=self._work,
+            should_stop=should_stop,
         )
         self.ready.set()
         self.mark_healthy("guard")
@@ -250,8 +306,17 @@ class QuickMonitor:
         )
         self.mark_healthy("feed")
 
+    def _lane_open(self, name: str, gate: WritePermit) -> bool:
+        if not gate.allow():
+            return False
+        return not self._lane_should_stop(name)
+
     def _lane_should_stop(self, name: str) -> bool:
         return self._stop.is_set() or self._lane_stop[name].is_set()
+
+    def _join_bound(self) -> float:
+        """Seconds to wait for the old lane. Same inert key as the restart backoff."""
+        return float(self._restart_backoff())
 
     def _wait(self, seconds: float) -> bool:
         if self._wait_fn is not None:
