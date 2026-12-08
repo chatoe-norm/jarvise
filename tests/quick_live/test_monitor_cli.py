@@ -525,6 +525,24 @@ def test_clear_external_missing_pem_is_reader_unavailable(
     assert "Traceback" not in refused.stdout
 
 
+def test_clear_external_malformed_pem_is_reader_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, _book = _clearable(tmp_path, "bad-pem.db", flat=True)
+    pem = tmp_path / "bad.pem"
+    pem.write_text("not-a-private-key\n", encoding="utf-8")
+    digest = _sha(db)
+    _read_env(monkeypatch, "demo-read-key", pem=str(pem))
+    refused = _invoke(_clear_args(db))
+    assert refused.exit_code == 2
+    assert _body(refused)["reason"] == "reader_unavailable"
+    assert _sha(db) == digest
+    assert "not-a-private-key" not in refused.stdout
+    assert "Traceback" not in refused.stdout
+    assert "ValueError" not in refused.stdout
+    assert "cryptography" not in refused.stdout
+
+
 def test_clear_external_reader_matches_and_closes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db, _book = _clearable(tmp_path, "match.db", flat=True)
     key = "demo-read-key"

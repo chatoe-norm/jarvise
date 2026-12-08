@@ -243,7 +243,7 @@ def build_clear_external_reader(
 ) -> tuple[Any, str | None]:
     """``(reader, None)`` or ``(None, reason)``. Nothing here is written.
 
-    Paper, a missing read key, or a PEM that cannot be opened is
+    Paper, a missing read key, or a PEM that cannot be opened or parsed is
     ``reader_unavailable``. A read key whose fingerprint is missing or does
     not match ``assist_quick_account.read_key_fp`` for this venue and account
     is ``credential_mismatch``. The key material is never printed. Demo uses
@@ -261,7 +261,7 @@ def build_clear_external_reader(
             "BINANCE_API_SECRET",
             "BINANCE_API_PRIVATE_KEY_PATH",
         )
-    except OSError:
+    except (OSError, ValueError):
         return None, "reader_unavailable"
     if auth is None:
         return None, "reader_unavailable"
