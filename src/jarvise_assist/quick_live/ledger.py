@@ -4580,3 +4580,15 @@ def tracked_symbols(
     """Symbols repair still reads. Same membership as ``_tracked_symbols``."""
     resolved = resolve_ledger_settings(settings, conn)
     return frozenset(_tracked_symbols(conn, venue, account_fp, resolved, now_ms=now_ms))
+
+
+def active_ref_conflicts(
+    attempts: list[sqlite3.Row],
+    refs: list[sqlite3.Row],
+    events: list[sqlite3.Row],
+) -> set[str]:
+    """Intents whose contested id is still owned by another attempt.
+
+    Same result as the private helper. Callers outside the ledger use this name.
+    """
+    return _active_ref_conflicts(attempts, refs, events)

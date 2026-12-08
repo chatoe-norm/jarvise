@@ -75,6 +75,8 @@ _EVENT_KINDS = frozenset(
         "owner_clear",
         "generation_flat",
         "external_settle",
+        "guard_would_act",
+        "sla_breach",
     }
 )
 # Binance newClientOrderId limit. Same rule as Main ``client_order_id``
@@ -807,6 +809,7 @@ def set_inert_override(
     trial = {**load_inert_overrides(conn), entry.key: text}
     _require_backoff_pair(trial)
     _require_policy_invariants(conn, entry.key, trial)
+    _require_guard_invariants(entry.key, trial)
     merged = build_fence_settings(trial)
     build_transport_settings(trial)
     if not apply:
@@ -815,6 +818,7 @@ def set_inert_override(
         trial = {**load_inert_overrides(conn), entry.key: text}
         _require_backoff_pair(trial)
         _require_policy_invariants(conn, entry.key, trial)
+        _require_guard_invariants(entry.key, trial)
         build_fence_settings(trial)
         build_transport_settings(trial)
         conn.execute(
@@ -866,6 +870,7 @@ def clear_inert_override(
     trial = dict(current)
     del trial[entry.key]
     _require_policy_invariants(conn, entry.key, trial)
+    _require_guard_invariants(entry.key, trial)
     merged = build_fence_settings(trial)
     build_transport_settings(trial)
     if not apply:
@@ -877,6 +882,7 @@ def clear_inert_override(
         trial = dict(current)
         del trial[entry.key]
         _require_policy_invariants(conn, entry.key, trial)
+        _require_guard_invariants(entry.key, trial)
         build_fence_settings(trial)
         build_transport_settings(trial)
         conn.execute("DELETE FROM assist_quick_inert_setting WHERE key=?", (entry.key,))
@@ -1116,7 +1122,7 @@ def _intent_conflict_active(
     )
     if not any(str(event["kind"]) == "contradiction" for event in events):
         return False
-    from jarvise_assist.quick_live.ledger import _active_ref_conflicts, _event_detail
+    from jarvise_assist.quick_live.ledger import _event_detail, active_ref_conflicts
 
     owned = list(refs)
     known = {(str(row["symbol"]), str(row["kind"]), str(row["exchange_id"])) for row in owned}
@@ -1144,7 +1150,7 @@ def _intent_conflict_active(
         ).fetchone()
         if row is not None:
             owned.append(row)
-    return intent_id in _active_ref_conflicts(attempts, owned, events)
+    return intent_id in active_ref_conflicts(attempts, owned, events)
 
 
 def _flat_blocked(
@@ -3079,6 +3085,17 @@ def _merged_int(key: str, overrides: dict[str, str]) -> int:
     if type(parsed) is not int:
         raise ValueError(key)
     return parsed
+
+
+def _require_guard_invariants(key: str, overrides: dict[str, str]) -> None:
+    """Refuse a guard-input write whose merged settings break a guard rule.
+
+    The check runs only for keys the SLA and budget formulas read. A failure
+    raises ``ValueError`` starting with ``guard_invariant`` and writes nothing.
+    """
+    from jarvise_assist.quick_live.sla import require_guard_invariants
+
+    require_guard_invariants(key, overrides)
 
 
 def _require_policy_invariants(
