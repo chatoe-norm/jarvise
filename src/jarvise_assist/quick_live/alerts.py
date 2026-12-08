@@ -32,11 +32,12 @@ SendFn = Callable[..., int | None]
 
 
 class WritePermit(Protocol):
-    """One lane generation. A write calls these around its own SQL or send.
+    """One lane generation. A database write calls these around its own SQL.
 
     ``begin_write`` is true only for the current generation. The caller holds
     that permit until ``end_write``. ``bump`` waits until every begun write
-    has ended, then later permits fail.
+    has ended, then later permits fail. A Telegram send is not a write: it
+    calls ``allow`` and does not take the permit.
     """
 
     def allow(self) -> bool: ...
@@ -140,8 +141,9 @@ class Alerter:
     The guard lane, the feed lane, and the supervisor may all call this.
     Each caller passes a connection created on the calling thread and uses it
     only on that thread. ``_lock`` covers the in-memory queue and the in-flight
-    set only. The network send runs outside that lock, and a lane holds its
-    epoch permit across the send so a stop or replacement cannot deliver.
+    set only. The network send runs outside that lock. The lane checks
+    ``allow`` immediately before the send and does not hold a write permit
+    across it, so ``bump`` and ``stop`` do not wait on the network.
     """
 
     def __init__(self, send: SendFn | None = None) -> None:
@@ -284,19 +286,20 @@ class Alerter:
             return len(self._queue)
 
     def _deliver_fenced(self, text: str, timeout_s: float) -> tuple[int | None, bool]:
-        """Send one text under the lane epoch. The queue lock is not held."""
+        """Send one text if this lane generation is still current.
+
+        ``allow`` is atomic with ``bump`` and ``stop``. A fence that lands
+        before this check does not start the send. The send itself is not a
+        database write, so an in-flight send does not keep ``bump`` or
+        ``stop`` waiting. The queue lock is not held.
+        """
         gate = current_write_gate()
         if gate is None:
             return self._deliver(text, timeout_s), False
-        if not gate.begin_write():
+        if not gate.allow():
             logger.warning("quick alert fenced")
             return None, True
-        try:
-            if not gate.allow():
-                return None, True
-            return self._deliver(text, timeout_s), False
-        finally:
-            gate.end_write()
+        return self._deliver(text, timeout_s), False
 
     def _busy(self, key: str) -> bool:
         """Caller holds ``_lock``."""

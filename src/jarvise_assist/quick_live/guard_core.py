@@ -248,6 +248,10 @@ def _blocks_resume(snap: GuardSnapshot) -> bool:
     """
     if snap.pending or snap.conflict or not snap.checkpoint_complete:
         return True
+    # An open exchange size with no bot quantity is not owned, even when a
+    # closePosition stop would otherwise look like coverage.
+    if snap.exchange_qty is not None and snap.exchange_qty > 0 and snap.bot_qty <= 0:
+        return True
     return snap.bot_qty > 0 and snap.exchange_qty is not None and snap.exchange_qty > snap.bot_qty
 
 
@@ -297,6 +301,14 @@ def decide(snap: GuardSnapshot, settings: GuardCoreSettings) -> tuple[GuardActio
         actions.append(_action(snap, RESUME, "covered"))
         return tuple(actions + alerts)
     if _blocks_resume(snap):
+        if covered:
+            # A stop exists. The blocked resume is an incomplete checkpoint,
+            # not a missing stop.
+            actions.append(_action(snap, ALERT_ONLY, "incomplete_checkpoint"))
+            return tuple(actions + alerts)
+        if snap.bot_qty <= 0:
+            actions.append(_action(snap, ALERT_ONLY, "no_bot_qty"))
+            return tuple(actions + alerts)
         actions.append(_action(snap, ALERT_ONLY, "incomplete_checkpoint"))
         actions.append(_action(snap, ALERT_ONLY, "unprotected"))
         return tuple(actions + alerts)

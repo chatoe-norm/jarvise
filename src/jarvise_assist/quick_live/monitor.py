@@ -6,6 +6,11 @@ and logs once. Each lane opens its own SQLite connection and its own epoch.
 Replacing a lane joins it for ``quick_monitor_restart_backoff_s``. If that
 thread is still running, the old epoch is bumped so its later writes fail,
 and only then does the new lane start.
+
+A lane is stuck when its stamp is older than that lane's interval plus
+``quick_sla_crash_s``. Those three numbers are cached for ``_STALL_CACHE_S``
+seconds (an internal 30s constant, not a hidden setting) so a 1s supervisor
+tick does not open SQLite per lane. A failed read is logged once per streak.
 """
 
 from __future__ import annotations
@@ -36,6 +41,12 @@ logger = logging.getLogger(__name__)
 _GUARD_LOGGED: set[str] = set()
 _CURRENT: QuickMonitor | None = None
 _SUPERVISOR_IDLE_S = 1.0
+# How long a cached stall bound is reused. Not an inert setting: the tick is
+# 1s and the bound only changes when an operator writes a hidden setting.
+_STALL_CACHE_S = 30.0
+# Slice of a production interval wait. Each slice refreshes the stall stamp
+# and notices this lane's stop event.
+_STALL_SLICE_S = 1.0
 
 WaitFn = Callable[[float], bool]
 ClockFn = Callable[[], int]
@@ -150,6 +161,10 @@ class QuickMonitor:
         self._next_restart_at: dict[str, float | None] = {"guard": None, "feed": None}
         self._last_pass_ms: dict[str, int | None] = {"guard": None, "feed": None}
         self._guard_failures: dict[str, int] = {}
+        self._incomplete_streak: dict[str, int] = {}
+        self._stall_at: float | None = None
+        self._stall_values: tuple[int, int, int] | None = None
+        self._stall_failed = False
         self._db_ready = False
         self._db_fails = 0
         self._db_logged = False
@@ -226,7 +241,7 @@ class QuickMonitor:
             self._schedule_dead(name)
 
     def _restart_stuck(self) -> None:
-        """Replace a lane whose last pass is older than ``quick_sla_crash_s``."""
+        """Replace a lane whose stamp is older than its interval plus ``quick_sla_crash_s``."""
         for name in ("guard", "feed"):
             thread = self._threads.get(name)
             if thread is None or not thread.is_alive() or not self._stale(name):
@@ -339,9 +354,10 @@ class QuickMonitor:
                 if not self._lane_open(name, gate):
                     self._mark_clean(name)
                     return
+                self._touch(name)
                 elapsed_s = max(0.0, (self._clock() - began) / 1000)
                 delay = max(0.0, self._interval(conn, interval_key) - elapsed_s)
-                if self._wait(delay) or not self._lane_open(name, gate):
+                if self._pause_lane(name, delay) or not self._lane_open(name, gate):
                     self._mark_clean(name)
                     return
         except Exception as exc:
@@ -376,6 +392,7 @@ class QuickMonitor:
             clock=self._clock,
             alerter=self.alerter,
             failures=self._guard_failures,
+            incomplete_streak=self._incomplete_streak,
             lane_work=self._work,
             should_stop=should_stop,
         )
@@ -419,10 +436,58 @@ class QuickMonitor:
             stamp = self._last_pass_ms.get(name)
         if stamp is None:
             return False
-        return self._clock() - stamp > self._stall_bound_ms()
+        return self._clock() - stamp > self._stall_bound_ms(name)
 
-    def _stall_bound_ms(self) -> int:
-        return self._read_setting("quick_sla_crash_s") * 1000
+    def _stall_bound_ms(self, name: str) -> int:
+        """Milliseconds of silence before this lane is replaced.
+
+        The lane's own interval is part of the bound, so a healthy feed wait
+        of ``quick_feed_interval_s`` is not a crash when that interval is
+        longer than ``quick_sla_crash_s``.
+        """
+        crash_s, guard_s, feed_s = self._stall_settings()
+        interval_s = guard_s if name == "guard" else feed_s
+        return (crash_s + interval_s) * 1000
+
+    def _stall_settings(self) -> tuple[int, int, int]:
+        """``(crash_s, guard_interval_s, feed_interval_s)``, cached for ``_STALL_CACHE_S``."""
+        now = self._mono()
+        cached_at = self._stall_at
+        cached = self._stall_values
+        if cached_at is not None and cached is not None and now - cached_at < _STALL_CACHE_S:
+            return cached
+        loaded = self._read_stall_settings()
+        self._stall_values = loaded
+        self._stall_at = now
+        return loaded
+
+    def _read_stall_settings(self) -> tuple[int, int, int]:
+        """One connection for the three stall numbers. A failure logs once per streak."""
+        conn: sqlite3.Connection | None = None
+        try:
+            from jarvise_ingest.db import connect
+
+            conn = connect(self.db_path)
+            values = (
+                _stored_int(conn, "quick_sla_crash_s"),
+                _stored_int(conn, "quick_guard_interval_s"),
+                _stored_int(conn, "quick_feed_interval_s"),
+            )
+        except Exception as exc:
+            if not self._stall_failed:
+                logger.warning("quick monitor setting failed: %s: %s", type(exc).__name__, exc)
+                self._stall_failed = True
+            return (
+                inert_int("quick_sla_crash_s"),
+                inert_int("quick_guard_interval_s"),
+                inert_int("quick_feed_interval_s"),
+            )
+        else:
+            self._stall_failed = False
+            return values
+        finally:
+            if conn is not None:
+                conn.close()
 
     def _mark_clean(self, name: str) -> None:
         """A stop, a fence, or a wait that asked to stop. Not a crash."""
@@ -432,6 +497,34 @@ class QuickMonitor:
     def _join_bound(self) -> float:
         """Seconds to wait for the old lane. The base backoff, not the crash delay."""
         return float(self._restart_backoff())
+
+    def _pause_lane(self, name: str, seconds: float) -> bool:
+        """Wait out one lane interval. True means this lane should leave the loop.
+
+        The injected test wait stays one call so a cadence test still sees the
+        full interval. Production waits in slices: each slice refreshes the
+        stall stamp and returns when this lane's stop event is set, so a
+        replacement does not sit in the join for the whole interval.
+        """
+        if self._wait_fn is not None:
+            return bool(self._wait_fn(seconds)) or self._lane_should_stop(name)
+        if seconds <= 0:
+            self._touch(name)
+            return self._lane_should_stop(name)
+        event = self._lane_stop[name]
+        left = seconds
+        while left > 0:
+            if event.is_set() or self._lane_stop[name] is not event or self._stop.is_set():
+                return True
+            self._touch(name)
+            step = left if left < _STALL_SLICE_S else _STALL_SLICE_S
+            if event.wait(step):
+                return True
+            if self._stop.is_set() or self._lane_stop[name] is not event:
+                return True
+            left -= step
+        self._touch(name)
+        return self._lane_should_stop(name)
 
     def _wait(self, seconds: float) -> bool:
         if self._wait_fn is not None:
@@ -493,21 +586,6 @@ class QuickMonitor:
         if cap < base:
             cap = base
         return base, cap
-
-    def _read_setting(self, key: str) -> int:
-        """Read one inert int without running migrations. Supervisor ticks use this."""
-        conn: sqlite3.Connection | None = None
-        try:
-            from jarvise_ingest.db import connect
-
-            conn = connect(self.db_path)
-            return _stored_int(conn, key)
-        except Exception as exc:
-            logger.warning("quick monitor setting failed: %s: %s", type(exc).__name__, exc)
-            return inert_int(key)
-        finally:
-            if conn is not None:
-                conn.close()
 
     def _interval(self, conn: sqlite3.Connection, key: str) -> float:
         try:

@@ -80,6 +80,7 @@ def test_policy_keys_are_appended_in_order() -> None:
         "quick_monitor_restart_backoff_max_s",
         "quick_alert_flush_max",
         "quick_alert_send_timeout_s",
+        "quick_guard_incomplete_grace_passes",
     )
     assert keys[-len(POLICY_KEYS) - len(tail) : -len(tail)] == list(POLICY_KEYS)
     assert tuple(keys[-len(tail) :]) == tail

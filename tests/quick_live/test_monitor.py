@@ -575,7 +575,8 @@ def test_a_stuck_lane_is_fenced_and_restarted(tmp_path: Path, caplog: pytest.Log
         assert entered.wait(2)
         first = monitor.thread("guard")
         epoch = monitor._fences["guard"].token()
-        clock["ms"] += 80_000
+        # Older than the guard interval (10s) plus quick_sla_crash_s (75s).
+        clock["ms"] += 90_000
         with caplog.at_level(logging.WARNING, logger="jarvise_assist.quick_live.monitor"):
             monitor.reap()
         second = monitor.thread("guard")
@@ -587,4 +588,263 @@ def test_a_stuck_lane_is_fenced_and_restarted(tmp_path: Path, caplog: pytest.Log
         assert any("stalled" in record.message for record in caplog.records)
     finally:
         release.set()
+        monitor.stop()
+
+
+def test_a_long_feed_interval_is_not_stuck_and_a_blocked_lane_is(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from jarvise_assist.quick_live.repo import set_inert_override
+
+    release_feed = threading.Event()
+    release_guard = threading.Event()
+    feed_waiting = threading.Event()
+    guard_entered = threading.Event()
+    clock = {"ms": 5_000}
+    waits: list[float] = []
+    db = tmp_path / "healthy-feed.db"
+
+    def wait(seconds: float) -> bool:
+        waits.append(seconds)
+        feed_waiting.set()
+        release_feed.wait()
+        return False
+
+    def guard(_conn: object, **_kwargs: object) -> None:
+        guard_entered.set()
+        release_guard.wait()
+
+    monitor = start_quick_monitor(
+        db_path=db,
+        wait=wait,
+        start_thread=False,
+        clock=lambda: clock["ms"],
+        guard_pass=guard,
+        feed_pass=lambda _conn, **_kwargs: None,
+    )
+    assert monitor is not None
+    setup = open_db(db)
+    try:
+        assert set_inert_override(setup, "quick_feed_interval_s", 120, 5_000).ok
+        assert set_inert_override(setup, "quick_monitor_restart_backoff_s", 1, 5_000).ok
+    finally:
+        setup.close()
+    try:
+        monitor.start_lane("feed")
+        assert feed_waiting.wait(2)
+        assert waits == [120.0]
+        feed = monitor.thread("feed")
+        clock["ms"] += 80_000
+        with caplog.at_level(logging.WARNING, logger="jarvise_assist.quick_live.monitor"):
+            monitor.reap()
+        assert monitor.thread("feed") is feed
+        assert not any("stalled" in record.message for record in caplog.records)
+        monitor.start_lane("guard")
+        assert guard_entered.wait(2)
+        guard_thread = monitor.thread("guard")
+        clock["ms"] += 90_000
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="jarvise_assist.quick_live.monitor"):
+            monitor.reap()
+        assert monitor.thread("feed") is feed
+        replaced = monitor.thread("guard")
+        assert guard_thread is not None and replaced is not None
+        assert guard_thread is not replaced
+        assert any("stalled" in record.message for record in caplog.records)
+    finally:
+        release_feed.set()
+        release_guard.set()
+        monitor.stop()
+
+
+def test_lane_interval_wait_honors_the_lane_stop(tmp_path: Path) -> None:
+    monitor = start_quick_monitor(
+        db_path=tmp_path / "pause.db",
+        wait=lambda _seconds: False,
+        start_thread=False,
+    )
+    assert monitor is not None
+    done = threading.Event()
+
+    def pause() -> None:
+        assert monitor._pause_lane("feed", 120) is True
+        done.set()
+
+    monitor._wait_fn = None
+    monitor._lane_stop["feed"].set()
+    thread = threading.Thread(target=pause)
+    thread.start()
+    try:
+        assert done.wait(1)
+    finally:
+        monitor._stop.set()
+        monitor._lane_stop["feed"].set()
+        thread.join(2)
+        monitor.stop()
+
+
+def test_stall_checks_connect_on_the_cache_period(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import math
+
+    from jarvise_assist.quick_live.monitor import _STALL_CACHE_S
+    from jarvise_ingest.db import connect as real_connect
+
+    release = threading.Event()
+    entered = {"guard": threading.Event(), "feed": threading.Event()}
+    mono = {"t": 0.0}
+    connects = {"n": 0}
+
+    def hold(name: str):
+        def body(_conn: object, **_kwargs: object) -> None:
+            entered[name].set()
+            release.wait()
+
+        return body
+
+    def counting(path: Path):
+        connects["n"] += 1
+        return real_connect(path)
+
+    monitor = start_quick_monitor(
+        db_path=tmp_path / "stall-cache.db",
+        wait=lambda _seconds: False,
+        start_thread=False,
+        clock=lambda: 5_000,
+        mono=lambda: mono["t"],
+        guard_pass=hold("guard"),
+        feed_pass=hold("feed"),
+    )
+    assert monitor is not None
+    try:
+        monitor.start_lane("guard")
+        monitor.start_lane("feed")
+        assert entered["guard"].wait(2)
+        assert entered["feed"].wait(2)
+        monkeypatch.setattr("jarvise_ingest.db.connect", counting)
+        connects["n"] = 0
+        ticks = 65
+        for step in range(ticks):
+            mono["t"] = float(step)
+            monitor._restart_stuck()
+        assert connects["n"] <= math.ceil(ticks / _STALL_CACHE_S)
+        assert connects["n"] == math.ceil(ticks / _STALL_CACHE_S)
+    finally:
+        release.set()
+        monitor.stop()
+
+
+def test_stall_setting_failure_logs_once_per_streak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import sqlite3
+
+    from jarvise_ingest.db import connect as real_connect
+
+    release = threading.Event()
+    entered = threading.Event()
+    mono = {"t": 0.0}
+    failing = {"on": True}
+
+    def guard(_conn: object, **_kwargs: object) -> None:
+        entered.set()
+        release.wait()
+
+    def counting(path: Path):
+        if failing["on"]:
+            raise sqlite3.OperationalError("locked")
+        return real_connect(path)
+
+    monitor = start_quick_monitor(
+        db_path=tmp_path / "stall-log.db",
+        wait=lambda _seconds: False,
+        start_thread=False,
+        clock=lambda: 5_000,
+        mono=lambda: mono["t"],
+        guard_pass=guard,
+        feed_pass=lambda _conn, **_kwargs: None,
+    )
+    assert monitor is not None
+    try:
+        monitor.start_lane("guard")
+        assert entered.wait(2)
+        monkeypatch.setattr("jarvise_ingest.db.connect", counting)
+        with caplog.at_level(logging.WARNING, logger="jarvise_assist.quick_live.monitor"):
+            monitor._restart_stuck()
+            monitor._restart_stuck()
+            mono["t"] = 30.0
+            monitor._restart_stuck()
+        failed = [record.message for record in caplog.records if "setting failed" in record.message]
+        assert failed == ["quick monitor setting failed: OperationalError: locked"]
+        failing["on"] = False
+        mono["t"] = 60.0
+        monitor._restart_stuck()
+        failing["on"] = True
+        caplog.clear()
+        mono["t"] = 90.0
+        with caplog.at_level(logging.WARNING, logger="jarvise_assist.quick_live.monitor"):
+            monitor._restart_stuck()
+        again = [record.message for record in caplog.records if "setting failed" in record.message]
+        assert again == ["quick monitor setting failed: OperationalError: locked"]
+    finally:
+        release.set()
+        monitor.stop()
+
+
+def test_a_hung_send_does_not_block_start_lane(tmp_path: Path) -> None:
+    from jarvise_assist.quick_live.repo import set_inert_override
+
+    release = threading.Event()
+    started = threading.Event()
+    db = tmp_path / "hung-send.db"
+
+    def send(text: str, timeout_s: float = 3) -> int:
+        del text, timeout_s
+        started.set()
+        release.wait()
+        return 1
+
+    alerter = Alerter(send)
+
+    def guard(conn: Any, **_kwargs: object) -> None:
+        alerter.try_send(
+            conn,
+            kind="unprotected",
+            symbol="BTCUSDT",
+            intent="-",
+            generation=1,
+            now_ms=5_000,
+        )
+
+    monitor = start_quick_monitor(
+        db_path=db,
+        wait=lambda _seconds: False,
+        start_thread=False,
+        clock=lambda: 5_000,
+        guard_pass=guard,
+        feed_pass=lambda _conn, **_kwargs: None,
+        alerter=alerter,
+    )
+    assert monitor is not None
+    setup = open_db(db)
+    try:
+        assert set_inert_override(setup, "quick_monitor_restart_backoff_s", 1, 5_000).ok
+    finally:
+        setup.close()
+    finished = threading.Event()
+
+    def replace() -> None:
+        monitor.start_lane("guard")
+        finished.set()
+
+    replacer: threading.Thread | None = None
+    try:
+        monitor.start_lane("guard")
+        assert started.wait(2)
+        replacer = threading.Thread(target=replace)
+        replacer.start()
+        assert finished.wait(3)
+    finally:
+        release.set()
+        if replacer is not None:
+            replacer.join(2)
         monitor.stop()

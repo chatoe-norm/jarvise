@@ -1136,6 +1136,14 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         maximum=15,
         help="Per-send Telegram timeout in seconds. The pass flushes after its reads.",
     ),
+    InertSetting(
+        key="quick_guard_incomplete_grace_passes",
+        alias="qincgr",
+        default=4,
+        minimum=1,
+        maximum=60,
+        help="Covered-but-blocked passes before the incomplete Telegram alert. The event is not delayed.",
+    ),
 )
 
 

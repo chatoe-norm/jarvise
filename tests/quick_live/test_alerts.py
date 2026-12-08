@@ -356,3 +356,66 @@ def test_stop_between_claim_and_delivery_does_not_send(
     finally:
         alerts_mod.pop_write_gate(token)
         conn.close()
+
+
+def test_a_hung_send_does_not_block_bump_or_stop(tmp_path: Path) -> None:
+    from jarvise_assist.quick_live import alerts as alerts_mod
+    from jarvise_assist.quick_live.guard import LaneFence
+
+    path_name = "hung-send.db"
+    conn = connect(tmp_path, path_name)
+    fence = LaneFence()
+    gate = fence.bind(fence.token())
+    token = alerts_mod.push_write_gate(gate)
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def send(text: str, timeout_s: float = 3) -> int:
+        del text, timeout_s
+        started.set()
+        release.wait()
+        return 1
+
+    alerter = Alerter(send)
+    flush_thread: threading.Thread | None = None
+    try:
+        assert (
+            alerter.try_send(
+                conn,
+                kind="unprotected",
+                symbol="BTCUSDT",
+                intent="-",
+                generation=1,
+                now_ms=_NOW,
+                defer=True,
+            )
+            is False
+        )
+
+        def flush() -> None:
+            held = alerts_mod.push_write_gate(gate)
+            own = connect(tmp_path, path_name)
+            try:
+                alerter.flush(own, _NOW)
+            finally:
+                own.close()
+                alerts_mod.pop_write_gate(held)
+
+        flush_thread = threading.Thread(target=flush)
+        flush_thread.start()
+        assert started.wait(2)
+
+        def move_fence() -> None:
+            fence.bump()
+            fence.stop()
+            finished.set()
+
+        threading.Thread(target=move_fence).start()
+        assert finished.wait(0.5)
+    finally:
+        release.set()
+        if flush_thread is not None:
+            flush_thread.join(2)
+        alerts_mod.pop_write_gate(token)
+        conn.close()

@@ -22,6 +22,7 @@ from jarvise_assist.quick_live.guard import (
     _ledger_position_gen,
     _load,
     _pin_get_only,
+    _query_attempts,
     _query_expired,
     _record,
     _sla_check,
@@ -202,7 +203,9 @@ def test_slow_read_does_not_start_the_next_read(tmp_path: Path) -> None:
     clock = _Clock(WALL)
     reader = _Reader()
     reader.clock = clock
-    reader.advance = 3500
+    # The symbol budget is 4s. A positive remainder under one second still
+    # starts a read; only a spent budget stops the next one.
+    reader.advance = 4000
     try:
         run_guard_pass(conn, now_ms=WALL, factory=_factory(reader), clock=clock)
         assert reader.calls == ["position_risk", "close"]
@@ -1003,7 +1006,8 @@ def test_a_short_trade_page_is_incomplete(tmp_path: Path, monkeypatch: pytest.Mo
         details = _events(conn, "guard_would_act")
         assert any("incomplete_checkpoint" in detail for detail in details)
         assert all('"reason": "covered"' not in detail for detail in details)
-        assert any("อ่านเทรดไม่ครบ" in text for text in sent)
+        assert all("ไม่มี stop ครอบ" not in text for text in sent)
+        assert sent == []
     finally:
         conn.close()
 
@@ -1047,7 +1051,8 @@ def test_exchange_qty_above_bot_qty_alerts_incomplete(
         details = _events(conn, "guard_would_act")
         assert any("incomplete_checkpoint" in detail for detail in details)
         assert all('"reason": "covered"' not in detail for detail in details)
-        assert any("อ่านเทรดไม่ครบ" in text or "ไม่มี stop ครอบ" in text for text in sent)
+        assert all('"reason": "unprotected"' not in detail for detail in details)
+        assert sent == []
     finally:
         conn.close()
 
@@ -1089,6 +1094,203 @@ def test_last_price_age_is_measured_at_the_decision(tmp_path: Path, monkeypatch:
         details = _events(conn, "guard_would_act")
         assert any("stale_last" in detail for detail in details)
         assert all('"reason": "covered"' not in detail for detail in details)
+    finally:
+        conn.close()
+
+
+def test_covered_block_alerts_only_after_grace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from jarvise_assist.quick_live.settings_inert import inert_int
+
+    conn, _fp = _armed(tmp_path, "grace.db")
+    _patch_qty(monkeypatch, Decimal("1"))
+    reader = _OpenReader()
+    reader.positions = [_position("1")]
+    reader.algos = [_stop_row(owner=False)]
+    reader.trades = [{"id": 7, "qty": "0.01"}]
+    sent: list[str] = []
+    streak: dict[str, int] = {}
+    grace = inert_int("quick_guard_incomplete_grace_passes")
+    alerter = Alerter(lambda text: sent.append(text) or 1)
+    try:
+        for _step in range(grace - 1):
+            run_guard_pass(
+                conn,
+                now_ms=WALL,
+                factory=_factory(reader),
+                alerter=alerter,
+                incomplete_streak=streak,
+            )
+        assert sent == []
+        assert all("ไม่มี stop ครอบ" not in detail for detail in _events(conn, "guard_would_act"))
+        run_guard_pass(
+            conn,
+            now_ms=WALL,
+            factory=_factory(reader),
+            alerter=alerter,
+            incomplete_streak=streak,
+        )
+        assert any("อ่านเทรดไม่ครบ" in text for text in sent)
+        assert all("ไม่มี stop ครอบ" not in text for text in sent)
+    finally:
+        conn.close()
+
+
+def test_uncovered_incomplete_alerts_immediately(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn, _fp = _armed(tmp_path, "naked-incomplete.db")
+    _patch_qty(monkeypatch, Decimal("1"))
+    reader = _OpenReader()
+    reader.positions = [_position("1")]
+    reader.trades = [{"id": 7, "qty": "0.01"}]
+    sent: list[str] = []
+    try:
+        run_guard_pass(
+            conn,
+            now_ms=WALL,
+            factory=_factory(reader),
+            alerter=Alerter(lambda text: sent.append(text) or 1),
+        )
+        assert any("ไม่มี stop ครอบ" in text for text in sent)
+    finally:
+        conn.close()
+
+
+def test_owner_close_position_without_bot_qty_alerts_and_does_not_resume(
+    tmp_path: Path,
+) -> None:
+    from jarvise_assist.quick_live.settings_inert import inert_int
+
+    conn, _fp = _armed(tmp_path, "close-position.db")
+    reader = _OpenReader()
+    reader.positions = [_position("1")]
+    reader.algos = [
+        {
+            "clientAlgoId": "owner-close",
+            "orderType": "STOP_MARKET",
+            "side": "SELL",
+            "reduceOnly": False,
+            "closePosition": True,
+            "triggerPrice": "90",
+            "workingType": "MARK_PRICE",
+        }
+    ]
+    sent: list[str] = []
+    streak: dict[str, int] = {}
+    grace = inert_int("quick_guard_incomplete_grace_passes")
+    alerter = Alerter(lambda text: sent.append(text) or 1)
+    try:
+        run_guard_pass(conn, now_ms=WALL, factory=_factory(reader), alerter=alerter, incomplete_streak=streak)
+        details = _events(conn, "guard_would_act")
+        assert any("incomplete_checkpoint" in detail for detail in details)
+        assert all('"reason": "covered"' not in detail for detail in details)
+        assert all("ไม่มี stop ครอบ" not in text for text in sent)
+        assert sent == []
+        for _step in range(grace - 1):
+            run_guard_pass(
+                conn, now_ms=WALL, factory=_factory(reader), alerter=alerter, incomplete_streak=streak
+            )
+        assert any("อ่านเทรดไม่ครบ" in text for text in sent)
+        assert all("ไม่มี stop ครอบ" not in text for text in sent)
+    finally:
+        conn.close()
+
+
+def test_hedged_position_rows_fail_the_pass(tmp_path: Path) -> None:
+    conn, _fp = _armed(tmp_path, "hedge.db")
+    _seed_ok(conn)
+    reader = _OpenReader()
+    reader.positions = [
+        FuturesPosition("BTCUSDT", "LONG", Decimal("1"), Decimal("100"), Decimal("100")),
+        FuturesPosition("BTCUSDT", "SHORT", Decimal("-1"), Decimal("100"), Decimal("100")),
+    ]
+    try:
+        run_guard_pass(conn, now_ms=WALL + 60_000, factory=_factory(reader), alerter=Alerter(lambda _text: 1))
+        assert _last_ok(conn) == WALL
+        assert any("read_failed" in detail for detail in _events(conn, "guard_would_act"))
+    finally:
+        conn.close()
+
+
+def test_expired_query_uses_a_short_id_budget(tmp_path: Path) -> None:
+    conn = connect(tmp_path, "expired-budget.db")
+    settings = _load(conn)
+    seen: list[int] = []
+
+    class _Recording(_Reader):
+        def query_order(
+            self, *, symbol: str, orig_client_order_id: str, timeout_s: int = 3
+        ) -> dict[str, str]:
+            del symbol, orig_client_order_id
+            seen.append(timeout_s)
+            return {"status": "EXPIRED", "executedQty": "0"}
+
+    try:
+        assert settings.read_timeout_s > 1
+        updated = _query_expired(
+            _Recording(),
+            "BTCUSDT",
+            [WorkingView("entry-1", True)],
+            settings,
+            _Clock(WALL),
+            WALL,
+            2_000,
+        )
+        assert seen == [2]
+        assert updated[0].query_status == "EXPIRED"
+        seen.clear()
+        _query_expired(
+            _Recording(),
+            "BTCUSDT",
+            [WorkingView("entry-1", True)],
+            settings,
+            _Clock(WALL + 1),
+            WALL,
+            settings.id_resolve_budget_s * 1000,
+        )
+        assert seen == [1]
+        seen.clear()
+        skipped = _query_expired(
+            _Recording(),
+            "BTCUSDT",
+            [WorkingView("entry-1", True)],
+            settings,
+            _Clock(WALL + 1_000),
+            WALL,
+            1_000,
+        )
+        assert seen == []
+        assert skipped[0].query_status is None
+    finally:
+        conn.close()
+
+
+def test_attempt_query_is_capped_by_the_remaining_id_budget(tmp_path: Path) -> None:
+    conn, fp = _armed(tmp_path, "attempt-budget.db")
+    conn.execute(
+        """
+        INSERT INTO assist_quick_attempt (
+            attempt_id, intent_id, venue, account_fp, symbol, leg, leg_gen, position_gen,
+            client_order_id, state, planned_used, created_at_ms, updated_at_ms
+        ) VALUES (?, ?, ?, ?, 'BTCUSDT', 'entry', 0, 0, 'jv-entry-1',
+                  'ACCEPTED_NOT_TERMINAL', 0, ?, ?)
+        """,
+        ("attempt-budget", "intent-1", VENUE, fp, WALL, WALL),
+    )
+    conn.commit()
+    settings = _load(conn)
+    seen: list[int] = []
+
+    class _Recording(_Reader):
+        def query_order(
+            self, *, symbol: str, orig_client_order_id: str, timeout_s: int = 3
+        ) -> dict[str, str]:
+            del symbol, orig_client_order_id
+            seen.append(timeout_s)
+            return {"status": "NEW", "executedQty": "0"}
+
+    try:
+        _query_attempts(conn, _Recording(), VENUE, fp, "BTCUSDT", settings, _Clock(WALL + 1), WALL)
+        assert seen == [1]
+        assert seen[0] < settings.read_timeout_s
     finally:
         conn.close()
 

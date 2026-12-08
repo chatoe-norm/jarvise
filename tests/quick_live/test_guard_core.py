@@ -337,8 +337,8 @@ def test_exchange_qty_above_bot_qty_is_incomplete() -> None:
         _settings(),
     )
     reasons = [item.reason for item in actions]
-    assert "incomplete_checkpoint" in reasons
-    assert "unprotected" in reasons
+    assert reasons == ["incomplete_checkpoint"]
+    assert "unprotected" not in reasons
     assert RESUME not in _kinds(actions)
 
 
@@ -348,6 +348,22 @@ def test_pending_or_conflict_is_incomplete() -> None:
     for actions in (pending, conflict):
         assert "incomplete_checkpoint" in [item.reason for item in actions]
         assert RESUME not in _kinds(actions)
+
+
+def test_owner_close_position_without_bot_qty_is_not_resume() -> None:
+    actions = decide(
+        _snap(
+            bot_qty=Decimal("0"),
+            exchange_qty=Decimal("1"),
+            stops=(_stop(order_id="owner-1", owner=True, reduce_only=False, close_position=True, qty=None),),
+        ),
+        _settings(),
+    )
+    reasons = [item.reason for item in actions]
+    assert RESUME not in _kinds(actions)
+    assert "covered" not in reasons
+    assert "unprotected" not in reasons
+    assert "incomplete_checkpoint" in reasons
 
 
 def test_reduce_only_stop_does_not_cover_without_bot_qty() -> None:

@@ -254,6 +254,12 @@ class FencedConnection(sqlite3.Connection):
     def commit(self) -> None:
         self._check_owner()
         if not self._enter():
+            # The statement transaction is still open. Drop it before the
+            # caller sees the fence, or the write lock stays until close.
+            try:
+                super().rollback()
+            except sqlite3.Error:
+                logger.warning("quick lane fenced rollback failed")
             raise sqlite3.OperationalError("lane fenced")
         try:
             super().commit()
@@ -502,6 +508,7 @@ class _PassSettings:
     wave_size: int
     unknown_alert_s: int
     fail_passes: int
+    incomplete_grace: int
     unarmed_on: bool
     busy_ms: int
 
@@ -596,6 +603,7 @@ def run_guard_pass(
     clock: Clock | None = None,
     alerter: Alerter | None = None,
     failures: dict[str, int] | None = None,
+    incomplete_streak: dict[str, int] | None = None,
     lane_work: LaneWork | None = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> None:
@@ -612,6 +620,9 @@ def run_guard_pass(
     alerts = alerter if alerter is not None else Alerter()
     mode = quick_mode_from_env()
     box = failures if failures is not None else {}
+    # The caller owns this. The monitor keeps one dict for the guard lane.
+    # A missing dict does not remember earlier passes (a restart starts over).
+    streaks = incomplete_streak if incomplete_streak is not None else {}
     try:
         settings = _load(conn)
         _apply_busy(conn, settings.busy_ms)
@@ -651,6 +662,7 @@ def run_guard_pass(
                 clock,
                 alerts,
                 box,
+                streaks,
                 factory,
                 started,
                 lane_work=lane_work,
@@ -794,6 +806,7 @@ def _protect_exchange(
     clock: Clock | None,
     alerts: Alerter,
     failures: dict[str, int],
+    incomplete_streak: dict[str, int],
     factory: ReaderFactory | None,
     now_ms: int,
     *,
@@ -833,7 +846,9 @@ def _protect_exchange(
                 )
         finally:
             _close_reader(bound)
-        return _apply_outcomes(conn, venue, account_fp, outcomes, settings, alerts, failures, now_ms)
+        return _apply_outcomes(
+            conn, venue, account_fp, outcomes, settings, alerts, failures, incomplete_streak, now_ms
+        )
     own_work = lane_work is None
     work = lane_work if lane_work is not None else LaneWork()
     try:
@@ -853,7 +868,9 @@ def _protect_exchange(
     finally:
         if own_work:
             work.shutdown()
-    return _apply_outcomes(conn, venue, account_fp, pooled, settings, alerts, failures, now_ms)
+    return _apply_outcomes(
+        conn, venue, account_fp, pooled, settings, alerts, failures, incomplete_streak, now_ms
+    )
 
 
 def _wave_budget_s(settings: _PassSettings) -> float:
@@ -1085,6 +1102,7 @@ def _apply_outcomes(
     settings: _PassSettings,
     alerts: Alerter,
     failures: dict[str, int],
+    incomplete_streak: dict[str, int],
     now_ms: int,
 ) -> tuple[int, bool]:
     unknown = 0
@@ -1128,7 +1146,15 @@ def _apply_outcomes(
         else:
             failures[key] = 0
         _record(conn, venue, outcome.actions, ended, outcome.latency_ms)
-        _alert_actions(alerts, conn, outcome.actions, ended)
+        _alert_actions(
+            alerts,
+            conn,
+            outcome.actions,
+            ended,
+            incomplete_streak=incomplete_streak,
+            streak_key=key,
+            incomplete_grace=settings.incomplete_grace,
+        )
         _unknown_age(alerts, conn, outcome.aged, outcome.symbol, ended, settings.unknown_alert_s)
     return unknown, failed
 
@@ -1209,6 +1235,9 @@ def _read_symbol(
     working = _query_expired(reader, symbol, working, settings, tick, resolve_origin, resolve_budget)
     decided_ms = tick()
     last_age = None if last is None or acquired_ms is None else max(0, decided_ms - acquired_ms)
+    # Several non-zero rows (hedge, or more than one position) leave quantity
+    # unknown. That is a failed read: the heartbeat must not advance.
+    hedged = qty is None
     snap = GuardSnapshot(
         symbol=symbol,
         phase=book.phase,
@@ -1230,7 +1259,7 @@ def _read_symbol(
         pending=book.pending,
         conflict=book.conflict,
     )
-    return _Outcome(symbol, decide(snap, settings.core), unknown, False, tuple(aged))
+    return _Outcome(symbol, decide(snap, settings.core), unknown, hedged, tuple(aged))
 
 
 def _lane_failed(
@@ -1272,10 +1301,20 @@ def _call(method: Callable[..., Any], **kwargs: Any) -> tuple[Any, bool]:
 
 
 def _timeout(settings: _PassSettings, clock: Clock, start: int, budget_ms: int) -> int | None:
+    """Seconds for one read, or None when the budget is already spent.
+
+    A leftover under one second still returns one second. The default id
+    budget is one second, and treating anything under 1000 ms as spent skipped
+    every expired-order query after the first millisecond. The result is also
+    capped by the whole seconds still inside the budget and by the read timeout.
+    """
     remaining = budget_ms - (clock() - start)
-    if remaining < 1000:
+    if remaining <= 0:
         return None
-    return min(settings.read_timeout_s, remaining // 1000)
+    seconds = remaining // 1000
+    if seconds < 1:
+        seconds = 1
+    return min(settings.read_timeout_s, seconds)
 
 
 def _budget_spent(clock: Clock, start: int, budget_ms: int) -> bool:
@@ -1404,12 +1443,11 @@ def _query_attempts(
         age = clock() - int(row["created_at_ms"])
         if age >= settings.unknown_alert_s * 1000:
             aged.append(age)
-        if clock() - start > resolve_ms and found:
+        timeout_s = _timeout(settings, clock, start, resolve_ms)
+        if timeout_s is None:
             found.append(AttemptView(str(row["attempt_id"]), str(row["state"])))
             continue
-        status, qty = _query_one(
-            reader, symbol, str(row["client_order_id"]), str(row["leg"]), settings.read_timeout_s
-        )
+        status, qty = _query_one(reader, symbol, str(row["client_order_id"]), str(row["leg"]), timeout_s)
         found.append(AttemptView(str(row["attempt_id"]), str(row["state"]), status, qty))
     return found, aged, unknown
 
@@ -1583,8 +1621,23 @@ def _record(
         logger.warning("quick guard event failed: %s: %s", type(exc).__name__, exc)
 
 
+def _covered_but_blocked(actions: tuple[GuardAction, ...]) -> bool:
+    """A covering stop whose resume is blocked. Not a missing stop."""
+    reasons = {item.reason for item in actions}
+    if "incomplete_checkpoint" not in reasons or "unprotected" in reasons:
+        return False
+    return all(item.kind != REPLACE_STOP for item in actions)
+
+
 def _alert_actions(
-    alerts: Alerter, conn: sqlite3.Connection, actions: tuple[GuardAction, ...], now_ms: int
+    alerts: Alerter,
+    conn: sqlite3.Connection,
+    actions: tuple[GuardAction, ...],
+    now_ms: int,
+    *,
+    incomplete_streak: dict[str, int] | None = None,
+    streak_key: str = "",
+    incomplete_grace: int | None = None,
 ) -> None:
     mapping = {
         REPLACE_STOP: "unprotected",
@@ -1593,6 +1646,17 @@ def _alert_actions(
         ALERT_ONLY: None,
         QUERY: None,
     }
+    box = incomplete_streak if incomplete_streak is not None else {}
+    key = streak_key or (actions[0].symbol if actions else "")
+    grace = (
+        incomplete_grace if incomplete_grace is not None else inert_int("quick_guard_incomplete_grace_passes")
+    )
+    covered_block = _covered_but_blocked(actions)
+    if covered_block:
+        box[key] = box.get(key, 0) + 1
+    elif key:
+        box[key] = 0
+    hold_incomplete = covered_block and box.get(key, 0) < grace
     for action in actions:
         if action.kind == RESUME:
             continue
@@ -1610,6 +1674,8 @@ def _alert_actions(
         if action.reason.startswith("would re-place"):
             kind = "unprotected"
         if kind == "paper_no_exchange":
+            continue
+        if hold_incomplete and kind == "incomplete_checkpoint":
             continue
         _safe_alert(
             alerts,
@@ -1845,6 +1911,7 @@ def _load(conn: sqlite3.Connection) -> _PassSettings:
         wave_size=wave,
         unknown_alert_s=_setting_int(conn, "quick_unknown_alert_s"),
         fail_passes=_setting_int(conn, "quick_alert_fail_passes"),
+        incomplete_grace=_setting_int(conn, "quick_guard_incomplete_grace_passes"),
         unarmed_on=_enum(conn, "quick_unarmed_alert_on") == "on",
         busy_ms=sla.db_busy_ms,
     )

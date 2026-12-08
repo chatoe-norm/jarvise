@@ -41,6 +41,25 @@ def _ids() -> dict[str, int]:
     return {"creator": threading.get_ident()}
 
 
+def test_a_fenced_commit_rolls_the_transaction_back(tmp_path: Path) -> None:
+    from jarvise_assist.quick_live.guard import LaneFence
+
+    fence = LaneFence()
+    gate = fence.bind(fence.token())
+    conn = open_owned(tmp_path / "fence-commit.db", gate)
+    try:
+        conn.execute("CREATE TABLE fence_probe (n INTEGER)")
+        conn.execute("BEGIN")
+        conn.execute("INSERT INTO fence_probe (n) VALUES (1)")
+        fence.stop()
+        with pytest.raises(sqlite3.OperationalError, match="lane fenced"):
+            conn.commit()
+        assert conn.in_transaction is False
+        assert conn.execute("SELECT COUNT(*) FROM fence_probe").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
 def test_connection_reader_and_transport_stay_on_the_creator_thread(tmp_path: Path) -> None:
     ids = _ids()
     conn = open_owned(tmp_path / "owned.db", None)

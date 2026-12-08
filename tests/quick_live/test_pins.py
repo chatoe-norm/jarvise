@@ -229,6 +229,7 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "quick_monitor_restart_backoff_max_s",
         "quick_alert_flush_max",
         "quick_alert_send_timeout_s",
+        "quick_guard_incomplete_grace_passes",
     ]
     entry = INERT_REGISTRY[0]
     assert entry.alias == "dbbusy"
