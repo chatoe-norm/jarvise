@@ -1,0 +1,237 @@
+"""PR-7a inert kinds, bounds, and alias pins. No network."""
+
+from __future__ import annotations
+
+import pytest
+
+from jarvise_assist import ASSIST_SYMBOLS
+from jarvise_assist.quick_config import QUICK_CONFIG
+from jarvise_assist.quick_live.policy import load_policy_settings
+from jarvise_assist.quick_live.settings_inert import (
+    INERT_REGISTRY,
+    INVARIANT_KEYS,
+    POLICY_KEYS,
+    canonical_inert_text,
+    default_corr_groups_text,
+    default_inert_text,
+    inert_by_name,
+    parse_clock_text,
+    parse_groups_text,
+    parse_stored_inert,
+)
+
+_CALLBACK_PREFIXES = ("xr:", "xc:", "xx:", "ms:", "ey:", "ec:", "qk:", "qr:", "qc:")
+_NEW_ALIASES = {
+    "quick_day_loss_cap_r": "qdcapr",
+    "quick_day_loss_cap_pct": "qdcapp",
+    "quick_cap_tol_pct": "qcaptol",
+    "quick_day_reset_time": "qdreset",
+    "quick_max_consec_losses": "qstreak",
+    "quick_streak_min_r": "qstrmin",
+    "quick_max_concurrent": "qconc",
+    "quick_corr_groups": "qgroups",
+    "quick_group_same_dir_cap": "qgrpcap",
+    "quick_cost_notional_per_u": "qcostu",
+    "quick_funding_horizon_h": "qfundh",
+    "quick_funding_est_bps_per_8h": "qfundb",
+}
+_DEFAULT_GROUPS = "crypto=ADAUSDT,BNBUSDT,BTCUSDT,DOGEUSDT,ETHUSDT,SOLUSDT,XRPUSDT;gold=PAXGUSDT"
+
+
+def test_policy_keys_are_appended_in_order() -> None:
+    assert [entry.key for entry in INERT_REGISTRY][-len(POLICY_KEYS) :] == list(POLICY_KEYS)
+    assert INVARIANT_KEYS == (
+        "quick_day_loss_cap_r",
+        "quick_day_loss_cap_pct",
+        "quick_cap_tol_pct",
+        "quick_max_concurrent",
+        "quick_cost_notional_per_u",
+        "quick_funding_horizon_h",
+        "quick_funding_est_bps_per_8h",
+    )
+
+
+def test_new_aliases_do_not_collide() -> None:
+    quick_names = {item.alias.lower() for item in QUICK_CONFIG}
+    quick_names |= {item.key.lower() for item in QUICK_CONFIG}
+    inert_aliases = [item.alias.lower() for item in INERT_REGISTRY]
+    assert len(inert_aliases) == len(set(inert_aliases))
+    for key, alias in _NEW_ALIASES.items():
+        entry = inert_by_name(alias)
+        assert entry is not None and entry.key == key
+        assert inert_by_name(key) == entry
+        assert alias.lower() not in quick_names
+        assert key.lower() not in quick_names
+        for prefix in _CALLBACK_PREFIXES:
+            assert not alias.startswith(prefix)
+            assert not key.startswith(prefix)
+
+
+def test_default_groups_are_the_seven_symbols_and_paxg() -> None:
+    assert default_corr_groups_text() == _DEFAULT_GROUPS
+    parsed = parse_groups_text(_DEFAULT_GROUPS)
+    groups = dict(parsed)
+    assert set(groups["crypto"]) == set(ASSIST_SYMBOLS)
+    assert groups["gold"] == ("PAXGUSDT",)
+    assert groups["crypto"] == tuple(sorted(groups["crypto"]))
+    assert default_inert_text("quick_corr_groups") == _DEFAULT_GROUPS
+    assert default_inert_text("quick_day_loss_cap_pct") == "1"
+    assert default_inert_text("quick_day_reset_time") == "00:00"
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("quick_max_consec_losses", -1),
+        ("quick_max_consec_losses", 21),
+        ("quick_max_consec_losses", "x"),
+        ("quick_max_consec_losses", True),
+        ("quick_max_concurrent", 0),
+        ("quick_max_concurrent", 6),
+        ("quick_group_same_dir_cap", 0),
+        ("quick_group_same_dir_cap", 4),
+        ("quick_funding_horizon_h", -1),
+        ("quick_funding_horizon_h", 25),
+        ("quick_day_loss_cap_r", "11"),
+        ("quick_day_loss_cap_r", "x"),
+        ("quick_day_loss_cap_r", "-1"),
+        ("quick_day_loss_cap_pct", "11"),
+        ("quick_day_loss_cap_pct", "nope"),
+        ("quick_cap_tol_pct", "10.1"),
+        ("quick_cap_tol_pct", "1e1"),
+        ("quick_streak_min_r", "1.1"),
+        ("quick_streak_min_r", "x"),
+        ("quick_cost_notional_per_u", "0"),
+        ("quick_cost_notional_per_u", "101"),
+        ("quick_funding_est_bps_per_8h", "51"),
+        ("quick_funding_est_bps_per_8h", "x"),
+        ("quick_day_reset_time", "24:00"),
+        ("quick_day_reset_time", "23:60"),
+        ("quick_day_reset_time", "7:30"),
+        ("quick_day_reset_time", ""),
+        ("quick_day_reset_time", "00:00:00"),
+        ("quick_day_reset_time", " 00:00"),
+        ("quick_corr_groups", ""),
+        ("quick_corr_groups", "crypto=btcusdt"),
+        ("quick_corr_groups", "Crypto=BTCUSDT"),
+        ("quick_corr_groups", "crypto=BTCUSDT,BTCUSDT"),
+        ("quick_corr_groups", "crypto=BTCUSDT;gold=BTCUSDT"),
+        ("quick_corr_groups", "crypto="),
+        ("quick_corr_groups", "crypto=BTCUSDT;"),
+        ("quick_corr_groups", "crypto=BTCUSDT;;gold=PAXGUSDT"),
+        ("quick_corr_groups", "crypto = BTCUSDT"),
+    ],
+)
+def test_new_keys_reject_out_of_range_and_garbage(key: str, value: object) -> None:
+    with pytest.raises(ValueError):
+        canonical_inert_text(key, value)
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "stored"),
+    [
+        ("quick_day_loss_cap_r", "0", "0"),
+        ("quick_day_loss_cap_r", "10", "10"),
+        ("quick_day_loss_cap_pct", "1.0", "1"),
+        ("quick_day_loss_cap_pct", "0", "0"),
+        ("quick_cap_tol_pct", "0", "0"),
+        ("quick_cap_tol_pct", "10", "10"),
+        ("quick_streak_min_r", "0", "0"),
+        ("quick_streak_min_r", "1", "1"),
+        ("quick_cost_notional_per_u", "1", "1"),
+        ("quick_cost_notional_per_u", "100", "100"),
+        ("quick_funding_est_bps_per_8h", "0", "0"),
+        ("quick_funding_est_bps_per_8h", "50", "50"),
+        ("quick_max_consec_losses", 0, "0"),
+        ("quick_max_consec_losses", 20, "20"),
+        ("quick_max_concurrent", 1, "1"),
+        ("quick_max_concurrent", 5, "5"),
+        ("quick_group_same_dir_cap", 1, "1"),
+        ("quick_group_same_dir_cap", 3, "3"),
+        ("quick_funding_horizon_h", 0, "0"),
+        ("quick_funding_horizon_h", 24, "24"),
+        ("quick_day_reset_time", "00:00", "00:00"),
+        ("quick_day_reset_time", "23:59", "23:59"),
+        ("quick_day_reset_time", "07:30", "07:30"),
+    ],
+)
+def test_new_keys_accept_the_bounds(key: str, value: object, stored: str) -> None:
+    assert canonical_inert_text(key, value) == stored
+    assert parse_stored_inert(key, stored) is not None
+
+
+@pytest.mark.parametrize(
+    ("raw", "canonical"),
+    [
+        ("00:00", "00:00"),
+        ("23:59", "23:59"),
+        ("07:30", "07:30"),
+    ],
+)
+def test_clock_accepts_canonical_edges(raw: str, canonical: str) -> None:
+    assert parse_clock_text(raw) == canonical
+    assert parse_stored_inert("quick_day_reset_time", raw) == canonical
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["24:00", "23:60", "7:30", "", "00:00:00", "0000", " 00:00", "00:00 ", "-1:00"],
+)
+def test_clock_rejects_edges(raw: str) -> None:
+    with pytest.raises(ValueError):
+        parse_clock_text(raw)
+    with pytest.raises(ValueError):
+        parse_stored_inert("quick_day_reset_time", raw)
+
+
+def test_groups_canonical_sorts_names_and_symbols() -> None:
+    raw = "gold=PAXGUSDT;crypto=ETHUSDT,BTCUSDT"
+    assert canonical_inert_text("quick_corr_groups", raw) == "crypto=BTCUSDT,ETHUSDT;gold=PAXGUSDT"
+    assert parse_stored_inert("quick_corr_groups", raw) == parse_groups_text(
+        "crypto=BTCUSDT,ETHUSDT;gold=PAXGUSDT"
+    )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "crypto=btcusdt",
+        "Crypto=BTCUSDT",
+        "crypto=BTCUSDT,BTCUSDT",
+        "crypto=BTCUSDT;gold=BTCUSDT",
+        "crypto=",
+        "crypto=BTCUSDT;",
+        ";crypto=BTCUSDT",
+        "crypto=BTCUSDT;;gold=PAXGUSDT",
+        "crypto=BTCUSDT,ETHUSDT,",
+        "crypto=BTCUSD",
+        "crypto-gold=BTCUSDT",
+        "crypto=BTCUSDT;crypto=ETHUSDT",
+        "crypto=BTCUSDT gold=ETHUSDT",
+    ],
+)
+def test_groups_reject_edges(raw: str) -> None:
+    with pytest.raises(ValueError):
+        parse_groups_text(raw)
+    with pytest.raises(ValueError):
+        parse_stored_inert("quick_corr_groups", raw)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"quick_day_reset_time": "7:30"},
+        {"quick_corr_groups": "crypto=btcusdt"},
+        {"quick_day_loss_cap_r": "nope"},
+        {"quick_max_concurrent": "0"},
+        {"qdcapr": "2"},
+    ],
+)
+def test_garbled_override_does_not_fall_back_to_the_default(overrides: dict[str, str]) -> None:
+    with pytest.raises(ValueError):
+        load_policy_settings(overrides)
+
+
+def test_single_group_is_enough() -> None:
+    assert parse_groups_text("gold=PAXGUSDT") == (("gold", ("PAXGUSDT",)),)

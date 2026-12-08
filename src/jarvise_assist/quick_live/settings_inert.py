@@ -2,15 +2,34 @@
 
 Separate from the Quick config registry. Not shown by ``q settings``. No callback
 reads or writes these keys.
+
+``clock`` values are zero-padded ``HH:MM`` from 00:00 through 23:59. ``7:30``
+is rejected; the canonical text is ``07:30``.
+
+``groups`` values are ``name=SYM,SYM;name=SYM``. Names match ``[a-z0-9_]+``.
+Symbols are uppercase ``[A-Z0-9]+USDT``. A symbol belongs to at most one group.
+The canonical text sorts group names, then symbol names inside each group.
+Whitespace is rejected. A garbled value raises ``ValueError`` and is never
+replaced with the default.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Literal
 
-InertKind = Literal["int", "codes", "enum", "decimal"]
+from jarvise_assist import ASSIST_SYMBOLS
+
+InertKind = Literal["int", "codes", "enum", "decimal", "clock", "groups"]
+
+# One correlation group: name, then symbols in canonical (sorted) order.
+GroupList = tuple[tuple[str, tuple[str, ...]], ...]
+
+_CLOCK_RE = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+_GROUP_NAME_RE = re.compile(r"^[a-z0-9_]+$")
+_SYMBOL_RE = re.compile(r"^[A-Z0-9]+USDT$")
 
 # Spec §5.3 default reject list. Band codes stay out until D-4.
 DEFAULT_REJECT_CODES: tuple[int, ...] = (-1111, -2019, -4164, -4045, -4120, -5022)
@@ -50,6 +69,74 @@ def _decimal_literal(raw: str) -> Decimal | None:
     return number
 
 
+def parse_clock_text(value: object) -> str:
+    """Zero-padded ``HH:MM`` from 00:00 through 23:59.
+
+    ``7:30``, ``24:00``, and surrounding space are rejected. A value that
+    parses is already the canonical text.
+    """
+    if type(value) is not str or _CLOCK_RE.fullmatch(value) is None:
+        raise ValueError("clock")
+    return value
+
+
+def parse_groups_text(value: object) -> GroupList:
+    """Parse ``name=SYM,SYM;name=SYM`` into canonical groups.
+
+    Names match ``[a-z0-9_]+``. Symbols are uppercase ``[A-Z0-9]+USDT``.
+    A symbol is in at most one group, including twice inside one group. At
+    least one group is required, and each group has at least one symbol.
+    Whitespace is rejected. The result sorts groups by name and symbols by
+    name, so two writings of the same membership compare equal.
+    """
+    if type(value) is not str or value == "" or any(ch.isspace() for ch in value):
+        raise ValueError("groups")
+    if value.startswith(";") or value.endswith(";") or ";;" in value:
+        raise ValueError("groups")
+    seen_names: set[str] = set()
+    seen_symbols: set[str] = set()
+    parsed: list[tuple[str, tuple[str, ...]]] = []
+    for part in value.split(";"):
+        if part.count("=") != 1:
+            raise ValueError("groups")
+        name, symbols_text = part.split("=", 1)
+        if _GROUP_NAME_RE.fullmatch(name) is None or name in seen_names:
+            raise ValueError("groups")
+        if (
+            symbols_text == ""
+            or symbols_text.startswith(",")
+            or symbols_text.endswith(",")
+            or ",," in symbols_text
+        ):
+            raise ValueError("groups")
+        symbols = tuple(symbols_text.split(","))
+        for symbol in symbols:
+            if _SYMBOL_RE.fullmatch(symbol) is None or symbol in seen_symbols:
+                raise ValueError("groups")
+            seen_symbols.add(symbol)
+        seen_names.add(name)
+        parsed.append((name, symbols))
+    if not parsed:
+        raise ValueError("groups")
+    return tuple((name, tuple(sorted(symbols))) for name, symbols in sorted(parsed))
+
+
+def groups_canonical_text(groups: GroupList) -> str:
+    """Canonical ``name=SYM,SYM;name=SYM`` text. Groups and symbols are sorted."""
+    ordered = tuple((name, tuple(sorted(symbols))) for name, symbols in sorted(groups))
+    return ";".join(f"{name}={','.join(symbols)}" for name, symbols in ordered)
+
+
+def default_corr_groups_text() -> str:
+    """crypto = the seven ``ASSIST_SYMBOLS``, gold = ``PAXGUSDT``, canonical order."""
+    return groups_canonical_text(
+        (
+            ("crypto", tuple(sorted(ASSIST_SYMBOLS))),
+            ("gold", ("PAXGUSDT",)),
+        )
+    )
+
+
 @dataclass(frozen=True)
 class InertSetting:
     """One hidden setting.
@@ -58,6 +145,8 @@ class InertSetting:
     ``kind="codes"`` stores a non-empty tuple of distinct negative Binance codes.
     ``kind="enum"`` stores one of ``choices``.
     ``kind="decimal"`` stores a decimal string inside ``decimal_min``..``decimal_max``.
+    ``kind="clock"`` stores zero-padded ``HH:MM`` from 00:00 through 23:59.
+    ``kind="groups"`` stores canonical ``name=SYM,SYM;name=SYM`` text.
     A default of ``None`` means the setting is unset until an override is stored.
     A string default is the value used when no override is stored.
     """
@@ -100,6 +189,26 @@ class InertSetting:
                 raise ValueError(self.key)
             parsed = _decimal_literal(self.default)
             if parsed is None or parsed < low or parsed > high:
+                raise ValueError(self.key)
+            return
+        if self.kind == "clock":
+            if type(self.default) is not str:
+                raise ValueError(self.key)
+            try:
+                parsed_clock = parse_clock_text(self.default)
+            except ValueError as exc:
+                raise ValueError(self.key) from exc
+            if parsed_clock != self.default:
+                raise ValueError(self.key)
+            return
+        if self.kind == "groups":
+            if type(self.default) is not str:
+                raise ValueError(self.key)
+            try:
+                parsed_groups = parse_groups_text(self.default)
+            except ValueError as exc:
+                raise ValueError(self.key) from exc
+            if groups_canonical_text(parsed_groups) != self.default:
                 raise ValueError(self.key)
             return
         raise ValueError(self.kind)
@@ -614,7 +723,143 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
             "a stale cache inside its own bound. A missing or garbled value uses the default."
         ),
     ),
+    # PR-7a risk policy. Hidden until a later PR wires admission. Not enforced here.
+    InertSetting(
+        key="quick_day_loss_cap_r",
+        alias="qdcapr",
+        default="2",
+        kind="decimal",
+        decimal_min="0",
+        decimal_max="10",
+        help="Daily gross-loss cap in U. 0 turns this leg off.",
+    ),
+    InertSetting(
+        key="quick_day_loss_cap_pct",
+        alias="qdcapp",
+        default="1.0",
+        kind="decimal",
+        decimal_min="0",
+        decimal_max="10",
+        help="Daily gross-loss cap as a percent of day-start equity. 0 turns this leg off.",
+    ),
+    InertSetting(
+        key="quick_cap_tol_pct",
+        alias="qcaptol",
+        default="2",
+        kind="decimal",
+        decimal_min="0",
+        decimal_max="10",
+        help="Percent added to the daily cap before the strict-greater test.",
+    ),
+    InertSetting(
+        key="quick_day_reset_time",
+        alias="qdreset",
+        default="00:00",
+        kind="clock",
+        help="Day boundary as HH:MM in Asia/Bangkok. Default 00:00 is decision D2.",
+    ),
+    InertSetting(
+        key="quick_max_consec_losses",
+        alias="qstreak",
+        default=2,
+        minimum=0,
+        maximum=20,
+        help="Consecutive losing bot Quicks that stop new entries. 0 turns the lock off.",
+    ),
+    InertSetting(
+        key="quick_streak_min_r",
+        alias="qstrmin",
+        default="0.1",
+        kind="decimal",
+        decimal_min="0",
+        decimal_max="1",
+        help="Absolute net R that counts as a loss or a win. A smaller move is flat.",
+    ),
+    InertSetting(
+        key="quick_max_concurrent",
+        alias="qconc",
+        default=2,
+        minimum=1,
+        maximum=5,
+        help="Most non-flat bot Quicks at once.",
+    ),
+    InertSetting(
+        key="quick_corr_groups",
+        alias="qgroups",
+        default=default_corr_groups_text(),
+        kind="groups",
+        help="Correlation groups. Canonical text sorts names, then symbols.",
+    ),
+    InertSetting(
+        key="quick_group_same_dir_cap",
+        alias="qgrpcap",
+        default=1,
+        minimum=1,
+        maximum=3,
+        help="Most bot Quicks in one group on one side. The smaller of this and same-side wins.",
+    ),
+    InertSetting(
+        key="quick_cost_notional_per_u",
+        alias="qcostu",
+        default="10",
+        kind="decimal",
+        decimal_min="1",
+        decimal_max="100",
+        help="Reference notional in U, used only for the settings-time cost margin.",
+    ),
+    InertSetting(
+        key="quick_funding_horizon_h",
+        alias="qfundh",
+        default=8,
+        minimum=0,
+        maximum=24,
+        help="Hours of expected funding in the settings-time cost margin.",
+    ),
+    InertSetting(
+        key="quick_funding_est_bps_per_8h",
+        alias="qfundb",
+        default="1",
+        kind="decimal",
+        decimal_min="0",
+        decimal_max="50",
+        help="Expected funding in bps per 8 hours for the settings-time cost margin.",
+    ),
 )
+
+
+# Append-only order of the PR-7a keys. Admission does not read them in this PR.
+POLICY_KEYS: tuple[str, ...] = (
+    "quick_day_loss_cap_r",
+    "quick_day_loss_cap_pct",
+    "quick_cap_tol_pct",
+    "quick_day_reset_time",
+    "quick_max_consec_losses",
+    "quick_streak_min_r",
+    "quick_max_concurrent",
+    "quick_corr_groups",
+    "quick_group_same_dir_cap",
+    "quick_cost_notional_per_u",
+    "quick_funding_horizon_h",
+    "quick_funding_est_bps_per_8h",
+)
+POLICY_KEY_SET: frozenset[str] = frozenset(POLICY_KEYS)
+if tuple(entry.key for entry in INERT_REGISTRY if entry.key in POLICY_KEY_SET) != POLICY_KEYS:
+    raise RuntimeError("POLICY_KEYS")
+
+# Writes of these keys can change validate_invariants. Reset time, groups,
+# streak keys, and the per-group cap stay in POLICY_KEYS and skip this check.
+INVARIANT_KEYS: tuple[str, ...] = (
+    "quick_day_loss_cap_r",
+    "quick_day_loss_cap_pct",
+    "quick_cap_tol_pct",
+    "quick_max_concurrent",
+    "quick_cost_notional_per_u",
+    "quick_funding_horizon_h",
+    "quick_funding_est_bps_per_8h",
+)
+INVARIANT_KEY_SET: frozenset[str] = frozenset(INVARIANT_KEYS)
+if len(INVARIANT_KEYS) != len(INVARIANT_KEY_SET) or not INVARIANT_KEY_SET <= POLICY_KEY_SET:
+    raise RuntimeError("INVARIANT_KEYS")
 
 
 def inert_by_name(key_or_alias: str) -> InertSetting | None:
@@ -696,10 +941,14 @@ def canonical_inert_text(key: str, value: object) -> str:
         if value is None:
             return ""
         return _decimal_text(parse_inert_decimal(entry.key, value))
+    if entry.kind == "clock":
+        return parse_inert_clock(entry.key, value)
+    if entry.kind == "groups":
+        return groups_canonical_text(parse_inert_groups(entry.key, value))
     raise ValueError(entry.key)
 
 
-def parse_stored_inert(key: str, raw: str) -> int | str | tuple[int, ...] | Decimal:
+def parse_stored_inert(key: str, raw: str) -> int | str | tuple[int, ...] | Decimal | GroupList:
     """Parse one override-table value. A bad value raises; it is never a default."""
     entry = inert_by_name(key)
     if entry is None:
@@ -719,7 +968,37 @@ def parse_stored_inert(key: str, raw: str) -> int | str | tuple[int, ...] | Deci
         return parse_reject_codes(tuple(int(part) for part in text.split(",")))
     if entry.kind == "decimal":
         return parse_inert_decimal(entry.key, raw)
+    if entry.kind == "clock":
+        return parse_inert_clock(entry.key, raw)
+    if entry.kind == "groups":
+        return parse_inert_groups(entry.key, raw)
     raise ValueError(entry.key)
+
+
+def parse_inert_clock(key: str, value: object) -> str:
+    """Accept a canonical clock for a clock setting."""
+    entry = inert_by_name(key)
+    if entry is None or entry.kind != "clock":
+        raise KeyError(key)
+    if type(value) is not str:
+        raise ValueError(entry.key)
+    try:
+        return parse_clock_text(value)
+    except ValueError as exc:
+        raise ValueError(entry.key) from exc
+
+
+def parse_inert_groups(key: str, value: object) -> GroupList:
+    """Accept group text for a groups setting and return the canonical groups."""
+    entry = inert_by_name(key)
+    if entry is None or entry.kind != "groups":
+        raise KeyError(key)
+    if type(value) is not str:
+        raise ValueError(entry.key)
+    try:
+        return parse_groups_text(value)
+    except ValueError as exc:
+        raise ValueError(entry.key) from exc
 
 
 def parse_inert_decimal(key: str, value: object) -> Decimal:

@@ -178,6 +178,18 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "quick_protect_stale_clock_max_min",
         "quick_protect_stale_alert_min",
         "quick_exchange_info_fail_backoff_s",
+        "quick_day_loss_cap_r",
+        "quick_day_loss_cap_pct",
+        "quick_cap_tol_pct",
+        "quick_day_reset_time",
+        "quick_max_consec_losses",
+        "quick_streak_min_r",
+        "quick_max_concurrent",
+        "quick_corr_groups",
+        "quick_group_same_dir_cap",
+        "quick_cost_notional_per_u",
+        "quick_funding_horizon_h",
+        "quick_funding_est_bps_per_8h",
     ]
     entry = INERT_REGISTRY[0]
     assert entry.alias == "dbbusy"

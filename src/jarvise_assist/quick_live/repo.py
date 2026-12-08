@@ -13,6 +13,7 @@ import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Literal
 
 from jarvise_assist.quick_live.fence import (
@@ -39,6 +40,7 @@ from jarvise_assist.quick_live.identity import (
     normalise_account_label,
 )
 from jarvise_assist.quick_live.settings_inert import (
+    INVARIANT_KEY_SET,
     canonical_inert_text,
     default_inert_text,
     inert_by_name,
@@ -774,9 +776,21 @@ def set_inert_override(
 
     The merged fence settings must still satisfy the lease invariant, and the
     merged transport settings must still satisfy the write-timeout invariant.
-    A value outside the registry, or a merge that breaks either invariant,
-    raises ``ValueError`` and writes nothing. ``None`` raises ``ValueError``
-    as well.
+    An invariant key (a day-cap leg, the tolerance, the slot cap, or a
+    cost-margin input) is refused with ``PolicyInvalid`` when the merged
+    policy breaks ``validate_invariants`` against the current ``quick_risk_pct``
+    and ``quick_fee_bps_per_side``. ``str`` of that error is ``policy_invalid``.
+    On an already-invalid state, an invariant-key write that does not make
+    the invariant pass is refused too. ``cap_U`` is the minimum over the
+    enabled legs, so raising ``quick_day_loss_cap_r`` alone does not repair a
+    seed risk of 1.0 while the percent leg is that minimum. The moves that do
+    are lowering ``quick_max_concurrent``, raising ``quick_day_loss_cap_pct``
+    (or the leg that is the minimum) to at least ``quick_max_concurrent``
+    times ``quick_risk_pct``, or setting ``quick_risk_pct`` to 0.5. Reset
+    time, groups, streak keys, the group cap, and every other key do not run
+    that check. A value outside the registry, or a merge that breaks an
+    invariant, raises ``ValueError`` and writes nothing. ``None`` raises
+    ``ValueError`` as well.
     Clearing an override is ``clear_inert_override``. The empty display text
     of an unset decimal default stays in ``default_inert_text``.
     """
@@ -792,6 +806,7 @@ def set_inert_override(
     text = canonical_inert_text(entry.key, value)
     trial = {**load_inert_overrides(conn), entry.key: text}
     _require_backoff_pair(trial)
+    _require_policy_invariants(conn, entry.key, trial)
     merged = build_fence_settings(trial)
     build_transport_settings(trial)
     if not apply:
@@ -799,6 +814,7 @@ def set_inert_override(
     with _quick_tx(conn, merged):
         trial = {**load_inert_overrides(conn), entry.key: text}
         _require_backoff_pair(trial)
+        _require_policy_invariants(conn, entry.key, trial)
         build_fence_settings(trial)
         build_transport_settings(trial)
         conn.execute(
@@ -829,7 +845,13 @@ def clear_inert_override(
     source: str = "cli",
     apply: bool = True,
 ) -> SettingResult:
-    """Remove one override. The value in the result is the registry default."""
+    """Remove one override. The value in the result is the registry default.
+
+    Clearing an invariant key is refused with ``PolicyInvalid`` when the
+    restored default would break ``validate_invariants``. ``str`` of that
+    error is ``policy_invalid``. A clear that leaves an already-invalid state
+    invalid is refused too. Other keys do not run that check.
+    """
     entry = inert_by_name(key)
     if entry is None:
         return SettingResult(False, "unknown")
@@ -843,6 +865,7 @@ def clear_inert_override(
     restored = default_inert_text(entry.key)
     trial = dict(current)
     del trial[entry.key]
+    _require_policy_invariants(conn, entry.key, trial)
     merged = build_fence_settings(trial)
     build_transport_settings(trial)
     if not apply:
@@ -853,6 +876,7 @@ def clear_inert_override(
             return SettingResult(False, "missing", entry.key)
         trial = dict(current)
         del trial[entry.key]
+        _require_policy_invariants(conn, entry.key, trial)
         build_fence_settings(trial)
         build_transport_settings(trial)
         conn.execute("DELETE FROM assist_quick_inert_setting WHERE key=?", (entry.key,))
@@ -2672,6 +2696,42 @@ def _merged_int(key: str, overrides: dict[str, str]) -> int:
     if type(parsed) is not int:
         raise ValueError(key)
     return parsed
+
+
+def _require_policy_invariants(
+    conn: sqlite3.Connection,
+    key: str,
+    overrides: dict[str, str],
+) -> None:
+    """Refuse an invariant-key write whose merged settings break the cap invariants.
+
+    Reset time, groups, streak keys, the group cap, and every non-invariant
+    key return before any Quick-config read. The visible risk percent and fee
+    come from ``get_quick_config``. On an already-invalid state, a write of
+    one of these keys is refused unless that write makes the invariant pass.
+    ``cap_U`` is the minimum over the enabled legs. Raising
+    ``quick_day_loss_cap_r`` alone does not repair a seed ``quick_risk_pct``
+    of 1.0 while the percent leg is that minimum. The moves that do are
+    lowering ``quick_max_concurrent``, raising ``quick_day_loss_cap_pct`` (or
+    the leg that is the minimum) to at least ``quick_max_concurrent`` times
+    ``quick_risk_pct``, or setting ``quick_risk_pct`` to 0.5.
+    """
+    if key not in INVARIANT_KEY_SET:
+        return
+    from jarvise_assist.quick_config import get_quick_config
+    from jarvise_assist.quick_live.policy import (
+        PolicyInvalid,
+        load_policy_settings,
+        validate_invariants,
+    )
+
+    view = get_quick_config(conn)
+    risk = Decimal(str(view.values["quick_risk_pct"]))
+    fee = Decimal(str(view.values["quick_fee_bps_per_side"]))
+    settings = load_policy_settings(overrides)
+    reasons = validate_invariants(settings, risk, fee)
+    if reasons:
+        raise PolicyInvalid(reasons, risk_pct=risk, fee_bps_per_side=fee)
 
 
 def _require_backoff_pair(overrides: dict[str, str]) -> None:

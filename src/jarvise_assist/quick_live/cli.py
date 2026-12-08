@@ -6,6 +6,7 @@ import json
 import sqlite3
 import time
 from collections.abc import Callable
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated
 
@@ -13,6 +14,7 @@ import typer
 
 from jarvise.charts import analytics_db_path
 from jarvise_assist.quick_live.identity import normalise_account_label
+from jarvise_assist.quick_live.policy import PolicyInvalid
 from jarvise_assist.quick_live.repo import (
     AccountResult,
     SettingResult,
@@ -151,6 +153,17 @@ def setting_command(
             result = set_inert_override(conn, key, value, _wall_ms(), apply=yes)
         else:
             result = clear_inert_override(conn, key, _wall_ms(), apply=yes)
+    except PolicyInvalid as exc:
+        _emit(
+            {
+                "ok": False,
+                "reason": "policy_invalid",
+                "detail": list(exc.reasons),
+                "risk_pct": _plain_decimal(exc.risk_pct),
+                "fee_bps_per_side": _plain_decimal(exc.fee_bps_per_side),
+            }
+        )
+        raise typer.Exit(code=2) from None
     except ValueError as exc:
         _emit({"ok": False, "reason": str(exc)})
         raise typer.Exit(code=2) from None
@@ -396,6 +409,14 @@ def _public_payload(result: AccountResult) -> dict[str, object]:
     if result.normalised_label is not None:
         payload["normalised_label"] = result.normalised_label
     return payload
+
+
+def _plain_decimal(value: Decimal) -> str:
+    """Decimal text with a trailing zero stripped, for the setting command."""
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
 
 
 def _emit(payload: dict[str, object]) -> None:
