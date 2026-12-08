@@ -56,6 +56,7 @@ services:
     # hermes_ingress reaches hermes-ingest only when the hermes profile is enabled.
     networks: [jarvise_net, openclaw_net, hermes_ingress]
     security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     mem_limit: 768m
     cpus: 1.0
     pids_limit: 256
@@ -73,12 +74,10 @@ services:
       - N8N_BASIC_AUTH_USER=${N8N_BASIC_AUTH_USER:-jarvise}
       - N8N_BASIC_AUTH_PASSWORD=${N8N_BASIC_AUTH_PASSWORD:-change-me}
       - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
-      - JARVISE_ROOT=/host/jarvise
       - JARVISE_PAPER_ONLY=true
     volumes:
       - jarvise_n8n:/home/node/.n8n
       - ./infra/n8n/workflows:/workflows:ro
-      - .:/host/jarvise:ro
     depends_on:
       redis:
         condition: service_healthy
@@ -591,7 +590,12 @@ services:
     volumes:
       - ./data/analytics:/data/analytics
       - ./data/partner-slips:/data/partner-slips
-      - ./secrets:/opt/jarvise/secrets:ro
+      # Single files only. ./secrets holds the trade key; never mount the
+      # directory into web. Docker creates a directory at the host path if
+      # the file is missing, so these files must exist.
+      - ${WEB_READ_KEY_FILE:-./secrets/binance-ed25519-prv.pem}:${BINANCE_API_PRIVATE_KEY_PATH:-/opt/jarvise/secrets/binance-ed25519-prv.pem}:ro
+      - ${WEB_PARTNER_WEB_KEY_FILE:-./secrets/partner_web.key}:${JARVISE_PARTNER_WEB_KEY_PATH:-/opt/jarvise/secrets/partner_web.key}:ro
+      - ${WEB_PARTNER_KYC_KEY_FILE:-./secrets/partner_kyc.key}:${JARVISE_PARTNER_KYC_KEY_PATH:-/opt/jarvise/secrets/partner_kyc.key}:ro
     depends_on:
       redis:
         condition: service_healthy
