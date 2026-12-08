@@ -455,11 +455,16 @@ def spread_report_command(
     since_days: Annotated[
         int | None, typer.Option("--since-days", min=1, max=365, help="Only rows from the last N days.")
     ] = None,
+    source: Annotated[
+        str, typer.Option("--source", help="interval (default), confirm, or all.")
+    ] = "interval",
 ) -> None:
     """Spread and mark-last sample percentiles. Read-only. Thresholds come from the registry."""
     conn = open_readonly(db)
     try:
-        payload = spread_report_payload(conn, symbol=symbol, since_days=since_days, now_ms=_wall_ms())
+        payload = spread_report_payload(
+            conn, symbol=symbol, since_days=since_days, now_ms=_wall_ms(), source=source
+        )
     except sqlite3.Error:
         _emit({"ok": False, "reason": "db_error"})
         raise typer.Exit(code=2) from None
@@ -472,6 +477,7 @@ def spread_report_command(
 
 
 _SPREAD_PERCENTILES: tuple[int, ...] = (50, 90, 99)
+_SPREAD_SOURCES: frozenset[str] = frozenset({"interval", "confirm", "all"})
 
 
 def spread_report_payload(
@@ -480,11 +486,14 @@ def spread_report_payload(
     symbol: str | None,
     since_days: int | None,
     now_ms: int,
+    source: str = "interval",
 ) -> dict[str, object]:
     """Per-symbol percentiles of spread, mark-last and quote age, plus threshold counts.
 
     Reads only ``assist_quick_spread_sample`` and the inert overrides. A row
-    beyond a registry threshold is counted, never changed.
+    beyond a registry threshold is counted, never changed. ``source`` keeps
+    interval rows apart from confirm rows, which are taken at Quick confirms
+    only; ``all`` mixes them.
     """
     from jarvise_assist.quick_live.quote import decimal_text, load_thresholds, quote_flags
 
@@ -497,6 +506,11 @@ def spread_report_payload(
             raise ValueError("symbol")
         clauses.append("symbol = ?")
         params.append(wanted)
+    if source not in _SPREAD_SOURCES:
+        raise ValueError("source")
+    if source != "all":
+        clauses.append("source = ?")
+        params.append(source)
     if since_days is not None:
         clauses.append("ts_ms >= ?")
         params.append(now_ms - since_days * 86_400_000)
@@ -548,6 +562,7 @@ def spread_report_payload(
     payload: dict[str, object] = {
         "ok": True,
         "rows": len(rows),
+        "source": source,
         "symbols": symbols,
         "thresholds": {
             "quick_spread_bps_major": decimal_text(thresholds.spread_bps_major),

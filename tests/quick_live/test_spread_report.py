@@ -48,7 +48,7 @@ def test_percentiles_and_threshold_counts(tmp_path: Path) -> None:
     db = _seed(tmp_path)
     conn = open_readonly(db)
     try:
-        payload = spread_report_payload(conn, symbol=None, since_days=30, now_ms=NOW)
+        payload = spread_report_payload(conn, symbol=None, since_days=30, now_ms=NOW, source="all")
     finally:
         conn.close()
     assert payload["ok"] is True
@@ -75,7 +75,7 @@ def test_all_rows_symbol_filter_and_registry_thresholds(tmp_path: Path) -> None:
         conn.close()
     ro = open_readonly(db)
     try:
-        payload = spread_report_payload(ro, symbol="btcusdt", since_days=None, now_ms=NOW)
+        payload = spread_report_payload(ro, symbol="btcusdt", since_days=None, now_ms=NOW, source="all")
     finally:
         ro.close()
     btc = payload["symbols"]["BTCUSDT"]  # type: ignore[index]
@@ -115,11 +115,31 @@ def test_cli_empty_and_bad_symbol(tmp_path: Path) -> None:
 def test_cli_writes_nothing(tmp_path: Path) -> None:
     db = _seed(tmp_path)
     before = db.read_bytes()
-    result = CliRunner().invoke(quick_account_app, ["spread-report", "--db", str(db)])
+    result = CliRunner().invoke(quick_account_app, ["spread-report", "--db", str(db), "--source", "all"])
     assert result.exit_code == 0, result.output
     assert json.loads(result.output)["rows"] == 12
+    default = CliRunner().invoke(quick_account_app, ["spread-report", "--db", str(db)])
+    assert json.loads(default.output)["rows"] == 10 and json.loads(default.output)["source"] == "interval"
     # Seed rows are from 2023; a 7-day window ending at the wall clock is empty.
     recent = CliRunner().invoke(quick_account_app, ["spread-report", "--db", str(db), "--since-days", "7"])
     assert recent.exit_code == 0, recent.output
     assert json.loads(recent.output)["rows"] == 0
     assert db.read_bytes() == before
+
+
+def test_source_filter_keeps_confirm_rows_apart(tmp_path: Path) -> None:
+    db = _seed(tmp_path)
+    conn = open_readonly(db)
+    try:
+        interval = spread_report_payload(conn, symbol=None, since_days=None, now_ms=NOW)
+        confirm = spread_report_payload(conn, symbol=None, since_days=None, now_ms=NOW, source="confirm")
+        with pytest.raises(ValueError, match="source"):
+            spread_report_payload(conn, symbol=None, since_days=None, now_ms=NOW, source="bogus")
+    finally:
+        conn.close()
+    assert interval["rows"] == 10 and interval["source"] == "interval"
+    assert list(interval["symbols"]) == ["BTCUSDT"]  # type: ignore[call-overload]
+    assert confirm["rows"] == 2
+    assert sorted(confirm["symbols"]) == ["BTCUSDT", "PAXGUSDT"]  # type: ignore[call-overload]
+    bad = CliRunner().invoke(quick_account_app, ["spread-report", "--db", str(db), "--source", "x"])
+    assert bad.exit_code == 2 and json.loads(bad.output) == {"ok": False, "reason": "source"}
