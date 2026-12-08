@@ -780,8 +780,11 @@ def set_inert_override(
     cost-margin input) is refused with ``PolicyInvalid`` when the merged
     policy breaks ``validate_invariants`` against the current ``quick_risk_pct``
     and ``quick_fee_bps_per_side``. ``str`` of that error is ``policy_invalid``.
-    Reset time, groups, streak keys, the group cap, and every other key do not
-    run that check. A value outside the registry, or a merge that breaks an
+    On an already-invalid state, an invariant-key write that does not make
+    the invariant pass is refused too. Lowering ``quick_max_concurrent``,
+    raising a cap leg, or setting ``quick_risk_pct`` to 0.5 fixes a seed risk
+    of 1.0. Reset time, groups, streak keys, the group cap, and every other
+    key do not run that check. A value outside the registry, or a merge that breaks an
     invariant, raises ``ValueError`` and writes nothing. ``None`` raises
     ``ValueError`` as well.
     Clearing an override is ``clear_inert_override``. The empty display text
@@ -842,7 +845,8 @@ def clear_inert_override(
 
     Clearing an invariant key is refused with ``PolicyInvalid`` when the
     restored default would break ``validate_invariants``. ``str`` of that
-    error is ``policy_invalid``. Other keys do not run that check.
+    error is ``policy_invalid``. A clear that leaves an already-invalid state
+    invalid is refused too. Other keys do not run that check.
     """
     entry = inert_by_name(key)
     if entry is None:
@@ -2699,7 +2703,11 @@ def _require_policy_invariants(
 
     Reset time, groups, streak keys, the group cap, and every non-invariant
     key return before any Quick-config read. The visible risk percent and fee
-    come from ``get_quick_config``.
+    come from ``get_quick_config``. On an already-invalid state, a write of
+    one of these keys is refused unless that write makes the invariant pass.
+    The moves that fix a seed ``quick_risk_pct`` of 1.0 are lowering
+    ``quick_max_concurrent``, raising a cap leg, or setting ``quick_risk_pct``
+    to 0.5.
     """
     if key not in INVARIANT_KEY_SET:
         return
