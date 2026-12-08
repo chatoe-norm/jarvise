@@ -240,44 +240,90 @@ def build_clear_external_reader(
     venue: str,
     conn: sqlite3.Connection,
     account_fp: str | None = None,
-) -> Any:
-    """Read-only ledger reader for one fresh clear. ``None`` when the host cannot read.
+) -> tuple[Any, str | None]:
+    """``(reader, None)`` or ``(None, reason)``. Nothing here is written.
 
-    Paper, or a demo/live venue with no read key, returns ``None`` before any
-    HTTP client is built. The key material is never printed.
+    Paper, a missing read key, or a PEM that cannot be opened is
+    ``reader_unavailable``. A read key whose fingerprint is missing or does
+    not match ``assist_quick_account.read_key_fp`` for this venue and account
+    is ``credential_mismatch``. The key material is never printed. Demo uses
+    the same ``BINANCE_API_*`` names as live, and those values have to be
+    keys for the demo host.
     """
     name = venue.strip().lower()
     if name not in {"demo", "live"}:
-        return None
+        return None, "reader_unavailable"
     from jarvise_assist.quick_live.probe import _auth_from_env
 
-    auth = _auth_from_env(
-        "BINANCE_API_KEY",
-        "BINANCE_API_SECRET",
-        "BINANCE_API_PRIVATE_KEY_PATH",
-    )
+    try:
+        auth = _auth_from_env(
+            "BINANCE_API_KEY",
+            "BINANCE_API_SECRET",
+            "BINANCE_API_PRIVATE_KEY_PATH",
+        )
+    except OSError:
+        return None, "reader_unavailable"
     if auth is None:
-        return None
-    from jarvise_assist.quick_live import transport as quick_transport
+        return None, "reader_unavailable"
+    if not _read_key_matches(conn, name, account_fp, auth.api_key):
+        return None, "credential_mismatch"
     from jarvise_assist.quick_live.reader import QuickLedgerReader
     from jarvise_assist.quick_live.transport import (
         DEMO_FAPI_BASE,
         LIVE_FAPI_BASE,
         QuickTransport,
+        open_quick_client,
         require_venue_host,
+        resolve_transport_settings,
     )
 
     base = LIVE_FAPI_BASE if name == "live" else DEMO_FAPI_BASE
     require_venue_host(name, base)
-    client = quick_transport.httpx.Client(trust_env=False)
-    transport = QuickTransport(
-        base_url=base,
-        client=client,
-        venue=name,
-        conn=conn,
-        account_fp=account_fp or "quick",
-    )
-    return QuickLedgerReader(transport, auth)
+    client = open_quick_client(resolve_transport_settings(conn))
+    try:
+        transport = QuickTransport(
+            base_url=base,
+            client=client,
+            venue=name,
+            conn=conn,
+            account_fp=account_fp or "quick",
+        )
+        return QuickLedgerReader(transport, auth), None
+    except Exception:
+        client.close()
+        raise
+
+
+def _read_key_matches(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str | None,
+    api_key: str,
+) -> bool:
+    """True when the stored read fingerprint is this key. Same compare as the probe."""
+    if account_fp is None or account_fp.strip() == "":
+        return False
+    from jarvise_assist.quick_live.identity import key_fingerprint
+
+    row = conn.execute(
+        """
+        SELECT read_key_fp FROM assist_quick_account
+        WHERE venue=? AND account_fp=?
+        """,
+        (venue, account_fp.strip()),
+    ).fetchone()
+    if row is None or row["read_key_fp"] is None or str(row["read_key_fp"]) == "":
+        return False
+    return str(row["read_key_fp"]) == key_fingerprint(venue, api_key)
+
+
+def _built_reader(built: Any) -> tuple[Any, str | None]:
+    """Accept the tuple this module returns, or a test double that returns the reader."""
+    if isinstance(built, tuple) and len(built) == 2 and (built[0] is None or built[1] is None):
+        return built
+    if built is None:
+        return None, "reader_unavailable"
+    return built, None
 
 
 @quick_account_app.command("clear-external")
@@ -303,6 +349,7 @@ def clear_external_command(
         _emit({"ok": False, "reason": "reader_unavailable"})
         raise typer.Exit(code=2)
     conn = _open_conn(db)
+    reader: Any = None
     try:
         rows = conn.execute(
             """
@@ -329,9 +376,9 @@ def clear_external_command(
         if chosen is None:
             _emit({"ok": False, "reason": "missing"})
             raise typer.Exit(code=2)
-        reader = build_clear_external_reader(venue, conn, chosen)
+        reader, blocked = _built_reader(build_clear_external_reader(venue, conn, chosen))
         if reader is None:
-            _emit({"ok": False, "reason": "reader_unavailable"})
+            _emit({"ok": False, "reason": blocked or "reader_unavailable"})
             raise typer.Exit(code=2)
         try:
             result = clear_external_ownership(
@@ -353,6 +400,9 @@ def clear_external_command(
         _emit({"ok": False, "reason": "db_error"})
         raise typer.Exit(code=2) from None
     finally:
+        closer = getattr(reader, "close", None)
+        if closer is not None:
+            closer()
         conn.close()
     if not result.ok:
         _emit({"ok": False, "reason": result.reason})

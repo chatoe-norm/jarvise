@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 from pathlib import Path
 
+import httpx
 import pytest
 from tests.quick_live.http_guard import install_socket_guard
 from tests.quick_live.test_ledger import VENUE, WALL, ExchangeBook, _account, _admit
@@ -23,6 +24,7 @@ from jarvise_assist.quick_live.cli import (
     open_readonly,
 )
 from jarvise_assist.quick_live.errors import READ_FAIL_CLOSED, reason_th
+from jarvise_assist.quick_live.identity import key_fingerprint
 from jarvise_assist.quick_live.ledger import (
     _tracked_symbols,
     external_confirm,
@@ -447,3 +449,117 @@ def test_tracked_symbols_matches_the_private_set_and_the_diff_is_additive(tmp_pa
         if line.startswith("-") and not line.startswith("---"):
             raise AssertionError(line)
     assert "def tracked_symbols(" in diff
+
+
+def _clear_args(db: Path) -> list[str]:
+    return [
+        "assist",
+        "quick-account",
+        "clear-external",
+        "--venue",
+        "demo",
+        "--symbol",
+        "BTCUSDT",
+        "--confirm",
+        external_confirm("BTCUSDT"),
+        "--db",
+        str(db),
+    ]
+
+
+def _read_env(monkeypatch: pytest.MonkeyPatch, key: str, *, pem: str | None) -> None:
+    monkeypatch.setenv("BINANCE_API_KEY", key)
+    monkeypatch.delenv("BINANCE_API_SECRET", raising=False)
+    if pem is None:
+        monkeypatch.setenv("BINANCE_API_SECRET", "secret-value")
+        monkeypatch.delenv("BINANCE_API_PRIVATE_KEY_PATH", raising=False)
+    else:
+        monkeypatch.setenv("BINANCE_API_PRIVATE_KEY_PATH", pem)
+
+
+def test_clear_external_refuses_a_read_key_that_does_not_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, _book = _clearable(tmp_path, "fp-mismatch.db", flat=True)
+    digest = _sha(db)
+    _read_env(monkeypatch, "not-the-stored-key", pem=None)
+    refused = _invoke(_clear_args(db))
+    assert refused.exit_code == 2
+    assert _body(refused)["reason"] == "credential_mismatch"
+    assert _sha(db) == digest
+    assert "not-the-stored-key" not in refused.stdout
+    assert "secret-value" not in refused.stdout
+
+
+def test_clear_external_refuses_when_no_read_fingerprint_is_stored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, _book = _clearable(tmp_path, "fp-empty.db", flat=True)
+    conn = open_db(db)
+    try:
+        conn.execute("UPDATE assist_quick_account SET read_key_fp='' WHERE venue='demo'")
+        conn.commit()
+    finally:
+        conn.close()
+    digest = _sha(db)
+    _read_env(monkeypatch, "demo-read-key", pem=None)
+    refused = _invoke(_clear_args(db))
+    assert refused.exit_code == 2
+    assert _body(refused)["reason"] == "credential_mismatch"
+    assert _sha(db) == digest
+    assert "demo-read-key" not in refused.stdout
+
+
+def test_clear_external_missing_pem_is_reader_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, _book = _clearable(tmp_path, "pem.db", flat=True)
+    missing = tmp_path / "missing.pem"
+    digest = _sha(db)
+    _read_env(monkeypatch, "demo-read-key", pem=str(missing))
+    refused = _invoke(_clear_args(db))
+    assert refused.exit_code == 2
+    assert _body(refused)["reason"] == "reader_unavailable"
+    assert _sha(db) == digest
+    assert str(missing) not in refused.stdout
+    assert "Traceback" not in refused.stdout
+
+
+def test_clear_external_reader_matches_and_closes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db, _book = _clearable(tmp_path, "match.db", flat=True)
+    key = "demo-read-key"
+    conn = open_db(db)
+    try:
+        row = conn.execute("SELECT account_fp FROM assist_quick_account WHERE venue='demo'").fetchone()
+        assert row is not None
+        conn.execute(
+            "UPDATE assist_quick_account SET read_key_fp=? WHERE venue='demo'",
+            (key_fingerprint("demo", key),),
+        )
+        conn.commit()
+        opened: dict[str, object] = {}
+
+        def _open(_settings: object) -> httpx.Client:
+            client = httpx.Client(
+                transport=httpx.MockTransport(lambda _request: httpx.Response(500)),
+                trust_env=False,
+                follow_redirects=False,
+            )
+            opened["client"] = client
+            return client
+
+        monkeypatch.setattr("jarvise_assist.quick_live.transport.open_quick_client", _open)
+        _read_env(monkeypatch, key, pem=None)
+        reader, reason = cli_mod.build_clear_external_reader("demo", conn, str(row["account_fp"]))
+        try:
+            assert reason is None and reader is not None
+            assert reader._transport._client is opened["client"]
+            assert reader._transport._client.follow_redirects is False
+            reader.close()
+            assert reader._transport._client.is_closed is True
+        finally:
+            client = opened.get("client")
+            if isinstance(client, httpx.Client) and not client.is_closed:
+                client.close()
+    finally:
+        conn.close()
