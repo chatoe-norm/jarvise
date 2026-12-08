@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -245,4 +247,112 @@ def test_default_sender_uses_the_timeout_setting(tmp_path: Path, monkeypatch: py
         )
         assert seen == [3.0]
     finally:
+        conn.close()
+
+
+def test_a_slow_send_does_not_block_the_other_lane(tmp_path: Path) -> None:
+    from jarvise_assist.quick_live.guard import write_heartbeat
+
+    path_name = "two-lanes.db"
+    conn_a = connect(tmp_path, path_name)
+    release = threading.Event()
+    started = threading.Event()
+
+    def send(text: str, timeout_s: float = 3) -> int:
+        del text, timeout_s
+        started.set()
+        release.wait(2)
+        return 1
+
+    alerter = Alerter(send)
+    conn_b = None
+    try:
+        assert (
+            alerter.try_send(
+                conn_a,
+                kind="unprotected",
+                symbol="BTCUSDT",
+                intent="-",
+                generation=1,
+                now_ms=_NOW,
+                defer=True,
+            )
+            is False
+        )
+
+        def flush_a() -> None:
+            own = connect(tmp_path, path_name)
+            try:
+                alerter.flush(own, _NOW)
+            finally:
+                own.close()
+
+        thread = threading.Thread(target=flush_a)
+        thread.start()
+        try:
+            assert started.wait(1)
+            conn_b = connect(tmp_path, path_name)
+            began = time.monotonic()
+            assert (
+                alerter.try_send(
+                    conn_b,
+                    kind="unprotected",
+                    symbol="ETHUSDT",
+                    intent="-",
+                    generation=1,
+                    now_ms=_NOW,
+                    defer=True,
+                )
+                is False
+            )
+            write_heartbeat(conn_b, worker="feed", now_ms=_NOW, quick_mode="off", guard_mode="alert", ok=True)
+            assert time.monotonic() - began < 0.5
+        finally:
+            release.set()
+            thread.join(2)
+    finally:
+        conn_a.close()
+        if conn_b is not None:
+            conn_b.close()
+
+
+def test_stop_between_claim_and_delivery_does_not_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvise_assist.quick_live import alerts as alerts_mod
+    from jarvise_assist.quick_live.guard import LaneFence
+
+    conn = connect(tmp_path, "fenced-send.db")
+    fence = LaneFence()
+    gate = fence.bind(fence.token())
+    token = alerts_mod.push_write_gate(gate)
+    sent: list[str] = []
+    real_claim = alerts_mod._claim
+
+    def claim_then_stop(*args: object, **kwargs: object) -> bool:
+        fence.stop()
+        return real_claim(*args, **kwargs)  # type: ignore[arg-type]
+
+    alerter = Alerter(lambda text: sent.append(text) or 1)
+    try:
+        assert (
+            alerter.try_send(
+                conn,
+                kind="unprotected",
+                symbol="BTCUSDT",
+                intent="-",
+                generation=1,
+                now_ms=_NOW,
+                defer=True,
+            )
+            is False
+        )
+        monkeypatch.setattr(alerts_mod, "_claim", claim_then_stop)
+        assert alerter.flush(conn, _NOW) == 1
+        assert sent == []
+        row = conn.execute("SELECT claim_ms FROM assist_quick_alert_state").fetchone()
+        assert row is not None
+        assert row["claim_ms"] is None
+    finally:
+        alerts_mod.pop_write_gate(token)
         conn.close()
