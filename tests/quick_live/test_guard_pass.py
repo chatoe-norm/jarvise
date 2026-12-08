@@ -14,9 +14,31 @@ from tests.quick_live.test_ledger import VENUE, WALL, ExchangeBook, _account, _a
 
 from jarvise_assist.futures import FuturesPosition
 from jarvise_assist.quick_live.alerts import Alerter
-from jarvise_assist.quick_live.guard import _pin_get_only, run_feed_lane, run_guard_pass
+from jarvise_assist.quick_live.guard import (
+    LaneWork,
+    _alert_actions,
+    _collect_symbols,
+    _ledger_position_gen,
+    _load,
+    _pin_get_only,
+    _query_expired,
+    _record,
+    _sla_check,
+    run_feed_lane,
+    run_guard_pass,
+)
+from jarvise_assist.quick_live.guard_core import (
+    ALERT_ONLY,
+    REPLACE_STOP,
+    SETTLE,
+    GuardAction,
+    GuardSnapshot,
+    WorkingView,
+    decide,
+)
 from jarvise_assist.quick_live.identity import ExecIdentity
 from jarvise_assist.quick_live.repo import set_inert_override, stamp_intent
+from jarvise_assist.quick_live.sla import load_sla_inputs, sla_bounds
 from jarvise_assist.quick_live.transport import QuickReadError
 
 pytestmark = pytest.mark.usefixtures("_no_socket")
@@ -428,3 +450,354 @@ def test_new_modules_do_not_name_a_write_and_reject_a_post() -> None:
         holder._transport._request("POST", "/fapi/v1/order", query=None, timeout_s=1, headers=None)
     with pytest.raises(QuickReadError, match="GET only"):
         holder._transport._request("DELETE", "/fapi/v1/order", query=None, timeout_s=1, headers=None)
+
+
+def test_expired_entry_query_on_an_open_position_alerts_unprotected(tmp_path: Path) -> None:
+    conn = connect(tmp_path, "expired-open.db")
+    settings = _load(conn)
+    reader = _Reader()
+    reader.query = {"status": "EXPIRED", "executedQty": "0.5"}
+    working = _query_expired(
+        reader,
+        "BTCUSDT",
+        [WorkingView("entry-1", True)],
+        settings,
+        _Clock(WALL),
+        WALL,
+        10_000,
+    )
+    actions = decide(
+        GuardSnapshot(
+            symbol="BTCUSDT",
+            phase="OPEN",
+            side="long",
+            bot_qty=Decimal("1"),
+            exchange_qty=Decimal("1"),
+            mark=Decimal("100"),
+            generation=2,
+            armed=True,
+            exchange_known=True,
+            checkpoint_complete=True,
+            stops=(),
+            working=tuple(working),
+        ),
+        settings.core,
+    )
+    sent: list[str] = []
+    try:
+        assert "query_order" in reader.calls
+        assert any(item.kind == SETTLE and "EXPIRED, 0.5" in item.reason for item in actions)
+        assert any(item.kind == REPLACE_STOP for item in actions)
+        alerter = Alerter(lambda text: sent.append(text) or 1)
+        _alert_actions(alerter, conn, actions, WALL)
+        alerter.flush(conn, WALL)
+        assert any("ไม่มี stop ครอบ" in text for text in sent)
+        assert any("ออเดอร์หมดอายุ" in text for text in sent)
+    finally:
+        conn.close()
+
+
+def test_incomplete_checkpoint_without_a_stop_still_alerts(tmp_path: Path) -> None:
+    conn = connect(tmp_path, "incomplete.db")
+    actions = decide(
+        GuardSnapshot(
+            symbol="BTCUSDT",
+            phase="OPEN",
+            side="long",
+            bot_qty=Decimal("1"),
+            exchange_qty=Decimal("1"),
+            checkpoint_complete=False,
+            stops=(),
+        ),
+        _load(conn).core,
+    )
+    sent: list[str] = []
+    alerter = Alerter(lambda text: sent.append(text) or 1)
+    try:
+        assert [item.kind for item in actions] == [ALERT_ONLY, ALERT_ONLY]
+        assert [item.reason for item in actions] == ["incomplete_checkpoint", "unprotected"]
+        _alert_actions(alerter, conn, actions, WALL)
+        alerter.flush(conn, WALL)
+        assert any("ไม่มี stop ครอบ" in text for text in sent)
+    finally:
+        conn.close()
+
+
+def test_guard_events_repeat_on_a_new_signature_or_the_window(tmp_path: Path) -> None:
+    conn = connect(tmp_path, "events.db")
+    same = GuardAction(REPLACE_STOP, "BTCUSDT", "would re-place after 8s", "intent-1", 2)
+    changed = GuardAction(ALERT_ONLY, "BTCUSDT", "unprotected", "intent-1", 2)
+    try:
+        _record(conn, "live", (same,), WALL, 10)
+        _record(conn, "live", (same,), WALL + 1_000, 11)
+        assert len(_events(conn, "guard_would_act")) == 1
+        _record(conn, "live", (changed,), WALL + 2_000, 12)
+        assert len(_events(conn, "guard_would_act")) == 2
+        _record(conn, "live", (changed,), WALL + 2_000 + 5 * 60_000, 13)
+        assert len(_events(conn, "guard_would_act")) == 3
+    finally:
+        conn.close()
+    again = connect(tmp_path, "events.db")
+    try:
+        _record(again, "live", (changed,), WALL + 2_000 + 5 * 60_000 + 1_000, 14)
+        assert len(_events(again, "guard_would_act")) == 3
+    finally:
+        again.close()
+
+
+def test_paper_event_is_once_and_sends_no_telegram(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, "paper-once.db", venue="paper")
+    assert _admit(conn, ExchangeBook(), fp, venue="paper").ok
+    stamped = stamp_intent(
+        conn,
+        ExecIdentity(
+            venue="paper",
+            account_fp=fp,
+            trade_key_fp=TRADE_FP,
+            read_key_fp=READ_FP,
+            trade_key_id="trade-a",
+            read_key_id="read-a",
+            credential_era=0,
+            origin="quick",
+            cfg_version=3,
+            position_gen=0,
+            audit_degraded=0,
+            symbol="BTCUSDT",
+            intent_id="intent-1",
+        ),
+        WALL,
+    )
+    assert stamped.ok, stamped.reason
+    sent: list[str] = []
+    clock = _Clock(WALL)
+    clock.advance(100_000)
+    try:
+        run_guard_pass(
+            conn,
+            now_ms=WALL,
+            clock=clock,
+            alerter=Alerter(lambda text: sent.append(text) or 1),
+        )
+        run_guard_pass(
+            conn,
+            now_ms=WALL + 10 * 60_000,
+            clock=clock,
+            alerter=Alerter(lambda text: sent.append(text) or 1),
+        )
+        assert sent == []
+        assert len(_events(conn, "guard_would_act")) == 1
+        assert _events(conn, "sla_breach") == []
+    finally:
+        conn.close()
+
+
+def test_sla_uses_gap_plus_pass_and_ignores_a_fast_pass(tmp_path: Path) -> None:
+    conn = connect(tmp_path, "gap.db")
+    alerter = Alerter(lambda _text: 1)
+    try:
+        _sla_check(conn, load_sla_inputs(), 4, 0, WALL, alerter)
+        assert _events(conn, "sla_breach") == []
+        _sla_check(conn, load_sla_inputs(), 4, 100_000, WALL, alerter)
+        _sla_check(conn, load_sla_inputs(), 4, 200_000, WALL + 1_000, alerter)
+        assert len(_events(conn, "sla_breach")) == 1
+    finally:
+        conn.close()
+
+
+def test_four_symbols_share_one_wave(tmp_path: Path) -> None:
+    path = tmp_path / "wave.db"
+    conn = connect(tmp_path, "wave.db")
+    loaded = _load(conn)
+    sla = load_sla_inputs()
+    conn.close()
+    assert loaded.wave_size == sla.parallel
+    assert sla_bounds(sla, 4).waves == 1
+    lock = threading.Lock()
+    state = {"n": 0, "max": 0}
+    barrier = threading.Barrier(4)
+
+    class _Wave(_Reader):
+        def position_risk(self, *, symbol: str | None = None, timeout_s: int = 3) -> list[FuturesPosition]:
+            del symbol, timeout_s
+            with lock:
+                state["n"] += 1
+                state["max"] = max(state["max"], state["n"])
+            barrier.wait(timeout=2)
+            with lock:
+                state["n"] -= 1
+            return []
+
+    def build(venue: str, db: object, account_fp: str) -> tuple[_Wave, None]:
+        del venue, db, account_fp
+        return _Wave(), None
+
+    work = LaneWork()
+    try:
+        _collect_symbols(
+            str(path),
+            "demo",
+            "fp",
+            ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"),
+            loaded,
+            None,
+            build,
+            WALL,
+            work,
+            None,
+        )
+        assert state["max"] == 4
+        assert work._executor is not None
+        assert work._executor._max_workers == sla.parallel
+    finally:
+        work.shutdown()
+
+
+def test_a_slow_sender_stays_inside_the_flush_budget(tmp_path: Path) -> None:
+    conn, _fp = _armed(tmp_path, "slow-send.db")
+    clock = _Clock(WALL)
+    names: list[str] = []
+
+    def send(text: str, timeout_s: float = 3) -> int:
+        del text
+        names.append(threading.current_thread().name)
+        clock.advance(int(timeout_s * 1000))
+        return 1
+
+    alerter = Alerter(send)
+    try:
+        for index in range(12):
+            alerter.try_send(
+                conn,
+                kind="unprotected",
+                symbol=f"S{index}USDT",
+                intent="-",
+                generation=index,
+                now_ms=WALL,
+                defer=True,
+            )
+        run_guard_pass(conn, now_ms=WALL, factory=_factory(_Reader()), clock=clock, alerter=alerter)
+        row = conn.execute("SELECT updated_at_ms FROM assist_quick_heartbeat WHERE worker='guard'").fetchone()
+        assert int(row["updated_at_ms"]) - WALL == 5 * 3_000
+        assert len(names) == 5
+        assert all(not name.startswith("quick-guard") for name in names)
+    finally:
+        conn.close()
+
+
+def test_unarmed_alert_uses_the_ledger_generation(tmp_path: Path) -> None:
+    from tests.quick_live.test_feed import _ReadOnlyBook
+
+    conn, fp = _armed(tmp_path, "gen.db")
+    conn.executemany(
+        """
+        INSERT INTO assist_quick_identity (
+            intent_id, venue, account_fp, trade_key_fp, read_key_fp, trade_key_id, read_key_id,
+            credential_era, origin, cfg_version, position_gen, audit_degraded, symbol, stamped_at_ms
+        ) VALUES (?, ?, ?, ?, ?, 't', 'r', 0, 'quick', 3, ?, 0, 'ETHUSDT', ?)
+        """,
+        (
+            ("intent-eth-a", VENUE, fp, TRADE_FP, READ_FP, 4, WALL),
+            ("intent-eth-b", VENUE, fp, TRADE_FP, READ_FP, 9, WALL),
+        ),
+    )
+    conn.commit()
+
+    class _Book(_ReadOnlyBook):
+        def __init__(self) -> None:
+            super().__init__()
+            self._positions_loaded = False
+            self._positions: list[FuturesPosition] = []
+
+        def position_risk(self, *, symbol: str | None = None) -> list[object]:
+            rows = super().position_risk(symbol=symbol)
+            if symbol is None:
+                self._positions_loaded = True
+                self._positions = [
+                    FuturesPosition("ETHUSDT", "BOTH", Decimal("1"), Decimal("1"), Decimal("1"))
+                ]
+            return rows
+
+    assert set_inert_override(conn, "quick_equity_sample_interval_s", 0, WALL).ok
+    book = _Book()
+    book.server_ms = WALL
+    sent: list[str] = []
+
+    def build(venue: str, db: object, account_fp: str) -> tuple[_Book, None]:
+        del venue, db, account_fp
+        return book, None
+
+    try:
+        assert _ledger_position_gen(conn, VENUE, fp, "ETHUSDT") == 9
+        assert _ledger_position_gen(conn, VENUE, fp, "DOGEUSDT") is None
+        run_feed_lane(conn, now_ms=WALL, factory=build, alerter=Alerter(lambda text: sent.append(text) or 1))
+        assert any("ไม่มีแถวที่เฝ้า" in text for text in sent)
+        row = conn.execute(
+            "SELECT alert_key FROM assist_quick_alert_state WHERE alert_key LIKE 'unarmed:%'"
+        ).fetchone()
+        assert row["alert_key"] == "unarmed:ETHUSDT:-:9"
+        sent.clear()
+        run_feed_lane(
+            conn,
+            now_ms=WALL + 10 * 60_000,
+            factory=build,
+            alerter=Alerter(lambda text: sent.append(text) or 1),
+        )
+        assert sent == []
+        conn.execute("UPDATE assist_quick_identity SET position_gen=11 WHERE intent_id='intent-eth-b'")
+        conn.commit()
+        run_feed_lane(
+            conn,
+            now_ms=WALL + 20 * 60_000,
+            factory=build,
+            alerter=Alerter(lambda text: sent.append(text) or 1),
+        )
+        assert any("ไม่มีแถวที่เฝ้า" in text for text in sent)
+        fresh = conn.execute(
+            "SELECT alert_key FROM assist_quick_alert_state WHERE alert_key='unarmed:ETHUSDT:-:11'"
+        ).fetchone()
+        assert fresh is not None
+    finally:
+        conn.close()
+
+
+def test_unarmed_alert_is_skipped_when_the_generation_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.quick_live.test_feed import _ReadOnlyBook
+
+    from jarvise_assist.quick_live import guard as guard_mod
+
+    conn, fp = _armed(tmp_path, "nogen.db")
+    conn.execute(
+        """
+        INSERT INTO assist_quick_identity (
+            intent_id, venue, account_fp, trade_key_fp, read_key_fp, trade_key_id, read_key_id,
+            credential_era, origin, cfg_version, position_gen, audit_degraded, symbol, stamped_at_ms
+        ) VALUES ('intent-eth', ?, ?, ?, ?, 't', 'r', 0, 'quick', 3, 3, 0, 'ETHUSDT', ?)
+        """,
+        (VENUE, fp, TRADE_FP, READ_FP, WALL),
+    )
+    conn.commit()
+
+    class _Book(_ReadOnlyBook):
+        def __init__(self) -> None:
+            super().__init__()
+            self._positions_loaded = True
+            self._positions = [FuturesPosition("ETHUSDT", "BOTH", Decimal("1"), Decimal("1"), Decimal("1"))]
+
+        def position_risk(self, *, symbol: str | None = None) -> list[object]:
+            del symbol
+            return []
+
+    monkeypatch.setattr(guard_mod, "_ledger_position_gen", lambda *_args, **_kwargs: None)
+    sent: list[str] = []
+    try:
+        run_feed_lane(
+            conn,
+            now_ms=WALL,
+            factory=lambda venue, db, account_fp: (_Book(), None),
+            alerter=Alerter(lambda text: sent.append(text) or 1),
+        )
+        assert sent == []
+    finally:
+        conn.close()

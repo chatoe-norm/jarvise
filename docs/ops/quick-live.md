@@ -259,6 +259,8 @@ Decimal text stored by the CLI drops trailing zeros, so the percent-cap default 
 
 The jobs process starts one daemon thread, `quick-monitor`, unless `JARVISE_QUICK_GUARD` is `off`. Unset, the mode is `alert`. `on` runs as `alert` and logs once. The thread owns a protection lane and a feed lane. While nothing is armed, a pass writes a heartbeat and makes no exchange call.
 
+An alert-only protection pass reads up to `quick_guard_parallel` symbols at once. That is the full wave width. `quick_guard_pass_reserve` stays in the registry for PR-4b, which uses it to leave room for restore tasks. This PR does not subtract the reserve from the wave.
+
 Turning the monitor off needs `JARVISE_QUICK_GUARD=off` in the jobs environment. That needs a compose line and a VPS `.env` value. This PR does not add either. Chana approves that change separately.
 
 An attempt left at `ACCEPTED_NOT_TERMINAL` is queried and reported. The report can say it would mark the attempt terminal. This PR does not change the attempt state. An unarmed-position alert is raised only from positions a feed pass already read, and only while some other symbol is armed. With nothing armed there is no positions read and no such alert.

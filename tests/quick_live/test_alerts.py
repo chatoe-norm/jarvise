@@ -180,3 +180,69 @@ def test_send_is_text_only(tmp_path: Path) -> None:
         assert len(seen[0]) == 1
     finally:
         conn.close()
+
+
+def test_deferred_send_waits_for_flush_and_keeps_a_failed_key(tmp_path: Path) -> None:
+    conn = connect(tmp_path, "flush.db")
+    sent: list[str] = []
+    calls = {"n": 0}
+
+    def send(text: str, timeout_s: float = 3) -> int | None:
+        del timeout_s
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None
+        sent.append(text)
+        return 4
+
+    alerter = Alerter(send)
+    try:
+        assert (
+            alerter.try_send(
+                conn,
+                kind="unprotected",
+                symbol="BTCUSDT",
+                intent="-",
+                generation=1,
+                now_ms=_NOW,
+                defer=True,
+            )
+            is False
+        )
+        assert sent == []
+        assert alerter.flush(conn, _NOW) == 1
+        assert sent == []
+        assert alerter.flush(conn, _NOW) == 0
+        assert sent == ["Quick BTCUSDT ไม่มี stop ครอบ"]
+    finally:
+        conn.close()
+
+
+def test_default_sender_uses_the_timeout_setting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from jarvise_assist.quick_live import alerts as alerts_mod
+    from jarvise_assist.quick_live import transport as transport_mod
+
+    conn = connect(tmp_path, "timeout.db")
+    seen: list[float] = []
+
+    class _Client:
+        def __init__(self, timeout: float | None = None) -> None:
+            seen.append(0 if timeout is None else float(timeout))
+
+        def __enter__(self) -> _Client:
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "1")
+    monkeypatch.setattr(transport_mod.httpx, "Client", _Client)
+    monkeypatch.setattr(alerts_mod, "send_message", lambda text, client=None: 9)
+    try:
+        assert Alerter().try_send(
+            conn, kind="crossed", symbol="BTCUSDT", intent="-", generation=0, now_ms=_NOW
+        )
+        assert seen == [3.0]
+    finally:
+        conn.close()

@@ -7,9 +7,12 @@ the text in memory until it sends or the queue drops it.
 
 from __future__ import annotations
 
+import inspect
 import logging
+import os
 import sqlite3
 import threading
+import time
 from collections import deque
 from collections.abc import Callable
 from contextvars import ContextVar, Token
@@ -17,6 +20,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from jarvise_assist.quick_live.settings_inert import inert_int, parse_stored_inert
+from jarvise_assist.quick_live.transport import open_telegram_client
 from jarvise_notify.telegram import send_message
 
 logger = logging.getLogger(__name__)
@@ -24,7 +28,7 @@ logger = logging.getLogger(__name__)
 _EQUITY_PREFIX = "equity_sample:"
 _MS_PER_MIN = 60_000
 
-SendFn = Callable[[str], int | None]
+SendFn = Callable[..., int | None]
 
 
 class WritePermit(Protocol):
@@ -68,6 +72,7 @@ class _Queued:
     key: str
     text: str
     kind: str
+    once: bool = False
 
 
 def alert_text(kind: str, symbol: str) -> str:
@@ -80,7 +85,7 @@ def alert_text(kind: str, symbol: str) -> str:
         "price_protect": f"Quick {name} stop ติด priceProtect ไม่นับ",
         "stale_last": f"Quick {name} ราคาล่าสุดไม่สด stop ของพี่ไม่นับ",
         "unarmed": f"Quick {name} มีสถานะแต่ไม่มีแถวที่เฝ้า",
-        "book_flat": f"Quick {name} บัญชีเปิดแต่กระดานว่าง",
+        "book_flat": f"Quick {name} กระดานว่าง",
         "expired": f"Quick {name} ออเดอร์หมดอายุ กำลังเช็ค",
         "unknown": f"Quick {name} ยังไม่ทราบผลคำสั่ง",
         "quarantine": f"Quick {name} ถูกกักกัน",
@@ -158,27 +163,42 @@ class Alerter:
         generation: int,
         now_ms: int,
         text: str | None = None,
+        defer: bool = False,
+        once: bool = False,
     ) -> bool:
-        """Claim, send, and release the claim when Telegram returns None.
+        """Claim and send, or queue the text when ``defer`` is set.
 
-        False means the claim was not taken, the lane was fenced, or the send was queued.
+        A pass queues with ``defer`` and calls ``flush`` after the symbol
+        work. False means the claim was not taken, the lane was fenced, the
+        send was queued, or the text is waiting for ``flush``.
         """
         if not write_allowed():
             logger.warning("quick alert fenced")
             return False
         key = alert_key(kind, symbol, intent, generation)
+        body = text if text is not None else alert_text(kind, symbol)
         with self._lock:
             if key in self._queued:
                 return False
             try:
                 repeat = _repeat_ms(conn)
-            except (ValueError, TypeError, sqlite3.Error):
-                logger.warning("quick alert setting failed")
+            except (ValueError, TypeError, sqlite3.Error) as exc:
+                logger.warning("quick alert setting failed: %s: %s", type(exc).__name__, exc)
+                return False
+            if defer:
+                try:
+                    due = _due(conn, key, now_ms, repeat, once)
+                except sqlite3.Error as exc:
+                    logger.warning("quick alert claim failed: %s: %s", type(exc).__name__, exc)
+                    return False
+                if not due:
+                    return False
+                self._enqueue_locked(conn, _Queued(key, body, kind, once))
                 return False
             try:
-                claimed = _claim(conn, key, now_ms, kind, repeat)
-            except sqlite3.Error:
-                logger.warning("quick alert claim failed")
+                claimed = _claim(conn, key, now_ms, kind, repeat, once=once)
+            except sqlite3.Error as exc:
+                logger.warning("quick alert claim failed: %s: %s", type(exc).__name__, exc)
                 return False
             if not claimed:
                 return False
@@ -186,38 +206,88 @@ class Alerter:
                 logger.warning("quick alert fenced")
                 try:
                     _release(conn, key)
-                except sqlite3.Error:
-                    logger.warning("quick alert release failed")
+                except sqlite3.Error as exc:
+                    logger.warning("quick alert release failed: %s: %s", type(exc).__name__, exc)
                 return False
-            body = text if text is not None else alert_text(kind, symbol)
-            message_id = self._send(body)
+            try:
+                timeout_s = _send_timeout_s(conn)
+            except (ValueError, TypeError, sqlite3.Error):
+                timeout_s = float(inert_int("quick_alert_send_timeout_s"))
+            message_id = self._deliver(body, timeout_s)
             if message_id is None:
-                _release(conn, key)
-                self._enqueue_locked(conn, _Queued(key, body, kind))
+                try:
+                    _release(conn, key)
+                except sqlite3.Error as exc:
+                    logger.warning("quick alert release failed: %s: %s", type(exc).__name__, exc)
+                self._enqueue_locked(conn, _Queued(key, body, kind, once))
                 return False
-            _mark_sent(conn, key, now_ms)
+            try:
+                _mark_sent(conn, key, now_ms)
+            except sqlite3.Error as exc:
+                logger.warning("quick alert mark failed: %s: %s", type(exc).__name__, exc)
             return True
 
     def flush(self, conn: sqlite3.Connection, now_ms: int) -> int:
-        """Send queued texts. A failure goes back on the queue. Returns how many left."""
+        """Send at most one pass's worth of queued texts.
+
+        A key stays queued until its send returns a message id. The number of
+        attempts and the time spent are capped by the flush settings. Returns
+        how many texts are still queued.
+        """
         if not write_allowed():
             logger.warning("quick alert fenced")
             with self._lock:
                 return len(self._queue)
+        try:
+            limit = _flush_max(conn)
+            timeout_s = _send_timeout_s(conn)
+            repeat = _repeat_ms(conn)
+        except (ValueError, TypeError, sqlite3.Error) as exc:
+            logger.warning("quick alert setting failed: %s: %s", type(exc).__name__, exc)
+            limit = inert_int("quick_alert_flush_max")
+            timeout_s = float(inert_int("quick_alert_send_timeout_s"))
+            repeat = inert_int("quick_alert_repeat_min") * _MS_PER_MIN
+        started = time.monotonic()
+        budget = limit * timeout_s
+        attempts = 0
+        deferred: list[_Queued] = []
         with self._lock:
-            pending = list(self._queue)
-            self._queue.clear()
-            for item in pending:
+            while attempts < limit and self._queue and (time.monotonic() - started) < budget:
                 if not write_allowed():
-                    self._queue.append(item)
+                    break
+                item = self._queue.popleft()
+                attempts += 1
+                try:
+                    claimed = _claim(conn, item.key, now_ms, item.kind, repeat, once=item.once)
+                except sqlite3.Error as exc:
+                    logger.warning("quick alert claim failed: %s: %s", type(exc).__name__, exc)
+                    deferred.append(item)
+                    break
+                if not claimed:
+                    self._queued.discard(item.key)
                     continue
-                message_id = self._send(item.text)
+                message_id = self._deliver(item.text, timeout_s)
                 if message_id is None:
-                    self._queue.append(item)
+                    try:
+                        _release(conn, item.key)
+                    except sqlite3.Error as exc:
+                        logger.warning("quick alert release failed: %s: %s", type(exc).__name__, exc)
+                    deferred.append(item)
                     continue
                 self._queued.discard(item.key)
-                _mark_sent(conn, item.key, now_ms)
+                try:
+                    _mark_sent(conn, item.key, now_ms)
+                except sqlite3.Error as exc:
+                    logger.warning("quick alert mark failed: %s: %s", type(exc).__name__, exc)
+            for item in reversed(deferred):
+                self._queue.appendleft(item)
             return len(self._queue)
+
+    def _deliver(self, text: str, timeout_s: float) -> int | None:
+        """Send one text. The default path gives ``send_message`` an httpx client."""
+        if _accepts_timeout(self._send):
+            return self._send(text, timeout_s)
+        return self._send(text)
 
     def _enqueue(self, conn: sqlite3.Connection, item: _Queued) -> None:
         with self._lock:
@@ -237,13 +307,79 @@ class Alerter:
             self.dropped += 1
 
 
-def _send_plain(text: str) -> int | None:
-    return send_message(text)
+def _send_plain(text: str, timeout_s: float = 3) -> int | None:
+    """One Telegram send. ``timeout_s`` is the httpx client timeout.
+
+    No token or chat means the same soft-fail as ``send_message``, without
+    opening a client.
+    """
+    token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    chat = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
+    if not token or not chat:
+        return None
+    with open_telegram_client(timeout_s) as client:
+        return send_message(text, client=client)
 
 
-def _claim(conn: sqlite3.Connection, key: str, now_ms: int, kind: str, repeat_ms: int) -> bool:
+def _accepts_timeout(send: SendFn) -> bool:
+    try:
+        signature = inspect.signature(send)
+    except (TypeError, ValueError):
+        return False
+    params = list(signature.parameters.values())
+    if any(item.kind == inspect.Parameter.VAR_POSITIONAL for item in params):
+        return True
+    positional = [
+        item
+        for item in params
+        if item.kind in {inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD}
+    ]
+    return len(positional) >= 2
+
+
+def _flush_max(conn: sqlite3.Connection) -> int:
+    return _positive(conn, "quick_alert_flush_max")
+
+
+def _send_timeout_s(conn: sqlite3.Connection) -> float:
+    return float(_positive(conn, "quick_alert_send_timeout_s"))
+
+
+def _due(conn: sqlite3.Connection, key: str, now_ms: int, repeat_ms: int, once: bool) -> bool:
+    """False when this key was sent inside the repeat window, or ever when ``once``."""
+    row = conn.execute(
+        "SELECT last_sent_ms FROM assist_quick_alert_state WHERE alert_key=?",
+        (key,),
+    ).fetchone()
+    if row is None or row["last_sent_ms"] is None:
+        return True
+    if once:
+        return False
+    return (now_ms - int(row["last_sent_ms"])) >= repeat_ms
+
+
+def _claim(
+    conn: sqlite3.Connection,
+    key: str,
+    now_ms: int,
+    kind: str,
+    repeat_ms: int,
+    *,
+    once: bool = False,
+) -> bool:
+    sent_clause = (
+        "assist_quick_alert_state.last_sent_ms IS NULL"
+        if once
+        else """(
+                assist_quick_alert_state.last_sent_ms IS NULL
+                OR (? - assist_quick_alert_state.last_sent_ms) >= ?
+              )"""
+    )
+    params: tuple[object, ...] = (key, now_ms, kind, now_ms, repeat_ms)
+    if not once:
+        params = params + (now_ms, repeat_ms)
     cursor = conn.execute(
-        """
+        f"""
         INSERT INTO assist_quick_alert_state (
             alert_key, claim_ms, last_sent_ms, last_kind, detail_json
         ) VALUES (?, ?, NULL, ?, NULL)
@@ -254,12 +390,9 @@ def _claim(conn: sqlite3.Connection, key: str, now_ms: int, kind: str, repeat_ms
                 assist_quick_alert_state.claim_ms IS NULL
                 OR (? - assist_quick_alert_state.claim_ms) >= ?
               )
-          AND (
-                assist_quick_alert_state.last_sent_ms IS NULL
-                OR (? - assist_quick_alert_state.last_sent_ms) >= ?
-              )
+          AND {sent_clause}
         """,
-        (key, now_ms, kind, now_ms, repeat_ms, now_ms, repeat_ms),
+        params,
     )
     conn.commit()
     return cursor.rowcount == 1

@@ -1,7 +1,8 @@
 """Alert-only protection lane. Every exchange request this module makes is a GET.
 
-Symbol reads run in waves of ``quick_guard_parallel - quick_guard_pass_reserve``.
-Outstanding futures, including ones already abandoned, stay at or below
+Symbol reads run in waves of ``quick_guard_parallel``. ``quick_guard_pass_reserve``
+is not subtracted here: it stays registered for PR-4b restore tasks. Outstanding
+futures, including ones already abandoned, stay at or below
 ``quick_guard_parallel`` (default 4, bounds 1–8). A future that passes
 ``quick_guard_symbol_budget_s`` is abandoned: its thread is not joined, and its
 result is never written. Each lane thread and each symbol worker opens its own
@@ -11,6 +12,7 @@ values. Nothing here places, cancels, or posts an order.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sqlite3
@@ -275,11 +277,13 @@ class FencedConnection(sqlite3.Connection):
             gate.end_write()
 
 
-def open_owned(path: Path, gate: WritePermit | None) -> sqlite3.Connection:
-    """Open a migrated database on this thread and bind it to ``gate``.
+def open_owned(path: Path, gate: WritePermit | None, *, migrate_schema: bool = True) -> sqlite3.Connection:
+    """Open a database on this thread and bind it to ``gate``.
 
     The connection records the creating thread. A later use from another
     thread raises. ``gate`` None means a single-threaded caller with no lane.
+    ``migrate_schema`` is false for a symbol worker: the lane connection
+    already migrated this file. The worker still uses a fenced connection.
     """
     from jarvise_ingest.db import BUSY_TIMEOUT_MS, migrate
 
@@ -303,7 +307,8 @@ def open_owned(path: Path, gate: WritePermit | None) -> sqlite3.Connection:
     except sqlite3.OperationalError:
         pass
     owned.execute("PRAGMA synchronous = NORMAL")
-    migrate(owned)
+    if migrate_schema:
+        migrate(owned)
     return owned
 
 
@@ -609,8 +614,9 @@ def run_guard_pass(
         settings = _load(conn)
         _apply_busy(conn, settings.busy_ms)
     except (ValueError, TypeError, sqlite3.Error) as exc:
-        logger.warning("quick guard setting failed: %s", type(exc).__name__)
+        logger.warning("quick guard setting failed: %s: %s", type(exc).__name__, exc)
         _safe_alert(alerts, conn, kind="settings", symbol="-", intent="-", generation=0, now_ms=started)
+        alerts.flush(conn, started)
         _safe_heartbeat(
             conn, worker="guard", now_ms=started, quick_mode=mode, guard_mode=guard_mode, ok=False
         )
@@ -618,6 +624,7 @@ def run_guard_pass(
     set_gauge("jarvise_quick_guard_mode", 1.0, mode=guard_mode)
     ok = True
     armed_count = 0
+    exchange_armed = 0
     unknown = 0
     try:
         pairs = account_pairs(conn)
@@ -632,6 +639,7 @@ def run_guard_pass(
             if venue == "paper":
                 _paper_symbols(conn, venue, account_fp, symbols, settings, started, clock, alerts, guard_mode)
                 continue
+            exchange_armed += len(symbols)
             counted, failed = _protect_exchange(
                 conn,
                 venue,
@@ -650,7 +658,7 @@ def run_guard_pass(
             if failed:
                 ok = False
     except (ValueError, TypeError, sqlite3.Error) as exc:
-        logger.warning("quick guard pass failed: %s", type(exc).__name__)
+        logger.warning("quick guard pass failed: %s: %s", type(exc).__name__, exc)
         _safe_alert(alerts, conn, kind="settings", symbol="-", intent="-", generation=0, now_ms=started)
         ok = False
     finished = _now(clock, now_ms)
@@ -660,10 +668,17 @@ def run_guard_pass(
     set_gauge("jarvise_quick_pass_seconds", duration_s, lane="guard")
     set_gauge("jarvise_quick_weight_used", float(_weight_used(conn)))
     observe_job("quick_guard", ok=ok, duration_s=duration_s)
-    if armed_count > 0:
-        _sla_check(conn, settings.sla, armed_count, finished - started, finished, alerts)
-    _safe_heartbeat(conn, worker="guard", now_ms=finished, quick_mode=mode, guard_mode=guard_mode, ok=ok)
+    if exchange_armed > 0:
+        _sla_check(conn, settings.sla, exchange_armed, finished - started, finished, alerts)
     alerts.flush(conn, finished)
+    _safe_heartbeat(
+        conn,
+        worker="guard",
+        now_ms=_now(clock, finished),
+        quick_mode=mode,
+        guard_mode=guard_mode,
+        ok=ok,
+    )
 
 
 def run_feed_lane(
@@ -715,15 +730,15 @@ def run_feed_lane(
             finally:
                 _close_reader(reader)
     except (ValueError, TypeError, sqlite3.Error) as exc:
-        logger.warning("quick feed lane failed: %s", type(exc).__name__)
+        logger.warning("quick feed lane failed: %s: %s", type(exc).__name__, exc)
         _safe_alert(alerts, conn, kind="settings", symbol="-", intent="-", generation=0, now_ms=now_ms)
         ok = False
         settings = None
     finished = now_ms
     if settings is not None:
         set_gauge("jarvise_quick_pass_seconds", 0.0, lane="feed")
-    _safe_heartbeat(conn, worker="feed", now_ms=finished, quick_mode=mode, guard_mode=guard_mode, ok=ok)
     alerts.flush(conn, finished)
+    _safe_heartbeat(conn, worker="feed", now_ms=finished, quick_mode=mode, guard_mode=guard_mode, ok=ok)
     del started
 
 
@@ -932,8 +947,8 @@ def _finished_outcome(work: LaneWork, future: Future[Any], permit: JobPermit) ->
         return None
     try:
         outcome = work.take(future)
-    except Exception:
-        logger.warning("quick guard symbol failed")
+    except Exception as exc:
+        logger.warning("quick guard symbol failed: %s: %s", type(exc).__name__, exc)
         return None
     if not permit.allow() or not isinstance(outcome, _Outcome):
         logger.warning("quick guard symbol fenced")
@@ -956,12 +971,13 @@ def _symbol_job(
     ctx = push_write_gate(permit)
     conn: sqlite3.Connection | None = None
     try:
-        conn = open_owned(Path(path), permit)
+        conn = open_owned(Path(path), permit, migrate_schema=False)
         _apply_busy(conn, settings.busy_ms)
         build = factory if factory is not None else default_reader_factory
         try:
             reader, reason = build(venue, conn, account_fp)
-        except (OSError, ValueError, TypeError):
+        except Exception as exc:
+            logger.warning("quick reader open failed: %s: %s", type(exc).__name__, exc)
             reader, reason = None, "reader_unavailable"
         if reader is None:
             kind = reason if reason in {"credential_mismatch", "reader_unavailable"} else "reader_unavailable"
@@ -971,8 +987,8 @@ def _symbol_job(
             return _timed_read(conn, bound, venue, account_fp, symbol, settings, clock, now_ms)
         finally:
             _close_reader(bound)
-    except Exception:
-        logger.warning("quick guard symbol failed")
+    except Exception as exc:
+        logger.warning("quick guard symbol failed: %s: %s", type(exc).__name__, exc)
         return _Outcome(symbol, (), 0, True, (), None)
     finally:
         if conn is not None:
@@ -1045,7 +1061,7 @@ def _apply_outcomes(
             failed = True
             count = failures.get(key, 0) + 1
             failures[key] = count
-            if count == settings.fail_passes:
+            if count >= settings.fail_passes:
                 _safe_alert(
                     alerts,
                     conn,
@@ -1368,7 +1384,7 @@ def _parse_orders(
                         row.get("quantity") if row.get("quantity") is not None else row.get("origQty")
                     ),
                     trigger=trigger,
-                    working_type=str(row.get("workingType") or "MARK_PRICE").upper(),
+                    working_type=_working_type(row.get("workingType")),
                     price_protect=_truth(row.get("priceProtect")),
                     owner=owner,
                 )
@@ -1391,7 +1407,7 @@ def _needs_last(stops: Sequence[StopView]) -> bool:
 def _position_fields(
     rows: Sequence[Any],
 ) -> tuple[Decimal | None, Decimal | None, str | None, Decimal | None]:
-    held: list[tuple[Decimal, Decimal, str, Decimal]] = []
+    held: list[tuple[Decimal | None, Decimal, str, Decimal]] = []
     for row in rows:
         if isinstance(row, FuturesPosition):
             if row.position_amt == 0:
@@ -1402,7 +1418,7 @@ def _position_fields(
             amount = _decimal(row.get("positionAmt"))
             if amount is None or amount == 0:
                 continue
-            mark = _decimal(row.get("markPrice")) or Decimal("0")
+            mark = _decimal(row.get("markPrice"))
             entry = _decimal(row.get("entryPrice")) or Decimal("0")
             side = "long" if amount > 0 else "short"
             held.append((mark, amount, side, entry))
@@ -1427,11 +1443,24 @@ def _record(
     interesting = [item for item in actions if item.kind != RESUME]
     if not interesting:
         return
+    signature = _event_signature(interesting)
+    once = all(item.reason == "paper_no_exchange" for item in interesting)
+    head = interesting[0]
+    if not _event_due(
+        conn,
+        kind="guard_would_act",
+        venue=venue,
+        symbol=head.symbol,
+        signature=signature,
+        now_ms=now_ms,
+        once=once,
+    ):
+        return
     detail: dict[str, object] = {
         "actions": [{"kind": item.kind, "reason": item.reason} for item in actions],
         "detect_latency_ms": str(latency_ms),
+        "signature": signature,
     }
-    head = interesting[0]
     try:
         with transaction(conn):
             append_event_in_tx(
@@ -1447,7 +1476,7 @@ def _record(
         if "fenced" in str(exc) or not write_allowed():
             logger.warning("quick guard event fenced")
             return
-        logger.warning("quick guard event failed")
+        logger.warning("quick guard event failed: %s: %s", type(exc).__name__, exc)
 
 
 def _alert_actions(
@@ -1476,6 +1505,8 @@ def _alert_actions(
             continue
         if action.reason.startswith("would re-place"):
             kind = "unprotected"
+        if kind == "paper_no_exchange":
+            continue
         _safe_alert(
             alerts,
             conn,
@@ -1484,6 +1515,7 @@ def _alert_actions(
             intent=action.intent_id or "-",
             generation=action.generation,
             now_ms=now_ms,
+            once=kind == "unarmed",
         )
 
 
@@ -1507,23 +1539,42 @@ def _sla_check(
     now_ms: int,
     alerts: Alerter,
 ) -> None:
-    bounds = sla_bounds(settings, armed)
-    if elapsed_ms <= bounds.t_detect_s * 1000:
+    """Compare the measured gap plus this pass with the formula's gap+pass.
+
+    ``armed`` is the exchange-armed count. Paper symbols are not part of N.
+    """
+    if type(armed) is not int or armed < 1:
         return
-    try:
-        with transaction(conn):
-            append_event_in_tx(
-                conn,
-                kind="sla_breach",
-                now_ms=now_ms,
-                detail={
-                    "detect_latency_ms": str(elapsed_ms),
-                    "t_detect_s": str(bounds.t_detect_s),
-                    "armed": str(armed),
-                },
-            )
-    except (sqlite3.Error, ValueError):
-        logger.warning("quick sla event failed")
+    bounds = sla_bounds(settings, armed)
+    measured = _measured_gap_ms(conn, now_ms, settings.interval_s) + max(0, elapsed_ms)
+    if measured <= bounds.gap_pass_ms:
+        return
+    signature = "sla_breach"
+    if _event_due(
+        conn,
+        kind="sla_breach",
+        venue=None,
+        symbol=None,
+        signature=signature,
+        now_ms=now_ms,
+        once=False,
+    ):
+        try:
+            with transaction(conn):
+                append_event_in_tx(
+                    conn,
+                    kind="sla_breach",
+                    now_ms=now_ms,
+                    detail={
+                        "detect_latency_ms": str(elapsed_ms),
+                        "measured_gap_pass_ms": str(measured),
+                        "gap_pass_ms": str(bounds.gap_pass_ms),
+                        "armed": str(armed),
+                        "signature": signature,
+                    },
+                )
+        except (sqlite3.Error, ValueError) as exc:
+            logger.warning("quick sla event failed: %s: %s", type(exc).__name__, exc)
     _safe_alert(alerts, conn, kind="sla_breach", symbol="-", intent="-", generation=0, now_ms=now_ms)
 
 
@@ -1570,6 +1621,10 @@ def _unarmed_from_cache(
             continue
         if symbol not in registered or symbol in armed_set:
             continue
+        generation = _ledger_position_gen(conn, venue, account_fp, symbol)
+        if generation is None:
+            logger.warning("quick unarmed generation unavailable: %s", symbol)
+            continue
         actions = decide(
             GuardSnapshot(
                 symbol=symbol,
@@ -1577,6 +1632,7 @@ def _unarmed_from_cache(
                 side="long",
                 bot_qty=Decimal("0"),
                 exchange_qty=abs(qty),
+                generation=generation,
                 armed=False,
                 registered=True,
                 exchange_known=True,
@@ -1632,7 +1688,8 @@ def _open_reader(
     build = factory if factory is not None else default_reader_factory
     try:
         reader, reason = build(venue, conn, account_fp)
-    except (OSError, ValueError, TypeError):
+    except Exception as exc:
+        logger.warning("quick reader open failed: %s: %s", type(exc).__name__, exc)
         reader, reason = None, "reader_unavailable"
     if reader is None:
         kind = reason if reason in {"credential_mismatch", "reader_unavailable"} else "reader_unavailable"
@@ -1662,9 +1719,8 @@ def _load(conn: sqlite3.Connection) -> _PassSettings:
         sources = frozenset({trigger})
     else:
         raise ValueError("quick_guard_accept_owner_trigger")
-    wave = sla.parallel - sla.pass_reserve
-    if wave < 1:
-        wave = 1
+    # Alert-only width is the full parallel pool. The reserve is for 4b restores.
+    wave = sla.parallel if sla.parallel >= 1 else 1
     return _PassSettings(
         core=GuardCoreSettings(
             accept_owner_stop=accept_stop,
@@ -1722,6 +1778,128 @@ def _database_file(conn: sqlite3.Connection) -> str:
     return str(row[2])
 
 
+def _working_type(raw: object) -> str:
+    """Missing ``workingType`` is unknown and is not coverage."""
+    if raw is None:
+        return ""
+    text = str(raw).strip().upper()
+    if text == "":
+        return ""
+    return text
+
+
+def _event_signature(actions: Sequence[GuardAction]) -> str:
+    parts = sorted(f"{item.kind}|{item.reason}|{item.intent_id or '-'}" for item in actions)
+    return ",".join(parts)
+
+
+def _event_due(
+    conn: sqlite3.Connection,
+    *,
+    kind: str,
+    venue: str | None,
+    symbol: str | None,
+    signature: str,
+    now_ms: int,
+    once: bool,
+) -> bool:
+    """True when the lane should append this event.
+
+    The last row is read on the caller's connection, which is the lane's.
+    A restart re-derives the same answer from that row. ``once`` never repeats
+    the same signature. Other events repeat after ``quick_alert_repeat_min``.
+    """
+    try:
+        if kind == "sla_breach":
+            row = conn.execute(
+                """
+                SELECT detail_json, created_at_ms FROM assist_quick_event
+                WHERE kind=?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (kind,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT detail_json, created_at_ms FROM assist_quick_event
+                WHERE kind=? AND venue=? AND symbol=?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (kind, venue, symbol),
+            ).fetchone()
+    except sqlite3.Error as exc:
+        logger.warning("quick event read failed: %s: %s", type(exc).__name__, exc)
+        return True
+    if row is None:
+        return True
+    previous = _stored_signature(row["detail_json"])
+    if previous != signature:
+        return True
+    if once:
+        return False
+    try:
+        window = _setting_int(conn, "quick_alert_repeat_min") * 60_000
+    except (ValueError, TypeError, sqlite3.Error):
+        window = inert_int("quick_alert_repeat_min") * 60_000
+    return now_ms - int(row["created_at_ms"]) >= window
+
+
+def _stored_signature(detail_json: object) -> str | None:
+    if detail_json is None:
+        return None
+    try:
+        detail = json.loads(str(detail_json))
+    except json.JSONDecodeError:
+        return None
+    if isinstance(detail, dict) and type(detail.get("signature")) is str:
+        return str(detail["signature"])
+    return None
+
+
+def _measured_gap_ms(conn: sqlite3.Connection, now_ms: int, interval_s: int) -> int:
+    """Milliseconds since the previous guard heartbeat, or one interval."""
+    try:
+        row = conn.execute("SELECT last_ok_ms FROM assist_quick_heartbeat WHERE worker='guard'").fetchone()
+    except sqlite3.Error as exc:
+        logger.warning("quick heartbeat read failed: %s: %s", type(exc).__name__, exc)
+        return interval_s * 1000
+    if row is None or row["last_ok_ms"] is None:
+        return interval_s * 1000
+    previous = int(row["last_ok_ms"])
+    if previous <= 0 or previous > now_ms:
+        return interval_s * 1000
+    return now_ms - previous
+
+
+def _ledger_position_gen(conn: sqlite3.Connection, venue: str, account_fp: str, symbol: str) -> int | None:
+    """Latest identity ``position_gen`` for this symbol. None when the ledger has none."""
+    try:
+        row = conn.execute(
+            """
+            SELECT position_gen FROM assist_quick_identity
+            WHERE venue=? AND account_fp=? AND symbol=?
+            ORDER BY position_gen DESC
+            LIMIT 1
+            """,
+            (venue, account_fp, symbol),
+        ).fetchone()
+    except sqlite3.Error as exc:
+        logger.warning("quick unarmed generation read failed: %s: %s", type(exc).__name__, exc)
+        return None
+    if row is None or row["position_gen"] is None:
+        return None
+    try:
+        generation = int(row["position_gen"])
+    except (TypeError, ValueError):
+        return None
+    if generation < 0:
+        return None
+    return generation
+
+
 def _safe_alert(
     alerts: Alerter,
     conn: sqlite3.Connection,
@@ -1731,6 +1909,7 @@ def _safe_alert(
     intent: str,
     generation: int,
     now_ms: int,
+    once: bool = False,
 ) -> None:
     try:
         alerts.try_send(
@@ -1741,9 +1920,11 @@ def _safe_alert(
             generation=generation,
             now_ms=now_ms,
             text=alert_text(kind, symbol),
+            defer=True,
+            once=once,
         )
-    except (ValueError, sqlite3.Error, TypeError):
-        logger.warning("quick alert failed")
+    except (ValueError, sqlite3.Error, TypeError) as exc:
+        logger.warning("quick alert failed: %s: %s", type(exc).__name__, exc)
 
 
 def _safe_heartbeat(
