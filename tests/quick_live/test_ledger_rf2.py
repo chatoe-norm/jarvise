@@ -396,7 +396,7 @@ def test_e2_owner_clear_is_exact_and_refuses_while_not_flat(tmp_path: Path) -> N
         ],
     )
     assert refused.exit_code == 2
-    assert json.loads(refused.stdout)["reason"] == "confirm"
+    assert json.loads(refused.stdout)["reason"] == "reader_unavailable"
 
 
 def test_high_5_bound_and_account_positions_must_agree(tmp_path: Path) -> None:

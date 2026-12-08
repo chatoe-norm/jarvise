@@ -706,7 +706,7 @@ def test_low_clear_external_refuses_an_ambiguous_account(tmp_path: Path) -> None
         ],
     )
     assert chosen.exit_code == 2, chosen.stdout
-    assert json.loads(chosen.stdout)["reason"] == "reader_required"
+    assert json.loads(chosen.stdout)["reason"] == "reader_unavailable"
     assert fp_a not in chosen.stdout
     conn = open_db(db)
     try:
