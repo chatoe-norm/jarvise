@@ -9,6 +9,7 @@ from jarvise_assist.quick_config import QUICK_CONFIG
 from jarvise_assist.quick_live.policy import load_policy_settings
 from jarvise_assist.quick_live.settings_inert import (
     INERT_REGISTRY,
+    INVARIANT_KEYS,
     POLICY_KEYS,
     canonical_inert_text,
     default_corr_groups_text,
@@ -39,6 +40,15 @@ _DEFAULT_GROUPS = "crypto=ADAUSDT,BNBUSDT,BTCUSDT,DOGEUSDT,ETHUSDT,SOLUSDT,XRPUS
 
 def test_policy_keys_are_appended_in_order() -> None:
     assert [entry.key for entry in INERT_REGISTRY][-len(POLICY_KEYS) :] == list(POLICY_KEYS)
+    assert INVARIANT_KEYS == (
+        "quick_day_loss_cap_r",
+        "quick_day_loss_cap_pct",
+        "quick_cap_tol_pct",
+        "quick_max_concurrent",
+        "quick_cost_notional_per_u",
+        "quick_funding_horizon_h",
+        "quick_funding_est_bps_per_8h",
+    )
 
 
 def test_new_aliases_do_not_collide() -> None:

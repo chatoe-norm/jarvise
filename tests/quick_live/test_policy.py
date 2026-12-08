@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
+from dataclasses import replace
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -15,6 +17,7 @@ from jarvise_assist.quick_live.policy import (
     UNMAPPED_SYMBOL_ACTION,
     PolicyDecision,
     PolicyInput,
+    PolicySettings,
     cap_u,
     classify_trade,
     concurrency_blocks,
@@ -66,14 +69,31 @@ def _input(**kwargs: object) -> PolicyInput:
     return PolicyInput(**data)  # type: ignore[arg-type]
 
 
-def test_policy_module_does_not_touch_io() -> None:
-    text = Path(policy_module.__file__ or "").read_text(encoding="utf-8")
-    for banned in ("sqlite3", "httpx", "urllib", "socket", "requests", "time.time", "datetime.now", ".env"):
-        assert banned not in text
-    doc = policy_module.__doc__ or ""
+def _import_roots() -> set[str]:
+    path = policy_module.__file__
+    assert path is not None
+    tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+    roots: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            roots.update(alias.name.split(".", 1)[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            roots.add(node.module.split(".", 1)[0])
+    return roots
+
+
+def test_policy_module_imports_no_io() -> None:
+    banned = {"sqlite3", "os", "socket", "requests", "httpx", "urllib", "jarvise_ingest"}
+    assert _import_roots().isdisjoint(banned)
+    doc = " ".join((policy_module.__doc__ or "").split())
     assert "Not wired" in doc
     assert "Hand Quick" in doc
     assert "PR-7b" in doc
+    assert "Any exception means refuse" in doc
+    assert "must persist the lock" in doc
+    assert "one ledger read" in doc
+    assert "separate check" in doc
+    assert "reenable_baseline_ms" in doc
     assert UNMAPPED_SYMBOL_ACTION == "refuse"
     assert REFUSAL_ORDER == (
         "policy_invalid",
@@ -391,9 +411,9 @@ def test_refusal_order() -> None:
         gross_loss_u=Decimal(10),
     )
     assert evaluate(group).reason == "group_cap"
-    day = _input(now_ms=now, gross_loss_u=Decimal("2.05"), proposed_u=Decimal(0))
+    day = _input(now_ms=now, gross_loss_u=Decimal("2.03"), proposed_u=Decimal("0.02"))
     assert evaluate(day).reason == "day_cap"
-    tie = _input(now_ms=now, gross_loss_u=Decimal("2.04"), proposed_u=Decimal(0))
+    tie = _input(now_ms=now, gross_loss_u=Decimal("2.03"), proposed_u=Decimal("0.01"))
     assert evaluate(tie).ok is True
 
 
@@ -414,3 +434,82 @@ def test_losses_before_the_day_start_do_not_lock() -> None:
         )
     )
     assert locked.reason == "streak_lock"
+
+
+def test_tied_closed_ms_counts_the_loss_after_a_win() -> None:
+    kwargs = {"day_start_ms": 0, "reenable_baseline_ms": 0, "min_r": _MIN_R}
+    loss_then_win = ((1000, Decimal("-1")), (1000, Decimal("1")))
+    win_then_loss = ((1000, Decimal("1")), (1000, Decimal("-1")))
+    assert consecutive_losses(loss_then_win, **kwargs) == 1
+    assert consecutive_losses(win_then_loss, **kwargs) == 1
+    flat_then_loss = ((1000, Decimal(0)), (1000, Decimal("-1")))
+    loss_then_flat = ((1000, Decimal("-1")), (1000, Decimal(0)))
+    assert consecutive_losses(flat_then_loss, **kwargs) == 1
+    assert consecutive_losses(loss_then_flat, **kwargs) == 1
+    mixed = ((1000, Decimal("-1")), (1000, Decimal("1")), (1000, Decimal("-0.5")))
+    assert consecutive_losses(mixed, **kwargs) == consecutive_losses(tuple(reversed(mixed)), **kwargs) == 2
+
+
+def test_loss_exactly_at_reenable_baseline_counts() -> None:
+    trade = ((100, Decimal("-0.1")),)
+    assert consecutive_losses(trade, day_start_ms=0, reenable_baseline_ms=100, min_r=_MIN_R) == 1
+    assert consecutive_losses(trade, day_start_ms=100, reenable_baseline_ms=100, min_r=_MIN_R) == 1
+    earlier = ((99, Decimal("-0.1")),)
+    assert consecutive_losses(earlier, day_start_ms=0, reenable_baseline_ms=100, min_r=_MIN_R) == 0
+    doc = consecutive_losses.__doc__ or ""
+    assert "exactly at" in doc
+    assert "reenable_baseline_ms" in doc
+
+
+def test_hand_built_settings_reject_out_of_range_values() -> None:
+    base = load_policy_settings(None)
+    with pytest.raises(ValueError, match="^quick_day_loss_cap_r$"):
+        PolicySettings(
+            day_loss_cap_r=Decimal("-5"),
+            day_loss_cap_pct=Decimal("-1"),
+            cap_tol_pct=base.cap_tol_pct,
+            day_reset_time=base.day_reset_time,
+            max_consec_losses=base.max_consec_losses,
+            streak_min_r=base.streak_min_r,
+            max_concurrent=base.max_concurrent,
+            corr_groups=base.corr_groups,
+            group_same_dir_cap=base.group_same_dir_cap,
+            cost_notional_per_u=base.cost_notional_per_u,
+            funding_horizon_h=base.funding_horizon_h,
+            funding_est_bps_per_8h=base.funding_est_bps_per_8h,
+        )
+    with pytest.raises(ValueError, match="^quick_max_concurrent$"):
+        replace(base, max_concurrent=0)
+    with pytest.raises(ValueError, match="^quick_cap_tol_pct$"):
+        replace(base, cap_tol_pct=Decimal("-1"))
+    with pytest.raises(ValueError, match="^quick_funding_horizon_h$"):
+        replace(base, funding_horizon_h=-1)
+    with pytest.raises(ValueError, match="^quick_day_loss_cap_r$"):
+        replace(base, day_loss_cap_r=Decimal("11"))
+
+
+def test_evaluate_refuses_non_positive_or_non_finite_money() -> None:
+    assert evaluate(_input(proposed_u=Decimal(0))).reason == "policy_invalid"
+    assert evaluate(_input(proposed_u=Decimal("-1"))).reason == "policy_invalid"
+    assert evaluate(_input(gross_loss_u=Decimal("-0.1"))).reason == "policy_invalid"
+    assert evaluate(_input(open_exposure_u=Decimal("-1"))).reason == "policy_invalid"
+    assert evaluate(_input(proposed_u=Decimal("NaN"))).reason == "policy_invalid"
+    assert evaluate(_input(proposed_u=Decimal("Infinity"))).reason == "policy_invalid"
+    assert evaluate(_input(open_exposure_u=Decimal("NaN"))).reason == "policy_invalid"
+    assert evaluate(_input(risk_pct_frozen=Decimal("-1"))).reason == "policy_invalid"
+    assert evaluate(_input(fee_bps_per_side=Decimal("Infinity"))).reason == "policy_invalid"
+    assert evaluate(_input(symbol="SUIUSDT", proposed_u=Decimal(0))).reason == "policy_invalid"
+
+
+def test_evaluate_never_raises_on_bad_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert evaluate(_input(proposed_u=Decimal("NaN"))) == PolicyDecision(False, "policy_invalid")
+    assert evaluate(_input(side="up")) == PolicyDecision(False, "policy_invalid")
+    assert evaluate(_input(held_slots=-1)) == PolicyDecision(False, "policy_invalid")
+    assert evaluate(_input(now_ms=10**20)) == PolicyDecision(False, "policy_invalid")
+    assert evaluate(_input(now_ms=253402300799000)) == PolicyDecision(False, "policy_invalid")
+
+    def _boom(*_args: object, **_kwargs: object) -> tuple[str, ...]:
+        raise InvalidOperation
+
+    monkeypatch.setattr(policy_module, "validate_invariants", _boom)
+    assert evaluate(_input()) == PolicyDecision(False, "policy_invalid")

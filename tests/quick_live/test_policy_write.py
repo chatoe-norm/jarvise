@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
+from jarvise.cli import app
 from jarvise_assist.quick_config import get_quick_config
-from jarvise_assist.quick_live.policy import load_policy_settings, validate_invariants
+from jarvise_assist.quick_live.policy import PolicyInvalid, load_policy_settings, validate_invariants
 from jarvise_assist.quick_live.repo import clear_inert_override, inert_overrides, set_inert_override
 from jarvise_ingest.db import open_db
+
+_RUNNER = CliRunner()
 
 _NOW = 1_700_000_000_000
 
@@ -123,7 +128,7 @@ def test_clearing_the_broken_override_is_allowed(tmp_path: Path) -> None:
         conn.close()
 
 
-def test_non_policy_keys_still_write_when_the_policy_defaults_fail(tmp_path: Path) -> None:
+def test_non_invariant_keys_still_write_when_the_defaults_fail(tmp_path: Path) -> None:
     conn = _open(tmp_path)
     try:
         risk, fee = _risk_and_fee(conn)
@@ -131,13 +136,56 @@ def test_non_policy_keys_still_write_when_the_policy_defaults_fail(tmp_path: Pat
         stored = set_inert_override(conn, "quick_db_busy_ms", 4000, _NOW)
         assert stored == stored.__class__(True, "set", "quick_db_busy_ms", "4000")
         assert inert_overrides(conn)["quick_db_busy_ms"] == "4000"
-        before = dict(inert_overrides(conn))
-        with pytest.raises(ValueError, match="^policy_invalid$"):
-            set_inert_override(conn, "qdreset", "07:30", _NOW)
-        assert inert_overrides(conn) == before
+        reset = set_inert_override(conn, "qdreset", "07:30", _NOW)
+        assert reset.ok is True and reset.reason == "set" and reset.value == "07:30"
+        groups = set_inert_override(conn, "qgroups", "crypto=BTCUSDT;gold=PAXGUSDT", _NOW)
+        assert groups.ok is True and groups.value == "crypto=BTCUSDT;gold=PAXGUSDT"
+        streak = set_inert_override(conn, "qstreak", "4", _NOW)
+        assert streak.ok is True and streak.value == "4"
+        group_cap = set_inert_override(conn, "qgrpcap", "2", _NOW)
+        assert group_cap.ok is True and group_cap.value == "2"
+        assert inert_overrides(conn)["quick_day_reset_time"] == "07:30"
+        assert inert_overrides(conn)["quick_corr_groups"] == "crypto=BTCUSDT;gold=PAXGUSDT"
+        with pytest.raises(PolicyInvalid, match="^policy_invalid$") as caught:
+            set_inert_override(conn, "qcaptol", "2", _NOW)
+        assert str(caught.value) == "policy_invalid"
+        assert caught.value.reasons == ("cap_below_concurrent", "cap_margin")
+        assert caught.value.risk_pct == risk
+        assert caught.value.fee_bps_per_side == fee
+        assert "quick_cap_tol_pct" not in inert_overrides(conn)
         cleared = clear_inert_override(conn, "dbbusy", _NOW)
         assert cleared.ok is True and cleared.value == "3000"
         assert "quick_db_busy_ms" not in inert_overrides(conn)
+        cleared_reset = clear_inert_override(conn, "qdreset", _NOW)
+        assert cleared_reset.ok is True and cleared_reset.value == "00:00"
+    finally:
+        conn.close()
+
+
+def test_setting_command_adds_policy_invalid_detail(tmp_path: Path) -> None:
+    db = tmp_path / "cli.db"
+    open_db(db).close()
+    refused = _RUNNER.invoke(
+        app,
+        ["assist", "quick-account", "setting", "set", "qcaptol", "2", "--yes", "--db", str(db)],
+    )
+    assert refused.exit_code == 2
+    payload = json.loads(refused.stdout)
+    assert payload["ok"] is False
+    assert payload["reason"] == "policy_invalid"
+    assert payload["detail"] == ["cap_below_concurrent", "cap_margin"]
+    assert payload["risk_pct"] == "1"
+    assert payload["fee_bps_per_side"] == "6"
+    bounds = _RUNNER.invoke(
+        app,
+        ["assist", "quick-account", "setting", "set", "qdcapr", "11", "--yes", "--db", str(db)],
+    )
+    assert bounds.exit_code == 2
+    assert json.loads(bounds.stdout) == {"ok": False, "reason": "quick_day_loss_cap_r"}
+    conn = open_db(db)
+    try:
+        assert "quick_cap_tol_pct" not in inert_overrides(conn)
+        assert "quick_day_loss_cap_r" not in inert_overrides(conn)
     finally:
         conn.close()
 
