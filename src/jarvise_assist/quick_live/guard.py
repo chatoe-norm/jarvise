@@ -1,9 +1,12 @@
 """Alert-only protection lane. Every exchange request this module makes is a GET.
 
 Symbol reads run in waves of ``quick_guard_parallel - quick_guard_pass_reserve``.
-Each worker opens its own SQLite connection. Each read uses ``timeout_s``, and
-a symbol that runs out of ``quick_guard_symbol_budget_s`` does not start another
-read. Nothing here places, cancels, or posts an order.
+Outstanding futures, including ones already abandoned, stay at or below
+``quick_guard_parallel`` (default 4, bounds 1–8). A future that passes
+``quick_guard_symbol_budget_s`` is abandoned: its thread is not joined, and its
+result is never written. Each lane thread and each symbol worker opens its own
+SQLite connection, reader, and transport. Results that cross threads are frozen
+values. Nothing here places, cancels, or posts an order.
 """
 
 from __future__ import annotations
@@ -11,8 +14,10 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import threading
+import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -20,7 +25,15 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from jarvise_assist.futures import FuturesPosition
-from jarvise_assist.quick_live.alerts import Alerter, alert_text
+from jarvise_assist.quick_live.alerts import (
+    Alerter,
+    WritePermit,
+    alert_text,
+    current_write_gate,
+    pop_write_gate,
+    push_write_gate,
+    write_allowed,
+)
 from jarvise_assist.quick_live.armed import armed_rows
 from jarvise_assist.quick_live.feed import run_feed_pass
 from jarvise_assist.quick_live.guard_core import (
@@ -50,6 +63,385 @@ from jarvise_obs.metrics import observe_job, set_gauge
 logger = logging.getLogger(__name__)
 
 _TIMEOUT: ContextVar[int | None] = ContextVar("quick_guard_read_timeout_s", default=None)
+_WRITE_HEADS = frozenset({"insert", "update", "delete", "replace", "begin", "create", "alter", "drop"})
+# Wake used to notice a stop or a new epoch while a symbol job is still running.
+# The abandon deadline is the inert ``quick_guard_symbol_budget_s``.
+_STOP_SLICE_S = 0.05
+
+
+def _sql_writes(sql: str) -> bool:
+    head = sql.lstrip().split(None, 1)[0].lower() if sql.strip() else ""
+    return head in _WRITE_HEADS
+
+
+def _refuse_foreign(obj: Any, kind: str) -> None:
+    """Raise when ``obj`` is used from a thread other than the one that created it."""
+    owner = getattr(obj, "owner_thread", None)
+    if type(owner) is int and owner != threading.get_ident():
+        raise RuntimeError(f"{kind} used from a thread other than its creator")
+
+
+def _claim_creator(obj: Any, owner: int, kind: str) -> None:
+    current = getattr(obj, "owner_thread", None)
+    if current is None:
+        try:
+            obj.owner_thread = owner
+        except (AttributeError, TypeError):
+            return
+        return
+    if current != owner:
+        raise RuntimeError(f"{kind} used from a thread other than its creator")
+
+
+class LaneFence:
+    """Generation token for one lane.
+
+    A write calls ``begin_write`` and ``end_write`` on the bound permit.
+    ``bump`` and ``stop`` advance the generation and wait until writes that
+    already began have finished. A permit from the previous generation then
+    fails. The supervisor calls ``bump`` only after the old thread missed its
+    join, and ``stop`` when the monitor is shutting down. Callers do not call
+    ``bump`` or ``stop`` from inside a write.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._epoch = 1
+        self._stopped = False
+        self._writers = 0
+
+    def token(self) -> int:
+        with self._cond:
+            return self._epoch
+
+    def allow(self, token: int) -> bool:
+        with self._cond:
+            return (not self._stopped) and token == self._epoch
+
+    def begin_write(self, token: int) -> bool:
+        with self._cond:
+            if self._stopped or token != self._epoch:
+                return False
+            self._writers += 1
+            return True
+
+    def end_write(self) -> None:
+        with self._cond:
+            if self._writers:
+                self._writers -= 1
+            self._cond.notify_all()
+
+    def bump(self) -> int:
+        """Invalidate the current generation. Returns the new token."""
+        with self._cond:
+            self._epoch += 1
+            epoch = self._epoch
+            while self._writers:
+                self._cond.wait()
+            return epoch
+
+    def stop(self) -> None:
+        """Refuse every generation, including the one that was current."""
+        with self._cond:
+            self._stopped = True
+            self._epoch += 1
+            while self._writers:
+                self._cond.wait()
+
+    def bind(self, token: int) -> _BoundGate:
+        return _BoundGate(self, token)
+
+
+class _BoundGate:
+    """Permit for one generation of a ``LaneFence``."""
+
+    def __init__(self, fence: LaneFence, token: int) -> None:
+        self._fence = fence
+        self._token = token
+
+    def allow(self) -> bool:
+        return self._fence.allow(self._token)
+
+    def begin_write(self) -> bool:
+        return self._fence.begin_write(self._token)
+
+    def end_write(self) -> None:
+        self._fence.end_write()
+
+
+class JobPermit:
+    """One symbol job. ``revoke`` drops a late result's writes.
+
+    The parent permit is the lane generation. A revoked job fails even when
+    the lane generation is still current, which is how an abandoned future
+    is kept from writing after its budget.
+    """
+
+    def __init__(self, parent: WritePermit | None) -> None:
+        self._parent = parent
+        self._lock = threading.Lock()
+        self._revoked = False
+        self._held = False
+
+    def revoke(self) -> None:
+        with self._lock:
+            self._revoked = True
+
+    def allow(self) -> bool:
+        with self._lock:
+            if self._revoked:
+                return False
+        return self._parent is None or self._parent.allow()
+
+    def begin_write(self) -> bool:
+        with self._lock:
+            if self._revoked:
+                return False
+            if self._parent is not None and not self._parent.begin_write():
+                return False
+            self._held = True
+            return True
+
+    def end_write(self) -> None:
+        with self._lock:
+            held = self._held
+            self._held = False
+        if held and self._parent is not None:
+            self._parent.end_write()
+
+
+class FencedConnection(sqlite3.Connection):
+    """SQLite connection that refuses a foreign thread and a stale lane generation."""
+
+    gate: WritePermit | None = None
+    owner_thread: int = 0
+
+    def execute(self, sql: str, parameters: Any = ()) -> sqlite3.Cursor:
+        self._check_owner()
+        writing = _sql_writes(sql)
+        if writing and not self._enter():
+            raise sqlite3.OperationalError("lane fenced")
+        try:
+            return super().execute(sql, parameters)
+        finally:
+            if writing:
+                self._leave()
+
+    def executemany(self, sql: str, seq_of_parameters: Any) -> sqlite3.Cursor:
+        self._check_owner()
+        writing = _sql_writes(sql)
+        if writing and not self._enter():
+            raise sqlite3.OperationalError("lane fenced")
+        try:
+            return super().executemany(sql, seq_of_parameters)
+        finally:
+            if writing:
+                self._leave()
+
+    def executescript(self, sql_script: str) -> sqlite3.Cursor:
+        self._check_owner()
+        if not self._enter():
+            raise sqlite3.OperationalError("lane fenced")
+        try:
+            return super().executescript(sql_script)
+        finally:
+            self._leave()
+
+    def commit(self) -> None:
+        self._check_owner()
+        if not self._enter():
+            raise sqlite3.OperationalError("lane fenced")
+        try:
+            super().commit()
+        finally:
+            self._leave()
+
+    def rollback(self) -> None:
+        self._check_owner()
+        super().rollback()
+
+    def _check_owner(self) -> None:
+        _refuse_foreign(self, "connection")
+
+    def _enter(self) -> bool:
+        gate = self.gate
+        if gate is None:
+            return True
+        return gate.begin_write()
+
+    def _leave(self) -> None:
+        gate = self.gate
+        if gate is not None:
+            gate.end_write()
+
+
+def open_owned(path: Path, gate: WritePermit | None) -> sqlite3.Connection:
+    """Open a migrated database on this thread and bind it to ``gate``.
+
+    The connection records the creating thread. A later use from another
+    thread raises. ``gate`` None means a single-threaded caller with no lane.
+    """
+    from jarvise_ingest.db import BUSY_TIMEOUT_MS, migrate
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(
+        str(path),
+        timeout=BUSY_TIMEOUT_MS / 1000.0,
+        factory=FencedConnection,
+    )
+    owned = conn
+    if not isinstance(owned, FencedConnection):
+        conn.close()
+        raise RuntimeError("connection")
+    owned.row_factory = sqlite3.Row
+    owned.gate = gate
+    owned.owner_thread = threading.get_ident()
+    owned.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+    owned.execute("PRAGMA foreign_keys = ON")
+    try:
+        owned.execute("PRAGMA journal_mode = WAL")
+    except sqlite3.OperationalError:
+        pass
+    owned.execute("PRAGMA synchronous = NORMAL")
+    migrate(owned)
+    return owned
+
+
+class _BoundReader:
+    """Reader and its transport stay on the thread that bound them."""
+
+    def __init__(self, inner: Any, owner: int) -> None:
+        self._inner = inner
+        self._owner = owner
+        _stamp_reader(inner, owner)
+
+    def _check(self) -> None:
+        if threading.get_ident() != self._owner:
+            raise RuntimeError("reader used from a thread other than its creator")
+        _refuse_foreign(self._inner, "reader")
+        inner = getattr(self._inner, "_reader", None)
+        if inner is not None:
+            _refuse_foreign(inner, "reader")
+            _refuse_foreign(getattr(inner, "_transport", None), "transport")
+        _refuse_foreign(getattr(self._inner, "_transport", None), "transport")
+
+    def __getattr__(self, name: str) -> Any:
+        self._check()
+        attr = getattr(self._inner, name)
+        if not callable(attr):
+            return attr
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            self._check()
+            return attr(*args, **kwargs)
+
+        return call
+
+
+def _stamp_reader(reader: Any, owner: int) -> None:
+    _claim_creator(reader, owner, "reader")
+    inner = getattr(reader, "_reader", None)
+    if inner is not None and inner is not reader:
+        _claim_creator(inner, owner, "reader")
+        transport = getattr(inner, "_transport", None)
+        if transport is not None:
+            _claim_creator(transport, owner, "transport")
+    transport = getattr(reader, "_transport", None)
+    if transport is not None:
+        _claim_creator(transport, owner, "transport")
+
+
+def _bind_reader(reader: Any) -> _BoundReader:
+    return _BoundReader(reader, threading.get_ident())
+
+
+class LaneWork:
+    """Outstanding symbol futures for one guard-lane generation.
+
+    The cap is ``quick_guard_parallel``. A discarded future stays outstanding
+    until its thread finishes, so a later pass cannot start unbounded work.
+    ``shutdown`` does not wait for a running future. The result of a discarded
+    future is read and ignored.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._executor: ThreadPoolExecutor | None = None
+        self.outstanding: list[Future[Any]] = []
+        self._discarded: set[Future[Any]] = set()
+
+    def submit(self, cap: int, fn: Callable[..., Any], *args: Any) -> Future[Any] | None:
+        limit = cap if cap >= 1 else 1
+        finished = self.reap()
+        with self._lock:
+            if len(self.outstanding) >= limit:
+                future = None
+            else:
+                if self._executor is None:
+                    self._executor = ThreadPoolExecutor(
+                        max_workers=limit,
+                        thread_name_prefix="quick-guard",
+                    )
+                future = self._executor.submit(fn, *args)
+                self.outstanding.append(future)
+        for item in finished:
+            _ignore_future(item)
+        return future
+
+    def discard(self, future: Future[Any]) -> None:
+        with self._lock:
+            self._discarded.add(future)
+        if future.done():
+            self._finish_discarded(future)
+        else:
+            future.add_done_callback(self._finish_discarded)
+
+    def take(self, future: Future[Any]) -> Any:
+        with self._lock:
+            if future in self._discarded:
+                raise RuntimeError("discarded future")
+            if future in self.outstanding:
+                self.outstanding.remove(future)
+        return future.result()
+
+    def reap(self) -> list[Future[Any]]:
+        """Drop finished discarded futures from the cap. Caller ignores their results."""
+        with self._lock:
+            alive: list[Future[Any]] = []
+            finished: list[Future[Any]] = []
+            for future in self.outstanding:
+                if future.done() and future in self._discarded:
+                    self._discarded.discard(future)
+                    finished.append(future)
+                    continue
+                alive.append(future)
+            self.outstanding = alive
+        return finished
+
+    def shutdown(self) -> None:
+        with self._lock:
+            executor = self._executor
+            self._executor = None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    def _finish_discarded(self, future: Future[Any]) -> None:
+        with self._lock:
+            if future not in self._discarded:
+                return
+            self._discarded.discard(future)
+            if future in self.outstanding:
+                self.outstanding.remove(future)
+        _ignore_future(future)
+
+
+def _ignore_future(future: Future[Any]) -> None:
+    try:
+        future.result()
+    except Exception:
+        logger.warning("quick guard abandoned symbol failed")
+
+
 _TERMINAL_ORDER = frozenset({"FILLED", "CANCELED", "EXPIRED", "REJECTED", "FINISHED", "CANCELLED"})
 _QUERY_STATES = ("ACCEPTED_NOT_TERMINAL", "UNKNOWN_HELD")
 
@@ -124,7 +516,34 @@ def write_heartbeat(
     guard_mode: str,
     ok: bool,
 ) -> None:
-    """Upsert one heartbeat. A not-ok pass does not move ``last_ok_ms`` forward."""
+    """Upsert one heartbeat. A not-ok pass does not move ``last_ok_ms`` forward.
+
+    A replaced or stopped lane returns without writing.
+    """
+    if not write_allowed():
+        logger.warning("quick heartbeat fenced")
+        return
+    try:
+        _write_heartbeat_row(conn, worker, now_ms, quick_mode, guard_mode, ok)
+    except sqlite3.OperationalError as exc:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            logger.warning("quick heartbeat rollback failed")
+        if "fenced" in str(exc) or not write_allowed():
+            logger.warning("quick heartbeat fenced")
+            return
+        raise
+
+
+def _write_heartbeat_row(
+    conn: sqlite3.Connection,
+    worker: str,
+    now_ms: int,
+    quick_mode: str,
+    guard_mode: str,
+    ok: bool,
+) -> None:
     previous = conn.execute(
         "SELECT last_ok_ms FROM assist_quick_heartbeat WHERE worker=?",
         (worker,),
@@ -170,12 +589,18 @@ def run_guard_pass(
     clock: Clock | None = None,
     alerter: Alerter | None = None,
     failures: dict[str, int] | None = None,
+    lane_work: LaneWork | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> None:
     """One protection pass. An empty armed set writes the heartbeat and returns.
 
     ``factory`` builds the exchange reader. The default is the read-key reader.
-    Paper venues never call it.
+    Paper venues never call it. Symbol workers return frozen outcomes; this
+    thread is the one that writes events, alerts, and the heartbeat.
     """
+    if not write_allowed():
+        logger.warning("quick guard fenced")
+        return
     started = _now(clock, now_ms)
     alerts = alerter if alerter is not None else Alerter()
     mode = quick_mode_from_env()
@@ -218,6 +643,8 @@ def run_guard_pass(
                 box,
                 factory,
                 started,
+                lane_work=lane_work,
+                should_stop=should_stop,
             )
             unknown += counted
             if failed:
@@ -247,7 +674,14 @@ def run_feed_lane(
     factory: ReaderFactory | None = None,
     alerter: Alerter | None = None,
 ) -> None:
-    """One feed pass through ``run_feed_pass``. Nothing armed means no reader."""
+    """One feed pass through ``run_feed_pass``. Nothing armed means no reader.
+
+    The reader and its transport are bound to this thread. Ledger writes use
+    this connection, which refuses them when the lane generation is stale.
+    """
+    if not write_allowed():
+        logger.warning("quick feed fenced")
+        return
     alerts = alerter if alerter is not None else Alerter()
     mode = quick_mode_from_env()
     started = now_ms
@@ -263,6 +697,7 @@ def run_feed_lane(
             if reader is None:
                 ok = False
                 continue
+            reader = _bind_reader(reader)
             try:
                 result = run_feed_pass(
                     conn,
@@ -344,47 +779,171 @@ def _protect_exchange(
     failures: dict[str, int],
     factory: ReaderFactory | None,
     now_ms: int,
+    *,
+    lane_work: LaneWork | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> tuple[int, bool]:
-    """Read armed symbols. A file database uses a pool; each worker owns its connection."""
+    """Read armed symbols. A file database uses a pool; each worker owns its connection.
+
+    An in-memory database stays on this thread: a second connection would be a
+    different database. That path binds one reader to this thread and does not
+    share it.
+    """
     path = _database_file(conn)
     if path == "":
         reader = _open_reader(venue, conn, account_fp, factory, alerts, now_ms)
         if reader is None:
             return 0, True
+        bound = _bind_reader(reader)
         try:
             outcomes = [
-                _timed_read(conn, reader, venue, account_fp, symbol, settings, clock, now_ms)
-                for symbol in _waved(symbols, settings.wave_size)
+                _timed_read(conn, bound, venue, account_fp, symbol, settings, clock, now_ms)
+                for symbol in symbols
+                if should_stop is None or not should_stop()
             ]
         finally:
-            _close_reader(reader)
+            _close_reader(bound)
         return _apply_outcomes(conn, venue, account_fp, outcomes, settings, alerts, failures, now_ms)
-    pooled: list[_Outcome] = []
-    size = settings.wave_size
-    for offset in range(0, len(symbols), size):
-        wave = symbols[offset : offset + size]
-        with ThreadPoolExecutor(max_workers=len(wave), thread_name_prefix="quick-guard") as pool:
-            futures = [
-                pool.submit(
-                    _symbol_job,
-                    path,
-                    venue,
-                    account_fp,
-                    symbol,
-                    settings,
-                    clock,
-                    factory,
-                    now_ms,
-                )
-                for symbol in wave
-            ]
-            for future in futures:
-                pooled.append(future.result())
+    own_work = lane_work is None
+    work = lane_work if lane_work is not None else LaneWork()
+    try:
+        pooled = _collect_symbols(
+            path,
+            venue,
+            account_fp,
+            symbols,
+            settings,
+            clock,
+            factory,
+            now_ms,
+            work,
+            should_stop,
+        )
+    finally:
+        if own_work:
+            work.shutdown()
     return _apply_outcomes(conn, venue, account_fp, pooled, settings, alerts, failures, now_ms)
+
+
+def _collect_symbols(
+    path: str,
+    venue: str,
+    account_fp: str,
+    symbols: tuple[str, ...],
+    settings: _PassSettings,
+    clock: Clock | None,
+    factory: ReaderFactory | None,
+    now_ms: int,
+    work: LaneWork,
+    should_stop: Callable[[], bool] | None,
+) -> list[_Outcome]:
+    """Submit symbol jobs and keep only results that finish inside the budget.
+
+    The cap is ``quick_guard_parallel``, including jobs already abandoned.
+    A job still running at the budget, or after ``should_stop``, is revoked
+    and its return value is ignored. This thread writes nothing.
+    """
+    parent = current_write_gate()
+    cap = settings.sla.parallel if settings.sla.parallel >= 1 else 1
+    outcomes: list[_Outcome] = []
+    size = settings.wave_size if settings.wave_size >= 1 else 1
+    budget_s = float(settings.symbol_budget_s)
+    for offset in range(0, len(symbols), size):
+        if _halted(should_stop):
+            break
+        batch: list[tuple[Future[Any], JobPermit]] = []
+        for symbol in symbols[offset : offset + size]:
+            if _halted(should_stop):
+                _abandon_batch(work, batch)
+                return outcomes
+            permit = JobPermit(parent)
+            future = work.submit(
+                cap,
+                _symbol_job,
+                path,
+                permit,
+                venue,
+                account_fp,
+                symbol,
+                settings,
+                clock,
+                factory,
+                now_ms,
+            )
+            if future is None:
+                logger.warning("quick guard outstanding cap")
+                continue
+            batch.append((future, permit))
+        got, halted = _await_batch(work, batch, budget_s, should_stop)
+        outcomes.extend(got)
+        if halted:
+            break
+    return outcomes
+
+
+def _halted(should_stop: Callable[[], bool] | None) -> bool:
+    return should_stop is not None and should_stop()
+
+
+def _abandon(work: LaneWork, future: Future[Any], permit: JobPermit) -> None:
+    permit.revoke()
+    work.discard(future)
+    logger.warning("quick guard symbol abandoned")
+
+
+def _abandon_batch(work: LaneWork, batch: Sequence[tuple[Future[Any], JobPermit]]) -> None:
+    for future, permit in batch:
+        _abandon(work, future, permit)
+
+
+def _await_batch(
+    work: LaneWork,
+    batch: Sequence[tuple[Future[Any], JobPermit]],
+    budget_s: float,
+    should_stop: Callable[[], bool] | None,
+) -> tuple[list[_Outcome], bool]:
+    pending = {future: permit for future, permit in batch}
+    deadlines = {future: time.monotonic() + budget_s for future, _permit in batch}
+    outcomes: list[_Outcome] = []
+    while pending:
+        if _halted(should_stop):
+            _abandon_batch(work, list(pending.items()))
+            return outcomes, True
+        now = time.monotonic()
+        expired = [future for future in pending if now >= deadlines[future] or not pending[future].allow()]
+        for future in expired:
+            _abandon(work, future, pending.pop(future))
+        if not pending:
+            break
+        soonest = min(deadlines[future] for future in pending)
+        slice_s = min(_STOP_SLICE_S, max(0.0, soonest - time.monotonic()))
+        done, _waiting = wait(set(pending), timeout=slice_s, return_when=FIRST_COMPLETED)
+        for future in done:
+            permit = pending.pop(future)
+            outcome = _finished_outcome(work, future, permit)
+            if outcome is not None:
+                outcomes.append(outcome)
+    return outcomes, False
+
+
+def _finished_outcome(work: LaneWork, future: Future[Any], permit: JobPermit) -> _Outcome | None:
+    if not permit.allow():
+        _abandon(work, future, permit)
+        return None
+    try:
+        outcome = work.take(future)
+    except Exception:
+        logger.warning("quick guard symbol failed")
+        return None
+    if not permit.allow() or not isinstance(outcome, _Outcome):
+        logger.warning("quick guard symbol fenced")
+        return None
+    return outcome
 
 
 def _symbol_job(
     path: str,
+    permit: JobPermit,
     venue: str,
     account_fp: str,
     symbol: str,
@@ -393,11 +952,11 @@ def _symbol_job(
     factory: ReaderFactory | None,
     now_ms: int,
 ) -> _Outcome:
-    """One symbol on a worker thread. The connection is opened and closed here."""
-    from jarvise_ingest.db import open_db
-
-    conn = open_db(Path(path))
+    """One symbol on a worker thread. The connection, reader, and transport are created here."""
+    ctx = push_write_gate(permit)
+    conn: sqlite3.Connection | None = None
     try:
+        conn = open_owned(Path(path), permit)
         _apply_busy(conn, settings.busy_ms)
         build = factory if factory is not None else default_reader_factory
         try:
@@ -407,15 +966,18 @@ def _symbol_job(
         if reader is None:
             kind = reason if reason in {"credential_mismatch", "reader_unavailable"} else "reader_unavailable"
             return _Outcome(symbol, (), 0, True, (), kind)
+        bound = _bind_reader(reader)
         try:
-            return _timed_read(conn, reader, venue, account_fp, symbol, settings, clock, now_ms)
+            return _timed_read(conn, bound, venue, account_fp, symbol, settings, clock, now_ms)
         finally:
-            _close_reader(reader)
+            _close_reader(bound)
     except Exception:
         logger.warning("quick guard symbol failed")
         return _Outcome(symbol, (), 0, True, (), None)
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
+        pop_write_gate(ctx)
 
 
 def _timed_read(
@@ -459,6 +1021,9 @@ def _apply_outcomes(
     failed = False
     told: set[str] = set()
     for outcome in outcomes:
+        if not write_allowed():
+            logger.warning("quick guard fenced")
+            return unknown, failed
         ended = now_ms if outcome.latency_ms == 0 else now_ms + outcome.latency_ms
         unknown += outcome.unknown
         if outcome.credential is not None:
@@ -856,6 +1421,9 @@ def _record(
     now_ms: int,
     latency_ms: int,
 ) -> None:
+    if not write_allowed():
+        logger.warning("quick guard event fenced")
+        return
     interesting = [item for item in actions if item.kind != RESUME]
     if not interesting:
         return
@@ -875,7 +1443,10 @@ def _record(
                 intent_id=head.intent_id,
                 detail=detail,
             )
-    except (sqlite3.Error, ValueError):
+    except (sqlite3.Error, ValueError) as exc:
+        if "fenced" in str(exc) or not write_allowed():
+            logger.warning("quick guard event fenced")
+            return
         logger.warning("quick guard event failed")
 
 
