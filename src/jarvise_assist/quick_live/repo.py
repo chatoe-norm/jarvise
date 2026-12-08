@@ -957,6 +957,36 @@ def leg_send_allowed(
     )
 
 
+_FLAT_LEGS = frozenset({"sl", "tp1", "tp2", "close", "trim"})
+
+
+def _generation_flat(
+    conn: sqlite3.Connection,
+    *,
+    venue: str,
+    account_fp: str,
+    intent_id: str,
+    leg: str,
+    now_ms: int,
+) -> bool:
+    """True when a protective or close leg must not run on a flat generation.
+
+    Cancel, entry, and limit are never refused here. ``generation_closed``
+    still wins when both match. The phase is only as fresh as the stored
+    facts: a flat the feed has not ingested still projects OPEN, so this gate
+    allows the leg. ``now_ms`` is the plan TTL clock.
+    """
+    if leg not in _FLAT_LEGS:
+        return False
+    from jarvise_assist.quick_live.ledger import project
+
+    view = project(conn, venue, account_fp, None, now_ms=now_ms)
+    for item in view.intents:
+        if item.intent_id == intent_id:
+            return item.phase == "FLAT"
+    return False
+
+
 def record_attempt(
     conn: sqlite3.Connection,
     spec: AttemptSpec,
@@ -995,10 +1025,19 @@ def record_attempt(
             mono = _read_clock(now_mono_ms, "now_mono_ms")
             from jarvise_assist.quick_live.ledger import generation_closed, plan_expired
 
-            if plan_expired(conn, scoped.intent_id, now_ms=wall):
-                return RecordResult(False, "plan_expired", scoped.attempt_id)
             if generation_closed(conn, scoped.intent_id):
                 return RecordResult(False, "generation_closed", scoped.attempt_id)
+            if _generation_flat(
+                conn,
+                venue=scoped.venue,
+                account_fp=scoped.account_fp,
+                intent_id=scoped.intent_id,
+                leg=scoped.leg,
+                now_ms=wall,
+            ):
+                return RecordResult(False, "generation_flat", scoped.attempt_id)
+            if plan_expired(conn, scoped.intent_id, now_ms=wall):
+                return RecordResult(False, "plan_expired", scoped.attempt_id)
             if _attempt_exists(conn, scoped.attempt_id):
                 return RecordResult(False, "stale_attempt", scoped.attempt_id)
             row = _lease_row(conn, scoped.venue, scoped.account_fp, scoped.symbol)
@@ -1615,6 +1654,15 @@ def consume_planned(
 
             if generation_closed(conn, str(row["intent_id"])):
                 return PlannedFlip(False, "generation_closed")
+            if _generation_flat(
+                conn,
+                venue=str(row["venue"]),
+                account_fp=str(row["account_fp"]),
+                intent_id=str(row["intent_id"]),
+                leg=str(row["leg"]),
+                now_ms=wall,
+            ):
+                return PlannedFlip(False, "generation_flat")
             leg = str(row["leg"])
             decision = decide_leg_send(
                 _leg_states(conn, str(row["venue"]), str(row["account_fp"]), str(row["symbol"]), leg),
@@ -2044,7 +2092,9 @@ def _recheck(
     """``None`` when the signed attempt may be sent. Otherwise the refusal reason.
 
     A permanently closed generation refuses every leg, including cancel and a
-    risk-reducing leg, before the sender runs. The attempt is aborted.
+    risk-reducing leg, before the sender runs. The attempt is aborted. A flat
+    generation aborts a protective or close leg the same way, with reason
+    ``generation_flat``. Cancel is not that gate.
     """
     with _quick_tx(conn, settings):
         wall = _read_clock(now_wall_ms, "now_wall_ms")
@@ -2054,6 +2104,15 @@ def _recheck(
         reason: str | None = None
         if generation_closed(conn, spec.intent_id):
             reason = "generation_closed"
+        elif _generation_flat(
+            conn,
+            venue=spec.venue,
+            account_fp=spec.account_fp,
+            intent_id=spec.intent_id,
+            leg=spec.leg,
+            now_ms=wall,
+        ):
+            reason = "generation_flat"
         row = _lease_row(conn, spec.venue, spec.account_fp, spec.symbol)
         if reason is None:
             reason = _holder_epoch_reason(row, spec.holder, spec.epoch, wall)
@@ -2063,7 +2122,7 @@ def _recheck(
             return None
         # This worker has not sent. Takeover may already have marked the row
         # UNKNOWN_HELD; abort that too so the symbol is not stuck.
-        reported = "generation_closed" if reason == "generation_closed" else "fence"
+        reported = reason if reason in {"generation_closed", "generation_flat"} else "fence"
         aborted = conn.execute(
             """
             UPDATE assist_quick_attempt
