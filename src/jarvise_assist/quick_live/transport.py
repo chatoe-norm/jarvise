@@ -1309,3 +1309,8 @@ def _wall_clock() -> int:
 
 def _mono_clock() -> int:
     return int(time.monotonic() * _MS_PER_S)
+
+
+def open_telegram_client(timeout_s: float) -> httpx.Client:
+    """One client for a Telegram send. The caller closes it."""
+    return httpx.Client(timeout=timeout_s)

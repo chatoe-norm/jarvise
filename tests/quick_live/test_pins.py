@@ -194,6 +194,42 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "quick_equity_sample_interval_s",
         "quick_feed_stale_mult",
         "quick_alert_fail_passes",
+        "quick_guard_interval_s",
+        "quick_guard_interval_max_s",
+        "quick_trades_max_pages",
+        "quick_trades_page_limit",
+        "quick_id_resolve_budget_s",
+        "quick_guard_stretch_mult",
+        "quick_guard_grace_s",
+        "quick_guard_symbol_budget_s",
+        "quick_guard_read_timeout_s",
+        "quick_guard_parallel",
+        "quick_guard_pass_reserve",
+        "quick_restore_max_parallel",
+        "quick_reread_budget_s",
+        "quick_protect_write_budget_s",
+        "quick_verify_reads",
+        "quick_verify_gap_ms",
+        "quick_dispatch_horizon_s",
+        "quick_sla_detect_s",
+        "quick_sla_restore_s",
+        "quick_sla_crash_s",
+        "quick_hb_miss_mult",
+        "quick_watchdog_poll_s",
+        "quick_alert_repeat_min",
+        "quick_alert_queue_max",
+        "quick_last_price_max_age_ms",
+        "quick_unarmed_alert_on",
+        "quick_guard_accept_owner_stop",
+        "quick_guard_accept_owner_trigger",
+        "quick_guard_accept_price_protect",
+        "quick_monitor_restart_backoff_s",
+        "quick_monitor_restart_alert_after",
+        "quick_monitor_healthy_passes_reset",
+        "quick_monitor_restart_backoff_max_s",
+        "quick_alert_flush_max",
+        "quick_alert_send_timeout_s",
+        "quick_guard_incomplete_grace_passes",
     ]
     entry = INERT_REGISTRY[0]
     assert entry.alias == "dbbusy"
@@ -341,9 +377,13 @@ _WATCH_SWEEP_IMPORT = """from jarvise_assist.quick_live.main_sweep import (
 )"""
 
 
+_JOBS_MONITOR_IMPORT = "from jarvise_assist.quick_live.monitor import start_quick_monitor"
+
+
 def test_existing_src_does_not_import_quick_live() -> None:
     root = Path(__file__).resolve().parents[2] / "src"
     allowed = root / "jarvise" / "cli.py"
+    jobs = root / "jarvise" / "jobs.py"
     sweep_imports = {
         root / "jarvise_assist" / "execute.py": _EXECUTE_SWEEP_IMPORT,
         root / "jarvise_assist" / "watch.py": _WATCH_SWEEP_IMPORT,
@@ -356,6 +396,13 @@ def test_existing_src_does_not_import_quick_live() -> None:
             assert text.count("jarvise_assist.quick_live") == 1
             assert "from jarvise_assist.quick_live.cli import register_quick_account" in text
             assert "quick_live.repo" not in text
+            continue
+        if path == jobs:
+            assert text.count("jarvise_assist.quick_live") == 1, path
+            assert _JOBS_MONITOR_IMPORT in text, path
+            assert text.count("start_quick_monitor()") == 1, path
+            assert "quick_live.repo" not in text, path
+            assert "quick_live.ledger" not in text, path
             continue
         if path in sweep_imports:
             assert text.count("jarvise_assist.quick_live") == 1, path

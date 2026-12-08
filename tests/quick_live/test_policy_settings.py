@@ -40,14 +40,50 @@ _DEFAULT_GROUPS = "crypto=ADAUSDT,BNBUSDT,BTCUSDT,DOGEUSDT,ETHUSDT,SOLUSDT,XRPUS
 
 def test_policy_keys_are_appended_in_order() -> None:
     keys = [entry.key for entry in INERT_REGISTRY]
-    feed = (
+    tail = (
         "quick_feed_interval_s",
         "quick_equity_sample_interval_s",
         "quick_feed_stale_mult",
         "quick_alert_fail_passes",
+        "quick_guard_interval_s",
+        "quick_guard_interval_max_s",
+        "quick_trades_max_pages",
+        "quick_trades_page_limit",
+        "quick_id_resolve_budget_s",
+        "quick_guard_stretch_mult",
+        "quick_guard_grace_s",
+        "quick_guard_symbol_budget_s",
+        "quick_guard_read_timeout_s",
+        "quick_guard_parallel",
+        "quick_guard_pass_reserve",
+        "quick_restore_max_parallel",
+        "quick_reread_budget_s",
+        "quick_protect_write_budget_s",
+        "quick_verify_reads",
+        "quick_verify_gap_ms",
+        "quick_dispatch_horizon_s",
+        "quick_sla_detect_s",
+        "quick_sla_restore_s",
+        "quick_sla_crash_s",
+        "quick_hb_miss_mult",
+        "quick_watchdog_poll_s",
+        "quick_alert_repeat_min",
+        "quick_alert_queue_max",
+        "quick_last_price_max_age_ms",
+        "quick_unarmed_alert_on",
+        "quick_guard_accept_owner_stop",
+        "quick_guard_accept_owner_trigger",
+        "quick_guard_accept_price_protect",
+        "quick_monitor_restart_backoff_s",
+        "quick_monitor_restart_alert_after",
+        "quick_monitor_healthy_passes_reset",
+        "quick_monitor_restart_backoff_max_s",
+        "quick_alert_flush_max",
+        "quick_alert_send_timeout_s",
+        "quick_guard_incomplete_grace_passes",
     )
-    assert keys[-len(POLICY_KEYS) - len(feed) : -len(feed)] == list(POLICY_KEYS)
-    assert tuple(keys[-len(feed) :]) == feed
+    assert keys[-len(POLICY_KEYS) - len(tail) : -len(tail)] == list(POLICY_KEYS)
+    assert tuple(keys[-len(tail) :]) == tail
     assert INVARIANT_KEYS == (
         "quick_day_loss_cap_r",
         "quick_day_loss_cap_pct",
