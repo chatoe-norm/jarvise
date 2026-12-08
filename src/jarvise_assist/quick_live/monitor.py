@@ -1,9 +1,10 @@
 """Alert-only Quick supervisor. One daemon thread, three lanes. No orders.
 
 ``start_quick_monitor`` is what ``jobs.main`` calls. ``JARVISE_QUICK_GUARD=off``
-returns without a thread, a feed pass, a spread sample, or a heartbeat. ``on``
-runs as ``alert`` and logs once. The ``sample`` lane (PR-4a-3) makes no
-request while ``quick_spread_sampling_on`` is off (the default). Each lane opens its own SQLite connection and its own epoch.
+returns without a thread, a feed pass, a spread sample, or a heartbeat.
+``on`` runs as ``alert`` and logs once. The ``sample`` lane (PR-4a-3) makes
+no request while ``quick_spread_sampling_on`` is off (the default). Each
+lane opens its own SQLite connection and its own epoch.
 Replacing a lane joins it for ``quick_monitor_restart_backoff_s``. If that
 thread is still running, the old epoch is bumped so its later writes fail,
 and only then does the new lane start.

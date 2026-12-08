@@ -101,6 +101,7 @@ def test_no_closed_bar_is_stale() -> None:
         lambda row: row.__setitem__(4, 101.0),
         lambda row: row.__setitem__(2, "98"),
         lambda row: row.__setitem__(5, "-1"),
+        lambda row: row.__setitem__(3, "0"),
         lambda row: row.__delitem__(slice(5, None)),
     ],
 )
@@ -192,3 +193,11 @@ def test_candles_has_no_production_caller() -> None:
         if path.name != "candles.py" and "quick_live.candles" in path.read_text(encoding="utf-8")
     ]
     assert users == []
+
+
+def test_zero_volume_bar_is_kept() -> None:
+    step = INTERVAL_MS["1m"]
+    body = series(step, 3)
+    body[1][5] = "0"
+    out = closed_candles(body, "1m", server_now_ms=BASE + 10 * step, settings=SETTINGS)
+    assert out.status != "error" and len(out.bars) == 3

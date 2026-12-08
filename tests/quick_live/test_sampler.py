@@ -119,7 +119,10 @@ def test_on_cycle_reads_three_live_public_paths_and_writes_universe_rows(tmp_pat
     conn = connect(tmp_path)
     try:
         _turn_on(conn)
-        out = run_sample_lane(conn, now_ms=NOW, clock=lambda: NOW, client_factory=exchange.factory)
+        ticks = iter([10.0, 10.075])
+        out = run_sample_lane(
+            conn, now_ms=NOW, clock=lambda: NOW, client_factory=exchange.factory, mono=lambda: next(ticks)
+        )
         assert out.status == "ok" and out.rows == 8 and out.errors == 0
         assert [r.url.path for r in exchange.requests] == [
             "/fapi/v1/ticker/bookTicker",
@@ -138,7 +141,8 @@ def test_on_cycle_reads_three_live_public_paths_and_writes_universe_rows(tmp_pat
         first = rows[0]
         assert (first["bid"], first["ask"], first["spread_bps"]) == ("100", "100.02", "1.9998")
         assert (first["mark"], first["last"], first["mark_last_dev_pct"]) == ("100.01", "100", "0.01")
-        assert first["quote_age_ms"] == 50
+        # Fetch age from the bookTicker send, not the book's own last-change time.
+        assert first["quote_age_ms"] == 75
         assert first["ts_ms"] == NOW
     finally:
         conn.close()
@@ -515,3 +519,144 @@ def test_worker_failure_and_budget_write_nothing(tmp_path: Path) -> None:
         assert _samples(check) == []
     finally:
         check.close()
+
+
+def test_parse_raise_is_parse_failed_not_a_crash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    exchange = Exchange()
+    conn = connect(tmp_path)
+    try:
+        _turn_on(conn)
+
+        def boom(*_a: object, **_k: object) -> object:
+            raise ArithmeticError("absurd")
+
+        monkeypatch.setattr(sampler_mod, "parse_quotes", boom)
+        out = run_sample_lane(conn, now_ms=NOW, clock=lambda: NOW, client_factory=exchange.factory)
+        assert out.status == "parse_failed"
+        assert _samples(conn) == []
+    finally:
+        conn.close()
+
+
+def test_absurd_book_values_do_not_crash_the_lane(tmp_path: Path) -> None:
+    exchange = Exchange()
+    original = exchange.handler
+
+    def absurd(request: httpx.Request) -> httpx.Response:
+        response = original(request)
+        if request.url.path == "/fapi/v1/premiumIndex":
+            rows = response.json()
+            for row in rows:
+                row["markPrice"] = "9E+999999"
+            return httpx.Response(200, json=rows)
+        if request.url.path == "/fapi/v1/ticker/price":
+            rows = response.json()
+            for row in rows:
+                row["price"] = "1E-999999"
+            return httpx.Response(200, json=rows)
+        return response
+
+    exchange.handler = absurd  # type: ignore[method-assign]
+    conn = connect(tmp_path)
+    try:
+        _turn_on(conn)
+        out = run_sample_lane(conn, now_ms=NOW, clock=lambda: NOW, client_factory=exchange.factory)
+        assert out.status in {"ok", "parse_failed"}
+    finally:
+        conn.close()
+
+
+def test_zero_valid_rows_is_parse_failed(tmp_path: Path) -> None:
+    exchange = Exchange()
+    exchange.extra = ()
+    original = exchange.handler
+
+    def crossed(request: httpx.Request) -> httpx.Response:
+        response = original(request)
+        if request.url.path == "/fapi/v1/ticker/bookTicker":
+            rows = response.json()
+            for row in rows:
+                row["askPrice"] = "1"
+            return httpx.Response(200, json=rows)
+        return response
+
+    exchange.handler = crossed  # type: ignore[method-assign]
+    conn = connect(tmp_path)
+    try:
+        _turn_on(conn)
+        out = run_sample_lane(conn, now_ms=NOW, clock=lambda: NOW, client_factory=exchange.factory)
+        assert out.status == "parse_failed" and out.errors >= 8
+        assert _samples(conn) == []
+    finally:
+        conn.close()
+
+
+def test_prune_runs_per_symbol(tmp_path: Path) -> None:
+    conn = connect(tmp_path)
+    try:
+        for symbol in ("BTCUSDT", "ETHUSDT", "PAXGUSDT"):
+            for ts in (NOW - 40 * DAY, NOW - DAY):
+                conn.execute(
+                    "INSERT INTO assist_quick_spread_sample (ts_ms, venue, symbol, source) VALUES (?,?,?,?)",
+                    (ts, "live", symbol, "interval"),
+                )
+        conn.commit()
+        assert prune_samples(conn, now_ms=NOW, retention_days=30) == 3
+        left = conn.execute("SELECT symbol, ts_ms FROM assist_quick_spread_sample ORDER BY symbol").fetchall()
+        assert [(r["symbol"], r["ts_ms"]) for r in left] == [
+            ("BTCUSDT", NOW - DAY),
+            ("ETHUSDT", NOW - DAY),
+            ("PAXGUSDT", NOW - DAY),
+        ]
+        plan = " ".join(
+            str(row[-1])
+            for row in conn.execute(
+                "EXPLAIN QUERY PLAN DELETE FROM assist_quick_spread_sample WHERE symbol = ? AND ts_ms < ?",
+                ("BTCUSDT", NOW),
+            )
+        )
+        assert "USING" in plan and "INDEX" in plan
+    finally:
+        conn.close()
+
+
+def test_worker_does_not_migrate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import jarvise_ingest.db as ingest_db
+
+    db = tmp_path / "w.db"
+    connect(tmp_path, "w.db").close()
+
+    def no_migrate(*_a: object, **_k: object) -> None:
+        raise AssertionError("confirm worker ran migrate")
+
+    monkeypatch.setattr(ingest_db, "migrate", no_migrate)
+    monkeypatch.setattr(ingest_db, "open_db", no_migrate)
+    exchange = Exchange()
+    out = confirm_sample_worker(
+        db, "BTCUSDT", budget_ms=1000, max_age_ms=3000, client_factory=exchange.factory
+    )
+    assert out.status == "ok"
+    monkeypatch.undo()
+    check = connect(tmp_path, "w.db")
+    try:
+        assert [r["source"] for r in _samples(check)] == ["confirm"]
+    finally:
+        check.close()
+
+
+def test_spawn_that_ran_work_then_raised_releases_once(tmp_path: Path) -> None:
+    conn = connect(tmp_path)
+    try:
+        _turn_on(conn)
+
+        def run_then_raise(work: Callable[[], None]) -> None:
+            work()
+            raise RuntimeError("after start")
+
+        assert schedule_confirm_sample(conn, {"symbol": "BTCUSDT"}, spawn=run_then_raise) is False
+        # Released exactly once: one acquire works, a second is refused, no over-release error.
+        assert sampler_mod._CONFIRM_SLOT.acquire(blocking=False) is True
+        assert sampler_mod._CONFIRM_SLOT.acquire(blocking=False) is False
+        sampler_mod._CONFIRM_SLOT.release()
+    finally:
+        conn.close()

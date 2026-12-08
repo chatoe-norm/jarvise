@@ -10,15 +10,21 @@ and no timestamp, whatever the Quick execute mode is. Rows carry
 venue, so a 418/429 here holds later live reads too (same IP).
 
 Interval cycle: one all-symbols ``bookTicker``, ``premiumIndex`` and
-``ticker/price`` GET, one row per Quick-universe symbol, then a prune of this
-table's rows older than ``quick_spread_retention_days``. A read or database
-failure is logged and counted; the lane keeps running.
+``ticker/price`` GET, one row per Quick-universe symbol, then a per-symbol
+prune of this table's rows older than ``quick_spread_retention_days``. A
+read, parse or database failure is logged and counted; the lane keeps
+running. ``quote_age_ms`` is the fetch age: local monotonic ms from sending
+the ``bookTicker`` request to recording the row. A rate hold skips the
+cycle without a request; the lane does not stretch its interval.
 
 Confirm hook (D11): ``schedule_confirm_sample`` starts one background daemon
 thread and returns at once, so the confirm path never waits on the
 exchange. The worker opens its own connection and client, makes the three
-one-symbol reads within ``quick_confirm_sample_budget_ms`` and writes one
-``source='confirm'`` row. At most one worker runs; a second confirm while
+one-symbol reads and writes one ``source='confirm'`` row. The worker opens
+SQLite without running migrations. ``quick_confirm_sample_budget_ms`` bounds
+the result: a sample that ends after it is dropped. It does not bound the
+thread: each read keeps the transport's per-phase timeout of the budget
+rounded up to whole seconds. At most one worker runs; a second confirm while
 one runs is dropped and counted. Nothing here raises into the caller.
 """
 
@@ -85,9 +91,11 @@ def run_sample_lane(
     now_ms: int,
     clock: ClockFn | None = None,
     client_factory: ClientFactory | None = None,
+    mono: MonoFn | None = None,
 ) -> SampleOutcome:
     """One interval cycle. Off returns before any client is built."""
     wall = clock if clock is not None else _wall_ms
+    monotonic = mono if mono is not None else time.monotonic
     if not sampling_on(conn):
         set_gauge("jarvise_quick_spread_sampling_on", 0.0)
         return SampleOutcome("off")
@@ -99,6 +107,7 @@ def run_sample_lane(
         logger.warning("quick spread sample settings failed: %s", type(exc).__name__)
         inc_counter("jarvise_quick_spread_sample_total", result="setting_failed")
         return SampleOutcome("setting_failed")
+    started = monotonic()
     try:
         bodies = _read_three(conn, (), client_factory=client_factory, timeout_s=None, deadline=None)
     except Exception as exc:
@@ -109,9 +118,22 @@ def run_sample_lane(
         inc_counter("jarvise_quick_spread_sample_total", result="read_failed")
         return SampleOutcome("read_failed")
     stamp = wall()
-    batch = parse_quotes(*bodies, now_ms=stamp, max_age_ms=max_age_ms, universe=QUICK_UNIVERSE)
+    try:
+        batch = parse_quotes(
+            *bodies,
+            age_ms=_age_ms(started, monotonic()),
+            max_age_ms=max_age_ms,
+            universe=QUICK_UNIVERSE,
+        )
+    except Exception as exc:
+        logger.warning("quick spread sample parse failed: %s", type(exc).__name__)
+        inc_counter("jarvise_quick_spread_sample_total", result="parse_failed")
+        return SampleOutcome("parse_failed")
     if batch.errors:
         inc_counter("jarvise_quick_spread_parse_errors_total", amount=float(batch.errors))
+    if not batch.quotes:
+        inc_counter("jarvise_quick_spread_sample_total", result="parse_failed")
+        return SampleOutcome("parse_failed", errors=batch.errors)
     try:
         written = insert_samples(conn, batch.quotes, ts_ms=stamp, source="interval")
         pruned = prune_samples(conn, now_ms=stamp, retention_days=retention_days)
@@ -166,11 +188,21 @@ def insert_samples(
 
 
 def prune_samples(conn: sqlite3.Connection, *, now_ms: int, retention_days: int) -> int:
-    """Delete this table's rows older than the retention window. Nothing else."""
+    """Delete this table's rows older than the retention window. Nothing else.
+
+    One delete per symbol so the ``(symbol, ts_ms)`` index bounds each scan.
+    """
     cutoff = now_ms - retention_days * _DAY_MS
-    cursor = conn.execute("DELETE FROM assist_quick_spread_sample WHERE ts_ms < ?", (cutoff,))
+    symbols = [str(row[0]) for row in conn.execute("SELECT DISTINCT symbol FROM assist_quick_spread_sample")]
+    removed = 0
+    for symbol in symbols:
+        cursor = conn.execute(
+            "DELETE FROM assist_quick_spread_sample WHERE symbol = ? AND ts_ms < ?",
+            (symbol, cutoff),
+        )
+        removed += int(cursor.rowcount or 0)
     conn.commit()
-    return int(cursor.rowcount or 0)
+    return removed
 
 
 def schedule_confirm_sample(
@@ -199,9 +231,11 @@ def schedule_confirm_sample(
         if not _CONFIRM_SLOT.acquire(blocking=False):
             inc_counter("jarvise_quick_confirm_sample_total", result="busy")
             return False
+        started = [False]
         try:
 
             def work() -> None:
+                started[0] = True
                 try:
                     confirm_sample_worker(
                         path,
@@ -215,7 +249,8 @@ def schedule_confirm_sample(
 
             (spawn if spawn is not None else _spawn_daemon)(work)
         except BaseException:
-            _CONFIRM_SLOT.release()
+            if not started[0]:
+                _CONFIRM_SLOT.release()
             raise
         return True
     except Exception as exc:
@@ -238,11 +273,13 @@ def confirm_sample_worker(
     monotonic = mono if mono is not None else time.monotonic
     conn: sqlite3.Connection | None = None
     try:
-        from jarvise_ingest.db import open_db
+        from jarvise_ingest.db import connect
 
         started = monotonic()
         deadline = started + budget_ms / _MS
-        conn = open_db(path)
+        # No migrate: the confirm connection already migrated this file, and a
+        # migrate here would run DDL next to the confirm's own transaction.
+        conn = connect(path)
         timeout_s = max(1, math.ceil(budget_ms / _MS))
         bodies = _read_three(
             conn,
@@ -255,7 +292,12 @@ def confirm_sample_worker(
             inc_counter("jarvise_quick_confirm_sample_total", result="over_budget")
             return SampleOutcome("read_failed")
         stamp = wall()
-        batch = parse_quotes(*bodies, now_ms=stamp, max_age_ms=max_age_ms, universe=(symbol,))
+        batch = parse_quotes(
+            *bodies,
+            age_ms=_age_ms(started, monotonic()),
+            max_age_ms=max_age_ms,
+            universe=(symbol,),
+        )
         written = insert_samples(conn, batch.quotes, ts_ms=stamp, source="confirm")
         inc_counter("jarvise_quick_confirm_sample_total", result="ok" if written else "parse_failed")
         return SampleOutcome("ok", rows=written, errors=batch.errors)
@@ -335,6 +377,10 @@ def _rollback(conn: sqlite3.Connection) -> None:
 def _spawn_daemon(work: Callable[[], None]) -> None:
     thread = threading.Thread(target=work, name="quick-confirm-sample", daemon=True)
     thread.start()
+
+
+def _age_ms(started: float, now: float) -> int:
+    return max(0, round((now - started) * _MS))
 
 
 def _wall_ms() -> int:

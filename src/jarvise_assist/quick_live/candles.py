@@ -152,14 +152,15 @@ def _bar(row: Any, step: int) -> Bar | None:
     if open_ms < 0 or close_ms != open_ms + step - 1:
         return None
     prices: list[Decimal] = []
-    for raw in row[1:6]:
+    for index, raw in enumerate(row[1:6]):
         if type(raw) is not str:
             return None
         try:
             value = Decimal(raw)
         except InvalidOperation:
             return None
-        if not value.is_finite() or value < 0:
+        # OHLC must be positive; volume may be zero.
+        if not value.is_finite() or value < 0 or (index < 4 and value == 0):
             return None
         prices.append(value)
     open_p, high, low, close, volume = prices

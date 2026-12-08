@@ -47,7 +47,7 @@ def test_universe_is_the_seven_majors_and_paxg() -> None:
 def test_all_symbol_bodies_give_one_quote_per_universe_symbol() -> None:
     book, premium, price = bodies()
     book.append({"symbol": "LTCUSDT", "bidPrice": "1", "askPrice": "1.1", "time": NOW})
-    batch = parse_quotes(book, premium, price, now_ms=NOW, max_age_ms=3000)
+    batch = parse_quotes(book, premium, price, age_ms=100, max_age_ms=3000)
     assert batch.errors == 0
     assert tuple(q.symbol for q in batch.quotes) == QUICK_UNIVERSE
     quote = batch.quotes[0]
@@ -61,26 +61,69 @@ def test_all_symbol_bodies_give_one_quote_per_universe_symbol() -> None:
 
 def test_single_symbol_objects_parse() -> None:
     book, premium, price = bodies(("ETHUSDT",))
-    batch = parse_quotes(book[0], premium[0], price[0], now_ms=NOW, max_age_ms=3000, universe=("ETHUSDT",))
+    batch = parse_quotes(book[0], premium[0], price[0], age_ms=10, max_age_ms=3000, universe=("ETHUSDT",))
     assert [q.symbol for q in batch.quotes] == ["ETHUSDT"]
     assert batch.errors == 0
 
 
 def test_stale_quote_is_flagged_not_dropped() -> None:
-    book, premium, price = bodies(time_ms=NOW - 5000)
-    batch = parse_quotes(book, premium, price, now_ms=NOW, max_age_ms=3000)
+    book, premium, price = bodies()
+    batch = parse_quotes(book, premium, price, age_ms=5000, max_age_ms=3000)
     assert len(batch.quotes) == 8
     assert all(q.stale and q.quote_age_ms == 5000 for q in batch.quotes)
 
 
-def test_unknown_time_is_stale_and_future_time_is_age_zero() -> None:
-    book, premium, price = bodies(("BTCUSDT", "ETHUSDT"))
+def test_age_is_the_fetch_age_not_the_book_update_time() -> None:
+    # A quiet book whose last change was an hour ago is still a current quote.
+    book, premium, price = bodies(time_ms=NOW - 3_600_000)
+    batch = parse_quotes(book, premium, price, age_ms=40, max_age_ms=3000)
+    assert all(q.quote_age_ms == 40 and not q.stale for q in batch.quotes)
     del book[0]["time"]
-    book[1]["time"] = NOW + 500
-    batch = parse_quotes(book, premium, price, now_ms=NOW, max_age_ms=3000, universe=("BTCUSDT", "ETHUSDT"))
-    by = {q.symbol: q for q in batch.quotes}
-    assert by["BTCUSDT"].quote_age_ms is None and by["BTCUSDT"].stale is True
-    assert by["ETHUSDT"].quote_age_ms == 0 and by["ETHUSDT"].stale is False
+    assert len(parse_quotes(book, premium, price, age_ms=40, max_age_ms=3000).quotes) == 8
+
+
+def test_unknown_age_is_stale_and_negative_age_is_zero() -> None:
+    book, premium, price = bodies(("BTCUSDT",))
+    unknown = parse_quotes(book, premium, price, age_ms=None, max_age_ms=3000, universe=("BTCUSDT",))
+    assert unknown.quotes[0].quote_age_ms is None and unknown.quotes[0].stale is True
+    negative = parse_quotes(book, premium, price, age_ms=-5, max_age_ms=3000, universe=("BTCUSDT",))
+    assert negative.quotes[0].quote_age_ms == 0 and negative.quotes[0].stale is False
+
+
+@pytest.mark.parametrize(
+    ("bid", "ask", "mark", "last"),
+    [
+        ("1E-30", "1E+30", "100", "100"),
+        ("100", "100.02", "1E+30", "1E-30"),
+        ("1E-999999", "1E+999999", "100", "100"),
+        ("100", "100.02", "9E+999999", "1E-999999"),
+    ],
+)
+def test_absurd_finite_values_never_raise(bid: str, ask: str, mark: str, last: str) -> None:
+    book, premium, price = bodies(("BTCUSDT", "ETHUSDT"))
+    book[0]["bidPrice"] = bid
+    book[0]["askPrice"] = ask
+    premium[0]["markPrice"] = mark
+    price[0]["price"] = last
+    batch = parse_quotes(book, premium, price, age_ms=10, max_age_ms=3000, universe=("BTCUSDT", "ETHUSDT"))
+    assert "ETHUSDT" in [q.symbol for q in batch.quotes]
+    btc = [q for q in batch.quotes if q.symbol == "BTCUSDT"]
+    # Either a finite, flaggable row or a counted error. Never an exception.
+    assert (
+        btc and btc[0].spread_bps.is_finite() and btc[0].mark_last_dev_pct.is_finite()
+    ) or batch.errors >= 1
+
+
+def test_quantize_overflow_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import decimal
+
+    book, premium, price = bodies(("BTCUSDT",))
+    premium[0]["markPrice"] = "1E+30"
+    price[0]["price"] = "1E-30"
+    with decimal.localcontext() as ctx:
+        ctx.prec = 28
+        batch = parse_quotes(book, premium, price, age_ms=10, max_age_ms=3000, universe=("BTCUSDT",))
+    assert batch.quotes == () and batch.errors >= 1
 
 
 @pytest.mark.parametrize(
@@ -98,7 +141,7 @@ def test_unknown_time_is_stale_and_future_time_is_age_zero() -> None:
 def test_malformed_or_crossed_book_row_is_an_error_not_a_row(field: str, value: object) -> None:
     book, premium, price = bodies(("BTCUSDT", "ETHUSDT"))
     book[0][field] = value
-    batch = parse_quotes(book, premium, price, now_ms=NOW, max_age_ms=3000, universe=("BTCUSDT", "ETHUSDT"))
+    batch = parse_quotes(book, premium, price, age_ms=10, max_age_ms=3000, universe=("BTCUSDT", "ETHUSDT"))
     assert [q.symbol for q in batch.quotes] == ["ETHUSDT"]
     assert batch.errors == 1
 
@@ -107,7 +150,7 @@ def test_missing_mark_or_last_row_is_an_error() -> None:
     book, premium, price = bodies(("BTCUSDT", "ETHUSDT"))
     premium.pop(0)
     price[1]["price"] = None
-    batch = parse_quotes(book, premium, price, now_ms=NOW, max_age_ms=3000, universe=("BTCUSDT", "ETHUSDT"))
+    batch = parse_quotes(book, premium, price, age_ms=10, max_age_ms=3000, universe=("BTCUSDT", "ETHUSDT"))
     assert batch.quotes == ()
     assert batch.errors == 2
 
@@ -116,7 +159,7 @@ def test_non_list_body_and_junk_rows_count_errors() -> None:
     book, premium, price = bodies(("BTCUSDT",))
     premium.append("junk")
     premium.append({"symbol": 7})
-    batch = parse_quotes(book, premium, None, now_ms=NOW, max_age_ms=3000, universe=("BTCUSDT",))
+    batch = parse_quotes(book, premium, None, age_ms=10, max_age_ms=3000, universe=("BTCUSDT",))
     assert batch.quotes == ()
     assert batch.errors == 4
 
@@ -124,7 +167,7 @@ def test_non_list_body_and_junk_rows_count_errors() -> None:
 def test_duplicate_symbol_row_is_an_error() -> None:
     book, premium, price = bodies(("BTCUSDT",))
     book.append(dict(book[0]))
-    batch = parse_quotes(book, premium, price, now_ms=NOW, max_age_ms=3000, universe=("BTCUSDT",))
+    batch = parse_quotes(book, premium, price, age_ms=10, max_age_ms=3000, universe=("BTCUSDT",))
     assert batch.quotes == ()
     assert batch.errors == 2
 

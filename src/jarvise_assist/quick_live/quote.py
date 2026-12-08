@@ -4,8 +4,13 @@ Bodies are Binance USD-M public replies: ``/fapi/v1/ticker/bookTicker``,
 ``/fapi/v1/premiumIndex`` and ``/fapi/v1/ticker/price``, either the
 all-symbols list or one symbol's object. A symbol needs a valid row in all
 three bodies to become a quote. A malformed, crossed, or missing row is
-counted as an error and never becomes a row. A stale quote is flagged, not
-dropped. Thresholds come only from the hidden inert registry. The later
+counted as an error and never becomes a row, and so is a value whose
+arithmetic overflows. A stale quote is flagged, not dropped.
+
+``quote_age_ms`` is the REST fetch age the caller measured: local monotonic
+time from sending the ``bookTicker`` request to recording the row. It is not
+the book row's ``time`` field, which is the last change of that book and is
+old on a quiet but current book. Thresholds come only from the hidden inert registry. The later
 price-guard PR reads the same functions.
 """
 
@@ -132,15 +137,16 @@ def parse_quotes(
     premium_body: Any,
     price_body: Any,
     *,
-    now_ms: int,
+    age_ms: int | None,
     max_age_ms: int,
     universe: Sequence[str] = QUICK_UNIVERSE,
 ) -> QuoteBatch:
     """One quote per universe symbol with a valid row in all three bodies.
 
-    ``quote_age_ms`` is ``now_ms`` minus the book row's exchange ``time``,
-    floored at 0. An unknown time leaves the age ``None`` and flags the
-    quote stale. Symbols outside ``universe`` are ignored, not counted.
+    ``age_ms`` is the measured fetch age applied to every quote. ``None``
+    (unknown) flags the quotes stale. Symbols outside ``universe`` are
+    ignored, not counted. ``errors`` counts bad rows and then each universe
+    symbol left without a quote, so one bad row can count twice.
     """
     wanted = tuple(dict.fromkeys(universe))
     books, book_errors = _rows_by_symbol(book_body, wanted)
@@ -154,7 +160,7 @@ def parse_quotes(
             books.get(symbol),
             premiums.get(symbol),
             prices.get(symbol),
-            now_ms=now_ms,
+            age_ms=age_ms,
             max_age_ms=max_age_ms,
         )
         if quote is None:
@@ -204,7 +210,7 @@ def _quote(
     premium: Mapping[str, Any] | None,
     price: Mapping[str, Any] | None,
     *,
-    now_ms: int,
+    age_ms: int | None,
     max_age_ms: int,
 ) -> Quote | None:
     if book is None or premium is None or price is None:
@@ -217,15 +223,15 @@ def _quote(
         return None
     if ask < bid:
         return None
-    mid = (ask + bid) / _TWO
-    spread_bps = ((ask - bid) / mid * _BPS).quantize(_BPS_Q)
-    dev_pct = (abs(mark - last) / last * _PCT).quantize(_PCT_Q)
-    stamp = _ms_value(book.get("time"))
-    age: int | None = None
-    if stamp is not None:
-        age = now_ms - stamp
-        if age < 0:
-            age = 0
+    try:
+        mid = (ask + bid) / _TWO
+        spread_bps = ((ask - bid) / mid * _BPS).quantize(_BPS_Q)
+        dev_pct = (abs(mark - last) / last * _PCT).quantize(_PCT_Q)
+    except ArithmeticError:
+        return None
+    if not spread_bps.is_finite() or not dev_pct.is_finite():
+        return None
+    age = age_ms if age_ms is None or age_ms >= 0 else 0
     stale = age is None or age > max_age_ms
     return Quote(symbol, bid, ask, spread_bps, mark, last, dev_pct, age, stale)
 
@@ -273,12 +279,6 @@ def _positive(raw: Any) -> Decimal | None:
     if not number.is_finite() or number <= 0:
         return None
     return number
-
-
-def _ms_value(raw: Any) -> int | None:
-    if type(raw) is not int or raw <= 0:
-        return None
-    return raw
 
 
 def _decimal_setting(value: Any) -> Decimal:
