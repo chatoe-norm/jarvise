@@ -3037,6 +3037,65 @@ def _migrate_assist_shared_reservation(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+_ASSIST_QUICK_MONITOR_SQL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS assist_quick_feed_state (
+    venue TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp TEXT NOT NULL,
+    last_attempt_ms INTEGER,
+    last_ok_ms INTEGER,
+    last_reason TEXT,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (venue, account_fp)
+)""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_equity_sample (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms INTEGER NOT NULL,
+    venue TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp TEXT NOT NULL,
+    wallet_usdt TEXT NOT NULL,
+    upnl_usdt TEXT NOT NULL,
+    equity_usdt TEXT NOT NULL,
+    source TEXT NOT NULL
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_equity_sample_account
+ON assist_quick_equity_sample (venue, account_fp, ts_ms)""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_spread_sample (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms INTEGER NOT NULL,
+    venue TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    symbol TEXT NOT NULL,
+    bid TEXT,
+    ask TEXT,
+    spread_bps TEXT,
+    mark TEXT,
+    last TEXT,
+    mark_last_dev_pct TEXT,
+    quote_age_ms INTEGER,
+    source TEXT NOT NULL CHECK (source IN ('interval','confirm'))
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_spread_sample_symbol
+ON assist_quick_spread_sample (symbol, ts_ms)""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_alert_state (
+    alert_key TEXT NOT NULL PRIMARY KEY,
+    claim_ms INTEGER,
+    last_sent_ms INTEGER,
+    last_kind TEXT,
+    detail_json TEXT
+)""",
+)
+
+
+def _migrate_assist_quick_monitor(conn: sqlite3.Connection) -> None:
+    """Quick monitor tables (migration 55). Additive and idempotent.
+
+    ``CREATE ... IF NOT EXISTS`` via ``conn.execute`` only. No ``executescript``,
+    no ``ALTER``, and no data writes. Decimals are TEXT. Spread and alert rows
+    stay empty until a later PR.
+    """
+    for statement in _ASSIST_QUICK_MONITOR_SQL:
+        conn.execute(statement)
+
+
 # Ordered, numbered migrations. PRAGMA user_version records the last applied step so a
 # multi-step evolution runs exactly once per database. ``repair=True`` marks cheap,
 # idempotent additive steps (column sniff + ALTER ADD) that also re-run on every open so
@@ -3098,6 +3157,7 @@ MIGRATIONS: tuple[tuple[int, str, Any, bool], ...] = (
     (52, "assist_quick_live_ledger", _migrate_assist_quick_live_ledger, True),
     (53, "assist_venue_window", _migrate_assist_venue_window, True),
     (54, "assist_shared_reservation", _migrate_assist_shared_reservation, True),
+    (55, "assist_quick_monitor", _migrate_assist_quick_monitor, True),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 

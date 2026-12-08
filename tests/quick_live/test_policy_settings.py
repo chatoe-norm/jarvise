@@ -39,7 +39,15 @@ _DEFAULT_GROUPS = "crypto=ADAUSDT,BNBUSDT,BTCUSDT,DOGEUSDT,ETHUSDT,SOLUSDT,XRPUS
 
 
 def test_policy_keys_are_appended_in_order() -> None:
-    assert [entry.key for entry in INERT_REGISTRY][-len(POLICY_KEYS) :] == list(POLICY_KEYS)
+    keys = [entry.key for entry in INERT_REGISTRY]
+    feed = (
+        "quick_feed_interval_s",
+        "quick_equity_sample_interval_s",
+        "quick_feed_stale_mult",
+        "quick_alert_fail_passes",
+    )
+    assert keys[-len(POLICY_KEYS) - len(feed) : -len(feed)] == list(POLICY_KEYS)
+    assert tuple(keys[-len(feed) :]) == feed
     assert INVARIANT_KEYS == (
         "quick_day_loss_cap_r",
         "quick_day_loss_cap_pct",

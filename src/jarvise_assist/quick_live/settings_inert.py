@@ -824,6 +824,38 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         decimal_max="50",
         help="Expected funding in bps per 8 hours for the settings-time cost margin.",
     ),
+    InertSetting(
+        key="quick_feed_interval_s",
+        alias="qfeediv",
+        default=30,
+        minimum=5,
+        maximum=600,
+        help="How often a later scheduler would run one Quick feed pass, in seconds.",
+    ),
+    InertSetting(
+        key="quick_equity_sample_interval_s",
+        alias="qeqiv",
+        default=300,
+        minimum=0,
+        maximum=3600,
+        help="Minimum seconds between equity samples on a feed pass. 0 turns sampling off.",
+    ),
+    InertSetting(
+        key="quick_feed_stale_mult",
+        alias="qfeedst",
+        default=3,
+        minimum=1,
+        maximum=20,
+        help="Feed age over this many intervals is stale.",
+    ),
+    InertSetting(
+        key="quick_alert_fail_passes",
+        alias="qfailn",
+        default=3,
+        minimum=1,
+        maximum=20,
+        help="Consecutive feed failures before one alert. A success resets the count.",
+    ),
 )
 
 
