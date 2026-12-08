@@ -8,6 +8,7 @@ from tests.quick_live.fake_binance import FakeBinance
 from tests.quick_live.http_guard import install_socket_guard
 from tests.quick_live.support import READ_FP, TRADE_FP, Clock, connect
 from tests.quick_live.test_ledger import VENUE, WALL, ExchangeBook, _account, _admit
+from tests.quick_live.test_ledger_matrix import _plant
 
 from jarvise_assist.quick_live.errors import READ_FAIL_CLOSED, reason_th
 from jarvise_assist.quick_live.feed import feed_status, run_feed_pass
@@ -117,8 +118,10 @@ def test_skip_makes_zero_reader_calls(tmp_path) -> None:
         book.server_ms = WALL
         result = run_feed_pass(conn, book, venue=VENUE, account_fp=fp, now_ms=WALL)
         assert result.ok and result.reason == "skipped"
+        assert result.unarmed_tracked == 1
         assert book.calls == []
-        assert feed_status(conn, VENUE, fp, now_ms=WALL).reason == "never_run"
+        assert feed_status(conn, VENUE, fp, now_ms=WALL).reason == "idle"
+        assert feed_status(conn, VENUE, fp, now_ms=WALL).active is False
         assert _failures(conn, fp) is None
     finally:
         conn.close()
@@ -141,6 +144,7 @@ def test_armed_pass_repairs_once_and_income_is_idempotent(tmp_path) -> None:
         )
         first = run_feed_pass(conn, book, venue=VENUE, account_fp=fp, now_ms=WALL)
         assert first.ok and first.reason == "repaired"
+        assert first.unarmed_tracked == 0
         assert any(name == "server_time_ms" for name, _payload in book.calls)
         assert _income_rows(conn) == 1
         calls = len(book.calls)
@@ -240,6 +244,9 @@ def test_status_stale_and_failing_and_skip_keeps_the_counter(tmp_path) -> None:
         assert skipped.reason == "skipped"
         assert len(book.calls) == before
         assert _failures(conn, fp) == held
+        idle = feed_status(conn, VENUE, fp, now_ms=WALL + 200_000)
+        assert idle.reason == "idle" and idle.active is False
+        assert _failures(conn, fp) == held
     finally:
         conn.close()
 
@@ -319,6 +326,136 @@ def test_equity_sample_interval_and_zero_means_off(tmp_path) -> None:
         assert failed.ok and failed.reason == "repaired"
         assert alerts == ["equity_sample_failed"]
         assert conn.execute("SELECT COUNT(*) FROM assist_quick_equity_sample").fetchone()[0] == 2
+    finally:
+        conn.close()
+
+
+class _WalletFail(_ReadOnlyBook):
+    def __init__(self) -> None:
+        super().__init__()
+        self.balance_reads = 0
+
+    def usdt_wallet(self) -> tuple[object, object]:
+        self.balance_reads += 1
+        raise QuickReadError("down")
+
+    def cached_unrealized_usdt(self) -> str:
+        return "0"
+
+
+class _Boom(_ReadOnlyBook):
+    def server_time_ms(self) -> int:
+        raise RuntimeError("boom")
+
+
+def test_stamped_and_unrun_is_never_run(tmp_path) -> None:
+    conn, fp = _planned(tmp_path, "never.db", stamp=True)
+    try:
+        status = feed_status(conn, VENUE, fp, now_ms=WALL)
+        assert status.reason == "never_run" and status.active is False
+    finally:
+        conn.close()
+
+
+def test_equity_failure_alerts_once_and_reads_balance_once(tmp_path) -> None:
+    conn, fp = _planned(tmp_path, "equity-streak.db", stamp=True)
+    try:
+        assert set_inert_override(conn, "quick_equity_sample_interval_s", 300, WALL).ok
+        book = _WalletFail()
+        book.server_ms = WALL
+        alerts: list[str] = []
+        first = run_feed_pass(
+            conn,
+            book,
+            venue=VENUE,
+            account_fp=fp,
+            now_ms=WALL,
+            alert=lambda kind, _payload: alerts.append(kind),
+        )
+        assert first.ok
+        second = run_feed_pass(
+            conn,
+            book,
+            venue=VENUE,
+            account_fp=fp,
+            now_ms=WALL + 1_000,
+            alert=lambda kind, _payload: alerts.append(kind),
+        )
+        assert second.ok
+        assert alerts == ["equity_sample_failed"]
+        assert book.balance_reads == 1
+    finally:
+        conn.close()
+
+
+def test_repair_exception_is_internal_and_counted(tmp_path) -> None:
+    conn, fp = _planned(tmp_path, "internal.db", stamp=True)
+    try:
+        assert set_inert_override(conn, "quick_equity_sample_interval_s", 0, WALL).ok
+        result = run_feed_pass(conn, _Boom(), venue=VENUE, account_fp=fp, now_ms=WALL)
+        assert result.ok is False and result.reason == "internal"
+        assert _failures(conn, fp) == 1
+    finally:
+        conn.close()
+
+
+def test_bad_setting_alerts_and_does_not_raise(tmp_path) -> None:
+    conn, fp = _planned(tmp_path, "settings.db", stamp=True)
+    try:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_inert_setting (key, value, source, updated_at_ms)
+            VALUES ('quick_equity_sample_interval_s', 'nope', 'test', ?)
+            """,
+            (WALL,),
+        )
+        conn.commit()
+        book = _ReadOnlyBook()
+        book.server_ms = WALL
+        alerts: list[str] = []
+        result = run_feed_pass(
+            conn,
+            book,
+            venue=VENUE,
+            account_fp=fp,
+            now_ms=WALL,
+            alert=lambda kind, _payload: alerts.append(kind),
+        )
+        assert result.ok is False and result.reason == "internal"
+        assert alerts == ["feed_settings"]
+        assert book.calls == []
+    finally:
+        conn.close()
+
+
+def test_pending_repair_and_a_rate_ban_are_visible(tmp_path) -> None:
+    conn, fp = _planned(tmp_path, "pending.db", stamp=True)
+    try:
+        assert set_inert_override(conn, "quick_equity_sample_interval_s", 0, WALL).ok
+        _plant(conn, fp, attempt_id="sent-1", client_id="cid-sent", state="SENT", dispatch=True)
+        book = _ReadOnlyBook()
+        book.server_ms = WALL
+        result = run_feed_pass(conn, book, venue=VENUE, account_fp=fp, now_ms=WALL)
+        assert result.ok and result.reason == "pending"
+        status = feed_status(conn, VENUE, fp, now_ms=WALL)
+        assert status.reason == "pending" and status.active is True
+        conn.execute(
+            """
+            INSERT INTO assist_quick_rate_state (
+                venue, scope, scope_id, kind, interval_s, used,
+                cooldown_until_ms, ban_until_ms, updated_at_ms
+            ) VALUES (?, 'ip', 'egress', 'ip_weight', 60, 0, NULL, ?, ?)
+            """,
+            (VENUE, WALL + 60_000, WALL),
+        )
+        conn.commit()
+        banned = feed_status(conn, VENUE, fp, now_ms=WALL)
+        assert banned.reason == "banned" and banned.active is False
+        conn.execute("DELETE FROM assist_quick_identity")
+        conn.commit()
+        idle = feed_status(conn, VENUE, fp, now_ms=WALL)
+        assert idle.reason == "idle" and idle.active is False
+        assert _failures(conn, fp) == 0
     finally:
         conn.close()
 

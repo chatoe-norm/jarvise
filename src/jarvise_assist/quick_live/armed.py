@@ -18,7 +18,8 @@ def armed_rows(
     """Tracked symbols that also have an identity stamp.
 
     A tracked intent with no stamp is not armed. The feed then makes no
-    reader call. This function does not touch the network.
+    reader call. ``repair_ledger`` itself still reads every tracked symbol,
+    stamped or not, once a pass runs. This function does not touch the network.
     """
     tracked = {name.upper() for name in tracked_symbols(conn, venue, account_fp, settings, now_ms=now_ms)}
     rows = conn.execute(

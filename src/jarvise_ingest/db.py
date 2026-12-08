@@ -3089,8 +3089,8 @@ def _migrate_assist_quick_monitor(conn: sqlite3.Connection) -> None:
     """Quick monitor tables (migration 55). Additive and idempotent.
 
     ``CREATE ... IF NOT EXISTS`` via ``conn.execute`` only. No ``executescript``,
-    no ``ALTER``, and no data writes. Decimals are TEXT. Spread and alert rows
-    stay empty until a later PR.
+    no ``ALTER``, and no data writes. Decimals are TEXT. Spread rows stay empty
+    until a later PR. The alert table holds the equity-sample failure streak.
     """
     for statement in _ASSIST_QUICK_MONITOR_SQL:
         conn.execute(statement)
