@@ -140,6 +140,8 @@ def _reference(stop: StopView, snap: GuardSnapshot, settings: GuardCoreSettings)
         if snap.last_age_ms > settings.last_price_max_age_ms:
             return None
         return snap.last
+    if snap.mark is None:
+        return None
     return snap.mark
 
 
@@ -174,6 +176,8 @@ def _stop_alert(stop: StopView, settings: GuardCoreSettings, snap: GuardSnapshot
 def _covers(stop: StopView, snap: GuardSnapshot, settings: GuardCoreSettings) -> str:
     """``covers``, ``crossed``, or ``ignore``."""
     if stop.order_type != "STOP_MARKET":
+        return "ignore"
+    if stop.working_type not in {"MARK_PRICE", "CONTRACT_PRICE"}:
         return "ignore"
     need = _closing_side(snap.side)
     if need is None or stop.side.upper() != need:
@@ -252,7 +256,9 @@ def decide(snap: GuardSnapshot, settings: GuardCoreSettings) -> tuple[GuardActio
     expiry = _expiry_action(snap)
     if expiry is not None:
         actions.append(expiry)
-        if expiry.kind == "SETTLE" or (snap.exchange_qty == 0 and expiry.kind == "QUERY"):
+        # A flat book can stop at the expiry report. An open position still
+        # needs the coverage check, including a partly filled expired entry.
+        if snap.exchange_qty == 0 and expiry.kind in {SETTLE, QUERY}:
             return tuple(actions)
     if snap.exchange_qty is None:
         actions.append(_action(snap, ALERT_ONLY, "read_failed"))
@@ -283,4 +289,5 @@ def decide(snap: GuardSnapshot, settings: GuardCoreSettings) -> tuple[GuardActio
         actions.append(_action(snap, REPLACE_STOP, f"would re-place after {settings.grace_s}s"))
     else:
         actions.append(_action(snap, ALERT_ONLY, "incomplete_checkpoint"))
+        actions.append(_action(snap, ALERT_ONLY, "unprotected"))
     return tuple(actions + alerts)

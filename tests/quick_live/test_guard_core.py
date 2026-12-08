@@ -275,10 +275,33 @@ def test_attempt_query_reports_terminal_and_leaves_a_new_order_as_query() -> Non
 
 def test_incomplete_checkpoint_does_not_replace_or_close() -> None:
     actions = decide(_snap(checkpoint_complete=False, stops=()), _settings())
-    assert _kinds(actions) == [ALERT_ONLY]
-    assert actions[0].reason == "incomplete_checkpoint"
+    assert [item.reason for item in actions] == ["incomplete_checkpoint", "unprotected"]
+    assert _kinds(actions) == [ALERT_ONLY, ALERT_ONLY]
     assert REPLACE_STOP not in _kinds(actions)
     assert CLOSE not in _kinds(actions)
+
+
+def test_expired_open_position_keeps_the_expiry_and_is_unprotected() -> None:
+    actions = decide(
+        _snap(
+            side="long",
+            exchange_qty=Decimal("1"),
+            stops=(),
+            working=(WorkingView("entry-1", True, "EXPIRED", "0.5"),),
+        ),
+        _settings(),
+    )
+    assert any(
+        item.kind == SETTLE and item.reason == "would mark TERMINAL (EXPIRED, 0.5)" for item in actions
+    )
+    assert any(item.kind == REPLACE_STOP for item in actions)
+
+
+def test_missing_mark_or_working_type_is_not_coverage() -> None:
+    missing_type = decide(_snap(stops=(_stop(working_type=""),)), _settings())
+    assert REPLACE_STOP in _kinds(missing_type)
+    missing_mark = decide(_snap(mark=None, stops=(_stop(),)), _settings())
+    assert REPLACE_STOP in _kinds(missing_mark)
 
 
 def test_paper_snapshot_does_not_read_the_book() -> None:
