@@ -21,6 +21,9 @@ from jarvise_exchange.binance_spot import BinanceAuth
 # Binance "order does not exist" codes. The read phase fail-closes both;
 # a query maps them, and HTTP 404, to None.
 _NOT_FOUND = frozenset({-2011, -2013})
+# Binance /fapi/v1/income maximum page. The exchange default is 100 rows of
+# every income type, which drops FUNDING_FEE on a busy account.
+_INCOME_PAGE_LEN = 1000
 _BPS = Decimal("10000")
 _TERMINAL_ALGO = frozenset({"CANCELED", "CANCELLED", "EXPIRED", "REJECTED", "FINISHED", "TRIGGERED"})
 
@@ -169,13 +172,15 @@ class QuickLedgerReader:
         return self._query("/fapi/v1/algoOrder", pairs)
 
     def income(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
-        return self._list("/fapi/v1/income", _symbol_pairs(symbol))
+        pairs = [("incomeType", "FUNDING_FEE"), ("limit", str(_INCOME_PAGE_LEN))]
+        pairs.extend(_symbol_pairs(symbol))
+        return self._list("/fapi/v1/income", pairs)
 
     def server_time_ms(self) -> int:
         """Transport clock. Strict: a stale sample is not used."""
         estimate = self._transport.ensure_clock(allow_stale=False)
         if estimate is None:
-            blocked = self._transport._rate_error()
+            blocked = self._transport.rate_error()
             if blocked is not None:
                 raise blocked
             raise _fail()
@@ -236,6 +241,10 @@ class QuickLedgerReader:
             return None
         return format(best / unit, "f")
 
+    def close(self) -> None:
+        """Close the HTTP client this reader borrowed. Safe to call twice."""
+        self._transport._client.close()
+
     def _list(self, path: str, pairs: list[tuple[str, str]]) -> list[dict[str, Any]]:
         body = self._body(path, pairs)
         if not isinstance(body, list):
@@ -251,6 +260,8 @@ class QuickLedgerReader:
         try:
             body = self._body(path, pairs)
         except QuickReadError as exc:
+            # 404 is "not found" only because the ledger defers a missing order.
+            # Any other status still raises, and the ledger maps that to reader_io.
             if exc.code in _NOT_FOUND or exc.http_status == 404:
                 return None
             raise

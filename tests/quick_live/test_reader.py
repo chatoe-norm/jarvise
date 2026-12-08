@@ -179,7 +179,10 @@ def test_reader_maps_each_read(tmp_path: Path) -> None:
             assert "limit=1000" in query
             return _ok(request, state["trades"])
         if path == "/fapi/v1/income":
-            assert "symbol=" not in str(request.url.query)
+            query = str(request.url.query)
+            assert "incomeType=FUNDING_FEE" in query
+            assert "limit=1000" in query
+            assert "symbol=" not in query
             return _ok(request, state["income"])
         if path == "/fapi/v3/balance":
             return _ok(
@@ -419,6 +422,15 @@ def test_new_modules_do_not_import_or_call_order_sends() -> None:
                 assert node.attr not in banned
             elif isinstance(node, ast.Name):
                 assert node.id not in banned
+
+
+def test_server_time_uses_the_public_rate_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    reader, _seen = _reader(tmp_path, lambda _request: httpx.Response(200, json={"serverTime": 1}))
+    blocked = QuickReadError("held")
+    monkeypatch.setattr(reader._transport, "ensure_clock", lambda allow_stale=False: None)
+    monkeypatch.setattr(reader._transport, "rate_error", lambda: blocked)
+    with pytest.raises(QuickReadError, match="held"):
+        reader.server_time_ms()
 
 
 def test_every_recorded_reader_request_was_get() -> None:

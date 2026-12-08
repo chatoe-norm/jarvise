@@ -700,6 +700,14 @@ class QuickTransport:
             return "rate_state"
         return reason
 
+    def rate_error(self) -> QuickReadError | None:
+        """Rate refusal for one read, or None when the read may proceed.
+
+        ``QuickLedgerReader.server_time_ms`` uses this. It is the same check
+        that runs before a public or signed read.
+        """
+        return self._rate_error()
+
     def timestamp_ms(self, estimate: ClockEstimate) -> int:
         """Signed timestamp for ``estimate`` at the current monotonic time."""
         return signing_timestamp_ms(estimate, self.mono_ms())
