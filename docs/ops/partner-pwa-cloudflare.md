@@ -46,6 +46,8 @@ Env on VPS `web` / jobs (owner edits `.env`; agents only name keys):
 - `JARVISE_PARTNER_RP_ID=normfintech.cloud`
 - `JARVISE_PARTNER_GOOGLE_CLIENT_ID=` (Google Cloud OAuth Web client; authorized origin `https://normfintech.cloud`)
 - `JARVISE_PARTNER_WEB_KEY_PATH=/opt/jarvise/secrets/partner_web.key` (32-byte key, base64)
+- `JARVISE_PARTNER_KYC_KEY_PATH=/opt/jarvise/secrets/partner_kyc.key` (32-byte key, base64)
+- Host files `secrets/partner_web.key` and `secrets/partner_kyc.key` must exist as regular files before deploy. Web bind-mounts each file alone and does not mount the `secrets/` directory. If the host filenames differ, set compose-only `WEB_PARTNER_WEB_KEY_FILE` and `WEB_PARTNER_KYC_KEY_FILE` (not app settings). See [`secrets-mounts.md`](secrets-mounts.md).
 - `JARVISE_PARTNER_THB_PER_USDT=36` (fallback THB/USDT when Binance TH is unreachable; must be 20..80, otherwise 36 is used)
 - `JARVISE_PARTNER_FX_SPREAD_BPS=0` (owner deposit spread in basis points, integer 0..500, default 0; values above 500 are capped, invalid means 0; it raises THB/USDT so the partner gets fewer USDT)
 - `JARVISE_PARTNER_SLIP_DIR=/opt/jarvise/data/partner-slips`
