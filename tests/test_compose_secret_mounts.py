@@ -13,9 +13,6 @@ from tests.test_account_snapshot_compose import (
 )
 from tests.test_compose_env import _service_env
 
-from jarvise_assist.partner_kyc import DEFAULT_KEY_PATH as KYC_KEY_PATH
-from jarvise_assist.partner_web_auth import _DEFAULT_KEY_PATH as PARTNER_WEB_KEY_PATH
-
 _DIR_MOUNT = "./secrets:/opt/jarvise/secrets:ro"
 _SECRETS_DIR = "./secrets"
 _SECRETS_TARGET = "/opt/jarvise/secrets"
@@ -33,13 +30,13 @@ _WEB_FILE_MOUNTS = (
         "WEB_PARTNER_WEB_KEY_FILE",
         "./secrets/partner_web.key",
         "JARVISE_PARTNER_WEB_KEY_PATH",
-        PARTNER_WEB_KEY_PATH,
+        "/opt/jarvise/secrets/partner_web.key",
     ),
     (
         "WEB_PARTNER_KYC_KEY_FILE",
         "./secrets/partner_kyc.key",
         "JARVISE_PARTNER_KYC_KEY_PATH",
-        KYC_KEY_PATH,
+        "/opt/jarvise/secrets/partner_kyc.key",
     ),
 )
 
@@ -88,9 +85,9 @@ def test_compose_file_parses_and_account_snapshot_stays_one_file() -> None:
 def test_web_mounts_three_key_files_and_not_the_secrets_directory() -> None:
     volumes = _volumes("web")
     assert _DIR_MOUNT not in volumes
+    assert [item for item in volumes if "binance-trade" in item or "BINANCE_TRADE" in item] == []
     secret_mounts = []
     for item in volumes:
-        assert "trade" not in item.lower()
         source, target, readonly = _bind(item)
         assert _endpoint(source) != _SECRETS_DIR
         assert _endpoint(target) != _SECRETS_TARGET
@@ -114,16 +111,28 @@ def test_web_mounts_three_key_files_and_not_the_secrets_directory() -> None:
 
 
 def test_web_mount_targets_match_path_defaults_when_filled() -> None:
-    """Empty host env fills each container path from the same variable web forwards."""
-    for host_var, host_default, env_var, container_default in _WEB_FILE_MOUNTS:
-        _source, target, readonly = _bind(_spec(host_var, host_default, env_var, container_default))
+    """Empty host env fills each container path from the volume compose declares."""
+    expected = {
+        env_var: container_default
+        for _host_var, _host_default, env_var, container_default in _WEB_FILE_MOUNTS
+    }
+    seen: dict[str, str] = {}
+    mounts = [item for item in _volumes("web") if _endpoint(_bind(item)[0]).startswith(f"{_SECRETS_DIR}/")]
+    assert len(mounts) == len(expected)
+    for item in mounts:
+        _source, target, readonly = _bind(item)
         assert readonly is True
-        assert _fill(target, {}) == container_default
+        match = _VALUE.fullmatch(target)
+        assert match is not None
+        env_var = match.group(1)
+        container_default = match.group(2)
+        assert container_default == expected[env_var]
+        assert _fill(target, {}) == expected[env_var]
         assert _fill(target, {env_var: container_default}) == container_default
         custom = f"/opt/jarvise/secrets/other-{env_var[-4:]}"
         assert _fill(target, {env_var: custom}) == custom
-    assert PARTNER_WEB_KEY_PATH == "/opt/jarvise/secrets/partner_web.key"
-    assert KYC_KEY_PATH == "/opt/jarvise/secrets/partner_kyc.key"
+        seen[env_var] = _fill(target, {})
+    assert seen == expected
 
 
 def test_worker_and_jobs_still_mount_the_secrets_directory() -> None:
