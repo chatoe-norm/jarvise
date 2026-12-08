@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 from tests.quick_live.http_guard import install_socket_guard
 from tests.quick_live.test_ledger import MONO, VENUE, WALL, ExchangeBook, _account, _admit
-from tests.quick_live.test_ledger_matrix import _deal, _ingest, _one, _own, _trade
+from tests.quick_live.test_ledger_matrix import _deal, _ingest, _one, _own, _plant, _trade
 
 from jarvise_assist.quick_live.fence import OutcomeView
 from jarvise_assist.quick_live.ledger import project
 from jarvise_assist.quick_live.repo import (
     AttemptSpec,
     _generation_flat,
+    abort_recorded_attempt,
     append_event_in_tx,
+    attach_ref_in_tx,
     consume_planned,
     planned_attempt_id,
     record_attempt,
@@ -75,6 +78,9 @@ def test_docstring_names_the_staleness_caveat() -> None:
     text = _generation_flat.__doc__ or ""
     assert "has not ingested" in text
     assert "not ingested yet" in text
+    assert "unclosed" in text
+    assert "generation_flat" in text
+    assert "plan_expired" in text
 
 
 def test_planned_and_ttl_matrix(tmp_path: Path) -> None:
@@ -351,5 +357,250 @@ def test_expired_and_closed_keeps_plan_expired(tmp_path: Path) -> None:
         for leg in ("entry", "sl", "cancel"):
             result = _record(conn, fp, int(admitted.epoch), leg, later, f"both-{leg}")
             assert result.reason == "plan_expired", leg
+    finally:
+        conn.close()
+
+
+def _admitted(tmp_path: Path, name: str):
+    conn, fp = _account(tmp_path, name)
+    admitted = _admit(conn, ExchangeBook(), fp, proposal=_deal(cap="100"))
+    assert admitted.ok and admitted.epoch is not None
+    return conn, fp, int(admitted.epoch)
+
+
+@pytest.mark.parametrize("outcome", ["EXPIRED", "CANCELED"])
+def test_terminal_entry_without_an_ingested_fill_allows_the_stop(tmp_path: Path, outcome: str) -> None:
+    """CANCELED and EXPIRED carry no executed quantity. Zero fills is unknown."""
+    conn, fp, epoch = _admitted(tmp_path, f"{outcome.lower()}.db")
+    try:
+        _own(conn, fp, "55", client_id="cid-entry", outcome=outcome)
+        assert conn.execute("SELECT COUNT(*) AS n FROM assist_quick_fill").fetchone()["n"] == 0
+        follow = _record(conn, fp, epoch, "sl", WALL, f"{outcome.lower()}-sl")
+        assert follow.ok is True, follow.reason
+        assert follow.reason != "generation_flat"
+    finally:
+        conn.close()
+
+
+def test_expired_entry_with_an_ingested_partial_and_no_exit_allows_the_stop(tmp_path: Path) -> None:
+    conn, fp, epoch = _admitted(tmp_path, "expired-partial.db")
+    try:
+        _own(conn, fp, "55", client_id="cid-entry", outcome="EXPIRED")
+        book = ExchangeBook()
+        _trade(book, 9, "0.4", order_id="55")
+        book.set_position("0.4")
+        assert _ingest(conn, fp, book).ok
+        stored = conn.execute(
+            "SELECT attempt_id, leg, qty_signed FROM assist_quick_fill WHERE trade_id=9"
+        ).fetchone()
+        assert stored is not None
+        assert stored["leg"] == "entry"
+        assert stored["attempt_id"] is not None
+        assert Decimal(str(stored["qty_signed"])) == Decimal("0.4")
+        exits = conn.execute(
+            "SELECT COUNT(*) AS n FROM assist_quick_fill WHERE leg IN ('sl','tp1','tp2','close','trim')"
+        ).fetchone()
+        assert exits["n"] == 0
+        follow = _record(conn, fp, epoch, "sl", WALL, "expired-partial-sl")
+        assert follow.ok is True, follow.reason
+    finally:
+        conn.close()
+
+
+def test_aborted_unsent_entry_refuses_a_protective_leg(tmp_path: Path) -> None:
+    """ABORTED is written before SENT. A signature timestamp is not a send."""
+    conn, fp, epoch = _admitted(tmp_path, "aborted.db")
+    try:
+        recorded = _record(conn, fp, epoch, "entry", WALL, "aborted-entry")
+        assert recorded.ok, recorded.reason
+        assert abort_recorded_attempt(conn, "aborted-entry", now_ms=WALL, reason="before send")
+        row = conn.execute(
+            """
+            SELECT state, dispatch_signed_ts_ms FROM assist_quick_attempt
+            WHERE attempt_id='aborted-entry'
+            """
+        ).fetchone()
+        assert row["state"] == "ABORTED"
+        assert row["dispatch_signed_ts_ms"] is not None
+        assert (
+            conn.execute("SELECT 1 FROM assist_quick_order_ref WHERE attempt_id='aborted-entry'").fetchone()
+            is None
+        )
+        refused = _record(conn, fp, epoch, "sl", WALL, "aborted-sl")
+        assert refused.ok is False and refused.reason == "generation_flat"
+    finally:
+        conn.close()
+
+
+def test_rejected_entry_with_a_held_row_is_not_flat(tmp_path: Path) -> None:
+    """The never-filled branch still runs the blocked check."""
+    conn, fp, epoch = _admitted(tmp_path, "held.db")
+    try:
+        _own(conn, fp, "55", client_id="cid-entry", outcome="REJECTED")
+        _plant(
+            conn,
+            fp,
+            attempt_id="held-sl",
+            client_id="cid-held",
+            leg="sl",
+            state="UNKNOWN_HELD",
+        )
+        assert (
+            _generation_flat(
+                conn,
+                venue=VENUE,
+                account_fp=fp,
+                intent_id="intent-1",
+                leg="sl",
+                now_ms=WALL,
+                attempt_id="next-sl",
+            )
+            is False
+        )
+        follow = _record(conn, fp, epoch, "sl", WALL, "held-next")
+        assert follow.reason != "generation_flat"
+    finally:
+        conn.close()
+
+
+def test_unattributed_entry_fill_is_not_a_never_filled_flat(tmp_path: Path) -> None:
+    """A fill with leg entry and no attempt id still counts as open quantity."""
+    conn, fp, _epoch = _admitted(tmp_path, "orphan-fill.db")
+    try:
+        _own(conn, fp, "55", client_id="cid-entry", outcome="REJECTED")
+        conn.execute(
+            """
+            INSERT INTO assist_quick_fill (
+                venue, account_fp, symbol, trade_id, order_id, qty_signed, price,
+                realized_pnl, commission, commission_asset, asset_price, event_ts_ms,
+                intent_id, attempt_id, leg, first_seen_at_ms
+            ) VALUES (?, ?, 'BTCUSDT', 9, '55', '0.4', NULL, '0', '0', 'USDT', NULL, ?,
+                      'intent-1', NULL, 'entry', ?)
+            """,
+            (VENUE, fp, WALL, WALL),
+        )
+        conn.commit()
+        assert (
+            _generation_flat(
+                conn,
+                venue=VENUE,
+                account_fp=fp,
+                intent_id="intent-1",
+                leg="sl",
+                now_ms=WALL,
+            )
+            is False
+        )
+    finally:
+        conn.close()
+
+
+def test_resting_partial_limit_allows_a_protective_leg(tmp_path: Path) -> None:
+    """The stop closed the filled part. The limit is still live, so the leg is allowed."""
+    conn, fp, epoch = _admitted(tmp_path, "resting-limit.db")
+    try:
+        _plant(
+            conn,
+            fp,
+            attempt_id="limit-resting",
+            client_id="cid-limit",
+            leg="limit",
+            state="ACCEPTED_NOT_TERMINAL",
+            order_id="55",
+        )
+        _plant(
+            conn,
+            fp,
+            attempt_id="sl-filled",
+            client_id="cid-sl-filled",
+            leg="sl",
+            state="TERMINAL",
+            outcome="FILLED",
+            order_id="56",
+        )
+        book = ExchangeBook()
+        _trade(book, 9, "0.4", order_id="55")
+        _trade(book, 10, "-0.4", order_id="56")
+        book.set_position("0")
+        assert _ingest(conn, fp, book).ok
+        resting = conn.execute(
+            "SELECT state FROM assist_quick_attempt WHERE attempt_id='limit-resting'"
+        ).fetchone()
+        assert resting["state"] == "ACCEPTED_NOT_TERMINAL"
+        assert (
+            conn.execute("SELECT 1 FROM assist_quick_order_ref WHERE attempt_id='limit-resting'").fetchone()
+            is not None
+        )
+        follow = _record(conn, fp, epoch, "sl", WALL, "resting-sl")
+        assert follow.ok is True, follow.reason
+        assert follow.reason != "generation_flat"
+    finally:
+        conn.close()
+
+
+def test_released_ref_conflict_lets_the_flat_gate_fire(tmp_path: Path) -> None:
+    """An active ref conflict blocks flat. A later canonical ref releases it."""
+    conn, fp, epoch = _natural_flat(tmp_path, "released.db")
+    try:
+        _plant(
+            conn,
+            fp,
+            attempt_id="other-1",
+            client_id="cid-other",
+            leg="sl",
+            state="ABORTED",
+        )
+        with transaction(conn):
+            assert (
+                attach_ref_in_tx(
+                    conn,
+                    venue=VENUE,
+                    account_fp=fp,
+                    symbol="BTCUSDT",
+                    kind="regular",
+                    exchange_id="55",
+                    attempt_id="other-1",
+                    intent_id="intent-1",
+                    role="created",
+                    now_ms=WALL,
+                )
+                == "conflict"
+            )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) AS n FROM assist_quick_event WHERE kind='contradiction'"
+            ).fetchone()["n"]
+            >= 1
+        )
+        assert (
+            _generation_flat(
+                conn,
+                venue=VENUE,
+                account_fp=fp,
+                intent_id="intent-1",
+                leg="sl",
+                now_ms=WALL,
+                attempt_id="during-conflict",
+            )
+            is False
+        )
+        with transaction(conn):
+            assert (
+                attach_ref_in_tx(
+                    conn,
+                    venue=VENUE,
+                    account_fp=fp,
+                    symbol="BTCUSDT",
+                    kind="regular",
+                    exchange_id="66",
+                    attempt_id="other-1",
+                    intent_id="intent-1",
+                    role="adopted",
+                    now_ms=WALL,
+                )
+                == "ok"
+            )
+        refused = _record(conn, fp, epoch, "sl", WALL, "after-release")
+        assert refused.ok is False and refused.reason == "generation_flat"
     finally:
         conn.close()

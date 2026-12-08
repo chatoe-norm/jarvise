@@ -958,7 +958,8 @@ def leg_send_allowed(
 
 
 _FLAT_LEGS = frozenset({"sl", "tp1", "tp2", "close", "trim"})
-_NO_FILL_OUTCOMES = frozenset({"REJECTED", "EXPIRED", "CANCELED"})
+# CANCELED and EXPIRED are absent. A terminal outcome carries no executed quantity.
+_NO_FILL_OUTCOMES = frozenset({"REJECTED"})
 _MAYBE_FLAT_STATES = frozenset({"SENT", "ACCEPTED_NOT_TERMINAL", "UNKNOWN_HELD", "TERMINAL"})
 _HOLD_INTENT = frozenset({"RELEASED_OPEN", "DETACHED", "QUARANTINED", "SETTLE_PENDING"})
 
@@ -1003,20 +1004,147 @@ def _entry_never_filled(
     attempts: list[sqlite3.Row],
     filled: dict[str, Decimal],
     eps: Decimal,
+    refs: set[str],
 ) -> bool:
-    """Every entry attempt ended with no fill. An empty list is not this case."""
+    """Every entry attempt is a confirmed no-fill. An empty list is not this case.
+
+    Confirmed means TERMINAL/REJECTED, or ABORTED with no order ref. ABORTED is
+    written only before the order is SENT. CANCELED and EXPIRED stay unknown.
+    """
     rows = [row for row in attempts if str(row["leg"]) in ENTRY_LEGS]
     if not rows:
         return False
     for row in rows:
-        if filled.get(str(row["attempt_id"]), Decimal("0")) > eps:
+        attempt_id = str(row["attempt_id"])
+        if filled.get(attempt_id, Decimal("0")) > eps:
             return False
         state = str(row["state"])
-        outcome = row["terminal_outcome"]
-        ended = state == "ABORTED" or (state == "TERMINAL" and outcome in _NO_FILL_OUTCOMES)
-        if not ended:
+        rejected = state == "TERMINAL" and row["terminal_outcome"] in _NO_FILL_OUTCOMES
+        never_sent = state == "ABORTED" and attempt_id not in refs
+        if not (rejected or never_sent):
             return False
     return True
+
+
+def _entry_finished(
+    row: sqlite3.Row,
+    filled: dict[str, Decimal],
+    eps: Decimal,
+    cleared: set[str],
+) -> bool:
+    """TERMINAL, ABORTED with no owned fill, or owner-cleared."""
+    attempt_id = str(row["attempt_id"])
+    if attempt_id in cleared:
+        return True
+    state = str(row["state"])
+    if state == "TERMINAL":
+        return True
+    return state == "ABORTED" and filled.get(attempt_id, Decimal("0")) <= eps
+
+
+def _entry_still_open(
+    attempts: list[sqlite3.Row],
+    filled: dict[str, Decimal],
+    eps: Decimal,
+    cleared: set[str],
+    checking: str | None,
+) -> bool:
+    """True when an entry attempt other than the one being checked is unfinished."""
+    for row in attempts:
+        if str(row["leg"]) not in ENTRY_LEGS:
+            continue
+        if checking is not None and str(row["attempt_id"]) == checking:
+            continue
+        if not _entry_finished(row, filled, eps, cleared):
+            return True
+    return False
+
+
+def _order_refs_for_attempts(conn: sqlite3.Connection, attempt_ids: list[str]) -> list[sqlite3.Row]:
+    """Refs for these attempts. ``attempt_id IN`` uses ``idx_assist_quick_order_ref_attempt``."""
+    if not attempt_ids:
+        return []
+    marks = ",".join("?" for _ in attempt_ids)
+    return list(
+        conn.execute(
+            f"""
+            SELECT symbol, kind, exchange_id, attempt_id, intent_id, role
+            FROM assist_quick_order_ref
+            WHERE attempt_id IN ({marks})
+            """,
+            tuple(attempt_ids),
+        )
+    )
+
+
+def _cleared_attempts(conn: sqlite3.Connection, intent_id: str) -> set[str]:
+    return {
+        str(row["attempt_id"])
+        for row in conn.execute(
+            """
+            SELECT attempt_id FROM assist_quick_event
+            WHERE intent_id=? AND kind='owner_clear' AND attempt_id IS NOT NULL
+            """,
+            (intent_id,),
+        )
+    }
+
+
+def _intent_conflict_active(
+    conn: sqlite3.Connection,
+    intent_id: str,
+    attempts: list[sqlite3.Row],
+    refs: list[sqlite3.Row],
+    venue: str,
+    account_fp: str,
+) -> bool:
+    """True only while a ref conflict on this intent is still active.
+
+    The ledger decides that. A canonical ref, or an owner-cleared algo child,
+    releases the event. A raw contradiction row does not block by itself.
+    """
+    events = list(
+        conn.execute(
+            """
+            SELECT id, intent_id, attempt_id, symbol, kind, detail_json
+            FROM assist_quick_event
+            WHERE intent_id=? AND kind IN ('contradiction', 'owner_clear')
+            ORDER BY id
+            """,
+            (intent_id,),
+        )
+    )
+    if not any(str(event["kind"]) == "contradiction" for event in events):
+        return False
+    from jarvise_assist.quick_live.ledger import _active_ref_conflicts, _event_detail
+
+    owned = list(refs)
+    known = {(str(row["symbol"]), str(row["kind"]), str(row["exchange_id"])) for row in owned}
+    for event in events:
+        if str(event["kind"]) != "contradiction" or event["symbol"] is None:
+            continue
+        detail = _event_detail(event["detail_json"])
+        if detail.get("op") != "ref_conflict":
+            continue
+        kind = detail.get("kind")
+        exchange_id = detail.get("exchange_id")
+        if type(kind) is not str or type(exchange_id) is not str:
+            continue
+        key = (str(event["symbol"]), kind, exchange_id)
+        if key in known:
+            continue
+        known.add(key)
+        row = conn.execute(
+            """
+            SELECT symbol, kind, exchange_id, attempt_id, intent_id, role
+            FROM assist_quick_order_ref
+            WHERE venue=? AND account_fp=? AND symbol=? AND kind=? AND exchange_id=?
+            """,
+            (venue, account_fp, key[0], kind, exchange_id),
+        ).fetchone()
+        if row is not None:
+            owned.append(row)
+    return intent_id in _active_ref_conflicts(attempts, owned, events)
 
 
 def _flat_blocked(
@@ -1024,11 +1152,15 @@ def _flat_blocked(
     intent_id: str,
     attempts: list[sqlite3.Row],
     *,
+    venue: str,
+    account_fp: str,
+    refs: list[sqlite3.Row],
+    cleared: set[str],
     open_qty: Decimal,
     eps: Decimal,
     checking: str | None,
 ) -> bool:
-    """Pending, hold, contradicted, or unresolved on this intent. Overfill counts."""
+    """Pending, hold, active ref-conflict, or unresolved on this intent. Overfill counts."""
     if open_qty < -eps:
         return True
     intent = conn.execute(
@@ -1050,39 +1182,16 @@ def _flat_blocked(
         ).fetchone()
         if latch is not None and str(latch["kind"]) == "quarantine_on":
             return True
-    contradicted = conn.execute(
-        """
-        SELECT 1 FROM assist_quick_event
-        WHERE intent_id=? AND kind='contradiction' LIMIT 1
-        """,
-        (intent_id,),
-    ).fetchone()
-    if contradicted is not None:
+    if _intent_conflict_active(conn, intent_id, attempts, refs, venue, account_fp):
         return True
-    refs = {
-        str(row["attempt_id"])
-        for row in conn.execute(
-            "SELECT attempt_id FROM assist_quick_order_ref WHERE intent_id=?",
-            (intent_id,),
-        )
-    }
-    cleared = {
-        str(row["attempt_id"])
-        for row in conn.execute(
-            """
-            SELECT attempt_id FROM assist_quick_event
-            WHERE intent_id=? AND kind='owner_clear' AND attempt_id IS NOT NULL
-            """,
-            (intent_id,),
-        )
-    }
+    ref_ids = {str(row["attempt_id"]) for row in refs}
     for row in attempts:
         if _flat_ignored(row, checking):
             continue
         attempt_id = str(row["attempt_id"])
         if str(row["state"]) == "UNKNOWN_HELD" and attempt_id not in cleared:
             return True
-        if _flat_maybe_sent(row) and attempt_id not in refs and attempt_id not in cleared:
+        if _flat_maybe_sent(row) and attempt_id not in ref_ids and attempt_id not in cleared:
             return True
     return False
 
@@ -1102,23 +1211,28 @@ def _generation_flat(
     Cancel, entry, and limit are never refused here. ``generation_closed``
     still wins when both match. An untouched plan that is both expired and
     closed keeps the older ``plan_expired`` reason in ``record_attempt``.
+    A protective leg on an untouched, TTL-expired, unclosed plan returns
+    ``generation_flat`` instead of ``plan_expired``. Both refuse.
 
     Flat is read from this intent's attempts and fills only. A natural flat
     has ingested entry quantity above the ledger epsilon, net open quantity
-    within that epsilon, and no pending, hold, contradicted, or unresolved
-    state. Unused PLANNED protective and close slots, and the attempt being
-    checked, are ignored. A never-filled flat is every entry attempt ended
-    REJECTED, EXPIRED, CANCELED, or ABORTED with no fill, or the plan TTL
-    elapsed with no attempt sent.
+    within that epsilon, every other entry attempt finished, and no pending,
+    hold, active ref-conflict, or unresolved state. Finished means TERMINAL,
+    ABORTED with no owned fill, or owner-cleared. Unused PLANNED protective
+    and close slots, and the attempt being checked, are ignored. A never-filled
+    flat is every entry attempt ended REJECTED, or ABORTED with no order ref
+    (that state is written only before SENT), with ingested entry quantity
+    within epsilon. The blocked check runs on that branch too. The plan TTL
+    with no attempt sent is the other never-filled case.
 
     The stored rows are only as fresh as the feed, in both directions. A flat
     the feed has not ingested still has open quantity, so this gate allows
-    the leg. A TERMINAL or FILLED entry whose fills are not ingested yet is
-    unknown, not flat, so a reduce-only leg is allowed. ``now_ms`` is the
-    plan TTL clock. ``venue`` and ``account_fp`` select no extra rows: the
-    intent id is the scope.
+    the leg. A TERMINAL entry whose fills are not ingested yet is unknown,
+    not flat. CANCELED and EXPIRED are that case too: the outcome carries no
+    executed quantity, so a reduce-only leg is allowed. ``now_ms`` is the
+    plan TTL clock. ``venue`` and ``account_fp`` select the order ref that
+    owns a contested id. That ref may belong to another intent.
     """
-    del venue, account_fp
     if leg not in _FLAT_LEGS:
         return False
     from jarvise_assist.quick_live.ledger import plan_expired, resolve_ledger_settings
@@ -1129,7 +1243,8 @@ def _generation_flat(
     attempts = list(
         conn.execute(
             """
-            SELECT attempt_id, leg, state, terminal_outcome, planned_used, dispatch_signed_ts_ms
+            SELECT attempt_id, intent_id, leg, state, terminal_outcome,
+                   planned_used, dispatch_signed_ts_ms
             FROM assist_quick_attempt WHERE intent_id=?
             """,
             (intent_id,),
@@ -1149,6 +1264,7 @@ def _generation_flat(
     for fill in fills:
         qty = _flat_amount(fill["qty_signed"])
         if qty is None:
+            # Unparseable qty_signed -> not flat (fails toward allowing the leg).
             return False
         if fill["attempt_id"] is not None:
             key = str(fill["attempt_id"])
@@ -1158,21 +1274,34 @@ def _generation_flat(
             entry += qty
         elif name in _FLAT_LEGS:
             exit_qty += qty
-    if _entry_never_filled(attempts, filled, eps):
-        return True
+    refs = _order_refs_for_attempts(conn, [str(row["attempt_id"]) for row in attempts])
+    ref_ids = {str(row["attempt_id"]) for row in refs}
+    cleared = _cleared_attempts(conn, intent_id)
+    open_qty = entry - exit_qty
+
+    def blocked() -> bool:
+        return _flat_blocked(
+            conn,
+            intent_id,
+            attempts,
+            venue=venue,
+            account_fp=account_fp,
+            refs=refs,
+            cleared=cleared,
+            open_qty=open_qty,
+            eps=eps,
+            checking=attempt_id,
+        )
+
+    if _entry_never_filled(attempts, filled, eps, ref_ids) and entry <= eps:
+        return not blocked()
     if entry <= eps:
         return False
-    open_qty = entry - exit_qty
     if open_qty > eps:
         return False
-    return not _flat_blocked(
-        conn,
-        intent_id,
-        attempts,
-        open_qty=open_qty,
-        eps=eps,
-        checking=attempt_id,
-    )
+    if _entry_still_open(attempts, filled, eps, cleared, attempt_id):
+        return False
+    return not blocked()
 
 
 def record_attempt(
