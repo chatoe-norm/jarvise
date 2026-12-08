@@ -52,7 +52,7 @@ bash infra/backup/restore.sh --from backups/2026-10-03 --sqlite
 
 It runs these steps in order:
 
-1. It refuses while `.env` has `JARVISE_LIVE_TRADING=true`: with live on, an engaged kill switch makes `risk_monitor` flatten live spot positions. Set it to `false` and redeploy first.
+1. It refuses while `.env` has live trading on (`JARVISE_LIVE_TRADING=true`, or `1`, `yes`, `on`, as the app reads it): with live on, an engaged kill switch makes `risk_monitor` flatten live spot positions. Set it to `false` and redeploy first. It also checks that `JARVISE_UID`/`JARVISE_GID` are numeric. Both checks run before anything is stopped. A `--qdrant` or `--openclaw` restore alone skips them.
 2. It stops `jobs`, `web` and `n8n`.
 3. It keeps a `jarvise.db.pre-restore.<ts>` copy, removes stale `-wal/-shm`, and installs the DB owned by `JARVISE_UID:JARVISE_GID` (default `1000:1000`) so the containers can write WAL.
 4. It engages the kill switch in Redis and reads it back. A Redis restore (`--redis`, `--all`) runs first, so the backup's state cannot clear the switch.

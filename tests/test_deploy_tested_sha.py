@@ -107,13 +107,23 @@ def test_script_checks_out_the_resolved_sha_not_fetch_head() -> None:
     assert 'want_sha="${1:-}"' in text
 
 
+def test_skip_is_visible_in_the_workflow_log() -> None:
+    text = DEPLOY.read_text(encoding="utf-8")
+    assert "::notice::deploy skipped" in text
+
+
 def test_workflow_serialises_and_passes_head_sha_through_env() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
-    assert re.search(r"^concurrency:\n  group: deploy-main\n  cancel-in-progress: false$", text, re.M)
+    # Job level: a run skipped by `if` must not take the one pending slot from a green run.
+    assert not re.search(r"^concurrency:", text, re.M)
+    assert re.search(
+        r"^    concurrency:\n      group: deploy-main\n      cancel-in-progress: false$", text, re.M
+    )
+    assert text.index("    if: >-") < text.index("    concurrency:")
     assert "DEPLOY_SHA: ${{ github.event.workflow_run.head_sha }}" in text
     run_lines = text.split("run: |", 1)[1]
     assert "${{" not in run_lines
-    assert 'sudo -n -l "$script" "$DEPLOY_SHA"' in run_lines
+    assert '[[ -n "$DEPLOY_SHA" ]] && sudo -n -l "$script" "$DEPLOY_SHA"' in run_lines
     assert 'sudo -n "$script" "$DEPLOY_SHA"' in run_lines
     # The fallback is exactly the previous call.
     assert '\n            sudo "$script"\n' in run_lines

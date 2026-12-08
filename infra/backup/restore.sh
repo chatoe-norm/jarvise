@@ -39,9 +39,25 @@ done
 [[ -d "$FROM" ]] || { echo "--from DIR required and must exist" >&2; exit 2; }
 log() { printf '[restore %s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 die() { echo "restore refused: $*" >&2; exit 2; }
+# env_get KEY: the last KEY=value in $ROOT/.env, with CR, spaces, quotes and "export " removed.
 env_get() {
   [[ -f "$ROOT/.env" ]] || return 0
-  awk -F= -v k="$1" '$1==k{sub(/^[^=]*=/,""); print; exit}' "$ROOT/.env"
+  awk -v k="$1" '
+    { sub(/\r$/, ""); sub(/^[ \t]*(export[ \t]+)?/, "") }
+    index($0, k "=") == 1 { v = substr($0, length(k) + 2) }
+    END {
+      gsub(/^[ \t]+|[ \t]+$/, "", v)
+      if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
+      print v
+    }' "$ROOT/.env"
+}
+
+# Same truth set as jarvise_trade.flags.live_trading_enabled.
+live_trading_on() {
+  case "$(env_get JARVISE_LIVE_TRADING | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 redis_cli() { "${COMPOSE[@]}" exec -T redis redis-cli "$@"; }
@@ -91,27 +107,27 @@ fi
 cat "$FROM/MANIFEST" 2>/dev/null || true
 [[ "$VERIFY" -eq 1 && $((DO_SQLITE+DO_QDRANT+DO_REDIS+DO_OPENCLAW)) -eq 0 ]] && { log "verify only — done"; exit 0; }
 
-if [[ "$(env_get JARVISE_LIVE_TRADING | tr '[:upper:]' '[:lower:]')" == "true" ]]; then
-  die "JARVISE_LIVE_TRADING=true in $ROOT/.env; set it to false and redeploy first (an engaged kill switch flattens live spot)"
+SAFETY=$((DO_SQLITE+DO_REDIS))
+if [[ "$SAFETY" -gt 0 ]] && live_trading_on; then
+  die "JARVISE_LIVE_TRADING is on (JARVISE_LIVE_TRADING=true or 1/yes/on) in $ROOT/.env; set it to false and redeploy first (an engaged kill switch flattens live spot)"
 fi
 if [[ "$DO_SQLITE" -eq 1 ]]; then
   [[ -n "${TMP:-}" ]] || { echo "no jarvise.db.gz in archive" >&2; exit 1; }
+  uid="$(env_get JARVISE_UID)"; uid="${uid:-1000}"
+  gid="$(env_get JARVISE_GID)"; gid="${gid:-1000}"
+  [[ "$uid" =~ ^[0-9]+$ && "$gid" =~ ^[0-9]+$ ]] || die "JARVISE_UID/JARVISE_GID must be numeric"
 fi
 if [[ "$DO_REDIS" -eq 1 ]]; then
   RV="$(compose_volume jarvise_redis)"
   [[ -n "$RV" ]] || { echo "redis compose volume not found; run compose up once first" >&2; exit 1; }
 fi
 
-SAFETY=$((DO_SQLITE+DO_REDIS))
 if [[ "$SAFETY" -gt 0 ]]; then
   log "stopping writers (${WRITERS[*]}) until the kill switch is engaged"
   "${COMPOSE[@]}" stop "${WRITERS[@]}" >/dev/null
 fi
 
 if [[ "$DO_SQLITE" -eq 1 ]]; then
-  uid="$(env_get JARVISE_UID)"; uid="${uid:-1000}"
-  gid="$(env_get JARVISE_GID)"; gid="${gid:-1000}"
-  [[ "$uid" =~ ^[0-9]+$ && "$gid" =~ ^[0-9]+$ ]] || die "JARVISE_UID/JARVISE_GID must be numeric"
   log "restoring sqlite (owner $uid:$gid)"
   DB="$ROOT/data/analytics/jarvise.db"
   [[ -f "$DB" ]] && cp -a "$DB" "$DB.pre-restore.$(date -u +%s)"

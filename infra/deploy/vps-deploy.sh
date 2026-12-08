@@ -54,6 +54,7 @@ git fetch origin main
 fetched_sha="$(git rev-parse FETCH_HEAD)"
 deploy_sha="$(resolve_deploy_sha "$want_sha" "$fetched_sha")" || exit 2
 if [[ -z "$deploy_sha" ]]; then
+  echo "::notice::deploy skipped; main moved past the tested commit, the newer CI run deploys"
   exit 0
 fi
 git checkout -f -B main "$deploy_sha"

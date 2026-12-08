@@ -31,6 +31,9 @@ fi
 if [[ "$1" == "compose" ]]; then
   shift
   while [[ "$1" == "-f" ]]; do shift 2; done
+  # Stopping redis loses its keys (the restored volume replaces them), so an engage
+  # that ran before the Redis restore would not survive.
+  if [[ "$1" == "stop" && " $* " == *" redis "* ]]; then rm -f "$state"/key_*; exit 0; fi
   if [[ "$1" == "exec" ]]; then
     [[ -f "$state/redis_down" ]] && exit 1
     shift 3  # exec -T redis
@@ -39,7 +42,7 @@ if [[ "$1" == "compose" ]]; then
     case "$1" in
       PING) echo PONG ;;
       SET) [[ -f "$state/set_fails" ]] && exit 1; printf '%s' "$3" > "$state/key_$(printf '%s' "$2" | tr ':' '_')"; echo OK ;;
-      GET) f="$state/key_$(printf '%s' "$2" | tr ':' '_')"; [[ -f "$f" ]] && cat "$f"; echo ;;
+      GET) [[ -f "$state/get_wrong" ]] && { echo 0; exit 0; }; f="$state/key_$(printf '%s' "$2" | tr ':' '_')"; [[ -f "$f" ]] && cat "$f"; echo ;;
     esac
     exit 0
   fi
@@ -65,12 +68,11 @@ def _need_tools() -> None:
         pytest.skip("POSIX shell")
 
 
-def _setup(tmp_path: Path, *, live: str = "false") -> tuple[Path, Path, dict[str, str]]:
+def _setup(tmp_path: Path, *, live: str = "false", eol: str = "\n") -> tuple[Path, Path, dict[str, str]]:
     root = tmp_path / "jarvise"
     (root / "data" / "analytics").mkdir(parents=True)
-    (root / ".env").write_text(
-        f"JARVISE_UID=4242\nJARVISE_GID=4343\nJARVISE_LIVE_TRADING={live}\n", encoding="utf-8"
-    )
+    lines = ["JARVISE_UID=4242", "JARVISE_GID=4343", f"JARVISE_LIVE_TRADING={live}"]
+    (root / ".env").write_bytes(eol.join([*lines, ""]).encode())
     backup = tmp_path / "backups" / "2026-12-08"
     backup.mkdir(parents=True)
     db = tmp_path / "src.db"
@@ -148,6 +150,8 @@ def test_redis_restore_engages_after_the_volume_returns(tmp_path: Path) -> None:
     engage = _index(calls, "redis-cli SET jarvise:kill_switch 1")
     writers = _index(calls, "start jobs web n8n")
     assert _index(calls, "stop jobs web n8n") < _index(calls, "stop redis") < redis_start < engage < writers
+    # Outcome, not just order: the fake drops keys on `stop redis`, so the switch is set afterwards.
+    assert (Path(env["FAKE_STATE"]) / "key_jarvise_kill_switch").read_text(encoding="utf-8") == "1"
 
 
 def test_engage_failure_keeps_writers_stopped(tmp_path: Path) -> None:
@@ -162,14 +166,69 @@ def test_engage_failure_keeps_writers_stopped(tmp_path: Path) -> None:
     assert not any("start jobs web n8n" in c for c in calls)
 
 
-def test_live_trading_on_refuses_before_touching_anything(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("live", "eol"),
+    [
+        ("TRUE", "\n"),
+        ("1", "\n"),
+        ("yes", "\n"),
+        ("on", "\n"),
+        ('"true"', "\n"),
+        ("'1'", "\n"),
+        ("true", "\r\n"),
+        (" true ", "\n"),
+    ],
+)
+def test_live_trading_on_refuses_before_touching_anything(tmp_path: Path, live: str, eol: str) -> None:
     _need_tools()
-    _root, backup, env = _setup(tmp_path, live="TRUE")
+    _root, backup, env = _setup(tmp_path, live=live, eol=eol)
     out = _run(backup, env, "--sqlite")
     assert out.returncode == 2
     assert "JARVISE_LIVE_TRADING=true" in out.stderr
     calls = _calls(env)
     assert not any(" stop " in f" {c} " or "install" in c or "redis-cli" in c for c in calls)
+
+
+@pytest.mark.parametrize("live", ["false", "0", "", "off"])
+def test_live_trading_off_values_proceed(tmp_path: Path, live: str) -> None:
+    _need_tools()
+    _root, backup, env = _setup(tmp_path, live=live, eol="\r\n")
+    out = _run(backup, env, "--sqlite")
+    assert out.returncode == 0, out.stderr
+
+
+def test_qdrant_only_restore_is_allowed_with_live_on(tmp_path: Path) -> None:
+    _need_tools()
+    _root, backup, env = _setup(tmp_path, live="true")
+    out = _run(backup, env, "--qdrant")
+    assert out.returncode == 0, out.stderr
+    assert not any("redis-cli" in c or "jobs web n8n" in c for c in _calls(env))
+
+
+def test_redis_never_answering_keeps_writers_stopped(tmp_path: Path) -> None:
+    _need_tools()
+    _root, backup, env = _setup(tmp_path)
+    (Path(env["FAKE_STATE"]) / "redis_down").write_text("", encoding="utf-8")
+    # Stub sleep so the 30 PING retries do not take 30 s.
+    script = 'sleep() { :; }; export -f sleep; exec bash "$0" "$@"'
+    out = subprocess.run(
+        ["bash", "-c", script, str(RESTORE), "--from", str(backup), "--sqlite"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert out.returncode == 3
+    assert not any("start jobs web n8n" in c for c in _calls(env))
+
+
+def test_readback_mismatch_keeps_writers_stopped(tmp_path: Path) -> None:
+    _need_tools()
+    _root, backup, env = _setup(tmp_path)
+    (Path(env["FAKE_STATE"]) / "get_wrong").write_text("", encoding="utf-8")
+    out = _run(backup, env, "--sqlite")
+    assert out.returncode == 3
+    assert not any("start jobs web n8n" in c for c in _calls(env))
 
 
 def test_verify_only_and_qdrant_only_do_not_touch_the_switch(tmp_path: Path) -> None:
@@ -183,15 +242,14 @@ def test_verify_only_and_qdrant_only_do_not_touch_the_switch(tmp_path: Path) -> 
     assert not any("redis-cli" in c or "jobs web n8n" in c for c in calls)
 
 
-def test_non_numeric_uid_is_refused_with_writers_stopped(tmp_path: Path) -> None:
+def test_non_numeric_uid_is_refused_before_anything_stops(tmp_path: Path) -> None:
     _need_tools()
     root, backup, env = _setup(tmp_path)
     (root / ".env").write_text("JARVISE_UID=x\n", encoding="utf-8")
     out = _run(backup, env, "--sqlite")
     assert out.returncode == 2
     calls = _calls(env)
-    assert not any("install" in c for c in calls)
-    assert not any("start jobs web n8n" in c for c in calls)
+    assert not any("install" in c or "stop" in c or "redis-cli" in c for c in calls)
 
 
 def test_dr_doc_matches_the_script() -> None:
@@ -199,3 +257,4 @@ def test_dr_doc_matches_the_script() -> None:
     assert "restored from Redis" not in text
     assert "engages the kill switch" in text
     assert "JARVISE_LIVE_TRADING=true" in text
+    assert "--qdrant" in text
