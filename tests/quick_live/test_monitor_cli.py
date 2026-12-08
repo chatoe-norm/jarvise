@@ -426,7 +426,20 @@ def test_migration_55_is_idempotent_and_an_old_db_opens(tmp_path: Path) -> None:
         again.close()
 
 
-def test_tracked_symbols_matches_the_private_set_and_the_diff_is_additive(tmp_path: Path) -> None:
+def _git(root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            args,
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        pytest.skip(f"git failed ({exc}); not fetching")
+
+
+def test_tracked_symbols_matches_the_private_set(tmp_path: Path) -> None:
     conn, fp = _account(tmp_path, "track.db")
     try:
         assert _admit(conn, ExchangeBook(), fp, proposal=_deal(cap="100")).ok
@@ -436,19 +449,44 @@ def test_tracked_symbols_matches_the_private_set_and_the_diff_is_additive(tmp_pa
         )
     finally:
         conn.close()
+
+
+def test_ledger_diff_against_merge_base_is_additive() -> None:
+    """Append-only ledger.py versus the fork from origin/main.
+
+    A shallow checkout has no origin/main ref. After merge, ledger.py matches
+    that base, so the diff is empty. Both skip. This test never fetches.
+    """
     root = Path(__file__).resolve().parents[2]
-    diff = subprocess.run(
-        ["git", "diff", "origin/main", "--", "src/jarvise_assist/quick_live/ledger.py"],
-        cwd=root,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
-    assert diff
-    for line in diff.splitlines():
+    ref = _git(root, ["git", "rev-parse", "--verify", "--quiet", "origin/main"])
+    if ref.returncode != 0 or not ref.stdout.strip():
+        pytest.skip("origin/main is not available in this checkout; not fetching")
+    base = _git(root, ["git", "merge-base", "HEAD", "origin/main"])
+    if base.returncode != 0 or not base.stdout.strip():
+        detail = (base.stderr or base.stdout).strip() or str(base.returncode)
+        pytest.skip(f"git merge-base HEAD origin/main failed ({detail}); not fetching")
+    diff = _git(
+        root,
+        [
+            "git",
+            "diff",
+            base.stdout.strip(),
+            "--",
+            "src/jarvise_assist/quick_live/ledger.py",
+        ],
+    )
+    if diff.returncode != 0:
+        detail = (diff.stderr or diff.stdout).strip() or str(diff.returncode)
+        pytest.skip(f"git diff against the merge-base failed ({detail}); not fetching")
+    text = diff.stdout
+    if not text.strip():
+        pytest.skip(
+            "ledger.py matches the merge-base with origin/main; the additive diff is meaningless after merge"
+        )
+    for line in text.splitlines():
         if line.startswith("-") and not line.startswith("---"):
             raise AssertionError(line)
-    assert "def tracked_symbols(" in diff
+    assert "def tracked_symbols(" in text
 
 
 def _clear_args(db: Path) -> list[str]:
