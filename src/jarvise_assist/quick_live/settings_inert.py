@@ -495,6 +495,125 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
             "uses the default. Alert only: no order, and the 2 hour stale report stays."
         ),
     ),
+    InertSetting(
+        key="quick_recv_window_ms",
+        alias="qrecv",
+        default=5000,
+        minimum=1000,
+        maximum=10000,
+        help="recvWindow on Quick reads, in milliseconds. A missing or garbled value uses the default.",
+    ),
+    InertSetting(
+        key="quick_write_recv_window_ms",
+        alias="qwrecv",
+        default=3000,
+        minimum=500,
+        maximum=10000,
+        help=(
+            "recvWindow on Quick writes, in milliseconds. "
+            "quick_dispatch_valid_ms must be at least this value. "
+            "A missing or garbled value uses the default."
+        ),
+    ),
+    InertSetting(
+        key="quick_time_sync_min",
+        alias="qsync",
+        default=10,
+        minimum=1,
+        maximum=60,
+        help="Minutes a Quick clock estimate may be reused. A missing or garbled value uses the default.",
+    ),
+    InertSetting(
+        key="quick_max_clock_skew_ms",
+        alias="qskew",
+        default=1000,
+        minimum=100,
+        maximum=5000,
+        help=(
+            "Refuse a Quick write that is not protective when |offset| + uncertainty "
+            "exceeds this many milliseconds. A missing or garbled value uses the default."
+        ),
+    ),
+    InertSetting(
+        key="quick_http_timeout_s",
+        alias="qhttp",
+        default=10,
+        minimum=3,
+        maximum=30,
+        help="HTTP timeout for Quick reads and public calls, in seconds. A missing or garbled value uses the default.",
+    ),
+    InertSetting(
+        key="quick_write_timeout_s",
+        alias="qwhttp",
+        default=3,
+        minimum=1,
+        maximum=10,
+        help=(
+            "HTTP timeout for Quick writes, in seconds. "
+            "It must be at most quick_write_recv_window_ms/1000. "
+            "A missing or garbled value uses the default."
+        ),
+    ),
+    InertSetting(
+        key="quick_probe_limit_dev_pct",
+        alias="qfar",
+        default=20,
+        minimum=5,
+        maximum=50,
+        help=(
+            "Percent the demo probe limit sits away from the mark, on the non-marketable side. "
+            "A missing or garbled value uses the default."
+        ),
+    ),
+    InertSetting(
+        key="quick_protect_stale_exinfo_max_min",
+        alias="qpexinfo",
+        default=1440,
+        minimum=60,
+        maximum=10080,
+        help=(
+            "Minutes a protective, close, or cancel leg may keep using a cached exchangeInfo "
+            "after a refresh fails. An entry stays on a fresh cache. "
+            "A missing or garbled value uses the default."
+        ),
+    ),
+    InertSetting(
+        key="quick_protect_stale_clock_max_min",
+        alias="qpclock",
+        default=60,
+        minimum=10,
+        maximum=1440,
+        help=(
+            "Minutes a protective, close, or cancel leg may keep using a clock estimate "
+            "after a time refresh fails. An entry never signs with a stale offset. "
+            "Must be at least quick_time_sync_min. "
+            "A missing or garbled value uses the default."
+        ),
+    ),
+    InertSetting(
+        key="quick_protect_stale_alert_min",
+        alias="qpalert",
+        default=15,
+        minimum=1,
+        maximum=120,
+        help=(
+            "Minutes between repeated alerts that a protective leg is using a stale "
+            "clock or exchangeInfo cache, per venue and kind. "
+            "A missing or garbled value uses the default."
+        ),
+    ),
+    InertSetting(
+        key="quick_exchange_info_fail_backoff_s",
+        alias="qxback",
+        default=60,
+        minimum=5,
+        maximum=600,
+        help=(
+            "Seconds to wait after a failed exchangeInfo refresh before fetching again. "
+            "A strict caller during the wait fails closed. A protective caller may keep "
+            "a stale cache inside its own bound. A missing or garbled value uses the default."
+        ),
+    ),
 )
 
 

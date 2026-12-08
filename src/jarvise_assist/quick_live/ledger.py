@@ -58,7 +58,7 @@ import sqlite3
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 
@@ -246,13 +246,17 @@ class Proposal:
 
 @dataclass(frozen=True)
 class RateWindow:
-    """One injected limit window. ``interval_s`` is never fetched live."""
+    """One injected limit window. ``interval_s`` is never fetched live.
+
+    ``limit_value`` is ``None`` only for a cooldown or ban hold when the
+    exchange limit is not known yet. That row does not invent a limit.
+    """
 
     scope: str
     scope_id: str
     kind: str
     interval_s: int
-    limit_value: int
+    limit_value: int | None
     used: int
     cost: int = 0
 
@@ -419,6 +423,18 @@ def guarded_call(reader: LedgerReader, method: str, /, **kwargs: Any) -> Any:
     """Call one reader method. Fails when a ledger transaction is open."""
     _guard(method)
     return getattr(reader, method)(**kwargs)
+
+
+def assert_no_ledger_io(method: str, conn: sqlite3.Connection | None = None) -> None:
+    """Raise ``LedgerIoError`` when a ledger transaction is open.
+
+    Network code calls this before a socket and before a rate write so a
+    request cannot run inside ``BEGIN IMMEDIATE``. A caller that began its
+    own transaction is refused the same way as the ledger context.
+    """
+    _guard(method)
+    if conn is not None and conn.in_transaction:
+        raise LedgerIoError(method)
 
 
 def _read(reader: LedgerReader, method: str, /, **kwargs: Any) -> Any:
@@ -1185,20 +1201,31 @@ def _entry_cap(limit_value: int, settings: LedgerSettings) -> int:
     return quick_budget * keep // _PCT
 
 
-def _check_window(window: RateWindow) -> None:
+def _check_window(window: RateWindow, *, allow_missing_limit: bool = False) -> None:
     if window.scope not in {"ip", "account"}:
         raise ValueError("scope")
     if window.kind not in {"ip_weight", "account_orders"}:
         raise ValueError("kind")
     if type(window.interval_s) is not int or window.interval_s <= 0:
         raise ValueError("interval_s")
-    if type(window.limit_value) is not int or window.limit_value <= 0:
+    if window.limit_value is None:
+        if not allow_missing_limit:
+            raise ValueError("limit_value")
+    elif type(window.limit_value) is not int or window.limit_value <= 0:
         raise ValueError("limit_value")
     if type(window.used) is not int or window.used < 0:
         raise ValueError("used")
     if type(window.cost) is not int or window.cost < 0:
         raise ValueError("cost")
     _text(window.scope_id, "scope_id")
+
+
+def _aligned_window_start(now_ms: int, interval_s: int) -> int:
+    """Start of the exchange window that contains ``now_ms``. Clock-aligned."""
+    span = interval_s * _MS_PER_S
+    if span <= 0:
+        return now_ms
+    return now_ms - (now_ms % span)
 
 
 def _rate_row(conn: sqlite3.Connection, venue: str, window: RateWindow) -> sqlite3.Row | None:
@@ -1213,11 +1240,17 @@ def _rate_row(conn: sqlite3.Connection, venue: str, window: RateWindow) -> sqlit
 
 
 def _window_used(row: sqlite3.Row | None, window: RateWindow, now_ms: int) -> tuple[int, int]:
+    """Header ``used`` inside one exchange window. A newer window replaces it.
+
+    The header is the exchange's count for the current aligned window. A
+    higher stored count from the previous window is not kept.
+    """
+    header_start = _aligned_window_start(now_ms, window.interval_s)
     if row is None or row["window_start_ms"] is None:
-        return window.used, now_ms
+        return window.used, header_start
     start = int(row["window_start_ms"])
-    if now_ms - start >= window.interval_s * _MS_PER_S:
-        return window.used, now_ms
+    if header_start > start or now_ms - start >= window.interval_s * _MS_PER_S:
+        return window.used, header_start
     stored = int(row["used"])
     return stored if stored > window.used else window.used, start
 
@@ -1308,6 +1341,8 @@ def _budget_block(
     if settings.rate_trust_mode != "enforce":
         return None
     for window in windows:
+        if type(window.limit_value) is not int:
+            continue
         used, _start = _window_used(_rate_row(conn, venue, window), window, now_ms)
         if used + window.cost > _entry_cap(window.limit_value, settings):
             return "rate_budget"
@@ -1400,6 +1435,36 @@ def _limit_delay_ms(
     return delay
 
 
+def _keep_known_limit(window: RateWindow, row: sqlite3.Row | None) -> RateWindow:
+    """A hold with no limit must not wipe a limit the ledger already stored."""
+    if window.limit_value is not None or row is None or row["limit_value"] is None:
+        return window
+    return replace(window, limit_value=int(row["limit_value"]))
+
+
+def exchange_limit_until_ms(
+    conn: sqlite3.Connection | None,
+    *,
+    venue: str,
+    now_ms: int,
+    window: RateWindow,
+    ban: bool,
+    retry_after_s: int | None,
+    settings: LedgerSettings | None = None,
+) -> int:
+    """The until-time ``apply_exchange_limit`` would store. Does not write."""
+    resolved = resolve_ledger_settings(settings, conn)
+    wall = _ms(now_ms, "now_ms")
+    row = None
+    if conn is not None:
+        try:
+            row = _rate_row(conn, _venue(venue), window)
+        except sqlite3.Error:
+            row = None
+    delay = _limit_delay_ms(resolved, row, ban=ban, retry_after_s=retry_after_s, now_ms=wall)
+    return wall + delay
+
+
 def apply_exchange_limit(
     conn: sqlite3.Connection,
     *,
@@ -1423,7 +1488,7 @@ def apply_exchange_limit(
     if not windows:
         raise ValueError("windows")
     for window in windows:
-        _check_window(window)
+        _check_window(window, allow_missing_limit=True)
     try:
         with _ledger_tx(conn, resolved):
             for window in windows:
@@ -1431,6 +1496,7 @@ def apply_exchange_limit(
                 delay = _limit_delay_ms(resolved, row, ban=banned, retry_after_s=retry_after_s, now_ms=wall)
                 until = wall + delay
                 used, start = _window_used(row, window, wall)
+                window = _keep_known_limit(window, row)
                 cooldown = None if row is None else row["cooldown_until_ms"]
                 ban = None if row is None else row["ban_until_ms"]
                 stamp = wall
@@ -1461,6 +1527,57 @@ def apply_exchange_limit(
         return LedgerResult(False, "db_failed")
     if banned:
         _alert(alert, "ban", "rate")
+    return LedgerResult(True, "recorded")
+
+
+def record_rate_observation(
+    conn: sqlite3.Connection,
+    *,
+    venue: str,
+    now_ms: int,
+    windows: tuple[RateWindow, ...],
+    http_status: int | None = None,
+    code: int | None = None,
+    retry_after_s: int | None = None,
+    alert: AlertHook | None = None,
+    settings: LedgerSettings | None = None,
+) -> LedgerResult:
+    """Record weight and order-count headers, or a 429 / -1003 / 418.
+
+    Header ``used`` is absolute (``add_cost`` stays off). A 418 or 429 uses
+    ``apply_exchange_limit``. No network, and no write while a ledger
+    transaction is already open. An empty non-limit observation is a no-op.
+    """
+    assert_no_ledger_io("record_rate_observation", conn)
+    banned = http_status == _HTTP_BAN
+    limited = http_status == _HTTP_TOO_MANY or code == _CODE_TOO_MANY
+    if not windows and not banned and not limited:
+        return LedgerResult(True, "empty")
+    if banned or limited:
+        if not windows:
+            return LedgerResult(False, "no_window")
+        return apply_exchange_limit(
+            conn,
+            venue=venue,
+            now_ms=now_ms,
+            windows=windows,
+            http_status=http_status,
+            code=code,
+            retry_after_s=retry_after_s,
+            alert=alert,
+            settings=settings,
+        )
+    resolved = resolve_ledger_settings(settings, conn)
+    venue_s = _venue(venue)
+    wall = _ms(now_ms, "now_ms")
+    for window in windows:
+        _check_window(window)
+    try:
+        with _ledger_tx(conn, resolved):
+            _record_windows(conn, venue_s, windows, wall, add_cost=False)
+    except sqlite3.Error:
+        _rollback_quietly(conn)
+        return LedgerResult(False, "db_failed")
     return LedgerResult(True, "recorded")
 
 

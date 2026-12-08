@@ -24,6 +24,8 @@ UNKNOWN_CODES: frozenset[int] = frozenset({-1006, -1007})
 _LEGS: frozenset[str] = frozenset({"entry", "sl", "tp1", "tp2", "close", "limit", "cancel", "trim"})
 _IN_FLIGHT: frozenset[str] = frozenset({"RECORDED", "SENT"})
 ENTRY_LEGS: frozenset[str] = frozenset({"entry", "limit"})
+# Stop, take-profit, reduce-only close, trim, and cancel. Not an entry or an increase.
+PROTECT_STALE_LEGS: frozenset[str] = frozenset({"sl", "tp1", "tp2", "close", "cancel", "trim"})
 
 
 def family_legs(leg: str) -> frozenset[str]:

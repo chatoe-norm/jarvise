@@ -280,7 +280,11 @@ def classify_signed_write(
 
 
 def probe_allow() -> BlockedWrite:
-    """Stub for the future ``quick-demo-probe`` CLI. Nothing calls this from a transport."""
+    """Allow-list token for the owner-run demo probe.
+
+    The blocked window accepts this token without a venue check. The probe
+    command itself refuses every host other than the demo base URL.
+    """
     return BlockedWrite(probe=PROBE_NAME)
 
 
@@ -308,8 +312,8 @@ def gate_signed_write(
 ) -> str | None:
     """None when the signed call may proceed. Otherwise the Thai refusal.
 
-    ``allow`` is the blocked-window allow-list. The shared futures client does
-    not pass one: Quick has no signed transport on this client yet.
+    ``allow`` is the blocked-window allow-list. ``BinanceTradeClient`` does not
+    pass one. The Quick transport passes its own allow.
     """
     kind = classify_signed_write(method, path, params)
     if kind is None:

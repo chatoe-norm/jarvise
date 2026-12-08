@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
+from tests.quick_live.http_guard import install_socket_guard
+from tests.quick_live.test_adapter import _INFO
+from tests.quick_live.test_transport_rf1 import _dispatch, _world
 
 from jarvise_assist.quick_config import (
     GROUP_LABELS,
@@ -25,8 +30,11 @@ from jarvise_assist.quick_config_ui import (
     render_settings_home,
 )
 from jarvise_assist.quick_execute import quick_execute_enabled
+from jarvise_assist.quick_live.client import ADAPTER_PROBE_REFUSED, DispatchContext, QuickTransportError
 from jarvise_assist.quick_live.settings_inert import INERT_REGISTRY, inert_by_name
+from jarvise_assist.quick_live.transport import DEMO_FAPI_BASE
 from jarvise_assist.store import ensure_settings
+from jarvise_assist.venue_window import PROBE_NAME, BlockedWrite
 from jarvise_ingest.db import open_db
 
 _QUICK_VALUES = (None, "off", "on", "dryrun", "testnet", "live", "junk")
@@ -159,6 +167,17 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "quick_main_sweep_exempt",
         "shared_reservation_ttl_s",
         "venue_window_hold_alert_min",
+        "quick_recv_window_ms",
+        "quick_write_recv_window_ms",
+        "quick_time_sync_min",
+        "quick_max_clock_skew_ms",
+        "quick_http_timeout_s",
+        "quick_write_timeout_s",
+        "quick_probe_limit_dev_pct",
+        "quick_protect_stale_exinfo_max_min",
+        "quick_protect_stale_clock_max_min",
+        "quick_protect_stale_alert_min",
+        "quick_exchange_info_fail_backoff_s",
     ]
     entry = INERT_REGISTRY[0]
     assert entry.alias == "dbbusy"
@@ -357,3 +376,106 @@ def test_main_paths_do_not_import_quick_repo() -> None:
     store = (root / "store.py").read_text(encoding="utf-8")
     assert "def claim_exec_intent_for_recovery(" in store
     assert "def renew_exec_recovery_lease(" in store
+
+
+def _private_execute_attrs(tree: ast.AST) -> list[str]:
+    """Names like ``x._sign_params`` after ``import jarvise_assist.execute as x``."""
+    module_aliases: set[str] = set()
+    package_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "jarvise_assist.execute":
+                    if alias.asname:
+                        module_aliases.add(alias.asname)
+                    else:
+                        package_aliases.add("jarvise_assist")
+        if isinstance(node, ast.ImportFrom) and node.module == "jarvise_assist":
+            for alias in node.names:
+                if alias.name == "execute":
+                    module_aliases.add(alias.asname or "execute")
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Attribute) or not node.attr.startswith("_"):
+            continue
+        value = node.value
+        if isinstance(value, ast.Name) and value.id in module_aliases:
+            found.append(node.attr)
+        if (
+            isinstance(value, ast.Attribute)
+            and value.attr == "execute"
+            and isinstance(value.value, ast.Name)
+            and value.value.id in package_aliases
+        ):
+            found.append(node.attr)
+    return found
+
+
+def test_execute_alias_private_attribute_is_caught() -> None:
+    tree = ast.parse("import jarvise_assist.execute as x\nvalue = x._sign_params\n")
+    assert _private_execute_attrs(tree) == ["_sign_params"]
+    direct = ast.parse("import jarvise_assist.execute\nvalue = jarvise_assist.execute._request\n")
+    assert _private_execute_attrs(direct) == ["_request"]
+
+
+def test_quick_live_imports_no_execute_private() -> None:
+    root = Path(__file__).resolve().parents[2] / "src" / "jarvise_assist" / "quick_live"
+    assert (root / "transport.py").is_file()
+    for path in root.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        assert "BinanceTradeClient" not in text, path
+        assert "_sign_params" not in text, path
+        assert "execute._" not in text, path
+        assert "ลองใหม่" not in text, path
+        tree = ast.parse(text)
+        assert _private_execute_attrs(tree) == [], path
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom) or node.module != "jarvise_assist.execute":
+                continue
+            for alias in node.names:
+                assert not alias.name.startswith("_"), (path, alias.name)
+                assert alias.name != "BinanceTradeClient"
+
+
+def test_only_probe_calls_probe_allow() -> None:
+    root = Path(__file__).resolve().parents[2] / "src"
+    callers: list[str] = []
+    constructors: list[str] = []
+    for path in root.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        relative = str(path.relative_to(root))
+        if "probe_allow" in text:
+            callers.append(relative)
+        if "BlockedWrite(probe=" in text:
+            constructors.append(relative)
+    assert sorted(callers) == [
+        "jarvise_assist/quick_live/probe.py",
+        "jarvise_assist/venue_window.py",
+    ]
+    assert constructors == ["jarvise_assist/venue_window.py"]
+    client = (root / "jarvise_assist/quick_live/client.py").read_text(encoding="utf-8")
+    assert "dispatch.allow.probe == PROBE_NAME" in client
+
+
+def test_adapter_refuses_a_probe_blocked_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A probe token passed to the adapter sends nothing, including on demo."""
+    install_socket_guard(monkeypatch)
+    posted: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posted.append(request.url.path)
+        if request.url.path == "/fapi/v1/time":
+            return httpx.Response(200, json={"serverTime": 1_700_000_000_000})
+        if request.url.path == "/fapi/v1/exchangeInfo":
+            return httpx.Response(200, json=_INFO)
+        return httpx.Response(200, json={})
+
+    box = _world(tmp_path, handler, base_url=DEMO_FAPI_BASE, venue="demo")
+    spec = _dispatch(box, leg="close", attempt_id="probe-adapt", client_order_id="cidprobeadapt").spec
+    allow = BlockedWrite(probe=PROBE_NAME, origin="quick", venue="demo")
+    with pytest.raises(QuickTransportError) as raised:
+        box.adapter.set_leverage("BTCUSDT", 5, dispatch=DispatchContext(spec=spec, allow=allow))
+    assert raised.value.sent is False
+    assert raised.value.reason_th == ADAPTER_PROBE_REFUSED
+    assert posted == []

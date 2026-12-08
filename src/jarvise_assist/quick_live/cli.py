@@ -40,6 +40,13 @@ def register_quick_account(parent: typer.Typer) -> None:
     parent.add_typer(quick_account_app, name="quick-account")
 
 
+def register_quick_demo_probe(parent: typer.Typer) -> None:
+    """Demo-only probe. The command itself refuses every non-demo host."""
+    from jarvise_assist.quick_live.probe import register_probe
+
+    register_probe(parent)
+
+
 @quick_account_app.command("label")
 def label_command(
     venue: Annotated[str, typer.Option("--venue", help="demo, live, or paper.")],
