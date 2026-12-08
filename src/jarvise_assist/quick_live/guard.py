@@ -3,9 +3,11 @@
 Symbol reads run in waves of ``quick_guard_parallel``. ``quick_guard_pass_reserve``
 is not subtracted here: it stays registered for PR-4b restore tasks. Outstanding
 futures, including ones already abandoned, stay at or below
-``quick_guard_parallel`` (default 4, bounds 1–8). A future that passes
-``quick_guard_symbol_budget_s`` is abandoned: its thread is not joined, and its
-result is never written. Each lane thread and each symbol worker opens its own
+``quick_guard_parallel`` (default 4, bounds 1–8). A future that passes the
+modeled wave budget (symbol budget, trade pages, and id resolution — the same
+terms as ``sla_bounds``, not a new formula) is abandoned: its thread is not
+joined, and its result is never written. A symbol with no outcome fails the
+pass. Each lane thread and each symbol worker opens its own
 SQLite connection, reader, and transport. Results that cross threads are frozen
 values. Nothing here places, cancels, or posts an order.
 """
@@ -67,7 +69,7 @@ logger = logging.getLogger(__name__)
 _TIMEOUT: ContextVar[int | None] = ContextVar("quick_guard_read_timeout_s", default=None)
 _WRITE_HEADS = frozenset({"insert", "update", "delete", "replace", "begin", "create", "alter", "drop"})
 # Wake used to notice a stop or a new epoch while a symbol job is still running.
-# The abandon deadline is the inert ``quick_guard_symbol_budget_s``.
+# The abandon deadline is the modeled wave, measured from submit.
 _STOP_SLICE_S = 0.05
 
 
@@ -811,11 +813,24 @@ def _protect_exchange(
             return 0, True
         bound = _bind_reader(reader)
         try:
-            outcomes = [
-                _timed_read(conn, bound, venue, account_fp, symbol, settings, clock, now_ms)
-                for symbol in symbols
-                if should_stop is None or not should_stop()
-            ]
+            outcomes = []
+            for symbol in symbols:
+                if should_stop is not None and should_stop():
+                    outcomes.append(_lane_failed(conn, venue, account_fp, symbol, settings, now_ms))
+                    continue
+                outcomes.append(
+                    _timed_read(
+                        conn,
+                        bound,
+                        venue,
+                        account_fp,
+                        symbol,
+                        settings,
+                        clock,
+                        now_ms,
+                        _now(clock, now_ms),
+                    )
+                )
         finally:
             _close_reader(bound)
         return _apply_outcomes(conn, venue, account_fp, outcomes, settings, alerts, failures, now_ms)
@@ -833,11 +848,23 @@ def _protect_exchange(
             now_ms,
             work,
             should_stop,
+            conn,
         )
     finally:
         if own_work:
             work.shutdown()
     return _apply_outcomes(conn, venue, account_fp, pooled, settings, alerts, failures, now_ms)
+
+
+def _wave_budget_s(settings: _PassSettings) -> float:
+    """Seconds from submit until a symbol job is abandoned.
+
+    Matches the wave inside ``sla_bounds``: symbol budget, then trade pages,
+    then id resolution. The SLA formula and its pins are unchanged.
+    """
+    return float(
+        settings.symbol_budget_s + settings.max_pages * settings.read_timeout_s + settings.id_resolve_budget_s
+    )
 
 
 def _collect_symbols(
@@ -851,27 +878,32 @@ def _collect_symbols(
     now_ms: int,
     work: LaneWork,
     should_stop: Callable[[], bool] | None,
+    conn: sqlite3.Connection,
 ) -> list[_Outcome]:
-    """Submit symbol jobs and keep only results that finish inside the budget.
+    """Submit symbol jobs and keep only results that finish inside the wave.
 
     The cap is ``quick_guard_parallel``, including jobs already abandoned.
-    A job still running at the budget, or after ``should_stop``, is revoked
-    and its return value is ignored. This thread writes nothing.
+    A job still running at the wave budget, a skipped cap slot, a revoked
+    permit, or a future that raises becomes a failed outcome built on this
+    lane connection. This thread writes nothing until the caller applies them.
     """
     parent = current_write_gate()
     cap = settings.sla.parallel if settings.sla.parallel >= 1 else 1
     outcomes: list[_Outcome] = []
+    done: set[str] = set()
     size = settings.wave_size if settings.wave_size >= 1 else 1
-    budget_s = float(settings.symbol_budget_s)
+    abandon_s = _wave_budget_s(settings)
     for offset in range(0, len(symbols), size):
         if _halted(should_stop):
             break
-        batch: list[tuple[Future[Any], JobPermit]] = []
+        batch: list[tuple[str, Future[Any], JobPermit]] = []
         for symbol in symbols[offset : offset + size]:
             if _halted(should_stop):
-                _abandon_batch(work, batch)
-                return outcomes
+                _abandon_batch(work, [(future, permit) for _symbol, future, permit in batch])
+                batch = []
+                break
             permit = JobPermit(parent)
+            origin = _now(clock, now_ms)
             future = work.submit(
                 cap,
                 _symbol_job,
@@ -884,15 +916,28 @@ def _collect_symbols(
                 clock,
                 factory,
                 now_ms,
+                origin,
             )
             if future is None:
                 logger.warning("quick guard outstanding cap")
+                outcomes.append(_lane_failed(conn, venue, account_fp, symbol, settings, now_ms))
+                done.add(symbol)
                 continue
-            batch.append((future, permit))
-        got, halted = _await_batch(work, batch, budget_s, should_stop)
+            batch.append((symbol, future, permit))
+        got, missed, halted = _await_batch(work, batch, abandon_s, should_stop)
         outcomes.extend(got)
+        done.update(item.symbol for item in got)
+        for symbol in missed:
+            if symbol in done:
+                continue
+            outcomes.append(_lane_failed(conn, venue, account_fp, symbol, settings, now_ms))
+            done.add(symbol)
         if halted:
             break
+    for symbol in symbols:
+        if symbol in done:
+            continue
+        outcomes.append(_lane_failed(conn, venue, account_fp, symbol, settings, now_ms))
     return outcomes
 
 
@@ -913,32 +958,39 @@ def _abandon_batch(work: LaneWork, batch: Sequence[tuple[Future[Any], JobPermit]
 
 def _await_batch(
     work: LaneWork,
-    batch: Sequence[tuple[Future[Any], JobPermit]],
+    batch: Sequence[tuple[str, Future[Any], JobPermit]],
     budget_s: float,
     should_stop: Callable[[], bool] | None,
-) -> tuple[list[_Outcome], bool]:
-    pending = {future: permit for future, permit in batch}
-    deadlines = {future: time.monotonic() + budget_s for future, _permit in batch}
+) -> tuple[list[_Outcome], list[str], bool]:
+    pending = {future: (symbol, permit) for symbol, future, permit in batch}
+    deadlines = {future: time.monotonic() + budget_s for _symbol, future, _permit in batch}
     outcomes: list[_Outcome] = []
+    missed: list[str] = []
     while pending:
         if _halted(should_stop):
-            _abandon_batch(work, list(pending.items()))
-            return outcomes, True
+            for future, (symbol, permit) in list(pending.items()):
+                _abandon(work, future, permit)
+                missed.append(symbol)
+            return outcomes, missed, True
         now = time.monotonic()
-        expired = [future for future in pending if now >= deadlines[future] or not pending[future].allow()]
+        expired = [future for future in pending if now >= deadlines[future] or not pending[future][1].allow()]
         for future in expired:
-            _abandon(work, future, pending.pop(future))
+            symbol, permit = pending.pop(future)
+            _abandon(work, future, permit)
+            missed.append(symbol)
         if not pending:
             break
         soonest = min(deadlines[future] for future in pending)
         slice_s = min(_STOP_SLICE_S, max(0.0, soonest - time.monotonic()))
         done, _waiting = wait(set(pending), timeout=slice_s, return_when=FIRST_COMPLETED)
         for future in done:
-            permit = pending.pop(future)
+            symbol, permit = pending.pop(future)
             outcome = _finished_outcome(work, future, permit)
-            if outcome is not None:
+            if outcome is None:
+                missed.append(symbol)
+            else:
                 outcomes.append(outcome)
-    return outcomes, False
+    return outcomes, missed, False
 
 
 def _finished_outcome(work: LaneWork, future: Future[Any], permit: JobPermit) -> _Outcome | None:
@@ -966,6 +1018,7 @@ def _symbol_job(
     clock: Clock | None,
     factory: ReaderFactory | None,
     now_ms: int,
+    origin_ms: int,
 ) -> _Outcome:
     """One symbol on a worker thread. The connection, reader, and transport are created here."""
     ctx = push_write_gate(permit)
@@ -984,12 +1037,12 @@ def _symbol_job(
             return _Outcome(symbol, (), 0, True, (), kind)
         bound = _bind_reader(reader)
         try:
-            return _timed_read(conn, bound, venue, account_fp, symbol, settings, clock, now_ms)
+            return _timed_read(conn, bound, venue, account_fp, symbol, settings, clock, now_ms, origin_ms)
         finally:
             _close_reader(bound)
     except Exception as exc:
         logger.warning("quick guard symbol failed: %s: %s", type(exc).__name__, exc)
-        return _Outcome(symbol, (), 0, True, (), None)
+        raise
     finally:
         if conn is not None:
             conn.close()
@@ -1005,9 +1058,10 @@ def _timed_read(
     settings: _PassSettings,
     clock: Clock | None,
     now_ms: int,
+    origin_ms: int,
 ) -> _Outcome:
     began = _now(clock, now_ms)
-    outcome = _read_symbol(conn, reader, venue, account_fp, symbol, settings, clock, now_ms)
+    outcome = _read_symbol(conn, reader, venue, account_fp, symbol, settings, clock, now_ms, origin_ms)
     ended = _now(clock, began)
     latency = max(0, ended - began)
     set_gauge("jarvise_quick_symbol_read_seconds", latency / 1000, symbol=symbol)
@@ -1105,43 +1159,56 @@ def _read_symbol(
     settings: _PassSettings,
     clock: Clock | None,
     now_ms: int,
+    origin_ms: int,
 ) -> _Outcome:
     tick = clock if clock is not None else (lambda: now_ms)
     book = _book_snapshot(conn, venue, account_fp, symbol, tick(), settings.core)
-    start = tick()
-    budget_ms = settings.symbol_budget_s * 1000
+    # Base reads share the symbol budget, and that budget starts at submit.
+    base_budget = settings.symbol_budget_s * 1000
     positions, pos_ok = _call(
-        reader.position_risk, symbol=symbol, timeout_s=_timeout(settings, tick, start, budget_ms)
+        reader.position_risk, symbol=symbol, timeout_s=_timeout(settings, tick, origin_ms, base_budget)
     )
-    if not pos_ok or _budget_spent(tick, start, budget_ms):
+    if not pos_ok or _budget_spent(tick, origin_ms, base_budget):
         return _failed_outcome(book, settings)
     orders, orders_ok = _call(
-        reader.open_orders, symbol=symbol, timeout_s=_timeout(settings, tick, start, budget_ms)
+        reader.open_orders, symbol=symbol, timeout_s=_timeout(settings, tick, origin_ms, base_budget)
     )
-    if not orders_ok or _budget_spent(tick, start, budget_ms):
+    if not orders_ok or _budget_spent(tick, origin_ms, base_budget):
         return _failed_outcome(book, settings)
     algos, algos_ok = _call(
-        reader.open_algo_orders, symbol=symbol, timeout_s=_timeout(settings, tick, start, budget_ms)
+        reader.open_algo_orders,
+        symbol=symbol,
+        timeout_s=_timeout(settings, tick, origin_ms, base_budget),
     )
-    if not algos_ok or _budget_spent(tick, start, budget_ms):
+    if not algos_ok or _budget_spent(tick, origin_ms, base_budget):
         return _failed_outcome(book, settings)
     stops, working = _parse_orders(list(orders or []), list(algos or []), now_ms=tick())
     last: Decimal | None = None
-    last_age: int | None = None
+    acquired_ms: int | None = None
     if _needs_last(stops):
-        timeout_s = _timeout(settings, tick, start, budget_ms)
+        timeout_s = _timeout(settings, tick, origin_ms, base_budget)
         if timeout_s is None:
             return _failed_outcome(book, settings)
         try:
             last = reader.last_price(symbol, timeout_s=timeout_s)
-            last_age = 0 if last is not None else None
         except (QuickReadError, TimeoutError, OSError):
             last = None
-            last_age = None
-    complete = _trades_complete(reader, conn, venue, account_fp, symbol, settings, tick, start, budget_ms)
+        if last is not None:
+            acquired_ms = tick()
+    trade_origin = tick()
+    trade_budget = settings.max_pages * settings.read_timeout_s * 1000
+    complete = _trades_complete(
+        reader, conn, venue, account_fp, symbol, settings, tick, trade_origin, trade_budget
+    )
     mark, qty, side, entry = _position_fields(list(positions or []))
-    attempts, aged, unknown = _query_attempts(conn, reader, venue, account_fp, symbol, settings, tick, start)
-    working = _query_expired(reader, symbol, working, settings, tick, start, budget_ms)
+    resolve_origin = tick()
+    attempts, aged, unknown = _query_attempts(
+        conn, reader, venue, account_fp, symbol, settings, tick, resolve_origin
+    )
+    resolve_budget = settings.id_resolve_budget_s * 1000
+    working = _query_expired(reader, symbol, working, settings, tick, resolve_origin, resolve_budget)
+    decided_ms = tick()
+    last_age = None if last is None or acquired_ms is None else max(0, decided_ms - acquired_ms)
     snap = GuardSnapshot(
         symbol=symbol,
         phase=book.phase,
@@ -1160,8 +1227,23 @@ def _read_symbol(
         stops=tuple(stops),
         working=tuple(working),
         attempts=tuple(attempts),
+        pending=book.pending,
+        conflict=book.conflict,
     )
     return _Outcome(symbol, decide(snap, settings.core), unknown, False, tuple(aged))
+
+
+def _lane_failed(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    settings: _PassSettings,
+    now_ms: int,
+) -> _Outcome:
+    """A symbol this pass did not finish. Built on the lane connection."""
+    book = _book_snapshot(conn, venue, account_fp, symbol, now_ms, settings.core)
+    return _failed_outcome(book, settings)
 
 
 def _failed_outcome(book: GuardSnapshot, settings: _PassSettings) -> _Outcome:
@@ -1228,6 +1310,15 @@ def _book_snapshot(
     ).fetchone()
     generation = 0 if row is None else int(row["position_gen"])
     side = chosen.side if chosen is not None else "long"
+    pending = False
+    conflict = False
+    if chosen is not None:
+        pending = bool(chosen.pending)
+        conflict = bool(chosen.ref_conflict)
+    if _symbol_named(view.unresolved_symbols, symbol):
+        pending = True
+    if _symbol_named(view.contradicted_symbols, symbol):
+        conflict = True
     return GuardSnapshot(
         symbol=symbol,
         phase=phase,
@@ -1237,7 +1328,14 @@ def _book_snapshot(
         intent_id=intent_id,
         generation=generation,
         exchange_known=False,
+        pending=pending,
+        conflict=conflict,
     )
+
+
+def _symbol_named(names: frozenset[str], symbol: str) -> bool:
+    wanted = symbol.upper()
+    return any(str(name).upper() == wanted for name in names)
 
 
 def _trades_complete(
@@ -1252,6 +1350,7 @@ def _trades_complete(
     budget_ms: int,
 ) -> bool:
     cursor = _trade_cursor(conn, venue, account_fp, symbol)
+    saw_trade = False
     for _page in range(settings.max_pages):
         timeout_s = _timeout(settings, clock, start, budget_ms)
         if timeout_s is None:
@@ -1262,8 +1361,13 @@ def _trades_complete(
             )
         except (QuickReadError, TimeoutError, OSError, TypeError):
             return False
+        # A short page is the end of the HTTP stream, not an ownership proof.
+        # Any fetched trade stays unattributed until 4b, so it cannot complete
+        # the checkpoint. An empty short page is the proof that nothing new arrived.
+        if rows:
+            saw_trade = True
         if len(rows) < settings.page_limit:
-            return True
+            return not saw_trade
         last_id = _trade_id(rows[-1])
         if last_id is None:
             return False
@@ -1546,7 +1650,10 @@ def _sla_check(
     if type(armed) is not int or armed < 1:
         return
     bounds = sla_bounds(settings, armed)
-    measured = _measured_gap_ms(conn, now_ms, settings.interval_s) + max(0, elapsed_ms)
+    # Gap is the time before this pass. Adding elapsed on top of a gap that
+    # already ends at ``now_ms`` would count the pass twice.
+    gap_at = now_ms - max(0, elapsed_ms)
+    measured = _measured_gap_ms(conn, gap_at, settings.interval_s) + max(0, elapsed_ms)
     if measured <= bounds.gap_pass_ms:
         return
     signature = "sla_breach"

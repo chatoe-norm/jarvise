@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 from decimal import Decimal
 from pathlib import Path
@@ -26,6 +27,7 @@ from jarvise_assist.quick_live.guard import (
     _sla_check,
     run_feed_lane,
     run_guard_pass,
+    write_heartbeat,
 )
 from jarvise_assist.quick_live.guard_core import (
     ALERT_ONLY,
@@ -609,7 +611,6 @@ def test_four_symbols_share_one_wave(tmp_path: Path) -> None:
     conn = connect(tmp_path, "wave.db")
     loaded = _load(conn)
     sla = load_sla_inputs()
-    conn.close()
     assert loaded.wave_size == sla.parallel
     assert sla_bounds(sla, 4).waves == 1
     lock = threading.Lock()
@@ -644,11 +645,13 @@ def test_four_symbols_share_one_wave(tmp_path: Path) -> None:
             WALL,
             work,
             None,
+            conn,
         )
         assert state["max"] == 4
         assert work._executor is not None
         assert work._executor._max_workers == sla.parallel
     finally:
+        conn.close()
         work.shutdown()
 
 
@@ -799,5 +802,309 @@ def test_unarmed_alert_is_skipped_when_the_generation_is_missing(
             alerter=Alerter(lambda text: sent.append(text) or 1),
         )
         assert sent == []
+    finally:
+        conn.close()
+
+
+def _seed_ok(conn: sqlite3.Connection, now_ms: int = WALL) -> None:
+    write_heartbeat(conn, worker="guard", now_ms=now_ms, quick_mode="off", guard_mode="alert", ok=True)
+
+
+def _last_ok(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT last_ok_ms FROM assist_quick_heartbeat WHERE worker='guard'").fetchone()
+    assert row is not None
+    return int(row["last_ok_ms"])
+
+
+def _short_wave(conn: sqlite3.Connection) -> None:
+    assert set_inert_override(conn, "quick_guard_read_timeout_s", 1, WALL).ok
+    assert set_inert_override(conn, "quick_guard_symbol_budget_s", 1, WALL).ok
+    assert set_inert_override(conn, "quick_trades_max_pages", 1, WALL).ok
+    assert set_inert_override(conn, "quick_id_resolve_budget_s", 0, WALL).ok
+
+
+def _position(amount: str) -> FuturesPosition:
+    return FuturesPosition("BTCUSDT", "BOTH", Decimal(amount), Decimal("100"), Decimal("100"))
+
+
+def _stop_row(*, owner: bool, qty: str = "1", working: str = "MARK_PRICE") -> dict[str, object]:
+    return {
+        "clientAlgoId": "owner-1" if owner else "jv-stop-1",
+        "orderType": "STOP_MARKET",
+        "side": "SELL",
+        "reduceOnly": True,
+        "closePosition": False,
+        "quantity": qty,
+        "triggerPrice": "90",
+        "workingType": working,
+    }
+
+
+class _OpenReader(_Reader):
+    def __init__(self) -> None:
+        super().__init__()
+        self.algos: list[dict[str, object]] = []
+        self.trades: list[dict[str, object]] = []
+        self.boom = False
+        self.release: threading.Event | None = None
+
+    def position_risk(self, *, symbol: str | None = None, timeout_s: int = 3) -> list[FuturesPosition]:
+        del symbol, timeout_s
+        self.calls.append("position_risk")
+        if self.boom:
+            raise RuntimeError("boom")
+        if self.release is not None:
+            self.release.wait(20)
+        return list(self.positions)
+
+    def open_algo_orders(self, *, symbol: str | None = None, timeout_s: int = 3) -> list[dict[str, object]]:
+        del symbol, timeout_s
+        self.calls.append("open_algo_orders")
+        return list(self.algos)
+
+    def user_trades(
+        self,
+        *,
+        symbol: str,
+        from_id: int | None = None,
+        limit: int | None = None,
+        timeout_s: int = 3,
+    ) -> list[dict[str, object]]:
+        del symbol, from_id, limit, timeout_s
+        self.calls.append("user_trades")
+        if self.clock is not None and self.advance:
+            self.clock.advance(self.advance)
+        return list(self.trades)
+
+
+class _LedgerQty:
+    def __init__(
+        self,
+        qty: Decimal,
+        *,
+        unresolved: frozenset[str] = frozenset(),
+        contradicted: frozenset[str] = frozenset(),
+    ) -> None:
+        self.intents: tuple[object, ...] = ()
+        self.unresolved_symbols = unresolved
+        self.contradicted_symbols = contradicted
+        self._qty = qty
+
+    def open_qty(self, symbol: str) -> Decimal:
+        del symbol
+        return self._qty
+
+
+def _patch_qty(
+    monkeypatch: pytest.MonkeyPatch,
+    qty: Decimal,
+    *,
+    unresolved: frozenset[str] = frozenset(),
+    contradicted: frozenset[str] = frozenset(),
+) -> None:
+    from jarvise_assist.quick_live import guard as guard_mod
+
+    monkeypatch.setattr(
+        guard_mod,
+        "project",
+        lambda *_args, **_kwargs: _LedgerQty(qty, unresolved=unresolved, contradicted=contradicted),
+    )
+
+
+def test_a_hung_reader_fails_the_pass_and_does_not_advance_last_ok(tmp_path: Path) -> None:
+    conn, _fp = _armed(tmp_path, "hung.db")
+    _short_wave(conn)
+    _seed_ok(conn)
+    release = threading.Event()
+    reader = _OpenReader()
+    reader.release = release
+    try:
+        run_guard_pass(
+            conn,
+            now_ms=WALL + 60_000,
+            factory=_factory(reader),
+            alerter=Alerter(lambda _text: 1),
+        )
+        assert _last_ok(conn) == WALL
+        assert any("read_failed" in detail for detail in _events(conn, "guard_would_act"))
+    finally:
+        release.set()
+        conn.close()
+
+
+def test_an_outstanding_cap_skip_fails_the_pass(tmp_path: Path) -> None:
+    conn, _fp = _armed(tmp_path, "cap.db")
+    _seed_ok(conn)
+    release = threading.Event()
+    finished = threading.Event()
+    pending = {"n": 4}
+    lock = threading.Lock()
+
+    def hang() -> None:
+        release.wait()
+        with lock:
+            pending["n"] -= 1
+            if pending["n"] == 0:
+                finished.set()
+
+    work = LaneWork()
+    try:
+        for _slot in range(4):
+            assert work.submit(4, hang) is not None
+        run_guard_pass(
+            conn,
+            now_ms=WALL + 60_000,
+            factory=_factory(_Reader()),
+            lane_work=work,
+            alerter=Alerter(lambda _text: 1),
+        )
+        assert _last_ok(conn) == WALL
+        assert any("read_failed" in detail for detail in _events(conn, "guard_would_act"))
+    finally:
+        release.set()
+        assert finished.wait(2)
+        conn.close()
+        work.shutdown()
+
+
+def test_a_symbol_job_exception_is_read_failed_immediately(tmp_path: Path) -> None:
+    conn, _fp = _armed(tmp_path, "boom.db")
+    _seed_ok(conn)
+    reader = _OpenReader()
+    reader.boom = True
+    try:
+        run_guard_pass(
+            conn,
+            now_ms=WALL + 60_000,
+            factory=_factory(reader),
+            alerter=Alerter(lambda _text: 1),
+        )
+        assert _last_ok(conn) == WALL
+        assert any("read_failed" in detail for detail in _events(conn, "guard_would_act"))
+    finally:
+        conn.close()
+
+
+def test_a_short_trade_page_is_incomplete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn, _fp = _armed(tmp_path, "trades.db")
+    _patch_qty(monkeypatch, Decimal("1"))
+    reader = _OpenReader()
+    reader.positions = [_position("1")]
+    reader.algos = [_stop_row(owner=False)]
+    reader.trades = [{"id": 7, "qty": "0.01"}]
+    sent: list[str] = []
+    try:
+        run_guard_pass(
+            conn,
+            now_ms=WALL,
+            factory=_factory(reader),
+            alerter=Alerter(lambda text: sent.append(text) or 1),
+        )
+        details = _events(conn, "guard_would_act")
+        assert any("incomplete_checkpoint" in detail for detail in details)
+        assert all('"reason": "covered"' not in detail for detail in details)
+        assert any("อ่านเทรดไม่ครบ" in text for text in sent)
+    finally:
+        conn.close()
+
+
+def test_pending_and_conflict_flags_are_incomplete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cases = (
+        ("pending-flag.db", frozenset({"BTCUSDT"}), frozenset()),
+        ("conflict-flag.db", frozenset(), frozenset({"BTCUSDT"})),
+    )
+    for name, unresolved, contradicted in cases:
+        conn, _fp = _armed(tmp_path, name)
+        _patch_qty(monkeypatch, Decimal("1"), unresolved=unresolved, contradicted=contradicted)
+        reader = _OpenReader()
+        reader.positions = [_position("1")]
+        reader.algos = [_stop_row(owner=False)]
+        try:
+            run_guard_pass(conn, now_ms=WALL, factory=_factory(reader), alerter=Alerter(lambda _text: 1))
+            details = _events(conn, "guard_would_act")
+            assert any("incomplete_checkpoint" in detail for detail in details)
+            assert all('"reason": "covered"' not in detail for detail in details)
+        finally:
+            conn.close()
+
+
+def test_exchange_qty_above_bot_qty_alerts_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn, _fp = _armed(tmp_path, "qty-gap.db")
+    _patch_qty(monkeypatch, Decimal("1"))
+    reader = _OpenReader()
+    reader.positions = [_position("2")]
+    reader.algos = [_stop_row(owner=False, qty="1")]
+    sent: list[str] = []
+    try:
+        run_guard_pass(
+            conn,
+            now_ms=WALL,
+            factory=_factory(reader),
+            alerter=Alerter(lambda text: sent.append(text) or 1),
+        )
+        details = _events(conn, "guard_would_act")
+        assert any("incomplete_checkpoint" in detail for detail in details)
+        assert all('"reason": "covered"' not in detail for detail in details)
+        assert any("อ่านเทรดไม่ครบ" in text or "ไม่มี stop ครอบ" in text for text in sent)
+    finally:
+        conn.close()
+
+
+def test_reduce_only_stop_without_bot_qty_is_not_coverage(tmp_path: Path) -> None:
+    conn, _fp = _armed(tmp_path, "no-bot.db")
+    reader = _OpenReader()
+    reader.positions = [_position("1")]
+    reader.algos = [_stop_row(owner=False, qty="1")]
+    sent: list[str] = []
+    try:
+        run_guard_pass(
+            conn,
+            now_ms=WALL,
+            factory=_factory(reader),
+            alerter=Alerter(lambda text: sent.append(text) or 1),
+        )
+        details = _events(conn, "guard_would_act")
+        assert any("no_bot_qty" in detail for detail in details)
+        assert all('"reason": "covered"' not in detail for detail in details)
+        assert any("ไม่มีปริมาณของบอท" in text for text in sent)
+    finally:
+        conn.close()
+
+
+def test_last_price_age_is_measured_at_the_decision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn, _fp = _armed(tmp_path, "last-age.db")
+    _patch_qty(monkeypatch, Decimal("1"))
+    clock = _Clock(WALL)
+    reader = _OpenReader()
+    reader.clock = clock
+    reader.advance = 4_000
+    reader.positions = [_position("1")]
+    reader.algos = [_stop_row(owner=True, working="CONTRACT_PRICE")]
+    try:
+        run_guard_pass(
+            conn, now_ms=WALL, factory=_factory(reader), clock=clock, alerter=Alerter(lambda _text: 1)
+        )
+        details = _events(conn, "guard_would_act")
+        assert any("stale_last" in detail for detail in details)
+        assert all('"reason": "covered"' not in detail for detail in details)
+    finally:
+        conn.close()
+
+
+def test_settle_pending_naked_position_alerts_unprotected(tmp_path: Path) -> None:
+    from tests.quick_live.test_guard_core import _settings, _snap
+
+    conn = connect(tmp_path, "settle-naked.db")
+    sent: list[str] = []
+    alerter = Alerter(lambda text: sent.append(text) or 1)
+    actions = decide(_snap(phase="SETTLE_PENDING", exchange_qty=Decimal("1"), stops=()), _settings())
+    try:
+        _alert_actions(alerter, conn, actions, WALL)
+        alerter.flush(conn, WALL)
+        assert any(item.reason == "re-query" for item in actions)
+        assert any(item.kind == REPLACE_STOP for item in actions)
+        assert any("ไม่มี stop ครอบ" in text for text in sent)
     finally:
         conn.close()

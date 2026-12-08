@@ -169,6 +169,8 @@ def test_a_slow_symbol_is_abandoned_and_its_late_write_is_refused(tmp_path: Path
     setup, _fp = _armed(tmp_path, "slow.db")
     assert set_inert_override(setup, "quick_guard_read_timeout_s", 1, WALL).ok
     assert set_inert_override(setup, "quick_guard_symbol_budget_s", 1, WALL).ok
+    assert set_inert_override(setup, "quick_trades_max_pages", 1, WALL).ok
+    assert set_inert_override(setup, "quick_id_resolve_budget_s", 0, WALL).ok
     setup.close()
     release = threading.Event()
     started = threading.Event()
@@ -221,7 +223,8 @@ def test_a_slow_symbol_is_abandoned_and_its_late_write_is_refused(tmp_path: Path
         assert elapsed < 3
         check = connect(tmp_path, "slow.db")
         try:
-            assert _events(check, "guard_would_act") == []
+            details = _events(check, "guard_would_act")
+            assert len(details) == 1 and "read_failed" in details[0]
             late = check.execute("SELECT worker FROM assist_quick_heartbeat WHERE worker='late'").fetchone()
             assert late is None
         finally:
@@ -231,7 +234,8 @@ def test_a_slow_symbol_is_abandoned_and_its_late_write_is_refused(tmp_path: Path
         assert wrote == ["lane fenced"]
         check = connect(tmp_path, "slow.db")
         try:
-            assert _events(check, "guard_would_act") == []
+            details = _events(check, "guard_would_act")
+            assert len(details) == 1 and "read_failed" in details[0]
             late = check.execute("SELECT worker FROM assist_quick_heartbeat WHERE worker='late'").fetchone()
             assert late is None
         finally:
@@ -301,7 +305,8 @@ def test_shutdown_abandons_a_running_symbol_job(tmp_path: Path) -> None:
         assert wrote == ["lane fenced"]
         check = connect(tmp_path, "stop.db")
         try:
-            assert _events(check, "guard_would_act") == []
+            details = _events(check, "guard_would_act")
+            assert len(details) == 1 and "read_failed" in details[0]
         finally:
             check.close()
     finally:

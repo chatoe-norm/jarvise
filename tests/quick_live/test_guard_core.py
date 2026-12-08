@@ -97,6 +97,8 @@ def _snap(**overrides: object) -> GuardSnapshot:
         "stops": (),
         "working": (),
         "attempts": (),
+        "pending": False,
+        "conflict": False,
     }
     values.update(overrides)
     return GuardSnapshot(
@@ -118,6 +120,8 @@ def _snap(**overrides: object) -> GuardSnapshot:
         stops=values["stops"],  # type: ignore[arg-type]
         working=values["working"],  # type: ignore[arg-type]
         attempts=values["attempts"],  # type: ignore[arg-type]
+        pending=bool(values["pending"]),
+        conflict=bool(values["conflict"]),
     )
 
 
@@ -240,9 +244,13 @@ def test_unarmed_position_is_only_an_alert() -> None:
 
 
 def test_settle_pending_re_queries() -> None:
-    actions = decide(_snap(phase="SETTLE_PENDING"), _settings())
-    assert _kinds(actions) == [QUERY]
-    assert actions[0].reason == "re-query"
+    flat = decide(_snap(phase="SETTLE_PENDING", exchange_qty=Decimal("0")), _settings())
+    assert _kinds(flat) == [QUERY]
+    assert flat[0].reason == "re-query"
+    naked = decide(_snap(phase="SETTLE_PENDING", exchange_qty=Decimal("1"), stops=()), _settings())
+    assert naked[0].kind == QUERY and naked[0].reason == "re-query"
+    assert any(item.kind == REPLACE_STOP for item in naked)
+    assert RESUME not in _kinds(naked)
 
 
 def test_hold_phases_settle_flat_and_quarantine_an_open_position() -> None:
@@ -251,8 +259,11 @@ def test_hold_phases_settle_flat_and_quarantine_an_open_position() -> None:
     detached = decide(_snap(phase="DETACHED", exchange_qty=Decimal("0")), _settings())
     assert detached[0].reason == "released_flat"
     held = decide(_snap(phase="QUARANTINED", exchange_qty=Decimal("1"), stops=(_stop(),)), _settings())
-    assert _kinds(held) == [ALERT_ONLY]
     assert held[0].reason == "quarantine"
+    assert any(item.reason == "covered" for item in held)
+    naked = decide(_snap(phase="QUARANTINED", exchange_qty=Decimal("1"), stops=()), _settings())
+    assert naked[0].reason == "quarantine"
+    assert any(item.kind == REPLACE_STOP for item in naked)
 
 
 def test_attempt_query_reports_terminal_and_leaves_a_new_order_as_query() -> None:
@@ -314,6 +325,38 @@ def test_open_exchange_without_bot_qty_does_not_replace() -> None:
     actions = decide(_snap(bot_qty=Decimal("0"), stops=()), _settings())
     assert _kinds(actions) == [ALERT_ONLY]
     assert actions[0].reason == "no_bot_qty"
+
+
+def test_exchange_qty_above_bot_qty_is_incomplete() -> None:
+    actions = decide(
+        _snap(
+            bot_qty=Decimal("1"),
+            exchange_qty=Decimal("2"),
+            stops=(_stop(qty=Decimal("1")),),
+        ),
+        _settings(),
+    )
+    reasons = [item.reason for item in actions]
+    assert "incomplete_checkpoint" in reasons
+    assert "unprotected" in reasons
+    assert RESUME not in _kinds(actions)
+
+
+def test_pending_or_conflict_is_incomplete() -> None:
+    pending = decide(_snap(pending=True, stops=(_stop(),)), _settings())
+    conflict = decide(_snap(conflict=True, stops=(_stop(),)), _settings())
+    for actions in (pending, conflict):
+        assert "incomplete_checkpoint" in [item.reason for item in actions]
+        assert RESUME not in _kinds(actions)
+
+
+def test_reduce_only_stop_does_not_cover_without_bot_qty() -> None:
+    actions = decide(
+        _snap(bot_qty=Decimal("0"), exchange_qty=Decimal("1"), stops=(_stop(qty=Decimal("1")),)),
+        _settings(),
+    )
+    assert RESUME not in _kinds(actions)
+    assert any(item.reason == "no_bot_qty" for item in actions)
 
 
 def test_owner_stop_off_and_trigger_source_off_do_not_cover() -> None:

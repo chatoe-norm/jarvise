@@ -90,6 +90,8 @@ class GuardSnapshot:
     stops: tuple[StopView, ...] = ()
     working: tuple[WorkingView, ...] = ()
     attempts: tuple[AttemptView, ...] = ()
+    pending: bool = False
+    conflict: bool = False
 
 
 @dataclass(frozen=True)
@@ -202,7 +204,8 @@ def _covers(stop: StopView, snap: GuardSnapshot, settings: GuardCoreSettings) ->
     if ref is None:
         return "ignore"
     if not stop.close_position:
-        if stop.qty is None or stop.qty < snap.bot_qty:
+        # A reduce-only size is not proof when the ledger shows no bot quantity.
+        if snap.bot_qty <= 0 or stop.qty is None or stop.qty < snap.bot_qty:
             return "ignore"
     if _crossed(snap.side, stop.trigger, ref):
         return "crossed"
@@ -235,6 +238,19 @@ def _expiry_action(snap: GuardSnapshot) -> GuardAction | None:
     return _action(snap, QUERY, "expiry_not_proof")
 
 
+def _blocks_resume(snap: GuardSnapshot) -> bool:
+    """True when a covered answer would outrun what this pass can prove.
+
+    Full trade attribution is deferred. Until then a checkpoint is complete
+    only when the trade read proved there was nothing new, the ledger has no
+    pending or conflict flag, and the exchange quantity is not above the
+    ledger's bot quantity.
+    """
+    if snap.pending or snap.conflict or not snap.checkpoint_complete:
+        return True
+    return snap.bot_qty > 0 and snap.exchange_qty is not None and snap.exchange_qty > snap.bot_qty
+
+
 def decide(snap: GuardSnapshot, settings: GuardCoreSettings) -> tuple[GuardAction, ...]:
     """Planned actions for one symbol. Nothing here reads or writes."""
     if not snap.armed:
@@ -247,12 +263,14 @@ def decide(snap: GuardSnapshot, settings: GuardCoreSettings) -> tuple[GuardActio
     if snap.phase in _HOLD_PHASES:
         if snap.exchange_qty == 0:
             actions.append(_action(snap, SETTLE, "released_flat"))
-        else:
-            actions.append(_action(snap, ALERT_ONLY, "quarantine"))
-        return tuple(actions)
-    if snap.phase == "SETTLE_PENDING":
+            return tuple(actions)
+        actions.append(_action(snap, ALERT_ONLY, "quarantine"))
+        if snap.exchange_qty is None:
+            return tuple(actions)
+    elif snap.phase == "SETTLE_PENDING":
         actions.append(_action(snap, QUERY, "re-query"))
-        return tuple(actions)
+        if snap.exchange_qty is None or snap.exchange_qty == 0:
+            return tuple(actions)
     expiry = _expiry_action(snap)
     if expiry is not None:
         actions.append(expiry)
@@ -275,19 +293,18 @@ def decide(snap: GuardSnapshot, settings: GuardCoreSettings) -> tuple[GuardActio
     classes = [_covers(stop, snap, settings) for stop in snap.stops]
     covered = "covers" in classes
     crossed = "crossed" in classes
-    if covered:
+    if covered and not _blocks_resume(snap):
         actions.append(_action(snap, RESUME, "covered"))
-        if not snap.checkpoint_complete:
-            actions.append(_action(snap, ALERT_ONLY, "incomplete_checkpoint"))
+        return tuple(actions + alerts)
+    if _blocks_resume(snap):
+        actions.append(_action(snap, ALERT_ONLY, "incomplete_checkpoint"))
+        actions.append(_action(snap, ALERT_ONLY, "unprotected"))
         return tuple(actions + alerts)
     if snap.bot_qty <= 0:
         actions.append(_action(snap, ALERT_ONLY, "no_bot_qty"))
         return tuple(actions + alerts)
-    if crossed and snap.checkpoint_complete:
+    if crossed:
         actions.append(_action(snap, CLOSE, "crossed"))
-    elif snap.checkpoint_complete:
-        actions.append(_action(snap, REPLACE_STOP, f"would re-place after {settings.grace_s}s"))
     else:
-        actions.append(_action(snap, ALERT_ONLY, "incomplete_checkpoint"))
-        actions.append(_action(snap, ALERT_ONLY, "unprotected"))
+        actions.append(_action(snap, REPLACE_STOP, f"would re-place after {settings.grace_s}s"))
     return tuple(actions + alerts)
