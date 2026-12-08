@@ -846,6 +846,21 @@ POLICY_KEY_SET: frozenset[str] = frozenset(POLICY_KEYS)
 if tuple(entry.key for entry in INERT_REGISTRY if entry.key in POLICY_KEY_SET) != POLICY_KEYS:
     raise RuntimeError("POLICY_KEYS")
 
+# Writes of these keys can change validate_invariants. Reset time, groups,
+# streak keys, and the per-group cap stay in POLICY_KEYS and skip this check.
+INVARIANT_KEYS: tuple[str, ...] = (
+    "quick_day_loss_cap_r",
+    "quick_day_loss_cap_pct",
+    "quick_cap_tol_pct",
+    "quick_max_concurrent",
+    "quick_cost_notional_per_u",
+    "quick_funding_horizon_h",
+    "quick_funding_est_bps_per_8h",
+)
+INVARIANT_KEY_SET: frozenset[str] = frozenset(INVARIANT_KEYS)
+if len(INVARIANT_KEYS) != len(INVARIANT_KEY_SET) or not INVARIANT_KEY_SET <= POLICY_KEY_SET:
+    raise RuntimeError("INVARIANT_KEYS")
+
 
 def inert_by_name(key_or_alias: str) -> InertSetting | None:
     """Resolve a hidden key or alias. Unknown names return None."""

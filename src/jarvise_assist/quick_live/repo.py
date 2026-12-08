@@ -13,6 +13,7 @@ import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Literal
 
 from jarvise_assist.quick_live.fence import (
@@ -39,7 +40,7 @@ from jarvise_assist.quick_live.identity import (
     normalise_account_label,
 )
 from jarvise_assist.quick_live.settings_inert import (
-    POLICY_KEY_SET,
+    INVARIANT_KEY_SET,
     canonical_inert_text,
     default_inert_text,
     inert_by_name,
@@ -775,10 +776,12 @@ def set_inert_override(
 
     The merged fence settings must still satisfy the lease invariant, and the
     merged transport settings must still satisfy the write-timeout invariant.
-    A PR-7 risk-policy key is also refused, with ``ValueError("policy_invalid")``,
-    when the merged policy breaks ``validate_invariants`` against the current
-    ``quick_risk_pct`` and ``quick_fee_bps_per_side``. Other keys do not run
-    that check. A value outside the registry, or a merge that breaks an
+    An invariant key (a day-cap leg, the tolerance, the slot cap, or a
+    cost-margin input) is refused with ``PolicyInvalid`` when the merged
+    policy breaks ``validate_invariants`` against the current ``quick_risk_pct``
+    and ``quick_fee_bps_per_side``. ``str`` of that error is ``policy_invalid``.
+    Reset time, groups, streak keys, the group cap, and every other key do not
+    run that check. A value outside the registry, or a merge that breaks an
     invariant, raises ``ValueError`` and writes nothing. ``None`` raises
     ``ValueError`` as well.
     Clearing an override is ``clear_inert_override``. The empty display text
@@ -837,9 +840,9 @@ def clear_inert_override(
 ) -> SettingResult:
     """Remove one override. The value in the result is the registry default.
 
-    Clearing a PR-7 key is refused with ``ValueError("policy_invalid")`` when
-    the restored default would break ``validate_invariants``. Other keys do
-    not run that check.
+    Clearing an invariant key is refused with ``PolicyInvalid`` when the
+    restored default would break ``validate_invariants``. ``str`` of that
+    error is ``policy_invalid``. Other keys do not run that check.
     """
     entry = inert_by_name(key)
     if entry is None:
@@ -2692,27 +2695,28 @@ def _require_policy_invariants(
     key: str,
     overrides: dict[str, str],
 ) -> None:
-    """Refuse a PR-7 write whose merged settings break the cap invariants.
+    """Refuse an invariant-key write whose merged settings break the cap invariants.
 
-    Other keys return before any Quick-config read, so their path is unchanged.
-    The visible risk percent and fee come from ``get_quick_config``.
+    Reset time, groups, streak keys, the group cap, and every non-invariant
+    key return before any Quick-config read. The visible risk percent and fee
+    come from ``get_quick_config``.
     """
-    if key not in POLICY_KEY_SET:
+    if key not in INVARIANT_KEY_SET:
         return
-    from decimal import Decimal
-
     from jarvise_assist.quick_config import get_quick_config
-    from jarvise_assist.quick_live.policy import load_policy_settings, validate_invariants
+    from jarvise_assist.quick_live.policy import (
+        PolicyInvalid,
+        load_policy_settings,
+        validate_invariants,
+    )
 
     view = get_quick_config(conn)
+    risk = Decimal(str(view.values["quick_risk_pct"]))
+    fee = Decimal(str(view.values["quick_fee_bps_per_side"]))
     settings = load_policy_settings(overrides)
-    reasons = validate_invariants(
-        settings,
-        Decimal(str(view.values["quick_risk_pct"])),
-        Decimal(str(view.values["quick_fee_bps_per_side"])),
-    )
+    reasons = validate_invariants(settings, risk, fee)
     if reasons:
-        raise ValueError("policy_invalid")
+        raise PolicyInvalid(reasons, risk_pct=risk, fee_bps_per_side=fee)
 
 
 def _require_backoff_pair(overrides: dict[str, str]) -> None:

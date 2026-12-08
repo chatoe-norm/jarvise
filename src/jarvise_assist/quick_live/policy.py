@@ -7,8 +7,8 @@ module about a hand entry.
 
 The day starts at ``quick_day_reset_time`` in Asia/Bangkok. Decision D2 makes
 the default 00:00, not the spec's 07:30. ``day_id`` is the calendar date of
-that start. A timestamp before the reset belongs to the previous calendar day's
-start. ``end_ms`` is the next reset and is exclusive.
+that start. Before the reset time, the day is the previous calendar day.
+``end_ms`` is the next reset and is exclusive.
 
 ``net_r`` on a closed trade is already in that trade's own planned risk (D6).
 This module does not convert USDT into R.
@@ -34,17 +34,26 @@ legal action and is not a setting. Group text is parsed by the inert registry.
 Canonical groups sort by group name, then by symbol name.
 
 The per-group same-direction limit is ``min(group_cap, same_side_cap)``.
-``quick_same_side_cap`` is not counted again as a separate global cap here.
-Open positions whose symbols are in no group add to no group's count. They
-still count toward slots when the caller includes them in ``held_slots``.
+The limit is per group. The global ``quick_same_side_cap`` is a separate
+check the caller makes across groups. Open positions whose symbols are in no
+group add to no group's count. They still count toward slots when the caller
+includes them in ``held_slots``. ``held_slots`` and ``open_positions`` must
+come from one ledger read. This module does not compare the two.
+
+The streak count is history only. A later win resets it, including a win from
+an older open that closes after the losses, and that reset would unlock the
+bot with no owner re-enable. PR-7b must persist the lock. A trade closed
+exactly at ``reenable_baseline_ms`` still counts. PR-7b stamps that baseline
+after the last close it wants to forgive.
 
 Refusal order, first match wins: ``policy_invalid``, ``unmapped_symbol``,
 ``streak_lock``, ``max_concurrent``, ``group_cap``, ``day_cap``. An exact tie
 on the day cap is admitted (the test is strict ``>``).
 
-Negative money inputs are invalid and raise ``ValueError`` from
-``day_cap_blocks``. ``evaluate`` reaches that check only after the earlier
-refusals, so an earlier reason is returned even when a later number is bad.
+``evaluate`` returns ``policy_invalid`` when ``proposed_u <= 0`` and when any
+money input is negative, NaN, or infinite. Any exception means refuse.
+``day_cap_blocks`` still raises ``ValueError`` on a negative input when a
+caller uses it directly.
 """
 
 from __future__ import annotations
@@ -58,11 +67,15 @@ from zoneinfo import ZoneInfo
 
 from jarvise_assist.quick_live.settings_inert import (
     GroupList,
+    groups_canonical_text,
     inert_by_name,
     inert_default,
     parse_clock_text,
+    parse_groups_text,
+    parse_inert_clock,
     parse_inert_decimal,
     parse_inert_groups,
+    parse_inert_int,
     parse_stored_inert,
 )
 
@@ -100,6 +113,30 @@ _BPS = Decimal(10000)
 TradeClass = Literal["loss", "win", "flat"]
 
 
+class PolicyInvalid(ValueError):
+    """Merged settings failed ``validate_invariants``.
+
+    ``str(exc)`` stays ``policy_invalid``. ``reasons`` names the failed
+    comparisons. ``risk_pct`` and ``fee_bps_per_side`` are the visible Quick
+    values read for the check.
+    """
+
+    def __init__(
+        self,
+        reasons: tuple[str, ...],
+        *,
+        risk_pct: Decimal,
+        fee_bps_per_side: Decimal,
+    ) -> None:
+        super().__init__(POLICY_INVALID)
+        self.reasons = reasons
+        self.risk_pct = risk_pct
+        self.fee_bps_per_side = fee_bps_per_side
+
+    def __str__(self) -> str:
+        return POLICY_INVALID
+
+
 def _decimal(value: object, name: str) -> Decimal:
     if type(value) is not Decimal or not value.is_finite():
         raise ValueError(name)
@@ -108,7 +145,12 @@ def _decimal(value: object, name: str) -> Decimal:
 
 @dataclass(frozen=True)
 class PolicySettings:
-    """Resolved PR-7 numbers. Decimals are exact. ``day_reset_time`` is ``HH:MM``."""
+    """Resolved PR-7 numbers. Decimals are exact. ``day_reset_time`` is ``HH:MM``.
+
+    Construction checks every field against the inert registry. A value outside
+    those bounds raises ``ValueError``. That includes a negative leg, a
+    tolerance or horizon below 0, and ``max_concurrent`` below 1.
+    """
 
     day_loss_cap_r: Decimal
     day_loss_cap_pct: Decimal
@@ -123,6 +165,9 @@ class PolicySettings:
     funding_horizon_h: int
     funding_est_bps_per_8h: Decimal
 
+    def __post_init__(self) -> None:
+        _require_registry_bounds(self)
+
 
 @dataclass(frozen=True)
 class PolicyInput:
@@ -130,8 +175,10 @@ class PolicyInput:
 
     ``closed_trades`` is ``(closed_ms, net_r)``. ``net_r`` is that trade's own
     planned R. ``reenable_baseline_ms`` of 0 means there is no re-enable stamp.
+    A trade closed exactly at ``reenable_baseline_ms`` still counts.
     ``gross_loss_u``, ``open_exposure_u``, and ``proposed_u`` are already the
     day's figures in the frozen U. This module does not attribute segments.
+    ``held_slots`` and ``open_positions`` must come from one ledger read.
     """
 
     settings: PolicySettings
@@ -162,6 +209,37 @@ class PolicyDecision:
             raise ValueError("reason")
         if not self.ok and self.reason not in REFUSAL_ORDER:
             raise ValueError("reason")
+
+
+def _require_registry_bounds(settings: PolicySettings) -> None:
+    """Raise ``ValueError`` when a field is outside its registry bounds."""
+    _require_decimal(settings.day_loss_cap_r, "quick_day_loss_cap_r")
+    _require_decimal(settings.day_loss_cap_pct, "quick_day_loss_cap_pct")
+    _require_decimal(settings.cap_tol_pct, "quick_cap_tol_pct")
+    parse_inert_clock("quick_day_reset_time", settings.day_reset_time)
+    parse_inert_int("quick_max_consec_losses", settings.max_consec_losses)
+    _require_decimal(settings.streak_min_r, "quick_streak_min_r")
+    parse_inert_int("quick_max_concurrent", settings.max_concurrent)
+    _require_groups(settings.corr_groups)
+    parse_inert_int("quick_group_same_dir_cap", settings.group_same_dir_cap)
+    _require_decimal(settings.cost_notional_per_u, "quick_cost_notional_per_u")
+    parse_inert_int("quick_funding_horizon_h", settings.funding_horizon_h)
+    _require_decimal(settings.funding_est_bps_per_8h, "quick_funding_est_bps_per_8h")
+
+
+def _require_decimal(value: object, key: str) -> None:
+    if type(value) is not Decimal:
+        raise ValueError(key)
+    parse_inert_decimal(key, value)
+
+
+def _require_groups(groups: GroupList) -> None:
+    try:
+        parsed = parse_groups_text(groups_canonical_text(groups))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("quick_corr_groups") from exc
+    if parsed != groups:
+        raise ValueError("quick_corr_groups")
 
 
 def _decimal_setting(key: str, raw: Mapping[str, str]) -> Decimal:
@@ -354,13 +432,14 @@ def day_cap_blocks(
     gross_loss_u: Decimal,
     open_exposure_u: Decimal,
     proposed_u: Decimal,
-    cap_u: Decimal | None,
+    cap: Decimal | None,
     tol_pct: Decimal,
 ) -> bool:
     """Refuse when ``gross + exposure + proposed > cap × (1 + tol/100)``.
 
-    A tie is admitted. ``cap_u is None`` never blocks. A negative input raises
-    ``ValueError``, including when the cap is off.
+    A tie is admitted. ``cap is None`` never blocks. A negative input raises
+    ``ValueError``, including when the cap is off. A zero ``proposed_u`` is a
+    legal input here. ``evaluate`` refuses that zero on its own.
     """
     gross = _decimal(gross_loss_u, "gross_loss_u")
     exposure = _decimal(open_exposure_u, "open_exposure_u")
@@ -368,11 +447,11 @@ def day_cap_blocks(
     tol = _decimal(tol_pct, "tol_pct")
     if gross < 0 or exposure < 0 or proposed < 0 or tol < 0:
         raise ValueError("day_cap")
-    if cap_u is None:
+    if cap is None:
         return False
-    limit = _decimal(cap_u, "cap_u")
+    limit = _decimal(cap, "cap")
     if limit < 0:
-        raise ValueError("cap_u")
+        raise ValueError("cap")
     room = limit * (_ONE + tol / _HUNDRED)
     return gross + exposure + proposed > room
 
@@ -408,14 +487,21 @@ def consecutive_losses(
 ) -> int:
     """Count the trailing losses at or after ``max(day_start_ms, reenable_baseline_ms)``.
 
-    Trades are ordered by ``closed_ms``. A win resets the count to 0. A flat
-    trade neither extends nor resets it. Trades closed before the cutoff are
-    ignored. ``net_r`` is the trade's own planned R.
+    Trades are ordered by ``closed_ms``, then by descending ``net_r``, so a
+    loss at the same ``closed_ms`` counts after a win or a flat. Both input
+    orders give the same count. A win resets the count to 0. A flat trade
+    neither extends nor resets it. Trades closed before the cutoff are
+    ignored. A trade closed exactly at the cutoff still counts, including
+    exactly at ``reenable_baseline_ms``. PR-7b stamps that baseline after the
+    last close it wants to forgive. ``net_r`` is the trade's own planned R.
+
+    The count is history only. A later win resets it and would unlock the bot
+    with no owner re-enable. PR-7b must persist the lock.
     """
     if type(day_start_ms) is not int or type(reenable_baseline_ms) is not int:
         raise TypeError("day_start_ms")
     cutoff = day_start_ms if day_start_ms >= reenable_baseline_ms else reenable_baseline_ms
-    ordered = sorted(trades, key=lambda item: item[0])
+    ordered = sorted(trades, key=lambda item: (item[0], -item[1]))
     count = 0
     for closed_ms, net_r in ordered:
         if type(closed_ms) is not int:
@@ -476,10 +562,12 @@ def group_blocks(
 ) -> bool:
     """Refuse when this group already holds ``min(group_cap, same_side_cap)`` on ``side``.
 
-    The smaller cap wins. An unmapped ``symbol`` does not block here; the
-    caller refuses it as ``unmapped_symbol``. Open positions on unmapped
-    symbols are counted in no group. ``groups`` is required so an override is
-    visible. Sides are ``long`` or ``short``.
+    The smaller cap wins inside the group. The cap is per group. The global
+    ``quick_same_side_cap`` is a separate check the caller makes across groups.
+    An unmapped ``symbol`` does not block here; the caller refuses it as
+    ``unmapped_symbol``. Open positions on unmapped symbols are counted in no
+    group. ``groups`` is required so an override is visible. Sides are
+    ``long`` or ``short``.
     """
     if type(group_cap) is not int or type(same_side_cap) is not int:
         raise TypeError("group_cap")
@@ -506,8 +594,36 @@ def evaluate(proposal: PolicyInput) -> PolicyDecision:
     """Decide one bot entry. The first matching reason in ``REFUSAL_ORDER`` wins.
 
     ``quick_fee_bps_per_side`` and ``quick_risk_pct`` are the caller's visible
-    Quick-config values. This function does not load them.
+    Quick-config values. This function does not load them. ``proposed_u`` must
+    be positive. A negative, NaN, or infinite money input is ``policy_invalid``.
+
+    Any exception means refuse. ``ValueError``, ``TypeError``,
+    ``ArithmeticError`` (including decimal errors), ``OverflowError``, and
+    ``OSError`` return ``PolicyDecision(False, "policy_invalid")``.
     """
+    try:
+        return _evaluate(proposal)
+    except Exception:
+        return PolicyDecision(False, POLICY_INVALID)
+
+
+def _money_invalid(value: object, *, require_positive: bool) -> bool:
+    if type(value) is not Decimal or not value.is_finite():
+        return True
+    if require_positive:
+        return value <= 0
+    return value < 0
+
+
+def _evaluate(proposal: PolicyInput) -> PolicyDecision:
+    if (
+        _money_invalid(proposal.proposed_u, require_positive=True)
+        or _money_invalid(proposal.gross_loss_u, require_positive=False)
+        or _money_invalid(proposal.open_exposure_u, require_positive=False)
+        or _money_invalid(proposal.risk_pct_frozen, require_positive=False)
+        or _money_invalid(proposal.fee_bps_per_side, require_positive=False)
+    ):
+        return PolicyDecision(False, POLICY_INVALID)
     reasons = validate_invariants(
         proposal.settings,
         proposal.risk_pct_frozen,
@@ -516,10 +632,8 @@ def evaluate(proposal: PolicyInput) -> PolicyDecision:
     if reasons or type(proposal.same_side_cap) is not int or proposal.same_side_cap < 1:
         return PolicyDecision(False, POLICY_INVALID)
     if group_of(proposal.symbol, proposal.settings.corr_groups) is None:
-        if UNMAPPED_SYMBOL_ACTION != "refuse":
-            return PolicyDecision(False, POLICY_INVALID)
         return PolicyDecision(False, UNMAPPED_SYMBOL)
-    _day_id, start_ms, _end_ms = day_window(proposal.now_ms, proposal.settings.day_reset_time)
+    start_ms = day_window(proposal.now_ms, proposal.settings.day_reset_time)[1]
     count = consecutive_losses(
         proposal.closed_trades,
         day_start_ms=start_ms,
