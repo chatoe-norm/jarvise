@@ -2698,7 +2698,15 @@ def _verify_stop_ids(
         open_list = trade.open_algo_orders(symbol=symbol, strict=True)
     except Exception:  # noqa: BLE001
         return StopVerifyResult.UNVERIFIABLE, None, None
-    placed = _placement_log_client_ids(conn, intent_id)
+    try:
+        placed = _placement_log_client_ids(conn, intent_id)
+    except Exception as exc:  # noqa: BLE001 — audit read must not skip emergency close
+        logger.warning(
+            "placement log read failed intent=%s type=%s; venue open-algo list only",
+            intent_id,
+            type(exc).__name__,
+        )
+        placed = set()
     close_side = _closing_side(side)
     best: StopVerifyResult = StopVerifyResult.NOT_PROTECTED
     verified_tag: str | None = None
@@ -2742,7 +2750,15 @@ def _cancel_dup_stops_after_verified(
     keep_tag: str,
 ) -> bool:
     """Cancel other stop tags only when they were logged as placed and are still open."""
-    placed = _placement_log_client_ids(conn, intent_id)
+    try:
+        placed = _placement_log_client_ids(conn, intent_id)
+    except Exception as exc:  # noqa: BLE001 — a failed audit read cancels nothing
+        logger.warning(
+            "dup stop placement log read failed %s type=%s",
+            symbol,
+            type(exc).__name__,
+        )
+        return False
     try:
         open_list = trade.open_algo_orders(symbol=symbol, strict=True)
     except Exception:  # noqa: BLE001

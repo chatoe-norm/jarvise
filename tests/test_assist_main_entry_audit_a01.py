@@ -14,7 +14,12 @@ from typing import Any
 import pytest
 from tests.test_assist_quick_execute_a1 import RecordingTrade, _daytime_ms, _seed_settings  # noqa: E402
 
-from jarvise_assist.execute import MSG_BINANCE_NOT_SENT, MSG_OUTCOME_UNKNOWN, handle_exec_callback
+from jarvise_assist.execute import (
+    MSG_BINANCE_NOT_SENT,
+    MSG_OUTCOME_UNKNOWN,
+    client_order_id,
+    handle_exec_callback,
+)
 from jarvise_assist.store import get_exec_intent, insert_exec_intent, list_recoverable_exec_intents
 from jarvise_ingest.db import open_db
 
@@ -105,8 +110,8 @@ def test_a01_main_two_market_audit_failures_still_place_the_stop(
     stops = _stops(trade)
     assert len(stops) == 1 and stops[0][1]["reduce_only"] is True
     intent = get_exec_intent(conn, iid)
-    assert intent is not None and intent["status"] != "failed", intent
-    assert "not_sent" not in released
+    assert intent is not None and intent["status"] == "done", intent
+    assert released == ["done"]
     conn.close()
 
 
@@ -165,4 +170,89 @@ def test_a01_main_happy_path_writes_attempt_then_market(
     intent = get_exec_intent(conn, iid)
     assert intent is not None and intent["status"] == "done", intent
     assert len(_stops(trade)) == 1
+    conn.close()
+
+
+def _placement_log_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    import jarvise_assist.execute as ex
+
+    def _boom(_conn: Any, _intent_id: str) -> set[str]:
+        raise RuntimeError("audit db read failed")
+
+    monkeypatch.setattr(ex, "_placement_log_client_ids", _boom)
+
+
+def _verified_stop_order(intent_id: str) -> dict[str, Any]:
+    return {
+        "symbol": "BTCUSDT",
+        "algoId": "8100",
+        "clientAlgoId": client_order_id(intent_id, "sl0"),
+        "side": "SELL",
+        "type": "STOP_MARKET",
+        "orderType": "STOP_MARKET",
+        "quantity": "0.05",
+        "triggerPrice": "99",
+        "reduceOnly": True,
+        "algoStatus": "NEW",
+        "workingType": "MARK_PRICE",
+        "positionSide": "BOTH",
+    }
+
+
+class _VenueStopAfterAttempt(RecordingTrade):
+    """Show one verified stop only after a STOP_MARKET attempt.
+
+    The pre-market jv- sweep runs first and must see an empty book. The stop
+    is on the open-algo list when protection verifies, which is the venue
+    evidence used when the placement log cannot be read.
+    """
+
+    def __init__(self, stop_order: dict[str, Any], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._stop_order = stop_order
+
+    def open_algo_orders(self, symbol: str | None = None, *, strict: bool = False) -> list[dict[str, Any]]:
+        attempted = any(
+            call[0] == "place_algo_stop" and call[1].get("order_type") == "STOP_MARKET" for call in self.calls
+        )
+        cid = self._stop_order.get("clientAlgoId")
+        if attempted and not any(order.get("clientAlgoId") == cid for order in self._orders):
+            self._orders.append(self._stop_order)
+        return super().open_algo_orders(symbol, strict=strict)
+
+
+def test_a01_placement_log_failure_with_no_venue_stop_emergency_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed placement-log read with an empty open-algo list still closes."""
+    _main_env(monkeypatch)
+    _placement_log_raises(monkeypatch)
+    conn, iid, trade, sent, ts = _main_ey(tmp_path, monkeypatch, "a01_nolog_close")
+    trade.stop_ok = False
+    out = _tap(conn, iid, trade, sent, ts)
+    assert out.get("reason") != "handler_error"
+    assert any(c[0] == "market_order" and not c[1].get("reduce_only") for c in trade.calls)
+    closes = [c for c in trade.calls if c[0] == "market_order" and c[1].get("reduce_only") is True]
+    assert len(closes) == 1
+    conn.close()
+
+
+def test_a01_placement_log_failure_keeps_a_verified_venue_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed placement-log read keeps a stop that the exchange list already proves."""
+    released = _main_env(monkeypatch)
+    _placement_log_raises(monkeypatch)
+    conn, iid, _trade, sent, ts = _main_ey(tmp_path, monkeypatch, "a01_nolog_keep")
+    stop = _verified_stop_order(iid)
+    trade = _VenueStopAfterAttempt(stop, mark=Decimal("100"), fill_qty=Decimal("0.05"), stop_ok=False)
+    out = _tap(conn, iid, trade, sent, ts)
+    assert out.get("reason") != "handler_error"
+    intent = get_exec_intent(conn, iid)
+    assert intent is not None and intent["status"] == "done", intent
+    assert released == ["done"]
+    kept = [order for order in trade._orders if order.get("clientAlgoId") == stop["clientAlgoId"]]
+    assert kept == [stop]
+    assert not any(c[0] == "market_order" and c[1].get("reduce_only") for c in trade.calls)
+    assert not any(c[0] in {"cancel_algo", "cancel_algo_order"} for c in trade.calls)
     conn.close()

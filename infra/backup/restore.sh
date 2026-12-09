@@ -7,14 +7,15 @@
 #   infra/backup/restore.sh --from DIR --sqlite --qdrant --redis --openclaw           # full restore
 #
 # Restores stop the affected services, replace data, and start them again. Nothing is
-# deleted until the archive verifies.
+# deleted until every requested archive exists, is listed in SHA256SUMS, and verifies.
 #
-# A SQLite or Redis restore stops the writers (jobs, web, n8n) first, restores the data,
-# engages the kill switch in Redis and checks it, and only then starts the writers again.
-# The switch stays engaged until the owner clears it on Ops after a written review. If it
-# cannot be engaged, the writers stay stopped. The restore refuses to run while .env has
-# JARVISE_LIVE_TRADING=true: with live on, an engaged switch makes risk_monitor flatten
-# live spot positions.
+# A SQLite or Redis restore stops the writers (jobs, web, n8n) first, restores every
+# requested component (sqlite, redis, qdrant, openclaw), engages the kill switch in Redis
+# and checks it, and only then starts the writers again. The switch stays engaged until
+# the owner clears it on Ops after a written review. If it cannot be engaged, or a later
+# component fails, the writers stay stopped. The restore refuses to run while .env or a
+# running writer container has JARVISE_LIVE_TRADING on: with live on, an engaged switch
+# makes risk_monitor flatten live spot positions.
 set -euo pipefail
 
 ROOT="${JARVISE_ROOT:-/opt/jarvise}"
@@ -39,13 +40,34 @@ done
 [[ -d "$FROM" ]] || { echo "--from DIR required and must exist" >&2; exit 2; }
 log() { printf '[restore %s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 die() { echo "restore refused: $*" >&2; exit 2; }
-# env_get KEY: the last KEY=value in $ROOT/.env, with CR, spaces, quotes and "export " removed.
+# env_get KEY: the last KEY=value in $ROOT/.env. Strips CR, surrounding space, quotes,
+# a leading "export ", and a trailing " # comment" (a # with whitespace before it,
+# outside quotes). A # inside quotes, or with no preceding whitespace, stays in the value.
 env_get() {
   [[ -f "$ROOT/.env" ]] || return 0
   awk -v k="$1" '
+    function strip_inline_comment(s,    i, n, c, q) {
+      n = length(s)
+      q = ""
+      for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (q == "") {
+          if (c == "\"" || c == "\047") {
+            q = c
+          } else if (c == "#" && i > 1 && (substr(s, i - 1, 1) == " " || substr(s, i - 1, 1) == "\t")) {
+            return substr(s, 1, i - 1)
+          }
+        } else if (c == q) {
+          q = ""
+        }
+      }
+      return s
+    }
     { sub(/\r$/, ""); sub(/^[ \t]*(export[ \t]+)?/, "") }
     index($0, k "=") == 1 { v = substr($0, length(k) + 2) }
     END {
+      gsub(/^[ \t]+|[ \t]+$/, "", v)
+      v = strip_inline_comment(v)
       gsub(/^[ \t]+|[ \t]+$/, "", v)
       if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
       print v
@@ -58,6 +80,69 @@ live_trading_on() {
     1|true|yes|on) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+# SHA256SUMS lines are "<hash><spaces>[*]<name>".
+archive_listed() {
+  local name="$1"
+  awk -v name="$name" '
+    {
+      f = $2
+      sub(/^\*/, "", f)
+      sub(/\r$/, "", f)
+      if (f == name) ok = 1
+    }
+    END { exit(ok ? 0 : 1) }
+  ' "$FROM/SHA256SUMS"
+}
+
+# Every requested archive must exist and be named in SHA256SUMS before any stop or wipe.
+require_requested_archives() {
+  local name
+  local -a names=()
+  [[ "$DO_SQLITE" -eq 1 ]] && names+=(jarvise.db.gz)
+  [[ "$DO_REDIS" -eq 1 ]] && names+=(redis.tgz)
+  [[ "$DO_QDRANT" -eq 1 ]] && names+=(qdrant.tgz)
+  [[ "$DO_OPENCLAW" -eq 1 ]] && names+=(openclaw.tgz)
+  [[ ${#names[@]} -eq 0 ]] && return 0
+  [[ -f "$FROM/SHA256SUMS" ]] || die "missing SHA256SUMS in $FROM"
+  for name in "${names[@]}"; do
+    [[ -f "$FROM/$name" ]] || die "missing archive $name in $FROM"
+    archive_listed "$name" || die "$name is not listed in SHA256SUMS"
+  done
+}
+
+# Id of a running writer, or empty when it is stopped or absent.
+running_writer_id() {
+  local svc="$1" id
+  id="$("${COMPOSE[@]}" ps -q --status running "$svc" 2>/dev/null | head -n 1 || true)"
+  printf '%s' "${id//$'\r'/}"
+}
+
+# Print only JARVISE_LIVE_TRADING. The template never emits the rest of Config.Env.
+container_live_flag() {
+  docker inspect --format '{{range $v := .Config.Env}}{{if eq (index (split $v "=") 0) "JARVISE_LIVE_TRADING"}}{{index (split $v "=") 1}}{{end}}{{end}}' "$1"
+}
+
+# A running writer with live on, or an unreadable flag, refuses before anything stops.
+# A stopped or absent container is skipped.
+refuse_if_running_writer_live() {
+  local svc id val
+  for svc in "${WRITERS[@]}"; do
+    id="$(running_writer_id "$svc")"
+    [[ -n "$id" ]] || continue
+    if ! val="$(container_live_flag "$id" 2>/dev/null)"; then
+      die "could not read JARVISE_LIVE_TRADING from the running ${svc} container; refusing before anything stops"
+    fi
+    val="$(printf '%s' "$val" | tr -d '\r' | tr '[:upper:]' '[:lower:]')"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    case "$val" in
+      1|true|yes|on)
+        die "JARVISE_LIVE_TRADING is on in the running ${svc} container; set it to false and redeploy first (an engaged kill switch flattens live spot)"
+        ;;
+    esac
+  done
 }
 
 redis_cli() { "${COMPOSE[@]}" exec -T redis redis-cli "$@"; }
@@ -87,7 +172,14 @@ compose_volume() {
 }
 
 log "verifying checksums in $FROM"
-( cd "$FROM" && sha256sum -c SHA256SUMS )
+require_requested_archives
+if ! ( cd "$FROM" && sha256sum -c SHA256SUMS ); then
+  # --verify with no component flags keeps sha256sum's own failure status.
+  if [[ $((DO_SQLITE + DO_QDRANT + DO_REDIS + DO_OPENCLAW)) -eq 0 ]]; then
+    exit 1
+  fi
+  die "checksum verification failed in $FROM"
+fi
 if [[ -f "$FROM/jarvise.db.gz" ]]; then
   TMP="$(mktemp -d)"
   gunzip -c "$FROM/jarvise.db.gz" > "$TMP/jarvise.db"
@@ -121,6 +213,13 @@ if [[ "$DO_REDIS" -eq 1 ]]; then
   RV="$(compose_volume jarvise_redis)"
   [[ -n "$RV" ]] || { echo "redis compose volume not found; run compose up once first" >&2; exit 1; }
 fi
+if [[ "$DO_QDRANT" -eq 1 ]]; then
+  QV="$(compose_volume jarvise_qdrant)"
+  [[ -n "$QV" ]] || { echo "qdrant compose volume not found; run compose up once first" >&2; exit 1; }
+fi
+if [[ "$SAFETY" -gt 0 ]]; then
+  refuse_if_running_writer_live
+fi
 
 if [[ "$SAFETY" -gt 0 ]]; then
   log "stopping writers (${WRITERS[*]}) until the kill switch is engaged"
@@ -144,6 +243,21 @@ if [[ "$DO_REDIS" -eq 1 ]]; then
   "${COMPOSE[@]}" start redis >/dev/null
 fi
 
+if [[ "$DO_QDRANT" -eq 1 ]]; then
+  log "restoring qdrant volume ($QV)"
+  "${COMPOSE[@]}" stop qdrant >/dev/null
+  docker run --rm -v "$QV":/qdrant/storage -v "$FROM":/backup:ro alpine \
+    sh -c 'rm -rf /qdrant/storage/* && tar xzf /backup/qdrant.tgz -C /qdrant/storage'
+  "${COMPOSE[@]}" start qdrant >/dev/null
+fi
+
+if [[ "$DO_OPENCLAW" -eq 1 ]]; then
+  log "restoring openclaw notes"
+  "${COMPOSE[@]}" stop openclaw >/dev/null
+  tar xzf "$FROM/openclaw.tgz" -C "$ROOT"
+  "${COMPOSE[@]}" start openclaw >/dev/null
+fi
+
 if [[ "$SAFETY" -gt 0 ]]; then
   log "engaging the kill switch before any writer starts"
   if ! engage_kill_switch; then
@@ -153,23 +267,6 @@ if [[ "$SAFETY" -gt 0 ]]; then
   fi
   log "kill switch engaged; starting writers (${WRITERS[*]})"
   "${COMPOSE[@]}" start "${WRITERS[@]}" >/dev/null
-fi
-
-if [[ "$DO_QDRANT" -eq 1 ]]; then
-  QV="$(compose_volume jarvise_qdrant)"
-  [[ -n "$QV" ]] || { echo "qdrant compose volume not found; run compose up once first" >&2; exit 1; }
-  log "restoring qdrant volume ($QV)"
-  "${COMPOSE[@]}" stop qdrant >/dev/null
-  docker run --rm -v "$QV":/qdrant/storage -v "$FROM":/backup:ro alpine \
-    sh -c 'rm -rf /qdrant/storage/* && tar xzf /backup/qdrant.tgz -C /qdrant/storage'
-  "${COMPOSE[@]}" start qdrant >/dev/null
-fi
-
-if [[ "$DO_OPENCLAW" -eq 1 && -f "$FROM/openclaw.tgz" ]]; then
-  log "restoring openclaw notes"
-  "${COMPOSE[@]}" stop openclaw >/dev/null
-  tar xzf "$FROM/openclaw.tgz" -C "$ROOT"
-  "${COMPOSE[@]}" start openclaw >/dev/null
 fi
 
 log "restore complete — run: ${COMPOSE[*]} ps && curl -fsS http://\$TAILSCALE_IP:8080/healthz"

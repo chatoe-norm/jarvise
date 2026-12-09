@@ -52,11 +52,12 @@ bash infra/backup/restore.sh --from backups/2026-10-03 --sqlite
 
 It runs these steps in order:
 
-1. It refuses while `.env` has live trading on (`JARVISE_LIVE_TRADING=true`, or `1`, `yes`, `on`, as the app reads it): with live on, an engaged kill switch makes `risk_monitor` flatten live spot positions. Set it to `false` and redeploy first. It also checks that `JARVISE_UID`/`JARVISE_GID` are numeric. Both checks run before anything is stopped. A `--qdrant` or `--openclaw` restore alone skips them.
-2. It stops `jobs`, `web` and `n8n`.
-3. It keeps a `jarvise.db.pre-restore.<ts>` copy, removes stale `-wal/-shm`, and installs the DB owned by `JARVISE_UID:JARVISE_GID` (default `1000:1000`) so the containers can write WAL.
-4. It engages the kill switch in Redis and reads it back. A Redis restore (`--redis`, `--all`) runs first, so the backup's state cannot clear the switch.
-5. It starts the writers.
+1. For every requested component it requires the archive (`jarvise.db.gz`, `redis.tgz`, `qdrant.tgz`, or `openclaw.tgz`) to be in the backup directory, listed in `SHA256SUMS`, and to pass checksum verification. A missing archive, a name absent from the manifest, or a bad checksum exits 2 before anything is stopped, the Redis volume is touched, or a file is replaced. A SQLite-only manifest with `--redis` or `--all` is refused. `--verify` alone still only checks the manifest and, when `jarvise.db.gz` is present, SQLite integrity.
+2. It refuses while `.env` has live trading on (`JARVISE_LIVE_TRADING=true`, or `1`, `yes`, `on`). A trailing ` # comment` on an unquoted value is ignored, and the same `#` outside quotes is ignored after a quoted value, so `true # comment` and `"true"  # c` still refuse. It also refuses when a running `jobs`, `web`, or `n8n` container has that flag on, or the flag cannot be read from a running container. A container that is stopped or absent is skipped. It checks that `JARVISE_UID`/`JARVISE_GID` are numeric. These checks run before anything is stopped. A `--qdrant` or `--openclaw` restore alone skips the live-trading checks.
+3. When the restore includes SQLite or Redis, it stops `jobs`, `web`, and `n8n`.
+4. It restores each requested component: SQLite (keeps a `jarvise.db.pre-restore.<ts>` copy, removes stale `-wal/-shm`, and installs the DB owned by `JARVISE_UID:JARVISE_GID`, default `1000:1000`), then Redis, then Qdrant, then OpenClaw.
+5. It engages the kill switch in Redis and reads it back. Engagement is after the Redis restore, so the backup's state cannot clear the switch, and after every other requested component.
+6. It starts the writers only after that readback. If Qdrant or OpenClaw fails, the writers stay stopped.
 
 If the switch cannot be engaged, the script exits 3 and leaves the writers stopped. Opening the DB re-applies pending migrations (`PRAGMA user_version`).
 
@@ -72,6 +73,8 @@ A restored DB can be up to 24 h old, so it is missing recent intents and reserva
    ```bash
    bash infra/backup/restore.sh --from /opt/jarvise/backups/<date> --all
    ```
+
+   Writers stay stopped until SQLite, Redis, Qdrant, and OpenClaw have all been restored and the kill-switch readback has succeeded. A failure in a later component does not start them.
 
 5. Reinstall the self-hosted runner (`/opt/actions-runner`) so deploys resume.
 6. Re-import n8n workflows from `infra/n8n/workflows/` (they are files, not in the n8n volume unless `redis.tgz`/`jarvise_n8n` were restored).
