@@ -366,27 +366,30 @@ def _apply_through(conn: sqlite3.Connection, stop_before: int) -> None:
 
 
 def test_fresh_migration_is_52_and_idempotent(tmp_path: Path) -> None:
-    assert MIGRATIONS[-8][0] == 48
-    assert MIGRATIONS[-8][1] == "assist_quick_live_foundations"
-    assert MIGRATIONS[-7][0] == 49
-    assert MIGRATIONS[-7][1] == "assist_quick_live_lease"
-    assert MIGRATIONS[-6][0] == 50
-    assert MIGRATIONS[-6][1] == "partner_ledger_epoch"
-    assert MIGRATIONS[-5][0] == 51
-    assert MIGRATIONS[-5][1] == "partner_username"
-    assert MIGRATIONS[-4][0] == 52
-    assert MIGRATIONS[-4][1] == "assist_quick_live_ledger"
+    assert MIGRATIONS[-9][0] == 48
+    assert MIGRATIONS[-9][1] == "assist_quick_live_foundations"
+    assert MIGRATIONS[-8][0] == 49
+    assert MIGRATIONS[-8][1] == "assist_quick_live_lease"
+    assert MIGRATIONS[-7][0] == 50
+    assert MIGRATIONS[-7][1] == "partner_ledger_epoch"
+    assert MIGRATIONS[-6][0] == 51
+    assert MIGRATIONS[-6][1] == "partner_username"
+    assert MIGRATIONS[-5][0] == 52
+    assert MIGRATIONS[-5][1] == "assist_quick_live_ledger"
+    assert MIGRATIONS[-5][3] is True
+    assert MIGRATIONS[-4][0] == 53
+    assert MIGRATIONS[-4][1] == "assist_venue_window"
     assert MIGRATIONS[-4][3] is True
-    assert MIGRATIONS[-3][0] == 53
-    assert MIGRATIONS[-3][1] == "assist_venue_window"
+    assert MIGRATIONS[-3][0] == 54
+    assert MIGRATIONS[-3][1] == "assist_shared_reservation"
     assert MIGRATIONS[-3][3] is True
-    assert MIGRATIONS[-2][0] == 54
-    assert MIGRATIONS[-2][1] == "assist_shared_reservation"
+    assert MIGRATIONS[-2][0] == 55
+    assert MIGRATIONS[-2][1] == "assist_quick_monitor"
     assert MIGRATIONS[-2][3] is True
-    assert MIGRATIONS[-1][0] == 55
-    assert MIGRATIONS[-1][1] == "assist_quick_monitor"
+    assert MIGRATIONS[-1][0] == 56
+    assert MIGRATIONS[-1][1] == "assist_quick_policy"
     assert MIGRATIONS[-1][3] is True
-    assert SCHEMA_VERSION == MIGRATIONS[-1][0] == 55
+    assert SCHEMA_VERSION == MIGRATIONS[-1][0] == 56
     source = inspect.getsource(_migrate_assist_quick_live_foundations)
     assert ".executescript(" not in source
     blob = "\n".join(_ASSIST_QUICK_LIVE_FOUNDATIONS_SQL)
@@ -399,14 +402,14 @@ def test_fresh_migration_is_52_and_idempotent(tmp_path: Path) -> None:
 
     conn = open_db(tmp_path / "fresh.db")
     try:
-        assert schema_version(conn) == 55
+        assert schema_version(conn) == 56
         names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         for table in NEW_TABLES:
             assert table in names
             count = conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()
             assert count is not None and count[0] == 0
         assert migrate(conn) == []
-        assert schema_version(conn) == 55
+        assert schema_version(conn) == 56
     finally:
         conn.close()
 
@@ -430,8 +433,9 @@ def test_upgrade_from_47_leaves_existing_objects(tmp_path: Path) -> None:
             "53:assist_venue_window",
             "54:assist_shared_reservation",
             "55:assist_quick_monitor",
+            "56:assist_quick_policy",
         ]
-        assert schema_version(conn) == 55
+        assert schema_version(conn) == 56
         after = _master(conn)
         for name, spec in before.items():
             if name == "partner_web_account":
