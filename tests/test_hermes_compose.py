@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = ROOT / "docker-compose.yml"
@@ -325,7 +326,8 @@ def test_hermes_dashboard_publishes_tailscale_only() -> None:
     proxy = _service_block(text, "hermes-dashboard-proxy")
     assert "image: jarvise-hermes:local" in proxy
     assert "hermes-dashboard-proxy.py" in proxy
-    assert 'user: "10000:10000"' in proxy
+    assert 'user: "10000:10000"' not in proxy
+    assert 'user: "${HERMES_UID:-10000}:${HERMES_GID:-10000}"' in proxy
     assert "cap_drop: [ALL]" in proxy
     assert _networks(proxy) == {"hermes_dashboard", "hermes_publish"}
     assert "hermes_net" not in _networks(proxy)
@@ -336,6 +338,14 @@ def test_hermes_dashboard_publishes_tailscale_only() -> None:
     assert "HERMES_DASHBOARD_PROXY_PORT=${HERMES_DASHBOARD_PORT:-9119}" in proxy
     assert "HERMES_DASHBOARD_PROXY_TARGET_PORT=${HERMES_DASHBOARD_PORT:-9119}" in proxy
     assert "HERMES_DASHBOARD_PROXY_TIMEOUT_S=${HERMES_DASHBOARD_PROXY_TIMEOUT_S:-10}" in proxy
+    assert "HERMES_DASHBOARD_PROXY_MAX_CONNS=${HERMES_DASHBOARD_PROXY_MAX_CONNS:-16}" in proxy
+    assert "HERMES_DASHBOARD_PROXY_IDLE_TIMEOUT_S=${HERMES_DASHBOARD_PROXY_IDLE_TIMEOUT_S:-300}" in proxy
+    assert "HERMES_DASHBOARD_PROXY_BUFFER_BYTES=${HERMES_DASHBOARD_PROXY_BUFFER_BYTES:-65536}" in proxy
+    assert "HERMES_DASHBOARD_PROXY_BACKLOG=${HERMES_DASHBOARD_PROXY_BACKLOG:-64}" in proxy
+    assert "HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT_S=${HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT_S:-3}" in proxy
+    assert "condition: service_healthy" in proxy
+    assert "socket.create_connection" not in proxy
+    assert "--healthcheck" in proxy
     assert "traefik" not in proxy.lower()
 
     prod = PROD.read_text(encoding="utf-8")
@@ -363,6 +373,127 @@ def test_hermes_dashboard_publishes_tailscale_only() -> None:
         match = re.search(rf"^{name}=(.*)$", env_ex, re.M)
         assert match is not None
         assert match.group(1).strip() == ""
+
+
+_COMPOSE_DEFAULT = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):-([^}]*)\}")
+
+_PROXY_ENV_DEFAULTS = {
+    "HERMES_DASHBOARD_PROXY_MAX_CONNS": "16",
+    "HERMES_DASHBOARD_PROXY_IDLE_TIMEOUT_S": "300",
+    "HERMES_DASHBOARD_PROXY_BUFFER_BYTES": "65536",
+    "HERMES_DASHBOARD_PROXY_BACKLOG": "64",
+    "HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT_S": "3",
+    "HERMES_DASHBOARD_PROXY_MEM_LIMIT": "128m",
+    "HERMES_DASHBOARD_PROXY_CPUS": "0.25",
+    "HERMES_DASHBOARD_PROXY_PIDS_LIMIT": "64",
+    "HERMES_DASHBOARD_PROXY_LOG_MAX_SIZE": "10m",
+    "HERMES_DASHBOARD_PROXY_LOG_MAX_FILE": "3",
+    "HERMES_DASHBOARD_PROXY_HEALTH_INTERVAL": "15s",
+    "HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT": "5s",
+    "HERMES_DASHBOARD_PROXY_HEALTH_RETRIES": "5",
+    "HERMES_DASHBOARD_PROXY_HEALTH_START_PERIOD": "10s",
+}
+
+
+def _interpolate(text: str, overrides: dict[str, str] | None = None) -> str:
+    """Apply compose ``${NAME:-default}`` the way an empty or overridden env would."""
+    overrides = overrides or {}
+
+    def repl(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name in overrides:
+            return overrides[name]
+        return match.group(2)
+
+    return _COMPOSE_DEFAULT.sub(repl, text)
+
+
+def _proxy_service(overrides: dict[str, str] | None = None) -> dict[str, object]:
+    body = _service_block(COMPOSE.read_text(encoding="utf-8"), "hermes-dashboard-proxy")
+    rendered = _interpolate("services:\n  hermes-dashboard-proxy:\n" + body, overrides)
+    loaded = yaml.safe_load(rendered)
+    assert isinstance(loaded, dict)
+    services = loaded["services"]
+    assert isinstance(services, dict)
+    proxy = services["hermes-dashboard-proxy"]
+    assert isinstance(proxy, dict)
+    return proxy
+
+
+def test_hermes_dashboard_proxy_limits_interpolate() -> None:
+    """Named defaults stay valid compose types after substitution."""
+    proxy = _proxy_service()
+    assert proxy["user"] == "10000:10000"
+    assert proxy["mem_limit"] == "128m"
+    assert proxy["cpus"] == 0.25
+    assert proxy["pids_limit"] == 64
+    logging = proxy["logging"]
+    assert isinstance(logging, dict)
+    options = logging["options"]
+    assert isinstance(options, dict)
+    assert options["max-size"] == "10m"
+    assert options["max-file"] == "3"
+    health = proxy["healthcheck"]
+    assert isinstance(health, dict)
+    assert health["test"] == [
+        "CMD",
+        "/opt/hermes/.venv/bin/python",
+        "-u",
+        "/opt/jarvise/hermes-dashboard-proxy.py",
+        "--healthcheck",
+    ]
+    assert health["interval"] == "15s"
+    assert health["timeout"] == "5s"
+    assert health["retries"] == 5
+    assert health["start_period"] == "10s"
+    depends = proxy["depends_on"]
+    assert isinstance(depends, dict)
+    assert depends["hermes"] == {"condition": "service_healthy"}
+
+    overridden = _proxy_service(
+        {
+            "HERMES_DASHBOARD_PROXY_MEM_LIMIT": "256m",
+            "HERMES_DASHBOARD_PROXY_CPUS": "0.5",
+            "HERMES_DASHBOARD_PROXY_PIDS_LIMIT": "32",
+            "HERMES_DASHBOARD_PROXY_LOG_MAX_SIZE": "20m",
+            "HERMES_DASHBOARD_PROXY_LOG_MAX_FILE": "5",
+            "HERMES_DASHBOARD_PROXY_HEALTH_INTERVAL": "30s",
+            "HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT": "8s",
+            "HERMES_DASHBOARD_PROXY_HEALTH_RETRIES": "7",
+            "HERMES_DASHBOARD_PROXY_HEALTH_START_PERIOD": "20s",
+            "HERMES_UID": "10001",
+            "HERMES_GID": "10002",
+        }
+    )
+    assert overridden["user"] == "10001:10002"
+    assert overridden["mem_limit"] == "256m"
+    assert overridden["cpus"] == 0.5
+    assert overridden["pids_limit"] == 32
+    overridden_logging = overridden["logging"]
+    assert isinstance(overridden_logging, dict)
+    overridden_options = overridden_logging["options"]
+    assert isinstance(overridden_options, dict)
+    assert overridden_options["max-size"] == "20m"
+    assert overridden_options["max-file"] == "5"
+    overridden_health = overridden["healthcheck"]
+    assert isinstance(overridden_health, dict)
+    assert overridden_health["interval"] == "30s"
+    assert overridden_health["timeout"] == "8s"
+    assert overridden_health["retries"] == 7
+    assert overridden_health["start_period"] == "20s"
+
+    env_ex = (ROOT / ".env.example").read_text(encoding="utf-8")
+    doc = (ROOT / "docs" / "ops" / "hermes-stage-a.md").read_text(encoding="utf-8")
+    for name, default in _PROXY_ENV_DEFAULTS.items():
+        commented = f"# {name}={default}"
+        assert commented in env_ex
+        assert f"\n{name}=" not in env_ex
+        assert name in doc
+    assert "up -d --no-build --pull never --no-deps hermes-dashboard-proxy" in doc
+    assert "stop hermes-dashboard-proxy" in doc
+    assert "rm -f hermes-dashboard-proxy" in doc
+    assert "HERMES_DASHBOARD=0" in doc
+    assert "2 threads" in doc or "2 thread" in doc
 
 
 def test_hermes_openrouter_key_is_not_the_shared_host_key() -> None:

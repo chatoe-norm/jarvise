@@ -787,11 +787,13 @@ services:
   # Byte pipe for the dashboard. The gateway cannot publish a host port while
   # it is internal-only. This service is the only Hermes profile container on
   # a non-internal network, and it does not run the agent.
+  # Each accepted connection uses 2 threads (handler + one pipe thread).
+  # MAX_CONNS default 16 stays under pids_limit default 64.
   hermes-dashboard-proxy:
     profiles: [hermes]
     image: jarvise-hermes:local
     restart: unless-stopped
-    user: "10000:10000"
+    user: "${HERMES_UID:-10000}:${HERMES_GID:-10000}"
     entrypoint: ["/opt/hermes/.venv/bin/python", "-u", "/opt/jarvise/hermes-dashboard-proxy.py"]
     command: []
     networks: [hermes_dashboard, hermes_publish]
@@ -799,14 +801,14 @@ services:
     cap_drop: [ALL]
     read_only: true
     tmpfs: ["/tmp"]
-    mem_limit: 128m
-    cpus: 0.25
-    pids_limit: 64
+    mem_limit: ${HERMES_DASHBOARD_PROXY_MEM_LIMIT:-128m}
+    cpus: ${HERMES_DASHBOARD_PROXY_CPUS:-0.25}
+    pids_limit: ${HERMES_DASHBOARD_PROXY_PIDS_LIMIT:-64}
     logging:
       driver: json-file
       options:
-        max-size: "10m"
-        max-file: "3"
+        max-size: "${HERMES_DASHBOARD_PROXY_LOG_MAX_SIZE:-10m}"
+        max-file: "${HERMES_DASHBOARD_PROXY_LOG_MAX_FILE:-3}"
     environment:
       - PYTHONDONTWRITEBYTECODE=1
       - HOME=/tmp
@@ -815,6 +817,13 @@ services:
       - HERMES_DASHBOARD_PROXY_TARGET_HOST=${HERMES_DASHBOARD_PROXY_TARGET_HOST:-hermes}
       - HERMES_DASHBOARD_PROXY_TARGET_PORT=${HERMES_DASHBOARD_PORT:-9119}
       - HERMES_DASHBOARD_PROXY_TIMEOUT_S=${HERMES_DASHBOARD_PROXY_TIMEOUT_S:-10}
+      # Blank, non-integer, and <=0 fall back inside the script.
+      # 2 threads per connection (handler + pipe). Size this against pids_limit.
+      - HERMES_DASHBOARD_PROXY_MAX_CONNS=${HERMES_DASHBOARD_PROXY_MAX_CONNS:-16}
+      - HERMES_DASHBOARD_PROXY_IDLE_TIMEOUT_S=${HERMES_DASHBOARD_PROXY_IDLE_TIMEOUT_S:-300}
+      - HERMES_DASHBOARD_PROXY_BUFFER_BYTES=${HERMES_DASHBOARD_PROXY_BUFFER_BYTES:-65536}
+      - HERMES_DASHBOARD_PROXY_BACKLOG=${HERMES_DASHBOARD_PROXY_BACKLOG:-64}
+      - HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT_S=${HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT_S:-3}
     volumes:
       - ./infra/docker/hermes-dashboard-proxy.py:/opt/jarvise/hermes-dashboard-proxy.py:ro
     depends_on:
@@ -825,13 +834,14 @@ services:
         [
           "CMD",
           "/opt/hermes/.venv/bin/python",
-          "-c",
-          "import os,socket; p=int(os.environ.get('HERMES_DASHBOARD_PROXY_PORT','9119')); s=socket.create_connection(('127.0.0.1', p), 2); s.close()",
+          "-u",
+          "/opt/jarvise/hermes-dashboard-proxy.py",
+          "--healthcheck",
         ]
-      interval: 15s
-      timeout: 5s
-      retries: 5
-      start_period: 10s
+      interval: ${HERMES_DASHBOARD_PROXY_HEALTH_INTERVAL:-15s}
+      timeout: ${HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT:-5s}
+      retries: ${HERMES_DASHBOARD_PROXY_HEALTH_RETRIES:-5}
+      start_period: ${HERMES_DASHBOARD_PROXY_HEALTH_START_PERIOD:-10s}
 
   hermes-ingest:
     profiles: [hermes]

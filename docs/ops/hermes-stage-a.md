@@ -81,6 +81,8 @@ Completed runs without `runtime.provider` and `runtime.model` fail closed (`prov
 | hermes-dashboard-proxy | 128m | 0.25 | 64 |
 | **sum** | **3584m** | **2.25** | — |
 
+`hermes-dashboard-proxy` uses those three figures as defaults (`HERMES_DASHBOARD_PROXY_MEM_LIMIT`, `HERMES_DASHBOARD_PROXY_CPUS`, `HERMES_DASHBOARD_PROXY_PIDS_LIMIT`). The other rows are fixed compose values. Each accepted dashboard connection uses 2 threads (handler + one pipe thread); `HERMES_DASHBOARD_PROXY_MAX_CONNS` defaults to 16 so the workers fit under the pids default.
+
 OpenClaw remains 4g / 2.0 until Stage C retirement. A concurrent pilot needs free host RAM beside both stacks.
 
 ## Local isolation proof
@@ -163,7 +165,7 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes
   up -d hermes-ingest
 ```
 
-`up -d hermes` waits until egress is healthy (`depends_on`). Naming the services keeps the paper stack (redis, jobs, n8n, openclaw, web) from being recreated. This restarts the three Hermes containers only. OpenClaw stays the digest producer. This is not Stage C activation. Stage C step 4 above is unchanged and is still a later owner instruction.
+`up -d hermes` waits until egress is healthy (`depends_on`). Naming the services keeps the paper stack (redis, jobs, n8n, openclaw, web) from being recreated. This restarts the three Hermes containers only. It does not start `hermes-dashboard-proxy`. OpenClaw stays the digest producer. This is not Stage C activation. Stage C step 4 above is unchanged and is still a later owner instruction.
 
 Verify:
 
@@ -173,11 +175,57 @@ Verify:
 - Egress has the allowlist mount: `/config/hermes/connect-allowlist.json` is present.
 - Containers are healthy and RestartCount is not looping. Optionally run `scripts/hermes-isolation-check.sh` on a local throwaway project, never against the VPS project.
 - `JARVISE_LIVE_TRADING`, `JARVISE_QUICK_EXECUTE`, `JARVISE_ASSIST_REDUCE`, and `JARVISE_ASSIST_CANCEL_OWNER` are still off. `JARVISE_DIGEST_PRODUCER` is unset or empty.
-- `GET http://${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}/api/status` returns `auth_required` true and `basic` in `auth_providers`. The public IPv4 and host `127.0.0.1` on that port do not connect.
+- The Desktop publish check is not part of this three-service recreate. Follow [Dashboard rollout](#dashboard-rollout) to start `hermes-dashboard-proxy`, set the owner basic-auth variables, and verify `/api/status` through the Tailscale address.
 - LearningYard `127.0.0.1:8642` is untouched. Jarvise publishes no host `8642`.
 - `http://100.89.171.36:8080/healthz` is still 200 with `paper_only` true.
 
 Rollback: retag the image IDs recorded with `docker inspect --format '{{.Image}}'` for `jarvise-hermes-1`, `jarvise-hermes-egress-1`, and `jarvise-hermes-ingest-1` onto `jarvise-hermes:local`, `jarvise-hermes-egress:local`, and `jarvise-hermes-ingest:local`, then `up -d` the same three service names. Do not `down -v`.
+
+### Dashboard rollout
+
+The recreate above starts `hermes-egress`, `hermes`, and `hermes-ingest` only. It does not start `hermes-dashboard-proxy`. Run this sequence when those three are already up, the gateway image is already `jarvise-hermes:local`, and the owner has said to publish the Desktop remote gateway. Do it outside **:14–:27 Asia/Bangkok**. Do not `down`. Do not build an image. Do not set `JARVISE_LIVE_TRADING`, `JARVISE_QUICK_EXECUTE`, `JARVISE_ASSIST_REDUCE`, `JARVISE_ASSIST_CANCEL_OWNER`, or `JARVISE_DIGEST_PRODUCER`.
+
+1. The owner writes the three basic-auth variables into the host `.env` only. Generate the values on the host. This document has no values, and they do not go in git:
+
+   - `HERMES_DASHBOARD_BASIC_AUTH_USERNAME`
+   - `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD`
+   - `HERMES_DASHBOARD_BASIC_AUTH_SECRET`
+
+   Prod compose defaults `HERMES_DASHBOARD` to `1`. Leave that default unless the owner wants the slot off.
+
+2. Recreate `hermes` so the dashboard process reads the host `.env`. Use the image already on the host:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  up -d --no-build --pull never hermes
+```
+
+3. Start `hermes-dashboard-proxy` by name. `--no-deps` so this command does not recreate `hermes` again:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  up -d --no-build --pull never --no-deps hermes-dashboard-proxy
+```
+
+4. Verify through the proxy: `GET http://${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}/api/status` returns `auth_required` true and `basic` in `auth_providers`. The public IPv4 and host `127.0.0.1` on that port do not connect.
+
+Proxy rollback stops and removes only `hermes-dashboard-proxy`:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  stop hermes-dashboard-proxy
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  rm -f hermes-dashboard-proxy
+```
+
+The owner then removes the three basic-auth variables from the host `.env` and sets `HERMES_DASHBOARD=0`. The prod overlay defaults the switch to `1`, so deleting the name leaves the dashboard on. Recreate only `hermes`:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  up -d --no-build --pull never --no-deps hermes
+```
+
+Do not `down`. Do not stop `hermes-egress` or `hermes-ingest` for this rollback.
 
 ## Hermes Desktop และค่าที่อยู่ถาวร
 
@@ -194,7 +242,7 @@ Hermes Desktop ต่อ remote gateway ที่ `http://<TAILSCALE_IP>:<HERMES
 | bundled skills | sync จาก image ทุก boot | ของที่มากับ image อาจถูก sync ทับ. ของที่ผู้ใช้เพิ่มใน volume อยู่ต่อ |
 | `plugins/mcp-serve` | copy จาก vendor เมื่อ tree hash ไม่ตรง | ไม่ clone จาก GitHub |
 
-สวิตช์ dashboard ของ image นี้คือ env `HERMES_DASHBOARD` (`1` / `true` / `yes`) ในสคริปต์ s6 `dashboard/run`. พอร์ตและ bind ใน container คือ `HERMES_DASHBOARD_PORT` (default `9119`) และ `HERMES_DASHBOARD_HOST` (default `0.0.0.0`). คีย์ `dashboard.enabled` ใน yaml ไม่ถูกอ่าน. Bind `0.0.0.0` อยู่ใน container เพื่อให้ `hermes-dashboard-proxy` บนเครือข่าย internal `hermes_dashboard` ต่อถึง process. Docker ไม่ติดตั้ง host port ให้ container ที่อยู่บน internal network เท่านั้น ดังนั้น `hermes` ไม่ publish พอร์ต. ฝั่งโฮสต์เผยเฉพาะ `${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}:${HERMES_DASHBOARD_PORT:-9119}` บนบริการ `hermes-dashboard-proxy` ใน `docker-compose.prod.yml`. Proxy นั้นอยู่บน `hermes_publish` (masquerade ปิด) และ copy bytes ไปที่ `hermes` พอร์ตเดียวกัน. Timeout ของการต่อต้นทางคือ `HERMES_DASHBOARD_PROXY_TIMEOUT_S` (default `10`). Base compose ไม่ publish พอร์ต และ default `HERMES_DASHBOARD` เป็น `0`.
+สวิตช์ dashboard ของ image นี้คือ env `HERMES_DASHBOARD` (`1` / `true` / `yes`) ในสคริปต์ s6 `dashboard/run`. พอร์ตและ bind ใน container คือ `HERMES_DASHBOARD_PORT` (default `9119`) และ `HERMES_DASHBOARD_HOST` (default `0.0.0.0`). คีย์ `dashboard.enabled` ใน yaml ไม่ถูกอ่าน. Bind `0.0.0.0` อยู่ใน container เพื่อให้ `hermes-dashboard-proxy` บนเครือข่าย internal `hermes_dashboard` ต่อถึง process. Docker ไม่ติดตั้ง host port ให้ container ที่อยู่บน internal network เท่านั้น ดังนั้น `hermes` ไม่ publish พอร์ต. ฝั่งโฮสต์เผยเฉพาะ `${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}:${HERMES_DASHBOARD_PORT:-9119}` บนบริการ `hermes-dashboard-proxy` ใน `docker-compose.prod.yml`. Proxy นั้นอยู่บน `hermes_publish` (masquerade ปิด) และ copy bytes ไปที่ `hermes` พอร์ตเดียวกัน. Timeout ของการต่อต้นทางคือ `HERMES_DASHBOARD_PROXY_TIMEOUT_S` (default `10`). จำนวน connection พร้อมกันคือ `HERMES_DASHBOARD_PROXY_MAX_CONNS` (default `16`): แต่ละ connection ใช้ 2 thread (handler + pipe thread) จึงต้องอยู่ใต้ `pids_limit`. ไม่มี byte ทั้งสองทางครบ `HERMES_DASHBOARD_PROXY_IDLE_TIMEOUT_S` (default `300`) แล้วปิด; WebSocket ที่มี traffic ทางใดทางหนึ่งไม่ถูกปิด. Buffer `HERMES_DASHBOARD_PROXY_BUFFER_BYTES` (default `65536`), backlog `HERMES_DASHBOARD_PROXY_BACKLOG` (default `64`). Healthcheck รันสคริปต์เดิมด้วย `--healthcheck` แล้วยิง `GET /api/status` ผ่าน `127.0.0.1` พอร์ตที่ proxy ฟัง ภายใน `HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT_S` (default `3`). ผ่านเมื่อ HTTP 200, body เป็น JSON, `auth_required` เป็น true, และ `basic` อยู่ใน `auth_providers`. ทรัพยากรของบริการนี้คือ `HERMES_DASHBOARD_PROXY_MEM_LIMIT` (default `128m`), `HERMES_DASHBOARD_PROXY_CPUS` (default `0.25`), `HERMES_DASHBOARD_PROXY_PIDS_LIMIT` (default `64`), `HERMES_DASHBOARD_PROXY_LOG_MAX_SIZE` (default `10m`), `HERMES_DASHBOARD_PROXY_LOG_MAX_FILE` (default `3`), `HERMES_DASHBOARD_PROXY_HEALTH_INTERVAL` (default `15s`), `HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT` (default `5s`), `HERMES_DASHBOARD_PROXY_HEALTH_RETRIES` (default `5`), `HERMES_DASHBOARD_PROXY_HEALTH_START_PERIOD` (default `10s`). User ของ proxy คือ `HERMES_UID`:`HERMES_GID` (default `10000`:`10000`) ตัวเดียวกับ build args ของ image. ค่าว่าง, ไม่ใช่จำนวนเต็ม, หรือ ≤0 ของตัวแปรที่สคริปต์อ่านตกกลับ default. ตั้งใน VPS `.env` แล้ว recreate เฉพาะ `hermes-dashboard-proxy` นอกช่วง `:14–:27`. ลำดับเปิดและ rollback ของ proxy อยู่ที่ [Dashboard rollout](#dashboard-rollout). Base compose ไม่ publish พอร์ต และ default `HERMES_DASHBOARD` เป็น `0`.
 
 | ค่า | แก้ที่ไหน (template, compose, .env, Desktop) | อยู่ถาวรไหม | ถ้าจะเปลี่ยนถาวรต้องทำอะไร |
 | --- | --- | --- | --- |
@@ -203,6 +251,15 @@ Hermes Desktop ต่อ remote gateway ที่ `http://<TAILSCALE_IP>:<HERMES
 | bind ใน container (`HERMES_DASHBOARD_HOST`) | compose (default `0.0.0.0`) | ใช่ | อย่าตั้งเป็น Tailscale IP ภายใน container เพราะ interface นั้นไม่อยู่ใน netns. Proxy เป็นคน publish |
 | publish ฝั่งโฮสต์ | compose prod บน `hermes-dashboard-proxy` | ใช่ | เฉพาะ Tailscale IP. ห้าม `0.0.0.0` และห้าม public IPv4. ห้าม publish `8642`. อย่าใส่ ports ที่บริการ `hermes` |
 | timeout ของ proxy (`HERMES_DASHBOARD_PROXY_TIMEOUT_S`) | compose (default `10`) | ใช่ | ตั้งใน VPS `.env` แล้ว recreate เฉพาะ `hermes-dashboard-proxy` |
+| admission (`HERMES_DASHBOARD_PROXY_MAX_CONNS`) | compose (default `16`) | ใช่ | 2 thread ต่อ connection (handler + pipe). เกินแล้วปิด client ใหม่ทันที ไม่บล็อก accept. ต้องเหลือที่ใต้ `HERMES_DASHBOARD_PROXY_PIDS_LIMIT` |
+| idle (`HERMES_DASHBOARD_PROXY_IDLE_TIMEOUT_S`) | compose (default `300`) | ใช่ | ไม่มี byte ทั้งสองทางครบเวลานี้แล้วปิด. traffic ทางใดทางหนึ่งคง WebSocket ไว้ |
+| buffer (`HERMES_DASHBOARD_PROXY_BUFFER_BYTES`) | compose (default `65536`) | ใช่ | recreate เฉพาะ `hermes-dashboard-proxy` |
+| backlog (`HERMES_DASHBOARD_PROXY_BACKLOG`) | compose (default `64`) | ใช่ | recreate เฉพาะ `hermes-dashboard-proxy` |
+| health ของสคริปต์ (`HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT_S`) | compose (default `3`) | ใช่ | `GET /api/status` ผ่าน proxy. ต้อง HTTP 200, JSON, `auth_required` true, `basic` ใน `auth_providers`. สั้นกว่า compose health timeout |
+| mem / cpu / pids | `HERMES_DASHBOARD_PROXY_MEM_LIMIT` `128m`, `_CPUS` `0.25`, `_PIDS_LIMIT` `64` | ใช่ | recreate เฉพาะ `hermes-dashboard-proxy` |
+| log | `_LOG_MAX_SIZE` `10m`, `_LOG_MAX_FILE` `3` | ใช่ | recreate เฉพาะ `hermes-dashboard-proxy` |
+| จังหวะ healthcheck | `_HEALTH_INTERVAL` `15s`, `_HEALTH_TIMEOUT` `5s`, `_HEALTH_RETRIES` `5`, `_HEALTH_START_PERIOD` `10s` | ใช่ | probe คือ `hermes-dashboard-proxy.py --healthcheck` |
+| user ของ proxy | `HERMES_UID` / `HERMES_GID` (default `10000`) | ใช่ | ตัวเดียวกับ build args ของ `hermes`. ไม่ใช่ uid คนละตัว |
 | อายุ session (`HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS`) | compose (default `43200`) | ใช่ | ตั้งใน VPS `.env` แล้ว recreate `hermes` |
 | username, password, secret | VPS `.env` เท่านั้น | ใช่ จนกว่าจะแก้ `.env` | backup `.env` ก่อนแก้. compose อ้างชื่อตัวแปร. ห้ามใส่ค่าใน template หรือ git. ไฟล์ root-only นอก git tree เก็บสำเนาให้เจ้าของกรอกใน Desktop |
 | model, provider | template ว่างไว้. ค่าจริงคือ `HERMES_MODEL` / `HERMES_PROVIDER` ใน `.env` ผ่าน compose | env อยู่ถาวร. ค่าที่เขียนลง volume `config.yaml` ไม่ถูก template ทับ | อยากให้เครื่องใหม่ได้ค่าเดียวกัน: ใส่ใน `.env` (ไม่ใช่ Desktop) |
