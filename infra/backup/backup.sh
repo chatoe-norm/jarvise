@@ -1,5 +1,5 @@
 #!/bin/bash
-# Nightly Jarvise backup: SQLite (online .backup), Qdrant volume, Redis AOF, Hermes digests.
+# Nightly Jarvise backup: SQLite (online .backup), Qdrant volume, Redis AOF, Hermes digests, tactic exports.
 # Run as root on the VPS (cron). Never touches co-tenant stacks (T4Trip) or prunes Docker volumes.
 #
 # Usage: infra/backup/backup.sh [--dest DIR] [--keep N] [--no-offbox]
@@ -86,7 +86,8 @@ docker run --rm -v "$REDIS_VOL":/data:ro -v "$OUT":/backup alpine \
 
 # 4. Hermes digest files and adapter state. Not the gateway tree and not any .env
 #    (gateway secrets live in data/hermes/gateway, which is excluded).
-log "hermes digests + adapter state + sources → hermes-digests.tgz / sources.tgz"
+# Tactic exports stay RAG input (rag.py / post_mortem.py) and are their own archive.
+log "hermes digests + adapter state + tactics + sources → hermes-digests.tgz / tactics.tgz / sources.tgz"
 hermes_paths=()
 [[ -e "$ROOT/data/hermes/digests" ]] && hermes_paths+=(data/hermes/digests)
 [[ -e "$ROOT/data/hermes/adapter" ]] && hermes_paths+=(data/hermes/adapter)
@@ -98,6 +99,14 @@ if [[ ${#hermes_paths[@]} -gt 0 ]]; then
     "${hermes_paths[@]}"
 else
   log "no hermes digest or adapter dir (hermes-digests.tgz skipped)"
+fi
+if [[ -d "$ROOT/data/openclaw/exports/tactics" ]]; then
+  log "tactic exports → tactics.tgz"
+  tar czf "$OUT/tactics.tgz" -C "$ROOT" \
+    --exclude='*.env' \
+    data/openclaw/exports/tactics
+else
+  log "no tactics dir (tactics.tgz skipped)"
 fi
 tar czf "$OUT/sources.tgz" -C "$ROOT" data/analytics/sources 2>/dev/null || true
 
