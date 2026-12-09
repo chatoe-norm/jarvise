@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -257,3 +259,100 @@ def test_refuse_lines_omit_sentinels(
     assert parse_sentinel not in captured.err
     assert "[hermes-config] refuse: yaml_parse" in captured.err
     assert "yaml_parse:" not in captured.err
+
+
+def _cli(path: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(HELPER), str(path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_cli_int_tag_does_not_print_the_value(tmp_path: Path) -> None:
+    pytest.importorskip("yaml")
+    secret = "SECRETVALUE"
+    path = tmp_path / "config.yaml"
+    path.write_text(f"api_key: !!int {secret}\n", encoding="utf-8")
+    result = _cli(path)
+    combined = result.stdout + result.stderr
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == "[hermes-config] refuse: yaml_parse\n"
+    assert secret not in combined
+    assert "Traceback" not in combined
+    assert "invalid literal" not in combined
+    assert path.read_text(encoding="utf-8") == f"api_key: !!int {secret}\n"
+
+
+def test_cli_invalid_utf8_has_no_traceback(tmp_path: Path) -> None:
+    secret = "SECRETVALUE"
+    path = tmp_path / "config.yaml"
+    path.write_bytes(f"api_key: {secret}\n".encode("ascii") + b"\xff\xfe")
+    result = _cli(path)
+    combined = result.stdout + result.stderr
+    assert result.returncode == 1
+    assert result.stderr == "[hermes-config] refuse: config_invalid_utf8\n"
+    assert secret not in combined
+    assert "Traceback" not in combined
+    assert path.read_bytes().endswith(b"\xff\xfe")
+
+
+def test_cli_unreadable_file_has_no_traceback(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root can read a mode 000 file")
+    secret = "SECRETVALUE"
+    folder = tmp_path / secret
+    folder.mkdir()
+    path = folder / "config.yaml"
+    path.write_text("api_key: keep\n", encoding="utf-8")
+    path.chmod(0)
+    if os.access(path, os.R_OK):
+        path.chmod(0o644)
+        pytest.skip("mode 000 is still readable")
+    try:
+        result = _cli(path)
+    finally:
+        path.chmod(0o644)
+    combined = result.stdout + result.stderr
+    assert result.returncode == 1
+    assert result.stderr == "[hermes-config] refuse: config_unreadable\n"
+    assert secret not in combined
+    assert "Traceback" not in combined
+    assert "Permission" not in combined
+
+
+def test_process_path_hides_recursion_and_write_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mod = _load()
+    secret = "SECRETVALUE"
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "platform_toolsets:\n  api_server:\n    - skills\n    - web\n  cli:\n    - web\n",
+        encoding="utf-8",
+    )
+
+    def boom(_text: str) -> tuple[str, bool]:
+        raise RecursionError(secret)
+
+    monkeypatch.setattr(mod, "strip_and_validate", boom)
+    assert mod.process_path(path, write=True) == 1
+    captured = capsys.readouterr()
+    assert captured.err == "[hermes-config] refuse: internal_error\n"
+    assert secret not in captured.err
+    assert secret not in captured.out
+    assert "Traceback" not in captured.err
+    monkeypatch.undo()
+
+    def replace_boom(_src: str, _dst: str) -> None:
+        raise OSError(5, secret)
+
+    monkeypatch.setattr(mod.os, "replace", replace_boom)
+    assert mod.process_path(path, write=True) == 1
+    captured = capsys.readouterr()
+    assert captured.err == "[hermes-config] refuse: io_error\n"
+    assert secret not in captured.err
+    assert secret not in captured.out
+    assert "skills" in path.read_text(encoding="utf-8")

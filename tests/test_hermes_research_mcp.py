@@ -1374,6 +1374,11 @@ def _init_case(
     research_mode: str | None = None,
     init_script: Path | None = None,
     trace_cp: bool = False,
+    vendor_pin: bool = True,
+    dotenv_text: str | None = None,
+    dotenv_bytes: bytes | None = None,
+    plant_symlink: str = "",
+    python_kind: str = "valid",
 ) -> tuple[subprocess.CompletedProcess[str], str, Path]:
     """Run init-hermes-plugins.sh with stubbed hermes, python3, id, and chown."""
     root = tmp_path / "init-case"
@@ -1396,7 +1401,12 @@ def _init_case(
         (home / "config.yaml").write_text(config_body, encoding="utf-8")
     vendor = root / "vendor"
     vendor.mkdir()
-    (vendor / "PIN").write_text("pin\n", encoding="utf-8")
+    if vendor_pin:
+        (vendor / "PIN").write_text("pin\n", encoding="utf-8")
+    if dotenv_bytes is not None:
+        (home / ".env").write_bytes(dotenv_bytes)
+    elif dotenv_text is not None:
+        (home / ".env").write_text(dotenv_text, encoding="utf-8")
     config_helper = root / "hermes_config_toolsets.py"
     config_helper.write_text("# stub\n", encoding="utf-8")
     research_helper = HELPER if helper_real else root / "hermes_research_mcp.py"
@@ -1414,7 +1424,10 @@ def _init_case(
 
     if trace_cp:
         _stub("cp", '#!/bin/sh\nprintf \'%s\\n\' "cp $*" >> "$TRACE"\nexec /bin/cp "$@"\n')
-    _stub("sha256sum", '#!/bin/sh\nexec shasum -a 256 "$@"\n')
+    _stub(
+        "sha256sum",
+        '#!/bin/sh\nprintf \'%s\\n\' "sha256sum $*" >> "$TRACE"\nexec shasum -a 256 "$@"\n',
+    )
     _stub("id", '#!/bin/sh\nif [ "${1:-}" = "-u" ]; then printf \'%s\\n\' 0; exit 0; fi\nexit 0\n')
     _stub("s6-setuidgid", '#!/bin/sh\nshift\nexec "$@"\n')
     _stub("chown", '#!/bin/sh\nprintf \'%s\\n\' "chown $*" >> "$TRACE"\nexit 0\n')
@@ -1423,6 +1436,14 @@ def _init_case(
         "#!/bin/sh\n"
         'printf \'%s\\n\' "hermes $*" >> "$TRACE"\n'
         'if [ "$1" = "mcp-serve" ]; then\n'
+        '  if [ "${PLANT_SYMLINK:-}" = "probe-fail" ] || [ "${PLANT_SYMLINK:-}" = "probe-ok" ]; then\n'
+        '    rm -f "$HERMES_HOME/config.yaml"\n'
+        '    ln -s "$HERMES_HOME/planted-missing.yaml" "$HERMES_HOME/config.yaml"\n'
+        '    if [ "${PLANT_SYMLINK}" = "probe-fail" ]; then\n'
+        "      exit 1\n"
+        "    fi\n"
+        "    exit 0\n"
+        "  fi\n"
         '  if [ -n "${FAIL_PROBE_ONCE:-}" ] && [ -f "$FAIL_PROBE_ONCE" ]; then\n'
         '    rm -f "$FAIL_PROBE_ONCE"\n'
         "    exit 1\n"
@@ -1434,17 +1455,29 @@ def _init_case(
         "fi\n"
         "exit 0\n",
     )
+    if python_kind == "py2":
+        probe = 'if [ "$1" = "-c" ]; then\n  exit 1\nfi\n'
+    elif python_kind == "true-like":
+        probe = 'if [ "$1" = "-c" ]; then\n  exit 0\nfi\n'
+    else:
+        probe = 'if [ "$1" = "-c" ]; then\n  printf \'%s\\n\' "hermes-py-ok"\n  exit 0\nfi\n'
     _stub(
         "python3",
         "#!/bin/sh\n"
         'printf \'%s\\n\' "python3 $*" >> "$TRACE"\n'
-        'if [ "$1" = "-c" ]; then\n'
-        "  exit 0\n"
-        "fi\n"
+        f"{probe}"
         'if [ "$1" = "--check" ]; then\n'
         "  exit 97\n"
         "fi\n"
         'if [ "$1" = "$HERMES_CONFIG_HELPER" ]; then\n'
+        "  shift\n"
+        '  for arg in "$@"; do\n'
+        '    case "$arg" in\n'
+        "      --check|-*)\n"
+        "        exit 97\n"
+        "        ;;\n"
+        "    esac\n"
+        "  done\n"
         '  exit "${VALIDATOR_RC:-0}"\n'
         "fi\n"
         'if [ "$1" = "$HERMES_RESEARCH_MCP_HELPER" ]; then\n'
@@ -1475,6 +1508,8 @@ def _init_case(
         env["HERMES_RESEARCH_MCP_PYTHON"] = research_python
     if research_mode is not None:
         env["HERMES_RESEARCH_MCP"] = research_mode
+    if plant_symlink:
+        env["PLANT_SYMLINK"] = plant_symlink
     result = subprocess.run(
         ["sh", str(INIT if init_script is None else init_script)],
         env=env,
@@ -1964,10 +1999,17 @@ def test_dir_fsync_failure_is_success_and_the_file_changed(
     assert cfg.read_bytes() == original
 
 
-def _interpreter_stub(path: Path, label: str) -> None:
+def _interpreter_stub(path: Path, label: str, *, kind: str = "valid") -> None:
+    if kind == "py2":
+        probe = 'if [ "$1" = "-c" ]; then\n  exit 1\nfi\n'
+    elif kind == "true-like":
+        probe = 'if [ "$1" = "-c" ]; then\n  exit 0\nfi\n'
+    else:
+        probe = 'if [ "$1" = "-c" ]; then\n  printf \'%s\\n\' "hermes-py-ok"\n  exit 0\nfi\n'
     path.write_text(
         "#!/bin/sh\n"
         f'printf \'%s\\n\' "{label} $*" >> "$TRACE"\n'
+        f"{probe}"
         'if [ "$1" = "$HERMES_RESEARCH_MCP_HELPER" ]; then\n'
         '  exit "${HELPER_RC:-0}"\n'
         "fi\n"
@@ -2199,9 +2241,14 @@ def test_init_refuses_symlinked_config(tmp_path: Path, mode: str, kind: str) -> 
     assert "plugins enable" not in logged
     assert "hermes " not in logged
     assert "chown" not in logged
+    assert "sha256sum" not in logged
+    assert "cp " not in logged
+    assert "restoring mcp-serve" not in result.stdout
+    assert "missing vendored PIN" not in result.stderr
     assert str(helper) not in logged
     assert "hermes_config_toolsets.py" not in logged
     assert "--check" not in logged
+    assert not (root / "home" / "plugins" / "mcp-serve").exists()
     assert link.is_symlink()
     if kind == "dangling":
         assert not (root / "home" / "missing-target.yaml").exists()
@@ -2212,6 +2259,279 @@ def test_init_refuses_symlinked_config(tmp_path: Path, mode: str, kind: str) -> 
         assert str(target) not in result.stdout
         assert target.read_bytes() == payload
         assert os.readlink(link) == str(target)
+
+
+@pytest.mark.parametrize("mode", ["off", "on"])
+@pytest.mark.parametrize("kind", ["regular", "dangling"])
+@pytest.mark.parametrize("vendor_pin", [True, False])
+def test_init_symlink_refuses_before_pin_lookup_and_vendor_restore(
+    tmp_path: Path, mode: str, kind: str, vendor_pin: bool
+) -> None:
+    """An unseeded tree must not be hashed or copied, and a missing PIN must not win."""
+    sentinel = "SENTINEL_EARLY_LINK_9f3c"
+    result, logged, helper = _init_case(
+        tmp_path / f"{mode}-{kind}-{vendor_pin}",
+        helper_exists=True,
+        helper_rc=0,
+        fail_probe_once=False,
+        symlink_config=kind == "regular",
+        dangling_symlink=kind == "dangling",
+        symlink_payload=f"model: {sentinel}\n".encode(),
+        research_mode=mode,
+        vendor_pin=vendor_pin,
+        trace_cp=True,
+    )
+    root = tmp_path / f"{mode}-{kind}-{vendor_pin}" / "init-case"
+    assert result.returncode == 1
+    assert result.stderr == _INIT_SYMLINK_REFUSE
+    assert sentinel not in result.stdout
+    assert sentinel not in result.stderr
+    assert "sha256sum" not in logged
+    assert "cp " not in logged
+    assert "restoring mcp-serve" not in result.stdout
+    assert "missing vendored PIN" not in result.stdout
+    assert "missing vendored PIN" not in result.stderr
+    assert "plugins enable" not in logged
+    assert str(helper) not in logged
+    assert not (root / "home" / "plugins" / "mcp-serve").exists()
+    assert (root / "home" / "config.yaml").is_symlink()
+
+
+def test_init_rechecks_symlink_before_plugins_enable_and_helper(tmp_path: Path) -> None:
+    script = INIT.read_text(encoding="utf-8")
+    assert script.index('if [ -L "${HERMES_HOME}/config.yaml" ]') < script.index(
+        'if [ ! -f "${PIN_VENDOR}" ]'
+    )
+    lines = script.splitlines()
+    enable_at = next(
+        index
+        for index, line in enumerate(lines)
+        if "hermes plugins enable mcp-serve" in line and not line.lstrip().startswith("#")
+    )
+    assert 'if [ -L "${HERMES_HOME}/config.yaml" ]' in "\n".join(lines[enable_at - 8 : enable_at])
+    helper_at = next(
+        index for index, line in enumerate(lines) if '"${interpreter}" "${research_helper}"' in line
+    )
+    assert 'if [ -L "${HERMES_HOME}/config.yaml" ]' in "\n".join(lines[helper_at - 6 : helper_at])
+
+    planted = _init_case(
+        tmp_path / "before-enable",
+        helper_exists=True,
+        helper_rc=0,
+        fail_probe_once=False,
+        plant_symlink="probe-fail",
+    )
+    assert planted[0].returncode == 1
+    assert planted[0].stderr == _INIT_SYMLINK_REFUSE
+    assert "plugins enable" not in planted[1]
+    assert f"python3 {planted[2]}" not in planted[1]
+    link = tmp_path / "before-enable" / "init-case" / "home" / "config.yaml"
+    assert link.is_symlink()
+    assert os.readlink(link).endswith("planted-missing.yaml")
+
+    before_helper = _init_case(
+        tmp_path / "before-helper",
+        helper_exists=True,
+        helper_rc=0,
+        fail_probe_once=False,
+        plant_symlink="probe-ok",
+    )
+    assert before_helper[0].returncode == 1
+    assert before_helper[0].stderr == _INIT_SYMLINK_REFUSE
+    assert "already enabled" in before_helper[0].stdout
+    assert "plugins enable" not in before_helper[1]
+    assert f"python3 {before_helper[2]}" not in before_helper[1]
+    helper_link = tmp_path / "before-helper" / "init-case" / "home" / "config.yaml"
+    assert helper_link.is_symlink()
+
+
+def test_validator_stub_rejects_check_flag_in_any_position(tmp_path: Path) -> None:
+    result, _logged, _helper = _init_case(tmp_path, helper_exists=True, helper_rc=0, fail_probe_once=False)
+    assert result.returncode == 0, result.stderr
+    root = tmp_path / "init-case"
+    stub = root / "bin" / "python3"
+    config_helper = root / "hermes_config_toolsets.py"
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HERMES_CONFIG_HELPER": str(config_helper),
+        "HERMES_RESEARCH_MCP_HELPER": str(root / "hermes_research_mcp.py"),
+        "TRACE": str(root / "stub-trace"),
+        "VALIDATOR_RC": "0",
+        "HELPER_RC": "0",
+    }
+    rejected = subprocess.run(
+        [str(stub), str(config_helper), "--check", str(root / "home" / "config.yaml")],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rejected.returncode == 97
+    first = subprocess.run([str(stub), "--check"], env=env, capture_output=True, text=True, check=False)
+    assert first.returncode == 97
+    accepted = subprocess.run(
+        [str(stub), str(config_helper), str(root / "home" / "config.yaml")],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert accepted.returncode == 0
+
+
+def _init_without_python(tmp_path: Path, name: str) -> Path:
+    text = INIT.read_text(encoding="utf-8")
+    text = text.replace("command -v python3", "command -v python3-not-installed")
+    text = text.replace("/opt/hermes/.venv/bin/python", str(tmp_path / "no-venv-python"))
+    patched = tmp_path / name
+    patched.write_text(text, encoding="utf-8")
+    patched.chmod(0o755)
+    return patched
+
+
+@pytest.mark.parametrize(
+    ("mode", "dotenv", "dotenv_bytes", "refuses"),
+    [
+        ("o n", None, None, False),
+        ("ON", None, None, True),
+        (" on ", None, None, True),
+        (None, "HERMES_RESEARCH_MCP=on\n", None, True),
+        ("off", "HERMES_RESEARCH_MCP=on\n", None, False),
+        ("", "HERMES_RESEARCH_MCP=on\n", None, True),
+        (None, 'HERMES_RESEARCH_MCP="on"\n', None, True),
+        (None, 'NOTE="\nHERMES_RESEARCH_MCP=on\n"\n', None, False),
+        (None, None, b"HERMES_RESEARCH_MCP=on\n\xff\n", False),
+    ],
+)
+def test_init_no_interpreter_mode_matches_helper(
+    tmp_path: Path,
+    mode: str | None,
+    dotenv: str | None,
+    dotenv_bytes: bytes | None,
+    refuses: bool,
+) -> None:
+    patched = _init_without_python(tmp_path, "init-mode.sh")
+    result, logged, helper = _init_case(
+        tmp_path / "case",
+        helper_exists=True,
+        helper_rc=0,
+        fail_probe_once=True,
+        research_mode=mode,
+        dotenv_text=dotenv,
+        dotenv_bytes=dotenv_bytes,
+        init_script=patched,
+        config_text='model:\n  default: ""\n',
+    )
+    assert "could not be launched" in result.stderr
+    assert "research MCP block was not applied" in result.stderr
+    assert str(helper) not in logged
+    cfg = tmp_path / "case" / "init-case" / "home" / "config.yaml"
+    assert BEGIN not in cfg.read_text(encoding="utf-8")
+    if refuses:
+        assert result.returncode == 1
+        assert "[hermes-init] refuse: research mcp helper could not be launched" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert "refuse:" not in result.stderr
+
+
+def test_init_interpreter_probe_rejects_py2_and_true(tmp_path: Path) -> None:
+    """A non-zero version probe and an exit-0 binary with no sentinel are not used."""
+    script = INIT.read_text(encoding="utf-8")
+    assert "version_info>=(3,9)" in script
+    assert "hermes-py-ok" in script
+    assert 'compile(open(p, "rb").read(), p, "exec")' in script
+    venv = tmp_path / "no-venv-python"
+    patched = tmp_path / "init-probe.sh"
+    patched.write_text(
+        script.replace("/opt/hermes/.venv/bin/python", str(venv)),
+        encoding="utf-8",
+    )
+    patched.chmod(0o755)
+
+    py2 = tmp_path / "python2-like"
+    _interpreter_stub(py2, "py2", kind="py2")
+    py2_case = _init_case(
+        tmp_path / "py2",
+        helper_exists=True,
+        helper_rc=0,
+        fail_probe_once=True,
+        research_python=str(py2),
+        init_script=patched,
+    )
+    assert py2_case[0].returncode == 0, py2_case[0].stderr
+    assert "falling back" in py2_case[0].stderr
+    assert f"python3 {py2_case[2]}" in py2_case[1]
+    assert f"py2 {py2_case[2]}" not in py2_case[1]
+
+    true_like = tmp_path / "true-like"
+    _interpreter_stub(true_like, "trueish", kind="true-like")
+    true_case = _init_case(
+        tmp_path / "true",
+        helper_exists=True,
+        helper_rc=0,
+        fail_probe_once=True,
+        research_python=str(true_like),
+        init_script=patched,
+    )
+    assert true_case[0].returncode == 0, true_case[0].stderr
+    assert "falling back" in true_case[0].stderr
+    assert f"python3 {true_case[2]}" in true_case[1]
+    assert f"trueish {true_case[2]}" not in true_case[1]
+
+    real_true = Path("/usr/bin/true")
+    if real_true.is_file() and os.access(real_true, os.X_OK):
+        real = _init_case(
+            tmp_path / "real-true",
+            helper_exists=True,
+            helper_rc=0,
+            fail_probe_once=True,
+            research_python=str(real_true),
+            init_script=patched,
+        )
+        assert real[0].returncode == 0, real[0].stderr
+        assert f"python3 {real[2]}" in real[1]
+
+    only = _init_case(
+        tmp_path / "only-true",
+        helper_exists=True,
+        helper_rc=0,
+        fail_probe_once=True,
+        python_kind="true-like",
+        init_script=_init_without_python(tmp_path, "init-no-py.sh"),
+        research_mode="on",
+    )
+    # python3 is patched out of command -v, so the true-like stub is unused.
+    # A present true-like python3 is covered below.
+    assert only[0].returncode == 1
+    assert "could not be launched" in only[0].stderr
+
+    present = _init_case(
+        tmp_path / "python3-true",
+        helper_exists=True,
+        helper_rc=0,
+        fail_probe_once=True,
+        python_kind="true-like",
+        init_script=patched,
+        research_mode="off",
+    )
+    assert present[0].returncode == 0, present[0].stderr
+    assert "could not be launched" in present[0].stderr
+    assert "refuse:" not in present[0].stderr
+    assert f"python3 {present[2]}" not in present[1]
+
+    present_on = _init_case(
+        tmp_path / "python3-true-on",
+        helper_exists=True,
+        helper_rc=0,
+        fail_probe_once=True,
+        python_kind="true-like",
+        init_script=patched,
+        research_mode="on",
+    )
+    assert present_on[0].returncode == 1
+    assert "[hermes-init] refuse: research mcp helper could not be launched" in present_on[0].stderr
+    assert f"python3 {present_on[2]}" not in present_on[1]
 
 
 def test_dangling_symlink_off_warns_and_on_refuses(tmp_path: Path) -> None:

@@ -411,52 +411,150 @@ def strip_and_validate(text: str) -> tuple[str, bool]:
     return _structural_strip_and_validate(text)
 
 
-def process_path(path: Path, *, write: bool = True) -> int:
-    if not path.is_file():
+_REFUSE_PREFIX = "[hermes-config] refuse: "
+_PUBLIC_CODES = frozenset(
+    {
+        "yaml_parse",
+        "config_unreadable",
+        "config_invalid_utf8",
+        "toolset_invalid",
+        "io_error",
+        "internal_error",
+    }
+)
+# Our own ValueError texts. Anything else (a constructor message, a path) is not printed.
+_PARSE_REASONS = frozenset({"yaml_parse", "yaml_not_mapping"})
+_INTERNAL_REASONS = frozenset({"rewrite_invalid", "rewrite_still_dirty"})
+_TOOLSET_REASONS = frozenset(
+    {
+        "toolset_invalid",
+        "missing_platform_toolsets",
+        "platform_toolsets_not_mapping",
+        "quoted_key_unsupported",
+        "merge_unsupported",
+        "anchor_unsupported",
+        "alias_unsupported",
+        "explicit_key_unsupported",
+        "tag_unsupported",
+        "duplicate_platform_toolsets",
+        "empty_platform_toolsets",
+        "unsupported_platform_toolsets_entry",
+        "unsupported_toolset_key",
+        "duplicate_toolset",
+        "missing_toolset:api_server",
+        "missing_toolset:cli",
+        "toolset_not_list:api_server",
+        "toolset_not_list:cli",
+    }
+)
+
+
+def _refuse(code: str) -> int:
+    """Print one fixed reason code. Never the exception text."""
+    if code not in _PUBLIC_CODES:
+        code = "internal_error"
+    print(f"{_REFUSE_PREFIX}{code}", file=sys.stderr)
+    return 1
+
+
+def _code_for(exc: BaseException, *, write: bool = False) -> str:
+    """Map a failure to a public code. The exception text is not returned."""
+    if isinstance(exc, UnicodeDecodeError):
+        return "config_invalid_utf8"
+    if isinstance(exc, OSError):
+        return "io_error" if write else "config_unreadable"
+    if isinstance(exc, RecursionError):
+        return "internal_error"
+    if isinstance(exc, ValueError):
+        text = str(exc)
+        if text in _PARSE_REASONS:
+            return "yaml_parse"
+        if text in _INTERNAL_REASONS:
+            return "internal_error"
+        if text in _TOOLSET_REASONS:
+            return "toolset_invalid"
+        if text in _PUBLIC_CODES:
+            return text
+        head = text.split(":", 1)[0]
+        if head in {"missing_toolset", "toolset_not_list"}:
+            return "toolset_invalid"
+        return "yaml_parse"
+    if _HAS_YAML and yaml is not None and isinstance(exc, yaml.YAMLError):
+        return "yaml_parse"
+    return "internal_error"
+
+
+def _process_path_body(path: Path, *, write: bool) -> int:
+    try:
+        is_file = path.is_file()
+    except OSError:
+        return _refuse("config_unreadable")
+    if not is_file:
         return 0
-    text = path.read_text(encoding="utf-8")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return _refuse("config_invalid_utf8")
+    except OSError:
+        return _refuse("config_unreadable")
+    except Exception as exc:
+        return _refuse(_code_for(exc))
     try:
         out, changed = strip_and_validate(text)
-    except ValueError as exc:
-        print(f"[hermes-config] refuse: {exc}", file=sys.stderr)
-        return 1
+    except Exception as exc:
+        return _refuse(_code_for(exc))
     if changed and write:
-        # Atomic replace after re-validation already done in strip_and_validate.
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=".hermes-config-",
-            suffix=".yaml",
-            dir=str(path.parent),
-        )
+        tmp_name = ""
         try:
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".hermes-config-",
+                suffix=".yaml",
+                dir=str(path.parent),
+            )
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(out)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp_name, path)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+            tmp_name = ""
+        except Exception as exc:
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+            if isinstance(exc, OSError):
+                return _refuse("io_error")
+            return _refuse(_code_for(exc, write=True))
         print("[hermes-config] stripped skills from platform_toolsets")
     return 0
 
 
+def process_path(path: Path, *, write: bool = True) -> int:
+    """Validate ``path``. Failures print one fixed code and return 1."""
+    try:
+        return _process_path_body(path, write=write)
+    except Exception:
+        return _refuse("internal_error")
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "config",
-        nargs="?",
-        default="",
-        help="Path to config.yaml (default: $HERMES_HOME/config.yaml)",
-    )
-    args = parser.parse_args(argv)
-    if args.config:
-        path = Path(args.config)
-    else:
-        path = Path(os.environ.get("HERMES_HOME", "/opt/data")) / "config.yaml"
-    return process_path(path, write=True)
+    try:
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument(
+            "config",
+            nargs="?",
+            default="",
+            help="Path to config.yaml (default: $HERMES_HOME/config.yaml)",
+        )
+        args = parser.parse_args(argv)
+        if args.config:
+            path = Path(args.config)
+        else:
+            path = Path(os.environ.get("HERMES_HOME", "/opt/data")) / "config.yaml"
+        return process_path(path, write=True)
+    except Exception:
+        return _refuse("internal_error")
 
 
 if __name__ == "__main__":
