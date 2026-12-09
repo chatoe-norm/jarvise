@@ -4,20 +4,38 @@
 Stdlib only. The pinned Hermes image has no PyYAML, and this file must run
 with plain ``python3`` and with ``/opt/hermes/.venv/bin/python``.
 
-``HERMES_RESEARCH_MCP`` and ``HERMES_ARENA_API_KEY`` come from the process
-environment, then ``$HERMES_HOME/.env``. A missing name and an empty string
-are unset, so the file is used. A non-empty process value wins. The mode is
-``off`` unless it is exactly ``on`` (trim, then casefold). Any other
-non-empty value is off, with a warning, exit 0. ``off`` never opens the
-definition file. ``on`` renders ``mcp_servers`` from the JSON definition into
-``$HERMES_HOME/config.yaml`` between marker comments. A column-0
-``mcp_servers:`` key outside that block is left untouched. A non-empty Arena
-key writes ``Bearer ${HERMES_ARENA_API_KEY}`` only. The secret is never
-written and never printed. The dotenv reader keeps only those two names.
+``HERMES_RESEARCH_MCP`` comes from the process environment, then
+``$HERMES_HOME/.env``. A missing name, an empty string, and a whitespace-only
+string are unset, so the next source is used. The mode is ``off`` unless it
+is exactly ``on`` (trim, then casefold). Any other non-empty value is off,
+with a warning, exit 0.
+
+The Arena header is rendered when ``HERMES_ARENA_API_KEY`` is non-empty in
+either source. The value written is ``Bearer ${HERMES_ARENA_API_KEY}`` only.
+The secret is never written and never printed. The dotenv reader keeps only
+those two names.
+
+``on`` renders ``mcp_servers`` from ``/opt/jarvise/research-mcp.json`` into
+``$HERMES_HOME/config.yaml`` between marker comments. ``resources: false``
+and ``prompts: false`` are nested under each server's ``tools`` mapping.
+There is no environment override for the definition path.
+
+``off`` removes an intact marked region even when an owner ``mcp_servers``
+key also exists. An unmarked column-0 ``mcp_servers`` mapping whose names
+are only shipped server names, with urls equal to the shipped urls, is a
+stale remnant from a YAML rewrite: ``off`` removes it and ``on`` replaces it
+with a marked block, and both print a loud warning. Any other outside key is
+the owner's and is left unchanged.
+
+A symlink, a leading UTF-8 BOM, or a last YAML document that ends with
+``...`` is not written (warning, exit 1). Unbalanced markers are not written
+either: ``off`` exits 1, and ``on`` warns and exits 0. A failed atomic
+replace, including chown while root, exits 1.
 """
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -32,11 +50,11 @@ from urllib.parse import urlsplit
 BEGIN_MARK = "# BEGIN jarvise-managed research-mcp"
 END_MARK = "# END jarvise-managed research-mcp"
 DEFAULT_DEFINITION = Path("/opt/jarvise/research-mcp.json")
-DEFINITION_ENV = "HERMES_RESEARCH_MCP_DEFINITION"
 MODE_ENV = "HERMES_RESEARCH_MCP"
 ARENA_ENV = "HERMES_ARENA_API_KEY"
 _DOTENV_KEYS = frozenset({MODE_ENV, ARENA_ENV})
 _MAX_DEFINITION_BYTES = 1_048_576
+_BOM = b"\xef\xbb\xbf"
 
 _BEGIN = BEGIN_MARK.encode("ascii")
 _END = END_MARK.encode("ascii")
@@ -44,8 +62,12 @@ _NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _TOOL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _ENV_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _OWNER_KEY_RE = re.compile(rb"^mcp_servers[ \t]*:")
+_BLOCK_HEADER_RE = re.compile(rb"^mcp_servers[ \t]*:[ \t]*$")
 _SERVER_KEYS = frozenset({"name", "url", "resources", "prompts", "tools", "denied_tools", "auth_env"})
 _TOP_KEYS = frozenset({"servers"})
+_OWNER_REASON = "config.yaml has a column-0 mcp_servers key outside the managed block; leaving it unchanged"
+_OWNER_STDOUT = "[hermes-research-mcp] skip: owner mcp_servers"
+_STALE_REASON = "stale unmarked mcp_servers remnant matches the shipped research servers"
 
 
 def _stdout(message: str) -> None:
@@ -54,6 +76,10 @@ def _stdout(message: str) -> None:
 
 def _stderr(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
+
+
+def _nonempty(value: str | None) -> bool:
+    return value is not None and value.strip() != ""
 
 
 def _parse_mode(raw: str | None) -> tuple[str, bool]:
@@ -76,28 +102,66 @@ def _home() -> Path:
     return Path(text)
 
 
+def _unescape_double(body: str) -> str:
+    """Unescape ``\\`` and ``\\"`` inside a double-quoted dotenv body."""
+    out: list[str] = []
+    index = 0
+    limit = len(body)
+    while index < limit:
+        ch = body[index]
+        if ch == "\\" and index + 1 < limit and body[index + 1] in {'"', "\\"}:
+            out.append(body[index + 1])
+            index += 2
+            continue
+        out.append(ch)
+        index += 1
+    return "".join(out)
+
+
+def _double_quoted(text: str) -> str | None:
+    out: list[str] = []
+    index = 1
+    limit = len(text)
+    while index < limit:
+        ch = text[index]
+        if ch == "\\" and index + 1 < limit and text[index + 1] in {'"', "\\"}:
+            out.append(text[index + 1])
+            index += 2
+            continue
+        if ch == '"':
+            rest = text[index + 1 :].strip()
+            if rest and not rest.startswith("#"):
+                return None
+            return "".join(out)
+        out.append(ch)
+        index += 1
+    return None
+
+
 def _dotenv_value(raw: str) -> str | None:
     """Return a dotenv value, or None when the line is malformed.
 
-    Matching single or double quotes are removed. An inline comment
-    (whitespace, then ``#``) is removed only from an unquoted value.
+    Matching single or double quotes are removed. Double quotes honor
+    backslash-escaped quotes. An inline comment (whitespace, then ``#``) is
+    removed only from an unquoted value.
     """
     text = raw.strip()
     if not text:
         return ""
-    if text[0] not in {'"', "'"}:
-        comment = re.search(r"[ \t]#", text)
-        if comment is not None:
-            text = text[: comment.start()].rstrip()
-        return text
-    quote = text[0]
-    end = text.find(quote, 1)
-    if end < 0:
-        return None
-    rest = text[end + 1 :].strip()
-    if rest and not rest.startswith("#"):
-        return None
-    return text[1:end]
+    if text[0] == '"':
+        return _double_quoted(text)
+    if text[0] == "'":
+        end = text.find("'", 1)
+        if end < 0:
+            return None
+        rest = text[end + 1 :].strip()
+        if rest and not rest.startswith("#"):
+            return None
+        return text[1:end]
+    comment = re.search(r"[ \t]#", text)
+    if comment is not None:
+        text = text[: comment.start()].rstrip()
+    return text
 
 
 def _parse_dotenv_line(line: str) -> tuple[str, str] | None:
@@ -119,15 +183,40 @@ def _parse_dotenv_line(line: str) -> tuple[str, str] | None:
     return key, value
 
 
+def _read_fd(fd: int) -> bytes:
+    chunks: list[bytes] = []
+    while True:
+        chunk = os.read(fd, 1024 * 1024)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _home_dotenv(home: Path) -> dict[str, str]:
     """Read only the two research names from ``$HERMES_HOME/.env``.
 
-    Missing, unreadable, or undecodable files are unset. Values are never logged.
+    A symlink is not followed. Missing, unreadable, or undecodable files are
+    unset. An empty or whitespace-only value clears that key (last wins).
+    Values are never logged.
     """
     path = home / ".env"
+    if path.is_symlink():
+        return {}
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return {}
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return {}
+        raw = _read_fd(fd)
+    finally:
+        os.close(fd)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeError:
         return {}
     if text.startswith("\ufeff"):
         text = text[1:]
@@ -137,33 +226,35 @@ def _home_dotenv(home: Path) -> dict[str, str]:
         if parsed is None:
             continue
         key, value = parsed
-        if value == "":
+        if value.strip() == "":
             found.pop(key, None)
         else:
             found[key] = value
     return found
 
 
-def _resolve_research_env(home: Path) -> dict[str, str]:
-    """Process environment first. An empty string falls through to the file."""
-    file_env = _home_dotenv(home)
-    resolved: dict[str, str] = {}
-    for name in (MODE_ENV, ARENA_ENV):
-        process = os.environ.get(name)
-        if process is not None and process != "":
-            resolved[name] = process
-            continue
-        file_value = file_env.get(name, "")
-        if file_value != "":
-            resolved[name] = file_value
-    return resolved
+def _mode_raw(file_env: Mapping[str, str]) -> str | None:
+    """Process value, then the file. Whitespace-only counts as unset."""
+    process = os.environ.get(MODE_ENV)
+    if _nonempty(process):
+        return process
+    file_value = file_env.get(MODE_ENV)
+    if _nonempty(file_value):
+        return file_value
+    return None
 
 
-def _definition_path() -> Path:
-    raw = os.environ.get(DEFINITION_ENV)
-    if raw is None or raw.strip() == "":
-        return DEFAULT_DEFINITION
-    return Path(raw.strip())
+def _header_env(file_env: Mapping[str, str]) -> dict[str, str]:
+    """Render the Arena header when either source holds a non-empty key.
+
+    The mapping stores a placeholder, never the secret. Hermes resolves
+    ``${HERMES_ARENA_API_KEY}`` from whichever source it reads.
+    """
+    process = os.environ.get(ARENA_ENV)
+    file_value = file_env.get(ARENA_ENV)
+    if _nonempty(process) or _nonempty(file_value):
+        return {ARENA_ENV: "1"}
+    return {}
 
 
 def _split_lines(data: bytes) -> list[bytes]:
@@ -222,50 +313,229 @@ def _scan(data: bytes) -> tuple[list[bytes], list[tuple[int, int]] | None]:
     return lines, regions
 
 
-def _has_owner_key(lines: list[bytes], regions: list[tuple[int, int]]) -> bool:
+def _ends_with_document_marker(data: bytes) -> bool:
+    """True when the last YAML document's last non-empty line is ``...``."""
+    lines = _split_lines(data)
+    start = 0
+    for index, line in enumerate(lines):
+        if _line_body(line) == b"---":
+            start = index + 1
+    last = b""
+    for line in lines[start:]:
+        body = _line_body(line).strip()
+        if body:
+            last = body
+    return last == b"..."
+
+
+def _outside_headers(lines: list[bytes], regions: list[tuple[int, int]]) -> list[int]:
     covered: set[int] = set()
     for start, end in regions:
         covered.update(range(start, end + 1))
+    found: list[int] = []
     for index, line in enumerate(lines):
         if index in covered:
             continue
         if _OWNER_KEY_RE.match(_line_body(line)):
-            return True
-    return False
+            found.append(index)
+    return found
 
 
-def _splice(lines: list[bytes], regions: list[tuple[int, int]], block: bytes | None) -> bytes:
-    """Replace the first managed region (or append) and drop any later ones."""
-    drop: set[int] = set()
-    replace_at: int | None = None
-    replace_until = 0
-    if regions:
-        replace_at, replace_until = regions[0]
-        for start, end in regions[1:]:
-            drop.update(range(start, end + 1))
-    out = bytearray()
-    index = 0
+def _block_end(lines: list[bytes], start: int) -> int:
+    """Inclusive end of a column-0 block. Blank lines do not end it."""
+    end = start
+    index = start + 1
     while index < len(lines):
-        if replace_at is not None and index == replace_at:
-            if block:
-                out += block
-            index = replace_until + 1
-            continue
-        if index in drop:
+        body = _line_body(lines[index])
+        if body.strip() == b"":
             index += 1
             continue
+        if body[:1] in (b" ", b"\t"):
+            end = index
+            index += 1
+            continue
+        break
+    return end
+
+
+def _yaml_scalar(raw: str) -> str | None:
+    if not raw or raw[0] in {">", "|"}:
+        return None
+    if raw[0] == '"':
+        if len(raw) < 2 or raw[-1] != '"':
+            return None
+        return _unescape_double(raw[1:-1])
+    if raw[0] == "'":
+        if len(raw) < 2 or raw[-1] != "'":
+            return None
+        return raw[1:-1].replace("''", "'")
+    comment = re.search(r"[ \t]#", raw)
+    if comment is not None:
+        raw = raw[: comment.start()].rstrip()
+    if not raw or raw in {"null", "~", "true", "false"}:
+        return None
+    return raw
+
+
+def _section_url(lines: list[bytes], key_index: int, end: int, key_indent: int) -> str | None:
+    found: str | None = None
+    index = key_index + 1
+    while index <= end:
+        body = _line_body(lines[index])
+        stripped = body.strip()
+        if stripped == b"":
+            index += 1
+            continue
+        if body[:1] == b"\t":
+            return None
+        indent = len(body) - len(body.lstrip(b" "))
+        if indent <= key_indent:
+            break
+        text = stripped.decode("utf-8")
+        if text.startswith("url:"):
+            value = _yaml_scalar(text.split(":", 1)[1].strip())
+            if value is None or found is not None:
+                return None
+            found = value
+        index += 1
+    return found
+
+
+def _parse_server_urls(lines: list[bytes], start: int, end: int) -> dict[str, str] | None:
+    """Server name to url for a block-style mapping, or None if the shape is not one."""
+    child_indent: int | None = None
+    for index in range(start + 1, end + 1):
+        body = _line_body(lines[index])
+        if body.strip() == b"":
+            continue
+        if body[:1] != b" ":
+            return None
+        child_indent = len(body) - len(body.lstrip(b" "))
+        if child_indent <= 0:
+            return None
+        break
+    if child_indent is None:
+        return None
+    servers: dict[str, str] = {}
+    index = start + 1
+    while index <= end:
+        body = _line_body(lines[index])
+        stripped = body.strip()
+        if stripped == b"":
+            index += 1
+            continue
+        if body[:1] == b"\t":
+            return None
+        indent = len(body) - len(body.lstrip(b" "))
+        if indent != child_indent:
+            index += 1
+            continue
+        text = stripped.decode("utf-8")
+        if text.startswith("-") or ":" not in text:
+            return None
+        key, rest = text.split(":", 1)
+        if _NAME_RE.fullmatch(key) is None or rest.strip() != "" or key in servers:
+            return None
+        url = _section_url(lines, index, end, indent)
+        if url is None:
+            return None
+        servers[key] = url
+        index += 1
+    if not servers:
+        return None
+    return servers
+
+
+def _inspect_mcp_block(lines: list[bytes], start: int) -> tuple[int, int, dict[str, str] | None]:
+    body = _line_body(lines[start])
+    if _BLOCK_HEADER_RE.match(body) is None:
+        return start, start, None
+    end = _block_end(lines, start)
+    return start, end, _parse_server_urls(lines, start, end)
+
+
+def _is_stale_map(urls: dict[str, str], shipped: dict[str, str]) -> bool:
+    """True when every name is a shipped server and each url equals the shipped url.
+
+    A subset matches. An extra name or a different url does not. Nested keys
+    under those servers are ignored by the caller.
+    """
+    if not urls or not shipped or not set(urls).issubset(shipped):
+        return False
+    return all(urls[name] == shipped[name] for name in urls)
+
+
+def _classify_outside(
+    lines: list[bytes],
+    headers: list[int],
+    shipped: dict[str, str] | None,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    owners: list[tuple[int, int]] = []
+    stales: list[tuple[int, int]] = []
+    for index in headers:
+        start, end, urls = _inspect_mcp_block(lines, index)
+        if shipped is not None and urls is not None and _is_stale_map(urls, shipped):
+            stales.append((start, end))
+        else:
+            owners.append((start, end))
+    return owners, stales
+
+
+def _join(
+    lines: list[bytes],
+    edits: list[tuple[int, int, bytes | None]],
+    append: bytes | None,
+) -> bytes:
+    """Apply inclusive line edits. ``append`` is used only when ``edits`` is empty."""
+    if not edits:
+        out = bytearray()
+        for line in lines:
+            out += line
+        if append:
+            if out and not out.endswith(b"\n"):
+                out += b"\n"
+            out += append
+        return bytes(out)
+    out = bytearray()
+    index = 0
+    for start, end, block in sorted(edits):
+        if start < index or end < start or end >= len(lines):
+            raise OSError(errno.EINVAL, "managed block spans overlap")
+        while index < start:
+            out += lines[index]
+            index += 1
+        if block:
+            out += block
+        index = end + 1
+    while index < len(lines):
         out += lines[index]
         index += 1
-    if replace_at is None and block:
-        if out and not out.endswith(b"\n"):
-            out += b"\n"
-        out += block
     return bytes(out)
 
 
-def atomic_write(path: Path, data: bytes) -> None:
-    """Replace ``path`` via a temp file in the same directory. Unlink the temp on failure."""
-    info = path.stat()
+def _read_regular(path: Path) -> tuple[bytes, os.stat_result]:
+    """Read a regular file without following a symlink."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "config.yaml is not a regular file")
+        return _read_fd(fd), info
+    finally:
+        os.close(fd)
+
+
+def atomic_write(path: Path, data: bytes, info: os.stat_result) -> None:
+    """Replace ``path`` via a temp file in the same directory. Unlink the temp on failure.
+
+    Mode is always verified. Ownership is verified when this process is root,
+    and when a non-root chown reports success. The parent directory is fsynced
+    after the replace.
+    """
+    current = os.lstat(path)
+    if stat.S_ISLNK(current.st_mode) or not stat.S_ISREG(current.st_mode):
+        raise OSError(errno.ELOOP, "config.yaml is not a regular file")
+    mode = stat.S_IMODE(info.st_mode)
     fd, tmp_name = tempfile.mkstemp(prefix=".research-mcp-", suffix=".tmp", dir=path.parent)
     tmp_path = Path(tmp_name)
     replaced = False
@@ -274,13 +544,30 @@ def atomic_write(path: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp_path, stat.S_IMODE(info.st_mode))
-        try:
+        os.chmod(tmp_path, mode)
+        if stat.S_IMODE(os.lstat(tmp_path).st_mode) != mode:
+            raise OSError(errno.EPERM, "mode was not applied")
+        if os.geteuid() == 0:
             os.chown(tmp_path, info.st_uid, info.st_gid)
-        except OSError:
-            pass
+            owned = os.lstat(tmp_path)
+            if owned.st_uid != info.st_uid or owned.st_gid != info.st_gid:
+                raise OSError(errno.EPERM, "ownership was not applied")
+        else:
+            try:
+                os.chown(tmp_path, info.st_uid, info.st_gid)
+            except OSError:
+                pass
+            else:
+                owned = os.lstat(tmp_path)
+                if owned.st_uid != info.st_uid or owned.st_gid != info.st_gid:
+                    raise OSError(errno.EPERM, "ownership was not applied")
         os.replace(tmp_path, path)
         replaced = True
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
     finally:
         if not replaced:
             try:
@@ -299,16 +586,20 @@ def _flow(items: list[str]) -> str:
 
 
 def render_block(servers: list[dict[str, Any]], env: Mapping[str, str]) -> str:
-    """YAML mapping for the managed block, including the marker lines."""
+    """YAML mapping for the managed block, including the marker lines.
+
+    ``resources`` and ``prompts`` sit under ``tools``, beside ``include``.
+    Hermes reads those two flags there and defaults both to on.
+    """
     lines = [BEGIN_MARK, "mcp_servers:"]
     for server in servers:
         name = server["name"]
         lines.append(f"  {name}:")
         lines.append(f"    url: {_double_quote(server['url'])}")
-        lines.append("    resources: false")
-        lines.append("    prompts: false")
         lines.append("    tools:")
         lines.append(f"      include: {_flow(server['tools']['include'])}")
+        lines.append("      resources: false")
+        lines.append("      prompts: false")
         auth_env = server.get("auth_env")
         if isinstance(auth_env, str) and auth_env and env.get(auth_env, "").strip():
             lines.append("    headers:")
@@ -411,8 +702,7 @@ def _validate(data: object) -> list[dict[str, Any]]:
     return cleaned
 
 
-def _load_definition() -> list[dict[str, Any]]:
-    path = _definition_path()
+def _load_definition(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         raise ValueError("missing")
     try:
@@ -438,81 +728,173 @@ def _warn_skip(reason: str, stdout: str) -> int:
     return 0
 
 
-def _apply_off(path: Path) -> int:
-    if not path.is_file():
-        _stdout("[hermes-research-mcp] off")
-        return 0
-    data = path.read_bytes()
-    lines, regions = _scan(data)
-    if regions is None:
-        return _warn_skip(
-            "managed research-mcp markers are unbalanced; leaving config.yaml unchanged",
-            "[hermes-research-mcp] skip: unbalanced managed block",
-        )
-    if _has_owner_key(lines, regions):
-        return _warn_skip(
-            "config.yaml has a column-0 mcp_servers key outside the managed block; leaving it unchanged",
-            "[hermes-research-mcp] skip: owner mcp_servers",
-        )
-    if not regions:
-        _stdout("[hermes-research-mcp] off")
-        return 0
-    new = _splice(lines, regions, None)
+def _refuse_file(reason: str) -> int:
+    _stderr(f"[hermes-research-mcp] warning: {reason}")
+    return 1
+
+
+def _unbalanced(mode: str) -> int:
+    reason = "managed research-mcp markers are unbalanced; leaving config.yaml unchanged"
+    if mode == "off":
+        _stderr(f"[hermes-research-mcp] refuse: {reason}")
+        return 1
+    return _warn_skip(reason, "[hermes-research-mcp] skip: unbalanced managed block")
+
+
+def _definition_error(exc: ValueError) -> int:
+    reason = str(exc)
+    if reason == "missing":
+        _stderr("[hermes-research-mcp] refuse: definition file is missing")
+    else:
+        _stderr(f"[hermes-research-mcp] refuse: definition file is malformed ({reason})")
+    return 1
+
+
+def _commit(path: Path, data: bytes, new: bytes, info: os.stat_result) -> None:
     if new != data:
-        atomic_write(path, new)
+        atomic_write(path, new, info)
+
+
+def _marked_edits(regions: list[tuple[int, int]], block: bytes | None) -> list[tuple[int, int, bytes | None]]:
+    if not regions:
+        return []
+    edits: list[tuple[int, int, bytes | None]] = [(regions[0][0], regions[0][1], block)]
+    edits.extend((start, end, None) for start, end in regions[1:])
+    return edits
+
+
+def _write_off(
+    path: Path,
+    data: bytes,
+    info: os.stat_result,
+    lines: list[bytes],
+    regions: list[tuple[int, int]],
+    owners: list[tuple[int, int]],
+    stales: list[tuple[int, int]],
+) -> int:
+    if not regions and not stales:
+        if owners:
+            return _warn_skip(_OWNER_REASON, _OWNER_STDOUT)
+        _stdout("[hermes-research-mcp] off")
+        return 0
+    edits = _marked_edits(regions, None)
+    edits.extend((start, end, None) for start, end in stales)
+    _commit(path, data, _join(lines, edits, None), info)
+    if stales:
+        _stderr(f"[hermes-research-mcp] warning: {_STALE_REASON}; removing it")
+    elif owners:
+        _stderr(
+            "[hermes-research-mcp] warning: owner mcp_servers key left in place; "
+            "removed the managed block only"
+        )
     _stdout("[hermes-research-mcp] off: removed")
     return 0
 
 
-def _apply_on(path: Path, env: Mapping[str, str]) -> int:
-    if not path.is_file():
+def _write_on(
+    path: Path,
+    data: bytes,
+    info: os.stat_result,
+    lines: list[bytes],
+    regions: list[tuple[int, int]],
+    stales: list[tuple[int, int]],
+    block: bytes,
+    count: int,
+) -> int:
+    if regions:
+        edits = _marked_edits(regions, block)
+        edits.extend((start, end, None) for start, end in stales)
+        new = _join(lines, edits, None)
+    elif stales:
+        edits = [(stales[0][0], stales[0][1], block)]
+        edits.extend((start, end, None) for start, end in stales[1:])
+        new = _join(lines, edits, None)
+    else:
+        new = _join(lines, [], block)
+    _commit(path, data, new, info)
+    if stales:
+        _stderr(f"[hermes-research-mcp] warning: {_STALE_REASON}; replacing it")
+    _stdout(f"[hermes-research-mcp] on: {count} servers")
+    return 0
+
+
+def _edit(path: Path, definition_path: Path, mode: str, header_env: Mapping[str, str]) -> int:
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        if exc.errno != errno.ENOENT:
+            raise
+        if mode == "off":
+            _stdout("[hermes-research-mcp] off")
+            return 0
         return _warn_skip(
             "config.yaml is missing; research MCP stays off",
             "[hermes-research-mcp] skip: config.yaml missing",
         )
-    data = path.read_bytes()
+    if stat.S_ISLNK(info.st_mode):
+        return _refuse_file("config.yaml is a symlink; refusing to write")
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(errno.EINVAL, "config.yaml is not a regular file")
+    try:
+        data, info = _read_regular(path)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            return _refuse_file("config.yaml is a symlink; refusing to write")
+        raise
+    if data.startswith(_BOM):
+        return _refuse_file("config.yaml starts with a UTF-8 BOM; refusing to write")
+    if _ends_with_document_marker(data):
+        return _refuse_file("config.yaml ends with a YAML document-end marker; refusing to write")
     lines, regions = _scan(data)
     if regions is None:
-        return _warn_skip(
-            "managed research-mcp markers are unbalanced; leaving config.yaml unchanged",
-            "[hermes-research-mcp] skip: unbalanced managed block",
-        )
-    if _has_owner_key(lines, regions):
-        return _warn_skip(
-            "config.yaml has a column-0 mcp_servers key outside the managed block; leaving it unchanged",
-            "[hermes-research-mcp] skip: owner mcp_servers",
-        )
-    try:
-        servers = _load_definition()
-    except ValueError as exc:
-        reason = str(exc)
-        if reason == "missing":
-            _stderr("[hermes-research-mcp] refuse: definition file is missing")
+        return _unbalanced(mode)
+    headers = _outside_headers(lines, regions)
+    servers: list[dict[str, Any]] | None = None
+    shipped: dict[str, str] | None = None
+    if mode == "on" or headers:
+        try:
+            servers = _load_definition(definition_path)
+        except ValueError as exc:
+            if mode == "on":
+                return _definition_error(exc)
+            _stderr(
+                "[hermes-research-mcp] warning: definition file is unreadable; "
+                "unmarked mcp_servers left unchanged"
+            )
         else:
-            _stderr(f"[hermes-research-mcp] refuse: definition file is malformed ({reason})")
+            shipped = {server["name"]: server["url"] for server in servers}
+    owners, stales = _classify_outside(lines, headers, shipped)
+    if mode == "off":
+        return _write_off(path, data, info, lines, regions, owners, stales)
+    if servers is None:
+        return _definition_error(ValueError("missing"))
+    if owners:
+        return _warn_skip(_OWNER_REASON, _OWNER_STDOUT)
+    block = render_block(servers, header_env).encode("utf-8")
+    return _write_on(path, data, info, lines, regions, stales, block, len(servers))
+
+
+def apply(home: Path, definition: Path | None = None) -> int:
+    """Apply the managed block under ``home``.
+
+    ``definition`` defaults to ``/opt/jarvise/research-mcp.json``. Tests pass
+    an explicit path. The process environment cannot point this elsewhere.
+    """
+    definition_path = DEFAULT_DEFINITION if definition is None else definition
+    try:
+        file_env = _home_dotenv(home)
+        mode, unknown = _parse_mode(_mode_raw(file_env))
+        if unknown:
+            _stderr("[hermes-research-mcp] warning: HERMES_RESEARCH_MCP must be on or off; treating as off")
+        return _edit(home / "config.yaml", definition_path, mode, _header_env(file_env))
+    except OSError as exc:
+        detail = exc.strerror or "os error"
+        _stderr(f"[hermes-research-mcp] refuse: could not update config.yaml ({detail})")
         return 1
-    block = render_block(servers, env).encode("utf-8")
-    new = _splice(lines, regions, block)
-    if new != data:
-        atomic_write(path, new)
-    _stdout(f"[hermes-research-mcp] on: {len(servers)} servers")
-    return 0
 
 
 def main() -> int:
-    home = _home()
-    resolved = _resolve_research_env(home)
-    mode, unknown = _parse_mode(resolved.get(MODE_ENV))
-    if unknown:
-        _stderr("[hermes-research-mcp] warning: HERMES_RESEARCH_MCP must be on or off; treating as off")
-    path = home / "config.yaml"
-    try:
-        if mode == "off":
-            return _apply_off(path)
-        return _apply_on(path, resolved)
-    except OSError as exc:
-        _stderr(f"[hermes-research-mcp] refuse: could not update config.yaml ({exc.strerror})")
-        return 1
+    return apply(_home())
 
 
 if __name__ == "__main__":

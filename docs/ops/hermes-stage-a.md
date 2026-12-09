@@ -23,7 +23,7 @@ Status: **implementation only**. Production OpenClaw remains the digest producer
 
 **Config seeding:** a missing `data/hermes/gateway/config.yaml` is copied from `config/hermes/config.yaml.template`. An existing file is validated by `infra/docker/hermes_config_toolsets.py`: strip only an exact list item `skills` under `platform_toolsets.api_server` / `cli`, then require each set to be exactly `{web}`. Prefers `yaml.safe_load` when PyYAML is present (CI); the pinned Hermes image has no PyYAML, so a structural subset parser handles block/flow lists for those two keys only — it does **not** refuse merely because an unrelated nested `skills:` key exists, and it is not the old text-regex check. Unsafe toolsets (`terminal`, `file`, `skill_manage`, …) refuse start without rewriting. When already valid, the file bytes are left unchanged so model/provider/credential keys are stable.
 
-Research MCP is a later boot step. `infra/docker/hermes_research_mcp.py` runs after `config.yaml` exists and after the toolset check above. `HERMES_RESEARCH_MCP` is off when that name is unset in the process environment and in `$HERMES_HOME/.env`, which removes a previous managed `mcp_servers` block and leaves the rest of the file unchanged. Details: [hermes-research-mcp.md](hermes-research-mcp.md).
+Research MCP is a later boot step. `infra/docker/init-hermes-plugins.sh` runs `infra/docker/hermes_research_mcp.py` as the last config write before each exit after `config.yaml` exists, including after `hermes plugins enable`. Hermes may rewrite `config.yaml` on that enable and drop the managed-block markers; the helper runs again so a later off can still remove the block, including a stale unmarked remnant of the shipped servers. `HERMES_RESEARCH_MCP` is off when that name is unset or whitespace-only in the process environment and in `$HERMES_HOME/.env`. Details: [hermes-research-mcp.md](hermes-research-mcp.md).
 
 ## Network shape (R1)
 
@@ -202,16 +202,17 @@ Order:
 
 ## Research MCP (opt-in, off by default)
 
-`HERMES_RESEARCH_MCP` is off when unset. Remote research servers are applied only when that variable is `on`, by the boot helper above. They are research context only. Setup, allow/deny lists, and rollback are in [hermes-research-mcp.md](hermes-research-mcp.md). This does not change `platform_toolsets`, analyzer floors, or `JARVISE_LIVE_TRADING`.
+`HERMES_RESEARCH_MCP` is off when unset or whitespace-only in both the process environment and `$HERMES_HOME/.env`. Remote research servers are applied only when that variable is `on`, by the boot helper above. They are research context only. Enable and rollback recreate hermes by name with `up -d --no-deps --force-recreate hermes` (prod overlay and `--profile hermes`, same command style as the rebuild block above). Setup, allow/deny lists, and rollback are in [hermes-research-mcp.md](hermes-research-mcp.md). This does not change `platform_toolsets`, analyzer floors, or `JARVISE_LIVE_TRADING`. Hermes may rewrite `config.yaml` during `plugins enable`; the init script runs the helper again after that, and `off` also removes a stale unmarked remnant of the shipped servers.
 
 ## MCP manual check (when profile is running)
 
 ```powershell
 # From an approved SSH session into the hermes container:
-# hermes mcp-serve --tools-only → tools/list
-# Default HERMES_RESEARCH_MCP=off: web_search / web_extract / skill_* only among research tools
-# When HERMES_RESEARCH_MCP=on: those plus the allowlisted research-MCP tools
-# (docs/ops/hermes-research-mcp.md). Paid, account, and backtest-run tools stay absent.
+# hermes mcp-serve --tools-only → tools/list checks the stdio bridge only.
+# That fixed list does not list the remote research tools.
+# After deploy, verify remote discovery on the gateway POST /v1/runs tool surface.
+# This repo does not run that check. Paid, account, and backtest-run tools stay absent
+# (docs/ops/hermes-research-mcp.md).
 # Expect absent: messages_send, permissions_*, terminal, file, execution, order tools
 # Expect: internal URL (http://127.0.0.1, http://jobs:8090) refused by egress
 ```

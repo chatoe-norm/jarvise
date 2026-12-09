@@ -8,3 +8,5 @@ web/dist
 data
 .tmp*
 .firecrawl
+.env*
+!.env.example

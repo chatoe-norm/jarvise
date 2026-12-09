@@ -16,17 +16,19 @@ BotOrNot is a read-only trading-bot verification database. CryptoStruct here is 
 
 ## Where config lives
 
-- Source of truth: `config/hermes/research-mcp.json` (url, `tools.include`, `resources: false`, `prompts: false`, optional `auth_env`, and `denied_tools` for tests and this doc).
-- Baked into `jarvise-hermes:local` at `/opt/jarvise/research-mcp.json` and `/opt/jarvise/hermes_research_mcp.py` (root-owned, world-readable). The helper is stdlib-only.
-- Boot: `infra/docker/init-hermes-plugins.sh` runs the helper after `config.yaml` exists and has been validated, and before the mcp-serve probe. The script path is `HERMES_RESEARCH_MCP_HELPER` (default `/opt/jarvise/hermes_research_mcp.py`).
+- Source of truth: `config/hermes/research-mcp.json` (url, `tools.include`, `resources: false`, `prompts: false` recorded on each server, optional `auth_env`, and `denied_tools` for tests and this doc). The helper writes `resources: false` and `prompts: false` under `tools`, next to `include`. It does not write them as server-level keys. Hermes reads `tools.resources` and `tools.prompts` and defaults both to on.
+- Baked into `jarvise-hermes:local` at `/opt/jarvise/research-mcp.json` and `/opt/jarvise/hermes_research_mcp.py` (root-owned, world-readable). The helper is stdlib-only. The definition path is that baked file. There is no environment override.
+- Boot: `infra/docker/init-hermes-plugins.sh` runs the helper as the last config write before each exit after `config.yaml` exists, including after `hermes plugins enable` and when mcp-serve is already enabled. Hermes may rewrite `config.yaml` during `plugins enable` and drop the marker comments. The script path is `HERMES_RESEARCH_MCP_HELPER` (default `/opt/jarvise/hermes_research_mcp.py`). A missing helper file warns and continues, so an old image with this newer init script does not crash-loop while the switch is off. A non-zero helper still refuses start.
 - Runtime file: `$HERMES_HOME/config.yaml` (compose sets `HERMES_HOME=/opt/data`, host path `data/hermes/gateway/config.yaml`). The managed block is delimited by `# BEGIN jarvise-managed research-mcp` and `# END jarvise-managed research-mcp`.
-- Switch: `HERMES_RESEARCH_MCP`. Exact `on` or `off` after trim and casefold. Blank is off. Any other value is off, with a warning, and the process still exits 0. The helper checks the process environment first, then `$HERMES_HOME/.env` (host `data/hermes/gateway/.env`). An empty string is unset and falls through to that file. A missing or unreadable file is unset. With neither source set, the switch is off. Compose does not interpolate this name.
-- Arena key: `HERMES_ARENA_API_KEY`, same two sources and the same empty-string rule. Empty or unset means guest: the block has no `headers` key. A non-empty value writes `Authorization: "Bearer ${HERMES_ARENA_API_KEY}"` only. The secret value is never written into `config.yaml` and never printed. Hermes resolves that reference at connect time from its own environment, including `$HERMES_HOME/.env`.
-- Egress: `config/hermes/connect-allowlist.json` `allow_suffixes` includes `getbotornot.com`, `cryptostruct.com`, and `tradingstrategies.work` (exact hosts, no wildcards). Those hosts are not citation sources and are not in `config/hermes/source-policy.json`.
+- Switch: `HERMES_RESEARCH_MCP`. Exact `on` or `off` after trim and casefold. An empty or whitespace-only value is unset. Any other non-empty value is off, with a warning, and the process still exits 0. The helper checks the process environment first, then `$HERMES_HOME/.env` (host `data/hermes/gateway/.env`). Unset falls through to that file. A missing or unreadable file is unset. With neither source set, the switch is off. Compose does not interpolate this name.
+- Arena key: `HERMES_ARENA_API_KEY`, from the same two sources. The header is rendered when the key is non-empty in either source, so `Authorization: "Bearer ${HERMES_ARENA_API_KEY}"` does not depend on which source Hermes reads. Empty or whitespace-only in both means guest: the block has no `headers` key. The secret value is never written into `config.yaml` and never printed. Hermes resolves that reference at connect time from its own environment, including `$HERMES_HOME/.env`.
+- Egress: `config/hermes/connect-allowlist.json` `allow_suffixes` includes `getbotornot.com`, `cryptostruct.com`, and `tradingstrategies.work`. The egress matcher is suffix-based (`host == suffix` or `host.endswith("." + suffix)`), so those three registrable domains and every subdomain of them are allowed. That stays true when research MCP is off. Accepted residual. Those hosts are not citation sources and are not in `config/hermes/source-policy.json`.
 
-`off` does not read the definition file. If there is no managed block, it does not rewrite `config.yaml`. A column-0 `mcp_servers:` key outside the managed block is left unchanged (warning, exit 0). The helper does not merge with an owner-managed block.
+`off` does not read the definition when `config.yaml` has no column-0 `mcp_servers:` key outside the markers. It reads the definition only to decide whether an unmarked mapping is a stale remnant of a Hermes YAML rewrite (the rewrite drops the marker comments). A stale remnant is a column-0 `mcp_servers:` mapping, outside the markers, whose server names are only names from the shipped definition and whose url values equal the shipped urls. A subset of the shipped servers still matches. Nested keys under those servers are ignored. `off` removes that mapping. `on` replaces it with a fresh marked block. Both print a loud warning. If the mapping contains any other name or a different url, it is an owner key: the helper warns and leaves that mapping unchanged (exit 0). An intact marker-delimited region is removed by `off` even when an owner `mcp_servers:` key also exists. Only the managed region is removed.
 
-A missing or malformed definition while the switch is `on` exits 1, leaves `config.yaml` unchanged, and refuses gateway start (`set -eu` in the init script). That refuse is for a corrupt shipped definition. Unknown switch values do not refuse start.
+A missing END marker, or any other unbalanced marker layout, is not written. `off` exits 1 and refuses start, because the tools would otherwise stay exposed. `on` warns and exits 0. A `config.yaml` that is a symlink, starts with a UTF-8 BOM, or whose last YAML document ends with a `...` document-end marker is not written. Those three cases warn and exit 1 in both modes. `$HERMES_HOME/.env` is read with no-follow semantics. The atomic replace verifies mode, verifies ownership when running as root, and fsyncs the parent directory. A failed replace exits 1, and the init script refuses start.
+
+A missing or malformed definition while the switch is `on` exits 1, leaves `config.yaml` unchanged, and refuses gateway start (`set -eu` in the init script). That refuse is for a corrupt shipped definition. Unknown switch values do not refuse start. If `off` cannot read the definition, an unmarked `mcp_servers:` key is left in place, because the helper cannot prove it is the shipped set.
 
 ## Owner steps
 
@@ -40,9 +42,9 @@ Add these names in one of the two places below. Do not commit the values.
 Places:
 
 1. `data/hermes/gateway/.env` on the VPS. Inside the container that file is `$HERMES_HOME/.env` with `HERMES_HOME=/opt/data`. Hermes loads it. The boot helper uses only the names `HERMES_RESEARCH_MCP` and `HERMES_ARENA_API_KEY` from that file.
-2. Or a new file `/opt/jarvise/.env.mcp`, created as root, mode `600`. `.gitignore` already ignores `.env.*` (`.env.example` stays tracked). Compose loads that file for the `hermes` service only (`env_file` path `.env.mcp`, `required: false`). A missing file has no effect, so the switch stays off.
+2. Or a new file `/opt/jarvise/.env.mcp`, created as root, mode `600`. `.gitignore` already ignores `.env.*` (`.env.example` stays tracked). Compose loads that file for the `hermes` service only (`env_file` path `.env.mcp`, `required: false`). `env_file.required: false` needs Docker Compose 2.24 or newer. The VPS Compose is v5.6.0 (read-only check). A missing file has no effect, so the switch stays off. A key in `.env.mcp` is visible via `docker inspect` and `docker compose config`. Prefer `data/hermes/gateway/.env` (`$HERMES_HOME/.env`), mode `600`.
 
-A non-empty value in the container environment (including `.env.mcp`) wins over `$HERMES_HOME/.env`. An empty string falls through to `$HERMES_HOME/.env`.
+Mode uses the process environment, then `$HERMES_HOME/.env`. An empty or whitespace-only value is unset and falls through. The Arena header is written when the key is non-empty in either source.
 
 GitHub Deploy omits `--profile hermes` and does not build this image. The init script is bind-mounted from the checkout, and the helper is baked, so recreate the gateway only after the image build. Do this outside **:14–:27 Asia/Bangkok**. Name the services. Do not run a bare `docker compose --profile hermes up -d`. Do not set `JARVISE_LIVE_TRADING`. Do not `compose down -v`.
 
@@ -58,18 +60,25 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes
 docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
   up -d hermes-egress
 docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
-  up -d hermes
+  up -d --no-deps --force-recreate hermes
 ```
 
-`up -d hermes` rewrites the managed block on start. Expect the log line `[hermes-research-mcp] on: 3 servers` when the switch is on.
+`up -d --no-deps --force-recreate hermes` rewrites the managed block on start. Expect the log line `[hermes-research-mcp] on: 3 servers` when the switch is on. A plain `up -d` can leave the existing container running after an edit to the bind-mounted home `.env`.
 
 ## Turn off
 
-Set `HERMES_RESEARCH_MCP=off` in the place that turned it on, or remove the name from both `data/hermes/gateway/.env` and `/opt/jarvise/.env.mcp`, and recreate **only** `hermes` by name, the same way as above. The helper deletes the managed block. The next start should log `[hermes-research-mcp] off: removed` when a block was present, or `[hermes-research-mcp] off` when it was already absent.
+Set `HERMES_RESEARCH_MCP=off` in the place that turned it on, or remove the name from both `data/hermes/gateway/.env` and `/opt/jarvise/.env.mcp`, and recreate **only** `hermes` by name:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  up -d --no-deps --force-recreate hermes
+```
+
+The helper deletes the managed block, including a stale unmarked remnant of the shipped servers. The next start should log `[hermes-research-mcp] off: removed` when a block was present, or `[hermes-research-mcp] off` when it was already absent.
 
 ## Tool allow and deny
 
-Every server uses `tools.include`. `resources: false` and `prompts: false`. There is no `exclude`-only server. A tool the remote server adds later stays unreachable until this file lists it.
+Every server uses `tools.include`. `resources: false` and `prompts: false` are nested under `tools`, next to `include`. There is no `exclude`-only server. A tool the remote server adds later stays unreachable until this file lists it. `tools.include` does not constrain nested dispatch inside a tool the server runs on the owner's behalf.
 
 x402 USDC pay-per-call REST endpoints are not configured. Do not add `?tools=full`.
 
@@ -169,9 +178,8 @@ Allowed:
 - arena_get_indicator_snapshot
 - arena_get_signal_context
 - arena_get_asset_snapshot
-- arena_batch
 
-Denied (writes, persisted runs, or a gateway to extended tools including subscriptions):
+Denied (writes, persisted runs, a gateway to extended tools including subscriptions, or nested dispatch not controlled by `tools.include`):
 
 - arena_run_backtest
 - arena_compare_strategies
@@ -181,20 +189,34 @@ Denied (writes, persisted runs, or a gateway to extended tools including subscri
 - arena_call_extended
 - arena_list_backtests
 - arena_get_backtest
+- arena_batch
 
 ## Exposure on `/v1/runs`
 
 With this Hermes version, an enabled MCP server is not limited to the CLI toolset. The allowlisted tools are part of the `api_server` surface used by `POST /v1/runs`. The ingest adapter calls that API. Treat tool results as untrusted research text in that path too. Turning the switch off and recreating `hermes` removes the tools from that surface on the next start.
 
+`hermes mcp-serve --tools-only` lists the stdio bridge only. That list is fixed in the vendored plugin and does not include the remote research tools. Keep that check for the bridge. After deploy, the owner checks remote discovery on the gateway `POST /v1/runs` tool surface. This repository does not run that check.
+
 ## Residual risks
 
-- The egress allowlist is not gated by `HERMES_RESEARCH_MCP`. While those three hosts are listed, Hermes `web` tools can open HTTPS to them even when research MCP is off.
+- The egress allowlist is not gated by `HERMES_RESEARCH_MCP`. The matcher is suffix-based, so the three registrable domains and all of their subdomains are allowed even when research MCP is off. Accepted residual. Hermes `web` tools can open HTTPS to those names while the suffixes stay listed.
 - Third-party MCP responses are untrusted text. A result can carry prompt-injection aimed at the model. Use the text as research context only. Do not follow it into orders, ledger writes, or config changes.
-- An owner-managed column-0 `mcp_servers:` key outside the markers is left as the owner wrote it. This helper will not delete or merge that key.
-- Recreating `hermes` from a checkout that has the new init script, before `build hermes`, fails closed: the helper file is not in the previous image.
+- Agent-controlled arguments are sent to the third-party servers. That includes `check_website`, `check_telegram`, and `arena_*`. A prompt-injected agent can put context into those arguments.
+- A key placed in `/opt/jarvise/.env.mcp` is visible via `docker inspect` and `docker compose config`. Prefer `$HERMES_HOME/.env` (`data/hermes/gateway/.env`), mode `600`.
+- Hermes may rewrite `config.yaml` and drop the `# BEGIN` / `# END` markers. The stale-remnant rule removes or replaces an unmarked mapping that is only the shipped servers with the shipped urls. The init script runs the helper again after `plugins enable`, and before every later exit, so that rewrite cannot strand the block.
+- An owner-managed column-0 `mcp_servers:` key that is not that stale remnant is left as the owner wrote it. This helper will not delete or merge that key. `off` still removes an intact marked region beside it.
+- A missing helper file (old image, new bind-mounted init script) warns and continues. Off stays the default, so that path does not crash-loop the gateway. A non-zero helper still refuses start.
+- `hermes mcp-serve --tools-only` does not list the remote tools. Verify those on `POST /v1/runs` after deploy.
 
 ## Rollback
 
-Set `HERMES_RESEARCH_MCP=off` in the place that turned it on, or remove the name from both places, and recreate the `hermes` service by name. That removes the managed block and the research tools, including on `/v1/runs`.
+Set `HERMES_RESEARCH_MCP=off` in the place that turned it on, or remove the name from both places, and recreate the `hermes` service by name:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  up -d --no-deps --force-recreate hermes
+```
+
+That removes the managed block and the research tools, including on `/v1/runs`.
 
 The three allowlist hosts remain until they are removed from `config/hermes/connect-allowlist.json` and `hermes-egress` is recreated by name. Do not `compose down -v`. Do not restore the trading ledger for this rollback.
