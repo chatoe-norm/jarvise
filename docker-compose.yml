@@ -798,6 +798,9 @@ services:
     profiles: [hermes]
     image: jarvise-hermes:local
     restart: unless-stopped
+    # tini is PID 1 and forwards SIGTERM. Python is not PID 1, so stop and
+    # recreate are not stuck until the 10s SIGKILL.
+    init: true
     user: "${HERMES_UID:-10000}:${HERMES_GID:-10000}"
     entrypoint: ["/opt/hermes/.venv/bin/python", "-u", "/opt/jarvise/hermes-dashboard-proxy.py"]
     command: []

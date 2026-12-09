@@ -7,7 +7,7 @@ import http.client
 import importlib.util
 import io
 import json
-import select
+import selectors
 import socket
 import subprocess
 import sys
@@ -32,6 +32,7 @@ def _load():
 
 
 PROXY = _load()
+_REAL_WAIT = PROXY._wait
 
 
 def _free_port() -> int:
@@ -542,19 +543,7 @@ def test_stalled_send_ends_within_idle_and_frees_slot(monkeypatch: pytest.Monkey
             except OSError:
                 self.closed.set()
 
-    real_select = select.select
-
-    def write_ready(
-        rlist: list[socket.socket],
-        wlist: list[socket.socket],
-        xlist: list[socket.socket],
-        timeout: float | None = None,
-    ):
-        if wlist and not rlist:
-            return [], list(wlist), []
-        return real_select(rlist, wlist, xlist, timeout)
-
-    monkeypatch.setattr(PROXY.select, "select", write_ready)
+    monkeypatch.setattr(PROXY, "_wait", _writes_ready)
     backend = _FloodThenEcho()
     backend_port, backend_stop, backend_thread = _start_tcp(backend)
     try:
@@ -761,26 +750,16 @@ def test_healthcheck_backend_unavailable(monkeypatch: pytest.MonkeyPatch) -> Non
     assert proc.stderr.splitlines() == ["hermes-dashboard-proxy: healthcheck: backend unavailable"]
 
 
-_REAL_SELECT = select.select
-
-
-def _ready_writes(
-    rlist: list[socket.socket],
-    wlist: list[socket.socket],
-    xlist: list[socket.socket],
-    timeout: float | None = None,
-):
-    # Write-only selects report ready so a full window blocks inside send.
-    # Read selects stay on the original selector. Calling select.select here
-    # would recurse once this function is installed on the proxy module.
-    if wlist and not rlist:
-        return [], list(wlist), []
-    return _REAL_SELECT(rlist, wlist, xlist, timeout)
+def _writes_ready(sock: socket.socket, event: int, timeout: float) -> bool:
+    """Write waits are ready immediately. Read waits stay on the real selector."""
+    if event == selectors.EVENT_WRITE:
+        return True
+    return _REAL_WAIT(sock, event, timeout)
 
 
 def test_send_all_retries_pending_bytes_when_idle_refreshes(monkeypatch: pytest.MonkeyPatch) -> None:
     """A timed-out send keeps unsent bytes when the other direction refreshed idle."""
-    monkeypatch.setattr(PROXY.select, "select", _ready_writes)
+    monkeypatch.setattr(PROXY, "_wait", _writes_ready)
     activity = PROXY._Activity()
     payload = b"pending-bytes-0123456789"
     left, right = socket.socketpair()
@@ -810,7 +789,7 @@ def test_send_all_retries_pending_bytes_when_idle_refreshes(monkeypatch: pytest.
 
 
 def test_send_all_raises_idle_when_timeout_budget_is_spent(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(PROXY.select, "select", _ready_writes)
+    monkeypatch.setattr(PROXY, "_wait", _writes_ready)
     activity = PROXY._Activity()
     idle = 0.15
 
@@ -861,7 +840,7 @@ def test_slow_reader_keeps_bytes_while_reverse_traffic_refreshes_idle(
         except OSError:
             return
 
-    monkeypatch.setattr(PROXY.select, "select", _ready_writes)
+    monkeypatch.setattr(PROXY, "_wait", _writes_ready)
     backend_port, backend_stop, backend_thread = _start_tcp(backend)
     try:
         port, stop, thread, _box = _start_proxy(
@@ -1054,11 +1033,18 @@ def test_cgroup_pids_limit_temp_files(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert stderr.getvalue() == ""
     assert PROXY._clamp_max_conns(16, 12) == 2
     assert PROXY._clamp_max_conns(16, 8) == 1
-    assert PROXY._clamp_max_conns(16, 0) == 1
+    assert PROXY._clamp_max_conns(16, 5) == 1
+    for too_small in (4, 2, 0):
+        with pytest.raises(SystemExit) as caught:
+            PROXY._clamp_max_conns(16, too_small)
+        assert caught.value.code == 2
     assert stderr.getvalue().splitlines() == [
         "hermes-dashboard-proxy: pids limit 12 < 2*16+8; lowering max conns from 16 to 2",
         "hermes-dashboard-proxy: pids limit 8 < 2*16+8; lowering max conns from 16 to 1",
-        "hermes-dashboard-proxy: pids limit 0 < 2*16+8; lowering max conns from 16 to 1",
+        "hermes-dashboard-proxy: pids limit 5 < 2*16+8; lowering max conns from 16 to 1",
+        "hermes-dashboard-proxy: pids limit 4 < 5 (init + accept + handler + pipe + health probe); refusing to start",
+        "hermes-dashboard-proxy: pids limit 2 < 5 (init + accept + handler + pipe + health probe); refusing to start",
+        "hermes-dashboard-proxy: pids limit 0 < 5 (init + accept + handler + pipe + health probe); refusing to start",
     ]
 
 
@@ -1092,3 +1078,179 @@ def test_startup_clamps_conns_to_cgroup_pids(monkeypatch: pytest.MonkeyPatch, tm
             _stop(stop, thread)
     finally:
         _stop(backend_stop, backend_thread)
+
+
+def test_startup_refuses_pids_below_pipe_budget(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A cgroup limit of 2 fits the listener and a handler, and not the pipe thread."""
+    limit = tmp_path / "pids.max"
+    limit.write_text("2\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_DASHBOARD_PROXY_PIDS_MAX_PATH", str(limit))
+    monkeypatch.setenv("HERMES_DASHBOARD_PROXY_HOST", "127.0.0.1")
+    monkeypatch.setenv("HERMES_DASHBOARD_PROXY_PORT", "0")
+    stderr = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stderr)
+    bound: list[object] = []
+
+    def spy_bind(self: socket.socket, address: object) -> None:
+        bound.append(address)
+        raise AssertionError("must not bind when the pids budget cannot start a pipe thread")
+
+    monkeypatch.setattr(socket.socket, "bind", spy_bind)
+    with pytest.raises(SystemExit) as caught:
+        PROXY.serve()
+    assert caught.value.code == 2
+    assert bound == []
+    assert stderr.getvalue().splitlines() == [
+        "hermes-dashboard-proxy: pids limit 2 < 5 "
+        "(init + accept + handler + pipe + health probe); refusing to start"
+    ]
+
+
+def test_touch_samples_clock_inside_the_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A thread blocked on the lock records the time after it enters, not before."""
+    clock = {"now": 10.0}
+    monkeypatch.setattr(PROXY.time, "monotonic", lambda: clock["now"])
+    activity = PROXY._Activity()
+    assert activity._at == 10.0
+
+    class _Gate:
+        def __init__(self) -> None:
+            self._inner = threading.Lock()
+            self.blocked = threading.Event()
+            self.arm = False
+
+        def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+            if self.arm:
+                self.blocked.set()
+            return self._inner.acquire(blocking, timeout)
+
+        def release(self) -> None:
+            self._inner.release()
+
+        def __enter__(self) -> _Gate:
+            self.acquire()
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            self.release()
+
+    gate = _Gate()
+    assert gate.acquire()
+    activity._lock = gate
+    gate.arm = True
+
+    def late() -> None:
+        activity.touch()
+
+    thread = threading.Thread(target=late)
+    thread.start()
+    assert gate.blocked.wait(1)
+    clock["now"] = 80.0
+    gate.release()
+    thread.join(1)
+    assert not thread.is_alive()
+    assert activity._at == 80.0
+
+
+class _Header:
+    def __init__(self, value: str | None) -> None:
+        self.value = value
+
+    def getheader(self, name: str) -> str | None:
+        assert name == "Content-Length"
+        return self.value
+
+
+@pytest.mark.parametrize("header", ["123²", "²", "abc"])
+def test_content_length_rejects_non_ascii_and_non_digits(header: str) -> None:
+    length, ok = PROXY._content_length(_Header(header))
+    assert length is None
+    assert ok is False
+
+
+def test_content_length_accepts_ascii_digits() -> None:
+    assert PROXY._content_length(_Header("123")) == (123, True)
+    assert PROXY._content_length(_Header(None)) == (None, True)
+
+
+@pytest.mark.parametrize("header", ["123²", "²", "abc"])
+def test_healthcheck_bad_content_length_is_a_fixed_line(
+    monkeypatch: pytest.MonkeyPatch,
+    header: str,
+) -> None:
+    raw = (f"HTTP/1.1 200 OK\r\nContent-Length: {header}\r\nConnection: close\r\n\r\nbody-{SENTINEL}").encode(
+        "latin-1"
+    )
+
+    def handle(conn: socket.socket) -> None:
+        conn.settimeout(2)
+        data = b""
+        while b"\r\n\r\n" not in data and len(data) < 65536:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        conn.sendall(raw)
+
+    backend_port, backend_stop, backend_thread = _start_tcp(handle)
+    try:
+        _port, stop, thread, _box = _start_proxy(
+            monkeypatch,
+            backend_port,
+            HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT_S="2",
+        )
+        try:
+            proc = _run_healthcheck()
+        finally:
+            _stop(stop, thread)
+    finally:
+        _stop(backend_stop, backend_thread)
+    assert proc.returncode != 0
+    assert proc.stdout == ""
+    assert "Traceback" not in proc.stderr
+    assert header not in proc.stderr
+    assert SENTINEL not in proc.stderr
+    assert proc.stderr.splitlines() == ["hermes-dashboard-proxy: healthcheck: body truncated"]
+
+
+def test_pipe_wait_ignores_select_fd_ceiling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A patched select() that raises must not be on the pipe path."""
+    import select
+
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert "import select\n" not in source
+    assert "select.select" not in source
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise ValueError("filedescriptor out of range in select()")
+
+    monkeypatch.setattr(select, "select", boom)
+    src, src_peer = socket.socketpair()
+    dst, dst_peer = socket.socketpair()
+    try:
+        src_peer.sendall(b"ping")
+        src_peer.shutdown(socket.SHUT_WR)
+        worker = threading.Thread(
+            target=PROXY._pipe,
+            args=(src, dst, 64, 2.0, PROXY._Activity()),
+            daemon=True,
+        )
+        worker.start()
+        dst_peer.settimeout(2)
+        got = b""
+        while len(got) < 4:
+            chunk = dst_peer.recv(4)
+            if not chunk:
+                break
+            got += chunk
+        worker.join(2)
+        assert not worker.is_alive()
+        assert got == b"ping"
+    finally:
+        for sock in (src, src_peer, dst, dst_peer):
+            sock.close()
+    selector = PROXY._open_selector()
+    try:
+        assert not isinstance(selector, selectors.SelectSelector)
+    finally:
+        selector.close()

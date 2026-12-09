@@ -17,10 +17,13 @@ direction, and one pipe thread for the other. ``HERMES_DASHBOARD_PROXY_MAX_CONNS
 (default 16) is sized so those threads fit under the compose ``pids_limit``
 (default 64): 32 worker threads, plus the accept thread, plus a short
 healthcheck process. Raise ``pids_limit`` with ``MAX_CONNS``
-(at least ``2 * MAX_CONNS + 8``). If the cgroup pids limit is a lower number,
-startup lowers the effective max conns and writes one stderr line. The listen
-and target ports must not be the gateway API port 8642. A send that times out
-is retried while the shared idle budget remains.
+(at least ``2 * MAX_CONNS + 8``). If the cgroup pids limit is a lower number
+but at least 5, startup lowers the effective max conns and writes one stderr
+line. Below 5 it refuses to start: that budget is init, the accept thread,
+one handler, one pipe thread, and the health probe. Pipe waits use a
+selector (epoll, kqueue, or poll), not ``select()``. The listen and target
+ports must not be the gateway API port 8642. A send that times out is
+retried while the shared idle budget remains.
 """
 
 from __future__ import annotations
@@ -29,7 +32,7 @@ import errno
 import http.client
 import json
 import os
-import select
+import selectors
 import socket
 import sys
 import threading
@@ -48,6 +51,9 @@ _GATEWAY_API_PORT = 8642
 _ACCEPT_BACKOFF_S = 0.05
 _ACCEPT_BACKOFF_MAX_S = 1.0
 _PIDS_HEADROOM = 8
+# init (tini, PID 1) + accept thread + handler + pipe thread + health probe.
+# A lower limit cannot create the pipe thread once a connection is admitted.
+_MIN_STARTUP_PIDS = 5
 _PROBE_FALLBACK_HOST = "127.0.0.1"
 # Wildcard binds are not a dial target. "::" is included because the listener
 # socket is IPv4; an empty host is the same as the 0.0.0.0 default.
@@ -74,9 +80,10 @@ class _Activity:
         self._at = time.monotonic()
 
     def touch(self) -> None:
-        now = time.monotonic()
+        # Sample inside the lock. A thread that waited on the lock must not
+        # publish a timestamp it read before a newer touch landed.
         with self._lock:
-            self._at = now
+            self._at = time.monotonic()
 
     def remaining(self, idle_timeout: float) -> float:
         with self._lock:
@@ -113,6 +120,25 @@ def _close(sock: socket.socket | None) -> None:
         pass
 
 
+def _open_selector() -> selectors.BaseSelector:
+    """epoll, kqueue, or poll. ``select()`` rejects file descriptors at 1024."""
+    selector = selectors.DefaultSelector()
+    if isinstance(selector, selectors.SelectSelector):
+        selector.close()
+        return selectors.PollSelector()
+    return selector
+
+
+def _wait(sock: socket.socket, event: int, timeout: float) -> bool:
+    """True when ``event`` is ready before ``timeout`` seconds."""
+    selector = _open_selector()
+    try:
+        selector.register(sock, event)
+        return bool(selector.select(timeout))
+    finally:
+        selector.close()
+
+
 def _send_all(
     dst: socket.socket,
     data: bytes,
@@ -124,12 +150,11 @@ def _send_all(
         remaining = activity.remaining(idle_timeout)
         if remaining <= 0:
             raise _Idle
-        _readable, writable, _errors = select.select([], [dst], [], remaining)
-        if not writable:
+        if not _wait(dst, selectors.EVENT_WRITE, remaining):
             if activity.remaining(idle_timeout) <= 0:
                 raise _Idle
             continue
-        # select can report writable when only part of the buffer fits.
+        # The wait can report writable when only part of the buffer fits.
         # A blocking send would then stall past the idle deadline.
         remaining = activity.remaining(idle_timeout)
         if remaining <= 0:
@@ -181,8 +206,7 @@ def _pipe(
             remaining = activity.remaining(idle_timeout)
             if remaining <= 0:
                 break
-            readable, _writable, _errors = select.select([src], [], [], remaining)
-            if not readable:
+            if not _wait(src, selectors.EVENT_READ, remaining):
                 if activity.remaining(idle_timeout) <= 0:
                     break
                 continue
@@ -292,9 +316,14 @@ def _content_length(resp: http.client.HTTPResponse) -> tuple[int | None, bool]:
     if raw is None:
         return None, True
     text = raw.strip()
-    if not text.isdigit():
+    # Unicode digits such as "²" pass str.isdigit() and then int() raises,
+    # and that exception text includes the header. ASCII digits only.
+    if not text.isascii() or not text.isdigit():
         return None, False
-    return int(text), True
+    try:
+        return int(text), True
+    except ValueError:
+        return None, False
 
 
 def _cgroup_pids_limit(paths: tuple[str, ...] | None = None) -> int | None:
@@ -327,12 +356,26 @@ def _cgroup_pids_limit(paths: tuple[str, ...] | None = None) -> int | None:
 
 
 def _clamp_max_conns(max_conns: int, pids_limit: int | None) -> int:
-    """Fit two threads per conn under ``pids_limit`` when that limit is known."""
+    """Fit two threads per conn under ``pids_limit`` when that limit is known.
+
+    A numeric limit below ``_MIN_STARTUP_PIDS`` cannot host init, the accept
+    thread, one handler, one pipe thread, and the health probe together.
+    Admitting a connection in that case leaves no task for the pipe thread,
+    so startup refuses instead of lowering the cap to 1.
+    """
     if pids_limit is None:
         return max_conns
+    if pids_limit < _MIN_STARTUP_PIDS:
+        _log(
+            f"pids limit {pids_limit} < {_MIN_STARTUP_PIDS} "
+            "(init + accept + handler + pipe + health probe); refusing to start"
+        )
+        raise SystemExit(2)
     if pids_limit >= 2 * max_conns + _PIDS_HEADROOM:
         return max_conns
-    lowered = max(1, (pids_limit - _PIDS_HEADROOM) // 2)
+    lowered = (pids_limit - _PIDS_HEADROOM) // 2
+    if lowered < 1:
+        lowered = 1
     _log(f"pids limit {pids_limit} < 2*{max_conns}+8; lowering max conns from {max_conns} to {lowered}")
     return lowered
 

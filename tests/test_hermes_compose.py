@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -329,6 +332,7 @@ def test_hermes_dashboard_publishes_tailscale_only() -> None:
     assert 'user: "10000:10000"' not in proxy
     assert 'user: "${HERMES_UID:-10000}:${HERMES_GID:-10000}"' in proxy
     assert "cap_drop: [ALL]" in proxy
+    assert "init: true" in proxy
     assert _networks(proxy) == {"hermes_dashboard", "hermes_publish"}
     assert "hermes_net" not in _networks(proxy)
     assert "hermes_egress" not in _networks(proxy)
@@ -423,6 +427,7 @@ def _proxy_service(overrides: dict[str, str] | None = None) -> dict[str, object]
 def test_hermes_dashboard_proxy_limits_interpolate() -> None:
     """Named defaults stay valid compose types after substitution."""
     proxy = _proxy_service()
+    assert proxy["init"] is True
     assert proxy["user"] == "10000:10000"
     assert proxy["mem_limit"] == "128m"
     assert proxy["cpus"] == 0.25
@@ -569,6 +574,9 @@ def test_hermes_openrouter_key_is_not_the_shared_host_key() -> None:
     assert "JARVISE_HERMES_OPENROUTER_KEY" in doc
     assert "JARVISE_HERMES_OPENCLAW_BACKUP_RETENTION_DAYS" in doc
     assert "default **30**" in doc
+    assert "through 127.0.0.1" not in env_ex
+    assert "The probe dials" in env_ex
+    assert "HERMES_DASHBOARD_PROXY_HOST (fallback 127.0.0.1" in env_ex
     assert "stop OpenClaw with its 90s grace" not in doc
     assert "Chana" in doc
 
@@ -589,3 +597,154 @@ def test_hermes_workflow_inactive_fixed_body() -> None:
     oc_blob = json.dumps(openclaw)
     assert "http://openclaw:18789/hooks/agent" in oc_blob
     assert "660000" in oc_blob
+
+
+_CRED_NAMES = (
+    "HERMES_DASHBOARD_BASIC_AUTH_USERNAME",
+    "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD",
+    "HERMES_DASHBOARD_BASIC_AUTH_SECRET",
+)
+
+
+def _credential_blocks(doc: str) -> list[str]:
+    blocks = re.findall(r"```bash\n(.*?)```", doc, re.S)
+    return [block for block in blocks if "HERMES_DASHBOARD_SKIP_COMPOSE_CONFIG" in block]
+
+
+def _credential_python(block: str) -> str:
+    match = re.search(r"<<'PY'\n(.*)\nPY\n", block, re.S)
+    assert match is not None
+    return match.group(1)
+
+
+def test_dashboard_credential_snippet_on_synthetic_env(tmp_path: Path) -> None:
+    """Run the runbook snippet. Compose config is not invoked."""
+    doc = (ROOT / "docs" / "ops" / "hermes-stage-a.md").read_text(encoding="utf-8")
+    blocks = _credential_blocks(doc)
+    assert len(blocks) == 2
+    assert blocks[0] == blocks[1]
+    assert "Do not proceed if any name is empty" in doc
+    assert "in a lab or on this VPS" not in doc
+    assert "lab only" in doc
+    assert "Never do that on this VPS while the override proxy is live on the Tailscale IP" in doc
+    assert "ในแล็บหรือบน VPS นี้" not in doc
+    assert doc.count("bash -c") >= 2
+    user, password, secret = _CRED_NAMES
+    cases: list[tuple[str, str, dict[str, str], tuple[str, str, str]]] = [
+        (
+            "hash comment, quoted empty, plain value",
+            f"{user}= # c\n{password}='' # c\n{secret}=value\n",
+            {},
+            ("empty", "empty", "set"),
+        ),
+        (
+            "empty quotes",
+            f'{user}=value\n{password}=value\n{secret}=""\n',
+            {},
+            ("set", "set", "empty"),
+        ),
+        (
+            "missing name",
+            f"{user}=value\n{password}=value\n",
+            {},
+            ("set", "set", "empty"),
+        ),
+        (
+            "duplicate last wins",
+            f"{user}=value\n{user}= # c\n{password}='' # c\n{password}=value\n{secret}=\"\"\n{secret}=value\n",
+            {},
+            ("empty", "set", "set"),
+        ),
+        (
+            "commented line does not win and export is read",
+            f"# {user}=\nexport {user}=value\n{password}=value # c\n{secret}=value\n",
+            {},
+            ("set", "set", "set"),
+        ),
+        (
+            "empty shell export overrides a file value",
+            f"{user}=value\n{password}=value\n{secret}=value\n",
+            {user: ""},
+            ("empty", "set", "set"),
+        ),
+        (
+            "shell export differs and is not comment-stripped",
+            f"{user}=value\n{password}=value\n{secret}=value\n",
+            {password: "# c", secret: "   "},
+            ("set", "set", "empty"),
+        ),
+    ]
+    trap = tmp_path / "bin"
+    trap.mkdir()
+    docker = trap / "docker"
+    docker.write_text("#!/bin/sh\necho docker-invoked >&2\nexit 99\n", encoding="utf-8")
+    docker.chmod(0o755)
+    venv_bin = Path("/Users/gizmo-macbook/Public/Projects/jarvise/.venv/bin")
+    script = tmp_path / "check.sh"
+    script.write_text(blocks[0], encoding="utf-8")
+    env_file = tmp_path / "dotenv"
+
+    def run(text: str, extra: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        env_file.write_text(text, encoding="utf-8")
+        env = {
+            "PATH": os.pathsep.join((str(trap), str(venv_bin), os.environ.get("PATH", ""))),
+            "HOME": str(tmp_path),
+            "HERMES_DASHBOARD_SKIP_COMPOSE_CONFIG": "1",
+            "HERMES_DASHBOARD_ENV_FILE": str(env_file),
+        }
+        env.update(extra)
+        return subprocess.run(
+            ["/bin/bash", str(script)],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+
+    for label, text, extra, expected in cases:
+        proc = run(text, extra)
+        assert proc.stdout.splitlines() == [
+            f"{name} {state}" for name, state in zip(_CRED_NAMES, expected, strict=True)
+        ], label
+        assert "value" not in proc.stdout, label
+        assert "#" not in proc.stdout, label
+        assert "docker-invoked" not in proc.stderr, label
+        assert "docker-invoked" not in proc.stdout, label
+        want = 0 if all(state == "set" for state in expected) else 1
+        assert proc.returncode == want, (label, proc.returncode, proc.stderr)
+
+    py = _credential_python(blocks[0])
+    rendered = json.dumps(
+        {
+            "services": {
+                "hermes": {
+                    "environment": {
+                        user: "value",
+                        password: "",
+                        secret: "   ",
+                    }
+                }
+            }
+        }
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", py, "--rendered"],
+        input=rendered,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.stdout.splitlines() == [f"{user} set", f"{password} empty", f"{secret} empty"]
+    assert "value" not in proc.stdout
+    assert proc.stderr == ""
+    assert proc.returncode == 1
+    proc = subprocess.run(
+        [sys.executable, "-c", py, "--rendered"],
+        input="not-json",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 2
+    assert proc.stdout == ""
+    assert proc.stderr == ""
