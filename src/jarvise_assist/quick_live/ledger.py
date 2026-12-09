@@ -2209,16 +2209,21 @@ def _latest_settle(items: tuple[_Settle, ...]) -> _Settle | None:
 
 
 def _leg_sums(fills: list[sqlite3.Row], *, ts: int | None = None) -> tuple[Decimal, Decimal]:
-    """Absolute entry and reducing quantity. ``ts`` drops fills after that time."""
+    """Absolute entry and reducing quantity. ``ts`` drops fills after that time.
+
+    A reducing fill at exactly ``ts`` stays out of the sum. A funding debit
+    printed on the exit millisecond still belongs to the open generation.
+    """
     entry = Decimal("0")
     exit_qty = Decimal("0")
     for fill in fills:
         if fill["leg"] is None:
             continue
-        if ts is not None and int(fill["event_ts_ms"]) > ts:
+        when = int(fill["event_ts_ms"])
+        leg = str(fill["leg"])
+        if ts is not None and (when > ts or (when == ts and leg in _REDUCING_LEGS)):
             continue
         qty = _abs(Decimal(str(fill["qty_signed"])))
-        leg = str(fill["leg"])
         if leg in _ENTRY_LEGS:
             entry += qty
         elif leg in _REDUCING_LEGS:
@@ -2391,7 +2396,9 @@ def day_gross_loss_usdt(
     """Positive loss USDT for exchange events in ``[day_start_ms, day_end_ms)``.
 
     Fee segments use ``_fee_loss``. Funding segments use ``_funding_loss``
-    over the same window. A profit does not reduce the sum. The second value
+    over the same window. A profit or a funding credit does not reduce the
+    sum, including one dated after the admission clock. A loss inside the
+    window counts, including one dated after that clock. The second value
     is true when a fee inside the window cannot be priced. This is the loss
     the day cap and a later report both read. The all-time
     ``LedgerView.gross_loss_usdt`` is unchanged.
