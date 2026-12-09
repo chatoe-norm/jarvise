@@ -188,6 +188,29 @@ def _index(calls: list[str], needle: str) -> int:
     raise AssertionError(f"{needle!r} not in {calls}")
 
 
+def _bind_scratch(tmp_path: Path, env: dict[str, str]) -> Path:
+    scratch = tmp_path / "restore-tmp"
+    scratch.mkdir()
+    env["TMPDIR"] = str(scratch)
+    return scratch
+
+
+def _assert_archive_refused(tmp_path: Path, payload: bytes, name: str, *flags: str) -> None:
+    _need_tools()
+    _root, backup, env = _setup(tmp_path)
+    scratch = _bind_scratch(tmp_path, env)
+    (backup / name).write_bytes(payload)
+    seal = ["jarvise.db.gz", "redis.tgz", "qdrant.tgz"]
+    if name not in seal:
+        seal.append(name)
+    _seal(backup, *seal)
+    out = _run(backup, env, *flags)
+    assert out.returncode == 2, out.stderr
+    assert f"{name} is not a valid tar archive" in out.stderr
+    assert not any("stop" in c or "install " in c for c in _calls(env))
+    assert list(scratch.iterdir()) == []
+
+
 def test_sqlite_restore_engages_before_writers_start(tmp_path: Path) -> None:
     _need_tools()
     root, backup, env = _setup(tmp_path)
@@ -419,14 +442,94 @@ def test_writers_start_only_after_every_requested_restore(tmp_path: Path) -> Non
 
 
 def test_corrupt_openclaw_archive_refuses_before_stop(tmp_path: Path) -> None:
+    _assert_archive_refused(tmp_path, gzip.compress(b"not a tar"), "openclaw.tgz", "--sqlite", "--openclaw")
+
+
+@pytest.mark.parametrize(
+    ("flags", "name"),
+    [
+        (("--redis",), "redis.tgz"),
+        (("--qdrant",), "qdrant.tgz"),
+    ],
+)
+def test_gzip_junk_archive_refuses_before_stop(tmp_path: Path, flags: tuple[str, ...], name: str) -> None:
+    _assert_archive_refused(tmp_path, gzip.compress(b"not a tar"), name, *flags)
+
+
+@pytest.mark.parametrize(
+    ("flags", "name"),
+    [
+        (("--redis",), "redis.tgz"),
+        (("--qdrant",), "qdrant.tgz"),
+        (("--sqlite", "--openclaw"), "openclaw.tgz"),
+    ],
+)
+def test_truncated_archive_refuses_before_stop(tmp_path: Path, flags: tuple[str, ...], name: str) -> None:
+    _need_tools()
+    raw = _tar_bytes(tmp_path, "trunc")
+    assert len(raw) > 1
+    _assert_archive_refused(tmp_path, raw[: len(raw) // 2], name, *flags)
+
+
+def test_empty_openclaw_archive_refuses_before_stop(tmp_path: Path) -> None:
+    # backup.sh never writes a zero-member tar. `.` from `tar -C dir .` is a member;
+    # GNU tar's empty file list is a valid tar with no members and is refused.
+    _need_tools()
+    empty = tmp_path / "empty.tgz"
+    subprocess.run(["tar", "czf", str(empty), "-T", os.devnull], check=True)
+    listed = subprocess.run(["tar", "tzf", str(empty)], check=True, capture_output=True)
+    assert listed.stdout == b""
+    _assert_archive_refused(tmp_path, empty.read_bytes(), "openclaw.tgz", "--sqlite", "--openclaw")
+
+
+def test_valid_openclaw_archive_restores(tmp_path: Path) -> None:
+    _need_tools()
+    root, backup, env = _setup(tmp_path)
+    scratch = _bind_scratch(tmp_path, env)
+    stage = tmp_path / "stage"
+    note = stage / "data" / "openclaw" / "note.txt"
+    note.parent.mkdir(parents=True)
+    note.write_text("kept", encoding="utf-8")
+    subprocess.run(
+        ["tar", "czf", str(backup / "openclaw.tgz"), "-C", str(stage), "data/openclaw/note.txt"],
+        check=True,
+    )
+    _seal(backup, "jarvise.db.gz", "redis.tgz", "qdrant.tgz", "openclaw.tgz")
+    out = _run(backup, env, "--openclaw")
+    assert out.returncode == 0, out.stderr
+    assert "not a valid tar archive" not in out.stderr
+    assert (root / "data" / "openclaw" / "note.txt").read_text(encoding="utf-8") == "kept"
+    assert list(scratch.iterdir()) == []
+
+
+def test_redis_dot_member_archive_is_accepted(tmp_path: Path) -> None:
     _need_tools()
     _root, backup, env = _setup(tmp_path)
-    (backup / "openclaw.tgz").write_bytes(gzip.compress(b"not a tar"))
-    _seal(backup, "jarvise.db.gz", "redis.tgz", "qdrant.tgz", "openclaw.tgz")
-    out = _run(backup, env, "--sqlite", "--openclaw")
-    assert out.returncode == 2
-    assert "openclaw.tgz is not a valid tar archive" in out.stderr
-    assert not any("stop" in c or "install " in c for c in _calls(env))
+    scratch = _bind_scratch(tmp_path, env)
+    vol = tmp_path / "empty-redis"
+    vol.mkdir()
+    subprocess.run(["tar", "czf", str(backup / "redis.tgz"), "-C", str(vol), "."], check=True)
+    _seal(backup, "jarvise.db.gz", "redis.tgz", "qdrant.tgz")
+    out = _run(backup, env, "--redis")
+    assert out.returncode == 0, out.stderr
+    assert "not a valid tar archive" not in out.stderr
+    assert any("stop jobs web n8n" in c for c in _calls(env))
+    assert list(scratch.iterdir()) == []
+
+
+def test_inherited_temp_dirs_are_not_deleted(tmp_path: Path) -> None:
+    _need_tools()
+    _root, backup, env = _setup(tmp_path)
+    keep = tmp_path / "keep"
+    keep.mkdir()
+    marker = keep / "marker"
+    marker.write_text("keep", encoding="utf-8")
+    env["TMP"] = str(keep)
+    env["TAR_TMP"] = str(keep)
+    out = _run(backup, env, "--verify")
+    assert out.returncode == 0, out.stderr
+    assert marker.is_file()
+    assert marker.read_text(encoding="utf-8") == "keep"
 
 
 def test_running_writer_live_refuses_before_stop(tmp_path: Path) -> None:

@@ -8,7 +8,9 @@
 #
 # Restores stop the affected services, replace data, and start them again. Nothing is
 # deleted until every requested archive exists, is listed in SHA256SUMS, passes
-# sha256sum --strict, and each requested tarball is a readable tar.
+# sha256sum --strict, and each requested tarball extracts as a tar with at least one
+# member. Gzip that is not a tar, a truncated tar, and a zero-member tar are refused
+# before any writer stops. backup.sh stores `.` (Redis, Qdrant) or `data/openclaw`.
 #
 # A SQLite or Redis restore stops the writers (jobs, web, n8n) first, restores every
 # requested component (sqlite, redis, qdrant, openclaw), engages the kill switch in Redis
@@ -28,16 +30,22 @@ KILL_REASON_KEY="jarvise:kill_switch:reason"
 WRITERS=(jobs web n8n)
 FROM=""; VERIFY=0; DO_SQLITE=0; DO_QDRANT=0; DO_REDIS=0; DO_OPENCLAW=0
 WRITERS_STOPPED=0
-# Never inherit TMP from the caller: cleanup deletes it (as root on the VPS).
+# Never inherit TMP or TAR_TMP from the caller: cleanup deletes them (as root on the VPS).
 TMP=""
-# Removes TMP and, after the writers were stopped, tells the operator not to start them
-# on any abort, including a signal that leaves $? at 0. trap - EXIT before exit keeps the
-# original status (bash 3.2 would otherwise replace it with the trap's status).
+TAR_TMP=""
+# Filled on first use so a caller cannot force the probe locale.
+TAR_LC=""
+# Removes TMP and TAR_TMP and, after the writers were stopped, tells the operator not to
+# start them on any abort, including a signal that leaves $? at 0. trap - EXIT before exit
+# keeps the original status (bash 3.2 would otherwise replace it with the trap's status).
 cleanup() {
   local status=$?
   trap - EXIT
   if [[ -n "${TMP:-}" ]]; then
     rm -rf "$TMP" || true
+  fi
+  if [[ -n "${TAR_TMP:-}" ]]; then
+    rm -rf "$TAR_TMP" || true
   fi
   if [[ "$WRITERS_STOPPED" -eq 1 ]]; then
     echo "restore aborted after the writers were stopped; do NOT start jobs web n8n until jarvise:kill_switch=1 is set (see docs/ops/disaster-recovery.md)" >&2
@@ -139,6 +147,84 @@ require_requested_archives() {
   done
 }
 
+# English archive diagnostics. GNU tar's wording is translated under a non-C LC_ALL, and
+# LC_ALL overrides LC_MESSAGES, so the probe sets LC_ALL. C.UTF-8 keeps non-ASCII member
+# names intact; C is the fallback when that locale is not installed.
+tar_lc() {
+  if [[ -n "$TAR_LC" ]]; then
+    return 0
+  fi
+  local locs
+  locs="$(locale -a 2>/dev/null || true)"
+  case "$locs" in
+    *C.UTF-8*|*C.utf8*) TAR_LC="C.UTF-8" ;;
+    *) TAR_LC="C" ;;
+  esac
+}
+
+# GNU tar can exit 0 while printing these. bsdtar exits non-zero for the same files.
+# Stored in a variable: bash 3.2 treats a quoted [[ =~ ]] pattern as literal text.
+TAR_FATAL_RE='does not look like a tar archive|Skipping to next header|Unexpected EOF|Exiting with failure status|Unrecognized archive format|truncated gzip|Truncated tar|Damaged tar archive|Error opening archive|not recoverable|unexpected end of file|Child returned status'
+
+tar_stderr_fatal() {
+  local text
+  text="$(cat "$1" 2>/dev/null || true)"
+  [[ "$text" =~ $TAR_FATAL_RE ]]
+}
+
+# A requested tarball is valid only when both the listing and the extract exit 0, neither
+# diagnostic is an archive rejection, and the listing has at least one member. Every
+# member other than `.` or `./` must exist in the extract. `.` counts: that is the member
+# `tar czf -C dir .` stores for an empty Redis or Qdrant volume. A zero-member tar (what
+# GNU tar writes for an empty file list) is refused. Listing alone is not enough: GNU tar
+# exits 0 for gzip that is not a tar. Member names that escape the probe directory are
+# refused before the extract. TAR_TMP is global so the EXIT trap still deletes it after
+# this function returns; it is never an inherited path.
+tar_archive_ok() {
+  local archive="$1"
+  local list_status=0
+  local extract_status=0
+  local members=0
+  local member=""
+  local rel=""
+  tar_lc
+  TAR_TMP="$(mktemp -d)" || return 1
+  mkdir -p "$TAR_TMP/root" "$TAR_TMP/meta" || return 1
+  LC_ALL="$TAR_LC" tar tzf "$archive" \
+    >"$TAR_TMP/meta/list.out" 2>"$TAR_TMP/meta/list.err" </dev/null || list_status=$?
+  while IFS= read -r member || [[ -n "$member" ]]; do
+    [[ -n "$member" ]] || continue
+    case "$member" in
+      /*|..|../*|*/..|*/../*) return 1 ;;
+    esac
+    members=$((members + 1))
+  done < "$TAR_TMP/meta/list.out"
+  # Extract even when the listing already looks empty or rejected. GNU tar's list of
+  # gzip-wrapped junk exits 0; the extract status and its stderr are what we trust,
+  # together with the member count below.
+  LC_ALL="$TAR_LC" tar xzf "$archive" -C "$TAR_TMP/root" \
+    >/dev/null 2>"$TAR_TMP/meta/extract.err" </dev/null || extract_status=$?
+  if [[ "$extract_status" -ne 0 || "$list_status" -ne 0 ]]; then
+    return 1
+  fi
+  if tar_stderr_fatal "$TAR_TMP/meta/extract.err" || tar_stderr_fatal "$TAR_TMP/meta/list.err"; then
+    return 1
+  fi
+  [[ "$members" -ge 1 ]] || return 1
+  while IFS= read -r member || [[ -n "$member" ]]; do
+    [[ -n "$member" ]] || continue
+    rel="${member#./}"
+    rel="${rel%/}"
+    [[ -z "$rel" || "$rel" == "." ]] && continue
+    if [[ ! -e "$TAR_TMP/root/$rel" && ! -L "$TAR_TMP/root/$rel" ]]; then
+      return 1
+    fi
+  done < "$TAR_TMP/meta/list.out"
+  rm -rf "$TAR_TMP" || return 1
+  TAR_TMP=""
+  return 0
+}
+
 # Requested tarballs must extract before any stop or volume wipe. SQLite is checked below.
 require_requested_tars() {
   local name
@@ -148,7 +234,7 @@ require_requested_tars() {
   [[ "$DO_OPENCLAW" -eq 1 ]] && names+=(openclaw.tgz)
   [[ ${#names[@]} -eq 0 ]] && return 0
   for name in "${names[@]}"; do
-    if ! tar tzf "$FROM/$name" >/dev/null; then
+    if ! tar_archive_ok "$FROM/$name"; then
       die "$name is not a valid tar archive"
     fi
   done
