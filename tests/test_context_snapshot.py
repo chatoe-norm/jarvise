@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import fcntl
 import inspect
 import os
 import re
 import sqlite3
+import stat
+import threading
 from contextlib import contextmanager
+from io import BytesIO
 from pathlib import Path
 
 import pytest
 
 import jarvise.context_snapshot as snapshot_mod
 from jarvise.context_snapshot import COLUMN_ALLOWLIST, HISTORY_ROWS, write_context_snapshot
-from jarvise.jobs import run_context_snapshot
+from jarvise.jobs import JobHandler, run_context_snapshot
 from jarvise_context_mcp.queries import ContextTools
 from jarvise_context_mcp.snapshot_store import SnapshotStore
 from jarvise_ingest.db import open_db, record_membership, upsert_order_book
@@ -385,3 +389,219 @@ def test_real_ledger_columns_reach_market_safety(tmp_path: Path) -> None:
 
 def stat_mode(path: Path) -> int:
     return path.stat().st_mode & 0o777
+
+
+_FORBIDDEN_COLUMN = re.compile(
+    r"size|stop|order_id|orderid|thesis|qty|leverage|notional|pnl|liquidation",
+    re.IGNORECASE,
+)
+_SELECT_STAR = re.compile(r"\bSELECT\s+\*", re.IGNORECASE)
+
+
+def test_snapshot_columns_are_a_subset_of_the_allowlist(tmp_path: Path) -> None:
+    src = tmp_path / "jarvise.db"
+    _source(src)
+    dest = tmp_path / "hermes-context"
+    result = write_context_snapshot(source=src, dest_dir=dest, now_ms=1_700_000_100_000)
+    assert result["ok"] is True
+    copied = sqlite3.connect(dest / "context.db")
+    names = [
+        str(row[0])
+        for row in copied.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        )
+    ]
+    assert "context_meta" in names
+    meta = [str(row[1]) for row in copied.execute("PRAGMA table_info(context_meta)")]
+    assert meta == ["key", "value"]
+    for table in names:
+        found = [str(row[1]) for row in copied.execute(f'PRAGMA table_info("{table}")')]
+        if table == "context_meta":
+            assert set(found) <= {"key", "value"}
+        else:
+            assert table in COLUMN_ALLOWLIST
+            assert set(found) <= set(COLUMN_ALLOWLIST[table])
+            assert found == list(COLUMN_ALLOWLIST[table])
+        for column in found:
+            assert _FORBIDDEN_COLUMN.search(column) is None, (table, column)
+    copied.close()
+    root = Path(__file__).resolve().parents[1]
+    for rel in (
+        "src/jarvise/context_snapshot.py",
+        "src/jarvise_context_mcp/queries.py",
+        "src/jarvise_context_mcp/snapshot_store.py",
+        "src/jarvise_context_mcp/server.py",
+    ):
+        text = (root / rel).read_text(encoding="utf-8")
+        assert _SELECT_STAR.search(text) is None, rel
+        if rel.startswith("src/jarvise_context_mcp/"):
+            assert "context.db.lock" not in text
+            assert "fcntl" not in text
+    reads = _columns_read_by_queries()
+    for table, columns in reads.items():
+        assert table in COLUMN_ALLOWLIST, table
+        assert columns <= set(COLUMN_ALLOWLIST[table]), (
+            table,
+            sorted(columns - set(COLUMN_ALLOWLIST[table])),
+        )
+
+
+def test_reader_opens_the_snapshot_without_the_lock_file(tmp_path: Path) -> None:
+    src = tmp_path / "jarvise.db"
+    _source(src)
+    dest = tmp_path / "hermes-context"
+    result = write_context_snapshot(source=src, dest_dir=dest, now_ms=50)
+    assert result["ok"] is True
+    lock = dest / "context.db.lock"
+    assert lock.is_file()
+    lock.chmod(0)
+    try:
+        store = SnapshotStore(dest / "context.db")
+        assert store.meta()["schema_version"] == "v1"
+        assert store.snapshot_ts_ms() == 50
+    finally:
+        lock.chmod(0o600)
+
+
+def test_overlapping_snapshot_returns_busy_and_leaves_the_publish_intact(tmp_path: Path) -> None:
+    src = tmp_path / "jarvise.db"
+    _source(src)
+    dest = tmp_path / "hermes-context"
+    first = write_context_snapshot(source=src, dest_dir=dest, now_ms=11, universe_id="paper_core")
+    assert first["ok"] is True
+    published = (dest / "context.db").read_bytes()
+    lock_path = dest / "context.db.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        planted = dest / "context.db.tmp"
+        planted.write_bytes(b"other-run-tmp")
+        second = write_context_snapshot(source=src, dest_dir=dest, now_ms=22)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    assert second == {"ok": False, "error": "snapshot_busy", "paper_only": True}
+    assert planted.read_bytes() == b"other-run-tmp"
+    assert (dest / "context.db").read_bytes() == published
+    planted.unlink()
+    third = write_context_snapshot(source=src, dest_dir=dest, now_ms=33)
+    assert third["ok"] is True
+    seen = sqlite3.connect(dest / "context.db")
+    stamp = seen.execute("SELECT value FROM context_meta WHERE key='snapshot_ts_ms'").fetchone()[0]
+    seen.close()
+    assert stamp == "33"
+
+
+def test_threaded_overlap_keeps_the_first_snapshot_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = tmp_path / "jarvise.db"
+    _source(src)
+    dest = tmp_path / "hermes-context"
+    entered = threading.Event()
+    release = threading.Event()
+    real_copy = snapshot_mod._copy_table
+    calls = {"n": 0}
+
+    def slow_copy(*args: object, **kwargs: object) -> bool:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            entered.set()
+            assert release.wait(5)
+        return real_copy(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(snapshot_mod, "_copy_table", slow_copy)
+    outcome: list[dict[str, object]] = []
+
+    def _run() -> None:
+        outcome.append(write_context_snapshot(source=src, dest_dir=dest, now_ms=70))
+
+    worker = threading.Thread(target=_run)
+    worker.start()
+    assert entered.wait(5)
+    busy = write_context_snapshot(source=src, dest_dir=dest, now_ms=71)
+    release.set()
+    worker.join(5)
+    assert not worker.is_alive()
+    assert busy == {"ok": False, "error": "snapshot_busy", "paper_only": True}
+    assert outcome[0]["ok"] is True
+    assert not (dest / "context.db.tmp").exists()
+    seen = sqlite3.connect(dest / "context.db")
+    names = {row[0] for row in seen.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    stamp = seen.execute("SELECT value FROM context_meta WHERE key='snapshot_ts_ms'").fetchone()[0]
+    seen.close()
+    assert stamp == "70"
+    assert "context_meta" in names
+    assert "market_technicals" in names
+
+
+def test_lock_is_private_and_a_symlink_is_refused(tmp_path: Path) -> None:
+    src = tmp_path / "jarvise.db"
+    _source(src)
+    dest = tmp_path / "hermes-context"
+    old = os.umask(0)
+    try:
+        first = write_context_snapshot(source=src, dest_dir=dest, now_ms=4)
+    finally:
+        os.umask(old)
+    assert first["ok"] is True
+    lock = dest / "context.db.lock"
+    mode = stat.S_IMODE(lock.stat().st_mode)
+    assert mode == 0o600
+    assert mode & 0o077 == 0
+    published = (dest / "context.db").read_bytes()
+    elsewhere = tmp_path / "not-the-lock"
+    elsewhere.write_text("keep", encoding="utf-8")
+    lock.unlink()
+    lock.symlink_to(elsewhere)
+    refused = write_context_snapshot(source=src, dest_dir=dest, now_ms=5)
+    assert refused == {"ok": False, "error": "lock_refused", "paper_only": True}
+    assert elsewhere.read_text(encoding="utf-8") == "keep"
+    assert lock.is_symlink()
+    assert (dest / "context.db").read_bytes() == published
+
+
+def test_snapshot_busy_maps_to_the_running_http_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "jarvise.jobs.run_context_snapshot",
+        lambda: (3, {"ok": False, "error": "snapshot_busy", "paper_only": True}),
+    )
+
+    class _Handler(JobHandler):
+        def __init__(self) -> None:
+            self.command = "POST"
+            self.path = "/jobs/context-snapshot"
+            self.headers: dict[str, str] = {}
+            self.wfile = BytesIO()
+            self._status: int | None = None
+
+        def send_response(self, code: int, message: str | None = None) -> None:
+            self._status = code
+
+        def send_header(self, keyword: str, value: str) -> None:
+            return
+
+        def end_headers(self) -> None:
+            return
+
+    handler = _Handler()
+    monkeypatch.delenv("JARVISE_JOBS_TOKEN", raising=False)
+    handler._dispatch()
+    assert handler._status == 409
+    body = handler.wfile.getvalue()
+    assert b"snapshot_busy" in body
+
+
+def test_single_flight_contract_stays_context_snapshot_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    from jarvise import jobs
+
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    lock = jobs._local_lock("context_snapshot")
+    assert lock.acquire(blocking=False)
+    try:
+        code, body = run_context_snapshot()
+    finally:
+        lock.release()
+    assert code == 3
+    assert body["skipped"] is True
+    assert body["reason"] == "context_snapshot_running"

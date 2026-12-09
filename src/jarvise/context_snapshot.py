@@ -6,14 +6,23 @@ disk, not memory) with an explicit column list. Rows stream with
 ``fetchmany`` straight into that file. Only the latest ``HISTORY_ROWS`` per
 natural key are kept. The temp file is fsynced and renamed onto ``context.db``.
 The live file is never written, and ``Connection.backup`` is not used.
+
+An exclusive non-blocking flock on ``context.db.lock`` beside the output
+covers the whole publish. A second writer fails with ``snapshot_busy`` and
+does not touch the in-flight temp file. The context MCP server never opens
+the lock; the directory is mounted read-only into that container.
 """
 
 from __future__ import annotations
 
+import contextlib
+import errno
+import fcntl
 import os
 import re
 import sqlite3
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -93,6 +102,15 @@ _TABLES: tuple[_TableSpec, ...] = (
 
 SNAPSHOT_TABLES: tuple[str, ...] = tuple(spec.name for spec in _TABLES)
 COLUMN_ALLOWLIST: dict[str, tuple[str, ...]] = {spec.name: spec.columns for spec in _TABLES}
+_LOCK_NAME = "context.db.lock"
+
+
+class _SnapshotBusy(Exception):
+    """Another publisher holds the snapshot lock."""
+
+
+class _LockRefused(Exception):
+    """The lock path is a symlink or cannot be opened without following one."""
 
 
 def _quote(name: str) -> str:
@@ -200,6 +218,42 @@ def _copy_table(
     return True
 
 
+@contextlib.contextmanager
+def _snapshot_lock(lock_path: Path) -> Iterator[None]:
+    """Hold an exclusive non-blocking flock for the whole publish.
+
+    The file is created ``O_CREAT|O_RDWR|O_NOFOLLOW`` and forced to mode
+    ``0600``. A symlink is refused. The descriptor is closed on every path,
+    which releases the lock when this process held it.
+    """
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise _LockRefused from None
+        raise
+    try:
+        os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise _SnapshotBusy from None
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                raise _SnapshotBusy from None
+            raise
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+
+
 def _rollback(conn: sqlite3.Connection | None) -> None:
     if conn is None:
         return
@@ -233,6 +287,27 @@ def write_context_snapshot(
     out_dir.mkdir(parents=True, exist_ok=True)
     tmp = out_dir / "context.db.tmp"
     final = out_dir / "context.db"
+    lock_path = out_dir / _LOCK_NAME
+
+    try:
+        with _snapshot_lock(lock_path):
+            return _publish_snapshot(src_path, out_dir, tmp, final, universe, tf, stamp)
+    except _SnapshotBusy:
+        return {"ok": False, "error": "snapshot_busy", "paper_only": True}
+    except _LockRefused:
+        return {"ok": False, "error": "lock_refused", "paper_only": True}
+
+
+def _publish_snapshot(
+    src_path: Path,
+    out_dir: Path,
+    tmp: Path,
+    final: Path,
+    universe: str,
+    tf: str,
+    stamp: int,
+) -> dict[str, Any]:
+    """Build ``context.db.tmp`` and rename it onto ``context.db``. Caller holds the lock."""
     if tmp.exists():
         tmp.unlink()
 
