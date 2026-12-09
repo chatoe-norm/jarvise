@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Render __JARVISE_JOBS_TOKEN__ from the environment into a temp directory.
-# Does not print the token. Does not render jarvise-live-reconcile.json.
+# Does not print the token. Does not render jarvise-live-reconcile.json
+# or jarvise-news-backfill.json (that file also carries the OpenClaw hook token).
 # Does not edit /opt/jarvise/.env or data/openclaw/openclaw.json.
 # The VPS OpenClaw config still has mcp.servers.jarvise-redis until the owner
 # removes that entry after recreating the container with docker-compose.prod.yml.
@@ -34,8 +35,9 @@ token = os.environ.get("JARVISE_JOBS_TOKEN", "")
 if not token or token == "__JARVISE_JOBS_TOKEN__":
     raise SystemExit("refusing to render without a real token")
 manifest = []
+skip = {"jarvise-live-reconcile.json", "jarvise-news-backfill.json"}
 for path in sorted(src.glob("*.json")):
-    if path.name == "jarvise-live-reconcile.json":
+    if path.name in skip:
         continue
     raw = path.read_text(encoding="utf-8")
     if "jobs:8090" not in raw or "__JARVISE_JOBS_TOKEN__" not in raw:
@@ -48,13 +50,14 @@ for path in sorted(src.glob("*.json")):
     os.chmod(dest, 0o600)
     workflow_id = json.loads(rendered).get("id") or ""
     manifest.append(f"{path.name}\t{workflow_id}")
-live = out / "jarvise-live-reconcile.json"
-if live.exists():
-    raise SystemExit("refusing to leave a rendered live-reconcile workflow")
+for name in ("jarvise-live-reconcile.json", "jarvise-news-backfill.json"):
+    if (out / name).exists():
+        raise SystemExit(f"refusing to leave a rendered {name}")
 (out / "manifest.tsv").write_text("\n".join(manifest) + "\n", encoding="utf-8")
 print(f"rendered {len(manifest)} workflows")
 PY
 echo "Skipped jarvise-live-reconcile.json. Do not import or publish it while live trading is off."
+echo "Skipped jarvise-news-backfill.json. Render it only with infra/docker/render-n8n-news-backfill.sh."
 echo "Import and publish the rendered files, then delete them:"
 while IFS=$'\t' read -r name wid; do
   [[ -z "$name" ]] && continue
