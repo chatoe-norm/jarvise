@@ -397,7 +397,7 @@ _JOBS_MONITOR_IMPORT = "from jarvise_assist.quick_live.monitor import start_quic
 _WATCHDOG_IMPORTS = (
     "from jarvise_assist.quick_live.alerts import _claim, _mark_sent, _release, alert_key",
     "from jarvise_assist.quick_live.settings_inert import inert_int, inert_text, parse_stored_inert",
-    "from jarvise_assist.quick_live.armed import armed_rows, ledger_settings_defaults",
+    "from jarvise_assist.quick_live.armed import armed_rows, ledger_settings_from_valid_overrides",
 )
 
 

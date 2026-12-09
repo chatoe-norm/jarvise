@@ -16,10 +16,10 @@ import pytest
 from tests.quick_live.http_guard import install_socket_guard
 from tests.quick_live.support import connect
 from tests.quick_live.test_feed import _stamp
-from tests.quick_live.test_ledger import WALL, ExchangeBook, _account, _admit
+from tests.quick_live.test_ledger import VENUE, WALL, ExchangeBook, _account, _admit
 
 from jarvise_assist.quick_live.alerts import alert_key
-from jarvise_assist.quick_live.repo import set_inert_override
+from jarvise_assist.quick_live.repo import append_event_in_tx, set_inert_override
 from jarvise_ingest.db import open_db
 from jarvise_obs.metrics import snapshot_for_tests
 from jarvise_web import quick_watchdog as watchdog_mod
@@ -37,7 +37,6 @@ NOW = WALL + 40_000
 MISS_MS = 30_000
 GUARD_KEY = alert_key(GUARD_KIND, "-", "-", 0)
 _ROOT = Path(__file__).resolve().parents[2]
-_CLAIM_MARGIN_S = 2
 
 
 def _ban_key(venue: str) -> str:
@@ -189,7 +188,7 @@ def _clone_account(conn: sqlite3.Connection, venue: str) -> None:
 
 
 def _lease_ms(timeout_s: int = 1) -> int:
-    return (timeout_s + _CLAIM_MARGIN_S) * 1000
+    return watchdog_mod._claim_lease_ms(timeout_s)
 
 
 def _sent(path: Path, now_ms: int, send=None) -> list[str]:
@@ -1064,10 +1063,14 @@ def test_mark_retries_stop_and_do_not_resend_every_poll(
 
     monkeypatch.setattr(watchdog_mod, "_mark_sent", broken)
     caplog.set_level(logging.WARNING, logger="jarvise_web.quick_watchdog")
+    window = 5 * 60_000
     for step in range(6):
         _sent(path, NOW + step * lease, send=send)
+    assert sends["n"] == 1
+    assert _sent(path, NOW + window - 1, send=send) == []
+    assert sends["n"] == 1
+    _sent(path, NOW + window, send=send)
     assert sends["n"] == 2
-    assert marks["n"] == 6
     gave_up = [rec.message for rec in caplog.records if "gave up" in rec.message]
     assert len(gave_up) == 1
 
@@ -1375,7 +1378,11 @@ def test_default_send_uses_the_alert_timeout(tmp_path: Path, monkeypatch: pytest
     monkeypatch.setattr(watchdog_mod, "send_message", fake)
     assert poll_once(path, now_ms=NOW) == 1
     assert "guard หยุดทำงาน" in str(seen["text"])
-    assert seen["timeout"] == 4.0
+    timeout = seen["timeout"]
+    assert isinstance(timeout, watchdog_mod.httpx.Timeout)
+    phases = (timeout.connect, timeout.read, timeout.write, timeout.pool)
+    assert phases == watchdog_mod._send_phase_seconds(4)
+    assert watchdog_mod._claim_lease_ms(4) >= int(sum(phases) * 1000) + 2_000
 
 
 def test_guard_value_error_keeps_the_rate_alert_and_caps_the_crash_wait(
@@ -1573,6 +1580,405 @@ print("CTOR_OK")
     assert proc.returncode == 0, proc.stderr
     assert "PATH_IMPORT_OK" in proc.stdout
     assert "CTOR_OK" in proc.stdout
+
+
+def test_quiet_poll_retries_the_mark_and_clears_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, conn, _fp = _prepare(tmp_path, "quiet-mark.db", armed=True)
+    _beat(conn, NOW - 35_001)
+    conn.close()
+    real = watchdog_mod._mark_sent
+    calls = {"n": 0}
+
+    def flaky(*args: object, **kwargs: object) -> None:
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise sqlite3.OperationalError("disk")
+        real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(watchdog_mod, "_mark_sent", flaky)
+    assert len(_sent(path, NOW)) == 1
+    assert watchdog_mod._PENDING_MARKS
+    fresh = sqlite3.connect(path)
+    _beat(fresh, NOW)
+    fresh.close()
+    assert _sent(path, NOW + 1_000) == []
+    assert calls["n"] == 2
+    assert watchdog_mod._PENDING_MARKS
+    assert _sent(path, NOW + 2_000) == []
+    assert calls["n"] == 3
+    marked = _alert(path, GUARD_KEY)
+    assert marked is not None
+    assert marked["last_sent_ms"] is not None
+    assert watchdog_mod._PENDING_MARKS == {}
+    assert watchdog_mod._ACCEPTED_AT == {}
+
+
+@pytest.mark.parametrize("timeout_s", [1, 3, 4, 15])
+def test_claim_lease_covers_every_send_phase(timeout_s: int) -> None:
+    phases = watchdog_mod._send_phase_seconds(timeout_s)
+    assert len(phases) == 4
+    assert all(phase >= 1.0 for phase in phases)
+    if timeout_s >= 4:
+        assert sum(phases) == float(timeout_s)
+    else:
+        assert phases == (1.0, 1.0, 1.0, 1.0)
+    assert watchdog_mod._claim_lease_ms(timeout_s) >= int(sum(phases) * 1000) + 2_000
+
+
+def test_in_flight_send_allows_a_claim_only_after_the_lease(tmp_path: Path) -> None:
+    """Before the lease a second process does not claim. After it, it may."""
+    path, conn, _fp = _prepare(tmp_path, "lease-edge.db", armed=True)
+    assert set_inert_override(conn, "quick_alert_send_timeout_s", 3, WALL).ok
+    _beat(conn, NOW - 35_001)
+    conn.close()
+    lease = _lease_ms(3)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def send(text: str) -> int:
+        del text
+        entered.set()
+        assert release.wait(timeout=2)
+        return 1
+
+    worker = threading.Thread(target=lambda: poll_once(path, now_ms=NOW, send=send, clock=lambda: NOW))
+    worker.start()
+    assert entered.wait(timeout=2)
+    assert _sent(path, NOW + lease - 1) == []
+    second = _sent(path, NOW + lease)
+    release.set()
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+    assert len(second) == 1
+
+
+def test_claim_clock_is_read_after_the_write_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The claim clock is read after BEGIN IMMEDIATE returns.
+
+    Another connection holds the write lock. Releasing it during that BEGIN
+    moves the clock. The claim row is read while the send is still open,
+    before the sent-mark clears it. A clock read taken before the lock would
+    still show the old time.
+    """
+    path, conn, _fp = _prepare(tmp_path, "lock-clock.db", armed=True)
+    _beat(conn, NOW - 35_001)
+    conn.close()
+    holder = sqlite3.connect(path, check_same_thread=False)
+    holder.execute("BEGIN IMMEDIATE")
+    state = {"now": NOW}
+    entered = threading.Event()
+    release_send = threading.Event()
+
+    def clock() -> int:
+        return state["now"]
+
+    def send(_text: str) -> int:
+        entered.set()
+        assert release_send.wait(timeout=2)
+        return 1
+
+    class _Writer:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, params: object = ()) -> sqlite3.Cursor:
+            if isinstance(sql, str) and "BEGIN IMMEDIATE" in sql:
+
+                def release() -> None:
+                    state["now"] = NOW + 8_000
+                    if holder.in_transaction:
+                        holder.commit()
+
+                threading.Thread(target=release, daemon=True).start()
+            return self._inner.execute(sql, params)
+
+        def commit(self) -> None:
+            self._inner.commit()
+
+        def rollback(self) -> None:
+            self._inner.rollback()
+
+        def close(self) -> None:
+            self._inner.close()
+
+    real_open = watchdog_mod._open_writer
+
+    def open_writer(db_path: Path, busy_ms: int) -> _Writer:
+        return _Writer(real_open(db_path, busy_ms))
+
+    monkeypatch.setattr(watchdog_mod, "_open_writer", open_writer)
+    worker = threading.Thread(
+        target=lambda: poll_once(path, now_ms=NOW, send=send, clock=clock),
+        daemon=True,
+    )
+    try:
+        worker.start()
+        assert entered.wait(timeout=2)
+        row = _alert(path, GUARD_KEY)
+        assert row is not None
+        assert row["claim_ms"] == NOW + 8_000
+    finally:
+        release_send.set()
+        worker.join(timeout=2)
+        if holder.in_transaction:
+            holder.commit()
+        holder.close()
+    assert not worker.is_alive()
+
+
+def test_future_dedup_cleanup_does_not_erase_a_concurrent_claim(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "cas.db", armed=False)
+    future = NOW + 120_000
+    conn.execute(
+        """
+        INSERT INTO assist_quick_alert_state (alert_key, claim_ms, last_sent_ms, last_kind)
+        VALUES (?, ?, NULL, ?)
+        """,
+        (GUARD_KEY, future, GUARD_KIND),
+    )
+    conn.commit()
+    conn.close()
+    valid = NOW
+    raced = {"done": False}
+
+    class _Proxy:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._conn = inner
+
+        def execute(self, sql: str, params: object = ()) -> sqlite3.Cursor:
+            if "UPDATE assist_quick_alert_state" in sql and not raced["done"]:
+                raced["done"] = True
+                self._conn.commit()
+                other = sqlite3.connect(path)
+                other.execute(
+                    """
+                    UPDATE assist_quick_alert_state
+                    SET claim_ms=?, last_sent_ms=?
+                    WHERE alert_key=?
+                    """,
+                    (valid, valid, GUARD_KEY),
+                )
+                other.commit()
+                other.close()
+            return self._conn.execute(sql, params)
+
+        def commit(self) -> None:
+            self._conn.commit()
+
+        def rollback(self) -> None:
+            self._conn.rollback()
+
+    writer = sqlite3.connect(path)
+    writer.row_factory = sqlite3.Row
+    watchdog_mod._normalize_future_dedup(_Proxy(writer), [GUARD_KEY], NOW, 60_000)  # type: ignore[arg-type]
+    writer.close()
+    row = _alert(path, GUARD_KEY)
+    assert raced["done"]
+    assert row is not None
+    assert row["claim_ms"] == valid
+    assert row["last_sent_ms"] == valid
+
+
+def test_dedup_stamp_inside_heartbeat_skew_does_not_mute_past_the_lease(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "skew-dedup.db", armed=True)
+    _beat(conn, NOW - 35_001)
+    ahead = NOW + 30_000
+    lease = _lease_ms(3)
+    assert lease < 30_000 < max(MISS_MS, 60_000)
+    foreign = alert_key("rate_ban", "-", "demo", 0)
+    conn.execute(
+        """
+        INSERT INTO assist_quick_alert_state (alert_key, claim_ms, last_sent_ms, last_kind)
+        VALUES (?, ?, ?, ?)
+        """,
+        (GUARD_KEY, ahead, ahead, GUARD_KIND),
+    )
+    conn.execute(
+        """
+        INSERT INTO assist_quick_alert_state (alert_key, claim_ms, last_sent_ms, last_kind)
+        VALUES (?, ?, ?, ?)
+        """,
+        (foreign, ahead, ahead, "rate_ban"),
+    )
+    conn.commit()
+    conn.close()
+    sent = _sent(path, NOW)
+    assert len(sent) == 1
+    assert "guard หยุดทำงาน" in sent[0]
+    kept = _alert(path, foreign)
+    assert kept is not None
+    assert kept["claim_ms"] == ahead
+    assert kept["last_sent_ms"] == ahead
+
+
+def test_dedup_stamp_inside_the_send_lease_still_blocks(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "lease-keep.db", armed=True)
+    assert set_inert_override(conn, "quick_alert_send_timeout_s", 3, WALL).ok
+    _beat(conn, NOW - 35_001)
+    claim = NOW + 1_000
+    assert claim - NOW < _lease_ms(3)
+    conn.execute(
+        """
+        INSERT INTO assist_quick_alert_state (alert_key, claim_ms, last_sent_ms, last_kind)
+        VALUES (?, ?, NULL, ?)
+        """,
+        (GUARD_KEY, claim, GUARD_KIND),
+    )
+    conn.commit()
+    conn.close()
+    assert _sent(path, NOW) == []
+    row = _alert(path, GUARD_KEY)
+    assert row is not None
+    assert row["claim_ms"] == claim
+
+
+def _finish_flat_episode(conn: sqlite3.Connection) -> None:
+    """Close intent-1's flat episode so an expired plan leaves the armed set.
+
+    A flat plan with no ``losses_complete`` stays in read-back. The default
+    900s TTL still keeps this plan planned at 120s. A kept 60s override does not.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    append_event_in_tx(
+        conn,
+        kind="generation_flat",
+        now_ms=WALL,
+        venue=VENUE,
+        symbol="BTCUSDT",
+        intent_id="intent-1",
+        detail={"op": "losses_complete"},
+    )
+    conn.commit()
+
+
+def test_valid_ttl_survives_a_malformed_unrelated_override(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "ttl-keep.db", armed=True)
+    _finish_flat_episode(conn)
+    # Plan rows are immutable. Age is the poll clock minus the admit wall.
+    poll_at = WALL + 120_000
+    assert set_inert_override(conn, "quick_ledger_plan_no_attempt_ttl_s", 60, WALL).ok
+    _raw_setting(conn, "quick_db_busy_ms", "nope")
+    _beat(conn, poll_at - 35_001)
+    conn.close()
+    assert _sent(path, poll_at) == []
+
+
+def test_both_bad_overrides_stay_indeterminate(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "ttl-both.db", armed=True)
+    poll_at = WALL + 1_000_000
+    _raw_setting(conn, "quick_ledger_plan_no_attempt_ttl_s", "nope")
+    _raw_setting(conn, "quick_db_busy_ms", "nope")
+    _beat(conn, poll_at - 35_001)
+    conn.close()
+    sent = _sent(path, poll_at)
+    assert len(sent) == 1
+    assert "Quick" in sent[0]
+    assert "BTCUSDT" not in sent[0]
+
+
+class _FakeTimer:
+    pending: list[_FakeTimer] = []
+
+    def __init__(
+        self,
+        interval: float,
+        function: object,
+        args: object = None,
+        kwargs: object = None,
+    ) -> None:
+        self.interval = float(interval)
+        self.function = function
+        self.args = tuple(args or ())
+        self.kwargs = dict(kwargs or {})
+        self.daemon = False
+        self.cancelled = False
+        self.fired = False
+        _FakeTimer.pending.append(self)
+
+    def start(self) -> None:
+        return None
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+
+def _fire_start_timers() -> None:
+    while True:
+        nxt = next((item for item in _FakeTimer.pending if not item.cancelled and not item.fired), None)
+        if nxt is None:
+            return
+        nxt.fired = True
+        nxt.function(*nxt.args, **nxt.kwargs)  # type: ignore[operator]
+
+
+def test_start_retries_after_thread_start_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path, conn, _fp = _prepare(tmp_path, "retry-thread.db", armed=False)
+    conn.close()
+    _FakeTimer.pending.clear()
+    monkeypatch.setattr(watchdog_mod.threading, "Timer", _FakeTimer)
+    started = {"n": 0}
+    real = threading.Thread.start
+
+    def start(self: threading.Thread) -> None:
+        if getattr(self, "name", "") == "quick-watchdog":
+            started["n"] += 1
+            if started["n"] == 1:
+                raise RuntimeError("thread limit")
+        real(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    assert (
+        start_quick_watchdog(
+            force=True,
+            db_path=path,
+            clock=lambda: NOW,
+            wait=lambda _seconds: True,
+            send=lambda _text: 1,
+        )
+        is None
+    )
+    assert [item.interval for item in _FakeTimer.pending] == [5.0]
+    _fire_start_timers()
+    dog = watchdog_mod._CURRENT
+    assert dog is not None and dog.thread is not None
+    dog.thread.join(timeout=1)
+    assert started["n"] == 2
+    assert not any(item.cancelled is False and item.fired is False for item in _FakeTimer.pending)
+
+
+def test_start_gives_up_after_the_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _FakeTimer.pending.clear()
+    monkeypatch.setattr(watchdog_mod.threading, "Timer", _FakeTimer)
+    real = threading.Thread.start
+
+    def start(self: threading.Thread) -> None:
+        if getattr(self, "name", "") == "quick-watchdog":
+            raise RuntimeError("thread limit")
+        real(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    caplog.set_level(logging.CRITICAL, logger="jarvise_web.quick_watchdog")
+    assert (
+        start_quick_watchdog(
+            force=True,
+            db_path=tmp_path / "give-up.db",
+            clock=lambda: NOW,
+            wait=lambda _seconds: True,
+            send=lambda _text: 1,
+        )
+        is None
+    )
+    _fire_start_timers()
+    delays = [item.interval for item in _FakeTimer.pending]
+    assert delays == [5.0, 10.0, 20.0, 40.0, 60.0, 60.0, 60.0, 60.0, 60.0]
+    critical = [rec for rec in caplog.records if rec.levelno >= logging.CRITICAL]
+    assert len(critical) == 1
+    assert "gave up" in critical[0].message
+    assert not any(not item.cancelled and not item.fired for item in _FakeTimer.pending)
 
 
 def test_runbook_rows_are_present() -> None:
