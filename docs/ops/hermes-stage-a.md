@@ -17,11 +17,11 @@ Status: **implementation only**. Production OpenClaw remains the digest producer
 | Gateway command | `gateway run` (empty image `Cmd` would fall through to chat) |
 | Plugin | Vendored `config/hermes/plugins/mcp-serve/` = official-plugins commit `80025332933bf84fb3c7b68f369d9fe59a771e98` (`mcp-serve` 1.0.1). Init restores from the read-only vendor when the **tree hash** differs; probes run as uid `hermes`; no install from floating `main`. |
 | MCP mode | `hermes mcp-serve --tools-only` (no conversation bridge, no `messages_send`, no `permissions_*`) |
-| HTTP `/v1/runs` toolsets | `web` only (`skills` removed — `skill_manage` is a persistent write path). MCP may still list `skill_view` / `skills_list`. |
+| HTTP `/v1/runs` toolsets | `web` and `mcp-jarvise-context` (`skills` removed — `skill_manage` is a persistent write path). CLI stays `web` plus `no_mcp`. MCP may still list `skill_view` / `skills_list`. |
 
 `HERMES_PROVIDER` and `HERMES_MODEL` have no silent default. Empty values make `/ingest` return `503 provider_unconfigured`. `fallback_providers: []` in the template. Do not use `openrouter/openrouter/auto`. Hermes takes its provider credential from the host variable `JARVISE_HERMES_OPENROUTER_KEY`, which compose injects as `OPENROUTER_API_KEY` inside the `hermes` container only. Jobs and OpenClaw keep the shared `OPENROUTER_API_KEY`. The Hermes key does not fall back to that shared key, and it is not `JARVISE_HERMES_API_KEY` (the adapter↔gateway password). The owner caps the Hermes key on the OpenRouter account (intended cap $50). That cap is not a Jarvise runtime constant.
 
-**Config seeding:** a missing `data/hermes/gateway/config.yaml` is copied from `config/hermes/config.yaml.template` by `infra/docker/init-hermes-plugins.sh`, and again by the image `stage2-hook.sh` `seed_one` only when the file is still missing. An existing file is not replaced from the template on deploy or on container start. `infra/docker/hermes_config_toolsets.py` then validates it: strip only an exact list item `skills` under `platform_toolsets.api_server` / `cli`, then require each set to be exactly `{web}`. Prefers `yaml.safe_load` when PyYAML is present (CI); the pinned Hermes image has no PyYAML, so a structural subset parser handles block/flow lists for those two keys only — it does **not** refuse merely because an unrelated nested `skills:` key exists, and it is not the old text-regex check. Unsafe toolsets (`terminal`, `file`, `skill_manage`, …) refuse start without rewriting. When already valid, the file bytes are left unchanged so model/provider/credential keys are stable. The image may still rewrite the file for a schema migration (`_config_version`). That migration is not a template render. The dashboard slot is compose env `HERMES_DASHBOARD`, not a key in this file. See [Hermes Desktop และค่าที่อยู่ถาวร](#hermes-desktop-และค่าที่อยู่ถาวร).
+**Config seeding:** a missing `data/hermes/gateway/config.yaml` is copied from `config/hermes/config.yaml.template` by `infra/docker/init-hermes-plugins.sh`, and again by the image `stage2-hook.sh` `seed_one` only when the file is still missing. An existing file is not replaced from the template on deploy or on container start. `infra/docker/hermes_config_toolsets.py` then validates it: strip only an exact list item `skills` under `platform_toolsets.api_server` / `cli`, then require `web` in each set. `api_server` may be `{web}` or `{web, mcp-jarvise-context}`. `cli` may be `{web}` or `{web, no_mcp}`. An already-seeded `{web}` file still starts. Prefers `yaml.safe_load` when PyYAML is present (CI); the pinned Hermes image has no PyYAML, so a structural subset parser handles block/flow lists for those two keys only — it does **not** refuse merely because an unrelated nested `skills:` key exists, and it is not the old text-regex check. Unsafe toolsets (`terminal`, `file`, `skill_manage`, …) refuse start without rewriting. When already valid, the file bytes are left unchanged so model/provider/credential keys are stable. The image may still rewrite the file for a schema migration (`_config_version`). That migration is not a template render. The dashboard slot is compose env `HERMES_DASHBOARD`, not a key in this file. See [Hermes Desktop และค่าที่อยู่ถาวร](#hermes-desktop-และค่าที่อยู่ถาวร).
 
 ## Network shape (R1)
 
@@ -33,6 +33,10 @@ Status: **implementation only**. Production OpenClaw remains the digest producer
 | `hermes_dashboard` | yes (IPv6 off) | `hermes`, `hermes-dashboard-proxy` |
 | `hermes_publish` | **no** (masquerade off, IPv6 off) | `hermes-dashboard-proxy` only |
 | `hermes_egress` | **no** (sole public Hermes route) | `hermes-egress` only |
+| `rag_ro` | yes (IPv6 off) | `qdrant`, `jarvise-context-mcp` |
+| `hermes_tools` | yes (IPv6 off) | `hermes`, `jarvise-context-mcp` |
+
+`qdrant` stays on `jarvise_net` and `openclaw_net` and also joins `rag_ro`. `hermes` joins `hermes_tools` and stays off `rag_ro`. `jarvise-context-mcp` is only on `rag_ro` and `hermes_tools`. It is not on `hermes_net`, `hermes_egress`, `jarvise_net`, or `openclaw_net`, so it has no path to the egress proxy, Redis, jobs, web, or the live ledger. No host port is published for it.
 
 `HTTPS_PROXY` / `ALL_PROXY` point at `hermes-egress:8899` as a convenience. The control is the internal networks: gateway has no default route; only `hermes-egress` attaches to `hermes_egress`. Docker does not install a host port for an internal-only container, so the dashboard host bind is on `hermes-dashboard-proxy`, not on `hermes`.
 
@@ -66,7 +70,7 @@ Completed runs without `runtime.provider` and `runtime.model` fail closed (`prov
 | Canonical `data/openclaw/workspace-ingest/digests` | Still OpenClaw; Hermes has no mount |
 | Messaging / Telegram / Discord | Disabled |
 | Approvals / shell / terminal / file / orders | Disabled in template + MCP `--tools-only` |
-| Qdrant / jobs / web / Redis / ledger | No network path (internal Hermes nets only) |
+| Qdrant / jobs / web / Redis / ledger | Hermes still has no path to jobs, web, Redis, or the ledger, and no direct path to Qdrant. `jarvise-context-mcp` reads the snapshot and the doctrine collection only |
 | Hermes dashboard (Desktop remote gateway) | `hermes-dashboard-proxy` publishes `${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}` only. Basic auth required. `hermes` publishes no host port |
 | Host port 8642 | Not published (LearningYard owns `127.0.0.1:8642`) |
 | Cursor MCP | Opt-in SSH stdio example only (`scripts/hermes-mcp-stdio.ps1`) |
@@ -79,7 +83,8 @@ Completed runs without `runtime.provider` and `runtime.model` fail closed (`prov
 | hermes-ingest | 256m | 0.25 | 64 |
 | hermes-egress | 128m | 0.25 | 64 |
 | hermes-dashboard-proxy | 128m | 0.25 | 64 |
-| **sum** | **3584m** | **2.25** | — |
+| jarvise-context-mcp | 768m | 0.5 | 128 |
+| **sum** | **4352m** | **2.75** | — |
 
 `hermes-dashboard-proxy` uses those three figures as defaults (`HERMES_DASHBOARD_PROXY_MEM_LIMIT`, `HERMES_DASHBOARD_PROXY_CPUS`, `HERMES_DASHBOARD_PROXY_PIDS_LIMIT`). The other rows are fixed compose values. Each accepted dashboard connection uses 2 threads (handler + one pipe thread); `HERMES_DASHBOARD_PROXY_MAX_CONNS` defaults to 16 so the workers fit under the pids default. Raise `HERMES_DASHBOARD_PROXY_PIDS_LIMIT` together with `HERMES_DASHBOARD_PROXY_MAX_CONNS`. `PIDS_LIMIT` must be at least `2 * MAX_CONNS + 8` (accept thread, health probe, and handlers that are still finishing after they release a slot). If the cgroup pids limit is a number below that but at least 5 (init, the accept thread, one handler, one pipe thread, and the health probe), the process lowers effective max conns to `(limit - 8) // 2`, or to 1 when that quotient is below 1, and writes one stderr line. A numeric limit below 5 logs one line and refuses to start, so it does not admit a connection that cannot start the pipe thread. `max` or an unreadable limit leaves max conns unchanged. The proxy healthcheck goes through the proxy, so it needs one free connection slot. While all `MAX_CONNS` slots are busy, the probe may be refused and the container flaps unhealthy. That is not a fault of the dashboard.
 
@@ -745,4 +750,40 @@ Order:
 
 ## Deploy ownership note
 
-`vps-deploy.sh` chowns all of `data/` to `JARVISE_UID`, then re-chowns **only** `data/hermes/gateway` to `HERMES_UID` (10000). Adapter and pilot digests stay on `JARVISE_UID`. Canonical Stage C publication must keep the adapter on `JARVISE_UID` against the existing digest directory without rewriting historical file ownership/mtimes.
+`vps-deploy.sh` chowns all of `data/` to `JARVISE_UID`, then re-chowns **only** `data/hermes/gateway` to `HERMES_UID` (10000). Adapter and pilot digests stay on `JARVISE_UID`. `data/hermes-context` is created by deploy and chowned to `JARVISE_UID` (the `find` skips only the directory named `hermes`). Jobs writes `context.db` as that uid. `jarvise-context-mcp` is the worker image user (`JARVISE_UID`, default 1000), not `HERMES_UID`, and mounts the directory read-only. Deploy does not pass `--profile hermes`. Canonical Stage C publication must keep the adapter on `JARVISE_UID` against the existing digest directory without rewriting historical file ownership/mtimes.
+
+## Context MCP (schema v1)
+
+`jarvise-context-mcp` is a read-only FastMCP streamable-HTTP server on `http://jarvise-context-mcp:8095/mcp`. Every result is schema version `v1` and carries `schema_version`, `as_of`, `snapshot_ts`, `source`, and `stale`. `stale` is true when `context.db` is older than 45 minutes. Tools: `universe_active`, `market_snapshot`, `market_safety_state`, `derivatives_context`, `macro_context`, `doctrine_search`, `recent_digests`. Each result is capped at 25 rows and 6000 compact-JSON characters. Lists page with `next_cursor`. Doctrine and digest text is untrusted and each chunk includes `source` and `date`. `market_safety_state` returns flags and levels (`spread_bps`, `book_age_min`) only. The server logs one stdout JSON line per call (`tool`, `args`, `latency_ms`, `rows`, `auth`) and does not log the bearer or the `Authorization` header. A missing or wrong bearer is HTTP 401. `/healthz` stays open so the probe does not carry the token. The in-process rate limit is 60 calls per tool per minute.
+
+`POST /jobs/context-snapshot` (n8n file `infra/n8n/workflows/jarvise-context-snapshot.json`, every 15 minutes, not imported) copies allowlisted tables with the SQLite online backup API to `data/hermes-context/context.db.tmp`, fsyncs, and renames onto `context.db`. The server opens that file with `mode=ro&immutable=1`.
+
+### Hermes MCP client keys
+
+Verified by reading hermes-agent commit `8fc0374447313e276f6b9a2764bfc750190c966a` (the pin in `infra/docker/Dockerfile.hermes`, tag `v0.23.4`). Source: `https://github.com/NousResearch/hermes-agent/commit/8fc0374447313e276f6b9a2764bfc750190c966a`.
+
+`hermes_cli/config_defaults.py` `DEFAULT_CONFIG` at that commit does **not** contain `mcp_servers` or `platform_toolsets`. The loader still reads user config keys that are absent from `DEFAULT_CONFIG`:
+
+| Key | Role | Source in that commit |
+| --- | --- | --- |
+| `mcp_servers.<name>.url` | HTTP endpoint | `cli-config.yaml.example`, `tools/mcp_tool_config.py` |
+| `mcp_servers.<name>.headers` | Request headers. Value `Bearer ${JARVISE_CONTEXT_MCP_TOKEN}` | same example; `_ENV_VAR_PATTERN` and `_interpolate_env_vars` in `tools/mcp_tool_config.py` |
+| `mcp_servers.<name>.tools.include` | Tool whitelist. An empty list registers nothing | `tools/mcp_tool_registration.py` `_make_tool_filter` |
+| `mcp_servers.<name>.enabled` | Absent or null means on | `tools/mcp_tool_common.py` `mcp_server_enabled` |
+| `mcp_servers.<name>.sampling.enabled` | `false` stops the server from asking Hermes to sample | `cli-config.yaml.example` |
+| toolset name `mcp-<server name>` | `jarvise-context` registers as `mcp-jarvise-context` | `tools/mcp_tool_registration.py` |
+| `no_mcp` | Sentinel so a platform that does not name an MCP server does not inherit every enabled server | `hermes_cli/tools_config.py` `_merge_mcp_servers` |
+
+`${VAR}` is filled from the container environment (`agent.secret_scope.get_secret` reads `os.environ` for a single profile). An unset reference stays literal, and the remote loader then refuses the server. Compose therefore forwards `JARVISE_CONTEXT_MCP_TOKEN` into `hermes`. The template never contains a literal token.
+
+### Qdrant read key (v1.19.1)
+
+The compose image is `qdrant/qdrant:v1.19.1`. That version can scope a JWT to one collection. It is not turned on in compose: jobs, web, and OpenClaw connect with no API key, and setting `QDRANT__SERVICE__API_KEY` would lock them out. The owner signs the token. Do not generate or commit a key.
+
+Evidence:
+
+- `https://github.com/qdrant/qdrant/blob/v1.19.1/src/settings.rs` has `read_only_api_key` and `jwt_rbac`. A static `read_only_api_key` is global read, not one collection.
+- `https://github.com/qdrant/qdrant/blob/v1.19.1/tests/consensus_tests/auth_tests/test_jwt_access.py` encodes `{"access": [{"collection": COLL_NAME, "access": "r"}]}`.
+- Current guide `https://qdrant.tech/documentation/security/` (fetched 2026-12-09): set `QDRANT__SERVICE__API_KEY` and `QDRANT__SERVICE__JWT_RBAC=true`, sign HS256 with the admin key, and send the token in the `api-key` header.
+
+This repo has one Qdrant collection, `jarvise_doctrine` (`src/jarvise/rag.py`). Digests are files, not a collection. The owner JWT should be `{"access":[{"collection":"jarvise_doctrine","access":"r"}]}` and the value goes in `QDRANT_READ_ONLY_API_KEY`. The context server sends that value as `api-key`. An empty key makes `doctrine_search` fail closed. The MiniLM encoder is loaded with `local_files_only=True`. This container has no egress and no Hugging Face cache mount, so a missing local model returns `encoder_unavailable`.

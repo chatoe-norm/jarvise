@@ -82,7 +82,8 @@ def test_hermes_image_pin_gateway_run_and_isolation() -> None:
     assert f"FROM {HERMES_BASE_PIN}" in dockerfile
     assert 'command: ["gateway", "run"]' in hermes
     assert "hermes-entrypoint.sh" in hermes
-    assert _networks(hermes) == {"hermes_net", "hermes_api", "hermes_dashboard"}
+    assert _networks(hermes) == {"hermes_net", "hermes_api", "hermes_dashboard", "hermes_tools"}
+    assert "rag_ro" not in _networks(hermes)
     assert "hermes_egress" not in _networks(hermes)
     assert "hermes_publish" not in _networks(hermes)
     assert "jarvise_net" not in _networks(hermes)
@@ -104,7 +105,7 @@ def test_hermes_image_pin_gateway_run_and_isolation() -> None:
     assert "openclaw_net" in n8n
     assert "8642" not in PROD.read_text(encoding="utf-8")
 
-    for name in ("hermes_net", "hermes_api", "hermes_ingress", "hermes_dashboard"):
+    for name in ("hermes_net", "hermes_api", "hermes_ingress", "hermes_dashboard", "hermes_tools", "rag_ro"):
         block = _network_block(text, name)
         assert "internal: true" in block
         assert "enable_ipv6: false" in block
@@ -115,6 +116,50 @@ def test_hermes_image_pin_gateway_run_and_isolation() -> None:
     assert "internal: true" not in publish_net
     assert "enable_ipv6: false" in publish_net
     assert 'com.docker.network.bridge.enable_ip_masquerade: "false"' in publish_net
+
+
+def test_context_mcp_cannot_reach_redis_jobs_web_or_the_ledger() -> None:
+    text = COMPOSE.read_text(encoding="utf-8")
+    server = _service_block(text, "jarvise-context-mcp")
+    nets = _networks(server)
+    assert nets == {"rag_ro", "hermes_tools"}
+    for forbidden in ("hermes_net", "hermes_egress", "hermes_publish", "jarvise_net", "openclaw_net"):
+        assert forbidden not in nets
+    assert "profiles: [hermes]" in server
+    assert "entrypoint: []" in server
+    assert 'command: ["python", "-m", "jarvise_context_mcp"]' in server
+    assert "read_only: true" in server
+    assert "cap_drop: [ALL]" in server
+    assert "no-new-privileges:true" in server
+    assert "mem_limit: 768m" in server
+    assert "cpus: 0.5" in server
+    assert "pids_limit: 128" in server
+    assert "ports:" not in server
+    assert "/var/run/docker.sock" not in server
+    assert "privileged:" not in server
+    assert "JARVISE_LIVE_TRADING" not in server
+    assert "REDIS_URL" not in server
+    assert "BINANCE_" not in server
+    assert "TELEGRAM_" not in server
+    assert "JARVISE_CONTEXT_MCP_TOKEN=${JARVISE_CONTEXT_MCP_TOKEN:-}" in server
+    assert "QDRANT_READ_ONLY_API_KEY=${QDRANT_READ_ONLY_API_KEY:-}" in server
+    assert "./data/hermes-context:/app/data/hermes-context:ro" in server
+    assert "./data/openclaw/workspace-ingest/digests:/digests:ro" in server
+    assert 'user: "${JARVISE_UID:-1000}:${JARVISE_GID:-1000}"' in server
+
+    hermes = _networks(_service_block(text, "hermes"))
+    assert "hermes_tools" in hermes
+    assert "rag_ro" not in hermes
+    qdrant = _networks(_service_block(text, "qdrant"))
+    assert "rag_ro" in qdrant
+    assert "hermes_tools" not in qdrant
+    for name in ("redis", "jobs", "web"):
+        other = _networks(_service_block(text, name))
+        assert "rag_ro" not in other
+        assert "hermes_tools" not in other
+    deploy = DEPLOY.read_text(encoding="utf-8")
+    assert "--profile hermes" not in deploy
+    assert "data/hermes-context" in deploy
 
 
 def test_openclaw_still_default_and_isolated() -> None:
@@ -268,6 +313,8 @@ def test_vendored_mcp_serve_pin_and_init() -> None:
     assert 'default: ""' in tmpl
     assert "- skills" not in tmpl
     assert "- web" in tmpl
+    assert "- mcp-jarvise-context" in tmpl
+    assert "Bearer ${JARVISE_CONTEXT_MCP_TOKEN}" in tmpl
     jobs = _service_block(COMPOSE.read_text(encoding="utf-8"), "jobs")
     assert "JARVISE_DIGEST_PRODUCER" in jobs
     deploy = DEPLOY.read_text(encoding="utf-8")

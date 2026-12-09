@@ -76,7 +76,7 @@ COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.prod.yml)
 # are made readable by it and nobody else. Co-tenant stacks under /opt/t4trip* are untouched.
 "${COMPOSE[@]}" stop jobs web >/dev/null 2>&1 || true
 mkdir -p data/analytics data/openclaw data/nlm data/.cache secrets
-mkdir -p data/hermes/gateway data/hermes/adapter data/hermes/pilot-digests
+mkdir -p data/hermes/gateway data/hermes/adapter data/hermes/pilot-digests data/hermes-context
 # Exclude data/hermes/gateway from the recursive Jarvise chown so a running Hermes
 # state directory is not briefly owned by JARVISE_UID mid-redeploy (P3-5).
 # Do not stop jobs/web/trading services for this research-only path.
@@ -87,7 +87,7 @@ if command -v find >/dev/null 2>&1; then
   mkdir -p data/hermes
   find data/hermes -mindepth 1 -maxdepth 1 ! -name gateway -exec chown -R "$uid:$gid" {} +
 else
-  chown -R "$uid:$gid" data/analytics data/openclaw data/nlm data/.cache 2>/dev/null || true
+  chown -R "$uid:$gid" data/analytics data/openclaw data/nlm data/.cache data/hermes-context 2>/dev/null || true
   chown -R "$uid:$gid" data/hermes/adapter data/hermes/pilot-digests
 fi
 if [[ ! -f data/hermes/gateway/config.yaml ]]; then

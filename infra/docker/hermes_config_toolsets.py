@@ -20,6 +20,14 @@ from pathlib import Path
 from typing import Any
 
 ALLOWED_TOOLSETS = frozenset({"web"})
+# api_server may stay {web} (already-seeded configs) or add the context MCP toolset.
+# cli may stay {web} or add no_mcp, the Hermes sentinel that keeps an enabled MCP
+# server off a platform list that did not name it.
+CONTEXT_TOOLSET = "mcp-jarvise-context"
+_PLATFORM_ALLOWED = {
+    "api_server": frozenset({"web", CONTEXT_TOOLSET}),
+    "cli": frozenset({"web", "no_mcp"}),
+}
 MANAGED_KEYS = ("api_server", "cli")
 
 _HAS_YAML = False
@@ -29,6 +37,13 @@ try:
     _HAS_YAML = True
 except ImportError:
     yaml = None  # type: ignore[assignment]
+
+
+def _toolset_names_ok(key: str, names: set[str]) -> bool:
+    allowed = _PLATFORM_ALLOWED.get(key)
+    if allowed is None:
+        return False
+    return ALLOWED_TOOLSETS <= names and names <= allowed
 
 
 def _as_list(value: Any) -> list[Any] | None:
@@ -53,7 +68,7 @@ def _require_toolsets(platform: dict[str, Any]) -> tuple[dict[str, list[Any]], b
         if cleaned != items:
             changed = True
         names = {str(x) for x in cleaned}
-        if names != ALLOWED_TOOLSETS:
+        if not _toolset_names_ok(key, names):
             raise ValueError(f"unsafe_toolset:{key}:{sorted(names)}")
         cleaned_map[key] = cleaned
         platform[key] = cleaned
@@ -265,7 +280,7 @@ def _structural_strip_and_validate(text: str) -> tuple[str, bool]:
         items = list(key_info[key]["items"])
         cleaned = [x for x in items if x != "skills"]
         names = set(cleaned)
-        if names != ALLOWED_TOOLSETS:
+        if not _toolset_names_ok(key, names):
             raise ValueError(f"unsafe_toolset:{key}:{sorted(names)}")
         key_info[key]["cleaned"] = cleaned
         key_info[key]["changed"] = cleaned != items
@@ -302,7 +317,7 @@ def _structural_strip_and_validate(text: str) -> tuple[str, bool]:
     again, changed_again = _structural_strip_and_validate_nocheck(out)
     if changed_again:
         raise ValueError("rewrite_still_dirty")
-    # Ensure both keys are still exactly {web}.
+    # Ensure both keys are still an allowed set that contains web.
     _ = again
     return out, True
 
@@ -381,7 +396,7 @@ def _structural_strip_and_validate_nocheck(text: str) -> tuple[str, bool]:
         names = {str(x) for x in found[key] if x != "skills"}
         if "skills" in found[key]:
             return text, True
-        if names != ALLOWED_TOOLSETS:
+        if not _toolset_names_ok(key, names):
             raise ValueError(f"unsafe_toolset:{key}:{sorted(names)}")
     return text, False
 

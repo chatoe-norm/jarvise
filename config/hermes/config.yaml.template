@@ -6,7 +6,9 @@
 # (mcp-serve 1.0.1). Use: hermes mcp-serve --tools-only
 # --tools-only omits conversation bridge, messages_send, and permissions_*.
 # Profile toolsets below further limit the agent surface for /v1 runs.
-# Key names confirmed against the pinned image DEFAULT_CONFIG (v0.23.4).
+# Model and platform keys confirmed against the pinned image DEFAULT_CONFIG (v0.23.4).
+# mcp_servers is not a DEFAULT_CONFIG key. Client keys below were read from
+# hermes-agent 8fc0374447313e276f6b9a2764bfc750190c966a (see docs/ops/hermes-stage-a.md).
 
 model:
   default: "" # set via HERMES_MODEL env; empty fails closed in the adapter
@@ -43,12 +45,36 @@ agent:
     - browser
 
 platform_toolsets:
-  # Research-only: web. Skills toolset dropped — skill_manage is a persistent write path.
+  # Research-only: web plus the context MCP toolset.
+  # Skills toolset dropped — skill_manage is a persistent write path.
+  # no_mcp on cli keeps the enabled context server off the CLI platform.
   # MCP --tools-only may still expose skill_view / skills_list for Cursor; /v1/runs does not.
   api_server:
     - web
+    - mcp-jarvise-context
   cli:
     - web
+    - no_mcp
+
+# HTTP MCP client. The bearer is an env reference, never a literal token.
+# Unset JARVISE_CONTEXT_MCP_TOKEN stays unrendered and Hermes refuses the server.
+mcp_servers:
+  jarvise-context:
+    url: http://jarvise-context-mcp:8095/mcp
+    enabled: true
+    headers:
+      Authorization: Bearer ${JARVISE_CONTEXT_MCP_TOKEN}
+    tools:
+      include:
+        - universe_active
+        - market_snapshot
+        - market_safety_state
+        - derivatives_context
+        - macro_context
+        - doctrine_search
+        - recent_digests
+    sampling:
+      enabled: false
 
 platforms:
   api_server:

@@ -219,3 +219,28 @@ def test_structural_fallback_r2_r3(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cout == commented
     with pytest.raises(ValueError, match="platform_toolsets_not_mapping"):
         mod.strip_and_validate("platform_toolsets: | # bad\n  api_server: [web]\n  cli: [web]\n")
+
+
+def test_context_toolset_is_allowed_only_on_api_server() -> None:
+    mod = _load()
+    text = (ROOT / "config" / "hermes" / "config.yaml.template").read_text(encoding="utf-8")
+    out, changed = mod.strip_and_validate(text)
+    assert changed is False
+    assert "mcp-jarvise-context" in out
+    saved = mod._HAS_YAML
+    mod._HAS_YAML = False
+    try:
+        structural, structural_changed = mod.strip_and_validate(text)
+    finally:
+        mod._HAS_YAML = saved
+    assert structural_changed is False
+    assert structural == text
+    ok, ok_changed = mod.strip_and_validate(
+        "platform_toolsets:\n  api_server: [web, mcp-jarvise-context]\n  cli: [web, no_mcp]\n"
+    )
+    assert ok_changed is False
+    assert "mcp-jarvise-context" in ok
+    with pytest.raises(ValueError, match="unsafe_toolset:cli"):
+        mod.strip_and_validate("platform_toolsets:\n  api_server: [web]\n  cli: [web, mcp-jarvise-context]\n")
+    with pytest.raises(ValueError, match="unsafe_toolset:api_server"):
+        mod.strip_and_validate("platform_toolsets:\n  api_server: [web, terminal]\n  cli: [web, no_mcp]\n")

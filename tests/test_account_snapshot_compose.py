@@ -42,7 +42,9 @@ _UNCHANGED = (
 # gains the dashboard env; hermes-dashboard-proxy is a new service outside this blob.
 # Re-pinned again for the proxy comment: it is the only container whose published
 # host port is the dashboard, and the only dashboard-facing member of hermes_publish.
-_UNCHANGED_SHA = "e4823709de2df930a96157840dbcebe9e2557da6a5c19ee8cc686f2f6f6d39f8"
+# Re-pinned for feat/hermes-context-mcp: hermes joins hermes_tools and gains
+# JARVISE_CONTEXT_MCP_TOKEN; qdrant joins rag_ro. Jobs env hash is unchanged.
+_UNCHANGED_SHA = "70641664eaa91bdd57624ac16c96ae67c0332d4736b7b24e084b78c15b5e7690"
 # web and worker environment blocks (including the PR #434 FX env on main). Jobs is allowed to grow for the reader.
 # Jobs environment block on main 2da7575 (PR #441 base), without the reader lines this branch adds.
 _JOBS_BASE_ENV_SHA = "ef42af80c2309161c418cda62edd2a9a2f42a6ce351fda0794b9b671eeb855ad"
@@ -93,7 +95,8 @@ _JOBS_READER_EMPTY = (
 )
 # Re-pinned for feat/hermes-dashboard-tailscale: networks gain hermes_dashboard
 # and hermes_publish only.
-_NETWORKS_SHA = "b679a95dca3be5e52e943098773da81df861444c31c3629c05cab7eebabf116d"
+# Re-pinned for feat/hermes-context-mcp: networks gain rag_ro and hermes_tools.
+_NETWORKS_SHA = "313f79d2661a911688a752a4b5867ff4ebc23c74dabe6499750d843d22f41eee"
 _JOBS_HEALTH = (
     "    healthcheck:\n"
     '      test: ["CMD", "python", "-c", "import urllib.request; '
