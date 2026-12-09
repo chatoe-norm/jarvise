@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import replace as dc_replace
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, NamedTuple, cast
 from urllib.parse import urlencode
@@ -1697,16 +1697,19 @@ def _reason_th(reason: str) -> str:
 
 
 def _positive_fill_price(payload: dict[str, Any] | None) -> Decimal | None:
-    """avgPrice/price from a fill or order query; None when missing or <= 0."""
+    """avgPrice/price from a fill or order query; None when missing, bad, or <= 0."""
     if not payload:
         return None
     for key in ("avgPrice", "price"):
         raw = payload.get(key)
         if raw in (None, ""):
             continue
-        price = Decimal(str(raw))
-        if price > 0:
-            return price
+        try:
+            price = Decimal(str(raw))
+            if price.is_finite() and price > 0:
+                return price
+        except (InvalidOperation, ValueError):
+            continue
     return None
 
 
@@ -2700,13 +2703,13 @@ def _verify_stop_ids(
         return StopVerifyResult.UNVERIFIABLE, None, None
     try:
         placed = _placement_log_client_ids(conn, intent_id)
-    except Exception as exc:  # noqa: BLE001 — audit read must not skip emergency close
+    except Exception as exc:  # noqa: BLE001 — audit read must not skip the exact-id lookup
         logger.warning(
-            "placement log read failed intent=%s type=%s; venue open-algo list only",
+            "placement log read failed intent=%s type=%s; querying exact stop ids",
             intent_id,
             type(exc).__name__,
         )
-        placed = set()
+        placed = {client_order_id(intent_id, t) for t in tags}
     close_side = _closing_side(side)
     best: StopVerifyResult = StopVerifyResult.NOT_PROTECTED
     verified_tag: str | None = None

@@ -17,6 +17,9 @@ from tests.test_assist_quick_execute_a1 import RecordingTrade, _daytime_ms, _see
 from jarvise_assist.execute import (
     MSG_BINANCE_NOT_SENT,
     MSG_OUTCOME_UNKNOWN,
+    TradeClientError,
+    VenueWindowRefused,
+    _positive_fill_price,
     client_order_id,
     handle_exec_callback,
 )
@@ -221,16 +224,93 @@ class _VenueStopAfterAttempt(RecordingTrade):
         return super().open_algo_orders(symbol, strict=strict)
 
 
+class _AbsentExactStop(RecordingTrade):
+    """Stop placement is rejected and the exact-id lookup reports the id missing."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(stop_ok=False, **kwargs)
+
+    def query_algo_by_client_id(self, *, symbol: str, client_id: str) -> dict[str, Any]:
+        self.calls.append(("query_algo_by_client_id", {"symbol": symbol, "client_id": client_id}))
+        raise TradeClientError("Order does not exist.", http_status=400, binance_code=-2013)
+
+
+class _ExactLookupStop(RecordingTrade):
+    """Open-algo list stays empty. The exact client-id query returns our stop."""
+
+    def __init__(self, stop_order: dict[str, Any], **kwargs: Any) -> None:
+        super().__init__(stop_ok=False, **kwargs)
+        self._hidden = stop_order
+
+    def open_algo_orders(self, symbol: str | None = None, *, strict: bool = False) -> list[dict[str, Any]]:
+        self.calls.append(("open_algo_orders", {"symbol": symbol, "strict": strict}))
+        return []
+
+    def query_algo_by_client_id(self, *, symbol: str, client_id: str) -> dict[str, Any]:
+        self.calls.append(("query_algo_by_client_id", {"symbol": symbol, "client_id": client_id}))
+        if client_id == self._hidden.get("clientAlgoId"):
+            return self._hidden
+        raise TradeClientError("Order does not exist.", http_status=400, binance_code=-2013)
+
+
+class _NanFillTrade(RecordingTrade):
+    def market_order(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        qty: Decimal,
+        client_id: str,
+        reduce_only: bool = False,
+    ) -> dict[str, Any]:
+        body = super().market_order(
+            symbol=symbol, side=side, qty=qty, client_id=client_id, reduce_only=reduce_only
+        )
+        if not reduce_only:
+            body["avgPrice"] = "NaN"
+        return body
+
+
+class _WindowRefuseTrade(RecordingTrade):
+    def market_order(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        qty: Decimal,
+        client_id: str,
+        reduce_only: bool = False,
+    ) -> dict[str, Any]:
+        if not reduce_only:
+            self.calls.append(
+                (
+                    "market_order",
+                    {
+                        "symbol": symbol,
+                        "side": side,
+                        "qty": qty,
+                        "client_id": client_id,
+                        "reduce_only": reduce_only,
+                    },
+                )
+            )
+            raise VenueWindowRefused()
+        return super().market_order(
+            symbol=symbol, side=side, qty=qty, client_id=client_id, reduce_only=reduce_only
+        )
+
+
 def test_a01_placement_log_failure_with_no_venue_stop_emergency_closes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A failed placement-log read with an empty open-algo list still closes."""
+    """A failed placement-log read still closes when the exact-id lookup misses."""
     _main_env(monkeypatch)
     _placement_log_raises(monkeypatch)
-    conn, iid, trade, sent, ts = _main_ey(tmp_path, monkeypatch, "a01_nolog_close")
-    trade.stop_ok = False
+    conn, iid, _trade, sent, ts = _main_ey(tmp_path, monkeypatch, "a01_nolog_close")
+    trade = _AbsentExactStop(mark=Decimal("100"), fill_qty=Decimal("0.05"))
     out = _tap(conn, iid, trade, sent, ts)
     assert out.get("reason") != "handler_error"
+    assert any(c[0] == "query_algo_by_client_id" for c in trade.calls)
     assert any(c[0] == "market_order" and not c[1].get("reduce_only") for c in trade.calls)
     closes = [c for c in trade.calls if c[0] == "market_order" and c[1].get("reduce_only") is True]
     assert len(closes) == 1
@@ -255,4 +335,89 @@ def test_a01_placement_log_failure_keeps_a_verified_venue_stop(
     assert kept == [stop]
     assert not any(c[0] == "market_order" and c[1].get("reduce_only") for c in trade.calls)
     assert not any(c[0] in {"cancel_algo", "cancel_algo_order"} for c in trade.calls)
+    conn.close()
+
+
+def test_a01_placement_log_failure_exact_lookup_prevents_emergency_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An empty open list still protects the fill when the exact-id query finds our stop."""
+    released = _main_env(monkeypatch)
+    _placement_log_raises(monkeypatch)
+    conn, iid, _trade, sent, ts = _main_ey(tmp_path, monkeypatch, "a01_nolog_exact")
+    stop = _verified_stop_order(iid)
+    trade = _ExactLookupStop(stop, mark=Decimal("100"), fill_qty=Decimal("0.05"))
+    out = _tap(conn, iid, trade, sent, ts)
+    assert out.get("reason") != "handler_error"
+    intent = get_exec_intent(conn, iid)
+    assert intent is not None and intent["status"] == "done", intent
+    assert released == ["done"]
+    assert any(
+        c[0] == "query_algo_by_client_id" and c[1].get("client_id") == stop["clientAlgoId"]
+        for c in trade.calls
+    )
+    assert not any(c[0] == "market_order" and c[1].get("reduce_only") for c in trade.calls)
+    conn.close()
+
+
+def test_positive_fill_price_skips_malformed_and_non_finite() -> None:
+    assert _positive_fill_price({"avgPrice": "101.25"}) == Decimal("101.25")
+    assert _positive_fill_price({"avgPrice": "NaN", "price": "100"}) == Decimal("100")
+    assert _positive_fill_price({"avgPrice": "Infinity"}) is None
+    assert _positive_fill_price({"avgPrice": "nope", "price": "99.5"}) == Decimal("99.5")
+    assert _positive_fill_price({"avgPrice": "0", "price": "NaN"}) is None
+    assert _positive_fill_price(None) is None
+
+
+def test_a01_nan_avg_price_still_places_the_stop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """avgPrice NaN with a positive executedQty must not skip stop placement."""
+    released = _main_env(monkeypatch)
+    conn, iid, _trade, sent, ts = _main_ey(tmp_path, monkeypatch, "a01_nan")
+    trade = _NanFillTrade(mark=Decimal("100"), fill_qty=Decimal("0.05"))
+    _tap(conn, iid, trade, sent, ts)
+    intent = get_exec_intent(conn, iid)
+    assert intent is not None and intent["status"] == "done", intent
+    stops = _stops(trade)
+    assert len(stops) == 1 and stops[0][1]["reduce_only"] is True
+    assert not any(c[0] == "market_order" and c[1].get("reduce_only") for c in trade.calls)
+    assert released == ["done"]
+    conn.close()
+
+
+def test_a01_venue_window_refusal_after_attempt_releases_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A window refusal after the attempt row releases as failed. Pin, do not change it."""
+    released = _main_env(monkeypatch)
+    conn, iid, _trade, sent, ts = _main_ey(tmp_path, monkeypatch, "a01_window")
+    trade = _WindowRefuseTrade(mark=Decimal("100"), fill_qty=Decimal("0.05"))
+    _tap(conn, iid, trade, sent, ts)
+    steps = [
+        str(r["step"])
+        for r in conn.execute("SELECT step FROM assist_exec_log WHERE intent_id=? ORDER BY id", (iid,))
+    ]
+    assert "market_attempt" in steps
+    intent = get_exec_intent(conn, iid)
+    assert intent is not None and intent["status"] == "failed", intent
+    assert released == ["failed"]
+    assert not _stops(trade)
+    assert not any(c[0] == "market_order" and c[1].get("reduce_only") for c in trade.calls)
+    conn.close()
+
+
+def test_a01_audit_write_failures_still_run_the_real_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """market/stop/tp audit writes fail and the real stop flow still protects the fill."""
+    released = _main_env(monkeypatch)
+    conn, iid, trade, sent, ts = _main_ey(tmp_path, monkeypatch, "a01_real_stop")
+    _fail_steps(monkeypatch, {"market", "stop", "tp"})
+    out = _tap(conn, iid, trade, sent, ts)
+    assert out.get("reason") != "handler_error"
+    intent = get_exec_intent(conn, iid)
+    assert intent is not None and intent["status"] == "done", intent
+    stops = _stops(trade)
+    assert len(stops) == 1 and stops[0][1]["reduce_only"] is True
+    assert not any(c[0] == "market_order" and c[1].get("reduce_only") for c in trade.calls)
+    assert released == ["done"]
     conn.close()

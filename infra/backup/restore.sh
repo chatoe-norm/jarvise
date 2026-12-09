@@ -7,15 +7,17 @@
 #   infra/backup/restore.sh --from DIR --sqlite --qdrant --redis --openclaw           # full restore
 #
 # Restores stop the affected services, replace data, and start them again. Nothing is
-# deleted until every requested archive exists, is listed in SHA256SUMS, and verifies.
+# deleted until every requested archive exists, is listed in SHA256SUMS, passes
+# sha256sum --strict, and each requested tarball is a readable tar.
 #
 # A SQLite or Redis restore stops the writers (jobs, web, n8n) first, restores every
 # requested component (sqlite, redis, qdrant, openclaw), engages the kill switch in Redis
 # and checks it, and only then starts the writers again. The switch stays engaged until
 # the owner clears it on Ops after a written review. If it cannot be engaged, or a later
-# component fails, the writers stay stopped. The restore refuses to run while .env or a
-# running writer container has JARVISE_LIVE_TRADING on: with live on, an engaged switch
-# makes risk_monitor flatten live spot positions.
+# component fails, the writers stay stopped. The restore refuses to run while .env or an
+# existing writer container (running, stopped, or restarting) has JARVISE_LIVE_TRADING on.
+# A service with no container is skipped. With live on, an engaged switch makes
+# risk_monitor flatten live spot positions.
 set -euo pipefail
 
 ROOT="${JARVISE_ROOT:-/opt/jarvise}"
@@ -38,6 +40,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ -d "$FROM" ]] || { echo "--from DIR required and must exist" >&2; exit 2; }
+# docker run -v needs an absolute path. A relative --from breaks after the writers stop.
+FROM="$(cd "$FROM" && pwd)"
 log() { printf '[restore %s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 die() { echo "restore refused: $*" >&2; exit 2; }
 # env_get KEY: the last KEY=value in $ROOT/.env. Strips CR, surrounding space, quotes,
@@ -112,11 +116,19 @@ require_requested_archives() {
   done
 }
 
-# Id of a running writer, or empty when it is stopped or absent.
-running_writer_id() {
-  local svc="$1" id
-  id="$("${COMPOSE[@]}" ps -q --status running "$svc" 2>/dev/null | head -n 1 || true)"
-  printf '%s' "${id//$'\r'/}"
+# Requested tarballs must extract before any stop or volume wipe. SQLite is checked below.
+require_requested_tars() {
+  local name
+  local -a names=()
+  [[ "$DO_REDIS" -eq 1 ]] && names+=(redis.tgz)
+  [[ "$DO_QDRANT" -eq 1 ]] && names+=(qdrant.tgz)
+  [[ "$DO_OPENCLAW" -eq 1 ]] && names+=(openclaw.tgz)
+  [[ ${#names[@]} -eq 0 ]] && return 0
+  for name in "${names[@]}"; do
+    if ! tar tzf "$FROM/$name" >/dev/null; then
+      die "$name is not a valid tar archive"
+    fi
+  done
 }
 
 # Print only JARVISE_LIVE_TRADING. The template never emits the rest of Config.Env.
@@ -124,32 +136,47 @@ container_live_flag() {
   docker inspect --format '{{range $v := .Config.Env}}{{if eq (index (split $v "=") 0) "JARVISE_LIVE_TRADING"}}{{index (split $v "=") 1}}{{end}}{{end}}' "$1"
 }
 
-# A running writer with live on, or an unreadable flag, refuses before anything stops.
-# A stopped or absent container is skipped.
-refuse_if_running_writer_live() {
-  local svc id val
+# compose start reuses a stopped or restarting container's old environment, so every
+# existing writer is checked. A service with no container is skipped. A failed list
+# or inspect refuses before anything stops.
+refuse_if_existing_writer_live() {
+  local svc ids id val
   for svc in "${WRITERS[@]}"; do
-    id="$(running_writer_id "$svc")"
-    [[ -n "$id" ]] || continue
-    if ! val="$(container_live_flag "$id" 2>/dev/null)"; then
-      die "could not read JARVISE_LIVE_TRADING from the running ${svc} container; refusing before anything stops"
+    if ! ids="$("${COMPOSE[@]}" ps -a -q "$svc")"; then
+      die "could not list ${svc} containers; refusing before anything stops"
     fi
-    val="$(printf '%s' "$val" | tr -d '\r' | tr '[:upper:]' '[:lower:]')"
-    val="${val#"${val%%[![:space:]]*}"}"
-    val="${val%"${val##*[![:space:]]}"}"
-    case "$val" in
-      1|true|yes|on)
-        die "JARVISE_LIVE_TRADING is on in the running ${svc} container; set it to false and redeploy first (an engaged kill switch flattens live spot)"
-        ;;
-    esac
+    while IFS= read -r id; do
+      id="${id//$'\r'/}"
+      [[ -n "$id" ]] || continue
+      if ! val="$(container_live_flag "$id" 2>/dev/null)"; then
+        die "could not read JARVISE_LIVE_TRADING from a ${svc} container; refusing before anything stops"
+      fi
+      val="$(printf '%s' "$val" | tr -d '\r' | tr '[:upper:]' '[:lower:]')"
+      val="${val#"${val%%[![:space:]]*}"}"
+      val="${val%"${val##*[![:space:]]}"}"
+      case "$val" in
+        1|true|yes|on)
+          die "JARVISE_LIVE_TRADING is on in a ${svc} container; set it to false and redeploy first (an engaged kill switch flattens live spot)"
+          ;;
+      esac
+    done <<< "$ids"
   done
 }
 
-redis_cli() { "${COMPOSE[@]}" exec -T redis redis-cli "$@"; }
+# Bound each call so a hung `compose exec` still reaches exit 3. Unwrapped when
+# `timeout` is not installed. RESTORE_REDIS_CALL_TIMEOUT_S defaults to 10.
+redis_cli() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "${RESTORE_REDIS_CALL_TIMEOUT_S:-10}" "${COMPOSE[@]}" exec -T redis redis-cli "$@"
+  else
+    "${COMPOSE[@]}" exec -T redis redis-cli "$@"
+  fi
+}
 
+# RESTORE_REDIS_PING_ATTEMPTS defaults to 30 (tests shorten the hang case).
 wait_redis() {
-  local i
-  for i in $(seq 1 30); do
+  local i attempts="${RESTORE_REDIS_PING_ATTEMPTS:-30}"
+  for i in $(seq 1 "$attempts"); do
     [[ "$(redis_cli PING 2>/dev/null | tr -d '\r')" == "PONG" ]] && return 0
     sleep 1
   done
@@ -173,15 +200,17 @@ compose_volume() {
 
 log "verifying checksums in $FROM"
 require_requested_archives
-if ! ( cd "$FROM" && sha256sum -c SHA256SUMS ); then
+if ! ( cd "$FROM" && sha256sum --strict -c SHA256SUMS ); then
   # --verify with no component flags keeps sha256sum's own failure status.
   if [[ $((DO_SQLITE + DO_QDRANT + DO_REDIS + DO_OPENCLAW)) -eq 0 ]]; then
     exit 1
   fi
   die "checksum verification failed in $FROM"
 fi
+require_requested_tars
 if [[ -f "$FROM/jarvise.db.gz" ]]; then
   TMP="$(mktemp -d)"
+  trap 'rm -rf "${TMP:-}"' EXIT
   gunzip -c "$FROM/jarvise.db.gz" > "$TMP/jarvise.db"
   python3 - "$TMP/jarvise.db" <<'PY'
 import sqlite3, sys
@@ -218,7 +247,7 @@ if [[ "$DO_QDRANT" -eq 1 ]]; then
   [[ -n "$QV" ]] || { echo "qdrant compose volume not found; run compose up once first" >&2; exit 1; }
 fi
 if [[ "$SAFETY" -gt 0 ]]; then
-  refuse_if_running_writer_live
+  refuse_if_existing_writer_live
 fi
 
 if [[ "$SAFETY" -gt 0 ]]; then
@@ -229,7 +258,12 @@ fi
 if [[ "$DO_SQLITE" -eq 1 ]]; then
   log "restoring sqlite (owner $uid:$gid)"
   DB="$ROOT/data/analytics/jarvise.db"
-  [[ -f "$DB" ]] && cp -a "$DB" "$DB.pre-restore.$(date -u +%s)"
+  if [[ -f "$DB" ]]; then
+    stamp="$(date -u +%s)"
+    cp -a "$DB" "$DB.pre-restore.$stamp"
+    [[ -f "$DB-wal" ]] && cp -a "$DB-wal" "$DB-wal.pre-restore.$stamp"
+    [[ -f "$DB-shm" ]] && cp -a "$DB-shm" "$DB-shm.pre-restore.$stamp"
+  fi
   rm -f "$DB-wal" "$DB-shm"
   # The containers run as JARVISE_UID and need write access for WAL and -shm.
   install -o "$uid" -g "$gid" -m 0644 "$TMP/jarvise.db" "$DB"

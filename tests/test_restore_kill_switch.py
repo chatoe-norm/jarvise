@@ -32,8 +32,10 @@ fi
   shift
   while [[ "$1" == "-f" ]]; do shift 2; done
   if [[ "$1" == "ps" ]]; then
+    if [[ -f "$state/ps_fail" ]]; then exit 1; fi
     svc="${@: -1}"
-    if [[ -f "$state/running_$svc" ]]; then echo "cid_$svc"; fi
+    if [[ -f "$state/ps_$svc" ]]; then cat "$state/ps_$svc"; exit 0; fi
+    if [[ -f "$state/running_$svc" || -f "$state/stopped_$svc" ]]; then echo "cid_$svc"; fi
     exit 0
   fi
   # Stopping redis loses its keys (the restored volume replaces them), so an engage
@@ -45,7 +47,10 @@ fi
     [[ "$1" == "redis-cli" ]] || exit 9
     shift
     case "$1" in
-      PING) echo PONG ;;
+      PING)
+        if [[ -f "$state/redis_hang" ]]; then python3 -c 'import time; time.sleep(30)'; fi
+        echo PONG
+        ;;
       SET) [[ -f "$state/set_fails" ]] && exit 1; printf '%s' "$3" > "$state/key_$(printf '%s' "$2" | tr ':' '_')"; echo OK ;;
       GET) [[ -f "$state/get_wrong" ]] && { echo 0; exit 0; }; f="$state/key_$(printf '%s' "$2" | tr ':' '_')"; [[ -f "$f" ]] && cat "$f"; echo ;;
     esac
@@ -105,7 +110,7 @@ def _setup(tmp_path: Path, *, live: str = "false", eol: str = "\n") -> tuple[Pat
     with sqlite3.connect(db) as conn:
         conn.execute("CREATE TABLE t (x INTEGER)")
     (backup / "jarvise.db.gz").write_bytes(gzip.compress(db.read_bytes()))
-    (backup / "redis.tgz").write_bytes(b"x")
+    (backup / "redis.tgz").write_bytes(_tar_bytes(tmp_path, "redis"))
     (backup / "qdrant.tgz").write_bytes(_tar_bytes(tmp_path, "qdrant"))
     _seal(backup, "jarvise.db.gz", "redis.tgz", "qdrant.tgz")
     bin_dir = tmp_path / "bin"
@@ -289,6 +294,10 @@ def test_dr_doc_matches_the_script() -> None:
     assert "--qdrant" in text
     assert "after every other requested component" in text
     assert "writers stay stopped" in text.lower()
+    assert "stopped or absent is skipped" not in text
+    assert "A service with no container is skipped" in text
+    assert "only when the restore includes SQLite" in text
+    assert "can omit that archive" in text
 
 
 def test_sqlite_only_manifest_refuses_redis_before_wipe(tmp_path: Path) -> None:
@@ -370,18 +379,15 @@ def test_writers_start_only_after_every_requested_restore(tmp_path: Path) -> Non
     assert (Path(env["FAKE_STATE"]) / "key_jarvise_kill_switch").read_text(encoding="utf-8") == "1"
 
 
-def test_later_openclaw_failure_leaves_writers_stopped(tmp_path: Path) -> None:
+def test_corrupt_openclaw_archive_refuses_before_stop(tmp_path: Path) -> None:
     _need_tools()
     _root, backup, env = _setup(tmp_path)
     (backup / "openclaw.tgz").write_bytes(gzip.compress(b"not a tar"))
     _seal(backup, "jarvise.db.gz", "redis.tgz", "qdrant.tgz", "openclaw.tgz")
     out = _run(backup, env, "--sqlite", "--openclaw")
-    assert out.returncode != 0
-    calls = _calls(env)
-    assert any("stop jobs web n8n" in c for c in calls)
-    assert any("install " in c for c in calls)
-    assert not any("start jobs web n8n" in c for c in calls)
-    assert not any("SET jarvise:kill_switch" in c for c in calls)
+    assert out.returncode == 2
+    assert "openclaw.tgz is not a valid tar archive" in out.stderr
+    assert not any("stop" in c or "install " in c for c in _calls(env))
 
 
 def test_running_writer_live_refuses_before_stop(tmp_path: Path) -> None:
@@ -392,7 +398,7 @@ def test_running_writer_live_refuses_before_stop(tmp_path: Path) -> None:
     (state / "live_jobs").write_text("true", encoding="utf-8")
     out = _run(backup, env, "--sqlite")
     assert out.returncode == 2, out.stderr
-    assert "running jobs" in out.stderr
+    assert "a jobs container" in out.stderr
     calls = _calls(env)
     assert not any("stop jobs" in c or "install " in c for c in calls)
 
@@ -410,9 +416,142 @@ def test_running_writer_unreadable_flag_refuses_before_stop(tmp_path: Path) -> N
     assert not any("stop jobs" in c or "install " in c for c in calls)
 
 
-def test_stopped_writer_live_value_does_not_block_restore(tmp_path: Path) -> None:
+def test_stopped_writer_live_refuses_before_stop(tmp_path: Path) -> None:
     _need_tools()
     _root, backup, env = _setup(tmp_path, live="false")
-    (Path(env["FAKE_STATE"]) / "live_jobs").write_text("true", encoding="utf-8")
+    state = Path(env["FAKE_STATE"])
+    (state / "stopped_jobs").write_text("", encoding="utf-8")
+    (state / "live_jobs").write_text("true", encoding="utf-8")
+    out = _run(backup, env, "--sqlite")
+    assert out.returncode == 2, out.stderr
+    assert "a jobs container" in out.stderr
+    calls = _calls(env)
+    assert not any("stop jobs" in c or "install " in c for c in calls)
+
+
+def test_second_writer_container_live_refuses_before_stop(tmp_path: Path) -> None:
+    _need_tools()
+    _root, backup, env = _setup(tmp_path, live="false")
+    state = Path(env["FAKE_STATE"])
+    (state / "ps_jobs").write_text("cid_jobs_a\ncid_jobs_b\n", encoding="utf-8")
+    (state / "live_jobs_a").write_text("false", encoding="utf-8")
+    (state / "live_jobs_b").write_text("true", encoding="utf-8")
+    out = _run(backup, env, "--sqlite")
+    assert out.returncode == 2, out.stderr
+    assert "a jobs container" in out.stderr
+    calls = _calls(env)
+    assert not any("stop jobs" in c or "install " in c for c in calls)
+
+
+def test_writer_list_failure_refuses_before_stop(tmp_path: Path) -> None:
+    _need_tools()
+    _root, backup, env = _setup(tmp_path, live="false")
+    (Path(env["FAKE_STATE"]) / "ps_fail").write_text("", encoding="utf-8")
+    out = _run(backup, env, "--sqlite")
+    assert out.returncode == 2, out.stderr
+    assert "could not list jobs containers" in out.stderr
+    calls = _calls(env)
+    assert not any("stop jobs" in c or "install " in c for c in calls)
+
+
+def test_malformed_checksum_line_refuses_before_stop(tmp_path: Path) -> None:
+    _need_tools()
+    _root, backup, env = _setup(tmp_path)
+    good = subprocess.run(
+        ["sha256sum", "jarvise.db.gz", "qdrant.tgz"],
+        cwd=backup,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    (backup / "SHA256SUMS").write_text(good.stdout + "not-a-hash  redis.tgz\n", encoding="utf-8")
+    out = _run(backup, env, "--redis")
+    assert out.returncode == 2
+    assert "checksum verification failed" in out.stderr
+    assert not _calls(env)
+
+
+def test_non_tar_redis_archive_refuses_before_stop(tmp_path: Path) -> None:
+    _need_tools()
+    _root, backup, env = _setup(tmp_path)
+    (backup / "redis.tgz").write_bytes(b"x")
+    _seal(backup, "jarvise.db.gz", "redis.tgz", "qdrant.tgz")
+    out = _run(backup, env, "--redis")
+    assert out.returncode == 2
+    assert "redis.tgz is not a valid tar archive" in out.stderr
+    assert not any("stop" in c or "volume" in c or " run " in c for c in _calls(env))
+
+
+def test_relative_from_mounts_the_absolute_backup_path(tmp_path: Path) -> None:
+    _need_tools()
+    _root, backup, env = _setup(tmp_path)
+    rel = os.path.relpath(backup, tmp_path)
+    out = subprocess.run(
+        ["bash", str(RESTORE), "--from", rel, "--redis"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert out.returncode == 0, out.stderr
+    assert any(f"-v {backup}:/backup:ro" in c for c in _calls(env))
+
+
+def test_env_get_duplicate_key_last_value_wins(tmp_path: Path) -> None:
+    _need_tools()
+    root, backup, env = _setup(tmp_path)
+    (root / ".env").write_text(
+        "JARVISE_UID=1\nJARVISE_GID=2\nJARVISE_LIVE_TRADING=true\n"
+        "JARVISE_UID=4242\nJARVISE_GID=4343\nJARVISE_LIVE_TRADING=false\n",
+        encoding="utf-8",
+    )
     out = _run(backup, env, "--sqlite")
     assert out.returncode == 0, out.stderr
+    install = next(c for c in _calls(env) if c.startswith("install "))
+    assert "-o 4242 -g 4343" in install
+
+
+def test_pre_restore_copy_includes_wal_and_shm(tmp_path: Path) -> None:
+    _need_tools()
+    root, backup, env = _setup(tmp_path)
+    analytics = root / "data" / "analytics"
+    db = analytics / "jarvise.db"
+    db.write_bytes(b"old-db")
+    wal = Path(str(db) + "-wal")
+    shm = Path(str(db) + "-shm")
+    wal.write_bytes(b"old-wal")
+    shm.write_bytes(b"old-shm")
+    out = _run(backup, env, "--sqlite")
+    assert out.returncode == 0, out.stderr
+    db_copies = list(analytics.glob("jarvise.db.pre-restore.*"))
+    wal_copies = list(analytics.glob("jarvise.db-wal.pre-restore.*"))
+    shm_copies = list(analytics.glob("jarvise.db-shm.pre-restore.*"))
+    assert len(db_copies) == 1
+    assert len(wal_copies) == 1
+    assert len(shm_copies) == 1
+    suffix = db_copies[0].name.removeprefix("jarvise.db")
+    assert wal_copies[0].name == f"jarvise.db-wal{suffix}"
+    assert shm_copies[0].name == f"jarvise.db-shm{suffix}"
+    assert wal_copies[0].read_bytes() == b"old-wal"
+    assert shm_copies[0].read_bytes() == b"old-shm"
+    assert not wal.exists()
+    assert not shm.exists()
+
+
+def test_hung_redis_cli_exits_3_without_starting_writers(tmp_path: Path) -> None:
+    _need_tools()
+    _root, backup, env = _setup(tmp_path)
+    (Path(env["FAKE_STATE"]) / "redis_hang").write_text("", encoding="utf-8")
+    env["RESTORE_REDIS_CALL_TIMEOUT_S"] = "0.3"
+    env["RESTORE_REDIS_PING_ATTEMPTS"] = "1"
+    script = 'sleep() { :; }; export -f sleep; exec bash "$0" "$@"'
+    out = subprocess.run(
+        ["bash", "-c", script, str(RESTORE), "--from", str(backup), "--sqlite"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert out.returncode == 3, out.stderr
+    assert not any("start jobs web n8n" in c for c in _calls(env))

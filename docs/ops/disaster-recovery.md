@@ -52,10 +52,10 @@ bash infra/backup/restore.sh --from backups/2026-10-03 --sqlite
 
 It runs these steps in order:
 
-1. For every requested component it requires the archive (`jarvise.db.gz`, `redis.tgz`, `qdrant.tgz`, or `openclaw.tgz`) to be in the backup directory, listed in `SHA256SUMS`, and to pass checksum verification. A missing archive, a name absent from the manifest, or a bad checksum exits 2 before anything is stopped, the Redis volume is touched, or a file is replaced. A SQLite-only manifest with `--redis` or `--all` is refused. `--verify` alone still only checks the manifest and, when `jarvise.db.gz` is present, SQLite integrity.
-2. It refuses while `.env` has live trading on (`JARVISE_LIVE_TRADING=true`, or `1`, `yes`, `on`). A trailing ` # comment` on an unquoted value is ignored, and the same `#` outside quotes is ignored after a quoted value, so `true # comment` and `"true"  # c` still refuse. It also refuses when a running `jobs`, `web`, or `n8n` container has that flag on, or the flag cannot be read from a running container. A container that is stopped or absent is skipped. It checks that `JARVISE_UID`/`JARVISE_GID` are numeric. These checks run before anything is stopped. A `--qdrant` or `--openclaw` restore alone skips the live-trading checks.
+1. For every requested component it requires the archive (`jarvise.db.gz`, `redis.tgz`, `qdrant.tgz`, or `openclaw.tgz`) to be in the backup directory, listed in `SHA256SUMS`, and to pass `sha256sum --strict` (a malformed manifest line fails). Each requested tarball (`redis.tgz`, `qdrant.tgz`, `openclaw.tgz`) must also be a readable tar; `jarvise.db.gz` is checked with SQLite `integrity_check`. A missing archive, a name absent from the manifest, a bad or malformed checksum, or a corrupt tarball exits 2 before anything is stopped, the Redis volume is touched, or a file is replaced. A SQLite-only manifest with `--redis` or `--all` is refused. `--verify` alone still only checks the manifest and, when `jarvise.db.gz` is present, SQLite integrity.
+2. It refuses while `.env` has live trading on (`JARVISE_LIVE_TRADING=true`, or `1`, `yes`, `on`). A trailing ` # comment` on an unquoted value is ignored, and the same `#` outside quotes is ignored after a quoted value, so `true # comment` and `"true"  # c` still refuse. It also refuses when any existing `jobs`, `web`, or `n8n` container has that flag on (running, stopped, or restarting, because `compose start` reuses that container's environment), when the flag cannot be read, or when listing those containers fails. A service with no container is skipped. The numeric `JARVISE_UID`/`JARVISE_GID` check runs only when the restore includes SQLite. These checks run before anything is stopped. A `--qdrant` or `--openclaw` restore alone skips the live-trading checks.
 3. When the restore includes SQLite or Redis, it stops `jobs`, `web`, and `n8n`.
-4. It restores each requested component: SQLite (keeps a `jarvise.db.pre-restore.<ts>` copy, removes stale `-wal/-shm`, and installs the DB owned by `JARVISE_UID:JARVISE_GID`, default `1000:1000`), then Redis, then Qdrant, then OpenClaw.
+4. It restores each requested component: SQLite (keeps `jarvise.db.pre-restore.<ts>` and, when those files exist, `jarvise.db-wal` and `jarvise.db-shm` with the same `.pre-restore.<ts>` suffix, then removes the live `-wal`/`-shm` and installs the DB owned by `JARVISE_UID:JARVISE_GID`, default `1000:1000`), then Redis, then Qdrant, then OpenClaw.
 5. It engages the kill switch in Redis and reads it back. Engagement is after the Redis restore, so the backup's state cannot clear the switch, and after every other requested component.
 6. It starts the writers only after that readback. If Qdrant or OpenClaw fails, the writers stay stopped.
 
@@ -73,6 +73,8 @@ A restored DB can be up to 24 h old, so it is missing recent intents and reserva
    ```bash
    bash infra/backup/restore.sh --from /opt/jarvise/backups/<date> --all
    ```
+
+   `--all` refuses when `openclaw.tgz` is missing. `backup.sh` can omit that archive, so use the individual component flags for the archives that are present.
 
    Writers stay stopped until SQLite, Redis, Qdrant, and OpenClaw have all been restored and the kill-switch readback has succeeded. A failure in a later component does not start them.
 
