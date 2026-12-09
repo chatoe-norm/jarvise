@@ -72,11 +72,12 @@ COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.prod.yml)
 "${COMPOSE[@]}" build
 
 # Containers run as a non-root user (Dockerfile ARG JARVISE_UID/GID, default 1000). Bind mounts
-# they must write (SQLite, HF cache, nlm session, OpenClaw notes) are chowned to that uid; secrets
+# they must write (SQLite, HF cache, nlm session, Hermes digests) are chowned to that uid; secrets
 # are made readable by it and nobody else. Co-tenant stacks under /opt/t4trip* are untouched.
 "${COMPOSE[@]}" stop jobs web >/dev/null 2>&1 || true
-mkdir -p data/analytics data/openclaw data/nlm data/.cache secrets
-mkdir -p data/hermes/gateway data/hermes/adapter data/hermes/pilot-digests
+mkdir -p data/analytics data/nlm data/.cache secrets
+# Do not delete data/openclaw. Host retirement of that tree is a separate owner decision.
+mkdir -p data/hermes/gateway data/hermes/adapter data/hermes/pilot-digests data/hermes/digests
 # Exclude data/hermes/gateway from the recursive Jarvise chown so a running Hermes
 # state directory is not briefly owned by JARVISE_UID mid-redeploy (P3-5).
 # Do not stop jobs/web/trading services for this research-only path.
@@ -87,22 +88,24 @@ if command -v find >/dev/null 2>&1; then
   mkdir -p data/hermes
   find data/hermes -mindepth 1 -maxdepth 1 ! -name gateway -exec chown -R "$uid:$gid" {} +
 else
-  chown -R "$uid:$gid" data/analytics data/openclaw data/nlm data/.cache 2>/dev/null || true
-  chown -R "$uid:$gid" data/hermes/adapter data/hermes/pilot-digests
+  chown -R "$uid:$gid" data/analytics data/nlm data/.cache 2>/dev/null || true
+  chown -R "$uid:$gid" data/hermes/adapter data/hermes/pilot-digests data/hermes/digests
 fi
 if [[ ! -f data/hermes/gateway/config.yaml ]]; then
   cp config/hermes/config.yaml.template data/hermes/gateway/config.yaml
 fi
 chown -R "$hermes_uid:$hermes_gid" data/hermes/gateway
-# Adapter + pilot digests stay on JARVISE_UID (canonical cutover later uses the same UID).
-chown -R "$uid:$gid" data/hermes/adapter data/hermes/pilot-digests
+# Adapter, smoke pilot dir, and canonical digests stay on JARVISE_UID.
+# Do not chown data/hermes/gateway here (that tree is HERMES_UID above).
+chown -R "$uid:$gid" data/hermes/adapter data/hermes/pilot-digests data/hermes/digests
 if [[ -n "$(ls -A secrets 2>/dev/null)" ]]; then
   chown -R "$uid:$gid" secrets
   find secrets -type d -exec chmod 0500 {} +
   find secrets -type f -exec chmod 0400 {} +
 fi
 
-# Default up omits the hermes profile so OpenClaw remains the production digest producer.
+# Default up omits the hermes profile. GitHub Deploy does not start Hermes.
+# The owner recreates hermes-egress, hermes, and hermes-ingest by name.
 "${COMPOSE[@]}" up -d
 
 echo "image digests (for rollback via docker tag / compose image pin):"
