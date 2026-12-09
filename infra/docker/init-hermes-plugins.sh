@@ -67,6 +67,18 @@ else
   python3 "${CONFIG_HELPER}" "${HERMES_HOME}/config.yaml"
 fi
 
+# Research MCP block. Default off. After config.yaml exists and, when the file
+# was already present, after the toolset check. Before mcp-serve probes.
+# Exit 0 with a warning does not abort. Non-zero (corrupt definition while on)
+# refuses start. The helper replaces the file atomically.
+RESEARCH_MCP_HELPER="${HERMES_RESEARCH_MCP_HELPER:-/opt/jarvise/hermes_research_mcp.py}"
+if [ ! -f "${RESEARCH_MCP_HELPER}" ]; then
+  echo "[hermes-init] missing research mcp helper at ${RESEARCH_MCP_HELPER}" >&2
+  exit 1
+fi
+export HERMES_HOME
+python3 "${RESEARCH_MCP_HELPER}"
+
 mkdir -p "${HERMES_HOME}/installs"
 
 run_as_hermes() {

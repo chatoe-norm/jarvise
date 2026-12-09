@@ -106,10 +106,17 @@ def _assert_gateway_dockerfile(text: str) -> None:
     froms = [line for line in instructions if line.upper().startswith("FROM ")]
     assert froms == [f"FROM {PIN}"]
     copies = [line for line in instructions if line.upper().startswith("COPY")]
-    assert len(copies) == 1
+    assert copies == [
+        _COPY_LINE,
+        "COPY config/hermes/research-mcp.json /opt/jarvise/research-mcp.json",
+        "COPY infra/docker/hermes_research_mcp.py /opt/jarvise/hermes_research_mcp.py",
+    ]
     assert _copy_sources(copies[0]) == ["src/jarvise_trader"]
-    assert "${JARVISE_TRADER_ROOT}/jarvise_trader" in copies[0]
-    assert "--chown=${HERMES_UID}:${HERMES_GID}" in copies[0]
+    assert _copy_sources(copies[1]) == ["config/hermes/research-mcp.json"]
+    assert _copy_sources(copies[2]) == ["infra/docker/hermes_research_mcp.py"]
+    assert "--chown" not in copies[1]
+    assert "--chown" not in copies[2]
+    assert "chmod 0644 /opt/jarvise/research-mcp.json /opt/jarvise/hermes_research_mcp.py" in text
     heads = {line.split()[0].upper() for line in instructions}
     assert heads.isdisjoint(_FORBIDDEN_HEADS)
     assert "ARG HERMES_UID=10000" in instructions
@@ -199,7 +206,7 @@ def _copy_sources(line: str) -> list[str]:
     return args[:-1]
 
 
-def test_dockerfile_hermes_pins_base_and_copies_only_trader() -> None:
+def test_dockerfile_hermes_pins_base_copies_trader_and_research_mcp() -> None:
     text = DOCKERFILE.read_text(encoding="utf-8")
     _assert_gateway_dockerfile(text)
     for name in ("Dockerfile.hermes-ingest", "Dockerfile.hermes-egress"):

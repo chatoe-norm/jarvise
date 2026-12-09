@@ -37,10 +37,16 @@ ENV JARVISE_TRADER_ROOT=${JARVISE_TRADER_ROOT} \
 
 COPY --chown=${HERMES_UID}:${HERMES_GID} src/jarvise_trader ${JARVISE_TRADER_ROOT}/jarvise_trader
 
+# Research MCP definition and boot helper. Root-owned and world-readable.
+# Plain COPY. The helper is stdlib-only.
+COPY config/hermes/research-mcp.json /opt/jarvise/research-mcp.json
+COPY infra/docker/hermes_research_mcp.py /opt/jarvise/hermes_research_mcp.py
+
 # COPY parents can stay root-owned. The package must be readable by the
 # hermes uid/gid, and every parent must be traversable from any root path.
 RUN set -eu \
     && chmod -R a+rX "${JARVISE_TRADER_ROOT}/jarvise_trader" \
+    && chmod 0644 /opt/jarvise/research-mcp.json /opt/jarvise/hermes_research_mcp.py \
     && dir="${JARVISE_TRADER_ROOT}/jarvise_trader" \
     && while [ "$dir" != "/" ]; do \
          chmod a+rx "$dir"; \

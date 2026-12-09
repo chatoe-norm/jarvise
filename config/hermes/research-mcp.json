@@ -1,0 +1,126 @@
+{
+  "servers": [
+    {
+      "name": "botornot",
+      "url": "https://getbotornot.com/mcp",
+      "resources": false,
+      "prompts": false,
+      "tools": {
+        "include": [
+          "check_bot",
+          "get_bot",
+          "get_report_card",
+          "list_bots",
+          "compare_bots",
+          "search_scams",
+          "check_website",
+          "check_telegram",
+          "get_incidents",
+          "get_changes",
+          "get_leaderboard",
+          "get_prediction_markets"
+        ]
+      },
+      "denied_tools": []
+    },
+    {
+      "name": "cryptostruct",
+      "url": "https://cryptostruct.com/mcp",
+      "resources": false,
+      "prompts": false,
+      "tools": {
+        "include": [
+          "get_bundle_coverage",
+          "get_bundle_sample",
+          "get_coverage",
+          "get_daily_stats",
+          "get_data_dictionary",
+          "get_hourly_stats",
+          "get_instrument",
+          "get_market_snapshot",
+          "get_minutes_range",
+          "get_movers",
+          "get_price_quote",
+          "get_slippage",
+          "get_top_instruments",
+          "list_sample_files",
+          "list_venues",
+          "search_bundles",
+          "search_instruments"
+        ]
+      },
+      "denied_tools": [
+        "create_checkout",
+        "preview_checkout",
+        "get_checkout_status",
+        "request_file_restore",
+        "get_my_files",
+        "get_my_subscription",
+        "get_order_files",
+        "list_my_orders"
+      ]
+    },
+    {
+      "name": "backtesting_arena",
+      "url": "https://tradingstrategies.work/api/mcp",
+      "auth_env": "HERMES_ARENA_API_KEY",
+      "resources": false,
+      "prompts": false,
+      "tools": {
+        "include": [
+          "arena_get_pulse",
+          "arena_get_cycle",
+          "arena_get_spot_price",
+          "arena_get_stablecoin_supply",
+          "arena_get_etf_flows",
+          "arena_get_altcoin_season",
+          "arena_get_fear_greed",
+          "arena_get_bullmarket_ampel",
+          "arena_get_funding_rate",
+          "arena_get_macro_regime",
+          "arena_get_btc_market_structure",
+          "arena_get_key_levels",
+          "arena_get_iv_snapshot",
+          "arena_list_onchain_series",
+          "arena_get_onchain_latest",
+          "arena_get_sth_cost_basis",
+          "arena_get_onchain_history",
+          "arena_get_max_pain",
+          "arena_get_max_pain_history",
+          "arena_status",
+          "arena_list_strategies",
+          "arena_list_universes",
+          "arena_get_universe",
+          "arena_get_strategy_insights",
+          "arena_get_strategy_performance",
+          "arena_get_strategy_filter_effect",
+          "arena_get_strategy_performance_by_regime",
+          "arena_get_edge_reports",
+          "validate_strategy",
+          "arena_get_gem_scores",
+          "arena_get_volatility_history",
+          "arena_list_knowledge",
+          "arena_get_knowledge",
+          "arena_dip_decision",
+          "arena_get_historical_analog",
+          "arena_get_robustness_field",
+          "arena_is_distinguishable",
+          "arena_get_indicator_snapshot",
+          "arena_get_signal_context",
+          "arena_get_asset_snapshot",
+          "arena_batch"
+        ]
+      },
+      "denied_tools": [
+        "arena_run_backtest",
+        "arena_compare_strategies",
+        "arena_run_universe_backtest",
+        "arena_run_grid_backtest",
+        "arena_get_job_status",
+        "arena_call_extended",
+        "arena_list_backtests",
+        "arena_get_backtest"
+      ]
+    }
+  ]
+}

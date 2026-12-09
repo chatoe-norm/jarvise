@@ -28,7 +28,10 @@
     "bbc.co.uk",
     "nikkei.com",
     "scmp.com",
-    "openrouter.ai"
+    "openrouter.ai",
+    "getbotornot.com",
+    "cryptostruct.com",
+    "tradingstrategies.work"
   ],
   "deny_hosts": [
     "bit.ly",

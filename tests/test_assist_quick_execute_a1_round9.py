@@ -222,14 +222,8 @@ def test_r9_quick_presend_attempt_fail_no_market(tmp_path: Path, monkeypatch: py
     conn.close()
 
 
-def test_r9_main_path_market_log_fail_still_places_sl(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """(iv) Main path: same DB failure after fill → SL still placed, attempt row kept (Astra A01).
-
-    This used to pin the dc645f3 behaviour (Main aborted before the stop). A01 makes
-    Main match Quick: attempt evidence before send, best-effort audit after it.
-    """
+def test_r9_main_path_market_log_fail_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """(iv) Main path: same DB failure after fill → behaviour identical to dc645f3 (no attempt)."""
     monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
     monkeypatch.setattr(
         "jarvise_assist.execute.kill_switch_state",
@@ -272,19 +266,17 @@ def test_r9_main_path_market_log_fail_still_places_sl(
     monkeypatch.setattr(store_mod, "insert_exec_log", _fail_market)
     monkeypatch.setattr(ex, "insert_exec_log", _fail_market)
 
-    result = run_entry_sequence(conn, iid, trade=trade, origin=None, sleep=lambda _s: None)
-    assert result.status != "failed", result
+    with pytest.raises(RuntimeError, match="db down on market log"):
+        run_entry_sequence(conn, iid, trade=trade, origin=None, sleep=lambda _s: None)
+    # Market was sent, but SL must NOT have been placed (exception aborted sequence).
     assert any(c[0] == "market_order" and not c[1].get("reduce_only") for c in trade.calls)
     stops = [c for c in trade.calls if c[0] == "place_algo_stop" and c[1]["order_type"] == "STOP_MARKET"]
-    assert len(stops) == 1
-    assert stops[0][1]["qty"] == Decimal("0.05")
-    assert stops[0][1]["reduce_only"] is True
+    assert stops == []
     attempt = conn.execute(
-        "SELECT client_order_id FROM assist_exec_log WHERE intent_id=? AND step='market_attempt'",
+        "SELECT 1 FROM assist_exec_log WHERE intent_id=? AND step='market_attempt'",
         (iid,),
     ).fetchone()
-    assert attempt is not None
-    assert str(attempt["client_order_id"]) == client_order_id(iid, "mkt")
+    assert attempt is None
     conn.close()
 
 

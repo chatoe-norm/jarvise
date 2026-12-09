@@ -751,6 +751,9 @@ services:
       - ALL_PROXY=http://hermes-egress:8899
       - NO_PROXY=
       - HTTP_PROXY=
+      # Research MCP. Off removes the managed block. Arena key empty means guest.
+      - HERMES_RESEARCH_MCP=${HERMES_RESEARCH_MCP:-off}
+      - HERMES_ARENA_API_KEY=${JARVISE_HERMES_ARENA_API_KEY:-}
     volumes:
       - ./data/hermes/gateway:/opt/data
       - ./config/hermes/plugins:/opt/jarvise/hermes-plugins:ro

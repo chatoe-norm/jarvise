@@ -3148,9 +3148,14 @@ def test_shipped_hermes_policy_files_load(tmp_path: Path, monkeypatch: pytest.Mo
     assert connect is not None
     assert "openrouter.ai" in connect["allow_suffixes"]
     assert "nvidia.com" in connect["allow_suffixes"]
+    for host in ("getbotornot.com", "cryptostruct.com", "tradingstrategies.work"):
+        assert host in connect["allow_suffixes"]
+        assert "*" not in host
     source = load_source_policy(SOURCE_POLICY)
     assert "nvidia.com" in source["allow_suffixes"]
     assert "openrouter.ai" not in source["allow_suffixes"]
+    for host in ("getbotornot.com", "cryptostruct.com", "tradingstrategies.work"):
+        assert host not in source["allow_suffixes"]
 
 
 def test_connect_allowlist_accepts_mapping_not_sequence() -> None:

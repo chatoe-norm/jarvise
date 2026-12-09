@@ -23,6 +23,8 @@ Status: **implementation only**. Production OpenClaw remains the digest producer
 
 **Config seeding:** a missing `data/hermes/gateway/config.yaml` is copied from `config/hermes/config.yaml.template`. An existing file is validated by `infra/docker/hermes_config_toolsets.py`: strip only an exact list item `skills` under `platform_toolsets.api_server` / `cli`, then require each set to be exactly `{web}`. Prefers `yaml.safe_load` when PyYAML is present (CI); the pinned Hermes image has no PyYAML, so a structural subset parser handles block/flow lists for those two keys only — it does **not** refuse merely because an unrelated nested `skills:` key exists, and it is not the old text-regex check. Unsafe toolsets (`terminal`, `file`, `skill_manage`, …) refuse start without rewriting. When already valid, the file bytes are left unchanged so model/provider/credential keys are stable.
 
+Research MCP is a later boot step. `infra/docker/hermes_research_mcp.py` runs after `config.yaml` exists and after the toolset check above. `HERMES_RESEARCH_MCP` defaults to `off`, which removes a previous managed `mcp_servers` block and leaves the rest of the file unchanged. Details: [hermes-research-mcp.md](hermes-research-mcp.md).
+
 ## Network shape (R1)
 
 | Network | Internal | Members |
@@ -198,12 +200,18 @@ Order:
 - [ ] If the owner approves an external web-search backend for Stage C, its hostname is reviewed by the owner and added to `config/hermes/connect-allowlist.json` `allow_suffixes` before the pilot (and to `source-policy.json` only if it is also a citation source). Otherwise the proxy denies it with `connect_not_allowlisted`
 - [ ] Before Stage C activation, and after the custom gateway image is on `main`, rebuild and recreate `hermes-egress`, `hermes`, and `hermes-ingest` by those service names (not a bare `--profile hermes up -d`). Verify the gateway tag `jarvise-hermes:local`, `import jarvise_trader`, baked `digest.py` and `policy.py` hashes against merged `main`, the egress allowlist mount, flags still off, `JARVISE_DIGEST_PRODUCER` unset or empty, `dashboard.enabled` still false, LearningYard `127.0.0.1:8642` untouched, and no host `9119`. GitHub Deploy omits `--profile hermes` and does not do this. Baking the library does not wire S4, does not enable trading, and does not require a `.env` change
 
+## Research MCP (opt-in, off by default)
+
+`HERMES_RESEARCH_MCP` defaults to `off`. Remote research servers are applied only when that variable is `on`, by the boot helper above. They are research context only. Setup, allow/deny lists, and rollback are in [hermes-research-mcp.md](hermes-research-mcp.md). This does not change `platform_toolsets`, analyzer floors, or `JARVISE_LIVE_TRADING`.
+
 ## MCP manual check (when profile is running)
 
 ```powershell
 # From an approved SSH session into the hermes container:
 # hermes mcp-serve --tools-only → tools/list
-# Expect: web_search / web_extract / skill_* only among research tools
+# Default HERMES_RESEARCH_MCP=off: web_search / web_extract / skill_* only among research tools
+# When HERMES_RESEARCH_MCP=on: those plus the allowlisted research-MCP tools
+# (docs/ops/hermes-research-mcp.md). Paid, account, and backtest-run tools stay absent.
 # Expect absent: messages_send, permissions_*, terminal, file, execution, order tools
 # Expect: internal URL (http://127.0.0.1, http://jobs:8090) refused by egress
 ```
