@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate and strip managed platform_toolsets for Hermes Stage A (R2/R3).
+"""Validate Hermes platform_toolsets and migrate the context-MCP blocks.
 
 Prefers ``yaml.safe_load`` when PyYAML is installed (CI / local tests).
 Without PyYAML (pinned Hermes image), a fail-closed structural parser
@@ -7,15 +7,22 @@ handles only column-0 ``platform_toolsets`` with direct ``api_server`` /
 ``cli`` children. Quoted keys, merges, anchors/aliases, and missing
 managed keys refuse start. Nested ``api_server`` under another key cannot
 mask the direct unsafe list.
+
+``HERMES_CONTEXT_MCP=1`` copies marker-bounded regions out of the template
+into an existing ``config.yaml``. Any other value removes those regions and
+leaves the rest of the file untouched. Ambiguous files are not edited.
 """
 
 from __future__ import annotations
 
 import argparse
+import errno
 import os
 import re
+import secrets
+import stat
 import sys
-import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +36,25 @@ _PLATFORM_ALLOWED = {
     "cli": frozenset({"web", "no_mcp"}),
 }
 MANAGED_KEYS = ("api_server", "cli")
+_MANAGED_SLOTS = ("api_server", "cli", "mcp_servers")
+_ALLOWED_MCP_TOOLS = frozenset(
+    {
+        "universe_active",
+        "market_snapshot",
+        "market_safety_state",
+        "derivatives_context",
+        "macro_context",
+        "recent_digests",
+    }
+)
+_MCP_URL = "http://jarvise-context-mcp:8095/mcp"
+_MCP_AUTH = "Bearer ${JARVISE_CONTEXT_MCP_TOKEN}"
+_OPEN_RE = re.compile(
+    r"^(?P<indent>[ \t]*)# >>> jarvise-context-mcp \(managed\) (?P<slot>[a-z_]+) >>>[ \t]*$"
+)
+_CLOSE_RE = re.compile(
+    r"^(?P<indent>[ \t]*)# <<< jarvise-context-mcp \(managed\) (?P<slot>[a-z_]+) <<<[ \t]*$"
+)
 
 _HAS_YAML = False
 try:
@@ -100,11 +126,14 @@ def _reject_unsupported_syntax(text: str) -> None:
     # Quoted keys at any indentation (S1: nested "api_server" must not bypass).
     if re.search(r"(?m)^[ \t]*[\"'][^\"'\n]+[\"'][ \t]*:", text):
         raise ValueError("quoted_key_unsupported")
-    if "<<" in text:
-        raise ValueError("merge_unsupported")
-    # Anchors / aliases (not inside comments).
+    # Anchors / aliases (not inside comments). A managed close-marker comment
+    # contains "<<<"; that is not a YAML merge.
     for line in text.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
         stripped = line.split("#", 1)[0]
+        if "<<" in stripped:
+            raise ValueError("merge_unsupported")
         if re.search(r"(^|[\s\[\{,])&[A-Za-z0-9_-]+", stripped):
             raise ValueError("anchor_unsupported")
         if re.search(r"(^|[\s\[\{,])\*[A-Za-z0-9_-]+", stripped):
@@ -401,60 +430,767 @@ def _structural_strip_and_validate_nocheck(text: str) -> tuple[str, bool]:
     return text, False
 
 
+@dataclass(frozen=True)
+class _Region:
+    slot: str
+    open_index: int
+    close_index: int
+    interior: str
+
+
+@dataclass(frozen=True)
+class _ToolsetSite:
+    form: str
+    web_index: int | None
+    items: tuple[str, ...]
+    indent: str
+
+
+def context_mcp_enabled(raw: str | None = None) -> bool:
+    """True only for the exact flag value ``1``."""
+    if raw is None:
+        raw = os.environ.get("HERMES_CONTEXT_MCP", "")
+    return raw.strip() == "1"
+
+
+def _emit(kind: str, code: str) -> None:
+    print(f"[hermes-config] {kind}: {code}", file=sys.stderr)
+
+
+def _parse_regions(text: str) -> list[_Region]:
+    lines = text.splitlines(keepends=True)
+    regions: list[_Region] = []
+    index = 0
+    while index < len(lines):
+        opened = _OPEN_RE.match(lines[index].rstrip("\r\n"))
+        if opened:
+            slot = opened.group("slot")
+            close_at: int | None = None
+            for follower in range(index + 1, len(lines)):
+                if _OPEN_RE.match(lines[follower].rstrip("\r\n")):
+                    raise ValueError("marker_unbalanced")
+                closed = _CLOSE_RE.match(lines[follower].rstrip("\r\n"))
+                if closed:
+                    if closed.group("slot") != slot:
+                        raise ValueError("marker_unbalanced")
+                    close_at = follower
+                    break
+            if close_at is None:
+                raise ValueError("marker_unbalanced")
+            regions.append(_Region(slot, index, close_at, "".join(lines[index + 1 : close_at])))
+            index = close_at + 1
+            continue
+        if _CLOSE_RE.match(lines[index].rstrip("\r\n")):
+            raise ValueError("marker_unbalanced")
+        index += 1
+    slots = [region.slot for region in regions]
+    if len(slots) != len(set(slots)):
+        raise ValueError("marker_duplicate")
+    return regions
+
+
+def _list_item(interior: str) -> str | None:
+    lines = [line for line in interior.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    if len(lines) != 1:
+        return None
+    match = re.match(r"^[ \t]*-\s+(\S+)\s*$", lines[0])
+    if match is None:
+        return None
+    return match.group(1)
+
+
+def _same_block(left: str, right: str) -> bool:
+    return left.strip("\n") == right.strip("\n")
+
+
+def _has_tab_indent(text: str) -> bool:
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        prefix = line[: len(line) - len(line.lstrip(" \t"))]
+        if "\t" in prefix:
+            return True
+    return False
+
+
+def _has_block_scalar(text: str) -> bool:
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        code = _strip_unquoted_inline_comment(line).rstrip()
+        if re.search(r":[ \t]*[|>][0-9]*[+-]?[ \t]*$", code):
+            return True
+        if re.match(r"^[ \t]*[|>][0-9]*[+-]?[ \t]*$", code):
+            return True
+    return False
+
+
+def _mcp_servers_outside(text: str, regions: list[_Region]) -> bool:
+    covered: set[int] = set()
+    for region in regions:
+        if region.slot == "mcp_servers":
+            covered.update(range(region.open_index, region.close_index + 1))
+    for index, line in enumerate(text.splitlines()):
+        if re.match(r"^mcp_servers\s*:", line) and index not in covered:
+            return True
+    return False
+
+
+def _platforms_index(lines: list[str]) -> int | None:
+    found = [index for index, line in enumerate(lines) if re.match(r"^platforms\s*:", line.rstrip("\r\n"))]
+    if len(found) > 1:
+        raise ValueError("ambiguous_structure")
+    if not found:
+        return None
+    return found[0]
+
+
+def _classify_platform(text: str) -> dict[str, _ToolsetSite] | None:
+    lines = text.splitlines()
+    starts = [index for index, line in enumerate(lines) if re.match(r"^platform_toolsets\s*:", line)]
+    if len(starts) != 1:
+        return None
+    start = starts[0]
+    if _strip_unquoted_inline_comment(_platform_toolsets_root_rest(lines[start])).strip():
+        return None
+    end = len(lines)
+    for index in range(start + 1, len(lines)):
+        line = lines[index]
+        if line.strip() and not line.startswith((" ", "\t")) and not line.lstrip().startswith("#"):
+            end = index
+            break
+    direct_indent: int | None = None
+    for index in range(start + 1, end):
+        if not lines[index].strip() or lines[index].lstrip().startswith("#"):
+            continue
+        direct_indent = len(lines[index]) - len(lines[index].lstrip(" "))
+        break
+    if direct_indent is None:
+        return None
+    sites: dict[str, _ToolsetSite] = {}
+    index = start + 1
+    while index < end:
+        line = lines[index]
+        if not line.strip() or line.lstrip().startswith("#"):
+            index += 1
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent > direct_indent:
+            index += 1
+            continue
+        if indent < direct_indent:
+            break
+        if _DIRECT_BAD_KEY.match(line):
+            return None
+        match = _DIRECT_KEY.match(line)
+        if match is None:
+            return None
+        key = match.group(2)
+        if key not in MANAGED_KEYS or key in sites:
+            return None
+        rest = _strip_unquoted_inline_comment(match.group(3)).strip()
+        if rest:
+            flow = _parse_flow_list(rest)
+            if flow is None:
+                sites[key] = _ToolsetSite("odd", None, (), "")
+            else:
+                sites[key] = _ToolsetSite("flow", None, tuple(flow), "")
+            index += 1
+            continue
+        items: list[str] = []
+        item_indexes: list[int] = []
+        item_indent = ""
+        follower = index + 1
+        while follower < end:
+            item_line = lines[follower]
+            if not item_line.strip() or item_line.lstrip().startswith("#"):
+                follower += 1
+                continue
+            item_match = re.match(r"^(\s+)-\s+(\S+)\s*(#.*)?$", item_line)
+            if item_match is None or len(item_match.group(1)) <= indent:
+                break
+            items.append(item_match.group(2))
+            item_indexes.append(follower)
+            item_indent = item_match.group(1)
+            follower += 1
+        web_indexes = [item_at for item_at, name in zip(item_indexes, items, strict=True) if name == "web"]
+        web_index = web_indexes[0] if len(web_indexes) == 1 else None
+        sites[key] = _ToolsetSite("block", web_index, tuple(items), item_indent)
+        index = follower
+    if set(sites) != set(MANAGED_KEYS):
+        return None
+    return sites
+
+
+def _template_regions(text: str) -> dict[str, _Region]:
+    regions = {region.slot: region for region in _parse_regions(text)}
+    if set(regions) != set(_MANAGED_SLOTS):
+        raise ValueError("template_region_missing")
+    if _list_item(regions["api_server"].interior) is None or _list_item(regions["cli"].interior) is None:
+        raise ValueError("template_region_invalid")
+    if not regions["mcp_servers"].interior.lstrip("\n").startswith("mcp_servers:"):
+        raise ValueError("template_region_invalid")
+    return regions
+
+
+def _remove_regions(text: str, regions: list[_Region]) -> str:
+    lines = text.splitlines(keepends=True)
+    drop: set[int] = set()
+    for region in regions:
+        drop.update(range(region.open_index, region.close_index + 1))
+    return "".join(line for index, line in enumerate(lines) if index not in drop)
+
+
+def _marker_list_lines(slot: str, item: str, indent: str) -> list[str]:
+    return [
+        f"{indent}# >>> jarvise-context-mcp (managed) {slot} >>>\n",
+        f"{indent}- {item}\n",
+        f"{indent}# <<< jarvise-context-mcp (managed) {slot} <<<\n",
+    ]
+
+
+def _marker_block_lines(slot: str, interior: str) -> list[str]:
+    body = interior if interior.endswith("\n") or not interior else interior + "\n"
+    return [
+        f"# >>> jarvise-context-mcp (managed) {slot} >>>\n",
+        body,
+        f"# <<< jarvise-context-mcp (managed) {slot} <<<\n",
+    ]
+
+
+def _insert_blockers(
+    text: str,
+    template_regions: dict[str, _Region] | None,
+    file_regions: dict[str, _Region],
+) -> str | None:
+    sites = _classify_platform(text)
+    if sites is None:
+        return "ambiguous_structure"
+    if sites["api_server"].form == "flow":
+        return "ambiguous_api_server_flow"
+    if sites["cli"].form == "flow":
+        return "ambiguous_cli_flow"
+    if sites["api_server"].form != "block" or sites["cli"].form != "block":
+        return "ambiguous_structure"
+    if "api_server" not in file_regions and sites["api_server"].web_index is None:
+        return "ambiguous_structure"
+    if "cli" not in file_regions and sites["cli"].web_index is None:
+        return "ambiguous_structure"
+    if "api_server" not in file_regions and CONTEXT_TOOLSET in sites["api_server"].items:
+        return "ambiguous_unmarked_toolset"
+    if template_regions is None:
+        return None
+    api_item = _list_item(template_regions["api_server"].interior)
+    cli_item = _list_item(template_regions["cli"].interior)
+    if api_item is None or cli_item is None:
+        return "template_region_invalid"
+    if "api_server" not in file_regions and api_item in sites["api_server"].items:
+        return "ambiguous_unmarked_toolset"
+    if "cli" not in file_regions and cli_item not in sites["cli"].items and sites["cli"].web_index is None:
+        return "ambiguous_structure"
+    if "mcp_servers" not in file_regions:
+        if not text.endswith("\n"):
+            return "ambiguous_structure"
+        try:
+            _platforms_index(text.splitlines(keepends=True))
+        except ValueError:
+            return "ambiguous_structure"
+    return None
+
+
+def _regions_match(file_regions: dict[str, _Region], template_regions: dict[str, _Region]) -> bool:
+    if set(file_regions) != set(template_regions):
+        return False
+    for slot, source in template_regions.items():
+        current = file_regions[slot]
+        if slot == "mcp_servers":
+            if not _same_block(current.interior, source.interior):
+                return False
+            continue
+        left = _list_item(current.interior)
+        right = _list_item(source.interior)
+        if left is None or left != right:
+            return False
+    return True
+
+
+def _replacement_interior(
+    region: _Region, template_regions: dict[str, _Region], open_line: str
+) -> list[str] | None:
+    source = template_regions[region.slot]
+    if region.slot == "mcp_servers":
+        if _same_block(region.interior, source.interior):
+            return None
+        body = source.interior if source.interior.endswith("\n") else source.interior + "\n"
+        return [body]
+    item = _list_item(source.interior)
+    if item is None:
+        raise ValueError("template_region_invalid")
+    if _list_item(region.interior) == item:
+        return None
+    indent_match = re.match(r"^([ \t]*)", open_line)
+    indent = indent_match.group(1) if indent_match else ""
+    return [f"{indent}- {item}\n"]
+
+
+def _apply(text: str, template_regions: dict[str, _Region], file_regions: dict[str, _Region]) -> str:
+    lines = text.splitlines(keepends=True)
+    sites = _classify_platform(text)
+    api_item = _list_item(template_regions["api_server"].interior)
+    cli_item = _list_item(template_regions["cli"].interior)
+    if api_item is None or cli_item is None:
+        raise ValueError("template_region_invalid")
+    insert_after: dict[int, list[str]] = {}
+    insert_before: dict[int, list[str]] = {}
+    append: list[str] = []
+    if "api_server" not in file_regions:
+        if sites is None or sites["api_server"].web_index is None:
+            raise ValueError("ambiguous_structure")
+        insert_after[sites["api_server"].web_index] = _marker_list_lines(
+            "api_server", api_item, sites["api_server"].indent
+        )
+    if "cli" not in file_regions and (sites is None or cli_item not in sites["cli"].items):
+        if sites is None or sites["cli"].web_index is None:
+            raise ValueError("ambiguous_structure")
+        insert_after[sites["cli"].web_index] = _marker_list_lines("cli", cli_item, sites["cli"].indent)
+    if "mcp_servers" not in file_regions:
+        block = _marker_block_lines("mcp_servers", template_regions["mcp_servers"].interior)
+        at = _platforms_index(lines)
+        if at is None:
+            append = block
+        else:
+            insert_before[at] = block
+    opens = {region.open_index: region for region in file_regions.values()}
+    out: list[str] = []
+    index = 0
+    while index < len(lines):
+        if index in insert_before:
+            out.extend(insert_before[index])
+        region = opens.get(index)
+        if region is not None:
+            out.append(lines[index])
+            replacement = _replacement_interior(region, template_regions, lines[index])
+            if replacement is None:
+                out.extend(lines[region.open_index + 1 : region.close_index])
+            else:
+                out.extend(replacement)
+            out.append(lines[region.close_index])
+            index = region.close_index + 1
+            continue
+        out.append(lines[index])
+        if index in insert_after:
+            out.extend(insert_after[index])
+        index += 1
+    out.extend(append)
+    return "".join(out)
+
+
+def migrate_text(text: str, template: str | None, *, enabled: bool) -> tuple[str, bool, str]:
+    """Return ``(text, changed, reason)``. Raises ``ValueError`` with a reason code."""
+    try:
+        found = _parse_regions(text)
+    except ValueError as exc:
+        raise ValueError(str(exc)) from None
+    file_regions = {region.slot: region for region in found}
+    if "\r" in text or _has_tab_indent(text):
+        raise ValueError("ambiguous_structure")
+    if _has_block_scalar(text):
+        raise ValueError("ambiguous_scalar")
+    if _mcp_servers_outside(text, found):
+        raise ValueError("ambiguous_mcp_servers")
+    if not enabled:
+        if file_regions:
+            return _remove_regions(text, found), True, "context_mcp_off"
+        blocked = _insert_blockers(text, None, file_regions)
+        if blocked:
+            raise ValueError(blocked)
+        return text, False, ""
+    if template is None:
+        raise ValueError("template_missing")
+    template_regions = _template_regions(template)
+    if _regions_match(file_regions, template_regions):
+        return text, False, ""
+    if set(file_regions) != set(_MANAGED_SLOTS):
+        blocked = _insert_blockers(text, template_regions, file_regions)
+        if blocked:
+            raise ValueError(blocked)
+    updated = _apply(text, template_regions, file_regions)
+    if updated == text:
+        return text, False, ""
+    return updated, True, "context_mcp_on"
+
+
+def _code_lines(body: str) -> list[tuple[int, str]]:
+    rows: list[tuple[int, str]] = []
+    for line in body.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        prefix = line[: len(line) - len(line.lstrip(" \t"))]
+        if "\t" in prefix:
+            raise ValueError("mcp_servers_invalid")
+        code = _strip_unquoted_inline_comment(line).rstrip()
+        if not code.strip():
+            continue
+        if re.search(r"[|>]|[&*!\"'?]", code):
+            raise ValueError("mcp_servers_invalid")
+        rows.append((len(prefix), code.strip()))
+    return rows
+
+
+def _take_include(rows: list[tuple[int, str]], index: int) -> tuple[list[str], int]:
+    if index >= len(rows) or rows[index][0] != 6 or not rows[index][1].startswith("include:"):
+        raise ValueError("mcp_tool_rejected")
+    rest = rows[index][1][len("include:") :].strip()
+    index += 1
+    if rest:
+        flow = _parse_flow_list(rest)
+        if flow is None:
+            raise ValueError("mcp_tool_rejected")
+        return flow, index
+    items: list[str] = []
+    while index < len(rows) and rows[index][0] > 6:
+        indent, text = rows[index]
+        if indent != 8 or not text.startswith("- "):
+            raise ValueError("mcp_tool_rejected")
+        items.append(text[2:].strip())
+        index += 1
+    return items, index
+
+
+def _reject_tools(include: list[str]) -> None:
+    if not include or len(include) != len(set(include)):
+        raise ValueError("mcp_tool_rejected")
+    for item in include:
+        if item not in _ALLOWED_MCP_TOOLS:
+            raise ValueError("mcp_tool_rejected")
+
+
+def _validate_mcp_structural(body: str) -> None:
+    rows = _code_lines(body)
+    if not rows or rows[0] != (0, "mcp_servers:"):
+        raise ValueError("mcp_servers_invalid")
+    if len(rows) < 2 or rows[1][0] != 2 or not rows[1][1].endswith(":"):
+        raise ValueError("mcp_servers_invalid")
+    if rows[1][1][:-1].strip() != "jarvise-context":
+        raise ValueError("mcp_server_rejected")
+    seen: set[str] = set()
+    include: list[str] = []
+    index = 2
+    while index < len(rows):
+        indent, text = rows[index]
+        if indent == 2:
+            raise ValueError("mcp_server_rejected")
+        if indent != 4:
+            raise ValueError("mcp_servers_invalid")
+        if text.startswith("url:"):
+            if "url" in seen or text[len("url:") :].strip() != _MCP_URL:
+                raise ValueError("mcp_url_rejected" if "url" not in seen else "mcp_servers_invalid")
+            seen.add("url")
+            index += 1
+            continue
+        if text.startswith("enabled:"):
+            if text[len("enabled:") :].strip() not in {"true", "false"}:
+                raise ValueError("mcp_servers_invalid")
+            seen.add("enabled")
+            index += 1
+            continue
+        if text == "headers:":
+            index += 1
+            if index >= len(rows) or rows[index][0] != 6 or not rows[index][1].startswith("Authorization:"):
+                raise ValueError("mcp_auth_rejected")
+            if rows[index][1][len("Authorization:") :].strip() != _MCP_AUTH:
+                raise ValueError("mcp_auth_rejected")
+            index += 1
+            if index < len(rows) and rows[index][0] == 6:
+                raise ValueError("mcp_auth_rejected")
+            seen.add("headers")
+            continue
+        if text == "tools:":
+            index += 1
+            include, index = _take_include(rows, index)
+            seen.add("tools")
+            continue
+        if text == "sampling:":
+            index += 1
+            if index >= len(rows) or rows[index][0] != 6 or not rows[index][1].startswith("enabled:"):
+                raise ValueError("mcp_sampling_enabled")
+            if rows[index][1][len("enabled:") :].strip() != "false":
+                raise ValueError("mcp_sampling_enabled")
+            index += 1
+            seen.add("sampling")
+            continue
+        raise ValueError("mcp_servers_invalid")
+    if not {"url", "headers", "tools", "sampling"} <= seen:
+        raise ValueError("mcp_servers_invalid")
+    _reject_tools(include)
+
+
+def _validate_mcp_yaml(body: str) -> None:
+    assert yaml is not None
+    try:
+        data = yaml.safe_load(body)
+    except yaml.YAMLError:
+        raise ValueError("mcp_servers_invalid") from None
+    if not isinstance(data, dict) or set(data) != {"mcp_servers"}:
+        raise ValueError("mcp_servers_invalid")
+    servers = data["mcp_servers"]
+    if not isinstance(servers, dict) or set(servers) != {"jarvise-context"}:
+        raise ValueError("mcp_server_rejected")
+    server = servers["jarvise-context"]
+    if not isinstance(server, dict):
+        raise ValueError("mcp_servers_invalid")
+    allowed = {"url", "enabled", "headers", "tools", "sampling"}
+    if set(server) - allowed or not {"url", "headers", "tools", "sampling"} <= set(server):
+        raise ValueError("mcp_servers_invalid")
+    if server.get("url") != _MCP_URL:
+        raise ValueError("mcp_url_rejected")
+    if "enabled" in server and not isinstance(server["enabled"], bool):
+        raise ValueError("mcp_servers_invalid")
+    headers = server.get("headers")
+    if not isinstance(headers, dict) or set(headers) != {"Authorization"}:
+        raise ValueError("mcp_auth_rejected")
+    if headers.get("Authorization") != _MCP_AUTH:
+        raise ValueError("mcp_auth_rejected")
+    tools = server.get("tools")
+    if not isinstance(tools, dict) or set(tools) != {"include"} or not isinstance(tools.get("include"), list):
+        raise ValueError("mcp_tool_rejected")
+    include = [item for item in tools["include"] if isinstance(item, str)]
+    if len(include) != len(tools["include"]):
+        raise ValueError("mcp_tool_rejected")
+    _reject_tools(include)
+    sampling = server.get("sampling")
+    if not isinstance(sampling, dict) or set(sampling) != {"enabled"} or sampling.get("enabled") is not False:
+        raise ValueError("mcp_sampling_enabled")
+
+
+def _validate_mcp_servers(text: str) -> None:
+    try:
+        regions = _parse_regions(text)
+    except ValueError as exc:
+        raise ValueError(str(exc)) from None
+    if _mcp_servers_outside(text, regions):
+        raise ValueError("mcp_servers_outside_managed")
+    region = next((item for item in regions if item.slot == "mcp_servers"), None)
+    if region is None:
+        return
+    keys = [line for line in region.interior.splitlines() if re.match(r"^mcp_servers\s*:", line)]
+    if len(keys) != 1:
+        raise ValueError("mcp_servers_invalid")
+    if _HAS_YAML:
+        _validate_mcp_yaml(region.interior)
+    else:
+        _validate_mcp_structural(region.interior)
+
+
+def _yaml_strip_and_validate(text: str) -> tuple[str, bool]:
+    assert yaml is not None
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
+        raise ValueError("yaml_parse") from None
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise ValueError("yaml_not_mapping")
+    data, changed = _strip_validate_mapping(data)
+    if not changed:
+        return text, False
+    out = yaml.safe_dump(data, default_flow_style=False, sort_keys=False, allow_unicode=True)
+    reloaded = yaml.safe_load(out)
+    if not isinstance(reloaded, dict):
+        raise ValueError("rewrite_invalid")
+    _strip_validate_mapping(reloaded)
+    return out, True
+
+
 def strip_and_validate(text: str) -> tuple[str, bool]:
     """Return (output_yaml, changed). Raises ValueError on unsafe/unparseable config."""
-    if _HAS_YAML:
-        assert yaml is not None
+    _validate_mcp_servers(text)
+    if _HAS_YAML and "jarvise-context-mcp (managed)" not in text:
+        return _yaml_strip_and_validate(text)
+    out, changed = _structural_strip_and_validate(text)
+    if changed:
+        _validate_mcp_servers(out)
+    return out, changed
+
+
+def _read_nofollow(path: Path) -> str:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError("symlink_refused") from None
+        raise
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            return handle.read()
+    except UnicodeDecodeError:
+        raise ValueError("config_unreadable") from None
+
+
+def _write_all(fd: int, payload: bytes) -> None:
+    view = memoryview(payload)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short_write")
+        view = view[written:]
+
+
+def _open_private(dirfd: int, name: str, mode: int) -> int:
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
+    return os.open(name, flags, mode, dir_fd=dirfd)
+
+
+def _finish_new_file(dirfd: int, fd: int, tmp: str, payload: bytes, mode: int, st: os.stat_result) -> None:
+    try:
+        os.fchmod(fd, mode)
         try:
-            data = yaml.safe_load(text)
-        except yaml.YAMLError as exc:
-            raise ValueError(f"yaml_parse:{exc}") from exc
-        if data is None:
-            data = {}
-        if not isinstance(data, dict):
-            raise ValueError("yaml_not_mapping")
-        data, changed = _strip_validate_mapping(data)
-        if not changed:
-            return text, False
-        out = yaml.safe_dump(data, default_flow_style=False, sort_keys=False, allow_unicode=True)
-        # Confirm dump still validates.
-        reloaded = yaml.safe_load(out)
-        if not isinstance(reloaded, dict):
-            raise ValueError("rewrite_invalid")
-        _strip_validate_mapping(reloaded)
-        return out, True
-    return _structural_strip_and_validate(text)
+            os.fchown(fd, st.st_uid, st.st_gid)
+        except OSError:
+            pass
+        _write_all(fd, payload)
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        try:
+            os.unlink(tmp, dir_fd=dirfd)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
 
 
-def process_path(path: Path, *, write: bool = True) -> int:
+def _backup_once(dirfd: int, name: str, payload: bytes, mode: int, st: os.stat_result) -> None:
+    try:
+        existing = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+    except FileNotFoundError:
+        existing = None
+    if existing is not None:
+        if stat.S_ISLNK(existing.st_mode):
+            raise ValueError("symlink_refused")
+        return
+    tmp = f".hermes-config-bak-{os.getpid()}-{secrets.token_hex(4)}.tmp"
+    fd = _open_private(dirfd, tmp, mode)
+    _finish_new_file(dirfd, fd, tmp, payload, mode, st)
+    try:
+        os.link(tmp, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+    except FileExistsError:
+        pass
+    finally:
+        try:
+            os.unlink(tmp, dir_fd=dirfd)
+        except OSError:
+            pass
+
+
+def _replace_file(dirfd: int, name: str, payload: bytes, mode: int, st: os.stat_result) -> None:
+    tmp = f".hermes-config-{os.getpid()}-{secrets.token_hex(6)}.tmp"
+    fd = _open_private(dirfd, tmp, mode)
+    _finish_new_file(dirfd, fd, tmp, payload, mode, st)
+    try:
+        os.replace(tmp, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+    except Exception:
+        try:
+            os.unlink(tmp, dir_fd=dirfd)
+        except OSError:
+            pass
+        raise
+
+
+def _commit_config(path: Path, original: str, new: str, *, backup: bool) -> None:
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ValueError("symlink_refused")
+    dirfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.stat(path.name, dir_fd=dirfd, follow_symlinks=False)
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError("symlink_refused")
+        mode = stat.S_IMODE(st.st_mode)
+        if backup:
+            _backup_once(dirfd, path.name + ".bak-pre-context-mcp", original.encode("utf-8"), mode, st)
+        _replace_file(dirfd, path.name, new.encode("utf-8"), mode, st)
+        os.fsync(dirfd)
+    finally:
+        os.close(dirfd)
+
+
+def _template_file(explicit: Path | None) -> Path:
+    if explicit is not None:
+        return explicit
+    raw = (os.environ.get("HERMES_CONFIG_TEMPLATE") or "").strip()
+    if raw:
+        return Path(raw)
+    return Path("/opt/jarvise/hermes-config.yaml.template")
+
+
+def _load_template(path: Path) -> str | None:
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ValueError("symlink_refused")
+    if not path.is_file():
+        return None
+    return _read_nofollow(path)
+
+
+def process_path(
+    path: Path,
+    *,
+    write: bool = True,
+    template: Path | None = None,
+    enabled: bool | None = None,
+) -> int:
+    enabled_flag = context_mcp_enabled() if enabled is None else enabled
+    if path.is_symlink() or path.parent.is_symlink():
+        _emit("skip" if not enabled_flag else "refuse", "symlink_refused")
+        return 0 if not enabled_flag else 1
     if not path.is_file():
         return 0
-    text = path.read_text(encoding="utf-8")
     try:
-        out, changed = strip_and_validate(text)
+        text = _read_nofollow(path)
     except ValueError as exc:
-        print(f"[hermes-config] refuse: {exc}", file=sys.stderr)
-        return 1
-    if changed and write:
-        # Atomic replace after re-validation already done in strip_and_validate.
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=".hermes-config-",
-            suffix=".yaml",
-            dir=str(path.parent),
-        )
+        _emit("skip" if not enabled_flag else "refuse", str(exc))
+        return 0 if not enabled_flag else 1
+    if not write:
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(out)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_name, path)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+            strip_and_validate(text)
+        except ValueError as exc:
+            _emit("refuse", str(exc))
+            return 1
+        return 0
+    template_text: str | None = None
+    if enabled_flag:
+        try:
+            template_text = _load_template(_template_file(template))
+        except ValueError as exc:
+            _emit("refuse", str(exc))
+            return 1
+        if template_text is None:
+            _emit("refuse", "template_missing")
+            return 1
+    try:
+        migrated, migrated_changed, reason = migrate_text(text, template_text, enabled=enabled_flag)
+    except ValueError as exc:
+        if enabled_flag:
+            _emit("refuse", str(exc))
+            return 1
+        _emit("skip", str(exc))
+        migrated, migrated_changed, reason = text, False, ""
+    try:
+        out, skills_changed = strip_and_validate(migrated)
+    except ValueError as exc:
+        _emit("refuse", str(exc))
+        return 1
+    if out == text:
+        return 0
+    try:
+        _commit_config(path, text, out, backup=migrated_changed)
+    except ValueError as exc:
+        _emit("refuse", str(exc))
+        return 1
+    if skills_changed:
         print("[hermes-config] stripped skills from platform_toolsets")
+    if migrated_changed and reason:
+        print(f"[hermes-config] {reason}")
     return 0
 
 
@@ -471,12 +1207,18 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Validate only; do not write",
     )
+    parser.add_argument(
+        "--template",
+        default="",
+        help="Template used when HERMES_CONTEXT_MCP=1 (default: $HERMES_CONFIG_TEMPLATE)",
+    )
     args = parser.parse_args(argv)
     if args.config:
         path = Path(args.config)
     else:
         path = Path(os.environ.get("HERMES_HOME", "/opt/data")) / "config.yaml"
-    return process_path(path, write=not args.check)
+    template = Path(args.template) if args.template else None
+    return process_path(path, write=not args.check, template=template)
 
 
 if __name__ == "__main__":

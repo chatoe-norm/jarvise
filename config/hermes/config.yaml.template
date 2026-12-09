@@ -51,13 +51,18 @@ platform_toolsets:
   # MCP --tools-only may still expose skill_view / skills_list for Cursor; /v1/runs does not.
   api_server:
     - web
+    # >>> jarvise-context-mcp (managed) api_server >>>
     - mcp-jarvise-context
+    # <<< jarvise-context-mcp (managed) api_server <<<
   cli:
     - web
+    # >>> jarvise-context-mcp (managed) cli >>>
     - no_mcp
+    # <<< jarvise-context-mcp (managed) cli <<<
 
 # HTTP MCP client. The bearer is an env reference, never a literal token.
 # Unset JARVISE_CONTEXT_MCP_TOKEN stays unrendered and Hermes refuses the server.
+# >>> jarvise-context-mcp (managed) mcp_servers >>>
 mcp_servers:
   jarvise-context:
     url: http://jarvise-context-mcp:8095/mcp
@@ -76,6 +81,7 @@ mcp_servers:
       # until docs/ops/hermes-stage-a.md says that checklist is done.
     sampling:
       enabled: false
+# <<< jarvise-context-mcp (managed) mcp_servers <<<
 
 platforms:
   api_server:

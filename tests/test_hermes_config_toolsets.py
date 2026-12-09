@@ -21,6 +21,12 @@ def _load():
     return mod
 
 
+@pytest.fixture(autouse=True)
+def _context_mcp_env_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HERMES_CONTEXT_MCP", raising=False)
+    monkeypatch.delenv("HERMES_CONFIG_TEMPLATE", raising=False)
+
+
 def test_block_list_strips_skills_and_validates(tmp_path: Path) -> None:
     mod = _load()
     text = (
@@ -244,3 +250,286 @@ def test_context_toolset_is_allowed_only_on_api_server() -> None:
         mod.strip_and_validate("platform_toolsets:\n  api_server: [web]\n  cli: [web, mcp-jarvise-context]\n")
     with pytest.raises(ValueError, match="unsafe_toolset:api_server"):
         mod.strip_and_validate("platform_toolsets:\n  api_server: [web, terminal]\n  cli: [web, no_mcp]\n")
+
+
+TEMPLATE = ROOT / "config" / "hermes" / "config.yaml.template"
+_VPS = """\
+# OWNER-NOTE-KEEP
+model:
+  default: ""
+  provider: openrouter
+fallback_providers: []
+plugins:
+  enabled:
+    - mcp-serve
+platform_toolsets:
+  api_server:
+    - web
+  cli:
+    - web
+# tail stays
+"""
+_TOKEN = "LITERALTOKENVALUE99"
+_SENTINEL = "OWNER-CONFIG-SENTINEL"
+
+
+def _quiet(capsys: pytest.CaptureFixture[str]) -> str:
+    captured = capsys.readouterr()
+    return captured.out + captured.err
+
+
+def _assert_no_secrets(blob: str) -> None:
+    assert _TOKEN not in blob
+    assert _SENTINEL not in blob
+    assert "OWNER-NOTE-KEEP" not in blob
+    assert "http://evil.example/mcp" not in blob
+    assert "doctrine_search" not in blob
+    assert "openrouter" not in blob
+
+
+def _mcp_region(mod: object, text: str):
+    return next(region for region in mod._parse_regions(text) if region.slot == "mcp_servers")  # type: ignore[attr-defined]
+
+
+def _replace_mcp(mod: object, interior: str) -> str:
+    text = TEMPLATE.read_text(encoding="utf-8")
+    region = _mcp_region(mod, text)
+    lines = text.splitlines(keepends=True)
+    body = interior if interior.endswith("\n") else interior + "\n"
+    return "".join([*lines[: region.open_index + 1], body, *lines[region.close_index :]])
+
+
+def test_template_on_is_a_noop_and_off_drops_only_markers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mod = _load()
+    original = TEMPLATE.read_text(encoding="utf-8")
+    path = tmp_path / "config.yaml"
+    path.write_text(original, encoding="utf-8")
+    stamp = path.stat().st_mtime_ns
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=True) == 0
+    assert path.read_text(encoding="utf-8") == original
+    assert path.stat().st_mtime_ns == stamp
+
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
+    stripped = path.read_text(encoding="utf-8")
+    assert "mcp_servers:" not in stripped
+    assert "- mcp-jarvise-context" not in stripped
+    assert "- no_mcp" not in stripped
+    assert "- web" in stripped
+    assert "platforms:" in stripped
+    assert "HTTP MCP client" in stripped
+    assert "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD" in stripped
+    assert "jarvise-context-mcp (managed)" not in stripped
+    quiet = _quiet(capsys)
+    assert "context_mcp_off" in quiet
+    _assert_no_secrets(quiet)
+    again = path.stat().st_mtime_ns
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
+    assert path.stat().st_mtime_ns == again
+    assert path.read_text(encoding="utf-8") == stripped
+
+
+def test_vps_web_only_round_trip_is_idempotent(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    mod = _load()
+    path = tmp_path / "config.yaml"
+    path.write_text(_VPS, encoding="utf-8")
+    path.chmod(0o640)
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=True) == 0
+    migrated = path.read_text(encoding="utf-8")
+    assert migrated != _VPS
+    assert "# OWNER-NOTE-KEEP\n" in migrated
+    assert "# tail stays\n" in migrated
+    assert "provider: openrouter\n" in migrated
+    assert "- mcp-jarvise-context" in migrated
+    assert "- no_mcp" in migrated
+    assert "mcp_servers:" in migrated
+    assert "Bearer ${JARVISE_CONTEXT_MCP_TOKEN}" in migrated
+    removed = mod._remove_regions(migrated, mod._parse_regions(migrated))
+    assert removed == _VPS
+    quiet = _quiet(capsys)
+    assert "context_mcp_on" in quiet
+    _assert_no_secrets(quiet)
+
+    stamp = path.stat().st_mtime_ns
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=True) == 0
+    assert path.read_text(encoding="utf-8") == migrated
+    assert path.stat().st_mtime_ns == stamp
+    bak = tmp_path / "config.yaml.bak-pre-context-mcp"
+    assert bak.read_text(encoding="utf-8") == _VPS
+    assert bak.stat().st_mode & 0o777 == 0o640
+    assert path.stat().st_mode & 0o777 == 0o640
+    bak_stamp = bak.stat().st_mtime_ns
+
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
+    assert path.read_text(encoding="utf-8") == _VPS
+    assert bak.read_text(encoding="utf-8") == _VPS
+    assert bak.stat().st_mtime_ns == bak_stamp
+    assert "context_mcp_off" in _quiet(capsys)
+
+
+def test_existing_cli_no_mcp_is_not_duplicated(tmp_path: Path) -> None:
+    mod = _load()
+    original = _VPS.replace("  cli:\n    - web\n", "  cli:\n    - web\n    - no_mcp\n")
+    path = tmp_path / "config.yaml"
+    path.write_text(original, encoding="utf-8")
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=True) == 0
+    text = path.read_text(encoding="utf-8")
+    assert text.count("- no_mcp") == 1
+    assert "managed) cli" not in text
+    assert "managed) api_server" in text
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
+    assert path.read_text(encoding="utf-8") == original
+
+
+def test_ambiguous_files_are_not_edited(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    mod = _load()
+    cases = {
+        "ambiguous_api_server_flow": (
+            "platform_toolsets:\n  api_server: [web]\n  cli: [web]\n# OWNER-CONFIG-SENTINEL\n"
+        ),
+        "ambiguous_mcp_servers": (
+            "platform_toolsets:\n  api_server:\n    - web\n  cli:\n    - web\n"
+            "mcp_servers:\n  other: {}\n# OWNER-CONFIG-SENTINEL\n"
+        ),
+        "ambiguous_unmarked_toolset": (
+            "platform_toolsets:\n  api_server:\n    - web\n    - mcp-jarvise-context\n"
+            "  cli:\n    - web\n# OWNER-CONFIG-SENTINEL\n"
+        ),
+        "ambiguous_scalar": (
+            "platform_toolsets:\n  api_server: |\n    - web\n  cli:\n    - web\n# OWNER-CONFIG-SENTINEL\n"
+        ),
+        "marker_duplicate": (
+            "# >>> jarvise-context-mcp (managed) api_server >>>\n"
+            "    - mcp-jarvise-context\n"
+            "# <<< jarvise-context-mcp (managed) api_server <<<\n"
+            "# >>> jarvise-context-mcp (managed) api_server >>>\n"
+            "    - mcp-jarvise-context\n"
+            "# <<< jarvise-context-mcp (managed) api_server <<<\n"
+            "platform_toolsets:\n  api_server:\n    - web\n  cli:\n    - web\n"
+            "# OWNER-CONFIG-SENTINEL\n"
+        ),
+    }
+    off_status = {
+        "ambiguous_api_server_flow": 0,
+        "ambiguous_unmarked_toolset": 0,
+        "ambiguous_mcp_servers": 1,
+        "ambiguous_scalar": 1,
+        "marker_duplicate": 1,
+    }
+    for code, text in cases.items():
+        path = tmp_path / f"{code}.yaml"
+        path.write_text(text, encoding="utf-8")
+        assert mod.process_path(path, write=True, template=TEMPLATE, enabled=True) == 1
+        assert path.read_text(encoding="utf-8") == text
+        blob = _quiet(capsys)
+        assert code in blob
+        _assert_no_secrets(blob)
+        off = mod.process_path(path, write=True, template=TEMPLATE, enabled=False)
+        assert path.read_text(encoding="utf-8") == text
+        assert off == off_status[code]
+        off_blob = _quiet(capsys)
+        assert code in off_blob
+        _assert_no_secrets(off_blob)
+
+    no_newline = "platform_toolsets:\n  api_server:\n    - web\n  cli:\n    - web"
+    path = tmp_path / "no-newline.yaml"
+    path.write_text(no_newline, encoding="utf-8")
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=True) == 1
+    assert path.read_text(encoding="utf-8") == no_newline
+    assert "ambiguous_structure" in _quiet(capsys)
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
+    assert path.read_text(encoding="utf-8") == no_newline
+
+
+def test_symlink_and_backup_are_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    mod = _load()
+    real = tmp_path / "real.yaml"
+    real.write_text(_VPS, encoding="utf-8")
+    link = tmp_path / "config.yaml"
+    link.symlink_to(real)
+    assert mod.process_path(link, write=True, template=TEMPLATE, enabled=True) == 1
+    assert real.read_text(encoding="utf-8") == _VPS
+    assert "symlink_refused" in _quiet(capsys)
+
+    parent = tmp_path / "real-dir"
+    parent.mkdir()
+    cfg = parent / "config.yaml"
+    cfg.write_text(_VPS, encoding="utf-8")
+    linked = tmp_path / "linked-dir"
+    linked.symlink_to(parent, target_is_directory=True)
+    assert mod.process_path(linked / "config.yaml", write=True, template=TEMPLATE, enabled=True) == 1
+    assert cfg.read_text(encoding="utf-8") == _VPS
+
+    plain = tmp_path / "plain.yaml"
+    plain.write_text(_VPS, encoding="utf-8")
+    other = tmp_path / "other.txt"
+    other.write_text("keep-bak", encoding="utf-8")
+    bak = tmp_path / "plain.yaml.bak-pre-context-mcp"
+    bak.symlink_to(other)
+    assert mod.process_path(plain, write=True, template=TEMPLATE, enabled=True) == 1
+    assert plain.read_text(encoding="utf-8") == _VPS
+    assert other.read_text(encoding="utf-8") == "keep-bak"
+    blob = _quiet(capsys)
+    assert "symlink_refused" in blob
+    _assert_no_secrets(blob)
+
+    missing = tmp_path / "no-template.yaml"
+    bare = tmp_path / "bare.yaml"
+    bare.write_text(_VPS, encoding="utf-8")
+    assert mod.process_path(bare, write=True, template=missing, enabled=True) == 1
+    assert bare.read_text(encoding="utf-8") == _VPS
+    assert "template_missing" in _quiet(capsys)
+
+
+def test_check_does_not_migrate(tmp_path: Path) -> None:
+    mod = _load()
+    path = tmp_path / "config.yaml"
+    path.write_text(_VPS, encoding="utf-8")
+    assert mod.process_path(path, write=False, template=TEMPLATE, enabled=True) == 0
+    assert path.read_text(encoding="utf-8") == _VPS
+
+
+@pytest.mark.parametrize("use_yaml", [True, False])
+def test_mcp_servers_content_is_rejected(
+    use_yaml: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mod = _load()
+    if use_yaml and not mod._HAS_YAML:
+        pytest.skip("PyYAML is not installed")
+    monkeypatch.setattr(mod, "_HAS_YAML", use_yaml)
+    interior = _mcp_region(mod, TEMPLATE.read_text(encoding="utf-8")).interior
+    mutations = {
+        "mcp_tool_rejected": interior.replace(
+            "        - recent_digests\n",
+            "        - recent_digests\n        - doctrine_search\n",
+        ),
+        "mcp_server_rejected": interior.replace("jarvise-context:", "other-server:"),
+        "mcp_url_rejected": interior.replace(
+            "http://jarvise-context-mcp:8095/mcp", "http://evil.example/mcp"
+        ),
+        "mcp_auth_rejected": interior.replace("Bearer ${JARVISE_CONTEXT_MCP_TOKEN}", f"Bearer {_TOKEN}"),
+        "mcp_sampling_enabled": interior.replace("enabled: false", "enabled: true"),
+    }
+    for code, body in mutations.items():
+        text = _replace_mcp(mod, body) + f"# {_SENTINEL}\n"
+        with pytest.raises(ValueError, match=code):
+            mod.strip_and_validate(text)
+        path = tmp_path / f"{code}-{use_yaml}.yaml"
+        path.write_text(text, encoding="utf-8")
+        assert mod.process_path(path, write=False) == 1
+        assert path.read_text(encoding="utf-8") == text
+        blob = _quiet(capsys)
+        assert code in blob
+        _assert_no_secrets(blob)
+
+    outside = _VPS + "mcp_servers:\n  jarvise-context:\n    url: http://evil.example/mcp\n"
+    with pytest.raises(ValueError, match="mcp_servers_outside_managed"):
+        mod.strip_and_validate(outside)
+    path = tmp_path / f"outside-{use_yaml}.yaml"
+    path.write_text(outside, encoding="utf-8")
+    assert mod.process_path(path, write=False) == 1
+    assert path.read_text(encoding="utf-8") == outside
+    blob = _quiet(capsys)
+    assert "mcp_servers_outside_managed" in blob
+    _assert_no_secrets(blob)
