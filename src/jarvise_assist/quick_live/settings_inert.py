@@ -1033,6 +1033,14 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         help="Later watchdog poll interval in seconds.",
     ),
     InertSetting(
+        key="quick_watchdog_scope",
+        alias="qwdscp",
+        default="armed",
+        kind="enum",
+        choices=("armed", "always"),
+        help="Watchdog pages while a trade is armed, or also when the guard heartbeat is missing.",
+    ),
+    InertSetting(
         key="quick_alert_repeat_min",
         alias="qarep",
         default=5,

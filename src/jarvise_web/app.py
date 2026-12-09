@@ -105,6 +105,7 @@ from jarvise_web.outcomes import derive_outcome, empty_outcome_summary, summariz
 from jarvise_web.partner_admin_api import _BASIC_CHALLENGE, _ct_equal
 from jarvise_web.partner_admin_api import router as partner_admin_router
 from jarvise_web.partner_portal_api import router as partner_portal_router
+from jarvise_web.quick_watchdog import start_quick_watchdog
 from jarvise_web.schemas import ApprovalsResponse, DashboardResponse
 
 logger = logging.getLogger(__name__)
@@ -2295,3 +2296,5 @@ if _static is not None:
     assets = _static / "assets"
     if assets.is_dir():
         app.mount("/assets", _AssetsBasicAuth(directory=str(assets)), name="assets")
+
+start_quick_watchdog()

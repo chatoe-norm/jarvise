@@ -69,6 +69,7 @@ from jarvise_paper.risk_monitor import run_risk_monitor as paper_risk_monitor
 from jarvise_paper.shadow_veto import digest_dir, run_shadow
 from jarvise_risk import kill_switch_state
 from jarvise_trade import live_risk_tick, live_trading_enabled, reconcile_live_orders
+from jarvise_web.quick_watchdog import publish_guard_gauges, read_guard_health
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +196,35 @@ def _analytics_db_path() -> Path:
     if raw:
         return Path(raw)
     return Path(__file__).resolve().parents[2] / "data" / "analytics" / "jarvise.db"
+
+
+_QUICK_HEALTH_WARNED = False
+
+
+def _quick_guard_health_body(now_ms: int) -> dict[str, Any]:
+    """Coarse guard fields. A read failure leaves the probe at 200.
+
+    The warning is once per failure streak. ``read_guard_health`` keeps the
+    database wait inside one second and usually returns the fallback itself.
+    """
+    global _QUICK_HEALTH_WARNED
+    body: dict[str, Any] = {
+        "ok": True,
+        "paper_only": True,
+        "quick_guard_ok": False,
+        "quick_guard_last_ok_age_s": None,
+    }
+    try:
+        snap = read_guard_health(_analytics_db_path(), now_ms)
+    except Exception as exc:
+        if not _QUICK_HEALTH_WARNED:
+            logger.warning("quick guard health failed: %s", type(exc).__name__)
+            _QUICK_HEALTH_WARNED = True
+        return body
+    _QUICK_HEALTH_WARNED = False
+    body["quick_guard_ok"] = snap.ok
+    body["quick_guard_last_ok_age_s"] = snap.last_ok_age_s
+    return body
 
 
 def htf_symbol_stats(symbols: str, timeframe: str) -> list[tuple[int, int]]:
@@ -1112,11 +1142,16 @@ class JobHandler(BaseHTTPRequestHandler):
             self._send(401, {"ok": False, "error": "unauthorized"})
             return
         if action == "health":
-            self._send(200, {"ok": True, "paper_only": True})
+            now_ms = int(time.time() * 1000)
+            self._send(200, _quick_guard_health_body(now_ms))
             return
         if action == "metrics":
             ks = kill_switch_state(strict=False)
             set_gauge("jarvise_kill_switch", 1.0 if ks.get("engaged") else 0.0)
+            try:
+                publish_guard_gauges(_analytics_db_path())
+            except Exception as exc:
+                logger.warning("quick guard metrics failed: %s", type(exc).__name__)
             metrics_body = render_prometheus()
             self._send_text(200, metrics_body)
             return
