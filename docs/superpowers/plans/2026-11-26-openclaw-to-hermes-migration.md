@@ -1,6 +1,8 @@
 # Jarvise: replace OpenClaw with Nous Research Hermes Agent
 
-Status: implementation plan; production was inspected read-only. No replacement, image pull, workflow import, or deployment has been performed.
+Status (2026-12-10): OpenClaw is retired. Hermes is the digest producer in the repo (`feat/retire-openclaw`). The inspection below is the 2026-11-26 baseline and is not the current runtime. Owner ops after merge are in `docs/ops/hermes-stage-a.md` (Post-merge ops runbook).
+
+Status at writing: implementation plan; production was inspected read-only. No replacement, image pull, workflow import, or deployment had been performed.
 
 Owner request: plan the replacement of `jarvise-openclaw-1` on Hostinger `76.13.218.48`, then hand implementation to Cursor. The owner confirmed **Nous Research Hermes Agent**.
 

@@ -1,6 +1,6 @@
 # Hermes Stage A — dormant OpenClaw replacement path
 
-Status: **implementation only**. Production OpenClaw remains the digest producer. No pilot, n8n import, VPS `.env` edit, or container replacement is authorized by this document alone. **Stage C remains blocked** until owner gates below are cleared and Claude Stage B has approved the shipped SHA.
+Status (2026-12-10): **OpenClaw is retired.** Hermes is the canonical digest producer via this change. The production `openclaw` container is already stopped, and compose no longer has an `openclaw` service or `openclaw_net`. Rollback cannot restore OpenClaw from compose: deactivate the Hermes n8n workflows, stop `hermes-ingest`, and leave published digests immutable. Stage A isolation rules in this file still bind the Hermes containers. Smoke (`JARVISE_HERMES_SMOKE=1`) still refuses unless the digest directory's final name is `pilot-digests`. The post-merge ops runbook below is the owner procedure after this branch merges. Agents report VPS `.env` keys as set or EMPTY and do not print values.
 
 ## Pins (resolved 2026-11-26)
 
@@ -19,7 +19,7 @@ Status: **implementation only**. Production OpenClaw remains the digest producer
 | MCP mode | `hermes mcp-serve --tools-only` (no conversation bridge, no `messages_send`, no `permissions_*`) |
 | HTTP `/v1/runs` toolsets | `web` only (`skills` removed — `skill_manage` is a persistent write path). MCP may still list `skill_view` / `skills_list`. |
 
-`HERMES_PROVIDER` and `HERMES_MODEL` have no silent default. Empty values make `/ingest` return `503 provider_unconfigured`. `fallback_providers: []` in the template. Do not use `openrouter/openrouter/auto`. Hermes takes its provider credential from the host variable `JARVISE_HERMES_OPENROUTER_KEY`, which compose injects as `OPENROUTER_API_KEY` inside the `hermes` container only. Jobs and OpenClaw keep the shared `OPENROUTER_API_KEY`. The Hermes key does not fall back to that shared key, and it is not `JARVISE_HERMES_API_KEY` (the adapter↔gateway password). The owner caps the Hermes key on the OpenRouter account (intended cap $50). That cap is not a Jarvise runtime constant.
+`HERMES_PROVIDER` and `HERMES_MODEL` have no silent default. Empty values make `/ingest` return `503 provider_unconfigured`. `fallback_providers: []` in the template. Do not use `openrouter/openrouter/auto`. Hermes takes its provider credential from the host variable `JARVISE_HERMES_OPENROUTER_KEY`, which compose injects as `OPENROUTER_API_KEY` inside the `hermes` container only. Jobs keeps the shared `OPENROUTER_API_KEY` for auto-decide and shadow veto. The Hermes key does not fall back to that shared key, and it is not `JARVISE_HERMES_API_KEY` (the adapter↔gateway password). The owner caps the Hermes key on the OpenRouter account (intended cap $50). That cap is not a Jarvise runtime constant.
 
 **Config seeding:** a missing `data/hermes/gateway/config.yaml` is copied from `config/hermes/config.yaml.template` by `infra/docker/init-hermes-plugins.sh`, and again by the image `stage2-hook.sh` `seed_one` only when the file is still missing. An existing file is not replaced from the template on deploy or on container start. `infra/docker/hermes_config_toolsets.py` then validates it: strip only an exact list item `skills` under `platform_toolsets.api_server` / `cli`, then require each set to be exactly `{web}`. Prefers `yaml.safe_load` when PyYAML is present (CI); the pinned Hermes image has no PyYAML, so a structural subset parser handles block/flow lists for those two keys only — it does **not** refuse merely because an unrelated nested `skills:` key exists, and it is not the old text-regex check. Unsafe toolsets (`terminal`, `file`, `skill_manage`, …) refuse start without rewriting. When already valid, the file bytes are left unchanged so model/provider/credential keys are stable. The image may still rewrite the file for a schema migration (`_config_version`). That migration is not a template render. The dashboard slot is compose env `HERMES_DASHBOARD`, not a key in this file. See [Hermes Desktop และค่าที่อยู่ถาวร](#hermes-desktop-และค่าที่อยู่ถาวร).
 
@@ -62,8 +62,8 @@ Completed runs without `runtime.provider` and `runtime.model` fail closed (`prov
 | Capability | Stage A |
 | --- | --- |
 | Public HTTPS web research via CONNECT proxy | Yes, port 443 and `allow_suffixes` only (Hermes → `hermes-egress`) |
-| Digest Markdown write | Adapter only (`hermes-ingest` → `pilot-digests`) |
-| Canonical `data/openclaw/workspace-ingest/digests` | Still OpenClaw; Hermes has no mount |
+| Digest Markdown write | Adapter only. Canonical dir `data/hermes/digests` (`JARVISE_HERMES_DIGEST_DIR`, container `/data/hermes/digests`). Smoke still requires the final name `pilot-digests` |
+| Canonical digest directory | `data/hermes/digests`. Jobs mounts it read-only at `/digests`. Code does not copy historical OpenClaw digests |
 | Messaging / Telegram / Discord | Disabled |
 | Approvals / shell / terminal / file / orders | Disabled in template + MCP `--tools-only` |
 | Qdrant / jobs / web / Redis / ledger | No network path (internal Hermes nets only) |
@@ -106,26 +106,28 @@ Pre-registration: `docs/research/2026-10-17-openclaw-shadow-veto-plan.md` §C.
 
 Stage A does **not** query production. Canonical cutover stays blocked until a later read-only check on merged tooling reports the window closed, or the owner documents an explicit deviation.
 
-## Activation (Stage C — owner instruction required)
+## Activation (Stage C)
 
-1. `wdpy` until CI/Deploy idle. Confirm Claude Stage B approval on the revised SHA.
-2. Refresh runtime SHA, health, free RAM, workflow IDs, universe (`jarvise universe show --json`), and shadow gate.
-3. Owner sets `JARVISE_HERMES_API_KEY`, `JARVISE_HERMES_INGEST_TOKEN`, `JARVISE_HERMES_OPENROUTER_KEY`, `HERMES_PROVIDER`, and `HERMES_MODEL` in VPS `.env` (agents report set/EMPTY only). `JARVISE_HERMES_OPENROUTER_KEY` is the separate Hermes OpenRouter key. It does not fall back to `OPENROUTER_API_KEY`.
-4. Start the opt-in stack from merged code by service name, with the prod overlay. Do not run a bare `docker compose --profile hermes up -d`. Name `hermes-egress`, then `hermes`, then `hermes-ingest`, then `hermes-dashboard-proxy`.
-5. Produce one pilot digest under `data/hermes/pilot-digests` only. Validate auth, timeout, tools, redeploy ownership.
-6. Quiesce only `jrvsNewsIngest0719`. Render/import Hermes workflow with `render-n8n-hermes-ingest.sh`; keep inactive until the writer is ready.
-7. Single writer: point adapter at the canonical digest directory, activate Hermes schedule, test one new slot without overwriting history.
-8. Observe two normal 07:00/19:00 runs plus reaction/RAG. OpenClaw stays running in its current compose service through this step. Retirement waits until every item below is done, and until Chana has given an explicit OK:
-   - the shadow study is closed, or the owner has documented a deviation
-   - a non-digest OpenClaw function inventory is written
-   - parity checks have passed
-   - an OpenClaw backup is retained for `JARVISE_HERMES_OPENCLAW_BACKUP_RETENTION_DAYS` (default **30** days; cutover procedure only, not read by the running stack). The nightly job `infra/backup/backup.sh` prunes dated backups under `backups/` after `JARVISE_BACKUP_KEEP` (default **14** days). Archive the pre-cutover OpenClaw backup outside `backups/`. Raising `JARVISE_BACKUP_KEEP` alone does not protect that copy: when `JARVISE_BACKUP_DEST` is set, the job runs `rsync -a --delete` of `backups/` onto the destination and deletes anything there that is not in `backups/`. A cutover or OpenClaw archive stored inside the mirror destination is deleted on the next off-box sync. Archive it outside `backups/` and outside the mirror destination. The 14-day prune still deletes a copy that was left under `backups/`.
-   - rollback has been rehearsed
-9. Set `JARVISE_DIGEST_PRODUCER=hermes` only after step 8 is complete, including Chana's explicit OK, and a later reviewed change has made Hermes the sole canonical producer. While OpenClaw is still a producer, leave this flag unset.
+This branch is the Stage C repo change. OpenClaw is already stopped on the VPS and is no longer in compose. Chana's cutover OK is the owner's order for this retirement. Follow [Post-merge ops runbook](#post-merge-ops-runbook-2026-12-10) after merge. Do not run a bare `docker compose --profile hermes up -d`.
+
+An OpenClaw backup taken before retirement is retained for `JARVISE_HERMES_OPENCLAW_BACKUP_RETENTION_DAYS` (default **30** days; cutover procedure only, not read by the running stack). The nightly job `infra/backup/backup.sh` prunes dated backups under `backups/` after `JARVISE_BACKUP_KEEP` (default **14** days) and now writes `hermes-digests.tgz` instead of `openclaw.tgz`. Archive the pre-cutover OpenClaw backup outside `backups/`. Raising `JARVISE_BACKUP_KEEP` alone does not protect that copy: when `JARVISE_BACKUP_DEST` is set, the job runs `rsync -a --delete` of `backups/` onto the destination and deletes anything there that is not in `backups/`. A cutover or OpenClaw archive stored inside the mirror destination is deleted on the next off-box sync. Archive it outside `backups/` and outside the mirror destination. The 14-day prune still deletes a copy that was left under `backups/`.
 
 ### Stage C search-backend host
 
-If the owner approves an external web-search backend for Stage C, the owner reviews its hostname and adds it explicitly to `config/hermes/connect-allowlist.json` `allow_suffixes` before the pilot. Add the same host to `config/hermes/source-policy.json` only when it is also a citation source. Until that allowlist entry exists, the proxy denies the host with `connect_not_allowlisted`. No search-backend host is added by this note.
+This change adds **no** host to `config/hermes/connect-allowlist.json` or `config/hermes/source-policy.json`. If Hermes needs an external web-search backend, the hostname is an **owner decision**: the owner reviews it and adds it to `allow_suffixes` before the first live slot. Add the same host to `source-policy.json` only when it is also a citation source. Until that allowlist entry exists, the proxy denies the host with `connect_not_allowlisted`.
+
+## Post-merge ops runbook (2026-12-10)
+
+Owner steps after this branch is on `main`. Agents do not edit VPS `.env` and do not print token values. Report each secret as set or EMPTY.
+
+1. In `/opt/jarvise/.env`, set `JARVISE_DIGEST_PRODUCER=hermes`. Confirm `JARVISE_HERMES_API_KEY`, `JARVISE_HERMES_INGEST_TOKEN`, `JARVISE_HERMES_OPENROUTER_KEY`, `HERMES_PROVIDER`, and `HERMES_MODEL` are set. `JARVISE_HERMES_OPENROUTER_KEY` does not fall back to `OPENROUTER_API_KEY`. Unset `JARVISE_DIGEST_PRODUCER` also means Hermes. A leftover value `openclaw` is treated as unknown: staleness still alerts, and the backfill slot-check does not fire.
+2. `mkdir -p /opt/jarvise/data/hermes/digests`. Owner is `JARVISE_UID` (the adapter uid, default 1000), not `HERMES_UID`. Deploy's chown does this on the next run; creating it first lets the adapter write before that. Do not delete `data/openclaw`.
+3. Optional: copy historical digest files from `data/openclaw/workspace-ingest/digests/` into `data/hermes/digests/`. Code does not copy them. Copy files only (`YYYY-MM-DD-00.md` and `YYYY-MM-DD-12.md`). Do not copy `data/hermes/gateway/.env` or gateway secrets.
+4. From `/opt/jarvise`, with the prod overlay, rebuild and recreate by name: `hermes-egress`, then `hermes`, then `hermes-ingest`, then `hermes-dashboard-proxy` if that proxy is already in use. Then recreate `jobs` so it picks up the read-only mount `./data/hermes/digests:/digests:ro`. GitHub Deploy does not start the `hermes` profile.
+5. In the n8n UI, deactivate `jrvsNewsIngest0719` and `jrvsNewsBackfill0720`. Those workflow files are deleted from git.
+6. Render both Hermes workflows with `infra/docker/render-n8n-hermes-ingest.sh` (needs `JARVISE_HERMES_INGEST_TOKEN` and `JARVISE_JOBS_TOKEN` in the environment). Import with the printed `docker exec -i jarvise-n8n-1 sh -c 'cat > /tmp/...'` lines. Do not `docker cp` a root `0600` file. CLI import deactivates and does not activate. Delete the temp copy in the container and the host render directory.
+7. After the owner's OK, activate `jrvsHermesIngest0719` (07:00 and 19:00 Asia/Bangkok) and `jrvsHermesBackfill0720` (07:20 and 19:20) in the n8n UI. Do not `publish:workflow` from the render script.
+8. Verify the first slot: `hermes-ingest` logs show one admitted slot, `data/hermes/digests` has the UTC filename (`-00.md` for 07:00, `-12.md` for 19:00), and a second call for the same slot is a replay. `POST /jobs/digest-slot-check` returns `slot_label` (`YYYY-MM-DDTHH`) and `file`. A missing digest directory is stale, not a 500.
 
 ## Gateway image (`jarvise-hermes:local`)
 
@@ -714,24 +716,22 @@ Deploy (`vps-deploy.sh`) ไม่ได้ `--profile hermes` จึงไม�
 
 Triggers: missed/duplicate slots, auth/tool exposure, historical-file changes, repeated provider failures, freshness/parse/RAG regressions, resource pressure, LearningYard/safety impact.
 
-Order:
+Compose cannot start OpenClaw. Rollback is:
 
-1. Disable only the Hermes ingest workflow; wait/cancel in-flight adapter work.
+1. Deactivate `jrvsHermesIngest0719` and `jrvsHermesBackfill0720` in the n8n UI. Wait or cancel in-flight adapter work.
 2. Stop `hermes-ingest` so it cannot publish later.
-3. Restore the pinned OpenClaw workflow/publication state. Step 8 leaves OpenClaw running, so a rollback before a later retirement confirms that OpenClaw is still up and restores its publication state. Start OpenClaw only if a later reviewed change had stopped it.
-4. Verify OpenClaw is the sole canonical producer; re-enable `jrvsNewsIngest0719`.
-5. Keep already-published valid Hermes files immutable; mark the producer boundary in metadata.
-6. Keep trading/safety jobs running. Never `compose down -v`, never prune volumes, never restore the trading ledger for this rollback.
+3. Leave already-published digest files immutable. Do not delete `data/hermes/digests` or `data/openclaw`.
+4. Keep trading and safety jobs running. Never `compose down -v`, never prune volumes, never restore the trading ledger for this rollback.
 
 ## Owner gates before any pilot (still open)
 
 - [ ] Hermes owner secrets set (`JARVISE_HERMES_API_KEY`, `JARVISE_HERMES_INGEST_TOKEN`, `JARVISE_HERMES_OPENROUTER_KEY`) plus `HERMES_PROVIDER` and `HERMES_MODEL`
-- [ ] Free RAM confirmed beside still-running 4 GiB OpenClaw
+- [ ] Free RAM confirmed. OpenClaw is stopped and is not in compose
 - [ ] Shadow window status decided
 - [ ] Claude Stage B approval on the PR
 - [ ] Explicit owner cutover / `fdpy` instruction for Stage C
 - [ ] If the owner approves an external web-search backend for Stage C, its hostname is reviewed by the owner and added to `config/hermes/connect-allowlist.json` `allow_suffixes` before the pilot (and to `source-policy.json` only if it is also a citation source). Otherwise the proxy denies it with `connect_not_allowlisted`
-- [ ] Before Stage C activation, and after the custom gateway image is on `main`, rebuild and recreate `hermes-egress`, `hermes`, and `hermes-ingest` by those service names (not a bare `--profile hermes up -d`). Verify the gateway tag `jarvise-hermes:local`, `import jarvise_trader`, baked `digest.py` and `policy.py` hashes against merged `main`, the egress allowlist mount, flags still off, `JARVISE_DIGEST_PRODUCER` unset or empty, and LearningYard `127.0.0.1:8642` untouched. The Desktop dashboard stays on Tailscale `${HERMES_DASHBOARD_PORT:-9119}` with basic auth; do not publish that port on `0.0.0.0` or on the public IPv4, and do not publish host `8642`. GitHub Deploy omits `--profile hermes` and does not do this. Baking the library does not wire S4 and does not enable trading
+- [ ] Before Stage C activation, and after the custom gateway image is on `main`, rebuild and recreate `hermes-egress`, `hermes`, and `hermes-ingest` by those service names (not a bare `--profile hermes up -d`). Verify the gateway tag `jarvise-hermes:local`, `import jarvise_trader`, baked `digest.py` and `policy.py` hashes against merged `main`, the egress allowlist mount, flags still off, `JARVISE_DIGEST_PRODUCER=hermes` (unset also means Hermes), and LearningYard `127.0.0.1:8642` untouched. The Desktop dashboard stays on Tailscale `${HERMES_DASHBOARD_PORT:-9119}` with basic auth; do not publish that port on `0.0.0.0` or on the public IPv4, and do not publish host `8642`. GitHub Deploy omits `--profile hermes` and does not do this. Baking the library does not wire S4 and does not enable trading
 
 ## MCP manual check (when profile is running)
 
@@ -745,4 +745,4 @@ Order:
 
 ## Deploy ownership note
 
-`vps-deploy.sh` chowns all of `data/` to `JARVISE_UID`, then re-chowns **only** `data/hermes/gateway` to `HERMES_UID` (10000). Adapter and pilot digests stay on `JARVISE_UID`. Canonical Stage C publication must keep the adapter on `JARVISE_UID` against the existing digest directory without rewriting historical file ownership/mtimes.
+`vps-deploy.sh` chowns all of `data/` except `data/hermes` to `JARVISE_UID`, then chowns `data/hermes/adapter`, `data/hermes/pilot-digests`, and `data/hermes/digests` to `JARVISE_UID`. It chowns **only** `data/hermes/gateway` to `HERMES_UID` (10000). `chown` does not change mtimes. It does not delete `data/openclaw`. GitHub Deploy still omits `--profile hermes`.
