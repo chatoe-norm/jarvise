@@ -854,6 +854,192 @@ def test_policy_slot_counts_the_flat_hole() -> None:
     assert policy_slot(_Intent(1, False, False)) == 1
 
 
+def test_two_losses_then_a_win_lock_with_no_admission_between(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _open_policy(conn)
+        book = _book()
+        specs = (
+            ("intent-1", "BTCUSDT", "entry-1", "55", "56", 1, 2, "-0.2"),
+            ("intent-eth", "ETHUSDT", "entry-eth", "65", "66", 3, 4, "-0.2"),
+            ("intent-sol", "SOLUSDT", "entry-sol", "75", "76", 5, 6, "1"),
+        )
+        for intent, symbol, holder, entry, exit_id, a, b, pnl in specs:
+            assert _admit(
+                conn, book, fp, symbol=symbol, holder=holder, proposal=_deal(intent, u="1", risk="0.2")
+            ).ok
+            _close(
+                conn,
+                fp,
+                book,
+                intent=intent,
+                symbol=symbol,
+                entry_id=entry,
+                exit_id=exit_id,
+                entry_trade=a,
+                exit_trade=b,
+                pnl=pnl,
+                when=WALL + a,
+            )
+            _finish_settle(conn, fp, intent, symbol, WALL + a)
+        locked = _admit(
+            conn,
+            book,
+            fp,
+            symbol="BNBUSDT",
+            holder="entry-bnb",
+            proposal=_deal("intent-bnb", u="1", risk="0.2"),
+            wall=WALL + 10,
+            mono=WALL + 10,
+        )
+        assert locked.reason == "streak_lock"
+    finally:
+        conn.close()
+
+
+def test_loss_then_win_then_loss_does_not_lock(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _open_policy(conn)
+        book = _book()
+        specs = (
+            ("intent-1", "BTCUSDT", "entry-1", "55", "56", 1, 2, "-0.2"),
+            ("intent-eth", "ETHUSDT", "entry-eth", "65", "66", 3, 4, "1"),
+            ("intent-sol", "SOLUSDT", "entry-sol", "75", "76", 5, 6, "-0.2"),
+        )
+        for intent, symbol, holder, entry, exit_id, a, b, pnl in specs:
+            assert _admit(
+                conn, book, fp, symbol=symbol, holder=holder, proposal=_deal(intent, u="1", risk="0.2")
+            ).ok
+            _close(
+                conn,
+                fp,
+                book,
+                intent=intent,
+                symbol=symbol,
+                entry_id=entry,
+                exit_id=exit_id,
+                entry_trade=a,
+                exit_trade=b,
+                pnl=pnl,
+                when=WALL + a,
+            )
+            _finish_settle(conn, fp, intent, symbol, WALL + a)
+        nxt = _admit(
+            conn,
+            book,
+            fp,
+            symbol="BNBUSDT",
+            holder="entry-bnb",
+            proposal=_deal("intent-bnb", u="1", risk="0.2"),
+            wall=WALL + 10,
+            mono=WALL + 10,
+        )
+        assert nxt.ok, nxt.reason
+    finally:
+        conn.close()
+
+
+def test_reenable_baseline_equal_to_the_close_still_counts(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _open_policy(conn)
+        book = _book()
+        for spec in (
+            ("intent-1", "BTCUSDT", "entry-1", "55", "56", 1, 2),
+            ("intent-eth", "ETHUSDT", "entry-eth", "65", "66", 3, 4),
+        ):
+            intent, symbol, holder, entry, exit_id, a, b = spec
+            assert _admit(
+                conn, book, fp, symbol=symbol, holder=holder, proposal=_deal(intent, u="1", risk="0.2")
+            ).ok
+            _close(
+                conn,
+                fp,
+                book,
+                intent=intent,
+                symbol=symbol,
+                entry_id=entry,
+                exit_id=exit_id,
+                entry_trade=a,
+                exit_trade=b,
+                pnl="-0.2",
+                when=WALL,
+            )
+            _finish_settle(conn, fp, intent, symbol, WALL)
+        from jarvise_assist.quick_live.day_record import reenable_streak
+
+        assert reenable_streak(conn, venue=VENUE, account_fp=fp, now_ms=WALL)[0]
+        locked = _admit(
+            conn,
+            book,
+            fp,
+            symbol="SOLUSDT",
+            holder="entry-sol",
+            proposal=_deal("intent-sol", u="1", risk="0.2"),
+            wall=WALL,
+            mono=WALL,
+        )
+        assert locked.reason == "streak_lock"
+    finally:
+        conn.close()
+
+
+def test_stale_clock_cannot_replace_a_newer_lock(tmp_path: Path) -> None:
+    from jarvise_assist.quick_live.day_record import PolicyWrites, persist_policy_writes
+
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_streak_lock (
+                venue, account_fp, locked, locked_at_ms, locked_day_id,
+                reenable_baseline_ms, set_by
+            ) VALUES (?, ?, 1, ?, ?, 0, 'ledger')
+            """,
+            (VENUE, fp, 5_000, "2026-12-10@0000"),
+        )
+        conn.commit()
+        persist_policy_writes(conn, PolicyWrites(lock=(VENUE, fp, 4_000, "2026-12-09@0000", 0)))
+        row = conn.execute(
+            "SELECT locked, locked_at_ms, locked_day_id FROM assist_quick_streak_lock WHERE account_fp=?",
+            (fp,),
+        ).fetchone()
+        assert int(row["locked"]) == 1
+        assert int(row["locked_at_ms"]) == 5_000
+        assert str(row["locked_day_id"]) == "2026-12-10@0000"
+        persist_policy_writes(conn, PolicyWrites(lock=(VENUE, fp, 6_000, "2026-12-11@0000", 0)))
+        moved = conn.execute(
+            "SELECT locked_at_ms, locked_day_id FROM assist_quick_streak_lock WHERE account_fp=?",
+            (fp,),
+        ).fetchone()
+        assert int(moved["locked_at_ms"]) == 6_000
+        assert str(moved["locked_day_id"]) == "2026-12-11@0000"
+        conn.execute(
+            """
+            UPDATE assist_quick_streak_lock
+            SET locked=0, locked_at_ms=NULL, locked_day_id=NULL,
+                reenable_baseline_ms=6000, set_by='owner'
+            WHERE account_fp=?
+            """,
+            (fp,),
+        )
+        conn.commit()
+        persist_policy_writes(conn, PolicyWrites(lock=(VENUE, fp, 7_000, "2026-12-12@0000", 0)))
+        again = conn.execute(
+            """
+            SELECT locked, locked_day_id, reenable_baseline_ms
+            FROM assist_quick_streak_lock WHERE account_fp=?
+            """,
+            (fp,),
+        ).fetchone()
+        assert int(again["locked"]) == 1
+        assert str(again["locked_day_id"]) == "2026-12-12@0000"
+        assert int(again["reenable_baseline_ms"]) == 6_000
+    finally:
+        conn.close()
+
+
 def test_window_matches_day_window_for_the_frozen_clock() -> None:
     now = _bkk(2026, 12, 9, 0, 0)
     day_id, start, end = day_window(now, "00:00")

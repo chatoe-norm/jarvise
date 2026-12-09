@@ -40,11 +40,13 @@ group add to no group's count. They still count toward slots when the caller
 includes them in ``held_slots``. ``held_slots`` and ``open_positions`` must
 come from one ledger read. This module does not compare the two.
 
-The streak count is history only. A later win resets it, including a win from
-an older open that closes after the losses, and that reset would unlock the
-bot with no owner re-enable. PR-7b must persist the lock. A trade closed
-exactly at ``reenable_baseline_ms`` still counts. PR-7b stamps that baseline
-after the last close it wants to forgive.
+``consecutive_losses`` is the trailing count. A win resets that count. The
+latch is ``max_consecutive_losses``: the highest running count of any ordered
+prefix since the cutoff. A win resets the running count and does not clear
+the peak, so a later win does not unlock the bot. PR-7b must persist the
+lock for the window it was set in. A trade closed exactly at
+``reenable_baseline_ms`` still counts. PR-7b stamps that baseline after the
+last close it wants to forgive.
 
 Refusal order, first match wins: ``policy_invalid``, ``unmapped_symbol``,
 ``streak_lock``, ``max_concurrent``, ``group_cap``, ``day_cap``. An exact tie
@@ -546,8 +548,8 @@ def consecutive_losses(
     exactly at ``reenable_baseline_ms``. PR-7b stamps that baseline after the
     last close it wants to forgive. ``net_r`` is the trade's own planned R.
 
-    The count is history only. A later win resets it and would unlock the bot
-    with no owner re-enable. PR-7b must persist the lock.
+    The count is the trailing tally only. ``max_consecutive_losses`` is the
+    latch: a later win resets this tally and does not clear that peak.
 
     Each row is a 2-item sequence: a tuple, a list, or a namedtuple. A wrong
     shape raises ``ValueError("trade_row")``. Every ``net_r`` is checked
@@ -572,6 +574,42 @@ def consecutive_losses(
             elif kind == "win":
                 count = 0
         return count
+
+
+def max_consecutive_losses(
+    trades: Sequence[TradeRow],
+    *,
+    day_start_ms: int,
+    reenable_baseline_ms: int,
+    min_r: Decimal,
+) -> int:
+    """Peak running loss count at or after ``max(day_start_ms, reenable_baseline_ms)``.
+
+    Ordering and the cutoff match ``consecutive_losses``. A loss raises the
+    running count and the peak. A win resets the running count and leaves the
+    peak. A flat does neither. A later win therefore does not clear a latch
+    that an earlier prefix already reached. A trade closed exactly at
+    ``reenable_baseline_ms`` still counts.
+    """
+    if type(day_start_ms) is not int or type(reenable_baseline_ms) is not int:
+        raise TypeError("day_start_ms")
+    checked = tuple(_trade_row(item) for item in trades)
+    with localcontext(_POLICY_MONEY):
+        cutoff = day_start_ms if day_start_ms >= reenable_baseline_ms else reenable_baseline_ms
+        ordered = sorted(checked, key=lambda item: (item[0], -item[1]))
+        running = 0
+        peak = 0
+        for closed_ms, net_r in ordered:
+            if closed_ms < cutoff:
+                continue
+            kind = _classify_trade(net_r, min_r)
+            if kind == "loss":
+                running += 1
+                if running > peak:
+                    peak = running
+            elif kind == "win":
+                running = 0
+        return peak
 
 
 def _trade_row(item: object) -> tuple[int, Decimal]:
@@ -742,7 +780,7 @@ def _evaluate(proposal: PolicyInput) -> PolicyDecision:
         return PolicyDecision(False, POLICY_INVALID, "day_start")
     else:
         start_ms = proposal.day_start_ms
-    count = consecutive_losses(
+    count = max_consecutive_losses(
         proposal.closed_trades,
         day_start_ms=start_ms,
         reenable_baseline_ms=proposal.reenable_baseline_ms,

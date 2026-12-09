@@ -32,6 +32,7 @@ from jarvise_assist.quick_live.policy import (
     evaluate,
     group_blocks,
     load_policy_settings,
+    max_consecutive_losses,
     streak_locked,
     validate_invariants,
 )
@@ -454,6 +455,61 @@ def test_refusal_order() -> None:
     assert evaluate(day).reason == "day_cap"
     tie = _input(now_ms=now, gross_loss_u=Decimal("2.03"), proposed_u=Decimal("0.01"))
     assert evaluate(tie).ok is True
+
+
+def test_a_later_win_does_not_clear_a_loss_latch() -> None:
+    now = _bkk(2026, 12, 8, 12, 0)
+    _day_id, start, _end = day_window(now, "00:00")
+    trades = (
+        (start, Decimal("-1")),
+        (start + 1, Decimal("-1")),
+        (start + 2, Decimal("1")),
+    )
+    decision = evaluate(_input(now_ms=now, closed_trades=trades))
+    assert decision.reason == "streak_lock"
+    kwargs = {"day_start_ms": start, "reenable_baseline_ms": 0, "min_r": _MIN_R}
+    assert max_consecutive_losses(trades, **kwargs) == 2
+    assert consecutive_losses(trades, **kwargs) == 0
+
+
+def test_loss_win_loss_does_not_latch() -> None:
+    now = _bkk(2026, 12, 8, 12, 0)
+    _day_id, start, _end = day_window(now, "00:00")
+    trades = (
+        (start, Decimal("-1")),
+        (start + 1, Decimal("1")),
+        (start + 2, Decimal("-1")),
+    )
+    assert evaluate(_input(now_ms=now, closed_trades=trades)).ok is True
+    assert max_consecutive_losses(trades, day_start_ms=start, reenable_baseline_ms=0, min_r=_MIN_R) == 1
+
+
+def test_a_flat_trade_neither_latches_nor_clears() -> None:
+    now = _bkk(2026, 12, 8, 12, 0)
+    _day_id, start, _end = day_window(now, "00:00")
+    flat = evaluate(_input(now_ms=now, closed_trades=((start, Decimal(0)),)))
+    assert flat.ok is True
+    assert (
+        max_consecutive_losses(
+            ((start, Decimal(0)),), day_start_ms=start, reenable_baseline_ms=0, min_r=_MIN_R
+        )
+        == 0
+    )
+    forgiven = ((start - 1, Decimal("-1")), (start - 1, Decimal("-1")))
+    assert max_consecutive_losses(forgiven, day_start_ms=start, reenable_baseline_ms=start, min_r=_MIN_R) == 0
+    counted = ((start, Decimal("-1")),)
+    assert max_consecutive_losses(counted, day_start_ms=0, reenable_baseline_ms=start, min_r=_MIN_R) == 1
+    latched = evaluate(
+        _input(
+            now_ms=now,
+            closed_trades=(
+                (start, Decimal("-1")),
+                (start + 1, Decimal(0)),
+                (start + 2, Decimal("-1")),
+            ),
+        )
+    )
+    assert latched.reason == "streak_lock"
 
 
 def test_losses_before_the_day_start_do_not_lock() -> None:

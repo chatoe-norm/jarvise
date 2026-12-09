@@ -44,10 +44,10 @@ from decimal import Context, Decimal, localcontext
 from jarvise_assist.quick_live.policy import (
     POLICY_DECIMAL_PREC,
     PolicyInput,
-    consecutive_losses,
     day_window,
     evaluate,
     load_policy_settings,
+    max_consecutive_losses,
     streak_locked,
     validate_invariants,
 )
@@ -208,7 +208,8 @@ def persist_policy_writes(conn: sqlite3.Connection, writes: PolicyWrites) -> Non
                 locked_day_id=excluded.locked_day_id,
                 set_by='ledger'
             WHERE assist_quick_streak_lock.locked=0
-               OR assist_quick_streak_lock.locked_day_id IS NOT excluded.locked_day_id
+               OR assist_quick_streak_lock.locked_at_ms IS NULL
+               OR excluded.locked_at_ms > assist_quick_streak_lock.locked_at_ms
             """,
             writes.lock,
         )
@@ -361,7 +362,7 @@ def _assess(
     streak = _read_streak(conn, venue, account_fp, now_ms)
     if isinstance(streak, str):
         return LedgerResult(False, "policy_invalid", detail=streak)
-    count = consecutive_losses(
+    count = max_consecutive_losses(
         closed,
         day_start_ms=record.day_start_ms,
         reenable_baseline_ms=streak.reenable_baseline_ms,
