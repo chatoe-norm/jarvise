@@ -147,6 +147,16 @@ def test_closed_generation_order_stays_priced_as_main(tmp_path: Path) -> None:
     conn, fp = _account(tmp_path)
     try:
         book, _epoch = _closed_flat(conn, fp)
+        conn.execute(
+            """
+            UPDATE assist_quick_fill
+            SET intent_id='intent-1', leg='close'
+            WHERE venue=? AND account_fp=? AND symbol='BTCUSDT' AND trade_id=12
+              AND intent_id IS NULL
+            """,
+            (VENUE, fp),
+        )
+        conn.commit()
         _plant(
             conn,
             fp,

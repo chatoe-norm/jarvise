@@ -64,6 +64,21 @@ def _settle_flat(conn, fp) -> ExchangeBook:
     return book
 
 
+def _link_external_close(conn, fp, trade_id: int = 12) -> None:
+    """The owner ack does not link the fill. Policy needs that link."""
+    updated = conn.execute(
+        """
+        UPDATE assist_quick_fill
+        SET intent_id='intent-1', leg='close'
+        WHERE venue=? AND account_fp=? AND symbol='BTCUSDT' AND trade_id=?
+          AND intent_id IS NULL
+        """,
+        (VENUE, fp, trade_id),
+    )
+    assert updated.rowcount == 1
+    conn.commit()
+
+
 def _intent(conn, fp, intent_id: str):
     found = [
         item for item in project(conn, VENUE, fp, None, now_ms=_ACK).intents if item.intent_id == intent_id
@@ -102,6 +117,7 @@ def test_g1_main_rebuy_after_ack_does_not_revive_quick(tmp_path: Path) -> None:
         assert revived.phase == "FLAT"
         assert revived.open_qty == Decimal("0")
         assert "BTCUSDT" not in project(conn, VENUE, fp, None, now_ms=_ACK).contradicted_symbols
+        _link_external_close(conn, fp)
         refused = _admit(
             conn,
             book,
@@ -123,6 +139,7 @@ def test_g1_new_generation_does_not_claim_the_settled_quantity(tmp_path: Path) -
     conn, fp = _account(tmp_path)
     try:
         book = _settle_flat(conn, fp)
+        _link_external_close(conn, fp)
         assert _admit(
             conn,
             book,
@@ -153,6 +170,7 @@ def test_g1_position_lag_on_the_next_intent_is_a_mismatch(tmp_path: Path) -> Non
     conn, fp = _account(tmp_path)
     try:
         book = _settle_flat(conn, fp)
+        _link_external_close(conn, fp)
         assert _admit(
             conn,
             book,
