@@ -8,7 +8,7 @@
 |------|--------|-----|
 | RPO (data loss) | ≤ 24 h | Nightly backup; paper fills at most every 4 h, live orders are also recorded on the venue |
 | RTO (time to serve) | ≤ 60 min | Scripts restore SQLite + volumes; redeploy from `main` rebuilds images |
-| Safety after restore | Kill-switch engaged until reviewed | Redis state returns with the backup; the owner clears it on Ops after a written review |
+| Safety after restore | Kill-switch engaged until reviewed | A SQLite or Redis restore engages the kill switch before any writer starts; the owner clears it on Ops after a written review |
 
 ## What is backed up
 
@@ -50,7 +50,18 @@ cd /opt/jarvise
 bash infra/backup/restore.sh --from backups/2026-10-03 --sqlite
 ```
 
-Stops `jobs`, `web`, `n8n`; keeps a `jarvise.db.pre-restore.<ts>` copy; removes stale `-wal/-shm`; starts services. Opening the DB re-applies pending migrations (`PRAGMA user_version`).
+It runs these steps in order:
+
+1. For every requested component it requires the archive (`jarvise.db.gz`, `redis.tgz`, `qdrant.tgz`, or `openclaw.tgz`) to be in the backup directory, listed in `SHA256SUMS`, and to pass `sha256sum --strict` (a malformed manifest line fails). The listed name is the full filename after the hash and optional `*`, so an entry named `redis.tgz extra.bak` does not satisfy `redis.tgz`. Each requested tarball (`redis.tgz`, `qdrant.tgz`, `openclaw.tgz`) must extract cleanly and contain at least one member (`backup.sh` writes `.` for Redis and Qdrant and `data/openclaw` for OpenClaw; the `.` entry counts, and a zero-member archive is refused). Gzip that is not a tar and a truncated archive are refused the same way on GNU tar and bsdtar; `jarvise.db.gz` is checked with SQLite `integrity_check`. A missing archive, a name absent from the manifest, a bad or malformed checksum, or a corrupt tarball exits 2 before anything is stopped, the Redis volume is touched, or a file is replaced. A SQLite-only manifest with `--redis` or `--all` is refused. `--verify` alone still only checks the manifest and, when `jarvise.db.gz` is present, SQLite integrity.
+2. It refuses while `.env` has live trading on (`JARVISE_LIVE_TRADING=true`, or `1`, `yes`, `on`). A trailing ` # comment` on an unquoted value is ignored, and the same `#` outside quotes is ignored after a quoted value, so `true # comment` and `"true"  # c` still refuse. It also refuses when any existing `jobs`, `web`, or `n8n` container has that flag on (running, stopped, or restarting, because `compose start` reuses that container's environment), when the flag cannot be read, or when listing those containers fails. A service with no container is skipped. The numeric `JARVISE_UID`/`JARVISE_GID` check runs only when the restore includes SQLite. These checks run before anything is stopped. A `--qdrant` or `--openclaw` restore alone skips the live-trading checks.
+3. When the restore includes SQLite or Redis, it stops `jobs`, `web`, and `n8n`.
+4. It restores each requested component: SQLite (keeps `jarvise.db.pre-restore.<ts>` and, when those files exist, `jarvise.db-wal` and `jarvise.db-shm` with the same `.pre-restore.<ts>` suffix, then removes the live `-wal`/`-shm` and installs the DB owned by `JARVISE_UID:JARVISE_GID`, default `1000:1000`), then Redis, then Qdrant, then OpenClaw.
+5. It engages the kill switch in Redis and reads it back. A PING counts only when it exits 0 and prints `PONG`; each SET only when it exits 0 and prints `OK`; the GET only when it exits 0 and prints `1`. Engagement is after the Redis restore, so the backup's state cannot clear the switch, and after every other requested component.
+6. It starts the writers only after that readback. If Qdrant or OpenClaw fails, the writers stay stopped.
+
+If the switch cannot be engaged, the script exits 3 and leaves the writers stopped. Any abort from the writer stop attempt through the kill-switch readback (including an interrupt) also prints `restore aborted after the writers were stopped; do NOT start jobs web n8n until jarvise:kill_switch=1 is set (see docs/ops/disaster-recovery.md)` to stderr. If Redis was stopped by the failed step, run `docker compose start redis` and `docker compose exec -T redis redis-cli SET jarvise:kill_switch 1` before starting the writers. Opening the DB re-applies pending migrations (`PRAGMA user_version`).
+
+A restored DB can be up to 24 h old, so it is missing recent intents and reservations. Venue-side stops persist. Reconcile against the venue (checklist step 5) before clearing the switch.
 
 ### B. Full VPS loss (rebuild)
 
@@ -63,6 +74,10 @@ Stops `jobs`, `web`, `n8n`; keeps a `jarvise.db.pre-restore.<ts>` copy; removes 
    bash infra/backup/restore.sh --from /opt/jarvise/backups/<date> --all
    ```
 
+   `--all` refuses when `openclaw.tgz` is missing. `backup.sh` can omit that archive, so use the individual component flags for the archives that are present.
+
+   Writers stay stopped until SQLite, Redis, Qdrant, and OpenClaw have all been restored and the kill-switch readback has succeeded. A failure in a later component does not start them.
+
 5. Reinstall the self-hosted runner (`/opt/actions-runner`) so deploys resume.
 6. Re-import n8n workflows from `infra/n8n/workflows/` (they are files, not in the n8n volume unless `redis.tgz`/`jarvise_n8n` were restored).
 
@@ -73,7 +88,7 @@ Stops `jobs`, `web`, `n8n`; keeps a `jarvise.db.pre-restore.<ts>` copy; removes 
 ## After any restore — smoke checklist
 
 1. `docker compose ... ps` all healthy; `curl -fsS http://$TAILSCALE_IP:8080/healthz`.
-2. Ops page: **kill-switch state**. Expect engaged (restored from Redis) or `unknown` if Redis is still starting. Clear only after the written review; approve is blocked until then.
+2. Ops page: **kill-switch state**. After a `--sqlite`, `--redis` or `--all` restore the script engages the kill switch, so expect it engaged, with a reason that starts `restore from`. A `--qdrant` or `--openclaw` restore alone does not touch it. Clear the switch only after the written review; approve is blocked until then.
 3. `docker compose exec -T jobs jarvise db status --json` → `user_version` matches `schema_version_expected`, row counts sane.
 4. `docker compose exec -T jobs jarvise paper status --json` → ledger equity and positions match the last known state.
 5. If live was ever enabled: `jarvise trade reconcile --json` → `open: 0` or fills reconciled against the venue.
