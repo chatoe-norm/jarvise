@@ -98,10 +98,10 @@ Separate from the spot live section above. Spec: [`2026-11-02-assist-execute-des
 
 1. Create an Ed25519 PEM API key (for example "Jarvise-trade") on the account that will hold assist futures positions.
 2. Permissions: **Enable Futures** on; **Withdrawals**, Spot, and Margin **off**; **IP restrict** to the VPS egress.
-3. Store under `/opt/jarvise/secrets` (compose mounts `./secrets` → `/opt/jarvise/secrets`) with the same owner/mode as the read PEM. Point env at that path:
+3. Store under `/opt/jarvise/secrets` with the same owner/mode as the read PEM. Jobs and worker mount that directory at `/opt/jarvise/secrets`. Web does not: it mounts only its three key files (the read PEM, `partner_web.key`, and `partner_kyc.key`). The trade key goes to jobs only. Those three web files must already exist as regular files on the host; if a bind source is missing, Docker creates a directory there. Point env at the jobs path:
    - `BINANCE_TRADE_API_KEY`
    - `BINANCE_TRADE_PRIVATE_KEY_PATH`
-   Never reuse `BINANCE_API_*` (the read key) for writes.
+   Never reuse `BINANCE_API_*` (the read key) for writes. Mount matrix and the missing-file caveat: [`secrets-mounts.md`](secrets-mounts.md).
 4. Verify (booleans only; never prints secrets):
 
 ```bash
