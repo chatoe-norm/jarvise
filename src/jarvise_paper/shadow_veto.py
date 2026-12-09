@@ -59,10 +59,15 @@ _FORBIDDEN = (
 
 
 def digest_dir() -> Path:
+    """Hermes digest directory. ``JARVISE_SHADOW_DIGEST_DIR`` overrides it.
+
+    Jobs sets that variable to the read-only ``/digests`` mount. A missing
+    directory yields no digest (callers must not raise).
+    """
     raw = (os.environ.get("JARVISE_SHADOW_DIGEST_DIR") or "").strip()
     if raw:
         return Path(raw)
-    return Path("data/openclaw/workspace-ingest/digests")
+    return Path("data/hermes/digests")
 
 
 def on_time(entry_ts: int, created_at: int, *, timeframe: str) -> bool:
@@ -78,10 +83,12 @@ def newest_digest(directory: Path, *, as_of_ms: int) -> tuple[str | None, str | 
     if not directory.is_dir():
         return None, None, ""
     cutoff = int(as_of_ms) / 1000.0
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return None, None, ""
     files = [
-        path
-        for path in directory.iterdir()
-        if path.is_file() and path.suffix == ".md" and path.stat().st_mtime <= cutoff
+        path for path in entries if path.is_file() and path.suffix == ".md" and path.stat().st_mtime <= cutoff
     ]
     if not files:
         return None, None, ""

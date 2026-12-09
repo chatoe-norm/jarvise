@@ -389,16 +389,14 @@ def _usd_text(amount: float) -> str:
 
 
 def format_digest_stale_message(*, hours: float | None, filename: str | None) -> str:
+    hint = "เช็ก key OpenRouter ของ Hermes และ log ของ hermes-ingest กับ hermes"
     if not filename:
-        return "⚠️ OpenClaw ไม่ได้เขียนข่าวมา (ไม่มีไฟล์) — เช็กเครดิต OpenRouter และ log ของ openclaw"
-    return (
-        f"⚠️ OpenClaw ไม่ได้เขียนข่าวมา {_hours_text(hours)} ชม. (ล่าสุด {filename}) "
-        "— เช็กเครดิต OpenRouter และ log ของ openclaw"
-    )
+        return f"⚠️ Hermes ไม่ได้เขียนข่าวมา (ไม่มีไฟล์) — {hint}"
+    return f"⚠️ Hermes ไม่ได้เขียนข่าวมา {_hours_text(hours)} ชม. (ล่าสุด {filename}) — {hint}"
 
 
 def format_digest_recovered_message(filename: str) -> str:
-    return f"✅ OpenClaw เขียนข่าวได้แล้ว ({filename})"
+    return f"✅ Hermes เขียนข่าวได้แล้ว ({filename})"
 
 
 def notify_digest_freshness(
@@ -430,7 +428,10 @@ def format_openrouter_credit_message(
 ) -> str:
     if kind == "low":
         shown = "—" if remaining is None else _usd_text(remaining)
-        return f"⚠️ เครดิต OpenRouter เหลือ {shown} USD — เติมก่อนหมด (OpenClaw และ shadow veto ใช้ key นี้)"
+        return (
+            f"⚠️ เครดิต OpenRouter เหลือ {shown} USD — เติมก่อนหมด "
+            "(shadow veto ใช้ key นี้; Hermes ใช้ key OpenRouter ของตัวเอง)"
+        )
     if kind == "ok":
         shown = "—" if remaining is None else _usd_text(remaining)
         return f"✅ เครดิต OpenRouter เหลือ {shown} USD"

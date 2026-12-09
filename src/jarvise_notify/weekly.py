@@ -194,7 +194,11 @@ def _redis_json(key: str) -> Any:
 def _digest_age_hours(directory: Path, *, now_ms: int) -> float | None:
     if not directory.is_dir():
         return None
-    files = [path for path in directory.iterdir() if path.is_file() and path.suffix == ".md"]
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return None
+    files = [path for path in entries if path.is_file() and path.suffix == ".md"]
     if not files:
         return None
     latest = max(files, key=lambda path: (path.stat().st_mtime, path.name))

@@ -70,7 +70,7 @@ class AdapterConfig:
         self.provider = (os.environ.get("HERMES_PROVIDER") or "").strip()
         self.model = (os.environ.get("HERMES_MODEL") or "").strip()
         self.gateway_url = (os.environ.get("JARVISE_HERMES_GATEWAY_URL") or "http://hermes:8642").strip()
-        self.digest_dir = Path(os.environ.get("JARVISE_HERMES_DIGEST_DIR") or "/data/hermes/pilot-digests")
+        self.digest_dir = Path(os.environ.get("JARVISE_HERMES_DIGEST_DIR") or "/data/hermes/digests")
         self.state_dir = Path(os.environ.get("JARVISE_HERMES_STATE_DIR") or "/data/hermes/adapter")
         self.prompt_path = Path(
             os.environ.get("JARVISE_HERMES_PROMPT_PATH") or "/config/hermes/ingest-prompt.md"

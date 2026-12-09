@@ -31,12 +31,10 @@ _STATE_ERROR = 2.0
 
 
 def digest_producer() -> str:
-    """Active digest backend label. Dormant Hermes must not claim production."""
+    """Digest backend label. Unset means Hermes. ``openclaw`` is legacy and alerts as unknown."""
     raw = (os.environ.get("JARVISE_DIGEST_PRODUCER") or "").strip().lower()
-    if not raw:
-        return "openclaw"
-    if raw in {"openclaw", "hermes"}:
-        return raw
+    if not raw or raw == "hermes":
+        return "hermes"
     return "unknown"
 
 

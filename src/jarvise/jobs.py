@@ -727,7 +727,7 @@ def run_shadow_veto() -> tuple[int, dict[str, Any]]:
 
 
 def run_news_reaction() -> tuple[int, dict[str, Any]]:
-    """Refresh the Home news context (GDELT watchlist + OpenClaw digests).
+    """Refresh the Home news context (GDELT watchlist + Hermes digests).
 
     Research only: reads headlines and stored daily candles, writes the report beside the
     analytics DB. It never touches approvals, the ledger or doctrine, so it runs even while
@@ -903,7 +903,7 @@ def run_ingest_health() -> tuple[int, dict[str, Any]]:
 
 
 def run_digest_slot_check() -> tuple[int, dict[str, Any]]:
-    """Missed OpenClaw digest check plus one Redis claim. Ignores the kill switch.
+    """Missed Hermes digest check plus one Redis claim. Ignores the kill switch.
 
     Same posture as ingest health: this does not ingest, enqueue, or place orders,
     and a missed digest should still be visible while the switch is engaged.
