@@ -222,7 +222,9 @@ Logging cadence and the quote-age keys are settings in spec §5.2 (`quick_quote_
 
 These hidden inert keys are the bot-Quick risk policy. `admit_quick_entry` reads them inside the ledger transaction. It freezes a day record on the first attempt of the day that has a valid policy and a positive equity (USDT wallet plus unrealised PnL). Nothing in production calls `admit_quick_entry` yet. The confirm call-out is a later PR, and a `live` venue is still refused before any read. Hand Quick is unchanged.
 
-Before that confirm call-out PR, run `jarvise assist quick-account policy-check` read-only on the VPS. That needs owner OK. The seeded `quick_risk_pct` is 1.0 and the registry cap is 2U, so the check fails `cap_below_concurrent` until the owner picks a repair. Do not change the seed in code.
+Before that confirm call-out PR, run `jarvise assist quick-account policy-check` read-only on the VPS. That needs owner OK. The seeded `quick_risk_pct` is 1.0 and the registry cap is 2U, so the check fails `cap_below_concurrent` until the owner picks a repair. Do not change the seed in code. PR-7b does not change it.
+
+A mid-day `quick_risk_pct` edit stays `u_mismatch`. The new percentage applies on the next day record. Each day window is keyed by its start instant (`YYYY-MM-DD@HHMM`). Close time is the exit fill. A funding debit at that same millisecond counts toward the generation, and a day-window funding debit is counted on its exchange event time. `min(live equity, day-start equity)` sizing waits for the confirm call-out PR.
 
 `quick_day_reset_time` defaults to **00:00 Asia/Bangkok** (decision D2). That is one value away from the spec's 07:30. The day starts at this clock. Before the reset time, the day is the previous calendar day.
 
