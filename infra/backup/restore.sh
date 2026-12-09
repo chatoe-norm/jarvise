@@ -11,6 +11,9 @@
 #
 # Restores stop the affected services, replace data, and start jobs, web, and n8n again.
 # hermes-ingest is stopped before a digest extract and is never started by this script.
+# The extract runs only after that stop succeeded and the container is not running,
+# or compose has confirmed the service or container is absent. A docker error that
+# cannot prove either state aborts before any live file is replaced.
 # Nothing is deleted until every requested archive exists, is listed in SHA256SUMS, passes
 # sha256sum --strict, and each requested tarball extracts as a tar with at least one
 # member. Gzip that is not a tar, a truncated tar, and a zero-member tar are refused
@@ -41,6 +44,7 @@ HERMES_INGEST_HELD=0
 # Never inherit TMP or TAR_TMP from the caller: cleanup deletes them (as root on the VPS).
 TMP=""
 TAR_TMP=""
+HERMES_STOP_ERR=""
 # Filled on first use so a caller cannot force the probe locale.
 TAR_LC=""
 # Removes TMP and TAR_TMP and, after the writers were stopped, tells the operator not to
@@ -54,6 +58,9 @@ cleanup() {
   fi
   if [[ -n "${TAR_TMP:-}" ]]; then
     rm -rf "$TAR_TMP" || true
+  fi
+  if [[ -n "${HERMES_STOP_ERR:-}" ]]; then
+    rm -f "$HERMES_STOP_ERR" || true
   fi
   if [[ "$WRITERS_STOPPED" -eq 1 ]]; then
     echo "restore aborted after the writers were stopped; do NOT start jobs web n8n until jarvise:kill_switch=1 is set (see docs/ops/disaster-recovery.md)" >&2
@@ -361,6 +368,68 @@ compose_volume() {
     --filter "label=com.docker.compose.volume=$1" | head -n 1
 }
 
+# Absent is only the compose wording for a missing service or container.
+# A daemon error can contain other text and must not count as absence.
+hermes_compose_says_absent() {
+  local text="$1"
+  case "$text" in
+    *"Cannot connect to the Docker daemon"*|*"error during connect"*|*"Is the docker daemon running"*)
+      return 1
+      ;;
+  esac
+  case "$text" in
+    *"no such service"*|*"No such service"*|*"no such container"*|*"No such container"*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# Stop hermes-ingest, then require a not-running container or a confirmed absence.
+# This script never starts the adapter. Failure aborts before any live file is replaced.
+confirm_hermes_ingest_stopped() {
+  local err stop_status=0 ids="" id="" running="" text=""
+  err="$(mktemp)" || die "could not record the hermes-ingest stop result"
+  HERMES_STOP_ERR="$err"
+  log "stopping hermes-ingest before digest restore; it stays stopped"
+  if ! "${COMPOSE[@]}" --profile hermes stop hermes-ingest >/dev/null 2>"$err"; then
+    stop_status=1
+  fi
+  if [[ "$stop_status" -ne 0 ]]; then
+    text="$(cat "$err" 2>/dev/null || true)"
+    rm -f "$err"
+    HERMES_STOP_ERR=""
+    if hermes_compose_says_absent "$text"; then
+      log "hermes-ingest is absent; digest restore continues and does not start it"
+      HERMES_INGEST_HELD=1
+      return 0
+    fi
+    die "hermes-ingest could not be confirmed stopped"
+  fi
+  if ! ids="$("${COMPOSE[@]}" --profile hermes ps -q hermes-ingest 2>>"$err")"; then
+    rm -f "$err"
+    HERMES_STOP_ERR=""
+    die "hermes-ingest could not be confirmed stopped"
+  fi
+  rm -f "$err"
+  HERMES_STOP_ERR=""
+  while IFS= read -r id || [[ -n "$id" ]]; do
+    id="${id//$'\r'/}"
+    id="${id#"${id%%[![:space:]]*}"}"
+    id="${id%"${id##*[![:space:]]}"}"
+    [[ -n "$id" ]] || continue
+    # ps -q listed a container. Accept only an inspect that says it is not running.
+    if ! running="$(docker inspect --format '{{.State.Running}}' "$id" 2>/dev/null)"; then
+      die "hermes-ingest could not be confirmed stopped"
+    fi
+    running="$(printf '%s' "$running" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+    if [[ "$running" != "false" ]]; then
+      die "hermes-ingest could not be confirmed stopped"
+    fi
+  done <<< "$ids"
+  HERMES_INGEST_HELD=1
+}
+
 log "verifying checksums in $FROM"
 resolve_manifest_optionals
 require_requested_archives
@@ -419,11 +488,8 @@ if [[ "$SAFETY" -gt 0 ]]; then
   "${COMPOSE[@]}" stop "${WRITERS[@]}" >/dev/null
 fi
 if [[ "$DO_HERMES" -eq 1 ]]; then
-  # Best-effort. A missing profile or service must not fail the restore, and this
-  # script never starts the adapter again (success or failure).
-  log "stopping hermes-ingest before digest restore; it stays stopped"
-  "${COMPOSE[@]}" --profile hermes stop hermes-ingest >/dev/null 2>&1 || true
-  HERMES_INGEST_HELD=1
+  # Before any live file is replaced. Never starts hermes-ingest.
+  confirm_hermes_ingest_stopped
 fi
 
 if [[ "$DO_SQLITE" -eq 1 ]]; then
