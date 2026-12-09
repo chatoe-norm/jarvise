@@ -3,13 +3,28 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Mapping
 
-from jarvise_assist.quick_live.ledger import LedgerSettings, load_ledger_settings, tracked_symbols
+from jarvise_assist.quick_live.ledger import (
+    LedgerSettings,
+    build_ledger_settings,
+    load_ledger_settings,
+    tracked_symbols,
+)
 
 
 def ledger_settings_defaults() -> LedgerSettings:
     """Registry ledger settings. Does not read the override table."""
     return load_ledger_settings(None)
+
+
+def ledger_settings_from_valid_overrides(overrides: Mapping[str, str]) -> LedgerSettings:
+    """Registry defaults merged with override text that already parsed.
+
+    The caller drops rows ``parse_stored_inert`` rejects. A ledger invariant
+    still raises ``ValueError``. ``armed_rows`` with no settings is unchanged.
+    """
+    return build_ledger_settings(overrides)
 
 
 def armed_rows(
