@@ -46,7 +46,9 @@ _UNCHANGED = (
 # JARVISE_CONTEXT_MCP_TOKEN. Jobs env hash is unchanged.
 # Re-pinned again when doctrine_search was disabled: qdrant leaves rag_ro
 # (that network is removed) and the qdrant/hermes comments change with it.
-_UNCHANGED_SHA = "248e05c0cd56d41825845a55a261cd369ef7f9d8b038062064807862241d9ee6"
+# Re-pinned for the context-MCP config gate: hermes gains HERMES_CONTEXT_MCP
+# (default 0). The jobs env hash and the networks hash stay the same.
+_UNCHANGED_SHA = "d5369206a486dda10dcbb4f70f6b7030c5e9556da6af5024e7132f51147c80c2"
 # web and worker environment blocks (including the PR #434 FX env on main). Jobs is allowed to grow for the reader.
 # Jobs environment block on main 2da7575 (PR #441 base), without the reader lines this branch adds.
 _JOBS_BASE_ENV_SHA = "ef42af80c2309161c418cda62edd2a9a2f42a6ce351fda0794b9b671eeb855ad"

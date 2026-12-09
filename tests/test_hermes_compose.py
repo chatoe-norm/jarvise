@@ -149,6 +149,9 @@ def test_context_mcp_cannot_reach_redis_jobs_web_or_the_ledger() -> None:
     assert "BINANCE_" not in server
     assert "TELEGRAM_" not in server
     assert "JARVISE_CONTEXT_MCP_TOKEN=${JARVISE_CONTEXT_MCP_TOKEN:-}" in server
+    assert "driver: json-file" in server
+    assert 'max-size: "10m"' in server
+    assert 'max-file: "3"' in server
     assert "QDRANT_READ_ONLY_API_KEY" not in server
     assert "JARVISE_CONTEXT_MCP_DOCTRINE" not in text
     assert "depends_on" not in server
@@ -306,12 +309,16 @@ def test_vendored_mcp_serve_pin_and_init() -> None:
     assert "plugins enable mcp-serve" in init
     assert "tree_hash" in init
     assert "hermes_config_toolsets.py" in init
+    assert "HERMES_CONFIG_TEMPLATE" in init
+    assert init.index('cp "${CONFIG_TEMPLATE}"') < init.index('python3 "${CONFIG_HELPER}"')
     assert CONFIG_HELPER.is_file()
     helper = CONFIG_HELPER.read_text(encoding="utf-8")
     assert "yaml.safe_load" in helper
     assert "skills" in helper
     hermes = _service_block(COMPOSE.read_text(encoding="utf-8"), "hermes")
     assert "hermes_config_toolsets.py" in hermes
+    assert "HERMES_CONTEXT_MCP=${HERMES_CONTEXT_MCP:-0}" in hermes
+    assert "HERMES_CONTEXT_MCP=${HERMES_CONTEXT_MCP:-1}" not in hermes
     tmpl = CONFIG_TMPL.read_text(encoding="utf-8")
     assert "fallback_providers: []" in tmpl
     assert "dashboard:\n  enabled: false" not in tmpl
