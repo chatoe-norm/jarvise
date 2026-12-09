@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -23,10 +24,16 @@ def _need_tools() -> None:
         pytest.skip("POSIX bash and git")
 
 
+def _clean_env() -> dict[str, str]:
+    """Drop GIT_* that a git hook exports (GIT_DIR, GIT_INDEX_FILE, ...), so temp repos stay isolated."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
 def _git(repo: Path, *args: str) -> str:
     out = subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
         cwd=repo,
+        env=_clean_env(),
         check=True,
         capture_output=True,
         text=True,
@@ -54,6 +61,7 @@ def _resolve(repo: Path, want: str, fetched: str) -> subprocess.CompletedProcess
     return subprocess.run(
         ["bash", "-c", script, "resolve", want, fetched],
         cwd=repo,
+        env=_clean_env(),
         capture_output=True,
         text=True,
     )
