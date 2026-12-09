@@ -44,7 +44,7 @@ def test_resolve_model_chain() -> None:
 
 
 def test_load_model_routing_matrix_from_file() -> None:
-    cfg_path = Path("config/openclaw/openclaw.json")
+    cfg_path = Path("docs/archive/openclaw/config/openclaw/openclaw.json")
     matrix = load_model_routing_matrix(cfg_path)
     assert matrix["totalAgents"] == 5
     assert "DOCTRINE_JUDGE" in matrix["agents"]

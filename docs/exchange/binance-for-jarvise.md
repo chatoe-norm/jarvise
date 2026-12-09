@@ -56,7 +56,7 @@ The docs site renders client-side, so plain HTML fetches return an empty shell. 
 
 ## Skills Hub
 
-[Binance Skills Hub](https://developers.binance.com/en/docs/sdks-tools/integrations/skills-hub) ([repo](https://github.com/binance/binance-skills-hub)) is a marketplace of agent skills that mixes read-only research with trading and wallet execution. Jarvise **does not install it** (`npx skills add` pulls every skill, including write ones). Instead, the Jarvise-authored skill `jarvise-binance-intel` ([`plugins/jarvise-openclaw/skills/jarvise-binance-intel/SKILL.md`](../../plugins/jarvise-openclaw/skills/jarvise-binance-intel/SKILL.md)) calls a small allowlist of public, unauthenticated endpoints. Full endpoint list: [`binance-skills-hub-jarvise.txt`](../../data/analytics/sources/binance-skills-hub-jarvise.txt).
+[Binance Skills Hub](https://developers.binance.com/en/docs/sdks-tools/integrations/skills-hub) ([repo](https://github.com/binance/binance-skills-hub)) is a marketplace of agent skills that mixes read-only research with trading and wallet execution. Jarvise **does not install it** (`npx skills add` pulls every skill, including write ones). Instead, the Jarvise-authored skill `jarvise-binance-intel` ([`docs/archive/openclaw/plugins/jarvise-openclaw/skills/jarvise-binance-intel/SKILL.md`](../archive/openclaw/plugins/jarvise-openclaw/skills/jarvise-binance-intel/SKILL.md)) calls a small allowlist of public, unauthenticated endpoints. Full endpoint list: [`binance-skills-hub-jarvise.txt`](../../data/analytics/sources/binance-skills-hub-jarvise.txt).
 
 | Decision | Hub skills | Jarvise use |
 |----------|-----------|-------------|
