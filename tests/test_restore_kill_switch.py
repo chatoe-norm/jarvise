@@ -42,6 +42,8 @@ fi
   # that ran before the Redis restore would not survive.
   if [[ "$1" == "stop" && " $* " == *" redis "* ]]; then rm -f "$state"/key_*; exit 0; fi
   if [[ "$1" == "exec" ]]; then
+    # Record stdin so a test can prove redis-cli was not given the script's stdin.
+    cat >> "$state/redis_stdin" || true
     [[ -f "$state/redis_down" ]] && exit 1
     shift 3  # exec -T redis
     [[ "$1" == "redis-cli" ]] || exit 9
@@ -49,13 +51,29 @@ fi
     case "$1" in
       PING)
         if [[ -f "$state/redis_hang" ]]; then python3 -c 'import time; time.sleep(30)'; fi
+        if [[ -f "$state/ping_fail" ]]; then echo PONG; exit 1; fi
         echo PONG
         ;;
-      SET) [[ -f "$state/set_fails" ]] && exit 1; printf '%s' "$3" > "$state/key_$(printf '%s' "$2" | tr ':' '_')"; echo OK ;;
-      GET) [[ -f "$state/get_wrong" ]] && { echo 0; exit 0; }; f="$state/key_$(printf '%s' "$2" | tr ':' '_')"; [[ -f "$f" ]] && cat "$f"; echo ;;
+      SET)
+        if [[ -f "$state/set_bad_reply" ]]; then echo ERR; exit 0; fi
+        [[ -f "$state/set_fails" ]] && exit 1
+        printf '%s' "$3" > "$state/key_$(printf '%s' "$2" | tr ':' '_')"
+        echo OK
+        ;;
+      GET)
+        if [[ -f "$state/get_fail_status" ]]; then echo 1; exit 1; fi
+        [[ -f "$state/get_wrong" ]] && { echo 0; exit 0; }
+        f="$state/key_$(printf '%s' "$2" | tr ':' '_')"
+        [[ -f "$f" ]] && cat "$f"
+        echo
+        ;;
     esac
     exit 0
   fi
+  exit 0
+fi
+if [[ "$1" == "run" ]]; then
+  [[ -f "$state/run_fails" ]] && exit 1
   exit 0
 fi
 if [[ "$1" == "inspect" ]]; then
@@ -78,7 +96,7 @@ cp "$src" "$dst"
 
 
 def _need_tools() -> None:
-    for tool in ("bash", "sha256sum", "gunzip", "python3", "tar"):
+    for tool in ("bash", "sha256sum", "gunzip", "python3", "tar", "timeout"):
         if shutil.which(tool) is None:
             pytest.skip(f"needs {tool}")
     if sys.platform == "win32":
@@ -132,9 +150,26 @@ def _setup(tmp_path: Path, *, live: str = "false", eol: str = "\n") -> tuple[Pat
 
 
 def _run(backup: Path, env: dict[str, str], *flags: str) -> subprocess.CompletedProcess[str]:
+    return _run_with_stdin(backup, env, None, *flags)
+
+
+def _run_with_stdin(
+    backup: Path, env: dict[str, str], stdin: str | None, *flags: str
+) -> subprocess.CompletedProcess[str]:
+    # None closes stdin. A string is a pipe with that payload, then EOF.
+    if stdin is None:
+        return subprocess.run(
+            ["bash", str(RESTORE), "--from", str(backup), *flags],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
     return subprocess.run(
         ["bash", str(RESTORE), "--from", str(backup), *flags],
         env=env,
+        input=stdin,
         capture_output=True,
         text=True,
         timeout=120,
@@ -248,6 +283,7 @@ def test_redis_never_answering_keeps_writers_stopped(tmp_path: Path) -> None:
     out = subprocess.run(
         ["bash", "-c", script, str(RESTORE), "--from", str(backup), "--sqlite"],
         env=env,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=120,
@@ -298,6 +334,9 @@ def test_dr_doc_matches_the_script() -> None:
     assert "A service with no container is skipped" in text
     assert "only when the restore includes SQLite" in text
     assert "can omit that archive" in text
+    assert "redis.tgz extra.bak" in text
+    assert "restore aborted after the writers were stopped" in text
+    assert "exits 0 and prints `OK`" in text
 
 
 def test_sqlite_only_manifest_refuses_redis_before_wipe(tmp_path: Path) -> None:
@@ -458,12 +497,14 @@ def test_malformed_checksum_line_refuses_before_stop(tmp_path: Path) -> None:
     _need_tools()
     _root, backup, env = _setup(tmp_path)
     good = subprocess.run(
-        ["sha256sum", "jarvise.db.gz", "qdrant.tgz"],
+        ["sha256sum", "jarvise.db.gz", "redis.tgz", "qdrant.tgz"],
         cwd=backup,
         check=True,
         capture_output=True,
         text=True,
     )
+    # A real redis.tgz record is present. The extra line is not a checksum record,
+    # and sha256sum --strict must still refuse before anything stops.
     (backup / "SHA256SUMS").write_text(good.stdout + "not-a-hash  redis.tgz\n", encoding="utf-8")
     out = _run(backup, env, "--redis")
     assert out.returncode == 2
@@ -490,6 +531,7 @@ def test_relative_from_mounts_the_absolute_backup_path(tmp_path: Path) -> None:
         ["bash", str(RESTORE), "--from", rel, "--redis"],
         cwd=tmp_path,
         env=env,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=120,
@@ -549,9 +591,114 @@ def test_hung_redis_cli_exits_3_without_starting_writers(tmp_path: Path) -> None
     out = subprocess.run(
         ["bash", "-c", script, str(RESTORE), "--from", str(backup), "--sqlite"],
         env=env,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=20,
     )
     assert out.returncode == 3, out.stderr
     assert not any("start jobs web n8n" in c for c in _calls(env))
+
+
+def test_redis_cli_ignores_script_stdin(tmp_path: Path) -> None:
+    """A pipe on stdin must not reach redis-cli (GNU timeout would SIGTTIN on a TTY)."""
+    _need_tools()
+    _root, backup, env = _setup(tmp_path)
+    out = _run_with_stdin(backup, env, "stdin payload that redis-cli must not see\n", "--sqlite")
+    assert out.returncode == 0, out.stderr
+    calls = _calls(env)
+    assert any("redis-cli" in c for c in calls)
+    dumped = Path(env["FAKE_STATE"]) / "redis_stdin"
+    assert dumped.is_file()
+    assert dumped.read_bytes() == b""
+    assert "restore aborted" not in out.stderr
+
+
+def test_spaced_checksum_name_does_not_list_redis(tmp_path: Path) -> None:
+    """A valid checksum for `redis.tgz extra.bak` does not satisfy redis.tgz."""
+    _need_tools()
+    _root, backup, env = _setup(tmp_path)
+    spaced = backup / "redis.tgz extra.bak"
+    spaced.write_bytes((backup / "redis.tgz").read_bytes())
+    summed = subprocess.run(
+        ["sha256sum", "jarvise.db.gz", "redis.tgz extra.bak"],
+        cwd=backup,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    (backup / "SHA256SUMS").write_text(summed.stdout, encoding="utf-8")
+    out = _run(backup, env, "--redis")
+    assert out.returncode == 2
+    assert "redis.tgz is not listed in SHA256SUMS" in out.stderr
+    assert not any("stop" in c or " run " in c for c in _calls(env))
+
+
+def test_binary_checksum_marker_still_lists_redis(tmp_path: Path) -> None:
+    _need_tools()
+    _root, backup, env = _setup(tmp_path)
+    jar = subprocess.run(
+        ["sha256sum", "jarvise.db.gz"],
+        cwd=backup,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    red = subprocess.run(
+        ["sha256sum", "redis.tgz"],
+        cwd=backup,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    digest = red.stdout.split()[0]
+    (backup / "SHA256SUMS").write_text(jar.stdout + f"{digest} *redis.tgz\n", encoding="utf-8")
+    out = _run(backup, env, "--redis")
+    assert out.returncode == 0, out.stderr
+
+
+def test_ping_prints_pong_but_fails_keeps_writers_stopped(tmp_path: Path) -> None:
+    _need_tools()
+    _root, backup, env = _setup(tmp_path)
+    (Path(env["FAKE_STATE"]) / "ping_fail").write_text("", encoding="utf-8")
+    env["RESTORE_REDIS_PING_ATTEMPTS"] = "1"
+    out = _run(backup, env, "--sqlite")
+    assert out.returncode == 3, out.stderr
+    assert not any("start jobs web n8n" in c for c in _calls(env))
+    assert not any("redis-cli SET" in c for c in _calls(env))
+
+
+def test_get_prints_one_but_fails_keeps_writers_stopped(tmp_path: Path) -> None:
+    _need_tools()
+    _root, backup, env = _setup(tmp_path)
+    (Path(env["FAKE_STATE"]) / "get_fail_status").write_text("", encoding="utf-8")
+    out = _run(backup, env, "--sqlite")
+    assert out.returncode == 3, out.stderr
+    assert not any("start jobs web n8n" in c for c in _calls(env))
+
+
+def test_set_error_reply_keeps_writers_stopped(tmp_path: Path) -> None:
+    _need_tools()
+    _root, backup, env = _setup(tmp_path)
+    (Path(env["FAKE_STATE"]) / "set_bad_reply").write_text("", encoding="utf-8")
+    out = _run(backup, env, "--sqlite")
+    assert out.returncode == 3, out.stderr
+    assert not any("start jobs web n8n" in c for c in _calls(env))
+    assert not (Path(env["FAKE_STATE"]) / "key_jarvise_kill_switch").exists()
+
+
+def test_restore_failure_after_writers_stop_prints_abort(tmp_path: Path) -> None:
+    """A valid archive whose docker run fails after the stop must not start writers."""
+    _need_tools()
+    _root, backup, env = _setup(tmp_path)
+    (Path(env["FAKE_STATE"]) / "run_fails").write_text("", encoding="utf-8")
+    out = _run(backup, env, "--redis")
+    assert out.returncode != 0
+    assert (
+        "restore aborted after the writers were stopped; do NOT start jobs web n8n "
+        "until jarvise:kill_switch=1 is set (see docs/ops/disaster-recovery.md)"
+    ) in out.stderr
+    calls = _calls(env)
+    assert any("stop jobs web n8n" in c for c in calls)
+    assert any(" run " in c for c in calls)
+    assert not any("start jobs web n8n" in c for c in calls)

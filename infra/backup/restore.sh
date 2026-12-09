@@ -14,7 +14,8 @@
 # requested component (sqlite, redis, qdrant, openclaw), engages the kill switch in Redis
 # and checks it, and only then starts the writers again. The switch stays engaged until
 # the owner clears it on Ops after a written review. If it cannot be engaged, or a later
-# component fails, the writers stay stopped. The restore refuses to run while .env or an
+# component fails, the writers stay stopped and stderr says not to start them until
+# jarvise:kill_switch=1 is set. The restore refuses to run while .env or an
 # existing writer container (running, stopped, or restarting) has JARVISE_LIVE_TRADING on.
 # A service with no container is skipped. With live on, an engaged switch makes
 # risk_monitor flatten live spot positions.
@@ -26,6 +27,22 @@ KILL_KEY="jarvise:kill_switch"
 KILL_REASON_KEY="jarvise:kill_switch:reason"
 WRITERS=(jobs web n8n)
 FROM=""; VERIFY=0; DO_SQLITE=0; DO_QDRANT=0; DO_REDIS=0; DO_OPENCLAW=0
+WRITERS_STOPPED=0
+# Removes TMP and, after the writers were stopped, tells the operator not to start them
+# on any non-zero exit. trap - EXIT before exit keeps the original status (bash 3.2
+# would otherwise replace it with the trap's status).
+cleanup() {
+  local status=$?
+  trap - EXIT
+  if [[ -n "${TMP:-}" ]]; then
+    rm -rf "$TMP" || true
+  fi
+  if [[ "$WRITERS_STOPPED" -eq 1 && "$status" -ne 0 ]]; then
+    echo "restore aborted after the writers were stopped; do NOT start jobs web n8n until jarvise:kill_switch=1 is set (see docs/ops/disaster-recovery.md)" >&2
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -86,15 +103,18 @@ live_trading_on() {
   esac
 }
 
-# SHA256SUMS lines are "<hash><spaces>[*]<name>".
+# SHA256SUMS records are "<hex hash><whitespace>[*]<rest of line>".
+# The name is the remainder of the line, not awk $2, so a space in the filename
+# cannot satisfy a shorter requested name.
 archive_listed() {
   local name="$1"
   awk -v name="$name" '
     {
-      f = $2
-      sub(/^\*/, "", f)
-      sub(/\r$/, "", f)
-      if (f == name) ok = 1
+      if (match($0, /^[0-9a-fA-F]+[ \t]+\*?/)) {
+        f = substr($0, RLENGTH + 1)
+        sub(/\r$/, "", f)
+        if (f == name) ok = 1
+      }
     }
     END { exit(ok ? 0 : 1) }
   ' "$FROM/SHA256SUMS"
@@ -165,31 +185,41 @@ refuse_if_existing_writer_live() {
 
 # Bound each call so a hung `compose exec` still reaches exit 3. Unwrapped when
 # `timeout` is not installed. RESTORE_REDIS_CALL_TIMEOUT_S defaults to 10.
+# stdin is /dev/null: GNU timeout puts the child in a background process group, and a
+# TTY read there stops on SIGTTIN. PING, SET, and GET never need stdin.
 redis_cli() {
   if command -v timeout >/dev/null 2>&1; then
-    timeout "${RESTORE_REDIS_CALL_TIMEOUT_S:-10}" "${COMPOSE[@]}" exec -T redis redis-cli "$@"
+    timeout "${RESTORE_REDIS_CALL_TIMEOUT_S:-10}" "${COMPOSE[@]}" exec -T redis redis-cli "$@" </dev/null
   else
-    "${COMPOSE[@]}" exec -T redis redis-cli "$@"
+    "${COMPOSE[@]}" exec -T redis redis-cli "$@" </dev/null
   fi
 }
 
 # RESTORE_REDIS_PING_ATTEMPTS defaults to 30 (tests shorten the hang case).
+# PONG counts only when PING itself exits 0.
 wait_redis() {
-  local i attempts="${RESTORE_REDIS_PING_ATTEMPTS:-30}"
+  local i attempts="${RESTORE_REDIS_PING_ATTEMPTS:-30}" reply=""
   for i in $(seq 1 "$attempts"); do
-    [[ "$(redis_cli PING 2>/dev/null | tr -d '\r')" == "PONG" ]] && return 0
+    if reply="$(redis_cli PING 2>/dev/null)"; then
+      [[ "$(printf '%s' "$reply" | tr -d '\r')" == "PONG" ]] && return 0
+    fi
     sleep 1
   done
   return 1
 }
 
 # Engage and read back the kill switch. Any failure returns non-zero.
+# Each SET must exit 0 and print OK. GET must exit 0 and print 1.
 engage_kill_switch() {
   local reason="restore from $(basename "$FROM") at $(date -u +%FT%TZ); clear on Ops after review"
+  local reply=""
   wait_redis || return 1
-  redis_cli SET "$KILL_KEY" 1 >/dev/null || return 1
-  redis_cli SET "$KILL_REASON_KEY" "$reason" >/dev/null || return 1
-  [[ "$(redis_cli GET "$KILL_KEY" 2>/dev/null | tr -d '\r')" == "1" ]]
+  reply="$(redis_cli SET "$KILL_KEY" 1)" || return 1
+  [[ "$(printf '%s' "$reply" | tr -d '\r')" == "OK" ]] || return 1
+  reply="$(redis_cli SET "$KILL_REASON_KEY" "$reason")" || return 1
+  [[ "$(printf '%s' "$reply" | tr -d '\r')" == "OK" ]] || return 1
+  reply="$(redis_cli GET "$KILL_KEY" 2>/dev/null)" || return 1
+  [[ "$(printf '%s' "$reply" | tr -d '\r')" == "1" ]]
 }
 
 compose_volume() {
@@ -210,7 +240,6 @@ fi
 require_requested_tars
 if [[ -f "$FROM/jarvise.db.gz" ]]; then
   TMP="$(mktemp -d)"
-  trap 'rm -rf "${TMP:-}"' EXIT
   gunzip -c "$FROM/jarvise.db.gz" > "$TMP/jarvise.db"
   python3 - "$TMP/jarvise.db" <<'PY'
 import sqlite3, sys
@@ -252,6 +281,7 @@ fi
 
 if [[ "$SAFETY" -gt 0 ]]; then
   log "stopping writers (${WRITERS[*]}) until the kill switch is engaged"
+  WRITERS_STOPPED=1  # set first: a stop that fails halfway may still have stopped some
   "${COMPOSE[@]}" stop "${WRITERS[@]}" >/dev/null
 fi
 
@@ -300,6 +330,7 @@ if [[ "$SAFETY" -gt 0 ]]; then
     exit 3
   fi
   log "kill switch engaged; starting writers (${WRITERS[*]})"
+  WRITERS_STOPPED=0
   "${COMPOSE[@]}" start "${WRITERS[@]}" >/dev/null
 fi
 

@@ -13,8 +13,9 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace as dc_replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from functools import wraps
 from pathlib import Path
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple, ParamSpec, TypeVar, cast
 from urllib.parse import urlencode
 
 import httpx
@@ -830,6 +831,38 @@ _BEST_EFFORT_EXEC_LOG: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_best_effort_exec_log", default=False
 )
 
+# Stop client ids attempted in this entry or recovery call. None outside those calls.
+# Recorded before the audit insert so a failed write still reaches exact-id lookup.
+_ATTEMPTED_STOP_IDS: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar(
+    "_attempted_stop_ids", default=None
+)
+_STOP_ATTEMPT_STEPS = frozenset({"stop", "recover_slr"})
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _with_attempted_stops(fn: Callable[_P, _R]) -> Callable[_P, _R]:
+    """Fresh stop-id set for one entry or recovery call. Reset so intents cannot leak."""
+
+    @wraps(fn)
+    def _wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        token = _ATTEMPTED_STOP_IDS.set(set())
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _ATTEMPTED_STOP_IDS.reset(token)
+
+    return _wrapped
+
+
+def _remember_attempted_stop(step: str, client_order_id: str | None) -> None:
+    if step not in _STOP_ATTEMPT_STEPS or not client_order_id:
+        return
+    attempted = _ATTEMPTED_STOP_IDS.get()
+    if attempted is None:
+        return
+    attempted.add(client_order_id)
+
 
 def _log_write(
     conn: Any,
@@ -843,6 +876,7 @@ def _log_write(
     order_or_algo_id: str | None = None,
     created_at_ms: int | None = None,
 ) -> None:
+    _remember_attempted_stop(step, client_order_id)
     try:
         insert_exec_log(
             conn,
@@ -2690,7 +2724,8 @@ def _verify_stop_ids(
 ) -> tuple[StopVerifyResult, str | None, list[dict[str, Any]] | None]:
     """Return (best_result, verified_tag, open_list). Prefer sl0, then slr, then sl1.
 
-    Fetches openAlgoOrders once. algoOrder GET only for tags with a placement log.
+    Fetches openAlgoOrders once. algoOrder GET for tags with a placement log or an
+    in-memory attempt from this call (a failed audit write still counts).
     """
     flat = False
     try:
@@ -2701,15 +2736,17 @@ def _verify_stop_ids(
         open_list = trade.open_algo_orders(symbol=symbol, strict=True)
     except Exception:  # noqa: BLE001
         return StopVerifyResult.UNVERIFIABLE, None, None
+    remembered = _ATTEMPTED_STOP_IDS.get()
+    in_memory = set(remembered) if remembered else set()
     try:
-        placed = _placement_log_client_ids(conn, intent_id)
+        placed = _placement_log_client_ids(conn, intent_id) | in_memory
     except Exception as exc:  # noqa: BLE001 — audit read must not skip the exact-id lookup
         logger.warning(
             "placement log read failed intent=%s type=%s; querying exact stop ids",
             intent_id,
             type(exc).__name__,
         )
-        placed = {client_order_id(intent_id, t) for t in tags}
+        placed = {client_order_id(intent_id, t) for t in tags} | in_memory
     close_side = _closing_side(side)
     best: StopVerifyResult = StopVerifyResult.NOT_PROTECTED
     verified_tag: str | None = None
@@ -3088,6 +3125,7 @@ def _emergency_close_reply(
     return result
 
 
+@_with_attempted_stops
 def run_entry_sequence(
     conn: Any,
     intent_id: str,
@@ -6293,6 +6331,7 @@ def _notify_recovery_unless_window(
     )
 
 
+@_with_attempted_stops
 def _recover_entry_intent(
     conn: Any,
     trade: BinanceTradeClient,

@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from tests.test_assist_quick_execute_a1 import RecordingTrade, _daytime_ms, _seed_settings  # noqa: E402
 
+from jarvise_assist.exec_outcome import StopVerifyResult
 from jarvise_assist.execute import (
     MSG_BINANCE_NOT_SENT,
     MSG_OUTCOME_UNKNOWN,
@@ -357,6 +358,113 @@ def test_a01_placement_log_failure_exact_lookup_prevents_emergency_close(
         for c in trade.calls
     )
     assert not any(c[0] == "market_order" and c[1].get("reduce_only") for c in trade.calls)
+    conn.close()
+
+
+def test_a01_stop_write_failure_exact_lookup_prevents_emergency_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stop audit write fails, the read succeeds with no row, and the exact id still protects."""
+    released = _main_env(monkeypatch)
+    conn, iid, _trade, sent, ts = _main_ey(tmp_path, monkeypatch, "a01_nowrite_exact")
+    _fail_steps(monkeypatch, {"stop"})
+    stop = _verified_stop_order(iid)
+    trade = _ExactLookupStop(stop, mark=Decimal("100"), fill_qty=Decimal("0.05"))
+    out = _tap(conn, iid, trade, sent, ts)
+    assert out.get("reason") != "handler_error"
+    intent = get_exec_intent(conn, iid)
+    assert intent is not None and intent["status"] == "done", intent
+    assert released == ["done"]
+    rows = conn.execute(
+        "SELECT client_order_id FROM assist_exec_log WHERE intent_id=? AND step='stop'",
+        (iid,),
+    ).fetchall()
+    assert rows == []
+    assert any(
+        c[0] == "query_algo_by_client_id" and c[1].get("client_id") == stop["clientAlgoId"]
+        for c in trade.calls
+    )
+    assert not any(c[0] == "market_order" and c[1].get("reduce_only") for c in trade.calls)
+    conn.close()
+
+
+def test_a01_attempted_stop_ids_do_not_leak_across_intents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ids recorded for intent A are not used when verifying intent B."""
+    import jarvise_assist.execute as ex
+    import jarvise_assist.store as store_mod
+
+    _main_env(monkeypatch)
+    conn, iid_a, _trade, sent, ts = _main_ey(tmp_path, monkeypatch, "a01_leak")
+    iid_b = insert_exec_intent(
+        conn,
+        kind="entry",
+        symbol="BTCUSDT",
+        side="long",
+        preview={
+            "qty": "0.05",
+            "entry": "100",
+            "stop": "99",
+            "target": "101",
+            "leverage": 2,
+            "loss_at_stop": "0.05",
+            "signal_id": "sig_a01_leak_b",
+        },
+        created_at_ms=ts,
+        expires_at_ms=ts + 30_000,
+    )
+    orig_insert = store_mod.insert_exec_log
+    nested: dict[str, Any] = {}
+
+    def _flaky(conn2: Any, **kwargs: Any) -> None:
+        if kwargs.get("step") == "stop" and kwargs.get("intent_id") == iid_a and "done" not in nested:
+            memory = ex._ATTEMPTED_STOP_IDS.get()
+            nested["memory"] = set(memory or ())
+            spy = _ExactLookupStop(_verified_stop_order(iid_b), mark=Decimal("100"), fill_qty=Decimal("0.05"))
+            result = ex._verify_stop_ids(
+                spy,
+                conn=conn,
+                symbol="BTCUSDT",
+                intent_id=iid_b,
+                side="long",
+                stop=Decimal("99"),
+                position_qty=Decimal("0.05"),
+            )
+            nested["b_result"] = result[0]
+            nested["b_queries"] = [
+                c[1].get("client_id") for c in spy.calls if c[0] == "query_algo_by_client_id"
+            ]
+            nested["done"] = True
+            raise RuntimeError("db down on stop")
+        if kwargs.get("step") == "stop":
+            raise RuntimeError("db down on stop")
+        return orig_insert(conn2, **kwargs)
+
+    monkeypatch.setattr(store_mod, "insert_exec_log", _flaky)
+    monkeypatch.setattr(ex, "insert_exec_log", _flaky)
+    trade = _ExactLookupStop(_verified_stop_order(iid_a), mark=Decimal("100"), fill_qty=Decimal("0.05"))
+    out = _tap(conn, iid_a, trade, sent, ts)
+    assert out.get("reason") != "handler_error"
+    assert client_order_id(iid_a, "sl0") in nested["memory"]
+    assert client_order_id(iid_b, "sl0") not in nested["memory"]
+    assert nested["b_queries"] == []
+    assert nested["b_result"] == StopVerifyResult.NOT_PROTECTED
+    assert ex._ATTEMPTED_STOP_IDS.get() is None
+    intent = get_exec_intent(conn, iid_a)
+    assert intent is not None and intent["status"] == "done", intent
+    later = _ExactLookupStop(_verified_stop_order(iid_b), mark=Decimal("100"), fill_qty=Decimal("0.05"))
+    later_result = ex._verify_stop_ids(
+        later,
+        conn=conn,
+        symbol="BTCUSDT",
+        intent_id=iid_b,
+        side="long",
+        stop=Decimal("99"),
+        position_qty=Decimal("0.05"),
+    )
+    assert later_result[0] == StopVerifyResult.NOT_PROTECTED
+    assert not any(c[0] == "query_algo_by_client_id" for c in later.calls)
     conn.close()
 
 
