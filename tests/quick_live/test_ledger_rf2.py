@@ -8,7 +8,7 @@ from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 
-from tests.quick_live.test_ledger import MONO, VENUE, WALL, ExchangeBook, _account
+from tests.quick_live.test_ledger import MONO, VENUE, WALL, ExchangeBook, _account, use_day_cap
 from tests.quick_live.test_ledger_matrix import (
     _account_cap,
     _admit,
@@ -95,6 +95,7 @@ def test_high_1_overfill_overlay_keeps_filled_risk(tmp_path: Path) -> None:
             now_ms=WALL,
         )
         assert _one(conn, fp).exposure == Decimal("8")
+        use_day_cap(conn, "4", concurrent="2")
         refused = _admit(
             conn,
             book,
@@ -206,6 +207,7 @@ def test_e1_flat_generation_stays_in_read_back_for_the_settle_window(tmp_path: P
         _trade(book, 101, "1", order_id="55")
         _trade(book, 102, "-1", order_id="88", pnl="-3")
         book.reads.clear()
+        use_day_cap(conn, "2", concurrent="2")
         refused = _admit(
             conn,
             book,
@@ -248,6 +250,7 @@ def test_e1_flat_symbol_drops_after_the_settle_window(tmp_path: Path) -> None:
         _trade(book, 101, "1", order_id="55")
         _trade(book, 102, "-1", order_id="88", pnl="-3")
         book.reads.clear()
+        use_day_cap(conn, "2", concurrent="2")
         refused = _admit(
             conn,
             book,
@@ -272,6 +275,7 @@ def test_e1_flat_symbol_drops_after_the_settle_window(tmp_path: Path) -> None:
             == 1
         )
         book.reads.clear()
+        use_day_cap(conn, "10", concurrent="2")
         opened = _admit(
             conn,
             book,
@@ -513,11 +517,13 @@ def test_medium_refused_first_sight_can_admit_later(tmp_path: Path) -> None:
         book = _Seen()
         _trade(book, 100, "-5", order_id="999")
         book.set_position("0")
-        first = _admit(conn, book, fp, proposal=_deal(risk="1", cap="0.5"))
+        use_day_cap(conn, "1", concurrent="1")
+        first = _admit(conn, book, fp, proposal=_deal(risk="2", cap="0.5"))
         assert first.reason == "day_cap"
         assert _plans(conn) == 0
         assert _stored(conn, 100) is not None
         book.reads.clear()
+        use_day_cap(conn, "4", concurrent="1")
         second = _admit(conn, book, fp, proposal=_deal(risk="1", cap="100"))
         assert second.ok
         assert second.reason != "position_mismatch"

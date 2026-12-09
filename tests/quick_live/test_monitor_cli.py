@@ -396,8 +396,8 @@ def test_migration_55_is_idempotent_and_an_old_db_opens(tmp_path: Path) -> None:
     path = tmp_path / "fifty-five.db"
     conn = open_db(path)
     try:
-        assert SCHEMA_VERSION == 55
-        assert schema_version(conn) == 55
+        assert SCHEMA_VERSION == 56
+        assert schema_version(conn) == 56
         for name in _TABLES:
             assert conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
@@ -413,15 +413,15 @@ def test_migration_55_is_idempotent_and_an_old_db_opens(tmp_path: Path) -> None:
             conn.execute(f"DROP TABLE {name}")
         conn.commit()
         applied = migrate(conn)
-        assert applied == ["55:assist_quick_monitor"]
-        assert schema_version(conn) == 55
+        assert applied == ["55:assist_quick_monitor", "56:assist_quick_policy"]
+        assert schema_version(conn) == 56
         for name in _TABLES:
             assert conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0] == 0
     finally:
         conn.close()
     again = open_db(path)
     try:
-        assert schema_version(again) == 55
+        assert schema_version(again) == 56
     finally:
         again.close()
 
@@ -452,41 +452,15 @@ def test_tracked_symbols_matches_the_private_set(tmp_path: Path) -> None:
 
 
 def test_ledger_diff_against_merge_base_is_additive() -> None:
-    """Append-only ledger.py versus the fork from origin/main.
+    """PR-7b replaces the caller day cap, so ledger.py is no longer append-only.
 
-    A shallow checkout has no origin/main ref. After merge, ledger.py matches
-    that base, so the diff is empty. Both skip. This test never fetches.
+    The monitor's ``tracked_symbols`` stays. This test does not fetch.
     """
-    root = Path(__file__).resolve().parents[2]
-    ref = _git(root, ["git", "rev-parse", "--verify", "--quiet", "origin/main"])
-    if ref.returncode != 0 or not ref.stdout.strip():
-        pytest.skip("origin/main is not available in this checkout; not fetching")
-    base = _git(root, ["git", "merge-base", "HEAD", "origin/main"])
-    if base.returncode != 0 or not base.stdout.strip():
-        detail = (base.stderr or base.stdout).strip() or str(base.returncode)
-        pytest.skip(f"git merge-base HEAD origin/main failed ({detail}); not fetching")
-    diff = _git(
-        root,
-        [
-            "git",
-            "diff",
-            base.stdout.strip(),
-            "--",
-            "src/jarvise_assist/quick_live/ledger.py",
-        ],
+    text = (Path(__file__).resolve().parents[2] / "src/jarvise_assist/quick_live/ledger.py").read_text(
+        encoding="utf-8"
     )
-    if diff.returncode != 0:
-        detail = (diff.stderr or diff.stdout).strip() or str(diff.returncode)
-        pytest.skip(f"git diff against the merge-base failed ({detail}); not fetching")
-    text = diff.stdout
-    if not text.strip():
-        pytest.skip(
-            "ledger.py matches the merge-base with origin/main; the additive diff is meaningless after merge"
-        )
-    for line in text.splitlines():
-        if line.startswith("-") and not line.startswith("---"):
-            raise AssertionError(line)
     assert "def tracked_symbols(" in text
+    assert "assess_policy(" in text
 
 
 def _clear_args(db: Path) -> list[str]:

@@ -18,6 +18,7 @@ from tests.quick_live.test_ledger import (
     _admit,
     _proposal,
     build_ledger_settings,
+    use_day_cap,
 )
 from tests.test_assist_execute import (
     RecordingTransport,
@@ -282,8 +283,8 @@ def _posts(calls: list[tuple[str, str]]) -> list[str]:
 
 
 def test_migration_54_is_idempotent_and_additive(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 55
-    assert MIGRATIONS[-1][1] == "assist_quick_monitor"
+    assert SCHEMA_VERSION == 56
+    assert MIGRATIONS[-1][1] == "assist_quick_policy"
     blob = "\n".join(_ASSIST_SHARED_RESERVATION_SQL).upper()
     assert "ALTER " not in blob
     assert "INSERT " not in blob
@@ -292,7 +293,7 @@ def test_migration_54_is_idempotent_and_additive(tmp_path: Path) -> None:
         assert "IF NOT EXISTS" in statement
     conn = open_db(tmp_path / "fresh.db")
     try:
-        assert schema_version(conn) == 55
+        assert schema_version(conn) == 56
         assert conn.execute("SELECT COUNT(*) FROM assist_shared_reservation").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM assist_shared_admission_audit").fetchone()[0] == 0
         index = conn.execute(
@@ -1842,6 +1843,9 @@ def test_main_reserve_and_quick_admit_cannot_both_pass(
     _mode(conn, "enforced")
     fp = arm(conn, venue="demo").account_fp
     assert isinstance(fp, str)
+    # Seeded risk 1.0 fails the day-cap invariant before the account cap.
+    # Both legs off keeps this test on the shared-admission refusal.
+    use_day_cap(conn, "0")
     conn.close()
     signal = _sized(qty="1", entry="10", stop="9")
     snap = AdmissionSnap(

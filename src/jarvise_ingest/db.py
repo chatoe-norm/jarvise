@@ -3098,6 +3098,44 @@ def _migrate_assist_quick_monitor(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+_ASSIST_QUICK_POLICY_SQL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS assist_quick_day_record (
+    venue TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp TEXT NOT NULL,
+    day_id TEXT NOT NULL,
+    day_start_ms INTEGER NOT NULL,
+    day_end_ms INTEGER NOT NULL CHECK (day_end_ms > day_start_ms),
+    reset_hhmm TEXT NOT NULL,
+    day_start_equity TEXT NOT NULL,
+    risk_pct_frozen TEXT NOT NULL,
+    u TEXT NOT NULL,
+    frozen_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (venue, account_fp, day_id)
+)""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_streak_lock (
+    venue TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp TEXT NOT NULL,
+    locked INTEGER NOT NULL CHECK (locked IN (0, 1)),
+    locked_at_ms INTEGER,
+    locked_day_id TEXT,
+    reenable_baseline_ms INTEGER NOT NULL,
+    set_by TEXT NOT NULL,
+    PRIMARY KEY (venue, account_fp)
+)""",
+)
+
+
+def _migrate_assist_quick_policy(conn: sqlite3.Connection) -> None:
+    """Bot-Quick day record and streak lock (migration 56). Additive and idempotent.
+
+    ``CREATE ... IF NOT EXISTS`` via ``conn.execute`` only. No ``executescript``,
+    no ``ALTER`` of existing tables, and no data writes. Equity, the frozen
+    risk percent, and U are TEXT decimals. A garbled row is refused at read.
+    """
+    for statement in _ASSIST_QUICK_POLICY_SQL:
+        conn.execute(statement)
+
+
 # Ordered, numbered migrations. PRAGMA user_version records the last applied step so a
 # multi-step evolution runs exactly once per database. ``repair=True`` marks cheap,
 # idempotent additive steps (column sniff + ALTER ADD) that also re-run on every open so
@@ -3160,6 +3198,7 @@ MIGRATIONS: tuple[tuple[int, str, Any, bool], ...] = (
     (53, "assist_venue_window", _migrate_assist_venue_window, True),
     (54, "assist_shared_reservation", _migrate_assist_shared_reservation, True),
     (55, "assist_quick_monitor", _migrate_assist_quick_monitor, True),
+    (56, "assist_quick_policy", _migrate_assist_quick_policy, True),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 

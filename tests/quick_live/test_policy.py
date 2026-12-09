@@ -28,10 +28,12 @@ from jarvise_assist.quick_live.policy import (
     consecutive_losses,
     cost_margin_c,
     day_cap_blocks,
+    day_cap_blocks_usdt,
     day_window,
     evaluate,
     group_blocks,
     load_policy_settings,
+    max_consecutive_losses,
     streak_locked,
     validate_invariants,
 )
@@ -91,7 +93,7 @@ def test_policy_module_imports_no_io() -> None:
     banned = {"sqlite3", "os", "socket", "requests", "httpx", "urllib", "jarvise_ingest"}
     assert _import_roots().isdisjoint(banned)
     doc = " ".join((policy_module.__doc__ or "").split())
-    assert "Not wired" in doc
+    assert "does not read a database" in doc or "Nothing here reads a database" in doc
     assert "Hand Quick" in doc
     assert "PR-7b" in doc
     assert "Any exception means refuse" in doc
@@ -112,6 +114,38 @@ def test_policy_module_imports_no_io() -> None:
     )
 
 
+def test_invariant_keys_match_the_write_check() -> None:
+    """The write refusal and validate_invariants read the same key set."""
+    from jarvise_assist.quick_live.repo import _require_policy_invariants
+    from jarvise_assist.quick_live.settings_inert import INVARIANT_KEY_SET
+
+    assert set(INVARIANT_KEYS) == INVARIANT_KEY_SET
+    assert INVARIANT_KEY_SET == {
+        "quick_day_loss_cap_r",
+        "quick_day_loss_cap_pct",
+        "quick_cap_tol_pct",
+        "quick_max_concurrent",
+        "quick_cost_notional_per_u",
+        "quick_funding_horizon_h",
+        "quick_funding_est_bps_per_8h",
+    }
+    assert "INVARIANT_KEY_SET" in inspect_source(_require_policy_invariants)
+
+
+def inspect_source(fn: object) -> str:
+    import inspect
+
+    return inspect.getsource(fn)
+
+
+def test_fee_30_margin_fails_when_fee_6_passes() -> None:
+    """At fee 6 bps and the default tolerance a percent of 2 passes. Fee 30 does not."""
+    settings = _settings(quick_day_loss_cap_pct="2")
+    risk = Decimal(1)
+    assert validate_invariants(settings, risk, Decimal(6)) == ()
+    assert validate_invariants(settings, risk, Decimal(30)) == ("cap_margin",)
+
+
 def test_cost_margin_at_defaults_is_the_spec_figure() -> None:
     settings = _settings()
     assert cost_margin_c(settings, _FEE) == Decimal("0.013")
@@ -120,6 +154,29 @@ def test_cost_margin_at_defaults_is_the_spec_figure() -> None:
     assert cost_margin_c(settings, Decimal(7)) == Decimal("0.015")
     room = Decimal(2) * Decimal("1.02")
     assert day_cap_blocks(Decimal(0), Decimal(0), room, Decimal(2), Decimal(2)) is False
+    unit = Decimal("0.70")
+    tie = day_cap_blocks_usdt(
+        Decimal("3.989"),
+        Decimal(0),
+        Decimal("0.13"),
+        unit,
+        Decimal(200),
+        Decimal(0),
+        Decimal(2),
+        Decimal(2),
+    )
+    over = day_cap_blocks_usdt(
+        Decimal("3.990"),
+        Decimal(0),
+        Decimal("0.13"),
+        unit,
+        Decimal(200),
+        Decimal(0),
+        Decimal(2),
+        Decimal(2),
+    )
+    assert tie is False
+    assert over is True
 
 
 def test_defaults_pass_both_invariants() -> None:
@@ -424,6 +481,61 @@ def test_refusal_order() -> None:
     assert evaluate(tie).ok is True
 
 
+def test_a_later_win_does_not_clear_a_loss_latch() -> None:
+    now = _bkk(2026, 12, 8, 12, 0)
+    _day_id, start, _end = day_window(now, "00:00")
+    trades = (
+        (start, Decimal("-1")),
+        (start + 1, Decimal("-1")),
+        (start + 2, Decimal("1")),
+    )
+    decision = evaluate(_input(now_ms=now, closed_trades=trades))
+    assert decision.reason == "streak_lock"
+    kwargs = {"day_start_ms": start, "reenable_baseline_ms": 0, "min_r": _MIN_R}
+    assert max_consecutive_losses(trades, **kwargs) == 2
+    assert consecutive_losses(trades, **kwargs) == 0
+
+
+def test_loss_win_loss_does_not_latch() -> None:
+    now = _bkk(2026, 12, 8, 12, 0)
+    _day_id, start, _end = day_window(now, "00:00")
+    trades = (
+        (start, Decimal("-1")),
+        (start + 1, Decimal("1")),
+        (start + 2, Decimal("-1")),
+    )
+    assert evaluate(_input(now_ms=now, closed_trades=trades)).ok is True
+    assert max_consecutive_losses(trades, day_start_ms=start, reenable_baseline_ms=0, min_r=_MIN_R) == 1
+
+
+def test_a_flat_trade_neither_latches_nor_clears() -> None:
+    now = _bkk(2026, 12, 8, 12, 0)
+    _day_id, start, _end = day_window(now, "00:00")
+    flat = evaluate(_input(now_ms=now, closed_trades=((start, Decimal(0)),)))
+    assert flat.ok is True
+    assert (
+        max_consecutive_losses(
+            ((start, Decimal(0)),), day_start_ms=start, reenable_baseline_ms=0, min_r=_MIN_R
+        )
+        == 0
+    )
+    forgiven = ((start - 1, Decimal("-1")), (start - 1, Decimal("-1")))
+    assert max_consecutive_losses(forgiven, day_start_ms=start, reenable_baseline_ms=start, min_r=_MIN_R) == 0
+    counted = ((start, Decimal("-1")),)
+    assert max_consecutive_losses(counted, day_start_ms=0, reenable_baseline_ms=start, min_r=_MIN_R) == 1
+    latched = evaluate(
+        _input(
+            now_ms=now,
+            closed_trades=(
+                (start, Decimal("-1")),
+                (start + 1, Decimal(0)),
+                (start + 2, Decimal("-1")),
+            ),
+        )
+    )
+    assert latched.reason == "streak_lock"
+
+
 def test_losses_before_the_day_start_do_not_lock() -> None:
     now = _bkk(2026, 12, 8, 12, 0)
     _day_id, start, _end = day_window(now, "00:00")
@@ -509,17 +621,17 @@ def test_evaluate_refuses_non_positive_or_non_finite_money() -> None:
 
 
 def test_evaluate_never_raises_on_bad_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert evaluate(_input(proposed_u=Decimal("NaN"))) == PolicyDecision(False, "policy_invalid")
-    assert evaluate(_input(side="up")) == PolicyDecision(False, "policy_invalid")
-    assert evaluate(_input(held_slots=-1)) == PolicyDecision(False, "policy_invalid")
-    assert evaluate(_input(now_ms=10**20)) == PolicyDecision(False, "policy_invalid")
-    assert evaluate(_input(now_ms=253402300799000)) == PolicyDecision(False, "policy_invalid")
+    assert evaluate(_input(proposed_u=Decimal("NaN"))) == PolicyDecision(False, "policy_invalid", "money")
+    assert evaluate(_input(side="up")) == PolicyDecision(False, "policy_invalid", "money")
+    assert evaluate(_input(held_slots=-1)).detail.startswith("exc:")
+    assert evaluate(_input(now_ms=10**20)).detail.startswith("exc:")
+    assert evaluate(_input(now_ms=253402300799000)).detail.startswith("exc:")
 
     def _boom(*_args: object, **_kwargs: object) -> tuple[str, ...]:
         raise InvalidOperation
 
     monkeypatch.setattr(policy_module, "validate_invariants", _boom)
-    assert evaluate(_input()) == PolicyDecision(False, "policy_invalid")
+    assert evaluate(_input()) == PolicyDecision(False, "policy_invalid", "exc:InvalidOperation")
 
 
 def test_evaluate_logs_the_exception_type_only(
@@ -530,7 +642,8 @@ def test_evaluate_logs_the_exception_type_only(
 
     monkeypatch.setattr(policy_module, "validate_invariants", _boom)
     with caplog.at_level(logging.WARNING, logger="jarvise_assist.quick_live.policy"):
-        assert evaluate(_input()) == PolicyDecision(False, "policy_invalid")
+        decision = evaluate(_input())
+    assert decision == PolicyDecision(False, "policy_invalid", "exc:ValueError")
     assert [record.message for record in caplog.records] == ["quick_policy_refused exc=ValueError"]
     assert all(record.exc_info is None for record in caplog.records)
     assert "wallet-9.99" not in caplog.text
@@ -592,7 +705,9 @@ def test_evaluate_refuses_when_the_policy_log_raises() -> None:
     filt = _Raise()
     log.addFilter(filt)
     try:
-        assert evaluate(_input(held_slots=-1)) == PolicyDecision(False, "policy_invalid")
+        decision = evaluate(_input(held_slots=-1))
+        assert decision.reason == "policy_invalid"
+        assert decision.detail.startswith("exc:")
     finally:
         log.removeFilter(filt)
 

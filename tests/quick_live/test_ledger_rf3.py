@@ -59,10 +59,11 @@ def _detail(raw: object) -> dict[str, object]:
 
 
 def test_f1_external_close_to_flat_then_clear_admits(tmp_path: Path) -> None:
-    """F1. An external close to flat, once acknowledged, lets another entry in.
+    """F1. An acknowledged external close stays unattributed until the fill is linked.
 
-    The external loss stays unattributed. A quarantined mismatch refuses only
-    the symbol when the quarantine scope is the symbol.
+    Clear leaves the reducing fill without an intent. The next entry is
+    ``fill_evidence_missing`` until that link. A quarantined mismatch still
+    refuses only the symbol when the quarantine scope is the symbol.
     """
     conn, fp = _account(tmp_path)
     try:
@@ -147,6 +148,23 @@ def test_f1_external_close_to_flat_then_clear_admits(tmp_path: Path) -> None:
         assert "BTCUSDT" not in settled.contradicted_symbols
         assert settled.gross_loss_usdt == Decimal("0")
         assert _stored_intent(conn, 12) is None
+        blocked = _admit(
+            conn,
+            book,
+            fp,
+            holder="entry-1",
+            proposal=_deal("intent-next", cap="100"),
+        )
+        assert blocked.reason == "policy_invalid"
+        assert blocked.detail == "fill_evidence_missing"
+        conn.execute(
+            """
+            UPDATE assist_quick_fill
+            SET intent_id='intent-1', leg='close'
+            WHERE trade_id=12 AND intent_id IS NULL
+            """
+        )
+        conn.commit()
         nxt = _admit(
             conn,
             book,
