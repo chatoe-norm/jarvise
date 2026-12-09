@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import ast
 import logging
+import os
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -18,9 +21,10 @@ from tests.quick_live.test_ledger import WALL, ExchangeBook, _account, _admit
 from jarvise_assist.quick_live.alerts import alert_key
 from jarvise_assist.quick_live.repo import set_inert_override
 from jarvise_ingest.db import open_db
+from jarvise_obs.metrics import snapshot_for_tests
+from jarvise_web import quick_watchdog as watchdog_mod
 from jarvise_web.quick_watchdog import (
     GUARD_KIND,
-    RATE_KIND,
     QuickWatchdog,
     open_readonly,
     poll_once,
@@ -32,8 +36,31 @@ pytestmark = pytest.mark.usefixtures("_no_socket")
 NOW = WALL + 40_000
 MISS_MS = 30_000
 GUARD_KEY = alert_key(GUARD_KIND, "-", "-", 0)
-RATE_KEY = alert_key(RATE_KIND, "-", "-", 0)
 _ROOT = Path(__file__).resolve().parents[2]
+_CLAIM_MARGIN_S = 2
+
+
+def _ban_key(venue: str) -> str:
+    return alert_key("rate_ban", venue, "-", 0)
+
+
+def _cool_key(venue: str) -> str:
+    return alert_key("rate_cooldown", venue, "-", 0)
+
+
+@pytest.fixture(autouse=True)
+def _reset_watchdog_memory() -> None:
+    reset = getattr(watchdog_mod, "reset_watchdog_state", None)
+    if reset is not None:
+        reset()
+    yield
+    if reset is None:
+        return
+    current = getattr(watchdog_mod, "_CURRENT", None)
+    if current is not None and current.thread is not None:
+        current.stop()
+        current.thread.join(timeout=1)
+    reset()
 
 
 @pytest.fixture(autouse=True)
@@ -126,6 +153,45 @@ def _rate(
     conn.commit()
 
 
+def _rate_upsert(
+    conn: sqlite3.Connection,
+    venue: str,
+    *,
+    ban_until: int | None,
+    cooldown_until: int | None,
+    scope_id: str = "edge-1",
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO assist_quick_rate_state (
+            venue, scope, scope_id, kind, interval_s, used,
+            cooldown_until_ms, ban_until_ms, updated_at_ms
+        ) VALUES (?, 'ip', ?, 'ip_weight', 60, 1, ?, ?, ?)
+        ON CONFLICT(venue, scope, scope_id, kind, interval_s) DO UPDATE SET
+            cooldown_until_ms=excluded.cooldown_until_ms,
+            ban_until_ms=excluded.ban_until_ms,
+            updated_at_ms=excluded.updated_at_ms
+        """,
+        (venue, scope_id, cooldown_until, ban_until, NOW),
+    )
+    conn.commit()
+
+
+def _clone_account(conn: sqlite3.Connection, venue: str) -> None:
+    row = conn.execute("SELECT * FROM assist_quick_account").fetchone()
+    assert row is not None
+    columns = list(row.keys())
+    values = [venue if column == "venue" else row[column] for column in columns]
+    names = ", ".join(columns)
+    marks = ", ".join("?" for _ in columns)
+    conn.execute(f"INSERT INTO assist_quick_account ({names}) VALUES ({marks})", values)
+    conn.commit()
+
+
+def _lease_ms(timeout_s: int = 1) -> int:
+    return (timeout_s + _CLAIM_MARGIN_S) * 1000
+
+
 def _sent(path: Path, now_ms: int, send=None) -> list[str]:
     got: list[str] = []
 
@@ -195,14 +261,14 @@ def test_deploy_gap_with_an_armed_row_alerts_once(tmp_path: Path) -> None:
     assert _sent(path, NOW + 1_000) == []
 
 
-def test_guard_mode_off_is_silent_even_when_the_env_says_on(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_stale_off_row_alerts_when_a_trade_is_armed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("JARVISE_QUICK_GUARD", "on")
     path, conn, _fp = _prepare(tmp_path, "off.db", armed=True)
     _beat(conn, NOW - 35_001, guard_mode="off")
     conn.close()
-    assert _sent(path, NOW) == []
+    sent = _sent(path, NOW)
+    assert len(sent) == 1
+    assert "🚨 guard หยุดทำงาน" in sent[0]
 
 
 def test_env_off_does_not_hide_a_stale_alert_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -263,46 +329,50 @@ def test_a_feed_row_is_not_the_guard_heartbeat(tmp_path: Path) -> None:
     assert _sent(path, NOW) == []
 
 
-def test_recovery_clears_state_so_the_next_outage_alerts(tmp_path: Path) -> None:
-    path, conn, _fp = _prepare(tmp_path, "recover.db", armed=True)
+def test_flapping_heartbeat_sends_once_until_the_cooldown_ends(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "flap.db", armed=True)
     _repeat(conn, 5)
+    conn.close()
+    sends = 0
+    for step in range(6):
+        conn = sqlite3.connect(path)
+        stale = step % 2 == 0
+        _beat(conn, NOW - 35_001 if stale else NOW + step)
+        conn.close()
+        sends += len(_sent(path, NOW + step))
+    assert sends == 1
+    row = _alert(path, GUARD_KEY)
+    assert row is not None
+    assert row["last_sent_ms"] == NOW
+    conn = sqlite3.connect(path)
     _beat(conn, NOW - 35_001)
     conn.close()
-    assert len(_sent(path, NOW)) == 1
-    conn = sqlite3.connect(path)
-    _beat(conn, NOW + 1_000)
-    conn.close()
-    assert _sent(path, NOW + 1_000) == []
-    assert _alert(path, GUARD_KEY) is None
-    conn = sqlite3.connect(path)
-    _beat(conn, NOW - 35_001)
-    conn.close()
-    assert len(_sent(path, NOW + 1_001)) == 1
+    assert _sent(path, NOW + 5 * 60_000 - 1) == []
+    assert len(_sent(path, NOW + 5 * 60_000)) == 1
 
 
-def test_two_watchdogs_racing_one_db_send_once(tmp_path: Path) -> None:
+def test_second_poll_during_an_in_flight_send_does_not_double_alert(tmp_path: Path) -> None:
     path, conn, _fp = _prepare(tmp_path, "race.db", armed=True)
     _beat(conn, NOW - 35_001)
     conn.close()
     sent: list[str] = []
-    lock = threading.Lock()
+    entered = threading.Event()
+    release = threading.Event()
 
     def send(text: str) -> int:
-        with lock:
-            sent.append(text)
+        sent.append(text)
+        if len(sent) == 1:
+            entered.set()
+            assert release.wait(timeout=2)
         return 1
 
-    def run() -> None:
-        poll_once(path, now_ms=NOW, send=send)
-
-    first = threading.Thread(target=run)
-    second = threading.Thread(target=run)
-    first.start()
-    second.start()
-    first.join(timeout=3)
-    second.join(timeout=3)
-    assert not first.is_alive()
-    assert not second.is_alive()
+    worker = threading.Thread(target=lambda: poll_once(path, now_ms=NOW, send=send))
+    worker.start()
+    assert entered.wait(timeout=2)
+    poll_once(path, now_ms=NOW, send=send)
+    release.set()
+    worker.join(timeout=2)
+    assert not worker.is_alive()
     assert len(sent) == 1
 
 
@@ -357,26 +427,32 @@ def test_telegram_unset_is_logged_and_does_not_stick(
     poll_once(path, now_ms=NOW)
     poll_once(path, now_ms=NOW + 1)
     unset = [rec.message for rec in caplog.records if "unset" in rec.message]
-    assert len(unset) == 2
+    assert len(unset) == 1
     row = _alert(path, GUARD_KEY)
     assert row is not None
     assert row["claim_ms"] is None
     assert row["last_sent_ms"] is None
 
 
-@pytest.mark.parametrize("column", ["ban_until_ms", "cooldown_until_ms"])
-def test_rate_hold_alerts_once_then_cooldown_then_clears(tmp_path: Path, column: str) -> None:
-    path, conn, fp = _prepare(tmp_path, f"rate-{column}.db", armed=True)
+@pytest.mark.parametrize("kind", ["ban", "cooldown"])
+def test_rate_hold_repeats_only_after_the_cooldown(tmp_path: Path, kind: str) -> None:
+    path, conn, fp = _prepare(tmp_path, f"rate-{kind}.db", armed=True)
     _repeat(conn, 5)
     _beat(conn, NOW)
-    if column == "ban_until_ms":
+    if kind == "ban":
         _rate(conn, ban_until=NOW + 60_000, cooldown_until=None)
+        token = "418 ban"
+        key = _ban_key("demo")
+        column = "ban_until_ms"
     else:
         _rate(conn, ban_until=None, cooldown_until=NOW + 60_000)
+        token = "cooldown/429"
+        key = _cool_key("demo")
+        column = "cooldown_until_ms"
     conn.close()
     first = _sent(path, NOW)
     assert len(first) == 1
-    assert "ถูกจำกัดเรต" in first[0]
+    assert token in first[0]
     assert "edge-1" not in first[0]
     assert fp not in first[0]
     assert _sent(path, NOW + 1_000) == []
@@ -385,14 +461,27 @@ def test_rate_hold_alerts_once_then_cooldown_then_clears(tmp_path: Path, column:
     conn.commit()
     conn.close()
     assert _sent(path, NOW + 1_001) == []
-    assert _alert(path, RATE_KEY) is None
+    row = _alert(path, key)
+    assert row is not None
+    assert row["last_sent_ms"] == NOW
     conn = sqlite3.connect(path)
-    if column == "ban_until_ms":
+    if kind == "ban":
         _rate(conn, ban_until=NOW + 120_000, cooldown_until=None)
     else:
         _rate(conn, ban_until=None, cooldown_until=NOW + 120_000)
     conn.close()
-    assert len(_sent(path, NOW + 1_002)) == 1
+    assert _sent(path, NOW + 1_002) == []
+    conn = sqlite3.connect(path)
+    later = NOW + 5 * 60_000
+    _beat(conn, later)
+    if kind == "ban":
+        _rate(conn, ban_until=later + 60_000, cooldown_until=None)
+    else:
+        _rate(conn, ban_until=None, cooldown_until=later + 60_000)
+    conn.close()
+    again = _sent(path, later)
+    assert len(again) == 1
+    assert ("418 ban" if kind == "ban" else "cooldown/429") in again[0]
 
 
 def test_readonly_connection_rejects_a_write(tmp_path: Path) -> None:
@@ -404,7 +493,10 @@ def test_readonly_connection_rejects_a_write(tmp_path: Path) -> None:
             ro.execute("INSERT INTO assist_quick_alert_state (alert_key) VALUES ('x')")
     finally:
         ro.close()
-    assert "mode=ro" in Path(open_readonly.__code__.co_filename).read_text()
+    missing = tmp_path / "missing-ro.db"
+    with pytest.raises(sqlite3.OperationalError):
+        open_readonly(missing)
+    assert not missing.exists()
 
 
 def test_empty_db_makes_no_telegram_call_and_no_writer(
@@ -548,6 +640,512 @@ def test_watchdog_module_is_db_only() -> None:
     assert "reply_markup" not in text
 
 
+def test_rate_table_error_does_not_drop_a_guard_alert(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "rate-down.db", armed=True)
+    _beat(conn, NOW - 35_001)
+    conn.execute("ALTER TABLE assist_quick_rate_state RENAME TO assist_quick_rate_state_hidden")
+    conn.commit()
+    conn.close()
+    sent = _sent(path, NOW)
+    assert len(sent) == 1
+    assert "🚨 guard หยุดทำงาน" in sent[0]
+
+
+def test_heartbeat_table_error_does_not_drop_a_rate_alert(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "hb-down.db", armed=True)
+    _rate(conn, ban_until=NOW + 60_000, cooldown_until=None)
+    conn.execute("ALTER TABLE assist_quick_heartbeat RENAME TO assist_quick_heartbeat_hidden")
+    conn.commit()
+    conn.close()
+    sent = _sent(path, NOW)
+    assert len(sent) == 1
+    assert "418 ban" in sent[0]
+
+
+def test_armed_rows_value_error_twice_still_alerts_with_quick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, conn, _fp = _prepare(tmp_path, "armed-value.db", armed=True)
+    _beat(conn, NOW - 35_001)
+    conn.close()
+
+    def boom(*_args: object, **_kwargs: object) -> tuple[str, ...]:
+        raise ValueError("override")
+
+    monkeypatch.setattr("jarvise_assist.quick_live.armed.armed_rows", boom)
+    sent = _sent(path, NOW)
+    assert len(sent) == 1
+    assert "Quick" in sent[0]
+
+
+def test_armed_rows_runtime_error_still_alerts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path, conn, _fp = _prepare(tmp_path, "armed-runtime.db", armed=True)
+    _beat(conn, NOW - 35_001)
+    conn.close()
+
+    def boom(*_args: object, **_kwargs: object) -> tuple[str, ...]:
+        raise RuntimeError("ledger")
+
+    monkeypatch.setattr("jarvise_assist.quick_live.armed.armed_rows", boom)
+    sent = _sent(path, NOW)
+    assert len(sent) == 1
+    assert "Quick" in sent[0]
+
+
+def test_one_bad_account_does_not_hide_another(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path, conn, _fp = _prepare(tmp_path, "two-accounts.db", armed=True)
+    _clone_account(conn, "live")
+    _beat(conn, NOW - 35_001)
+    conn.close()
+
+    def selective(*args: object, **_kwargs: object) -> tuple[str, ...]:
+        venue = str(args[1])
+        if venue == "live":
+            raise RuntimeError("live account")
+        return ("BTCUSDT",)
+
+    monkeypatch.setattr("jarvise_assist.quick_live.armed.armed_rows", selective)
+    sent = _sent(path, NOW)
+    assert len(sent) == 1
+    assert "BTCUSDT" in sent[0]
+
+
+def test_armed_failure_is_logged_once_per_streak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    path, conn, _fp = _prepare(tmp_path, "armed-log.db", armed=True)
+    _beat(conn, NOW - 35_001)
+    conn.close()
+
+    def boom(*_args: object, **_kwargs: object) -> tuple[str, ...]:
+        raise RuntimeError("ledger")
+
+    monkeypatch.setattr("jarvise_assist.quick_live.armed.armed_rows", boom)
+    caplog.set_level(logging.WARNING, logger="jarvise_web.quick_watchdog")
+    assert len(_sent(path, NOW)) == 1
+    assert len(_sent(path, NOW + 1)) == 0
+    armed = [rec.message for rec in caplog.records if "armed" in rec.message]
+    assert len(armed) == 1
+
+
+def test_off_row_with_nothing_armed_is_silent_in_scope_always(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "off-always.db", armed=False)
+    _scope(conn, "always")
+    _beat(conn, NOW - 35_001, guard_mode="off")
+    conn.close()
+    assert _sent(path, NOW) == []
+
+
+def test_unarmed_rate_hold_follows_scope(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "rate-scope.db", armed=False)
+    _beat(conn, NOW)
+    _rate(conn, ban_until=NOW + 60_000, cooldown_until=None)
+    conn.close()
+    assert _sent(path, NOW) == []
+    conn = open_db(path)
+    _scope(conn, "always")
+    conn.close()
+    sent = _sent(path, NOW + 1)
+    assert len(sent) == 1
+    assert "418 ban" in sent[0]
+    assert "guard หยุดทำงาน" not in sent[0]
+
+
+def test_live_ban_alerts_after_a_demo_cooldown(tmp_path: Path) -> None:
+    path, conn, fp = _prepare(tmp_path, "venues.db", armed=True)
+    _repeat(conn, 5)
+    _beat(conn, NOW)
+    _rate(conn, ban_until=None, cooldown_until=NOW + 60_000)
+    conn.close()
+    first = _sent(path, NOW)
+    assert len(first) == 1
+    assert "cooldown/429" in first[0]
+    assert "demo" in first[0]
+    assert fp not in first[0]
+    conn = sqlite3.connect(path)
+    _rate_upsert(conn, "live", ban_until=NOW + 60_000, cooldown_until=None, scope_id="edge-live")
+    conn.close()
+    second = _sent(path, NOW + 1)
+    assert len(second) == 1
+    assert "418 ban" in second[0]
+    assert "live" in second[0]
+    assert "edge-live" not in second[0]
+    assert "edge-1" not in second[0]
+
+
+def test_ban_and_cooldown_on_one_venue_use_different_text(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "both-rate.db", armed=True)
+    _beat(conn, NOW)
+    _rate(conn, ban_until=NOW + 60_000, cooldown_until=NOW + 60_000)
+    conn.close()
+    sent = _sent(path, NOW)
+    assert len(sent) == 2
+    assert any("418 ban" in text and "cooldown/429" not in text for text in sent)
+    assert any("cooldown/429" in text and "418 ban" not in text for text in sent)
+    assert _alert(path, _ban_key("demo")) is not None
+    assert _alert(path, _cool_key("demo")) is not None
+
+
+def test_future_heartbeat_inside_skew_is_fresh_and_beyond_skew_alerts(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "future.db", armed=True)
+    skew = max(MISS_MS, 60_000)
+    _beat(conn, NOW + skew)
+    conn.close()
+    assert _sent(path, NOW) == []
+    conn = sqlite3.connect(path)
+    _beat(conn, NOW + skew + 1)
+    conn.close()
+    assert len(_sent(path, NOW)) == 1
+
+
+def test_future_skew_grows_with_a_larger_threshold(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "future-wide.db", armed=True)
+    assert set_inert_override(conn, "quick_hb_miss_mult", 10, WALL).ok
+    skew = 10 * 10 * 1000
+    _beat(conn, NOW + skew)
+    conn.close()
+    assert _sent(path, NOW) == []
+    conn = sqlite3.connect(path)
+    _beat(conn, NOW + skew + 1)
+    conn.close()
+    assert len(_sent(path, NOW)) == 1
+
+
+def test_nondefault_interval_and_miss_multiple_boundary(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "bound-custom.db", armed=True)
+    assert set_inert_override(conn, "quick_guard_interval_s", 4, WALL).ok
+    assert set_inert_override(conn, "quick_hb_miss_mult", 4, WALL).ok
+    threshold = 4 * 4 * 1000
+    _beat(conn, NOW - (threshold - 1))
+    conn.close()
+    assert _sent(path, NOW) == []
+    conn = sqlite3.connect(path)
+    _beat(conn, NOW - threshold)
+    conn.close()
+    assert len(_sent(path, NOW)) == 1
+
+
+def test_unreadable_scope_keeps_the_last_valid_value(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path, conn, _fp = _prepare(tmp_path, "scope-memory.db", armed=False)
+    _scope(conn, "always")
+    _beat(conn, NOW)
+    conn.close()
+    assert _sent(path, NOW) == []
+    conn = open_db(path)
+    _raw_setting(conn, "quick_watchdog_scope", "nope")
+    _beat(conn, NOW - 35_001)
+    conn.close()
+    caplog.set_level(logging.WARNING, logger="jarvise_web.quick_watchdog")
+    assert len(_sent(path, NOW + 1)) == 1
+    assert len(_sent(path, NOW + 2)) == 0
+    scope_logs = [rec.message for rec in caplog.records if "quick_watchdog_scope" in rec.message]
+    assert len(scope_logs) == 1
+
+
+def test_settings_table_error_keeps_the_last_scope(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "scope-drop.db", armed=False)
+    _scope(conn, "always")
+    _beat(conn, NOW)
+    conn.close()
+    assert _sent(path, NOW) == []
+    conn = sqlite3.connect(path)
+    _beat(conn, NOW - 35_001)
+    conn.execute("DROP TABLE assist_quick_inert_setting")
+    conn.commit()
+    conn.close()
+    assert len(_sent(path, NOW + 1)) == 1
+
+
+def test_missing_tables_are_logged_once_per_streak(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    path = tmp_path / "bare.db"
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE keep (id INTEGER)")
+    conn.commit()
+    conn.close()
+    caplog.set_level(logging.WARNING, logger="jarvise_web.quick_watchdog")
+    assert _sent(path, NOW) == []
+    assert _sent(path, NOW + 1) == []
+    failed = [rec.message for rec in caplog.records if "database failed" in rec.message]
+    assert len(failed) == 1
+
+
+def test_orphaned_claim_is_retried_after_the_short_lease(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "orphan.db", armed=True)
+    assert set_inert_override(conn, "quick_alert_send_timeout_s", 1, WALL).ok
+    _beat(conn, NOW - 35_001)
+    lease = _lease_ms(1)
+    conn.execute(
+        """
+        INSERT INTO assist_quick_alert_state (alert_key, claim_ms, last_sent_ms, last_kind)
+        VALUES (?, ?, NULL, ?)
+        """,
+        (GUARD_KEY, NOW - (lease - 1), GUARD_KIND),
+    )
+    conn.commit()
+    conn.close()
+    assert _sent(path, NOW) == []
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "UPDATE assist_quick_alert_state SET claim_ms=? WHERE alert_key=?",
+        (NOW - lease, GUARD_KEY),
+    )
+    conn.commit()
+    conn.close()
+    assert len(_sent(path, NOW)) == 1
+
+
+def test_stale_sender_cannot_mark_or_release_a_newer_claim(tmp_path: Path) -> None:
+    from jarvise_assist.quick_live.alerts import _mark_sent, _release
+
+    path, conn, _fp = _prepare(tmp_path, "fence.db", armed=False)
+    conn.execute(
+        """
+        INSERT INTO assist_quick_alert_state (alert_key, claim_ms, last_sent_ms, last_kind)
+        VALUES (?, ?, NULL, ?)
+        """,
+        (GUARD_KEY, NOW + 50, GUARD_KIND),
+    )
+    conn.commit()
+    _mark_sent(conn, GUARD_KEY, NOW, claim_ms=NOW)
+    _release(conn, GUARD_KEY, claim_ms=NOW)
+    row = conn.execute(
+        "SELECT claim_ms, last_sent_ms FROM assist_quick_alert_state WHERE alert_key=?",
+        (GUARD_KEY,),
+    ).fetchone()
+    conn.close()
+    assert row is not None
+    assert row["claim_ms"] == NOW + 50
+    assert row["last_sent_ms"] is None
+    assert not path.is_dir()
+
+
+def test_accepted_send_with_a_failed_mark_retries_after_the_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, conn, _fp = _prepare(tmp_path, "mark-fail.db", armed=True)
+    assert set_inert_override(conn, "quick_alert_send_timeout_s", 1, WALL).ok
+    _repeat(conn, 5)
+    _beat(conn, NOW - 35_001)
+    conn.close()
+    real = watchdog_mod._mark_sent
+    calls = {"n": 0}
+
+    def flaky(*args: object, **kwargs: object) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise sqlite3.OperationalError("disk")
+        real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(watchdog_mod, "_mark_sent", flaky)
+    assert len(_sent(path, NOW)) == 1
+    row = _alert(path, GUARD_KEY)
+    assert row is not None
+    assert row["claim_ms"] == NOW
+    assert row["last_sent_ms"] is None
+    lease = _lease_ms(1)
+    assert _sent(path, NOW + lease - 1) == []
+    assert len(_sent(path, NOW + lease)) == 1
+
+
+def test_poll_interval_raising_does_not_kill_the_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, conn, _fp = _prepare(tmp_path, "poll-s.db", armed=False)
+    conn.close()
+    calls = {"n": 0}
+    waits: list[float] = []
+
+    def poll() -> None:
+        calls["n"] += 1
+
+    def wait(seconds: float) -> bool:
+        waits.append(seconds)
+        return True
+
+    def boom(self: QuickWatchdog) -> float:
+        del self
+        raise RuntimeError("poll interval")
+
+    monkeypatch.setattr(QuickWatchdog, "_poll_s", boom)
+    dog = QuickWatchdog(path, clock=lambda: NOW, wait=wait, send=lambda _text: 1, poll=poll)
+    dog._loop()
+    assert calls["n"] == 1
+    assert waits == [float(5)]
+
+
+def test_crash_wait_does_not_drop_below_the_poll_default(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "floor.db", armed=False)
+    assert set_inert_override(conn, "quick_monitor_restart_backoff_s", 1, WALL).ok
+    conn.close()
+    waits: list[float] = []
+
+    def poll() -> None:
+        raise RuntimeError("boom")
+
+    def wait(seconds: float) -> bool:
+        waits.append(seconds)
+        return True
+
+    dog = QuickWatchdog(path, clock=lambda: NOW, wait=wait, send=lambda _text: 1, poll=poll)
+    dog._loop()
+    assert waits
+    assert waits[0] >= 5.0
+
+
+def test_thread_start_failure_returns_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def boom(self: threading.Thread) -> None:
+        del self
+        raise RuntimeError("thread limit")
+
+    monkeypatch.setattr(threading.Thread, "start", boom)
+    caplog.set_level(logging.ERROR, logger="jarvise_web.quick_watchdog")
+    got = start_quick_watchdog(
+        force=True,
+        db_path=tmp_path / "start.db",
+        clock=lambda: NOW,
+        wait=lambda _seconds: True,
+        send=lambda _text: 1,
+    )
+    assert got is None
+    assert any(rec.levelno >= logging.ERROR for rec in caplog.records)
+
+
+def test_start_twice_with_force_returns_one_thread(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "once.db", armed=False)
+    conn.close()
+    release = threading.Event()
+    entered = threading.Event()
+
+    def wait(_seconds: float) -> bool:
+        entered.set()
+        release.wait(timeout=2)
+        return True
+
+    first = start_quick_watchdog(
+        force=True,
+        db_path=path,
+        clock=lambda: NOW,
+        wait=wait,
+        send=lambda _text: 1,
+    )
+    assert first is not None
+    assert entered.wait(timeout=1)
+    second = start_quick_watchdog(
+        force=True,
+        db_path=path,
+        clock=lambda: NOW,
+        wait=wait,
+        send=lambda _text: 1,
+    )
+    names = [item.name for item in threading.enumerate() if item.name == "quick-watchdog"]
+    release.set()
+    assert first.thread is not None
+    first.thread.join(timeout=1)
+    assert second is first
+    assert names == ["quick-watchdog"]
+
+
+def test_thread_start_failure_leaves_app_import_ok(tmp_path: Path) -> None:
+    db = tmp_path / "import.db"
+    script = """
+import os
+import threading
+os.environ["JARVISE_DB"] = os.environ["PROBE_DB"]
+for key in list(os.environ):
+    if key.startswith("BINANCE_") or key.startswith("TELEGRAM_"):
+        os.environ.pop(key, None)
+real = threading.Thread.start
+def start(self):
+    if getattr(self, "name", "") == "quick-watchdog":
+        raise RuntimeError("thread limit")
+    return real(self)
+threading.Thread.start = start
+import jarvise_web.app
+print("APP_IMPORT_OK")
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(_ROOT / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    env["PROBE_DB"] = str(db)
+    env["JARVISE_DB"] = str(db)
+    for key in list(env):
+        if key.startswith("BINANCE_") or key.startswith("TELEGRAM_"):
+            env.pop(key, None)
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=_ROOT,
+        timeout=90,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "APP_IMPORT_OK" in proc.stdout
+
+
+def test_import_does_not_load_transport_client_or_execute() -> None:
+    script = """
+import jarvise_web.quick_watchdog
+import sys
+banned = (
+    "jarvise_assist.quick_live.transport",
+    "jarvise_assist.quick_live.client",
+    "jarvise_assist.execute",
+)
+loaded = [name for name in banned if name in sys.modules]
+print("WATCHDOG:" + ",".join(loaded))
+import jarvise_assist.quick_live.armed
+armed = [name for name in banned if name in sys.modules]
+print("ARMED:" + ",".join(armed))
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(_ROOT / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    for key in list(env):
+        if key.startswith("BINANCE_") or key.startswith("TELEGRAM_"):
+            env.pop(key, None)
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=_ROOT,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    lines = {line.split(":", 1)[0]: line.split(":", 1)[1] for line in proc.stdout.splitlines() if ":" in line}
+    assert lines["WATCHDOG"] == ""
+
+
+def test_completed_poll_sets_the_web_liveness_gauge(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "gauge.db", armed=False)
+    conn.close()
+    poll_once(path, now_ms=NOW, send=lambda _text: 1)
+    gauges = snapshot_for_tests()["gauges"]
+    assert gauges.get("jarvise_quick_watchdog_last_poll_ms") == float(NOW)
+
+
+def test_writer_does_not_create_a_missing_database_and_uses_the_busy_budget(tmp_path: Path) -> None:
+    opener = getattr(watchdog_mod, "_open_writer", None)
+    assert opener is not None
+    missing = tmp_path / "absent-writer.db"
+    with pytest.raises(sqlite3.OperationalError):
+        opener(missing, 4000)
+    assert not missing.exists()
+    path, conn, _fp = _prepare(tmp_path, "busy.db", armed=False)
+    conn.close()
+    writer = opener(path, 4000)
+    try:
+        busy = int(writer.execute("PRAGMA busy_timeout").fetchone()[0])
+    finally:
+        writer.close()
+    assert busy == 4000
+
+
 def test_runbook_rows_are_present() -> None:
     text = (_ROOT / "docs/ops/quick-live.md").read_text()
     assert "watchdog alert tested" in text
@@ -557,3 +1155,12 @@ def test_runbook_rows_are_present() -> None:
     assert "seeded-risk repair" in text
     assert "quick_spread_sampling_on on" in text
     assert "spread-report" in text
+    section = text.split("## PR-4a-4", 1)[1].split("## Rollback", 1)[0]
+    assert "quick_soak_min_days" in section
+    assert "quick_hb_miss_mult" in section
+    assert "one guard pass" in section
+    assert "D25-armed" in section
+    assert "previous heartbeat mode is left behind" in section
+    assert "Rate alerts follow" in section
+    assert "row never existed" in section
+    assert "`off` is silent" not in section
