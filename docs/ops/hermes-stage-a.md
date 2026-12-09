@@ -216,21 +216,50 @@ Verify `jarvise-hermes-egress-1`, `jarvise-hermes-1`, and `jarvise-hermes-ingest
    - `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD`
    - `HERMES_DASHBOARD_BASIC_AUTH_SECRET`
 
-   Check the rendered environment of the `hermes` service before the recreate below. Run the block from `/opt/jarvise`. It prints each credential name followed by `set` or `empty`, and it does not print values. Do not proceed if any name is empty. The preferred check is `docker compose config --format json`, which is the environment Compose injects: the dotenv loader removes an unquoted inline comment (`#` immediately after `=`, or `#` after whitespace) and one pair of matching quotes before `${VAR:-}` interpolation, and interpolation itself does not strip comments, so a shell-exported value is used as-is and an empty or different export overrides the file. If `config` cannot run, the fallback applies those same rules to `/opt/jarvise/.env`. A value of only whitespace counts as empty.
+   Check the rendered environment of the `hermes` service before the recreate below. Run the block from `/opt/jarvise` as a script or with `bash -c`, because it contains `exit 1`. It first checks `TAILSCALE_IP` the same way as step 3: the last non-comment assignment in `/opt/jarvise/.env`, one layer of quotes stripped, compared with `tailscale ip -4`. A shell export that differs from that address fails the check. It prints `TAILSCALE_IP ok` or `TAILSCALE_IP MISMATCH` and does not print addresses. It then runs `docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes config --format json` and prints each credential name followed by `set` or `empty`. It does not print values. Do not proceed if any name is empty. A value of only whitespace counts as empty. If compose fails or the JSON cannot be parsed, it prints `credential check failed: compose config or json` and exits non-zero.
 
 ```bash
-# Rendered hermes environment. Compose's dotenv loader removes an unquoted
-# inline comment (# right after =, or after whitespace) and one pair of
-# matching quotes before ${VAR:-} interpolation. Interpolation does not strip
-# comments, so a shell export is used as-is and an empty or different export
-# overrides the file. python3 prints only "NAME set" or "NAME empty".
-# Do not proceed if any name is empty. A value of only whitespace is empty.
-# HERMES_DASHBOARD_SKIP_COMPOSE_CONFIG=1 forces the dotenv fallback.
-# HERMES_DASHBOARD_ENV_FILE overrides the dotenv path.
+# Rendered hermes environment. Check TAILSCALE_IP before compose config.
+# Same rules as the Tailscale address check: last non-comment assignment in
+# /opt/jarvise/.env, one layer of quotes stripped, and a shell export that
+# differs from `tailscale ip -4` fails. Prints TAILSCALE_IP ok or
+# TAILSCALE_IP MISMATCH and does not print addresses. Then
+# `docker compose config --format json`. python3 prints only "NAME set" or
+# "NAME empty". Do not proceed if any name is empty. A value of only
+# whitespace is empty. If compose fails or the JSON cannot be parsed, print
+# "credential check failed: compose config or json" and exit non-zero.
+# stderr from compose is discarded so a compose error cannot print values.
+# Run this block as a script or with bash -c, because it contains exit 1.
+set -o pipefail
+ts=$(tailscale ip -4 | head -n1)
+file_ip=$(awk '
+  function unquote(v, q) {
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+    q = substr(v, 1, 1)
+    if ((q == "\"" || q == "\047") && substr(v, length(v), 1) == q && length(v) >= 2)
+      v = substr(v, 2, length(v) - 2)
+    return v
+  }
+  /^[[:space:]]*#/ { next }
+  {
+    line = $0
+    sub(/^[[:space:]]+/, "", line)
+    sub(/^export[[:space:]]+/, "", line)
+  }
+  line ~ /^TAILSCALE_IP=/ {
+    last = unquote(substr(line, index(line, "=") + 1))
+  }
+  END { printf "%s", last }
+' /opt/jarvise/.env)
+if [ -n "$file_ip" ] && [ "$file_ip" = "$ts" ] \
+  && { [ -z "${TAILSCALE_IP+x}" ] || [ "$TAILSCALE_IP" = "$ts" ]; }; then
+  echo "TAILSCALE_IP ok"
+else
+  echo "TAILSCALE_IP MISMATCH"
+  exit 1
+fi
 py=$(cat <<'PY'
 import json
-import os
-import re
 import sys
 
 NAMES = (
@@ -240,57 +269,9 @@ NAMES = (
 )
 
 def classify(value):
-    if value.strip() == "":
+    if str(value).strip() == "":
         return "empty"
     return "set"
-
-def dotenv_value(raw):
-    text = raw.strip()
-    if not text:
-        return ""
-    if text[0] in "\"'":
-        quote = text[0]
-        end = text.find(quote, 1)
-        if end == -1:
-            return text[1:].strip()
-        return text[1:end]
-    if text.startswith("#"):
-        return ""
-    match = re.search(r"\s#", text)
-    if match:
-        text = text[: match.start()]
-    return text.strip()
-
-def from_file(path):
-    found = {name: None for name in NAMES}
-    try:
-        with open(path, encoding="utf-8") as handle:
-            lines = handle.read().splitlines()
-    except (OSError, UnicodeError):
-        lines = []
-    for line in lines:
-        body = line.lstrip()
-        if not body or body.startswith("#"):
-            continue
-        if body.startswith("export ") or body.startswith("export\t"):
-            parts = body.split(None, 1)
-            if len(parts) != 2:
-                continue
-            body = parts[1].lstrip()
-        if "=" not in body:
-            continue
-        key, raw = body.split("=", 1)
-        if key in found:
-            found[key] = dotenv_value(raw)
-    values = {}
-    for name in NAMES:
-        if name in os.environ:
-            values[name] = os.environ[name]
-        elif found[name] is None:
-            values[name] = ""
-        else:
-            values[name] = found[name]
-    return values
 
 def from_rendered(payload):
     services = payload.get("services")
@@ -328,42 +309,39 @@ def report(values):
     return fail
 
 def main(argv):
-    if len(argv) >= 2 and argv[1] == "--rendered":
-        raw = sys.stdin.read()
-        if not raw.strip():
-            return 2
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError:
-            return 2
-        if not isinstance(payload, dict):
-            return 2
-        values = from_rendered(payload)
-        if values is None:
-            return 2
-        return report(values)
-    if len(argv) >= 3 and argv[1] == "--file":
-        return report(from_file(argv[2]))
-    return 2
+    if len(argv) < 2 or argv[1] != "--rendered":
+        return 2
+    raw = sys.stdin.read()
+    if not raw.strip():
+        return 2
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return 2
+    if not isinstance(payload, dict):
+        return 2
+    values = from_rendered(payload)
+    if values is None:
+        return 2
+    return report(values)
 
 sys.exit(main(sys.argv))
 PY
 )
-rc=2
-case "${HERMES_DASHBOARD_SKIP_COMPOSE_CONFIG:-}" in
-  1) ;;
-  *)
-    rc=0
-    docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
-      config --format json 2>/dev/null \
-      | python3 -c "$py" --rendered || rc=$?
-    ;;
-esac
-if [ "$rc" -eq 2 ]; then
-  rc=0
-  python3 -c "$py" --file "${HERMES_DASHBOARD_ENV_FILE:-/opt/jarvise/.env}" || rc=$?
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  config --format json 2>/dev/null \
+  | python3 -c "$py" --rendered
+statuses=("${PIPESTATUS[@]}")
+compose_rc=${statuses[0]}
+py_rc=${statuses[1]}
+if [ "$compose_rc" -eq 0 ] && [ "$py_rc" -eq 0 ]; then
+  exit 0
 fi
-test "$rc" -eq 0
+if [ "$compose_rc" -eq 0 ] && [ "$py_rc" -eq 1 ]; then
+  exit 1
+fi
+echo "credential check failed: compose config or json"
+exit 1
 ```
 
 2. Recreate `hermes` so the dashboard process reads the host `.env`. Use the image already on the host. Do this only after step 1 prints `set` for all three names:
@@ -464,21 +442,50 @@ Inspect `jarvise_hermes_dashboard` and `jarvise_hermes_publish`. Compare `Intern
 docker network inspect jarvise_hermes_dashboard jarvise_hermes_publish
 ```
 
-Check the rendered environment of the `hermes` service before the first prod recreate of `hermes` (step 3). Run the block from `/opt/jarvise`. It prints each credential name followed by `set` or `empty`, and it does not print values. Do not proceed if any name is empty. The preferred check is `docker compose config --format json`, which is the environment Compose injects: the dotenv loader removes an unquoted inline comment (`#` immediately after `=`, or `#` after whitespace) and one pair of matching quotes before `${VAR:-}` interpolation, and interpolation itself does not strip comments, so a shell-exported value is used as-is and an empty or different export overrides the file. If `config` cannot run, the fallback applies those same rules to `/opt/jarvise/.env`. A value of only whitespace counts as empty. This is the same check as step 1 of [Dashboard rollout](#dashboard-rollout).
+Check the rendered environment of the `hermes` service before the first prod recreate of `hermes` (step 3). Run the block from `/opt/jarvise` as a script or with `bash -c`, because it contains `exit 1`. It first checks `TAILSCALE_IP` the same way as the Tailscale check below: the last non-comment assignment in `/opt/jarvise/.env`, one layer of quotes stripped, compared with `tailscale ip -4`. A shell export that differs from that address fails the check. It prints `TAILSCALE_IP ok` or `TAILSCALE_IP MISMATCH` and does not print addresses. It then runs `docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes config --format json` and prints each credential name followed by `set` or `empty`. It does not print values. Do not proceed if any name is empty. A value of only whitespace counts as empty. If compose fails or the JSON cannot be parsed, it prints `credential check failed: compose config or json` and exits non-zero. This is the same check as step 1 of [Dashboard rollout](#dashboard-rollout).
 
 ```bash
-# Rendered hermes environment. Compose's dotenv loader removes an unquoted
-# inline comment (# right after =, or after whitespace) and one pair of
-# matching quotes before ${VAR:-} interpolation. Interpolation does not strip
-# comments, so a shell export is used as-is and an empty or different export
-# overrides the file. python3 prints only "NAME set" or "NAME empty".
-# Do not proceed if any name is empty. A value of only whitespace is empty.
-# HERMES_DASHBOARD_SKIP_COMPOSE_CONFIG=1 forces the dotenv fallback.
-# HERMES_DASHBOARD_ENV_FILE overrides the dotenv path.
+# Rendered hermes environment. Check TAILSCALE_IP before compose config.
+# Same rules as the Tailscale address check: last non-comment assignment in
+# /opt/jarvise/.env, one layer of quotes stripped, and a shell export that
+# differs from `tailscale ip -4` fails. Prints TAILSCALE_IP ok or
+# TAILSCALE_IP MISMATCH and does not print addresses. Then
+# `docker compose config --format json`. python3 prints only "NAME set" or
+# "NAME empty". Do not proceed if any name is empty. A value of only
+# whitespace is empty. If compose fails or the JSON cannot be parsed, print
+# "credential check failed: compose config or json" and exit non-zero.
+# stderr from compose is discarded so a compose error cannot print values.
+# Run this block as a script or with bash -c, because it contains exit 1.
+set -o pipefail
+ts=$(tailscale ip -4 | head -n1)
+file_ip=$(awk '
+  function unquote(v, q) {
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+    q = substr(v, 1, 1)
+    if ((q == "\"" || q == "\047") && substr(v, length(v), 1) == q && length(v) >= 2)
+      v = substr(v, 2, length(v) - 2)
+    return v
+  }
+  /^[[:space:]]*#/ { next }
+  {
+    line = $0
+    sub(/^[[:space:]]+/, "", line)
+    sub(/^export[[:space:]]+/, "", line)
+  }
+  line ~ /^TAILSCALE_IP=/ {
+    last = unquote(substr(line, index(line, "=") + 1))
+  }
+  END { printf "%s", last }
+' /opt/jarvise/.env)
+if [ -n "$file_ip" ] && [ "$file_ip" = "$ts" ] \
+  && { [ -z "${TAILSCALE_IP+x}" ] || [ "$TAILSCALE_IP" = "$ts" ]; }; then
+  echo "TAILSCALE_IP ok"
+else
+  echo "TAILSCALE_IP MISMATCH"
+  exit 1
+fi
 py=$(cat <<'PY'
 import json
-import os
-import re
 import sys
 
 NAMES = (
@@ -488,57 +495,9 @@ NAMES = (
 )
 
 def classify(value):
-    if value.strip() == "":
+    if str(value).strip() == "":
         return "empty"
     return "set"
-
-def dotenv_value(raw):
-    text = raw.strip()
-    if not text:
-        return ""
-    if text[0] in "\"'":
-        quote = text[0]
-        end = text.find(quote, 1)
-        if end == -1:
-            return text[1:].strip()
-        return text[1:end]
-    if text.startswith("#"):
-        return ""
-    match = re.search(r"\s#", text)
-    if match:
-        text = text[: match.start()]
-    return text.strip()
-
-def from_file(path):
-    found = {name: None for name in NAMES}
-    try:
-        with open(path, encoding="utf-8") as handle:
-            lines = handle.read().splitlines()
-    except (OSError, UnicodeError):
-        lines = []
-    for line in lines:
-        body = line.lstrip()
-        if not body or body.startswith("#"):
-            continue
-        if body.startswith("export ") or body.startswith("export\t"):
-            parts = body.split(None, 1)
-            if len(parts) != 2:
-                continue
-            body = parts[1].lstrip()
-        if "=" not in body:
-            continue
-        key, raw = body.split("=", 1)
-        if key in found:
-            found[key] = dotenv_value(raw)
-    values = {}
-    for name in NAMES:
-        if name in os.environ:
-            values[name] = os.environ[name]
-        elif found[name] is None:
-            values[name] = ""
-        else:
-            values[name] = found[name]
-    return values
 
 def from_rendered(payload):
     services = payload.get("services")
@@ -576,42 +535,39 @@ def report(values):
     return fail
 
 def main(argv):
-    if len(argv) >= 2 and argv[1] == "--rendered":
-        raw = sys.stdin.read()
-        if not raw.strip():
-            return 2
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError:
-            return 2
-        if not isinstance(payload, dict):
-            return 2
-        values = from_rendered(payload)
-        if values is None:
-            return 2
-        return report(values)
-    if len(argv) >= 3 and argv[1] == "--file":
-        return report(from_file(argv[2]))
-    return 2
+    if len(argv) < 2 or argv[1] != "--rendered":
+        return 2
+    raw = sys.stdin.read()
+    if not raw.strip():
+        return 2
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return 2
+    if not isinstance(payload, dict):
+        return 2
+    values = from_rendered(payload)
+    if values is None:
+        return 2
+    return report(values)
 
 sys.exit(main(sys.argv))
 PY
 )
-rc=2
-case "${HERMES_DASHBOARD_SKIP_COMPOSE_CONFIG:-}" in
-  1) ;;
-  *)
-    rc=0
-    docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
-      config --format json 2>/dev/null \
-      | python3 -c "$py" --rendered || rc=$?
-    ;;
-esac
-if [ "$rc" -eq 2 ]; then
-  rc=0
-  python3 -c "$py" --file "${HERMES_DASHBOARD_ENV_FILE:-/opt/jarvise/.env}" || rc=$?
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  config --format json 2>/dev/null \
+  | python3 -c "$py" --rendered
+statuses=("${PIPESTATUS[@]}")
+compose_rc=${statuses[0]}
+py_rc=${statuses[1]}
+if [ "$compose_rc" -eq 0 ] && [ "$py_rc" -eq 0 ]; then
+  exit 0
 fi
-test "$rc" -eq 0
+if [ "$compose_rc" -eq 0 ] && [ "$py_rc" -eq 1 ]; then
+  exit 1
+fi
+echo "credential check failed: compose config or json"
+exit 1
 ```
 
 Confirm `TAILSCALE_IP` before starting the proxy. Take the last non-comment `TAILSCALE_IP=` assignment in `/opt/jarvise/.env`, strip one layer of quotes, and compare it to `tailscale ip -4`. If `TAILSCALE_IP` is exported in this shell and differs from that address, the check fails. Compose only checks that the value is non-empty, and a shell export overrides `.env`. The command prints `TAILSCALE_IP ok` or `TAILSCALE_IP MISMATCH` and exits non-zero on mismatch. It does not print the addresses. Run any block that contains `exit 1` as a script or with `bash -c`, because pasting it into an interactive root SSH session closes the session. This is the same check as step 3 of [Dashboard rollout](#dashboard-rollout).

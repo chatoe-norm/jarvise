@@ -682,12 +682,19 @@ _GOOD = {
         ),
         (200, f"not-json {SENTINEL}".encode(), False, "body is not json"),
         (200, b"\xff" + SENTINEL.encode(), False, "body is not json"),
+        (200, b"[" * 65 + b"]" * 65, False, "body is not json"),
         (200, b"[" * 5000, False, "body is not json"),
         (
             200,
             b"[" * 10000 + b'"' + SENTINEL.encode() + b'"' + b"]" * 10000,
             False,
             "body is not json",
+        ),
+        (
+            200,
+            json.dumps({**_GOOD, "note": 'say "' + ("[" * 4000) + ("{" * 4000)}).encode(),
+            True,
+            "",
         ),
         (
             200,
@@ -731,6 +738,25 @@ def test_healthcheck_status_shape(
         assert proc.returncode != 0
         lines = [line for line in proc.stderr.splitlines() if line]
         assert lines == [f"hermes-dashboard-proxy: healthcheck: {reason}"]
+
+
+def test_json_nesting_guard_skips_strings_and_caps_depth() -> None:
+    """Brackets inside JSON strings do not count, including after an escaped quote."""
+    assert PROXY._JSON_MAX_NESTING == 64
+    limit = PROXY._JSON_MAX_NESTING
+    assert PROXY._json_nesting_exceeds(b"[" * limit + b"]" * limit) is False
+    assert PROXY._json_nesting_exceeds(b"{" * limit + b"}" * limit) is False
+    assert PROXY._json_nesting_exceeds(b"[" * (limit + 1) + b"]" * (limit + 1)) is True
+    note = 'say "' + ("[" * 100) + ("{" * 100)
+    encoded = json.dumps({**_GOOD, "note": note}).encode()
+    assert encoded.count(b"[") > limit
+    assert PROXY._json_nesting_exceeds(encoded) is False
+    # \" stays inside the string, so the following brackets are not nesting.
+    escaped_quote = b'{"note":"say \\"' + (b"[" * (limit + 1)) + b'"}'
+    assert PROXY._json_nesting_exceeds(escaped_quote) is False
+    # \\ then " ends the string, so the following brackets count.
+    escaped_backslash = b'{"note":"say \\\\"' + (b"[" * (limit + 1))
+    assert PROXY._json_nesting_exceeds(escaped_backslash) is True
 
 
 def test_healthcheck_backend_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:

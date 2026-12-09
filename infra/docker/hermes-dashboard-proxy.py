@@ -8,7 +8,9 @@ does not parse HTTP, so WebSocket upgrades pass through.
 
 ``--healthcheck`` GETs ``/api/status`` through this process and checks the
 status shape. It reads at most 64 KiB plus one byte, rejects an oversized or
-truncated body, and does not print the response body. The probe dials
+truncated body, and does not print the response body. ``[``/``{`` nesting
+deeper than 64 outside JSON strings is rejected before ``json.loads``, so a
+deep array is ``body is not json`` on both Python 3.12 and 3.14. The probe dials
 ``HERMES_DASHBOARD_PROXY_HOST``, or ``127.0.0.1`` when that host is empty,
 ``0.0.0.0``, or ``::``.
 
@@ -47,6 +49,13 @@ _DEFAULT_MAX_CONNS = 16
 _DEFAULT_IDLE_TIMEOUT_S = 300
 _DEFAULT_HEALTH_TIMEOUT_S = 3
 _HEALTH_BODY_MAX = 65536
+# /api/status is a shallow object. Deeper nesting is not JSON we will accept,
+# and counting it ourselves avoids the 3.12 RecursionError / 3.14 list split.
+_JSON_MAX_NESTING = 64
+_JSON_QUOTE = 0x22
+_JSON_ESCAPE = 0x5C
+_JSON_OPEN = frozenset({0x5B, 0x7B})  # [ {
+_JSON_CLOSE = frozenset({0x5D, 0x7D})  # ] }
 _GATEWAY_API_PORT = 8642
 _ACCEPT_BACKOFF_S = 0.05
 _ACCEPT_BACKOFF_MAX_S = 1.0
@@ -380,6 +389,40 @@ def _clamp_max_conns(max_conns: int, pids_limit: int | None) -> int:
     return lowered
 
 
+def _json_nesting_exceeds(body: bytes, limit: int = _JSON_MAX_NESTING) -> bool:
+    """True when ``[``/``{`` nesting outside JSON strings is deeper than ``limit``.
+
+    Bytes inside a JSON string are ignored. A backslash inside a string skips
+    the next byte, so an escaped quote does not end the string and brackets
+    after it are not counted.
+    """
+    depth = 0
+    in_string = False
+    escape = False
+    for byte in body:
+        if in_string:
+            if escape:
+                escape = False
+                continue
+            if byte == _JSON_ESCAPE:
+                escape = True
+                continue
+            if byte == _JSON_QUOTE:
+                in_string = False
+            continue
+        if byte == _JSON_QUOTE:
+            in_string = True
+            continue
+        if byte in _JSON_OPEN:
+            depth += 1
+            if depth > limit:
+                return True
+            continue
+        if byte in _JSON_CLOSE and depth > 0:
+            depth -= 1
+    return False
+
+
 def _healthcheck() -> int:
     """GET /api/status through the local listener. Never print the body."""
     port = _env_int("HERMES_DASHBOARD_PROXY_PORT", _DEFAULT_PORT)
@@ -416,6 +459,9 @@ def _healthcheck() -> int:
         return _health_fail("body truncated")
     if status != 200:
         return _health_fail(f"http status {status}")
+    # Before json.loads: 3.14 parses a 10000-deep array, 3.12 raises RecursionError.
+    if _json_nesting_exceeds(body):
+        return _health_fail("body is not json")
     try:
         # ValueError covers JSONDecodeError and UnicodeDecodeError, so a
         # decode failure stays a fixed line and never includes body bytes.

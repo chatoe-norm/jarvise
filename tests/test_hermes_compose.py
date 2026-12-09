@@ -608,7 +608,7 @@ _CRED_NAMES = (
 
 def _credential_blocks(doc: str) -> list[str]:
     blocks = re.findall(r"```bash\n(.*?)```", doc, re.S)
-    return [block for block in blocks if "HERMES_DASHBOARD_SKIP_COMPOSE_CONFIG" in block]
+    return [block for block in blocks if "credential check failed: compose config or json" in block]
 
 
 def _credential_python(block: str) -> str:
@@ -617,12 +617,23 @@ def _credential_python(block: str) -> str:
     return match.group(1)
 
 
+def _hermes_env(environment: dict[str, str] | list[str]) -> str:
+    return json.dumps({"services": {"hermes": {"environment": environment}}})
+
+
 def test_dashboard_credential_snippet_on_synthetic_env(tmp_path: Path) -> None:
-    """Run the runbook snippet. Compose config is not invoked."""
+    """Rendered JSON only. A failing docker does not fall back to a dotenv read."""
     doc = (ROOT / "docs" / "ops" / "hermes-stage-a.md").read_text(encoding="utf-8")
     blocks = _credential_blocks(doc)
     assert len(blocks) == 2
     assert blocks[0] == blocks[1]
+    assert "set -o pipefail" in blocks[0]
+    assert "PIPESTATUS" in blocks[0]
+    assert "--file" not in blocks[0]
+    assert "dotenv" not in blocks[0].lower()
+    assert "HERMES_DASHBOARD_SKIP_COMPOSE_CONFIG" not in doc
+    assert "HERMES_DASHBOARD_ENV_FILE" not in doc
+    assert "dotenv" not in doc.lower()
     assert "Do not proceed if any name is empty" in doc
     assert "in a lab or on this VPS" not in doc
     assert "lab only" in doc
@@ -630,67 +641,105 @@ def test_dashboard_credential_snippet_on_synthetic_env(tmp_path: Path) -> None:
     assert "ในแล็บหรือบน VPS นี้" not in doc
     assert doc.count("bash -c") >= 2
     user, password, secret = _CRED_NAMES
-    cases: list[tuple[str, str, dict[str, str], tuple[str, str, str]]] = [
+    py = _credential_python(blocks[0])
+    secret_text = "kept-secret"
+
+    def run_rendered(raw: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-c", py, "--rendered"],
+            input=raw,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    samples: list[tuple[str, str, tuple[str, str, str], int]] = [
         (
-            "hash comment, quoted empty, plain value",
-            f"{user}= # c\n{password}='' # c\n{secret}=value\n",
-            {},
-            ("empty", "empty", "set"),
-        ),
-        (
-            "empty quotes",
-            f'{user}=value\n{password}=value\n{secret}=""\n',
-            {},
-            ("set", "set", "empty"),
-        ),
-        (
-            "missing name",
-            f"{user}=value\n{password}=value\n",
-            {},
-            ("set", "set", "empty"),
-        ),
-        (
-            "duplicate last wins",
-            f"{user}=value\n{user}= # c\n{password}='' # c\n{password}=value\n{secret}=\"\"\n{secret}=value\n",
-            {},
-            ("empty", "set", "set"),
-        ),
-        (
-            "commented line does not win and export is read",
-            f"# {user}=\nexport {user}=value\n{password}=value # c\n{secret}=value\n",
-            {},
+            "all set",
+            _hermes_env({user: secret_text, password: secret_text, secret: secret_text}),
             ("set", "set", "set"),
+            0,
         ),
         (
-            "empty shell export overrides a file value",
-            f"{user}=value\n{password}=value\n{secret}=value\n",
-            {user: ""},
+            "rendered empty from ${UNSET_VAR:-}",
+            _hermes_env({user: "", password: secret_text, secret: secret_text}),
             ("empty", "set", "set"),
+            1,
         ),
         (
-            "shell export differs and is not comment-stripped",
-            f"{user}=value\n{password}=value\n{secret}=value\n",
-            {password: "# c", secret: "   "},
+            "whitespace-only rendered value",
+            _hermes_env({user: secret_text, password: " \t ", secret: secret_text}),
+            ("set", "empty", "set"),
+            1,
+        ),
+        (
+            "missing key",
+            _hermes_env({user: secret_text, password: secret_text}),
             ("set", "set", "empty"),
+            1,
+        ),
+        (
+            "list form empty and whitespace",
+            _hermes_env([f"{user}=", f"{password}={secret_text}", f"{secret}=   "]),
+            ("empty", "set", "empty"),
+            1,
         ),
     ]
+    for label, raw, expected, want in samples:
+        proc = run_rendered(raw)
+        assert proc.stdout.splitlines() == [
+            f"{name} {state}" for name, state in zip(_CRED_NAMES, expected, strict=True)
+        ], label
+        assert secret_text not in proc.stdout, label
+        assert proc.stderr == "", label
+        assert proc.returncode == want, (label, proc.returncode, proc.stderr)
+    for label, raw in (
+        ("not json", "not-json"),
+        ("json array", "[]"),
+        ("hermes missing", json.dumps({"services": {}})),
+    ):
+        proc = run_rendered(raw)
+        assert proc.returncode == 2, label
+        assert proc.stdout == "", label
+        assert proc.stderr == "", label
+
     trap = tmp_path / "bin"
     trap.mkdir()
+    docker_marker = tmp_path / "docker-ran"
+    tailscale_marker = tmp_path / "tailscale-ran"
+    tailscale = trap / "tailscale"
+    tailscale.write_text(
+        '#!/bin/sh\necho ran >> "${TAILSCALE_MARKER}"\necho 100.64.0.2\n',
+        encoding="utf-8",
+    )
+    tailscale.chmod(0o755)
     docker = trap / "docker"
-    docker.write_text("#!/bin/sh\necho docker-invoked >&2\nexit 99\n", encoding="utf-8")
-    docker.chmod(0o755)
-    venv_bin = Path("/Users/gizmo-macbook/Public/Projects/jarvise/.venv/bin")
+    env_file = tmp_path / "tailscale.env"
+    assert " " not in str(env_file)
+    env_file.write_text(
+        '# TAILSCALE_IP=100.64.0.9\nTAILSCALE_IP=100.64.0.9\nexport TAILSCALE_IP="100.64.0.2"\n',
+        encoding="utf-8",
+    )
     script = tmp_path / "check.sh"
-    script.write_text(blocks[0], encoding="utf-8")
-    env_file = tmp_path / "dotenv"
+    script.write_text(blocks[0].replace("/opt/jarvise/.env", str(env_file)), encoding="utf-8")
+    path = os.pathsep.join((str(trap), os.path.dirname(sys.executable), os.environ.get("PATH", "")))
+    failure = "credential check failed: compose config or json"
 
-    def run(text: str, extra: dict[str, str]) -> subprocess.CompletedProcess[str]:
-        env_file.write_text(text, encoding="utf-8")
+    def write_docker(stdout: str, code: int) -> None:
+        docker.write_text(
+            f"#!/bin/sh\necho invoked >> \"${{DOCKER_MARKER}}\"\ncat <<'EOF'\n{stdout}EOF\nexit {code}\n",
+            encoding="utf-8",
+        )
+        docker.chmod(0o755)
+
+    def run_block(extra: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        docker_marker.unlink(missing_ok=True)
+        tailscale_marker.unlink(missing_ok=True)
         env = {
-            "PATH": os.pathsep.join((str(trap), str(venv_bin), os.environ.get("PATH", ""))),
+            "PATH": path,
             "HOME": str(tmp_path),
-            "HERMES_DASHBOARD_SKIP_COMPOSE_CONFIG": "1",
-            "HERMES_DASHBOARD_ENV_FILE": str(env_file),
+            "DOCKER_MARKER": str(docker_marker),
+            "TAILSCALE_MARKER": str(tailscale_marker),
         }
         env.update(extra)
         return subprocess.run(
@@ -701,50 +750,45 @@ def test_dashboard_credential_snippet_on_synthetic_env(tmp_path: Path) -> None:
             check=False,
         )
 
-    for label, text, extra, expected in cases:
-        proc = run(text, extra)
-        assert proc.stdout.splitlines() == [
-            f"{name} {state}" for name, state in zip(_CRED_NAMES, expected, strict=True)
-        ], label
-        assert "value" not in proc.stdout, label
-        assert "#" not in proc.stdout, label
-        assert "docker-invoked" not in proc.stderr, label
-        assert "docker-invoked" not in proc.stdout, label
-        want = 0 if all(state == "set" for state in expected) else 1
-        assert proc.returncode == want, (label, proc.returncode, proc.stderr)
+    write_docker("", 99)
+    mismatched = run_block({"TAILSCALE_IP": "100.64.0.9"})
+    assert mismatched.returncode != 0
+    assert mismatched.stdout == "TAILSCALE_IP MISMATCH\n"
+    assert "100.64.0.2" not in mismatched.stdout
+    assert "100.64.0.9" not in mismatched.stdout
+    assert failure not in mismatched.stdout
+    assert not docker_marker.exists()
+    assert tailscale_marker.is_file()
 
-    py = _credential_python(blocks[0])
-    rendered = json.dumps(
-        {
-            "services": {
-                "hermes": {
-                    "environment": {
-                        user: "value",
-                        password: "",
-                        secret: "   ",
-                    }
-                }
-            }
-        }
+    failed = run_block({})
+    assert failed.returncode != 0
+    assert failed.stdout == f"TAILSCALE_IP ok\n{failure}\n"
+    assert secret_text not in failed.stdout
+    assert " set" not in failed.stdout
+    assert " empty" not in failed.stdout
+    for name in _CRED_NAMES:
+        assert name not in failed.stdout
+    assert docker_marker.read_text(encoding="utf-8") == "invoked\n"
+    assert "100.64.0.2" not in failed.stdout
+
+    write_docker("not-json\n", 0)
+    bad_json = run_block({})
+    assert bad_json.returncode != 0
+    assert bad_json.stdout == f"TAILSCALE_IP ok\n{failure}\n"
+    assert " set" not in bad_json.stdout
+    assert " empty" not in bad_json.stdout
+
+    write_docker(
+        _hermes_env({user: secret_text, password: secret_text, secret: secret_text}) + "\n",
+        0,
     )
-    proc = subprocess.run(
-        [sys.executable, "-c", py, "--rendered"],
-        input=rendered,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.stdout.splitlines() == [f"{user} set", f"{password} empty", f"{secret} empty"]
-    assert "value" not in proc.stdout
-    assert proc.stderr == ""
-    assert proc.returncode == 1
-    proc = subprocess.run(
-        [sys.executable, "-c", py, "--rendered"],
-        input="not-json",
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 2
-    assert proc.stdout == ""
-    assert proc.stderr == ""
+    ok = run_block({})
+    assert ok.returncode == 0, ok.stderr
+    assert ok.stdout.splitlines() == [
+        "TAILSCALE_IP ok",
+        f"{user} set",
+        f"{password} set",
+        f"{secret} set",
+    ]
+    assert secret_text not in ok.stdout
+    assert secret_text not in ok.stderr
