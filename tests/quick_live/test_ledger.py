@@ -130,6 +130,10 @@ class ExchangeBook:
         self.incomes: list[dict[str, Any]] = []
         self.server_ms = SERVER
         self.risk_by_symbol: dict[str, str | None] = {}
+        # Seed risk_pct is 1.0, so equity 100 freezes U at 1, matching Proposal.u "1".
+        self.wallet = Decimal("100")
+        self.unrealized = Decimal("0")
+        self.equity_error: BaseException | None = None
         self.orders_by_client: dict[tuple[str, str], dict[str, Any]] = {}
         self.algos_by_id: dict[tuple[str, str], dict[str, Any]] = {}
         self.on_user_trades: Callable[[int | None], None] | None = None
@@ -140,6 +144,18 @@ class ExchangeBook:
         if _LEDGER_TX.get():
             raise LedgerIoError(name)
         self.calls.append(name)
+
+    def usdt_wallet(self) -> tuple[Decimal, Decimal]:
+        self._hit("usdt_wallet")
+        if self.equity_error is not None:
+            raise self.equity_error
+        return (self.wallet, self.wallet)
+
+    def cached_unrealized_usdt(self) -> str | None:
+        self._hit("cached_unrealized")
+        if self.equity_error is not None:
+            raise self.equity_error
+        return format(self.unrealized, "f")
 
     def position_risk(self, *, symbol: str | None = None) -> list[_Pos]:
         self._hit("position_risk")
@@ -261,10 +277,81 @@ def _filter_symbol(rows: list[dict[str, Any]], symbol: str | None) -> list[dict[
     return [dict(row) for row in rows if str(row.get("symbol") or "").upper() == wanted]
 
 
-def _account(tmp_path: Path, name: str = "quick.db", *, venue: str = VENUE) -> tuple[sqlite3.Connection, str]:
+def _relax_policy(conn: sqlite3.Connection) -> None:
+    """Keep older admission tests off the new day cap, streak, and group limits.
+
+    The registry defaults would refuse a second same-direction bot and a third
+    slot, and the seeded risk percent fails the cap invariant. These rows are
+    the test stand-in for a loose caller cap. Policy tests pass ``policy='strict'``.
+    """
+    rows = (
+        ("quick_day_loss_cap_r", "0"),
+        ("quick_day_loss_cap_pct", "0"),
+        ("quick_max_concurrent", "4"),
+        ("quick_group_same_dir_cap", "3"),
+        ("quick_max_consec_losses", "0"),
+    )
+    conn.execute(
+        """
+        INSERT INTO assist_quick_config (key, value, updated_at_ms)
+        VALUES ('quick_same_side_cap', '5', 0)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        """
+    )
+    for key, value in rows:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_inert_setting (key, value, source, updated_at_ms)
+            VALUES (?, ?, 'test', 0)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            """,
+            (key, value),
+        )
+    conn.commit()
+
+
+def use_day_cap(
+    conn: sqlite3.Connection,
+    cap_r: str | None = None,
+    *,
+    concurrent: str | None = None,
+) -> None:
+    """Turn the R-leg day cap on for the next admission. The percent leg stays off.
+
+    ``Proposal.risk_cap_u`` is ignored. A test that used to pass a tight ``cap=``
+    sets this cap instead. ``cap_r`` must stay at least ``concurrent`` or the
+    next admission fails closed as ``policy_invalid``.
+    """
+    pairs: list[tuple[str, str]] = []
+    if cap_r is not None:
+        pairs.append(("quick_day_loss_cap_r", cap_r))
+        pairs.append(("quick_day_loss_cap_pct", "0"))
+    if concurrent is not None:
+        pairs.append(("quick_max_concurrent", concurrent))
+    for key, value in pairs:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_inert_setting (key, value, source, updated_at_ms)
+            VALUES (?, ?, 'test', 0)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            """,
+            (key, value),
+        )
+    conn.commit()
+
+
+def _account(
+    tmp_path: Path,
+    name: str = "quick.db",
+    *,
+    venue: str = VENUE,
+    policy: str = "relaxed",
+) -> tuple[sqlite3.Connection, str]:
     conn = connect(tmp_path, name)
     fp = arm(conn, venue=venue).account_fp
     assert isinstance(fp, str) and fp
+    if policy == "relaxed":
+        _relax_policy(conn)
     return conn, fp
 
 
@@ -1018,6 +1105,7 @@ def test_second_symbol_reserves_and_a_busy_symbol_does_not(tmp_path: Path) -> No
     conn, fp = _account(tmp_path)
     try:
         assert _admit(conn, ExchangeBook(), fp, proposal=_proposal("intent-btc", risk="2")).ok
+        use_day_cap(conn, "10")
         assert (
             _admit(
                 conn,
@@ -1244,6 +1332,7 @@ def test_two_writers_serialise_and_do_not_double_reserve(tmp_path: Path) -> None
         local = connect(tmp_path, "same.db")
         try:
             arm(local)
+            _relax_policy(local)
 
             def on_locked() -> None:
                 same_held.set()
@@ -1467,6 +1556,7 @@ def test_release_and_limit_report_sqlite_errors(tmp_path: Path) -> None:
 def test_day_cap_admits_two_one_u_trades_and_refuses_the_third(tmp_path: Path) -> None:
     conn, fp = _account(tmp_path)
     try:
+        use_day_cap(conn, concurrent="2")
         assert _admit(conn, ExchangeBook(), fp, proposal=_proposal(risk="1", cap="2.04")).ok
         assert _admit(
             conn,
@@ -1484,7 +1574,7 @@ def test_day_cap_admits_two_one_u_trades_and_refuses_the_third(tmp_path: Path) -
             holder="entry-3",
             proposal=_proposal("intent-sol", risk="1", cap="2.04"),
         )
-        assert refused.reason == "day_cap"
+        assert refused.reason == "max_concurrent"
         assert [row for row in _rows(conn) if row["symbol"] == "SOLUSDT"] == []
     finally:
         conn.close()

@@ -788,11 +788,14 @@ def set_inert_override(
     seed risk of 1.0 while the percent leg is that minimum. The moves that do
     are lowering ``quick_max_concurrent``, raising ``quick_day_loss_cap_pct``
     (or the leg that is the minimum) to at least ``quick_max_concurrent``
-    times ``quick_risk_pct``, or setting ``quick_risk_pct`` to 0.5. Reset
-    time, groups, streak keys, the group cap, and every other key do not run
-    that check. A value outside the registry, or a merge that breaks an
-    invariant, raises ``ValueError`` and writes nothing. ``None`` raises
-    ``ValueError`` as well.
+    times ``quick_risk_pct`` at fee 6 bps and the default tolerance, or
+    setting ``quick_risk_pct`` to 0.5. At fee 30 bps the margin comparison
+    can still fail a percent that passes at fee 6. Reset time, groups, streak
+    keys, the group cap, and every other key do not run that check. The
+    visible ``quick_risk_pct`` and ``quick_fee_bps_per_side`` are not checked
+    on write; a pair that fails is refused at admission. A value outside the
+    registry, or a merge that breaks an invariant, raises ``ValueError`` and
+    writes nothing. ``None`` raises ``ValueError`` as well.
     Clearing an override is ``clear_inert_override``. The empty display text
     of an unset decimal default stays in ``default_inert_text``.
     """
@@ -3116,7 +3119,10 @@ def _require_policy_invariants(
     of 1.0 while the percent leg is that minimum. The moves that do are
     lowering ``quick_max_concurrent``, raising ``quick_day_loss_cap_pct`` (or
     the leg that is the minimum) to at least ``quick_max_concurrent`` times
-    ``quick_risk_pct``, or setting ``quick_risk_pct`` to 0.5.
+    ``quick_risk_pct`` at fee 6 bps and the default tolerance, or setting
+    ``quick_risk_pct`` to 0.5. At fee 30 bps the margin comparison can still
+    fail. The visible risk percent and fee are not checked on write; admission
+    refuses a failing pair with ``policy_invalid``.
     """
     if key not in INVARIANT_KEY_SET:
         return

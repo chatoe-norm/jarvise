@@ -30,6 +30,7 @@ from tests.quick_live.test_ledger import (
     _orders,
     _Pos,
     _weight,
+    use_day_cap,
 )
 
 from jarvise_assist.quick_live.ledger import (
@@ -376,9 +377,14 @@ def test_backoff_compounds_past_one_step(tmp_path: Path) -> None:
 
 
 def test_two_1u_admit_third_refused_at_2_04(tmp_path: Path) -> None:
-    """Row 7. Day cap 2.04 admits two 1U plans and refuses the third."""
+    """Row 7. Two open 1U plans fill the two slots. The third is max_concurrent.
+
+    A frozen cap cannot sit under the slot count, so the old 2.04 caller cap
+    no longer refuses this third open plan ahead of the slot check.
+    """
     conn, fp = _account(tmp_path)
     try:
+        use_day_cap(conn, concurrent="2")
         assert _admit(conn, ExchangeBook(), fp, proposal=_deal(cap="2.04")).ok
         assert _admit(
             conn,
@@ -396,7 +402,7 @@ def test_two_1u_admit_third_refused_at_2_04(tmp_path: Path) -> None:
             holder="entry-sol",
             proposal=_deal("intent-sol", cap="2.04"),
         )
-        assert third.reason == "day_cap"
+        assert third.reason == "max_concurrent"
         assert _plans(conn, "SOLUSDT") == 0
     finally:
         conn.close()
@@ -685,7 +691,7 @@ def test_no_snapshot_rows_written(tmp_path: Path) -> None:
 
 
 def test_proposal_u_used_for_cash(tmp_path: Path) -> None:
-    """Row 14. Cash U uses the admitting proposal's unit."""
+    """Row 14. A later proposal cannot shrink a booked loss by naming a larger U."""
     conn, fp = _account(tmp_path)
     try:
         assert _admit(conn, ExchangeBook(), fp, proposal=_deal(u="1", cap="10")).ok
@@ -703,16 +709,18 @@ def test_proposal_u_used_for_cash(tmp_path: Path) -> None:
             holder="entry-eth",
             proposal=_deal("intent-eth", u="2", risk="1", cap="2.9"),
         )
-        assert tight.reason == "day_cap"
+        assert tight.reason == "u_mismatch"
         assert _plans(conn, "ETHUSDT") == 0
-        assert _admit(
+        still = _admit(
             conn,
             book,
             fp,
             symbol="ETHUSDT",
             holder="entry-eth",
             proposal=_deal("intent-eth", u="2", risk="1", cap="3"),
-        ).ok
+        )
+        assert still.reason == "u_mismatch"
+        assert _plans(conn, "ETHUSDT") == 0
     finally:
         conn.close()
 
@@ -727,6 +735,7 @@ def test_refused_admit_does_not_record_the_rate_cost(tmp_path: Path) -> None:
     """Row 14. A day-cap refusal does not keep the rate-window cost."""
     conn, fp = _account(tmp_path)
     try:
+        use_day_cap(conn, "1", concurrent="1")
         refused = _admit(
             conn,
             ExchangeBook(),

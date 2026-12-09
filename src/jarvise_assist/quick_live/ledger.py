@@ -8,7 +8,9 @@ consumed, or released.
 
 Exchange reads happen before ``BEGIN IMMEDIATE``. A refusal after the facts
 are written rolls back only the ``decide`` savepoint (plan, lease, rate
-cost). A client call or a database error rolls the whole transaction back.
+cost). The bot-Quick day record and streak lock are written after that
+rollback, still inside the outer transaction, so a refusal keeps them. A
+client call or a database error rolls the whole transaction back.
 
 ``quick_ledger_shared_admission`` defaults to observe. Under observe this
 module does not read Main reservations. Under enforced, held Main
@@ -295,6 +297,7 @@ class LedgerResult:
     ok: bool
     reason: str
     epoch: int | None = None
+    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -2206,16 +2209,21 @@ def _latest_settle(items: tuple[_Settle, ...]) -> _Settle | None:
 
 
 def _leg_sums(fills: list[sqlite3.Row], *, ts: int | None = None) -> tuple[Decimal, Decimal]:
-    """Absolute entry and reducing quantity. ``ts`` drops fills after that time."""
+    """Absolute entry and reducing quantity. ``ts`` drops fills after that time.
+
+    A reducing fill at exactly ``ts`` stays out of the sum. A funding debit
+    printed on the exit millisecond still belongs to the open generation.
+    """
     entry = Decimal("0")
     exit_qty = Decimal("0")
     for fill in fills:
         if fill["leg"] is None:
             continue
-        if ts is not None and int(fill["event_ts_ms"]) > ts:
+        when = int(fill["event_ts_ms"])
+        leg = str(fill["leg"])
+        if ts is not None and (when > ts or (when == ts and leg in _REDUCING_LEGS)):
             continue
         qty = _abs(Decimal(str(fill["qty_signed"])))
-        leg = str(fill["leg"])
         if leg in _ENTRY_LEGS:
             entry += qty
         elif leg in _REDUCING_LEGS:
@@ -2229,14 +2237,29 @@ def _open_at(
     eps: Decimal,
     settles: tuple[_Settle, ...] = (),
 ) -> bool:
+    """True when this generation is open for a funding print at ``ts``.
+
+    Funding after the settle boundary stays out. A print exactly on that
+    boundary stays in when a reducing fill shares the millisecond, because
+    ``_leg_sums`` still treats that fill as open. A boundary with no reducing
+    fill at ``ts`` stays closed. Projection, slots, and dispatch do not call
+    this.
+    """
     latest = _latest_settle(settles)
-    if latest is not None and ts >= latest.boundary_ts_ms:
+    if latest is not None and ts > latest.boundary_ts_ms:
         return False
+    if latest is not None and ts == latest.boundary_ts_ms:
+        on_exit = any(
+            fill["leg"] is not None and int(fill["event_ts_ms"]) == ts and str(fill["leg"]) in _REDUCING_LEGS
+            for fill in fills
+        )
+        if not on_exit:
+            return False
     entry, exit_qty = _leg_sums(fills, ts=ts)
     return entry - exit_qty > eps
 
 
-def _funding_loss(
+def _funding_attributions(
     conn: sqlite3.Connection,
     venue: str,
     account_fp: str,
@@ -2244,7 +2267,18 @@ def _funding_loss(
     plans: list[sqlite3.Row],
     fills: list[sqlite3.Row],
     settles: Mapping[str, tuple[_Settle, ...]],
-) -> Decimal:
+    *,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+) -> tuple[tuple[str, Decimal, int], ...]:
+    """Signed funding attributed once, as ``(intent_id, amount, event_ms)``.
+
+    Ownership matches ``_funding_loss``. ``symbol_all`` attaches the row to
+    the earliest plan on that symbol. ``open_window`` attaches it to the
+    first plan that was open at the event. A positive amount is included
+    here; the loss sum drops it. ``start_ms`` is inclusive and ``end_ms``
+    is exclusive. Both unset means every stored event.
+    """
     by_intent: dict[str, list[sqlite3.Row]] = {}
     for fill in fills:
         if fill["intent_id"] is None:
@@ -2259,13 +2293,15 @@ def _funding_loss(
         """,
         (venue, account_fp),
     ).fetchall()
-    total = Decimal("0")
+    found: list[tuple[str, Decimal, int]] = []
     for row in rows:
         amount = Decimal(str(row["amount"]))
-        if amount >= 0:
-            continue
         symbol = str(row["symbol"])
         when = int(row["exchange_event_ts_ms"])
+        if start_ms is not None and when < start_ms:
+            continue
+        if end_ms is not None and when >= end_ms:
+            continue
         owned = [plan for plan in plans if str(plan["symbol"]) == symbol]
         if not owned:
             continue
@@ -2273,7 +2309,8 @@ def _funding_loss(
         if when < earliest:
             continue
         if settings.funding_attribution == "symbol_all":
-            total -= amount
+            host = min(owned, key=lambda plan: int(plan["created_at_ms"]))
+            found.append((str(host["intent_id"]), amount, when))
             continue
         for plan in owned:
             intent_id = str(plan["intent_id"])
@@ -2283,8 +2320,42 @@ def _funding_loss(
                 settings.qty_epsilon,
                 settles.get(intent_id, ()),
             ):
-                total -= amount
+                found.append((intent_id, amount, when))
                 break
+    return tuple(found)
+
+
+def _funding_loss(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    settings: LedgerSettings,
+    plans: list[sqlite3.Row],
+    fills: list[sqlite3.Row],
+    settles: Mapping[str, tuple[_Settle, ...]],
+    *,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+) -> Decimal:
+    """Positive USDT of negative funding. Profits are not subtracted.
+
+    The window is the exchange event time. Unset bounds keep the all-time sum.
+    """
+    total = Decimal("0")
+    for _intent_id, amount, _when in _funding_attributions(
+        conn,
+        venue,
+        account_fp,
+        settings,
+        plans,
+        fills,
+        settles,
+        start_ms=start_ms,
+        end_ms=end_ms,
+    ):
+        if amount >= 0:
+            continue
+        total -= amount
     return total
 
 
@@ -2301,6 +2372,78 @@ def _fee_loss(fill: sqlite3.Row) -> tuple[Decimal, bool]:
     if parsed < 0:
         return -parsed, False
     return Decimal("0"), False
+
+
+def _funding_settles(
+    conn: sqlite3.Connection,
+    venue: str,
+    plan_ids: set[str],
+) -> dict[str, tuple[_Settle, ...]]:
+    """External settles for this account's plans. Same rows ``project`` uses."""
+    events = conn.execute(
+        """
+        SELECT id, intent_id, attempt_id, symbol, kind, detail_json
+        FROM assist_quick_event
+        WHERE kind='external_settle' AND (venue=? OR venue IS NULL)
+        ORDER BY id
+        """,
+        (venue,),
+    ).fetchall()
+    rows: dict[str, list[_Settle]] = {}
+    for event in events:
+        if event["intent_id"] is None or str(event["intent_id"]) not in plan_ids:
+            continue
+        parsed = _parse_settle(event)
+        if parsed is not None:
+            rows.setdefault(str(event["intent_id"]), []).append(parsed)
+    return {key: tuple(value) for key, value in rows.items()}
+
+
+def day_gross_loss_usdt(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    settings: LedgerSettings,
+    *,
+    day_start_ms: int,
+    day_end_ms: int,
+) -> tuple[Decimal, bool]:
+    """Positive loss USDT for exchange events in ``[day_start_ms, day_end_ms)``.
+
+    Fee segments use ``_fee_loss``. Funding segments use ``_funding_loss``
+    over the same window. A profit or a funding credit does not reduce the
+    sum, including one dated after the admission clock. A loss inside the
+    window counts, including one dated after that clock. The second value
+    is true when a fee inside the window cannot be priced. This is the loss
+    the day cap and a later report both read. The all-time
+    ``LedgerView.gross_loss_usdt`` is unchanged.
+    """
+    plans = _plan_rows(conn, venue, account_fp)
+    fills = _fills(conn, venue, account_fp)
+    settles = _funding_settles(conn, venue, {str(plan["intent_id"]) for plan in plans})
+    gross = _funding_loss(
+        conn,
+        venue,
+        account_fp,
+        settings,
+        plans,
+        fills,
+        settles,
+        start_ms=day_start_ms,
+        end_ms=day_end_ms,
+    )
+    incomplete = False
+    for fill in fills:
+        if fill["intent_id"] is None or fill["leg"] is None:
+            continue
+        when = int(fill["event_ts_ms"])
+        if when < day_start_ms or when >= day_end_ms:
+            continue
+        loss, bad = _fee_loss(fill)
+        gross += loss
+        if bad:
+            incomplete = True
+    return gross, incomplete
 
 
 def project(
@@ -3108,6 +3251,8 @@ def _decide(
     windows: tuple[RateWindow, ...],
     snap_ms: int,
     on_locked: Callable[[], None] | None,
+    equity: Decimal | None,
+    policy_writes: object,
 ) -> LedgerResult:
     if _blocked(view, settings, symbol, pending=True):
         return LedgerResult(False, "unresolved_attempt")
@@ -3144,9 +3289,25 @@ def _decide(
         held_risk, held_algo = held
         main_risk += held_risk
         main_algo += Decimal(held_algo)
-    gross_u = view.gross_loss_usdt / bundle.unit
-    if gross_u + view.quick_exposure + bundle.risk > bundle.cap:
-        return LedgerResult(False, "day_cap")
+    from jarvise_assist.quick_live.day_record import assess_policy
+
+    # Caller ``risk_cap_u`` is not the day cap. The frozen day record is.
+    refused = assess_policy(
+        conn,
+        view,
+        bundle_unit=bundle.unit,
+        bundle_risk=bundle.risk,
+        bundle_side=bundle.side,
+        venue=venue,
+        account_fp=account_fp,
+        symbol=symbol,
+        now_ms=now_wall_ms,
+        equity=equity,
+        settings=settings,
+        writes=policy_writes,  # type: ignore[arg-type]
+    )
+    if isinstance(refused, LedgerResult):
+        return refused
     if settings.account_risk_cap_u is not None:
         account_used = main_risk + Decimal(settings.main_headroom_risk_u) + view.quick_exposure + bundle.risk
         if account_used > settings.account_risk_cap_u:
@@ -3333,6 +3494,14 @@ def admit_quick_entry(
         # Equal quantity with a newer updateTime is not this generation.
         if gaps:
             return LedgerResult(False, "position_disagreement")
+        from jarvise_assist.quick_live.day_record import (
+            PolicyWrites,
+            persist_policy_writes,
+            read_admission_equity,
+        )
+
+        equity = read_admission_equity(reader)
+        policy_writes = PolicyWrites()
         if on_before_lock is not None:
             on_before_lock(index)
         try:
@@ -3380,11 +3549,16 @@ def admit_quick_entry(
                     windows=rate_windows,
                     snap_ms=exchange_snap_ms,
                     on_locked=on_locked,
+                    equity=equity,
+                    policy_writes=policy_writes,
                 )
                 if not decided.ok:
                     conn.execute("ROLLBACK TO decide")
+                    # The day record and the streak lock stay. The plan does not.
+                    persist_policy_writes(conn, policy_writes)
                     return decided
                 conn.execute("RELEASE decide")
+                persist_policy_writes(conn, policy_writes)
                 return decided
         except _WatermarkConflict:
             continue

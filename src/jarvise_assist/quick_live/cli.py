@@ -430,6 +430,45 @@ def policy_check_command(
         raise typer.Exit(code=2)
 
 
+@quick_account_app.command("streak-reenable")
+def streak_reenable_command(
+    venue: Annotated[str, typer.Option("--venue", help="demo, live, or paper.")],
+    account_fp: Annotated[str, typer.Option("--account-fp", help="Account fingerprint.")],
+    db: Annotated[
+        Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
+    ] = None,
+    yes: Annotated[bool, typer.Option("--yes", help="Clear the streak lock.")] = False,
+) -> None:
+    """Clear the bot-Quick streak lock. Does not clear the day cap.
+
+    ``reenable_baseline_ms`` is the one wall reading this command takes, and
+    the write stores that same integer. An admission whose clock is earlier
+    than the stamp is refused.
+    """
+    if not yes:
+        _emit({"ok": False, "reason": "confirm_with_yes"})
+        raise typer.Exit(code=2)
+    now_ms = _wall_ms()
+    from jarvise_assist.quick_live.day_record import reenable_streak
+
+    conn = _open_conn(db)
+    try:
+        ok, reason = reenable_streak(
+            conn,
+            venue=venue,
+            account_fp=account_fp,
+            now_ms=now_ms,
+        )
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    finally:
+        conn.close()
+    _emit({"ok": ok, "reason": reason, "reenable_baseline_ms": now_ms})
+    if not ok:
+        raise typer.Exit(code=2)
+
+
 @quick_account_app.command("ledger-copy-check")
 def ledger_copy_check_command(
     db: Annotated[Path, typer.Option("--db", help="SQLite file opened read-only.")],
@@ -691,9 +730,13 @@ def _policy_payload(conn: sqlite3.Connection) -> dict[str, object]:
     hint = ""
     if failed:
         hint = (
-            "The seed quick_risk_pct is 1.0. Lower quick_max_concurrent, raise "
-            "quick_day_loss_cap_pct or quick_day_loss_cap_r to at least "
-            "max_concurrent times risk_pct, or set quick_risk_pct to 0.5."
+            "The seed quick_risk_pct is 1.0. At fee 6 bps and the default "
+            "tolerance, lower quick_max_concurrent, raise quick_day_loss_cap_pct "
+            "or quick_day_loss_cap_r to at least max_concurrent times risk_pct, "
+            "or set quick_risk_pct to 0.5. At fee 30 bps the margin comparison "
+            "can still fail a percent that passes at fee 6. Those visible "
+            "risk and fee values are not checked when written; admission "
+            "refuses them with policy_invalid."
         )
     return {
         "ok": not failed,

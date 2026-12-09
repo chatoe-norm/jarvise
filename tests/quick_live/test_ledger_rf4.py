@@ -6,7 +6,7 @@ import json
 from decimal import Decimal
 from pathlib import Path
 
-from tests.quick_live.test_ledger import SERVER, VENUE, WALL, ExchangeBook, _account
+from tests.quick_live.test_ledger import SERVER, VENUE, WALL, ExchangeBook, _account, use_day_cap
 from tests.quick_live.test_ledger_matrix import (
     _account_cap,
     _admit,
@@ -30,7 +30,7 @@ from jarvise_assist.quick_live.ledger import (
     project,
     unresolved_confirm,
 )
-from jarvise_assist.quick_live.repo import attach_ref_in_tx
+from jarvise_assist.quick_live.repo import append_event_in_tx, attach_ref_in_tx
 from jarvise_ingest.db import transaction
 
 _ACK = WALL + 1_000
@@ -62,6 +62,21 @@ def _settle_flat(conn, fp) -> ExchangeBook:
     )
     assert cleared.ok, cleared.reason
     return book
+
+
+def _link_external_close(conn, fp, trade_id: int = 12) -> None:
+    """The owner ack does not link the fill. Policy needs that link."""
+    updated = conn.execute(
+        """
+        UPDATE assist_quick_fill
+        SET intent_id='intent-1', leg='close'
+        WHERE venue=? AND account_fp=? AND symbol='BTCUSDT' AND trade_id=?
+          AND intent_id IS NULL
+        """,
+        (VENUE, fp, trade_id),
+    )
+    assert updated.rowcount == 1
+    conn.commit()
 
 
 def _intent(conn, fp, intent_id: str):
@@ -102,6 +117,7 @@ def test_g1_main_rebuy_after_ack_does_not_revive_quick(tmp_path: Path) -> None:
         assert revived.phase == "FLAT"
         assert revived.open_qty == Decimal("0")
         assert "BTCUSDT" not in project(conn, VENUE, fp, None, now_ms=_ACK).contradicted_symbols
+        _link_external_close(conn, fp)
         refused = _admit(
             conn,
             book,
@@ -123,6 +139,7 @@ def test_g1_new_generation_does_not_claim_the_settled_quantity(tmp_path: Path) -
     conn, fp = _account(tmp_path)
     try:
         book = _settle_flat(conn, fp)
+        _link_external_close(conn, fp)
         assert _admit(
             conn,
             book,
@@ -153,6 +170,7 @@ def test_g1_position_lag_on_the_next_intent_is_a_mismatch(tmp_path: Path) -> Non
     conn, fp = _account(tmp_path)
     try:
         book = _settle_flat(conn, fp)
+        _link_external_close(conn, fp)
         assert _admit(
             conn,
             book,
@@ -363,6 +381,17 @@ def test_g2_admission_symbol_version_gap_refuses_before_the_day_cap(tmp_path: Pa
         caught = project(conn, VENUE, fp, None, now_ms=WALL)
         assert caught.gross_loss_usdt == Decimal("3")
         assert _intent(conn, fp, "intent-1").phase == "FLAT"
+        with transaction(conn):
+            append_event_in_tx(
+                conn,
+                kind="generation_flat",
+                now_ms=WALL,
+                venue=VENUE,
+                symbol="BTCUSDT",
+                intent_id="intent-1",
+                detail={"op": "losses_complete"},
+            )
+        use_day_cap(conn, "2", concurrent="1")
         later = _admit(conn, book, fp, proposal=_deal("intent-3", cap="2"))
         assert later.reason == "day_cap"
         assert _plans(conn) == 1

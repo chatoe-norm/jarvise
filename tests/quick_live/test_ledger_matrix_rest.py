@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 from tests.quick_live.support import attempt
-from tests.quick_live.test_ledger import MONO, SERVER, VENUE, WALL, ExchangeBook, _Pos
+from tests.quick_live.test_ledger import MONO, SERVER, VENUE, WALL, ExchangeBook, _Pos, use_day_cap
 from tests.quick_live.test_ledger_matrix import (
     _ENTRY,
     _EXIT,
@@ -46,6 +46,7 @@ from jarvise_assist.quick_live.ledger import (
     rate_refresh_after_ms,
 )
 from jarvise_assist.quick_live.repo import (
+    append_event_in_tx,
     attach_ref_in_tx,
     ingest_outcome,
     record_attempt,
@@ -159,6 +160,20 @@ def _flat_round(
     assert _ingest(conn, fp, book, symbol).ok
     assert _one(conn, fp, intent).phase == "FLAT"
     return book
+
+
+def _settle(conn: sqlite3.Connection, fp: str, intent: str, symbol: str) -> None:
+    """Mark the flat episode complete so the policy slot is released."""
+    with transaction(conn):
+        append_event_in_tx(
+            conn,
+            kind="generation_flat",
+            now_ms=WALL,
+            venue=VENUE,
+            symbol=symbol,
+            intent_id=intent,
+            detail={"op": "losses_complete"},
+        )
 
 
 def test_repair_then_ingest_then_terminal_open_position_keeps_exposure(tmp_path: Path) -> None:
@@ -324,6 +339,7 @@ def test_refused_admission_commits_ingested_loss(tmp_path: Path) -> None:
         _trade(book, 9, "1", pnl="-4")
         book.set_position("1")
         _funding(book, "fee", "-1", "BTCUSDT", SERVER)
+        use_day_cap(conn, "2", concurrent="2")
         refused = _admit(
             conn, book, fp, symbol="ETHUSDT", holder="entry-eth", proposal=_deal("intent-eth", cap="2")
         )
@@ -342,16 +358,19 @@ def test_refused_admission_commits_ingested_loss(tmp_path: Path) -> None:
 
 
 def test_u2_minus3usdt_counts_1_5u_refuse_at_cap(tmp_path: Path) -> None:
-    """Row 29. A 3 USDT loss at U=2 is 1.5U. Cap 3.4 refuses and cap 4 admits."""
+    """Row 29. A 3 USDT loss at the frozen U=2 is 1.5U. Cap 3 refuses and cap 4 admits."""
     conn, fp = _account(tmp_path)
     try:
-        assert _admit(conn, ExchangeBook(), fp, proposal=_deal(u="2", cap="10")).ok
+        opened = ExchangeBook()
+        opened.wallet = Decimal("200")
+        assert _admit(conn, opened, fp, proposal=_deal(u="2", cap="10")).ok
         _own(conn, fp, "55", client_id="cid-entry")
         book = ExchangeBook()
         _trade(book, 9, "1", pnl="-3")
         book.set_position("1")
         assert _ingest(conn, fp, book).ok
         assert _view(conn, fp).gross_loss_usdt == Decimal("3")
+        use_day_cap(conn, "3", concurrent="2")
         tight = _admit(
             conn,
             book,
@@ -362,6 +381,7 @@ def test_u2_minus3usdt_counts_1_5u_refuse_at_cap(tmp_path: Path) -> None:
         )
         assert tight.reason == "day_cap"
         assert _plans(conn, "ETHUSDT") == 0
+        use_day_cap(conn, "4", concurrent="2")
         assert _admit(
             conn,
             book,
@@ -402,6 +422,9 @@ def test_two_closed_trades_flat_next_admits_if_loss_allows(tmp_path: Path) -> No
         eth_book.set_position("0", symbol="ETHUSDT")
         assert _ingest(conn, fp, eth_book, "ETHUSDT").ok
         assert _view(conn, fp).gross_loss_usdt == Decimal("0.6")
+        _settle(conn, fp, "intent-btc", "BTCUSDT")
+        _settle(conn, fp, "intent-eth", "ETHUSDT")
+        use_day_cap(conn, "1.5", concurrent="1")
         assert (
             _admit(
                 conn,
@@ -413,6 +436,7 @@ def test_two_closed_trades_flat_next_admits_if_loss_allows(tmp_path: Path) -> No
             ).reason
             == "day_cap"
         )
+        use_day_cap(conn, "1.6", concurrent="1")
         assert _admit(
             conn,
             ExchangeBook(),
@@ -558,10 +582,12 @@ def test_none_override_does_not_store_empty(tmp_path: Path) -> None:
 
 
 def test_gross_loss_sum_then_divide_two_rows_boundary(tmp_path: Path) -> None:
-    """Row 37. Two USDT loss rows are summed, then divided once by the next proposal's U."""
+    """Row 37. Two USDT loss rows are summed, then divided once by the frozen U."""
     conn, fp = _account(tmp_path)
     try:
-        assert _admit(conn, ExchangeBook(), fp, proposal=_deal(u="2", cap="10")).ok
+        opened = ExchangeBook()
+        opened.wallet = Decimal("200")
+        assert _admit(conn, opened, fp, proposal=_deal(u="2", cap="10")).ok
         _own(conn, fp, "55", client_id="cid-entry")
         _own(conn, fp, "56", leg="close", client_id="cid-close")
         book = ExchangeBook()
@@ -572,7 +598,8 @@ def test_gross_loss_sum_then_divide_two_rows_boundary(tmp_path: Path) -> None:
         assert _repair(conn, fp, book).ok
         assert _one(conn, fp).phase == "FLAT"
         assert _view(conn, fp).gross_loss_usdt == Decimal("2")
-        tight = _admit(
+        _settle(conn, fp, "intent-1", "BTCUSDT")
+        mismatched = _admit(
             conn,
             ExchangeBook(),
             fp,
@@ -580,14 +607,26 @@ def test_gross_loss_sum_then_divide_two_rows_boundary(tmp_path: Path) -> None:
             holder="entry-eth",
             proposal=_deal("intent-eth", u="3", cap="1.6"),
         )
+        assert mismatched.reason == "u_mismatch"
+        assert _plans(conn, "ETHUSDT") == 0
+        use_day_cap(conn, "1.5", concurrent="1")
+        tight = _admit(
+            conn,
+            ExchangeBook(),
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", u="2", cap="1.6"),
+        )
         assert tight.reason == "day_cap"
+        use_day_cap(conn, "2", concurrent="1")
         assert _admit(
             conn,
             ExchangeBook(),
             fp,
             symbol="ETHUSDT",
             holder="entry-eth",
-            proposal=_deal("intent-eth", u="3", cap="2"),
+            proposal=_deal("intent-eth", u="2", cap="2"),
         ).ok
     finally:
         conn.close()
@@ -720,7 +759,7 @@ def test_projection_is_only_reader(tmp_path: Path) -> None:
                     if child.func.id in callers:
                         callers[child.func.id].append(node.name)
     assert callers["LedgerView"] == ["project"]
-    assert callers["_funding_loss"] == ["_project_facts"]
+    assert callers["_funding_loss"] == ["day_gross_loss_usdt", "_project_facts"]
     assert set(callers["_stored_qty"]) == {"reconcile_symbol_in_tx"}
     assert "release_remainder" not in source
     assert "def book_fill" not in source
@@ -1241,6 +1280,7 @@ def test_recovered_3u_fill_counted_before_cap(tmp_path: Path) -> None:
         book.set_position("3")
         assert _repair(conn, fp, book).reason == "repaired"
         assert _one(conn, fp).exposure == Decimal("3")
+        use_day_cap(conn, "3", concurrent="2")
         refused = _admit(
             conn, book, fp, symbol="ETHUSDT", holder="entry-eth", proposal=_deal("intent-eth", cap="3")
         )
@@ -1473,6 +1513,7 @@ def test_btc_late_3u_fill_counted_when_admitting_eth(tmp_path: Path) -> None:
         book = ExchangeBook()
         _trade(book, 9, "3")
         book.set_position("3")
+        use_day_cap(conn, "3", concurrent="2")
         refused = _admit(
             conn, book, fp, symbol="ETHUSDT", holder="entry-eth", proposal=_deal("intent-eth", cap="3")
         )
