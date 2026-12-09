@@ -38,14 +38,15 @@ ENTRY = 1_700_000_000_000
 EXIT = ENTRY + 3_600_000
 NOW = EXIT + 60_000
 BANGKOK = timezone(timedelta(hours=7))
-# NOW is 06:14 Asia/Bangkok, inside the night hold. Sends use the first minute after it.
+# NOW is 06:14 Asia/Bangkok. Night hold is off unless a test turns it on.
+# DAYTIME is 07:30, the first minute after the default ON window (23:30–07:30).
 DAYTIME = int(datetime(2023, 11, 15, 7, 30, tzinfo=BANGKOK).timestamp() * 1000)
 GAP_MS = 30 * 60 * 1000
 
 
 def test_schema_is_migration_31(tmp_path: Path) -> None:
     conn = open_db(tmp_path / "j.db")
-    assert SCHEMA_VERSION == 43
+    assert SCHEMA_VERSION == 55
     row = conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='assist_journal'"
     ).fetchone()
@@ -675,7 +676,7 @@ def test_journal_runs_after_orphan_cancel(tmp_path: Path, monkeypatch: pytest.Mo
     _watch(conn, closed_at_ms=None)
     order: list[str] = []
 
-    def cancel(_trade: Any, _symbol: str) -> tuple[list[str], bool]:
+    def cancel(_trade: Any, _symbol: str, **_k: Any) -> tuple[list[str], bool]:
         order.append("cancel")
         return (["algo-1"], True)
 
@@ -789,7 +790,8 @@ def test_no_stop_advice_inside_window_fails_stop_existed(tmp_path: Path) -> None
     conn.close()
 
 
-def test_night_hold_holds_cards_until_morning(tmp_path: Path) -> None:
+def test_night_hold_holds_cards_until_morning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", "true")
     conn = open_db(tmp_path / "night.db")
     night = _bkk(2026, 11, 6, 23, 30)
     still_night = _bkk(2026, 11, 7, 7, 29)

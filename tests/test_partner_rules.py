@@ -249,6 +249,14 @@ def _bind(conn: Any, *, tg: str = str(PARTNER_TG), now_ms: int = NOW + 2) -> str
     return str(conn.execute("SELECT id FROM partner WHERE name='B'").fetchone()["id"])
 
 
+def _share_floor(conn: Any, value: str) -> None:
+    conn.execute(
+        "UPDATE partner_settings SET value = ? WHERE key = 'min_convert_share_usdt'",
+        (value,),
+    )
+    conn.commit()
+
+
 def _deposit(conn: Any, pid: str, amount: Decimal, v: Decimal, now_ms: int) -> None:
     assert ps.apply_deposit(conn, pid, amount, v, now_ms)["ok"]
 
@@ -383,27 +391,29 @@ def test_convert_profit_min(tmp_path: Path, monkeypatch: Any, env_chat: None) ->
     _init_pool(conn, monkeypatch, now_ms=join_ms - 10)
     pid = _bind(conn, now_ms=join_ms - 5)
     _deposit(conn, pid, D("100"), D("1100"), join_ms)
-    # 1100 total units; partner 100 u / cost 100 → profit 19.99 at V=1319.89, 20 at V=1320
+    # Pin share minimum at 20 for the calibrated V=1539/1540 wallet figures (50% → profit 40).
+    conn.execute("UPDATE partner_settings SET value = '20' WHERE key = 'min_convert_share_usdt'")
+    conn.commit()
     row = ps.get_partner(conn, pid)
     assert row is not None
     from jarvise_assist import partner_ledger as pl
 
     due = ps.payouts_due_total(conn)
     u_total = ps.total_units(conn)
-    n_locked = pl.nav(D("1319.89") - due, u_total)
+    n_locked = pl.nav(D("1539") - due, u_total)
     assert not isinstance(n_locked, pl.Refusal)
     b = partner_rules.block(conn, row, "convert", nav=n_locked, now_ms=NOW)
     assert b is not None and b.code == "convert_min"
-    assert b.toast == "ทบกำไรได้เมื่อกำไรก่อนหักค่าธรรมเนียมถึง 20 USDT"
-    n_ok = pl.nav(D("1320") - due, u_total)
+    assert b.toast == "ทบกำไรได้เมื่อส่วนแบ่งหลังหักค่าธรรมเนียมถึง 20 USDT"
+    n_ok = pl.nav(D("1540") - due, u_total)
     assert not isinstance(n_ok, pl.Refusal)
     assert partner_rules.block(conn, row, "convert", nav=n_ok, now_ms=NOW) is None
-    answers, sent, edited, out = _tap(conn, "pp:rq:cv", monkeypatch=monkeypatch, wallet="1319.89", now_ms=NOW)
+    answers, sent, edited, out = _tap(conn, "pp:rq:cv", monkeypatch=monkeypatch, wallet="1539", now_ms=NOW)
     assert out["reason"] == "convert_min"
     assert answers[0][1] == b.toast
     assert sent == [] and edited == []
     answers2, sent2, edited2, out2 = _tap(
-        conn, "pp:rq:cv", monkeypatch=monkeypatch, wallet="1320", now_ms=NOW
+        conn, "pp:rq:cv", monkeypatch=monkeypatch, wallet="1540", now_ms=NOW
     )
     assert out2["ok"] is True
     assert answers2[0][1] is None
@@ -442,6 +452,7 @@ def test_admin_p_cv_records_admin_source(tmp_path: Path, monkeypatch: Any, env_c
     _init_pool(conn, monkeypatch, now_ms=join_ms - 10)
     pid = _bind(conn, now_ms=join_ms - 5)
     _deposit(conn, pid, D("200"), D("1200"), join_ms)
+    _share_floor(conn, "1")
     t = _ms(2026, 11, 10)
     cli = FakeValueClient(wallet="1400")
     _patch_read(monkeypatch, cli)
@@ -472,11 +483,19 @@ def test_admin_p_cv_records_admin_source(tmp_path: Path, monkeypatch: Any, env_c
     conn.close()
 
 
-def test_min_toasts_use_constants(tmp_path: Path, monkeypatch: Any, env_chat: None) -> None:
-    monkeypatch.setattr(partner_rules, "MIN_CONVERT_PROFIT", D("1000"))
-    monkeypatch.setattr(partner_rules, "MIN_WITHDRAW_CASH", D("1000"))
-    monkeypatch.setattr(partner_rules, "CLOSE_MIN_DAYS", 45)
+def test_min_toasts_use_settings(tmp_path: Path, monkeypatch: Any, env_chat: None) -> None:
     conn = open_db(tmp_path / "toasts.db")
+    conn.execute(
+        """
+        UPDATE partner_settings SET value = CASE key
+            WHEN 'min_convert_share_usdt' THEN '1000'
+            WHEN 'min_withdraw_cash_usdt' THEN '1000'
+            WHEN 'close_min_days' THEN '45'
+            ELSE value
+        END
+        """
+    )
+    conn.commit()
     join_ms = _ms(2026, 9, 1)
     _init_pool(conn, monkeypatch, now_ms=join_ms - 10)
     pid = _bind(conn, now_ms=join_ms - 5)
@@ -499,6 +518,9 @@ def test_withdraw_cash_min(tmp_path: Path, monkeypatch: Any, env_chat: None) -> 
     _init_pool(conn, monkeypatch, now_ms=join_ms - 10)
     pid = _bind(conn, now_ms=join_ms - 5)
     _deposit(conn, pid, D("100"), D("1100"), join_ms)
+    # Pin withdraw minimum at 20 for the calibrated V figures.
+    conn.execute("UPDATE partner_settings SET value = '20' WHERE key = 'min_withdraw_cash_usdt'")
+    conn.commit()
     # cash = floor(profit*0.5, 0.01); profit 39.98 → V=1539.78; profit 40 → V=1540
     answers, sent, edited, out = _tap(conn, "pp:rq:wd", monkeypatch=monkeypatch, wallet="1539.78", now_ms=NOW)
     assert out["reason"] == "withdraw_min"
@@ -534,6 +556,7 @@ def test_pending_locks_cv_wd_cl(tmp_path: Path, monkeypatch: Any, env_chat: None
     _init_pool(conn, monkeypatch, now_ms=join_ms - 10)
     pid = _bind(conn, now_ms=join_ms - 5)
     _deposit(conn, pid, D("200"), D("1200"), join_ms)
+    _share_floor(conn, "1")
     # open a pending convert after day-30 and with enough profit
     answers, sent, edited, out = _tap(conn, "pp:go:cv", monkeypatch=monkeypatch, wallet="1400", now_ms=NOW)
     assert out["ok"] is True
@@ -594,6 +617,7 @@ def test_stale_locked_button_now_eligible_shows_preview(
     _init_pool(conn, monkeypatch, now_ms=join_ms - 10)
     pid = _bind(conn, now_ms=join_ms - 5)
     _deposit(conn, pid, D("100"), D("1100"), join_ms)
+    _share_floor(conn, "1")
     answers, sent, edited, out = _tap(conn, "pp:rq:cv", monkeypatch=monkeypatch, wallet="1320", now_ms=NOW)
     assert out["ok"] is True
     body = (edited[0]["text"] if edited else sent[0]["text"]) if (edited or sent) else ""
@@ -824,11 +848,12 @@ def _pending_count(conn: Any, pid: str) -> int:
 
 
 def test_portal_convert_twice_same_month(tmp_path: Path, monkeypatch: Any, env_chat: None) -> None:
-    """Owner decision (PR #361): no per-month limit on portal converts. Each needs >=20 USDT
+    """Owner decision (PR #361): no per-month limit on portal converts. Each needs >=10 USDT
     pre-fee profit, and only one request may be pending at a time."""
     from jarvise_assist import partner_ledger as pl
 
     conn, pid = _setup_partner(tmp_path, "cv_twice.db", monkeypatch, join_ms=_ms(2026, 9, 1))
+    _share_floor(conn, "10")
     t = _ms(2026, 11, 10)
 
     # First portal convert (profit 33.33 at V=1400), requested and confirmed.
@@ -868,13 +893,14 @@ def test_portal_convert_twice_same_month(tmp_path: Path, monkeypatch: Any, env_c
     }
     assert months == {"2026-11"}
 
-    # A third convert with pre-fee profit under 20 is still refused by the min (no month lock).
+    # A third convert with share under the live minimum is still refused (no month lock).
     row = ps.get_partner(conn, pid)
     assert row is not None
     units = ps.units_from_e8(int(row["units_e8"]))
     cost = ps.usdt_from_micro(int(row["cost_micro"]))
     due = ps.payouts_due_total(conn)
     u_total = ps.total_units(conn)
+    floor = ps.min_convert_share_usdt(conn)
     w_low = (due + u_total * (cost + D("10")) / units).quantize(D("0.01"))
     nav_low = pl.nav(w_low - due, u_total)
     assert not isinstance(nav_low, pl.Refusal)
@@ -882,11 +908,11 @@ def test_portal_convert_twice_same_month(tmp_path: Path, monkeypatch: Any, env_c
         units=units, cost=cost, fee_rate=ps.fee_rate_from_bps(int(row["fee_rate_bps"])), nav=nav_low
     )
     assert not isinstance(plan, pl.Refusal)
-    assert D("0") < plan.profit < partner_rules.MIN_CONVERT_PROFIT
+    assert D("0") < plan.share < floor
     before = _counts(conn)
     a, s, e, o = _tap(conn, "pp:go:cv", monkeypatch=monkeypatch, wallet=str(w_low), now_ms=t + 500)
     assert o == {"ok": False, "reason": "convert_min"}
-    assert a == [("cq1", "ทบกำไรได้เมื่อกำไรก่อนหักค่าธรรมเนียมถึง 20 USDT")]
+    assert a == [("cq1", f"ทบกำไรได้เมื่อส่วนแบ่งหลังหักค่าธรรมเนียมถึง {floor} USDT")]
     assert s == [] and e == []
     assert _counts(conn) == before
     conn.close()
@@ -894,6 +920,7 @@ def test_portal_convert_twice_same_month(tmp_path: Path, monkeypatch: Any, env_c
 
 def test_double_go_single_request(tmp_path: Path, monkeypatch: Any, env_chat: None) -> None:
     conn, pid = _setup_partner(tmp_path, "dbl.db", monkeypatch, join_ms=_ms(2026, 9, 1))
+    _share_floor(conn, "1")
     for second in ("pp:go:cv", "pp:go:wd"):
         _, _, _, first = _tap(conn, "pp:go:cv", monkeypatch=monkeypatch, wallet="1400", now_ms=NOW)
         assert first["ok"] is True, first
@@ -975,6 +1002,9 @@ def test_withdraw_min_exact_20_and_rounding(tmp_path: Path, monkeypatch: Any, en
     conn, pid = _setup_partner(
         tmp_path, "wd20.db", monkeypatch, join_ms=_ms(2026, 9, 1), amount="100", v="1100"
     )
+    # Pin at 20 so the 19.99 / 20.00 cash boundary stays the subject of this test.
+    conn.execute("UPDATE partner_settings SET value = '20' WHERE key = 'min_withdraw_cash_usdt'")
+    conn.commit()
     row = ps.get_partner(conn, pid)
     assert row is not None
     assert ps.units_from_e8(int(row["units_e8"])) == D("100")
@@ -999,7 +1029,10 @@ def test_withdraw_min_exact_20_and_rounding(tmp_path: Path, monkeypatch: Any, en
     assert b is not None and b.code == "withdraw_min"
 
     # fee_rate_bps=3333: share = floor_micro(profit * 0.6667), cash = floor_cent(share).
-    conn.execute("UPDATE partner SET fee_rate_bps = 3333 WHERE id = ?", (pid,))
+    conn.execute(
+        "UPDATE partner SET fee_rate_bps = 3333, fee_rate_override_bps = 3333 WHERE id = ?",
+        (pid,),
+    )
     row = ps.get_partner(conn, pid)
     assert row is not None
     # profit 29.9985 → 19.99999995 → 19.999999 → 19.99 (half-up would say 20.00): blocked

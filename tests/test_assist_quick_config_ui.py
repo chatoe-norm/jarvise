@@ -25,6 +25,7 @@ from jarvise_assist.quick_config_ui import (
     _cb,
     handle_quick_config_callback,
     parse_quick_config_command,
+    render_group,
     render_key,
     render_settings_home,
 )
@@ -672,38 +673,26 @@ def test_cb_raises_over_64_bytes() -> None:
         _cb("x" * 65)
 
 
-def test_reset_all_night_pair_via_process_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """q reset all with wide night window must apply (Thai error if invalid) (#5)."""
+def test_settings_hide_retired_clock_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """q settings no longer offers nightstart, nightend, or autobe."""
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
-    conn = open_db(tmp_path / "night_ra.db")
+    conn = open_db(tmp_path / "time_group.db")
     ensure_settings(conn)
-    set_quick_config(conn, "quick_night_start", "01:00", source="t", now_ms=1)
-    set_quick_config(conn, "quick_night_end", "12:00", source="t", now_ms=2)
     write_quick_settings(conn, risk_pct=0.5, cap_pct=1.0)
+    text, keyboard = render_group(conn, "time", now_ms=NOW)
+    blob = text + str(keyboard)
+    assert "ttl" in text
+    for token in ("nightstart", "nightend", "autobe", "quick_night_", "quick_auto_be_time"):
+        assert token not in blob
     sent, send = _send_capture()
-    answers, answer = _answers()
-    # No raise among defaults vs current risk/cap — may apply without confirm if
-    # only night differs (confirm_dir none). Drive via handle path.
     process_update(
         conn,
-        {"message": {"chat": {"id": 42}, "text": "q reset all"}},
+        {"message": {"chat": {"id": 42}, "text": "q set nightstart 23:30"}},
         send=send,
         now_ms_value=NOW,
     )
-    # If confirm shown (other keys), confirm; else already applied
-    if any("ยืนยันรีเซ็ต" in s["text"] for s in sent):
-        ts = NOW  # ms card
-        process_update(
-            conn,
-            _cq(f"qc:ok:all:1:{ts}"),
-            send=send,
-            answer=answer,
-            now_ms_value=NOW + 1_000,
-        )
-    view = get_quick_config(conn)
-    assert view.values["quick_night_start"] == "23:30"
-    assert view.values["quick_night_end"] == "07:30"
-    assert not any("Traceback" in s["text"] for s in sent)
+    assert any("ไม่รู้จัก" in s["text"] for s in sent)
+    assert "quick_night_start" not in get_quick_config(conn).values
     conn.close()
 
 

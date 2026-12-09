@@ -19,7 +19,6 @@ from jarvise_assist.quick_card import build_quick_card
 from jarvise_assist.quick_execute import (
     BTN_QUICK_BOT_ENTER,
     cfg_became_stricter,
-    in_quick_bot_night,
     quick_chase_exceeded,
     snapshot_cfg,
     symbol_in_quick_exec_universe,
@@ -392,20 +391,19 @@ def test_qk_ex_flag_off_zero_trade_calls(tmp_path: Path, monkeypatch: pytest.Mon
 # ---------------------------------------------------------------------------
 
 
-def test_night_window_wrap() -> None:
-    from datetime import datetime, timedelta, timezone
-
-    tz = timezone(timedelta(hours=7))
-
-    def ms_at(h: int, m: int) -> int:
-        dt = datetime(2026, 11, 26, h, m, tzinfo=tz)
-        return int(dt.timestamp() * 1000)
-
-    assert in_quick_bot_night(ms_at(23, 45), start="23:30", end="07:30") is True
-    assert in_quick_bot_night(ms_at(3, 0), start="23:30", end="07:30") is True
-    assert in_quick_bot_night(ms_at(7, 29), start="23:30", end="07:30") is True
-    assert in_quick_bot_night(ms_at(7, 30), start="23:30", end="07:30") is False
-    assert in_quick_bot_night(ms_at(12, 0), start="23:30", end="07:30") is False
+def test_retired_night_keys_do_not_make_cfg_stricter() -> None:
+    """A frozen preview may still carry the removed night keys. They are not a gate."""
+    frozen = _full_cfg()
+    frozen["quick_night_start"] = "23:30"
+    frozen["quick_night_end"] = "07:30"
+    wider = dict(frozen)
+    wider["quick_night_start"] = "22:00"
+    wider["quick_night_end"] = "08:00"
+    assert cfg_became_stricter(frozen, wider) is False
+    tighter = dict(frozen)
+    tighter["quick_risk_pct"] = "0.25"
+    tighter["risk_used"] = "0.25"
+    assert cfg_became_stricter(frozen, tighter) is True
 
 
 def test_tp1_leg_math() -> None:
@@ -470,8 +468,6 @@ def test_cfg_stricter_and_looser() -> None:
         "lev_used": 5,
         "quick_same_side_cap": 2,
         "quick_fee_bps_per_side": "6",
-        "quick_night_start": "23:30",
-        "quick_night_end": "07:30",
         "quick_exec_universe": "core_explore",
     }
     live_ok = dict(frozen)
@@ -698,8 +694,6 @@ def test_ttl_boundary_29_9_vs_30(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
                 "quick_exec_universe": "core_explore",
                 "quick_tp1_r": Decimal("1"),
                 "quick_tp1_close_pct": Decimal("50"),
-                "quick_night_start": "23:30",
-                "quick_night_end": "07:30",
                 "quick_confirm_ttl_s": 30,
                 "quick_chase_r": Decimal("0.3"),
                 "quick_stop_buffer_pct": Decimal("0.1"),
@@ -797,8 +791,6 @@ def _full_cfg(**overrides: Any) -> dict[str, Any]:
         "quick_exec_universe": "core_explore",
         "quick_tp1_r": Decimal("1"),
         "quick_tp1_close_pct": Decimal("50"),
-        "quick_night_start": "23:30",
-        "quick_night_end": "07:30",
         "quick_confirm_ttl_s": 30,
         "quick_chase_r": Decimal("0.3"),
         "quick_stop_buffer_pct": Decimal("0.1"),
@@ -1380,7 +1372,7 @@ def test_emergency_close_reduce_only_on_sl_fail(tmp_path: Path, monkeypatch: pyt
 def test_schema_version_stays_39() -> None:
     from jarvise_ingest.db import SCHEMA_VERSION
 
-    assert SCHEMA_VERSION == 43
+    assert SCHEMA_VERSION == 55
 
 
 def test_flag_off_minlot_markup_identical(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1694,22 +1686,17 @@ def test_fix1_elapsed_preview_not_double_tap(tmp_path: Path) -> None:
     conn.close()
 
 
-def test_fix1_night_union_and_blocked_minutes() -> None:
-    from jarvise_assist.quick_execute import cfg_became_stricter, night_blocked_minutes
-
-    frozen = _full_cfg(quick_night_start="23:30", quick_night_end="07:30")
-    # Shorten night (remove morning minutes) → not stricter by coverage
+def test_fix1_frozen_night_keys_are_not_stricter() -> None:
+    """Old pending previews stored night keys. A wider stored window is not cfg drift."""
+    frozen = _full_cfg()
+    frozen["quick_night_start"] = "23:30"
+    frozen["quick_night_end"] = "07:30"
     live_shorter = dict(frozen)
-    live_shorter["quick_night_start"] = "23:30"
     live_shorter["quick_night_end"] = "06:30"
     assert cfg_became_stricter(frozen, live_shorter) is False
-    # Widen into previously free minutes → stricter
     live_wider = dict(frozen)
     live_wider["quick_night_start"] = "23:00"
-    live_wider["quick_night_end"] = "07:30"
-    assert cfg_became_stricter(frozen, live_wider) is True
-    assert 23 * 60 in night_blocked_minutes("23:00", "07:30")
-    assert 23 * 60 not in night_blocked_minutes("23:30", "07:30")
+    assert cfg_became_stricter(frozen, live_wider) is False
 
 
 def test_fix1_testnet_pct_levels(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,0 +1,706 @@
+"""Owner-only Quick account commands. No orders and no key material in the output."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from collections.abc import Callable
+from decimal import Decimal
+from pathlib import Path
+from typing import Annotated, Any
+
+import typer
+
+from jarvise.charts import analytics_db_path
+from jarvise_assist.quick_live.identity import normalise_account_label
+from jarvise_assist.quick_live.policy import PolicyInvalid
+from jarvise_assist.quick_live.repo import (
+    AccountResult,
+    SettingResult,
+    bump_credential_era,
+    clear_inert_override,
+    confirm_rotation,
+    inert_overrides,
+    set_account_label,
+    set_inert_override,
+)
+from jarvise_assist.quick_live.settings_inert import INERT_REGISTRY, default_inert_text, inert_by_name
+from jarvise_ingest.db import open_db
+
+quick_account_app = typer.Typer(
+    name="quick-account",
+    help="Owner-only Quick account identity. No orders.",
+    no_args_is_help=True,
+    add_completion=False,
+    pretty_exceptions_enable=False,
+    pretty_exceptions_show_locals=False,
+)
+
+
+def register_quick_account(parent: typer.Typer) -> None:
+    parent.add_typer(quick_account_app, name="quick-account")
+
+
+def register_quick_demo_probe(parent: typer.Typer) -> None:
+    """Demo-only probe. The command itself refuses every non-demo host."""
+    from jarvise_assist.quick_live.probe import register_probe
+
+    register_probe(parent)
+
+
+@quick_account_app.command("label")
+def label_command(
+    venue: Annotated[str, typer.Option("--venue", help="demo, live, or paper.")],
+    label: Annotated[str, typer.Option("--label", help="Owner account label. Stored only as a fingerprint.")],
+    trade_key_fp: Annotated[str, typer.Option("--trade-key-fp", help="Trade-key fingerprint, 32 hex chars.")],
+    read_key_fp: Annotated[str, typer.Option("--read-key-fp", help="Read-key fingerprint, 32 hex chars.")],
+    db: Annotated[
+        Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
+    ] = None,
+    yes: Annotated[bool, typer.Option("--yes", help="Write the account row.")] = False,
+) -> None:
+    """Set the owner-confirmed label for one venue."""
+    try:
+        normalised = normalise_account_label(label)
+    except (TypeError, ValueError) as exc:
+        _emit({"ok": False, "reason": str(exc)})
+        raise typer.Exit(code=2) from None
+
+    def write(conn: sqlite3.Connection) -> AccountResult:
+        return set_account_label(
+            conn,
+            venue=venue,
+            label=label,
+            trade_key_fp=trade_key_fp,
+            read_key_fp=read_key_fp,
+            now_ms=_wall_ms(),
+        )
+
+    _run(db, yes, write, preview={"normalised_label": normalised})
+
+
+@quick_account_app.command("bump-era")
+def bump_era_command(
+    venue: Annotated[str, typer.Option("--venue", help="demo, live, or paper.")],
+    db: Annotated[
+        Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
+    ] = None,
+    yes: Annotated[bool, typer.Option("--yes", help="Bump the credential era.")] = False,
+) -> None:
+    """Add one to the venue credential era. Keys and the pending flag stay."""
+
+    def write(conn: sqlite3.Connection) -> AccountResult:
+        return bump_credential_era(conn, venue, _wall_ms())
+
+    _run(db, yes, write)
+
+
+@quick_account_app.command("confirm-rotation")
+def confirm_rotation_command(
+    venue: Annotated[str, typer.Option("--venue", help="demo, live, or paper.")],
+    trade_key_fp: Annotated[str, typer.Option("--trade-key-fp", help="Current trade-key fingerprint.")],
+    read_key_fp: Annotated[str, typer.Option("--read-key-fp", help="Current read-key fingerprint.")],
+    db: Annotated[
+        Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
+    ] = None,
+    yes: Annotated[bool, typer.Option("--yes", help="Confirm this venue's key rotation.")] = False,
+) -> None:
+    """Accept the current key fingerprints for this venue and bump the era."""
+
+    def write(conn: sqlite3.Connection) -> AccountResult:
+        return confirm_rotation(conn, venue, trade_key_fp, read_key_fp, _wall_ms())
+
+    _run(db, yes, write)
+
+
+@quick_account_app.command("setting")
+def setting_command(
+    action: Annotated[str, typer.Argument(help="show, set, or clear.")],
+    key: Annotated[str | None, typer.Argument(help="Setting key or alias.")] = None,
+    value: Annotated[str | None, typer.Argument(help="New value for set.")] = None,
+    db: Annotated[
+        Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
+    ] = None,
+    yes: Annotated[bool, typer.Option("--yes", help="Write or clear the override.")] = False,
+) -> None:
+    """Show, set, or clear one hidden inert setting. Writes need --yes."""
+    verb = action.strip().lower()
+    if verb not in {"show", "set", "clear"}:
+        _emit({"ok": False, "reason": "action"})
+        raise typer.Exit(code=2)
+    if verb == "show" and value is not None:
+        _emit({"ok": False, "reason": "unexpected_value"})
+        raise typer.Exit(code=2)
+    if verb == "clear" and value is not None:
+        _emit({"ok": False, "reason": "unexpected_value"})
+        raise typer.Exit(code=2)
+    if verb == "set" and (key is None or value is None):
+        _emit({"ok": False, "reason": "value" if key is not None else "unknown"})
+        raise typer.Exit(code=2)
+    if verb in {"set", "clear"} and key is None:
+        _emit({"ok": False, "reason": "unknown"})
+        raise typer.Exit(code=2)
+    conn = _open_conn(db)
+    try:
+        if verb == "show":
+            _show_setting(conn, key)
+            return
+        assert key is not None
+        result: SettingResult
+        if verb == "set":
+            assert value is not None
+            result = set_inert_override(conn, key, value, _wall_ms(), apply=yes)
+        else:
+            result = clear_inert_override(conn, key, _wall_ms(), apply=yes)
+    except PolicyInvalid as exc:
+        _emit(
+            {
+                "ok": False,
+                "reason": "policy_invalid",
+                "detail": list(exc.reasons),
+                "risk_pct": _plain_decimal(exc.risk_pct),
+                "fee_bps_per_side": _plain_decimal(exc.fee_bps_per_side),
+            }
+        )
+        raise typer.Exit(code=2) from None
+    except ValueError as exc:
+        _emit({"ok": False, "reason": str(exc)})
+        raise typer.Exit(code=2) from None
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    finally:
+        conn.close()
+    if not result.ok or result.key is None or result.value is None:
+        _emit({"ok": False, "reason": result.reason})
+        raise typer.Exit(code=2)
+    if not yes:
+        _emit(
+            {
+                "ok": False,
+                "reason": "confirm_with_yes",
+                "key": result.key,
+                "value": result.value,
+            }
+        )
+        raise typer.Exit(code=2)
+    _emit({"key": result.key, "value": result.value})
+
+
+@quick_account_app.command("clear-unresolved")
+def clear_unresolved_command(
+    attempt_id: Annotated[str, typer.Option("--attempt-id", help="Stuck attempt id.")],
+    confirm: Annotated[str, typer.Option("--confirm", help="Exact confirm string for this attempt.")],
+    db: Annotated[
+        Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
+    ] = None,
+) -> None:
+    """Clear one stuck unresolved attempt. The confirm string must match exactly."""
+    from jarvise_assist.quick_live.ledger import clear_unresolved_attempt
+
+    conn = _open_conn(db)
+    try:
+        result = clear_unresolved_attempt(conn, attempt_id=attempt_id, confirm=confirm, now_ms=_wall_ms())
+    except ValueError as exc:
+        _emit({"ok": False, "reason": str(exc)})
+        raise typer.Exit(code=2) from None
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    finally:
+        conn.close()
+    if not result.ok:
+        _emit({"ok": False, "reason": result.reason})
+        raise typer.Exit(code=2)
+    _emit({"ok": True, "reason": result.reason, "attempt_id": attempt_id})
+
+
+@quick_account_app.command("list-unresolved")
+def list_unresolved_command(
+    db: Annotated[
+        Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
+    ] = None,
+) -> None:
+    """List stuck maybe-sent attempts that have no order ref. No secrets."""
+    from jarvise_assist.quick_live.ledger import list_unresolved_attempts
+
+    conn = _open_conn(db)
+    try:
+        rows = list_unresolved_attempts(conn)
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    finally:
+        conn.close()
+    _emit({"attempts": list(rows)})
+
+
+def build_clear_external_reader(
+    venue: str,
+    conn: sqlite3.Connection,
+    account_fp: str | None = None,
+) -> tuple[Any, str | None]:
+    """``(reader, None)`` or ``(None, reason)``. Nothing here is written.
+
+    Paper, a missing read key, or a PEM that cannot be opened or parsed is
+    ``reader_unavailable``. A read key whose fingerprint is missing or does
+    not match ``assist_quick_account.read_key_fp`` for this venue and account
+    is ``credential_mismatch``. The key material is never printed. Demo uses
+    the same ``BINANCE_API_*`` names as live, and those values have to be
+    keys for the demo host.
+    """
+    name = venue.strip().lower()
+    if name not in {"demo", "live"}:
+        return None, "reader_unavailable"
+    from jarvise_assist.quick_live.probe import _auth_from_env
+
+    try:
+        auth = _auth_from_env(
+            "BINANCE_API_KEY",
+            "BINANCE_API_SECRET",
+            "BINANCE_API_PRIVATE_KEY_PATH",
+        )
+    except (OSError, ValueError):
+        return None, "reader_unavailable"
+    if auth is None:
+        return None, "reader_unavailable"
+    if not _read_key_matches(conn, name, account_fp, auth.api_key):
+        return None, "credential_mismatch"
+    from jarvise_assist.quick_live.reader import QuickLedgerReader
+    from jarvise_assist.quick_live.transport import (
+        DEMO_FAPI_BASE,
+        LIVE_FAPI_BASE,
+        QuickTransport,
+        open_quick_client,
+        require_venue_host,
+        resolve_transport_settings,
+    )
+
+    base = LIVE_FAPI_BASE if name == "live" else DEMO_FAPI_BASE
+    require_venue_host(name, base)
+    client = open_quick_client(resolve_transport_settings(conn))
+    try:
+        transport = QuickTransport(
+            base_url=base,
+            client=client,
+            venue=name,
+            conn=conn,
+            account_fp=account_fp or "quick",
+        )
+        return QuickLedgerReader(transport, auth), None
+    except Exception:
+        client.close()
+        raise
+
+
+def _read_key_matches(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str | None,
+    api_key: str,
+) -> bool:
+    """True when the stored read fingerprint is this key. Same compare as the probe."""
+    if account_fp is None or account_fp.strip() == "":
+        return False
+    from jarvise_assist.quick_live.identity import key_fingerprint
+
+    row = conn.execute(
+        """
+        SELECT read_key_fp FROM assist_quick_account
+        WHERE venue=? AND account_fp=?
+        """,
+        (venue, account_fp.strip()),
+    ).fetchone()
+    if row is None or row["read_key_fp"] is None or str(row["read_key_fp"]) == "":
+        return False
+    return str(row["read_key_fp"]) == key_fingerprint(venue, api_key)
+
+
+def _built_reader(built: Any) -> tuple[Any, str | None]:
+    """Accept the tuple this module returns, or a test double that returns the reader."""
+    if isinstance(built, tuple) and len(built) == 2 and (built[0] is None or built[1] is None):
+        return built
+    if built is None:
+        return None, "reader_unavailable"
+    return built, None
+
+
+@quick_account_app.command("clear-external")
+def clear_external_command(
+    venue: Annotated[str, typer.Option("--venue", help="demo, live, or paper.")],
+    symbol: Annotated[str, typer.Option("--symbol", help="Symbol Quick held.")],
+    confirm: Annotated[str, typer.Option("--confirm", help="Exact confirm string for this symbol.")],
+    account_fp: Annotated[
+        str | None,
+        typer.Option(
+            "--account-fp", help="Account fingerprint. Required when the symbol is on more than one."
+        ),
+    ] = None,
+    db: Annotated[
+        Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
+    ] = None,
+) -> None:
+    """Acknowledge a flat external close. Refuses without a fresh account read."""
+    from jarvise_assist.quick_live.ledger import clear_external_ownership
+    from jarvise_assist.quick_live.transport import QuickReadError
+
+    if venue.strip().lower() == "paper":
+        _emit({"ok": False, "reason": "reader_unavailable"})
+        raise typer.Exit(code=2)
+    conn = _open_conn(db)
+    reader: Any = None
+    try:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT account_fp FROM assist_quick_intent_plan
+            WHERE venue=? AND symbol=?
+            ORDER BY account_fp
+            """,
+            (venue.strip().lower(), symbol.strip().upper()),
+        ).fetchall()
+        accounts = [str(row["account_fp"]) for row in rows]
+        chosen = None if account_fp is None else account_fp.strip()
+        if chosen is not None:
+            if chosen not in accounts:
+                _emit({"ok": False, "reason": "missing"})
+                raise typer.Exit(code=2)
+        elif len(accounts) == 1:
+            chosen = accounts[0]
+        elif len(accounts) == 0:
+            _emit({"ok": False, "reason": "missing"})
+            raise typer.Exit(code=2)
+        else:
+            _emit({"ok": False, "reason": "ambiguous"})
+            raise typer.Exit(code=2)
+        if chosen is None:
+            _emit({"ok": False, "reason": "missing"})
+            raise typer.Exit(code=2)
+        reader, blocked = _built_reader(build_clear_external_reader(venue, conn, chosen))
+        if reader is None:
+            _emit({"ok": False, "reason": blocked or "reader_unavailable"})
+            raise typer.Exit(code=2)
+        try:
+            result = clear_external_ownership(
+                conn,
+                venue=venue,
+                account_fp=chosen,
+                symbol=symbol,
+                confirm=confirm,
+                now_ms=_wall_ms(),
+                reader=reader,
+            )
+        except QuickReadError:
+            _emit({"ok": False, "reason": "reader_io"})
+            raise typer.Exit(code=2) from None
+    except ValueError as exc:
+        _emit({"ok": False, "reason": str(exc)})
+        raise typer.Exit(code=2) from None
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    finally:
+        closer = getattr(reader, "close", None)
+        if closer is not None:
+            closer()
+        conn.close()
+    if not result.ok:
+        _emit({"ok": False, "reason": result.reason})
+        raise typer.Exit(code=2)
+    _emit({"ok": True, "reason": result.reason, "symbol": symbol.strip().upper()})
+
+
+@quick_account_app.command("policy-check")
+def policy_check_command(
+    db: Annotated[
+        Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
+    ] = None,
+) -> None:
+    """Read the Quick risk policy. Writes nothing. Exit 2 when an invariant fails."""
+    conn = open_readonly(db)
+    try:
+        payload = _policy_payload(conn)
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    finally:
+        conn.close()
+    _emit(payload)
+    if not payload["ok"]:
+        raise typer.Exit(code=2)
+
+
+@quick_account_app.command("ledger-copy-check")
+def ledger_copy_check_command(
+    db: Annotated[Path, typer.Option("--db", help="SQLite file opened read-only.")],
+) -> None:
+    """Count Quick ledger-copy rows. Writes nothing. A hint is not D-1 evidence."""
+    conn = open_readonly(db)
+    try:
+        payload = _ledger_copy_payload(conn)
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    finally:
+        conn.close()
+    _emit(payload)
+
+
+def open_readonly(db: Path | None) -> sqlite3.Connection:
+    """Open SQLite with ``mode=ro``. This does not migrate and does not write."""
+    from urllib.parse import quote
+
+    target = db if db is not None else analytics_db_path()
+    uri = "file:" + quote(str(target.resolve()), safe="/") + "?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True)
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+_LEDGER_COPY_TABLES_SQL = """
+SELECT name FROM sqlite_master
+WHERE type='table' AND (name LIKE 'assist_quick_%' OR name = 'assist_exec_log')
+ORDER BY name
+"""
+
+_UNRESOLVED_ATTEMPT_SQL = """
+SELECT COUNT(*) AS n FROM assist_quick_attempt
+WHERE leg != 'cancel'
+  AND state != 'ABORTED'
+  AND (terminal_outcome IS NULL OR terminal_outcome <> 'REJECTED')
+  AND (
+        dispatch_signed_ts_ms IS NOT NULL
+        OR planned_used != 0
+        OR state IN ('SENT', 'ACCEPTED_NOT_TERMINAL', 'UNKNOWN_HELD', 'TERMINAL')
+      )
+  AND NOT EXISTS (
+        SELECT 1 FROM assist_quick_order_ref AS ref
+        WHERE ref.attempt_id = assist_quick_attempt.attempt_id
+      )
+  AND NOT EXISTS (
+        SELECT 1 FROM assist_quick_event AS event
+        WHERE event.attempt_id = assist_quick_attempt.attempt_id
+          AND event.kind = 'owner_clear'
+      )
+"""
+
+
+def _copy_table_allowed(name: str) -> bool:
+    """True only for ``assist_quick_%`` and ``assist_exec_log``. ``partner_*`` is refused."""
+    if name.startswith("partner_"):
+        return False
+    return name.startswith("assist_quick_") or name == "assist_exec_log"
+
+
+def _policy_payload(conn: sqlite3.Connection) -> dict[str, object]:
+    from jarvise_assist.quick_config import get_quick_config
+    from jarvise_assist.quick_live.policy import cap_u, load_policy_settings, validate_invariants
+    from jarvise_assist.quick_live.repo import inert_overrides
+
+    try:
+        config = get_quick_config(conn)
+        overrides = inert_overrides(conn)
+        settings = load_policy_settings(overrides)
+        risk = Decimal(str(config.values["quick_risk_pct"]))
+        fee = Decimal(str(config.values["quick_fee_bps_per_side"]))
+        failed = list(validate_invariants(settings, risk, fee))
+        limit = cap_u(settings, risk)
+    except (sqlite3.Error, KeyError, ValueError):
+        return {
+            "ok": False,
+            "risk_pct": None,
+            "fee_bps_per_side": None,
+            "cap_u": None,
+            "max_concurrent": None,
+            "failed": ["settings_missing"],
+            "repair_hint": "",
+        }
+    hint = ""
+    if failed:
+        hint = (
+            "The seed quick_risk_pct is 1.0. Lower quick_max_concurrent, raise "
+            "quick_day_loss_cap_pct or quick_day_loss_cap_r to at least "
+            "max_concurrent times risk_pct, or set quick_risk_pct to 0.5."
+        )
+    return {
+        "ok": not failed,
+        "risk_pct": _plain_decimal(risk),
+        "fee_bps_per_side": _plain_decimal(fee),
+        "cap_u": None if limit is None else _plain_decimal(limit),
+        "max_concurrent": settings.max_concurrent,
+        "failed": failed,
+        "repair_hint": hint,
+    }
+
+
+def _ledger_copy_payload(conn: sqlite3.Connection) -> dict[str, object]:
+    present = [str(row["name"]) for row in conn.execute(_LEDGER_COPY_TABLES_SQL)]
+    for name in present:
+        if not _copy_table_allowed(name):
+            raise sqlite3.Error("table")
+    have = set(present)
+
+    def count(table: str, sql: str) -> object:
+        if table not in have:
+            return "missing"
+        row = conn.execute(sql).fetchone()
+        return 0 if row is None else int(row[0])
+
+    attempts: object
+    if "assist_quick_attempt" not in have:
+        attempts = "missing"
+    else:
+        attempts = {
+            str(row["state"]): int(row["n"])
+            for row in conn.execute(
+                "SELECT state, COUNT(*) AS n FROM assist_quick_attempt GROUP BY state ORDER BY state"
+            )
+        }
+    return {
+        "ok": True,
+        "note": "a ledger-copy hint is not D-1 evidence",
+        "open_quick_trade": count(
+            "assist_quick_trade",
+            "SELECT COUNT(*) FROM assist_quick_trade WHERE status='open'",
+        ),
+        "open_quick_registration": count(
+            "assist_quick_registration",
+            "SELECT COUNT(*) FROM assist_quick_registration WHERE status='open'",
+        ),
+        "plans": count("assist_quick_intent_plan", "SELECT COUNT(*) FROM assist_quick_intent_plan"),
+        "attempts_by_state": attempts,
+        "fills": count("assist_quick_fill", "SELECT COUNT(*) FROM assist_quick_fill"),
+        "unresolved_attempts": count("assist_quick_attempt", _UNRESOLVED_ATTEMPT_SQL),
+        "exec_log_algo_order": count(
+            "assist_exec_log",
+            "SELECT COUNT(*) FROM assist_exec_log WHERE endpoint LIKE '%algoOrder%'",
+        ),
+    }
+
+
+@quick_account_app.command("clear-algo-child")
+def clear_algo_child_command(
+    attempt_id: Annotated[str, typer.Option("--attempt-id", help="Attempt that lost the child id.")],
+    exchange_id: Annotated[str, typer.Option("--exchange-id", help="Contested child order id.")],
+    confirm: Annotated[str, typer.Option("--confirm", help="Exact confirm string for this child.")],
+    db: Annotated[
+        Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
+    ] = None,
+) -> None:
+    """Clear one permanent algo-child conflict. Does not send or change the ref."""
+    from jarvise_assist.quick_live.ledger import clear_algo_child_conflict
+
+    conn = _open_conn(db)
+    try:
+        result = clear_algo_child_conflict(
+            conn,
+            attempt_id=attempt_id,
+            exchange_id=exchange_id,
+            confirm=confirm,
+            now_ms=_wall_ms(),
+        )
+    except ValueError as exc:
+        _emit({"ok": False, "reason": str(exc)})
+        raise typer.Exit(code=2) from None
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    finally:
+        conn.close()
+    if not result.ok:
+        _emit({"ok": False, "reason": result.reason})
+        raise typer.Exit(code=2)
+    _emit({"ok": True, "reason": result.reason, "attempt_id": attempt_id})
+
+
+def _show_setting(conn: sqlite3.Connection, key: str | None) -> None:
+    stored = inert_overrides(conn)
+    if key is None:
+        rows = [
+            {"key": entry.key, "value": stored.get(entry.key, default_inert_text(entry.key))}
+            for entry in INERT_REGISTRY
+        ]
+        _emit({"settings": rows})
+        return
+    entry = inert_by_name(key)
+    if entry is None:
+        _emit({"ok": False, "reason": "unknown"})
+        raise typer.Exit(code=2)
+    _emit({"key": entry.key, "value": stored.get(entry.key, default_inert_text(entry.key))})
+
+
+def _open_conn(db: Path | None) -> sqlite3.Connection:
+    try:
+        return open_db(db if db is not None else analytics_db_path())
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+
+
+def _run(
+    db: Path | None,
+    yes: bool,
+    write: Callable[[sqlite3.Connection], AccountResult],
+    preview: dict[str, object] | None = None,
+) -> None:
+    if not yes:
+        payload: dict[str, object] = {"ok": False, "reason": "confirm_with_yes"}
+        if preview:
+            payload.update(preview)
+        _emit(payload)
+        raise typer.Exit(code=2)
+    try:
+        conn = open_db(db if db is not None else analytics_db_path())
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    try:
+        try:
+            result = write(conn)
+        except ValueError as exc:
+            _emit({"ok": False, "reason": str(exc)})
+            raise typer.Exit(code=2) from None
+        except sqlite3.Error:
+            _emit({"ok": False, "reason": "db_error"})
+            raise typer.Exit(code=2) from None
+    finally:
+        conn.close()
+    payload = _public_payload(result)
+    _emit(payload)
+    if not result.ok:
+        raise typer.Exit(code=2)
+
+
+def _public_payload(result: AccountResult) -> dict[str, object]:
+    payload: dict[str, object] = {"ok": result.ok, "reason": result.reason}
+    if result.account_fp is not None:
+        payload["account_fp"] = result.account_fp
+    if result.credential_era is not None:
+        payload["credential_era"] = result.credential_era
+    if result.rotation_pending is not None:
+        payload["rotation_pending"] = result.rotation_pending
+    if result.confirmed_by_owner is not None:
+        payload["confirmed_by_owner"] = result.confirmed_by_owner
+    if result.normalised_label is not None:
+        payload["normalised_label"] = result.normalised_label
+    return payload
+
+
+def _plain_decimal(value: Decimal) -> str:
+    """Decimal text with a trailing zero stripped, for the setting command."""
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
+
+
+def _emit(payload: dict[str, object]) -> None:
+    typer.echo(json.dumps(payload, sort_keys=True))
+
+
+def _wall_ms() -> int:
+    return int(time.time() * 1000)

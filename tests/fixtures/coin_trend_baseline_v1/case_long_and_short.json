@@ -1,0 +1,74 @@
+{
+  "id": "long_and_short",
+  "illustrates": [
+    "mutex_ok",
+    "sr_ok"
+  ],
+  "why": "The long and the short are different mutex slots. Both pass, and each receives mutex_ok.",
+  "settings": {},
+  "opens": [],
+  "cards": [
+    {
+      "series": "up_structure",
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "entry": 200,
+      "stop": 180,
+      "leverage": 2,
+      "confidence": 0.7
+    },
+    {
+      "series": "down_structure",
+      "symbol": "BTCUSDT",
+      "side": "short",
+      "entry": 400,
+      "stop": 420,
+      "leverage": 2,
+      "confidence": 0.6
+    }
+  ],
+  "expected": [
+    {
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "codes": [
+        "sr_ok",
+        "mutex_ok"
+      ],
+      "passed": true,
+      "structure": "HH+HL",
+      "ema_slope": "up",
+      "gated_leverage": 2,
+      "score": 64.853307,
+      "confidence": 0.7,
+      "adx": 51.212162,
+      "plus_di": 50.326771,
+      "minus_di": 28.484558,
+      "atr": 5.681929,
+      "sr_level": null,
+      "ema50": 225.5,
+      "gated_stop": 180.0
+    },
+    {
+      "symbol": "BTCUSDT",
+      "side": "short",
+      "codes": [
+        "sr_ok",
+        "mutex_ok"
+      ],
+      "passed": true,
+      "structure": "LH+LL",
+      "ema_slope": "down",
+      "gated_leverage": 2,
+      "score": 60.303521,
+      "confidence": 0.6,
+      "adx": 40.313215,
+      "plus_di": 28.662062,
+      "minus_di": 49.553238,
+      "atr": 5.447323,
+      "sr_level": null,
+      "ema50": 374.5,
+      "gated_stop": 420.0
+    }
+  ]
+}

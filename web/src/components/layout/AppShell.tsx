@@ -4,6 +4,7 @@ import {
   LayoutDashboard,
   LineChart,
   Shield,
+  Users,
   Wallet,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -11,11 +12,12 @@ import { Badge } from "@/components/ui/badge";
 import type { StatusPayload } from "@/lib/api";
 import { killBadge } from "@/lib/killBadge";
 
-const nav = [
+export const appNav = [
   { to: "/", label: "Home", icon: LayoutDashboard, end: true },
   { to: "/paper", label: "Paper", icon: LineChart },
   { to: "/decisions", label: "Decisions", icon: Activity },
   { to: "/exchange", label: "Exchange", icon: Wallet },
+  { to: "/partner", label: "Partner", icon: Users },
   { to: "/ops", label: "Ops", icon: Shield },
 ];
 
@@ -76,7 +78,7 @@ export function AppShell({
           <div className="mt-0.5 text-xs text-[var(--color-muted)] font-mono">Command Dashboard</div>
         </div>
         <nav className="flex flex-1 flex-col gap-1.5 p-3">
-          {nav.map((item) => (
+          {appNav.map((item) => (
             <NavLink
               key={item.to}
               to={item.to}
@@ -190,7 +192,7 @@ export function AppShell({
 
         {/* Mobile Bottom Navigation Bar (< md) */}
         <nav className="fixed bottom-0 left-0 right-0 z-50 flex md:hidden items-center justify-around border-t border-[var(--color-border)] bg-[var(--color-sidebar)]/95 backdrop-blur-lg px-1 py-1 safe-area-bottom shadow-lg">
-          {nav.map((item) => (
+          {appNav.map((item) => (
             <NavLink
               key={item.to}
               to={item.to}

@@ -1,4 +1,17 @@
+import {
+  adminPostHeaders,
+  type AdminClosedRow,
+  type AdminCommandBody,
+  type AdminCommandResult,
+  type AdminDueRow,
+  type AdminKycRow,
+  type AdminOverview,
+  type AdminPartnerSettings,
+  type AdminVerify,
+  type AdminWebCommand,
+} from "@/lib/adminPartner";
 import { errorMessage } from "@/lib/errors";
+import { KILL_CONFIRM_FAILED_TEXT, killRefusalMessage, type KillSwitchPrepare } from "@/lib/killConfirm";
 import type { DashboardFreshness, DashboardRules } from "@/lib/dashboardRules";
 import { dashboardSchema, paperSchema, statusSchema } from "@/lib/schemas";
 
@@ -468,6 +481,38 @@ function requireOk<T extends { ok: boolean; error?: string | null }>(data: T): T
   return data;
 }
 
+/** Dashboard writes share the Ops admin CSRF headers. Origin is set by the browser. */
+function postJson<T>(path: string, body: unknown = {}): Promise<T> {
+  return request<T>(path, {
+    method: "POST",
+    headers: adminPostHeaders(),
+    body: JSON.stringify(body),
+  });
+}
+
+/** Kill-switch refusals carry a Thai `detail` beside the error code. */
+async function postKillJson<T>(path: string, body: unknown): Promise<T> {
+  const headers = new Headers(adminPostHeaders());
+  headers.set("Accept", "application/json");
+  const resp = await fetch(path, {
+    method: "POST",
+    headers,
+    credentials: "include",
+    body: JSON.stringify(body),
+  });
+  const raw = await resp.text();
+  let data: unknown = null;
+  if (raw) {
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      data = null;
+    }
+  }
+  if (!resp.ok) throw new Error(killRefusalMessage(data, raw, resp.status));
+  return data as T;
+}
+
 export const api = {
   dashboard: () => request<DashboardPayload>("/api/dashboard", undefined, dashboardSchema),
   status: () => request<StatusPayload>("/api/status", undefined, statusSchema),
@@ -502,96 +547,61 @@ export const api = {
     request<OhlcvPayload>(`/api/approvals/${encodeURIComponent(id)}/ohlcv`),
   exchange: () => request<ExchangePayload>("/api/exchange"),
   approve: (id: string) =>
-    request<{ ok: boolean; error?: string | null }>("/approvals/approve", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ id }),
-    }).then(requireOk),
+    postJson<{ ok: boolean; error?: string | null }>("/approvals/approve", { id }).then(requireOk),
   reject: (id: string) =>
-    request<{ ok: boolean; error?: string | null }>("/approvals/reject", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ id }),
-    }).then(requireOk),
-  killSwitch: (state: "on" | "off", reason?: string) =>
-    request<{ ok: boolean; kill_switch: boolean }>("/kill-switch", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams(reason ? { state, reason } : { state }),
+    postJson<{ ok: boolean; error?: string | null }>("/approvals/reject", { id }).then(requireOk),
+  killSwitchPrepare: async (state: "on" | "off") => {
+    const data = await postKillJson<KillSwitchPrepare>("/kill-switch/prepare", { state });
+    if (!data || data.ok !== true || typeof data.token !== "string" || data.token.length === 0) {
+      throw new Error(KILL_CONFIRM_FAILED_TEXT);
+    }
+    return data;
+  },
+  killSwitch: (state: "on" | "off", reason: string | undefined, confirmToken: string) =>
+    postKillJson<{ ok: boolean; kill_switch: boolean }>("/kill-switch", {
+      state,
+      confirm_token: confirmToken,
+      ...(reason ? { reason } : {}),
     }),
   setQuietMode: (enabled: boolean) =>
-    request<{ ok: boolean; notify_quiet: boolean }>("/api/notify/quiet", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ enabled: enabled ? "true" : "false" }),
-    }),
-  persistMetrics: () =>
-    request<{ ok: boolean }>("/paper/metrics/persist", { method: "POST" }),
+    postJson<{ ok: boolean; notify_quiet: boolean }>("/api/notify/quiet", { enabled }),
+  persistMetrics: () => postJson<{ ok: boolean }>("/paper/metrics/persist"),
   closePosition: (symbol: string) =>
-    request<{ ok: boolean; error?: string; fills?: unknown[] }>("/paper/close", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ symbol }),
-    }),
+    postJson<{ ok: boolean; error?: string; fills?: unknown[] }>("/paper/close", { symbol }),
   universe: () => request<UniversePayload>("/api/universe"),
   addUniverseSymbol: (symbol: string, assetClass = "crypto") =>
-    request<{
+    postJson<{
       ok: boolean;
       symbol: string;
       universe_id: string;
       active_symbols: string[];
       sync_failed?: SyncIssue[];
-    }>(
-      "/api/universe/add",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({ symbol, asset_class: assetClass }),
-      },
-    ),
+    }>("/api/universe/add", { symbol, asset_class: assetClass }),
   removeUniverseSymbol: (symbol: string) =>
-    request<{ ok: boolean; symbol: string; universe_id: string; active_symbols: string[] }>(
+    postJson<{ ok: boolean; symbol: string; universe_id: string; active_symbols: string[] }>(
       "/api/universe/remove",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({ symbol }),
-      },
+      { symbol },
     ),
   resetUniverse: (preset: "paper_core" | "paper_liquid") =>
-    request<{
+    postJson<{
       ok: boolean;
       preset: string;
       universe_id?: string;
       active_symbols: string[];
       removed?: string[];
       added?: string[];
-    }>(
-      "/api/universe/reset",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({ preset }),
-      },
-    ),
+    }>("/api/universe/reset", { preset }),
   syncUniverse: (symbol?: string) =>
-    request<{
+    postJson<{
       ok: boolean;
       synced_symbols: string[];
       count: number;
       failed?: SyncIssue[];
       warnings?: SyncIssue[];
       timeframe: string;
-    }>(
-      "/api/universe/sync",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams(symbol ? { symbol } : {}),
-      },
-    ),
+    }>("/api/universe/sync", symbol ? { symbol } : {}),
   syncRag: () =>
-    request<{
+    postJson<{
       ok: boolean;
       error?: string;
       status_code?: number;
@@ -600,27 +610,18 @@ export const api = {
       profile?: string;
       notebook_alias?: string;
       at?: string;
-    }>("/api/rag/sync", {
-      method: "POST",
-    }),
+    }>("/api/rag/sync"),
   getAutoDecideConfig: () =>
     request<{ ok: boolean } & AutoDecideConfigPayload>("/api/paper/auto-decide/config"),
   saveAutoDecideConfig: (config: { enabled?: boolean; max_risk_per_trade_pct?: number }) =>
-    request<{ ok: boolean } & AutoDecideConfigPayload>("/api/paper/auto-decide/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(config),
-    }),
+    postJson<{ ok: boolean } & AutoDecideConfigPayload>("/api/paper/auto-decide/config", config),
   runAutoDecide: () =>
-    request<PaperAutoStatus & { ok: boolean; error?: string }>("/api/paper/auto-decide/run", {
-      method: "POST",
-    }),
+    postJson<PaperAutoStatus & { ok: boolean; error?: string }>("/api/paper/auto-decide/run"),
   resetEvGate: (reason: string) =>
-    request<{ ok: boolean; latched: boolean; auto_ev_gate?: EvGateStatus }>("/api/paper/ev-gate/reset", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ confirm: true, reason }),
-    }),
+    postJson<{ ok: boolean; latched: boolean; auto_ev_gate?: EvGateStatus }>(
+      "/api/paper/ev-gate/reset",
+      { confirm: true, reason },
+    ),
   queryDoctrine: (q: string, limit: number = 3) =>
     request<DoctrineQueryResponse>(
       `/api/doctrine/query?${new URLSearchParams({ q, limit: String(limit) }).toString()}`,
@@ -628,34 +629,160 @@ export const api = {
   getRiskCaps: () =>
     request<{ ok: boolean; risk_caps: RiskCapsPayload }>("/api/risk/caps"),
   saveRiskCaps: (caps: Partial<RiskCapsPayload>) =>
-    request<{ ok: boolean; risk_caps: RiskCapsPayload }>("/api/risk/caps", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(caps),
-    }),
-  runPipelineJob: (job: string) =>
-    request<PipelineRunResult>("/api/pipeline/run", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ job }),
-    }),
-  runIngestHealth: () =>
-    request<IngestHealthStatus & { ok: boolean }>("/api/ingest/health/run", {
-      method: "POST",
-    }),
+    postJson<{ ok: boolean; risk_caps: RiskCapsPayload }>("/api/risk/caps", caps),
+  runPipelineJob: (job: string) => postJson<PipelineRunResult>("/api/pipeline/run", { job }),
+  runIngestHealth: () => postJson<IngestHealthStatus & { ok: boolean }>("/api/ingest/health/run"),
   runIngestBackfill: (params: { symbols?: string[]; timeframe?: string; since?: string }) =>
-    request<BackfillPayload>("/api/ingest/backfill", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(params),
-    }),
+    postJson<BackfillPayload>("/api/ingest/backfill", params),
   getObservabilityPreview: () =>
     request<ObservabilityPreviewPayload>("/api/observability/preview"),
   persistObservabilitySnapshot: () =>
-    request<{ ok: boolean; metrics?: unknown }>("/api/observability/persist", {
-      method: "POST",
-    }),
+    postJson<{ ok: boolean; metrics?: unknown }>("/api/observability/persist"),
   getModelRouting: () => request<import("@/types/modelRouting").ModelRoutingMatrix>("/api/openclaw/model-routing"),
+  adminPartnerOverview: () => request<AdminOverview>("/api/admin/partner/overview"),
+  adminPartnerDue: () => request<{ rows: AdminDueRow[] }>("/api/admin/partner/due"),
+  adminPartnerClosed: () => request<{ rows: AdminClosedRow[] }>("/api/admin/partner/closed"),
+  adminPartnerKyc: () => request<{ rows: AdminKycRow[] }>("/api/admin/partner/kyc"),
+  adminPartnerVerify: () => request<AdminVerify>("/api/admin/partner/verify"),
+  partnerOwnerOverview: () => request<PartnerOwnerOverview>("/api/owner/partner"),
+  partnerSetWebApproval: async (
+    partnerId: string,
+    status: "approved" | "rejected",
+    expectedStatus: string,
+  ) => {
+    const resp = await fetch(
+      `/api/owner/partner/web-accounts/${encodeURIComponent(partnerId)}/approval`,
+      {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ status, expected_status: expectedStatus }),
+      },
+    );
+    const text = await resp.text();
+    let data: unknown = {};
+    if (text) {
+      try {
+        data = JSON.parse(text) as unknown;
+      } catch {
+        data = { detail: text };
+      }
+    }
+    if (resp.status === 409) {
+      const detail =
+        data && typeof data === "object" && "detail" in data
+          ? (data as { detail: unknown }).detail
+          : data;
+      const approvalStatus =
+        detail && typeof detail === "object" && "approval_status" in detail
+          ? String((detail as { approval_status: unknown }).approval_status ?? "")
+          : undefined;
+      throw new PartnerApprovalConflictError(
+        approvalStatus ? `สถานะเปลี่ยนแล้วเป็น ${approvalStatus}` : "สถานะเปลี่ยนแล้ว",
+        approvalStatus,
+      );
+    }
+    if (!resp.ok) {
+      throw new Error(errorMessage(text, resp.status));
+    }
+    return data as { ok: boolean; partner_id?: string; approval_status?: string };
+  },
+  partnerSetWebUsername: async (partnerId: string, username: string) => {
+    const resp = await fetch(
+      `/api/owner/partner/web-accounts/${encodeURIComponent(partnerId)}/username`,
+      {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ username }),
+      },
+    );
+    const text = await resp.text();
+    if (!resp.ok) {
+      throw new Error(errorMessage(text, resp.status));
+    }
+    return JSON.parse(text) as {
+      ok: boolean;
+      partner_id?: string;
+      username?: string;
+      change_count?: number;
+    };
+  },
+  adminPartnerSettings: () => request<AdminPartnerSettings>("/api/admin/partner/settings"),
+  adminPartnerCommands: () => request<{ rows: AdminWebCommand[] }>("/api/admin/partner/commands?limit=50"),
+  adminPartnerCommand: (body: AdminCommandBody) =>
+    request<AdminCommandResult>("/api/admin/partner/command", {
+      method: "POST",
+      headers: adminPostHeaders(),
+      body: JSON.stringify(body),
+    }),
+  adminPartnerResend: (requestId: string) =>
+    request<AdminCommandResult>(`/api/admin/partner/due/${encodeURIComponent(requestId)}/resend`, {
+      method: "POST",
+      headers: adminPostHeaders(),
+      body: "{}",
+    }),
+};
+
+export class PartnerApprovalConflictError extends Error {
+  readonly approvalStatus?: string;
+
+  constructor(message: string, approvalStatus?: string) {
+    super(message);
+    this.name = "PartnerApprovalConflictError";
+    this.approvalStatus = approvalStatus;
+  }
+}
+
+export type PartnerWebAccount = {
+  partner_id: string;
+  display_name: string;
+  email: string | null;
+  has_line: boolean;
+  has_google: boolean;
+  approval_status: string;
+  created_at_ms: number;
+  ledger_name: string | null;
+  username_change_count?: number;
+  username_set_at_ms?: number | null;
+};
+
+export type PartnerOwnerOverview = {
+  ok: boolean;
+  note_th?: string;
+  web_accounts: PartnerWebAccount[];
+  portfolio: {
+    active_count: number;
+    closed_count: number;
+    active: Array<{
+      partner_id: string;
+      name: string;
+      is_admin: boolean;
+      units_e8: number;
+      cost_usdt: string;
+      telegram_bound: boolean;
+    }>;
+  };
+  pending_requests: Array<{
+    request_id: string;
+    partner_id: string;
+    partner_name: string;
+    kind: string;
+    created_at_ms: number;
+    expires_at_ms: number;
+    confirm_on: string;
+  }>;
+  kyc: Array<{
+    partner_id: string;
+    name: string;
+    is_admin: boolean;
+    status: string;
+    state: string;
+    bank_code?: string;
+    account_last4?: string;
+  }>;
+  ledger: { ok: boolean; mismatch_count: number };
+  at_ms: number;
 };
 
 export type RiskCapsPayload = {

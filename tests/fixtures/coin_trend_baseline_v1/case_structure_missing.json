@@ -1,0 +1,43 @@
+{
+  "id": "structure_missing",
+  "illustrates": [
+    "structure_missing"
+  ],
+  "why": "A straight rise has no confirmed swing, so structure is missing. ADX is a trend and DI agrees with the long.",
+  "settings": {},
+  "opens": [],
+  "cards": [
+    {
+      "series": "strong_up",
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "entry": 200,
+      "stop": 180,
+      "leverage": 2,
+      "confidence": 0.8
+    }
+  ],
+  "expected": [
+    {
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "codes": [
+        "structure_missing",
+        "sr_ok"
+      ],
+      "passed": false,
+      "structure": "missing",
+      "ema_slope": "up",
+      "gated_leverage": 2,
+      "score": 65.0,
+      "confidence": 0.8,
+      "adx": 100.0,
+      "plus_di": 50.0,
+      "minus_di": 0.0,
+      "atr": 2.0,
+      "sr_level": null,
+      "ema50": 225.5,
+      "gated_stop": 180.0
+    }
+  ]
+}

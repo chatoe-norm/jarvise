@@ -1,0 +1,42 @@
+{
+  "id": "bad_side",
+  "illustrates": [
+    "bad_side"
+  ],
+  "why": "Side flat is neither long nor short.",
+  "settings": {},
+  "opens": [],
+  "cards": [
+    {
+      "series": "flat_low_adx",
+      "symbol": "BTCUSDT",
+      "side": "flat",
+      "entry": 100,
+      "stop": 98,
+      "leverage": 2,
+      "confidence": 0.8
+    }
+  ],
+  "expected": [
+    {
+      "symbol": "BTCUSDT",
+      "side": "flat",
+      "codes": [
+        "bad_side"
+      ],
+      "passed": false,
+      "structure": "missing",
+      "ema_slope": "flat",
+      "gated_leverage": 2,
+      "score": 0.0,
+      "confidence": 0.8,
+      "adx": null,
+      "plus_di": null,
+      "minus_di": null,
+      "atr": null,
+      "sr_level": null,
+      "ema50": 100.0,
+      "gated_stop": 98.0
+    }
+  ]
+}

@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from jarvise_assist.sizing import SAME_IDEA_MS, SizedSignal
+from jarvise_assist.venue_window import acting_venue, tag_main_row, watch_row_id
+
+logger = logging.getLogger(__name__)
 
 _UNSET: object = object()
 
@@ -907,36 +912,93 @@ def find_linkable_signal(
     return dict(row) if row is not None else None
 
 
-def upsert_watch_position(conn: Any, row: dict[str, Any]) -> None:
-    conn.execute(
-        """
-        INSERT INTO assist_watch_position (
-            symbol, position_side, side, entry, qty, in_universe, signal_id,
-            initial_stop, initial_stop_source, entry_time_ms, no_stop_latched,
-            last_seen_ms, closed_at_ms
-        ) VALUES (
-            :symbol, :position_side, :side, :entry, :qty, :in_universe, :signal_id,
-            :initial_stop, :initial_stop_source, :entry_time_ms, :no_stop_latched,
-            :last_seen_ms, :closed_at_ms
-        )
-        ON CONFLICT(symbol, position_side) DO UPDATE SET
-            side=excluded.side,
-            entry=excluded.entry,
-            qty=excluded.qty,
-            in_universe=excluded.in_universe,
-            signal_id=COALESCE(assist_watch_position.signal_id, excluded.signal_id),
-            initial_stop=COALESCE(assist_watch_position.initial_stop, excluded.initial_stop),
-            initial_stop_source=COALESCE(
-                assist_watch_position.initial_stop_source, excluded.initial_stop_source
-            ),
-            entry_time_ms=COALESCE(assist_watch_position.entry_time_ms, excluded.entry_time_ms),
-            no_stop_latched=excluded.no_stop_latched,
-            last_seen_ms=excluded.last_seen_ms,
-            closed_at_ms=excluded.closed_at_ms
-        """,
-        row,
-    )
+def _stamp_inserted_main_row(conn: Any, *, kind: str, row_id: str, now_ms: int) -> None:
+    """Tag a row this call inserted.
+
+    A failure while the acting venue is not live refuses the insert. An untagged
+    row means legacy live, which would be the wrong scope on testnet. On live,
+    the row stays untagged and only the exception class is logged.
+    """
+    try:
+        tag_main_row(conn, kind=kind, row_id=row_id, now_ms=now_ms)
+    except Exception as exc:  # noqa: BLE001 — tag or era failure must not look like legacy live
+        if acting_venue() != "live":
+            raise
+        logger.warning("venue-window tag write failed: %s", type(exc).__name__)
+
+
+def _commit_inserted_main_row(
+    conn: Any,
+    write: Callable[[], None],
+    *,
+    tag: bool,
+    kind: str,
+    row_id: str,
+    now_ms: int,
+) -> None:
+    """Commit ``write``. A refused tag rolls the insert back with it."""
+    conn.execute("SAVEPOINT jarvise_main_tag")
+    try:
+        write()
+        if tag:
+            _stamp_inserted_main_row(conn, kind=kind, row_id=row_id, now_ms=now_ms)
+        conn.execute("RELEASE SAVEPOINT jarvise_main_tag")
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT jarvise_main_tag")
+        conn.execute("RELEASE SAVEPOINT jarvise_main_tag")
+        raise
     conn.commit()
+
+
+def upsert_watch_position(conn: Any, row: dict[str, Any]) -> None:
+    symbol = row["symbol"]
+    position_side = row["position_side"]
+    existed = (
+        conn.execute(
+            "SELECT 1 FROM assist_watch_position WHERE symbol = ? AND position_side = ?",
+            (symbol, position_side),
+        ).fetchone()
+        is not None
+    )
+
+    def _write() -> None:
+        conn.execute(
+            """
+            INSERT INTO assist_watch_position (
+                symbol, position_side, side, entry, qty, in_universe, signal_id,
+                initial_stop, initial_stop_source, entry_time_ms, no_stop_latched,
+                last_seen_ms, closed_at_ms
+            ) VALUES (
+                :symbol, :position_side, :side, :entry, :qty, :in_universe, :signal_id,
+                :initial_stop, :initial_stop_source, :entry_time_ms, :no_stop_latched,
+                :last_seen_ms, :closed_at_ms
+            )
+            ON CONFLICT(symbol, position_side) DO UPDATE SET
+                side=excluded.side,
+                entry=excluded.entry,
+                qty=excluded.qty,
+                in_universe=excluded.in_universe,
+                signal_id=COALESCE(assist_watch_position.signal_id, excluded.signal_id),
+                initial_stop=COALESCE(assist_watch_position.initial_stop, excluded.initial_stop),
+                initial_stop_source=COALESCE(
+                    assist_watch_position.initial_stop_source, excluded.initial_stop_source
+                ),
+                entry_time_ms=COALESCE(assist_watch_position.entry_time_ms, excluded.entry_time_ms),
+                no_stop_latched=excluded.no_stop_latched,
+                last_seen_ms=excluded.last_seen_ms,
+                closed_at_ms=excluded.closed_at_ms
+            """,
+            row,
+        )
+
+    _commit_inserted_main_row(
+        conn,
+        _write,
+        tag=not existed,
+        kind="watch_position",
+        row_id=watch_row_id(str(symbol), str(position_side)),
+        now_ms=int(row.get("last_seen_ms") or 0),
+    )
 
 
 def get_watch_position(conn: Any, symbol: str, position_side: str) -> dict[str, Any] | None:
@@ -962,6 +1024,13 @@ def reset_watch_position(conn: Any, symbol: str, position_side: str) -> None:
     """
     key = (symbol.upper(), position_side.upper())
     conn.execute("DELETE FROM assist_watch_position WHERE symbol=? AND position_side=?", key)
+    conn.execute(
+        """
+        DELETE FROM assist_main_venue_tag
+        WHERE row_kind = 'watch_position' AND row_id = ?
+        """,
+        (watch_row_id(key[0], key[1]),),
+    )
     conn.execute(
         """
         UPDATE assist_watch_advice SET status='dropped'
@@ -1288,25 +1357,35 @@ def insert_exec_intent(
     telegram_message_id: int | None = None,
 ) -> str:
     intent_id = f"aei_{uuid.uuid4().hex[:16]}"
-    conn.execute(
-        """
-        INSERT INTO assist_exec_intent (
-            id, kind, symbol, side, preview_json, created_at_ms, expires_at_ms,
-            status, result_text, telegram_message_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'preview', NULL, ?)
-        """,
-        (
-            intent_id,
-            kind,
-            symbol.upper(),
-            side.lower(),
-            json.dumps(preview, separators=(",", ":"), default=str),
-            int(created_at_ms),
-            int(expires_at_ms),
-            telegram_message_id,
-        ),
+
+    def _write() -> None:
+        conn.execute(
+            """
+            INSERT INTO assist_exec_intent (
+                id, kind, symbol, side, preview_json, created_at_ms, expires_at_ms,
+                status, result_text, telegram_message_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'preview', NULL, ?)
+            """,
+            (
+                intent_id,
+                kind,
+                symbol.upper(),
+                side.lower(),
+                json.dumps(preview, separators=(",", ":"), default=str),
+                int(created_at_ms),
+                int(expires_at_ms),
+                telegram_message_id,
+            ),
+        )
+
+    _commit_inserted_main_row(
+        conn,
+        _write,
+        tag=True,
+        kind="exec_intent",
+        row_id=intent_id,
+        now_ms=int(created_at_ms),
     )
-    conn.commit()
     return intent_id
 
 

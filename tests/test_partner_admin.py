@@ -1474,3 +1474,52 @@ def test_p_dep_refuses_before_the_wallet_when_kyc_is_missing(
     assert any("p kyc Bob set" in text for text in sent)
     assert "p kyc" in pa.HELP_TEXT
     conn.close()
+
+
+def test_typed_help_and_add_stay_byte_identical(tmp_path: Path, monkeypatch: Any, env_chat: None) -> None:
+    """Dispatch split must not change typed Telegram bytes."""
+    conn = open_db(tmp_path / "bytes.db")
+    client = _do_init(conn, monkeypatch)
+    sent, send = _send_capture()
+    help_out = pa.handle_partner_text(
+        conn,
+        "p help",
+        message=_owner_msg(text="p help"),
+        send=send,
+        futures=client,
+        now_ms=NOW + 5,
+    )
+    assert help_out == {"ok": True, "cmd": "help"}
+    assert sent == [{"text": pa.HELP_TEXT, "reply_markup": None, "message_id": 1}]
+
+    sent_add, send_add = _send_capture()
+    add_out = pa.handle_partner_text(
+        conn,
+        "p add Bob",
+        message=_owner_msg(text="p add Bob"),
+        send=send_add,
+        futures=client,
+        now_ms=NOW + 6,
+    )
+    assert add_out["ok"] is True
+    assert sent_add[0]["text"] == "เพิ่ม Bob แล้ว · ค่าธรรมเนียม 50% · ยังไม่มีเงิน"
+    before = _n_partners(conn)
+    sent_gate, send_gate = _send_capture()
+    refused = pa.handle_partner_text(
+        conn,
+        "p add Zoe",
+        message=_owner_msg(text="p add Zoe", chat_id=7, from_id=7),
+        send=send_gate,
+        futures=client,
+        now_ms=NOW + 7,
+    )
+    assert refused == {"ok": False, "refused": "not_private"}
+    assert sent_gate[0]["text"] == pa._GATE_MSG
+    assert _n_partners(conn) == before
+    assert pa._init_buttons()["inline_keyboard"][0][0]["callback_data"] == "pa:iy"
+    assert pa._deposit_buttons("pr_" + "ab" * 8)["inline_keyboard"][0][0]["callback_data"].startswith(
+        "pa:dy:"
+    )
+    assert pa._owner_buttons("a" * 32)["inline_keyboard"][0][0]["callback_data"] == "pa:oy:" + "a" * 32
+    assert pa._paid_button("pr_" + "cd" * 8)["inline_keyboard"][0][0]["callback_data"].startswith("pa:pd:")
+    conn.close()

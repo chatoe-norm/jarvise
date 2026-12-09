@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
@@ -57,7 +58,11 @@ from jarvise_assist.messages import (
 )
 from jarvise_assist.pause import evaluate_day_loss_pause, evaluate_pause, maybe_auto_resume
 from jarvise_assist.quick import sync_quick_trades
-from jarvise_assist.quick_cutoff import maybe_send_cutoff_alerts
+from jarvise_assist.quick_live.main_sweep import (
+    QuickSweepReadError,
+    quick_sweep_exempt_ids,
+    quick_sweep_exemption_on,
+)
 from jarvise_assist.quick_tags import quick_symbols
 from jarvise_assist.real_trades import refresh_incomplete_income
 from jarvise_assist.signals import (
@@ -97,6 +102,7 @@ from jarvise_assist.trail_advice import (
     loss_side_risk,
     post_entry_extremes,
 )
+from jarvise_assist.venue_window import row_in_scope, watch_row_id
 from jarvise_ingest.db import load_candles_in_range, load_latest_analysis
 from jarvise_notify.telegram import send_message
 
@@ -173,7 +179,7 @@ def _cleanup_flat_symbol_leftovers(
         jv_failed = False
         if also_cancel_jv:
             # Flat check before jv- DELETE (Quick closes come from fills, not
-            # this tick's open_keys). Keep cancel_jv_orders_for_symbol unchanged.
+            # this tick's open_keys). quick_sweep exempt ids are read after the list.
             try:
                 still_open = trade.position_risk(symbol=symbol)
             except Exception:  # noqa: BLE001 — never treat a failed read as flat
@@ -185,14 +191,34 @@ def _cleanup_flat_symbol_leftovers(
             elif still_open:
                 logger.info("watch jv- skip %s: position still open", symbol)
             else:
+                # Exempt ids are read after the exchange list, inside the cancel helper.
+                def _load_flat() -> frozenset[str]:
+                    try:
+                        return quick_sweep_exempt_ids(conn, symbol=symbol)
+                    except QuickSweepReadError as exc:
+                        logger.warning("watch jv- cancel failed for %s: %s", symbol, exc.cause_type)
+                        raise
+
                 try:
-                    jv_ids, jv_ok = cancel_jv_orders_for_symbol(trade, symbol)
-                    if not jv_ok:
-                        jv_failed = True
-                except Exception:  # noqa: BLE001
-                    logger.exception("watch jv- cancel failed for %s", symbol)
+                    active = quick_sweep_exemption_on(conn)
+                except QuickSweepReadError as exc:
+                    logger.warning("watch jv- cancel failed for %s: %s", symbol, exc.cause_type)
                     jv_ids = []
                     jv_failed = True
+                else:
+                    try:
+                        if active:
+                            jv_ids, jv_ok = cancel_jv_orders_for_symbol(
+                                trade, symbol, skip_client_ids=_load_flat
+                            )
+                        else:
+                            jv_ids, jv_ok = cancel_jv_orders_for_symbol(trade, symbol)
+                        if not jv_ok:
+                            jv_failed = True
+                    except Exception:  # noqa: BLE001
+                        logger.exception("watch jv- cancel failed for %s", symbol)
+                        jv_ids = []
+                        jv_failed = True
         owner_cancelled: list[str] = []
         already_gone: list[str] = []
         leftover: list[dict[str, Any]] = []
@@ -586,6 +612,8 @@ def _process_universe_position(
     now_ms: int,
     send: SendFn,
     actions: list[dict[str, Any]],
+    coverage_out: dict[str, str] | None = None,
+    ticks_out: dict[str, Decimal] | None = None,
 ) -> None:
     stored = _ensure_watch_row(conn, pos, now_ms=now_ms, in_universe=True)
     stored = _link_or_freeze_stop(conn, pos, stored, now_ms=now_ms)
@@ -619,6 +647,8 @@ def _process_universe_position(
     try:
         tick = client.symbol_filters(pos.symbol).tick_size
         warn_tick: Decimal | None = tick
+        if ticks_out is not None:
+            ticks_out[pos.symbol] = tick
     except Exception:  # noqa: BLE001
         tick = Decimal("0.01")
         warn_tick = None
@@ -630,6 +660,8 @@ def _process_universe_position(
         position_qty=pos.qty,
         step_size=step,
     )
+    if coverage_out is not None:
+        coverage_out[pos.symbol] = coverage
     protective = find_protective_stop(
         orders,
         symbol=pos.symbol,
@@ -1365,7 +1397,7 @@ def flush_held_watch_advice(
             if send(text):
                 mark_watch_advice_sent(conn, str(row["id"]), sent_at_ms=now_ms_value)
                 sent.append(str(row["id"]))
-                # No 🛡 button on the 07:30 card. Record that the stop was left for the app.
+                # No 🛡 button on the 08:20 card. Record that the stop was left for the app.
                 card_id = log_card(
                     conn,
                     symbol=pos.symbol,
@@ -1399,25 +1431,6 @@ def flush_held_watch_advice(
                     card_id=card_id,
                 )
     return {"sent": sent, "dropped": dropped}
-
-
-def _emit_quick_cutoff(
-    conn: Any,
-    *,
-    now_ms: int,
-    send: SendFn,
-    sync_ok: bool,
-) -> dict[str, int]:
-    try:
-        return maybe_send_cutoff_alerts(conn, now_ms=now_ms, send=send, sync_ok=sync_ok)
-    except Exception:  # noqa: BLE001
-        logger.exception("assist quick cutoff failed")
-        return {}
-
-
-def _merge_quick_cutoff(payload: dict[str, Any], counts: dict[str, int]) -> None:
-    if counts:
-        payload["quick_cutoff"] = counts
 
 
 # assist_exec_log step marking that intent-scoped jv- leftover cleanup ran.
@@ -1516,11 +1529,17 @@ def _cleanup_exec_linked_quick_jv(
             (eid, QUICK_JV_CLEANUP_STEP),
         ).fetchone():
             continue
+        if not row_in_scope(conn, kind="exec_intent", row_id=eid):
+            logger.info("venue-window skip watch cleanup intent_id=%s", eid)
+            continue
         seen_intents.add(eid)
         exec_closed.append(r)
     for r in _pending_exec_linked_quick_cleanup(conn, now_ms_value=int(now_ms)):
         eid = str(r.get("exec_intent_id") or "")
         if not eid or eid in seen_intents:
+            continue
+        if not row_in_scope(conn, kind="exec_intent", row_id=eid):
+            logger.info("venue-window skip watch cleanup intent_id=%s", eid)
             continue
         seen_intents.add(eid)
         exec_closed.append(r)
@@ -1580,31 +1599,78 @@ def run_assist_watch(
     """Poll open futures positions and emit no-stop / move / exit advice."""
     ts = int(now_ms_value if now_ms_value is not None else now_ms())
     send_fn = send or _default_send
+    watched: dict[str, Any] = {
+        "ready": False,
+        "positions": (),
+        "orders": (),
+        "coverage": {},
+        "ticks": {},
+    }
     try:
-        settings = ensure_settings(conn)
-    except Exception:
-        # Settings are required; emit degraded cutoff (Binance never reached) then re-raise.
-        _emit_quick_cutoff(conn, now_ms=ts, send=send_fn, sync_ok=False)
-        raise
+        return _run_assist_watch_body(
+            conn,
+            futures=futures,
+            now_ms_value=ts,
+            send=send_fn,
+            watched=watched,
+        )
+    finally:
+        try:
+            from jarvise_assist.account_shadow import observe_account_shadow
+
+            raw_fetched = watched.get("fetched_ms")
+            raw_positions_fetched = watched.get("positions_fetched_ms")
+            observe_account_shadow(
+                conn,
+                now_ms=ts,
+                fetched_ms=(
+                    raw_fetched
+                    if isinstance(raw_fetched, int) and not isinstance(raw_fetched, bool)
+                    else None
+                ),
+                positions_fetched_ms=(
+                    raw_positions_fetched
+                    if isinstance(raw_positions_fetched, int) and not isinstance(raw_positions_fetched, bool)
+                    else None
+                ),
+                positions=watched["positions"],
+                orders=watched["orders"],
+                coverage_by_symbol=watched["coverage"],
+                watch_ready=bool(watched["ready"]),
+                send=send_fn,
+                tick_size_by_symbol=watched["ticks"],
+                snapshot_now_ms=lambda: int(time.time() * 1000),
+            )
+        except Exception:
+            logger.warning("account_shadow reason=shadow_failed")
+
+
+def _run_assist_watch_body(
+    conn: Any,
+    *,
+    futures: BinanceFuturesClient | None = None,
+    now_ms_value: int | None = None,
+    send: SendFn | None = None,
+    watched: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Watch body. The shadow pass runs after this returns."""
+    ts = int(now_ms_value if now_ms_value is not None else now_ms())
+    send_fn = send or _default_send
+    settings = ensure_settings(conn)
     assist_enabled = bool(settings["enabled"])
     # Off = no new signals / no pause auto-resume; protective watch still runs.
     if assist_enabled:
         try:
             maybe_auto_resume(conn, now_ms=ts, send=send_fn)
-        except Exception:  # noqa: BLE001 — resume must not skip cutoff or protective watch
+        except Exception:  # noqa: BLE001 — resume must not skip protective watch
             logger.exception("assist maybe_auto_resume failed")
     else:
         _log_decision(decision="watch_only", reason="assist_disabled")
 
-    try:
-        client = futures if futures is not None else build_futures_client()
-    except Exception:
-        _emit_quick_cutoff(conn, now_ms=ts, send=send_fn, sync_ok=False)
-        raise
+    client = futures if futures is not None else build_futures_client()
 
     if client is None:
-        cutoff = _emit_quick_cutoff(conn, now_ms=ts, send=send_fn, sync_ok=False)
-        out = _strip_secrets(
+        return _strip_secrets(
             {
                 "ok": False,
                 "error": "no_binance_auth",
@@ -1613,46 +1679,39 @@ def run_assist_watch(
                 "assist_enabled": assist_enabled,
             }
         )
-        _merge_quick_cutoff(out, cutoff)
-        return out
 
     try:
         client.assert_key_safe()
     except FuturesKeyUnsafeError as exc:
-        cutoff = _emit_quick_cutoff(conn, now_ms=ts, send=send_fn, sync_ok=False)
-        out = _strip_secrets(_alert_key_unsafe(conn, send=send_fn, detail=str(exc), now=ts))
-        _merge_quick_cutoff(out, cutoff)
-        return out
-    except Exception:
-        cutoff = _emit_quick_cutoff(conn, now_ms=ts, send=send_fn, sync_ok=False)
-        raise
+        return _strip_secrets(_alert_key_unsafe(conn, send=send_fn, detail=str(exc), now=ts))
 
     try:
         client.usdt_wallet_balance()
         positions = client.position_risk()
+        if watched is not None:
+            watched["positions_fetched_ms"] = now_ms()
         try:
             orders = client.all_open_orders()
         except AttributeError:
             orders = [*client.open_orders(), *client.open_algo_orders()]
+        if watched is not None:
+            watched["fetched_ms"] = now_ms()
         recovered = _handle_futures_ok(conn, send=send_fn)
     except FuturesPermissionError as exc:
-        cutoff = _emit_quick_cutoff(conn, now_ms=ts, send=send_fn, sync_ok=False)
-        out = _strip_secrets(_alert_permission(conn, send=send_fn, detail=str(exc), now=ts))
-        _merge_quick_cutoff(out, cutoff)
-        return out
+        return _strip_secrets(_alert_permission(conn, send=send_fn, detail=str(exc), now=ts))
     except Exception as exc:  # noqa: BLE001
-        cutoff = _emit_quick_cutoff(conn, now_ms=ts, send=send_fn, sync_ok=False)
-        out = _strip_secrets(_handle_futures_down(conn, now=ts, send=send_fn, error=type(exc).__name__))
-        _merge_quick_cutoff(out, cutoff)
-        return out
+        return _strip_secrets(_handle_futures_down(conn, now=ts, send=send_fn, error=type(exc).__name__))
+
+    if watched is not None:
+        watched["ready"] = True
+        watched["positions"] = tuple(positions)
+        watched["orders"] = tuple(orders)
 
     quick_info: dict[str, Any] = {}
-    quick_sync_ok = True
     try:
         quick_info = sync_quick_trades(conn, client, now_ms=ts, send=send_fn) or {}
     except Exception:  # noqa: BLE001 — quick sync must not stop advice, journal, or pauses
         logger.exception("assist quick sync failed")
-        quick_sync_ok = False
     # A1: jv- leftover cleanup for exec-linked Quick closes (independent of CANCEL_OWNER).
     try:
         _cleanup_exec_linked_quick_jv(
@@ -1663,7 +1722,6 @@ def run_assist_watch(
         )
     except Exception:  # noqa: BLE001
         logger.exception("exec-linked quick jv- cleanup failed")
-    cutoff_after_sync = _emit_quick_cutoff(conn, now_ms=ts, send=send_fn, sync_ok=quick_sync_ok)
     quick = quick_symbols(conn)
 
     # Pause may engage here; watch still emits advice for open positions.
@@ -1693,6 +1751,8 @@ def run_assist_watch(
             now_ms=ts,
             send=send_fn,
             actions=actions,
+            coverage_out=None if watched is None else watched["coverage"],
+            ticks_out=None if watched is None else watched["ticks"],
         )
     closed = mark_watch_positions_closed(conn, open_keys=open_keys, now_ms=ts)
     orphan_cancelled: list[dict[str, str]] = []
@@ -1704,12 +1764,37 @@ def run_assist_watch(
         if need_trade:
             trade, _auth_reason = build_trade_client()
         if trade is not None:
+
+            def _orphan_source(symbol: str) -> Callable[[], frozenset[str]]:
+                def _load() -> frozenset[str]:
+                    try:
+                        return quick_sweep_exempt_ids(conn, symbol=symbol)
+                    except QuickSweepReadError as exc:
+                        logger.warning("orphan jv- cancel failed for %s: %s", symbol, exc.cause_type)
+                        raise
+
+                return _load
+
             for sym, ps in closed:
+                if not row_in_scope(conn, kind="watch_position", row_id=watch_row_id(sym, ps)):
+                    logger.info("venue-window skip watch cleanup %s %s", sym, ps)
+                    continue
+                ids: list[str] = []
                 try:
-                    ids, _ok = cancel_jv_orders_for_symbol(trade, sym)
-                except Exception:  # noqa: BLE001
-                    logger.exception("orphan jv- cancel failed for %s", sym)
-                    ids = []
+                    active = quick_sweep_exemption_on(conn)
+                except QuickSweepReadError as exc:
+                    logger.warning("orphan jv- cancel failed for %s: %s", sym, exc.cause_type)
+                else:
+                    try:
+                        if active:
+                            ids, _ok = cancel_jv_orders_for_symbol(
+                                trade, sym, skip_client_ids=_orphan_source(sym)
+                            )
+                        else:
+                            ids, _ok = cancel_jv_orders_for_symbol(trade, sym)
+                    except Exception:  # noqa: BLE001
+                        logger.exception("orphan jv- cancel failed for %s", sym)
+                        ids = []
                 for algo_id in ids:
                     orphan_cancelled.append({"symbol": sym, "algo_id": algo_id})
                 if assist_cancel_owner_enabled():
@@ -1758,6 +1843,9 @@ def run_assist_watch(
                         qside = str(qrow.get("side") or "") or None
                         q_anchor = qrow.get("closed_at_ms")
                         if not qsym:
+                            continue
+                        if not row_in_scope(conn, kind="watch_position", row_id=watch_row_id(qsym, "BOTH")):
+                            logger.info("venue-window skip watch cleanup %s BOTH", qsym)
                             continue
                         if qsym in open_syms:
                             logger.info(
@@ -1854,5 +1942,4 @@ def run_assist_watch(
     }
     if quick_info:
         result["quick"] = quick_info
-    _merge_quick_cutoff(result, cutoff_after_sync)
     return _strip_secrets(result)

@@ -1,0 +1,284 @@
+# Quick live execution: ops runbook (skeleton)
+
+Date: 2026-12-04
+
+Status: Skeleton / draft, aligned with plan v6.1 (final). This document changes no flags and no behaviour. `JARVISE_QUICK_EXECUTE` stays off. Only Chana flips any flag, and never a VPS `.env` change without Chana's OK. `JARVISE_LIVE_TRADING` stays off.
+
+Design spec: [docs/superpowers/specs/2026-12-04-quick-live-execution-design.md](../superpowers/specs/2026-12-04-quick-live-execution-design.md).
+
+This page is the PR-9 skeleton from that spec §9, §4.2 and §13d. It is not an approval to open a testnet window, swap a key, enable limits, or enable Quick.
+
+The spec body is the final plan v6.1. The two round-6 text items are closed in that spec: (1) the §8d cap test matches the all-in `proposed_U`; (2) restore is a separate per-symbol task, and the pass never waits on a restore. M-1, M-2 and M-3 are approved (M-1 on 2026-12-07 as option A; M-2 on 2026-12-07 12:22 with design decisions D1–D5, and the Redis unreadability rule as option A on 2026-12-07 13:11; M-3 on 2026-12-07 18:07 with design decisions D0–D10, default `observe`). M-4 still needs Chana's approval. Do not run a stage below, and do not treat this skeleton as approval to open a window, swap a key, or flip a flag. See [Open items pending v6 / Chana approval](../superpowers/specs/2026-12-04-quick-live-execution-design.md#open-items-pending-v6--chana-approval).
+
+## Safety
+
+- Never print `.env` values, API keys, private keys, or PEM contents. An `.env` backup is recorded by path only.
+- The key swap and the key restore are owner-only steps. Compare fingerprints and key ids only. A mismatch aborts and keeps Main blocked.
+- `check-key` output used here is the fingerprint and the withdraw/trade permission flags. Do not paste secrets from that output into chat, tickets, or this file.
+- This runbook does not authorise a live order, a withdraw, or a transfer.
+
+## Limits stay disabled
+
+`quick_entry_types` default is **`market`**. Limit entries (GTD and GTX) stay off in both testnet options (a) and (b) until L-1, L-2 and L-3 all hold, each with recorded evidence (spec §3.4). Enabling limits is a settings change after that evidence, not a step in this skeleton.
+
+## Proposals that touch Main
+
+Copied from spec §13d (plan v6.1 final). M-1 was approved by Chana on 2026-12-07 as option A (read-only skip, no lease) and is the `quick_main_sweep_exempt` setting below. M-2 was approved by Chana on 2026-12-07 12:22 (D1–D5; Redis unreadability is option A, 2026-12-07 13:11) and is the venue-window gate below. M-3 was approved by Chana on 2026-12-07 18:07 (D0–D10) and is the shared-admission gate below. The shipped default stays `observe`. M-4 is not assumed approved. Safest default if that item is not approved:
+
+| # | Proposal | Safest default if not approved |
+|---|---|---|
+| M-1 | Exempt Quick-owned ids from the Main `jv-` sweeps (`watch.py:190`, `watch.py:1784`, `execute.py:1430` `_orphan_cancel_after_close`, `execute.py:2885` pre-market). PR-2e. | Main unchanged; **limit entries stay disabled** (market-only). |
+| M-2 | Window gate in the shared trade client (`venue_window` = `freeze_new` / `blocked`), covering futures and the spot `resolve_trade_auth` path. PR-2c. Approved 2026-12-07. | Gate is shipped. Option (a) still cannot run until the other preconditions below are done. |
+| M-3 | Shared admission for Main new entries and Quick headroom. Approved 2026-12-07 18:07 (D0–D10). Default `observe`: Main entry confirms stay as they are today. `enforced` is an owner CLI change, not the shipped default. Live Quick stays refused in both modes. | Live Quick stays disabled until the owner sets `enforced` and the other live gates are met. |
+| M-4 | Report change: existing Quick report (`quick.py:1140`) uses the ledger's day and gross-loss definition. | Report unchanged (display only). |
+
+The PR-7 report change applies only if M-4 is approved. Until then the existing Quick report stays unchanged (display only). The card's cap line and enforcement read the ledger either way (spec §4.3, §9). Do not treat PR-7's report line as approved.
+
+## Stages
+
+Order from the spec: dry-run soak (Main stays live) → if (a), the window and restore → first live ramp. Chana chooses (a) or (b) at flip time (C-5). Recommendation in the spec: **(a)**.
+
+### 1. Dry-run soak
+
+- Mode: `JARVISE_QUICK_EXECUTE=dryrun`. No key change. Main stays live.
+- `PaperAdapter` simulates fills from a read-only mark and must raise on any signed write. Rows are venue `paper` and never reach a live client.
+- Exit (spec §8): at least `quick_soak_min_days` (default 3) and at least `quick_soak_min_trades` (default 10). No unprotected window longer than `quick_sla_detect_s`. Measured p99 inside the §3.5.9 formula. No duplicate attempts. Zero signed writes.
+- Result: TBD. Chana flips `dryrun`. This skeleton does not flip it.
+
+### 2a. Testnet window (option (a), recommended)
+
+Length `quick_testnet_window_min` (default 90, range 30–180). Window states (spec §4.2 (a), plan v6.1 final, with D2 option A where the spec differs): `closed → freeze_new → blocked → closed`. Stored in the DB and mirrored in Redis. Order the states `closed < freeze_new < blocked` and use `effective_state = max(DB state, Redis state)`. The DB row is authoritative.
+
+Store rules (approved option A, plus H-C option 1 for a missing file or table):
+
+- Window table present and no row, or Redis readable and missing key: that side is `closed`. A migrated database with no window row is `closed`.
+- A missing database file or a missing window table: the DB side is `blocked`. `show` prints `db: unreadable` and `effective: blocked`.
+- `REDIS_URL` unset, a Redis GET failure, or an unknown Redis value: the Redis side is `freeze_new`.
+- DB unreadable, or a DB value that is not one of the three states: the DB side is `blocked`.
+
+- effective `closed`: normal operation. Main matches today's requests, order, results, and copy.
+- effective `freeze_new`: **new exposure is refused**, but protective and exit writes stay allowed. Protective means an HTTP DELETE of a futures order, algo order, batch cancel, or all-open-orders cancel, or a POST to a futures order or algo-order endpoint whose `reduceOnly` or `closePosition` is true (the exact string `true`, or boolean true). A batch order is protective only when every member is. Leverage, margin, position mode, spot, and any other path stay risk-adding even if they carry those flags. `freeze_new` is not a blanket block. An entry that fills during the drain can still get its stop.
+- effective `blocked`: every signed write is refused except the allow-list. Signed GET reads are never gated. Spot `resolve_trade_auth` refuses unless the effective state is `closed`. The refusal is a fixed message with no key material. A missing key, while the window is closed, still returns no credentials.
+
+M-2 (§13d) is approved and the gate is in the shared futures client and the spot auth path. Option (a) still cannot run: the other preconditions below are not done, and this page does not open a window. The window is time-boxed and does not restore the live key by itself. It keeps Main blocked until the post-window checklist is signed.
+
+Preconditions in the spec, none of which this document performs: PR-1, PR-1b, PR-2a, PR-2b, PR-2c, PR-3, PR-4a, PR-4b, PR-5, PR-7 and PR-8 merged, and the dry-run soak done. PR-6a and PR-6b are preconditions only if limits are enabled. PR-2c touches Main execution (§13d M-2).
+
+Run D-1…D-5. Run L-1 and L-2 only if limits are to be enabled. L-3 is M-1 (`quick_main_sweep_exempt`, approved 2026-12-07, option A, no lease).
+
+Probe orders are placed only by the owner-run `jarvise assist quick-demo-probe` CLI. It is demo-only: the base URL must be `https://demo-fapi.binance.com` and the venue must be `demo`, and both key fingerprints must match the stored demo row. The default is read-only (time, exchange limits, and symbol-scoped reads). `--order` places one far post-only limit and cancels it, and only after `--confirm quick-demo-probe:<SYMBOL>`. A live host is refused before any signed call. There is no retry. Read-only mode still writes rate-state rows for venue `demo` in the local analytics database. A place that ends UNKNOWN can leave the GTX limit resting on the demo book; the owner checks open orders and cancels it there. Quick writes go through the Quick transport, not `BinanceTradeClient`. Main signing is unchanged. While the window is `blocked`, signed writes are limited to the spec §4.2 (a) allow-list: this probe, and origin=quick with stamped venue=demo and both fingerprints verified. The Quick transport and the Binance adapter refuse a probe allow unless the base URL is exactly `https://demo-fapi.binance.com` and the venue is `demo`. They refuse an allow whose venue does not match the transport, and they fill the trade and read fingerprints from the transport's own keys. Extend the window only by a new, explicit window.
+
+### Venue-window commands
+
+Owner-only, on the same `jarvise assist` CLI as the other owner commands. They do not place orders and they never print env values. A wrong confirm writes nothing.
+
+```text
+jarvise assist venue-window show
+jarvise assist venue-window set closed --confirm venue-window:closed --reason "checklist signed"
+jarvise assist venue-window set freeze_new --confirm venue-window:freeze_new --reason "drain"
+jarvise assist venue-window set blocked --confirm venue-window:blocked --reason "key swap"
+```
+
+`set` checks the state, confirm, and reason before it opens the database. It then writes the DB row and an append-only audit row in one transaction, then one Redis `SET` of `jarvise:venue_window`. If that Redis write fails, the command reports `redis: failed` or `redis: unset` and stops. There is no retry. The DB row stays. The printed effective state is a fresh read of both stores after the write, using the store rules above (`REDIS_URL` unset or a failed mirror read counts as `freeze_new`). `show` is read-only and uses the same labels: DB, Redis, and effective.
+
+### Shared admission
+
+Owner-only. Approved 2026-12-07 18:07 with D0–D10. The default is `observe`. Nothing in this runbook switches it to `enforced`.
+
+```text
+jarvise assist shared-admission show
+jarvise assist shared-admission set <observe|enforced> --confirm shared-admission:<mode> --reason "..."
+```
+
+`set` checks the mode, the confirm text, and the reason before it opens the database. A missing database file exits 2 and writes nothing. A wrong confirm exits 2 and writes nothing. There is no retry. One transaction writes `assist_quick_inert_setting` (`quick_ledger_shared_admission`) and one append-only row in `assist_shared_admission_audit`. `show` does not create a missing file and prints `shared-admission: unreadable` in that case. On an existing database it runs migrations, then prints the mode. The generic `q settings` setter cannot change this key; it returns `locked`.
+
+| Setting | Default | Range | What it is |
+|---|---|---|---|
+| `quick_ledger_shared_admission` | observe | observe, enforced | Missing row is observe. Unreadable DB or unknown stored text is enforced. |
+| `shared_reservation_ttl_s` | 600 | 60–3600 | Age after which a held Main reservation is ignored, and only when its intent is terminal or missing. |
+
+`observe`: a Main new-entry confirm (`ey:` that is not origin quick) reads the mode row. It skips the headroom reads, the algo check, and the fold, and it does not insert a reservation. Quick does not add held Main rows. Release still looks up a held row and writes only when one exists. An unreadable mode fails closed: the confirm is treated as enforced, refuses `shared_unavailable`, and sends no order.
+
+`enforced`: after the existing Main checks pass, and after the exchange reads, one `BEGIN IMMEDIATE` (busy timeout from `quick_db_busy_ms`, then restored) re-checks risk, margin, and algo slots, then inserts one `assist_shared_reservation` row (`source='main'`, `source_id` = the Main intent id). The row is in-flight headroom only. A filled position or a resting order is not reserved again. Release sets `released_at_ms` and `release_reason` and does not delete the row: `done` when the entry sequence finishes with the position visible, `failed` when a market order was logged (that release can leave a position), and `not_sent` when the sequence failed before that. A reservation exists only after Confirm, so a preview Cancel (`en:`) or a preview expiry does not release one. Each unreleased held Main reservation counts as one idea slot in the Main guard and the locked re-check. A Main row released inside the snapshot window takes an idea slot the same way. Quick in-flight does not take a Main slot. Each checker records the time before its exchange reads. Inside the locked re-check, a Main row released `done` or `failed` at or after that time still counts, and `not_sent`, `expired`, `cancelled`, and the other pre-send reasons do not. A Quick plan whose entry is terminal and filled at or after that time still counts. A missing or unreadable time still counts. Quick admission applies the same rule to Main rows. Recovery can still release a held row when that intent reaches a terminal status. `unknown` keeps the row until recovery writes a terminal status. A reservation older than `shared_reservation_ttl_s` is ignored by readers only when that intent is terminal or missing; a non-terminal intent keeps counting. A release that hits a database error is logged by exception class and leaves the row held. It does not change the owner text or the exchange calls. Reserved margin is notional divided by leverage and does not include the opening fee. A reservation stored while the account fingerprint is `unbound` is not seen by Quick after that account binds.
+
+The Quick in-flight read inside the lock still scans the plan table linearly. That scan is fine at current sizes.
+
+Only that Main new-entry path is gated. Reduce, exit, move-stop, order cancel, recovery stop placement, watch, spot, and origin-quick confirms are not.
+
+Quick, when the mode is enforced, adds held Main `risk_usdt / unit` and `algo_slots` on top of its own headroom numbers. Live Quick admission still returns `live_admission_unavailable` before any of that, in both modes.
+
+Known limitation, unchanged: Quick's Main price step returns `main_unpriced` for a non-reducing Main order, or an opening algo, that has no `risk_u`. Exchange orders do not carry `risk_u`, so a resting Main limit or opening algo would refuse every Quick admission. Main entries are market orders, so this stays latent.
+
+| Setting | Default | Range | What it is |
+|---|---|---|---|
+| `JARVISE_VENUE_WINDOW_READ_TIMEOUT_S` | 3 | 0.2–30 | Redis socket timeout and SQLite busy wait for the window read. No cache. An invalid, non-finite, or out-of-range value uses 3 and logs a warning without the value. Jobs and web forward it. |
+| `venue_window_hold_alert_min` | 30 | 5–180 | Minutes between repeat owner alerts while recovery holds a stop because the window is blocked. A missing or garbled value uses 30. Alert only: no order, and the 2 hour stale report stays. |
+
+### 2b. Waiver (option (b))
+
+See [Waiver requirements](#b-waiver-requirements-option-b). Main never leaves live. O-10 is met only if Chana waives or defers D-2…D-4 in writing. D-1 from a ledger copy is not affirmative evidence. Market-only is also the v6.1 (final) default, independent of (a) or (b).
+
+### 3. First live ramp
+
+- Live Quick entries also require `ASSIST_EXECUTE=live`, `check-key --assist-trade` ok, `JARVISE_QUICK_GUARD=on`, the external watchdog enabled, and `quick_ledger_shared_admission=enforced` (spec §4.1, §4.5, §13d M-3). M-3 is approved, and the shipped default remains `observe`, so live Quick stays refused until the owner sets `enforced` with the shared-admission command above. This page does not set it.
+- Under option (b): `quick_stage_live_risk_pct` 0.25 for the first `quick_stage_live_trades` (5) live trades, and `quick_max_concurrent` forced to `quick_stage_max_concurrent` (1). Chana reviews the first 5 trades. The first live ramp ends only on the owner's tap (spec §4.2 (b)).
+- Spread defaults must already have passed [Spread-default validation](#spread-default-validation).
+- Affirmative D-1…D-4, or a written waiver. D-5 is recorded with them. Limits stay disabled unless L-1, L-2 and L-3 hold.
+- Result: TBD. Only Chana flips `live`.
+
+## (a) Pre-window checklist
+
+Copied from the spec §4.2 (a). Order is the safety property: freeze new exposure first, then drain, then the flat checks, then the complete block. Effective state is `max(DB, Redis)` under `closed < freeze_new < blocked`, with the store rules in [2a](#2a-testnet-window-option-a-recommended). Do not start the key swap until the earlier steps are signed. Never print the `.env` backup. These boxes are not a licence to run option (a); the preconditions above are still open.
+
+- [ ] **1. Freeze new exposure first.** `jarvise assist venue-window set freeze_new --confirm venue-window:freeze_new --reason "..."`. From this instant no new entry (Main or Quick) can start. Protective and exit writes stay allowed: SL placement and replacement (`reduceOnly`), reduce-only closes, `closePosition`, and cancels.
+- [ ] **2. Drain in-flight entries.** Wait for in-flight Main and Quick entry writes to reach a terminal outcome (spec §3.2), bounded by `quick_window_drain_s`. If an entry fills during the drain, its SL or emergency close is still allowed (`freeze_new`). Anything still UNKNOWN keeps the window from proceeding.
+- [ ] **3. Authoritative checks.** Live positions = 0, open orders = 0, open algo orders = 0, non-terminal intents = 0, no `SETTLE_PENDING`, no armed legacy row, no pending preview or held callback. If a Main position is still open, the window does not proceed (protection stays allowed).
+- [ ] **4. Then the complete block.** `jarvise assist venue-window set blocked --confirm venue-window:blocked --reason "..."`. Quiesce workers (jobs, listen, recovery, watch, scheduled auto-assist). While `blocked`, signed writes are only the allow-list in spec §4.2 (a): `jarvise assist quick-demo-probe` (demo host only, read-only unless `--order` and `--confirm quick-demo-probe:<SYMBOL>`, never against live), and origin=quick with venue=demo and both fingerprints verified. The gate covers futures and the spot `resolve_trade_auth` path. Main stop placement is refused too. No filled position without a stop may be open when the window goes `blocked`.
+- [ ] **5. Record fingerprints, not secrets.** Record the live fingerprints of both keys (trade and read) and their key ids. Take an `.env` backup (never printed). Note the current credential era.
+- [ ] **6. Owner-only key swap.** Bump the credential era. Swap the key to the demo key (owner-only). Set `ASSIST_EXECUTE=testnet` / `QUICK_EXECUTE=testnet`. Restart workers. Chana's OK is required before any VPS `.env` edit.
+- [ ] **7. Both keys on demo.** `check-key` for **both** keys must report the **demo** fingerprints, different from the live ones recorded in step 5. Otherwise abort and restore.
+
+## (a) Post-window verification
+
+All required before the block lifts. Copied from the spec §4.2 (a).
+
+- [ ] **1. Terminal demo cleanup.** Every demo position flattened, every demo order and algo order cancelled, every `venue=demo` row disarmed. The cleanup verifies `positions=0, open orders=0, open algo=0` on the demo account.
+- [ ] **2. Owner-only restore.** Stop workers. Restore the live key (owner-only). Bump the credential era again. Set `ASSIST_EXECUTE=live`, `QUICK_EXECUTE=off`. Restart. Chana's OK is required before any VPS `.env` edit.
+- [ ] **3. Fingerprint match.** `check-key` for both keys returns the **live fingerprints recorded in pre-window step 5**. A mismatch keeps Main blocked.
+- [ ] **4. SQL audit (read-only).** No exec intent, watch registration or `assist_quick_trade` row created during the window is still non-terminal or armed. A demo callback replay is refused.
+- [ ] **5. Owner lifts the block.** Only then `jarvise assist venue-window set closed --confirm venue-window:closed --reason "..."`. The lift is the audit row. Confirm with `jarvise assist venue-window show`.
+
+## (b) Waiver requirements (option b)
+
+Main never leaves live. Use this path only with a written waiver or deferral from Chana. Compensation, all settings (spec §4.2 (b)):
+
+- [ ] Written waiver or deferral of D-2…D-4 is on file. D-1 from the ledger copy is recorded as **not** affirmative evidence.
+- [ ] `quick_entry_types = market`. This is also the v6.1 (final) default, independent of (a) or (b). Limit entries (GTD and GTX) stay disabled until L-1, L-2 and L-3 hold.
+- [ ] `quick_stage_live_risk_pct` 0.25 for the first `quick_stage_live_trades` (5) live trades.
+- [ ] `quick_max_concurrent` forced to `quick_stage_max_concurrent` (1) during the ramp.
+- [ ] An unknown 4xx is UNKNOWN and is queried, not treated as a clear reject.
+- [ ] Chana reviews the first 5 trades. The ramp ends only on Chana's tap.
+
+## D-1…D-5 evidence
+
+A check passes only with a recorded demo response for the **actual adapter and endpoint** used by Quick: request id, response body, timestamp. History that is only "partly visible" in a ledger copy does not pass D-1. Do not paste secrets. Response bodies stored as evidence must be redacted of keys and signatures.
+
+| Check | Evidence required | Result |
+|---|---|---|
+| D-1. Algo `POST /fapi/v1/algoOrder` on demo | Recorded demo response for the Quick adapter and this endpoint (request id, redacted response body, timestamp). A ledger-copy hint is not a pass. | TBD |
+| D-2. Reduce-only STOP_MARKET accepted with no position open | Affirmative recorded demo response for that order on the Quick adapter. D-2 shows acceptance, not protection semantics. It does not by itself enable limits. | TBD |
+| D-3. GTD minimum lead time | Recorded demo response confirming `goodTillDate` strictly more than 600 s, second precision. Informs `quick_limit_ttl_floor_min` (default 11). Required before limits are enabled. | TBD |
+| D-4. Limit price-band error codes | Recorded demo responses naming the band codes. −4131 is the market counterparty check, not the band. Required before limits are enabled. | TBD |
+| D-5. Stale timestamp → −1021 | A request signed with a stale timestamp is rejected with −1021 on both `/fapi/v1/order` and `/fapi/v1/algoOrder`. Informs spec §3.2. Does not create a fencing guarantee. | TBD |
+
+## L-1…L-3 limit-enable evidence
+
+Limits stay disabled until all three hold, for GTD and for GTX (spec §3.4). Evidence is recorded the same way as D-1…D-5: actual adapter, request id, redacted response, timestamp. Do not paste secrets.
+
+| Check | Evidence required | If it does not hold |
+|---|---|---|
+| L-1. Venue-backed protection before the limit | Affirmative demo evidence that a reduce-only stop exists on the venue **before** the entry limit can fill: the stop is placed and verified first, and only then is the limit sent. | Limits stay disabled. |
+| L-2. Consumed-stop coverage, including a bot outage | Affirmative evidence for a pre-stop that triggers (zero or partial fill) while the entry remainder is still working, including during a bot outage: either the venue itself cancels the remainder, or a second venue-resident stop covers later remainder fills. | Limits stay disabled. |
+| L-3. No Main sweep of the Quick pre-stop | §13d M-1 is approved by Chana and merged (exempt Quick-owned ids, or an id prefix Main sweeps exclude). The exemption is `quick_main_sweep_exempt` (below). | Limits stay disabled until L-1 and L-2 hold as well. |
+
+## Main sweep exemption
+
+Hidden inert setting (not shown in `q settings`). Approved M-1, option A: no symbol lease.
+
+| Setting | Alias | Default | Values |
+|---|---|---|---|
+| `quick_main_sweep_exempt` | `qswex` | `on` | `on` / `off` |
+
+`on`: the four unscoped Main `jv-` sweeps (`watch.py` flat-check, `watch.py` orphan cancel, `execute.py` `_orphan_cancel_after_close`, `execute.py` pre-market) skip client ids Quick may still own on that symbol. Exempt states are `PLANNED` (including an unused slot), `RECORDED`, `SENT`, `ACCEPTED_NOT_TERMINAL`, `UNKNOWN_HELD`, and `WRITTEN_OFF`. `TERMINAL` is not exempt. `ABORTED` is not exempt: that row is written only before dispatch, so no order was sent.
+
+`WRITTEN_OFF` stays exempt on purpose. Spec §3.2 item 7 adopts a written-off attempt that later shows up as an order, so Main must not delete it. `qswex off` is the global escape hatch.
+
+The exempt set is read after the exchange open-algo list. `_orphan_cancel_after_close` reads it again before the direct sl0/sl1 cancels. An `assist_quick_order_ref` on the symbol contributes the same ids from its attempt when that attempt is exempt. The read is a SELECT on the caller's connection. A failed read cancels nothing on that symbol for that call.
+
+`off` still reads the `assist_quick_inert_setting` row (one SELECT). It does not read `assist_quick_attempt` or `assist_quick_order_ref`. Those sweeps then cancel every `jv-` algo id.
+
+A database without the migration 52 Quick tables fail-closes these Main `jv-` sweeps. The failure is logged with the exception class name only. Migration 53 runs on the first open_db in each process (repair=True). It adds the venue-window tables only. A missing window row is `closed`. A missing database file or a missing window table is `blocked`. `venue-window set` and `show` do not create a database file.
+
+After a failed read, the close-triggered sweeps (the flat-check and the watch orphan cancel) are one-shot. The next Main pre-market sweep on that symbol is the retry. The flat site already sends its leftover notice.
+
+The intent-scoped cleanup (`cancel_jv_orders_for_symbol` with `intent_id`) is unchanged. Limit entries stay disabled until L-1, L-2, and L-3 all hold.
+
+## Spread-default validation
+
+PR-4a logs spread, mark and last at every Quick confirm and every `quick_spread_sample_interval_s` (default 300 s) into `quick_spread_sample` (symbol, bid/ask spread bps, mark-last dev, quote age, ts). Read-only. Validate the defaults below against those **live spread logs before live**. Do not change a default from this page.
+
+| Setting | v6.1 (final) default | What to check against the logs | Result |
+|---|---|---|---|
+| `quick_spread_bps_major` | 3 | 7 majors: admitted only at or under this, and under the hard ceiling | TBD |
+| `quick_spread_bps_paxg` | 5 | PAXG: same | TBD |
+| `quick_spread_pct_of_stop` | 5 (%) | Spread also ≤ this fraction of the stop distance | TBD |
+| `quick_spread_hard_bps` | 10 | Nothing overrides this ceiling | TBD |
+| `quick_mark_last_dev_pct` / `_paxg` | 0.15 / 0.25 | Mark vs last on majors / PAXG | TBD |
+| `quick_entry_slip_pct` / `_paxg` | 0.10 / 0.15 | Entry slip vs planned entry | TBD |
+
+Logging cadence and the quote-age keys are settings in spec §5.2 (`quick_quote_max_age_rest_ms` 3000; `quick_quote_max_age_ws_ms` 2000 stays inert until a WebSocket source exists). WebSocket quotes are a non-goal.
+
+## Risk policy settings (PR-7a, not wired)
+
+These hidden inert keys are the bot-Quick risk policy. Nothing on the entry path reads them yet. PR-7a does not enforce a cap, a streak, a slot limit, or a group. Ledger integration (PR-7b) and the later confirm call-out are what enforce a decision. Hand Quick is unchanged.
+
+`quick_day_reset_time` defaults to **00:00 Asia/Bangkok** (decision D2). That is one value away from the spec's 07:30. The day starts at this clock. Before the reset time, the day is the previous calendar day.
+
+A value of `0` turns that leg off: `quick_day_loss_cap_r`, `quick_day_loss_cap_pct`, and `quick_max_consec_losses`. `quick_unmapped_symbol_action` is not a setting. The only legal action is the constant `refuse`.
+
+`quick_corr_groups` is `name=SYM,SYM;name=SYM`. Names are `[a-z0-9_]+`. Symbols are uppercase `[A-Z0-9]+USDT`. A symbol is in at most one group. The canonical text sorts groups by name and symbols by name. The default crypto group is the seven `ASSIST_SYMBOLS`. Gold is `PAXGUSDT`. A clock must be zero-padded `HH:MM` (`07:30`, not `7:30`).
+
+Decimal text stored by the CLI drops trailing zeros, so the percent-cap default `1.0` is shown as `1`.
+
+`jarvise assist quick-account setting set` and `clear` run the invariant check only for `quick_day_loss_cap_r`, `quick_day_loss_cap_pct`, `quick_cap_tol_pct`, `quick_max_concurrent`, `quick_cost_notional_per_u`, `quick_funding_horizon_h`, and `quick_funding_est_bps_per_8h`. The check refuses the write when the merged values break either comparison against the current `quick_risk_pct` and `quick_fee_bps_per_side`: `cap_U >= quick_max_concurrent` over enabled legs, and `cap_U × (1 + tol/100) >= quick_max_concurrent × (1 + c)`. The command prints `reason` `policy_invalid`, `detail` as the list of failed comparisons, plus `risk_pct` and `fee_bps_per_side` as the values it read. Reset time, groups, the streak keys, and the group cap write normally even when the current numbers already fail that check. At the registry default risk `0.5` and fee `6` bps, the defaults pass (`2 >= 2`, `2.04 >= 2.026`). The percent leg in U is `quick_day_loss_cap_pct / quick_risk_pct`. A database whose stored `quick_risk_pct` is above `0.5` can make the default percent leg smaller than `quick_max_concurrent`. On that already-invalid state, any invariant-key write that does not fix the invariant is refused too, including a write that does not make the numbers worse. `cap_U` is the minimum over the enabled legs. When the percent leg is that minimum, raising `quick_day_loss_cap_r` alone stays refused. The moves that pass are: lower `quick_max_concurrent`, raise `quick_day_loss_cap_pct` (or the leg that is the minimum) to at least `quick_max_concurrent × quick_risk_pct`, or set `quick_risk_pct` to `0.5`. At risk `1.0` and two slots, that percent leg is `2`.
+
+| Key | Alias | Default | Range |
+|---|---|---|---|
+| `quick_day_loss_cap_r` | `qdcapr` | 2 | 0–10 (0 = leg off) |
+| `quick_day_loss_cap_pct` | `qdcapp` | 1.0 | 0–10 (0 = leg off) |
+| `quick_cap_tol_pct` | `qcaptol` | 2 | 0–10 |
+| `quick_day_reset_time` | `qdreset` | 00:00 Asia/Bangkok | `HH:MM` |
+| `quick_max_consec_losses` | `qstreak` | 2 | 0–20 (0 = off) |
+| `quick_streak_min_r` | `qstrmin` | 0.1 | 0–1 |
+| `quick_max_concurrent` | `qconc` | 2 | 1–5 |
+| `quick_corr_groups` | `qgroups` | crypto = 7 majors; gold = PAXGUSDT | group list |
+| `quick_group_same_dir_cap` | `qgrpcap` | 1 | 1–3 |
+| `quick_cost_notional_per_u` | `qcostu` | 10 | 1–100 |
+| `quick_funding_horizon_h` | `qfundh` | 8 | 0–24 |
+| `quick_funding_est_bps_per_8h` | `qfundb` | 1 | 0–50 |
+
+## PR-4a-1 (read side, not wired)
+
+`QuickLedgerReader` and `run_feed_pass` are in the tree. Nothing schedules them yet: no jobs thread, no listen hook, and no confirm-path call. Migration 55 adds `assist_quick_feed_state`, `assist_quick_equity_sample`, `assist_quick_spread_sample`, and `assist_quick_alert_state`. The spread table stays empty until a later PR. The alert table holds the equity-sample failure streak: a failed sample alerts once and is not retried before `quick_equity_sample_interval_s`. The new inert keys are `quick_feed_interval_s` (30, range 5–600), `quick_equity_sample_interval_s` (300, range 0–3600, 0 = off), `quick_feed_stale_mult` (3, range 1–20), and `quick_alert_fail_passes` (3, range 1–20).
+
+`jarvise assist quick-account clear-external` now does a fresh read for `--venue demo` or `--venue live`. Demo and live both use `BINANCE_API_KEY` plus `BINANCE_API_SECRET` or `BINANCE_API_PRIVATE_KEY_PATH`. A demo venue needs demo-host keys in those same variables. A paper venue, a demo/live venue with those variables unset, or a PEM that cannot be opened, returns `reader_unavailable` and writes nothing. A read key whose fingerprint is missing or does not match the stored `read_key_fp` for that venue and account returns `credential_mismatch` and writes nothing.
+
+`policy-check` and `ledger-copy-check` open SQLite with `mode=ro` and write nothing. Their VPS runs are not done; Chana chooses the method. The seed `risk_pct` 1.0 check is `policy-check`: with the registry day-cap defaults it fails closed and prints a repair hint. `ledger-copy-check` counts open legacy Quick rows, plans, attempts, fills, unresolved attempts, and `assist_exec_log` rows whose endpoint mentions `algoOrder`. A ledger-copy hint is not D-1 evidence. It reads only tables named `assist_quick_%` plus `assist_exec_log`.
+
+## PR-4a-2 (alert-only monitor)
+
+The jobs process starts one daemon thread, `quick-monitor`, unless `JARVISE_QUICK_GUARD` is `off`. Unset, the mode is `alert`. `on` runs as `alert` and logs once. The thread owns a protection lane and a feed lane. While nothing is armed, a pass writes a heartbeat and makes no exchange call.
+
+An alert-only protection pass reads up to `quick_guard_parallel` symbols at once. That is the full wave width. `quick_guard_pass_reserve` stays in the registry for PR-4b, which uses it to leave room for restore tasks. This PR does not subtract the reserve from the wave.
+
+Turning the monitor off needs `JARVISE_QUICK_GUARD=off` in the jobs environment. That needs a compose line and a VPS `.env` value. This PR does not add either. Chana approves that change separately.
+
+An attempt left at `ACCEPTED_NOT_TERMINAL` is queried and reported. The report can say it would mark the attempt terminal. This PR does not change the attempt state. An unarmed-position alert is raised only from positions a feed pass already read, and only while some other symbol is armed. With nothing armed there is no positions read and no such alert.
+
+## Rollback
+
+- Stop new Quick entries with `q bot off` or `JARVISE_QUICK_EXECUTE=off`.
+- The guard keeps protecting armed trades. Turning the entry flag off is not a pause that leaves a position naked.
+- `JARVISE_QUICK_GUARD=off` is only if the guard misbehaves, and it alerts loudly. Do not use it as the normal rollback.
+- A testnet window that must abort: do not lift `venue_window` until the post-window checklist is signed. Restore the live key only as the owner-only step, then compare fingerprints.
+- Only Chana changes a flag or a VPS `.env` value.
+
+## Read-only post-deploy check
+
+After each merge, the existing read-only post-deploy check stays. It does not flip a flag and it does not read `.env` into the shell.
+
+- [ ] Deploy head matches the merge. Confirm with a read-only `git log -1` on the host. Do not print `.env`.
+- [ ] `GET /healthz` is ok and `paper_only` is true. `JARVISE_LIVE_TRADING` is still off. `JARVISE_QUICK_EXECUTE` is still off.
+- [ ] Before enabling the venue window, and again after deploy, `jarvise assist venue-window show` on jobs and on web reports Redis readable (not `unset`).
+- [ ] No Quick trade-write traffic was introduced by the docs deploy. This PR changes no code.
+- [ ] Do not edit VPS `.env` unless Chana has just approved that specific change.

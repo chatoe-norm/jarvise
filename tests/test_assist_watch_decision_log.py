@@ -130,8 +130,9 @@ def _btc_long_setup(
 
 
 def test_decision_sent_held_skipped_not_tighter_not_reached_no_initial_stop(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", "true")
     day = _ms_bangkok(2026, 10, 27, 14, 0)
     night = _ms_bangkok(2026, 10, 27, 0, 0)
     entry_ts = day - 2 * ONE_H_MS

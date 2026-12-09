@@ -51,7 +51,16 @@ USDT_QUANT = Decimal("0.000001")
 
 REQUEST_TTL_MS = 86_400_000
 INVITE_TTL_MS = 86_400_000
+REQUEST_TTL_HOURS_DEFAULT = 24
+INVITE_TTL_HOURS_DEFAULT = 24
 MIN_DEPOSIT_USDT = Decimal("50")
+MIN_CONVERT_SHARE_USDT = Decimal("10")
+MIN_WITHDRAW_CASH_USDT = Decimal("10")
+CLOSE_MIN_DAYS_DEFAULT = 30
+FEE_DEFAULT_BPS = 5000
+MAX_DEPOSIT_THB = Decimal("10000000")
+FX_SPREAD_BPS_DEFAULT = 0
+MS_PER_HOUR = 3_600_000
 _REQUEST_KINDS = frozenset({"deposit", "convert", "withdraw_profit", "close"})
 _REQUEST_SOURCES = frozenset({"admin", "portal"})
 _CANCEL_ON_CONFIRM = frozenset({"no_profit", "below_min"})
@@ -93,8 +102,722 @@ def _new_request_id() -> str:
     return f"pr_{uuid.uuid4().hex[:16]}"
 
 
+def new_request_id() -> str:
+    """Public request id generator (callers that name files after the request)."""
+    return _new_request_id()
+
+
 def fee_rate_from_bps(bps: int) -> Decimal:
     return Decimal(int(bps)) / BPS
+
+
+FEE_DEFAULT_KEY = "fee_default_bps"
+MIN_CONVERT_KEY = "min_convert_share_usdt"
+MIN_WITHDRAW_KEY = "min_withdraw_cash_usdt"
+MIN_DEPOSIT_KEY = "min_deposit_usdt"
+CLOSE_DAYS_KEY = "close_min_days"
+REQUEST_TTL_KEY = "request_ttl_hours"
+INVITE_TTL_KEY = "invite_ttl_hours"
+MAX_DEPOSIT_KEY = "max_deposit_thb"
+FX_SPREAD_KEY = "fx_spread_bps"
+TELEGRAM_PARTNER_KEY = "telegram_partner_enabled"
+TELEGRAM_PARTNER_DEFAULT = "1"
+_BACKFILL_KEY = "_fee_override_backfilled"
+FEE_CHANGE_NOTE = "fee change crystallize"
+PUBLIC_SETTING_KEYS = (
+    FEE_DEFAULT_KEY,
+    MIN_CONVERT_KEY,
+    MIN_WITHDRAW_KEY,
+    MIN_DEPOSIT_KEY,
+    CLOSE_DAYS_KEY,
+    REQUEST_TTL_KEY,
+    INVITE_TTL_KEY,
+    MAX_DEPOSIT_KEY,
+    FX_SPREAD_KEY,
+)
+_LIMIT_KIND_KEY = {
+    "convert": MIN_CONVERT_KEY,
+    "withdraw": MIN_WITHDRAW_KEY,
+    "deposit": MIN_DEPOSIT_KEY,
+    "close": CLOSE_DAYS_KEY,
+    "request": REQUEST_TTL_KEY,
+    "invite": INVITE_TTL_KEY,
+    "maxthb": MAX_DEPOSIT_KEY,
+    "spread": FX_SPREAD_KEY,
+    "telegram": TELEGRAM_PARTNER_KEY,
+}
+LIMIT_KINDS = frozenset(_LIMIT_KIND_KEY)
+_LIMIT_INT_KINDS = frozenset({"close", "request", "invite", "maxthb", "spread"})
+_TELEGRAM_ON = frozenset({"1", "true", "yes", "on"})
+_TELEGRAM_OFF = frozenset({"0", "false", "no", "off"})
+_LIMIT_KIND_BOUNDS: dict[str, tuple[int, int]] = {
+    "close": (0, 365),
+    "request": (1, 168),
+    "invite": (1, 168),
+    "maxthb": (1000, 10_000_000),
+    "spread": (0, 500),
+}
+
+
+class _SettingAbort(Exception):
+    def __init__(self, result: dict[str, Any]) -> None:
+        self.result = result
+
+
+def bps_percent_text(bps: int) -> str:
+    """3000 → ``30``, 3050 → ``30.5``. Trailing zeros are dropped."""
+    text = f"{Decimal(int(bps)) / Decimal(100):.2f}"
+    return text.rstrip("0").rstrip(".")
+
+
+def _setting_raw(conn: sqlite3.Connection, key: str) -> str:
+    row = conn.execute("SELECT value FROM partner_settings WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        raise ValueError(key)
+    return str(row["value"])
+
+
+def _require_fee_bps(raw: str) -> int:
+    value = int(str(raw).strip())
+    if value < 0 or value > 9000:
+        raise ValueError("fee_bps")
+    return value
+
+
+def _require_usdt_limit(raw: str, *, low: Decimal, high: Decimal) -> Decimal:
+    value = Decimal(str(raw).strip())
+    if not value.is_finite() or value < low or value > high:
+        raise ValueError("usdt_limit")
+    return value
+
+
+def _require_int_limit(raw: str, *, low: int, high: int) -> int:
+    value = int(str(raw).strip())
+    if value < low or value > high:
+        raise ValueError("int_limit")
+    return value
+
+
+def fee_default_bps(conn: sqlite3.Connection) -> int:
+    try:
+        return _require_fee_bps(_setting_raw(conn, FEE_DEFAULT_KEY))
+    except (ValueError, TypeError, sqlite3.Error):
+        logger.warning("partner_settings %s missing or invalid; using %s", FEE_DEFAULT_KEY, FEE_DEFAULT_BPS)
+        return FEE_DEFAULT_BPS
+
+
+def min_convert_share_usdt(conn: sqlite3.Connection) -> Decimal:
+    try:
+        return _require_usdt_limit(
+            _setting_raw(conn, MIN_CONVERT_KEY), low=Decimal("1"), high=Decimal("1000")
+        )
+    except (ValueError, TypeError, InvalidOperation, sqlite3.Error):
+        logger.warning(
+            "partner_settings %s missing or invalid; using %s",
+            MIN_CONVERT_KEY,
+            MIN_CONVERT_SHARE_USDT,
+        )
+        return MIN_CONVERT_SHARE_USDT
+
+
+def min_withdraw_cash_usdt(conn: sqlite3.Connection) -> Decimal:
+    try:
+        return _require_usdt_limit(
+            _setting_raw(conn, MIN_WITHDRAW_KEY), low=Decimal("1"), high=Decimal("1000")
+        )
+    except (ValueError, TypeError, InvalidOperation, sqlite3.Error):
+        logger.warning(
+            "partner_settings %s missing or invalid; using %s",
+            MIN_WITHDRAW_KEY,
+            MIN_WITHDRAW_CASH_USDT,
+        )
+        return MIN_WITHDRAW_CASH_USDT
+
+
+def min_deposit_usdt(conn: sqlite3.Connection) -> Decimal:
+    try:
+        return _require_usdt_limit(
+            _setting_raw(conn, MIN_DEPOSIT_KEY), low=Decimal("10"), high=Decimal("10000")
+        )
+    except (ValueError, TypeError, InvalidOperation, sqlite3.Error):
+        logger.warning("partner_settings %s missing or invalid; using %s", MIN_DEPOSIT_KEY, MIN_DEPOSIT_USDT)
+        return MIN_DEPOSIT_USDT
+
+
+def close_min_days(conn: sqlite3.Connection) -> int:
+    try:
+        return _require_int_limit(_setting_raw(conn, CLOSE_DAYS_KEY), low=0, high=365)
+    except (ValueError, TypeError, sqlite3.Error):
+        logger.warning(
+            "partner_settings %s missing or invalid; using %s",
+            CLOSE_DAYS_KEY,
+            CLOSE_MIN_DAYS_DEFAULT,
+        )
+        return CLOSE_MIN_DAYS_DEFAULT
+
+
+def request_ttl_hours(conn: sqlite3.Connection) -> int:
+    try:
+        return _require_int_limit(_setting_raw(conn, REQUEST_TTL_KEY), low=1, high=168)
+    except (ValueError, TypeError, sqlite3.Error):
+        logger.warning(
+            "partner_settings %s missing or invalid; using %s",
+            REQUEST_TTL_KEY,
+            REQUEST_TTL_HOURS_DEFAULT,
+        )
+        return REQUEST_TTL_HOURS_DEFAULT
+
+
+def invite_ttl_hours(conn: sqlite3.Connection) -> int:
+    try:
+        return _require_int_limit(_setting_raw(conn, INVITE_TTL_KEY), low=1, high=168)
+    except (ValueError, TypeError, sqlite3.Error):
+        logger.warning(
+            "partner_settings %s missing or invalid; using %s",
+            INVITE_TTL_KEY,
+            INVITE_TTL_HOURS_DEFAULT,
+        )
+        return INVITE_TTL_HOURS_DEFAULT
+
+
+def request_ttl_ms(conn: sqlite3.Connection) -> int:
+    return int(request_ttl_hours(conn)) * MS_PER_HOUR
+
+
+def invite_ttl_ms(conn: sqlite3.Connection) -> int:
+    return int(invite_ttl_hours(conn)) * MS_PER_HOUR
+
+
+def max_deposit_thb(conn: sqlite3.Connection) -> Decimal:
+    try:
+        value = _require_int_limit(_setting_raw(conn, MAX_DEPOSIT_KEY), low=1000, high=10_000_000)
+        return Decimal(value)
+    except (ValueError, TypeError, sqlite3.Error):
+        logger.warning("partner_settings %s missing or invalid; using %s", MAX_DEPOSIT_KEY, MAX_DEPOSIT_THB)
+        return MAX_DEPOSIT_THB
+
+
+def get_telegram_partner_enabled(conn: sqlite3.Connection) -> bool:
+    """Partner-facing Telegram is on unless a valid stored row says off.
+
+    A missing row is the normal state until the first confirmed
+    ``p limits telegram`` and logs at DEBUG. A stored value that is not on
+    or off logs a warning. Both stay enabled. A database error stays enabled
+    and logs a warning. Read at call time; nothing here is cached.
+    """
+    try:
+        raw = _setting_raw(conn, TELEGRAM_PARTNER_KEY).strip().lower()
+    except ValueError:
+        logger.debug(
+            "partner_settings %s missing; using %s",
+            TELEGRAM_PARTNER_KEY,
+            TELEGRAM_PARTNER_DEFAULT,
+        )
+        return True
+    except (TypeError, sqlite3.Error):
+        logger.warning(
+            "partner_settings %s missing or invalid; using %s",
+            TELEGRAM_PARTNER_KEY,
+            TELEGRAM_PARTNER_DEFAULT,
+        )
+        return True
+    if raw in _TELEGRAM_ON:
+        return True
+    if raw in _TELEGRAM_OFF:
+        return False
+    logger.warning(
+        "partner_settings %s missing or invalid; using %s",
+        TELEGRAM_PARTNER_KEY,
+        TELEGRAM_PARTNER_DEFAULT,
+    )
+    return True
+
+
+def fx_spread_bps(conn: sqlite3.Connection) -> int:
+    try:
+        return _require_int_limit(_setting_raw(conn, FX_SPREAD_KEY), low=0, high=500)
+    except (ValueError, TypeError, sqlite3.Error):
+        logger.warning(
+            "partner_settings %s missing or invalid; using %s",
+            FX_SPREAD_KEY,
+            FX_SPREAD_BPS_DEFAULT,
+        )
+        return FX_SPREAD_BPS_DEFAULT
+
+
+def effective_fee_bps(conn: sqlite3.Connection, row: sqlite3.Row) -> int:
+    """Admin is 0. An override wins. Otherwise the live default."""
+    if int(row["is_admin"] or 0) == 1:
+        return 0
+    override = row["fee_rate_override_bps"]
+    if override is not None:
+        return _require_fee_bps(str(override))
+    return fee_default_bps(conn)
+
+
+def fee_is_override(row: sqlite3.Row) -> bool:
+    return int(row["is_admin"] or 0) == 0 and row["fee_rate_override_bps"] is not None
+
+
+def _row_fee_rate(conn: sqlite3.Connection, row: sqlite3.Row) -> Decimal:
+    return fee_rate_from_bps(effective_fee_bps(conn, row))
+
+
+def canonical_fee_percent(raw: str) -> int | None:
+    """Percent with at most two decimal places, as integer bps. ``30`` → 3000."""
+    text = str(raw).strip()
+    if not re.fullmatch(r"(?:0|[1-9]\d{0,2})(?:\.\d{1,2})?", text):
+        return None
+    bps = int((Decimal(text) * 100).to_integral_value())
+    if bps < 0 or bps > 9000:
+        return None
+    return bps
+
+
+def canonical_limit_value(kind: str, raw: str) -> str | None:
+    """Canonical setting text, or None when the kind or the value is out of range."""
+    key = _LIMIT_KIND_KEY.get(kind)
+    if key is None:
+        return None
+    text = str(raw).strip()
+    if kind == "telegram":
+        folded = text.lower()
+        if folded in _TELEGRAM_ON:
+            return "1"
+        if folded in _TELEGRAM_OFF:
+            return "0"
+        return None
+    try:
+        if kind in _LIMIT_INT_KINDS:
+            low, high = _LIMIT_KIND_BOUNDS[kind]
+            if kind == "maxthb":
+                if not re.fullmatch(r"(?:0|[1-9]\d{0,9})", text):
+                    return None
+            elif kind == "spread":
+                if not re.fullmatch(r"(?:0|[1-9]\d{0,2})", text):
+                    return None
+            else:
+                if not re.fullmatch(r"(?:0|[1-9]\d{0,2})", text):
+                    return None
+            return str(_require_int_limit(text, low=low, high=high))
+        if not re.fullmatch(r"(?:0|[1-9]\d{0,8})(?:\.\d{1,6})?", text):
+            return None
+        amount = Decimal(text)
+        if kind == "deposit":
+            _require_usdt_limit(text, low=Decimal("10"), high=Decimal("10000"))
+        else:
+            _require_usdt_limit(text, low=Decimal("1"), high=Decimal("1000"))
+    except (ValueError, InvalidOperation):
+        return None
+    rendered = format(amount, "f")
+    if "." in rendered:
+        rendered = rendered.rstrip("0").rstrip(".")
+    return rendered
+
+
+def _log_setting(
+    conn: sqlite3.Connection,
+    *,
+    key: str,
+    partner_id: str | None,
+    old_value: str | None,
+    new_value: str | None,
+    source: str,
+    now_ms: int,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO partner_settings_log (key, partner_id, old_value, new_value, source, at_ms)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (key, partner_id, old_value, new_value, source, int(now_ms)),
+    )
+
+
+def settings_snapshot(conn: sqlite3.Connection, *, log_limit: int = 50) -> dict[str, Any]:
+    """The live partner condition settings and the latest log rows. No Telegram id."""
+    settings = {
+        "fee_default_bps": fee_default_bps(conn),
+        "min_convert_share_usdt": format(min_convert_share_usdt(conn), "f"),
+        "min_withdraw_cash_usdt": format(min_withdraw_cash_usdt(conn), "f"),
+        "min_deposit_usdt": format(min_deposit_usdt(conn), "f"),
+        "close_min_days": close_min_days(conn),
+        "request_ttl_hours": request_ttl_hours(conn),
+        "invite_ttl_hours": invite_ttl_hours(conn),
+        "max_deposit_thb": format(max_deposit_thb(conn), "f"),
+        "fx_spread_bps": fx_spread_bps(conn),
+        "telegram_partner_enabled": get_telegram_partner_enabled(conn),
+    }
+    cap = max(1, min(int(log_limit), 50))
+    rows = conn.execute(
+        """
+        SELECT l.id, l.key, l.partner_id, p.name AS partner_name,
+               l.old_value, l.new_value, l.source, l.at_ms
+        FROM partner_settings_log l
+        LEFT JOIN partner p ON p.id = l.partner_id
+        ORDER BY l.at_ms DESC, l.id DESC
+        LIMIT ?
+        """,
+        (cap,),
+    ).fetchall()
+    log = [
+        {
+            "id": int(row["id"]),
+            "key": str(row["key"]),
+            "partner_id": None if row["partner_id"] is None else str(row["partner_id"]),
+            "partner_name": None if row["partner_name"] is None else str(row["partner_name"]),
+            "old_value": None if row["old_value"] is None else str(row["old_value"]),
+            "new_value": None if row["new_value"] is None else str(row["new_value"]),
+            "source": str(row["source"]),
+            "at_ms": int(row["at_ms"]),
+        }
+        for row in rows
+    ]
+    return {"settings": settings, "log": log}
+
+
+def _partner_profit(conn: sqlite3.Connection, row: sqlite3.Row, account_value: Decimal) -> Decimal | Refusal:
+    bad = _bad_number(account_value)
+    if bad:
+        return Refusal("bad_number")
+    v_raw = _q_usdt(Decimal(account_value))
+    n = nav(_pool_value(v_raw, payouts_due_total(conn)), total_units(conn))
+    if isinstance(n, Refusal):
+        return n
+    valued = value_of(
+        units=units_from_e8(int(row["units_e8"])),
+        cost=usdt_from_micro(int(row["cost_micro"])),
+        fee_rate=_row_fee_rate(conn, row),
+        nav=n,
+    )
+    return valued.profit
+
+
+def _fee_target_rows(
+    conn: sqlite3.Connection, *, mode: str, partner_id: str | None
+) -> list[sqlite3.Row] | dict[str, Any]:
+    if mode == "default":
+        return [
+            row
+            for row in list_partners(conn)
+            if int(row["is_admin"] or 0) == 0 and row["fee_rate_override_bps"] is None
+        ]
+    if mode != "partner" or not partner_id:
+        return {"ok": False, "reason": "bad_args"}
+    row = get_partner(conn, partner_id)
+    if row is None:
+        return {"ok": False, "reason": "not_found"}
+    if int(row["is_admin"] or 0) == 1:
+        return {"ok": False, "reason": "admin_fee_fixed"}
+    return [row]
+
+
+def _new_fee_bps(conn: sqlite3.Connection, row: sqlite3.Row, *, mode: str, new_bps: int | None) -> int:
+    if mode == "partner" and new_bps is None:
+        return fee_default_bps(conn)
+    if new_bps is None:
+        raise ValueError("fee_bps")
+    return _require_fee_bps(str(new_bps))
+
+
+def describe_fee_change(
+    conn: sqlite3.Connection,
+    *,
+    mode: str,
+    partner_id: str | None,
+    new_bps: int | None,
+    account_value: Decimal,
+) -> dict[str, Any]:
+    """Preview only. Numbers match ``plan_convert`` at the rate still in force."""
+    targets = _fee_target_rows(conn, mode=mode, partner_id=partner_id)
+    if isinstance(targets, dict):
+        return targets
+    lines: list[dict[str, Any]] = []
+    for row in targets:
+        try:
+            old_bps = effective_fee_bps(conn, row)
+            new_rate = _new_fee_bps(conn, row, mode=mode, new_bps=new_bps)
+        except ValueError:
+            return {"ok": False, "reason": "bad_fee"}
+        item: dict[str, Any] = {
+            "id": str(row["id"]),
+            "name": str(row["name"]),
+            "status": str(row["status"]),
+            "telegram_user_id": row["telegram_user_id"],
+            "is_admin": int(row["is_admin"] or 0),
+            "old_bps": old_bps,
+            "new_bps": new_rate,
+            "profit": None,
+            "fee": None,
+            "fee_units": None,
+            "cost_after": None,
+            "settle": False,
+        }
+        if str(row["status"]) == "active" and old_bps != new_rate:
+            profit = _partner_profit(conn, row, account_value)
+            if isinstance(profit, Refusal):
+                return {"ok": False, "reason": profit.reason}
+            item["profit"] = profit
+            if profit > 0:
+                v_raw = _q_usdt(Decimal(account_value))
+                n = nav(_pool_value(v_raw, payouts_due_total(conn)), total_units(conn))
+                if isinstance(n, Refusal):
+                    return {"ok": False, "reason": n.reason}
+                plan = plan_convert(
+                    units=units_from_e8(int(row["units_e8"])),
+                    cost=usdt_from_micro(int(row["cost_micro"])),
+                    fee_rate=fee_rate_from_bps(old_bps),
+                    nav=n,
+                )
+                if isinstance(plan, Refusal):
+                    if plan.reason != "no_profit":
+                        return {"ok": False, "reason": plan.reason}
+                else:
+                    item["settle"] = True
+                    item["fee"] = plan.fee
+                    item["fee_units"] = plan.fee_units
+                    item["cost_after"] = plan.cost_after
+        lines.append(item)
+    return {"ok": True, "lines": lines}
+
+
+def _claim_setting_row(
+    conn: sqlite3.Connection, *, row_id: int, token_hash: str, now_ms: int
+) -> sqlite3.Row | None:
+    cur = conn.execute(
+        """
+        UPDATE partner_web_commands
+        SET status = 'confirmed', decided_ms = ?
+        WHERE id = ? AND status = 'pending' AND expires_ms > ? AND token_hash = ?
+        """,
+        (int(now_ms), int(row_id), int(now_ms), token_hash),
+    )
+    if int(cur.rowcount) != 1:
+        return None
+    return conn.execute("SELECT * FROM partner_web_commands WHERE id = ?", (int(row_id),)).fetchone()
+
+
+def _setting_source(row: sqlite3.Row) -> str:
+    source = str(row["reason"] or "admin")
+    return source if source in ("admin", "web") else "admin"
+
+
+def commit_fee_change(
+    conn: sqlite3.Connection,
+    *,
+    row_id: int,
+    token_hash: str,
+    account_value: Decimal,
+    now_ms: int,
+    mode: str,
+    partner_id: str | None,
+    new_bps: int | None,
+    expected_epoch_id: int | None = None,
+) -> dict[str, Any]:
+    """Claim the pending row, settle accrued profit, then store the new rate. One transaction.
+
+    ``expected_epoch_id`` is the epoch captured before the account read. None
+    means there was no epoch. A different id now refuses ``stale_epoch`` and
+    writes nothing, including the claim.
+    """
+    try:
+        with transaction(conn):
+            changed = _changed_epoch_refusal(conn, expected_epoch_id)
+            if changed is not None:
+                raise _SettingAbort(changed)
+            claimed = _claim_setting_row(conn, row_id=row_id, token_hash=token_hash, now_ms=now_ms)
+            if claimed is None:
+                return {"ok": False, "reason": "closed"}
+            from jarvise_assist.partner_epoch import command_before_cutover
+
+            if command_before_cutover(conn, int(claimed["created_ms"])):
+                raise _SettingAbort({"ok": False, "reason": "stale_epoch"})
+            applied = _write_fee_change(
+                conn,
+                account_value=account_value,
+                now_ms=now_ms,
+                mode=mode,
+                partner_id=partner_id,
+                new_bps=new_bps,
+                source=_setting_source(claimed),
+            )
+            if not applied.get("ok"):
+                raise _SettingAbort(applied)
+            return applied
+    except _SettingAbort as exc:
+        return exc.result
+
+
+def _write_fee_change(
+    conn: sqlite3.Connection,
+    *,
+    account_value: Decimal,
+    now_ms: int,
+    mode: str,
+    partner_id: str | None,
+    new_bps: int | None,
+    source: str,
+) -> dict[str, Any]:
+    targets = _fee_target_rows(conn, mode=mode, partner_id=partner_id)
+    if isinstance(targets, dict):
+        return targets
+    notices: list[dict[str, Any]] = []
+    try:
+        if mode == "default":
+            stored_new = _require_fee_bps(str(new_bps))
+        elif new_bps is None:
+            stored_new = None
+        else:
+            stored_new = _require_fee_bps(str(new_bps))
+    except ValueError:
+        return {"ok": False, "reason": "bad_fee"}
+    for row in targets:
+        current = get_partner(conn, str(row["id"]))
+        if current is None:
+            return {"ok": False, "reason": "not_found"}
+        old_bps = effective_fee_bps(conn, current)
+        new_rate = fee_default_bps(conn) if stored_new is None else stored_new
+        rate_changed = old_bps != new_rate
+        active = str(current["status"]) == "active"
+        settled_ok = False
+        if active and rate_changed:
+            profit = _partner_profit(conn, current, account_value)
+            if isinstance(profit, Refusal):
+                return {"ok": False, "reason": profit.reason}
+            if profit > 0:
+                settled = _apply_convert_tx(
+                    conn,
+                    str(current["id"]),
+                    account_value,
+                    now_ms,
+                    note=FEE_CHANGE_NOTE,
+                )
+                if not settled.get("ok") and settled.get("reason") != "no_profit":
+                    return settled
+                settled_ok = bool(settled.get("ok"))
+            notices.append(
+                {
+                    "id": str(current["id"]),
+                    "old_bps": old_bps,
+                    "new_bps": new_rate,
+                    "settled": settled_ok,
+                }
+            )
+    if mode == "default":
+        old_raw = _setting_raw(conn, FEE_DEFAULT_KEY)
+        conn.execute(
+            """
+            UPDATE partner_settings
+            SET value = ?, updated_ms = ?, updated_by = ?
+            WHERE key = ?
+            """,
+            (str(stored_new), int(now_ms), source, FEE_DEFAULT_KEY),
+        )
+        _log_setting(
+            conn,
+            key=FEE_DEFAULT_KEY,
+            partner_id=None,
+            old_value=old_raw,
+            new_value=str(stored_new),
+            source=source,
+            now_ms=now_ms,
+        )
+    else:
+        assert partner_id is not None
+        current = get_partner(conn, partner_id)
+        if current is None:
+            return {"ok": False, "reason": "not_found"}
+        old_override = current["fee_rate_override_bps"]
+        conn.execute(
+            """
+            UPDATE partner
+            SET fee_rate_override_bps = ?, updated_at_ms = ?
+            WHERE id = ?
+            """,
+            (stored_new, int(now_ms), partner_id),
+        )
+        _log_setting(
+            conn,
+            key="fee_rate_override_bps",
+            partner_id=partner_id,
+            old_value=None if old_override is None else str(int(old_override)),
+            new_value=None if stored_new is None else str(stored_new),
+            source=source,
+            now_ms=now_ms,
+        )
+    return {"ok": True, "notices": notices}
+
+
+def commit_limit_change(
+    conn: sqlite3.Connection,
+    *,
+    row_id: int,
+    token_hash: str,
+    now_ms: int,
+    kind: str,
+    new_value: str,
+    expected_epoch_id: int | None = None,
+) -> dict[str, Any]:
+    """Claim the pending row and store the limit. One transaction.
+
+    ``expected_epoch_id`` is the epoch captured before the confirm does any
+    external read. A different id refuses ``stale_epoch`` and writes nothing.
+    """
+    canonical = canonical_limit_value(kind, new_value)
+    key = _LIMIT_KIND_KEY.get(kind)
+    if canonical is None or key is None:
+        return {"ok": False, "reason": "bad_limit"}
+    try:
+        with transaction(conn):
+            changed = _changed_epoch_refusal(conn, expected_epoch_id)
+            if changed is not None:
+                raise _SettingAbort(changed)
+            claimed = _claim_setting_row(conn, row_id=row_id, token_hash=token_hash, now_ms=now_ms)
+            if claimed is None:
+                return {"ok": False, "reason": "closed"}
+            from jarvise_assist.partner_epoch import command_before_cutover
+
+            if command_before_cutover(conn, int(claimed["created_ms"])):
+                raise _SettingAbort({"ok": False, "reason": "stale_epoch"})
+            source = _setting_source(claimed)
+            try:
+                old_raw = _setting_raw(conn, key)
+                missing = False
+            except ValueError:
+                # No migration: the telegram row is created on the first confirmed change.
+                if kind != "telegram":
+                    raise
+                old_raw = TELEGRAM_PARTNER_DEFAULT
+                missing = True
+            if missing:
+                conn.execute(
+                    """
+                    INSERT INTO partner_settings (key, value, updated_ms, updated_by)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (key, canonical, int(now_ms), source),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE partner_settings
+                    SET value = ?, updated_ms = ?, updated_by = ?
+                    WHERE key = ?
+                    """,
+                    (canonical, int(now_ms), source, key),
+                )
+            _log_setting(
+                conn,
+                key=key,
+                partner_id=None,
+                old_value=old_raw,
+                new_value=canonical,
+                source=source,
+                now_ms=now_ms,
+            )
+            return {"ok": True, "key": key, "old_value": old_raw, "new_value": canonical}
+    except _SettingAbort as exc:
+        return exc.result
 
 
 def _bad_number(value: Decimal) -> dict[str, Any] | None:
@@ -128,38 +851,115 @@ def name_key(name: str) -> str:
     return unicodedata.normalize("NFKC", str(name)).strip().casefold()
 
 
+def _changed_epoch_refusal(conn: sqlite3.Connection, expected_epoch_id: int | None) -> dict[str, Any] | None:
+    """Refuse when the latest epoch is not the one captured before the read.
+
+    None matches only when there is still no epoch. This only reads.
+    """
+    from jarvise_assist.partner_epoch import latest_epoch_id
+
+    if latest_epoch_id(conn) != expected_epoch_id:
+        return {"ok": False, "reason": "stale_epoch"}
+    return None
+
+
+def _stored_command_refusal(
+    conn: sqlite3.Connection,
+    *,
+    command_id: int | None,
+    command_created_ms: int | None,
+    expected_epoch_id: int | None = None,
+) -> dict[str, Any] | None:
+    """Refuse a stored web command inside the caller's immediate transaction.
+
+    Typed owner chat passes no row, and this returns None. A stored command
+    must still be ``confirmed``, must have been created at or after the latest
+    cutover, and must still see the epoch id captured before dispatch. The
+    passed creation time and the row's own time are both checked, so a newer
+    stamp cannot carry an older row. This only reads.
+    """
+    if command_id is None and command_created_ms is None:
+        return None
+    if command_id is None or command_created_ms is None:
+        return {"ok": False, "reason": "command_cancelled"}
+    changed = _changed_epoch_refusal(conn, expected_epoch_id)
+    if changed is not None:
+        return changed
+    from jarvise_assist.partner_epoch import command_before_cutover
+
+    if command_before_cutover(conn, int(command_created_ms)):
+        return {"ok": False, "reason": "stale_epoch"}
+    row = conn.execute(
+        "SELECT status, created_ms FROM partner_web_commands WHERE id = ?",
+        (int(command_id),),
+    ).fetchone()
+    if row is None or str(row["status"]) != "confirmed":
+        return {"ok": False, "reason": "command_cancelled"}
+    if command_before_cutover(conn, int(row["created_ms"])):
+        return {"ok": False, "reason": "stale_epoch"}
+    if int(row["created_ms"]) != int(command_created_ms):
+        return {"ok": False, "reason": "command_cancelled"}
+    return None
+
+
 def create_partner(
     conn: sqlite3.Connection,
     *,
     name: str,
     is_admin: bool = False,
     now_ms: int,
-    fee_rate_bps: int = 5000,
+    fee_rate_bps: int | None = None,
+    command_id: int | None = None,
+    command_created_ms: int | None = None,
+    expected_epoch_id: int | None = None,
 ) -> dict[str, Any]:
     """Insert a partner row. Admin forces fee_rate_bps = 0.
 
-    The name check and the insert share one transaction. A second admin still
-    raises ``IntegrityError`` from the single-admin index.
+    An omitted rate stores the current default and leaves the override NULL.
+    The name check and the insert share one transaction. A name that is in use,
+    or still inside the freed-name hold, is ``duplicate_name``. A second admin
+    still raises ``IntegrityError`` from the single-admin index.
     """
     stored = str(name).strip()
     key = name_key(stored)
     if not key:
         return {"ok": False, "reason": "bad_name"}
     pid = _new_partner_id()
-    fee = 0 if is_admin else int(fee_rate_bps)
     ts = int(now_ms)
     with transaction(conn):
+        refused = _stored_command_refusal(
+            conn,
+            command_id=command_id,
+            command_created_ms=command_created_ms,
+            expected_epoch_id=expected_epoch_id,
+        )
+        if refused is not None:
+            return refused
+        if is_admin:
+            fee = 0
+            override = None
+        elif fee_rate_bps is None:
+            fee = fee_default_bps(conn)
+            override = None
+        else:
+            fee = int(fee_rate_bps)
+            override = None if fee == fee_default_bps(conn) else fee
         taken = conn.execute("SELECT name FROM partner").fetchall()
         if any(name_key(str(row["name"])) == key for row in taken):
+            return {"ok": False, "reason": "duplicate_name"}
+        # Local import: partner_username imports this module at load time.
+        from jarvise_assist.partner_username import name_is_held
+
+        if name_is_held(conn, key, ts):
             return {"ok": False, "reason": "duplicate_name"}
         conn.execute(
             """
             INSERT INTO partner (
-                id, name, is_admin, fee_rate_bps, units_e8, cost_micro, status,
-                created_at_ms, updated_at_ms
-            ) VALUES (?, ?, ?, ?, 0, 0, 'active', ?, ?)
+                id, name, is_admin, fee_rate_bps, fee_rate_override_bps,
+                units_e8, cost_micro, status, created_at_ms, updated_at_ms
+            ) VALUES (?, ?, ?, ?, ?, 0, 0, 'active', ?, ?)
             """,
-            (pid, stored, 1 if is_admin else 0, fee, ts, ts),
+            (pid, stored, 1 if is_admin else 0, fee, override, ts, ts),
         )
     return {"ok": True, "partner_id": pid}
 
@@ -190,7 +990,15 @@ def payouts_due_total(conn: sqlite3.Connection) -> Decimal:
     return usdt_from_micro(int(row["s"]))
 
 
-def create_invite(conn: sqlite3.Connection, partner_id: str, *, now_ms: int) -> dict[str, Any]:
+def create_invite(
+    conn: sqlite3.Connection,
+    partner_id: str,
+    *,
+    now_ms: int,
+    command_id: int | None = None,
+    command_created_ms: int | None = None,
+    expected_epoch_id: int | None = None,
+) -> dict[str, Any]:
     """Issue a one-time invite code; store only the sha256 hash."""
     row = get_partner(conn, partner_id)
     if row is None:
@@ -203,8 +1011,16 @@ def create_invite(conn: sqlite3.Connection, partner_id: str, *, now_ms: int) -> 
         return {"ok": False, "reason": "already_bound"}
     code = secrets.token_urlsafe(24)
     digest = hashlib.sha256(code.encode()).hexdigest()
-    expires = int(now_ms) + INVITE_TTL_MS
+    expires = int(now_ms) + invite_ttl_ms(conn)
     with transaction(conn):
+        refused = _stored_command_refusal(
+            conn,
+            command_id=command_id,
+            command_created_ms=command_created_ms,
+            expected_epoch_id=expected_epoch_id,
+        )
+        if refused is not None:
+            return refused
         conn.execute(
             """
             UPDATE partner
@@ -231,7 +1047,11 @@ def bind_invite(
     commit together. A due payout returns ``closed_payout_due`` and writes
     nothing (the new invite hash and the old binding stay as they are).
     There is no reopen: the new row is a separate account.
+
+    When partner Telegram is off, refuse before any write.
     """
+    if not get_telegram_partner_enabled(conn):
+        return {"ok": False, "reason": "telegram_partner_off"}
     tg = str(telegram_user_id)
     if tg == str(admin_chat_id):
         return {"ok": False, "reason": "admin_id"}
@@ -282,8 +1102,24 @@ def bind_invite(
         return {"ok": False, "reason": "tg_in_use"}
 
 
-def unbind_partner(conn: sqlite3.Connection, partner_id: str, *, now_ms: int) -> dict[str, Any]:
+def unbind_partner(
+    conn: sqlite3.Connection,
+    partner_id: str,
+    *,
+    now_ms: int,
+    command_id: int | None = None,
+    command_created_ms: int | None = None,
+    expected_epoch_id: int | None = None,
+) -> dict[str, Any]:
     with transaction(conn):
+        refused = _stored_command_refusal(
+            conn,
+            command_id=command_id,
+            command_created_ms=command_created_ms,
+            expected_epoch_id=expected_epoch_id,
+        )
+        if refused is not None:
+            return refused
         row = get_partner(conn, partner_id)
         if row is None:
             return {"ok": False, "reason": "not_found"}
@@ -336,19 +1172,32 @@ def close_summary(conn: sqlite3.Connection, partner_id: str) -> dict[str, Any]:
     row = get_partner(conn, pid)
     if row is None:
         return {"ok": False, "reason": "not_found"}
-    joined = conn.execute(
-        """
-        SELECT MIN(created_at_ms) AS m
-        FROM partner_event
-        WHERE partner_id = ? AND kind = 'deposit'
-        """,
-        (pid,),
-    ).fetchone()
+    from jarvise_assist.partner_epoch import join_event_floor
+
+    join_floor = join_event_floor(conn)
+    if join_floor is None:
+        joined = conn.execute(
+            """
+            SELECT MIN(created_at_ms) AS m
+            FROM partner_event -- partner-event: all-history
+            WHERE partner_id = ? AND kind = 'deposit'
+            """,
+            (pid,),
+        ).fetchone()
+    else:
+        joined = conn.execute(
+            """
+            SELECT MIN(created_at_ms) AS m
+            FROM partner_event -- partner-event: floor
+            WHERE partner_id = ? AND kind = 'deposit' AND rowid > ?
+            """,
+            (pid, join_floor),
+        ).fetchone()
     joined_at = int(joined["m"]) if joined is not None and joined["m"] is not None else None
     close_ev = conn.execute(
         """
         SELECT created_at_ms, cash_micro
-        FROM partner_event
+        FROM partner_event -- partner-event: all-history
         WHERE partner_id = ? AND kind = 'close'
         ORDER BY rowid DESC
         LIMIT 1
@@ -451,7 +1300,7 @@ def view_partner(conn: sqlite3.Connection, partner_id: str, account_value: Decim
     v = value_of(
         units=units_from_e8(int(row["units_e8"])),
         cost=usdt_from_micro(int(row["cost_micro"])),
-        fee_rate=fee_rate_from_bps(int(row["fee_rate_bps"])),
+        fee_rate=_row_fee_rate(conn, row),
         nav=n,
     )
     return {
@@ -688,7 +1537,7 @@ def deposit_kyc_required(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
         return False
     hit = conn.execute(
         """
-        SELECT 1 FROM partner_event
+        SELECT 1 FROM partner_event -- partner-event: all-history
         WHERE partner_id = ? AND kind = 'deposit'
         LIMIT 1
         """,
@@ -783,6 +1632,7 @@ def _apply_convert_tx(
     now_ms: int,
     request_id: str | None = None,
     origin: str | None = None,
+    note: str | None = None,
 ) -> dict[str, Any]:
     bad = _bad_number(account_value)
     if bad:
@@ -796,7 +1646,7 @@ def _apply_convert_tx(
         return closed
     if _has_pending_deposit(conn, now_ms):
         return {"ok": False, "reason": "deposit_pending"}
-    no_admin = _require_admin_for_fee(conn, int(row["fee_rate_bps"]))
+    no_admin = _require_admin_for_fee(conn, effective_fee_bps(conn, row))
     if no_admin:
         return no_admin
     u_before = total_units(conn)
@@ -808,7 +1658,7 @@ def _apply_convert_tx(
     plan = plan_convert(
         units=units_from_e8(int(row["units_e8"])),
         cost=usdt_from_micro(int(row["cost_micro"])),
-        fee_rate=fee_rate_from_bps(int(row["fee_rate_bps"])),
+        fee_rate=_row_fee_rate(conn, row),
         nav=n,
     )
     if isinstance(plan, Refusal):
@@ -842,6 +1692,7 @@ def _apply_convert_tx(
         payouts_due=due,
         request_id=request_id,
         origin=origin,
+        note=note,
     )
     fee_eid = _credit_fee_to_admin(
         conn,
@@ -888,7 +1739,7 @@ def _apply_withdraw_profit_tx(
         return closed
     if _has_pending_deposit(conn, now_ms):
         return {"ok": False, "reason": "deposit_pending"}
-    no_admin = _require_admin_for_fee(conn, int(row["fee_rate_bps"]))
+    no_admin = _require_admin_for_fee(conn, effective_fee_bps(conn, row))
     if no_admin:
         return no_admin
     u_before = total_units(conn)
@@ -900,7 +1751,7 @@ def _apply_withdraw_profit_tx(
     plan = plan_withdraw_profit(
         units=units_from_e8(int(row["units_e8"])),
         cost=usdt_from_micro(int(row["cost_micro"])),
-        fee_rate=fee_rate_from_bps(int(row["fee_rate_bps"])),
+        fee_rate=_row_fee_rate(conn, row),
         nav=n,
     )
     if isinstance(plan, Refusal):
@@ -992,7 +1843,7 @@ def _apply_close_tx(
         return closed
     if _has_pending_deposit(conn, now_ms):
         return {"ok": False, "reason": "deposit_pending"}
-    no_admin = _require_admin_for_fee(conn, int(row["fee_rate_bps"]))
+    no_admin = _require_admin_for_fee(conn, effective_fee_bps(conn, row))
     if no_admin:
         return no_admin
     if int(row["is_admin"]) == 1:
@@ -1017,7 +1868,7 @@ def _apply_close_tx(
     plan = plan_close(
         units=partner_units,
         cost=partner_cost,
-        fee_rate=fee_rate_from_bps(int(row["fee_rate_bps"])),
+        fee_rate=_row_fee_rate(conn, row),
         nav=n,
     )
     if isinstance(plan, Refusal):
@@ -1218,11 +2069,44 @@ def apply_adjust_cost(
     reason: str,
     account_value: Decimal,
     now_ms: int,
+    *,
+    command_id: int | None = None,
+    command_created_ms: int | None = None,
+    expected_epoch_id: int | None = None,
 ) -> dict[str, Any]:
     with transaction(conn):
+        refused = _stored_command_refusal(
+            conn,
+            command_id=command_id,
+            command_created_ms=command_created_ms,
+            expected_epoch_id=expected_epoch_id,
+        )
+        if refused is not None:
+            return refused
         return _apply_adjust_cost_tx(
             conn, partner_id, new_cost, reason, account_value, now_ms, origin="manual"
         )
+
+
+# Portal deposit FX audit fields (migration 44) -> partner_request columns.
+DEPOSIT_FX_COLUMNS: dict[str, str] = {
+    "rate": "deposit_fx_rate",
+    "base_rate": "deposit_fx_base_rate",
+    "source": "deposit_fx_source",
+    "spread_bps": "deposit_fx_spread_bps",
+    "quote_id": "deposit_fx_quote_id",
+    "quote_expires_at_ms": "deposit_fx_quote_expires_at_ms",
+    "requoted": "deposit_fx_requoted",
+}
+
+
+def deposit_quote_used(conn: sqlite3.Connection, quote_id: str) -> bool:
+    """True when a locked FX quote id is already stored on any request (any status)."""
+    row = conn.execute(
+        "SELECT 1 FROM partner_request WHERE deposit_fx_quote_id = ? LIMIT 1",
+        (str(quote_id),),
+    ).fetchone()
+    return row is not None
 
 
 def create_request(
@@ -1233,6 +2117,10 @@ def create_request(
     amount: Decimal | None = None,
     *,
     source: str,
+    deposit_thb_satang: int | None = None,
+    deposit_fx: dict[str, Any] | None = None,
+    slip_relpath: str | None = None,
+    request_id: str | None = None,
 ) -> dict[str, Any]:
     """Create a pending partner_request.
 
@@ -1240,6 +2128,13 @@ def create_request(
     states; all other quote_* columns stay NULL in this phase. ``source`` is
     required: ``portal`` when the partner submitted it, ``admin`` for owner
     commands. Unknown values return ``bad_source``.
+
+    Portal deposits may pass ``deposit_thb_satang`` and ``deposit_fx`` (keys of
+    ``DEPOSIT_FX_COLUMNS``) so the THB amount and the FX decision are stored in
+    the same INSERT as the request, together with ``slip_relpath`` when the
+    slip file is already on disk (callers pre-pick ``request_id`` for its name).
+    A ``quote_id`` already stored on any request returns ``quote_used``; each
+    locked quote serves one request only.
     """
     if kind not in _REQUEST_KINDS:
         return {"ok": False, "reason": "bad_kind"}
@@ -1254,7 +2149,7 @@ def create_request(
             if bad:
                 return bad
             amount_q = _q_usdt(amount)
-            if amount_q < MIN_DEPOSIT_USDT:
+            if amount_q < min_deposit_usdt(conn):
                 return {"ok": False, "reason": "below_min_deposit"}
             quote_gross = usdt_to_micro(amount_q)
         elif amount is not None:
@@ -1288,17 +2183,62 @@ def create_request(
         if pending is not None:
             return {"ok": False, "reason": "request_pending"}
 
-        rid = _new_request_id()
-        expires = ts + REQUEST_TTL_MS
-        conn.execute(
-            """
-            INSERT INTO partner_request (
-                id, partner_id, kind, status, payout_state,
-                quote_gross_micro, created_at_ms, expires_at_ms, source
-            ) VALUES (?, ?, ?, 'pending', 'none', ?, ?, ?, ?)
-            """,
-            (rid, partner_id, kind, quote_gross, ts, expires, source),
-        )
+        extra_cols: list[str] = []
+        extra_vals: list[Any] = []
+        if kind == "deposit" and deposit_thb_satang is not None:
+            extra_cols.append("deposit_thb_satang")
+            extra_vals.append(int(deposit_thb_satang))
+        if kind == "deposit" and slip_relpath is not None:
+            extra_cols.append("slip_relpath")
+            extra_vals.append(str(slip_relpath))
+        if kind == "deposit" and deposit_fx:
+            unknown = set(deposit_fx) - set(DEPOSIT_FX_COLUMNS)
+            if unknown:
+                return {"ok": False, "reason": "bad_args"}
+            quote_id = deposit_fx.get("quote_id")
+            if quote_id is not None and deposit_quote_used(conn, str(quote_id)):
+                return {"ok": False, "reason": "quote_used"}
+            for key, column in DEPOSIT_FX_COLUMNS.items():
+                if key in deposit_fx:
+                    extra_cols.append(column)
+                    extra_vals.append(deposit_fx[key])
+
+        rid = str(request_id) if request_id else _new_request_id()
+        expires = ts + request_ttl_ms(conn)
+        cols = [
+            "id",
+            "partner_id",
+            "kind",
+            "status",
+            "payout_state",
+            "quote_gross_micro",
+            "created_at_ms",
+            "expires_at_ms",
+            "source",
+            *extra_cols,
+        ]
+        vals: list[Any] = [
+            rid,
+            partner_id,
+            kind,
+            "pending",
+            "none",
+            quote_gross,
+            ts,
+            expires,
+            source,
+            *extra_vals,
+        ]
+        marks = ", ".join("?" for _ in cols)
+        try:
+            conn.execute(
+                f"INSERT INTO partner_request ({', '.join(cols)}) VALUES ({marks})",  # column names are fixed above
+                tuple(vals),
+            )
+        except sqlite3.IntegrityError as exc:
+            if deposit_fx and deposit_fx.get("quote_id") is not None and "deposit_fx_quote_id" in str(exc):
+                return {"ok": False, "reason": "quote_used"}
+            raise
         return {"ok": True, "request_id": rid, "expires_at_ms": expires}
 
 
@@ -1560,7 +2500,10 @@ def _owner_tx_already_in_ledger(
     note: str | None,
 ) -> bool:
     if event_id is not None:
-        row = conn.execute("SELECT 1 AS n FROM partner_event WHERE id = ?", (event_id,)).fetchone()
+        row = conn.execute(
+            "SELECT 1 AS n FROM partner_event WHERE id = ? -- partner-event: all-history",
+            (event_id,),
+        ).fetchone()
         if row is not None:
             return True
     tran_id = _note_tran_id(note)
@@ -1568,7 +2511,7 @@ def _owner_tx_already_in_ledger(
         return False
     rows = conn.execute(
         """
-        SELECT id, note FROM partner_event
+        SELECT id, note FROM partner_event -- partner-event: all-history
         WHERE kind IN ('owner_deposit', 'owner_redeem') AND note IS NOT NULL
         """
     ).fetchall()
@@ -1624,7 +2567,7 @@ def owner_events_after(conn: sqlite3.Connection, t_ms: int, *, historical: bool 
     if historical:
         late_ev = conn.execute(
             """
-            SELECT COUNT(*) AS n FROM partner_event
+            SELECT COUNT(*) AS n FROM partner_event -- partner-event: all-history
             WHERE CASE
                 WHEN kind IN ('owner_deposit', 'owner_redeem')
                  AND effective_at_ms IS NOT NULL
@@ -1640,7 +2583,7 @@ def owner_events_after(conn: sqlite3.Connection, t_ms: int, *, historical: bool 
     else:
         late_ev = conn.execute(
             """
-            SELECT COUNT(*) AS n FROM partner_event
+            SELECT COUNT(*) AS n FROM partner_event -- partner-event: all-history
             WHERE created_at_ms > ?
                OR COALESCE(effective_at_ms, created_at_ms) > ?
             """,
@@ -1771,6 +2714,11 @@ def _apply_owner_tx(
         conn, event_id=eid if event_id is not None else None, kind=kind, note=note
     ):
         return {"ok": True, "reason": "already_recorded", "event_ids": [eid], "kind": kind}
+    if effective_at_ms is not None:
+        from jarvise_assist.partner_epoch import transfer_before_epoch
+
+        if transfer_before_epoch(conn, int(effective_at_ms)):
+            return {"ok": False, "reason": "transfer_before_epoch"}
     if refuse_events_after_ms is not None:
         late = owner_events_after(conn, int(refuse_events_after_ms), historical=True)
         if late is not None:
@@ -1917,8 +2865,16 @@ def apply_owner_deposit(
 
 
 def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Fold partner_event by rowid and compare to cached partner rows."""
+    """Fold partner_event by rowid and compare to cached partner rows.
+
+    After an epoch, the fold starts at zero on rows above the cutover. With no
+    epoch the floor is 0, and ``rowid > 0`` is every stored row.
+    """
+    from jarvise_assist.partner_epoch import event_floor_rowid, retire_event_ids
+
     mismatches: list[dict[str, Any]] = []
+    floor = event_floor_rowid(conn)
+    retire_ids = retire_event_ids(conn)
     partners = list_partners(conn)
     for p in partners:
         pid = str(p["id"])
@@ -1928,11 +2884,11 @@ def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
             """
             SELECT id, kind, units_delta_e8, cost_delta_micro,
                    units_after_e8, cost_after_micro
-            FROM partner_event
-            WHERE partner_id = ?
+            FROM partner_event -- partner-event: floor
+            WHERE partner_id = ? AND rowid > ?
             ORDER BY rowid
             """,
-            (pid,),
+            (pid, floor),
         ).fetchall()
         last_kind: str | None = None
         for ev in events:
@@ -1957,6 +2913,18 @@ def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
             cached_u = units_from_e8(int(p["units_e8"]))
             cached_c = usdt_from_micro(int(p["cost_micro"]))
             status = str(p["status"])
+            if not events and floor > 0 and status == "closed" and cached_u == 0 and cached_c == 0:
+                prior = conn.execute(
+                    """
+                    SELECT 1
+                    FROM partner_event -- partner-event: all-history
+                    WHERE partner_id = ? AND rowid <= ?
+                    LIMIT 1
+                    """,
+                    (pid, floor),
+                ).fetchone()
+                if prior is not None:
+                    continue
             expect_closed = last_kind == "close"
             if expect_closed:
                 if status != "closed" or cached_u != 0 or cached_c != 0:
@@ -1997,7 +2965,7 @@ def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
         status = str(req["status"])
         matching = conn.execute(
             """
-            SELECT id, kind FROM partner_event
+            SELECT id, kind FROM partner_event -- partner-event: all-history
             WHERE request_id = ? AND kind != 'fee_credit'
             """,
             (rid,),
@@ -2015,7 +2983,7 @@ def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
             event = (
                 conn.execute(
                     """
-                    SELECT cash_micro FROM partner_event
+                    SELECT cash_micro FROM partner_event -- partner-event: all-history
                     WHERE request_id = ? AND kind = ?
                     """,
                     (rid, kind),
@@ -2078,8 +3046,9 @@ def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
 
     events_all = conn.execute(
         """
-        SELECT id, partner_id, kind, request_id
-        FROM partner_event
+        SELECT id, partner_id, kind, request_id, rowid, cash_micro,
+               units_delta_e8, note, actor
+        FROM partner_event -- partner-event: all-history
         ORDER BY rowid
         """
     ).fetchall()
@@ -2091,6 +3060,17 @@ def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
             # Owner flows have no request_id. Do not flag them as withdraw/close.
             continue
         if kind in ("withdraw_profit", "close") and rid is None:
+            note = str(ev["note"] or "")
+            # A later epoch moves the floor past this close. The stored id still marks it.
+            if (
+                kind == "close"
+                and eid in retire_ids
+                and int(ev["cash_micro"]) == 0
+                and int(ev["units_delta_e8"]) == 0
+                and str(ev["actor"]) == "owner_reset"
+                and note.startswith("epoch_retire:")
+            ):
+                continue
             mismatches.append({"event_id": eid, "kind": kind, "request_id": None})
             continue
         if rid is None:
@@ -2124,16 +3104,20 @@ def verify_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
 
 def _owner_flow_invariants(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """I2 total-units chain, I3 owner NAV identity, I5 non-negative, I6 admin-only."""
+    from jarvise_assist.partner_epoch import event_floor_rowid
+
     rows = conn.execute(
         """
         SELECT e.id, e.partner_id, e.kind, e.related_event_id,
                e.total_units_before_e8, e.units_delta_e8, e.units_after_e8,
                e.cost_after_micro, e.nav, e.account_value_micro, e.cash_micro,
                e.payouts_due_micro, p.is_admin
-        FROM partner_event e
+        FROM partner_event e -- partner-event: floor
         JOIN partner p ON p.id = e.partner_id
+        WHERE e.rowid > ?
         ORDER BY e.rowid
-        """
+        """,
+        (event_floor_rowid(conn),),
     ).fetchall()
     out: list[dict[str, Any]] = []
     running = 0

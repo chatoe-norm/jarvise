@@ -437,7 +437,7 @@ def format_move_stop_advice(
 ) -> str:
     """Move-stop advice body. Levels already tick-rounded by the caller.
 
-    ``with_button=False`` is the 07:30 flush: the stop was not moved and there
+    ``with_button=False`` is the 08:20 flush: the stop was not moved and there
     is no button, so the text must not mention a button or an expiry.
     """
     side_l = side.lower()

@@ -18,7 +18,7 @@ from jarvise_exchange.registry import (
     resolve_venue_client,
 )
 from jarvise_exchange.sync import sync_spot_balances
-from jarvise_trade.auth import resolve_trade_auth
+from jarvise_trade.auth import SpotWindowRefused, resolve_trade_auth
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB = REPO_ROOT / "data" / "analytics" / "jarvise.db"
@@ -198,6 +198,9 @@ def check_key(
 
     try:
         auth = resolve_trade_auth() if trade else resolve_binance_auth()
+    except SpotWindowRefused as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(2) from exc
     except (OSError, ValueError, TypeError) as exc:
         typer.echo(f"Binance auth config error: {exc}", err=True)
         raise typer.Exit(2) from exc

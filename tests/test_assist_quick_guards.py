@@ -278,8 +278,12 @@ def test_p_keyboard_literals() -> None:
     }
 
 
-def test_p_unchanged_watch_day_and_night(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("night_hold", ["false", "true"])
+def test_p_unchanged_watch_day_and_night(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, night_hold: str
+) -> None:
     _patch_sync_idle(monkeypatch)
+    monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", night_hold)
 
     def seed_b(conn: Any, now: int) -> None:
         _seed_non_open_quick(conn, now_ms=now)
@@ -397,7 +401,11 @@ def test_p_unchanged_build_existing_ideas(tmp_path: Path) -> None:
     assert any(s == "BTCUSDT" for s, _, _ in snaps[0])
 
 
-def test_p_unchanged_signals_and_morning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("night_hold", ["false", "true"])
+def test_p_unchanged_signals_and_morning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, night_hold: str
+) -> None:
+    monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", night_hold)
     monkeypatch.delenv("JARVISE_ASSIST_EXECUTE", raising=False)
 
     def setup_and_run(conn: Any, now: int) -> dict[str, Any]:
@@ -596,8 +604,12 @@ def test_n_quick_symbols(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("quick_kind", ["trade", "registration"])
-def test_n_watch_skips_quick_symbol(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quick_kind: str) -> None:
+@pytest.mark.parametrize("night_hold", ["false", "true"])
+def test_n_watch_skips_quick_symbol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quick_kind: str, night_hold: str
+) -> None:
     _patch_sync_idle(monkeypatch)
+    monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", night_hold)
     conn = open_db(tmp_path / f"w_{quick_kind}.db")
     now = _ms_bangkok(2026, 11, 14, 12, 0)
     if quick_kind == "trade":
@@ -951,6 +963,7 @@ def test_n_signals_execute_off_skip_only(tmp_path: Path, monkeypatch: pytest.Mon
 
 
 def test_n_morning_sends_held_with_quick_then_normal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HERMES_NIGHT_HOLD_ENABLED", "true")
     monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
     conn = open_db(tmp_path / "morn_q.db")
     night = _ms_bangkok(2026, 11, 13, 23, 45)

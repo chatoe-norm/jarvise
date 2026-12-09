@@ -58,7 +58,6 @@ _KYC_LEGACY = pk._KYC_LEGACY
 _START_RE = re.compile(r"^/start(@[A-Za-z0-9_]+)?\s+([A-Za-z0-9_-]{20,64})$")
 _DEP_TEXT_RE = re.compile(r"^ฝาก\s+(\S+)$")
 _KIND_CODE = {"cv": "convert", "wd": "withdraw_profit", "cl": "close"}
-_BAD_DEP_TEXT = f"จำนวนไม่ถูกต้อง (ขั้นต่ำ {ps.MIN_DEPOSIT_USDT} USDT)"
 
 # Portal-only V cache: (AccountValue, read_at_ms, due_total, total_units) or None
 # Unrecorded display cache lives in partner_unrecorded (shared with admin).
@@ -330,7 +329,7 @@ def _estimate(
         return n.reason
     units = ps.units_from_e8(int(row["units_e8"]))
     cost = ps.usdt_from_micro(int(row["cost_micro"]))
-    fee_rate = ps.fee_rate_from_bps(int(row["fee_rate_bps"]))
+    fee_rate = ps.fee_rate_from_bps(ps.effective_fee_bps(conn, row))
     if kind == "convert":
         cv = pl.plan_convert(units=units, cost=cost, fee_rate=fee_rate, nav=n)
         if isinstance(cv, pl.Refusal):
@@ -526,8 +525,9 @@ def _handle_deposit_text(
         send_to_partner(send, row, _KYC_BEFORE_DEPOSIT)
         return {"ok": False, "reason": "kyc_required"}
     amount = parse_amount(amount_raw, allow_zero=False)
-    if amount is None or amount < ps.MIN_DEPOSIT_USDT:
-        send_to_partner(send, row, _BAD_DEP_TEXT)
+    floor = ps.min_deposit_usdt(conn)
+    if amount is None or amount < floor:
+        send_to_partner(send, row, f"จำนวนไม่ถูกต้อง (ขั้นต่ำ {floor} USDT)")
         return {"ok": False, "reason": "bad_amount"}
     created = ps.create_request(conn, str(row["id"]), "deposit", now_ms, amount=amount, source="portal")
     if not created.get("ok"):
@@ -535,7 +535,7 @@ def _handle_deposit_text(
         if reason == "request_pending":
             send_to_partner(send, row, "มีคำขอค้างอยู่ รอแอดมิน")
             return {"ok": False, "reason": "request_pending"}
-        send_to_partner(send, row, _BAD_DEP_TEXT)
+        send_to_partner(send, row, f"จำนวนไม่ถูกต้อง (ขั้นต่ำ {floor} USDT)")
         return {"ok": False, "reason": reason}
     rid = str(created["request_id"])
     send_to_partner(send, row, f"แจ้งฝาก {fmt_usdt(amount)} USDT แล้ว รอแอดมินยืนยัน")
@@ -741,6 +741,8 @@ def handle_portal_text(
     now_ms: int,
     delete: Any = None,
 ) -> dict[str, Any]:
+    if not ps.get_telegram_partner_enabled(conn):
+        return {"ignored": "partner_telegram_off"}
     raw_chat = message.get("chat")
     chat: dict[str, Any] = raw_chat if isinstance(raw_chat, dict) else {}
     raw_from = message.get("from")
@@ -969,7 +971,8 @@ def _submit_request(
             cash, fee, _ = est
     mid = msg.get("message_id")
     partner_chat = str(row["telegram_user_id"])
-    done = "ส่งคำขอแล้ว รอแอดมินยืนยัน · หมดอายุใน 24 ชม."
+    hours = ps.request_ttl_hours(conn)
+    done = f"ส่งคำขอแล้ว รอแอดมินยืนยัน · หมดอายุใน {hours} ชม."
     if mid is not None:
         try:
             edit(int(mid), done, reply_markup={"inline_keyboard": []}, chat_id=partner_chat)
@@ -985,7 +988,7 @@ def _submit_request(
         kyc_line = _request_kyc_line(conn, row, kind)
         if kyc_line:
             notice += "\n" + kyc_line
-        notice += "\nกดยืนยัน = ล็อกตัวเลขตามยอดพอร์ตตอนกด และตั้งเป็นยอดค้างจ่าย\nหมดอายุใน 24 ชม."
+        notice += f"\nกดยืนยัน = ล็อกตัวเลขตามยอดพอร์ตตอนกด และตั้งเป็นยอดค้างจ่าย\nหมดอายุใน {hours} ชม."
         send(notice, reply_markup=_admin_request_buttons(rid))
     except Exception:  # noqa: BLE001
         logger.warning("portal admin request notice failed: %s", "Exception")
@@ -1004,6 +1007,8 @@ def handle_portal_callback(
     now_ms: int,
     delete: Any = None,
 ) -> dict[str, Any]:
+    if not ps.get_telegram_partner_enabled(conn):
+        return {"ignored": "partner_telegram_off"}
     raw_msg = callback.get("message")
     msg: dict[str, Any] = raw_msg if isinstance(raw_msg, dict) else {}
     raw_from = callback.get("from")
@@ -1055,7 +1060,7 @@ def handle_portal_callback(
         _answer()
         tip = (
             "โอนเงินให้แอดมินตามที่ตกลงกัน แล้วพิมพ์ ฝาก <จำนวน> เช่น ฝาก 500\n"
-            f"ขั้นต่ำ {ps.MIN_DEPOSIT_USDT} USDT · แอดมินจะบันทึกหลังเงินเข้าพอร์ตแล้ว"
+            f"ขั้นต่ำ {ps.min_deposit_usdt(conn)} USDT · แอดมินจะบันทึกหลังเงินเข้าพอร์ตแล้ว"
         )
         send_to_partner(send, row, tip)
         return {"ok": True, "cmd": "dep_help"}

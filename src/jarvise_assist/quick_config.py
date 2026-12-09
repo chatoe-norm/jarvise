@@ -20,7 +20,7 @@ from jarvise_assist.quick_cap import (
 from jarvise_assist.sizing import portfolio_risk_cap_pct
 
 ConfirmDir = Literal["up", "down", "toward_any", "none"]
-ConfigType = Literal["pct", "r", "int", "hhmm", "enum", "list_pct", "autobe"]
+ConfigType = Literal["pct", "r", "int", "hhmm", "enum", "list_pct"]
 Phase = Literal["now", "A0b", "A1", "A2"]
 AdviceLevel = Literal["warn", "suggest"]
 
@@ -162,34 +162,6 @@ QUICK_CONFIG: tuple[ConfigEntry, ...] = (
         "A1",
         "ปิดที่ TP1 (%)",
         "สัดส่วน qty ที่ปิดที่ TP1 · 0=ไม่มี TP1 (ใช้ตั้งแต่ A1)",
-    ),
-    ConfigEntry(
-        "quick_night_start",
-        "nightstart",
-        "time",
-        "hhmm",
-        "",
-        "23:30",
-        None,
-        None,
-        "none",
-        "A1",
-        "เริ่มคืน",
-        "เริ่มช่วงห้ามเข้าไม้ของบอท (ใช้ตั้งแต่ A1)",
-    ),
-    ConfigEntry(
-        "quick_night_end",
-        "nightend",
-        "time",
-        "hhmm",
-        "",
-        "07:30",
-        None,
-        None,
-        "none",
-        "A1",
-        "สิ้นสุดคืน",
-        "จบช่วงห้ามเข้าไม้ของบอท (ใช้ตั้งแต่ A1)",
     ),
     ConfigEntry(
         "quick_confirm_ttl_s",
@@ -346,20 +318,6 @@ QUICK_CONFIG: tuple[ConfigEntry, ...] = (
         "ระดับ BE = entry ± offset (A2 ยังไม่ใช้)",
     ),
     ConfigEntry(
-        "quick_auto_be_time",
-        "autobe",
-        "a2",
-        "autobe",
-        "",
-        "night",
-        None,
-        None,
-        "none",
-        "A2",
-        "เวลา auto-BE",
-        "hhmm หรือ night (= nightstart) (A2 ยังไม่ใช้)",
-    ),
-    ConfigEntry(
         "quick_time_stop_candles",
         "tstop",
         "a2",
@@ -424,8 +382,6 @@ def canonical_string(key: str, value: Any) -> str:
         return ",".join(_fmt_num(Decimal(str(x))) for x in value)
     if entry.type == "hhmm":
         return str(value)
-    if entry.type == "autobe":
-        return str(value)
     if entry.type == "enum":
         return str(value)
     if entry.type == "int":
@@ -459,18 +415,6 @@ def _parse_hhmm(raw: str) -> str | None:
     return None
 
 
-def _minutes(hhmm: str) -> int:
-    h, m = hhmm.split(":")
-    return int(h) * 60 + int(m)
-
-
-def night_window_minutes(start: str, end: str) -> int:
-    a, b = _minutes(start), _minutes(end)
-    if b > a:
-        return b - a
-    return (24 * 60 - a) + b
-
-
 def _bounds_th(entry: ConfigEntry) -> str:
     if entry.type == "list_pct":
         return (
@@ -480,9 +424,7 @@ def _bounds_th(entry: ConfigEntry) -> str:
     if entry.type == "enum":
         return " / ".join(entry.enum_values or ())
     if entry.type == "hhmm":
-        return "00:00–23:59 · start≠end · หน้าต่าง ≤ 12 ชม."
-    if entry.type == "autobe":
-        return "hhmm หรือ night"
+        return "00:00–23:59"
     unit = entry.unit
     lo = entry.hard_min
     hi = entry.hard_max
@@ -515,15 +457,6 @@ def parse_value(
         if v not in (entry.enum_values or ()):
             return None, f"❌ ค่าใช้ไม่ได้ — เลือก {_bounds_th(entry)}"
         return v, None
-
-    if entry.type == "autobe":
-        low = s.lower()
-        if low == "night":
-            return "night", None
-        hh = _parse_hhmm(s)
-        if hh is None:
-            return None, f"❌ เวลาใช้ไม่ได้ — {_bounds_th(entry)}"
-        return hh, None
 
     if entry.type == "hhmm":
         hh = _parse_hhmm(s)
@@ -651,12 +584,6 @@ def _clamp_value(entry: ConfigEntry, value: Any) -> tuple[Any, bool]:
     if entry.type == "enum":
         if value in (entry.enum_values or ()):
             return value, False
-        return registry_code_default(entry), True
-    if entry.type == "autobe":
-        if value == "night":
-            return value, False
-        if isinstance(value, str) and _parse_hhmm(value):
-            return _parse_hhmm(str(value)), False
         return registry_code_default(entry), True
     if entry.type == "hhmm":
         hh = _parse_hhmm(str(value)) if value is not None else None
@@ -825,15 +752,6 @@ def _ensure_settings_row_for_write(conn: Any) -> None:
         )
 
 
-def _validate_night_pair(start: str, end: str) -> str | None:
-    if start == end:
-        return "❌ ช่วงคืน start ต้องไม่เท่า end"
-    mins = night_window_minutes(start, end)
-    if mins > 12 * 60:
-        return "❌ ช่วงคืนต้องไม่เกิน 12 ชม."
-    return None
-
-
 def needs_confirm(key: str, old: Any, new: Any) -> bool:
     entry = _BY_KEY[key]
     direction = entry.confirm_dir
@@ -867,7 +785,11 @@ def set_quick_config(
     commit: bool = True,
     skip_cross_key: bool = False,
 ) -> tuple[Any, Any]:
-    """Validate, write column or config upsert, append log. One transaction."""
+    """Validate, write column or config upsert, append log. One transaction.
+
+    ``skip_cross_key`` is the reset-all opt-out for a cross-key check.
+    Risk and cap are independent columns. No pair check remains.
+    """
     entry = _BY_KEY.get(key) or resolve_entry(key)
     if entry is None:
         raise ValueError(f"unknown key: {key}")
@@ -883,13 +805,9 @@ def set_quick_config(
 
     view = get_quick_config(conn)
     old = view.values[key]
-
-    if not skip_cross_key and key in {"quick_night_start", "quick_night_end"}:
-        start = value if key == "quick_night_start" else view.values["quick_night_start"]
-        end = value if key == "quick_night_end" else view.values["quick_night_end"]
-        night_err = _validate_night_pair(str(start), str(end))
-        if night_err:
-            raise ValueError(night_err)
+    # Risk and cap have no write-time pair rule. The flag stays so reset-all
+    # can skip a future cross-key check without rewriting the call.
+    _ = skip_cross_key
 
     if canonical_string(key, old) == canonical_string(key, value):
         return old, old
@@ -952,16 +870,12 @@ def reset_quick_config(
 ) -> list[tuple[str, Any, Any]]:
     """Reset one key or all to registry defaults. Never auto-called.
 
-    Reset-all validates the FINAL night pair (not intermediate states) and
-    applies atomically.
+    Reset-all applies every registry default in one transaction.
+    It still passes ``skip_cross_key`` so a future cross-key check can
+    skip the intermediate writes. Risk and cap are independent columns.
     """
     if key_or_all == "all":
         keys = [e.key for e in QUICK_CONFIG]
-        final_start = next(e.default for e in QUICK_CONFIG if e.key == "quick_night_start")
-        final_end = next(e.default for e in QUICK_CONFIG if e.key == "quick_night_end")
-        night_err = _validate_night_pair(str(final_start), str(final_end))
-        if night_err:
-            raise ValueError(night_err)
         skip_cross = True
     else:
         entry = resolve_entry(key_or_all)
@@ -1084,9 +998,6 @@ def _advice_for(
     feer = _d(cfg, "quick_max_fee_r")
     lev = int(cfg["quick_max_leverage"])
     universe = str(cfg["quick_exec_universe"])
-    night_start = str(cfg["quick_night_start"])
-    night_end = str(cfg["quick_night_end"])
-    autobe = str(cfg["quick_auto_be_time"])
     main = Decimal(str(main_risk_pct))
     port = portfolio_risk_cap_pct(main)
 
@@ -1215,44 +1126,23 @@ def _advice_for(
     if hit("quick_combined_risk_warn_pct", "quick_risk_cap_pct") and warn > port + cap:
         out.append(Advice("warn", "ไม่มีวันเตือน", None))
 
-    # 13 night window / autobe
-    if hit("quick_night_start", "quick_night_end", "quick_auto_be_time"):
-        mins = night_window_minutes(night_start, night_end)
-        end_m = _minutes(night_end)
-        if mins < 6 * 60 or end_m < _minutes("06:00"):
-            out.append(
-                Advice(
-                    "warn",
-                    "ช่วงคืนสั้นหรือจบก่อน 06:00 — บอทเข้าไม้ดึกได้",
-                    None,
-                )
-            )
-        if autobe != "night" and autobe != night_start:
-            out.append(
-                Advice(
-                    "suggest",
-                    "autobe ไม่ตรง nightstart",
-                    ("quick_auto_be_time", "night"),
-                )
-            )
-
-    # 14 ttl > 60
+    # 13 ttl > 60
     if hit("quick_confirm_ttl_s") and ttl > 60:
         out.append(Advice("warn", "TTL ยืนยันนาน — ราคาอาจขยับก่อนกด", None))
 
-    # 15 chase > 0.5
+    # 14 chase > 0.5
     if hit("quick_chase_r") and chase > Decimal("0.5"):
         out.append(Advice("warn", "chase สูง — ฟิลอาจไกลจากราคาที่โควต", None))
 
-    # 16 feer > 0.5
+    # 15 feer > 0.5
     if hit("quick_max_fee_r") and feer > Decimal("0.5"):
         out.append(Advice("warn", "อนุญาต stop แน่นมาก — fee กินครึ่ง R", None))
 
-    # 17 lev < 3
+    # 16 lev < 3
     if hit("quick_max_leverage") and lev < 3:
         out.append(Advice("suggest", "เลเวอเรจต่ำ — ขนาดอาจถูกเพดานมาร์จิ้น", None))
 
-    # 18 universe == any
+    # 17 universe == any
     if hit("quick_exec_universe") and universe == "any":
         out.append(
             Advice(

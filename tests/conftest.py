@@ -5,22 +5,18 @@ from __future__ import annotations
 import base64
 import os
 import secrets
+import shutil
 import socket
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from jarvise_assist import partner_fx as fx
+from jarvise_assist import partner_fx_th
 from jarvise_assist import partner_kyc as pk
 from jarvise_assist import partner_store as ps
-
-
-class NetworkBlockedError(ConnectionRefusedError):
-    """Raised when a test accidentally opens a non-loopback socket.
-
-    Subclasses ConnectionRefusedError (an OSError) so urllib/httpx wrap it like a
-    real refused connection (URLError), matching Hermes gateway error handling.
-    """
+from network_blocked import NetworkBlockedError
 
 
 def _is_loopback_host(host: object) -> bool:
@@ -216,7 +212,127 @@ _OPERATOR_DEFAULT_ENV = (
 )
 
 
+_NIGHT_HOLD_ENV = (
+    "HERMES_NIGHT_HOLD_ENABLED",
+    "HERMES_NIGHT_START",
+    "HERMES_NIGHT_END",
+    "HERMES_NIGHT_HOLD_MAX_MINUTES",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_night_hold_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drop night-hold env so a dev shell cannot leak into the default-off suite."""
+    for name in _NIGHT_HOLD_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture(autouse=True)
 def _clear_operator_registration_and_isolation_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in _OPERATOR_DEFAULT_ENV:
         monkeypatch.delenv(name, raising=False)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "raw_reader: load account snapshots without making the directory read-only",
+    )
+    config.addinivalue_line(
+        "markers",
+        "venue_window_redis: do not fake the venue-window Redis mirror as closed",
+    )
+    config.addinivalue_line(
+        "markers",
+        "venue_window_db: do not point JARVISE_DB at the migrated closed copy",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _venue_window_redis_closed(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    """Readable Redis mirror = closed so existing Main and spot tests keep their requests.
+
+    Opt out with ``@pytest.mark.venue_window_redis`` and drive the real reader
+    with a fake client. This does not patch ``kill_switch_state``.
+    """
+    if request.node.get_closest_marker("venue_window_redis") is not None:
+        return
+    from jarvise_assist.venue_window import WindowRead
+
+    monkeypatch.setattr(
+        "jarvise_assist.venue_window.read_redis_mirror",
+        lambda: WindowRead(kind="ok", state="closed"),
+    )
+
+
+@pytest.fixture(scope="session")
+def _venue_window_db_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """One migrated database with the window table and no row (closed)."""
+    from jarvise_ingest.db import open_db
+
+    path = tmp_path_factory.mktemp("venue-window") / "template.db"
+    open_db(path).close()
+    return path
+
+
+@pytest.fixture(autouse=True)
+def _venue_window_db_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+    _venue_window_db_template: Path,
+) -> Iterator[None]:
+    """Point JARVISE_DB at a migrated copy so tests do not read data/analytics/jarvise.db.
+
+    The copy lives outside the test's ``tmp_path`` and is removed at teardown.
+    A test that sets JARVISE_DB afterwards uses its own path. Opt out with
+    ``@pytest.mark.venue_window_db`` when the test must leave the variable unset.
+    """
+    if request.node.get_closest_marker("venue_window_db") is not None:
+        yield
+        return
+    dest_dir = tmp_path_factory.mktemp("venue-window-db")
+    dest = dest_dir / "closed.db"
+    shutil.copy(_venue_window_db_template, dest)
+    monkeypatch.setenv("JARVISE_DB", str(dest))
+    # A reader test replaces os.unlink for the whole test, and this fixture
+    # tears down before that patch is undone. Remove the copy with the originals.
+    unlink = os.unlink
+    rmdir = os.rmdir
+    scandir = os.scandir
+
+    def _drop(path: Path) -> None:
+        try:
+            with scandir(path) as children:
+                names = [Path(entry.path) for entry in children]
+        except NotADirectoryError:
+            try:
+                unlink(path)
+            except OSError:
+                pass
+            return
+        except FileNotFoundError:
+            return
+        for name in names:
+            _drop(name)
+        try:
+            rmdir(path)
+        except OSError:
+            pass
+
+    try:
+        yield
+    finally:
+        _drop(dest_dir)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_partner_fx(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The deposit FX cache is process-wide; clear it around every test.
+
+    The owner spread env is also unset so a dev shell value never changes quotes.
+    """
+    monkeypatch.delenv("JARVISE_PARTNER_FX_SPREAD_BPS", raising=False)
+    partner_fx_th.clear_fx_cache()
+    yield
+    partner_fx_th.clear_fx_cache()

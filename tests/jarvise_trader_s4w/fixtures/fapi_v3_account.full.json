@@ -1,0 +1,22 @@
+{
+  "feeTier": 0,
+  "canTrade": true,
+  "canDeposit": true,
+  "canWithdraw": true,
+  "feeBurn": false,
+  "updateTime": 0,
+  "multiAssetsMargin": false,
+  "totalInitialMargin": "0.00000000",
+  "totalMaintMargin": "0.00000000",
+  "totalWalletBalance": "15234.56781234",
+  "totalUnrealizedProfit": "-5.12345678",
+  "totalMarginBalance": "15229.44435556",
+  "totalPositionInitialMargin": "0.00000000",
+  "totalOpenOrderInitialMargin": "0.00000000",
+  "totalCrossWalletBalance": "15234.56781234",
+  "totalCrossUnPnl": "-5.12345678",
+  "availableBalance": "12000.50000000",
+  "maxWithdrawAmount": "12000.50000000",
+  "assets": [],
+  "positions": []
+}

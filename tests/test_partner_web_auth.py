@@ -108,7 +108,7 @@ def test_line_channel_refuses_email_login(client: TestClient, monkeypatch: Any) 
 
 def test_schema_version_includes_partner_web(tmp_path: Path) -> None:
     conn = open_db(tmp_path / "v.db")
-    assert SCHEMA_VERSION == 43
+    assert SCHEMA_VERSION == 55
     assert schema_version(conn) == SCHEMA_VERSION
     cols = {row[1] for row in conn.execute("PRAGMA table_info(partner_request)").fetchall()}
     assert "deposit_thb_satang" in cols
@@ -827,7 +827,9 @@ def test_admin_telegram_approve_reject_callback(client: TestClient, monkeypatch:
         send=lambda *_a, **_k: None,
         now_ms=NOW + 1,
     )
-    assert out2.get("ok") is True
-    assert out2.get("approval_status") == auth.APPROVAL_REJECTED
-    assert auth.approval_status(conn, pid) == auth.APPROVAL_REJECTED
+    # Telegram buttons only apply while still pending (compare-and-set).
+    assert out2.get("ok") is False
+    assert out2.get("reason") == "status_changed"
+    assert auth.approval_status(conn, pid) == auth.APPROVAL_APPROVED
+    assert answers and answers[-1] == "รายการนี้ตัดสินแล้ว"
     conn.close()

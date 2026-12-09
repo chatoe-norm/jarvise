@@ -77,6 +77,8 @@ _TYPE_NAMES = {
     "csv_float": "tuple[float, ...]",
     "csv_str": "tuple[str, ...]",
     "csv_symbol": "tuple[str, ...]",
+    "path": "str",
+    "symbol_rate_map": "tuple[tuple[str, float], ...]",
 }
 
 
@@ -110,6 +112,8 @@ class SettingSpec:
     pattern: str | None = None
     item_min: float | None = None
     item_max: float | None = None
+    exclusive_minimum: bool = False
+    secret: bool = False
 
     def __post_init__(self) -> None:
         if self.env == "":
@@ -155,6 +159,7 @@ def _float(
     *,
     s7: bool = False,
     note: str = "",
+    exclusive_minimum: bool = False,
 ) -> SettingSpec:
     return SettingSpec(
         key=key,
@@ -164,6 +169,31 @@ def _float(
         minimum=lo,
         maximum=hi,
         notes=_note(s7, note),
+        exclusive_minimum=exclusive_minimum,
+    )
+
+
+def _path(key: str, default: str, *, note: str = "") -> SettingSpec:
+    return SettingSpec(
+        key=key,
+        kind="path",
+        default=default,
+        unit="absolute path",
+        notes=_note(False, note),
+    )
+
+
+def _rate_map(key: str, *, note: str = "") -> SettingSpec:
+    return SettingSpec(
+        key=key,
+        kind="symbol_rate_map",
+        default=(),
+        unit="symbol=rate pairs",
+        minimum=0,
+        maximum=100,
+        item_min=0.0,
+        item_max=0.1,
+        notes=_note(False, note),
     )
 
 
@@ -496,24 +526,53 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         "NIGHT_START",
         "23:30",
         s7=True,
-        note="Used only when NIGHT_HOLD_ENABLED is true.",
+        note=(
+            "Used only when NIGHT_HOLD_ENABLED is true. "
+            "is_night_hold uses this clock when the switch is on. "
+            "The 08:20 morning batch is the fixed code constant MORNING_BATCH_CLOCK."
+        ),
     ),
     _clock(
         "NIGHT_END",
         "07:30",
         s7=True,
-        note="Used only when NIGHT_HOLD_ENABLED is true.",
+        note=(
+            "Used only when NIGHT_HOLD_ENABLED is true. "
+            "Morning batch is fixed at 08:20; keep end <= 08:20. "
+            "A window that contains 08:20 or is longer than NIGHT_HOLD_MAX_MINUTES "
+            "resets both clocks to 23:30/07:30."
+        ),
     ),
     _clock(
         "MORNING_RECHECK",
         "08:20",
         s7=True,
-        note="Used only when NIGHT_HOLD_ENABLED is true.",
+        note="Not wired; the 08:20 batch is a fixed schedule (code constant MORNING_BATCH_CLOCK).",
     ),
     _bool(
         "NIGHT_HOLD_ENABLED",
         False,
-        note="R8 night-hold was cancelled; default false. S1 does not change is_night_hold.",
+        note=(
+            "R8 night-hold was cancelled; default false. "
+            "Wired (default off): is_night_hold reads this switch. "
+            "NIGHT_END must be <= 08:20, the window must not contain 08:20, "
+            "and the length must not exceed NIGHT_HOLD_MAX_MINUTES, "
+            "otherwise both clocks reset to the defaults and ON is kept."
+        ),
+    ),
+    _int(
+        "NIGHT_HOLD_MAX_MINUTES",
+        720,
+        60,
+        1439,
+        "minutes",
+        s7=True,
+        note=(
+            "Longest allowed NIGHT_START..NIGHT_END window when NIGHT_HOLD_ENABLED is true. "
+            "A longer window resets both clocks to 23:30/07:30. Morning batch is fixed at 08:20. "
+            "A max below 480 needs a shorter custom window, otherwise the clocks and the max "
+            "reset (warning on every loader call)."
+        ),
     ),
     _int("PAUSE_STREAK_N", 3, 1, 100, "trades", s7=True),
     _clock("PAUSE_RESUME_AT", "08:20", s7=True),
@@ -994,6 +1053,753 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
         500,
         "bars",
         note="4h EMA for ema20_dist_atr. Log only. Not a pass/fail gate.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_BYTES",
+        262144,
+        1024,
+        16_777_216,
+        "bytes",
+        note="Account-snapshot file cap. The reader refuses a larger file.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_ROWS",
+        500,
+        1,
+        100_000,
+        "rows",
+        note="Cap on rows in one account-snapshot section. Extra rows are not dropped.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_LEVERAGE",
+        125,
+        1,
+        125,
+        "multiple",
+        note="Highest leverage an account snapshot may record. A higher value is unknown.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_REASON_LEN",
+        64,
+        1,
+        64,
+        "characters",
+        note="Longest pause-reason text an account snapshot accepts. The maximum matches AccountContext.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_DEPTH",
+        8,
+        1,
+        32,
+        "levels",
+        note="Deepest JSON nesting the account-snapshot reader and the writer transport will decode.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_DECIMAL_LEN",
+        128,
+        1,
+        1024,
+        "characters",
+        note="Longest decimal text an account snapshot accepts.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_DECIMAL_EXP",
+        18,
+        1,
+        10_000,
+        "exponent",
+        note=(
+            "Largest magnitude or decimal scale of a snapshot number. "
+            "Bigger exponents are rejected before formatting or float conversion."
+        ),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MARGIN_SCALE",
+        8,
+        0,
+        18,
+        "decimal places",
+        note=(
+            "Derived reserved margin is rounded up to this many decimal places. "
+            "Input decimals keep ACCOUNT_SNAPSHOT_MAX_DECIMAL_EXP."
+        ),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_FETCH_SPREAD_MS",
+        5000,
+        0,
+        120_000,
+        "ms",
+        note=(
+            "Largest allowed span across account-snapshot section fetch times. "
+            "A wider span is incomplete. The snapshot file mode is not a catalog setting."
+        ),
+    ),
+    _bool(
+        "ACCOUNT_SNAPSHOT_WRITER_ON",
+        False,
+        note="S4 writer switch. Off leaves the publisher idle.",
+    ),
+    SettingSpec(
+        key="ACCOUNT_SNAPSHOT_API_KEY",
+        kind="token",
+        default="",
+        unit="api key id",
+        minimum=1,
+        maximum=256,
+        pattern=r"[\x21-\x7e]{1,256}",
+        secret=True,
+        notes=_note(
+            False,
+            (
+                "Writer-only API key id of the read Ed25519 key. Empty means "
+                "not configured. The info log redacts a set value."
+            ),
+        ),
+    ),
+    _path(
+        "ACCOUNT_SNAPSHOT_READ_KEY_PATH",
+        "/opt/jarvise/secrets/binance-ed25519-prv.pem",
+        note=(
+            "Container path of the read Ed25519 PEM. The default is the "
+            "account-snapshot mount target. Relative paths are refused."
+        ),
+    ),
+    _enum(
+        "ACCOUNT_SNAPSHOT_READER_MODE",
+        "off",
+        ("off", "shadow", "advice"),
+        note=(
+            "S4 reader mode. advice is stored and refused by the consumer, "
+            "which logs advice_not_enabled_in_s4 and does nothing else."
+        ),
+    ),
+    _bool(
+        "ACCOUNT_SNAPSHOT_ALERTS_ON",
+        False,
+        note="Shadow alerts. Off sends nothing. Text is reason codes only.",
+    ),
+    _path(
+        "ACCOUNT_SNAPSHOT_DIR",
+        "/var/lib/jarvise/account-snapshot",
+        note="Absolute directory for account_snapshot.json. Relative paths are refused.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WRITER_UID",
+        10010,
+        1000,
+        65534,
+        "uid",
+        note=(
+            "Recorded writer uid. Compose does not interpolate it. The process "
+            "uid is JARVISE_UID (default 1000), the secrets owner from "
+            "vps-deploy.sh, so the writer can read the read-key PEM. It shares "
+            "that uid with jobs. The primary gid is ACCOUNT_SNAPSHOT_SHARED_GID."
+        ),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WRITER_GID",
+        10010,
+        1000,
+        65534,
+        "gid",
+        note=(
+            "Recorded writer gid. Compose does not interpolate it and it is not "
+            "the process gid. The process user is JARVISE_UID and "
+            "ACCOUNT_SNAPSHOT_SHARED_GID. The writer never chgrp, so new 0640 "
+            "files inherit that primary gid."
+        ),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_EXPECTED_UID",
+        1000,
+        0,
+        65534,
+        "uid",
+        note=(
+            "File owner uid the reader requires. The default is JARVISE_UID "
+            "(1000), the uid the writer process runs as. A mismatch is bad_owner."
+        ),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WRITE_INTERVAL_S",
+        60,
+        15,
+        600,
+        "seconds",
+        note="Used by the account-snapshot writer.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_JITTER_MS",
+        2000,
+        0,
+        30000,
+        "ms",
+        note="Used by the account-snapshot writer.",
+    ),
+    _bool(
+        "ACCOUNT_SNAPSHOT_REQUIRE_SECOND_READ",
+        True,
+        note="A missing second order read is incomplete. The position window is strict.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_HTTP_TIMEOUT_MS",
+        4000,
+        500,
+        30000,
+        "ms",
+        note="Used by the account-snapshot writer.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_RECV_WINDOW_MS",
+        5000,
+        1000,
+        60000,
+        "ms",
+        note="Used by the account-snapshot writer.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_BUDGET_1M",
+        400,
+        50,
+        2400,
+        "weight",
+        note="Used by the account-snapshot writer.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_USED_WEIGHT_CEILING_1M",
+        1200,
+        100,
+        2400,
+        "weight",
+        note="Used by the account-snapshot writer.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_BACKOFF_MAX_S",
+        600,
+        30,
+        3600,
+        "seconds",
+        note="Used by the account-snapshot writer.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_BRACKET_REFRESH_S",
+        3600,
+        60,
+        86400,
+        "seconds",
+        note="Used by the account-snapshot writer.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MODE_REFRESH_S",
+        600,
+        60,
+        86400,
+        "seconds",
+        note="Used by the account-snapshot writer.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_KEY_AUDIT_S",
+        3600,
+        300,
+        86400,
+        "seconds",
+        note="Used by the account-snapshot writer.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_CLOCK_CHECK_S",
+        300,
+        30,
+        3600,
+        "seconds",
+        note="Used by the account-snapshot writer.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_CLOCK_SKEW_MAX_MS",
+        1000,
+        50,
+        30000,
+        "ms",
+        note="Used by the account-snapshot writer.",
+    ),
+    _enum(
+        "ACCOUNT_SNAPSHOT_ON_FAIL",
+        "marker",
+        ("marker", "keep", "delete"),
+        note=(
+            "Failure policy for an unusable cycle. marker writes the marker and leaves "
+            "the snapshot. keep leaves both files for writer_failed. delete writes the "
+            "marker and removes the snapshot. key_unsafe, clock_skew, and rate_limited "
+            "always write a marker."
+        ),
+    ),
+    _float(
+        "ACCOUNT_SNAPSHOT_LIQ_FEE_RATE_DEFAULT",
+        0.0125,
+        0.0,
+        0.1,
+        "fraction",
+        exclusive_minimum=True,
+        note="Default liquidation fee rate. Zero and negative rates are bad_liq_fee.",
+    ),
+    _rate_map(
+        "ACCOUNT_SNAPSHOT_LIQ_FEE_RATE_BY_SYMBOL",
+        note="Per-symbol liquidation fee rates. An unlisted symbol is liq_fee_estimated.",
+    ),
+    _float(
+        "STOP_LIQ_BUFFER_PCT",
+        1.0,
+        0.0,
+        20.0,
+        "percent",
+        note="Minimum stop distance from liquidation as a percent of the liquidation price.",
+    ),
+    _float(
+        "STOP_LIQ_BUFFER_ATR_MULT",
+        0.5,
+        0.0,
+        10.0,
+        "ATR",
+        note="Minimum stop distance from liquidation in 1h ATR. The caller supplies ATR.",
+    ),
+    _int(
+        "STOP_LIQ_MIN_TICKS",
+        1,
+        1,
+        1000,
+        "ticks",
+        note=(
+            "When the tick size is known, covered distance must be strictly more "
+            "than this many ticks. Both buffers at 0 with an unknown tick is thin."
+        ),
+    ),
+    _float(
+        "ACCOUNT_SNAPSHOT_BALANCE_TOL_USDT",
+        0.01,
+        0.0,
+        10.0,
+        "USDT",
+        note="Absolute tolerance for the wallet sanity check. A miss is a warning.",
+    ),
+    _float(
+        "ACCOUNT_SNAPSHOT_BALANCE_TOL_FRAC",
+        0.000001,
+        0.0,
+        0.01,
+        "fraction",
+        note="Fractional wallet tolerance. The check uses the larger of the two tolerances.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_SHARED_GID",
+        10011,
+        1000,
+        65534,
+        "gid",
+        note=(
+            "Primary gid of the account-snapshot process and the jobs "
+            "supplementary group. Directory mode 0750 and file mode 0640 let "
+            "that group read. Jobs shares JARVISE_UID, so the owner-write bit "
+            "is waived only because jobs mounts the volume read-only."
+        ),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_FAST_INTERVAL_S",
+        30,
+        10,
+        300,
+        "seconds",
+        note="Fast writer interval while an entry rests or just after a fill.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_FAST_AFTER_FILL_S",
+        600,
+        0,
+        7200,
+        "seconds",
+        note="How long the fast interval stays on after a fill.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_SHADOW_MIN_POSITION_MIN",
+        500,
+        50,
+        100000,
+        "minutes",
+        note="Shadow comparison minimum, in position-minutes. Flat time is excluded.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_DANGER_TOLERANCE",
+        0,
+        0,
+        0,
+        "count",
+        note="Dangerous mismatches allowed. Zero means any mismatch fails the shadow gate.",
+    ),
+    _int("MUTATION_MIN_CORE_PCT", 80, 50, 100, "percent", note="Core mutation-test floor."),
+    _int("MUTATION_MIN_WRITER_PCT", 70, 50, 100, "percent", note="Writer mutation-test floor."),
+    _int(
+        "ACCOUNT_SNAPSHOT_STALE_ALERT_S",
+        300,
+        60,
+        86400,
+        "seconds",
+        note="Alert when no ok snapshot has been seen for this many seconds.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_FAIL_ALERT_COUNT",
+        3,
+        1,
+        100,
+        "count",
+        note="Alert when writer_status consecutive_failures reaches this count.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_ALERT_DEDUP_MIN",
+        30,
+        1,
+        1440,
+        "minutes",
+        note="Do not repeat the same alert reason set inside this window.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_SHADOW_RETENTION_DAYS",
+        14,
+        1,
+        365,
+        "days",
+        note="Delete shadow rows older than this many days.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_R1_MIN_HOURS",
+        24,
+        1,
+        720,
+        "hours",
+        note="Minimum shadow hours before a reader promotion. Unused until that gate.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_SHADOW_MIN_DAYS",
+        7,
+        1,
+        90,
+        "days",
+        note=(
+            "Minimum credited days before the report day gate passes. "
+            "Credit is the sum of capped gaps after an assessed snapshot that loaded and was fresh."
+        ),
+    ),
+    _float(
+        "ACCOUNT_SNAPSHOT_OK_RATIO_MIN",
+        0.95,
+        0.5,
+        1.0,
+        "fraction",
+        note="Minimum successful-read ratio. Unused until the shadow gate.",
+    ),
+    _float(
+        "ACCOUNT_SNAPSHOT_AGREE_MIN",
+        0.99,
+        0.5,
+        1.0,
+        "fraction",
+        note="Minimum position-minute agreement on set, side, qty, and coverage.",
+    ),
+    _path(
+        "ACCOUNT_SNAPSHOT_SHADOW_DB_PATH",
+        "/app/data/hermes-shadow/account_shadow.sqlite",
+        note=("Separate sqlite for shadow rows. Never the main jarvise.db. A relative path is refused."),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_SHADOW_BUDGET_MS",
+        250,
+        10,
+        2000,
+        "ms",
+        note="Stop the shadow pass when it has used this many milliseconds.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_SHADOW_GAP_MAX_S",
+        900,
+        60,
+        3600,
+        "seconds",
+        note=(
+            "Cap one gap credited between shadow runs. A longer gap adds neither "
+            "position-minutes nor day-gate credit."
+        ),
+    ),
+    _float(
+        "ACCOUNT_SNAPSHOT_QTY_REL_TOL",
+        1e-9,
+        0.0,
+        1e-3,
+        "fraction",
+        note="Relative tolerance when the shadow compares a snapshot quantity with the watch.",
+    ),
+    _float(
+        "ACCOUNT_SNAPSHOT_QTY_ABS_TOL",
+        1e-8,
+        0.0,
+        1e-3,
+        "quantity",
+        note="Absolute tolerance when the shadow compares a snapshot quantity with the watch.",
+    ),
+    _float(
+        "ACCOUNT_SNAPSHOT_SHADOW_SQLITE_TIMEOUT_S",
+        0.05,
+        0.001,
+        1.0,
+        "seconds",
+        note="Lock wait for the shadow sqlite. The main ledger is never this file.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_STATUS_MAX_BYTES",
+        4096,
+        256,
+        65536,
+        "bytes",
+        note="Largest writer_status.json the shadow consumer will read.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WRITER_COV_MIN",
+        95,
+        50,
+        100,
+        "percent",
+        note="Writer coverage floor for a later promotion. Unused until that gate.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WRITER_MEM_MB",
+        128,
+        64,
+        2048,
+        "MiB",
+        note="Compose mem_limit for account-snapshot, in MiB.",
+    ),
+    _float(
+        "ACCOUNT_SNAPSHOT_WRITER_CPUS",
+        0.25,
+        0.05,
+        2.0,
+        "cpus",
+        note="Compose cpus for account-snapshot.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_OPEN_ORDERS",
+        40,
+        1,
+        2400,
+        "weight",
+        note="GET /fapi/v1/openOrders with no symbol. Request weight, not a size.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_OPEN_ALGO_ORDERS",
+        40,
+        1,
+        2400,
+        "weight",
+        note="GET /fapi/v1/openAlgoOrders with no symbol. Request weight, not a size.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_ACCOUNT",
+        5,
+        1,
+        2400,
+        "weight",
+        note="GET /fapi/v3/account. Request weight, not a size.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_BALANCE",
+        5,
+        1,
+        2400,
+        "weight",
+        note="GET /fapi/v3/balance. Assist watch uses it. The writer does not.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_POSITION_RISK",
+        5,
+        1,
+        2400,
+        "weight",
+        note="GET /fapi/v3/positionRisk with no symbol. Request weight, not a size.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_SYMBOL_CONFIG",
+        5,
+        1,
+        2400,
+        "weight",
+        note="GET /fapi/v1/symbolConfig. Request weight, not a size.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_LEVERAGE_BRACKET",
+        1,
+        1,
+        2400,
+        "weight",
+        note="GET /fapi/v1/leverageBracket. Request weight, not a size.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_MULTI_ASSETS",
+        30,
+        1,
+        2400,
+        "weight",
+        note="GET /fapi/v1/multiAssetsMargin. The writer does not POST.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_POSITION_MODE",
+        30,
+        1,
+        2400,
+        "weight",
+        note="GET /fapi/v1/positionSide/dual. Request weight, not a size.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_SERVER_TIME",
+        1,
+        1,
+        2400,
+        "weight",
+        note="GET /fapi/v1/time. Request weight, not a size.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_API_RESTRICTIONS",
+        1,
+        1,
+        2400,
+        "weight",
+        note="GET /sapi/v1/account/apiRestrictions. Plan weight; re-check before relying on it.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_BACKOFF_BASE_S",
+        30,
+        1,
+        3600,
+        "seconds",
+        note="First rate-limit sleep. Later sleeps multiply by the backoff factor.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_BACKOFF_FACTOR",
+        2,
+        2,
+        8,
+        "multiplier",
+        note="Exponential rate-limit backoff multiplier. The cap is BACKOFF_MAX_S.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WEIGHT_WINDOW_MS",
+        60000,
+        60000,
+        120000,
+        "ms",
+        note="Rolling window for the writer's own request-weight budget. The floor is one minute.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_MAX_CONFIG_ROWS",
+        2000,
+        1000,
+        100_000,
+        "rows",
+        note=(
+            "Raw row cap for symbolConfig and leverageBracket with no symbol. "
+            "Rows are filtered to positions and orders before ACCOUNT_SNAPSHOT_MAX_ROWS."
+        ),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_BAN_MAX_S",
+        259200,
+        259200,
+        604800,
+        "seconds",
+        note=(
+            "Sanity cap on a 418 or 429 Retry-After. Binance documents IP bans up to "
+            "3 days, so the floor is 259200 and the cap cannot shorten a ban. The "
+            "ceiling is 7 days. The default stays at the documented 3-day maximum."
+        ),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_KEY_RETRY_BASE_S",
+        30,
+        1,
+        3600,
+        "seconds",
+        note=(
+            "First sleep after a failed apiRestrictions read. Later sleeps multiply "
+            "by ACCOUNT_SNAPSHOT_BACKOFF_FACTOR. A parsed unsafe key does not retry."
+        ),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_KEY_RETRY_MAX_S",
+        600,
+        30,
+        86400,
+        "seconds",
+        note="Cap on the apiRestrictions read-failure sleep. Not used for a parsed unsafe key.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_CLOCK_STEP_MS",
+        5000,
+        1000,
+        60_000,
+        "ms",
+        note=(
+            "Wall-clock jump, compared with monotonic time, that forces a key audit "
+            "and a clock check on that cycle. Deadlines, cache ages, and the weight "
+            "window use monotonic time."
+        ),
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_WRITER_PIDS_LIMIT",
+        128,
+        32,
+        1024,
+        "pids",
+        note="Compose pids_limit for account-snapshot. Threads count toward this on Linux.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_HEALTH_INTERVAL_S",
+        30,
+        5,
+        300,
+        "seconds",
+        note="Compose healthcheck interval for account-snapshot.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_HEALTH_TIMEOUT_S",
+        5,
+        1,
+        30,
+        "seconds",
+        note="Compose healthcheck timeout for account-snapshot.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_HEALTH_RETRIES",
+        3,
+        1,
+        10,
+        "count",
+        note="Compose healthcheck retries for account-snapshot.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_HEALTH_START_PERIOD_S",
+        90,
+        0,
+        600,
+        "seconds",
+        note="Compose healthcheck start period for account-snapshot.",
+    ),
+    _int(
+        "ACCOUNT_SNAPSHOT_HEALTH_MAX_AGE_S",
+        662,
+        62,
+        86400,
+        "seconds",
+        note=(
+            "Healthcheck accepts last_attempt_ms no older than this. "
+            "Default is the slow interval plus jitter rounded up to a second "
+            "plus the backoff cap: 60 + 2 + 600. A longer ban goes stale."
+        ),
     ),
 )
 

@@ -1,0 +1,43 @@
+{
+  "id": "sr_buffer_edge",
+  "illustrates": [
+    "sr_ok"
+  ],
+  "why": "The short entry is just outside the default support buffer on down_structure. Doubling that buffer would include the entry.",
+  "settings": {},
+  "opens": [],
+  "cards": [
+    {
+      "series": "down_structure",
+      "symbol": "BTCUSDT",
+      "side": "short",
+      "entry": 352,
+      "stop": 360,
+      "leverage": 2,
+      "confidence": 0.8
+    }
+  ],
+  "expected": [
+    {
+      "symbol": "BTCUSDT",
+      "side": "short",
+      "codes": [
+        "sr_ok",
+        "mutex_ok"
+      ],
+      "passed": true,
+      "structure": "LH+LL",
+      "ema_slope": "down",
+      "gated_leverage": 2,
+      "score": 60.303521,
+      "confidence": 0.8,
+      "adx": 40.313215,
+      "plus_di": 28.662062,
+      "minus_di": 49.553238,
+      "atr": 5.447323,
+      "sr_level": null,
+      "ema50": 374.5,
+      "gated_stop": 360.0
+    }
+  ]
+}

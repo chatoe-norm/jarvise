@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from tests.web_csrf import ops_csrf_headers
 
 from jarvise_ingest.db import (
     ensure_paper_account,
@@ -67,6 +68,7 @@ def _stub_control_deps(monkeypatch) -> None:
 
     monkeypatch.delenv("WEB_BASIC_AUTH_USER", raising=False)
     monkeypatch.delenv("WEB_BASIC_AUTH_PASSWORD", raising=False)
+    monkeypatch.setenv("WEB_BASIC_AUTH_DEV_OPEN", "1")
     monkeypatch.setenv("JARVISE_JOBS_URL", "http://127.0.0.1:9")
     monkeypatch.setattr(jarvise_web_app_module, "JOBS_URL", "http://127.0.0.1:9")
 
@@ -87,8 +89,13 @@ def _stub_control_deps(monkeypatch) -> None:
 
 def test_kill_switch_unreadable_blocks_approve_and_reports_unknown(monkeypatch, tmp_path: Path) -> None:
     """Redis down must never read as 'kill-switch off'."""
-    monkeypatch.delenv("WEB_BASIC_AUTH_USER", raising=False)
-    monkeypatch.delenv("WEB_BASIC_AUTH_PASSWORD", raising=False)
+    import base64
+
+    monkeypatch.setenv("WEB_BASIC_AUTH_USER", "owner")
+    monkeypatch.setenv("WEB_BASIC_AUTH_PASSWORD", "pw")
+    monkeypatch.delenv("WEB_BASIC_AUTH_DEV_OPEN", raising=False)
+    token = base64.b64encode(b"owner:pw").decode()
+    auth = {"Authorization": f"Basic {token}"}
 
     def boom(key: str):
         raise ConnectionError("redis down")
@@ -120,11 +127,15 @@ def test_kill_switch_unreadable_blocks_approve_and_reports_unknown(monkeypatch, 
     monkeypatch.setenv("JARVISE_DB", str(db))
     client = TestClient(app)
 
-    status = client.get("/api/status").json()
+    status = client.get("/api/status", headers=auth).json()
     assert status["kill_switch"] is True
     assert status["kill_switch_state"]["known"] is False
 
-    resp = client.post("/approvals/approve", data={"id": "ks1"}, headers={"accept": "application/json"})
+    resp = client.post(
+        "/approvals/approve",
+        json={"id": "ks1"},
+        headers=ops_csrf_headers({"accept": "application/json", **auth}),
+    )
     assert resp.status_code == 503
     body = resp.json()
     assert body["ok"] is False and "unreadable" in body["error"]
@@ -392,6 +403,7 @@ def test_parse_status_payload_json_and_legacy_text() -> None:
 def test_api_status_includes_paper_keys(monkeypatch) -> None:
     monkeypatch.delenv("WEB_BASIC_AUTH_USER", raising=False)
     monkeypatch.delenv("WEB_BASIC_AUTH_PASSWORD", raising=False)
+    monkeypatch.setenv("WEB_BASIC_AUTH_DEV_OPEN", "1")
 
     def fake_json(key: str):
         return {"ok": True, "key": key}
@@ -423,6 +435,7 @@ def test_api_status_includes_paper_keys(monkeypatch) -> None:
 def test_api_status_rules_and_freshness(monkeypatch) -> None:
     monkeypatch.delenv("WEB_BASIC_AUTH_USER", raising=False)
     monkeypatch.delenv("WEB_BASIC_AUTH_PASSWORD", raising=False)
+    monkeypatch.setenv("WEB_BASIC_AUTH_DEV_OPEN", "1")
     monkeypatch.setenv("JARVISE_PAPER_FEE_BPS", "12")
     monkeypatch.setenv("JARVISE_MARKET_SAFETY_MAX_AGE_MIN", "45")
     monkeypatch.setenv("JARVISE_PAPER_TIMEFRAME", "1h")
@@ -449,6 +462,7 @@ def test_api_status_rules_and_freshness(monkeypatch) -> None:
 def test_api_universe_preset_sizes(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.delenv("WEB_BASIC_AUTH_USER", raising=False)
     monkeypatch.delenv("WEB_BASIC_AUTH_PASSWORD", raising=False)
+    monkeypatch.setenv("WEB_BASIC_AUTH_DEV_OPEN", "1")
     monkeypatch.setattr("jarvise_web.app.db_path", lambda: tmp_path / "missing.db")
     client = TestClient(app)
     data = client.get("/api/universe").json()
@@ -682,13 +696,19 @@ def test_api_paper_metrics_and_persist_json(monkeypatch, tmp_path: Path) -> None
 
     persist = client.post(
         "/paper/metrics/persist",
-        headers={"Accept": "application/json"},
+        json={},
+        headers=ops_csrf_headers({"Accept": "application/json"}),
         follow_redirects=False,
     )
     assert persist.status_code == 200
     assert persist.json()["ok"] is True
 
-    legacy = client.post("/paper/metrics/persist", follow_redirects=False)
+    legacy = client.post(
+        "/paper/metrics/persist",
+        json={},
+        headers=ops_csrf_headers(),
+        follow_redirects=False,
+    )
     assert legacy.status_code == 303
 
 
@@ -768,7 +788,8 @@ def test_post_approve_json_and_redirect(monkeypatch, tmp_path: Path) -> None:
     client = TestClient(app)
     resp = client.post(
         "/approvals/approve",
-        data={"id": approval_id},
+        json={"id": approval_id},
+        headers=ops_csrf_headers(),
         follow_redirects=False,
     )
     assert resp.status_code == 303
@@ -1022,8 +1043,8 @@ def test_paper_close_flattens_open_position(monkeypatch, tmp_path: Path) -> None
     client = TestClient(app)
     resp = client.post(
         "/paper/close",
-        data={"symbol": "BTCUSDT"},
-        headers={"accept": "application/json"},
+        json={"symbol": "BTCUSDT"},
+        headers=ops_csrf_headers({"accept": "application/json"}),
     )
     assert resp.status_code == 200
     body = resp.json()
@@ -1045,8 +1066,8 @@ def test_paper_close_refuses_when_live(monkeypatch, tmp_path: Path) -> None:
     client = TestClient(app)
     resp = client.post(
         "/paper/close",
-        data={"symbol": "BTCUSDT"},
-        headers={"accept": "application/json"},
+        json={"symbol": "BTCUSDT"},
+        headers=ops_csrf_headers({"accept": "application/json"}),
     )
     assert resp.status_code == 409
     conn = open_db(db)
@@ -1067,8 +1088,8 @@ def test_paper_close_works_while_kill_switch_engaged(monkeypatch, tmp_path: Path
     client = TestClient(app)
     resp = client.post(
         "/paper/close",
-        data={"symbol": "BTCUSDT"},
-        headers={"accept": "application/json"},
+        json={"symbol": "BTCUSDT"},
+        headers=ops_csrf_headers({"accept": "application/json"}),
     )
     assert resp.status_code == 200
     assert resp.json()["ok"] is True
@@ -1138,8 +1159,8 @@ def test_api_universe_endpoints(monkeypatch, tmp_path: Path) -> None:
     # POST /api/universe/remove
     resp = client.post(
         "/api/universe/remove",
-        data={"symbol": "BNBUSDT"},
-        headers={"accept": "application/json"},
+        json={"symbol": "BNBUSDT"},
+        headers=ops_csrf_headers({"accept": "application/json"}),
     )
     assert resp.status_code == 200
     assert "BNBUSDT" not in resp.json()["active_symbols"]
@@ -1151,8 +1172,8 @@ def test_api_universe_endpoints(monkeypatch, tmp_path: Path) -> None:
     )
     resp = client.post(
         "/api/universe/sync",
-        data={"symbol": "BTCUSDT"},
-        headers={"accept": "application/json"},
+        json={"symbol": "BTCUSDT"},
+        headers=ops_csrf_headers({"accept": "application/json"}),
     )
     assert resp.status_code == 200
     assert resp.json()["ok"] is True
@@ -1171,7 +1192,11 @@ def test_api_rag_sync(monkeypatch) -> None:
     )
     monkeypatch.setattr("jarvise.rag.publish_redis_status", lambda key, payload: None)
     client = TestClient(app)
-    resp = client.post("/api/rag/sync", headers={"accept": "application/json"})
+    resp = client.post(
+        "/api/rag/sync",
+        json={},
+        headers=ops_csrf_headers({"accept": "application/json"}),
+    )
     assert resp.status_code == 200
     data = resp.json()
     assert data["ok"] is True
@@ -1205,7 +1230,7 @@ def test_api_paper_auto_decide_config(monkeypatch) -> None:
         resp = client.post(
             "/api/paper/auto-decide/config",
             json={"enabled": True, "max_risk_per_trade_pct": 0.5},
-            headers={"accept": "application/json"},
+            headers=ops_csrf_headers({"accept": "application/json"}),
         )
         assert resp.status_code == 200
         assert resp.json()["ok"] is True
@@ -1220,11 +1245,11 @@ def test_api_paper_auto_decide_config(monkeypatch) -> None:
         assert status_data["auto_decide_config"]["enabled"] is True
         assert status_data["auto_decide_config"]["max_risk_per_trade_pct"] == 0.5
 
-        # 4. POST config Form with clamp (> 1.0 clamped to 1.0)
+        # 4. POST config JSON with clamp (> 1.0 clamped to 1.0). "false" matches the old form string.
         resp = client.post(
             "/api/paper/auto-decide/config",
-            data={"enabled": "false", "max_risk_per_trade_pct": "2.5"},
-            headers={"accept": "application/json"},
+            json={"enabled": "false", "max_risk_per_trade_pct": 2.5},
+            headers=ops_csrf_headers({"accept": "application/json"}),
         )
         assert resp.status_code == 200
         assert resp.json()["ok"] is True
@@ -1248,7 +1273,11 @@ def test_api_paper_auto_decide_run(monkeypatch) -> None:
         lambda: (0, {"ok": True, "skipped": False, "approved": []}),
     )
     client = TestClient(app)
-    resp = client.post("/api/paper/auto-decide/run", headers={"accept": "application/json"})
+    resp = client.post(
+        "/api/paper/auto-decide/run",
+        json={},
+        headers=ops_csrf_headers({"accept": "application/json"}),
+    )
     assert resp.status_code == 200
     assert resp.json()["ok"] is True
 
@@ -1297,7 +1326,7 @@ def test_api_risk_caps_get_and_save(monkeypatch) -> None:
         resp = client.post(
             "/api/risk/caps",
             json={"max_notional_per_order": 2500.0, "drawdown_lock_pct": 6.0},
-            headers={"accept": "application/json"},
+            headers=ops_csrf_headers({"accept": "application/json"}),
         )
         assert resp.status_code == 200
         data = resp.json()
@@ -1325,7 +1354,11 @@ def test_api_risk_caps_rejects_zero_and_negative(monkeypatch) -> None:
         {"drawdown_lock_pct": 150},
         {"max_notional_per_order": "abc"},
     ):
-        resp = client.post("/api/risk/caps", json=bad, headers={"accept": "application/json"})
+        resp = client.post(
+            "/api/risk/caps",
+            json=bad,
+            headers=ops_csrf_headers({"accept": "application/json"}),
+        )
         assert resp.status_code == 400, bad
         body = resp.json()
         assert body["ok"] is False
@@ -1334,7 +1367,7 @@ def test_api_risk_caps_rejects_zero_and_negative(monkeypatch) -> None:
     resp = client.post(
         "/api/risk/caps",
         json={"max_notional_per_order": 1500, "max_daily_loss_usd": 0},
-        headers={"accept": "application/json"},
+        headers=ops_csrf_headers({"accept": "application/json"}),
     )
     assert resp.status_code == 400
     assert saved == []
@@ -1348,14 +1381,22 @@ def test_approve_refused_is_not_reported_as_success(monkeypatch, tmp_path: Path)
     conn.close()
     monkeypatch.setenv("JARVISE_DB", str(db))
     client = TestClient(app)
-    resp = client.post("/approvals/approve", data={"id": "missing"}, headers={"accept": "application/json"})
+    resp = client.post(
+        "/approvals/approve",
+        json={"id": "missing"},
+        headers=ops_csrf_headers({"accept": "application/json"}),
+    )
     assert resp.status_code == 409
     body = resp.json()
     assert body["ok"] is False
     assert body["error"] == "approval not pending"
     assert body["result"]["ok"] is False
 
-    resp = client.post("/approvals/reject", data={"id": "missing"}, headers={"accept": "application/json"})
+    resp = client.post(
+        "/approvals/reject",
+        json={"id": "missing"},
+        headers=ops_csrf_headers({"accept": "application/json"}),
+    )
     assert resp.status_code == 409
     assert resp.json()["ok"] is False
 
@@ -1383,7 +1424,7 @@ def test_api_pipeline_run(monkeypatch) -> None:
     resp = client.post(
         "/api/pipeline/run",
         json={"job": "ingest_health"},
-        headers={"accept": "application/json"},
+        headers=ops_csrf_headers({"accept": "application/json"}),
     )
     assert resp.status_code == 200
     data = resp.json()
@@ -1395,7 +1436,7 @@ def test_api_pipeline_run(monkeypatch) -> None:
     resp = client.post(
         "/api/pipeline/run",
         json={"job": "invalid_job"},
-        headers={"accept": "application/json"},
+        headers=ops_csrf_headers({"accept": "application/json"}),
     )
     assert resp.status_code == 400
 
@@ -1407,7 +1448,11 @@ def test_api_ingest_health_run(monkeypatch) -> None:
         lambda: (0, {"ok": True, "timeframe": "4h", "symbols": {}}),
     )
     client = TestClient(app)
-    resp = client.post("/api/ingest/health/run", headers={"accept": "application/json"})
+    resp = client.post(
+        "/api/ingest/health/run",
+        json={},
+        headers=ops_csrf_headers({"accept": "application/json"}),
+    )
     assert resp.status_code == 200
     assert resp.json()["ok"] is True
 
@@ -1430,7 +1475,11 @@ def test_api_observability_preview_and_persist(monkeypatch, tmp_path: Path) -> N
     assert "endpoints" in data
     assert data["endpoints"]["web_metrics"] == "/metrics"
 
-    resp2 = client.post("/api/observability/persist", headers={"accept": "application/json"})
+    resp2 = client.post(
+        "/api/observability/persist",
+        json={},
+        headers=ops_csrf_headers({"accept": "application/json"}),
+    )
     assert resp2.status_code == 200
     assert resp2.json()["ok"] is True
 
@@ -1462,7 +1511,9 @@ def test_universe_sync_reports_failed_symbols(monkeypatch, tmp_path: Path) -> No
     )
     client = TestClient(app)
     resp = client.post(
-        "/api/universe/sync", data={"symbol": "FOOUSDT"}, headers={"accept": "application/json"}
+        "/api/universe/sync",
+        json={"symbol": "FOOUSDT"},
+        headers=ops_csrf_headers({"accept": "application/json"}),
     )
     body = resp.json()
     assert body["ok"] is False

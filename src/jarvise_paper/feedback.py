@@ -19,7 +19,9 @@ AUTO_SOURCES = frozenset({"auto_claude", "auto_rule"})
 WINDOW_30D_MS = 30 * 86_400_000
 DEFAULT_MIN_EV_N = 10
 OWNER_REASON_MIN = 10
-OWNER_DECISION_KINDS = frozenset({"ev_gate_reset", "kill_switch_off", "kill_switch_on"})
+OWNER_DECISION_KINDS = frozenset(
+    {"ev_gate_reset", "kill_switch_off", "kill_switch_on", "partner_ledger_reset"}
+)
 
 
 def decision_source_from_reason(reason: str | None) -> str:

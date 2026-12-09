@@ -1,0 +1,14 @@
+[
+  {
+    "symbol": "BTCUSDT",
+    "type": "STOP_MARKET",
+    "side": "SELL",
+    "positionSide": "BOTH",
+    "reduceOnly": true,
+    "stopPrice": "90",
+    "origQty": "0.01",
+    "executedQty": "0",
+    "status": "NEW",
+    "orderId": 1001
+  }
+]

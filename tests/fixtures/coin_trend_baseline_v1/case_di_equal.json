@@ -1,0 +1,46 @@
+{
+  "id": "di_equal",
+  "illustrates": [
+    "di_against"
+  ],
+  "why": "Flat bars have +DI and -DI both at 0. Equal DI is not aligned with a long, so the card is di_against. Structure is off so that code is not also structure_missing. ADX is still below the catalog skip floor.",
+  "settings": {
+    "HERMES_COIN_TREND_REQUIRE_STRUCTURE": "false"
+  },
+  "opens": [],
+  "cards": [
+    {
+      "series": "flat_low_adx",
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "entry": 100,
+      "stop": 98,
+      "leverage": 2,
+      "confidence": 0.8
+    }
+  ],
+  "expected": [
+    {
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "codes": [
+        "adx_skip",
+        "di_against",
+        "sr_ok"
+      ],
+      "passed": false,
+      "structure": "missing",
+      "ema_slope": "flat",
+      "gated_leverage": 2,
+      "score": 15.0,
+      "confidence": 0.8,
+      "adx": 0.0,
+      "plus_di": 0.0,
+      "minus_di": 0.0,
+      "atr": 2.0,
+      "sr_level": null,
+      "ema50": 100.0,
+      "gated_stop": 98.0
+    }
+  ]
+}

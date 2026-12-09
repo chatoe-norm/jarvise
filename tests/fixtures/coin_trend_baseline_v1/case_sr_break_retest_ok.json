@@ -1,0 +1,46 @@
+{
+  "id": "sr_break_retest_ok",
+  "illustrates": [
+    "sr_break_retest_ok"
+  ],
+  "why": "Support at 90 breaks, then bar count-20 tags 90 and closes below it. DI and structure are off so the retest is the only S/R result; the card passes.",
+  "settings": {
+    "HERMES_COIN_TREND_REQUIRE_STRUCTURE": "false",
+    "HERMES_COIN_TREND_REQUIRE_DI_ALIGN": "false"
+  },
+  "opens": [],
+  "cards": [
+    {
+      "series": "break_retest",
+      "symbol": "BTCUSDT",
+      "side": "short",
+      "entry": 90,
+      "stop": 95,
+      "leverage": 2,
+      "confidence": 0.8
+    }
+  ],
+  "expected": [
+    {
+      "symbol": "BTCUSDT",
+      "side": "short",
+      "codes": [
+        "sr_break_retest_ok",
+        "mutex_ok"
+      ],
+      "passed": true,
+      "structure": "missing",
+      "ema_slope": "down",
+      "gated_leverage": 2,
+      "score": 30.638997,
+      "confidence": 0.8,
+      "adx": 39.097493,
+      "plus_di": 7.673646,
+      "minus_di": 4.665427,
+      "atr": 2.276991,
+      "sr_level": 90.0,
+      "ema50": 83.440776,
+      "gated_stop": 95.0
+    }
+  ]
+}

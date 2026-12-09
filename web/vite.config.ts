@@ -13,11 +13,11 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      "/api": "http://127.0.0.1:8080",
-      "/approvals": "http://127.0.0.1:8080",
-      "/kill-switch": "http://127.0.0.1:8080",
-      "/paper": "http://127.0.0.1:8080",
-      "/healthz": "http://127.0.0.1:8080",
+      "/api": { target: "http://127.0.0.1:8080", changeOrigin: false },
+      "/approvals": { target: "http://127.0.0.1:8080", changeOrigin: false },
+      "/kill-switch": { target: "http://127.0.0.1:8080", changeOrigin: false },
+      "/paper": { target: "http://127.0.0.1:8080", changeOrigin: false },
+      "/healthz": { target: "http://127.0.0.1:8080", changeOrigin: false },
     },
   },
   build: {

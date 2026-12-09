@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import os
 import sqlite3
 import time
 from collections.abc import Iterator
@@ -20,6 +22,8 @@ from pathlib import Path
 from typing import Any
 
 from jarvise_ingest.timeframes import INTERVAL_MS
+
+logger = logging.getLogger(__name__)
 
 SCHEMA_SQL = """
 -- Timestamps: INTEGER Unix milliseconds (UTC)
@@ -969,6 +973,231 @@ def _migrate_partner_web_line(conn: sqlite3.Connection) -> None:
         """
         CREATE UNIQUE INDEX IF NOT EXISTS ux_partner_web_line
         ON partner_web_account (line_sub) WHERE line_sub IS NOT NULL
+        """
+    )
+
+
+def _migrate_partner_deposit_fx(conn: sqlite3.Connection) -> None:
+    """Deposit FX audit columns on partner_request (migration 44). Additive only.
+
+    All columns are nullable and only portal deposits created after this step
+    fill them. Existing rows, admin deposits and non-deposit requests stay NULL.
+    Rates are THB per 1 USDT as exact decimal text:
+    ``deposit_fx_rate`` is the final rate used (base plus spread),
+    ``deposit_fx_base_rate`` the market or env rate before the spread,
+    ``deposit_fx_source`` ``binance_th`` or ``env``,
+    ``deposit_fx_spread_bps`` the owner spread in basis points,
+    ``deposit_fx_quote_id`` the single-use id of the locked quote token (NULL when re-quoted),
+    ``deposit_fx_quote_expires_at_ms`` that token's expiry,
+    ``deposit_fx_requoted`` 1 when the locked quote was missing, expired, invalid or already used.
+    The partial unique index makes each quote token usable for one request only.
+    No partner_kyc* table, partner balance, ledger or unit column is touched.
+
+    Rollback: reverting the code leaves these columns and the index unused; old
+    INSERTs that do not name them keep working. Dropping them is a manual owner
+    step. Like earlier steps, code rolled back to schema 43 on a database at
+    user_version 44 makes commands that check ``user_version != SCHEMA_VERSION``
+    exit with "schema mismatch". A repair re-run writes nothing once the
+    columns and index exist.
+    """
+    _add_column_if_missing(conn, "partner_request", "deposit_fx_rate", "TEXT DEFAULT NULL")
+    _add_column_if_missing(conn, "partner_request", "deposit_fx_base_rate", "TEXT DEFAULT NULL")
+    _add_column_if_missing(conn, "partner_request", "deposit_fx_source", "TEXT DEFAULT NULL")
+    _add_column_if_missing(conn, "partner_request", "deposit_fx_spread_bps", "INTEGER DEFAULT NULL")
+    _add_column_if_missing(conn, "partner_request", "deposit_fx_quote_id", "TEXT DEFAULT NULL")
+    _add_column_if_missing(conn, "partner_request", "deposit_fx_quote_expires_at_ms", "INTEGER DEFAULT NULL")
+    _add_column_if_missing(conn, "partner_request", "deposit_fx_requoted", "INTEGER DEFAULT NULL")
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_partner_request_fx_quote
+        ON partner_request (deposit_fx_quote_id) WHERE deposit_fx_quote_id IS NOT NULL
+        """
+    )
+
+
+def _migrate_partner_fee_settings(conn: sqlite3.Connection) -> None:
+    """Default admin share, per-partner override, and portal limits (migration 46).
+
+    Additive only. A second open probes and returns before any write, so an
+    up-to-date database does not take the WAL write lock. The backfill runs
+    once: a later NULL override means "use the default", and a repair must not
+    copy ``fee_rate_bps`` back into it.
+    """
+    cols = _table_columns(conn, "partner")
+    has_column = "fee_rate_override_bps" in cols
+    seeded = False
+    if has_column:
+        names = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?)",
+                ("partner_settings", "partner_settings_log"),
+            ).fetchall()
+        }
+        if names == {"partner_settings", "partner_settings_log"}:
+            keys = {str(row[0]) for row in conn.execute("SELECT key FROM partner_settings").fetchall()}
+            seeded = {
+                "fee_default_bps",
+                "min_convert_share_usdt",
+                "min_withdraw_cash_usdt",
+                "min_deposit_usdt",
+                "close_min_days",
+                "_fee_override_backfilled",
+            } <= keys
+    if has_column and seeded:
+        return
+    _add_column_if_missing(conn, "partner", "fee_rate_override_bps", "INTEGER")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS partner_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_ms INTEGER NOT NULL,
+            updated_by TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS partner_settings_log (
+            id INTEGER PRIMARY KEY,
+            key TEXT NOT NULL,
+            partner_id TEXT,
+            old_value TEXT,
+            new_value TEXT,
+            source TEXT NOT NULL,
+            at_ms INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS ix_partner_settings_log_at
+        ON partner_settings_log (at_ms)
+        """
+    )
+    seeds = (
+        ("fee_default_bps", "5000"),
+        ("min_convert_share_usdt", "10"),
+        ("min_withdraw_cash_usdt", "10"),
+        ("min_deposit_usdt", "50"),
+        ("close_min_days", "30"),
+    )
+    for key, value in seeds:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO partner_settings (key, value, updated_ms, updated_by)
+            VALUES (?, ?, 0, 'migration')
+            """,
+            (key, value),
+        )
+    already = conn.execute(
+        "SELECT 1 FROM partner_settings WHERE key = ?",
+        ("_fee_override_backfilled",),
+    ).fetchone()
+    if already is None:
+        conn.execute(
+            """
+            UPDATE partner
+            SET fee_rate_override_bps = fee_rate_bps
+            WHERE is_admin = 0 AND fee_rate_bps != 5000 AND fee_rate_override_bps IS NULL
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO partner_settings (key, value, updated_ms, updated_by)
+            VALUES ('_fee_override_backfilled', '1', 0, 'migration')
+            """
+        )
+
+
+def _partner_fx_spread_seed() -> str:
+    """Copy the current env spread once. Invalid or out of range → 0."""
+    raw = (os.environ.get("JARVISE_PARTNER_FX_SPREAD_BPS") or "").strip()
+    if not raw:
+        return "0"
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("partner condition seed fx_spread_bps: env not an integer; using 0")
+        return "0"
+    if value < 0 or value > 500:
+        logger.warning("partner condition seed fx_spread_bps: env %s out of 0..500; using 0", value)
+        return "0"
+    return str(value)
+
+
+def _migrate_partner_condition_settings(conn: sqlite3.Connection) -> None:
+    """Request/invite TTL, max deposit THB, FX spread (migration 47).
+
+    Additive only. A second open probes and returns before any write. Existing
+    migration-46 rows are never rewritten. The FX spread is copied from
+    ``JARVISE_PARTNER_FX_SPREAD_BPS`` once when the row is first inserted.
+    """
+    names = {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+            ("partner_settings",),
+        ).fetchall()
+    }
+    if "partner_settings" not in names:
+        return
+    keys = {str(row[0]) for row in conn.execute("SELECT key FROM partner_settings").fetchall()}
+    needed = {
+        "request_ttl_hours",
+        "invite_ttl_hours",
+        "max_deposit_thb",
+        "fx_spread_bps",
+    }
+    if needed <= keys:
+        return
+    seeds = (
+        ("request_ttl_hours", "24"),
+        ("invite_ttl_hours", "24"),
+        ("max_deposit_thb", "10000000"),
+        ("fx_spread_bps", _partner_fx_spread_seed()),
+    )
+    for key, value in seeds:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO partner_settings (key, value, updated_ms, updated_by)
+            VALUES (?, ?, 0, 'migration')
+            """,
+            (key, value),
+        )
+
+
+def _migrate_partner_web_commands(conn: sqlite3.Connection) -> None:
+    """Audit trail for Ops web partner commands (migration 45). Additive only.
+
+    The plain confirm token is never stored. Invite rows keep the partner name
+    only; ``cmd_text`` has no invite code.
+    """
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS partner_web_commands (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            token_hash TEXT,
+            cmd_text TEXT NOT NULL,
+            cmd TEXT NOT NULL,
+            partner_name TEXT,
+            status TEXT NOT NULL CHECK (
+                status IN (
+                    'pending', 'confirmed', 'cancelled', 'expired', 'dispatched', 'failed'
+                )
+            ),
+            reason TEXT,
+            created_ms INTEGER NOT NULL,
+            expires_ms INTEGER NOT NULL,
+            decided_ms INTEGER
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS ix_partner_web_commands_created
+        ON partner_web_commands (created_ms)
         """
     )
 
@@ -2086,7 +2315,7 @@ def _partner_event_checksum(conn: sqlite3.Connection) -> tuple[int, str]:
     rows = conn.execute(
         """
         SELECT rowid, id, units_after_e8, cost_after_micro
-        FROM partner_event
+        FROM partner_event -- partner-event: one-off
         ORDER BY rowid
         """
     ).fetchall()
@@ -2181,7 +2410,7 @@ def _migrate_partner_ledger_owner_flows(conn: sqlite3.Connection) -> None:
                 rowid, {col_list}, payouts_due_micro
             )
             SELECT rowid, {col_list}, {_PARTNER_EVENT_DUE_BACKFILL}
-            FROM partner_event
+            FROM partner_event -- partner-event: one-off
             ORDER BY rowid
             """
         )
@@ -2209,6 +2438,664 @@ def _migrate_partner_ledger_owner_flows(conn: sqlite3.Connection) -> None:
         if conn.in_transaction:
             conn.rollback()
         raise
+
+
+_ASSIST_QUICK_LIVE_FOUNDATIONS_SQL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS assist_quick_identity (
+    intent_id        TEXT NOT NULL PRIMARY KEY,  -- assist_exec_intent.id, no FK (§7 Q5)
+    venue            TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp       TEXT NOT NULL,             -- stable account fingerprint (§3.2)
+    trade_key_fp     TEXT NOT NULL,             -- key fingerprint (§3.1)
+    read_key_fp      TEXT NOT NULL,
+    trade_key_id     TEXT NOT NULL,             -- short non-secret label
+    read_key_id      TEXT NOT NULL,
+    credential_era   INTEGER NOT NULL CHECK (credential_era >= 0),
+    origin           TEXT NOT NULL,             -- 'quick'; grows when Main stamps (PR-2c)
+    cfg_version      INTEGER NOT NULL,
+    position_gen     INTEGER NOT NULL DEFAULT 0 CHECK (position_gen >= 0),
+    audit_degraded   INTEGER NOT NULL DEFAULT 0 CHECK (audit_degraded IN (0,1)),  -- §3.2 DB-failure flag
+    symbol           TEXT NOT NULL,
+    stamped_at_ms    INTEGER NOT NULL
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_identity_acct_symbol
+    ON assist_quick_identity (venue, account_fp, symbol)""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_account (
+    venue               TEXT NOT NULL PRIMARY KEY CHECK (venue IN ('demo','live','paper')),
+    account_fp          TEXT NOT NULL,
+    fp_source           TEXT NOT NULL CHECK (fp_source IN ('uid','label')),
+    fp_scheme           TEXT NOT NULL,           -- 'jvq-acctfp-v1'
+    trade_key_fp        TEXT NOT NULL,
+    read_key_fp         TEXT NOT NULL,
+    credential_era      INTEGER NOT NULL DEFAULT 0 CHECK (credential_era >= 0),  -- per venue (§3.3)
+    rotation_pending    INTEGER NOT NULL DEFAULT 0 CHECK (rotation_pending IN (0,1)),  -- §3.3
+    confirmed_by_owner  INTEGER NOT NULL DEFAULT 0 CHECK (confirmed_by_owner IN (0,1)),
+    confirmed_at_ms     INTEGER,
+    updated_at_ms       INTEGER NOT NULL
+)""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_attempt (
+    attempt_id            TEXT NOT NULL PRIMARY KEY,
+    intent_id             TEXT NOT NULL,
+    venue                 TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp            TEXT NOT NULL,
+    symbol                TEXT NOT NULL,
+    leg                   TEXT NOT NULL CHECK (leg IN ('entry','sl','tp1','tp2','close','limit','cancel','trim')),
+    leg_gen               INTEGER NOT NULL DEFAULT 0,
+    position_gen          INTEGER NOT NULL DEFAULT 0,
+    epoch                 INTEGER,              -- lease epoch, PR-2a
+    client_order_id       TEXT NOT NULL,        -- id prefix decided by §13d M-1; not fixed here
+    state                 TEXT NOT NULL CHECK (state IN (
+                              'PLANNED','RECORDED','SENT','ACCEPTED_NOT_TERMINAL',
+                              'TERMINAL','UNKNOWN_HELD','ABORTED','WRITTEN_OFF')),
+    terminal_outcome      TEXT CHECK (terminal_outcome IN ('FILLED','CANCELED','EXPIRED','REJECTED')
+                                      OR terminal_outcome IS NULL),
+    planned_slot          TEXT CHECK (planned_slot IN ('sl0','sl1','c0') OR planned_slot IS NULL),
+    planned_used          INTEGER NOT NULL DEFAULT 0 CHECK (planned_used IN (0,1)),
+    dispatch_signed_ts_ms INTEGER,              -- immutable dispatch record (§3.2 item 1)
+    dispatch_recv_window_ms INTEGER,
+    dispatch_payload_hash TEXT,                 -- sha256 of signed payload, never the payload
+    dispatch_lease_expires_mono_ms INTEGER,     -- local fence within one process
+    dispatch_lease_expires_wall_ms INTEGER,     -- audit/takeover view after restart
+    exchange_order_id     TEXT,                 -- the order this attempt created; 'algo:' prefix for algo ids (see note below)
+    target_client_order_id   TEXT,              -- cancel only: client id of the targeted order; never in a UNIQUE
+    target_exchange_order_id TEXT,              -- cancel only: exchange id of the targeted order; never in a UNIQUE
+    created_at_ms         INTEGER NOT NULL,
+    updated_at_ms         INTEGER NOT NULL,
+    CHECK (leg = 'cancel' OR (target_client_order_id IS NULL AND target_exchange_order_id IS NULL)),
+    CHECK (leg <> 'cancel' OR target_client_order_id IS NOT NULL OR target_exchange_order_id IS NOT NULL),
+    CHECK (leg <> 'cancel' OR exchange_order_id IS NULL),  -- a cancel has no exchange id of its own (Claude r3 MINOR 4)
+    CHECK (state <> 'PLANNED' OR planned_slot IS NOT NULL),
+    CHECK (planned_used = 0 OR planned_slot IS NOT NULL),
+    CHECK ((state = 'TERMINAL') = (terminal_outcome IS NOT NULL)),
+    UNIQUE (venue, account_fp, client_order_id)
+)""",
+    """-- PLANNED slots (sl0, sl1, c0) exist once per intent: no entry retry under the same intent,
+-- and not per position_gen.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_assist_quick_attempt_planned_slot
+    ON assist_quick_attempt (intent_id, planned_slot)""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS uq_assist_quick_attempt_exchange_order
+    ON assist_quick_attempt (venue, account_fp, symbol, exchange_order_id)
+    WHERE exchange_order_id IS NOT NULL""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_attempt_intent ON assist_quick_attempt (intent_id)""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_attempt_symbol_state
+    ON assist_quick_attempt (venue, account_fp, symbol, state)""",
+    """-- Immutable dispatch record: once any dispatch_* column is set it cannot change.
+CREATE TRIGGER IF NOT EXISTS assist_quick_attempt_dispatch_immutable
+BEFORE UPDATE OF dispatch_signed_ts_ms, dispatch_recv_window_ms, dispatch_payload_hash,
+                 dispatch_lease_expires_mono_ms, dispatch_lease_expires_wall_ms
+ON assist_quick_attempt
+WHEN (OLD.dispatch_signed_ts_ms IS NOT NULL AND NEW.dispatch_signed_ts_ms IS NOT OLD.dispatch_signed_ts_ms)
+  OR (OLD.dispatch_recv_window_ms IS NOT NULL AND NEW.dispatch_recv_window_ms IS NOT OLD.dispatch_recv_window_ms)
+  OR (OLD.dispatch_payload_hash IS NOT NULL AND NEW.dispatch_payload_hash IS NOT OLD.dispatch_payload_hash)
+  OR (OLD.dispatch_lease_expires_mono_ms IS NOT NULL AND NEW.dispatch_lease_expires_mono_ms IS NOT OLD.dispatch_lease_expires_mono_ms)
+  OR (OLD.dispatch_lease_expires_wall_ms IS NOT NULL AND NEW.dispatch_lease_expires_wall_ms IS NOT OLD.dispatch_lease_expires_wall_ms)
+BEGIN SELECT RAISE(ABORT, 'dispatch record is immutable'); END""",
+    """-- Attempts are never deleted: a PLANNED id is never reused, and the dispatch record cannot be
+-- removed by deleting its row. Known SQLite limit: INSERT OR REPLACE deletes without firing
+-- BEFORE DELETE triggers unless PRAGMA recursive_triggers = ON, so repo never uses
+-- INSERT OR REPLACE / REPLACE on this table (test 5b).
+CREATE TRIGGER IF NOT EXISTS assist_quick_attempt_no_delete
+BEFORE DELETE ON assist_quick_attempt
+BEGIN SELECT RAISE(ABORT, 'attempts are never deleted'); END""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_event (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    intent_id     TEXT,
+    attempt_id    TEXT,
+    venue         TEXT CHECK (venue IN ('demo','live','paper') OR venue IS NULL),
+    symbol        TEXT,
+    kind          TEXT NOT NULL,
+    epoch         INTEGER,
+    detail_json   TEXT,                         -- no secrets
+    created_at_ms INTEGER NOT NULL
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_event_intent ON assist_quick_event (intent_id, id)""",
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_event_no_update
+    BEFORE UPDATE ON assist_quick_event BEGIN SELECT RAISE(ABORT, 'append-only'); END""",
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_event_no_delete
+    BEFORE DELETE ON assist_quick_event BEGIN SELECT RAISE(ABORT, 'append-only'); END""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_heartbeat (
+    worker        TEXT NOT NULL PRIMARY KEY,    -- e.g. 'quick_guard'
+    last_ok_ms    INTEGER NOT NULL,
+    quick_mode    TEXT,
+    guard_mode    TEXT,
+    updated_at_ms INTEGER NOT NULL
+)""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_rate_state (
+    venue             TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    scope             TEXT NOT NULL CHECK (scope IN ('ip','account')),
+    scope_id          TEXT NOT NULL,            -- account_fp for 'account'; egress IP label for 'ip'
+    kind              TEXT NOT NULL,            -- 'ip_weight' | 'account_orders' (grows)
+    interval_s        INTEGER NOT NULL CHECK (interval_s > 0),
+    used              INTEGER NOT NULL DEFAULT 0,
+    limit_value       INTEGER,
+    window_start_ms   INTEGER,
+    cooldown_until_ms INTEGER,
+    ban_until_ms      INTEGER,
+    updated_at_ms     INTEGER NOT NULL,
+    PRIMARY KEY (venue, scope, scope_id, kind, interval_s)
+)""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_ledger_entry (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    venue                 TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp            TEXT NOT NULL,
+    symbol                TEXT NOT NULL,        -- '' for account-wide resources
+    resource              TEXT NOT NULL CHECK (resource IN ('risk','margin','slot','algo_slot')),
+    source                TEXT NOT NULL CHECK (source IN ('intent','trade','snapshot','income')),
+    source_id             TEXT NOT NULL,        -- intent_id | trade_id | snapshot_server_ts | income tranId
+    entry_kind            TEXT NOT NULL CHECK (entry_kind IN ('reservation','exposure','realised')),
+    amount                TEXT NOT NULL,        -- decimal string
+    state                 TEXT NOT NULL CHECK (state IN ('open','consumed','released')),
+    exchange_event_ts_ms  INTEGER,              -- required for entry_kind='realised'
+    created_at_ms         INTEGER NOT NULL,
+    updated_at_ms         INTEGER NOT NULL,
+    UNIQUE (venue, account_fp, symbol, resource, source, source_id, entry_kind),
+    CHECK (entry_kind <> 'realised' OR exchange_event_ts_ms IS NOT NULL)
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_ledger_symbol
+    ON assist_quick_ledger_entry (venue, account_fp, symbol, resource)""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_ledger_watermark (
+    venue            TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp       TEXT NOT NULL,
+    symbol           TEXT NOT NULL,             -- '' for account-wide streams
+    stream           TEXT NOT NULL CHECK (stream IN ('positions','open_orders','algo_orders','trades','income')),
+    server_ts        INTEGER,
+    last_trade_id    INTEGER,
+    applied_trade_id INTEGER,                   -- last trade id reflected in the ledger (§4.5)
+    updated_at_ms    INTEGER NOT NULL,
+    PRIMARY KEY (venue, account_fp, symbol, stream)
+)""",
+)
+
+
+def _migrate_assist_quick_live_foundations(conn: sqlite3.Connection) -> None:
+    """Quick live foundations (migration 48). Additive and idempotent.
+
+    Identity, account, attempts (dispatch record and one-shot PLANNED slots),
+    append-only events, heartbeat, rate state, and ledger tables. Each statement
+    is ``CREATE ... IF NOT EXISTS`` via ``conn.execute``. No ``executescript``
+    (it commits), no ``ALTER`` of existing tables, and no data writes.
+    """
+    for statement in _ASSIST_QUICK_LIVE_FOUNDATIONS_SQL:
+        conn.execute(statement)
+
+
+_ASSIST_QUICK_LIVE_LEASE_SQL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS assist_quick_lease (
+    venue           TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp      TEXT NOT NULL,
+    symbol          TEXT NOT NULL,
+    holder_id       TEXT,
+    epoch           INTEGER NOT NULL CHECK (epoch >= 1),
+    expires_at_ms   INTEGER,
+    expires_mono_ms INTEGER,
+    acquired_at_ms  INTEGER,
+    renewed_at_ms   INTEGER,
+    released_at_ms  INTEGER,
+    PRIMARY KEY (venue, account_fp, symbol),
+    CHECK (length(holder_id) > 0 OR holder_id IS NULL),
+    CHECK ((holder_id IS NULL) = (expires_at_ms IS NULL)),
+    CHECK ((holder_id IS NULL) = (expires_mono_ms IS NULL))
+)""",
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_lease_epoch_monotonic
+BEFORE UPDATE OF epoch ON assist_quick_lease
+WHEN NEW.epoch < OLD.epoch
+BEGIN SELECT RAISE(ABORT, 'lease epoch never decreases'); END""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_intent (
+    intent_id     TEXT NOT NULL PRIMARY KEY,
+    venue         TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp    TEXT NOT NULL,
+    symbol        TEXT NOT NULL,
+    origin        TEXT NOT NULL,
+    state         TEXT NOT NULL CHECK (state IN (
+                      'WORKING_LIMIT','EXITING','SETTLING','SETTLE_PENDING',
+                      'RELEASED_OPEN','DETACHED','QUARANTINED','FLAT','OPEN',
+                      'CLEANED','CLAIMED','PROTECTED','ENTRY_ATTEMPTED')),
+    position_flat INTEGER NOT NULL DEFAULT 0 CHECK (position_flat IN (0,1)),
+    updated_at_ms INTEGER NOT NULL
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_intent_symbol
+    ON assist_quick_intent (venue, account_fp, symbol, state)""",
+)
+
+
+def _migrate_assist_quick_live_lease(conn: sqlite3.Connection) -> None:
+    """Quick symbol lease and intent state (migration 49). Additive and idempotent.
+
+    ``CREATE ... IF NOT EXISTS`` via ``conn.execute`` only. No ``executescript``,
+    no ``ALTER`` of existing tables, and no data writes. Epochs already stored
+    are not modified; the trigger rejects an update that would lower one.
+    """
+    for statement in _ASSIST_QUICK_LIVE_LEASE_SQL:
+        conn.execute(statement)
+
+
+_PARTNER_LEDGER_EPOCH_SQL: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS partner_epoch (
+        epoch_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        reset_id TEXT NOT NULL UNIQUE,
+        cutover_event_rowid INTEGER NOT NULL,
+        cutover_event_id TEXT,
+        cutover_at_ms INTEGER NOT NULL,
+        applied_at_ms INTEGER NOT NULL,
+        nav_seed TEXT NOT NULL,
+        account_value_micro INTEGER NOT NULL,
+        seed_total_units_e8 INTEGER NOT NULL,
+        restart_join_clock INTEGER NOT NULL CHECK (restart_join_clock IN (0, 1)),
+        inputs_digest TEXT NOT NULL,
+        settings_json TEXT NOT NULL,
+        backup_path TEXT NOT NULL,
+        backup_sha256 TEXT NOT NULL,
+        decision_log_id INTEGER NOT NULL REFERENCES owner_decision_log (id),
+        note TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS partner_epoch_partner (
+        epoch_id INTEGER NOT NULL REFERENCES partner_epoch (epoch_id),
+        partner_id TEXT NOT NULL REFERENCES partner (id),
+        pre_units_e8 INTEGER NOT NULL,
+        pre_cost_micro INTEGER NOT NULL,
+        pre_status TEXT NOT NULL,
+        pre_nav TEXT,
+        pre_value_micro INTEGER,
+        seed_amount_micro INTEGER NOT NULL DEFAULT 0,
+        seed_units_e8 INTEGER NOT NULL DEFAULT 0,
+        seed_event_id TEXT,
+        retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1)),
+        pre_name TEXT,
+        retired_name TEXT,
+        retire_event_id TEXT,
+        pre_telegram_bound INTEGER,
+        PRIMARY KEY (epoch_id, partner_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS partner_epoch_request (
+        epoch_id INTEGER NOT NULL REFERENCES partner_epoch (epoch_id),
+        request_id TEXT NOT NULL REFERENCES partner_request (id),
+        prior_status TEXT NOT NULL,
+        PRIMARY KEY (epoch_id, request_id)
+    )
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS partner_epoch_no_update
+    BEFORE UPDATE ON partner_epoch
+    BEGIN
+        SELECT RAISE(ABORT, 'partner_epoch immutable');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS partner_epoch_no_delete
+    BEFORE DELETE ON partner_epoch
+    BEGIN
+        SELECT RAISE(ABORT, 'partner_epoch immutable');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS partner_epoch_partner_no_update
+    BEFORE UPDATE ON partner_epoch_partner
+    BEGIN
+        SELECT RAISE(ABORT, 'partner_epoch_partner immutable');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS partner_epoch_partner_no_delete
+    BEFORE DELETE ON partner_epoch_partner
+    BEGIN
+        SELECT RAISE(ABORT, 'partner_epoch_partner immutable');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS partner_epoch_request_no_update
+    BEFORE UPDATE ON partner_epoch_request
+    BEGIN
+        SELECT RAISE(ABORT, 'partner_epoch_request immutable');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS partner_epoch_request_no_delete
+    BEFORE DELETE ON partner_epoch_request
+    BEGIN
+        SELECT RAISE(ABORT, 'partner_epoch_request immutable');
+    END
+    """,
+)
+
+
+def _migrate_partner_ledger_epoch(conn: sqlite3.Connection) -> None:
+    """Partner-ledger epoch marker. Additive and idempotent.
+
+    ``CREATE ... IF NOT EXISTS`` via ``conn.execute`` only. No ``executescript``,
+    no ``ALTER``, and no data writes. The version number lives in ``MIGRATIONS``.
+    """
+    for statement in _PARTNER_LEDGER_EPOCH_SQL:
+        conn.execute(statement)
+
+
+def _migrate_partner_username(conn: sqlite3.Connection) -> None:
+    """Partner self-set username (migration 51). Additive and idempotent.
+
+    Column sniff + ``ALTER ADD`` only when missing, then
+    ``CREATE ... IF NOT EXISTS``. No INSERT/UPDATE when nothing is missing.
+    """
+    _add_column_if_missing(
+        conn,
+        "partner_web_account",
+        "username_change_count",
+        "INTEGER NOT NULL DEFAULT 0",
+    )
+    _add_column_if_missing(conn, "partner_web_account", "username_set_at_ms", "INTEGER")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS partner_username_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            partner_id TEXT NOT NULL REFERENCES partner (id),
+            old_name TEXT NOT NULL,
+            new_name TEXT NOT NULL,
+            source TEXT NOT NULL CHECK (source IN ('partner', 'admin')),
+            actor TEXT,
+            at_ms INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS partner_username_log_no_update
+        BEFORE UPDATE ON partner_username_log
+        BEGIN
+            SELECT RAISE(ABORT, 'append-only');
+        END
+        """
+    )
+    conn.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS partner_username_log_no_delete
+        BEFORE DELETE ON partner_username_log
+        BEGIN
+            SELECT RAISE(ABORT, 'append-only');
+        END
+        """
+    )
+
+
+_ASSIST_QUICK_LIVE_LEDGER_SQL: tuple[str, ...] = (
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_lease_no_delete
+BEFORE DELETE ON assist_quick_lease
+BEGIN SELECT RAISE(ABORT, 'lease rows are never deleted'); END""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_inert_setting (
+    key           TEXT NOT NULL PRIMARY KEY,
+    value         TEXT NOT NULL,
+    source        TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+)""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_intent_plan (
+    intent_id                 TEXT NOT NULL PRIMARY KEY,
+    venue                     TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp                TEXT NOT NULL,
+    symbol                    TEXT NOT NULL,
+    side                      TEXT NOT NULL CHECK (side IN ('long','short')),
+    planned_qty               TEXT NOT NULL CHECK (CAST(planned_qty AS NUMERIC) > 0),
+    planned_risk_u            TEXT NOT NULL CHECK (CAST(planned_risk_u AS NUMERIC) > 0),
+    planned_margin            TEXT NOT NULL CHECK (CAST(planned_margin AS NUMERIC) >= 0),
+    planned_algo_slots        INTEGER NOT NULL CHECK (planned_algo_slots >= 0),
+    unit_usdt                 TEXT NOT NULL CHECK (CAST(unit_usdt AS NUMERIC) > 0),
+    generation_start_trade_id INTEGER NOT NULL,
+    created_at_ms             INTEGER NOT NULL
+)""",
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_intent_plan_no_update
+BEFORE UPDATE ON assist_quick_intent_plan
+BEGIN SELECT RAISE(ABORT, 'plan rows are immutable'); END""",
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_intent_plan_no_delete
+BEFORE DELETE ON assist_quick_intent_plan
+BEGIN SELECT RAISE(ABORT, 'plan rows are immutable'); END""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_order_ref (
+    venue              TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp         TEXT NOT NULL,
+    symbol             TEXT NOT NULL,
+    kind               TEXT NOT NULL CHECK (kind IN ('regular','algo')),
+    exchange_id        TEXT NOT NULL CHECK (
+                           length(trim(exchange_id)) > 0 AND exchange_id NOT LIKE 'algo:%'
+                       ),
+    attempt_id         TEXT NOT NULL,
+    intent_id          TEXT NOT NULL,
+    role               TEXT NOT NULL CHECK (role IN ('created','adopted','algo_child')),
+    parent_exchange_id TEXT,
+    created_at_ms      INTEGER NOT NULL,
+    PRIMARY KEY (venue, account_fp, symbol, kind, exchange_id)
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_order_ref_attempt
+ON assist_quick_order_ref (attempt_id)""",
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_order_ref_no_update
+BEFORE UPDATE ON assist_quick_order_ref
+BEGIN SELECT RAISE(ABORT, 'order refs are immutable'); END""",
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_order_ref_no_delete
+BEFORE DELETE ON assist_quick_order_ref
+BEGIN SELECT RAISE(ABORT, 'order refs are immutable'); END""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_fill (
+    venue            TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp       TEXT NOT NULL,
+    symbol           TEXT NOT NULL,
+    trade_id         INTEGER NOT NULL,
+    order_id         TEXT NOT NULL,
+    qty_signed       TEXT NOT NULL,
+    price            TEXT,
+    realized_pnl     TEXT,
+    commission       TEXT,
+    commission_asset TEXT,
+    asset_price      TEXT,
+    event_ts_ms      INTEGER NOT NULL,
+    intent_id        TEXT,
+    attempt_id       TEXT,
+    leg              TEXT,
+    first_seen_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (venue, account_fp, symbol, trade_id)
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_fill_open
+ON assist_quick_fill (venue, account_fp, symbol, intent_id)""",
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_fill_facts_immutable
+BEFORE UPDATE ON assist_quick_fill
+WHEN NEW.order_id IS NOT OLD.order_id
+  OR NEW.qty_signed IS NOT OLD.qty_signed
+  OR NEW.price IS NOT OLD.price
+  OR NEW.realized_pnl IS NOT OLD.realized_pnl
+  OR NEW.commission IS NOT OLD.commission
+  OR NEW.commission_asset IS NOT OLD.commission_asset
+  OR NEW.event_ts_ms IS NOT OLD.event_ts_ms
+  OR NEW.first_seen_at_ms IS NOT OLD.first_seen_at_ms
+  OR (OLD.intent_id IS NOT NULL AND NEW.intent_id IS NOT OLD.intent_id)
+  OR (OLD.attempt_id IS NOT NULL AND NEW.attempt_id IS NOT OLD.attempt_id)
+  OR (OLD.leg IS NOT NULL AND NEW.leg IS NOT OLD.leg)
+  OR (OLD.asset_price IS NOT NULL AND NEW.asset_price IS NOT OLD.asset_price)
+BEGIN SELECT RAISE(ABORT, 'fill facts are immutable'); END""",
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_fill_identity_immutable
+BEFORE UPDATE ON assist_quick_fill
+WHEN NEW.venue IS NOT OLD.venue
+  OR NEW.account_fp IS NOT OLD.account_fp
+  OR NEW.symbol IS NOT OLD.symbol
+  OR NEW.trade_id IS NOT OLD.trade_id
+  OR (NEW.intent_id IS NOT NULL AND NEW.leg IS NULL)
+  OR (NEW.attempt_id IS NOT NULL AND NEW.leg IS NULL)
+BEGIN SELECT RAISE(ABORT, 'fill identity is immutable'); END""",
+    """CREATE TRIGGER IF NOT EXISTS assist_quick_fill_no_delete
+BEFORE DELETE ON assist_quick_fill
+BEGIN SELECT RAISE(ABORT, 'fill rows are never deleted'); END""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_parent_mark (
+    attempt_id    TEXT NOT NULL,
+    algo_id       TEXT NOT NULL,
+    venue         TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp    TEXT NOT NULL,
+    symbol        TEXT NOT NULL,
+    intent_id     TEXT NOT NULL,
+    op            TEXT NOT NULL CHECK (op IN ('parent_query','parent_terminal')),
+    status        TEXT,
+    next_ms       INTEGER,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (attempt_id, algo_id)
+)""",
+)
+
+
+def _migrate_assist_quick_live_ledger(conn: sqlite3.Connection) -> None:
+    """Quick ledger guards and fact tables (migration 52). Additive and idempotent.
+
+    Lease no-delete trigger, hidden inert overrides, and the fact store:
+    immutable plans, order refs, and fills, plus the latest algo-parent mark.
+    ``CREATE ... IF NOT EXISTS`` via
+    ``conn.execute`` only. No ``executescript``, no ``ALTER`` of existing
+    tables, and no data writes.
+    """
+    for statement in _ASSIST_QUICK_LIVE_LEDGER_SQL:
+        conn.execute(statement)
+
+
+_ASSIST_VENUE_WINDOW_SQL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS assist_main_venue_tag (
+    row_kind        TEXT NOT NULL CHECK (row_kind IN ('exec_intent', 'watch_position')),
+    row_id          TEXT NOT NULL,
+    venue           TEXT NOT NULL CHECK (venue IN ('live', 'demo')),
+    credential_era  INTEGER NOT NULL CHECK (credential_era >= 0),
+    created_at_ms   INTEGER NOT NULL,
+    PRIMARY KEY (row_kind, row_id)
+)""",
+    """CREATE TABLE IF NOT EXISTS assist_venue_window (
+    id          INTEGER PRIMARY KEY CHECK (id = 1),
+    state       TEXT NOT NULL CHECK (state IN ('closed', 'freeze_new', 'blocked')),
+    set_at_ms   INTEGER NOT NULL,
+    set_by      TEXT NOT NULL,
+    reason      TEXT NOT NULL
+)""",
+    """CREATE TABLE IF NOT EXISTS assist_venue_window_audit (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    state       TEXT NOT NULL CHECK (state IN ('closed', 'freeze_new', 'blocked')),
+    set_at_ms   INTEGER NOT NULL,
+    set_by      TEXT NOT NULL,
+    reason      TEXT NOT NULL
+)""",
+    """CREATE TRIGGER IF NOT EXISTS assist_venue_window_audit_no_update
+BEFORE UPDATE ON assist_venue_window_audit
+BEGIN SELECT RAISE(ABORT, 'venue window audit is append-only'); END""",
+    """CREATE TRIGGER IF NOT EXISTS assist_venue_window_audit_no_delete
+BEFORE DELETE ON assist_venue_window_audit
+BEGIN SELECT RAISE(ABORT, 'venue window audit is append-only'); END""",
+)
+
+
+def _migrate_assist_venue_window(conn: sqlite3.Connection) -> None:
+    """Main venue-window gate (migration 53). Additive and idempotent.
+
+    Side table for Main intent and watch-position venue/era stamps, one window
+    row, and an append-only audit. ``CREATE ... IF NOT EXISTS`` via
+    ``conn.execute`` only. No ``executescript``, no ``ALTER`` of existing
+    tables, and no data writes. A missing window row means closed.
+    """
+    for statement in _ASSIST_VENUE_WINDOW_SQL:
+        conn.execute(statement)
+
+
+_ASSIST_SHARED_RESERVATION_SQL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS assist_shared_reservation (
+    venue          TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp     TEXT NOT NULL,
+    source         TEXT NOT NULL CHECK (source = 'main'),
+    source_id      TEXT NOT NULL,
+    symbol         TEXT NOT NULL,
+    side           TEXT NOT NULL CHECK (side IN ('long','short')),
+    risk_usdt      TEXT NOT NULL,
+    margin_usdt    TEXT NOT NULL,
+    algo_slots     INTEGER NOT NULL CHECK (algo_slots >= 0),
+    created_at_ms  INTEGER NOT NULL,
+    released_at_ms INTEGER,
+    release_reason TEXT,
+    PRIMARY KEY (venue, account_fp, source, source_id)
+)""",
+    """CREATE TABLE IF NOT EXISTS assist_shared_admission_audit (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode      TEXT NOT NULL CHECK (mode IN ('observe','enforced')),
+    set_at_ms INTEGER NOT NULL,
+    set_by    TEXT NOT NULL,
+    reason    TEXT NOT NULL
+)""",
+    """CREATE TRIGGER IF NOT EXISTS assist_shared_admission_audit_no_update
+BEFORE UPDATE ON assist_shared_admission_audit
+BEGIN SELECT RAISE(ABORT, 'shared admission audit is append-only'); END""",
+    """CREATE TRIGGER IF NOT EXISTS assist_shared_admission_audit_no_delete
+BEFORE DELETE ON assist_shared_admission_audit
+BEGIN SELECT RAISE(ABORT, 'shared admission audit is append-only'); END""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_fill_intent
+ON assist_quick_fill (intent_id)""",
+)
+
+
+def _migrate_assist_shared_reservation(conn: sqlite3.Connection) -> None:
+    """Main in-flight reservations (migration 54). Additive and idempotent.
+
+    ``CREATE ... IF NOT EXISTS`` via ``conn.execute`` only. No ``executescript``,
+    no ``ALTER`` of existing tables, and no data writes. A missing admission
+    setting row means observe. The fill index is additive on the ledger table.
+    """
+    for statement in _ASSIST_SHARED_RESERVATION_SQL:
+        conn.execute(statement)
+
+
+_ASSIST_QUICK_MONITOR_SQL: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS assist_quick_feed_state (
+    venue TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp TEXT NOT NULL,
+    last_attempt_ms INTEGER,
+    last_ok_ms INTEGER,
+    last_reason TEXT,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (venue, account_fp)
+)""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_equity_sample (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms INTEGER NOT NULL,
+    venue TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    account_fp TEXT NOT NULL,
+    wallet_usdt TEXT NOT NULL,
+    upnl_usdt TEXT NOT NULL,
+    equity_usdt TEXT NOT NULL,
+    source TEXT NOT NULL
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_equity_sample_account
+ON assist_quick_equity_sample (venue, account_fp, ts_ms)""",
+    """CREATE TABLE IF NOT EXISTS assist_quick_spread_sample (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms INTEGER NOT NULL,
+    venue TEXT NOT NULL CHECK (venue IN ('demo','live','paper')),
+    symbol TEXT NOT NULL,
+    bid TEXT,
+    ask TEXT,
+    spread_bps TEXT,
+    mark TEXT,
+    last TEXT,
+    mark_last_dev_pct TEXT,
+    quote_age_ms INTEGER,
+    source TEXT NOT NULL CHECK (source IN ('interval','confirm'))
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_assist_quick_spread_sample_symbol
+ON assist_quick_spread_sample (symbol, ts_ms)""",
+    # `equity_sample:` keys are reserved by the feed. On those rows last_sent_ms
+    # is the last sample attempt, not the time an alert was sent.
+    """CREATE TABLE IF NOT EXISTS assist_quick_alert_state (
+    alert_key TEXT NOT NULL PRIMARY KEY,
+    claim_ms INTEGER,
+    last_sent_ms INTEGER,
+    last_kind TEXT,
+    detail_json TEXT
+)""",
+)
+
+
+def _migrate_assist_quick_monitor(conn: sqlite3.Connection) -> None:
+    """Quick monitor tables (migration 55). Additive and idempotent.
+
+    ``CREATE ... IF NOT EXISTS`` via ``conn.execute`` only. No ``executescript``,
+    no ``ALTER``, and no data writes. Decimals are TEXT. Spread rows stay empty
+    until a later PR. The alert table holds the equity-sample failure streak.
+    """
+    for statement in _ASSIST_QUICK_MONITOR_SQL:
+        conn.execute(statement)
 
 
 # Ordered, numbered migrations. PRAGMA user_version records the last applied step so a
@@ -2261,6 +3148,18 @@ MIGRATIONS: tuple[tuple[int, str, Any, bool], ...] = (
     (41, "partner_web_approval", _migrate_partner_web_approval, True),
     (42, "partner_web_verified_auth", _migrate_partner_web_verified_auth, False),
     (43, "partner_web_line", _migrate_partner_web_line, True),
+    (44, "partner_deposit_fx", _migrate_partner_deposit_fx, True),
+    (45, "partner_web_commands", _migrate_partner_web_commands, True),
+    (46, "partner_fee_settings", _migrate_partner_fee_settings, True),
+    (47, "partner_condition_settings", _migrate_partner_condition_settings, True),
+    (48, "assist_quick_live_foundations", _migrate_assist_quick_live_foundations, True),
+    (49, "assist_quick_live_lease", _migrate_assist_quick_live_lease, True),
+    (50, "partner_ledger_epoch", _migrate_partner_ledger_epoch, True),
+    (51, "partner_username", _migrate_partner_username, True),
+    (52, "assist_quick_live_ledger", _migrate_assist_quick_live_ledger, True),
+    (53, "assist_venue_window", _migrate_assist_venue_window, True),
+    (54, "assist_shared_reservation", _migrate_assist_shared_reservation, True),
+    (55, "assist_quick_monitor", _migrate_assist_quick_monitor, True),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 
@@ -2287,7 +3186,11 @@ def migrate(conn: sqlite3.Connection) -> list[str]:
 
 def open_db(db_path: Path) -> sqlite3.Connection:
     conn = connect(db_path)
-    migrate(conn)
+    try:
+        migrate(conn)
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 

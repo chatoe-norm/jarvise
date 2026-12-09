@@ -1,0 +1,45 @@
+{
+  "id": "di_against",
+  "illustrates": [
+    "di_against"
+  ],
+  "why": "A straight fall has minus DI above plus DI. Structure is off because that series has no swings; this case is the DI rule.",
+  "settings": {
+    "HERMES_COIN_TREND_REQUIRE_STRUCTURE": "false"
+  },
+  "opens": [],
+  "cards": [
+    {
+      "series": "strong_down",
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "entry": 200,
+      "stop": 180,
+      "leverage": 2,
+      "confidence": 0.8
+    }
+  ],
+  "expected": [
+    {
+      "symbol": "BTCUSDT",
+      "side": "long",
+      "codes": [
+        "di_against",
+        "sr_ok"
+      ],
+      "passed": false,
+      "structure": "missing",
+      "ema_slope": "down",
+      "gated_leverage": 2,
+      "score": 55.0,
+      "confidence": 0.8,
+      "adx": 100.0,
+      "plus_di": 0.0,
+      "minus_di": 50.0,
+      "atr": 2.0,
+      "sr_level": null,
+      "ema50": 374.5,
+      "gated_stop": 180.0
+    }
+  ]
+}

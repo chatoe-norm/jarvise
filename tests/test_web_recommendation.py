@@ -17,6 +17,7 @@ from jarvise_web.app import app
 def _stub(monkeypatch, *, doctrine=None) -> None:
     monkeypatch.delenv("WEB_BASIC_AUTH_USER", raising=False)
     monkeypatch.delenv("WEB_BASIC_AUTH_PASSWORD", raising=False)
+    monkeypatch.setenv("WEB_BASIC_AUTH_DEV_OPEN", "1")
     monkeypatch.setattr("jarvise_web.app.redis_get", lambda key: "0")
     monkeypatch.setattr("jarvise_web.app.redis_get_strict", lambda key: "0")
     monkeypatch.setattr("jarvise_web.app.redis_get_json", lambda key: {"ok": True, "key": key})
