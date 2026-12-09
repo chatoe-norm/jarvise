@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -13,6 +14,78 @@ import pytest
 import jarvise.context_snapshot as snapshot_mod
 from jarvise.context_snapshot import COLUMN_ALLOWLIST, HISTORY_ROWS, write_context_snapshot
 from jarvise.jobs import run_context_snapshot
+from jarvise_context_mcp.queries import ContextTools
+from jarvise_context_mcp.snapshot_store import SnapshotStore
+from jarvise_ingest.db import open_db, record_membership, upsert_order_book
+
+_QUERIES_PATH = Path(__file__).resolve().parents[1] / "src" / "jarvise_context_mcp" / "queries.py"
+_SQL_BLOCK = re.compile(r'"""(.*?)"""', re.DOTALL)
+_FROM_TABLE = re.compile(r"\bFROM\s+([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
+_IDENT = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
+_SQL_WORDS = frozenset(
+    {
+        "select",
+        "from",
+        "where",
+        "and",
+        "or",
+        "order",
+        "by",
+        "desc",
+        "asc",
+        "limit",
+        "in",
+        "is",
+        "null",
+        "not",
+        "as",
+        "on",
+        "join",
+        "group",
+        "having",
+        "distinct",
+        "case",
+        "when",
+        "then",
+        "else",
+        "end",
+    }
+)
+_ROW_READS = (
+    ("order_book_microstructure", re.compile(r'\bbook\["([A-Za-z_][A-Za-z0-9_]*)"\]')),
+    ("market_technicals", re.compile(r'\bcandle\["([A-Za-z_][A-Za-z0-9_]*)"\]')),
+    ("analysis_output", re.compile(r'\banalysis\["([A-Za-z_][A-Za-z0-9_]*)"\]')),
+)
+
+
+def _columns_read_by_queries() -> dict[str, set[str]]:
+    """Column names queries.py selects or reads off a row, keyed by ledger table."""
+    source = _QUERIES_PATH.read_text(encoding="utf-8")
+    found: dict[str, set[str]] = {}
+    for block in _SQL_BLOCK.findall(source):
+        table_match = _FROM_TABLE.search(block)
+        if table_match is None:
+            continue
+        table = table_match.group(1)
+        columns = {
+            ident for ident in _IDENT.findall(block) if ident.lower() not in _SQL_WORDS and ident != table
+        }
+        found.setdefault(table, set()).update(columns)
+    for table, pattern in _ROW_READS:
+        found.setdefault(table, set()).update(pattern.findall(source))
+    return found
+
+
+def _ledger_columns(conn: sqlite3.Connection) -> dict[str, set[str]]:
+    tables = [
+        str(row[0])
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        )
+    ]
+    return {
+        table: {str(info[1]) for info in conn.execute(f'PRAGMA table_info("{table}")')} for table in tables
+    }
 
 
 def _source(path: Path, *, stamp: int = 1_700_000_000_000) -> None:
@@ -40,7 +113,7 @@ def _source(path: Path, *, stamp: int = 1_700_000_000_000) -> None:
         );
         CREATE TABLE order_book_microstructure (
             symbol TEXT, timestamp INTEGER, bid_ask_spread REAL,
-            bid_depth_usd REAL, ask_depth_usd REAL, order_id TEXT
+            bid_depth_1pct_usd REAL, ask_depth_1pct_usd REAL, order_id TEXT
         );
         CREATE TABLE paper_orders (id TEXT, qty REAL);
         """
@@ -243,6 +316,71 @@ def test_jobs_route_calls_the_writer(monkeypatch: pytest.MonkeyPatch) -> None:
     assert code == 0
     assert payload["ok"] is True
     assert seen["called"] is True
+
+
+def test_real_ledger_columns_reach_market_safety(tmp_path: Path) -> None:
+    src = tmp_path / "jarvise.db"
+    conn = open_db(src)
+    try:
+        schema = _ledger_columns(conn)
+        for table, columns in COLUMN_ALLOWLIST.items():
+            assert table in schema, table
+            missing = sorted(column for column in columns if column not in schema[table])
+            assert missing == [], (table, missing)
+        for table, columns in _columns_read_by_queries().items():
+            assert table in schema, table
+            missing = sorted(column for column in columns if column not in schema[table])
+            assert missing == [], (table, missing)
+        stamp = 1_700_000_000_000
+        record_membership(
+            conn,
+            universe_id="paper_core",
+            symbol="BTCUSDT",
+            asset_class="crypto",
+            listed_at=0,
+        )
+        upsert_order_book(
+            conn,
+            {
+                "symbol": "BTCUSDT",
+                "timestamp": stamp,
+                "bid_ask_spread": 0.0001,
+                "bid_depth_1pct_usd": 100_000.0,
+                "ask_depth_1pct_usd": 120_000.0,
+            },
+        )
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+
+    dest = tmp_path / "hermes-context"
+    now = stamp + 60_000
+    result = write_context_snapshot(source=src, dest_dir=dest, now_ms=now, universe_id="paper_core")
+    assert result["ok"] is True
+    tools = ContextTools(
+        SnapshotStore(dest / "context.db"),
+        digest_dir=tmp_path / "digests",
+        qdrant_url="http://127.0.0.1:6333",
+        qdrant_key="",
+    )
+    safety = tools.market_safety_state()
+    assert safety["ok"] is True
+    row = next(item for item in safety["rows"] if item["symbol"] == "BTCUSDT")
+    assert set(row) == {
+        "symbol",
+        "book_present",
+        "spread_wide",
+        "book_thin",
+        "book_stale",
+        "spread_bps",
+        "book_age_min",
+    }
+    assert row["book_present"] is True
+    assert row["book_thin"] is False
+    assert row["book_stale"] is False
+    blob = str(safety)
+    assert "100000" not in blob
+    assert "120000" not in blob
 
 
 def stat_mode(path: Path) -> int:

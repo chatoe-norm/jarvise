@@ -246,7 +246,7 @@ class ContextTools:
             try:
                 book = conn.execute(
                     """
-                    SELECT timestamp, bid_ask_spread, bid_depth_usd, ask_depth_usd
+                    SELECT timestamp, bid_ask_spread, bid_depth_1pct_usd, ask_depth_1pct_usd
                     FROM order_book_microstructure
                     WHERE symbol=? ORDER BY timestamp DESC LIMIT 1
                     """,
@@ -267,8 +267,8 @@ class ContextTools:
                 spread = book["bid_ask_spread"]
                 spread_bps = float(spread) * 10_000 if spread is not None else None
                 age_min = (stamp - int(book["timestamp"])) / 60_000
-                bid = book["bid_depth_usd"]
-                ask = book["ask_depth_usd"]
+                bid = book["bid_depth_1pct_usd"]
+                ask = book["ask_depth_1pct_usd"]
                 flags["spread_bps"] = None if spread_bps is None else round(spread_bps, 2)
                 flags["book_age_min"] = round(age_min, 1)
                 flags["spread_wide"] = spread_bps is not None and spread_bps > SAFETY_MAX_SPREAD_BPS

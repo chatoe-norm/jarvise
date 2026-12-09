@@ -85,7 +85,7 @@ _TABLES: tuple[_TableSpec, ...] = (
     ),
     _TableSpec(
         "order_book_microstructure",
-        ("symbol", "timestamp", "bid_ask_spread", "bid_depth_usd", "ask_depth_usd"),
+        ("symbol", "timestamp", "bid_ask_spread", "bid_depth_1pct_usd", "ask_depth_1pct_usd"),
         ("symbol",),
         ("timestamp",),
     ),

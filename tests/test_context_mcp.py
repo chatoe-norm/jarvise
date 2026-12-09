@@ -64,7 +64,7 @@ def _seed(tmp_path: Path, *, age_ms: int = 0, row_age_ms: int = 0) -> Path:
         );
         CREATE TABLE order_book_microstructure (
             symbol TEXT, timestamp INTEGER, bid_ask_spread REAL,
-            bid_depth_usd REAL, ask_depth_usd REAL, order_id TEXT
+            bid_depth_1pct_usd REAL, ask_depth_1pct_usd REAL, order_id TEXT
         );
         CREATE TABLE paper_orders (id TEXT, qty REAL);
         """
