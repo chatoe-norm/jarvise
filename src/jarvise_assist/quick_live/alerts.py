@@ -20,7 +20,6 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from jarvise_assist.quick_live.settings_inert import inert_int, parse_stored_inert
-from jarvise_assist.quick_live.transport import open_telegram_client
 from jarvise_notify.telegram import send_message
 
 logger = logging.getLogger(__name__)
@@ -365,6 +364,10 @@ def _send_plain(text: str, timeout_s: float = 3) -> int | None:
     chat = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
     if not token or not chat:
         return None
+    # Imported here so a DB-only caller of this module does not load the
+    # Quick HTTP transport until a plain Telegram send actually needs it.
+    from jarvise_assist.quick_live.transport import open_telegram_client
+
     with open_telegram_client(timeout_s) as client:
         return send_message(text, client=client)
 
