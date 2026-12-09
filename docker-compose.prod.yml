@@ -38,3 +38,14 @@ services:
   grafana:
     ports: !override
       - "${TAILSCALE_IP:?Set TAILSCALE_IP to the VPS Tailscale IPv4}:3000:3000"
+
+  # Hermes Desktop remote gateway. The gateway stays internal. This overlay
+  # turns the dashboard slot on and publishes one address on the proxy only:
+  # the Tailscale IPv4. Do not add a wildcard or a public bind.
+  hermes:
+    environment:
+      HERMES_DASHBOARD: ${HERMES_DASHBOARD:-1}
+
+  hermes-dashboard-proxy:
+    ports:
+      - "${TAILSCALE_IP:?Set TAILSCALE_IP to the VPS Tailscale IPv4}:${HERMES_DASHBOARD_PORT:-9119}:${HERMES_DASHBOARD_PORT:-9119}"

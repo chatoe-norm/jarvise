@@ -742,7 +742,7 @@ def test_ops_docs_list_settings_and_sudo_override() -> None:
 
 def test_vps_deploy_checks_settings_after_checkout_before_build() -> None:
     text = DEPLOY.read_text(encoding="utf-8")
-    checkout = text.index("git checkout -f -B main FETCH_HEAD")
+    checkout = text.index('git checkout -f -B main "$deploy_sha"')
     check = text.index("bash infra/deploy/healthz-wait.sh --check-settings")
     build = text.index('"${COMPOSE[@]}" build')
     assert checkout < check < build

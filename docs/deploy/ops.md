@@ -46,6 +46,22 @@ bash infra/backup/restore.sh --from backups/$(date -u +%F) --verify
 
 A push to `main` deploys after CI. The self-hosted runner lives at `/opt/actions-runner` and calls `/opt/jarvise/infra/deploy/vps-deploy.sh`. It does not listen on a public port.
 
+### Tested-commit pin
+
+Deploy runs one at a time (job-level `concurrency` group `deploy-main`; a newer run waits and never cancels a running deploy, and a run skipped because its CI failed never takes the queue slot). It passes the CI run's `head_sha` to `vps-deploy.sh`. The script fetches `origin/main` and then:
+
+- **Tip equals the tested SHA:** it deploys that SHA.
+- **Main has moved past it:** it exits 0 without changing anything and logs a `::notice::`. The newer commit's own CI run deploys it, and an untested tip is never deployed. If that newer CI run fails, nothing is deployed until the next green push.
+- **The tested SHA is not on `main`, or is malformed:** it refuses with exit 2 before the build, and the running stack is untouched.
+
+The manual call without an argument deploys the current `origin/main`, as before.
+
+The workflow first asks `sudo -n -l` whether the runner's sudo rule allows an argument. A rule that names the script path with no argument list allows any arguments. If the rule refuses one (or the probe fails for any other reason, or the SHA is empty), the workflow prints a warning and uses the previous unpinned call, so deploys keep working until the rule is widened.
+
+Like any `vps-deploy.sh` edit, the pin takes effect from the deploy after the one that ships it, because the running script is the previous revision. That first deploy ignores the argument.
+
+A failed health check still leaves the new release running. Automatic rollback and immutable image tags are not part of this change.
+
 Manual fallback:
 
 ```bash

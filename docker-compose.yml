@@ -722,8 +722,11 @@ services:
         JARVISE_TRADER_ROOT: ${JARVISE_TRADER_ROOT:-/opt/jarvise/src}
     image: jarvise-hermes:local
     restart: unless-stopped
-    # hermes_net → proxy only; hermes_api → adapter only. No public route, no host ports.
-    networks: [hermes_net, hermes_api]
+    # hermes_net → egress proxy only; hermes_api → adapter only.
+    # hermes_dashboard → the publish proxy only. All three are internal, so this
+    # container has no default route and Docker will not publish a host port.
+    # The Tailscale bind is on hermes-dashboard-proxy (prod overlay).
+    networks: [hermes_net, hermes_api, hermes_dashboard]
     # Wrap dispatch so vendored mcp-serve is copied/enabled before s6. Keep PID 1.
     entrypoint: ["/bin/sh", "/opt/jarvise/hermes-entrypoint.sh"]
     # Empty image Cmd falls through to chat — force gateway.
@@ -747,6 +750,19 @@ services:
       - HERMES_PROVIDER=${HERMES_PROVIDER:-}
       - HERMES_MODEL=${HERMES_MODEL:-}
       - HERMES_HOME=/opt/data
+      # Dashboard s6 slot. Default off here so a profile start without the prod
+      # overlay does not open it. docker-compose.prod.yml defaults this to 1.
+      # Truthy values the image accepts: 1, true, yes.
+      - HERMES_DASHBOARD=${HERMES_DASHBOARD:-0}
+      # In-container bind. 0.0.0.0 is what makes a published port reachable.
+      # The host bind stays the Tailscale address in the prod overlay.
+      - HERMES_DASHBOARD_HOST=${HERMES_DASHBOARD_HOST:-0.0.0.0}
+      - HERMES_DASHBOARD_PORT=${HERMES_DASHBOARD_PORT:-9119}
+      # Names only. Values stay in the VPS .env. Empty is unset inside Hermes.
+      - HERMES_DASHBOARD_BASIC_AUTH_USERNAME=${HERMES_DASHBOARD_BASIC_AUTH_USERNAME:-}
+      - HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=${HERMES_DASHBOARD_BASIC_AUTH_PASSWORD:-}
+      - HERMES_DASHBOARD_BASIC_AUTH_SECRET=${HERMES_DASHBOARD_BASIC_AUTH_SECRET:-}
+      - HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS=${HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS:-43200}
       - HTTPS_PROXY=http://hermes-egress:8899
       - ALL_PROXY=http://hermes-egress:8899
       - NO_PROXY=
@@ -771,6 +787,69 @@ services:
       timeout: 10s
       retries: 8
       start_period: 180s
+
+  # Byte pipe for the dashboard. The gateway cannot publish a host port while
+  # it is internal-only. This service does not run the agent. It is the only
+  # container whose published host port is the dashboard, and the only
+  # dashboard-facing member of hermes_publish.
+  # Each accepted connection uses 2 threads (handler + one pipe thread).
+  # MAX_CONNS default 16 stays under pids_limit default 64.
+  hermes-dashboard-proxy:
+    profiles: [hermes]
+    image: jarvise-hermes:local
+    restart: unless-stopped
+    # tini is PID 1 and forwards SIGTERM. Python is not PID 1, so stop and
+    # recreate are not stuck until the 10s SIGKILL.
+    init: true
+    user: "${HERMES_UID:-10000}:${HERMES_GID:-10000}"
+    entrypoint: ["/opt/hermes/.venv/bin/python", "-u", "/opt/jarvise/hermes-dashboard-proxy.py"]
+    command: []
+    networks: [hermes_dashboard, hermes_publish]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: ["/tmp"]
+    mem_limit: ${HERMES_DASHBOARD_PROXY_MEM_LIMIT:-128m}
+    cpus: ${HERMES_DASHBOARD_PROXY_CPUS:-0.25}
+    pids_limit: ${HERMES_DASHBOARD_PROXY_PIDS_LIMIT:-64}
+    logging:
+      driver: json-file
+      options:
+        max-size: "${HERMES_DASHBOARD_PROXY_LOG_MAX_SIZE:-10m}"
+        max-file: "${HERMES_DASHBOARD_PROXY_LOG_MAX_FILE:-3}"
+    environment:
+      - PYTHONDONTWRITEBYTECODE=1
+      - HOME=/tmp
+      - HERMES_DASHBOARD_PROXY_HOST=${HERMES_DASHBOARD_PROXY_HOST:-0.0.0.0}
+      - HERMES_DASHBOARD_PROXY_PORT=${HERMES_DASHBOARD_PORT:-9119}
+      - HERMES_DASHBOARD_PROXY_TARGET_HOST=${HERMES_DASHBOARD_PROXY_TARGET_HOST:-hermes}
+      - HERMES_DASHBOARD_PROXY_TARGET_PORT=${HERMES_DASHBOARD_PORT:-9119}
+      - HERMES_DASHBOARD_PROXY_TIMEOUT_S=${HERMES_DASHBOARD_PROXY_TIMEOUT_S:-10}
+      # Blank, non-integer, and <=0 fall back inside the script.
+      # 2 threads per connection (handler + pipe). Size this against pids_limit.
+      - HERMES_DASHBOARD_PROXY_MAX_CONNS=${HERMES_DASHBOARD_PROXY_MAX_CONNS:-16}
+      - HERMES_DASHBOARD_PROXY_IDLE_TIMEOUT_S=${HERMES_DASHBOARD_PROXY_IDLE_TIMEOUT_S:-300}
+      - HERMES_DASHBOARD_PROXY_BUFFER_BYTES=${HERMES_DASHBOARD_PROXY_BUFFER_BYTES:-65536}
+      - HERMES_DASHBOARD_PROXY_BACKLOG=${HERMES_DASHBOARD_PROXY_BACKLOG:-64}
+      - HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT_S=${HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT_S:-3}
+    volumes:
+      - ./infra/docker/hermes-dashboard-proxy.py:/opt/jarvise/hermes-dashboard-proxy.py:ro
+    depends_on:
+      hermes:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/opt/hermes/.venv/bin/python",
+          "-u",
+          "/opt/jarvise/hermes-dashboard-proxy.py",
+          "--healthcheck",
+        ]
+      interval: ${HERMES_DASHBOARD_PROXY_HEALTH_INTERVAL:-15s}
+      timeout: ${HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT:-5s}
+      retries: ${HERMES_DASHBOARD_PROXY_HEALTH_RETRIES:-5}
+      start_period: ${HERMES_DASHBOARD_PROXY_HEALTH_START_PERIOD:-10s}
 
   hermes-ingest:
     profiles: [hermes]
@@ -844,6 +923,19 @@ networks:
     driver: bridge
     internal: true
     enable_ipv6: false
+  # Gateway ↔ dashboard publish proxy only. Internal, so the gateway still
+  # has no default route.
+  hermes_dashboard:
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+  # Publish proxy only. Not internal, so Docker can bind a host port.
+  # Masquerade stays off. The gateway is not a member.
+  hermes_publish:
+    driver: bridge
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
   # n8n ↔ adapter only.
   hermes_ingress:
     driver: bridge

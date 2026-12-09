@@ -9,7 +9,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from tests.quick_live.support import connect
-from tests.quick_live.test_ledger import SERVER, VENUE, WALL, ExchangeBook, _account
+from tests.quick_live.test_ledger import SERVER, VENUE, WALL, ExchangeBook, _account, use_day_cap
 from tests.quick_live.test_ledger_matrix import (
     _account_cap,
     _admit,
@@ -141,6 +141,7 @@ def test_codex_high_1_hold_keeps_full_planned_exposure(tmp_path: Path) -> None:
             now_ms=WALL,
         )
         assert _one(conn, fp).exposure == Decimal("4")
+        use_day_cap(conn, "4", concurrent="2")
         refused = _admit(
             conn,
             book,
@@ -282,6 +283,7 @@ def test_codex_high_3_and_d4_cursor_reads_generation_start(tmp_path: Path) -> No
         stored = {int(row["trade_id"]) for row in conn.execute("SELECT trade_id FROM assist_quick_fill")}
         assert stored == {101, 102, 105}
         assert project(conn, VENUE, fp, None, now_ms=WALL).gross_loss_usdt == Decimal("3")
+        use_day_cap(conn, "2", concurrent="2")
         refused = _admit(
             conn,
             watched,
@@ -514,6 +516,7 @@ def test_codex_high_4_tracked_set_is_recomputed_inside_the_transaction(tmp_path:
     other = connect(tmp_path)
     try:
         book = ExchangeBook()
+        use_day_cap(conn, "2", concurrent="2")
 
         def hook(index: int) -> None:
             if index != 0:

@@ -12,8 +12,26 @@ jobs:
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'main'
+    # One deploy at a time. A newer run waits; it never cancels a deploy mid-way.
+    # Job level, so a run skipped by `if` never takes the pending slot from a green one.
+    concurrency:
+      group: deploy-main
+      cancel-in-progress: false
     runs-on: [self-hosted, Linux, jarvise]
     timeout-minutes: 40
     steps:
-      - name: Rebuild the paper stack
-        run: sudo /opt/jarvise/infra/deploy/vps-deploy.sh
+      - name: Rebuild the paper stack at the commit CI tested
+        env:
+          # Passed through env, never interpolated into the script text.
+          DEPLOY_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          script=/opt/jarvise/infra/deploy/vps-deploy.sh
+          # Pin to the tested SHA when the sudo rule allows an argument. Otherwise keep
+          # the previous unpinned call and say so, rather than failing every deploy.
+          if [[ -n "$DEPLOY_SHA" ]] && sudo -n -l "$script" "$DEPLOY_SHA" >/dev/null 2>&1; then
+            sudo -n "$script" "$DEPLOY_SHA"
+          else
+            echo "::warning::no tested SHA, or the sudo rule refuses an argument; deploying origin/main without the pin"
+            sudo "$script"
+          fi

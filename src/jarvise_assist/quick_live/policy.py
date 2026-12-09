@@ -1,9 +1,9 @@
 """Pure Quick risk policy for bot entries (PR-7a).
 
-Not wired. Nothing here reads a database, the clock, the network, or a file.
-PR-7b (ledger integration) and the later confirm call-out (D5) are what
-enforce a decision. Hand Quick is out of scope: callers must not ask this
-module about a hand entry.
+Nothing here reads a database, the clock, the network, or a file. The ledger
+calls ``evaluate`` inside the admission transaction (PR-7b). The confirm
+call-out is a later PR (D5). Hand Quick is out of scope: callers must not ask
+this module about a hand entry.
 
 The day starts at ``quick_day_reset_time`` in Asia/Bangkok. Decision D2 makes
 the default 00:00, not the spec's 07:30. ``day_id`` is the calendar date of
@@ -40,11 +40,13 @@ group add to no group's count. They still count toward slots when the caller
 includes them in ``held_slots``. ``held_slots`` and ``open_positions`` must
 come from one ledger read. This module does not compare the two.
 
-The streak count is history only. A later win resets it, including a win from
-an older open that closes after the losses, and that reset would unlock the
-bot with no owner re-enable. PR-7b must persist the lock. A trade closed
-exactly at ``reenable_baseline_ms`` still counts. PR-7b stamps that baseline
-after the last close it wants to forgive.
+``consecutive_losses`` is the trailing count. A win resets that count. The
+latch is ``max_consecutive_losses``: the highest running count of any ordered
+prefix since the cutoff. A win resets the running count and does not clear
+the peak, so a later win does not unlock the bot. PR-7b must persist the
+lock for the window it was set in. A trade closed exactly at
+``reenable_baseline_ms`` still counts. PR-7b stamps that baseline after the
+last close it wants to forgive.
 
 Refusal order, first match wins: ``policy_invalid``, ``unmapped_symbol``,
 ``streak_lock``, ``max_concurrent``, ``group_cap``, ``day_cap``. An exact tie
@@ -130,6 +132,10 @@ POLICY_DECIMAL_PREC = 28
 _POLICY_MONEY = Context(prec=POLICY_DECIMAL_PREC)
 
 TradeClass = Literal["loss", "win", "flat"]
+
+# A closed-trade row is ``(closed_ms, net_r)``. ``Sequence[object]`` keeps a
+# list or a namedtuple of those two fields, which ``_trade_row`` already checks.
+TradeRow = tuple[int, Decimal] | Sequence[object]
 
 
 class PolicyInvalid(ValueError):
@@ -217,20 +223,32 @@ class PolicyInput:
     open_positions: tuple[tuple[str, str], ...]
     closed_trades: tuple[tuple[int, Decimal], ...]
     reenable_baseline_ms: int = 0
+    # Frozen day start. ``None`` uses ``day_window(now_ms, reset)``. The ledger
+    # passes the open day record so a mid-day reset change does not move the
+    # streak cutoff.
+    day_start_ms: int | None = None
 
 
 @dataclass(frozen=True)
 class PolicyDecision:
-    """``ok`` is true only when ``reason`` is empty. A refusal uses one code."""
+    """``ok`` is true only when ``reason`` is empty. A refusal uses one code.
+
+    ``detail`` is a short token. An exception path uses ``exc:`` plus the
+    exception type name and no values. An invariant failure lists the
+    comparison names. Empty means there is no extra token.
+    """
 
     ok: bool
     reason: str
+    detail: str = ""
 
     def __post_init__(self) -> None:
         if self.ok != (self.reason == ""):
             raise ValueError("reason")
         if not self.ok and self.reason not in REFUSAL_ORDER:
             raise ValueError("reason")
+        if type(self.detail) is not str:
+            raise ValueError("detail")
 
 
 def _require_registry_bounds(settings: PolicySettings) -> None:
@@ -484,6 +502,52 @@ def day_cap_blocks(
         return gross + exposure + proposed > room
 
 
+def day_cap_blocks_usdt(
+    loss_usdt: Decimal,
+    open_exposure_u: Decimal,
+    proposed_u: Decimal,
+    unit_usdt: Decimal,
+    equity_usdt: Decimal,
+    cap_r: Decimal,
+    cap_pct: Decimal,
+    tol_pct: Decimal,
+) -> bool:
+    """Refuse when the exact USDT total is strictly above the tighter leg.
+
+    The percent leg is ``equity × cap_pct / 100``. The R leg is ``cap_r × unit``.
+    A leg of 0 is off. Both off never blocks. Dividing the loss by U and then
+    rounding the room can refuse a total that equals the cap. This comparison
+    does not do that. A tie is admitted. A negative input raises ``ValueError``.
+    """
+    with localcontext(_POLICY_MONEY):
+        loss = _decimal(loss_usdt, "loss_usdt")
+        exposure = _decimal(open_exposure_u, "open_exposure_u")
+        proposed = _decimal(proposed_u, "proposed_u")
+        unit = _decimal(unit_usdt, "unit_usdt")
+        equity = _decimal(equity_usdt, "equity_usdt")
+        r_leg = _decimal(cap_r, "cap_r")
+        pct_leg = _decimal(cap_pct, "cap_pct")
+        tol = _decimal(tol_pct, "tol_pct")
+        if min(loss, exposure, proposed, tol, r_leg, pct_leg) < 0:
+            raise ValueError("day_cap")
+        legs: list[Decimal] = []
+        if r_leg > 0:
+            if not unit.is_finite() or unit <= 0:
+                raise ValueError("unit_usdt")
+            legs.append(r_leg * unit)
+        if pct_leg > 0:
+            if not equity.is_finite() or equity <= 0:
+                raise ValueError("equity_usdt")
+            legs.append(equity * pct_leg / _HUNDRED)
+        if not legs:
+            return False
+        if not unit.is_finite() or unit <= 0:
+            raise ValueError("unit_usdt")
+        room = min(legs) * (_ONE + tol / _HUNDRED)
+        total = loss + (exposure + proposed) * unit
+        return total > room
+
+
 def classify_trade(net_r: Decimal, min_r: Decimal) -> TradeClass:
     """``loss`` when ``net_r <= -min_r``, ``win`` when ``net_r >= +min_r``, else ``flat``.
 
@@ -514,7 +578,7 @@ def _classify_trade(net_r: Decimal, min_r: Decimal) -> TradeClass:
 
 
 def consecutive_losses(
-    trades: Sequence[object],
+    trades: Sequence[TradeRow],
     *,
     day_start_ms: int,
     reenable_baseline_ms: int,
@@ -530,8 +594,8 @@ def consecutive_losses(
     exactly at ``reenable_baseline_ms``. PR-7b stamps that baseline after the
     last close it wants to forgive. ``net_r`` is the trade's own planned R.
 
-    The count is history only. A later win resets it and would unlock the bot
-    with no owner re-enable. PR-7b must persist the lock.
+    The count is the trailing tally only. ``max_consecutive_losses`` is the
+    latch: a later win resets this tally and does not clear that peak.
 
     Each row is a 2-item sequence: a tuple, a list, or a namedtuple. A wrong
     shape raises ``ValueError("trade_row")``. Every ``net_r`` is checked
@@ -556,6 +620,42 @@ def consecutive_losses(
             elif kind == "win":
                 count = 0
         return count
+
+
+def max_consecutive_losses(
+    trades: Sequence[TradeRow],
+    *,
+    day_start_ms: int,
+    reenable_baseline_ms: int,
+    min_r: Decimal,
+) -> int:
+    """Peak running loss count at or after ``max(day_start_ms, reenable_baseline_ms)``.
+
+    Ordering and the cutoff match ``consecutive_losses``. A loss raises the
+    running count and the peak. A win resets the running count and leaves the
+    peak. A flat does neither. A later win therefore does not clear a latch
+    that an earlier prefix already reached. A trade closed exactly at
+    ``reenable_baseline_ms`` still counts.
+    """
+    if type(day_start_ms) is not int or type(reenable_baseline_ms) is not int:
+        raise TypeError("day_start_ms")
+    checked = tuple(_trade_row(item) for item in trades)
+    with localcontext(_POLICY_MONEY):
+        cutoff = day_start_ms if day_start_ms >= reenable_baseline_ms else reenable_baseline_ms
+        ordered = sorted(checked, key=lambda item: (item[0], -item[1]))
+        running = 0
+        peak = 0
+        for closed_ms, net_r in ordered:
+            if closed_ms < cutoff:
+                continue
+            kind = _classify_trade(net_r, min_r)
+            if kind == "loss":
+                running += 1
+                if running > peak:
+                    peak = running
+            elif kind == "win":
+                running = 0
+        return peak
 
 
 def _trade_row(item: object) -> tuple[int, Decimal]:
@@ -671,11 +771,12 @@ def evaluate(proposal: PolicyInput) -> PolicyDecision:
     try:
         return _evaluate(proposal)
     except Exception as exc:
+        decision = PolicyDecision(False, POLICY_INVALID, f"exc:{type(exc).__name__}")
         try:
             logger.warning("quick_policy_refused exc=%s", type(exc).__name__)
         except Exception:
-            return PolicyDecision(False, POLICY_INVALID)
-        return PolicyDecision(False, POLICY_INVALID)
+            return decision
+        return decision
 
 
 def _money_invalid(value: object, *, require_positive: bool) -> bool:
@@ -707,18 +808,25 @@ def _evaluate(proposal: PolicyInput) -> PolicyDecision:
         or _side_invalid(proposal.side)
         or _baseline_invalid(proposal.reenable_baseline_ms, proposal.now_ms)
     ):
-        return PolicyDecision(False, POLICY_INVALID)
+        return PolicyDecision(False, POLICY_INVALID, "money")
     reasons = validate_invariants(
         proposal.settings,
         proposal.risk_pct_frozen,
         proposal.fee_bps_per_side,
     )
-    if reasons or type(proposal.same_side_cap) is not int or proposal.same_side_cap < 1:
-        return PolicyDecision(False, POLICY_INVALID)
+    if reasons:
+        return PolicyDecision(False, POLICY_INVALID, ",".join(reasons))
+    if type(proposal.same_side_cap) is not int or proposal.same_side_cap < 1:
+        return PolicyDecision(False, POLICY_INVALID, "same_side_cap")
     if group_of(proposal.symbol, proposal.settings.corr_groups) is None:
         return PolicyDecision(False, UNMAPPED_SYMBOL)
-    start_ms = day_window(proposal.now_ms, proposal.settings.day_reset_time)[1]
-    count = consecutive_losses(
+    if proposal.day_start_ms is None:
+        start_ms = day_window(proposal.now_ms, proposal.settings.day_reset_time)[1]
+    elif type(proposal.day_start_ms) is not int:
+        return PolicyDecision(False, POLICY_INVALID, "day_start")
+    else:
+        start_ms = proposal.day_start_ms
+    count = max_consecutive_losses(
         proposal.closed_trades,
         day_start_ms=start_ms,
         reenable_baseline_ms=proposal.reenable_baseline_ms,

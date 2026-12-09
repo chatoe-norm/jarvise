@@ -372,7 +372,7 @@ def test_n_legacy_risk_above_max(tmp_path: Path) -> None:
 
 def test_n_migration_28(tmp_path: Path) -> None:
     fresh = open_db(tmp_path / "fresh.db")
-    assert SCHEMA_VERSION == 55
+    assert SCHEMA_VERSION == 56
     assert schema_version(fresh) == SCHEMA_VERSION
     edge = get_edge(fresh)
     assert edge["week_risk_id"] is None
