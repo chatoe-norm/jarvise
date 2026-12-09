@@ -1625,6 +1625,159 @@ def test_column0_comment_without_managed_host_is_owner(tmp_path: Path) -> None:
     assert cfg.read_bytes() == body
 
 
+_FLOW_OWNER = (
+    b"model:\n"
+    b'  default: ""\n'
+    b"mcp_servers:\n"
+    b"  botornot:\n"
+    b"    url: https://getbotornot.com/mcp\n"
+    b"    headers: {\n"
+    b"X.Label: example\n"
+    b"    }\n"
+    b"  custom:\n"
+    b"    url: https://example.org/mcp\n"
+)
+
+_COMMENT_HOST_OWNER = (
+    b"mcp_servers:\n"
+    b"  custom_a:\n"
+    b"    url: https://example.org/mcp\n"
+    b"# See https://getbotornot.com\n"
+    b"  custom_b:\n"
+    b"    url: https://example.net/mcp\n"
+)
+
+
+def _assert_owner_unchanged(home: Path, cfg: Path, body: bytes) -> None:
+    off = _run(home, DEFINITION, HERMES_RESEARCH_MCP="off")
+    assert off.returncode == 0, off.stderr
+    assert off.stdout == "[hermes-research-mcp] skip: owner mcp_servers\n"
+    assert "removing it" not in off.stderr
+    assert "ambiguous" not in off.stderr
+    assert cfg.read_bytes() == body
+    loaded = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    assert isinstance(loaded, dict)
+    on = _on(home)
+    assert on.returncode == 0, on.stderr
+    assert on.stdout == "[hermes-research-mcp] skip: owner mcp_servers\n"
+    assert "ambiguous" not in on.stderr
+    assert cfg.read_bytes() == body
+    again = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    assert again == loaded
+
+
+def test_flow_mapping_column0_continuation_is_owner(tmp_path: Path) -> None:
+    home, cfg = _prepare(tmp_path, _FLOW_OWNER)
+    _assert_owner_unchanged(home, cfg, _FLOW_OWNER)
+    loaded = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    assert loaded["model"]["default"] == ""
+    assert loaded["mcp_servers"]["botornot"]["url"] == "https://getbotornot.com/mcp"
+    assert loaded["mcp_servers"]["botornot"]["headers"]["X.Label"] == "example"
+    assert loaded["mcp_servers"]["custom"]["url"] == "https://example.org/mcp"
+
+
+def test_column0_comment_mentioning_research_host_is_owner(tmp_path: Path) -> None:
+    home, cfg = _prepare(tmp_path, _COMMENT_HOST_OWNER)
+    _assert_owner_unchanged(home, cfg, _COMMENT_HOST_OWNER)
+    loaded = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    assert loaded["mcp_servers"]["custom_a"]["url"] == "https://example.org/mcp"
+    assert loaded["mcp_servers"]["custom_b"]["url"] == "https://example.net/mcp"
+
+
+def test_multiline_quote_hides_column0_key(tmp_path: Path) -> None:
+    body = (
+        b"model:\n"
+        b'  default: ""\n'
+        b"mcp_servers:\n"
+        b"  botornot:\n"
+        b'    url: "https://getbotornot.com/mcp"\n'
+        b'    note: "keep\n'
+        b"X.Label: example\n"
+        b'"\n'
+        b"  custom:\n"
+        b"    url: https://example.org/mcp\n"
+    )
+    home, cfg = _prepare(tmp_path, body)
+    _assert_owner_unchanged(home, cfg, body)
+    loaded = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    assert loaded["mcp_servers"]["custom"]["url"] == "https://example.org/mcp"
+    assert "X.Label" in loaded["mcp_servers"]["botornot"]["note"]
+
+
+def test_unclosed_flow_preserves_bytes(tmp_path: Path) -> None:
+    body = (
+        b"model:\n"
+        b'  default: ""\n'
+        b"mcp_servers:\n"
+        b"  botornot:\n"
+        b"    url: https://getbotornot.com/mcp\n"
+        b"    headers: {\n"
+        b"X.Label: example\n"
+        b"owner.note:\n"
+        b"  text: keep-me\n"
+    )
+    home, cfg = _prepare(tmp_path, body)
+    off = _run(home, DEFINITION, HERMES_RESEARCH_MCP="off")
+    assert off.returncode == 0, off.stderr
+    assert "removing it" not in off.stderr
+    assert cfg.read_bytes() == body
+    on = _on(home)
+    assert on.returncode == 0, on.stderr
+    assert "on: 3 servers" not in on.stdout
+    assert cfg.read_bytes() == body
+
+
+def test_closed_flow_stale_mapping_still_ends_at_root_sibling(tmp_path: Path) -> None:
+    body = (
+        b"model:\n"
+        b'  default: "keep-me"\n'
+        b"mcp_servers:\n"
+        b"  botornot:\n"
+        b"    url: https://getbotornot.com/mcp\n"
+        b"    headers: {\n"
+        b"X.Label: example\n"
+        b"    }\n"
+        b"owner.note:\n"
+        b'  text: "keep-me"\n'
+    )
+    home, cfg = _prepare(tmp_path, body)
+    off = _run(home, DEFINITION, HERMES_RESEARCH_MCP="off")
+    assert off.returncode == 0, off.stderr
+    assert "stale unmarked mcp_servers" in off.stderr
+    assert "removing it" in off.stderr
+    loaded = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    assert "mcp_servers" not in loaded
+    assert "X.Label" not in cfg.read_text(encoding="utf-8")
+    assert loaded["model"]["default"] == "keep-me"
+    assert loaded["owner.note"] == {"text": "keep-me"}
+
+
+def test_comment_host_mention_does_not_block_managed_removal(tmp_path: Path) -> None:
+    managed = (
+        b"# BEGIN jarvise-managed research-mcp\n"
+        b"mcp_servers:\n"
+        b"  botornot:\n"
+        b'    url: "https://getbotornot.com/mcp"\n'
+        b"# END jarvise-managed research-mcp\n"
+    )
+    body = _COMMENT_HOST_OWNER + managed
+    home, cfg = _prepare(tmp_path, body)
+    off = _run(home, DEFINITION, HERMES_RESEARCH_MCP="off")
+    assert off.returncode == 0, off.stderr
+    assert off.stdout == "[hermes-research-mcp] off: removed\n"
+    assert "ambiguous" not in off.stderr
+    assert cfg.read_bytes() == _COMMENT_HOST_OWNER
+    loaded = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    assert loaded["mcp_servers"]["custom_b"]["url"] == "https://example.net/mcp"
+    cfg.write_bytes(body)
+    on = _on(home)
+    assert on.returncode == 1
+    assert "owner" in on.stderr
+    assert "managed" in on.stderr
+    assert "ambiguous" not in on.stderr
+    assert cfg.read_bytes() == body
+
+
 def test_on_refuses_owner_key_beside_intact_managed_block(tmp_path: Path) -> None:
     body = (
         b"model:\n"

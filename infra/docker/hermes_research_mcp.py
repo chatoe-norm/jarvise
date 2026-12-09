@@ -28,14 +28,21 @@ There is no environment override for the definition path.
 key also exists. ``on`` refuses, and writes nothing, when an owner key and
 a managed block both exist. An unmarked column-0 ``mcp_servers`` mapping is
 a stale remnant when the whole mapping, blank lines included, is only
-shipped names with the shipped urls. The next column-0 key ends that
-mapping, including a dotted key such as ``owner.note:`` and a quoted key.
-A column-0 comment or any other non-key column-0 line that is followed by
-indented lines makes the span ambiguous. If that span references a managed
-research host, both modes exit 1 and delete nothing. Otherwise it is the
-owner's: nothing is deleted. A quoted column-0 ``mcp_servers`` key is an
-owner key. ``off`` removes a stale remnant and ``on`` replaces it. A
-column-0 ``mcp_servers:``, ``mcp_servers: {}``, ``mcp_servers: null``, or
+shipped names with the shipped urls. A column-0 key ends that mapping,
+including a dotted key such as ``owner.note:`` and a quoted key, only when
+it sits outside an open flow collection (``{`` / ``[``) and outside a
+quoted scalar. Those can continue on later lines, including at column 0.
+A column-0 key inside them is not a sibling. If a bracket or quote never
+closes, the boundary is uncertain: the file is preserved and nothing is
+written (exit 0). A column-0 comment or any other non-key column-0 line
+that is followed by indented lines makes the span ambiguous. That span
+references a managed research server only when a server entry's parsed
+``url:`` host is one of the shipped research hosts. Comment lines, sibling
+keys, and other text do not count. A managed url in that ambiguous span
+exits 1 and deletes nothing. Otherwise the mapping is the owner's: nothing
+is deleted. A quoted column-0 ``mcp_servers`` key is an owner key. ``off``
+removes a stale remnant and ``on`` replaces it. A column-0
+``mcp_servers:``, ``mcp_servers: {}``, ``mcp_servers: null``, or
 ``mcp_servers: ~`` with no indented children is an empty remnant: ``on``
 replaces it and ``off`` leaves it.
 
@@ -84,7 +91,8 @@ _TOP_KEY_RE = re.compile(
     rb"|'(?:''|[^'])*'"
     rb")[ \t]*:(?:[ \t].*)?$"
 )
-_MANAGED_HOSTS = (b"getbotornot.com", b"cryptostruct.com", b"tradingstrategies.work")
+_MANAGED_HOSTS = ("getbotornot.com", "cryptostruct.com", "tradingstrategies.work")
+_BLOCK_SCALAR_RE = re.compile(rb"^[|>](?:[+-][1-9]?|[1-9][+-]?)?[ \t]*(?:#.*)?$")
 _DOC_END_RE = re.compile(rb"^\.\.\.[ \t]*(?:#.*)?$")
 _SERVER_KEYS = frozenset({"name", "url", "resources", "prompts", "tools", "denied_tools", "auth_env"})
 _TOP_KEYS = frozenset({"servers"})
@@ -420,40 +428,373 @@ def _outside_headers(lines: list[bytes], regions: list[tuple[int, int]]) -> list
     return found
 
 
-def _mapping_span(lines: list[bytes], start: int) -> tuple[int, bool]:
-    """Inclusive end of a column-0 mapping, and whether a column-0 line interrupts it.
+def _byte_at(body: bytes, index: int) -> bytes:
+    return body[index : index + 1]
+
+
+def _space_indent(body: bytes) -> int | None:
+    """Leading space count, or None when a tab mixes into that indent."""
+    index = 0
+    limit = len(body)
+    while index < limit and _byte_at(body, index) == b" ":
+        index += 1
+    if index < limit and _byte_at(body, index) == b"\t":
+        return None
+    return index
+
+
+def _close_double(text: bytes, index: int) -> int | None:
+    limit = len(text)
+    while index < limit:
+        if _byte_at(text, index) == b"\\" and index + 1 < limit:
+            index += 2
+            continue
+        if _byte_at(text, index) == b'"':
+            return index + 1
+        index += 1
+    return None
+
+
+def _close_single(text: bytes, index: int) -> int | None:
+    limit = len(text)
+    while index < limit:
+        if _byte_at(text, index) == b"'":
+            if index + 1 < limit and _byte_at(text, index + 1) == b"'":
+                index += 2
+                continue
+            return index + 1
+        index += 1
+    return None
+
+
+def _plain_key_end(text: bytes) -> int | None:
+    if not text or not (text[:1].isalpha() or text[:1] == b"_"):
+        return None
+    index = 1
+    while index < len(text) and (text[index : index + 1].isalnum() or _byte_at(text, index) in b"_.-"):
+        index += 1
+    return index
+
+
+def _value_offset(text: bytes) -> int | None:
+    """Index of the value in a one-line block key, or the length when it is empty."""
+    if text[:1] == b'"':
+        end = _close_double(text, 1)
+    elif text[:1] == b"'":
+        end = _close_single(text, 1)
+    else:
+        end = _plain_key_end(text)
+    if end is None:
+        return None
+    index = end
+    limit = len(text)
+    while index < limit and _byte_at(text, index) in b" \t":
+        index += 1
+    if index >= limit or _byte_at(text, index) != b":":
+        return None
+    index += 1
+    while index < limit and _byte_at(text, index) in b" \t":
+        index += 1
+    return index
+
+
+def _block_value_index(body: bytes) -> int | None:
+    offset = len(body) - len(body.lstrip(b" \t"))
+    relative = _value_offset(body[offset:])
+    if relative is None:
+        return None
+    return offset + relative
+
+
+def _is_sequence_entry(stripped: bytes) -> bool:
+    if not stripped.startswith(b"-"):
+        return False
+    if len(stripped) == 1:
+        return True
+    return _byte_at(stripped, 1) in b" \t#[{'\"|>&!*"
+
+
+class _StructCursor:
+    """Flow collections, quotes, and block scalars while a mapping is open.
+
+    A column-0 key is a root sibling only when none of those are open.
+    ``feed_block`` reads a line that belongs to the mapping. ``consume``
+    reads a later line while a flow, quote, or block scalar is still open.
+    """
+
+    def __init__(self) -> None:
+        self.quote: bytes | None = None
+        self.flow: list[bytes] = []
+        self.block_floor: int | None = None
+        self.expect_node = False
+        self.uncertain = False
+
+    def structurally_open(self) -> bool:
+        return self.quote is not None or bool(self.flow)
+
+    def feed_block(self, body: bytes) -> bool:
+        if self.uncertain:
+            return False
+        stripped = body.lstrip(b" \t")
+        if not stripped or stripped.startswith(b"#"):
+            return True
+        if _is_sequence_entry(stripped):
+            self.expect_node = False
+            self._feed_node_at(body, body.find(b"-") + 1)
+            return not self.uncertain
+        if _TOP_KEY_RE.match(stripped) is not None:
+            value_at = _block_value_index(body)
+            if value_at is None:
+                self.uncertain = True
+                return False
+            self.expect_node = False
+            if value_at >= len(body) or _byte_at(body, value_at) == b"#":
+                self.expect_node = True
+                return True
+            self._feed_node_at(body, value_at)
+            return not self.uncertain
+        if self.expect_node:
+            self.expect_node = False
+            self._feed_node_at(body, len(body) - len(stripped))
+            return not self.uncertain
+        return True
+
+    def consume(self, body: bytes) -> str:
+        """Return ``inside``, ``redo``, or ``uncertain``. ``redo`` re-reads this line."""
+        if self.uncertain:
+            return "uncertain"
+        if self.quote is not None or self.flow:
+            self._feed_from(body, 0)
+            if self.uncertain:
+                return "uncertain"
+            return "inside"
+        if self.block_floor is None:
+            return "inside"
+        if body.strip() == b"":
+            return "inside"
+        indent = _space_indent(body)
+        if indent is None:
+            self.uncertain = True
+            return "uncertain"
+        if indent > self.block_floor:
+            return "inside"
+        self.block_floor = None
+        return "redo"
+
+    def _feed_node_at(self, body: bytes, index: int) -> None:
+        index = self._skip_properties(body, index)
+        if self.uncertain:
+            return
+        if index >= len(body) or _byte_at(body, index) == b"#":
+            self.expect_node = True
+            return
+        ch = _byte_at(body, index)
+        if ch in (b'"', b"'"):
+            self.quote = ch
+            index = self._consume_quote(body, index + 1)
+            if self.quote is not None or self.uncertain:
+                return
+            if self.flow:
+                self._feed_from(body, index)
+                return
+            self._allow_trail(body, index)
+            return
+        if ch == b"{":
+            self.flow.append(b"}")
+            self._feed_from(body, index + 1)
+            return
+        if ch == b"[":
+            self.flow.append(b"]")
+            self._feed_from(body, index + 1)
+            return
+        if ch in (b"|", b">"):
+            self._try_block_scalar(body, index)
+            return
+        self._consume_plain(body, index)
+
+    def _skip_properties(self, body: bytes, index: int) -> int:
+        limit = len(body)
+        while index < limit:
+            while index < limit and _byte_at(body, index) in b" \t":
+                index += 1
+            if index >= limit:
+                return index
+            ch = _byte_at(body, index)
+            if ch in (b"&", b"*"):
+                index += 1
+                if index >= limit or _byte_at(body, index) in b" \t#":
+                    self.uncertain = True
+                    return index
+                while index < limit and _byte_at(body, index) not in b" \t#[]{}'\"|>&!*":
+                    index += 1
+                continue
+            if ch == b"!":
+                index += 1
+                if index < limit and _byte_at(body, index) == b"!":
+                    index += 1
+                if index < limit and _byte_at(body, index) == b"<":
+                    end = body.find(b">", index)
+                    if end < 0:
+                        self.uncertain = True
+                        return limit
+                    index = end + 1
+                    continue
+                while index < limit and _byte_at(body, index) not in b" \t#[{'\"|>":
+                    index += 1
+                continue
+            return index
+        return index
+
+    def _consume_quote(self, body: bytes, index: int) -> int:
+        limit = len(body)
+        if self.quote == b'"':
+            while index < limit:
+                if _byte_at(body, index) == b"\\" and index + 1 < limit:
+                    index += 2
+                    continue
+                if _byte_at(body, index) == b'"':
+                    self.quote = None
+                    return index + 1
+                index += 1
+            return index
+        while index < limit:
+            if _byte_at(body, index) == b"'":
+                if index + 1 < limit and _byte_at(body, index + 1) == b"'":
+                    index += 2
+                    continue
+                self.quote = None
+                return index + 1
+            index += 1
+        return index
+
+    def _feed_from(self, body: bytes, index: int) -> None:
+        limit = len(body)
+        while index < limit and not self.uncertain:
+            if self.quote is not None:
+                index = self._consume_quote(body, index)
+                if self.quote is not None:
+                    return
+                continue
+            if not self.flow:
+                self._allow_trail(body, index)
+                return
+            index = self._flow_step(body, index)
+
+    def _flow_step(self, body: bytes, index: int) -> int:
+        limit = len(body)
+        while index < limit and _byte_at(body, index) in b" \t":
+            index += 1
+        if index >= limit:
+            return index
+        ch = _byte_at(body, index)
+        if ch == b"#":
+            return limit
+        if ch in (b'"', b"'"):
+            self.quote = ch
+            return index + 1
+        if ch == b"{":
+            self.flow.append(b"}")
+            return index + 1
+        if ch == b"[":
+            self.flow.append(b"]")
+            return index + 1
+        if ch in (b"}", b"]"):
+            if not self.flow or self.flow[-1] != ch:
+                self.uncertain = True
+                return limit
+            self.flow.pop()
+            return index + 1
+        if ch in (b",", b":"):
+            return index + 1
+        index += 1
+        while index < limit and _byte_at(body, index) not in b" \t[]{}'\",:":
+            index += 1
+        return index
+
+    def _allow_trail(self, body: bytes, index: int) -> None:
+        limit = len(body)
+        while index < limit and _byte_at(body, index) in b" \t":
+            index += 1
+        if index < limit and _byte_at(body, index) != b"#":
+            self.uncertain = True
+
+    def _consume_plain(self, body: bytes, index: int) -> None:
+        limit = len(body)
+        while index < limit:
+            if _byte_at(body, index) == b"#" and index > 0 and _byte_at(body, index - 1) in b" \t":
+                return
+            index += 1
+
+    def _try_block_scalar(self, body: bytes, index: int) -> None:
+        if self.flow or _BLOCK_SCALAR_RE.match(body[index:]) is None:
+            self.uncertain = True
+            return
+        indent = _space_indent(body)
+        if indent is None:
+            self.uncertain = True
+            return
+        self.block_floor = indent
+
+
+def _followed_by_indented(lines: list[bytes], index: int) -> bool:
+    """True when an indented line appears before the next column-0 key."""
+    look = index + 1
+    while look < len(lines):
+        look_body = _line_body(lines[look])
+        if look_body.strip() == b"":
+            look += 1
+            continue
+        if look_body[:1] in (b" ", b"\t"):
+            return True
+        if _TOP_KEY_RE.match(look_body) is not None:
+            return False
+        look += 1
+    return False
+
+
+def _mapping_span(lines: list[bytes], start: int) -> tuple[int, bool, bool]:
+    """Return ``(end, interrupted, uncertain)`` for a column-0 mapping.
 
     Blank lines stay inside the mapping. A later column-0 YAML key ends it,
-    including a dotted name such as ``owner.note:`` and a quoted key.
-    A column-0 comment or any other non-key column-0 line interrupts it when
-    an indented line follows before the next key.
+    including a dotted name such as ``owner.note:`` and a quoted key, unless
+    that line is still inside a flow collection or a quoted scalar. A
+    column-0 comment or any other non-key column-0 line interrupts it when
+    an indented line follows before the next key. Unbalanced flow or quotes
+    make the end uncertain.
     """
+    cursor = _StructCursor()
+    if not cursor.feed_block(_line_body(lines[start])):
+        return start, False, True
     end = start
     index = start + 1
     while index < len(lines):
         body = _line_body(lines[index])
+        if cursor.structurally_open() or cursor.block_floor is not None:
+            kind = cursor.consume(body)
+            if kind == "uncertain":
+                return end, False, True
+            if kind == "redo":
+                continue
+            end = index
+            index += 1
+            continue
         if body.strip() == b"":
             index += 1
             continue
         if body[:1] in (b" ", b"\t"):
+            if not cursor.feed_block(body):
+                return end, False, True
             end = index
             index += 1
             continue
         if _TOP_KEY_RE.match(body) is not None:
-            return end, False
-        look = index + 1
-        while look < len(lines):
-            look_body = _line_body(lines[look])
-            if look_body.strip() == b"":
-                look += 1
-                continue
-            if look_body[:1] in (b" ", b"\t"):
-                return end, True
-            if _TOP_KEY_RE.match(look_body) is not None:
-                return end, False
-            look += 1
-        return end, False
-    return end, False
+            return end, False, False
+        if _followed_by_indented(lines, index):
+            return end, True, False
+        return end, False, False
+    if cursor.structurally_open():
+        return end, False, True
+    return end, False, False
 
 
 def _yaml_scalar(raw: str) -> str | None:
@@ -550,38 +891,147 @@ def _parse_server_urls(lines: list[bytes], start: int, end: int) -> dict[str, st
     return servers
 
 
-def _ambiguous_region_end(lines: list[bytes], start: int) -> int:
-    """Inclusive end of an unresolved span, stopping before the next column-0 key."""
+def _ambiguous_region_end(lines: list[bytes], start: int) -> tuple[int, bool]:
+    """Inclusive end of an unresolved span, and whether that end is uncertain.
+
+    Stops before the next column-0 key that is not inside a flow collection
+    or a quoted scalar. A key inside those continuations stays in the span.
+    """
+    cursor = _StructCursor()
+    if not cursor.feed_block(_line_body(lines[start])):
+        return start, True
+    end = start
     index = start + 1
     while index < len(lines):
         body = _line_body(lines[index])
-        if body.strip() and body[:1] not in (b" ", b"\t") and _TOP_KEY_RE.match(body) is not None:
-            return index - 1
+        if cursor.structurally_open() or cursor.block_floor is not None:
+            kind = cursor.consume(body)
+            if kind == "uncertain":
+                return end, True
+            if kind == "redo":
+                continue
+            end = index
+            index += 1
+            continue
+        if body.strip() == b"":
+            end = index
+            index += 1
+            continue
+        if body[:1] in (b" ", b"\t"):
+            if not cursor.feed_block(body):
+                return end, True
+            end = index
+            index += 1
+            continue
+        if _TOP_KEY_RE.match(body) is not None:
+            return index - 1, False
+        if not cursor.feed_block(body):
+            return end, True
+        end = index
         index += 1
+    if cursor.structurally_open():
+        return end, True
     if not lines:
-        return start
-    return len(lines) - 1
+        return start, False
+    return len(lines) - 1, False
+
+
+def _child_indent(lines: list[bytes], start: int, end: int) -> int | None:
+    for index in range(start + 1, end + 1):
+        body = _line_body(lines[index])
+        stripped = body.strip()
+        if not stripped or stripped.startswith(b"#"):
+            continue
+        if body[:1] != b" ":
+            return None
+        indent = len(body) - len(body.lstrip(b" "))
+        if indent <= 0:
+            return None
+        return indent
+    return None
+
+
+def _nested_url_value(body: bytes, child_indent: int) -> str | None:
+    """Parsed ``url:`` scalar nested under a server entry, ignoring comments."""
+    if body[:1] == b"\t":
+        return None
+    stripped = body.strip()
+    if not stripped or stripped.startswith(b"#"):
+        return None
+    indent = len(body) - len(body.lstrip(b" "))
+    if indent <= child_indent:
+        return None
+    try:
+        text = stripped.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if not text.startswith("url:"):
+        return None
+    return _yaml_scalar(text.split(":", 1)[1].strip())
+
+
+def _host_is_managed(url: str) -> bool:
+    try:
+        host = urlsplit(url).hostname
+    except ValueError:
+        return False
+    if not host:
+        return False
+    folded = host.casefold().rstrip(".")
+    return any(folded == name or folded.endswith("." + name) for name in _MANAGED_HOSTS)
 
 
 def _references_managed_endpoint(lines: list[bytes], start: int, end: int) -> bool:
-    """True when the span contains a shipped research host."""
-    blob = b"\n".join(_line_body(line) for line in lines[start : end + 1])
-    return any(host in blob for host in _MANAGED_HOSTS)
+    """True when a server entry's parsed ``url:`` host is a shipped research host.
+
+    Comment lines, text inside flow collections or quotes, sibling keys, and
+    any other text are ignored. A missing or unreadable endpoint is not a hit.
+    """
+    child = _child_indent(lines, start, end)
+    if child is None:
+        return False
+    cursor = _StructCursor()
+    if not cursor.feed_block(_line_body(lines[start])):
+        return False
+    index = start + 1
+    while index <= end:
+        body = _line_body(lines[index])
+        if cursor.structurally_open() or cursor.block_floor is not None:
+            kind = cursor.consume(body)
+            if kind == "uncertain":
+                return False
+            if kind == "redo":
+                continue
+            index += 1
+            continue
+        value = _nested_url_value(body, child)
+        if value is not None and _host_is_managed(value):
+            return True
+        if body.strip() and not cursor.feed_block(body):
+            return False
+        index += 1
+    return False
 
 
 def _inspect_mcp_block(lines: list[bytes], start: int) -> tuple[int, int, str, dict[str, str] | None]:
     """Return ``(start, end, kind, urls)``.
 
     ``kind`` is ``empty`` (no children), ``map`` (server urls), ``owner``,
-    or ``ambiguous``. An interrupted mapping that references a managed host
-    is ``ambiguous`` and is not deleted. Any other interruption is ``owner``.
+    ``uncertain``, or ``ambiguous``. An interrupted mapping whose parsed
+    server url points at a shipped research host is ``ambiguous`` and is not
+    deleted. An open flow or quote that never closes is ``uncertain`` and is
+    not deleted. Any other interruption is ``owner``.
     """
     body = _line_body(lines[start])
-    end, interrupted = _mapping_span(lines, start)
+    end, interrupted, uncertain = _mapping_span(lines, start)
     if _OWNER_KEY_RE.match(body) is None:
         return start, end, "owner", None
+    if uncertain:
+        return start, end, "uncertain", None
     if interrupted:
-        region_end = _ambiguous_region_end(lines, start)
+        region_end, region_uncertain = _ambiguous_region_end(lines, start)
+        if region_uncertain:
+            return start, end, "uncertain", None
         if _references_managed_endpoint(lines, start, region_end):
             return start, region_end, "ambiguous", None
         return start, end, "owner", None
@@ -897,7 +1347,7 @@ def _refuse_file(reason: str) -> int:
 
 
 def _refuse_ambiguous() -> int:
-    """Refuse start. An unclear span that still names a research host must not stay active."""
+    """Refuse start. An unclear span whose server url is managed must not stay active."""
     _stderr(
         "[hermes-research-mcp] refuse: ambiguous mcp_servers layout references a managed "
         "research server; leaving config.yaml unchanged"
@@ -1050,6 +1500,11 @@ def _edit(path: Path, definition_path: Path, mode: str, header_env: Mapping[str,
         return _unbalanced()
     headers = _outside_headers(lines, regions)
     inspected = [_inspect_mcp_block(lines, index) for index in headers]
+    if any(item[2] == "uncertain" for item in inspected):
+        return _warn_skip(
+            "mcp_servers boundary is uncertain; leaving config.yaml unchanged",
+            _OWNER_STDOUT,
+        )
     if any(item[2] == "ambiguous" for item in inspected):
         return _refuse_ambiguous()
     needs_definition = mode == "on" or any(item[2] == "map" for item in inspected)
