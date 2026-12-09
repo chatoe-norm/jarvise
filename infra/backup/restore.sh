@@ -28,16 +28,18 @@ KILL_REASON_KEY="jarvise:kill_switch:reason"
 WRITERS=(jobs web n8n)
 FROM=""; VERIFY=0; DO_SQLITE=0; DO_QDRANT=0; DO_REDIS=0; DO_OPENCLAW=0
 WRITERS_STOPPED=0
+# Never inherit TMP from the caller: cleanup deletes it (as root on the VPS).
+TMP=""
 # Removes TMP and, after the writers were stopped, tells the operator not to start them
-# on any non-zero exit. trap - EXIT before exit keeps the original status (bash 3.2
-# would otherwise replace it with the trap's status).
+# on any abort, including a signal that leaves $? at 0. trap - EXIT before exit keeps the
+# original status (bash 3.2 would otherwise replace it with the trap's status).
 cleanup() {
   local status=$?
   trap - EXIT
   if [[ -n "${TMP:-}" ]]; then
     rm -rf "$TMP" || true
   fi
-  if [[ "$WRITERS_STOPPED" -eq 1 && "$status" -ne 0 ]]; then
+  if [[ "$WRITERS_STOPPED" -eq 1 ]]; then
     echo "restore aborted after the writers were stopped; do NOT start jobs web n8n until jarvise:kill_switch=1 is set (see docs/ops/disaster-recovery.md)" >&2
   fi
   exit "$status"
@@ -110,7 +112,8 @@ archive_listed() {
   local name="$1"
   awk -v name="$name" '
     {
-      if (match($0, /^[0-9a-fA-F]+[ \t]+\*?/)) {
+      # sha256sum format: hash, one space, then a space (text) or * (binary), then the name.
+      if (match($0, /^[0-9a-fA-F]+ [ *]/)) {
         f = substr($0, RLENGTH + 1)
         sub(/\r$/, "", f)
         if (f == name) ok = 1

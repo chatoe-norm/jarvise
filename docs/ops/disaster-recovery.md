@@ -59,7 +59,7 @@ It runs these steps in order:
 5. It engages the kill switch in Redis and reads it back. A PING counts only when it exits 0 and prints `PONG`; each SET only when it exits 0 and prints `OK`; the GET only when it exits 0 and prints `1`. Engagement is after the Redis restore, so the backup's state cannot clear the switch, and after every other requested component.
 6. It starts the writers only after that readback. If Qdrant or OpenClaw fails, the writers stay stopped.
 
-If the switch cannot be engaged, the script exits 3 and leaves the writers stopped. Any failure after the writers were stopped also prints `restore aborted after the writers were stopped; do NOT start jobs web n8n until jarvise:kill_switch=1 is set (see docs/ops/disaster-recovery.md)` to stderr. Opening the DB re-applies pending migrations (`PRAGMA user_version`).
+If the switch cannot be engaged, the script exits 3 and leaves the writers stopped. Any abort from the writer stop attempt through the kill-switch readback (including an interrupt) also prints `restore aborted after the writers were stopped; do NOT start jobs web n8n until jarvise:kill_switch=1 is set (see docs/ops/disaster-recovery.md)` to stderr. If Redis was stopped by the failed step, run `docker compose start redis` and `docker compose exec -T redis redis-cli SET jarvise:kill_switch 1` before starting the writers. Opening the DB re-applies pending migrations (`PRAGMA user_version`).
 
 A restored DB can be up to 24 h old, so it is missing recent intents and reservations. Venue-side stops persist. Reconcile against the venue (checklist step 5) before clearing the switch.
 

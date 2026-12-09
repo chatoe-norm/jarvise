@@ -634,6 +634,39 @@ def test_spaced_checksum_name_does_not_list_redis(tmp_path: Path) -> None:
     assert not any("stop" in c or " run " in c for c in _calls(env))
 
 
+def test_leading_space_checksum_name_does_not_list_redis(tmp_path: Path) -> None:
+    """A valid checksum record for ` redis.tgz` (leading space) is not redis.tgz."""
+    _need_tools()
+    _root, backup, env = _setup(tmp_path)
+    (backup / " redis.tgz").write_bytes((backup / "redis.tgz").read_bytes())
+    summed = subprocess.run(
+        ["sha256sum", "jarvise.db.gz", " redis.tgz"],
+        cwd=backup,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    (backup / "SHA256SUMS").write_text(summed.stdout, encoding="utf-8")
+    out = _run(backup, env, "--redis")
+    assert out.returncode == 2
+    assert "redis.tgz is not listed in SHA256SUMS" in out.stderr
+    assert not any("stop" in c or " run " in c for c in _calls(env))
+
+
+@pytest.mark.parametrize("flags", [["--verify"], ["--redis"]])
+def test_inherited_tmp_is_never_deleted(tmp_path: Path, flags: list[str]) -> None:
+    """cleanup must not rm -rf a TMP the caller exported (early exit, no gz temp dir)."""
+    _need_tools()
+    _root, backup, env = _setup(tmp_path)
+    (backup / "jarvise.db.gz").unlink()
+    (backup / "SHA256SUMS").write_text("", encoding="utf-8")
+    sentinel = tmp_path / "caller-tmp"
+    sentinel.mkdir()
+    (sentinel / "keep.txt").write_text("keep", encoding="utf-8")
+    _run(backup, {**env, "TMP": str(sentinel)}, *flags)
+    assert (sentinel / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+
 def test_binary_checksum_marker_still_lists_redis(tmp_path: Path) -> None:
     _need_tools()
     _root, backup, env = _setup(tmp_path)
