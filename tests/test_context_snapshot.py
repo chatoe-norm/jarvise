@@ -561,6 +561,89 @@ def test_lock_is_private_and_a_symlink_is_refused(tmp_path: Path) -> None:
     assert (dest / "context.db").read_bytes() == published
 
 
+def test_unlinked_lock_does_not_publish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    src = tmp_path / "jarvise.db"
+    _source(src)
+    dest = tmp_path / "hermes-context"
+    first = write_context_snapshot(source=src, dest_dir=dest, now_ms=11)
+    assert first["ok"] is True
+    published = (dest / "context.db").read_bytes()
+    lock = dest / "context.db.lock"
+    decoy = dest / "keep.txt"
+    decoy.write_text("keep", encoding="utf-8")
+    real_fsync = snapshot_mod._fsync_file
+
+    def _swap_before_replace(path: Path) -> None:
+        real_fsync(path)
+        if path.name == "context.db.tmp":
+            lock.unlink()
+            lock.write_text("other-holder", encoding="utf-8")
+
+    monkeypatch.setattr(snapshot_mod, "_fsync_file", _swap_before_replace)
+    second = write_context_snapshot(source=src, dest_dir=dest, now_ms=22)
+    assert second == {"ok": False, "error": "snapshot_busy", "paper_only": True}
+    assert (dest / "context.db").read_bytes() == published
+    assert not (dest / "context.db.tmp").exists()
+    assert lock.read_text(encoding="utf-8") == "other-holder"
+    assert decoy.read_text(encoding="utf-8") == "keep"
+    seen = sqlite3.connect(dest / "context.db")
+    stamp = seen.execute("SELECT value FROM context_meta WHERE key='snapshot_ts_ms'").fetchone()[0]
+    seen.close()
+    assert stamp == "11"
+
+
+def test_lock_identity_miss_retries_once_then_publishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = tmp_path / "jarvise.db"
+    _source(src)
+    dest = tmp_path / "hermes-context"
+    calls = {"n": 0}
+    real = snapshot_mod._lock_still_bound
+
+    def _flaky(fd: int, path: Path) -> bool:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return False
+        return real(fd, path)
+
+    monkeypatch.setattr(snapshot_mod, "_lock_still_bound", _flaky)
+    result = write_context_snapshot(source=src, dest_dir=dest, now_ms=8)
+    assert result["ok"] is True
+    assert calls["n"] >= 2
+    seen = sqlite3.connect(dest / "context.db")
+    stamp = seen.execute("SELECT value FROM context_meta WHERE key='snapshot_ts_ms'").fetchone()[0]
+    seen.close()
+    assert stamp == "8"
+
+
+def test_lock_identity_miss_twice_stays_busy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    src = tmp_path / "jarvise.db"
+    _source(src)
+    dest = tmp_path / "hermes-context"
+    monkeypatch.setattr(snapshot_mod, "_lock_still_bound", lambda _fd, _path: False)
+    result = write_context_snapshot(source=src, dest_dir=dest, now_ms=9)
+    assert result == {"ok": False, "error": "snapshot_busy", "paper_only": True}
+    assert not (dest / "context.db").exists()
+    assert not (dest / "context.db.tmp").exists()
+
+
+def test_lock_binding_fails_after_unlink(tmp_path: Path) -> None:
+    path = tmp_path / "context.db.lock"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert snapshot_mod._lock_still_bound(fd, path) is True
+        path.unlink()
+        assert snapshot_mod._lock_still_bound(fd, path) is False
+        path.write_text("replacement", encoding="utf-8")
+        assert snapshot_mod._lock_still_bound(fd, path) is False
+        assert path.read_text(encoding="utf-8") == "replacement"
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
 def test_snapshot_busy_maps_to_the_running_http_status(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "jarvise.jobs.run_context_snapshot",

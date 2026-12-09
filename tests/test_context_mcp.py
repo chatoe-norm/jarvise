@@ -219,7 +219,7 @@ def test_doctrine_search_registers_only_for_exact_one(
     assert doctrine_enabled() is False
     off = [tool.name for tool in asyncio.run(build_mcp(tools).list_tools())]
     assert off == list(TOOL_NAMES)
-    for raw in ("", "0", "true", "yes", "1 ", " 1"):
+    for raw in ("", "0", "true", "yes", "1 ", " 1", " 1 "):
         monkeypatch.setenv(DOCTRINE_ENV, raw)
         assert doctrine_enabled() is False
         names = [tool.name for tool in asyncio.run(build_mcp(tools).list_tools())]

@@ -447,10 +447,10 @@ class _ToolsetSite:
 
 
 def context_mcp_enabled(raw: str | None = None) -> bool:
-    """True only for the exact flag value ``1``."""
+    """True only when the flag is exactly ``1`` (no trim; ``" 1 "`` is off)."""
     if raw is None:
         raw = os.environ.get("HERMES_CONTEXT_MCP", "")
-    return raw.strip() == "1"
+    return raw == "1"
 
 
 def _emit(kind: str, code: str) -> None:
@@ -513,14 +513,23 @@ def _has_tab_indent(text: str) -> bool:
     return False
 
 
+# Block-scalar header: ``|``/``>`` plus chomp and indent in either order (``|-``, ``|+2``, ``|2-``).
+_BLOCK_HEADER = r"[|>](?:[+-][1-9]?|[1-9][+-]?)?"
+
+
 def _has_block_scalar(text: str) -> bool:
+    """True when a block scalar could hide managed marker lines."""
     for line in text.splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         code = _strip_unquoted_inline_comment(line).rstrip()
-        if re.search(r":[ \t]*[|>][0-9]*[+-]?[ \t]*$", code):
+        if not code.strip():
+            continue
+        if re.match(rf"^[ \t]*-[ \t]+{_BLOCK_HEADER}[ \t]*$", code):
             return True
-        if re.match(r"^[ \t]*[|>][0-9]*[+-]?[ \t]*$", code):
+        if re.search(rf":[ \t]*{_BLOCK_HEADER}[ \t]*$", code):
+            return True
+        if re.match(rf"^[ \t]*{_BLOCK_HEADER}[ \t]*$", code):
             return True
     return False
 
@@ -831,7 +840,7 @@ def _code_lines(body: str) -> list[tuple[int, str]]:
         code = _strip_unquoted_inline_comment(line).rstrip()
         if not code.strip():
             continue
-        if re.search(r"[|>]|[&*!\"'?]", code):
+        if "<<" in code or re.search(r"[|>]|[&*!\"'?]", code):
             raise ValueError("mcp_servers_invalid")
         rows.append((len(prefix), code.strip()))
     return rows
@@ -858,11 +867,8 @@ def _take_include(rows: list[tuple[int, str]], index: int) -> tuple[list[str], i
 
 
 def _reject_tools(include: list[str]) -> None:
-    if not include or len(include) != len(set(include)):
+    if len(include) != len(set(include)) or set(include) != _ALLOWED_MCP_TOOLS:
         raise ValueError("mcp_tool_rejected")
-    for item in include:
-        if item not in _ALLOWED_MCP_TOOLS:
-            raise ValueError("mcp_tool_rejected")
 
 
 def _validate_mcp_structural(body: str) -> None:
@@ -925,15 +931,7 @@ def _validate_mcp_structural(body: str) -> None:
     _reject_tools(include)
 
 
-def _validate_mcp_yaml(body: str) -> None:
-    assert yaml is not None
-    try:
-        data = yaml.safe_load(body)
-    except yaml.YAMLError:
-        raise ValueError("mcp_servers_invalid") from None
-    if not isinstance(data, dict) or set(data) != {"mcp_servers"}:
-        raise ValueError("mcp_servers_invalid")
-    servers = data["mcp_servers"]
+def _validate_server_mapping(servers: Any) -> None:
     if not isinstance(servers, dict) or set(servers) != {"jarvise-context"}:
         raise ValueError("mcp_server_rejected")
     server = servers["jarvise-context"]
@@ -963,23 +961,126 @@ def _validate_mcp_yaml(body: str) -> None:
         raise ValueError("mcp_sampling_enabled")
 
 
-def _validate_mcp_servers(text: str) -> None:
+def _validate_mcp_yaml(body: str) -> None:
+    assert yaml is not None
+    try:
+        data = yaml.safe_load(body)
+    except yaml.YAMLError:
+        raise ValueError("mcp_servers_invalid") from None
+    if not isinstance(data, dict) or set(data) != {"mcp_servers"}:
+        raise ValueError("mcp_servers_invalid")
+    _validate_server_mapping(data["mcp_servers"])
+
+
+def _line_code(line: str) -> str | None:
+    if not line.strip() or line.lstrip().startswith("#"):
+        return None
+    code = _strip_unquoted_inline_comment(line).rstrip()
+    if not code.strip():
+        return None
+    return code
+
+
+def _mcp_form(line: str) -> str | None:
+    """Classify an ``mcp_servers`` key. Plain is only the column-zero block key."""
+    code = _line_code(line)
+    if code is None:
+        return None
+    if re.match(r"^[ \t]*\?[ \t]+['\"]?mcp_servers['\"]?[ \t]*$", code):
+        return "forbidden"
+    if re.match(r"^[ \t]*&[A-Za-z0-9_-]+[ \t]+mcp_servers[ \t]*:", code):
+        return "forbidden"
+    if re.match(r"""^[ \t]*['\"]mcp_servers['\"][ \t]*:""", code):
+        return "forbidden"
+    plain = re.match(r"^mcp_servers[ \t]*:(.*)$", code)
+    if plain and line[:1] not in " \t":
+        rest = plain.group(1).strip()
+        if rest or "<<" in code or "&" in code or "*" in code:
+            return "forbidden"
+        return "plain"
+    if re.search(r"(?<![A-Za-z0-9_])mcp_servers[ \t]*:", code):
+        return "forbidden"
+    return None
+
+
+def _next_top_level(lines: list[str], start: int) -> int:
+    """Exclusive end of a block mapping: next column-zero code line."""
+    for index in range(start + 1, len(lines)):
+        line = lines[index]
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if line[0] not in " \t":
+            return index
+    return len(lines)
+
+
+def _scan_mcp(text: str, *, key_placement: bool) -> str | None:
+    """Return the top-level ``mcp_servers`` mapping, or None when it is absent.
+
+    ``key_placement`` raises when the only plain key sits outside the managed
+    markers. Forbidden forms, a second key, and child lines past the closing
+    marker always raise. Callers that still want migrate's ambiguous-key code
+    pass ``key_placement=False``.
+    """
     try:
         regions = _parse_regions(text)
     except ValueError as exc:
         raise ValueError(str(exc)) from None
-    if _mcp_servers_outside(text, regions):
-        raise ValueError("mcp_servers_outside_managed")
-    region = next((item for item in regions if item.slot == "mcp_servers"), None)
-    if region is None:
-        return
-    keys = [line for line in region.interior.splitlines() if re.match(r"^mcp_servers\s*:", line)]
-    if len(keys) != 1:
+    lines = text.splitlines()
+    forms = [(index, _mcp_form(line)) for index, line in enumerate(lines)]
+    forms = [(index, form) for index, form in forms if form is not None]
+    if any(form == "forbidden" for _, form in forms):
         raise ValueError("mcp_servers_invalid")
+    plains = [index for index, form in forms if form == "plain"]
+    if len(plains) > 1:
+        raise ValueError("mcp_servers_invalid")
+    if not plains:
+        return None
+    start = plains[0]
+    region = next((item for item in regions if item.slot == "mcp_servers"), None)
+    inside = region is not None and region.open_index < start < region.close_index
+    if not inside:
+        if key_placement:
+            raise ValueError("mcp_servers_outside_managed")
+        return None
+    assert region is not None
+    end = _next_top_level(lines, start)
+    for index in range(region.close_index + 1, end):
+        if _line_code(lines[index]) is not None:
+            raise ValueError("mcp_server_rejected")
+    body = "\n".join(lines[start:end])
+    return body + ("\n" if body else "")
+
+
+def _validate_document_mcp(text: str, *, accepted_plain: bool) -> None:
+    """When PyYAML is installed, the parsed top-level mapping must match too."""
+    if not _HAS_YAML:
+        return
+    assert yaml is not None
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
+        if accepted_plain:
+            raise ValueError("mcp_servers_invalid") from None
+        return
+    present = isinstance(data, dict) and "mcp_servers" in data
+    if not accepted_plain:
+        if present:
+            raise ValueError("mcp_servers_invalid")
+        return
+    if not present:
+        raise ValueError("mcp_servers_invalid")
+    _validate_server_mapping(data["mcp_servers"])
+
+
+def _validate_mcp_servers(text: str) -> None:
+    body = _scan_mcp(text, key_placement=True)
+    if body is not None:
+        _validate_mcp_structural(body)
+        if _HAS_YAML:
+            _validate_mcp_yaml(body)
     if _HAS_YAML:
-        _validate_mcp_yaml(region.interior)
-    else:
-        _validate_mcp_structural(region.interior)
+        _validate_document_mcp(text, accepted_plain=body is not None)
 
 
 def _yaml_strip_and_validate(text: str) -> tuple[str, bool]:
@@ -1014,7 +1115,8 @@ def strip_and_validate(text: str) -> tuple[str, bool]:
     return out, changed
 
 
-def _read_nofollow(path: Path) -> str:
+def _read_nofollow(path: Path) -> tuple[str, os.stat_result]:
+    """Read a regular file and the stat of the descriptor that was read."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError as exc:
@@ -1022,8 +1124,9 @@ def _read_nofollow(path: Path) -> str:
             raise ValueError("symlink_refused") from None
         raise
     try:
+        seen = os.fstat(fd)
         with os.fdopen(fd, "r", encoding="utf-8") as handle:
-            return handle.read()
+            return handle.read(), seen
     except UnicodeDecodeError:
         raise ValueError("config_unreadable") from None
 
@@ -1084,11 +1187,35 @@ def _backup_once(dirfd: int, name: str, payload: bytes, mode: int, st: os.stat_r
             pass
 
 
-def _replace_file(dirfd: int, name: str, payload: bytes, mode: int, st: os.stat_result) -> None:
+def _require_unchanged(dirfd: int, name: str, expected: os.stat_result) -> None:
+    """Refuse when the path no longer matches the file that was read."""
+    try:
+        current = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+    except OSError:
+        raise ValueError("config_changed") from None
+    if stat.S_ISLNK(current.st_mode):
+        raise ValueError("symlink_refused")
+    if (
+        current.st_ino != expected.st_ino
+        or current.st_size != expected.st_size
+        or current.st_mtime_ns != expected.st_mtime_ns
+    ):
+        raise ValueError("config_changed")
+
+
+def _replace_file(
+    dirfd: int,
+    name: str,
+    payload: bytes,
+    mode: int,
+    st: os.stat_result,
+    expected: os.stat_result,
+) -> None:
     tmp = f".hermes-config-{os.getpid()}-{secrets.token_hex(6)}.tmp"
     fd = _open_private(dirfd, tmp, mode)
     _finish_new_file(dirfd, fd, tmp, payload, mode, st)
     try:
+        _require_unchanged(dirfd, name, expected)
         os.replace(tmp, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
     except Exception:
         try:
@@ -1098,7 +1225,14 @@ def _replace_file(dirfd: int, name: str, payload: bytes, mode: int, st: os.stat_
         raise
 
 
-def _commit_config(path: Path, original: str, new: str, *, backup: bool) -> None:
+def _commit_config(
+    path: Path,
+    original: str,
+    new: str,
+    *,
+    backup: bool,
+    expected: os.stat_result,
+) -> None:
     if path.is_symlink() or path.parent.is_symlink():
         raise ValueError("symlink_refused")
     dirfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -1106,10 +1240,11 @@ def _commit_config(path: Path, original: str, new: str, *, backup: bool) -> None
         st = os.stat(path.name, dir_fd=dirfd, follow_symlinks=False)
         if stat.S_ISLNK(st.st_mode):
             raise ValueError("symlink_refused")
+        _require_unchanged(dirfd, path.name, expected)
         mode = stat.S_IMODE(st.st_mode)
         if backup:
             _backup_once(dirfd, path.name + ".bak-pre-context-mcp", original.encode("utf-8"), mode, st)
-        _replace_file(dirfd, path.name, new.encode("utf-8"), mode, st)
+        _replace_file(dirfd, path.name, new.encode("utf-8"), mode, st, expected)
         os.fsync(dirfd)
     finally:
         os.close(dirfd)
@@ -1129,7 +1264,8 @@ def _load_template(path: Path) -> str | None:
         raise ValueError("symlink_refused")
     if not path.is_file():
         return None
-    return _read_nofollow(path)
+    text, _seen = _read_nofollow(path)
+    return text
 
 
 def process_path(
@@ -1139,17 +1275,22 @@ def process_path(
     template: Path | None = None,
     enabled: bool | None = None,
 ) -> int:
-    enabled_flag = context_mcp_enabled() if enabled is None else enabled
     if path.is_symlink() or path.parent.is_symlink():
-        _emit("skip" if not enabled_flag else "refuse", "symlink_refused")
-        return 0 if not enabled_flag else 1
+        _emit("refuse", "symlink_refused")
+        return 1
+    enabled_flag = context_mcp_enabled() if enabled is None else enabled
     if not path.is_file():
         return 0
     try:
-        text = _read_nofollow(path)
+        text, seen = _read_nofollow(path)
     except ValueError as exc:
         _emit("skip" if not enabled_flag else "refuse", str(exc))
         return 0 if not enabled_flag else 1
+    try:
+        _scan_mcp(text, key_placement=False)
+    except ValueError as exc:
+        _emit("refuse", str(exc))
+        return 1
     if not write:
         try:
             strip_and_validate(text)
@@ -1183,9 +1324,13 @@ def process_path(
     if out == text:
         return 0
     try:
-        _commit_config(path, text, out, backup=migrated_changed)
+        _commit_config(path, text, out, backup=migrated_changed, expected=seen)
     except ValueError as exc:
-        _emit("refuse", str(exc))
+        code = str(exc)
+        if code == "config_changed" and not enabled_flag:
+            _emit("skip", code)
+            return 0
+        _emit("refuse", code)
         return 1
     if skills_changed:
         print("[hermes-config] stripped skills from platform_toolsets")

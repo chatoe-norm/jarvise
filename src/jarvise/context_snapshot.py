@@ -8,9 +8,12 @@ natural key are kept. The temp file is fsynced and renamed onto ``context.db``.
 The live file is never written, and ``Connection.backup`` is not used.
 
 An exclusive non-blocking flock on ``context.db.lock`` beside the output
-covers the whole publish. A second writer fails with ``snapshot_busy`` and
-does not touch the in-flight temp file. The context MCP server never opens
-the lock; the directory is mounted read-only into that container.
+covers the whole publish. After the lock is taken, and again immediately
+before the rename, the descriptor must still be the path (same device and
+inode, link count above zero). A replaced or unlinked path is
+``snapshot_busy`` and does not publish. A second writer fails the same way
+and does not touch the in-flight temp file. The context MCP server never
+opens the lock; the directory is mounted read-only into that container.
 """
 
 from __future__ import annotations
@@ -21,8 +24,9 @@ import fcntl
 import os
 import re
 import sqlite3
+import stat
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -218,14 +222,24 @@ def _copy_table(
     return True
 
 
-@contextlib.contextmanager
-def _snapshot_lock(lock_path: Path) -> Iterator[None]:
-    """Hold an exclusive non-blocking flock for the whole publish.
+def _lock_still_bound(fd: int, path: Path) -> bool:
+    """True when ``fd`` still refers to the directory entry at ``path``."""
+    try:
+        held = os.fstat(fd)
+    except OSError:
+        return False
+    if held.st_nlink < 1:
+        return False
+    try:
+        current = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return False
+    if stat.S_ISLNK(current.st_mode):
+        return False
+    return held.st_ino == current.st_ino and held.st_dev == current.st_dev
 
-    The file is created ``O_CREAT|O_RDWR|O_NOFOLLOW`` and forced to mode
-    ``0600``. A symlink is refused. The descriptor is closed on every path,
-    which releases the lock when this process held it.
-    """
+
+def _acquire_lock(lock_path: Path) -> int:
     flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
     try:
         fd = os.open(lock_path, flags, 0o600)
@@ -243,15 +257,60 @@ def _snapshot_lock(lock_path: Path) -> Iterator[None]:
             if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
                 raise _SnapshotBusy from None
             raise
+        if not _lock_still_bound(fd, lock_path):
+            raise _SnapshotBusy
+        return fd
+    except Exception:
         try:
-            yield
-        finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-    finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
         os.close(fd)
+        raise
+
+
+@contextlib.contextmanager
+def _snapshot_lock(lock_path: Path) -> Iterator[Callable[[], bool]]:
+    """Hold an exclusive non-blocking flock for the whole publish.
+
+    The file is created ``O_CREAT|O_RDWR|O_NOFOLLOW`` and forced to mode
+    ``0600``. A symlink is refused. If the path is replaced or unlinked
+    between open and flock, the descriptor is released and the acquire is
+    tried once more; a second miss is ``snapshot_busy``. The yielded
+    callable re-checks that binding. The descriptor is closed on every path,
+    which releases the lock when this process held it.
+    """
+    fd: int | None = None
+    error: Exception | None = None
+    for _attempt in (0, 1):
+        try:
+            fd = _acquire_lock(lock_path)
+            error = None
+            break
+        except _LockRefused as exc:
+            error = exc
+            fd = None
+            break
+        except _SnapshotBusy as exc:
+            error = exc
+            fd = None
+    if fd is None:
+        if isinstance(error, _LockRefused):
+            raise error
+        raise _SnapshotBusy from error
+    held_fd = fd
+    try:
+
+        def still_held() -> bool:
+            return _lock_still_bound(held_fd, lock_path)
+
+        yield still_held
+    finally:
+        try:
+            fcntl.flock(held_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(held_fd)
 
 
 def _rollback(conn: sqlite3.Connection | None) -> None:
@@ -290,12 +349,28 @@ def write_context_snapshot(
     lock_path = out_dir / _LOCK_NAME
 
     try:
-        with _snapshot_lock(lock_path):
-            return _publish_snapshot(src_path, out_dir, tmp, final, universe, tf, stamp)
+        with _snapshot_lock(lock_path) as still_held:
+            return _publish_snapshot(src_path, out_dir, tmp, final, universe, tf, stamp, still_held)
     except _SnapshotBusy:
         return {"ok": False, "error": "snapshot_busy", "paper_only": True}
     except _LockRefused:
         return {"ok": False, "error": "lock_refused", "paper_only": True}
+
+
+def _unlink_if_same(path: Path, identity: os.stat_result) -> None:
+    """Remove ``path`` only when it is still the file ``identity`` names."""
+    try:
+        current = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return
+    if stat.S_ISLNK(current.st_mode):
+        return
+    if current.st_ino != identity.st_ino or current.st_dev != identity.st_dev:
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
 
 
 def _publish_snapshot(
@@ -306,8 +381,11 @@ def _publish_snapshot(
     universe: str,
     tf: str,
     stamp: int,
+    still_held: Callable[[], bool],
 ) -> dict[str, Any]:
     """Build ``context.db.tmp`` and rename it onto ``context.db``. Caller holds the lock."""
+    if not still_held():
+        return {"ok": False, "error": "snapshot_busy", "paper_only": True}
     if tmp.exists():
         tmp.unlink()
 
@@ -355,6 +433,13 @@ def _publish_snapshot(
             dest.close()
 
     _fsync_file(tmp)
+    try:
+        tmp_identity = os.stat(tmp, follow_symlinks=False)
+    except OSError:
+        return {"ok": False, "error": "snapshot_busy", "paper_only": True}
+    if not still_held():
+        _unlink_if_same(tmp, tmp_identity)
+        return {"ok": False, "error": "snapshot_busy", "paper_only": True}
     os.replace(tmp, final)
     _fsync_dir(out_dir)
     os.chmod(final, 0o644)
