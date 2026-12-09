@@ -322,7 +322,7 @@ def _assess(
         return LedgerResult(False, "policy_invalid", detail="day_record")
     if bundle_unit != record.u:
         return LedgerResult(False, U_MISMATCH)
-    loss_usdt, _incomplete = day_gross_loss_usdt(
+    loss_usdt, incomplete = day_gross_loss_usdt(
         conn,
         venue,
         account_fp,
@@ -330,6 +330,8 @@ def _assess(
         day_start_ms=record.day_start_ms,
         day_end_ms=record.day_end_ms,
     )
+    if incomplete:
+        return LedgerResult(False, "policy_invalid", detail="gross_fee")
     with localcontext(_MONEY):
         gross_u = loss_usdt / record.u
     if not gross_u.is_finite() or gross_u < 0:

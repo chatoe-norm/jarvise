@@ -247,6 +247,33 @@ def test_u_mismatch_ignores_the_caller_cap(tmp_path: Path) -> None:
         conn.close()
 
 
+def test_policy_invalid_ignores_the_caller_cap(tmp_path: Path) -> None:
+    for cap in ("1000", "0.01"):
+        conn, fp = _account(tmp_path, f"cap-{cap}.db", policy="strict")
+        try:
+            refused = _admit(conn, _book("200"), fp, proposal=_proposal(cap=cap))
+            assert refused.reason == "policy_invalid"
+            assert "cap_below_concurrent" in refused.detail
+            assert _day(conn, fp) is None
+        finally:
+            conn.close()
+
+
+def test_incomplete_day_loss_refuses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "jarvise_assist.quick_live.ledger.day_gross_loss_usdt",
+        lambda *_args, **_kwargs: (Decimal("0"), True),
+    )
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _open_policy(conn)
+        refused = _admit(conn, _book(), fp, proposal=_deal(u="1", risk="0.2"))
+        assert refused.reason == "policy_invalid"
+        assert refused.detail == "gross_fee"
+    finally:
+        conn.close()
+
+
 def test_day_loss_uses_event_time_not_all_time(tmp_path: Path) -> None:
     conn, fp = _account(tmp_path, policy="strict")
     try:
@@ -744,14 +771,15 @@ def test_natural_flat_keeps_the_slot_until_losses_complete(tmp_path: Path) -> No
 
 
 def test_two_admissions_race_to_one_slot_and_one_day(tmp_path: Path) -> None:
+    """Different equities, room for both. The first persisted U is the one that decides."""
     conn, fp = _account(tmp_path, "race.db", policy="strict")
-    _inert(conn, "quick_max_concurrent", "1")
-    conn.commit()
+    _open_policy(conn, concurrent="2")
     conn.close()
     barrier = threading.Barrier(2)
     results: list[object] = [None, None]
+    specs = (("200", "1"), ("400", "2"))
 
-    def _run(index: int, symbol: str, intent: str) -> None:
+    def _run(index: int, symbol: str, intent: str, wallet: str, unit: str) -> None:
         local = connect(tmp_path, "race.db")
         try:
 
@@ -761,29 +789,31 @@ def test_two_admissions_race_to_one_slot_and_one_day(tmp_path: Path) -> None:
 
             results[index] = _admit(
                 local,
-                _book("100"),
+                _book(wallet),
                 fp,
                 symbol=symbol,
                 holder=f"entry-{index}",
-                proposal=_proposal(intent),
+                proposal=_deal(intent, u=unit, risk="0.2"),
                 on_before_lock=_before,
             )
         finally:
             local.close()
 
     threads = [
-        threading.Thread(target=_run, args=(0, "BTCUSDT", "intent-btc")),
-        threading.Thread(target=_run, args=(1, "ETHUSDT", "intent-eth")),
+        threading.Thread(target=_run, args=(0, "BTCUSDT", "intent-btc", *specs[0])),
+        threading.Thread(target=_run, args=(1, "ETHUSDT", "intent-eth", *specs[1])),
     ]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join(timeout=10)
     reasons = sorted(result.reason for result in results)  # type: ignore[attr-defined]
-    assert reasons == ["admitted", "max_concurrent"]
+    assert reasons == ["admitted", "u_mismatch"]
     check = connect(tmp_path, "race.db")
     try:
-        assert len(_days(check, fp)) == 1
+        rows = _days(check, fp)
+        assert len(rows) == 1
+        assert Decimal(str(rows[0]["u"])) in {Decimal(1), Decimal(2)}
     finally:
         check.close()
 
@@ -875,47 +905,37 @@ def test_live_venue_still_refuses_before_any_read(tmp_path: Path) -> None:
 def test_refusal_order_streak_before_slots_before_group_before_day(tmp_path: Path) -> None:
     conn, fp = _account(tmp_path, policy="strict")
     try:
-        _risk(conn, "0.5")
-        _inert(conn, "quick_max_concurrent", "1")
-        _inert(conn, "quick_group_same_dir_cap", "1")
-        conn.commit()
+        _open_policy(conn)
         book = _book()
-        assert _admit(conn, book, fp, proposal=_deal(risk="1")).ok
-        _close(
-            conn,
-            fp,
-            book,
-            intent="intent-1",
-            symbol="BTCUSDT",
-            entry_id="55",
-            exit_id="56",
-            entry_trade=1,
-            exit_trade=2,
-            pnl="-1",
-            when=WALL,
-        )
-        _finish_settle(conn, fp, "intent-1", "BTCUSDT", WALL)
         assert _admit(
-            conn, book, fp, symbol="ETHUSDT", holder="entry-eth", proposal=_deal("intent-eth", risk="1")
+            conn, book, fp, symbol="SOLUSDT", holder="entry-sol", proposal=_deal("intent-sol", risk="0.2")
         ).ok
-        _close(
-            conn,
-            fp,
-            book,
-            intent="intent-eth",
-            symbol="ETHUSDT",
-            entry_id="65",
-            exit_id="66",
-            entry_trade=3,
-            exit_trade=4,
-            pnl="-1",
-            when=WALL,
-        )
-        _finish_settle(conn, fp, "intent-eth", "ETHUSDT", WALL)
-        # Two losses, a full slot from a new open plan, and a day cap that would also fire.
+        for spec in (
+            ("intent-1", "BTCUSDT", "entry-1", "55", "56", 1, 2),
+            ("intent-eth", "ETHUSDT", "entry-eth", "65", "66", 3, 4),
+        ):
+            intent, symbol, holder, entry, exit_id, a, b = spec
+            assert _admit(conn, book, fp, symbol=symbol, holder=holder, proposal=_deal(intent, risk="0.5")).ok
+            _close(
+                conn,
+                fp,
+                book,
+                intent=intent,
+                symbol=symbol,
+                entry_id=entry,
+                exit_id=exit_id,
+                entry_trade=a,
+                exit_trade=b,
+                pnl="-0.5",
+                when=WALL,
+            )
+            _finish_settle(conn, fp, intent, symbol, WALL)
+        _inert(conn, "quick_max_concurrent", "1")
+        conn.commit()
+        # An open same-direction slot, two settled losses, and a proposal over the day cap.
         assert (
             _admit(
-                conn, book, fp, symbol="SOLUSDT", holder="entry-sol", proposal=_deal("intent-sol", risk="1")
+                conn, book, fp, symbol="BNBUSDT", holder="entry-bnb", proposal=_deal("intent-bnb", risk="1")
             ).reason
             == "streak_lock"
         )
@@ -923,19 +943,19 @@ def test_refusal_order_streak_before_slots_before_group_before_day(tmp_path: Pat
 
         stamp = WALL + 1
         assert reenable_streak(conn, venue=VENUE, account_fp=fp, now_ms=stamp)[0]
-        # After re-enable the losses still fill the day. A new plan is day_cap, not a slot.
+        # The open plan still holds the only slot. Dropping that check would be day_cap.
         assert (
             _admit(
                 conn,
                 book,
                 fp,
-                symbol="SOLUSDT",
-                holder="entry-sol2",
-                proposal=_deal("intent-sol2", risk="1"),
+                symbol="BNBUSDT",
+                holder="entry-bnb2",
+                proposal=_deal("intent-bnb2", risk="1"),
                 wall=stamp,
                 mono=stamp,
             ).reason
-            == "day_cap"
+            == "max_concurrent"
         )
     finally:
         conn.close()
