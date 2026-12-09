@@ -10,10 +10,14 @@ keeps the previous mode. While a trade is armed, or the armed lookup fails,
 a stale row alerts whatever that mode says. A stored ``off`` stays silent
 only when nothing is armed and the scope is ``always``.
 
-A missing heartbeat row is not off. Scope ``armed`` (the default) stays
-silent when the row never existed. Scope ``always`` alerts. That missing-row
-rule is the approved D13 reading; alerting on an armed trade with no row is
-an owner decision still pending.
+A missing heartbeat row is not off. Scope ``armed`` (the default) alerts
+when a trade is armed or the armed lookup is indeterminate, and stays
+silent when that lookup succeeded and nothing is armed. The page is the
+same ``ไม่มีแถว`` text scope ``always`` uses, on the same guard key, so a
+later stale row inside the cooldown does not send again. Scope ``always``
+alerts on a missing row either way. There is no startup grace. D13 (a
+missing row stays silent in scope ``armed``) was superseded by the owner's
+decision 9 Dec 10:04 BKK.
 
 ``quick_unarmed_alert_on`` stays on the guard. This thread does not read
 positions. Staleness is ``updated_at_ms`` against one clock read. A stamp
@@ -36,8 +40,7 @@ page. A later 418 still uses the ban key.
 
 A failed heartbeat read is not a missing row. When the read fails and a
 trade is armed, the armed lookup is indeterminate, or the scope is
-``always``, the thread pages on its own heartbeat-unreadable key. A missing
-row stays silent in scope ``armed``.
+``always``, the thread pages on its own heartbeat-unreadable key.
 """
 
 from __future__ import annotations
@@ -347,10 +350,10 @@ def _guard_action(
         """
     ).fetchone()
     if row is None:
-        # D13: a row that never existed stays silent in scope armed.
-        if scope != "always":
-            return None
-        return _Action(GUARD_KEY, GUARD_KIND, _guard_text(armed.symbols, None))
+        # Owner decision 9 Dec 10:04 BKK supersedes D13. No startup grace.
+        if scope == "always" or armed.symbols or armed.indeterminate:
+            return _Action(GUARD_KEY, GUARD_KIND, _guard_text(armed.symbols, None))
+        return None
     age = now_ms - int(row["updated_at_ms"])
     if not _is_stale(age, threshold):
         return None

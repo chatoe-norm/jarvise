@@ -302,16 +302,75 @@ def test_fresh_updated_at_stays_quiet_when_last_ok_is_old(tmp_path: Path) -> Non
     assert _sent(path, NOW) == []
 
 
-def test_missing_heartbeat_is_silent_when_armed_and_alerts_when_always(tmp_path: Path) -> None:
-    path, conn, _fp = _prepare(tmp_path, "missing.db", armed=True)
+def test_missing_heartbeat_alerts_once_when_a_trade_is_armed(tmp_path: Path) -> None:
+    path, conn, fp = _prepare(tmp_path, "missing-armed.db", armed=True)
+    conn.close()
+    sent = _sent(path, NOW)
+    assert len(sent) == 1
+    assert "🚨 guard หยุดทำงาน" in sent[0]
+    assert "ไม่มีแถว" in sent[0]
+    assert "BTCUSDT" in sent[0]
+    assert "Quick" not in sent[0]
+    assert fp not in sent[0]
+    assert _alert(path, GUARD_KEY) is not None
+    assert _alert(path, alert_key("heartbeat_unreadable", "-", "-", 0)) is None
+
+
+def test_missing_heartbeat_alerts_when_armed_state_is_indeterminate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, conn, _fp = _prepare(tmp_path, "missing-indet.db", armed=True)
+    conn.close()
+
+    def boom(*_args: object, **_kwargs: object) -> tuple[str, ...]:
+        raise RuntimeError("ledger")
+
+    monkeypatch.setattr("jarvise_assist.quick_live.armed.armed_rows", boom)
+    sent = _sent(path, NOW)
+    assert len(sent) == 1
+    assert "ไม่มีแถว" in sent[0]
+    assert "Quick" in sent[0]
+    assert "อ่าน heartbeat" not in sent[0]
+    assert _alert(path, GUARD_KEY) is not None
+    assert _alert(path, alert_key("heartbeat_unreadable", "-", "-", 0)) is None
+
+
+def test_missing_heartbeat_stays_silent_when_nothing_is_armed(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "missing-quiet.db", armed=False)
     conn.close()
     assert _sent(path, NOW) == []
-    conn = open_db(path)
+
+
+def test_missing_heartbeat_still_alerts_in_scope_always(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "missing-always.db", armed=False)
     _scope(conn, "always")
     conn.close()
     sent = _sent(path, NOW)
     assert len(sent) == 1
     assert "ไม่มีแถว" in sent[0]
+    assert "Quick" in sent[0]
+
+
+def test_missing_row_shares_the_guard_cooldown_with_a_later_stale_row(tmp_path: Path) -> None:
+    path, conn, _fp = _prepare(tmp_path, "missing-cool.db", armed=True)
+    _repeat(conn, 5)
+    conn.close()
+    first = _sent(path, NOW)
+    assert len(first) == 1
+    assert "ไม่มีแถว" in first[0]
+    assert "BTCUSDT" in first[0]
+    assert _sent(path, NOW + 1_000) == []
+    conn = sqlite3.connect(path)
+    _beat(conn, NOW - 35_001)
+    conn.close()
+    assert _sent(path, NOW + 2_000) == []
+    conn = sqlite3.connect(path)
+    _beat(conn, NOW + 3_000)
+    conn.close()
+    assert _sent(path, NOW + 3_000) == []
+    row = _alert(path, GUARD_KEY)
+    assert row is not None
+    assert row["last_sent_ms"] == NOW
 
 
 def test_always_alerts_on_a_stale_row_with_nothing_armed(tmp_path: Path) -> None:
@@ -326,7 +385,10 @@ def test_a_feed_row_is_not_the_guard_heartbeat(tmp_path: Path) -> None:
     path, conn, _fp = _prepare(tmp_path, "feed.db", armed=True)
     _beat(conn, NOW, worker="feed")
     conn.close()
-    assert _sent(path, NOW) == []
+    sent = _sent(path, NOW)
+    assert len(sent) == 1
+    assert "ไม่มีแถว" in sent[0]
+    assert "BTCUSDT" in sent[0]
 
 
 def test_flapping_heartbeat_sends_once_until_the_cooldown_ends(tmp_path: Path) -> None:
@@ -1529,7 +1591,9 @@ def test_runbook_rows_are_present() -> None:
     assert "D25-armed" in section
     assert "previous heartbeat mode is left behind" in section
     assert "Rate alerts follow" in section
-    assert "row never existed" in section
+    assert "D13 superseded by owner's decision 9 Dec 10:04 BKK" in section
+    assert "stays silent when the lookup succeeded and nothing is armed" in section
+    assert "stays silent when the row never existed" not in section
     assert "`off` is silent" not in section
     assert "heartbeat advances" in section
     assert "quick_guard_ok` recovers" in section
