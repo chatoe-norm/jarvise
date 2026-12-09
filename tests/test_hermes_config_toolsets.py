@@ -63,14 +63,14 @@ def test_nested_skills_mapping_ignored() -> None:
 def test_unsafe_terminal_refused() -> None:
     mod = _load()
     text = "platform_toolsets:\n  api_server: [web, terminal]\n  cli: [web]\n"
-    with pytest.raises(ValueError, match="unsafe_toolset"):
+    with pytest.raises(ValueError, match="^toolset_invalid$"):
         mod.strip_and_validate(text)
 
 
 def test_unsafe_skill_manage_refused() -> None:
     mod = _load()
     text = "platform_toolsets:\n  api_server: [web, skill_manage]\n  cli: [web]\n"
-    with pytest.raises(ValueError, match="unsafe_toolset"):
+    with pytest.raises(ValueError, match="^toolset_invalid$"):
         mod.strip_and_validate(text)
 
 
@@ -102,7 +102,7 @@ def test_structural_fallback_r2_r3(monkeypatch: pytest.MonkeyPatch) -> None:
         mod.strip_and_validate('"platform_toolsets":\n  api_server: [web, terminal]\n  cli: [web]\n')
 
     # Nested/extra direct children refused; must not mask managed lists (S1).
-    with pytest.raises(ValueError, match="unsupported_toolset_key|unsafe_toolset"):
+    with pytest.raises(ValueError, match="unsupported_toolset_key|toolset_invalid"):
         mod.strip_and_validate(
             "platform_toolsets:\n"
             "  api_server: [web, terminal]\n"
@@ -219,3 +219,41 @@ def test_structural_fallback_r2_r3(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cout == commented
     with pytest.raises(ValueError, match="platform_toolsets_not_mapping"):
         mod.strip_and_validate("platform_toolsets: | # bad\n  api_server: [web]\n  cli: [web]\n")
+
+
+def test_refuse_lines_omit_sentinels(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load()
+    toolset_sentinel = "SENTINEL_TOOLSET_NAME_9f3c"
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        f"platform_toolsets:\n  api_server: [web, {toolset_sentinel}]\n  cli: [web]\n",
+        encoding="utf-8",
+    )
+    assert mod.process_path(path, write=True) == 1
+    captured = capsys.readouterr()
+    assert toolset_sentinel not in captured.out
+    assert toolset_sentinel not in captured.err
+    assert "[hermes-config] refuse: toolset_invalid" in captured.err
+    assert path.read_text(encoding="utf-8").count(toolset_sentinel) == 1
+
+    monkeypatch.setattr(mod, "_HAS_YAML", False)
+    monkeypatch.setattr(mod, "yaml", None)
+    assert mod.process_path(path, write=True) == 1
+    captured = capsys.readouterr()
+    assert toolset_sentinel not in captured.out
+    assert toolset_sentinel not in captured.err
+    assert "toolset_invalid" in captured.err
+
+    parse_sentinel = "SENTINEL_YAML_LINE_77ab"
+    bad = tmp_path / "bad.yaml"
+    bad.write_text(f"model: {parse_sentinel}\n: [\n", encoding="utf-8")
+    monkeypatch.setattr(mod, "_HAS_YAML", True)
+    monkeypatch.setattr(mod, "yaml", __import__("yaml"))
+    assert mod.process_path(bad, write=True) == 1
+    captured = capsys.readouterr()
+    assert parse_sentinel not in captured.out
+    assert parse_sentinel not in captured.err
+    assert "[hermes-config] refuse: yaml_parse" in captured.err
+    assert "yaml_parse:" not in captured.err

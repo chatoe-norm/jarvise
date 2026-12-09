@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import errno
+import importlib.machinery
 import importlib.util
 import json
 import os
@@ -342,6 +343,10 @@ def _install_fake_ruamel(monkeypatch: pytest.MonkeyPatch) -> None:
                 raise AssertionError(typ)
             self.allow_duplicate_keys = False
 
+        def compose(self, data: object) -> object:
+            text = data if isinstance(data, str) else str(data)
+            return yaml.compose(text, Loader=yaml.SafeLoader)
+
         def load(self, data: object) -> object:
             text = data if isinstance(data, str) else str(data)
             return _rejecting_pyyaml_load(text)
@@ -631,12 +636,15 @@ def test_off_accepts_trailing_space_on_markers(tmp_path: Path) -> None:
     suffix = b"tail: 2\n"
     body = (
         prefix
-        + b"# BEGIN jarvise-managed research-mcp \n# inside\n# END jarvise-managed research-mcp\t\n"
+        + b"# BEGIN jarvise-managed research-mcp \n"
+        + b"mcp_servers:\n  custom: {}\n"
+        + b"# END jarvise-managed research-mcp\t\n"
         + suffix
     )
     home, cfg = _prepare(tmp_path, body)
     result = _run(home)
     assert result.returncode == 0
+    assert result.stdout == "[hermes-research-mcp] off: removed\n"
     assert cfg.read_bytes() == prefix + suffix
 
 
@@ -1283,6 +1291,7 @@ def test_helper_imports_stdlib_only() -> None:
         "__future__",
         "errno",
         "importlib",
+        "io",
         "json",
         "os",
         "re",
@@ -1360,6 +1369,7 @@ def _init_case(
     symlink_config: bool = False,
     helper_real: bool = False,
     dangling_symlink: bool = False,
+    symlink_payload: bytes | None = None,
     research_python: str | None = None,
     research_mode: str | None = None,
     init_script: Path | None = None,
@@ -1377,7 +1387,10 @@ def _init_case(
         (home / "config.yaml").symlink_to(home / "missing-target.yaml")
     elif symlink_config:
         real = root / "real-config.yaml"
-        real.write_text(config_body, encoding="utf-8")
+        if symlink_payload is not None:
+            real.write_bytes(symlink_payload)
+        else:
+            real.write_text(config_body, encoding="utf-8")
         (home / "config.yaml").symlink_to(real)
     else:
         (home / "config.yaml").write_text(config_body, encoding="utf-8")
@@ -1425,6 +1438,12 @@ def _init_case(
         "python3",
         "#!/bin/sh\n"
         'printf \'%s\\n\' "python3 $*" >> "$TRACE"\n'
+        'if [ "$1" = "-c" ]; then\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [ "$1" = "--check" ]; then\n'
+        "  exit 97\n"
+        "fi\n"
         'if [ "$1" = "$HERMES_CONFIG_HELPER" ]; then\n'
         '  exit "${VALIDATOR_RC:-0}"\n'
         "fi\n"
@@ -1509,6 +1528,16 @@ def test_init_helper_exit_1_refuses_start(tmp_path: Path) -> None:
     assert logged.rfind(str(helper)) > logged.rfind("plugins enable")
 
 
+def test_init_helper_exit_127_refuses_start(tmp_path: Path) -> None:
+    """A launched helper that exits 127 is a refusal, not a missed interpreter."""
+    result, logged, helper = _init_case(tmp_path, helper_exists=True, helper_rc=127, fail_probe_once=True)
+    assert result.returncode == 1
+    assert "refusing start" in result.stderr
+    assert "could not be launched" not in result.stderr
+    assert f"python3 {helper}" in logged
+    assert "plugins enable" in logged
+
+
 def test_init_missing_helper_warns_and_continues(tmp_path: Path) -> None:
     result, _logged, helper = _init_case(tmp_path, helper_exists=False, helper_rc=0, fail_probe_once=True)
     assert result.returncode == 0, result.stderr
@@ -1546,7 +1575,7 @@ def test_init_validator_failure_does_not_run_research_helper(tmp_path: Path) -> 
     assert "chown" not in logged
 
 
-def test_init_off_does_not_abort_on_owner_key_ambiguous_markers_or_symlink(tmp_path: Path) -> None:
+def test_init_off_does_not_abort_on_owner_key_or_ambiguous_markers(tmp_path: Path) -> None:
     owner = _init_case(
         tmp_path / "owner",
         helper_exists=True,
@@ -1571,19 +1600,6 @@ def test_init_off_does_not_abort_on_owner_key_ambiguous_markers_or_symlink(tmp_p
     assert "ambiguous" in ambiguous[0].stderr
     ambiguous_cfg = tmp_path / "ambiguous" / "init-case" / "home" / "config.yaml"
     assert ambiguous_cfg.read_text(encoding="utf-8") == "model: 1\n# BEGIN jarvise-managed research-mcp\n"
-
-    linked = _init_case(
-        tmp_path / "linked",
-        helper_exists=True,
-        helper_rc=0,
-        fail_probe_once=False,
-        helper_real=True,
-        symlink_config=True,
-    )
-    assert linked[0].returncode == 0, linked[0].stderr
-    real = tmp_path / "linked" / "init-case" / "real-config.yaml"
-    assert real.read_text(encoding="utf-8") == 'model:\n  default: ""\n'
-    assert (tmp_path / "linked" / "init-case" / "home" / "config.yaml").is_symlink()
 
 
 @pytest.mark.parametrize("where", ["before", "after"])
@@ -1666,6 +1682,57 @@ def test_pyyaml_loader_rejects_a_merge_when_the_text_scan_is_blind(
     assert cfg.read_bytes() == body
 
 
+_NESTED_FLOW_MERGE = b"base: &base {k: SENTINEL_MERGE_9f3c}\nmetadata: {other: {}, <<: *base}\n"
+
+
+@pytest.mark.parametrize("mode", ["on", "off"])
+def test_nested_flow_merge_is_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    yaml_backend: str,
+    mode: str,
+) -> None:
+    module = _load(HELPER, f"hermes_research_mcp_nested_merge_{tmp_path.name}_{mode}")
+    body = _NESTED_FLOW_MERGE
+    if mode == "off":
+        body += _marked(b"mcp_servers:\n  custom: {}\n")
+    home, cfg = _prepare(tmp_path, body)
+    _use_home(monkeypatch, home, mode)
+    assert module.apply(home, DEFINITION) == (1 if mode == "on" else 0)
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert "YAML safety check rejected config.yaml" in captured.err
+    assert "SENTINEL_MERGE_9f3c" not in combined
+    assert "<<:" not in combined
+    assert cfg.read_bytes() == body
+    assert yaml_backend in {"pyyaml", "fake-ruamel", "ruamel"}
+
+
+@pytest.mark.parametrize("mode", ["on", "off"])
+def test_nested_flow_merge_is_refused_when_the_text_scan_is_blind(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    yaml_backend: str,
+    mode: str,
+) -> None:
+    module = _load(HELPER, f"hermes_research_mcp_nested_blind_{tmp_path.name}_{mode}")
+    monkeypatch.setattr(module, "_source_has_merge_key", lambda _text: False)
+    body = _NESTED_FLOW_MERGE
+    if mode == "off":
+        body += _marked(b"mcp_servers:\n  custom: {}\n")
+    home, cfg = _prepare(tmp_path, body)
+    _use_home(monkeypatch, home, mode)
+    assert module.apply(home, DEFINITION) == (1 if mode == "on" else 0)
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert "YAML safety check rejected config.yaml" in captured.err
+    assert "SENTINEL_MERGE_9f3c" not in combined
+    assert cfg.read_bytes() == body
+    assert yaml_backend in {"pyyaml", "fake-ruamel", "ruamel"}
+
+
 def test_on_keeps_a_shared_anchor_and_ignores_merge_text_in_quotes(tmp_path: Path) -> None:
     shared = b"nested: &n\n  k: 1\nalias: *n\n"
     home, cfg = _prepare(tmp_path, shared)
@@ -1679,6 +1746,21 @@ def test_on_keeps_a_shared_anchor_and_ignores_merge_text_in_quotes(tmp_path: Pat
     kept = _on(home_q)
     assert kept.returncode == 0, kept.stderr
     assert cfg_q.read_bytes().startswith(quoted)
+
+
+def test_off_leaves_a_comment_only_region_untouched(tmp_path: Path) -> None:
+    body = (
+        b"model: 1\n"
+        b"# BEGIN jarvise-managed research-mcp\n"
+        b"# comment only\n"
+        b"# END jarvise-managed research-mcp\n"
+    )
+    home, cfg = _prepare(tmp_path, body)
+    result = _run(home, tmp_path / "missing.json", HERMES_RESEARCH_MCP="off")
+    assert result.returncode == 0
+    assert result.stdout == "[hermes-research-mcp] off\n"
+    assert "off: removed" not in result.stdout
+    assert cfg.read_bytes() == body
 
 
 def test_off_leaves_markers_inside_a_quoted_scalar(tmp_path: Path) -> None:
@@ -1728,6 +1810,64 @@ def test_off_without_a_library_leaves_quoted_markers_untouched(
     assert "left unchanged" in captured.err
     assert cfg.read_bytes() == body
     assert b"secret" in cfg.read_bytes()
+
+
+@pytest.mark.parametrize("mode", ["on", "off"])
+def test_yaml_import_syntax_error_does_not_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str
+) -> None:
+    sentinel = "SENTINEL_IMPORT_SYNTAX_9f3c"
+    module = _load(HELPER, f"hermes_research_mcp_import_{tmp_path.name}_{mode}")
+
+    class _Loader:
+        def create_module(self, spec: importlib.machinery.ModuleSpec) -> None:
+            return None
+
+        def exec_module(self, _module: types.ModuleType) -> None:
+            raise SyntaxError(sentinel)
+
+    loader = _Loader()
+
+    def find_spec(fullname: str, _path: object = None, _target: object = None) -> object:
+        if fullname in {"yaml", "ruamel", "ruamel.yaml"} or fullname.startswith(("yaml.", "ruamel.")):
+            return importlib.machinery.ModuleSpec(fullname, loader)
+        return None
+
+    class _Finder:
+        pass
+
+    finder = _Finder()
+    finder.find_spec = find_spec  # type: ignore[attr-defined]
+    monkeypatch.setattr(sys, "meta_path", [finder, *sys.meta_path])
+    for name in list(sys.modules):
+        if name in {"yaml", "ruamel"} or name.startswith(("yaml.", "ruamel.")):
+            monkeypatch.delitem(sys.modules, name, raising=False)
+    original_ruamel = {name for name in sys.modules if name == "ruamel" or name.startswith("ruamel.")}
+    body = b"model: keep\n" + _marked(b"mcp_servers:\n  custom: {}\n")
+    home, cfg = _prepare(tmp_path, body)
+    _use_home(monkeypatch, home, mode)
+    try:
+        reason, loaded = module._yaml_parser()
+        assert reason == "import_failed"
+        assert loaded is None
+        assert module.apply(home, DEFINITION) == (1 if mode == "on" else 0)
+        captured = capsys.readouterr()
+        combined = captured.out + captured.err
+        assert sentinel not in combined
+        assert "SyntaxError" not in combined
+        assert "Traceback" not in combined
+        assert cfg.read_bytes() == body
+        if mode == "off":
+            assert captured.out == "[hermes-research-mcp] off\n"
+            assert "off: removed" not in captured.out
+        else:
+            assert captured.out == ""
+            assert "refuse" in captured.err
+    finally:
+        for name in list(sys.modules):
+            if name == "ruamel" or name.startswith("ruamel."):
+                if name not in original_ruamel:
+                    sys.modules.pop(name, None)
 
 
 def test_readonly_directory_off_warns_and_on_refuses(tmp_path: Path) -> None:
@@ -1940,7 +2080,7 @@ def test_init_bad_override_falls_back_to_the_image_venv(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("mode", ["off", "on"])
-def test_init_with_no_interpreter_continues(tmp_path: Path, mode: str) -> None:
+def test_init_with_no_interpreter_continues_only_when_off(tmp_path: Path, mode: str) -> None:
     script = INIT.read_text(encoding="utf-8")
     patched = tmp_path / f"init-no-python-{mode}.sh"
     text = script.replace("command -v python3", "command -v python3-not-installed")
@@ -1956,40 +2096,41 @@ def test_init_with_no_interpreter_continues(tmp_path: Path, mode: str) -> None:
         init_script=patched,
         config_text='model:\n  default: ""\n',
     )
-    assert result.returncode == 0, result.stderr
     assert "could not be launched" in result.stderr
     assert "research MCP block was not applied" in result.stderr
-    assert "refusing start" not in result.stderr
     assert str(helper) not in logged
     cfg = tmp_path / mode / "init-case" / "home" / "config.yaml"
     assert BEGIN not in cfg.read_text(encoding="utf-8")
     if mode == "on":
-        assert "HERMES_RESEARCH_MCP=on and the research MCP block was not applied" in result.stderr
+        assert result.returncode == 1
+        assert "[hermes-init] refuse: research mcp helper could not be launched" in result.stderr
     else:
+        assert result.returncode == 0, result.stderr
+        assert "refuse:" not in result.stderr
         assert "HERMES_RESEARCH_MCP=on" not in result.stderr
 
 
-def test_init_unlaunchable_interpreter_is_not_a_helper_refusal(tmp_path: Path) -> None:
+def test_init_unusable_override_falls_back_before_the_helper(tmp_path: Path) -> None:
+    if _image_venv_present():
+        pytest.skip("image venv python is present")
     override = tmp_path / "bad-shebang"
     override.write_text("#!/no/such/interpreter\n", encoding="utf-8")
     override.chmod(0o755)
     result, logged, helper = _init_case(
         tmp_path / "case",
         helper_exists=True,
-        helper_rc=1,
+        helper_rc=0,
         fail_probe_once=True,
         research_python=str(override),
-        research_mode="on",
+        research_mode="off",
         config_text='model:\n  default: ""\n',
     )
     assert result.returncode == 0, result.stderr
-    assert "could not be launched" in result.stderr
-    assert "research MCP block was not applied" in result.stderr
-    assert "HERMES_RESEARCH_MCP=on and the research MCP block was not applied" in result.stderr
+    assert "falling back" in result.stderr
+    assert "could not be launched" not in result.stderr
     assert "refusing start" not in result.stderr
-    assert f"python3 {helper}" not in logged
-    cfg = tmp_path / "case" / "init-case" / "home" / "config.yaml"
-    assert BEGIN not in cfg.read_text(encoding="utf-8")
+    assert f"python3 {helper}" in logged
+    assert str(override) not in logged
 
 
 def test_init_chown_never_dereferences_config_yaml() -> None:
@@ -2008,73 +2149,69 @@ def test_init_chown_never_dereferences_config_yaml() -> None:
         assert "-h" in line
         assert "plugins" not in line
         assert "-L" in "\n".join(lines[index - 3 : index])
+    validator_calls = [
+        index
+        for index, line in enumerate(lines)
+        if 'python3 "${CONFIG_HELPER}"' in line and not line.lstrip().startswith("#")
+    ]
+    assert validator_calls
+    for index in validator_calls:
+        window = "\n".join(lines[max(0, index - 5) : index])
+        assert "-L" in window
+        assert "config.yaml" in window
+    assert "--check" not in INIT.read_text(encoding="utf-8")
+    assert "-eq 126" not in INIT.read_text(encoding="utf-8")
+    assert "-eq 127" not in INIT.read_text(encoding="utf-8")
+
+
+_INIT_SYMLINK_REFUSE = "[hermes-init] refuse: config.yaml is a symlink; replace it with a regular file\n"
 
 
 @pytest.mark.parametrize("mode", ["off", "on"])
-@pytest.mark.parametrize("validator_rc", [0, 1])
-def test_init_symlink_validator_outcomes(tmp_path: Path, mode: str, validator_rc: int) -> None:
-    sentinel = "model: sentinel-symlink\n"
+@pytest.mark.parametrize("kind", ["valid", "invalid-utf8", "dangling"])
+def test_init_refuses_symlinked_config(tmp_path: Path, mode: str, kind: str) -> None:
+    sentinel = "SENTINEL_SYMLINK_CFG_9f3c"
+    payload = f"model: {sentinel}\n".encode()
+    if kind == "invalid-utf8":
+        payload = b"SENTINEL_UTF8_TARGET_9f3c \xff\xfe"
+        sentinel = "SENTINEL_UTF8_TARGET_9f3c"
     result, logged, helper = _init_case(
-        tmp_path / f"{mode}-{validator_rc}",
+        tmp_path / f"{mode}-{kind}",
         helper_exists=True,
         helper_rc=0,
         fail_probe_once=False,
-        helper_real=True,
-        symlink_config=True,
-        config_text=sentinel,
-        validator_rc=validator_rc,
-        research_mode=mode,
-        trace_cp=True,
-    )
-    root = tmp_path / f"{mode}-{validator_rc}" / "init-case"
-    real = root / "real-config.yaml"
-    assert real.read_text(encoding="utf-8") == sentinel
-    assert (root / "home" / "config.yaml").is_symlink()
-    assert "config.yaml" not in "\n".join(_trace_with_prefix(logged, "chown "))
-    assert "config.yaml" not in "\n".join(_trace_with_prefix(logged, "cp "))
-    assert "--check" in logged
-    if validator_rc != 0:
-        assert result.returncode == 1
-        assert str(helper) not in logged
-        return
-    assert str(helper) in logged
-    assert "config.yaml is a symlink; research MCP not applied" in result.stderr
-    if mode == "off":
-        assert result.returncode == 0, result.stderr
-        assert "refusing start" not in result.stderr
-    else:
-        assert result.returncode == 1
-        assert "refusing start" in result.stderr
-
-
-@pytest.mark.parametrize("mode", ["off", "on"])
-def test_init_dangling_symlink_modes(tmp_path: Path, mode: str) -> None:
-    result, logged, helper = _init_case(
-        tmp_path / mode,
-        helper_exists=True,
-        helper_rc=0,
-        fail_probe_once=False,
-        helper_real=True,
-        dangling_symlink=True,
+        symlink_config=kind != "dangling",
+        dangling_symlink=kind == "dangling",
+        symlink_payload=None if kind == "dangling" else payload,
+        config_text=payload.decode("utf-8") if kind == "valid" else 'model:\n  default: ""\n',
         validator_rc=1,
         research_mode=mode,
         trace_cp=True,
     )
-    home = tmp_path / mode / "init-case" / "home"
-    assert (home / "config.yaml").is_symlink()
-    assert not (home / "missing-target.yaml").exists()
+    root = tmp_path / f"{mode}-{kind}" / "init-case"
+    link = root / "home" / "config.yaml"
+    assert result.returncode == 1
+    assert result.stderr == _INIT_SYMLINK_REFUSE
+    assert sentinel not in result.stdout
+    assert sentinel not in result.stderr
+    assert "real-config.yaml" not in result.stderr
+    assert "missing-target.yaml" not in result.stderr
+    assert "plugins enable" not in logged
+    assert "hermes " not in logged
+    assert "chown" not in logged
+    assert str(helper) not in logged
+    assert "hermes_config_toolsets.py" not in logged
     assert "--check" not in logged
-    assert str(helper) in logged
-    assert "dangling" in result.stderr
-    assert "config.yaml" not in "\n".join(_trace_with_prefix(logged, "chown "))
-    assert "config.yaml" not in "\n".join(_trace_with_prefix(logged, "cp "))
-    assert "config.yaml is a symlink; research MCP not applied" in result.stderr
-    if mode == "off":
-        assert result.returncode == 0, result.stderr
-        assert "refusing start" not in result.stderr
+    assert link.is_symlink()
+    if kind == "dangling":
+        assert not (root / "home" / "missing-target.yaml").exists()
+        assert os.readlink(link).endswith("missing-target.yaml")
     else:
-        assert result.returncode == 1
-        assert "refusing start" in result.stderr
+        target = root / "real-config.yaml"
+        assert str(target) not in result.stderr
+        assert str(target) not in result.stdout
+        assert target.read_bytes() == payload
+        assert os.readlink(link) == str(target)
 
 
 def test_dangling_symlink_off_warns_and_on_refuses(tmp_path: Path) -> None:
@@ -2235,48 +2372,6 @@ def test_pyyaml_parse_error_does_not_leak_a_secret(
     assert cfg.read_bytes() == body
 
 
-def test_init_symlink_and_dangling_link_are_not_followed(tmp_path: Path) -> None:
-    sentinel = "model: sentinel-round7\n"
-    linked = _init_case(
-        tmp_path / "linked",
-        helper_exists=True,
-        helper_rc=0,
-        fail_probe_once=False,
-        symlink_config=True,
-        config_text=sentinel,
-        trace_cp=True,
-    )
-    assert linked[0].returncode == 0, linked[0].stderr
-    assert "config.yaml is a symlink" in linked[0].stderr
-    real = tmp_path / "linked" / "init-case" / "real-config.yaml"
-    assert real.read_text(encoding="utf-8") == sentinel
-    assert (tmp_path / "linked" / "init-case" / "home" / "config.yaml").is_symlink()
-    assert "config.yaml" not in "\n".join(_trace_with_prefix(linked[1], "chown "))
-    assert "config.yaml" not in "\n".join(_trace_with_prefix(linked[1], "cp "))
-    assert "--check" in linked[1]
-    assert str(linked[2]) in linked[1]
-
-    dangling = _init_case(
-        tmp_path / "dangling",
-        helper_exists=True,
-        helper_rc=0,
-        fail_probe_once=False,
-        dangling_symlink=True,
-        validator_rc=1,
-        trace_cp=True,
-    )
-    assert dangling[0].returncode == 0, dangling[0].stderr
-    assert "config.yaml is a symlink" in dangling[0].stderr
-    assert "dangling" in dangling[0].stderr
-    missing = tmp_path / "dangling" / "init-case" / "home" / "missing-target.yaml"
-    assert not missing.exists()
-    assert (tmp_path / "dangling" / "init-case" / "home" / "config.yaml").is_symlink()
-    assert "config.yaml" not in "\n".join(_trace_with_prefix(dangling[1], "chown "))
-    assert "config.yaml" not in "\n".join(_trace_with_prefix(dangling[1], "cp "))
-    assert "--check" not in dangling[1]
-    assert str(dangling[2]) in dangling[1]
-
-
 def test_dockerignore_excludes_env_files_and_keeps_example() -> None:
     lines = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
     assert ".env*" in lines
@@ -2423,8 +2518,13 @@ def test_ops_doc_covers_switch_exposure_and_rollback() -> None:
     assert "move it or add the research servers by hand" in doc or "by hand" in doc
     assert "remove it by hand" in doc
     assert "config.yaml is a symlink; research MCP not applied" in doc
+    assert "config.yaml is a symlink; replace it with a regular file" in doc
     assert "YAML safety check rejected config.yaml" in doc
-    assert "--check" in doc
+    assert "toolset_invalid" in doc
+    assert "yaml_parse" in doc
+    assert "{other: {}, <<: *base}" in doc
+    assert "import sys" in doc
+    assert "--check" not in doc
     assert "chown -h" in doc
     stage = (ROOT / "docs" / "ops" / "hermes-stage-a.md").read_text(encoding="utf-8")
     assert "hermes-research-mcp.md" in stage
@@ -2434,4 +2534,7 @@ def test_ops_doc_covers_switch_exposure_and_rollback() -> None:
     assert "does not list the remote" in stage
     assert "remove it by hand" in stage
     assert "YAML safety check rejected config.yaml" in stage
-    assert "--check" in stage
+    assert "config.yaml is a symlink; replace it with a regular file" in stage
+    assert "toolset_invalid" in stage
+    assert "import sys" in stage
+    assert "--check" not in stage

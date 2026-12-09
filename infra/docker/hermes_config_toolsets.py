@@ -54,7 +54,7 @@ def _require_toolsets(platform: dict[str, Any]) -> tuple[dict[str, list[Any]], b
             changed = True
         names = {str(x) for x in cleaned}
         if names != ALLOWED_TOOLSETS:
-            raise ValueError(f"unsafe_toolset:{key}:{sorted(names)}")
+            raise ValueError("toolset_invalid")
         cleaned_map[key] = cleaned
         platform[key] = cleaned
     return cleaned_map, changed
@@ -222,9 +222,9 @@ def _structural_strip_and_validate(text: str) -> tuple[str, bool]:
         if key not in MANAGED_KEYS:
             # Non-managed direct children (e.g. owner notes) are not silently
             # treated as toolset overrides — refuse ambiguous siblings.
-            raise ValueError(f"unsupported_toolset_key:{key}")
+            raise ValueError("unsupported_toolset_key")
         if key in key_info:
-            raise ValueError(f"duplicate_toolset:{key}")
+            raise ValueError("duplicate_toolset")
         flow = _managed_child_flow_or_block(key, rest)
         if flow is not None:
             key_info[key] = {
@@ -266,7 +266,7 @@ def _structural_strip_and_validate(text: str) -> tuple[str, bool]:
         cleaned = [x for x in items if x != "skills"]
         names = set(cleaned)
         if names != ALLOWED_TOOLSETS:
-            raise ValueError(f"unsafe_toolset:{key}:{sorted(names)}")
+            raise ValueError("toolset_invalid")
         key_info[key]["cleaned"] = cleaned
         key_info[key]["changed"] = cleaned != items
 
@@ -353,9 +353,9 @@ def _structural_strip_and_validate_nocheck(text: str) -> tuple[str, bool]:
             raise ValueError("unsupported_platform_toolsets_entry")
         key, rest = m.group(2), m.group(3).strip()
         if key not in MANAGED_KEYS:
-            raise ValueError(f"unsupported_toolset_key:{key}")
+            raise ValueError("unsupported_toolset_key")
         if key in found:
-            raise ValueError(f"duplicate_toolset:{key}")
+            raise ValueError("duplicate_toolset")
         flow = _managed_child_flow_or_block(key, rest)
         if flow is not None:
             found[key] = flow
@@ -382,7 +382,7 @@ def _structural_strip_and_validate_nocheck(text: str) -> tuple[str, bool]:
         if "skills" in found[key]:
             return text, True
         if names != ALLOWED_TOOLSETS:
-            raise ValueError(f"unsafe_toolset:{key}:{sorted(names)}")
+            raise ValueError("toolset_invalid")
     return text, False
 
 
@@ -392,8 +392,8 @@ def strip_and_validate(text: str) -> tuple[str, bool]:
         assert yaml is not None
         try:
             data = yaml.safe_load(text)
-        except yaml.YAMLError as exc:
-            raise ValueError(f"yaml_parse:{exc}") from exc
+        except yaml.YAMLError:
+            raise ValueError("yaml_parse") from None
         if data is None:
             data = {}
         if not isinstance(data, dict):
@@ -451,17 +451,12 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="Path to config.yaml (default: $HERMES_HOME/config.yaml)",
     )
-    parser.add_argument(
-        "--check",
-        action="store_true",
-        help="Validate only; do not write",
-    )
     args = parser.parse_args(argv)
     if args.config:
         path = Path(args.config)
     else:
         path = Path(os.environ.get("HERMES_HOME", "/opt/data")) / "config.yaml"
-    return process_path(path, write=not args.check)
+    return process_path(path, write=True)
 
 
 if __name__ == "__main__":

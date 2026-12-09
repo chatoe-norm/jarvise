@@ -20,11 +20,12 @@ only unambiguous region. It does not merge into an owner mapping.
 
 ``off`` removes that region only when the file is a regular file without a
 UTF-8 BOM and without a column-0 ``...`` document-end marker, a YAML library
-is available, and a duplicate-key-rejecting parse proves the removal drops
-only top-level ``mcp_servers``. No library, a symlink, a merge key, a
-recursive alias, a parser warning, or any other parse error leaves the bytes
-untouched, warns, and exits 0. ``off`` does not open the definition. Parser
-errors and warnings are never printed.
+is available, the original parse has top-level ``mcp_servers``, and a
+duplicate-key-rejecting parse proves the removal drops only that key. A
+comment-only region stays. No library, an import error, a symlink, a merge
+key (block or nested flow), a recursive alias, a parser warning, or any other
+parse error leaves the bytes untouched, warns, and exits 0. ``off`` does not
+open the definition. Parser errors and warnings are never printed.
 
 ``on`` replaces an unambiguous region, or appends one when the file has no
 markers and no column-0 ``mcp_servers`` text (including ``"mcp_servers"``,
@@ -42,6 +43,7 @@ from __future__ import annotations
 
 import errno
 import importlib
+import io
 import json
 import os
 import re
@@ -590,19 +592,57 @@ class _DurabilityError(Exception):
         self.detail = detail
 
 
-def _import_optional(name: str) -> Any | None:
-    try:
-        return importlib.import_module(name)
-    except ImportError:
-        return None
+class _YamlImportError(Exception):
+    """A YAML package raised during import. The original text is discarded."""
 
 
 _YAML_REJECT = "YAML safety check rejected config.yaml"
 _MERGE_TAG = "tag:yaml.org,2002:merge"
 
 
+def _import_yaml_module(name: str) -> Any | None:
+    """Import one YAML module.
+
+    ``None`` means the module is missing (``ImportError``, including a
+    ``None`` entry in ``sys.modules``). Any other exception becomes
+    ``_YamlImportError`` with no chained cause and no parser text.
+    """
+    try:
+        module = importlib.import_module(name)
+    except ImportError:
+        return None
+    except Exception:
+        raise _YamlImportError() from None
+    if module is None:
+        return None
+    return module
+
+
+def _yaml_parser() -> tuple[str, Any | None]:
+    """Return ``(reason, module)``.
+
+    ``reason`` is ``ruamel``, ``pyyaml``, ``missing``, or ``import_failed``.
+    The first import error stops the search so a broken package is not
+    treated as a working fallback.
+    """
+    try:
+        ruamel_yaml = _import_yaml_module("ruamel.yaml")
+    except _YamlImportError:
+        return "import_failed", None
+    if ruamel_yaml is not None:
+        return "ruamel", ruamel_yaml
+    try:
+        pyyaml = _import_yaml_module("yaml")
+    except _YamlImportError:
+        return "import_failed", None
+    if pyyaml is not None:
+        return "pyyaml", pyyaml
+    return "missing", None
+
+
 def _yaml_parser_available() -> bool:
-    return _import_optional("ruamel.yaml") is not None or _import_optional("yaml") is not None
+    reason, _module = _yaml_parser()
+    return reason in {"ruamel", "pyyaml"}
 
 
 def _mask_quotes_and_comments(text: str) -> str:
@@ -646,13 +686,67 @@ def _mask_quotes_and_comments(text: str) -> str:
 
 
 def _source_has_merge_key(text: str) -> bool:
-    """True when ``text`` uses a YAML merge key outside quotes and comments."""
+    """True when ``text`` uses a YAML merge key outside quotes and comments.
+
+    The token is ``<<`` followed by optional spaces or tabs and ``:``, at any
+    column, in a block mapping or inside a flow mapping. An explicit key
+    ``? <<`` on its own line counts too. Quoted scalars and comments are
+    already blanked, so ``<<:`` inside them is ignored.
+    """
     masked = _mask_quotes_and_comments(text)
-    if re.search(r"(?m)^[ \t]*<<[ \t]*:", masked):
+    index = 0
+    length = len(masked)
+    while index < length:
+        found = masked.find("<<", index)
+        if found < 0:
+            break
+        cursor = found + 2
+        while cursor < length and masked[cursor] in " \t":
+            cursor += 1
+        if cursor < length and masked[cursor] == ":":
+            return True
+        index = found + 2
+    for line in masked.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("?") and stripped[1:].strip() == "<<":
+            return True
+    return False
+
+
+def _node_has_merge_tag(node: object, seen: set[int] | None = None) -> bool:
+    """True when ``node`` or a nested key uses ``tag:yaml.org,2002:merge``."""
+    if node is None:
+        return False
+    if seen is None:
+        seen = set()
+    ident = id(node)
+    if ident in seen:
+        return False
+    seen.add(ident)
+    if getattr(node, "tag", None) == _MERGE_TAG:
         return True
-    if re.search(r"(?m)^[ \t]*\?[ \t]*<<[ \t]*$", masked):
-        return True
-    return re.search(r"\{[^{}\n]*<<[ \t]*:", masked) is not None
+    value = getattr(node, "value", None)
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, tuple):
+                for part in item:
+                    if _node_has_merge_tag(part, seen):
+                        return True
+            elif _node_has_merge_tag(item, seen):
+                return True
+    return False
+
+
+def _compose_document(compose: Any, text: str) -> object:
+    """Run a loader ``compose`` on ``text``.
+
+    Some loaders want a stream. A ``TypeError`` retries with ``io.StringIO``.
+    Parser failures propagate to :func:`_guarded_load`.
+    """
+    try:
+        return compose(text)
+    except TypeError:
+        return compose(io.StringIO(text))
 
 
 def _plain_data(value: object, stack: set[int] | None = None) -> object:
@@ -734,6 +828,11 @@ def _load_ruamel(module: Any, text: str) -> object:
         loader.allow_duplicate_keys = False
     except Exception:
         pass
+    compose = getattr(loader, "compose", None)
+    if callable(compose):
+        node = _guarded_load(lambda: _compose_document(compose, text))
+        if _node_has_merge_tag(node):
+            raise _YamlParseError(_YAML_REJECT) from None
     return _guarded_load(lambda: loader.load(text))
 
 
@@ -783,13 +882,12 @@ def _load_document(data: bytes) -> object:
         raise _YamlParseError(_YAML_REJECT) from None
     if _source_has_merge_key(text):
         raise _YamlParseError(_YAML_REJECT) from None
-    ruamel_yaml = _import_optional("ruamel.yaml")
-    if ruamel_yaml is not None:
-        return _load_ruamel(ruamel_yaml, text)
-    pyyaml = _import_optional("yaml")
-    if pyyaml is None:
-        raise _NoYamlParser()
-    return _load_pyyaml(pyyaml, text)
+    reason, module = _yaml_parser()
+    if reason == "ruamel":
+        return _load_ruamel(module, text)
+    if reason == "pyyaml":
+        return _load_pyyaml(module, text)
+    raise _NoYamlParser() from None
 
 
 def _parse_mapping(data: bytes) -> dict[Any, Any]:
@@ -854,13 +952,16 @@ def _safety_rejects(old: bytes, new: bytes, servers: list[dict[str, Any]], env: 
 def _removal_proven(before: bytes, after: bytes) -> bool:
     """True when ``off`` may delete the marked region.
 
-    A YAML library must parse both sides with duplicate keys rejected, see no
-    ``mcp_servers`` afterwards, and see every other top-level key unchanged.
+    A YAML library must parse both sides with duplicate keys rejected, see
+    top-level ``mcp_servers`` in the original, see none afterwards, and see
+    every other top-level key unchanged. A comment-only region is not proof.
     No library, a warning, a cycle, or any other failure is not proof.
     """
     try:
         parsed_before = _parse_mapping(before)
         parsed_after = _parse_mapping(after)
+        if "mcp_servers" not in parsed_before:
+            return False
         if "mcp_servers" in parsed_after:
             return False
         return _without_mcp(parsed_before) == parsed_after
