@@ -31,10 +31,11 @@ phase is that many seconds divided by four, and at least 1 s, and the
 lease is the sum of those phases plus 2 s. The claim timestamp is read
 after the write lock is taken. If Telegram accepts the send and the
 sent-mark fails, this process retries the mark on later polls, including
-polls with nothing to send, and remembers the accepted time until the
-repeat window ends. A stamp ahead of this poll's clock is clamped to
-that clock, and a negative age drops it, so a backward step does not
-extend the window. Another process can still send once the lease expires.
+polls with nothing to send, and remembers the accepted send until the
+repeat window ends. That memory is ``time.monotonic()`` elapsed time from
+the moment the retries give up, or from the moment a persisted stamp is
+found to belong to another claim. Wall-clock steps leave it unchanged.
+A restart drops it. Another process can still send once the lease expires.
 That is the duplicate window.
 
 A dedup stamp further ahead than that lease is cleared on this watchdog's
@@ -128,8 +129,11 @@ class _PendingMark:
 
 
 _PENDING_MARKS: dict[str, _PendingMark] = {}
-# Accepted sends whose mark never landed. Keyed like ``_PENDING_MARKS``.
+# Wall accept time for a send whose mark never landed. Keyed like ``_PENDING_MARKS``.
 _ACCEPTED_AT: dict[str, int] = {}
+# ``time.monotonic()`` seconds when that send was remembered. The repeat window reads this.
+_ACCEPTED_MONO: dict[str, float] = {}
+_monotonic: Callable[[], float] = time.monotonic
 _START_LOCK = threading.Lock()
 _START_TIMER: threading.Timer | None = None
 _START_GENERATION = 0
@@ -145,6 +149,7 @@ def reset_watchdog_state() -> None:
     _STREAKS.clear()
     _PENDING_MARKS.clear()
     _ACCEPTED_AT.clear()
+    _ACCEPTED_MONO.clear()
     with _START_LOCK:
         _START_GENERATION += 1
         _START_ATTEMPTS = 0
@@ -633,29 +638,38 @@ def _normalize_future_dedup(
     conn.commit()
 
 
+def _remember_accepted(key: str, accepted_ms: int) -> None:
+    """Remember an accepted send. The repeat window starts at this monotonic time."""
+    _ACCEPTED_AT[key] = accepted_ms
+    _ACCEPTED_MONO[key] = _monotonic()
+
+
+def _forget_accepted(key: str) -> None:
+    _ACCEPTED_AT.pop(key, None)
+    _ACCEPTED_MONO.pop(key, None)
+
+
 def _give_up_mark(key: str, accepted_ms: int) -> None:
     """Stop retrying the write and remember the accepted send."""
     _PENDING_MARKS.pop(key, None)
-    _ACCEPTED_AT[key] = accepted_ms
+    _remember_accepted(key, accepted_ms)
     _warn_once("mark-give-up", "quick watchdog mark gave up")
 
 
-def _accepted_blocks(key: str, now_ms: int, repeat_ms: int) -> bool:
+def _accepted_blocks(key: str, repeat_ms: int) -> bool:
     """True while an accepted send is still inside the repeat window.
 
-    Zero tolerance: a stamp ahead of ``now_ms`` is clamped to this poll, so
-    suppression ends at most one repeat window after the clamp. A negative
-    age at the expiry check drops the stamp.
+    Elapsed time is ``time.monotonic()`` minus the stamp stored when the
+    mark retries gave up, or when a persisted stamp belonged to another
+    claim. A wall-clock step does not move it. The entry is dropped when
+    elapsed time reaches ``repeat_ms``. It lives only in this process.
     """
-    accepted = _ACCEPTED_AT.get(key)
-    if accepted is None:
+    started = _ACCEPTED_MONO.get(key)
+    if started is None:
         return False
-    if accepted > now_ms:
-        _ACCEPTED_AT[key] = now_ms
-        accepted = now_ms
-    elapsed = now_ms - accepted
-    if elapsed < 0 or elapsed >= repeat_ms:
-        _ACCEPTED_AT.pop(key, None)
+    elapsed_ms = (_monotonic() - started) * _MS
+    if elapsed_ms >= repeat_ms:
+        _forget_accepted(key)
         return False
     return True
 
@@ -690,10 +704,10 @@ def _retry_pending_marks(conn: sqlite3.Connection) -> set[str]:
         except (TypeError, ValueError):
             ours = False
         if ours:
-            _ACCEPTED_AT.pop(key, None)
+            _forget_accepted(key)
             _clear_streak("mark")
         else:
-            _ACCEPTED_AT[key] = pending.accepted_ms
+            _remember_accepted(key, pending.accepted_ms)
     return blocked
 
 
@@ -757,8 +771,8 @@ def _apply(
     The write lock is taken before the clock read that becomes ``claim_ms``.
     The sent-mark and the release both pass that token, so a newer claim is
     left alone. A failed sent-mark is retried without another Telegram call.
-    After the retries are exhausted the accepted time still suppresses that
-    key until the repeat window ends.
+    After the retries are exhausted, monotonic elapsed time still suppresses
+    that key until the repeat window ends. Wall-clock steps do not move it.
     """
     try:
         _normalize_future_dedup(conn, [action.key for action in actions], now_ms, lease_ms)
@@ -770,7 +784,7 @@ def _apply(
     for action in actions:
         if action.key in blocked or action.key in _PENDING_MARKS:
             continue
-        if _accepted_blocks(action.key, now_ms, repeat_ms):
+        if _accepted_blocks(action.key, repeat_ms):
             continue
         try:
             claim_ms = _claim_after_lock(

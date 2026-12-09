@@ -191,6 +191,22 @@ def _lease_ms(timeout_s: int = 1) -> int:
     return watchdog_mod._claim_lease_ms(timeout_s)
 
 
+def _mono_clock(monkeypatch: pytest.MonkeyPatch) -> dict[str, float]:
+    """Injectable monotonic clock. Tests advance it; the wall clock stays separate."""
+    clock = {"now": 10_000.0}
+
+    def monotonic() -> float:
+        return clock["now"]
+
+    monkeypatch.setattr(watchdog_mod, "_monotonic", monotonic)
+    return clock
+
+
+def _mono_elapsed(clock: dict[str, float], elapsed_ms: int) -> None:
+    started = watchdog_mod._ACCEPTED_MONO[GUARD_KEY]
+    clock["now"] = started + elapsed_ms / 1000
+
+
 def _sent(path: Path, now_ms: int, send=None) -> list[str]:
     got: list[str] = []
 
@@ -1062,13 +1078,16 @@ def test_mark_retries_stop_and_do_not_resend_every_poll(
         return 1
 
     monkeypatch.setattr(watchdog_mod, "_mark_sent", broken)
+    clock = _mono_clock(monkeypatch)
     caplog.set_level(logging.WARNING, logger="jarvise_web.quick_watchdog")
     window = 5 * 60_000
     for step in range(6):
         _sent(path, NOW + step * lease, send=send)
     assert sends["n"] == 1
+    _mono_elapsed(clock, window - 1)
     assert _sent(path, NOW + window - 1, send=send) == []
     assert sends["n"] == 1
+    _mono_elapsed(clock, window)
     _sent(path, NOW + window, send=send)
     assert sends["n"] == 2
     gave_up = [rec.message for rec in caplog.records if "gave up" in rec.message]
@@ -2043,6 +2062,7 @@ def test_backward_clock_does_not_extend_accepted_suppression(
         return 1
 
     monkeypatch.setattr(watchdog_mod, "_mark_sent", broken)
+    clock = _mono_clock(monkeypatch)
     lease = _lease_ms(3)
     for step in range(6):
         _sent(path, NOW + step * lease, send=send)
@@ -2051,9 +2071,54 @@ def test_backward_clock_does_not_extend_accepted_suppression(
     rolled = accepted - 120_000
     assert _sent(path, rolled, send=send) == []
     assert sends["n"] == 1
+    _mono_elapsed(clock, window - 1)
     assert _sent(path, rolled + window - 1, send=send) == []
     assert sends["n"] == 1
+    _mono_elapsed(clock, window)
     _sent(path, rolled + window, send=send)
+    assert sends["n"] == 2
+
+
+def test_wall_clock_snapback_does_not_repeat_an_accepted_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 10-minute step back, then forward, stays inside the monotonic window."""
+    path, conn, _fp = _prepare(tmp_path, "clock-snap.db", armed=True)
+    _repeat(conn, 5)
+    _beat(conn, NOW - 35_001)
+    conn.close()
+    window = 5 * 60_000
+    back = 10 * 60_000
+    sends = {"n": 0}
+
+    def broken(*_args: object, **_kwargs: object) -> None:
+        raise sqlite3.OperationalError("disk")
+
+    def send(_text: str) -> int:
+        sends["n"] += 1
+        return 1
+
+    monkeypatch.setattr(watchdog_mod, "_mark_sent", broken)
+    clock = _mono_clock(monkeypatch)
+    lease = _lease_ms(3)
+    for step in range(6):
+        _sent(path, NOW + step * lease, send=send)
+    assert sends["n"] == 1
+    assert GUARD_KEY not in watchdog_mod._PENDING_MARKS
+    rolled = NOW - back
+    assert _sent(path, rolled, send=send) == []
+    assert sends["n"] == 1
+    cleared = _alert(path, GUARD_KEY)
+    assert cleared is not None
+    assert cleared["claim_ms"] is None
+    snapped = rolled + back
+    assert _sent(path, snapped, send=send) == []
+    assert sends["n"] == 1
+    _mono_elapsed(clock, window - 1)
+    assert _sent(path, snapped, send=send) == []
+    assert sends["n"] == 1
+    _mono_elapsed(clock, window)
+    _sent(path, snapped, send=send)
     assert sends["n"] == 2
 
 
