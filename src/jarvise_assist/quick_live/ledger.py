@@ -2237,9 +2237,24 @@ def _open_at(
     eps: Decimal,
     settles: tuple[_Settle, ...] = (),
 ) -> bool:
+    """True when this generation is open for a funding print at ``ts``.
+
+    Funding after the settle boundary stays out. A print exactly on that
+    boundary stays in when a reducing fill shares the millisecond, because
+    ``_leg_sums`` still treats that fill as open. A boundary with no reducing
+    fill at ``ts`` stays closed. Projection, slots, and dispatch do not call
+    this.
+    """
     latest = _latest_settle(settles)
-    if latest is not None and ts >= latest.boundary_ts_ms:
+    if latest is not None and ts > latest.boundary_ts_ms:
         return False
+    if latest is not None and ts == latest.boundary_ts_ms:
+        on_exit = any(
+            fill["leg"] is not None and int(fill["event_ts_ms"]) == ts and str(fill["leg"]) in _REDUCING_LEGS
+            for fill in fills
+        )
+        if not on_exit:
+            return False
     entry, exit_qty = _leg_sums(fills, ts=ts)
     return entry - exit_qty > eps
 

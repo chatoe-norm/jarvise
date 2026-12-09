@@ -36,6 +36,7 @@ rollback, still inside the outer ``BEGIN IMMEDIATE``, so a refusal keeps them.
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -58,6 +59,9 @@ logger = logging.getLogger(__name__)
 
 _MONEY = Context(prec=POLICY_DECIMAL_PREC)
 _HUNDRED = Decimal(100)
+# Optional sign, digits, optional fraction. ``.5`` is included. Scientific
+# notation is not a documented stored form, so ``1e2`` is refused.
+_PLAIN_DECIMAL = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$")
 _VENUES = frozenset({"demo", "live", "paper"})
 _LOCK_ACTORS = frozenset({"ledger", "owner"})
 EQUITY_UNAVAILABLE = "equity_unavailable"
@@ -661,10 +665,11 @@ def _closed_rows(
 
     ``closed_ms`` is the latest linked exit or close fill. Entry fills and
     funding change the net and never the close time. Funding whose event
-    time is after ``now_ms`` is left out of the net. A flat generation with
-    a linked entry and no linked reducing fill returns
-    ``fill_evidence_missing`` instead of being dropped. A flat with no linked
-    entry stays out: it was not a filled bot generation. ``net_r`` is the
+    time is after ``now_ms`` is left out of the net. A flat generation is
+    checked even when it still holds a slot. A linked entry and no linked
+    reducing fill returns ``fill_evidence_missing`` instead of being dropped.
+    A flat with no linked entry stays out: it was not a filled bot generation.
+    A non-flat intent is left to the slot and group counts. ``net_r`` is the
     signed sum of that plan's fee, trade, and counted funding divided by its
     own planned risk in USDT. A row that cannot be priced returns a detail
     token instead of a default.
@@ -680,7 +685,7 @@ def _closed_rows(
         by_funding.setdefault(intent_id, []).append((amount, when))
     rows: list[tuple[int, Decimal]] = []
     for intent in intents:
-        if str(getattr(intent, "phase", "")) != "FLAT" or policy_slot(intent) > 0:
+        if str(getattr(intent, "phase", "")) != "FLAT":
             continue
         intent_id = str(getattr(intent, "intent_id", ""))
         plan = by_plan.get(intent_id)
@@ -753,7 +758,16 @@ def _unit(equity: Decimal, risk_pct: Decimal) -> Decimal | None:
 
 
 def _stored_decimal(text: str) -> Decimal | None:
-    if text.strip() == "" or any(ch.isspace() for ch in text):
+    """Plain decimal text, or ``None`` when the text is not that form.
+
+    Optional ASCII sign, digits, and an optional fraction: ``5``, ``0.5``,
+    ``.5``, ``+1.25``. Scientific notation is not a documented stored form,
+    so ``1e2`` is refused even though ``Decimal`` accepts it. Underscores
+    (``5__``, ``1_0``, ``_5``), whitespace, an empty string, a trailing dot,
+    and non-ASCII digits are refused. ``Decimal`` would turn those
+    underscores into a number.
+    """
+    if _PLAIN_DECIMAL.fullmatch(text) is None:
         return None
     try:
         value = Decimal(text)

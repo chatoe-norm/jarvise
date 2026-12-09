@@ -2359,3 +2359,429 @@ def test_funding_debit_at_the_exit_millisecond_counts(tmp_path: Path) -> None:
         assert locked.reason == "streak_lock"
     finally:
         conn.close()
+
+
+def _store_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
+    if key == "quick_risk_pct":
+        _risk(conn, value)
+    elif key == "quick_fee_bps_per_side":
+        _stored_fee(conn, value)
+    elif key == "quick_same_side_cap":
+        _same_side(conn, value)
+    else:
+        raise AssertionError(key)
+    conn.commit()
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["5", "0.5", ".5", "+0.5", "-0.25", "05", "0.50", "1.25", "+.5"],
+)
+def test_stored_decimal_accepts_plain_text(text: str) -> None:
+    """``5``, ``0.5``, and ``.5`` stay legal. A leading sign is legal too."""
+    from jarvise_assist.quick_live.day_record import _stored_decimal
+
+    assert _stored_decimal(text) == Decimal(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "5__",
+        "1_0",
+        "_5",
+        " 5 ",
+        "5 ",
+        " 5",
+        "",
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "1e2",
+        "1E2",
+        "5e0",
+        "1e0",
+        "5.",
+        "١.٥",
+        "1_000",
+    ],
+)
+def test_stored_decimal_refuses_non_plain_text(text: str) -> None:
+    """Underscores and exponents are not a documented stored form.
+
+    ``Decimal`` accepts ``5__``, ``1_0``, ``_5``, and ``1e2``. The strict
+    reader does not. Scientific notation stays refused.
+    """
+    from jarvise_assist.quick_live.day_record import _stored_decimal
+
+    assert _stored_decimal(text) is None
+
+
+_MALFORMED_SETTINGS = [
+    ("quick_risk_pct", "5__"),
+    ("quick_risk_pct", "1_0"),
+    ("quick_risk_pct", "_5"),
+    ("quick_risk_pct", " 5 "),
+    ("quick_risk_pct", ""),
+    ("quick_risk_pct", "NaN"),
+    ("quick_risk_pct", "Infinity"),
+    ("quick_risk_pct", "-Infinity"),
+    ("quick_risk_pct", "0.5_"),
+    ("quick_risk_pct", "0_.5"),
+    ("quick_risk_pct", "1__"),
+    ("quick_fee_bps_per_side", "5__"),
+    ("quick_fee_bps_per_side", "1_0"),
+    ("quick_fee_bps_per_side", "_5"),
+    ("quick_fee_bps_per_side", " 5 "),
+    ("quick_fee_bps_per_side", "5 "),
+    ("quick_fee_bps_per_side", " 5"),
+    ("quick_fee_bps_per_side", ""),
+    ("quick_fee_bps_per_side", "NaN"),
+    ("quick_fee_bps_per_side", "Infinity"),
+    ("quick_fee_bps_per_side", "-Infinity"),
+    ("quick_fee_bps_per_side", "5e0"),
+    ("quick_fee_bps_per_side", "1e2"),
+    ("quick_fee_bps_per_side", "5."),
+    ("quick_same_side_cap", "5__"),
+    ("quick_same_side_cap", "1_0"),
+    ("quick_same_side_cap", "_5"),
+    ("quick_same_side_cap", " 5 "),
+    ("quick_same_side_cap", " 2"),
+    ("quick_same_side_cap", ""),
+    ("quick_same_side_cap", "NaN"),
+    ("quick_same_side_cap", "Infinity"),
+    ("quick_same_side_cap", "-Infinity"),
+    ("quick_same_side_cap", "2e0"),
+    ("quick_same_side_cap", "1e2"),
+]
+
+
+@pytest.mark.parametrize(("key", "stored"), _MALFORMED_SETTINGS)
+def test_malformed_stored_settings_name_the_key(tmp_path: Path, key: str, stored: str) -> None:
+    """A non-plain stored value is ``policy_invalid`` and names that key."""
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _open_policy(conn)
+        _store_setting(conn, key, stored)
+        refused = _admit(conn, _book(), fp, proposal=_deal(u="1", risk="0.1"))
+        assert refused.reason == "policy_invalid"
+        assert refused.detail == key
+        assert _day(conn, fp) is None
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    ("key", "stored"),
+    [
+        ("quick_risk_pct", "0.5"),
+        ("quick_risk_pct", ".5"),
+        ("quick_risk_pct", "+0.5"),
+        ("quick_fee_bps_per_side", "5"),
+        ("quick_fee_bps_per_side", "6"),
+        ("quick_same_side_cap", "5"),
+        ("quick_same_side_cap", "2"),
+    ],
+)
+def test_plain_stored_settings_still_admit(tmp_path: Path, key: str, stored: str) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _open_policy(conn)
+        _store_setting(conn, key, stored)
+        assert _admit(conn, _book(), fp, proposal=_deal(u="1", risk="0.1")).ok
+    finally:
+        conn.close()
+
+
+def test_missing_setting_rows_keep_their_rules(tmp_path: Path) -> None:
+    """A missing fee or same-side row uses the registry default. Risk does not."""
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _open_policy(conn)
+        conn.execute("DELETE FROM assist_quick_config WHERE key='quick_fee_bps_per_side'")
+        conn.commit()
+        book = _book()
+        assert _admit(conn, book, fp, proposal=_deal(u="1", risk="0.2")).ok
+        conn.execute("DELETE FROM assist_quick_config WHERE key='quick_same_side_cap'")
+        conn.commit()
+        assert _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", u="1", risk="0.2"),
+        ).ok
+        conn.execute("DELETE FROM assist_quick_settings WHERE id=1")
+        conn.commit()
+        missing_risk = _admit(
+            conn,
+            book,
+            fp,
+            symbol="BNBUSDT",
+            holder="entry-bnb",
+            proposal=_deal("intent-bnb", u="1", risk="0.2"),
+        )
+        assert missing_risk.reason == "policy_invalid"
+        assert missing_risk.detail == "quick_risk_pct"
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("stored_risk", [".5", "+0.5"])
+def test_day_record_plain_fraction_and_sign_still_parse(tmp_path: Path, stored_risk: str) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _open_policy(conn)
+        book = _book()
+        assert _admit(conn, book, fp, proposal=_deal(u="1", risk="0.2")).ok
+        conn.execute(
+            "UPDATE assist_quick_day_record SET risk_pct_frozen=? WHERE account_fp=?",
+            (stored_risk, fp),
+        )
+        conn.commit()
+        assert _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", u="1", risk="0.2"),
+        ).ok
+    finally:
+        conn.close()
+
+
+def test_day_record_underscore_equity_refuses(tmp_path: Path) -> None:
+    """``2_0_0`` is not stored equity of 200."""
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _open_policy(conn)
+        book = _book()
+        assert _admit(conn, book, fp, proposal=_deal(u="1", risk="0.2")).ok
+        conn.execute(
+            "UPDATE assist_quick_day_record SET day_start_equity='2_0_0' WHERE account_fp=?",
+            (fp,),
+        )
+        conn.commit()
+        garbled = _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", u="1", risk="0.2"),
+        )
+        assert garbled.reason == "policy_invalid"
+        assert garbled.detail == "day_record"
+    finally:
+        conn.close()
+
+
+def test_day_record_refuses_scientific_notation(tmp_path: Path) -> None:
+    """``1e2`` is not a stored equity, even when the unit would match 100."""
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _open_policy(conn)
+        book = _book()
+        assert _admit(conn, book, fp, proposal=_deal(u="1", risk="0.2")).ok
+        conn.execute(
+            """
+            UPDATE assist_quick_day_record
+            SET day_start_equity='1e2', u='0.5'
+            WHERE account_fp=?
+            """,
+            (fp,),
+        )
+        conn.commit()
+        refused = _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", u="0.5", risk="0.2"),
+        )
+        assert refused.reason == "policy_invalid"
+        assert refused.detail == "day_record"
+    finally:
+        conn.close()
+
+
+def test_flat_held_attempt_still_needs_fill_evidence(tmp_path: Path) -> None:
+    """A flat generation that still holds an attempt is not skipped.
+
+    No linked reducing fill is ``fill_evidence_missing``. Once that fill is
+    linked, the loss is in the day cap and the streak, and the attempt is
+    still one slot.
+    """
+    from jarvise_assist.quick_live.day_record import reenable_streak
+
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _open_policy(conn, concurrent="2")
+        _inert(conn, "quick_max_consec_losses", "1")
+        _inert(conn, "quick_ledger_unresolved_scope", "symbol")
+        conn.commit()
+        book = _book()
+        _external_flat(
+            conn,
+            fp,
+            book,
+            intent="intent-1",
+            symbol="BTCUSDT",
+            holder="entry-1",
+            entry_id="55",
+            exit_order="999",
+            entry_trade=11,
+            exit_trade=12,
+            pnl="-0.2",
+            entry_when=WALL,
+            exit_when=WALL + 5,
+        )
+        conn.execute(
+            """
+            INSERT INTO assist_quick_attempt (
+                attempt_id, intent_id, venue, account_fp, symbol, leg, leg_gen, position_gen,
+                client_order_id, state, terminal_outcome, planned_slot, planned_used,
+                dispatch_signed_ts_ms, exchange_order_id, target_client_order_id,
+                created_at_ms, updated_at_ms
+            ) VALUES ('held-1','intent-1',?,?,?,'entry',0,0,'cid-held','SENT',NULL,NULL,0,NULL,NULL,NULL,?,?)
+            """,
+            (VENUE, fp, "BTCUSDT", WALL, WALL),
+        )
+        conn.commit()
+        view = project(conn, VENUE, fp, None, now_ms=WALL + 5)
+        flat = next(item for item in view.intents if item.intent_id == "intent-1")
+        assert flat.phase == "FLAT"
+        assert flat.slot == 0
+        assert policy_slot(flat) == 1
+        blocked = _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", u="1", risk="0.2"),
+            wall=WALL + 10,
+            mono=WALL + 10,
+        )
+        assert blocked.reason == "policy_invalid"
+        assert blocked.detail == "fill_evidence_missing"
+        _link_reducing(conn, fp, "BTCUSDT", 12, "intent-1")
+        settings = resolve_ledger_settings(None, conn)
+        row = _day(conn, fp)
+        loss, bad = day_gross_loss_usdt(
+            conn,
+            VENUE,
+            fp,
+            settings,
+            day_start_ms=int(row["day_start_ms"]),
+            day_end_ms=int(row["day_end_ms"]),
+        )
+        assert bad is False
+        assert loss == Decimal("0.2")
+        locked = _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", u="1", risk="0.2"),
+            wall=WALL + 10,
+            mono=WALL + 10,
+        )
+        assert locked.reason == "streak_lock"
+        stamp = WALL + 11
+        assert reenable_streak(conn, venue=VENUE, account_fp=fp, now_ms=stamp)[0]
+        _inert(conn, "quick_max_consec_losses", "0")
+        conn.commit()
+        opened = _admit(
+            conn,
+            book,
+            fp,
+            symbol="SOLUSDT",
+            holder="entry-sol",
+            proposal=_deal("intent-sol", u="1", risk="0.2"),
+            wall=stamp,
+            mono=stamp,
+        )
+        assert opened.ok, opened.reason
+        again = project(conn, VENUE, fp, None, now_ms=stamp)
+        held = next(item for item in again.intents if item.intent_id == "intent-1")
+        assert policy_slot(held) == 1
+    finally:
+        conn.close()
+
+
+def test_funding_debit_on_the_settle_boundary_counts(tmp_path: Path) -> None:
+    """A linked exit that shares the settle boundary keeps that funding debit.
+
+    ``open_window`` counts it in the day loss and the streak. A debit printed
+    after the boundary is a different case and is not this row.
+    """
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _open_policy(conn)
+        _inert(conn, "quick_max_consec_losses", "1")
+        _inert(conn, "quick_ledger_funding_attribution", "open_window")
+        conn.commit()
+        book = _book()
+        boundary = WALL + 50
+        _external_flat(
+            conn,
+            fp,
+            book,
+            intent="intent-1",
+            symbol="BTCUSDT",
+            holder="entry-1",
+            entry_id="55",
+            exit_order="999",
+            entry_trade=11,
+            exit_trade=12,
+            pnl="0",
+            entry_when=WALL,
+            exit_when=boundary,
+        )
+        fill = conn.execute(
+            "SELECT event_ts_ms, intent_id FROM assist_quick_fill WHERE trade_id=12"
+        ).fetchone()
+        assert int(fill["event_ts_ms"]) == boundary
+        assert fill["intent_id"] is None
+        settle = conn.execute(
+            "SELECT detail_json FROM assist_quick_event WHERE kind='external_settle'"
+        ).fetchone()
+        assert json.loads(str(settle["detail_json"]))["boundary_ts_ms"] == boundary
+        _link_reducing(conn, fp, "BTCUSDT", 12, "intent-1")
+        assert book_income(
+            conn,
+            venue=VENUE,
+            account_fp=fp,
+            income=Income("boundary-debit", "-0.05", boundary, "BTCUSDT"),
+            now_ms=boundary,
+        ).ok
+        settings = resolve_ledger_settings(None, conn)
+        row = _day(conn, fp)
+        loss, bad = day_gross_loss_usdt(
+            conn,
+            VENUE,
+            fp,
+            settings,
+            day_start_ms=int(row["day_start_ms"]),
+            day_end_ms=int(row["day_end_ms"]),
+        )
+        assert bad is False
+        assert loss == Decimal("0.05")
+        locked = _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", u="1", risk="0.2"),
+            wall=boundary + 10,
+            mono=boundary + 10,
+        )
+        assert locked.reason == "streak_lock"
+    finally:
+        conn.close()

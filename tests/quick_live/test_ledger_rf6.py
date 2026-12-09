@@ -326,6 +326,18 @@ def test_symbol_scope_keeps_exposure_floor_for_a_pending_closed_generation(tmp_p
     conn, fp = _account(tmp_path)
     try:
         book, _epoch = _closed_flat(conn, fp)
+        # The close has to be linked. An unlinked reducing fill is
+        # fill_evidence_missing and never reaches the exposure floor.
+        conn.execute(
+            """
+            UPDATE assist_quick_fill
+            SET intent_id='intent-1', leg='close'
+            WHERE venue=? AND account_fp=? AND symbol='BTCUSDT' AND trade_id=12
+              AND intent_id IS NULL
+            """,
+            (VENUE, fp),
+        )
+        conn.commit()
         scoped = replace(
             build_ledger_settings(),
             unresolved_scope="symbol",
@@ -368,6 +380,17 @@ def test_symbol_scope_keeps_exposure_floor_for_a_held_closed_generation(tmp_path
     conn, fp = _account(tmp_path)
     try:
         book, _epoch = _closed_flat(conn, fp)
+        # Linked close, same as the pending case. The exposure floor is what this checks.
+        conn.execute(
+            """
+            UPDATE assist_quick_fill
+            SET intent_id='intent-1', leg='close'
+            WHERE venue=? AND account_fp=? AND symbol='BTCUSDT' AND trade_id=12
+              AND intent_id IS NULL
+            """,
+            (VENUE, fp),
+        )
+        conn.commit()
         set_intent_state(
             conn,
             intent_id="intent-1",
