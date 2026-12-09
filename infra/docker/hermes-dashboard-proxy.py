@@ -7,15 +7,20 @@ non-internal network and copies bytes to the gateway dashboard. The pipe
 does not parse HTTP, so WebSocket upgrades pass through.
 
 ``--healthcheck`` GETs ``/api/status`` through this process and checks the
-status shape. It does not print the response body.
+status shape. It reads at most 64 KiB plus one byte, rejects an oversized or
+truncated body, and does not print the response body. The probe dials
+``HERMES_DASHBOARD_PROXY_HOST``, or ``127.0.0.1`` when that host is empty,
+``0.0.0.0``, or ``::``.
 
 Each accepted connection uses two threads: the handler, which copies one
 direction, and one pipe thread for the other. ``HERMES_DASHBOARD_PROXY_MAX_CONNS``
 (default 16) is sized so those threads fit under the compose ``pids_limit``
 (default 64): 32 worker threads, plus the accept thread, plus a short
 healthcheck process. Raise ``pids_limit`` with ``MAX_CONNS``
-(at least ``2 * MAX_CONNS + 8``). The listen and target ports must not be
-the gateway API port 8642. A send is bounded by the remaining idle budget.
+(at least ``2 * MAX_CONNS + 8``). If the cgroup pids limit is a lower number,
+startup lowers the effective max conns and writes one stderr line. The listen
+and target ports must not be the gateway API port 8642. A send that times out
+is retried while the shared idle budget remains.
 """
 
 from __future__ import annotations
@@ -42,6 +47,17 @@ _HEALTH_BODY_MAX = 65536
 _GATEWAY_API_PORT = 8642
 _ACCEPT_BACKOFF_S = 0.05
 _ACCEPT_BACKOFF_MAX_S = 1.0
+_PIDS_HEADROOM = 8
+_PROBE_FALLBACK_HOST = "127.0.0.1"
+# Wildcard binds are not a dial target. "::" is included because the listener
+# socket is IPv4; an empty host is the same as the 0.0.0.0 default.
+_PROBE_WILDCARD_HOSTS = frozenset({"", "0.0.0.0", "::"})
+_CGROUP_PIDS_PATHS = (
+    "/sys/fs/cgroup/pids.max",
+    "/sys/fs/cgroup/pids/pids.max",
+)
+# Tests point this at a temp file. Unset means the two cgroup paths above.
+_PIDS_MAX_PATH_ENV = "HERMES_DASHBOARD_PROXY_PIDS_MAX_PATH"
 # A closed or non-socket listener cannot recover by retrying.
 _FATAL_ACCEPT_ERRNO = frozenset({errno.EBADF, errno.EINVAL, errno.ENOTSOCK})
 
@@ -118,17 +134,28 @@ def _send_all(
         remaining = activity.remaining(idle_timeout)
         if remaining <= 0:
             raise _Idle
+        sent = 0
+        timed_out = False
         try:
             dst.settimeout(remaining)
             try:
                 sent = dst.send(view)
             except TimeoutError:
-                raise _Idle from None
+                # The socket timeout is the budget from when this attempt
+                # started. Reverse traffic may have refreshed the shared clock
+                # while the send was blocked. Keep the unsent bytes and retry
+                # with the new remaining budget. Raise only when that shared
+                # budget is actually exhausted.
+                timed_out = True
         finally:
             try:
                 dst.settimeout(None)
             except OSError:
                 pass
+        if timed_out:
+            if activity.remaining(idle_timeout) <= 0:
+                raise _Idle
+            continue
         if sent <= 0:
             raise OSError("send failed")
         view = view[sent:]
@@ -247,19 +274,90 @@ def _health_fail(reason: str) -> int:
     return 1
 
 
+def _probe_host() -> str:
+    """Dial the configured listen host. Wildcards are not connectable."""
+    host = os.environ.get("HERMES_DASHBOARD_PROXY_HOST", "").strip()
+    if host in _PROBE_WILDCARD_HOSTS:
+        return _PROBE_FALLBACK_HOST
+    return host
+
+
+def _content_length(resp: http.client.HTTPResponse) -> tuple[int | None, bool]:
+    """Return ``(length, usable)``. Absent is ``(None, True)``.
+
+    A present header that is not a single non-negative integer is unusable.
+    The header text stays out of the log.
+    """
+    raw = resp.getheader("Content-Length")
+    if raw is None:
+        return None, True
+    text = raw.strip()
+    if not text.isdigit():
+        return None, False
+    return int(text), True
+
+
+def _cgroup_pids_limit(paths: tuple[str, ...] | None = None) -> int | None:
+    """Numeric cgroup pids limit, or None when it is ``max`` or unreadable.
+
+    ``paths`` overrides the file list (tests). Otherwise
+    ``HERMES_DASHBOARD_PROXY_PIDS_MAX_PATH`` is the only file, and an unset
+    override tries ``pids.max`` then the cgroup-v1 ``pids/pids.max``. The
+    first readable file wins, including when it says ``max``.
+    """
+    if paths is None:
+        override = os.environ.get(_PIDS_MAX_PATH_ENV, "").strip()
+        paths = (override,) if override else _CGROUP_PIDS_PATHS
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                raw = handle.read().strip()
+        except OSError:
+            continue
+        if raw == "max" or raw == "":
+            return None
+        try:
+            value = int(raw)
+        except ValueError:
+            return None
+        if value < 0:
+            return None
+        return value
+    return None
+
+
+def _clamp_max_conns(max_conns: int, pids_limit: int | None) -> int:
+    """Fit two threads per conn under ``pids_limit`` when that limit is known."""
+    if pids_limit is None:
+        return max_conns
+    if pids_limit >= 2 * max_conns + _PIDS_HEADROOM:
+        return max_conns
+    lowered = max(1, (pids_limit - _PIDS_HEADROOM) // 2)
+    _log(f"pids limit {pids_limit} < 2*{max_conns}+8; lowering max conns from {max_conns} to {lowered}")
+    return lowered
+
+
 def _healthcheck() -> int:
     """GET /api/status through the local listener. Never print the body."""
     port = _env_int("HERMES_DASHBOARD_PROXY_PORT", _DEFAULT_PORT)
     timeout = _env_int("HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT_S", _DEFAULT_HEALTH_TIMEOUT_S)
+    host = _probe_host()
     status = 0
     body = b""
+    declared: int | None = None
+    length_ok = True
     try:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
         try:
             conn.request("GET", "/api/status")
             resp = conn.getresponse()
             status = resp.status
-            body = resp.read(_HEALTH_BODY_MAX)
+            declared, length_ok = _content_length(resp)
+            try:
+                # cap+1 so a valid JSON prefix of a longer body cannot pass.
+                body = resp.read(_HEALTH_BODY_MAX + 1)
+            except http.client.IncompleteRead:
+                return _health_fail("body truncated")
         finally:
             try:
                 conn.close()
@@ -267,6 +365,12 @@ def _healthcheck() -> int:
                 pass
     except (OSError, http.client.HTTPException):
         return _health_fail("backend unavailable")
+    if not length_ok:
+        return _health_fail("body truncated")
+    if (declared is not None and declared > _HEALTH_BODY_MAX) or len(body) > _HEALTH_BODY_MAX:
+        return _health_fail("body too large")
+    if declared is not None and len(body) != declared:
+        return _health_fail("body truncated")
     if status != 200:
         return _health_fail(f"http status {status}")
     try:
@@ -299,7 +403,10 @@ def serve(stop: threading.Event | None = None, ready: threading.Event | None = N
     timeout = _env_int("HERMES_DASHBOARD_PROXY_TIMEOUT_S", _DEFAULT_TIMEOUT_S)
     buffer_bytes = _env_int("HERMES_DASHBOARD_PROXY_BUFFER_BYTES", _DEFAULT_BUFFER_BYTES)
     backlog = _env_int("HERMES_DASHBOARD_PROXY_BACKLOG", _DEFAULT_BACKLOG)
-    max_conns = _env_int("HERMES_DASHBOARD_PROXY_MAX_CONNS", _DEFAULT_MAX_CONNS)
+    max_conns = _clamp_max_conns(
+        _env_int("HERMES_DASHBOARD_PROXY_MAX_CONNS", _DEFAULT_MAX_CONNS),
+        _cgroup_pids_limit(),
+    )
     idle_timeout = float(_env_int("HERMES_DASHBOARD_PROXY_IDLE_TIMEOUT_S", _DEFAULT_IDLE_TIMEOUT_S))
     slots = threading.BoundedSemaphore(max_conns)
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

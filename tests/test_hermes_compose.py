@@ -454,7 +454,8 @@ def test_hermes_dashboard_proxy_limits_interpolate() -> None:
         {
             "HERMES_DASHBOARD_PROXY_MEM_LIMIT": "256m",
             "HERMES_DASHBOARD_PROXY_CPUS": "0.5",
-            "HERMES_DASHBOARD_PROXY_PIDS_LIMIT": "32",
+            # 2*16+8 = 40, so 48 stays a valid pair with the default max conns.
+            "HERMES_DASHBOARD_PROXY_PIDS_LIMIT": "48",
             "HERMES_DASHBOARD_PROXY_LOG_MAX_SIZE": "20m",
             "HERMES_DASHBOARD_PROXY_LOG_MAX_FILE": "5",
             "HERMES_DASHBOARD_PROXY_HEALTH_INTERVAL": "30s",
@@ -468,7 +469,16 @@ def test_hermes_dashboard_proxy_limits_interpolate() -> None:
     assert overridden["user"] == "10001:10002"
     assert overridden["mem_limit"] == "256m"
     assert overridden["cpus"] == 0.5
-    assert overridden["pids_limit"] == 32
+    assert overridden["pids_limit"] == 48
+    environment = overridden["environment"]
+    assert isinstance(environment, list)
+    max_conns_line = next(
+        item
+        for item in environment
+        if isinstance(item, str) and item.startswith("HERMES_DASHBOARD_PROXY_MAX_CONNS=")
+    )
+    max_conns = int(max_conns_line.split("=", 1)[1])
+    assert overridden["pids_limit"] >= 2 * max_conns + 8
     overridden_logging = overridden["logging"]
     assert isinstance(overridden_logging, dict)
     overridden_options = overridden_logging["options"]
@@ -523,6 +533,7 @@ def test_dashboard_override_cutover_doc_commands_omit_down() -> None:
     assert commands
     for command in commands:
         assert re.search(r"\bdown\b", command) is None
+    assert doc.count("TAILSCALE_IP MISMATCH") >= 2
 
 
 def test_hermes_openrouter_key_is_not_the_shared_host_key() -> None:
