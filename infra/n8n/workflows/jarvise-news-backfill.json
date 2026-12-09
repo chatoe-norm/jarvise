@@ -1,0 +1,139 @@
+{
+  "id": "jrvsNewsBackfill0720",
+  "name": "Jarvise news ingest backfill",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "20 7,19 * * *"
+            }
+          ]
+        }
+      },
+      "id": "cron-news-backfill",
+      "name": "07:20 and 19:20 ICT",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0],
+      "notes": "20 minutes after 07:00 and 19:00 Asia/Bangkok, after the 600 s hook timeout. Inactive until the owner imports it. n8n retry cannot wait out a gateway freeze."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://jobs:8090/jobs/digest-slot-check",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Jarvise-Token",
+              "value": "__JARVISE_JOBS_TOKEN__"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "http-digest-slot-check",
+      "name": "POST digest slot check",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [280, 0],
+      "notes": "Jobs reads digest filenames on the read-only /digests mount and claims one Redis key. No body. Placeholder only."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "fire-is-true",
+              "leftValue": "={{ $json.fire }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-digest-missing",
+      "name": "Fire if digest missing",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [560, 0],
+      "notes": "True calls the hook once. False stops. A second run in the same slot is already claimed."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://openclaw:18789/hooks/agent",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer __OPENCLAW_HOOK_TOKEN__"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ message: 'Run one news digest now. Follow AGENTS.md and WATCHLIST.md in this workspace. Write /home/node/.openclaw/workspace-ingest/digests/' + $json.file + '. At most 8 items on chips, AI labs, the named people, geopolitics, or the Federal Reserve. Each item needs a primary URL and a time. Paper context for BTC/ETH only. End with: Not a trade signal. Do not write /home/node/.openclaw/exports/. Do not place orders. Do not change trading rules.', name: 'n8n news-ingest-backfill', agentId: 'ingest', sessionMode: 'isolated', deliver: false, timeoutSeconds: 600 }) }}",
+        "options": {
+          "timeout": 660000
+        }
+      },
+      "id": "http-openclaw-backfill",
+      "name": "POST OpenClaw backfill hook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [840, 0],
+      "notes": "One shot. No n8n retry is configured: once more means once. deliver false. Render with infra/docker/render-n8n-news-backfill.sh. Do not commit a real token."
+    }
+  ],
+  "connections": {
+    "07:20 and 19:20 ICT": {
+      "main": [[{ "node": "POST digest slot check", "type": "main", "index": 0 }]]
+    },
+    "POST digest slot check": {
+      "main": [[{ "node": "Fire if digest missing", "type": "main", "index": 0 }]]
+    },
+    "Fire if digest missing": {
+      "main": [
+        [{ "node": "POST OpenClaw backfill hook", "type": "main", "index": 0 }],
+        []
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Bangkok"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "jarvise": {
+      "paper_only": true,
+      "no_order_placement": true,
+      "import": "infra/docker/render-n8n-news-backfill.sh renders the jobs token and the OpenClaw hook token into a temp file. Keep inactive until the owner imports it by hand. infra/docker/render-n8n-jobs-workflows.sh skips this file. Do not commit a real token. Do not import the live-reconcile workflow."
+    }
+  },
+  "pinData": {},
+  "active": false
+}

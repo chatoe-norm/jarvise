@@ -216,6 +216,7 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "quick_sla_crash_s",
         "quick_hb_miss_mult",
         "quick_watchdog_poll_s",
+        "quick_watchdog_scope",
         "quick_alert_repeat_min",
         "quick_alert_queue_max",
         "quick_last_price_max_age_ms",
@@ -393,6 +394,11 @@ _WATCH_SWEEP_IMPORT = """from jarvise_assist.quick_live.main_sweep import (
 
 
 _JOBS_MONITOR_IMPORT = "from jarvise_assist.quick_live.monitor import start_quick_monitor"
+_WATCHDOG_IMPORTS = (
+    "from jarvise_assist.quick_live.alerts import _claim, _mark_sent, _release, alert_key",
+    "from jarvise_assist.quick_live.settings_inert import inert_int, inert_text, parse_stored_inert",
+    "from jarvise_assist.quick_live.armed import armed_rows, ledger_settings_from_valid_overrides",
+)
 
 
 def _quick_live_refs(name: str) -> int:
@@ -432,6 +438,21 @@ def test_existing_src_does_not_import_quick_live() -> None:
             assert text.count("start_quick_monitor()") == 1, path
             assert "quick_live.repo" not in text, path
             assert "quick_live.ledger" not in text, path
+            continue
+        if path == root / "jarvise_web" / "quick_watchdog.py":
+            assert text.count("jarvise_assist.quick_live") == len(_WATCHDOG_IMPORTS), path
+            for line in _WATCHDOG_IMPORTS:
+                assert line in text, path
+            for banned in (
+                "quick_live.transport",
+                "quick_live.client",
+                "quick_live.ledger",
+                "quick_live.execute",
+                "quick_live.repo",
+                "signed_read",
+                "deliver_signed",
+            ):
+                assert banned not in text, path
             continue
         if path in sweep_imports:
             assert text.count("jarvise_assist.quick_live") == _quick_live_refs(path.name), path

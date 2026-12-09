@@ -20,7 +20,6 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from jarvise_assist.quick_live.settings_inert import inert_int, parse_stored_inert
-from jarvise_assist.quick_live.transport import open_telegram_client
 from jarvise_notify.telegram import send_message
 
 logger = logging.getLogger(__name__)
@@ -365,6 +364,10 @@ def _send_plain(text: str, timeout_s: float = 3) -> int | None:
     chat = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
     if not token or not chat:
         return None
+    # Imported here so a DB-only caller of this module does not load the
+    # Quick HTTP transport until a plain Telegram send actually needs it.
+    from jarvise_assist.quick_live.transport import open_telegram_client
+
     with open_telegram_client(timeout_s) as client:
         return send_message(text, client=client)
 
@@ -414,7 +417,14 @@ def _claim(
     repeat_ms: int,
     *,
     once: bool = False,
+    claim_lease_ms: int | None = None,
 ) -> bool:
+    """Claim ``key`` until ``claim_lease_ms`` elapses.
+
+    Callers that omit ``claim_lease_ms`` keep the guard's lease, which is
+    ``repeat_ms``. A shorter lease does not change that default.
+    """
+    lease_ms = repeat_ms if claim_lease_ms is None else claim_lease_ms
     sent_clause = (
         "assist_quick_alert_state.last_sent_ms IS NULL"
         if once
@@ -423,7 +433,7 @@ def _claim(
                 OR (? - assist_quick_alert_state.last_sent_ms) >= ?
               )"""
     )
-    params: tuple[object, ...] = (key, now_ms, kind, now_ms, repeat_ms)
+    params: tuple[object, ...] = (key, now_ms, kind, now_ms, lease_ms)
     if not once:
         params = params + (now_ms, repeat_ms)
     cursor = conn.execute(
@@ -446,21 +456,55 @@ def _claim(
     return cursor.rowcount == 1
 
 
-def _release(conn: sqlite3.Connection, key: str) -> None:
-    conn.execute(
-        "UPDATE assist_quick_alert_state SET claim_ms=NULL WHERE alert_key=?",
-        (key,),
-    )
+def _release(conn: sqlite3.Connection, key: str, *, claim_ms: int | None = None) -> None:
+    """Drop a claim. With ``claim_ms``, only that claim token is released.
+
+    Omitting ``claim_ms`` is the guard's unconditional release.
+    """
+    if claim_ms is None:
+        conn.execute(
+            "UPDATE assist_quick_alert_state SET claim_ms=NULL WHERE alert_key=?",
+            (key,),
+        )
+    else:
+        conn.execute(
+            """
+            UPDATE assist_quick_alert_state
+            SET claim_ms=NULL
+            WHERE alert_key=? AND claim_ms=?
+            """,
+            (key, claim_ms),
+        )
     conn.commit()
 
 
-def _mark_sent(conn: sqlite3.Connection, key: str, now_ms: int) -> None:
-    conn.execute(
-        """
-        UPDATE assist_quick_alert_state
-        SET claim_ms=NULL, last_sent_ms=?
-        WHERE alert_key=?
-        """,
-        (now_ms, key),
-    )
+def _mark_sent(
+    conn: sqlite3.Connection,
+    key: str,
+    now_ms: int,
+    *,
+    claim_ms: int | None = None,
+) -> None:
+    """Record a send. With ``claim_ms``, a newer claim is left untouched.
+
+    Omitting ``claim_ms`` is the guard's unconditional mark.
+    """
+    if claim_ms is None:
+        conn.execute(
+            """
+            UPDATE assist_quick_alert_state
+            SET claim_ms=NULL, last_sent_ms=?
+            WHERE alert_key=?
+            """,
+            (now_ms, key),
+        )
+    else:
+        conn.execute(
+            """
+            UPDATE assist_quick_alert_state
+            SET claim_ms=NULL, last_sent_ms=?
+            WHERE alert_key=? AND claim_ms=?
+            """,
+            (now_ms, key, claim_ms),
+        )
     conn.commit()

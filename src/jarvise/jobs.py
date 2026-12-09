@@ -18,6 +18,7 @@ from typing import Any, TextIO
 from urllib.parse import parse_qs
 
 from jarvise.charts import export_candle_graphs
+from jarvise.digest_slot import evaluate_digest_slot
 from jarvise.disk import disk_edge_alerted, disk_free
 from jarvise.ops_watch import (
     digest_edge_alerted,
@@ -69,6 +70,7 @@ from jarvise_paper.risk_monitor import run_risk_monitor as paper_risk_monitor
 from jarvise_paper.shadow_veto import digest_dir, run_shadow
 from jarvise_risk import kill_switch_state
 from jarvise_trade import live_risk_tick, live_trading_enabled, reconcile_live_orders
+from jarvise_web.quick_watchdog import publish_guard_gauges, read_guard_health
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +198,35 @@ def _analytics_db_path() -> Path:
     if raw:
         return Path(raw)
     return Path(__file__).resolve().parents[2] / "data" / "analytics" / "jarvise.db"
+
+
+_QUICK_HEALTH_WARNED = False
+
+
+def _quick_guard_health_body(now_ms: int) -> dict[str, Any]:
+    """Coarse guard fields. A read failure leaves the probe at 200.
+
+    The warning is once per failure streak. ``read_guard_health`` keeps the
+    database wait inside one second and usually returns the fallback itself.
+    """
+    global _QUICK_HEALTH_WARNED
+    body: dict[str, Any] = {
+        "ok": True,
+        "paper_only": True,
+        "quick_guard_ok": False,
+        "quick_guard_last_ok_age_s": None,
+    }
+    try:
+        snap = read_guard_health(_analytics_db_path(), now_ms)
+    except Exception as exc:
+        if not _QUICK_HEALTH_WARNED:
+            logger.warning("quick guard health failed: %s", type(exc).__name__)
+            _QUICK_HEALTH_WARNED = True
+        return body
+    _QUICK_HEALTH_WARNED = False
+    body["quick_guard_ok"] = snap.ok
+    body["quick_guard_last_ok_age_s"] = snap.last_ok_age_s
+    return body
 
 
 def htf_symbol_stats(symbols: str, timeframe: str) -> list[tuple[int, int]]:
@@ -872,6 +903,17 @@ def run_ingest_health() -> tuple[int, dict[str, Any]]:
     return 0, payload
 
 
+def run_digest_slot_check() -> tuple[int, dict[str, Any]]:
+    """Missed OpenClaw digest check plus one Redis claim. Ignores the kill switch.
+
+    Same posture as ingest health: this does not ingest, enqueue, or place orders,
+    and a missed digest should still be visible while the switch is engaged.
+    HTTP 200 carries ``fire: false`` when the check refuses, including when Redis
+    is down, so n8n can branch on the body instead of treating fail-closed as an error.
+    """
+    return 0, evaluate_digest_slot()
+
+
 def run_paper_auto_decide() -> tuple[int, dict[str, Any]]:
     """Second-layer Claude review of pending paper candidates. Paper only; flag default off.
 
@@ -1080,6 +1122,7 @@ ROUTES = {
     ("POST", "/jobs/paper-expire"): "paper_expire",
     ("POST", "/jobs/paper-pending-digest"): "paper_pending_digest",
     ("POST", "/jobs/ingest-health"): "ingest_health",
+    ("POST", "/jobs/digest-slot-check"): "digest_slot_check",
     ("POST", "/jobs/paper-auto-decide"): "paper_auto_decide",
     ("POST", "/jobs/live-reconcile"): "live_reconcile",
     ("POST", "/jobs/risk-monitor"): "risk_monitor",
@@ -1125,11 +1168,16 @@ class JobHandler(BaseHTTPRequestHandler):
             self._send(401, {"ok": False, "error": "unauthorized"})
             return
         if action == "health":
-            self._send(200, {"ok": True, "paper_only": True})
+            now_ms = int(time.time() * 1000)
+            self._send(200, _quick_guard_health_body(now_ms))
             return
         if action == "metrics":
             ks = kill_switch_state(strict=False)
             set_gauge("jarvise_kill_switch", 1.0 if ks.get("engaged") else 0.0)
+            try:
+                publish_guard_gauges(_analytics_db_path())
+            except Exception as exc:
+                logger.warning("quick guard metrics failed: %s", type(exc).__name__)
             metrics_body = render_prometheus()
             self._send_text(200, metrics_body)
             return
@@ -1149,6 +1197,7 @@ class JobHandler(BaseHTTPRequestHandler):
             "paper_expire": run_paper_expire,
             "paper_pending_digest": run_paper_pending_digest,
             "ingest_health": run_ingest_health,
+            "digest_slot_check": run_digest_slot_check,
             "paper_auto_decide": run_paper_auto_decide,
             "live_reconcile": run_live_reconcile,
             "risk_monitor": run_risk_monitor,
