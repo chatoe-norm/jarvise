@@ -23,12 +23,21 @@ further in the future than ``max(threshold, 60 s)`` is stale. Jobs
 Recovery does not delete ``last_sent_ms``. The next alert waits for
 ``quick_alert_repeat_min``. The claim itself uses a short lease
 (``quick_alert_send_timeout_s`` plus 2 s) so a crash between claim and send
-can retry. If Telegram accepts the send and the sent-mark fails, a duplicate
-can arrive after that lease. That is the duplicate window.
+can retry. The Telegram call uses that same timeout, and each claim reads
+the clock immediately before the insert, so the lease covers the in-flight
+send. If Telegram accepts the send and the sent-mark fails, this process
+retries only the mark. Another process can still send once the lease
+expires. That is the duplicate window.
 
 Rate alerts follow the same scope. Scope ``armed`` pages only while the armed
 state is non-empty or indeterminate. A 418 ban and a 429 cooldown are
-separate keys per venue.
+separate keys per venue. An active ban suppresses that venue's cooldown
+page. A later 418 still uses the ban key.
+
+A failed heartbeat read is not a missing row. When the read fails and a
+trade is armed, the armed lookup is indeterminate, or the scope is
+``always``, the thread pages on its own heartbeat-unreadable key. A missing
+row stays silent in scope ``armed``.
 """
 
 from __future__ import annotations
@@ -44,6 +53,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
+import httpx
+
 from jarvise_assist.quick_live.alerts import _claim, _mark_sent, _release, alert_key
 from jarvise_assist.quick_live.settings_inert import inert_int, inert_text, parse_stored_inert
 from jarvise_notify.telegram import notify_configured, send_message
@@ -53,10 +64,14 @@ logger = logging.getLogger(__name__)
 
 GUARD_KIND = "guard_down"
 GUARD_KEY = alert_key(GUARD_KIND, "-", "-", 0)
+HEARTBEAT_KIND = "heartbeat_unreadable"
+HEARTBEAT_KEY = alert_key(HEARTBEAT_KIND, "-", "-", 0)
 _MS = 1000
 _SKEW_FLOOR_MS = 60_000
 _CLAIM_MARGIN_S = 2
 _HEALTH_TIMEOUT_S = 1.0
+_CRASH_WAIT_CAP_S = 30.0
+_MARK_RETRY_CAP = 5
 _QUICK_MODE_LABELS = ("off", "dryrun", "testnet", "live")
 _GUARD_MODE_LABELS = ("off", "alert", "on")
 _STREAKS: set[str] = set()
@@ -89,12 +104,23 @@ class _Armed:
     indeterminate: bool
 
 
+@dataclass
+class _PendingMark:
+    claim_ms: int
+    accepted_ms: int
+    tries: int
+
+
+_PENDING_MARKS: dict[str, _PendingMark] = {}
+
+
 def reset_watchdog_state() -> None:
     """Drop process memory. Tests call this between cases."""
     global _CURRENT, _LAST_SCOPE
     _CURRENT = None
     _LAST_SCOPE = None
     _STREAKS.clear()
+    _PENDING_MARKS.clear()
 
 
 def _warn_once(token: str, message: str, *args: object) -> None:
@@ -145,13 +171,16 @@ def _wall_ms() -> int:
     return int(time.time() * _MS)
 
 
-def _default_send(text: str) -> int | None:
+def _default_send(text: str, timeout_s: float | None = None) -> int | None:
+    """Send with the watchdog timeout so the claim lease covers the call."""
     if not notify_configured():
         _warn_once("telegram-unset", "quick watchdog telegram unset")
         return None
     _clear_streak("telegram-unset")
+    limit = inert_int("quick_alert_send_timeout_s") if timeout_s is None else timeout_s
     try:
-        return send_message(text)
+        with httpx.Client(timeout=float(limit)) as client:
+            return send_message(text, client=client)
     except Exception as exc:
         _warn_once("telegram-fail", "quick watchdog telegram failed: %s", type(exc).__name__)
         return None
@@ -229,10 +258,6 @@ def _repeat_ms(conn: sqlite3.Connection) -> int:
     return _stored_int(conn, "quick_alert_repeat_min") * 60_000
 
 
-def _lease_ms(conn: sqlite3.Connection) -> int:
-    return (_stored_int(conn, "quick_alert_send_timeout_s") + _CLAIM_MARGIN_S) * _MS
-
-
 def _default_threshold_ms() -> int:
     return inert_int("quick_hb_miss_mult") * inert_int("quick_guard_interval_s") * _MS
 
@@ -267,6 +292,19 @@ def _armed_state(conn: sqlite3.Connection, now_ms: int) -> _Armed:
     for row in rows:
         venue = str(row["venue"])
         account = str(row["account_fp"])
+        try:
+            stamps = conn.execute(
+                """
+                SELECT DISTINCT symbol FROM assist_quick_identity
+                WHERE venue=? AND account_fp=? AND symbol IS NOT NULL
+                """,
+                (venue, account),
+            ).fetchall()
+        except sqlite3.Error:
+            failed = True
+            continue
+        if not any(str(item["symbol"]).strip() for item in stamps if item["symbol"] is not None):
+            continue
         try:
             try:
                 names = armed_rows(conn, venue, account, now_ms=now_ms)
@@ -324,6 +362,14 @@ def _guard_action(
     return None
 
 
+def _unreadable_action(scope: str, armed: _Armed) -> _Action | None:
+    """Page when the heartbeat cannot be read. A missing row does not come here."""
+    if scope != "always" and not armed.symbols and not armed.indeterminate:
+        return None
+    who = " ".join(armed.symbols) if armed.symbols else "Quick"
+    return _Action(HEARTBEAT_KEY, HEARTBEAT_KIND, f"🚨 อ่าน heartbeat ของ guard ไม่ได้ {who}")
+
+
 def _rate_text(venue: str, kind: str) -> str:
     if kind == "rate_ban":
         return f"🚨 Quick ถูกจำกัดเรต {venue} 418 ban"
@@ -352,11 +398,12 @@ def _rate_actions(
     actions: list[_Action] = []
     for row in rows:
         venue = str(row["venue"])
-        if int(row["banned"] or 0) == 1:
+        banned = int(row["banned"] or 0) == 1
+        if banned:
             actions.append(
                 _Action(alert_key("rate_ban", venue, "-", 0), "rate_ban", _rate_text(venue, "rate_ban"))
             )
-        if int(row["cooling"] or 0) == 1:
+        elif int(row["cooling"] or 0) == 1:
             actions.append(
                 _Action(
                     alert_key("rate_cooldown", venue, "-", 0),
@@ -367,11 +414,12 @@ def _rate_actions(
     return actions
 
 
-def _plan(conn: sqlite3.Connection, now_ms: int) -> tuple[list[_Action], int, int]:
+def _plan(conn: sqlite3.Connection, now_ms: int) -> tuple[list[_Action], int, int, int, int]:
     """Guard and rate are planned apart. A failure of one keeps the other.
 
     Settings that cannot be read fall back to the registry, except scope,
     which keeps the last valid value (``armed`` until one has been read).
+    The last value is the Telegram timeout in seconds.
     """
     try:
         scope = _scope(conn)
@@ -389,33 +437,34 @@ def _plan(conn: sqlite3.Connection, now_ms: int) -> tuple[list[_Action], int, in
         _warn_once("settings:repeat", "quick watchdog setting failed: %s", type(exc).__name__)
         repeat_ms = inert_int("quick_alert_repeat_min") * 60_000
     try:
-        lease_ms = _lease_ms(conn)
+        timeout_s = _stored_int(conn, "quick_alert_send_timeout_s")
+        lease_ms = (timeout_s + _CLAIM_MARGIN_S) * _MS
     except sqlite3.Error as exc:
         _warn_once("settings:lease", "quick watchdog setting failed: %s", type(exc).__name__)
-        lease_ms = (inert_int("quick_alert_send_timeout_s") + _CLAIM_MARGIN_S) * _MS
+        timeout_s = inert_int("quick_alert_send_timeout_s")
+        lease_ms = (timeout_s + _CLAIM_MARGIN_S) * _MS
     try:
         armed = _armed_state(conn, now_ms)
     except sqlite3.Error:
         _warn_once("armed", "quick watchdog armed failed")
         armed = _Armed((), True)
     actions: list[_Action] = []
-    read_failed = False
     try:
         guard = _guard_action(conn, now_ms, scope, threshold, armed)
-    except sqlite3.Error as exc:
-        read_failed = True
-        _warn_once("db-read", "quick watchdog database failed: %s", type(exc).__name__)
-        guard = None
+    except Exception as exc:
+        _warn_once("guard-read", "quick watchdog guard read failed: %s", type(exc).__name__)
+        guard = _unreadable_action(scope, armed)
+    else:
+        _clear_streak("guard-read")
     if guard is not None:
         actions.append(guard)
     try:
         actions.extend(_rate_actions(conn, now_ms, scope, armed))
-    except sqlite3.Error as exc:
-        read_failed = True
-        _warn_once("db-read", "quick watchdog database failed: %s", type(exc).__name__)
-    if not read_failed:
-        _clear_streak("db-read")
-    return actions, repeat_ms, lease_ms
+    except Exception as exc:
+        _warn_once("rate-read", "quick watchdog rate read failed: %s", type(exc).__name__)
+    else:
+        _clear_streak("rate-read")
+    return actions, repeat_ms, lease_ms, _skew_ms(threshold), timeout_s
 
 
 def _release_quiet(conn: sqlite3.Connection, key: str, claim_ms: int) -> None:
@@ -425,26 +474,127 @@ def _release_quiet(conn: sqlite3.Connection, key: str, claim_ms: int) -> None:
         _warn_once("release", "quick watchdog release failed: %s", type(exc).__name__)
 
 
+def _future_stamp(raw: object, limit: int) -> bool:
+    if raw is None:
+        return False
+    if isinstance(raw, bool):
+        return True
+    if isinstance(raw, int):
+        return raw > limit
+    if isinstance(raw, str):
+        try:
+            return int(raw) > limit
+        except ValueError:
+            return True
+    return True
+
+
+def _normalize_future_dedup(
+    conn: sqlite3.Connection,
+    keys: list[str],
+    now_ms: int,
+    skew_ms: int,
+) -> None:
+    """Clear future claim or sent stamps on this watchdog's keys only.
+
+    A stamp inside the skew stays. Guard rows are not in ``keys``.
+    """
+    limit = now_ms + skew_ms
+    for key in keys:
+        row = conn.execute(
+            "SELECT claim_ms, last_sent_ms FROM assist_quick_alert_state WHERE alert_key=?",
+            (key,),
+        ).fetchone()
+        if row is None:
+            continue
+        clear_claim = _future_stamp(row["claim_ms"], limit)
+        clear_sent = _future_stamp(row["last_sent_ms"], limit)
+        if not clear_claim and not clear_sent:
+            continue
+        conn.execute(
+            """
+            UPDATE assist_quick_alert_state
+            SET claim_ms=CASE WHEN ?=1 THEN NULL ELSE claim_ms END,
+                last_sent_ms=CASE WHEN ?=1 THEN NULL ELSE last_sent_ms END
+            WHERE alert_key=?
+            """,
+            (1 if clear_claim else 0, 1 if clear_sent else 0, key),
+        )
+    conn.commit()
+
+
+def _retry_pending_marks(conn: sqlite3.Connection) -> set[str]:
+    """Retry a mark that already reached Telegram. Those keys are not sent again."""
+    blocked: set[str] = set()
+    for key, pending in list(_PENDING_MARKS.items()):
+        if pending.tries >= _MARK_RETRY_CAP:
+            _PENDING_MARKS.pop(key, None)
+            _warn_once("mark-give-up", "quick watchdog mark gave up")
+            continue
+        blocked.add(key)
+        try:
+            _mark_sent(conn, key, pending.accepted_ms, claim_ms=pending.claim_ms)
+        except sqlite3.Error as exc:
+            pending.tries += 1
+            if pending.tries >= _MARK_RETRY_CAP:
+                _PENDING_MARKS.pop(key, None)
+                _warn_once("mark-give-up", "quick watchdog mark gave up")
+            else:
+                _warn_once("mark", "quick watchdog mark failed: %s", type(exc).__name__)
+            continue
+        row = conn.execute(
+            "SELECT last_sent_ms FROM assist_quick_alert_state WHERE alert_key=?",
+            (key,),
+        ).fetchone()
+        _PENDING_MARKS.pop(key, None)
+        blocked.discard(key)
+        if row is not None and row["last_sent_ms"] is not None:
+            _clear_streak("mark")
+    return blocked
+
+
+def _bind_send(send: SendFn, timeout_s: int) -> SendFn:
+    if send is not _default_send:
+        return send
+
+    def bound(text: str) -> int | None:
+        return _default_send(text, timeout_s=timeout_s)
+
+    return bound
+
+
 def _apply(
     conn: sqlite3.Connection,
     actions: list[_Action],
     now_ms: int,
     repeat_ms: int,
     lease_ms: int,
+    skew_ms: int,
     send: SendFn,
+    clock: ClockFn,
+    *,
+    default_sender: bool,
 ) -> int:
     """Send only after a claim. Release that same claim token on a soft fail.
 
-    A failed sent-mark leaves the claim. The short lease, not
-    ``quick_alert_repeat_min``, is what lets the next poll try again, so a
-    send Telegram already accepted can be delivered twice inside that lease.
+    ``claim_ms`` is a fresh clock read immediately before the claim. The
+    sent-mark and the release both pass that token, so a newer claim is left
+    alone. A failed sent-mark is retried without another Telegram call.
     """
+    try:
+        _normalize_future_dedup(conn, [action.key for action in actions], now_ms, skew_ms)
+    except sqlite3.Error as exc:
+        _warn_once("normalize", "quick watchdog normalize failed: %s", type(exc).__name__)
+    blocked = _retry_pending_marks(conn)
     sent = 0
     for action in actions:
+        if action.key in blocked or action.key in _PENDING_MARKS:
+            continue
+        claim_ms = clock()
         if not _claim(
             conn,
             action.key,
-            now_ms,
+            claim_ms,
             action.kind,
             repeat_ms,
             claim_lease_ms=lease_ms,
@@ -454,16 +604,18 @@ def _apply(
             message_id = send(action.text)
         except Exception as exc:
             _warn_once("telegram-fail", "quick watchdog telegram failed: %s", type(exc).__name__)
-            _release_quiet(conn, action.key, now_ms)
+            _release_quiet(conn, action.key, claim_ms)
             continue
         if message_id is None:
-            if send is not _default_send:
+            if not default_sender:
                 _warn_once("telegram-soft", "quick watchdog telegram soft-fail")
-            _release_quiet(conn, action.key, now_ms)
+            _release_quiet(conn, action.key, claim_ms)
             continue
+        accepted_ms = clock()
         try:
-            _mark_sent(conn, action.key, now_ms, claim_ms=now_ms)
+            _mark_sent(conn, action.key, accepted_ms, claim_ms=claim_ms)
         except sqlite3.Error as exc:
+            _PENDING_MARKS[action.key] = _PendingMark(claim_ms, accepted_ms, 1)
             _warn_once("mark", "quick watchdog mark failed: %s", type(exc).__name__)
             continue
         _clear_streak("mark")
@@ -471,16 +623,23 @@ def _apply(
     return sent
 
 
-def poll_once(path: Path, *, now_ms: int, send: SendFn | None = None) -> int:
+def poll_once(
+    path: Path,
+    *,
+    now_ms: int,
+    send: SendFn | None = None,
+    clock: ClockFn | None = None,
+) -> int:
     """One pass. Returns how many Telegram sends were accepted."""
     sender = _default_send if send is None else send
+    ticker = clock if clock is not None else (lambda: now_ms)
     try:
-        return _poll_body(path, now_ms, sender)
+        return _poll_body(path, now_ms, sender, ticker)
     finally:
         set_gauge("jarvise_quick_watchdog_last_poll_ms", float(now_ms))
 
 
-def _poll_body(path: Path, now_ms: int, sender: SendFn) -> int:
+def _poll_body(path: Path, now_ms: int, sender: SendFn, clock: ClockFn) -> int:
     try:
         ro = open_readonly(path)
     except sqlite3.Error as exc:
@@ -489,7 +648,7 @@ def _poll_body(path: Path, now_ms: int, sender: SendFn) -> int:
     _clear_streak("db-open")
     try:
         busy_ms = _stored_int(ro, "quick_db_busy_ms")
-        actions, repeat_ms, lease_ms = _plan(ro, now_ms)
+        actions, repeat_ms, lease_ms, skew_ms, timeout_s = _plan(ro, now_ms)
     finally:
         ro.close()
     if not actions:
@@ -500,7 +659,17 @@ def _poll_body(path: Path, now_ms: int, sender: SendFn) -> int:
         _warn_once("db-write", "quick watchdog database failed: %s", type(exc).__name__)
         return 0
     try:
-        return _apply(writer, actions, now_ms, repeat_ms, lease_ms, sender)
+        return _apply(
+            writer,
+            actions,
+            now_ms,
+            repeat_ms,
+            lease_ms,
+            skew_ms,
+            _bind_send(sender, timeout_s),
+            clock,
+            default_sender=sender is _default_send,
+        )
     except Exception as exc:
         _warn_once("db-write", "quick watchdog claim failed: %s", type(exc).__name__)
         return 0
@@ -687,7 +856,8 @@ class QuickWatchdog:
                 if self._poll is not None:
                     self._poll()
                 else:
-                    poll_once(self.db_path, now_ms=self._clock(), send=self._send)
+                    now_ms = self._clock()
+                    poll_once(self.db_path, now_ms=now_ms, send=self._send, clock=self._clock)
                 crashes = 0
                 delay = self._poll_s()
             except Exception as exc:
@@ -701,6 +871,8 @@ class QuickWatchdog:
                 floor = self._fallback_s()
                 if delay < floor:
                     delay = floor
+                if delay > _CRASH_WAIT_CAP_S:
+                    delay = _CRASH_WAIT_CAP_S
             try:
                 if self._wait(delay):
                     return
@@ -722,21 +894,22 @@ def start_quick_watchdog(
 ) -> QuickWatchdog | None:
     """Start the daemon. Under pytest this returns without starting a thread.
 
-    A second call returns the live thread. ``Thread.start`` failures are
-    logged and return ``None`` so importing the web app cannot fail here.
+    A second call returns the live thread. Path resolution, construction,
+    and ``Thread.start`` failures are logged and return ``None``. A later
+    call tries again. Importing the web app cannot fail here.
     """
     global _CURRENT
     if not force and "pytest" in sys.modules:
         return None
     if _CURRENT is not None and _CURRENT.thread is not None and _CURRENT.thread.is_alive():
         return _CURRENT
-    dog = QuickWatchdog(
-        default_db_path() if db_path is None else db_path,
-        clock=_wall_ms if clock is None else clock,
-        wait=wait,
-        send=_default_send if send is None else send,
-    )
     try:
+        dog = QuickWatchdog(
+            default_db_path() if db_path is None else db_path,
+            clock=_wall_ms if clock is None else clock,
+            wait=wait,
+            send=_default_send if send is None else send,
+        )
         dog.start()
     except Exception as exc:
         logger.error("quick watchdog start failed: %s", type(exc).__name__)
