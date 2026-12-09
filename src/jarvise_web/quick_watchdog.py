@@ -32,7 +32,9 @@ lease is the sum of those phases plus 2 s. The claim timestamp is read
 after the write lock is taken. If Telegram accepts the send and the
 sent-mark fails, this process retries the mark on later polls, including
 polls with nothing to send, and remembers the accepted time until the
-repeat window ends. Another process can still send once the lease expires.
+repeat window ends. A stamp ahead of this poll's clock is clamped to
+that clock, and a negative age drops it, so a backward step does not
+extend the window. Another process can still send once the lease expires.
 That is the duplicate window.
 
 A dedup stamp further ahead than that lease is cleared on this watchdog's
@@ -556,10 +558,20 @@ def _plan(conn: sqlite3.Connection, now_ms: int) -> tuple[list[_Action], int, in
     return actions, repeat_ms, lease_ms, _skew_ms(threshold), timeout_s
 
 
+def _rollback_writer(conn: sqlite3.Connection) -> None:
+    """End a failed write so the next key can ``BEGIN``."""
+    try:
+        if conn.in_transaction:
+            conn.rollback()
+    except sqlite3.Error:
+        pass
+
+
 def _release_quiet(conn: sqlite3.Connection, key: str, claim_ms: int) -> None:
     try:
         _release(conn, key, claim_ms=claim_ms)
     except sqlite3.Error as exc:
+        _rollback_writer(conn)
         _warn_once("release", "quick watchdog release failed: %s", type(exc).__name__)
 
 
@@ -629,11 +641,20 @@ def _give_up_mark(key: str, accepted_ms: int) -> None:
 
 
 def _accepted_blocks(key: str, now_ms: int, repeat_ms: int) -> bool:
-    """True while an accepted send is still inside the repeat window."""
+    """True while an accepted send is still inside the repeat window.
+
+    Zero tolerance: a stamp ahead of ``now_ms`` is clamped to this poll, so
+    suppression ends at most one repeat window after the clamp. A negative
+    age at the expiry check drops the stamp.
+    """
     accepted = _ACCEPTED_AT.get(key)
     if accepted is None:
         return False
-    if now_ms - accepted >= repeat_ms:
+    if accepted > now_ms:
+        _ACCEPTED_AT[key] = now_ms
+        accepted = now_ms
+    elapsed = now_ms - accepted
+    if elapsed < 0 or elapsed >= repeat_ms:
         _ACCEPTED_AT.pop(key, None)
         return False
     return True
@@ -650,6 +671,7 @@ def _retry_pending_marks(conn: sqlite3.Connection) -> set[str]:
         try:
             _mark_sent(conn, key, pending.accepted_ms, claim_ms=pending.claim_ms)
         except sqlite3.Error as exc:
+            _rollback_writer(conn)
             pending.tries += 1
             if pending.tries >= _MARK_RETRY_CAP:
                 _give_up_mark(key, pending.accepted_ms)
@@ -662,7 +684,12 @@ def _retry_pending_marks(conn: sqlite3.Connection) -> set[str]:
         ).fetchone()
         _PENDING_MARKS.pop(key, None)
         blocked.discard(key)
-        if row is not None and row["last_sent_ms"] is not None:
+        stamp = None if row is None else row["last_sent_ms"]
+        try:
+            ours = stamp is not None and int(stamp) == pending.accepted_ms
+        except (TypeError, ValueError):
+            ours = False
+        if ours:
             _ACCEPTED_AT.pop(key, None)
             _clear_streak("mark")
         else:
@@ -691,11 +718,13 @@ def _claim_after_lock(
     """Take the write lock, then read the clock, then claim.
 
     Time spent waiting for the lock is not part of the lease. ``None`` means
-    the claim was not taken.
+    the claim was not taken. A transaction left by an earlier failure is
+    rolled back before ``BEGIN IMMEDIATE``.
     """
-    conn.execute("BEGIN IMMEDIATE")
-    claim_ms = clock()
+    _rollback_writer(conn)
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        claim_ms = clock()
         taken = _claim(
             conn,
             key,
@@ -705,10 +734,7 @@ def _claim_after_lock(
             claim_lease_ms=lease_ms,
         )
     except sqlite3.Error:
-        try:
-            conn.rollback()
-        except sqlite3.Error:
-            pass
+        _rollback_writer(conn)
         raise
     if not taken:
         return None
@@ -737,6 +763,7 @@ def _apply(
     try:
         _normalize_future_dedup(conn, [action.key for action in actions], now_ms, lease_ms)
     except sqlite3.Error as exc:
+        _rollback_writer(conn)
         _warn_once("normalize", "quick watchdog normalize failed: %s", type(exc).__name__)
     blocked = _retry_pending_marks(conn)
     sent = 0
@@ -755,6 +782,7 @@ def _apply(
                 lease_ms,
             )
         except sqlite3.Error as exc:
+            _rollback_writer(conn)
             _warn_once("db-write", "quick watchdog claim failed: %s", type(exc).__name__)
             continue
         if claim_ms is None:
@@ -774,6 +802,7 @@ def _apply(
         try:
             _mark_sent(conn, action.key, accepted_ms, claim_ms=claim_ms)
         except sqlite3.Error as exc:
+            _rollback_writer(conn)
             _PENDING_MARKS[action.key] = _PendingMark(claim_ms, accepted_ms, 1)
             _warn_once("mark", "quick watchdog mark failed: %s", type(exc).__name__)
             continue
@@ -1115,8 +1144,19 @@ def _schedule_start_retry_locked(
         previous.cancel()
     try:
         timer.start()
-    except Exception as exc:
-        logger.error("quick watchdog start failed: %s", type(exc).__name__)
+    except Exception:
+        if _START_TIMER is timer:
+            _START_TIMER = None
+        try:
+            timer.cancel()
+        except Exception:
+            pass
+        if _START_ATTEMPTS > 0:
+            _START_ATTEMPTS -= 1
+        if not _START_GAVE_UP:
+            _START_GAVE_UP = True
+            logger.critical("quick watchdog start gave up")
+        return
 
 
 def _start_locked(
@@ -1173,7 +1213,9 @@ def start_quick_watchdog(
     A second call returns the live thread. Path resolution, construction,
     and ``Thread.start`` failures are logged and return ``None``. A daemon
     timer retries with backoff from 5 s, doubling up to 60 s, for 10
-    attempts, then logs once at CRITICAL. A successful start cancels a
+    attempts, then logs once at CRITICAL. If ``Timer.start`` itself fails,
+    that same line is logged once, the unstarted timer is dropped, and the
+    attempt counter is not left mid-retry. A successful start cancels a
     pending retry. Importing the web app cannot fail here.
     """
     if not force and "pytest" in sys.modules:

@@ -1703,6 +1703,10 @@ def test_claim_clock_is_read_after_the_write_lock(tmp_path: Path, monkeypatch: p
         def close(self) -> None:
             self._inner.close()
 
+        @property
+        def in_transaction(self) -> bool:
+            return self._inner.in_transaction
+
     real_open = watchdog_mod._open_writer
 
     def open_writer(db_path: Path, busy_ms: int) -> _Writer:
@@ -1979,6 +1983,191 @@ def test_start_gives_up_after_the_cap(
     assert len(critical) == 1
     assert "gave up" in critical[0].message
     assert not any(not item.cancelled and not item.fired for item in _FakeTimer.pending)
+
+
+def test_timer_start_failure_gives_up_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``Timer.start`` cannot create a thread. One CRITICAL, then stop."""
+    path, conn, _fp = _prepare(tmp_path, "timer-start.db", armed=False)
+    conn.close()
+    _FakeTimer.pending.clear()
+
+    class _BoomTimer(_FakeTimer):
+        def start(self) -> None:
+            raise RuntimeError("cannot create a thread")
+
+    monkeypatch.setattr(watchdog_mod.threading, "Timer", _BoomTimer)
+    real = threading.Thread.start
+
+    def start(self: threading.Thread) -> None:
+        if getattr(self, "name", "") == "quick-watchdog":
+            raise RuntimeError("thread limit")
+        real(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    caplog.set_level(logging.CRITICAL, logger="jarvise_web.quick_watchdog")
+    assert (
+        start_quick_watchdog(
+            force=True,
+            db_path=path,
+            clock=lambda: NOW,
+            wait=lambda _seconds: True,
+            send=lambda _text: 1,
+        )
+        is None
+    )
+    critical = [rec.message for rec in caplog.records if rec.levelno >= logging.CRITICAL]
+    assert critical == ["quick watchdog start gave up"]
+    assert len(_FakeTimer.pending) == 1
+    assert watchdog_mod._START_TIMER is None
+    assert watchdog_mod._START_GAVE_UP is True
+    assert watchdog_mod._START_ATTEMPTS == 0
+
+
+def test_backward_clock_does_not_extend_accepted_suppression(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rollback must not add itself to the repeat window."""
+    path, conn, _fp = _prepare(tmp_path, "clock-back.db", armed=True)
+    _beat(conn, NOW - 35_001)
+    conn.close()
+    window = 5 * 60_000
+    sends = {"n": 0}
+
+    def broken(*_args: object, **_kwargs: object) -> None:
+        raise sqlite3.OperationalError("disk")
+
+    def send(_text: str) -> int:
+        sends["n"] += 1
+        return 1
+
+    monkeypatch.setattr(watchdog_mod, "_mark_sent", broken)
+    lease = _lease_ms(3)
+    for step in range(6):
+        _sent(path, NOW + step * lease, send=send)
+    assert sends["n"] == 1
+    accepted = watchdog_mod._ACCEPTED_AT[GUARD_KEY]
+    rolled = accepted - 120_000
+    assert _sent(path, rolled, send=send) == []
+    assert sends["n"] == 1
+    assert _sent(path, rolled + window - 1, send=send) == []
+    assert sends["n"] == 1
+    _sent(path, rolled + window, send=send)
+    assert sends["n"] == 2
+
+
+def test_failed_commit_does_not_skip_the_next_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A busy commit on the first key leaves the writer in a transaction."""
+    path, conn, _fp = _prepare(tmp_path, "busy-commit.db", armed=True)
+    _beat(conn, NOW)
+    _rate(conn, ban_until=NOW + 60_000, cooldown_until=NOW + 60_000)
+    _rate_upsert(conn, "live", ban_until=None, cooldown_until=NOW + 60_000, scope_id="edge-live")
+    conn.close()
+    real_open = watchdog_mod._open_writer
+    state = {"arm": False, "failed": 0}
+
+    class _BusyWriter:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, params: object = ()) -> sqlite3.Cursor:
+            return self._inner.execute(sql, params)
+
+        def commit(self) -> None:
+            if state["arm"]:
+                state["arm"] = False
+                state["failed"] += 1
+                raise sqlite3.OperationalError("database is locked")
+            self._inner.commit()
+
+        def rollback(self) -> None:
+            self._inner.rollback()
+
+        def close(self) -> None:
+            self._inner.close()
+
+        @property
+        def in_transaction(self) -> bool:
+            return self._inner.in_transaction
+
+    def open_writer(db_path: Path, busy_ms: int) -> _BusyWriter:
+        return _BusyWriter(real_open(db_path, busy_ms))
+
+    texts: list[str] = []
+
+    def send(text: str) -> int:
+        texts.append(text)
+        if len(texts) == 1:
+            state["arm"] = True
+        return 1
+
+    monkeypatch.setattr(watchdog_mod, "_open_writer", open_writer)
+    poll_once(path, now_ms=NOW, send=send)
+    assert state["failed"] == 1
+    assert any("418 ban" in text for text in texts)
+    assert any("cooldown/429" in text for text in texts)
+
+    writer = real_open(path, 1_000)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        assert writer.in_transaction
+        claim_ms = watchdog_mod._claim_after_lock(
+            writer,
+            lambda: NOW + 1,
+            GUARD_KEY,
+            GUARD_KIND,
+            300_000,
+            _lease_ms(3),
+        )
+        assert claim_ms == NOW + 1
+    finally:
+        if writer.in_transaction:
+            writer.rollback()
+        writer.close()
+
+
+def test_other_tokens_sent_stamp_does_not_drop_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A different claim's ``last_sent_ms`` is not this send's persist."""
+    path, conn, _fp = _prepare(tmp_path, "token-mismatch.db", armed=True)
+    _beat(conn, NOW - 35_001)
+    _repeat(conn, 5)
+    conn.close()
+    real = watchdog_mod._mark_sent
+    calls = {"n": 0}
+
+    def flaky(*args: object, **kwargs: object) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise sqlite3.OperationalError("disk")
+        real(*args, **kwargs)  # type: ignore[arg-type]
+
+    sends = {"n": 0}
+
+    def send(_text: str) -> int:
+        sends["n"] += 1
+        return 1
+
+    monkeypatch.setattr(watchdog_mod, "_mark_sent", flaky)
+    assert len(_sent(path, NOW, send=send)) == 1
+    assert sends["n"] == 1
+    lease = _lease_ms(3)
+    foreign = sqlite3.connect(path)
+    foreign.execute(
+        """
+        UPDATE assist_quick_alert_state
+        SET claim_ms=?, last_sent_ms=?
+        WHERE alert_key=?
+        """,
+        (NOW - lease - 1, NOW - 10 * 60_000, GUARD_KEY),
+    )
+    foreign.commit()
+    foreign.close()
+    assert _sent(path, NOW + 1_000, send=send) == []
+    assert sends["n"] == 1
+    assert watchdog_mod._ACCEPTED_AT.get(GUARD_KEY) == NOW
 
 
 def test_runbook_rows_are_present() -> None:
