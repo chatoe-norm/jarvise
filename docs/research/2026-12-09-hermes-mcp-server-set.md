@@ -47,10 +47,10 @@ The tool set has no account, position, order, approval, kill-switch, or assist d
 
 Data path:
 
-- A jobs endpoint `POST /jobs/context-snapshot` (n8n, every 15 minutes) uses the SQLite online-backup API to copy only the needed tables into `data/hermes-context/context.db.tmp`, then fsyncs and renames atomically. The server opens the file with `mode=ro&immutable=1` and reopens it when the mtime changes. If the snapshot is older than 45 minutes, every result has `stale=true`.
+- A jobs endpoint `POST /jobs/context-snapshot` (n8n, every 15 minutes) streams allowlisted columns and the latest rows per key into `data/hermes-context/context.db.tmp` inside one read transaction, then fsyncs and renames atomically. It does not load the ledger into memory. The server opens the file with `mode=ro&immutable=1` and reopens it when the mtime changes. If the snapshot is older than 45 minutes, every result has `stale=true`.
 - `doctrine_search` stays unregistered until Qdrant JWT is on. There is no `rag_ro` network. The checklist for turning the tool back on, including re-adding `rag_ro`, is in `docs/ops/hermes-stage-a.md`.
 - Hermes reaches the server on a new internal network `hermes_tools` (`internal: true`, IPv6 off) that has only `hermes` and `jarvise-context-mcp` as members. Bearer token `JARVISE_CONTEXT_MCP_TOKEN` (owner sets it in `.env`). No host port is published.
-- Bounds: 768m, 0.5 CPU, 128 pids, read-only root filesystem, `no-new-privileges`, no secrets except the two tokens.
+- Bounds: 768m, 0.5 CPU, 128 pids, read-only root filesystem, `no-new-privileges`, no secrets except the context bearer. `QDRANT_READ_ONLY_API_KEY` is reserved and not forwarded.
 - Hermes config: add the server under the pinned image's MCP-client key, with a tool include-list, and add its toolset to `platform_toolsets.api_server` next to `web`. Verify the key names against the v0.23.4 `DEFAULT_CONFIG`, as was done for the other keys.
 
 ### Phase 2: external research, through egress (owner approves each host)

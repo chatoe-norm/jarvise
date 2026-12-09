@@ -1,7 +1,8 @@
-"""Allowlisted context snapshot: online backup, null sizes, atomic rename."""
+"""Allowlisted context snapshot: streamed columns, bounded rows, atomic rename."""
 
 from __future__ import annotations
 
+import inspect
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -9,7 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from jarvise.context_snapshot import write_context_snapshot
+import jarvise.context_snapshot as snapshot_mod
+from jarvise.context_snapshot import COLUMN_ALLOWLIST, HISTORY_ROWS, write_context_snapshot
 from jarvise.jobs import run_context_snapshot
 
 
@@ -75,9 +77,13 @@ def _source(path: Path, *, stamp: int = 1_700_000_000_000) -> None:
     conn.close()
 
 
-def test_snapshot_copies_allowlist_and_nulls_sizes(tmp_path: Path) -> None:
+def test_snapshot_copies_allowlisted_columns_only(tmp_path: Path) -> None:
     src = tmp_path / "jarvise.db"
     _source(src)
+    live = sqlite3.connect(src)
+    live.execute("INSERT INTO paper_orders VALUES (?, 3)", ("NOT-IN-SNAPSHOT-" + ("Z" * 50_000),))
+    live.commit()
+    live.close()
     dest = tmp_path / "hermes-context"
     result = write_context_snapshot(
         source=src, dest_dir=dest, now_ms=1_700_000_100_000, universe_id="paper_core"
@@ -86,24 +92,102 @@ def test_snapshot_copies_allowlist_and_nulls_sizes(tmp_path: Path) -> None:
     final = dest / "context.db"
     assert final.is_file()
     assert not (dest / "context.db.tmp").exists()
+    assert not (dest / "context.db-wal").exists()
     assert stat_mode(final) == 0o644
+    raw = final.read_bytes()
+    assert b"NOT-IN-SNAPSHOT-" not in raw
+    assert b"SENTINEL-ORDER-77" not in raw
+    assert b"do not copy" not in raw
     copied = sqlite3.connect(final)
     names = {row[0] for row in copied.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert "paper_orders" not in names
     assert "context_meta" in names
-    size = copied.execute(
-        "SELECT size_pct_equity, invalidation_price, thesis FROM analysis_output"
-    ).fetchone()
-    assert size == (None, None, None)
+    for table, columns in COLUMN_ALLOWLIST.items():
+        found = [row[1] for row in copied.execute(f"PRAGMA table_info({table})")]
+        assert found == list(columns)
+    regime = copied.execute("SELECT regime_state, action FROM analysis_output").fetchone()
+    assert regime == ("trend_up", "FLAT")
     meta = dict(copied.execute("SELECT key, value FROM context_meta"))
     assert meta["snapshot_ts_ms"] == "1700000100000"
     assert meta["schema_version"] == "v1"
     assert meta["universe_id"] == "paper_core"
     copied.close()
     live = sqlite3.connect(src)
-    kept = live.execute("SELECT size_pct_equity FROM analysis_output").fetchone()
-    assert kept == (0.424242,)
+    kept = live.execute("SELECT size_pct_equity, thesis FROM analysis_output").fetchone()
+    assert kept == (0.424242, "do not copy")
     live.close()
+
+
+def test_snapshot_keeps_latest_rows_and_skips_a_full_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = tmp_path / "jarvise.db"
+    _source(src, stamp=1_000)
+    live = sqlite3.connect(src)
+    for index in range(HISTORY_ROWS + 4):
+        live.execute(
+            "INSERT INTO market_technicals VALUES ('BTCUSDT', ?, '4h', 1, 2, 0.5, 1.5, 10, 1, 50, 1, 2)",
+            (2_000 + index,),
+        )
+    live.execute(
+        "INSERT INTO market_technicals VALUES ('BTCUSDT', 50, '1h', 1, 2, 0.5, 1.5, 10, 1, 50, 1, 2)"
+    )
+    live.execute(
+        "INSERT INTO market_technicals VALUES ('ETHUSDT', 80, '4h', 1, 2, 0.5, 1.5, 10, 1, 50, 1, 2)"
+    )
+    now = 5_000
+    for index in range(HISTORY_ROWS):
+        live.execute(
+            "INSERT INTO derivatives_analytics VALUES ('BTC', ?, ?, 0.2, 9)",
+            (now + 10 + index, now),
+        )
+    for index in range(HISTORY_ROWS + 2):
+        live.execute(
+            "INSERT INTO macro_onchain_sentiment VALUES (?, 1, 2, 3)",
+            (100 + index,),
+        )
+    live.execute(
+        "INSERT INTO universe_membership VALUES ('FUTURE', ?, NULL)",
+        (now + 1,),
+    )
+    live.commit()
+    live.close()
+
+    real_connect = sqlite3.connect
+
+    def guard(database: str, *args: object, **kwargs: object) -> sqlite3.Connection:
+        assert database != ":memory:"
+        assert "mode=memory" not in str(database)
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", guard)
+    module_source = inspect.getsource(snapshot_mod)
+    assert ".backup(" not in module_source
+    assert ":memory:" not in module_source
+    dest = tmp_path / "bounded"
+    result = write_context_snapshot(source=src, dest_dir=dest, now_ms=now)
+    assert result["ok"] is True
+    seen = sqlite3.connect(dest / "context.db")
+    btc_4h = seen.execute(
+        "SELECT timestamp FROM market_technicals WHERE symbol='BTCUSDT' AND timeframe='4h' ORDER BY timestamp"
+    ).fetchall()
+    assert len(btc_4h) == HISTORY_ROWS
+    assert btc_4h[0][0] == 2_000 + 4
+    assert btc_4h[-1][0] == 2_000 + HISTORY_ROWS + 3
+    assert seen.execute(
+        "SELECT timestamp FROM market_technicals WHERE symbol='BTCUSDT' AND timeframe='1h'"
+    ).fetchone() == (50,)
+    assert seen.execute("SELECT timestamp FROM market_technicals WHERE symbol='ETHUSDT'").fetchone() == (80,)
+    deriv = seen.execute("SELECT timestamp FROM derivatives_analytics ORDER BY timestamp").fetchall()
+    assert deriv == [(1_000,)]
+    macros = seen.execute("SELECT timestamp FROM macro_onchain_sentiment ORDER BY timestamp").fetchall()
+    assert len(macros) == HISTORY_ROWS
+    assert macros[0][0] == 103
+    assert macros[-1][0] == 1_000
+    symbols = {row[0] for row in seen.execute("SELECT symbol FROM universe_membership")}
+    assert "FUTURE" not in symbols
+    assert "BTCUSDT" in symbols
+    seen.close()
 
 
 def test_failed_rename_leaves_the_previous_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

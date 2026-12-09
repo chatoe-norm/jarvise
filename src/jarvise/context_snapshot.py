@@ -1,9 +1,11 @@
 """Allowlisted SQLite snapshot for the Hermes context server.
 
-The online backup API takes a consistent copy of the live ledger into memory.
-Only the tables the context tools read are written to ``context.db.tmp``,
-fsynced, and renamed onto ``context.db``. The live file is opened read-only
-and is never written.
+The live ledger is opened read-only. One ``BEGIN`` keeps a consistent read
+snapshot. Each allowlisted table is created on ``context.db.tmp`` (a file on
+disk, not memory) with an explicit column list. Rows stream with
+``fetchmany`` straight into that file. Only the latest ``HISTORY_ROWS`` per
+natural key are kept. The temp file is fsynced and renamed onto ``context.db``.
+The live file is never written, and ``Connection.backup`` is not used.
 """
 
 from __future__ import annotations
@@ -12,30 +14,98 @@ import os
 import re
 import sqlite3
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-SNAPSHOT_TABLES: tuple[str, ...] = (
-    "universe_membership",
-    "market_technicals",
-    "analysis_output",
-    "derivatives_analytics",
-    "macro_onchain_sentiment",
-    "order_book_microstructure",
-)
-
-# Columns the context tools must not be able to read back out of the snapshot.
-_NULL_COLUMNS: dict[str, tuple[str, ...]] = {
-    "analysis_output": ("size_pct_equity", "invalidation_price", "thesis"),
-}
+# Tools read one latest row. Eight keeps a short history without the rest of the ledger.
+HISTORY_ROWS = 8
+_BATCH = 256
 
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_TYPE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+
+
+@dataclass(frozen=True)
+class _TableSpec:
+    name: str
+    columns: tuple[str, ...]
+    partition: tuple[str, ...]
+    order: tuple[str, ...]
+    # When set, keep rows at or before the snapshot clock. That matches the tools
+    # that filter on snapshot time (universe membership and derivatives).
+    stamp_column: str | None = None
+
+
+_TABLES: tuple[_TableSpec, ...] = (
+    _TableSpec(
+        "universe_membership",
+        ("symbol", "listed_at", "delisted_at"),
+        ("symbol",),
+        ("listed_at",),
+        "listed_at",
+    ),
+    _TableSpec(
+        "market_technicals",
+        (
+            "symbol",
+            "timestamp",
+            "timeframe",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "atr_14",
+            "rsi_14",
+            "ema_20",
+            "ema_200",
+        ),
+        ("symbol", "timeframe"),
+        ("timestamp",),
+    ),
+    _TableSpec(
+        "analysis_output",
+        ("symbol", "timestamp", "timeframe", "regime_state", "action", "confidence_score"),
+        ("symbol", "timeframe"),
+        ("timestamp",),
+    ),
+    _TableSpec(
+        "derivatives_analytics",
+        ("symbol", "timestamp", "ingested_at", "funding_rate", "open_interest_usd"),
+        ("symbol",),
+        ("timestamp", "ingested_at"),
+        "timestamp",
+    ),
+    _TableSpec(
+        "macro_onchain_sentiment",
+        ("timestamp", "btc_dominance_pct", "global_market_cap_usd", "fear_greed_index"),
+        (),
+        ("timestamp",),
+    ),
+    _TableSpec(
+        "order_book_microstructure",
+        ("symbol", "timestamp", "bid_ask_spread", "bid_depth_usd", "ask_depth_usd"),
+        ("symbol",),
+        ("timestamp",),
+    ),
+)
+
+SNAPSHOT_TABLES: tuple[str, ...] = tuple(spec.name for spec in _TABLES)
+COLUMN_ALLOWLIST: dict[str, tuple[str, ...]] = {spec.name: spec.columns for spec in _TABLES}
 
 
 def _quote(name: str) -> str:
     if not _IDENT.fullmatch(name):
         raise ValueError("bad_identifier")
     return f'"{name}"'
+
+
+def _type_name(raw: str) -> str:
+    token = raw.split()[0] if raw else ""
+    if _TYPE.fullmatch(token):
+        return token
+    return "BLOB"
 
 
 def default_source() -> Path:
@@ -66,40 +136,77 @@ def _fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
-def _copy_allowlisted(mem: sqlite3.Connection, slim: sqlite3.Connection) -> list[str]:
-    present = {
-        str(row[0])
-        for row in mem.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-        )
-    }
-    copied: list[str] = []
-    for name in SNAPSHOT_TABLES:
-        if name not in present:
-            continue
-        ddl_row = mem.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
-            (name,),
-        ).fetchone()
-        if ddl_row is None or not ddl_row[0]:
-            continue
-        slim.execute(str(ddl_row[0]))
-        columns = [str(row[1]) for row in mem.execute(f"PRAGMA table_info({_quote(name)})")]
-        if not columns or any(not _IDENT.fullmatch(column) for column in columns):
-            raise ValueError("bad_identifier")
-        quoted = ", ".join(_quote(column) for column in columns)
-        rows = mem.execute(f"SELECT {quoted} FROM {_quote(name)}").fetchall()
-        if rows:
-            placeholders = ", ".join("?" for _ in columns)
-            slim.executemany(
-                f"INSERT INTO {_quote(name)} ({quoted}) VALUES ({placeholders})",
-                rows,
-            )
-        for column in _NULL_COLUMNS.get(name, ()):
-            if column in columns:
-                slim.execute(f"UPDATE {_quote(name)} SET {_quote(column)}=NULL")
-        copied.append(name)
-    return copied
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (name,),
+    ).fetchone()
+    return row is not None
+
+
+def _column_types(conn: sqlite3.Connection, name: str) -> dict[str, str]:
+    types: dict[str, str] = {}
+    for row in conn.execute(f"PRAGMA table_info({_quote(name)})"):
+        types[str(row[1])] = _type_name(str(row[2] or ""))
+    return types
+
+
+def _ranked_sql(spec: _TableSpec, columns: list[str]) -> str:
+    quoted = ", ".join(_quote(column) for column in columns)
+    partition = ""
+    if spec.partition:
+        partition = "PARTITION BY " + ", ".join(_quote(column) for column in spec.partition)
+    order = "ORDER BY " + ", ".join(f"{_quote(column)} DESC" for column in spec.order)
+    where = ""
+    if spec.stamp_column:
+        where = f"WHERE {_quote(spec.stamp_column)} <= ?"
+    return (
+        f"SELECT {quoted} FROM ("
+        f"SELECT {quoted}, ROW_NUMBER() OVER ({partition} {order}) AS _rn "
+        f"FROM {_quote(spec.name)} {where}"
+        f") WHERE _rn <= ?"
+    )
+
+
+def _copy_table(
+    src: sqlite3.Connection,
+    dest: sqlite3.Connection,
+    spec: _TableSpec,
+    stamp: int,
+) -> bool:
+    if not _table_exists(src, spec.name):
+        return False
+    types = _column_types(src, spec.name)
+    required = set(spec.partition) | set(spec.order)
+    if spec.stamp_column:
+        required.add(spec.stamp_column)
+    if not required <= set(types):
+        return False
+    columns = [column for column in spec.columns if column in types]
+    if not columns:
+        return False
+    defs = ", ".join(f"{_quote(column)} {types[column]}" for column in columns)
+    dest.execute(f"CREATE TABLE {_quote(spec.name)} ({defs})")
+    params: tuple[int, ...] = (stamp, HISTORY_ROWS) if spec.stamp_column else (HISTORY_ROWS,)
+    cursor = src.execute(_ranked_sql(spec, columns), params)
+    quoted = ", ".join(_quote(column) for column in columns)
+    placeholders = ", ".join("?" for _ in columns)
+    insert = f"INSERT INTO {_quote(spec.name)} ({quoted}) VALUES ({placeholders})"
+    while True:
+        batch = cursor.fetchmany(_BATCH)
+        if not batch:
+            break
+        dest.executemany(insert, batch)
+    return True
+
+
+def _rollback(conn: sqlite3.Connection | None) -> None:
+    if conn is None:
+        return
+    try:
+        conn.execute("ROLLBACK")
+    except sqlite3.Error:
+        pass
 
 
 def write_context_snapshot(
@@ -129,15 +236,26 @@ def write_context_snapshot(
     if tmp.exists():
         tmp.unlink()
 
-    src = sqlite3.connect(f"file:{src_path.resolve().as_posix()}?mode=ro", uri=True)
-    mem = sqlite3.connect(":memory:")
-    slim = sqlite3.connect(":memory:")
+    src: sqlite3.Connection | None = None
+    dest: sqlite3.Connection | None = None
+    copied: list[str] = []
     try:
+        src = sqlite3.connect(
+            f"file:{src_path.resolve().as_posix()}?mode=ro",
+            uri=True,
+            isolation_level=None,
+        )
         src.execute("PRAGMA query_only=ON")
-        src.backup(mem)
-        copied = _copy_allowlisted(mem, slim)
-        slim.execute("CREATE TABLE context_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        slim.executemany(
+        src.execute("BEGIN")
+        src.execute("SELECT 1")
+        dest = sqlite3.connect(tmp)
+        dest.execute("PRAGMA journal_mode=DELETE").fetchone()
+        dest.execute("PRAGMA synchronous=FULL")
+        for spec in _TABLES:
+            if _copy_table(src, dest, spec, stamp):
+                copied.append(spec.name)
+        dest.execute("CREATE TABLE context_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        dest.executemany(
             "INSERT INTO context_meta (key, value) VALUES (?, ?)",
             (
                 ("snapshot_ts_ms", str(stamp)),
@@ -146,21 +264,20 @@ def write_context_snapshot(
                 ("schema_version", "v1"),
             ),
         )
-        slim.commit()
-        out = sqlite3.connect(tmp)
-        try:
-            slim.backup(out)
-            out.commit()
-        finally:
-            out.close()
+        dest.commit()
     except sqlite3.Error:
+        if dest is not None:
+            dest.close()
+            dest = None
         if tmp.exists():
             tmp.unlink()
         return {"ok": False, "error": "sqlite_error", "paper_only": True}
     finally:
-        src.close()
-        mem.close()
-        slim.close()
+        _rollback(src)
+        if src is not None:
+            src.close()
+        if dest is not None:
+            dest.close()
 
     _fsync_file(tmp)
     os.replace(tmp, final)
