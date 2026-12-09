@@ -87,6 +87,8 @@ JARVISE_HERMES_SMOKE=1 \
 
 The host directory `data/hermes/pilot-digests` is already mounted at `/data/hermes/pilot-digests`. After the smoke, unset `HERMES_INGEST_DIGEST_DIR` (or set it back to `/data/hermes/digests`), set `JARVISE_HERMES_SMOKE=0`, and recreate `hermes-ingest` again before the next real slot. Do not point smoke at `data/hermes/digests`. Image pins in the table above are unchanged by this override.
 
+Smoke mode writes admission state to its own directory. Compose sets `JARVISE_HERMES_SMOKE_STATE_DIR=/data/hermes/adapter-smoke` and mounts `./data/hermes/adapter-smoke` there. That path is separate from `JARVISE_HERMES_STATE_DIR` (`/data/hermes/adapter`). A smoke request for a slot without the `smoke-` prefix is refused with HTTP 400. A normal adapter (`JARVISE_HERMES_SMOKE` unset or `0`) still refuses a `smoke-` slot. The digest directory rule is unchanged: smoke still refuses unless that directory's final name is `pilot-digests`.
+
 ## Resource bounds
 
 | Service | mem | cpus | pids |
@@ -138,10 +140,25 @@ Owner steps after this branch is on `main`. Agents do not edit VPS `.env` and do
 
 1. In `/opt/jarvise/.env`, set `JARVISE_DIGEST_PRODUCER=hermes`. Confirm `JARVISE_HERMES_API_KEY`, `JARVISE_HERMES_INGEST_TOKEN`, `JARVISE_HERMES_OPENROUTER_KEY`, `HERMES_PROVIDER`, and `HERMES_MODEL` are set. `JARVISE_HERMES_OPENROUTER_KEY` does not fall back to `OPENROUTER_API_KEY`. Unset `JARVISE_DIGEST_PRODUCER` also means Hermes. A leftover value `openclaw` is treated as unknown: staleness still alerts, and the backfill slot-check does not fire.
 2. `mkdir -p /opt/jarvise/data/hermes/digests`. Owner is `JARVISE_UID` (the adapter uid, default 1000), not `HERMES_UID`. Deploy's chown does this on the next run; creating it first lets the adapter write before that. Do not delete `data/openclaw`.
-3. Optional: copy historical digest files from `data/openclaw/workspace-ingest/digests/` into `data/hermes/digests/`. Code does not copy them. Copy files only (`YYYY-MM-DD-00.md` and `YYYY-MM-DD-12.md`). Do not copy `data/hermes/gateway/.env` or gateway secrets. Preserve mtimes and skip files that are already in the destination: `rsync -a --ignore-existing data/openclaw/workspace-ingest/digests/ data/hermes/digests/`. A plain `cp` resets mtimes. Freshness alerts and shadow-veto selection both read those mtimes, so a reset makes an old digest look newly written. `--ignore-existing` leaves a file that is already in `data/hermes/digests` untouched.
+3. Optional: copy historical digest files from `data/openclaw/workspace-ingest/digests/` into `data/hermes/digests/`. Code does not copy them. Copy only regular files whose names are exactly `YYYY-MM-DD-00.md` or `YYYY-MM-DD-12.md`. Do not copy `data/hermes/gateway/.env` or gateway secrets. `-type f` selects regular files, so a symlink is not copied. `cp -p` keeps the source mtime and `cp -n` leaves a destination file that already exists untouched. Freshness alerts and shadow-veto selection both read those mtimes, so a reset makes an old digest look newly written. Afterwards those files are owned by `JARVISE_UID`:`JARVISE_GID` (default `1000:1000`). `chown` does not change mtimes.
+
+```bash
+cd /opt/jarvise
+SRC=data/openclaw/workspace-ingest/digests
+DST=data/hermes/digests
+mkdir -p "$DST"
+find "$SRC" -maxdepth 1 -type f \
+  \( -name '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-00.md' \
+     -o -name '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-12.md' \) \
+  -exec cp -p -n {} "$DST"/ \;
+find "$DST" -maxdepth 1 -type f \
+  \( -name '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-00.md' \
+     -o -name '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-12.md' \) \
+  -exec chown "${JARVISE_UID:-1000}:${JARVISE_GID:-1000}" {} +
+```
 4. From `/opt/jarvise`, with the prod overlay, rebuild and recreate by name: `hermes-egress`, then `hermes`, then `hermes-ingest`, then `hermes-dashboard-proxy` if that proxy is already in use. Then recreate `jobs` so it picks up the read-only mounts `./data/hermes/digests:/digests:ro` and `./data/hermes/digests:/app/data/hermes/digests:ro`. GitHub Deploy does not start the `hermes` profile.
 5. In the n8n UI, deactivate `jrvsNewsIngest0719` and `jrvsNewsBackfill0720`. Those workflow files are deleted from git.
-6. Render both Hermes workflows with `infra/docker/render-n8n-hermes-ingest.sh` (needs `JARVISE_HERMES_INGEST_TOKEN` and `JARVISE_JOBS_TOKEN` in the environment). Import with the printed `docker exec -i jarvise-n8n-1 sh -c 'umask 077; d=$(mktemp -d); ...'` lines. The container temp directory is private to that command and is removed after import. Do not `docker cp` a root `0600` file. CLI import deactivates and does not activate. Delete the host render directory.
+6. Render both Hermes workflows with `infra/docker/render-n8n-hermes-ingest.sh` (needs `JARVISE_HERMES_INGEST_TOKEN` and `JARVISE_JOBS_TOKEN` in the environment). Import with the printed `docker exec -i jarvise-n8n-1 sh -c 'umask 077; d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; ...'` lines. The trap removes the container temp directory when the command exits, and the exit status is the import's status. Activate in the n8n UI only after that command exits 0. Do not `docker cp` a root `0600` file. CLI import deactivates and does not activate. Delete the host render directory.
 7. After the owner's OK, activate `jrvsHermesIngest0719` (07:00 and 19:00 Asia/Bangkok) and `jrvsHermesBackfill0720` (07:20 and 19:20) in the n8n UI. Do not `publish:workflow` from the render script.
 8. Verify the first slot: `hermes-ingest` logs show one admitted slot, `data/hermes/digests` has the UTC filename (`-00.md` for 07:00, `-12.md` for 19:00), and a second call for the same slot is a replay. `POST /jobs/digest-slot-check` returns `slot_label` (`YYYY-MM-DDTHH`) and `file`. A missing digest directory is stale, not a 500.
 
@@ -761,4 +778,4 @@ Compose cannot start OpenClaw. Rollback is:
 
 ## Deploy ownership note
 
-`vps-deploy.sh` chowns all of `data/` except `data/hermes` to `JARVISE_UID`, then chowns `data/hermes/adapter`, `data/hermes/pilot-digests`, and `data/hermes/digests` to `JARVISE_UID`. It chowns **only** `data/hermes/gateway` to `HERMES_UID` (10000). `chown` does not change mtimes. It does not delete `data/openclaw`. GitHub Deploy still omits `--profile hermes`.
+`vps-deploy.sh` chowns all of `data/` except `data/hermes` to `JARVISE_UID`, then chowns `data/hermes/adapter`, `data/hermes/adapter-smoke`, `data/hermes/pilot-digests`, and `data/hermes/digests` to `JARVISE_UID`. It chowns **only** `data/hermes/gateway` to `HERMES_UID` (10000). `chown` does not change mtimes. It does not delete `data/openclaw`. GitHub Deploy still omits `--profile hermes`.

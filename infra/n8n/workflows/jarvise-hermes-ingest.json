@@ -60,10 +60,8 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [460, 0],
-      "retryOnFail": true,
-      "maxTries": 1,
-      "waitBetweenTries": 5000,
-      "notes": "POST /ingest. Timeout 660000 ms is the 600 s adapter deadline plus stop and readback. maxTries is 1 so this run finishes before the 07:20 backfill. The backfill workflow is the retry. Render with infra/docker/render-n8n-hermes-ingest.sh. A replay of a published slot is not a second file."
+      "retryOnFail": false,
+      "notes": "POST /ingest. Timeout 660000 ms is the 600 s adapter deadline plus stop and readback. retryOnFail is false: n8n 2.40 runs at least two attempts when retries are on, and two 660 s attempts miss the 20 minute gap before the 07:20 backfill. The backfill workflow is the retry. Render with infra/docker/render-n8n-hermes-ingest.sh. A replay of a published slot is not a second file."
     }
   ],
   "connections": {

@@ -10,6 +10,7 @@ cd "$ROOT"
 PROJECT="jarvise-hermes-iso-$$"
 GATEWAY_DATA="${ROOT}/tmp-hermes-iso/gateway"
 ADAPTER_DATA="${ROOT}/tmp-hermes-iso/adapter"
+SMOKE_DATA="${ROOT}/tmp-hermes-iso/adapter-smoke"
 PILOT_DATA="${ROOT}/tmp-hermes-iso/pilot"
 DIGEST_DATA="${ROOT}/tmp-hermes-iso/digests"
 ENV_FILE="${ROOT}/tmp-hermes-iso/.env"
@@ -20,7 +21,7 @@ cleanup() {
 trap cleanup EXIT
 
 rm -rf "${ROOT}/tmp-hermes-iso"
-mkdir -p "${GATEWAY_DATA}" "${ADAPTER_DATA}" "${PILOT_DATA}" "${DIGEST_DATA}"
+mkdir -p "${GATEWAY_DATA}" "${ADAPTER_DATA}" "${SMOKE_DATA}" "${PILOT_DATA}" "${DIGEST_DATA}"
 
 # Synthetic secrets — never production values.
 cat >"${ENV_FILE}" <<'EOF'
@@ -49,6 +50,7 @@ services:
   hermes-ingest:
     volumes:
       - ${ADAPTER_DATA}:/data/hermes/adapter
+      - ${SMOKE_DATA}:/data/hermes/adapter-smoke
       - ${DIGEST_DATA}:/data/hermes/digests
       - ${PILOT_DATA}:/data/hermes/pilot-digests
       - ${ROOT}/config/hermes:/config/hermes:ro

@@ -31,9 +31,18 @@ if [[ "$1" == "ps" ]]; then
   exit 0
 fi
 if [[ "$1" == "network" && "$2" == "ls" ]]; then
+  if [[ -f "${FAKE_STATE}/network_ls_fail" ]]; then exit 1; fi
   [[ "$joined" == *"com.docker.compose.project=jarvise"* ]] || exit 0
   [[ "$joined" == *"com.docker.compose.network=openclaw_net"* ]] || exit 0
   if [[ -f "${FAKE_STATE}/network_id" ]]; then cat "${FAKE_STATE}/network_id"; fi
+  exit 0
+fi
+if [[ "$1" == "network" && "$2" == "rm" ]]; then
+  if [[ -f "${FAKE_STATE}/network_rm_fail" ]]; then exit 1; fi
+  exit 0
+fi
+if [[ "$1" == "rm" ]]; then
+  if [[ -f "${FAKE_STATE}/rm_fail" ]]; then exit 1; fi
   exit 0
 fi
 exit 0
@@ -129,3 +138,27 @@ def test_retire_openclaw_is_idempotent_when_absent(tmp_path: Path) -> None:
 def test_retire_openclaw_survives_a_docker_ps_failure(tmp_path: Path) -> None:
     out = _run(tmp_path, {"ps_fail": "1"})
     assert out.returncode == 0, out.stderr
+    assert "::warning::OpenClaw cleanup pending: container lookup failed" in out.stderr
+    assert "network lookup failed" not in out.stderr
+
+
+def test_retire_openclaw_warns_when_removal_fails(tmp_path: Path) -> None:
+    out = _run(
+        tmp_path,
+        {
+            "container_id": "cid-openclaw\n",
+            "network_id": "net-openclaw\n",
+            "rm_fail": "1",
+            "network_rm_fail": "1",
+        },
+    )
+    assert out.returncode == 0, out.stderr
+    assert "::warning::OpenClaw cleanup pending: container removal failed for cid-openclaw" in out.stderr
+    assert "::warning::OpenClaw cleanup pending: network removal failed for net-openclaw" in out.stderr
+
+
+def test_retire_openclaw_warns_when_network_lookup_fails(tmp_path: Path) -> None:
+    out = _run(tmp_path, {"network_ls_fail": "1"})
+    assert out.returncode == 0, out.stderr
+    assert "::warning::OpenClaw cleanup pending: network lookup failed" in out.stderr
+    assert "container lookup failed" not in out.stderr

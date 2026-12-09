@@ -77,7 +77,7 @@ COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.prod.yml)
 "${COMPOSE[@]}" stop jobs web >/dev/null 2>&1 || true
 mkdir -p data/analytics data/nlm data/.cache secrets
 # Do not delete data/openclaw. Host retirement of that tree is a separate owner decision.
-mkdir -p data/hermes/gateway data/hermes/adapter data/hermes/pilot-digests data/hermes/digests
+mkdir -p data/hermes/gateway data/hermes/adapter data/hermes/adapter-smoke data/hermes/pilot-digests data/hermes/digests
 # Exclude data/hermes/gateway from the recursive Jarvise chown so a running Hermes
 # state directory is not briefly owned by JARVISE_UID mid-redeploy (P3-5).
 # Do not stop jobs/web/trading services for this research-only path.
@@ -89,15 +89,15 @@ if command -v find >/dev/null 2>&1; then
   find data/hermes -mindepth 1 -maxdepth 1 ! -name gateway -exec chown -R "$uid:$gid" {} +
 else
   chown -R "$uid:$gid" data/analytics data/nlm data/.cache 2>/dev/null || true
-  chown -R "$uid:$gid" data/hermes/adapter data/hermes/pilot-digests data/hermes/digests
+  chown -R "$uid:$gid" data/hermes/adapter data/hermes/adapter-smoke data/hermes/pilot-digests data/hermes/digests
 fi
 if [[ ! -f data/hermes/gateway/config.yaml ]]; then
   cp config/hermes/config.yaml.template data/hermes/gateway/config.yaml
 fi
 chown -R "$hermes_uid:$hermes_gid" data/hermes/gateway
-# Adapter, smoke pilot dir, and canonical digests stay on JARVISE_UID.
+# Adapter, smoke admission dir, smoke pilot dir, and canonical digests stay on JARVISE_UID.
 # Do not chown data/hermes/gateway here (that tree is HERMES_UID above).
-chown -R "$uid:$gid" data/hermes/adapter data/hermes/pilot-digests data/hermes/digests
+chown -R "$uid:$gid" data/hermes/adapter data/hermes/adapter-smoke data/hermes/pilot-digests data/hermes/digests
 if [[ -n "$(ls -A secrets 2>/dev/null)" ]]; then
   chown -R "$uid:$gid" secrets
   find secrets -type d -exec chmod 0500 {} +
@@ -115,21 +115,32 @@ fi
 # name glob and never another project's container. Do not delete host files.
 retire_openclaw_service() {
   local ids cid
-  ids="$(docker ps -aq \
+  # Failures are warnings. Deploy still returns success. Labels stay project-scoped.
+  if ! ids="$(docker ps -aq \
     --filter label=com.docker.compose.project=jarvise \
-    --filter label=com.docker.compose.service=openclaw 2>/dev/null)" || true
+    --filter label=com.docker.compose.service=openclaw 2>/dev/null)"; then
+    echo "::warning::OpenClaw cleanup pending: container lookup failed" >&2
+    ids=""
+  fi
   while IFS= read -r cid; do
     cid="${cid//$'\r'/}"
     [[ -n "$cid" ]] || continue
-    docker rm -f "$cid" >/dev/null 2>&1 || true
+    if ! docker rm -f "$cid" >/dev/null 2>&1; then
+      echo "::warning::OpenClaw cleanup pending: container removal failed for ${cid}" >&2
+    fi
   done <<< "${ids}"
-  ids="$(docker network ls -q \
+  if ! ids="$(docker network ls -q \
     --filter label=com.docker.compose.project=jarvise \
-    --filter label=com.docker.compose.network=openclaw_net 2>/dev/null)" || true
+    --filter label=com.docker.compose.network=openclaw_net 2>/dev/null)"; then
+    echo "::warning::OpenClaw cleanup pending: network lookup failed" >&2
+    ids=""
+  fi
   while IFS= read -r cid; do
     cid="${cid//$'\r'/}"
     [[ -n "$cid" ]] || continue
-    docker network rm "$cid" >/dev/null 2>&1 || true
+    if ! docker network rm "$cid" >/dev/null 2>&1; then
+      echo "::warning::OpenClaw cleanup pending: network removal failed for ${cid}" >&2
+    fi
   done <<< "${ids}"
   return 0
 }

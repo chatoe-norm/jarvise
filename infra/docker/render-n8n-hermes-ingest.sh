@@ -75,9 +75,9 @@ for name in names:
 PY
 
 echo "CLI import deactivates the workflow and does not activate it."
-echo "Activate in the n8n UI after the owner's OK. Do not publish from this script."
-echo "Import (tokens not printed). Do not copy a root 0600 file into the container (EACCES):"
+echo "Activate in the n8n UI after the owner's OK, and only if the import command exits 0. Do not publish from this script."
+echo "Import (tokens not printed). The exit status is n8n import's status. Do not copy a root 0600 file into the container (EACCES):"
 for name in jarvise-hermes-ingest.json jarvise-hermes-backfill.json; do
-  echo "  docker exec -i jarvise-n8n-1 sh -c 'umask 077; d=\$(mktemp -d); cat > \"\$d/${name}\"; n8n import:workflow --input=\"\$d/${name}\"; rm -rf \"\$d\"' < ${OUT}/${name}"
+  echo "  docker exec -i jarvise-n8n-1 sh -c 'umask 077; d=\$(mktemp -d); trap '\"'\"'rm -rf \"\$d\"'\"'\"' EXIT; cat > \"\$d/${name}\"; n8n import:workflow --input=\"\$d/${name}\"' < ${OUT}/${name}"
 done
 echo "Then: rm -rf $OUT"

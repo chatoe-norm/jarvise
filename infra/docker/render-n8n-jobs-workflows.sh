@@ -66,11 +66,14 @@ echo "Skipped jarvise-live-reconcile.json. Do not import or publish it while liv
 echo "Skipped Hermes digest workflows. Render them only with infra/docker/render-n8n-hermes-ingest.sh."
 echo "CLI import deactivates a workflow and does not activate it. publish:workflow needs a restart, or activate in the n8n UI."
 echo "Import the rendered files, then delete them. Do not copy a root 0600 file into the container (EACCES):"
+echo "Run publish only when the import on that line exits 0. The import exit status is n8n's status."
 while IFS=$'\t' read -r name wid; do
   [[ -z "$name" ]] && continue
-  echo "  docker exec -i jarvise-n8n-1 sh -c 'umask 077; d=\$(mktemp -d); cat > \"\$d/$name\"; n8n import:workflow --input=\"\$d/$name\"; rm -rf \"\$d\"' < $OUT/$name"
+  import_line="  docker exec -i jarvise-n8n-1 sh -c 'umask 077; d=\$(mktemp -d); trap '\"'\"'rm -rf \"\$d\"'\"'\"' EXIT; cat > \"\$d/${name}\"; n8n import:workflow --input=\"\$d/${name}\"' < ${OUT}/${name}"
   if [[ -n "$wid" ]]; then
-    echo "  docker exec jarvise-n8n-1 n8n publish:workflow --id=$wid"
+    echo "${import_line} && docker exec jarvise-n8n-1 n8n publish:workflow --id=$wid"
+  else
+    echo "$import_line"
   fi
 done < "$OUT/manifest.tsv"
-echo "Then: rm -rf $OUT && docker restart jarvise-n8n-1"
+echo "After every import above exits 0: rm -rf $OUT && docker restart jarvise-n8n-1"

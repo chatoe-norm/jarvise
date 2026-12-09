@@ -96,6 +96,10 @@ def test_hermes_image_pin_gateway_run_and_isolation() -> None:
     ingest = _service_block(text, "hermes-ingest")
     assert _networks(ingest) == {"hermes_api", "hermes_ingress"}
     assert "JARVISE_HERMES_DIGEST_DIR=${HERMES_INGEST_DIGEST_DIR:-/data/hermes/digests}" in ingest
+    assert "JARVISE_HERMES_STATE_DIR=/data/hermes/adapter" in ingest
+    assert "JARVISE_HERMES_SMOKE_STATE_DIR=/data/hermes/adapter-smoke" in ingest
+    assert "./data/hermes/adapter:/data/hermes/adapter" in ingest
+    assert "./data/hermes/adapter-smoke:/data/hermes/adapter-smoke" in ingest
     assert "./data/hermes/digests:/data/hermes/digests" in ingest
     assert "pilot-digests" in ingest
     assert "hermes_egress" not in _networks(ingest)

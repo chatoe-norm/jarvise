@@ -841,6 +841,7 @@ services:
       - HERMES_MODEL=${HERMES_MODEL:-}
       - JARVISE_HERMES_DIGEST_DIR=${HERMES_INGEST_DIGEST_DIR:-/data/hermes/digests}
       - JARVISE_HERMES_STATE_DIR=/data/hermes/adapter
+      - JARVISE_HERMES_SMOKE_STATE_DIR=/data/hermes/adapter-smoke
       - JARVISE_HERMES_PROMPT_PATH=/config/hermes/ingest-prompt.md
       - JARVISE_HERMES_SOURCE_POLICY=/config/hermes/source-policy.json
       - JARVISE_HERMES_SMOKE=${JARVISE_HERMES_SMOKE:-0}
@@ -848,6 +849,7 @@ services:
       - HERMES_INGEST_PORT=8092
     volumes:
       - ./data/hermes/adapter:/data/hermes/adapter
+      - ./data/hermes/adapter-smoke:/data/hermes/adapter-smoke
       - ./data/hermes/digests:/data/hermes/digests
       # Smoke only. JARVISE_HERMES_SMOKE=1 still refuses unless the digest dir's
       # final name is pilot-digests. Set HERMES_INGEST_DIGEST_DIR=/data/hermes/pilot-digests

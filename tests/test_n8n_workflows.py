@@ -236,6 +236,16 @@ def _assert_small_retry(node: dict[str, object]) -> None:
     assert isinstance(wait, int) and 0 < wait <= 5000
 
 
+def _n8n_engine_tries(node: dict[str, object]) -> int:
+    """n8n 2.40 runs at least two attempts when retryOnFail is true."""
+    if node.get("retryOnFail") is True:
+        raw = node.get("maxTries")
+        assert isinstance(raw, int) and raw >= 1
+        return max(2, raw)
+    assert node.get("retryOnFail") is False
+    return 1
+
+
 def _assert_placeholder_only(raw: str) -> None:
     assert "sk-" not in raw
     assert "eyJ" not in raw
@@ -262,17 +272,20 @@ def test_hermes_ingest_workflow_is_inactive() -> None:
     assert raw.count("__JARVISE_HERMES_INGEST_TOKEN__") == 1
     _assert_placeholder_only(raw)
     post = next(node for node in workflow["nodes"] if node["name"] == "POST Hermes ingest")
-    _assert_small_retry(post)
+    assert post.get("retryOnFail") is False
+    assert "maxTries" not in post
+    assert "waitBetweenTries" not in post
+    assert _n8n_engine_tries(post) == 1
     assert post["parameters"]["url"] == "http://hermes-ingest:8092/ingest"
     timeout = post["parameters"]["options"]["timeout"]
-    tries = post["maxTries"]
-    wait = post["waitBetweenTries"]
     assert timeout == 660000
-    assert tries == 1
     gap_ms = 20 * 60 * 1000
-    assert timeout * 2 + wait >= gap_ms
-    assert timeout * tries + wait < gap_ms
+    # One attempt fits the 20 minute gap before backfill. The engine floor of
+    # two attempts (max(2, maxTries) when retryOnFail is true) does not.
+    assert timeout * _n8n_engine_tries(post) < gap_ms
+    assert timeout * max(2, 1) + 5000 >= gap_ms
     assert "slot: $json.slot" in post["parameters"]["jsonBody"]
+    assert "maxTries is 1" not in str(post.get("notes"))
 
 
 def test_hermes_backfill_workflow_is_inactive_and_placeholder_only() -> None:
@@ -319,8 +332,17 @@ def test_hermes_backfill_workflow_is_inactive_and_placeholder_only() -> None:
     hook = next(node for node in workflow["nodes"] if node["name"] == "POST Hermes ingest")
     _assert_small_retry(hook)
     assert hook["maxTries"] == 2
+    engine_tries = _n8n_engine_tries(hook)
+    assert engine_tries == max(2, hook["maxTries"])
+    assert _n8n_engine_tries({"retryOnFail": True, "maxTries": 1}) == 2
     assert hook["parameters"]["url"] == "http://hermes-ingest:8092/ingest"
-    assert hook["parameters"]["options"]["timeout"] == 660000
+    timeout = hook["parameters"]["options"]["timeout"]
+    wait = hook["waitBetweenTries"]
+    assert isinstance(wait, int)
+    assert timeout == 660000
+    # 07:20 backfill until the next primary at 19:00 is 11h40m.
+    next_primary_ms = (11 * 60 + 40) * 60 * 1000
+    assert timeout * engine_tries + wait < next_primary_ms
     body = hook["parameters"]["jsonBody"]
     assert isinstance(body, str) and body.startswith("=")
     assert "slot: $json.slot_label" in body
@@ -350,7 +372,34 @@ def test_jobs_render_skips_hermes_digest_workflows() -> None:
     assert "mktemp -d" in script
     assert "cat > /tmp/" not in script
     assert script.index("jarvise-hermes-backfill.json") < script.index('if "jobs:8090" not in raw')
+    assert "trap " in script
+    assert "&& docker exec jarvise-n8n-1 n8n publish:workflow --id=" in script
     assert not (ROOT / "infra" / "docker" / "render-n8n-news-backfill.sh").exists()
+
+
+def test_jobs_render_import_trap_chains_publish(tmp_path: Path) -> None:
+    token = "J" * 24
+    script = ROOT / "infra" / "docker" / "render-n8n-jobs-workflows.sh"
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "TMPDIR": str(tmp_path),
+        "JARVISE_JOBS_TOKEN": token,
+    }
+    proc = subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env, check=False)
+    assert proc.returncode == 0, proc.stderr
+    combined = proc.stdout + proc.stderr
+    assert token not in combined
+    assert "docker cp " not in proc.stdout
+    assert "trap " in proc.stdout
+    assert 'rm -rf "$d"' in proc.stdout
+    assert "&& docker exec jarvise-n8n-1 n8n publish:workflow --id=" in proc.stdout
+    assert "After every import above exits 0:" in proc.stdout
+    rendered = tmp_path / "jarvise-n8n-jobs-rendered"
+    if rendered.is_dir():
+        for child in rendered.iterdir():
+            child.unlink()
+        rendered.rmdir()
 
 
 def _run_hermes_render(tmp_path: Path, extra: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -374,7 +423,9 @@ def test_hermes_render_refuses_without_tokens(tmp_path: Path) -> None:
     assert "docker exec -i jarvise-n8n-1" in script
     assert "umask 077" in script
     assert "mktemp -d" in script
-    assert "rm -rf" in script
+    assert "trap " in script
+    assert 'rm -rf \\"\\$d\\"' in script
+    assert "exits 0" in script
     assert "cat > /tmp/" not in script
     assert "/tmp/${name}" not in script
     assert "does not activate" in script
@@ -422,6 +473,10 @@ def test_hermes_render_replaces_placeholders_without_printing(tmp_path: Path) ->
     assert ingest not in combined
     assert "docker cp " not in proc.stdout
     assert "does not activate" in proc.stdout
+    assert "trap " in proc.stdout
+    assert 'rm -rf "$d"' in proc.stdout
+    assert "exits 0" in proc.stdout
+    assert "publish:workflow" not in proc.stdout
     rendered_dir: Path | None = None
     try:
         line = next(item for item in proc.stdout.splitlines() if item.startswith("rendered "))

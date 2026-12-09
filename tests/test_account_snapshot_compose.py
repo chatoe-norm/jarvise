@@ -47,7 +47,10 @@ _UNCHANGED = (
 # Re-pinned again when JARVISE_HERMES_DIGEST_DIR became
 # ${HERMES_INGEST_DIGEST_DIR:-/data/hermes/digests} so smoke can point at
 # /data/hermes/pilot-digests without changing the default mount.
-_UNCHANGED_SHA = "3978667f7a5f7303ff684cd7ee2c3254113676135b72f1038bc884091e9ed87e"
+# Re-pinned when hermes-ingest gained JARVISE_HERMES_SMOKE_STATE_DIR and the
+# ./data/hermes/adapter-smoke mount, so smoke admission state is not the
+# production adapter directory.
+_UNCHANGED_SHA = "0834b468ad8fa14d8bd5cac622e186038cfccb5dae7aa929d2f1687dfb867843"
 # web and worker environment blocks (including the PR #434 FX env on main). Jobs is allowed to grow for the reader.
 # Jobs environment block on main 2da7575 (PR #441 base), without the reader lines this branch adds.
 _JOBS_BASE_ENV_SHA = "ef42af80c2309161c418cda62edd2a9a2f42a6ce351fda0794b9b671eeb855ad"
