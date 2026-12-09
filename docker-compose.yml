@@ -751,9 +751,14 @@ services:
       - ALL_PROXY=http://hermes-egress:8899
       - NO_PROXY=
       - HTTP_PROXY=
-      # Research MCP. Off removes the managed block. Arena key empty means guest.
-      - HERMES_RESEARCH_MCP=${HERMES_RESEARCH_MCP:-off}
-      - HERMES_ARENA_API_KEY=${JARVISE_HERMES_ARENA_API_KEY:-}
+    # Research MCP names are not interpolated into environment.
+    # Optional .env.mcp (root, mode 600, gitignored by .env.*) loads for this
+    # service only. A missing file has no effect, so the switch stays off.
+    # Hermes also reads $HERMES_HOME/.env (data/hermes/gateway/.env). A non-empty
+    # process value wins; an empty value falls through to that file.
+    env_file:
+      - path: .env.mcp
+        required: false
     volumes:
       - ./data/hermes/gateway:/opt/data
       - ./config/hermes/plugins:/opt/jarvise/hermes-plugins:ro

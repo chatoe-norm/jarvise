@@ -166,6 +166,10 @@ def _prepare(tmp_path: Path, body: bytes = b'model:\n  default: "keep-me"\n') ->
     return home, cfg
 
 
+def _write_dotenv(home: Path, body: str) -> None:
+    (home / ".env").write_text(body, encoding="utf-8")
+
+
 def _on(home: Path, **extra: str) -> subprocess.CompletedProcess[str]:
     payload = {
         "HERMES_RESEARCH_MCP": "on",
@@ -402,6 +406,156 @@ def test_arena_header_only_when_key_is_non_empty(tmp_path: Path) -> None:
     assert SECRET not in DEFINITION.read_text(encoding="utf-8")
 
 
+def test_mode_on_from_home_dotenv(tmp_path: Path) -> None:
+    home, cfg = _prepare(tmp_path)
+    _write_dotenv(home, "HERMES_RESEARCH_MCP=on\n")
+    result = _run(home, HERMES_RESEARCH_MCP_DEFINITION=str(DEFINITION))
+    assert result.returncode == 0
+    assert result.stdout == "[hermes-research-mcp] on: 3 servers\n"
+    assert result.stderr == ""
+    assert "headers:" not in cfg.read_text(encoding="utf-8")
+
+
+def test_process_env_overrides_home_dotenv(tmp_path: Path) -> None:
+    home, cfg = _prepare(tmp_path)
+    original = cfg.read_bytes()
+    _write_dotenv(home, "HERMES_RESEARCH_MCP=on\n")
+    missing = tmp_path / "nope.json"
+    off = _run(
+        home,
+        HERMES_RESEARCH_MCP="off",
+        HERMES_RESEARCH_MCP_DEFINITION=str(missing),
+    )
+    assert off.returncode == 0
+    assert off.stdout == "[hermes-research-mcp] off\n"
+    assert off.stderr == ""
+    assert cfg.read_bytes() == original
+    _write_dotenv(home, "HERMES_RESEARCH_MCP=off\n")
+    on = _on(home)
+    assert on.returncode == 0
+    assert on.stdout == "[hermes-research-mcp] on: 3 servers\n"
+    assert BEGIN.encode("ascii") in cfg.read_bytes()
+
+
+def test_empty_process_env_falls_through_to_home_dotenv(tmp_path: Path) -> None:
+    home, cfg = _prepare(tmp_path)
+    file_secret = "arena-file-secret-9f3a"
+    _write_dotenv(
+        home,
+        f"HERMES_RESEARCH_MCP=on\nHERMES_ARENA_API_KEY={file_secret}\n",
+    )
+    result = _run(
+        home,
+        HERMES_RESEARCH_MCP="",
+        HERMES_ARENA_API_KEY="",
+        HERMES_RESEARCH_MCP_DEFINITION=str(DEFINITION),
+    )
+    assert result.returncode == 0
+    assert result.stdout == "[hermes-research-mcp] on: 3 servers\n"
+    assert file_secret not in result.stdout
+    assert file_secret not in result.stderr
+    raw = cfg.read_bytes()
+    assert file_secret.encode("utf-8") not in raw
+    text = raw.decode("utf-8")
+    assert 'Authorization: "Bearer ${HERMES_ARENA_API_KEY}"' in text
+    assert "headers:" in text
+    blank = _run(
+        home,
+        HERMES_RESEARCH_MCP="  ",
+        HERMES_RESEARCH_MCP_DEFINITION=str(tmp_path / "nope.json"),
+    )
+    assert blank.returncode == 0
+    assert blank.stdout == "[hermes-research-mcp] off: removed\n"
+    assert blank.stderr == ""
+    assert file_secret not in blank.stdout
+    assert file_secret not in blank.stderr
+
+
+def test_dotenv_quotes_comments_and_ignored_lines(tmp_path: Path) -> None:
+    home, cfg = _prepare(tmp_path)
+    file_secret = "arena-file-secret-9f3a"
+    quoted_inside = "arena-quoted-hash-secret-9f3a"
+    other = "other-file-secret-should-not-leak"
+    comment_secret = "comment-secret-should-not-apply"
+    comment_tail = "comment-tail-9f3a"
+    unknown = "not-a-mode-token-9f3a"
+    body = "\n".join(
+        [
+            f"UNRELATED={other}",
+            "this is malformed",
+            "HERMES_RESEARCH_MCP",
+            'HERMES_ARENA_API_KEY="unterminated',
+            f'export HERMES_RESEARCH_MCP="on" # {comment_tail}',
+            "# HERMES_RESEARCH_MCP=off",
+            f"HERMES_ARENA_API_KEY='{file_secret}' # {comment_tail}",
+            'HERMES_ARENA_API_KEY="still-broken',
+            f'HERMES_ARENA_API_KEY="{quoted_inside} # inside"',
+            f"# HERMES_ARENA_API_KEY={comment_secret}",
+            "",
+        ]
+    )
+    _write_dotenv(home, body + "\n")
+    result = _run(home, HERMES_RESEARCH_MCP_DEFINITION=str(DEFINITION))
+    assert result.returncode == 0
+    assert result.stdout == "[hermes-research-mcp] on: 3 servers\n"
+    assert result.stderr == ""
+    raw = cfg.read_bytes()
+    text = raw.decode("utf-8")
+    assert 'Authorization: "Bearer ${HERMES_ARENA_API_KEY}"' in text
+    for secret in (file_secret, quoted_inside, other, comment_secret, comment_tail, unknown):
+        assert secret not in result.stdout
+        assert secret not in result.stderr
+        assert secret.encode("utf-8") not in raw
+    _write_dotenv(home, f"HERMES_RESEARCH_MCP={unknown}\nHERMES_ARENA_API_KEY={file_secret}\n")
+    warned = _run(home, HERMES_RESEARCH_MCP_DEFINITION=str(tmp_path / "nope.json"))
+    assert warned.returncode == 0
+    assert warned.stdout == "[hermes-research-mcp] off: removed\n"
+    assert "treating as off" in warned.stderr
+    assert unknown not in warned.stdout
+    assert unknown not in warned.stderr
+    assert file_secret not in warned.stdout
+    assert file_secret not in warned.stderr
+    assert unknown.encode("utf-8") not in cfg.read_bytes()
+    assert file_secret.encode("utf-8") not in cfg.read_bytes()
+
+
+def test_missing_or_unreadable_home_dotenv_stays_off(tmp_path: Path) -> None:
+    home, cfg = _prepare(tmp_path)
+    original = cfg.read_bytes()
+    missing_defn = str(tmp_path / "nope.json")
+    missing = _run(home, HERMES_RESEARCH_MCP_DEFINITION=missing_defn)
+    assert missing.returncode == 0
+    assert missing.stdout == "[hermes-research-mcp] off\n"
+    assert missing.stderr == ""
+    assert not (home / ".env").exists()
+    assert cfg.read_bytes() == original
+    blocked = home / ".env"
+    blocked.write_bytes(b"HERMES_RESEARCH_MCP=on\n\xff\n")
+    undecodable = _run(home, HERMES_RESEARCH_MCP_DEFINITION=missing_defn)
+    assert undecodable.returncode == 0
+    assert undecodable.stdout == "[hermes-research-mcp] off\n"
+    assert cfg.read_bytes() == original
+    blocked.write_text("HERMES_RESEARCH_MCP=on\n", encoding="utf-8")
+    blocked.chmod(0)
+    denied = None
+    try:
+        if not os.access(blocked, os.R_OK):
+            denied = _run(home, HERMES_RESEARCH_MCP_DEFINITION=missing_defn)
+    finally:
+        blocked.chmod(0o600)
+    if denied is not None:
+        assert denied.returncode == 0
+        assert denied.stdout == "[hermes-research-mcp] off\n"
+        assert denied.stderr == ""
+        assert cfg.read_bytes() == original
+    blocked.unlink()
+    (home / ".env").mkdir()
+    directory = _run(home, HERMES_RESEARCH_MCP_DEFINITION=missing_defn)
+    assert directory.returncode == 0
+    assert directory.stdout == "[hermes-research-mcp] off\n"
+    assert cfg.read_bytes() == original
+
+
 def test_missing_and_corrupt_definition_fail_closed(tmp_path: Path) -> None:
     home, cfg = _prepare(tmp_path)
     original = cfg.read_bytes()
@@ -546,17 +700,37 @@ def test_init_invokes_helper_before_plugin_probe() -> None:
 
 
 def test_compose_defaults_off_and_hermes_has_no_ports() -> None:
-    hermes = _service_block(COMPOSE.read_text(encoding="utf-8"), "hermes")
+    text = COMPOSE.read_text(encoding="utf-8")
+    hermes = _service_block(text, "hermes")
     assert "ports:" not in hermes
-    assert "HERMES_RESEARCH_MCP=${HERMES_RESEARCH_MCP:-off}" in hermes
-    assert "HERMES_ARENA_API_KEY=${JARVISE_HERMES_ARENA_API_KEY:-}" in hermes
+    assert "path: .env.mcp" in hermes
+    assert "required: false" in hermes
+    assert "HERMES_RESEARCH_MCP=${" not in text
+    assert "HERMES_ARENA_API_KEY=${" not in text
+    assert "JARVISE_HERMES_ARENA_API_KEY" not in text
     assert "Bearer " not in hermes
     assert SECRET not in hermes
+    loaded = yaml.safe_load(text)
+    services = loaded["services"]
+    assert isinstance(services, dict)
+    svc = services["hermes"]
+    assert isinstance(svc, dict)
+    assert "ports" not in svc
+    assert svc["env_file"] == [{"path": ".env.mcp", "required": False}]
+    environment = svc["environment"]
+    assert isinstance(environment, list)
+    for item in environment:
+        assert isinstance(item, str)
+        assert "HERMES_RESEARCH_MCP" not in item
+        assert "HERMES_ARENA_API_KEY" not in item
     env_ex = (ROOT / ".env.example").read_text(encoding="utf-8")
-    assert "# HERMES_RESEARCH_MCP=off" in env_ex
-    assert "# JARVISE_HERMES_ARENA_API_KEY=" in env_ex
+    assert "# HERMES_RESEARCH_MCP=on" in env_ex
+    assert "# HERMES_ARENA_API_KEY=" in env_ex
+    assert "data/hermes/gateway/.env" in env_ex
+    assert ".env.mcp" in env_ex
+    assert "JARVISE_HERMES_ARENA_API_KEY" not in env_ex
     assert re.search(r"^HERMES_RESEARCH_MCP=", env_ex, re.M) is None
-    assert re.search(r"^JARVISE_HERMES_ARENA_API_KEY=\S", env_ex, re.M) is None
+    assert re.search(r"^HERMES_ARENA_API_KEY=", env_ex, re.M) is None
 
 
 def test_dockerfile_bakes_definition_and_helper() -> None:
@@ -632,6 +806,13 @@ def test_ops_doc_covers_switch_exposure_and_rollback() -> None:
         for name in server["denied_tools"]:
             assert name in doc
     assert "HERMES_RESEARCH_MCP=on" in doc
+    assert "HERMES_ARENA_API_KEY=<key>" in doc
+    assert "data/hermes/gateway/.env" in doc
+    assert "/opt/jarvise/.env.mcp" in doc
+    assert "mode `600`" in doc
+    assert ".env.*" in doc
+    assert "changed no file on the VPS" in doc
+    assert "JARVISE_HERMES_ARENA_API_KEY" not in doc
     assert "up -d hermes-egress" in doc
     assert "up -d hermes" in doc
     assert "/v1/runs" in doc

@@ -23,7 +23,7 @@ Status: **implementation only**. Production OpenClaw remains the digest producer
 
 **Config seeding:** a missing `data/hermes/gateway/config.yaml` is copied from `config/hermes/config.yaml.template`. An existing file is validated by `infra/docker/hermes_config_toolsets.py`: strip only an exact list item `skills` under `platform_toolsets.api_server` / `cli`, then require each set to be exactly `{web}`. Prefers `yaml.safe_load` when PyYAML is present (CI); the pinned Hermes image has no PyYAML, so a structural subset parser handles block/flow lists for those two keys only — it does **not** refuse merely because an unrelated nested `skills:` key exists, and it is not the old text-regex check. Unsafe toolsets (`terminal`, `file`, `skill_manage`, …) refuse start without rewriting. When already valid, the file bytes are left unchanged so model/provider/credential keys are stable.
 
-Research MCP is a later boot step. `infra/docker/hermes_research_mcp.py` runs after `config.yaml` exists and after the toolset check above. `HERMES_RESEARCH_MCP` defaults to `off`, which removes a previous managed `mcp_servers` block and leaves the rest of the file unchanged. Details: [hermes-research-mcp.md](hermes-research-mcp.md).
+Research MCP is a later boot step. `infra/docker/hermes_research_mcp.py` runs after `config.yaml` exists and after the toolset check above. `HERMES_RESEARCH_MCP` is off when that name is unset in the process environment and in `$HERMES_HOME/.env`, which removes a previous managed `mcp_servers` block and leaves the rest of the file unchanged. Details: [hermes-research-mcp.md](hermes-research-mcp.md).
 
 ## Network shape (R1)
 
@@ -202,7 +202,7 @@ Order:
 
 ## Research MCP (opt-in, off by default)
 
-`HERMES_RESEARCH_MCP` defaults to `off`. Remote research servers are applied only when that variable is `on`, by the boot helper above. They are research context only. Setup, allow/deny lists, and rollback are in [hermes-research-mcp.md](hermes-research-mcp.md). This does not change `platform_toolsets`, analyzer floors, or `JARVISE_LIVE_TRADING`.
+`HERMES_RESEARCH_MCP` is off when unset. Remote research servers are applied only when that variable is `on`, by the boot helper above. They are research context only. Setup, allow/deny lists, and rollback are in [hermes-research-mcp.md](hermes-research-mcp.md). This does not change `platform_toolsets`, analyzer floors, or `JARVISE_LIVE_TRADING`.
 
 ## MCP manual check (when profile is running)
 

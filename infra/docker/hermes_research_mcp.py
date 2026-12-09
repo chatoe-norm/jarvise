@@ -4,11 +4,16 @@
 Stdlib only. The pinned Hermes image has no PyYAML, and this file must run
 with plain ``python3`` and with ``/opt/hermes/.venv/bin/python``.
 
-``HERMES_RESEARCH_MCP`` is ``off`` unless it is exactly ``on`` (trim, then
-casefold). Any other non-empty value is off, with a warning, exit 0.
-``off`` never opens the definition file. ``on`` renders ``mcp_servers`` from
-the JSON definition into ``$HERMES_HOME/config.yaml`` between marker comments.
-A column-0 ``mcp_servers:`` key outside that block is left untouched.
+``HERMES_RESEARCH_MCP`` and ``HERMES_ARENA_API_KEY`` come from the process
+environment, then ``$HERMES_HOME/.env``. A missing name and an empty string
+are unset, so the file is used. A non-empty process value wins. The mode is
+``off`` unless it is exactly ``on`` (trim, then casefold). Any other
+non-empty value is off, with a warning, exit 0. ``off`` never opens the
+definition file. ``on`` renders ``mcp_servers`` from the JSON definition into
+``$HERMES_HOME/config.yaml`` between marker comments. A column-0
+``mcp_servers:`` key outside that block is left untouched. A non-empty Arena
+key writes ``Bearer ${HERMES_ARENA_API_KEY}`` only. The secret is never
+written and never printed. The dotenv reader keeps only those two names.
 """
 
 from __future__ import annotations
@@ -29,6 +34,8 @@ END_MARK = "# END jarvise-managed research-mcp"
 DEFAULT_DEFINITION = Path("/opt/jarvise/research-mcp.json")
 DEFINITION_ENV = "HERMES_RESEARCH_MCP_DEFINITION"
 MODE_ENV = "HERMES_RESEARCH_MCP"
+ARENA_ENV = "HERMES_ARENA_API_KEY"
+_DOTENV_KEYS = frozenset({MODE_ENV, ARENA_ENV})
 _MAX_DEFINITION_BYTES = 1_048_576
 
 _BEGIN = BEGIN_MARK.encode("ascii")
@@ -67,6 +74,89 @@ def _home() -> Path:
     if not text:
         text = "/opt/data"
     return Path(text)
+
+
+def _dotenv_value(raw: str) -> str | None:
+    """Return a dotenv value, or None when the line is malformed.
+
+    Matching single or double quotes are removed. An inline comment
+    (whitespace, then ``#``) is removed only from an unquoted value.
+    """
+    text = raw.strip()
+    if not text:
+        return ""
+    if text[0] not in {'"', "'"}:
+        comment = re.search(r"[ \t]#", text)
+        if comment is not None:
+            text = text[: comment.start()].rstrip()
+        return text
+    quote = text[0]
+    end = text.find(quote, 1)
+    if end < 0:
+        return None
+    rest = text[end + 1 :].strip()
+    if rest and not rest.startswith("#"):
+        return None
+    return text[1:end]
+
+
+def _parse_dotenv_line(line: str) -> tuple[str, str] | None:
+    """Parse one ``KEY=VALUE`` line. Other keys and malformed lines are dropped."""
+    text = line.strip()
+    if not text or text.startswith("#"):
+        return None
+    if text.startswith("export") and len(text) > len("export") and text[len("export")].isspace():
+        text = text[len("export") :].lstrip()
+    if "=" not in text:
+        return None
+    key, raw = text.split("=", 1)
+    key = key.strip()
+    if key not in _DOTENV_KEYS:
+        return None
+    value = _dotenv_value(raw)
+    if value is None:
+        return None
+    return key, value
+
+
+def _home_dotenv(home: Path) -> dict[str, str]:
+    """Read only the two research names from ``$HERMES_HOME/.env``.
+
+    Missing, unreadable, or undecodable files are unset. Values are never logged.
+    """
+    path = home / ".env"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return {}
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    found: dict[str, str] = {}
+    for line in text.splitlines():
+        parsed = _parse_dotenv_line(line)
+        if parsed is None:
+            continue
+        key, value = parsed
+        if value == "":
+            found.pop(key, None)
+        else:
+            found[key] = value
+    return found
+
+
+def _resolve_research_env(home: Path) -> dict[str, str]:
+    """Process environment first. An empty string falls through to the file."""
+    file_env = _home_dotenv(home)
+    resolved: dict[str, str] = {}
+    for name in (MODE_ENV, ARENA_ENV):
+        process = os.environ.get(name)
+        if process is not None and process != "":
+            resolved[name] = process
+            continue
+        file_value = file_env.get(name, "")
+        if file_value != "":
+            resolved[name] = file_value
+    return resolved
 
 
 def _definition_path() -> Path:
@@ -374,7 +464,7 @@ def _apply_off(path: Path) -> int:
     return 0
 
 
-def _apply_on(path: Path) -> int:
+def _apply_on(path: Path, env: Mapping[str, str]) -> int:
     if not path.is_file():
         return _warn_skip(
             "config.yaml is missing; research MCP stays off",
@@ -401,7 +491,7 @@ def _apply_on(path: Path) -> int:
         else:
             _stderr(f"[hermes-research-mcp] refuse: definition file is malformed ({reason})")
         return 1
-    block = render_block(servers, os.environ).encode("utf-8")
+    block = render_block(servers, env).encode("utf-8")
     new = _splice(lines, regions, block)
     if new != data:
         atomic_write(path, new)
@@ -410,14 +500,16 @@ def _apply_on(path: Path) -> int:
 
 
 def main() -> int:
-    mode, unknown = _parse_mode(os.environ.get(MODE_ENV))
+    home = _home()
+    resolved = _resolve_research_env(home)
+    mode, unknown = _parse_mode(resolved.get(MODE_ENV))
     if unknown:
         _stderr("[hermes-research-mcp] warning: HERMES_RESEARCH_MCP must be on or off; treating as off")
-    path = _home() / "config.yaml"
+    path = home / "config.yaml"
     try:
         if mode == "off":
             return _apply_off(path)
-        return _apply_on(path)
+        return _apply_on(path, resolved)
     except OSError as exc:
         _stderr(f"[hermes-research-mcp] refuse: could not update config.yaml ({exc.strerror})")
         return 1

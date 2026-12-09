@@ -38,7 +38,9 @@ _UNCHANGED = (
 # Re-pinned for fix/a05-keymount-n8n: n8n drops the repo-root mount and JARVISE_ROOT
 # and gains cap_drop ALL; web mounts three key files instead of ./secrets.
 # Web and worker environment blocks are unchanged (_WEB_WORKER_ENV_SHA stays).
-_UNCHANGED_SHA = "49fae99d79dc6a00f1afbc566396af5e50fe7d059ca5874b7f5762e94dcfadbc"
+# Re-pinned for feat/hermes-research-mcp: hermes loads optional .env.mcp
+# (required: false) and does not interpolate research-MCP names.
+_UNCHANGED_SHA = "a8376a7ce54323dff62e81d2d6a7adf75b4d324bcad5f8291a425a20a0af8065"
 # web and worker environment blocks (including the PR #434 FX env on main). Jobs is allowed to grow for the reader.
 # Jobs environment block on main 2da7575 (PR #441 base), without the reader lines this branch adds.
 _JOBS_BASE_ENV_SHA = "ef42af80c2309161c418cda62edd2a9a2f42a6ce351fda0794b9b671eeb855ad"
