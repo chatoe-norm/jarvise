@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import errno
 import importlib.util
 import json
 import os
@@ -10,6 +11,7 @@ import re
 import stat
 import subprocess
 import sys
+import types
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -300,6 +302,90 @@ def _marked(body: bytes) -> bytes:
     return b"# BEGIN jarvise-managed research-mcp\n" + body + b"# END jarvise-managed research-mcp\n"
 
 
+def _block_yaml_modules(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("ruamel", "ruamel.yaml", "yaml"):
+        monkeypatch.setitem(sys.modules, name, None)
+
+
+def _rejecting_pyyaml_load(text: str) -> object:
+    """Stand-in for a ruamel safe loader: duplicate keys raise, merges included."""
+
+    class _Loader(yaml.SafeLoader):
+        def construct_mapping(self, node: yaml.Node, deep: bool = False) -> dict[object, object]:
+            if isinstance(node, yaml.MappingNode):
+                self.flatten_mapping(node)
+            mapping: dict[object, object] = {}
+            for key_node, value_node in node.value:
+                key = self.construct_object(key_node, deep=deep)
+                if key in mapping:
+                    raise yaml.constructor.ConstructorError(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        "found duplicate key",
+                        key_node.start_mark,
+                    )
+                mapping[key] = self.construct_object(value_node, deep=deep)
+            return mapping
+
+    return yaml.load(text, Loader=_Loader)
+
+
+def _install_fake_ruamel(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_pkg = types.ModuleType("ruamel")
+    fake_mod = types.ModuleType("ruamel.yaml")
+
+    class _YAML:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            typ = kwargs.get("typ", args[0] if args else None)
+            if typ != "safe":
+                raise AssertionError(typ)
+            self.allow_duplicate_keys = False
+
+        def load(self, data: object) -> object:
+            text = data if isinstance(data, str) else str(data)
+            return _rejecting_pyyaml_load(text)
+
+    fake_mod.YAML = _YAML  # type: ignore[attr-defined]
+    fake_pkg.yaml = fake_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ruamel", fake_pkg)
+    monkeypatch.setitem(sys.modules, "ruamel.yaml", fake_mod)
+
+
+def _loader_ids() -> list[str]:
+    names = ["pyyaml", "fake-ruamel"]
+    try:
+        importlib.import_module("ruamel.yaml")
+    except ImportError:
+        return names
+    return [*names, "ruamel"]
+
+
+@pytest.fixture(params=_loader_ids())
+def yaml_backend(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Select the helper's parser. ``fake-ruamel`` stands in when the dev venv has no ruamel."""
+    kind = str(request.param)
+    if kind == "pyyaml":
+        monkeypatch.setitem(sys.modules, "ruamel", None)
+        monkeypatch.setitem(sys.modules, "ruamel.yaml", None)
+    elif kind == "fake-ruamel":
+        _install_fake_ruamel(monkeypatch)
+    elif kind == "ruamel":
+        monkeypatch.setitem(sys.modules, "yaml", None)
+    else:
+        raise AssertionError(kind)
+    return kind
+
+
+def _use_home(monkeypatch: pytest.MonkeyPatch, home: Path, mode: str) -> None:
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_RESEARCH_MCP", mode)
+    monkeypatch.delenv("HERMES_ARENA_API_KEY", raising=False)
+
+
+def _trace_with_prefix(logged: str, prefix: str) -> list[str]:
+    return [line for line in logged.splitlines() if line.startswith(prefix)]
+
+
 def test_definition_allowlists_and_exact_https_hosts() -> None:
     defn = _definition()
     servers = defn["servers"]
@@ -472,7 +558,8 @@ def test_off_unreadable_file_exits_zero(tmp_path: Path) -> None:
     finally:
         cfg.chmod(0o600)
     assert result.returncode == 0
-    assert result.stderr == ""
+    assert "warning" in result.stderr
+    assert "left unchanged" in result.stderr
     assert cfg.read_bytes() == original
 
 
@@ -522,7 +609,8 @@ def test_off_keeps_bytes_around_a_middle_block(tmp_path: Path) -> None:
     assert cfg.read_bytes() == prefix + suffix
 
 
-def test_off_removes_block_beside_owner_key(tmp_path: Path) -> None:
+def test_off_keeps_block_when_owner_key_duplicates_mcp_servers(tmp_path: Path) -> None:
+    """A second mcp_servers key fails the duplicate-key parse, so off does not delete."""
     original = b'model:\n  default: "keep-me"\n'
     home, cfg = _prepare(tmp_path, original)
     assert _on(home).returncode == 0
@@ -531,10 +619,9 @@ def test_off_removes_block_beside_owner_key(tmp_path: Path) -> None:
     combined = cfg.read_bytes()
     result = _run(home, tmp_path / "missing.json", HERMES_RESEARCH_MCP="off")
     assert result.returncode == 0
-    assert result.stdout == "[hermes-research-mcp] off: removed\n"
-    assert result.stderr == ""
-    assert cfg.read_bytes() == original + owner
-    assert cfg.read_bytes() != combined
+    assert result.stdout == "[hermes-research-mcp] off\n"
+    assert "left unchanged" in result.stderr
+    assert cfg.read_bytes() == combined
 
 
 def test_off_accepts_trailing_space_on_markers(tmp_path: Path) -> None:
@@ -542,7 +629,7 @@ def test_off_accepts_trailing_space_on_markers(tmp_path: Path) -> None:
     suffix = b"tail: 2\n"
     body = (
         prefix
-        + b"# BEGIN jarvise-managed research-mcp \ninside: 1\n# END jarvise-managed research-mcp\t\n"
+        + b"# BEGIN jarvise-managed research-mcp \n# inside\n# END jarvise-managed research-mcp\t\n"
         + suffix
     )
     home, cfg = _prepare(tmp_path, body)
@@ -738,22 +825,23 @@ def test_safety_net_passes_for_a_clean_append_and_catches_a_changed_key(tmp_path
     assert module._safety_rejects(old, bad, servers, {}) is True
 
 
-def test_safety_net_skips_when_pyyaml_is_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    module = _load(HELPER, "hermes_research_mcp_no_pyyaml")
-    home, cfg = _prepare(tmp_path, b'model: "unterminated\n')
-    real = module.importlib.import_module
-
-    def wrapped(name: str, package: str | None = None):
-        if name == "yaml":
-            raise ImportError(name)
-        return real(name, package)
-
-    monkeypatch.setattr(module.importlib, "import_module", wrapped)
+def test_on_refuses_when_no_yaml_parser(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _load(HELPER, "hermes_research_mcp_no_parser")
+    home, cfg = _prepare(tmp_path, b'model: "keep"\n')
+    original = cfg.read_bytes()
+    for name in ("ruamel", "ruamel.yaml", "yaml"):
+        monkeypatch.setitem(sys.modules, name, None)
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_RESEARCH_MCP", "on")
     monkeypatch.delenv("HERMES_ARENA_API_KEY", raising=False)
-    assert module.apply(home, DEFINITION) == 0
-    assert BEGIN.encode("ascii") in cfg.read_bytes()
+    assert module.apply(home, DEFINITION) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "no YAML parser available (ruamel.yaml / PyYAML); research MCP not applied" in captured.err
+    assert cfg.read_bytes() == original
+    assert list(home.glob(".research-mcp-*")) == []
 
 
 def test_arena_header_only_when_key_is_non_empty(tmp_path: Path) -> None:
@@ -1268,6 +1356,10 @@ def _init_case(
     validator_rc: int = 0,
     symlink_config: bool = False,
     helper_real: bool = False,
+    dangling_symlink: bool = False,
+    research_python: str | None = None,
+    init_script: Path | None = None,
+    trace_cp: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], str, Path]:
     """Run init-hermes-plugins.sh with stubbed hermes, python3, id, and chown."""
     root = tmp_path / "init-case"
@@ -1277,7 +1369,9 @@ def _init_case(
     home = root / "home"
     home.mkdir()
     config_body = config_text if config_text is not None else 'model:\n  default: ""\n'
-    if symlink_config:
+    if dangling_symlink:
+        (home / "config.yaml").symlink_to(home / "missing-target.yaml")
+    elif symlink_config:
         real = root / "real-config.yaml"
         real.write_text(config_body, encoding="utf-8")
         (home / "config.yaml").symlink_to(real)
@@ -1301,6 +1395,8 @@ def _init_case(
         path.write_text(body, encoding="utf-8")
         path.chmod(0o755)
 
+    if trace_cp:
+        _stub("cp", '#!/bin/sh\nprintf \'%s\\n\' "cp $*" >> "$TRACE"\nexec /bin/cp "$@"\n')
     _stub("sha256sum", '#!/bin/sh\nexec shasum -a 256 "$@"\n')
     _stub("id", '#!/bin/sh\nif [ "${1:-}" = "-u" ]; then printf \'%s\\n\' 0; exit 0; fi\nexit 0\n')
     _stub("s6-setuidgid", '#!/bin/sh\nshift\nexec "$@"\n')
@@ -1352,8 +1448,10 @@ def _init_case(
         "FAIL_ENABLE": "1" if fail_enable else "",
         "PYTHONDONTWRITEBYTECODE": "1",
     }
+    if research_python is not None:
+        env["HERMES_RESEARCH_MCP_PYTHON"] = research_python
     result = subprocess.run(
-        ["sh", str(INIT)],
+        ["sh", str(INIT if init_script is None else init_script)],
         env=env,
         capture_output=True,
         text=True,
@@ -1478,6 +1576,290 @@ def test_init_off_does_not_abort_on_owner_key_ambiguous_markers_or_symlink(tmp_p
     real = tmp_path / "linked" / "init-case" / "real-config.yaml"
     assert real.read_text(encoding="utf-8") == 'model:\n  default: ""\n'
     assert (tmp_path / "linked" / "init-case" / "home" / "config.yaml").is_symlink()
+
+
+@pytest.mark.parametrize("where", ["before", "after"])
+def test_on_refuses_escaped_mcp_servers_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, yaml_backend: str, where: str
+) -> None:
+    module = _load(HELPER, f"hermes_research_mcp_escaped_{tmp_path.name}")
+    escaped = b'"mcp\\x5fservers": {custom: {}}\n'
+    region = _marked(b"mcp_servers:\n  custom: {}\n")
+    body = escaped + b"model: keep\n" + region if where == "before" else region + escaped
+    home, cfg = _prepare(tmp_path, body)
+    _use_home(monkeypatch, home, "on")
+    assert module.apply(home, DEFINITION) == 1
+    assert cfg.read_bytes() == body
+    assert yaml_backend in {"pyyaml", "fake-ruamel", "ruamel"}
+
+
+def test_on_refuses_flow_mapping_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, yaml_backend: str
+) -> None:
+    module = _load(HELPER, f"hermes_research_mcp_flow_{tmp_path.name}")
+    body = b"{model: keep}\n"
+    home, cfg = _prepare(tmp_path, body)
+    _use_home(monkeypatch, home, "on")
+    assert module.apply(home, DEFINITION) == 1
+    assert cfg.read_bytes() == body
+    assert list(home.glob(".research-mcp-*")) == []
+    assert yaml_backend in {"pyyaml", "fake-ruamel", "ruamel"}
+
+
+def test_on_refuses_a_merge_that_duplicates_a_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, yaml_backend: str
+) -> None:
+    module = _load(HELPER, f"hermes_research_mcp_merge_{tmp_path.name}")
+    body = b"base: &b\n  k: 1\ntop:\n  <<: *b\n  k: 2\n"
+    home, cfg = _prepare(tmp_path, body)
+    _use_home(monkeypatch, home, "on")
+    assert module.apply(home, DEFINITION) == 1
+    assert cfg.read_bytes() == body
+    assert yaml_backend in {"pyyaml", "fake-ruamel", "ruamel"}
+
+
+def test_on_keeps_a_valid_merge_key(tmp_path: Path) -> None:
+    body = b"base: &b\n  k: 1\ntop:\n  <<: *b\n  m: 2\n"
+    home, cfg = _prepare(tmp_path, body)
+    result = _on(home)
+    assert result.returncode == 0, result.stderr
+    loaded = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    assert loaded["top"] == {"k": 1, "m": 2}
+    assert set(loaded["mcp_servers"]) == {"botornot", "cryptostruct", "backtesting_arena"}
+
+
+def test_off_leaves_markers_inside_a_quoted_scalar(tmp_path: Path) -> None:
+    body = (
+        b'model: "keep\n# BEGIN jarvise-managed research-mcp\nsecret\n# END jarvise-managed research-mcp\n"\n'
+    )
+    home, cfg = _prepare(tmp_path, body)
+    result = _run(home, tmp_path / "missing.json", HERMES_RESEARCH_MCP="off")
+    assert result.returncode == 0
+    assert result.stdout == "[hermes-research-mcp] off\n"
+    assert "left unchanged" in result.stderr
+    assert cfg.read_bytes() == body
+
+
+def test_off_removes_intact_region_without_a_yaml_library(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _load(HELPER, f"hermes_research_mcp_off_nolib_{tmp_path.name}")
+    original = b'model: "keep"\n'
+    home, cfg = _prepare(tmp_path, original + _marked(b"mcp_servers:\n  custom: {}\n"))
+    fifo = tmp_path / "defn.fifo"
+    os.mkfifo(fifo)
+    _block_yaml_modules(monkeypatch)
+    _use_home(monkeypatch, home, "off")
+    assert module.apply(home, fifo) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "[hermes-research-mcp] off: removed\n"
+    assert cfg.read_bytes() == original
+
+
+def test_off_without_a_library_still_strips_quoted_marker_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _load(HELPER, f"hermes_research_mcp_off_quote_{tmp_path.name}")
+    body = (
+        b'model: "keep\n# BEGIN jarvise-managed research-mcp\nsecret\n# END jarvise-managed research-mcp\n"\n'
+    )
+    home, cfg = _prepare(tmp_path, body)
+    _block_yaml_modules(monkeypatch)
+    _use_home(monkeypatch, home, "off")
+    assert module.apply(home, tmp_path / "missing.json") == 0
+    captured = capsys.readouterr()
+    assert "off: removed" in captured.out
+    assert b"secret" not in cfg.read_bytes()
+    assert BEGIN.encode("ascii") not in cfg.read_bytes()
+
+
+def test_readonly_directory_off_warns_and_on_refuses(tmp_path: Path) -> None:
+    home, cfg = _prepare(tmp_path, b'model: "keep"\n')
+    assert _on(home).returncode == 0
+    stale = cfg.read_bytes().replace(b"https://getbotornot.com/mcp", b"https://getbotornot.com/nope", 1)
+    cfg.write_bytes(stale)
+    original = cfg.read_bytes()
+    cfg.chmod(0o444)
+    home.chmod(0o555)
+    try:
+        off = _run(home, tmp_path / "missing.json", HERMES_RESEARCH_MCP="off")
+        assert off.returncode == 0
+        assert off.stdout == "[hermes-research-mcp] off\n"
+        assert "warning" in off.stderr
+        assert "left unchanged" in off.stderr
+        assert cfg.read_bytes() == original
+        denied = _on(home)
+        assert denied.returncode == 1
+        assert denied.stdout == ""
+        assert "refuse" in denied.stderr
+        assert cfg.read_bytes() == original
+    finally:
+        home.chmod(0o755)
+        cfg.chmod(0o644)
+
+
+def test_replace_erofs_off_warns_and_on_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _load(HELPER, f"hermes_research_mcp_erofs_{tmp_path.name}")
+    home, cfg = _prepare(tmp_path, b'model: "keep"\n')
+    _use_home(monkeypatch, home, "on")
+    assert module.apply(home, DEFINITION) == 0
+    stale = cfg.read_bytes().replace(b"https://getbotornot.com/mcp", b"https://getbotornot.com/nope", 1)
+    cfg.write_bytes(stale)
+    original = cfg.read_bytes()
+    capsys.readouterr()
+
+    def fail(src: str, dst: str) -> None:
+        raise OSError(errno.EROFS, "Read-only file system")
+
+    monkeypatch.setattr(module.os, "replace", fail)
+    fifo = tmp_path / "defn.fifo"
+    os.mkfifo(fifo)
+    _use_home(monkeypatch, home, "off")
+    assert module.apply(home, fifo) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "[hermes-research-mcp] off\n"
+    assert "Read-only file system" in captured.err
+    assert "left unchanged" in captured.err
+    assert cfg.read_bytes() == original
+    _use_home(monkeypatch, home, "on")
+    assert module.apply(home, DEFINITION) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "refuse" in captured.err
+    assert "Read-only file system" in captured.err
+    assert cfg.read_bytes() == original
+    assert list(home.glob(".research-mcp-*")) == []
+
+
+def test_dir_fsync_failure_is_success_and_the_file_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _load(HELPER, f"hermes_research_mcp_fsync_fail_{tmp_path.name}")
+    home, cfg = _prepare(tmp_path, b'model: "keep"\n')
+    original = cfg.read_bytes()
+    real_fsync = module.os.fsync
+
+    def wrapped(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, "directory sync failed")
+        real_fsync(fd)
+
+    monkeypatch.setattr(module.os, "fsync", wrapped)
+    _use_home(monkeypatch, home, "on")
+    assert module.apply(home, DEFINITION) == 0
+    captured = capsys.readouterr()
+    assert "on:" in captured.out
+    assert "warning" in captured.err
+    assert "updated" in captured.err
+    assert "directory sync failed" in captured.err
+    changed = cfg.read_bytes()
+    assert changed != original
+    assert BEGIN.encode("ascii") in changed
+    _use_home(monkeypatch, home, "off")
+    assert module.apply(home, tmp_path / "missing.json") == 0
+    captured = capsys.readouterr()
+    assert captured.out == "[hermes-research-mcp] off: removed\n"
+    assert "updated" in captured.err
+    assert cfg.read_bytes() == original
+
+
+def _interpreter_stub(path: Path, label: str) -> None:
+    path.write_text(
+        "#!/bin/sh\n"
+        f'printf \'%s\\n\' "{label} $*" >> "$TRACE"\n'
+        'if [ "$1" = "$HERMES_RESEARCH_MCP_HELPER" ]; then\n'
+        '  exit "${HELPER_RC:-0}"\n'
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+
+
+def test_init_helper_uses_python3_when_image_venv_is_absent(tmp_path: Path) -> None:
+    venv = Path("/opt/hermes/.venv/bin/python")
+    if venv.is_file() and os.access(venv, os.X_OK):
+        pytest.skip("image venv python is present")
+    result, logged, helper = _init_case(tmp_path, helper_exists=True, helper_rc=0, fail_probe_once=True)
+    assert result.returncode == 0, result.stderr
+    assert f"python3 {helper}" in logged
+
+
+def test_init_helper_uses_research_python_override(tmp_path: Path) -> None:
+    override = tmp_path / "research-python"
+    _interpreter_stub(override, "override-python")
+    result, logged, helper = _init_case(
+        tmp_path / "case",
+        helper_exists=True,
+        helper_rc=0,
+        fail_probe_once=True,
+        research_python=str(override),
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"override-python {helper}" in logged
+    assert f"python3 {helper}" not in logged
+    assert any("hermes_config_toolsets.py" in line for line in _trace_with_prefix(logged, "python3 "))
+
+
+def test_init_helper_uses_image_venv_python_when_executable(tmp_path: Path) -> None:
+    script = INIT.read_text(encoding="utf-8")
+    assert script.count("/opt/hermes/.venv/bin/python") >= 2
+    venv_py = tmp_path / "image-venv" / "bin" / "python"
+    venv_py.parent.mkdir(parents=True)
+    _interpreter_stub(venv_py, "venv-python")
+    patched = tmp_path / "init-venv.sh"
+    patched.write_text(script.replace("/opt/hermes/.venv/bin/python", str(venv_py)), encoding="utf-8")
+    patched.chmod(0o755)
+    result, logged, helper = _init_case(
+        tmp_path / "case",
+        helper_exists=True,
+        helper_rc=0,
+        fail_probe_once=True,
+        init_script=patched,
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"venv-python {helper}" in logged
+    assert f"python3 {helper}" not in logged
+
+
+def test_init_symlink_and_dangling_link_are_not_followed(tmp_path: Path) -> None:
+    sentinel = "model: sentinel-round7\n"
+    linked = _init_case(
+        tmp_path / "linked",
+        helper_exists=True,
+        helper_rc=0,
+        fail_probe_once=False,
+        symlink_config=True,
+        config_text=sentinel,
+        trace_cp=True,
+    )
+    assert linked[0].returncode == 0, linked[0].stderr
+    assert linked[0].stderr.count("config.yaml is a symlink") == 1
+    real = tmp_path / "linked" / "init-case" / "real-config.yaml"
+    assert real.read_text(encoding="utf-8") == sentinel
+    assert (tmp_path / "linked" / "init-case" / "home" / "config.yaml").is_symlink()
+    assert "config.yaml" not in "\n".join(_trace_with_prefix(linked[1], "chown "))
+    assert "config.yaml" not in "\n".join(_trace_with_prefix(linked[1], "cp "))
+    assert str(linked[2]) not in linked[1]
+
+    dangling = _init_case(
+        tmp_path / "dangling",
+        helper_exists=True,
+        helper_rc=0,
+        fail_probe_once=False,
+        dangling_symlink=True,
+        trace_cp=True,
+    )
+    assert dangling[0].returncode == 0, dangling[0].stderr
+    assert dangling[0].stderr.count("config.yaml is a symlink") == 1
+    missing = tmp_path / "dangling" / "init-case" / "home" / "missing-target.yaml"
+    assert not missing.exists()
+    assert (tmp_path / "dangling" / "init-case" / "home" / "config.yaml").is_symlink()
+    assert "config.yaml" not in "\n".join(_trace_with_prefix(dangling[1], "chown "))
+    assert "config.yaml" not in "\n".join(_trace_with_prefix(dangling[1], "cp "))
+    assert str(dangling[2]) not in dangling[1]
 
 
 def test_dockerignore_excludes_env_files_and_keeps_example() -> None:

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Insert or remove the managed Hermes research-MCP block.
 
-Stdlib only. The pinned Hermes image has no PyYAML. This file must run with
-plain ``python3``. PyYAML is an optional safety net, imported only while
-mode is ``on`` and only after a candidate render exists.
+The file's own imports are the standard library. ``on`` then loads
+``ruamel.yaml`` (preferred; ``YAML(typ="safe", pure=True)`` with
+``allow_duplicate_keys`` false) or PyYAML. The pinned Hermes venv has
+``ruamel.yaml`` and no PyYAML. The dev venv is the other way around.
+Neither library means ``on`` refuses. ``off`` does not require one.
 
 ``HERMES_RESEARCH_MCP`` comes from the process environment, then
 ``$HERMES_HOME/.env``. A missing, empty, or whitespace-only value is unset.
@@ -14,21 +16,20 @@ The helper edits only the region between a column-0
 ``# BEGIN jarvise-managed research-mcp`` line and a column-0
 ``# END jarvise-managed research-mcp`` line. Trailing space, tab, and CR on
 those lines are ignored. One BEGIN and one END, with BEGIN first, is the
-only unambiguous region. No other YAML in the file is parsed, moved,
-deleted, or rewritten.
+only unambiguous region. It does not merge into an owner mapping.
 
 ``off`` removes that region when the file is a regular file without a UTF-8
-BOM and without a column-0 ``...`` document-end marker. Every other layout
-is left byte-for-byte untouched. A warning is printed only when markers
-were seen but are not unambiguous. ``off`` does not open the definition and
-does not exit non-zero because of the file contents.
+BOM and without a column-0 ``...`` document-end marker, and when a YAML
+library can prove the removal drops only top-level ``mcp_servers``. With no
+library, the markers alone are enough. A failed proof, or any ``OSError``
+while reading or writing, leaves the bytes untouched, warns, and exits 0.
+``off`` does not open the definition.
 
 ``on`` replaces an unambiguous region, or appends one when the file has no
 markers and no column-0 ``mcp_servers`` text (including ``"mcp_servers"``,
-``'mcp_servers'``, ``mcp_servers :``, and ``? mcp_servers``). Anything else
-refuses: one stderr line, the file untouched, exit 1. That includes an
-owner key outside the markers. This helper does not merge into an owner
-mapping.
+``'mcp_servers'``, ``mcp_servers :``, and ``? mcp_servers``). The old text
+and the candidate must both parse as mappings under the duplicate-key-safe
+loader. Anything else refuses: one stderr line, the file untouched, exit 1.
 
 The Arena header is ``Bearer ${HERMES_ARENA_API_KEY}`` and is rendered only
 when that name is non-empty in either source. An explicit empty or
@@ -454,7 +455,9 @@ def atomic_write(path: Path, data: bytes, info: os.stat_result) -> None:
 
     Mode is always verified. Ownership is verified when this process is root,
     and when a non-root chown reports success. The parent directory is fsynced
-    after the replace.
+    after the replace. A sync failure after ``os.replace`` raises
+    ``_DurabilityError``; the new bytes are already in place. Any earlier
+    failure leaves the destination untouched.
     """
     current = os.lstat(path)
     if stat.S_ISLNK(current.st_mode) or not stat.S_ISREG(current.st_mode):
@@ -487,11 +490,15 @@ def atomic_write(path: Path, data: bytes, info: os.stat_result) -> None:
                     raise OSError(errno.EPERM, "ownership was not applied")
         os.replace(tmp_path, path)
         replaced = True
-        dir_fd = os.open(path.parent, os.O_RDONLY)
         try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+            dir_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError as exc:
+            detail = exc.strerror or "directory sync failed"
+            raise _DurabilityError(detail) from exc
     finally:
         if not replaced:
             try:
@@ -562,46 +569,198 @@ def _expected_mcp(servers: list[dict[str, Any]], env: Mapping[str, str]) -> dict
     return mapping
 
 
-def _yaml_load(module: Any, data: bytes) -> tuple[object, bool]:
-    """Return ``(document, parsed)``. ``parsed`` is false when the text is not one document."""
-    safe_load = getattr(module, "safe_load", None)
-    if not callable(safe_load):
-        return None, False
+class _NoYamlParser(Exception):
+    """Neither ruamel.yaml nor PyYAML could be imported."""
+
+
+class _YamlParseError(Exception):
+    """The text is not one mapping under the duplicate-key-safe loader."""
+
+
+class _DurabilityError(Exception):
+    """``os.replace`` succeeded and the parent-directory sync did not.
+
+    The destination bytes are already the new file. Callers warn and exit 0.
+    """
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+
+def _import_optional(name: str) -> Any | None:
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        return None
+
+
+def _yaml_parser_available() -> bool:
+    return _import_optional("ruamel.yaml") is not None or _import_optional("yaml") is not None
+
+
+def _plain_data(value: object) -> object:
+    """Drop loader-specific mapping types so equality is structural."""
+    if isinstance(value, dict):
+        return {key: _plain_data(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_plain_data(item) for item in value]
+    return value
+
+
+def _load_ruamel(module: Any, text: str) -> object:
+    """Load with ruamel.yaml 0.18's pure safe constructor.
+
+    ``typ="safe"`` without ``pure=True`` can select the libyaml loader, which
+    keeps the last duplicate key. The pure constructor raises
+    ``DuplicateKeyError`` when ``allow_duplicate_keys`` is false. ``None`` on
+    that flag only warns, so false is set explicitly.
+    """
+    yaml_cls = getattr(module, "YAML", None)
+    if not callable(yaml_cls):
+        raise _YamlParseError("ruamel.yaml has no YAML")
+    try:
+        loader = yaml_cls(typ="safe", pure=True)
+    except TypeError:
+        loader = yaml_cls(typ="safe")
+    try:
+        loader.allow_duplicate_keys = False
+    except Exception:
+        pass
+    try:
+        return loader.load(text)
+    except Exception as exc:
+        raise _YamlParseError("ruamel.yaml rejected the document") from exc
+
+
+def _load_pyyaml(module: Any, text: str) -> object:
+    """Load with PyYAML's SafeLoader, rejecting duplicate keys after merges."""
+    constructor = module.constructor
+    mapping_node = module.nodes.MappingNode
+    constructor_error = constructor.ConstructorError
+
+    class _RejectingSafeLoader(module.SafeLoader):
+        def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
+            if not isinstance(node, mapping_node):
+                raise constructor_error(
+                    None,
+                    None,
+                    f"expected a mapping node, but found {node.id}",
+                    node.start_mark,
+                )
+            self.flatten_mapping(node)
+            mapping: dict[Any, Any] = {}
+            for key_node, value_node in node.value:
+                key = self.construct_object(key_node, deep=deep)
+                try:
+                    hash(key)
+                except TypeError as exc:
+                    raise constructor_error(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        "found unhashable key",
+                        key_node.start_mark,
+                    ) from exc
+                if key in mapping:
+                    raise constructor_error(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        "found duplicate key",
+                        key_node.start_mark,
+                    )
+                mapping[key] = self.construct_object(value_node, deep=deep)
+            return mapping
+
+    try:
+        return module.load(text, Loader=_RejectingSafeLoader)
+    except Exception as exc:
+        raise _YamlParseError("PyYAML rejected the document") from exc
+
+
+def _load_document(data: bytes) -> object:
+    """Parse ``data``. Prefer ruamel.yaml, then PyYAML.
+
+    Raises ``_NoYamlParser`` when neither library imports, and
+    ``_YamlParseError`` when the text is not one document.
+    """
     try:
         text = data.decode("utf-8")
-    except UnicodeError:
-        return None, False
-    try:
-        return safe_load(text), True
-    except Exception:
-        return None, False
+    except UnicodeError as exc:
+        raise _YamlParseError("config.yaml is not utf-8") from exc
+    ruamel_yaml = _import_optional("ruamel.yaml")
+    if ruamel_yaml is not None:
+        return _load_ruamel(ruamel_yaml, text)
+    pyyaml = _import_optional("yaml")
+    if pyyaml is None:
+        raise _NoYamlParser()
+    return _load_pyyaml(pyyaml, text)
+
+
+def _parse_mapping(data: bytes) -> dict[Any, Any]:
+    """Return a mapping. An empty document is ``{}``."""
+    document = _load_document(data)
+    if document is None:
+        return {}
+    if not isinstance(document, dict):
+        raise _YamlParseError("config.yaml is not a mapping")
+    plain = _plain_data(document)
+    if not isinstance(plain, dict):
+        raise _YamlParseError("config.yaml is not a mapping")
+    return plain
+
+
+def _without_mcp(document: Mapping[Any, Any]) -> dict[Any, Any]:
+    return {key: value for key, value in document.items() if key != "mcp_servers"}
+
+
+def _without_region(data: bytes) -> bytes:
+    lines = _split_lines(data)
+    region, _saw = _marker_region(lines)
+    if region is None:
+        return data
+    return _join_outside(lines, region, None)
 
 
 def _safety_rejects(old: bytes, new: bytes, servers: list[dict[str, Any]], env: Mapping[str, str]) -> bool:
-    """True when the rendered text must not be written.
+    """True when ``on`` must not write ``new``.
 
-    Missing PyYAML skips the net. A parse failure, an ``mcp_servers`` value
-    other than the shipped names, urls, and include lists, or a change to
-    any other top-level key that already parsed, refuses the write.
+    The old text and the candidate must parse as mappings. The candidate's
+    ``mcp_servers`` must be the shipped block. Every other top-level key from
+    the old parse must survive unchanged. The old text with the marked region
+    removed must not still contain ``mcp_servers`` (escaped and explicit keys).
+    No parser is a rejection; callers that need the distinct message check
+    ``_yaml_parser_available`` first.
     """
     try:
-        module = importlib.import_module("yaml")
-    except ImportError:
-        return False
-    loaded, parsed = _yaml_load(module, new)
-    if not parsed or not isinstance(loaded, dict):
+        previous = _parse_mapping(old)
+        loaded = _parse_mapping(new)
+        remainder = _parse_mapping(_without_region(old))
+    except (_NoYamlParser, _YamlParseError):
         return True
     if loaded.get("mcp_servers") != _expected_mcp(servers, env):
         return True
-    previous, old_parsed = _yaml_load(module, old)
-    if not old_parsed or not isinstance(previous, dict):
+    if _without_mcp(previous) != _without_mcp(loaded):
+        return True
+    return "mcp_servers" in remainder
+
+
+def _removal_proven(before: bytes, after: bytes) -> bool:
+    """True when ``off`` may delete the marked region.
+
+    No YAML library means the markers alone are the proof. A library must
+    parse both sides, see no ``mcp_servers`` afterwards, and see every other
+    top-level key unchanged.
+    """
+    try:
+        parsed_before = _parse_mapping(before)
+        parsed_after = _parse_mapping(after)
+    except _NoYamlParser:
+        return True
+    except _YamlParseError:
         return False
-    for key, value in previous.items():
-        if key == "mcp_servers":
-            continue
-        if loaded.get(key) != value:
-            return True
-    return any(key != "mcp_servers" and key not in previous for key in loaded)
+    if "mcp_servers" in parsed_after:
+        return False
+    return _without_mcp(parsed_before) == parsed_after
 
 
 def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -741,24 +900,48 @@ def _off_done(*, ambiguous: bool, removed: bool) -> int:
     return 0
 
 
+def _off_warn_unchanged(detail: str) -> int:
+    _stderr(f"[hermes-research-mcp] warning: could not update config.yaml ({detail}); left unchanged")
+    return _off_done(ambiguous=False, removed=False)
+
+
+def _warn_durability(detail: str) -> None:
+    _stderr(
+        f"[hermes-research-mcp] warning: config.yaml was updated but the directory sync failed ({detail})"
+    )
+
+
 def _apply_off(path: Path) -> int:
     try:
         listed = os.lstat(path)
-    except OSError:
-        return _off_done(ambiguous=False, removed=False)
+    except OSError as exc:
+        return _off_warn_unchanged(exc.strerror or "os error")
     if stat.S_ISLNK(listed.st_mode) or not stat.S_ISREG(listed.st_mode):
         return _off_done(ambiguous=False, removed=False)
     try:
         data, info = _read_regular(path)
-    except OSError:
-        return _off_done(ambiguous=False, removed=False)
+    except OSError as exc:
+        return _off_warn_unchanged(exc.strerror or "os error")
     lines = _split_lines(data)
     region, saw = _marker_region(lines)
     if region is None:
         return _off_done(ambiguous=saw, removed=False)
     if data.startswith(_BOM) or _has_doc_end(lines):
         return _off_done(ambiguous=False, removed=False)
-    _commit(path, data, _join_outside(lines, region, None), info)
+    new = _join_outside(lines, region, None)
+    if not _removal_proven(data, new):
+        _stderr(
+            "[hermes-research-mcp] warning: managed block did not parse as a removable region; "
+            "config.yaml left unchanged"
+        )
+        return _off_done(ambiguous=False, removed=False)
+    try:
+        _commit(path, data, new, info)
+    except _DurabilityError as exc:
+        _warn_durability(exc.detail)
+        return _off_done(ambiguous=False, removed=True)
+    except OSError as exc:
+        return _off_warn_unchanged(exc.strerror or "os error")
     return _off_done(ambiguous=False, removed=True)
 
 
@@ -799,9 +982,14 @@ def _apply_on(path: Path, definition_path: Path, header_env: Mapping[str, str]) 
     else:
         pad = _region_has_pad(lines, region)
         new = _join_outside(lines, region, _block_bytes(servers, header_env, data, pad=pad))
+    if not _yaml_parser_available():
+        return _refuse("no YAML parser available (ruamel.yaml / PyYAML); research MCP not applied")
     if _safety_rejects(data, new, servers, header_env):
         return _refuse("rendered config failed the YAML safety check")
-    _commit(path, data, new, info)
+    try:
+        _commit(path, data, new, info)
+    except _DurabilityError as exc:
+        _warn_durability(exc.detail)
     _stdout(f"[hermes-research-mcp] on: {len(servers)} servers")
     return 0
 
@@ -814,6 +1002,7 @@ def apply(home: Path, definition: Path | None = None) -> int:
     ``off`` does not open that path.
     """
     definition_path = DEFAULT_DEFINITION if definition is None else definition
+    mode = "off"
     try:
         file_env = _home_dotenv(home)
         mode, unknown = _parse_mode(_mode_raw(file_env))
@@ -823,8 +1012,17 @@ def apply(home: Path, definition: Path | None = None) -> int:
         if mode == "off":
             return _apply_off(path)
         return _apply_on(path, definition_path, _header_env(file_env))
+    except _DurabilityError as exc:
+        _warn_durability(exc.detail)
+        if mode == "off":
+            _stdout("[hermes-research-mcp] off: removed")
+        else:
+            _stdout("[hermes-research-mcp] on")
+        return 0
     except OSError as exc:
         detail = exc.strerror or "os error"
+        if mode == "off":
+            return _off_warn_unchanged(detail)
         _stderr(f"[hermes-research-mcp] refuse: could not update config.yaml ({detail})")
         return 1
 
