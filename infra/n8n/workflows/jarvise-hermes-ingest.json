@@ -18,18 +18,18 @@
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
       "position": [0, 0],
-      "notes": "Container timezone is Asia/Bangkok. Stage A template only — keep inactive until Stage C cutover. OpenClaw jrvsNewsIngest0719 stays the producer until then."
+      "notes": "Asia/Bangkok. Ships inactive. Activate in the n8n UI after the owner's OK. CLI import does not activate."
     },
     {
       "parameters": {
-        "jsCode": "const now = new Date();\nconst parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Bangkok', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hour12: false }).formatToParts(now);\nconst get = (t) => parts.find((p) => p.type === t)?.value;\nconst hour = Number(get('hour'));\nconst slotHour = hour < 13 ? '07' : '19';\nconst slot = `${get('year')}-${get('month')}-${get('day')}T${slotHour}`;\nreturn [{ json: { slot } }];"
+        "jsCode": "const now = new Date();\nconst parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Bangkok', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hour12: false }).formatToParts(now);\nconst get = (t) => parts.find((p) => p.type === t)?.value;\nconst hour = Number(get('hour'));\nlet y = get('year');\nlet m = get('month');\nlet d = get('day');\nlet slotHour = '19';\nif (hour < 7) {\n  const prev = new Date(Date.UTC(Number(y), Number(m) - 1, Number(d)));\n  prev.setUTCDate(prev.getUTCDate() - 1);\n  y = String(prev.getUTCFullYear());\n  m = String(prev.getUTCMonth() + 1).padStart(2, '0');\n  d = String(prev.getUTCDate()).padStart(2, '0');\n} else if (hour < 19) {\n  slotHour = '07';\n}\nconst slot = `${y}-${m}-${d}T${slotHour}`;\nreturn [{ json: { slot } }];"
       },
       "id": "code-hermes-slot",
       "name": "Build Bangkok slot",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [220, 0],
-      "notes": "Fixed slot field only. No prompt, tools, paths, or commands."
+      "notes": "Adapter label YYYY-MM-DDTHH for the current Bangkok window. No prompt, tools, paths, or commands."
     },
     {
       "parameters": {
@@ -52,7 +52,7 @@
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify({ slot: $json.slot }) }}",
         "options": {
-          "timeout": 660000
+          "timeout": 600000
         }
       },
       "id": "http-hermes-ingest",
@@ -60,7 +60,10 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [460, 0],
-      "notes": "Authenticated fixed POST /ingest. Render __JARVISE_HERMES_INGEST_TOKEN__ with infra/docker/render-n8n-hermes-ingest.sh. Do not import while OpenClaw is the producer."
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000,
+      "notes": "POST /ingest. Timeout 600000 ms is the adapter deadline. Render with infra/docker/render-n8n-hermes-ingest.sh. A replay of a published slot is not a second file."
     }
   ],
   "connections": {
@@ -80,8 +83,8 @@
     "jarvise": {
       "paper_only": true,
       "no_order_placement": true,
-      "stage": "A-dormant",
-      "import": "infra/docker/render-n8n-hermes-ingest.sh then n8n import:workflow. Keep inactive until Stage C. Do not import live-reconcile."
+      "stage": "C",
+      "import": "infra/docker/render-n8n-hermes-ingest.sh then n8n import:workflow. Import deactivates and does not activate. Activate in the n8n UI after the owner's OK. Do not import live-reconcile."
     }
   },
   "pinData": {},

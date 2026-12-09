@@ -1,24 +1,38 @@
 #!/usr/bin/env bash
-# Render __JARVISE_HERMES_INGEST_TOKEN__ into a unique temp copy of jarvise-hermes-ingest.json.
-# Does not print the token. Does not edit /opt/jarvise/.env. Does not publish/activate.
+# Render Hermes digest workflows into a unique temp directory.
+# jarvise-hermes-ingest.json needs JARVISE_HERMES_INGEST_TOKEN.
+# jarvise-hermes-backfill.json also needs JARVISE_JOBS_TOKEN.
+# Does not print tokens. Does not edit /opt/jarvise/.env. Does not activate.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-SRC="$ROOT/infra/n8n/workflows/jarvise-hermes-ingest.json"
+SRC="$ROOT/infra/n8n/workflows"
 OUT="$(mktemp -d "${TMPDIR:-/tmp}/jarvise-n8n-hermes.XXXXXX")"
 chmod 700 "$OUT"
-if [[ -z "${JARVISE_HERMES_INGEST_TOKEN:-}" ]]; then
-  echo "JARVISE_HERMES_INGEST_TOKEN is unset; refusing to render" >&2
+
+refuse() {
+  echo "$1" >&2
   exit 1
+}
+
+if [[ -z "${JARVISE_HERMES_INGEST_TOKEN:-}" ]]; then
+  refuse "JARVISE_HERMES_INGEST_TOKEN is unset; refusing to render"
 fi
 if [[ "$JARVISE_HERMES_INGEST_TOKEN" == "__JARVISE_HERMES_INGEST_TOKEN__" ]]; then
-  echo "JARVISE_HERMES_INGEST_TOKEN is still the placeholder; refusing to render" >&2
-  exit 1
+  refuse "JARVISE_HERMES_INGEST_TOKEN is still the placeholder; refusing to render"
 fi
 if [[ ${#JARVISE_HERMES_INGEST_TOKEN} -lt 16 ]]; then
-  echo "JARVISE_HERMES_INGEST_TOKEN is too short; refusing to render" >&2
-  exit 1
+  refuse "JARVISE_HERMES_INGEST_TOKEN is too short; refusing to render"
 fi
-[[ -f "$SRC" ]] || { echo "missing $SRC" >&2; exit 1; }
+if [[ -z "${JARVISE_JOBS_TOKEN:-}" ]]; then
+  refuse "JARVISE_JOBS_TOKEN is unset; refusing to render"
+fi
+if [[ "$JARVISE_JOBS_TOKEN" == "__JARVISE_JOBS_TOKEN__" ]]; then
+  refuse "JARVISE_JOBS_TOKEN is still the placeholder; refusing to render"
+fi
+if [[ ${#JARVISE_JOBS_TOKEN} -lt 16 ]]; then
+  refuse "JARVISE_JOBS_TOKEN is too short; refusing to render"
+fi
+
 python3 - "$SRC" "$OUT" <<'PY'
 import json
 import os
@@ -27,28 +41,45 @@ from pathlib import Path
 
 src = Path(sys.argv[1])
 out = Path(sys.argv[2])
-token = os.environ.get("JARVISE_HERMES_INGEST_TOKEN", "")
-if not token or token == "__JARVISE_HERMES_INGEST_TOKEN__":
-    raise SystemExit("refusing to render without a real token")
-raw = src.read_text(encoding="utf-8")
-if "__JARVISE_HERMES_INGEST_TOKEN__" not in raw:
-    raise SystemExit("placeholder missing in source workflow")
-# JSON-escape the token so quotes/control chars cannot break the workflow body.
-escaped = json.dumps(token)[1:-1]
-rendered = raw.replace("__JARVISE_HERMES_INGEST_TOKEN__", escaped)
-if "__JARVISE_HERMES_INGEST_TOKEN__" in rendered:
-    raise SystemExit("render failed")
-if "openclaw" in rendered.lower() and "hooks/agent" in rendered:
-    raise SystemExit("refusing to render an OpenClaw workflow with this script")
-dest = out / src.name
-dest.write_text(rendered, encoding="utf-8")
-os.chmod(dest, 0o600)
-print(f"rendered {dest.name} under {out} (mode 0600)")
+ingest = os.environ.get("JARVISE_HERMES_INGEST_TOKEN", "")
+jobs = os.environ.get("JARVISE_JOBS_TOKEN", "")
+if (
+    not ingest
+    or ingest == "__JARVISE_HERMES_INGEST_TOKEN__"
+    or not jobs
+    or jobs == "__JARVISE_JOBS_TOKEN__"
+):
+    raise SystemExit("refusing to render without real tokens")
+ingest_escaped = json.dumps(ingest)[1:-1]
+jobs_escaped = json.dumps(jobs)[1:-1]
+names = ("jarvise-hermes-ingest.json", "jarvise-hermes-backfill.json")
+for name in names:
+    path = src / name
+    if not path.is_file():
+        raise SystemExit(f"missing {path}")
+    raw = path.read_text(encoding="utf-8")
+    if "__JARVISE_HERMES_INGEST_TOKEN__" not in raw:
+        raise SystemExit(f"ingest placeholder missing in {name}")
+    if name.endswith("backfill.json") and "__JARVISE_JOBS_TOKEN__" not in raw:
+        raise SystemExit(f"jobs placeholder missing in {name}")
+    rendered = raw.replace("__JARVISE_HERMES_INGEST_TOKEN__", ingest_escaped)
+    rendered = rendered.replace("__JARVISE_JOBS_TOKEN__", jobs_escaped)
+    if "__JARVISE_HERMES_INGEST_TOKEN__" in rendered or "__JARVISE_JOBS_TOKEN__" in rendered:
+        raise SystemExit(f"render failed for {name}")
+    if "hooks/agent" in rendered or "openclaw:" in rendered.lower():
+        raise SystemExit(f"refusing to render a retired hook workflow: {name}")
+    dest = out / name
+    dest.write_text(rendered, encoding="utf-8")
+    os.chmod(dest, 0o600)
+    print(f"rendered {dest.name} under {out} (mode 0600)")
 PY
-echo "Keep the workflow inactive until Stage C cutover."
-echo "Import-only commands (token not printed; do not publish/activate here):"
-echo "  docker cp $OUT/jarvise-hermes-ingest.json jarvise-n8n-1:/tmp/jarvise-hermes-ingest.json"
-echo "  docker exec jarvise-n8n-1 n8n import:workflow --input=/tmp/jarvise-hermes-ingest.json"
-echo "  docker exec jarvise-n8n-1 rm -f /tmp/jarvise-hermes-ingest.json"
+
+echo "CLI import deactivates the workflow and does not activate it."
+echo "Activate in the n8n UI after the owner's OK. Do not publish from this script."
+echo "Import (tokens not printed). Do not copy a root 0600 file into the container (EACCES):"
+for name in jarvise-hermes-ingest.json jarvise-hermes-backfill.json; do
+  echo "  docker exec -i jarvise-n8n-1 sh -c 'cat > /tmp/${name}' < ${OUT}/${name}"
+  echo "  docker exec jarvise-n8n-1 n8n import:workflow --input=/tmp/${name}"
+  echo "  docker exec jarvise-n8n-1 rm -f /tmp/${name}"
+done
 echo "Then: rm -rf $OUT"
-echo "Publish/activation is Stage C only. Do not activate while jrvsNewsIngest0719 is canonical."

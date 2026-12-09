@@ -47,7 +47,7 @@
         260,
         0
       ],
-      "notes": "Refreshes the Home news context 30 min after the OpenClaw digest run: GDELT watchlist headlines (Google News RSS fallback when GDELT throttles) plus saved digests, compared with next daily closes. Writes data/analytics/news-reaction/latest.json. Context only: never a trade signal, never touches approvals, the ledger or doctrine."
+      "notes": "Refreshes the Home news context 30 min after the Hermes digest run: GDELT watchlist headlines (Google News RSS fallback when GDELT throttles) plus saved digests, compared with next daily closes. Writes data/analytics/news-reaction/latest.json. Context only: never a trade signal, never touches approvals, the ledger or doctrine."
     }
   ],
   "connections": {

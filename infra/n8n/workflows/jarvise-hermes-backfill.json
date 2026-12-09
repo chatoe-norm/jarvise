@@ -1,6 +1,6 @@
 {
-  "id": "jrvsNewsBackfill0720",
-  "name": "Jarvise news ingest backfill",
+  "id": "jrvsHermesBackfill0720",
+  "name": "Jarvise Hermes news backfill",
   "nodes": [
     {
       "parameters": {
@@ -13,12 +13,12 @@
           ]
         }
       },
-      "id": "cron-news-backfill",
+      "id": "cron-hermes-backfill",
       "name": "07:20 and 19:20 ICT",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
       "position": [0, 0],
-      "notes": "20 minutes after 07:00 and 19:00 Asia/Bangkok, after the 600 s hook timeout. Inactive until the owner imports it. n8n retry cannot wait out a gateway freeze."
+      "notes": "20 minutes after 07:00 and 19:00 Asia/Bangkok, after the adapter deadline. Ships inactive. Activate in the n8n UI after the owner's OK."
     },
     {
       "parameters": {
@@ -42,7 +42,10 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [280, 0],
-      "notes": "Jobs reads digest filenames on the read-only /digests mount and claims one Redis key. No body. Placeholder only."
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000,
+      "notes": "Jobs reads digest filenames on the read-only /digests mount and claims one Redis key. Response slot_label is the adapter label. Placeholder only."
     },
     {
       "parameters": {
@@ -74,18 +77,18 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [560, 0],
-      "notes": "True calls the hook once. False stops. A second run in the same slot is already claimed."
+      "notes": "True calls hermes-ingest once for slot_label. False stops. A claimed slot is not fired again. A replay of a published slot is not a second file."
     },
     {
       "parameters": {
         "method": "POST",
-        "url": "http://openclaw:18789/hooks/agent",
+        "url": "http://hermes-ingest:8092/ingest",
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
             {
               "name": "Authorization",
-              "value": "Bearer __OPENCLAW_HOOK_TOKEN__"
+              "value": "Bearer __JARVISE_HERMES_INGEST_TOKEN__"
             },
             {
               "name": "Content-Type",
@@ -95,17 +98,20 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ message: 'Run one news digest now. Follow AGENTS.md and WATCHLIST.md in this workspace. Write /home/node/.openclaw/workspace-ingest/digests/' + $json.file + '. At most 8 items on chips, AI labs, the named people, geopolitics, or the Federal Reserve. Each item needs a primary URL and a time. Paper context for BTC/ETH only. End with: Not a trade signal. Do not write /home/node/.openclaw/exports/. Do not place orders. Do not change trading rules.', name: 'n8n news-ingest-backfill', agentId: 'ingest', sessionMode: 'isolated', deliver: false, timeoutSeconds: 600 }) }}",
+        "jsonBody": "={{ JSON.stringify({ slot: $json.slot_label }) }}",
         "options": {
-          "timeout": 660000
+          "timeout": 600000
         }
       },
-      "id": "http-openclaw-backfill",
-      "name": "POST OpenClaw backfill hook",
+      "id": "http-hermes-backfill",
+      "name": "POST Hermes ingest",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [840, 0],
-      "notes": "One shot. No n8n retry is configured: once more means once. deliver false. Render with infra/docker/render-n8n-news-backfill.sh. Do not commit a real token."
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000,
+      "notes": "Uses the slot_label from digest-slot-check. Timeout 600000 ms is the adapter deadline. Render with infra/docker/render-n8n-hermes-ingest.sh. Do not commit a real token."
     }
   ],
   "connections": {
@@ -117,7 +123,7 @@
     },
     "Fire if digest missing": {
       "main": [
-        [{ "node": "POST OpenClaw backfill hook", "type": "main", "index": 0 }],
+        [{ "node": "POST Hermes ingest", "type": "main", "index": 0 }],
         []
       ]
     }
@@ -131,7 +137,7 @@
     "jarvise": {
       "paper_only": true,
       "no_order_placement": true,
-      "import": "infra/docker/render-n8n-news-backfill.sh renders the jobs token and the OpenClaw hook token into a temp file. Keep inactive until the owner imports it by hand. infra/docker/render-n8n-jobs-workflows.sh skips this file. Do not commit a real token. Do not import the live-reconcile workflow."
+      "import": "infra/docker/render-n8n-hermes-ingest.sh renders the jobs token and the Hermes ingest token into mode 0600 temp files. import:workflow deactivates and does not activate. Activate in the n8n UI after the owner's OK. render-n8n-jobs-workflows.sh skips this file. Do not commit a real token. Do not import the live-reconcile workflow."
     }
   },
   "pinData": {},
