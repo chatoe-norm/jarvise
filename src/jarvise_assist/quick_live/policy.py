@@ -1,9 +1,9 @@
 """Pure Quick risk policy for bot entries (PR-7a).
 
-Not wired. Nothing here reads a database, the clock, the network, or a file.
-PR-7b (ledger integration) and the later confirm call-out (D5) are what
-enforce a decision. Hand Quick is out of scope: callers must not ask this
-module about a hand entry.
+Nothing here reads a database, the clock, the network, or a file. The ledger
+calls ``evaluate`` inside the admission transaction (PR-7b). The confirm
+call-out is a later PR (D5). Hand Quick is out of scope: callers must not ask
+this module about a hand entry.
 
 The day starts at ``quick_day_reset_time`` in Asia/Bangkok. Decision D2 makes
 the default 00:00, not the spec's 07:30. ``day_id`` is the calendar date of
@@ -131,6 +131,10 @@ _POLICY_MONEY = Context(prec=POLICY_DECIMAL_PREC)
 
 TradeClass = Literal["loss", "win", "flat"]
 
+# A closed-trade row is ``(closed_ms, net_r)``. ``Sequence[object]`` keeps a
+# list or a namedtuple of those two fields, which ``_trade_row`` already checks.
+TradeRow = tuple[int, Decimal] | Sequence[object]
+
 
 class PolicyInvalid(ValueError):
     """Merged settings failed ``validate_invariants``.
@@ -217,20 +221,32 @@ class PolicyInput:
     open_positions: tuple[tuple[str, str], ...]
     closed_trades: tuple[tuple[int, Decimal], ...]
     reenable_baseline_ms: int = 0
+    # Frozen day start. ``None`` uses ``day_window(now_ms, reset)``. The ledger
+    # passes the open day record so a mid-day reset change does not move the
+    # streak cutoff.
+    day_start_ms: int | None = None
 
 
 @dataclass(frozen=True)
 class PolicyDecision:
-    """``ok`` is true only when ``reason`` is empty. A refusal uses one code."""
+    """``ok`` is true only when ``reason`` is empty. A refusal uses one code.
+
+    ``detail`` is a short token. An exception path uses ``exc:`` plus the
+    exception type name and no values. An invariant failure lists the
+    comparison names. Empty means there is no extra token.
+    """
 
     ok: bool
     reason: str
+    detail: str = ""
 
     def __post_init__(self) -> None:
         if self.ok != (self.reason == ""):
             raise ValueError("reason")
         if not self.ok and self.reason not in REFUSAL_ORDER:
             raise ValueError("reason")
+        if type(self.detail) is not str:
+            raise ValueError("detail")
 
 
 def _require_registry_bounds(settings: PolicySettings) -> None:
@@ -514,7 +530,7 @@ def _classify_trade(net_r: Decimal, min_r: Decimal) -> TradeClass:
 
 
 def consecutive_losses(
-    trades: Sequence[object],
+    trades: Sequence[TradeRow],
     *,
     day_start_ms: int,
     reenable_baseline_ms: int,
@@ -671,11 +687,12 @@ def evaluate(proposal: PolicyInput) -> PolicyDecision:
     try:
         return _evaluate(proposal)
     except Exception as exc:
+        decision = PolicyDecision(False, POLICY_INVALID, f"exc:{type(exc).__name__}")
         try:
             logger.warning("quick_policy_refused exc=%s", type(exc).__name__)
         except Exception:
-            return PolicyDecision(False, POLICY_INVALID)
-        return PolicyDecision(False, POLICY_INVALID)
+            return decision
+        return decision
 
 
 def _money_invalid(value: object, *, require_positive: bool) -> bool:
@@ -707,17 +724,24 @@ def _evaluate(proposal: PolicyInput) -> PolicyDecision:
         or _side_invalid(proposal.side)
         or _baseline_invalid(proposal.reenable_baseline_ms, proposal.now_ms)
     ):
-        return PolicyDecision(False, POLICY_INVALID)
+        return PolicyDecision(False, POLICY_INVALID, "money")
     reasons = validate_invariants(
         proposal.settings,
         proposal.risk_pct_frozen,
         proposal.fee_bps_per_side,
     )
-    if reasons or type(proposal.same_side_cap) is not int or proposal.same_side_cap < 1:
-        return PolicyDecision(False, POLICY_INVALID)
+    if reasons:
+        return PolicyDecision(False, POLICY_INVALID, ",".join(reasons))
+    if type(proposal.same_side_cap) is not int or proposal.same_side_cap < 1:
+        return PolicyDecision(False, POLICY_INVALID, "same_side_cap")
     if group_of(proposal.symbol, proposal.settings.corr_groups) is None:
         return PolicyDecision(False, UNMAPPED_SYMBOL)
-    start_ms = day_window(proposal.now_ms, proposal.settings.day_reset_time)[1]
+    if proposal.day_start_ms is None:
+        start_ms = day_window(proposal.now_ms, proposal.settings.day_reset_time)[1]
+    elif type(proposal.day_start_ms) is not int:
+        return PolicyDecision(False, POLICY_INVALID, "day_start")
+    else:
+        start_ms = proposal.day_start_ms
     count = consecutive_losses(
         proposal.closed_trades,
         day_start_ms=start_ms,

@@ -1,0 +1,662 @@
+"""Bot-Quick day record, streak lock, and the admission policy adapter.
+
+Decimals only. This module does not call the network. The equity figure is
+the one the admission already read: USDT wallet balance plus unrealised PnL.
+``U = day_start_equity × risk_pct_frozen / 100``, frozen on the first
+admission attempt of the day that has a valid policy and a positive equity.
+A later change of ``quick_risk_pct`` or ``quick_day_reset_time`` applies on
+the next day record. The open record keeps its window, its equity, and its U.
+
+``Proposal.u`` must equal that frozen U. The sizing basis
+``min(live equity, day_start_equity)`` is the caller's quantity limit, not a
+second unit. A smaller live-equity unit is ``u_mismatch`` as well. Planned
+risk above 1 U stays the caller's number (D12); the day cap is what limits it.
+
+The day-loss sum is ``ledger.day_gross_loss_usdt``: signed fee and funding
+segments whose exchange event time is in ``[day_start_ms, day_end_ms)``.
+Profits do not reduce it. Open exposure stays the ledger's planned-risk
+figure in each plan's own stored U (D12). It is not recomputed when the day
+rolls. Hand Quick rows are not read.
+
+A loss streak that reaches ``quick_max_consec_losses`` writes a lock for
+that ``day_id``. A later win does not clear it. The lock applies only on
+that day: the next day's count starts over, and the old row does not block.
+Owner re-enable clears the lock and stamps ``reenable_baseline_ms`` from the
+``now_ms`` the caller passes. It does not touch the day record or the day cap.
+A baseline after ``now_ms`` is ``policy_invalid``, so the stamp and the
+admission clock have to be the same reading.
+
+The decide savepoint rolls the plan back on a refusal. The day record and
+the lock are staged here and written by ``persist_policy_writes`` after that
+rollback, still inside the outer ``BEGIN IMMEDIATE``, so a refusal keeps them.
+"""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+from collections.abc import Sequence
+from dataclasses import dataclass
+from decimal import Context, Decimal, localcontext
+
+from jarvise_assist.quick_live.policy import (
+    POLICY_DECIMAL_PREC,
+    PolicyInput,
+    consecutive_losses,
+    day_window,
+    evaluate,
+    load_policy_settings,
+    streak_locked,
+    validate_invariants,
+)
+from jarvise_assist.quick_live.settings_inert import parse_clock_text
+
+logger = logging.getLogger(__name__)
+
+_MONEY = Context(prec=POLICY_DECIMAL_PREC)
+_HUNDRED = Decimal(100)
+_VENUES = frozenset({"demo", "live", "paper"})
+_LOCK_ACTORS = frozenset({"ledger", "owner"})
+EQUITY_UNAVAILABLE = "equity_unavailable"
+U_MISMATCH = "u_mismatch"
+
+
+@dataclass
+class PolicyWrites:
+    """Rows to insert after the decide savepoint rolls back or releases."""
+
+    day: tuple[object, ...] | None = None
+    lock: tuple[object, ...] | None = None
+
+
+@dataclass(frozen=True)
+class DayRecord:
+    """One frozen day. ``u`` is the unit the proposal must match."""
+
+    day_id: str
+    day_start_ms: int
+    day_end_ms: int
+    reset_hhmm: str
+    day_start_equity: Decimal
+    risk_pct_frozen: Decimal
+    u: Decimal
+    frozen_at_ms: int
+
+
+@dataclass(frozen=True)
+class StreakState:
+    """Missing row is unlocked with baseline 0. A bad row is not this."""
+
+    locked: bool
+    locked_day_id: str | None
+    reenable_baseline_ms: int
+    set_by: str
+
+
+def read_admission_equity(reader: object) -> Decimal | None:
+    """Wallet plus unrealised PnL. ``None`` means do not freeze a number.
+
+    Wallet is the USDT balance, not available balance. Unrealised is the
+    cached sum from the admission's account-wide position read. A missing
+    method, a non-decimal, a non-finite value, or a total at or below zero
+    is a failed read.
+    """
+    try:
+        wallet = _wallet_usdt(reader)
+        upnl = _unrealized_usdt(reader)
+    except Exception as exc:
+        logger.warning("quick_equity_unavailable exc=%s", type(exc).__name__)
+        return None
+    if wallet is None or upnl is None:
+        return None
+    with localcontext(_MONEY):
+        total = wallet + upnl
+    if not total.is_finite() or total <= 0:
+        return None
+    return total
+
+
+def policy_slot(intent: object) -> int:
+    """Slots for the policy. A flat plan that still holds an attempt counts.
+
+    ``IntentView.slot`` is 0 when a permanent close keeps a pending or held
+    attempt. That hole still holds the slot. Released, quarantined, and
+    settling plans already carry ``slot`` 1 unless they are that hole.
+    """
+    slot = getattr(intent, "slot", 0)
+    pending = bool(getattr(intent, "pending", False))
+    hold = bool(getattr(intent, "hold", False))
+    if type(slot) is int and slot > 0:
+        return slot
+    if pending or hold:
+        return 1
+    return 0
+
+
+def reenable_streak(
+    conn: sqlite3.Connection,
+    *,
+    venue: str,
+    account_fp: str,
+    now_ms: int,
+) -> tuple[bool, str]:
+    """Clear the lock and set the baseline to ``now_ms``. One write.
+
+    Does not read the clock and does not change the day record. The caller
+    passes the same ``now_ms`` it would hand to an admission.
+    """
+    if type(now_ms) is not int or now_ms < 0:
+        return False, "now_ms"
+    venue_s = venue.strip().lower()
+    account_s = account_fp.strip()
+    if venue_s not in _VENUES or account_s == "":
+        return False, "account"
+    row = conn.execute(
+        """
+        SELECT 1 FROM assist_quick_account
+        WHERE venue=? AND account_fp=?
+        """,
+        (venue_s, account_s),
+    ).fetchone()
+    if row is None:
+        return False, "missing"
+    from jarvise_ingest.db import transaction
+
+    with transaction(conn):
+        conn.execute(
+            """
+            INSERT INTO assist_quick_streak_lock (
+                venue, account_fp, locked, locked_at_ms, locked_day_id,
+                reenable_baseline_ms, set_by
+            ) VALUES (?, ?, 0, NULL, NULL, ?, 'owner')
+            ON CONFLICT(venue, account_fp) DO UPDATE SET
+                locked=0,
+                locked_day_id=NULL,
+                reenable_baseline_ms=excluded.reenable_baseline_ms,
+                set_by='owner'
+            """,
+            (venue_s, account_s, now_ms),
+        )
+    return True, "reenabled"
+
+
+def persist_policy_writes(conn: sqlite3.Connection, writes: PolicyWrites) -> None:
+    """Insert the staged day row and lock. Conflict on the day keeps the first U."""
+    if writes.day is not None:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_day_record (
+                venue, account_fp, day_id, day_start_ms, day_end_ms, reset_hhmm,
+                day_start_equity, risk_pct_frozen, u, frozen_at_ms
+            ) VALUES (?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(venue, account_fp, day_id) DO NOTHING
+            """,
+            writes.day,
+        )
+    if writes.lock is not None:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_streak_lock (
+                venue, account_fp, locked, locked_at_ms, locked_day_id,
+                reenable_baseline_ms, set_by
+            ) VALUES (?, ?, 1, ?, ?, ?, 'ledger')
+            ON CONFLICT(venue, account_fp) DO UPDATE SET
+                locked=1,
+                locked_at_ms=excluded.locked_at_ms,
+                locked_day_id=excluded.locked_day_id,
+                set_by='ledger'
+            WHERE assist_quick_streak_lock.locked=0
+               OR assist_quick_streak_lock.locked_day_id IS NOT excluded.locked_day_id
+            """,
+            writes.lock,
+        )
+
+
+def assess_policy(
+    conn: sqlite3.Connection,
+    view: object,
+    *,
+    bundle_unit: Decimal,
+    bundle_risk: Decimal,
+    bundle_side: str,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    now_ms: int,
+    equity: Decimal | None,
+    settings: object,
+    writes: PolicyWrites,
+) -> object | None:
+    """Refuse, or ``None`` when the policy allows the entry.
+
+    May stage a day insert and a lock insert on ``writes``. It does not
+    execute them. ``LedgerResult`` is returned as an opaque object so this
+    module's type checker does not need the ledger dataclass at import time
+    beyond the runtime class.
+    """
+    from jarvise_assist.quick_live.ledger import LedgerResult
+
+    try:
+        return _assess(
+            conn,
+            view,
+            bundle_unit=bundle_unit,
+            bundle_risk=bundle_risk,
+            bundle_side=bundle_side,
+            venue=venue,
+            account_fp=account_fp,
+            symbol=symbol,
+            now_ms=now_ms,
+            equity=equity,
+            settings=settings,
+            writes=writes,
+        )
+    except Exception as exc:
+        logger.warning("quick_policy_refused exc=%s", type(exc).__name__)
+        return LedgerResult(False, "policy_invalid", detail=f"exc:{type(exc).__name__}")
+
+
+def _assess(
+    conn: sqlite3.Connection,
+    view: object,
+    *,
+    bundle_unit: Decimal,
+    bundle_risk: Decimal,
+    bundle_side: str,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    now_ms: int,
+    equity: Decimal | None,
+    settings: object,
+    writes: PolicyWrites,
+) -> object | None:
+    from jarvise_assist.quick_config import get_quick_config
+    from jarvise_assist.quick_live.ledger import (
+        LedgerResult,
+        _fills,
+        _funding_attributions,
+        _funding_settles,
+        _plan_rows,
+        day_gross_loss_usdt,
+    )
+    from jarvise_assist.quick_live.repo import inert_overrides
+
+    if type(now_ms) is not int or now_ms < 0:
+        return LedgerResult(False, "policy_invalid", detail="now_ms")
+    config = get_quick_config(conn)
+    risk = _config_decimal(config.values, "quick_risk_pct")
+    fee = _config_decimal(config.values, "quick_fee_bps_per_side")
+    same_side = config.values.get("quick_same_side_cap")
+    if risk is None or fee is None or type(same_side) is not int or isinstance(same_side, bool):
+        return LedgerResult(False, "policy_invalid", detail="config")
+    if same_side < 1:
+        return LedgerResult(False, "policy_invalid", detail="same_side_cap")
+    policy = load_policy_settings(inert_overrides(conn))
+    reasons = validate_invariants(policy, risk, fee)
+    if reasons:
+        return LedgerResult(False, "policy_invalid", detail=",".join(reasons))
+    if equity is None or type(equity) is not Decimal or not equity.is_finite() or equity <= 0:
+        return LedgerResult(False, EQUITY_UNAVAILABLE)
+    record = _day_record(
+        conn,
+        venue=venue,
+        account_fp=account_fp,
+        now_ms=now_ms,
+        equity=equity,
+        risk_pct=risk,
+        reset_hhmm=policy.day_reset_time,
+        writes=writes,
+    )
+    if not isinstance(record, DayRecord):
+        return LedgerResult(False, "policy_invalid", detail="day_record")
+    if bundle_unit != record.u:
+        return LedgerResult(False, U_MISMATCH)
+    loss_usdt, _incomplete = day_gross_loss_usdt(
+        conn,
+        venue,
+        account_fp,
+        settings,  # type: ignore[arg-type]
+        day_start_ms=record.day_start_ms,
+        day_end_ms=record.day_end_ms,
+    )
+    with localcontext(_MONEY):
+        gross_u = loss_usdt / record.u
+    if not gross_u.is_finite() or gross_u < 0:
+        return LedgerResult(False, "policy_invalid", detail="gross")
+    exposure = getattr(view, "quick_exposure", None)
+    if type(exposure) is not Decimal or not exposure.is_finite() or exposure < 0:
+        return LedgerResult(False, "policy_invalid", detail="exposure")
+    intents = getattr(view, "intents", ())
+    slots = 0
+    positions: list[tuple[str, str]] = []
+    for intent in intents:
+        held = policy_slot(intent)
+        slots += held
+        if held > 0:
+            positions.append((str(intent.symbol), str(intent.side)))
+    plans = _plan_rows(conn, venue, account_fp)
+    settles = _funding_settles(conn, venue, {str(plan["intent_id"]) for plan in plans})
+    fills = _fills(conn, venue, account_fp)
+    funding = _funding_attributions(
+        conn,
+        venue,
+        account_fp,
+        settings,  # type: ignore[arg-type]
+        plans,
+        fills,
+        settles,
+    )
+    closed = _closed_rows(
+        intents,
+        plans,
+        fills,
+        funding,
+        now_ms=now_ms,
+    )
+    if isinstance(closed, str):
+        return LedgerResult(False, "policy_invalid", detail=closed)
+    streak = _read_streak(conn, venue, account_fp, now_ms)
+    if isinstance(streak, str):
+        return LedgerResult(False, "policy_invalid", detail=streak)
+    count = consecutive_losses(
+        closed,
+        day_start_ms=record.day_start_ms,
+        reenable_baseline_ms=streak.reenable_baseline_ms,
+        min_r=policy.streak_min_r,
+    )
+    lock_applies = streak.locked and streak.locked_day_id == record.day_id
+    if streak_locked(count, policy.max_consec_losses) and not lock_applies:
+        writes.lock = (
+            venue,
+            account_fp,
+            now_ms,
+            record.day_id,
+            streak.reenable_baseline_ms,
+        )
+        lock_applies = True
+    decision = evaluate(
+        PolicyInput(
+            settings=policy,
+            risk_pct_frozen=record.risk_pct_frozen,
+            fee_bps_per_side=fee,
+            same_side_cap=same_side,
+            now_ms=now_ms,
+            symbol=symbol,
+            side=bundle_side,
+            proposed_u=bundle_risk,
+            gross_loss_u=gross_u,
+            open_exposure_u=exposure,
+            held_slots=slots,
+            open_positions=tuple(positions),
+            closed_trades=tuple(closed),
+            reenable_baseline_ms=streak.reenable_baseline_ms,
+            day_start_ms=record.day_start_ms,
+        )
+    )
+    if decision.detail.startswith("exc:"):
+        logger.warning("quick_policy_refused exc=%s", decision.detail.removeprefix("exc:"))
+    if decision.reason in {"policy_invalid", "unmapped_symbol"}:
+        return LedgerResult(False, decision.reason, detail=decision.detail)
+    if lock_applies:
+        return LedgerResult(False, "streak_lock")
+    if not decision.ok:
+        return LedgerResult(False, decision.reason, detail=decision.detail)
+    return None
+
+
+def _day_record(
+    conn: sqlite3.Connection,
+    *,
+    venue: str,
+    account_fp: str,
+    now_ms: int,
+    equity: Decimal,
+    risk_pct: Decimal,
+    reset_hhmm: str,
+    writes: PolicyWrites,
+) -> DayRecord | None:
+    """The record that contains ``now_ms``, or a staged insert for a new day."""
+    rows = conn.execute(
+        """
+        SELECT day_id, day_start_ms, day_end_ms, reset_hhmm, day_start_equity,
+               risk_pct_frozen, u, frozen_at_ms
+        FROM assist_quick_day_record
+        WHERE venue=? AND account_fp=?
+        """,
+        (venue, account_fp),
+    ).fetchall()
+    containing: list[DayRecord] = []
+    for row in rows:
+        parsed = _parse_day_row(row)
+        if parsed is None:
+            return None
+        if parsed.day_start_ms <= now_ms < parsed.day_end_ms:
+            containing.append(parsed)
+    if len(containing) > 1:
+        return None
+    if len(containing) == 1:
+        return containing[0]
+    day_id, start_ms, end_ms = day_window(now_ms, reset_hhmm)
+    unit = _unit(equity, risk_pct)
+    if unit is None:
+        return None
+    clock = parse_clock_text(reset_hhmm)
+    writes.day = (
+        venue,
+        account_fp,
+        day_id,
+        start_ms,
+        end_ms,
+        clock,
+        _text(equity),
+        _text(risk_pct),
+        _text(unit),
+        now_ms,
+    )
+    return DayRecord(day_id, start_ms, end_ms, clock, equity, risk_pct, unit, now_ms)
+
+
+def _parse_day_row(row: sqlite3.Row) -> DayRecord | None:
+    try:
+        day_id = str(row["day_id"])
+        start = int(row["day_start_ms"])
+        end = int(row["day_end_ms"])
+        clock = parse_clock_text(str(row["reset_hhmm"]))
+        equity = _stored_decimal(str(row["day_start_equity"]))
+        risk = _stored_decimal(str(row["risk_pct_frozen"]))
+        unit = _stored_decimal(str(row["u"]))
+        frozen_at = int(row["frozen_at_ms"])
+    except (TypeError, ValueError, KeyError):
+        return None
+    if equity is None or risk is None or unit is None:
+        return None
+    # A Bangkok midnight before 1970-01-01 07:00 UTC is a negative start.
+    if end <= start or frozen_at < 0 or day_id == "":
+        return None
+    expected = _unit(equity, risk)
+    if expected is None or expected != unit:
+        return None
+    return DayRecord(day_id, start, end, clock, equity, risk, unit, frozen_at)
+
+
+def _read_streak(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    now_ms: int,
+) -> StreakState | str:
+    row = conn.execute(
+        """
+        SELECT locked, locked_at_ms, locked_day_id, reenable_baseline_ms, set_by
+        FROM assist_quick_streak_lock
+        WHERE venue=? AND account_fp=?
+        """,
+        (venue, account_fp),
+    ).fetchone()
+    if row is None:
+        return StreakState(False, None, 0, "ledger")
+    try:
+        locked_raw = row["locked"]
+        baseline = row["reenable_baseline_ms"]
+        actor = str(row["set_by"])
+        day_id = None if row["locked_day_id"] is None else str(row["locked_day_id"])
+        locked_at = row["locked_at_ms"]
+    except (TypeError, KeyError):
+        return "streak_row"
+    if type(locked_raw) is not int or locked_raw not in (0, 1):
+        return "streak_row"
+    if type(baseline) is not int or baseline < 0 or baseline > now_ms:
+        return "streak_row"
+    if actor not in _LOCK_ACTORS:
+        return "streak_row"
+    locked = locked_raw == 1
+    if locked and (day_id is None or day_id == "" or type(locked_at) is not int or locked_at < 0):
+        return "streak_row"
+    if not locked and day_id not in (None, ""):
+        return "streak_row"
+    return StreakState(locked, day_id, baseline, actor)
+
+
+def _closed_rows(
+    intents: Sequence[object],
+    plans: list[sqlite3.Row],
+    fills: list[sqlite3.Row],
+    funding: tuple[tuple[str, Decimal, int], ...],
+    *,
+    now_ms: int,
+) -> list[tuple[int, Decimal]] | str:
+    """``(closed_ms, net_r)`` for flat bot plans. A future close is left out.
+
+    ``net_r`` is the signed sum of that plan's fee, trade, and funding
+    segments divided by its own planned risk in USDT. A row that cannot be
+    priced returns a detail token instead of a default.
+    """
+    by_plan = {str(plan["intent_id"]): plan for plan in plans}
+    by_fill: dict[str, list[sqlite3.Row]] = {}
+    for fill in fills:
+        if fill["intent_id"] is None:
+            continue
+        by_fill.setdefault(str(fill["intent_id"]), []).append(fill)
+    by_funding: dict[str, list[tuple[Decimal, int]]] = {}
+    for intent_id, amount, when in funding:
+        by_funding.setdefault(intent_id, []).append((amount, when))
+    rows: list[tuple[int, Decimal]] = []
+    for intent in intents:
+        if str(getattr(intent, "phase", "")) != "FLAT" or policy_slot(intent) > 0:
+            continue
+        intent_id = str(getattr(intent, "intent_id", ""))
+        plan = by_plan.get(intent_id)
+        if plan is None:
+            return "closed_plan"
+        try:
+            planned = Decimal(str(plan["planned_risk_u"])) * Decimal(str(plan["unit_usdt"]))
+        except Exception:
+            return "closed_plan"
+        if not planned.is_finite() or planned <= 0:
+            return "closed_plan"
+        net = Decimal(0)
+        times: list[int] = []
+        from jarvise_assist.quick_live.ledger import net_trade_amount
+
+        saw_segment = False
+        for fill in by_fill.get(intent_id, []):
+            if fill["leg"] is None:
+                continue
+            text, other = net_trade_amount(
+                str(fill["realized_pnl"] or "0"),
+                str(fill["commission"] or "0"),
+                str(fill["commission_asset"] or ""),
+                None if fill["asset_price"] is None else str(fill["asset_price"]),
+            )
+            if other is not None or text is None:
+                return "closed_fee"
+            piece = Decimal(text)
+            if not piece.is_finite():
+                return "closed_fee"
+            net += piece
+            times.append(int(fill["event_ts_ms"]))
+            saw_segment = True
+        for amount, when in by_funding.get(intent_id, []):
+            if not amount.is_finite():
+                return "closed_funding"
+            net += amount
+            times.append(when)
+            saw_segment = True
+        if not saw_segment:
+            continue
+        closed_ms = max(times)
+        if closed_ms > now_ms:
+            continue
+        with localcontext(_MONEY):
+            net_r = net / planned
+        if not net_r.is_finite():
+            return "closed_r"
+        rows.append((closed_ms, net_r))
+    return rows
+
+
+def _unit(equity: Decimal, risk_pct: Decimal) -> Decimal | None:
+    with localcontext(_MONEY):
+        if not equity.is_finite() or not risk_pct.is_finite() or equity <= 0 or risk_pct <= 0:
+            return None
+        unit = equity * risk_pct / _HUNDRED
+    if not unit.is_finite() or unit <= 0:
+        return None
+    return unit
+
+
+def _stored_decimal(text: str) -> Decimal | None:
+    if text.strip() == "" or any(ch.isspace() for ch in text):
+        return None
+    try:
+        value = Decimal(text)
+    except Exception:
+        return None
+    if not value.is_finite():
+        return None
+    return value
+
+
+def _text(value: Decimal) -> str:
+    return format(value, "f")
+
+
+def _config_decimal(values: object, key: str) -> Decimal | None:
+    if not isinstance(values, dict) or key not in values:
+        return None
+    raw = values[key]
+    if type(raw) is bool or isinstance(raw, float):
+        return None
+    try:
+        value = Decimal(str(raw))
+    except Exception:
+        return None
+    if not value.is_finite():
+        return None
+    return value
+
+
+def _wallet_usdt(reader: object) -> Decimal | None:
+    fn = getattr(reader, "usdt_wallet", None)
+    if fn is None:
+        fn = getattr(reader, "usdt_wallet_and_available", None)
+    if fn is None:
+        return None
+    raw = fn()
+    if not isinstance(raw, tuple) or len(raw) < 1:
+        return None
+    value = raw[0]
+    if type(value) is not Decimal or not value.is_finite():
+        return None
+    return value
+
+
+def _unrealized_usdt(reader: object) -> Decimal | None:
+    fn = getattr(reader, "cached_unrealized_usdt", None)
+    if fn is None:
+        return None
+    raw = fn()
+    if type(raw) is not str:
+        return None
+    return _stored_decimal(raw)
