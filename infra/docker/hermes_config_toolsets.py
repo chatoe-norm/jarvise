@@ -17,7 +17,7 @@ import re
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 ALLOWED_TOOLSETS = frozenset({"web"})
 MANAGED_KEYS = ("api_server", "cli")
@@ -538,9 +538,16 @@ def process_path(path: Path, *, write: bool = True) -> int:
         return _refuse("internal_error")
 
 
+class _UsageErrorParser(argparse.ArgumentParser):
+    """Usage errors print a fixed code and do not echo the arguments."""
+
+    def error(self, _message: str) -> NoReturn:
+        self.exit(2, "[hermes-config] refuse: usage_error\n")
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
-        parser = argparse.ArgumentParser(description=__doc__)
+        parser = _UsageErrorParser(description=__doc__)
         parser.add_argument(
             "config",
             nargs="?",

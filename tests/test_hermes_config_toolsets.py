@@ -270,6 +270,35 @@ def _cli(path: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
+def test_cli_usage_error_does_not_echo_sentinel() -> None:
+    result = subprocess.run(
+        [sys.executable, str(HELPER), "--sentinel"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr == "[hermes-config] refuse: usage_error\n"
+    assert "--sentinel" not in result.stdout
+    assert "--sentinel" not in result.stderr
+
+
+def test_cli_help_stays_normal() -> None:
+    result = subprocess.run(
+        [sys.executable, str(HELPER), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert "usage:" in result.stdout.lower()
+    assert "config.yaml" in result.stdout
+    assert "usage_error" not in result.stdout
+    assert "usage_error" not in result.stderr
+    assert result.stderr == ""
+
+
 def test_cli_int_tag_does_not_print_the_value(tmp_path: Path) -> None:
     pytest.importorskip("yaml")
     secret = "SECRETVALUE"

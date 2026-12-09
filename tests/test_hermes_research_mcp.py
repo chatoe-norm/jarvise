@@ -1379,6 +1379,7 @@ def _init_case(
     dotenv_bytes: bytes | None = None,
     plant_symlink: str = "",
     python_kind: str = "valid",
+    xtrace: str = "",
 ) -> tuple[subprocess.CompletedProcess[str], str, Path]:
     """Run init-hermes-plugins.sh with stubbed hermes, python3, id, and chown."""
     root = tmp_path / "init-case"
@@ -1510,12 +1511,14 @@ def _init_case(
         env["HERMES_RESEARCH_MCP"] = research_mode
     if plant_symlink:
         env["PLANT_SYMLINK"] = plant_symlink
+    script_path = INIT if init_script is None else init_script
+    argv = [xtrace, "-x", str(script_path)] if xtrace else ["sh", str(script_path)]
     result = subprocess.run(
-        ["sh", str(INIT if init_script is None else init_script)],
+        argv,
         env=env,
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=30 if xtrace else 20,
         check=False,
     )
     logged = trace.read_text(encoding="utf-8") if trace.is_file() else ""
@@ -1576,9 +1579,11 @@ def test_init_helper_exit_127_refuses_start(tmp_path: Path) -> None:
 def test_init_missing_helper_warns_and_continues(tmp_path: Path) -> None:
     result, _logged, helper = _init_case(tmp_path, helper_exists=False, helper_rc=0, fail_probe_once=True)
     assert result.returncode == 0, result.stderr
-    assert "warning" in result.stderr
-    assert "missing" in result.stderr
-    assert str(helper) in result.stderr
+    assert (
+        "[hermes-init] warning: research mcp helper missing; research MCP block was not applied"
+        in result.stderr
+    )
+    assert str(helper) not in result.stderr
     assert "refusing" not in result.stderr
 
 
@@ -1592,7 +1597,8 @@ def test_init_missing_helper_continues_when_config_names_research_hosts(tmp_path
         config_text=text,
     )
     assert result.returncode == 0, result.stderr
-    assert "skipping" in result.stderr
+    assert "research MCP block was not applied" in result.stderr
+    assert "skipping" not in result.stderr
     assert "refusing" not in result.stderr
 
 
@@ -2122,34 +2128,28 @@ def test_init_bad_override_falls_back_to_the_image_venv(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("mode", ["off", "on"])
-def test_init_with_no_interpreter_continues_only_when_off(tmp_path: Path, mode: str) -> None:
-    script = INIT.read_text(encoding="utf-8")
-    patched = tmp_path / f"init-no-python-{mode}.sh"
-    text = script.replace("command -v python3", "command -v python3-not-installed")
-    text = text.replace("/opt/hermes/.venv/bin/python", str(tmp_path / "no-venv-python"))
-    patched.write_text(text, encoding="utf-8")
-    patched.chmod(0o755)
+def test_init_with_no_interpreter_continues(tmp_path: Path, mode: str) -> None:
+    """No usable interpreter is off. The shell does not read the flag or the env file."""
+    patched = _init_without_python(tmp_path, f"init-no-python-{mode}.sh")
     result, logged, helper = _init_case(
         tmp_path / mode,
         helper_exists=True,
         helper_rc=1,
         fail_probe_once=True,
         research_mode=mode,
+        dotenv_text="HERMES_RESEARCH_MCP=on\nOTHER_SECRET=topsecretvalue\n",
         init_script=patched,
         config_text='model:\n  default: ""\n',
     )
+    assert result.returncode == 0, result.stderr
     assert "could not be launched" in result.stderr
     assert "research MCP block was not applied" in result.stderr
+    assert "refuse:" not in result.stderr
+    assert "topsecretvalue" not in result.stdout
+    assert "topsecretvalue" not in result.stderr
     assert str(helper) not in logged
     cfg = tmp_path / mode / "init-case" / "home" / "config.yaml"
     assert BEGIN not in cfg.read_text(encoding="utf-8")
-    if mode == "on":
-        assert result.returncode == 1
-        assert "[hermes-init] refuse: research mcp helper could not be launched" in result.stderr
-    else:
-        assert result.returncode == 0, result.stderr
-        assert "refuse:" not in result.stderr
-        assert "HERMES_RESEARCH_MCP=on" not in result.stderr
 
 
 def test_init_unusable_override_falls_back_before_the_helper(tmp_path: Path) -> None:
@@ -2389,50 +2389,80 @@ def _init_without_python(tmp_path: Path, name: str) -> Path:
     return patched
 
 
-@pytest.mark.parametrize(
-    ("mode", "dotenv", "dotenv_bytes", "refuses"),
-    [
-        ("o n", None, None, False),
-        ("ON", None, None, True),
-        (" on ", None, None, True),
-        (None, "HERMES_RESEARCH_MCP=on\n", None, True),
-        ("off", "HERMES_RESEARCH_MCP=on\n", None, False),
-        ("", "HERMES_RESEARCH_MCP=on\n", None, True),
-        (None, 'HERMES_RESEARCH_MCP="on"\n', None, True),
-        (None, 'NOTE="\nHERMES_RESEARCH_MCP=on\n"\n', None, False),
-        (None, None, b"HERMES_RESEARCH_MCP=on\n\xff\n", False),
-    ],
-)
-def test_init_no_interpreter_mode_matches_helper(
-    tmp_path: Path,
-    mode: str | None,
-    dotenv: str | None,
-    dotenv_bytes: bytes | None,
-    refuses: bool,
-) -> None:
-    patched = _init_without_python(tmp_path, "init-mode.sh")
-    result, logged, helper = _init_case(
+_DOTENV_SECRET = "topsecretvalue"
+_DOTENV_LEAK = f"OTHER_SECRET={_DOTENV_SECRET}\nHERMES_RESEARCH_MCP=on\n"
+
+
+def test_init_script_does_not_read_home_env() -> None:
+    """Restoring the shell dotenv reader puts `.env` or `hm_` back in the script."""
+    script = INIT.read_text(encoding="utf-8")
+    assert "hm_" not in script
+    assert "research_switch_on" not in script
+    assert ".env" not in script
+    assert "dotenv" not in script.lower()
+    assert "cat " not in script
+    assert "missing at " not in script
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash"])
+@pytest.mark.parametrize("fallback", ["helper-missing", "no-interpreter"])
+def test_init_xtrace_does_not_leak_unrelated_dotenv_secret(tmp_path: Path, shell: str, fallback: str) -> None:
+    if shell == "bash" and not Path("/bin/bash").is_file():
+        pytest.skip("bash is not installed")
+    init_script = None
+    if fallback == "no-interpreter":
+        init_script = _init_without_python(tmp_path, "init-no-python.sh")
+    result, _logged, _helper = _init_case(
         tmp_path / "case",
-        helper_exists=True,
+        helper_exists=fallback != "helper-missing",
         helper_rc=0,
         fail_probe_once=True,
-        research_mode=mode,
-        dotenv_text=dotenv,
-        dotenv_bytes=dotenv_bytes,
-        init_script=patched,
+        research_mode="on",
+        dotenv_text=_DOTENV_LEAK,
+        init_script=init_script,
+        xtrace=shell,
         config_text='model:\n  default: ""\n',
     )
-    assert "could not be launched" in result.stderr
+    combined = result.stdout + result.stderr
+    assert result.returncode == 0, result.stderr
+    assert _DOTENV_SECRET not in combined
+    assert "OTHER_SECRET" not in combined
+    assert "refuse:" not in result.stderr
     assert "research MCP block was not applied" in result.stderr
-    assert str(helper) not in logged
+    if fallback == "helper-missing":
+        assert "research mcp helper missing" in result.stderr
+    else:
+        assert "could not be launched" in result.stderr
     cfg = tmp_path / "case" / "init-case" / "home" / "config.yaml"
     assert BEGIN not in cfg.read_text(encoding="utf-8")
-    if refuses:
-        assert result.returncode == 1
-        assert "[hermes-init] refuse: research mcp helper could not be launched" in result.stderr
-    else:
-        assert result.returncode == 0, result.stderr
-        assert "refuse:" not in result.stderr
+
+
+@pytest.mark.parametrize("fallback", ["helper-missing", "no-interpreter"])
+def test_init_symlink_recheck_before_fallback_success(tmp_path: Path, fallback: str) -> None:
+    """A symlink planted by the help probe is refused before a fallback returns success."""
+    init_script = None
+    if fallback == "no-interpreter":
+        init_script = _init_without_python(tmp_path, "init-no-python.sh")
+    result, logged, helper = _init_case(
+        tmp_path / "case",
+        helper_exists=fallback != "helper-missing",
+        helper_rc=0,
+        fail_probe_once=False,
+        plant_symlink="probe-ok",
+        research_mode="on",
+        dotenv_text=_DOTENV_LEAK,
+        init_script=init_script,
+    )
+    assert result.returncode == 1
+    assert result.stderr == _INIT_SYMLINK_REFUSE
+    assert _DOTENV_SECRET not in result.stdout
+    assert _DOTENV_SECRET not in result.stderr
+    assert "already enabled" in result.stdout
+    assert "plugins enable" not in logged
+    assert f"python3 {helper}" not in logged
+    link = tmp_path / "case" / "init-case" / "home" / "config.yaml"
+    assert link.is_symlink()
+    assert os.readlink(link).endswith("planted-missing.yaml")
 
 
 def test_init_interpreter_probe_rejects_py2_and_true(tmp_path: Path) -> None:
@@ -2502,9 +2532,10 @@ def test_init_interpreter_probe_rejects_py2_and_true(tmp_path: Path) -> None:
         research_mode="on",
     )
     # python3 is patched out of command -v, so the true-like stub is unused.
-    # A present true-like python3 is covered below.
-    assert only[0].returncode == 1
+    # A present true-like python3 is covered below. No interpreter still starts.
+    assert only[0].returncode == 0, only[0].stderr
     assert "could not be launched" in only[0].stderr
+    assert "refuse:" not in only[0].stderr
 
     present = _init_case(
         tmp_path / "python3-true",
@@ -2529,8 +2560,10 @@ def test_init_interpreter_probe_rejects_py2_and_true(tmp_path: Path) -> None:
         init_script=patched,
         research_mode="on",
     )
-    assert present_on[0].returncode == 1
-    assert "[hermes-init] refuse: research mcp helper could not be launched" in present_on[0].stderr
+    assert present_on[0].returncode == 0, present_on[0].stderr
+    assert "could not be launched" in present_on[0].stderr
+    assert "refuse:" not in present_on[0].stderr
+    assert "[hermes-init] refuse: research mcp helper could not be launched" not in present_on[0].stderr
     assert f"python3 {present_on[2]}" not in present_on[1]
 
 
@@ -2844,6 +2877,9 @@ def test_ops_doc_covers_switch_exposure_and_rollback() -> None:
     assert "yaml_parse" in doc
     assert "{other: {}, <<: *base}" in doc
     assert "import sys" in doc
+    assert "regardless of the flag" in doc
+    assert "no usable Python" in doc
+    assert "never reads, cats, or expands" in doc
     assert "--check" not in doc
     assert "chown -h" in doc
     stage = (ROOT / "docs" / "ops" / "hermes-stage-a.md").read_text(encoding="utf-8")
@@ -2857,4 +2893,7 @@ def test_ops_doc_covers_switch_exposure_and_rollback() -> None:
     assert "config.yaml is a symlink; replace it with a regular file" in stage
     assert "toolset_invalid" in stage
     assert "import sys" in stage
+    assert "regardless of the flag" in stage
+    assert "no usable Python" in stage
+    assert "does not read `$HERMES_HOME/.env`" in stage
     assert "--check" not in stage
