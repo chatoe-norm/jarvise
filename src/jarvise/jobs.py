@@ -18,6 +18,7 @@ from typing import Any, TextIO
 from urllib.parse import parse_qs
 
 from jarvise.charts import export_candle_graphs
+from jarvise.digest_slot import evaluate_digest_slot
 from jarvise.disk import disk_edge_alerted, disk_free
 from jarvise.ops_watch import (
     digest_edge_alerted,
@@ -871,6 +872,17 @@ def run_ingest_health() -> tuple[int, dict[str, Any]]:
     return 0, payload
 
 
+def run_digest_slot_check() -> tuple[int, dict[str, Any]]:
+    """Missed OpenClaw digest check plus one Redis claim. Ignores the kill switch.
+
+    Same posture as ingest health: this does not ingest, enqueue, or place orders,
+    and a missed digest should still be visible while the switch is engaged.
+    HTTP 200 carries ``fire: false`` when the check refuses, including when Redis
+    is down, so n8n can branch on the body instead of treating fail-closed as an error.
+    """
+    return 0, evaluate_digest_slot()
+
+
 def run_paper_auto_decide() -> tuple[int, dict[str, Any]]:
     """Second-layer Claude review of pending paper candidates. Paper only; flag default off.
 
@@ -1068,6 +1080,7 @@ ROUTES = {
     ("POST", "/jobs/paper-expire"): "paper_expire",
     ("POST", "/jobs/paper-pending-digest"): "paper_pending_digest",
     ("POST", "/jobs/ingest-health"): "ingest_health",
+    ("POST", "/jobs/digest-slot-check"): "digest_slot_check",
     ("POST", "/jobs/paper-auto-decide"): "paper_auto_decide",
     ("POST", "/jobs/live-reconcile"): "live_reconcile",
     ("POST", "/jobs/risk-monitor"): "risk_monitor",
@@ -1136,6 +1149,7 @@ class JobHandler(BaseHTTPRequestHandler):
             "paper_expire": run_paper_expire,
             "paper_pending_digest": run_paper_pending_digest,
             "ingest_health": run_ingest_health,
+            "digest_slot_check": run_digest_slot_check,
             "paper_auto_decide": run_paper_auto_decide,
             "live_reconcile": run_live_reconcile,
             "risk_monitor": run_risk_monitor,
