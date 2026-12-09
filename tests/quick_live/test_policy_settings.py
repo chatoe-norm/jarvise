@@ -67,6 +67,7 @@ def test_policy_keys_are_appended_in_order() -> None:
         "quick_sla_crash_s",
         "quick_hb_miss_mult",
         "quick_watchdog_poll_s",
+        "quick_watchdog_scope",
         "quick_alert_repeat_min",
         "quick_alert_queue_max",
         "quick_last_price_max_age_ms",
@@ -135,6 +136,20 @@ def test_default_groups_are_the_seven_symbols_and_paxg() -> None:
     assert default_inert_text("quick_corr_groups") == _DEFAULT_GROUPS
     assert default_inert_text("quick_day_loss_cap_pct") == "1"
     assert default_inert_text("quick_day_reset_time") == "00:00"
+
+
+def test_watchdog_scope_is_armed_or_always() -> None:
+    entry = inert_by_name("quick_watchdog_scope")
+    assert entry is not None
+    assert entry.kind == "enum"
+    assert entry.default == "armed"
+    assert entry.choices == ("armed", "always")
+    assert canonical_inert_text("quick_watchdog_scope", "armed") == "armed"
+    assert canonical_inert_text("quick_watchdog_scope", "always") == "always"
+    with pytest.raises(ValueError):
+        canonical_inert_text("quick_watchdog_scope", "off")
+    with pytest.raises(ValueError):
+        canonical_inert_text("quick_watchdog_scope", "ARMED")
 
 
 @pytest.mark.parametrize(

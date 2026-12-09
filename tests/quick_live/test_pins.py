@@ -216,6 +216,7 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "quick_sla_crash_s",
         "quick_hb_miss_mult",
         "quick_watchdog_poll_s",
+        "quick_watchdog_scope",
         "quick_alert_repeat_min",
         "quick_alert_queue_max",
         "quick_last_price_max_age_ms",
