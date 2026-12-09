@@ -35,7 +35,10 @@ _UNCHANGED = (
 # Re-pinned for fix/partner-admin-auth-hardening: web gains JARVISE_PARTNER_PUBLIC_HOST (empty = off).
 # Re-pinned for feat/kill-switch-confirm: web gains JARVISE_KILL_CONFIRM_TTL_SEC and
 # JARVISE_KILL_CONFIRM_WORD (empty = code default).
-_UNCHANGED_SHA = "2b839e7cd09c524f17f0ddb7bf32458501910908cf9bd16dd3a6a98392598d20"
+# Re-pinned for fix/a05-keymount-n8n: n8n drops the repo-root mount and JARVISE_ROOT
+# and gains cap_drop ALL; web mounts three key files instead of ./secrets.
+# Web and worker environment blocks are unchanged (_WEB_WORKER_ENV_SHA stays).
+_UNCHANGED_SHA = "49fae99d79dc6a00f1afbc566396af5e50fe7d059ca5874b7f5762e94dcfadbc"
 # web and worker environment blocks (including the PR #434 FX env on main). Jobs is allowed to grow for the reader.
 # Jobs environment block on main 2da7575 (PR #441 base), without the reader lines this branch adds.
 _JOBS_BASE_ENV_SHA = "ef42af80c2309161c418cda62edd2a9a2f42a6ce351fda0794b9b671eeb855ad"
