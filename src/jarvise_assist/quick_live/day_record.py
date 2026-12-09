@@ -287,9 +287,13 @@ def _assess(
 
     if type(now_ms) is not int or now_ms < 0:
         return LedgerResult(False, "policy_invalid", detail="now_ms")
+    risk = _strict_setting(conn, "quick_risk_pct", missing_default=False)
+    if risk is None:
+        return LedgerResult(False, "policy_invalid", detail="quick_risk_pct")
+    fee = _strict_setting(conn, "quick_fee_bps_per_side", missing_default=True)
+    if fee is None:
+        return LedgerResult(False, "policy_invalid", detail="quick_fee_bps_per_side")
     config = get_quick_config(conn)
-    risk = _config_decimal(config.values, "quick_risk_pct")
-    fee = _config_decimal(config.values, "quick_fee_bps_per_side")
     same_side = config.values.get("quick_same_side_cap")
     if risk is None or fee is None or type(same_side) is not int or isinstance(same_side, bool):
         return LedgerResult(False, "policy_invalid", detail="config")
@@ -526,7 +530,8 @@ def _parse_day_row(row: sqlite3.Row) -> DayRecord | None:
     if equity is None or risk is None or unit is None:
         return None
     # A Bangkok midnight before 1970-01-01 07:00 UTC is a negative start.
-    if end <= start or frozen_at < 0 or day_id == "":
+    # frozen_at belongs to this window: start <= frozen_at < end.
+    if end <= start or day_id == "" or frozen_at < start or frozen_at >= end:
         return None
     keyed = _window_key(start, clock)
     if keyed is None or keyed[0] != day_id or keyed[1] != end:
@@ -568,11 +573,41 @@ def _read_streak(
     if actor not in _LOCK_ACTORS:
         return "streak_row"
     locked = locked_raw == 1
-    if locked and (day_id is None or day_id == "" or type(locked_at) is not int or locked_at < 0):
+    if locked and (day_id is None or day_id == "" or type(locked_at) is not int):
+        return "streak_row"
+    if locked and not _lock_inside_its_window(conn, venue, account_fp, day_id, locked_at):
         return "streak_row"
     if not locked and day_id not in (None, ""):
         return "streak_row"
     return StreakState(locked, day_id, baseline, actor)
+
+
+def _lock_inside_its_window(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    day_id: str | None,
+    locked_at: object,
+) -> bool:
+    """A lock names the window that contains its ``locked_at`` timestamp."""
+    if type(locked_at) is not int or day_id is None:
+        return False
+    row = conn.execute(
+        """
+        SELECT day_start_ms, day_end_ms
+        FROM assist_quick_day_record
+        WHERE venue=? AND account_fp=? AND day_id=?
+        """,
+        (venue, account_fp, day_id),
+    ).fetchone()
+    if row is None:
+        return False
+    try:
+        start = int(row["day_start_ms"])
+        end = int(row["day_end_ms"])
+    except (TypeError, ValueError):
+        return False
+    return start <= locked_at < end
 
 
 def _closed_rows(
@@ -679,19 +714,46 @@ def _text(value: Decimal) -> str:
     return format(value, "f")
 
 
-def _config_decimal(values: object, key: str) -> Decimal | None:
-    if not isinstance(values, dict) or key not in values:
+def _strict_setting(
+    conn: sqlite3.Connection,
+    key: str,
+    *,
+    missing_default: bool,
+) -> Decimal | None:
+    """The stored text, or ``None`` when it is garbled or outside the registry.
+
+    A missing fee row uses the registry default. A missing risk row does not:
+    there is no admission default. The lenient clamp in ``get_quick_config``
+    stays on the display path.
+    """
+    from jarvise_assist.quick_config import QUICK_CONFIG
+
+    entry = next((item for item in QUICK_CONFIG if item.key == key), None)
+    if entry is None or not isinstance(entry.hard_min, Decimal) or not isinstance(entry.hard_max, Decimal):
         return None
-    raw = values[key]
-    if type(raw) is bool or isinstance(raw, float):
+    if not isinstance(entry.default, Decimal):
         return None
-    try:
-        value = Decimal(str(raw))
-    except Exception:
+    text = _setting_text(conn, key)
+    if text is None:
+        return entry.default if missing_default else None
+    parsed = _stored_decimal(text)
+    if parsed is None or parsed < entry.hard_min or parsed > entry.hard_max:
         return None
-    if not value.is_finite():
+    return parsed
+
+
+def _setting_text(conn: sqlite3.Connection, key: str) -> str | None:
+    if key == "quick_risk_pct":
+        row = conn.execute(
+            "SELECT CAST(risk_pct AS TEXT) AS text FROM assist_quick_settings WHERE id=1"
+        ).fetchone()
+    elif key == "quick_fee_bps_per_side":
+        row = conn.execute("SELECT value AS text FROM assist_quick_config WHERE key=?", (key,)).fetchone()
+    else:
         return None
-    return value
+    if row is None or row["text"] is None:
+        return None
+    return str(row["text"])
 
 
 def _wallet_usdt(reader: object) -> Decimal | None:

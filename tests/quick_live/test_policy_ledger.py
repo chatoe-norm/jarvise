@@ -1040,6 +1040,155 @@ def test_stale_clock_cannot_replace_a_newer_lock(tmp_path: Path) -> None:
         conn.close()
 
 
+def _stored_fee(conn: sqlite3.Connection, value: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO assist_quick_config (key, value, updated_at_ms)
+        VALUES ('quick_fee_bps_per_side', ?, 0)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        """,
+        (value,),
+    )
+    conn.commit()
+
+
+@pytest.mark.parametrize(
+    ("stored", "unit"),
+    [
+        ("nope", "1"),
+        ("NaN", "1"),
+        ("Infinity", "1"),
+        ("0", "0.1"),
+        ("-1", "0.1"),
+        ("0.01", "0.1"),
+        ("3", "4"),
+    ],
+)
+def test_stored_risk_never_falls_back_to_a_default(tmp_path: Path, stored: str, unit: str) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _open_policy(conn, risk=stored)
+        refused = _admit(conn, _book("200"), fp, proposal=_deal(u=unit, risk="0.1"))
+        assert refused.reason == "policy_invalid"
+        assert refused.detail == "quick_risk_pct"
+        assert _day(conn, fp) is None
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("stored", ["junk", "-1", "0", "1", "100", "NaN"])
+def test_stored_fee_never_falls_back_to_a_default(tmp_path: Path, stored: str) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _open_policy(conn)
+        _stored_fee(conn, stored)
+        refused = _admit(conn, _book("200"), fp, proposal=_deal(u="1", risk="0.1"))
+        assert refused.reason == "policy_invalid"
+        assert refused.detail == "quick_fee_bps_per_side"
+        assert _day(conn, fp) is None
+    finally:
+        conn.close()
+
+
+def test_day_row_bounds_and_lock_window_fail_closed(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _open_policy(conn)
+        book = _book()
+        assert _admit(conn, book, fp, proposal=_deal(u="1", risk="0.1")).ok
+        row = _day(conn, fp)
+        assert row is not None
+        start = int(row["day_start_ms"])
+        end = int(row["day_end_ms"])
+        day_id = str(row["day_id"])
+        conn.execute(
+            "UPDATE assist_quick_day_record SET frozen_at_ms=? WHERE account_fp=?",
+            (start - 1, fp),
+        )
+        conn.commit()
+        early = _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", u="1", risk="0.1"),
+        )
+        assert early.reason == "policy_invalid"
+        conn.execute(
+            "UPDATE assist_quick_day_record SET frozen_at_ms=? WHERE account_fp=?",
+            (end, fp),
+        )
+        conn.commit()
+        late = _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", u="1", risk="0.1"),
+        )
+        assert late.reason == "policy_invalid"
+        conn.execute(
+            "UPDATE assist_quick_day_record SET frozen_at_ms=?, day_id=? WHERE account_fp=?",
+            (int(row["frozen_at_ms"]), "1999-01-01@0000", fp),
+        )
+        conn.commit()
+        renamed = _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", u="1", risk="0.1"),
+        )
+        assert renamed.reason == "policy_invalid"
+        conn.execute(
+            "UPDATE assist_quick_day_record SET day_id=?, day_start_equity='0' WHERE account_fp=?",
+            (day_id, fp),
+        )
+        conn.commit()
+        zero_equity = _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", u="1", risk="0.1"),
+        )
+        assert zero_equity.reason == "policy_invalid"
+        conn.execute(
+            """
+            UPDATE assist_quick_day_record
+            SET day_start_equity=?, u=?
+            WHERE account_fp=?
+            """,
+            (str(row["day_start_equity"]), str(row["u"]), fp),
+        )
+        conn.execute(
+            """
+            INSERT INTO assist_quick_streak_lock (
+                venue, account_fp, locked, locked_at_ms, locked_day_id,
+                reenable_baseline_ms, set_by
+            ) VALUES (?, ?, 1, ?, ?, 0, 'ledger')
+            """,
+            (VENUE, fp, end, day_id),
+        )
+        conn.commit()
+        outside = _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", u="1", risk="0.1"),
+        )
+        assert outside.reason == "policy_invalid"
+        assert outside.detail == "streak_row"
+    finally:
+        conn.close()
+
+
 def test_window_matches_day_window_for_the_frozen_clock() -> None:
     now = _bkk(2026, 12, 9, 0, 0)
     day_id, start, end = day_window(now, "00:00")
