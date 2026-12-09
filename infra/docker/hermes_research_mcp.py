@@ -16,7 +16,8 @@ value (that file then wins, and the header is omitted). The value written
 is ``Bearer ${HERMES_ARENA_API_KEY}`` only. The secret is never written and
 never printed. The dotenv reader keeps only those two names. Quote state
 spans lines, including for ignored names, so an assignment inside another
-value is not a setting.
+value is not a setting. Inside single quotes, ``\\'`` and ``\\\\`` are
+escapes, matching python-dotenv, so ``\\'`` does not end the value.
 
 ``on`` renders ``mcp_servers`` from ``/opt/jarvise/research-mcp.json`` into
 ``$HERMES_HOME/config.yaml`` between marker comments. ``resources: false``
@@ -24,20 +25,25 @@ and ``prompts: false`` are nested under each server's ``tools`` mapping.
 There is no environment override for the definition path.
 
 ``off`` removes an intact marked region even when an owner ``mcp_servers``
-key also exists. An unmarked column-0 ``mcp_servers`` mapping is a stale
-remnant when the whole mapping, blank lines included, is only shipped names
-with the shipped urls. A column-0 comment or any other column-0 line that
-interrupts that mapping, or any extra key, is the owner's: nothing is
-deleted. ``off`` removes a stale remnant and ``on`` replaces it. A column-0
-``mcp_servers:``, ``mcp_servers: {}``, ``mcp_servers: null``, or
+key also exists. ``on`` refuses, and writes nothing, when an owner key and
+a managed block both exist. An unmarked column-0 ``mcp_servers`` mapping is
+a stale remnant when the whole mapping, blank lines included, is only
+shipped names with the shipped urls. The next column-0 key ends that
+mapping, including a dotted key such as ``owner.note:`` and a quoted key.
+A column-0 comment or any other non-key column-0 line that is followed by
+indented lines makes the span ambiguous. If that span references a managed
+research host, both modes exit 1 and delete nothing. Otherwise it is the
+owner's: nothing is deleted. A quoted column-0 ``mcp_servers`` key is an
+owner key. ``off`` removes a stale remnant and ``on`` replaces it. A
+column-0 ``mcp_servers:``, ``mcp_servers: {}``, ``mcp_servers: null``, or
 ``mcp_servers: ~`` with no indented children is an empty remnant: ``on``
 replaces it and ``off`` leaves it.
 
 A symlink, a leading UTF-8 BOM, or a last YAML document that ends with a
-column-0 ``...`` (optional comment) is refused only when a write is needed.
-``off`` with nothing to remove exits 0. Unbalanced markers are not written
-and exit 1 in both modes. A failed atomic replace, including chown while
-root, exits 1.
+column-0 ``...`` (optional comment on that line, or only comments and blank
+lines after it) is refused only when a write is needed. ``off`` with
+nothing to remove exits 0. Unbalanced markers are not written and exit 1
+in both modes. A failed atomic replace, including chown while root, exits 1.
 """
 
 from __future__ import annotations
@@ -68,10 +74,17 @@ _END = END_MARK.encode("ascii")
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _TOOL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _ENV_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
-_OWNER_KEY_RE = re.compile(rb"^mcp_servers[ \t]*:")
+_OWNER_KEY_RE = re.compile(rb"""^(?:mcp_servers|"mcp_servers"|'mcp_servers')[ \t]*:""")
 _BLOCK_HEADER_RE = re.compile(rb"^mcp_servers[ \t]*:[ \t]*$")
 _EMPTY_VALUE_RE = re.compile(rb"^mcp_servers[ \t]*:[ \t]*(\{\}|null|~)[ \t]*$")
-_TOP_KEY_RE = re.compile(rb"^[A-Za-z_][A-Za-z0-9_-]*[ \t]*:(?:[ \t].*)?$")
+_TOP_KEY_RE = re.compile(
+    rb"^(?:"
+    rb"[A-Za-z_][A-Za-z0-9_.-]*"
+    rb'|"(?:\\.|[^"\\])*"'
+    rb"|'(?:''|[^'])*'"
+    rb")[ \t]*:(?:[ \t].*)?$"
+)
+_MANAGED_HOSTS = (b"getbotornot.com", b"cryptostruct.com", b"tradingstrategies.work")
 _DOC_END_RE = re.compile(rb"^\.\.\.[ \t]*(?:#.*)?$")
 _SERVER_KEYS = frozenset({"name", "url", "resources", "prompts", "tools", "denied_tools", "auth_env"})
 _TOP_KEYS = frozenset({"servers"})
@@ -128,78 +141,39 @@ def _unescape_double(body: str) -> str:
     return "".join(out)
 
 
-def _double_quoted(text: str) -> str | None:
+def _unescape_single(body: str) -> str:
+    """Unescape ``\\'`` and ``\\\\`` inside a single-quoted dotenv body."""
     out: list[str] = []
-    index = 1
-    limit = len(text)
+    index = 0
+    limit = len(body)
     while index < limit:
-        ch = text[index]
-        if ch == "\\" and index + 1 < limit and text[index + 1] in {'"', "\\"}:
-            out.append(text[index + 1])
+        ch = body[index]
+        if ch == "\\" and index + 1 < limit and body[index + 1] in {"'", "\\"}:
+            out.append(body[index + 1])
             index += 2
             continue
-        if ch == '"':
-            rest = text[index + 1 :].strip()
-            if rest and not rest.startswith("#"):
-                return None
-            return "".join(out)
         out.append(ch)
         index += 1
-    return None
-
-
-def _dotenv_value(raw: str) -> str | None:
-    """Return a dotenv value, or None when the line is malformed.
-
-    Matching single or double quotes are removed. Double quotes honor
-    backslash-escaped quotes. An inline comment (whitespace, then ``#``) is
-    removed only from an unquoted value.
-    """
-    text = raw.strip()
-    if not text:
-        return ""
-    if text[0] == '"':
-        return _double_quoted(text)
-    if text[0] == "'":
-        end = text.find("'", 1)
-        if end < 0:
-            return None
-        rest = text[end + 1 :].strip()
-        if rest and not rest.startswith("#"):
-            return None
-        return text[1:end]
-    comment = re.search(r"[ \t]#", text)
-    if comment is not None:
-        text = text[: comment.start()].rstrip()
-    return text
-
-
-def _parse_dotenv_line(line: str) -> tuple[str, str] | None:
-    """Parse one ``KEY=VALUE`` line. Other keys and malformed lines are dropped."""
-    text = line.strip()
-    if not text or text.startswith("#"):
-        return None
-    if text.startswith("export") and len(text) > len("export") and text[len("export")].isspace():
-        text = text[len("export") :].lstrip()
-    if "=" not in text:
-        return None
-    key, raw = text.split("=", 1)
-    key = key.strip()
-    if key not in _DOTENV_KEYS:
-        return None
-    value = _dotenv_value(raw)
-    if value is None:
-        return None
-    return key, value
+    return "".join(out)
 
 
 def _find_quote_end(buf: str, quote: str) -> int | None:
-    """Index of the closing quote, or None while the value is still open."""
+    """Index of the closing quote, or None while the value is still open.
+
+    Double quotes escape ``\\"`` and ``\\\\``. Single quotes follow
+    python-dotenv: ``\\'`` and ``\\\\`` do not close the value.
+    """
     index = 0
     limit = len(buf)
+    if quote == '"':
+        escapes = {'"', "\\"}
+    elif quote == "'":
+        escapes = {"'", "\\"}
+    else:
+        escapes = set()
     while index < limit:
         ch = buf[index]
-        if quote == '"' and ch == "\\" and index + 1 < limit and buf[index + 1] in {'"', "\\"}:
+        if escapes and ch == "\\" and index + 1 < limit and buf[index + 1] in escapes:
             index += 2
             continue
         if ch == quote:
@@ -236,6 +210,8 @@ def _read_dotenv_value(raw: str, lines: list[str], start: int) -> tuple[str | No
                 return None, consumed, False
             if quote == '"':
                 body = _unescape_double(body)
+            elif quote == "'":
+                body = _unescape_single(body)
             return body, consumed, True
         line_index += 1
         if line_index >= len(lines):
@@ -413,7 +389,8 @@ def _ends_with_document_marker(data: bytes) -> bool:
     """True when the last YAML document ends on a column-0 ``...``.
 
     Optional whitespace and an optional ``#`` comment may follow the marker
-    (``... # comment``). An indented ``...`` is not a document end.
+    on the same line (``... # comment``). Comment-only lines and blank lines
+    after the marker do not hide it. An indented ``...`` is not a document end.
     """
     lines = _split_lines(data)
     start = 0
@@ -423,8 +400,10 @@ def _ends_with_document_marker(data: bytes) -> bool:
     last = b""
     for line in lines[start:]:
         body = _line_body(line)
-        if body.strip():
-            last = body
+        stripped = body.strip()
+        if not stripped or stripped.startswith(b"#"):
+            continue
+        last = body
     return _DOC_END_RE.match(last) is not None
 
 
@@ -444,10 +423,10 @@ def _outside_headers(lines: list[bytes], regions: list[tuple[int, int]]) -> list
 def _mapping_span(lines: list[bytes], start: int) -> tuple[int, bool]:
     """Inclusive end of a column-0 mapping, and whether a column-0 line interrupts it.
 
-    Blank lines stay inside the mapping. A later column-0 YAML key ends it.
+    Blank lines stay inside the mapping. A later column-0 YAML key ends it,
+    including a dotted name such as ``owner.note:`` and a quoted key.
     A column-0 comment or any other non-key column-0 line interrupts it when
-    an indented line follows before the next key. Callers then leave the
-    mapping alone.
+    an indented line follows before the next key.
     """
     end = start
     index = start + 1
@@ -571,15 +550,40 @@ def _parse_server_urls(lines: list[bytes], start: int, end: int) -> dict[str, st
     return servers
 
 
+def _ambiguous_region_end(lines: list[bytes], start: int) -> int:
+    """Inclusive end of an unresolved span, stopping before the next column-0 key."""
+    index = start + 1
+    while index < len(lines):
+        body = _line_body(lines[index])
+        if body.strip() and body[:1] not in (b" ", b"\t") and _TOP_KEY_RE.match(body) is not None:
+            return index - 1
+        index += 1
+    if not lines:
+        return start
+    return len(lines) - 1
+
+
+def _references_managed_endpoint(lines: list[bytes], start: int, end: int) -> bool:
+    """True when the span contains a shipped research host."""
+    blob = b"\n".join(_line_body(line) for line in lines[start : end + 1])
+    return any(host in blob for host in _MANAGED_HOSTS)
+
+
 def _inspect_mcp_block(lines: list[bytes], start: int) -> tuple[int, int, str, dict[str, str] | None]:
     """Return ``(start, end, kind, urls)``.
 
-    ``kind`` is ``empty`` (no children), ``map`` (server urls), or ``owner``.
-    An interrupted mapping is ``owner`` and is not deleted.
+    ``kind`` is ``empty`` (no children), ``map`` (server urls), ``owner``,
+    or ``ambiguous``. An interrupted mapping that references a managed host
+    is ``ambiguous`` and is not deleted. Any other interruption is ``owner``.
     """
     body = _line_body(lines[start])
     end, interrupted = _mapping_span(lines, start)
-    if interrupted or _OWNER_KEY_RE.match(body) is None:
+    if _OWNER_KEY_RE.match(body) is None:
+        return start, end, "owner", None
+    if interrupted:
+        region_end = _ambiguous_region_end(lines, start)
+        if _references_managed_endpoint(lines, start, region_end):
+            return start, region_end, "ambiguous", None
         return start, end, "owner", None
     bare_or_empty = _EMPTY_VALUE_RE.match(body) is not None or _BLOCK_HEADER_RE.match(body) is not None
     if end == start and bare_or_empty:
@@ -892,6 +896,24 @@ def _refuse_file(reason: str) -> int:
     return 1
 
 
+def _refuse_ambiguous() -> int:
+    """Refuse start. An unclear span that still names a research host must not stay active."""
+    _stderr(
+        "[hermes-research-mcp] refuse: ambiguous mcp_servers layout references a managed "
+        "research server; leaving config.yaml unchanged"
+    )
+    return 1
+
+
+def _refuse_coexist() -> int:
+    """Refuse start. A duplicate key would keep whichever ``mcp_servers`` mapping YAML loads last."""
+    _stderr(
+        "[hermes-research-mcp] refuse: owner mcp_servers and a managed research-mcp block "
+        "both exist; leaving both unchanged for repair"
+    )
+    return 1
+
+
 def _unbalanced() -> int:
     """Refuse start. A missing or duplicate marker can leave a stale allowlist active."""
     reason = "managed research-mcp markers are unbalanced; leaving config.yaml unchanged"
@@ -1028,6 +1050,8 @@ def _edit(path: Path, definition_path: Path, mode: str, header_env: Mapping[str,
         return _unbalanced()
     headers = _outside_headers(lines, regions)
     inspected = [_inspect_mcp_block(lines, index) for index in headers]
+    if any(item[2] == "ambiguous" for item in inspected):
+        return _refuse_ambiguous()
     needs_definition = mode == "on" or any(item[2] == "map" for item in inspected)
     servers: list[dict[str, Any]] | None = None
     shipped: dict[str, str] | None = None
@@ -1059,6 +1083,8 @@ def _edit(path: Path, definition_path: Path, mode: str, header_env: Mapping[str,
         if info is None:
             return _refuse_file("config.yaml is a symlink; refusing to write")
         return _write_off(path, data, info, lines, regions, owners, stales)
+    if owners and regions:
+        return _refuse_coexist()
     if owners:
         return _warn_skip(_OWNER_REASON, _OWNER_STDOUT)
     refused = _shape_refusal(is_link, data)

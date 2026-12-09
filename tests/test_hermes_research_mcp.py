@@ -988,11 +988,16 @@ def test_off_does_not_stat_definition_without_an_outside_key(
 
 def test_dotenv_escapes_equals_duplicates_and_malformed_lines(tmp_path: Path) -> None:
     module = _load(HELPER, "hermes_research_mcp_dotenv")
-    assert module._dotenv_value('"a\\"b"') == 'a"b'
-    assert module._parse_dotenv_line("export HERMES_ARENA_API_KEY=abc=def") == (
-        "HERMES_ARENA_API_KEY",
-        "abc=def",
-    )
+    assert module._dotenv_assignments('HERMES_ARENA_API_KEY="a\\"b"\n') == {
+        "HERMES_ARENA_API_KEY": 'a"b',
+    }
+    assert module._dotenv_assignments("export HERMES_ARENA_API_KEY=abc=def\n") == {
+        "HERMES_ARENA_API_KEY": "abc=def",
+    }
+    source = HELPER.read_text(encoding="utf-8")
+    assert "def _dotenv_value" not in source
+    assert "def _parse_dotenv_line" not in source
+    assert "def _double_quoted" not in source
     home, cfg = _prepare(tmp_path)
     escaped = 'sec"ret=9f3a'
     body = "\n".join(
@@ -1367,7 +1372,7 @@ def _shipped_pair() -> tuple[tuple[str, str], tuple[str, str]]:
     return (str(first["name"]), str(first["url"])), (str(second["name"]), str(second["url"]))
 
 
-def test_column0_comment_splits_mcp_mapping_is_owner(tmp_path: Path) -> None:
+def test_column0_comment_over_managed_servers_refuses(tmp_path: Path) -> None:
     (name_a, url_a), (name_b, url_b) = _shipped_pair()
     body = (
         "model:\n"
@@ -1381,15 +1386,17 @@ def test_column0_comment_splits_mcp_mapping_is_owner(tmp_path: Path) -> None:
     ).encode()
     home, cfg = _prepare(tmp_path, body)
     off = _run(home, DEFINITION, HERMES_RESEARCH_MCP="off")
-    assert off.returncode == 0
-    assert "removed" not in off.stdout
+    assert off.returncode == 1
+    assert "refuse" in off.stderr
+    assert "ambiguous" in off.stderr
     assert cfg.read_bytes() == body
     loaded = yaml.safe_load(cfg.read_text(encoding="utf-8"))
     assert name_b in loaded["mcp_servers"]
     assert name_b not in loaded["model"]
     assert loaded["model"]["default"] == "keep-me"
     on = _on(home)
-    assert on.returncode == 0
+    assert on.returncode == 1
+    assert "ambiguous" in on.stderr
     assert cfg.read_bytes() == body
 
 
@@ -1565,6 +1572,130 @@ def test_off_refuses_symlink_when_a_managed_block_must_be_removed(tmp_path: Path
     assert target.read_bytes() == body
 
 
+def test_dotted_sibling_key_ends_stale_mapping(tmp_path: Path) -> None:
+    (name_a, url_a), (name_b, url_b) = _shipped_pair()
+    body = (
+        "model:\n"
+        '  default: "keep-me"\n'
+        "mcp_servers:\n"
+        f"  {name_a}:\n"
+        f'    url: "{url_a}"\n'
+        f"  {name_b}:\n"
+        f'    url: "{url_b}"\n'
+        "owner.note:\n"
+        '  text: "keep-me"\n'
+    ).encode()
+    home, cfg = _prepare(tmp_path, body)
+    off = _run(home, DEFINITION, HERMES_RESEARCH_MCP="off")
+    assert off.returncode == 0, off.stderr
+    assert "stale unmarked mcp_servers" in off.stderr
+    assert "removing it" in off.stderr
+    loaded = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    assert "mcp_servers" not in loaded
+    assert loaded["model"]["default"] == "keep-me"
+    assert loaded["owner.note"] == {"text": "keep-me"}
+    cfg.write_bytes(body)
+    on = _on(home)
+    assert on.returncode == 0, on.stderr
+    assert "replacing it" in on.stderr
+    restored = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    assert restored["owner.note"] == {"text": "keep-me"}
+    assert set(restored["mcp_servers"]) == {"botornot", "cryptostruct", "backtesting_arena"}
+
+
+def test_column0_comment_without_managed_host_is_owner(tmp_path: Path) -> None:
+    body = (
+        b"model:\n"
+        b'  default: "keep-me"\n'
+        b"mcp_servers:\n"
+        b"  custom:\n"
+        b'    url: "https://example.com/mcp"\n'
+        b"# owner note\n"
+        b"  other:\n"
+        b'    url: "https://example.org/mcp"\n'
+    )
+    home, cfg = _prepare(tmp_path, body)
+    off = _run(home, DEFINITION, HERMES_RESEARCH_MCP="off")
+    assert off.returncode == 0
+    assert "removed" not in off.stdout
+    assert cfg.read_bytes() == body
+    on = _on(home)
+    assert on.returncode == 0
+    assert on.stdout == "[hermes-research-mcp] skip: owner mcp_servers\n"
+    assert cfg.read_bytes() == body
+
+
+def test_on_refuses_owner_key_beside_intact_managed_block(tmp_path: Path) -> None:
+    body = (
+        b"model:\n"
+        b'  default: "keep"\n'
+        b"mcp_servers:\n"
+        b"  custom:\n"
+        b'    url: "https://example.com/mcp"\n'
+        b"# BEGIN jarvise-managed research-mcp\n"
+        b"mcp_servers:\n"
+        b"  backtesting_arena:\n"
+        b'    url: "https://tradingstrategies.work/api/mcp"\n'
+        b"    tools:\n"
+        b'      include: ["arena_batch"]\n'
+        b"# END jarvise-managed research-mcp\n"
+    )
+    home, cfg = _prepare(tmp_path, body)
+    on = _on(home)
+    assert on.returncode == 1
+    assert "refuse" in on.stderr
+    assert "owner" in on.stderr
+    assert "managed" in on.stderr
+    assert "on: 3 servers" not in on.stdout
+    assert cfg.read_bytes() == body
+    loaded = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    assert loaded["mcp_servers"]["backtesting_arena"]["tools"]["include"] == ["arena_batch"]
+    assert loaded["model"]["default"] == "keep"
+
+
+def test_dotenv_single_quote_escape_does_not_enable_mode(tmp_path: Path) -> None:
+    home, cfg = _prepare(tmp_path)
+    original = cfg.read_bytes()
+    _write_dotenv(home, "NOTE='it\\'\nHERMES_RESEARCH_MCP=on\n'\n")
+    hidden = _run(home, DEFINITION)
+    assert hidden.returncode == 0
+    assert hidden.stdout == "[hermes-research-mcp] off\n"
+    assert cfg.read_bytes() == original
+    assert "HERMES_RESEARCH_MCP" not in hidden.stderr
+    _write_dotenv(home, "NOTE='it\\\\'\nHERMES_RESEARCH_MCP=on\n")
+    closed = _run(home, DEFINITION)
+    assert closed.returncode == 0
+    assert closed.stdout == "[hermes-research-mcp] on: 3 servers\n"
+
+
+def test_document_end_followed_by_comment_is_unchanged(tmp_path: Path) -> None:
+    body = b'model:\n  default: "x"\n...\n\n# owner comment\n'
+    home, cfg = _prepare(tmp_path, body)
+    off = _run(home, DEFINITION, HERMES_RESEARCH_MCP="off")
+    assert off.returncode == 0
+    assert off.stdout == "[hermes-research-mcp] off\n"
+    assert cfg.read_bytes() == body
+    on = _on(home)
+    assert on.returncode == 1
+    assert "document-end" in on.stderr
+    assert cfg.read_bytes() == body
+
+
+@pytest.mark.parametrize("key", ['"mcp_servers":', "'mcp_servers':"])
+def test_quoted_column0_mcp_servers_is_owner(tmp_path: Path, key: str) -> None:
+    original = (f'model:\n  default: "x"\n{key}\n  custom:\n    url: "https://example.com/mcp"\n').encode()
+    home, cfg = _prepare(tmp_path, original)
+    on = _on(home)
+    assert on.returncode == 0
+    assert on.stdout == "[hermes-research-mcp] skip: owner mcp_servers\n"
+    assert BEGIN.encode("ascii") not in cfg.read_bytes()
+    assert cfg.read_bytes() == original
+    off = _run(home, DEFINITION, HERMES_RESEARCH_MCP="off")
+    assert off.returncode == 0
+    assert off.stdout == "[hermes-research-mcp] skip: owner mcp_servers\n"
+    assert cfg.read_bytes() == original
+
+
 def test_ops_doc_covers_switch_exposure_and_rollback() -> None:
     doc = (ROOT / "docs" / "ops" / "hermes-research-mcp.md").read_text(encoding="utf-8")
     defn = _definition()
@@ -1597,6 +1728,7 @@ def test_ops_doc_covers_switch_exposure_and_rollback() -> None:
     assert "v5.6.0" in doc
     assert "docker inspect" in doc
     assert "stale" in doc
+    assert "$$" in doc
     assert "plugins enable" in doc
     assert "mcp-serve --tools-only" in doc
     assert "nested dispatch" in doc
