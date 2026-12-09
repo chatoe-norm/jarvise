@@ -279,11 +279,30 @@ New hidden keys: `quick_spread_sampling_on` (off), `quick_spread_sample_interval
 
 `quick_live/candles.py` reads futures klines (`1m 3m 5m 15m 1h 4h`), keeps closed bars only, and reports a gap or an old series as stale. Nothing calls it yet. The time stop and post-fill ATR (PR-5) will.
 
+## PR-4a-4 (watchdog, coarse jobs health)
+
+The web process starts one daemon thread, `quick-watchdog`. It reads SQLite only. It does not call Binance. The only network it can make is the existing Telegram `send_message` helper, and only after a claim row is inserted. With no armed trade the thread stays silent and makes no Telegram call. `quick_unarmed_alert_on` stays on the guard: this thread does not read positions.
+
+Before enabling the guard, run `jarvise assist quick-account policy-check` (SQLite `mode=ro`) and decide the seeded-risk repair. With the registry day-cap defaults the seed `risk_pct` 1.0 check fails closed until that repair is chosen.
+
+Start spread logs with `jarvise assist quick-account setting set quick_spread_sampling_on on --yes`, let a soak finish, then run `jarvise assist quick-account spread-report` and fill the Result column of the Spread-default validation table. Sampling stays off until that command.
+
+Live Quick needs `JARVISE_QUICK_GUARD=on` (meaningful from PR-4b) and this watchdog. "watchdog alert tested" means: on demo or paper, not the live ledger, stop the jobs worker, insert a synthetic armed row, wait until the guard heartbeat is older than `quick_hb_miss_mult` × `quick_guard_interval_s`, and expect exactly one Telegram alert. Restart jobs.
+
+The web container does not see `JARVISE_QUICK_GUARD`. This PR does not add a compose or env line. The watchdog reads `assist_quick_heartbeat.guard_mode` for worker `guard`. `off` is silent. A missing heartbeat row is not off: scope `armed` (the default) stays silent, and scope `always` alerts. Jobs does not write a heartbeat while the guard env is off, so a missing row is also what web sees before the first guard pass. Staleness compares that row's `updated_at_ms` with one clock read on the web host.
+
+Jobs `GET /healthz` adds `quick_guard_ok` and `quick_guard_last_ok_age_s`. `quick_guard_ok` is true only while the guard row exists, `guard_mode` is not off, and `last_ok_ms` is newer than the same miss bound. The age is whole seconds since `last_ok_ms`, or null when the row or the stamp is missing. A failed read keeps HTTP 200 and sets `quick_guard_ok` false. Modes stay off that body. `quick_mode`, `guard_mode`, and `last_ok_ms` are gauges on the token-gated `GET /metrics`: `jarvise_quick_mode`, `jarvise_quick_guard_mode`, and `jarvise_quick_guard_last_ok_ms`. Web `GET /healthz` is unchanged.
+
+A whole-VPS outage is silent. The watchdog runs on the same host as the database. An off-box ping is a later option.
+
+Rollback for this PR: `JARVISE_QUICK_GUARD=off` only if the monitor misbehaves, and that still needs a compose line this PR does not add. Sampling off is one CLI call, `setting set quick_spread_sampling_on off --yes`. Nothing in this PR was written on the exchange.
+
 ## Rollback
 
 - Stop new Quick entries with `q bot off` or `JARVISE_QUICK_EXECUTE=off`.
 - The guard keeps protecting armed trades. Turning the entry flag off is not a pause that leaves a position naked.
 - `JARVISE_QUICK_GUARD=off` is only if the guard misbehaves, and it alerts loudly. Do not use it as the normal rollback.
+- Sampling off is one CLI call: `jarvise assist quick-account setting set quick_spread_sampling_on off --yes`. PR-4a-4 writes nothing on the exchange.
 - A testnet window that must abort: do not lift `venue_window` until the post-window checklist is signed. Restore the live key only as the owner-only step, then compare fingerprints.
 - Only Chana changes a flag or a VPS `.env` value.
 
