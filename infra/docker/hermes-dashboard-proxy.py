@@ -13,11 +13,14 @@ Each accepted connection uses two threads: the handler, which copies one
 direction, and one pipe thread for the other. ``HERMES_DASHBOARD_PROXY_MAX_CONNS``
 (default 16) is sized so those threads fit under the compose ``pids_limit``
 (default 64): 32 worker threads, plus the accept thread, plus a short
-healthcheck process.
+healthcheck process. Raise ``pids_limit`` with ``MAX_CONNS``
+(at least ``2 * MAX_CONNS + 8``). The listen and target ports must not be
+the gateway API port 8642. A send is bounded by the remaining idle budget.
 """
 
 from __future__ import annotations
 
+import errno
 import http.client
 import json
 import os
@@ -35,6 +38,12 @@ _DEFAULT_BACKLOG = 64
 _DEFAULT_MAX_CONNS = 16
 _DEFAULT_IDLE_TIMEOUT_S = 300
 _DEFAULT_HEALTH_TIMEOUT_S = 3
+_HEALTH_BODY_MAX = 65536
+_GATEWAY_API_PORT = 8642
+_ACCEPT_BACKOFF_S = 0.05
+_ACCEPT_BACKOFF_MAX_S = 1.0
+# A closed or non-socket listener cannot recover by retrying.
+_FATAL_ACCEPT_ERRNO = frozenset({errno.EBADF, errno.EINVAL, errno.ENOTSOCK})
 
 
 class _Idle(Exception):
@@ -104,7 +113,22 @@ def _send_all(
             if activity.remaining(idle_timeout) <= 0:
                 raise _Idle
             continue
-        sent = dst.send(view)
+        # select can report writable when only part of the buffer fits.
+        # A blocking send would then stall past the idle deadline.
+        remaining = activity.remaining(idle_timeout)
+        if remaining <= 0:
+            raise _Idle
+        try:
+            dst.settimeout(remaining)
+            try:
+                sent = dst.send(view)
+            except TimeoutError:
+                raise _Idle from None
+        finally:
+            try:
+                dst.settimeout(None)
+            except OSError:
+                pass
         if sent <= 0:
             raise OSError("send failed")
         view = view[sent:]
@@ -235,7 +259,7 @@ def _healthcheck() -> int:
             conn.request("GET", "/api/status")
             resp = conn.getresponse()
             status = resp.status
-            body = resp.read()
+            body = resp.read(_HEALTH_BODY_MAX)
         finally:
             try:
                 conn.close()
@@ -246,8 +270,10 @@ def _healthcheck() -> int:
     if status != 200:
         return _health_fail(f"http status {status}")
     try:
+        # ValueError covers JSONDecodeError and UnicodeDecodeError, so a
+        # decode failure stays a fixed line and never includes body bytes.
         payload = json.loads(body)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return _health_fail("body is not json")
     if not isinstance(payload, dict) or payload.get("auth_required") is not True:
         return _health_fail("auth_required is not true")
@@ -257,11 +283,19 @@ def _healthcheck() -> int:
     return 0
 
 
+def _refuse_gateway_port(listen_port: int, target_port: int) -> None:
+    """The proxy publishes the dashboard only. 8642 is the gateway API."""
+    if listen_port == _GATEWAY_API_PORT or target_port == _GATEWAY_API_PORT:
+        _log("refusing gateway api port 8642")
+        raise SystemExit(2)
+
+
 def serve(stop: threading.Event | None = None, ready: threading.Event | None = None) -> None:
     host = os.environ.get("HERMES_DASHBOARD_PROXY_HOST", "0.0.0.0").strip() or "0.0.0.0"
     listen_port = _env_int("HERMES_DASHBOARD_PROXY_PORT", _DEFAULT_PORT)
     target = os.environ.get("HERMES_DASHBOARD_PROXY_TARGET_HOST", "hermes").strip() or "hermes"
     target_port = _env_int("HERMES_DASHBOARD_PROXY_TARGET_PORT", _DEFAULT_PORT)
+    _refuse_gateway_port(listen_port, target_port)
     timeout = _env_int("HERMES_DASHBOARD_PROXY_TIMEOUT_S", _DEFAULT_TIMEOUT_S)
     buffer_bytes = _env_int("HERMES_DASHBOARD_PROXY_BUFFER_BYTES", _DEFAULT_BUFFER_BYTES)
     backlog = _env_int("HERMES_DASHBOARD_PROXY_BACKLOG", _DEFAULT_BACKLOG)
@@ -277,6 +311,7 @@ def serve(stop: threading.Event | None = None, ready: threading.Event | None = N
             server.settimeout(0.2)
         if ready is not None:
             ready.set()
+        backoff = _ACCEPT_BACKOFF_S
         while True:
             if stop is not None and stop.is_set():
                 break
@@ -284,10 +319,16 @@ def serve(stop: threading.Event | None = None, ready: threading.Event | None = N
                 client, _addr = server.accept()
             except TimeoutError:
                 continue
-            except OSError:
+            except OSError as exc:
                 if stop is not None and stop.is_set():
                     break
+                if exc.errno in _FATAL_ACCEPT_ERRNO:
+                    _log(f"accept failed: errno {exc.errno}")
+                    raise SystemExit(1) from None
+                time.sleep(backoff)
+                backoff = min(backoff * 2, _ACCEPT_BACKOFF_MAX_S)
                 continue
+            backoff = _ACCEPT_BACKOFF_S
             _admit(client, target, target_port, timeout, slots, buffer_bytes, idle_timeout)
     finally:
         _close(server)

@@ -789,8 +789,9 @@ services:
       start_period: 180s
 
   # Byte pipe for the dashboard. The gateway cannot publish a host port while
-  # it is internal-only. This service is the only Hermes profile container on
-  # a non-internal network, and it does not run the agent.
+  # it is internal-only. This service does not run the agent. It is the only
+  # container whose published host port is the dashboard, and the only
+  # dashboard-facing member of hermes_publish.
   # Each accepted connection uses 2 threads (handler + one pipe thread).
   # MAX_CONNS default 16 stays under pids_limit default 64.
   hermes-dashboard-proxy:

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import io
 import json
+import select
 import socket
 import subprocess
 import sys
@@ -381,6 +383,199 @@ def test_accept_oserror_then_listener_serves(monkeypatch: pytest.MonkeyPatch) ->
         _stop(backend_stop, backend_thread)
 
 
+def test_accept_emfile_backs_off_then_serves(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Repeated EMFILE sleeps with backoff instead of spinning, then the listener serves."""
+    injected = 6
+    backend_port, backend_stop, backend_thread = _start_tcp(_echo_backend)
+    chosen = _free_port()
+    real_accept = socket.socket.accept
+    real_sleep = time.sleep
+    sleeps: list[float] = []
+    calls = {"n": 0}
+    phase = {"errors_left": injected, "success": False, "after": False}
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    def wrapped(self: socket.socket):
+        try:
+            port = int(self.getsockname()[1])
+        except OSError:
+            return real_accept(self)
+        if port != chosen:
+            return real_accept(self)
+        calls["n"] += 1
+        if calls["n"] > injected + 40:
+            raise AssertionError("accept loop spun")
+        if phase["errors_left"] > 0:
+            phase["errors_left"] -= 1
+            raise OSError(errno.EMFILE, "too many open files")
+        if not phase["success"]:
+            client, addr = real_accept(self)
+            phase["success"] = True
+            return client, addr
+        if not phase["after"]:
+            phase["after"] = True
+            raise OSError(errno.EMFILE, "too many open files")
+        return real_accept(self)
+
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+    monkeypatch.setattr(socket.socket, "accept", wrapped)
+    monkeypatch.setenv("HERMES_DASHBOARD_PROXY_HOST", "127.0.0.1")
+    monkeypatch.setenv("HERMES_DASHBOARD_PROXY_PORT", str(chosen))
+    monkeypatch.setenv("HERMES_DASHBOARD_PROXY_TARGET_HOST", "127.0.0.1")
+    monkeypatch.setenv("HERMES_DASHBOARD_PROXY_TARGET_PORT", str(backend_port))
+    monkeypatch.setenv("HERMES_DASHBOARD_PROXY_TIMEOUT_S", "2")
+    stop = threading.Event()
+    ready = threading.Event()
+    thread = threading.Thread(target=PROXY.serve, args=(stop, ready), daemon=True)
+    thread.start()
+    try:
+        assert ready.wait(2)
+        deadline = time.monotonic() + 2
+        while (phase["errors_left"] > 0 or len(sleeps) < injected) and time.monotonic() < deadline:
+            real_sleep(0.01)
+        assert phase["errors_left"] == 0
+        assert calls["n"] <= injected + 1
+        assert sleeps == [0.05, 0.1, 0.2, 0.4, 0.8, 1.0]
+        assert _exchange(chosen, b"after-emfile") == b"REPLY:after-emfile"
+        deadline = time.monotonic() + 2
+        while not phase["after"] and time.monotonic() < deadline:
+            real_sleep(0.01)
+        assert phase["after"] is True
+        assert sleeps[injected] == 0.05
+        assert calls["n"] <= injected + 40
+    finally:
+        _stop(stop, thread)
+        _stop(backend_stop, backend_thread)
+
+
+@pytest.mark.parametrize("err", [errno.EBADF, errno.EINVAL, errno.ENOTSOCK])
+def test_accept_fatal_errno_exits(monkeypatch: pytest.MonkeyPatch, err: int) -> None:
+    chosen = _free_port()
+    real_accept = socket.socket.accept
+
+    def wrapped(self: socket.socket):
+        try:
+            port = int(self.getsockname()[1])
+        except OSError:
+            return real_accept(self)
+        if port == chosen:
+            raise OSError(err, "fatal")
+        return real_accept(self)
+
+    monkeypatch.setattr(socket.socket, "accept", wrapped)
+    monkeypatch.setenv("HERMES_DASHBOARD_PROXY_HOST", "127.0.0.1")
+    monkeypatch.setenv("HERMES_DASHBOARD_PROXY_PORT", str(chosen))
+    monkeypatch.setenv("HERMES_DASHBOARD_PROXY_TARGET_HOST", "127.0.0.1")
+    monkeypatch.setenv("HERMES_DASHBOARD_PROXY_TARGET_PORT", "9119")
+    stderr = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stderr)
+    stop = threading.Event()
+    ready = threading.Event()
+    with pytest.raises(SystemExit) as caught:
+        PROXY.serve(stop, ready)
+    assert caught.value.code not in (0, None)
+    assert stderr.getvalue().splitlines() == [f"hermes-dashboard-proxy: accept failed: errno {err}"]
+    assert "Traceback" not in stderr.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("listen_port", "target_port"),
+    [(8642, 9119), (9119, 8642), (8642, 8642)],
+)
+def test_refuses_gateway_api_port(
+    monkeypatch: pytest.MonkeyPatch,
+    listen_port: int,
+    target_port: int,
+) -> None:
+    monkeypatch.setenv("HERMES_DASHBOARD_PROXY_HOST", "127.0.0.1")
+    monkeypatch.setenv("HERMES_DASHBOARD_PROXY_PORT", str(listen_port))
+    monkeypatch.setenv("HERMES_DASHBOARD_PROXY_TARGET_PORT", str(target_port))
+    stderr = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stderr)
+
+    def refuse_bind(self: socket.socket, address: object) -> None:
+        raise AssertionError(f"must not bind {address}")
+
+    monkeypatch.setattr(socket.socket, "bind", refuse_bind)
+    with pytest.raises(SystemExit) as caught:
+        PROXY.serve()
+    assert caught.value.code == 2
+    assert stderr.getvalue().splitlines() == ["hermes-dashboard-proxy: refusing gateway api port 8642"]
+
+
+def test_stalled_send_ends_within_idle_and_frees_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A peer that stops reading must not hold the admission slot past the idle budget.
+
+    Write-select is forced ready so a full window blocks inside send. The idle
+    select cannot see that stall; the send timeout has to.
+    """
+
+    class _FloodThenEcho:
+        def __init__(self) -> None:
+            self.n = 0
+            self.lock = threading.Lock()
+            self.closed = threading.Event()
+
+        def __call__(self, conn: socket.socket) -> None:
+            with self.lock:
+                self.n += 1
+                first = self.n == 1
+            if not first:
+                _echo_backend(conn)
+                return
+            try:
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                blob = b"X" * 65536
+                while True:
+                    conn.sendall(blob)
+            except OSError:
+                self.closed.set()
+
+    real_select = select.select
+
+    def write_ready(
+        rlist: list[socket.socket],
+        wlist: list[socket.socket],
+        xlist: list[socket.socket],
+        timeout: float | None = None,
+    ):
+        if wlist and not rlist:
+            return [], list(wlist), []
+        return real_select(rlist, wlist, xlist, timeout)
+
+    monkeypatch.setattr(PROXY.select, "select", write_ready)
+    backend = _FloodThenEcho()
+    backend_port, backend_stop, backend_thread = _start_tcp(backend)
+    try:
+        port, stop, thread, _box = _start_proxy(
+            monkeypatch,
+            backend_port,
+            HERMES_DASHBOARD_PROXY_IDLE_TIMEOUT_S="1",
+            HERMES_DASHBOARD_PROXY_MAX_CONNS="1",
+            HERMES_DASHBOARD_PROXY_BUFFER_BYTES="65536",
+        )
+        try:
+            sock = socket.create_connection(("127.0.0.1", port), 2)
+            try:
+                started = time.monotonic()
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
+                except OSError:
+                    pass
+                assert backend.closed.wait(6)
+                assert time.monotonic() - started < 5
+            finally:
+                sock.close()
+            assert _exchange_until(port, b"after-stall", timeout=3) == b"REPLY:after-stall"
+        finally:
+            _stop(stop, thread)
+    finally:
+        _stop(backend_stop, backend_thread)
+
+
 def test_idle_timeout_reaps_silent_connection(monkeypatch: pytest.MonkeyPatch) -> None:
     backend_port, backend_stop, backend_thread = _start_tcp(_echo_backend)
     try:
@@ -488,6 +683,23 @@ _GOOD = {
             "auth_providers missing basic",
         ),
         (200, f"not-json {SENTINEL}".encode(), False, "body is not json"),
+        (200, b"\xff" + SENTINEL.encode(), False, "body is not json"),
+        (200, b"[" * 5000, False, "body is not json"),
+        (
+            200,
+            b"[" * 10000 + b'"' + SENTINEL.encode() + b'"' + b"]" * 10000,
+            False,
+            "body is not json",
+        ),
+        (
+            200,
+            b'{"auth_required":true,"auth_providers":["basic"],"x":"'
+            + SENTINEL.encode()
+            + (b"A" * 70000)
+            + b'"}',
+            False,
+            "body is not json",
+        ),
         (500, json.dumps(_GOOD).encode(), False, "http status 500"),
     ],
 )

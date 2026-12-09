@@ -40,7 +40,9 @@ _UNCHANGED = (
 # Web and worker environment blocks are unchanged (_WEB_WORKER_ENV_SHA stays).
 # Re-pinned for feat/hermes-dashboard-tailscale: hermes joins hermes_dashboard and
 # gains the dashboard env; hermes-dashboard-proxy is a new service outside this blob.
-_UNCHANGED_SHA = "01052769ebf4d0b41a951a033bd44b4c8764a21daee956bbb39fe6281a65a63a"
+# Re-pinned again for the proxy comment: it is the only container whose published
+# host port is the dashboard, and the only dashboard-facing member of hermes_publish.
+_UNCHANGED_SHA = "e4823709de2df930a96157840dbcebe9e2557da6a5c19ee8cc686f2f6f6d39f8"
 # web and worker environment blocks (including the PR #434 FX env on main). Jobs is allowed to grow for the reader.
 # Jobs environment block on main 2da7575 (PR #441 base), without the reader lines this branch adds.
 _JOBS_BASE_ENV_SHA = "ef42af80c2309161c418cda62edd2a9a2f42a6ce351fda0794b9b671eeb855ad"
