@@ -288,6 +288,11 @@ def test_isolation_script_builds_custom_gateway_before_up() -> None:
     assert "import jarvise_trader" in text
 
 
+def test_isolation_override_resets_hermes_env_file() -> None:
+    text = ISO_SCRIPT.read_text(encoding="utf-8")
+    assert "env_file: !reset []" in text
+
+
 def test_hermes_openrouter_key_is_not_the_shared_host_key() -> None:
     text = COMPOSE.read_text(encoding="utf-8")
     hermes = _service_block(text, "hermes")

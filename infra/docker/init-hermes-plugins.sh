@@ -12,17 +12,29 @@ TARGET="${HERMES_HOME}/plugins/mcp-serve"
 PIN_VENDOR="${VENDOR}/PIN"
 CONFIG_HELPER="${HERMES_CONFIG_HELPER:-/opt/jarvise/hermes_config_toolsets.py}"
 
-# Research MCP is the last writer of config.yaml before each exit below.
-# `hermes plugins enable` rewrites the file with a YAML dump and drops the
-# managed-block markers, so a helper run before that command is undone and a
-# later off cannot see the block. One function, called immediately before
-# every exit once config.yaml exists, is enough. An earlier run is not.
-# A missing helper is an old image with this newer bind-mounted init script:
-# warn and continue so the default-off gateway does not crash-loop. The helper
-# is invoked as a plain command, so a non-zero status still aborts under set -e.
+# Research MCP is the last writer of config.yaml before each exit after the
+# file exists, except a Stage A validator rejection (that exit does not
+# rewrite). `hermes plugins enable` rewrites the file with a YAML dump and
+# drops the managed-block markers, so a helper run before that command is
+# undone and a later off cannot see the block. One function, called
+# immediately before the other exits, is enough. An earlier run is not.
+# A missing helper is an old image with this newer bind-mounted init script.
+# Warn and continue only when config.yaml has neither the managed marker nor
+# a shipped research host. Otherwise a reverted image would keep those tools
+# active. The helper is a plain command, so a non-zero status still aborts.
 apply_research_mcp() {
   research_helper="${HERMES_RESEARCH_MCP_HELPER:-/opt/jarvise/hermes_research_mcp.py}"
   if [ ! -f "${research_helper}" ]; then
+    config="${HERMES_HOME}/config.yaml"
+    if [ -f "${config}" ] && grep -F -q \
+      -e 'jarvise-managed research-mcp' \
+      -e 'getbotornot.com' \
+      -e 'cryptostruct.com' \
+      -e 'tradingstrategies.work' \
+      "${config}"; then
+      echo "[hermes-init] refusing start: research mcp helper missing and config.yaml still references research MCP" >&2
+      exit 1
+    fi
     echo "[hermes-init] warning: research mcp helper missing at ${research_helper}; skipping" >&2
     return 0
   fi
@@ -59,6 +71,12 @@ if [ "${NEED_COPY}" = 1 ]; then
   cp -a "${VENDOR}" "${TARGET}"
 fi
 
+# A symlink is refused before chown, validation, or any rewrite of the target.
+if [ -L "${HERMES_HOME}/config.yaml" ]; then
+  echo "[hermes-init] refusing symlinked config.yaml" >&2
+  exit 1
+fi
+
 if [ ! -f "${HERMES_HOME}/config.yaml" ]; then
   if [ -f /opt/jarvise/hermes-config.yaml.template ]; then
     cp /opt/jarvise/hermes-config.yaml.template "${HERMES_HOME}/config.yaml"
@@ -83,10 +101,9 @@ else
     exit 1
   fi
   export HERMES_HOME
-  # A refused config stays unwritten, but still exit through the helper so a
-  # later change that dumps YAML cannot drop the markers on the way out.
+  # A rejected config stays unwritten. Do not run the research helper: it
+  # must not rewrite a file the Stage A validator already refused.
   if ! python3 "${CONFIG_HELPER}" "${HERMES_HOME}/config.yaml"; then
-    apply_research_mcp
     exit 1
   fi
 fi

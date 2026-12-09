@@ -38,6 +38,7 @@ EOF
 cat >"${ROOT}/tmp-hermes-iso/compose.override.yml" <<EOF
 services:
   hermes:
+    env_file: !reset []
     volumes:
       - ${GATEWAY_DATA}:/opt/data
       - ${ROOT}/config/hermes/plugins:/opt/jarvise/hermes-plugins:ro

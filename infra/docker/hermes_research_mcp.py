@@ -11,9 +11,12 @@ is exactly ``on`` (trim, then casefold). Any other non-empty value is off,
 with a warning, exit 0.
 
 The Arena header is rendered when ``HERMES_ARENA_API_KEY`` is non-empty in
-either source. The value written is ``Bearer ${HERMES_ARENA_API_KEY}`` only.
-The secret is never written and never printed. The dotenv reader keeps only
-those two names.
+either source, unless ``$HERMES_HOME/.env`` sets that name to an empty
+value (that file then wins, and the header is omitted). The value written
+is ``Bearer ${HERMES_ARENA_API_KEY}`` only. The secret is never written and
+never printed. The dotenv reader keeps only those two names. Quote state
+spans lines, including for ignored names, so an assignment inside another
+value is not a setting.
 
 ``on`` renders ``mcp_servers`` from ``/opt/jarvise/research-mcp.json`` into
 ``$HERMES_HOME/config.yaml`` between marker comments. ``resources: false``
@@ -21,16 +24,20 @@ and ``prompts: false`` are nested under each server's ``tools`` mapping.
 There is no environment override for the definition path.
 
 ``off`` removes an intact marked region even when an owner ``mcp_servers``
-key also exists. An unmarked column-0 ``mcp_servers`` mapping whose names
-are only shipped server names, with urls equal to the shipped urls, is a
-stale remnant from a YAML rewrite: ``off`` removes it and ``on`` replaces it
-with a marked block, and both print a loud warning. Any other outside key is
-the owner's and is left unchanged.
+key also exists. An unmarked column-0 ``mcp_servers`` mapping is a stale
+remnant when the whole mapping, blank lines included, is only shipped names
+with the shipped urls. A column-0 comment or any other column-0 line that
+interrupts that mapping, or any extra key, is the owner's: nothing is
+deleted. ``off`` removes a stale remnant and ``on`` replaces it. A column-0
+``mcp_servers:``, ``mcp_servers: {}``, ``mcp_servers: null``, or
+``mcp_servers: ~`` with no indented children is an empty remnant: ``on``
+replaces it and ``off`` leaves it.
 
-A symlink, a leading UTF-8 BOM, or a last YAML document that ends with
-``...`` is not written (warning, exit 1). Unbalanced markers are not written
-either: ``off`` exits 1, and ``on`` warns and exits 0. A failed atomic
-replace, including chown while root, exits 1.
+A symlink, a leading UTF-8 BOM, or a last YAML document that ends with a
+column-0 ``...`` (optional comment) is refused only when a write is needed.
+``off`` with nothing to remove exits 0. Unbalanced markers are not written
+and exit 1 in both modes. A failed atomic replace, including chown while
+root, exits 1.
 """
 
 from __future__ import annotations
@@ -63,6 +70,9 @@ _TOOL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _ENV_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _OWNER_KEY_RE = re.compile(rb"^mcp_servers[ \t]*:")
 _BLOCK_HEADER_RE = re.compile(rb"^mcp_servers[ \t]*:[ \t]*$")
+_EMPTY_VALUE_RE = re.compile(rb"^mcp_servers[ \t]*:[ \t]*(\{\}|null|~)[ \t]*$")
+_TOP_KEY_RE = re.compile(rb"^[A-Za-z_][A-Za-z0-9_-]*[ \t]*:(?:[ \t].*)?$")
+_DOC_END_RE = re.compile(rb"^\.\.\.[ \t]*(?:#.*)?$")
 _SERVER_KEYS = frozenset({"name", "url", "resources", "prompts", "tools", "denied_tools", "auth_env"})
 _TOP_KEYS = frozenset({"servers"})
 _OWNER_REASON = "config.yaml has a column-0 mcp_servers key outside the managed block; leaving it unchanged"
@@ -183,6 +193,97 @@ def _parse_dotenv_line(line: str) -> tuple[str, str] | None:
     return key, value
 
 
+def _find_quote_end(buf: str, quote: str) -> int | None:
+    """Index of the closing quote, or None while the value is still open."""
+    index = 0
+    limit = len(buf)
+    while index < limit:
+        ch = buf[index]
+        if quote == '"' and ch == "\\" and index + 1 < limit and buf[index + 1] in {'"', "\\"}:
+            index += 2
+            continue
+        if ch == quote:
+            return index
+        index += 1
+    return None
+
+
+def _read_dotenv_value(raw: str, lines: list[str], start: int) -> tuple[str | None, int, bool]:
+    """Parse a value that may continue while its quotes stay open.
+
+    Returns ``(value, lines_consumed, ok)``. ``ok`` is false when the quotes
+    never close or trailing junk follows the closer. Ignored keys still
+    consume those lines so a later assignment is not read from inside them.
+    """
+    text = raw.strip()
+    if not text:
+        return "", 1, True
+    if text[0] not in {'"', "'"}:
+        comment = re.search(r"[ \t]#", text)
+        if comment is not None:
+            text = text[: comment.start()].rstrip()
+        return text, 1, True
+    quote = text[0]
+    buf = text[1:]
+    consumed = 1
+    line_index = start
+    while True:
+        end = _find_quote_end(buf, quote)
+        if end is not None:
+            body = buf[:end]
+            rest = buf[end + 1 :].strip()
+            if rest and not rest.startswith("#"):
+                return None, consumed, False
+            if quote == '"':
+                body = _unescape_double(body)
+            return body, consumed, True
+        line_index += 1
+        if line_index >= len(lines):
+            return None, consumed, False
+        buf = buf + "\n" + lines[line_index]
+        consumed += 1
+
+
+def _dotenv_assignments(text: str) -> dict[str, str]:
+    """Last-wins values for the two research names.
+
+    An explicit empty value is stored as ``""`` so the Arena file can win
+    over the process environment. A malformed line does not clear an earlier
+    value. Quote state crosses physical lines for every key, not only the
+    two names this function keeps.
+    """
+    found: dict[str, str] = {}
+    lines = text.splitlines()
+    index = 0
+    limit = len(lines)
+    while index < limit:
+        stripped = lines[index].strip()
+        if not stripped or stripped.startswith("#"):
+            index += 1
+            continue
+        text_line = stripped
+        if (
+            text_line.startswith("export")
+            and len(text_line) > len("export")
+            and text_line[len("export")].isspace()
+        ):
+            text_line = text_line[len("export") :].lstrip()
+        if "=" not in text_line:
+            index += 1
+            continue
+        key, raw_value = text_line.split("=", 1)
+        key = key.strip()
+        value, consumed, ok = _read_dotenv_value(raw_value, lines, index)
+        index += consumed
+        if not ok or value is None or key not in _DOTENV_KEYS:
+            continue
+        if value.strip() == "":
+            found[key] = ""
+        else:
+            found[key] = value
+    return found
+
+
 def _read_fd(fd: int) -> bytes:
     chunks: list[bytes] = []
     while True:
@@ -197,7 +298,8 @@ def _home_dotenv(home: Path) -> dict[str, str]:
     """Read only the two research names from ``$HERMES_HOME/.env``.
 
     A symlink is not followed. Missing, unreadable, or undecodable files are
-    unset. An empty or whitespace-only value clears that key (last wins).
+    unset. An empty or whitespace-only value is kept as ``""`` (last wins)
+    so an explicit empty Arena key in this file can suppress the header.
     Values are never logged.
     """
     path = home / ".env"
@@ -220,17 +322,7 @@ def _home_dotenv(home: Path) -> dict[str, str]:
         return {}
     if text.startswith("\ufeff"):
         text = text[1:]
-    found: dict[str, str] = {}
-    for line in text.splitlines():
-        parsed = _parse_dotenv_line(line)
-        if parsed is None:
-            continue
-        key, value = parsed
-        if value.strip() == "":
-            found.pop(key, None)
-        else:
-            found[key] = value
-    return found
+    return _dotenv_assignments(text)
 
 
 def _mode_raw(file_env: Mapping[str, str]) -> str | None:
@@ -245,14 +337,18 @@ def _mode_raw(file_env: Mapping[str, str]) -> str | None:
 
 
 def _header_env(file_env: Mapping[str, str]) -> dict[str, str]:
-    """Render the Arena header when either source holds a non-empty key.
+    """Render the Arena header when a non-empty key is present.
 
-    The mapping stores a placeholder, never the secret. Hermes resolves
-    ``${HERMES_ARENA_API_KEY}`` from whichever source it reads.
+    An explicit empty value in ``$HERMES_HOME/.env`` is authoritative: the
+    header is omitted even when the process environment holds a key. Hermes
+    would otherwise send ``Bearer `` with nothing after the space. Remove
+    that line from the file instead of leaving it empty. The mapping stores
+    a placeholder, never the secret.
     """
+    if ARENA_ENV in file_env and not _nonempty(file_env.get(ARENA_ENV)):
+        return {}
     process = os.environ.get(ARENA_ENV)
-    file_value = file_env.get(ARENA_ENV)
-    if _nonempty(process) or _nonempty(file_value):
+    if _nonempty(process) or _nonempty(file_env.get(ARENA_ENV)):
         return {ARENA_ENV: "1"}
     return {}
 
@@ -314,7 +410,11 @@ def _scan(data: bytes) -> tuple[list[bytes], list[tuple[int, int]] | None]:
 
 
 def _ends_with_document_marker(data: bytes) -> bool:
-    """True when the last YAML document's last non-empty line is ``...``."""
+    """True when the last YAML document ends on a column-0 ``...``.
+
+    Optional whitespace and an optional ``#`` comment may follow the marker
+    (``... # comment``). An indented ``...`` is not a document end.
+    """
     lines = _split_lines(data)
     start = 0
     for index, line in enumerate(lines):
@@ -322,10 +422,10 @@ def _ends_with_document_marker(data: bytes) -> bool:
             start = index + 1
     last = b""
     for line in lines[start:]:
-        body = _line_body(line).strip()
-        if body:
+        body = _line_body(line)
+        if body.strip():
             last = body
-    return last == b"..."
+    return _DOC_END_RE.match(last) is not None
 
 
 def _outside_headers(lines: list[bytes], regions: list[tuple[int, int]]) -> list[int]:
@@ -341,8 +441,14 @@ def _outside_headers(lines: list[bytes], regions: list[tuple[int, int]]) -> list
     return found
 
 
-def _block_end(lines: list[bytes], start: int) -> int:
-    """Inclusive end of a column-0 block. Blank lines do not end it."""
+def _mapping_span(lines: list[bytes], start: int) -> tuple[int, bool]:
+    """Inclusive end of a column-0 mapping, and whether a column-0 line interrupts it.
+
+    Blank lines stay inside the mapping. A later column-0 YAML key ends it.
+    A column-0 comment or any other non-key column-0 line interrupts it when
+    an indented line follows before the next key. Callers then leave the
+    mapping alone.
+    """
     end = start
     index = start + 1
     while index < len(lines):
@@ -354,8 +460,21 @@ def _block_end(lines: list[bytes], start: int) -> int:
             end = index
             index += 1
             continue
-        break
-    return end
+        if _TOP_KEY_RE.match(body) is not None:
+            return end, False
+        look = index + 1
+        while look < len(lines):
+            look_body = _line_body(lines[look])
+            if look_body.strip() == b"":
+                look += 1
+                continue
+            if look_body[:1] in (b" ", b"\t"):
+                return end, True
+            if _TOP_KEY_RE.match(look_body) is not None:
+                return end, False
+            look += 1
+        return end, False
+    return end, False
 
 
 def _yaml_scalar(raw: str) -> str | None:
@@ -391,7 +510,10 @@ def _section_url(lines: list[bytes], key_index: int, end: int, key_indent: int) 
         indent = len(body) - len(body.lstrip(b" "))
         if indent <= key_indent:
             break
-        text = stripped.decode("utf-8")
+        try:
+            text = stripped.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
         if text.startswith("url:"):
             value = _yaml_scalar(text.split(":", 1)[1].strip())
             if value is None or found is not None:
@@ -430,7 +552,10 @@ def _parse_server_urls(lines: list[bytes], start: int, end: int) -> dict[str, st
         if indent != child_indent:
             index += 1
             continue
-        text = stripped.decode("utf-8")
+        try:
+            text = stripped.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
         if text.startswith("-") or ":" not in text:
             return None
         key, rest = text.split(":", 1)
@@ -446,12 +571,25 @@ def _parse_server_urls(lines: list[bytes], start: int, end: int) -> dict[str, st
     return servers
 
 
-def _inspect_mcp_block(lines: list[bytes], start: int) -> tuple[int, int, dict[str, str] | None]:
+def _inspect_mcp_block(lines: list[bytes], start: int) -> tuple[int, int, str, dict[str, str] | None]:
+    """Return ``(start, end, kind, urls)``.
+
+    ``kind`` is ``empty`` (no children), ``map`` (server urls), or ``owner``.
+    An interrupted mapping is ``owner`` and is not deleted.
+    """
     body = _line_body(lines[start])
+    end, interrupted = _mapping_span(lines, start)
+    if interrupted or _OWNER_KEY_RE.match(body) is None:
+        return start, end, "owner", None
+    bare_or_empty = _EMPTY_VALUE_RE.match(body) is not None or _BLOCK_HEADER_RE.match(body) is not None
+    if end == start and bare_or_empty:
+        return start, start, "empty", None
     if _BLOCK_HEADER_RE.match(body) is None:
-        return start, start, None
-    end = _block_end(lines, start)
-    return start, end, _parse_server_urls(lines, start, end)
+        return start, end, "owner", None
+    urls = _parse_server_urls(lines, start, end)
+    if urls is None:
+        return start, end, "owner", None
+    return start, end, "map", urls
 
 
 def _is_stale_map(urls: dict[str, str], shipped: dict[str, str]) -> bool:
@@ -469,22 +607,43 @@ def _classify_outside(
     lines: list[bytes],
     headers: list[int],
     shipped: dict[str, str] | None,
-) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]], list[tuple[int, int]]]:
+    """Split outside headers into owner, stale, and empty spans."""
     owners: list[tuple[int, int]] = []
     stales: list[tuple[int, int]] = []
+    empties: list[tuple[int, int]] = []
     for index in headers:
-        start, end, urls = _inspect_mcp_block(lines, index)
-        if shipped is not None and urls is not None and _is_stale_map(urls, shipped):
+        start, end, kind, urls = _inspect_mcp_block(lines, index)
+        if kind == "empty":
+            empties.append((start, end))
+        elif kind == "map" and shipped is not None and urls is not None and _is_stale_map(urls, shipped):
             stales.append((start, end))
         else:
             owners.append((start, end))
-    return owners, stales
+    return owners, stales, empties
+
+
+def _file_newline(data: bytes) -> bytes:
+    """Newline convention already used by ``data``. CRLF wins when present."""
+    if b"\r\n" in data:
+        return b"\r\n"
+    return b"\n"
+
+
+def _block_bytes(servers: list[dict[str, Any]], env: Mapping[str, str], data: bytes) -> bytes:
+    """Managed block encoded with the file's newline convention."""
+    raw = render_block(servers, env).encode("utf-8")
+    newline = _file_newline(data)
+    if newline == b"\r\n":
+        raw = raw.replace(b"\n", b"\r\n")
+    return raw
 
 
 def _join(
     lines: list[bytes],
     edits: list[tuple[int, int, bytes | None]],
     append: bytes | None,
+    newline: bytes = b"\n",
 ) -> bytes:
     """Apply inclusive line edits. ``append`` is used only when ``edits`` is empty."""
     if not edits:
@@ -493,7 +652,7 @@ def _join(
             out += line
         if append:
             if out and not out.endswith(b"\n"):
-                out += b"\n"
+                out += newline
             out += append
         return bytes(out)
     out = bytearray()
@@ -733,12 +892,22 @@ def _refuse_file(reason: str) -> int:
     return 1
 
 
-def _unbalanced(mode: str) -> int:
+def _unbalanced() -> int:
+    """Refuse start. A missing or duplicate marker can leave a stale allowlist active."""
     reason = "managed research-mcp markers are unbalanced; leaving config.yaml unchanged"
-    if mode == "off":
-        _stderr(f"[hermes-research-mcp] refuse: {reason}")
-        return 1
-    return _warn_skip(reason, "[hermes-research-mcp] skip: unbalanced managed block")
+    _stderr(f"[hermes-research-mcp] refuse: {reason}")
+    return 1
+
+
+def _shape_refusal(is_link: bool, data: bytes) -> int | None:
+    """Refuse a write that would touch a symlink, a BOM, or a document-end marker."""
+    if is_link:
+        return _refuse_file("config.yaml is a symlink; refusing to write")
+    if data.startswith(_BOM):
+        return _refuse_file("config.yaml starts with a UTF-8 BOM; refusing to write")
+    if _ends_with_document_marker(data):
+        return _refuse_file("config.yaml ends with a YAML document-end marker; refusing to write")
+    return None
 
 
 def _definition_error(exc: ValueError) -> int:
@@ -779,7 +948,7 @@ def _write_off(
         return 0
     edits = _marked_edits(regions, None)
     edits.extend((start, end, None) for start, end in stales)
-    _commit(path, data, _join(lines, edits, None), info)
+    _commit(path, data, _join(lines, edits, None, _file_newline(data)), info)
     if stales:
         _stderr(f"[hermes-research-mcp] warning: {_STALE_REASON}; removing it")
     elif owners:
@@ -798,19 +967,22 @@ def _write_on(
     lines: list[bytes],
     regions: list[tuple[int, int]],
     stales: list[tuple[int, int]],
+    empties: list[tuple[int, int]],
     block: bytes,
     count: int,
 ) -> int:
+    targets = [*stales, *empties]
+    newline = _file_newline(data)
     if regions:
         edits = _marked_edits(regions, block)
-        edits.extend((start, end, None) for start, end in stales)
-        new = _join(lines, edits, None)
-    elif stales:
-        edits = [(stales[0][0], stales[0][1], block)]
-        edits.extend((start, end, None) for start, end in stales[1:])
-        new = _join(lines, edits, None)
+        edits.extend((start, end, None) for start, end in targets)
+        new = _join(lines, edits, None, newline)
+    elif targets:
+        edits = [(targets[0][0], targets[0][1], block)]
+        edits.extend((start, end, None) for start, end in targets[1:])
+        new = _join(lines, edits, None, newline)
     else:
-        new = _join(lines, [], block)
+        new = _join(lines, [], block, newline)
     _commit(path, data, new, info)
     if stales:
         _stderr(f"[hermes-research-mcp] warning: {_STALE_REASON}; replacing it")
@@ -820,7 +992,7 @@ def _write_on(
 
 def _edit(path: Path, definition_path: Path, mode: str, header_env: Mapping[str, str]) -> int:
     try:
-        info = os.lstat(path)
+        listed = os.lstat(path)
     except OSError as exc:
         if exc.errno != errno.ENOENT:
             raise
@@ -831,31 +1003,42 @@ def _edit(path: Path, definition_path: Path, mode: str, header_env: Mapping[str,
             "config.yaml is missing; research MCP stays off",
             "[hermes-research-mcp] skip: config.yaml missing",
         )
-    if stat.S_ISLNK(info.st_mode):
-        return _refuse_file("config.yaml is a symlink; refusing to write")
-    if not stat.S_ISREG(info.st_mode):
-        raise OSError(errno.EINVAL, "config.yaml is not a regular file")
-    try:
-        data, info = _read_regular(path)
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.EMLINK):
+    is_link = stat.S_ISLNK(listed.st_mode)
+    info: os.stat_result | None
+    if is_link:
+        try:
+            data = path.read_bytes()
+        except OSError:
             return _refuse_file("config.yaml is a symlink; refusing to write")
-        raise
-    if data.startswith(_BOM):
-        return _refuse_file("config.yaml starts with a UTF-8 BOM; refusing to write")
-    if _ends_with_document_marker(data):
-        return _refuse_file("config.yaml ends with a YAML document-end marker; refusing to write")
+        info = None
+    elif not stat.S_ISREG(listed.st_mode):
+        raise OSError(errno.EINVAL, "config.yaml is not a regular file")
+    else:
+        try:
+            data, info = _read_regular(path)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EMLINK):
+                return _refuse_file("config.yaml is a symlink; refusing to write")
+            raise
     lines, regions = _scan(data)
     if regions is None:
-        return _unbalanced(mode)
+        refused = _shape_refusal(is_link, data)
+        if refused is not None:
+            return refused
+        return _unbalanced()
     headers = _outside_headers(lines, regions)
+    inspected = [_inspect_mcp_block(lines, index) for index in headers]
+    needs_definition = mode == "on" or any(item[2] == "map" for item in inspected)
     servers: list[dict[str, Any]] | None = None
     shipped: dict[str, str] | None = None
-    if mode == "on" or headers:
+    if needs_definition:
         try:
             servers = _load_definition(definition_path)
         except ValueError as exc:
             if mode == "on":
+                refused = _shape_refusal(is_link, data)
+                if refused is not None:
+                    return refused
                 return _definition_error(exc)
             _stderr(
                 "[hermes-research-mcp] warning: definition file is unreadable; "
@@ -863,15 +1046,30 @@ def _edit(path: Path, definition_path: Path, mode: str, header_env: Mapping[str,
             )
         else:
             shipped = {server["name"]: server["url"] for server in servers}
-    owners, stales = _classify_outside(lines, headers, shipped)
+    owners, stales, empties = _classify_outside(lines, headers, shipped)
     if mode == "off":
+        if not regions and not stales:
+            if owners:
+                return _warn_skip(_OWNER_REASON, _OWNER_STDOUT)
+            _stdout("[hermes-research-mcp] off")
+            return 0
+        refused = _shape_refusal(is_link, data)
+        if refused is not None:
+            return refused
+        if info is None:
+            return _refuse_file("config.yaml is a symlink; refusing to write")
         return _write_off(path, data, info, lines, regions, owners, stales)
-    if servers is None:
-        return _definition_error(ValueError("missing"))
     if owners:
         return _warn_skip(_OWNER_REASON, _OWNER_STDOUT)
-    block = render_block(servers, header_env).encode("utf-8")
-    return _write_on(path, data, info, lines, regions, stales, block, len(servers))
+    refused = _shape_refusal(is_link, data)
+    if refused is not None:
+        return refused
+    if servers is None or info is None:
+        if info is None:
+            return _refuse_file("config.yaml is a symlink; refusing to write")
+        return _definition_error(ValueError("missing"))
+    block = _block_bytes(servers, header_env, data)
+    return _write_on(path, data, info, lines, regions, stales, empties, block, len(servers))
 
 
 def apply(home: Path, definition: Path | None = None) -> int:

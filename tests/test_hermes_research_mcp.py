@@ -505,13 +505,13 @@ def test_dotenv_quotes_comments_and_ignored_lines(tmp_path: Path) -> None:
             f"UNRELATED={other}",
             "this is malformed",
             "HERMES_RESEARCH_MCP",
-            'HERMES_ARENA_API_KEY="unterminated',
             f'export HERMES_RESEARCH_MCP="on" # {comment_tail}',
             "# HERMES_RESEARCH_MCP=off",
             f"HERMES_ARENA_API_KEY='{file_secret}' # {comment_tail}",
-            'HERMES_ARENA_API_KEY="still-broken',
             f'HERMES_ARENA_API_KEY="{quoted_inside} # inside"',
             f"# HERMES_ARENA_API_KEY={comment_secret}",
+            'HERMES_ARENA_API_KEY="unterminated',
+            'HERMES_ARENA_API_KEY="still-broken',
             "",
         ]
     )
@@ -717,6 +717,9 @@ def _init_case(
     helper_rc: int,
     fail_probe_once: bool,
     fail_enable: bool = False,
+    config_text: str | None = None,
+    validator_rc: int = 0,
+    symlink_config: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], str, Path]:
     """Run init-hermes-plugins.sh with stubbed hermes, python3, id, and chown."""
     root = tmp_path / "init-case"
@@ -725,7 +728,13 @@ def _init_case(
     bindir.mkdir()
     home = root / "home"
     home.mkdir()
-    (home / "config.yaml").write_text('model:\n  default: ""\n', encoding="utf-8")
+    config_body = config_text if config_text is not None else 'model:\n  default: ""\n'
+    if symlink_config:
+        real = root / "real-config.yaml"
+        real.write_text(config_body, encoding="utf-8")
+        (home / "config.yaml").symlink_to(real)
+    else:
+        (home / "config.yaml").write_text(config_body, encoding="utf-8")
     vendor = root / "vendor"
     vendor.mkdir()
     (vendor / "PIN").write_text("pin\n", encoding="utf-8")
@@ -771,6 +780,9 @@ def _init_case(
         "python3",
         "#!/bin/sh\n"
         'printf \'%s\\n\' "python3 $*" >> "$TRACE"\n'
+        'if [ "$1" = "$HERMES_CONFIG_HELPER" ]; then\n'
+        '  exit "${VALIDATOR_RC:-0}"\n'
+        "fi\n"
         'if [ "$1" = "$HERMES_RESEARCH_MCP_HELPER" ]; then\n'
         '  exit "${HELPER_RC:-0}"\n'
         "fi\n"
@@ -785,6 +797,7 @@ def _init_case(
         "HERMES_RESEARCH_MCP_HELPER": str(research_helper),
         "TRACE": str(trace),
         "HELPER_RC": str(helper_rc),
+        "VALIDATOR_RC": str(validator_rc),
         "FAIL_PROBE_ONCE": str(fail_flag) if fail_probe_once else "",
         "FAIL_ENABLE": "1" if fail_enable else "",
     }
@@ -846,6 +859,71 @@ def test_init_missing_helper_warns_and_continues(tmp_path: Path) -> None:
     assert str(helper) in result.stderr
     assert "plugins enable" in logged
     assert str(helper) not in logged
+
+
+def test_init_missing_helper_refuses_managed_marker(tmp_path: Path) -> None:
+    text = 'model:\n  default: ""\n# BEGIN jarvise-managed research-mcp\n'
+    assert "getbotornot.com" not in text
+    result, logged, helper = _init_case(
+        tmp_path,
+        helper_exists=False,
+        helper_rc=0,
+        fail_probe_once=True,
+        config_text=text,
+    )
+    assert result.returncode == 1
+    assert "refusing" in result.stderr
+    assert "missing" in result.stderr
+    assert str(helper) not in logged
+
+
+@pytest.mark.parametrize("host", ["getbotornot.com", "cryptostruct.com", "tradingstrategies.work"])
+def test_init_missing_helper_refuses_research_host(tmp_path: Path, host: str) -> None:
+    text = f'model:\n  default: "https://{host}/mcp"\n'
+    assert "jarvise-managed research-mcp" not in text
+    result, _logged, _helper = _init_case(
+        tmp_path,
+        helper_exists=False,
+        helper_rc=0,
+        fail_probe_once=True,
+        config_text=text,
+    )
+    assert result.returncode == 1, result.stderr
+    assert "refusing" in result.stderr
+    assert host not in result.stdout
+
+
+def test_init_validator_failure_does_not_run_research_helper(tmp_path: Path) -> None:
+    result, logged, helper = _init_case(
+        tmp_path,
+        helper_exists=True,
+        helper_rc=0,
+        fail_probe_once=True,
+        validator_rc=1,
+    )
+    assert result.returncode == 1
+    assert str(helper) not in logged
+    assert "plugins enable" not in logged
+    assert "chown" not in logged
+
+
+def test_init_refuses_symlinked_config_before_rewrite(tmp_path: Path) -> None:
+    result, logged, _helper = _init_case(
+        tmp_path,
+        helper_exists=True,
+        helper_rc=0,
+        fail_probe_once=True,
+        symlink_config=True,
+    )
+    assert result.returncode == 1
+    assert "symlink" in result.stderr
+    assert "python3" not in logged
+    assert "chown" not in logged
+    assert "hermes " not in logged
+    real = tmp_path / "init-case" / "real-config.yaml"
+    cfg = tmp_path / "init-case" / "home" / "config.yaml"
+    assert cfg.is_symlink()
+    assert real.read_text(encoding="utf-8") == 'model:\n  default: ""\n'
 
 
 def test_definition_env_override_is_ignored(tmp_path: Path) -> None:
@@ -955,8 +1033,17 @@ def test_arena_header_when_either_source_is_non_empty(tmp_path: Path) -> None:
     from_process = _run(home, DEFINITION, HERMES_ARENA_API_KEY="proc-secret-9f3a")
     assert from_process.returncode == 0
     text = cfg.read_text(encoding="utf-8")
-    assert 'Authorization: "Bearer ${HERMES_ARENA_API_KEY}"' in text
+    assert "headers:" not in text
     assert "proc-secret-9f3a" not in text
+    _write_dotenv(home, "HERMES_RESEARCH_MCP=on\nHERMES_ARENA_API_KEY=   \n")
+    whitespace_file = _run(home, DEFINITION, HERMES_ARENA_API_KEY="proc-secret-9f3a")
+    assert whitespace_file.returncode == 0
+    assert "headers:" not in cfg.read_text(encoding="utf-8")
+    _write_dotenv(home, "HERMES_RESEARCH_MCP=on\n")
+    omitted = _run(home, DEFINITION, HERMES_ARENA_API_KEY="proc-secret-9f3a")
+    assert omitted.returncode == 0
+    assert 'Authorization: "Bearer ${HERMES_ARENA_API_KEY}"' in cfg.read_text(encoding="utf-8")
+    assert "proc-secret-9f3a" not in cfg.read_text(encoding="utf-8")
     _write_dotenv(home, "HERMES_RESEARCH_MCP=on\nHERMES_ARENA_API_KEY=file-secret-9f3a\n")
     from_file = _run(home, DEFINITION, HERMES_ARENA_API_KEY="   ")
     assert from_file.returncode == 0
@@ -981,7 +1068,8 @@ def test_symlink_bom_and_document_end_are_refused(tmp_path: Path) -> None:
     assert "symlink" in linked.stderr
     assert target.read_bytes() == b"model: keep\n"
     linked_off = _run(home, DEFINITION, HERMES_RESEARCH_MCP="off")
-    assert linked_off.returncode == 1
+    assert linked_off.returncode == 0
+    assert linked_off.stdout == "[hermes-research-mcp] off\n"
     assert target.read_bytes() == b"model: keep\n"
 
     (tmp_path / "bom").mkdir()
@@ -993,15 +1081,16 @@ def test_symlink_bom_and_document_end_are_refused(tmp_path: Path) -> None:
     assert "BOM" in bom.stderr
     assert bom_cfg.read_bytes() == original
     bom_off = _run(bom_home, DEFINITION, HERMES_RESEARCH_MCP="off")
-    assert bom_off.returncode == 1
+    assert bom_off.returncode == 0
+    assert bom_off.stdout == "[hermes-research-mcp] off\n"
     assert bom_cfg.read_bytes() == original
 
     (tmp_path / "dots").mkdir()
     dot_home, dot_cfg = _prepare(tmp_path / "dots", b'model:\n  default: "x"\n...\n')
     dotted = dot_cfg.read_bytes()
     dots = _run(dot_home, DEFINITION, HERMES_RESEARCH_MCP="off")
-    assert dots.returncode == 1
-    assert "document-end" in dots.stderr
+    assert dots.returncode == 0
+    assert dots.stdout == "[hermes-research-mcp] off\n"
     assert dot_cfg.read_bytes() == dotted
     dots_on = _on(dot_home)
     assert dots_on.returncode == 1
@@ -1078,17 +1167,36 @@ def test_unmarked_block_with_extra_server_or_wrong_url_is_owner(tmp_path: Path) 
     assert cfg.read_text(encoding="utf-8") == wrong
 
 
-def test_unbalanced_markers_refuse_off_and_skip_on(tmp_path: Path) -> None:
-    body = b"model: 1\n# BEGIN jarvise-managed research-mcp\nmcp_servers:\n  botornot: {}\n"
-    home, cfg = _prepare(tmp_path, body)
+def test_unbalanced_markers_refuse_off_and_on(tmp_path: Path) -> None:
+    missing_end = b"model: 1\n# BEGIN jarvise-managed research-mcp\nmcp_servers:\n  botornot: {}\n"
+    duplicate = (
+        b"model: 1\n"
+        b"# BEGIN jarvise-managed research-mcp\n"
+        b"# BEGIN jarvise-managed research-mcp\n"
+        b"# END jarvise-managed research-mcp\n"
+    )
+    first = tmp_path / "missing-end"
+    first.mkdir()
+    home, cfg = _prepare(first, missing_end)
     off = _run(home, DEFINITION, HERMES_RESEARCH_MCP="off")
     assert off.returncode == 1
     assert "unbalanced" in off.stderr
-    assert cfg.read_bytes() == body
+    assert "refuse" in off.stderr
+    assert cfg.read_bytes() == missing_end
     on = _on(home)
-    assert on.returncode == 0
-    assert "skip: unbalanced managed block" in on.stdout
-    assert cfg.read_bytes() == body
+    assert on.returncode == 1
+    assert "unbalanced" in on.stderr
+    assert cfg.read_bytes() == missing_end
+    second = tmp_path / "duplicate-begin"
+    second.mkdir()
+    home, cfg = _prepare(second, duplicate)
+    dup_off = _run(home, DEFINITION, HERMES_RESEARCH_MCP="off")
+    assert dup_off.returncode == 1
+    assert cfg.read_bytes() == duplicate
+    dup_on = _on(home)
+    assert dup_on.returncode == 1
+    assert "unbalanced" in dup_on.stderr
+    assert cfg.read_bytes() == duplicate
 
 
 def test_atomic_write_fsyncs_parent_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1249,6 +1357,212 @@ def test_allowlist_adds_exact_research_hosts_only() -> None:
     for host in NEW_HOSTS:
         assert host not in source["allow_suffixes"]
         assert host not in source_text
+
+
+def _shipped_pair() -> tuple[tuple[str, str], tuple[str, str]]:
+    servers = _definition()["servers"]
+    assert isinstance(servers, list)
+    first, second = servers[0], servers[1]
+    assert isinstance(first, dict) and isinstance(second, dict)
+    return (str(first["name"]), str(first["url"])), (str(second["name"]), str(second["url"]))
+
+
+def test_column0_comment_splits_mcp_mapping_is_owner(tmp_path: Path) -> None:
+    (name_a, url_a), (name_b, url_b) = _shipped_pair()
+    body = (
+        "model:\n"
+        '  default: "keep-me"\n'
+        "mcp_servers:\n"
+        f"  {name_a}:\n"
+        f'    url: "{url_a}"\n'
+        "# owner note\n"
+        f"  {name_b}:\n"
+        f'    url: "{url_b}"\n'
+    ).encode()
+    home, cfg = _prepare(tmp_path, body)
+    off = _run(home, DEFINITION, HERMES_RESEARCH_MCP="off")
+    assert off.returncode == 0
+    assert "removed" not in off.stdout
+    assert cfg.read_bytes() == body
+    loaded = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    assert name_b in loaded["mcp_servers"]
+    assert name_b not in loaded["model"]
+    assert loaded["model"]["default"] == "keep-me"
+    on = _on(home)
+    assert on.returncode == 0
+    assert cfg.read_bytes() == body
+
+
+def test_blank_line_inside_stale_mapping_is_removed(tmp_path: Path) -> None:
+    (name_a, url_a), (name_b, url_b) = _shipped_pair()
+    body = (
+        "model:\n"
+        '  default: "keep-me"\n'
+        "mcp_servers:\n"
+        f"  {name_a}:\n"
+        f'    url: "{url_a}"\n'
+        "\n"
+        f"  {name_b}:\n"
+        f'    url: "{url_b}"\n'
+    ).encode()
+    home, cfg = _prepare(tmp_path, body)
+    off = _run(home, DEFINITION, HERMES_RESEARCH_MCP="off")
+    assert off.returncode == 0, off.stderr
+    assert "stale unmarked mcp_servers" in off.stderr
+    assert "removing it" in off.stderr
+    loaded = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    assert "mcp_servers" not in loaded
+    assert loaded["model"] == {"default": "keep-me"}
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["mcp_servers:", "mcp_servers: {}", "mcp_servers: null", "mcp_servers: ~"],
+)
+def test_empty_mcp_servers_remnant(tmp_path: Path, line: str) -> None:
+    original = f'model:\n  default: "keep-me"\n{line}\n'.encode()
+    home, cfg = _prepare(tmp_path, original)
+    off = _run(home, DEFINITION, HERMES_RESEARCH_MCP="off")
+    assert off.returncode == 0
+    assert off.stdout == "[hermes-research-mcp] off\n"
+    assert cfg.read_bytes() == original
+    on = _on(home)
+    assert on.returncode == 0, on.stderr
+    assert "stale" not in on.stderr
+    text = cfg.read_text(encoding="utf-8")
+    assert "keep-me" in text
+    assert text.count(BEGIN) == 1
+    assert text.count("mcp_servers:") == 1
+    if line != "mcp_servers:":
+        assert line not in text
+    loaded = yaml.safe_load(text)
+    assert set(loaded["mcp_servers"]) == {"botornot", "cryptostruct", "backtesting_arena"}
+
+
+def test_unbalanced_arena_batch_block_refuses_both_modes(tmp_path: Path) -> None:
+    body = (
+        b"model:\n"
+        b'  default: "keep"\n'
+        b"# BEGIN jarvise-managed research-mcp\n"
+        b"mcp_servers:\n"
+        b"  backtesting_arena:\n"
+        b'    url: "https://tradingstrategies.work/api/mcp"\n'
+        b"    tools:\n"
+        b'      include: ["arena_batch", "arena_status"]\n'
+    )
+    home, cfg = _prepare(tmp_path, body)
+    off = _run(home, DEFINITION, HERMES_RESEARCH_MCP="off")
+    assert off.returncode == 1
+    assert "unbalanced" in off.stderr
+    assert b"arena_batch" in cfg.read_bytes()
+    assert cfg.read_bytes() == body
+    on = _on(home)
+    assert on.returncode == 1
+    assert "unbalanced" in on.stderr
+    assert cfg.read_bytes() == body
+
+
+def test_document_end_comment_refuses_only_when_writing(tmp_path: Path) -> None:
+    body = b'model:\n  default: "x"\n... # comment\n'
+    home, cfg = _prepare(tmp_path, body)
+    off = _run(home, DEFINITION, HERMES_RESEARCH_MCP="off")
+    assert off.returncode == 0
+    assert cfg.read_bytes() == body
+    on = _on(home)
+    assert on.returncode == 1
+    assert "document-end" in on.stderr
+    assert cfg.read_bytes() == body
+
+
+def test_crlf_managed_block_round_trip(tmp_path: Path) -> None:
+    original = b'model:\r\n  default: "keep-me"\r\n'
+    home, cfg = _prepare(tmp_path, original)
+    result = _on(home)
+    assert result.returncode == 0, result.stderr
+    rendered = cfg.read_bytes()
+    assert b"# BEGIN jarvise-managed research-mcp\r\n" in rendered
+    assert b"# END jarvise-managed research-mcp\r\n" in rendered
+    assert rendered.replace(b"\r\n", b"").find(b"\n") == -1
+    removed = _run(home, DEFINITION, HERMES_RESEARCH_MCP="off")
+    assert removed.returncode == 0
+    assert cfg.read_bytes() == original
+
+
+def test_invalid_utf8_in_outside_mcp_servers_is_owner(tmp_path: Path) -> None:
+    body = b'model:\n  default: "x"\nmcp_servers:\n  custom:\n    url: "https://example.com/\xff"\n'
+    home, cfg = _prepare(tmp_path, body)
+    off = _run(home, DEFINITION, HERMES_RESEARCH_MCP="off")
+    assert off.returncode == 0
+    assert "Traceback" not in off.stderr
+    assert cfg.read_bytes() == body
+    on = _on(home)
+    assert on.returncode == 0
+    assert "Traceback" not in on.stderr
+    assert on.stdout == "[hermes-research-mcp] skip: owner mcp_servers\n"
+    assert cfg.read_bytes() == body
+
+
+def test_dotenv_multiline_quote_hides_research_assignment(tmp_path: Path) -> None:
+    home, cfg = _prepare(tmp_path)
+    original = cfg.read_bytes()
+    _write_dotenv(
+        home,
+        'NOTE="\nHERMES_RESEARCH_MCP=on\nHERMES_ARENA_API_KEY=hidden-secret-9f3a\n"\n',
+    )
+    hidden = _run(home, DEFINITION)
+    assert hidden.returncode == 0
+    assert hidden.stdout == "[hermes-research-mcp] off\n"
+    assert cfg.read_bytes() == original
+    assert "hidden-secret-9f3a" not in hidden.stdout
+    assert "hidden-secret-9f3a" not in hidden.stderr
+    _write_dotenv(
+        home,
+        "\n".join(
+            [
+                "HERMES_RESEARCH_MCP=on",
+                "IGNORED='",
+                "HERMES_RESEARCH_MCP=off",
+                "HERMES_ARENA_API_KEY=hidden-secret-9f3a",
+                "'",
+                "",
+            ]
+        ),
+    )
+    shown = _run(home, DEFINITION)
+    assert shown.returncode == 0
+    assert shown.stdout == "[hermes-research-mcp] on: 3 servers\n"
+    text = cfg.read_text(encoding="utf-8")
+    assert "headers:" not in text
+    assert "hidden-secret-9f3a" not in text
+
+
+def test_off_refuses_bom_when_a_managed_block_must_be_removed(tmp_path: Path) -> None:
+    body = (
+        b"\xef\xbb\xbfmodel: 1\n"
+        b"# BEGIN jarvise-managed research-mcp\n"
+        b"mcp_servers:\n"
+        b"# END jarvise-managed research-mcp\n"
+    )
+    home, cfg = _prepare(tmp_path, body)
+    off = _run(home, DEFINITION, HERMES_RESEARCH_MCP="off")
+    assert off.returncode == 1
+    assert "BOM" in off.stderr
+    assert cfg.read_bytes() == body
+
+
+def test_off_refuses_symlink_when_a_managed_block_must_be_removed(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    target = tmp_path / "real.yaml"
+    body = (
+        b"model: 1\n# BEGIN jarvise-managed research-mcp\nmcp_servers:\n# END jarvise-managed research-mcp\n"
+    )
+    target.write_bytes(body)
+    (home / "config.yaml").symlink_to(target)
+    off = _run(home, DEFINITION, HERMES_RESEARCH_MCP="off")
+    assert off.returncode == 1
+    assert "symlink" in off.stderr
+    assert target.read_bytes() == body
 
 
 def test_ops_doc_covers_switch_exposure_and_rollback() -> None:
