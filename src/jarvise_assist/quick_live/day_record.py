@@ -19,8 +19,10 @@ figure in each plan's own stored U (D12). It is not recomputed when the day
 rolls. Hand Quick rows are not read.
 
 A loss streak that reaches ``quick_max_consec_losses`` writes a lock for
-that ``day_id``. A later win does not clear it. The lock applies only on
-that day: the next day's count starts over, and the old row does not block.
+that window. The stored day id is the calendar date of the start plus the
+reset clock (``YYYY-MM-DD@HHMM``), so a later reset time cannot reuse an
+expired row. A later win does not clear the lock. The lock applies only to
+the window it was written for: the next window's count starts over.
 Owner re-enable clears the lock and stamps ``reenable_baseline_ms`` from the
 ``now_ms`` the caller passes. It does not touch the day record or the day cap.
 A baseline after ``now_ms`` is ``policy_invalid``, so the stamp and the
@@ -405,6 +407,23 @@ def _assess(
     return None
 
 
+def _window_key(start_ms: int, reset_hhmm: str) -> tuple[str, int] | None:
+    """``(day_id, end_ms)`` when ``start_ms`` is that reset's window start.
+
+    ``day_id`` is ``YYYY-MM-DD@HHMM`` of the start. Two reset clocks on the
+    same calendar date do not share a key. ``None`` means ``start_ms`` is not
+    the boundary ``day_window`` would freeze for this clock.
+    """
+    try:
+        clock = parse_clock_text(reset_hhmm)
+    except ValueError:
+        return None
+    date_id, start, end = day_window(start_ms, clock)
+    if start != start_ms or end <= start_ms:
+        return None
+    return f"{date_id}@{clock[0:2]}{clock[3:5]}", end
+
+
 def _day_record(
     conn: sqlite3.Connection,
     *,
@@ -416,7 +435,13 @@ def _day_record(
     reset_hhmm: str,
     writes: PolicyWrites,
 ) -> DayRecord | None:
-    """The record that contains ``now_ms``, or a staged insert for a new day."""
+    """The persisted record that contains ``now_ms``.
+
+    A new window is inserted here. The decision uses the row read back after
+    that insert, not the equity this call would have frozen if the insert lost.
+    The insert is also staged so a later rollback of the decide savepoint can
+    write it again.
+    """
     rows = conn.execute(
         """
         SELECT day_id, day_start_ms, day_end_ms, reset_hhmm, day_start_equity,
@@ -437,12 +462,14 @@ def _day_record(
         return None
     if len(containing) == 1:
         return containing[0]
-    day_id, start_ms, end_ms = day_window(now_ms, reset_hhmm)
+    _date_id, start_ms, end_ms = day_window(now_ms, reset_hhmm)
+    keyed = _window_key(start_ms, reset_hhmm)
     unit = _unit(equity, risk_pct)
-    if unit is None:
+    if keyed is None or keyed[1] != end_ms or unit is None:
         return None
+    day_id = keyed[0]
     clock = parse_clock_text(reset_hhmm)
-    writes.day = (
+    values = (
         venue,
         account_fp,
         day_id,
@@ -454,7 +481,33 @@ def _day_record(
         _text(unit),
         now_ms,
     )
-    return DayRecord(day_id, start_ms, end_ms, clock, equity, risk_pct, unit, now_ms)
+    inserted = conn.execute(
+        """
+        INSERT INTO assist_quick_day_record (
+            venue, account_fp, day_id, day_start_ms, day_end_ms, reset_hhmm,
+            day_start_equity, risk_pct_frozen, u, frozen_at_ms
+        ) VALUES (?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(venue, account_fp, day_id) DO NOTHING
+        """,
+        values,
+    )
+    if inserted.rowcount == 1:
+        writes.day = values
+    persisted = conn.execute(
+        """
+        SELECT day_id, day_start_ms, day_end_ms, reset_hhmm, day_start_equity,
+               risk_pct_frozen, u, frozen_at_ms
+        FROM assist_quick_day_record
+        WHERE venue=? AND account_fp=? AND day_id=?
+        """,
+        (venue, account_fp, day_id),
+    ).fetchone()
+    if persisted is None:
+        return None
+    parsed = _parse_day_row(persisted)
+    if parsed is None or not (parsed.day_start_ms <= now_ms < parsed.day_end_ms):
+        return None
+    return parsed
 
 
 def _parse_day_row(row: sqlite3.Row) -> DayRecord | None:
@@ -473,6 +526,9 @@ def _parse_day_row(row: sqlite3.Row) -> DayRecord | None:
         return None
     # A Bangkok midnight before 1970-01-01 07:00 UTC is a negative start.
     if end <= start or frozen_at < 0 or day_id == "":
+        return None
+    keyed = _window_key(start, clock)
+    if keyed is None or keyed[0] != day_id or keyed[1] != end:
         return None
     expected = _unit(equity, risk)
     if expected is None or expected != unit:

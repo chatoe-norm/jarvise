@@ -860,3 +860,284 @@ def test_window_matches_day_window_for_the_frozen_clock() -> None:
     assert start == now
     assert end > start
     assert day_id
+
+
+def _open_policy(
+    conn: sqlite3.Connection,
+    *,
+    concurrent: str | None = None,
+    reset: str | None = None,
+    risk: str = "0.5",
+) -> None:
+    _risk(conn, risk)
+    _inert(conn, "quick_group_same_dir_cap", "3")
+    _same_side(conn, "5")
+    if concurrent is not None:
+        _inert(conn, "quick_max_concurrent", concurrent)
+    if reset is not None:
+        _inert(conn, "quick_day_reset_time", reset)
+    conn.commit()
+
+
+def _finish_settle(conn: sqlite3.Connection, fp: str, intent: str, symbol: str, when: int) -> None:
+    with transaction(conn):
+        append_event_in_tx(
+            conn,
+            kind="generation_flat",
+            now_ms=when,
+            venue=VENUE,
+            symbol=symbol,
+            intent_id=intent,
+            detail={"op": "losses_complete"},
+        )
+
+
+def test_reset_0000_to_0730_keeps_each_windows_u_and_lock(tmp_path: Path) -> None:
+    """A new window must not reuse the expired row's day id or its streak lock.
+
+    Losses at 01:00 sit in the 00:00 window and before the 07:30 window. After
+    the clock crosses into the 07:30 window, that window freezes its own U and
+    the old lock does not apply. Flipping live equity must not retarget U.
+    """
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _open_policy(conn)
+        book = _book("200")
+        first = _bkk(2026, 12, 9, 0, 30)
+        assert _admit(conn, book, fp, wall=first, mono=first, proposal=_deal(u="1", risk="0.2")).ok
+        _close(
+            conn,
+            fp,
+            book,
+            intent="intent-1",
+            symbol="BTCUSDT",
+            entry_id="55",
+            exit_id="56",
+            entry_trade=1,
+            exit_trade=2,
+            pnl="-0.2",
+            when=_bkk(2026, 12, 9, 1, 0),
+        )
+        second = _bkk(2026, 12, 9, 2, 0)
+        assert _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", u="1", risk="0.2"),
+            wall=second,
+            mono=second,
+        ).ok
+        _close(
+            conn,
+            fp,
+            book,
+            intent="intent-eth",
+            symbol="ETHUSDT",
+            entry_id="65",
+            exit_id="66",
+            entry_trade=3,
+            exit_trade=4,
+            pnl="-0.2",
+            when=_bkk(2026, 12, 9, 2, 30),
+        )
+        locked_at = _bkk(2026, 12, 9, 6, 0)
+        locked = _admit(
+            conn,
+            book,
+            fp,
+            symbol="SOLUSDT",
+            holder="entry-sol",
+            proposal=_deal("intent-sol", u="1", risk="0.2"),
+            wall=locked_at,
+            mono=locked_at,
+        )
+        assert locked.reason == "streak_lock"
+        _finish_settle(conn, fp, "intent-1", "BTCUSDT", _bkk(2026, 12, 9, 1, 0))
+        _finish_settle(conn, fp, "intent-eth", "ETHUSDT", _bkk(2026, 12, 9, 2, 30))
+        old = _day(conn, fp)
+        assert old is not None and Decimal(str(old["u"])) == Decimal(1)
+        old_id = str(old["day_id"])
+
+        _inert(conn, "quick_day_reset_time", "07:30")
+        conn.commit()
+        book.wallet = Decimal("400")
+        opened_at = _bkk(2026, 12, 10, 2, 0)
+        opened = _admit(
+            conn,
+            book,
+            fp,
+            symbol="BNBUSDT",
+            holder="entry-bnb",
+            proposal=_deal("intent-bnb", u="2", risk="0.1"),
+            wall=opened_at,
+            mono=opened_at,
+        )
+        assert opened.ok, opened.reason
+        rows = _days(conn, fp)
+        assert len(rows) == 2
+        assert str(rows[0]["day_id"]) == old_id
+        assert str(rows[1]["day_id"]) != old_id
+        assert Decimal(str(rows[0]["u"])) == Decimal(1)
+        assert Decimal(str(rows[1]["u"])) == Decimal(2)
+        assert int(rows[0]["day_start_ms"]) < int(rows[1]["day_start_ms"])
+        lock = conn.execute(
+            "SELECT locked_day_id, locked_at_ms FROM assist_quick_streak_lock WHERE account_fp=?",
+            (fp,),
+        ).fetchone()
+        assert str(lock["locked_day_id"]) == old_id
+
+        book.wallet = Decimal("800")
+        flipped = _admit(
+            conn,
+            book,
+            fp,
+            symbol="XRPUSDT",
+            holder="entry-xrp",
+            proposal=_deal("intent-xrp", u="4", risk="0.1"),
+            wall=opened_at + 1,
+            mono=opened_at + 1,
+        )
+        assert flipped.reason == "u_mismatch"
+        assert Decimal(str(_days(conn, fp)[1]["u"])) == Decimal(2)
+    finally:
+        conn.close()
+
+
+def test_reset_0730_to_0000_freezes_the_new_window(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _open_policy(conn, reset="07:30")
+        book = _book("200")
+        start = _bkk(2026, 12, 9, 10, 0)
+        assert _admit(conn, book, fp, wall=start, mono=start, proposal=_deal(u="1", risk="0.1")).ok
+        _close(
+            conn,
+            fp,
+            book,
+            intent="intent-1",
+            symbol="BTCUSDT",
+            entry_id="55",
+            exit_id="56",
+            entry_trade=1,
+            exit_trade=2,
+            pnl="0",
+            when=start,
+        )
+        _finish_settle(conn, fp, "intent-1", "BTCUSDT", start)
+        _inert(conn, "quick_day_reset_time", "00:00")
+        conn.commit()
+        book.wallet = Decimal("400")
+        opened_at = _bkk(2026, 12, 10, 8, 0)
+        opened = _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", u="2", risk="0.1"),
+            wall=opened_at,
+            mono=opened_at,
+        )
+        assert opened.ok, opened.reason
+        rows = _days(conn, fp)
+        assert len(rows) == 2
+        assert rows[0]["day_id"] != rows[1]["day_id"]
+        assert Decimal(str(rows[0]["u"])) == Decimal(1)
+        assert Decimal(str(rows[1]["u"])) == Decimal(2)
+        book.wallet = Decimal("800")
+        flipped = _admit(
+            conn,
+            book,
+            fp,
+            symbol="SOLUSDT",
+            holder="entry-sol",
+            proposal=_deal("intent-sol", u="4", risk="0.1"),
+            wall=opened_at + 1,
+            mono=opened_at + 1,
+        )
+        assert flipped.reason == "u_mismatch"
+        assert Decimal(str(_days(conn, fp)[1]["u"])) == Decimal(2)
+    finally:
+        conn.close()
+
+
+def test_new_window_day_cap_uses_the_frozen_u_not_live_equity(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _open_policy(conn)
+        book = _book("200")
+        frozen_at = _bkk(2026, 12, 9, 12, 0)
+        assert _admit(conn, book, fp, wall=frozen_at, mono=frozen_at, proposal=_deal(u="1", risk="0.1")).ok
+        _close(
+            conn,
+            fp,
+            book,
+            intent="intent-1",
+            symbol="BTCUSDT",
+            entry_id="55",
+            exit_id="56",
+            entry_trade=1,
+            exit_trade=2,
+            pnl="0",
+            when=frozen_at,
+        )
+        _finish_settle(conn, fp, "intent-1", "BTCUSDT", frozen_at)
+        _inert(conn, "quick_day_reset_time", "07:30")
+        conn.commit()
+        book.wallet = Decimal("400")
+        opened_at = _bkk(2026, 12, 10, 2, 0)
+        assert _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", u="2", risk="0.1"),
+            wall=opened_at,
+            mono=opened_at,
+        ).ok
+        rows = _days(conn, fp)
+        assert len(rows) == 2
+        assert Decimal(str(rows[0]["u"])) == Decimal(1)
+        assert Decimal(str(rows[1]["u"])) == Decimal(2)
+        _close(
+            conn,
+            fp,
+            book,
+            intent="intent-eth",
+            symbol="ETHUSDT",
+            entry_id="65",
+            exit_id="66",
+            entry_trade=3,
+            exit_trade=4,
+            pnl="-4",
+            when=opened_at,
+        )
+        capped = _admit(
+            conn,
+            book,
+            fp,
+            symbol="SOLUSDT",
+            holder="entry-sol",
+            proposal=_deal("intent-sol", u="2", risk="0.2"),
+            wall=opened_at + 1,
+            mono=opened_at + 1,
+        )
+        assert capped.reason == "day_cap"
+        book.wallet = Decimal("800")
+        bypass = _admit(
+            conn,
+            book,
+            fp,
+            symbol="BNBUSDT",
+            holder="entry-bnb",
+            proposal=_deal("intent-bnb", u="4", risk="0.2"),
+            wall=opened_at + 2,
+            mono=opened_at + 2,
+        )
+        assert bypass.reason == "u_mismatch"
+        assert Decimal(str(_days(conn, fp)[1]["u"])) == Decimal(2)
+    finally:
+        conn.close()
