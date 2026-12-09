@@ -446,6 +446,175 @@ def ledger_copy_check_command(
     _emit(payload)
 
 
+@quick_account_app.command("spread-report")
+def spread_report_command(
+    db: Annotated[
+        Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
+    ] = None,
+    symbol: Annotated[str | None, typer.Option("--symbol", help="One symbol, e.g. BTCUSDT.")] = None,
+    since_days: Annotated[
+        int | None, typer.Option("--since-days", min=1, max=365, help="Only rows from the last N days.")
+    ] = None,
+    source: Annotated[
+        str, typer.Option("--source", help="interval (default), confirm, or all.")
+    ] = "interval",
+) -> None:
+    """Spread and mark-last sample percentiles. Read-only. Thresholds come from the registry."""
+    conn = open_readonly(db)
+    try:
+        payload = spread_report_payload(
+            conn, symbol=symbol, since_days=since_days, now_ms=_wall_ms(), source=source
+        )
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    except ValueError as exc:
+        _emit({"ok": False, "reason": str(exc)})
+        raise typer.Exit(code=2) from None
+    finally:
+        conn.close()
+    _emit(payload)
+
+
+_SPREAD_PERCENTILES: tuple[int, ...] = (50, 90, 99)
+_SPREAD_SOURCES: frozenset[str] = frozenset({"interval", "confirm", "all"})
+
+
+def spread_report_payload(
+    conn: sqlite3.Connection,
+    *,
+    symbol: str | None,
+    since_days: int | None,
+    now_ms: int,
+    source: str = "interval",
+) -> dict[str, object]:
+    """Per-symbol percentiles of spread, mark-last and quote age, plus threshold counts.
+
+    Reads only ``assist_quick_spread_sample`` and the inert overrides. A row
+    beyond a registry threshold is counted, never changed. ``source`` keeps
+    interval rows apart from confirm rows, which are taken at Quick confirms
+    only; ``all`` mixes them.
+    """
+    from jarvise_assist.quick_live.quote import decimal_text, load_thresholds, quote_flags
+
+    thresholds = load_thresholds(conn)
+    clauses: list[str] = []
+    params: list[object] = []
+    if symbol is not None:
+        wanted = symbol.strip().upper()
+        if not wanted or not wanted.isascii() or not wanted.isalnum():
+            raise ValueError("symbol")
+        clauses.append("symbol = ?")
+        params.append(wanted)
+    if source not in _SPREAD_SOURCES:
+        raise ValueError("source")
+    if source != "all":
+        clauses.append("source = ?")
+        params.append(source)
+    if since_days is not None:
+        clauses.append("ts_ms >= ?")
+        params.append(now_ms - since_days * 86_400_000)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    rows = conn.execute(
+        "SELECT symbol, venue, source, spread_bps, mark_last_dev_pct, quote_age_ms "
+        "FROM assist_quick_spread_sample" + where + " ORDER BY symbol, ts_ms",
+        params,
+    ).fetchall()
+    grouped: dict[str, list[sqlite3.Row]] = {}
+    for row in rows:
+        grouped.setdefault(str(row["symbol"]), []).append(row)
+    symbols: dict[str, object] = {}
+    for name, items in sorted(grouped.items()):
+        spreads = [_report_decimal(item["spread_bps"]) for item in items]
+        devs = [_report_decimal(item["mark_last_dev_pct"]) for item in items]
+        ages = [age for age in (_report_age(item["quote_age_ms"]) for item in items) if age is not None]
+        over: dict[str, int] = {"spread": 0, "spread_hard": 0, "mark_last": 0, "stale": 0}
+        sources: dict[str, int] = {}
+        venues: set[str] = set()
+        for item, spread, dev in zip(items, spreads, devs, strict=True):
+            age = _report_age(item["quote_age_ms"])
+            for flag in quote_flags(
+                name,
+                spread_bps=spread,
+                mark_last_dev_pct=dev,
+                quote_age_ms=None if age is None else int(age),
+                thresholds=thresholds,
+            ):
+                over[flag] += 1
+            sources[str(item["source"])] = sources.get(str(item["source"]), 0) + 1
+            venues.add(str(item["venue"]))
+        count = len(items)
+        symbols[name] = {
+            "count": count,
+            "venues": sorted(venues),
+            "sources": dict(sorted(sources.items())),
+            "spread_bps": _percentiles([value for value in spreads if value is not None]),
+            "mark_last_dev_pct": _percentiles([value for value in devs if value is not None]),
+            "quote_age_ms": _percentiles(ages),
+            "over": over,
+            "over_pct": {
+                key: decimal_text((Decimal(value) * 100 / Decimal(count)).quantize(Decimal("0.01")))
+                for key, value in over.items()
+            },
+            "spread_limit_bps": decimal_text(thresholds.spread_limit(name)),
+            "mark_last_limit_pct": decimal_text(thresholds.mark_last_limit(name)),
+        }
+    payload: dict[str, object] = {
+        "ok": True,
+        "rows": len(rows),
+        "source": source,
+        "symbols": symbols,
+        "thresholds": {
+            "quick_spread_bps_major": decimal_text(thresholds.spread_bps_major),
+            "quick_spread_bps_paxg": decimal_text(thresholds.spread_bps_paxg),
+            "quick_spread_hard_bps": decimal_text(thresholds.spread_hard_bps),
+            "quick_spread_pct_of_stop": decimal_text(thresholds.spread_pct_of_stop),
+            "quick_mark_last_dev_pct": decimal_text(thresholds.mark_last_dev_pct),
+            "quick_mark_last_dev_pct_paxg": decimal_text(thresholds.mark_last_dev_pct_paxg),
+            "quick_quote_max_age_rest_ms": thresholds.quote_max_age_ms,
+        },
+        "not_evaluated": ["quick_spread_pct_of_stop"],
+    }
+    if not rows:
+        payload["reason"] = "no_samples"
+    return payload
+
+
+def _report_decimal(raw: object) -> Decimal | None:
+    if raw is None:
+        return None
+    try:
+        value = Decimal(str(raw))
+    except ArithmeticError:
+        return None
+    # Same size bound as the parser, so a corrupt row cannot expand on output.
+    if not value.is_finite() or abs(value.adjusted()) > 30:
+        return None
+    return value
+
+
+def _report_age(raw: object) -> Decimal | None:
+    if type(raw) is not int:
+        return None
+    return Decimal(raw)
+
+
+def _percentiles(values: list[Decimal]) -> dict[str, str | None]:
+    """Nearest-rank p50/p90/p99 and max. Empty input gives ``None`` values."""
+    from jarvise_assist.quick_live.quote import decimal_text
+
+    ordered = sorted(values)
+    out: dict[str, str | None] = {}
+    for pct in _SPREAD_PERCENTILES:
+        if not ordered:
+            out[f"p{pct}"] = None
+            continue
+        rank = -(-pct * len(ordered) // 100)
+        out[f"p{pct}"] = decimal_text(ordered[max(rank, 1) - 1])
+    out["max"] = decimal_text(ordered[-1]) if ordered else None
+    return out
+
+
 def open_readonly(db: Path | None) -> sqlite3.Connection:
     """Open SQLite with ``mode=ro``. This does not migrate and does not write."""
     from urllib.parse import quote

@@ -1,14 +1,16 @@
-"""Alert-only Quick supervisor. One daemon thread, two lanes. No orders.
+"""Alert-only Quick supervisor. One daemon thread, three lanes. No orders.
 
 ``start_quick_monitor`` is what ``jobs.main`` calls. ``JARVISE_QUICK_GUARD=off``
-returns without a thread, a feed pass, or a heartbeat. ``on`` runs as ``alert``
-and logs once. Each lane opens its own SQLite connection and its own epoch.
+returns without a thread, a feed pass, a spread sample, or a heartbeat.
+``on`` runs as ``alert`` and logs once. The ``sample`` lane (PR-4a-3) makes
+no request while ``quick_spread_sampling_on`` is off (the default). Each
+lane opens its own SQLite connection and its own epoch.
 Replacing a lane joins it for ``quick_monitor_restart_backoff_s``. If that
 thread is still running, the old epoch is bumped so its later writes fail,
 and only then does the new lane start.
 
 A lane is stuck when its stamp is older than that lane's interval plus
-``quick_sla_crash_s``. Those three numbers are cached for ``_STALL_CACHE_S``
+``quick_sla_crash_s``. Those four numbers are cached for ``_STALL_CACHE_S``
 seconds (an internal 30s constant, not a hidden setting) so a 1s supervisor
 tick does not open SQLite per lane. A failed read is logged once per streak.
 """
@@ -33,6 +35,7 @@ from jarvise_assist.quick_live.alerts import (
     push_write_gate,
 )
 from jarvise_assist.quick_live.guard import LaneFence, LaneWork, open_owned, run_feed_lane, run_guard_pass
+from jarvise_assist.quick_live.sampler import run_sample_lane
 from jarvise_assist.quick_live.settings_inert import inert_int, parse_stored_inert
 from jarvise_ingest.db import open_db
 
@@ -47,11 +50,13 @@ _STALL_CACHE_S = 30.0
 # Slice of a production interval wait. Each slice refreshes the stall stamp
 # and notices this lane's stop event.
 _STALL_SLICE_S = 1.0
+_LANES: tuple[str, ...] = ("guard", "feed", "sample")
 
 WaitFn = Callable[[float], bool]
 ClockFn = Callable[[], int]
 MonoFn = Callable[[], float]
 PassFn = Callable[..., None]
+SampleFn = Callable[..., object]
 
 
 def reset_guard_mode_log() -> None:
@@ -89,6 +94,7 @@ def start_quick_monitor(
     feed_pass: PassFn | None = None,
     start_thread: bool = True,
     mono: MonoFn | None = None,
+    sample_pass: SampleFn | None = None,
 ) -> QuickMonitor | None:
     """Start the monitor, or return ``None`` when the guard is off.
 
@@ -113,6 +119,7 @@ def start_quick_monitor(
             guard_pass=guard_pass if guard_pass is not None else run_guard_pass,
             feed_pass=feed_pass if feed_pass is not None else run_feed_lane,
             mono=mono,
+            sample_pass=sample_pass if sample_pass is not None else run_sample_lane,
         )
         _CURRENT = monitor
         if start_thread:
@@ -124,7 +131,7 @@ def start_quick_monitor(
 
 
 class QuickMonitor:
-    """Owns the guard lane and the feed lane. Restarts a lane that died."""
+    """Owns the guard, feed and sample lanes. Restarts a lane that died."""
 
     def __init__(
         self,
@@ -138,6 +145,7 @@ class QuickMonitor:
         guard_pass: PassFn,
         feed_pass: PassFn,
         mono: MonoFn | None = None,
+        sample_pass: SampleFn | None = None,
     ) -> None:
         self.db_path = db_path
         self.mode = mode
@@ -148,22 +156,23 @@ class QuickMonitor:
         self._wait_fn = wait
         self._guard_pass = guard_pass
         self._feed_pass = feed_pass
+        self._sample_pass: SampleFn = sample_pass if sample_pass is not None else run_sample_lane
         self._mono = mono if mono is not None else time.monotonic
         self._stop = threading.Event()
-        self._lane_stop = {name: threading.Event() for name in ("guard", "feed")}
-        self._fences = {name: LaneFence() for name in ("guard", "feed")}
+        self._lane_stop = {name: threading.Event() for name in _LANES}
+        self._fences = {name: LaneFence() for name in _LANES}
         self._work = LaneWork()
         self._threads: dict[str, threading.Thread] = {}
-        self._errors: dict[str, BaseException | None] = {"guard": None, "feed": None}
-        self._clean_exit = {"guard": False, "feed": False}
-        self._crashes = {"guard": 0, "feed": 0}
-        self._healthy = {"guard": 0, "feed": 0}
-        self._next_restart_at: dict[str, float | None] = {"guard": None, "feed": None}
-        self._last_pass_ms: dict[str, int | None] = {"guard": None, "feed": None}
+        self._errors: dict[str, BaseException | None] = dict.fromkeys(_LANES)
+        self._clean_exit = dict.fromkeys(_LANES, False)
+        self._crashes = dict.fromkeys(_LANES, 0)
+        self._healthy = dict.fromkeys(_LANES, 0)
+        self._next_restart_at: dict[str, float | None] = dict.fromkeys(_LANES)
+        self._last_pass_ms: dict[str, int | None] = dict.fromkeys(_LANES)
         self._guard_failures: dict[str, int] = {}
         self._incomplete_streak: dict[str, int] = {}
         self._stall_at: float | None = None
-        self._stall_values: tuple[int, int, int] | None = None
+        self._stall_values: tuple[int, int, int, int] | None = None
         self._stall_failed = False
         self._db_ready = False
         self._db_fails = 0
@@ -185,7 +194,7 @@ class QuickMonitor:
         self._work.shutdown()
         if self._supervisor is not None:
             self._supervisor.join(timeout)
-        for name in ("guard", "feed"):
+        for name in _LANES:
             self.join_lane(name, timeout)
             thread = self._threads.get(name)
             if thread is not None and thread.is_alive():
@@ -208,7 +217,8 @@ class QuickMonitor:
         self._lane_stop[name] = threading.Event()
         self._errors[name] = None
         self._clean_exit[name] = False
-        target = self._guard_loop if name == "guard" else self._feed_loop
+        targets = {"guard": self._guard_loop, "feed": self._feed_loop, "sample": self._sample_loop}
+        target = targets[name]
         thread = threading.Thread(target=target, name=f"quick-{name}", daemon=True)
         self._threads[name] = thread
         self._touch(name)
@@ -237,12 +247,12 @@ class QuickMonitor:
         if self._stop.is_set():
             return
         self._restart_stuck()
-        for name in ("guard", "feed"):
+        for name in _LANES:
             self._schedule_dead(name)
 
     def _restart_stuck(self) -> None:
         """Replace a lane whose stamp is older than its interval plus ``quick_sla_crash_s``."""
-        for name in ("guard", "feed"):
+        for name in _LANES:
             thread = self._threads.get(name)
             if thread is None or not thread.is_alive() or not self._stale(name):
                 continue
@@ -306,7 +316,7 @@ class QuickMonitor:
                 break
         for event in self._lane_stop.values():
             event.set()
-        for name in ("guard", "feed"):
+        for name in _LANES:
             self.join_lane(name, 5)
 
     def _step(self) -> float:
@@ -321,6 +331,8 @@ class QuickMonitor:
             self.start_lane("guard")
         if self.thread("feed") is None:
             self.start_lane("feed")
+        if self.thread("sample") is None:
+            self.start_lane("sample")
         self.reap()
         return _SUPERVISOR_IDLE_S
 
@@ -329,6 +341,9 @@ class QuickMonitor:
 
     def _feed_loop(self) -> None:
         self._loop("feed", "quick_feed_interval_s", self._run_feed)
+
+    def _sample_loop(self) -> None:
+        self._loop("sample", "quick_spread_sample_interval_s", self._run_sample)
 
     def _loop(self, name: str, interval_key: str, body: Callable[[sqlite3.Connection], None]) -> None:
         gate: WritePermit | None = None
@@ -413,6 +428,13 @@ class QuickMonitor:
             return
         self.mark_healthy("feed", conn)
 
+    def _run_sample(self, conn: sqlite3.Connection) -> None:
+        """Spread sample cycle. Off (the default) builds no client and sends nothing."""
+        self._sample_pass(conn, now_ms=self._clock(), clock=self._clock)
+        if self._stopped_lane("sample"):
+            return
+        self.mark_healthy("sample", conn)
+
     def _lane_open(self, name: str, gate: WritePermit) -> bool:
         if not gate.allow():
             return False
@@ -445,12 +467,12 @@ class QuickMonitor:
         of ``quick_feed_interval_s`` is not a crash when that interval is
         longer than ``quick_sla_crash_s``.
         """
-        crash_s, guard_s, feed_s = self._stall_settings()
-        interval_s = guard_s if name == "guard" else feed_s
+        crash_s, guard_s, feed_s, sample_s = self._stall_settings()
+        interval_s = {"guard": guard_s, "feed": feed_s, "sample": sample_s}[name]
         return (crash_s + interval_s) * 1000
 
-    def _stall_settings(self) -> tuple[int, int, int]:
-        """``(crash_s, guard_interval_s, feed_interval_s)``, cached for ``_STALL_CACHE_S``."""
+    def _stall_settings(self) -> tuple[int, int, int, int]:
+        """``(crash_s, guard_s, feed_s, sample_s)`` intervals, cached for ``_STALL_CACHE_S``."""
         now = self._mono()
         cached_at = self._stall_at
         cached = self._stall_values
@@ -461,8 +483,8 @@ class QuickMonitor:
         self._stall_at = now
         return loaded
 
-    def _read_stall_settings(self) -> tuple[int, int, int]:
-        """One connection for the three stall numbers. A failure logs once per streak."""
+    def _read_stall_settings(self) -> tuple[int, int, int, int]:
+        """One connection for the four stall numbers. A failure logs once per streak."""
         conn: sqlite3.Connection | None = None
         try:
             from jarvise_ingest.db import connect
@@ -472,6 +494,7 @@ class QuickMonitor:
                 _stored_int(conn, "quick_sla_crash_s"),
                 _stored_int(conn, "quick_guard_interval_s"),
                 _stored_int(conn, "quick_feed_interval_s"),
+                _stored_int(conn, "quick_spread_sample_interval_s"),
             )
         except Exception as exc:
             if not self._stall_failed:
@@ -481,6 +504,7 @@ class QuickMonitor:
                 inert_int("quick_sla_crash_s"),
                 inert_int("quick_guard_interval_s"),
                 inert_int("quick_feed_interval_s"),
+                inert_int("quick_spread_sample_interval_s"),
             )
         else:
             self._stall_failed = False
@@ -652,13 +676,17 @@ class QuickMonitor:
                 intent="-",
                 generation=0,
                 now_ms=self._clock(),
-                text=alert_text("lane_crash", name),
+                text=_SAMPLE_CRASH_TEXT if name == "sample" else alert_text("lane_crash", name),
             )
         except Exception as exc:
             logger.warning("quick restart alert failed: %s: %s", type(exc).__name__, exc)
         finally:
             if conn is not None:
                 conn.close()
+
+
+# The sample lane is observation only; its crash must not read like a guard failure.
+_SAMPLE_CRASH_TEXT = "Quick ตัวสุ่มสเปรดล้มซ้ำ (สังเกตอย่างเดียว การเฝ้ายังทำงาน)"
 
 
 def _stored_int(conn: sqlite3.Connection, key: str) -> int:

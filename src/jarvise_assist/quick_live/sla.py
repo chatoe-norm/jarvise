@@ -227,8 +227,12 @@ def require_guard_invariants(key: str, overrides: Mapping[str, str]) -> None:
     """Raise ``ValueError`` when ``key`` is a guard input and the merge breaks a rule.
 
     Other keys return without reading the formulas. The message starts with
-    ``guard_invariant``.
+    ``guard_invariant``. A spread-threshold key runs the spread ceiling check
+    first; that message starts with ``spread_invariant``.
     """
+    from jarvise_assist.quick_live.quote import require_spread_invariants
+
+    require_spread_invariants(key, overrides)
     if key not in GUARD_WRITE_KEYS:
         return
     reasons = guard_invariant_reasons(overrides)
