@@ -6,7 +6,7 @@ import json
 from decimal import Decimal
 from pathlib import Path
 
-from tests.quick_live.test_ledger import SERVER, VENUE, WALL, ExchangeBook, _account
+from tests.quick_live.test_ledger import SERVER, VENUE, WALL, ExchangeBook, _account, use_day_cap
 from tests.quick_live.test_ledger_matrix import (
     _account_cap,
     _admit,
@@ -363,6 +363,7 @@ def test_g2_admission_symbol_version_gap_refuses_before_the_day_cap(tmp_path: Pa
         caught = project(conn, VENUE, fp, None, now_ms=WALL)
         assert caught.gross_loss_usdt == Decimal("3")
         assert _intent(conn, fp, "intent-1").phase == "FLAT"
+        use_day_cap(conn, "2", concurrent="1")
         later = _admit(conn, book, fp, proposal=_deal("intent-3", cap="2"))
         assert later.reason == "day_cap"
         assert _plans(conn) == 1

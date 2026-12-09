@@ -1,0 +1,862 @@
+"""PR-7b: the ledger calls the bot-Quick policy inside the admission transaction.
+
+No network. Exchange reads are the local ``ExchangeBook``. ``BINANCE_*`` is unset.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+from tests.quick_live.support import connect
+from tests.quick_live.test_ledger import (
+    MONO,
+    VENUE,
+    WALL,
+    ExchangeBook,
+    _account,
+    _admit,
+    _proposal,
+)
+from tests.quick_live.test_ledger_matrix import _deal, _own, _trade
+from typer.testing import CliRunner
+
+from jarvise.cli import app
+from jarvise_assist.quick_live.day_record import policy_slot
+from jarvise_assist.quick_live.ledger import (
+    Income,
+    book_income,
+    day_gross_loss_usdt,
+    ingest_fills,
+    project,
+    resolve_ledger_settings,
+)
+from jarvise_assist.quick_live.policy import day_window
+from jarvise_assist.quick_live.repo import append_event_in_tx
+from jarvise_ingest.db import transaction
+
+_BANGKOK = ZoneInfo("Asia/Bangkok")
+runner = CliRunner()
+
+
+def _bkk(year: int, month: int, day: int, hour: int, minute: int, second: int = 0, micro: int = 0) -> int:
+    moment = datetime(year, month, day, hour, minute, second, micro, tzinfo=_BANGKOK)
+    return int(moment.timestamp() * 1000)
+
+
+def _inert(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO assist_quick_inert_setting (key, value, source, updated_at_ms)
+        VALUES (?, ?, 'test', 0)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        """,
+        (key, value),
+    )
+
+
+def _risk(conn: sqlite3.Connection, risk: str) -> None:
+    conn.execute("UPDATE assist_quick_settings SET risk_pct=? WHERE id=1", (risk,))
+
+
+def _same_side(conn: sqlite3.Connection, value: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO assist_quick_config (key, value, updated_at_ms)
+        VALUES ('quick_same_side_cap', ?, 0)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        """,
+        (value,),
+    )
+
+
+def _book(wallet: str = "200") -> ExchangeBook:
+    book = ExchangeBook()
+    book.wallet = Decimal(wallet)
+    book.unrealized = Decimal("0")
+    return book
+
+
+def _day(conn: sqlite3.Connection, fp: str) -> sqlite3.Row | None:
+    return conn.execute(
+        """
+        SELECT day_id, day_start_ms, day_end_ms, reset_hhmm, day_start_equity,
+               risk_pct_frozen, u, frozen_at_ms
+        FROM assist_quick_day_record
+        WHERE venue=? AND account_fp=?
+        """,
+        (VENUE, fp),
+    ).fetchone()
+
+
+def _days(conn: sqlite3.Connection, fp: str) -> list[sqlite3.Row]:
+    return list(
+        conn.execute(
+            """
+            SELECT day_id, u, risk_pct_frozen, day_start_ms, day_end_ms, frozen_at_ms
+            FROM assist_quick_day_record
+            WHERE venue=? AND account_fp=?
+            ORDER BY day_start_ms
+            """,
+            (VENUE, fp),
+        )
+    )
+
+
+def _close(
+    conn: sqlite3.Connection,
+    fp: str,
+    book: ExchangeBook,
+    *,
+    intent: str,
+    symbol: str,
+    entry_id: str,
+    exit_id: str,
+    entry_trade: int,
+    exit_trade: int,
+    pnl: str,
+    when: int,
+) -> None:
+    _own(conn, fp, entry_id, symbol=symbol, intent=intent, client_id=f"cid-{entry_id}")
+    _own(conn, fp, exit_id, symbol=symbol, intent=intent, leg="close", client_id=f"cid-{exit_id}")
+    _trade(book, entry_trade, "1", symbol=symbol, order_id=entry_id, time_ms=when)
+    _trade(book, exit_trade, "-1", symbol=symbol, order_id=exit_id, pnl=pnl, time_ms=when)
+    book.set_position("0", symbol=symbol)
+    assert ingest_fills(conn, venue=VENUE, account_fp=fp, symbol=symbol, reader=book, now_ms=when).ok
+
+
+def test_seed_risk_refuses_with_the_comparison_name(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        refused = _admit(conn, _book("100"), fp)
+        assert refused.ok is False
+        assert refused.reason == "policy_invalid"
+        assert "cap_below_concurrent" in refused.detail
+        assert _day(conn, fp) is None
+    finally:
+        conn.close()
+
+
+def test_equity_failure_does_not_freeze(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _inert(conn, "quick_max_concurrent", "1")
+        conn.commit()
+        book = _book("100")
+        book.equity_error = RuntimeError("down")
+        refused = _admit(conn, book, fp)
+        assert refused.reason == "equity_unavailable"
+        assert _day(conn, fp) is None
+        book.equity_error = None
+        book.wallet = Decimal("-1")
+        refused = _admit(conn, book, fp, holder="entry-2", proposal=_proposal("intent-2"))
+        assert refused.reason == "equity_unavailable"
+        assert _day(conn, fp) is None
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    ("reset", "before", "after"),
+    [
+        ("00:00", _bkk(2026, 12, 8, 23, 59, 59, 999000), _bkk(2026, 12, 9, 0, 0)),
+        ("07:30", _bkk(2026, 12, 8, 7, 29, 59, 999000), _bkk(2026, 12, 8, 7, 30)),
+    ],
+)
+def test_freeze_is_the_window_that_contains_now(tmp_path: Path, reset: str, before: int, after: int) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _risk(conn, "0.5")
+        _inert(conn, "quick_day_reset_time", reset)
+        _inert(conn, "quick_group_same_dir_cap", "3")
+        _same_side(conn, "5")
+        conn.commit()
+        book = _book()
+        assert _admit(conn, book, fp, wall=before, mono=before).ok
+        first = _day(conn, fp)
+        assert first is not None
+        assert int(first["day_start_ms"]) <= before < int(first["day_end_ms"])
+        assert str(first["reset_hhmm"]) == reset
+        assert Decimal(str(first["u"])) == Decimal(1)
+        assert int(first["frozen_at_ms"]) == before
+        assert _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_proposal("intent-eth"),
+            wall=after,
+            mono=after,
+        ).ok
+        rows = _days(conn, fp)
+        assert len(rows) == 2
+        assert rows[0]["day_id"] != rows[1]["day_id"]
+        assert int(rows[1]["day_start_ms"]) <= after < int(rows[1]["day_end_ms"])
+    finally:
+        conn.close()
+
+
+def test_mid_day_risk_and_reset_do_not_move_the_frozen_u(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _risk(conn, "0.5")
+        conn.commit()
+        book = _book()
+        assert _admit(conn, book, fp, wall=WALL, mono=MONO).ok
+        frozen = str(_day(conn, fp)["u"])
+        _risk(conn, "0.25")
+        _inert(conn, "quick_day_reset_time", "07:30")
+        conn.commit()
+        _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_proposal("intent-eth"),
+            wall=WALL + 1,
+            mono=MONO + 1,
+        )
+        row = _day(conn, fp)
+        assert str(row["u"]) == frozen
+        assert str(row["reset_hhmm"]) == "00:00"
+        assert Decimal(str(row["risk_pct_frozen"])) == Decimal("0.5")
+    finally:
+        conn.close()
+
+
+def test_u_mismatch_ignores_the_caller_cap(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _risk(conn, "0.5")
+        conn.commit()
+        book = _book()
+        refused = _admit(conn, book, fp, proposal=_proposal(u="2", cap="100"))
+        assert refused.reason == "u_mismatch"
+        row = _day(conn, fp)
+        assert row is not None and Decimal(str(row["u"])) == Decimal(1)
+        assert _admit(conn, book, fp, holder="entry-2", proposal=_proposal("intent-2", u="1", cap="0.01")).ok
+    finally:
+        conn.close()
+
+
+def test_day_loss_uses_event_time_not_all_time(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _risk(conn, "0.5")
+        _inert(conn, "quick_group_same_dir_cap", "3")
+        _inert(conn, "quick_ledger_funding_attribution", "symbol_all")
+        _same_side(conn, "5")
+        conn.commit()
+        book = _book()
+        assert _admit(conn, book, fp, proposal=_deal(risk="1", cap="10")).ok
+        row = _day(conn, fp)
+        start = int(row["day_start_ms"])
+        end = int(row["day_end_ms"])
+        _own(conn, fp, "55", client_id="cid-entry")
+        _own(conn, fp, "56", leg="close", client_id="cid-close")
+        _trade(book, 1, "1", order_id="55", pnl="-5", time_ms=start - 1)
+        _trade(book, 2, "-1", order_id="56", pnl="-0.5", time_ms=end - 1)
+        book.set_position("0")
+        assert ingest_fills(conn, venue=VENUE, account_fp=fp, symbol="BTCUSDT", reader=book, now_ms=end).ok
+        assert book_income(
+            conn, venue=VENUE, account_fp=fp, income=Income("in", "-0.4", end - 1, "BTCUSDT"), now_ms=end
+        ).ok
+        assert book_income(
+            conn, venue=VENUE, account_fp=fp, income=Income("out", "-9", end, "BTCUSDT"), now_ms=end
+        ).ok
+        settings = resolve_ledger_settings(None, conn)
+        loss, _bad = day_gross_loss_usdt(conn, VENUE, fp, settings, day_start_ms=start, day_end_ms=end)
+        assert loss == Decimal("0.9")
+        assert project(conn, VENUE, fp, settings, now_ms=end).gross_loss_usdt > loss
+        admitted = _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", risk="1", cap="1"),
+            wall=end - 1,
+            mono=end - 1,
+        )
+        assert admitted.ok, admitted.reason
+    finally:
+        conn.close()
+
+
+def test_day_cap_tie_is_admitted_and_just_over_is_refused(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, "tie.db", policy="strict")
+    over, over_fp = _account(tmp_path, "over.db", policy="strict")
+    try:
+        for db in (conn, over):
+            _risk(db, "0.5")
+            _inert(db, "quick_group_same_dir_cap", "3")
+            _same_side(db, "5")
+            db.commit()
+        book = _book()
+        assert _admit(conn, book, fp, proposal=_deal(risk="1.04")).ok
+        assert _admit(
+            conn, book, fp, symbol="ETHUSDT", holder="entry-eth", proposal=_deal("intent-eth", risk="1.00")
+        ).ok
+        other = _book()
+        assert _admit(over, other, over_fp, proposal=_deal(risk="1.04")).ok
+        refused = _admit(
+            over,
+            other,
+            over_fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", risk="1.01"),
+        )
+        assert refused.reason == "day_cap"
+    finally:
+        conn.close()
+        over.close()
+
+
+def test_legs_off_does_not_apply_the_caller_cap(tmp_path: Path) -> None:
+    """Dropping the policy replacement and restoring ``Proposal.risk_cap_u`` fails this."""
+    conn, fp = _account(tmp_path)
+    try:
+        book = _book("100")
+        assert _admit(conn, book, fp, proposal=_deal(cap="100")).ok
+        _close(
+            conn,
+            fp,
+            book,
+            intent="intent-1",
+            symbol="BTCUSDT",
+            entry_id="55",
+            exit_id="56",
+            entry_trade=1,
+            exit_trade=2,
+            pnl="-5",
+            when=WALL,
+        )
+        admitted = _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", risk="1", cap="1"),
+        )
+        assert admitted.ok, admitted.reason
+    finally:
+        conn.close()
+
+
+def test_streak_persists_across_reopen_and_a_late_win(tmp_path: Path) -> None:
+    path = tmp_path / "streak.db"
+    conn, fp = _account(tmp_path, "streak.db", policy="strict")
+    try:
+        _risk(conn, "0.5")
+        _inert(conn, "quick_group_same_dir_cap", "3")
+        _same_side(conn, "5")
+        conn.commit()
+        book = _book()
+        assert _admit(conn, book, fp, proposal=_deal(risk="0.2")).ok
+        _close(
+            conn,
+            fp,
+            book,
+            intent="intent-1",
+            symbol="BTCUSDT",
+            entry_id="55",
+            exit_id="56",
+            entry_trade=1,
+            exit_trade=2,
+            pnl="-0.2",
+            when=WALL,
+        )
+        future = WALL + 50_000_000
+        assert _admit(
+            conn, book, fp, symbol="ETHUSDT", holder="entry-eth", proposal=_deal("intent-eth", risk="0.2")
+        ).ok
+        _close(
+            conn,
+            fp,
+            book,
+            intent="intent-eth",
+            symbol="ETHUSDT",
+            entry_id="65",
+            exit_id="66",
+            entry_trade=3,
+            exit_trade=4,
+            pnl="1",
+            when=future,
+        )
+        assert _admit(
+            conn, book, fp, symbol="SOLUSDT", holder="entry-sol", proposal=_deal("intent-sol", risk="0.2")
+        ).ok
+        _close(
+            conn,
+            fp,
+            book,
+            intent="intent-sol",
+            symbol="SOLUSDT",
+            entry_id="75",
+            exit_id="76",
+            entry_trade=5,
+            exit_trade=6,
+            pnl="-0.2",
+            when=WALL,
+        )
+        # A win dated after now must not reset the two losses. Dropping that
+        # filter makes this admission succeed, because the win would clear the count.
+        locked = _admit(
+            conn, book, fp, symbol="BNBUSDT", holder="entry-bnb", proposal=_deal("intent-bnb", risk="0.2")
+        )
+        assert locked.reason == "streak_lock"
+        # At the win's own clock the count resets. The stored lock still refuses.
+        # Dropping that override admits this entry.
+        after_win = _admit(
+            conn,
+            book,
+            fp,
+            symbol="BNBUSDT",
+            holder="entry-bnb-2",
+            proposal=_deal("intent-bnb-2", risk="0.2"),
+            wall=future,
+            mono=future,
+        )
+        assert after_win.reason == "streak_lock"
+    finally:
+        conn.close()
+    again = connect(tmp_path, "streak.db")
+    try:
+        still = _admit(
+            again,
+            _book(),
+            fp,
+            symbol="XRPUSDT",
+            holder="entry-xrp",
+            proposal=_deal("intent-xrp", risk="0.2"),
+            wall=future,
+            mono=future,
+        )
+        assert still.reason == "streak_lock"
+    finally:
+        again.close()
+    assert path.exists()
+
+
+def test_reenable_clears_the_streak_and_not_the_day_cap(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _risk(conn, "0.5")
+        _inert(conn, "quick_group_same_dir_cap", "3")
+        _same_side(conn, "5")
+        conn.commit()
+        book = _book()
+        for spec in (
+            ("intent-1", "BTCUSDT", "entry-1", "55", "56", 1, 2),
+            ("intent-eth", "ETHUSDT", "entry-eth", "65", "66", 3, 4),
+        ):
+            intent, symbol, holder, entry, exit_id, a, b = spec
+            assert _admit(conn, book, fp, symbol=symbol, holder=holder, proposal=_deal(intent, risk="1")).ok
+            _close(
+                conn,
+                fp,
+                book,
+                intent=intent,
+                symbol=symbol,
+                entry_id=entry,
+                exit_id=exit_id,
+                entry_trade=a,
+                exit_trade=b,
+                pnl="-1",
+                when=WALL,
+            )
+        locked = _admit(
+            conn, book, fp, symbol="SOLUSDT", holder="entry-sol", proposal=_deal("intent-sol", risk="1")
+        )
+        assert locked.reason == "streak_lock"
+        from jarvise_assist.quick_live.day_record import reenable_streak
+
+        # A close at the stamp still counts. The stamp is the next millisecond.
+        stamp = WALL + 1
+        ok, reason = reenable_streak(conn, venue=VENUE, account_fp=fp, now_ms=stamp)
+        assert ok and reason == "reenabled"
+        row = conn.execute(
+            "SELECT locked, reenable_baseline_ms FROM assist_quick_streak_lock WHERE account_fp=?",
+            (fp,),
+        ).fetchone()
+        assert int(row["locked"]) == 0 and int(row["reenable_baseline_ms"]) == stamp
+        refused = _admit(
+            conn,
+            book,
+            fp,
+            symbol="SOLUSDT",
+            holder="entry-sol",
+            proposal=_deal("intent-sol", risk="1"),
+            wall=stamp,
+            mono=stamp,
+        )
+        assert refused.reason == "day_cap"
+        assert _day(conn, fp) is not None
+    finally:
+        conn.close()
+
+
+def test_streak_reenable_command_stamps_one_clock(tmp_path: Path) -> None:
+    db = tmp_path / "cli.db"
+    conn, fp = _account(tmp_path, "cli.db", policy="strict")
+    conn.execute(
+        """
+        INSERT INTO assist_quick_streak_lock (
+            venue, account_fp, locked, locked_at_ms, locked_day_id,
+            reenable_baseline_ms, set_by
+        ) VALUES (?, ?, 1, 1, '1970-01-01', 0, 'ledger')
+        """,
+        (VENUE, fp),
+    )
+    conn.commit()
+    u_before = None
+    conn.close()
+    preview = runner.invoke(
+        app,
+        ["assist", "quick-account", "streak-reenable", "--venue", VENUE, "--account-fp", fp, "--db", str(db)],
+    )
+    assert preview.exit_code == 2
+    assert json.loads(preview.stdout)["reason"] == "confirm_with_yes"
+    written = runner.invoke(
+        app,
+        [
+            "assist",
+            "quick-account",
+            "streak-reenable",
+            "--venue",
+            VENUE,
+            "--account-fp",
+            fp,
+            "--db",
+            str(db),
+            "--yes",
+        ],
+    )
+    assert written.exit_code == 0, written.stdout
+    body = json.loads(written.stdout)
+    again = connect(tmp_path, "cli.db")
+    try:
+        row = again.execute(
+            "SELECT locked, reenable_baseline_ms, set_by FROM assist_quick_streak_lock WHERE account_fp=?",
+            (fp,),
+        ).fetchone()
+        assert int(row["locked"]) == 0
+        assert int(row["reenable_baseline_ms"]) == body["reenable_baseline_ms"]
+        assert row["set_by"] == "owner"
+        assert u_before is None
+    finally:
+        again.close()
+
+
+def test_held_attempt_and_quarantine_keep_a_slot(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _inert(conn, "quick_max_concurrent", "1")
+        # Account scope would refuse the other symbol before the policy slot count.
+        _inert(conn, "quick_ledger_unresolved_scope", "symbol")
+        conn.commit()
+        book = _book("100")
+        assert _admit(conn, book, fp).ok
+        conn.execute(
+            """
+            INSERT INTO assist_quick_attempt (
+                attempt_id, intent_id, venue, account_fp, symbol, leg, leg_gen, position_gen,
+                client_order_id, state, terminal_outcome, planned_slot, planned_used,
+                dispatch_signed_ts_ms, exchange_order_id, target_client_order_id,
+                created_at_ms, updated_at_ms
+            ) VALUES ('held-1','intent-1',?,?,?,'entry',0,0,'cid-held','SENT',NULL,NULL,0,NULL,NULL,NULL,?,?)
+            """,
+            (VENUE, fp, "BTCUSDT", WALL, WALL),
+        )
+        with transaction(conn):
+            append_event_in_tx(
+                conn,
+                kind="external_settle",
+                now_ms=WALL,
+                venue=VENUE,
+                symbol="BTCUSDT",
+                intent_id="intent-1",
+                detail={
+                    "op": "external_settle",
+                    "through_trade_id": 0,
+                    "boundary_ts_ms": WALL,
+                    "known_trade_ids": [],
+                },
+            )
+        view = project(conn, VENUE, fp, None, now_ms=WALL)
+        assert view.intents[0].slot == 0
+        assert policy_slot(view.intents[0]) == 1
+        refused = _admit(
+            conn, book, fp, symbol="ETHUSDT", holder="entry-eth", proposal=_proposal("intent-eth")
+        )
+        assert refused.reason == "max_concurrent"
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("state", ["RELEASED_OPEN", "QUARANTINED", "SETTLE_PENDING"])
+def test_released_quarantined_and_settling_hold_the_slot(tmp_path: Path, state: str) -> None:
+    conn, fp = _account(tmp_path, f"{state}.db", policy="strict")
+    try:
+        _risk(conn, "0.5")
+        _inert(conn, "quick_max_concurrent", "1")
+        _inert(conn, "quick_group_same_dir_cap", "3")
+        _same_side(conn, "5")
+        conn.commit()
+        book = _book()
+        assert _admit(conn, book, fp, proposal=_deal()).ok
+        _close(
+            conn,
+            fp,
+            book,
+            intent="intent-1",
+            symbol="BTCUSDT",
+            entry_id="55",
+            exit_id="56",
+            entry_trade=1,
+            exit_trade=2,
+            pnl="0",
+            when=WALL,
+        )
+        assert project(conn, VENUE, fp, None, now_ms=WALL).intents[0].slot == 0
+        conn.execute(
+            """
+            INSERT INTO assist_quick_intent (
+                intent_id, venue, account_fp, symbol, origin, state, position_flat, updated_at_ms
+            ) VALUES ('intent-1', ?, ?, 'BTCUSDT', 'test', ?, 1, ?)
+            """,
+            (VENUE, fp, state, WALL),
+        )
+        conn.commit()
+        assert project(conn, VENUE, fp, None, now_ms=WALL).intents[0].slot == 1
+        refused = _admit(conn, book, fp, symbol="ETHUSDT", holder="entry-eth", proposal=_deal("intent-eth"))
+        assert refused.reason == "max_concurrent"
+    finally:
+        conn.close()
+
+
+def test_two_admissions_race_to_one_slot_and_one_day(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, "race.db", policy="strict")
+    _inert(conn, "quick_max_concurrent", "1")
+    conn.commit()
+    conn.close()
+    barrier = threading.Barrier(2)
+    results: list[object] = [None, None]
+
+    def _run(index: int, symbol: str, intent: str) -> None:
+        local = connect(tmp_path, "race.db")
+        try:
+
+            def _before(attempt: int) -> None:
+                if attempt == 0:
+                    barrier.wait(timeout=5)
+
+            results[index] = _admit(
+                local,
+                _book("100"),
+                fp,
+                symbol=symbol,
+                holder=f"entry-{index}",
+                proposal=_proposal(intent),
+                on_before_lock=_before,
+            )
+        finally:
+            local.close()
+
+    threads = [
+        threading.Thread(target=_run, args=(0, "BTCUSDT", "intent-btc")),
+        threading.Thread(target=_run, args=(1, "ETHUSDT", "intent-eth")),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    reasons = sorted(result.reason for result in results)  # type: ignore[attr-defined]
+    assert reasons == ["admitted", "max_concurrent"]
+    check = connect(tmp_path, "race.db")
+    try:
+        assert len(_days(check, fp)) == 1
+    finally:
+        check.close()
+
+
+def test_smaller_group_cap_wins_and_unmapped_is_refused(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _risk(conn, "0.5")
+        _inert(conn, "quick_group_same_dir_cap", "1")
+        _same_side(conn, "2")
+        conn.commit()
+        book = _book()
+        assert _admit(conn, book, fp, proposal=_deal()).ok
+        refused = _admit(conn, book, fp, symbol="ETHUSDT", holder="entry-eth", proposal=_deal("intent-eth"))
+        assert refused.reason == "group_cap"
+        _inert(conn, "quick_group_same_dir_cap", "3")
+        _same_side(conn, "1")
+        conn.commit()
+        refused = _admit(conn, book, fp, symbol="SOLUSDT", holder="entry-sol", proposal=_deal("intent-sol"))
+        assert refused.reason == "group_cap"
+        unknown = _admit(conn, book, fp, symbol="SUIUSDT", holder="entry-sui", proposal=_deal("intent-sui"))
+        assert unknown.reason == "unmapped_symbol"
+    finally:
+        conn.close()
+
+
+def test_hand_quick_is_not_a_bot_slot(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _risk(conn, "0.5")
+        _inert(conn, "quick_group_same_dir_cap", "1")
+        conn.commit()
+        conn.execute(
+            """
+            INSERT INTO assist_quick_trade (id, registration_id, symbol, side, status, updated_at_ms)
+            VALUES ('hand-1', 'reg-1', 'ETHUSDT', 'long', 'open', ?)
+            """,
+            (WALL,),
+        )
+        conn.commit()
+        assert _admit(conn, _book(), fp, proposal=_deal()).ok
+    finally:
+        conn.close()
+
+
+def test_garbled_day_and_lock_rows_fail_closed(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _risk(conn, "0.5")
+        conn.commit()
+        book = _book()
+        assert _admit(conn, book, fp).ok
+        conn.execute("UPDATE assist_quick_day_record SET u='2' WHERE account_fp=?", (fp,))
+        conn.commit()
+        garbled = _admit(
+            conn, book, fp, symbol="ETHUSDT", holder="entry-eth", proposal=_proposal("intent-eth")
+        )
+        assert garbled.reason == "policy_invalid"
+        conn.execute("UPDATE assist_quick_day_record SET u='1' WHERE account_fp=?", (fp,))
+        conn.execute(
+            """
+            INSERT INTO assist_quick_streak_lock (
+                venue, account_fp, locked, locked_at_ms, locked_day_id,
+                reenable_baseline_ms, set_by
+            ) VALUES (?, ?, 1, 1, '1970-01-01', -1, 'ledger')
+            """,
+            (VENUE, fp),
+        )
+        conn.commit()
+        bad_lock = _admit(
+            conn, book, fp, symbol="ETHUSDT", holder="entry-eth", proposal=_proposal("intent-eth")
+        )
+        assert bad_lock.reason == "policy_invalid"
+    finally:
+        conn.close()
+
+
+def test_live_venue_still_refuses_before_any_read(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, venue="live", policy="strict")
+    try:
+        book = _book("100")
+        refused = _admit(conn, book, fp, venue="live")
+        assert refused.reason == "live_admission_unavailable"
+        assert book.calls == []
+    finally:
+        conn.close()
+
+
+def test_refusal_order_streak_before_slots_before_group_before_day(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _risk(conn, "0.5")
+        _inert(conn, "quick_max_concurrent", "1")
+        _inert(conn, "quick_group_same_dir_cap", "1")
+        conn.commit()
+        book = _book()
+        assert _admit(conn, book, fp, proposal=_deal(risk="1")).ok
+        _close(
+            conn,
+            fp,
+            book,
+            intent="intent-1",
+            symbol="BTCUSDT",
+            entry_id="55",
+            exit_id="56",
+            entry_trade=1,
+            exit_trade=2,
+            pnl="-1",
+            when=WALL,
+        )
+        assert _admit(
+            conn, book, fp, symbol="ETHUSDT", holder="entry-eth", proposal=_deal("intent-eth", risk="1")
+        ).ok
+        _close(
+            conn,
+            fp,
+            book,
+            intent="intent-eth",
+            symbol="ETHUSDT",
+            entry_id="65",
+            exit_id="66",
+            entry_trade=3,
+            exit_trade=4,
+            pnl="-1",
+            when=WALL,
+        )
+        # Two losses, a full slot from a new open plan, and a day cap that would also fire.
+        assert (
+            _admit(
+                conn, book, fp, symbol="SOLUSDT", holder="entry-sol", proposal=_deal("intent-sol", risk="1")
+            ).reason
+            == "streak_lock"
+        )
+        from jarvise_assist.quick_live.day_record import reenable_streak
+
+        stamp = WALL + 1
+        assert reenable_streak(conn, venue=VENUE, account_fp=fp, now_ms=stamp)[0]
+        # After re-enable the losses still fill the day. A new plan is day_cap, not a slot.
+        assert (
+            _admit(
+                conn,
+                book,
+                fp,
+                symbol="SOLUSDT",
+                holder="entry-sol2",
+                proposal=_deal("intent-sol2", risk="1"),
+                wall=stamp,
+                mono=stamp,
+            ).reason
+            == "day_cap"
+        )
+    finally:
+        conn.close()
+
+
+def test_policy_slot_counts_the_flat_hole() -> None:
+    class _Intent:
+        def __init__(self, slot: int, pending: bool, hold: bool) -> None:
+            self.slot = slot
+            self.pending = pending
+            self.hold = hold
+
+    assert policy_slot(_Intent(0, True, False)) == 1
+    assert policy_slot(_Intent(0, False, True)) == 1
+    assert policy_slot(_Intent(0, False, False)) == 0
+    assert policy_slot(_Intent(1, False, False)) == 1
+
+
+def test_window_matches_day_window_for_the_frozen_clock() -> None:
+    now = _bkk(2026, 12, 9, 0, 0)
+    day_id, start, end = day_window(now, "00:00")
+    assert start == now
+    assert end > start
+    assert day_id

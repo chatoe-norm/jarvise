@@ -17,6 +17,7 @@ from tests.quick_live.test_ledger import (
     _admit,
     _attach_order,
     _proposal,
+    use_day_cap,
 )
 
 from jarvise_assist.quick_live.ledger import (
@@ -295,6 +296,7 @@ def test_funding_counts_while_a_quick_is_open(tmp_path: Path) -> None:
             conn, venue=VENUE, account_fp=fp, symbols=("BTCUSDT",), reader=book, now_ms=WALL
         ).ok
         assert _view(conn, fp).gross_loss_usdt == Decimal("0.6")
+        use_day_cap(conn, "2", concurrent="2")
         refused = _admit(
             conn,
             book,
