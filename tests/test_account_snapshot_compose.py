@@ -38,9 +38,13 @@ _UNCHANGED = (
 # Re-pinned for fix/a05-keymount-n8n: n8n drops the repo-root mount and JARVISE_ROOT
 # and gains cap_drop ALL; web mounts three key files instead of ./secrets.
 # Web and worker environment blocks are unchanged (_WEB_WORKER_ENV_SHA stays).
-# Re-pinned for feat/hermes-research-mcp: hermes loads optional .env.mcp
-# (required: false) and does not interpolate research-MCP names.
-_UNCHANGED_SHA = "a8376a7ce54323dff62e81d2d6a7adf75b4d324bcad5f8291a425a20a0af8065"
+# Re-pinned for feat/hermes-dashboard-tailscale: hermes joins hermes_dashboard and
+# gains the dashboard env; hermes-dashboard-proxy is a new service outside this blob.
+# Re-pinned again for the proxy comment: it is the only container whose published
+# host port is the dashboard, and the only dashboard-facing member of hermes_publish.
+# Re-pinned again for feat/hermes-research-mcp: hermes loads optional .env.mcp
+# (env_file, required: false) and does not interpolate research-MCP names.
+_UNCHANGED_SHA = "e019ff66407e8a53e04f209fe1550062be09c84b20a42853fe600568e19e60a3"
 # web and worker environment blocks (including the PR #434 FX env on main). Jobs is allowed to grow for the reader.
 # Jobs environment block on main 2da7575 (PR #441 base), without the reader lines this branch adds.
 _JOBS_BASE_ENV_SHA = "ef42af80c2309161c418cda62edd2a9a2f42a6ce351fda0794b9b671eeb855ad"
@@ -89,7 +93,9 @@ _JOBS_READER_EMPTY = (
     "HERMES_STOP_LIQ_BUFFER_PCT",
     "HERMES_STOP_LIQ_MIN_TICKS",
 )
-_NETWORKS_SHA = "4039ae4b5346282c468311f5df91d9a57b394aab7b6a60aff55c4052a37910c5"
+# Re-pinned for feat/hermes-dashboard-tailscale: networks gain hermes_dashboard
+# and hermes_publish only.
+_NETWORKS_SHA = "b679a95dca3be5e52e943098773da81df861444c31c3629c05cab7eebabf116d"
 _JOBS_HEALTH = (
     "    healthcheck:\n"
     '      test: ["CMD", "python", "-c", "import urllib.request; '

@@ -21,7 +21,7 @@ Status: **implementation only**. Production OpenClaw remains the digest producer
 
 `HERMES_PROVIDER` and `HERMES_MODEL` have no silent default. Empty values make `/ingest` return `503 provider_unconfigured`. `fallback_providers: []` in the template. Do not use `openrouter/openrouter/auto`. Hermes takes its provider credential from the host variable `JARVISE_HERMES_OPENROUTER_KEY`, which compose injects as `OPENROUTER_API_KEY` inside the `hermes` container only. Jobs and OpenClaw keep the shared `OPENROUTER_API_KEY`. The Hermes key does not fall back to that shared key, and it is not `JARVISE_HERMES_API_KEY` (the adapter↔gateway password). The owner caps the Hermes key on the OpenRouter account (intended cap $50). That cap is not a Jarvise runtime constant.
 
-**Config seeding:** a missing `data/hermes/gateway/config.yaml` is copied from `config/hermes/config.yaml.template`. An existing file is validated by `infra/docker/hermes_config_toolsets.py`: strip only an exact list item `skills` under `platform_toolsets.api_server` / `cli`, then require each set to be exactly `{web}`. Prefers `yaml.safe_load` when PyYAML is present (CI); the pinned Hermes image has no PyYAML, so a structural subset parser handles block/flow lists for those two keys only — it does **not** refuse merely because an unrelated nested `skills:` key exists, and it is not the old text-regex check. Unsafe toolsets (`terminal`, `file`, `skill_manage`, …) refuse start without rewriting. When already valid, the file bytes are left unchanged so model/provider/credential keys are stable.
+**Config seeding:** a missing `data/hermes/gateway/config.yaml` is copied from `config/hermes/config.yaml.template` by `infra/docker/init-hermes-plugins.sh`, and again by the image `stage2-hook.sh` `seed_one` only when the file is still missing. An existing file is not replaced from the template on deploy or on container start. `infra/docker/hermes_config_toolsets.py` then validates it: strip only an exact list item `skills` under `platform_toolsets.api_server` / `cli`, then require each set to be exactly `{web}`. Prefers `yaml.safe_load` when PyYAML is present (CI); the pinned Hermes image has no PyYAML, so a structural subset parser handles block/flow lists for those two keys only — it does **not** refuse merely because an unrelated nested `skills:` key exists, and it is not the old text-regex check. Unsafe toolsets (`terminal`, `file`, `skill_manage`, …) refuse start without rewriting. When already valid, the file bytes are left unchanged so model/provider/credential keys are stable. The image may still rewrite the file for a schema migration (`_config_version`). That migration is not a template render. The dashboard slot is compose env `HERMES_DASHBOARD`, not a key in this file. See [Hermes Desktop และค่าที่อยู่ถาวร](#hermes-desktop-และค่าที่อยู่ถาวร).
 
 Research MCP is a later boot step. `infra/docker/init-hermes-plugins.sh` runs `infra/docker/hermes_research_mcp.py` as the last config write before each exit after `config.yaml` exists, including after `hermes plugins enable`, and not when the Stage A validator rejects the file. Hermes may rewrite `config.yaml` on that enable and drop the managed-block markers. The helper runs again after that rewrite. `off` removes only an intact marked block and leaves every other layout untouched, so a dropped marker is not deleted automatically. `on` refuses when the layout is not unambiguous. `HERMES_RESEARCH_MCP` is off when that name is unset or whitespace-only in the process environment and in `$HERMES_HOME/.env`. Details: [hermes-research-mcp.md](hermes-research-mcp.md).
 
@@ -32,9 +32,11 @@ Research MCP is a later boot step. `infra/docker/init-hermes-plugins.sh` runs `i
 | `hermes_net` | yes (IPv6 off) | `hermes`, `hermes-egress` |
 | `hermes_api` | yes (IPv6 off) | `hermes`, `hermes-ingest` |
 | `hermes_ingress` | yes (IPv6 off) | `hermes-ingest`, `n8n` |
+| `hermes_dashboard` | yes (IPv6 off) | `hermes`, `hermes-dashboard-proxy` |
+| `hermes_publish` | **no** (masquerade off, IPv6 off) | `hermes-dashboard-proxy` only |
 | `hermes_egress` | **no** (sole public Hermes route) | `hermes-egress` only |
 
-`HTTPS_PROXY` / `ALL_PROXY` point at `hermes-egress:8899` as a convenience. The control is the internal networks: gateway has no default route; only the proxy attaches to `hermes_egress`.
+`HTTPS_PROXY` / `ALL_PROXY` point at `hermes-egress:8899` as a convenience. The control is the internal networks: gateway has no default route; only `hermes-egress` attaches to `hermes_egress`. Docker does not install a host port for an internal-only container, so the dashboard host bind is on `hermes-dashboard-proxy`, not on `hermes`.
 
 ## Publication and slots (R5/R6)
 
@@ -67,6 +69,7 @@ Completed runs without `runtime.provider` and `runtime.model` fail closed (`prov
 | Messaging / Telegram / Discord | Disabled |
 | Approvals / shell / terminal / file / orders | Disabled in template + MCP `--tools-only` |
 | Qdrant / jobs / web / Redis / ledger | No network path (internal Hermes nets only) |
+| Hermes dashboard (Desktop remote gateway) | `hermes-dashboard-proxy` publishes `${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}` only. Basic auth required. `hermes` publishes no host port |
 | Host port 8642 | Not published (LearningYard owns `127.0.0.1:8642`) |
 | Cursor MCP | Opt-in SSH stdio example only (`scripts/hermes-mcp-stdio.ps1`) |
 
@@ -77,7 +80,10 @@ Completed runs without `runtime.provider` and `runtime.model` fail closed (`prov
 | hermes | 3072m | 1.5 | 256 |
 | hermes-ingest | 256m | 0.25 | 64 |
 | hermes-egress | 128m | 0.25 | 64 |
-| **sum** | **3456m** | **2.0** | — |
+| hermes-dashboard-proxy | 128m | 0.25 | 64 |
+| **sum** | **3584m** | **2.25** | — |
+
+`hermes-dashboard-proxy` uses those three figures as defaults (`HERMES_DASHBOARD_PROXY_MEM_LIMIT`, `HERMES_DASHBOARD_PROXY_CPUS`, `HERMES_DASHBOARD_PROXY_PIDS_LIMIT`). The other rows are fixed compose values. Each accepted dashboard connection uses 2 threads (handler + one pipe thread); `HERMES_DASHBOARD_PROXY_MAX_CONNS` defaults to 16 so the workers fit under the pids default. Raise `HERMES_DASHBOARD_PROXY_PIDS_LIMIT` together with `HERMES_DASHBOARD_PROXY_MAX_CONNS`. `PIDS_LIMIT` must be at least `2 * MAX_CONNS + 8` (accept thread, health probe, and handlers that are still finishing after they release a slot). If the cgroup pids limit is a number below that but at least 5 (init, the accept thread, one handler, one pipe thread, and the health probe), the process lowers effective max conns to `(limit - 8) // 2`, or to 1 when that quotient is below 1, and writes one stderr line. A numeric limit below 5 logs one line and refuses to start, so it does not admit a connection that cannot start the pipe thread. `max` or an unreadable limit leaves max conns unchanged. The proxy healthcheck goes through the proxy, so it needs one free connection slot. While all `MAX_CONNS` slots are busy, the probe may be refused and the container flaps unhealthy. That is not a fault of the dashboard.
 
 OpenClaw remains 4g / 2.0 until Stage C retirement. A concurrent pilot needs free host RAM beside both stacks.
 
@@ -107,7 +113,7 @@ Stage A does **not** query production. Canonical cutover stays blocked until a l
 1. `wdpy` until CI/Deploy idle. Confirm Claude Stage B approval on the revised SHA.
 2. Refresh runtime SHA, health, free RAM, workflow IDs, universe (`jarvise universe show --json`), and shadow gate.
 3. Owner sets `JARVISE_HERMES_API_KEY`, `JARVISE_HERMES_INGEST_TOKEN`, `JARVISE_HERMES_OPENROUTER_KEY`, `HERMES_PROVIDER`, and `HERMES_MODEL` in VPS `.env` (agents report set/EMPTY only). `JARVISE_HERMES_OPENROUTER_KEY` is the separate Hermes OpenRouter key. It does not fall back to `OPENROUTER_API_KEY`.
-4. Start opt-in stack from merged code: `docker compose --profile hermes up -d` (with prod overlay on VPS).
+4. Start the opt-in stack from merged code by service name, with the prod overlay. Do not run a bare `docker compose --profile hermes up -d`. Name `hermes-egress`, then `hermes`, then `hermes-ingest`, then `hermes-dashboard-proxy`.
 5. Produce one pilot digest under `data/hermes/pilot-digests` only. Validate auth, timeout, tools, redeploy ownership.
 6. Quiesce only `jrvsNewsIngest0719`. Render/import Hermes workflow with `render-n8n-hermes-ingest.sh`; keep inactive until the writer is ready.
 7. Single writer: point adapter at the canonical digest directory, activate Hermes schedule, test one new slot without overwriting history.
@@ -127,7 +133,7 @@ If the owner approves an external web-search backend for Stage C, the owner revi
 
 `hermes` is built from `infra/docker/Dockerfile.hermes`. The runtime tag is `jarvise-hermes:local`. `FROM` is the linux/amd64 pin in the table above. The Dockerfile copies only `src/jarvise_trader` into `JARVISE_TRADER_ROOT` (default `/opt/jarvise/src`) and prepends that directory on `PYTHONPATH`. After a rebuild, `import jarvise_trader` is expected from `/opt/hermes/.venv/bin/python`. The copied tree is owned by `HERMES_UID`:`HERMES_GID` (default `10000`) and is world-readable. Compose still sets the entrypoint to `hermes-entrypoint.sh` and `command: ["gateway", "run"]`. The image does not change the process user, so s6 still starts as root and drops to `hermes`.
 
-Baking the library does not wire S4, does not enable trading, and does not require a `.env` change. `dashboard.enabled` stays `false`. The service publishes no host port, including `9119` and `8642`. `mem_limit` stays `3072m`. `hermes-ingest` and `hermes-egress` do not contain `jarvise_trader`.
+Baking the library does not wire S4, does not enable trading, and does not require a `.env` change. `mem_limit` stays `3072m`. `hermes-ingest` and `hermes-egress` do not contain `jarvise_trader`. The gateway publishes no host `8642` (LearningYard owns `127.0.0.1:8642`). The Desktop remote gateway is separate: prod compose publishes `${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}` on `hermes-dashboard-proxy` and sets `HERMES_DASHBOARD` default `1` on `hermes`. Basic auth values stay in the VPS `.env`. This pin ignores a `dashboard.enabled` key.
 
 ### Deploy does not rebuild Hermes images
 
@@ -161,7 +167,7 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes
   up -d hermes-ingest
 ```
 
-`up -d hermes` waits until egress is healthy (`depends_on`). Naming the services keeps the paper stack (redis, jobs, n8n, openclaw, web) from being recreated. This restarts the three Hermes containers only. OpenClaw stays the digest producer. This is not Stage C activation. Stage C step 4 above is unchanged and is still a later owner instruction.
+`up -d hermes` waits until egress is healthy (`depends_on`). Naming the services keeps the paper stack (redis, jobs, n8n, openclaw, web) from being recreated. This restarts the three Hermes containers only. It does not start `hermes-dashboard-proxy`. OpenClaw stays the digest producer. This is not Stage C activation. Stage C step 4 above is unchanged and is still a later owner instruction.
 
 Verify:
 
@@ -171,11 +177,540 @@ Verify:
 - Egress has the allowlist mount: `/config/hermes/connect-allowlist.json` is present.
 - Containers are healthy and RestartCount is not looping. Optionally run `scripts/hermes-isolation-check.sh` on a local throwaway project, never against the VPS project.
 - `JARVISE_LIVE_TRADING`, `JARVISE_QUICK_EXECUTE`, `JARVISE_ASSIST_REDUCE`, and `JARVISE_ASSIST_CANCEL_OWNER` are still off. `JARVISE_DIGEST_PRODUCER` is unset or empty.
-- Rendered gateway `dashboard.enabled` is still `false`.
-- LearningYard `127.0.0.1:8642` is untouched. Jarvise publishes no host `9119` and no host `8642`.
+- The Desktop publish check is not part of this three-service recreate. Follow [Dashboard rollout](#dashboard-rollout) to start `hermes-dashboard-proxy`, set the owner basic-auth variables, and verify `/api/status` through the Tailscale address.
+- LearningYard `127.0.0.1:8642` is untouched. Jarvise publishes no host `8642`.
 - `http://100.89.171.36:8080/healthz` is still 200 with `paper_only` true.
 
 Rollback: retag the image IDs recorded with `docker inspect --format '{{.Image}}'` for `jarvise-hermes-1`, `jarvise-hermes-egress-1`, and `jarvise-hermes-ingest-1` onto `jarvise-hermes:local`, `jarvise-hermes-egress:local`, and `jarvise-hermes-ingest:local`, then `up -d` the same three service names. Do not `down -v`.
+
+### Dashboard rollout
+
+The recreate above starts `hermes-egress`, `hermes`, and `hermes-ingest` only. It does not start `hermes-dashboard-proxy`. Run this sequence when those three are already up, the gateway image is already `jarvise-hermes:local`, and the owner has said to publish the Desktop remote gateway. Do it outside **:14–:27 Asia/Bangkok**. Do not `down`. Do not build an image. Do not set `JARVISE_LIVE_TRADING`, `JARVISE_QUICK_EXECUTE`, `JARVISE_ASSIST_REDUCE`, `JARVISE_ASSIST_CANCEL_OWNER`, or `JARVISE_DIGEST_PRODUCER`.
+
+#### Fresh install
+
+On a host with no `jarvise-hermes:local` image and no running Hermes services, do not start by inspecting `jarvise-hermes-1`, `jarvise-hermes-egress-1`, or `jarvise-hermes-ingest-1`. Those containers are not there yet. Set the three basic-auth values in `/opt/jarvise/.env` first and run the check in step 1. Each name must print `set`. Credentials are required before the first prod `up` of `hermes`.
+
+Then build and start by service name, using the commands from [Rebuild before Stage C](#rebuild-before-stage-c-owner-approved-not-stage-c). Skip the `docker inspect` in that section. Order is egress, then hermes, then ingest:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  build hermes-egress hermes hermes-ingest
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  up -d hermes-egress
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  up -d hermes
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  up -d hermes-ingest
+```
+
+Verify `jarvise-hermes-egress-1`, `jarvise-hermes-1`, and `jarvise-hermes-ingest-1` are healthy. Then run steps 3–5 below. Do not run step 2 again: `hermes` is already up with the credentials from step 1.
+
+#### Exposure and the prod switch
+
+`HERMES_DASHBOARD_HOST=0.0.0.0` makes the dashboard reachable on port 9119 from every container on `hermes_net`, `hermes_api`, and `hermes_dashboard`, including `hermes-egress` and `hermes-ingest`. Basic auth is the only barrier. That exposure is an accepted risk, and the owner is aware.
+
+`docker-compose.prod.yml` defaults `HERMES_DASHBOARD` to `1`. The claim that the pinned image refuses to start the dashboard without all three basic-auth credentials comes from the pinned v0.23.4 image's s6 `dashboard/run` script, read by the reviewer, not verified in repo tests. Before relying on it, recreate `hermes` once with those three values empty, in a lab only: the dashboard must not answer. Never do that on this VPS while the override proxy is live on the Tailscale IP. If it answers, set `HERMES_DASHBOARD=0`. Leave the prod default unchanged. Set the three credentials before the first prod recreate of `hermes`. To disable the dashboard, set `HERMES_DASHBOARD=0`. That disable is an explicit owner decision.
+
+1. The owner writes the three basic-auth variables into the host `.env` only. Generate the values on the host. This document has no values, and they do not go in git:
+
+   - `HERMES_DASHBOARD_BASIC_AUTH_USERNAME`
+   - `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD`
+   - `HERMES_DASHBOARD_BASIC_AUTH_SECRET`
+
+   Check the rendered environment of the `hermes` service before the recreate below. Run the block from `/opt/jarvise` as a script or with `bash -c`, because it contains `exit 1`. It first checks `TAILSCALE_IP` the same way as step 3: the last non-comment assignment in `/opt/jarvise/.env`, one layer of quotes stripped, compared with `tailscale ip -4`. A shell export that differs from that address fails the check. It prints `TAILSCALE_IP ok` or `TAILSCALE_IP MISMATCH` and does not print addresses. It then runs `docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes config --format json` and prints each credential name followed by `set` or `empty`. It does not print values. Do not proceed if any name is empty. A value of only whitespace counts as empty. If compose fails or the JSON cannot be parsed, it prints `credential check failed: compose config or json` and exits non-zero.
+
+```bash
+# Rendered hermes environment. Check TAILSCALE_IP before compose config.
+# Same rules as the Tailscale address check: last non-comment assignment in
+# /opt/jarvise/.env, one layer of quotes stripped, and a shell export that
+# differs from `tailscale ip -4` fails. Prints TAILSCALE_IP ok or
+# TAILSCALE_IP MISMATCH and does not print addresses. Then
+# `docker compose config --format json`. python3 prints only "NAME set" or
+# "NAME empty". Do not proceed if any name is empty. A value of only
+# whitespace is empty. If compose fails or the JSON cannot be parsed, print
+# "credential check failed: compose config or json" and exit non-zero.
+# stderr from compose is discarded so a compose error cannot print values.
+# Run this block as a script or with bash -c, because it contains exit 1.
+set -o pipefail
+ts=$(tailscale ip -4 | head -n1)
+file_ip=$(awk '
+  function unquote(v, q) {
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+    q = substr(v, 1, 1)
+    if ((q == "\"" || q == "\047") && substr(v, length(v), 1) == q && length(v) >= 2)
+      v = substr(v, 2, length(v) - 2)
+    return v
+  }
+  /^[[:space:]]*#/ { next }
+  {
+    line = $0
+    sub(/^[[:space:]]+/, "", line)
+    sub(/^export[[:space:]]+/, "", line)
+  }
+  line ~ /^TAILSCALE_IP=/ {
+    last = unquote(substr(line, index(line, "=") + 1))
+  }
+  END { printf "%s", last }
+' /opt/jarvise/.env)
+if [ -n "$file_ip" ] && [ "$file_ip" = "$ts" ] \
+  && { [ -z "${TAILSCALE_IP+x}" ] || [ "$TAILSCALE_IP" = "$ts" ]; }; then
+  echo "TAILSCALE_IP ok"
+else
+  echo "TAILSCALE_IP MISMATCH"
+  exit 1
+fi
+py=$(cat <<'PY'
+import json
+import sys
+
+NAMES = (
+    "HERMES_DASHBOARD_BASIC_AUTH_USERNAME",
+    "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD",
+    "HERMES_DASHBOARD_BASIC_AUTH_SECRET",
+)
+
+def classify(value):
+    if str(value).strip() == "":
+        return "empty"
+    return "set"
+
+def from_rendered(payload):
+    services = payload.get("services")
+    if not isinstance(services, dict):
+        return None
+    hermes = services.get("hermes")
+    if not isinstance(hermes, dict):
+        return None
+    env = hermes.get("environment")
+    values = {name: "" for name in NAMES}
+    if isinstance(env, dict):
+        for name in NAMES:
+            item = env.get(name)
+            if item is None:
+                continue
+            values[name] = str(item)
+        return values
+    if isinstance(env, list):
+        for item in env:
+            if not isinstance(item, str) or "=" not in item:
+                continue
+            key, raw = item.split("=", 1)
+            if key in values:
+                values[key] = raw
+        return values
+    return None
+
+def report(values):
+    fail = 0
+    for name in NAMES:
+        state = classify(values.get(name, ""))
+        print(name + " " + state)
+        if state != "set":
+            fail = 1
+    return fail
+
+def main(argv):
+    if len(argv) < 2 or argv[1] != "--rendered":
+        return 2
+    raw = sys.stdin.read()
+    if not raw.strip():
+        return 2
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return 2
+    if not isinstance(payload, dict):
+        return 2
+    values = from_rendered(payload)
+    if values is None:
+        return 2
+    return report(values)
+
+sys.exit(main(sys.argv))
+PY
+)
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  config --format json 2>/dev/null \
+  | python3 -c "$py" --rendered
+statuses=("${PIPESTATUS[@]}")
+compose_rc=${statuses[0]}
+py_rc=${statuses[1]}
+if [ "$compose_rc" -eq 0 ] && [ "$py_rc" -eq 0 ]; then
+  exit 0
+fi
+if [ "$compose_rc" -eq 0 ] && [ "$py_rc" -eq 1 ]; then
+  exit 1
+fi
+echo "credential check failed: compose config or json"
+exit 1
+```
+
+2. Recreate `hermes` so the dashboard process reads the host `.env`. Use the image already on the host. Do this only after step 1 prints `set` for all three names:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  up -d --no-build --pull never hermes
+```
+
+3. Before starting the proxy, confirm the Tailscale address. Take the last non-comment `TAILSCALE_IP=` assignment in `/opt/jarvise/.env`, strip one layer of quotes, and compare it to `tailscale ip -4`. If `TAILSCALE_IP` is exported in this shell and differs from that address, the check fails. Compose only checks that the value is non-empty, and a shell export overrides `.env`. The command prints `TAILSCALE_IP ok` or `TAILSCALE_IP MISMATCH` and exits non-zero on mismatch. It does not print the addresses. Run any block that contains `exit 1` as a script or with `bash -c`, because pasting it into an interactive root SSH session closes the session.
+
+```bash
+ts=$(tailscale ip -4 | head -n1)
+file_ip=$(awk '
+  function unquote(v, q) {
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+    q = substr(v, 1, 1)
+    if ((q == "\"" || q == "\047") && substr(v, length(v), 1) == q && length(v) >= 2)
+      v = substr(v, 2, length(v) - 2)
+    return v
+  }
+  /^[[:space:]]*#/ { next }
+  {
+    line = $0
+    sub(/^[[:space:]]+/, "", line)
+    sub(/^export[[:space:]]+/, "", line)
+  }
+  line ~ /^TAILSCALE_IP=/ {
+    last = unquote(substr(line, index(line, "=") + 1))
+  }
+  END { printf "%s", last }
+' /opt/jarvise/.env)
+if [ -n "$file_ip" ] && [ "$file_ip" = "$ts" ] \
+  && { [ -z "${TAILSCALE_IP+x}" ] || [ "$TAILSCALE_IP" = "$ts" ]; }; then
+  echo "TAILSCALE_IP ok"
+else
+  echo "TAILSCALE_IP MISMATCH"
+  exit 1
+fi
+```
+
+4. Start `hermes-dashboard-proxy` by name. `--no-deps` so this command does not recreate `hermes` again. Pass the verified address on the command itself so a stale `.env` line or a shell export cannot widen the bind:
+
+```bash
+TAILSCALE_IP="$(tailscale ip -4 | head -n1)" \
+  docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  up -d --no-build --pull never --no-deps hermes-dashboard-proxy
+```
+
+5. Verify through the proxy: `GET http://${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}/api/status` returns `auth_required` true and `basic` in `auth_providers`. The public IPv4 and host `127.0.0.1` on that port do not connect.
+
+Proxy rollback stops and removes only `hermes-dashboard-proxy`:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  stop hermes-dashboard-proxy
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  rm -f hermes-dashboard-proxy
+```
+
+The owner then removes the three basic-auth variables from the host `.env` and sets `HERMES_DASHBOARD=0`. The prod overlay defaults the switch to `1`, so deleting the name leaves the dashboard on. Recreate only `hermes`:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  up -d --no-build --pull never --no-deps hermes
+```
+
+Do not `down`. Do not stop `hermes-egress` or `hermes-ingest` for this rollback.
+
+#### Cutover from the out-of-tree override (`/root/hermes-dashboard.compose.yml`)
+
+A read-only VPS check on 2026-12-09 found `jarvise-hermes-dashboard-proxy-1` already running, healthy, and publishing `100.89.171.36:9119`. That container exists only through the out-of-tree override `/root/hermes-dashboard.compose.yml`. Its config files are `/opt/jarvise/docker-compose.yml`, `docker-compose.prod.yml`, and `/root/hermes-dashboard.compose.yml`. The override defines the Hermes env and networks and the `hermes-dashboard-proxy` service, mounts the script from `/root/hermes-dashboard-proxy.py` (an old copy), and uses a literal connect-only healthcheck. `main` has no such service, so GitHub Deploy reports `jarvise-hermes-dashboard-proxy-1` as an orphan container.
+
+Merging this branch puts `hermes-dashboard-proxy` in the repo compose, so that orphan note disappears. The service is under profile `hermes`. Default GitHub Deploy `up` does not pass `--profile hermes`, so it never starts the proxy, never stops it, and never recreates the running container. Cutover is an owner step, outside Deploy.
+
+Run the cutover outside **:14–:27 Asia/Bangkok**, only after this branch is merged and `/opt/jarvise` has the merged files. Work from `/opt/jarvise`. Do not `down`. Do not build an image. Do not set `JARVISE_LIVE_TRADING`, `JARVISE_QUICK_EXECUTE`, `JARVISE_ASSIST_REDUCE`, `JARVISE_ASSIST_CANCEL_OWNER`, or `JARVISE_DIGEST_PRODUCER`. Run any block that contains `exit 1` as a script or with `bash -c`, because pasting it into an interactive root SSH session closes the session.
+
+0. Before recreating anything, archive the compose pair from the `main` commit before this PR. After Deploy, `/opt/jarvise` is already on the merge, so `git rev-parse HEAD` is that merge and must not be archived. The source is `PRE_CUTOVER_SHA=$(git -C /opt/jarvise rev-parse <merge-commit>^1)`. Substitute `<merge-commit>` with the merge commit of this branch's PR. `^1` is required: it is the first parent of that merge, the `main` commit before this PR. In the block below the placeholder is quoted so the shell does not treat `<` as a redirect. Abort if `git show` of that SHA's `docker-compose.yml` contains `hermes-dashboard-proxy:` — the archived files would already include the repo service. The archive is read-only, outside the git tree, under `/root/hermes-cutover/`.
+
+```bash
+# Replace <merge-commit> with the merge commit of this branch's PR.
+PRE_CUTOVER_SHA=$(git -C /opt/jarvise rev-parse "<merge-commit>^1") || exit 1
+git -C /opt/jarvise cat-file -e "${PRE_CUTOVER_SHA}:docker-compose.yml" || exit 1
+if git -C /opt/jarvise show "$PRE_CUTOVER_SHA:docker-compose.yml" | grep -q 'hermes-dashboard-proxy:'; then
+  echo "abort: pre-cutover compose already contains hermes-dashboard-proxy"
+  exit 1
+fi
+mkdir -p /root/hermes-cutover
+git -C /opt/jarvise show "${PRE_CUTOVER_SHA}:docker-compose.yml" > /root/hermes-cutover/docker-compose.yml
+git -C /opt/jarvise show "${PRE_CUTOVER_SHA}:docker-compose.prod.yml" > /root/hermes-cutover/docker-compose.prod.yml
+cp /root/hermes-dashboard.compose.yml /root/hermes-cutover/hermes-dashboard.compose.yml
+cp /root/hermes-dashboard-proxy.py /root/hermes-cutover/hermes-dashboard-proxy.py
+```
+
+Inspect `jarvise_hermes_dashboard` and `jarvise_hermes_publish`. Compare `Internal`, `IPAM`, and `Options` with the repo network blocks `hermes_dashboard` and `hermes_publish` in `docker-compose.yml`. `hermes_dashboard` is internal, with IPv6 off and no masquerade option. `hermes_publish` is not internal, IPv6 is off, and `Options` set `com.docker.network.bridge.enable_ip_masquerade` to `false`. Stop and ask the owner if they differ. Do not recreate over a mismatch.
+
+```bash
+docker network inspect jarvise_hermes_dashboard jarvise_hermes_publish
+```
+
+Check the rendered environment of the `hermes` service before the first prod recreate of `hermes` (step 3). Run the block from `/opt/jarvise` as a script or with `bash -c`, because it contains `exit 1`. It first checks `TAILSCALE_IP` the same way as the Tailscale check below: the last non-comment assignment in `/opt/jarvise/.env`, one layer of quotes stripped, compared with `tailscale ip -4`. A shell export that differs from that address fails the check. It prints `TAILSCALE_IP ok` or `TAILSCALE_IP MISMATCH` and does not print addresses. It then runs `docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes config --format json` and prints each credential name followed by `set` or `empty`. It does not print values. Do not proceed if any name is empty. A value of only whitespace counts as empty. If compose fails or the JSON cannot be parsed, it prints `credential check failed: compose config or json` and exits non-zero. This is the same check as step 1 of [Dashboard rollout](#dashboard-rollout).
+
+```bash
+# Rendered hermes environment. Check TAILSCALE_IP before compose config.
+# Same rules as the Tailscale address check: last non-comment assignment in
+# /opt/jarvise/.env, one layer of quotes stripped, and a shell export that
+# differs from `tailscale ip -4` fails. Prints TAILSCALE_IP ok or
+# TAILSCALE_IP MISMATCH and does not print addresses. Then
+# `docker compose config --format json`. python3 prints only "NAME set" or
+# "NAME empty". Do not proceed if any name is empty. A value of only
+# whitespace is empty. If compose fails or the JSON cannot be parsed, print
+# "credential check failed: compose config or json" and exit non-zero.
+# stderr from compose is discarded so a compose error cannot print values.
+# Run this block as a script or with bash -c, because it contains exit 1.
+set -o pipefail
+ts=$(tailscale ip -4 | head -n1)
+file_ip=$(awk '
+  function unquote(v, q) {
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+    q = substr(v, 1, 1)
+    if ((q == "\"" || q == "\047") && substr(v, length(v), 1) == q && length(v) >= 2)
+      v = substr(v, 2, length(v) - 2)
+    return v
+  }
+  /^[[:space:]]*#/ { next }
+  {
+    line = $0
+    sub(/^[[:space:]]+/, "", line)
+    sub(/^export[[:space:]]+/, "", line)
+  }
+  line ~ /^TAILSCALE_IP=/ {
+    last = unquote(substr(line, index(line, "=") + 1))
+  }
+  END { printf "%s", last }
+' /opt/jarvise/.env)
+if [ -n "$file_ip" ] && [ "$file_ip" = "$ts" ] \
+  && { [ -z "${TAILSCALE_IP+x}" ] || [ "$TAILSCALE_IP" = "$ts" ]; }; then
+  echo "TAILSCALE_IP ok"
+else
+  echo "TAILSCALE_IP MISMATCH"
+  exit 1
+fi
+py=$(cat <<'PY'
+import json
+import sys
+
+NAMES = (
+    "HERMES_DASHBOARD_BASIC_AUTH_USERNAME",
+    "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD",
+    "HERMES_DASHBOARD_BASIC_AUTH_SECRET",
+)
+
+def classify(value):
+    if str(value).strip() == "":
+        return "empty"
+    return "set"
+
+def from_rendered(payload):
+    services = payload.get("services")
+    if not isinstance(services, dict):
+        return None
+    hermes = services.get("hermes")
+    if not isinstance(hermes, dict):
+        return None
+    env = hermes.get("environment")
+    values = {name: "" for name in NAMES}
+    if isinstance(env, dict):
+        for name in NAMES:
+            item = env.get(name)
+            if item is None:
+                continue
+            values[name] = str(item)
+        return values
+    if isinstance(env, list):
+        for item in env:
+            if not isinstance(item, str) or "=" not in item:
+                continue
+            key, raw = item.split("=", 1)
+            if key in values:
+                values[key] = raw
+        return values
+    return None
+
+def report(values):
+    fail = 0
+    for name in NAMES:
+        state = classify(values.get(name, ""))
+        print(name + " " + state)
+        if state != "set":
+            fail = 1
+    return fail
+
+def main(argv):
+    if len(argv) < 2 or argv[1] != "--rendered":
+        return 2
+    raw = sys.stdin.read()
+    if not raw.strip():
+        return 2
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return 2
+    if not isinstance(payload, dict):
+        return 2
+    values = from_rendered(payload)
+    if values is None:
+        return 2
+    return report(values)
+
+sys.exit(main(sys.argv))
+PY
+)
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  config --format json 2>/dev/null \
+  | python3 -c "$py" --rendered
+statuses=("${PIPESTATUS[@]}")
+compose_rc=${statuses[0]}
+py_rc=${statuses[1]}
+if [ "$compose_rc" -eq 0 ] && [ "$py_rc" -eq 0 ]; then
+  exit 0
+fi
+if [ "$compose_rc" -eq 0 ] && [ "$py_rc" -eq 1 ]; then
+  exit 1
+fi
+echo "credential check failed: compose config or json"
+exit 1
+```
+
+Confirm `TAILSCALE_IP` before starting the proxy. Take the last non-comment `TAILSCALE_IP=` assignment in `/opt/jarvise/.env`, strip one layer of quotes, and compare it to `tailscale ip -4`. If `TAILSCALE_IP` is exported in this shell and differs from that address, the check fails. Compose only checks that the value is non-empty, and a shell export overrides `.env`. The command prints `TAILSCALE_IP ok` or `TAILSCALE_IP MISMATCH` and exits non-zero on mismatch. It does not print the addresses. Run any block that contains `exit 1` as a script or with `bash -c`, because pasting it into an interactive root SSH session closes the session. This is the same check as step 3 of [Dashboard rollout](#dashboard-rollout).
+
+```bash
+ts=$(tailscale ip -4 | head -n1)
+file_ip=$(awk '
+  function unquote(v, q) {
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+    q = substr(v, 1, 1)
+    if ((q == "\"" || q == "\047") && substr(v, length(v), 1) == q && length(v) >= 2)
+      v = substr(v, 2, length(v) - 2)
+    return v
+  }
+  /^[[:space:]]*#/ { next }
+  {
+    line = $0
+    sub(/^[[:space:]]+/, "", line)
+    sub(/^export[[:space:]]+/, "", line)
+  }
+  line ~ /^TAILSCALE_IP=/ {
+    last = unquote(substr(line, index(line, "=") + 1))
+  }
+  END { printf "%s", last }
+' /opt/jarvise/.env)
+if [ -n "$file_ip" ] && [ "$file_ip" = "$ts" ] \
+  && { [ -z "${TAILSCALE_IP+x}" ] || [ "$TAILSCALE_IP" = "$ts" ]; }; then
+  echo "TAILSCALE_IP ok"
+else
+  echo "TAILSCALE_IP MISMATCH"
+  exit 1
+fi
+```
+
+1. Keep `/root/hermes-dashboard.compose.yml` and `/root/hermes-dashboard-proxy.py` in place. The archived override mounts `/root/hermes-dashboard-proxy.py`, so that path stays even after the copy under `/root/hermes-cutover/`. They are the rollback until the owner retires it.
+
+2. Confirm the merged script is on the host:
+
+```bash
+test -f /opt/jarvise/infra/docker/hermes-dashboard-proxy.py
+```
+
+3. Recreate by name with the repo files only. The compose prefix is `docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes` and omits `-f /root/hermes-dashboard.compose.yml`. Recreate `hermes` first, only after the credential check above printed `set` for all three names: its networks and dashboard env now come from the repo, and the proxy joins those networks. Then start the proxy with `--no-deps` so that command does not recreate `hermes` again. Pass the verified address on that command so a stale `.env` line or a shell export cannot widen the bind. Never `down`.
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  up -d --no-build --pull never hermes
+TAILSCALE_IP="$(tailscale ip -4 | head -n1)" \
+  docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  up -d --no-build --pull never --no-deps hermes-dashboard-proxy
+```
+
+4. Verify before deleting the override:
+
+   - `jarvise-hermes-dashboard-proxy-1` is healthy.
+   - The config-files label (`com.docker.compose.project.config_files`) lists `/opt/jarvise/docker-compose.yml` and `/opt/jarvise/docker-compose.prod.yml` and no longer lists `/root/hermes-dashboard.compose.yml`.
+   - `GET http://100.89.171.36:${HERMES_DASHBOARD_PORT:-9119}/api/status` on the Tailscale address shows `auth_required` true and `basic` in `auth_providers`.
+   - The published port is the Tailscale IP only (`100.89.171.36:9119`).
+   - Compose prints an orphan-containers warning on `up`/`ps`. After this cutover those commands should not name `jarvise-hermes-dashboard-proxy-1`. The same repo-file prefix with `--profile hermes` and `ps` shows none either.
+
+5. Only after step 4 passes, remove the override compose file from the path that was in use before the archive. Leave `/root/hermes-dashboard-proxy.py` and `/root/hermes-cutover/` until the owner retires rollback. The archived override mounts `/root/hermes-dashboard-proxy.py`.
+
+```bash
+rm /root/hermes-dashboard.compose.yml
+```
+
+Cutover rollback uses the archived compose pair plus the archived override, with the same project name and directory. Stop and remove only the proxy, then recreate `hermes` and the proxy. That returns `hermes` to the pre-cutover networks and env. Do not `down`. Do not remove `/root/hermes-dashboard-proxy.py` or `/root/hermes-cutover/` on this path.
+
+```bash
+docker compose -p jarvise --project-directory /opt/jarvise \
+  -f /root/hermes-cutover/docker-compose.yml \
+  -f /root/hermes-cutover/docker-compose.prod.yml \
+  -f /root/hermes-cutover/hermes-dashboard.compose.yml --profile hermes \
+  stop hermes-dashboard-proxy
+docker compose -p jarvise --project-directory /opt/jarvise \
+  -f /root/hermes-cutover/docker-compose.yml \
+  -f /root/hermes-cutover/docker-compose.prod.yml \
+  -f /root/hermes-cutover/hermes-dashboard.compose.yml --profile hermes \
+  rm -f hermes-dashboard-proxy
+docker compose -p jarvise --project-directory /opt/jarvise \
+  -f /root/hermes-cutover/docker-compose.yml \
+  -f /root/hermes-cutover/docker-compose.prod.yml \
+  -f /root/hermes-cutover/hermes-dashboard.compose.yml --profile hermes \
+  up -d --no-build --pull never hermes
+TAILSCALE_IP="$(tailscale ip -4 | head -n1)" \
+  docker compose -p jarvise --project-directory /opt/jarvise \
+  -f /root/hermes-cutover/docker-compose.yml \
+  -f /root/hermes-cutover/docker-compose.prod.yml \
+  -f /root/hermes-cutover/hermes-dashboard.compose.yml --profile hermes \
+  up -d --no-build --pull never --no-deps hermes-dashboard-proxy
+```
+
+After cutover the running proxy is the repo service:
+
+- The script is `/opt/jarvise/infra/docker/hermes-dashboard-proxy.py`. It reads the new limits: `HERMES_DASHBOARD_PROXY_MAX_CONNS` (default `16`), `HERMES_DASHBOARD_PROXY_IDLE_TIMEOUT_S` (default `300`), `HERMES_DASHBOARD_PROXY_BUFFER_BYTES` (default `65536`), `HERMES_DASHBOARD_PROXY_BACKLOG` (default `64`), and `HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT_S` (default `3`). Raise `HERMES_DASHBOARD_PROXY_PIDS_LIMIT` together with `MAX_CONNS` (`PIDS_LIMIT` >= `2 * MAX_CONNS + 8`). A numeric cgroup pids limit below `2 * MAX_CONNS + 8` but at least 5 lowers effective max conns and writes one stderr line. A numeric limit below 5 (init, accept thread, handler, pipe thread, health probe) refuses to start. The service sets `init: true` so PID 1 forwards SIGTERM. The old mount was `/root/hermes-dashboard-proxy.py`.
+- The healthcheck runs that script with `--healthcheck`. It checks `GET /api/status` through the proxy and passes only when `auth_required` is true and `basic` is in `auth_providers`. The probe dials `HERMES_DASHBOARD_PROXY_HOST`, and uses `127.0.0.1` when that value is empty, `0.0.0.0`, or `::`. It reads at most 64 KiB plus one byte and rejects an oversized or truncated body without printing it. The probe needs one free connection slot. While all `HERMES_DASHBOARD_PROXY_MAX_CONNS` slots are busy, the probe may be refused and the container flaps unhealthy. That is not a fault of the dashboard. Missing dashboard credentials make the container unhealthy. The override healthcheck was a literal connect-only check.
+- `user` follows `HERMES_UID`:`HERMES_GID` (default `10000`:`10000`), the same pair as the Hermes image build args.
+
+## Hermes Desktop และค่าที่อยู่ถาวร
+
+Hermes Desktop ต่อ remote gateway ที่ `http://<TAILSCALE_IP>:<HERMES_DASHBOARD_PORT>` (default พอร์ต `9119`). ลงชื่อเข้าใช้ด้วย basic auth. ค่านี้ไม่เปิด live, ไม่เปลี่ยน allowlist, และไม่แตะ LearningYard (`127.0.0.1:8642`).
+
+ไฟล์ไหนถูกเขียนตอน start:
+
+| ไฟล์ | ทุกครั้งที่ start | หมายเหตุ |
+| --- | --- | --- |
+| `config/hermes/config.yaml.template` | ไม่ถูก copy ทับของเดิม | `init-hermes-plugins.sh` และ image `seed_one` copy เข้า `data/hermes/gateway/config.yaml` เฉพาะตอนที่ไฟล์นั้นยังไม่มี |
+| `data/hermes/gateway/config.yaml` | ไม่ถูก render ใหม่จาก template | มีไฟล์แล้ว: `hermes_config_toolsets.py` ลบรายการ `skills` ใต้ `platform_toolsets.api_server` / `cli` เท่านั้น ถ้าชุดที่เหลือไม่ใช่ `{web}` จะ refuse start และไม่เขียนทับ. Image อาจ migrate schema (`_config_version`) ซึ่งไม่ใช่การ copy template |
+| `data/hermes/gateway/.env` | ไม่ถูกเขียนทับทั้งไฟล์ | seed เฉพาะตอนไม่มีไฟล์. ถ้ายังไม่มี `API_SERVER_KEY` ที่ไม่ว่าง image จะสร้างครั้งเดียว. Hermes โหลดไฟล์นี้แบบ override ดังนั้นค่าใน volume `.env` ชนะ env ของ container เมื่อชื่อเดียวกันมีทั้งสองที่ |
+| sessions, memories, SOUL.md, skills ที่เพิ่มเอง, cron | อยู่ใน volume | restart และ deploy ไม่ลบ |
+| bundled skills | sync จาก image ทุก boot | ของที่มากับ image อาจถูก sync ทับ. ของที่ผู้ใช้เพิ่มใน volume อยู่ต่อ |
+| `plugins/mcp-serve` | copy จาก vendor เมื่อ tree hash ไม่ตรง | ไม่ clone จาก GitHub |
+
+`HERMES_DASHBOARD_HOST=0.0.0.0` ทำให้พอร์ต `9119` ถึงได้จากทุก container บน `hermes_net`, `hermes_api`, และ `hermes_dashboard` รวม `hermes-egress` กับ `hermes-ingest`. กำแพงที่เหลือคือ basic auth. เป็นความเสี่ยงที่ยอมรับแล้ว และเจ้าของทราบ. `docker-compose.prod.yml` ตั้ง default `HERMES_DASHBOARD=1`. คำกล่าวว่า image ที่ปักไว้ (v0.23.4) ไม่สตาร์ท dashboard ถ้าไม่มี credential ทั้งสาม มาจากสคริปต์ s6 `dashboard/run` ใน image ที่ reviewer อ่านไว้ และยังไม่ได้ตรวจในเทสของ repo. ก่อนเชื่อคำนี้ ให้ recreate `hermes` ครั้งหนึ่งขณะค่าทั้งสามว่าง ในแล็บเท่านั้น แล้ว dashboard ต้องไม่ตอบ. อย่าทำบน VPS นี้ขณะที่ override proxy ยังเปิดอยู่บน Tailscale IP. ถ้ายังตอบ ให้ตั้ง `HERMES_DASHBOARD=0`. อย่าเปลี่ยน default ของ prod. ตั้ง credential ก่อน recreate `hermes` ครั้งแรกบน prod. จะปิด ให้ตั้ง `HERMES_DASHBOARD=0` ซึ่งเป็นจุดตัดสินใจของเจ้าของ.
+
+สวิตช์ dashboard ของ image นี้คือ env `HERMES_DASHBOARD` (`1` / `true` / `yes`) ในสคริปต์ s6 `dashboard/run`. พอร์ตและ bind ใน container คือ `HERMES_DASHBOARD_PORT` (default `9119`) และ `HERMES_DASHBOARD_HOST` (default `0.0.0.0`). คีย์ `dashboard.enabled` ใน yaml ไม่ถูกอ่าน. Bind `0.0.0.0` อยู่ใน container เพื่อให้ `hermes-dashboard-proxy` บนเครือข่าย internal `hermes_dashboard` ต่อถึง process. Docker ไม่ติดตั้ง host port ให้ container ที่อยู่บน internal network เท่านั้น ดังนั้น `hermes` ไม่ publish พอร์ต. ฝั่งโฮสต์เผยเฉพาะ `${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}:${HERMES_DASHBOARD_PORT:-9119}` บนบริการ `hermes-dashboard-proxy` ใน `docker-compose.prod.yml`. Proxy นั้นอยู่บน `hermes_publish` (masquerade ปิด) และ copy bytes ไปที่ `hermes` พอร์ตเดียวกัน. Timeout ของการต่อต้นทางคือ `HERMES_DASHBOARD_PROXY_TIMEOUT_S` (default `10`). จำนวน connection พร้อมกันคือ `HERMES_DASHBOARD_PROXY_MAX_CONNS` (default `16`): แต่ละ connection ใช้ 2 thread (handler + pipe thread) จึงต้องอยู่ใต้ `pids_limit`. ไม่มี byte ทั้งสองทางครบ `HERMES_DASHBOARD_PROXY_IDLE_TIMEOUT_S` (default `300`) แล้วปิด; WebSocket ที่มี traffic ทางใดทางหนึ่งไม่ถูกปิด. Buffer `HERMES_DASHBOARD_PROXY_BUFFER_BYTES` (default `65536`), backlog `HERMES_DASHBOARD_PROXY_BACKLOG` (default `64`). Healthcheck รันสคริปต์เดิมด้วย `--healthcheck` แล้วยิง `GET /api/status` ผ่าน proxy (host จาก `HERMES_DASHBOARD_PROXY_HOST`; ถ้าว่าง, `0.0.0.0`, หรือ `::` ใช้ `127.0.0.1`) พอร์ตที่ proxy ฟัง. อ่านได้ไม่เกิน 64 KiB บวก 1 byte และปฏิเสธ body ที่ยาวหรือขาดโดยไม่พิมพ์ body. probe ใช้ 1 connection slot: ถ้า `MAX_CONNS` เต็ม probe อาจถูกปฏิเสธและ container สถานะ unhealthy ทั้งที่ dashboard ไม่ได้เสีย. ภายใน `HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT_S` (default `3`). ผ่านเมื่อ HTTP 200, body เป็น JSON, `auth_required` เป็น true, และ `basic` อยู่ใน `auth_providers`. ทรัพยากรของบริการนี้คือ `HERMES_DASHBOARD_PROXY_MEM_LIMIT` (default `128m`), `HERMES_DASHBOARD_PROXY_CPUS` (default `0.25`), `HERMES_DASHBOARD_PROXY_PIDS_LIMIT` (default `64`), `HERMES_DASHBOARD_PROXY_LOG_MAX_SIZE` (default `10m`), `HERMES_DASHBOARD_PROXY_LOG_MAX_FILE` (default `3`), `HERMES_DASHBOARD_PROXY_HEALTH_INTERVAL` (default `15s`), `HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT` (default `5s`), `HERMES_DASHBOARD_PROXY_HEALTH_RETRIES` (default `5`), `HERMES_DASHBOARD_PROXY_HEALTH_START_PERIOD` (default `10s`). User ของ proxy คือ `HERMES_UID`:`HERMES_GID` (default `10000`:`10000`) ตัวเดียวกับ build args ของ image. ค่าว่าง, ไม่ใช่จำนวนเต็ม, หรือ ≤0 ของตัวแปรที่สคริปต์อ่านตกกลับ default. ตั้งใน VPS `.env` แล้ว recreate เฉพาะ `hermes-dashboard-proxy` นอกช่วง `:14–:27`. ลำดับเปิดและ rollback ของ proxy อยู่ที่ [Dashboard rollout](#dashboard-rollout). Base compose ไม่ publish พอร์ต และ default `HERMES_DASHBOARD` เป็น `0`.
+
+| ค่า | แก้ที่ไหน (template, compose, .env, Desktop) | อยู่ถาวรไหม | ถ้าจะเปลี่ยนถาวรต้องทำอะไร |
+| --- | --- | --- | --- |
+| เปิด dashboard (`HERMES_DASHBOARD`) | compose | ใช่ หลัง recreate `hermes` | default `0` ใน `docker-compose.yml`, default `1` ใน `docker-compose.prod.yml`. อย่าพึ่งปุ่มใน Desktop |
+| พอร์ต (`HERMES_DASHBOARD_PORT`) | compose (default `9119`) | ใช่ | ตั้งใน VPS `.env` ถ้าไม่ใช้ default แล้ว recreate `hermes` และ `hermes-dashboard-proxy` นอกช่วง `:14–:27`. ค่านี้ใช้ทั้งพอร์ตใน gateway, พอร์ตที่ proxy ฟัง, และพอร์ตที่โฮสต์เผย |
+| bind ใน container (`HERMES_DASHBOARD_HOST`) | compose (default `0.0.0.0`) | ใช่ | อย่าตั้งเป็น Tailscale IP ภายใน container เพราะ interface นั้นไม่อยู่ใน netns. Proxy เป็นคน publish |
+| publish ฝั่งโฮสต์ | compose prod บน `hermes-dashboard-proxy` | ใช่ | เฉพาะ Tailscale IP. ห้าม `0.0.0.0` และห้าม public IPv4. ห้าม publish `8642`. อย่าใส่ ports ที่บริการ `hermes` |
+| timeout ของ proxy (`HERMES_DASHBOARD_PROXY_TIMEOUT_S`) | compose (default `10`) | ใช่ | ตั้งใน VPS `.env` แล้ว recreate เฉพาะ `hermes-dashboard-proxy` |
+| admission (`HERMES_DASHBOARD_PROXY_MAX_CONNS`) | compose (default `16`) | ใช่ | 2 thread ต่อ connection (handler + pipe). เกินแล้วปิด client ใหม่ทันที ไม่บล็อก accept. ต้องเหลือที่ใต้ `HERMES_DASHBOARD_PROXY_PIDS_LIMIT`. ถ้าเพิ่ม MAX_CONNS ต้องยก PIDS_LIMIT พร้อมกัน ให้ได้อย่างน้อย `2 * MAX_CONNS + 8` |
+| idle (`HERMES_DASHBOARD_PROXY_IDLE_TIMEOUT_S`) | compose (default `300`) | ใช่ | ไม่มี byte ทั้งสองทางครบเวลานี้แล้วปิด. traffic ทางใดทางหนึ่งคง WebSocket ไว้ |
+| buffer (`HERMES_DASHBOARD_PROXY_BUFFER_BYTES`) | compose (default `65536`) | ใช่ | recreate เฉพาะ `hermes-dashboard-proxy` |
+| backlog (`HERMES_DASHBOARD_PROXY_BACKLOG`) | compose (default `64`) | ใช่ | recreate เฉพาะ `hermes-dashboard-proxy` |
+| health ของสคริปต์ (`HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT_S`) | compose (default `3`) | ใช่ | `GET /api/status` ผ่าน proxy. ต้อง HTTP 200, JSON, `auth_required` true, `basic` ใน `auth_providers`. สั้นกว่า compose health timeout |
+| mem / cpu / pids | `HERMES_DASHBOARD_PROXY_MEM_LIMIT` `128m`, `_CPUS` `0.25`, `_PIDS_LIMIT` `64` | ใช่ | recreate เฉพาะ `hermes-dashboard-proxy` |
+| log | `_LOG_MAX_SIZE` `10m`, `_LOG_MAX_FILE` `3` | ใช่ | recreate เฉพาะ `hermes-dashboard-proxy` |
+| จังหวะ healthcheck | `_HEALTH_INTERVAL` `15s`, `_HEALTH_TIMEOUT` `5s`, `_HEALTH_RETRIES` `5`, `_HEALTH_START_PERIOD` `10s` | ใช่ | probe คือ `hermes-dashboard-proxy.py --healthcheck` |
+| user ของ proxy | `HERMES_UID` / `HERMES_GID` (default `10000`) | ใช่ | ตัวเดียวกับ build args ของ `hermes`. ไม่ใช่ uid คนละตัว |
+| อายุ session (`HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS`) | compose (default `43200`) | ใช่ | ตั้งใน VPS `.env` แล้ว recreate `hermes` |
+| username, password, secret | VPS `.env` เท่านั้น | ใช่ จนกว่าจะแก้ `.env` | backup `.env` ก่อนแก้. compose อ้างชื่อตัวแปร. ห้ามใส่ค่าใน template หรือ git. ไฟล์ root-only นอก git tree เก็บสำเนาให้เจ้าของกรอกใน Desktop |
+| model, provider | template ว่างไว้. ค่าจริงคือ `HERMES_MODEL` / `HERMES_PROVIDER` ใน `.env` ผ่าน compose | env อยู่ถาวร. ค่าที่เขียนลง volume `config.yaml` ไม่ถูก template ทับ | อยากให้เครื่องใหม่ได้ค่าเดียวกัน: ใส่ใน `.env` (ไม่ใช่ Desktop) |
+| toolsets `web` only | template | ไฟล์ที่มีอยู่แล้วไม่ถูก copy ทับ. helper บังคับ `{web}` ทุก start | แก้ template สำหรับเครื่องใหม่. ไฟล์ที่มีอยู่ถูกตรวจทุก start อยู่แล้ว |
+| sessions, memories, skills ที่เพิ่มเอง | Desktop หรือไฟล์ใน volume | อยู่ถาวร | ไม่ต้องใส่ template. restart ไม่ลบ |
+| ค่าที่ Desktop เขียนลง `config.yaml` | Desktop เขียน volume | อยู่ถาวรข้าม restart และ deploy เพราะ template ไม่ทับไฟล์ที่มีอยู่ | ถ้าอยากให้ลงเครื่องใหม่ด้วย ให้ย้ายค่าที่ไม่ใช่ความลับเข้า template แล้ว commit. ความลับห้ามย้าย |
+
+Deploy (`vps-deploy.sh`) ไม่ได้ `--profile hermes` จึงไม่ recreate `hermes` เอง. การเปลี่ยน compose มีผลเมื่อมีคน recreate บริการ `hermes` โดยระบุชื่อ. ช่วง recreate ห้ามอยู่ `:14–:27` Asia/Bangkok.
 
 ## Rollback
 
@@ -198,7 +733,7 @@ Order:
 - [ ] Claude Stage B approval on the PR
 - [ ] Explicit owner cutover / `fdpy` instruction for Stage C
 - [ ] If the owner approves an external web-search backend for Stage C, its hostname is reviewed by the owner and added to `config/hermes/connect-allowlist.json` `allow_suffixes` before the pilot (and to `source-policy.json` only if it is also a citation source). Otherwise the proxy denies it with `connect_not_allowlisted`
-- [ ] Before Stage C activation, and after the custom gateway image is on `main`, rebuild and recreate `hermes-egress`, `hermes`, and `hermes-ingest` by those service names (not a bare `--profile hermes up -d`). Verify the gateway tag `jarvise-hermes:local`, `import jarvise_trader`, baked `digest.py` and `policy.py` hashes against merged `main`, the egress allowlist mount, flags still off, `JARVISE_DIGEST_PRODUCER` unset or empty, `dashboard.enabled` still false, LearningYard `127.0.0.1:8642` untouched, and no host `9119`. GitHub Deploy omits `--profile hermes` and does not do this. Baking the library does not wire S4, does not enable trading, and does not require a `.env` change
+- [ ] Before Stage C activation, and after the custom gateway image is on `main`, rebuild and recreate `hermes-egress`, `hermes`, and `hermes-ingest` by those service names (not a bare `--profile hermes up -d`). Verify the gateway tag `jarvise-hermes:local`, `import jarvise_trader`, baked `digest.py` and `policy.py` hashes against merged `main`, the egress allowlist mount, flags still off, `JARVISE_DIGEST_PRODUCER` unset or empty, and LearningYard `127.0.0.1:8642` untouched. The Desktop dashboard stays on Tailscale `${HERMES_DASHBOARD_PORT:-9119}` with basic auth; do not publish that port on `0.0.0.0` or on the public IPv4, and do not publish host `8642`. GitHub Deploy omits `--profile hermes` and does not do this. Baking the library does not wire S4 and does not enable trading
 
 ## Research MCP (opt-in, off by default)
 

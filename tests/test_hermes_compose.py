@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = ROOT / "docker-compose.yml"
@@ -46,7 +50,7 @@ def _network_block(text: str, name: str) -> str:
 
 def test_hermes_services_are_profile_gated() -> None:
     text = COMPOSE.read_text(encoding="utf-8")
-    for name in ("hermes", "hermes-ingest", "hermes-egress"):
+    for name in ("hermes", "hermes-ingest", "hermes-egress", "hermes-dashboard-proxy"):
         block = _service_block(text, name)
         assert "profiles: [hermes]" in block
         assert "ports:" not in block
@@ -78,8 +82,9 @@ def test_hermes_image_pin_gateway_run_and_isolation() -> None:
     assert f"FROM {HERMES_BASE_PIN}" in dockerfile
     assert 'command: ["gateway", "run"]' in hermes
     assert "hermes-entrypoint.sh" in hermes
-    assert _networks(hermes) == {"hermes_net", "hermes_api"}
+    assert _networks(hermes) == {"hermes_net", "hermes_api", "hermes_dashboard"}
     assert "hermes_egress" not in _networks(hermes)
+    assert "hermes_publish" not in _networks(hermes)
     assert "jarvise_net" not in _networks(hermes)
     assert "openclaw_net" not in _networks(hermes)
     assert "mem_limit: 3072m" in hermes
@@ -99,13 +104,17 @@ def test_hermes_image_pin_gateway_run_and_isolation() -> None:
     assert "openclaw_net" in n8n
     assert "8642" not in PROD.read_text(encoding="utf-8")
 
-    for name in ("hermes_net", "hermes_api", "hermes_ingress"):
+    for name in ("hermes_net", "hermes_api", "hermes_ingress", "hermes_dashboard"):
         block = _network_block(text, name)
         assert "internal: true" in block
         assert "enable_ipv6: false" in block
     egress_net = _network_block(text, "hermes_egress")
     assert "internal: true" not in egress_net
     assert "enable_ipv6: false" in egress_net
+    publish_net = _network_block(text, "hermes_publish")
+    assert "internal: true" not in publish_net
+    assert "enable_ipv6: false" in publish_net
+    assert 'com.docker.network.bridge.enable_ip_masquerade: "false"' in publish_net
 
 
 def test_openclaw_still_default_and_isolated() -> None:
@@ -252,7 +261,9 @@ def test_vendored_mcp_serve_pin_and_init() -> None:
     assert "hermes_config_toolsets.py" in hermes
     tmpl = CONFIG_TMPL.read_text(encoding="utf-8")
     assert "fallback_providers: []" in tmpl
-    assert "dashboard:\n  enabled: false" in tmpl
+    assert "dashboard:\n  enabled: false" not in tmpl
+    assert "HERMES_DASHBOARD" in tmpl
+    assert "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD" in tmpl
     assert "mcp-serve" in tmpl
     assert 'default: ""' in tmpl
     assert "- skills" not in tmpl
@@ -293,6 +304,248 @@ def test_isolation_override_resets_hermes_env_file() -> None:
     assert "env_file: !reset []" in text
 
 
+def test_hermes_dashboard_publishes_tailscale_only() -> None:
+    """Desktop remote gateway: prod binds Tailscale, base publishes nothing."""
+    text = COMPOSE.read_text(encoding="utf-8")
+    hermes = _service_block(text, "hermes")
+    assert "ports:" not in hermes
+    assert "traefik" not in hermes.lower()
+    assert "HERMES_DASHBOARD=${HERMES_DASHBOARD:-0}" in hermes
+    assert "HERMES_DASHBOARD_HOST=${HERMES_DASHBOARD_HOST:-0.0.0.0}" in hermes
+    assert "HERMES_DASHBOARD_PORT=${HERMES_DASHBOARD_PORT:-9119}" in hermes
+    assert "HERMES_DASHBOARD_BASIC_AUTH_USERNAME=${HERMES_DASHBOARD_BASIC_AUTH_USERNAME:-}" in hermes
+    assert "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=${HERMES_DASHBOARD_BASIC_AUTH_PASSWORD:-}" in hermes
+    assert "HERMES_DASHBOARD_BASIC_AUTH_SECRET=${HERMES_DASHBOARD_BASIC_AUTH_SECRET:-}" in hermes
+    assert (
+        "HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS=${HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS:-43200}" in hermes
+    )
+    # Interpolation only. Strip those lines, then no leftover assignment remains.
+    stripped = hermes
+    for line in (
+        "HERMES_DASHBOARD_BASIC_AUTH_USERNAME=${HERMES_DASHBOARD_BASIC_AUTH_USERNAME:-}",
+        "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=${HERMES_DASHBOARD_BASIC_AUTH_PASSWORD:-}",
+        "HERMES_DASHBOARD_BASIC_AUTH_SECRET=${HERMES_DASHBOARD_BASIC_AUTH_SECRET:-}",
+    ):
+        assert line in stripped
+        stripped = stripped.replace(line, "")
+    assert "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=" not in stripped
+    assert "HERMES_DASHBOARD_BASIC_AUTH_SECRET=" not in stripped
+
+    proxy = _service_block(text, "hermes-dashboard-proxy")
+    assert "image: jarvise-hermes:local" in proxy
+    assert "hermes-dashboard-proxy.py" in proxy
+    assert 'user: "10000:10000"' not in proxy
+    assert 'user: "${HERMES_UID:-10000}:${HERMES_GID:-10000}"' in proxy
+    assert "cap_drop: [ALL]" in proxy
+    assert "init: true" in proxy
+    assert _networks(proxy) == {"hermes_dashboard", "hermes_publish"}
+    assert "hermes_net" not in _networks(proxy)
+    assert "hermes_egress" not in _networks(proxy)
+    assert "hermes_api" not in _networks(proxy)
+    assert "jarvise_net" not in _networks(proxy)
+    assert "openclaw_net" not in _networks(proxy)
+    assert "HERMES_DASHBOARD_PROXY_PORT=${HERMES_DASHBOARD_PORT:-9119}" in proxy
+    assert "HERMES_DASHBOARD_PROXY_TARGET_PORT=${HERMES_DASHBOARD_PORT:-9119}" in proxy
+    assert "HERMES_DASHBOARD_PROXY_TIMEOUT_S=${HERMES_DASHBOARD_PROXY_TIMEOUT_S:-10}" in proxy
+    assert "HERMES_DASHBOARD_PROXY_MAX_CONNS=${HERMES_DASHBOARD_PROXY_MAX_CONNS:-16}" in proxy
+    assert "HERMES_DASHBOARD_PROXY_IDLE_TIMEOUT_S=${HERMES_DASHBOARD_PROXY_IDLE_TIMEOUT_S:-300}" in proxy
+    assert "HERMES_DASHBOARD_PROXY_BUFFER_BYTES=${HERMES_DASHBOARD_PROXY_BUFFER_BYTES:-65536}" in proxy
+    assert "HERMES_DASHBOARD_PROXY_BACKLOG=${HERMES_DASHBOARD_PROXY_BACKLOG:-64}" in proxy
+    assert "HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT_S=${HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT_S:-3}" in proxy
+    assert "condition: service_healthy" in proxy
+    assert "socket.create_connection" not in proxy
+    assert "--healthcheck" in proxy
+    assert "traefik" not in proxy.lower()
+
+    prod = PROD.read_text(encoding="utf-8")
+    prod_hermes = _service_block(prod, "hermes")
+    prod_proxy = _service_block(prod, "hermes-dashboard-proxy")
+    bind = (
+        "${TAILSCALE_IP:?Set TAILSCALE_IP to the VPS Tailscale IPv4}:"
+        "${HERMES_DASHBOARD_PORT:-9119}:${HERMES_DASHBOARD_PORT:-9119}"
+    )
+    assert "ports:" not in prod_hermes
+    assert bind not in prod_hermes
+    assert bind in prod_proxy
+    assert "0.0.0.0" not in prod_proxy
+    assert "0.0.0.0" not in prod_hermes
+    assert "HERMES_DASHBOARD: ${HERMES_DASHBOARD:-1}" in prod_hermes
+    assert "traefik" not in prod.lower()
+    assert "8642" not in prod
+
+    env_ex = (ROOT / ".env.example").read_text(encoding="utf-8")
+    for name in (
+        "HERMES_DASHBOARD_BASIC_AUTH_USERNAME",
+        "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD",
+        "HERMES_DASHBOARD_BASIC_AUTH_SECRET",
+    ):
+        match = re.search(rf"^{name}=(.*)$", env_ex, re.M)
+        assert match is not None
+        assert match.group(1).strip() == ""
+
+
+_COMPOSE_DEFAULT = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):-([^}]*)\}")
+
+_PROXY_ENV_DEFAULTS = {
+    "HERMES_DASHBOARD_PROXY_MAX_CONNS": "16",
+    "HERMES_DASHBOARD_PROXY_IDLE_TIMEOUT_S": "300",
+    "HERMES_DASHBOARD_PROXY_BUFFER_BYTES": "65536",
+    "HERMES_DASHBOARD_PROXY_BACKLOG": "64",
+    "HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT_S": "3",
+    "HERMES_DASHBOARD_PROXY_MEM_LIMIT": "128m",
+    "HERMES_DASHBOARD_PROXY_CPUS": "0.25",
+    "HERMES_DASHBOARD_PROXY_PIDS_LIMIT": "64",
+    "HERMES_DASHBOARD_PROXY_LOG_MAX_SIZE": "10m",
+    "HERMES_DASHBOARD_PROXY_LOG_MAX_FILE": "3",
+    "HERMES_DASHBOARD_PROXY_HEALTH_INTERVAL": "15s",
+    "HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT": "5s",
+    "HERMES_DASHBOARD_PROXY_HEALTH_RETRIES": "5",
+    "HERMES_DASHBOARD_PROXY_HEALTH_START_PERIOD": "10s",
+}
+
+
+def _interpolate(text: str, overrides: dict[str, str] | None = None) -> str:
+    """Apply compose ``${NAME:-default}`` the way an empty or overridden env would."""
+    overrides = overrides or {}
+
+    def repl(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name in overrides:
+            return overrides[name]
+        return match.group(2)
+
+    return _COMPOSE_DEFAULT.sub(repl, text)
+
+
+def _proxy_service(overrides: dict[str, str] | None = None) -> dict[str, object]:
+    body = _service_block(COMPOSE.read_text(encoding="utf-8"), "hermes-dashboard-proxy")
+    rendered = _interpolate("services:\n  hermes-dashboard-proxy:\n" + body, overrides)
+    loaded = yaml.safe_load(rendered)
+    assert isinstance(loaded, dict)
+    services = loaded["services"]
+    assert isinstance(services, dict)
+    proxy = services["hermes-dashboard-proxy"]
+    assert isinstance(proxy, dict)
+    return proxy
+
+
+def test_hermes_dashboard_proxy_limits_interpolate() -> None:
+    """Named defaults stay valid compose types after substitution."""
+    proxy = _proxy_service()
+    assert proxy["init"] is True
+    assert proxy["user"] == "10000:10000"
+    assert proxy["mem_limit"] == "128m"
+    assert proxy["cpus"] == 0.25
+    assert proxy["pids_limit"] == 64
+    logging = proxy["logging"]
+    assert isinstance(logging, dict)
+    options = logging["options"]
+    assert isinstance(options, dict)
+    assert options["max-size"] == "10m"
+    assert options["max-file"] == "3"
+    health = proxy["healthcheck"]
+    assert isinstance(health, dict)
+    assert health["test"] == [
+        "CMD",
+        "/opt/hermes/.venv/bin/python",
+        "-u",
+        "/opt/jarvise/hermes-dashboard-proxy.py",
+        "--healthcheck",
+    ]
+    assert health["interval"] == "15s"
+    assert health["timeout"] == "5s"
+    assert health["retries"] == 5
+    assert health["start_period"] == "10s"
+    depends = proxy["depends_on"]
+    assert isinstance(depends, dict)
+    assert depends["hermes"] == {"condition": "service_healthy"}
+
+    overridden = _proxy_service(
+        {
+            "HERMES_DASHBOARD_PROXY_MEM_LIMIT": "256m",
+            "HERMES_DASHBOARD_PROXY_CPUS": "0.5",
+            # 2*16+8 = 40, so 48 stays a valid pair with the default max conns.
+            "HERMES_DASHBOARD_PROXY_PIDS_LIMIT": "48",
+            "HERMES_DASHBOARD_PROXY_LOG_MAX_SIZE": "20m",
+            "HERMES_DASHBOARD_PROXY_LOG_MAX_FILE": "5",
+            "HERMES_DASHBOARD_PROXY_HEALTH_INTERVAL": "30s",
+            "HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT": "8s",
+            "HERMES_DASHBOARD_PROXY_HEALTH_RETRIES": "7",
+            "HERMES_DASHBOARD_PROXY_HEALTH_START_PERIOD": "20s",
+            "HERMES_UID": "10001",
+            "HERMES_GID": "10002",
+        }
+    )
+    assert overridden["user"] == "10001:10002"
+    assert overridden["mem_limit"] == "256m"
+    assert overridden["cpus"] == 0.5
+    assert overridden["pids_limit"] == 48
+    environment = overridden["environment"]
+    assert isinstance(environment, list)
+    max_conns_line = next(
+        item
+        for item in environment
+        if isinstance(item, str) and item.startswith("HERMES_DASHBOARD_PROXY_MAX_CONNS=")
+    )
+    max_conns = int(max_conns_line.split("=", 1)[1])
+    assert overridden["pids_limit"] >= 2 * max_conns + 8
+    overridden_logging = overridden["logging"]
+    assert isinstance(overridden_logging, dict)
+    overridden_options = overridden_logging["options"]
+    assert isinstance(overridden_options, dict)
+    assert overridden_options["max-size"] == "20m"
+    assert overridden_options["max-file"] == "5"
+    overridden_health = overridden["healthcheck"]
+    assert isinstance(overridden_health, dict)
+    assert overridden_health["interval"] == "30s"
+    assert overridden_health["timeout"] == "8s"
+    assert overridden_health["retries"] == 7
+    assert overridden_health["start_period"] == "20s"
+
+    env_ex = (ROOT / ".env.example").read_text(encoding="utf-8")
+    doc = (ROOT / "docs" / "ops" / "hermes-stage-a.md").read_text(encoding="utf-8")
+    for name, default in _PROXY_ENV_DEFAULTS.items():
+        commented = f"# {name}={default}"
+        assert commented in env_ex
+        assert f"\n{name}=" not in env_ex
+        assert name in doc
+    assert "up -d --no-build --pull never --no-deps hermes-dashboard-proxy" in doc
+    assert "stop hermes-dashboard-proxy" in doc
+    assert "rm -f hermes-dashboard-proxy" in doc
+    assert "HERMES_DASHBOARD=0" in doc
+    assert "2 threads" in doc or "2 thread" in doc
+
+
+def _compose_default_int(block: str, name: str) -> int:
+    match = re.search(rf"\$\{{{re.escape(name)}:-(\d+)\}}", block)
+    assert match is not None, name
+    return int(match.group(1))
+
+
+def test_hermes_dashboard_proxy_pids_cover_conn_headroom() -> None:
+    """Default pids_limit covers two threads per conn plus accept, probe, and drain."""
+    proxy = _service_block(COMPOSE.read_text(encoding="utf-8"), "hermes-dashboard-proxy")
+    max_conns = _compose_default_int(proxy, "HERMES_DASHBOARD_PROXY_MAX_CONNS")
+    pids_limit = _compose_default_int(proxy, "HERMES_DASHBOARD_PROXY_PIDS_LIMIT")
+    assert pids_limit >= 2 * max_conns + 8
+
+
+def test_dashboard_override_cutover_doc_commands_omit_down() -> None:
+    """Owner cutover stays in the runbook, and its command blocks never compose down."""
+    doc = (ROOT / "docs" / "ops" / "hermes-stage-a.md").read_text(encoding="utf-8")
+    heading = "Cutover from the out-of-tree override (`/root/hermes-dashboard.compose.yml`)"
+    assert heading in doc
+    start = doc.index(heading)
+    nxt = doc.find("\n## ", start)
+    section = doc[start:] if nxt < 0 else doc[start:nxt]
+    assert "/root/hermes-dashboard.compose.yml" in section
+    commands = re.findall(r"```bash\n(.*?)```", section, re.S)
+    assert commands
+    for command in commands:
+        assert re.search(r"\bdown\b", command) is None
+    assert doc.count("TAILSCALE_IP MISMATCH") >= 2
+
+
 def test_hermes_openrouter_key_is_not_the_shared_host_key() -> None:
     text = COMPOSE.read_text(encoding="utf-8")
     hermes = _service_block(text, "hermes")
@@ -326,6 +579,9 @@ def test_hermes_openrouter_key_is_not_the_shared_host_key() -> None:
     assert "JARVISE_HERMES_OPENROUTER_KEY" in doc
     assert "JARVISE_HERMES_OPENCLAW_BACKUP_RETENTION_DAYS" in doc
     assert "default **30**" in doc
+    assert "through 127.0.0.1" not in env_ex
+    assert "The probe dials" in env_ex
+    assert "HERMES_DASHBOARD_PROXY_HOST (fallback 127.0.0.1" in env_ex
     assert "stop OpenClaw with its 90s grace" not in doc
     assert "Chana" in doc
 
@@ -346,3 +602,198 @@ def test_hermes_workflow_inactive_fixed_body() -> None:
     oc_blob = json.dumps(openclaw)
     assert "http://openclaw:18789/hooks/agent" in oc_blob
     assert "660000" in oc_blob
+
+
+_CRED_NAMES = (
+    "HERMES_DASHBOARD_BASIC_AUTH_USERNAME",
+    "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD",
+    "HERMES_DASHBOARD_BASIC_AUTH_SECRET",
+)
+
+
+def _credential_blocks(doc: str) -> list[str]:
+    blocks = re.findall(r"```bash\n(.*?)```", doc, re.S)
+    return [block for block in blocks if "credential check failed: compose config or json" in block]
+
+
+def _credential_python(block: str) -> str:
+    match = re.search(r"<<'PY'\n(.*)\nPY\n", block, re.S)
+    assert match is not None
+    return match.group(1)
+
+
+def _hermes_env(environment: dict[str, str] | list[str]) -> str:
+    return json.dumps({"services": {"hermes": {"environment": environment}}})
+
+
+def test_dashboard_credential_snippet_on_synthetic_env(tmp_path: Path) -> None:
+    """Rendered JSON only. A failing docker does not fall back to a dotenv read."""
+    doc = (ROOT / "docs" / "ops" / "hermes-stage-a.md").read_text(encoding="utf-8")
+    blocks = _credential_blocks(doc)
+    assert len(blocks) == 2
+    assert blocks[0] == blocks[1]
+    assert "set -o pipefail" in blocks[0]
+    assert "PIPESTATUS" in blocks[0]
+    assert "--file" not in blocks[0]
+    assert "dotenv" not in blocks[0].lower()
+    assert "HERMES_DASHBOARD_SKIP_COMPOSE_CONFIG" not in doc
+    assert "HERMES_DASHBOARD_ENV_FILE" not in doc
+    assert "dotenv" not in doc.lower()
+    assert "Do not proceed if any name is empty" in doc
+    assert "in a lab or on this VPS" not in doc
+    assert "lab only" in doc
+    assert "Never do that on this VPS while the override proxy is live on the Tailscale IP" in doc
+    assert "ในแล็บหรือบน VPS นี้" not in doc
+    assert doc.count("bash -c") >= 2
+    user, password, secret = _CRED_NAMES
+    py = _credential_python(blocks[0])
+    secret_text = "kept-secret"
+
+    def run_rendered(raw: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-c", py, "--rendered"],
+            input=raw,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    samples: list[tuple[str, str, tuple[str, str, str], int]] = [
+        (
+            "all set",
+            _hermes_env({user: secret_text, password: secret_text, secret: secret_text}),
+            ("set", "set", "set"),
+            0,
+        ),
+        (
+            "rendered empty from ${UNSET_VAR:-}",
+            _hermes_env({user: "", password: secret_text, secret: secret_text}),
+            ("empty", "set", "set"),
+            1,
+        ),
+        (
+            "whitespace-only rendered value",
+            _hermes_env({user: secret_text, password: " \t ", secret: secret_text}),
+            ("set", "empty", "set"),
+            1,
+        ),
+        (
+            "missing key",
+            _hermes_env({user: secret_text, password: secret_text}),
+            ("set", "set", "empty"),
+            1,
+        ),
+        (
+            "list form empty and whitespace",
+            _hermes_env([f"{user}=", f"{password}={secret_text}", f"{secret}=   "]),
+            ("empty", "set", "empty"),
+            1,
+        ),
+    ]
+    for label, raw, expected, want in samples:
+        proc = run_rendered(raw)
+        assert proc.stdout.splitlines() == [
+            f"{name} {state}" for name, state in zip(_CRED_NAMES, expected, strict=True)
+        ], label
+        assert secret_text not in proc.stdout, label
+        assert proc.stderr == "", label
+        assert proc.returncode == want, (label, proc.returncode, proc.stderr)
+    for label, raw in (
+        ("not json", "not-json"),
+        ("json array", "[]"),
+        ("hermes missing", json.dumps({"services": {}})),
+    ):
+        proc = run_rendered(raw)
+        assert proc.returncode == 2, label
+        assert proc.stdout == "", label
+        assert proc.stderr == "", label
+
+    trap = tmp_path / "bin"
+    trap.mkdir()
+    docker_marker = tmp_path / "docker-ran"
+    tailscale_marker = tmp_path / "tailscale-ran"
+    tailscale = trap / "tailscale"
+    tailscale.write_text(
+        '#!/bin/sh\necho ran >> "${TAILSCALE_MARKER}"\necho 100.64.0.2\n',
+        encoding="utf-8",
+    )
+    tailscale.chmod(0o755)
+    docker = trap / "docker"
+    env_file = tmp_path / "tailscale.env"
+    assert " " not in str(env_file)
+    env_file.write_text(
+        '# TAILSCALE_IP=100.64.0.9\nTAILSCALE_IP=100.64.0.9\nexport TAILSCALE_IP="100.64.0.2"\n',
+        encoding="utf-8",
+    )
+    script = tmp_path / "check.sh"
+    script.write_text(blocks[0].replace("/opt/jarvise/.env", str(env_file)), encoding="utf-8")
+    path = os.pathsep.join((str(trap), os.path.dirname(sys.executable), os.environ.get("PATH", "")))
+    failure = "credential check failed: compose config or json"
+
+    def write_docker(stdout: str, code: int) -> None:
+        docker.write_text(
+            f"#!/bin/sh\necho invoked >> \"${{DOCKER_MARKER}}\"\ncat <<'EOF'\n{stdout}EOF\nexit {code}\n",
+            encoding="utf-8",
+        )
+        docker.chmod(0o755)
+
+    def run_block(extra: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        docker_marker.unlink(missing_ok=True)
+        tailscale_marker.unlink(missing_ok=True)
+        env = {
+            "PATH": path,
+            "HOME": str(tmp_path),
+            "DOCKER_MARKER": str(docker_marker),
+            "TAILSCALE_MARKER": str(tailscale_marker),
+        }
+        env.update(extra)
+        return subprocess.run(
+            ["/bin/bash", str(script)],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+
+    write_docker("", 99)
+    mismatched = run_block({"TAILSCALE_IP": "100.64.0.9"})
+    assert mismatched.returncode != 0
+    assert mismatched.stdout == "TAILSCALE_IP MISMATCH\n"
+    assert "100.64.0.2" not in mismatched.stdout
+    assert "100.64.0.9" not in mismatched.stdout
+    assert failure not in mismatched.stdout
+    assert not docker_marker.exists()
+    assert tailscale_marker.is_file()
+
+    failed = run_block({})
+    assert failed.returncode != 0
+    assert failed.stdout == f"TAILSCALE_IP ok\n{failure}\n"
+    assert secret_text not in failed.stdout
+    assert " set" not in failed.stdout
+    assert " empty" not in failed.stdout
+    for name in _CRED_NAMES:
+        assert name not in failed.stdout
+    assert docker_marker.read_text(encoding="utf-8") == "invoked\n"
+    assert "100.64.0.2" not in failed.stdout
+
+    write_docker("not-json\n", 0)
+    bad_json = run_block({})
+    assert bad_json.returncode != 0
+    assert bad_json.stdout == f"TAILSCALE_IP ok\n{failure}\n"
+    assert " set" not in bad_json.stdout
+    assert " empty" not in bad_json.stdout
+
+    write_docker(
+        _hermes_env({user: secret_text, password: secret_text, secret: secret_text}) + "\n",
+        0,
+    )
+    ok = run_block({})
+    assert ok.returncode == 0, ok.stderr
+    assert ok.stdout.splitlines() == [
+        "TAILSCALE_IP ok",
+        f"{user} set",
+        f"{password} set",
+        f"{secret} set",
+    ]
+    assert secret_text not in ok.stdout
+    assert secret_text not in ok.stderr
