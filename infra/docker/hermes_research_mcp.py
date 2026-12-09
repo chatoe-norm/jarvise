@@ -5,7 +5,7 @@ The file's own imports are the standard library. ``on`` then loads
 ``ruamel.yaml`` (preferred; ``YAML(typ="safe", pure=True)`` with
 ``allow_duplicate_keys`` false) or PyYAML. The pinned Hermes venv has
 ``ruamel.yaml`` and no PyYAML. The dev venv is the other way around.
-Neither library means ``on`` refuses. ``off`` does not require one.
+Neither library means ``on`` refuses and ``off`` leaves the file unchanged.
 
 ``HERMES_RESEARCH_MCP`` comes from the process environment, then
 ``$HERMES_HOME/.env``. A missing, empty, or whitespace-only value is unset.
@@ -18,12 +18,13 @@ The helper edits only the region between a column-0
 those lines are ignored. One BEGIN and one END, with BEGIN first, is the
 only unambiguous region. It does not merge into an owner mapping.
 
-``off`` removes that region when the file is a regular file without a UTF-8
-BOM and without a column-0 ``...`` document-end marker, and when a YAML
-library can prove the removal drops only top-level ``mcp_servers``. With no
-library, the markers alone are enough. A failed proof, or any ``OSError``
-while reading or writing, leaves the bytes untouched, warns, and exits 0.
-``off`` does not open the definition.
+``off`` removes that region only when the file is a regular file without a
+UTF-8 BOM and without a column-0 ``...`` document-end marker, a YAML library
+is available, and a duplicate-key-rejecting parse proves the removal drops
+only top-level ``mcp_servers``. No library, a symlink, a merge key, a
+recursive alias, a parser warning, or any other parse error leaves the bytes
+untouched, warns, and exits 0. ``off`` does not open the definition. Parser
+errors and warnings are never printed.
 
 ``on`` replaces an unambiguous region, or appends one when the file has no
 markers and no column-0 ``mcp_servers`` text (including ``"mcp_servers"``,
@@ -47,6 +48,7 @@ import re
 import stat
 import sys
 import tempfile
+import warnings
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -595,17 +597,119 @@ def _import_optional(name: str) -> Any | None:
         return None
 
 
+_YAML_REJECT = "YAML safety check rejected config.yaml"
+_MERGE_TAG = "tag:yaml.org,2002:merge"
+
+
 def _yaml_parser_available() -> bool:
     return _import_optional("ruamel.yaml") is not None or _import_optional("yaml") is not None
 
 
-def _plain_data(value: object) -> object:
-    """Drop loader-specific mapping types so equality is structural."""
+def _mask_quotes_and_comments(text: str) -> str:
+    """Blank quoted scalars and comments so a merge-key scan ignores them."""
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "#":
+            while index < length and text[index] != "\n":
+                out.append(" ")
+                index += 1
+            continue
+        if char in {'"', "'"}:
+            quote = char
+            out.append(" ")
+            index += 1
+            while index < length:
+                current = text[index]
+                if quote == '"' and current == "\\":
+                    out.append(" ")
+                    index += 1
+                    if index < length:
+                        out.append(" ")
+                        index += 1
+                    continue
+                if quote == "'" and current == "'" and index + 1 < length and text[index + 1] == "'":
+                    out.append(" ")
+                    out.append(" ")
+                    index += 2
+                    continue
+                out.append(" ")
+                index += 1
+                if current == quote:
+                    break
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _source_has_merge_key(text: str) -> bool:
+    """True when ``text`` uses a YAML merge key outside quotes and comments."""
+    masked = _mask_quotes_and_comments(text)
+    if re.search(r"(?m)^[ \t]*<<[ \t]*:", masked):
+        return True
+    if re.search(r"(?m)^[ \t]*\?[ \t]*<<[ \t]*$", masked):
+        return True
+    return re.search(r"\{[^{}\n]*<<[ \t]*:", masked) is not None
+
+
+def _plain_data(value: object, stack: set[int] | None = None) -> object:
+    """Copy loader data into plain containers.
+
+    Container identity is tracked on the current path so a recursive alias
+    (``metadata: &loop [*loop]``) is a rejection instead of a deep walk.
+    A shared anchor that is not a cycle is copied twice. Keys other than
+    strings, a ``<<`` key, and values that are not plain scalars are rejected.
+    """
+    if stack is None:
+        stack = set()
     if isinstance(value, dict):
-        return {key: _plain_data(item) for key, item in value.items()}
+        ident = id(value)
+        if ident in stack:
+            raise _YamlParseError(_YAML_REJECT) from None
+        stack.add(ident)
+        try:
+            copied: dict[str, object] = {}
+            for key, item in value.items():
+                if not isinstance(key, str) or key == "<<":
+                    raise _YamlParseError(_YAML_REJECT) from None
+                copied[key] = _plain_data(item, stack)
+            return copied
+        finally:
+            stack.discard(ident)
     if isinstance(value, list):
-        return [_plain_data(item) for item in value]
-    return value
+        ident = id(value)
+        if ident in stack:
+            raise _YamlParseError(_YAML_REJECT) from None
+        stack.add(ident)
+        try:
+            return [_plain_data(item, stack) for item in value]
+        finally:
+            stack.discard(ident)
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    raise _YamlParseError(_YAML_REJECT) from None
+
+
+def _guarded_load(load: Any) -> object:
+    """Run one YAML ``load`` and drop every warning and exception it produces.
+
+    ``warnings.catch_warnings(record=True)`` with ``simplefilter("always")``
+    records ruamel ``ReusedAnchorWarning``, any ``YAMLWarning`` subclass, and
+    every other warning. The recorded text is discarded. Exceptions, including
+    ``RecursionError``, are replaced with a fixed rejection and are not chained.
+    """
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            loaded = load()
+        except Exception:
+            raise _YamlParseError(_YAML_REJECT) from None
+    if caught:
+        raise _YamlParseError(_YAML_REJECT) from None
+    return loaded
 
 
 def _load_ruamel(module: Any, text: str) -> object:
@@ -614,79 +718,71 @@ def _load_ruamel(module: Any, text: str) -> object:
     ``typ="safe"`` without ``pure=True`` can select the libyaml loader, which
     keeps the last duplicate key. The pure constructor raises
     ``DuplicateKeyError`` when ``allow_duplicate_keys`` is false. ``None`` on
-    that flag only warns, so false is set explicitly.
+    that flag only warns, so false is set explicitly. The load itself sits
+    inside :func:`_guarded_load`.
     """
     yaml_cls = getattr(module, "YAML", None)
     if not callable(yaml_cls):
-        raise _YamlParseError("ruamel.yaml has no YAML")
+        raise _YamlParseError(_YAML_REJECT) from None
     try:
         loader = yaml_cls(typ="safe", pure=True)
     except TypeError:
         loader = yaml_cls(typ="safe")
+    except Exception:
+        raise _YamlParseError(_YAML_REJECT) from None
     try:
         loader.allow_duplicate_keys = False
     except Exception:
         pass
-    try:
-        return loader.load(text)
-    except Exception as exc:
-        raise _YamlParseError("ruamel.yaml rejected the document") from exc
+    return _guarded_load(lambda: loader.load(text))
 
 
 def _load_pyyaml(module: Any, text: str) -> object:
-    """Load with PyYAML's SafeLoader, rejecting duplicate keys after merges."""
-    constructor = module.constructor
+    """Load with PyYAML's SafeLoader, rejecting duplicate keys and merge keys.
+
+    A key tagged ``tag:yaml.org,2002:merge`` (an unquoted ``<<``) is rejected
+    before ``flatten_mapping`` can apply it. Duplicate keys are rejected after
+    that. The load sits inside :func:`_guarded_load`, so a parser mark never
+    leaves this function.
+    """
     mapping_node = module.nodes.MappingNode
-    constructor_error = constructor.ConstructorError
 
     class _RejectingSafeLoader(module.SafeLoader):
         def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
             if not isinstance(node, mapping_node):
-                raise constructor_error(
-                    None,
-                    None,
-                    f"expected a mapping node, but found {node.id}",
-                    node.start_mark,
-                )
+                raise _YamlParseError(_YAML_REJECT) from None
+            for key_node, _value_node in node.value:
+                if getattr(key_node, "tag", None) == _MERGE_TAG:
+                    raise _YamlParseError(_YAML_REJECT) from None
             self.flatten_mapping(node)
             mapping: dict[Any, Any] = {}
             for key_node, value_node in node.value:
                 key = self.construct_object(key_node, deep=deep)
                 try:
                     hash(key)
-                except TypeError as exc:
-                    raise constructor_error(
-                        "while constructing a mapping",
-                        node.start_mark,
-                        "found unhashable key",
-                        key_node.start_mark,
-                    ) from exc
+                except TypeError:
+                    raise _YamlParseError(_YAML_REJECT) from None
                 if key in mapping:
-                    raise constructor_error(
-                        "while constructing a mapping",
-                        node.start_mark,
-                        "found duplicate key",
-                        key_node.start_mark,
-                    )
+                    raise _YamlParseError(_YAML_REJECT) from None
                 mapping[key] = self.construct_object(value_node, deep=deep)
             return mapping
 
-    try:
-        return module.load(text, Loader=_RejectingSafeLoader)
-    except Exception as exc:
-        raise _YamlParseError("PyYAML rejected the document") from exc
+    return _guarded_load(lambda: module.load(text, Loader=_RejectingSafeLoader))
 
 
 def _load_document(data: bytes) -> object:
     """Parse ``data``. Prefer ruamel.yaml, then PyYAML.
 
     Raises ``_NoYamlParser`` when neither library imports, and
-    ``_YamlParseError`` when the text is not one document.
+    ``_YamlParseError`` when the text is not one safe document. A merge key in
+    the source is rejected before either loader runs, so both backends agree.
     """
     try:
         text = data.decode("utf-8")
-    except UnicodeError as exc:
-        raise _YamlParseError("config.yaml is not utf-8") from exc
+    except UnicodeError:
+        raise _YamlParseError(_YAML_REJECT) from None
+    if _source_has_merge_key(text):
+        raise _YamlParseError(_YAML_REJECT) from None
     ruamel_yaml = _import_optional("ruamel.yaml")
     if ruamel_yaml is not None:
         return _load_ruamel(ruamel_yaml, text)
@@ -697,15 +793,26 @@ def _load_document(data: bytes) -> object:
 
 
 def _parse_mapping(data: bytes) -> dict[Any, Any]:
-    """Return a mapping. An empty document is ``{}``."""
-    document = _load_document(data)
-    if document is None:
-        return {}
-    if not isinstance(document, dict):
-        raise _YamlParseError("config.yaml is not a mapping")
-    plain = _plain_data(document)
+    """Return a mapping. An empty document is ``{}``.
+
+    Cycles, unexpected types, parser warnings, and ``RecursionError`` become
+    the same content-free ``_YamlParseError``.
+    """
+    try:
+        document = _load_document(data)
+        if document is None:
+            return {}
+        if not isinstance(document, dict):
+            raise _YamlParseError(_YAML_REJECT) from None
+        plain = _plain_data(document)
+    except _NoYamlParser:
+        raise
+    except _YamlParseError:
+        raise
+    except Exception:
+        raise _YamlParseError(_YAML_REJECT) from None
     if not isinstance(plain, dict):
-        raise _YamlParseError("config.yaml is not a mapping")
+        raise _YamlParseError(_YAML_REJECT) from None
     return plain
 
 
@@ -735,32 +842,30 @@ def _safety_rejects(old: bytes, new: bytes, servers: list[dict[str, Any]], env: 
         previous = _parse_mapping(old)
         loaded = _parse_mapping(new)
         remainder = _parse_mapping(_without_region(old))
-    except (_NoYamlParser, _YamlParseError):
+        if loaded.get("mcp_servers") != _expected_mcp(servers, env):
+            return True
+        if _without_mcp(previous) != _without_mcp(loaded):
+            return True
+        return "mcp_servers" in remainder
+    except Exception:
         return True
-    if loaded.get("mcp_servers") != _expected_mcp(servers, env):
-        return True
-    if _without_mcp(previous) != _without_mcp(loaded):
-        return True
-    return "mcp_servers" in remainder
 
 
 def _removal_proven(before: bytes, after: bytes) -> bool:
     """True when ``off`` may delete the marked region.
 
-    No YAML library means the markers alone are the proof. A library must
-    parse both sides, see no ``mcp_servers`` afterwards, and see every other
-    top-level key unchanged.
+    A YAML library must parse both sides with duplicate keys rejected, see no
+    ``mcp_servers`` afterwards, and see every other top-level key unchanged.
+    No library, a warning, a cycle, or any other failure is not proof.
     """
     try:
         parsed_before = _parse_mapping(before)
         parsed_after = _parse_mapping(after)
-    except _NoYamlParser:
-        return True
-    except _YamlParseError:
+        if "mcp_servers" in parsed_after:
+            return False
+        return _without_mcp(parsed_before) == parsed_after
+    except Exception:
         return False
-    if "mcp_servers" in parsed_after:
-        return False
-    return _without_mcp(parsed_before) == parsed_after
 
 
 def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -916,7 +1021,10 @@ def _apply_off(path: Path) -> int:
         listed = os.lstat(path)
     except OSError as exc:
         return _off_warn_unchanged(exc.strerror or "os error")
-    if stat.S_ISLNK(listed.st_mode) or not stat.S_ISREG(listed.st_mode):
+    if stat.S_ISLNK(listed.st_mode):
+        _stderr("[hermes-research-mcp] warning: config.yaml is a symlink; research MCP not applied")
+        return _off_done(ambiguous=False, removed=False)
+    if not stat.S_ISREG(listed.st_mode):
         return _off_done(ambiguous=False, removed=False)
     try:
         data, info = _read_regular(path)
@@ -930,10 +1038,11 @@ def _apply_off(path: Path) -> int:
         return _off_done(ambiguous=False, removed=False)
     new = _join_outside(lines, region, None)
     if not _removal_proven(data, new):
-        _stderr(
-            "[hermes-research-mcp] warning: managed block did not parse as a removable region; "
-            "config.yaml left unchanged"
-        )
+        if _yaml_parser_available():
+            detail = _YAML_REJECT
+        else:
+            detail = "no YAML parser available"
+        _stderr(f"[hermes-research-mcp] warning: {detail}; config.yaml left unchanged")
         return _off_done(ambiguous=False, removed=False)
     try:
         _commit(path, data, new, info)
@@ -953,7 +1062,7 @@ def _apply_on(path: Path, definition_path: Path, header_env: Mapping[str, str]) 
             return _refuse("config.yaml is missing")
         return _refuse("config.yaml is unreadable")
     if stat.S_ISLNK(listed.st_mode):
-        return _refuse("config.yaml is a symlink")
+        return _refuse("config.yaml is a symlink; research MCP not applied")
     if not stat.S_ISREG(listed.st_mode):
         return _refuse("config.yaml is unreadable")
     try:
@@ -985,7 +1094,7 @@ def _apply_on(path: Path, definition_path: Path, header_env: Mapping[str, str]) 
     if not _yaml_parser_available():
         return _refuse("no YAML parser available (ruamel.yaml / PyYAML); research MCP not applied")
     if _safety_rejects(data, new, servers, header_env):
-        return _refuse("rendered config failed the YAML safety check")
+        return _refuse(_YAML_REJECT)
     try:
         _commit(path, data, new, info)
     except _DurabilityError as exc:

@@ -14,40 +14,67 @@ CONFIG_HELPER="${HERMES_CONFIG_HELPER:-/opt/jarvise/hermes_config_toolsets.py}"
 CONFIG_IS_LINK=0
 
 # Research MCP is the last writer of config.yaml before each exit after the
-# file exists and is not a symlink, except a Stage A validator rejection
-# (that exit does not rewrite) and a missing vendor PIN (that exit is earlier).
-# `hermes plugins enable` may rewrite the file, so the helper runs again after
-# that command and on the already-enabled exit. The interpreter is the image
-# venv python when /opt/hermes/.venv/bin/python is executable (ruamel.yaml
-# lives there), otherwise python3. HERMES_RESEARCH_MCP_PYTHON overrides it.
-# A missing helper is an old image with this newer bind-mounted init script:
-# warn and continue. The block then stays in place until a helper that
-# understands the markers runs. A non-zero helper (mode on, layout refused)
-# refuses start. A symlink config.yaml is not passed to the helper.
+# file exists, except a Stage A validator rejection (that exit does not
+# rewrite) and a missing vendor PIN (that exit is earlier). `hermes plugins
+# enable` may rewrite the file, so the helper runs again after that command
+# and on the already-enabled exit. The interpreter is HERMES_RESEARCH_MCP_PYTHON
+# when that path is an executable file, otherwise /opt/hermes/.venv/bin/python
+# when that file is executable (ruamel.yaml lives there), otherwise python3.
+# A missing or non-executable override warns and falls back. If no interpreter
+# can be launched, warn and continue: the block is not applied. A missing
+# helper warns and continues. A helper that runs and exits non-zero refuses
+# start. A symlink is never seeded, never chowned, and never rewritten. A
+# symlink with a target is still passed to the Stage A helper in --check
+# mode, and the research helper still runs (off warns, on refuses).
 research_python() {
-  if [ -n "${HERMES_RESEARCH_MCP_PYTHON:-}" ]; then
-    printf '%s\n' "${HERMES_RESEARCH_MCP_PYTHON}"
-    return 0
+  override="${HERMES_RESEARCH_MCP_PYTHON:-}"
+  if [ -n "${override}" ]; then
+    if [ -f "${override}" ] && [ -x "${override}" ]; then
+      printf '%s\n' "${override}"
+      return 0
+    fi
+    echo "[hermes-init] warning: HERMES_RESEARCH_MCP_PYTHON is missing or not executable; falling back" >&2
   fi
-  if [ -x /opt/hermes/.venv/bin/python ]; then
+  if [ -f /opt/hermes/.venv/bin/python ] && [ -x /opt/hermes/.venv/bin/python ]; then
     printf '%s\n' /opt/hermes/.venv/bin/python
     return 0
   fi
-  printf '%s\n' python3
+  if command -v python3 >/dev/null 2>&1; then
+    resolved=$(command -v python3)
+    if [ -n "${resolved}" ] && [ -f "${resolved}" ] && [ -x "${resolved}" ]; then
+      printf '%s\n' "${resolved}"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+research_not_launched() {
+  echo "[hermes-init] warning: research mcp helper could not be launched; research MCP block was not applied" >&2
+  folded=$(printf '%s' "${HERMES_RESEARCH_MCP:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+  if [ "${folded}" = "on" ]; then
+    echo "[hermes-init] warning: HERMES_RESEARCH_MCP=on and the research MCP block was not applied" >&2
+  fi
 }
 
 apply_research_mcp() {
-  if [ "${CONFIG_IS_LINK}" -eq 1 ]; then
-    return 0
-  fi
   research_helper="${HERMES_RESEARCH_MCP_HELPER:-/opt/jarvise/hermes_research_mcp.py}"
   if [ ! -f "${research_helper}" ]; then
     echo "[hermes-init] warning: research mcp helper missing at ${research_helper}; skipping" >&2
     return 0
   fi
   export HERMES_HOME
-  interpreter="$(research_python)"
-  if ! "${interpreter}" "${research_helper}"; then
+  if ! interpreter="$(research_python)"; then
+    research_not_launched
+    return 0
+  fi
+  research_rc=0
+  "${interpreter}" "${research_helper}" || research_rc=$?
+  if [ "${research_rc}" -eq 126 ] || [ "${research_rc}" -eq 127 ]; then
+    research_not_launched
+    return 0
+  fi
+  if [ "${research_rc}" -ne 0 ]; then
     echo "[hermes-init] research mcp helper failed; refusing start" >&2
     exit 1
   fi
@@ -118,6 +145,19 @@ elif [ "${CONFIG_IS_LINK}" -eq 0 ]; then
   if ! python3 "${CONFIG_HELPER}" "${HERMES_HOME}/config.yaml"; then
     exit 1
   fi
+elif [ -e "${HERMES_HOME}/config.yaml" ]; then
+  # Symlink with a target. Hermes will read through the link. Validate that
+  # text in check-only mode. Do not seed, chown, or rewrite through the link.
+  if [ ! -f "${CONFIG_HELPER}" ]; then
+    echo "[hermes-init] missing config helper at ${CONFIG_HELPER}" >&2
+    exit 1
+  fi
+  export HERMES_HOME
+  if ! python3 "${CONFIG_HELPER}" --check "${HERMES_HOME}/config.yaml"; then
+    exit 1
+  fi
+else
+  echo "[hermes-init] warning: config.yaml is a dangling symlink" >&2
 fi
 
 mkdir -p "${HERMES_HOME}/installs"
@@ -135,10 +175,12 @@ run_as_hermes() {
 }
 
 # Ensure hermes owns the plugin tree before probes (writable-home enable path).
+# -h does not dereference. Re-check -L immediately before config.yaml: a
+# regular file can be replaced by a symlink between the earlier check and here.
 if [ "$(id -u)" = 0 ] && id hermes >/dev/null 2>&1; then
-  chown -R hermes:hermes "${HERMES_HOME}/plugins" "${HERMES_HOME}/installs" 2>/dev/null || true
-  if [ "${CONFIG_IS_LINK}" -eq 0 ]; then
-    chown hermes:hermes "${HERMES_HOME}/config.yaml" 2>/dev/null || true
+  chown -h -R hermes:hermes "${HERMES_HOME}/plugins" "${HERMES_HOME}/installs" 2>/dev/null || true
+  if [ ! -L "${HERMES_HOME}/config.yaml" ]; then
+    chown -h hermes:hermes "${HERMES_HOME}/config.yaml" 2>/dev/null || true
   fi
 fi
 
@@ -157,10 +199,9 @@ if ! run_as_hermes hermes plugins enable mcp-serve --no-allow-tool-override </de
   exit 1
 fi
 if [ "$(id -u)" = 0 ] && id hermes >/dev/null 2>&1; then
-  if [ "${CONFIG_IS_LINK}" -eq 1 ]; then
-    chown -R hermes:hermes "${HERMES_HOME}/plugins" "${HERMES_HOME}/installs" 2>/dev/null || true
-  else
-    chown -R hermes:hermes "${HERMES_HOME}/plugins" "${HERMES_HOME}/installs" "${HERMES_HOME}/config.yaml" 2>/dev/null || true
+  chown -h -R hermes:hermes "${HERMES_HOME}/plugins" "${HERMES_HOME}/installs" 2>/dev/null || true
+  if [ ! -L "${HERMES_HOME}/config.yaml" ]; then
+    chown -h hermes:hermes "${HERMES_HOME}/config.yaml" 2>/dev/null || true
   fi
 fi
 if ! run_as_hermes hermes mcp-serve --help >/dev/null 2>&1; then
