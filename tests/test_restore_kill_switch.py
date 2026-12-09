@@ -410,15 +410,15 @@ def test_writers_start_only_after_every_requested_restore(tmp_path: Path) -> Non
     _need_tools()
     root, backup, env = _setup(tmp_path)
     stage = tmp_path / "stage"
-    note = stage / "data" / "openclaw" / "note.txt"
+    note = stage / "data" / "hermes" / "digests" / "note.txt"
     note.parent.mkdir(parents=True)
     note.write_text("ok", encoding="utf-8")
     subprocess.run(
-        ["tar", "czf", str(backup / "openclaw.tgz"), "-C", str(stage), "data/openclaw/note.txt"],
+        ["tar", "czf", str(backup / "hermes-digests.tgz"), "-C", str(stage), "data/hermes/digests/note.txt"],
         check=True,
     )
-    _seal(backup, "jarvise.db.gz", "redis.tgz", "qdrant.tgz", "openclaw.tgz")
-    out = _run(backup, env, "--sqlite", "--redis", "--qdrant", "--openclaw")
+    _seal(backup, "jarvise.db.gz", "redis.tgz", "qdrant.tgz", "hermes-digests.tgz")
+    out = _run(backup, env, "--sqlite", "--redis", "--qdrant", "--hermes-digests")
     assert out.returncode == 0, out.stderr
     calls = _calls(env)
     order = [
@@ -430,19 +430,20 @@ def test_writers_start_only_after_every_requested_restore(tmp_path: Path) -> Non
         "stop qdrant",
         "qdrant.tgz",
         "start qdrant",
-        "stop openclaw",
-        "start openclaw",
         "redis-cli SET jarvise:kill_switch 1",
         "start jobs web n8n",
     ]
     indexes = [_index(calls, needle) for needle in order]
     assert indexes == sorted(indexes)
-    assert (root / "data" / "openclaw" / "note.txt").read_text(encoding="utf-8") == "ok"
+    assert not any("openclaw" in call for call in calls)
+    assert (root / "data" / "hermes" / "digests" / "note.txt").read_text(encoding="utf-8") == "ok"
     assert (Path(env["FAKE_STATE"]) / "key_jarvise_kill_switch").read_text(encoding="utf-8") == "1"
 
 
-def test_corrupt_openclaw_archive_refuses_before_stop(tmp_path: Path) -> None:
-    _assert_archive_refused(tmp_path, gzip.compress(b"not a tar"), "openclaw.tgz", "--sqlite", "--openclaw")
+def test_corrupt_hermes_archive_refuses_before_stop(tmp_path: Path) -> None:
+    _assert_archive_refused(
+        tmp_path, gzip.compress(b"not a tar"), "hermes-digests.tgz", "--sqlite", "--hermes-digests"
+    )
 
 
 @pytest.mark.parametrize(
@@ -461,7 +462,7 @@ def test_gzip_junk_archive_refuses_before_stop(tmp_path: Path, flags: tuple[str,
     [
         (("--redis",), "redis.tgz"),
         (("--qdrant",), "qdrant.tgz"),
-        (("--sqlite", "--openclaw"), "openclaw.tgz"),
+        (("--sqlite", "--hermes-digests"), "hermes-digests.tgz"),
     ],
 )
 def test_truncated_archive_refuses_before_stop(tmp_path: Path, flags: tuple[str, ...], name: str) -> None:
@@ -471,7 +472,7 @@ def test_truncated_archive_refuses_before_stop(tmp_path: Path, flags: tuple[str,
     _assert_archive_refused(tmp_path, raw[: len(raw) // 2], name, *flags)
 
 
-def test_empty_openclaw_archive_refuses_before_stop(tmp_path: Path) -> None:
+def test_empty_hermes_archive_refuses_before_stop(tmp_path: Path) -> None:
     # backup.sh never writes a zero-member tar. `.` from `tar -C dir .` is a member;
     # GNU tar's empty file list is a valid tar with no members and is refused.
     _need_tools()
@@ -479,17 +480,75 @@ def test_empty_openclaw_archive_refuses_before_stop(tmp_path: Path) -> None:
     subprocess.run(["tar", "czf", str(empty), "-T", os.devnull], check=True)
     listed = subprocess.run(["tar", "tzf", str(empty)], check=True, capture_output=True)
     assert listed.stdout == b""
-    _assert_archive_refused(tmp_path, empty.read_bytes(), "openclaw.tgz", "--sqlite", "--openclaw")
+    _assert_archive_refused(
+        tmp_path, empty.read_bytes(), "hermes-digests.tgz", "--sqlite", "--hermes-digests"
+    )
 
 
-def test_valid_openclaw_archive_restores(tmp_path: Path) -> None:
+def test_valid_hermes_archive_restores_without_starting_a_container(tmp_path: Path) -> None:
     _need_tools()
     root, backup, env = _setup(tmp_path)
     scratch = _bind_scratch(tmp_path, env)
     stage = tmp_path / "stage"
-    note = stage / "data" / "openclaw" / "note.txt"
+    note = stage / "data" / "hermes" / "digests" / "note.txt"
     note.parent.mkdir(parents=True)
     note.write_text("kept", encoding="utf-8")
+    subprocess.run(
+        ["tar", "czf", str(backup / "hermes-digests.tgz"), "-C", str(stage), "data/hermes/digests/note.txt"],
+        check=True,
+    )
+    _seal(backup, "jarvise.db.gz", "redis.tgz", "qdrant.tgz", "hermes-digests.tgz")
+    out = _run(backup, env, "--hermes-digests")
+    assert out.returncode == 0, out.stderr
+    assert "not a valid tar archive" not in out.stderr
+    assert (root / "data" / "hermes" / "digests" / "note.txt").read_text(encoding="utf-8") == "kept"
+    assert not any("openclaw" in call or " stop " in call or " start " in call for call in _calls(env))
+    assert list(scratch.iterdir()) == []
+
+
+def test_all_does_not_require_openclaw_tgz(tmp_path: Path) -> None:
+    _need_tools()
+    root, backup, env = _setup(tmp_path)
+    stage = tmp_path / "stage"
+    note = stage / "data" / "hermes" / "adapter" / "state.json"
+    note.parent.mkdir(parents=True)
+    note.write_text("{}", encoding="utf-8")
+    subprocess.run(
+        [
+            "tar",
+            "czf",
+            str(backup / "hermes-digests.tgz"),
+            "-C",
+            str(stage),
+            "data/hermes/adapter/state.json",
+        ],
+        check=True,
+    )
+    assert not (backup / "openclaw.tgz").exists()
+    _seal(backup, "jarvise.db.gz", "redis.tgz", "qdrant.tgz", "hermes-digests.tgz")
+    out = _run(backup, env, "--all")
+    assert out.returncode == 0, out.stderr
+    assert (root / "data" / "hermes" / "adapter" / "state.json").read_text(encoding="utf-8") == "{}"
+    assert not any("openclaw" in call for call in _calls(env))
+    assert (Path(env["FAKE_STATE"]) / "key_jarvise_kill_switch").read_text(encoding="utf-8") == "1"
+
+
+def test_all_refuses_when_hermes_archive_missing(tmp_path: Path) -> None:
+    _need_tools()
+    _root, backup, env = _setup(tmp_path)
+    out = _run(backup, env, "--all")
+    assert out.returncode == 2
+    assert "hermes-digests.tgz" in out.stderr
+    assert not _calls(env)
+
+
+def test_legacy_openclaw_restore_is_files_only(tmp_path: Path) -> None:
+    _need_tools()
+    root, backup, env = _setup(tmp_path)
+    stage = tmp_path / "stage"
+    note = stage / "data" / "openclaw" / "note.txt"
+    note.parent.mkdir(parents=True)
+    note.write_text("legacy", encoding="utf-8")
     subprocess.run(
         ["tar", "czf", str(backup / "openclaw.tgz"), "-C", str(stage), "data/openclaw/note.txt"],
         check=True,
@@ -497,9 +556,11 @@ def test_valid_openclaw_archive_restores(tmp_path: Path) -> None:
     _seal(backup, "jarvise.db.gz", "redis.tgz", "qdrant.tgz", "openclaw.tgz")
     out = _run(backup, env, "--openclaw")
     assert out.returncode == 0, out.stderr
-    assert "not a valid tar archive" not in out.stderr
-    assert (root / "data" / "openclaw" / "note.txt").read_text(encoding="utf-8") == "kept"
-    assert list(scratch.iterdir()) == []
+    assert (root / "data" / "openclaw" / "note.txt").read_text(encoding="utf-8") == "legacy"
+    calls = _calls(env)
+    assert calls == []
+    assert "start openclaw" not in out.stdout
+    assert "stop openclaw" not in out.stdout
 
 
 def test_redis_dot_member_archive_is_accepted(tmp_path: Path) -> None:

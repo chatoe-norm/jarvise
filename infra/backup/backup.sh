@@ -1,12 +1,12 @@
 #!/bin/bash
-# Nightly Jarvise backup: SQLite (online .backup), Qdrant volume, Redis AOF, OpenClaw notes.
+# Nightly Jarvise backup: SQLite (online .backup), Qdrant volume, Redis AOF, Hermes digests.
 # Run as root on the VPS (cron). Never touches co-tenant stacks (T4Trip) or prunes Docker volumes.
 #
 # Usage: infra/backup/backup.sh [--dest DIR] [--keep N] [--no-offbox]
 # Env (from /opt/jarvise/.env when present):
 #   JARVISE_BACKUP_DEST   off-box mirror. The copy is `rsync -a --delete` of backups/
 #                         onto this path, so anything at the destination that is not
-#                         in backups/ is deleted. Store a cutover or OpenClaw archive
+#                         in backups/ is deleted. Store a cutover archive
 #                         outside backups/ and outside this mirror. Raising
 #                         JARVISE_BACKUP_KEEP does not protect a copy inside the mirror.
 #   JARVISE_BACKUP_KEEP   local days to keep (default 14)
@@ -84,13 +84,21 @@ sleep 2
 docker run --rm -v "$REDIS_VOL":/data:ro -v "$OUT":/backup alpine \
   tar czf /backup/redis.tgz -C /data .
 
-# 4. OpenClaw state (agents, sessions, exports, config) + doctrine extracts. Installed plugin
-#    trees, caches, and logs are re-created by the image/update path and are excluded.
-log "openclaw state + sources → openclaw.tgz / sources.tgz"
-tar czf "$OUT/openclaw.tgz" -C "$ROOT" \
-  --exclude='data/openclaw/extensions' --exclude='data/openclaw/py-mcp' \
-  --exclude='data/openclaw/cache' --exclude='data/openclaw/logs' \
-  --exclude='*/node_modules' data/openclaw 2>/dev/null || true
+# 4. Hermes digest files and adapter state. Not the gateway tree and not any .env
+#    (gateway secrets live in data/hermes/gateway, which is excluded).
+log "hermes digests + adapter state + sources → hermes-digests.tgz / sources.tgz"
+hermes_paths=()
+[[ -e "$ROOT/data/hermes/digests" ]] && hermes_paths+=(data/hermes/digests)
+[[ -e "$ROOT/data/hermes/adapter" ]] && hermes_paths+=(data/hermes/adapter)
+if [[ ${#hermes_paths[@]} -gt 0 ]]; then
+  tar czf "$OUT/hermes-digests.tgz" -C "$ROOT" \
+    --exclude='data/hermes/gateway' \
+    --exclude='data/hermes/gateway/.env' \
+    --exclude='*.env' \
+    "${hermes_paths[@]}"
+else
+  log "no hermes digest or adapter dir (hermes-digests.tgz skipped)"
+fi
 tar czf "$OUT/sources.tgz" -C "$ROOT" data/analytics/sources 2>/dev/null || true
 
 # 5. Manifest + checksums.

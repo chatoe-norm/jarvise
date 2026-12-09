@@ -4,16 +4,18 @@
 # Usage:
 #   infra/backup/restore.sh --from /opt/jarvise/backups/2026-10-03 --verify          # checksums + sqlite integrity only
 #   infra/backup/restore.sh --from /opt/jarvise/backups/2026-10-03 --sqlite           # restore jarvise.db (stack stopped)
-#   infra/backup/restore.sh --from DIR --sqlite --qdrant --redis --openclaw           # full restore
+#   infra/backup/restore.sh --from DIR --sqlite --qdrant --redis --hermes-digests    # full restore
+#   infra/backup/restore.sh --from DIR --openclaw                                    # legacy files only
 #
 # Restores stop the affected services, replace data, and start them again. Nothing is
 # deleted until every requested archive exists, is listed in SHA256SUMS, passes
 # sha256sum --strict, and each requested tarball extracts as a tar with at least one
 # member. Gzip that is not a tar, a truncated tar, and a zero-member tar are refused
-# before any writer stops. backup.sh stores `.` (Redis, Qdrant) or `data/openclaw`.
+# before any writer stops. backup.sh stores `.` (Redis, Qdrant) or
+# `data/hermes/digests` plus `data/hermes/adapter`.
 #
 # A SQLite or Redis restore stops the writers (jobs, web, n8n) first, restores every
-# requested component (sqlite, redis, qdrant, openclaw), engages the kill switch in Redis
+# requested component (sqlite, redis, qdrant, hermes-digests), engages the kill switch in Redis
 # and checks it, and only then starts the writers again. The switch stays engaged until
 # the owner clears it on Ops after a written review. If it cannot be engaged, or a later
 # component fails, the writers stay stopped and stderr says not to start them until
@@ -28,7 +30,7 @@ COMPOSE=(docker compose -f "$ROOT/docker-compose.yml" -f "$ROOT/docker-compose.p
 KILL_KEY="jarvise:kill_switch"
 KILL_REASON_KEY="jarvise:kill_switch:reason"
 WRITERS=(jobs web n8n)
-FROM=""; VERIFY=0; DO_SQLITE=0; DO_QDRANT=0; DO_REDIS=0; DO_OPENCLAW=0
+FROM=""; VERIFY=0; DO_SQLITE=0; DO_QDRANT=0; DO_REDIS=0; DO_HERMES=0; DO_OPENCLAW=0
 WRITERS_STOPPED=0
 # Never inherit TMP or TAR_TMP from the caller: cleanup deletes them (as root on the VPS).
 TMP=""
@@ -61,8 +63,10 @@ while [[ $# -gt 0 ]]; do
     --sqlite) DO_SQLITE=1; shift ;;
     --qdrant) DO_QDRANT=1; shift ;;
     --redis) DO_REDIS=1; shift ;;
+    --hermes-digests) DO_HERMES=1; shift ;;
+    # Legacy: extract openclaw.tgz only. Never starts or stops a container.
     --openclaw) DO_OPENCLAW=1; shift ;;
-    --all) DO_SQLITE=1; DO_QDRANT=1; DO_REDIS=1; DO_OPENCLAW=1; shift ;;
+    --all) DO_SQLITE=1; DO_QDRANT=1; DO_REDIS=1; DO_HERMES=1; shift ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -138,6 +142,7 @@ require_requested_archives() {
   [[ "$DO_SQLITE" -eq 1 ]] && names+=(jarvise.db.gz)
   [[ "$DO_REDIS" -eq 1 ]] && names+=(redis.tgz)
   [[ "$DO_QDRANT" -eq 1 ]] && names+=(qdrant.tgz)
+  [[ "$DO_HERMES" -eq 1 ]] && names+=(hermes-digests.tgz)
   [[ "$DO_OPENCLAW" -eq 1 ]] && names+=(openclaw.tgz)
   [[ ${#names[@]} -eq 0 ]] && return 0
   [[ -f "$FROM/SHA256SUMS" ]] || die "missing SHA256SUMS in $FROM"
@@ -231,6 +236,7 @@ require_requested_tars() {
   local -a names=()
   [[ "$DO_REDIS" -eq 1 ]] && names+=(redis.tgz)
   [[ "$DO_QDRANT" -eq 1 ]] && names+=(qdrant.tgz)
+  [[ "$DO_HERMES" -eq 1 ]] && names+=(hermes-digests.tgz)
   [[ "$DO_OPENCLAW" -eq 1 ]] && names+=(openclaw.tgz)
   [[ ${#names[@]} -eq 0 ]] && return 0
   for name in "${names[@]}"; do
@@ -321,7 +327,7 @@ log "verifying checksums in $FROM"
 require_requested_archives
 if ! ( cd "$FROM" && sha256sum --strict -c SHA256SUMS ); then
   # --verify with no component flags keeps sha256sum's own failure status.
-  if [[ $((DO_SQLITE + DO_QDRANT + DO_REDIS + DO_OPENCLAW)) -eq 0 ]]; then
+  if [[ $((DO_SQLITE + DO_QDRANT + DO_REDIS + DO_HERMES + DO_OPENCLAW)) -eq 0 ]]; then
     exit 1
   fi
   die "checksum verification failed in $FROM"
@@ -344,7 +350,7 @@ if [[ -f "$FROM/qdrant.tgz" ]]; then
   log "qdrant archive entries: $(tar tzf "$FROM/qdrant.tgz" | wc -l)"
 fi
 cat "$FROM/MANIFEST" 2>/dev/null || true
-[[ "$VERIFY" -eq 1 && $((DO_SQLITE+DO_QDRANT+DO_REDIS+DO_OPENCLAW)) -eq 0 ]] && { log "verify only — done"; exit 0; }
+[[ "$VERIFY" -eq 1 && $((DO_SQLITE+DO_QDRANT+DO_REDIS+DO_HERMES+DO_OPENCLAW)) -eq 0 ]] && { log "verify only — done"; exit 0; }
 
 SAFETY=$((DO_SQLITE+DO_REDIS))
 if [[ "$SAFETY" -gt 0 ]] && live_trading_on; then
@@ -404,11 +410,14 @@ if [[ "$DO_QDRANT" -eq 1 ]]; then
   "${COMPOSE[@]}" start qdrant >/dev/null
 fi
 
+if [[ "$DO_HERMES" -eq 1 ]]; then
+  log "restoring hermes digests and adapter state (no gateway secrets)"
+  tar xzf "$FROM/hermes-digests.tgz" -C "$ROOT"
+fi
+
 if [[ "$DO_OPENCLAW" -eq 1 ]]; then
-  log "restoring openclaw notes"
-  "${COMPOSE[@]}" stop openclaw >/dev/null
+  log "restoring legacy openclaw files only; not starting a container"
   tar xzf "$FROM/openclaw.tgz" -C "$ROOT"
-  "${COMPOSE[@]}" start openclaw >/dev/null
 fi
 
 if [[ "$SAFETY" -gt 0 ]]; then
