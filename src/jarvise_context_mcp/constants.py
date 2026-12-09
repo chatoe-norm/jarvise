@@ -22,6 +22,16 @@ INTERVAL_MS: dict[str, int] = {
     "1d": 86_400_000,
 }
 STALE_AFTER_MS = 45 * 60 * 1000
+# Envelope stale is also true when the row's own as_of is older than these.
+# Market rows use MARKET_STALE_MULTIPLIER times that timeframe's interval.
+# Derivatives: 2x the 8h funding interval. Macro: 2x a daily print.
+# Digests: 36h from UTC midnight of the row date (one missed 12h slot plus slack).
+MARKET_STALE_MULTIPLIER = 2
+DERIVATIVES_STALE_AFTER_MS = 16 * 60 * 60 * 1000
+MACRO_STALE_AFTER_MS = 48 * 60 * 60 * 1000
+DIGEST_STALE_AFTER_MS = 36 * 60 * 60 * 1000
+MAX_DIGEST_FILES = 8
+MAX_DIGEST_BYTES = 256 * 1024
 # Same defaults as jarvise_risk.market_safety. This package does not import it.
 SAFETY_MAX_SPREAD_BPS = 50.0
 SAFETY_MIN_DEPTH_USD = 25_000.0

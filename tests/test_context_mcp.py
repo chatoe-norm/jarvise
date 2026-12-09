@@ -5,10 +5,13 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -18,6 +21,8 @@ from jarvise.context_snapshot import write_context_snapshot
 from jarvise_context_mcp.constants import (
     DOCTRINE_ENV,
     MAX_CHARS,
+    MAX_DIGEST_BYTES,
+    MAX_DIGEST_FILES,
     MAX_DIGESTS,
     MAX_K,
     TOOL_NAMES,
@@ -25,14 +30,14 @@ from jarvise_context_mcp.constants import (
 )
 from jarvise_context_mcp.guard import RateLimiter, audit, compact
 from jarvise_context_mcp.queries import ContextTools
-from jarvise_context_mcp.server import build_app, build_mcp, doctrine_enabled
+from jarvise_context_mcp.server import BearerGate, build_app, build_mcp, doctrine_enabled
 from jarvise_context_mcp.snapshot_store import SnapshotStore
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "src" / "jarvise_context_mcp"
 
 
-def _seed(tmp_path: Path, *, age_ms: int = 0) -> Path:
+def _seed(tmp_path: Path, *, age_ms: int = 0, row_age_ms: int = 0) -> Path:
     tmp_path.mkdir(parents=True, exist_ok=True)
     src = tmp_path / "live.db"
     conn = sqlite3.connect(src)
@@ -64,7 +69,8 @@ def _seed(tmp_path: Path, *, age_ms: int = 0) -> Path:
         CREATE TABLE paper_orders (id TEXT, qty REAL);
         """
     )
-    stamp = 1_700_000_000_000
+    now = int(time.time() * 1000) - age_ms
+    stamp = now - row_age_ms
     symbols = [f"S{i:02d}USDT" for i in range(25)]
     symbols[0] = "BTCUSDT"
     for symbol in symbols:
@@ -90,7 +96,6 @@ def _seed(tmp_path: Path, *, age_ms: int = 0) -> Path:
     conn.commit()
     conn.close()
     dest = tmp_path / "snap"
-    now = int(time.time() * 1000) - age_ms
     result = write_context_snapshot(source=src, dest_dir=dest, now_ms=now)
     assert result["ok"] is True
     return dest / "context.db"
@@ -324,23 +329,210 @@ def test_missing_and_wrong_token_are_401(monkeypatch: pytest.MonkeyPatch) -> Non
         assert refused.status_code == 401
 
 
-def test_snapshot_reopens_when_mtime_changes(tmp_path: Path) -> None:
+def test_a_new_read_sees_a_replaced_snapshot(tmp_path: Path) -> None:
     db = _seed(tmp_path / "one")
     store = SnapshotStore(db)
     first = store.snapshot_ts_ms()
     assert first is not None
     time.sleep(0.01)
     src = tmp_path / "one" / "live.db"
-    # The seed database is still there. Write a newer snapshot over the same file.
     write_context_snapshot(source=src, dest_dir=db.parent, now_ms=int(first) + 5_000)
     second = store.snapshot_ts_ms()
     assert second == int(first) + 5_000
     conn = store.connection()
     assert conn is not None
-    with pytest.raises(sqlite3.OperationalError):
-        conn.execute("UPDATE context_meta SET value='x'")
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("UPDATE context_meta SET value='x'")
+    finally:
+        conn.close()
+
+
+def test_snapshot_reads_do_not_share_a_connection(tmp_path: Path) -> None:
+    store = SnapshotStore(_seed(tmp_path))
+    barrier = threading.Barrier(4)
+    found: list[int] = []
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        conn: sqlite3.Connection | None = None
+        try:
+            barrier.wait(timeout=5)
+            conn = store.connection()
+            assert conn is not None
+            conn.execute("SELECT value FROM context_meta").fetchone()
+            found.append(id(conn))
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            if conn is not None:
+                conn.close()
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert errors == []
+    assert len(set(found)) == 4
 
 
 def test_audit_line_is_compact_json() -> None:
     payload = {"schema_version": "v1", "rows": [{"symbol": "BTCUSDT"}]}
     assert compact(payload) == json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+
+
+_HOUR_MS = 3_600_000
+
+
+def test_stale_follows_the_row_clock_when_the_snapshot_is_fresh(tmp_path: Path) -> None:
+    fresh = _tools(_seed(tmp_path / "fresh"), tmp_path / "d0")
+    assert fresh.store.stale() is False
+    assert fresh.macro_context()["stale"] is False
+    assert fresh.market_snapshot("BTCUSDT", "4h")["stale"] is False
+
+    old_market = _tools(_seed(tmp_path / "market", row_age_ms=13 * _HOUR_MS), tmp_path / "d1")
+    assert old_market.store.stale() is False
+    market = old_market.market_snapshot("BTCUSDT", "4h")
+    assert market["stale"] is True
+    assert market["snapshot_ts"]
+
+    mixed = _tools(_seed(tmp_path / "mix", row_age_ms=17 * _HOUR_MS), tmp_path / "d2")
+    assert mixed.store.stale() is False
+    assert mixed.derivatives_context("BTCUSDT")["stale"] is True
+    assert mixed.macro_context()["stale"] is False
+
+    old_macro = _tools(_seed(tmp_path / "macro", row_age_ms=49 * _HOUR_MS), tmp_path / "d3")
+    assert old_macro.store.stale() is False
+    assert old_macro.macro_context()["stale"] is True
+
+
+def test_recent_digests_skip_links_and_read_only_the_newest_files(tmp_path: Path) -> None:
+    digest = tmp_path / "digests"
+    digest.mkdir()
+    base = time.time()
+    secret = tmp_path / "secret.md"
+    secret.write_text("1. **Secret link** — 2026-12-09\nhttps://example.com/s\n", encoding="utf-8")
+    link = digest / "link.md"
+    link.symlink_to(secret)
+    (digest / "dir.md").mkdir()
+    for day in range(MAX_DIGEST_FILES):
+        path = digest / f"2026-02-{day + 1:02d}-note.md"
+        path.write_text("# no items\n", encoding="utf-8")
+        os.utime(path, (base + day + 1, base + day + 1))
+    old = digest / "2026-01-01-old.md"
+    old.write_text("1. **Ancient** — 2000-01-01\nhttps://example.com/old\n", encoding="utf-8")
+    os.utime(old, (base, base))
+    found = _tools(_seed(tmp_path / "db"), digest).recent_digests(n=6)
+    blob = compact(found)
+    assert found["rows"] == []
+    assert "Ancient" not in blob
+    assert "Secret link" not in blob
+
+
+def test_recent_digests_stop_at_the_byte_cap(tmp_path: Path) -> None:
+    digest = tmp_path / "digests"
+    digest.mkdir()
+    visible = "1. **Visible title** — 2026-12-09\nhttps://example.com/v\n"
+    hidden = "1. **Hidden title** — 2026-12-08\nhttps://example.com/h\n"
+    blob = visible.encode() + (b"x" * MAX_DIGEST_BYTES) + hidden.encode()
+    (digest / "2026-12-09-big.md").write_bytes(blob)
+    titles = [row["title"] for row in _tools(_seed(tmp_path / "db"), digest).recent_digests(n=6)["rows"]]
+    assert titles == ["Visible title"]
+
+
+def test_digest_stale_follows_the_item_date(tmp_path: Path) -> None:
+    today = datetime.now(UTC).strftime("%Y-%m-%d")
+    fresh_dir = tmp_path / "fresh-digests"
+    fresh_dir.mkdir()
+    (fresh_dir / "today.md").write_text(
+        f"1. **Today** — {today}\nhttps://example.com/t\n",
+        encoding="utf-8",
+    )
+    fresh = _tools(_seed(tmp_path / "db"), fresh_dir).recent_digests(n=1)
+    assert fresh["rows"][0]["title"] == "Today"
+    assert fresh["stale"] is False
+
+    old_dir = tmp_path / "old-digests"
+    old_dir.mkdir()
+    (old_dir / "old.md").write_text(
+        "1. **Old** — 2000-01-01\nhttps://example.com/o\n",
+        encoding="utf-8",
+    )
+    old = _tools(_seed(tmp_path / "db2"), old_dir).recent_digests(n=1)
+    assert old["rows"][0]["title"] == "Old"
+    assert old["stale"] is True
+    assert old["snapshot_ts"]
+
+
+def test_non_ascii_bearer_is_401(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_CONTEXT_MCP_TOKEN", "synthetic-token")
+    app = build_app(build_mcp())
+
+    async def once(header: bytes) -> int:
+        status: list[int] = []
+
+        async def receive() -> dict[str, object]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message: dict[str, object]) -> None:
+            if message["type"] == "http.response.start":
+                status.append(int(message["status"]))
+
+        scope = {
+            "type": "http",
+            "asgi": {"spec_version": "2.3", "version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/mcp",
+            "raw_path": b"/mcp",
+            "query_string": b"",
+            "headers": [(b"authorization", header)],
+            "client": ("127.0.0.1", 1234),
+            "server": ("127.0.0.1", 8095),
+        }
+        await app(scope, receive, send)
+        assert status
+        return status[0]
+
+    assert asyncio.run(once(b"Bearer \xff\xfe")) == 401
+    assert asyncio.run(once("Bearer café".encode())) == 401
+
+
+def test_non_http_scopes_stop_at_the_gate() -> None:
+    seen: list[tuple[str, object]] = []
+
+    async def inner(scope: dict[str, object], receive: object, send: object) -> None:
+        seen.append(("app", scope.get("type")))
+
+    gate = BearerGate(inner)
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, object]) -> None:
+        seen.append(("send", message.get("type")))
+
+    async def run() -> None:
+        await gate({"type": "websocket"}, receive, send)
+        await gate({"type": "lifespan"}, receive, send)
+        await gate({"type": "not-http"}, receive, send)
+
+    asyncio.run(run())
+    assert seen == [("send", "websocket.close"), ("app", "lifespan")]
+
+
+def test_rejected_arguments_are_audited_without_the_token(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from fastmcp.exceptions import ValidationError
+
+    mcp = build_mcp(_tools(_seed(tmp_path), tmp_path / "digests"))
+    with pytest.raises(ValidationError):
+        asyncio.run(mcp.call_tool("market_snapshot", {"authorization": "synthetic-token"}))
+    logged = capsys.readouterr().out
+    assert '"outcome":"rejected"' in logged
+    assert '"tool":"market_snapshot"' in logged
+    assert '"auth":"ok"' in logged
+    assert "synthetic-token" not in logged

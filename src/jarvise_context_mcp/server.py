@@ -13,6 +13,8 @@ from typing import Any
 
 import uvicorn
 from fastmcp import FastMCP
+from fastmcp.exceptions import ValidationError
+from fastmcp.server.middleware import Middleware as McpMiddleware
 from starlette.middleware import Middleware
 from starlette.responses import JSONResponse
 
@@ -48,8 +50,13 @@ class BearerGate:
         self.app = app
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope.get("type") != "http":
+        kind = scope.get("type")
+        if kind == "lifespan":
             await self.app(scope, receive, send)
+            return
+        if kind != "http":
+            if kind == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
             return
         if scope.get("path") == "/healthz":
             await JSONResponse({"ok": True})(scope, receive, send)
@@ -58,31 +65,56 @@ class BearerGate:
         presented = _authorization(scope)
         ok, auth = _bearer_ok(expected, presented)
         if not ok:
-            audit(tool="auth", args={}, latency_ms=0, rows=0, auth=auth)
+            audit(tool="auth", args={}, latency_ms=0, rows=0, auth=auth, outcome="rejected")
             await JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)(scope, receive, send)
             return
         await self.app(scope, receive, send)
 
 
-def _authorization(scope: dict[str, Any]) -> str:
-    for name, value in scope.get("headers") or []:
-        if name.lower() == b"authorization":
-            return bytes(value).decode("latin-1")
-    return ""
+def _authorization(scope: dict[str, Any]) -> bytes:
+    """Bearer bytes. Non-ASCII headers stay bytes so the compare never raises."""
+    for item in scope.get("headers") or []:
+        try:
+            name, value = item
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(name, (bytes, bytearray)) or not isinstance(value, (bytes, bytearray)):
+            continue
+        if bytes(name).lower() != b"authorization":
+            continue
+        return bytes(value)
+    return b""
 
 
-def _bearer_ok(expected: str, presented: str) -> tuple[bool, str]:
+def _bearer_ok(expected: str, presented: bytes) -> tuple[bool, str]:
     if not expected or not presented:
         return False, "missing"
-    prefix = "Bearer "
+    prefix = b"Bearer "
     if not presented.startswith(prefix):
         return False, "bad"
     token = presented[len(prefix) :]
     try:
-        match = secrets.compare_digest(token, expected)
-    except ValueError:
-        match = False
-    return match, "ok" if match else "bad"
+        match = secrets.compare_digest(token, expected.encode("utf-8"))
+    except (TypeError, ValueError, UnicodeError):
+        return False, "bad"
+    return (True, "ok") if match else (False, "bad")
+
+
+class _AuditRejected(McpMiddleware):
+    """Log argument-validation failures. The line never includes the bearer."""
+
+    async def on_call_tool(self, context: Any, call_next: Any) -> Any:
+        started = time.perf_counter()
+        try:
+            return await call_next(context)
+        except ValidationError:
+            message = getattr(context, "message", None)
+            name = str(getattr(message, "name", "") or "unknown")
+            raw = getattr(message, "arguments", None)
+            args = raw if isinstance(raw, dict) else {}
+            elapsed = int((time.perf_counter() - started) * 1000)
+            audit(tool=name, args=args, latency_ms=elapsed, rows=0, auth="ok", outcome="rejected")
+            raise
 
 
 def doctrine_enabled() -> bool:
@@ -126,6 +158,7 @@ def build_mcp(tools: ContextTools | None = None, limiter: RateLimiter | None = N
     bound = tools if tools is not None else build_tools()
     gate = limiter if limiter is not None else RateLimiter()
     mcp = FastMCP("jarvise-context", version="1.0.0")
+    mcp.add_middleware(_AuditRejected())
     methods = {
         "universe_active": bound.universe_active,
         "market_snapshot": bound.market_snapshot,

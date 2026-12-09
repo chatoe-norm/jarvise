@@ -50,6 +50,7 @@ def audit(
     latency_ms: int,
     rows: int,
     auth: str,
+    outcome: str = "ok",
 ) -> None:
     line = compact(
         {
@@ -59,6 +60,7 @@ def audit(
             "latency_ms": latency_ms,
             "rows": rows,
             "auth": auth,
+            "outcome": outcome,
         }
     )
     sys.stdout.write(line + "\n")

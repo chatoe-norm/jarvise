@@ -1,17 +1,24 @@
-"""The seven read-only tools. Doctrine and digest text is untrusted data."""
+"""Read-only context tools. Doctrine and digest text is untrusted data."""
 
 from __future__ import annotations
 
 import re
 import sqlite3
+import stat
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from jarvise_context_mcp.constants import (
     ALLOWED_TIMEFRAMES,
+    DERIVATIVES_STALE_AFTER_MS,
+    DIGEST_STALE_AFTER_MS,
     DOCTRINE_COLLECTION,
     INTERVAL_MS,
+    MACRO_STALE_AFTER_MS,
+    MARKET_STALE_MULTIPLIER,
+    MAX_DIGEST_BYTES,
+    MAX_DIGEST_FILES,
     MAX_DIGESTS,
     MAX_K,
     MAX_QUERY_CHARS,
@@ -22,7 +29,7 @@ from jarvise_context_mcp.constants import (
     SCHEMA_VERSION,
 )
 from jarvise_context_mcp.guard import fit_budget, page
-from jarvise_context_mcp.snapshot_store import SnapshotStore, ms_iso
+from jarvise_context_mcp.snapshot_store import SnapshotStore, ms_iso, now_ms
 
 _SYMBOL = re.compile(r"^[A-Z0-9]{2,20}$")
 _ITEM = re.compile(r"^\s*\d+\.\s+\*\*(.+?)\*\*\s+[—-]\s+(\d{4}-\d{2}-\d{2})\s*$")
@@ -103,6 +110,15 @@ class ContextTools:
     def _reject(self, tool: str, error: str) -> dict[str, Any]:
         return self._envelope(tool, rows=[], source="context.db", as_of=None, ok=False, error=error)
 
+    def _stale_for(self, as_of_ms: int | None, threshold_ms: int | None) -> bool:
+        """Snapshot age, or the row's own as_of when that clock is present."""
+        moment = now_ms()
+        if self.store.stale(moment):
+            return True
+        if as_of_ms is None or threshold_ms is None:
+            return False
+        return moment - as_of_ms > threshold_ms
+
     def _active_symbols(self, conn: sqlite3.Connection, as_of_ms: int) -> list[str]:
         rows = conn.execute(
             """
@@ -115,24 +131,24 @@ class ContextTools:
         return [str(row["symbol"]) for row in rows]
 
     def universe_active(self, cursor: str = "") -> dict[str, Any]:
-        conn = self.store.connection()
-        if conn is None:
-            return self._missing("universe_active")
-        stamp = self.store.snapshot_ts_ms() or 0
-        symbols = self._active_symbols(conn, stamp)
-        try:
-            window, nxt = page([{"symbol": symbol} for symbol in symbols], cursor)
-        except ValueError:
-            return self._reject("universe_active", "bad_cursor")
-        meta = self.store.meta()
-        return self._envelope(
-            "universe_active",
-            rows=window,
-            source="universe_membership",
-            as_of=ms_iso(stamp),
-            next_cursor=nxt,
-            extra={"universe_id": meta.get("universe_id")},
-        )
+        with self.store.session() as conn:
+            if conn is None:
+                return self._missing("universe_active")
+            stamp = self.store.snapshot_ts_ms() or 0
+            symbols = self._active_symbols(conn, stamp)
+            try:
+                window, nxt = page([{"symbol": symbol} for symbol in symbols], cursor)
+            except ValueError:
+                return self._reject("universe_active", "bad_cursor")
+            meta = self.store.meta()
+            return self._envelope(
+                "universe_active",
+                rows=window,
+                source="universe_membership",
+                as_of=ms_iso(stamp),
+                next_cursor=nxt,
+                extra={"universe_id": meta.get("universe_id")},
+            )
 
     def market_snapshot(self, symbol: str, tf: str) -> dict[str, Any]:
         symbol = (symbol or "").strip().upper()
@@ -141,7 +157,10 @@ class ContextTools:
             return self._reject("market_snapshot", "timeframe_rejected")
         if not _SYMBOL.fullmatch(symbol):
             return self._reject("market_snapshot", "symbol_rejected")
-        conn = self.store.connection()
+        with self.store.session() as conn:
+            return self._market_snapshot(conn, symbol, tf)
+
+    def _market_snapshot(self, conn: sqlite3.Connection | None, symbol: str, tf: str) -> dict[str, Any]:
         if conn is None:
             return self._missing("market_snapshot")
         stamp = self.store.snapshot_ts_ms() or 0
@@ -206,11 +225,15 @@ class ContextTools:
             rows=[row],
             source="market_technicals",
             as_of=ms_iso(close_ms),
+            stale=self._stale_for(close_ms, MARKET_STALE_MULTIPLIER * INTERVAL_MS[tf]),
         )
 
     def market_safety_state(self, cursor: str = "") -> dict[str, Any]:
         """Levels and flags only. Depths, sizes, and order ids are not returned."""
-        conn = self.store.connection()
+        with self.store.session() as conn:
+            return self._market_safety_state(conn, cursor)
+
+    def _market_safety_state(self, conn: sqlite3.Connection | None, cursor: str) -> dict[str, Any]:
         if conn is None:
             return self._missing("market_safety_state")
         stamp = self.store.snapshot_ts_ms() or 0
@@ -273,7 +296,10 @@ class ContextTools:
         symbol = (symbol or "").strip().upper()
         if not _SYMBOL.fullmatch(symbol):
             return self._reject("derivatives_context", "symbol_rejected")
-        conn = self.store.connection()
+        with self.store.session() as conn:
+            return self._derivatives_context(conn, symbol)
+
+    def _derivatives_context(self, conn: sqlite3.Connection | None, symbol: str) -> dict[str, Any]:
         if conn is None:
             return self._missing("derivatives_context")
         stamp = self.store.snapshot_ts_ms() or 0
@@ -315,10 +341,14 @@ class ContextTools:
             ],
             source="derivatives_analytics",
             as_of=ms_iso(event_ms),
+            stale=self._stale_for(event_ms, DERIVATIVES_STALE_AFTER_MS),
         )
 
     def macro_context(self) -> dict[str, Any]:
-        conn = self.store.connection()
+        with self.store.session() as conn:
+            return self._macro_context(conn)
+
+    def _macro_context(self, conn: sqlite3.Connection | None) -> dict[str, Any]:
         if conn is None:
             return self._missing("macro_context")
         row = conn.execute(
@@ -342,6 +372,7 @@ class ContextTools:
             ],
             source="macro_onchain_sentiment",
             as_of=ms_iso(event_ms),
+            stale=self._stale_for(event_ms, MACRO_STALE_AFTER_MS),
         )
 
     def doctrine_search(self, query: str, k: int = 3) -> dict[str, Any]:
@@ -488,29 +519,49 @@ class ContextTools:
                 error="bad_cursor",
             )
         newest = window[0]["date"] if window else None
+        as_of_ms = _date_start_ms(newest) if isinstance(newest, str) else None
         return self._envelope(
             "recent_digests",
             rows=window,
             source="digests",
             as_of=newest,
-            stale=False,
+            stale=self._stale_for(as_of_ms, DIGEST_STALE_AFTER_MS),
             untrusted=True,
             next_cursor=nxt,
         )
 
-    def _digest_items(self) -> list[dict[str, Any]]:
+    def _digest_files(self) -> list[Path]:
+        """Newest regular ``*.md`` files only. Symlinks and other types are skipped."""
         if not self.digest_dir.is_dir():
             return []
-        files = sorted(self.digest_dir.glob("*.md"), reverse=True)
-        items: list[dict[str, Any]] = []
-        for path in files:
-            if not path.is_file():
+        ranked: list[tuple[int, str, Path]] = []
+        try:
+            entries = list(self.digest_dir.iterdir())
+        except OSError:
+            return []
+        for path in entries:
+            if path.suffix.lower() != ".md":
                 continue
-            date = _file_date(path)
             try:
-                text = path.read_text(encoding="utf-8", errors="replace")
+                info = path.lstat()
             except OSError:
                 continue
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                continue
+            ranked.append((info.st_mtime_ns, path.name, path))
+        ranked.sort(reverse=True)
+        return [path for _mtime, _name, path in ranked[:MAX_DIGEST_FILES]]
+
+    def _digest_items(self) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        for path in self._digest_files():
+            date = _file_date(path)
+            try:
+                with path.open("rb") as handle:
+                    blob = handle.read(MAX_DIGEST_BYTES)
+            except OSError:
+                continue
+            text = blob.decode("utf-8", errors="replace")
             lines = text.splitlines()
             for index, line in enumerate(lines):
                 match = _ITEM.match(line)
@@ -532,6 +583,14 @@ class ContextTools:
                 )
         items.sort(key=lambda item: (str(item["date"]), str(item["source"])), reverse=True)
         return items
+
+
+def _date_start_ms(date: str) -> int | None:
+    try:
+        parsed = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+    return int(parsed.timestamp() * 1000)
 
 
 def _file_date(path: Path) -> str:
