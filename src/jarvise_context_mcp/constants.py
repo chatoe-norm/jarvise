@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 SCHEMA_VERSION = "v1"
+# doctrine_search is omitted until Qdrant JWT is on. See enabled_tool_names.
 TOOL_NAMES: tuple[str, ...] = (
     "universe_active",
     "market_snapshot",
     "market_safety_state",
     "derivatives_context",
     "macro_context",
-    "doctrine_search",
     "recent_digests",
 )
+DOCTRINE_TOOL = "doctrine_search"
+DOCTRINE_ENV = "JARVISE_CONTEXT_MCP_DOCTRINE"
 ALLOWED_TIMEFRAMES: frozenset[str] = frozenset({"15m", "1h", "4h", "1d"})
 INTERVAL_MS: dict[str, int] = {
     "15m": 900_000,
@@ -40,3 +42,12 @@ DEFAULT_DIGEST_DIR = "/digests"
 DEFAULT_QDRANT_URL = "http://qdrant:6333"
 TOKEN_ENV = "JARVISE_CONTEXT_MCP_TOKEN"
 QDRANT_KEY_ENV = "QDRANT_READ_ONLY_API_KEY"
+
+
+def enabled_tool_names(*, doctrine: bool) -> tuple[str, ...]:
+    """Default is the six snapshot and digest tools. Doctrine joins only when asked."""
+    if not doctrine:
+        return TOOL_NAMES
+    names = list(TOOL_NAMES)
+    names.insert(names.index("recent_digests"), DOCTRINE_TOOL)
+    return tuple(names)

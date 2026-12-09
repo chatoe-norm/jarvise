@@ -83,7 +83,7 @@ def test_hermes_image_pin_gateway_run_and_isolation() -> None:
     assert 'command: ["gateway", "run"]' in hermes
     assert "hermes-entrypoint.sh" in hermes
     assert _networks(hermes) == {"hermes_net", "hermes_api", "hermes_dashboard", "hermes_tools"}
-    assert "rag_ro" not in _networks(hermes)
+    assert "rag_ro" not in text
     assert "hermes_egress" not in _networks(hermes)
     assert "hermes_publish" not in _networks(hermes)
     assert "jarvise_net" not in _networks(hermes)
@@ -105,7 +105,7 @@ def test_hermes_image_pin_gateway_run_and_isolation() -> None:
     assert "openclaw_net" in n8n
     assert "8642" not in PROD.read_text(encoding="utf-8")
 
-    for name in ("hermes_net", "hermes_api", "hermes_ingress", "hermes_dashboard", "hermes_tools", "rag_ro"):
+    for name in ("hermes_net", "hermes_api", "hermes_ingress", "hermes_dashboard", "hermes_tools"):
         block = _network_block(text, name)
         assert "internal: true" in block
         assert "enable_ipv6: false" in block
@@ -122,8 +122,15 @@ def test_context_mcp_cannot_reach_redis_jobs_web_or_the_ledger() -> None:
     text = COMPOSE.read_text(encoding="utf-8")
     server = _service_block(text, "jarvise-context-mcp")
     nets = _networks(server)
-    assert nets == {"rag_ro", "hermes_tools"}
-    for forbidden in ("hermes_net", "hermes_egress", "hermes_publish", "jarvise_net", "openclaw_net"):
+    assert nets == {"hermes_tools"}
+    for forbidden in (
+        "hermes_net",
+        "hermes_egress",
+        "hermes_publish",
+        "jarvise_net",
+        "openclaw_net",
+        "rag_ro",
+    ):
         assert forbidden not in nets
     assert "profiles: [hermes]" in server
     assert "entrypoint: []" in server
@@ -142,20 +149,21 @@ def test_context_mcp_cannot_reach_redis_jobs_web_or_the_ledger() -> None:
     assert "BINANCE_" not in server
     assert "TELEGRAM_" not in server
     assert "JARVISE_CONTEXT_MCP_TOKEN=${JARVISE_CONTEXT_MCP_TOKEN:-}" in server
-    assert "QDRANT_READ_ONLY_API_KEY=${QDRANT_READ_ONLY_API_KEY:-}" in server
+    assert "QDRANT_READ_ONLY_API_KEY" not in server
+    assert "JARVISE_CONTEXT_MCP_DOCTRINE" not in text
+    assert "depends_on" not in server
+    assert "qdrant" not in server
     assert "./data/hermes-context:/app/data/hermes-context:ro" in server
     assert "./data/openclaw/workspace-ingest/digests:/digests:ro" in server
     assert 'user: "${JARVISE_UID:-1000}:${JARVISE_GID:-1000}"' in server
 
     hermes = _networks(_service_block(text, "hermes"))
     assert "hermes_tools" in hermes
-    assert "rag_ro" not in hermes
     qdrant = _networks(_service_block(text, "qdrant"))
-    assert "rag_ro" in qdrant
+    assert qdrant == {"jarvise_net", "openclaw_net"}
     assert "hermes_tools" not in qdrant
-    for name in ("redis", "jobs", "web"):
+    for name in ("redis", "jobs", "web", "qdrant"):
         other = _networks(_service_block(text, name))
-        assert "rag_ro" not in other
         assert "hermes_tools" not in other
     deploy = DEPLOY.read_text(encoding="utf-8")
     assert "--profile hermes" not in deploy
@@ -315,6 +323,11 @@ def test_vendored_mcp_serve_pin_and_init() -> None:
     assert "- web" in tmpl
     assert "- mcp-jarvise-context" in tmpl
     assert "Bearer ${JARVISE_CONTEXT_MCP_TOKEN}" in tmpl
+    assert "- doctrine_search" not in tmpl
+    assert "disabled pending Qdrant JWT" in tmpl
+    prompt = (ROOT / "config" / "hermes" / "ingest-prompt.md").read_text(encoding="utf-8")
+    assert "disabled pending Qdrant JWT" in prompt
+    assert "`doctrine_search`" in prompt
     jobs = _service_block(COMPOSE.read_text(encoding="utf-8"), "jobs")
     assert "JARVISE_DIGEST_PRODUCER" in jobs
     deploy = DEPLOY.read_text(encoding="utf-8")

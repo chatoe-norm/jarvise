@@ -15,10 +15,17 @@ import pytest
 from starlette.testclient import TestClient
 
 from jarvise.context_snapshot import write_context_snapshot
-from jarvise_context_mcp.constants import MAX_CHARS, MAX_DIGESTS, MAX_K, TOOL_NAMES
+from jarvise_context_mcp.constants import (
+    DOCTRINE_ENV,
+    MAX_CHARS,
+    MAX_DIGESTS,
+    MAX_K,
+    TOOL_NAMES,
+    enabled_tool_names,
+)
 from jarvise_context_mcp.guard import RateLimiter, audit, compact
 from jarvise_context_mcp.queries import ContextTools
-from jarvise_context_mcp.server import build_app, build_mcp
+from jarvise_context_mcp.server import build_app, build_mcp, doctrine_enabled
 from jarvise_context_mcp.snapshot_store import SnapshotStore
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -124,12 +131,14 @@ def test_package_does_not_import_trading_modules() -> None:
     assert probe.returncode == 0, probe.stderr
 
 
-def test_tool_list_is_exactly_the_seven_read_only_tools(tmp_path: Path) -> None:
+def test_tool_list_is_exactly_the_six_read_only_tools(tmp_path: Path) -> None:
     db = _seed(tmp_path)
     mcp = build_mcp(_tools(db, tmp_path / "digests"))
     listed = asyncio.run(mcp.list_tools())
     names = [tool.name for tool in listed]
     assert names == list(TOOL_NAMES)
+    assert "doctrine_search" not in names
+    assert len(names) == 6
     for tool in listed:
         ann = tool.annotations
         hint = ann.get("read_only_hint") if isinstance(ann, dict) else getattr(ann, "read_only_hint", None)
@@ -194,6 +203,28 @@ def test_cursor_and_character_budget(tmp_path: Path) -> None:
     assert second["rows_returned"] == 5
     assert "next_cursor" not in second
     assert len(compact(first)) <= MAX_CHARS
+
+
+def test_doctrine_search_registers_only_for_exact_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = _seed(tmp_path)
+    tools = _tools(db, tmp_path / "digests")
+    monkeypatch.delenv(DOCTRINE_ENV, raising=False)
+    assert doctrine_enabled() is False
+    off = [tool.name for tool in asyncio.run(build_mcp(tools).list_tools())]
+    assert off == list(TOOL_NAMES)
+    for raw in ("", "0", "true", "yes", "1 ", " 1"):
+        monkeypatch.setenv(DOCTRINE_ENV, raw)
+        assert doctrine_enabled() is False
+        names = [tool.name for tool in asyncio.run(build_mcp(tools).list_tools())]
+        assert "doctrine_search" not in names
+    monkeypatch.setenv(DOCTRINE_ENV, "1")
+    assert doctrine_enabled() is True
+    listed = asyncio.run(build_mcp(tools).list_tools())
+    assert [tool.name for tool in listed] == list(enabled_tool_names(doctrine=True))
+    rejected = asyncio.run(build_mcp(tools).call_tool("doctrine_search", {"query": "ema", "k": MAX_K + 1}))
+    assert rejected.structured_content["error"] == "k_rejected"
 
 
 def test_doctrine_k_cap_and_untrusted_source_date(tmp_path: Path) -> None:

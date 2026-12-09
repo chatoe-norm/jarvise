@@ -21,9 +21,10 @@ from jarvise_context_mcp.constants import (
     DEFAULT_DIGEST_DIR,
     DEFAULT_PORT,
     DEFAULT_QDRANT_URL,
+    DOCTRINE_ENV,
     QDRANT_KEY_ENV,
     TOKEN_ENV,
-    TOOL_NAMES,
+    enabled_tool_names,
 )
 from jarvise_context_mcp.guard import RateLimiter, audit
 from jarvise_context_mcp.queries import ContextTools
@@ -84,6 +85,11 @@ def _bearer_ok(expected: str, presented: str) -> tuple[bool, str]:
     return match, "ok" if match else "bad"
 
 
+def doctrine_enabled() -> bool:
+    """True only for the exact env value ``1``. Compose does not forward this name."""
+    return os.environ.get(DOCTRINE_ENV, "") == "1"
+
+
 def build_tools() -> ContextTools:
     db = Path(os.environ.get("JARVISE_CONTEXT_DB", DEFAULT_DB))
     digests = Path(os.environ.get("JARVISE_CONTEXT_DIGEST_DIR", DEFAULT_DIGEST_DIR))
@@ -129,7 +135,7 @@ def build_mcp(tools: ContextTools | None = None, limiter: RateLimiter | None = N
         "doctrine_search": bound.doctrine_search,
         "recent_digests": bound.recent_digests,
     }
-    for name in TOOL_NAMES:
+    for name in enabled_tool_names(doctrine=doctrine_enabled()):
         mcp.tool(
             _guarded(bound, gate, name, methods[name]),
             name=name,
@@ -155,6 +161,13 @@ def build_app(mcp: FastMCP | None = None) -> Any:
 
 
 def serve() -> None:
+    """Bind every interface.
+
+    The healthcheck dials 127.0.0.1. The hermes_tools address is assigned when
+    the container joins the network, so it is not knowable at process start.
+    hermes_tools is the only network on this service, and that network is
+    internal, so no other compose network can route to the port.
+    """
     if not os.environ.get(TOKEN_ENV, "").strip():
         sys.stderr.write("context_mcp: token missing, refusing data\n")
     app = build_app()

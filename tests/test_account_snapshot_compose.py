@@ -43,8 +43,10 @@ _UNCHANGED = (
 # Re-pinned again for the proxy comment: it is the only container whose published
 # host port is the dashboard, and the only dashboard-facing member of hermes_publish.
 # Re-pinned for feat/hermes-context-mcp: hermes joins hermes_tools and gains
-# JARVISE_CONTEXT_MCP_TOKEN; qdrant joins rag_ro. Jobs env hash is unchanged.
-_UNCHANGED_SHA = "70641664eaa91bdd57624ac16c96ae67c0332d4736b7b24e084b78c15b5e7690"
+# JARVISE_CONTEXT_MCP_TOKEN. Jobs env hash is unchanged.
+# Re-pinned again when doctrine_search was disabled: qdrant leaves rag_ro
+# (that network is removed) and the qdrant/hermes comments change with it.
+_UNCHANGED_SHA = "248e05c0cd56d41825845a55a261cd369ef7f9d8b038062064807862241d9ee6"
 # web and worker environment blocks (including the PR #434 FX env on main). Jobs is allowed to grow for the reader.
 # Jobs environment block on main 2da7575 (PR #441 base), without the reader lines this branch adds.
 _JOBS_BASE_ENV_SHA = "ef42af80c2309161c418cda62edd2a9a2f42a6ce351fda0794b9b671eeb855ad"
@@ -95,8 +97,9 @@ _JOBS_READER_EMPTY = (
 )
 # Re-pinned for feat/hermes-dashboard-tailscale: networks gain hermes_dashboard
 # and hermes_publish only.
-# Re-pinned for feat/hermes-context-mcp: networks gain rag_ro and hermes_tools.
-_NETWORKS_SHA = "313f79d2661a911688a752a4b5867ff4ebc23c74dabe6499750d843d22f41eee"
+# Re-pinned for feat/hermes-context-mcp: networks gain hermes_tools.
+# Re-pinned again when doctrine_search was disabled: rag_ro is removed.
+_NETWORKS_SHA = "4a6afddd80688aea45e64f4dec46bbd7a2fd45a4b8e9ae2d38b6f0a99ea96ea0"
 _JOBS_HEALTH = (
     "    healthcheck:\n"
     '      test: ["CMD", "python", "-c", "import urllib.request; '

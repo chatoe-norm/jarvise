@@ -30,9 +30,8 @@ services:
     image: qdrant/qdrant:v1.19.1
     restart: unless-stopped
     # jarvise_net for jobs/web; openclaw_net so the OpenClaw Qdrant MCP can read
-    # without a path to Redis, jobs, or web. rag_ro is the read-only path for
-    # jarvise-context-mcp. Hermes is not a member of rag_ro.
-    networks: [jarvise_net, openclaw_net, rag_ro]
+    # without a path to Redis, jobs, or web. The context server is not a member.
+    networks: [jarvise_net, openclaw_net]
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
     mem_limit: 1g
@@ -726,7 +725,7 @@ services:
     # hermes_net → egress proxy only; hermes_api → adapter only.
     # hermes_dashboard → the publish proxy only. hermes_tools → the context MCP
     # only. All four are internal, so this container has no default route and
-    # Docker will not publish a host port. Hermes is not on rag_ro.
+    # Docker will not publish a host port.
     # The Tailscale bind is on hermes-dashboard-proxy (prod overlay).
     networks: [hermes_net, hermes_api, hermes_dashboard, hermes_tools]
     # Wrap dispatch so vendored mcp-serve is copied/enabled before s6. Keep PID 1.
@@ -912,7 +911,10 @@ services:
       retries: 10
       start_period: 20s
 
-  # Read-only context for Hermes. Members of rag_ro and hermes_tools only.
+  # Read-only context for Hermes. hermes_tools only. doctrine_search is not
+  # registered, so this service does not join a Qdrant network. Listens on
+  # 0.0.0.0 because the healthcheck dials 127.0.0.1 and the hermes_tools
+  # address is not knowable at start. That network is the only one attached.
   # Empty entrypoint skips the worker entrypoint's data-plane exports.
   jarvise-context-mcp:
     profiles: [hermes]
@@ -927,7 +929,7 @@ services:
     user: "${JARVISE_UID:-1000}:${JARVISE_GID:-1000}"
     entrypoint: []
     command: ["python", "-m", "jarvise_context_mcp"]
-    networks: [rag_ro, hermes_tools]
+    networks: [hermes_tools]
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
     read_only: true
@@ -942,13 +944,9 @@ services:
         max-file: "3"
     environment:
       - JARVISE_CONTEXT_MCP_TOKEN=${JARVISE_CONTEXT_MCP_TOKEN:-}
-      - QDRANT_READ_ONLY_API_KEY=${QDRANT_READ_ONLY_API_KEY:-}
     volumes:
       - ./data/hermes-context:/app/data/hermes-context:ro
       - ./data/openclaw/workspace-ingest/digests:/digests:ro
-    depends_on:
-      qdrant:
-        condition: service_healthy
     healthcheck:
       test:
         [
@@ -999,12 +997,7 @@ networks:
   hermes_egress:
     driver: bridge
     enable_ipv6: false
-  # Qdrant and the context server only. Hermes is not a member.
-  rag_ro:
-    driver: bridge
-    internal: true
-    enable_ipv6: false
-  # Hermes and the context server only. No route to hermes-egress.
+  # Hermes and the context server only. No route to hermes-egress or Qdrant.
   hermes_tools:
     driver: bridge
     internal: true

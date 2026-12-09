@@ -33,10 +33,9 @@ Status: **implementation only**. Production OpenClaw remains the digest producer
 | `hermes_dashboard` | yes (IPv6 off) | `hermes`, `hermes-dashboard-proxy` |
 | `hermes_publish` | **no** (masquerade off, IPv6 off) | `hermes-dashboard-proxy` only |
 | `hermes_egress` | **no** (sole public Hermes route) | `hermes-egress` only |
-| `rag_ro` | yes (IPv6 off) | `qdrant`, `jarvise-context-mcp` |
 | `hermes_tools` | yes (IPv6 off) | `hermes`, `jarvise-context-mcp` |
 
-`qdrant` stays on `jarvise_net` and `openclaw_net` and also joins `rag_ro`. `hermes` joins `hermes_tools` and stays off `rag_ro`. `jarvise-context-mcp` is only on `rag_ro` and `hermes_tools`. It is not on `hermes_net`, `hermes_egress`, `jarvise_net`, or `openclaw_net`, so it has no path to the egress proxy, Redis, jobs, web, or the live ledger. No host port is published for it.
+`qdrant` stays on `jarvise_net` and `openclaw_net` only. There is no `rag_ro` network. `hermes` joins `hermes_tools`. `jarvise-context-mcp` is only on `hermes_tools`. It is not on `hermes_net`, `hermes_egress`, `jarvise_net`, or `openclaw_net`, so it has no path to the egress proxy, Qdrant, Redis, jobs, web, or the live ledger. No host port is published for it. `doctrine_search` is off, so the context server does not need a path to Qdrant. Re-adding `rag_ro` is part of the checklist in [Qdrant read key](#qdrant-read-key-v1191) and must not happen before that checklist.
 
 `HTTPS_PROXY` / `ALL_PROXY` point at `hermes-egress:8899` as a convenience. The control is the internal networks: gateway has no default route; only `hermes-egress` attaches to `hermes_egress`. Docker does not install a host port for an internal-only container, so the dashboard host bind is on `hermes-dashboard-proxy`, not on `hermes`.
 
@@ -70,7 +69,7 @@ Completed runs without `runtime.provider` and `runtime.model` fail closed (`prov
 | Canonical `data/openclaw/workspace-ingest/digests` | Still OpenClaw; Hermes has no mount |
 | Messaging / Telegram / Discord | Disabled |
 | Approvals / shell / terminal / file / orders | Disabled in template + MCP `--tools-only` |
-| Qdrant / jobs / web / Redis / ledger | Hermes still has no path to jobs, web, Redis, or the ledger, and no direct path to Qdrant. `jarvise-context-mcp` reads the snapshot and the doctrine collection only |
+| Qdrant / jobs / web / Redis / ledger | Hermes still has no path to jobs, web, Redis, Qdrant, or the ledger. `jarvise-context-mcp` reads the snapshot and digest files only. `doctrine_search` is disabled pending Qdrant JWT |
 | Hermes dashboard (Desktop remote gateway) | `hermes-dashboard-proxy` publishes `${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}` only. Basic auth required. `hermes` publishes no host port |
 | Host port 8642 | Not published (LearningYard owns `127.0.0.1:8642`) |
 | Cursor MCP | Opt-in SSH stdio example only (`scripts/hermes-mcp-stdio.ps1`) |
@@ -85,6 +84,8 @@ Completed runs without `runtime.provider` and `runtime.model` fail closed (`prov
 | hermes-dashboard-proxy | 128m | 0.25 | 64 |
 | jarvise-context-mcp | 768m | 0.5 | 128 |
 | **sum** | **4352m** | **2.75** | — |
+
+`jarvise-context-mcp` keeps 768m / 0.5 / 128. `doctrine_search` is off, so the process does not load the MiniLM encoder. This change did not re-measure that ceiling. The process binds `0.0.0.0` because the healthcheck dials `127.0.0.1:8095` and the `hermes_tools` address is assigned at container start. `hermes_tools` is the only attached network and it is internal, so no other compose network can route to the port.
 
 `hermes-dashboard-proxy` uses those three figures as defaults (`HERMES_DASHBOARD_PROXY_MEM_LIMIT`, `HERMES_DASHBOARD_PROXY_CPUS`, `HERMES_DASHBOARD_PROXY_PIDS_LIMIT`). The other rows are fixed compose values. Each accepted dashboard connection uses 2 threads (handler + one pipe thread); `HERMES_DASHBOARD_PROXY_MAX_CONNS` defaults to 16 so the workers fit under the pids default. Raise `HERMES_DASHBOARD_PROXY_PIDS_LIMIT` together with `HERMES_DASHBOARD_PROXY_MAX_CONNS`. `PIDS_LIMIT` must be at least `2 * MAX_CONNS + 8` (accept thread, health probe, and handlers that are still finishing after they release a slot). If the cgroup pids limit is a number below that but at least 5 (init, the accept thread, one handler, one pipe thread, and the health probe), the process lowers effective max conns to `(limit - 8) // 2`, or to 1 when that quotient is below 1, and writes one stderr line. A numeric limit below 5 logs one line and refuses to start, so it does not admit a connection that cannot start the pipe thread. `max` or an unreadable limit leaves max conns unchanged. The proxy healthcheck goes through the proxy, so it needs one free connection slot. While all `MAX_CONNS` slots are busy, the probe may be refused and the container flaps unhealthy. That is not a fault of the dashboard.
 
@@ -754,7 +755,7 @@ Order:
 
 ## Context MCP (schema v1)
 
-`jarvise-context-mcp` is a read-only FastMCP streamable-HTTP server on `http://jarvise-context-mcp:8095/mcp`. Every result is schema version `v1` and carries `schema_version`, `as_of`, `snapshot_ts`, `source`, and `stale`. `stale` is true when `context.db` is older than 45 minutes. Tools: `universe_active`, `market_snapshot`, `market_safety_state`, `derivatives_context`, `macro_context`, `doctrine_search`, `recent_digests`. Each result is capped at 25 rows and 6000 compact-JSON characters. Lists page with `next_cursor`. Doctrine and digest text is untrusted and each chunk includes `source` and `date`. `market_safety_state` returns flags and levels (`spread_bps`, `book_age_min`) only. The server logs one stdout JSON line per call (`tool`, `args`, `latency_ms`, `rows`, `auth`) and does not log the bearer or the `Authorization` header. A missing or wrong bearer is HTTP 401. `/healthz` stays open so the probe does not carry the token. The in-process rate limit is 60 calls per tool per minute.
+`jarvise-context-mcp` is a read-only FastMCP streamable-HTTP server on `http://jarvise-context-mcp:8095/mcp`. Every result is schema version `v1` and carries `schema_version`, `as_of`, `snapshot_ts`, `source`, and `stale`. `stale` is true when `context.db` is older than 45 minutes. Tools: `universe_active`, `market_snapshot`, `market_safety_state`, `derivatives_context`, `macro_context`, `recent_digests`. `doctrine_search` is disabled pending Qdrant JWT and is not registered. Each result is capped at 25 rows and 6000 compact-JSON characters. Lists page with `next_cursor`. Digest text is untrusted and each chunk includes `source` and `date`. `market_safety_state` returns flags and levels (`spread_bps`, `book_age_min`) only. The server logs one stdout JSON line per call (`tool`, `args`, `latency_ms`, `rows`, `auth`) and does not log the bearer or the `Authorization` header. A missing or wrong bearer is HTTP 401. `/healthz` stays open so the probe does not carry the token. The in-process rate limit is 60 calls per tool per minute. The server binds `0.0.0.0` (see resource bounds): the healthcheck uses loopback, and `hermes_tools` is the only attached network.
 
 `POST /jobs/context-snapshot` (n8n file `infra/n8n/workflows/jarvise-context-snapshot.json`, every 15 minutes, not imported) copies allowlisted tables with the SQLite online backup API to `data/hermes-context/context.db.tmp`, fsyncs, and renames onto `context.db`. The server opens that file with `mode=ro&immutable=1`.
 
@@ -778,12 +779,17 @@ Verified by reading hermes-agent commit `8fc0374447313e276f6b9a2764bfc750190c966
 
 ### Qdrant read key (v1.19.1)
 
-The compose image is `qdrant/qdrant:v1.19.1`. That version can scope a JWT to one collection. It is not turned on in compose: jobs, web, and OpenClaw connect with no API key, and setting `QDRANT__SERVICE__API_KEY` would lock them out. The owner signs the token. Do not generate or commit a key.
+`doctrine_search` is off. It is not registered, it is not in the Hermes `tools.include` list, and the context server is not on a network with Qdrant. `rag_ro` is not defined. Compose does not forward `QDRANT_READ_ONLY_API_KEY` or `JARVISE_CONTEXT_MCP_DOCTRINE`. The name `QDRANT_READ_ONLY_API_KEY` stays in `.env.example`, empty, reserved for the day doctrine returns.
 
-Evidence:
+Qdrant has no API key and no JWT in this compose file. A static read-only key would not be collection-scoped, and jobs, web, and OpenClaw connect with no key. Until JWT is on, registering `doctrine_search` could let the context process write `jarvise_doctrine`. The method stays in `ContextTools.doctrine_search` and is registered only when `JARVISE_CONTEXT_MCP_DOCTRINE` is exactly `1`. No other value, including `true` or a padded `1`, turns it on. Compose does not forward that name, so the container cannot enable it without a compose edit.
 
-- `https://github.com/qdrant/qdrant/blob/v1.19.1/src/settings.rs` has `read_only_api_key` and `jwt_rbac`. A static `read_only_api_key` is global read, not one collection.
-- `https://github.com/qdrant/qdrant/blob/v1.19.1/tests/consensus_tests/auth_tests/test_jwt_access.py` encodes `{"access": [{"collection": COLL_NAME, "access": "r"}]}`.
-- Current guide `https://qdrant.tech/documentation/security/` (fetched 2026-12-09): set `QDRANT__SERVICE__API_KEY` and `QDRANT__SERVICE__JWT_RBAC=true`, sign HS256 with the admin key, and send the token in the `api-key` header.
+Turning it back on requires every item below in one deliberate change. Do not set the flag first.
 
-This repo has one Qdrant collection, `jarvise_doctrine` (`src/jarvise/rag.py`). Digests are files, not a collection. The owner JWT should be `{"access":[{"collection":"jarvise_doctrine","access":"r"}]}` and the value goes in `QDRANT_READ_ONLY_API_KEY`. The context server sends that value as `api-key`. An empty key makes `doctrine_search` fail closed. The MiniLM encoder is loaded with `local_files_only=True`. This container has no egress and no Hugging Face cache mount, so a missing local model returns `encoder_unavailable`.
+1. Enable Qdrant JWT RBAC on image `qdrant/qdrant:v1.19.1` so jobs, web, and OpenClaw still connect, and a collection-scoped token cannot write. Set `QDRANT__SERVICE__API_KEY` and `QDRANT__SERVICE__JWT_RBAC=true`. The owner signs HS256 with that admin key. The token payload is `{"access":[{"collection":"jarvise_doctrine","access":"r"}]}`. Do not generate or commit a key. Evidence: `https://github.com/qdrant/qdrant/blob/v1.19.1/src/settings.rs` (`read_only_api_key` is global read, not one collection), `https://github.com/qdrant/qdrant/blob/v1.19.1/tests/consensus_tests/auth_tests/test_jwt_access.py`, and `https://qdrant.tech/documentation/security/` (fetched 2026-12-09).
+2. Re-add internal network `rag_ro` (`internal: true`, `enable_ipv6: false`) and attach only `qdrant` and `jarvise-context-mcp`. Do not attach `hermes`.
+3. Forward `QDRANT_READ_ONLY_API_KEY` into `jarvise-context-mcp` only, and `depends_on` qdrant healthy. The server sends that value as `api-key`. An empty key makes the tool fail closed.
+4. Set `JARVISE_CONTEXT_MCP_DOCTRINE=1` on that service. That is a compose edit. An `.env` assignment alone does nothing while compose does not forward the name.
+5. Add `doctrine_search` to `mcp_servers.jarvise-context.tools.include` in `config/hermes/config.yaml.template`. An already-seeded gateway `config.yaml` is not rewritten from the template. Migrating that file at cutover is a separate step.
+6. The MiniLM encoder still loads with `local_files_only=True`. This container has no egress and no Hugging Face cache mount, so a missing local model returns `encoder_unavailable`. `k` stays capped at 5.
+
+This repo has one Qdrant collection, `jarvise_doctrine` (`src/jarvise/rag.py`). Digests are files, not a collection.
