@@ -1,7 +1,10 @@
 """n8n workflows that wake an OpenClaw agent must wait for that run."""
 
 import json
+import os
 import re
+import stat
+import subprocess
 from pathlib import Path
 
 from jarvise.jobs import JOB_TIMEOUTS_S
@@ -234,7 +237,10 @@ def test_hook_agent_http_timeout_covers_timeout_seconds() -> None:
             body_raw = params.get("jsonBody")
             if not isinstance(body_raw, str):
                 continue
-            body = json.loads(body_raw)
+            try:
+                body = json.loads(body_raw)
+            except json.JSONDecodeError:
+                continue
             if "timeoutSeconds" not in body:
                 continue
             seconds = int(body["timeoutSeconds"])
@@ -263,3 +269,172 @@ def test_shadow_veto_cron_follows_paper_run_slots() -> None:
     assert hours == [0, 4, 8, 12, 16, 20]
     gap_s = (15 * 60) - 54
     assert 10 * 60 <= gap_s <= 30 * 60
+
+
+def test_news_backfill_workflow_is_inactive_and_placeholder_only() -> None:
+    path = WORKFLOWS / "jarvise-news-backfill.json"
+    raw = path.read_text(encoding="utf-8")
+    workflow = json.loads(raw)
+    assert workflow["id"] == "jrvsNewsBackfill0720"
+    assert workflow["name"] == "Jarvise news ingest backfill"
+    assert workflow["active"] is False
+    assert workflow["settings"]["timezone"] == "Asia/Bangkok"
+    assert workflow["meta"]["jarvise"]["paper_only"] is True
+    assert workflow["meta"]["jarvise"]["no_order_placement"] is True
+    cron = next(
+        item["expression"]
+        for node in workflow["nodes"]
+        if node.get("type") == "n8n-nodes-base.scheduleTrigger"
+        for item in node["parameters"]["rule"]["interval"]
+        if item.get("field") == "cronExpression"
+    )
+    assert cron == "20 7,19 * * *"
+    bearers = re.findall(r'Bearer\s+([^"\s]+)', raw)
+    assert bearers == ["__OPENCLAW_HOOK_TOKEN__"]
+    assert raw.count("__JARVISE_JOBS_TOKEN__") == 1
+    assert raw.count("__OPENCLAW_HOOK_TOKEN__") == 1
+    assert "sk-" not in raw
+    assert "eyJ" not in raw
+    assert "ghp_" not in raw
+    assert re.search(r"\b[0-9a-fA-F]{32,}\b", raw) is None
+    assert "retryOnFail" not in raw
+    assert "maxTries" not in raw
+    assert "waitBetweenTries" not in raw
+
+    check = next(node for node in workflow["nodes"] if node["name"] == "POST digest slot check")
+    assert check["parameters"]["url"] == "http://jobs:8090/jobs/digest-slot-check"
+    assert check["parameters"]["options"]["timeout"] == 30000
+    headers = {item["name"]: item["value"] for item in check["parameters"]["headerParameters"]["parameters"]}
+    assert headers["X-Jarvise-Token"] == "__JARVISE_JOBS_TOKEN__"
+
+    gate = next(node for node in workflow["nodes"] if node["type"] == "n8n-nodes-base.if")
+    assert gate["typeVersion"] >= 2
+    assert gate["name"] == "Fire if digest missing"
+    condition = gate["parameters"]["conditions"]["conditions"][0]
+    assert condition["leftValue"] == "={{ $json.fire }}"
+    assert condition["operator"]["type"] == "boolean"
+    assert condition["operator"]["operation"] == "true"
+
+    hook = next(node for node in workflow["nodes"] if node["name"] == "POST OpenClaw backfill hook")
+    assert "retryOnFail" not in hook
+    assert hook["parameters"]["url"] == "http://openclaw:18789/hooks/agent"
+    assert hook["parameters"]["options"]["timeout"] >= 600000
+    assert hook["parameters"]["options"]["timeout"] == 660000
+    body = hook["parameters"]["jsonBody"]
+    assert isinstance(body, str) and body.startswith("=")
+    assert "Write /home/node/.openclaw/workspace-ingest/digests/' + $json.file" in body
+    assert "n8n news-ingest-backfill" in body
+    assert "timeoutSeconds: 600 }" in body
+    assert "agentId: 'ingest'" in body
+    assert "deliver: false" in body
+    assert "sessionMode: 'isolated'" in body
+
+    assert workflow["connections"]["07:20 and 19:20 ICT"]["main"][0][0]["node"] == "POST digest slot check"
+    assert workflow["connections"]["POST digest slot check"]["main"][0][0]["node"] == "Fire if digest missing"
+    outputs = workflow["connections"]["Fire if digest missing"]["main"]
+    assert outputs[0][0]["node"] == "POST OpenClaw backfill hook"
+    assert outputs[1] == []
+    parents = [
+        source
+        for source, spec in workflow["connections"].items()
+        for group in spec["main"]
+        for link in group
+        if link["node"] == "POST OpenClaw backfill hook"
+    ]
+    assert parents == ["Fire if digest missing"]
+
+
+def test_jobs_render_skips_news_backfill() -> None:
+    script = (ROOT / "infra" / "docker" / "render-n8n-jobs-workflows.sh").read_text(encoding="utf-8")
+    assert 'skip = {"jarvise-live-reconcile.json", "jarvise-news-backfill.json"}' in script
+    assert script.index("jarvise-news-backfill.json") < script.index('if "jobs:8090" not in raw')
+
+
+def _run_backfill_render(tmp_path: Path, extra: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    script = ROOT / "infra" / "docker" / "render-n8n-news-backfill.sh"
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "TMPDIR": str(tmp_path),
+    }
+    env.update(extra)
+    return subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env, check=False)
+
+
+def test_news_backfill_render_refuses_without_tokens(tmp_path: Path) -> None:
+    script = (ROOT / "infra" / "docker" / "render-n8n-news-backfill.sh").read_text(encoding="utf-8")
+    assert "JARVISE_JOBS_TOKEN" in script
+    assert "data/openclaw/hook-token" in script
+    assert "chmod 700" in script
+    assert "0o600" in script
+    assert 'echo "$JARVISE_JOBS_TOKEN"' not in script
+    assert "echo $JARVISE_JOBS_TOKEN" not in script
+    for line in script.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#") or stripped.startswith("echo "):
+            continue
+        assert "docker " not in stripped
+        assert "n8n " not in stripped
+
+    missing = _run_backfill_render(tmp_path, {})
+    assert missing.returncode != 0
+    assert "unset" in missing.stderr
+
+    short = _run_backfill_render(tmp_path, {"JARVISE_JOBS_TOKEN": "short"})
+    assert short.returncode != 0
+    assert "too short" in short.stderr
+
+    placeholder = _run_backfill_render(tmp_path, {"JARVISE_JOBS_TOKEN": "__JARVISE_JOBS_TOKEN__"})
+    assert placeholder.returncode != 0
+    assert "placeholder" in placeholder.stderr
+
+    absent = _run_backfill_render(
+        tmp_path,
+        {"JARVISE_JOBS_TOKEN": "j" * 16, "JARVISE_HOOK_TOKEN_FILE": str(tmp_path / "missing-hook")},
+    )
+    assert absent.returncode != 0
+    assert "missing" in absent.stderr
+
+    hook = tmp_path / "hook-token"
+    hook.write_text("too-short-hook\n", encoding="utf-8")
+    brief = _run_backfill_render(
+        tmp_path,
+        {"JARVISE_JOBS_TOKEN": "j" * 16, "JARVISE_HOOK_TOKEN_FILE": str(hook)},
+    )
+    assert brief.returncode != 0
+    assert "too short" in brief.stderr
+    assert "too-short-hook" not in brief.stdout + brief.stderr
+
+
+def test_news_backfill_render_replaces_placeholders_without_printing(tmp_path: Path) -> None:
+    jobs = "J" * 24
+    hook_token = "H" * 40
+    hook = tmp_path / "hook-token"
+    hook.write_text(hook_token + "\n", encoding="utf-8")
+    proc = _run_backfill_render(
+        tmp_path,
+        {"JARVISE_JOBS_TOKEN": jobs, "JARVISE_HOOK_TOKEN_FILE": str(hook)},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert jobs not in proc.stdout
+    assert hook_token not in proc.stdout
+    assert jobs not in proc.stderr
+    assert hook_token not in proc.stderr
+    rendered: Path | None = None
+    try:
+        line = next(item for item in proc.stdout.splitlines() if item.startswith("rendered_file="))
+        rendered = Path(line.split("=", 1)[1])
+        assert rendered.is_file()
+        assert stat.S_IMODE(rendered.stat().st_mode) == 0o600
+        assert stat.S_IMODE(rendered.parent.stat().st_mode) == 0o700
+        blob = rendered.read_text(encoding="utf-8")
+        assert "__JARVISE_JOBS_TOKEN__" not in blob
+        assert "__OPENCLAW_HOOK_TOKEN__" not in blob
+        assert jobs in blob
+        assert hook_token in blob
+        assert json.loads(blob)["active"] is False
+    finally:
+        if rendered is not None and rendered.exists():
+            rendered.unlink()
+        if rendered is not None and rendered.parent.name.startswith("jarvise-n8n-news-backfill"):
+            rendered.parent.rmdir()
