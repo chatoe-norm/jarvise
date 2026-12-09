@@ -620,9 +620,11 @@ def _closed_rows(
 ) -> list[tuple[int, Decimal]] | str:
     """``(closed_ms, net_r)`` for flat bot plans. A future close is left out.
 
-    ``net_r`` is the signed sum of that plan's fee, trade, and funding
-    segments divided by its own planned risk in USDT. A row that cannot be
-    priced returns a detail token instead of a default.
+    ``closed_ms`` is the latest exit or close fill. Entry fills and funding
+    change the net and never the close time. Funding with no exit time is
+    ``closed_exit``. ``net_r`` is the signed sum of that plan's fee, trade,
+    and funding segments divided by its own planned risk in USDT. A row that
+    cannot be priced returns a detail token instead of a default.
     """
     by_plan = {str(plan["intent_id"]): plan for plan in plans}
     by_fill: dict[str, list[sqlite3.Row]] = {}
@@ -648,8 +650,8 @@ def _closed_rows(
         if not planned.is_finite() or planned <= 0:
             return "closed_plan"
         net = Decimal(0)
-        times: list[int] = []
-        from jarvise_assist.quick_live.ledger import net_trade_amount
+        exit_times: list[int] = []
+        from jarvise_assist.quick_live.ledger import _REDUCING_LEGS, net_trade_amount
 
         saw_segment = False
         for fill in by_fill.get(intent_id, []):
@@ -667,17 +669,19 @@ def _closed_rows(
             if not piece.is_finite():
                 return "closed_fee"
             net += piece
-            times.append(int(fill["event_ts_ms"]))
             saw_segment = True
-        for amount, when in by_funding.get(intent_id, []):
+            if str(fill["leg"]) in _REDUCING_LEGS:
+                exit_times.append(int(fill["event_ts_ms"]))
+        for amount, _when in by_funding.get(intent_id, []):
             if not amount.is_finite():
                 return "closed_funding"
             net += amount
-            times.append(when)
             saw_segment = True
         if not saw_segment:
             continue
-        closed_ms = max(times)
+        if not exit_times:
+            return "closed_exit"
+        closed_ms = max(exit_times)
         if closed_ms > now_ms:
             continue
         with localcontext(_MONEY):

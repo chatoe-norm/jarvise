@@ -1189,6 +1189,81 @@ def test_day_row_bounds_and_lock_window_fail_closed(tmp_path: Path) -> None:
         conn.close()
 
 
+def test_symbol_all_funding_does_not_move_a_closed_loss(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _open_policy(conn)
+        _inert(conn, "quick_ledger_funding_attribution", "symbol_all")
+        conn.commit()
+        book = _book()
+        specs = (
+            ("intent-1", "BTCUSDT", "entry-1", "55", "56", 1, 2),
+            ("intent-eth", "ETHUSDT", "entry-eth", "65", "66", 3, 4),
+        )
+        for intent, symbol, holder, entry, exit_id, a, b in specs:
+            assert _admit(
+                conn, book, fp, symbol=symbol, holder=holder, proposal=_deal(intent, u="1", risk="0.2")
+            ).ok
+            _close(
+                conn,
+                fp,
+                book,
+                intent=intent,
+                symbol=symbol,
+                entry_id=entry,
+                exit_id=exit_id,
+                entry_trade=a,
+                exit_trade=b,
+                pnl="-0.2",
+                when=WALL + a,
+            )
+            _finish_settle(conn, fp, intent, symbol, WALL + a)
+        assert book_income(
+            conn,
+            venue=VENUE,
+            account_fp=fp,
+            income=Income("credit", "0.01", WALL + 100, "BTCUSDT"),
+            now_ms=WALL + 100,
+        ).ok
+        locked = _admit(
+            conn,
+            book,
+            fp,
+            symbol="SOLUSDT",
+            holder="entry-sol",
+            proposal=_deal("intent-sol", u="1", risk="0.2"),
+            wall=WALL + 10,
+            mono=WALL + 10,
+        )
+        assert locked.reason == "streak_lock"
+    finally:
+        conn.close()
+
+
+def test_funding_without_an_exit_does_not_invent_a_close_time() -> None:
+    from jarvise_assist.quick_live.day_record import _closed_rows
+
+    class _Flat:
+        phase = "FLAT"
+        slot = 0
+        pending = False
+        hold = False
+        intent_id = "intent-1"
+
+    plan = {"intent_id": "intent-1", "planned_risk_u": "0.2", "unit_usdt": "1"}
+    fill = {
+        "intent_id": "intent-1",
+        "leg": "entry",
+        "realized_pnl": "0",
+        "commission": "0",
+        "commission_asset": "USDT",
+        "asset_price": None,
+        "event_ts_ms": 10,
+    }
+    funding = (("intent-1", Decimal("-0.01"), 50),)
+    assert _closed_rows([_Flat()], [plan], [fill], funding, now_ms=100) == "closed_exit"
+
+
 def test_window_matches_day_window_for_the_frozen_clock() -> None:
     now = _bkk(2026, 12, 9, 0, 0)
     day_id, start, end = day_window(now, "00:00")
