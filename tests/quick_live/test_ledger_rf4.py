@@ -30,7 +30,7 @@ from jarvise_assist.quick_live.ledger import (
     project,
     unresolved_confirm,
 )
-from jarvise_assist.quick_live.repo import attach_ref_in_tx
+from jarvise_assist.quick_live.repo import append_event_in_tx, attach_ref_in_tx
 from jarvise_ingest.db import transaction
 
 _ACK = WALL + 1_000
@@ -363,6 +363,16 @@ def test_g2_admission_symbol_version_gap_refuses_before_the_day_cap(tmp_path: Pa
         caught = project(conn, VENUE, fp, None, now_ms=WALL)
         assert caught.gross_loss_usdt == Decimal("3")
         assert _intent(conn, fp, "intent-1").phase == "FLAT"
+        with transaction(conn):
+            append_event_in_tx(
+                conn,
+                kind="generation_flat",
+                now_ms=WALL,
+                venue=VENUE,
+                symbol="BTCUSDT",
+                intent_id="intent-1",
+                detail={"op": "losses_complete"},
+            )
         use_day_cap(conn, "2", concurrent="1")
         later = _admit(conn, book, fp, proposal=_deal("intent-3", cap="2"))
         assert later.reason == "day_cap"

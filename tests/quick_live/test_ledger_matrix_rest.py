@@ -46,6 +46,7 @@ from jarvise_assist.quick_live.ledger import (
     rate_refresh_after_ms,
 )
 from jarvise_assist.quick_live.repo import (
+    append_event_in_tx,
     attach_ref_in_tx,
     ingest_outcome,
     record_attempt,
@@ -159,6 +160,20 @@ def _flat_round(
     assert _ingest(conn, fp, book, symbol).ok
     assert _one(conn, fp, intent).phase == "FLAT"
     return book
+
+
+def _settle(conn: sqlite3.Connection, fp: str, intent: str, symbol: str) -> None:
+    """Mark the flat episode complete so the policy slot is released."""
+    with transaction(conn):
+        append_event_in_tx(
+            conn,
+            kind="generation_flat",
+            now_ms=WALL,
+            venue=VENUE,
+            symbol=symbol,
+            intent_id=intent,
+            detail={"op": "losses_complete"},
+        )
 
 
 def test_repair_then_ingest_then_terminal_open_position_keeps_exposure(tmp_path: Path) -> None:
@@ -407,6 +422,8 @@ def test_two_closed_trades_flat_next_admits_if_loss_allows(tmp_path: Path) -> No
         eth_book.set_position("0", symbol="ETHUSDT")
         assert _ingest(conn, fp, eth_book, "ETHUSDT").ok
         assert _view(conn, fp).gross_loss_usdt == Decimal("0.6")
+        _settle(conn, fp, "intent-btc", "BTCUSDT")
+        _settle(conn, fp, "intent-eth", "ETHUSDT")
         use_day_cap(conn, "1.5", concurrent="1")
         assert (
             _admit(
@@ -581,6 +598,7 @@ def test_gross_loss_sum_then_divide_two_rows_boundary(tmp_path: Path) -> None:
         assert _repair(conn, fp, book).ok
         assert _one(conn, fp).phase == "FLAT"
         assert _view(conn, fp).gross_loss_usdt == Decimal("2")
+        _settle(conn, fp, "intent-1", "BTCUSDT")
         mismatched = _admit(
             conn,
             ExchangeBook(),

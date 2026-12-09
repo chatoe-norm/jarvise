@@ -475,6 +475,7 @@ def test_reenable_clears_the_streak_and_not_the_day_cap(tmp_path: Path) -> None:
                 pnl="-1",
                 when=WALL,
             )
+            _finish_settle(conn, fp, intent, symbol, WALL)
         locked = _admit(
             conn, book, fp, symbol="SOLUSDT", holder="entry-sol", proposal=_deal("intent-sol", risk="1")
         )
@@ -645,6 +646,50 @@ def test_released_quarantined_and_settling_hold_the_slot(tmp_path: Path, state: 
         conn.close()
 
 
+def test_natural_flat_keeps_the_slot_until_losses_complete(tmp_path: Path) -> None:
+    conn, fp = _account(tmp_path, policy="strict")
+    try:
+        _open_policy(conn, concurrent="1")
+        book = _book()
+        assert _admit(conn, book, fp, proposal=_deal(u="1", risk="0.2")).ok
+        _close(
+            conn,
+            fp,
+            book,
+            intent="intent-1",
+            symbol="BTCUSDT",
+            entry_id="55",
+            exit_id="56",
+            entry_trade=1,
+            exit_trade=2,
+            pnl="0",
+            when=WALL,
+        )
+        view = project(conn, VENUE, fp, None, now_ms=WALL)
+        assert view.intents[0].phase == "FLAT"
+        assert view.intents[0].slot == 0
+        refused = _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", u="1", risk="0.2"),
+        )
+        assert refused.reason == "max_concurrent"
+        _finish_settle(conn, fp, "intent-1", "BTCUSDT", WALL)
+        assert _admit(
+            conn,
+            book,
+            fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", u="1", risk="0.2"),
+        ).ok
+    finally:
+        conn.close()
+
+
 def test_two_admissions_race_to_one_slot_and_one_day(tmp_path: Path) -> None:
     conn, fp = _account(tmp_path, "race.db", policy="strict")
     _inert(conn, "quick_max_concurrent", "1")
@@ -796,6 +841,7 @@ def test_refusal_order_streak_before_slots_before_group_before_day(tmp_path: Pat
             pnl="-1",
             when=WALL,
         )
+        _finish_settle(conn, fp, "intent-1", "BTCUSDT", WALL)
         assert _admit(
             conn, book, fp, symbol="ETHUSDT", holder="entry-eth", proposal=_deal("intent-eth", risk="1")
         ).ok
@@ -812,6 +858,7 @@ def test_refusal_order_streak_before_slots_before_group_before_day(tmp_path: Pat
             pnl="-1",
             when=WALL,
         )
+        _finish_settle(conn, fp, "intent-eth", "ETHUSDT", WALL)
         # Two losses, a full slot from a new open plan, and a day cap that would also fire.
         assert (
             _admit(
@@ -1261,7 +1308,7 @@ def test_funding_without_an_exit_does_not_invent_a_close_time() -> None:
         "event_ts_ms": 10,
     }
     funding = (("intent-1", Decimal("-0.01"), 50),)
-    assert _closed_rows([_Flat()], [plan], [fill], funding, now_ms=100) == "closed_exit"
+    assert _closed_rows([_Flat()], [plan], [fill], funding, now_ms=100) == []
 
 
 def test_window_matches_day_window_for_the_frozen_clock() -> None:

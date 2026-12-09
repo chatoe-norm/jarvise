@@ -277,10 +277,12 @@ def _assess(
     from jarvise_assist.quick_config import get_quick_config
     from jarvise_assist.quick_live.ledger import (
         LedgerResult,
+        _episodes,
         _fills,
         _funding_attributions,
         _funding_settles,
         _plan_rows,
+        _settling,
         day_gross_loss_usdt,
     )
     from jarvise_assist.quick_live.repo import inert_overrides
@@ -335,10 +337,20 @@ def _assess(
     if type(exposure) is not Decimal or not exposure.is_finite() or exposure < 0:
         return LedgerResult(False, "policy_invalid", detail="exposure")
     intents = getattr(view, "intents", ())
+    episodes = _episodes(conn, venue)
     slots = 0
     positions: list[tuple[str, str]] = []
     for intent in intents:
         held = policy_slot(intent)
+        # A naturally flat generation keeps its slot until losses_complete.
+        # The projected slot stays 0. The group count does not include it.
+        if held == 0 and _settling(
+            str(getattr(intent, "phase", "")),
+            str(getattr(intent, "intent_id", "")),
+            episodes,
+        ):
+            slots += 1
+            continue
         slots += held
         if held > 0:
             positions.append((str(intent.symbol), str(intent.side)))
@@ -621,10 +633,12 @@ def _closed_rows(
     """``(closed_ms, net_r)`` for flat bot plans. A future close is left out.
 
     ``closed_ms`` is the latest exit or close fill. Entry fills and funding
-    change the net and never the close time. Funding with no exit time is
-    ``closed_exit``. ``net_r`` is the signed sum of that plan's fee, trade,
-    and funding segments divided by its own planned risk in USDT. A row that
-    cannot be priced returns a detail token instead of a default.
+    change the net and never the close time. A flat with no exit fill is left
+    out of the streak: an external close has no bot exit fill, and borrowing
+    a funding time would move the close. ``net_r`` is the signed sum of that
+    plan's fee, trade, and funding segments divided by its own planned risk
+    in USDT. A row that cannot be priced returns a detail token instead of a
+    default.
     """
     by_plan = {str(plan["intent_id"]): plan for plan in plans}
     by_fill: dict[str, list[sqlite3.Row]] = {}
@@ -677,10 +691,8 @@ def _closed_rows(
                 return "closed_funding"
             net += amount
             saw_segment = True
-        if not saw_segment:
+        if not saw_segment or not exit_times:
             continue
-        if not exit_times:
-            return "closed_exit"
         closed_ms = max(exit_times)
         if closed_ms > now_ms:
             continue
