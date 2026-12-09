@@ -230,6 +230,20 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "quick_alert_flush_max",
         "quick_alert_send_timeout_s",
         "quick_guard_incomplete_grace_passes",
+        "quick_spread_sampling_on",
+        "quick_spread_sample_interval_s",
+        "quick_spread_retention_days",
+        "quick_confirm_sample_budget_ms",
+        "quick_spread_bps_major",
+        "quick_spread_bps_paxg",
+        "quick_spread_pct_of_stop",
+        "quick_spread_hard_bps",
+        "quick_mark_last_dev_pct",
+        "quick_mark_last_dev_pct_paxg",
+        "quick_quote_max_age_rest_ms",
+        "quick_candle_close_grace_s",
+        "quick_candle_max_age_mult",
+        "quick_candle_read_limit",
     ]
     entry = INERT_REGISTRY[0]
     assert entry.alias == "dbbusy"
@@ -364,6 +378,7 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         assert "jarvise_assist.quick_live" not in text
 
 
+_EXECUTE_SAMPLE_IMPORT = "from jarvise_assist.quick_live.sampler import schedule_confirm_sample"
 _EXECUTE_SWEEP_IMPORT = """from jarvise_assist.quick_live.main_sweep import (
     QuickSweepReadError,
     quick_sweep_exempt_ids,
@@ -378,6 +393,20 @@ _WATCH_SWEEP_IMPORT = """from jarvise_assist.quick_live.main_sweep import (
 
 
 _JOBS_MONITOR_IMPORT = "from jarvise_assist.quick_live.monitor import start_quick_monitor"
+
+
+def _quick_live_refs(name: str) -> int:
+    """execute.py: the sweep import plus the PR-4a-3 confirm-sample import (D11)."""
+    return 2 if name == "execute.py" else 1
+
+
+def _assert_sample_hook(name: str, text: str) -> None:
+    if name != "execute.py":
+        assert "schedule_confirm_sample" not in text, name
+        return
+    assert _EXECUTE_SAMPLE_IMPORT in text
+    assert text.count("schedule_confirm_sample(") == 1
+    assert "schedule_confirm_sample(conn, intent)" in text
 
 
 def test_existing_src_does_not_import_quick_live() -> None:
@@ -405,8 +434,9 @@ def test_existing_src_does_not_import_quick_live() -> None:
             assert "quick_live.ledger" not in text, path
             continue
         if path in sweep_imports:
-            assert text.count("jarvise_assist.quick_live") == 1, path
+            assert text.count("jarvise_assist.quick_live") == _quick_live_refs(path.name), path
             assert sweep_imports[path] in text, path
+            _assert_sample_hook(path.name, text)
             assert "quick_live.repo" not in text, path
             assert "quick_live.ledger" not in text, path
             assert "import quick_live" not in text, path
@@ -429,8 +459,9 @@ def test_main_paths_do_not_import_quick_repo() -> None:
     for name in ("execute.py", "watch.py", "store.py", "quick_execute.py"):
         text = (root / name).read_text(encoding="utf-8")
         if name in sweep_imports:
-            assert text.count("jarvise_assist.quick_live") == 1, name
+            assert text.count("jarvise_assist.quick_live") == _quick_live_refs(name), name
             assert sweep_imports[name] in text, name
+            _assert_sample_hook(name, text)
             assert "quick_live.repo" not in text, name
             assert "quick_live.ledger" not in text, name
         else:

@@ -71,6 +71,7 @@ from jarvise_assist.quick_live.main_sweep import (
     quick_sweep_exemption_on,
     without_exempt_ids,
 )
+from jarvise_assist.quick_live.sampler import schedule_confirm_sample
 from jarvise_assist.quick_tags import MSG_QUICK_OPEN, quick_symbols
 from jarvise_assist.shared_admission import (
     AdmissionSnap,
@@ -5837,6 +5838,8 @@ def handle_exec_callback(
                         else:
                             send(text)
                         return {"ok": False, "reason": guard}
+                    if is_quick_ey:
+                        schedule_confirm_sample(conn, intent)
                     if is_quick_ey and assist_execute_mode() == "live":
                         # One SQLite transaction: registration + card → registered BEFORE exchange.
                         # Use the final persisted preview (post-guard re-size), not the pre-guard capture.

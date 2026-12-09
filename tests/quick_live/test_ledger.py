@@ -1844,8 +1844,11 @@ def test_main_modules_do_not_import_the_ledger() -> None:
     for name in ("execute.py", "watch.py", "store.py", "quick_execute.py"):
         text = (root / name).read_text(encoding="utf-8")
         if name in sweep_imports:
-            assert text.count("jarvise_assist.quick_live") == 1, name
+            expected = 2 if name == "execute.py" else 1
+            assert text.count("jarvise_assist.quick_live") == expected, name
             assert sweep_imports[name] in text, name
+            if name == "execute.py":
+                assert "from jarvise_assist.quick_live.sampler import schedule_confirm_sample" in text
             assert "quick_live.repo" not in text, name
             assert "quick_live.ledger" not in text, name
         else:
