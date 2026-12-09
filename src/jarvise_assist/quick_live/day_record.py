@@ -44,6 +44,7 @@ from decimal import Context, Decimal, localcontext
 from jarvise_assist.quick_live.policy import (
     POLICY_DECIMAL_PREC,
     PolicyInput,
+    day_cap_blocks_usdt,
     day_window,
     evaluate,
     load_policy_settings,
@@ -419,8 +420,20 @@ def _assess(
         return LedgerResult(False, decision.reason, detail=decision.detail)
     if lock_applies:
         return LedgerResult(False, "streak_lock")
-    if not decision.ok:
+    exact_cap = day_cap_blocks_usdt(
+        loss_usdt,
+        exposure,
+        bundle_risk,
+        record.u,
+        record.day_start_equity,
+        policy.day_loss_cap_r,
+        policy.day_loss_cap_pct,
+        policy.cap_tol_pct,
+    )
+    if not decision.ok and decision.reason != "day_cap":
         return LedgerResult(False, decision.reason, detail=decision.detail)
+    if exact_cap:
+        return LedgerResult(False, "day_cap")
     return None
 
 

@@ -28,6 +28,7 @@ from jarvise_assist.quick_live.policy import (
     consecutive_losses,
     cost_margin_c,
     day_cap_blocks,
+    day_cap_blocks_usdt,
     day_window,
     evaluate,
     group_blocks,
@@ -153,6 +154,29 @@ def test_cost_margin_at_defaults_is_the_spec_figure() -> None:
     assert cost_margin_c(settings, Decimal(7)) == Decimal("0.015")
     room = Decimal(2) * Decimal("1.02")
     assert day_cap_blocks(Decimal(0), Decimal(0), room, Decimal(2), Decimal(2)) is False
+    unit = Decimal("0.70")
+    tie = day_cap_blocks_usdt(
+        Decimal("3.989"),
+        Decimal(0),
+        Decimal("0.13"),
+        unit,
+        Decimal(200),
+        Decimal(0),
+        Decimal(2),
+        Decimal(2),
+    )
+    over = day_cap_blocks_usdt(
+        Decimal("3.990"),
+        Decimal(0),
+        Decimal("0.13"),
+        unit,
+        Decimal(200),
+        Decimal(0),
+        Decimal(2),
+        Decimal(2),
+    )
+    assert tie is False
+    assert over is True
 
 
 def test_defaults_pass_both_invariants() -> None:

@@ -502,6 +502,52 @@ def day_cap_blocks(
         return gross + exposure + proposed > room
 
 
+def day_cap_blocks_usdt(
+    loss_usdt: Decimal,
+    open_exposure_u: Decimal,
+    proposed_u: Decimal,
+    unit_usdt: Decimal,
+    equity_usdt: Decimal,
+    cap_r: Decimal,
+    cap_pct: Decimal,
+    tol_pct: Decimal,
+) -> bool:
+    """Refuse when the exact USDT total is strictly above the tighter leg.
+
+    The percent leg is ``equity × cap_pct / 100``. The R leg is ``cap_r × unit``.
+    A leg of 0 is off. Both off never blocks. Dividing the loss by U and then
+    rounding the room can refuse a total that equals the cap. This comparison
+    does not do that. A tie is admitted. A negative input raises ``ValueError``.
+    """
+    with localcontext(_POLICY_MONEY):
+        loss = _decimal(loss_usdt, "loss_usdt")
+        exposure = _decimal(open_exposure_u, "open_exposure_u")
+        proposed = _decimal(proposed_u, "proposed_u")
+        unit = _decimal(unit_usdt, "unit_usdt")
+        equity = _decimal(equity_usdt, "equity_usdt")
+        r_leg = _decimal(cap_r, "cap_r")
+        pct_leg = _decimal(cap_pct, "cap_pct")
+        tol = _decimal(tol_pct, "tol_pct")
+        if min(loss, exposure, proposed, tol, r_leg, pct_leg) < 0:
+            raise ValueError("day_cap")
+        legs: list[Decimal] = []
+        if r_leg > 0:
+            if not unit.is_finite() or unit <= 0:
+                raise ValueError("unit_usdt")
+            legs.append(r_leg * unit)
+        if pct_leg > 0:
+            if not equity.is_finite() or equity <= 0:
+                raise ValueError("equity_usdt")
+            legs.append(equity * pct_leg / _HUNDRED)
+        if not legs:
+            return False
+        if not unit.is_finite() or unit <= 0:
+            raise ValueError("unit_usdt")
+        room = min(legs) * (_ONE + tol / _HUNDRED)
+        total = loss + (exposure + proposed) * unit
+        return total > room
+
+
 def classify_trade(net_r: Decimal, min_r: Decimal) -> TradeClass:
     """``loss`` when ``net_r <= -min_r``, ``win`` when ``net_r >= +min_r``, else ``flat``.
 

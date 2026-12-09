@@ -321,6 +321,59 @@ def test_day_cap_tie_is_admitted_and_just_over_is_refused(tmp_path: Path) -> Non
         over.close()
 
 
+def test_exact_usdt_tie_is_admitted_and_one_unit_over_is_refused(tmp_path: Path) -> None:
+    """U 0.70 and a 3.989 loss plus 0.13 U lands on 4.08. Strict > admits the tie."""
+    tie, tie_fp = _account(tmp_path, "tie-usdt.db", policy="strict")
+    over, over_fp = _account(tmp_path, "over-usdt.db", policy="strict")
+    try:
+        for db in (tie, over):
+            _open_policy(db, risk="0.35")
+            _inert(db, "quick_day_loss_cap_r", "0")
+            _inert(db, "quick_day_loss_cap_pct", "2")
+            _inert(db, "quick_cap_tol_pct", "2")
+            db.commit()
+        for db, fp, pnl in ((tie, tie_fp, "-3.989"), (over, over_fp, "-3.990")):
+            book = _book("200")
+            assert _admit(db, book, fp, proposal=_deal(u="0.70", risk="0.2")).ok
+            _close(
+                db,
+                fp,
+                book,
+                intent="intent-1",
+                symbol="BTCUSDT",
+                entry_id="55",
+                exit_id="56",
+                entry_trade=1,
+                exit_trade=2,
+                pnl=pnl,
+                when=WALL,
+            )
+            _finish_settle(db, fp, "intent-1", "BTCUSDT", WALL)
+        tie_book = _book("200")
+        admitted = _admit(
+            tie,
+            tie_book,
+            tie_fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", u="0.70", risk="0.13"),
+        )
+        assert admitted.ok, admitted.reason
+        over_book = _book("200")
+        refused = _admit(
+            over,
+            over_book,
+            over_fp,
+            symbol="ETHUSDT",
+            holder="entry-eth",
+            proposal=_deal("intent-eth", u="0.70", risk="0.13"),
+        )
+        assert refused.reason == "day_cap"
+    finally:
+        tie.close()
+        over.close()
+
+
 def test_legs_off_does_not_apply_the_caller_cap(tmp_path: Path) -> None:
     """Dropping the policy replacement and restoring ``Proposal.risk_cap_u`` fails this."""
     conn, fp = _account(tmp_path)
