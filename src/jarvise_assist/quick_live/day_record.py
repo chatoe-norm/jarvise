@@ -94,6 +94,7 @@ class StreakState:
     locked_day_id: str | None
     reenable_baseline_ms: int
     set_by: str
+    locked_at_ms: int | None = None
 
 
 def read_admission_equity(reader: object) -> Decimal | None:
@@ -184,7 +185,13 @@ def reenable_streak(
 
 
 def persist_policy_writes(conn: sqlite3.Connection, writes: PolicyWrites) -> None:
-    """Insert the staged day row and lock. Conflict on the day keeps the first U."""
+    """Insert the staged day row and lock. Conflict on the day keeps the first U.
+
+    A lock update requires the stored re-enable baseline to still be the one
+    the assessment read, and the new clock to be at or after that baseline.
+    An owner clear that moved the baseline, or a clock before it, is left
+    unlocked.
+    """
     if writes.day is not None:
         conn.execute(
             """
@@ -208,9 +215,13 @@ def persist_policy_writes(conn: sqlite3.Connection, writes: PolicyWrites) -> Non
                 locked_at_ms=excluded.locked_at_ms,
                 locked_day_id=excluded.locked_day_id,
                 set_by='ledger'
-            WHERE assist_quick_streak_lock.locked=0
-               OR assist_quick_streak_lock.locked_at_ms IS NULL
-               OR excluded.locked_at_ms > assist_quick_streak_lock.locked_at_ms
+            WHERE assist_quick_streak_lock.reenable_baseline_ms = excluded.reenable_baseline_ms
+              AND excluded.locked_at_ms >= assist_quick_streak_lock.reenable_baseline_ms
+              AND (
+                assist_quick_streak_lock.locked = 0
+                OR assist_quick_streak_lock.locked_at_ms IS NULL
+                OR excluded.locked_at_ms > assist_quick_streak_lock.locked_at_ms
+              )
             """,
             writes.lock,
         )
@@ -275,7 +286,6 @@ def _assess(
     settings: object,
     writes: PolicyWrites,
 ) -> object | None:
-    from jarvise_assist.quick_config import get_quick_config
     from jarvise_assist.quick_live.ledger import (
         LedgerResult,
         _episodes,
@@ -296,18 +306,20 @@ def _assess(
     fee = _strict_setting(conn, "quick_fee_bps_per_side", missing_default=True)
     if fee is None:
         return LedgerResult(False, "policy_invalid", detail="quick_fee_bps_per_side")
-    config = get_quick_config(conn)
-    same_side = config.values.get("quick_same_side_cap")
-    if risk is None or fee is None or type(same_side) is not int or isinstance(same_side, bool):
-        return LedgerResult(False, "policy_invalid", detail="config")
-    if same_side < 1:
-        return LedgerResult(False, "policy_invalid", detail="same_side_cap")
+    same_side = _strict_int_setting(conn, "quick_same_side_cap", missing_default=True)
+    if same_side is None:
+        return LedgerResult(False, "policy_invalid", detail="quick_same_side_cap")
     policy = load_policy_settings(inert_overrides(conn))
     reasons = validate_invariants(policy, risk, fee)
     if reasons:
         return LedgerResult(False, "policy_invalid", detail=",".join(reasons))
     if equity is None or type(equity) is not Decimal or not equity.is_finite() or equity <= 0:
         return LedgerResult(False, EQUITY_UNAVAILABLE)
+    streak = _read_streak(conn, venue, account_fp, now_ms)
+    if isinstance(streak, str):
+        return LedgerResult(False, "policy_invalid", detail=streak)
+    if streak.locked and streak.locked_at_ms is not None and now_ms < streak.locked_at_ms:
+        return LedgerResult(False, "policy_invalid", detail="stale_clock")
     record = _day_record(
         conn,
         venue=venue,
@@ -320,6 +332,8 @@ def _assess(
     )
     if not isinstance(record, DayRecord):
         return LedgerResult(False, "policy_invalid", detail="day_record")
+    if now_ms < record.frozen_at_ms:
+        return LedgerResult(False, "policy_invalid", detail="stale_clock")
     if bundle_unit != record.u:
         return LedgerResult(False, U_MISMATCH)
     loss_usdt, incomplete = day_gross_loss_usdt(
@@ -378,9 +392,6 @@ def _assess(
     )
     if isinstance(closed, str):
         return LedgerResult(False, "policy_invalid", detail=closed)
-    streak = _read_streak(conn, venue, account_fp, now_ms)
-    if isinstance(streak, str):
-        return LedgerResult(False, "policy_invalid", detail=streak)
     count = max_consecutive_losses(
         closed,
         day_start_ms=record.day_start_ms,
@@ -606,7 +617,8 @@ def _read_streak(
         return "streak_row"
     if not locked and day_id not in (None, ""):
         return "streak_row"
-    return StreakState(locked, day_id, baseline, actor)
+    stamp = locked_at if locked and type(locked_at) is int else None
+    return StreakState(locked, day_id, baseline, actor, stamp)
 
 
 def _lock_inside_its_window(
@@ -647,13 +659,15 @@ def _closed_rows(
 ) -> list[tuple[int, Decimal]] | str:
     """``(closed_ms, net_r)`` for flat bot plans. A future close is left out.
 
-    ``closed_ms`` is the latest exit or close fill. Entry fills and funding
-    change the net and never the close time. A flat with no exit fill is left
-    out of the streak: an external close has no bot exit fill, and borrowing
-    a funding time would move the close. ``net_r`` is the signed sum of that
-    plan's fee, trade, and funding segments divided by its own planned risk
-    in USDT. A row that cannot be priced returns a detail token instead of a
-    default.
+    ``closed_ms`` is the latest linked exit or close fill. Entry fills and
+    funding change the net and never the close time. Funding whose event
+    time is after ``now_ms`` is left out of the net. A flat generation with
+    a linked entry and no linked reducing fill returns
+    ``fill_evidence_missing`` instead of being dropped. A flat with no linked
+    entry stays out: it was not a filled bot generation. ``net_r`` is the
+    signed sum of that plan's fee, trade, and counted funding divided by its
+    own planned risk in USDT. A row that cannot be priced returns a detail
+    token instead of a default.
     """
     by_plan = {str(plan["intent_id"]): plan for plan in plans}
     by_fill: dict[str, list[sqlite3.Row]] = {}
@@ -680,12 +694,14 @@ def _closed_rows(
             return "closed_plan"
         net = Decimal(0)
         exit_times: list[int] = []
-        from jarvise_assist.quick_live.ledger import _REDUCING_LEGS, net_trade_amount
+        from jarvise_assist.quick_live.ledger import _ENTRY_LEGS, _REDUCING_LEGS, net_trade_amount
 
         saw_segment = False
+        saw_entry = False
         for fill in by_fill.get(intent_id, []):
             if fill["leg"] is None:
                 continue
+            leg = str(fill["leg"])
             text, other = net_trade_amount(
                 str(fill["realized_pnl"] or "0"),
                 str(fill["commission"] or "0"),
@@ -699,13 +715,20 @@ def _closed_rows(
                 return "closed_fee"
             net += piece
             saw_segment = True
-            if str(fill["leg"]) in _REDUCING_LEGS:
+            if leg in _ENTRY_LEGS:
+                saw_entry = True
+            if leg in _REDUCING_LEGS:
                 exit_times.append(int(fill["event_ts_ms"]))
-        for amount, _when in by_funding.get(intent_id, []):
-            if not amount.is_finite():
+        for amount, when in by_funding.get(intent_id, []):
+            if not amount.is_finite() or type(when) is not int:
                 return "closed_funding"
+            # A credit dated after the admission clock must not flatten a loss.
+            if when > now_ms:
+                continue
             net += amount
             saw_segment = True
+        if saw_entry and not exit_times:
+            return "fill_evidence_missing"
         if not saw_segment or not exit_times:
             continue
         closed_ms = max(exit_times)
@@ -755,7 +778,7 @@ def _strict_setting(
 
     A missing fee row uses the registry default. A missing risk row does not:
     there is no admission default. The lenient clamp in ``get_quick_config``
-    stays on the display path.
+    stays on the display path. Integer keys use ``_strict_int_setting``.
     """
     from jarvise_assist.quick_config import QUICK_CONFIG
 
@@ -773,12 +796,53 @@ def _strict_setting(
     return parsed
 
 
+def _strict_int_setting(
+    conn: sqlite3.Connection,
+    key: str,
+    *,
+    missing_default: bool,
+) -> int | None:
+    """The stored integer, or ``None`` when it is garbled or outside the registry.
+
+    A missing ``quick_same_side_cap`` row uses the registry entry default,
+    the same rule as a missing fee row. That default is the registry constant,
+    not ``JARVISE_QUICK_SAME_SIDE_CAP``, and a stored value is never clamped.
+    Non-integral text, including ``1.5``, is refused. ``get_quick_config``
+    still clamps for display.
+    """
+    from jarvise_assist.quick_config import QUICK_CONFIG
+
+    entry = next((item for item in QUICK_CONFIG if item.key == key), None)
+    if entry is None or entry.type != "int":
+        return None
+    if type(entry.default) is not int or type(entry.hard_min) is not int or type(entry.hard_max) is not int:
+        return None
+    text = _setting_text(conn, key)
+    if text is None:
+        if not missing_default:
+            return None
+        if entry.default < entry.hard_min or entry.default > entry.hard_max:
+            return None
+        return entry.default
+    parsed = _stored_int(text)
+    if parsed is None or parsed < entry.hard_min or parsed > entry.hard_max:
+        return None
+    return parsed
+
+
+def _stored_int(text: str) -> int | None:
+    parsed = _stored_decimal(text)
+    if parsed is None or parsed != parsed.to_integral_value():
+        return None
+    return int(parsed)
+
+
 def _setting_text(conn: sqlite3.Connection, key: str) -> str | None:
     if key == "quick_risk_pct":
         row = conn.execute(
             "SELECT CAST(risk_pct AS TEXT) AS text FROM assist_quick_settings WHERE id=1"
         ).fetchone()
-    elif key == "quick_fee_bps_per_side":
+    elif key in {"quick_fee_bps_per_side", "quick_same_side_cap"}:
         row = conn.execute("SELECT value AS text FROM assist_quick_config WHERE key=?", (key,)).fetchone()
     else:
         return None
