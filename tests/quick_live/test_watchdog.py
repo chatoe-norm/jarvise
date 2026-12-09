@@ -1890,6 +1890,21 @@ def test_valid_ttl_survives_a_malformed_unrelated_override(tmp_path: Path) -> No
 
 def test_both_bad_overrides_stay_indeterminate(tmp_path: Path) -> None:
     path, conn, _fp = _prepare(tmp_path, "ttl-both.db", armed=True)
+    # Relaxed admission seeds five valid policy overrides. Drop them so only
+    # the two malformed rows remain; a kept valid row would look armed.
+    conn.execute(
+        """
+        DELETE FROM assist_quick_inert_setting
+        WHERE key IN (
+            'quick_day_loss_cap_r',
+            'quick_day_loss_cap_pct',
+            'quick_max_concurrent',
+            'quick_group_same_dir_cap',
+            'quick_max_consec_losses'
+        )
+        """
+    )
+    conn.commit()
     poll_at = WALL + 1_000_000
     _raw_setting(conn, "quick_ledger_plan_no_attempt_ttl_s", "nope")
     _raw_setting(conn, "quick_db_busy_ms", "nope")
