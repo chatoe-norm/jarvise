@@ -227,6 +227,64 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes
 
 Do not `down`. Do not stop `hermes-egress` or `hermes-ingest` for this rollback.
 
+#### Cutover from the out-of-tree override (`/root/hermes-dashboard.compose.yml`)
+
+A read-only VPS check on 2026-12-09 found `jarvise-hermes-dashboard-proxy-1` already running, healthy, and publishing `100.89.171.36:9119`. That container exists only through the out-of-tree override `/root/hermes-dashboard.compose.yml`. Its config files are `/opt/jarvise/docker-compose.yml`, `docker-compose.prod.yml`, and `/root/hermes-dashboard.compose.yml`. The override defines the Hermes env and networks and the `hermes-dashboard-proxy` service, mounts the script from `/root/hermes-dashboard-proxy.py` (an old copy), and uses a literal connect-only healthcheck. `main` has no such service, so GitHub Deploy reports `jarvise-hermes-dashboard-proxy-1` as an orphan container.
+
+Merging this branch puts `hermes-dashboard-proxy` in the repo compose, so that orphan note disappears. The service is under profile `hermes`. Default GitHub Deploy `up` does not pass `--profile hermes`, so it never starts the proxy, never stops it, and never recreates the running container. Cutover is an owner step, outside Deploy.
+
+Run the cutover outside **:14–:27 Asia/Bangkok**, only after this branch is merged and `/opt/jarvise` has the merged files. Work from `/opt/jarvise`. Do not `down`. Do not build an image. Do not set `JARVISE_LIVE_TRADING`, `JARVISE_QUICK_EXECUTE`, `JARVISE_ASSIST_REDUCE`, `JARVISE_ASSIST_CANCEL_OWNER`, or `JARVISE_DIGEST_PRODUCER`.
+
+1. Keep `/root/hermes-dashboard.compose.yml` and `/root/hermes-dashboard-proxy.py` untouched. They are the rollback until step 5.
+
+2. Confirm the merged script is on the host:
+
+```bash
+test -f /opt/jarvise/infra/docker/hermes-dashboard-proxy.py
+```
+
+3. Recreate by name with the repo files only. The compose prefix is `docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes` and omits `-f /root/hermes-dashboard.compose.yml`. Recreate `hermes` first: its networks and dashboard env now come from the repo, and the proxy joins those networks. Then start the proxy with `--no-deps` so that command does not recreate `hermes` again. Never `down`.
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  up -d --no-build --pull never hermes
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  up -d --no-build --pull never --no-deps hermes-dashboard-proxy
+```
+
+4. Verify before deleting the override:
+
+   - `jarvise-hermes-dashboard-proxy-1` is healthy.
+   - The config-files label (`com.docker.compose.project.config_files`) lists `/opt/jarvise/docker-compose.yml` and `/opt/jarvise/docker-compose.prod.yml` and no longer lists `/root/hermes-dashboard.compose.yml`.
+   - `GET http://100.89.171.36:${HERMES_DASHBOARD_PORT:-9119}/api/status` on the Tailscale address shows `auth_required` true and `basic` in `auth_providers`.
+   - The published port is the Tailscale IP only (`100.89.171.36:9119`).
+   - `docker ps` shows no orphan warning for `jarvise-hermes-dashboard-proxy-1`. The same repo-file prefix with `--profile hermes` and `ps` shows none either.
+
+5. Only after step 4 passes, remove the override file and the old script copy:
+
+```bash
+rm /root/hermes-dashboard.compose.yml /root/hermes-dashboard-proxy.py
+```
+
+Cutover rollback uses the override that step 1 kept. Stop and remove only the proxy, then recreate `hermes` and the proxy again with `-f /root/hermes-dashboard.compose.yml` on the prefix, the same way the container was started before this cutover. That returns `hermes` to the override's networks and env. Do not `down`. Do not remove the override file on this path.
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml -f /root/hermes-dashboard.compose.yml --profile hermes \
+  stop hermes-dashboard-proxy
+docker compose -f docker-compose.yml -f docker-compose.prod.yml -f /root/hermes-dashboard.compose.yml --profile hermes \
+  rm -f hermes-dashboard-proxy
+docker compose -f docker-compose.yml -f docker-compose.prod.yml -f /root/hermes-dashboard.compose.yml --profile hermes \
+  up -d --no-build --pull never hermes
+docker compose -f docker-compose.yml -f docker-compose.prod.yml -f /root/hermes-dashboard.compose.yml --profile hermes \
+  up -d --no-build --pull never --no-deps hermes-dashboard-proxy
+```
+
+After cutover the running proxy is the repo service:
+
+- The script is `/opt/jarvise/infra/docker/hermes-dashboard-proxy.py`. It reads the new limits: `HERMES_DASHBOARD_PROXY_MAX_CONNS` (default `16`), `HERMES_DASHBOARD_PROXY_IDLE_TIMEOUT_S` (default `300`), `HERMES_DASHBOARD_PROXY_BUFFER_BYTES` (default `65536`), `HERMES_DASHBOARD_PROXY_BACKLOG` (default `64`), and `HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT_S` (default `3`). The old mount was `/root/hermes-dashboard-proxy.py`.
+- The healthcheck runs that script with `--healthcheck`. It checks `GET /api/status` through the proxy and passes only when `auth_required` is true and `basic` is in `auth_providers`. Missing dashboard credentials make the container unhealthy. The override healthcheck was a literal connect-only check.
+- `user` follows `HERMES_UID`:`HERMES_GID` (default `10000`:`10000`), the same pair as the Hermes image build args.
+
 ## Hermes Desktop และค่าที่อยู่ถาวร
 
 Hermes Desktop ต่อ remote gateway ที่ `http://<TAILSCALE_IP>:<HERMES_DASHBOARD_PORT>` (default พอร์ต `9119`). ลงชื่อเข้าใช้ด้วย basic auth. ค่านี้ไม่เปิด live, ไม่เปลี่ยน allowlist, และไม่แตะ LearningYard (`127.0.0.1:8642`).

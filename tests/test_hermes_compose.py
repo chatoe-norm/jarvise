@@ -496,6 +496,21 @@ def test_hermes_dashboard_proxy_limits_interpolate() -> None:
     assert "2 threads" in doc or "2 thread" in doc
 
 
+def test_dashboard_override_cutover_doc_commands_omit_down() -> None:
+    """Owner cutover stays in the runbook, and its command blocks never compose down."""
+    doc = (ROOT / "docs" / "ops" / "hermes-stage-a.md").read_text(encoding="utf-8")
+    heading = "Cutover from the out-of-tree override (`/root/hermes-dashboard.compose.yml`)"
+    assert heading in doc
+    start = doc.index(heading)
+    nxt = doc.find("\n## ", start)
+    section = doc[start:] if nxt < 0 else doc[start:nxt]
+    assert "/root/hermes-dashboard.compose.yml" in section
+    commands = re.findall(r"```bash\n(.*?)```", section, re.S)
+    assert commands
+    for command in commands:
+        assert "down" not in command
+
+
 def test_hermes_openrouter_key_is_not_the_shared_host_key() -> None:
     text = COMPOSE.read_text(encoding="utf-8")
     hermes = _service_block(text, "hermes")
