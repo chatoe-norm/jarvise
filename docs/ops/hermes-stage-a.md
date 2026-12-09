@@ -62,14 +62,30 @@ Completed runs without `runtime.provider` and `runtime.model` fail closed (`prov
 | Capability | Stage A |
 | --- | --- |
 | Public HTTPS web research via CONNECT proxy | Yes, port 443 and `allow_suffixes` only (Hermes → `hermes-egress`) |
-| Digest Markdown write | Adapter only. Canonical dir `data/hermes/digests` (`JARVISE_HERMES_DIGEST_DIR`, container `/data/hermes/digests`). Smoke still requires the final name `pilot-digests` |
-| Canonical digest directory | `data/hermes/digests`. Jobs mounts it read-only at `/digests`. Code does not copy historical OpenClaw digests |
+| Digest Markdown write | Adapter only. Canonical dir `data/hermes/digests`. Compose sets `JARVISE_HERMES_DIGEST_DIR` from `HERMES_INGEST_DIGEST_DIR` (default `/data/hermes/digests`). Smoke still requires the final name `pilot-digests` |
+| Canonical digest directory | `data/hermes/digests`. Jobs mounts it read-only at `/digests` and again at `/app/data/hermes/digests`. `JARVISE_NEWS_DIGEST_DIR` and `JARVISE_SHADOW_DIGEST_DIR` are both `/digests`. Code does not copy historical OpenClaw digests |
 | Messaging / Telegram / Discord | Disabled |
 | Approvals / shell / terminal / file / orders | Disabled in template + MCP `--tools-only` |
 | Qdrant / jobs / web / Redis / ledger | No network path (internal Hermes nets only) |
 | Hermes dashboard (Desktop remote gateway) | `hermes-dashboard-proxy` publishes `${TAILSCALE_IP}:${HERMES_DASHBOARD_PORT:-9119}` only. Basic auth required. `hermes` publishes no host port |
 | Host port 8642 | Not published (LearningYard owns `127.0.0.1:8642`) |
 | Cursor MCP | Opt-in SSH stdio example only (`scripts/hermes-mcp-stdio.ps1`) |
+
+## Smoke-only digest directory
+
+`hermes-ingest` does not hardcode the digest directory. Compose sets `JARVISE_HERMES_DIGEST_DIR` from `HERMES_INGEST_DIGEST_DIR`, and the default is `/data/hermes/digests`. Setting `JARVISE_HERMES_DIGEST_DIR` in the host environment does not change the container: the compose file reads `HERMES_INGEST_DIGEST_DIR`.
+
+A smoke run (`JARVISE_HERMES_SMOKE=1`) is refused unless that directory's final name is `pilot-digests`. For one smoke, point the adapter at the pilot tree and recreate only `hermes-ingest`:
+
+```bash
+cd /opt/jarvise
+HERMES_INGEST_DIGEST_DIR=/data/hermes/pilot-digests \
+JARVISE_HERMES_SMOKE=1 \
+  docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  up -d --no-deps --force-recreate hermes-ingest
+```
+
+The host directory `data/hermes/pilot-digests` is already mounted at `/data/hermes/pilot-digests`. After the smoke, unset `HERMES_INGEST_DIGEST_DIR` (or set it back to `/data/hermes/digests`), set `JARVISE_HERMES_SMOKE=0`, and recreate `hermes-ingest` again before the next real slot. Do not point smoke at `data/hermes/digests`. Image pins in the table above are unchanged by this override.
 
 ## Resource bounds
 
@@ -110,7 +126,7 @@ Stage A does **not** query production. Canonical cutover stays blocked until a l
 
 This branch is the Stage C repo change. OpenClaw is already stopped on the VPS and is no longer in compose. Chana's cutover OK is the owner's order for this retirement. Follow [Post-merge ops runbook](#post-merge-ops-runbook-2026-12-10) after merge. Do not run a bare `docker compose --profile hermes up -d`.
 
-An OpenClaw backup taken before retirement is retained for `JARVISE_HERMES_OPENCLAW_BACKUP_RETENTION_DAYS` (default **30** days; cutover procedure only, not read by the running stack). The nightly job `infra/backup/backup.sh` prunes dated backups under `backups/` after `JARVISE_BACKUP_KEEP` (default **14** days) and now writes `hermes-digests.tgz` instead of `openclaw.tgz`. Archive the pre-cutover OpenClaw backup outside `backups/`. Raising `JARVISE_BACKUP_KEEP` alone does not protect that copy: when `JARVISE_BACKUP_DEST` is set, the job runs `rsync -a --delete` of `backups/` onto the destination and deletes anything there that is not in `backups/`. A cutover or OpenClaw archive stored inside the mirror destination is deleted on the next off-box sync. Archive it outside `backups/` and outside the mirror destination. The 14-day prune still deletes a copy that was left under `backups/`.
+An OpenClaw backup taken before retirement is retained for `JARVISE_HERMES_OPENCLAW_BACKUP_RETENTION_DAYS` (default **30** days; cutover procedure only, not read by the running stack). The nightly job `infra/backup/backup.sh` prunes dated backups under `backups/` after `JARVISE_BACKUP_KEEP` (default **14** days) and now writes `hermes-digests.tgz` and, when `data/openclaw/exports/tactics` exists, `tactics.tgz`. It does not write `openclaw.tgz`. Archive the pre-cutover OpenClaw backup outside `backups/`. Raising `JARVISE_BACKUP_KEEP` alone does not protect that copy: when `JARVISE_BACKUP_DEST` is set, the job runs `rsync -a --delete` of `backups/` onto the destination and deletes anything there that is not in `backups/`. A cutover or OpenClaw archive stored inside the mirror destination is deleted on the next off-box sync. Archive it outside `backups/` and outside the mirror destination. The 14-day prune still deletes a copy that was left under `backups/`.
 
 ### Stage C search-backend host
 
@@ -122,10 +138,10 @@ Owner steps after this branch is on `main`. Agents do not edit VPS `.env` and do
 
 1. In `/opt/jarvise/.env`, set `JARVISE_DIGEST_PRODUCER=hermes`. Confirm `JARVISE_HERMES_API_KEY`, `JARVISE_HERMES_INGEST_TOKEN`, `JARVISE_HERMES_OPENROUTER_KEY`, `HERMES_PROVIDER`, and `HERMES_MODEL` are set. `JARVISE_HERMES_OPENROUTER_KEY` does not fall back to `OPENROUTER_API_KEY`. Unset `JARVISE_DIGEST_PRODUCER` also means Hermes. A leftover value `openclaw` is treated as unknown: staleness still alerts, and the backfill slot-check does not fire.
 2. `mkdir -p /opt/jarvise/data/hermes/digests`. Owner is `JARVISE_UID` (the adapter uid, default 1000), not `HERMES_UID`. Deploy's chown does this on the next run; creating it first lets the adapter write before that. Do not delete `data/openclaw`.
-3. Optional: copy historical digest files from `data/openclaw/workspace-ingest/digests/` into `data/hermes/digests/`. Code does not copy them. Copy files only (`YYYY-MM-DD-00.md` and `YYYY-MM-DD-12.md`). Do not copy `data/hermes/gateway/.env` or gateway secrets.
-4. From `/opt/jarvise`, with the prod overlay, rebuild and recreate by name: `hermes-egress`, then `hermes`, then `hermes-ingest`, then `hermes-dashboard-proxy` if that proxy is already in use. Then recreate `jobs` so it picks up the read-only mount `./data/hermes/digests:/digests:ro`. GitHub Deploy does not start the `hermes` profile.
+3. Optional: copy historical digest files from `data/openclaw/workspace-ingest/digests/` into `data/hermes/digests/`. Code does not copy them. Copy files only (`YYYY-MM-DD-00.md` and `YYYY-MM-DD-12.md`). Do not copy `data/hermes/gateway/.env` or gateway secrets. Preserve mtimes and skip files that are already in the destination: `rsync -a --ignore-existing data/openclaw/workspace-ingest/digests/ data/hermes/digests/`. A plain `cp` resets mtimes. Freshness alerts and shadow-veto selection both read those mtimes, so a reset makes an old digest look newly written. `--ignore-existing` leaves a file that is already in `data/hermes/digests` untouched.
+4. From `/opt/jarvise`, with the prod overlay, rebuild and recreate by name: `hermes-egress`, then `hermes`, then `hermes-ingest`, then `hermes-dashboard-proxy` if that proxy is already in use. Then recreate `jobs` so it picks up the read-only mounts `./data/hermes/digests:/digests:ro` and `./data/hermes/digests:/app/data/hermes/digests:ro`. GitHub Deploy does not start the `hermes` profile.
 5. In the n8n UI, deactivate `jrvsNewsIngest0719` and `jrvsNewsBackfill0720`. Those workflow files are deleted from git.
-6. Render both Hermes workflows with `infra/docker/render-n8n-hermes-ingest.sh` (needs `JARVISE_HERMES_INGEST_TOKEN` and `JARVISE_JOBS_TOKEN` in the environment). Import with the printed `docker exec -i jarvise-n8n-1 sh -c 'cat > /tmp/...'` lines. Do not `docker cp` a root `0600` file. CLI import deactivates and does not activate. Delete the temp copy in the container and the host render directory.
+6. Render both Hermes workflows with `infra/docker/render-n8n-hermes-ingest.sh` (needs `JARVISE_HERMES_INGEST_TOKEN` and `JARVISE_JOBS_TOKEN` in the environment). Import with the printed `docker exec -i jarvise-n8n-1 sh -c 'umask 077; d=$(mktemp -d); ...'` lines. The container temp directory is private to that command and is removed after import. Do not `docker cp` a root `0600` file. CLI import deactivates and does not activate. Delete the host render directory.
 7. After the owner's OK, activate `jrvsHermesIngest0719` (07:00 and 19:00 Asia/Bangkok) and `jrvsHermesBackfill0720` (07:20 and 19:20) in the n8n UI. Do not `publish:workflow` from the render script.
 8. Verify the first slot: `hermes-ingest` logs show one admitted slot, `data/hermes/digests` has the UTC filename (`-00.md` for 07:00, `-12.md` for 19:00), and a second call for the same slot is a replay. `POST /jobs/digest-slot-check` returns `slot_label` (`YYYY-MM-DDTHH`) and `file`. A missing digest directory is stale, not a 500.
 

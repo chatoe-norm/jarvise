@@ -227,6 +227,7 @@ services:
       - JARVISE_HTTP_RETRIES=${JARVISE_HTTP_RETRIES:-3}
       - JARVISE_JOBS_TOKEN=${JARVISE_JOBS_TOKEN:-}
       - JOBS_PORT=8090
+      - JARVISE_NEWS_DIGEST_DIR=/digests
       - JARVISE_SHADOW_DIGEST_DIR=/digests
       - JARVISE_DB=${JARVISE_DB:-/app/data/analytics/jarvise.db}
       # Owner p owner dep|wd max transfer age (h, 1..48) and historical CLI lookback (days, 1..365).
@@ -320,7 +321,11 @@ services:
       - "${HERMES_ACCOUNT_SNAPSHOT_SHARED_GID:-10011}"
     volumes:
       - ./data:/app/data
+      # Nested read-only mount over the writable parent. Code that still resolves
+      # data/hermes/digests under /app/data cannot write the canonical tree.
+      # JARVISE_NEWS_DIGEST_DIR and JARVISE_SHADOW_DIGEST_DIR both point at /digests.
       - ./data/hermes/digests:/digests:ro
+      - ./data/hermes/digests:/app/data/hermes/digests:ro
       - ./config:/app/config:ro
       - ./secrets:/opt/jarvise/secrets:ro
       - ${NLM_HOME:-./data/nlm}:/home/jarvise/.nlm
@@ -834,7 +839,7 @@ services:
       - JARVISE_HERMES_GATEWAY_URL=http://hermes:8642
       - HERMES_PROVIDER=${HERMES_PROVIDER:-}
       - HERMES_MODEL=${HERMES_MODEL:-}
-      - JARVISE_HERMES_DIGEST_DIR=/data/hermes/digests
+      - JARVISE_HERMES_DIGEST_DIR=${HERMES_INGEST_DIGEST_DIR:-/data/hermes/digests}
       - JARVISE_HERMES_STATE_DIR=/data/hermes/adapter
       - JARVISE_HERMES_PROMPT_PATH=/config/hermes/ingest-prompt.md
       - JARVISE_HERMES_SOURCE_POLICY=/config/hermes/source-policy.json
@@ -845,7 +850,8 @@ services:
       - ./data/hermes/adapter:/data/hermes/adapter
       - ./data/hermes/digests:/data/hermes/digests
       # Smoke only. JARVISE_HERMES_SMOKE=1 still refuses unless the digest dir's
-      # final name is pilot-digests. Point JARVISE_HERMES_DIGEST_DIR there to use it.
+      # final name is pilot-digests. Set HERMES_INGEST_DIGEST_DIR=/data/hermes/pilot-digests
+      # for that run (it is the compose value of JARVISE_HERMES_DIGEST_DIR).
       - ./data/hermes/pilot-digests:/data/hermes/pilot-digests
       - ./config/hermes:/config/hermes:ro
     depends_on:

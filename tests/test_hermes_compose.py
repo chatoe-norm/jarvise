@@ -95,7 +95,7 @@ def test_hermes_image_pin_gateway_run_and_isolation() -> None:
 
     ingest = _service_block(text, "hermes-ingest")
     assert _networks(ingest) == {"hermes_api", "hermes_ingress"}
-    assert "JARVISE_HERMES_DIGEST_DIR=/data/hermes/digests" in ingest
+    assert "JARVISE_HERMES_DIGEST_DIR=${HERMES_INGEST_DIGEST_DIR:-/data/hermes/digests}" in ingest
     assert "./data/hermes/digests:/data/hermes/digests" in ingest
     assert "pilot-digests" in ingest
     assert "hermes_egress" not in _networks(ingest)
@@ -125,6 +125,23 @@ def test_openclaw_service_is_gone() -> None:
     assert "openclaw_net" not in text
     jobs = _service_block(text, "jobs")
     assert "./data/hermes/digests:/digests:ro" in jobs
+    assert "./data/hermes/digests:/app/data/hermes/digests:ro" in jobs
+    data_at = jobs.index("./data:/app/data")
+    nested_at = jobs.index("./data/hermes/digests:/app/data/hermes/digests:ro")
+    assert data_at < nested_at
+    assert "JARVISE_NEWS_DIGEST_DIR=/digests" in jobs
+    assert "JARVISE_SHADOW_DIGEST_DIR=/digests" in jobs
+
+
+def test_jobs_digest_resolvers_share_the_read_only_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """News, shadow veto, and slot-check use the same jobs path."""
+    monkeypatch.setenv("JARVISE_NEWS_DIGEST_DIR", "/digests")
+    monkeypatch.setenv("JARVISE_SHADOW_DIGEST_DIR", "/digests")
+    from jarvise.digest_slot import digest_dir as slot_digest_dir
+    from jarvise_context.news_sources import default_digest_dir
+    from jarvise_paper.shadow_veto import digest_dir
+
+    assert default_digest_dir() == digest_dir() == slot_digest_dir() == Path("/digests")
 
 
 _HERMES_PROFILE_FLAG = re.compile(
@@ -588,8 +605,8 @@ def test_hermes_workflow_inactive_fixed_body() -> None:
     blob = json.dumps(workflow)
     assert "hermes-ingest:8092/ingest" in blob
     assert "__JARVISE_HERMES_INGEST_TOKEN__" in blob
-    assert "600000" in blob
-    assert "660000" not in blob
+    assert '"timeout": 660000' in blob
+    assert '"timeout": 600000' not in blob
     assert "hooks/agent" not in blob
     assert "executeCommand" not in blob
     assert "openclaw" not in blob.lower()

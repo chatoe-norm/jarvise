@@ -42,10 +42,8 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [280, 0],
-      "retryOnFail": true,
-      "maxTries": 2,
-      "waitBetweenTries": 5000,
-      "notes": "Jobs reads digest filenames on the read-only /digests mount and claims one Redis key. Response slot_label is the adapter label. Placeholder only."
+      "retryOnFail": false,
+      "notes": "Jobs reads digest filenames on the read-only /digests mount and claims one Redis key. No retry: a lost response must not call the claim again and swallow the backfill as already_claimed. Response slot_label is the adapter label. Placeholder only."
     },
     {
       "parameters": {
@@ -100,7 +98,7 @@
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify({ slot: $json.slot_label }) }}",
         "options": {
-          "timeout": 600000
+          "timeout": 660000
         }
       },
       "id": "http-hermes-backfill",
@@ -111,7 +109,7 @@
       "retryOnFail": true,
       "maxTries": 2,
       "waitBetweenTries": 5000,
-      "notes": "Uses the slot_label from digest-slot-check. Timeout 600000 ms is the adapter deadline. Render with infra/docker/render-n8n-hermes-ingest.sh. Do not commit a real token."
+      "notes": "Uses the slot_label from digest-slot-check. Timeout 660000 ms is the 600 s adapter deadline plus stop and readback. This node keeps the small retry; the slot-check node does not. Render with infra/docker/render-n8n-hermes-ingest.sh. Do not commit a real token."
     }
   ],
   "connections": {

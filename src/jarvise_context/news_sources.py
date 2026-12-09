@@ -78,7 +78,9 @@ _SEEN_DAY = re.compile(r"(\d{4})(\d{2})(\d{2})")
 def default_digest_dir() -> Path:
     """Hermes digest directory. ``JARVISE_NEWS_DIGEST_DIR`` overrides the host path.
 
-    A missing directory is not an error: callers treat a non-directory as no news.
+    Jobs sets that variable to the read-only ``/digests`` mount, the same path as
+    ``JARVISE_SHADOW_DIGEST_DIR``. A missing directory is not an error: callers
+    treat a non-directory as no news.
     """
     raw = (os.environ.get("JARVISE_NEWS_DIGEST_DIR") or "").strip()
     if raw:

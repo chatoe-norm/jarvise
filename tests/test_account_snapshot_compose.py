@@ -44,7 +44,10 @@ _UNCHANGED = (
 # Re-pinned for feat/retire-openclaw: the openclaw service block is gone, so it
 # is no longer in this blob. qdrant and n8n drop openclaw_net. hermes-ingest
 # writes data/hermes/digests and still mounts pilot-digests for smoke only.
-_UNCHANGED_SHA = "4144fa09dc2fee28ef1fec9d9f2f71686ac1df2ccf3ba38198936689d2ab849f"
+# Re-pinned again when JARVISE_HERMES_DIGEST_DIR became
+# ${HERMES_INGEST_DIGEST_DIR:-/data/hermes/digests} so smoke can point at
+# /data/hermes/pilot-digests without changing the default mount.
+_UNCHANGED_SHA = "3978667f7a5f7303ff684cd7ee2c3254113676135b72f1038bc884091e9ed87e"
 # web and worker environment blocks (including the PR #434 FX env on main). Jobs is allowed to grow for the reader.
 # Jobs environment block on main 2da7575 (PR #441 base), without the reader lines this branch adds.
 _JOBS_BASE_ENV_SHA = "ef42af80c2309161c418cda62edd2a9a2f42a6ce351fda0794b9b671eeb855ad"
@@ -444,6 +447,8 @@ def test_web_and_worker_env_unchanged() -> None:
                 "JARVISE_PARTNER_RESET_",
                 "JARVISE_PARTNER_RETIRE_",
                 "Partner ledger epoch reset.",
+                # Read-only news digest path. The shadow dir line was already on jobs.
+                "JARVISE_NEWS_DIGEST_DIR",
             )
         )
     )

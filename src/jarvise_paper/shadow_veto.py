@@ -61,8 +61,9 @@ _FORBIDDEN = (
 def digest_dir() -> Path:
     """Hermes digest directory. ``JARVISE_SHADOW_DIGEST_DIR`` overrides it.
 
-    Jobs sets that variable to the read-only ``/digests`` mount. A missing
-    directory yields no digest (callers must not raise).
+    Jobs sets that variable and ``JARVISE_NEWS_DIGEST_DIR`` to the read-only
+    ``/digests`` mount. Slot-check uses this function. A missing directory
+    yields no digest (callers must not raise).
     """
     raw = (os.environ.get("JARVISE_SHADOW_DIGEST_DIR") or "").strip()
     if raw:

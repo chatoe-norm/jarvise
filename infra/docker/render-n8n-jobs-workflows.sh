@@ -68,11 +68,9 @@ echo "CLI import deactivates a workflow and does not activate it. publish:workfl
 echo "Import the rendered files, then delete them. Do not copy a root 0600 file into the container (EACCES):"
 while IFS=$'\t' read -r name wid; do
   [[ -z "$name" ]] && continue
-  echo "  docker exec -i jarvise-n8n-1 sh -c 'cat > /tmp/$name' < $OUT/$name"
-  echo "  docker exec jarvise-n8n-1 n8n import:workflow --input=/tmp/$name"
+  echo "  docker exec -i jarvise-n8n-1 sh -c 'umask 077; d=\$(mktemp -d); cat > \"\$d/$name\"; n8n import:workflow --input=\"\$d/$name\"; rm -rf \"\$d\"' < $OUT/$name"
   if [[ -n "$wid" ]]; then
     echo "  docker exec jarvise-n8n-1 n8n publish:workflow --id=$wid"
   fi
-  echo "  docker exec jarvise-n8n-1 rm -f /tmp/$name"
 done < "$OUT/manifest.tsv"
 echo "Then: rm -rf $OUT && docker restart jarvise-n8n-1"

@@ -108,6 +108,34 @@ fi
 # The owner recreates hermes-egress, hermes, and hermes-ingest by name.
 "${COMPOSE[@]}" up -d
 
+# >>> retire-openclaw
+# The openclaw service is no longer in this compose file, so `up -d` leaves a
+# retired container behind. Remove this project's container and its compose
+# network by label (the `docker compose ps -a -q openclaw` lookup). Never a
+# name glob and never another project's container. Do not delete host files.
+retire_openclaw_service() {
+  local ids cid
+  ids="$(docker ps -aq \
+    --filter label=com.docker.compose.project=jarvise \
+    --filter label=com.docker.compose.service=openclaw 2>/dev/null)" || true
+  while IFS= read -r cid; do
+    cid="${cid//$'\r'/}"
+    [[ -n "$cid" ]] || continue
+    docker rm -f "$cid" >/dev/null 2>&1 || true
+  done <<< "${ids}"
+  ids="$(docker network ls -q \
+    --filter label=com.docker.compose.project=jarvise \
+    --filter label=com.docker.compose.network=openclaw_net 2>/dev/null)" || true
+  while IFS= read -r cid; do
+    cid="${cid//$'\r'/}"
+    [[ -n "$cid" ]] || continue
+    docker network rm "$cid" >/dev/null 2>&1 || true
+  done <<< "${ids}"
+  return 0
+}
+# <<< retire-openclaw
+retire_openclaw_service || true
+
 echo "image digests (for rollback via docker tag / compose image pin):"
 docker compose -f docker-compose.yml -f docker-compose.prod.yml images 2>/dev/null || true
 for svc in jobs web; do

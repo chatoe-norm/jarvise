@@ -52,7 +52,7 @@
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify({ slot: $json.slot }) }}",
         "options": {
-          "timeout": 600000
+          "timeout": 660000
         }
       },
       "id": "http-hermes-ingest",
@@ -61,9 +61,9 @@
       "typeVersion": 4.2,
       "position": [460, 0],
       "retryOnFail": true,
-      "maxTries": 2,
+      "maxTries": 1,
       "waitBetweenTries": 5000,
-      "notes": "POST /ingest. Timeout 600000 ms is the adapter deadline. Render with infra/docker/render-n8n-hermes-ingest.sh. A replay of a published slot is not a second file."
+      "notes": "POST /ingest. Timeout 660000 ms is the 600 s adapter deadline plus stop and readback. maxTries is 1 so this run finishes before the 07:20 backfill. The backfill workflow is the retry. Render with infra/docker/render-n8n-hermes-ingest.sh. A replay of a published slot is not a second file."
     }
   ],
   "connections": {

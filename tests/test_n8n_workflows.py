@@ -36,6 +36,9 @@ def test_compose_has_no_openclaw_service_or_network() -> None:
         assert "openclaw_net" not in _networks(_service_block(text, name))
     jobs = _service_block(text, "jobs")
     assert "./data/hermes/digests:/digests:ro" in jobs
+    assert "./data/hermes/digests:/app/data/hermes/digests:ro" in jobs
+    assert "JARVISE_NEWS_DIGEST_DIR=/digests" in jobs
+    assert "JARVISE_SHADOW_DIGEST_DIR=/digests" in jobs
     assert "workspace-ingest" not in jobs
     prod = PROD.read_text(encoding="utf-8")
     assert "openclaw" not in prod.lower()
@@ -261,8 +264,14 @@ def test_hermes_ingest_workflow_is_inactive() -> None:
     post = next(node for node in workflow["nodes"] if node["name"] == "POST Hermes ingest")
     _assert_small_retry(post)
     assert post["parameters"]["url"] == "http://hermes-ingest:8092/ingest"
-    assert post["parameters"]["options"]["timeout"] == 600000
-    assert post["parameters"]["options"]["timeout"] <= 600000
+    timeout = post["parameters"]["options"]["timeout"]
+    tries = post["maxTries"]
+    wait = post["waitBetweenTries"]
+    assert timeout == 660000
+    assert tries == 1
+    gap_ms = 20 * 60 * 1000
+    assert timeout * 2 + wait >= gap_ms
+    assert timeout * tries + wait < gap_ms
     assert "slot: $json.slot" in post["parameters"]["jsonBody"]
 
 
@@ -292,7 +301,8 @@ def test_hermes_backfill_workflow_is_inactive_and_placeholder_only() -> None:
     _assert_placeholder_only(raw)
 
     check = next(node for node in workflow["nodes"] if node["name"] == "POST digest slot check")
-    _assert_small_retry(check)
+    assert check.get("retryOnFail") is False
+    assert "maxTries" not in check
     assert check["parameters"]["url"] == "http://jobs:8090/jobs/digest-slot-check"
     assert check["parameters"]["options"]["timeout"] == 30000
     headers = {item["name"]: item["value"] for item in check["parameters"]["headerParameters"]["parameters"]}
@@ -308,8 +318,9 @@ def test_hermes_backfill_workflow_is_inactive_and_placeholder_only() -> None:
 
     hook = next(node for node in workflow["nodes"] if node["name"] == "POST Hermes ingest")
     _assert_small_retry(hook)
+    assert hook["maxTries"] == 2
     assert hook["parameters"]["url"] == "http://hermes-ingest:8092/ingest"
-    assert hook["parameters"]["options"]["timeout"] == 600000
+    assert hook["parameters"]["options"]["timeout"] == 660000
     body = hook["parameters"]["jsonBody"]
     assert isinstance(body, str) and body.startswith("=")
     assert "slot: $json.slot_label" in body
@@ -319,6 +330,14 @@ def test_hermes_backfill_workflow_is_inactive_and_placeholder_only() -> None:
     outputs = workflow["connections"]["Fire if digest missing"]["main"]
     assert outputs[0][0]["node"] == "POST Hermes ingest"
     assert outputs[1] == []
+    predecessors = [
+        source
+        for source, payload in workflow["connections"].items()
+        for outs in payload.get("main") or []
+        for link in outs or []
+        if link.get("node") == "POST Hermes ingest"
+    ]
+    assert predecessors == ["Fire if digest missing"]
 
 
 def test_jobs_render_skips_hermes_digest_workflows() -> None:
@@ -327,6 +346,9 @@ def test_jobs_render_skips_hermes_digest_workflows() -> None:
     assert "jarvise-hermes-ingest.json" in script
     assert "jarvise-news-backfill.json" not in script
     assert "docker cp " not in script
+    assert "umask 077" in script
+    assert "mktemp -d" in script
+    assert "cat > /tmp/" not in script
     assert script.index("jarvise-hermes-backfill.json") < script.index('if "jobs:8090" not in raw')
     assert not (ROOT / "infra" / "docker" / "render-n8n-news-backfill.sh").exists()
 
@@ -350,6 +372,11 @@ def test_hermes_render_refuses_without_tokens(tmp_path: Path) -> None:
     assert "0o600" in script
     assert "docker cp " not in script
     assert "docker exec -i jarvise-n8n-1" in script
+    assert "umask 077" in script
+    assert "mktemp -d" in script
+    assert "rm -rf" in script
+    assert "cat > /tmp/" not in script
+    assert "/tmp/${name}" not in script
     assert "does not activate" in script
     assert 'echo "$JARVISE_JOBS_TOKEN"' not in script
     assert "echo $JARVISE_JOBS_TOKEN" not in script
