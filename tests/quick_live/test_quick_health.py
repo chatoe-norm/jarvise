@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
+import sqlite3
+import time
 from io import BytesIO
 from pathlib import Path
 
@@ -11,7 +14,10 @@ from tests.quick_live.http_guard import install_socket_guard
 from tests.quick_live.support import connect
 
 from jarvise.jobs import JobHandler
+from jarvise_assist.quick_live.repo import set_inert_override
+from jarvise_obs.metrics import snapshot_for_tests
 from jarvise_web.app import healthz
+from jarvise_web.quick_watchdog import publish_guard_gauges, read_guard_health
 
 pytestmark = pytest.mark.usefixtures("_no_socket")
 
@@ -206,6 +212,100 @@ def test_metrics_failure_still_returns_the_body(tmp_path: Path, monkeypatch: pyt
     handler._dispatch()
     assert handler._status == 200
     assert "jarvise_up" in handler.wfile.getvalue().decode()
+
+
+def test_health_future_stamp_is_fresh_inside_skew_and_unknown_beyond(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "future.db"
+    skew = max(MISS_MS, 60_000)
+    _beat(path, updated_at=NOW_MS + skew, last_ok=NOW_MS + skew)
+    fresh = read_guard_health(path, NOW_MS)
+    assert fresh.ok is True
+    assert fresh.last_ok_age_s == 0
+    conn = connect(path.parent, path.name)
+    conn.execute(
+        """
+        UPDATE assist_quick_heartbeat
+        SET last_ok_ms=?, updated_at_ms=?
+        WHERE worker='guard'
+        """,
+        (NOW_MS + skew + 1, NOW_MS + skew + 1),
+    )
+    conn.commit()
+    conn.close()
+    stale = read_guard_health(path, NOW_MS)
+    assert stale.ok is False
+    assert stale.last_ok_age_s is None
+    status, payload = _dispatch(monkeypatch, path)
+    assert status == 200
+    assert payload["quick_guard_ok"] is False
+    assert payload["quick_guard_last_ok_age_s"] is None
+
+
+def test_health_threshold_follows_nondefault_settings(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "custom.db"
+    _beat(path, updated_at=NOW_MS, last_ok=NOW_MS - 20_000)
+    conn = connect(path.parent, path.name)
+    assert set_inert_override(conn, "quick_guard_interval_s", 4, 1).ok
+    assert set_inert_override(conn, "quick_hb_miss_mult", 4, 1).ok
+    conn.close()
+    snap = read_guard_health(path, NOW_MS)
+    assert snap.ok is False
+    assert snap.last_ok_age_s == 20
+
+
+def test_locked_database_healthz_answers_within_one_second(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "locked.db"
+    _beat(path, updated_at=NOW_MS, last_ok=NOW_MS)
+    holder = sqlite3.connect(path, timeout=1.0)
+    holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+    holder.execute("BEGIN EXCLUSIVE")
+    holder.execute("SELECT 1 FROM assist_quick_heartbeat").fetchone()
+    caplog.set_level(logging.WARNING, logger="jarvise_web.quick_watchdog")
+    try:
+        started = time.monotonic()
+        status, payload = _dispatch(monkeypatch, path)
+        elapsed = time.monotonic() - started
+        status_again, payload_again = _dispatch(monkeypatch, path)
+    finally:
+        holder.close()
+    assert status == 200
+    assert payload["ok"] is True
+    assert payload["quick_guard_ok"] is False
+    assert payload["quick_guard_last_ok_age_s"] is None
+    assert elapsed < 2.0
+    assert status_again == 200
+    assert payload_again["quick_guard_ok"] is False
+    health_logs = [rec.message for rec in caplog.records if "health" in rec.message]
+    assert len(health_logs) == 1
+
+
+def test_guard_gauges_clear_the_previous_mode_and_skip_a_non_positive_stamp(tmp_path: Path) -> None:
+    path = tmp_path / "modes.db"
+    _beat(path, updated_at=NOW_MS, last_ok=NOW_MS, guard_mode="alert")
+    publish_guard_gauges(path)
+    conn = connect(path.parent, path.name)
+    conn.execute(
+        """
+        UPDATE assist_quick_heartbeat
+        SET quick_mode='live', guard_mode='on', last_ok_ms=0
+        WHERE worker='guard'
+        """
+    )
+    conn.commit()
+    conn.close()
+    publish_guard_gauges(path)
+    gauges = snapshot_for_tests()["gauges"]
+    assert gauges['jarvise_quick_mode|mode="dryrun"'] == 0.0
+    assert gauges['jarvise_quick_mode|mode="live"'] == 1.0
+    assert gauges['jarvise_quick_guard_mode|mode="alert"'] == 0.0
+    assert gauges['jarvise_quick_guard_mode|mode="on"'] == 1.0
+    assert gauges.get("jarvise_quick_guard_last_ok_ms") != 0.0
 
 
 def test_web_healthz_is_unchanged() -> None:

@@ -198,8 +198,16 @@ def _analytics_db_path() -> Path:
     return Path(__file__).resolve().parents[2] / "data" / "analytics" / "jarvise.db"
 
 
+_QUICK_HEALTH_WARNED = False
+
+
 def _quick_guard_health_body(now_ms: int) -> dict[str, Any]:
-    """Coarse guard fields. A read failure leaves the probe at 200."""
+    """Coarse guard fields. A read failure leaves the probe at 200.
+
+    The warning is once per failure streak. ``read_guard_health`` keeps the
+    database wait inside one second and usually returns the fallback itself.
+    """
+    global _QUICK_HEALTH_WARNED
     body: dict[str, Any] = {
         "ok": True,
         "paper_only": True,
@@ -209,8 +217,11 @@ def _quick_guard_health_body(now_ms: int) -> dict[str, Any]:
     try:
         snap = read_guard_health(_analytics_db_path(), now_ms)
     except Exception as exc:
-        logger.warning("quick guard health failed: %s", type(exc).__name__)
+        if not _QUICK_HEALTH_WARNED:
+            logger.warning("quick guard health failed: %s", type(exc).__name__)
+            _QUICK_HEALTH_WARNED = True
         return body
+    _QUICK_HEALTH_WARNED = False
     body["quick_guard_ok"] = snap.ok
     body["quick_guard_last_ok_age_s"] = snap.last_ok_age_s
     return body
