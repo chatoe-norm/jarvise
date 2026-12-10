@@ -33,7 +33,7 @@ from jarvise_context_mcp.constants import (
 from jarvise_context_mcp.guard import RateLimiter, audit, compact
 from jarvise_context_mcp.queries import ContextTools, _read_digest_bytes
 from jarvise_context_mcp.server import BearerGate, build_app, build_mcp, build_tools, doctrine_enabled
-from jarvise_context_mcp.snapshot_store import SnapshotStore
+from jarvise_context_mcp.snapshot_store import SnapshotStore, ms_iso
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "src" / "jarvise_context_mcp"
@@ -436,6 +436,28 @@ def test_audit_line_is_compact_json() -> None:
 
 
 _HOUR_MS = 3_600_000
+
+
+def test_freshness_stays_on_the_snapshot_that_was_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A newer snapshot opened while the envelope is built must not replace the rows' clock."""
+    tools = _tools(_seed(tmp_path, age_ms=46 * 60 * 1000), tmp_path / "digests")
+    original = tools.store.snapshot_ts_ms()
+    assert original is not None
+    assert tools.store.stale() is True
+    monkeypatch.setattr(tools.store, "snapshot_ts_ms", lambda: int(time.time() * 1000))
+    monkeypatch.setattr(tools.store, "stale", lambda moment_ms=None: False)
+
+    empty = tools.derivatives_context("S01USDT")
+    macro = tools.macro_context()
+    rejected = tools.market_snapshot("DOGEUSDT", "4h")
+    for result in (empty, macro, rejected):
+        assert result["snapshot_ts"] == ms_iso(original)
+        assert result["stale"] is True
+    assert empty["rows"] == []
+    assert macro["rows"]
+    assert rejected["error"] == "symbol_rejected"
 
 
 def test_stale_follows_the_row_clock_when_the_snapshot_is_fresh(tmp_path: Path) -> None:
