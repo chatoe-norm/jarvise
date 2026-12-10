@@ -11,9 +11,11 @@
 #
 # Restores stop the affected services, replace data, and start jobs, web, and n8n again.
 # hermes-ingest is stopped before a digest extract and is never started by this script.
-# The extract runs only after that stop succeeded and the container is not running,
-# or compose has confirmed the service or container is absent. A docker error that
-# cannot prove either state aborts before any live file is replaced.
+# The stop is not proof. A label lookup (compose project jarvise, service hermes-ingest,
+# including stopped and one-off containers) must succeed. An empty list confirms absence.
+# Every listed container must inspect as not running. A lookup error, an inspect error,
+# or any container still running aborts before any live file is replaced. This script
+# does not stop one-off containers itself.
 # Nothing is deleted until every requested archive exists, is listed in SHA256SUMS, passes
 # sha256sum --strict, and each requested tarball extracts as a tar with at least one
 # member. Gzip that is not a tar, a truncated tar, and a zero-member tar are refused
@@ -368,45 +370,25 @@ compose_volume() {
     --filter "label=com.docker.compose.volume=$1" | head -n 1
 }
 
-# Absent is only the compose wording for a missing service or container.
-# A daemon error can contain other text and must not count as absence.
-hermes_compose_says_absent() {
-  local text="$1"
-  case "$text" in
-    *"Cannot connect to the Docker daemon"*|*"error during connect"*|*"Is the docker daemon running"*)
-      return 1
-      ;;
-  esac
-  case "$text" in
-    *"no such service"*|*"No such service"*|*"no such container"*|*"No such container"*)
-      return 0
-      ;;
-  esac
-  return 1
-}
+# Compose file `name: jarvise`. -p pins the stop to that project so COMPOSE_PROJECT_NAME
+# cannot select another project (for example learningyard). The lookup uses the same
+# project label. A name glob is not used: it would match other projects' containers.
+HERMES_PROJECT="jarvise"
 
-# Stop hermes-ingest, then require a not-running container or a confirmed absence.
-# This script never starts the adapter. Failure aborts before any live file is replaced.
+# Stop hermes-ingest, then require every matching container (including one-offs) to be
+# stopped, or a successful lookup that lists none. Stop failure alone is not absence
+# and is not decisive. This script never starts the adapter and does not stop one-offs.
+# Failure aborts before any live file is replaced.
 confirm_hermes_ingest_stopped() {
-  local err stop_status=0 ids="" id="" running="" text=""
+  local err ids="" id="" running="" saw=0
   err="$(mktemp)" || die "could not record the hermes-ingest stop result"
   HERMES_STOP_ERR="$err"
   log "stopping hermes-ingest before digest restore; it stays stopped"
-  if ! "${COMPOSE[@]}" --profile hermes stop hermes-ingest >/dev/null 2>"$err"; then
-    stop_status=1
-  fi
-  if [[ "$stop_status" -ne 0 ]]; then
-    text="$(cat "$err" 2>/dev/null || true)"
-    rm -f "$err"
-    HERMES_STOP_ERR=""
-    if hermes_compose_says_absent "$text"; then
-      log "hermes-ingest is absent; digest restore continues and does not start it"
-      HERMES_INGEST_HELD=1
-      return 0
-    fi
-    die "hermes-ingest could not be confirmed stopped"
-  fi
-  if ! ids="$("${COMPOSE[@]}" --profile hermes ps -q hermes-ingest 2>>"$err")"; then
+  # Best effort only. The label lookup below decides.
+  "${COMPOSE[@]}" -p "$HERMES_PROJECT" --profile hermes stop hermes-ingest >/dev/null 2>"$err" || true
+  if ! ids="$(docker ps -a -q \
+    --filter "label=com.docker.compose.project=${HERMES_PROJECT}" \
+    --filter "label=com.docker.compose.service=hermes-ingest" 2>>"$err")"; then
     rm -f "$err"
     HERMES_STOP_ERR=""
     die "hermes-ingest could not be confirmed stopped"
@@ -418,15 +400,18 @@ confirm_hermes_ingest_stopped() {
     id="${id#"${id%%[![:space:]]*}"}"
     id="${id%"${id##*[![:space:]]}"}"
     [[ -n "$id" ]] || continue
-    # ps -q listed a container. Accept only an inspect that says it is not running.
-    if ! running="$(docker inspect --format '{{.State.Running}}' "$id" 2>/dev/null)"; then
+    saw=1
+    if ! running="$(docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null)"; then
       die "hermes-ingest could not be confirmed stopped"
     fi
     running="$(printf '%s' "$running" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
     if [[ "$running" != "false" ]]; then
-      die "hermes-ingest could not be confirmed stopped"
+      die "hermes-ingest could not be confirmed stopped; stop or remove container ${id} (including a one-off) and retry"
     fi
   done <<< "$ids"
+  if [[ "$saw" -eq 0 ]]; then
+    log "hermes-ingest is absent; digest restore continues and does not start it"
+  fi
   HERMES_INGEST_HELD=1
 }
 

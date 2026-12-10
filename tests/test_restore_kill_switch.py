@@ -31,6 +31,7 @@ fi
   if [[ "$1" == "compose" ]]; then
   shift
   while [[ "$1" == "-f" ]]; do shift 2; done
+  if [[ "$1" == "-p" || "$1" == "--project-name" ]]; then shift 2; fi
   if [[ "$1" == "--profile" ]]; then shift 2; fi
   if [[ "$1" == "ps" ]]; then
     if [[ -f "$state/ps_fail" ]]; then exit 1; fi
@@ -96,6 +97,37 @@ fi
 fi
 if [[ "$1" == "run" ]]; then
   [[ -f "$state/run_fails" ]] && exit 1
+  exit 0
+fi
+if [[ "$1" == "ps" ]]; then
+  # hermes-ingest confirmation: both compose labels, -a so one-offs are included.
+  # A name filter is refused. Another project's label does not match.
+  if [[ -f "$state/lookup_fail_hermes" || -f "$state/ps_fail_hermes_ingest" ]]; then
+    echo "Cannot connect to the Docker daemon" >&2
+    exit 1
+  fi
+  joined=" $* "
+  if [[ "$joined" == *" name="* || "$joined" == *" --filter name"* || "$joined" == *"--filter=name"* ]]; then
+    echo "name filter refused" >&2
+    exit 1
+  fi
+  if [[ "$joined" != *" -a "* && "$joined" != *" -a" ]]; then
+    echo "lookup must list stopped containers" >&2
+    exit 1
+  fi
+  if [[ "$joined" != *"label=com.docker.compose.project=jarvise"* \
+    || "$joined" != *"label=com.docker.compose.service=hermes-ingest"* ]]; then
+    echo "lookup requires the jarvise project label and the hermes-ingest service label" >&2
+    exit 1
+  fi
+  if [[ -f "$state/ps_hermes_ids" ]]; then
+    cat "$state/ps_hermes_ids"
+    exit 0
+  fi
+  if [[ -f "$state/ps_hermes-ingest" ]]; then
+    cat "$state/ps_hermes-ingest"
+    exit 0
+  fi
   exit 0
 fi
 if [[ "$1" == "inspect" ]]; then
@@ -218,6 +250,17 @@ def _index(calls: list[str], needle: str) -> int:
         if needle in call:
             return i
     raise AssertionError(f"{needle!r} not in {calls}")
+
+
+def _hermes_lookup(calls: list[str]) -> str:
+    """The confirmation lookup: both compose labels, no name glob."""
+    line = calls[_index(calls, "label=com.docker.compose.project=jarvise")]
+    assert "label=com.docker.compose.service=hermes-ingest" in line
+    assert " ps " in line
+    assert "-a" in line
+    assert "name=" not in line
+    assert "*" not in line
+    return line
 
 
 def _bind_scratch(tmp_path: Path, env: dict[str, str]) -> Path:
@@ -786,29 +829,27 @@ def _assert_live_hermes(root: Path, digest: str, adapter: str) -> None:
     assert (root / "data" / "hermes" / "adapter" / "state.json").read_text(encoding="utf-8") == adapter
 
 
-def test_hermes_stop_failure_aborts_without_replacing_files(tmp_path: Path) -> None:
+def test_hermes_empty_lookup_after_failed_stop_proceeds(tmp_path: Path) -> None:
+    """A failed stop is not absence. An empty successful lookup is."""
     _need_tools()
     root, backup, env = _setup(tmp_path)
     _install_tar_logger(env)
     _seed_live_hermes(root)
-    db = root / "data" / "analytics" / "jarvise.db"
-    db.write_bytes(b"live-sqlite-bytes")
     _add_hermes_pair(backup, tmp_path, "from-backup-digest", "from-backup-adapter")
     _seal(backup, "jarvise.db.gz", "redis.tgz", "qdrant.tgz", "hermes-digests.tgz")
     (Path(env["FAKE_STATE"]) / "stop_fail_hermes_ingest").write_text("", encoding="utf-8")
-    out = _run(backup, env, "--sqlite", "--hermes-digests")
-    assert out.returncode == 2, out.stderr
-    _assert_live_hermes(root, "live-digest", "live-adapter")
-    assert db.read_bytes() == b"live-sqlite-bytes"
+    out = _run(backup, env, "--hermes-digests")
+    assert out.returncode == 0, out.stderr
+    _assert_live_hermes(root, "from-backup-digest", "from-backup-adapter")
     calls = _calls(env)
-    assert any("stop hermes-ingest" in call for call in calls)
-    assert not any("start " in call for call in calls)
-    assert not any(f"-C {root}" in call for call in calls)
-    assert not any("install " in call or "redis-cli" in call for call in calls)
-    assert "hermes-ingest could not be confirmed stopped" in out.stderr
-    assert "hermes-ingest stays stopped" not in out.stderr
-    assert "restore aborted after the writers were stopped" in out.stderr
-    assert not (Path(env["FAKE_STATE"]) / "key_jarvise_kill_switch").exists()
+    stop_at = _index(calls, "stop hermes-ingest")
+    lookup_at = calls.index(_hermes_lookup(calls))
+    live = _index(calls, f"xzf {backup / 'hermes-digests.tgz'} -C {root}")
+    assert stop_at < lookup_at < live
+    assert "-p jarvise" in calls[stop_at]
+    assert not any("start hermes-ingest" in call for call in calls)
+    assert "hermes-ingest is absent" in out.stdout
+    assert "hermes-ingest stays stopped; start it by name after review:" in out.stderr
 
 
 def test_hermes_stop_ok_replaces_files_after_ps_is_empty(tmp_path: Path) -> None:
@@ -823,9 +864,10 @@ def test_hermes_stop_ok_replaces_files_after_ps_is_empty(tmp_path: Path) -> None
     _assert_live_hermes(root, "from-backup-digest", "from-backup-adapter")
     calls = _calls(env)
     stop_at = _index(calls, "stop hermes-ingest")
-    ps_at = _index(calls, "ps -q hermes-ingest")
+    lookup_at = calls.index(_hermes_lookup(calls))
     live = _index(calls, f"xzf {backup / 'hermes-digests.tgz'} -C {root}")
-    assert stop_at < ps_at < live
+    assert stop_at < lookup_at < live
+    assert "-p jarvise" in calls[stop_at]
     assert not any("start hermes-ingest" in call for call in calls)
     assert "hermes-ingest stays stopped; start it by name after review:" in out.stderr
 
@@ -841,8 +883,9 @@ def test_hermes_absent_service_still_restores(tmp_path: Path) -> None:
     assert out.returncode == 0, out.stderr
     _assert_live_hermes(root, "from-backup-digest", "from-backup-adapter")
     calls = _calls(env)
-    assert any("stop hermes-ingest" in call for call in calls)
-    assert not any("ps -q hermes-ingest" in call for call in calls)
+    stop_at = _index(calls, "stop hermes-ingest")
+    lookup_at = calls.index(_hermes_lookup(calls))
+    assert stop_at < lookup_at
     assert not any("start hermes-ingest" in call for call in calls)
     assert "hermes-ingest is absent" in out.stdout
     assert "hermes-ingest could not be confirmed stopped" not in out.stderr
@@ -864,8 +907,9 @@ def test_hermes_docker_error_after_stop_aborts_without_replacing_files(tmp_path:
     _assert_live_hermes(root, "live-digest", "live-adapter")
     assert db.read_bytes() == b"live-sqlite-bytes"
     calls = _calls(env)
-    assert any("stop hermes-ingest" in call for call in calls)
-    assert any("ps -q hermes-ingest" in call for call in calls)
+    stop_at = _index(calls, "stop hermes-ingest")
+    lookup_at = calls.index(_hermes_lookup(calls))
+    assert stop_at < lookup_at
     assert not any("start " in call for call in calls)
     assert not any(f"-C {root}" in call for call in calls)
     assert "hermes-ingest could not be confirmed stopped" in out.stderr
@@ -906,6 +950,76 @@ def test_hermes_still_running_aborts_without_replacing_files(tmp_path: Path) -> 
     calls = _calls(env)
     assert not any(f"-C {root}" in call for call in calls)
     assert "hermes-ingest could not be confirmed stopped" in out.stderr
+    assert "stop or remove container cid_hermes-ingest" in out.stderr
+    assert not any("start hermes-ingest" in call for call in calls)
+    assert not any(call.startswith("docker stop") for call in calls)
+
+
+def test_hermes_one_off_running_aborts_without_replacing_files(tmp_path: Path) -> None:
+    """A stopped service container plus a running one-off still aborts. No extra stop."""
+    _need_tools()
+    root, backup, env = _setup(tmp_path)
+    _seed_live_hermes(root)
+    _add_hermes_pair(backup, tmp_path, "from-backup-digest", "from-backup-adapter")
+    _seal(backup, "jarvise.db.gz", "redis.tgz", "qdrant.tgz", "hermes-digests.tgz")
+    state = Path(env["FAKE_STATE"])
+    (state / "hermes_ingest_absent").write_text("", encoding="utf-8")
+    (state / "ps_hermes_ids").write_text("cid_service\ncid_oneoff\n", encoding="utf-8")
+    (state / "running_state_service").write_text("false", encoding="utf-8")
+    (state / "running_state_oneoff").write_text("true", encoding="utf-8")
+    out = _run(backup, env, "--hermes-digests")
+    assert out.returncode == 2, out.stderr
+    _assert_live_hermes(root, "live-digest", "live-adapter")
+    calls = _calls(env)
+    _hermes_lookup(calls)
+    assert "stop or remove container cid_oneoff" in out.stderr
+    assert "hermes-ingest is absent" not in out.stdout
+    assert not any("start hermes-ingest" in call for call in calls)
+    assert not any(call.startswith("docker stop") or " stop cid_" in call for call in calls)
+    inspected = [call for call in calls if "State.Running" in call]
+    assert any("cid_service" in call for call in inspected)
+    assert any("cid_oneoff" in call for call in inspected)
+
+
+def test_hermes_all_label_matches_stopped_proceeds(tmp_path: Path) -> None:
+    _need_tools()
+    root, backup, env = _setup(tmp_path)
+    _seed_live_hermes(root)
+    _add_hermes_pair(backup, tmp_path, "from-backup-digest", "from-backup-adapter")
+    _seal(backup, "jarvise.db.gz", "redis.tgz", "qdrant.tgz", "hermes-digests.tgz")
+    state = Path(env["FAKE_STATE"])
+    (state / "ps_hermes_ids").write_text("cid_service\ncid_oneoff\n", encoding="utf-8")
+    (state / "running_state_service").write_text("false", encoding="utf-8")
+    (state / "running_state_oneoff").write_text("false", encoding="utf-8")
+    out = _run(backup, env, "--hermes-digests")
+    assert out.returncode == 0, out.stderr
+    _assert_live_hermes(root, "from-backup-digest", "from-backup-adapter")
+    calls = _calls(env)
+    _hermes_lookup(calls)
+    inspected = [call for call in calls if "State.Running" in call]
+    assert any("cid_service" in call for call in inspected)
+    assert any("cid_oneoff" in call for call in inspected)
+    assert not any("start hermes-ingest" in call for call in calls)
+    assert "hermes-ingest is absent" not in out.stdout
+    assert "hermes-ingest stays stopped; start it by name after review:" in out.stderr
+
+
+def test_hermes_inspect_error_aborts_without_replacing_files(tmp_path: Path) -> None:
+    _need_tools()
+    root, backup, env = _setup(tmp_path)
+    _seed_live_hermes(root)
+    _add_hermes_pair(backup, tmp_path, "from-backup-digest", "from-backup-adapter")
+    _seal(backup, "jarvise.db.gz", "redis.tgz", "qdrant.tgz", "hermes-digests.tgz")
+    state = Path(env["FAKE_STATE"])
+    (state / "ps_hermes_ids").write_text("cid_main\n", encoding="utf-8")
+    (state / "inspect_fail_main").write_text("", encoding="utf-8")
+    out = _run(backup, env, "--hermes-digests")
+    assert out.returncode == 2, out.stderr
+    _assert_live_hermes(root, "live-digest", "live-adapter")
+    calls = _calls(env)
+    _hermes_lookup(calls)
+    assert "hermes-ingest could not be confirmed stopped" in out.stderr
+    assert "hermes-ingest is absent" not in out.stdout
     assert not any("start hermes-ingest" in call for call in calls)
 
 
