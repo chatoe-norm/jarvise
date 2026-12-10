@@ -954,7 +954,7 @@ def test_handle_ingest_rejects_non_current_and_inflight(tmp_path: Path, monkeypa
     assert body["error"] == "slot_not_current"
     assert called["n"] == 0
 
-    assert try_acquire_inflight(state_dir) is True
+    assert try_acquire_inflight(lock_path=cfg.shared_lock_path()) is True
     try:
         code2, body2 = handle_ingest(cfg, {"slot": "2026-11-26T07"})
         assert code2 == 429
@@ -1707,6 +1707,136 @@ def test_active_admission_blocks_smoke(tmp_path: Path, monkeypatch: Any) -> None
     assert marker.read_text(encoding="utf-8") == "production"
 
 
+def _admission_files(root: Path) -> dict[str, bytes]:
+    found: dict[str, bytes] = {}
+    if not root.exists():
+        return found
+    active = root / "active_admission.json"
+    if active.is_file():
+        found["active_admission.json"] = active.read_bytes()
+    slots = root / "slots"
+    if slots.is_dir():
+        for path in sorted(slots.glob("*.json")):
+            found[f"slots/{path.name}"] = path.read_bytes()
+    return found
+
+
+def _write_unresolved(state_dir: Path, slot_label: str, status: str) -> None:
+    from jarvise_intel.digest import write_active_admission, write_slot_record
+
+    slot = parse_slot(slot_label, smoke_allowed=slot_label.startswith("smoke-"))
+    record = {
+        "status": status,
+        "attempt": 1,
+        "run_id": "run-peer",
+        "idempotency_key": f"{slot.label}-a1",
+        "started_at": "2026-11-26T00:00:00+00:00",
+        "slot": slot.label,
+    }
+    write_slot_record(state_dir, slot, record)
+    write_active_admission(state_dir, record)
+
+
+@pytest.mark.parametrize("status", ["running", "unknown", "create_unconfirmed"])
+def test_unresolved_production_blocks_smoke(tmp_path: Path, monkeypatch: Any, status: str) -> None:
+    """An unresolved production run blocks a smoke create. Records stay put."""
+    _digest_dir, production_state = _cfg_env(tmp_path, monkeypatch)
+    smoke_state = tmp_path / "adapter-smoke"
+    monkeypatch.setenv("JARVISE_HERMES_SMOKE", "1")
+    monkeypatch.setenv("JARVISE_HERMES_SMOKE_STATE_DIR", str(smoke_state))
+    _write_unresolved(production_state, "2026-11-26T07", status)
+    before = _admission_files(production_state)
+    creates = {"n": 0}
+
+    def fake_run(*_a: Any, **_k: Any) -> Any:
+        creates["n"] += 1
+        raise AssertionError("smoke must not create while production is unresolved")
+
+    monkeypatch.setattr("jarvise_intel.app.run_research", fake_run)
+    cfg = AdapterConfig()
+    assert cfg.state_dir == smoke_state
+    assert cfg.shared_lock_path() == production_state / "locks" / "shared-admission.lock"
+    cfg.now = _slot_now("2026-11-26T07")
+    code, body = handle_ingest(cfg, {"slot": "smoke-2026-11-26T07"})
+    assert code == 429
+    assert body.get("error") == "inflight_busy"
+    assert creates["n"] == 0
+    assert _admission_files(production_state) == before
+    assert _admission_files(smoke_state) == {}
+
+
+@pytest.mark.parametrize("status", ["running", "unknown", "create_unconfirmed"])
+def test_unresolved_smoke_blocks_production(tmp_path: Path, monkeypatch: Any, status: str) -> None:
+    """An unresolved smoke run blocks a normal create. Records stay put."""
+    _digest_dir, production_state = _cfg_env(tmp_path, monkeypatch)
+    smoke_state = tmp_path / "adapter-smoke"
+    monkeypatch.setenv("JARVISE_HERMES_SMOKE_STATE_DIR", str(smoke_state))
+    monkeypatch.delenv("JARVISE_HERMES_SMOKE", raising=False)
+    _write_unresolved(smoke_state, "smoke-2026-11-26T07", status)
+    before = _admission_files(smoke_state)
+    creates = {"n": 0}
+
+    def fake_run(*_a: Any, **_k: Any) -> Any:
+        creates["n"] += 1
+        raise AssertionError("production must not create while smoke is unresolved")
+
+    monkeypatch.setattr("jarvise_intel.app.run_research", fake_run)
+    cfg = AdapterConfig()
+    assert cfg.state_dir == production_state
+    assert cfg.smoke is False
+    cfg.now = _slot_now("2026-11-26T07")
+    code, body = handle_ingest(cfg, {"slot": "2026-11-26T07"})
+    assert code == 429
+    assert body.get("error") == "inflight_busy"
+    assert body.get("slot") == "smoke-2026-11-26T07"
+    assert creates["n"] == 0
+    assert _admission_files(smoke_state) == before
+    assert _admission_files(production_state) == {}
+
+
+def test_shared_lock_blocks_both_modes(tmp_path: Path, monkeypatch: Any) -> None:
+    """One lock file blocks a paid run in either mode, then allows it when released."""
+    _digest_dir, production_state = _cfg_env(tmp_path, monkeypatch)
+    smoke_state = tmp_path / "adapter-smoke"
+    lock = tmp_path / "shared-admission.lock"
+    monkeypatch.setenv("JARVISE_HERMES_SHARED_LOCK", str(lock))
+    monkeypatch.setenv("JARVISE_HERMES_SMOKE_STATE_DIR", str(smoke_state))
+    creates = {"n": 0}
+
+    def fake_run(*_a: Any, **_k: Any) -> Any:
+        creates["n"] += 1
+        raise GatewayError("incomplete_run", "blocked-in-test")
+
+    monkeypatch.setattr("jarvise_intel.app.run_research", fake_run)
+    cfg = AdapterConfig()
+    assert cfg.shared_lock_path() == lock
+    assert try_acquire_inflight(lock_path=lock) is True
+    try:
+        cfg.now = _slot_now("2026-11-26T07")
+        code, body = handle_ingest(cfg, {"slot": "2026-11-26T07"})
+        assert code == 429
+        assert body.get("error") == "inflight_busy"
+        assert "slot" not in body
+        monkeypatch.setenv("JARVISE_HERMES_SMOKE", "1")
+        smoke_cfg = AdapterConfig()
+        assert smoke_cfg.shared_lock_path() == lock
+        assert smoke_cfg.state_dir == smoke_state
+        smoke_cfg.now = _slot_now("2026-11-26T07")
+        code_smoke, body_smoke = handle_ingest(smoke_cfg, {"slot": "smoke-2026-11-26T07"})
+        assert code_smoke == 429
+        assert body_smoke.get("error") == "inflight_busy"
+        assert creates["n"] == 0
+        assert _admission_files(production_state) == {}
+        assert _admission_files(smoke_state) == {}
+    finally:
+        release_inflight()
+
+    code_after, body_after = handle_ingest(cfg, {"slot": "2026-11-26T07"})
+    assert creates["n"] == 1
+    assert code_after == 502
+    assert body_after.get("error") == "incomplete_run"
+
+
 def test_smoke_mode_rejects_normal_slots(tmp_path: Path, monkeypatch: Any) -> None:
     _digest_dir, production_state = _cfg_env(tmp_path, monkeypatch)
     smoke_state = tmp_path / "adapter-smoke"
@@ -1806,7 +1936,11 @@ def test_smoke_does_not_replay_a_production_completion(tmp_path: Path, monkeypat
     assert creates["n"] == 1
     assert code != 200
     assert body.get("replay") is not True
-    assert before == after
+    # The shared lock lives in the production state dir. Admission bytes stay put.
+    lock_rel = Path("locks/shared-admission.lock")
+    assert set(after) - set(before) <= {lock_rel}
+    for path, data in before.items():
+        assert after[path] == data
     assert any(smoke_state.rglob("*.json"))
 
 

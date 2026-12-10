@@ -50,7 +50,10 @@ _UNCHANGED = (
 # Re-pinned when hermes-ingest gained JARVISE_HERMES_SMOKE_STATE_DIR and the
 # ./data/hermes/adapter-smoke mount, so smoke admission state is not the
 # production adapter directory.
-_UNCHANGED_SHA = "0834b468ad8fa14d8bd5cac622e186038cfccb5dae7aa929d2f1687dfb867843"
+# Re-pinned when hermes-ingest gained JARVISE_HERMES_SHARED_LOCK on the existing
+# read-write ./data/hermes/adapter mount, so smoke and production share one
+# admission lock. No new volume.
+_UNCHANGED_SHA = "7503a487b24b0cae7281b80a5a45da6f718d1bd7f043c4e23a89fd003d04feab"
 # web and worker environment blocks (including the PR #434 FX env on main). Jobs is allowed to grow for the reader.
 # Jobs environment block on main 2da7575 (PR #441 base), without the reader lines this branch adds.
 _JOBS_BASE_ENV_SHA = "ef42af80c2309161c418cda62edd2a9a2f42a6ce351fda0794b9b671eeb855ad"

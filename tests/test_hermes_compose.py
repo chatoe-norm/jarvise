@@ -98,7 +98,9 @@ def test_hermes_image_pin_gateway_run_and_isolation() -> None:
     assert "JARVISE_HERMES_DIGEST_DIR=${HERMES_INGEST_DIGEST_DIR:-/data/hermes/digests}" in ingest
     assert "JARVISE_HERMES_STATE_DIR=/data/hermes/adapter" in ingest
     assert "JARVISE_HERMES_SMOKE_STATE_DIR=/data/hermes/adapter-smoke" in ingest
+    assert "JARVISE_HERMES_SHARED_LOCK=/data/hermes/adapter/locks/shared-admission.lock" in ingest
     assert "./data/hermes/adapter:/data/hermes/adapter" in ingest
+    assert "./data/hermes/adapter:/data/hermes/adapter:ro" not in ingest
     assert "./data/hermes/adapter-smoke:/data/hermes/adapter-smoke" in ingest
     assert "./data/hermes/digests:/data/hermes/digests" in ingest
     assert "pilot-digests" in ingest

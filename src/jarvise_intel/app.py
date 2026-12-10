@@ -104,6 +104,19 @@ class AdapterConfig:
         # Injected clock for tests; production uses wall clock.
         self.now: datetime | None = None
 
+    def shared_lock_path(self) -> Path:
+        """Lock file both modes take before a paid run.
+
+        Compose sets ``JARVISE_HERMES_SHARED_LOCK`` on the production adapter
+        mount (read-write, already mounted for smoke). Unset, the file is
+        ``<production state>/locks/shared-admission.lock``. Slot records stay
+        in each mode's own directory.
+        """
+        override = (os.environ.get("JARVISE_HERMES_SHARED_LOCK") or "").strip()
+        if override:
+            return Path(override)
+        return self.production_state_dir / "locks" / "shared-admission.lock"
+
     def provider_ready(self) -> bool:
         return bool(self.api_key and self.provider and self.model and self.ingest_token)
 
@@ -557,6 +570,9 @@ def _recover_create_unconfirmed(
                 scope_hash=stored_scope,
             )
             return 409, {"ok": False, "error": "owner_recovery_required", "slot": slot.label}
+        blocked = _peer_unresolved_block(cfg)
+        if blocked is not None:
+            return blocked
         try:
             run_id = create_run(
                 gateway,
@@ -849,6 +865,43 @@ def _block_other_active_admission(
     return 409, {"ok": False, "error": "admission_busy", "slot": other}
 
 
+def _peer_admission_dir(cfg: AdapterConfig) -> Path | None:
+    """The other mode's state directory, or None when it is this mode's directory."""
+    if cfg.smoke:
+        peer = cfg.production_state_dir
+    else:
+        raw = (os.environ.get("JARVISE_HERMES_SMOKE_STATE_DIR") or "").strip()
+        peer = Path(raw) if raw else _DEFAULT_SMOKE_STATE_DIR
+    try:
+        if peer.resolve() == cfg.state_dir.resolve():
+            return None
+    except OSError:
+        return peer
+    return peer
+
+
+def _peer_unresolved_block(cfg: AdapterConfig) -> tuple[int, dict[str, Any]] | None:
+    """429 when the other directory still has an unresolved admission.
+
+    Unresolved is the durable blocking set: running, unknown, create_unconfirmed,
+    and owner_recovery_required. Does not write either directory.
+    """
+    peer = _peer_admission_dir(cfg)
+    if peer is None:
+        return None
+    try:
+        rows = list_unresolved_slot_records(peer)
+    except ActiveAdmissionError as exc:
+        return 409, {"ok": False, "error": "admission_state_invalid", "detail": exc.reason}
+    if not rows:
+        return None
+    return 429, {
+        "ok": False,
+        "error": "inflight_busy",
+        "slot": str(rows[0].get("slot") or ""),
+    }
+
+
 def _peek_blocking(cfg: AdapterConfig) -> dict[str, Any] | None:
     try:
         still = load_active_admission(cfg.state_dir)
@@ -880,7 +933,7 @@ def handle_ingest(cfg: AdapterConfig, body: dict[str, Any]) -> tuple[int, dict[s
     except ValueError as exc:
         return 400, {"ok": False, "error": str(exc)}
 
-    if not try_acquire_inflight(cfg.state_dir):
+    if not try_acquire_inflight(lock_path=cfg.shared_lock_path()):
         return 429, {"ok": False, "error": "inflight_busy"}
 
     try:
@@ -951,6 +1004,10 @@ def handle_ingest(cfg: AdapterConfig, body: dict[str, Any]) -> tuple[int, dict[s
             return 200, {"ok": True, "replay": True, "result": existing}
         if block:
             return 409, {"ok": False, "error": block}
+
+        blocked = _peer_unresolved_block(cfg)
+        if blocked is not None:
+            return blocked
 
         try:
             instructions = _load_prompt(cfg.prompt_path)
