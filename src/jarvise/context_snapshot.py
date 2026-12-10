@@ -178,15 +178,19 @@ def _column_types(conn: sqlite3.Connection, name: str) -> dict[str, str]:
     return types
 
 
-def _ranked_sql(spec: _TableSpec, columns: list[str]) -> str:
+def _ranked_sql(spec: _TableSpec, columns: list[str], *, universe_filter: bool) -> str:
     quoted = ", ".join(_quote(column) for column in columns)
     partition = ""
     if spec.partition:
         partition = "PARTITION BY " + ", ".join(_quote(column) for column in spec.partition)
     order = "ORDER BY " + ", ".join(f"{_quote(column)} DESC" for column in spec.order)
-    where = ""
+    where_parts: list[str] = []
+    # Filter before the latest-N window so another universe cannot crowd this one out.
+    if universe_filter:
+        where_parts.append(f"{_quote('universe_id')} = ?")
     if spec.stamp_column:
-        where = f"WHERE {_quote(spec.stamp_column)} <= ?"
+        where_parts.append(f"{_quote(spec.stamp_column)} <= ?")
+    where = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
     return (
         f"SELECT {quoted} FROM ("
         f"SELECT {quoted}, ROW_NUMBER() OVER ({partition} {order}) AS _rn "
@@ -200,6 +204,7 @@ def _copy_table(
     dest: sqlite3.Connection,
     spec: _TableSpec,
     stamp: int,
+    universe: str,
 ) -> bool:
     if not _table_exists(src, spec.name):
         return False
@@ -212,10 +217,18 @@ def _copy_table(
     columns = [column for column in spec.columns if column in types]
     if not columns:
         return False
+    # Smaller change than keeping universe_id on the snapshot: drop other universes
+    # before ranking. Tables without that column (older fixtures) copy as before.
+    universe_filter = spec.name == "universe_membership" and "universe_id" in types
     defs = ", ".join(f"{_quote(column)} {types[column]}" for column in columns)
     dest.execute(f"CREATE TABLE {_quote(spec.name)} ({defs})")
-    params: tuple[int, ...] = (stamp, HISTORY_ROWS) if spec.stamp_column else (HISTORY_ROWS,)
-    cursor = src.execute(_ranked_sql(spec, columns), params)
+    params: list[str | int] = []
+    if universe_filter:
+        params.append(universe)
+    if spec.stamp_column:
+        params.append(stamp)
+    params.append(HISTORY_ROWS)
+    cursor = src.execute(_ranked_sql(spec, columns, universe_filter=universe_filter), tuple(params))
     quoted = ", ".join(_quote(column) for column in columns)
     placeholders = ", ".join("?" for _ in columns)
     insert = f"INSERT INTO {_quote(spec.name)} ({quoted}) VALUES ({placeholders})"
@@ -476,7 +489,7 @@ def _publish_snapshot(
             dest.execute("PRAGMA journal_mode=DELETE").fetchone()
             dest.execute("PRAGMA synchronous=FULL")
             for spec in _TABLES:
-                if _copy_table(src, dest, spec, stamp):
+                if _copy_table(src, dest, spec, stamp, universe):
                     copied.append(spec.name)
             dest.execute("CREATE TABLE context_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             dest.executemany(

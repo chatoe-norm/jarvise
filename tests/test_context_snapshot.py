@@ -753,6 +753,51 @@ def test_snapshot_busy_maps_to_the_running_http_status(monkeypatch: pytest.Monke
     assert b"snapshot_busy" in body
 
 
+def test_snapshot_membership_follows_the_selected_universe_only(tmp_path: Path) -> None:
+    """Overlapping universes must not union, and another universe's delist must not drop ours."""
+    src = tmp_path / "ledger.db"
+    conn = sqlite3.connect(src)
+    conn.execute(
+        """
+        CREATE TABLE universe_membership (
+            universe_id TEXT, symbol TEXT, listed_at INTEGER, delisted_at INTEGER
+        )
+        """
+    )
+    now = 1_700_000_000_000
+    rows: list[tuple[str, str, int, int | None]] = [
+        ("paper_core", "AAA", 1_000, None),
+        ("paper_core", "CCC", 3_000, None),
+    ]
+    # Eight newer delisted rows in the other universe would crowd AAA out of the
+    # latest-N window if membership were copied before filtering.
+    for offset in range(1, HISTORY_ROWS + 1):
+        rows.append(("other", "AAA", 1_000 + offset, 1_500))
+    rows.extend(
+        [
+            ("other", "BBB", 2_000, None),
+            ("other", "CCC", 3_000, None),
+        ]
+    )
+    conn.executemany("INSERT INTO universe_membership VALUES (?, ?, ?, ?)", rows)
+    conn.commit()
+    conn.close()
+
+    dest = tmp_path / "snap"
+    result = write_context_snapshot(source=src, dest_dir=dest, now_ms=now, universe_id="paper_core")
+    assert result["ok"] is True
+    tools = ContextTools(
+        SnapshotStore(dest / "context.db"),
+        digest_dir=tmp_path / "digests",
+        qdrant_url="http://qdrant.invalid",
+        qdrant_key="SYNTHETIC-SECRET-MARKER",
+    )
+    active = tools.universe_active()
+    symbols = [row["symbol"] for row in active["rows"]]
+    assert symbols == ["AAA", "CCC"]
+    assert active["universe_id"] == "paper_core"
+
+
 def test_single_flight_contract_stays_context_snapshot_running(monkeypatch: pytest.MonkeyPatch) -> None:
     from jarvise import jobs
 
