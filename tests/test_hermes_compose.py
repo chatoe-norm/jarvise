@@ -645,8 +645,17 @@ def test_hermes_openrouter_key_is_not_the_shared_host_key() -> None:
     assert allow.is_file()
     connect_doc = json.loads(allow.read_text(encoding="utf-8"))
     assert "openrouter.ai" in connect_doc["allow_suffixes"]
+    assert "api.firecrawl.dev" in connect_doc["allow_suffixes"]
     source_doc = json.loads((ROOT / "config" / "hermes" / "source-policy.json").read_text(encoding="utf-8"))
     assert "openrouter.ai" not in source_doc["allow_suffixes"]
+    assert "api.firecrawl.dev" not in source_doc["allow_suffixes"]
+    assert "FIRECRAWL_API_KEY=${JARVISE_FIRECRAWL_API_KEY:-}" in hermes
+    jobs_block = _service_block(text, "jobs")
+    assert "JARVISE_FIRECRAWL_API_KEY=${JARVISE_FIRECRAWL_API_KEY:-}" in jobs_block
+    assert (
+        "JARVISE_HERMES_FIRECRAWL_USAGE_DB=${JARVISE_HERMES_FIRECRAWL_USAGE_DB:-/app/data/hermes-external/usage.sqlite}"
+        in jobs_block
+    )
     env_ex = (ROOT / ".env.example").read_text(encoding="utf-8")
     match = re.search(r"^JARVISE_HERMES_OPENROUTER_KEY=(.*)$", env_ex, re.M)
     assert match is not None

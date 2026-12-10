@@ -28,7 +28,8 @@
     "bbc.co.uk",
     "nikkei.com",
     "scmp.com",
-    "openrouter.ai"
+    "openrouter.ai",
+    "api.firecrawl.dev"
   ],
   "deny_hosts": [
     "bit.ly",

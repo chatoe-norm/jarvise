@@ -315,6 +315,12 @@ services:
       - HERMES_NIGHT_START=${HERMES_NIGHT_START:-}
       - HERMES_NIGHT_END=${HERMES_NIGHT_END:-}
       - HERMES_NIGHT_HOLD_MAX_MINUTES=${HERMES_NIGHT_HOLD_MAX_MINUTES:-}
+      # Hermes Firecrawl egress budget (usage sqlite under data/hermes-external).
+      - JARVISE_FIRECRAWL_API_KEY=${JARVISE_FIRECRAWL_API_KEY:-}
+      - JARVISE_HERMES_FIRECRAWL_USAGE_DB=${JARVISE_HERMES_FIRECRAWL_USAGE_DB:-/app/data/hermes-external/usage.sqlite}
+      - JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS=${JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS:-}
+      - JARVISE_HERMES_FIRECRAWL_MAX_SEARCHES_PER_RUN=${JARVISE_HERMES_FIRECRAWL_MAX_SEARCHES_PER_RUN:-}
+      - JARVISE_HERMES_FIRECRAWL_CREDIT_WARN_REMAINING=${JARVISE_HERMES_FIRECRAWL_CREDIT_WARN_REMAINING:-}
     # Supplementary group for the account snapshot. Files are 0640 and the
     # directory is 0750, so this group can read and cannot write.
     group_add:
@@ -728,6 +734,8 @@ services:
       - ALL_PROXY=http://hermes-egress:8899
       - NO_PROXY=
       - HTTP_PROXY=
+      # Hermes web_search backend (host key only; not shared with RAG jobs unless set).
+      - FIRECRAWL_API_KEY=${JARVISE_FIRECRAWL_API_KEY:-}
     volumes:
       - ./data/hermes/gateway:/opt/data
       - ./config/hermes/plugins:/opt/jarvise/hermes-plugins:ro
