@@ -396,7 +396,7 @@ def test_ambiguous_files_are_not_edited(tmp_path: Path, capsys: pytest.CaptureFi
             "platform_toolsets:\n  api_server:\n    - web\n    - mcp-jarvise-context\n"
             "  cli:\n    - web\n# OWNER-CONFIG-SENTINEL\n"
         ),
-        "ambiguous_scalar": (
+        "ambiguous_structure": (
             "platform_toolsets:\n  api_server: |\n    - web\n  cli:\n    - web\n# OWNER-CONFIG-SENTINEL\n"
         ),
         "marker_duplicate": (
@@ -414,7 +414,7 @@ def test_ambiguous_files_are_not_edited(tmp_path: Path, capsys: pytest.CaptureFi
         "ambiguous_api_server_flow": 0,
         "ambiguous_unmarked_toolset": 0,
         "ambiguous_mcp_servers": 1,
-        "ambiguous_scalar": 1,
+        "ambiguous_structure": 1,
         "marker_duplicate": 1,
     }
     for code, text in cases.items():
@@ -638,6 +638,59 @@ def test_pyyaml_rejects_a_mapping_the_line_scan_missed(monkeypatch: pytest.Monke
         mod._validate_mcp_servers(text)
 
 
+def test_flag_off_drops_managed_regions_beside_a_block_scalar(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unrelated block scalar must not keep an enabled context MCP when the flag is off."""
+    mod = _load()
+    note = "note: |\n  owner line one\n  owner line two\n"
+    text = note + TEMPLATE.read_text(encoding="utf-8")
+    path = tmp_path / "config.yaml"
+    path.write_text(text, encoding="utf-8")
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
+    updated = path.read_text(encoding="utf-8")
+    assert updated.startswith(note)
+    assert "jarvise-context-mcp (managed)" not in updated
+    assert "mcp-jarvise-context" not in updated
+    assert "- no_mcp" not in updated
+    assert "- web" in updated
+    _assert_no_secrets(_quiet(capsys))
+
+
+def test_unsure_block_scalar_refuses_flag_off(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A scalar whose bounds are unknown must not start Hermes with the context MCP still on."""
+    mod = _load()
+    text = "note: |\n\thidden\n" + TEMPLATE.read_text(encoding="utf-8")
+    path = tmp_path / "config.yaml"
+    path.write_text(text, encoding="utf-8")
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 1
+    assert path.read_text(encoding="utf-8") == text
+    assert "ambiguous_scalar" in _quiet(capsys)
+
+
+def test_marker_text_inside_a_block_scalar_is_not_removed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mod = _load()
+    scalar = (
+        "note: |\n"
+        "  # >>> jarvise-context-mcp (managed) api_server >>>\n"
+        "  hidden-marker-body\n"
+        "  # <<< jarvise-context-mcp (managed) api_server <<<\n"
+    )
+    quoted = 'quote: "\n# >>> jarvise-context-mcp (managed) cli >>>\nquoted-marker-body\n"\n'
+    text = scalar + quoted + TEMPLATE.read_text(encoding="utf-8")
+    path = tmp_path / "config.yaml"
+    path.write_text(text, encoding="utf-8")
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
+    updated = path.read_text(encoding="utf-8")
+    assert updated.startswith(scalar + quoted)
+    assert "hidden-marker-body" in updated
+    assert "quoted-marker-body" in updated
+    assert "mcp-jarvise-context" not in updated
+    _assert_no_secrets(_quiet(capsys))
+
+
 @pytest.mark.parametrize(
     "intro",
     [
@@ -658,22 +711,21 @@ def test_markers_inside_block_scalars_stay_put(
     intro: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     mod = _load()
-    text = (
-        intro
-        + "  # >>> jarvise-context-mcp (managed) api_server >>>\n"
-        + "  hidden-marker-body\n"
-        + "  # <<< jarvise-context-mcp (managed) api_server <<<\n"
-        + _platform()
+    body = (
+        "        # >>> jarvise-context-mcp (managed) api_server >>>\n"
+        "        hidden-marker-body\n"
+        "        # <<< jarvise-context-mcp (managed) api_server <<<\n"
     )
+    text = intro + body + _platform()
     path = tmp_path / "config.yaml"
     path.write_text(text, encoding="utf-8")
-    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=True) == 1
-    assert path.read_text(encoding="utf-8") == text
-    assert "ambiguous_scalar" in _quiet(capsys)
     assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
     assert path.read_text(encoding="utf-8") == text
-    assert "hidden-marker-body" in text
-    assert "ambiguous_scalar" in _quiet(capsys)
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=True) == 0
+    updated = path.read_text(encoding="utf-8")
+    assert body in updated
+    assert "hidden-marker-body" in updated
+    _assert_no_secrets(_quiet(capsys))
 
 
 def test_symlink_is_refused_in_every_mode(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

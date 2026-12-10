@@ -152,16 +152,20 @@ def _reject_unsupported_syntax(text: str) -> None:
     """Fail closed on YAML features the structural parser does not understand."""
     # Quoted keys at any indentation (S1: nested "api_server" must not bypass).
     # A column-zero quoted/escaped ``mcp_servers`` key is the real key: the
-    # pre-scan already applied the managed-marker rule to it.
-    for line in text.splitlines():
+    # pre-scan already applied the managed-marker rule to it. Lines inside a
+    # block or quoted scalar are owner text, not keys.
+    hidden = _scalar_content_indexes(text)
+    for index, line in enumerate(text.splitlines()):
+        if index in hidden:
+            continue
         if _quoted_mcp_plain_line(line):
             continue
         if re.match(r"^[ \t]*[\"'][^\"'\n]+[\"'][ \t]*:", line):
             raise ValueError("quoted_key_unsupported")
     # Anchors / aliases (not inside comments). A managed close-marker comment
     # contains "<<<"; that is not a YAML merge.
-    for line in text.splitlines():
-        if line.lstrip().startswith("#"):
+    for index, line in enumerate(text.splitlines()):
+        if index in hidden or line.lstrip().startswith("#"):
             continue
         stripped = line.split("#", 1)[0]
         if "<<" in stripped:
@@ -489,11 +493,68 @@ def _emit(kind: str, code: str) -> None:
     print(f"[hermes-config] {kind}: {code}", file=sys.stderr)
 
 
+def _scalar_content_indexes(text: str) -> set[int]:
+    """Line indexes that sit inside a block or quoted scalar.
+
+    Marker comments on those lines are scalar text, not managed regions.
+    A tab indent inside a scalar, or a quote that never closes, is
+    ``ambiguous_scalar``: the bounds are not known.
+    """
+    lines = text.splitlines()
+    hidden: set[int] = set()
+    index = 0
+    block_min: int | None = None
+    detect_block = False
+    open_quote: str | None = None
+    while index < len(lines):
+        line = lines[index]
+        if detect_block or block_min is not None:
+            if not line.strip():
+                hidden.add(index)
+                index += 1
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if "\t" in line[: len(line) - len(line.lstrip(" \t"))]:
+                raise ValueError("ambiguous_scalar")
+            if detect_block and block_min is None:
+                if indent == 0:
+                    detect_block = False
+                else:
+                    block_min = indent
+                    detect_block = False
+                    hidden.add(index)
+                    index += 1
+                    continue
+            if block_min is not None and indent >= block_min:
+                hidden.add(index)
+                index += 1
+                continue
+            block_min = None
+            detect_block = False
+        if open_quote is not None:
+            hidden.add(index)
+            open_quote, _tail = _quote_closes(line, open_quote)
+            index += 1
+            continue
+        if not line.strip() or line.lstrip().startswith("#"):
+            index += 1
+            continue
+        open_quote, block_min, detect_block = _inspect_mcp_line(line, index, [])
+        index += 1
+    if open_quote is not None:
+        raise ValueError("ambiguous_scalar")
+    return hidden
+
+
 def _parse_regions(text: str) -> list[_Region]:
     lines = text.splitlines(keepends=True)
+    hidden = _scalar_content_indexes(text)
     regions: list[_Region] = []
     index = 0
     while index < len(lines):
+        if index in hidden:
+            index += 1
+            continue
         opened = _OPEN_RE.match(lines[index].rstrip("\r\n"))
         if opened:
             slot = opened.group("slot")
@@ -541,27 +602,6 @@ def _has_tab_indent(text: str) -> bool:
             continue
         prefix = line[: len(line) - len(line.lstrip(" \t"))]
         if "\t" in prefix:
-            return True
-    return False
-
-
-# Block-scalar header: ``|``/``>`` plus chomp and indent in either order (``|-``, ``|+2``, ``|2-``).
-_BLOCK_HEADER = r"[|>](?:[+-][1-9]?|[1-9][+-]?)?"
-
-
-def _has_block_scalar(text: str) -> bool:
-    """True when a block scalar could hide managed marker lines."""
-    for line in text.splitlines():
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        code = _strip_unquoted_inline_comment(line).rstrip()
-        if not code.strip():
-            continue
-        if re.match(rf"^[ \t]*-[ \t]+{_BLOCK_HEADER}[ \t]*$", code):
-            return True
-        if re.search(rf":[ \t]*{_BLOCK_HEADER}[ \t]*$", code):
-            return True
-        if re.match(rf"^[ \t]*{_BLOCK_HEADER}[ \t]*$", code):
             return True
     return False
 
@@ -840,8 +880,6 @@ def migrate_text(text: str, template: str | None, *, enabled: bool) -> tuple[str
     file_regions = {region.slot: region for region in found}
     if "\r" in text or _has_tab_indent(text):
         raise ValueError("ambiguous_structure")
-    if _has_block_scalar(text):
-        raise ValueError("ambiguous_scalar")
     if _mcp_servers_outside(text, found):
         raise ValueError("ambiguous_mcp_servers")
     if not enabled:
