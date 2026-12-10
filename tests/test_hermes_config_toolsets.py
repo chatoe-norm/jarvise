@@ -1766,3 +1766,65 @@ def test_duplicate_column0_mcp_after_managed_block(
     blob = _quiet(capsys)
     assert _PARSE_SKIP not in blob
     _assert_mcp_values_hidden(blob)
+
+
+_REPEATED_NOTE = "# owner repeated note"
+
+
+def _mcp_close_index(lines: list[str]) -> int:
+    for index, line in enumerate(lines):
+        content = line.rstrip("\r\n")
+        if content == "# <<< jarvise-context-mcp (managed) mcp_servers <<<":
+            return index
+    raise AssertionError("mcp close marker missing")
+
+
+def _repeated_note_at_mcp_eof() -> bytes:
+    """CRLF note inside the mcp block, the same LF note after its close, then EOF."""
+    lines = TEMPLATE.read_text(encoding="utf-8").splitlines(keepends=True)
+    close_at = _mcp_close_index(lines)
+    close = lines[close_at].rstrip("\r\n") + "\n"
+    body = "".join(lines[:close_at]) + _REPEATED_NOTE + "\r\n" + close + _REPEATED_NOTE + "\n"
+    return body.encode("utf-8")
+
+
+def test_rollback_keeps_the_surviving_repeated_line_ending(tmp_path: Path) -> None:
+    """Identical deleted and surviving lines must not trade endings."""
+    mod = _load()
+    raw = _repeated_note_at_mcp_eof()
+    path = tmp_path / "config.yaml"
+    path.write_bytes(raw)
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
+    updated = path.read_bytes()
+    assert updated == _outside_managed(raw)
+    assert updated.endswith((_REPEATED_NOTE + "\n").encode("utf-8"))
+    assert not updated.endswith((_REPEATED_NOTE + "\r\n").encode("utf-8"))
+
+
+def test_migration_inserted_lines_use_the_preceding_surviving_ending(tmp_path: Path) -> None:
+    """A replaced interior takes the open marker's ending, not a deleted twin's."""
+    mod = _load()
+    lines = TEMPLATE.read_text(encoding="utf-8").splitlines(keepends=True)
+    open_at = None
+    for index, line in enumerate(lines):
+        if line.rstrip("\r\n") == "# >>> jarvise-context-mcp (managed) mcp_servers >>>":
+            open_at = index
+            break
+    assert open_at is not None
+    lines[open_at] = lines[open_at].rstrip("\r\n") + "\r\n"
+    inserted = False
+    for index in range(open_at + 1, len(lines)):
+        if lines[index].startswith("mcp_servers:"):
+            lines.insert(index + 1, "# owner extra inside\n")
+            inserted = True
+            break
+    assert inserted
+    raw = "".join(lines).encode("utf-8")
+    path = tmp_path / "config.yaml"
+    path.write_bytes(raw)
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=True) == 0
+    updated = path.read_bytes()
+    assert _outside_managed(updated) == _outside_managed(raw)
+    marker = b"# >>> jarvise-context-mcp (managed) mcp_servers >>>\r\n"
+    assert marker in updated
+    assert updated.split(marker, 1)[1].startswith(b"mcp_servers:\r\n")

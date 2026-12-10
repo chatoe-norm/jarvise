@@ -20,9 +20,9 @@ valid YAML indents block-scalar bodies, so that case is not special-cased.
 The unchanged check and the backup use the raw file bytes. Parsing sees LF
 only, and a leading UTF-8 BOM is dropped from that parse view. The raw bytes,
 including the BOM, stay for the unchanged check, the backup, and write-back.
-A write keeps each surviving line's own ending. Inserted lines use the ending
-of the line before the insertion, or the file's dominant ending when that
-line has none.
+A write keeps each surviving line's own ending from the raw bytes. Inserted
+lines use the ending of the preceding surviving line, or the file's dominant
+ending when that line has none.
 
 Flag off, with no managed marker: any config that cannot be parsed safely
 logs ``config_parse_skipped`` and exits 0 without writing. An explicit
@@ -42,7 +42,6 @@ socket is refused and is never opened for reading.
 from __future__ import annotations
 
 import argparse
-import difflib
 import errno
 import hashlib
 import os
@@ -898,12 +897,16 @@ def _template_regions(text: str) -> dict[str, _Region]:
     return regions
 
 
-def _remove_regions(text: str, regions: list[_Region]) -> str:
-    lines = text.splitlines(keepends=True)
+def _remove_region_parts(parts: list[tuple[str, str]], regions: list[_Region]) -> list[tuple[str, str]]:
+    """Drop managed lines. Each kept record is the original line."""
     drop: set[int] = set()
     for region in regions:
         drop.update(range(region.open_index, region.close_index + 1))
-    return "".join(line for index, line in enumerate(lines) if index not in drop)
+    return [part for index, part in enumerate(parts) if index not in drop]
+
+
+def _remove_regions(text: str, regions: list[_Region]) -> str:
+    return _join_ended(_remove_region_parts(_split_ended(text), regions))
 
 
 def _marker_list_lines(slot: str, item: str, indent: str) -> list[str]:
@@ -1007,7 +1010,20 @@ def _replacement_interior(
     return [f"{indent}- {item}\n"]
 
 
-def _apply(text: str, template_regions: dict[str, _Region], file_regions: dict[str, _Region]) -> str:
+def _chunk_parts(chunk: str, ending: str) -> list[tuple[str, str]]:
+    """Split inserted text. Every ended line shares the surviving predecessor's ending."""
+    rows: list[tuple[str, str]] = []
+    for content, row_ending in _split_ended(chunk):
+        rows.append((content, ending if row_ending else ""))
+    return rows
+
+
+def _apply_parts(
+    parts: list[tuple[str, str]],
+    template_regions: dict[str, _Region],
+    file_regions: dict[str, _Region],
+) -> list[tuple[str, str]]:
+    text = _lf_from_parts(parts)
     lines = text.splitlines(keepends=True)
     sites = _classify_platform(text)
     api_item = _list_item(template_regions["api_server"].interior)
@@ -1034,61 +1050,84 @@ def _apply(text: str, template_regions: dict[str, _Region], file_regions: dict[s
             append = block
         else:
             insert_before[at] = block
+    dominant = _dominant_ending(parts)
     opens = {region.open_index: region for region in file_regions.values()}
-    out: list[str] = []
+    out: list[tuple[str, str]] = []
     index = 0
-    while index < len(lines):
+    while index < len(parts):
         if index in insert_before:
-            out.extend(insert_before[index])
+            before = dominant if index == 0 else (parts[index - 1][1] or dominant)
+            out.extend(_chunk_parts("".join(insert_before[index]), before))
         region = opens.get(index)
         if region is not None:
-            out.append(lines[index])
+            out.append(parts[index])
             replacement = _replacement_interior(region, template_regions, lines[index])
             if replacement is None:
-                out.extend(lines[region.open_index + 1 : region.close_index])
+                out.extend(parts[region.open_index + 1 : region.close_index])
             else:
-                out.extend(replacement)
-            out.append(lines[region.close_index])
+                out.extend(_chunk_parts("".join(replacement), parts[index][1] or dominant))
+            out.append(parts[region.close_index])
             index = region.close_index + 1
             continue
-        out.append(lines[index])
+        out.append(parts[index])
         if index in insert_after:
-            out.extend(insert_after[index])
+            out.extend(_chunk_parts("".join(insert_after[index]), parts[index][1] or dominant))
         index += 1
-    out.extend(append)
-    return "".join(out)
+    if append:
+        tail = (parts[-1][1] or dominant) if parts else dominant
+        out.extend(_chunk_parts("".join(append), tail))
+    return out
+
+
+def _apply(text: str, template_regions: dict[str, _Region], file_regions: dict[str, _Region]) -> str:
+    return _join_ended(_apply_parts(_split_ended(text), template_regions, file_regions))
 
 
 def migrate_text(text: str, template: str | None, *, enabled: bool) -> tuple[str, bool, str]:
     """Return ``(text, changed, reason)``. Raises ``ValueError`` with a reason code."""
+    if "\r" in text:
+        try:
+            _parse_regions(text)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from None
+        raise ValueError("ambiguous_structure")
+    updated, changed, reason = _migrate_parts(_split_ended(text), template, enabled=enabled)
+    return _join_ended(updated), changed, reason
+
+
+def _migrate_parts(
+    parts: list[tuple[str, str]], template: str | None, *, enabled: bool
+) -> tuple[list[tuple[str, str]], bool, str]:
+    """Edit line records. Callers that still have ``\\r`` in one string use :func:`migrate_text`."""
+    text = _lf_from_parts(parts)
     try:
         found = _parse_regions(text)
     except ValueError as exc:
         raise ValueError(str(exc)) from None
     file_regions = {region.slot: region for region in found}
-    if "\r" in text or _has_tab_indent(text):
+    if _has_tab_indent(text):
         raise ValueError("ambiguous_structure")
     if _mcp_servers_outside(text, found):
         raise ValueError("ambiguous_mcp_servers")
     if not enabled:
         if file_regions:
-            return _remove_regions(text, found), True, "context_mcp_off"
+            return _remove_region_parts(parts, found), True, "context_mcp_off"
         blocked = _insert_blockers(text, None, file_regions)
         if blocked:
             raise ValueError(blocked)
-        return text, False, ""
+        return parts, False, ""
     if template is None:
         raise ValueError("template_missing")
     template_regions = _template_regions(template)
     if _regions_match(file_regions, template_regions):
-        return text, False, ""
+        return parts, False, ""
     if set(file_regions) != set(_MANAGED_SLOTS):
         blocked = _insert_blockers(text, template_regions, file_regions)
         if blocked:
             raise ValueError(blocked)
-    updated = _apply(text, template_regions, file_regions)
-    if updated == text:
-        return text, False, ""
+    updated = _apply_parts(parts, template_regions, file_regions)
+    if updated == parts:
+        return parts, False, ""
     return updated, True, "context_mcp_on"
 
 
@@ -1756,50 +1795,59 @@ def _dominant_ending(parts: list[tuple[str, str]]) -> str:
     return max(counts, key=lambda ending: (counts[ending], -first[ending]))
 
 
-def _restore_line_endings(lf_text: str, original: str) -> str:
-    """Keep each surviving line's ending. Choose one only for inserted lines."""
-    original_parts = _split_ended(original)
-    output_parts = _split_ended(lf_text)
-    endings = {ending for _content, ending in original_parts if ending}
-    if len(endings) <= 1:
-        only = next(iter(endings)) if endings else "\n"
-        if only == "\r\n":
-            return lf_text.replace("\n", "\r\n")
-        if only == "\r":
-            return lf_text.replace("\n", "\r")
-        return lf_text
-    dominant = _dominant_ending(original_parts)
-    matcher = difflib.SequenceMatcher(
-        a=[content for content, _ending in original_parts],
-        b=[content for content, _ending in output_parts],
-        autojunk=False,
-    )
-    rebuilt: list[str] = []
-    previous = ""
-    for tag, i1, _i2, j1, j2 in matcher.get_opcodes():
-        if tag == "equal":
-            for offset in range(j2 - j1):
-                content = output_parts[j1 + offset][0]
-                ending = original_parts[i1 + offset][1]
-                rebuilt.append(content + ending)
-                if ending:
-                    previous = ending
-            continue
-        if tag in {"insert", "replace"}:
-            for content, _ending in output_parts[j1:j2]:
-                ending = previous or dominant
-                rebuilt.append(content + ending)
-                if ending:
-                    previous = ending
-    return "".join(rebuilt)
+def _join_ended(parts: list[tuple[str, str]]) -> str:
+    return "".join(content + ending for content, ending in parts)
 
 
-def _restore_newlines(lf_text: str, original: str) -> str:
-    """Put original endings back. A leading BOM is not a line ending."""
-    bom = "\ufeff" if original.startswith("\ufeff") else ""
-    source = original[len(bom) :]
-    body = lf_text[1:] if lf_text.startswith("\ufeff") else lf_text
-    return bom + _restore_line_endings(body, source)
+def _lf_from_parts(parts: list[tuple[str, str]]) -> str:
+    """Parse view of line records. A non-empty ending becomes ``\\n``."""
+    return "".join(content + ("\n" if ending else "") for content, ending in parts)
+
+
+def _split_document(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """Leading BOM, then ``(content, ending)`` records from the raw bytes."""
+    bom = "\ufeff" if text.startswith("\ufeff") else ""
+    return bom, _split_ended(text[len(bom) :])
+
+
+def _skills_item_line(content: str) -> bool:
+    return re.match(r"^-\s+skills\s*(#.*)?$", content.strip()) is not None
+
+
+def _parts_after_validate(parts: list[tuple[str, str]], validated: str) -> list[tuple[str, str]]:
+    """Keep surviving endings when validation rewrites skills lines.
+
+    A full document dump (every line new) uses the file's dominant ending.
+    """
+    if _lf_from_parts(parts) == validated:
+        return parts
+    dominant = _dominant_ending(parts)
+    rows = _split_ended(validated)
+    if len(rows) == len(parts):
+        aligned: list[tuple[str, str]] = []
+        for (content, row_ending), (_old, old_ending) in zip(rows, parts, strict=True):
+            if row_ending:
+                aligned.append((content, old_ending or dominant))
+            else:
+                aligned.append((content, ""))
+        return aligned
+    kept: list[tuple[str, str]] = []
+    index = 0
+    for content, row_ending in rows:
+        while index < len(parts) and parts[index][0] != content:
+            if not _skills_item_line(parts[index][0]):
+                return [(line, dominant if line_ending else "") for line, line_ending in rows]
+            index += 1
+        if index >= len(parts):
+            return [(line, dominant if line_ending else "") for line, line_ending in rows]
+        ending = "" if not row_ending else (parts[index][1] or dominant)
+        kept.append((content, ending))
+        index += 1
+    while index < len(parts):
+        if not _skills_item_line(parts[index][0]):
+            return [(line, dominant if line_ending else "") for line, line_ending in rows]
+        index += 1
+    return kept
 
 
 def _is_parse_skip(code: str) -> bool:
@@ -2152,15 +2200,15 @@ def _commit_parsed(
     rolling_back: bool,
     enabled: bool,
 ) -> int:
-    """Write ``parsed_out`` using the file's original line endings.
+    """Write ``parsed_out`` as given. Equal parse views do not write.
 
-    A leading BOM is not part of the parse view. Equal parse views do not write.
+    ``parsed_out`` already carries the endings to keep, and a leading BOM
+    when the source file had one.
     """
     if _parse_view(parsed_out) == _parse_view(raw_text):
         return 0
-    new_text = _restore_newlines(parsed_out, raw_text)
     try:
-        _commit_config(path, raw_text, new_text, backup=backup, expected=seen)
+        _commit_config(path, raw_text, parsed_out, backup=backup, expected=seen)
     except ValueError as exc:
         # (a) A rollback that does not land must not exit 0 while MCP stays on.
         if rolling_back:
@@ -2230,7 +2278,9 @@ def _rollback_managed(
         if not _is_rollback_syntax(code) and not _outside_mcp_spelling(parse):
             _emit("refuse", code)
             return 1
-    removed = _remove_regions(parse, regions)
+    bom, parts = _split_document(raw_text)
+    removed_parts = _remove_region_parts(parts, regions)
+    removed = _lf_from_parts(removed_parts)
     try:
         out, skills_changed = strip_and_validate(removed)
     except ValueError as exc:
@@ -2241,10 +2291,11 @@ def _rollback_managed(
         # Markers were detected, so (c) does not apply. Keep the removal.
         out = removed
         skills_changed = False
+    ended = bom + _join_ended(_parts_after_validate(removed_parts, out))
     status = _commit_parsed(
         path,
         raw_text,
-        out,
+        ended,
         seen=seen,
         backup=True,
         rolling_back=True,
@@ -2281,7 +2332,8 @@ def process_path(
     # (a) Managed markers are present: remove them. If that removal cannot
     #     be committed, exit non-zero with rollback_uncommitted. Do not exit 0
     #     while the context MCP is still enabled.
-    parse = _parse_view(raw_text)
+    bom, parts = _split_document(raw_text)
+    parse = _lf_from_parts(parts)
     try:
         regions = _parse_regions(parse)
     except ValueError as exc:
@@ -2329,23 +2381,25 @@ def process_path(
             _emit("refuse", "template_missing")
             return 1
     try:
-        migrated, migrated_changed, reason = migrate_text(parse, template_text, enabled=enabled_flag)
+        migrated_parts, migrated_changed, reason = _migrate_parts(parts, template_text, enabled=enabled_flag)
     except ValueError as exc:
         if enabled_flag:
             _emit("refuse", str(exc))
             return 1
         # No managed markers (those took the rollback path). Keep validating.
         _emit("skip", str(exc))
-        migrated, migrated_changed, reason = parse, False, ""
+        migrated_parts, migrated_changed, reason = parts, False, ""
+    migrated = _lf_from_parts(migrated_parts)
     try:
         out, skills_changed = strip_and_validate(migrated)
     except ValueError as exc:
         _emit("refuse", str(exc))
         return 1
+    ended = bom + _join_ended(_parts_after_validate(migrated_parts, out))
     status = _commit_parsed(
         path,
         raw_text,
-        out,
+        ended,
         seen=seen,
         backup=migrated_changed,
         rolling_back=False,
