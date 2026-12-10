@@ -622,7 +622,7 @@ def test_unlinked_lock_does_not_publish(tmp_path: Path, monkeypatch: pytest.Monk
 
     def _swap_before_replace(path: Path) -> None:
         real_fsync(path)
-        if path.name == "context.db.tmp":
+        if path.name.startswith("context.db.") and path.name.endswith(".tmp"):
             lock.unlink()
             lock.write_text("other-holder", encoding="utf-8")
 
@@ -637,6 +637,37 @@ def test_unlinked_lock_does_not_publish(tmp_path: Path, monkeypatch: pytest.Monk
     stamp = seen.execute("SELECT value FROM context_meta WHERE key='snapshot_ts_ms'").fetchone()[0]
     seen.close()
     assert stamp == "11"
+
+
+def test_publish_keeps_its_own_temp_when_the_shared_name_is_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After the last lock check, another publisher must not be able to swap the file we rename."""
+    src = tmp_path / "jarvise.db"
+    _source(src)
+    dest = tmp_path / "hermes-context"
+    real_replace = os.replace
+
+    def _steal_shared_temp(source: str | os.PathLike[str], target: str | os.PathLike[str]) -> None:
+        if Path(target).name == "context.db":
+            stolen = Path(target).parent / "context.db.tmp"
+            stolen.write_bytes(b"INCOMPLETE-NOT-A-DB")
+            lock = Path(target).parent / "context.db.lock"
+            lock.unlink(missing_ok=True)
+            lock.write_text("other-holder", encoding="utf-8")
+        real_replace(source, target)
+
+    monkeypatch.setattr(snapshot_mod.os, "replace", _steal_shared_temp)
+    result = write_context_snapshot(source=src, dest_dir=dest, now_ms=44)
+    assert result["ok"] is True
+    published = dest / "context.db"
+    assert published.read_bytes() != b"INCOMPLETE-NOT-A-DB"
+    seen = sqlite3.connect(published)
+    stamp = seen.execute("SELECT value FROM context_meta WHERE key='snapshot_ts_ms'").fetchone()[0]
+    seen.close()
+    assert stamp == "44"
+    assert (dest / "context.db.tmp").read_bytes() == b"INCOMPLETE-NOT-A-DB"
+    assert list(dest.glob("context.db.*.tmp")) == []
 
 
 def test_lock_identity_miss_retries_once_then_publishes(

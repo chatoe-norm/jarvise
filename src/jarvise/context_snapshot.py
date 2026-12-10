@@ -1,19 +1,21 @@
 """Allowlisted SQLite snapshot for the Hermes context server.
 
 The live ledger is opened read-only. One ``BEGIN`` keeps a consistent read
-snapshot. Each allowlisted table is created on ``context.db.tmp`` (a file on
-disk, not memory) with an explicit column list. Rows stream with
-``fetchmany`` straight into that file. Only the latest ``HISTORY_ROWS`` per
-natural key are kept. The temp file is fsynced and renamed onto ``context.db``.
-The live file is never written, and ``Connection.backup`` is not used.
+snapshot. Each allowlisted table is created on that publisher's own temp
+file in the destination directory (a file on disk, not memory) with an
+explicit column list. Rows stream with ``fetchmany`` straight into that file.
+Only the latest ``HISTORY_ROWS`` per natural key are kept. The temp file is
+fsynced and renamed onto ``context.db``. The live file is never written, and
+``Connection.backup`` is not used.
 
-An exclusive non-blocking flock on ``context.db.lock`` beside the output
-covers the whole publish. After the lock is taken, and again immediately
-before the rename, the descriptor must still be the path (same device and
-inode, link count above zero). A replaced or unlinked path is
-``snapshot_busy`` and does not publish. A second writer fails the same way
-and does not touch the in-flight temp file. The context MCP server never
-opens the lock; the directory is mounted read-only into that container.
+An exclusive non-blocking flock on the destination directory covers the whole
+publish, so replacing ``context.db.lock`` cannot hand the lock to another
+writer. The lock file is still opened ``O_NOFOLLOW`` and refused when it is a
+symlink. Each publisher creates its temp with ``O_CREAT|O_EXCL`` under a
+unique name and is the only writer that renames or removes that name. A
+second writer fails with ``snapshot_busy`` and does not touch the in-flight
+temp file. The context MCP server never opens the lock; the directory is
+mounted read-only into that container.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ import errno
 import fcntl
 import os
 import re
+import secrets
 import sqlite3
 import stat
 import time
@@ -107,6 +110,8 @@ _TABLES: tuple[_TableSpec, ...] = (
 SNAPSHOT_TABLES: tuple[str, ...] = tuple(spec.name for spec in _TABLES)
 COLUMN_ALLOWLIST: dict[str, tuple[str, ...]] = {spec.name: spec.columns for spec in _TABLES}
 _LOCK_NAME = "context.db.lock"
+# Random suffix on each publisher's temp name. Uniqueness, not a size limit.
+_TEMP_TOKEN_BYTES = 8
 
 
 class _SnapshotBusy(Exception):
@@ -222,7 +227,7 @@ def _copy_table(
     return True
 
 
-def _lock_still_bound(fd: int, path: Path) -> bool:
+def _descriptor_still_bound(fd: int, path: Path) -> bool:
     """True when ``fd`` still refers to the directory entry at ``path``."""
     try:
         held = os.fstat(fd)
@@ -237,6 +242,64 @@ def _lock_still_bound(fd: int, path: Path) -> bool:
     if stat.S_ISLNK(current.st_mode):
         return False
     return held.st_ino == current.st_ino and held.st_dev == current.st_dev
+
+
+def _lock_still_bound(fd: int, path: Path) -> bool:
+    """Lock-file binding. Tests patch this; the directory lock uses the helper above."""
+    return _descriptor_still_bound(fd, path)
+
+
+def _acquire_dir_lock(out_dir: Path) -> int:
+    """Flock the destination directory itself. Its inode stays put if a child is replaced."""
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(out_dir, flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise _LockRefused from None
+        raise
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise _SnapshotBusy from None
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise _SnapshotBusy from None
+            raise
+        if not _descriptor_still_bound(fd, out_dir):
+            raise _SnapshotBusy
+        return fd
+    except Exception:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+        raise
+
+
+def _exclusive_temp(dir_fd: int, out_dir: Path) -> tuple[Path, os.stat_result]:
+    """Create this publisher's temp in ``dir_fd``. Only this publisher may rename or remove it."""
+    name = f"context.db.{os.getpid()}.{secrets.token_hex(_TEMP_TOKEN_BYTES)}.tmp"
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW
+    fd = os.open(name, flags, 0o644, dir_fd=dir_fd)
+    try:
+        identity = os.fstat(fd)
+    finally:
+        os.close(fd)
+    return out_dir / name, identity
+
+
+def _drop_own_temp(path: Path, identity: os.stat_result) -> None:
+    _unlink_if_same(path, identity)
+    journal = Path(f"{path}-journal")
+    try:
+        journal.unlink()
+    except OSError:
+        pass
 
 
 def _acquire_lock(lock_path: Path) -> int:
@@ -270,47 +333,56 @@ def _acquire_lock(lock_path: Path) -> int:
 
 
 @contextlib.contextmanager
-def _snapshot_lock(lock_path: Path) -> Iterator[Callable[[], bool]]:
-    """Hold an exclusive non-blocking flock for the whole publish.
+def _snapshot_lock(out_dir: Path, lock_path: Path) -> Iterator[tuple[Callable[[], bool], int]]:
+    """Hold the directory flock and the lock-file flock for the whole publish.
 
-    The file is created ``O_CREAT|O_RDWR|O_NOFOLLOW`` and forced to mode
-    ``0600``. A symlink is refused. If the path is replaced or unlinked
-    between open and flock, the descriptor is released and the acquire is
-    tried once more; a second miss is ``snapshot_busy``. The yielded
-    callable re-checks that binding. The descriptor is closed on every path,
-    which releases the lock when this process held it.
+    The directory inode does not change when ``context.db.lock`` is replaced,
+    so that replacement cannot admit another publisher. The lock file is still
+    created ``O_CREAT|O_RDWR|O_NOFOLLOW`` and forced to mode ``0600``. A
+    symlink is refused. If the lock file is replaced or unlinked between open
+    and flock, the descriptor is released and the acquire is tried once more;
+    a second miss is ``snapshot_busy``. The yielded callable re-checks both
+    bindings. Both descriptors are closed on every path.
     """
+    dir_fd = _acquire_dir_lock(out_dir)
     fd: int | None = None
     error: Exception | None = None
-    for _attempt in (0, 1):
-        try:
-            fd = _acquire_lock(lock_path)
-            error = None
-            break
-        except _LockRefused as exc:
-            error = exc
-            fd = None
-            break
-        except _SnapshotBusy as exc:
-            error = exc
-            fd = None
-    if fd is None:
-        if isinstance(error, _LockRefused):
-            raise error
-        raise _SnapshotBusy from error
-    held_fd = fd
     try:
+        for _attempt in (0, 1):
+            try:
+                fd = _acquire_lock(lock_path)
+                error = None
+                break
+            except _LockRefused as exc:
+                error = exc
+                fd = None
+                break
+            except _SnapshotBusy as exc:
+                error = exc
+                fd = None
+        if fd is None:
+            if isinstance(error, _LockRefused):
+                raise error
+            raise _SnapshotBusy from error
+        held_fd = fd
+        try:
 
-        def still_held() -> bool:
-            return _lock_still_bound(held_fd, lock_path)
+            def still_held() -> bool:
+                return _descriptor_still_bound(dir_fd, out_dir) and _lock_still_bound(held_fd, lock_path)
 
-        yield still_held
+            yield still_held, dir_fd
+        finally:
+            try:
+                fcntl.flock(held_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(held_fd)
     finally:
         try:
-            fcntl.flock(held_fd, fcntl.LOCK_UN)
+            fcntl.flock(dir_fd, fcntl.LOCK_UN)
         except OSError:
             pass
-        os.close(held_fd)
+        os.close(dir_fd)
 
 
 def _rollback(conn: sqlite3.Connection | None) -> None:
@@ -344,13 +416,12 @@ def write_context_snapshot(
         return {"ok": False, "error": "source_missing", "paper_only": True}
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    tmp = out_dir / "context.db.tmp"
     final = out_dir / "context.db"
     lock_path = out_dir / _LOCK_NAME
 
     try:
-        with _snapshot_lock(lock_path) as still_held:
-            return _publish_snapshot(src_path, out_dir, tmp, final, universe, tf, stamp, still_held)
+        with _snapshot_lock(out_dir, lock_path) as (still_held, dir_fd):
+            return _publish_snapshot(src_path, out_dir, dir_fd, final, universe, tf, stamp, still_held)
     except _SnapshotBusy:
         return {"ok": False, "error": "snapshot_busy", "paper_only": True}
     except _LockRefused:
@@ -376,79 +447,86 @@ def _unlink_if_same(path: Path, identity: os.stat_result) -> None:
 def _publish_snapshot(
     src_path: Path,
     out_dir: Path,
-    tmp: Path,
+    dir_fd: int,
     final: Path,
     universe: str,
     tf: str,
     stamp: int,
     still_held: Callable[[], bool],
 ) -> dict[str, Any]:
-    """Build ``context.db.tmp`` and rename it onto ``context.db``. Caller holds the lock."""
+    """Build this publisher's temp and rename it onto ``context.db``. Caller holds the lock."""
     if not still_held():
         return {"ok": False, "error": "snapshot_busy", "paper_only": True}
-    if tmp.exists():
-        tmp.unlink()
-
-    src: sqlite3.Connection | None = None
-    dest: sqlite3.Connection | None = None
-    copied: list[str] = []
+    tmp, identity = _exclusive_temp(dir_fd, out_dir)
+    published = False
     try:
-        src = sqlite3.connect(
-            f"file:{src_path.resolve().as_posix()}?mode=ro",
-            uri=True,
-            isolation_level=None,
-        )
-        src.execute("PRAGMA query_only=ON")
-        src.execute("BEGIN")
-        src.execute("SELECT 1")
-        dest = sqlite3.connect(tmp)
-        dest.execute("PRAGMA journal_mode=DELETE").fetchone()
-        dest.execute("PRAGMA synchronous=FULL")
-        for spec in _TABLES:
-            if _copy_table(src, dest, spec, stamp):
-                copied.append(spec.name)
-        dest.execute("CREATE TABLE context_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        dest.executemany(
-            "INSERT INTO context_meta (key, value) VALUES (?, ?)",
-            (
-                ("snapshot_ts_ms", str(stamp)),
-                ("universe_id", universe),
-                ("timeframe", tf),
-                ("schema_version", "v1"),
-            ),
-        )
-        dest.commit()
-    except sqlite3.Error:
-        if dest is not None:
-            dest.close()
-            dest = None
-        if tmp.exists():
-            tmp.unlink()
-        return {"ok": False, "error": "sqlite_error", "paper_only": True}
+        src: sqlite3.Connection | None = None
+        dest: sqlite3.Connection | None = None
+        copied: list[str] = []
+        try:
+            src = sqlite3.connect(
+                f"file:{src_path.resolve().as_posix()}?mode=ro",
+                uri=True,
+                isolation_level=None,
+            )
+            src.execute("PRAGMA query_only=ON")
+            src.execute("BEGIN")
+            src.execute("SELECT 1")
+            dest = sqlite3.connect(tmp)
+            dest.execute("PRAGMA journal_mode=DELETE").fetchone()
+            dest.execute("PRAGMA synchronous=FULL")
+            for spec in _TABLES:
+                if _copy_table(src, dest, spec, stamp):
+                    copied.append(spec.name)
+            dest.execute("CREATE TABLE context_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            dest.executemany(
+                "INSERT INTO context_meta (key, value) VALUES (?, ?)",
+                (
+                    ("snapshot_ts_ms", str(stamp)),
+                    ("universe_id", universe),
+                    ("timeframe", tf),
+                    ("schema_version", "v1"),
+                ),
+            )
+            dest.commit()
+        except sqlite3.Error:
+            if dest is not None:
+                dest.close()
+                dest = None
+            return {"ok": False, "error": "sqlite_error", "paper_only": True}
+        finally:
+            _rollback(src)
+            if src is not None:
+                src.close()
+            if dest is not None:
+                dest.close()
+
+        _fsync_file(tmp)
+        try:
+            current = os.stat(tmp, follow_symlinks=False)
+        except OSError:
+            return {"ok": False, "error": "snapshot_busy", "paper_only": True}
+        if (
+            stat.S_ISLNK(current.st_mode)
+            or current.st_ino != identity.st_ino
+            or current.st_dev != identity.st_dev
+        ):
+            return {"ok": False, "error": "snapshot_busy", "paper_only": True}
+        if not still_held():
+            return {"ok": False, "error": "snapshot_busy", "paper_only": True}
+        os.replace(tmp, final)
+        published = True
+        _fsync_dir(out_dir)
+        os.chmod(final, 0o644)
+        return {
+            "ok": True,
+            "paper_only": True,
+            "snapshot_ts_ms": stamp,
+            "tables": copied,
+            "universe_id": universe,
+            "timeframe": tf,
+            "path": str(final),
+        }
     finally:
-        _rollback(src)
-        if src is not None:
-            src.close()
-        if dest is not None:
-            dest.close()
-
-    _fsync_file(tmp)
-    try:
-        tmp_identity = os.stat(tmp, follow_symlinks=False)
-    except OSError:
-        return {"ok": False, "error": "snapshot_busy", "paper_only": True}
-    if not still_held():
-        _unlink_if_same(tmp, tmp_identity)
-        return {"ok": False, "error": "snapshot_busy", "paper_only": True}
-    os.replace(tmp, final)
-    _fsync_dir(out_dir)
-    os.chmod(final, 0o644)
-    return {
-        "ok": True,
-        "paper_only": True,
-        "snapshot_ts_ms": stamp,
-        "tables": copied,
-        "universe_id": universe,
-        "timeframe": tf,
-        "path": str(final),
-    }
+        if not published:
+            _drop_own_temp(tmp, identity)
