@@ -15,6 +15,10 @@ leaves the rest of the file untouched. Ambiguous files are not edited.
 Every mode, including flag-off and ``--check``, opens ``config.yaml`` with
 ``O_NOFOLLOW`` and refuses a symlink, a non-regular file, or an open error.
 The fstat of that descriptor is the baseline for the unchanged check.
+
+``--seed`` creates the file only when ``lstat`` reports it absent, using
+``O_CREAT|O_EXCL|O_NOFOLLOW``. An existing FIFO, symlink, directory, or
+socket is refused and is never opened for reading.
 """
 
 from __future__ import annotations
@@ -1735,6 +1739,79 @@ def _commit_config(
         os.close(dirfd)
 
 
+_SEED_FILE_MODE = 0o644
+_SEED_SKELETON = (
+    "model:\n"
+    '  default: ""\n'
+    '  provider: ""\n'
+    "fallback_providers: []\n"
+    "platform_toolsets:\n"
+    "  api_server: [web]\n"
+    "  cli: [web]\n"
+    "plugins:\n"
+    "  enabled:\n"
+    "    - mcp-serve\n"
+)
+
+
+def _classify_entry(path: Path) -> str:
+    """``absent`` or ``regular`` from ``lstat`` only. Non-regular entries raise."""
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return "absent"
+        raise ValueError("config_open_failed") from None
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError("symlink_refused")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("config_not_regular")
+    return "regular"
+
+
+def _seed_bytes(template: Path | None) -> bytes:
+    text = _load_template(_template_file(template))
+    if text is None:
+        return _SEED_SKELETON.encode("utf-8")
+    return text.encode("utf-8")
+
+
+def _create_exclusive(path: Path, payload: bytes) -> None:
+    """Create ``path`` with ``O_CREAT|O_EXCL|O_NOFOLLOW``. Never opens an existing entry."""
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
+    try:
+        dirfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise _refuse_open(exc, path.parent) from None
+    try:
+        try:
+            fd = os.open(path.name, flags, _SEED_FILE_MODE, dir_fd=dirfd)
+        except OSError as exc:
+            if exc.errno != errno.EEXIST:
+                raise _refuse_open(exc, path) from None
+            if _classify_entry(path) == "regular":
+                return
+            raise ValueError("config_open_failed") from None
+        try:
+            _write_all(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dirfd)
+
+
+def seed_path(path: Path, *, template: Path | None = None) -> int:
+    """Create a missing config. Leave a regular file alone. Refuse anything else."""
+    try:
+        if _classify_entry(path) == "absent":
+            _create_exclusive(path, _seed_bytes(template))
+    except ValueError as exc:
+        _emit("refuse", str(exc))
+        return 1
+    return 0
+
+
 def _template_file(explicit: Path | None) -> Path:
     if explicit is not None:
         return explicit
@@ -1839,6 +1916,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Validate only; do not write",
     )
     parser.add_argument(
+        "--seed",
+        action="store_true",
+        help="Create the config only when lstat says it is absent",
+    )
+    parser.add_argument(
         "--template",
         default="",
         help="Template used when HERMES_CONTEXT_MCP=1 (default: $HERMES_CONFIG_TEMPLATE)",
@@ -1849,6 +1931,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         path = Path(os.environ.get("HERMES_HOME", "/opt/data")) / "config.yaml"
     template = Path(args.template) if args.template else None
+    if args.seed:
+        return seed_path(path, template=template)
     return process_path(path, write=not args.check, template=template)
 
 

@@ -44,30 +44,13 @@ if [ "${NEED_COPY}" = 1 ]; then
   cp -a "${VENDOR}" "${TARGET}"
 fi
 
-if [ ! -f "${HERMES_HOME}/config.yaml" ]; then
-  if [ -f "${CONFIG_TEMPLATE}" ]; then
-    cp "${CONFIG_TEMPLATE}" "${HERMES_HOME}/config.yaml"
-  else
-    printf '%s\n' \
-      'model:' \
-      '  default: ""' \
-      '  provider: ""' \
-      'fallback_providers: []' \
-      'platform_toolsets:' \
-      '  api_server: [web]' \
-      '  cli: [web]' \
-      'plugins:' \
-      '  enabled:' \
-      '    - mcp-serve' \
-      >"${HERMES_HOME}/config.yaml"
-  fi
-fi
-
 if [ ! -f "${CONFIG_HELPER}" ]; then
   echo "[hermes-init] missing config helper at ${CONFIG_HELPER}" >&2
   exit 1
 fi
 export HERMES_HOME HERMES_CONFIG_TEMPLATE="${CONFIG_TEMPLATE}"
+# Seed only when the entry is absent. A FIFO or symlink is refused here, before any read.
+python3 "${CONFIG_HELPER}" --seed "${HERMES_HOME}/config.yaml"
 python3 "${CONFIG_HELPER}" "${HERMES_HOME}/config.yaml"
 
 mkdir -p "${HERMES_HOME}/installs"

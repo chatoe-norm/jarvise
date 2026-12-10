@@ -342,7 +342,11 @@ def test_vendored_mcp_serve_pin_and_init() -> None:
     assert "tree_hash" in init
     assert "hermes_config_toolsets.py" in init
     assert "HERMES_CONFIG_TEMPLATE" in init
-    assert init.index('cp "${CONFIG_TEMPLATE}"') < init.index('python3 "${CONFIG_HELPER}"')
+    assert 'cp "${CONFIG_TEMPLATE}"' not in init
+    assert init.index('--seed "${HERMES_HOME}/config.yaml"') < init.index(
+        'python3 "${CONFIG_HELPER}" "${HERMES_HOME}/config.yaml"'
+    )
+    assert "[[ ! -f data/hermes/gateway/config.yaml ]]" not in DEPLOY.read_text(encoding="utf-8")
     assert CONFIG_HELPER.is_file()
     helper = CONFIG_HELPER.read_text(encoding="utf-8")
     assert "yaml.safe_load" in helper

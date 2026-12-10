@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import shutil
+import signal
+import socket
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / "infra" / "docker" / "hermes_config_toolsets.py"
+# How long a seed call may block before the test treats it as a FIFO open.
+_SEED_BLOCK_TIMEOUT_S = 2.0
 
 
 def _load():
@@ -440,6 +448,69 @@ def test_ambiguous_files_are_not_edited(tmp_path: Path, capsys: pytest.CaptureFi
     assert "ambiguous_structure" in _quiet(capsys)
     assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
     assert path.read_text(encoding="utf-8") == no_newline
+
+
+def _call_within(seconds: float, fn):
+    def _expire(signum: int, frame: object) -> None:
+        raise TimeoutError("seed blocked")
+
+    previous = signal.signal(signal.SIGALRM, _expire)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        return fn()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def test_seed_refuses_fifo_symlink_dir_and_socket(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    mod = _load()
+    fifo = tmp_path / "fifo.yaml"
+    os.mkfifo(fifo)
+    link = tmp_path / "link.yaml"
+    target = tmp_path / "target.yaml"
+    target.write_text("owner: keep\n", encoding="utf-8")
+    link.symlink_to(target)
+    directory = tmp_path / "dir.yaml"
+    directory.mkdir()
+    # AF_UNIX paths on macOS must stay under 104 bytes. pytest's tmp_path does not.
+    short = Path(tempfile.mkdtemp(prefix="jvseed"))
+    sock_path = short / "sock.yaml"
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(sock_path))
+    cases = (
+        (fifo, "config_not_regular"),
+        (link, "symlink_refused"),
+        (directory, "config_not_regular"),
+        (sock_path, "config_not_regular"),
+    )
+    try:
+        for path, code in cases:
+            before = os.lstat(path)
+            result = _call_within(
+                _SEED_BLOCK_TIMEOUT_S,
+                lambda path=path: mod.main(["--seed", str(path), "--template", str(TEMPLATE)]),
+            )
+            assert result == 1
+            assert code in _quiet(capsys)
+            after = os.lstat(path)
+            assert after.st_ino == before.st_ino
+        assert target.read_text(encoding="utf-8") == "owner: keep\n"
+    finally:
+        server.close()
+        shutil.rmtree(short, ignore_errors=True)
+
+
+def test_seed_creates_when_absent_and_leaves_a_regular_file(tmp_path: Path) -> None:
+    mod = _load()
+    missing = tmp_path / "config.yaml"
+    assert mod.main(["--seed", str(missing), "--template", str(TEMPLATE)]) == 0
+    created = missing.read_text(encoding="utf-8")
+    assert created == TEMPLATE.read_text(encoding="utf-8")
+    assert stat.S_ISREG(missing.lstat().st_mode)
+    missing.write_text("owner: stay\n", encoding="utf-8")
+    assert mod.main(["--seed", str(missing), "--template", str(TEMPLATE)]) == 0
+    assert missing.read_text(encoding="utf-8") == "owner: stay\n"
 
 
 def test_symlink_and_backup_are_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
