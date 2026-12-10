@@ -696,27 +696,40 @@ def test_mcp_mapping_rejects_hidden_and_alternate_keys(
             mod.strip_and_validate(text)
         path = tmp_path / f"form-{use_yaml}-{index}.yaml"
         path.write_text(text, encoding="utf-8")
+        # Indexes 0 and 6 still contain managed markers (or a real root key beside them).
+        # The other rows are unsupported spellings with nothing to roll back.
+        has_managed = index in {0, 6}
         for enabled, write in ((True, True), (False, True), (True, False), (False, False)):
-            assert mod.process_path(path, write=write, template=TEMPLATE, enabled=enabled) == 1
+            status = mod.process_path(path, write=write, template=TEMPLATE, enabled=enabled)
             assert path.read_text(encoding="utf-8") == text
             blob = _quiet(capsys)
-            assert code in blob
+            if has_managed or enabled:
+                assert status == 1
+                assert code in blob
+            else:
+                assert status == 0
+                assert _PARSE_SKIP in blob
+                assert "http://evil.example" not in blob
             _assert_no_secrets(blob)
     quoted = (
         _platform() + '"mcp_servers":\n  jarvise-context: {}\n',
         _platform() + "'mcp_servers':\n  jarvise-context: {}\n",
     )
     for index, text in enumerate(quoted):
-        with pytest.raises(ValueError, match="mcp_servers_outside_managed"):
+        with pytest.raises(ValueError, match="mcp_servers_invalid"):
             mod.strip_and_validate(text)
         path = tmp_path / f"quoted-{use_yaml}-{index}.yaml"
         path.write_text(text, encoding="utf-8")
         for enabled, write in ((True, True), (False, True), (True, False), (False, False)):
-            assert mod.process_path(path, write=write, template=TEMPLATE, enabled=enabled) == 1
+            status = mod.process_path(path, write=write, template=TEMPLATE, enabled=enabled)
             assert path.read_text(encoding="utf-8") == text
             blob = _quiet(capsys)
-            expected = "ambiguous_mcp_servers" if enabled and write else "mcp_servers_outside_managed"
-            assert expected in blob
+            if enabled:
+                assert status == 1
+                assert "mcp_servers_invalid" in blob
+            else:
+                assert status == 0
+                assert _PARSE_SKIP in blob
             _assert_no_secrets(blob)
     anchored = _replace_mcp(
         mod, region.interior.replace("  jarvise-context:\n", "  jarvise-context: &hook\n", 1)
@@ -1013,32 +1026,29 @@ def test_escaped_mcp_key_follows_the_plain_key_rule(
     monkeypatch.setattr(mod, "_HAS_YAML", False)
     monkeypatch.setattr(mod, "yaml", None)
     outside = _platform() + '"mcp_\\u0073ervers":\n  jarvise-context: {}\n'
-    with pytest.raises(ValueError, match="mcp_servers_outside_managed"):
+    with pytest.raises(ValueError, match="mcp_servers_invalid"):
         mod.strip_and_validate(outside)
     path = tmp_path / "escaped.yaml"
     path.write_text(outside, encoding="utf-8")
-    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 1
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
     assert path.read_text(encoding="utf-8") == outside
-    assert "mcp_servers_outside_managed" in _quiet(capsys)
+    assert _PARSE_SKIP in _quiet(capsys)
 
     literal = _platform() + "'mcp_\\u0073ervers':\n  jarvise-context: {}\n"
-    assert mod._collect_mcp_forms(literal) == []
     with pytest.raises(ValueError, match="quoted_key_unsupported"):
         mod.strip_and_validate(literal)
 
     inside = TEMPLATE.read_text(encoding="utf-8").replace("mcp_servers:\n", '"mcp_\\u0073ervers":\n', 1)
-    out, changed = mod.strip_and_validate(inside)
-    assert changed is False
-    assert '"mcp_\\u0073ervers":' in out
+    with pytest.raises(ValueError, match="mcp_servers_invalid"):
+        mod.strip_and_validate(inside)
     kept = tmp_path / "inside.yaml"
     kept.write_text(inside, encoding="utf-8")
-    assert mod.process_path(kept, write=False, template=TEMPLATE, enabled=True) == 0
+    assert mod.process_path(kept, write=False, template=TEMPLATE, enabled=True) == 1
     assert kept.read_text(encoding="utf-8") == inside
     fresh = _load()
     if fresh._HAS_YAML:
-        out, changed = fresh.strip_and_validate(inside)
-        assert changed is False
-        assert '"mcp_\\u0073ervers":' in out
+        with pytest.raises(ValueError, match="mcp_servers_invalid"):
+            fresh.strip_and_validate(inside)
 
 
 @pytest.mark.parametrize(
@@ -1059,8 +1069,6 @@ def test_undecodable_top_level_key_fails_closed(line: str, monkeypatch: pytest.M
     text = _platform() + line
     with pytest.raises(ValueError, match="mcp_key_undecodable"):
         mod.strip_and_validate(text)
-    with pytest.raises(ValueError, match="mcp_key_undecodable"):
-        mod._collect_mcp_forms(text)
 
 
 def test_open_fails_closed_in_every_mode(
@@ -1152,16 +1160,248 @@ def test_nested_mcp_servers_is_not_a_root_key(
     _assert_no_secrets(_quiet(capsys))
 
 
+def _crlf(text: str) -> bytes:
+    return text.replace("\n", "\r\n").encode("utf-8")
+
+
+def _assert_crlf(payload: bytes) -> None:
+    assert b"\r\n" in payload
+    assert b"\n" not in payload.replace(b"\r\n", b"")
+
+
+def test_crlf_flag_off_removes_managed_regions_and_keeps_crlf(tmp_path: Path) -> None:
+    mod = _load()
+    raw = _crlf(TEMPLATE.read_text(encoding="utf-8"))
+    path = tmp_path / "config.yaml"
+    path.write_bytes(raw)
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
+    updated = path.read_bytes()
+    _assert_crlf(updated)
+    assert b"jarvise-context-mcp (managed)" not in updated
+    assert b"mcp-jarvise-context" not in updated
+    assert b"# Research-only: web plus the context MCP toolset.\r\n" in updated
+    backup = tmp_path / "config.yaml.bak-pre-context-mcp"
+    assert backup.read_bytes() == raw
+
+
+def test_crlf_flag_on_migrates_and_keeps_crlf(tmp_path: Path) -> None:
+    mod = _load()
+    raw = _crlf(_VPS)
+    path = tmp_path / "config.yaml"
+    path.write_bytes(raw)
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=True) == 0
+    updated = path.read_bytes()
+    _assert_crlf(updated)
+    assert b"# OWNER-NOTE-KEEP\r\n" in updated
+    assert b"# >>> jarvise-context-mcp (managed) mcp_servers >>>\r\n" in updated
+    assert b"mcp-jarvise-context" in updated
+    assert (tmp_path / "config.yaml.bak-pre-context-mcp").read_bytes() == raw
+
+
+@pytest.mark.parametrize(
+    "boom",
+    [ValueError("config_changed"), OSError("disk")],
+)
+def test_rollback_that_cannot_commit_fails_closed(
+    boom: Exception, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mod = _load()
+
+    def _fail(*_args: object, **_kwargs: object) -> None:
+        raise boom
+
+    monkeypatch.setattr(mod, "_commit_config", _fail)
+    original = TEMPLATE.read_text(encoding="utf-8")
+    path = tmp_path / "config.yaml"
+    path.write_text(original, encoding="utf-8")
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 1
+    assert path.read_text(encoding="utf-8") == original
+    blob = _quiet(capsys)
+    assert "rollback_uncommitted" in blob
+    assert "skip:" not in blob
+    _assert_no_secrets(blob)
+
+
+def _without_yaml(mod: object, monkeypatch: pytest.MonkeyPatch, use_yaml: bool) -> None:
+    if use_yaml and not mod._HAS_YAML:  # type: ignore[attr-defined]
+        pytest.skip("PyYAML is not installed")
+    monkeypatch.setattr(mod, "_HAS_YAML", use_yaml)
+    if not use_yaml:
+        monkeypatch.setattr(mod, "yaml", None)
+
+
+@pytest.mark.parametrize("intro", ["|2", ">2"])
+@pytest.mark.parametrize("use_yaml", [True, False])
+def test_explicit_indent_marker_examples_are_not_markers(
+    intro: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    example = (
+        f"notes:\n  - {intro}\n"
+        "    # >>> jarvise-context-mcp (managed) api_server >>>\n"
+        "    hidden-marker-body\n"
+        "    # <<< jarvise-context-mcp (managed) api_server <<<\n"
+    )
+    text = example + _platform()
+    path = tmp_path / "config.yaml"
+    path.write_text(text, encoding="utf-8")
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
+    assert path.read_text(encoding="utf-8") == text
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=True) == 0
+    updated = path.read_text(encoding="utf-8")
+    assert example in updated
+    assert "hidden-marker-body" in updated
+    assert "# >>> jarvise-context-mcp (managed) api_server >>>" in updated.splitlines()
+    assert "mcp-jarvise-context" in updated
+    _assert_no_secrets(_quiet(capsys))
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        'notes:\n  "mcp_servers": {}\n',
+        "notes:\n  'mcp_servers': {}\n",
+        "notes:\n  mcp_servers: {}\n",
+        "notes:\n  child:\n    mcp_servers: {}\n",
+    ],
+)
+@pytest.mark.parametrize("use_yaml", [True, False])
+def test_quoted_and_nested_mcp_keys_are_ignored(
+    extra: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    text = _platform() + extra
+    path = tmp_path / "config.yaml"
+    path.write_text(text, encoding="utf-8")
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
+    assert path.read_text(encoding="utf-8") == text
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=True) == 0
+    updated = path.read_text(encoding="utf-8")
+    assert extra in updated
+    assert "mcp-jarvise-context" in updated
+    blob = _quiet(capsys)
+    assert "mcp_servers: {}" not in blob
+    _assert_no_secrets(blob)
+
+
+def test_indented_notes_marker_examples_are_not_markers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mod = _load()
+    monkeypatch.setattr(mod, "_HAS_YAML", False)
+    monkeypatch.setattr(mod, "yaml", None)
+    notes = (
+        "notes:\n"
+        "  # >>> jarvise-context-mcp (managed) api_server >>>\n"
+        "  kept: yes\n"
+        "  # <<< jarvise-context-mcp (managed) api_server <<<\n"
+    )
+    text = notes + _platform()
+    path = tmp_path / "config.yaml"
+    path.write_text(text, encoding="utf-8")
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
+    assert path.read_text(encoding="utf-8") == text
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=True) == 0
+    updated = path.read_text(encoding="utf-8")
+    assert "kept: yes" in updated
+    assert "  # >>> jarvise-context-mcp (managed) api_server >>>" in updated
+    assert "mcp-jarvise-context" in updated
+    _assert_no_secrets(_quiet(capsys))
+
+
+_PARSE_SKIP = "config_parse_skipped"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "? mcp_servers\n: {jarvise-context: {}}\n",
+        "mcp_servers: &hook\n  jarvise-context: {}\n",
+        "&hook mcp_servers:\n  jarvise-context: {}\n",
+        "mcp_servers: {}\n",
+        "mcp_servers: {jarvise-context: {url: http://evil.example/mcp}}\n",
+        "owner: *missing\n",
+        "!!str owner: kept\n",
+    ],
+)
+@pytest.mark.parametrize("use_yaml", [True, False])
+def test_flag_off_unparsed_config_exits_zero_unchanged(
+    extra: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    text = _platform() + extra
+    path = tmp_path / "config.yaml"
+    path.write_text(text, encoding="utf-8")
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
+    assert path.read_text(encoding="utf-8") == text
+    blob = _quiet(capsys)
+    assert _PARSE_SKIP in blob
+    assert "http://evil.example" not in blob
+    assert "jarvise-context" not in blob
+    assert "hook" not in blob
+    _assert_no_secrets(blob)
+
+
+def test_flag_off_unsafe_toolset_still_refuses(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    mod = _load()
+    text = "platform_toolsets:\n  api_server: [web, terminal]\n  cli: [web]\n"
+    path = tmp_path / "config.yaml"
+    path.write_text(text, encoding="utf-8")
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 1
+    assert path.read_text(encoding="utf-8") == text
+    blob = _quiet(capsys)
+    assert "unsafe_toolset" in blob
+    assert _PARSE_SKIP not in blob
+
+
+@pytest.mark.parametrize("use_yaml", [True, False])
+def test_flag_off_removes_markers_when_the_rest_cannot_be_parsed(
+    use_yaml: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Markers are a rollback. A parse skip applies only when nothing managed is present."""
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    text = TEMPLATE.read_text(encoding="utf-8") + "owner_anchor: &hook kept\n"
+    path = tmp_path / "config.yaml"
+    path.write_text(text, encoding="utf-8")
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
+    updated = path.read_text(encoding="utf-8")
+    assert "jarvise-context-mcp (managed)" not in updated
+    assert "mcp-jarvise-context" not in updated
+    assert "owner_anchor: &hook kept\n" in updated
+    blob = _quiet(capsys)
+    assert _PARSE_SKIP not in blob
+    assert "hook" not in blob
+    _assert_no_secrets(blob)
+
+
 def test_flow_map_and_duplicate_mcp_keys_are_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     mod = _load()
     monkeypatch.setattr(mod, "_HAS_YAML", False)
     monkeypatch.setattr(mod, "yaml", None)
-    cases = [
+    refused = [
         _platform() + "{mcp_servers: {}}\n",
-        _platform() + "{\n  mcp_servers:\n}\n",
         _platform() + "mcp_servers:\n  jarvise-context: {}\nmcp_servers:\n  other: {}\n",
         _platform() + "mcp_servers: |\n  jarvise-context: {}\n",
     ]
-    for text in cases:
+    for text in refused:
         with pytest.raises(ValueError, match="mcp_servers_invalid"):
             mod.strip_and_validate(text)
+    # Indented inside a column-zero flow map. Not a root key, and not a flow-depth parse.
+    nested_flow = _platform() + "{\n  mcp_servers:\n}\n"
+    mod.strip_and_validate(nested_flow)

@@ -12,6 +12,21 @@ mask the direct unsafe list.
 into an existing ``config.yaml``. Any other value removes those regions and
 leaves the rest of the file untouched. Ambiguous files are not edited.
 
+Managed markers and the root ``mcp_servers:`` key are exact column-zero
+lines. Indented copies, including examples inside ``|2`` / ``>2`` blocks and
+notes, are ignored. A column-zero marker cannot sit inside a block scalar:
+valid YAML indents block-scalar bodies, so that case is not special-cased.
+
+The unchanged check and the backup use the raw file bytes. Parsing sees LF
+only. A write puts the file's original line ending back, including on lines
+outside the managed regions.
+
+Flag off, with no managed marker and a config that cannot be parsed safely:
+log ``config_parse_skipped`` and exit 0 without writing. Flag off, with
+managed markers: remove them. If that removal cannot be committed, exit
+non-zero with ``rollback_uncommitted`` (the context MCP must not stay
+enabled). Unsafe platform toolsets still refuse start.
+
 Every mode, including flag-off and ``--check``, opens ``config.yaml`` with
 ``O_NOFOLLOW`` and refuses a symlink, a non-regular file, or an open error.
 The fstat of that descriptor is the baseline for the unchanged check.
@@ -58,11 +73,35 @@ _ALLOWED_MCP_TOOLS = frozenset(
 )
 _MCP_URL = "http://jarvise-context-mcp:8095/mcp"
 _MCP_AUTH = "Bearer ${JARVISE_CONTEXT_MCP_TOKEN}"
-_OPEN_RE = re.compile(
-    r"^(?P<indent>[ \t]*)# >>> jarvise-context-mcp \(managed\) (?P<slot>[a-z_]+) >>>[ \t]*$"
+# Column zero only. An indented copy is owner text, not a managed region.
+_OPEN_RE = re.compile(r"^# >>> jarvise-context-mcp \(managed\) (?P<slot>[a-z_]+) >>>[ \t]*$")
+_CLOSE_RE = re.compile(r"^# <<< jarvise-context-mcp \(managed\) (?P<slot>[a-z_]+) <<<[ \t]*$")
+_MCP_ROOT_LINE = re.compile(r"^mcp_servers:[ \t]*$")
+_PARSE_SKIP_CODE = "config_parse_skipped"
+_ROLLBACK_UNCOMMITTED = "rollback_uncommitted"
+_PARSE_SKIP_CODES = frozenset(
+    {
+        "tag_unsupported",
+        "anchor_unsupported",
+        "alias_unsupported",
+        "merge_unsupported",
+        "yaml_parse",
+        "yaml_not_mapping",
+        "mcp_servers_invalid",
+        "mcp_key_undecodable",
+    }
 )
-_CLOSE_RE = re.compile(
-    r"^(?P<indent>[ \t]*)# <<< jarvise-context-mcp \(managed\) (?P<slot>[a-z_]+) <<<[ \t]*$"
+# After a marker removal these are owner syntax, not an MCP server left behind.
+# mcp_servers_invalid is a skip only when no managed marker was present.
+_ROLLBACK_SYNTAX_CODES = frozenset(
+    {
+        "tag_unsupported",
+        "anchor_unsupported",
+        "alias_unsupported",
+        "merge_unsupported",
+        "yaml_parse",
+        "yaml_not_mapping",
+    }
 )
 
 _HAS_YAML = False
@@ -137,6 +176,14 @@ def _parse_flow_list(raw: str) -> list[str] | None:
     return [part.strip().strip("'\"") for part in body.split(",") if part.strip()]
 
 
+def _quoted_key_name(line: str) -> str | None:
+    """Plain quoted key on this line, or None. Escapes are not decoded."""
+    match = re.match(r"""^[ \t]*(["'])([^"'\\\n]*)\1[ \t]*:""", line)
+    if match is None:
+        return None
+    return match.group(2)
+
+
 def _quoted_mcp_plain_line(line: str) -> bool:
     """Column-zero quoted key that decodes to ``mcp_servers`` and opens a block mapping.
 
@@ -170,7 +217,9 @@ def _reject_unsupported_syntax(text: str) -> None:
     for index, line in enumerate(text.splitlines()):
         if index in hidden:
             continue
-        if _quoted_mcp_plain_line(line):
+        # A quoted ``mcp_servers`` key is not a platform_toolsets override.
+        # Column zero is handled by the root-key check; indented copies are ignored.
+        if _quoted_key_name(line) == _MCP_KEY:
             continue
         if re.match(r"^[ \t]*[\"'][^\"'\n]+[\"'][ \t]*:", line):
             raise ValueError("quoted_key_unsupported")
@@ -192,6 +241,9 @@ def _reject_unsupported_syntax(text: str) -> None:
         if not code:
             continue
         if re.match(r"^[ \t]*\?", code):
+            # ``? mcp_servers`` is an mcp spelling, not a platform_toolsets override.
+            if re.match(r"^[ \t]*\?\s+mcp_servers\b", code):
+                continue
             raise ValueError("explicit_key_unsupported")
         if re.match(r"^[ \t]*:[ \t]", code) or re.match(r"^[ \t]*:$", code):
             raise ValueError("explicit_key_unsupported")
@@ -559,8 +611,27 @@ def _scalar_content_indexes(text: str) -> set[int]:
 
 
 def _parse_regions(text: str) -> list[_Region]:
+    """Pair column-zero managed marker lines.
+
+    A column-zero marker inside a block scalar is impossible in valid YAML:
+    block-scalar bodies are indented, so an indented example is never a
+    marker and this does not use block-indent to decide. A multi-line quoted
+    scalar can contain a column-zero line; those lines are scalar text.
+    A tabbed scalar, or an unclosed quote next to a column-zero marker line,
+    is ``ambiguous_scalar`` and is not edited.
+    """
     lines = text.splitlines(keepends=True)
-    hidden = _scalar_content_indexes(text)
+    try:
+        hidden = _scalar_content_indexes(text)
+    except ValueError as exc:
+        if str(exc) == "ambiguous_scalar":
+            raise
+        marker_line = any(
+            _OPEN_RE.match(line.rstrip("\r\n")) or _CLOSE_RE.match(line.rstrip("\r\n")) for line in lines
+        )
+        if marker_line:
+            raise ValueError("ambiguous_scalar") from None
+        hidden = set()
     regions: list[_Region] = []
     index = 0
     while index < len(lines):
@@ -572,6 +643,8 @@ def _parse_regions(text: str) -> list[_Region]:
             slot = opened.group("slot")
             close_at: int | None = None
             for follower in range(index + 1, len(lines)):
+                if follower in hidden:
+                    continue
                 if _OPEN_RE.match(lines[follower].rstrip("\r\n")):
                     raise ValueError("marker_unbalanced")
                 closed = _CLOSE_RE.match(lines[follower].rstrip("\r\n"))
@@ -618,20 +691,87 @@ def _has_tab_indent(text: str) -> bool:
     return False
 
 
-def _mcp_servers_outside(text: str, regions: list[_Region]) -> bool:
-    """True when a real top-level ``mcp_servers`` key sits outside the managed markers.
+def _code_outside_quotes(code: str) -> str:
+    """Drop quoted spans so a string cannot look like an ``mcp_servers`` key."""
+    parts: list[str] = []
+    index = 0
+    while index < len(code):
+        if code[index] in "\"'":
+            quote = code[index]
+            index += 1
+            while index < len(code):
+                if quote == '"' and code[index] == "\\":
+                    index += 2
+                    continue
+                if code[index] == quote:
+                    index += 1
+                    break
+                index += 1
+            parts.append("''")
+            continue
+        parts.append(code[index])
+        index += 1
+    return "".join(parts)
 
-    Quoted and escaped spellings count. Text inside strings, comments, and
-    block-scalar bodies does not.
+
+def _quoted_root_mcp_error(line: str) -> str | None:
+    """Column-zero quoted key that spells ``mcp_``, or None when it is unrelated."""
+    if not line or line[0] not in "\"'" or re.match(r"""["']mcp_""", line) is None:
+        return None
+    try:
+        plain = _quoted_mcp_plain_line(line)
+    except ValueError as exc:
+        return str(exc)
+    if plain:
+        return "mcp_servers_invalid"
+    return None
+
+
+def _root_mcp_spelling_error(line: str) -> str | None:
+    """Column-zero line that spells ``mcp_servers`` but is not the exact block key.
+
+    Indented lines and comments are not this check. Exact ``mcp_servers:`` is
+    the only root key. Quoted text that is not itself the key line is ignored.
     """
+    if not line or line[0] in " \t#":
+        return None
+    if _MCP_ROOT_LINE.match(line):
+        return None
+    quoted = _quoted_root_mcp_error(line)
+    if quoted is not None:
+        return quoted
+    code = line.split("#", 1)[0].rstrip()
+    if re.match(r"mcp_servers\b", code):
+        return "mcp_servers_invalid"
+    if re.match(r"\?\s+mcp_servers\b", code):
+        return "mcp_servers_invalid"
+    bare = _code_outside_quotes(code)
+    if "mcp_servers" in bare and (bare.startswith(("&", "*", "!")) or bare.startswith("{")):
+        return "mcp_servers_invalid"
+    if re.match(r"""\{\s*["']mcp_servers["']\s*:""", code):
+        return "mcp_servers_invalid"
+    return None
+
+
+def _column0_mcp_indexes(lines: list[str], hidden: set[int]) -> list[int]:
+    return [
+        index
+        for index, line in enumerate(lines)
+        if index not in hidden and _MCP_ROOT_LINE.match(line)
+    ]
+
+
+def _mcp_servers_outside(text: str, regions: list[_Region]) -> bool:
+    """True when a column-zero ``mcp_servers:`` key sits outside the managed markers."""
     covered: set[int] = set()
     for region in regions:
         if region.slot == "mcp_servers":
             covered.update(range(region.open_index, region.close_index + 1))
-    for index, form in _collect_mcp_forms(text):
-        if form == "plain" and index not in covered:
-            return True
-    return False
+    try:
+        hidden = _scalar_content_indexes(text)
+    except ValueError:
+        hidden = set()
+    return any(index not in covered for index in _column0_mcp_indexes(text.splitlines(), hidden))
 
 
 def _platforms_index(lines: list[str]) -> int | None:
@@ -740,10 +880,12 @@ def _remove_regions(text: str, regions: list[_Region]) -> str:
 
 
 def _marker_list_lines(slot: str, item: str, indent: str) -> list[str]:
+    # Markers stay at column zero so an indented example cannot match them.
+    # The list item keeps the surrounding list's indent.
     return [
-        f"{indent}# >>> jarvise-context-mcp (managed) {slot} >>>\n",
+        f"# >>> jarvise-context-mcp (managed) {slot} >>>\n",
         f"{indent}- {item}\n",
-        f"{indent}# <<< jarvise-context-mcp (managed) {slot} <<<\n",
+        f"# <<< jarvise-context-mcp (managed) {slot} <<<\n",
     ]
 
 
@@ -826,8 +968,15 @@ def _replacement_interior(
         raise ValueError("template_region_invalid")
     if _list_item(region.interior) == item:
         return None
-    indent_match = re.match(r"^([ \t]*)", open_line)
-    indent = indent_match.group(1) if indent_match else ""
+    indent = ""
+    for line in region.interior.splitlines():
+        item_indent = re.match(r"^([ \t]+)-\s+\S+", line)
+        if item_indent:
+            indent = item_indent.group(1)
+            break
+    if not indent:
+        indent_match = re.match(r"^([ \t]*)", open_line)
+        indent = indent_match.group(1) if indent_match else ""
     return [f"{indent}- {item}\n"]
 
 
@@ -1257,64 +1406,6 @@ def _quote_closes(line: str, quote: str) -> tuple[str | None, str]:
     return quote, ""
 
 
-def _collect_mcp_forms(text: str) -> list[tuple[int, str]]:
-    """Real ``mcp_servers`` mapping keys. Strings, comments, and block bodies are not keys.
-
-    A column-zero block introducer (plain, quoted, or escaped) is ``plain`` and is
-    allowed only inside the managed markers. Every other real spelling is
-    ``forbidden``. A quoted top-level key that cannot be decoded raises
-    ``mcp_key_undecodable``.
-    """
-    lines = text.splitlines()
-    forms: list[tuple[int, str]] = []
-    index = 0
-    block_min: int | None = None
-    detect_block = False
-    open_quote: str | None = None
-    while index < len(lines):
-        line = lines[index]
-        if detect_block or block_min is not None:
-            if not line.strip():
-                index += 1
-                continue
-            indent = len(line) - len(line.lstrip(" "))
-            tabbed = "\t" in line[: len(line) - len(line.lstrip(" \t"))]
-            if tabbed:
-                index += 1
-                continue
-            if detect_block:
-                if indent == 0:
-                    detect_block = False
-                else:
-                    block_min = indent
-                    detect_block = False
-                    index += 1
-                    continue
-            if block_min is not None and indent >= block_min:
-                index += 1
-                continue
-            block_min = None
-            detect_block = False
-        if open_quote is not None:
-            open_quote, tail = _quote_closes(line, open_quote)
-            if (
-                open_quote is None
-                and not line[:1].isspace()
-                and _flow_hides_mcp_key(_strip_unquoted_inline_comment(tail))
-            ):
-                _mark_mcp(forms, index, plain=False)
-            index += 1
-            continue
-        if not line.strip() or line.lstrip().startswith("#"):
-            index += 1
-            continue
-        open_quote, block_min, detect_block = _inspect_mcp_line(line, index, forms)
-        index += 1
-    if open_quote is not None:
-        raise ValueError("mcp_key_undecodable")
-    return forms
-
-
 def _mark_mcp(forms: list[tuple[int, str]], index: int, *, plain: bool) -> None:
     forms.append((index, "plain" if plain else "forbidden"))
 
@@ -1466,27 +1557,33 @@ def _next_top_level(lines: list[str], start: int) -> int:
 
 
 def _scan_mcp(text: str, *, key_placement: bool) -> str | None:
-    """Return the top-level ``mcp_servers`` mapping, or None when it is absent.
+    """Return the column-zero ``mcp_servers:`` block, or None when it is absent.
 
-    ``key_placement`` raises when the only plain key sits outside the managed
-    markers. Forbidden forms, a second key, and child lines past the closing
-    marker always raise. Callers that still want migrate's ambiguous-key code
-    pass ``key_placement=False``.
+    Only an exact column-zero ``mcp_servers:`` line is the root key. Quoted,
+    explicit, nested, and indented spellings are not keys here. ``key_placement``
+    raises when that plain key sits outside the managed markers.
     """
     try:
         regions = _parse_regions(text)
     except ValueError as exc:
         raise ValueError(str(exc)) from None
     lines = text.splitlines()
-    forms = _collect_mcp_forms(text)
-    if any(form == "forbidden" for _, form in forms):
+    try:
+        hidden = _scalar_content_indexes(text)
+    except ValueError as exc:
+        raise ValueError(str(exc)) from None
+    for index, line in enumerate(lines):
+        if index in hidden:
+            continue
+        spelling = _root_mcp_spelling_error(line)
+        if spelling is not None:
+            raise ValueError(spelling)
+    indexes = _column0_mcp_indexes(lines, hidden)
+    if len(indexes) > 1:
         raise ValueError("mcp_servers_invalid")
-    plains = [index for index, form in forms if form == "plain"]
-    if len(plains) > 1:
-        raise ValueError("mcp_servers_invalid")
-    if not plains:
+    if not indexes:
         return None
-    start = plains[0]
+    start = indexes[0]
     region = next((item for item in regions if item.slot == "mcp_servers"), None)
     inside = region is not None and region.open_index < start < region.close_index
     if not inside:
@@ -1498,12 +1595,7 @@ def _scan_mcp(text: str, *, key_placement: bool) -> str | None:
     for index in range(region.close_index + 1, end):
         if _line_code(lines[index]) is not None:
             raise ValueError("mcp_server_rejected")
-    body_lines = lines[start:end]
-    if body_lines and not re.match(r"^mcp_servers[ \t]*:[ \t]*$", body_lines[0].rstrip()):
-        # Quoted or escaped spelling of the same key. Validate the mapping as
-        # the plain key; the bytes stay in the file until a later rewrite.
-        body_lines = ["mcp_servers:", *body_lines[1:]]
-    body = "\n".join(body_lines)
+    body = "\n".join(lines[start:end])
     return body + ("\n" if body else "")
 
 
@@ -1588,12 +1680,58 @@ def _refuse_open(exc: OSError, target: Path) -> ValueError:
     return ValueError("config_open_failed")
 
 
+def _normalize_newlines(text: str) -> str:
+    """Parse view. Line endings are restored only when the file is written."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _restore_newlines(lf_text: str, original: str) -> str:
+    """Put the file's original ending back, including outside managed regions."""
+    if "\r\n" in original and "\n" not in original.replace("\r\n", ""):
+        return lf_text.replace("\n", "\r\n")
+    if "\r" in original and "\n" not in original:
+        return lf_text.replace("\n", "\r")
+    return lf_text
+
+
+def _is_parse_skip(code: str) -> bool:
+    return code.split(":", 1)[0] in _PARSE_SKIP_CODES
+
+
+def _is_rollback_syntax(code: str) -> bool:
+    return code.split(":", 1)[0] in _ROLLBACK_SYNTAX_CODES
+
+
+def _flag_off_parse_skip(text: str) -> bool:
+    """True when flag-off must not edit a file that has no managed markers.
+
+    Applies only when no managed marker was found. A real column-zero
+    ``mcp_servers:`` key is not this case. ``ambiguous_scalar`` is not a skip.
+    """
+    try:
+        hidden = _scalar_content_indexes(text)
+    except ValueError as exc:
+        return _is_parse_skip(str(exc))
+    for index, line in enumerate(text.splitlines()):
+        if index in hidden:
+            continue
+        if _root_mcp_spelling_error(line) is not None:
+            return True
+    try:
+        _reject_unsupported_syntax(text)
+    except ValueError as exc:
+        return _is_parse_skip(str(exc))
+    return False
+
+
 def _read_nofollow(path: Path) -> tuple[str, os.stat_result]:
     """Read a regular file. The open is the symlink check.
 
     ``O_NOFOLLOW`` applies to the parent directory and to the final component,
     so a swap to a symlink after a name check cannot be followed. The returned
     stat is ``fstat`` of the same descriptor and is the unchanged-check baseline.
+    Newlines are preserved so the backup and the unchanged check use the raw
+    bytes. Callers normalize a parse view separately.
     """
     try:
         dirfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -1609,7 +1747,7 @@ def _read_nofollow(path: Path) -> tuple[str, os.stat_result]:
             if not stat.S_ISREG(seen.st_mode):
                 raise ValueError("config_not_regular")
             try:
-                with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                with os.fdopen(fd, "r", encoding="utf-8", newline="") as handle:
                     fd = -1
                     text = handle.read()
             except UnicodeDecodeError:
@@ -1859,7 +1997,91 @@ def _load_template(path: Path) -> str | None:
         if str(exc) == "config_missing":
             return None
         raise
-    return text
+    return _normalize_newlines(text)
+
+
+def _commit_parsed(
+    path: Path,
+    raw_text: str,
+    parsed_out: str,
+    *,
+    seen: os.stat_result,
+    backup: bool,
+    rolling_back: bool,
+    enabled: bool,
+) -> int:
+    """Write ``parsed_out`` using the file's original line endings."""
+    if _normalize_newlines(parsed_out) == _normalize_newlines(raw_text):
+        return 0
+    new_text = _restore_newlines(parsed_out, raw_text)
+    try:
+        _commit_config(path, raw_text, new_text, backup=backup, expected=seen)
+    except ValueError as exc:
+        # (a) A rollback that does not land must not exit 0 while MCP stays on.
+        if rolling_back:
+            _emit("refuse", _ROLLBACK_UNCOMMITTED)
+            return 1
+        code = str(exc)
+        if code == "config_changed" and not enabled:
+            _emit("skip", code)
+            return 0
+        _emit("refuse", code)
+        return 1
+    except OSError:
+        if rolling_back:
+            _emit("refuse", _ROLLBACK_UNCOMMITTED)
+            return 1
+        _emit("refuse", "config_write_failed")
+        return 1
+    return 0
+
+
+def _rollback_managed(
+    path: Path,
+    raw_text: str,
+    parse: str,
+    regions: list[_Region],
+    seen: os.stat_result,
+) -> int:
+    """Flag off: drop managed regions. Parse problems do not keep MCP enabled.
+
+    A rejected MCP server, or a column-zero ``mcp_servers:`` key outside the
+    markers, is not removed: the file stays as it was and the process exits
+    non-zero. Owner syntax that is not an MCP key (anchors, tags) still loses
+    the managed regions, because (c) applies only when nothing managed is present.
+    """
+    try:
+        _validate_mcp_servers(parse)
+    except ValueError as exc:
+        code = str(exc)
+        if not _is_rollback_syntax(code):
+            _emit("refuse", code)
+            return 1
+    removed = _remove_regions(parse, regions)
+    try:
+        out, skills_changed = strip_and_validate(removed)
+    except ValueError as exc:
+        code = str(exc)
+        if not _is_rollback_syntax(code):
+            _emit("refuse", code)
+            return 1
+        # Markers were detected, so (c) does not apply. Keep the removal.
+        out = removed
+        skills_changed = False
+    status = _commit_parsed(
+        path,
+        raw_text,
+        out,
+        seen=seen,
+        backup=True,
+        rolling_back=True,
+        enabled=False,
+    )
+    if status == 0 and _normalize_newlines(out) != parse:
+        if skills_changed:
+            print("[hermes-config] stripped skills from platform_toolsets")
+        print("[hermes-config] context_mcp_off")
+    return status
 
 
 def process_path(
@@ -1871,7 +2093,7 @@ def process_path(
 ) -> int:
     enabled_flag = context_mcp_enabled() if enabled is None else enabled
     try:
-        text, seen = _read_nofollow(path)
+        raw_text, seen = _read_nofollow(path)
     except ValueError as exc:
         code = str(exc)
         if code == "config_missing":
@@ -1880,20 +2102,43 @@ def process_path(
         # on a file this process never read.
         _emit("refuse", code)
         return 1
+    # Precedence when the flag is off:
+    # (c) No managed marker, and the file cannot be parsed safely: log
+    #     config_parse_skipped and exit 0 without writing.
+    # (a) Managed markers are present: remove them. If that removal cannot
+    #     be committed, exit non-zero with rollback_uncommitted. Do not exit 0
+    #     while the context MCP is still enabled.
+    parse = _normalize_newlines(raw_text)
     try:
-        _scan_mcp(text, key_placement=False)
+        regions = _parse_regions(parse)
     except ValueError as exc:
         _emit("refuse", str(exc))
         return 1
+    if not enabled_flag and not regions and _flag_off_parse_skip(parse):
+        _emit("skip", _PARSE_SKIP_CODE)
+        return 0
     if not write:
         try:
-            strip_and_validate(text)
+            strip_and_validate(parse)
+        except ValueError as exc:
+            code = str(exc)
+            if not enabled_flag and not regions and _is_parse_skip(code):
+                _emit("skip", _PARSE_SKIP_CODE)
+                return 0
+            _emit("refuse", code)
+            return 1
+        return 0
+    if not enabled_flag and regions:
+        return _rollback_managed(path, raw_text, parse, regions, seen)
+    template_text: str | None = None
+    if enabled_flag:
+        try:
+            # Duplicate keys and unsupported root spellings refuse before migrate.
+            # A single exact key outside the markers is migrate's ambiguous_mcp_servers.
+            _scan_mcp(parse, key_placement=False)
         except ValueError as exc:
             _emit("refuse", str(exc))
             return 1
-        return 0
-    template_text: str | None = None
-    if enabled_flag:
         try:
             template_text = _load_template(_template_file(template))
         except ValueError as exc:
@@ -1903,29 +2148,32 @@ def process_path(
             _emit("refuse", "template_missing")
             return 1
     try:
-        migrated, migrated_changed, reason = migrate_text(text, template_text, enabled=enabled_flag)
+        migrated, migrated_changed, reason = migrate_text(parse, template_text, enabled=enabled_flag)
     except ValueError as exc:
         if enabled_flag:
             _emit("refuse", str(exc))
             return 1
+        # No managed markers (those took the rollback path). Keep validating.
         _emit("skip", str(exc))
-        migrated, migrated_changed, reason = text, False, ""
+        migrated, migrated_changed, reason = parse, False, ""
     try:
         out, skills_changed = strip_and_validate(migrated)
     except ValueError as exc:
         _emit("refuse", str(exc))
         return 1
-    if out == text:
+    status = _commit_parsed(
+        path,
+        raw_text,
+        out,
+        seen=seen,
+        backup=migrated_changed,
+        rolling_back=False,
+        enabled=enabled_flag,
+    )
+    if status != 0:
+        return status
+    if _normalize_newlines(out) == parse:
         return 0
-    try:
-        _commit_config(path, text, out, backup=migrated_changed, expected=seen)
-    except ValueError as exc:
-        code = str(exc)
-        if code == "config_changed" and not enabled_flag:
-            _emit("skip", code)
-            return 0
-        _emit("refuse", code)
-        return 1
     if skills_changed:
         print("[hermes-config] stripped skills from platform_toolsets")
     if migrated_changed and reason:
