@@ -1,6 +1,8 @@
 """Result caps, per-tool rate limit, and a stdout audit line.
 
 The audit line never includes a bearer token or an Authorization header.
+A rejected call logs known argument names plus type and a length bucket,
+never the argument value.
 """
 
 from __future__ import annotations
@@ -16,6 +18,10 @@ from typing import Any
 from jarvise_context_mcp.constants import MAX_CHARS, MAX_ROWS, PAGE_ROWS, RATE_LIMIT, RATE_WINDOW_S
 
 _SECRET_MARKERS = ("authorization", "token", "api_key", "bearer", "secret")
+# Names the context tools accept. A rejected call logs only these.
+_KNOWN_ARG_NAMES = frozenset({"cursor", "symbol", "tf", "query", "k", "n"})
+# Inclusive upper bounds of the length buckets logged instead of a value.
+_ARG_LENGTH_BUCKETS = (16, 64, 256)
 
 
 def compact(payload: dict[str, Any]) -> str:
@@ -43,6 +49,33 @@ def safe_args(args: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
+def _length_bucket(size: int) -> str:
+    previous = 0
+    for edge in _ARG_LENGTH_BUCKETS:
+        if size <= edge:
+            return f"{previous}-{edge}"
+        previous = edge + 1
+    last = _ARG_LENGTH_BUCKETS[-1]
+    return f"{last + 1}+"
+
+
+def _arg_meta(value: Any) -> dict[str, str]:
+    meta = {"type": type(value).__name__}
+    if isinstance(value, (str, bytes, list, dict, tuple)):
+        meta["len"] = _length_bucket(len(value))
+    return meta
+
+
+def rejected_args(args: dict[str, Any]) -> dict[str, Any]:
+    """Known names and scalar metadata. Values, including nested ones, stay out."""
+    cleaned: dict[str, Any] = {}
+    for key, value in args.items():
+        if key not in _KNOWN_ARG_NAMES:
+            continue
+        cleaned[key] = _arg_meta(value)
+    return cleaned
+
+
 def audit(
     *,
     tool: str,
@@ -56,7 +89,7 @@ def audit(
         {
             "event": "context_mcp_audit",
             "tool": tool,
-            "args": safe_args(args),
+            "args": rejected_args(args) if outcome == "rejected" else safe_args(args),
             "latency_ms": latency_ms,
             "rows": rows,
             "auth": auth,

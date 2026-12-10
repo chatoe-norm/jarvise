@@ -319,6 +319,45 @@ def test_rate_limit_and_audit_omit_the_token(tmp_path: Path, capsys: pytest.Capt
     assert "authorization" not in logged.lower()
 
 
+_BEARER_MARKER = "SYNTHETIC-BEARER-MARKER"
+_REJECTED_TOOLS = (
+    "universe_active",
+    "market_snapshot",
+    "market_safety_state",
+    "derivatives_context",
+    "macro_context",
+    "doctrine_search",
+    "recent_digests",
+)
+
+
+def test_rejected_audit_logs_metadata_not_argument_values(capsys: pytest.CaptureFixture[str]) -> None:
+    nested = {"bearer": _BEARER_MARKER, "inner": [_BEARER_MARKER]}
+    for tool in _REJECTED_TOOLS:
+        audit(
+            tool=tool,
+            args={
+                "n": nested,
+                "cursor": _BEARER_MARKER,
+                "symbol": [_BEARER_MARKER, nested],
+                "tf": {"token": _BEARER_MARKER},
+                "query": _BEARER_MARKER,
+                "k": {"nested": [_BEARER_MARKER]},
+                "authorization": _BEARER_MARKER,
+            },
+            latency_ms=1,
+            rows=0,
+            auth="ok",
+            outcome="rejected",
+        )
+    logged = capsys.readouterr().out
+    assert logged.count("context_mcp_audit") == len(_REJECTED_TOOLS)
+    assert _BEARER_MARKER not in logged
+    assert "authorization" not in logged.lower()
+    for name in ("n", "cursor", "symbol", "tf", "query", "k"):
+        assert name in logged
+
+
 def test_missing_and_wrong_token_are_401(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("JARVISE_CONTEXT_MCP_TOKEN", "synthetic-token")
     app = build_app(build_mcp())
