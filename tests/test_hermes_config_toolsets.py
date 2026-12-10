@@ -35,6 +35,47 @@ def _context_mcp_env_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HERMES_CONFIG_TEMPLATE", raising=False)
 
 
+_SECRET_MARKER = "SYNTHETIC-SECRET-MARKER"
+
+
+def _assert_secret_absent(*blobs: str) -> None:
+    for blob in blobs:
+        assert _SECRET_MARKER not in blob
+
+
+def test_validation_errors_do_not_echo_toolset_values(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both parsers must refuse a bad toolset without printing the value."""
+    mod = _load()
+    bodies = (
+        f"platform_toolsets:\n  api_server: [{_SECRET_MARKER}]\n  cli: [web]\n",
+        f"platform_toolsets:\n  api_server:\n    - {_SECRET_MARKER}\n  cli:\n    - web\n",
+        f"platform_toolsets:\n  api_server: [web]\n  cli: [{_SECRET_MARKER}]\n",
+        f"platform_toolsets:\n  api_server:\n    - web\n  cli:\n    - {_SECRET_MARKER}\n",
+        (f"platform_toolsets:\n  {_SECRET_MARKER}: [web]\n  api_server: [web]\n  cli: [web]\n"),
+    )
+    for use_yaml in (True, False):
+        monkeypatch.setattr(mod, "_HAS_YAML", use_yaml)
+        for index, body in enumerate(bodies):
+            try:
+                mod.strip_and_validate(body)
+            except ValueError as exc:
+                _assert_secret_absent(str(exc))
+            else:
+                if not use_yaml or _SECRET_MARKER + ":" not in body:
+                    raise AssertionError("expected a validation error")
+            path = tmp_path / f"{int(use_yaml)}-{index}.yaml"
+            path.write_text(body, encoding="utf-8")
+            for write in (True, False):
+                code = mod.process_path(path, write=write, template=TEMPLATE, enabled=False)
+                logged = _quiet(capsys)
+                _assert_secret_absent(logged)
+                if not use_yaml or _SECRET_MARKER + ":" not in body:
+                    assert code == 1
+                assert path.read_text(encoding="utf-8") == body
+
+
 def test_block_list_strips_skills_and_validates(tmp_path: Path) -> None:
     mod = _load()
     text = (

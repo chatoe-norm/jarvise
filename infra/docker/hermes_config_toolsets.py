@@ -88,6 +88,13 @@ def _as_list(value: Any) -> list[Any] | None:
     return None
 
 
+def _platform_reason(code: str, key: str) -> str:
+    """Reason code plus a known platform name. Never includes a config value."""
+    if key in MANAGED_KEYS:
+        return f"{code}:{key}"
+    return code
+
+
 def _require_toolsets(platform: dict[str, Any]) -> tuple[dict[str, list[Any]], bool]:
     """Return cleaned managed lists and whether skills was stripped."""
     changed = False
@@ -103,7 +110,7 @@ def _require_toolsets(platform: dict[str, Any]) -> tuple[dict[str, list[Any]], b
             changed = True
         names = {str(x) for x in cleaned}
         if not _toolset_names_ok(key, names):
-            raise ValueError(f"unsafe_toolset:{key}:{sorted(names)}")
+            raise ValueError(_platform_reason("unsafe_toolset", key))
         cleaned_map[key] = cleaned
         platform[key] = cleaned
     return cleaned_map, changed
@@ -306,7 +313,7 @@ def _structural_strip_and_validate(text: str) -> tuple[str, bool]:
         if key not in MANAGED_KEYS:
             # Non-managed direct children (e.g. owner notes) are not silently
             # treated as toolset overrides — refuse ambiguous siblings.
-            raise ValueError(f"unsupported_toolset_key:{key}")
+            raise ValueError("unsupported_toolset_key")
         if key in key_info:
             raise ValueError(f"duplicate_toolset:{key}")
         flow = _managed_child_flow_or_block(key, rest)
@@ -350,7 +357,7 @@ def _structural_strip_and_validate(text: str) -> tuple[str, bool]:
         cleaned = [x for x in items if x != "skills"]
         names = set(cleaned)
         if not _toolset_names_ok(key, names):
-            raise ValueError(f"unsafe_toolset:{key}:{sorted(names)}")
+            raise ValueError(_platform_reason("unsafe_toolset", key))
         key_info[key]["cleaned"] = cleaned
         key_info[key]["changed"] = cleaned != items
 
@@ -437,7 +444,7 @@ def _structural_strip_and_validate_nocheck(text: str) -> tuple[str, bool]:
             raise ValueError("unsupported_platform_toolsets_entry")
         key, rest = m.group(2), m.group(3).strip()
         if key not in MANAGED_KEYS:
-            raise ValueError(f"unsupported_toolset_key:{key}")
+            raise ValueError("unsupported_toolset_key")
         if key in found:
             raise ValueError(f"duplicate_toolset:{key}")
         flow = _managed_child_flow_or_block(key, rest)
@@ -466,7 +473,7 @@ def _structural_strip_and_validate_nocheck(text: str) -> tuple[str, bool]:
         if "skills" in found[key]:
             return text, True
         if not _toolset_names_ok(key, names):
-            raise ValueError(f"unsafe_toolset:{key}:{sorted(names)}")
+            raise ValueError(_platform_reason("unsafe_toolset", key))
     return text, False
 
 
