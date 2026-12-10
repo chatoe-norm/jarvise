@@ -1402,6 +1402,9 @@ def _inspect_mcp_line(
     """Return ``(open_quote, block_min, detect_block)`` after this physical line."""
     indent = len(line) - len(line.lstrip(" \t"))
     content = line[indent:]
+    # Explicit block-scalar indent is relative to the parent column. For a
+    # sequence item that parent is the '-' column, not the column after '- '.
+    block_base = indent
     if content.startswith("- "):
         content = content[2:].lstrip(" ")
         indent = len(line) - len(content)
@@ -1409,7 +1412,7 @@ def _inspect_mcp_line(
         return None, None, False
     header = _strip_unquoted_inline_comment(content).strip()
     if _BLOCK_VALUE.fullmatch(header):
-        explicit = _block_content_indent(header, indent)
+        explicit = _block_content_indent(header, block_base)
         if explicit is None:
             return None, None, True
         return None, explicit, False

@@ -1517,3 +1517,71 @@ def test_bom_web_only_config_validates_without_a_rewrite(
     assert "unsafe_toolset" in blob
     assert _PARSE_SKIP not in blob
     assert "terminal" not in blob
+
+
+def _explicit_indent_note(intro: str, pad: str) -> str:
+    """Owner scalar whose body would be a parse error if it were real YAML."""
+    return (
+        f"{intro}"
+        f"{pad}# >>> jarvise-context-mcp (managed) api_server >>>\n"
+        f"{pad}? mcp_servers\n"
+        f'{pad}"example": mcp_servers\n'
+        f"{pad}# <<< jarvise-context-mcp (managed) api_server <<<\n"
+    )
+
+
+def _column0_markers(text: str) -> list[str]:
+    return [
+        line
+        for line in text.splitlines()
+        if line.startswith("# >>> jarvise-context-mcp (managed) ")
+        or line.startswith("# <<< jarvise-context-mcp (managed) ")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("intro", "pad"),
+    [
+        ("notes:\n  - |2\n", "    "),
+        ("notes:\n  - >2\n", "    "),
+        ("notes: |2\n", "  "),
+        ("notes: >2\n", "  "),
+    ],
+)
+@pytest.mark.parametrize("use_yaml", [True, False])
+def test_explicit_indent_block_scalars_stay_owner_text(
+    intro: str,
+    pad: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`|2` / `>2` content indent is relative to the parent column."""
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    note = _explicit_indent_note(intro, pad)
+    text = note + _platform()
+    path = tmp_path / "config.yaml"
+    path.write_text(text, encoding="utf-8")
+    monkeypatch.setenv("HERMES_CONTEXT_MCP", "0")
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 0
+    assert path.read_text(encoding="utf-8") == text
+    assert _PARSE_SKIP not in _quiet(capsys)
+
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=True) == 0
+    migrated = path.read_text(encoding="utf-8")
+    assert migrated.startswith(note)
+    assert "mcp-jarvise-context" in migrated
+    assert _column0_markers(migrated)
+    _assert_no_secrets(_quiet(capsys))
+
+    rolled_src = note + TEMPLATE.read_text(encoding="utf-8")
+    path.write_text(rolled_src, encoding="utf-8")
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
+    rolled = path.read_text(encoding="utf-8")
+    assert rolled.startswith(note)
+    assert note.encode("utf-8") == rolled.encode("utf-8")[: len(note.encode("utf-8"))]
+    assert _column0_markers(rolled) == []
+    assert "mcp-jarvise-context" not in rolled
+    _assert_no_secrets(_quiet(capsys))
