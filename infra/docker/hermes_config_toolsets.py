@@ -121,11 +121,39 @@ def _parse_flow_list(raw: str) -> list[str] | None:
     return [part.strip().strip("'\"") for part in body.split(",") if part.strip()]
 
 
+def _quoted_mcp_plain_line(line: str) -> bool:
+    """Column-zero quoted key that decodes to ``mcp_servers`` and opens a block mapping.
+
+    A decode failure on a column-zero quoted key is ``mcp_key_undecodable``.
+    Other quoted keys stay the caller's problem.
+    """
+    indent = len(line) - len(line.lstrip(" "))
+    content = line[indent:]
+    if indent != 0 or content[:1] not in {'"', "'"}:
+        return False
+    quote = content[0]
+    try:
+        body, after = _read_quoted(content, quote)
+        name = _decode_double_quoted(body) if quote == '"' else _decode_single_quoted(body)
+    except ValueError:
+        raise ValueError("mcp_key_undecodable") from None
+    after = after.lstrip(" ")
+    if not after.startswith(":"):
+        return False
+    value = _strip_unquoted_inline_comment(after[1:]).strip()
+    return name == _MCP_KEY and value == ""
+
+
 def _reject_unsupported_syntax(text: str) -> None:
     """Fail closed on YAML features the structural parser does not understand."""
     # Quoted keys at any indentation (S1: nested "api_server" must not bypass).
-    if re.search(r"(?m)^[ \t]*[\"'][^\"'\n]+[\"'][ \t]*:", text):
-        raise ValueError("quoted_key_unsupported")
+    # A column-zero quoted/escaped ``mcp_servers`` key is the real key: the
+    # pre-scan already applied the managed-marker rule to it.
+    for line in text.splitlines():
+        if _quoted_mcp_plain_line(line):
+            continue
+        if re.match(r"^[ \t]*[\"'][^\"'\n]+[\"'][ \t]*:", line):
+            raise ValueError("quoted_key_unsupported")
     # Anchors / aliases (not inside comments). A managed close-marker comment
     # contains "<<<"; that is not a YAML merge.
     for line in text.splitlines():
@@ -535,12 +563,17 @@ def _has_block_scalar(text: str) -> bool:
 
 
 def _mcp_servers_outside(text: str, regions: list[_Region]) -> bool:
+    """True when a real top-level ``mcp_servers`` key sits outside the managed markers.
+
+    Quoted and escaped spellings count. Text inside strings, comments, and
+    block-scalar bodies does not.
+    """
     covered: set[int] = set()
     for region in regions:
         if region.slot == "mcp_servers":
             covered.update(range(region.open_index, region.close_index + 1))
-    for index, line in enumerate(text.splitlines()):
-        if re.match(r"^mcp_servers\s*:", line) and index not in covered:
+    for index, form in _collect_mcp_forms(text):
+        if form == "plain" and index not in covered:
             return True
     return False
 
@@ -981,26 +1014,386 @@ def _line_code(line: str) -> str | None:
     return code
 
 
-def _mcp_form(line: str) -> str | None:
-    """Classify an ``mcp_servers`` key. Plain is only the column-zero block key."""
-    code = _line_code(line)
-    if code is None:
+_MCP_KEY = "mcp_servers"
+_DOUBLE_ESCAPES = {
+    "0": "\0",
+    "a": "\a",
+    "b": "\b",
+    "t": "\t",
+    "n": "\n",
+    "v": "\v",
+    "f": "\f",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+    '"': '"',
+    "/": "/",
+    "\\": "\\",
+    "N": "\u0085",
+    "_": "\u00a0",
+    "L": "\u2028",
+    "P": "\u2029",
+}
+_BLOCK_VALUE = re.compile(r"^(?:(?:![^\s]+|&[A-Za-z0-9_-]+)\s+)*[|>](?:[+-][1-9]?|[1-9][+-]?)?$")
+_FLOW_MCP_KEY = re.compile(r"(?<![A-Za-z0-9_])mcp_servers(?![A-Za-z0-9_])[ \t]*:")
+
+
+def _decode_double_quoted(body: str) -> str:
+    """Decode one YAML double-quoted scalar body. Fail closed on a bad escape."""
+    out: list[str] = []
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if char != "\\":
+            out.append(char)
+            index += 1
+            continue
+        if index + 1 >= len(body):
+            raise ValueError("mcp_key_undecodable")
+        esc = body[index + 1]
+        if esc in _DOUBLE_ESCAPES:
+            out.append(_DOUBLE_ESCAPES[esc])
+            index += 2
+            continue
+        width = {"x": 2, "u": 4, "U": 8}.get(esc)
+        if width is None:
+            raise ValueError("mcp_key_undecodable")
+        hexpart = body[index + 2 : index + 2 + width]
+        if len(hexpart) != width or any(item not in "0123456789abcdefABCDEF" for item in hexpart):
+            raise ValueError("mcp_key_undecodable")
+        code = int(hexpart, 16)
+        if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+            raise ValueError("mcp_key_undecodable")
+        out.append(chr(code))
+        index += 2 + width
+    return "".join(out)
+
+
+def _decode_single_quoted(body: str) -> str:
+    """YAML single quotes escape a quote by doubling it. Backslashes stay literal."""
+    return body.replace("''", "'")
+
+
+def _flow_unclosed(text: str) -> bool:
+    """True when ``{`` / ``[`` depth is not zero outside quotes (or goes negative)."""
+    depth = 0
+    in_single = False
+    in_double = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if in_double:
+            if char == "\\" and index + 1 < len(text):
+                index += 2
+                continue
+            if char == '"':
+                in_double = False
+            index += 1
+            continue
+        if in_single:
+            if char == "'" and index + 1 < len(text) and text[index + 1] == "'":
+                index += 2
+                continue
+            if char == "'":
+                in_single = False
+            index += 1
+            continue
+        if char == '"':
+            in_double = True
+        elif char == "'":
+            in_single = True
+        elif char in "{[":
+            depth += 1
+        elif char in "}]":
+            depth -= 1
+            if depth < 0:
+                return True
+        index += 1
+    return depth != 0
+
+
+def _flow_hides_mcp_key(text: str) -> bool:
+    """True when a flow fragment has an ``mcp_servers`` key outside quotes."""
+    in_single = False
+    in_double = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if in_double:
+            if char == "\\" and index + 1 < len(text):
+                index += 2
+                continue
+            if char == '"':
+                in_double = False
+            index += 1
+            continue
+        if in_single:
+            if char == "'" and index + 1 < len(text) and text[index + 1] == "'":
+                index += 2
+                continue
+            if char == "'":
+                in_single = False
+            index += 1
+            continue
+        if char == '"':
+            in_double = True
+            index += 1
+            continue
+        if char == "'":
+            in_single = True
+            index += 1
+            continue
+        if _FLOW_MCP_KEY.match(text, index):
+            return True
+        index += 1
+    return False
+
+
+def _block_content_indent(header: str, key_indent: int) -> int | None:
+    """Absolute content indent, or None when the first body line decides it."""
+    token = header.split()[-1]
+    digit = re.search(r"[1-9]", token)
+    if digit is None:
         return None
-    if re.match(r"^[ \t]*\?[ \t]+['\"]?mcp_servers['\"]?[ \t]*$", code):
-        return "forbidden"
-    if re.match(r"^[ \t]*&[A-Za-z0-9_-]+[ \t]+mcp_servers[ \t]*:", code):
-        return "forbidden"
-    if re.match(r"""^[ \t]*['\"]mcp_servers['\"][ \t]*:""", code):
-        return "forbidden"
-    plain = re.match(r"^mcp_servers[ \t]*:(.*)$", code)
-    if plain and line[:1] not in " \t":
-        rest = plain.group(1).strip()
-        if rest or "<<" in code or "&" in code or "*" in code:
-            return "forbidden"
-        return "plain"
-    if re.search(r"(?<![A-Za-z0-9_])mcp_servers[ \t]*:", code):
-        return "forbidden"
-    return None
+    return key_indent + int(digit.group(0))
+
+
+def _read_quoted(content: str, quote: str) -> tuple[str, str]:
+    """Return ``(body, rest)`` for a quoted scalar that starts at ``content[0]``."""
+    if not content.startswith(quote):
+        raise ValueError("mcp_key_undecodable")
+    index = 1
+    while index < len(content):
+        char = content[index]
+        if quote == "'" and char == "'":
+            if index + 1 < len(content) and content[index + 1] == "'":
+                index += 2
+                continue
+            body = content[1:index]
+            return body, content[index + 1 :]
+        if quote == '"' and char == "\\":
+            if index + 1 >= len(content):
+                raise ValueError("mcp_key_undecodable")
+            index += 2
+            continue
+        if quote == '"' and char == '"':
+            return content[1:index], content[index + 1 :]
+        index += 1
+    raise ValueError("mcp_key_undecodable")
+
+
+def _quote_closes(line: str, quote: str) -> tuple[str | None, str]:
+    """Walk one line of an open quoted scalar. Return ``(still_open, tail)``."""
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if quote == "'" and char == "'":
+            if index + 1 < len(line) and line[index + 1] == "'":
+                index += 2
+                continue
+            return None, line[index + 1 :]
+        if quote == '"' and char == "\\":
+            if index + 1 >= len(line):
+                return quote, ""
+            index += 2
+            continue
+        if char == quote:
+            return None, line[index + 1 :]
+        index += 1
+    return quote, ""
+
+
+def _collect_mcp_forms(text: str) -> list[tuple[int, str]]:
+    """Real ``mcp_servers`` mapping keys. Strings, comments, and block bodies are not keys.
+
+    A column-zero block introducer (plain, quoted, or escaped) is ``plain`` and is
+    allowed only inside the managed markers. Every other real spelling is
+    ``forbidden``. A quoted top-level key that cannot be decoded raises
+    ``mcp_key_undecodable``.
+    """
+    lines = text.splitlines()
+    forms: list[tuple[int, str]] = []
+    index = 0
+    block_min: int | None = None
+    detect_block = False
+    open_quote: str | None = None
+    while index < len(lines):
+        line = lines[index]
+        if detect_block or block_min is not None:
+            if not line.strip():
+                index += 1
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            tabbed = "\t" in line[: len(line) - len(line.lstrip(" \t"))]
+            if tabbed:
+                index += 1
+                continue
+            if detect_block:
+                if indent == 0:
+                    detect_block = False
+                else:
+                    block_min = indent
+                    detect_block = False
+                    index += 1
+                    continue
+            if block_min is not None and indent >= block_min:
+                index += 1
+                continue
+            block_min = None
+            detect_block = False
+        if open_quote is not None:
+            open_quote, tail = _quote_closes(line, open_quote)
+            if open_quote is None and _flow_hides_mcp_key(_strip_unquoted_inline_comment(tail)):
+                _mark_mcp(forms, index, plain=False)
+            index += 1
+            continue
+        if not line.strip() or line.lstrip().startswith("#"):
+            index += 1
+            continue
+        open_quote, block_min, detect_block = _inspect_mcp_line(line, index, forms)
+        index += 1
+    if open_quote is not None:
+        raise ValueError("mcp_key_undecodable")
+    return forms
+
+
+def _mark_mcp(forms: list[tuple[int, str]], index: int, *, plain: bool) -> None:
+    forms.append((index, "plain" if plain else "forbidden"))
+
+
+def _inspect_mcp_line(
+    line: str, index: int, forms: list[tuple[int, str]]
+) -> tuple[str | None, int | None, bool]:
+    """Return ``(open_quote, block_min, detect_block)`` after this physical line."""
+    indent = len(line) - len(line.lstrip(" \t"))
+    content = line[indent:]
+    if content.startswith("- "):
+        content = content[2:].lstrip(" ")
+        indent = len(line) - len(content)
+    elif content == "-":
+        return None, None, False
+    header = _strip_unquoted_inline_comment(content).strip()
+    if _BLOCK_VALUE.fullmatch(header):
+        explicit = _block_content_indent(header, indent)
+        if explicit is None:
+            return None, None, True
+        return None, explicit, False
+    if content.startswith("{"):
+        # An indented flow map is a value. A column-zero flow map that does not
+        # close on this line can hide the key on a later line, so it is refused
+        # even when this line's text does not show the key.
+        hides = _flow_hides_mcp_key(content)
+        if hides or (indent == 0 and _flow_unclosed(content)):
+            _mark_mcp(forms, index, plain=False)
+        return None, None, False
+    if content.startswith("?"):
+        _inspect_explicit_key(content, index, forms)
+        return None, None, False
+    if content[:1] in {'"', "'"}:
+        return _inspect_quoted_key(content, indent, index, forms)
+    if content.startswith("&"):
+        return _inspect_anchored_key(content, indent, index, forms)
+    return _inspect_plain_key(content, indent, index, forms)
+
+
+def _inspect_explicit_key(content: str, index: int, forms: list[tuple[int, str]]) -> None:
+    rest = content[1:].strip()
+    if not rest:
+        raise ValueError("mcp_key_undecodable")
+    if rest[:1] in {'"', "'"}:
+        try:
+            body, _after = _read_quoted(rest, rest[0])
+            name = _decode_double_quoted(body) if rest[0] == '"' else _decode_single_quoted(body)
+        except ValueError:
+            raise ValueError("mcp_key_undecodable") from None
+    else:
+        name = rest.split()[0]
+    if name == _MCP_KEY:
+        _mark_mcp(forms, index, plain=False)
+
+
+def _inspect_quoted_key(
+    content: str, indent: int, index: int, forms: list[tuple[int, str]]
+) -> tuple[str | None, int | None, bool]:
+    quote = content[0]
+    try:
+        body, after = _read_quoted(content, quote)
+    except ValueError:
+        if indent == 0:
+            raise
+        return quote, None, False
+    name = _decode_double_quoted(body) if quote == '"' else _decode_single_quoted(body)
+    after = after.lstrip(" ")
+    if after.startswith(":"):
+        value = _strip_unquoted_inline_comment(after[1:]).strip()
+        plain = indent == 0 and name == _MCP_KEY and _is_block_introducer(value)
+        if name == _MCP_KEY:
+            _mark_mcp(forms, index, plain=plain)
+        return _value_state(value, indent)
+    return None, None, False
+
+
+def _inspect_anchored_key(
+    content: str, indent: int, index: int, forms: list[tuple[int, str]]
+) -> tuple[str | None, int | None, bool]:
+    match = re.match(r"&[A-Za-z0-9_-]+[ \t]+(.*)$", content)
+    if match is None:
+        return None, None, False
+    rest = match.group(1)
+    if rest[:1] in {'"', "'"}:
+        before = len(forms)
+        state = _inspect_quoted_key(rest, indent, index, forms)
+        if len(forms) > before and forms[-1][1] == "plain":
+            forms[-1] = (forms[-1][0], "forbidden")
+        return state
+    key_match = re.match(r"(\S+)\s*:(.*)$", rest)
+    if key_match is None:
+        return None, None, False
+    name = key_match.group(1)
+    value = _strip_unquoted_inline_comment(key_match.group(2)).strip()
+    if name == _MCP_KEY:
+        _mark_mcp(forms, index, plain=False)
+    return _value_state(value, indent)
+
+
+def _inspect_plain_key(
+    content: str, indent: int, index: int, forms: list[tuple[int, str]]
+) -> tuple[str | None, int | None, bool]:
+    match = re.match(r"([A-Za-z0-9_][A-Za-z0-9_-]*)[ \t]*:(.*)$", content)
+    if match is None:
+        return None, None, False
+    name = match.group(1)
+    value = _strip_unquoted_inline_comment(match.group(2)).strip()
+    if name == _MCP_KEY:
+        code = _strip_unquoted_inline_comment(content)
+        plain = indent == 0 and _is_block_introducer(value) and not re.search(r"[&*]|<<", code)
+        _mark_mcp(forms, index, plain=plain)
+    return _value_state(value, indent)
+
+
+def _is_block_introducer(value: str) -> bool:
+    """True when the key opens a nested block mapping (nothing after the colon)."""
+    return value == ""
+
+
+def _value_state(value: str, indent: int) -> tuple[str | None, int | None, bool]:
+    """Quote or block-scalar state opened by a key's value. Body text is not a key."""
+    if not value:
+        return None, None, False
+    if _flow_hides_mcp_key(value):
+        raise ValueError("mcp_servers_invalid")
+    if value[:1] in {'"', "'"}:
+        try:
+            _body, after = _read_quoted(value, value[0])
+        except ValueError:
+            return value[0], None, False
+        return _value_state(after.strip(), indent)
+    if _BLOCK_VALUE.fullmatch(value):
+        explicit = _block_content_indent(value, indent)
+        if explicit is None:
+            return None, None, True
+        return None, explicit, False
+    return None, None, False
 
 
 def _next_top_level(lines: list[str], start: int) -> int:
@@ -1027,8 +1420,7 @@ def _scan_mcp(text: str, *, key_placement: bool) -> str | None:
     except ValueError as exc:
         raise ValueError(str(exc)) from None
     lines = text.splitlines()
-    forms = [(index, _mcp_form(line)) for index, line in enumerate(lines)]
-    forms = [(index, form) for index, form in forms if form is not None]
+    forms = _collect_mcp_forms(text)
     if any(form == "forbidden" for _, form in forms):
         raise ValueError("mcp_servers_invalid")
     plains = [index for index, form in forms if form == "plain"]
@@ -1048,7 +1440,12 @@ def _scan_mcp(text: str, *, key_placement: bool) -> str | None:
     for index in range(region.close_index + 1, end):
         if _line_code(lines[index]) is not None:
             raise ValueError("mcp_server_rejected")
-    body = "\n".join(lines[start:end])
+    body_lines = lines[start:end]
+    if body_lines and not re.match(r"^mcp_servers[ \t]*:[ \t]*$", body_lines[0].rstrip()):
+        # Quoted or escaped spelling of the same key. Validate the mapping as
+        # the plain key; the bytes stay in the file until a later rewrite.
+        body_lines = ["mcp_servers:", *body_lines[1:]]
+    body = "\n".join(body_lines)
     return body + ("\n" if body else "")
 
 

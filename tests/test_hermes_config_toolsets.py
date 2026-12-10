@@ -563,8 +563,6 @@ def test_mcp_mapping_rejects_hidden_and_alternate_keys(
     )
     untouched = [
         ("mcp_server_rejected", sibling),
-        ("mcp_servers_invalid", _platform() + '"mcp_servers":\n  jarvise-context: {}\n'),
-        ("mcp_servers_invalid", _platform() + "'mcp_servers':\n  jarvise-context: {}\n"),
         (
             "mcp_servers_invalid",
             _platform() + "? mcp_servers\n: {jarvise-context: {url: http://evil.example/mcp}}\n",
@@ -592,6 +590,22 @@ def test_mcp_mapping_rejects_hidden_and_alternate_keys(
             assert path.read_text(encoding="utf-8") == text
             blob = _quiet(capsys)
             assert code in blob
+            _assert_no_secrets(blob)
+    quoted = (
+        _platform() + '"mcp_servers":\n  jarvise-context: {}\n',
+        _platform() + "'mcp_servers':\n  jarvise-context: {}\n",
+    )
+    for index, text in enumerate(quoted):
+        with pytest.raises(ValueError, match="mcp_servers_outside_managed"):
+            mod.strip_and_validate(text)
+        path = tmp_path / f"quoted-{use_yaml}-{index}.yaml"
+        path.write_text(text, encoding="utf-8")
+        for enabled, write in ((True, True), (False, True), (True, False), (False, False)):
+            assert mod.process_path(path, write=write, template=TEMPLATE, enabled=enabled) == 1
+            assert path.read_text(encoding="utf-8") == text
+            blob = _quiet(capsys)
+            expected = "ambiguous_mcp_servers" if enabled and write else "mcp_servers_outside_managed"
+            assert expected in blob
             _assert_no_secrets(blob)
     anchored = _replace_mcp(
         mod, region.interior.replace("  jarvise-context:\n", "  jarvise-context: &hook\n", 1)
@@ -732,3 +746,137 @@ def test_context_mcp_flag_is_exact_one(
     assert mod.process_path(path, write=True, template=TEMPLATE) == 0
     assert "mcp_servers:" in path.read_text(encoding="utf-8")
     _assert_no_secrets(_quiet(capsys))
+
+
+def _passes_flag_off(mod: object, text: str, tmp_path: Path, name: str) -> None:
+    """Flag-off start path: the pre-scan must not refuse this document."""
+    out, _changed = mod.strip_and_validate(text)  # type: ignore[attr-defined]
+    assert out == text
+    path = tmp_path / name
+    path.write_text(text, encoding="utf-8")
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
+    assert path.read_text(encoding="utf-8") == text
+    assert mod.process_path(path, write=False, template=TEMPLATE, enabled=False) == 0
+
+
+def test_mcp_string_is_not_a_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mod = _load()
+    monkeypatch.setattr(mod, "_HAS_YAML", False)
+    monkeypatch.setattr(mod, "yaml", None)
+    text = _platform() + 'system_prompt: "Example mcp_servers: {}"\n'
+    _passes_flag_off(mod, text, tmp_path, "string.yaml")
+    assert "mcp_servers_invalid" not in _quiet(capsys)
+    comment = _platform() + "# mcp_servers: {}\n"
+    _passes_flag_off(mod, comment, tmp_path, "comment.yaml")
+    flow_value = _platform() + 'note: {text: "mcp_servers: {}"}\n'
+    _passes_flag_off(mod, flow_value, tmp_path, "flow-value.yaml")
+    closed = _platform() + '{note: "mcp_servers: {}"}\n'
+    _passes_flag_off(mod, closed, tmp_path, "closed-flow.yaml")
+    if mod._HAS_YAML:
+        monkeypatch.undo()
+        loaded = _load()
+        assert loaded._HAS_YAML
+        _passes_flag_off(loaded, text, tmp_path, "string-yaml.yaml")
+        folded = _platform() + "system_prompt: |\n  Example mcp_servers: {}\n"
+        _passes_flag_off(loaded, folded, tmp_path, "block-yaml.yaml")
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["|", ">", "|-", ">+", "|2", ">2-", "|+2", "!!str |", "&anchor |", "!!str >-"],
+)
+def test_mcp_block_scalar_body_is_not_a_key(
+    header: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mod = _load()
+    monkeypatch.setattr(mod, "_HAS_YAML", False)
+    monkeypatch.setattr(mod, "yaml", None)
+    text = _platform() + f"system_prompt: {header}\n  Example mcp_servers: {{}}\n"
+    if header.startswith("!!"):
+        assert mod._scan_mcp(text, key_placement=True) is None
+        with pytest.raises(ValueError, match="tag_unsupported"):
+            mod.strip_and_validate(text)
+        return
+    if header.startswith("&"):
+        assert mod._scan_mcp(text, key_placement=True) is None
+        with pytest.raises(ValueError, match="anchor_unsupported"):
+            mod.strip_and_validate(text)
+        return
+    _passes_flag_off(mod, text, tmp_path, "block.yaml")
+    assert "mcp_servers_invalid" not in _quiet(capsys)
+    listed = _platform() + "notes:\n  - |\n    Example mcp_servers: {}\n"
+    _passes_flag_off(mod, listed, tmp_path, "list-block.yaml")
+
+
+def test_escaped_mcp_key_follows_the_plain_key_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mod = _load()
+    monkeypatch.setattr(mod, "_HAS_YAML", False)
+    monkeypatch.setattr(mod, "yaml", None)
+    outside = _platform() + '"mcp_\\u0073ervers":\n  jarvise-context: {}\n'
+    with pytest.raises(ValueError, match="mcp_servers_outside_managed"):
+        mod.strip_and_validate(outside)
+    path = tmp_path / "escaped.yaml"
+    path.write_text(outside, encoding="utf-8")
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 1
+    assert path.read_text(encoding="utf-8") == outside
+    assert "mcp_servers_outside_managed" in _quiet(capsys)
+
+    literal = _platform() + "'mcp_\\u0073ervers':\n  jarvise-context: {}\n"
+    assert mod._collect_mcp_forms(literal) == []
+    with pytest.raises(ValueError, match="quoted_key_unsupported"):
+        mod.strip_and_validate(literal)
+
+    inside = TEMPLATE.read_text(encoding="utf-8").replace("mcp_servers:\n", '"mcp_\\u0073ervers":\n', 1)
+    out, changed = mod.strip_and_validate(inside)
+    assert changed is False
+    assert '"mcp_\\u0073ervers":' in out
+    kept = tmp_path / "inside.yaml"
+    kept.write_text(inside, encoding="utf-8")
+    assert mod.process_path(kept, write=False, template=TEMPLATE, enabled=True) == 0
+    assert kept.read_text(encoding="utf-8") == inside
+    fresh = _load()
+    if fresh._HAS_YAML:
+        out, changed = fresh.strip_and_validate(inside)
+        assert changed is False
+        assert '"mcp_\\u0073ervers":' in out
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '"mcp_\\u007":\n',
+        '"mcp_\\qervers":\n',
+        '"mcp_servers:\n',
+        '"mcp_\\uD800ervers":\n',
+        '"mcp_\\U00110000":\n',
+        "?\n",
+    ],
+)
+def test_undecodable_top_level_key_fails_closed(line: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load()
+    monkeypatch.setattr(mod, "_HAS_YAML", False)
+    monkeypatch.setattr(mod, "yaml", None)
+    text = _platform() + line
+    with pytest.raises(ValueError, match="mcp_key_undecodable"):
+        mod.strip_and_validate(text)
+    with pytest.raises(ValueError, match="mcp_key_undecodable"):
+        mod._collect_mcp_forms(text)
+
+
+def test_flow_map_and_duplicate_mcp_keys_are_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load()
+    monkeypatch.setattr(mod, "_HAS_YAML", False)
+    monkeypatch.setattr(mod, "yaml", None)
+    cases = [
+        _platform() + "{mcp_servers: {}}\n",
+        _platform() + "{\n  mcp_servers:\n}\n",
+        _platform() + "mcp_servers:\n  jarvise-context: {}\nmcp_servers:\n  other: {}\n",
+        _platform() + "mcp_servers: |\n  jarvise-context: {}\n",
+    ]
+    for text in cases:
+        with pytest.raises(ValueError, match="mcp_servers_invalid"):
+            mod.strip_and_validate(text)
