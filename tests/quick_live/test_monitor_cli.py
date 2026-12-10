@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -11,6 +12,9 @@ from pathlib import Path
 
 import httpx
 import pytest
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
 from tests.quick_live.http_guard import install_socket_guard
 from tests.quick_live.test_ledger import VENUE, WALL, ExchangeBook, _account, _admit
 from tests.quick_live.test_ledger_matrix import _deal, _ingest, _own, _trade
@@ -553,6 +557,109 @@ def test_clear_external_malformed_pem_is_reader_unavailable(
     assert "Traceback" not in refused.stdout
     assert "ValueError" not in refused.stdout
     assert "cryptography" not in refused.stdout
+
+
+# Not a real passphrase. Encryption password for the throwaway PEM only.
+_TEST_PEM_PASSPHRASE = b"clear-external-test-passphrase"
+
+
+def _write_encrypted_ed25519_pem(path: Path) -> None:
+    key = ed25519.Ed25519PrivateKey.generate()
+    path.write_bytes(
+        key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.BestAvailableEncryption(_TEST_PEM_PASSPHRASE),
+        )
+    )
+
+
+def _write_unsupported_algorithm_pem(path: Path) -> None:
+    """PKCS#8 with OID 1.2.3.4.5. This backend raises UnsupportedAlgorithm."""
+    der = bytes.fromhex("3011020100300606042a030405040401020304")
+    body = base64.encodebytes(der)
+    path.write_bytes(b"-----BEGIN PRIVATE KEY-----\n" + body + b"-----END PRIVATE KEY-----\n")
+
+
+def _assert_clear_refused(refused, db: Path, digest: str, banned: tuple[str, ...]) -> None:
+    assert refused.exception is None or isinstance(refused.exception, SystemExit)
+    assert refused.exit_code == 2
+    assert _body(refused) == {"ok": False, "reason": "reader_unavailable"}
+    assert _sha(db) == digest
+    visible = refused.stdout + refused.stderr
+    assert "Traceback" not in visible
+    for token in (
+        "TypeError",
+        "ValueError",
+        "UnsupportedAlgorithm",
+        "OSError",
+        "cryptography",
+        *banned,
+    ):
+        assert token not in visible
+
+
+def test_clear_external_encrypted_pem_without_passphrase_is_reader_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, _book = _clearable(tmp_path, "enc-pem.db", flat=True)
+    pem = tmp_path / "encrypted.pem"
+    _write_encrypted_ed25519_pem(pem)
+    digest = _sha(db)
+    _read_env(monkeypatch, "demo-read-key", pem=str(pem))
+    monkeypatch.delenv("BINANCE_API_PRIVATE_KEY_PASSPHRASE", raising=False)
+    refused = _invoke(_clear_args(db))
+    _assert_clear_refused(
+        refused,
+        db,
+        digest,
+        (str(pem), _TEST_PEM_PASSPHRASE.decode("ascii"), "Password was not given"),
+    )
+
+
+def test_clear_external_encrypted_pem_wrong_passphrase_is_reader_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, _book = _clearable(tmp_path, "enc-pem-wrong.db", flat=True)
+    pem = tmp_path / "encrypted.pem"
+    _write_encrypted_ed25519_pem(pem)
+    digest = _sha(db)
+    wrong = "clear-external-wrong-passphrase"
+    _read_env(monkeypatch, "demo-read-key", pem=str(pem))
+    monkeypatch.setenv("BINANCE_API_PRIVATE_KEY_PASSPHRASE", wrong)
+    refused = _invoke(_clear_args(db))
+    _assert_clear_refused(
+        refused,
+        db,
+        digest,
+        (
+            str(pem),
+            _TEST_PEM_PASSPHRASE.decode("ascii"),
+            wrong,
+            "Incorrect password",
+            "Password was not given",
+        ),
+    )
+
+
+def test_clear_external_unsupported_pem_algorithm_is_reader_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, _book = _clearable(tmp_path, "unsupported-pem.db", flat=True)
+    pem = tmp_path / "unsupported.pem"
+    _write_unsupported_algorithm_pem(pem)
+    with pytest.raises(UnsupportedAlgorithm):
+        serialization.load_pem_private_key(pem.read_bytes(), password=None)
+    digest = _sha(db)
+    _read_env(monkeypatch, "demo-read-key", pem=str(pem))
+    monkeypatch.delenv("BINANCE_API_PRIVATE_KEY_PASSPHRASE", raising=False)
+    refused = _invoke(_clear_args(db))
+    _assert_clear_refused(
+        refused,
+        db,
+        digest,
+        (str(pem), "Unknown key type", "1.2.3.4.5"),
+    )
 
 
 def test_clear_external_reader_matches_and_closes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
