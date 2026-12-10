@@ -101,12 +101,14 @@ def _seed(tmp_path: Path, *, age_ms: int = 0, row_age_ms: int = 0) -> Path:
     return dest / "context.db"
 
 
-def _tools(db: Path, digest: Path, **kwargs: object) -> ContextTools:
+def _tools(db: Path, digest: Path, external: Path | None = None, **kwargs: object) -> ContextTools:
+    ext = external if external is not None else digest.parent / "external_context.db"
     return ContextTools(
         SnapshotStore(db),
         digest_dir=digest,
         qdrant_url="http://qdrant:6333",
         qdrant_key="synthetic-qdrant-key",
+        external_db=ext,
         **kwargs,
     )
 
@@ -136,14 +138,14 @@ def test_package_does_not_import_trading_modules() -> None:
     assert probe.returncode == 0, probe.stderr
 
 
-def test_tool_list_is_exactly_the_six_read_only_tools(tmp_path: Path) -> None:
+def test_tool_list_is_exactly_the_eight_read_only_tools(tmp_path: Path) -> None:
     db = _seed(tmp_path)
     mcp = build_mcp(_tools(db, tmp_path / "digests"))
     listed = asyncio.run(mcp.list_tools())
     names = [tool.name for tool in listed]
     assert names == list(TOOL_NAMES)
     assert "doctrine_search" not in names
-    assert len(names) == 6
+    assert len(names) == 8
     for tool in listed:
         ann = tool.annotations
         hint = ann.get("read_only_hint") if isinstance(ann, dict) else getattr(ann, "read_only_hint", None)

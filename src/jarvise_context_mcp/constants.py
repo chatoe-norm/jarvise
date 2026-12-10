@@ -10,6 +10,8 @@ TOOL_NAMES: tuple[str, ...] = (
     "market_safety_state",
     "derivatives_context",
     "macro_context",
+    "session_clock_info",
+    "external_macro_snapshot",
     "recent_digests",
 )
 DOCTRINE_TOOL = "doctrine_search"
@@ -48,6 +50,8 @@ RATE_LIMIT = 60
 RATE_WINDOW_S = 60.0
 DEFAULT_PORT = 8095
 DEFAULT_DB = "/app/data/hermes-context/context.db"
+DEFAULT_EXTERNAL_DB = "/app/data/hermes-external/external_context.db"
+EXTERNAL_DB_ENV = "JARVISE_HERMES_EXTERNAL_DB"
 DEFAULT_DIGEST_DIR = "/digests"
 DEFAULT_QDRANT_URL = "http://qdrant:6333"
 TOKEN_ENV = "JARVISE_CONTEXT_MCP_TOKEN"

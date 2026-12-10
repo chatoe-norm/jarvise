@@ -362,6 +362,7 @@ def test_real_ledger_columns_reach_market_safety(tmp_path: Path) -> None:
         digest_dir=tmp_path / "digests",
         qdrant_url="http://127.0.0.1:6333",
         qdrant_key="",
+        external_db=tmp_path / "external_context.db",
     )
     safety = tools.market_safety_state()
     assert safety["ok"] is True

@@ -162,6 +162,11 @@ def test_context_mcp_cannot_reach_redis_jobs_web_or_the_ledger() -> None:
     assert "depends_on" not in server
     assert "qdrant" not in server
     assert "./data/hermes-context:/app/data/hermes-context:ro" in server
+    assert "./data/hermes-external:/app/data/hermes-external:ro" in server
+    assert (
+        "JARVISE_HERMES_EXTERNAL_DB=${JARVISE_HERMES_EXTERNAL_DB:-/app/data/hermes-external/external_context.db}"
+        in server
+    )
     assert "./data/hermes/digests:/digests:ro" in server
     assert 'user: "${JARVISE_UID:-1000}:${JARVISE_GID:-1000}"' in server
 
@@ -176,6 +181,7 @@ def test_context_mcp_cannot_reach_redis_jobs_web_or_the_ledger() -> None:
     deploy = DEPLOY.read_text(encoding="utf-8")
     assert "--profile hermes" not in deploy
     assert "data/hermes-context" in deploy
+    assert "data/hermes-external" in deploy
 
 
 def test_openclaw_service_is_gone() -> None:

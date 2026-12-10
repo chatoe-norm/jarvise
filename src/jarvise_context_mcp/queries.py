@@ -10,8 +10,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from jarvise.hermes_external.constants import (
+    MACRO_DEMO_STALE_AFTER_MS,
+    ROW_KIND_ALPHA,
+    ROW_KIND_COINGECKO,
+    ROW_KIND_FRED,
+    ROW_KIND_SESSION,
+    SESSION_STALE_AFTER_MS,
+)
+from jarvise.hermes_external.db import fetch_row
+from jarvise.hermes_external.db import open_db as open_external_db
 from jarvise_context_mcp.constants import (
-    STALE_AFTER_MS,
     ALLOWED_TIMEFRAMES,
     DERIVATIVES_STALE_AFTER_MS,
     DIGEST_STALE_AFTER_MS,
@@ -29,6 +38,7 @@ from jarvise_context_mcp.constants import (
     SAFETY_MAX_SPREAD_BPS,
     SAFETY_MIN_DEPTH_USD,
     SCHEMA_VERSION,
+    STALE_AFTER_MS,
 )
 from jarvise_context_mcp.guard import fit_budget, page
 from jarvise_context_mcp.snapshot_store import SnapshotStore, ms_iso, now_ms
@@ -54,6 +64,7 @@ class ContextTools:
         digest_dir: Path,
         qdrant_url: str,
         qdrant_key: str,
+        external_db: Path,
         encoder: Any | None = None,
         qdrant: Any | None = None,
     ) -> None:
@@ -61,6 +72,7 @@ class ContextTools:
         self.digest_dir = digest_dir
         self.qdrant_url = qdrant_url
         self.qdrant_key = qdrant_key
+        self.external_db = external_db
         self._encoder = encoder
         self._qdrant = qdrant
 
@@ -315,7 +327,7 @@ class ContextTools:
                 bid = book["bid_depth_1pct_usd"]
                 ask = book["ask_depth_1pct_usd"]
                 flags["spread_bps"] = None if spread_bps is None else round(spread_bps, 2)
-                flags["book_age_min"] = round(age_min, 1)
+                flags["book_age_min"] = None if age_min is None else round(age_min, 1)
                 flags["spread_wide"] = spread_bps is not None and spread_bps > SAFETY_MAX_SPREAD_BPS
                 flags["book_thin"] = (
                     bid is None
@@ -398,6 +410,107 @@ class ContextTools:
     def macro_context(self) -> dict[str, Any]:
         with self.store.session() as conn:
             return self._macro_context(conn)
+
+    def session_clock_info(self) -> dict[str, Any]:
+        return self._external_single(ROW_KIND_SESSION, SESSION_STALE_AFTER_MS, tool="session_clock_info")
+
+    def external_macro_snapshot(self) -> dict[str, Any]:
+        rows: list[dict[str, Any]] = []
+        as_ofs: list[int] = []
+        stale_any = False
+        if not self.external_db.is_file():
+            return self._envelope(
+                "external_macro_snapshot",
+                rows=[],
+                source="external_context.db",
+                as_of=None,
+                stale=True,
+                ok=False,
+                error="external_missing",
+            )
+        try:
+            with open_external_db(self.external_db, write=False) as conn:
+                for kind in (ROW_KIND_COINGECKO, ROW_KIND_FRED, ROW_KIND_ALPHA):
+                    row = fetch_row(conn, kind)
+                    if row is None:
+                        continue
+                    event_ms = int(row["as_of_ms"])
+                    row_stale = bool(row["stale"]) or self._stale_for(event_ms, MACRO_DEMO_STALE_AFTER_MS)
+                    stale_any = stale_any or row_stale
+                    as_ofs.append(event_ms)
+                    rows.append(
+                        {
+                            "kind": kind,
+                            "source": row["source"],
+                            "schema_version": row["schema_version"],
+                            "payload": row["payload"],
+                            "as_of": ms_iso(event_ms),
+                            "stale": row_stale,
+                        }
+                    )
+        except (OSError, sqlite3.Error):
+            return self._envelope(
+                "external_macro_snapshot",
+                rows=[],
+                source="external_context.db",
+                as_of=None,
+                stale=True,
+                ok=False,
+                error="external_unreadable",
+            )
+        as_of = ms_iso(max(as_ofs)) if as_ofs else None
+        return self._envelope(
+            "external_macro_snapshot",
+            rows=rows,
+            source="external_context.db",
+            as_of=as_of,
+            stale=stale_any if rows else True,
+        )
+
+    def _external_single(self, kind: str, stale_after_ms: int, *, tool: str) -> dict[str, Any]:
+        if not self.external_db.is_file():
+            return self._envelope(
+                tool,
+                rows=[],
+                source="external_context.db",
+                as_of=None,
+                stale=True,
+                ok=False,
+                error="external_missing",
+            )
+        try:
+            with open_external_db(self.external_db, write=False) as conn:
+                row = fetch_row(conn, kind)
+        except (OSError, sqlite3.Error):
+            row = None
+        if row is None:
+            return self._envelope(
+                tool,
+                rows=[],
+                source="external_context.db",
+                as_of=None,
+                stale=True,
+                ok=False,
+                error="row_missing",
+            )
+        event_ms = int(row["as_of_ms"])
+        stale = bool(row["stale"]) or self._stale_for(event_ms, stale_after_ms)
+        return self._envelope(
+            tool,
+            rows=[
+                {
+                    "kind": kind,
+                    "source": row["source"],
+                    "schema_version": row["schema_version"],
+                    "payload": row["payload"],
+                    "as_of": ms_iso(event_ms),
+                    "stale": stale,
+                }
+            ],
+            source="external_context.db",
+            as_of=ms_iso(event_ms),
+            stale=stale,
+        )
 
     def _macro_context(self, conn: sqlite3.Connection | None) -> dict[str, Any]:
         if conn is None:
