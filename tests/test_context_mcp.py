@@ -660,6 +660,93 @@ def test_non_http_scopes_stop_at_the_gate() -> None:
     assert seen == [("send", "websocket.close"), ("app", "lifespan")]
 
 
+_ARG_NUMBER = 424242
+_ARG_TEXT = "SYNTHETIC-ARG-MARKER"
+
+
+def test_every_audit_outcome_omits_argument_values(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Ok, tool-rejected, and validation-rejected calls log names, not values."""
+    from fastmcp.exceptions import ValidationError
+
+    db = _seed(tmp_path)
+    mcp = build_mcp(_tools(db, tmp_path / "digests"))
+    completed = {
+        "universe_active": {"cursor": str(_ARG_NUMBER)},
+        "market_snapshot": {"symbol": "BTCUSDT", "tf": "4h"},
+        "market_safety_state": {"cursor": str(_ARG_NUMBER)},
+        "derivatives_context": {"symbol": "BTCUSDT"},
+        "macro_context": {},
+        "recent_digests": {"n": 1, "cursor": str(_ARG_NUMBER)},
+    }
+    tool_rejected = {
+        "universe_active": {"cursor": _ARG_TEXT},
+        "market_snapshot": {"symbol": _ARG_TEXT, "tf": _ARG_TEXT},
+        "market_safety_state": {"cursor": _ARG_TEXT},
+        "derivatives_context": {"symbol": _ARG_TEXT},
+        "macro_context": {},
+        "recent_digests": {"n": _ARG_NUMBER, "cursor": _ARG_TEXT},
+    }
+    validation_rejected = {
+        "universe_active": {"cursor": _ARG_NUMBER},
+        "market_snapshot": {"symbol": _ARG_NUMBER, "tf": _ARG_TEXT},
+        "market_safety_state": {"cursor": {_ARG_TEXT: _ARG_NUMBER}},
+        "derivatives_context": {"symbol": [_ARG_TEXT]},
+        "macro_context": {"n": _ARG_NUMBER, "query": _ARG_TEXT},
+        "recent_digests": {"n": _ARG_TEXT},
+    }
+
+    async def _run() -> None:
+        for name, args in completed.items():
+            result = await mcp.call_tool(name, args)
+            assert result.structured_content.get("error") in {None, "symbol_rejected"}
+        for name, args in tool_rejected.items():
+            result = await mcp.call_tool(name, args)
+            content = result.structured_content
+            if name == "recent_digests":
+                assert content.get("error") == "n_rejected"
+            elif name != "macro_context":
+                assert content.get("ok") is False
+        for name, args in validation_rejected.items():
+            with pytest.raises(ValidationError):
+                await mcp.call_tool(name, args)
+
+    asyncio.run(_run())
+    for tool in (*TOOL_NAMES, "doctrine_search"):
+        for outcome in ("ok", "rejected"):
+            audit(
+                tool=tool,
+                args={
+                    "n": _ARG_NUMBER,
+                    "cursor": _ARG_TEXT,
+                    "symbol": _ARG_TEXT,
+                    "tf": _ARG_TEXT,
+                    "query": _ARG_TEXT,
+                    "k": _ARG_NUMBER,
+                },
+                latency_ms=1,
+                rows=0,
+                auth="ok",
+                outcome=outcome,
+            )
+    logged = capsys.readouterr().out
+    audit_lines = [line for line in logged.splitlines() if "context_mcp_audit" in line]
+    assert len(audit_lines) >= len(TOOL_NAMES) * 3
+    blob = "\n".join(audit_lines)
+    assert str(_ARG_NUMBER) not in blob
+    assert _ARG_TEXT not in blob
+    for line in audit_lines:
+        payload = json.loads(line)
+        args = payload["args"]
+        assert isinstance(args, dict)
+        for meta in args.values():
+            assert isinstance(meta, dict)
+            assert "type" in meta
+            assert str(_ARG_NUMBER) not in json.dumps(meta)
+            assert _ARG_TEXT not in json.dumps(meta)
+
+
 def test_rejected_arguments_are_audited_without_the_token(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -1,14 +1,13 @@
 """Result caps, per-tool rate limit, and a stdout audit line.
 
 The audit line never includes a bearer token or an Authorization header.
-A rejected call logs known argument names plus type and a length bucket,
+Every outcome logs known argument names plus type and a length bucket,
 never the argument value.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import sys
 import threading
 import time
@@ -17,8 +16,7 @@ from typing import Any
 
 from jarvise_context_mcp.constants import MAX_CHARS, MAX_ROWS, PAGE_ROWS, RATE_LIMIT, RATE_WINDOW_S
 
-_SECRET_MARKERS = ("authorization", "token", "api_key", "bearer", "secret")
-# Names the context tools accept. A rejected call logs only these.
+# Names the context tools accept. The audit line logs only these.
 _KNOWN_ARG_NAMES = frozenset({"cursor", "symbol", "tf", "query", "k", "n"})
 # Inclusive upper bounds of the length buckets logged instead of a value.
 _ARG_LENGTH_BUCKETS = (16, 64, 256)
@@ -26,27 +24,6 @@ _ARG_LENGTH_BUCKETS = (16, 64, 256)
 
 def compact(payload: dict[str, Any]) -> str:
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-
-
-def safe_args(args: dict[str, Any]) -> dict[str, Any]:
-    secrets = [
-        os.environ.get(name, "").strip() for name in ("JARVISE_CONTEXT_MCP_TOKEN", "QDRANT_READ_ONLY_API_KEY")
-    ]
-    secrets = [item for item in secrets if item]
-    cleaned: dict[str, Any] = {}
-    for key, value in args.items():
-        lowered = key.lower()
-        if any(marker in lowered for marker in _SECRET_MARKERS):
-            continue
-        if isinstance(value, str):
-            if any(secret in value for secret in secrets):
-                continue
-            cleaned[key] = value[:80]
-        elif isinstance(value, (int, float, bool)) or value is None:
-            cleaned[key] = value
-        else:
-            cleaned[key] = str(value)[:80]
-    return cleaned
 
 
 def _length_bucket(size: int) -> str:
@@ -89,7 +66,7 @@ def audit(
         {
             "event": "context_mcp_audit",
             "tool": tool,
-            "args": rejected_args(args) if outcome == "rejected" else safe_args(args),
+            "args": rejected_args(args),
             "latency_ms": latency_ms,
             "rows": rows,
             "auth": auth,
