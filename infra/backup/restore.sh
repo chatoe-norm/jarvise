@@ -4,23 +4,35 @@
 # Usage:
 #   infra/backup/restore.sh --from /opt/jarvise/backups/2026-10-03 --verify          # checksums + sqlite integrity only
 #   infra/backup/restore.sh --from /opt/jarvise/backups/2026-10-03 --sqlite           # restore jarvise.db (stack stopped)
-#   infra/backup/restore.sh --from DIR --sqlite --qdrant --redis --openclaw           # full restore
+#   infra/backup/restore.sh --from DIR --all                                         # manifest-selected full restore
+#   infra/backup/restore.sh --from DIR --sqlite --qdrant --redis --hermes-digests    # named components
+#   infra/backup/restore.sh --from DIR --openclaw                                    # legacy files only
+#   infra/backup/restore.sh --from DIR --tactics                                     # tactic exports only
 #
-# Restores stop the affected services, replace data, and start them again. Nothing is
-# deleted until every requested archive exists, is listed in SHA256SUMS, passes
+# Restores stop the affected services, replace data, and start jobs, web, and n8n again.
+# hermes-ingest is stopped before a digest extract and is never started by this script.
+# The stop is not proof. A label lookup (compose project jarvise, service hermes-ingest,
+# including stopped and one-off containers) must succeed. An empty list confirms absence.
+# Every listed container must inspect as not running. A lookup error, an inspect error,
+# or any container still running aborts before any live file is replaced. This script
+# does not stop one-off containers itself.
+# Nothing is deleted until every requested archive exists, is listed in SHA256SUMS, passes
 # sha256sum --strict, and each requested tarball extracts as a tar with at least one
 # member. Gzip that is not a tar, a truncated tar, and a zero-member tar are refused
-# before any writer stops. backup.sh stores `.` (Redis, Qdrant) or `data/openclaw`.
+# before any writer stops. backup.sh stores `.` (Redis, Qdrant), `data/hermes/digests`
+# plus `data/hermes/adapter`, or `data/openclaw/exports/tactics`.
 #
-# A SQLite or Redis restore stops the writers (jobs, web, n8n) first, restores every
-# requested component (sqlite, redis, qdrant, openclaw), engages the kill switch in Redis
-# and checks it, and only then starts the writers again. The switch stays engaged until
-# the owner clears it on Ops after a written review. If it cannot be engaged, or a later
-# component fails, the writers stay stopped and stderr says not to start them until
-# jarvise:kill_switch=1 is set. The restore refuses to run while .env or an
-# existing writer container (running, stopped, or restarting) has JARVISE_LIVE_TRADING on.
-# A service with no container is skipped. With live on, an engaged switch makes
-# risk_monitor flatten live spot positions.
+# Order: checksum preflight, stop writers, restore, kill-switch engage and readback,
+# then start jobs, web, and n8n only. --all includes hermes-digests, legacy openclaw,
+# and tactics only when SHA256SUMS lists that archive. Explicit flags stay strict.
+# A SQLite or Redis restore stops jobs, web, and n8n first, restores every requested
+# component, engages the kill switch in Redis and checks it, and only then starts those
+# writers again. The switch stays engaged until the owner clears it on Ops after a written
+# review. If it cannot be engaged, or a later component fails, the writers stay stopped
+# and stderr says not to start them until jarvise:kill_switch=1 is set. The restore refuses
+# to run while .env or an existing writer container (running, stopped, or restarting) has
+# JARVISE_LIVE_TRADING on. A service with no container is skipped. With live on, an engaged
+# switch makes risk_monitor flatten live spot positions.
 set -euo pipefail
 
 ROOT="${JARVISE_ROOT:-/opt/jarvise}"
@@ -28,11 +40,13 @@ COMPOSE=(docker compose -f "$ROOT/docker-compose.yml" -f "$ROOT/docker-compose.p
 KILL_KEY="jarvise:kill_switch"
 KILL_REASON_KEY="jarvise:kill_switch:reason"
 WRITERS=(jobs web n8n)
-FROM=""; VERIFY=0; DO_SQLITE=0; DO_QDRANT=0; DO_REDIS=0; DO_OPENCLAW=0
+FROM=""; VERIFY=0; DO_SQLITE=0; DO_QDRANT=0; DO_REDIS=0; DO_HERMES=0; DO_OPENCLAW=0; DO_TACTICS=0; DO_ALL=0
 WRITERS_STOPPED=0
+HERMES_INGEST_HELD=0
 # Never inherit TMP or TAR_TMP from the caller: cleanup deletes them (as root on the VPS).
 TMP=""
 TAR_TMP=""
+HERMES_STOP_ERR=""
 # Filled on first use so a caller cannot force the probe locale.
 TAR_LC=""
 # Removes TMP and TAR_TMP and, after the writers were stopped, tells the operator not to
@@ -47,8 +61,15 @@ cleanup() {
   if [[ -n "${TAR_TMP:-}" ]]; then
     rm -rf "$TAR_TMP" || true
   fi
+  if [[ -n "${HERMES_STOP_ERR:-}" ]]; then
+    rm -f "$HERMES_STOP_ERR" || true
+  fi
   if [[ "$WRITERS_STOPPED" -eq 1 ]]; then
     echo "restore aborted after the writers were stopped; do NOT start jobs web n8n until jarvise:kill_switch=1 is set (see docs/ops/disaster-recovery.md)" >&2
+  fi
+  # Printed on success and on failure. This script never starts hermes-ingest.
+  if [[ "$HERMES_INGEST_HELD" -eq 1 ]]; then
+    echo "hermes-ingest stays stopped; start it by name after review: ${COMPOSE[*]} --profile hermes start hermes-ingest" >&2
   fi
   exit "$status"
 }
@@ -61,8 +82,13 @@ while [[ $# -gt 0 ]]; do
     --sqlite) DO_SQLITE=1; shift ;;
     --qdrant) DO_QDRANT=1; shift ;;
     --redis) DO_REDIS=1; shift ;;
+    --hermes-digests) DO_HERMES=1; shift ;;
+    # Legacy: extract openclaw.tgz only. Never starts or stops a container.
     --openclaw) DO_OPENCLAW=1; shift ;;
-    --all) DO_SQLITE=1; DO_QDRANT=1; DO_REDIS=1; DO_OPENCLAW=1; shift ;;
+    # Tactic exports only. Never starts or stops a container.
+    --tactics) DO_TACTICS=1; shift ;;
+    # Optional archives come from SHA256SUMS (see resolve_manifest_optionals).
+    --all) DO_SQLITE=1; DO_QDRANT=1; DO_REDIS=1; DO_ALL=1; shift ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -131,6 +157,29 @@ archive_listed() {
   ' "$FROM/SHA256SUMS"
 }
 
+# --all includes an optional archive only when SHA256SUMS lists it. A listed name is
+# required (the file must exist and verify). An unlisted name is skipped. Explicit
+# --hermes-digests, --openclaw, and --tactics stay strict when the name is absent.
+resolve_manifest_optionals() {
+  [[ "$DO_ALL" -eq 1 ]] || return 0
+  [[ -f "$FROM/SHA256SUMS" ]] || return 0
+  if archive_listed "hermes-digests.tgz"; then
+    DO_HERMES=1
+  elif [[ "$DO_HERMES" -eq 0 ]]; then
+    log "hermes-digests.tgz is not listed in SHA256SUMS; skipping hermes digests"
+  fi
+  if archive_listed "openclaw.tgz"; then
+    DO_OPENCLAW=1
+  elif [[ "$DO_OPENCLAW" -eq 0 ]]; then
+    log "openclaw.tgz is not listed in SHA256SUMS; skipping legacy openclaw files"
+  fi
+  if archive_listed "tactics.tgz"; then
+    DO_TACTICS=1
+  elif [[ "$DO_TACTICS" -eq 0 ]]; then
+    log "tactics.tgz is not listed in SHA256SUMS; skipping tactics"
+  fi
+}
+
 # Every requested archive must exist and be named in SHA256SUMS before any stop or wipe.
 require_requested_archives() {
   local name
@@ -138,7 +187,9 @@ require_requested_archives() {
   [[ "$DO_SQLITE" -eq 1 ]] && names+=(jarvise.db.gz)
   [[ "$DO_REDIS" -eq 1 ]] && names+=(redis.tgz)
   [[ "$DO_QDRANT" -eq 1 ]] && names+=(qdrant.tgz)
+  [[ "$DO_HERMES" -eq 1 ]] && names+=(hermes-digests.tgz)
   [[ "$DO_OPENCLAW" -eq 1 ]] && names+=(openclaw.tgz)
+  [[ "$DO_TACTICS" -eq 1 ]] && names+=(tactics.tgz)
   [[ ${#names[@]} -eq 0 ]] && return 0
   [[ -f "$FROM/SHA256SUMS" ]] || die "missing SHA256SUMS in $FROM"
   for name in "${names[@]}"; do
@@ -231,7 +282,9 @@ require_requested_tars() {
   local -a names=()
   [[ "$DO_REDIS" -eq 1 ]] && names+=(redis.tgz)
   [[ "$DO_QDRANT" -eq 1 ]] && names+=(qdrant.tgz)
+  [[ "$DO_HERMES" -eq 1 ]] && names+=(hermes-digests.tgz)
   [[ "$DO_OPENCLAW" -eq 1 ]] && names+=(openclaw.tgz)
+  [[ "$DO_TACTICS" -eq 1 ]] && names+=(tactics.tgz)
   [[ ${#names[@]} -eq 0 ]] && return 0
   for name in "${names[@]}"; do
     if ! tar_archive_ok "$FROM/$name"; then
@@ -317,11 +370,57 @@ compose_volume() {
     --filter "label=com.docker.compose.volume=$1" | head -n 1
 }
 
+# Compose file `name: jarvise`. -p pins the stop to that project so COMPOSE_PROJECT_NAME
+# cannot select another project (for example learningyard). The lookup uses the same
+# project label. A name glob is not used: it would match other projects' containers.
+HERMES_PROJECT="jarvise"
+
+# Stop hermes-ingest, then require every matching container (including one-offs) to be
+# stopped, or a successful lookup that lists none. Stop failure alone is not absence
+# and is not decisive. This script never starts the adapter and does not stop one-offs.
+# Failure aborts before any live file is replaced.
+confirm_hermes_ingest_stopped() {
+  local err ids="" id="" running="" saw=0
+  err="$(mktemp)" || die "could not record the hermes-ingest stop result"
+  HERMES_STOP_ERR="$err"
+  log "stopping hermes-ingest before digest restore; it stays stopped"
+  # Best effort only. The label lookup below decides.
+  "${COMPOSE[@]}" -p "$HERMES_PROJECT" --profile hermes stop hermes-ingest >/dev/null 2>"$err" || true
+  if ! ids="$(docker ps -a -q \
+    --filter "label=com.docker.compose.project=${HERMES_PROJECT}" \
+    --filter "label=com.docker.compose.service=hermes-ingest" 2>>"$err")"; then
+    rm -f "$err"
+    HERMES_STOP_ERR=""
+    die "hermes-ingest could not be confirmed stopped"
+  fi
+  rm -f "$err"
+  HERMES_STOP_ERR=""
+  while IFS= read -r id || [[ -n "$id" ]]; do
+    id="${id//$'\r'/}"
+    id="${id#"${id%%[![:space:]]*}"}"
+    id="${id%"${id##*[![:space:]]}"}"
+    [[ -n "$id" ]] || continue
+    saw=1
+    if ! running="$(docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null)"; then
+      die "hermes-ingest could not be confirmed stopped"
+    fi
+    running="$(printf '%s' "$running" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+    if [[ "$running" != "false" ]]; then
+      die "hermes-ingest could not be confirmed stopped; stop or remove container ${id} (including a one-off) and retry"
+    fi
+  done <<< "$ids"
+  if [[ "$saw" -eq 0 ]]; then
+    log "hermes-ingest is absent; digest restore continues and does not start it"
+  fi
+  HERMES_INGEST_HELD=1
+}
+
 log "verifying checksums in $FROM"
+resolve_manifest_optionals
 require_requested_archives
 if ! ( cd "$FROM" && sha256sum --strict -c SHA256SUMS ); then
   # --verify with no component flags keeps sha256sum's own failure status.
-  if [[ $((DO_SQLITE + DO_QDRANT + DO_REDIS + DO_OPENCLAW)) -eq 0 ]]; then
+  if [[ $((DO_SQLITE + DO_QDRANT + DO_REDIS + DO_HERMES + DO_OPENCLAW + DO_TACTICS)) -eq 0 ]]; then
     exit 1
   fi
   die "checksum verification failed in $FROM"
@@ -344,7 +443,7 @@ if [[ -f "$FROM/qdrant.tgz" ]]; then
   log "qdrant archive entries: $(tar tzf "$FROM/qdrant.tgz" | wc -l)"
 fi
 cat "$FROM/MANIFEST" 2>/dev/null || true
-[[ "$VERIFY" -eq 1 && $((DO_SQLITE+DO_QDRANT+DO_REDIS+DO_OPENCLAW)) -eq 0 ]] && { log "verify only — done"; exit 0; }
+[[ "$VERIFY" -eq 1 && $((DO_SQLITE+DO_QDRANT+DO_REDIS+DO_HERMES+DO_OPENCLAW+DO_TACTICS)) -eq 0 ]] && { log "verify only — done"; exit 0; }
 
 SAFETY=$((DO_SQLITE+DO_REDIS))
 if [[ "$SAFETY" -gt 0 ]] && live_trading_on; then
@@ -372,6 +471,10 @@ if [[ "$SAFETY" -gt 0 ]]; then
   log "stopping writers (${WRITERS[*]}) until the kill switch is engaged"
   WRITERS_STOPPED=1  # set first: a stop that fails halfway may still have stopped some
   "${COMPOSE[@]}" stop "${WRITERS[@]}" >/dev/null
+fi
+if [[ "$DO_HERMES" -eq 1 ]]; then
+  # Before any live file is replaced. Never starts hermes-ingest.
+  confirm_hermes_ingest_stopped
 fi
 
 if [[ "$DO_SQLITE" -eq 1 ]]; then
@@ -404,11 +507,19 @@ if [[ "$DO_QDRANT" -eq 1 ]]; then
   "${COMPOSE[@]}" start qdrant >/dev/null
 fi
 
+if [[ "$DO_HERMES" -eq 1 ]]; then
+  log "restoring hermes digests and adapter state (no gateway secrets)"
+  tar xzf "$FROM/hermes-digests.tgz" -C "$ROOT"
+fi
+
 if [[ "$DO_OPENCLAW" -eq 1 ]]; then
-  log "restoring openclaw notes"
-  "${COMPOSE[@]}" stop openclaw >/dev/null
+  log "restoring legacy openclaw files only; not starting a container"
   tar xzf "$FROM/openclaw.tgz" -C "$ROOT"
-  "${COMPOSE[@]}" start openclaw >/dev/null
+fi
+
+if [[ "$DO_TACTICS" -eq 1 ]]; then
+  log "restoring tactic exports (files only); not starting a container"
+  tar xzf "$FROM/tactics.tgz" -C "$ROOT"
 fi
 
 if [[ "$SAFETY" -gt 0 ]]; then

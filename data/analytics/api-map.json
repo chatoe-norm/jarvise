@@ -81,7 +81,7 @@
       "name": "Binance Web3 public (Skills Hub read-only)",
       "role": "Agent research context: token search/meta/dynamic, token security audit, market rank / social hype / smart-money inflow, Ondo tokenized US stocks, Binance Academy. No order placement.",
       "status": "agent_research_only",
-      "skill": "plugins/jarvise-openclaw/skills/jarvise-binance-intel/SKILL.md",
+      "skill": "docs/archive/openclaw/plugins/jarvise-openclaw/skills/jarvise-binance-intel/SKILL.md",
       "base_urls": ["https://web3.binance.com", "https://www.binance.com"],
       "auth": "none",
       "docs": [

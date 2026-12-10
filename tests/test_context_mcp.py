@@ -19,6 +19,7 @@ from starlette.testclient import TestClient
 
 from jarvise.context_snapshot import write_context_snapshot
 from jarvise_context_mcp.constants import (
+    DEFAULT_DIGEST_DIR,
     DOCTRINE_ENV,
     MAX_CHARS,
     MAX_DIGEST_BYTES,
@@ -30,11 +31,19 @@ from jarvise_context_mcp.constants import (
 )
 from jarvise_context_mcp.guard import RateLimiter, audit, compact
 from jarvise_context_mcp.queries import ContextTools
-from jarvise_context_mcp.server import BearerGate, build_app, build_mcp, doctrine_enabled
+from jarvise_context_mcp.server import BearerGate, build_app, build_mcp, build_tools, doctrine_enabled
 from jarvise_context_mcp.snapshot_store import SnapshotStore
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "src" / "jarvise_context_mcp"
+
+
+def test_build_tools_defaults_to_the_hermes_publish_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    """recent_digests reads the directory hermes-ingest publishes."""
+    monkeypatch.delenv("JARVISE_CONTEXT_DIGEST_DIR", raising=False)
+    tools = build_tools()
+    assert DEFAULT_DIGEST_DIR == "/data/hermes/digests"
+    assert tools.digest_dir == Path(DEFAULT_DIGEST_DIR)
 
 
 def _seed(tmp_path: Path, *, age_ms: int = 0, row_age_ms: int = 0) -> Path:

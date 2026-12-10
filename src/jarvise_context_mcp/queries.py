@@ -531,7 +531,12 @@ class ContextTools:
         )
 
     def _digest_files(self) -> list[Path]:
-        """Newest regular ``*.md`` files only. Symlinks and other types are skipped."""
+        """Newest regular ``*.md`` files in the Hermes publish directory.
+
+        That directory is ``data/hermes/digests`` (container path
+        ``/data/hermes/digests``), the same tree ``hermes-ingest`` writes.
+        Symlinks and other non-regular files are skipped.
+        """
         if not self.digest_dir.is_dir():
             return []
         ranked: list[tuple[int, str, Path]] = []

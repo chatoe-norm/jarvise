@@ -6,7 +6,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
-PLUGIN = ROOT / "plugins" / "jarvise-openclaw"
+ARCHIVE = ROOT / "docs" / "archive" / "openclaw"
+PLUGIN = ARCHIVE / "plugins" / "jarvise-openclaw"
 SKILLS = (
     "jarvise-paper-research",
     "jarvise-doctrine-rag",
@@ -58,7 +59,7 @@ def test_binance_intel_urls_are_allowlisted_reads() -> None:
 def test_cursor_binance_intel_points_at_canonical_skill() -> None:
     text = (ROOT / ".cursor" / "skills" / "jarvise-binance-intel" / "SKILL.md").read_text(encoding="utf-8")
     assert re.match(r"^---\nname: jarvise-binance-intel\n", text)
-    assert "plugins/jarvise-openclaw/skills/jarvise-binance-intel/SKILL.md" in text
+    assert "docs/archive/openclaw/plugins/jarvise-openclaw/skills/jarvise-binance-intel/SKILL.md" in text
 
 
 def test_news_ingest_skill_stays_out_of_doctrine_and_orders() -> None:
@@ -66,7 +67,7 @@ def test_news_ingest_skill_stays_out_of_doctrine_and_orders() -> None:
     assert "/home/node/.openclaw/exports/" in text
     assert "jarvise_doctrine" in text
     assert "do not place orders" in text.lower()
-    watch = (ROOT / "config" / "openclaw" / "ingest" / "WATCHLIST.md").read_text(encoding="utf-8")
+    watch = (ARCHIVE / "config" / "openclaw" / "ingest" / "WATCHLIST.md").read_text(encoding="utf-8")
     for name in (
         "NVIDIA",
         "Samsung Electronics",
@@ -77,23 +78,13 @@ def test_news_ingest_skill_stays_out_of_doctrine_and_orders() -> None:
         "Satoshi Nakamoto",
     ):
         assert name in watch
-    workflow = json.loads(
-        (ROOT / "infra" / "n8n" / "workflows" / "jarvise-news-ingest.json").read_text(encoding="utf-8")
-    )
-    assert workflow["active"] is False
-    raw = json.dumps(workflow)
-    hook = next(node for node in workflow["nodes"] if node["name"] == "POST OpenClaw ingest hook")
-    body = json.loads(hook["parameters"]["jsonBody"])
-    assert hook["parameters"]["url"] == "http://openclaw:18789/hooks/agent"
-    assert body["agentId"] == "ingest"
-    assert body["deliver"] is False
-    assert "0 7,19 * * *" in raw
-    assert "__OPENCLAW_HOOK_TOKEN__" in raw
-    assert "jarvise.db" not in raw
+    assert not (ROOT / "infra" / "n8n" / "workflows" / "jarvise-news-ingest.json").exists()
 
 
 def test_openclaw_example_loads_jarvise_skills() -> None:
-    example = json.loads((ROOT / "config" / "openclaw" / "openclaw.json.example").read_text(encoding="utf-8"))
+    example = json.loads(
+        (ARCHIVE / "config" / "openclaw" / "openclaw.json.example").read_text(encoding="utf-8")
+    )
     assert "/plugins/jarvise-openclaw/skills" in example["skills"]["load"]["extraDirs"]
     assert "_jarvise" not in example
     assert "plugins" not in example

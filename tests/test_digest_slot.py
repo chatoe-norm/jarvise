@@ -18,6 +18,7 @@ BANGKOK = ZoneInfo("Asia/Bangkok")
 PUBLIC = {
     "ok",
     "slot",
+    "slot_label",
     "file",
     "producer",
     "exists",
@@ -115,10 +116,11 @@ def test_slot_math(tmp_path: Path, at: datetime, filename: str, fire: bool, reas
     assert body["fire"] is fire
     assert body["reason"] == reason
     assert body["exists"] is False
-    assert body["producer"] == "openclaw"
+    assert body["producer"] == "hermes"
     day = filename[:10]
     hour = "07" if filename.endswith("-00.md") else "19"
     assert body["slot"] == f"{day}T{hour}:00:00+07:00"
+    assert body["slot_label"] == f"{day}T{hour}"
     key = f"jarvise:digest-backfill:{filename}"
     if fire:
         assert list(redis.store) == [key]
@@ -151,8 +153,24 @@ def test_zero_byte_file_counts_as_present(tmp_path: Path) -> None:
     assert body["reason"] == "digest_present"
 
 
-@pytest.mark.parametrize("raw", ["hermes", "HERMES", "nope"])
-def test_non_openclaw_producer_is_noop(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, raw: str) -> None:
+@pytest.mark.parametrize("raw", ["hermes", "HERMES", ""])
+def test_hermes_producer_can_fire(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, raw: str) -> None:
+    monkeypatch.setenv("JARVISE_DIGEST_PRODUCER", raw)
+    body = evaluate_digest_slot(
+        now=bkk(2026, 12, 9, 7, 20),
+        directory=tmp_path,
+        redis_client=FakeRedis(),
+    )
+    _assert_public(body, tmp_path)
+    assert body["fire"] is True
+    assert body["reason"] == "claimed"
+    assert body["producer"] == "hermes"
+    assert body["slot_label"] == "2026-12-09T07"
+    assert body["file"] == "2026-12-09-00.md"
+
+
+@pytest.mark.parametrize("raw", ["openclaw", "OPENCLAW", "nope", "pilot"])
+def test_non_hermes_producer_is_noop(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, raw: str) -> None:
     monkeypatch.setenv("JARVISE_DIGEST_PRODUCER", raw)
     body = evaluate_digest_slot(
         now=bkk(2026, 12, 9, 7, 20),
@@ -161,8 +179,9 @@ def test_non_openclaw_producer_is_noop(monkeypatch: pytest.MonkeyPatch, tmp_path
     )
     _assert_public(body, tmp_path)
     assert body["fire"] is False
-    assert body["reason"] == "producer_not_openclaw"
-    assert body["producer"] == ("hermes" if raw.strip().lower() == "hermes" else "unknown")
+    assert body["reason"] == "producer_not_hermes"
+    assert body["producer"] == "unknown"
+    assert body["slot_label"] == "2026-12-09T07"
 
 
 def test_recent_md_suppresses_fire(tmp_path: Path) -> None:
@@ -270,6 +289,7 @@ def test_route_is_registered_and_hides_secrets(monkeypatch: pytest.MonkeyPatch, 
     _assert_public(body, digest)
     assert body["fire"] is True
     assert body["file"] == "2026-12-09-00.md"
+    assert body["slot_label"] == "2026-12-09T07"
     assert body["reason"] == "claimed"
     assert body["at_ms"] == int(frozen.timestamp() * 1000)
     assert token not in raw
@@ -299,6 +319,32 @@ def test_outside_window_does_not_claim(tmp_path: Path) -> None:
     assert body["reason"] == "outside_window"
     assert body["fire"] is False
     assert body["file"] == "2026-12-09-00.md"
+
+
+def test_missing_digest_dir_is_absent_not_an_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from jarvise.ops_watch import digest_status
+    from jarvise_context.news_sources import default_digest_dir, parse_digest_items_from_dir, read_digests
+    from jarvise_paper.shadow_veto import digest_dir, newest_digest
+
+    missing = tmp_path / "no-such-digests"
+    body = evaluate_digest_slot(
+        now=bkk(2026, 12, 9, 7, 20),
+        directory=missing,
+        redis_client=FakeRedis(),
+    )
+    assert body["fire"] is True
+    assert body["exists"] is False
+    assert body["reason"] == "claimed"
+    status = digest_status(missing, now_s=1_700_000_000.0)
+    assert status["digest_stale"] is True
+    assert status["digest_newest"] is None
+    assert read_digests(missing) == ([], "ยังไม่มีไดเจสต์")
+    assert parse_digest_items_from_dir(missing) == []
+    assert newest_digest(missing, as_of_ms=1_700_000_000_000) == (None, None, "")
+    monkeypatch.delenv("JARVISE_NEWS_DIGEST_DIR", raising=False)
+    monkeypatch.delenv("JARVISE_SHADOW_DIGEST_DIR", raising=False)
+    assert default_digest_dir() == Path("data/hermes/digests")
+    assert digest_dir() == Path("data/hermes/digests")
 
 
 def test_digest_landing_during_claim_does_not_fire(tmp_path: Path) -> None:

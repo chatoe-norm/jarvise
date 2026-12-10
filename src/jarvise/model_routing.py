@@ -1,4 +1,4 @@
-"""OpenRouter Multi-Tier Model Routing Matrix for Jarvise and OpenClaw agents."""
+"""OpenRouter model-routing matrix. The archived OpenClaw file is history only."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_CONFIG_PATH = Path("config/openclaw/openclaw.json")
+DEFAULT_CONFIG_PATH = Path("docs/archive/openclaw/config/openclaw/openclaw.json")
 
 
 @dataclass(frozen=True)
@@ -38,7 +38,7 @@ DEFAULT_AGENT_MATRIX: dict[str, AgentModelConfig] = {
         primary_model="anthropic/claude-sonnet-5",
         fallback_models=["anthropic/claude-sonnet-4.6", "anthropic/claude-opus-5.5"],
         temperature=0.0,
-        core_task="ยังไม่เชื่อมต่อ ตารางนี้ไม่ใช่ทีม OpenClaw",
+        core_task="ยังไม่เชื่อมต่อ ตารางนี้ไม่ได้ถูกเรียกใช้",
     ),
     "HEARTBEAT_INGEST": AgentModelConfig(
         role="HEARTBEAT_INGEST",
@@ -49,7 +49,7 @@ DEFAULT_AGENT_MATRIX: dict[str, AgentModelConfig] = {
         primary_model="deepseek/deepseek-v4.1-flash",
         fallback_models=["minimax/minimax-m3", "google/gemini-3.8-flash"],
         temperature=0.1,
-        core_task="ยังไม่เชื่อมต่อ ตารางนี้ไม่ใช่ทีม OpenClaw",
+        core_task="ยังไม่เชื่อมต่อ ตารางนี้ไม่ได้ถูกเรียกใช้",
     ),
     "QUANT_ANALYZER": AgentModelConfig(
         role="QUANT_ANALYZER",
@@ -60,7 +60,7 @@ DEFAULT_AGENT_MATRIX: dict[str, AgentModelConfig] = {
         primary_model="deepseek/deepseek-v4-pro",
         fallback_models=["openai/gpt-5.6-luna", "anthropic/claude-sonnet-5"],
         temperature=0.0,
-        core_task="ยังไม่เชื่อมต่อ ตารางนี้ไม่ใช่ทีม OpenClaw",
+        core_task="ยังไม่เชื่อมต่อ ตารางนี้ไม่ได้ถูกเรียกใช้",
     ),
     "CONTEXT_DIGEST": AgentModelConfig(
         role="CONTEXT_DIGEST",
@@ -71,7 +71,7 @@ DEFAULT_AGENT_MATRIX: dict[str, AgentModelConfig] = {
         primary_model="google/gemini-3.8-flash",
         fallback_models=["z-ai/glm-5.3-flash", "deepseek/deepseek-v4.1-flash"],
         temperature=0.3,
-        core_task="ยังไม่เชื่อมต่อ ตารางนี้ไม่ใช่ทีม OpenClaw",
+        core_task="ยังไม่เชื่อมต่อ ตารางนี้ไม่ได้ถูกเรียกใช้",
     ),
     "PAPER_SANDBOX": AgentModelConfig(
         role="PAPER_SANDBOX",
@@ -82,13 +82,13 @@ DEFAULT_AGENT_MATRIX: dict[str, AgentModelConfig] = {
         primary_model="nvidia/nemotron-3-ultra-550b-a55b:free",
         fallback_models=["nvidia/nemotron-3-super:free", "google/gemini-3.8-flash"],
         temperature=0.1,
-        core_task="ยังไม่เชื่อมต่อ ตารางนี้ไม่ใช่ทีม OpenClaw",
+        core_task="ยังไม่เชื่อมต่อ ตารางนี้ไม่ได้ถูกเรียกใช้",
     ),
 }
 
 
 def load_model_routing_matrix(config_path: Path | None = None) -> dict[str, Any]:
-    """Loads agent model routing from openclaw.json or falls back to defaults."""
+    """Load the routing matrix from the archived config, or the in-code defaults."""
     path = config_path or DEFAULT_CONFIG_PATH
     if path.is_file():
         try:

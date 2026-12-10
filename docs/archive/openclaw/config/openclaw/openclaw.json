@@ -44,7 +44,7 @@
           ]
         },
         "temperature": 0.0,
-        "description": "ยังไม่เชื่อมต่อ ตารางนี้ไม่ใช่ทีม OpenClaw"
+        "description": "ยังไม่เชื่อมต่อ ตารางนี้ไม่ได้ถูกเรียกใช้"
       },
       "heartbeat_ingest": {
         "identity": {
@@ -60,7 +60,7 @@
           ]
         },
         "temperature": 0.1,
-        "description": "ยังไม่เชื่อมต่อ ตารางนี้ไม่ใช่ทีม OpenClaw"
+        "description": "ยังไม่เชื่อมต่อ ตารางนี้ไม่ได้ถูกเรียกใช้"
       },
       "quant_analyzer": {
         "identity": {
@@ -76,7 +76,7 @@
           ]
         },
         "temperature": 0.0,
-        "description": "ยังไม่เชื่อมต่อ ตารางนี้ไม่ใช่ทีม OpenClaw"
+        "description": "ยังไม่เชื่อมต่อ ตารางนี้ไม่ได้ถูกเรียกใช้"
       },
       "context_digest": {
         "identity": {
@@ -92,7 +92,7 @@
           ]
         },
         "temperature": 0.3,
-        "description": "ยังไม่เชื่อมต่อ ตารางนี้ไม่ใช่ทีม OpenClaw"
+        "description": "ยังไม่เชื่อมต่อ ตารางนี้ไม่ได้ถูกเรียกใช้"
       },
       "paper_sandbox": {
         "identity": {
@@ -108,7 +108,7 @@
           ]
         },
         "temperature": 0.1,
-        "description": "ยังไม่เชื่อมต่อ ตารางนี้ไม่ใช่ทีม OpenClaw"
+        "description": "ยังไม่เชื่อมต่อ ตารางนี้ไม่ได้ถูกเรียกใช้"
       }
     }
   },

@@ -2,7 +2,7 @@
 
 **Purpose:** single source of truth against context drift. Read this before proposing or writing any code.
 **Generated:** 2026-09-25; **status refreshed:** 2026-10-17 (handoff sync; table rows below dated 2026-10-07 unless noted — see §6 for PRs #138–#178; latest handoff `docs/handoff/2026-10-17-cursor-claude-handoff.md`).
-**Snapshot:** MVP ladder **P0–P4-C (gated)** + paper excellence **Tier 0–2** on `main`. Runtime cut over to Hostinger KVM **`1811101`** (Tailscale `100.89.171.36`). Live kill-switch flatten ([PR #111](https://github.com/chatoe-norm/jarvise/pull/111)) **dormant** while `JARVISE_LIVE_TRADING=false`. Opt-in `paper_liquid` ([PR #112](https://github.com/chatoe-norm/jarvise/pull/112)); VPS ingest BTC/ETH/SOL/BNB. OpenClaw **repo + host** pin `2026.9.8` ([PR #114](https://github.com/chatoe-norm/jarvise/pull/114); host env bumped 2026-10-07). Docs cutover SoT ([PR #115](https://github.com/chatoe-norm/jarvise/pull/115)) Deploy green on `srv1811101`. **Coverage:** intelligence + paper autotrade + Approve→live *door* — **not** P5. **Doctrine MVP:** still waiting on ~10+ closed `auto_*`. **Next:** sample paper EV → optional checklist live smoke → stabilize P4-C → only then P5.
+**Snapshot:** MVP ladder **P0–P4-C (gated)** + paper excellence **Tier 0–2** on `main`. Runtime cut over to Hostinger KVM **`1811101`** (Tailscale `100.89.171.36`). Live kill-switch flatten ([PR #111](https://github.com/chatoe-norm/jarvise/pull/111)) **dormant** while `JARVISE_LIVE_TRADING=false`. Opt-in `paper_liquid` ([PR #112](https://github.com/chatoe-norm/jarvise/pull/112)); VPS ingest BTC/ETH/SOL/BNB. **2026-12-10:** OpenClaw is retired. Hermes (profile `hermes`) is the news-digest producer; canonical files are `data/hermes/digests`. Docs cutover SoT ([PR #115](https://github.com/chatoe-norm/jarvise/pull/115)) Deploy green on `srv1811101`. **Coverage:** intelligence + paper autotrade + Approve→live *door* — **not** P5. **Doctrine MVP:** still waiting on ~10+ closed `auto_*`. **Next:** sample paper EV → optional checklist live smoke → stabilize P4-C → only then P5.
 **Maintenance rule:** update §3 (status) and §5 (next steps) whenever a roadmap phase or PR lands. Doctrine/preference changes go to `AGENTS.md` first, then here.
 
 ### Status at a glance (2026-10-07)
@@ -21,11 +21,12 @@
 | Next | Prove auto-decide EV via closed `auto_*`; optional checklist live enable; stabilize before P5. Host reboot still pending owner OK (`REBOOT_REQUIRED` after 2026-10-07 apt). |
 | Paper EV sampling | **2026-10-17 (live audit):** closed `auto_claude` **n=10** (gate ~8 reached), EV **−0.65**/trade, win rate 20%; soft EV gate **blocking** auto-decide as designed. Ledger 18 closed, equity $9,986.59. Floors/formula unchanged. Cap on VPS **4** (repo default 2). Live stays false. Replay stop leak fixed (replay-only); the corrected pre-registered grid still fails (MTF on × trail OOS EV −0.625 < 0); the IS entry-gate audit found no gate that improves total PnL, so the analyzer is unchanged. Exit study (#181): regime exit and 1R-only trail failed the pre-registered BTC/ETH cell and the SOL/BNB confirmation (IS EV < 0); the study is closed, production exits unchanged. Daily long-only study (#182, owner research unlock 2026-10-17): trend_long and donchian_long on 1d failed the pre-registered three-window rule (each positive in one window only); the study is closed, production analyze_snapshot unchanged. Historical data before 2026-10-17 is spent for this question; further signal tests need forward data. |
 | Universe (VPS, 2026-10-17) | Ingest health covers **7** symbols (BTC/ETH/SOL/BNB + ADA/DOGE/XRP added via Ops Universe) under `paper_liquid`. Owner to confirm intended. |
-| Open ops (2026-10-17) | Exchange `/api/exchange` → `error: auth` (Binance rejects the read key; likely IP whitelist still on the old host, needs `76.13.218.48`). News headlines fixed in #178 (GDELT + Google News fallback, n8n `jrvsNewsReact0749` 07:30/19:30 ICT). OpenClaw `ingest` digest still stale since 2026-10-14 (not investigated). Dependabot #169–#175 unmerged (#170 zod 4 is major). |
+| Open ops (2026-10-17) | Exchange `/api/exchange` → `error: auth` (Binance rejects the read key; likely IP whitelist still on the old host, needs `76.13.218.48`). News headlines fixed in #178 (GDELT + Google News fallback, n8n `jrvsNewsReact0749` 07:30/19:30 ICT). Dependabot #169–#175 unmerged (#170 zod 4 is major). |
+| Digest (2026-12-10) | OpenClaw retired. Hermes writes `data/hermes/digests`. Jobs reads that dir at `/digests`. n8n `jrvsHermesIngest0719` / `jrvsHermesBackfill0720` ship inactive. Historical OpenClaw digest files are not copied by code. |
 | Risk | Per-order + portfolio book caps (open/gross/symbol/bucket) + market safety; timeout → FLAT (paper). |
 | Obs | `GET /metrics` (web + jobs); compose profile `obs` optional on VPS (Prometheus `:9090` + Grafana `:3000`, Tailscale-bound, 256m). |
 | P4-C | Implemented: Approve → caps → `jarvise_trade` MARKET POST → `live_orders`; no paper mirror when live. |
-| OpenClaw | Repo + VPS `OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:2026.9.8` (healthy; Control UI `:18789`). Compose defaults **3g / 2.0 CPU / `NODE_OPTIONS=2048`**, `stop_grace_period: 90s`. Small team `chief`+researcher/writer/reviewer (paper-only). |
+| OpenClaw | **Retired 2026-12-10.** Not in compose. History under `docs/archive/openclaw/`. Host `data/openclaw` is not deleted by deploy. |
 | Host | KVM `1811101` / Tailscale `100.89.171.36` / runner `srv1811101`. Ubuntu 24.04 apt upgraded 2026-10-07 (Docker **29.8.2** / Compose **v5.6.0**). Co-tenant LearningYard. Former `1269762` = T4Trip only (Jarvise fully wiped). |
 | VPS | healthz `{"ok":true,"paper_only":true}` (checked 2026-10-07). Last **green** Deploy: `#115` on `srv1811101`. Live flag stays false. |
 | Since 2026-10-07 (#138–#165) | Profit lock + two-stage breakeven & outcome memory (#138/#144); dashboard UI/UX + mobile PWA (#145/#147/#148); OpenClaw guardrails/skills (#146); dynamic Altseason + de-duplicated F&G modal (#162/#163); tactical post-mortem generator + recursive RAG sync (#164); multi-tier OpenRouter model routing + semi-dynamic Market Context PWA (#165). OpenClaw compose defaults now **4g / 2.0 CPU / `NODE_OPTIONS=3072`**. Details: `docs/handoff/2026-10-17-claude-handoff.md`. |
@@ -180,11 +181,11 @@ Per doctrine these are **context that lowers/raises confidence or vetoes**, neve
 
 **Background plane / infra**
 - `src/jarvise/jobs.py`: `GET /healthz`, `GET /metrics`, `POST /jobs/ingest` (1h + paper TF + HTF), `POST /jobs/rag-refresh`, `POST /jobs/paper-run`, `POST /jobs/paper-expire`, `POST /jobs/paper-pending-digest`, `POST /jobs/ingest-health`, `POST /jobs/paper-auto-decide`, `POST /jobs/risk-monitor`, `POST /jobs/live-reconcile`; kill-switch → HTTP 409; optional `X-Jarvise-Token`; single-flight locks.
-- `docker-compose.yml` (+ `.prod.yml` Tailscale binding): Redis, Qdrant, n8n, OpenClaw (OpenRouter `openrouter/auto`, paper-only), worker/jobs, web; optional `--profile obs`.
+- `docker-compose.yml` (+ `.prod.yml` Tailscale binding): Redis, Qdrant, n8n, worker/jobs, web; Hermes under `--profile hermes`; optional `--profile obs`.
 - CI: `.github/workflows/ci.yml` (pytest on `ubuntu-latest`, PRs + main) → `deploy.yml` (self-hosted runner `srv1811101`, label `jarvise`, runs `/opt/jarvise/infra/deploy/vps-deploy.sh` on green main).
-- OpenClaw plugin `plugins/jarvise-openclaw/` (skills: binance-intel, doctrine-rag, paper-research) → notes drop-folder → RAG `kind=openclaw`.
+- Archived skills `docs/archive/openclaw/plugins/jarvise-openclaw/` (binance-intel, doctrine-rag, paper-research). Tactic notes still drop in `data/openclaw/exports` → RAG `kind=openclaw`. News digests are Hermes.
 
-**Agent surface**: Cursor skills `.cursor/skills/jarvise-notebook`, `.cursor/skills/jarvise-binance-intel`, `.cursor/skills/jarvise-eterna`, `.cursor/skills/jarvise-ux-ui`; MCP example `mcp/jarvise-mcp.json.example` (Gemini Notebook, optional TradingView research MCP, OpenClaw with execution tools disabled); `scripts/ask-repo.ts` (secondary).
+**Agent surface**: Cursor skills `.cursor/skills/jarvise-notebook`, `.cursor/skills/jarvise-binance-intel`, `.cursor/skills/jarvise-eterna`, `.cursor/skills/jarvise-ux-ui`; MCP example `mcp/jarvise-mcp.json.example` (Gemini Notebook, optional TradingView research MCP); `scripts/ask-repo.ts` (secondary).
 
 **Verification snapshot (2026-10-03):** local pytest ~**380** passed at Tier 2 implement; [PR #83](https://github.com/chatoe-norm/jarvise/pull/83) merged; VPS Deploy green with healthz `{"ok":true,"paper_only":true}`. Operational DB is on the VPS.
 
@@ -275,11 +276,11 @@ jarvise/
 │           └── 2026-09-23-p4-manual-approval-paper-slice.md  # Tasks 1–5 all complete on branch
 ├── infra/
 │   ├── deploy/vps-deploy.sh          # force-checkout main + compose up --build
-│   ├── docker/                       # Dockerfile.web, Dockerfile.worker, entrypoints, OpenClaw seed
+│   ├── docker/                       # Dockerfile.web, Dockerfile.worker, Hermes images, entrypoints
 │   ├── observability/                # prometheus.yml + Grafana provisioning (profile obs)
 │   └── n8n/                          # host helpers + workflows (ingest, rag, paper-run/expire, …)
-├── mcp/jarvise-mcp.json.example      # Cursor MCP: notebook, TradingView research, OpenClaw (exec tools off)
-├── plugins/jarvise-openclaw/         # OpenClaw skills pack (binance-intel, doctrine-rag, paper-research)
+├── mcp/jarvise-mcp.json.example      # Cursor MCP: notebook, TradingView research
+├── docs/archive/openclaw/            # Retired OpenClaw plugin, config, and seed scripts (not deployed)
 ├── scripts/
 │   ├── ask-repo.ts                   # Cursor SDK repo Q&A (secondary)
 │   ├── export_notebook_sources.py    # NotebookLM → data/analytics/sources

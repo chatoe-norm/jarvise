@@ -1,4 +1,4 @@
-"""n8n workflows that wake an OpenClaw agent must wait for that run."""
+"""n8n workflow contracts. Hermes digest workflows stay inactive and carry placeholders only."""
 
 import json
 import os
@@ -27,44 +27,22 @@ def _networks(block: str) -> set[str]:
     return {part.strip() for part in match.group(1).split(",") if part.strip()}
 
 
-def test_openclaw_network_excludes_redis_jobs_web() -> None:
+def test_compose_has_no_openclaw_service_or_network() -> None:
     text = COMPOSE.read_text(encoding="utf-8")
-    openclaw = _networks(_service_block(text, "openclaw"))
-    assert openclaw == {"openclaw_net"}
-    for isolated in ("redis", "jobs", "web"):
-        assert "openclaw_net" not in _networks(_service_block(text, isolated))
-        assert openclaw.isdisjoint(_networks(_service_block(text, isolated)))
-    for shared in ("n8n", "qdrant"):
-        nets = _networks(_service_block(text, shared))
-        assert "openclaw_net" in nets
-        assert "jarvise_net" in nets
-    block = _service_block(text, "openclaw")
-    assert "mem_limit: 4g" in block
-    assert "cpus: 2.0" in block
-    assert "NODE_OPTIONS=--max-old-space-size=3072" in block
-    assert "stop_grace_period: 90s" in block
-    assert "REDIS_URL" not in block
+    assert re.search(r"^  openclaw:\n", text, re.M) is None
+    assert "openclaw_net" not in text
+    assert "OPENCLAW_" not in text
+    for name in ("redis", "jobs", "web", "n8n", "qdrant"):
+        assert "openclaw_net" not in _networks(_service_block(text, name))
+    jobs = _service_block(text, "jobs")
+    assert "./data/hermes/digests:/digests:ro" in jobs
+    assert "./data/hermes/digests:/app/data/hermes/digests:ro" in jobs
+    assert "JARVISE_NEWS_DIGEST_DIR=/digests" in jobs
+    assert "JARVISE_SHADOW_DIGEST_DIR=/digests" in jobs
+    assert "workspace-ingest" not in jobs
     prod = PROD.read_text(encoding="utf-8")
-    assert "${TAILSCALE_IP:?Set TAILSCALE_IP to the VPS Tailscale IPv4}:${OPENCLAW_PORT:-18789}:18789" in prod
-
-
-def test_openclaw_mcp_servers_exclude_redis() -> None:
-    """mcpServers must not launch a Redis MCP; compose openclaw has no REDIS_URL."""
-    cfg = json.loads((ROOT / "config" / "openclaw" / "openclaw.json").read_text(encoding="utf-8"))
-    servers = cfg.get("mcpServers") or {}
-    assert isinstance(servers, dict)
-    for name, entry in servers.items():
-        blob = " ".join(
-            [
-                str(name),
-                str((entry or {}).get("command") or ""),
-                *([str(a) for a in (entry or {}).get("args") or []]),
-            ]
-        ).lower()
-        assert "redis" not in blob, name
-        assert "redis_url" not in blob, name
-    block = _service_block(COMPOSE.read_text(encoding="utf-8"), "openclaw")
-    assert "REDIS_URL" not in block
+    assert "openclaw" not in prod.lower()
+    assert "OPENCLAW_" not in prod
 
 
 def test_jobs_workflows_send_token_placeholder() -> None:
@@ -221,35 +199,14 @@ def test_jobs_workflows_send_token_placeholder() -> None:
     assert "echo $JARVISE_JOBS_TOKEN" not in script
 
 
-def test_hook_agent_http_timeout_covers_timeout_seconds() -> None:
+def test_workflows_have_no_openclaw_hook() -> None:
     files = sorted(WORKFLOWS.glob("*.json"))
     assert files, "expected workflow JSON under infra/n8n/workflows"
-    checked = 0
     for path in files:
-        workflow = json.loads(path.read_text(encoding="utf-8"))
-        for node in workflow.get("nodes", []):
-            if node.get("type") != "n8n-nodes-base.httpRequest":
-                continue
-            params = node.get("parameters") or {}
-            url = params.get("url")
-            if not isinstance(url, str) or "/hooks/agent" not in url:
-                continue
-            body_raw = params.get("jsonBody")
-            if not isinstance(body_raw, str):
-                continue
-            try:
-                body = json.loads(body_raw)
-            except json.JSONDecodeError:
-                continue
-            if "timeoutSeconds" not in body:
-                continue
-            seconds = int(body["timeoutSeconds"])
-            timeout_ms = int(params["options"]["timeout"])
-            assert timeout_ms >= seconds * 1000, (
-                f"{path.name} node {node.get('name')}: timeout {timeout_ms} ms < timeoutSeconds {seconds}"
-            )
-            checked += 1
-    assert checked >= 1
+        raw = path.read_text(encoding="utf-8").lower()
+        assert "hooks/agent" not in raw, path.name
+        assert "openclaw" not in raw, path.name
+        assert "__openclaw_hook_token__" not in raw, path.name
 
 
 def test_shadow_veto_cron_follows_paper_run_slots() -> None:
@@ -271,16 +228,77 @@ def test_shadow_veto_cron_follows_paper_run_slots() -> None:
     assert 10 * 60 <= gap_s <= 30 * 60
 
 
-def test_news_backfill_workflow_is_inactive_and_placeholder_only() -> None:
-    path = WORKFLOWS / "jarvise-news-backfill.json"
+def _assert_small_retry(node: dict[str, object]) -> None:
+    assert node.get("retryOnFail") is True
+    tries = node.get("maxTries")
+    wait = node.get("waitBetweenTries")
+    assert isinstance(tries, int) and 1 <= tries <= 3
+    assert isinstance(wait, int) and 0 < wait <= 5000
+
+
+def _n8n_engine_tries(node: dict[str, object]) -> int:
+    """n8n 2.40 runs at least two attempts when retryOnFail is true."""
+    if node.get("retryOnFail") is True:
+        raw = node.get("maxTries")
+        assert isinstance(raw, int) and raw >= 1
+        return max(2, raw)
+    assert node.get("retryOnFail") is False
+    return 1
+
+
+def _assert_placeholder_only(raw: str) -> None:
+    assert "sk-" not in raw
+    assert "eyJ" not in raw
+    assert "ghp_" not in raw
+    assert re.search(r"\b[0-9a-fA-F]{32,}\b", raw) is None
+
+
+def test_hermes_ingest_workflow_is_inactive() -> None:
+    path = WORKFLOWS / "jarvise-hermes-ingest.json"
     raw = path.read_text(encoding="utf-8")
     workflow = json.loads(raw)
-    assert workflow["id"] == "jrvsNewsBackfill0720"
-    assert workflow["name"] == "Jarvise news ingest backfill"
+    assert workflow["id"] == "jrvsHermesIngest0719"
+    assert workflow["active"] is False
+    assert workflow["settings"]["timezone"] == "Asia/Bangkok"
+    assert not (WORKFLOWS / "jarvise-news-ingest.json").exists()
+    cron = next(
+        item["expression"]
+        for node in workflow["nodes"]
+        if node.get("type") == "n8n-nodes-base.scheduleTrigger"
+        for item in node["parameters"]["rule"]["interval"]
+        if item.get("field") == "cronExpression"
+    )
+    assert cron == "0 7,19 * * *"
+    assert raw.count("__JARVISE_HERMES_INGEST_TOKEN__") == 1
+    _assert_placeholder_only(raw)
+    post = next(node for node in workflow["nodes"] if node["name"] == "POST Hermes ingest")
+    assert post.get("retryOnFail") is False
+    assert "maxTries" not in post
+    assert "waitBetweenTries" not in post
+    assert _n8n_engine_tries(post) == 1
+    assert post["parameters"]["url"] == "http://hermes-ingest:8092/ingest"
+    timeout = post["parameters"]["options"]["timeout"]
+    assert timeout == 660000
+    gap_ms = 20 * 60 * 1000
+    # One attempt fits the 20 minute gap before backfill. The engine floor of
+    # two attempts (max(2, maxTries) when retryOnFail is true) does not.
+    assert timeout * _n8n_engine_tries(post) < gap_ms
+    assert timeout * max(2, 1) + 5000 >= gap_ms
+    assert "slot: $json.slot" in post["parameters"]["jsonBody"]
+    assert "maxTries is 1" not in str(post.get("notes"))
+
+
+def test_hermes_backfill_workflow_is_inactive_and_placeholder_only() -> None:
+    path = WORKFLOWS / "jarvise-hermes-backfill.json"
+    raw = path.read_text(encoding="utf-8")
+    workflow = json.loads(raw)
+    assert workflow["id"] == "jrvsHermesBackfill0720"
+    assert workflow["name"] == "Jarvise Hermes news backfill"
     assert workflow["active"] is False
     assert workflow["settings"]["timezone"] == "Asia/Bangkok"
     assert workflow["meta"]["jarvise"]["paper_only"] is True
     assert workflow["meta"]["jarvise"]["no_order_placement"] is True
+    assert not (WORKFLOWS / "jarvise-news-backfill.json").exists()
     cron = next(
         item["expression"]
         for node in workflow["nodes"]
@@ -290,18 +308,14 @@ def test_news_backfill_workflow_is_inactive_and_placeholder_only() -> None:
     )
     assert cron == "20 7,19 * * *"
     bearers = re.findall(r'Bearer\s+([^"\s]+)', raw)
-    assert bearers == ["__OPENCLAW_HOOK_TOKEN__"]
+    assert bearers == ["__JARVISE_HERMES_INGEST_TOKEN__"]
     assert raw.count("__JARVISE_JOBS_TOKEN__") == 1
-    assert raw.count("__OPENCLAW_HOOK_TOKEN__") == 1
-    assert "sk-" not in raw
-    assert "eyJ" not in raw
-    assert "ghp_" not in raw
-    assert re.search(r"\b[0-9a-fA-F]{32,}\b", raw) is None
-    assert "retryOnFail" not in raw
-    assert "maxTries" not in raw
-    assert "waitBetweenTries" not in raw
+    assert raw.count("__JARVISE_HERMES_INGEST_TOKEN__") == 1
+    _assert_placeholder_only(raw)
 
     check = next(node for node in workflow["nodes"] if node["name"] == "POST digest slot check")
+    assert check.get("retryOnFail") is False
+    assert "maxTries" not in check
     assert check["parameters"]["url"] == "http://jobs:8090/jobs/digest-slot-check"
     assert check["parameters"]["options"]["timeout"] == 30000
     headers = {item["name"]: item["value"] for item in check["parameters"]["headerParameters"]["parameters"]}
@@ -315,43 +329,81 @@ def test_news_backfill_workflow_is_inactive_and_placeholder_only() -> None:
     assert condition["operator"]["type"] == "boolean"
     assert condition["operator"]["operation"] == "true"
 
-    hook = next(node for node in workflow["nodes"] if node["name"] == "POST OpenClaw backfill hook")
-    assert "retryOnFail" not in hook
-    assert hook["parameters"]["url"] == "http://openclaw:18789/hooks/agent"
-    assert hook["parameters"]["options"]["timeout"] >= 600000
-    assert hook["parameters"]["options"]["timeout"] == 660000
+    hook = next(node for node in workflow["nodes"] if node["name"] == "POST Hermes ingest")
+    _assert_small_retry(hook)
+    assert hook["maxTries"] == 2
+    engine_tries = _n8n_engine_tries(hook)
+    assert engine_tries == max(2, hook["maxTries"])
+    assert _n8n_engine_tries({"retryOnFail": True, "maxTries": 1}) == 2
+    assert hook["parameters"]["url"] == "http://hermes-ingest:8092/ingest"
+    timeout = hook["parameters"]["options"]["timeout"]
+    wait = hook["waitBetweenTries"]
+    assert isinstance(wait, int)
+    assert timeout == 660000
+    # 07:20 backfill until the next primary at 19:00 is 11h40m.
+    next_primary_ms = (11 * 60 + 40) * 60 * 1000
+    assert timeout * engine_tries + wait < next_primary_ms
     body = hook["parameters"]["jsonBody"]
     assert isinstance(body, str) and body.startswith("=")
-    assert "Write /home/node/.openclaw/workspace-ingest/digests/' + $json.file" in body
-    assert "n8n news-ingest-backfill" in body
-    assert "timeoutSeconds: 600 }" in body
-    assert "agentId: 'ingest'" in body
-    assert "deliver: false" in body
-    assert "sessionMode: 'isolated'" in body
+    assert "slot: $json.slot_label" in body
 
     assert workflow["connections"]["07:20 and 19:20 ICT"]["main"][0][0]["node"] == "POST digest slot check"
     assert workflow["connections"]["POST digest slot check"]["main"][0][0]["node"] == "Fire if digest missing"
     outputs = workflow["connections"]["Fire if digest missing"]["main"]
-    assert outputs[0][0]["node"] == "POST OpenClaw backfill hook"
+    assert outputs[0][0]["node"] == "POST Hermes ingest"
     assert outputs[1] == []
-    parents = [
+    predecessors = [
         source
-        for source, spec in workflow["connections"].items()
-        for group in spec["main"]
-        for link in group
-        if link["node"] == "POST OpenClaw backfill hook"
+        for source, payload in workflow["connections"].items()
+        for outs in payload.get("main") or []
+        for link in outs or []
+        if link.get("node") == "POST Hermes ingest"
     ]
-    assert parents == ["Fire if digest missing"]
+    assert predecessors == ["Fire if digest missing"]
 
 
-def test_jobs_render_skips_news_backfill() -> None:
+def test_jobs_render_skips_hermes_digest_workflows() -> None:
     script = (ROOT / "infra" / "docker" / "render-n8n-jobs-workflows.sh").read_text(encoding="utf-8")
-    assert 'skip = {"jarvise-live-reconcile.json", "jarvise-news-backfill.json"}' in script
-    assert script.index("jarvise-news-backfill.json") < script.index('if "jobs:8090" not in raw')
+    assert "jarvise-hermes-backfill.json" in script
+    assert "jarvise-hermes-ingest.json" in script
+    assert "jarvise-news-backfill.json" not in script
+    assert "docker cp " not in script
+    assert "umask 077" in script
+    assert "mktemp -d" in script
+    assert "cat > /tmp/" not in script
+    assert script.index("jarvise-hermes-backfill.json") < script.index('if "jobs:8090" not in raw')
+    assert "trap " in script
+    assert "&& docker exec jarvise-n8n-1 n8n publish:workflow --id=" in script
+    assert not (ROOT / "infra" / "docker" / "render-n8n-news-backfill.sh").exists()
 
 
-def _run_backfill_render(tmp_path: Path, extra: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    script = ROOT / "infra" / "docker" / "render-n8n-news-backfill.sh"
+def test_jobs_render_import_trap_chains_publish(tmp_path: Path) -> None:
+    token = "J" * 24
+    script = ROOT / "infra" / "docker" / "render-n8n-jobs-workflows.sh"
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "TMPDIR": str(tmp_path),
+        "JARVISE_JOBS_TOKEN": token,
+    }
+    proc = subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env, check=False)
+    assert proc.returncode == 0, proc.stderr
+    combined = proc.stdout + proc.stderr
+    assert token not in combined
+    assert "docker cp " not in proc.stdout
+    assert "trap " in proc.stdout
+    assert 'rm -rf "$d"' in proc.stdout
+    assert "&& docker exec jarvise-n8n-1 n8n publish:workflow --id=" in proc.stdout
+    assert "After every import above exits 0:" in proc.stdout
+    rendered = tmp_path / "jarvise-n8n-jobs-rendered"
+    if rendered.is_dir():
+        for child in rendered.iterdir():
+            child.unlink()
+        rendered.rmdir()
+
+
+def _run_hermes_render(tmp_path: Path, extra: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    script = ROOT / "infra" / "docker" / "render-n8n-hermes-ingest.sh"
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(tmp_path),
@@ -361,14 +413,25 @@ def _run_backfill_render(tmp_path: Path, extra: dict[str, str]) -> subprocess.Co
     return subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env, check=False)
 
 
-def test_news_backfill_render_refuses_without_tokens(tmp_path: Path) -> None:
-    script = (ROOT / "infra" / "docker" / "render-n8n-news-backfill.sh").read_text(encoding="utf-8")
+def test_hermes_render_refuses_without_tokens(tmp_path: Path) -> None:
+    script = (ROOT / "infra" / "docker" / "render-n8n-hermes-ingest.sh").read_text(encoding="utf-8")
     assert "JARVISE_JOBS_TOKEN" in script
-    assert "data/openclaw/hook-token" in script
+    assert "JARVISE_HERMES_INGEST_TOKEN" in script
     assert "chmod 700" in script
     assert "0o600" in script
+    assert "docker cp " not in script
+    assert "docker exec -i jarvise-n8n-1" in script
+    assert "umask 077" in script
+    assert "mktemp -d" in script
+    assert "trap " in script
+    assert 'rm -rf \\"\\$d\\"' in script
+    assert "exits 0" in script
+    assert "cat > /tmp/" not in script
+    assert "/tmp/${name}" not in script
+    assert "does not activate" in script
     assert 'echo "$JARVISE_JOBS_TOKEN"' not in script
     assert "echo $JARVISE_JOBS_TOKEN" not in script
+    assert 'echo "$JARVISE_HERMES_INGEST_TOKEN"' not in script
     for line in script.splitlines():
         stripped = line.strip()
         if stripped.startswith("#") or stripped.startswith("echo "):
@@ -376,65 +439,63 @@ def test_news_backfill_render_refuses_without_tokens(tmp_path: Path) -> None:
         assert "docker " not in stripped
         assert "n8n " not in stripped
 
-    missing = _run_backfill_render(tmp_path, {})
+    missing = _run_hermes_render(tmp_path, {})
     assert missing.returncode != 0
     assert "unset" in missing.stderr
 
-    short = _run_backfill_render(tmp_path, {"JARVISE_JOBS_TOKEN": "short"})
+    short = _run_hermes_render(
+        tmp_path, {"JARVISE_HERMES_INGEST_TOKEN": "short", "JARVISE_JOBS_TOKEN": "j" * 16}
+    )
     assert short.returncode != 0
     assert "too short" in short.stderr
 
-    placeholder = _run_backfill_render(tmp_path, {"JARVISE_JOBS_TOKEN": "__JARVISE_JOBS_TOKEN__"})
+    placeholder = _run_hermes_render(
+        tmp_path,
+        {
+            "JARVISE_HERMES_INGEST_TOKEN": "__JARVISE_HERMES_INGEST_TOKEN__",
+            "JARVISE_JOBS_TOKEN": "j" * 16,
+        },
+    )
     assert placeholder.returncode != 0
     assert "placeholder" in placeholder.stderr
 
-    absent = _run_backfill_render(
-        tmp_path,
-        {"JARVISE_JOBS_TOKEN": "j" * 16, "JARVISE_HOOK_TOKEN_FILE": str(tmp_path / "missing-hook")},
-    )
-    assert absent.returncode != 0
-    assert "missing" in absent.stderr
 
-    hook = tmp_path / "hook-token"
-    hook.write_text("too-short-hook\n", encoding="utf-8")
-    brief = _run_backfill_render(
-        tmp_path,
-        {"JARVISE_JOBS_TOKEN": "j" * 16, "JARVISE_HOOK_TOKEN_FILE": str(hook)},
-    )
-    assert brief.returncode != 0
-    assert "too short" in brief.stderr
-    assert "too-short-hook" not in brief.stdout + brief.stderr
-
-
-def test_news_backfill_render_replaces_placeholders_without_printing(tmp_path: Path) -> None:
+def test_hermes_render_replaces_placeholders_without_printing(tmp_path: Path) -> None:
     jobs = "J" * 24
-    hook_token = "H" * 40
-    hook = tmp_path / "hook-token"
-    hook.write_text(hook_token + "\n", encoding="utf-8")
-    proc = _run_backfill_render(
+    ingest = "H" * 40
+    proc = _run_hermes_render(
         tmp_path,
-        {"JARVISE_JOBS_TOKEN": jobs, "JARVISE_HOOK_TOKEN_FILE": str(hook)},
+        {"JARVISE_JOBS_TOKEN": jobs, "JARVISE_HERMES_INGEST_TOKEN": ingest},
     )
     assert proc.returncode == 0, proc.stderr
-    assert jobs not in proc.stdout
-    assert hook_token not in proc.stdout
-    assert jobs not in proc.stderr
-    assert hook_token not in proc.stderr
-    rendered: Path | None = None
+    combined = proc.stdout + proc.stderr
+    assert jobs not in combined
+    assert ingest not in combined
+    assert "docker cp " not in proc.stdout
+    assert "does not activate" in proc.stdout
+    assert "trap " in proc.stdout
+    assert 'rm -rf "$d"' in proc.stdout
+    assert "exits 0" in proc.stdout
+    assert "publish:workflow" not in proc.stdout
+    rendered_dir: Path | None = None
     try:
-        line = next(item for item in proc.stdout.splitlines() if item.startswith("rendered_file="))
-        rendered = Path(line.split("=", 1)[1])
-        assert rendered.is_file()
-        assert stat.S_IMODE(rendered.stat().st_mode) == 0o600
-        assert stat.S_IMODE(rendered.parent.stat().st_mode) == 0o700
-        blob = rendered.read_text(encoding="utf-8")
-        assert "__JARVISE_JOBS_TOKEN__" not in blob
-        assert "__OPENCLAW_HOOK_TOKEN__" not in blob
-        assert jobs in blob
-        assert hook_token in blob
-        assert json.loads(blob)["active"] is False
+        line = next(item for item in proc.stdout.splitlines() if item.startswith("rendered "))
+        rendered_dir = Path(line.split(" under ", 1)[1].split(" (", 1)[0])
+        assert rendered_dir.is_dir()
+        assert stat.S_IMODE(rendered_dir.stat().st_mode) == 0o700
+        for name in ("jarvise-hermes-ingest.json", "jarvise-hermes-backfill.json"):
+            path = rendered_dir / name
+            assert path.is_file()
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+            blob = path.read_text(encoding="utf-8")
+            assert "__JARVISE_HERMES_INGEST_TOKEN__" not in blob
+            assert "__JARVISE_JOBS_TOKEN__" not in blob
+            assert ingest in blob
+            if name.endswith("backfill.json"):
+                assert jobs in blob
+            assert json.loads(blob)["active"] is False
     finally:
-        if rendered is not None and rendered.exists():
-            rendered.unlink()
-        if rendered is not None and rendered.parent.name.startswith("jarvise-n8n-news-backfill"):
-            rendered.parent.rmdir()
+        if rendered_dir is not None and rendered_dir.is_dir():
+            for child in rendered_dir.iterdir():
+                child.unlink()
+            rendered_dir.rmdir()

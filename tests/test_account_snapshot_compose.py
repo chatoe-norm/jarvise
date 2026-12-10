@@ -23,7 +23,6 @@ _UNCHANGED = (
     "qdrant",
     "n8n",
     "worker",
-    "openclaw",
     "web",
     "prometheus",
     "grafana",
@@ -42,13 +41,25 @@ _UNCHANGED = (
 # gains the dashboard env; hermes-dashboard-proxy is a new service outside this blob.
 # Re-pinned again for the proxy comment: it is the only container whose published
 # host port is the dashboard, and the only dashboard-facing member of hermes_publish.
-# Re-pinned for feat/hermes-context-mcp: hermes joins hermes_tools and gains
-# JARVISE_CONTEXT_MCP_TOKEN. Jobs env hash is unchanged.
-# Re-pinned again when doctrine_search was disabled: qdrant leaves rag_ro
-# (that network is removed) and the qdrant/hermes comments change with it.
-# Re-pinned for the context-MCP config gate: hermes gains HERMES_CONTEXT_MCP
-# (default 0). The jobs env hash and the networks hash stay the same.
-_UNCHANGED_SHA = "d5369206a486dda10dcbb4f70f6b7030c5e9556da6af5024e7132f51147c80c2"
+# Re-pinned for feat/retire-openclaw: the openclaw service block is gone, so it
+# is no longer in this blob. qdrant and n8n drop openclaw_net. hermes-ingest
+# writes data/hermes/digests and still mounts pilot-digests for smoke only.
+# Re-pinned again when JARVISE_HERMES_DIGEST_DIR became
+# ${HERMES_INGEST_DIGEST_DIR:-/data/hermes/digests} so smoke can point at
+# /data/hermes/pilot-digests without changing the default mount.
+# Re-pinned when hermes-ingest gained JARVISE_HERMES_SMOKE_STATE_DIR and the
+# ./data/hermes/adapter-smoke mount, so smoke admission state is not the
+# production adapter directory.
+# Re-pinned when hermes-ingest gained JARVISE_HERMES_SHARED_LOCK on the existing
+# read-write ./data/hermes/adapter mount, so smoke and production share one
+# admission lock. No new volume.
+# Re-pinned for the merge of origin/main (#486) into feat/hermes-context-mcp.
+# The blob is main's services plus this branch's hermes service: hermes_tools,
+# JARVISE_CONTEXT_MCP_TOKEN, and HERMES_CONTEXT_MCP default 0. The hermes-ingest
+# slice also includes the column-2 comment that introduces jarvise-context-mcp,
+# because this hasher reads until the next service key. That service is outside
+# this blob. Jobs env hash is unchanged.
+_UNCHANGED_SHA = "952e3ba80edc5bae4c126f324906b9beb20c8b1ee23fc5ce0f11949d5b1b6dfc"
 # web and worker environment blocks (including the PR #434 FX env on main). Jobs is allowed to grow for the reader.
 # Jobs environment block on main 2da7575 (PR #441 base), without the reader lines this branch adds.
 _JOBS_BASE_ENV_SHA = "ef42af80c2309161c418cda62edd2a9a2f42a6ce351fda0794b9b671eeb855ad"
@@ -99,9 +110,10 @@ _JOBS_READER_EMPTY = (
 )
 # Re-pinned for feat/hermes-dashboard-tailscale: networks gain hermes_dashboard
 # and hermes_publish only.
-# Re-pinned for feat/hermes-context-mcp: networks gain hermes_tools.
-# Re-pinned again when doctrine_search was disabled: rag_ro is removed.
-_NETWORKS_SHA = "4a6afddd80688aea45e64f4dec46bbd7a2fd45a4b8e9ae2d38b6f0a99ea96ea0"
+# Re-pinned for the merge of origin/main (#486) into feat/hermes-context-mcp:
+# openclaw_net is removed (main) and hermes_tools is added (this branch).
+# rag_ro stays absent.
+_NETWORKS_SHA = "1abdf0275681811dee9b82d3f940ee960c0c1f50937c6034a1fab8ec2fa0fe8d"
 _JOBS_HEALTH = (
     "    healthcheck:\n"
     '      test: ["CMD", "python", "-c", "import urllib.request; '
@@ -449,6 +461,8 @@ def test_web_and_worker_env_unchanged() -> None:
                 "JARVISE_PARTNER_RESET_",
                 "JARVISE_PARTNER_RETIRE_",
                 "Partner ledger epoch reset.",
+                # Read-only news digest path. The shadow dir line was already on jobs.
+                "JARVISE_NEWS_DIGEST_DIR",
             )
         )
     )
@@ -508,6 +522,8 @@ def test_jobs_forwards_the_account_snapshot_reader() -> None:
 
 def test_other_services_and_deploy_do_not_select_the_writer() -> None:
     text = COMPOSE.read_text(encoding="utf-8")
+    assert "openclaw" not in _UNCHANGED
+    assert re.search(r"^  openclaw:\n", text, re.M) is None
     blob = "\n".join(_service_block(text, name) for name in _UNCHANGED)
     assert hashlib.sha256(_without_username_settings(blob).encode()).hexdigest() == _UNCHANGED_SHA
     networks = re.search(r"^networks:\n(.*)^volumes:\n", text, re.M | re.S)

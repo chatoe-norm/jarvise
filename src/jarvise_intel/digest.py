@@ -772,15 +772,21 @@ _INFLIGHT_THREAD = threading.Lock()
 _INFLIGHT_MODE: str | None = None
 
 
-def try_acquire_inflight(state_dir: Path | None = None) -> bool:
-    """Cross-process single-in-flight lock when state_dir is set; else process-local."""
+def try_acquire_inflight(state_dir: Path | None = None, *, lock_path: Path | None = None) -> bool:
+    """Cross-process single-in-flight lock when a path or state_dir is set; else process-local.
+
+    ``lock_path`` is the lock file itself. Smoke and production pass the same file
+    so one paid run cannot start while the other mode holds it.
+    """
     global _INFLIGHT_HANDLE, _INFLIGHT_MODE
-    if state_dir is None:
+    if lock_path is None and state_dir is None:
         if _INFLIGHT_THREAD.acquire(blocking=False):
             _INFLIGHT_MODE = "thread"
             return True
         return False
-    lock_path = _inflight_lock_path(state_dir)
+    if lock_path is None:
+        assert state_dir is not None
+        lock_path = _inflight_lock_path(state_dir)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     handle = lock_path.open("a+b")
     try:
