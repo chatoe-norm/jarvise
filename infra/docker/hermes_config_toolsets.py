@@ -18,14 +18,16 @@ notes, are ignored. A column-zero marker cannot sit inside a block scalar:
 valid YAML indents block-scalar bodies, so that case is not special-cased.
 
 The unchanged check and the backup use the raw file bytes. Parsing sees LF
-only. A write puts the file's original line ending back, including on lines
+only, and a leading UTF-8 BOM is dropped from that parse view. The raw bytes,
+including the BOM, stay for the unchanged check, the backup, and write-back.
+A write puts the file's original line ending back, including on lines
 outside the managed regions.
 
-Flag off, with no managed marker and a config that cannot be parsed safely:
-log ``config_parse_skipped`` and exit 0 without writing. Flag off, with
-managed markers: remove them. If that removal cannot be committed, exit
-non-zero with ``rollback_uncommitted`` (the context MCP must not stay
-enabled). Unsafe platform toolsets still refuse start.
+Flag off, with no managed marker: any config that cannot be parsed safely
+logs ``config_parse_skipped`` and exits 0 without writing. An explicit
+unsafe toolset the parser identified still refuses. Flag off, with managed
+markers: remove them. If that removal cannot be committed, exit non-zero
+with ``rollback_uncommitted`` (the context MCP must not stay enabled).
 
 Every mode, including flag-off and ``--check``, opens ``config.yaml`` with
 ``O_NOFOLLOW`` and refuses a symlink, a non-regular file, or an open error.
@@ -79,18 +81,6 @@ _CLOSE_RE = re.compile(r"^# <<< jarvise-context-mcp \(managed\) (?P<slot>[a-z_]+
 _MCP_ROOT_LINE = re.compile(r"^mcp_servers:[ \t]*$")
 _PARSE_SKIP_CODE = "config_parse_skipped"
 _ROLLBACK_UNCOMMITTED = "rollback_uncommitted"
-_PARSE_SKIP_CODES = frozenset(
-    {
-        "tag_unsupported",
-        "anchor_unsupported",
-        "alias_unsupported",
-        "merge_unsupported",
-        "yaml_parse",
-        "yaml_not_mapping",
-        "mcp_servers_invalid",
-        "mcp_key_undecodable",
-    }
-)
 # After a marker removal these are owner syntax, not an MCP server left behind.
 # mcp_servers_invalid is a skip only when no managed marker was present.
 _ROLLBACK_SYNTAX_CODES = frozenset(
@@ -754,11 +744,7 @@ def _root_mcp_spelling_error(line: str) -> str | None:
 
 
 def _column0_mcp_indexes(lines: list[str], hidden: set[int]) -> list[int]:
-    return [
-        index
-        for index, line in enumerate(lines)
-        if index not in hidden and _MCP_ROOT_LINE.match(line)
-    ]
+    return [index for index, line in enumerate(lines) if index not in hidden and _MCP_ROOT_LINE.match(line)]
 
 
 def _mcp_servers_outside(text: str, regions: list[_Region]) -> bool:
@@ -1681,32 +1667,79 @@ def _refuse_open(exc: OSError, target: Path) -> ValueError:
 
 
 def _normalize_newlines(text: str) -> str:
-    """Parse view. Line endings are restored only when the file is written."""
+    """Line endings only. A BOM is not a line ending."""
     return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _parse_view(text: str) -> str:
+    """LF text for parsing. A leading UTF-8 BOM stays in the raw bytes."""
+    normalized = _normalize_newlines(text)
+    if normalized.startswith("\ufeff"):
+        return normalized[1:]
+    return normalized
 
 
 def _restore_newlines(lf_text: str, original: str) -> str:
     """Put the file's original ending back, including outside managed regions."""
-    if "\r\n" in original and "\n" not in original.replace("\r\n", ""):
-        return lf_text.replace("\n", "\r\n")
-    if "\r" in original and "\n" not in original:
-        return lf_text.replace("\n", "\r")
-    return lf_text
+    bom = "\ufeff" if original.startswith("\ufeff") else ""
+    source = original[len(bom) :]
+    body = lf_text[1:] if lf_text.startswith("\ufeff") else lf_text
+    if "\r\n" in source and "\n" not in source.replace("\r\n", ""):
+        restored = body.replace("\n", "\r\n")
+    elif "\r" in source and "\n" not in source:
+        restored = body.replace("\n", "\r")
+    else:
+        restored = body
+    return bom + restored
 
 
 def _is_parse_skip(code: str) -> bool:
-    return code.split(":", 1)[0] in _PARSE_SKIP_CODES
+    """Every parse failure is skippable under flag-off when nothing is managed.
+
+    ``unsafe_toolset`` is the refusal that stays: the parser identified an
+    explicit unsafe list under ``platform_toolsets``. File-open errors never
+    reach this classifier.
+    """
+    return code.split(":", 1)[0] != "unsafe_toolset"
 
 
 def _is_rollback_syntax(code: str) -> bool:
     return code.split(":", 1)[0] in _ROLLBACK_SYNTAX_CODES
 
 
-def _flag_off_parse_skip(text: str) -> bool:
-    """True when flag-off must not edit a file that has no managed markers.
+def _has_column0_marker(text: str) -> bool:
+    """True when a managed marker line sits at column zero."""
+    for line in text.splitlines():
+        code = line.rstrip("\r")
+        if _OPEN_RE.match(code) or _CLOSE_RE.match(code):
+            return True
+    return False
 
-    Applies only when no managed marker was found. A real column-zero
-    ``mcp_servers:`` key is not this case. ``ambiguous_scalar`` is not a skip.
+
+def _flag_off_decision(text: str) -> tuple[str, str] | None:
+    """Flag-off, no managed marker: skip any parse failure, refuse an unsafe toolset.
+
+    ``None`` means the active parser accepted the file. A structural probe
+    still skips anchors, tags, and nested explicit keys that PyYAML would
+    load, because this script must not edit them.
+    """
+    try:
+        strip_and_validate(text)
+    except ValueError as exc:
+        code = str(exc)
+        if _is_parse_skip(code):
+            return ("skip", _PARSE_SKIP_CODE)
+        return ("refuse", code)
+    if _flag_off_parse_skip(text):
+        return ("skip", _PARSE_SKIP_CODE)
+    return None
+
+
+def _flag_off_parse_skip(text: str) -> bool:
+    """True when the structural probe will not treat the file as safe to edit.
+
+    Applies only when no managed marker was found. An explicit unsafe toolset
+    is decided by :func:`_flag_off_decision`, not here.
     """
     try:
         hidden = _scalar_content_indexes(text)
@@ -2010,8 +2043,11 @@ def _commit_parsed(
     rolling_back: bool,
     enabled: bool,
 ) -> int:
-    """Write ``parsed_out`` using the file's original line endings."""
-    if _normalize_newlines(parsed_out) == _normalize_newlines(raw_text):
+    """Write ``parsed_out`` using the file's original line endings.
+
+    A leading BOM is not part of the parse view. Equal parse views do not write.
+    """
+    if _parse_view(parsed_out) == _parse_view(raw_text):
         return 0
     new_text = _restore_newlines(parsed_out, raw_text)
     try:
@@ -2108,15 +2144,23 @@ def process_path(
     # (a) Managed markers are present: remove them. If that removal cannot
     #     be committed, exit non-zero with rollback_uncommitted. Do not exit 0
     #     while the context MCP is still enabled.
-    parse = _normalize_newlines(raw_text)
+    parse = _parse_view(raw_text)
     try:
         regions = _parse_regions(parse)
     except ValueError as exc:
-        _emit("refuse", str(exc))
+        code = str(exc)
+        # No column-zero marker: an unreadable scalar is not a managed region.
+        if not enabled_flag and not _has_column0_marker(parse) and _is_parse_skip(code):
+            _emit("skip", _PARSE_SKIP_CODE)
+            return 0
+        _emit("refuse", code)
         return 1
-    if not enabled_flag and not regions and _flag_off_parse_skip(parse):
-        _emit("skip", _PARSE_SKIP_CODE)
-        return 0
+    if not enabled_flag and not regions:
+        decision = _flag_off_decision(parse)
+        if decision is not None:
+            kind, code = decision
+            _emit(kind, code)
+            return 0 if kind == "skip" else 1
     if not write:
         try:
             strip_and_validate(parse)

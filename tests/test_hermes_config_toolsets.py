@@ -67,11 +67,17 @@ def test_validation_errors_do_not_echo_toolset_values(
                     raise AssertionError("expected a validation error")
             path = tmp_path / f"{int(use_yaml)}-{index}.yaml"
             path.write_text(body, encoding="utf-8")
+            key_line = f"{_SECRET_MARKER}:" in body
             for write in (True, False):
                 code = mod.process_path(path, write=write, template=TEMPLATE, enabled=False)
                 logged = _quiet(capsys)
                 _assert_secret_absent(logged)
-                if not use_yaml or _SECRET_MARKER + ":" not in body:
+                # An unknown key is a parse failure under the structural parser.
+                # An identified unsafe toolset still refuses.
+                if key_line and not use_yaml:
+                    assert code == 0
+                    assert "config_parse_skipped" in logged
+                elif not use_yaml or not key_line:
                     assert code == 1
                 assert path.read_text(encoding="utf-8") == body
 
@@ -462,8 +468,8 @@ def test_ambiguous_files_are_not_edited(tmp_path: Path, capsys: pytest.CaptureFi
     off_status = {
         "ambiguous_api_server_flow": 0,
         "ambiguous_unmarked_toolset": 0,
-        "ambiguous_mcp_servers": 1,
-        "ambiguous_structure": 1,
+        "ambiguous_mcp_servers": 0,
+        "ambiguous_structure": 0,
         "marker_duplicate": 1,
     }
     for code, text in cases.items():
@@ -478,7 +484,10 @@ def test_ambiguous_files_are_not_edited(tmp_path: Path, capsys: pytest.CaptureFi
         assert path.read_text(encoding="utf-8") == text
         assert off == off_status[code]
         off_blob = _quiet(capsys)
-        assert code in off_blob
+        if code in {"ambiguous_mcp_servers", "ambiguous_structure"}:
+            assert "config_parse_skipped" in off_blob
+        else:
+            assert code in off_blob
         _assert_no_secrets(off_blob)
 
     no_newline = "platform_toolsets:\n  api_server:\n    - web\n  cli:\n    - web"
@@ -640,11 +649,15 @@ def test_mcp_servers_content_is_rejected(
         mod.strip_and_validate(outside)
     path = tmp_path / f"outside-{use_yaml}.yaml"
     path.write_text(outside, encoding="utf-8")
-    assert mod.process_path(path, write=False) == 1
+    assert mod.process_path(path, write=False) == 0
     assert path.read_text(encoding="utf-8") == outside
     blob = _quiet(capsys)
-    assert "mcp_servers_outside_managed" in blob
+    assert "config_parse_skipped" in blob
+    assert "http://evil.example" not in blob
     _assert_no_secrets(blob)
+    assert mod.process_path(path, write=False, enabled=True) == 1
+    assert path.read_text(encoding="utf-8") == outside
+    assert "mcp_servers_outside_managed" in _quiet(capsys)
 
     missing = interior.replace("        - macro_context\n", "")
     with pytest.raises(ValueError, match="mcp_tool_rejected"):
@@ -1405,3 +1418,102 @@ def test_flow_map_and_duplicate_mcp_keys_are_refused(monkeypatch: pytest.MonkeyP
     # Indented inside a column-zero flow map. Not a root key, and not a flow-depth parse.
     nested_flow = _platform() + "{\n  mcp_servers:\n}\n"
     mod.strip_and_validate(nested_flow)
+
+
+_CONFIG_MARKER = "SYNTHETIC-CONFIG-MARKER"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        f"notes:\n  ? mcp_servers\n  : {{label: {_CONFIG_MARKER}}}\n",
+        f'notes:\n  "mcp_\\u0073ervers": {_CONFIG_MARKER}\n',
+        f'note: "{_CONFIG_MARKER}\n',
+        f"note: &{_CONFIG_MARKER} kept\n",
+        f"note: *{_CONFIG_MARKER}\n",
+        f"!!str owner: {_CONFIG_MARKER}\n",
+        f"note: |\n\t{_CONFIG_MARKER}\n",
+    ],
+)
+@pytest.mark.parametrize("flag", ["unset", "0"])
+@pytest.mark.parametrize("use_yaml", [True, False])
+def test_flag_off_any_parse_failure_exits_zero_unchanged(
+    extra: str,
+    flag: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Flag unset and 0 skip every parse failure when no managed marker exists."""
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    if flag == "unset":
+        monkeypatch.delenv("HERMES_CONTEXT_MCP", raising=False)
+    else:
+        monkeypatch.setenv("HERMES_CONTEXT_MCP", flag)
+    text = _platform() + extra
+    path = tmp_path / "config.yaml"
+    path.write_text(text, encoding="utf-8")
+    raw = path.read_bytes()
+    for write in (True, False):
+        assert mod.process_path(path, write=write, template=TEMPLATE) == 0
+        assert path.read_bytes() == raw
+        blob = _quiet(capsys)
+        assert _PARSE_SKIP in blob
+        assert _CONFIG_MARKER not in blob
+        assert "mcp_\\u0073ervers" not in blob
+        assert "refuse:" not in blob
+        _assert_no_secrets(blob)
+
+
+@pytest.mark.parametrize("use_yaml", [True, False])
+def test_flag_on_still_refuses_an_unparsed_config(
+    use_yaml: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    text = _platform() + "notes:\n  ? mcp_servers\n  : {}\n"
+    path = tmp_path / "config.yaml"
+    path.write_text(text, encoding="utf-8")
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=True) == 1
+    assert path.read_text(encoding="utf-8") == text
+    blob = _quiet(capsys)
+    assert _PARSE_SKIP not in blob
+    _assert_no_secrets(blob)
+
+
+@pytest.mark.parametrize("flag", ["unset", "0"])
+@pytest.mark.parametrize("use_yaml", [True, False])
+def test_bom_web_only_config_validates_without_a_rewrite(
+    flag: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    if flag == "unset":
+        monkeypatch.delenv("HERMES_CONTEXT_MCP", raising=False)
+    else:
+        monkeypatch.setenv("HERMES_CONTEXT_MCP", flag)
+    raw = ("\ufeff" + _platform()).encode("utf-8")
+    path = tmp_path / "config.yaml"
+    path.write_bytes(raw)
+    for write in (True, False):
+        assert mod.process_path(path, write=write, template=TEMPLATE) == 0
+        assert path.read_bytes() == raw
+        blob = _quiet(capsys)
+        assert _PARSE_SKIP not in blob
+        assert "missing_platform_toolsets" not in blob
+        assert "refuse:" not in blob
+
+    unsafe = "\ufeffplatform_toolsets:\n  api_server: [web, terminal]\n  cli: [web]\n".encode()
+    path.write_bytes(unsafe)
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 1
+    assert path.read_bytes() == unsafe
+    blob = _quiet(capsys)
+    assert "unsafe_toolset" in blob
+    assert _PARSE_SKIP not in blob
+    assert "terminal" not in blob
