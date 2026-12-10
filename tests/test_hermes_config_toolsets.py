@@ -863,6 +863,39 @@ def test_symlink_is_refused_in_every_mode(tmp_path: Path, capsys: pytest.Capture
     assert cfg.read_text(encoding="utf-8") == _VPS
 
 
+def test_same_size_edit_with_restored_mtime_is_not_overwritten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An in-place rewrite that keeps size and mtime must not pass the unchanged check."""
+    mod = _load()
+    real = mod._require_unchanged
+
+    def _poke(dirfd: int, name: str, expected: os.stat_result, *args: object, **kwargs: object) -> None:
+        fd = os.open(name, os.O_RDWR | os.O_NOFOLLOW, dir_fd=dirfd)
+        try:
+            os.pwrite(fd, b"P", 0)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.utime(
+            name,
+            ns=(expected.st_atime_ns, expected.st_mtime_ns),
+            dir_fd=dirfd,
+            follow_symlinks=False,
+        )
+        real(dirfd, name, expected, *args, **kwargs)
+
+    monkeypatch.setattr(mod, "_require_unchanged", _poke)
+    body = "platform_toolsets:\n  api_server:\n    - skills\n    - web\n  cli:\n    - web\n"
+    path = tmp_path / "config.yaml"
+    path.write_text(body, encoding="utf-8")
+    assert mod.process_path(path, write=True, enabled=False) == 0
+    kept = path.read_text(encoding="utf-8")
+    assert kept.startswith("P")
+    assert "skills" in kept
+    assert "config_changed" in _quiet(capsys)
+
+
 def test_config_changed_between_read_and_replace_is_not_written(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

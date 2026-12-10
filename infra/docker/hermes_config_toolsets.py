@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import os
 import re
 import secrets
@@ -1679,10 +1680,23 @@ def _backup_once(dirfd: int, name: str, payload: bytes, mode: int, st: os.stat_r
             pass
 
 
-def _require_unchanged(dirfd: int, name: str, expected: os.stat_result) -> None:
+def _read_regular(dirfd: int, name: str, limit: int) -> bytes:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(name, flags, dir_fd=dirfd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("not_regular")
+        return os.read(fd, limit)
+    finally:
+        os.close(fd)
+
+
+def _require_unchanged(dirfd: int, name: str, expected: os.stat_result, original: bytes) -> None:
     """Refuse when the path no longer matches the fd that was read.
 
     ``expected`` is the ``fstat`` of that descriptor, not a later ``stat`` of the path.
+    Compared immediately before the replace: device, inode, size, mtime, ctime, and a hash.
     """
     try:
         current = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
@@ -1691,10 +1705,18 @@ def _require_unchanged(dirfd: int, name: str, expected: os.stat_result) -> None:
     if stat.S_ISLNK(current.st_mode):
         raise ValueError("symlink_refused")
     if (
-        current.st_ino != expected.st_ino
+        current.st_dev != expected.st_dev
+        or current.st_ino != expected.st_ino
         or current.st_size != expected.st_size
         or current.st_mtime_ns != expected.st_mtime_ns
+        or current.st_ctime_ns != expected.st_ctime_ns
     ):
+        raise ValueError("config_changed")
+    try:
+        current_bytes = _read_regular(dirfd, name, len(original) + 1)
+    except OSError:
+        raise ValueError("config_changed") from None
+    if hashlib.sha256(current_bytes).digest() != hashlib.sha256(original).digest():
         raise ValueError("config_changed")
 
 
@@ -1705,12 +1727,13 @@ def _replace_file(
     mode: int,
     st: os.stat_result,
     expected: os.stat_result,
+    original: bytes,
 ) -> None:
     tmp = f".hermes-config-{os.getpid()}-{secrets.token_hex(6)}.tmp"
     fd = _open_private(dirfd, tmp, mode)
     _finish_new_file(dirfd, fd, tmp, payload, mode, st)
     try:
-        _require_unchanged(dirfd, name, expected)
+        _require_unchanged(dirfd, name, expected, original)
         os.replace(tmp, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
     except Exception:
         try:
@@ -1736,11 +1759,12 @@ def _commit_config(
         st = os.stat(path.name, dir_fd=dirfd, follow_symlinks=False)
         if stat.S_ISLNK(st.st_mode):
             raise ValueError("symlink_refused")
-        _require_unchanged(dirfd, path.name, expected)
+        original_bytes = original.encode("utf-8")
+        _require_unchanged(dirfd, path.name, expected, original_bytes)
         mode = stat.S_IMODE(st.st_mode)
         if backup:
-            _backup_once(dirfd, path.name + ".bak-pre-context-mcp", original.encode("utf-8"), mode, st)
-        _replace_file(dirfd, path.name, new.encode("utf-8"), mode, st, expected)
+            _backup_once(dirfd, path.name + ".bak-pre-context-mcp", original_bytes, mode, st)
+        _replace_file(dirfd, path.name, new.encode("utf-8"), mode, st, expected, original_bytes)
         os.fsync(dirfd)
     finally:
         os.close(dirfd)
