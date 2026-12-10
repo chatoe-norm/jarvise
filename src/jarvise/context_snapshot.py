@@ -10,6 +10,7 @@ The live file is never written, and ``Connection.backup`` is not used.
 
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import sqlite3
@@ -231,6 +232,7 @@ def write_context_snapshot(
         return {"ok": False, "error": "source_missing", "paper_only": True}
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = out_dir / ".context-snapshot.lock"
     tmp = out_dir / "context.db.tmp"
     final = out_dir / "context.db"
     if tmp.exists():
@@ -239,6 +241,38 @@ def write_context_snapshot(
     src: sqlite3.Connection | None = None
     dest: sqlite3.Connection | None = None
     copied: list[str] = []
+    try:
+        with lock_path.open("w", encoding="utf-8") as lock_handle:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+            if tmp.exists():
+                tmp.unlink()
+            return _write_context_snapshot_locked(
+                src_path=src_path,
+                tmp=tmp,
+                final=final,
+                out_dir=out_dir,
+                stamp=stamp,
+                universe=universe,
+                tf=tf,
+                copied_out=copied,
+            )
+    except OSError:
+        return {"ok": False, "error": "snapshot_lock_failed", "paper_only": True}
+
+
+def _write_context_snapshot_locked(
+    *,
+    src_path: Path,
+    tmp: Path,
+    final: Path,
+    out_dir: Path,
+    stamp: int,
+    universe: str,
+    tf: str,
+    copied_out: list[str],
+) -> dict[str, Any]:
+    src: sqlite3.Connection | None = None
+    dest: sqlite3.Connection | None = None
     try:
         src = sqlite3.connect(
             f"file:{src_path.resolve().as_posix()}?mode=ro",
@@ -253,7 +287,7 @@ def write_context_snapshot(
         dest.execute("PRAGMA synchronous=FULL")
         for spec in _TABLES:
             if _copy_table(src, dest, spec, stamp):
-                copied.append(spec.name)
+                copied_out.append(spec.name)
         dest.execute("CREATE TABLE context_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         dest.executemany(
             "INSERT INTO context_meta (key, value) VALUES (?, ?)",
@@ -287,7 +321,7 @@ def write_context_snapshot(
         "ok": True,
         "paper_only": True,
         "snapshot_ts_ms": stamp,
-        "tables": copied,
+        "tables": copied_out,
         "universe_id": universe,
         "timeframe": tf,
         "path": str(final),

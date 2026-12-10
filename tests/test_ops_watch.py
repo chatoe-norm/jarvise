@@ -1,4 +1,4 @@
-"""Stale OpenClaw digest and OpenRouter credit edge alerts. No network."""
+"""Stale Hermes digest and OpenRouter credit edge alerts. No network."""
 
 from __future__ import annotations
 
@@ -80,7 +80,7 @@ def test_fresh_digest_sends_no_alert(tmp_path: Path, monkeypatch: Any) -> None:
     assert code == 0
     assert body["digest_stale"] is False
     assert body["digest_newest"] == "2026-11-10-00.md"
-    assert body["digest_producer"] == "openclaw"
+    assert body["digest_producer"] == "hermes"
     assert body["digest_alert"] is None
     assert sent == []
     for key in PAYLOAD_KEYS:
@@ -131,20 +131,40 @@ def test_empty_digest_dir_is_stale(tmp_path: Path, monkeypatch: Any) -> None:
     assert body["digest_age_h"] is None
     assert body["digest_alert"] == "stale"
     assert sent == [None]
-    assert format_digest_stale_message(hours=None, filename=None).startswith(
-        "⚠️ OpenClaw ไม่ได้เขียนข่าวมา (ไม่มีไฟล์)"
-    )
+    stale = format_digest_stale_message(hours=None, filename=None)
+    assert stale.startswith("⚠️ Hermes ไม่ได้เขียนข่าวมา (ไม่มีไฟล์)")
+    assert "OpenClaw" not in stale
+    assert "hermes-ingest" in stale
+    assert "OpenRouter" in stale
 
 
 def test_digest_producer_env(monkeypatch: Any) -> None:
     from jarvise.ops_watch import digest_producer
 
     monkeypatch.delenv("JARVISE_DIGEST_PRODUCER", raising=False)
-    assert digest_producer() == "openclaw"
+    assert digest_producer() == "hermes"
+    monkeypatch.setenv("JARVISE_DIGEST_PRODUCER", "")
+    assert digest_producer() == "hermes"
     monkeypatch.setenv("JARVISE_DIGEST_PRODUCER", "hermes")
     assert digest_producer() == "hermes"
+    monkeypatch.setenv("JARVISE_DIGEST_PRODUCER", "HERMES")
+    assert digest_producer() == "hermes"
+    monkeypatch.setenv("JARVISE_DIGEST_PRODUCER", "openclaw")
+    assert digest_producer() == "unknown"
     monkeypatch.setenv("JARVISE_DIGEST_PRODUCER", "pilot")
     assert digest_producer() == "unknown"
+
+
+def test_legacy_openclaw_producer_still_alerts(tmp_path: Path, monkeypatch: Any) -> None:
+    digest = tmp_path / "missing-digests"
+    _health_env(tmp_path, monkeypatch, digest)
+    monkeypatch.setenv("JARVISE_DIGEST_PRODUCER", "openclaw")
+    monkeypatch.setattr("jarvise.jobs.notify_digest_freshness", lambda **_k: True)
+    monkeypatch.setattr("jarvise.jobs.fetch_openrouter_credit", lambda *_a, **_k: _healthy_credit())
+    body = run_ingest_health()[1]
+    assert body["digest_producer"] == "unknown"
+    assert body["digest_stale"] is True
+    assert body["digest_alert"] == "stale"
 
 
 def test_openrouter_low_then_recovery(tmp_path: Path, monkeypatch: Any) -> None:
@@ -185,9 +205,12 @@ def test_openrouter_low_then_recovery(tmp_path: Path, monkeypatch: Any) -> None:
     assert recovered["openrouter_remaining"] == 3.0
     assert recovered["openrouter_alert"] == "ok"
     assert calls[-1]["kind"] == "ok"
-    assert format_openrouter_credit_message(kind="low", remaining=1.5) == (
-        "⚠️ เครดิต OpenRouter เหลือ 1.5 USD — เติมก่อนหมด (OpenClaw และ shadow veto ใช้ key นี้)"
+    low_text = format_openrouter_credit_message(kind="low", remaining=1.5)
+    assert low_text == (
+        "⚠️ เครดิต OpenRouter เหลือ 1.5 USD — เติมก่อนหมด "
+        "(shadow veto ใช้ key นี้; Hermes ใช้ key OpenRouter ของตัวเอง)"
     )
+    assert "OpenClaw" not in low_text
     assert format_openrouter_credit_message(kind="ok", remaining=3.0) == "✅ เครดิต OpenRouter เหลือ 3 USD"
 
 
@@ -272,11 +295,13 @@ def test_quiet_mode_does_not_suppress_digest_alert(tmp_path: Path, monkeypatch: 
         format_digest_stale_message(hours=27.0, filename="2026-11-03-12.md"),
     ]
     assert sent[0] == (
-        "⚠️ OpenClaw ไม่ได้เขียนข่าวมา 27 ชม. (ล่าสุด 2026-11-03-12.md) — เช็กเครดิต OpenRouter และ log ของ openclaw"
+        "⚠️ Hermes ไม่ได้เขียนข่าวมา 27 ชม. (ล่าสุด 2026-11-03-12.md) "
+        "— เช็ก key OpenRouter ของ Hermes และ log ของ hermes-ingest กับ hermes"
     )
-    assert (
-        format_digest_recovered_message("2026-11-10-07.md") == "✅ OpenClaw เขียนข่าวได้แล้ว (2026-11-10-07.md)"
-    )
+    assert "OpenClaw" not in format_digest_stale_message(hours=27.0, filename="2026-11-03-12.md")
+    recovered = format_digest_recovered_message("2026-11-10-07.md")
+    assert recovered == "✅ Hermes เขียนข่าวได้แล้ว (2026-11-10-07.md)"
+    assert "OpenClaw" not in recovered
 
 
 def test_weekly_line_uses_health_blob() -> None:

@@ -11,6 +11,7 @@ VENDOR="${HERMES_PLUGIN_VENDOR:-/opt/jarvise/hermes-plugins/mcp-serve}"
 TARGET="${HERMES_HOME}/plugins/mcp-serve"
 PIN_VENDOR="${VENDOR}/PIN"
 CONFIG_HELPER="${HERMES_CONFIG_HELPER:-/opt/jarvise/hermes_config_toolsets.py}"
+CONTEXT_MCP_HELPER="${HERMES_CONTEXT_MCP_HELPER:-/opt/jarvise/hermes_context_mcp.py}"
 
 if [ ! -f "${PIN_VENDOR}" ]; then
   echo "[hermes-init] missing vendored PIN at ${PIN_VENDOR}" >&2
@@ -65,6 +66,9 @@ else
   fi
   export HERMES_HOME
   python3 "${CONFIG_HELPER}" "${HERMES_HOME}/config.yaml"
+  if [ -f "${CONTEXT_MCP_HELPER}" ]; then
+    python3 "${CONTEXT_MCP_HELPER}" "${HERMES_HOME}/config.yaml"
+  fi
 fi
 
 mkdir -p "${HERMES_HOME}/installs"

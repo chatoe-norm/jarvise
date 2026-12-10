@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 # Render __JARVISE_JOBS_TOKEN__ from the environment into a temp directory.
 # Does not print the token. Does not render jarvise-live-reconcile.json
-# or jarvise-news-backfill.json (that file also carries the OpenClaw hook token).
-# Does not edit /opt/jarvise/.env or data/openclaw/openclaw.json.
-# The VPS OpenClaw config still has mcp.servers.jarvise-redis until the owner
-# removes that entry after recreating the container with docker-compose.prod.yml.
+# or the Hermes digest workflows (those also carry the Hermes ingest token).
+# Does not edit /opt/jarvise/.env.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SRC="$ROOT/infra/n8n/workflows"
@@ -35,7 +33,11 @@ token = os.environ.get("JARVISE_JOBS_TOKEN", "")
 if not token or token == "__JARVISE_JOBS_TOKEN__":
     raise SystemExit("refusing to render without a real token")
 manifest = []
-skip = {"jarvise-live-reconcile.json", "jarvise-news-backfill.json"}
+skip = {
+        "jarvise-live-reconcile.json",
+        "jarvise-hermes-ingest.json",
+        "jarvise-hermes-backfill.json",
+    }
 for path in sorted(src.glob("*.json")):
     if path.name in skip:
         continue
@@ -50,23 +52,28 @@ for path in sorted(src.glob("*.json")):
     os.chmod(dest, 0o600)
     workflow_id = json.loads(rendered).get("id") or ""
     manifest.append(f"{path.name}\t{workflow_id}")
-for name in ("jarvise-live-reconcile.json", "jarvise-news-backfill.json"):
+for name in (
+        "jarvise-live-reconcile.json",
+        "jarvise-hermes-ingest.json",
+        "jarvise-hermes-backfill.json",
+    ):
     if (out / name).exists():
         raise SystemExit(f"refusing to leave a rendered {name}")
 (out / "manifest.tsv").write_text("\n".join(manifest) + "\n", encoding="utf-8")
 print(f"rendered {len(manifest)} workflows")
 PY
 echo "Skipped jarvise-live-reconcile.json. Do not import or publish it while live trading is off."
-echo "Skipped jarvise-news-backfill.json. Render it only with infra/docker/render-n8n-news-backfill.sh."
-echo "Import and publish the rendered files, then delete them:"
+echo "Skipped Hermes digest workflows. Render them only with infra/docker/render-n8n-hermes-ingest.sh."
+echo "CLI import deactivates a workflow and does not activate it. publish:workflow needs a restart, or activate in the n8n UI."
+echo "Import the rendered files, then delete them. Do not copy a root 0600 file into the container (EACCES):"
+echo "Run publish only when the import on that line exits 0. The import exit status is n8n's status."
 while IFS=$'\t' read -r name wid; do
   [[ -z "$name" ]] && continue
-  echo "  docker cp $OUT/$name jarvise-n8n-1:/tmp/$name"
-  echo "  docker exec jarvise-n8n-1 n8n import:workflow --input=/tmp/$name"
+  import_line="  docker exec -i jarvise-n8n-1 sh -c 'umask 077; d=\$(mktemp -d); trap '\"'\"'rm -rf \"\$d\"'\"'\"' EXIT; cat > \"\$d/${name}\"; n8n import:workflow --input=\"\$d/${name}\"' < ${OUT}/${name}"
   if [[ -n "$wid" ]]; then
-    echo "  docker exec jarvise-n8n-1 n8n publish:workflow --id=$wid"
+    echo "${import_line} && docker exec jarvise-n8n-1 n8n publish:workflow --id=$wid"
+  else
+    echo "$import_line"
   fi
-  echo "  docker exec jarvise-n8n-1 rm -f /tmp/$name"
 done < "$OUT/manifest.tsv"
-echo "Then: rm -rf $OUT && docker restart jarvise-n8n-1"
-echo "The VPS file data/openclaw/openclaw.json still has mcp.servers.jarvise-redis until the owner removes it."
+echo "After every import above exits 0: rm -rf $OUT && docker restart jarvise-n8n-1"

@@ -218,7 +218,7 @@ export function QdrantTradingRulesCard({
               {lastIndex.chunks ? (
                 <span>Indexed {String(lastIndex.chunks)} chunks เข้า {String(lastIndex.collection || "jarvise_doctrine")}</span>
               ) : (
-                <span>แหล่งกฎการเทรดคือ Gemini NotebookLM บันทึก OpenClaw จะซิงค์เมื่อมีไฟล์ใน exports เท่านั้น</span>
+                <span>แหล่งกฎการเทรดคือ Gemini NotebookLM บันทึกใน exports จะซิงค์เมื่อมีไฟล์เท่านั้น</span>
               )}
             </div>
           </div>
@@ -404,7 +404,7 @@ export function QdrantTradingRulesCard({
               <code className="bg-[#161d27] px-1 py-0.5 rounded ml-1">sources/jarvise-doctrine-pullback-entry.txt</code> (กฎเข้าไม้ shallow EMA20 pullback ในแนวโน้มขาขึ้น)
             </li>
             <li>
-              <span className="text-[var(--color-foreground)] font-mono">OpenClaw Trading Notes</span>:
+              <span className="text-[var(--color-foreground)] font-mono">Tactic notes</span>:
               <code className="bg-[#161d27] px-1 py-0.5 rounded ml-1">data/openclaw/exports</code> (ซิงค์เฉพาะเมื่อมีบันทึก ไม่ได้แปลว่ามีบทเรียนในคลังแล้ว)
             </li>
           </ul>

@@ -1,4 +1,4 @@
-"""Decide whether to retry one missed OpenClaw news digest.
+"""Decide whether to retry one missed Hermes news digest.
 
 n8n cannot see the digest directory (it mounts workflows and its own state
 only). This check reads filenames and mtimes, then claims one Redis key. It
@@ -6,14 +6,14 @@ does not read digest text, write a file, or consult the kill switch: a missed
 digest is an alerting-style signal, same as ingest health, and must still be
 observable while the switch is engaged. It places no orders.
 
-Hermes is a no-op. Hermes has its own idempotent slot path; a Hermes backfill
-is out of scope.
+``fire`` is true only when the producer is Hermes. A re-fired slot is a replay
+on the adapter (create-if-absent), not a second file. ``slot_label`` is the
+adapter label (``YYYY-MM-DDTHH``, hours 07 or 19). ``file`` is the UTC filename.
 
-A hook run still in flight is not directly visible, because the digest is
-written at the end. Callers schedule this at :20, after the 600 s hook
-timeout. ``recent_activity`` is a second guard: any ``*.md`` modified in the
-last 10 minutes suppresses the retry. A run that has not touched the
-directory yet is not detected.
+Callers schedule this at :20, after the adapter deadline. ``recent_activity``
+is a second guard: any ``*.md`` modified in the last 10 minutes suppresses the
+retry. A run that has not touched the directory yet is not detected. A missing
+directory is not an error: the slot file is absent and the check may claim.
 """
 
 from __future__ import annotations
@@ -63,6 +63,12 @@ def digest_filename(slot: datetime) -> str:
     return slot.astimezone(UTC).strftime("%Y-%m-%d-%H.md")
 
 
+def adapter_slot_label(slot: datetime) -> str:
+    """Label ``parse_slot`` admits: ``YYYY-MM-DDTHH`` in Asia/Bangkok (07 or 19)."""
+    local = slot.astimezone(BANGKOK)
+    return f"{local.strftime('%Y-%m-%d')}T{local.hour:02d}"
+
+
 def _payload(
     *,
     slot: datetime,
@@ -76,6 +82,7 @@ def _payload(
     return {
         "ok": True,
         "slot": slot.isoformat(),
+        "slot_label": adapter_slot_label(slot),
         "file": filename,
         "producer": producer,
         "exists": exists,
@@ -170,8 +177,8 @@ def evaluate_digest_slot(
     elapsed = (current.astimezone(BANGKOK) - slot).total_seconds()
     if elapsed < WINDOW_MIN_S or elapsed > WINDOW_MAX_S:
         return _payload(**base, fire=False, reason="outside_window")
-    if who != "openclaw":
-        return _payload(**base, fire=False, reason="producer_not_openclaw")
+    if who != "hermes":
+        return _payload(**base, fire=False, reason="producer_not_hermes")
     if exists is None:
         base["exists"] = False
         return _payload(**base, fire=False, reason="digest_unreadable")

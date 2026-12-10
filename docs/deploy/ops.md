@@ -32,7 +32,7 @@ Then `systemctl restart docker`.
 
 ## Backups
 
-Volumes (compose project `jarvise` prefixes them on disk): `jarvise_jarvise_redis`, `jarvise_jarvise_qdrant`, `jarvise_jarvise_n8n`, plus bind mounts `data/analytics/`, `data/openclaw/`. The scripts resolve the real names by label — never pass `jarvise_qdrant` to `docker run -v` by hand; that creates an empty look-alike volume (two such leftovers from 2026-09-22 exist: `jarvise_qdrant`, `jarvise_redis`; safe to `docker volume rm` after confirming they are empty).
+Volumes (compose project `jarvise` prefixes them on disk): `jarvise_jarvise_redis`, `jarvise_jarvise_qdrant`, `jarvise_jarvise_n8n`, plus bind mounts `data/analytics/`, `data/hermes/digests`. Host `data/openclaw/` is not deleted by deploy. The scripts resolve the real names by label — never pass `jarvise_qdrant` to `docker run -v` by hand; that creates an empty look-alike volume (two such leftovers from 2026-09-22 exist: `jarvise_qdrant`, `jarvise_redis`; safe to `docker volume rm` after confirming they are empty).
 
 Scripted (preferred): [`infra/backup/backup.sh`](../../infra/backup/backup.sh) nightly via root cron → `/opt/jarvise/backups/YYYY-MM-DD/` (SQLite online `.backup` + integrity check, Qdrant/Redis volume tars, checksums, 14-day retention, optional `rsync` to `JARVISE_BACKUP_DEST`). Restore and verify with [`infra/backup/restore.sh`](../../infra/backup/restore.sh). Full procedure, RPO/RTO, and the post-restore smoke list: [disaster-recovery.md](../ops/disaster-recovery.md).
 
@@ -104,14 +104,10 @@ Each value must be a positive integer of at most 18 digits, and not above its bo
 Before the first pull that bumps **Qdrant** (e.g. `v1.13.x` → `v1.19.x`) or **Redis** patch pins, take a volume backup (see [Backups](#backups)). Also snapshot Redis:
 
 ```bash
-cd /opt/jarvise && bash infra/backup/backup.sh --no-offbox   # SQLite + Qdrant + Redis + OpenClaw state, checksummed
+cd /opt/jarvise && bash infra/backup/backup.sh --no-offbox   # SQLite + Qdrant + Redis + Hermes digests, checksummed
 ```
 
-Pin OpenClaw in the VPS `.env` (do not leave `:latest`):
-
-```bash
-OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:2026.9.8
-```
+OpenClaw is retired (2026-12-10). Do not set `OPENCLAW_IMAGE`. Hermes stays on the opt-in `hermes` profile.
 
 Then pull and recreate:
 
@@ -182,14 +178,10 @@ export TAILSCALE_IP=$(tailscale ip -4 <vps-magicdns-or-ip>)
 curl -fsS "http://${TAILSCALE_IP}:8080/healthz"
 ```
 
-Open web `:8080`, n8n `:5678`, OpenClaw `:18789` only over Tailscale.
+Open web `:8080` and n8n `:5678` only over Tailscale. The Hermes dashboard, when the profile is up, is Tailscale-only on its published port.
 
-## OpenClaw plugin + RAG sync
+## Hermes digests and tactic-note RAG
 
-- **State mount:** `data/openclaw/` → `/home/node/.openclaw` (config, credentials, sessions). Backup already covers this tree. Jarvise paper path does **not** require seeding OpenClaw workspace persona files (`AGENTS.md` / `SOUL.md`); those are optional agent workspace, not state.
-- **Skills pack:** compose mounts `plugins/jarvise-openclaw` → `/plugins/jarvise-openclaw`. Load via `skills.load.extraDirs: ["/plugins/jarvise-openclaw/skills"]` (not `plugins.load.paths` — empty `openclaw.extensions` packages fail plugin install). Never put `_jarvise` in `openclaw.json` (Gateway rejects unknown root keys).
-- **Paper notes:** `data/openclaw/exports/*.md` → `jarvise rag sync-openclaw` → `jarvise_doctrine` (`kind=openclaw`).
-- **First boot:** re-seed from `config/openclaw/openclaw.json.example` only when `data/openclaw/openclaw.json` is missing. **Upgrade in place:** merge `skills.load.extraDirs` from the example into the live config.
-- **After editing mounted skills:** restart the gateway (`docker compose restart openclaw`) or start a new chat session (`/new`) so skills reload.
-- **Verify:** `docker compose exec openclaw openclaw skills list` (expect `jarvise-paper-research`, `jarvise-doctrine-rag`). Control UI is on Tailscale `:18789` when `OPENCLAW_GATEWAY_BIND=lan`.
-- **Cursor MCP:** `openclaw mcp serve --url ws://127.0.0.1:18789` (see `mcp/jarvise-mcp.json.example`); pass `OPENCLAW_GATEWAY_TOKEN` when the gateway requires auth.
+- **News digests:** `data/hermes/digests`, written by `hermes-ingest`. Jobs mounts that directory read-only at `/digests`. Owner steps: `docs/ops/hermes-stage-a.md`.
+- **Tactic notes:** `data/openclaw/exports/*.md` → `jarvise rag sync-openclaw` → `jarvise_doctrine` (`kind=openclaw`). Deploy does not delete `data/openclaw`. The OpenClaw skills pack is archived at `docs/archive/openclaw/` and is not mounted.
+- **Backup:** `infra/backup/backup.sh` writes `hermes-digests.tgz` (digests + adapter state, not the gateway and not `*.env`) and, when the directory exists, `tactics.tgz` (`data/openclaw/exports/tactics`). `--all` restores `hermes-digests.tgz`, legacy `openclaw.tgz`, and `tactics.tgz` only when `SHA256SUMS` lists them. Explicit `--openclaw` and `--tactics` only extract files and do not start a container. A Hermes digest restore stops `hermes-ingest` and does not start it.

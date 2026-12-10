@@ -76,10 +76,16 @@ _SEEN_DAY = re.compile(r"(\d{4})(\d{2})(\d{2})")
 
 
 def default_digest_dir() -> Path:
+    """Hermes digest directory. ``JARVISE_NEWS_DIGEST_DIR`` overrides the host path.
+
+    Jobs sets that variable to the read-only ``/digests`` mount, the same path as
+    ``JARVISE_SHADOW_DIGEST_DIR``. A missing directory is not an error: callers
+    treat a non-directory as no news.
+    """
     raw = (os.environ.get("JARVISE_NEWS_DIGEST_DIR") or "").strip()
     if raw:
         return Path(raw)
-    return Path("data/openclaw/workspace-ingest/digests")
+    return Path("data/hermes/digests")
 
 
 def default_report_path() -> Path:
@@ -126,11 +132,15 @@ def news_home_view(report: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def read_digests(directory: Path) -> tuple[list[dict[str, Any]], str | None]:
-    """Return event days from digest files. An empty folder adds no events."""
+    """Return event days from digest files. An empty or missing folder adds no events."""
     if not directory.is_dir():
         return [], "ยังไม่มีไดเจสต์"
     events: list[dict[str, Any]] = []
-    for path in sorted(directory.glob("*.md")):
+    try:
+        paths = sorted(directory.glob("*.md"))
+    except OSError:
+        return [], "ยังไม่มีไดเจสต์"
+    for path in paths:
         text = path.read_text(encoding="utf-8", errors="replace").strip()
         if not text:
             continue
@@ -343,7 +353,7 @@ def load_daily_candles(conn: Any, symbol: str) -> list[dict[str, Any]]:
 
 
 def parse_digest_text(content: str) -> list[dict[str, Any]]:
-    """Parse structured news items from an OpenClaw digest markdown file.
+    """Parse structured news items from a Hermes digest markdown file.
 
     Item split is shared with the Hermes adapter (jarvise_intel.digest_parse);
     theme scoring stays here so the adapter image stays dependency-light.
@@ -383,7 +393,10 @@ def parse_digest_items_from_dir(directory: Path) -> list[dict[str, Any]]:
     """Parse items from the latest digest markdown file in directory."""
     if not directory.is_dir():
         return []
-    md_files = sorted(directory.glob("*.md"))
+    try:
+        md_files = sorted(directory.glob("*.md"))
+    except OSError:
+        return []
     if not md_files:
         return []
     latest_file = md_files[-1]

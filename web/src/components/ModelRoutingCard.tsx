@@ -10,7 +10,7 @@ import { cn } from "@/lib/utils";
 
 function sourceLabel(source: string | undefined): string {
   if (!source) return "ไม่ทราบแหล่งที่มา";
-  if (source === "defaults") return "ค่าเริ่มต้นในโค้ด (ไม่พบ openclaw.json ใน container ของเว็บ)";
+  if (source === "defaults") return "ค่าเริ่มต้นในโค้ด (ไม่พบไฟล์ตั้งค่าใน container ของเว็บ)";
   return `อ่านจาก ${source}`;
 }
 
@@ -67,7 +67,7 @@ export function ModelRoutingCard({ activeModel }: { activeModel?: string | null 
                 </Badge>
               </CardTitle>
               <CardDescription className="text-xs">
-                แผนการกำหนดโมเดลต่อบทบาท — ยังไม่มีงานใดในระบบเรียกใช้ตารางนี้ ทีม OpenClaw ที่รันอยู่คือ chief, researcher, writer, reviewer, ingest
+                แผนการกำหนดโมเดลต่อบทบาท — ยังไม่มีงานใดในระบบเรียกใช้ตารางนี้
               </CardDescription>
             </div>
           </div>
