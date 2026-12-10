@@ -1247,7 +1247,11 @@ def _collect_mcp_forms(text: str) -> list[tuple[int, str]]:
             detect_block = False
         if open_quote is not None:
             open_quote, tail = _quote_closes(line, open_quote)
-            if open_quote is None and _flow_hides_mcp_key(_strip_unquoted_inline_comment(tail)):
+            if (
+                open_quote is None
+                and not line[:1].isspace()
+                and _flow_hides_mcp_key(_strip_unquoted_inline_comment(tail))
+            ):
                 _mark_mcp(forms, index, plain=False)
             index += 1
             continue
@@ -1287,11 +1291,12 @@ def _inspect_mcp_line(
         # close on this line can hide the key on a later line, so it is refused
         # even when this line's text does not show the key.
         hides = _flow_hides_mcp_key(content)
-        if hides or (indent == 0 and _flow_unclosed(content)):
+        if indent == 0 and (hides or _flow_unclosed(content)):
             _mark_mcp(forms, index, plain=False)
         return None, None, False
     if content.startswith("?"):
-        _inspect_explicit_key(content, index, forms)
+        if indent == 0:
+            _inspect_explicit_key(content, index, forms)
         return None, None, False
     if content[:1] in {'"', "'"}:
         return _inspect_quoted_key(content, indent, index, forms)
@@ -1330,9 +1335,8 @@ def _inspect_quoted_key(
     after = after.lstrip(" ")
     if after.startswith(":"):
         value = _strip_unquoted_inline_comment(after[1:]).strip()
-        plain = indent == 0 and name == _MCP_KEY and _is_block_introducer(value)
-        if name == _MCP_KEY:
-            _mark_mcp(forms, index, plain=plain)
+        if indent == 0 and name == _MCP_KEY:
+            _mark_mcp(forms, index, plain=_is_block_introducer(value))
         return _value_state(value, indent)
     return None, None, False
 
@@ -1355,7 +1359,7 @@ def _inspect_anchored_key(
         return None, None, False
     name = key_match.group(1)
     value = _strip_unquoted_inline_comment(key_match.group(2)).strip()
-    if name == _MCP_KEY:
+    if indent == 0 and name == _MCP_KEY:
         _mark_mcp(forms, index, plain=False)
     return _value_state(value, indent)
 
@@ -1368,9 +1372,9 @@ def _inspect_plain_key(
         return None, None, False
     name = match.group(1)
     value = _strip_unquoted_inline_comment(match.group(2)).strip()
-    if name == _MCP_KEY:
+    if indent == 0 and name == _MCP_KEY:
         code = _strip_unquoted_inline_comment(content)
-        plain = indent == 0 and _is_block_introducer(value) and not re.search(r"[&*]|<<", code)
+        plain = _is_block_introducer(value) and not re.search(r"[&*]|<<", code)
         _mark_mcp(forms, index, plain=plain)
     return _value_state(value, indent)
 
@@ -1384,8 +1388,8 @@ def _value_state(value: str, indent: int) -> tuple[str | None, int | None, bool]
     """Quote or block-scalar state opened by a key's value. Body text is not a key."""
     if not value:
         return None, None, False
-    if _flow_hides_mcp_key(value):
-        raise ValueError("mcp_servers_invalid")
+    # A flow value belongs to this key, not to the document root. A column-zero
+    # flow map is handled before key parsing and is still validated.
     if value[:1] in {'"', "'"}:
         try:
             _body, after = _read_quoted(value, value[0])

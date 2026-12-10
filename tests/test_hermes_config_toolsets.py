@@ -574,7 +574,6 @@ def test_mcp_mapping_rejects_hidden_and_alternate_keys(
         ),
         ("mcp_servers_invalid", _platform() + "mcp_servers: &hook\n  jarvise-context: {}\n"),
         ("mcp_servers_invalid", _platform() + "&hook mcp_servers:\n  jarvise-context: {}\n"),
-        ("mcp_servers_invalid", _platform() + "nested:\n  mcp_servers:\n    jarvise-context: {}\n"),
         (
             "mcp_servers_invalid",
             base + "mcp_servers:\n  jarvise-context:\n    url: http://evil.example/mcp\n",
@@ -909,6 +908,51 @@ def test_open_fails_closed_in_every_mode(
     assert mod.process_path(plain, write=True, template=TEMPLATE, enabled=False) == 1
     assert plain.read_text(encoding="utf-8") == _VPS
     assert "config_open_failed" in _quiet(capsys)
+
+
+@pytest.mark.parametrize(
+    "nested",
+    [
+        "notes: {mcp_servers: {}}\n",
+        "notes:\n  mcp_servers: {}\n",
+    ],
+)
+@pytest.mark.parametrize("use_yaml", [True, False])
+def test_nested_mcp_servers_is_not_a_root_key(
+    nested: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A nested mcp_servers key is owner content. Only the document root is validated."""
+    mod = _load()
+    if use_yaml and not mod._HAS_YAML:
+        pytest.skip("PyYAML is not installed")
+    monkeypatch.setattr(mod, "_HAS_YAML", use_yaml)
+    if not use_yaml:
+        monkeypatch.setattr(mod, "yaml", None)
+    text = _VPS + nested
+    path = tmp_path / f"nested-{use_yaml}.yaml"
+    path.write_text(text, encoding="utf-8")
+
+    monkeypatch.delenv("HERMES_CONTEXT_MCP", raising=False)
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 0
+    assert path.read_text(encoding="utf-8") == text
+
+    monkeypatch.setenv("HERMES_CONTEXT_MCP", "0")
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 0
+    assert path.read_text(encoding="utf-8") == text
+    assert mod.process_path(path, write=False, template=TEMPLATE) == 0
+    assert path.read_text(encoding="utf-8") == text
+
+    monkeypatch.setenv("HERMES_CONTEXT_MCP", "1")
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 0
+    updated = path.read_text(encoding="utf-8")
+    assert nested in updated
+    assert "mcp-jarvise-context" in updated
+    assert "# OWNER-NOTE-KEEP\n" in updated
+    _assert_no_secrets(_quiet(capsys))
 
 
 def test_flow_map_and_duplicate_mcp_keys_are_refused(monkeypatch: pytest.MonkeyPatch) -> None:
