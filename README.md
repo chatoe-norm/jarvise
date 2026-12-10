@@ -147,8 +147,8 @@ Exit codes: `0` finished, `1` startup or missing config, `2` the agent ran and f
 
 - Deployment ladder: paper → manual approval → autonomy
 - Ingest HTTP is **GET-only** market data
-- OpenClaw MCP: research/signal context only until manual-approval phase
-- OpenClaw paper notes: `data/openclaw/exports` → `jarvise rag sync-openclaw` → Qdrant `kind=openclaw` (plugin: `plugins/jarvise-openclaw`)
+- Hermes writes the news digest under `data/hermes/digests` (profile `hermes`; GitHub Deploy does not start it)
+- Tactic notes: `data/openclaw/exports` → `jarvise rag sync-openclaw` → Qdrant `kind=openclaw` (archived skills: `docs/archive/openclaw/plugins/jarvise-openclaw`)
 
 ## License
 

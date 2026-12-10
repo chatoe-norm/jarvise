@@ -95,13 +95,21 @@ def test_hermes_image_pin_gateway_run_and_isolation() -> None:
 
     ingest = _service_block(text, "hermes-ingest")
     assert _networks(ingest) == {"hermes_api", "hermes_ingress"}
+    assert "JARVISE_HERMES_DIGEST_DIR=${HERMES_INGEST_DIGEST_DIR:-/data/hermes/digests}" in ingest
+    assert "JARVISE_HERMES_STATE_DIR=/data/hermes/adapter" in ingest
+    assert "JARVISE_HERMES_SMOKE_STATE_DIR=/data/hermes/adapter-smoke" in ingest
+    assert "JARVISE_HERMES_SHARED_LOCK=/data/hermes/adapter/locks/shared-admission.lock" in ingest
+    assert "./data/hermes/adapter:/data/hermes/adapter" in ingest
+    assert "./data/hermes/adapter:/data/hermes/adapter:ro" not in ingest
+    assert "./data/hermes/adapter-smoke:/data/hermes/adapter-smoke" in ingest
+    assert "./data/hermes/digests:/data/hermes/digests" in ingest
     assert "pilot-digests" in ingest
     assert "hermes_egress" not in _networks(ingest)
     assert "hermes_net" not in _networks(ingest)
 
     n8n = _networks(_service_block(text, "n8n"))
     assert "hermes_ingress" in n8n
-    assert "openclaw_net" in n8n
+    assert "openclaw_net" not in n8n
     assert "8642" not in PROD.read_text(encoding="utf-8")
 
     for name in ("hermes_net", "hermes_api", "hermes_ingress", "hermes_dashboard"):
@@ -117,13 +125,29 @@ def test_hermes_image_pin_gateway_run_and_isolation() -> None:
     assert 'com.docker.network.bridge.enable_ip_masquerade: "false"' in publish_net
 
 
-def test_openclaw_still_default_and_isolated() -> None:
+def test_openclaw_service_is_gone() -> None:
     text = COMPOSE.read_text(encoding="utf-8")
-    openclaw = _service_block(text, "openclaw")
-    assert "profiles:" not in openclaw
-    assert _networks(openclaw) == {"openclaw_net"}
-    assert "mem_limit: 4g" in openclaw
-    assert "ghcr.io/openclaw/openclaw:2026.9.8" in openclaw
+    assert re.search(r"^  openclaw:\n", text, re.M) is None
+    assert "openclaw_net" not in text
+    jobs = _service_block(text, "jobs")
+    assert "./data/hermes/digests:/digests:ro" in jobs
+    assert "./data/hermes/digests:/app/data/hermes/digests:ro" in jobs
+    data_at = jobs.index("./data:/app/data")
+    nested_at = jobs.index("./data/hermes/digests:/app/data/hermes/digests:ro")
+    assert data_at < nested_at
+    assert "JARVISE_NEWS_DIGEST_DIR=/digests" in jobs
+    assert "JARVISE_SHADOW_DIGEST_DIR=/digests" in jobs
+
+
+def test_jobs_digest_resolvers_share_the_read_only_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """News, shadow veto, and slot-check use the same jobs path."""
+    monkeypatch.setenv("JARVISE_NEWS_DIGEST_DIR", "/digests")
+    monkeypatch.setenv("JARVISE_SHADOW_DIGEST_DIR", "/digests")
+    from jarvise.digest_slot import digest_dir as slot_digest_dir
+    from jarvise_context.news_sources import default_digest_dir
+    from jarvise_paper.shadow_veto import digest_dir
+
+    assert default_digest_dir() == digest_dir() == slot_digest_dir() == Path("/digests")
 
 
 _HERMES_PROFILE_FLAG = re.compile(
@@ -545,13 +569,11 @@ def test_hermes_openrouter_key_is_not_the_shared_host_key() -> None:
     text = COMPOSE.read_text(encoding="utf-8")
     hermes = _service_block(text, "hermes")
     jobs = _service_block(text, "jobs")
-    openclaw = _service_block(text, "openclaw")
     assert "OPENROUTER_API_KEY=${JARVISE_HERMES_OPENROUTER_KEY:-}" in hermes
     assert "${OPENROUTER_API_KEY" not in hermes
     assert "OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}" not in hermes
     assert "API_SERVER_KEY=${JARVISE_HERMES_API_KEY:-}" in hermes
     assert "OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}" in jobs
-    assert "OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}" in openclaw
     egress = _service_block(text, "hermes-egress")
     assert (
         "JARVISE_HERMES_CONNECT_ALLOWLIST=${JARVISE_HERMES_CONNECT_ALLOWLIST-/config/hermes/connect-allowlist.json}"
@@ -589,14 +611,12 @@ def test_hermes_workflow_inactive_fixed_body() -> None:
     blob = json.dumps(workflow)
     assert "hermes-ingest:8092/ingest" in blob
     assert "__JARVISE_HERMES_INGEST_TOKEN__" in blob
-    assert "660000" in blob
+    assert '"timeout": 660000' in blob
+    assert '"timeout": 600000' not in blob
     assert "hooks/agent" not in blob
     assert "executeCommand" not in blob
-    openclaw = json.loads((WORKFLOWS / "jarvise-news-ingest.json").read_text(encoding="utf-8"))
-    assert openclaw["id"] == "jrvsNewsIngest0719"
-    oc_blob = json.dumps(openclaw)
-    assert "http://openclaw:18789/hooks/agent" in oc_blob
-    assert "660000" in oc_blob
+    assert "openclaw" not in blob.lower()
+    assert not (WORKFLOWS / "jarvise-news-ingest.json").exists()
 
 
 _CRED_NAMES = (

@@ -4,8 +4,7 @@
 #   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 #
 # Requires Docker Compose v2.24+ (!override). Redis/Qdrant: internal network only.
-# openclaw stays on openclaw_net from docker-compose.yml. This file only rebinds
-# the Control UI to Tailscale. Recreate with both files so the bind is not lost.
+# Recreate with both files so the Tailscale binds are not lost.
 
 services:
   redis:
@@ -22,10 +21,6 @@ services:
       N8N_PROTOCOL: http
       N8N_SECURE_COOKIE: ${N8N_SECURE_COOKIE:-false}
       WEBHOOK_URL: http://${TAILSCALE_IP}:${N8N_PORT:-5678}/
-
-  openclaw:
-    ports: !override
-      - "${TAILSCALE_IP:?Set TAILSCALE_IP to the VPS Tailscale IPv4}:${OPENCLAW_PORT:-18789}:18789"
 
   web:
     ports: !override

@@ -82,37 +82,15 @@ From your laptop (on Tailscale):
 |---------|-----|
 | Command Dashboard | `http://$TAILSCALE_IP:8080/` (Home / Paper / Decisions / Exchange / Ops) |
 | n8n | `http://$TAILSCALE_IP:5678/` |
-| OpenClaw | `http://$TAILSCALE_IP:18789/` |
+| Hermes dashboard | Tailscale only, `${HERMES_DASHBOARD_PORT:-9119}` on `hermes-dashboard-proxy` when the `hermes` profile is up |
 
-## 5. OpenClaw + OpenRouter (one-time)
+## 5. Hermes digest (OpenClaw retired 2026-12-10)
 
-```bash
-bash infra/docker/seed-openclaw-config.sh
-docker compose exec openclaw openclaw onboard --auth-choice openrouter-api-key
-# or set OPENROUTER_API_KEY in .env and edit data/openclaw/openclaw.json
-```
+OpenClaw is not in compose. Do not run the archived seed scripts. News digests are `data/hermes/digests`, written by `hermes-ingest`. Owner steps after merge: `docs/ops/hermes-stage-a.md` (Post-merge ops runbook). GitHub Deploy does not start the `hermes` profile.
 
-Ensure primary model is `openrouter/openrouter/auto`. Keep `OPENCLAW_PAPER_ONLY=true` — research/signal only, **no order placement tools**. Set `OPENCLAW_GATEWAY_TOKEN` in `.env` (compose passes it through).
+Tactic notes still use `data/openclaw/exports/*.md` → `jarvise rag sync-openclaw`. That directory is not the news digest. Deploy does not delete `data/openclaw`. Nightly `infra/backup/backup.sh` stores `data/openclaw/exports/tactics` as `tactics.tgz` when that directory exists (listed in `SHA256SUMS`). `--all` restores it only when the manifest lists it. `--tactics` restores the files and does not start a container.
 
-Deploy does **not** auto-seed or onboard OpenClaw (keeps secrets out of CI).
-
-### Bind layout (state vs Jarvise exports)
-
-Per [OpenClaw docs](https://docs.openclaw.ai/concepts/agent-workspace): agent **workspace** (persona files like `AGENTS.md` / `SOUL.md`) is separate from Gateway **state**.
-
-- Host `data/openclaw/` → container `/home/node/.openclaw` = OpenClaw **state** (`openclaw.json`, credentials, agent DB, managed skills). Not the agent workspace.
-- Skills pack: compose mounts `plugins/jarvise-openclaw` → `/plugins/jarvise-openclaw`, loaded via `skills.load.extraDirs` in the seeded config (do not add undocumented root keys like `_jarvise`).
-- Jarvise paper drop-folder (convention, not an OpenClaw core path): `data/openclaw/exports/*.md` → container `/home/node/.openclaw/exports/` → `jarvise rag sync-openclaw`.
-
-### Post-seed checks
-
-1. Open Control UI at `http://$TAILSCALE_IP:18789/` and paste the gateway token from `.env` (`OPENCLAW_GATEWAY_TOKEN`) into Settings.
-2. Confirm skills inside the container:
-
-```bash
-docker compose exec openclaw openclaw skills list    # expect jarvise-paper-research, jarvise-doctrine-rag
-```
-3. Sync paper notes into doctrine RAG:
+### Sync tactic notes into doctrine RAG
 
 ```bash
 docker compose --profile tools run --rm worker jarvise rag sync-openclaw
@@ -174,17 +152,16 @@ After NotebookLM auth works, enable **both**:
 1. **n8n** workflow `Jarvise RAG refresh` (every 6h → `POST http://jobs:8090/jobs/rag-refresh`)
 2. **Host cron** calling [`infra/n8n/jarvise-rag-index.sh`](../../infra/n8n/jarvise-rag-index.sh) (wrapper → `run-rag-refresh.sh`) as a fallback if n8n is down — pick one primary to avoid double-refresh; prefer n8n, keep cron commented unless needed.
 
-Import workflows once inside the n8n container. Jobs calls need `X-Jarvise-Token`. The committed files keep `__JARVISE_JOBS_TOKEN__`. Render from the env value, then import the rendered copies. Do not import `jarvise-live-reconcile.json` while live trading is off. That render script also skips `jarvise-news-backfill.json`; render that file only with `infra/docker/render-n8n-news-backfill.sh`. Deploy does not edit `/opt/jarvise/.env` and does not remove `mcp.servers.jarvise-redis` from the VPS `data/openclaw/openclaw.json`; that removal is an owner step after the container is recreated with both compose files.
+Import workflows once inside the n8n container. Jobs calls need `X-Jarvise-Token`. The committed files keep `__JARVISE_JOBS_TOKEN__`. Render from the env value, then import the rendered copies. Do not import `jarvise-live-reconcile.json` while live trading is off. The jobs render script skips `jarvise-hermes-ingest.json` and `jarvise-hermes-backfill.json`. Render those with `infra/docker/render-n8n-hermes-ingest.sh`. Deploy does not edit `/opt/jarvise/.env`.
 
 ```bash
 # set JARVISE_JOBS_TOKEN in /opt/jarvise/.env first (owner only; agents do not edit that file)
 cd /opt/jarvise && set -a && . ./.env && set +a
 bash infra/docker/render-n8n-jobs-workflows.sh
-# the script prints docker cp / import / publish lines and skips live-reconcile and the news backfill
-docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d openclaw
+# the script prints a cat-into-container import, then import, and skips live-reconcile and the Hermes digest workflows
 ```
 
-News ingest is separate: `infra/docker/seed-openclaw-ingest-agent.sh` renders `__OPENCLAW_HOOK_TOKEN__`. A missed 07:00 or 19:00 slot is covered by the inactive backfill workflow below.
+Hermes news ingest is separate. See the backfill section and `docs/ops/hermes-stage-a.md`.
 
 A bulk import of `/workflows` loads the unrendered placeholders. Use the render script above.
 
@@ -203,40 +180,23 @@ Cron fallback (optional):
 0 */6 * * * cd /opt/jarvise && bash infra/n8n/jarvise-rag-index.sh >>/var/log/jarvise-rag.log 2>&1
 ```
 
-### Missed news-digest backfill
+### Hermes news digest and missed-slot backfill
 
-`infra/n8n/workflows/jarvise-news-backfill.json` (`jrvsNewsBackfill0720`, "Jarvise news ingest backfill") is inactive in git and is not imported by deploy. At 07:20 and 19:20 Asia/Bangkok it asks jobs whether that slot's OpenClaw digest is missing and, only then, POSTs `http://openclaw:18789/hooks/agent` once.
+`jrvsHermesIngest0719` (`jarvise-hermes-ingest.json`) is inactive in git. At 07:00 and 19:00 Asia/Bangkok it POSTs the current Bangkok slot to `http://hermes-ingest:8092/ingest`. `jrvsHermesBackfill0720` (`jarvise-hermes-backfill.json`) at 07:20 and 19:20 asks jobs whether that slot is missing and, only when `fire` is true, POSTs `{slot: slot_label}` to the same adapter. A repeat of a published slot is a replay.
 
-n8n cannot read the digest directory. Its container mounts `/workflows` and `~/.n8n` only. The check is `POST http://jobs:8090/jobs/digest-slot-check`. Jobs sees the digests on the read-only mount `/digests` (`JARVISE_SHADOW_DIGEST_DIR`, helper `digest_dir()`) and can write one Redis key. The endpoint does not read digest text, does not write or create a digest file, and does not return a directory path or any secret.
+n8n cannot read the digest directory. The check is `POST http://jobs:8090/jobs/digest-slot-check`. Jobs sees the digests on the read-only mount `/digests` (`data/hermes/digests`, `JARVISE_SHADOW_DIGEST_DIR`) and can write one Redis key. The endpoint does not read digest text, does not write a digest file, and does not return a directory path or any secret. It returns `slot_label` (`YYYY-MM-DDTHH`, the label the adapter admits) and `file`.
 
-The slot is the latest 07:00 or 19:00 Asia/Bangkok at or before now. The expected file is that instant in UTC, `YYYY-MM-DD-HH.md`: 07:00 Bangkok is `…-00.md` and 19:00 Bangkok is `…-12.md`, on the same calendar date. The check fires only when now is 15 to 120 minutes after the slot. Any other time returns `fire: false`, `reason: outside_window`, so a manual run does not backfill an old slot.
+The slot is the latest 07:00 or 19:00 Asia/Bangkok at or before now. The expected file is that instant in UTC: 07:00 Bangkok is `…-00.md` and 19:00 Bangkok is `…-12.md`. The check fires only when now is 15 to 120 minutes after the slot. Any other time returns `fire: false`, `reason: outside_window`.
 
-`JARVISE_DIGEST_PRODUCER` empty or `openclaw` means OpenClaw is the producer. `hermes`, or any other value, makes this check a no-op (`producer_not_openclaw`). Hermes already has its own idempotent slot path. A Hermes backfill is out of scope.
+Unset `JARVISE_DIGEST_PRODUCER` or `hermes` means Hermes. `openclaw` or any other value is `unknown` (`producer_not_hermes`): the check does not fire, and a missing digest still alerts.
 
-If the expected file exists, including a zero-byte file, the result is `digest_present` and nothing is claimed. A missing file is claimed with Redis `SET jarvise:digest-backfill:<filename> NX EX 21600` (6 hours). Only the call that wins the claim returns `fire: true` (`reason: claimed`). A later call in the same slot is `already_claimed`. If Redis is unset or errors, the check fails closed (`redis_unavailable`; the log records the exception type only) and does not fire. That response is still HTTP 200 so the workflow can read `fire` instead of treating fail-closed as a transport error.
+If the expected file exists, including a zero-byte file, the result is `digest_present` and nothing is claimed. A missing file is claimed with Redis `SET jarvise:digest-backfill:<filename> NX EX 21600` (6 hours). Only the call that wins the claim returns `fire: true` (`reason: claimed`). A later call in the same slot is `already_claimed`. If Redis is unset or errors, the check fails closed (`redis_unavailable`) and does not fire. That response is still HTTP 200.
 
-A hook run still in progress is not directly visible: the digest file is written at the end. Two guards cover that. The workflow runs at :20, after the 600 second hook timeout, so a run that started on time has finished or timed out. The check also returns `recent_activity` when any `*.md` in the digest directory was modified in the last 10 minutes (existence and mtime only). A run that has not touched the directory yet is not detected.
+The check also returns `recent_activity` when any `*.md` in the digest directory was modified in the last 10 minutes. The endpoint ignores the kill switch on purpose. It does not ingest, enqueue, or place orders.
 
-The endpoint ignores the kill switch on purpose. It is read-only apart from the claim key, same posture as `POST /jobs/ingest-health`: it does not ingest, enqueue, or place orders, and a missed digest should still be reported while the switch is engaged.
+`infra/docker/render-n8n-jobs-workflows.sh` skips both Hermes files. Render them with `infra/docker/render-n8n-hermes-ingest.sh`. That script reads both tokens from the environment, writes mode `0600` files in a mode `0700` temp directory, does not print tokens, and prints a `cat` into the n8n container. Do not copy a root `0600` file in with the container cp command.
 
-`infra/docker/render-n8n-jobs-workflows.sh` skips this file because it also contains the OpenClaw hook placeholder, and that script renders every other workflow that calls `jobs:8090`. Render it only with `infra/docker/render-n8n-news-backfill.sh`. That script reads `JARVISE_JOBS_TOKEN` from the environment and the hook token from `data/openclaw/hook-token`, writes a mode `0600` file in a mode `0700` temp directory, refuses if a placeholder remains, does not print tokens, and prints docker commands without running them.
-
-Owner activation, from `/opt/jarvise`, after the owner has loaded `.env` (agents do not edit that file):
-
-1. `bash infra/docker/render-n8n-news-backfill.sh`
-2. Run the printed `docker cp` and `n8n import:workflow` for this file only.
-3. Turn it on with `n8n publish:workflow --id=jrvsNewsBackfill0720` and an n8n restart, or activate `jrvsNewsBackfill0720` in the n8n UI.
-
-Caveats:
-
-- (a) Default is off. The committed workflow has `"active": false`. Nothing in deploy, compose, or the jobs render script imports or activates it.
-- (b) On n8n 2.40.0, `n8n import:workflow` deactivates an already-active workflow it overwrites, and `--activeState=fromJson` is refused. Importing this new id `jrvsNewsBackfill0720` does not overwrite the other workflows. Do not re-import `jrvsNewsIngest0719` that way unless you publish it again afterwards. `publish:workflow` takes effect only after an n8n restart. Restart outside :14–:27 Asia/Bangkok and away from 07:00, 19:00, and :20. Activating in the n8n UI needs no restart.
-- (c) n8n caps `waitBetweenTries` at 5000 ms (`Math.min(5000, …)`) and clamps `maxTries` to 2..5, so an n8n retry cannot bridge a ~75 s gateway freeze. The hook node sets no `retryOnFail`. One check at :20 is the fallback, and it runs the hook once.
-- (d) Do not use "Retry execution" on a failed backfill run in the n8n UI. It resumes at the hook node with the saved input and skips the digest and Redis checks, so it can fire a second time for the same slot. Let the next scheduled run decide.
-- (d) `POST /jobs/digest-slot-check` only reads file existence and mtime under `/digests` (read-only mount) and writes one Redis claim key.
-- (e) Rollback: unpublish or delete workflow `jrvsNewsBackfill0720` in the n8n UI. The claim key expires after 6 hours. No digest file is removed.
-
-Follow-up: the live workflow `jrvsNewsIngest0719` carries the hook token in the HTTP header after `infra/docker/seed-openclaw-ingest-agent.sh` renders it. Move that header to an n8n credential or an environment expression. The git copy keeps the placeholder. Do not commit a token.
+Owner activation is the post-merge runbook in `docs/ops/hermes-stage-a.md`. CLI import deactivates and does not activate. Turn the two workflows on in the n8n UI after the owner's OK. Do not use "Retry execution" on a failed backfill: it can skip the slot-check. A re-fire of an already-published slot is still a replay in the adapter. Rollback: deactivate both Hermes workflows and stop `hermes-ingest`. Digests stay immutable.
 
 ## 8. Updates
 

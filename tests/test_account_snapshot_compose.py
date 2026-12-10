@@ -23,7 +23,6 @@ _UNCHANGED = (
     "qdrant",
     "n8n",
     "worker",
-    "openclaw",
     "web",
     "prometheus",
     "grafana",
@@ -42,7 +41,19 @@ _UNCHANGED = (
 # gains the dashboard env; hermes-dashboard-proxy is a new service outside this blob.
 # Re-pinned again for the proxy comment: it is the only container whose published
 # host port is the dashboard, and the only dashboard-facing member of hermes_publish.
-_UNCHANGED_SHA = "e4823709de2df930a96157840dbcebe9e2557da6a5c19ee8cc686f2f6f6d39f8"
+# Re-pinned for feat/retire-openclaw: the openclaw service block is gone, so it
+# is no longer in this blob. qdrant and n8n drop openclaw_net. hermes-ingest
+# writes data/hermes/digests and still mounts pilot-digests for smoke only.
+# Re-pinned again when JARVISE_HERMES_DIGEST_DIR became
+# ${HERMES_INGEST_DIGEST_DIR:-/data/hermes/digests} so smoke can point at
+# /data/hermes/pilot-digests without changing the default mount.
+# Re-pinned when hermes-ingest gained JARVISE_HERMES_SMOKE_STATE_DIR and the
+# ./data/hermes/adapter-smoke mount, so smoke admission state is not the
+# production adapter directory.
+# Re-pinned when hermes-ingest gained JARVISE_HERMES_SHARED_LOCK on the existing
+# read-write ./data/hermes/adapter mount, so smoke and production share one
+# admission lock. No new volume.
+_UNCHANGED_SHA = "7503a487b24b0cae7281b80a5a45da6f718d1bd7f043c4e23a89fd003d04feab"
 # web and worker environment blocks (including the PR #434 FX env on main). Jobs is allowed to grow for the reader.
 # Jobs environment block on main 2da7575 (PR #441 base), without the reader lines this branch adds.
 _JOBS_BASE_ENV_SHA = "ef42af80c2309161c418cda62edd2a9a2f42a6ce351fda0794b9b671eeb855ad"
@@ -93,7 +104,8 @@ _JOBS_READER_EMPTY = (
 )
 # Re-pinned for feat/hermes-dashboard-tailscale: networks gain hermes_dashboard
 # and hermes_publish only.
-_NETWORKS_SHA = "b679a95dca3be5e52e943098773da81df861444c31c3629c05cab7eebabf116d"
+# Re-pinned for feat/retire-openclaw: openclaw_net is removed. Hermes nets unchanged.
+_NETWORKS_SHA = "5bfb02f0204ffb66a5ebcc052145c107d8fa4d2ce8bbcb2397ba274f0f169680"
 _JOBS_HEALTH = (
     "    healthcheck:\n"
     '      test: ["CMD", "python", "-c", "import urllib.request; '
@@ -441,6 +453,8 @@ def test_web_and_worker_env_unchanged() -> None:
                 "JARVISE_PARTNER_RESET_",
                 "JARVISE_PARTNER_RETIRE_",
                 "Partner ledger epoch reset.",
+                # Read-only news digest path. The shadow dir line was already on jobs.
+                "JARVISE_NEWS_DIGEST_DIR",
             )
         )
     )
@@ -500,6 +514,8 @@ def test_jobs_forwards_the_account_snapshot_reader() -> None:
 
 def test_other_services_and_deploy_do_not_select_the_writer() -> None:
     text = COMPOSE.read_text(encoding="utf-8")
+    assert "openclaw" not in _UNCHANGED
+    assert re.search(r"^  openclaw:\n", text, re.M) is None
     blob = "\n".join(_service_block(text, name) for name in _UNCHANGED)
     assert hashlib.sha256(_without_username_settings(blob).encode()).hexdigest() == _UNCHANGED_SHA
     networks = re.search(r"^networks:\n(.*)^volumes:\n", text, re.M | re.S)

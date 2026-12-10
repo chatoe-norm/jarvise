@@ -47,7 +47,7 @@
         280,
         0
       ],
-      "notes": "NotebookLM + fetch + Firecrawl + openclaw into Qdrant. Respects kill switch. No order placement. Requires nlm profile chatoe under data/nlm (NOTEBOOKLM_MCP_CLI_PATH)."
+      "notes": "NotebookLM + fetch + Firecrawl + tactic notes into Qdrant. Respects kill switch. No order placement. Requires nlm profile chatoe under data/nlm (NOTEBOOKLM_MCP_CLI_PATH)."
     }
   ],
   "connections": {

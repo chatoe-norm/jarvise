@@ -5,7 +5,7 @@ description: Read-only Binance public intel for Jarvise paper research — token
 
 # Jarvise Binance intel (Cursor)
 
-The canonical skill is [`plugins/jarvise-openclaw/skills/jarvise-binance-intel/SKILL.md`](../../../plugins/jarvise-openclaw/skills/jarvise-binance-intel/SKILL.md). **Read it in full and follow it**: endpoint allowlist, request conventions, doctrine mapping, and the "Never" list. This file only adds Cursor-specific notes, so the two copies cannot drift.
+The canonical skill is [`docs/archive/openclaw/plugins/jarvise-openclaw/skills/jarvise-binance-intel/SKILL.md`](../../../docs/archive/openclaw/plugins/jarvise-openclaw/skills/jarvise-binance-intel/SKILL.md). **Read it in full and follow it**: endpoint allowlist, request conventions, doctrine mapping, and the "Never" list. OpenClaw is retired; this file is history. This file only adds Cursor-specific notes, so the two copies cannot drift.
 
 Adopt/exclude/deny matrix: [`data/analytics/sources/binance-skills-hub-jarvise.txt`](../../../data/analytics/sources/binance-skills-hub-jarvise.txt). Exchange map: [`docs/exchange/binance-for-jarvise.md`](../../../docs/exchange/binance-for-jarvise.md).
 

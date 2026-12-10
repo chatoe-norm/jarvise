@@ -54,6 +54,7 @@ from jarvise_intel.gateway import (
 logger = logging.getLogger("jarvise_intel")
 
 MAX_BODY = 4096
+_DEFAULT_SMOKE_STATE_DIR = Path("/data/hermes/adapter-smoke")
 SECRET_RE = re.compile(r"(?i)(authorization|api[_-]?key|token|bearer|password)\s*[:=]\s*\S+")
 # Pinned Hermes RunIdempotencyStore retains terminal keys 24h; stay strictly inside (T1).
 IDEMPOTENCY_SAFE_HORIZON_S = 23 * 3600
@@ -63,6 +64,19 @@ def redact(text: str) -> str:
     return SECRET_RE.sub(r"\1=[REDACTED]", text)
 
 
+def _path_is_same_or_inside(child: Path, parent: Path) -> bool:
+    """True when child is parent or a directory inside it (after resolve)."""
+    child_resolved = child.resolve()
+    parent_resolved = parent.resolve()
+    if child_resolved == parent_resolved:
+        return True
+    try:
+        child_resolved.relative_to(parent_resolved)
+    except ValueError:
+        return False
+    return True
+
+
 class AdapterConfig:
     def __init__(self) -> None:
         self.ingest_token = (os.environ.get("JARVISE_HERMES_INGEST_TOKEN") or "").strip()
@@ -70,20 +84,38 @@ class AdapterConfig:
         self.provider = (os.environ.get("HERMES_PROVIDER") or "").strip()
         self.model = (os.environ.get("HERMES_MODEL") or "").strip()
         self.gateway_url = (os.environ.get("JARVISE_HERMES_GATEWAY_URL") or "http://hermes:8642").strip()
-        self.digest_dir = Path(os.environ.get("JARVISE_HERMES_DIGEST_DIR") or "/data/hermes/pilot-digests")
-        self.state_dir = Path(os.environ.get("JARVISE_HERMES_STATE_DIR") or "/data/hermes/adapter")
+        self.digest_dir = Path(os.environ.get("JARVISE_HERMES_DIGEST_DIR") or "/data/hermes/digests")
+        self.production_state_dir = Path(os.environ.get("JARVISE_HERMES_STATE_DIR") or "/data/hermes/adapter")
+        self.smoke = (os.environ.get("JARVISE_HERMES_SMOKE") or "").strip() == "1"
+        if self.smoke:
+            smoke_state = (os.environ.get("JARVISE_HERMES_SMOKE_STATE_DIR") or "").strip()
+            self.state_dir = Path(smoke_state) if smoke_state else _DEFAULT_SMOKE_STATE_DIR
+        else:
+            self.state_dir = self.production_state_dir
         self.prompt_path = Path(
             os.environ.get("JARVISE_HERMES_PROMPT_PATH") or "/config/hermes/ingest-prompt.md"
         )
         self.source_policy_path = Path(
             os.environ.get("JARVISE_HERMES_SOURCE_POLICY") or "/config/hermes/source-policy.json"
         )
-        self.smoke = (os.environ.get("JARVISE_HERMES_SMOKE") or "").strip() == "1"
         self.host = os.environ.get("HERMES_INGEST_HOST", "0.0.0.0")
         self.port = int(os.environ.get("HERMES_INGEST_PORT", "8092"))
         self.deadline_s = float(os.environ.get("JARVISE_HERMES_DEADLINE_S", "600"))
         # Injected clock for tests; production uses wall clock.
         self.now: datetime | None = None
+
+    def shared_lock_path(self) -> Path:
+        """Lock file both modes take before a paid run.
+
+        Compose sets ``JARVISE_HERMES_SHARED_LOCK`` on the production adapter
+        mount (read-write, already mounted for smoke). Unset, the file is
+        ``<production state>/locks/shared-admission.lock``. Slot records stay
+        in each mode's own directory.
+        """
+        override = (os.environ.get("JARVISE_HERMES_SHARED_LOCK") or "").strip()
+        if override:
+            return Path(override)
+        return self.production_state_dir / "locks" / "shared-admission.lock"
 
     def provider_ready(self) -> bool:
         return bool(self.api_key and self.provider and self.model and self.ingest_token)
@@ -538,6 +570,9 @@ def _recover_create_unconfirmed(
                 scope_hash=stored_scope,
             )
             return 409, {"ok": False, "error": "owner_recovery_required", "slot": slot.label}
+        blocked = _peer_unresolved_block(cfg)
+        if blocked is not None:
+            return blocked
         try:
             run_id = create_run(
                 gateway,
@@ -830,6 +865,43 @@ def _block_other_active_admission(
     return 409, {"ok": False, "error": "admission_busy", "slot": other}
 
 
+def _peer_admission_dir(cfg: AdapterConfig) -> Path | None:
+    """The other mode's state directory, or None when it is this mode's directory."""
+    if cfg.smoke:
+        peer = cfg.production_state_dir
+    else:
+        raw = (os.environ.get("JARVISE_HERMES_SMOKE_STATE_DIR") or "").strip()
+        peer = Path(raw) if raw else _DEFAULT_SMOKE_STATE_DIR
+    try:
+        if peer.resolve() == cfg.state_dir.resolve():
+            return None
+    except OSError:
+        return peer
+    return peer
+
+
+def _peer_unresolved_block(cfg: AdapterConfig) -> tuple[int, dict[str, Any]] | None:
+    """429 when the other directory still has an unresolved admission.
+
+    Unresolved is the durable blocking set: running, unknown, create_unconfirmed,
+    and owner_recovery_required. Does not write either directory.
+    """
+    peer = _peer_admission_dir(cfg)
+    if peer is None:
+        return None
+    try:
+        rows = list_unresolved_slot_records(peer)
+    except ActiveAdmissionError as exc:
+        return 409, {"ok": False, "error": "admission_state_invalid", "detail": exc.reason}
+    if not rows:
+        return None
+    return 429, {
+        "ok": False,
+        "error": "inflight_busy",
+        "slot": str(rows[0].get("slot") or ""),
+    }
+
+
 def _peek_blocking(cfg: AdapterConfig) -> dict[str, Any] | None:
     try:
         still = load_active_admission(cfg.state_dir)
@@ -843,6 +915,8 @@ def _peek_blocking(cfg: AdapterConfig) -> dict[str, Any] | None:
 def handle_ingest(cfg: AdapterConfig, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     if not cfg.provider_ready():
         return 503, {"ok": False, "error": "provider_unconfigured"}
+    if cfg.smoke and _path_is_same_or_inside(cfg.state_dir, cfg.production_state_dir):
+        return 400, {"ok": False, "error": "smoke_state_not_isolated"}
 
     slot_raw = body.get("slot")
     if not isinstance(slot_raw, str) or not slot_raw.strip():
@@ -852,12 +926,14 @@ def handle_ingest(cfg: AdapterConfig, body: dict[str, Any]) -> tuple[int, dict[s
 
     try:
         slot = parse_slot(slot_raw, smoke_allowed=cfg.smoke)
+        if cfg.smoke and not slot.smoke:
+            return 400, {"ok": False, "error": "smoke_slot_required"}
         assert_current_slot(slot, now=cfg.now, smoke_allowed=cfg.smoke)
         assert_smoke_confined(slot, cfg.digest_dir)
     except ValueError as exc:
         return 400, {"ok": False, "error": str(exc)}
 
-    if not try_acquire_inflight(cfg.state_dir):
+    if not try_acquire_inflight(lock_path=cfg.shared_lock_path()):
         return 429, {"ok": False, "error": "inflight_busy"}
 
     try:
@@ -928,6 +1004,10 @@ def handle_ingest(cfg: AdapterConfig, body: dict[str, Any]) -> tuple[int, dict[s
             return 200, {"ok": True, "replay": True, "result": existing}
         if block:
             return 409, {"ok": False, "error": block}
+
+        blocked = _peer_unresolved_block(cfg)
+        if blocked is not None:
+            return blocked
 
         try:
             instructions = _load_prompt(cfg.prompt_path)

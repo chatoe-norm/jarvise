@@ -305,7 +305,7 @@ function NewsCard({ news }: { news: NewsHome | null | undefined }) {
           </span>
         </div>
         <CardDescription>
-          สรุปประเด็นข่าวเฝ้าระวังจาก OpenClaw พร้อมบริบทผลกระทบต่อตลาด (Context only, Not a trade signal)
+          สรุปประเด็นข่าวเฝ้าระวังจาก Hermes พร้อมบริบทผลกระทบต่อตลาด (Context only, Not a trade signal)
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-3 text-sm">

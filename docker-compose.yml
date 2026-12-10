@@ -1,4 +1,4 @@
-# Jarvise background plane — Redis, Qdrant RAG, n8n, worker, OpenClaw, control web
+# Jarvise background plane — Redis, Qdrant RAG, n8n, worker, Hermes (profile), control web
 # Paper analytics / research only. No order placement / live trading.
 #
 # Dev (default): ports on 127.0.0.1
@@ -29,9 +29,8 @@ services:
   qdrant:
     image: qdrant/qdrant:v1.19.1
     restart: unless-stopped
-    # jarvise_net for jobs/web; openclaw_net so the OpenClaw Qdrant MCP can read
-    # without a path to Redis, jobs, or web.
-    networks: [jarvise_net, openclaw_net]
+    # jarvise_net for jobs/web. Hermes has no path to Qdrant.
+    networks: [jarvise_net]
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
     mem_limit: 1g
@@ -52,9 +51,9 @@ services:
   n8n:
     image: n8nio/n8n:2.40.0
     restart: unless-stopped
-    # jarvise_net reaches jobs; openclaw_net reaches the OpenClaw hook only.
-    # hermes_ingress reaches hermes-ingest only when the hermes profile is enabled.
-    networks: [jarvise_net, openclaw_net, hermes_ingress]
+    # jarvise_net reaches jobs. hermes_ingress reaches hermes-ingest only when
+    # the hermes profile is enabled.
+    networks: [jarvise_net, hermes_ingress]
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
     mem_limit: 768m
@@ -228,6 +227,7 @@ services:
       - JARVISE_HTTP_RETRIES=${JARVISE_HTTP_RETRIES:-3}
       - JARVISE_JOBS_TOKEN=${JARVISE_JOBS_TOKEN:-}
       - JOBS_PORT=8090
+      - JARVISE_NEWS_DIGEST_DIR=/digests
       - JARVISE_SHADOW_DIGEST_DIR=/digests
       - JARVISE_DB=${JARVISE_DB:-/app/data/analytics/jarvise.db}
       # Owner p owner dep|wd max transfer age (h, 1..48) and historical CLI lookback (days, 1..365).
@@ -321,7 +321,11 @@ services:
       - "${HERMES_ACCOUNT_SNAPSHOT_SHARED_GID:-10011}"
     volumes:
       - ./data:/app/data
-      - ./data/openclaw/workspace-ingest/digests:/digests:ro
+      # Nested read-only mount over the writable parent. Code that still resolves
+      # data/hermes/digests under /app/data cannot write the canonical tree.
+      # JARVISE_NEWS_DIGEST_DIR and JARVISE_SHADOW_DIGEST_DIR both point at /digests.
+      - ./data/hermes/digests:/digests:ro
+      - ./data/hermes/digests:/app/data/hermes/digests:ro
       - ./config:/app/config:ro
       - ./secrets:/opt/jarvise/secrets:ro
       - ${NLM_HOME:-./data/nlm}:/home/jarvise/.nlm
@@ -431,52 +435,6 @@ services:
       timeout: ${HERMES_ACCOUNT_SNAPSHOT_HEALTH_TIMEOUT_S:-5}s
       retries: ${HERMES_ACCOUNT_SNAPSHOT_HEALTH_RETRIES:-3}
       start_period: ${HERMES_ACCOUNT_SNAPSHOT_HEALTH_START_PERIOD_S:-90}s
-
-  openclaw:
-    image: ${OPENCLAW_IMAGE:-ghcr.io/openclaw/openclaw:2026.9.8}
-    restart: unless-stopped
-    # Not on jarvise_net: exec cannot open a socket to Redis, jobs, or web.
-    networks: [openclaw_net]
-    security_opt: ["no-new-privileges:true"]
-    # Control UI OOMs on the default V8 heap at 1g (gateway RSS passes ~800MiB while
-    # sessions load, then the page stays on "gateway not reachable"). 4g / 2.0 / 3072
-    # leaves headroom for chief+4 (incl ingest), longer sessions, and future Control UI features on
-    # the 16 GB co-tenant host (LearningYard).
-    mem_limit: 4g
-    cpus: 2.0
-    pids_limit: 256
-    # The gateway holds an owner lease in its state dir; a SIGKILL after the default 10s leaves it
-    # stale and the next start loops "lease still active" for minutes. Give it time to drain.
-    stop_grace_period: 90s
-    ports:
-      - "127.0.0.1:${OPENCLAW_PORT:-18789}:18789"
-    environment:
-      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
-      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
-      - OPENCLAW_PAPER_ONLY=true
-      - JARVISE_PAPER_ONLY=true
-      - QDRANT_URL=http://qdrant:6333
-      - OPENCLAW_GATEWAY_BIND=lan
-      - OPENCLAW_GATEWAY_TOKEN=${OPENCLAW_GATEWAY_TOKEN:-}
-      - NODE_OPTIONS=--max-old-space-size=3072
-    volumes:
-      - ./data/openclaw:/home/node/.openclaw
-      - ./config/openclaw:/config:ro
-      - ./plugins/jarvise-openclaw:/plugins/jarvise-openclaw:ro
-    depends_on:
-      qdrant:
-        condition: service_healthy
-    healthcheck:
-      # OPENCLAW_GATEWAY_BIND=lan does not listen on 127.0.0.1 — probe first non-loopback IPv4.
-      test:
-        [
-          "CMD-SHELL",
-          "node -e \"const http=require('http');const os=require('os');let ip='127.0.0.1';for(const list of Object.values(os.networkInterfaces()||{})){for(const i of list||[]){if((i.family==='IPv4'||i.family===4)&&!i.internal){ip=i.address;break;}}}http.get('http://'+ip+':18789/',r=>{r.resume();process.exit(r.statusCode&&r.statusCode<500?0:1)}).on('error',()=>process.exit(1));\"",
-        ]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 90s
 
   web:
     build:
@@ -881,8 +839,12 @@ services:
       - JARVISE_HERMES_GATEWAY_URL=http://hermes:8642
       - HERMES_PROVIDER=${HERMES_PROVIDER:-}
       - HERMES_MODEL=${HERMES_MODEL:-}
-      - JARVISE_HERMES_DIGEST_DIR=/data/hermes/pilot-digests
+      - JARVISE_HERMES_DIGEST_DIR=${HERMES_INGEST_DIGEST_DIR:-/data/hermes/digests}
       - JARVISE_HERMES_STATE_DIR=/data/hermes/adapter
+      - JARVISE_HERMES_SMOKE_STATE_DIR=/data/hermes/adapter-smoke
+      # One lock for production and smoke, on the read-write adapter mount below.
+      # Slot records stay in each mode's own directory. No new host or network.
+      - JARVISE_HERMES_SHARED_LOCK=/data/hermes/adapter/locks/shared-admission.lock
       - JARVISE_HERMES_PROMPT_PATH=/config/hermes/ingest-prompt.md
       - JARVISE_HERMES_SOURCE_POLICY=/config/hermes/source-policy.json
       - JARVISE_HERMES_SMOKE=${JARVISE_HERMES_SMOKE:-0}
@@ -890,6 +852,11 @@ services:
       - HERMES_INGEST_PORT=8092
     volumes:
       - ./data/hermes/adapter:/data/hermes/adapter
+      - ./data/hermes/adapter-smoke:/data/hermes/adapter-smoke
+      - ./data/hermes/digests:/data/hermes/digests
+      # Smoke only. JARVISE_HERMES_SMOKE=1 still refuses unless the digest dir's
+      # final name is pilot-digests. Set HERMES_INGEST_DIGEST_DIR=/data/hermes/pilot-digests
+      # for that run (it is the compose value of JARVISE_HERMES_DIGEST_DIR).
       - ./data/hermes/pilot-digests:/data/hermes/pilot-digests
       - ./config/hermes:/config/hermes:ro
     depends_on:
@@ -910,8 +877,6 @@ services:
 
 networks:
   jarvise_net:
-    driver: bridge
-  openclaw_net:
     driver: bridge
   # Hermes ↔ egress only (no default route out).
   hermes_net:
