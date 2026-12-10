@@ -867,6 +867,50 @@ def test_undecodable_top_level_key_fails_closed(line: str, monkeypatch: pytest.M
         mod._collect_mcp_forms(text)
 
 
+def test_open_fails_closed_in_every_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mod = _load()
+    missing = tmp_path / "absent.yaml"
+    assert mod.process_path(missing, write=False, enabled=False) == 0
+
+    directory = tmp_path / "dir.yaml"
+    directory.mkdir()
+    fifo = tmp_path / "fifo.yaml"
+    mod.os.mkfifo(fifo)
+    for path in (directory, fifo):
+        for enabled, write in ((True, True), (False, True), (True, False), (False, False)):
+            assert mod.process_path(path, write=write, template=TEMPLATE, enabled=enabled) == 1
+            blob = _quiet(capsys)
+            assert "config_not_regular" in blob
+            _assert_no_secrets(blob)
+
+    bad = tmp_path / "bad.yaml"
+    bad.write_bytes(b"\xff\xfe")
+    assert mod.process_path(bad, write=False, template=TEMPLATE, enabled=False) == 1
+    assert "config_unreadable" in _quiet(capsys)
+
+    real = tmp_path / "real.yaml"
+    real.write_text(_VPS, encoding="utf-8")
+    link = tmp_path / "link.yaml"
+    link.symlink_to(real)
+    monkeypatch.setattr(Path, "is_symlink", lambda _self: False)
+    assert mod.process_path(link, write=False, template=TEMPLATE, enabled=False) == 1
+    assert real.read_text(encoding="utf-8") == _VPS
+    assert "symlink_refused" in _quiet(capsys)
+
+    plain = tmp_path / "plain.yaml"
+    plain.write_text(_VPS, encoding="utf-8")
+
+    def _boom(*_args: object, **_kwargs: object) -> int:
+        raise OSError(mod.errno.EIO, "io")
+
+    monkeypatch.setattr(mod.os, "open", _boom)
+    assert mod.process_path(plain, write=True, template=TEMPLATE, enabled=False) == 1
+    assert plain.read_text(encoding="utf-8") == _VPS
+    assert "config_open_failed" in _quiet(capsys)
+
+
 def test_flow_map_and_duplicate_mcp_keys_are_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     mod = _load()
     monkeypatch.setattr(mod, "_HAS_YAML", False)

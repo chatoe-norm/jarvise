@@ -11,6 +11,10 @@ mask the direct unsafe list.
 ``HERMES_CONTEXT_MCP=1`` copies marker-bounded regions out of the template
 into an existing ``config.yaml``. Any other value removes those regions and
 leaves the rest of the file untouched. Ambiguous files are not edited.
+
+Every mode, including flag-off and ``--check``, opens ``config.yaml`` with
+``O_NOFOLLOW`` and refuses a symlink, a non-regular file, or an open error.
+The fstat of that descriptor is the baseline for the unchanged check.
 """
 
 from __future__ import annotations
@@ -1512,20 +1516,58 @@ def strip_and_validate(text: str) -> tuple[str, bool]:
     return out, changed
 
 
+def _refuse_open(exc: OSError, target: Path) -> ValueError:
+    """Map an ``O_NOFOLLOW`` failure to a reason code. The open did not follow."""
+    if exc.errno == errno.ELOOP:
+        return ValueError("symlink_refused")
+    if exc.errno == errno.ENOENT:
+        return ValueError("config_missing")
+    if exc.errno == errno.ENOTDIR:
+        # macOS reports a symlink directory as ENOTDIR when O_DIRECTORY|O_NOFOLLOW
+        # refuses to follow it. lstat only classifies the error; it is not the check.
+        try:
+            mode = os.lstat(target).st_mode
+        except OSError:
+            return ValueError("config_open_failed")
+        if stat.S_ISLNK(mode):
+            return ValueError("symlink_refused")
+    return ValueError("config_open_failed")
+
+
 def _read_nofollow(path: Path) -> tuple[str, os.stat_result]:
-    """Read a regular file and the stat of the descriptor that was read."""
+    """Read a regular file. The open is the symlink check.
+
+    ``O_NOFOLLOW`` applies to the parent directory and to the final component,
+    so a swap to a symlink after a name check cannot be followed. The returned
+    stat is ``fstat`` of the same descriptor and is the unchanged-check baseline.
+    """
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        dirfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ValueError("symlink_refused") from None
-        raise
+        raise _refuse_open(exc, path.parent) from None
     try:
-        seen = os.fstat(fd)
-        with os.fdopen(fd, "r", encoding="utf-8") as handle:
-            return handle.read(), seen
-    except UnicodeDecodeError:
-        raise ValueError("config_unreadable") from None
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dirfd)
+        except OSError as exc:
+            raise _refuse_open(exc, path) from None
+        try:
+            seen = os.fstat(fd)
+            if not stat.S_ISREG(seen.st_mode):
+                raise ValueError("config_not_regular")
+            try:
+                with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                    fd = -1
+                    text = handle.read()
+            except UnicodeDecodeError:
+                raise ValueError("config_unreadable") from None
+            except OSError:
+                raise ValueError("config_open_failed") from None
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    finally:
+        os.close(dirfd)
+    return text, seen
 
 
 def _write_all(fd: int, payload: bytes) -> None:
@@ -1585,7 +1627,10 @@ def _backup_once(dirfd: int, name: str, payload: bytes, mode: int, st: os.stat_r
 
 
 def _require_unchanged(dirfd: int, name: str, expected: os.stat_result) -> None:
-    """Refuse when the path no longer matches the file that was read."""
+    """Refuse when the path no longer matches the fd that was read.
+
+    ``expected`` is the ``fstat`` of that descriptor, not a later ``stat`` of the path.
+    """
     try:
         current = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
     except OSError:
@@ -1630,9 +1675,10 @@ def _commit_config(
     backup: bool,
     expected: os.stat_result,
 ) -> None:
-    if path.is_symlink() or path.parent.is_symlink():
-        raise ValueError("symlink_refused")
-    dirfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        dirfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise _refuse_open(exc, path.parent) from None
     try:
         st = os.stat(path.name, dir_fd=dirfd, follow_symlinks=False)
         if stat.S_ISLNK(st.st_mode):
@@ -1657,11 +1703,12 @@ def _template_file(explicit: Path | None) -> Path:
 
 
 def _load_template(path: Path) -> str | None:
-    if path.is_symlink() or path.parent.is_symlink():
-        raise ValueError("symlink_refused")
-    if not path.is_file():
-        return None
-    text, _seen = _read_nofollow(path)
+    try:
+        text, _seen = _read_nofollow(path)
+    except ValueError as exc:
+        if str(exc) == "config_missing":
+            return None
+        raise
     return text
 
 
@@ -1672,17 +1719,17 @@ def process_path(
     template: Path | None = None,
     enabled: bool | None = None,
 ) -> int:
-    if path.is_symlink() or path.parent.is_symlink():
-        _emit("refuse", "symlink_refused")
-        return 1
     enabled_flag = context_mcp_enabled() if enabled is None else enabled
-    if not path.is_file():
-        return 0
     try:
         text, seen = _read_nofollow(path)
     except ValueError as exc:
-        _emit("skip" if not enabled_flag else "refuse", str(exc))
-        return 0 if not enabled_flag else 1
+        code = str(exc)
+        if code == "config_missing":
+            return 0
+        # Flag-off and --check still refuse. A skipped open would start Hermes
+        # on a file this process never read.
+        _emit("refuse", code)
+        return 1
     try:
         _scan_mcp(text, key_placement=False)
     except ValueError as exc:
