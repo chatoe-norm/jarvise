@@ -814,7 +814,7 @@ Another process with write access to `data/hermes-context` or `data/hermes/gatew
 2. Managed markers are present: remove those regions and write the file back. Lines outside the regions keep the file's original line endings. The unchanged check and the backup use the raw file bytes; parsing sees LF only.
 3. If that removal cannot be committed (the file changed between read and replace, or the write fails): exit non-zero with `rollback_uncommitted`. The context MCP must not stay enabled. This is (1) only when nothing managed was found. Markers plus a failed commit is not a skip.
 
-A real column-zero `mcp_servers:` key outside the markers still refuses in both flag states. Unsafe toolsets under `platform_toolsets` (`terminal`, `file`, `skill_manage`, and the rest of that list) still refuse start. That refusal is the toolset check, not a parse skip. A column-zero marker line inside a block scalar is not a separate case: valid YAML indents block-scalar bodies, so a column-zero line is not inside one.
+With `HERMES_CONTEXT_MCP=1`, any column-zero `mcp_servers` key that is not the managed block refuses startup. That includes a plain, quoted, escaped, or explicit `? ` spelling, with an inline or block value. The log is a fixed reason code and does not print the value. With the flag off and no managed markers, rule 1 applies: `config_parse_skipped`, exit 0, and the file is unchanged. Unsafe toolsets under `platform_toolsets` (`terminal`, `file`, `skill_manage`, and the rest of that list) still refuse start. That refusal is the toolset check, not a parse skip. A column-zero marker line inside a block scalar is not a separate case: valid YAML indents block-scalar bodies, so a column-zero line is not inside one.
 
 ### Staging the context MCP
 

@@ -1828,3 +1828,17 @@ def test_migration_inserted_lines_use_the_preceding_surviving_ending(tmp_path: P
     marker = b"# >>> jarvise-context-mcp (managed) mcp_servers >>>\r\n"
     assert marker in updated
     assert updated.split(marker, 1)[1].startswith(b"mcp_servers:\r\n")
+
+
+def test_runbook_unmarked_mcp_key_follows_the_flag() -> None:
+    """Flag on refuses an unmarked root mcp_servers key. Flag off with no markers skips."""
+    doc = (ROOT / "docs/ops/hermes-stage-a.md").read_text(encoding="utf-8")
+    start = doc.index("### Flag-off precedence")
+    end = doc.index("### Staging the context MCP")
+    section = doc[start:end]
+    assert "both flag states" not in section
+    assert "HERMES_CONTEXT_MCP=1" in section
+    assert "any column-zero" in section
+    assert "config_parse_skipped" in section
+    assert "exit 0" in section
+    assert "file is unchanged" in section
