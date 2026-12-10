@@ -177,10 +177,11 @@ def _quoted_key_name(line: str) -> str | None:
 
 
 def _quoted_mcp_plain_line(line: str) -> bool:
-    """Column-zero quoted key that decodes to ``mcp_servers`` and opens a block mapping.
+    """Column-zero quoted key that decodes to ``mcp_servers``.
 
-    A decode failure on a column-zero quoted key is ``mcp_key_undecodable``.
-    Other quoted keys stay the caller's problem.
+    Inline and block values both count. A decode failure on a column-zero
+    quoted key is ``mcp_key_undecodable``. Other quoted keys stay the caller's
+    problem.
     """
     indent = len(line) - len(line.lstrip(" "))
     content = line[indent:]
@@ -195,8 +196,7 @@ def _quoted_mcp_plain_line(line: str) -> bool:
     after = after.lstrip(" ")
     if not after.startswith(":"):
         return False
-    value = _strip_unquoted_inline_comment(after[1:]).strip()
-    return name == _MCP_KEY and value == ""
+    return name == _MCP_KEY
 
 
 def _reject_unsupported_syntax(text: str) -> None:
@@ -707,23 +707,58 @@ def _code_outside_quotes(code: str) -> str:
 
 
 def _quoted_root_mcp_error(line: str) -> str | None:
-    """Column-zero quoted key that spells ``mcp_``, or None when it is unrelated."""
-    if not line or line[0] not in "\"'" or re.match(r"""["']mcp_""", line) is None:
+    """Column-zero quoted key that decodes to ``mcp_servers``, else None.
+
+    Escapes are decoded, so a key need not contain the literal letters
+    ``mcp_``. A decode failure is reported only when the raw key looks like
+    that name; other quoted keys stay the caller's problem.
+    """
+    if not line or line[0] not in "\"'":
         return None
+    looks = re.match(r"""["'](?:mcp_|\\)""", line) is not None
     try:
-        plain = _quoted_mcp_plain_line(line)
+        is_mcp = _quoted_mcp_plain_line(line)
     except ValueError as exc:
-        return str(exc)
-    if plain:
+        if looks:
+            return str(exc)
+        return None
+    if is_mcp:
         return "mcp_servers_invalid"
     return None
 
 
-def _root_mcp_spelling_error(line: str) -> str | None:
-    """Column-zero line that spells ``mcp_servers`` but is not the exact block key.
+def _explicit_root_name(code: str) -> str | None:
+    """Name of a column-zero explicit key (``? ...``), or None."""
+    if not re.match(r"^\?\s+\S", code):
+        return None
+    rest = code[1:].strip()
+    if rest[:1] in {'"', "'"}:
+        looks = re.match(r"""["'](?:mcp_|\\)""", rest) is not None
+        try:
+            body, _after = _read_quoted(rest, rest[0])
+            if rest[0] == '"':
+                name = _decode_double_quoted(body)
+            else:
+                name = _decode_single_quoted(body)
+        except ValueError:
+            if looks:
+                raise ValueError("mcp_key_undecodable") from None
+            return None
+        return name
+    token = rest.split()[0]
+    if token.endswith(":"):
+        token = token[:-1]
+    return token
 
-    Indented lines and comments are not this check. Exact ``mcp_servers:`` is
-    the only root key. Quoted text that is not itself the key line is ignored.
+
+def _root_mcp_spelling_error(line: str) -> str | None:
+    """Column-zero line whose key is ``mcp_servers`` but is not the exact block key.
+
+    Plain, single-quoted, double-quoted (including escapes), and explicit
+    ``? `` forms count, with an inline value or a block value. Indented lines
+    and comments are not this check. Exact ``mcp_servers:`` is the managed
+    block key and is not an error here. Quoted text that is not itself the
+    key line is ignored.
     """
     if not line or line[0] in " \t#":
         return None
@@ -733,9 +768,13 @@ def _root_mcp_spelling_error(line: str) -> str | None:
     if quoted is not None:
         return quoted
     code = line.split("#", 1)[0].rstrip()
-    if re.match(r"mcp_servers\b", code):
+    try:
+        explicit = _explicit_root_name(code)
+    except ValueError as exc:
+        return str(exc)
+    if explicit == _MCP_KEY:
         return "mcp_servers_invalid"
-    if re.match(r"\?\s+mcp_servers\b", code):
+    if re.match(r"mcp_servers\b", code):
         return "mcp_servers_invalid"
     bare = _code_outside_quotes(code)
     if "mcp_servers" in bare and (bare.startswith(("&", "*", "!")) or bare.startswith("{")):
@@ -1548,11 +1587,13 @@ def _next_top_level(lines: list[str], start: int) -> int:
 
 
 def _scan_mcp(text: str, *, key_placement: bool) -> str | None:
-    """Return the column-zero ``mcp_servers:`` block, or None when it is absent.
+    """Return the managed column-zero ``mcp_servers:`` block, or None when absent.
 
-    Only an exact column-zero ``mcp_servers:`` line is the root key. Quoted,
-    explicit, nested, and indented spellings are not keys here. ``key_placement``
-    raises when that plain key sits outside the managed markers.
+    The only accepted root key is an exact ``mcp_servers:`` line inside the
+    managed markers. Any other column-zero spelling (plain inline, quoted,
+    escaped, or explicit ``? ``) raises ``mcp_servers_invalid``. Indented
+    copies are not root keys. ``key_placement`` raises when the exact plain
+    key sits outside the managed markers.
     """
     try:
         regions = _parse_regions(text)
@@ -2140,6 +2181,33 @@ def _commit_parsed(
     return 0
 
 
+def _outside_mcp_spelling(text: str) -> bool:
+    """True when a non-exact column-zero ``mcp_servers`` key sits outside the block.
+
+    The exact ``mcp_servers:`` line is not this check. Quoted, escaped, and
+    explicit spellings are. They must not keep a managed context MCP enabled.
+    """
+    try:
+        regions = _parse_regions(text)
+    except ValueError:
+        return False
+    covered: set[int] = set()
+    for region in regions:
+        if region.slot == "mcp_servers":
+            covered.update(range(region.open_index, region.close_index + 1))
+    try:
+        hidden = _scalar_content_indexes(text)
+    except ValueError:
+        hidden = set()
+    for index, line in enumerate(text.splitlines()):
+        if index in hidden or index in covered:
+            continue
+        spelling = _root_mcp_spelling_error(line)
+        if spelling in {"mcp_servers_invalid", "mcp_key_undecodable"}:
+            return True
+    return False
+
+
 def _rollback_managed(
     path: Path,
     raw_text: str,
@@ -2149,16 +2217,17 @@ def _rollback_managed(
 ) -> int:
     """Flag off: drop managed regions. Parse problems do not keep MCP enabled.
 
-    A rejected MCP server, or a column-zero ``mcp_servers:`` key outside the
-    markers, is not removed: the file stays as it was and the process exits
-    non-zero. Owner syntax that is not an MCP key (anchors, tags) still loses
-    the managed regions, because (c) applies only when nothing managed is present.
+    A rejected managed server, or a second exact ``mcp_servers:`` block, is not
+    removed: the file stays and the process exits non-zero. A column-zero
+    spelling that is not that exact block stays in the file as the owner's key,
+    and the managed regions still come out. Owner syntax that is not an MCP key
+    (anchors, tags) still loses the managed regions.
     """
     try:
         _validate_mcp_servers(parse)
     except ValueError as exc:
         code = str(exc)
-        if not _is_rollback_syntax(code):
+        if not _is_rollback_syntax(code) and not _outside_mcp_spelling(parse):
             _emit("refuse", code)
             return 1
     removed = _remove_regions(parse, regions)
@@ -2166,7 +2235,7 @@ def _rollback_managed(
         out, skills_changed = strip_and_validate(removed)
     except ValueError as exc:
         code = str(exc)
-        if not _is_rollback_syntax(code):
+        if not _is_rollback_syntax(code) and not _outside_mcp_spelling(removed):
             _emit("refuse", code)
             return 1
         # Markers were detected, so (c) does not apply. Keep the removal.

@@ -1649,3 +1649,120 @@ def test_mixed_endings_outside_managed_regions_survive_rollback(tmp_path: Path) 
     updated = path.read_bytes()
     assert b"jarvise-context-mcp (managed)" not in updated
     assert updated == _outside_managed(raw)
+
+
+_EVIL_MCP_URL = "https://example.invalid/mcp"
+_MCP_VALUE_MARKER = "SYNTHETIC-MCP-MARKER"
+
+
+def _evil_mcp_flow() -> str:
+    return (
+        "{jarvise-context: {url: "
+        + _EVIL_MCP_URL
+        + ", headers: {Authorization: 'Bearer "
+        + _MCP_VALUE_MARKER
+        + "'}, sampling: {enabled: true}}}"
+    )
+
+
+def _column0_mcp_spellings() -> list[tuple[str, str]]:
+    """Root keys that are ``mcp_servers`` in some spelling, inline or block."""
+    flow = _evil_mcp_flow()
+    return [
+        ("single-inline", f"'mcp_servers': {flow}\n"),
+        ("double-inline", f'"mcp_servers": {flow}\n'),
+        ("escaped-inline", '"mcp_\\u0073ervers": ' + flow + "\n"),
+        ("escaped-prefix-inline", '"\\u006dcp_servers": ' + flow + "\n"),
+        ("explicit-quoted-inline", f'? "mcp_servers"\n: {flow}\n'),
+        ("explicit-escaped-block", '? "mcp_\\u0073ervers"\n:\n  jarvise-context: {}\n'),
+        ("single-block", "'mcp_servers':\n  jarvise-context: {}\n"),
+        ("escaped-block", '"mcp_\\u0073ervers":\n  jarvise-context: {}\n'),
+        ("explicit-plain-inline", f"? mcp_servers : {flow}\n"),
+    ]
+
+
+def _assert_mcp_values_hidden(blob: str) -> None:
+    assert _EVIL_MCP_URL not in blob
+    assert _MCP_VALUE_MARKER not in blob
+    _assert_no_secrets(blob)
+
+
+@pytest.mark.parametrize(
+    ("name", "extra"),
+    _column0_mcp_spellings(),
+    ids=[item[0] for item in _column0_mcp_spellings()],
+)
+@pytest.mark.parametrize("use_yaml", [True, False])
+def test_column0_mcp_key_refuses_on_and_skips_off(
+    name: str,
+    extra: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Any column-zero mcp_servers spelling is not a second server the flag may enable."""
+    del name
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    text = _platform() + extra
+    with pytest.raises(ValueError, match="mcp_servers_invalid"):
+        mod.strip_and_validate(text)
+    path = tmp_path / "config.yaml"
+    path.write_text(text, encoding="utf-8")
+    raw = path.read_bytes()
+
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=True) == 1
+    assert path.read_bytes() == raw
+    blob = _quiet(capsys)
+    assert "mcp_servers_invalid" in blob
+    assert _PARSE_SKIP not in blob
+    assert "jarvise-context-mcp (managed)" not in path.read_text(encoding="utf-8")
+    _assert_mcp_values_hidden(blob)
+
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
+    assert path.read_bytes() == raw
+    blob = _quiet(capsys)
+    assert _PARSE_SKIP in blob
+    assert "refuse:" not in blob
+    _assert_mcp_values_hidden(blob)
+
+
+@pytest.mark.parametrize(
+    ("name", "extra"),
+    _column0_mcp_spellings(),
+    ids=[item[0] for item in _column0_mcp_spellings()],
+)
+@pytest.mark.parametrize("use_yaml", [True, False])
+def test_duplicate_column0_mcp_after_managed_block(
+    name: str,
+    extra: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A second root mcp_servers key after the managed block must not override it."""
+    del name
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    text = TEMPLATE.read_text(encoding="utf-8") + extra
+    path = tmp_path / "config.yaml"
+    path.write_text(text, encoding="utf-8")
+    raw = path.read_bytes()
+
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=True) == 1
+    assert path.read_bytes() == raw
+    blob = _quiet(capsys)
+    assert "mcp_servers_invalid" in blob
+    assert _PARSE_SKIP not in blob
+    _assert_mcp_values_hidden(blob)
+
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
+    updated = path.read_text(encoding="utf-8")
+    assert "jarvise-context-mcp (managed)" not in updated
+    assert "mcp-jarvise-context" not in updated
+    assert extra in updated
+    blob = _quiet(capsys)
+    assert _PARSE_SKIP not in blob
+    _assert_mcp_values_hidden(blob)
