@@ -728,7 +728,9 @@ services:
       - HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS=${HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS:-43200}
       - HTTPS_PROXY=http://hermes-egress:8899
       - ALL_PROXY=http://hermes-egress:8899
-      - NO_PROXY=
+      # Context MCP is on hermes_tools. Bypass only that hostname so it does not go out hermes-egress.
+      - NO_PROXY=jarvise-context-mcp
+      - no_proxy=jarvise-context-mcp
       - HTTP_PROXY=
     volumes:
       - ./data/hermes/gateway:/opt/data

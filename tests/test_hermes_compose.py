@@ -682,6 +682,43 @@ def test_hermes_openrouter_key_is_not_the_shared_host_key() -> None:
     assert "Chana" in doc
 
 
+_CONTEXT_MCP_HOST = "jarvise-context-mcp"
+
+
+def test_context_mcp_bypasses_only_the_internal_host() -> None:
+    """Hermes calls jarvise-context-mcp directly. Everything else still uses hermes-egress."""
+    text = COMPOSE.read_text(encoding="utf-8")
+    data = yaml.safe_load(text)
+    env = data["services"]["hermes"]["environment"]
+    found: dict[str, str] = {}
+    for item in env:
+        assert isinstance(item, str)
+        key, value = item.split("=", 1)
+        if key in {"NO_PROXY", "no_proxy", "ALL_PROXY"}:
+            found[key] = value
+    assert found["ALL_PROXY"] == "http://hermes-egress:8899"
+    assert found["NO_PROXY"] == _CONTEXT_MCP_HOST
+    assert found["no_proxy"] == _CONTEXT_MCP_HOST
+    assignments = [
+        line.strip().lstrip("-").strip()
+        for line in text.splitlines()
+        if "NO_PROXY=" in line or "no_proxy=" in line
+    ]
+    assert assignments
+    for item in assignments:
+        assert item.split("=", 1)[1] == _CONTEXT_MCP_HOST
+    for name, service in data["services"].items():
+        if name == "hermes":
+            continue
+        raw = service.get("environment") or []
+        if isinstance(raw, dict):
+            keys = raw
+        else:
+            keys = {entry.split("=", 1)[0]: entry.split("=", 1)[1] for entry in raw if isinstance(entry, str)}
+        assert "NO_PROXY" not in keys
+        assert "no_proxy" not in keys
+
+
 def test_hermes_workflow_inactive_fixed_body() -> None:
     path = WORKFLOWS / "jarvise-hermes-ingest.json"
     workflow = json.loads(path.read_text(encoding="utf-8"))
