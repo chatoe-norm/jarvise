@@ -6,6 +6,11 @@
 # `gateway run`. The stock process user stays in place so s6 can start as
 # root and drop to hermes.
 #
+# Also bakes firecrawl-py and its two missing pure-Python dependencies into
+# the venv site-packages. The venv has no pip or uv, and the egress proxy
+# denies a runtime install. Wheels are hash-checked at build time. The
+# installed files are root-owned and world-readable.
+#
 # Defaults (build-args):
 #   HERMES_UID=10000
 #   HERMES_GID=10000
@@ -21,6 +26,14 @@
 # in the stock image). Human base tag nousresearch/hermes-agent:v0.23.4 is
 # documentation only. Never latest, stable, main, or an unpinned tag.
 # Base pin below is linux/amd64.
+
+FROM python:3.14.0-slim-bookworm AS firecrawl-pkgs
+
+COPY infra/docker/hermes-firecrawl-requirements.txt /tmp/hermes-firecrawl-requirements.txt
+RUN python -m pip install --require-hashes --no-deps --only-binary=:all: --no-compile \
+        --disable-pip-version-check --target /opt/firecrawl-pkgs \
+        -r /tmp/hermes-firecrawl-requirements.txt \
+    && rm -rf /opt/firecrawl-pkgs/tests /opt/firecrawl-pkgs/bin
 
 FROM nousresearch/hermes-agent@sha256:3bc37fd8546e90fc41fe0d29511b4052840c281617cbcec6093bfe03d86a4ad9
 
@@ -46,3 +59,13 @@ RUN set -eu \
          chmod a+rx "$dir"; \
          dir="$(dirname "$dir")"; \
        done
+
+COPY --from=firecrawl-pkgs /opt/firecrawl-pkgs/. /opt/hermes/.venv/lib/python3.14/site-packages/
+RUN set -eu \
+    && chmod -R a+rX \
+        /opt/hermes/.venv/lib/python3.14/site-packages/firecrawl \
+        /opt/hermes/.venv/lib/python3.14/site-packages/firecrawl_py-4.53.2.dist-info \
+        /opt/hermes/.venv/lib/python3.14/site-packages/nest_asyncio.py \
+        /opt/hermes/.venv/lib/python3.14/site-packages/nest_asyncio-1.6.0.dist-info \
+        /opt/hermes/.venv/lib/python3.14/site-packages/dotenv \
+        /opt/hermes/.venv/lib/python3.14/site-packages/python_dotenv-1.2.4.dist-info
