@@ -1585,3 +1585,67 @@ def test_explicit_indent_block_scalars_stay_owner_text(
     assert _column0_markers(rolled) == []
     assert "mcp-jarvise-context" not in rolled
     _assert_no_secrets(_quiet(capsys))
+
+
+def _with_line_endings(text: str, crlf_at: set[int]) -> bytes:
+    """Give the listed lines CRLF. Every other ended line keeps LF."""
+    lines = text.splitlines(keepends=True)
+    mixed: list[str] = []
+    for index, line in enumerate(lines):
+        body = line.rstrip("\r\n")
+        if line.endswith(("\n", "\r")):
+            mixed.append(body + ("\r\n" if index in crlf_at else "\n"))
+        else:
+            mixed.append(body)
+    return "".join(mixed).encode("utf-8")
+
+
+def _outside_managed(payload: bytes) -> bytes:
+    text = payload.decode("utf-8")
+    lines = text.splitlines(keepends=True)
+    drop: set[int] = set()
+    index = 0
+    while index < len(lines):
+        content = lines[index].rstrip("\r\n")
+        if content.startswith("# >>> jarvise-context-mcp (managed) ") and content.endswith(">>>"):
+            close_at = None
+            for follower in range(index + 1, len(lines)):
+                follower_content = lines[follower].rstrip("\r\n")
+                if follower_content.startswith(
+                    "# <<< jarvise-context-mcp (managed) "
+                ) and follower_content.endswith("<<<"):
+                    close_at = follower
+                    break
+            assert close_at is not None
+            drop.update(range(index, close_at + 1))
+            index = close_at + 1
+            continue
+        index += 1
+    return "".join(line for line_index, line in enumerate(lines) if line_index not in drop).encode("utf-8")
+
+
+def test_mixed_endings_outside_managed_regions_survive_migration(tmp_path: Path) -> None:
+    mod = _load()
+    lines = _VPS.splitlines()
+    crlf_at = {0, lines.index("# tail stays")}
+    raw = _with_line_endings(_VPS, crlf_at)
+    path = tmp_path / "config.yaml"
+    path.write_bytes(raw)
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=True) == 0
+    updated = path.read_bytes()
+    assert b"jarvise-context-mcp (managed)" in updated
+    assert _outside_managed(updated) == raw
+
+
+def test_mixed_endings_outside_managed_regions_survive_rollback(tmp_path: Path) -> None:
+    mod = _load()
+    original = TEMPLATE.read_text(encoding="utf-8")
+    lines = original.splitlines()
+    crlf_at = {0, lines.index("platforms:")}
+    raw = _with_line_endings(original, crlf_at)
+    path = tmp_path / "config.yaml"
+    path.write_bytes(raw)
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
+    updated = path.read_bytes()
+    assert b"jarvise-context-mcp (managed)" not in updated
+    assert updated == _outside_managed(raw)

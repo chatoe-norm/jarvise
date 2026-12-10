@@ -20,8 +20,9 @@ valid YAML indents block-scalar bodies, so that case is not special-cased.
 The unchanged check and the backup use the raw file bytes. Parsing sees LF
 only, and a leading UTF-8 BOM is dropped from that parse view. The raw bytes,
 including the BOM, stay for the unchanged check, the backup, and write-back.
-A write puts the file's original line ending back, including on lines
-outside the managed regions.
+A write keeps each surviving line's own ending. Inserted lines use the ending
+of the line before the insertion, or the file's dominant ending when that
+line has none.
 
 Flag off, with no managed marker: any config that cannot be parsed safely
 logs ``config_parse_skipped`` and exits 0 without writing. An explicit
@@ -41,6 +42,7 @@ socket is refused and is never opened for reading.
 from __future__ import annotations
 
 import argparse
+import difflib
 import errno
 import hashlib
 import os
@@ -1682,18 +1684,81 @@ def _parse_view(text: str) -> str:
     return normalized
 
 
+def _split_ended(text: str) -> list[tuple[str, str]]:
+    """``(content, ending)`` pairs. Ending is ``\\r\\n``, ``\\n``, ``\\r``, or empty."""
+    if text == "":
+        return []
+    parts: list[tuple[str, str]] = []
+    for line in text.splitlines(keepends=True):
+        if line.endswith("\r\n"):
+            parts.append((line[:-2], "\r\n"))
+        elif line.endswith("\n"):
+            parts.append((line[:-1], "\n"))
+        elif line.endswith("\r"):
+            parts.append((line[:-1], "\r"))
+        else:
+            parts.append((line, ""))
+    return parts
+
+
+def _dominant_ending(parts: list[tuple[str, str]]) -> str:
+    """Most common line ending. Ties keep the ending that appears first."""
+    counts: dict[str, int] = {}
+    first: dict[str, int] = {}
+    for index, (_content, ending) in enumerate(parts):
+        if not ending:
+            continue
+        counts[ending] = counts.get(ending, 0) + 1
+        first.setdefault(ending, index)
+    if not counts:
+        return "\n"
+    return max(counts, key=lambda ending: (counts[ending], -first[ending]))
+
+
+def _restore_line_endings(lf_text: str, original: str) -> str:
+    """Keep each surviving line's ending. Choose one only for inserted lines."""
+    original_parts = _split_ended(original)
+    output_parts = _split_ended(lf_text)
+    endings = {ending for _content, ending in original_parts if ending}
+    if len(endings) <= 1:
+        only = next(iter(endings)) if endings else "\n"
+        if only == "\r\n":
+            return lf_text.replace("\n", "\r\n")
+        if only == "\r":
+            return lf_text.replace("\n", "\r")
+        return lf_text
+    dominant = _dominant_ending(original_parts)
+    matcher = difflib.SequenceMatcher(
+        a=[content for content, _ending in original_parts],
+        b=[content for content, _ending in output_parts],
+        autojunk=False,
+    )
+    rebuilt: list[str] = []
+    previous = ""
+    for tag, i1, _i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for offset in range(j2 - j1):
+                content = output_parts[j1 + offset][0]
+                ending = original_parts[i1 + offset][1]
+                rebuilt.append(content + ending)
+                if ending:
+                    previous = ending
+            continue
+        if tag in {"insert", "replace"}:
+            for content, _ending in output_parts[j1:j2]:
+                ending = previous or dominant
+                rebuilt.append(content + ending)
+                if ending:
+                    previous = ending
+    return "".join(rebuilt)
+
+
 def _restore_newlines(lf_text: str, original: str) -> str:
-    """Put the file's original ending back, including outside managed regions."""
+    """Put original endings back. A leading BOM is not a line ending."""
     bom = "\ufeff" if original.startswith("\ufeff") else ""
     source = original[len(bom) :]
     body = lf_text[1:] if lf_text.startswith("\ufeff") else lf_text
-    if "\r\n" in source and "\n" not in source.replace("\r\n", ""):
-        restored = body.replace("\n", "\r\n")
-    elif "\r" in source and "\n" not in source:
-        restored = body.replace("\n", "\r")
-    else:
-        restored = body
-    return bom + restored
+    return bom + _restore_line_endings(body, source)
 
 
 def _is_parse_skip(code: str) -> bool:
