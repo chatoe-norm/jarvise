@@ -360,6 +360,7 @@ def test_a_new_read_sees_a_replaced_snapshot(tmp_path: Path) -> None:
 def test_snapshot_reads_do_not_share_a_connection(tmp_path: Path) -> None:
     store = SnapshotStore(_seed(tmp_path))
     barrier = threading.Barrier(4)
+    held = threading.Barrier(4)
     found: list[int] = []
     errors: list[BaseException] = []
 
@@ -371,6 +372,9 @@ def test_snapshot_reads_do_not_share_a_connection(tmp_path: Path) -> None:
             assert conn is not None
             conn.execute("SELECT value FROM context_meta").fetchone()
             found.append(id(conn))
+            # Keep every connection open until all four exist, so a freed
+            # object's id cannot be reused and look like a shared connection.
+            held.wait(timeout=5)
         except BaseException as exc:
             errors.append(exc)
         finally:

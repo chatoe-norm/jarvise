@@ -315,7 +315,7 @@ class ContextTools:
                 bid = book["bid_depth_1pct_usd"]
                 ask = book["ask_depth_1pct_usd"]
                 flags["spread_bps"] = None if spread_bps is None else round(spread_bps, 2)
-                flags["book_age_min"] = round(age_min, 1)
+                flags["book_age_min"] = None if age_min is None else round(age_min, 1)
                 flags["spread_wide"] = spread_bps is not None and spread_bps > SAFETY_MAX_SPREAD_BPS
                 flags["book_thin"] = (
                     bid is None
@@ -661,11 +661,12 @@ def _read_digest_bytes(path: Path) -> bytes:
         flags |= os.O_NOFOLLOW
     fd = os.open(path, flags)
     try:
-        with os.fdopen(fd, "rb") as handle:
-            return handle.read(MAX_DIGEST_BYTES)
+        handle = os.fdopen(fd, "rb")
     except Exception:
         os.close(fd)
         raise
+    with handle:
+        return handle.read(MAX_DIGEST_BYTES)
 
 
 def _file_date(path: Path) -> str:

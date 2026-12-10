@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 import jarvise.context_snapshot as snapshot_mod
+import jarvise_context_mcp.queries as queries_mod
 from jarvise.context_snapshot import COLUMN_ALLOWLIST, HISTORY_ROWS, write_context_snapshot
 from jarvise.jobs import JobHandler, run_context_snapshot
 from jarvise_context_mcp.queries import ContextTools
@@ -322,7 +323,7 @@ def test_jobs_route_calls_the_writer(monkeypatch: pytest.MonkeyPatch) -> None:
     assert seen["called"] is True
 
 
-def test_real_ledger_columns_reach_market_safety(tmp_path: Path) -> None:
+def test_real_ledger_columns_reach_market_safety(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     src = tmp_path / "jarvise.db"
     conn = open_db(src)
     try:
@@ -361,6 +362,8 @@ def test_real_ledger_columns_reach_market_safety(tmp_path: Path) -> None:
     now = stamp + 60_000
     result = write_context_snapshot(source=src, dest_dir=dest, now_ms=now, universe_id="paper_core")
     assert result["ok"] is True
+    # Book age is measured against the wall clock, so pin it next to the fixture.
+    monkeypatch.setattr(queries_mod, "now_ms", lambda: now)
     tools = ContextTools(
         SnapshotStore(dest / "context.db"),
         digest_dir=tmp_path / "digests",
@@ -385,6 +388,50 @@ def test_real_ledger_columns_reach_market_safety(tmp_path: Path) -> None:
     blob = str(safety)
     assert "100000" not in blob
     assert "120000" not in blob
+
+
+def test_future_dated_book_is_stale_without_age(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    src = tmp_path / "jarvise.db"
+    conn = open_db(src)
+    stamp = 1_700_000_000_000
+    try:
+        record_membership(
+            conn,
+            universe_id="paper_core",
+            symbol="BTCUSDT",
+            asset_class="crypto",
+            listed_at=0,
+        )
+        upsert_order_book(
+            conn,
+            {
+                "symbol": "BTCUSDT",
+                "timestamp": stamp,
+                "bid_ask_spread": 0.0001,
+                "bid_depth_1pct_usd": 100_000.0,
+                "ask_depth_1pct_usd": 120_000.0,
+            },
+        )
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+    dest = tmp_path / "hermes-context"
+    result = write_context_snapshot(
+        source=src, dest_dir=dest, now_ms=stamp + 60_000, universe_id="paper_core"
+    )
+    assert result["ok"] is True
+    monkeypatch.setattr(queries_mod, "now_ms", lambda: stamp - 60_000)
+    tools = ContextTools(
+        SnapshotStore(dest / "context.db"),
+        digest_dir=tmp_path / "digests",
+        qdrant_url="http://127.0.0.1:6333",
+        qdrant_key="",
+    )
+    safety = tools.market_safety_state()
+    assert safety["ok"] is True
+    row = next(item for item in safety["rows"] if item["symbol"] == "BTCUSDT")
+    assert row["book_stale"] is True
+    assert row["book_age_min"] is None
 
 
 def stat_mode(path: Path) -> int:
