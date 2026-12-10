@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 import stat
@@ -27,6 +28,7 @@ from jarvise_context_mcp.constants import (
     SAFETY_MAX_SPREAD_BPS,
     SAFETY_MIN_DEPTH_USD,
     SCHEMA_VERSION,
+    STALE_AFTER_MS,
 )
 from jarvise_context_mcp.guard import fit_budget, page
 from jarvise_context_mcp.snapshot_store import SnapshotStore, ms_iso, now_ms
@@ -75,15 +77,26 @@ class ContextTools:
         error: str | None = None,
         next_cursor: str | None = None,
         extra: dict[str, Any] | None = None,
+        snapshot_ts_ms: int | None = None,
+        snapshot_stale: bool | None = None,
     ) -> dict[str, Any]:
-        stamp = self.store.snapshot_ts_ms()
+        stamp = snapshot_ts_ms if snapshot_ts_ms is not None else self.store.snapshot_ts_ms()
+        if snapshot_stale is None:
+            if stale is not None:
+                envelope_stale = stale
+            elif stamp is None:
+                envelope_stale = True
+            else:
+                envelope_stale = now_ms() - stamp > STALE_AFTER_MS
+        else:
+            envelope_stale = snapshot_stale if stale is None else stale
         payload: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "tool": tool,
             "as_of": as_of,
             "snapshot_ts": ms_iso(stamp),
             "source": source,
-            "stale": self.store.stale() if stale is None else stale,
+            "stale": envelope_stale,
             "untrusted": untrusted,
             "ok": ok,
             "rows": rows,
@@ -119,6 +132,21 @@ class ContextTools:
             return False
         return moment - as_of_ms > threshold_ms
 
+    def _snapshot_clock(self, conn: sqlite3.Connection) -> tuple[int | None, bool]:
+        try:
+            row = conn.execute(
+                "SELECT value FROM context_meta WHERE key='snapshot_ts_ms'",
+            ).fetchone()
+        except sqlite3.Error:
+            return None, True
+        if row is None:
+            return None, True
+        try:
+            stamp = int(row[0])
+        except (TypeError, ValueError):
+            return None, True
+        return stamp, now_ms() - stamp > STALE_AFTER_MS
+
     def _active_symbols(self, conn: sqlite3.Connection, as_of_ms: int) -> list[str]:
         rows = conn.execute(
             """
@@ -134,20 +162,27 @@ class ContextTools:
         with self.store.session() as conn:
             if conn is None:
                 return self._missing("universe_active")
-            stamp = self.store.snapshot_ts_ms() or 0
-            symbols = self._active_symbols(conn, stamp)
+            stamp, snap_stale = self._snapshot_clock(conn)
+            snap = stamp or 0
+            symbols = self._active_symbols(conn, snap)
             try:
                 window, nxt = page([{"symbol": symbol} for symbol in symbols], cursor)
             except ValueError:
                 return self._reject("universe_active", "bad_cursor")
-            meta = self.store.meta()
+            try:
+                meta_row = conn.execute("SELECT key, value FROM context_meta").fetchall()
+            except sqlite3.Error:
+                meta_row = []
+            meta = {str(row[0]): str(row[1]) for row in meta_row}
             return self._envelope(
                 "universe_active",
                 rows=window,
                 source="universe_membership",
-                as_of=ms_iso(stamp),
+                as_of=ms_iso(snap),
                 next_cursor=nxt,
                 extra={"universe_id": meta.get("universe_id")},
+                snapshot_ts_ms=stamp,
+                snapshot_stale=snap_stale,
             )
 
     def market_snapshot(self, symbol: str, tf: str) -> dict[str, Any]:
@@ -163,8 +198,9 @@ class ContextTools:
     def _market_snapshot(self, conn: sqlite3.Connection | None, symbol: str, tf: str) -> dict[str, Any]:
         if conn is None:
             return self._missing("market_snapshot")
-        stamp = self.store.snapshot_ts_ms() or 0
-        if symbol not in self._active_symbols(conn, stamp):
+        stamp, snap_stale = self._snapshot_clock(conn)
+        snap = stamp or 0
+        if symbol not in self._active_symbols(conn, snap):
             return self._reject("market_snapshot", "symbol_rejected")
         try:
             candle = conn.execute(
@@ -226,6 +262,8 @@ class ContextTools:
             source="market_technicals",
             as_of=ms_iso(close_ms),
             stale=self._stale_for(close_ms, MARKET_STALE_MULTIPLIER * INTERVAL_MS[tf]),
+            snapshot_ts_ms=stamp,
+            snapshot_stale=snap_stale,
         )
 
     def market_safety_state(self, cursor: str = "") -> dict[str, Any]:
@@ -236,10 +274,12 @@ class ContextTools:
     def _market_safety_state(self, conn: sqlite3.Connection | None, cursor: str) -> dict[str, Any]:
         if conn is None:
             return self._missing("market_safety_state")
-        stamp = self.store.snapshot_ts_ms() or 0
+        stamp, snap_stale = self._snapshot_clock(conn)
+        snap = stamp or 0
+        wall = now_ms()
         rows: list[dict[str, Any]] = []
         try:
-            symbols = self._active_symbols(conn, stamp)
+            symbols = self._active_symbols(conn, snap)
         except sqlite3.Error:
             return self._reject("market_safety_state", "snapshot_unreadable")
         for symbol in symbols:
@@ -266,7 +306,12 @@ class ContextTools:
             if book is not None:
                 spread = book["bid_ask_spread"]
                 spread_bps = float(spread) * 10_000 if spread is not None else None
-                age_min = (stamp - int(book["timestamp"])) / 60_000
+                book_ts = int(book["timestamp"])
+                if book_ts > wall:
+                    age_min = None
+                    flags["book_stale"] = True
+                else:
+                    age_min = (wall - book_ts) / 60_000
                 bid = book["bid_depth_1pct_usd"]
                 ask = book["ask_depth_1pct_usd"]
                 flags["spread_bps"] = None if spread_bps is None else round(spread_bps, 2)
@@ -278,7 +323,8 @@ class ContextTools:
                     or float(bid) < SAFETY_MIN_DEPTH_USD
                     or float(ask) < SAFETY_MIN_DEPTH_USD
                 )
-                flags["book_stale"] = age_min > SAFETY_MAX_AGE_MIN
+                if book_ts <= wall:
+                    flags["book_stale"] = age_min is not None and age_min > SAFETY_MAX_AGE_MIN
             rows.append(flags)
         try:
             window, nxt = page(rows, cursor)
@@ -288,8 +334,10 @@ class ContextTools:
             "market_safety_state",
             rows=window,
             source="order_book_microstructure",
-            as_of=ms_iso(stamp),
+            as_of=ms_iso(snap),
             next_cursor=nxt,
+            snapshot_ts_ms=stamp,
+            snapshot_stale=snap_stale,
         )
 
     def derivatives_context(self, symbol: str) -> dict[str, Any]:
@@ -302,8 +350,9 @@ class ContextTools:
     def _derivatives_context(self, conn: sqlite3.Connection | None, symbol: str) -> dict[str, Any]:
         if conn is None:
             return self._missing("derivatives_context")
-        stamp = self.store.snapshot_ts_ms() or 0
-        if symbol not in self._active_symbols(conn, stamp):
+        stamp, snap_stale = self._snapshot_clock(conn)
+        snap = stamp or 0
+        if symbol not in self._active_symbols(conn, snap):
             return self._reject("derivatives_context", "symbol_rejected")
         base = _base_coin(symbol)
         try:
@@ -314,7 +363,7 @@ class ContextTools:
                 WHERE symbol IN (?, ?) AND timestamp <= ?
                 ORDER BY timestamp DESC, ingested_at DESC LIMIT 1
                 """,
-                (symbol, base, stamp),
+                (symbol, base, snap),
             ).fetchone()
         except sqlite3.Error:
             row = None
@@ -326,7 +375,7 @@ class ContextTools:
                 as_of=None,
             )
         event_ms = int(row["timestamp"])
-        age_min = (stamp - event_ms) / 60_000
+        age_min = (snap - event_ms) / 60_000
         return self._envelope(
             "derivatives_context",
             rows=[
@@ -342,6 +391,8 @@ class ContextTools:
             source="derivatives_analytics",
             as_of=ms_iso(event_ms),
             stale=self._stale_for(event_ms, DERIVATIVES_STALE_AFTER_MS),
+            snapshot_ts_ms=stamp,
+            snapshot_stale=snap_stale,
         )
 
     def macro_context(self) -> dict[str, Any]:
@@ -351,6 +402,7 @@ class ContextTools:
     def _macro_context(self, conn: sqlite3.Connection | None) -> dict[str, Any]:
         if conn is None:
             return self._missing("macro_context")
+        stamp, snap_stale = self._snapshot_clock(conn)
         row = conn.execute(
             """
             SELECT timestamp, btc_dominance_pct, global_market_cap_usd, fear_greed_index
@@ -373,6 +425,8 @@ class ContextTools:
             source="macro_onchain_sentiment",
             as_of=ms_iso(event_ms),
             stale=self._stale_for(event_ms, MACRO_STALE_AFTER_MS),
+            snapshot_ts_ms=stamp,
+            snapshot_stale=snap_stale,
         )
 
     def doctrine_search(self, query: str, k: int = 3) -> dict[str, Any]:
@@ -520,12 +574,13 @@ class ContextTools:
             )
         newest = window[0]["date"] if window else None
         as_of_ms = _date_start_ms(newest) if isinstance(newest, str) else None
+        item_stale = any(bool(row.get("stale")) for row in window)
         return self._envelope(
             "recent_digests",
             rows=window,
             source="digests",
             as_of=newest,
-            stale=self._stale_for(as_of_ms, DIGEST_STALE_AFTER_MS),
+            stale=item_stale or self._stale_for(as_of_ms, DIGEST_STALE_AFTER_MS),
             untrusted=True,
             next_cursor=nxt,
         )
@@ -562,8 +617,7 @@ class ContextTools:
         for path in self._digest_files():
             date = _file_date(path)
             try:
-                with path.open("rb") as handle:
-                    blob = handle.read(MAX_DIGEST_BYTES)
+                blob = _read_digest_bytes(path)
             except OSError:
                 continue
             text = blob.decode("utf-8", errors="replace")
@@ -577,12 +631,15 @@ class ContextTools:
                     url_match = _URL.match(lines[index + 1])
                     if url_match:
                         url = url_match.group(1)
+                item_date = match.group(2) or date
+                date_ms = _date_start_ms(item_date)
                 items.append(
                     {
                         "title": match.group(1).strip()[:240],
                         "url": url,
                         "source": path.name,
-                        "date": match.group(2) or date,
+                        "date": item_date,
+                        "stale": self._stale_for(date_ms, DIGEST_STALE_AFTER_MS),
                         "untrusted": True,
                     }
                 )
@@ -596,6 +653,19 @@ def _date_start_ms(date: str) -> int | None:
     except ValueError:
         return None
     return int(parsed.timestamp() * 1000)
+
+
+def _read_digest_bytes(path: Path) -> bytes:
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            return handle.read(MAX_DIGEST_BYTES)
+    except Exception:
+        os.close(fd)
+        raise
 
 
 def _file_date(path: Path) -> str:

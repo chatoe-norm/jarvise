@@ -848,4 +848,4 @@ Turning it back on requires every item below in one deliberate change. Do not se
 5. Add `doctrine_search` to `mcp_servers.jarvise-context.tools.include` in `config/hermes/config.yaml.template`. With `HERMES_CONTEXT_MCP=1`, hermes start copies that marked region into an existing gateway `config.yaml`. The migration does not add `doctrine_search` until this checklist edits the template. With the flag unset or `0`, the managed regions are removed and the gateway stays web-only.
 6. The MiniLM encoder still loads with `local_files_only=True`. This container has no egress and no Hugging Face cache mount, so a missing local model returns `encoder_unavailable`. `k` stays capped at 5.
 
-This repo has one Qdrant collection, `jarvise_doctrine` (`src/jarvise/rag.py`). Digests are files, not a collection.
+This repo has one Qdrant collection, `jarvise_doctrine` (`src/jarvise/rag.py`). Digests are files, not a collection. `recent_digests` reads `data/hermes/digests` on the context server mount, not `data/openclaw`.
