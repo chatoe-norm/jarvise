@@ -811,7 +811,7 @@ Compose cannot start OpenClaw. Rollback is:
 3. Import `infra/n8n/workflows/jarvise-context-snapshot.json` after rendering it with the jobs workflow script. Run the snapshot once (`POST /jobs/context-snapshot`) so `data/hermes-context/context.db` exists.
 4. `docker compose --profile hermes up -d jarvise-context-mcp`
 5. Recreate `hermes` by name, still outside **:14–:27**. Init copies the marked regions into `data/hermes/gateway/config.yaml` because the flag is `1`.
-6. `hermes mcp-serve --tools-only`, then `tools/list`, shows exactly `universe_active`, `market_snapshot`, `market_safety_state`, `derivatives_context`, `macro_context`, and `recent_digests`.
+6. From a container on `hermes_tools`, send MCP `tools/list` to `http://jarvise-context-mcp:8095/mcp`. Set `Authorization` from `JARVISE_CONTEXT_MCP_TOKEN`. Do not print the token. The list is exactly `universe_active`, `market_snapshot`, `market_safety_state`, `derivatives_context`, `macro_context`, and `recent_digests`. Then, inside `hermes`, `POST http://127.0.0.1:8642/v1/runs` with `Authorization` set from `API_SERVER_KEY` and instructions that call `universe_active`. Do not print that key. The run result includes that tool's `schema_version` `v1` envelope.
 
 Rollback: set `HERMES_CONTEXT_MCP=0`, recreate `hermes` by name outside that window, then `docker compose --profile hermes stop jarvise-context-mcp`. Init removes only the managed regions. The rest of `config.yaml` stays.
 

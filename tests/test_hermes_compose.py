@@ -719,6 +719,19 @@ def test_context_mcp_bypasses_only_the_internal_host() -> None:
         assert "no_proxy" not in keys
 
 
+def test_context_cutover_lists_tools_on_the_context_server() -> None:
+    doc = (ROOT / "docs" / "ops" / "hermes-stage-a.md").read_text(encoding="utf-8")
+    start = doc.index("### Staging the context MCP")
+    section = doc[start : doc.index("### Hermes MCP client keys")]
+    assert "mcp-serve" not in section
+    assert "http://jarvise-context-mcp:8095/mcp" in section
+    assert "tools/list" in section
+    assert "JARVISE_CONTEXT_MCP_TOKEN" in section
+    assert "do not print" in section.lower()
+    assert "/v1/runs" in section
+    assert "universe_active" in section
+
+
 def test_hermes_workflow_inactive_fixed_body() -> None:
     path = WORKFLOWS / "jarvise-hermes-ingest.json"
     workflow = json.loads(path.read_text(encoding="utf-8"))
