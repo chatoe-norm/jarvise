@@ -6,6 +6,7 @@ import ast
 import asyncio
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -30,7 +31,7 @@ from jarvise_context_mcp.constants import (
     enabled_tool_names,
 )
 from jarvise_context_mcp.guard import RateLimiter, audit, compact
-from jarvise_context_mcp.queries import ContextTools
+from jarvise_context_mcp.queries import ContextTools, _read_digest_bytes
 from jarvise_context_mcp.server import BearerGate, build_app, build_mcp, build_tools, doctrine_enabled
 from jarvise_context_mcp.snapshot_store import SnapshotStore
 
@@ -480,6 +481,68 @@ def test_recent_digests_skip_links_and_read_only_the_newest_files(tmp_path: Path
     assert found["rows"] == []
     assert "Ancient" not in blob
     assert "Secret link" not in blob
+
+
+_DIGEST_BLOCK_TIMEOUT_S = 2.0
+
+
+def _within(seconds: float, fn):
+    def _expire(signum: int, frame: object) -> None:
+        raise TimeoutError("digest read blocked")
+
+    previous = signal.signal(signal.SIGALRM, _expire)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        return fn()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def test_fifo_digest_is_skipped_without_blocking(tmp_path: Path) -> None:
+    digest = tmp_path / "digests"
+    digest.mkdir()
+    fifo = digest / "2026-12-09-pipe.md"
+    os.mkfifo(fifo)
+    (digest / "2026-12-09-ok.md").write_text(
+        "1. **Kept** — 2026-12-09\nhttps://example.com/k\n",
+        encoding="utf-8",
+    )
+
+    def _direct() -> None:
+        with pytest.raises(OSError):
+            _read_digest_bytes(fifo)
+
+    _within(_DIGEST_BLOCK_TIMEOUT_S, _direct)
+    found = _within(
+        _DIGEST_BLOCK_TIMEOUT_S,
+        lambda: _tools(_seed(tmp_path / "db"), digest).recent_digests(n=6),
+    )
+    assert [row["title"] for row in found["rows"]] == ["Kept"]
+
+
+def test_digest_that_vanishes_after_listing_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    digest = tmp_path / "digests"
+    digest.mkdir()
+    (digest / "2026-12-09-keep.md").write_text(
+        "1. **Kept** — 2026-12-09\nhttps://example.com/k\n",
+        encoding="utf-8",
+    )
+    gone = digest / "note.md"
+    gone.write_text("1. **Gone** — 2026-12-01\nhttps://example.com/g\n", encoding="utf-8")
+    real_lstat = Path.lstat
+
+    def _drop_after_stat(self: Path, *args: object, **kwargs: object) -> os.stat_result:
+        info = real_lstat(self)
+        if self == gone and gone.exists():
+            gone.unlink()
+        return info
+
+    monkeypatch.setattr(Path, "lstat", _drop_after_stat)
+    found = _tools(_seed(tmp_path / "db"), digest).recent_digests(n=6)
+    assert [row["title"] for row in found["rows"]] == ["Kept"]
 
 
 def test_recent_digests_stop_at_the_byte_cap(tmp_path: Path) -> None:

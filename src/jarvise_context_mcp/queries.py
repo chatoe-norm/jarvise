@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import sqlite3
@@ -585,7 +586,7 @@ class ContextTools:
             next_cursor=nxt,
         )
 
-    def _digest_files(self) -> list[Path]:
+    def _digest_files(self) -> list[tuple[Path, int]]:
         """Newest regular ``*.md`` files in the Hermes publish directory.
 
         That directory is ``data/hermes/digests`` (container path
@@ -610,12 +611,12 @@ class ContextTools:
                 continue
             ranked.append((info.st_mtime_ns, path.name, path))
         ranked.sort(reverse=True)
-        return [path for _mtime, _name, path in ranked[:MAX_DIGEST_FILES]]
+        return [(path, mtime_ns) for mtime_ns, _name, path in ranked[:MAX_DIGEST_FILES]]
 
     def _digest_items(self) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
-        for path in self._digest_files():
-            date = _file_date(path)
+        for path, mtime_ns in self._digest_files():
+            date = _file_date(path.name, mtime_ns)
             try:
                 blob = _read_digest_bytes(path)
             except OSError:
@@ -661,17 +662,20 @@ def _read_digest_bytes(path: Path) -> bytes:
         flags |= os.O_NOFOLLOW
     fd = os.open(path, flags)
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "digest_not_regular")
         handle = os.fdopen(fd, "rb")
-    except Exception:
-        os.close(fd)
-        raise
+        fd = -1
+    finally:
+        if fd >= 0:
+            os.close(fd)
     with handle:
         return handle.read(MAX_DIGEST_BYTES)
 
 
-def _file_date(path: Path) -> str:
-    match = re.search(r"(\d{4}-\d{2}-\d{2})", path.name)
+def _file_date(name: str, mtime_ns: int) -> str:
+    match = re.search(r"(\d{4}-\d{2}-\d{2})", name)
     if match:
         return match.group(1)
-    stamp = datetime.fromtimestamp(path.stat().st_mtime, UTC)
+    stamp = datetime.fromtimestamp(mtime_ns / 1_000_000_000, UTC)
     return stamp.strftime("%Y-%m-%d")
