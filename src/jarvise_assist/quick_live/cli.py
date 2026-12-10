@@ -243,16 +243,19 @@ def build_clear_external_reader(
 ) -> tuple[Any, str | None]:
     """``(reader, None)`` or ``(None, reason)``. Nothing here is written.
 
-    Paper, a missing read key, or a PEM that cannot be opened or parsed is
-    ``reader_unavailable``. A read key whose fingerprint is missing or does
-    not match ``assist_quick_account.read_key_fp`` for this venue and account
-    is ``credential_mismatch``. The key material is never printed. Demo uses
-    the same ``BINANCE_API_*`` names as live, and those values have to be
-    keys for the demo host.
+    Paper, a missing read key, a PEM that cannot be opened, decrypted, or
+    parsed, or a private key other than Ed25519 or RSA is ``reader_unavailable``.
+    A read key whose fingerprint is missing or does not match
+    ``assist_quick_account.read_key_fp`` for this venue and account is
+    ``credential_mismatch``. The key material is never printed.
+    Demo uses the same ``BINANCE_API_*`` names as live, and those values have
+    to be keys for the demo host. This step does not read a PEM passphrase.
     """
     name = venue.strip().lower()
     if name not in {"demo", "live"}:
         return None, "reader_unavailable"
+    from cryptography.exceptions import UnsupportedAlgorithm
+
     from jarvise_assist.quick_live.probe import _auth_from_env
 
     try:
@@ -261,12 +264,21 @@ def build_clear_external_reader(
             "BINANCE_API_SECRET",
             "BINANCE_API_PRIVATE_KEY_PATH",
         )
-    except (OSError, ValueError):
+    except (OSError, TypeError, ValueError, UnsupportedAlgorithm):
+        # TypeError: encrypted PEM and no password was passed.
+        # UnsupportedAlgorithm: an OID this backend will not load.
         return None, "reader_unavailable"
     if auth is None:
         return None, "reader_unavailable"
     if not _read_key_matches(conn, name, account_fp, auth.api_key):
         return None, "credential_mismatch"
+    if auth.private_key is not None:
+        from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
+
+        # sign_payload signs only these two. Any other loaded key raises TypeError
+        # on the later signed read, which this command does not catch.
+        if not isinstance(auth.private_key, (ed25519.Ed25519PrivateKey, rsa.RSAPrivateKey)):
+            return None, "reader_unavailable"
     from jarvise_assist.quick_live.reader import QuickLedgerReader
     from jarvise_assist.quick_live.transport import (
         DEMO_FAPI_BASE,
