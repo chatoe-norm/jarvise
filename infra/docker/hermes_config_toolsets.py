@@ -84,6 +84,9 @@ _PARSE_SKIP_CODE = "config_parse_skipped"
 _ROLLBACK_UNCOMMITTED = "rollback_uncommitted"
 # After a marker removal these are owner syntax, not an MCP server left behind.
 # mcp_servers_invalid is a skip only when no managed marker was present.
+# explicit_key_unsupported and quoted_key_unsupported are raised for nested and
+# other non-root keys. A column-zero root mcp_servers spelling is
+# mcp_servers_invalid and stays on the _outside_mcp_spelling / duplicate path.
 _ROLLBACK_SYNTAX_CODES = frozenset(
     {
         "tag_unsupported",
@@ -92,6 +95,8 @@ _ROLLBACK_SYNTAX_CODES = frozenset(
         "merge_unsupported",
         "yaml_parse",
         "yaml_not_mapping",
+        "explicit_key_unsupported",
+        "quoted_key_unsupported",
     }
 )
 
@@ -2269,7 +2274,7 @@ def _rollback_managed(
     removed: the file stays and the process exits non-zero. A column-zero
     spelling that is not that exact block stays in the file as the owner's key,
     and the managed regions still come out. Owner syntax that is not an MCP key
-    (anchors, tags) still loses the managed regions.
+    (anchors, tags, explicit keys, quoted keys) still loses the managed regions.
     """
     try:
         _validate_mcp_servers(parse)

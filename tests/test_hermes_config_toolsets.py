@@ -1842,3 +1842,255 @@ def test_runbook_unmarked_mcp_key_follows_the_flag() -> None:
     assert "config_parse_skipped" in section
     assert "exit 0" in section
     assert "file is unchanged" in section
+
+
+# Owner text the structural parser does not support, nested under a real key.
+# Appended to the template, which already has all six managed markers.
+_UNSUPPORTED_OWNER_SYNTAX = (
+    ("explicit_key_unsupported", "notes:\n  ? mcp_servers\n  : {}\n"),
+    ("quoted_key_unsupported", 'notes:\n  "mcp_\\u0073ervers": {}\n'),
+)
+# Column-zero spellings of the real root key. Not the nested cases above.
+_COLUMN0_ROOT_MCP_SYNTAX = (
+    "? mcp_servers\n: {}\n",
+    '"mcp_\\u0073ervers": {}\n',
+)
+
+
+def _set_context_mcp_flag(monkeypatch: pytest.MonkeyPatch, flag: str) -> None:
+    if flag == "unset":
+        monkeypatch.delenv("HERMES_CONTEXT_MCP", raising=False)
+        return
+    monkeypatch.setenv("HERMES_CONTEXT_MCP", flag)
+
+
+def _with_owner_syntax(extra: str, ending: str) -> bytes:
+    text = TEMPLATE.read_text(encoding="utf-8") + extra
+    if ending == "lf":
+        return text.encode("utf-8")
+    if ending == "crlf":
+        return _crlf(text)
+    if ending == "bom":
+        return ("\ufeff" + text).encode("utf-8")
+    raise AssertionError(ending)
+
+
+@pytest.mark.parametrize(("code", "extra"), _UNSUPPORTED_OWNER_SYNTAX)
+@pytest.mark.parametrize("ending", ["lf", "crlf", "bom"])
+@pytest.mark.parametrize("flag", ["unset", "0"])
+@pytest.mark.parametrize("use_yaml", [True, False])
+def test_flag_off_strips_managed_regions_beside_unsupported_owner_syntax(
+    code: str,
+    extra: str,
+    ending: str,
+    flag: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Flag off removes managed regions even when the rest uses unsupported YAML."""
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    _set_context_mcp_flag(monkeypatch, flag)
+    raw = _with_owner_syntax(extra, ending)
+    path = tmp_path / "config.yaml"
+    path.write_bytes(raw)
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 0
+    updated = path.read_bytes()
+    assert updated == _outside_managed(raw)
+    assert b"jarvise-context-mcp (managed)" not in updated
+    assert (tmp_path / "config.yaml.bak-pre-context-mcp").read_bytes() == raw
+    if ending == "crlf":
+        _assert_crlf(updated)
+    if ending == "bom":
+        assert updated.startswith("\ufeff".encode())
+    blob = _quiet(capsys)
+    assert "context_mcp_off" in blob
+    assert code not in blob
+    assert "refuse:" not in blob
+    assert _PARSE_SKIP not in blob
+    assert "mcp_\\u0073ervers" not in blob
+    _assert_no_secrets(blob)
+
+
+@pytest.mark.parametrize("flag", ["unset", "0"])
+@pytest.mark.parametrize("use_yaml", [True, False])
+def test_flag_off_mixed_endings_survive_unsupported_owner_syntax(
+    flag: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A nested explicit key keeps each surviving line's own ending."""
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    _set_context_mcp_flag(monkeypatch, flag)
+    text = TEMPLATE.read_text(encoding="utf-8") + "notes:\n  ? mcp_servers\n  : {}\n"
+    lines = text.splitlines()
+    crlf_at = {0, lines.index("platforms:"), lines.index("mcp_servers:"), len(lines) - 1}
+    raw = _with_line_endings(text, crlf_at)
+    assert b"\r\n" in raw
+    assert b"\n" in raw.replace(b"\r\n", b"")
+    path = tmp_path / "config.yaml"
+    path.write_bytes(raw)
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 0
+    updated = path.read_bytes()
+    assert updated == _outside_managed(raw)
+    assert b"jarvise-context-mcp (managed)" not in updated
+    assert updated.endswith(b"  : {}\r\n")
+    assert b"platforms:\r\n" in updated
+    assert b"\n" in updated.replace(b"\r\n", b"")
+    assert (tmp_path / "config.yaml.bak-pre-context-mcp").read_bytes() == raw
+    blob = _quiet(capsys)
+    assert "context_mcp_off" in blob
+    assert "explicit_key_unsupported" not in blob
+    assert "refuse:" not in blob
+    assert _PARSE_SKIP not in blob
+    _assert_no_secrets(blob)
+
+
+@pytest.mark.parametrize(("code", "extra"), _UNSUPPORTED_OWNER_SYNTAX)
+@pytest.mark.parametrize("ending", ["lf", "crlf"])
+@pytest.mark.parametrize("use_yaml", [True, False])
+def test_flag_on_refuses_unsupported_owner_syntax_beside_markers(
+    code: str,
+    extra: str,
+    ending: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Flag on still refuses these inputs. The file and its endings stay put."""
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    _set_context_mcp_flag(monkeypatch, "1")
+    raw = _with_owner_syntax(extra, ending)
+    path = tmp_path / "config.yaml"
+    path.write_bytes(raw)
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 1
+    assert path.read_bytes() == raw
+    assert not (tmp_path / "config.yaml.bak-pre-context-mcp").exists()
+    blob = _quiet(capsys)
+    assert f"refuse: {code}" in blob
+    assert "context_mcp_off" not in blob
+    assert _PARSE_SKIP not in blob
+    assert "mcp_\\u0073ervers" not in blob
+    _assert_no_secrets(blob)
+
+
+@pytest.mark.parametrize("extra", _COLUMN0_ROOT_MCP_SYNTAX)
+@pytest.mark.parametrize("flag", ["unset", "0"])
+@pytest.mark.parametrize("use_yaml", [True, False])
+def test_flag_off_column0_root_mcp_spelling_beside_markers_keeps_current_rule(
+    extra: str,
+    flag: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A column-zero root mcp_servers spelling is not an unsupported nested key.
+
+    Flag off still removes the managed regions and leaves that spelling in place.
+    """
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    text = TEMPLATE.read_text(encoding="utf-8") + extra
+    with pytest.raises(ValueError, match="mcp_servers_invalid") as raised:
+        mod.strip_and_validate(text)
+    assert "explicit_key_unsupported" not in str(raised.value)
+    assert "quoted_key_unsupported" not in str(raised.value)
+    assert mod._outside_mcp_spelling(text) is True
+    removed = mod._remove_regions(text, mod._parse_regions(text))
+    with pytest.raises(ValueError, match="mcp_servers_invalid") as removed_raised:
+        mod.strip_and_validate(removed)
+    assert "explicit_key_unsupported" not in str(removed_raised.value)
+    assert "quoted_key_unsupported" not in str(removed_raised.value)
+    assert mod._outside_mcp_spelling(removed) is True
+    _set_context_mcp_flag(monkeypatch, flag)
+    raw = text.encode("utf-8")
+    path = tmp_path / "config.yaml"
+    path.write_bytes(raw)
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 0
+    updated = path.read_bytes()
+    assert updated == _outside_managed(raw)
+    assert b"jarvise-context-mcp (managed)" not in updated
+    assert extra.encode("utf-8") in updated
+    assert (tmp_path / "config.yaml.bak-pre-context-mcp").read_bytes() == raw
+    blob = _quiet(capsys)
+    assert "context_mcp_off" in blob
+    assert "refuse:" not in blob
+    assert _PARSE_SKIP not in blob
+    assert "explicit_key_unsupported" not in blob
+    assert "quoted_key_unsupported" not in blob
+    _assert_no_secrets(blob)
+
+
+@pytest.mark.parametrize(
+    "boom",
+    [ValueError("config_changed"), OSError("disk")],
+)
+@pytest.mark.parametrize(("code", "extra"), _UNSUPPORTED_OWNER_SYNTAX)
+@pytest.mark.parametrize("use_yaml", [True, False])
+def test_rollback_uncommitted_when_unsupported_owner_syntax_cannot_commit(
+    boom: Exception,
+    code: str,
+    extra: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A failed commit after marker removal stays non-zero. The file is unchanged."""
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+
+    def _fail(*_args: object, **_kwargs: object) -> None:
+        raise boom
+
+    monkeypatch.setattr(mod, "_commit_config", _fail)
+    _set_context_mcp_flag(monkeypatch, "0")
+    text = TEMPLATE.read_text(encoding="utf-8") + extra
+    path = tmp_path / "config.yaml"
+    path.write_text(text, encoding="utf-8")
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 1
+    assert path.read_text(encoding="utf-8") == text
+    blob = _quiet(capsys)
+    assert "rollback_uncommitted" in blob
+    assert code not in blob
+    assert "skip:" not in blob
+    _assert_no_secrets(blob)
+
+
+@pytest.mark.parametrize("flag", ["unset", "0"])
+@pytest.mark.parametrize("use_yaml", [True, False])
+def test_flag_off_unsafe_toolset_beside_markers_still_refuses(
+    flag: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An identified unsafe toolset still refuses when managed markers are present."""
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    _set_context_mcp_flag(monkeypatch, flag)
+    text = TEMPLATE.read_text(encoding="utf-8").replace(
+        "  api_server:\n    - web\n",
+        "  api_server:\n    - web\n    - terminal\n",
+        1,
+    )
+    path = tmp_path / "config.yaml"
+    path.write_text(text, encoding="utf-8")
+    raw = path.read_bytes()
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 1
+    assert path.read_bytes() == raw
+    blob = _quiet(capsys)
+    assert "unsafe_toolset" in blob
+    assert "terminal" not in blob
+    assert _PARSE_SKIP not in blob
+    assert "context_mcp_off" not in blob
+    _assert_no_secrets(blob)
