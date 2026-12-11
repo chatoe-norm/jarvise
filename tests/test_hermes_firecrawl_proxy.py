@@ -365,6 +365,15 @@ def _used(db: Path) -> int:
     return int(policy.check_credit_budget(db_path=db, now_ms=_NOW)["used"])
 
 
+def _statuses(db: Path) -> list[str]:
+    conn = sqlite3.connect(db)
+    try:
+        rows = conn.execute("SELECT status FROM reservations ORDER BY id").fetchall()
+    finally:
+        conn.close()
+    return [str(row[0]) for row in rows]
+
+
 def _ok(_request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, json={"data": []})
 
@@ -702,6 +711,142 @@ def test_malformed_bodies_are_sanitized_bad_requests(
     assert status == 400
     assert json.loads(payload)["error"] == "bad_request"
     assert b"[" not in payload
+    assert calls["n"] == 1
+
+
+def test_success_with_hostile_usage_finalizes_and_passes_the_body(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db = tmp_path / "usage.sqlite"
+    _env(monkeypatch, db)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS", "100")
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MAX_RESPONSE_BYTES", "200000")
+    depth = 10_000
+    huge = b'{"creditsUsed":20,"data":{"extracted":' + (b"9" * 5000) + b"}}"
+    deep = b'{"creditsUsed":20,"data":' + (b'{"a":' * depth) + b"1" + (b"}" * depth) + b"}"
+    broken = b'{"creditsUsed":20, BROKEN-BODY-MARKER'
+    bodies = (huge, deep, broken)
+    sent = {"n": 0}
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raw = bodies[sent["n"]]
+        sent["n"] += 1
+        return httpx.Response(200, content=raw)
+
+    client = _client(handler)
+    with caplog.at_level(logging.DEBUG):
+        for raw in bodies:
+            status, payload = _post(client)
+            assert status == 200
+            assert payload == raw
+    assert sent["n"] == 3
+    assert _statuses(db) == ["billed", "billed", "billed"]
+    assert "reserved" not in _statuses(db)
+    # Readable creditsUsed is charged; a malformed body keeps the reserved amount.
+    assert _used(db) == 20 + 20 + 1
+    assert "9" * 20 not in caplog.text
+    assert "BROKEN-BODY-MARKER" not in caplog.text
+    assert "Traceback" not in caplog.text
+    assert "reason=usage_unreadable" in caplog.text
+    assert caplog.text.count("reason=usage_unreadable") == 1
+
+
+def test_exception_after_upstream_success_still_finalizes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db = tmp_path / "usage.sqlite"
+    _env(monkeypatch, db)
+    raw = b'{"creditsUsed":20,"data":[]}'
+
+    def boom(_body: bytes, *, max_reported: int) -> int | None:
+        raise RuntimeError("secret-usage-marker")
+
+    monkeypatch.setattr("jarvise.hermes.firecrawl_proxy._reported_credits", boom)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(201, content=raw)
+
+    with caplog.at_level(logging.DEBUG):
+        status, payload = _post(_client(handler))
+    assert status == 201
+    assert payload == raw
+    assert _statuses(db) == ["billed"]
+    assert _used(db) == 1
+    assert "secret-usage-marker" not in caplog.text
+    assert "Traceback" not in caplog.text
+    assert "reason=usage_unreadable" in caplog.text
+
+
+def test_reported_usage_ignores_scraped_text(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    db = tmp_path / "usage.sqlite"
+    _env(monkeypatch, db)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS", "100")
+    bodies = (
+        b'{"creditsUsed":2,"data":{"markdown":"see creditsUsed: 999"}}',
+        b'{"data":{"markdown":"creditsUsed: 1","creditsUsed":6}}',
+        b'{"\\u0063reditsUsed":8}',
+        b'{"credits_used":3,"creditsUsed":4}',
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        return httpx.Response(200, content=bodies[int(payload["query"])])
+
+    client = _client(handler)
+    for index, _raw in enumerate(bodies):
+        status, payload = _post(client, body=f'{{"query":"{index}"}}'.encode())
+        assert status == 200
+        assert payload == bodies[index]
+    assert _statuses(db) == ["billed", "billed", "billed", "billed"]
+    assert _used(db) == 2 + 6 + 8 + 4
+
+
+def test_non_finite_request_numbers_never_reach_upstream(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db = tmp_path / "usage.sqlite"
+    _env(monkeypatch, db)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS", "1000")
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(200, content=request.content)
+
+    client = _client(handler)
+    cases = (
+        (
+            "/v2/scrape",
+            b'{"url":"https://example.com","actions":[{"type":"wait","milliseconds":NaN}]}',
+        ),
+        (
+            "/v2/search",
+            b'{"query":"hermes","scrapeOptions":{"actions":[{"type":"wait","milliseconds":1e999}]}}',
+        ),
+        (
+            "/v2/search",
+            b'{"query":"hermes","scrapeOptions":{"jsonOptions":{"schema":{"minimum":-Infinity}}}}',
+        ),
+        ("/v2/search", b'{"query":"hermes","timeout":Infinity}'),
+    )
+    with caplog.at_level(logging.DEBUG):
+        for path, body in cases:
+            status, payload = _post(client, path=path, body=body)
+            assert status == 400
+            parsed = json.loads(payload)
+            assert parsed == {"ok": False, "error": "bad_request", "reason": "invalid_body"}
+            assert b"NaN" not in payload
+            assert b"Infinity" not in payload
+            assert b"1e999" not in payload
+    assert calls["n"] == 0
+    assert _used(db) == 0
+    assert _statuses(db) == []
+    assert "NaN" not in caplog.text
+    assert "Infinity" not in caplog.text
+    assert "Traceback" not in caplog.text
+
+    finite = b'{"url":"https://example.com","jsonOptions":{"schema":{"minimum":0.5}}}'
+    assert _post(client, path="/v2/scrape", body=finite)[0] == 200
     assert calls["n"] == 1
 
 

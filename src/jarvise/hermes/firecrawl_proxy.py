@@ -28,6 +28,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -35,6 +36,7 @@ import httpx
 
 from jarvise.hermes.firecrawl_policy import (
     CostRates,
+    finalize_reservation,
     hermes_key_pool,
     keys_not_cooling,
     load_cost_rates,
@@ -160,6 +162,16 @@ _BOOL_KEYS = frozenset(
 )
 _INT_KEYS = frozenset({"timeout", "maxAge", "waitFor"})
 _CREDIT_KEYS = ("creditsUsed", "credits_used", "creditUsed")
+_STRING_ESCAPES = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
 _QUOTA_STATUS = {402, 429}
 _QUOTA_PHRASES = (
     "insufficient credit",
@@ -617,20 +629,41 @@ def _depth_within(body: bytes, limit: int) -> bool:
     return True
 
 
+def _reject_nonstandard_constant(_token: str) -> None:
+    """``NaN`` / ``Infinity`` / ``-Infinity`` are not JSON. Reject the request."""
+    raise ValueError
+
+
+def _numbers_finite(value: object) -> bool:
+    """Reject infinities from exponent overflow (``1e999``) anywhere in the tree."""
+    stack: list[object] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, float):
+            if not math.isfinite(current):
+                return False
+            continue
+        if isinstance(current, dict):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+    return True
+
+
 def _parse_object(body: bytes, *, max_depth: int) -> tuple[dict[str, Any] | None, str | None]:
     try:
         if not _depth_within(body, max_depth):
             return None, "invalid_body"
-        payload = json.loads(body)
+        payload = json.loads(body, parse_constant=_reject_nonstandard_constant)
+        if not isinstance(payload, dict) or not _numbers_finite(payload):
+            return None, "invalid_body"
     except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError, OverflowError, TypeError):
-        return None, "invalid_body"
-    if not isinstance(payload, dict):
         return None, "invalid_body"
     return payload, None
 
 
 def _dump_object(payload: Mapping[str, Any]) -> bytes:
-    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
 
 
 def _with_explicit_limit(
@@ -785,11 +818,319 @@ def _request_cost_inner(
     return body, cost, None
 
 
-def _credit_field(payload: Mapping[str, Any]) -> object:
-    for key in _CREDIT_KEYS:
-        if key in payload:
-            return payload[key]
-    return None
+class _JsonNull:
+    """JSON ``null``. Distinct from a present value that is not a credit number."""
+
+
+def _pick_credit(fields: Mapping[str, int | None]) -> tuple[bool, int | None]:
+    for name in _CREDIT_KEYS:
+        if name in fields:
+            return True, fields[name]
+    return False, None
+
+
+def _credit_from_token(token: str) -> int | None:
+    """A usage number, or None when the token cannot be billed."""
+    if token.startswith("-"):
+        return None
+    try:
+        if any(ch in token for ch in ".eE"):
+            return _as_credit_int(float(token))
+        return _as_credit_int(int(token))
+    except (ValueError, OverflowError):
+        return None
+
+
+class _UsageScan:
+    """Read usage keys without building scraped objects.
+
+    ``json.loads`` raises ``ValueError`` on a 5,000-digit integer and
+    ``RecursionError`` on a deep result. Both happen after Firecrawl has already
+    accepted the call. This reads ``creditsUsed`` / ``credits_used`` /
+    ``creditUsed`` on the top object, or on a top-level ``data`` object, and
+    skips every other value with a depth counter.
+    """
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.n = len(text)
+        self.i = 0
+
+    def credit(self) -> int | None:
+        top, nested = self._object(capture_data=True)
+        self._skip_ws()
+        if self.i != self.n:
+            raise ValueError("trailing")
+        found, number = _pick_credit(top)
+        if found:
+            return number
+        _found, number = _pick_credit(nested)
+        return number
+
+    def _object(self, *, capture_data: bool) -> tuple[dict[str, int | None], dict[str, int | None]]:
+        if self._peek() != "{":
+            raise ValueError("object")
+        self.i += 1
+        fields: dict[str, int | None] = {}
+        nested: dict[str, int | None] = {}
+        if self._peek() == "}":
+            self.i += 1
+            return fields, nested
+        while True:
+            if self._peek() != '"':
+                raise ValueError("key")
+            key = self._decode_string()
+            if self._peek() != ":":
+                raise ValueError("colon")
+            self.i += 1
+            if key in _CREDIT_KEYS:
+                self._store_credit(fields, key)
+            elif capture_data and key == "data":
+                nested = self._data_fields()
+            else:
+                self._skip_value()
+            ch = self._peek()
+            if ch == ",":
+                self.i += 1
+                if self._peek() == "}":
+                    raise ValueError("comma")
+                continue
+            if ch == "}":
+                self.i += 1
+                return fields, nested
+            raise ValueError("object")
+
+    def _store_credit(self, fields: dict[str, int | None], key: str) -> None:
+        parsed = self._parse_usage_value()
+        if isinstance(parsed, _JsonNull):
+            fields.pop(key, None)
+            return
+        fields[key] = parsed
+
+    def _data_fields(self) -> dict[str, int | None]:
+        if self._peek() != "{":
+            self._skip_value()
+            return {}
+        fields, _nested = self._object(capture_data=False)
+        return fields
+
+    def _parse_usage_value(self) -> int | None | _JsonNull:
+        ch = self._peek()
+        if ch == '"':
+            self._skip_string()
+            return None
+        if ch in "{[":
+            self._skip_container()
+            return None
+        if ch == "t":
+            self._consume("true")
+            return None
+        if ch == "f":
+            self._consume("false")
+            return None
+        if ch == "n":
+            self._consume("null")
+            return _JsonNull()
+        if ch == "-" or ch.isdigit():
+            return _credit_from_token(self._scan_number())
+        raise ValueError("value")
+
+    def _skip_value(self) -> None:
+        ch = self._peek()
+        if ch == '"':
+            self._skip_string()
+            return
+        if ch in "{[":
+            self._skip_container()
+            return
+        if ch == "t":
+            self._consume("true")
+            return
+        if ch == "f":
+            self._consume("false")
+            return
+        if ch == "n":
+            self._consume("null")
+            return
+        if ch == "-" or ch.isdigit():
+            self._scan_number()
+            return
+        raise ValueError("value")
+
+    def _skip_container(self) -> None:
+        text = self.text
+        i = self.i
+        n = self.n
+        if i >= n or text[i] not in "{[":
+            raise ValueError("container")
+        i += 1
+        depth = 1
+        in_string = False
+        escape = False
+        while i < n and depth:
+            ch = text[i]
+            i += 1
+            if in_string:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_string = False
+                continue
+            if ch == '"':
+                in_string = True
+            elif ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+        if depth != 0:
+            raise ValueError("container")
+        self.i = i
+
+    def _skip_string(self) -> None:
+        text = self.text
+        n = self.n
+        i = self.i
+        if i >= n or text[i] != '"':
+            raise ValueError("string")
+        i += 1
+        while i < n:
+            ch = text[i]
+            if ch == '"':
+                self.i = i + 1
+                return
+            if ch == "\\":
+                if i + 1 >= n:
+                    raise ValueError("string")
+                esc = text[i + 1]
+                if esc == "u":
+                    hexdigits = text[i + 2 : i + 6]
+                    if len(hexdigits) != 4 or any(item not in "0123456789abcdefABCDEF" for item in hexdigits):
+                        raise ValueError("escape")
+                    i += 6
+                    continue
+                if esc not in _STRING_ESCAPES:
+                    raise ValueError("escape")
+                i += 2
+                continue
+            if ord(ch) < 0x20:
+                raise ValueError("string")
+            i += 1
+        raise ValueError("string")
+
+    def _decode_string(self) -> str:
+        if self._peek() != '"':
+            raise ValueError("string")
+        self.i += 1
+        parts: list[str] = []
+        text = self.text
+        n = self.n
+        while self.i < n:
+            ch = text[self.i]
+            self.i += 1
+            if ch == '"':
+                return "".join(parts)
+            if ch == "\\":
+                if self.i >= n:
+                    raise ValueError("escape")
+                esc = text[self.i]
+                self.i += 1
+                mapped = _STRING_ESCAPES.get(esc)
+                if mapped is not None:
+                    parts.append(mapped)
+                    continue
+                if esc != "u":
+                    raise ValueError("escape")
+                parts.append(self._unicode_escape())
+                continue
+            if ord(ch) < 0x20:
+                raise ValueError("string")
+            parts.append(ch)
+        raise ValueError("string")
+
+    def _unicode_escape(self) -> str:
+        code = self._hex4()
+        if 0xD800 <= code <= 0xDBFF and self.text.startswith("\\u", self.i):
+            mark = self.i
+            self.i += 2
+            try:
+                low = self._hex4()
+            except ValueError:
+                self.i = mark
+                return chr(code)
+            if 0xDC00 <= low <= 0xDFFF:
+                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                return chr(code)
+            self.i = mark
+        return chr(code)
+
+    def _hex4(self) -> int:
+        raw = self.text[self.i : self.i + 4]
+        if len(raw) != 4 or any(ch not in "0123456789abcdefABCDEF" for ch in raw):
+            raise ValueError("escape")
+        self.i += 4
+        return int(raw, 16)
+
+    def _scan_number(self) -> str:
+        text = self.text
+        n = self.n
+        i = self.i
+        start = i
+        if i < n and text[i] == "-":
+            i += 1
+        if i >= n or not text[i].isdigit():
+            raise ValueError("number")
+        if text[i] == "0":
+            i += 1
+        else:
+            while i < n and text[i].isdigit():
+                i += 1
+        if i < n and text[i] == ".":
+            i += 1
+            frac = i
+            while i < n and text[i].isdigit():
+                i += 1
+            if i == frac:
+                raise ValueError("number")
+        if i < n and text[i] in "eE":
+            i += 1
+            if i < n and text[i] in "+-":
+                i += 1
+            exp = i
+            while i < n and text[i].isdigit():
+                i += 1
+            if i == exp:
+                raise ValueError("number")
+        if i == start:
+            raise ValueError("number")
+        self.i = i
+        return text[start:i]
+
+    def _consume(self, literal: str) -> None:
+        self._skip_ws()
+        end = self.i + len(literal)
+        if self.text[self.i : end] != literal:
+            raise ValueError("literal")
+        if end < self.n:
+            nxt = self.text[end]
+            if nxt.isalnum() or nxt == "_":
+                raise ValueError("literal")
+        self.i = end
+
+    def _skip_ws(self) -> None:
+        text = self.text
+        n = self.n
+        i = self.i
+        while i < n and text[i] in " \t\r\n":
+            i += 1
+        self.i = i
+
+    def _peek(self) -> str:
+        self._skip_ws()
+        if self.i >= self.n:
+            raise ValueError("truncated")
+        return self.text[self.i]
 
 
 def _as_credit_int(raw: object) -> int | None:
@@ -804,23 +1145,57 @@ def _as_credit_int(raw: object) -> int | None:
     return None
 
 
+def _log_usage_unreadable() -> None:
+    logger.warning("firecrawl credit reconcile reason=usage_unreadable")
+
+
 def _reported_credits(body: bytes, *, max_reported: int) -> int | None:
+    """Usage figure, or None when the body has no billable usage field.
+
+    A body that is not one JSON object is logged with a fixed reason and billed
+    at the reserved amount by the caller. Scraped content is not parsed.
+    """
     try:
-        payload = json.loads(body)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+        text = body.decode("utf-8")
+    except UnicodeError:
+        _log_usage_unreadable()
         return None
-    if not isinstance(payload, dict):
+    try:
+        number = _UsageScan(text).credit()
+    except (ValueError, RecursionError, TypeError, OverflowError):
+        _log_usage_unreadable()
         return None
-    raw = _credit_field(payload)
-    data = payload.get("data")
-    if raw is None and isinstance(data, dict):
-        raw = _credit_field(data)
-    number = _as_credit_int(raw)
     if number is None:
         return None
     if number.bit_length() > 40 or number > max_reported:
         return max_reported
     return number
+
+
+def _bill_success(
+    reservation_id: int,
+    *,
+    reported: int | None,
+    max_reported: int,
+    db_path: Path,
+) -> None:
+    """Mark a successful upstream call billed. Never leaves the row ``reserved``."""
+    try:
+        settled = settle_reservation(
+            reservation_id,
+            reported=reported,
+            max_reported=max_reported,
+            db_path=db_path,
+        )
+    except Exception:
+        _log_usage_unreadable()
+        settled = False
+    if settled:
+        return
+    try:
+        finalize_reservation(reservation_id, db_path=db_path)
+    except Exception:
+        _log_usage_unreadable()
 
 
 def proxy_request(
@@ -920,7 +1295,7 @@ def proxy_request(
                 continue
             if outcome.kind == "too_large":
                 if 200 <= outcome.status < 300:
-                    settle_reservation(
+                    _bill_success(
                         reservation_id,
                         reported=None,
                         max_reported=rates.max_reported,
@@ -945,15 +1320,24 @@ def proxy_request(
                 void_reservation(reservation_id, db_path=path)
                 return _json_body(502, {"ok": False, "error": "upstream_redirect"})
             if 200 <= outcome.status < 300:
-                reported = _reported_credits(outcome.body, max_reported=rates.max_reported)
-                settle_reservation(
+                reported: int | None = None
+                try:
+                    reported = _reported_credits(outcome.body, max_reported=rates.max_reported)
+                except Exception:
+                    _log_usage_unreadable()
+                    reported = None
+                _bill_success(
                     reservation_id,
                     reported=reported,
                     max_reported=rates.max_reported,
                     db_path=path,
                 )
-                scrubbed = _scrub(outcome.body, secrets_to_hide)
-                return outcome.status, {"Content-Type": outcome.content_type}, scrubbed
+                try:
+                    delivered = _scrub(outcome.body, secrets_to_hide)
+                except Exception:
+                    _log_usage_unreadable()
+                    delivered = outcome.body
+                return outcome.status, {"Content-Type": outcome.content_type}, delivered
             void_reservation(reservation_id, db_path=path)
             scrubbed = _scrub(outcome.body, secrets_to_hide)
             return outcome.status, {"Content-Type": "application/json"}, scrubbed
