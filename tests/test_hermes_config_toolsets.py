@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import importlib.util
 import os
 import re
@@ -955,9 +957,17 @@ def test_config_changed_between_read_and_replace_is_not_written(
     mod = _load()
     real = mod._commit_config
 
-    def race(path: Path, original: str, new: str, *, backup: bool, expected: object) -> None:
-        path.write_text(path.read_text(encoding="utf-8") + "\n# raced\n", encoding="utf-8")
-        return real(path, original, new, backup=backup, expected=expected)
+    def race(
+        path: Path,
+        original: object,
+        new: object,
+        *,
+        backup: bool,
+        expected: object,
+        **kwargs: object,
+    ) -> None:
+        path.write_bytes(path.read_bytes() + b"\n# raced\n")
+        return real(path, original, new, backup=backup, expected=expected, **kwargs)
 
     monkeypatch.setattr(mod, "_commit_config", race)
     off_body = TEMPLATE.read_text(encoding="utf-8")
@@ -1131,7 +1141,13 @@ def test_open_fails_closed_in_every_mode(
 
     bad = tmp_path / "bad.yaml"
     bad.write_bytes(b"\xff\xfe")
-    assert mod.process_path(bad, write=False, template=TEMPLATE, enabled=False) == 1
+    assert mod.process_path(bad, write=False, template=TEMPLATE, enabled=False) == 0
+    assert bad.read_bytes() == b"\xff\xfe"
+    skipped = _quiet(capsys)
+    assert "config_parse_skipped" in skipped
+    assert "config_unreadable" not in skipped
+    assert mod.process_path(bad, write=False, template=TEMPLATE, enabled=True) == 1
+    assert bad.read_bytes() == b"\xff\xfe"
     assert "config_unreadable" in _quiet(capsys)
 
     real = tmp_path / "real.yaml"
@@ -2969,3 +2985,484 @@ def test_flag_on_round7_inputs_stay_refused(
     assert "terminal" not in blob
     assert "example text" not in blob
     _assert_no_secrets(blob)
+
+
+# Round 8. Flag-off only: CR/LF/CRLF records, three managed slots, raw bytes,
+# and a post-replace directory fsync that is not rollback_uncommitted.
+# Flag-on directory-fsync result recorded at a629a7e before this round.
+_FLAG_ON_DIR_FSYNC_SHA256 = "d5fca3710fd11a30ce04f53d7f29bca362006b215b88343ad2f8b5006f11e87c"
+_R8_ENDINGS = ("lf", "crlf", "cr", "mixed", "bom")
+_R8_FLAGS = ("unset", "0")
+
+
+def _r8_marker(slot: str, *, close: bool = False) -> bytes:
+    edge = "<<<" if close else ">>>"
+    return f"# {edge} jarvise-context-mcp (managed) {slot} {edge}".encode("ascii")
+
+
+def _r8_records(lines: tuple[bytes, ...], ending: str) -> list[tuple[bytes, bytes]]:
+    style = "lf" if ending == "bom" else ending
+    cycle = {
+        "lf": (b"\n",),
+        "crlf": (b"\r\n",),
+        "cr": (b"\r",),
+        "mixed": (b"\n", b"\r\n", b"\r"),
+    }[style]
+    return [(line, cycle[index % len(cycle)]) for index, line in enumerate(lines)]
+
+
+def _r8_pack(records: list[tuple[bytes, bytes]], ending: str) -> bytes:
+    body = b"".join(content + line_ending for content, line_ending in records)
+    if ending == "bom":
+        return b"\xef\xbb\xbf" + body
+    return body
+
+
+def _r8_keep(
+    records: list[tuple[bytes, bytes]], spans: tuple[tuple[int, int], ...]
+) -> list[tuple[bytes, bytes]]:
+    drop: set[int] = set()
+    for start, end in spans:
+        drop.update(range(start, end + 1))
+    return [record for index, record in enumerate(records) if index not in drop]
+
+
+def _r8_prepare(mod: object, monkeypatch: pytest.MonkeyPatch, flag: str, use_yaml: bool) -> None:
+    _without_yaml(mod, monkeypatch, use_yaml)
+    _set_context_mcp_flag(monkeypatch, flag)
+    _forbid_owner_parse(mod, monkeypatch)
+
+
+def _assert_r8_flag_off(
+    *,
+    lines: tuple[bytes, ...],
+    spans: tuple[tuple[int, int], ...],
+    ending: str,
+    flag: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    mod = _load()
+    _r8_prepare(mod, monkeypatch, flag, use_yaml)
+    records = _r8_records(lines, ending)
+    raw = _r8_pack(records, ending)
+    expected = _r8_pack(_r8_keep(records, spans), ending)
+    path = tmp_path / "config.yaml"
+    backup = tmp_path / "config.yaml.bak-pre-context-mcp"
+    path.write_bytes(raw)
+    assert mod.process_path(path, write=False, template=TEMPLATE) == 0
+    assert path.read_bytes() == raw
+    assert not backup.exists()
+    checked = _quiet(capsys)
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 0
+    assert path.read_bytes() == expected
+    written = _quiet(capsys)
+    blob = checked + written
+    assert "config_unreadable" not in blob
+    assert "rollback_uncommitted" not in blob
+    assert "refuse:" not in blob
+    assert "owner:" not in blob
+    assert "OWNER-R8" not in blob
+    assert "jarvise-context-mcp" not in blob
+    if spans:
+        assert expected != raw
+        assert _PARSE_SKIP not in checked
+        assert "context_mcp_off" not in checked
+        assert _PARSE_SKIP not in written
+        assert "context_mcp_off" in written
+        assert backup.read_bytes() == raw
+    else:
+        assert expected == raw
+        assert _PARSE_SKIP in checked
+        assert _PARSE_SKIP in written
+        assert "context_mcp_off" not in blob
+        assert not backup.exists()
+
+
+_API_OPEN = _r8_marker("api_server")
+_API_CLOSE = _r8_marker("api_server", close=True)
+_R8_F1: tuple[tuple[str, tuple[bytes, ...], tuple[tuple[int, int], ...]], ...] = (
+    (
+        "vt-open-mid",
+        (b"owner: before\v" + _API_OPEN, b"owner: keep", _API_CLOSE),
+        (),
+    ),
+    (
+        "ff-open-mid",
+        (b"owner: before\f" + _API_OPEN, b"owner: keep", _API_CLOSE),
+        (),
+    ),
+    (
+        "vt-both-mid",
+        (b"owner: before\v" + _API_OPEN, b"owner: keep\v" + _API_CLOSE),
+        (),
+    ),
+    (
+        "ff-both-mid",
+        (b"owner: before\f" + _API_OPEN, b"owner: keep\f" + _API_CLOSE),
+        (),
+    ),
+    (
+        "vt-before-pair",
+        (b"owner: note\vkept", _API_OPEN, b"inside", _API_CLOSE, b"after"),
+        ((1, 3),),
+    ),
+    (
+        "ff-before-pair",
+        (b"owner: note\fkept", _API_OPEN, b"inside", _API_CLOSE, b"after"),
+        ((1, 3),),
+    ),
+)
+_R8_F2: tuple[tuple[str, tuple[bytes, ...], tuple[tuple[int, int], ...]], ...] = (
+    (
+        "owner-notes",
+        (
+            b"before",
+            _r8_marker("owner_notes"),
+            b"OWNER-R8-KEEP",
+            _r8_marker("owner_notes", close=True),
+            b"after",
+        ),
+        (),
+    ),
+    (
+        "notes-nested",
+        (
+            b"before",
+            _API_OPEN,
+            _r8_marker("owner_notes"),
+            b"OWNER-R8-DROP",
+            _r8_marker("owner_notes", close=True),
+            _API_CLOSE,
+            b"OWNER-R8-KEEP",
+        ),
+        ((1, 5),),
+    ),
+    (
+        "misspelled",
+        (_r8_marker("api_serve"), b"OWNER-R8-KEEP", _r8_marker("api_serve", close=True)),
+        (),
+    ),
+    (
+        "known-and-unknown",
+        (
+            _r8_marker("owner_notes"),
+            b"OWNER-R8-KEEP",
+            _r8_marker("owner_notes", close=True),
+            _API_OPEN,
+            b"OWNER-R8-DROP",
+            _API_CLOSE,
+            b"tail",
+        ),
+        ((3, 5),),
+    ),
+    (
+        "upper-slot",
+        (_r8_marker("API_SERVER"), b"OWNER-R8-KEEP", _r8_marker("API_SERVER", close=True)),
+        (),
+    ),
+    (
+        "empty-slot",
+        (
+            b"# >>> jarvise-context-mcp (managed) >>>",
+            b"OWNER-R8-KEEP",
+            b"# <<< jarvise-context-mcp (managed) <<<",
+        ),
+        (),
+    ),
+)
+_R8_F3: tuple[tuple[str, tuple[bytes, ...], tuple[tuple[int, int], ...]], ...] = (
+    ("ff-bare", (b"owner: \xff",), ()),
+    (
+        "ff-between-pairs",
+        (
+            _API_OPEN,
+            b"OWNER-R8-DROP",
+            _API_CLOSE,
+            b"owner: \xff",
+            _r8_marker("cli"),
+            b"OWNER-R8-DROP",
+            _r8_marker("cli", close=True),
+        ),
+        ((0, 2), (4, 6)),
+    ),
+    ("nul-bare", (b"owner: \x00keep",), ()),
+    (
+        "nul-outside",
+        (b"owner: \x00keep", _API_OPEN, b"OWNER-R8-DROP", _API_CLOSE),
+        ((1, 3),),
+    ),
+)
+
+
+def _pin_lf_repro(case_name: str, ending: str, raw: bytes) -> None:
+    if ending != "lf":
+        return
+    if case_name == "vt-open-mid":
+        assert raw == (
+            b"owner: before\v# >>> jarvise-context-mcp (managed) api_server >>>\n"
+            b"owner: keep\n"
+            b"# <<< jarvise-context-mcp (managed) api_server <<<\n"
+        )
+    elif case_name == "ff-open-mid":
+        assert raw == (
+            b"owner: before\f# >>> jarvise-context-mcp (managed) api_server >>>\n"
+            b"owner: keep\n"
+            b"# <<< jarvise-context-mcp (managed) api_server <<<\n"
+        )
+
+
+@pytest.mark.parametrize(("case_name", "lines", "spans"), _R8_F1, ids=[item[0] for item in _R8_F1])
+@pytest.mark.parametrize("ending", _R8_ENDINGS)
+@pytest.mark.parametrize("flag", _R8_FLAGS)
+@pytest.mark.parametrize("use_yaml", (True, False))
+def test_r8_f1_flag_off_splits_only_cr_lf_crlf(
+    case_name: str,
+    lines: tuple[bytes, ...],
+    spans: tuple[tuple[int, int], ...],
+    ending: str,
+    flag: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Vertical tab and form feed are not record breaks on the flag-off path."""
+    records = _r8_records(lines, ending)
+    _pin_lf_repro(case_name, ending, _r8_pack(records, ending))
+    _assert_r8_flag_off(
+        lines=lines,
+        spans=spans,
+        ending=ending,
+        flag=flag,
+        use_yaml=use_yaml,
+        tmp_path=tmp_path,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+
+
+@pytest.mark.parametrize(("case_name", "lines", "spans"), _R8_F2, ids=[item[0] for item in _R8_F2])
+@pytest.mark.parametrize("ending", _R8_ENDINGS)
+@pytest.mark.parametrize("flag", _R8_FLAGS)
+@pytest.mark.parametrize("use_yaml", (True, False))
+def test_r8_f2_flag_off_markers_are_only_managed_slots(
+    case_name: str,
+    lines: tuple[bytes, ...],
+    spans: tuple[tuple[int, int], ...],
+    ending: str,
+    flag: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Unknown slot text is owner bytes. Only api_server, cli, and mcp_servers pair."""
+    del case_name
+    _assert_r8_flag_off(
+        lines=lines,
+        spans=spans,
+        ending=ending,
+        flag=flag,
+        use_yaml=use_yaml,
+        tmp_path=tmp_path,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+
+
+@pytest.mark.parametrize(("case_name", "lines", "spans"), _R8_F3, ids=[item[0] for item in _R8_F3])
+@pytest.mark.parametrize("ending", _R8_ENDINGS)
+@pytest.mark.parametrize("flag", _R8_FLAGS)
+@pytest.mark.parametrize("use_yaml", (True, False))
+def test_r8_f3_flag_off_keeps_raw_bytes(
+    case_name: str,
+    lines: tuple[bytes, ...],
+    spans: tuple[tuple[int, int], ...],
+    ending: str,
+    flag: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Invalid UTF-8, NUL, and a leading BOM stay. They are not config_unreadable."""
+    del case_name
+    _assert_r8_flag_off(
+        lines=lines,
+        spans=spans,
+        ending=ending,
+        flag=flag,
+        use_yaml=use_yaml,
+        tmp_path=tmp_path,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
+    )
+
+
+def _fail_dir_fsync_after_replace(monkeypatch: pytest.MonkeyPatch, mod: object) -> None:
+    real_replace = mod.os.replace  # type: ignore[attr-defined]
+    real_fsync = mod.os.fsync  # type: ignore[attr-defined]
+    state = {"replaced": False}
+
+    def replace(*args: object, **kwargs: object) -> object:
+        result = real_replace(*args, **kwargs)
+        state["replaced"] = True
+        return result
+
+    def fsync(fd: int) -> None:
+        if state["replaced"]:
+            raise OSError(errno.EIO, "dir fsync")
+        real_fsync(fd)
+
+    monkeypatch.setattr(mod.os, "replace", replace)  # type: ignore[attr-defined]
+    monkeypatch.setattr(mod.os, "fsync", fsync)  # type: ignore[attr-defined]
+
+
+_R8_COMMIT_LINES = (b"before", _API_OPEN, b"gone", _API_CLOSE, b"after")
+
+
+@pytest.mark.parametrize("ending", _R8_ENDINGS)
+@pytest.mark.parametrize("flag", _R8_FLAGS)
+@pytest.mark.parametrize("use_yaml", (True, False))
+def test_r8_f4_flag_off_dir_fsync_after_replace_is_committed(
+    ending: str,
+    flag: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A directory fsync error after replace keeps the new file and the backup."""
+    mod = _load()
+    _r8_prepare(mod, monkeypatch, flag, use_yaml)
+    _fail_dir_fsync_after_replace(monkeypatch, mod)
+    records = _r8_records(_R8_COMMIT_LINES, ending)
+    raw = _r8_pack(records, ending)
+    expected = _r8_pack(_r8_keep(records, ((1, 3),)), ending)
+    path = tmp_path / "config.yaml"
+    path.write_bytes(raw)
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 0
+    assert path.read_bytes() == expected
+    backup = tmp_path / "config.yaml.bak-pre-context-mcp"
+    assert backup.read_bytes() == raw
+    blob = _quiet(capsys)
+    assert "config_dir_fsync_failed" in blob
+    assert "rollback_uncommitted" not in blob
+    assert "context_mcp_off" in blob
+    assert "owner:" not in blob
+    assert "gone" not in blob
+
+
+def _fail_before_replace(monkeypatch: pytest.MonkeyPatch, mod: object, mode: str) -> None:
+    if mode == "write":
+
+        def write_boom(*_args: object, **_kwargs: object) -> None:
+            raise OSError(errno.EIO, "write")
+
+        monkeypatch.setattr(mod.os, "write", write_boom)  # type: ignore[attr-defined]
+        return
+    if mode == "replace":
+
+        def replace_boom(*_args: object, **_kwargs: object) -> None:
+            raise OSError(errno.EIO, "replace")
+
+        monkeypatch.setattr(mod.os, "replace", replace_boom)  # type: ignore[attr-defined]
+        return
+    real_open = mod.os.open  # type: ignore[attr-defined]
+
+    def open_boom(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        if isinstance(path, str) and path.startswith(".hermes-config-") and "bak-" not in path:
+            raise OSError(errno.EIO, "temp")
+        return real_open(path, flags, *args, **kwargs)  # type: ignore[no-any-return]
+
+    monkeypatch.setattr(mod.os, "open", open_boom)  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("mode", ("write", "temp", "replace"))
+@pytest.mark.parametrize("flag", _R8_FLAGS)
+@pytest.mark.parametrize("use_yaml", (True, False))
+def test_r8_f4_flag_off_pre_replace_failure_is_rollback_uncommitted(
+    mode: str,
+    flag: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Write, temp-open, and replace failures leave the original file in place."""
+    mod = _load()
+    _r8_prepare(mod, monkeypatch, flag, use_yaml)
+    _fail_before_replace(monkeypatch, mod, mode)
+    raw = _r8_pack(_r8_records(_R8_COMMIT_LINES, "lf"), "lf")
+    path = tmp_path / "config.yaml"
+    path.write_bytes(raw)
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 1
+    assert path.read_bytes() == raw
+    blob = _quiet(capsys)
+    assert "rollback_uncommitted" in blob
+    assert "config_dir_fsync_failed" not in blob
+    assert "context_mcp_off" not in blob
+    assert "gone" not in blob
+    backup = tmp_path / "config.yaml.bak-pre-context-mcp"
+    if mode == "write":
+        assert not backup.exists()
+    else:
+        assert backup.read_bytes() == raw
+
+
+@pytest.mark.parametrize("use_yaml", (True, False))
+def test_r8_flag_on_dir_fsync_failure_stays_config_write_failed(
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Flag-on keeps the a629a7e result when directory fsync fails after replace."""
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    _set_context_mcp_flag(monkeypatch, "1")
+    _fail_dir_fsync_after_replace(monkeypatch, mod)
+    path = tmp_path / "config.yaml"
+    original = _VPS.encode("utf-8")
+    path.write_bytes(original)
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 1
+    updated = path.read_bytes()
+    assert updated != original
+    assert hashlib.sha256(updated).hexdigest() == _FLAG_ON_DIR_FSYNC_SHA256
+    backup = tmp_path / "config.yaml.bak-pre-context-mcp"
+    assert backup.read_bytes() == original
+    assert _quiet(capsys) == "[hermes-config] refuse: config_write_failed\n"
+
+
+@pytest.mark.parametrize("use_yaml", (True, False))
+def test_r8_flag_on_handful_stays(
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A few flag-on inputs keep the result they had at a629a7e."""
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    _set_context_mcp_flag(monkeypatch, "1")
+    migrated = tmp_path / "migrated.yaml"
+    migrated.write_bytes(_VPS.encode("utf-8"))
+    assert mod.process_path(migrated, write=True, template=TEMPLATE) == 0
+    assert hashlib.sha256(migrated.read_bytes()).hexdigest() == _FLAG_ON_DIR_FSYNC_SHA256
+    assert _quiet(capsys) == "[hermes-config] context_mcp_on\n"
+
+    terminal = tmp_path / "terminal.yaml"
+    terminal_raw = b"platform_toolsets:\n  api_server: [web, terminal]\n  cli: [web]\n"
+    terminal.write_bytes(terminal_raw)
+    assert mod.process_path(terminal, write=True, template=TEMPLATE) == 1
+    assert terminal.read_bytes() == terminal_raw
+    assert _quiet(capsys) == "[hermes-config] refuse: ambiguous_api_server_flow\n"
+
+    bad = tmp_path / "bad.yaml"
+    bad.write_bytes(b"owner: \xff\n")
+    assert mod.process_path(bad, write=True, template=TEMPLATE) == 1
+    assert bad.read_bytes() == b"owner: \xff\n"
+    assert _quiet(capsys) == "[hermes-config] refuse: config_unreadable\n"

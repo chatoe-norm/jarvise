@@ -11,11 +11,16 @@ keys, merges, anchors/aliases, and missing managed keys refuse start. Nested
 validation does not run when the flag is off.
 
 Any other flag value removes paired managed marker regions and leaves every
-other byte untouched. It does not parse or validate owner YAML. A marker
-counts only as an exact column-zero line. An indented copy is not a marker.
-A column-zero copy inside an owner scalar cannot be told apart without
-parsing, so it counts as a marker. Flag-on still uses the scalar scan and
-does not treat that line as a marker when the scan can see it.
+other byte untouched. It does not parse or validate owner YAML. Flag-off
+splits records only on CR, LF, and CRLF, and reads, compares, backs up, and
+writes the raw file bytes. A leading UTF-8 BOM is kept. Bytes that are not
+UTF-8 are not ``config_unreadable``. A marker counts only as an exact
+column-zero line whose slot is ``api_server``, ``cli``, or ``mcp_servers``.
+Any other slot text is owner bytes. An indented copy is not a marker. A
+column-zero copy of one of those three slots inside an owner scalar cannot
+be told apart without parsing, so it counts as a marker. Flag-on still uses
+the scalar scan and does not treat that line as a marker when the scan can
+see it.
 
 The unchanged check and the backup use the raw file bytes. Parsing on the
 flag-on path sees LF only, and a leading UTF-8 BOM is dropped from that
@@ -24,13 +29,16 @@ the backup, and write-back. A write keeps each surviving line's own ending
 from the raw bytes. Inserted lines use the ending of the preceding surviving
 line, or the file's dominant ending when that line has none.
 
-Flag off, with no column-zero marker, or with marker lines that do not pair
-(open without close, close without open, nested, wrong slot, or a duplicate
-open): log ``config_parse_skipped`` and exit 0 without writing. The log is
-that fixed code and does not include config text. When the lines pair, remove
-those regions. If that write cannot be committed, exit non-zero with
-``rollback_uncommitted`` and do not replace the file. ``--check`` with the
-flag off does not validate and does not write. ``--seed`` is unchanged.
+Flag off, with no column-zero managed marker, or with marker lines that do
+not pair (open without close, close without open, nested, a close slot that
+is not the open slot, or a duplicate open): log ``config_parse_skipped`` and
+exit 0 without writing. The log is that fixed code and does not include
+config text. When the lines pair, remove those regions. If that write fails
+before the replace, exit non-zero with ``rollback_uncommitted`` and do not
+replace the file. A directory fsync failure after the replace has succeeded
+is logged as ``config_dir_fsync_failed``; the new file and the backup stay,
+and the exit is 0. ``--check`` with the flag off does not validate and does
+not write. ``--seed`` is unchanged.
 
 Every mode, including flag-off and ``--check``, opens ``config.yaml`` with
 ``O_NOFOLLOW`` and refuses a symlink, a non-regular file, or an open error.
@@ -84,6 +92,16 @@ _CLOSE_RE = re.compile(r"^# <<< jarvise-context-mcp \(managed\) (?P<slot>[a-z_]+
 _MCP_ROOT_LINE = re.compile(r"^mcp_servers:[ \t]*$")
 _PARSE_SKIP_CODE = "config_parse_skipped"
 _ROLLBACK_UNCOMMITTED = "rollback_uncommitted"
+_DIR_FSYNC_FAILED = "config_dir_fsync_failed"
+_UTF8_BOM = b"\xef\xbb\xbf"
+# Flag-off only. Flag-on keeps ``_OPEN_RE`` / ``_CLOSE_RE`` (any ``[a-z_]+`` slot).
+_MANAGED_SLOT_BYTES = b"|".join(re.escape(slot.encode("ascii")) for slot in _MANAGED_SLOTS)
+_OPEN_RE_BYTES = re.compile(
+    rb"^# >>> jarvise-context-mcp \(managed\) (?P<slot>" + _MANAGED_SLOT_BYTES + rb") >>>[ \t]*$"
+)
+_CLOSE_RE_BYTES = re.compile(
+    rb"^# <<< jarvise-context-mcp \(managed\) (?P<slot>" + _MANAGED_SLOT_BYTES + rb") <<<[ \t]*$"
+)
 
 _HAS_YAML = False
 try:
@@ -1999,29 +2017,46 @@ def _replace_file(
 
 def _commit_config(
     path: Path,
-    original: str,
-    new: str,
+    original: str | bytes,
+    new: str | bytes,
     *,
     backup: bool,
     expected: os.stat_result,
-) -> None:
+    post_replace_ok: bool = False,
+) -> str | None:
+    """Replace ``path``. The default raises if directory fsync fails after replace.
+
+    ``post_replace_ok`` is for the flag-off rollback only. Flag-on leaves it
+    false, so a directory fsync error is still ``config_write_failed``.
+    A string payload is encoded as UTF-8, which is the flag-on path. Bytes
+    are written unchanged.
+    """
     try:
         dirfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
         raise _refuse_open(exc, path.parent) from None
+    replaced = False
     try:
         st = os.stat(path.name, dir_fd=dirfd, follow_symlinks=False)
         if stat.S_ISLNK(st.st_mode):
             raise ValueError("symlink_refused")
-        original_bytes = original.encode("utf-8")
+        original_bytes = original.encode("utf-8") if isinstance(original, str) else original
+        new_bytes = new.encode("utf-8") if isinstance(new, str) else new
         _require_unchanged(dirfd, path.name, expected, original_bytes)
         mode = stat.S_IMODE(st.st_mode)
         if backup:
             _backup_once(dirfd, path.name + ".bak-pre-context-mcp", original_bytes, mode, st)
-        _replace_file(dirfd, path.name, new.encode("utf-8"), mode, st, expected, original_bytes)
-        os.fsync(dirfd)
+        _replace_file(dirfd, path.name, new_bytes, mode, st, expected, original_bytes)
+        replaced = True
+        try:
+            os.fsync(dirfd)
+        except OSError:
+            if not post_replace_ok or not replaced:
+                raise
+            return _DIR_FSYNC_FAILED
     finally:
         os.close(dirfd)
+    return None
 
 
 _SEED_FILE_MODE = 0o644
@@ -2155,14 +2190,60 @@ def _commit_parsed(
     return 0
 
 
-def _pair_column0_regions(parts: list[tuple[str, str]]) -> list[_Region] | None:
-    """Pair exact column-zero marker lines.
+def _split_flag_off_records(body: bytes) -> list[tuple[bytes, bytes]]:
+    """``(content, ending)`` records. Endings are only CRLF, LF, and CR."""
+    parts: list[tuple[bytes, bytes]] = []
+    start = 0
+    index = 0
+    size = len(body)
+    while index < size:
+        byte = body[index]
+        if byte == 0x0D:
+            ending = b"\r\n" if index + 1 < size and body[index + 1] == 0x0A else b"\r"
+            parts.append((body[start:index], ending))
+            index += len(ending)
+            start = index
+            continue
+        if byte == 0x0A:
+            parts.append((body[start:index], b"\n"))
+            index += 1
+            start = index
+            continue
+        index += 1
+    if start < size:
+        parts.append((body[start:], b""))
+    return parts
 
-    ``None`` means there is no marker line, or the lines do not pair: an open
-    without a close, a close without an open, nested markers, the wrong slot,
-    or a second open of a slot that already closed. A column-zero line counts
-    even when it sits inside owner text a YAML parser would call a scalar.
-    This function does not parse that text.
+
+def _split_flag_off_document(payload: bytes) -> tuple[bytes, list[tuple[bytes, bytes]]]:
+    """Leading UTF-8 BOM, then flag-off records. Owner bytes are not decoded."""
+    bom = _UTF8_BOM if payload.startswith(_UTF8_BOM) else b""
+    return bom, _split_flag_off_records(payload[len(bom) :])
+
+
+def _join_flag_off(bom: bytes, parts: list[tuple[bytes, bytes]]) -> bytes:
+    return bom + b"".join(content + ending for content, ending in parts)
+
+
+def _drop_flag_off_regions(
+    parts: list[tuple[bytes, bytes]], regions: list[_Region]
+) -> list[tuple[bytes, bytes]]:
+    drop: set[int] = set()
+    for region in regions:
+        drop.update(range(region.open_index, region.close_index + 1))
+    return [part for index, part in enumerate(parts) if index not in drop]
+
+
+def _pair_column0_regions(parts: list[tuple[bytes, bytes]]) -> list[_Region] | None:
+    """Pair exact column-zero marker lines for the three managed slots.
+
+    ``None`` means there is no managed marker line, or the lines do not pair:
+    an open without a close, a close without an open, nested markers, a close
+    whose slot is not the open slot, or a second open of a slot that already
+    closed. Slot names outside ``_MANAGED_SLOTS`` are not markers. A
+    column-zero line counts even when it sits inside owner text a YAML parser
+    would call a scalar. This function does not parse that text and does not
+    decode it.
     """
     regions: list[_Region] = []
     open_index: int | None = None
@@ -2170,19 +2251,19 @@ def _pair_column0_regions(parts: list[tuple[str, str]]) -> list[_Region] | None:
     seen: set[str] = set()
     saw = False
     for index, (content, _ending) in enumerate(parts):
-        opened = _OPEN_RE.match(content)
+        opened = _OPEN_RE_BYTES.match(content)
         if opened is not None:
             saw = True
-            slot = opened.group("slot")
+            slot = opened.group("slot").decode("ascii")
             if open_index is not None or slot in seen:
                 return None
             open_index = index
             open_slot = slot
             continue
-        closed = _CLOSE_RE.match(content)
+        closed = _CLOSE_RE_BYTES.match(content)
         if closed is not None:
             saw = True
-            slot = closed.group("slot")
+            slot = closed.group("slot").decode("ascii")
             if open_index is None or slot != open_slot:
                 return None
             regions.append(_Region(slot, open_index, index, ""))
@@ -2194,46 +2275,100 @@ def _pair_column0_regions(parts: list[tuple[str, str]]) -> list[_Region] | None:
     return regions
 
 
+def _read_nofollow_bytes(path: Path) -> tuple[bytes, os.stat_result]:
+    """Read a regular file as raw bytes. The open is the symlink check.
+
+    Same refusal codes as ``_read_nofollow`` for open, symlink, and
+    non-regular files. Invalid UTF-8 stays in the payload.
+    """
+    try:
+        dirfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise _refuse_open(exc, path.parent) from None
+    try:
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dirfd)
+        except OSError as exc:
+            raise _refuse_open(exc, path) from None
+        try:
+            seen = os.fstat(fd)
+            if not stat.S_ISREG(seen.st_mode):
+                raise ValueError("config_not_regular")
+            try:
+                with os.fdopen(fd, "rb") as handle:
+                    fd = -1
+                    payload = handle.read()
+            except OSError:
+                raise ValueError("config_open_failed") from None
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    finally:
+        os.close(dirfd)
+    return payload, seen
+
+
+def _commit_flag_off(path: Path, original: bytes, new: bytes, seen: os.stat_result) -> int:
+    """Commit a flag-off rollback. Post-replace fsync failure is not a rollback."""
+    if original == new:
+        return 0
+    try:
+        notice = _commit_config(path, original, new, backup=True, expected=seen, post_replace_ok=True)
+    except ValueError:
+        _emit("refuse", _ROLLBACK_UNCOMMITTED)
+        return 1
+    except OSError:
+        _emit("refuse", _ROLLBACK_UNCOMMITTED)
+        return 1
+    if notice:
+        _emit("note", notice)
+    return 0
+
+
 def _rollback_managed(
     path: Path,
-    raw_text: str,
+    raw: bytes,
     regions: list[_Region],
     seen: os.stat_result,
 ) -> int:
     """Remove paired marker regions. Bytes outside them are not parsed."""
-    bom, parts = _split_document(raw_text)
-    removed_parts = _remove_region_parts(parts, regions)
-    ended = bom + _join_ended(removed_parts)
-    status = _commit_parsed(
-        path,
-        raw_text,
-        ended,
-        seen=seen,
-        backup=True,
-        rolling_back=True,
-        enabled=False,
-    )
-    if status == 0 and _lf_from_parts(removed_parts) != _lf_from_parts(parts):
+    bom, parts = _split_flag_off_document(raw)
+    updated = _join_flag_off(bom, _drop_flag_off_regions(parts, regions))
+    status = _commit_flag_off(path, raw, updated, seen)
+    if status == 0 and updated != raw:
         print("[hermes-config] context_mcp_off")
     return status
 
 
 def _process_flag_off(
     path: Path,
-    raw_text: str,
+    raw: bytes,
     seen: os.stat_result,
     *,
     write: bool,
 ) -> int:
     """Flag off: strip paired column-zero marker regions, or leave the file."""
-    _bom, parts = _split_document(raw_text)
+    _bom, parts = _split_flag_off_document(raw)
     regions = _pair_column0_regions(parts)
     if regions is None:
         _emit("skip", _PARSE_SKIP_CODE)
         return 0
     if not write:
         return 0
-    return _rollback_managed(path, raw_text, regions, seen)
+    return _rollback_managed(path, raw, regions, seen)
+
+
+def _run_flag_off(path: Path, *, write: bool) -> int:
+    """Flag-off entry. Does not use the flag-on text reader."""
+    try:
+        raw, seen = _read_nofollow_bytes(path)
+    except ValueError as exc:
+        code = str(exc)
+        if code == "config_missing":
+            return 0
+        _emit("refuse", code)
+        return 1
+    return _process_flag_off(path, raw, seen, write=write)
 
 
 def process_path(
@@ -2244,18 +2379,18 @@ def process_path(
     enabled: bool | None = None,
 ) -> int:
     enabled_flag = context_mcp_enabled() if enabled is None else enabled
+    if not enabled_flag:
+        return _run_flag_off(path, write=write)
     try:
         raw_text, seen = _read_nofollow(path)
     except ValueError as exc:
         code = str(exc)
         if code == "config_missing":
             return 0
-        # Flag-off and --check still refuse. A skipped open would start Hermes
+        # Flag-on still refuses. A skipped open would start Hermes
         # on a file this process never read.
         _emit("refuse", code)
         return 1
-    if not enabled_flag:
-        return _process_flag_off(path, raw_text, seen, write=write)
     # Flag on. Pair markers with the scalar scan, then validate. Flag-off
     # returned above and does not reach this parser.
     bom, parts = _split_document(raw_text)
