@@ -12,15 +12,17 @@ from pathlib import Path
 from typing import Any
 
 from jarvise.hermes_external.constants import (
-    MACRO_DEMO_STALE_AFTER_MS,
     ROW_KIND_ALPHA,
     ROW_KIND_COINGECKO,
     ROW_KIND_FRED,
     ROW_KIND_SESSION,
-    SESSION_STALE_AFTER_MS,
 )
-from jarvise.hermes_external.db import fetch_row
-from jarvise.hermes_external.db import open_db as open_external_db
+from jarvise.hermes_external.constants import (
+    SCHEMA_VERSION as EXTERNAL_SCHEMA_VERSION,
+)
+from jarvise.hermes_external.db import fetch_row, published_at_ms, read_external_db
+from jarvise.hermes_external.session_clock import build_session_clock_payload
+from jarvise.hermes_external.settings import load_external_settings, observation_stale
 from jarvise_context_mcp.constants import (
     ALLOWED_TIMEFRAMES,
     DERIVATIVES_STALE_AFTER_MS,
@@ -462,104 +464,114 @@ class ContextTools:
             return self._macro_context(conn)
 
     def session_clock_info(self) -> dict[str, Any]:
-        return self._external_single(ROW_KIND_SESSION, SESSION_STALE_AFTER_MS, tool="session_clock_info")
-
-    def external_macro_snapshot(self) -> dict[str, Any]:
-        rows: list[dict[str, Any]] = []
-        as_ofs: list[int] = []
-        stale_any = False
-        if not self.external_db.is_file():
-            return self._envelope(
-                "external_macro_snapshot",
-                rows=[],
-                source="external_context.db",
-                as_of=None,
-                stale=True,
-                ok=False,
-                error="external_missing",
-            )
-        try:
-            with open_external_db(self.external_db, write=False) as conn:
-                for kind in (ROW_KIND_COINGECKO, ROW_KIND_FRED, ROW_KIND_ALPHA):
-                    row = fetch_row(conn, kind)
-                    if row is None:
-                        continue
-                    event_ms = int(row["as_of_ms"])
-                    row_stale = bool(row["stale"]) or self._stale_for(event_ms, MACRO_DEMO_STALE_AFTER_MS)
-                    stale_any = stale_any or row_stale
-                    as_ofs.append(event_ms)
-                    rows.append(
-                        {
-                            "kind": kind,
-                            "source": row["source"],
-                            "schema_version": row["schema_version"],
-                            "payload": row["payload"],
-                            "as_of": ms_iso(event_ms),
-                            "stale": row_stale,
-                        }
-                    )
-        except (OSError, sqlite3.Error):
-            return self._envelope(
-                "external_macro_snapshot",
-                rows=[],
-                source="external_context.db",
-                as_of=None,
-                stale=True,
-                ok=False,
-                error="external_unreadable",
-            )
-        as_of = ms_iso(max(as_ofs)) if as_ofs else None
-        return self._envelope(
-            "external_macro_snapshot",
-            rows=rows,
-            source="external_context.db",
-            as_of=as_of,
-            stale=stale_any if rows else True,
-        )
-
-    def _external_single(self, kind: str, stale_after_ms: int, *, tool: str) -> dict[str, Any]:
-        if not self.external_db.is_file():
-            return self._envelope(
-                tool,
-                rows=[],
-                source="external_context.db",
-                as_of=None,
-                stale=True,
-                ok=False,
-                error="external_missing",
-            )
-        try:
-            with open_external_db(self.external_db, write=False) as conn:
-                row = fetch_row(conn, kind)
-        except (OSError, sqlite3.Error):
-            row = None
-        if row is None:
-            return self._envelope(
-                tool,
-                rows=[],
-                source="external_context.db",
-                as_of=None,
-                stale=True,
-                ok=False,
-                error="row_missing",
-            )
-        event_ms = int(row["as_of_ms"])
-        stale = bool(row["stale"]) or self._stale_for(event_ms, stale_after_ms)
-        return self._envelope(
-            tool,
+        opened = self._open_external("session_clock_info")
+        if isinstance(opened, dict):
+            return opened
+        published, _conn_closed = opened
+        read_ms = now_ms()
+        settings = load_external_settings()
+        stale = observation_stale(read_ms, settings.session_stale_after_ms, now_ms=read_ms)
+        payload = build_session_clock_payload(settings=settings)
+        return self._external_ok(
+            "session_clock_info",
             rows=[
                 {
-                    "kind": kind,
-                    "source": row["source"],
-                    "schema_version": row["schema_version"],
-                    "payload": row["payload"],
-                    "as_of": ms_iso(event_ms),
+                    "kind": ROW_KIND_SESSION,
+                    "source": "session_clock",
+                    "schema_version": EXTERNAL_SCHEMA_VERSION,
+                    "payload": payload,
+                    "as_of": ms_iso(read_ms),
                     "stale": stale,
                 }
             ],
-            source="external_context.db",
-            as_of=ms_iso(event_ms),
+            as_of=ms_iso(read_ms),
             stale=stale,
+            published_at_ms=published,
+        )
+
+    def external_macro_snapshot(self) -> dict[str, Any]:
+        opened = self._open_external("external_macro_snapshot")
+        if isinstance(opened, dict):
+            return opened
+        published, stored = opened
+        settings = load_external_settings()
+        moment = now_ms()
+        rows: list[dict[str, Any]] = []
+        as_ofs: list[int] = []
+        stale_any = False
+        for row in stored:
+            if row is None:
+                continue
+            event_ms = row["as_of_ms"]
+            event = event_ms if isinstance(event_ms, int) else None
+            row_stale = observation_stale(event, settings.macro_stale_after_ms, now_ms=moment)
+            stale_any = stale_any or row_stale
+            if event is not None:
+                as_ofs.append(event)
+            rows.append(
+                {
+                    "kind": row["kind"],
+                    "source": row["source"],
+                    "schema_version": row["schema_version"],
+                    "payload": row["payload"],
+                    "as_of": ms_iso(event),
+                    "stale": row_stale,
+                }
+            )
+        return self._external_ok(
+            "external_macro_snapshot",
+            rows=rows,
+            as_of=ms_iso(max(as_ofs)) if as_ofs else None,
+            stale=stale_any if rows else True,
+            published_at_ms=published,
+        )
+
+    def _open_external(self, tool: str) -> dict[str, Any] | tuple[int | None, list[dict[str, Any] | None]]:
+        if not self.external_db.is_file():
+            return self._external_failure(tool, "external_missing")
+        try:
+            with read_external_db(self.external_db) as conn:
+                published = published_at_ms(conn)
+                if tool == "external_macro_snapshot":
+                    stored = [
+                        fetch_row(conn, kind) for kind in (ROW_KIND_COINGECKO, ROW_KIND_FRED, ROW_KIND_ALPHA)
+                    ]
+                else:
+                    stored = []
+        except (OSError, sqlite3.Error):
+            return self._external_failure(tool, "external_unreadable")
+        return published, stored
+
+    def _external_failure(self, tool: str, error: str) -> dict[str, Any]:
+        return self._envelope(
+            tool,
+            rows=[],
+            source="external_context.db",
+            as_of=None,
+            stale=True,
+            ok=False,
+            error=error,
+            snapshot_ts_ms=None,
+            snapshot_stale=False,
+        )
+
+    def _external_ok(
+        self,
+        tool: str,
+        *,
+        rows: list[dict[str, Any]],
+        as_of: str | None,
+        stale: bool,
+        published_at_ms: int | None,
+    ) -> dict[str, Any]:
+        return self._envelope(
+            tool,
+            rows=rows,
+            source="external_context.db",
+            as_of=as_of,
+            stale=stale,
+            snapshot_ts_ms=published_at_ms,
+            snapshot_stale=False,
         )
 
     def _macro_context(self, conn: sqlite3.Connection | None) -> dict[str, Any]:

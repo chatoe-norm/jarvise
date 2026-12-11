@@ -60,7 +60,7 @@ QDRANT_KEY_ENV = "QDRANT_READ_ONLY_API_KEY"
 
 
 def enabled_tool_names(*, doctrine: bool) -> tuple[str, ...]:
-    """Default is the six snapshot and digest tools. Doctrine joins only when asked."""
+    """Default is the eight context tools. Doctrine joins only when asked."""
     if not doctrine:
         return TOOL_NAMES
     names = list(TOOL_NAMES)

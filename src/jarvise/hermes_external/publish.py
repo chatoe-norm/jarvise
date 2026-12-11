@@ -1,0 +1,396 @@
+"""Publish ``external_context.db`` as one non-WAL file.
+
+Same lock as the context snapshot: an exclusive non-blocking flock on the
+destination directory, plus an ``O_NOFOLLOW`` lock file. The temp file is
+created in that directory, committed in ``journal_mode=DELETE``, fsynced, and
+renamed onto the published name. A second publisher gets ``snapshot_busy``
+and does not touch the in-flight temp file. The context MCP never opens the
+lock; its mount is read-only.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import fcntl
+import json
+import logging
+import os
+import secrets
+import sqlite3
+import stat
+from collections.abc import Callable, Iterator, Sequence
+from pathlib import Path
+from typing import Any
+
+from jarvise.hermes_external.constants import SCHEMA_KIND
+from jarvise.hermes_external.db import (
+    ExternalRow,
+    create_schema,
+    insert_meta,
+    insert_row,
+    sqlite_uri,
+)
+
+logger = logging.getLogger(__name__)
+
+_LOCK_NAME = "external_context.db.lock"
+_TEMP_TOKEN_BYTES = 8
+
+
+class _PublishBusy(Exception):
+    """Another publisher holds the snapshot lock."""
+
+
+class _LockRefused(Exception):
+    """The lock path is a symlink or cannot be opened without following one."""
+
+
+def publish_external_snapshot(
+    path: Path,
+    updates: Sequence[ExternalRow],
+    *,
+    now_ms: int,
+) -> dict[str, Any]:
+    """Atomically replace ``path`` with a DELETE-journal database.
+
+    Prior rows are copied from the current file when it is readable. ``updates``
+    replace rows of the same kind. Kinds that are not in ``updates`` stay.
+    """
+    out_dir = path.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    final = path
+    lock_path = out_dir / _LOCK_NAME
+    try:
+        with _snapshot_lock(out_dir, lock_path) as (still_held, dir_fd):
+            return _publish(final, out_dir, dir_fd, updates, now_ms, still_held)
+    except _PublishBusy:
+        return {"ok": False, "error": "snapshot_busy"}
+    except _LockRefused:
+        return {"ok": False, "error": "lock_refused"}
+
+
+def _publish(
+    final: Path,
+    out_dir: Path,
+    dir_fd: int,
+    updates: Sequence[ExternalRow],
+    now_ms: int,
+    still_held: Callable[[], bool],
+) -> dict[str, Any]:
+    if not still_held():
+        return {"ok": False, "error": "snapshot_busy"}
+    try:
+        prior_kind, prior_rows = _read_prior(final)
+    except sqlite3.Error:
+        logger.warning("external snapshot reason=sqlite_error type=sqlite3.Error")
+        return {"ok": False, "error": "sqlite_error"}
+    if prior_kind is not None and prior_kind != SCHEMA_KIND:
+        return {"ok": False, "error": "kind_mismatch"}
+    if not still_held():
+        return {"ok": False, "error": "snapshot_busy"}
+
+    tmp, identity = _exclusive_temp(dir_fd, out_dir)
+    published = False
+    try:
+        merged = _merge(prior_rows, updates)
+        try:
+            _write_temp(tmp, merged, now_ms)
+        except sqlite3.Error:
+            logger.warning("external snapshot reason=sqlite_error type=sqlite3.Error")
+            return {"ok": False, "error": "sqlite_error"}
+        _fsync_file(tmp)
+        if not _temp_still_ours(tmp, identity) or not still_held():
+            return {"ok": False, "error": "snapshot_busy"}
+        os.replace(tmp, final)
+        published = True
+        try:
+            _fsync_dir(out_dir)
+        except OSError:
+            logger.warning("external snapshot reason=dir_fsync_failed")
+        os.chmod(final, 0o644)
+        _unlink_sidecars(final)
+        return {"ok": True, "published_at_ms": now_ms, "path": str(final)}
+    finally:
+        if not published:
+            _drop_own_temp(tmp, identity)
+
+
+def _merge(prior: Sequence[ExternalRow], updates: Sequence[ExternalRow]) -> list[ExternalRow]:
+    by_kind = {row.kind: row for row in prior}
+    for row in updates:
+        by_kind[row.kind] = row
+    return list(by_kind.values())
+
+
+def _write_temp(path: Path, rows: Sequence[ExternalRow], now_ms: int) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        create_schema(conn)
+        mode = conn.execute("PRAGMA journal_mode").fetchone()
+        if mode is None or str(mode[0]).lower() != "delete":
+            raise sqlite3.DatabaseError("journal mode")
+        insert_meta(conn, published_at_ms=now_ms)
+        for row in rows:
+            insert_row(conn, row)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _read_prior(path: Path) -> tuple[str | None, list[ExternalRow]]:
+    if not path.is_file():
+        return None, []
+    conn = _open_prior(path)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        if not _table_exists(conn, "schema_meta"):
+            return None, []
+        kind_row = conn.execute("SELECT value FROM schema_meta WHERE key = 'kind'").fetchone()
+        kind = None if kind_row is None else str(kind_row["value"])
+        if not _table_exists(conn, "external_rows"):
+            return kind, []
+        columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(external_rows)")}
+        fetched_column = "fetched_at_ms" if "fetched_at_ms" in columns else "ingested_at_ms"
+        if fetched_column not in columns:
+            return kind, []
+        rows: list[ExternalRow] = []
+        selected = conn.execute("SELECT * FROM external_rows")
+        for item in selected:
+            payload = _payload(item["payload_json"])
+            as_of = item["as_of_ms"] if "as_of_ms" in columns else None
+            rows.append(
+                ExternalRow(
+                    kind=str(item["kind"]),
+                    source=str(item["source"]),
+                    payload=payload,
+                    as_of_ms=None if as_of is None else int(as_of),
+                    fetched_at_ms=int(item[fetched_column]),
+                    stale=bool(item["stale"]),
+                )
+            )
+        return kind, rows
+    finally:
+        conn.close()
+
+
+def _open_prior(path: Path) -> sqlite3.Connection:
+    try:
+        conn = sqlite3.connect(sqlite_uri(path, immutable=False), uri=True)
+    except sqlite3.Error:
+        return sqlite3.connect(path)
+    try:
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+    except sqlite3.Error:
+        conn.close()
+        return sqlite3.connect(path)
+    return conn
+
+
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (name,),
+    ).fetchone()
+    return row is not None
+
+
+def _payload(raw: object) -> dict[str, Any]:
+    if not isinstance(raw, str):
+        return {}
+    try:
+        loaded = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _unlink_sidecars(path: Path) -> None:
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            sidecar.unlink()
+        except OSError:
+            pass
+
+
+def _fsync_file(path: Path) -> None:
+    with path.open("rb+") as handle:
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _descriptor_still_bound(fd: int, path: Path) -> bool:
+    try:
+        held = os.fstat(fd)
+    except OSError:
+        return False
+    if held.st_nlink < 1:
+        return False
+    try:
+        current = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return False
+    if stat.S_ISLNK(current.st_mode):
+        return False
+    return held.st_ino == current.st_ino and held.st_dev == current.st_dev
+
+
+def _temp_still_ours(path: Path, identity: os.stat_result) -> bool:
+    try:
+        current = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return False
+    if stat.S_ISLNK(current.st_mode):
+        return False
+    return current.st_ino == identity.st_ino and current.st_dev == identity.st_dev
+
+
+def _acquire_dir_lock(out_dir: Path) -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(out_dir, flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise _LockRefused from None
+        raise
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise _PublishBusy from None
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise _PublishBusy from None
+            raise
+        if not _descriptor_still_bound(fd, out_dir):
+            raise _PublishBusy
+        return fd
+    except Exception:  # noqa: BLE001 — release the directory lock, then re-raise
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+        raise
+
+
+def _exclusive_temp(dir_fd: int, out_dir: Path) -> tuple[Path, os.stat_result]:
+    name = f"external_context.db.{os.getpid()}.{secrets.token_hex(_TEMP_TOKEN_BYTES)}.tmp"
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW
+    fd = os.open(name, flags, 0o644, dir_fd=dir_fd)
+    try:
+        identity = os.fstat(fd)
+    finally:
+        os.close(fd)
+    return out_dir / name, identity
+
+
+def _acquire_lock(lock_path: Path) -> int:
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise _LockRefused from None
+        raise
+    try:
+        os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise _PublishBusy from None
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                raise _PublishBusy from None
+            raise
+        if not _descriptor_still_bound(fd, lock_path):
+            raise _PublishBusy
+        return fd
+    except Exception:  # noqa: BLE001 — release the lock file, then re-raise
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+        raise
+
+
+@contextlib.contextmanager
+def _snapshot_lock(out_dir: Path, lock_path: Path) -> Iterator[tuple[Callable[[], bool], int]]:
+    dir_fd = _acquire_dir_lock(out_dir)
+    fd: int | None = None
+    error: Exception | None = None
+    try:
+        for _attempt in (0, 1):
+            try:
+                fd = _acquire_lock(lock_path)
+                error = None
+                break
+            except _LockRefused as exc:
+                error = exc
+                fd = None
+                break
+            except _PublishBusy as exc:
+                error = exc
+                fd = None
+        if fd is None:
+            if isinstance(error, _LockRefused):
+                raise error
+            raise _PublishBusy from error
+        held_fd = fd
+        try:
+
+            def still_held() -> bool:
+                return _descriptor_still_bound(dir_fd, out_dir) and _descriptor_still_bound(
+                    held_fd, lock_path
+                )
+
+            yield still_held, dir_fd
+        finally:
+            try:
+                fcntl.flock(held_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(held_fd)
+    finally:
+        try:
+            fcntl.flock(dir_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(dir_fd)
+
+
+def _drop_own_temp(path: Path, identity: os.stat_result) -> None:
+    _unlink_if_same(path, identity)
+    journal = Path(f"{path}-journal")
+    try:
+        journal.unlink()
+    except OSError:
+        pass
+
+
+def _unlink_if_same(path: Path, identity: os.stat_result) -> None:
+    try:
+        current = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return
+    if stat.S_ISLNK(current.st_mode):
+        return
+    if current.st_ino != identity.st_ino or current.st_dev != identity.st_dev:
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass

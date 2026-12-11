@@ -1,4 +1,4 @@
-"""Fixed limits for the Hermes external context store."""
+"""Identity of the Hermes external context store."""
 
 from __future__ import annotations
 
@@ -12,8 +12,4 @@ ROW_KIND_COINGECKO = "coingecko_demo"
 ROW_KIND_FRED = "fred"
 ROW_KIND_ALPHA = "alpha_vantage"
 
-# Review-before-entry consumer thresholds (info rows).
-SESSION_STALE_AFTER_MS = 24 * 60 * 60 * 1000
-MACRO_DEMO_STALE_AFTER_MS = 48 * 60 * 60 * 1000
-
-HTTP_TIMEOUT_S = 12.0
+SETTINGS_VERSION = 1
