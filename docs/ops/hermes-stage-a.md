@@ -811,10 +811,22 @@ Another process with write access to `data/hermes-context` or `data/hermes/gatew
 `HERMES_CONTEXT_MCP` unset or `0` uses this order. The same order applies on the PyYAML path and on the no-PyYAML path.
 
 1. No managed marker, and the file cannot be parsed safely (quoted or explicit `mcp_servers`, anchors, aliases, tags, unsupported spellings, a nested `mcp_servers` the structural parser will not treat as the root key): log `config_parse_skipped` and exit 0. The file is not written. The log does not include config values.
-2. Managed markers are present: remove those regions and write the file back. Lines outside the regions keep the file's original line endings. The unchanged check and the backup use the raw file bytes; parsing sees LF only.
+2. Managed markers are present, and the checks in the next paragraph pass: remove those regions and write the file back. Lines outside the regions keep the file's original line endings. The unchanged check and the backup use the raw file bytes; parsing sees LF only.
 3. If that removal cannot be committed (the file changed between read and replace, or the write fails): exit non-zero with `rollback_uncommitted`. The context MCP must not stay enabled. This is (1) only when nothing managed was found. Markers plus a failed commit is not a skip.
 
-Flag off with managed markers always strips those regions and exits 0, even when the owner's other content uses YAML syntax the structural parser does not support (explicit `? key`, quoted or escaped keys, anchors, tags, merge, aliases). Lines outside the regions stay byte-for-byte, including a leading BOM and the file's original line endings. An unsafe `platform_toolsets` value still refuses. An extra or duplicate column-zero `mcp_servers:` block still refuses and leaves the file unchanged. A column-zero `mcp_servers` spelling that is not that exact line still follows the current rule: the managed regions come out, and that spelling stays. A removal that cannot be committed still exits non-zero with `rollback_uncommitted`.
+Flag off with managed markers validates first, then strips. The check looks only at the regions that matter, and it does not forgive those regions because some other line uses YAML the structural parser does not support.
+
+Refusals that stay, exit 1, file unchanged:
+
+- A direct child of column-zero `platform_toolsets` (`api_server`, `cli`, or any other direct child) whose toolset is unsafe (`terminal`, `file`, `skill_manage`, and the rest of that list). The child key may be plain, single-quoted, double-quoted, escaped (`api_\u0073erver`), or explicit (`? api_server` / `: [...]`). The result matches that same toolset on a plain key.
+- Unsupported syntax inside that `platform_toolsets` block (quoted keys, explicit keys, and the other forms the structural parser already rejects). It is not tolerated.
+- An extra exact column-zero `mcp_servers:` block outside the managed `mcp_servers` region, including when a quoted or escaped spelling of that key comes before or after it. The log is `mcp_servers_invalid`.
+- Managed marker lines that cannot be paired unambiguously at column zero (a marker inside a scalar the scanner cannot bound). The log stays `ambiguous_scalar`.
+- A removal that cannot be committed. The log is `rollback_uncommitted`.
+
+A `skills` entry under `api_server` or `cli` is still removed when that plain block would remove it. A column-zero `mcp_servers` spelling that is not the exact `mcp_servers:` line does not, by itself, refuse: the managed regions come out and that spelling stays. It must not hide an unsafe toolset or an extra exact root block.
+
+If those checks pass, the marker lines are removed and the process exits 0 after the write commits. Owner YAML outside those regions does not block the removal. That includes a nested explicit key (`notes` / `? mcp_servers`), an escaped quoted key in notes (`"mcp_\u0073ervers"`), anchors, aliases, tags, and a tagged or anchored multi-line quoted scalar (`notes: !!str "..."` and `notes: &memo "..."`). Bytes outside the removed regions stay byte-for-byte, including a leading BOM and each line's own ending.
 
 With `HERMES_CONTEXT_MCP=1`, any column-zero `mcp_servers` key that is not the managed block refuses startup. That includes a plain, quoted, escaped, or explicit `? ` spelling, with an inline or block value. The log is a fixed reason code and does not print the value. With the flag off and no managed markers, rule 1 applies: `config_parse_skipped`, exit 0, and the file is unchanged. Unsafe toolsets under `platform_toolsets` (`terminal`, `file`, `skill_manage`, and the rest of that list) still refuse start. That refusal is the toolset check, not a parse skip. A column-zero marker line inside a block scalar is not a separate case: valid YAML indents block-scalar bodies, so a column-zero line is not inside one.
 
