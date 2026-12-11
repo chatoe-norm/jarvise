@@ -109,6 +109,7 @@ JOB_LOCK_TTL_S: dict[str, int] = {
     "assist_watch": 360,
     "assist_weekly": 240,
     "weekly_report": 180,
+    "context_snapshot": 120,
 }
 TIMEOUT_EXIT_CODE = 124
 
@@ -1078,6 +1079,20 @@ def run_weekly_report() -> tuple[int, dict[str, Any]]:
         return (0 if payload.get("ok") else 1), payload
 
 
+def run_context_snapshot() -> tuple[int, dict[str, Any]]:
+    """Copy allowlisted tables into the Hermes context snapshot. The ledger stays read-only."""
+    from jarvise.context_snapshot import write_context_snapshot
+
+    with single_flight("context_snapshot") as acquired:
+        if not acquired:
+            return 3, _running("context_snapshot")
+        payload = write_context_snapshot()
+        # Same exit code as single_flight overlap: the jobs HTTP handler maps 3 to 409.
+        if payload.get("error") == "snapshot_busy":
+            return 3, payload
+        return (0 if payload.get("ok") else 1), payload
+
+
 def run_doctrine_search(query: str, limit: int) -> dict[str, Any]:
     """GET-only doctrine lookup for web cards and the auto-decide brief."""
     hits = doctrine_snippets(query, limit=limit)
@@ -1123,6 +1138,7 @@ ROUTES = {
     ("POST", "/jobs/assist-watch"): "assist_watch",
     ("POST", "/jobs/assist-weekly"): "assist_weekly",
     ("POST", "/jobs/weekly-report"): "weekly_report",
+    ("POST", "/jobs/context-snapshot"): "context_snapshot",
 }
 
 
@@ -1197,6 +1213,7 @@ class JobHandler(BaseHTTPRequestHandler):
             "assist_watch": run_assist_watch_job,
             "assist_weekly": run_assist_weekly_job,
             "weekly_report": run_weekly_report,
+            "context_snapshot": run_context_snapshot,
         }
         runner = runners.get(action or "")
         if runner is None or action is None:
