@@ -90,6 +90,7 @@ JOB_TIMEOUTS_S: dict[str, float] = {
     "assist_watch": 300.0,
     "assist_weekly": 180.0,
     "weekly_report": 120.0,
+    "hermes_firecrawl_monitor": 60.0,
 }
 # Single-flight lock TTLs (seconds): a crashed holder frees the lock automatically.
 JOB_LOCK_TTL_S: dict[str, int] = {
@@ -110,6 +111,7 @@ JOB_LOCK_TTL_S: dict[str, int] = {
     "assist_weekly": 240,
     "weekly_report": 180,
     "context_snapshot": 120,
+    "hermes_firecrawl_monitor": 120,
 }
 TIMEOUT_EXIT_CODE = 124
 
@@ -1093,6 +1095,17 @@ def run_context_snapshot() -> tuple[int, dict[str, Any]]:
         return (0 if payload.get("ok") else 1), payload
 
 
+def run_hermes_firecrawl_monitor() -> tuple[int, dict[str, Any]]:
+    """Monthly Firecrawl budget check for Hermes. Missing API key is a no-op."""
+    from jarvise.hermes.firecrawl_monitor import run_hermes_firecrawl_monitor_body
+
+    with single_flight("hermes_firecrawl_monitor") as acquired:
+        if not acquired:
+            return 3, _running("hermes_firecrawl_monitor")
+        payload = run_hermes_firecrawl_monitor_body()
+        return (0 if payload.get("ok") else 1), payload
+
+
 def run_doctrine_search(query: str, limit: int) -> dict[str, Any]:
     """GET-only doctrine lookup for web cards and the auto-decide brief."""
     hits = doctrine_snippets(query, limit=limit)
@@ -1139,6 +1152,7 @@ ROUTES = {
     ("POST", "/jobs/assist-weekly"): "assist_weekly",
     ("POST", "/jobs/weekly-report"): "weekly_report",
     ("POST", "/jobs/context-snapshot"): "context_snapshot",
+    ("POST", "/jobs/hermes-firecrawl-monitor"): "hermes_firecrawl_monitor",
 }
 
 
@@ -1214,6 +1228,7 @@ class JobHandler(BaseHTTPRequestHandler):
             "assist_weekly": run_assist_weekly_job,
             "weekly_report": run_weekly_report,
             "context_snapshot": run_context_snapshot,
+            "hermes_firecrawl_monitor": run_hermes_firecrawl_monitor,
         }
         runner = runners.get(action or "")
         if runner is None or action is None:

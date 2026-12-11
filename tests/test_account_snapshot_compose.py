@@ -63,10 +63,29 @@ _UNCHANGED = (
 # so context-MCP calls skip hermes-egress. No other host was added.
 # Re-pinned when the HERMES_CONTEXT_MCP comment stopped saying flag 0 is web-only.
 # The flag value and the rest of the hermes service are unchanged.
-_UNCHANGED_SHA = "5b54f35724d34aa68da30912d4b2168d5986b98e6155b8f12f17ed85acbc2d0f"
+# Re-pinned for PR #487: hermes gains FIRECRAWL_API_KEY=${JARVISE_FIRECRAWL_API_KEY:-}.
+# No other service in this blob changed.
+# Re-pinned for the #487 proxy round: inside this blob only the hermes service
+# changes (hermes_firecrawl, NO_PROXY adds hermes-firecrawl-proxy,
+# FIRECRAWL_API_URL plus FIRECRAWL_API_KEY=${JARVISE_FIRECRAWL_PROXY_TOKEN:-},
+# depends_on hermes-firecrawl-proxy). Restoring that service block from the
+# previous pin recovers 927418d49ad6742a3bf6007efa933671230c6661cdd47d8c1e546e91233f2982.
+# hermes-firecrawl-proxy is a new service and is outside this blob.
+_UNCHANGED_SHA = "abc8f7ce2c1560665db5a3eb47bef16e3f7232e3c68872668d36063710785d27"
 # web and worker environment blocks (including the PR #434 FX env on main). Jobs is allowed to grow for the reader.
 # Jobs environment block on main 2da7575 (PR #441 base), without the reader lines this branch adds.
-_JOBS_BASE_ENV_SHA = "ef42af80c2309161c418cda62edd2a9a2f42a6ce351fda0794b9b671eeb855ad"
+# Re-pinned for PR #487: jobs gains JARVISE_FIRECRAWL_API_KEY,
+# JARVISE_HERMES_FIRECRAWL_USAGE_DB, JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS,
+# JARVISE_HERMES_FIRECRAWL_MAX_SEARCHES_PER_RUN, and
+# JARVISE_HERMES_FIRECRAWL_CREDIT_WARN_REMAINING.
+# Re-pinned for the #487 proxy round: jobs also gains JARVISE_FIRECRAWL_API_KEYS,
+# JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SEARCH, and
+# JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SCRAPE. Removing those three lines
+# recovers e16a552315c3154454d7107fb264f029a71c52d3ab027bf398a94cea9ca538bb.
+# Re-pinned for the #487 f2 round: jobs gains JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S
+# only. Removing that line recovers
+# 92e2675cdb008add67010f0dd92558b43a4bebbb4b691d881a455c0537447c7b.
+_JOBS_BASE_ENV_SHA = "88e2a223ba2aca6f4a782c0cd4843f9a55a8124d0266150cf1dd75488e9a1d7b"
 # Re-pinned for feat/kill-switch-confirm: web gains JARVISE_KILL_CONFIRM_TTL_SEC and
 # JARVISE_KILL_CONFIRM_WORD (empty = code default).
 _WEB_WORKER_ENV_SHA = "9979c754ef2cfe6c7e02936662442eb68e00c92647450dadb386e50fdee65c49"
@@ -117,7 +136,10 @@ _JOBS_READER_EMPTY = (
 # Re-pinned for the merge of origin/main (#486) into feat/hermes-context-mcp:
 # openclaw_net is removed (main) and hermes_tools is added (this branch).
 # rag_ro stays absent.
-_NETWORKS_SHA = "1abdf0275681811dee9b82d3f940ee960c0c1f50937c6034a1fab8ec2fa0fe8d"
+# Re-pinned for the #487 proxy round: networks gain hermes_firecrawl and
+# hermes_firecrawl_out. Removing those two blocks and keeping the blank line
+# before volumes recovers 1abdf0275681811dee9b82d3f940ee960c0c1f50937c6034a1fab8ec2fa0fe8d.
+_NETWORKS_SHA = "edadd73e605a2e74451c9834f444ada166e43e481fee7e2e40a9f16806b71d04"
 _JOBS_HEALTH = (
     "    healthcheck:\n"
     '      test: ["CMD", "python", "-c", "import urllib.request; '

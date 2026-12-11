@@ -456,6 +456,32 @@ def notify_openrouter_credit(
         return False
 
 
+def format_firecrawl_credit_message(*, kind: str, remaining: int | float | None = None) -> str:
+    shown = "—" if remaining is None else str(int(remaining))
+    if kind == "low":
+        return f"⚠️ เครดิต Firecrawl (Hermes) เหลือ {shown} ในงบเดือนนี้ — ลดการค้นหาหรือเพิ่มงบ"
+    if kind == "ok":
+        return f"✅ เครดิต Firecrawl (Hermes) กลับมาเหนือเกณฑ์เตือน — เหลือ {shown}"
+    return "อ่านงบ Firecrawl (Hermes) ไม่ได้"
+
+
+def notify_firecrawl_credit(
+    *,
+    kind: str,
+    remaining: int | float | None = None,
+    client: httpx.Client | None = None,
+) -> bool:
+    """Hermes Firecrawl monthly budget edge alert. Quiet mode does not suppress."""
+    if not notify_configured():
+        return False
+    text = format_firecrawl_credit_message(kind=kind, remaining=remaining)
+    try:
+        return send_telegram_message(text, client=client)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("notify firecrawl credit soft-fail: %s", type(exc).__name__)
+        return False
+
+
 def notify_disk_space(
     *,
     low: bool,

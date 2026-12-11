@@ -59,7 +59,7 @@ EOF
 cp "${ROOT}/config/hermes/config.yaml.template" "${GATEWAY_DATA}/config.yaml"
 
 echo "[iso] building egress + hermes + ingest images"
-docker compose -p "${PROJECT}" --env-file "${ENV_FILE}" -f docker-compose.yml -f tmp-hermes-iso/compose.override.yml --profile hermes build hermes-egress hermes hermes-ingest
+docker compose -p "${PROJECT}" --env-file "${ENV_FILE}" -f docker-compose.yml -f tmp-hermes-iso/compose.override.yml --profile hermes build hermes-egress hermes hermes-ingest hermes-firecrawl-proxy
 
 echo "[iso] cold start"
 docker compose -p "${PROJECT}" --env-file "${ENV_FILE}" -f docker-compose.yml -f tmp-hermes-iso/compose.override.yml --profile hermes up -d hermes-egress hermes
