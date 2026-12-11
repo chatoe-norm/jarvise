@@ -1095,6 +1095,17 @@ def run_context_snapshot() -> tuple[int, dict[str, Any]]:
         return (0 if payload.get("ok") else 1), payload
 
 
+def run_hermes_external_fetch() -> tuple[int, dict[str, Any]]:
+    """Refresh Hermes external context sqlite (session clock + optional macro demos)."""
+    from jarvise.hermes_external.fetch import run_hermes_external_fetch_body
+
+    with single_flight("hermes_external_fetch") as acquired:
+        if not acquired:
+            return 3, _running("hermes_external_fetch")
+        payload = run_hermes_external_fetch_body()
+        return (0 if payload.get("ok") else 1), payload
+
+
 def run_hermes_firecrawl_monitor() -> tuple[int, dict[str, Any]]:
     """Monthly Firecrawl budget check for Hermes. Missing API key is a no-op."""
     from jarvise.hermes.firecrawl_monitor import run_hermes_firecrawl_monitor_body
@@ -1153,6 +1164,7 @@ ROUTES = {
     ("POST", "/jobs/weekly-report"): "weekly_report",
     ("POST", "/jobs/context-snapshot"): "context_snapshot",
     ("POST", "/jobs/hermes-firecrawl-monitor"): "hermes_firecrawl_monitor",
+    ("POST", "/jobs/hermes-external-fetch"): "hermes_external_fetch",
 }
 
 
@@ -1229,6 +1241,7 @@ class JobHandler(BaseHTTPRequestHandler):
             "weekly_report": run_weekly_report,
             "context_snapshot": run_context_snapshot,
             "hermes_firecrawl_monitor": run_hermes_firecrawl_monitor,
+            "hermes_external_fetch": run_hermes_external_fetch,
         }
         runner = runners.get(action or "")
         if runner is None or action is None:

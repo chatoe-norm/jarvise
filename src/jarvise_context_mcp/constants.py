@@ -10,6 +10,8 @@ TOOL_NAMES: tuple[str, ...] = (
     "market_safety_state",
     "derivatives_context",
     "macro_context",
+    "session_clock_info",
+    "external_macro_snapshot",
     "recent_digests",
 )
 DOCTRINE_TOOL = "doctrine_search"
@@ -48,6 +50,8 @@ RATE_LIMIT = 60
 RATE_WINDOW_S = 60.0
 DEFAULT_PORT = 8095
 DEFAULT_DB = "/app/data/hermes-context/context.db"
+DEFAULT_EXTERNAL_DB = "/app/data/hermes-external-context/external_context.db"
+EXTERNAL_DB_ENV = "JARVISE_HERMES_EXTERNAL_DB"
 # Host data/hermes/digests, mounted read-only. hermes-ingest publishes here.
 DEFAULT_DIGEST_DIR = "/data/hermes/digests"
 DEFAULT_QDRANT_URL = "http://qdrant:6333"
@@ -56,7 +60,7 @@ QDRANT_KEY_ENV = "QDRANT_READ_ONLY_API_KEY"
 
 
 def enabled_tool_names(*, doctrine: bool) -> tuple[str, ...]:
-    """Default is the six snapshot and digest tools. Doctrine joins only when asked."""
+    """Default is the eight context tools. Doctrine joins only when asked."""
     if not doctrine:
         return TOOL_NAMES
     names = list(TOOL_NAMES)

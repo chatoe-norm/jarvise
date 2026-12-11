@@ -369,6 +369,7 @@ def test_real_ledger_columns_reach_market_safety(tmp_path: Path, monkeypatch: py
         digest_dir=tmp_path / "digests",
         qdrant_url="http://127.0.0.1:6333",
         qdrant_key="",
+        external_db=tmp_path / "external_context.db",
     )
     safety = tools.market_safety_state()
     assert safety["ok"] is True
@@ -426,6 +427,7 @@ def test_future_dated_book_is_stale_without_age(tmp_path: Path, monkeypatch: pyt
         digest_dir=tmp_path / "digests",
         qdrant_url="http://127.0.0.1:6333",
         qdrant_key="",
+        external_db=tmp_path / "external_context.db",
     )
     safety = tools.market_safety_state()
     assert safety["ok"] is True
@@ -791,6 +793,7 @@ def test_snapshot_membership_follows_the_selected_universe_only(tmp_path: Path) 
         digest_dir=tmp_path / "digests",
         qdrant_url="http://qdrant.invalid",
         qdrant_key="SYNTHETIC-SECRET-MARKER",
+        external_db=tmp_path / "external_context.db",
     )
     active = tools.universe_active()
     symbols = [row["symbol"] for row in active["rows"]]

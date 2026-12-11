@@ -360,6 +360,22 @@ def _replace_mcp(mod: object, interior: str) -> str:
     return "".join([*lines[: region.open_index + 1], body, *lines[region.close_index :]])
 
 
+def test_template_include_matches_the_context_tool_allowlist() -> None:
+    """tools.include is the eight context tools, in TOOL_NAMES order."""
+    from jarvise_context_mcp.constants import DOCTRINE_TOOL, TOOL_NAMES
+
+    mod = _load()
+    region = _mcp_region(mod, TEMPLATE.read_text(encoding="utf-8"))
+    rows = mod._code_lines(region.interior)
+    include_at = next(i for i, (_indent, line) in enumerate(rows) if line.startswith("include:"))
+    include, _index = mod._take_include(rows, include_at)
+    assert tuple(include) == TOOL_NAMES
+    assert set(include) == mod._ALLOWED_MCP_TOOLS
+    assert {"session_clock_info", "external_macro_snapshot"} <= set(include) & mod._ALLOWED_MCP_TOOLS
+    assert DOCTRINE_TOOL not in include
+    assert DOCTRINE_TOOL not in mod._ALLOWED_MCP_TOOLS
+
+
 def test_template_on_is_a_noop_and_off_drops_only_markers(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2990,7 +3006,9 @@ def test_flag_on_round7_inputs_stay_refused(
 # Round 8. Flag-off only: CR/LF/CRLF records, three managed slots, raw bytes,
 # and a post-replace directory fsync that is not rollback_uncommitted.
 # Flag-on directory-fsync result recorded at a629a7e before this round.
-_FLAG_ON_DIR_FSYNC_SHA256 = "d5fca3710fd11a30ce04f53d7f29bca362006b215b88343ad2f8b5006f11e87c"
+# Re-recorded when tools.include gained session_clock_info and external_macro_snapshot.
+# Dropping those two lines restores d5fca3710fd11a30ce04f53d7f29bca362006b215b88343ad2f8b5006f11e87c.
+_FLAG_ON_DIR_FSYNC_SHA256 = "ec8454125d1125c87ce3f66f88031fbd0d7025cab59d851a9e003bc791f10ea1"
 _R8_ENDINGS = ("lf", "crlf", "cr", "mixed", "bom")
 _R8_FLAGS = ("unset", "0")
 

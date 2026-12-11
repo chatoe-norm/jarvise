@@ -76,6 +76,8 @@ mcp_servers:
         - market_safety_state
         - derivatives_context
         - macro_context
+        - session_clock_info
+        - external_macro_snapshot
         - recent_digests
       # doctrine_search is disabled pending Qdrant JWT. Do not list it here
       # until docs/ops/hermes-stage-a.md says that checklist is done.

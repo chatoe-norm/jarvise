@@ -85,7 +85,52 @@ _UNCHANGED_SHA = "abc8f7ce2c1560665db5a3eb47bef16e3f7232e3c68872668d36063710785d
 # Re-pinned for the #487 f2 round: jobs gains JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S
 # only. Removing that line recovers
 # 92e2675cdb008add67010f0dd92558b43a4bebbb4b691d881a455c0537447c7b.
-_JOBS_BASE_ENV_SHA = "88e2a223ba2aca6f4a782c0cd4843f9a55a8124d0266150cf1dd75488e9a1d7b"
+# That proxy-round block hashes to 88e2a223ba2aca6f4a782c0cd4843f9a55a8124d0266150cf1dd75488e9a1d7b.
+# Re-pinned for the #489 merge: jobs also forwards JARVISE_HERMES_EXTERNAL_DB,
+# JARVISE_COINGECKO_API_KEY, JARVISE_FRED_API_KEY, and JARVISE_ALPHAVANTAGE_API_KEY.
+# Re-pinned for #489 f1: jobs also forwards JARVISE_HERMES_EXTERNAL_HTTP_TIMEOUT_S=12,
+# JARVISE_HERMES_EXTERNAL_HTTP_DEADLINE_S=12, JARVISE_HERMES_EXTERNAL_MAX_BODY_BYTES=262144,
+# and JARVISE_HERMES_EXTERNAL_MACRO_STALE_AFTER_MS=172800000.
+# Re-pinned for #489 f2: jobs also forwards JARVISE_HERMES_EXTERNAL_FUTURE_SKEW_MS=300000
+# and JARVISE_HERMES_EXTERNAL_MIN_OBSERVATION_YEAR=1970. Removing those two lines
+# from the pre-proxy #489 block restores
+# fa2d135f681ccc37676cf4048db1a3b51493280a81783ef7876b760ff3f17fab.
+# #489's jobs block, including its earlier Firecrawl lines and those external
+# lines, hashes to a06222b89d6b3a5a5e5e4a579e2327ed535a716aecaf0e5459a4af9ec31c0f1d.
+# Re-pinned for the merge of origin/main (#487 proxy) into #489. The hashed jobs
+# block is main's Firecrawl lines plus #489's external lines. Removing #489's
+# lines (JARVISE_HERMES_EXTERNAL_*, the three provider keys, and the external
+# fetch-bounds comment) restores main's
+# 88e2a223ba2aca6f4a782c0cd4843f9a55a8124d0266150cf1dd75488e9a1d7b.
+# Removing #487's proxy-round lines (JARVISE_FIRECRAWL_API_KEYS,
+# JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SEARCH,
+# JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SCRAPE, and
+# JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S) from that merge block restores
+# #489's a06222b89d6b3a5a5e5e4a579e2327ed535a716aecaf0e5459a4af9ec31c0f1d.
+# Re-pinned for #489 f3: jobs also forwards
+# JARVISE_HERMES_EXTERNAL_DEADLINE_EPSILON_S=0.25 and
+# JARVISE_HERMES_EXTERNAL_WATCHDOG_POLL_S=0.05. That pin was
+# 434380d17f4407f3592a1b502dc43dddce830802b37b45104eee920d2adc65b4.
+# Re-pinned for #489 f4: the external DB default moves to
+# /app/data/hermes-external-context/external_context.db and jobs forwards
+# JARVISE_HERMES_EXTERNAL_DNS_MAX_WORKERS=4. The context-mcp mount is outside
+# this blob. Putting that DB default back to
+# /app/data/hermes-external/external_context.db and deleting the DNS line
+# restores 434380d17f4407f3592a1b502dc43dddce830802b37b45104eee920d2adc65b4.
+# From that restored block, removing the two f3 lines restores
+# b381bf87f3791c775ed1ea301e9d98563959a72fdb80b1908c8e97084c7d3d2e.
+# Removing only those two lines from this f4 block hashes to
+# c51e4a2699c192ea40381721e67d1796c4845e59eaf42ea55e249bc67f52f276.
+# Removing #489's lines (JARVISE_HERMES_EXTERNAL_*, the three provider keys,
+# and the external fetch-bounds comment) still restores
+# 88e2a223ba2aca6f4a782c0cd4843f9a55a8124d0266150cf1dd75488e9a1d7b.
+# Removing only the four #487 proxy-round lines from this f4 block hashes to
+# c7a860c3b1277dea2ed3f32f3a98e7ac8d09b6d6dcc1bb7bb770f8b99d5a3e80.
+# From the restored f3 block, removing those four restores
+# 9a14ef1331f66b02d60345130f6b5ab68b0c857336aed9f50e8c3282dbf3ea34,
+# and removing those four plus the two f3 lines restores
+# a06222b89d6b3a5a5e5e4a579e2327ed535a716aecaf0e5459a4af9ec31c0f1d.
+_JOBS_BASE_ENV_SHA = "1b3b36c2988a79cd5413238014e6f0fbe728119ba0e81384bf3c0e5b760e09a1"
 # Re-pinned for feat/kill-switch-confirm: web gains JARVISE_KILL_CONFIRM_TTL_SEC and
 # JARVISE_KILL_CONFIRM_WORD (empty = code default).
 _WEB_WORKER_ENV_SHA = "9979c754ef2cfe6c7e02936662442eb68e00c92647450dadb386e50fdee65c49"
