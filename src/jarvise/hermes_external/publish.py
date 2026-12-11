@@ -1,11 +1,13 @@
 """Publish ``external_context.db`` as one non-WAL file.
 
 Same lock as the context snapshot: an exclusive non-blocking flock on the
-destination directory, plus an ``O_NOFOLLOW`` lock file. The temp file is
-created in that directory, committed in ``journal_mode=DELETE``, fsynced, and
-renamed onto the published name. A second publisher gets ``snapshot_busy``
-and does not touch the in-flight temp file. The context MCP never opens the
-lock; its mount is read-only.
+destination directory, plus an ``O_NOFOLLOW`` lock file. The database is
+written inside a private ``0o700`` directory in that folder, committed in
+``journal_mode=DELETE``, fsynced, and renamed onto the published name. SQLite
+opens only a path inside that private directory, so a symlink planted on the
+temp name cannot redirect the write. A second publisher gets ``snapshot_busy``
+and does not touch the in-flight temp directory. The context MCP never opens
+the lock; its mount is read-only.
 """
 
 from __future__ import annotations
@@ -16,9 +18,10 @@ import fcntl
 import json
 import logging
 import os
-import secrets
+import shutil
 import sqlite3
 import stat
+import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -35,7 +38,8 @@ from jarvise.hermes_external.db import (
 logger = logging.getLogger(__name__)
 
 _LOCK_NAME = "external_context.db.lock"
-_TEMP_TOKEN_BYTES = 8
+_PRIVATE_PREFIX = ".tmp-publish-"
+_PRIVATE_DB_NAME = "external_context.db"
 _LEDGER_NAME = "jarvise.db"
 _CONTAINER_LEDGER = Path("/app/data/analytics/jarvise.db")
 _SQLITE_HEADER = b"SQLite format 3\x00"
@@ -64,8 +68,11 @@ def publish_external_snapshot(
     Prior rows are copied from the current file when it is this store. ``updates``
     replace rows of the same kind. Kinds that are not in ``updates`` stay.
     An existing file that is not this store, and any trading-ledger path, is
-    left untouched.
+    left untouched. A symlinked destination directory is refused before any open.
     """
+    if os.path.islink(path.parent):
+        logger.warning("external snapshot reason=lock_refused")
+        return {"ok": False, "error": "lock_refused"}
     try:
         refusal = _refuse_destination(path)
     except OSError:
@@ -77,10 +84,16 @@ def publish_external_snapshot(
             logger.warning("external snapshot reason=%s", refusal)
         return {"ok": False, "error": refusal}
     out_dir = path.parent
+    if os.path.islink(out_dir):
+        logger.warning("external snapshot reason=lock_refused")
+        return {"ok": False, "error": "lock_refused"}
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError:
         return _io_result(False)
+    if os.path.islink(out_dir):
+        logger.warning("external snapshot reason=lock_refused")
+        return {"ok": False, "error": "lock_refused"}
     final = path
     lock_path = out_dir / _LOCK_NAME
     try:
@@ -120,12 +133,11 @@ def _publish(
     if not still_held():
         return {"ok": False, "error": "snapshot_busy"}
 
-    try:
-        tmp, identity = _exclusive_temp(dir_fd, out_dir)
-    except OSError:
-        return _io_result(False)
+    private: Path | None = None
     published = False
     try:
+        private = _make_private_dir(out_dir, dir_fd)
+        tmp, identity = _create_private_db(private)
         merged = _merge(prior_rows, updates)
         try:
             _write_temp(tmp, merged, now_ms)
@@ -133,6 +145,9 @@ def _publish(
             logger.warning("external snapshot reason=sqlite_error type=sqlite3.Error")
             return {"ok": False, "error": "sqlite_error"}
         _fsync_file(tmp)
+        if os.path.islink(out_dir) or os.path.islink(private) or os.path.islink(tmp):
+            logger.warning("external snapshot reason=lock_refused")
+            return {"ok": False, "error": "lock_refused"}
         if not _temp_still_ours(tmp, identity) or not still_held():
             return {"ok": False, "error": "snapshot_busy"}
         os.replace(tmp, final)
@@ -141,11 +156,14 @@ def _publish(
         os.chmod(final, 0o644)
         _unlink_sidecars(final)
         return {"ok": True, "published_at_ms": now_ms, "path": str(final)}
+    except _LockRefused:
+        logger.warning("external snapshot reason=lock_refused")
+        return {"ok": False, "error": "lock_refused"}
     except OSError:
         return _io_result(published)
     finally:
-        if not published:
-            _drop_own_temp(tmp, identity)
+        if private is not None:
+            _remove_private(private)
 
 
 def _io_result(after_replace: bool) -> dict[str, Any]:
@@ -163,6 +181,9 @@ def _merge(prior: Sequence[ExternalRow], updates: Sequence[ExternalRow]) -> list
 
 
 def _write_temp(path: Path, rows: Sequence[ExternalRow], now_ms: int) -> None:
+    """Open SQLite only on a regular file inside the private publish directory."""
+    if not _inside_private_dir(path):
+        raise _LockRefused
     conn = sqlite3.connect(path)
     try:
         create_schema(conn)
@@ -381,21 +402,90 @@ def _acquire_dir_lock(out_dir: Path) -> int:
         raise
 
 
-def _exclusive_temp(dir_fd: int, out_dir: Path) -> tuple[Path, os.stat_result]:
-    name = f"external_context.db.{os.getpid()}.{secrets.token_hex(_TEMP_TOKEN_BYTES)}.tmp"
-    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW
-    fd = os.open(name, flags, 0o644, dir_fd=dir_fd)
+def _make_private_dir(out_dir: Path, dir_fd: int) -> Path:
+    """Create the per-run directory. A symlink destination is refused."""
+    if os.path.islink(out_dir):
+        raise _LockRefused
+    try:
+        held = os.fstat(dir_fd)
+    except OSError:
+        raise
+    if not stat.S_ISDIR(held.st_mode):
+        raise _LockRefused
+    private = Path(tempfile.mkdtemp(dir=out_dir, prefix=_PRIVATE_PREFIX))
+    try:
+        if os.path.islink(private):
+            raise _LockRefused
+        os.chmod(private, 0o700, follow_symlinks=False)
+        mode = stat.S_IMODE(os.lstat(private).st_mode) & 0o777
+        if os.path.islink(private) or mode != 0o700:
+            raise OSError(errno.EPERM, "private dir mode")
+    except Exception:  # noqa: BLE001 — drop the private dir, then re-raise
+        _remove_private(private)
+        raise
+    return private
+
+
+def _create_private_db(private: Path) -> tuple[Path, os.stat_result]:
+    """Create the database file without following a symlink at that name."""
+    if os.path.islink(private):
+        raise _LockRefused
+    path = private / _PRIVATE_DB_NAME
+    if os.path.islink(path):
+        raise _LockRefused
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags, 0o644)
+    except OSError as exc:
+        if exc.errno in (errno.EEXIST, errno.ELOOP):
+            raise _LockRefused from None
+        raise
     try:
         identity = os.fstat(fd)
     except OSError:
         os.close(fd)
-        try:
-            os.unlink(name, dir_fd=dir_fd)
-        except OSError:
-            pass
         raise
     os.close(fd)
-    return out_dir / name, identity
+    if not _inside_private_dir(path) or not _temp_still_ours(path, identity):
+        raise _LockRefused
+    return path, identity
+
+
+def _inside_private_dir(path: Path) -> bool:
+    """True when ``path`` is a regular file whose parent is our private directory."""
+    parent = path.parent
+    if os.path.islink(path) or os.path.islink(parent):
+        return False
+    if not parent.name.startswith(_PRIVATE_PREFIX):
+        return False
+    try:
+        parent_stat = os.lstat(parent)
+        file_stat = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(parent_stat.st_mode) or not stat.S_ISREG(file_stat.st_mode):
+        return False
+    try:
+        if os.path.realpath(parent) != os.path.realpath(path.parent):
+            return False
+        if os.path.dirname(os.path.realpath(path)) != os.path.realpath(parent):
+            return False
+    except OSError:
+        return False
+    return True
+
+
+def _remove_private(path: Path) -> None:
+    """Drop the private directory. A symlink is unlinked and not followed."""
+    try:
+        if os.path.islink(path):
+            path.unlink()
+            return
+        shutil.rmtree(path)
+    except OSError:
+        return
 
 
 def _acquire_lock(lock_path: Path) -> int:
@@ -471,27 +561,3 @@ def _snapshot_lock(out_dir: Path, lock_path: Path) -> Iterator[tuple[Callable[[]
         except OSError:
             pass
         os.close(dir_fd)
-
-
-def _drop_own_temp(path: Path, identity: os.stat_result) -> None:
-    _unlink_if_same(path, identity)
-    journal = Path(f"{path}-journal")
-    try:
-        journal.unlink()
-    except OSError:
-        pass
-
-
-def _unlink_if_same(path: Path, identity: os.stat_result) -> None:
-    try:
-        current = os.stat(path, follow_symlinks=False)
-    except OSError:
-        return
-    if stat.S_ISLNK(current.st_mode):
-        return
-    if current.st_ino != identity.st_ino or current.st_dev != identity.st_dev:
-        return
-    try:
-        path.unlink()
-    except OSError:
-        pass

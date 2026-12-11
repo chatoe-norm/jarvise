@@ -8,6 +8,7 @@ reason code, and stored rows never contain the URL.
 
 from __future__ import annotations
 
+import atexit
 import ipaddress
 import json
 import logging
@@ -18,6 +19,7 @@ import ssl
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -41,8 +43,16 @@ from jarvise.hermes_external.settings import (
     load_external_settings,
     observation_stale,
 )
+from jarvise_intel.policy import is_blocked_ip
 
 logger = logging.getLogger(__name__)
+
+_DNS_THREAD_PREFIX = "hermes-external-dns"
+_dns_guard = threading.Lock()
+_dns_patch_lock = threading.Lock()
+_dns_pool: ThreadPoolExecutor | None = None
+_dns_slots: threading.Semaphore | None = None
+_dns_workers = 0
 
 _HOST_COINGECKO = "coingecko"
 _HOST_FRED = "fred"
@@ -241,26 +251,38 @@ class _DeadlineBackend(httpcore.NetworkBackend):
         socket_options: Iterable[Any] | None = None,
     ) -> httpcore.NetworkStream:
         self._budget.phase(timeout)
-        address = host if _ip_literal(host) else _resolve(host, port, self._budget)
-        phase = self._budget.phase(timeout)
-        try:
-            inner = self._inner.connect_tcp(
-                address,
-                port,
-                timeout=phase,
-                local_address=local_address,
-                socket_options=socket_options,
-            )
-        except _DeadlineExceeded:
-            raise
-        except Exception:
+        addresses = [host] if _ip_literal(host) else _resolve(host, port, self._budget)
+        last_error: Exception | None = None
+        for address in addresses:
             if self._budget.near_deadline():
                 self._budget.expired = True
-                raise _DeadlineExceeded from None
-            raise
-        wrapped = _DeadlineStream(inner, self._budget)
-        self._budget.note(wrapped)
-        return wrapped
+                raise _DeadlineExceeded
+            try:
+                phase = self._budget.phase(timeout)
+            except _DeadlineExceeded:
+                raise
+            try:
+                inner = self._inner.connect_tcp(
+                    address,
+                    port,
+                    timeout=phase,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except _DeadlineExceeded:
+                raise
+            except Exception as exc:
+                if self._budget.near_deadline():
+                    self._budget.expired = True
+                    raise _DeadlineExceeded from None
+                last_error = exc
+                continue
+            wrapped = _DeadlineStream(inner, self._budget)
+            self._budget.note(wrapped)
+            return wrapped
+        if last_error is not None:
+            raise last_error
+        raise OSError(0, "dns empty")
 
     def connect_unix_socket(
         self,
@@ -290,10 +312,73 @@ def _ip_literal(host: str) -> bool:
     return True
 
 
-def _resolve(host: str, port: int, budget: _Budget) -> str:
-    """Resolve ``host`` on a side thread and stop waiting when the budget ends."""
+class _DnsThread(threading.Thread):
+    """Daemon worker so a stuck resolver cannot hold process shutdown."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        name = kwargs.get("name")
+        if isinstance(name, str) and name.startswith(_DNS_THREAD_PREFIX):
+            kwargs["daemon"] = True
+        super().__init__(*args, **kwargs)
+
+
+def _submit_dns(pool: ThreadPoolExecutor, work: Callable[[], None]) -> Future[None]:
+    """Start pool threads as daemons. The patch is held only around ``submit``."""
+    with _dns_patch_lock:
+        previous = threading.Thread
+        threading.Thread = _DnsThread  # type: ignore[misc]
+        try:
+            return pool.submit(work)
+        finally:
+            threading.Thread = previous  # type: ignore[misc]
+
+
+def _dns_resources(workers: int) -> tuple[ThreadPoolExecutor, threading.Semaphore]:
+    """Lazy pool. A changed worker cap replaces the pool and does not wait."""
+    global _dns_pool, _dns_slots, _dns_workers
+    with _dns_guard:
+        if _dns_pool is None or _dns_slots is None or _dns_workers != workers:
+            previous = _dns_pool
+            _dns_pool = ThreadPoolExecutor(
+                max_workers=workers,
+                thread_name_prefix=_DNS_THREAD_PREFIX,
+            )
+            _dns_slots = threading.Semaphore(workers)
+            _dns_workers = workers
+            if previous is not None:
+                previous.shutdown(wait=False, cancel_futures=True)
+        return _dns_pool, _dns_slots
+
+
+def _shutdown_dns_pool() -> None:
+    """Bounded shutdown: cancel queued lookups and do not wait for a stuck resolver."""
+    global _dns_pool, _dns_slots, _dns_workers
+    with _dns_guard:
+        pool = _dns_pool
+        _dns_pool = None
+        _dns_slots = None
+        _dns_workers = 0
+    if pool is not None:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+atexit.register(_shutdown_dns_pool)
+
+
+def _resolve(host: str, port: int, budget: _Budget) -> list[str]:
+    """Resolve ``host`` on the bounded pool and return every allowed address.
+
+    Admission fails immediately when every worker is already busy. Each
+    ``getaddrinfo`` result is checked with the Hermes blocked-address rule.
+    Disallowed addresses are skipped. The caller connects to the rest in order.
+    """
     remaining = budget.remaining()
     if budget.expired or remaining <= 0:
+        budget.expired = True
+        raise _DeadlineExceeded
+    workers = load_external_settings().dns_max_workers
+    _pool, slots = _dns_resources(workers)
+    if not slots.acquire(blocking=False):
         budget.expired = True
         raise _DeadlineExceeded
     holder: dict[str, object] = {}
@@ -303,26 +388,64 @@ def _resolve(host: str, port: int, budget: _Budget) -> str:
             holder["result"] = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         except OSError as exc:
             holder["error"] = exc
+        finally:
+            slots.release()
 
-    thread = threading.Thread(target=work, name="hermes-external-dns", daemon=True)
-    thread.start()
-    thread.join(min(budget.per_phase_s, remaining))
-    if thread.is_alive():
+    try:
+        future = _submit_dns(_pool, work)
+    except Exception:
+        slots.release()
+        raise
+    wait = min(budget.per_phase_s, budget.remaining())
+    if wait <= 0:
         budget.expired = True
         raise _DeadlineExceeded
+    try:
+        future.result(timeout=wait)
+    except TimeoutError:
+        budget.expired = True
+        raise _DeadlineExceeded from None
     error = holder.get("error")
     if isinstance(error, OSError):
         raise error
-    result = holder.get("result")
-    if not isinstance(result, list) or not result:
+    addresses = _allowed_addresses(holder.get("result"))
+    if not addresses:
         raise OSError(0, "dns empty")
-    sockaddr = result[0][4]
+    return addresses
+
+
+def _allowed_addresses(result: object) -> list[str]:
+    if not isinstance(result, list):
+        return []
+    allowed: list[str] = []
+    for item in result:
+        address = _sockaddr_host(item)
+        if address is None or not _address_allowed(address):
+            continue
+        allowed.append(address)
+    return allowed
+
+
+def _sockaddr_host(item: object) -> str | None:
+    if not isinstance(item, tuple) or len(item) < 5:
+        return None
+    sockaddr = item[4]
     if not isinstance(sockaddr, tuple) or not sockaddr:
-        raise OSError(0, "dns empty")
+        return None
     address = sockaddr[0]
     if not isinstance(address, str) or address == "":
-        raise OSError(0, "dns empty")
+        return None
     return address
+
+
+def _address_allowed(address: str) -> bool:
+    """Same blocked-address rule as Hermes CONNECT. A parse failure is refused."""
+    text = address.split("%", 1)[0]
+    try:
+        parsed = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return not is_blocked_ip(parsed)
 
 
 def _bind_deadline(client: httpx.Client, budget: _Budget) -> None:

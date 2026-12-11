@@ -41,6 +41,7 @@ HTTP_TIMEOUT_S_ENV = "JARVISE_HERMES_EXTERNAL_HTTP_TIMEOUT_S"
 HTTP_DEADLINE_S_ENV = "JARVISE_HERMES_EXTERNAL_HTTP_DEADLINE_S"
 DEADLINE_EPSILON_S_ENV = "JARVISE_HERMES_EXTERNAL_DEADLINE_EPSILON_S"
 WATCHDOG_POLL_S_ENV = "JARVISE_HERMES_EXTERNAL_WATCHDOG_POLL_S"
+DNS_MAX_WORKERS_ENV = "JARVISE_HERMES_EXTERNAL_DNS_MAX_WORKERS"
 MAX_BODY_BYTES_ENV = "JARVISE_HERMES_EXTERNAL_MAX_BODY_BYTES"
 MACRO_STALE_AFTER_MS_ENV = "JARVISE_HERMES_EXTERNAL_MACRO_STALE_AFTER_MS"
 FUTURE_SKEW_MS_ENV = "JARVISE_HERMES_EXTERNAL_FUTURE_SKEW_MS"
@@ -54,6 +55,7 @@ HTTP_TIMEOUT_S_DEFAULT = 12.0
 HTTP_DEADLINE_S_DEFAULT = 12.0
 DEADLINE_EPSILON_S_DEFAULT = 0.25
 WATCHDOG_POLL_S_DEFAULT = 0.05
+DNS_MAX_WORKERS_DEFAULT = 4
 MAX_BODY_BYTES_DEFAULT = 256 * 1024
 MACRO_STALE_AFTER_MS_DEFAULT = 48 * 60 * 60 * 1000
 FUTURE_SKEW_MS_DEFAULT = 300_000
@@ -87,6 +89,7 @@ _NUMBERS: tuple[_NumberSpec, ...] = (
     _NumberSpec(HTTP_DEADLINE_S_ENV, HTTP_DEADLINE_S_DEFAULT, "float", 1.0, 60.0, "jobs"),
     _NumberSpec(DEADLINE_EPSILON_S_ENV, DEADLINE_EPSILON_S_DEFAULT, "float", 0.01, 2.0, "jobs"),
     _NumberSpec(WATCHDOG_POLL_S_ENV, WATCHDOG_POLL_S_DEFAULT, "float", 0.01, 1.0, "jobs"),
+    _NumberSpec(DNS_MAX_WORKERS_ENV, DNS_MAX_WORKERS_DEFAULT, "int", 1, 32, "jobs"),
     _NumberSpec(MAX_BODY_BYTES_ENV, MAX_BODY_BYTES_DEFAULT, "int", 1024, 1_048_576, "jobs"),
     _NumberSpec(
         MACRO_STALE_AFTER_MS_ENV,
@@ -128,6 +131,7 @@ class ExternalSettings:
     http_deadline_s: float
     deadline_epsilon_s: float
     watchdog_poll_s: float
+    dns_max_workers: int
     max_body_bytes: int
     macro_stale_after_ms: int
     future_skew_ms: int
@@ -208,6 +212,7 @@ def load_external_settings(env: Mapping[str, str] | None = None) -> ExternalSett
         http_deadline_s=float(numbers[HTTP_DEADLINE_S_ENV]),
         deadline_epsilon_s=float(numbers[DEADLINE_EPSILON_S_ENV]),
         watchdog_poll_s=float(numbers[WATCHDOG_POLL_S_ENV]),
+        dns_max_workers=int(numbers[DNS_MAX_WORKERS_ENV]),
         max_body_bytes=int(numbers[MAX_BODY_BYTES_ENV]),
         macro_stale_after_ms=int(numbers[MACRO_STALE_AFTER_MS_ENV]),
         future_skew_ms=int(numbers[FUTURE_SKEW_MS_ENV]),

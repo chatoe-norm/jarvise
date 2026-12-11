@@ -4,7 +4,7 @@ from __future__ import annotations
 
 SCHEMA_VERSION = "v1"
 SCHEMA_KIND = "hermes_external_context"
-DEFAULT_DB = "/app/data/hermes-external/external_context.db"
+DEFAULT_DB = "/app/data/hermes-external-context/external_context.db"
 DB_ENV = "JARVISE_HERMES_EXTERNAL_DB"
 
 ROW_KIND_SESSION = "session_clock"

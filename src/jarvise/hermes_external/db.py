@@ -51,7 +51,7 @@ def db_path() -> Path:
     raw = (os.environ.get(DB_ENV) or "").strip()
     if raw:
         return Path(raw)
-    return Path(__file__).resolve().parents[3] / "data/hermes-external/external_context.db"
+    return Path(__file__).resolve().parents[3] / "data/hermes-external-context/external_context.db"
 
 
 def sqlite_uri(path: Path, *, immutable: bool) -> str:

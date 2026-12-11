@@ -109,13 +109,28 @@ _UNCHANGED_SHA = "abc8f7ce2c1560665db5a3eb47bef16e3f7232e3c68872668d36063710785d
 # #489's a06222b89d6b3a5a5e5e4a579e2327ed535a716aecaf0e5459a4af9ec31c0f1d.
 # Re-pinned for #489 f3: jobs also forwards
 # JARVISE_HERMES_EXTERNAL_DEADLINE_EPSILON_S=0.25 and
-# JARVISE_HERMES_EXTERNAL_WATCHDOG_POLL_S=0.05. Removing those two lines
-# restores b381bf87f3791c775ed1ea301e9d98563959a72fdb80b1908c8e97084c7d3d2e.
-# Removing #489's lines still restores 88e2a223... because the two new names
-# match JARVISE_HERMES_EXTERNAL_*. Removing the four #487 lines and these two
-# restores a06222b8...; removing only the four leaves the two and hashes to
-# 9a14ef1331f66b02d60345130f6b5ab68b0c857336aed9f50e8c3282dbf3ea34.
-_JOBS_BASE_ENV_SHA = "434380d17f4407f3592a1b502dc43dddce830802b37b45104eee920d2adc65b4"
+# JARVISE_HERMES_EXTERNAL_WATCHDOG_POLL_S=0.05. That pin was
+# 434380d17f4407f3592a1b502dc43dddce830802b37b45104eee920d2adc65b4.
+# Re-pinned for #489 f4: the external DB default moves to
+# /app/data/hermes-external-context/external_context.db and jobs forwards
+# JARVISE_HERMES_EXTERNAL_DNS_MAX_WORKERS=4. The context-mcp mount is outside
+# this blob. Putting that DB default back to
+# /app/data/hermes-external/external_context.db and deleting the DNS line
+# restores 434380d17f4407f3592a1b502dc43dddce830802b37b45104eee920d2adc65b4.
+# From that restored block, removing the two f3 lines restores
+# b381bf87f3791c775ed1ea301e9d98563959a72fdb80b1908c8e97084c7d3d2e.
+# Removing only those two lines from this f4 block hashes to
+# c51e4a2699c192ea40381721e67d1796c4845e59eaf42ea55e249bc67f52f276.
+# Removing #489's lines (JARVISE_HERMES_EXTERNAL_*, the three provider keys,
+# and the external fetch-bounds comment) still restores
+# 88e2a223ba2aca6f4a782c0cd4843f9a55a8124d0266150cf1dd75488e9a1d7b.
+# Removing only the four #487 proxy-round lines from this f4 block hashes to
+# c7a860c3b1277dea2ed3f32f3a98e7ac8d09b6d6dcc1bb7bb770f8b99d5a3e80.
+# From the restored f3 block, removing those four restores
+# 9a14ef1331f66b02d60345130f6b5ab68b0c857336aed9f50e8c3282dbf3ea34,
+# and removing those four plus the two f3 lines restores
+# a06222b89d6b3a5a5e5e4a579e2327ed535a716aecaf0e5459a4af9ec31c0f1d.
+_JOBS_BASE_ENV_SHA = "1b3b36c2988a79cd5413238014e6f0fbe728119ba0e81384bf3c0e5b760e09a1"
 # Re-pinned for feat/kill-switch-confirm: web gains JARVISE_KILL_CONFIRM_TTL_SEC and
 # JARVISE_KILL_CONFIRM_WORD (empty = code default).
 _WEB_WORKER_ENV_SHA = "9979c754ef2cfe6c7e02936662442eb68e00c92647450dadb386e50fdee65c49"

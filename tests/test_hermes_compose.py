@@ -192,9 +192,10 @@ def test_context_mcp_cannot_reach_redis_jobs_web_or_the_ledger() -> None:
     assert "depends_on" not in server
     assert "qdrant" not in server
     assert "./data/hermes-context:/app/data/hermes-context:ro" in server
-    assert "./data/hermes-external:/app/data/hermes-external:ro" in server
+    assert "./data/hermes-external-context:/app/data/hermes-external-context:ro" in server
+    assert "./data/hermes-external:/app/data/hermes-external" not in server
     assert (
-        "JARVISE_HERMES_EXTERNAL_DB=${JARVISE_HERMES_EXTERNAL_DB:-/app/data/hermes-external/external_context.db}"
+        "JARVISE_HERMES_EXTERNAL_DB=${JARVISE_HERMES_EXTERNAL_DB:-/app/data/hermes-external-context/external_context.db}"
         in server
     )
     assert 'user: "${JARVISE_UID:-1000}:${JARVISE_GID:-1000}"' in server
@@ -214,6 +215,9 @@ def test_context_mcp_cannot_reach_redis_jobs_web_or_the_ledger() -> None:
     assert "--profile hermes" not in deploy
     assert "data/hermes-context" in deploy
     assert "data/hermes-external" in deploy
+    assert "data/hermes-external-context" in deploy
+    assert "chmod 0750 data/hermes-external-context" in deploy
+    assert deploy.index("chmod 0750 data/hermes-external-context") < deploy.index('"${COMPOSE[@]}" up -d')
     assert "data/hermes/adapter-smoke" in deploy
     assert "data/hermes/digests" in deploy
 
@@ -239,6 +243,7 @@ def test_firecrawl_proxy_is_not_the_jobs_container() -> None:
     assert "JARVISE_FIRECRAWL_PROXY_TOKEN=${JARVISE_FIRECRAWL_PROXY_TOKEN:-}" in proxy
     assert "JARVISE_FIRECRAWL_API_KEYS=${JARVISE_FIRECRAWL_API_KEYS:-}" in proxy
     assert "./data/hermes-external:/app/data/hermes-external" in proxy
+    assert "hermes-external-context" not in proxy
     assert "./data:/app/data" not in proxy
     assert 'user: "${JARVISE_UID:-1000}:${JARVISE_GID:-1000}"' in proxy
     hermes = _networks(_service_block(text, "hermes"))

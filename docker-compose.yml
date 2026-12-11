@@ -325,7 +325,7 @@ services:
       - JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SEARCH=${JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SEARCH:-}
       - JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SCRAPE=${JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SCRAPE:-}
       - JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S=${JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S:-}
-      - JARVISE_HERMES_EXTERNAL_DB=${JARVISE_HERMES_EXTERNAL_DB:-/app/data/hermes-external/external_context.db}
+      - JARVISE_HERMES_EXTERNAL_DB=${JARVISE_HERMES_EXTERNAL_DB:-/app/data/hermes-external-context/external_context.db}
       - JARVISE_COINGECKO_API_KEY=${JARVISE_COINGECKO_API_KEY:-}
       - JARVISE_FRED_API_KEY=${JARVISE_FRED_API_KEY:-}
       - JARVISE_ALPHAVANTAGE_API_KEY=${JARVISE_ALPHAVANTAGE_API_KEY:-}
@@ -338,6 +338,7 @@ services:
       - JARVISE_HERMES_EXTERNAL_MIN_OBSERVATION_YEAR=${JARVISE_HERMES_EXTERNAL_MIN_OBSERVATION_YEAR:-1970}
       - JARVISE_HERMES_EXTERNAL_DEADLINE_EPSILON_S=${JARVISE_HERMES_EXTERNAL_DEADLINE_EPSILON_S:-0.25}
       - JARVISE_HERMES_EXTERNAL_WATCHDOG_POLL_S=${JARVISE_HERMES_EXTERNAL_WATCHDOG_POLL_S:-0.05}
+      - JARVISE_HERMES_EXTERNAL_DNS_MAX_WORKERS=${JARVISE_HERMES_EXTERNAL_DNS_MAX_WORKERS:-4}
     # Supplementary group for the account snapshot. Files are 0640 and the
     # directory is 0750, so this group can read and cannot write.
     group_add:
@@ -947,7 +948,7 @@ services:
         max-file: "3"
     environment:
       - JARVISE_CONTEXT_MCP_TOKEN=${JARVISE_CONTEXT_MCP_TOKEN:-}
-      - JARVISE_HERMES_EXTERNAL_DB=${JARVISE_HERMES_EXTERNAL_DB:-/app/data/hermes-external/external_context.db}
+      - JARVISE_HERMES_EXTERNAL_DB=${JARVISE_HERMES_EXTERNAL_DB:-/app/data/hermes-external-context/external_context.db}
       # Default publish path of hermes-ingest (JARVISE_HERMES_DIGEST_DIR).
       - JARVISE_CONTEXT_DIGEST_DIR=/data/hermes/digests
       # Read-time session clock. Blank HERMES_NIGHT_* keeps the catalog defaults (off, 23:30–07:30).
@@ -964,7 +965,7 @@ services:
       - JARVISE_HERMES_EXTERNAL_MIN_OBSERVATION_YEAR=${JARVISE_HERMES_EXTERNAL_MIN_OBSERVATION_YEAR:-1970}
     volumes:
       - ./data/hermes-context:/app/data/hermes-context:ro
-      - ./data/hermes-external:/app/data/hermes-external:ro
+      - ./data/hermes-external-context:/app/data/hermes-external-context:ro
       # Same host tree hermes-ingest writes. Read-only here.
       - ./data/hermes/digests:/data/hermes/digests:ro
     healthcheck:

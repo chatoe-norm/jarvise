@@ -12,6 +12,8 @@ import logging
 import os
 import socket
 import sqlite3
+import stat
+import tempfile
 import threading
 import time
 import tracemalloc
@@ -23,8 +25,11 @@ import httpcore
 import httpx
 import pytest
 from httpx._types import SyncByteStream
+from starlette.testclient import TestClient
 from tests.test_compose_env import _service_env
+from tests.test_hermes_compose import _service_block
 
+from jarvise.hermes_external import fetch as fetch_mod
 from jarvise.hermes_external.constants import (
     ROW_KIND_ALPHA,
     ROW_KIND_COINGECKO,
@@ -35,7 +40,7 @@ from jarvise.hermes_external.constants import (
 )
 from jarvise.hermes_external.db import ExternalRow, fetch_row, published_at_ms, read_external_db
 from jarvise.hermes_external.fetch import _get_json, run_hermes_external_fetch_body
-from jarvise.hermes_external.publish import publish_external_snapshot
+from jarvise.hermes_external.publish import _PRIVATE_DB_NAME, publish_external_snapshot
 from jarvise.hermes_external.redact import install_query_redaction, redact_text
 from jarvise.hermes_external.settings import (
     context_mcp_compose_defaults,
@@ -43,7 +48,9 @@ from jarvise.hermes_external.settings import (
     load_external_settings,
 )
 from jarvise.jobs import JobHandler
+from jarvise_context_mcp.constants import DEFAULT_EXTERNAL_DB
 from jarvise_context_mcp.queries import ContextTools
+from jarvise_context_mcp.server import build_app, build_mcp, build_tools
 from jarvise_context_mcp.snapshot_store import SnapshotStore, ms_iso
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,6 +63,7 @@ _EXTERNAL_ENV = (
     "JARVISE_HERMES_EXTERNAL_HTTP_DEADLINE_S",
     "JARVISE_HERMES_EXTERNAL_DEADLINE_EPSILON_S",
     "JARVISE_HERMES_EXTERNAL_WATCHDOG_POLL_S",
+    "JARVISE_HERMES_EXTERNAL_DNS_MAX_WORKERS",
     "JARVISE_HERMES_EXTERNAL_MAX_BODY_BYTES",
     "JARVISE_HERMES_EXTERNAL_MACRO_STALE_AFTER_MS",
     "JARVISE_HERMES_EXTERNAL_FUTURE_SKEW_MS",
@@ -595,6 +603,13 @@ def test_invalid_settings_fall_back_without_the_rejected_text(
     monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_MAX_BODY_BYTES", "1024")
     monkeypatch.delenv("JARVISE_HERMES_EXTERNAL_HTTP_TIMEOUT_S")
     assert load_external_settings().max_body_bytes == 1024
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_DNS_MAX_WORKERS", "0")
+    assert load_external_settings().dns_max_workers == 4
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_DNS_MAX_WORKERS", "33")
+    assert load_external_settings().dns_max_workers == 4
+    assert "33" not in caplog.text
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_DNS_MAX_WORKERS", "8")
+    assert load_external_settings().dns_max_workers == 8
 
 
 def test_night_window_reads_the_configured_clocks(
@@ -1380,6 +1395,7 @@ def test_stored_future_observation_is_stale_at_read(tmp_path: Path) -> None:
 
 def _assert_no_temps(directory: Path) -> None:
     assert list(directory.glob("external_context.db.*.tmp")) == []
+    assert list(directory.glob(".tmp-publish-*")) == []
 
 
 def test_fsync_enospc_keeps_the_previous_snapshot(
@@ -1505,3 +1521,355 @@ def test_jobs_handler_returns_io_failure_json(
     assert body["error"] == "io_error_before_replace"
     assert b"SYNTHETIC-IO" not in raw
     _assert_no_temps(tmp_path)
+
+
+def _sentinel_db(path: Path) -> bytes:
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE sentinel (id INTEGER PRIMARY KEY)")
+    conn.execute("INSERT INTO sentinel (id) VALUES (1)")
+    conn.commit()
+    conn.close()
+    return path.read_bytes()
+
+
+def _table_names(path: Path) -> set[str]:
+    conn = sqlite3.connect(f"file:{path.resolve().as_posix()}?mode=ro", uri=True)
+    try:
+        rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    finally:
+        conn.close()
+    return {str(row[0]) for row in rows}
+
+
+def test_symlink_publish_does_not_write_the_sentinel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A symlink at the destination directory or the private db path is not followed."""
+    sentinel = tmp_path / "sentinel.db"
+    before = _sentinel_db(sentinel)
+    assert "schema_meta" not in _table_names(sentinel)
+    assert "external_rows" not in _table_names(sentinel)
+
+    real = tmp_path / "real"
+    real.mkdir()
+    target = real / "external_context.db"
+    target.write_bytes(before)
+    linked = tmp_path / "linked-dir"
+    linked.symlink_to(real, target_is_directory=True)
+    refused = publish_external_snapshot(linked / "external_context.db", [_session_row(1)], now_ms=1)
+    assert refused == {"ok": False, "error": "lock_refused"}
+    assert target.read_bytes() == before
+    assert sentinel.read_bytes() == before
+
+    parent = tmp_path / "publish"
+    parent.mkdir()
+    planted = parent / ".tmp-publish-fixed"
+    planted.mkdir(mode=0o700)
+    (planted / _PRIVATE_DB_NAME).symlink_to(sentinel)
+
+    def fake_mkdtemp(*_args: object, **_kwargs: object) -> str:
+        return str(planted)
+
+    monkeypatch.setattr("jarvise.hermes_external.publish.tempfile.mkdtemp", fake_mkdtemp)
+    connects: list[str] = []
+    real_connect = sqlite3.connect
+
+    def guarded(database: object, *args: object, **kwargs: object) -> sqlite3.Connection:
+        text = os.fspath(database)  # type: ignore[arg-type]
+        connects.append(text)
+        assert not os.path.islink(text)
+        assert Path(text).resolve() != sentinel.resolve()
+        return real_connect(database, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("jarvise.hermes_external.publish.sqlite3.connect", guarded)
+    result = publish_external_snapshot(parent / "external_context.db", [_session_row(2)], now_ms=2)
+    assert result["ok"] is False
+    assert connects == []
+    assert sentinel.read_bytes() == before
+    assert "schema_meta" not in _table_names(sentinel)
+    assert "external_rows" not in _table_names(sentinel)
+
+
+def test_private_publish_dir_is_0700_and_removed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[Path] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def spy(*args: object, **kwargs: object) -> str:
+        path = Path(real_mkdtemp(*args, **kwargs))  # type: ignore[arg-type]
+        seen.append(path)
+        return str(path)
+
+    monkeypatch.setattr("jarvise.hermes_external.publish.tempfile.mkdtemp", spy)
+    real_connect = sqlite3.connect
+    private_opens: list[str] = []
+
+    def spy_connect(database: object, *args: object, **kwargs: object) -> sqlite3.Connection:
+        text = os.fspath(database)  # type: ignore[arg-type]
+        if ".tmp-publish-" in text and not text.startswith("file:"):
+            private_opens.append(text)
+            parent = Path(text).parent
+            assert parent.name.startswith(".tmp-publish-")
+            assert stat.S_IMODE(parent.stat().st_mode) & 0o777 == 0o700
+            assert not parent.is_symlink()
+        return real_connect(database, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("jarvise.hermes_external.publish.sqlite3.connect", spy_connect)
+    db = tmp_path / "external_context.db"
+    assert publish_external_snapshot(db, [_session_row(1)], now_ms=1)["ok"] is True
+    assert private_opens
+    assert seen
+    assert all(not path.exists() for path in seen)
+
+    def boom(_path: Path) -> None:
+        raise OSError(errno.ENOSPC, "SYNTHETIC-IO")
+
+    monkeypatch.setattr("jarvise.hermes_external.publish._fsync_file", boom)
+    seen.clear()
+    failed = publish_external_snapshot(db, [_session_row(2)], now_ms=2)
+    assert failed == {"ok": False, "error": "io_error_before_replace"}
+    assert seen
+    assert all(not path.exists() for path in seen)
+    with read_external_db(db) as conn:
+        assert published_at_ms(conn) == 1
+
+
+def test_context_mcp_starts_when_external_db_is_absent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("JARVISE_HERMES_EXTERNAL_DB", raising=False)
+    monkeypatch.setenv("JARVISE_CONTEXT_DB", str(tmp_path / "missing-context.db"))
+    monkeypatch.setenv("JARVISE_CONTEXT_DIGEST_DIR", str(tmp_path / "digests"))
+    monkeypatch.setenv("JARVISE_CONTEXT_MCP_TOKEN", "synthetic-token")
+    assert DEFAULT_EXTERNAL_DB == "/app/data/hermes-external-context/external_context.db"
+    assert build_tools().external_db == Path(DEFAULT_EXTERNAL_DB)
+    missing = tmp_path / "external_context.db"
+    assert not missing.exists()
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_DB", str(missing))
+    tools = build_tools()
+    assert tools.external_db == missing
+    assert not tools.external_db.is_file()
+    app = build_app(build_mcp(tools))
+    with TestClient(app) as client:
+        health = client.get("/healthz")
+    assert health.status_code == 200
+    assert health.json()["ok"] is True
+    clock = tools.session_clock_info()
+    macro = tools.external_macro_snapshot()
+    assert clock["ok"] is False
+    assert clock["error"] == "external_missing"
+    assert clock["rows"] == []
+    assert macro["ok"] is False
+    assert macro["error"] == "external_missing"
+    assert macro["rows"] == []
+    rendered = json.dumps({"clock": clock, "macro": macro})
+    assert "Traceback" not in rendered
+    assert "external_missing" in rendered
+
+
+def test_external_context_mounts_are_split_from_the_proxy() -> None:
+    text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    jobs = _service_block(text, "jobs")
+    mcp = _service_block(text, "jarvise-context-mcp")
+    proxy = _service_block(text, "hermes-firecrawl-proxy")
+    db_line = (
+        "JARVISE_HERMES_EXTERNAL_DB=${JARVISE_HERMES_EXTERNAL_DB:-"
+        "/app/data/hermes-external-context/external_context.db}"
+    )
+    assert "./data:/app/data" in jobs
+    assert db_line in jobs
+    assert db_line in mcp
+    assert "./data/hermes-external-context:/app/data/hermes-external-context:ro" in mcp
+    assert "./data/hermes-external:/app/data/hermes-external" not in mcp
+    assert "hermes-external-context" not in proxy
+    assert "./data/hermes-external:/app/data/hermes-external" in proxy
+    assert "JARVISE_HERMES_EXTERNAL_DNS_MAX_WORKERS=${JARVISE_HERMES_EXTERNAL_DNS_MAX_WORKERS:-4}" in jobs
+    assert "JARVISE_HERMES_EXTERNAL_DNS_MAX_WORKERS" not in mcp
+    assert "JARVISE_HERMES_EXTERNAL_DNS_MAX_WORKERS" not in proxy
+
+
+_OK_HTTP = (
+    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}"
+)
+_PUBLIC_V4 = "8.8.8.8"
+_PUBLIC_V6 = "2001:4860:4860::8888"
+
+
+class _HttpBytes(httpcore.NetworkStream):
+    def __init__(self, payload: bytes) -> None:
+        self.payload = payload
+        self.pos = 0
+
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        if self.pos >= len(self.payload):
+            return b""
+        chunk = self.payload[self.pos : self.pos + max_bytes]
+        self.pos += len(chunk)
+        return chunk
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        return
+
+    def close(self) -> None:
+        return
+
+    def start_tls(
+        self,
+        ssl_context: object,
+        server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> httpcore.NetworkStream:
+        raise OSError(errno.ENOTSUP, "tls")
+
+    def get_extra_info(self, info: str) -> object:
+        return None
+
+
+class _AddressBackend(httpcore.NetworkBackend):
+    def __init__(self, *, fail: set[str] | None = None, delay_s: float = 0.0) -> None:
+        self.fail = fail or set()
+        self.delay_s = delay_s
+        self.attempted: list[str] = []
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: object = None,
+    ) -> httpcore.NetworkStream:
+        self.attempted.append(host)
+        if self.delay_s:
+            time.sleep(self.delay_s if timeout is None else min(self.delay_s, max(timeout, 0.0)))
+        if host in self.fail or self.delay_s:
+            raise OSError(errno.ENETUNREACH, "unreachable")
+        return _HttpBytes(_OK_HTTP)
+
+
+def _address_transport(backend: _AddressBackend) -> httpx.HTTPTransport:
+    transport = httpx.HTTPTransport(trust_env=False)
+    transport._pool._network_backend = backend
+    return transport
+
+
+def _addrinfo(addresses: list[tuple[int, str]]) -> list[tuple[object, ...]]:
+    rows: list[tuple[object, ...]] = []
+    for family, address in addresses:
+        if family == socket.AF_INET6:
+            sockaddr: tuple[object, ...] = (address, 80, 0, 0)
+        else:
+            sockaddr = (address, 80)
+        rows.append((family, socket.SOCK_STREAM, 6, "", sockaddr))
+    return rows
+
+
+def test_dns_pool_stays_bounded_and_fails_fast(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_DNS_MAX_WORKERS", "4")
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_HTTP_DEADLINE_S", "1")
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_HTTP_TIMEOUT_S", "30")
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_DEADLINE_EPSILON_S", "0.05")
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_WATCHDOG_POLL_S", "0.05")
+    fetch_mod._shutdown_dns_pool()
+    gate = threading.Event()
+
+    def blocked(*_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
+        gate.wait(timeout=15)
+        return _addrinfo([(socket.AF_INET, _PUBLIC_V4)])
+
+    monkeypatch.setattr(socket, "getaddrinfo", blocked)
+    durations: list[float] = []
+    try:
+        for _ in range(5):
+            started = time.monotonic()
+            result = _get_json("http://held.example/observations", host="fred")
+            durations.append(time.monotonic() - started)
+            assert result.status == "error"
+            assert result.reason == "deadline"
+            pool = fetch_mod._dns_pool
+            assert pool is not None
+            assert len(pool._threads) <= 4
+            assert all(thread.daemon for thread in pool._threads)
+        assert min(durations[:4]) > 0.5
+        assert max(durations[:4]) < 1.5
+        assert durations[4] < 0.3
+        shutdown_started = time.monotonic()
+        fetch_mod._shutdown_dns_pool()
+        assert time.monotonic() - shutdown_started < 0.5
+    finally:
+        gate.set()
+        fetch_mod._shutdown_dns_pool()
+
+
+def test_resolve_falls_back_and_skips_blocked_addresses(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_HTTP_DEADLINE_S", "5")
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_HTTP_TIMEOUT_S", "5")
+    fetch_mod._shutdown_dns_pool()
+
+    def mixed(*_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
+        return _addrinfo(
+            [
+                (socket.AF_INET6, _PUBLIC_V6),
+                (socket.AF_INET, _PUBLIC_V4),
+            ]
+        )
+
+    monkeypatch.setattr(socket, "getaddrinfo", mixed)
+    fallback = _AddressBackend(fail={_PUBLIC_V6})
+    result = _get_json(
+        "http://fallback.example/observations",
+        host="fred",
+        transport=_address_transport(fallback),
+    )
+    assert result.status == "ok"
+    assert fallback.attempted == [_PUBLIC_V6, _PUBLIC_V4]
+
+    blocked = ["10.1.2.3", "169.254.169.254", "76.13.218.48"]
+
+    def filtered(*_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
+        rows = [(socket.AF_INET, address) for address in blocked]
+        rows.append((socket.AF_INET, _PUBLIC_V4))
+        return _addrinfo(rows)
+
+    monkeypatch.setattr(socket, "getaddrinfo", filtered)
+    safe = _AddressBackend()
+    safe_result = _get_json(
+        "http://filtered.example/observations",
+        host="fred",
+        transport=_address_transport(safe),
+    )
+    assert safe_result.status == "ok"
+    assert safe.attempted == [_PUBLIC_V4]
+    for address in blocked:
+        assert address not in safe.attempted
+
+
+def test_slow_addresses_share_one_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_HTTP_DEADLINE_S", "1")
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_HTTP_TIMEOUT_S", "30")
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_DEADLINE_EPSILON_S", "0.05")
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_WATCHDOG_POLL_S", "0.05")
+    fetch_mod._shutdown_dns_pool()
+    public = ["1.1.1.1", "8.8.8.8", "9.9.9.9", "1.0.0.1"]
+
+    def many(*_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
+        return _addrinfo([(socket.AF_INET, address) for address in public])
+
+    monkeypatch.setattr(socket, "getaddrinfo", many)
+    backend = _AddressBackend(delay_s=0.45)
+    started = time.monotonic()
+    result = _get_json(
+        "http://slow-addrs.example/observations",
+        host="fred",
+        transport=_address_transport(backend),
+    )
+    elapsed = time.monotonic() - started
+    assert result.status == "error"
+    assert result.reason == "deadline"
+    assert elapsed < 1.5
+    assert len(backend.attempted) >= 2
+    assert len(backend.attempted) < len(public)

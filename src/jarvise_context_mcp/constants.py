@@ -50,7 +50,7 @@ RATE_LIMIT = 60
 RATE_WINDOW_S = 60.0
 DEFAULT_PORT = 8095
 DEFAULT_DB = "/app/data/hermes-context/context.db"
-DEFAULT_EXTERNAL_DB = "/app/data/hermes-external/external_context.db"
+DEFAULT_EXTERNAL_DB = "/app/data/hermes-external-context/external_context.db"
 EXTERNAL_DB_ENV = "JARVISE_HERMES_EXTERNAL_DB"
 # Host data/hermes/digests, mounted read-only. hermes-ingest publishes here.
 DEFAULT_DIGEST_DIR = "/data/hermes/digests"
