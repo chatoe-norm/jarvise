@@ -35,6 +35,7 @@ def _budget_env(monkeypatch: pytest.MonkeyPatch, db: Path) -> None:
     monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_CREDIT_WARN_REMAINING", "2")
     monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SEARCH", "1")
     monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SCRAPE", "1")
+    monkeypatch.delenv("JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S", raising=False)
     monkeypatch.delenv("JARVISE_FIRECRAWL_API_KEYS", raising=False)
     monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
 
@@ -360,3 +361,63 @@ class _Handler(JobHandler):
 
     def end_headers(self) -> None:
         return
+
+
+def test_unset_cost_settings_use_firecrawl_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (
+        "JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS",
+        "JARVISE_HERMES_FIRECRAWL_MAX_SEARCHES_PER_RUN",
+        "JARVISE_HERMES_FIRECRAWL_CREDIT_WARN_REMAINING",
+        "JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SEARCH",
+        "JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SCRAPE",
+        "JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S",
+        "JARVISE_HERMES_FIRECRAWL_SEARCH_BLOCK_SIZE",
+        "JARVISE_HERMES_FIRECRAWL_SEARCH_DEFAULT_LIMIT",
+        "JARVISE_HERMES_FIRECRAWL_MAX_SEARCH_LIMIT",
+        "JARVISE_HERMES_FIRECRAWL_CREDITS_JSON",
+        "JARVISE_HERMES_FIRECRAWL_CREDITS_SCREENSHOT",
+        "JARVISE_HERMES_FIRECRAWL_CREDITS_STEALTH",
+        "JARVISE_HERMES_FIRECRAWL_CREDITS_PER_ACTION",
+        "JARVISE_HERMES_FIRECRAWL_CREDITS_CHANGE_TRACKING",
+        "JARVISE_HERMES_FIRECRAWL_MAX_REPORTED_CREDITS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    settings = policy.load_credit_settings()
+    assert settings.credits_search == 2
+    assert settings.credits_scrape == 1
+    assert policy.load_cost_rates() == policy.CostRates(
+        block_size=10,
+        default_limit=10,
+        max_limit=100,
+        json_extra=4,
+        screenshot_extra=1,
+        stealth_extra=4,
+        action_extra=1,
+        change_tracking_extra=1,
+        max_reported=1_000_000,
+        error=None,
+        error_setting=None,
+    )
+    assert policy.sqlite_timeout_s() == (5, None)
+
+
+def test_sqlite_timeout_override_and_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = tmp_path / "usage.sqlite"
+    _budget_env(monkeypatch, db)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S", "2")
+    conn = policy._connect(db)
+    try:
+        row = conn.execute("PRAGMA busy_timeout").fetchone()
+    finally:
+        conn.close()
+    assert row is not None
+    assert int(row[0]) == 2000
+    blocked = tmp_path / "blocked.sqlite"
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S", "0")
+    with pytest.raises(policy.FirecrawlStorageError) as raised:
+        policy._connect(blocked)
+    assert raised.value.reason == "non_positive"
+    budget = policy.check_credit_budget(db_path=blocked, now_ms=_jan())
+    assert budget["error"] == "non_positive"
+    assert budget["blocked"] is True
+    assert not blocked.exists()

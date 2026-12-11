@@ -1,9 +1,10 @@
 """Firecrawl credit budget for the Hermes proxy.
 
 Usage lives in ``data/hermes-external/usage.sqlite``. It never touches the
-analytics ledger. The proxy reserves a credit in one ``BEGIN IMMEDIATE``
-transaction before it calls Firecrawl, and voids that reservation when the
-upstream call fails before billing.
+analytics ledger. The proxy reserves the conservative cost in one
+``BEGIN IMMEDIATE`` transaction before it calls Firecrawl, voids that
+reservation when the upstream call fails before billing, and reconciles a
+reported ``creditsUsed`` onto the same row after a success.
 
 An empty run key is not stored and is not a per-run cap. Hermes does not send
 a run key, so proxy traffic is limited by the monthly budget only. The per-run
@@ -28,15 +29,37 @@ DEFAULT_USAGE_DB = Path("data/hermes-external/usage.sqlite")
 DEFAULT_MONTHLY_CREDITS = 1000
 DEFAULT_MAX_SEARCHES_PER_RUN = 2
 DEFAULT_CREDIT_WARN_REMAINING = 100
-DEFAULT_CREDITS_PER_SEARCH = 1
+# Firecrawl bills search at 2 credits per 10 results. One omitted or small
+# limit is one block. Scrape stays 1 credit per page before extras.
+DEFAULT_CREDITS_PER_SEARCH = 2
 DEFAULT_CREDITS_PER_SCRAPE = 1
 DEFAULT_SANITIZE_MAX_CHARS = 4000
+DEFAULT_SQLITE_TIMEOUT_S = 5
+DEFAULT_SEARCH_BLOCK_SIZE = 10
+DEFAULT_SEARCH_DEFAULT_LIMIT = 10
+DEFAULT_MAX_SEARCH_LIMIT = 100
+DEFAULT_CREDITS_JSON = 4
+DEFAULT_CREDITS_SCREENSHOT = 1
+DEFAULT_CREDITS_STEALTH = 4
+DEFAULT_CREDITS_PER_ACTION = 1
+DEFAULT_CREDITS_CHANGE_TRACKING = 1
+DEFAULT_MAX_REPORTED_CREDITS = 1_000_000
 
 _ENV_MONTHLY = "JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS"
 _ENV_MAX_PER_RUN = "JARVISE_HERMES_FIRECRAWL_MAX_SEARCHES_PER_RUN"
 _ENV_WARN = "JARVISE_HERMES_FIRECRAWL_CREDIT_WARN_REMAINING"
 _ENV_CREDITS_SEARCH = "JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SEARCH"
 _ENV_CREDITS_SCRAPE = "JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SCRAPE"
+_ENV_SQLITE_TIMEOUT = "JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S"
+_ENV_BLOCK_SIZE = "JARVISE_HERMES_FIRECRAWL_SEARCH_BLOCK_SIZE"
+_ENV_DEFAULT_LIMIT = "JARVISE_HERMES_FIRECRAWL_SEARCH_DEFAULT_LIMIT"
+_ENV_MAX_LIMIT = "JARVISE_HERMES_FIRECRAWL_MAX_SEARCH_LIMIT"
+_ENV_CREDITS_JSON = "JARVISE_HERMES_FIRECRAWL_CREDITS_JSON"
+_ENV_CREDITS_SCREENSHOT = "JARVISE_HERMES_FIRECRAWL_CREDITS_SCREENSHOT"
+_ENV_CREDITS_STEALTH = "JARVISE_HERMES_FIRECRAWL_CREDITS_STEALTH"
+_ENV_CREDITS_ACTION = "JARVISE_HERMES_FIRECRAWL_CREDITS_PER_ACTION"
+_ENV_CREDITS_CHANGE = "JARVISE_HERMES_FIRECRAWL_CREDITS_CHANGE_TRACKING"
+_ENV_MAX_REPORTED = "JARVISE_HERMES_FIRECRAWL_MAX_REPORTED_CREDITS"
 _ENV_USAGE_DB = "JARVISE_HERMES_FIRECRAWL_USAGE_DB"
 _ENV_KEYS = "JARVISE_FIRECRAWL_API_KEYS"
 _ENV_KEY = "JARVISE_FIRECRAWL_API_KEY"
@@ -56,6 +79,31 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\b(token\s*[:=]\s*\S{8,})"),
     re.compile(r"-----BEGIN [A-Z ]+ PRIVATE KEY-----"),
 )
+
+
+class FirecrawlStorageError(sqlite3.OperationalError):
+    """Bad storage setting. ``reason`` is a fixed code, not a message body."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class CostRates:
+    """Per-unit credits. ``error`` set means fail closed: do not price a body."""
+
+    block_size: int
+    default_limit: int
+    max_limit: int
+    json_extra: int
+    screenshot_extra: int
+    stealth_extra: int
+    action_extra: int
+    change_tracking_extra: int
+    max_reported: int
+    error: str | None
+    error_setting: str | None
 
 
 @dataclass(frozen=True)
@@ -132,6 +180,85 @@ def load_credit_settings() -> CreditSettings:
     )
 
 
+def _parse_positive(name: str, default: int) -> tuple[int, str | None]:
+    """Empty uses the default. ``0`` and negative block."""
+    value, reason = _parse_cap(name, default)
+    if reason is not None:
+        return default, reason
+    if value <= 0:
+        logger.warning("firecrawl setting blocked name=%s reason=non_positive", name)
+        return default, "non_positive"
+    return value, None
+
+
+def _cost_error(reason: str, setting: str) -> CostRates:
+    return CostRates(
+        block_size=DEFAULT_SEARCH_BLOCK_SIZE,
+        default_limit=DEFAULT_SEARCH_DEFAULT_LIMIT,
+        max_limit=DEFAULT_MAX_SEARCH_LIMIT,
+        json_extra=DEFAULT_CREDITS_JSON,
+        screenshot_extra=DEFAULT_CREDITS_SCREENSHOT,
+        stealth_extra=DEFAULT_CREDITS_STEALTH,
+        action_extra=DEFAULT_CREDITS_PER_ACTION,
+        change_tracking_extra=DEFAULT_CREDITS_CHANGE_TRACKING,
+        max_reported=DEFAULT_MAX_REPORTED_CREDITS,
+        error=reason,
+        error_setting=setting,
+    )
+
+
+def load_cost_rates() -> CostRates:
+    """Unit prices for one Firecrawl call. Extras may be ``0`` (that option is free)."""
+    positive = (
+        (_ENV_BLOCK_SIZE, DEFAULT_SEARCH_BLOCK_SIZE),
+        (_ENV_DEFAULT_LIMIT, DEFAULT_SEARCH_DEFAULT_LIMIT),
+        (_ENV_MAX_LIMIT, DEFAULT_MAX_SEARCH_LIMIT),
+        (_ENV_MAX_REPORTED, DEFAULT_MAX_REPORTED_CREDITS),
+    )
+    sized: list[int] = []
+    for name, default in positive:
+        value, reason = _parse_positive(name, default)
+        if reason is not None:
+            return _cost_error(reason, name)
+        sized.append(value)
+    extras = (
+        (_ENV_CREDITS_JSON, DEFAULT_CREDITS_JSON),
+        (_ENV_CREDITS_SCREENSHOT, DEFAULT_CREDITS_SCREENSHOT),
+        (_ENV_CREDITS_STEALTH, DEFAULT_CREDITS_STEALTH),
+        (_ENV_CREDITS_ACTION, DEFAULT_CREDITS_PER_ACTION),
+        (_ENV_CREDITS_CHANGE, DEFAULT_CREDITS_CHANGE_TRACKING),
+    )
+    extra_values: list[int] = []
+    for name, default in extras:
+        value, reason = _parse_cap(name, default)
+        if reason is not None:
+            return _cost_error(reason, name)
+        extra_values.append(value)
+    block_size, default_limit, max_limit, max_reported = sized
+    if default_limit > max_limit:
+        logger.warning("firecrawl setting blocked name=%s reason=limit_range", _ENV_DEFAULT_LIMIT)
+        return _cost_error("limit_range", _ENV_DEFAULT_LIMIT)
+    json_extra, screenshot_extra, stealth_extra, action_extra, change_extra = extra_values
+    return CostRates(
+        block_size=block_size,
+        default_limit=default_limit,
+        max_limit=max_limit,
+        json_extra=json_extra,
+        screenshot_extra=screenshot_extra,
+        stealth_extra=stealth_extra,
+        action_extra=action_extra,
+        change_tracking_extra=change_extra,
+        max_reported=max_reported,
+        error=None,
+        error_setting=None,
+    )
+
+
+def sqlite_timeout_s() -> tuple[int, str | None]:
+    """Lock wait in seconds. The same value is the busy_timeout in milliseconds."""
+    return _parse_positive(_ENV_SQLITE_TIMEOUT, DEFAULT_SQLITE_TIMEOUT_S)
+
+
 def monthly_credit_budget() -> int:
     settings = load_credit_settings()
     if settings.error is not None:
@@ -159,12 +286,19 @@ def _month_key(now_ms: int) -> str:
 
 
 def _connect(path: Path) -> sqlite3.Connection:
+    seconds, reason = sqlite_timeout_s()
+    if reason is not None:
+        raise FirecrawlStorageError(reason)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=5.0, isolation_level=None)
+    conn = sqlite3.connect(path, timeout=float(seconds), isolation_level=None)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute(f"PRAGMA busy_timeout={seconds * 1000}")
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+    except sqlite3.Error:
+        conn.close()
+        raise
     return conn
 
 
@@ -305,6 +439,18 @@ def check_credit_budget(*, db_path: Path | None = None, now_ms: int | None = Non
                 used = int(row["credits_used"])
         finally:
             conn.close()
+    except FirecrawlStorageError as exc:
+        logger.warning("firecrawl usage unread reason=%s", exc.reason)
+        return {
+            "month": month,
+            "budget": settings.monthly,
+            "used": None,
+            "remaining": None,
+            "low": False,
+            "blocked": True,
+            "error": exc.reason,
+            "setting": _ENV_SQLITE_TIMEOUT,
+        }
     except (OSError, sqlite3.Error) as exc:
         logger.warning("firecrawl usage unread type=%s", type(exc).__name__)
         return {
@@ -334,7 +480,7 @@ def check_credit_budget(*, db_path: Path | None = None, now_ms: int | None = Non
 def searches_allowed(
     run_key: str,
     *,
-    credits: int = DEFAULT_CREDITS_PER_SEARCH,
+    credits: int | None = None,
     db_path: Path | None = None,
     now_ms: int | None = None,
 ) -> bool:
@@ -342,7 +488,7 @@ def searches_allowed(
     settings = load_credit_settings()
     if settings.error is not None or settings.monthly <= 0:
         return False
-    cost = int(credits)
+    cost = settings.credits_search if credits is None else int(credits)
     if cost <= 0:
         return False
     budget = check_credit_budget(db_path=db_path, now_ms=now_ms)
@@ -383,6 +529,9 @@ def reserve_usage(
     settings = load_credit_settings()
     if settings.error is not None:
         return {"ok": False, "reason": settings.error, "setting": settings.error_setting}
+    _seconds, timeout_reason = sqlite_timeout_s()
+    if timeout_reason is not None:
+        return {"ok": False, "reason": timeout_reason, "setting": _ENV_SQLITE_TIMEOUT}
     cost = int(credits)
     if cost <= 0 or settings.monthly <= 0:
         return {"ok": False, "reason": "hard_stop"}
@@ -399,7 +548,10 @@ def reserve_usage(
     path = db_path or usage_db_path()
     try:
         conn = _connect(path)
-    except OSError as exc:
+    except FirecrawlStorageError as exc:
+        logger.warning("firecrawl usage open blocked reason=%s", exc.reason)
+        return {"ok": False, "reason": exc.reason, "setting": _ENV_SQLITE_TIMEOUT}
+    except (OSError, sqlite3.Error) as exc:
         logger.warning("firecrawl usage open failed type=%s", type(exc).__name__)
         return {"ok": False, "reason": "write_failed"}
     try:
@@ -487,6 +639,96 @@ def finalize_reservation(reservation_id: int, *, db_path: Path | None = None) ->
         conn.close()
 
 
+def settle_reservation(
+    reservation_id: int,
+    *,
+    reported: int | None,
+    max_reported: int,
+    db_path: Path | None = None,
+) -> bool:
+    """Bill ``reported`` credits when Firecrawl sends a usage figure.
+
+    A missing or negative report keeps the reservation. A report above
+    ``max_reported`` is charged at that cap. The run counter is unchanged.
+    """
+    path = db_path or usage_db_path()
+    try:
+        conn = _connect(path)
+    except OSError as exc:
+        logger.warning("firecrawl usage open failed type=%s", type(exc).__name__)
+        return False
+    except FirecrawlStorageError as exc:
+        logger.warning("firecrawl usage settle blocked reason=%s", exc.reason)
+        return False
+    over_reserved = 0
+    over_reported = 0
+    try:
+        _ensure_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT month_key, credits, status FROM reservations WHERE id = ?",
+            (reservation_id,),
+        ).fetchone()
+        if row is None or row["status"] != "reserved":
+            _rollback(conn)
+            return False
+        reserved_credits = int(row["credits"])
+        final = reserved_credits
+        if reported is not None and reported >= 0:
+            final = reported if reported <= max_reported else max_reported
+            if final < reserved_credits and reported > max_reported:
+                final = reserved_credits
+        delta = final - reserved_credits
+        if delta > 0:
+            conn.execute(
+                """
+                INSERT INTO monthly_usage(month_key, credits_used) VALUES (?, ?)
+                ON CONFLICT(month_key) DO UPDATE SET credits_used = credits_used + excluded.credits_used
+                """,
+                (row["month_key"], delta),
+            )
+            over_reserved = reserved_credits
+            over_reported = final
+        elif delta < 0:
+            refund = -delta
+            conn.execute(
+                """
+                UPDATE monthly_usage
+                SET credits_used = CASE
+                    WHEN credits_used > ? THEN credits_used - ?
+                    ELSE 0
+                END
+                WHERE month_key = ?
+                """,
+                (refund, refund, row["month_key"]),
+            )
+        updated = conn.execute(
+            """
+            UPDATE reservations
+            SET status = 'billed', credits = ?
+            WHERE id = ? AND status = 'reserved'
+            """,
+            (final, reservation_id),
+        )
+        if updated.rowcount != 1:
+            _rollback(conn)
+            return False
+        conn.execute("COMMIT")
+    except (OSError, sqlite3.Error) as exc:
+        _rollback(conn)
+        logger.warning("firecrawl usage settle failed type=%s", type(exc).__name__)
+        return False
+    finally:
+        conn.close()
+    if over_reported > over_reserved:
+        logger.warning(
+            "firecrawl credit reconcile reason=reported_over_reserved reserved=%s reported=%s",
+            over_reserved,
+            over_reported,
+        )
+    return True
+
+
 def void_reservation(reservation_id: int, *, db_path: Path | None = None) -> bool:
     """Return a reserved credit when the upstream call was not billed."""
     path = db_path or usage_db_path()
@@ -546,13 +788,22 @@ def void_reservation(reservation_id: int, *, db_path: Path | None = None) -> boo
 def record_search(
     run_key: str,
     *,
-    credits: int = DEFAULT_CREDITS_PER_SEARCH,
+    credits: int | None = None,
     db_path: Path | None = None,
     now_ms: int | None = None,
 ) -> dict[str, Any]:
-    """Reserve and bill one search. Direct callers have no upstream call to void."""
+    """Reserve and bill one search. Direct callers have no upstream call to void.
+
+    An omitted ``credits`` uses ``JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SEARCH``.
+    """
     path = db_path or usage_db_path()
-    reserved = reserve_usage(run_key, credits=credits, db_path=path, now_ms=now_ms)
+    amount = credits
+    if amount is None:
+        settings = load_credit_settings()
+        if settings.error is not None:
+            return {"ok": False, "reason": settings.error, "setting": settings.error_setting}
+        amount = settings.credits_search
+    reserved = reserve_usage(run_key, credits=amount, db_path=path, now_ms=now_ms)
     if not reserved.get("ok"):
         return reserved
     reservation_id = reserved.get("reservation_id")

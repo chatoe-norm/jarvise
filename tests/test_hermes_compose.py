@@ -249,6 +249,39 @@ def test_firecrawl_proxy_is_not_the_jobs_container() -> None:
     assert "FIRECRAWL_API_KEY=${FIRECRAWL_API_KEY:-}" in jobs
 
 
+def test_firecrawl_proxy_health_and_cost_settings_interpolate() -> None:
+    """Healthcheck timings and the sqlite lock wait are settings. Defaults stay."""
+    text = COMPOSE.read_text(encoding="utf-8")
+    proxy = _service_block(text, "hermes-firecrawl-proxy")
+    jobs = _service_block(text, "jobs")
+    sqlite = "JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S=${JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S:-}"
+    assert sqlite in proxy
+    assert sqlite in jobs
+    assert "JARVISE_HERMES_FIRECRAWL_MAX_CONNS=${JARVISE_HERMES_FIRECRAWL_MAX_CONNS:-}" in proxy
+    assert "JARVISE_HERMES_FIRECRAWL_MAX_CONNS" not in jobs
+    rendered = _interpolate("services:\n  hermes-firecrawl-proxy:\n" + proxy)
+    loaded = yaml.safe_load(rendered)
+    health = loaded["services"]["hermes-firecrawl-proxy"]["healthcheck"]
+    assert health["interval"] == "15s"
+    assert health["timeout"] == "5s"
+    assert health["retries"] == 5
+    assert health["start_period"] == "20s"
+    overridden = _interpolate(
+        "services:\n  hermes-firecrawl-proxy:\n" + proxy,
+        {
+            "HERMES_FIRECRAWL_PROXY_HEALTH_INTERVAL": "30s",
+            "HERMES_FIRECRAWL_PROXY_HEALTH_TIMEOUT": "8s",
+            "HERMES_FIRECRAWL_PROXY_HEALTH_RETRIES": "7",
+            "HERMES_FIRECRAWL_PROXY_HEALTH_START_PERIOD": "25s",
+        },
+    )
+    changed = yaml.safe_load(overridden)["services"]["hermes-firecrawl-proxy"]["healthcheck"]
+    assert changed["interval"] == "30s"
+    assert changed["timeout"] == "8s"
+    assert changed["retries"] == 7
+    assert changed["start_period"] == "25s"
+
+
 def test_openclaw_service_is_gone() -> None:
     text = COMPOSE.read_text(encoding="utf-8")
     assert re.search(r"^  openclaw:\n", text, re.M) is None
