@@ -952,7 +952,7 @@ def test_stalled_unauthenticated_body_is_rejected_without_waiting(
     try:
         sock.sendall(b"POST /v2/search HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1000000\r\n\r\n")
         sock.settimeout(0.5)
-        data = sock.recv(4096)
+        data = _read_http(sock)
     finally:
         _stop(server, sock)
     assert b"401" in data
