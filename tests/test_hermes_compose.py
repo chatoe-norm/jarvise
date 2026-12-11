@@ -157,6 +157,13 @@ def test_context_mcp_cannot_reach_redis_jobs_web_or_the_ledger() -> None:
     assert "BINANCE_" not in server
     assert "TELEGRAM_" not in server
     assert "JARVISE_CONTEXT_MCP_TOKEN=${JARVISE_CONTEXT_MCP_TOKEN:-}" in server
+    assert "JARVISE_CONTEXT_DIGEST_DIR=/data/hermes/digests" in server
+    assert "./data/hermes/digests:/data/hermes/digests:ro" in server
+    assert "workspace-ingest" not in text
+    assert "data/openclaw" not in text
+    assert "driver: json-file" in server
+    assert 'max-size: "10m"' in server
+    assert 'max-file: "3"' in server
     assert "QDRANT_READ_ONLY_API_KEY" not in server
     assert "JARVISE_CONTEXT_MCP_DOCTRINE" not in text
     assert "depends_on" not in server
@@ -167,7 +174,6 @@ def test_context_mcp_cannot_reach_redis_jobs_web_or_the_ledger() -> None:
         "JARVISE_HERMES_EXTERNAL_DB=${JARVISE_HERMES_EXTERNAL_DB:-/app/data/hermes-external/external_context.db}"
         in server
     )
-    assert "./data/hermes/digests:/digests:ro" in server
     assert 'user: "${JARVISE_UID:-1000}:${JARVISE_GID:-1000}"' in server
 
     hermes = _networks(_service_block(text, "hermes"))
@@ -178,10 +184,15 @@ def test_context_mcp_cannot_reach_redis_jobs_web_or_the_ledger() -> None:
     for name in ("redis", "jobs", "web", "qdrant"):
         other = _networks(_service_block(text, name))
         assert "hermes_tools" not in other
+    ingest = _service_block(text, "hermes-ingest")
+    assert "JARVISE_HERMES_DIGEST_DIR=${HERMES_INGEST_DIGEST_DIR:-/data/hermes/digests}" in ingest
+    assert "./data/hermes/digests:/data/hermes/digests" in ingest
     deploy = DEPLOY.read_text(encoding="utf-8")
     assert "--profile hermes" not in deploy
     assert "data/hermes-context" in deploy
     assert "data/hermes-external" in deploy
+    assert "data/hermes/adapter-smoke" in deploy
+    assert "data/hermes/digests" in deploy
 
 
 def test_openclaw_service_is_gone() -> None:
@@ -336,12 +347,20 @@ def test_vendored_mcp_serve_pin_and_init() -> None:
     assert "plugins enable mcp-serve" in init
     assert "tree_hash" in init
     assert "hermes_config_toolsets.py" in init
+    assert "HERMES_CONFIG_TEMPLATE" in init
+    assert 'cp "${CONFIG_TEMPLATE}"' not in init
+    assert init.index('--seed "${HERMES_HOME}/config.yaml"') < init.index(
+        'python3 "${CONFIG_HELPER}" "${HERMES_HOME}/config.yaml"'
+    )
+    assert "[[ ! -f data/hermes/gateway/config.yaml ]]" not in DEPLOY.read_text(encoding="utf-8")
     assert CONFIG_HELPER.is_file()
     helper = CONFIG_HELPER.read_text(encoding="utf-8")
     assert "yaml.safe_load" in helper
     assert "skills" in helper
     hermes = _service_block(COMPOSE.read_text(encoding="utf-8"), "hermes")
     assert "hermes_config_toolsets.py" in hermes
+    assert "HERMES_CONTEXT_MCP=${HERMES_CONTEXT_MCP:-0}" in hermes
+    assert "HERMES_CONTEXT_MCP=${HERMES_CONTEXT_MCP:-1}" not in hermes
     tmpl = CONFIG_TMPL.read_text(encoding="utf-8")
     assert "fallback_providers: []" in tmpl
     assert "dashboard:\n  enabled: false" not in tmpl
@@ -676,6 +695,56 @@ def test_hermes_openrouter_key_is_not_the_shared_host_key() -> None:
     assert "HERMES_DASHBOARD_PROXY_HOST (fallback 127.0.0.1" in env_ex
     assert "stop OpenClaw with its 90s grace" not in doc
     assert "Chana" in doc
+
+
+_CONTEXT_MCP_HOST = "jarvise-context-mcp"
+
+
+def test_context_mcp_bypasses_only_the_internal_host() -> None:
+    """Hermes calls jarvise-context-mcp directly. Everything else still uses hermes-egress."""
+    text = COMPOSE.read_text(encoding="utf-8")
+    data = yaml.safe_load(text)
+    env = data["services"]["hermes"]["environment"]
+    found: dict[str, str] = {}
+    for item in env:
+        assert isinstance(item, str)
+        key, value = item.split("=", 1)
+        if key in {"NO_PROXY", "no_proxy", "ALL_PROXY"}:
+            found[key] = value
+    assert found["ALL_PROXY"] == "http://hermes-egress:8899"
+    assert found["NO_PROXY"] == _CONTEXT_MCP_HOST
+    assert found["no_proxy"] == _CONTEXT_MCP_HOST
+    assignments = [
+        line.strip().lstrip("-").strip()
+        for line in text.splitlines()
+        if "NO_PROXY=" in line or "no_proxy=" in line
+    ]
+    assert assignments
+    for item in assignments:
+        assert item.split("=", 1)[1] == _CONTEXT_MCP_HOST
+    for name, service in data["services"].items():
+        if name == "hermes":
+            continue
+        raw = service.get("environment") or []
+        if isinstance(raw, dict):
+            keys = raw
+        else:
+            keys = {entry.split("=", 1)[0]: entry.split("=", 1)[1] for entry in raw if isinstance(entry, str)}
+        assert "NO_PROXY" not in keys
+        assert "no_proxy" not in keys
+
+
+def test_context_cutover_lists_tools_on_the_context_server() -> None:
+    doc = (ROOT / "docs" / "ops" / "hermes-stage-a.md").read_text(encoding="utf-8")
+    start = doc.index("### Staging the context MCP")
+    section = doc[start : doc.index("### Hermes MCP client keys")]
+    assert "mcp-serve" not in section
+    assert "http://jarvise-context-mcp:8095/mcp" in section
+    assert "tools/list" in section
+    assert "JARVISE_CONTEXT_MCP_TOKEN" in section
+    assert "do not print" in section.lower()
+    assert "/v1/runs" in section
+    assert "universe_active" in section
 
 
 def test_hermes_workflow_inactive_fixed_body() -> None:

@@ -1087,6 +1087,9 @@ def run_context_snapshot() -> tuple[int, dict[str, Any]]:
         if not acquired:
             return 3, _running("context_snapshot")
         payload = write_context_snapshot()
+        # Same exit code as single_flight overlap: the jobs HTTP handler maps 3 to 409.
+        if payload.get("error") == "snapshot_busy":
+            return 3, payload
         return (0 if payload.get("ok") else 1), payload
 
 

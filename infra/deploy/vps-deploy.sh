@@ -91,13 +91,13 @@ else
   chown -R "$uid:$gid" data/analytics data/nlm data/.cache data/hermes-context data/hermes-external 2>/dev/null || true
   chown -R "$uid:$gid" data/hermes/adapter data/hermes/adapter-smoke data/hermes/pilot-digests data/hermes/digests
 fi
-if [[ ! -f data/hermes/gateway/config.yaml ]]; then
-  cp config/hermes/config.yaml.template data/hermes/gateway/config.yaml
-fi
+python3 infra/docker/hermes_config_toolsets.py --seed data/hermes/gateway/config.yaml --template config/hermes/config.yaml.template
 chown -R "$hermes_uid:$hermes_gid" data/hermes/gateway
 # Adapter, smoke admission dir, smoke pilot dir, and canonical digests stay on JARVISE_UID.
 # Do not chown data/hermes/gateway here (that tree is HERMES_UID above).
+# data/hermes-context is outside data/hermes, so the gateway exclusion does not cover it.
 chown -R "$uid:$gid" data/hermes/adapter data/hermes/adapter-smoke data/hermes/pilot-digests data/hermes/digests
+chown -R "$uid:$gid" data/hermes-context
 if [[ -n "$(ls -A secrets 2>/dev/null)" ]]; then
   chown -R "$uid:$gid" secrets
   find secrets -type d -exec chmod 0500 {} +

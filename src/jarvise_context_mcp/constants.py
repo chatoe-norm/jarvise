@@ -52,7 +52,8 @@ DEFAULT_PORT = 8095
 DEFAULT_DB = "/app/data/hermes-context/context.db"
 DEFAULT_EXTERNAL_DB = "/app/data/hermes-external/external_context.db"
 EXTERNAL_DB_ENV = "JARVISE_HERMES_EXTERNAL_DB"
-DEFAULT_DIGEST_DIR = "/digests"
+# Host data/hermes/digests, mounted read-only. hermes-ingest publishes here.
+DEFAULT_DIGEST_DIR = "/data/hermes/digests"
 DEFAULT_QDRANT_URL = "http://qdrant:6333"
 TOKEN_ENV = "JARVISE_CONTEXT_MCP_TOKEN"
 QDRANT_KEY_ENV = "QDRANT_READ_ONLY_API_KEY"
