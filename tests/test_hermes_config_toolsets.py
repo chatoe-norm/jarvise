@@ -68,18 +68,14 @@ def test_validation_errors_do_not_echo_toolset_values(
                     raise AssertionError("expected a validation error")
             path = tmp_path / f"{int(use_yaml)}-{index}.yaml"
             path.write_text(body, encoding="utf-8")
-            key_line = f"{_SECRET_MARKER}:" in body
             for write in (True, False):
+                # No managed markers: flag-off does not validate owner toolsets.
                 code = mod.process_path(path, write=write, template=TEMPLATE, enabled=False)
                 logged = _quiet(capsys)
                 _assert_secret_absent(logged)
-                # An unknown key is a parse failure under the structural parser.
-                # An identified unsafe toolset still refuses.
-                if key_line and not use_yaml:
-                    assert code == 0
-                    assert "config_parse_skipped" in logged
-                elif not use_yaml or not key_line:
-                    assert code == 1
+                assert code == 0
+                assert "config_parse_skipped" in logged
+                assert "refuse:" not in logged
                 assert path.read_text(encoding="utf-8") == body
 
 
@@ -136,21 +132,28 @@ def test_unsafe_skill_manage_refused() -> None:
         mod.strip_and_validate(text)
 
 
-def test_process_path_writes_and_check(tmp_path: Path) -> None:
+def test_process_path_leaves_unmarked_owner_toolsets(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Flag off does not strip skills or refuse an unsafe list when no marker exists."""
     mod = _load()
     path = tmp_path / "config.yaml"
-    path.write_text(
-        "platform_toolsets:\n  api_server:\n    - skills\n    - web\n  cli:\n    - web\n",
-        encoding="utf-8",
-    )
+    original = "platform_toolsets:\n  api_server:\n    - skills\n    - web\n  cli:\n    - web\n"
+    path.write_text(original, encoding="utf-8")
     assert mod.process_path(path, write=True) == 0
-    text = path.read_text(encoding="utf-8")
-    assert "- skills" not in text
+    assert path.read_text(encoding="utf-8") == original
+    assert "config_parse_skipped" in _quiet(capsys)
     assert mod.process_path(path, write=False) == 0
+    assert path.read_text(encoding="utf-8") == original
     bad = tmp_path / "bad.yaml"
-    bad.write_text("platform_toolsets:\n  api_server: [terminal]\n  cli: [web]\n", encoding="utf-8")
-    assert mod.process_path(bad, write=True) == 1
-    assert bad.read_text(encoding="utf-8").startswith("platform_toolsets:")
+    bad_text = "platform_toolsets:\n  api_server: [terminal]\n  cli: [web]\n"
+    bad.write_text(bad_text, encoding="utf-8")
+    assert mod.process_path(bad, write=True) == 0
+    assert bad.read_text(encoding="utf-8") == bad_text
+    logged = _quiet(capsys)
+    assert "config_parse_skipped" in logged
+    assert "terminal" not in logged
+    assert "refuse:" not in logged
 
 
 def test_structural_fallback_r2_r3(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -466,13 +469,6 @@ def test_ambiguous_files_are_not_edited(tmp_path: Path, capsys: pytest.CaptureFi
             "# OWNER-CONFIG-SENTINEL\n"
         ),
     }
-    off_status = {
-        "ambiguous_api_server_flow": 0,
-        "ambiguous_unmarked_toolset": 0,
-        "ambiguous_mcp_servers": 0,
-        "ambiguous_structure": 0,
-        "marker_duplicate": 1,
-    }
     for code, text in cases.items():
         path = tmp_path / f"{code}.yaml"
         path.write_text(text, encoding="utf-8")
@@ -481,14 +477,14 @@ def test_ambiguous_files_are_not_edited(tmp_path: Path, capsys: pytest.CaptureFi
         blob = _quiet(capsys)
         assert code in blob
         _assert_no_secrets(blob)
+        # No paired markers, or a duplicate open: flag-off does not edit.
         off = mod.process_path(path, write=True, template=TEMPLATE, enabled=False)
+        assert off == 0
         assert path.read_text(encoding="utf-8") == text
-        assert off == off_status[code]
         off_blob = _quiet(capsys)
-        if code in {"ambiguous_mcp_servers", "ambiguous_structure"}:
-            assert "config_parse_skipped" in off_blob
-        else:
-            assert code in off_blob
+        assert "config_parse_skipped" in off_blob
+        assert "refuse:" not in off_blob
+        assert code not in off_blob
         _assert_no_secrets(off_blob)
 
     no_newline = "platform_toolsets:\n  api_server:\n    - web\n  cli:\n    - web"
@@ -639,10 +635,12 @@ def test_mcp_servers_content_is_rejected(
             mod.strip_and_validate(text)
         path = tmp_path / f"{code}-{use_yaml}.yaml"
         path.write_text(text, encoding="utf-8")
-        assert mod.process_path(path, write=False) == 1
+        # Flag off, --check: do not validate the managed interior.
+        assert mod.process_path(path, write=False) == 0
         assert path.read_text(encoding="utf-8") == text
         blob = _quiet(capsys)
-        assert code in blob
+        assert code not in blob
+        assert "refuse:" not in blob
         _assert_no_secrets(blob)
 
     outside = _VPS + "mcp_servers:\n  jarvise-context:\n    url: http://evil.example/mcp\n"
@@ -714,16 +712,26 @@ def test_mcp_mapping_rejects_hidden_and_alternate_keys(
         # The other rows are unsupported spellings with nothing to roll back.
         has_managed = index in {0, 6}
         for enabled, write in ((True, True), (False, True), (True, False), (False, False)):
+            path.write_text(text, encoding="utf-8")
             status = mod.process_path(path, write=write, template=TEMPLATE, enabled=enabled)
-            assert path.read_text(encoding="utf-8") == text
             blob = _quiet(capsys)
-            if has_managed or enabled:
+            if enabled:
                 assert status == 1
+                assert path.read_text(encoding="utf-8") == text
                 assert code in blob
+            elif write and has_managed:
+                assert status == 0
+                assert path.read_bytes() == _outside_managed(text.encode("utf-8"))
+                assert b"jarvise-context-mcp (managed)" not in path.read_bytes()
+                assert "refuse:" not in blob
+                assert "context_mcp_off" in blob
             else:
                 assert status == 0
-                assert _PARSE_SKIP in blob
-                assert "http://evil.example" not in blob
+                assert path.read_text(encoding="utf-8") == text
+                if not has_managed:
+                    assert _PARSE_SKIP in blob
+                assert "refuse:" not in blob
+            assert "http://evil.example" not in blob
             _assert_no_secrets(blob)
     quoted = (
         _platform() + '"mcp_servers":\n  jarvise-context: {}\n',
@@ -756,10 +764,11 @@ def test_mcp_mapping_rejects_hidden_and_alternate_keys(
             mod.strip_and_validate(text)
         path = tmp_path / "inside.yaml"
         path.write_text(text, encoding="utf-8")
-        assert mod.process_path(path, write=False, template=TEMPLATE, enabled=False) == 1
+        assert mod.process_path(path, write=False, template=TEMPLATE, enabled=False) == 0
         assert path.read_text(encoding="utf-8") == text
         blob = _quiet(capsys)
-        assert "mcp_servers_invalid" in blob
+        assert "mcp_servers_invalid" not in blob
+        assert "refuse:" not in blob
         _assert_no_secrets(blob)
 
 
@@ -796,20 +805,34 @@ def test_flag_off_drops_managed_regions_beside_a_block_scalar(
     _assert_no_secrets(_quiet(capsys))
 
 
-def test_unsure_block_scalar_refuses_flag_off(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """A scalar whose bounds are unknown must not start Hermes with the context MCP still on."""
+def test_flag_off_strips_markers_beside_a_tab_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A tab-indented line is owner text. Flag-off still strips column-zero markers."""
     mod = _load()
-    text = "note: |\n\thidden\n" + TEMPLATE.read_text(encoding="utf-8")
+    note = "note: |\n\thidden\n"
+    text = note + TEMPLATE.read_text(encoding="utf-8")
     path = tmp_path / "config.yaml"
     path.write_text(text, encoding="utf-8")
-    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 1
-    assert path.read_text(encoding="utf-8") == text
-    assert "ambiguous_scalar" in _quiet(capsys)
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
+    updated = path.read_text(encoding="utf-8")
+    assert updated.startswith(note)
+    assert "\thidden\n" in updated
+    assert "jarvise-context-mcp (managed)" not in updated
+    blob = _quiet(capsys)
+    assert "ambiguous_scalar" not in blob
+    assert "context_mcp_off" in blob
+    assert "refuse:" not in blob
 
 
 def test_marker_text_inside_a_block_scalar_is_not_removed(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """Indented marker text is not a marker. A column-zero line inside a quote is.
+
+    The quoted open has no close before the template's next open, so the marker
+    set is malformed. Flag-off leaves the whole file unchanged.
+    """
     mod = _load()
     scalar = (
         "note: |\n"
@@ -822,12 +845,14 @@ def test_marker_text_inside_a_block_scalar_is_not_removed(
     path = tmp_path / "config.yaml"
     path.write_text(text, encoding="utf-8")
     assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
-    updated = path.read_text(encoding="utf-8")
-    assert updated.startswith(scalar + quoted)
-    assert "hidden-marker-body" in updated
-    assert "quoted-marker-body" in updated
-    assert "mcp-jarvise-context" not in updated
-    _assert_no_secrets(_quiet(capsys))
+    assert path.read_text(encoding="utf-8") == text
+    assert "hidden-marker-body" in text
+    assert "quoted-marker-body" in text
+    assert "mcp-jarvise-context" in text
+    blob = _quiet(capsys)
+    assert "config_parse_skipped" in blob
+    assert "refuse:" not in blob
+    _assert_no_secrets(blob)
 
 
 @pytest.mark.parametrize(
@@ -913,14 +938,15 @@ def test_same_size_edit_with_restored_mtime_is_not_overwritten(
         real(dirfd, name, expected, *args, **kwargs)
 
     monkeypatch.setattr(mod, "_require_unchanged", _poke)
-    body = "platform_toolsets:\n  api_server:\n    - skills\n    - web\n  cli:\n    - web\n"
     path = tmp_path / "config.yaml"
-    path.write_text(body, encoding="utf-8")
-    assert mod.process_path(path, write=True, enabled=False) == 0
+    path.write_text(TEMPLATE.read_text(encoding="utf-8"), encoding="utf-8")
+    assert mod.process_path(path, write=True, enabled=False) == 1
     kept = path.read_text(encoding="utf-8")
     assert kept.startswith("P")
-    assert "skills" in kept
-    assert "config_changed" in _quiet(capsys)
+    assert "jarvise-context-mcp (managed)" in kept
+    blob = _quiet(capsys)
+    assert "rollback_uncommitted" in blob
+    assert "config_changed" not in blob
 
 
 def test_config_changed_between_read_and_replace_is_not_written(
@@ -934,14 +960,14 @@ def test_config_changed_between_read_and_replace_is_not_written(
         return real(path, original, new, backup=backup, expected=expected)
 
     monkeypatch.setattr(mod, "_commit_config", race)
-    off_body = "platform_toolsets:\n  api_server:\n    - skills\n    - web\n  cli:\n    - web\n"
+    off_body = TEMPLATE.read_text(encoding="utf-8")
     off = tmp_path / "off.yaml"
     off.write_text(off_body, encoding="utf-8")
-    assert mod.process_path(off, write=True, enabled=False) == 0
+    assert mod.process_path(off, write=True, enabled=False) == 1
     assert off.read_text(encoding="utf-8") == off_body + "\n# raced\n"
-    assert "- skills" in off.read_text(encoding="utf-8")
+    assert "jarvise-context-mcp (managed)" in off.read_text(encoding="utf-8")
     assert not (tmp_path / "off.yaml.bak-pre-context-mcp").exists()
-    assert "config_changed" in _quiet(capsys)
+    assert "rollback_uncommitted" in _quiet(capsys)
 
     on = tmp_path / "on.yaml"
     on.write_text(_VPS, encoding="utf-8")
@@ -1371,16 +1397,21 @@ def test_flag_off_unparsed_config_exits_zero_unchanged(
     _assert_no_secrets(blob)
 
 
-def test_flag_off_unsafe_toolset_still_refuses(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_flag_off_unsafe_toolset_without_markers_is_unchanged(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """No column-zero markers: an unsafe list stays, and the process exits 0."""
     mod = _load()
     text = "platform_toolsets:\n  api_server: [web, terminal]\n  cli: [web]\n"
     path = tmp_path / "config.yaml"
     path.write_text(text, encoding="utf-8")
-    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 1
+    assert mod.process_path(path, write=True, template=TEMPLATE, enabled=False) == 0
     assert path.read_text(encoding="utf-8") == text
     blob = _quiet(capsys)
-    assert "unsafe_toolset" in blob
-    assert _PARSE_SKIP not in blob
+    assert "unsafe_toolset" not in blob
+    assert "terminal" not in blob
+    assert _PARSE_SKIP in blob
+    assert "refuse:" not in blob
 
 
 @pytest.mark.parametrize("use_yaml", [True, False])
@@ -1486,7 +1517,7 @@ def test_flag_on_still_refuses_an_unparsed_config(
 
 @pytest.mark.parametrize("flag", ["unset", "0"])
 @pytest.mark.parametrize("use_yaml", [True, False])
-def test_bom_web_only_config_validates_without_a_rewrite(
+def test_bom_web_only_config_is_unchanged_under_flag_off(
     flag: str,
     use_yaml: bool,
     tmp_path: Path,
@@ -1506,18 +1537,19 @@ def test_bom_web_only_config_validates_without_a_rewrite(
         assert mod.process_path(path, write=write, template=TEMPLATE) == 0
         assert path.read_bytes() == raw
         blob = _quiet(capsys)
-        assert _PARSE_SKIP not in blob
+        assert _PARSE_SKIP in blob
         assert "missing_platform_toolsets" not in blob
         assert "refuse:" not in blob
 
     unsafe = "\ufeffplatform_toolsets:\n  api_server: [web, terminal]\n  cli: [web]\n".encode()
     path.write_bytes(unsafe)
-    assert mod.process_path(path, write=True, template=TEMPLATE) == 1
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 0
     assert path.read_bytes() == unsafe
     blob = _quiet(capsys)
-    assert "unsafe_toolset" in blob
-    assert _PARSE_SKIP not in blob
+    assert "unsafe_toolset" not in blob
+    assert _PARSE_SKIP in blob
     assert "terminal" not in blob
+    assert "refuse:" not in blob
 
 
 def _explicit_indent_note(intro: str, pad: str) -> str:
@@ -1568,7 +1600,7 @@ def test_explicit_indent_block_scalars_stay_owner_text(
     monkeypatch.setenv("HERMES_CONTEXT_MCP", "0")
     assert mod.process_path(path, write=True, template=TEMPLATE) == 0
     assert path.read_text(encoding="utf-8") == text
-    assert _PARSE_SKIP not in _quiet(capsys)
+    assert _PARSE_SKIP in _quiet(capsys)
 
     assert mod.process_path(path, write=True, template=TEMPLATE, enabled=True) == 0
     migrated = path.read_text(encoding="utf-8")
@@ -2004,13 +2036,11 @@ def test_flag_off_column0_root_mcp_spelling_beside_markers_keeps_current_rule(
         mod.strip_and_validate(text)
     assert "explicit_key_unsupported" not in str(raised.value)
     assert "quoted_key_unsupported" not in str(raised.value)
-    assert mod._outside_mcp_spelling(text) is True
     removed = mod._remove_regions(text, mod._parse_regions(text))
     with pytest.raises(ValueError, match="mcp_servers_invalid") as removed_raised:
         mod.strip_and_validate(removed)
     assert "explicit_key_unsupported" not in str(removed_raised.value)
     assert "quoted_key_unsupported" not in str(removed_raised.value)
-    assert mod._outside_mcp_spelling(removed) is True
     _set_context_mcp_flag(monkeypatch, flag)
     raw = text.encode("utf-8")
     path = tmp_path / "config.yaml"
@@ -2068,14 +2098,14 @@ def test_rollback_uncommitted_when_unsupported_owner_syntax_cannot_commit(
 
 @pytest.mark.parametrize("flag", ["unset", "0"])
 @pytest.mark.parametrize("use_yaml", [True, False])
-def test_flag_off_unsafe_toolset_beside_markers_still_refuses(
+def test_flag_off_terminal_outside_markers_stays(
     flag: str,
     use_yaml: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """An identified unsafe toolset still refuses when managed markers are present."""
+    """A terminal item outside the marker region stays. The regions are removed."""
     mod = _load()
     _without_yaml(mod, monkeypatch, use_yaml)
     _set_context_mcp_flag(monkeypatch, flag)
@@ -2087,13 +2117,17 @@ def test_flag_off_unsafe_toolset_beside_markers_still_refuses(
     path = tmp_path / "config.yaml"
     path.write_text(text, encoding="utf-8")
     raw = path.read_bytes()
-    assert mod.process_path(path, write=True, template=TEMPLATE) == 1
-    assert path.read_bytes() == raw
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 0
+    updated = path.read_bytes()
+    assert updated == _outside_managed(raw)
+    assert b"    - terminal\n" in updated
+    assert b"jarvise-context-mcp (managed)" not in updated
     blob = _quiet(capsys)
-    assert "unsafe_toolset" in blob
+    assert "unsafe_toolset" not in blob
     assert "terminal" not in blob
     assert _PARSE_SKIP not in blob
-    assert "context_mcp_off" not in blob
+    assert "context_mcp_off" in blob
+    assert "refuse:" not in blob
     _assert_no_secrets(blob)
 
 
@@ -2212,23 +2246,6 @@ def _without_skill_items(payload: bytes) -> bytes:
     return "".join(kept).encode("utf-8")
 
 
-def _refuse_unchanged(
-    path: Path,
-    raw: bytes,
-    blob: str,
-    code: str,
-) -> None:
-    assert path.read_bytes() == raw
-    assert not (path.parent / "config.yaml.bak-pre-context-mcp").exists()
-    assert f"refuse: {code}" in blob
-    assert "context_mcp_off" not in blob
-    assert _PARSE_SKIP not in blob
-    assert "terminal" not in blob
-    assert "https://example.invalid" not in blob
-    assert "mcp_\\u0073ervers" not in blob
-    _assert_no_secrets(blob)
-
-
 @pytest.mark.parametrize(("note_name", "extra"), _R5B_NOTES)
 @pytest.mark.parametrize("ending", ["lf", "crlf", "bom"])
 @pytest.mark.parametrize("flag", ["unset", "0"])
@@ -2274,7 +2291,7 @@ def test_r5b_nested_mcp_note_strips_markers(
 @pytest.mark.parametrize("ending", ["lf", "crlf", "bom"])
 @pytest.mark.parametrize("flag", ["unset", "0"])
 @pytest.mark.parametrize("use_yaml", [True, False])
-def test_r6_unsafe_child_spellings_refuse(
+def test_r6_unsafe_child_spellings_stay(
     spelling: str,
     extra: str,
     structural_code: str,
@@ -2287,20 +2304,29 @@ def test_r6_unsafe_child_spellings_refuse(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """An unsafe api_server child inside platform_toolsets refuses in every spelling.
+    """An unsafe api_server child after a managed close stays. Markers are removed.
 
-    Inserted just after the api_server or cli close marker, so the line is still
-    a direct child of platform_toolsets. H1 is the double-quoted spelling.
+    The child may be plain, quoted, escaped, or explicit. Flag-off does not read it.
     """
-    del spelling
+    del spelling, structural_code, yaml_code
     mod = _load()
     _without_yaml(mod, monkeypatch, use_yaml)
     _set_context_mcp_flag(monkeypatch, flag)
     raw = _as_config_bytes(_after_managed_close(slot, extra), ending)
     path = tmp_path / "config.yaml"
     path.write_bytes(raw)
-    assert mod.process_path(path, write=True, template=TEMPLATE) == 1
-    _refuse_unchanged(path, raw, _quiet(capsys), yaml_code if use_yaml else structural_code)
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 0
+    updated = path.read_bytes()
+    assert updated == _outside_managed(raw)
+    assert _extra_bytes(extra, ending) in updated
+    assert b"jarvise-context-mcp (managed)" not in updated
+    blob = _quiet(capsys)
+    assert "context_mcp_off" in blob
+    assert "refuse:" not in blob
+    assert "unsafe_toolset" not in blob
+    assert "terminal" not in blob
+    assert _PARSE_SKIP not in blob
+    _assert_no_secrets(blob)
 
 
 @pytest.mark.parametrize("item", ["skills", "terminal"])
@@ -2308,7 +2334,7 @@ def test_r6_unsafe_child_spellings_refuse(
 @pytest.mark.parametrize("ending", ["lf", "crlf", "bom"])
 @pytest.mark.parametrize("flag", ["unset", "0"])
 @pytest.mark.parametrize("use_yaml", [True, False])
-def test_r6_toolset_item_beside_note_follows_plain_toolset(
+def test_r6_toolset_item_beside_note_stays(
     item: str,
     note_name: str,
     extra: str,
@@ -2319,11 +2345,7 @@ def test_r6_toolset_item_beside_note_follows_plain_toolset(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A note must not change the plain-toolset result from 02f34ce.
-
-    ``- skills`` is removed with the markers. ``- terminal`` refuses and the
-    file stays put. The note is outside the managed region, under api_server.
-    """
+    """``- skills`` and ``- terminal`` outside the markers stay. The note stays too."""
     del note_name
     mod = _load()
     _without_yaml(mod, monkeypatch, use_yaml)
@@ -2331,24 +2353,19 @@ def test_r6_toolset_item_beside_note_follows_plain_toolset(
     raw = _as_config_bytes(_with_api_item(item) + extra, ending)
     path = tmp_path / "config.yaml"
     path.write_bytes(raw)
-    status = mod.process_path(path, write=True, template=TEMPLATE)
-    blob = _quiet(capsys)
-    if item == "terminal":
-        assert status == 1
-        _refuse_unchanged(path, raw, blob, "unsafe_toolset:api_server")
-        assert "explicit_key_unsupported" not in blob
-        assert "quoted_key_unsupported" not in blob
-        return
-    assert status == 0
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 0
     updated = path.read_bytes()
-    assert updated == _without_skill_items(_outside_managed(raw))
+    blob = _quiet(capsys)
+    assert updated == _outside_managed(raw)
+    assert f"    - {item}\n".encode() in updated or f"    - {item}\r\n".encode() in updated
     assert b"jarvise-context-mcp (managed)" not in updated
-    assert b"- skills" not in updated
     assert _extra_bytes(extra, ending) in updated
     assert (tmp_path / "config.yaml.bak-pre-context-mcp").read_bytes() == raw
-    assert "stripped skills from platform_toolsets" in blob
+    assert "stripped skills from platform_toolsets" not in blob
     assert "context_mcp_off" in blob
     assert "refuse:" not in blob
+    assert "unsafe_toolset" not in blob
+    assert item not in blob
     assert _PARSE_SKIP not in blob
     assert "mcp_\\u0073ervers" not in blob
     _assert_no_secrets(blob)
@@ -2368,7 +2385,7 @@ def test_r6_exact_root_mcp_is_not_masked(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A quoted root spelling must not hide an extra exact ``mcp_servers:`` block."""
+    """An extra exact ``mcp_servers:`` block stays, quoted root or not. Markers go."""
     del order_name
     mod = _load()
     _without_yaml(mod, monkeypatch, use_yaml)
@@ -2376,8 +2393,18 @@ def test_r6_exact_root_mcp_is_not_masked(
     raw = _as_config_bytes(_template_text() + extra, ending)
     path = tmp_path / "config.yaml"
     path.write_bytes(raw)
-    assert mod.process_path(path, write=True, template=TEMPLATE) == 1
-    _refuse_unchanged(path, raw, _quiet(capsys), "mcp_servers_invalid")
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 0
+    updated = path.read_bytes()
+    blob = _quiet(capsys)
+    assert updated == _outside_managed(raw)
+    assert _extra_bytes(extra, ending) in updated
+    assert b"jarvise-context-mcp (managed)" not in updated
+    assert "mcp_servers_invalid" not in blob
+    assert "refuse:" not in blob
+    assert "context_mcp_off" in blob
+    assert "https://example.invalid" not in blob
+    assert _PARSE_SKIP not in blob
+    _assert_no_secrets(blob)
 
 
 @pytest.mark.parametrize(("scalar_name", "extra"), _R6_SCALARS)
@@ -2461,7 +2488,7 @@ def _scalar_hiding_a_marker(intro: str) -> str:
 @pytest.mark.parametrize("intro", ["!!str", "&memo"])
 @pytest.mark.parametrize("flag", ["unset", "0"])
 @pytest.mark.parametrize("use_yaml", [True, False])
-def test_r6_marker_inside_unknown_scalar_stays_closed(
+def test_flag_off_column0_marker_inside_a_scalar_counts(
     intro: str,
     flag: str,
     use_yaml: bool,
@@ -2469,15 +2496,25 @@ def test_r6_marker_inside_unknown_scalar_stays_closed(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A column-zero marker inside an untracked scalar is not removed."""
+    """A column-zero marker line inside a scalar is still a marker.
+
+    These lines duplicate the template's mcp_servers pair, so the set is
+    malformed. The file stays byte-identical and the process exits 0.
+    """
     mod = _load()
     _without_yaml(mod, monkeypatch, use_yaml)
     _set_context_mcp_flag(monkeypatch, flag)
     raw = _scalar_hiding_a_marker(intro).encode("utf-8")
     path = tmp_path / "config.yaml"
     path.write_bytes(raw)
-    assert mod.process_path(path, write=True, template=TEMPLATE) == 1
-    _refuse_unchanged(path, raw, _quiet(capsys), "ambiguous_scalar")
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 0
+    assert path.read_bytes() == raw
+    blob = _quiet(capsys)
+    assert _PARSE_SKIP in blob
+    assert "ambiguous_scalar" not in blob
+    assert "refuse:" not in blob
+    assert "context_mcp_off" not in blob
+    _assert_no_secrets(blob)
 
 
 @pytest.mark.parametrize(
@@ -2590,4 +2627,345 @@ def test_r6_flag_on_keeps_todays_result(
     assert "terminal" not in blob
     assert "https://example.invalid" not in blob
     assert "mcp_\\u0073ervers" not in blob
+    _assert_no_secrets(blob)
+
+
+_FAKE_PLATFORM_SCALAR = 'notes: "\nplatform_toolsets: example text\n  "\n'
+_R7_PLATFORM_OVERRIDES = (
+    ("quoted-platform", '"platform_toolsets":\n  api_server: [web, terminal]\n  cli: [web]\n'),
+    ("single-platform", "'platform_toolsets':\n  api_server: [web, terminal]\n  cli: [web]\n"),
+    (
+        "escaped-platform",
+        '"platform_\\u0074oolsets":\n  api_server: [web, terminal]\n  cli: [web]\n',
+    ),
+    (
+        "explicit-platform",
+        "? platform_toolsets\n: {api_server: [web, terminal], cli: [web]}\n",
+    ),
+)
+_ROUND7_ENDINGS = ("lf", "crlf", "bom", "mixed")
+
+
+def _encode_variant(text: str, ending: str) -> bytes:
+    if ending == "mixed":
+        crlf_at = set(range(0, len(text.splitlines()), 2))
+        return _with_line_endings(text, crlf_at)
+    return _as_config_bytes(text, ending)
+
+
+def _before_platform_mapping(extra: str) -> str:
+    body = _template_text()
+    needle = "platform_toolsets:\n"
+    if needle not in body:
+        raise AssertionError(needle)
+    return body.replace(needle, extra + needle, 1)
+
+
+def _forbid_owner_parse(mod: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flag-off must not call the owner-YAML parsers."""
+
+    def _boom(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("flag-off parsed owner content")
+
+    for name in (
+        "strip_and_validate",
+        "_structural_strip_and_validate",
+        "_structural_strip_and_validate_nocheck",
+        "_parse_regions",
+        "_scalar_content_indexes",
+        "_validate_mcp_servers",
+        "_scan_mcp",
+        "_yaml_strip_and_validate",
+    ):
+        monkeypatch.setattr(mod, name, _boom)
+    yaml_mod = getattr(mod, "yaml", None)
+    if yaml_mod is not None:
+        monkeypatch.setattr(yaml_mod, "safe_load", _boom)
+
+
+def _round7_strip_cases() -> list[tuple[str, str]]:
+    text = _template_text()
+    cases: list[tuple[str, str]] = []
+    for name, extra in _R5B_NOTES:
+        cases.append((f"r5b-before-{name}", extra + text))
+        cases.append((f"r5b-between-{name}", _after_managed_close("api_server", extra, text)))
+        cases.append((f"r5b-after-{name}", text + extra))
+    for spelling, extra, _structural, _yaml_code in _R6_SPELLINGS:
+        cases.append((f"r6-child-{spelling}", _after_managed_close("api_server", extra, text)))
+    for item in ("skills", "terminal"):
+        cases.append((f"r7-item-{item}", _with_api_item(item)))
+    cases.append(("r6-exact", text + _R6_EXACT_MCP))
+    for name, extra in _R6_MCP_ORDERS:
+        cases.append((f"r6-mcp-{name}", text + extra))
+    for name, extra in _R6_SCALARS:
+        cases.append((f"scalar-before-{name}", extra + text))
+        cases.append((f"scalar-between-{name}", _after_managed_close("cli", extra, text)))
+        cases.append((f"scalar-after-{name}", text + extra))
+    cases.append(("fake-platform-before", _before_platform_mapping(_FAKE_PLATFORM_SCALAR)))
+    cases.append(("fake-platform-after", text + _FAKE_PLATFORM_SCALAR))
+    for name, extra in _R7_PLATFORM_OVERRIDES:
+        cases.append((f"override-{name}", text + extra))
+    return cases
+
+
+def _round7_unchanged_cases() -> list[tuple[str, str]]:
+    platform = _platform()
+    open_api = "# >>> jarvise-context-mcp (managed) api_server >>>\n"
+    close_api = "# <<< jarvise-context-mcp (managed) api_server <<<\n"
+    open_cli = "# >>> jarvise-context-mcp (managed) cli >>>\n"
+    close_cli = "# <<< jarvise-context-mcp (managed) cli <<<\n"
+    return [
+        ("no-markers", platform),
+        ("open-without-close", open_api + platform),
+        ("close-without-open", close_api + platform),
+        ("nested", open_api + open_cli + close_cli + close_api + platform),
+        ("wrong-slot", open_api + close_cli + platform),
+        (
+            "duplicate-open",
+            open_api + "    - a\n" + close_api + open_api + "    - b\n" + close_api + platform,
+        ),
+        ("scalar-hides-marker", _scalar_hiding_a_marker("!!str")),
+        ("scalar-hides-marker-anchor", _scalar_hiding_a_marker("&memo")),
+    ]
+
+
+_ROUND7_STRIP_CASES = _round7_strip_cases()
+_ROUND7_UNCHANGED_CASES = _round7_unchanged_cases()
+
+
+def _assert_owner_log_is_quiet(blob: str) -> None:
+    assert "terminal" not in blob
+    assert "skills" not in blob
+    assert "hello" not in blob
+    assert "example text" not in blob
+    assert "https://example.invalid" not in blob
+    assert "mcp_\\u0073ervers" not in blob
+    assert "platform_\\u0074oolsets" not in blob
+    _assert_no_secrets(blob)
+
+
+@pytest.mark.parametrize(
+    ("case_name", "text"),
+    _ROUND7_STRIP_CASES,
+    ids=[item[0] for item in _ROUND7_STRIP_CASES],
+)
+@pytest.mark.parametrize("ending", _ROUND7_ENDINGS)
+@pytest.mark.parametrize("flag", ["unset", "0"])
+@pytest.mark.parametrize("use_yaml", [True, False])
+def test_flag_off_strips_marker_regions_only(
+    case_name: str,
+    text: str,
+    ending: str,
+    flag: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Flag-off removes paired column-zero regions and leaves every other byte."""
+    del case_name
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    _set_context_mcp_flag(monkeypatch, flag)
+    _forbid_owner_parse(mod, monkeypatch)
+    raw = _encode_variant(text, ending)
+    path = tmp_path / "config.yaml"
+    path.write_bytes(raw)
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 0
+    updated = path.read_bytes()
+    assert updated == _outside_managed(raw)
+    assert updated != raw
+    assert b"jarvise-context-mcp (managed)" not in updated
+    assert (tmp_path / "config.yaml.bak-pre-context-mcp").read_bytes() == raw
+    if ending == "crlf":
+        _assert_crlf(updated)
+    if ending == "bom":
+        assert updated.startswith("\ufeff".encode())
+    if ending == "mixed":
+        assert b"\r\n" in updated
+        assert b"\n" in updated.replace(b"\r\n", b"")
+    blob = _quiet(capsys)
+    assert "context_mcp_off" in blob
+    assert "refuse:" not in blob
+    assert _PARSE_SKIP not in blob
+    _assert_owner_log_is_quiet(blob)
+
+
+@pytest.mark.parametrize(
+    ("case_name", "text"),
+    _ROUND7_UNCHANGED_CASES,
+    ids=[item[0] for item in _ROUND7_UNCHANGED_CASES],
+)
+@pytest.mark.parametrize("ending", _ROUND7_ENDINGS)
+@pytest.mark.parametrize("flag", ["unset", "0"])
+@pytest.mark.parametrize("use_yaml", [True, False])
+@pytest.mark.parametrize("write", [True, False])
+def test_flag_off_absent_or_malformed_markers_skip(
+    case_name: str,
+    text: str,
+    ending: str,
+    flag: str,
+    use_yaml: bool,
+    write: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """No markers, or markers that do not pair, leave the file unchanged at exit 0."""
+    del case_name
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    _set_context_mcp_flag(monkeypatch, flag)
+    _forbid_owner_parse(mod, monkeypatch)
+    raw = _encode_variant(text, ending)
+    path = tmp_path / "config.yaml"
+    path.write_bytes(raw)
+    assert mod.process_path(path, write=write, template=TEMPLATE) == 0
+    assert path.read_bytes() == raw
+    assert not (tmp_path / "config.yaml.bak-pre-context-mcp").exists()
+    blob = _quiet(capsys)
+    assert _PARSE_SKIP in blob
+    assert "refuse:" not in blob
+    assert "context_mcp_off" not in blob
+    _assert_owner_log_is_quiet(blob)
+
+
+@pytest.mark.parametrize("ending", _ROUND7_ENDINGS)
+@pytest.mark.parametrize("flag", ["unset", "0"])
+@pytest.mark.parametrize("use_yaml", [True, False])
+def test_flag_off_check_does_not_validate(
+    ending: str,
+    flag: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``--check`` with the flag off does not parse owner content and does not write."""
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    _set_context_mcp_flag(monkeypatch, flag)
+    _forbid_owner_parse(mod, monkeypatch)
+    bodies = (
+        _after_managed_close("api_server", '  "api_server": [web, terminal]\n'),
+        _with_api_item("terminal") + _R5B_NOTES[0][1],
+        _template_text() + _R6_EXACT_MCP,
+        _template_text() + _R6_SCALARS[0][1],
+        _platform() + "platform_toolsets:\n  api_server: [web, terminal]\n  cli: [web]\n",
+    )
+    for index, text in enumerate(bodies):
+        raw = _encode_variant(text, ending)
+        path = tmp_path / f"{index}.yaml"
+        path.write_bytes(raw)
+        assert mod.process_path(path, write=False, template=TEMPLATE) == 0
+        assert path.read_bytes() == raw
+        blob = _quiet(capsys)
+        assert "refuse:" not in blob
+        assert "context_mcp_off" not in blob
+        assert "unsafe_toolset" not in blob
+        _assert_owner_log_is_quiet(blob)
+        if b"jarvise-context-mcp (managed)" in raw:
+            assert _PARSE_SKIP not in blob
+        else:
+            assert _PARSE_SKIP in blob
+
+
+@pytest.mark.parametrize("boom", [ValueError("config_changed"), OSError("disk")])
+@pytest.mark.parametrize("flag", ["unset", "0"])
+@pytest.mark.parametrize("use_yaml", [True, False])
+@pytest.mark.parametrize("ending", ["lf", "crlf", "bom", "mixed"])
+def test_flag_off_failed_commit_with_owner_toolset(
+    boom: Exception,
+    flag: str,
+    use_yaml: bool,
+    ending: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A failed commit is rollback_uncommitted even when an unsafe child is present."""
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    _set_context_mcp_flag(monkeypatch, flag)
+    _forbid_owner_parse(mod, monkeypatch)
+
+    def _fail(*_args: object, **_kwargs: object) -> None:
+        raise boom
+
+    monkeypatch.setattr(mod, "_commit_config", _fail)
+    text = _after_managed_close("api_server", '  "api_server": [web, terminal]\n')
+    raw = _encode_variant(text, ending)
+    path = tmp_path / "config.yaml"
+    path.write_bytes(raw)
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 1
+    assert path.read_bytes() == raw
+    assert not (tmp_path / "config.yaml.bak-pre-context-mcp").exists()
+    blob = _quiet(capsys)
+    assert "rollback_uncommitted" in blob
+    assert "unsafe_toolset" not in blob
+    assert "skip:" not in blob
+    _assert_owner_log_is_quiet(blob)
+
+
+_FLAG_ON_ROUND7 = (
+    ("scalar-before", "tag_unsupported"),
+    ("scalar-between", "ambiguous_scalar"),
+    ("fake-before", "duplicate_platform_toolsets"),
+    ("fake-after", "duplicate_platform_toolsets"),
+    ("override-quoted", "quoted_key_unsupported"),
+    ("override-explicit", "explicit_key_unsupported"),
+    ("nested-before", "explicit_key_unsupported"),
+    ("child-after", "quoted_key_unsupported"),
+)
+
+
+def _flag_on_round7_text(case_name: str) -> str:
+    text = _template_text()
+    tagged = _R6_SCALARS[0][1]
+    anchored = _R6_SCALARS[1][1]
+    if case_name == "scalar-before":
+        return tagged + text
+    if case_name == "scalar-between":
+        return _after_managed_close("cli", anchored, text)
+    if case_name == "fake-before":
+        return _before_platform_mapping(_FAKE_PLATFORM_SCALAR)
+    if case_name == "fake-after":
+        return text + _FAKE_PLATFORM_SCALAR
+    if case_name == "override-quoted":
+        return text + _R7_PLATFORM_OVERRIDES[0][1]
+    if case_name == "override-explicit":
+        return text + _R7_PLATFORM_OVERRIDES[3][1]
+    if case_name == "nested-before":
+        return _R5B_NOTES[0][1] + text
+    if case_name == "child-after":
+        return _after_managed_close("api_server", _R6_SPELLINGS[2][1], text)
+    raise AssertionError(case_name)
+
+
+@pytest.mark.parametrize(("case_name", "fragment"), _FLAG_ON_ROUND7)
+@pytest.mark.parametrize("use_yaml", [True, False])
+def test_flag_on_round7_inputs_stay_refused(
+    case_name: str,
+    fragment: str,
+    use_yaml: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Flag-on keeps today's refusal for a handful of the round-7 inputs."""
+    mod = _load()
+    _without_yaml(mod, monkeypatch, use_yaml)
+    _set_context_mcp_flag(monkeypatch, "1")
+    text = _flag_on_round7_text(case_name)
+    raw = text.encode("utf-8")
+    path = tmp_path / "config.yaml"
+    path.write_bytes(raw)
+    assert mod.process_path(path, write=True, template=TEMPLATE) == 1
+    assert path.read_bytes() == raw
+    blob = _quiet(capsys)
+    assert f"refuse: {fragment}" in blob
+    assert "context_mcp_off" not in blob
+    assert _PARSE_SKIP not in blob
+    assert "terminal" not in blob
+    assert "example text" not in blob
     _assert_no_secrets(blob)
