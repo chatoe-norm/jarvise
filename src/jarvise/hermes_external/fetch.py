@@ -8,7 +8,6 @@ reason code, and stored rows never contain the URL.
 
 from __future__ import annotations
 
-import atexit
 import ipaddress
 import json
 import logging
@@ -19,7 +18,6 @@ import ssl
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
-from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -49,10 +47,9 @@ logger = logging.getLogger(__name__)
 
 _DNS_THREAD_PREFIX = "hermes-external-dns"
 _dns_guard = threading.Lock()
-_dns_patch_lock = threading.Lock()
-_dns_pool: ThreadPoolExecutor | None = None
 _dns_slots: threading.Semaphore | None = None
 _dns_workers = 0
+_dns_seq = 0
 
 _HOST_COINGECKO = "coingecko"
 _HOST_FRED = "fred"
@@ -312,61 +309,31 @@ def _ip_literal(host: str) -> bool:
     return True
 
 
-class _DnsThread(threading.Thread):
-    """Daemon worker so a stuck resolver cannot hold process shutdown."""
+def _dns_slots_for(workers: int) -> threading.Semaphore:
+    """Admission cap. A changed worker count replaces the semaphore and does not wait.
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        name = kwargs.get("name")
-        if isinstance(name, str) and name.startswith(_DNS_THREAD_PREFIX):
-            kwargs["daemon"] = True
-        super().__init__(*args, **kwargs)
-
-
-def _submit_dns(pool: ThreadPoolExecutor, work: Callable[[], None]) -> Future[None]:
-    """Start pool threads as daemons. The patch is held only around ``submit``."""
-    with _dns_patch_lock:
-        previous = threading.Thread
-        threading.Thread = _DnsThread  # type: ignore[misc]
-        try:
-            return pool.submit(work)
-        finally:
-            threading.Thread = previous  # type: ignore[misc]
-
-
-def _dns_resources(workers: int) -> tuple[ThreadPoolExecutor, threading.Semaphore]:
-    """Lazy pool. A changed worker cap replaces the pool and does not wait."""
-    global _dns_pool, _dns_slots, _dns_workers
+    Lookups already running keep the previous semaphore and release that one
+    when they finish.
+    """
+    global _dns_slots, _dns_workers
     with _dns_guard:
-        if _dns_pool is None or _dns_slots is None or _dns_workers != workers:
-            previous = _dns_pool
-            _dns_pool = ThreadPoolExecutor(
-                max_workers=workers,
-                thread_name_prefix=_DNS_THREAD_PREFIX,
-            )
-            _dns_slots = threading.Semaphore(workers)
+        slots = _dns_slots
+        if slots is None or _dns_workers != workers:
+            slots = threading.Semaphore(workers)
+            _dns_slots = slots
             _dns_workers = workers
-            if previous is not None:
-                previous.shutdown(wait=False, cancel_futures=True)
-        return _dns_pool, _dns_slots
+        return slots
 
 
-def _shutdown_dns_pool() -> None:
-    """Bounded shutdown: cancel queued lookups and do not wait for a stuck resolver."""
-    global _dns_pool, _dns_slots, _dns_workers
+def _dns_thread_name() -> str:
+    global _dns_seq
     with _dns_guard:
-        pool = _dns_pool
-        _dns_pool = None
-        _dns_slots = None
-        _dns_workers = 0
-    if pool is not None:
-        pool.shutdown(wait=False, cancel_futures=True)
-
-
-atexit.register(_shutdown_dns_pool)
+        _dns_seq += 1
+        return f"{_DNS_THREAD_PREFIX}-{_dns_seq}"
 
 
 def _resolve(host: str, port: int, budget: _Budget) -> list[str]:
-    """Resolve ``host`` on the bounded pool and return every allowed address.
+    """Resolve ``host`` on a bounded daemon worker and return every allowed address.
 
     Admission fails immediately when every worker is already busy. Each
     ``getaddrinfo`` result is checked with the Hermes blocked-address rule.
@@ -376,37 +343,34 @@ def _resolve(host: str, port: int, budget: _Budget) -> list[str]:
     if budget.expired or remaining <= 0:
         budget.expired = True
         raise _DeadlineExceeded
-    workers = load_external_settings().dns_max_workers
-    _pool, slots = _dns_resources(workers)
+    slots = _dns_slots_for(load_external_settings().dns_max_workers)
     if not slots.acquire(blocking=False):
         budget.expired = True
         raise _DeadlineExceeded
     holder: dict[str, object] = {}
+    done = threading.Event()
 
     def work() -> None:
         try:
             holder["result"] = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        except OSError as exc:
+        except Exception as exc:
             holder["error"] = exc
         finally:
             slots.release()
+            done.set()
 
+    thread = threading.Thread(target=work, name=_dns_thread_name(), daemon=True)
     try:
-        future = _submit_dns(_pool, work)
+        thread.start()
     except Exception:
         slots.release()
         raise
     wait = min(budget.per_phase_s, budget.remaining())
-    if wait <= 0:
+    if wait <= 0 or not done.wait(timeout=wait):
         budget.expired = True
         raise _DeadlineExceeded
-    try:
-        future.result(timeout=wait)
-    except TimeoutError:
-        budget.expired = True
-        raise _DeadlineExceeded from None
     error = holder.get("error")
-    if isinstance(error, OSError):
+    if isinstance(error, Exception):
         raise error
     addresses = _allowed_addresses(holder.get("result"))
     if not addresses:

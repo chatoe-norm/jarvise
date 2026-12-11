@@ -13,6 +13,8 @@ import os
 import socket
 import sqlite3
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1768,13 +1770,38 @@ def _addrinfo(addresses: list[tuple[int, str]]) -> list[tuple[object, ...]]:
     return rows
 
 
+def _abandon_dns_slots() -> None:
+    """Drop the admission semaphore without joining a stuck resolver."""
+    with fetch_mod._dns_guard:
+        fetch_mod._dns_slots = None
+        fetch_mod._dns_workers = 0
+
+
+def _dns_workers_started(previous: set[threading.Thread]) -> list[threading.Thread]:
+    return [
+        thread
+        for thread in threading.enumerate()
+        if thread.name.startswith(fetch_mod._DNS_THREAD_PREFIX) and thread not in previous
+    ]
+
+
 def test_dns_pool_stays_bounded_and_fails_fast(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_DNS_MAX_WORKERS", "4")
     monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_HTTP_DEADLINE_S", "1")
     monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_HTTP_TIMEOUT_S", "30")
     monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_DEADLINE_EPSILON_S", "0.05")
     monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_WATCHDOG_POLL_S", "0.05")
-    fetch_mod._shutdown_dns_pool()
+    _abandon_dns_slots()
+    held = fetch_mod._dns_slots_for(4)
+    assert fetch_mod._dns_slots_for(4) is held
+    assert held.acquire(blocking=False)
+    replacement = fetch_mod._dns_slots_for(2)
+    assert replacement is not held
+    held.release()
+    assert replacement.acquire(blocking=False)
+    before = {
+        thread for thread in threading.enumerate() if thread.name.startswith(fetch_mod._DNS_THREAD_PREFIX)
+    }
     gate = threading.Event()
 
     def blocked(*_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
@@ -1783,32 +1810,103 @@ def test_dns_pool_stays_bounded_and_fails_fast(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(socket, "getaddrinfo", blocked)
     durations: list[float] = []
+    owned: list[threading.Thread] = []
     try:
-        for _ in range(5):
+        for index in range(5):
             started = time.monotonic()
             result = _get_json("http://held.example/observations", host="fred")
             durations.append(time.monotonic() - started)
             assert result.status == "error"
             assert result.reason == "deadline"
-            pool = fetch_mod._dns_pool
-            assert pool is not None
-            assert len(pool._threads) <= 4
-            assert all(thread.daemon for thread in pool._threads)
+            owned = _dns_workers_started(before)
+            assert len(owned) == min(index + 1, 4)
+            assert all(thread.daemon for thread in owned)
         assert min(durations[:4]) > 0.5
         assert max(durations[:4]) < 1.5
         assert durations[4] < 0.3
-        shutdown_started = time.monotonic()
-        fetch_mod._shutdown_dns_pool()
-        assert time.monotonic() - shutdown_started < 0.5
+        teardown_started = time.monotonic()
+        _abandon_dns_slots()
+        assert time.monotonic() - teardown_started < 0.5
+        assert all(thread.is_alive() for thread in owned)
     finally:
         gate.set()
-        fetch_mod._shutdown_dns_pool()
+        for thread in owned:
+            thread.join(timeout=0.5)
+        _abandon_dns_slots()
+    assert not any(thread.is_alive() for thread in owned)
+
+
+# 1s resolver deadline, plus import and the time allowed for process exit.
+_HELD_DNS_DEADLINE_S = 1.0
+_HELD_DNS_EXIT_S = 4.0
+_HELD_DNS_CHILD = """\
+import socket
+import threading
+import time
+
+from jarvise.hermes_external.fetch import _Budget, _DeadlineExceeded, _resolve
+
+
+def _block(*_args, **_kwargs):
+    threading.Event().wait()
+    return []
+
+
+socket.getaddrinfo = _block
+clock = time.monotonic
+budget = _Budget(clock() + {deadline}, clock, {deadline}, 0.05, 0.05)
+try:
+    _resolve("held.example", 80, budget)
+except _DeadlineExceeded:
+    print("deadline", flush=True)
+else:
+    raise SystemExit("resolver returned")
+"""
+
+
+def _dns_child_env() -> dict[str, str]:
+    markers = ("KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE")
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("BINANCE_", "TELEGRAM_"))
+        and not any(marker in key.upper() for marker in markers)
+    }
+    for key in list(env):
+        if key.startswith("JARVISE_"):
+            env.pop(key)
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (str(ROOT / "src"), env.get("PYTHONPATH", "")) if part
+    )
+    env["JARVISE_HERMES_EXTERNAL_DNS_MAX_WORKERS"] = "4"
+    return env
+
+
+def test_held_dns_resolver_lets_the_interpreter_exit() -> None:
+    """A getaddrinfo that never returns must still let the process finish."""
+    started = time.monotonic()
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-c", _HELD_DNS_CHILD.format(deadline=_HELD_DNS_DEADLINE_S)],
+            capture_output=True,
+            text=True,
+            env=_dns_child_env(),
+            cwd=ROOT,
+            timeout=_HELD_DNS_EXIT_S,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError(f"interpreter still alive after {_HELD_DNS_EXIT_S}s") from exc
+    elapsed = time.monotonic() - started
+    assert completed.returncode == 0, completed.stderr
+    assert "deadline" in completed.stdout
+    assert elapsed < _HELD_DNS_EXIT_S
 
 
 def test_resolve_falls_back_and_skips_blocked_addresses(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_HTTP_DEADLINE_S", "5")
     monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_HTTP_TIMEOUT_S", "5")
-    fetch_mod._shutdown_dns_pool()
+    _abandon_dns_slots()
 
     def mixed(*_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
         return _addrinfo(
@@ -1853,7 +1951,7 @@ def test_slow_addresses_share_one_deadline(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_HTTP_TIMEOUT_S", "30")
     monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_DEADLINE_EPSILON_S", "0.05")
     monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_WATCHDOG_POLL_S", "0.05")
-    fetch_mod._shutdown_dns_pool()
+    _abandon_dns_slots()
     public = ["1.1.1.1", "8.8.8.8", "9.9.9.9", "1.0.0.1"]
 
     def many(*_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
