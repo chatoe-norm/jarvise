@@ -61,7 +61,9 @@ _UNCHANGED = (
 # this blob. Jobs env hash is unchanged.
 # Re-pinned when hermes NO_PROXY and no_proxy became exactly jarvise-context-mcp
 # so context-MCP calls skip hermes-egress. No other host was added.
-_UNCHANGED_SHA = "c410cb68b878d63b33bb553f7ddc8e825404371be10f04c378b0c0096f9144c6"
+# Re-pinned when the HERMES_CONTEXT_MCP comment stopped saying flag 0 is web-only.
+# The flag value and the rest of the hermes service are unchanged.
+_UNCHANGED_SHA = "5b54f35724d34aa68da30912d4b2168d5986b98e6155b8f12f17ed85acbc2d0f"
 # web and worker environment blocks (including the PR #434 FX env on main). Jobs is allowed to grow for the reader.
 # Jobs environment block on main 2da7575 (PR #441 base), without the reader lines this branch adds.
 _JOBS_BASE_ENV_SHA = "ef42af80c2309161c418cda62edd2a9a2f42a6ce351fda0794b9b671eeb855ad"

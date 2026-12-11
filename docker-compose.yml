@@ -710,7 +710,9 @@ services:
       - HERMES_MODEL=${HERMES_MODEL:-}
       # Bearer for mcp_servers.jarvise-context. The config value is ${JARVISE_CONTEXT_MCP_TOKEN}.
       - JARVISE_CONTEXT_MCP_TOKEN=${JARVISE_CONTEXT_MCP_TOKEN:-}
-      # 1 refreshes the managed context-MCP blocks. 0 removes them (web-only).
+      # 1 refreshes the managed context-MCP blocks. 0 removes those blocks and
+      # leaves the owner's other config untouched and unvalidated
+      # (see docs/ops/hermes-stage-a.md).
       - HERMES_CONTEXT_MCP=${HERMES_CONTEXT_MCP:-0}
       - HERMES_HOME=/opt/data
       # Dashboard s6 slot. Default off here so a profile start without the prod
