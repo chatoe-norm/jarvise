@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import sqlite3
@@ -11,7 +12,6 @@ from pathlib import Path
 from typing import Any
 
 from jarvise_context_mcp.constants import (
-    STALE_AFTER_MS,
     ALLOWED_TIMEFRAMES,
     DERIVATIVES_STALE_AFTER_MS,
     DIGEST_STALE_AFTER_MS,
@@ -29,6 +29,7 @@ from jarvise_context_mcp.constants import (
     SAFETY_MAX_SPREAD_BPS,
     SAFETY_MIN_DEPTH_USD,
     SCHEMA_VERSION,
+    STALE_AFTER_MS,
 )
 from jarvise_context_mcp.guard import fit_budget, page
 from jarvise_context_mcp.snapshot_store import SnapshotStore, ms_iso, now_ms
@@ -37,6 +38,8 @@ _SYMBOL = re.compile(r"^[A-Z0-9]{2,20}$")
 _ITEM = re.compile(r"^\s*\d+\.\s+\*\*(.+?)\*\*\s+[—-]\s+(\d{4}-\d{2}-\d{2})\s*$")
 _URL = re.compile(r"^\s*(https?://\S+)\s*$")
 _QUOTE_SUFFIXES = ("USDT", "USD", "BUSD", "USDC")
+# Distinct from an explicit None, which means the snapshot clock could not be read.
+_CLOCK_OMITTED: Any = object()
 
 
 def _base_coin(symbol: str) -> str:
@@ -77,19 +80,25 @@ class ContextTools:
         error: str | None = None,
         next_cursor: str | None = None,
         extra: dict[str, Any] | None = None,
-        snapshot_ts_ms: int | None = None,
-        snapshot_stale: bool | None = None,
+        snapshot_ts_ms: int | None | object = _CLOCK_OMITTED,
+        snapshot_stale: bool | None | object = _CLOCK_OMITTED,
     ) -> dict[str, Any]:
-        stamp = snapshot_ts_ms if snapshot_ts_ms is not None else self.store.snapshot_ts_ms()
-        if snapshot_stale is None:
-            if stale is not None:
-                envelope_stale = stale
-            elif stamp is None:
-                envelope_stale = True
-            else:
-                envelope_stale = now_ms() - stamp > STALE_AFTER_MS
+        # Omitted: this result did not read a snapshot, so the store clock is the one.
+        # Explicit None: the connection was read and its metadata was unavailable.
+        if snapshot_ts_ms is _CLOCK_OMITTED:
+            stamp = self.store.snapshot_ts_ms()
+            clock_known = False
         else:
-            envelope_stale = snapshot_stale if stale is None else stale
+            stamp = snapshot_ts_ms if isinstance(snapshot_ts_ms, int) else None
+            clock_known = True
+        if snapshot_stale is _CLOCK_OMITTED:
+            clock_stale = True if stamp is None else now_ms() - stamp > STALE_AFTER_MS
+        else:
+            clock_stale = bool(snapshot_stale)
+        if clock_known:
+            envelope_stale = clock_stale if stale is None else bool(stale) or clock_stale
+        else:
+            envelope_stale = clock_stale if stale is None else stale
         payload: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "tool": tool,
@@ -118,10 +127,34 @@ class ContextTools:
             stale=True,
             ok=False,
             error="snapshot_missing",
+            snapshot_ts_ms=None,
+            snapshot_stale=True,
         )
 
-    def _reject(self, tool: str, error: str) -> dict[str, Any]:
-        return self._envelope(tool, rows=[], source="context.db", as_of=None, ok=False, error=error)
+    def _reject(
+        self,
+        tool: str,
+        error: str,
+        *,
+        snapshot_ts_ms: int | None | object = _CLOCK_OMITTED,
+        snapshot_stale: bool | None | object = _CLOCK_OMITTED,
+    ) -> dict[str, Any]:
+        return self._envelope(
+            tool,
+            rows=[],
+            source="context.db",
+            as_of=None,
+            ok=False,
+            error=error,
+            snapshot_ts_ms=snapshot_ts_ms,
+            snapshot_stale=snapshot_stale,
+        )
+
+    def _source_stale(self, as_of_ms: int | None, threshold_ms: int) -> bool:
+        """Age of a row clock. The snapshot clock is combined in ``_envelope``."""
+        if as_of_ms is None:
+            return False
+        return now_ms() - as_of_ms > threshold_ms
 
     def _stale_for(self, as_of_ms: int | None, threshold_ms: int | None) -> bool:
         """Snapshot age, or the row's own as_of when that clock is present."""
@@ -168,7 +201,9 @@ class ContextTools:
             try:
                 window, nxt = page([{"symbol": symbol} for symbol in symbols], cursor)
             except ValueError:
-                return self._reject("universe_active", "bad_cursor")
+                return self._reject(
+                    "universe_active", "bad_cursor", snapshot_ts_ms=stamp, snapshot_stale=snap_stale
+                )
             try:
                 meta_row = conn.execute("SELECT key, value FROM context_meta").fetchall()
             except sqlite3.Error:
@@ -201,7 +236,9 @@ class ContextTools:
         stamp, snap_stale = self._snapshot_clock(conn)
         snap = stamp or 0
         if symbol not in self._active_symbols(conn, snap):
-            return self._reject("market_snapshot", "symbol_rejected")
+            return self._reject(
+                "market_snapshot", "symbol_rejected", snapshot_ts_ms=stamp, snapshot_stale=snap_stale
+            )
         try:
             candle = conn.execute(
                 """
@@ -233,6 +270,8 @@ class ContextTools:
                 source="market_technicals",
                 as_of=None,
                 ok=True,
+                snapshot_ts_ms=stamp,
+                snapshot_stale=snap_stale,
             )
         open_ms = int(candle["timestamp"]) if candle is not None else None
         close_ms = open_ms + INTERVAL_MS[tf] if open_ms is not None else None
@@ -261,7 +300,7 @@ class ContextTools:
             rows=[row],
             source="market_technicals",
             as_of=ms_iso(close_ms),
-            stale=self._stale_for(close_ms, MARKET_STALE_MULTIPLIER * INTERVAL_MS[tf]),
+            stale=self._source_stale(close_ms, MARKET_STALE_MULTIPLIER * INTERVAL_MS[tf]),
             snapshot_ts_ms=stamp,
             snapshot_stale=snap_stale,
         )
@@ -281,7 +320,12 @@ class ContextTools:
         try:
             symbols = self._active_symbols(conn, snap)
         except sqlite3.Error:
-            return self._reject("market_safety_state", "snapshot_unreadable")
+            return self._reject(
+                "market_safety_state",
+                "snapshot_unreadable",
+                snapshot_ts_ms=stamp,
+                snapshot_stale=snap_stale,
+            )
         for symbol in symbols:
             try:
                 book = conn.execute(
@@ -315,7 +359,7 @@ class ContextTools:
                 bid = book["bid_depth_1pct_usd"]
                 ask = book["ask_depth_1pct_usd"]
                 flags["spread_bps"] = None if spread_bps is None else round(spread_bps, 2)
-                flags["book_age_min"] = round(age_min, 1)
+                flags["book_age_min"] = None if age_min is None else round(age_min, 1)
                 flags["spread_wide"] = spread_bps is not None and spread_bps > SAFETY_MAX_SPREAD_BPS
                 flags["book_thin"] = (
                     bid is None
@@ -329,7 +373,9 @@ class ContextTools:
         try:
             window, nxt = page(rows, cursor)
         except ValueError:
-            return self._reject("market_safety_state", "bad_cursor")
+            return self._reject(
+                "market_safety_state", "bad_cursor", snapshot_ts_ms=stamp, snapshot_stale=snap_stale
+            )
         return self._envelope(
             "market_safety_state",
             rows=window,
@@ -353,7 +399,9 @@ class ContextTools:
         stamp, snap_stale = self._snapshot_clock(conn)
         snap = stamp or 0
         if symbol not in self._active_symbols(conn, snap):
-            return self._reject("derivatives_context", "symbol_rejected")
+            return self._reject(
+                "derivatives_context", "symbol_rejected", snapshot_ts_ms=stamp, snapshot_stale=snap_stale
+            )
         base = _base_coin(symbol)
         try:
             row = conn.execute(
@@ -373,6 +421,8 @@ class ContextTools:
                 rows=[],
                 source="derivatives_analytics",
                 as_of=None,
+                snapshot_ts_ms=stamp,
+                snapshot_stale=snap_stale,
             )
         event_ms = int(row["timestamp"])
         age_min = (snap - event_ms) / 60_000
@@ -390,7 +440,7 @@ class ContextTools:
             ],
             source="derivatives_analytics",
             as_of=ms_iso(event_ms),
-            stale=self._stale_for(event_ms, DERIVATIVES_STALE_AFTER_MS),
+            stale=self._source_stale(event_ms, DERIVATIVES_STALE_AFTER_MS),
             snapshot_ts_ms=stamp,
             snapshot_stale=snap_stale,
         )
@@ -411,7 +461,14 @@ class ContextTools:
             """
         ).fetchone()
         if row is None:
-            return self._envelope("macro_context", rows=[], source="macro_onchain_sentiment", as_of=None)
+            return self._envelope(
+                "macro_context",
+                rows=[],
+                source="macro_onchain_sentiment",
+                as_of=None,
+                snapshot_ts_ms=stamp,
+                snapshot_stale=snap_stale,
+            )
         event_ms = int(row["timestamp"])
         return self._envelope(
             "macro_context",
@@ -424,7 +481,7 @@ class ContextTools:
             ],
             source="macro_onchain_sentiment",
             as_of=ms_iso(event_ms),
-            stale=self._stale_for(event_ms, MACRO_STALE_AFTER_MS),
+            stale=self._source_stale(event_ms, MACRO_STALE_AFTER_MS),
             snapshot_ts_ms=stamp,
             snapshot_stale=snap_stale,
         )
@@ -585,8 +642,13 @@ class ContextTools:
             next_cursor=nxt,
         )
 
-    def _digest_files(self) -> list[Path]:
-        """Newest regular ``*.md`` files only. Symlinks and other types are skipped."""
+    def _digest_files(self) -> list[tuple[Path, int]]:
+        """Newest regular ``*.md`` files in the Hermes publish directory.
+
+        That directory is ``data/hermes/digests`` (container path
+        ``/data/hermes/digests``), the same tree ``hermes-ingest`` writes.
+        Symlinks and other non-regular files are skipped.
+        """
         if not self.digest_dir.is_dir():
             return []
         ranked: list[tuple[int, str, Path]] = []
@@ -605,12 +667,12 @@ class ContextTools:
                 continue
             ranked.append((info.st_mtime_ns, path.name, path))
         ranked.sort(reverse=True)
-        return [path for _mtime, _name, path in ranked[:MAX_DIGEST_FILES]]
+        return [(path, mtime_ns) for mtime_ns, _name, path in ranked[:MAX_DIGEST_FILES]]
 
     def _digest_items(self) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
-        for path in self._digest_files():
-            date = _file_date(path)
+        for path, mtime_ns in self._digest_files():
+            date = _file_date(path.name, mtime_ns)
             try:
                 blob = _read_digest_bytes(path)
             except OSError:
@@ -656,16 +718,20 @@ def _read_digest_bytes(path: Path) -> bytes:
         flags |= os.O_NOFOLLOW
     fd = os.open(path, flags)
     try:
-        with os.fdopen(fd, "rb") as handle:
-            return handle.read(MAX_DIGEST_BYTES)
-    except Exception:
-        os.close(fd)
-        raise
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "digest_not_regular")
+        handle = os.fdopen(fd, "rb")
+        fd = -1
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    with handle:
+        return handle.read(MAX_DIGEST_BYTES)
 
 
-def _file_date(path: Path) -> str:
-    match = re.search(r"(\d{4}-\d{2}-\d{2})", path.name)
+def _file_date(name: str, mtime_ns: int) -> str:
+    match = re.search(r"(\d{4}-\d{2}-\d{2})", name)
     if match:
         return match.group(1)
-    stamp = datetime.fromtimestamp(path.stat().st_mtime, UTC)
+    stamp = datetime.fromtimestamp(mtime_ns / 1_000_000_000, UTC)
     return stamp.strftime("%Y-%m-%d")

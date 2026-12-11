@@ -716,6 +716,10 @@ services:
       - HERMES_MODEL=${HERMES_MODEL:-}
       # Bearer for mcp_servers.jarvise-context. The config value is ${JARVISE_CONTEXT_MCP_TOKEN}.
       - JARVISE_CONTEXT_MCP_TOKEN=${JARVISE_CONTEXT_MCP_TOKEN:-}
+      # 1 refreshes the managed context-MCP blocks. 0 removes those blocks and
+      # leaves the owner's other config untouched and unvalidated
+      # (see docs/ops/hermes-stage-a.md).
+      - HERMES_CONTEXT_MCP=${HERMES_CONTEXT_MCP:-0}
       - HERMES_HOME=/opt/data
       # Dashboard s6 slot. Default off here so a profile start without the prod
       # overlay does not open it. docker-compose.prod.yml defaults this to 1.
@@ -732,7 +736,9 @@ services:
       - HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS=${HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS:-43200}
       - HTTPS_PROXY=http://hermes-egress:8899
       - ALL_PROXY=http://hermes-egress:8899
-      - NO_PROXY=
+      # Context MCP is on hermes_tools. Bypass only that hostname so it does not go out hermes-egress.
+      - NO_PROXY=jarvise-context-mcp
+      - no_proxy=jarvise-context-mcp
       - HTTP_PROXY=
       # Hermes web_search backend (host key only; not shared with RAG jobs unless set).
       - FIRECRAWL_API_KEY=${JARVISE_FIRECRAWL_API_KEY:-}
@@ -742,7 +748,6 @@ services:
       - ./config/hermes/config.yaml.template:/opt/jarvise/hermes-config.yaml.template:ro
       - ./infra/docker/init-hermes-plugins.sh:/opt/jarvise/init-hermes-plugins.sh:ro
       - ./infra/docker/hermes_config_toolsets.py:/opt/jarvise/hermes_config_toolsets.py:ro
-      - ./infra/docker/hermes_context_mcp.py:/opt/jarvise/hermes_context_mcp.py:ro
       - ./infra/docker/hermes-entrypoint.sh:/opt/jarvise/hermes-entrypoint.sh:ro
     depends_on:
       hermes-egress:
@@ -920,9 +925,12 @@ services:
         max-file: "3"
     environment:
       - JARVISE_CONTEXT_MCP_TOKEN=${JARVISE_CONTEXT_MCP_TOKEN:-}
+      # Default publish path of hermes-ingest (JARVISE_HERMES_DIGEST_DIR).
+      - JARVISE_CONTEXT_DIGEST_DIR=/data/hermes/digests
     volumes:
       - ./data/hermes-context:/app/data/hermes-context:ro
-      - ./data/hermes/digests:/digests:ro
+      # Same host tree hermes-ingest writes. Read-only here.
+      - ./data/hermes/digests:/data/hermes/digests:ro
     healthcheck:
       test:
         [

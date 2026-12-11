@@ -1,9 +1,11 @@
 #!/bin/sh
 # Idempotent: restore vendored mcp-serve into HERMES_HOME and enable it.
 # Never clones GitHub. Installed tree hash vs read-only vendor decides re-copy (F5).
-# MCP probes and plugins enable run as uid hermes. Existing config.yaml is validated
+# MCP probes and plugins enable run as uid hermes. config.yaml is validated
 # structurally via hermes_config_toolsets.py — model/provider/credentials are never
-# overwritten when already valid.
+# overwritten when already valid. HERMES_CONTEXT_MCP=1 refreshes only the
+# marker-bounded context-MCP regions from the template. Any other value removes
+# those regions. Ambiguous files are left untouched.
 set -eu
 
 HERMES_HOME="${HERMES_HOME:-/opt/data}"
@@ -11,7 +13,7 @@ VENDOR="${HERMES_PLUGIN_VENDOR:-/opt/jarvise/hermes-plugins/mcp-serve}"
 TARGET="${HERMES_HOME}/plugins/mcp-serve"
 PIN_VENDOR="${VENDOR}/PIN"
 CONFIG_HELPER="${HERMES_CONFIG_HELPER:-/opt/jarvise/hermes_config_toolsets.py}"
-CONTEXT_MCP_HELPER="${HERMES_CONTEXT_MCP_HELPER:-/opt/jarvise/hermes_context_mcp.py}"
+CONFIG_TEMPLATE="${HERMES_CONFIG_TEMPLATE:-/opt/jarvise/hermes-config.yaml.template}"
 
 if [ ! -f "${PIN_VENDOR}" ]; then
   echo "[hermes-init] missing vendored PIN at ${PIN_VENDOR}" >&2
@@ -42,34 +44,14 @@ if [ "${NEED_COPY}" = 1 ]; then
   cp -a "${VENDOR}" "${TARGET}"
 fi
 
-if [ ! -f "${HERMES_HOME}/config.yaml" ]; then
-  if [ -f /opt/jarvise/hermes-config.yaml.template ]; then
-    cp /opt/jarvise/hermes-config.yaml.template "${HERMES_HOME}/config.yaml"
-  else
-    printf '%s\n' \
-      'model:' \
-      '  default: ""' \
-      '  provider: ""' \
-      'fallback_providers: []' \
-      'platform_toolsets:' \
-      '  api_server: [web]' \
-      '  cli: [web]' \
-      'plugins:' \
-      '  enabled:' \
-      '    - mcp-serve' \
-      >"${HERMES_HOME}/config.yaml"
-  fi
-else
-  if [ ! -f "${CONFIG_HELPER}" ]; then
-    echo "[hermes-init] missing config helper at ${CONFIG_HELPER}" >&2
-    exit 1
-  fi
-  export HERMES_HOME
-  python3 "${CONFIG_HELPER}" "${HERMES_HOME}/config.yaml"
-  if [ -f "${CONTEXT_MCP_HELPER}" ]; then
-    python3 "${CONTEXT_MCP_HELPER}" "${HERMES_HOME}/config.yaml"
-  fi
+if [ ! -f "${CONFIG_HELPER}" ]; then
+  echo "[hermes-init] missing config helper at ${CONFIG_HELPER}" >&2
+  exit 1
 fi
+export HERMES_HOME HERMES_CONFIG_TEMPLATE="${CONFIG_TEMPLATE}"
+# Seed only when the entry is absent. A FIFO or symlink is refused here, before any read.
+python3 "${CONFIG_HELPER}" --seed "${HERMES_HOME}/config.yaml"
+python3 "${CONFIG_HELPER}" "${HERMES_HOME}/config.yaml"
 
 mkdir -p "${HERMES_HOME}/installs"
 

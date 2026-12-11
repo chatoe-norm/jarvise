@@ -41,8 +41,29 @@ _UNCHANGED = (
 # gains the dashboard env; hermes-dashboard-proxy is a new service outside this blob.
 # Re-pinned again for the proxy comment: it is the only container whose published
 # host port is the dashboard, and the only dashboard-facing member of hermes_publish.
-# Re-pinned after merging feat/hermes-context-mcp with feat/retire-openclaw on main.
-_UNCHANGED_SHA = "PLACEHOLDER"
+# Re-pinned for feat/retire-openclaw: the openclaw service block is gone, so it
+# is no longer in this blob. qdrant and n8n drop openclaw_net. hermes-ingest
+# writes data/hermes/digests and still mounts pilot-digests for smoke only.
+# Re-pinned again when JARVISE_HERMES_DIGEST_DIR became
+# ${HERMES_INGEST_DIGEST_DIR:-/data/hermes/digests} so smoke can point at
+# /data/hermes/pilot-digests without changing the default mount.
+# Re-pinned when hermes-ingest gained JARVISE_HERMES_SMOKE_STATE_DIR and the
+# ./data/hermes/adapter-smoke mount, so smoke admission state is not the
+# production adapter directory.
+# Re-pinned when hermes-ingest gained JARVISE_HERMES_SHARED_LOCK on the existing
+# read-write ./data/hermes/adapter mount, so smoke and production share one
+# admission lock. No new volume.
+# Re-pinned for the merge of origin/main (#486) into feat/hermes-context-mcp.
+# The blob is main's services plus this branch's hermes service: hermes_tools,
+# JARVISE_CONTEXT_MCP_TOKEN, and HERMES_CONTEXT_MCP default 0. The hermes-ingest
+# slice also includes the column-2 comment that introduces jarvise-context-mcp,
+# because this hasher reads until the next service key. That service is outside
+# this blob. Jobs env hash is unchanged.
+# Re-pinned when hermes NO_PROXY and no_proxy became exactly jarvise-context-mcp
+# so context-MCP calls skip hermes-egress. No other host was added.
+# Re-pinned when the HERMES_CONTEXT_MCP comment stopped saying flag 0 is web-only.
+# The flag value and the rest of the hermes service are unchanged.
+_UNCHANGED_SHA = "5b54f35724d34aa68da30912d4b2168d5986b98e6155b8f12f17ed85acbc2d0f"
 # web and worker environment blocks (including the PR #434 FX env on main). Jobs is allowed to grow for the reader.
 # Jobs environment block on main 2da7575 (PR #441 base), without the reader lines this branch adds.
 _JOBS_BASE_ENV_SHA = "ef42af80c2309161c418cda62edd2a9a2f42a6ce351fda0794b9b671eeb855ad"
@@ -93,8 +114,10 @@ _JOBS_READER_EMPTY = (
 )
 # Re-pinned for feat/hermes-dashboard-tailscale: networks gain hermes_dashboard
 # and hermes_publish only.
-# Re-pinned after merging feat/hermes-context-mcp with feat/retire-openclaw on main.
-_NETWORKS_SHA = "PLACEHOLDER"
+# Re-pinned for the merge of origin/main (#486) into feat/hermes-context-mcp:
+# openclaw_net is removed (main) and hermes_tools is added (this branch).
+# rag_ro stays absent.
+_NETWORKS_SHA = "1abdf0275681811dee9b82d3f940ee960c0c1f50937c6034a1fab8ec2fa0fe8d"
 _JOBS_HEALTH = (
     "    healthcheck:\n"
     '      test: ["CMD", "python", "-c", "import urllib.request; '

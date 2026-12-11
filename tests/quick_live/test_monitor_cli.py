@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -11,6 +12,10 @@ from pathlib import Path
 
 import httpx
 import pytest
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519
+from cryptography.hazmat.primitives.asymmetric.types import PrivateKeyTypes
 from tests.quick_live.http_guard import install_socket_guard
 from tests.quick_live.test_ledger import VENUE, WALL, ExchangeBook, _account, _admit
 from tests.quick_live.test_ledger_matrix import _deal, _ingest, _own, _trade
@@ -553,6 +558,209 @@ def test_clear_external_malformed_pem_is_reader_unavailable(
     assert "Traceback" not in refused.stdout
     assert "ValueError" not in refused.stdout
     assert "cryptography" not in refused.stdout
+
+
+# Not a real passphrase. Encryption password for the throwaway PEM only.
+_TEST_PEM_PASSPHRASE = b"clear-external-test-passphrase"
+
+
+def _write_unencrypted_pkcs8(path: Path, key: PrivateKeyTypes) -> None:
+    path.write_bytes(
+        key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+
+
+def _throwaway_unsupported_key(kind: str) -> PrivateKeyTypes:
+    if kind == "ec":
+        return ec.generate_private_key(ec.SECP256R1())
+    if kind == "dsa":
+        return dsa.generate_private_key(key_size=2048)
+    if kind == "ed448":
+        return ed448.Ed448PrivateKey.generate()
+    raise AssertionError(kind)
+
+
+def _pin_demo_read_key(db: Path, api_key: str) -> str:
+    """Store this API key's fingerprint and return the demo account id."""
+    conn = open_db(db)
+    try:
+        row = conn.execute("SELECT account_fp FROM assist_quick_account WHERE venue='demo'").fetchone()
+        assert row is not None
+        conn.execute(
+            "UPDATE assist_quick_account SET read_key_fp=? WHERE venue='demo'",
+            (key_fingerprint("demo", api_key),),
+        )
+        conn.commit()
+        return str(row["account_fp"])
+    finally:
+        conn.close()
+
+
+def _write_encrypted_ed25519_pem(path: Path) -> None:
+    key = ed25519.Ed25519PrivateKey.generate()
+    path.write_bytes(
+        key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.BestAvailableEncryption(_TEST_PEM_PASSPHRASE),
+        )
+    )
+
+
+def _write_unsupported_algorithm_pem(path: Path) -> None:
+    """PKCS#8 with OID 1.2.3.4.5. This backend raises UnsupportedAlgorithm."""
+    der = bytes.fromhex("3011020100300606042a030405040401020304")
+    body = base64.encodebytes(der)
+    path.write_bytes(b"-----BEGIN PRIVATE KEY-----\n" + body + b"-----END PRIVATE KEY-----\n")
+
+
+def _assert_clear_refused(refused, db: Path, digest: str, banned: tuple[str, ...]) -> None:
+    assert refused.exception is None or isinstance(refused.exception, SystemExit)
+    assert refused.exit_code == 2
+    assert _body(refused) == {"ok": False, "reason": "reader_unavailable"}
+    assert _sha(db) == digest
+    visible = refused.stdout + refused.stderr
+    assert "Traceback" not in visible
+    for token in (
+        "TypeError",
+        "ValueError",
+        "UnsupportedAlgorithm",
+        "OSError",
+        "cryptography",
+        *banned,
+    ):
+        assert token not in visible
+
+
+def test_clear_external_encrypted_pem_without_passphrase_is_reader_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, _book = _clearable(tmp_path, "enc-pem.db", flat=True)
+    pem = tmp_path / "encrypted.pem"
+    _write_encrypted_ed25519_pem(pem)
+    digest = _sha(db)
+    _read_env(monkeypatch, "demo-read-key", pem=str(pem))
+    monkeypatch.delenv("BINANCE_API_PRIVATE_KEY_PASSPHRASE", raising=False)
+    refused = _invoke(_clear_args(db))
+    _assert_clear_refused(
+        refused,
+        db,
+        digest,
+        (str(pem), _TEST_PEM_PASSPHRASE.decode("ascii"), "Password was not given"),
+    )
+
+
+def test_clear_external_encrypted_pem_wrong_passphrase_is_reader_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, _book = _clearable(tmp_path, "enc-pem-wrong.db", flat=True)
+    pem = tmp_path / "encrypted.pem"
+    _write_encrypted_ed25519_pem(pem)
+    digest = _sha(db)
+    wrong = "clear-external-wrong-passphrase"
+    _read_env(monkeypatch, "demo-read-key", pem=str(pem))
+    monkeypatch.setenv("BINANCE_API_PRIVATE_KEY_PASSPHRASE", wrong)
+    refused = _invoke(_clear_args(db))
+    _assert_clear_refused(
+        refused,
+        db,
+        digest,
+        (
+            str(pem),
+            _TEST_PEM_PASSPHRASE.decode("ascii"),
+            wrong,
+            "Incorrect password",
+            "Password was not given",
+        ),
+    )
+
+
+def test_clear_external_unsupported_pem_algorithm_is_reader_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, _book = _clearable(tmp_path, "unsupported-pem.db", flat=True)
+    pem = tmp_path / "unsupported.pem"
+    _write_unsupported_algorithm_pem(pem)
+    with pytest.raises(UnsupportedAlgorithm):
+        serialization.load_pem_private_key(pem.read_bytes(), password=None)
+    digest = _sha(db)
+    _read_env(monkeypatch, "demo-read-key", pem=str(pem))
+    monkeypatch.delenv("BINANCE_API_PRIVATE_KEY_PASSPHRASE", raising=False)
+    refused = _invoke(_clear_args(db))
+    _assert_clear_refused(
+        refused,
+        db,
+        digest,
+        (str(pem), "Unknown key type", "1.2.3.4.5"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "loaded_name"),
+    [("ec", "ECPrivateKey"), ("dsa", "DSAPrivateKey"), ("ed448", "Ed448PrivateKey")],
+)
+def test_clear_external_unsupported_signing_key_is_reader_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, loaded_name: str
+) -> None:
+    db, _book = _clearable(tmp_path, f"{kind}.db", flat=True)
+    api_key = "demo-read-key"
+    _pin_demo_read_key(db, api_key)
+    pem = tmp_path / f"{kind}.pem"
+    _write_unencrypted_pkcs8(pem, _throwaway_unsupported_key(kind))
+    loaded = serialization.load_pem_private_key(pem.read_bytes(), password=None)
+    assert type(loaded).__name__ == loaded_name
+    digest = _sha(db)
+    _read_env(monkeypatch, api_key, pem=str(pem))
+    monkeypatch.delenv("BINANCE_API_PRIVATE_KEY_PASSPHRASE", raising=False)
+    refused = _invoke(_clear_args(db))
+    _assert_clear_refused(
+        refused,
+        db,
+        digest,
+        (str(pem), loaded_name, "Unsupported private key", "PRIVATE KEY"),
+    )
+
+
+def test_clear_external_ed25519_pem_builds_a_reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db, _book = _clearable(tmp_path, "ed25519.db", flat=True)
+    api_key = "demo-read-key"
+    pem = tmp_path / "ed25519.pem"
+    _write_unencrypted_pkcs8(pem, ed25519.Ed25519PrivateKey.generate())
+    account_fp = _pin_demo_read_key(db, api_key)
+    digest = _sha(db)
+    conn = open_db(db)
+    try:
+        opened: dict[str, object] = {}
+
+        def _open(_settings: object) -> httpx.Client:
+            client = httpx.Client(
+                transport=httpx.MockTransport(lambda _request: httpx.Response(500)),
+                trust_env=False,
+                follow_redirects=False,
+            )
+            opened["client"] = client
+            return client
+
+        monkeypatch.setattr("jarvise_assist.quick_live.transport.open_quick_client", _open)
+        _read_env(monkeypatch, api_key, pem=str(pem))
+        monkeypatch.delenv("BINANCE_API_PRIVATE_KEY_PASSPHRASE", raising=False)
+        reader, reason = cli_mod.build_clear_external_reader("demo", conn, account_fp)
+        try:
+            assert reason is None and reader is not None
+            assert isinstance(reader._auth.private_key, ed25519.Ed25519PrivateKey)
+            reader.close()
+            assert reader._transport._client.is_closed is True
+        finally:
+            client = opened.get("client")
+            if isinstance(client, httpx.Client) and not client.is_closed:
+                client.close()
+    finally:
+        conn.close()
+    assert _sha(db) == digest
 
 
 def test_clear_external_reader_matches_and_closes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

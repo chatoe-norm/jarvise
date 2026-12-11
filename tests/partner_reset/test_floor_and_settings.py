@@ -58,6 +58,15 @@ def test_partner_event_reads_are_marked() -> None:
 
 
 def test_locked_trading_files_are_unchanged() -> None:
+    """Diff locked files against the merge-base with origin/main.
+
+    A PR branch that is behind main must not be flagged for changes that
+    landed on main later. On pull_request CI the checkout is the merge
+    commit, so that merge-base is the main tip GitHub merged. Skip only
+    when the origin/main ref is missing. When that ref exists, a failed
+    or empty merge-base fails this test. This test never fetches and
+    never uses the network.
+    """
     ref = subprocess.run(
         ["git", "rev-parse", "--verify", "--quiet", "origin/main"],
         cwd=ROOT,
@@ -66,12 +75,24 @@ def test_locked_trading_files_are_unchanged() -> None:
     )
     if ref.returncode != 0:
         pytest.skip("origin/main ref is not available in this checkout")
+    try:
+        base = subprocess.run(
+            ["git", "merge-base", "HEAD", "origin/main"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+    except OSError as exc:
+        pytest.fail(f"git merge-base HEAD origin/main failed: {exc}")
+    merge_base = base.stdout.strip()
+    if base.returncode != 0 or not merge_base:
+        pytest.fail(f"git merge-base HEAD origin/main failed: {base.stderr.strip()}")
     diff = subprocess.run(
         [
             "git",
             "diff",
             "--name-only",
-            "origin/main",
+            merge_base,
             "--",
             *LOCKED,
             ":(exclude)src/jarvise_trade/auth.py",

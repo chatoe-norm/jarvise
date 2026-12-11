@@ -6,6 +6,7 @@ import ast
 import asyncio
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from starlette.testclient import TestClient
 
 from jarvise.context_snapshot import write_context_snapshot
 from jarvise_context_mcp.constants import (
+    DEFAULT_DIGEST_DIR,
     DOCTRINE_ENV,
     MAX_CHARS,
     MAX_DIGEST_BYTES,
@@ -29,12 +31,20 @@ from jarvise_context_mcp.constants import (
     enabled_tool_names,
 )
 from jarvise_context_mcp.guard import RateLimiter, audit, compact
-from jarvise_context_mcp.queries import ContextTools
-from jarvise_context_mcp.server import BearerGate, build_app, build_mcp, doctrine_enabled
-from jarvise_context_mcp.snapshot_store import SnapshotStore
+from jarvise_context_mcp.queries import ContextTools, _read_digest_bytes
+from jarvise_context_mcp.server import BearerGate, build_app, build_mcp, build_tools, doctrine_enabled
+from jarvise_context_mcp.snapshot_store import SnapshotStore, ms_iso
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "src" / "jarvise_context_mcp"
+
+
+def test_build_tools_defaults_to_the_hermes_publish_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    """recent_digests reads the directory hermes-ingest publishes."""
+    monkeypatch.delenv("JARVISE_CONTEXT_DIGEST_DIR", raising=False)
+    tools = build_tools()
+    assert DEFAULT_DIGEST_DIR == "/data/hermes/digests"
+    assert tools.digest_dir == Path(DEFAULT_DIGEST_DIR)
 
 
 def _seed(tmp_path: Path, *, age_ms: int = 0, row_age_ms: int = 0) -> Path:
@@ -219,7 +229,7 @@ def test_doctrine_search_registers_only_for_exact_one(
     assert doctrine_enabled() is False
     off = [tool.name for tool in asyncio.run(build_mcp(tools).list_tools())]
     assert off == list(TOOL_NAMES)
-    for raw in ("", "0", "true", "yes", "1 ", " 1"):
+    for raw in ("", "0", "true", "yes", "1 ", " 1", " 1 "):
         monkeypatch.setenv(DOCTRINE_ENV, raw)
         assert doctrine_enabled() is False
         names = [tool.name for tool in asyncio.run(build_mcp(tools).list_tools())]
@@ -310,6 +320,45 @@ def test_rate_limit_and_audit_omit_the_token(tmp_path: Path, capsys: pytest.Capt
     assert "authorization" not in logged.lower()
 
 
+_BEARER_MARKER = "SYNTHETIC-BEARER-MARKER"
+_REJECTED_TOOLS = (
+    "universe_active",
+    "market_snapshot",
+    "market_safety_state",
+    "derivatives_context",
+    "macro_context",
+    "doctrine_search",
+    "recent_digests",
+)
+
+
+def test_rejected_audit_logs_metadata_not_argument_values(capsys: pytest.CaptureFixture[str]) -> None:
+    nested = {"bearer": _BEARER_MARKER, "inner": [_BEARER_MARKER]}
+    for tool in _REJECTED_TOOLS:
+        audit(
+            tool=tool,
+            args={
+                "n": nested,
+                "cursor": _BEARER_MARKER,
+                "symbol": [_BEARER_MARKER, nested],
+                "tf": {"token": _BEARER_MARKER},
+                "query": _BEARER_MARKER,
+                "k": {"nested": [_BEARER_MARKER]},
+                "authorization": _BEARER_MARKER,
+            },
+            latency_ms=1,
+            rows=0,
+            auth="ok",
+            outcome="rejected",
+        )
+    logged = capsys.readouterr().out
+    assert logged.count("context_mcp_audit") == len(_REJECTED_TOOLS)
+    assert _BEARER_MARKER not in logged
+    assert "authorization" not in logged.lower()
+    for name in ("n", "cursor", "symbol", "tf", "query", "k"):
+        assert name in logged
+
+
 def test_missing_and_wrong_token_are_401(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("JARVISE_CONTEXT_MCP_TOKEN", "synthetic-token")
     app = build_app(build_mcp())
@@ -351,6 +400,7 @@ def test_a_new_read_sees_a_replaced_snapshot(tmp_path: Path) -> None:
 def test_snapshot_reads_do_not_share_a_connection(tmp_path: Path) -> None:
     store = SnapshotStore(_seed(tmp_path))
     barrier = threading.Barrier(4)
+    held = threading.Barrier(4)
     found: list[int] = []
     errors: list[BaseException] = []
 
@@ -362,6 +412,9 @@ def test_snapshot_reads_do_not_share_a_connection(tmp_path: Path) -> None:
             assert conn is not None
             conn.execute("SELECT value FROM context_meta").fetchone()
             found.append(id(conn))
+            # Keep every connection open until all four exist, so a freed
+            # object's id cannot be reused and look like a shared connection.
+            held.wait(timeout=5)
         except BaseException as exc:
             errors.append(exc)
         finally:
@@ -383,6 +436,28 @@ def test_audit_line_is_compact_json() -> None:
 
 
 _HOUR_MS = 3_600_000
+
+
+def test_freshness_stays_on_the_snapshot_that_was_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A newer snapshot opened while the envelope is built must not replace the rows' clock."""
+    tools = _tools(_seed(tmp_path, age_ms=46 * 60 * 1000), tmp_path / "digests")
+    original = tools.store.snapshot_ts_ms()
+    assert original is not None
+    assert tools.store.stale() is True
+    monkeypatch.setattr(tools.store, "snapshot_ts_ms", lambda: int(time.time() * 1000))
+    monkeypatch.setattr(tools.store, "stale", lambda moment_ms=None: False)
+
+    empty = tools.derivatives_context("S01USDT")
+    macro = tools.macro_context()
+    rejected = tools.market_snapshot("DOGEUSDT", "4h")
+    for result in (empty, macro, rejected):
+        assert result["snapshot_ts"] == ms_iso(original)
+        assert result["stale"] is True
+    assert empty["rows"] == []
+    assert macro["rows"]
+    assert rejected["error"] == "symbol_rejected"
 
 
 def test_stale_follows_the_row_clock_when_the_snapshot_is_fresh(tmp_path: Path) -> None:
@@ -428,6 +503,68 @@ def test_recent_digests_skip_links_and_read_only_the_newest_files(tmp_path: Path
     assert found["rows"] == []
     assert "Ancient" not in blob
     assert "Secret link" not in blob
+
+
+_DIGEST_BLOCK_TIMEOUT_S = 2.0
+
+
+def _within(seconds: float, fn):
+    def _expire(signum: int, frame: object) -> None:
+        raise TimeoutError("digest read blocked")
+
+    previous = signal.signal(signal.SIGALRM, _expire)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        return fn()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def test_fifo_digest_is_skipped_without_blocking(tmp_path: Path) -> None:
+    digest = tmp_path / "digests"
+    digest.mkdir()
+    fifo = digest / "2026-12-09-pipe.md"
+    os.mkfifo(fifo)
+    (digest / "2026-12-09-ok.md").write_text(
+        "1. **Kept** — 2026-12-09\nhttps://example.com/k\n",
+        encoding="utf-8",
+    )
+
+    def _direct() -> None:
+        with pytest.raises(OSError):
+            _read_digest_bytes(fifo)
+
+    _within(_DIGEST_BLOCK_TIMEOUT_S, _direct)
+    found = _within(
+        _DIGEST_BLOCK_TIMEOUT_S,
+        lambda: _tools(_seed(tmp_path / "db"), digest).recent_digests(n=6),
+    )
+    assert [row["title"] for row in found["rows"]] == ["Kept"]
+
+
+def test_digest_that_vanishes_after_listing_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    digest = tmp_path / "digests"
+    digest.mkdir()
+    (digest / "2026-12-09-keep.md").write_text(
+        "1. **Kept** — 2026-12-09\nhttps://example.com/k\n",
+        encoding="utf-8",
+    )
+    gone = digest / "note.md"
+    gone.write_text("1. **Gone** — 2026-12-01\nhttps://example.com/g\n", encoding="utf-8")
+    real_lstat = Path.lstat
+
+    def _drop_after_stat(self: Path, *args: object, **kwargs: object) -> os.stat_result:
+        info = real_lstat(self)
+        if self == gone and gone.exists():
+            gone.unlink()
+        return info
+
+    monkeypatch.setattr(Path, "lstat", _drop_after_stat)
+    found = _tools(_seed(tmp_path / "db"), digest).recent_digests(n=6)
+    assert [row["title"] for row in found["rows"]] == ["Kept"]
 
 
 def test_recent_digests_stop_at_the_byte_cap(tmp_path: Path) -> None:
@@ -521,6 +658,93 @@ def test_non_http_scopes_stop_at_the_gate() -> None:
 
     asyncio.run(run())
     assert seen == [("send", "websocket.close"), ("app", "lifespan")]
+
+
+_ARG_NUMBER = 424242
+_ARG_TEXT = "SYNTHETIC-ARG-MARKER"
+
+
+def test_every_audit_outcome_omits_argument_values(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Ok, tool-rejected, and validation-rejected calls log names, not values."""
+    from fastmcp.exceptions import ValidationError
+
+    db = _seed(tmp_path)
+    mcp = build_mcp(_tools(db, tmp_path / "digests"))
+    completed = {
+        "universe_active": {"cursor": str(_ARG_NUMBER)},
+        "market_snapshot": {"symbol": "BTCUSDT", "tf": "4h"},
+        "market_safety_state": {"cursor": str(_ARG_NUMBER)},
+        "derivatives_context": {"symbol": "BTCUSDT"},
+        "macro_context": {},
+        "recent_digests": {"n": 1, "cursor": str(_ARG_NUMBER)},
+    }
+    tool_rejected = {
+        "universe_active": {"cursor": _ARG_TEXT},
+        "market_snapshot": {"symbol": _ARG_TEXT, "tf": _ARG_TEXT},
+        "market_safety_state": {"cursor": _ARG_TEXT},
+        "derivatives_context": {"symbol": _ARG_TEXT},
+        "macro_context": {},
+        "recent_digests": {"n": _ARG_NUMBER, "cursor": _ARG_TEXT},
+    }
+    validation_rejected = {
+        "universe_active": {"cursor": _ARG_NUMBER},
+        "market_snapshot": {"symbol": _ARG_NUMBER, "tf": _ARG_TEXT},
+        "market_safety_state": {"cursor": {_ARG_TEXT: _ARG_NUMBER}},
+        "derivatives_context": {"symbol": [_ARG_TEXT]},
+        "macro_context": {"n": _ARG_NUMBER, "query": _ARG_TEXT},
+        "recent_digests": {"n": _ARG_TEXT},
+    }
+
+    async def _run() -> None:
+        for name, args in completed.items():
+            result = await mcp.call_tool(name, args)
+            assert result.structured_content.get("error") in {None, "symbol_rejected"}
+        for name, args in tool_rejected.items():
+            result = await mcp.call_tool(name, args)
+            content = result.structured_content
+            if name == "recent_digests":
+                assert content.get("error") == "n_rejected"
+            elif name != "macro_context":
+                assert content.get("ok") is False
+        for name, args in validation_rejected.items():
+            with pytest.raises(ValidationError):
+                await mcp.call_tool(name, args)
+
+    asyncio.run(_run())
+    for tool in (*TOOL_NAMES, "doctrine_search"):
+        for outcome in ("ok", "rejected"):
+            audit(
+                tool=tool,
+                args={
+                    "n": _ARG_NUMBER,
+                    "cursor": _ARG_TEXT,
+                    "symbol": _ARG_TEXT,
+                    "tf": _ARG_TEXT,
+                    "query": _ARG_TEXT,
+                    "k": _ARG_NUMBER,
+                },
+                latency_ms=1,
+                rows=0,
+                auth="ok",
+                outcome=outcome,
+            )
+    logged = capsys.readouterr().out
+    audit_lines = [line for line in logged.splitlines() if "context_mcp_audit" in line]
+    assert len(audit_lines) >= len(TOOL_NAMES) * 3
+    blob = "\n".join(audit_lines)
+    assert str(_ARG_NUMBER) not in blob
+    assert _ARG_TEXT not in blob
+    for line in audit_lines:
+        payload = json.loads(line)
+        args = payload["args"]
+        assert isinstance(args, dict)
+        for meta in args.values():
+            assert isinstance(meta, dict)
+            assert "type" in meta
+            assert str(_ARG_NUMBER) not in json.dumps(meta)
+            assert _ARG_TEXT not in json.dumps(meta)
 
 
 def test_rejected_arguments_are_audited_without_the_token(

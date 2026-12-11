@@ -118,7 +118,7 @@ class _AuditRejected(McpMiddleware):
 
 
 def doctrine_enabled() -> bool:
-    """True only for the exact env value ``1``. Compose does not forward this name."""
+    """True only when the env value is exactly ``1`` (no trim; ``" 1 "`` is off)."""
     return os.environ.get(DOCTRINE_ENV, "") == "1"
 
 
