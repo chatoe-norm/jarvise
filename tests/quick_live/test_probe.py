@@ -12,7 +12,7 @@ import httpx
 import pytest
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519
+from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519
 from cryptography.hazmat.primitives.asymmetric.types import PrivateKeyTypes
 from tests.quick_live.http_guard import install_socket_guard
 from tests.quick_live.support import arm, connect
@@ -485,6 +485,35 @@ def test_cli_pem_directory_is_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     with pytest.raises(OSError):
         pem.read_bytes()
     _expect_keys(tmp_path, monkeypatch, side=side, pem=pem)
+
+
+def _throwaway_unsupported_key(kind: str) -> PrivateKeyTypes:
+    if kind == "ec":
+        return ec.generate_private_key(ec.SECP256R1())
+    if kind == "dsa":
+        return dsa.generate_private_key(key_size=2048)
+    if kind == "ed448":
+        return ed448.Ed448PrivateKey.generate()
+    raise AssertionError(kind)
+
+
+@pytest.mark.parametrize("side", _KEY_SIDES)
+@pytest.mark.parametrize(
+    ("kind", "loaded_name"),
+    [("ec", "ECPrivateKey"), ("dsa", "DSAPrivateKey"), ("ed448", "Ed448PrivateKey")],
+)
+def test_cli_unsupported_signing_key_is_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    side: str,
+    kind: str,
+    loaded_name: str,
+) -> None:
+    pem = tmp_path / f"{kind}.pem"
+    _write_unencrypted_pkcs8(pem, _throwaway_unsupported_key(kind))
+    loaded = serialization.load_pem_private_key(pem.read_bytes(), password=None)
+    assert type(loaded).__name__ == loaded_name
+    _expect_keys(tmp_path, monkeypatch, side=side, pem=pem, extra_banned=(loaded_name,))
 
 
 def test_cli_missing_credentials_stay_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

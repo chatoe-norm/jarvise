@@ -217,6 +217,18 @@ def _refuse_keys(symbol: str) -> NoReturn:
     raise typer.Exit(code=2) from None
 
 
+def _private_key_refused(auth: BinanceAuth | None) -> bool:
+    """True when a loaded private key is not Ed25519 or RSA.
+
+    HMAC and a missing credential are left to ``run_quick_demo_probe``.
+    """
+    if auth is None or auth.private_key is None:
+        return False
+    from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
+
+    return not isinstance(auth.private_key, (ed25519.Ed25519PrivateKey, rsa.RSAPrivateKey))
+
+
 def probe_command(
     symbol: Annotated[str, typer.Option("--symbol", help="One futures symbol, for example BTCUSDT.")],
     base_url: Annotated[
@@ -252,6 +264,8 @@ def probe_command(
     except (OSError, TypeError, ValueError, UnsupportedAlgorithm):
         # TypeError: encrypted PEM and no password was passed.
         # UnsupportedAlgorithm: an OID this backend will not load.
+        _refuse_keys(symbol)
+    if _private_key_refused(trade) or _private_key_refused(read):
         _refuse_keys(symbol)
     try:
         conn = open_db(db if db is not None else analytics_db_path())
