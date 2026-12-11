@@ -19,8 +19,11 @@ and the spot and funding queries. The manifest records
 and is not written on a card. A null ``sent_at_ms``, or one equal to
 ``created_at_ms``, is not promoted.
 
-Funding is read for the card pair and its base coin (``BTCUSDT`` and ``BTC``,
-the same quote strip as the assist track). The file stores the card pair.
+Funding is read for the card pair and its base coin (``BTCUSDT`` and ``BTC``).
+The quote strip keeps the longest suffix among ``USDT``, ``USDC``, ``BUSD``,
+and ``USD``, and only when the remainder is non-empty, so ``BTCBUSD`` is
+``BTC``. A symbol with no recognised quote stays as it is. The file stores
+the card pair.
 Two different non-null rates for one normalised symbol and timestamp are
 ``funding_collision``. Identical rates collapse. One source symbol keeps the
 earliest ``ingested_at``. Two card pairs that share a base are
@@ -178,7 +181,8 @@ def sql_statements(
 
 _SYSTEM_SYMLINKS = {"/var": "/private/var", "/tmp": "/private/tmp"}
 _SIDECARS = ("-wal", "-shm", "-journal")
-_QUOTES = ("USDT", "USD", "BUSD", "USDC")
+# Longest suffix first. ``USD`` is after ``BUSD``, so ``BTCBUSD`` is ``BTC``.
+_QUOTES = ("USDT", "USDC", "BUSD", "USD")
 
 
 def open_ledger_copy(path: Path) -> sqlite3.Connection:
@@ -741,9 +745,9 @@ def _spot_lower_bound(first_decision: int, interval_ms: int, history_bars: int, 
 
 
 def _base_coin(symbol: str) -> str:
-    """Strip a quote suffix. Same order as the assist funding lookup."""
+    """Strip the longest recognised quote. Leave a bare symbol unchanged."""
     coin = symbol.upper()
-    for quote in _QUOTES:
+    for quote in sorted(_QUOTES, key=len, reverse=True):
         if coin.endswith(quote) and len(coin) > len(quote):
             return coin[: -len(quote)]
     return coin

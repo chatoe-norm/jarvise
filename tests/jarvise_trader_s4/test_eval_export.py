@@ -675,6 +675,70 @@ def test_funding_base_coin_pair_agreement_and_collisions(tmp_path: Path) -> None
     assert "0.125" not in str(alias_caught.value)
 
 
+def test_busd_pair_uses_longest_quote_and_keeps_other_bases(tmp_path: Path) -> None:
+    busd = tmp_path / "busd"
+    _export_funding(
+        busd,
+        [_card("as_busd", START + FOUR_H, symbol="BTCBUSD")],
+        [{"symbol": "BTC", "timestamp": START, "funding_rate": 0.125, "ingested_at": 1}],
+    )
+    assert _funding_rates(busd) == {("BTCBUSD", START): "0.125"}
+
+    disagreed = tmp_path / "busd-disagree"
+    with pytest.raises(EvalExportError, match=f"funding_collision symbol=BTC timestamp={START}") as caught:
+        _export_funding(
+            disagreed,
+            [_card("as_busd", START + FOUR_H, symbol="BTCBUSD")],
+            [
+                {"symbol": "BTC", "timestamp": START, "funding_rate": 0.125, "ingested_at": 1},
+                {"symbol": "BTCBUSD", "timestamp": START, "funding_rate": 0.25, "ingested_at": 1},
+            ],
+        )
+    assert "0.125" not in str(caught.value)
+    assert "0.25" not in str(caught.value)
+
+    alias = tmp_path / "busd-alias"
+    with pytest.raises(EvalExportError, match="funding_alias_collision symbol=BTC") as alias_caught:
+        _export_funding(
+            alias,
+            [
+                _card("as_busd", START + FOUR_H, symbol="BTCBUSD"),
+                _card("as_usdt", START + FOUR_H + 1, symbol="BTCUSDT"),
+            ],
+            [],
+        )
+    assert "BTCB" not in str(alias_caught.value)
+
+    usdt = tmp_path / "usdt"
+    _export_funding(
+        usdt,
+        [_card("as_usdt", START + FOUR_H, symbol="BTCUSDT")],
+        [{"symbol": "BTC", "timestamp": START, "funding_rate": 0.125, "ingested_at": 1}],
+    )
+    assert _funding_rates(usdt) == {("BTCUSDT", START): "0.125"}
+    eth = tmp_path / "eth"
+    _export_funding(
+        eth,
+        [_card("as_eth", START + FOUR_H, symbol="ETHUSDT")],
+        [{"symbol": "ETH", "timestamp": START, "funding_rate": -0.0625, "ingested_at": 1}],
+    )
+    assert _funding_rates(eth) == {("ETHUSDT", START): "-0.0625"}
+    usdc = tmp_path / "usdc"
+    _export_funding(
+        usdc,
+        [_card("as_usdc", START + FOUR_H, symbol="BTCUSDC")],
+        [{"symbol": "BTC", "timestamp": START, "funding_rate": 0.125, "ingested_at": 1}],
+    )
+    assert _funding_rates(usdc) == {("BTCUSDC", START): "0.125"}
+    bare = tmp_path / "bare"
+    _export_funding(
+        bare,
+        [_card("as_bare", START + FOUR_H, symbol="BTC")],
+        [{"symbol": "BTC", "timestamp": START, "funding_rate": 0.125, "ingested_at": 1}],
+    )
+    assert _funding_rates(bare) == {("BTC", START): "0.125"}
+
+
 def test_symlink_to_a_wal_copy_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     target_dir = tmp_path / "target"
     target_dir.mkdir()
