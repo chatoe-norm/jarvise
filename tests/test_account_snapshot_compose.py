@@ -63,10 +63,16 @@ _UNCHANGED = (
 # so context-MCP calls skip hermes-egress. No other host was added.
 # Re-pinned when the HERMES_CONTEXT_MCP comment stopped saying flag 0 is web-only.
 # The flag value and the rest of the hermes service are unchanged.
-_UNCHANGED_SHA = "5b54f35724d34aa68da30912d4b2168d5986b98e6155b8f12f17ed85acbc2d0f"
+# Re-pinned for PR #487: hermes gains FIRECRAWL_API_KEY=${JARVISE_FIRECRAWL_API_KEY:-}.
+# No other service in this blob changed.
+_UNCHANGED_SHA = "927418d49ad6742a3bf6007efa933671230c6661cdd47d8c1e546e91233f2982"
 # web and worker environment blocks (including the PR #434 FX env on main). Jobs is allowed to grow for the reader.
 # Jobs environment block on main 2da7575 (PR #441 base), without the reader lines this branch adds.
-_JOBS_BASE_ENV_SHA = "ef42af80c2309161c418cda62edd2a9a2f42a6ce351fda0794b9b671eeb855ad"
+# Re-pinned for PR #487: jobs gains JARVISE_FIRECRAWL_API_KEY,
+# JARVISE_HERMES_FIRECRAWL_USAGE_DB, JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS,
+# JARVISE_HERMES_FIRECRAWL_MAX_SEARCHES_PER_RUN, and
+# JARVISE_HERMES_FIRECRAWL_CREDIT_WARN_REMAINING.
+_JOBS_BASE_ENV_SHA = "e16a552315c3154454d7107fb264f029a71c52d3ab027bf398a94cea9ca538bb"
 # Re-pinned for feat/kill-switch-confirm: web gains JARVISE_KILL_CONFIRM_TTL_SEC and
 # JARVISE_KILL_CONFIRM_WORD (empty = code default).
 _WEB_WORKER_ENV_SHA = "9979c754ef2cfe6c7e02936662442eb68e00c92647450dadb386e50fdee65c49"
