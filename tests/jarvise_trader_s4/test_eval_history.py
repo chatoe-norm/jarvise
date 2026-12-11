@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from tests.jarvise_trader_s4.ledger import write_ledger
 
+from jarvise_assist.hermes_eval_export import export_eval
 from jarvise_trader.coin_trend_gates import FOUR_H_MS, OhlcBars, closed_before
 from jarvise_trader.eval.cards import (
+    CARDS_FILE,
+    FUNDING_FILE,
+    MANIFEST_FILE,
+    OUTCOMES_FILE,
+    SPOT_BARS_FILE,
     EvalCard,
     EvalSchemaError,
     FundingRow,
     SpotBar,
+    dump_json,
     parse_cards_document,
     parse_funding_document,
     parse_spot_document,
@@ -224,7 +234,7 @@ def test_r14_coverage_percentage_and_interior_gap() -> None:
     assert empty_window.reason == "empty_window"
 
 
-def test_r6_future_rows_cannot_change_the_decision_view() -> None:
+def test_r6_future_rows_cannot_change_the_decision_view(tmp_path: Path) -> None:
     decision = 10 * _HOUR
     future_at = decision + _HOUR
     past_bar = _spot(decision - _HOUR, close="11")
@@ -289,6 +299,83 @@ def test_r6_future_rows_cannot_change_the_decision_view() -> None:
                 ],
             }
         )
+    _reexported_outcomes_do_not_change_past_decisions(tmp_path)
+
+
+def test_coverage_rejects_other_series_and_conflicting_duplicates() -> None:
+    step = _HOUR
+    end = step
+    btc = _SeriesBar(0)
+    kept, exclusion = assess_coverage(
+        (btc, _SeriesBar(0)),
+        source="spot",
+        symbol="BTCUSDT",
+        interval="1h",
+        start_ms=0,
+        end_ms=end,
+        min_pct=99.0,
+    )
+    assert exclusion is None
+    assert len(kept) == 1
+    assert kept[0].close == "11"
+    with pytest.raises(EvalDataError, match="duplicate_open"):
+        assess_coverage(
+            (btc, _SeriesBar(0, close="21")),
+            source="spot",
+            symbol="BTCUSDT",
+            interval="1h",
+            start_ms=0,
+            end_ms=end,
+            min_pct=99.0,
+        )
+    mixed = (
+        (_SeriesBar(0, symbol="ETHUSDT"), "symbol"),
+        (_SeriesBar(0, interval="4h"), "interval"),
+        (_SeriesBar(0, source="other"), "source"),
+    )
+    for bars, _label in mixed:
+        with pytest.raises(EvalDataError, match="series_mismatch"):
+            assess_coverage(
+                (btc, bars),
+                source="spot",
+                symbol="BTCUSDT",
+                interval="1h",
+                start_ms=0,
+                end_ms=end,
+                min_pct=0,
+            )
+    none_kept, missing = assess_coverage(
+        (),
+        source="spot",
+        symbol="BTCUSDT",
+        interval="1h",
+        start_ms=0,
+        end_ms=end,
+        min_pct=0,
+    )
+    assert none_kept == ()
+    assert missing is not None
+    assert missing.reason == "no_bars"
+    assert missing.symbol == "BTCUSDT"
+    assert missing.present == 0
+    assert missing.expected == 1
+
+
+class _SeriesBar:
+    def __init__(
+        self,
+        open_time: int,
+        *,
+        symbol: str = "BTCUSDT",
+        interval: str = "1h",
+        source: str = "spot",
+        close: str = "11",
+    ) -> None:
+        self.open_time = open_time
+        self.symbol = symbol
+        self.interval = interval
+        self.source = source
+        self.close = close
 
 
 def test_funding_conflict_is_not_swallowed() -> None:
@@ -553,3 +640,245 @@ def test_open_eval_store_uses_the_eval_path(tmp_path: Path, monkeypatch: pytest.
     with pytest.raises(TraderStoreError, match="refusing_db_suffix"):
         open_eval_store(load_trader_settings({"HERMES_EVAL_STORE_PATH": str(suffix)}))
     assert not suffix.exists()
+
+
+def _reexported_outcomes_do_not_change_past_decisions(tmp_path: Path) -> None:
+    """Mutate every outcome field, add future rows, and re-export."""
+    four = INTERVAL_MS["4h"]
+    one = INTERVAL_MS["1h"]
+    origin = 1_700_000_000_000 - (1_700_000_000_000 % four)
+    start = origin
+    cutoff = origin + 4 * four
+    end = origin + 8 * four
+    early = cutoff - 3 * four
+    blocked_at = cutoff - 2 * four
+    mid = cutoff - one
+    promoted_at = blocked_at + 1_000
+    assert early < blocked_at < promoted_at < mid < cutoff
+
+    def ledger_card(card_id: str, created: int, **overrides: object) -> dict[str, object]:
+        body: dict[str, object] = {
+            "id": card_id,
+            "analysis_id": None,
+            "symbol": "BTCUSDT",
+            "side": "long",
+            "entry": 10.0,
+            "stop": 9.0,
+            "target": 12.0,
+            "leverage": 5,
+            "leverage_capped": 0,
+            "uncapped_leverage": None,
+            "created_at_ms": created,
+            "expires_at_ms": created + four,
+            "status": "sent",
+            "sent_at_ms": created,
+            "kind": "sent",
+            "cohort": "core7_4h_v2",
+            "block_reason": None,
+            "exit_at_ms": None,
+            "exit_px": None,
+            "exit_reason": None,
+            "gross_r": None,
+            "confidence": None,
+        }
+        body.update(overrides)
+        return body
+
+    cards = [
+        ledger_card(
+            "as_early",
+            early,
+            exit_at_ms=early + four,
+            exit_px=12.0,
+            exit_reason="target",
+            gross_r=1.5,
+        ),
+        ledger_card(
+            "as_blocked",
+            blocked_at,
+            kind="blocked",
+            status="blocked",
+            sent_at_ms=None,
+            block_reason="risk_cap",
+        ),
+        ledger_card("as_mid", mid),
+        ledger_card(
+            "as_promoted",
+            promoted_at,
+            sent_at_ms=promoted_at + four,
+            entry=30.0,
+            stop=29.0,
+            target=40.0,
+            status="held",
+        ),
+    ]
+    past_open = early - one
+    bars = [
+        {
+            "symbol": "BTCUSDT",
+            "timestamp": past_open,
+            "timeframe": "1h",
+            "open": 10.0,
+            "high": 12.0,
+            "low": 9.0,
+            "close": 11.0,
+            "volume": 5.0,
+        }
+    ]
+    funding = [{"symbol": "BTC", "timestamp": early, "funding_rate": 0.125, "ingested_at": 1}]
+    db = tmp_path / "poison.sqlite"
+    write_ledger(db, cards=cards, bars=bars, funding=funding)
+    settings = load_trader_settings(
+        {"HERMES_EVAL_WINDOW_START_MS": str(start), "HERMES_EVAL_WINDOW_END_MS": str(end)}
+    )
+    first = tmp_path / "first"
+    export_eval(db, out=first, settings=settings, generated_at_ms=1)
+    conn = sqlite3.connect(db)
+    try:
+        stored = conn.execute("SELECT id, created_at_ms, sent_at_ms FROM assist_signal").fetchall()
+        for card_id, created, sent in stored:
+            if sent is None:
+                shifted = created
+            elif sent > created:
+                shifted = sent + four
+            else:
+                shifted = created - 1
+            conn.execute(
+                "UPDATE assist_signal SET status = ?, sent_at_ms = ? WHERE id = ?",
+                ("replayed", shifted, card_id),
+            )
+            conn.execute(
+                """
+                UPDATE assist_track
+                SET exit_at_ms = ?, exit_px = ?, exit_reason = ?, gross_r = ?
+                WHERE signal_id = ?
+                """,
+                (created + four + 1, 13.0, "flat_exit", -3.0, card_id),
+            )
+        conn.execute(
+            """
+            INSERT INTO assist_signal (
+                id, analysis_id, symbol, side, entry, stop, target, leverage, leverage_capped,
+                uncapped_leverage, created_at_ms, expires_at_ms, status, sent_at_ms,
+                qty, notional, loss_at_stop, balance_usdt, risk_pct, budget_usdt
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "as_future",
+                None,
+                "BTCUSDT",
+                "long",
+                50.0,
+                40.0,
+                80.0,
+                5,
+                0,
+                None,
+                cutoff,
+                cutoff + four,
+                "sent",
+                cutoff,
+                "q",
+                "n",
+                "l",
+                "b",
+                "r",
+                "u",
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO assist_track (
+                signal_id, kind, cohort, block_reason, exit_at_ms, exit_px, exit_reason, gross_r,
+                pnl_usdt, funding_usdt, qty
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("as_future", "sent", "core7_4h_v2", None, None, None, None, None, "p", "f", "q"),
+        )
+        conn.execute(
+            """
+            INSERT INTO market_technicals (
+                symbol, timestamp, timeframe, open, high, low, close, volume, ema200
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("BTCUSDT", cutoff, "1h", 10.0, 22.0, 9.0, 21.0, 5.0, "ema"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    second = tmp_path / "second"
+    export_eval(db, out=second, settings=settings, generated_at_ms=1)
+
+    def document(directory: Path, name: str) -> dict[str, object]:
+        return json.loads((directory / name).read_text(encoding="ascii"))
+
+    def past_card_bytes(directory: Path) -> bytes:
+        body = document(directory, CARDS_FILE)
+        rows = body["rows"]
+        assert isinstance(rows, list)
+        kept = [row for row in rows if row["created_at_ms"] < cutoff]
+        return dump_json(kept)
+
+    assert past_card_bytes(first) == past_card_bytes(second)
+    assert (first / CARDS_FILE).read_bytes() != (second / CARDS_FILE).read_bytes()
+    first_cards = parse_cards_document(document(first, CARDS_FILE))
+    second_cards = parse_cards_document(document(second, CARDS_FILE))
+    assert {card.id for card in first_cards} == {"as_early", "as_blocked", "as_mid"}
+    assert {card.id for card in second_cards} == {"as_early", "as_blocked", "as_mid", "as_future"}
+    assert document(first, MANIFEST_FILE)["excluded"] == {"promoted_later": 1}
+    assert document(second, MANIFEST_FILE)["excluded"] == {"promoted_later": 1}
+    first_outcomes = {row["id"]: row for row in document(first, OUTCOMES_FILE)["rows"]}  # type: ignore[index]
+    second_outcomes = {row["id"]: row for row in document(second, OUTCOMES_FILE)["rows"]}  # type: ignore[index]
+    assert "as_promoted" not in first_outcomes
+    assert "as_promoted" not in second_outcomes
+    assert "as_future" not in first_outcomes
+    assert "as_future" in second_outcomes
+    for card_id in ("as_early", "as_blocked", "as_mid"):
+        before = first_outcomes[card_id]
+        after = second_outcomes[card_id]
+        assert before["status"] != after["status"]
+        assert before["sent_at_ms"] != after["sent_at_ms"]
+        assert before["exit_at_ms"] != after["exit_at_ms"]
+        assert before["exit_px"] != after["exit_px"]
+        assert before["exit_reason"] != after["exit_reason"]
+        assert before["gross_r"] != after["gross_r"]
+    left_bars = parse_spot_document(document(first, SPOT_BARS_FILE))
+    right_bars = parse_spot_document(document(second, SPOT_BARS_FILE))
+    left_funding = parse_funding_document(document(first, FUNDING_FILE))
+    right_funding = parse_funding_document(document(second, FUNDING_FILE))
+    assert any(bar.open_time == cutoff for bar in right_bars)
+    assert all(bar.open_time != cutoff for bar in left_bars)
+    decisions = sorted(card.created_at_ms for card in first_cards)
+    decisions.append(cutoff - 1)
+    saw_bar = False
+    saw_prior = False
+    saw_funding = False
+    for decision in decisions:
+        assert decision < cutoff
+        left_view = point_in_time(
+            cards=first_cards,
+            bars=left_bars,
+            funding=left_funding,
+            symbol="BTCUSDT",
+            side="long",
+            decision_ts=decision,
+        )
+        right_view = point_in_time(
+            cards=second_cards,
+            bars=right_bars,
+            funding=right_funding,
+            symbol="BTCUSDT",
+            side="long",
+            decision_ts=decision,
+        )
+        assert left_view == right_view
+        assert prior_card(first_cards, symbol="BTCUSDT", side="long", decision_ts=decision) == prior_card(
+            second_cards, symbol="BTCUSDT", side="long", decision_ts=decision
+        )
+        assert funding_at(left_funding, symbol="BTCUSDT", decision_ts=decision) == funding_at(
+            right_funding, symbol="BTCUSDT", decision_ts=decision
+        )
+        saw_bar = saw_bar or bool(left_view.bars)
+        saw_prior = saw_prior or left_view.prior is not None
+        saw_funding = saw_funding or left_view.funding is not None
+    assert saw_bar and saw_prior and saw_funding

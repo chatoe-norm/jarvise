@@ -6,6 +6,8 @@ round-trip of a stored REAL (``format(value, ".17g")``), parse it as
 in the file stay integers. This is not ``EVAL_REPORT_DECIMALS``.
 
 ``generated_at`` on the manifest is not part of ``manifest_digest``.
+``excluded`` is. A long target at or below entry, and a short target at or
+above entry, is ``target_side``.
 """
 
 from __future__ import annotations
@@ -72,7 +74,7 @@ _CARD_KEYS = frozenset(
 )
 _FUNDING_KEYS = frozenset({"symbol", "at_ms", "rate"})
 _SPOT_KEYS = frozenset({"symbol", "interval", "open_time", "open", "high", "low", "close", "volume"})
-_MANIFEST_KEYS = frozenset({"schema_version", "generated_at", "coin_trend", "files"})
+_MANIFEST_KEYS = frozenset({"schema_version", "generated_at", "coin_trend", "files", "excluded"})
 _FILE_ENTRY_KEYS = frozenset({"name", "sha256", "rows"})
 
 _ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -231,7 +233,7 @@ def sha256_bytes(payload: bytes) -> str:
 
 
 def manifest_digest(manifest: Mapping[str, object]) -> str:
-    """Hash the manifest without ``generated_at``."""
+    """Hash the manifest without ``generated_at``. ``excluded`` stays in the hash."""
     body = {key: value for key, value in manifest.items() if key != "generated_at"}
     return sha256_bytes(dump_json(body))
 
@@ -282,6 +284,7 @@ def verify_manifest(directory: Path) -> dict[str, object]:
         raise EvalSchemaError("manifest_keys")
     if type(manifest.get("schema_version")) is not int or manifest["schema_version"] != SCHEMA_VERSION:
         raise EvalSchemaError("schema_version")
+    _excluded_block(manifest.get("excluded"))
     _exact_int(manifest.get("generated_at"), code="generated_at")
     files = manifest.get("files")
     if not isinstance(files, dict) or set(files) != set(FILE_NAMES):
@@ -327,6 +330,14 @@ def verify_manifest(directory: Path) -> dict[str, object]:
     return manifest
 
 
+def _excluded_block(value: object) -> None:
+    if not isinstance(value, dict) or set(value) != {"promoted_later"}:
+        raise EvalSchemaError("excluded")
+    count = value.get("promoted_later")
+    if type(count) is not int or count < 0:
+        raise EvalSchemaError("excluded")
+
+
 def _load_named(directory: Path, name: str) -> object:
     try:
         return json.loads((directory / name).read_text(encoding="ascii"))
@@ -355,6 +366,10 @@ def _card(value: object) -> EvalCard:
         raise EvalSchemaError("stop_side")
     if side == "short" and Decimal(stop) <= Decimal(entry):
         raise EvalSchemaError("stop_side")
+    if side == "long" and Decimal(target) <= Decimal(entry):
+        raise EvalSchemaError("target_side")
+    if side == "short" and Decimal(target) >= Decimal(entry):
+        raise EvalSchemaError("target_side")
     created = _exact_int(row.get("created_at_ms"), code="created_at_ms")
     expires = _exact_int(row.get("expires_at_ms"), code="expires_at_ms")
     if expires < created:

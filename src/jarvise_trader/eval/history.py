@@ -27,6 +27,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 
+from jarvise_trader.eval.bounds import catalog_int_bounds
 from jarvise_trader.eval.cards import EvalCard, FundingRow, SpotBar
 from jarvise_trader.klines import fetch_closed_klines
 from jarvise_trader.settings import TraderSettings
@@ -161,7 +162,8 @@ def require_decision_step(step_min: object, sim_tf: object) -> int:
     interval_min = step_ms // 60_000
     if interval_min < 1 or step_min % interval_min != 0:
         raise EvalConfigError("decision_step_not_multiple")
-    if step_min < 5 or step_min > 240:
+    lower, upper = catalog_int_bounds("EVAL_DECISION_STEP_MIN")
+    if step_min < lower or step_min > upper:
         raise EvalConfigError("decision_step_bounds")
     return step_min
 
@@ -316,6 +318,10 @@ def assess_coverage(
 
     An interior gap excludes the span even when the percentage would pass.
     Missing opens are reported and not filled. ``bars`` is not modified.
+    A bar that names another source, symbol, or interval raises
+    ``series_mismatch`` and is not counted. No bars for this series is
+    ``no_bars``, which is an exclusion. Two different bars with one
+    ``open_time`` raise ``duplicate_open``. Identical copies collapse.
     """
     if isinstance(min_pct, bool) or not isinstance(min_pct, (int, float)):
         raise EvalDataError("coverage_pct")
@@ -326,12 +332,24 @@ def assess_coverage(
     expected = expected_opens(start_ms, end_ms, step)
     if not expected:
         return (), _exclusion(source, symbol, interval, start_ms, end_ms, 0, 0, "empty_window", ())
-    expected_set = set(expected)
-    by_open: dict[int, object] = {}
+    matched: list[object] = []
     for bar in bars:
+        if not _same_series(bar, source, symbol, interval):
+            raise EvalDataError("series_mismatch")
+        matched.append(bar)
+    if not matched:
+        return (), _exclusion(
+            source, symbol, interval, start_ms, end_ms, 0, len(expected), "no_bars", expected
+        )
+    by_open: dict[int, object] = {}
+    for bar in matched:
         open_time = _open_time_of(bar)
-        if open_time in expected_set and open_time not in by_open:
+        previous = by_open.get(open_time)
+        if previous is None:
             by_open[open_time] = bar
+            continue
+        if _bar_signature(previous) != _bar_signature(bar):
+            raise EvalDataError("duplicate_open")
     missing = tuple(open_time for open_time in expected if open_time not in by_open)
     interior = _interior_gaps(expected, set(by_open))
     present = len(expected) - len(missing)
@@ -457,6 +475,33 @@ def _cache_complete(
         except SourceError:
             return False
     return True
+
+
+def _same_series(bar: object, source: str, symbol: str, interval: str) -> bool:
+    """False when the bar names a different source, symbol, or interval.
+
+    A bar that does not carry one of those attributes does not name another
+    series. A named mismatch is never counted.
+    """
+    for attr, expected in (("source", source), ("symbol", symbol), ("interval", interval)):
+        if not hasattr(bar, attr):
+            continue
+        if getattr(bar, attr) != expected:
+            return False
+    return True
+
+
+def _bar_signature(bar: object) -> tuple[tuple[str, object], ...]:
+    fields = getattr(bar, "__dataclass_fields__", None)
+    if isinstance(fields, dict):
+        return tuple((name, getattr(bar, name)) for name in fields)
+    data = getattr(bar, "__dict__", None)
+    if isinstance(data, dict):
+        return tuple(sorted((str(key), value) for key, value in data.items()))
+    slots = getattr(type(bar), "__slots__", None)
+    if isinstance(slots, tuple) and slots:
+        return tuple((name, getattr(bar, name, None)) for name in slots if isinstance(name, str))
+    raise EvalDataError("bar_type")
 
 
 def _open_time_of(bar: object) -> int:

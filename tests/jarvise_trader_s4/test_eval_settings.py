@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 
 import pytest
 
@@ -147,3 +148,43 @@ def test_new_key_bounds_fall_back(key: str, caplog: pytest.LogCaptureFixture) ->
         assert relative not in caplog.text
     else:
         raise AssertionError(spec.kind)
+
+
+def test_decision_step_and_timeout_read_catalog_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    from jarvise_trader.eval.bounds import catalog_int_bounds
+    from jarvise_trader.eval.history import EvalConfigError, require_decision_step
+    from jarvise_trader.eval.http_transport import PublicKlineTransport, TransportError
+
+    step = _spec("EVAL_DECISION_STEP_MIN")
+    timeout = _spec("EVAL_HTTP_TIMEOUT_S")
+    assert catalog_int_bounds(step.key) == (step.minimum, step.maximum)
+    assert catalog_int_bounds(timeout.key) == (timeout.minimum, timeout.maximum)
+    assert require_decision_step(step.minimum, "5m") == step.minimum
+    assert require_decision_step(step.maximum, "5m") == step.maximum
+    patched = []
+    for spec in settings_catalog():
+        if spec.key == "EVAL_DECISION_STEP_MIN":
+            patched.append(replace(spec, minimum=15, maximum=15))
+        elif spec.key == "EVAL_HTTP_TIMEOUT_S":
+            patched.append(replace(spec, minimum=7, maximum=7))
+        else:
+            patched.append(spec)
+    monkeypatch.setattr("jarvise_trader.eval.bounds.settings_catalog", lambda: tuple(patched))
+    assert catalog_int_bounds("EVAL_DECISION_STEP_MIN") == (15, 15)
+    assert require_decision_step(15, "5m") == 15
+    with pytest.raises(EvalConfigError, match="decision_step_bounds"):
+        require_decision_step(30, "5m")
+    opened = {"n": 0}
+
+    def opener(_request: object, _timeout: int) -> object:
+        opened["n"] += 1
+        raise AssertionError("opened")
+
+    with pytest.raises(TransportError, match="bad_timeout"):
+        PublicKlineTransport(_load({"HERMES_EVAL_FETCH_ON": "true"}), opener=opener)  # type: ignore[arg-type]
+    assert opened["n"] == 0
+    PublicKlineTransport(
+        _load({"HERMES_EVAL_FETCH_ON": "true", "HERMES_EVAL_HTTP_TIMEOUT_S": "7"}),
+        opener=opener,  # type: ignore[arg-type]
+    )
+    assert opened["n"] == 0

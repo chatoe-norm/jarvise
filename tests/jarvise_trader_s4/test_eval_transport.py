@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import urllib.error
+import urllib.request
+
 import pytest
 
-from jarvise_trader.eval.http_transport import PublicKlineTransport, TransportError
+from jarvise_trader.eval.http_transport import PublicKlineTransport, TransportError, public_opener
 from jarvise_trader.settings import load_trader_settings
 from jarvise_trader.sources import DECLARED_SOURCES
 
@@ -73,7 +76,11 @@ def test_bad_host_and_http_errors_do_not_leak() -> None:
         transport("https://evil.example/api/v3/klines", {"symbol": "BTCUSDT", "interval": "1h", "limit": "1"})
     assert opener.calls == []
 
-    def explode(_request: object, _timeout: int) -> _Body:
+    calls = {"n": 0}
+
+    def explode(_request: object, timeout: int) -> _Body:
+        calls["n"] += 1
+        assert timeout == 7
         raise OSError("https://secret.example/do-not-print")
 
     failing = PublicKlineTransport(_on(), opener=explode)
@@ -81,7 +88,35 @@ def test_bad_host_and_http_errors_do_not_leak() -> None:
         failing(
             DECLARED_SOURCES["binance_spot"].origin, {"symbol": "BTCUSDT", "interval": "1h", "limit": "1"}
         )
+    assert calls["n"] == 1
     assert "secret.example" not in str(caught.value)
+
+    def http_fail(_request: object, timeout: int) -> _Body:
+        calls["n"] += 1
+        assert timeout == 7
+        raise urllib.error.HTTPError("https://secret.example/do-not-print", 302, "Found", hdrs=None, fp=None)
+
+    http_failing = PublicKlineTransport(_on(), opener=http_fail)
+    with pytest.raises(TransportError, match="kline_http_failed") as http_caught:
+        http_failing(
+            DECLARED_SOURCES["binance_spot"].origin, {"symbol": "BTCUSDT", "interval": "1h", "limit": "1"}
+        )
+    assert calls["n"] == 2
+    assert "secret.example" not in str(http_caught.value)
+    opener = public_opener()
+    redirectors = [
+        handler for handler in opener.handlers if isinstance(handler, urllib.request.HTTPRedirectHandler)
+    ]
+    assert len(redirectors) == 1
+    handler = redirectors[0]
+    assert type(handler) is not urllib.request.HTTPRedirectHandler
+    request = urllib.request.Request("https://api.binance.com/api/v3/klines", method="GET")
+    for newurl in (
+        "https://192.168.0.1/api/v3/klines",
+        "http://api.binance.com/api/v3/klines",
+        "https://api.binance.com/api/v3/not-klines",
+    ):
+        assert handler.redirect_request(request, None, 302, "Found", {}, newurl) is None
     object_body = PublicKlineTransport(_on(), opener=_Opener(b'{"a": 1}'))
     with pytest.raises(TransportError, match="malformed kline row"):
         object_body(

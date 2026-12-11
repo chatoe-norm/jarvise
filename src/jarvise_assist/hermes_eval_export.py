@@ -2,16 +2,39 @@
 
 Run ``python -m jarvise_assist.hermes_eval_export --db <ledger-copy>``.
 The ledger is opened with ``mode=ro&immutable=1`` and ``PRAGMA query_only=ON``.
-A ``-wal`` or ``-shm`` file beside the copy is ``unclean_copy``. A missing
-path is ``missing_db`` and is not created.
+A symlink, including a symlinked parent other than the macOS ``/var`` and
+``/tmp`` prefixes, is ``linked_db``. ``-wal``, ``-shm``, and ``-journal``
+files beside the real path are ``unclean_copy``. A missing path is
+``missing_db`` and is not created.
 
 SQL identifiers come from ``ALLOWLIST`` only. Outcome rows are a separate
 file. ``pnl_usdt`` is not selected: results of this export are prices, R, and
 rates, not money amounts.
 
+A card with ``sent_at_ms`` set and ``sent_at_ms > created_at_ms`` was promoted
+after the hold. The later prices were not known at ``created_at_ms``, so the
+row is ``promoted_later`` and is left out of ``cards.json``, ``outcomes.json``,
+and the spot and funding queries. The manifest records
+``excluded.promoted_later``. ``sent_at_ms`` is selected only for that test
+and is not written on a card. A null ``sent_at_ms``, or one equal to
+``created_at_ms``, is not promoted.
+
+Funding is read for the card pair and its base coin (``BTCUSDT`` and ``BTC``,
+the same quote strip as the assist track). The file stores the card pair.
+Two different non-null rates for one normalised symbol and timestamp are
+``funding_collision``. Identical rates collapse. One source symbol keeps the
+earliest ``ingested_at``. Two card pairs that share a base are
+``funding_alias_collision``.
+
+Spot history starts at the interval boundary at or before the first decision,
+minus ``EMA200_HISTORY_BARS`` intervals. The query then uses the earlier of
+that seed and the window start, so an unaligned decision still has a full
+closed-bar seed and a late first card does not drop the requested window.
+
 The window is ``EVAL_WINDOW_START_MS`` / ``EVAL_WINDOW_END_MS``. When both
 are 0, pass ``--lock-date-ms``. This module does not read the clock for that
 window. ``generated_at`` is supplied by the caller; the CLI stamps it.
+``excluded`` is part of the manifest digest. Only ``generated_at`` is left out.
 """
 
 from __future__ import annotations
@@ -121,33 +144,51 @@ class EvalExportError(RuntimeError):
     """The export refused the copy or a row. The message is a code."""
 
 
-def sql_statements(*, kind_count: int, symbol_count: int) -> tuple[str, ...]:
+def sql_statements(
+    *,
+    kind_count: int,
+    symbol_count: int,
+    funding_symbol_count: int | None = None,
+) -> tuple[str, ...]:
     """SQL this exporter can run. Identifiers are allowlist constants."""
+    funding_count = symbol_count if funding_symbol_count is None else funding_symbol_count
     statements = [
         "PRAGMA query_only=ON",
         *(_table_info(table) for table in _TABLE_ORDER),
         _card_sql(kind_count),
         _outcome_sql(kind_count),
     ]
+    if funding_count:
+        statements.append(_funding_sql(funding_count))
     if symbol_count:
-        statements.append(_funding_sql(symbol_count))
         statements.append(_spot_sql(symbol_count))
     return tuple(_guard(statement) for statement in statements)
 
 
+_SYSTEM_SYMLINKS = {"/var": "/private/var", "/tmp": "/private/tmp"}
+_SIDECARS = ("-wal", "-shm", "-journal")
+_QUOTES = ("USDT", "USD", "BUSD", "USDC")
+
+
 def open_ledger_copy(path: Path) -> sqlite3.Connection:
-    """Open an existing copy read-only. Do not create the file or a sidecar."""
+    """Open an existing copy read-only. Do not create the file or a sidecar.
+
+    A symlink is refused before the file is opened. Sidecars are checked
+    beside the real path, and that same path is the one SQLite opens.
+    """
     if not isinstance(path, Path):
         path = Path(path)
-    if not path.is_file():
-        raise EvalExportError("missing_db")
     text = os.fspath(path)
-    for suffix in ("-wal", "-shm"):
-        if os.path.exists(text + suffix):
+    if _linked_copy(text):
+        raise EvalExportError("linked_db")
+    real = os.path.realpath(text)
+    if not os.path.isfile(real):
+        raise EvalExportError("missing_db")
+    for suffix in _SIDECARS:
+        if os.path.exists(real + suffix):
             raise EvalExportError("unclean_copy")
-    absolute = path if path.is_absolute() else path.resolve()
     try:
-        conn = sqlite3.connect(f"{absolute.as_uri()}?mode=ro&immutable=1", uri=True)
+        conn = sqlite3.connect(f"{Path(real).as_uri()}?mode=ro&immutable=1", uri=True)
     except sqlite3.Error:
         raise EvalExportError("ledger_open_failed") from None
     conn.row_factory = sqlite3.Row
@@ -194,31 +235,36 @@ def export_eval(
         window_params = (cohort, *kinds, start_ms, end_ms)
         card_rows = conn.execute(card_sql, window_params).fetchall()
         outcome_rows = conn.execute(outcome_sql, window_params).fetchall()
+        kept_cards, promoted_cards = _without_promoted(card_rows)
+        kept_outcomes, promoted_outcomes = _without_promoted(outcome_rows)
+        if promoted_cards != promoted_outcomes:
+            raise EvalExportError("outcome_mismatch")
+        promoted_later = len(promoted_cards)
         cards = tuple(
             sorted(
-                (_card_from_row(row) for row in card_rows),
+                (_card_from_row(row) for row in kept_cards),
                 key=lambda card: (card.created_at_ms, card.id),
             )
         )
-        outcomes = tuple(sorted((_outcome_from_row(row) for row in outcome_rows), key=lambda item: item.id))
+        outcomes = tuple(sorted((_outcome_from_row(row) for row in kept_outcomes), key=lambda item: item.id))
         if {card.id for card in cards} != {item.id for item in outcomes}:
             raise EvalExportError("outcome_mismatch")
         symbols = tuple(sorted({card.symbol for card in cards}))
         funding_db: list[sqlite3.Row] = []
         spot_db: list[sqlite3.Row] = []
         if symbols:
+            _reject_funding_alias(symbols)
             first = min(card.created_at_ms for card in cards)
-            seed_4h = first - history_bars * INTERVAL_MS["4h"]
-            seed_1h = first - history_bars * INTERVAL_MS["1h"]
-            funding_sql = _guard(_funding_sql(len(symbols)))
+            seed_4h = _spot_lower_bound(first, INTERVAL_MS["4h"], history_bars, start_ms)
+            seed_1h = _spot_lower_bound(first, INTERVAL_MS["1h"], history_bars, start_ms)
+            funding_symbols = _funding_query_symbols(symbols)
+            funding_sql = _guard(_funding_sql(len(funding_symbols)))
             spot_sql = _guard(_spot_sql(len(symbols)))
             log.append(funding_sql)
             log.append(spot_sql)
-            funding_db = list(conn.execute(funding_sql, (start_ms, end_ms, *symbols)))
+            funding_db = list(conn.execute(funding_sql, (start_ms, end_ms, *funding_symbols)))
             spot_db = list(conn.execute(spot_sql, (seed_4h, end_ms, seed_1h, end_ms, *symbols)))
-        funding = tuple(
-            sorted((_funding_from_row(row) for row in funding_db), key=lambda item: (item.symbol, item.at_ms))
-        )
+        funding = _collapse_funding(funding_db, symbols)
         spots = tuple(
             sorted(
                 (_spot_from_row(row) for row in spot_db),
@@ -237,6 +283,7 @@ def export_eval(
         spots=spots,
         settings=resolved,
         generated_at_ms=generated_at_ms,
+        promoted_later=promoted_later,
     )
     return destination
 
@@ -293,6 +340,7 @@ def _write_dir(
     spots: tuple[SpotBar, ...],
     settings: TraderSettings,
     generated_at_ms: int,
+    promoted_later: int,
 ) -> None:
     rows = {
         CARDS_FILE: [card.to_json() for card in cards],
@@ -314,6 +362,7 @@ def _write_dir(
             role: {"name": name, "sha256": sha256_bytes(blobs[name]), "rows": len(rows[name])}
             for role, name in FILE_NAMES.items()
         },
+        "excluded": {"promoted_later": promoted_later},
     }
     destination.mkdir(parents=True, exist_ok=True)
     for name, blob in blobs.items():
@@ -417,23 +466,6 @@ def _outcome_from_row(row: sqlite3.Row) -> OutcomeRow:
         raise EvalExportError(str(exc)) from None
 
 
-def _funding_from_row(row: sqlite3.Row) -> FundingRow:
-    payload = {
-        "schema_version": SCHEMA_VERSION,
-        "rows": [
-            {
-                "symbol": row["symbol"],
-                "at_ms": row["timestamp"],
-                "rate": format_stored_number(row["funding_rate"]),
-            }
-        ],
-    }
-    try:
-        return parse_funding_document(payload)[0]
-    except EvalSchemaError as exc:
-        raise EvalExportError(str(exc)) from None
-
-
 def _spot_from_row(row: sqlite3.Row) -> SpotBar:
     payload = {
         "schema_version": SCHEMA_VERSION,
@@ -472,7 +504,7 @@ def _table_info(table: str) -> str:
 def _card_sql(kind_count: int) -> str:
     return (
         "SELECT "
-        + _columns("s", "assist_signal", _CARD_SIGNAL)
+        + _columns("s", "assist_signal", _CARD_SIGNAL + ("sent_at_ms",))
         + ", "
         + _columns("t", "assist_track", _CARD_TRACK)
         + ", "
@@ -488,7 +520,7 @@ def _card_sql(kind_count: int) -> str:
 def _outcome_sql(kind_count: int) -> str:
     return (
         "SELECT "
-        + _columns("s", "assist_signal", _OUTCOME_SIGNAL)
+        + _columns("s", "assist_signal", _OUTCOME_SIGNAL + ("created_at_ms",))
         + ", "
         + _columns("t", "assist_track", _OUTCOME_TRACK)
         + " FROM assist_signal AS s"
@@ -501,18 +533,16 @@ def _outcome_sql(kind_count: int) -> str:
 def _funding_sql(symbol_count: int) -> str:
     _known_table("derivatives_analytics")
     return (
-        "SELECT d.symbol, d.timestamp, d.funding_rate"
-        " FROM derivatives_analytics AS d"
-        " INNER JOIN ("
-        "SELECT symbol, timestamp, MIN(ingested_at) AS ingested_at"
-        " FROM derivatives_analytics"
-        " WHERE timestamp >= ? AND timestamp < ? AND symbol IN ("
+        "SELECT "
+        + _columns(
+            "d",
+            "derivatives_analytics",
+            ("symbol", "timestamp", "funding_rate", "ingested_at"),
+        )
+        + " FROM derivatives_analytics AS d"
+        + " WHERE d.timestamp >= ? AND d.timestamp < ? AND d.symbol IN ("
         + _qmarks(symbol_count)
-        + ") AND funding_rate IS NOT NULL"
-        " GROUP BY symbol, timestamp"
-        ") AS picked"
-        " ON d.symbol = picked.symbol AND d.timestamp = picked.timestamp"
-        " AND d.ingested_at = picked.ingested_at"
+        + ") AND d.funding_rate IS NOT NULL"
     )
 
 
@@ -568,6 +598,146 @@ def _guard(sql: str) -> str:
     ):
         raise EvalExportError("sql_rejected")
     return sql
+
+
+def _linked_copy(text: str) -> bool:
+    """True when the caller path walks through a symlink.
+
+    macOS resolves ``/var`` to ``/private/var`` and ``/tmp`` to ``/private/tmp``.
+    Those two prefixes are the system path, not a ledger the caller linked.
+    Every other symlink, including a linked parent directory, is refused.
+    """
+    if os.path.islink(text):
+        return True
+    absolute = os.path.abspath(text)
+    parts = Path(absolute).parts
+    walked = parts[0]
+    for part in parts[1:]:
+        walked = os.path.join(walked, part)
+        if not os.path.islink(walked):
+            continue
+        if _SYSTEM_SYMLINKS.get(walked) == os.path.realpath(walked):
+            continue
+        return True
+    return False
+
+
+def _promoted_later(sent_at_ms: object, created_at_ms: object) -> bool:
+    if sent_at_ms is None:
+        return False
+    if type(sent_at_ms) is not int or type(created_at_ms) is not int:
+        raise EvalExportError("promoted_later")
+    return sent_at_ms > created_at_ms
+
+
+def _without_promoted(rows: Sequence[sqlite3.Row]) -> tuple[list[sqlite3.Row], set[str]]:
+    kept: list[sqlite3.Row] = []
+    excluded: set[str] = set()
+    for row in rows:
+        card_id = row["id"]
+        if not isinstance(card_id, str):
+            raise EvalExportError("promoted_later")
+        if _promoted_later(row["sent_at_ms"], row["created_at_ms"]):
+            excluded.add(card_id)
+        else:
+            kept.append(row)
+    return kept, excluded
+
+
+def _spot_lower_bound(first_decision: int, interval_ms: int, history_bars: int, window_start: int) -> int:
+    """Earliest spot open the query may use for one interval.
+
+    ``aligned`` is the boundary at or before the first decision. The seed is
+    ``history_bars`` intervals before that boundary, which still leaves that
+    many closed bars when ``first_decision`` is not itself aligned. The bound
+    is then the earlier of the seed and ``window_start``.
+    """
+    if interval_ms <= 0 or history_bars < 1:
+        raise EvalExportError("history_bars")
+    aligned = (first_decision // interval_ms) * interval_ms
+    seed_open = aligned - history_bars * interval_ms
+    if window_start < seed_open:
+        return window_start
+    return seed_open
+
+
+def _base_coin(symbol: str) -> str:
+    """Strip a quote suffix. Same order as the assist funding lookup."""
+    coin = symbol.upper()
+    for quote in _QUOTES:
+        if coin.endswith(quote) and len(coin) > len(quote):
+            return coin[: -len(quote)]
+    return coin
+
+
+def _reject_funding_alias(symbols: Sequence[str]) -> None:
+    owner: dict[str, str] = {}
+    for symbol in symbols:
+        base = _base_coin(symbol)
+        previous = owner.get(base)
+        if previous is not None and previous != symbol:
+            raise EvalExportError(f"funding_alias_collision symbol={base}")
+        owner[base] = symbol
+
+
+def _funding_query_symbols(symbols: Sequence[str]) -> tuple[str, ...]:
+    found: set[str] = set()
+    for symbol in symbols:
+        found.add(symbol)
+        found.add(_base_coin(symbol))
+    return tuple(sorted(found))
+
+
+def _collapse_funding(rows: Sequence[sqlite3.Row], card_symbols: Sequence[str]) -> tuple[FundingRow, ...]:
+    """Keep the earliest ingest per source, then one rate per base and time."""
+    pair_for_base = {_base_coin(symbol): symbol for symbol in card_symbols}
+    earliest: dict[tuple[str, int], tuple[int, str]] = {}
+    for row in rows:
+        source = row["symbol"]
+        timestamp = row["timestamp"]
+        ingested = row["ingested_at"]
+        if not isinstance(source, str) or type(timestamp) is not int or type(ingested) is not int:
+            raise EvalExportError("funding_row")
+        try:
+            rate = format_stored_number(row["funding_rate"])
+        except EvalSchemaError as exc:
+            raise EvalExportError(str(exc)) from None
+        key = (source, timestamp)
+        current = earliest.get(key)
+        if current is None or ingested < current[0]:
+            earliest[key] = (ingested, rate)
+            continue
+        if ingested == current[0] and rate != current[1]:
+            raise EvalExportError(f"funding_collision symbol={_base_coin(source)} timestamp={timestamp}")
+    chosen: dict[tuple[str, int], str] = {}
+    for source, timestamp in sorted(earliest):
+        _ingested, rate = earliest[(source, timestamp)]
+        base = _base_coin(source)
+        key = (base, timestamp)
+        current_rate = chosen.get(key)
+        if current_rate is None:
+            chosen[key] = rate
+            continue
+        if current_rate != rate:
+            raise EvalExportError(f"funding_collision symbol={base} timestamp={timestamp}")
+    exported: list[FundingRow] = []
+    for base, timestamp in sorted(chosen):
+        pair = pair_for_base.get(base)
+        if pair is None:
+            raise EvalExportError(f"funding_collision symbol={base} timestamp={timestamp}")
+        exported.append(_funding_from_values(pair, timestamp, chosen[(base, timestamp)]))
+    return tuple(sorted(exported, key=lambda item: (item.symbol, item.at_ms)))
+
+
+def _funding_from_values(symbol: str, at_ms: int, rate: str) -> FundingRow:
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "rows": [{"symbol": symbol, "at_ms": at_ms, "rate": rate}],
+    }
+    try:
+        return parse_funding_document(payload)[0]
+    except EvalSchemaError as exc:
+        raise EvalExportError(str(exc)) from None
 
 
 if __name__ == "__main__":

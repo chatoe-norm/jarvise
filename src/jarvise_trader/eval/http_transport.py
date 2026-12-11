@@ -2,8 +2,10 @@
 
 The callable matches ``fetch_closed_klines``: ``transport(url, params)``
 returns the JSON array of rows. Construction requires ``EVAL_FETCH_ON``.
-This module does not read the process environment. It adds no auth header.
-Tests inject an opener and do not open a socket.
+The default opener does not follow redirects: its redirect handler returns
+``None``, and urllib then raises ``HTTPError``. An injected opener is used
+as given. This module does not read the process environment. It adds no
+auth header. Tests inject an opener and do not open a socket.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ import urllib.request
 from collections.abc import Mapping
 from typing import Protocol
 
+from jarvise_trader.eval.bounds import catalog_int_bounds
 from jarvise_trader.settings import TraderSettings
 from jarvise_trader.sources import SourceError, assert_public_request
 
@@ -34,8 +37,33 @@ class _Opener(Protocol):
     def __call__(self, request: urllib.request.Request, timeout: int) -> _Response: ...
 
 
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """Return ``None`` for every redirect so urllib raises ``HTTPError``."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> None:
+        del req, fp, code, msg, headers, newurl
+        return None
+
+
+def public_opener() -> urllib.request.OpenerDirector:
+    """Stdlib opener whose redirect handler never follows a 3xx."""
+    return urllib.request.build_opener(_RefuseRedirects)
+
+
+def _open_public(request: urllib.request.Request, timeout: int) -> _Response:
+    return public_opener().open(request, timeout=timeout)
+
+
 class PublicKlineTransport:
-    """Unauthenticated GET. ``opener`` defaults to ``urllib.request.urlopen``."""
+    """Unauthenticated GET. ``opener`` defaults to ``public_opener``."""
 
     def __init__(self, settings: TraderSettings, opener: _Opener | None = None) -> None:
         if not isinstance(settings, TraderSettings):
@@ -43,7 +71,8 @@ class PublicKlineTransport:
         if settings.EVAL_FETCH_ON is not True:
             raise TransportError("fetch_off")
         timeout = settings.EVAL_HTTP_TIMEOUT_S
-        if type(timeout) is not int or not 1 <= timeout <= 120:
+        lower, upper = catalog_int_bounds("EVAL_HTTP_TIMEOUT_S")
+        if type(timeout) is not int or timeout < lower or timeout > upper:
             raise TransportError("bad_timeout")
         self._timeout = timeout
         self._opener = opener
@@ -72,13 +101,9 @@ class PublicKlineTransport:
         return list(payload)
 
     def _read(self, request: urllib.request.Request) -> bytes:
-        opener = self._opener
-        if opener is None:
-            with urllib.request.urlopen(request, timeout=self._timeout) as response:
-                body = response.read()
-        else:
-            with opener(request, timeout=self._timeout) as response:
-                body = response.read()
+        opener = _open_public if self._opener is None else self._opener
+        with opener(request, timeout=self._timeout) as response:
+            body = response.read()
         if not isinstance(body, bytes):
             raise TransportError("malformed kline row")
         return body
