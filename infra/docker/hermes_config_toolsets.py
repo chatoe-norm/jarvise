@@ -27,8 +27,14 @@ ending when that line has none.
 Flag off, with no managed marker: any config that cannot be parsed safely
 logs ``config_parse_skipped`` and exits 0 without writing. An explicit
 unsafe toolset the parser identified still refuses. Flag off, with managed
-markers: remove them. If that removal cannot be committed, exit non-zero
-with ``rollback_uncommitted`` (the context MCP must not stay enabled).
+markers: validate ``platform_toolsets`` and any extra exact root
+``mcp_servers:`` first, then remove the marker lines. Unsafe toolsets,
+unsupported syntax inside ``platform_toolsets``, and an extra exact root
+block still refuse, and a quoted spelling cannot hide that exact block.
+Owner YAML outside those regions does not block the removal. If the removal
+cannot be committed, exit non-zero with ``rollback_uncommitted`` (the
+context MCP must not stay enabled). If the marker lines themselves cannot
+be paired unambiguously at column zero, the file is unchanged.
 
 Every mode, including flag-off and ``--check``, opens ``config.yaml`` with
 ``O_NOFOLLOW`` and refuses a symlink, a non-regular file, or an open error.
@@ -82,11 +88,11 @@ _CLOSE_RE = re.compile(r"^# <<< jarvise-context-mcp \(managed\) (?P<slot>[a-z_]+
 _MCP_ROOT_LINE = re.compile(r"^mcp_servers:[ \t]*$")
 _PARSE_SKIP_CODE = "config_parse_skipped"
 _ROLLBACK_UNCOMMITTED = "rollback_uncommitted"
-# After a marker removal these are owner syntax, not an MCP server left behind.
-# mcp_servers_invalid is a skip only when no managed marker was present.
-# explicit_key_unsupported and quoted_key_unsupported are raised for nested and
-# other non-root keys. A column-zero root mcp_servers spelling is
-# mcp_servers_invalid and stays on the _outside_mcp_spelling / duplicate path.
+# Whole-file parser codes that are not, by themselves, an MCP server left
+# behind. Quoted and explicit keys are absent on purpose: inside
+# platform_toolsets they still refuse, and outside it the rollback does not
+# ask the whole-file parser to accept them. A column-zero root mcp_servers
+# spelling stays on the exact-block / _outside_mcp_spelling path.
 _ROLLBACK_SYNTAX_CODES = frozenset(
     {
         "tag_unsupported",
@@ -95,8 +101,6 @@ _ROLLBACK_SYNTAX_CODES = frozenset(
         "merge_unsupported",
         "yaml_parse",
         "yaml_not_mapping",
-        "explicit_key_unsupported",
-        "quoted_key_unsupported",
     }
 )
 
@@ -2234,6 +2238,303 @@ def _commit_parsed(
     return 0
 
 
+def _platform_bounds(lines: list[str]) -> tuple[int, int]:
+    """Column-zero ``platform_toolsets`` block, exclusive of the next root key."""
+    starts = [
+        index for index, line in enumerate(lines) if re.match(r"^platform_toolsets\s*:", line.rstrip("\r\n"))
+    ]
+    if not starts:
+        raise ValueError("missing_platform_toolsets")
+    if len(starts) > 1:
+        raise ValueError("duplicate_platform_toolsets")
+    start = starts[0]
+    end = len(lines)
+    for index in range(start + 1, len(lines)):
+        line = lines[index]
+        if line.strip() and not line.startswith((" ", "\t")) and not line.lstrip().startswith("#"):
+            end = index
+            break
+    return start, end
+
+
+def _yaml_refuse_platform(block: str) -> None:
+    """Refuse the platform block the way PyYAML plus the toolset check does.
+
+    A quoted or explicit child that names an unsafe toolset raises that
+    toolset code. A block PyYAML cannot load falls through to the structural
+    refusal, which is not swallowed later.
+    """
+    assert yaml is not None
+    try:
+        data = yaml.safe_load(block)
+    except yaml.YAMLError:
+        _structural_strip_and_validate(block)
+        raise ValueError("platform_toolsets_not_mapping") from None
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise ValueError("yaml_not_mapping")
+    platform = data.get("platform_toolsets")
+    if platform is None:
+        raise ValueError("missing_platform_toolsets")
+    if not isinstance(platform, dict):
+        raise ValueError("platform_toolsets_not_mapping")
+    _require_toolsets(platform)
+
+
+def _is_skill_flow_rewrite(old: str, new: str) -> bool:
+    old_key = _DIRECT_KEY.match(old)
+    new_key = _DIRECT_KEY.match(new)
+    if old_key is None or new_key is None or old_key.group(2) != new_key.group(2):
+        return False
+    return "skills" in old and "skills" not in new
+
+
+def _diff_block_edits(old_lines: list[str], updated: str, start: int) -> tuple[set[int], dict[int, str]]:
+    """Map a structural skills rewrite back onto original line indexes."""
+    new_lines = updated.splitlines(keepends=True)
+    drops: set[int] = set()
+    rewrites: dict[int, str] = {}
+    new_at = 0
+    for offset, line in enumerate(old_lines):
+        if new_at < len(new_lines) and line == new_lines[new_at]:
+            new_at += 1
+            continue
+        if new_at < len(new_lines) and _is_skill_flow_rewrite(line, new_lines[new_at]):
+            rewrites[start + offset] = new_lines[new_at].rstrip("\r\n")
+            new_at += 1
+            continue
+        if _skills_item_line(line):
+            drops.add(start + offset)
+            continue
+        raise ValueError("rewrite_still_dirty")
+    if new_at != len(new_lines):
+        raise ValueError("rewrite_still_dirty")
+    return drops, rewrites
+
+
+def _lenient_skills_edits(lines: list[str], start: int, end: int) -> tuple[set[int], dict[int, str]]:
+    """Skills line edits for plain children. Quoted and explicit lines stay put.
+
+    The caller has already accepted or refused those spellings via PyYAML.
+    """
+    direct_indent: int | None = None
+    for index in range(start + 1, end):
+        if not lines[index].strip() or lines[index].lstrip().startswith("#"):
+            continue
+        direct_indent = len(lines[index]) - len(lines[index].lstrip(" "))
+        break
+    if direct_indent is None:
+        return set(), {}
+    drops: set[int] = set()
+    rewrites: dict[int, str] = {}
+    index = start + 1
+    while index < end:
+        line = lines[index]
+        if not line.strip() or line.lstrip().startswith("#"):
+            index += 1
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent > direct_indent:
+            index += 1
+            continue
+        if indent < direct_indent:
+            break
+        match = _DIRECT_KEY.match(line)
+        if match is None or match.group(2) not in MANAGED_KEYS:
+            index += 1
+            continue
+        key = match.group(2)
+        rest = _strip_unquoted_inline_comment(match.group(3)).strip()
+        if rest:
+            flow = _parse_flow_list(rest)
+            if flow is not None and "skills" in flow:
+                cleaned = [item for item in flow if item != "skills"]
+                rewrites[index] = f"{match.group(1)}{key}: [{', '.join(cleaned)}]"
+            index += 1
+            continue
+        follower = index + 1
+        while follower < end:
+            item_line = lines[follower]
+            if not item_line.strip() or item_line.lstrip().startswith("#"):
+                follower += 1
+                continue
+            item_match = re.match(r"^(\s+)-\s+(\S+)\s*(#.*)?$", item_line.rstrip("\r\n"))
+            if item_match is None or len(item_match.group(1)) <= indent:
+                break
+            if item_match.group(2) == "skills":
+                drops.add(follower)
+            follower += 1
+        index = follower
+    return drops, rewrites
+
+
+def _platform_rollback_edits(text: str) -> tuple[set[int], dict[int, str]]:
+    """Refuse unsafe or unsupported platform children, and name skills edits.
+
+    PyYAML decides quoted, escaped, and explicit children. Without it, the
+    structural parser's refusal stands, including quoted and explicit keys.
+    """
+    lines = text.splitlines(keepends=True)
+    start, end = _platform_bounds(lines)
+    block = "".join(lines[start:end])
+    if _HAS_YAML:
+        _yaml_refuse_platform(block)
+        return _lenient_skills_edits(lines, start, end)
+    updated, _changed = _structural_strip_and_validate(block)
+    return _diff_block_edits(lines[start:end], updated, start)
+
+
+def _validate_managed_interior(regions: list[_Region]) -> None:
+    """Validate the managed mcp region without scanning the rest of the file."""
+    region = next((item for item in regions if item.slot == "mcp_servers"), None)
+    if region is None:
+        return
+    body = region.interior.lstrip("\n")
+    if not body.startswith("mcp_servers:"):
+        raise ValueError("mcp_servers_invalid")
+    if not body.endswith("\n"):
+        body += "\n"
+    _validate_mcp_structural(body)
+    if _HAS_YAML:
+        _validate_mcp_yaml(body)
+
+
+def _mcp_refusal(parse: str, regions: list[_Region]) -> str | None:
+    """Refusal code for root mcp state, or None when marker removal may proceed.
+
+    An extra exact ``mcp_servers:`` refuses even when a quoted or escaped
+    spelling is also present. A non-exact spelling alone does not refuse.
+    """
+    if _mcp_servers_outside(parse, regions):
+        return "mcp_servers_invalid"
+    try:
+        _validate_mcp_servers(parse)
+    except ValueError as exc:
+        code = str(exc)
+        if code == "ambiguous_scalar":
+            try:
+                _validate_managed_interior(regions)
+            except ValueError as inner:
+                return str(inner)
+            return None
+        if _is_rollback_syntax(code) or _outside_mcp_spelling(parse):
+            return None
+        return code
+    return None
+
+
+def _quote_residue(text: str) -> bool:
+    """True when a quote on ``text`` is not a finished quoted scalar."""
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char in "\"'":
+            try:
+                _body, rest = _read_quoted(text[index:], char)
+            except ValueError:
+                return True
+            index += len(text[index:]) - len(rest)
+            continue
+        index += 1
+    return False
+
+
+def _line_starts_unknown_scalar(line: str) -> bool:
+    """True when this line opens a scalar the structural scanner will not bound.
+
+    A finished quoted scalar (``default: ""``) is not unknown. A tag or anchor
+    in front of an unclosed quote is: the scanner never enters that quote, so
+    later column-zero lines are not known to be outside it.
+    """
+    if not line.strip() or line.lstrip().startswith("#"):
+        return False
+    code = _strip_unquoted_inline_comment(line).rstrip()
+    if not code.strip():
+        return False
+    try:
+        open_quote, block_min, detect_block = _inspect_mcp_line(line, 0, [])
+    except ValueError:
+        return True
+    if open_quote is not None or block_min is not None or detect_block:
+        return False
+    return _quote_residue(code)
+
+
+def _first_unknown_scalar_line(text: str) -> int | None:
+    """First line whose scalar state is unknown, or None when the scan finishes."""
+    lines = text.splitlines()
+    index = 0
+    block_min: int | None = None
+    detect_block = False
+    open_quote: str | None = None
+    open_at: int | None = None
+    while index < len(lines):
+        line = lines[index]
+        if detect_block or block_min is not None:
+            if not line.strip():
+                index += 1
+                continue
+            if "\t" in line[: len(line) - len(line.lstrip(" \t"))]:
+                return index
+            indent = len(line) - len(line.lstrip(" "))
+            if detect_block and block_min is None:
+                if indent == 0:
+                    detect_block = False
+                else:
+                    block_min = indent
+                    detect_block = False
+                    index += 1
+                    continue
+            if block_min is not None and indent >= block_min:
+                index += 1
+                continue
+            block_min = None
+            detect_block = False
+        if open_quote is not None:
+            open_quote, _tail = _quote_closes(line, open_quote)
+            index += 1
+            continue
+        if not line.strip() or line.lstrip().startswith("#"):
+            index += 1
+            continue
+        if _line_starts_unknown_scalar(line):
+            return index
+        try:
+            open_quote, block_min, detect_block = _inspect_mcp_line(line, index, [])
+        except ValueError:
+            return index
+        if open_quote is not None:
+            open_at = index
+        index += 1
+    if open_quote is not None:
+        return 0 if open_at is None else open_at
+    return None
+
+
+def _regions_if_markers_known(text: str) -> list[_Region] | None:
+    """Marker regions that sit entirely before an untracked scalar, or None.
+
+    A column-zero marker at or after the unknown line is not removed. The
+    caller keeps today's ``ambiguous_scalar`` refusal in that case.
+    """
+    lines = text.splitlines(keepends=True)
+    cut = _first_unknown_scalar_line(text)
+    if cut is None:
+        return None
+    for line in lines[cut:]:
+        content = line.rstrip("\r\n")
+        if _OPEN_RE.match(content) or _CLOSE_RE.match(content):
+            return None
+    try:
+        found = _parse_regions("".join(lines[:cut]))
+    except ValueError:
+        return None
+    if not found:
+        return None
+    return found
+
+
 def _outside_mcp_spelling(text: str) -> bool:
     """True when a non-exact column-zero ``mcp_servers`` key sits outside the block.
 
@@ -2268,35 +2569,36 @@ def _rollback_managed(
     regions: list[_Region],
     seen: os.stat_result,
 ) -> int:
-    """Flag off: drop managed regions. Parse problems do not keep MCP enabled.
+    """Flag off: validate the regions that matter, then strip marker lines.
 
-    A rejected managed server, or a second exact ``mcp_servers:`` block, is not
-    removed: the file stays and the process exits non-zero. A column-zero
-    spelling that is not that exact block stays in the file as the owner's key,
-    and the managed regions still come out. Owner syntax that is not an MCP key
-    (anchors, tags, explicit keys, quoted keys) still loses the managed regions.
+    Step 1 refuses an unsafe or unsupported direct child of ``platform_toolsets``,
+    and an extra exact column-zero ``mcp_servers:`` outside the managed region.
+    A quoted or escaped spelling does not hide that exact block, and it does not
+    hide the platform check. Step 2 removes the marker lines when step 1 passes.
+    Owner syntax outside those regions does not block the removal. Skills lines
+    the plain toolset check would remove are removed with the markers. A failed
+    commit still exits non-zero.
     """
     try:
-        _validate_mcp_servers(parse)
+        skill_drops, rewrites = _platform_rollback_edits(parse)
     except ValueError as exc:
-        code = str(exc)
-        if not _is_rollback_syntax(code) and not _outside_mcp_spelling(parse):
-            _emit("refuse", code)
-            return 1
+        _emit("refuse", str(exc))
+        return 1
+    refusal = _mcp_refusal(parse, regions)
+    if refusal is not None:
+        _emit("refuse", refusal)
+        return 1
     bom, parts = _split_document(raw_text)
-    removed_parts = _remove_region_parts(parts, regions)
+    edited = list(parts)
+    for index, content in rewrites.items():
+        _previous, ending = edited[index]
+        edited[index] = (content, ending)
+    drop: set[int] = set(skill_drops)
+    for region in regions:
+        drop.update(range(region.open_index, region.close_index + 1))
+    removed_parts = [part for index, part in enumerate(edited) if index not in drop]
     removed = _lf_from_parts(removed_parts)
-    try:
-        out, skills_changed = strip_and_validate(removed)
-    except ValueError as exc:
-        code = str(exc)
-        if not _is_rollback_syntax(code) and not _outside_mcp_spelling(removed):
-            _emit("refuse", code)
-            return 1
-        # Markers were detected, so (c) does not apply. Keep the removal.
-        out = removed
-        skills_changed = False
-    ended = bom + _join_ended(_parts_after_validate(removed_parts, out))
+    ended = bom + _join_ended(removed_parts)
     status = _commit_parsed(
         path,
         raw_text,
@@ -2306,8 +2608,8 @@ def _rollback_managed(
         rolling_back=True,
         enabled=False,
     )
-    if status == 0 and _normalize_newlines(out) != parse:
-        if skills_changed:
+    if status == 0 and removed != parse:
+        if skill_drops or rewrites:
             print("[hermes-config] stripped skills from platform_toolsets")
         print("[hermes-config] context_mcp_off")
     return status
@@ -2334,21 +2636,30 @@ def process_path(
     # Precedence when the flag is off:
     # (c) No managed marker, and the file cannot be parsed safely: log
     #     config_parse_skipped and exit 0 without writing.
-    # (a) Managed markers are present: remove them. If that removal cannot
-    #     be committed, exit non-zero with rollback_uncommitted. Do not exit 0
-    #     while the context MCP is still enabled.
+    # (a) Managed markers are present: validate platform_toolsets and any
+    #     extra exact root mcp_servers block, then remove the marker lines.
+    #     If that removal cannot be committed, exit non-zero with
+    #     rollback_uncommitted. Do not exit 0 while the context MCP is still
+    #     enabled. A scalar the scanner cannot bound does not block removal
+    #     when every marker line is unambiguously before that scalar.
     bom, parts = _split_document(raw_text)
     parse = _lf_from_parts(parts)
     try:
         regions = _parse_regions(parse)
     except ValueError as exc:
         code = str(exc)
+        recovered: list[_Region] | None = None
         # No column-zero marker: an unreadable scalar is not a managed region.
-        if not enabled_flag and not _has_column0_marker(parse) and _is_parse_skip(code):
+        if not enabled_flag and code == "ambiguous_scalar" and _has_column0_marker(parse):
+            recovered = _regions_if_markers_known(parse)
+        if recovered is not None:
+            regions = recovered
+        elif not enabled_flag and not _has_column0_marker(parse) and _is_parse_skip(code):
             _emit("skip", _PARSE_SKIP_CODE)
             return 0
-        _emit("refuse", code)
-        return 1
+        else:
+            _emit("refuse", code)
+            return 1
     if not enabled_flag and not regions:
         decision = _flag_off_decision(parse)
         if decision is not None:
