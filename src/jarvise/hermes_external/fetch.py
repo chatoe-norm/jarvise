@@ -8,19 +8,22 @@ reason code, and stored rows never contain the URL.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
 import re
 import socket
+import ssl
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+import httpcore
 import httpx
 
 from jarvise.hermes_external.constants import (
@@ -45,9 +48,6 @@ _HOST_COINGECKO = "coingecko"
 _HOST_FRED = "fred"
 _HOST_ALPHA = "alphavantage"
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
-# Slack so a phase timeout scheduled for the remaining budget still counts as
-# the wall-clock deadline when the socket wakes a few milliseconds early.
-_DEADLINE_GRACE_S = 0.05
 # Above this absolute millisecond value, int(float) and datetime can raise.
 _MAX_ABS_MS = 10_000_000_000_000
 
@@ -103,15 +103,237 @@ def _response_encoded(response: httpx.Response) -> bool:
     return False
 
 
-def _phase_timeout(per_phase_s: float, deadline_at: float, clock: Callable[[], float]) -> httpx.Timeout:
-    """Per-phase timeout clamped to the time still left on the wall clock."""
-    remaining = deadline_at - clock()
-    if remaining <= 0:
+class _Budget:
+    """Wall-clock budget shared by the request thread and the watchdog."""
+
+    def __init__(
+        self,
+        deadline_at: float,
+        clock: Callable[[], float],
+        per_phase_s: float,
+        epsilon_s: float,
+        poll_s: float,
+    ) -> None:
+        self.deadline_at = deadline_at
+        self.clock = clock
+        self.per_phase_s = per_phase_s
+        self.epsilon_s = epsilon_s
+        self.poll_s = poll_s
+        self.expired = False
+        self._streams: list[_DeadlineStream] = []
+        self._lock = threading.Lock()
+
+    def remaining(self) -> float:
+        return self.deadline_at - self.clock()
+
+    def near_deadline(self) -> bool:
+        return self.expired or self.remaining() <= self.epsilon_s
+
+    def phase(self, requested: float | None = None) -> float:
+        """``min(setting, requested, remaining)``. Zero time left is the deadline."""
+        remaining = self.remaining()
+        if self.expired or remaining <= 0:
+            self.expired = True
+            raise _DeadlineExceeded
+        cap = self.per_phase_s if requested is None else min(self.per_phase_s, requested)
+        phase = min(cap, remaining)
+        if phase <= 0:
+            self.expired = True
+            raise _DeadlineExceeded
+        return phase
+
+    def httpx_timeout(self) -> httpx.Timeout:
+        phase = self.phase(self.per_phase_s)
+        return httpx.Timeout(connect=phase, read=phase, write=phase, pool=phase)
+
+    def note(self, stream: _DeadlineStream) -> None:
+        with self._lock:
+            self._streams.append(stream)
+        if self.expired or self.remaining() <= 0:
+            self.expired = True
+            stream.close()
+            raise _DeadlineExceeded
+
+    def close_streams(self) -> None:
+        with self._lock:
+            streams = list(self._streams)
+        for stream in streams:
+            stream.close()
+
+
+class _DeadlineStream(httpcore.NetworkStream):
+    """Recompute the phase timeout on every read, write, and TLS start."""
+
+    def __init__(self, inner: httpcore.NetworkStream, budget: _Budget) -> None:
+        self._inner = inner
+        self._budget = budget
+        self._closed = False
+
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        phase = self._budget.phase(timeout)
+        try:
+            return self._inner.read(max_bytes, phase)
+        except _DeadlineExceeded:
+            raise
+        except Exception:
+            self._raise_if_late()
+            raise
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        phase = self._budget.phase(timeout)
+        try:
+            self._inner.write(buffer, phase)
+        except _DeadlineExceeded:
+            raise
+        except Exception:
+            self._raise_if_late()
+            raise
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._inner.close()
+        except Exception:
+            return
+
+    def start_tls(
+        self,
+        ssl_context: ssl.SSLContext,
+        server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> httpcore.NetworkStream:
+        phase = self._budget.phase(timeout)
+        try:
+            inner = self._inner.start_tls(ssl_context, server_hostname, phase)
+        except _DeadlineExceeded:
+            raise
+        except Exception:
+            self._raise_if_late()
+            raise
+        wrapped = _DeadlineStream(inner, self._budget)
+        self._budget.note(wrapped)
+        return wrapped
+
+    def get_extra_info(self, info: str) -> Any:
+        return self._inner.get_extra_info(info)
+
+    def _raise_if_late(self) -> None:
+        if self._budget.near_deadline():
+            self._budget.expired = True
+            raise _DeadlineExceeded from None
+
+
+class _DeadlineBackend(httpcore.NetworkBackend):
+    """Bound DNS, connect, and TLS by the time still left."""
+
+    def __init__(self, inner: httpcore.NetworkBackend, budget: _Budget) -> None:
+        self._inner = inner
+        self._budget = budget
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.NetworkStream:
+        self._budget.phase(timeout)
+        address = host if _ip_literal(host) else _resolve(host, port, self._budget)
+        phase = self._budget.phase(timeout)
+        try:
+            inner = self._inner.connect_tcp(
+                address,
+                port,
+                timeout=phase,
+                local_address=local_address,
+                socket_options=socket_options,
+            )
+        except _DeadlineExceeded:
+            raise
+        except Exception:
+            if self._budget.near_deadline():
+                self._budget.expired = True
+                raise _DeadlineExceeded from None
+            raise
+        wrapped = _DeadlineStream(inner, self._budget)
+        self._budget.note(wrapped)
+        return wrapped
+
+    def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.NetworkStream:
+        phase = self._budget.phase(timeout)
+        inner = self._inner.connect_unix_socket(path, timeout=phase, socket_options=socket_options)
+        wrapped = _DeadlineStream(inner, self._budget)
+        self._budget.note(wrapped)
+        return wrapped
+
+    def sleep(self, seconds: float) -> None:
+        remaining = self._budget.remaining()
+        if self._budget.expired or remaining <= 0:
+            self._budget.expired = True
+            raise _DeadlineExceeded
+        self._inner.sleep(min(seconds, remaining))
+
+
+def _ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
+def _resolve(host: str, port: int, budget: _Budget) -> str:
+    """Resolve ``host`` on a side thread and stop waiting when the budget ends."""
+    remaining = budget.remaining()
+    if budget.expired or remaining <= 0:
+        budget.expired = True
         raise _DeadlineExceeded
-    phase = min(per_phase_s, remaining)
-    if phase <= 0:
+    holder: dict[str, object] = {}
+
+    def work() -> None:
+        try:
+            holder["result"] = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            holder["error"] = exc
+
+    thread = threading.Thread(target=work, name="hermes-external-dns", daemon=True)
+    thread.start()
+    thread.join(min(budget.per_phase_s, remaining))
+    if thread.is_alive():
+        budget.expired = True
         raise _DeadlineExceeded
-    return httpx.Timeout(connect=phase, read=phase, write=phase, pool=phase)
+    error = holder.get("error")
+    if isinstance(error, OSError):
+        raise error
+    result = holder.get("result")
+    if not isinstance(result, list) or not result:
+        raise OSError(0, "dns empty")
+    sockaddr = result[0][4]
+    if not isinstance(sockaddr, tuple) or not sockaddr:
+        raise OSError(0, "dns empty")
+    address = sockaddr[0]
+    if not isinstance(address, str) or address == "":
+        raise OSError(0, "dns empty")
+    return address
+
+
+def _bind_deadline(client: httpx.Client, budget: _Budget) -> None:
+    transport = getattr(client, "_transport", None)
+    pool = getattr(transport, "_pool", None)
+    if pool is None:
+        return
+    current = getattr(pool, "_network_backend", None)
+    if isinstance(current, _DeadlineBackend) or not isinstance(current, httpcore.NetworkBackend):
+        return
+    pool._network_backend = _DeadlineBackend(current, budget)
 
 
 def _abort_open_sockets(client: httpx.Client) -> None:
@@ -142,20 +364,25 @@ def _abort_open_sockets(client: httpx.Client) -> None:
 
 
 @contextmanager
-def _deadline_watch(
-    client: httpx.Client,
-    deadline_at: float,
-    clock: Callable[[], float],
-) -> Iterator[None]:
+def _deadline_watch(client: httpx.Client, budget: _Budget) -> Iterator[None]:
+    """Poll until the request ends.
+
+    Before the deadline the loop only waits. Once the deadline passes it marks
+    the budget expired and closes whatever socket is visible. If none is
+    visible yet, it keeps polling so the socket is closed as soon as it appears.
+    """
     stop = threading.Event()
 
     def run() -> None:
         while not stop.is_set():
-            remaining = deadline_at - clock()
+            remaining = budget.remaining()
             if remaining <= 0:
+                budget.expired = True
+                budget.close_streams()
                 _abort_open_sockets(client)
-                return
-            stop.wait(0.05 if remaining > 0.05 else remaining)
+                stop.wait(budget.poll_s)
+                continue
+            stop.wait(min(budget.poll_s, remaining))
 
     thread = threading.Thread(target=run, name="hermes-external-deadline", daemon=True)
     thread.start()
@@ -163,16 +390,15 @@ def _deadline_watch(
         yield
     finally:
         stop.set()
-        thread.join(timeout=1.0)
+        thread.join(timeout=max(budget.epsilon_s, budget.poll_s))
 
 
 def _deadline_or_transport(
     host: str,
     exc: BaseException,
-    deadline_at: float,
-    clock: Callable[[], float],
+    budget: _Budget,
 ) -> ProviderResult:
-    if clock() >= deadline_at - _DEADLINE_GRACE_S:
+    if budget.near_deadline():
         _log_failure(host, "deadline", exc)
         return ProviderResult("error", "deadline")
     _log_failure(host, "transport", exc)
@@ -220,9 +446,15 @@ def _get_json(
     """GET one JSON object. The return value and logs never include the URL."""
     settings = load_external_settings()
     now = _clock(clock)
-    deadline_at = now() + settings.http_deadline_s
+    budget = _Budget(
+        now() + settings.http_deadline_s,
+        now,
+        settings.http_timeout_s,
+        settings.deadline_epsilon_s,
+        settings.watchdog_poll_s,
+    )
     try:
-        timeout = _phase_timeout(settings.http_timeout_s, deadline_at, now)
+        timeout = budget.httpx_timeout()
     except _DeadlineExceeded:
         _log_failure(host, "deadline")
         return ProviderResult("error", "deadline")
@@ -236,12 +468,22 @@ def _get_json(
             trust_env=False,
             headers={"Accept-Encoding": "identity"},
         ) as client:
-            with _deadline_watch(client, deadline_at, now):
+            _bind_deadline(client, budget)
+            with _deadline_watch(client, budget):
+                try:
+                    timeout = budget.httpx_timeout()
+                except _DeadlineExceeded:
+                    _log_failure(host, "deadline")
+                    return ProviderResult("error", "deadline")
+                client.timeout = timeout
                 request = client.build_request("GET", url, params=params, headers=request_headers)
                 try:
                     response = client.send(request, stream=True)
-                except httpx.HTTPError as exc:
-                    return _deadline_or_transport(host, exc, deadline_at, now)
+                except _DeadlineExceeded:
+                    _log_failure(host, "deadline")
+                    return ProviderResult("error", "deadline")
+                except (httpx.HTTPError, OSError) as exc:
+                    return _deadline_or_transport(host, exc, budget)
                 try:
                     try:
                         response.raise_for_status()
@@ -256,7 +498,7 @@ def _get_json(
                     raw = _read_bounded(
                         response,
                         max_bytes=settings.max_body_bytes,
-                        deadline_at=deadline_at,
+                        deadline_at=budget.deadline_at,
                         clock=now,
                     )
                 finally:
@@ -270,8 +512,8 @@ def _get_json(
     except _DeadlineExceeded:
         _log_failure(host, "deadline")
         return ProviderResult("error", "deadline")
-    except httpx.HTTPError as exc:
-        return _deadline_or_transport(host, exc, deadline_at, now)
+    except (httpx.HTTPError, OSError) as exc:
+        return _deadline_or_transport(host, exc, budget)
     try:
         body = json.loads(raw)
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
@@ -542,6 +784,8 @@ def run_hermes_external_fetch_body(
             "kind_mismatch",
             "identity_mismatch",
             "ledger_refused",
+            "io_error_before_replace",
+            "io_error_after_replace",
         }
         results["ok"] = False
         results["error"] = error if error in allowed else "sqlite_error"

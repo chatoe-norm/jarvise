@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import errno
 import fcntl
 import gzip
 import io
@@ -14,10 +15,11 @@ import sqlite3
 import threading
 import time
 import tracemalloc
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpcore
 import httpx
 import pytest
 from httpx._types import SyncByteStream
@@ -34,12 +36,13 @@ from jarvise.hermes_external.constants import (
 from jarvise.hermes_external.db import ExternalRow, fetch_row, published_at_ms, read_external_db
 from jarvise.hermes_external.fetch import _get_json, run_hermes_external_fetch_body
 from jarvise.hermes_external.publish import publish_external_snapshot
-from jarvise.hermes_external.redact import install_query_redaction
+from jarvise.hermes_external.redact import install_query_redaction, redact_text
 from jarvise.hermes_external.settings import (
     context_mcp_compose_defaults,
     jobs_compose_defaults,
     load_external_settings,
 )
+from jarvise.jobs import JobHandler
 from jarvise_context_mcp.queries import ContextTools
 from jarvise_context_mcp.snapshot_store import SnapshotStore, ms_iso
 
@@ -51,6 +54,8 @@ _CG_SECRET = "synthetic-cg-key-44c0aa"
 _EXTERNAL_ENV = (
     "JARVISE_HERMES_EXTERNAL_HTTP_TIMEOUT_S",
     "JARVISE_HERMES_EXTERNAL_HTTP_DEADLINE_S",
+    "JARVISE_HERMES_EXTERNAL_DEADLINE_EPSILON_S",
+    "JARVISE_HERMES_EXTERNAL_WATCHDOG_POLL_S",
     "JARVISE_HERMES_EXTERNAL_MAX_BODY_BYTES",
     "JARVISE_HERMES_EXTERNAL_MACRO_STALE_AFTER_MS",
     "JARVISE_HERMES_EXTERNAL_FUTURE_SKEW_MS",
@@ -272,6 +277,68 @@ def test_logged_exceptions_redact_query_keys(caplog: pytest.LogCaptureFixture) -
     _secret_absent(caplog, secret)
     assert "api_key=REDACTED" in caplog.text
     assert "apikey=REDACTED" in caplog.text
+
+
+def test_redact_text_consumes_quoted_query_values() -> None:
+    secret = "SYNTHETIC"
+    samples = (
+        f"https://example.invalid/?api_key={secret}",
+        f"https://example.invalid/?api_key='{secret}'",
+        f'https://example.invalid/?api_key="{secret}"',
+        f"https://example.invalid/?api_key=%27{secret}%27",
+        f"https://example.invalid/?api_key=%22{secret}%22",
+        f"https://example.invalid/?API_KEY='{secret}'&file_type=json",
+    )
+    for sample in samples:
+        cleaned = redact_text(sample)
+        assert secret not in cleaned
+        assert "REDACTED" in cleaned
+        assert f"{secret}" not in cleaned
+
+
+def test_chained_exceptions_and_repr_args_are_redacted(caplog: pytest.LogCaptureFixture) -> None:
+    """Cause, context, exception groups, and %r query values stay out of logs."""
+    install_query_redaction()
+    _arm(caplog)
+    secret = "SYNTHETIC"
+    log = logging.getLogger("jarvise.hermes_external.redact_probe")
+    caused = ValueError("https://example.invalid/?api_key=SYNTHETIC")
+    implicit = ValueError("https://example.invalid/?api_key=SYNTHETIC")
+    grouped = ValueError("https://example.invalid/?api_key=SYNTHETIC")
+
+    def _log_current() -> str:
+        with _RootCapture() as captured:
+            log.error("request failed", exc_info=True)
+        return captured.getvalue()
+
+    try:
+        try:
+            raise caused
+        except ValueError as exc:
+            raise RuntimeError("outer") from exc
+    except RuntimeError:
+        caused_text = _log_current()
+    try:
+        try:
+            raise implicit
+        except ValueError:
+            raise RuntimeError("outer")  # noqa: B904 — implicit context is the case under test
+    except RuntimeError:
+        implicit_text = _log_current()
+    try:
+        raise ExceptionGroup("group", [grouped])
+    except ExceptionGroup:
+        grouped_text = _log_current()
+    with _RootCapture() as captured:
+        log.info("https://example.invalid/?api_key=%r", secret)
+    repr_text = captured.getvalue()
+
+    for blob in (caplog.text, caused_text, implicit_text, grouped_text, repr_text):
+        assert secret not in blob
+    assert caused.args == ("https://example.invalid/?api_key=SYNTHETIC",)
+    assert implicit.args == ("https://example.invalid/?api_key=SYNTHETIC",)
+    assert grouped.args == ("https://example.invalid/?api_key=SYNTHETIC",)
+    assert "api_key=REDACTED" in repr_text
 
 
 @pytest.mark.parametrize(
@@ -1035,6 +1102,136 @@ def test_header_drip_stops_at_the_deadline(monkeypatch: pytest.MonkeyPatch) -> N
     assert elapsed < 4.0
 
 
+def _slice_sleep(seconds: float, stopped: Callable[[], bool]) -> None:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if stopped():
+            raise OSError(errno.ECONNABORTED, "closed")
+        time.sleep(0.02)
+
+
+class _SetupBackend(httpcore.NetworkBackend):
+    """In-memory connect delay, TLS delay, then a one-byte header drip."""
+
+    def __init__(self, *, connect_s: float, tls_s: float, drip_s: float, payload: bytes) -> None:
+        self.connect_s = connect_s
+        self.tls_s = tls_s
+        self.drip_s = drip_s
+        self.payload = payload
+        self.drip_reads = 0
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: object = None,
+    ) -> httpcore.NetworkStream:
+        _slice_sleep(self.connect_s, lambda: False)
+        return _SetupStream(self)
+
+
+class _SetupStream(httpcore.NetworkStream):
+    def __init__(self, backend: _SetupBackend) -> None:
+        self.backend = backend
+        self.closed = False
+
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        raise OSError(errno.EAGAIN, "tls pending")
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        return
+
+    def close(self) -> None:
+        self.closed = True
+
+    def start_tls(
+        self,
+        ssl_context: object,
+        server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> httpcore.NetworkStream:
+        _slice_sleep(self.backend.tls_s, lambda: self.closed)
+        if self.closed:
+            raise OSError(errno.ECONNABORTED, "closed")
+        return _ByteDrip(self.backend)
+
+
+class _ByteDrip(httpcore.NetworkStream):
+    def __init__(self, backend: _SetupBackend) -> None:
+        self.backend = backend
+        self.pos = 0
+        self.closed = False
+
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        if self.closed:
+            raise OSError(errno.ECONNABORTED, "closed")
+        if self.pos >= len(self.backend.payload):
+            return b""
+        time.sleep(self.backend.drip_s)
+        if self.closed:
+            raise OSError(errno.ECONNABORTED, "closed")
+        self.backend.drip_reads += 1
+        byte = self.backend.payload[self.pos : self.pos + 1]
+        self.pos += 1
+        return byte
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        return
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _slow_setup_transport(backend: _SetupBackend) -> httpx.HTTPTransport:
+    transport = httpx.HTTPTransport(trust_env=False)
+    transport._pool._network_backend = backend
+    return transport
+
+
+def test_connect_tls_and_header_drip_stop_at_the_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Connect 0.6s, TLS 0.6s, then a slow header drip still dies inside 1.5s."""
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_HTTP_DEADLINE_S", "1")
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_HTTP_TIMEOUT_S", "30")
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_DEADLINE_EPSILON_S", "0.05")
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_WATCHDOG_POLL_S", "0.05")
+    payload = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}" + (b" " * 80)
+    backend = _SetupBackend(connect_s=0.6, tls_s=0.6, drip_s=0.04, payload=payload)
+    started = time.monotonic()
+    result = _get_json(
+        "https://127.0.0.1/observations",
+        host="fred",
+        transport=_slow_setup_transport(backend),
+    )
+    elapsed = time.monotonic() - started
+    assert result.status == "error"
+    assert result.reason == "deadline"
+    assert elapsed < 1.5
+    assert backend.drip_reads < 10
+
+
+def test_slow_dns_stops_at_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_HTTP_DEADLINE_S", "1")
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_HTTP_TIMEOUT_S", "30")
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_DEADLINE_EPSILON_S", "0.05")
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_WATCHDOG_POLL_S", "0.05")
+
+    def slow_dns(*_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
+        time.sleep(3.0)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 9))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow_dns)
+    started = time.monotonic()
+    result = _get_json("http://slow.test/observations", host="fred")
+    elapsed = time.monotonic() - started
+    assert result.status == "error"
+    assert result.reason == "deadline"
+    assert elapsed < 1.5
+
+
 def test_gzip_expansion_is_rejected_without_allocating_past_the_cap() -> None:
     expanded = b"\x00" * (4 * 1024 * 1024)
     compressed = gzip.compress(expanded)
@@ -1179,3 +1376,132 @@ def test_stored_future_observation_is_stale_at_read(tmp_path: Path) -> None:
     assert snap["rows"][0]["stale"] is True
     assert snap["stale"] is True
     assert snap["rows"][0]["as_of"] == ms_iso(future)
+
+
+def _assert_no_temps(directory: Path) -> None:
+    assert list(directory.glob("external_context.db.*.tmp")) == []
+
+
+def test_fsync_enospc_keeps_the_previous_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db = tmp_path / "external_context.db"
+    now = 1_700_000_000_000
+    assert publish_external_snapshot(db, [_session_row(now)], now_ms=now)["ok"] is True
+    before = db.read_bytes()
+
+    def enospc(_path: Path) -> None:
+        raise OSError(errno.ENOSPC, "SYNTHETIC-IO")
+
+    monkeypatch.setattr("jarvise.hermes_external.publish._fsync_file", enospc)
+    caplog.set_level(logging.WARNING, logger="jarvise.hermes_external.publish")
+    result = publish_external_snapshot(db, [_session_row(now + 1)], now_ms=now + 1)
+    assert result == {"ok": False, "error": "io_error_before_replace"}
+    assert "SYNTHETIC-IO" not in json.dumps(result)
+    assert "SYNTHETIC-IO" not in caplog.text
+    assert db.read_bytes() == before
+    _assert_no_temps(tmp_path)
+
+
+def test_mkdir_failure_keeps_the_previous_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = tmp_path / "external_context.db"
+    now = 1_700_000_000_000
+    assert publish_external_snapshot(db, [_session_row(now)], now_ms=now)["ok"] is True
+    before = db.read_bytes()
+
+    def fail_mkdir(self: Path, *args: object, **kwargs: object) -> None:
+        raise OSError(errno.EIO, "SYNTHETIC-IO")
+
+    monkeypatch.setattr(Path, "mkdir", fail_mkdir)
+    result = publish_external_snapshot(db, [_session_row(now + 1)], now_ms=now + 1)
+    assert result == {"ok": False, "error": "io_error_before_replace"}
+    assert "SYNTHETIC-IO" not in json.dumps(result)
+    assert db.read_bytes() == before
+    _assert_no_temps(tmp_path)
+
+
+def test_replace_failure_keeps_the_previous_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = tmp_path / "external_context.db"
+    now = 1_700_000_000_000
+    assert publish_external_snapshot(db, [_session_row(now)], now_ms=now)["ok"] is True
+    before = db.read_bytes()
+
+    def fail_replace(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.ENOSPC, "SYNTHETIC-IO")
+
+    monkeypatch.setattr("jarvise.hermes_external.publish.os.replace", fail_replace)
+    result = publish_external_snapshot(db, [_session_row(now + 1)], now_ms=now + 1)
+    assert result == {"ok": False, "error": "io_error_before_replace"}
+    assert "SYNTHETIC-IO" not in json.dumps(result)
+    assert db.read_bytes() == before
+    _assert_no_temps(tmp_path)
+
+
+def test_dir_fsync_failure_reports_after_replace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = tmp_path / "external_context.db"
+    now = 1_700_000_000_000
+    assert publish_external_snapshot(db, [_session_row(now)], now_ms=now)["ok"] is True
+
+    def fail_dir(_path: Path) -> None:
+        raise OSError(errno.ENOSPC, "SYNTHETIC-IO")
+
+    monkeypatch.setattr("jarvise.hermes_external.publish._fsync_dir", fail_dir)
+    result = publish_external_snapshot(db, [_session_row(now + 1)], now_ms=now + 1)
+    assert result == {"ok": False, "error": "io_error_after_replace"}
+    assert "SYNTHETIC-IO" not in json.dumps(result)
+    _assert_no_temps(tmp_path)
+    with read_external_db(db) as conn:
+        assert published_at_ms(conn) == now + 1
+
+
+def test_jobs_handler_returns_io_failure_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = tmp_path / "external_context.db"
+    _point(db, monkeypatch)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.delenv("JARVISE_JOBS_TOKEN", raising=False)
+
+    def enospc(_path: Path) -> None:
+        raise OSError(errno.ENOSPC, "SYNTHETIC-IO")
+
+    monkeypatch.setattr("jarvise.hermes_external.publish._fsync_file", enospc)
+
+    class _Handler(JobHandler):
+        def __init__(self) -> None:
+            self.command = "POST"
+            self.path = "/jobs/hermes-external-fetch"
+            self.headers: dict[str, str] = {}
+            self.wfile = io.BytesIO()
+            self._status: int | None = None
+
+        def send_response(self, code: int, message: str | None = None) -> None:
+            self._status = code
+
+        def send_header(self, keyword: str, value: str) -> None:
+            return
+
+        def end_headers(self) -> None:
+            return
+
+    handler = _Handler()
+    handler._dispatch()
+    raw = handler.wfile.getvalue()
+    body = json.loads(raw)
+    assert handler._status == 500
+    assert body["ok"] is False
+    assert body["error"] == "io_error_before_replace"
+    assert b"SYNTHETIC-IO" not in raw
+    _assert_no_temps(tmp_path)

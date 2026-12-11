@@ -105,9 +105,17 @@ _UNCHANGED_SHA = "abc8f7ce2c1560665db5a3eb47bef16e3f7232e3c68872668d36063710785d
 # Removing #487's proxy-round lines (JARVISE_FIRECRAWL_API_KEYS,
 # JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SEARCH,
 # JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SCRAPE, and
-# JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S) restores #489's
-# a06222b89d6b3a5a5e5e4a579e2327ed535a716aecaf0e5459a4af9ec31c0f1d.
-_JOBS_BASE_ENV_SHA = "b381bf87f3791c775ed1ea301e9d98563959a72fdb80b1908c8e97084c7d3d2e"
+# JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S) from that merge block restores
+# #489's a06222b89d6b3a5a5e5e4a579e2327ed535a716aecaf0e5459a4af9ec31c0f1d.
+# Re-pinned for #489 f3: jobs also forwards
+# JARVISE_HERMES_EXTERNAL_DEADLINE_EPSILON_S=0.25 and
+# JARVISE_HERMES_EXTERNAL_WATCHDOG_POLL_S=0.05. Removing those two lines
+# restores b381bf87f3791c775ed1ea301e9d98563959a72fdb80b1908c8e97084c7d3d2e.
+# Removing #489's lines still restores 88e2a223... because the two new names
+# match JARVISE_HERMES_EXTERNAL_*. Removing the four #487 lines and these two
+# restores a06222b8...; removing only the four leaves the two and hashes to
+# 9a14ef1331f66b02d60345130f6b5ab68b0c857336aed9f50e8c3282dbf3ea34.
+_JOBS_BASE_ENV_SHA = "434380d17f4407f3592a1b502dc43dddce830802b37b45104eee920d2adc65b4"
 # Re-pinned for feat/kill-switch-confirm: web gains JARVISE_KILL_CONFIRM_TTL_SEC and
 # JARVISE_KILL_CONFIRM_WORD (empty = code default).
 _WEB_WORKER_ENV_SHA = "9979c754ef2cfe6c7e02936662442eb68e00c92647450dadb386e50fdee65c49"

@@ -5,8 +5,10 @@ Logger filters run only on the logger that creates the record. A filter on
 does not see records that propagate up to its handlers. The log record factory
 runs for every logger, including children created after installation, and
 redacts the message, arguments, and exception text before any handler formats
-them. Records that do not carry an ``api_key`` or ``apikey`` query are left
-unchanged. Installing twice keeps the same factory.
+them. Exception text is the formatted chain: ``__cause__``, ``__context__``,
+exception-group members, and the traceback. The original exception's ``args``
+are not changed. Records that do not carry an ``api_key`` or ``apikey`` query
+are left unchanged. Installing twice keeps the same factory.
 """
 
 from __future__ import annotations
@@ -14,16 +16,37 @@ from __future__ import annotations
 import logging
 import re
 import threading
+from types import TracebackType
 
-_SECRET_QUERY = re.compile(r"(?i)([?&#](?:api_key|apikey)(?:=|%3D))[^&#\s\"'<>]*")
+_PREFIX = re.compile(r"(?i)[?&#](?:api_key|apikey)(?:=|%3D)")
 _HINT = re.compile(r"(?i)(?:api_key|apikey)")
 _MARKER = "_jarvise_query_redactor"
+_OPENERS: tuple[tuple[str, str], ...] = (
+    ("'", "'"),
+    ('"', '"'),
+    ("%27", "%27"),
+    ("%22", "%22"),
+)
+_STOP = frozenset("&# \t\r\n\"'<>")
+_QUOTE_STOP = frozenset("&# \t\r\n")
 _install_lock = threading.Lock()
 _busy = threading.local()
 
 
 def redact_text(text: str) -> str:
-    return _SECRET_QUERY.sub(r"\1REDACTED", text)
+    """Replace ``api_key`` / ``apikey`` query values, including quoted forms."""
+    if not text or _PREFIX.search(text) is None:
+        return text
+    pieces: list[str] = []
+    cursor = 0
+    for match in _PREFIX.finditer(text):
+        if match.start() < cursor:
+            continue
+        pieces.append(text[cursor : match.end()])
+        pieces.append("REDACTED")
+        cursor = _value_end(text, match.end())
+    pieces.append(text[cursor:])
+    return "".join(pieces)
 
 
 def install_query_redaction() -> None:
@@ -50,8 +73,42 @@ def install_query_redaction() -> None:
         logging.setLogRecordFactory(factory)
 
 
+def _value_end(text: str, start: int) -> int:
+    """Index just after the credential that begins at ``start``."""
+    for opener, closer in _OPENERS:
+        if _starts_with(text, start, opener):
+            return _quoted_end(text, start + len(opener), closer)
+    end = start
+    limit = len(text)
+    while end < limit and text[end] not in _STOP:
+        end += 1
+    return end
+
+
+def _starts_with(text: str, start: int, token: str) -> bool:
+    return text[start : start + len(token)].lower() == token.lower()
+
+
+def _quoted_end(text: str, start: int, closer: str) -> int:
+    """Consume a quoted credential, including a missing closer up to a delimiter."""
+    index = start
+    limit = len(text)
+    raw_quote = closer in {"'", '"'}
+    while index < limit:
+        if raw_quote and text[index] == "\\":
+            index += 2
+            continue
+        if _starts_with(text, index, closer):
+            return index + len(closer)
+        if text[index] in _QUOTE_STOP:
+            return index
+        index += 1
+    return limit
+
+
 def _sanitize_record(record: logging.LogRecord) -> None:
-    if not _record_hints(record):
+    formatted = _format_exception(record.exc_info) if record.exc_info else ""
+    if not _record_hints(record, formatted):
         return
     args = record.args
     if isinstance(args, tuple):
@@ -65,60 +122,41 @@ def _sanitize_record(record: logging.LogRecord) -> None:
     if redacted != rendered or safe_args != args:
         record.msg = redacted
         record.args = None
-    _sanitize_exception(record)
-    if isinstance(record.stack_info, str):
-        cleaned = redact_text(record.stack_info)
-        if cleaned != record.stack_info:
-            record.stack_info = cleaned
-
-
-def _sanitize_exception(record: logging.LogRecord) -> None:
-    if record.exc_info:
-        _redact_exception_inplace(record.exc_info)
-        try:
-            formatted = logging.Formatter().formatException(record.exc_info)
-        except Exception:
-            formatted = record.exc_text if isinstance(record.exc_text, str) else ""
-        cleaned = redact_text(formatted)
-        prior = record.exc_text
-        prior_dirty = isinstance(prior, str) and redact_text(prior) != prior
-        if cleaned != formatted or prior_dirty:
-            record.exc_text = cleaned
-        return
-    if isinstance(record.exc_text, str):
+    if formatted:
+        record.exc_text = redact_text(formatted)
+    elif isinstance(record.exc_text, str):
         cleaned = redact_text(record.exc_text)
         if cleaned != record.exc_text:
             record.exc_text = cleaned
+    if isinstance(record.stack_info, str):
+        cleaned_stack = redact_text(record.stack_info)
+        if cleaned_stack != record.stack_info:
+            record.stack_info = cleaned_stack
 
 
-def _redact_exception_inplace(exc_info: tuple[object, ...] | BaseException | None) -> None:
-    if not isinstance(exc_info, tuple) or len(exc_info) < 2:
-        return
-    value = exc_info[1]
-    if not isinstance(value, BaseException):
-        return
-    args = getattr(value, "args", None)
-    if not isinstance(args, tuple):
-        return
-    redacted = tuple(_redact_value(item) for item in args)
-    if redacted == args:
-        return
+def _format_exception(exc_info: tuple[object, ...] | BaseException | bool | None) -> str:
+    """Formatted chain. Does not read or write the exception's ``args``."""
+    if not isinstance(exc_info, tuple) or len(exc_info) != 3:
+        return ""
+    exc_type = exc_info[0]
+    exc_value = exc_info[1]
+    exc_tb = exc_info[2]
+    if not isinstance(exc_type, type) or not issubclass(exc_type, BaseException):
+        return ""
+    if not isinstance(exc_value, BaseException):
+        return ""
+    tb = exc_tb if isinstance(exc_tb, TracebackType) else None
+    info = (exc_type, exc_value, tb)
     try:
-        value.args = redacted  # type: ignore[misc]
+        return logging.Formatter().formatException(info)
     except Exception:
-        return
+        return ""
 
 
-def _record_hints(record: logging.LogRecord) -> bool:
-    if _hints(record.msg) or _hints(record.args) or _hints(record.exc_text) or _hints(record.stack_info):
+def _record_hints(record: logging.LogRecord, formatted: str) -> bool:
+    if formatted and _HINT.search(formatted) is not None:
         return True
-    exc_info = record.exc_info
-    if isinstance(exc_info, tuple) and len(exc_info) >= 2 and exc_info[1] is not None:
-        try:
-            return _hints(str(exc_info[1]))
-        except Exception:
-            return False
-    return False
+    return _hints(record.msg) or _hints(record.args) or _hints(record.exc_text) or _hints(record.stack_info)
 
 
 def _hints(value: object) -> bool:

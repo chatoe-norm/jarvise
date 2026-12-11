@@ -66,7 +66,10 @@ def publish_external_snapshot(
     An existing file that is not this store, and any trading-ledger path, is
     left untouched.
     """
-    refusal = _refuse_destination(path)
+    try:
+        refusal = _refuse_destination(path)
+    except OSError:
+        return _io_result(False)
     if refusal is not None:
         if refusal == "sqlite_error":
             logger.warning("external snapshot reason=sqlite_error type=sqlite3.Error")
@@ -74,7 +77,10 @@ def publish_external_snapshot(
             logger.warning("external snapshot reason=%s", refusal)
         return {"ok": False, "error": refusal}
     out_dir = path.parent
-    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return _io_result(False)
     final = path
     lock_path = out_dir / _LOCK_NAME
     try:
@@ -84,6 +90,8 @@ def publish_external_snapshot(
         return {"ok": False, "error": "snapshot_busy"}
     except _LockRefused:
         return {"ok": False, "error": "lock_refused"}
+    except OSError:
+        return _io_result(False)
 
 
 def _publish(
@@ -104,13 +112,18 @@ def _publish(
     except sqlite3.Error:
         logger.warning("external snapshot reason=sqlite_error type=sqlite3.Error")
         return {"ok": False, "error": "sqlite_error"}
+    except OSError:
+        return _io_result(False)
     if prior_kind is not None and prior_kind != SCHEMA_KIND:
         logger.warning("external snapshot reason=identity_mismatch")
         return {"ok": False, "error": "identity_mismatch"}
     if not still_held():
         return {"ok": False, "error": "snapshot_busy"}
 
-    tmp, identity = _exclusive_temp(dir_fd, out_dir)
+    try:
+        tmp, identity = _exclusive_temp(dir_fd, out_dir)
+    except OSError:
+        return _io_result(False)
     published = False
     try:
         merged = _merge(prior_rows, updates)
@@ -124,16 +137,22 @@ def _publish(
             return {"ok": False, "error": "snapshot_busy"}
         os.replace(tmp, final)
         published = True
-        try:
-            _fsync_dir(out_dir)
-        except OSError:
-            logger.warning("external snapshot reason=dir_fsync_failed")
+        _fsync_dir(out_dir)
         os.chmod(final, 0o644)
         _unlink_sidecars(final)
         return {"ok": True, "published_at_ms": now_ms, "path": str(final)}
+    except OSError:
+        return _io_result(published)
     finally:
         if not published:
             _drop_own_temp(tmp, identity)
+
+
+def _io_result(after_replace: bool) -> dict[str, Any]:
+    """Credential-free I/O failure. The exception text is not logged."""
+    reason = "io_error_after_replace" if after_replace else "io_error_before_replace"
+    logger.warning("external snapshot reason=%s type=OSError", reason)
+    return {"ok": False, "error": reason}
 
 
 def _merge(prior: Sequence[ExternalRow], updates: Sequence[ExternalRow]) -> list[ExternalRow]:
@@ -368,8 +387,14 @@ def _exclusive_temp(dir_fd: int, out_dir: Path) -> tuple[Path, os.stat_result]:
     fd = os.open(name, flags, 0o644, dir_fd=dir_fd)
     try:
         identity = os.fstat(fd)
-    finally:
+    except OSError:
         os.close(fd)
+        try:
+            os.unlink(name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
     return out_dir / name, identity
 
 
