@@ -81,6 +81,8 @@ _ALLOWED_MCP_TOOLS = frozenset(
         "market_safety_state",
         "derivatives_context",
         "macro_context",
+        "session_clock_info",
+        "external_macro_snapshot",
         "recent_digests",
     }
 )
