@@ -1,0 +1,455 @@
+"""Read-only export: R12, R13, R20, schema, sha256, and byte-stable files."""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+import pytest
+from tests.jarvise_trader_s4.ledger import LEAK_TOKENS, write_ledger
+
+from jarvise_assist.hermes_eval_export import (
+    EvalExportError,
+    export_eval,
+    main,
+    open_ledger_copy,
+    sql_statements,
+)
+from jarvise_trader.eval.cards import (
+    CARDS_FILE,
+    FUNDING_FILE,
+    MANIFEST_FILE,
+    OUTCOMES_FILE,
+    SPOT_BARS_FILE,
+    EvalSchemaError,
+    manifest_digest,
+    parse_cards_document,
+    verify_manifest,
+)
+from jarvise_trader.eval.outcomes import OutcomeSchemaError, parse_outcomes_document
+from jarvise_trader.settings import TraderSettings, load_trader_settings
+from jarvise_trader.sources import INTERVAL_MS
+
+FOUR_H = INTERVAL_MS["4h"]
+ONE_H = INTERVAL_MS["1h"]
+START = 1_700_000_000_000 - (1_700_000_000_000 % FOUR_H)
+END = START + 10 * FOUR_H
+_WRITE = re.compile(
+    r"\b(INSERT|UPDATE|DELETE|REPLACE|ATTACH|DETACH|CREATE|DROP|ALTER|VACUUM)\b",
+    re.IGNORECASE,
+)
+_MONEY = ("qty", "notional", "loss_at_stop", "balance_usdt", "pnl_usdt", "funding_usdt")
+_SECRET = "do-not-print-this-value"
+
+
+def _settings() -> TraderSettings:
+    return load_trader_settings(
+        {
+            "HERMES_EVAL_WINDOW_START_MS": str(START),
+            "HERMES_EVAL_WINDOW_END_MS": str(END),
+        }
+    )
+
+
+def _card(card_id: str, created: int, **overrides: object) -> dict[str, object]:
+    row: dict[str, object] = {
+        "id": card_id,
+        "analysis_id": None,
+        "symbol": "BTCUSDT",
+        "side": "long",
+        "entry": 10.0,
+        "stop": 9.0,
+        "target": 12.0,
+        "leverage": 5,
+        "leverage_capped": 0,
+        "uncapped_leverage": None,
+        "created_at_ms": created,
+        "expires_at_ms": created + FOUR_H,
+        "status": "sent",
+        "sent_at_ms": created,
+        "kind": "sent",
+        "cohort": "core7_4h_v2",
+        "block_reason": None,
+        "exit_at_ms": None,
+        "exit_px": None,
+        "exit_reason": None,
+        "gross_r": None,
+        "confidence": None,
+    }
+    row.update(overrides)
+    return row
+
+
+def _sample() -> tuple[list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]]:
+    first = START + FOUR_H
+    history = _settings().EMA200_HISTORY_BARS
+    assert isinstance(history, int)
+    seed_4h = first - history * FOUR_H
+    seed_1h = first - history * ONE_H
+    cards = [
+        _card(
+            "as_joined",
+            first,
+            analysis_id="aaaaaaaaaaaa",
+            confidence=0.75,
+            exit_at_ms=first + FOUR_H,
+            exit_px=12.0,
+            exit_reason="target",
+            gross_r=1.5,
+        ),
+        _card("as_null", first + 1, analysis_id=None, confidence=None),
+        _card("as_dangling", first + 2, analysis_id="cccccccccccc", confidence="dangling"),
+        _card(
+            "as_zero",
+            first + 3,
+            analysis_id="bbbbbbbbbbbb",
+            confidence=0.0,
+            exit_px=9.0,
+            exit_at_ms=first + 4,
+            exit_reason="stop",
+            gross_r=-0.5,
+        ),
+        _card(
+            "as_short",
+            first + ONE_H,
+            symbol="ETHUSDT",
+            side="short",
+            entry=20.0,
+            stop=21.0,
+            target=18.0,
+        ),
+        _card(
+            "as_blocked",
+            first + 2 * FOUR_H,
+            kind="blocked",
+            status="blocked",
+            sent_at_ms=None,
+            block_reason="risk_cap",
+            leverage_capped=1,
+            uncapped_leverage=8,
+        ),
+        _card("as_held", first + 3 * FOUR_H, kind="held"),
+        _card("as_other", first + 4 * FOUR_H, cohort="core7_4h_v1"),
+        _card("as_before", START - FOUR_H),
+        _card("as_end", END),
+    ]
+    bars = [
+        _bar("BTCUSDT", seed_4h, "4h"),
+        _bar("BTCUSDT", seed_4h - FOUR_H, "4h"),
+        _bar("BTCUSDT", END - FOUR_H, "4h"),
+        _bar("BTCUSDT", END, "4h"),
+        _bar("BTCUSDT", seed_1h, "1h"),
+        _bar("BTCUSDT", seed_1h - ONE_H, "1h"),
+        _bar("BTCUSDT", first, "15m"),
+    ]
+    funding = [
+        {"symbol": "BTCUSDT", "timestamp": START, "funding_rate": -0.0625, "ingested_at": 1},
+        {"symbol": "BTCUSDT", "timestamp": START, "funding_rate": 0.125, "ingested_at": 2},
+        {"symbol": "ETHUSDT", "timestamp": START, "funding_rate": 0.125, "ingested_at": 1},
+        {"symbol": "BTCUSDT", "timestamp": END, "funding_rate": 0.25, "ingested_at": 1},
+        {"symbol": "BTCUSDT", "timestamp": START - 1, "funding_rate": 0.5, "ingested_at": 1},
+    ]
+    return cards, bars, funding
+
+
+def _bar(symbol: str, timestamp: int, timeframe: str) -> dict[str, object]:
+    return {
+        "symbol": symbol,
+        "timestamp": timestamp,
+        "timeframe": timeframe,
+        "open": 10.0,
+        "high": 12.0,
+        "low": 9.0,
+        "close": 11.0,
+        "volume": 5.0,
+    }
+
+
+def _export(tmp_path: Path, cards: Sequence[Mapping[str, object]] | None = None) -> Path:
+    built_cards, bars, funding = _sample()
+    chosen = list(built_cards if cards is None else cards)
+    db = tmp_path / "ledger.sqlite"
+    write_ledger(db, cards=chosen, bars=bars, funding=funding)
+    out = tmp_path / "out"
+    export_eval(db, out=out, settings=_settings(), generated_at_ms=1_700_000_000_000)
+    return out
+
+
+def _read(directory: Path, name: str) -> dict[str, object]:
+    return json.loads((directory / name).read_text(encoding="ascii"))
+
+
+def test_sql_allowlist_has_no_writes_partner_or_money() -> None:
+    statements = sql_statements(kind_count=2, symbol_count=3)
+    assert statements[0] == "PRAGMA query_only=ON"
+    assert any(item.startswith("PRAGMA table_info") for item in statements)
+    joined = "\n".join(statements).lower()
+    assert _WRITE.search(joined) is None
+    assert "partner" not in joined
+    assert "kyc" not in joined
+    for column in _MONEY:
+        assert re.search(rf"\b{column}\b", joined) is None
+    assert "pnl_usdt" not in joined
+    short = sql_statements(kind_count=1, symbol_count=0)
+    assert all("derivatives_analytics" not in item or item.startswith("PRAGMA") for item in short)
+    assert all("FROM market_technicals" not in item for item in short)
+
+
+def test_r13_copy_is_read_only_and_output_drops_decoys(tmp_path: Path) -> None:
+    cards, bars, funding = _sample()
+    db = tmp_path / "ledger.sqlite"
+    write_ledger(db, cards=cards, bars=bars, funding=funding)
+    missing = tmp_path / "absent.sqlite"
+    with pytest.raises(EvalExportError, match="missing_db"):
+        open_ledger_copy(missing)
+    assert not missing.exists()
+    sidecar = Path(str(db) + "-wal")
+    sidecar.write_bytes(b"wal")
+    with pytest.raises(EvalExportError, match="unclean_copy"):
+        open_ledger_copy(db)
+    assert sidecar.read_bytes() == b"wal"
+    assert not Path(str(db) + "-shm").exists()
+    sidecar.unlink()
+    conn = open_ledger_copy(db)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("INSERT INTO assist_signal (id) VALUES ('x')")
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("CREATE TABLE nope (id TEXT)")
+    finally:
+        conn.close()
+    sql_log: list[str] = []
+    out = tmp_path / "out"
+    export_eval(db, out=out, settings=_settings(), generated_at_ms=5, sql_log=sql_log)
+    assert tuple(sql_log) == sql_statements(kind_count=2, symbol_count=2)
+    blob = b"".join(
+        (out / name).read_bytes()
+        for name in (CARDS_FILE, OUTCOMES_FILE, FUNDING_FILE, SPOT_BARS_FILE, MANIFEST_FILE)
+    )
+    text = blob.decode("ascii")
+    for token in LEAK_TOKENS:
+        assert token not in text
+    for column in (
+        "qty",
+        "notional",
+        "loss_at_stop",
+        "balance_usdt",
+        "pnl_usdt",
+        "funding_usdt",
+        "partner",
+        "kyc",
+    ):
+        assert f'"{column}"' not in text
+    cards_body = _read(out, CARDS_FILE)
+    outcomes = _read(out, OUTCOMES_FILE)
+    assert "gross_r" not in json.dumps(cards_body)
+    assert "confidence" not in json.dumps(outcomes)
+    assert "pnl_usdt" not in text
+
+
+def test_r20_confidence_is_joined_or_unknown(tmp_path: Path) -> None:
+    out = _export(tmp_path)
+    cards = parse_cards_document(_read(out, CARDS_FILE))
+    by_id = {card.id: card for card in cards}
+    assert set(by_id) == {"as_joined", "as_null", "as_dangling", "as_zero", "as_short", "as_blocked"}
+    assert by_id["as_joined"].confidence == "0.75"
+    assert by_id["as_null"].confidence == "confidence_unknown"
+    assert by_id["as_dangling"].confidence == "confidence_unknown"
+    assert by_id["as_zero"].confidence == "0"
+    assert by_id["as_null"].confidence != "0"
+    assert by_id["as_dangling"].confidence != "0"
+    outcomes = parse_outcomes_document(_read(out, OUTCOMES_FILE))
+    gross = {row.id: row.gross_r for row in outcomes}
+    assert gross["as_joined"] == "1.5"
+    assert gross["as_zero"] == "-0.5"
+    funding = _read(out, FUNDING_FILE)["rows"]
+    assert isinstance(funding, list)
+    rates = {(row["symbol"], row["at_ms"]): row["rate"] for row in funding}
+    assert rates[("BTCUSDT", START)] == "-0.0625"
+    assert rates[("ETHUSDT", START)] == "0.125"
+    assert all(row["at_ms"] != END for row in funding)
+    assert all(row["at_ms"] != START - 1 for row in funding)
+    spots = _read(out, SPOT_BARS_FILE)["rows"]
+    assert isinstance(spots, list)
+    assert {row["interval"] for row in spots} == {"1h", "4h"}
+    history = _settings().EMA200_HISTORY_BARS
+    assert isinstance(history, int)
+    seed_4h = (START + FOUR_H) - history * FOUR_H
+    opens = {(row["interval"], row["open_time"]) for row in spots}
+    assert ("4h", seed_4h) in opens
+    assert ("4h", seed_4h - FOUR_H) not in opens
+    assert ("4h", END) not in opens
+    assert ("4h", END - FOUR_H) in opens
+    manifest = _read(out, MANIFEST_FILE)
+    files = manifest["files"]
+    assert isinstance(files, dict)
+    assert files["cards"]["rows"] == 6
+    assert files["spot_bars"]["rows"] == len(spots)
+    coin = manifest["coin_trend"]
+    assert isinstance(coin, dict)
+    assert isinstance(coin["COIN_TREND_MAJORS"], list)
+    assert type(coin["COIN_TREND_REQUIRE_DI_ALIGN"]) is bool
+    verify_manifest(out)
+
+
+def test_export_is_byte_stable_except_generated_at(tmp_path: Path) -> None:
+    cards, bars, funding = _sample()
+    db = tmp_path / "ledger.sqlite"
+    write_ledger(db, cards=cards, bars=bars, funding=funding)
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    third = tmp_path / "third"
+    export_eval(db, out=first, settings=_settings(), generated_at_ms=10)
+    export_eval(db, out=second, settings=_settings(), generated_at_ms=10)
+    export_eval(db, out=third, settings=_settings(), generated_at_ms=11)
+    names = (CARDS_FILE, OUTCOMES_FILE, FUNDING_FILE, SPOT_BARS_FILE, MANIFEST_FILE)
+    for name in names:
+        assert (first / name).read_bytes() == (second / name).read_bytes()
+    for name in names[:-1]:
+        assert (first / name).read_bytes() == (third / name).read_bytes()
+    assert (first / MANIFEST_FILE).read_bytes() != (third / MANIFEST_FILE).read_bytes()
+    left = _read(first, MANIFEST_FILE)
+    right = _read(third, MANIFEST_FILE)
+    assert left["generated_at"] == 10
+    assert right["generated_at"] == 11
+    assert manifest_digest(left) == manifest_digest(right)
+    shuffled = tmp_path / "shuffled.sqlite"
+    write_ledger(
+        shuffled,
+        cards=list(reversed(cards)),
+        bars=list(reversed(bars)),
+        funding=list(reversed(funding)),
+    )
+    shuffled_out = tmp_path / "shuffled-out"
+    export_eval(shuffled, out=shuffled_out, settings=_settings(), generated_at_ms=10)
+    for name in names:
+        assert (first / name).read_bytes() == (shuffled_out / name).read_bytes()
+
+
+def test_schema_rejects_forbidden_keys_bad_stops_and_sha(tmp_path: Path) -> None:
+    from jarvise_trader.eval.cards import parse_cards_document as parse_cards
+    from jarvise_trader.eval.cards import parse_spot_document
+
+    base = {
+        "id": "as_a",
+        "analysis_id": None,
+        "symbol": "BTCUSDT",
+        "side": "long",
+        "entry": "10",
+        "stop": "9",
+        "target": "12",
+        "leverage": 5,
+        "leverage_capped": False,
+        "uncapped_leverage": None,
+        "created_at_ms": 1_000,
+        "expires_at_ms": 2_000,
+        "kind": "sent",
+        "cohort": "core7_4h_v2",
+        "block_reason": None,
+        "confidence": "confidence_unknown",
+    }
+
+    def document(row: dict[str, object]) -> dict[str, object]:
+        return {"schema_version": 1, "rows": [row]}
+
+    with pytest.raises(EvalSchemaError, match="forbidden_key qty"):
+        parse_cards(document({**base, "qty": "1"}))
+    bad_stop = dict(base)
+    bad_stop["stop"] = "11"
+    with pytest.raises(EvalSchemaError, match="stop_side"):
+        parse_cards(document(bad_stop))
+    held = dict(base)
+    held["kind"] = "held"
+    with pytest.raises(EvalSchemaError, match="kind"):
+        parse_cards(document(held))
+    numbered = dict(base)
+    numbered["confidence"] = 0.75
+    with pytest.raises(EvalSchemaError, match="decimal_type"):
+        parse_cards(document(numbered))
+    with pytest.raises(EvalSchemaError, match="schema_version"):
+        parse_cards({"schema_version": True, "rows": [base]})
+    spot = {
+        "symbol": "BTCUSDT",
+        "interval": "1h",
+        "open_time": 0,
+        "open": "10",
+        "high": "9",
+        "low": "12",
+        "close": "11",
+        "volume": "5",
+    }
+    with pytest.raises(EvalSchemaError, match="bad_ohlc symbol=BTCUSDT interval=1h open_time=0"):
+        parse_spot_document({"schema_version": 1, "rows": [spot]})
+    out = _export(tmp_path)
+    cards_path = out / CARDS_FILE
+    raw = bytearray(cards_path.read_bytes())
+    raw[-2] = raw[-2] ^ 1
+    cards_path.write_bytes(bytes(raw))
+    with pytest.raises(EvalSchemaError, match="sha256_mismatch file=cards.json"):
+        verify_manifest(out)
+
+
+def test_r12_cli_prints_names_and_does_not_open_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = tmp_path / "absent.sqlite"
+    monkeypatch.setenv("BINANCE_API_KEY", _SECRET)
+    assert main(["--db", str(missing)]) == 1
+    printed = capsys.readouterr().out
+    assert "fail" in printed
+    assert "BINANCE_API_KEY" in printed
+    assert _SECRET not in printed
+    assert not missing.exists()
+    capsys.readouterr()
+    monkeypatch.delenv("BINANCE_API_KEY", raising=False)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", _SECRET)
+    assert main([]) == 1
+    printed = capsys.readouterr().out
+    assert "TELEGRAM_BOT_TOKEN" in printed
+    assert _SECRET not in printed
+
+
+def test_missing_column_is_named(tmp_path: Path) -> None:
+    db = tmp_path / "thin.sqlite"
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        """
+        CREATE TABLE assist_signal (
+            id TEXT, analysis_id TEXT, symbol TEXT, side TEXT, entry REAL, stop REAL,
+            target REAL, leverage INTEGER, leverage_capped INTEGER, uncapped_leverage INTEGER,
+            created_at_ms INTEGER, expires_at_ms INTEGER, status TEXT, sent_at_ms INTEGER
+        );
+        CREATE TABLE assist_track (
+            signal_id TEXT, kind TEXT, cohort TEXT, block_reason TEXT,
+            exit_at_ms INTEGER, exit_px REAL, exit_reason TEXT
+        );
+        CREATE TABLE analysis_output (analysis_id TEXT, confidence_score REAL);
+        CREATE TABLE derivatives_analytics (
+            symbol TEXT, timestamp INTEGER, funding_rate REAL, ingested_at INTEGER
+        );
+        CREATE TABLE market_technicals (
+            symbol TEXT, timestamp INTEGER, timeframe TEXT,
+            open REAL, high REAL, low REAL, close REAL, volume REAL
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+    with pytest.raises(EvalExportError, match="missing_column table=assist_track column=gross_r"):
+        export_eval(db, out=tmp_path / "out", settings=_settings(), generated_at_ms=1)
+
+
+def test_outcome_file_rejects_pnl(tmp_path: Path) -> None:
+    out = _export(tmp_path)
+    payload = _read(out, OUTCOMES_FILE)
+    rows = payload["rows"]
+    assert isinstance(rows, list)
+    rows[0]["pnl_usdt"] = "1"
+    (out / OUTCOMES_FILE).write_text(json.dumps(payload), encoding="ascii")
+    with pytest.raises(OutcomeSchemaError, match="forbidden_key pnl_usdt"):
+        from jarvise_trader.eval.outcomes import validate_outcomes_file
+
+        validate_outcomes_file(out)
