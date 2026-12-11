@@ -177,7 +177,7 @@ def test_catalog_default_matches_locked_table(key: str) -> None:
 def test_catalog_matches_locked_key_set_and_plan_order() -> None:
     keys = [spec.key for spec in settings_catalog()]
     assert keys == list(LOCKED_DEFAULTS)
-    assert len(keys) == len(set(keys)) == 483
+    assert len(keys) == len(set(keys)) == 511
     assert "TRADER_ENTRY_ESCALATE_MODEL" not in keys
 
 
@@ -228,7 +228,12 @@ def test_bounds_include_the_default_and_enums_allow_it() -> None:
                 assert spec.minimum <= len(spec.default) <= spec.maximum
         elif spec.kind == "path":
             assert isinstance(spec.default, str)
-            assert spec.default.startswith("/")
+            if spec.key in {"EVAL_STORE_PATH", "EVAL_INPUT_DIR", "EVAL_REPORT_DIR"}:
+                assert spec.default.startswith("./")
+                assert ".." not in spec.default.split("/")
+                assert not spec.default.endswith("/")
+            else:
+                assert spec.default.startswith("/")
         elif spec.kind == "symbol_rate_map":
             assert isinstance(spec.default, tuple)
             assert spec.minimum <= len(spec.default) <= spec.maximum
@@ -298,7 +303,7 @@ def test_defaults_ignore_process_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert none_loaded.LLM_ON is False
     assert none_loaded.HERMES_TRADER_MODE == "off"
     assert isinstance(none_loaded, TraderSettings)
-    assert len(none_loaded) == 483
+    assert len(none_loaded) == 511
     assert list(none_loaded) == [spec.key for spec in settings_catalog()]
     assert none_loaded["LLM_ON"] is False
     assert "LLM_ON" in none_loaded
@@ -650,7 +655,7 @@ def test_load_logs_every_key_and_no_secrets(caplog: pytest.LogCaptureFixture) ->
         if record.name == "jarvise_trader.settings" and record.levelno == logging.INFO
     ]
     logged = [record.getMessage() for record in info]
-    assert len(logged) == 483
+    assert len(logged) == 511
     keys = {line.split(" ", 3)[2].split("=", 1)[1] for line in logged}
     assert keys == {spec.key for spec in settings_catalog()}
     blob = "\n".join(record.getMessage() for record in caplog.records)

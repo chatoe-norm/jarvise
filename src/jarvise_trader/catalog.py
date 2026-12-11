@@ -1801,6 +1801,165 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
             "plus the backoff cap: 60 + 2 + 600. A longer ban goes stale."
         ),
     ),
+    _int(
+        "EVAL_WINDOW_START_MS",
+        0,
+        0,
+        2**62,
+        "ms",
+        note=(
+            "0 with EVAL_WINDOW_END_MS 0 means the window is "
+            "RANK_BACKTEST_LOOKBACK_DAYS back from an explicit lock date. "
+            "The ceiling is 2**62 ms because this helper requires a maximum. "
+            "One side set and the other 0 is rejected where the window is resolved."
+        ),
+    ),
+    _int(
+        "EVAL_WINDOW_END_MS",
+        0,
+        0,
+        2**62,
+        "ms",
+        note="Exclusive end of the locked eval window. See EVAL_WINDOW_START_MS.",
+    ),
+    _float(
+        "EVAL_SENS_FEE_BPS",
+        5.0,
+        0.0,
+        100.0,
+        "bps",
+        note="Sensitivity cost per side. Not the decision cell.",
+    ),
+    _float(
+        "EVAL_SENS_SLIP_BPS",
+        1.0,
+        0.0,
+        100.0,
+        "bps",
+        note="Sensitivity slippage per side. Not the decision cell.",
+    ),
+    _csv_str(
+        "EVAL_CARD_KINDS",
+        ("sent", "blocked"),
+        ("sent", "blocked"),
+        1,
+        2,
+        note="Card kinds counted in arm A. Subset of sent and blocked.",
+    ),
+    SettingSpec(
+        key="EVAL_COHORT",
+        kind="token",
+        default="core7_4h_v2",
+        unit="cohort",
+        minimum=1,
+        maximum=64,
+        pattern=r"[A-Za-z0-9_]{1,64}",
+        notes=_note(False, "assist_track.cohort. Do not mix cohorts."),
+    ),
+    _int(
+        "EVAL_DECISION_STEP_MIN",
+        15,
+        5,
+        240,
+        "minutes",
+        note="C0 decision grid. Must be a multiple of SIM_TF where the grid is built.",
+    ),
+    _enum(
+        "EVAL_ENTRY_MODEL",
+        "market_next_bar",
+        ("market_next_bar", "native"),
+        note="native is the sensitivity entry. The decision cell is market_next_bar.",
+    ),
+    _enum(
+        "EVAL_EXIT_MODEL",
+        "single_target",
+        ("single_target", "native"),
+        note="native is the sensitivity exit. The decision cell is single_target.",
+    ),
+    _bool(
+        "SIM_STOP_FIRST_AMBIGUOUS",
+        True,
+        note="When one sim bar hits both the stop and the target, the stop fills first.",
+    ),
+    _int("SIM_MAX_HOLD_HOURS", 96, 1, 2160, "hours", note="Time stop. Still-open trades are censored."),
+    _enum("SIM_FUNDING_MODE", "from_export", ("off", "from_export")),
+    _enum(
+        "EVAL_PRICE_SOURCE_SIM",
+        "binance_usdm_perp_trade",
+        ("binance_spot", "binance_usdm_perp_trade", "binance_usdm_perp_mark"),
+        note="Declared public kline source for the simulator and C0. Literal ids; catalog cannot import sources.",
+    ),
+    _enum(
+        "EVAL_PRICE_SOURCE_GATES",
+        "db_spot",
+        ("db_spot", "binance_spot"),
+        note="4h and 1h bars for gate parity. db_spot reads the ledger copy.",
+    ),
+    _float(
+        "EVAL_SYNTH_WALLET_USDT",
+        1000.0,
+        1.0,
+        1_000_000_000.0,
+        "USDT",
+        note="Synthetic wallet so S3 can size. Results stay in R.",
+    ),
+    _int("EVAL_EVENT_WINDOW_MIN", 240, 1, 1440, "minutes", note="Event clustering window."),
+    _int("EVAL_BOOTSTRAP_BLOCK_LEN", 5, 1, 1000, "events", note="Block length for the bootstrap."),
+    _int("EVAL_SEED", 1729, 0, 2**31 - 1, "seed", note="Bootstrap seed."),
+    _float("EVAL_DATA_MIN_COVERAGE_PCT", 99.0, 50.0, 100.0, "percent"),
+    _int(
+        "EVAL_REPORT_DECIMALS",
+        6,
+        2,
+        12,
+        "digits",
+        note="Report rounding. Export prices use a separate decimal rule.",
+    ),
+    _bool(
+        "EVAL_FETCH_ON",
+        False,
+        note="Allows a public kline fetch only when a transport is also injected.",
+    ),
+    _path(
+        "EVAL_STORE_PATH",
+        "./data/hermes/eval.sqlite",
+        note=(
+            "Kline cache. Relative plan default. The path parser accepts only absolute "
+            "overrides, so a relative override falls back to this default. TraderStore "
+            "still refuses a file name containing jarvise or ending in .db."
+        ),
+    ),
+    _path(
+        "EVAL_INPUT_DIR",
+        "./data/hermes/eval-input",
+        note=(
+            "Default directory for the read-only export. Relative plan default. "
+            "A relative override falls back to this default."
+        ),
+    ),
+    _path(
+        "EVAL_REPORT_DIR",
+        "./data/hermes/eval-reports",
+        note="Report directory for a later runner. Relative plan default. A relative override falls back.",
+    ),
+    _float(
+        "EVAL_PARITY_MIN_PCT",
+        100.0,
+        0.0,
+        100.0,
+        "percent",
+        note="Parity of replayed gate codes that do not depend on the live open book.",
+    ),
+    _int(
+        "EVAL_FETCH_CHUNK_BARS",
+        5000,
+        1,
+        10_000,
+        "bars",
+        note="Chunk size for the backwards kline fetch. The ceiling matches sources.MAX_BARS. The fetcher rejects a larger chunk.",
+    ),
+    _int("EVAL_FETCH_PAUSE_MS", 250, 0, 60000, "ms", note="Pause between fetch chunks. 0 skips the sleep."),
+    _int("EVAL_HTTP_TIMEOUT_S", 10, 1, 120, "seconds", note="Timeout for the public kline GET."),
 )
 
 
