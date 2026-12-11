@@ -1,29 +1,55 @@
-"""Firecrawl egress caps and allowlist."""
+"""Firecrawl budget, alert latch, and monitor route."""
 
 from __future__ import annotations
 
 import json
+import sqlite3
+import threading
+from datetime import UTC, datetime
+from io import BytesIO
 from pathlib import Path
 
 import pytest
 
 from jarvise.hermes import firecrawl_policy as policy
 from jarvise.hermes.firecrawl_monitor import run_hermes_firecrawl_monitor_body
+from jarvise.jobs import JobHandler, run_hermes_firecrawl_monitor
+from jarvise_notify.telegram import format_firecrawl_credit_message
 
 ROOT = Path(__file__).resolve().parents[1]
+_SECRET = "fc-secret-key-zzz"
 
 
-def test_connect_allowlist_includes_firecrawl_api_host() -> None:
-    doc = json.loads((ROOT / "config" / "hermes" / "connect-allowlist.json").read_text(encoding="utf-8"))
-    assert "api.firecrawl.dev" in doc["allow_suffixes"]
+def _jan() -> int:
+    return int(datetime(2026, 1, 15, tzinfo=UTC).timestamp() * 1000)
 
 
-def test_search_caps_and_monthly_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    db = tmp_path / "usage.sqlite"
+def _feb() -> int:
+    return int(datetime(2026, 2, 1, tzinfo=UTC).timestamp() * 1000)
+
+
+def _budget_env(monkeypatch: pytest.MonkeyPatch, db: Path) -> None:
     monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_USAGE_DB", str(db))
     monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS", "5")
     monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MAX_SEARCHES_PER_RUN", "2")
     monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_CREDIT_WARN_REMAINING", "2")
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SEARCH", "1")
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SCRAPE", "1")
+    monkeypatch.delenv("JARVISE_FIRECRAWL_API_KEYS", raising=False)
+    monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
+
+
+def test_connect_allowlist_does_not_include_firecrawl() -> None:
+    doc = json.loads((ROOT / "config" / "hermes" / "connect-allowlist.json").read_text(encoding="utf-8"))
+    assert "api.firecrawl.dev" not in doc["allow_suffixes"]
+    source = (ROOT / "config" / "hermes" / "source-policy.json").read_text(encoding="utf-8")
+    assert "api.firecrawl.dev" not in source
+    assert "firecrawl" not in source
+
+
+def test_search_caps_and_monthly_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = tmp_path / "usage.sqlite"
+    _budget_env(monkeypatch, db)
     assert policy.searches_allowed("run-a", db_path=db)
     assert policy.record_search("run-a", db_path=db)["ok"]
     assert policy.record_search("run-a", db_path=db)["ok"]
@@ -39,13 +65,127 @@ def test_search_caps_and_monthly_budget(tmp_path: Path, monkeypatch: pytest.Monk
     assert budget["low"] is True
 
 
+def test_month_of_now_ms_is_the_only_month_checked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = tmp_path / "usage.sqlite"
+    _budget_env(monkeypatch, db)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS", "1")
+    assert policy.record_search("run", db_path=db, now_ms=_jan())["ok"] is True
+    denied = policy.record_search("run", db_path=db, now_ms=_jan())
+    assert denied["ok"] is False
+    assert denied["reason"] == "monthly_cap"
+    january = policy.check_credit_budget(db_path=db, now_ms=_jan())
+    february = policy.check_credit_budget(db_path=db, now_ms=_feb())
+    assert january["used"] == 1
+    assert january["month"] == "2026-01"
+    assert february["used"] == 0
+    assert february["month"] == "2026-02"
+    assert policy.record_search("run", db_path=db, now_ms=_feb())["ok"] is True
+
+
+def test_empty_run_key_is_not_a_global_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = tmp_path / "usage.sqlite"
+    _budget_env(monkeypatch, db)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS", "4")
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MAX_SEARCHES_PER_RUN", "1")
+    for _ in range(4):
+        assert policy.record_search("", db_path=db, now_ms=_jan())["ok"] is True
+    assert policy.record_search(" ", db_path=db, now_ms=_jan())["ok"] is False
+    conn = sqlite3.connect(db)
+    try:
+        rows = conn.execute("SELECT run_key FROM run_searches").fetchall()
+    finally:
+        conn.close()
+    assert rows == []
+
+
+def test_concurrent_reserve_does_not_pass_the_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = tmp_path / "usage.sqlite"
+    _budget_env(monkeypatch, db)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS", "1")
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MAX_SEARCHES_PER_RUN", "1")
+    barrier = threading.Barrier(8)
+    oks: list[bool] = []
+    lock = threading.Lock()
+
+    def worker() -> None:
+        barrier.wait()
+        ok = bool(policy.record_search("same", db_path=db, now_ms=_jan())["ok"])
+        with lock:
+            oks.append(ok)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert oks.count(True) == 1
+    budget = policy.check_credit_budget(db_path=db, now_ms=_jan())
+    assert budget["used"] == 1
+
+
+def test_void_releases_a_reservation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = tmp_path / "usage.sqlite"
+    _budget_env(monkeypatch, db)
+    reserved = policy.reserve_usage("run", credits=2, db_path=db, now_ms=_jan())
+    assert reserved["ok"] is True
+    assert policy.check_credit_budget(db_path=db, now_ms=_jan())["used"] == 2
+    assert policy.void_reservation(int(reserved["reservation_id"]), db_path=db) is True
+    assert policy.check_credit_budget(db_path=db, now_ms=_jan())["used"] == 0
+    assert policy.finalize_reservation(int(reserved["reservation_id"]), db_path=db) is False
+    assert policy.void_reservation(int(reserved["reservation_id"]), db_path=db) is False
+
+
+def test_non_numeric_cap_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = tmp_path / "usage.sqlite"
+    _budget_env(monkeypatch, db)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS", "100O")
+    budget = policy.check_credit_budget(db_path=db, now_ms=_jan())
+    assert budget["error"] == "non_numeric"
+    assert budget["remaining"] is None
+    assert budget["budget"] is None
+    assert budget["blocked"] is True
+    denied = policy.record_search("run", db_path=db, now_ms=_jan())
+    assert denied["ok"] is False
+    assert denied["reason"] == "non_numeric"
+    assert not db.exists() or _used(db) == 0
+
+
+def test_zero_monthly_budget_is_a_hard_stop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = tmp_path / "usage.sqlite"
+    _budget_env(monkeypatch, db)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS", "0")
+    budget = policy.check_credit_budget(db_path=db, now_ms=_jan())
+    assert budget["error"] is None
+    assert budget["budget"] == 0
+    assert budget["remaining"] == 0
+    assert budget["blocked"] is True
+    denied = policy.record_search("run", db_path=db, now_ms=_jan())
+    assert denied["ok"] is False
+    assert denied["reason"] == "hard_stop"
+
+
+def test_key_pool_trims_dedupes_and_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_FIRECRAWL_API_KEYS", " alpha , alpha, ,beta ")
+    monkeypatch.setenv("JARVISE_FIRECRAWL_API_KEY", "gamma")
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "rag-only")
+    assert policy.hermes_key_pool() == ["alpha", "beta"]
+    monkeypatch.setenv("JARVISE_FIRECRAWL_API_KEYS", " , ")
+    assert policy.hermes_key_pool() == ["gamma"]
+    monkeypatch.delenv("JARVISE_FIRECRAWL_API_KEY", raising=False)
+    monkeypatch.setenv("JARVISE_FIRECRAWL_API_KEYS", "")
+    assert policy.hermes_key_pool() == []
+    assert policy.firecrawl_api_key_configured() is False
+
+
 def test_missing_key_monitor_degrades(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("JARVISE_FIRECRAWL_API_KEY", raising=False)
-    monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
+    monkeypatch.delenv("JARVISE_FIRECRAWL_API_KEYS", raising=False)
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "rag-key-not-hermes")
     out = run_hermes_firecrawl_monitor_body()
     assert out["ok"] is True
     assert out["disabled"] is True
     assert out["reason"] == "no_key"
+    assert "rag-key-not-hermes" not in json.dumps(out)
 
 
 def test_sanitize_untrusted_text_strips_secrets() -> None:
@@ -58,9 +198,165 @@ def test_sanitize_untrusted_text_strips_secrets() -> None:
     assert len(policy.sanitize_untrusted_text(long)) <= policy.DEFAULT_SANITIZE_MAX_CHARS
 
 
-def test_firecrawl_key_via_host_name(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("JARVISE_FIRECRAWL_API_KEY", "set")
-    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_USAGE_DB", str(tmp_path / "u.sqlite"))
+def test_monitor_status_and_telegram_omit_the_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    db = tmp_path / "u.sqlite"
+    _budget_env(monkeypatch, db)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_CREDIT_WARN_REMAINING", "0")
+    monkeypatch.setenv("JARVISE_FIRECRAWL_API_KEY", _SECRET)
+    monkeypatch.setattr(
+        "jarvise.hermes.firecrawl_monitor.notify_firecrawl_credit",
+        lambda **_kwargs: False,
+    )
     out = run_hermes_firecrawl_monitor_body()
     assert out.get("disabled") is False
     assert out["ok"] is True
+    blob = json.dumps(out)
+    assert _SECRET not in blob
+    for kind in ("low", "ok"):
+        text = format_firecrawl_credit_message(kind=kind, remaining=4)
+        assert _SECRET not in text
+
+
+def test_telegram_failure_keeps_the_previous_alert_state(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db = tmp_path / "u.sqlite"
+    _budget_env(monkeypatch, db)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_CREDIT_WARN_REMAINING", "100")
+    monkeypatch.setenv("JARVISE_FIRECRAWL_API_KEY", _SECRET)
+    sent: list[bool] = [False]
+
+    def notify(**_kwargs: object) -> bool:
+        return sent[0]
+
+    monkeypatch.setattr("jarvise.hermes.firecrawl_monitor.notify_firecrawl_credit", notify)
+    first = run_hermes_firecrawl_monitor_body()
+    assert first["alert"] == "low"
+    assert first["telegram_sent"] is False
+    assert _alert(db) is None
+    second = run_hermes_firecrawl_monitor_body()
+    assert second["alert"] == "low"
+    sent[0] = True
+    third = run_hermes_firecrawl_monitor_body()
+    assert third["alert"] == "low"
+    assert third["telegram_sent"] is True
+    assert _alert(db) == "low"
+    fourth = run_hermes_firecrawl_monitor_body()
+    assert fourth["alert"] is None
+    assert _alert(db) == "low"
+
+
+def test_read_failure_does_not_send_recovery(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    db = tmp_path / "u.sqlite"
+    _budget_env(monkeypatch, db)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_CREDIT_WARN_REMAINING", "100")
+    monkeypatch.setenv("JARVISE_FIRECRAWL_API_KEY", _SECRET)
+    kinds: list[str] = []
+
+    def notify(*, kind: str, **_kwargs: object) -> bool:
+        kinds.append(kind)
+        return True
+
+    monkeypatch.setattr("jarvise.hermes.firecrawl_monitor.notify_firecrawl_credit", notify)
+    assert run_hermes_firecrawl_monitor_body()["alert"] == "low"
+    assert kinds == ["low"]
+    assert _alert(db) == "low"
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_USAGE_DB", str(blocker / "usage.sqlite"))
+    failed = run_hermes_firecrawl_monitor_body()
+    assert failed["ok"] is False
+    assert failed["alert"] is None
+    assert failed.get("error")
+    assert kinds == ["low"]
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_USAGE_DB", str(db))
+    again = run_hermes_firecrawl_monitor_body()
+    assert again["ok"] is True
+    assert again["alert"] is None
+    assert _alert(db) == "low"
+    assert kinds == ["low"]
+
+
+def test_jobs_route_maps_a_read_failure_to_500(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_USAGE_DB", str(blocker / "usage.sqlite"))
+    monkeypatch.setenv("JARVISE_FIRECRAWL_API_KEY", _SECRET)
+    monkeypatch.delenv("JARVISE_FIRECRAWL_API_KEYS", raising=False)
+    monkeypatch.delenv("JARVISE_JOBS_TOKEN", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    code, payload = run_hermes_firecrawl_monitor()
+    assert code == 1
+    assert payload["ok"] is False
+    handler = _Handler()
+    handler.path = "/jobs/hermes-firecrawl-monitor"
+    handler._dispatch()
+    assert handler._status == 500
+    assert _SECRET.encode() not in handler.wfile.getvalue()
+
+
+def test_monitor_workflow_is_off_the_paper_and_morning_minutes() -> None:
+    path = ROOT / "infra" / "n8n" / "workflows" / "jarvise-hermes-firecrawl-monitor.json"
+    workflow = json.loads(path.read_text(encoding="utf-8"))
+    assert workflow["active"] is False
+    assert workflow["id"] == "jrvsHermesFirecrawlMonitor"
+    assert workflow["settings"]["timezone"] == "Asia/Bangkok"
+    expression = next(
+        item["expression"]
+        for node in workflow["nodes"]
+        if node.get("type") == "n8n-nodes-base.scheduleTrigger"
+        for item in node["parameters"]["rule"]["interval"]
+    )
+    minute_s, hour_s, _dom, _month, _dow = expression.split()
+    assert minute_s != "25"
+    assert expression != "20 8 * * *"
+    assert "8" not in hour_s.split(",")
+    http = next(node for node in workflow["nodes"] if node.get("type") == "n8n-nodes-base.httpRequest")
+    assert http["parameters"]["url"] == "http://jobs:8090/jobs/hermes-firecrawl-monitor"
+    headers = {item["name"]: item["value"] for item in http["parameters"]["headerParameters"]["parameters"]}
+    assert headers["X-Jarvise-Token"] == "__JARVISE_JOBS_TOKEN__"
+    script = (ROOT / "infra" / "docker" / "render-n8n-jobs-workflows.sh").read_text(encoding="utf-8")
+    assert "jarvise-hermes-firecrawl-monitor.json" not in script
+
+
+def _used(db: Path) -> int:
+    if not db.exists():
+        return 0
+    conn = sqlite3.connect(db)
+    try:
+        row = conn.execute("SELECT COALESCE(SUM(credits_used), 0) FROM monthly_usage").fetchone()
+    finally:
+        conn.close()
+    assert row is not None
+    return int(row[0])
+
+
+def _alert(db: Path) -> str | None:
+    conn = sqlite3.connect(db)
+    try:
+        row = conn.execute(
+            "SELECT value FROM alert_state WHERE key = 'credit_alert:2026-01' OR key LIKE 'credit_alert:%'"
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return str(row[0])
+
+
+class _Handler(JobHandler):
+    def __init__(self) -> None:
+        self.command = "POST"
+        self.path = "/jobs/hermes-firecrawl-monitor"
+        self.headers = {}
+        self.wfile = BytesIO()
+        self._status: int | None = None
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        self._status = code
+
+    def send_header(self, keyword: str, value: str) -> None:
+        return
+
+    def end_headers(self) -> None:
+        return

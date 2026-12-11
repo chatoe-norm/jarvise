@@ -50,7 +50,13 @@ def _network_block(text: str, name: str) -> str:
 
 def test_hermes_services_are_profile_gated() -> None:
     text = COMPOSE.read_text(encoding="utf-8")
-    for name in ("hermes", "hermes-ingest", "hermes-egress", "hermes-dashboard-proxy"):
+    for name in (
+        "hermes",
+        "hermes-ingest",
+        "hermes-egress",
+        "hermes-dashboard-proxy",
+        "hermes-firecrawl-proxy",
+    ):
         block = _service_block(text, name)
         assert "profiles: [hermes]" in block
         assert "ports:" not in block
@@ -82,7 +88,13 @@ def test_hermes_image_pin_gateway_run_and_isolation() -> None:
     assert f"FROM {HERMES_BASE_PIN}" in dockerfile
     assert 'command: ["gateway", "run"]' in hermes
     assert "hermes-entrypoint.sh" in hermes
-    assert _networks(hermes) == {"hermes_net", "hermes_api", "hermes_dashboard", "hermes_tools"}
+    assert _networks(hermes) == {
+        "hermes_net",
+        "hermes_api",
+        "hermes_dashboard",
+        "hermes_tools",
+        "hermes_firecrawl",
+    }
     assert "rag_ro" not in text
     assert "hermes_egress" not in _networks(hermes)
     assert "hermes_publish" not in _networks(hermes)
@@ -113,13 +125,24 @@ def test_hermes_image_pin_gateway_run_and_isolation() -> None:
     assert "openclaw_net" not in n8n
     assert "8642" not in PROD.read_text(encoding="utf-8")
 
-    for name in ("hermes_net", "hermes_api", "hermes_ingress", "hermes_dashboard", "hermes_tools"):
+    for name in (
+        "hermes_net",
+        "hermes_api",
+        "hermes_ingress",
+        "hermes_dashboard",
+        "hermes_tools",
+        "hermes_firecrawl",
+    ):
         block = _network_block(text, name)
         assert "internal: true" in block
         assert "enable_ipv6: false" in block
     egress_net = _network_block(text, "hermes_egress")
     assert "internal: true" not in egress_net
     assert "enable_ipv6: false" in egress_net
+    firecrawl_out = _network_block(text, "hermes_firecrawl_out")
+    assert "internal: true" not in firecrawl_out
+    assert "enable_ipv6: false" in firecrawl_out
+    assert "enable_ip_masquerade" not in firecrawl_out
     publish_net = _network_block(text, "hermes_publish")
     assert "internal: true" not in publish_net
     assert "enable_ipv6: false" in publish_net
@@ -185,8 +208,45 @@ def test_context_mcp_cannot_reach_redis_jobs_web_or_the_ledger() -> None:
     deploy = DEPLOY.read_text(encoding="utf-8")
     assert "--profile hermes" not in deploy
     assert "data/hermes-context" in deploy
+    assert "data/hermes-external" in deploy
     assert "data/hermes/adapter-smoke" in deploy
     assert "data/hermes/digests" in deploy
+
+
+def test_firecrawl_proxy_is_not_the_jobs_container() -> None:
+    """Hermes reaches Firecrawl only through a service that has the key pool."""
+    text = COMPOSE.read_text(encoding="utf-8")
+    proxy = _service_block(text, "hermes-firecrawl-proxy")
+    assert _networks(proxy) == {"hermes_firecrawl", "hermes_firecrawl_out"}
+    assert "profiles: [hermes]" in proxy
+    assert "entrypoint: []" in proxy
+    assert 'command: ["python", "-m", "jarvise.hermes.firecrawl_proxy"]' in proxy
+    assert "read_only: true" in proxy
+    assert "cap_drop: [ALL]" in proxy
+    assert "no-new-privileges:true" in proxy
+    assert "ports:" not in proxy
+    assert "./secrets" not in proxy
+    assert "BINANCE_" not in proxy
+    assert "TELEGRAM_" not in proxy
+    assert "OPENROUTER" not in proxy
+    assert "REDIS" not in proxy
+    assert "\n      - FIRECRAWL_API_KEY=" not in proxy
+    assert "JARVISE_FIRECRAWL_PROXY_TOKEN=${JARVISE_FIRECRAWL_PROXY_TOKEN:-}" in proxy
+    assert "JARVISE_FIRECRAWL_API_KEYS=${JARVISE_FIRECRAWL_API_KEYS:-}" in proxy
+    assert "./data/hermes-external:/app/data/hermes-external" in proxy
+    assert "./data:/app/data" not in proxy
+    assert 'user: "${JARVISE_UID:-1000}:${JARVISE_GID:-1000}"' in proxy
+    hermes = _networks(_service_block(text, "hermes"))
+    assert "hermes_firecrawl" in hermes
+    assert "hermes_firecrawl_out" not in hermes
+    for name in ("jobs", "web", "worker", "redis", "qdrant", "jarvise-context-mcp"):
+        other = _networks(_service_block(text, name))
+        assert "hermes_firecrawl" not in other
+        assert "hermes_firecrawl_out" not in other
+    worker = _service_block(text, "worker")
+    jobs = _service_block(text, "jobs")
+    assert "FIRECRAWL_API_KEY=${FIRECRAWL_API_KEY:-}" in worker
+    assert "FIRECRAWL_API_KEY=${FIRECRAWL_API_KEY:-}" in jobs
 
 
 def test_openclaw_service_is_gone() -> None:
@@ -664,13 +724,19 @@ def test_hermes_openrouter_key_is_not_the_shared_host_key() -> None:
     assert allow.is_file()
     connect_doc = json.loads(allow.read_text(encoding="utf-8"))
     assert "openrouter.ai" in connect_doc["allow_suffixes"]
-    assert "api.firecrawl.dev" in connect_doc["allow_suffixes"]
+    assert "api.firecrawl.dev" not in connect_doc["allow_suffixes"]
     source_doc = json.loads((ROOT / "config" / "hermes" / "source-policy.json").read_text(encoding="utf-8"))
     assert "openrouter.ai" not in source_doc["allow_suffixes"]
     assert "api.firecrawl.dev" not in source_doc["allow_suffixes"]
-    assert "FIRECRAWL_API_KEY=${JARVISE_FIRECRAWL_API_KEY:-}" in hermes
+    assert "JARVISE_FIRECRAWL_API_KEY" not in hermes
+    assert (
+        "FIRECRAWL_API_URL=http://hermes-firecrawl-proxy:${JARVISE_HERMES_FIRECRAWL_PROXY_PORT:-8096}"
+        in hermes
+    )
+    assert "FIRECRAWL_API_KEY=${JARVISE_FIRECRAWL_PROXY_TOKEN:-}" in hermes
     jobs_block = _service_block(text, "jobs")
     assert "JARVISE_FIRECRAWL_API_KEY=${JARVISE_FIRECRAWL_API_KEY:-}" in jobs_block
+    assert "JARVISE_FIRECRAWL_API_KEYS=${JARVISE_FIRECRAWL_API_KEYS:-}" in jobs_block
     assert (
         "JARVISE_HERMES_FIRECRAWL_USAGE_DB=${JARVISE_HERMES_FIRECRAWL_USAGE_DB:-/app/data/hermes-external/usage.sqlite}"
         in jobs_block
@@ -691,11 +757,11 @@ def test_hermes_openrouter_key_is_not_the_shared_host_key() -> None:
     assert "Chana" in doc
 
 
-_CONTEXT_MCP_HOST = "jarvise-context-mcp"
+_CONTEXT_MCP_HOST = "jarvise-context-mcp,hermes-firecrawl-proxy"
 
 
 def test_context_mcp_bypasses_only_the_internal_host() -> None:
-    """Hermes calls jarvise-context-mcp directly. Everything else still uses hermes-egress."""
+    """Hermes calls the context MCP and the Firecrawl proxy directly. Other hosts use hermes-egress."""
     text = COMPOSE.read_text(encoding="utf-8")
     data = yaml.safe_load(text)
     env = data["services"]["hermes"]["environment"]
