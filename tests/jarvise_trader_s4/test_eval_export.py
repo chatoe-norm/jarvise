@@ -44,6 +44,7 @@ _WRITE = re.compile(
 )
 _MONEY = ("qty", "notional", "loss_at_stop", "balance_usdt", "pnl_usdt", "funding_usdt")
 _SECRET = "do-not-print-this-value"
+_OUTPUT_FILES = (CARDS_FILE, OUTCOMES_FILE, FUNDING_FILE, SPOT_BARS_FILE, MANIFEST_FILE)
 
 
 def _settings() -> TraderSettings:
@@ -710,6 +711,86 @@ def test_symlink_to_a_wal_copy_is_refused(tmp_path: Path, monkeypatch: pytest.Mo
     finally:
         conn.close()
     assert not os.path.islink(plain)
+
+
+def test_output_aliases_of_the_input_ledger_are_refused(tmp_path: Path) -> None:
+    db = tmp_path / "ledger.sqlite"
+    write_ledger(db, cards=[], bars=[], funding=[])
+    original = db.read_bytes()
+    for name in _OUTPUT_FILES:
+        linked = tmp_path / f"link-{name}"
+        linked.mkdir()
+        (linked / name).symlink_to(db)
+        with pytest.raises(EvalExportError, match="linked_output"):
+            export_eval(db, out=linked, settings=_settings(), generated_at_ms=1)
+        assert db.read_bytes() == original
+        assert (linked / name).is_symlink()
+        assert {item.name for item in linked.iterdir()} == {name}
+
+        hard = tmp_path / f"hard-{name}"
+        hard.mkdir()
+        os.link(db, hard / name)
+        with pytest.raises(EvalExportError, match="output_is_input"):
+            export_eval(db, out=hard, settings=_settings(), generated_at_ms=1)
+        assert db.read_bytes() == original
+        assert (hard / name).stat().st_ino == db.stat().st_ino
+        assert (hard / name).read_bytes() == original
+        assert {item.name for item in hard.iterdir()} == {name}
+
+        named = tmp_path / f"named-{name}"
+        named.mkdir()
+        named_db = named / name
+        write_ledger(named_db, cards=[], bars=[], funding=[])
+        named_bytes = named_db.read_bytes()
+        with pytest.raises(EvalExportError, match="output_is_input"):
+            export_eval(named_db, out=named, settings=_settings(), generated_at_ms=1)
+        assert named_db.read_bytes() == named_bytes
+        assert {item.name for item in named.iterdir()} == {name}
+
+    real = tmp_path / "real-out"
+    real.mkdir()
+    linked_dir = tmp_path / "linked-out"
+    linked_dir.symlink_to(real, target_is_directory=True)
+    with pytest.raises(EvalExportError, match="linked_output_dir"):
+        export_eval(db, out=linked_dir, settings=_settings(), generated_at_ms=1)
+    assert list(real.iterdir()) == []
+    assert linked_dir.is_symlink()
+    assert db.read_bytes() == original
+
+
+def test_output_rerun_replaces_regular_files_and_leaves_no_temps(tmp_path: Path) -> None:
+    db = tmp_path / "ledger.sqlite"
+    write_ledger(db, cards=[], bars=[], funding=[])
+    out = tmp_path / "out"
+    export_eval(db, out=out, settings=_settings(), generated_at_ms=10)
+    first = {path.name: path.read_bytes() for path in out.iterdir()}
+    export_eval(db, out=out, settings=_settings(), generated_at_ms=10)
+    second = {path.name: path.read_bytes() for path in out.iterdir()}
+    assert first == second
+    assert set(first) == set(_OUTPUT_FILES)
+    assert all(not name.startswith(".") for name in second)
+
+    sentinel = tmp_path / "sentinel.bin"
+    payload = b"do-not-truncate-this-sentinel"
+    sentinel.write_bytes(payload)
+    sentinel_id = (sentinel.stat().st_dev, sentinel.stat().st_ino)
+    other = tmp_path / "other-out"
+    other.mkdir()
+    os.link(sentinel, other / OUTCOMES_FILE)
+    export_eval(db, out=other, settings=_settings(), generated_at_ms=10)
+    assert sentinel.read_bytes() == payload
+    assert (sentinel.stat().st_dev, sentinel.stat().st_ino) == sentinel_id
+    written = other / OUTCOMES_FILE
+    assert (written.stat().st_dev, written.stat().st_ino) != sentinel_id
+    assert written.read_bytes() == first[OUTCOMES_FILE]
+    assert {path.name for path in other.iterdir()} == set(_OUTPUT_FILES)
+
+    blocked = tmp_path / "blocked-manifest"
+    blocked.mkdir()
+    (blocked / MANIFEST_FILE).mkdir()
+    with pytest.raises(OSError):
+        export_eval(db, out=blocked, settings=_settings(), generated_at_ms=10)
+    assert [path.name for path in blocked.iterdir() if path.name.startswith(".")] == []
 
 
 def _export_exact(

@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from tests.jarvise_trader_s4.ledger import write_ledger
 
 from jarvise_assist.hermes_eval_export import export_eval
 from jarvise_trader.coin_trend_gates import FOUR_H_MS, OhlcBars, closed_before
+from jarvise_trader.eval.bounds import catalog_default
 from jarvise_trader.eval.cards import (
     CARDS_FILE,
     FUNDING_FILE,
@@ -52,11 +54,6 @@ from jarvise_trader.store import _UPSERT_KLINE, ClosedBar, TraderStoreError, ope
 _SECRET = "do-not-print-this-value"
 _STEP_5M = INTERVAL_MS["5m"]
 _HOUR = INTERVAL_MS["1h"]
-
-
-class _Open:
-    def __init__(self, open_time: int) -> None:
-        self.open_time = open_time
 
 
 def _card(card_id: str, created: int, *, entry: str = "10", stop: str = "9", target: str = "12") -> EvalCard:
@@ -128,11 +125,19 @@ def _outcome(card_id: str, gross: str) -> OutcomeRow:
     return parse_outcomes_document(payload)[0]
 
 
-def _bar(open_time: int, *, close: str = "10", step: int = _HOUR) -> ClosedBar:
+def _bar(
+    open_time: int,
+    *,
+    close: str = "10",
+    step: int = _HOUR,
+    source: str = "binance_spot",
+    symbol: str = "BTCUSDT",
+    interval: str = "1h",
+) -> ClosedBar:
     return ClosedBar(
-        source="binance_spot",
-        symbol="BTCUSDT",
-        interval="1h",
+        source=source,
+        symbol=symbol,
+        interval=interval,
         open_time=open_time,
         close_time=open_time + step - 1,
         open="10",
@@ -179,10 +184,10 @@ def test_r14_coverage_percentage_and_interior_gap() -> None:
     step = _HOUR
     count = 100
     end = count * step
-    bars = [_Open(index * step) for index in range(count)]
+    bars = [_bar(index * step) for index in range(count)]
     kept, exclusion = assess_coverage(
         bars[:-1],
-        source="spot",
+        source="binance_spot",
         symbol="BTCUSDT",
         interval="1h",
         start_ms=0,
@@ -194,7 +199,7 @@ def test_r14_coverage_percentage_and_interior_gap() -> None:
     assert kept[0] is bars[0]
     missing_two, blocked = assess_coverage(
         bars[:-2],
-        source="spot",
+        source="binance_spot",
         symbol="BTCUSDT",
         interval="1h",
         start_ms=0,
@@ -204,11 +209,11 @@ def test_r14_coverage_percentage_and_interior_gap() -> None:
     assert missing_two == ()
     assert blocked is not None
     assert blocked.reason == "below_coverage"
-    gap_input = [_Open(index * step) for index in range(10) if index != 4]
+    gap_input = [_bar(index * step) for index in range(10) if index != 4]
     before = list(gap_input)
     empty, gap = assess_coverage(
         gap_input,
-        source="spot",
+        source="binance_spot",
         symbol="BTCUSDT",
         interval="1h",
         start_ms=0,
@@ -222,7 +227,7 @@ def test_r14_coverage_percentage_and_interior_gap() -> None:
     assert gap_input == before
     none_kept, empty_window = assess_coverage(
         (),
-        source="spot",
+        source="binance_spot",
         symbol="BTCUSDT",
         interval="1h",
         start_ms=0,
@@ -305,10 +310,10 @@ def test_r6_future_rows_cannot_change_the_decision_view(tmp_path: Path) -> None:
 def test_coverage_rejects_other_series_and_conflicting_duplicates() -> None:
     step = _HOUR
     end = step
-    btc = _SeriesBar(0)
+    btc = _bar(0, close="11")
     kept, exclusion = assess_coverage(
-        (btc, _SeriesBar(0)),
-        source="spot",
+        (btc, _bar(0, close="11")),
+        source="binance_spot",
         symbol="BTCUSDT",
         interval="1h",
         start_ms=0,
@@ -320,8 +325,8 @@ def test_coverage_rejects_other_series_and_conflicting_duplicates() -> None:
     assert kept[0].close == "11"
     with pytest.raises(EvalDataError, match="duplicate_open"):
         assess_coverage(
-            (btc, _SeriesBar(0, close="21")),
-            source="spot",
+            (btc, _bar(0, close="21")),
+            source="binance_spot",
             symbol="BTCUSDT",
             interval="1h",
             start_ms=0,
@@ -329,15 +334,15 @@ def test_coverage_rejects_other_series_and_conflicting_duplicates() -> None:
             min_pct=99.0,
         )
     mixed = (
-        (_SeriesBar(0, symbol="ETHUSDT"), "symbol"),
-        (_SeriesBar(0, interval="4h"), "interval"),
-        (_SeriesBar(0, source="other"), "source"),
+        (_bar(0, symbol="ETHUSDT"), "symbol"),
+        (_bar(0, interval="4h"), "interval"),
+        (_bar(0, source="binance_usdm_perp_trade"), "source"),
     )
     for bars, _label in mixed:
         with pytest.raises(EvalDataError, match="series_mismatch"):
             assess_coverage(
                 (btc, bars),
-                source="spot",
+                source="binance_spot",
                 symbol="BTCUSDT",
                 interval="1h",
                 start_ms=0,
@@ -346,7 +351,7 @@ def test_coverage_rejects_other_series_and_conflicting_duplicates() -> None:
             )
     none_kept, missing = assess_coverage(
         (),
-        source="spot",
+        source="binance_spot",
         symbol="BTCUSDT",
         interval="1h",
         start_ms=0,
@@ -361,21 +366,113 @@ def test_coverage_rejects_other_series_and_conflicting_duplicates() -> None:
     assert missing.expected == 1
 
 
-class _SeriesBar:
-    def __init__(
-        self,
-        open_time: int,
-        *,
-        symbol: str = "BTCUSDT",
-        interval: str = "1h",
-        source: str = "spot",
-        close: str = "11",
-    ) -> None:
-        self.open_time = open_time
-        self.symbol = symbol
-        self.interval = interval
-        self.source = source
-        self.close = close
+def test_coverage_accepts_only_closed_bar_and_spot_bar() -> None:
+    assert catalog_default("EVAL_PRICE_SOURCE_GATES") == "db_spot"
+    end = _HOUR
+    spot = _spot(0)
+    kept, exclusion = assess_coverage(
+        (spot,),
+        source="db_spot",
+        symbol="BTCUSDT",
+        interval="1h",
+        start_ms=0,
+        end_ms=end,
+        min_pct=100.0,
+    )
+    assert exclusion is None
+    assert kept == (spot,)
+    closed = _bar(0, source="db_spot", close="11")
+    closed_kept, closed_exclusion = assess_coverage(
+        (closed,),
+        source="db_spot",
+        symbol="BTCUSDT",
+        interval="1h",
+        start_ms=0,
+        end_ms=end,
+        min_pct=100.0,
+    )
+    assert closed_exclusion is None
+    assert closed_kept == (closed,)
+    for source in ("binance_usdm_perp_trade", "binance_spot"):
+        with pytest.raises(EvalDataError, match="series_mismatch"):
+            assess_coverage(
+                (spot,),
+                source=source,
+                symbol="BTCUSDT",
+                interval="1h",
+                start_ms=0,
+                end_ms=end,
+                min_pct=0,
+            )
+    wrong = (
+        _bar(0, source="binance_usdm_perp_trade"),
+        _bar(0, symbol="ETHUSDT"),
+        _bar(0, interval="4h"),
+        replace(spot, symbol="ETHUSDT"),
+        replace(spot, interval="4h"),
+    )
+    for bar in wrong:
+        with pytest.raises(EvalDataError, match="series_mismatch"):
+            assess_coverage(
+                (bar,),
+                source="db_spot" if isinstance(bar, SpotBar) else "binance_spot",
+                symbol="BTCUSDT",
+                interval="1h",
+                start_ms=0,
+                end_ms=end,
+                min_pct=0,
+            )
+
+    class _Stamp:
+        def __init__(self, open_time: int) -> None:
+            self.open_time = open_time
+
+    class _Other:
+        def __init__(self, open_time: int) -> None:
+            self.open_time = open_time
+            self.source = "binance_spot"
+            self.symbol = "BTCUSDT"
+            self.interval = "1h"
+            self.close = "11"
+
+    class _Child(ClosedBar):
+        pass
+
+    anonymous = (
+        _Stamp(0),
+        _Other(0),
+        _Child(**asdict(_bar(0))),
+        {"open_time": 0, "source": "binance_spot", "symbol": "BTCUSDT", "interval": "1h"},
+        {"source": "binance_usdm_perp_trade", "symbol": "BTCUSDT", "interval": "1h", "open_time": 0},
+        (0,),
+        SimpleNamespace(open_time=0, source="binance_spot", symbol="BTCUSDT", interval="1h", close="11"),
+        SimpleNamespace(open_time=0),
+    )
+    for bar in anonymous:
+        with pytest.raises(EvalDataError, match="bar_type"):
+            assess_coverage(
+                (bar,),
+                source="binance_spot",
+                symbol="BTCUSDT",
+                interval="1h",
+                start_ms=0,
+                end_ms=end,
+                min_pct=0,
+            )
+    none_kept, missing = assess_coverage(
+        (),
+        source="binance_usdm_perp_trade",
+        symbol="BTCUSDT",
+        interval="1h",
+        start_ms=0,
+        end_ms=end,
+        min_pct=0,
+    )
+    assert none_kept == ()
+    assert missing is not None
+    assert missing.reason == "no_bars"
+    assert missing.present == 0
+    assert missing.expected == 1
 
 
 def test_funding_conflict_is_not_swallowed() -> None:

@@ -66,6 +66,7 @@ def test_request_is_a_public_get_without_auth() -> None:
     assert "startTime=1000" in url
     header_names = [name.lower() for name, _value in request.header_items()]  # type: ignore[attr-defined]
     assert "authorization" not in header_names
+    assert "proxy-authorization" not in header_names
     assert request.data is None  # type: ignore[attr-defined]
 
 
@@ -123,3 +124,30 @@ def test_bad_host_and_http_errors_do_not_leak() -> None:
             DECLARED_SOURCES["binance_spot"].origin,
             {"symbol": "BTCUSDT", "interval": "1h", "limit": "1"},
         )
+
+
+def test_public_opener_ignores_proxy_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy_url = "http://user:proxy-secret@127.0.0.1:9"
+    for name in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.setenv(name, proxy_url)
+    calls = {"n": 0}
+
+    def discovered() -> dict[str, str]:
+        calls["n"] += 1
+        return {"http": proxy_url, "https": proxy_url}
+
+    # ProxyHandler() with no argument calls getproxies(). An empty mapping does not.
+    monkeypatch.setattr(urllib.request, "getproxies", discovered)
+    opener = public_opener()
+    assert calls["n"] == 0
+    # add_handler drops a ProxyHandler that has no protocol_open method, so an
+    # empty mapping installs no proxy route and is not kept on the opener.
+    installed = [item for item in opener.handlers if isinstance(item, urllib.request.ProxyHandler)]
+    assert installed == []
+    routed = [item for items in opener.handle_open.values() for item in items]
+    assert not any(isinstance(item, urllib.request.ProxyHandler) for item in routed)
+    assert "proxy-secret" not in repr(opener.handlers)
+    direct = urllib.request.ProxyHandler({})
+    assert direct.proxies == {}
+    assert not hasattr(direct, "http_open")
+    assert not hasattr(direct, "https_open")

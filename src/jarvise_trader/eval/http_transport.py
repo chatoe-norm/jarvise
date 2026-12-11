@@ -3,7 +3,9 @@
 The callable matches ``fetch_closed_klines``: ``transport(url, params)``
 returns the JSON array of rows. Construction requires ``EVAL_FETCH_ON``.
 The default opener does not follow redirects: its redirect handler returns
-``None``, and urllib then raises ``HTTPError``. An injected opener is used
+``None``, and urllib then raises ``HTTPError``. It installs
+``ProxyHandler({})``, so environment and system proxies are not discovered
+and no ``Proxy-Authorization`` header is added. An injected opener is used
 as given. This module does not read the process environment. It adds no
 auth header. Tests inject an opener and do not open a socket.
 """
@@ -54,8 +56,8 @@ class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
 
 
 def public_opener() -> urllib.request.OpenerDirector:
-    """Stdlib opener whose redirect handler never follows a 3xx."""
-    return urllib.request.build_opener(_RefuseRedirects)
+    """Stdlib opener with no proxy discovery and no redirect following."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRedirects)
 
 
 def _open_public(request: urllib.request.Request, timeout: int) -> _Response:

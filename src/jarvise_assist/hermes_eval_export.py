@@ -31,6 +31,16 @@ minus ``EMA200_HISTORY_BARS`` intervals. The query then uses the earlier of
 that seed and the window start, so an unaligned decision still has a full
 closed-bar seed and a late first card does not drop the requested window.
 
+A symlinked output directory is ``linked_output_dir``. A symlinked target
+(cards, outcomes, funding, spot bars, or the manifest) is ``linked_output``
+and is not followed. A target that is the input ledger path, or the same
+file identity (``st_dev`` and ``st_ino``, so a hard link is caught), is
+``output_is_input``. That includes a ledger that sits in the output directory
+under one of those file names. Each file is written to a new temporary file
+in that directory and ``os.replace``d onto the target, so a regular file is
+replaced without truncating a hard link that has another name. A refusal
+writes no output file.
+
 The window is ``EVAL_WINDOW_START_MS`` / ``EVAL_WINDOW_END_MS``. When both
 are 0, pass ``--lock-date-ms``. This module does not read the clock for that
 window. ``generated_at`` is supplied by the caller; the CLI stamps it.
@@ -43,6 +53,7 @@ import argparse
 import os
 import re
 import sqlite3
+import tempfile
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -277,6 +288,7 @@ def export_eval(
         sql_log.extend(log)
     _write_dir(
         destination,
+        ledger_path=Path(db_path),
         cards=cards,
         outcomes=outcomes,
         funding=funding,
@@ -331,9 +343,13 @@ def _generated_at_ms() -> int:
     return time.time_ns() // 1_000_000
 
 
+_OUTPUT_NAMES = (*FILE_NAMES.values(), MANIFEST_FILE)
+
+
 def _write_dir(
     destination: Path,
     *,
+    ledger_path: Path,
     cards: tuple[EvalCard, ...],
     outcomes: tuple[OutcomeRow, ...],
     funding: tuple[FundingRow, ...],
@@ -364,12 +380,75 @@ def _write_dir(
         },
         "excluded": {"promoted_later": promoted_later},
     }
-    destination.mkdir(parents=True, exist_ok=True)
-    for name, blob in blobs.items():
-        (destination / name).write_bytes(blob)
-    (destination / MANIFEST_FILE).write_bytes(dump_json(manifest))
+    payloads = tuple((name, blobs[name]) for name in FILE_NAMES.values())
+    payloads = (*payloads, (MANIFEST_FILE, dump_json(manifest)))
+    _refuse_output_targets(destination, ledger_path, _OUTPUT_NAMES)
+    for name, blob in payloads:
+        _replace_file(destination / name, blob)
     verify_manifest(destination)
     validate_outcomes_file(destination)
+
+
+def _refuse_output_targets(destination: Path, ledger_path: Path, names: tuple[str, ...]) -> None:
+    """Refuse a linked output or a target that is the input ledger.
+
+    Checks finish before any output file is written. The directory itself
+    being a symlink is not followed.
+    """
+    dest_text = os.fspath(destination)
+    if os.path.islink(dest_text):
+        raise EvalExportError("linked_output_dir")
+    if not os.path.isdir(dest_text):
+        destination.mkdir(parents=True, exist_ok=True)
+    real_ledger = os.path.realpath(os.fspath(ledger_path))
+    ledger_stat = os.stat(real_ledger)
+    ledger_id = (ledger_stat.st_dev, ledger_stat.st_ino)
+    dest_real = os.path.realpath(dest_text)
+    ledger_name = os.path.basename(real_ledger)
+    if os.path.dirname(real_ledger) == dest_real and ledger_name in names:
+        raise EvalExportError("output_is_input")
+    for name in names:
+        target_text = os.fspath(destination / name)
+        if os.path.islink(target_text):
+            raise EvalExportError("linked_output")
+        if not os.path.lexists(target_text):
+            continue
+        info = os.stat(target_text, follow_symlinks=False)
+        same_inode = (info.st_dev, info.st_ino) == ledger_id
+        if same_inode or os.path.realpath(target_text) == real_ledger:
+            raise EvalExportError("output_is_input")
+
+
+def _replace_file(path: Path, blob: bytes) -> None:
+    """Write ``blob`` to a new file, then rename it onto ``path``.
+
+    The temporary file is created with ``O_EXCL`` in the same directory.
+    ``os.replace`` changes the directory entry, so a hard link under another
+    name keeps its old bytes. The temporary file is removed if the replace
+    does not finish.
+    """
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=os.fspath(path.parent))
+    try:
+        try:
+            _write_all(fd, blob)
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, os.fspath(path))
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _write_all(fd: int, blob: bytes) -> None:
+    offset = 0
+    while offset < len(blob):
+        written = os.write(fd, blob[offset:])
+        if written <= 0:
+            raise OSError("short write")
+        offset += written
 
 
 def _coin_trend(settings: TraderSettings) -> dict[str, object]:

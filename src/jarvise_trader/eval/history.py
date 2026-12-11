@@ -16,8 +16,10 @@ That previous bar closes at ``now_ms``, which is ``open + interval <= now_ms``.
 The two checks select the same bars.
 
 The loader does not read the wall clock. Coverage never inserts a bar for a
-missing open. The fetcher writes with ``insert_or_ignore_klines`` and then
-reads the cache back.
+missing open. It accepts only ``ClosedBar`` and ``SpotBar``. A ``SpotBar``
+has no source field; it counts only when the requested source is the
+``EVAL_PRICE_SOURCE_GATES`` catalog default. The fetcher writes with
+``insert_or_ignore_klines`` and then reads the cache back.
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 
-from jarvise_trader.eval.bounds import catalog_int_bounds
+from jarvise_trader.eval.bounds import catalog_default, catalog_int_bounds
 from jarvise_trader.eval.cards import EvalCard, FundingRow, SpotBar
 from jarvise_trader.klines import fetch_closed_klines
 from jarvise_trader.settings import TraderSettings
@@ -318,10 +320,13 @@ def assess_coverage(
 
     An interior gap excludes the span even when the percentage would pass.
     Missing opens are reported and not filled. ``bars`` is not modified.
-    A bar that names another source, symbol, or interval raises
-    ``series_mismatch`` and is not counted. No bars for this series is
-    ``no_bars``, which is an exclusion. Two different bars with one
-    ``open_time`` raise ``duplicate_open``. Identical copies collapse.
+    Only a ``ClosedBar`` or a ``SpotBar`` is accepted. A ``ClosedBar`` must
+    name this source, symbol, and interval. A ``SpotBar`` counts only for the
+    ledger spot source. Anything else raises ``bar_type``. A known bar for
+    another series raises ``series_mismatch`` and is not counted. No bars
+    for this series is ``no_bars``, which is an exclusion. Two different
+    bars with one ``open_time`` raise ``duplicate_open``. Identical copies
+    collapse.
     """
     if isinstance(min_pct, bool) or not isinstance(min_pct, (int, float)):
         raise EvalDataError("coverage_pct")
@@ -332,9 +337,10 @@ def assess_coverage(
     expected = expected_opens(start_ms, end_ms, step)
     if not expected:
         return (), _exclusion(source, symbol, interval, start_ms, end_ms, 0, 0, "empty_window", ())
+    spot_source = _ledger_spot_source()
     matched: list[object] = []
     for bar in bars:
-        if not _same_series(bar, source, symbol, interval):
+        if not _same_series(bar, source, symbol, interval, spot_source):
             raise EvalDataError("series_mismatch")
         matched.append(bar)
     if not matched:
@@ -477,18 +483,26 @@ def _cache_complete(
     return True
 
 
-def _same_series(bar: object, source: str, symbol: str, interval: str) -> bool:
-    """False when the bar names a different source, symbol, or interval.
+def _ledger_spot_source() -> str:
+    """Source a ``SpotBar`` belongs to: the gates catalog default, by type."""
+    default = catalog_default("EVAL_PRICE_SOURCE_GATES")
+    if not isinstance(default, str) or default == "":
+        raise EvalDataError("bar_type")
+    return default
 
-    A bar that does not carry one of those attributes does not name another
-    series. A named mismatch is never counted.
+
+def _same_series(bar: object, source: str, symbol: str, interval: str, spot_source: str) -> bool:
+    """True when ``bar`` is exactly this series.
+
+    ``ClosedBar`` must name ``source``, ``symbol``, and ``interval``.
+    ``SpotBar`` has no source field and counts only for ``spot_source``.
+    A subclass, dict, tuple, or other object raises ``bar_type``.
     """
-    for attr, expected in (("source", source), ("symbol", symbol), ("interval", interval)):
-        if not hasattr(bar, attr):
-            continue
-        if getattr(bar, attr) != expected:
-            return False
-    return True
+    if type(bar) is ClosedBar:
+        return bar.source == source and bar.symbol == symbol and bar.interval == interval
+    if type(bar) is SpotBar:
+        return source == spot_source and bar.symbol == symbol and bar.interval == interval
+    raise EvalDataError("bar_type")
 
 
 def _bar_signature(bar: object) -> tuple[tuple[str, object], ...]:

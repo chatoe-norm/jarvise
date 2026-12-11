@@ -16,6 +16,11 @@ def catalog_int_bounds(key: str) -> tuple[int, int]:
     return spec.minimum, spec.maximum
 
 
+def catalog_default(key: str) -> object:
+    """Return the catalog default for one setting. Env overrides are not read."""
+    return _spec(key).default
+
+
 def _spec(key: str) -> SettingSpec:
     for spec in settings_catalog():
         if spec.key == key:
