@@ -46,6 +46,9 @@ _ISOLATED = (
     "JARVISE_HERMES_FIRECRAWL_BODY_TIMEOUT_S",
     "JARVISE_HERMES_FIRECRAWL_KEEPALIVE_IDLE_S",
     "JARVISE_HERMES_FIRECRAWL_QUOTA_SCAN_BYTES",
+    "JARVISE_HERMES_FIRECRAWL_REQUEST_DEADLINE_S",
+    "JARVISE_HERMES_FIRECRAWL_BODY_DEADLINE_S",
+    "JARVISE_HERMES_FIRECRAWL_MAX_JSON_DEPTH",
 )
 
 
@@ -382,7 +385,7 @@ def test_large_limit_reserves_result_blocks(monkeypatch: pytest.MonkeyPatch, tmp
     assert _used(db) == 3
     assert _post(client, body=narrow)[0] == 200
     assert _used(db) == 5
-    assert seen == [wide, narrow]
+    assert [json.loads(item)["limit"] for item in seen] == [25, 11]
 
 
 def test_search_with_scrape_options_adds_page_cost(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -441,7 +444,8 @@ def test_reported_cost_above_the_reservation_is_charged(
     marker = "BODYMARKER-do-not-log"
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if b'"limit"' in request.content:
+        payload = json.loads(request.content)
+        if payload.get("query") == "hermes":
             return httpx.Response(200, json={"creditsUsed": 1, "data": []})
         return httpx.Response(200, json={"creditsUsed": 20, "data": []})
 
@@ -526,6 +530,201 @@ def test_quota_phrase_outside_the_scan_window_does_not_fail_over(
     assert _used(db) == 0
 
 
+def test_zero_base_price_stops_before_extras(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    db = tmp_path / "usage.sqlite"
+    _env(monkeypatch, db)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS", "50")
+    calls = {"n": 0}
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return _ok(_request)
+
+    client = _client(handler)
+    search_extras = json.dumps(
+        {
+            "query": "hermes",
+            "scrapeOptions": {
+                "formats": ["json", "screenshot"],
+                "proxy": "stealth",
+                "actions": [{"type": "wait"}],
+            },
+        }
+    ).encode()
+    scrape_extras = json.dumps(
+        {
+            "url": "https://example.com",
+            "formats": ["json", "screenshot"],
+            "proxy": "stealth",
+            "actions": [{"type": "wait"}],
+        }
+    ).encode()
+
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SEARCH", "0")
+    status, body = _post(client, body=search_extras)
+    assert status == 402
+    assert json.loads(body) == {"ok": False, "error": "credit_cap", "reason": "hard_stop"}
+    plain, plain_body = _post(client)
+    assert plain == 402
+    assert json.loads(plain_body)["reason"] == "hard_stop"
+
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SEARCH", "1")
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SCRAPE", "0")
+    scraped, scraped_body = _post(client, path="/v2/scrape", body=scrape_extras)
+    assert scraped == 402
+    assert json.loads(scraped_body)["reason"] == "hard_stop"
+    embedded, embedded_body = _post(client, body=search_extras)
+    assert embedded == 402
+    assert json.loads(embedded_body)["reason"] == "hard_stop"
+
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SEARCH", "0")
+    bad, bad_body = _post(client, body=b'{"query":"hermes","scrapeOptions":{"parsers":["pdf"]}}')
+    assert bad == 400
+    assert json.loads(bad_body) == {"ok": False, "error": "bad_request", "reason": "option_rejected"}
+    assert calls["n"] == 0
+    assert _used(db) == 0
+
+
+def test_omitted_limit_is_priced_on_the_forwarded_body(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db = tmp_path / "usage.sqlite"
+    _env(monkeypatch, db)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS", "100")
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_SEARCH_DEFAULT_LIMIT", "11")
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MAX_SEARCH_LIMIT", "20")
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_SEARCH_BLOCK_SIZE", "10")
+    seen: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.content)
+        return _ok(request)
+
+    client = _client(handler)
+    omitted = b'{"query":"hermes"}'
+    assert b"limit" not in omitted
+    assert _post(client, body=omitted)[0] == 200
+    forwarded = json.loads(seen[0])
+    assert forwarded["limit"] == 11
+    blocks = (11 + 10 - 1) // 10
+    assert _used(db) == blocks * 1
+
+    scraped = b'{"query":"hermes","scrapeOptions":{"formats":["markdown"]}}'
+    assert b'"limit"' not in scraped
+    assert _post(client, body=scraped)[0] == 200
+    second = json.loads(seen[1])
+    assert second["limit"] == 11
+    assert second["scrapeOptions"] == {"formats": ["markdown"]}
+    assert _used(db) == blocks * 1 + (blocks * 1 + 2 * 11)
+
+    over, over_body = _post(client, body=b'{"query":"hermes","limit":21}')
+    assert over == 400
+    assert json.loads(over_body)["reason"] == "option_rejected"
+    assert len(seen) == 2
+
+
+def test_duplicate_limit_uses_the_last_value(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    db = tmp_path / "usage.sqlite"
+    _env(monkeypatch, db)
+    seen: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.content)
+        return _ok(request)
+
+    status, _body = _post(_client(handler), body=b'{"query":"hermes","limit":1,"limit":10}')
+    assert status == 200
+    assert json.loads(seen[0])["limit"] == 10
+    assert seen[0].count(b'"limit"') == 1
+    assert _used(db) == 1
+
+
+def test_malformed_bodies_are_sanitized_bad_requests(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db = tmp_path / "usage.sqlite"
+    _env(monkeypatch, db)
+    # Above the 5,000-digit integer, still under the recursion fixture.
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MAX_REQUEST_BYTES", "20000")
+    calls = {"n": 0}
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return _ok(_request)
+
+    client = _client(handler)
+    huge = b'{"query":"hermes","limit":' + (b"9" * 5000) + b"}"
+    cases = (
+        huge,
+        b'{"query":"hermes","limit":1.5}',
+        b'{"query":"hermes","limit":NaN}',
+        b'{"query":"hermes","limit":Infinity}',
+        b'{"query":"hermes","limit":-Infinity}',
+        b'{"query":"hermes","limit":-1}',
+        b'{"query":"hermes","limit":0}',
+        b'{"query":"hermes","limit":true}',
+        b'{"query":"hermes","timeout":0}',
+        b'{"url":"https://example.com","maxAge":0}',
+        b'{"url":"https://example.com","waitFor":false}',
+        b'{"url":"https://example.com","timeout":1.0}',
+        b'{"query":"hermes","sources":[{"type":[]}]}',
+        b'{"query":"hermes","sources":[{"type":{}}]}',
+    )
+    with caplog.at_level(logging.DEBUG):
+        for body in cases:
+            path = "/v2/scrape" if b'"url"' in body else "/v2/search"
+            status, payload = _post(client, path=path, body=body)
+            assert status == 400
+            parsed = json.loads(payload)
+            assert parsed["error"] == "bad_request"
+            assert parsed["reason"] in {"invalid_body", "option_rejected"}
+            assert b"9" * 20 not in payload
+            assert b"NaN" not in payload
+            assert b"Infinity" not in payload
+            assert b"Traceback" not in payload
+    assert "9" * 20 not in caplog.text
+    assert calls["n"] == 0
+    assert _used(db) == 0
+
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MAX_JSON_DEPTH", "3")
+    deep = b'{"url":"https://example.com","jsonOptions":{"schema":{"type":{"a":1}}}}'
+    status, payload = _post(client, path="/v2/scrape", body=deep)
+    assert status == 400
+    assert json.loads(payload)["reason"] == "invalid_body"
+    flat, _flat_body = _post(client, body=b'{"query":"hermes"}')
+    assert flat == 200
+
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MAX_JSON_DEPTH", "20000")
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MAX_REQUEST_BYTES", "100000")
+    nest = 10000
+    recursive = b"[" * nest + b"1" + b"]" * nest
+    status, payload = _post(client, body=recursive)
+    assert status == 400
+    assert json.loads(payload)["error"] == "bad_request"
+    assert b"[" not in payload
+    assert calls["n"] == 1
+
+
+def test_unexpected_body_errors_stay_inside_the_handler(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db = tmp_path / "usage.sqlite"
+    _env(monkeypatch, db)
+
+    def boom(_value: object) -> bool:
+        raise RuntimeError("secret-body-marker")
+
+    monkeypatch.setattr("jarvise.hermes.firecrawl_proxy._sources_ok", boom)
+    with caplog.at_level(logging.DEBUG):
+        status, payload = _post(_client(_ok), body=b'{"query":"hermes","sources":["web"]}')
+    assert status == 400
+    assert json.loads(payload) == {"ok": False, "error": "bad_request", "reason": "invalid_body"}
+    assert b"secret-body-marker" not in payload
+    assert "secret-body-marker" not in caplog.text
+    assert "Traceback" not in caplog.text
+    assert _used(db) == 0
+
+
 def test_gateway_contract_is_static_until_the_pin_can_be_inspected() -> None:
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     doc = (ROOT / "docs/ops/hermes-stage-a.md").read_text(encoding="utf-8")
@@ -540,13 +739,24 @@ def test_gateway_contract_is_static_until_the_pin_can_be_inspected() -> None:
     assert "docker.sock" in doc
 
 
-def _listen(monkeypatch: pytest.MonkeyPatch, db: Path) -> FirecrawlProxyServer:
+def _listen(
+    monkeypatch: pytest.MonkeyPatch,
+    db: Path,
+    *,
+    request_line_s: str = "5",
+    header_s: str = "5",
+    body_s: str = "30",
+    request_deadline_s: str = "20",
+    body_deadline_s: str = "30",
+) -> FirecrawlProxyServer:
     _env(monkeypatch, db)
     monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MAX_CONNS", "1")
     monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_HEALTH_RESERVED_CONNS", "1")
-    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_REQUEST_LINE_TIMEOUT_S", "5")
-    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_HEADER_TIMEOUT_S", "5")
-    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_BODY_TIMEOUT_S", "30")
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_REQUEST_LINE_TIMEOUT_S", request_line_s)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_HEADER_TIMEOUT_S", header_s)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_BODY_TIMEOUT_S", body_s)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_REQUEST_DEADLINE_S", request_deadline_s)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_BODY_DEADLINE_S", body_deadline_s)
     monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_KEEPALIVE_IDLE_S", "1")
     limits = load_proxy_limits()
     assert limits.error is None
@@ -664,3 +874,209 @@ def test_healthcheck_answers_while_a_worker_is_stalled(
         _stop(server, stalled, *([probe] if probe is not None else []))
     assert b"200" in data
     assert b'"ok":true' in data
+
+
+def test_request_trickle_closes_at_the_absolute_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    server = _listen(
+        monkeypatch,
+        tmp_path / "usage.sqlite",
+        request_deadline_s="1",
+        request_line_s="30",
+        header_s="30",
+    )
+    sock = socket.create_connection(server.server_address, timeout=2)
+    started = time.monotonic()
+    data = b"still-open"
+    try:
+        sock.settimeout(1)
+        while time.monotonic() - started < 4:
+            try:
+                sock.sendall(b"G")
+            except OSError:
+                break
+            time.sleep(0.05)
+        try:
+            data = sock.recv(256)
+        except OSError:
+            data = b""
+    finally:
+        elapsed = time.monotonic() - started
+        _stop(server, sock)
+    assert elapsed < 8
+    assert b"200" not in data
+    assert data != b"still-open"
+
+
+def test_body_trickle_closes_at_the_absolute_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    server = _listen(
+        monkeypatch,
+        tmp_path / "usage.sqlite",
+        body_deadline_s="1",
+        body_s="30",
+    )
+    sock = socket.create_connection(server.server_address, timeout=2)
+    head = (
+        "POST /v2/search HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        f"Authorization: Bearer {_TOKEN}\r\n"
+        "Content-Length: 800\r\n"
+        "\r\n"
+    ).encode()
+    started = time.monotonic()
+    closed = False
+    try:
+        sock.settimeout(1)
+        sock.sendall(head)
+        while time.monotonic() - started < 4:
+            try:
+                sock.sendall(b"x")
+            except OSError:
+                closed = True
+                break
+            time.sleep(0.05)
+    finally:
+        elapsed = time.monotonic() - started
+        _stop(server, sock)
+    assert closed
+    assert elapsed < 8
+
+
+def test_health_slot_trickle_does_not_block_the_next_loopback_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    server = _listen(
+        monkeypatch,
+        tmp_path / "usage.sqlite",
+        request_deadline_s="1",
+        request_line_s="30",
+        header_s="30",
+    )
+    entered = threading.Event()
+    release = threading.Event()
+
+    def block_request(**_kwargs: object) -> tuple[int, dict[str, str], bytes]:
+        entered.set()
+        release.wait(5)
+        return 200, {"Content-Type": "application/json"}, b'{"ok":true}'
+
+    monkeypatch.setattr("jarvise.hermes.firecrawl_proxy.proxy_request", block_request)
+    worker = socket.create_connection(server.server_address, timeout=2)
+    holder: socket.socket | None = None
+    data = b""
+    try:
+        worker.settimeout(2)
+        worker.sendall(
+            (
+                "POST /v2/search HTTP/1.1\r\n"
+                "Host: 127.0.0.1\r\n"
+                f"Authorization: Bearer {_TOKEN}\r\n"
+                "Content-Length: 18\r\n"
+                "\r\n"
+                '{"query":"hermes"}'
+            ).encode()
+        )
+        assert entered.wait(2)
+        holder = socket.create_connection(server.server_address, timeout=2)
+        server.wait_inflight(2, 1)
+        holder.settimeout(1)
+        started = time.monotonic()
+        while time.monotonic() - started < 4:
+            try:
+                holder.sendall(b"G")
+            except OSError:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("health trickle stayed open")
+        trickle_s = time.monotonic() - started
+        for _ in range(20):
+            probe = socket.create_connection(server.server_address, timeout=1)
+            probe.settimeout(1)
+            try:
+                probe.sendall(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                data = _read_http(probe)
+            except OSError:
+                data = b""
+            finally:
+                probe.close()
+            if b"200" in data:
+                break
+            time.sleep(0.05)
+    finally:
+        release.set()
+        live = [worker]
+        if holder is not None:
+            live.append(holder)
+        _stop(server, *live)
+    assert trickle_s < 8
+    assert b"200" in data
+    assert b'"ok":true' in data
+
+
+def test_non_loopback_cannot_take_the_health_slot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    server = _listen(monkeypatch, tmp_path / "usage.sqlite", request_deadline_s="1", request_line_s="1")
+    held = socket.socket()
+    outsider = socket.socket()
+    mapped = socket.socket()
+    left: socket.socket | None = None
+    right: socket.socket | None = None
+    probe = socket.socket()
+    v6 = socket.socket()
+    try:
+        assert server._take(held, ("10.0.0.8", 40000))
+        assert server._take(outsider, ("10.0.0.8", 40001)) is False
+        assert server._take(mapped, ("::ffff:127.0.0.1", 1)) is False
+        left, right = socket.socketpair()
+        before = server.inflight
+        server.process_request(right, ("10.0.0.8", 2))
+        time.sleep(0.05)
+        assert server.inflight == before
+        assert server._take(probe, ("127.0.0.1", 9))
+        assert server.health_only(probe)
+        server._release(probe)
+        assert server._take(v6, ("::1", 9, 0, 0))
+        assert server.health_only(v6)
+    finally:
+        server._release(held)
+        server._release(v6)
+        for sock in (held, outsider, mapped, left, right, probe, v6):
+            if sock is not None:
+                sock.close()
+        _stop(server)
+
+
+def test_handler_turns_an_unexpected_body_error_into_bad_request(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    server = _listen(monkeypatch, tmp_path / "usage.sqlite")
+
+    def boom(**_kwargs: object) -> tuple[int, dict[str, str], bytes]:
+        raise RuntimeError("secret-body-marker")
+
+    monkeypatch.setattr("jarvise.hermes.firecrawl_proxy.proxy_request", boom)
+    sock = socket.create_connection(server.server_address, timeout=2)
+    try:
+        sock.settimeout(2)
+        sock.sendall(
+            (
+                "POST /v2/search HTTP/1.1\r\n"
+                "Host: 127.0.0.1\r\n"
+                f"Authorization: Bearer {_TOKEN}\r\n"
+                "Content-Length: 18\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+                '{"query":"hermes"}'
+            ).encode()
+        )
+        data = _read_http(sock)
+    finally:
+        _stop(server, sock)
+    assert b"400" in data
+    assert b"bad_request" in data
+    assert b"secret-body-marker" not in data
+    assert b"Traceback" not in data
+    assert b"RuntimeError" not in data

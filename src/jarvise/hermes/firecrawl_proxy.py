@@ -15,14 +15,16 @@ those two env vars. Its keyless twin posts ``{api_url}/v2/search`` and
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import math
 import os
 import secrets
+import socket
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -59,6 +61,10 @@ DEFAULT_HEADER_TIMEOUT_S = 10
 DEFAULT_BODY_TIMEOUT_S = 30
 DEFAULT_KEEPALIVE_IDLE_S = 15
 DEFAULT_QUOTA_SCAN_BYTES = 500
+# Line plus headers, absolute. Idle timeouts still apply inside this window.
+DEFAULT_REQUEST_DEADLINE_S = 20
+DEFAULT_BODY_DEADLINE_S = 30
+DEFAULT_MAX_JSON_DEPTH = 32
 DEFAULT_UPSTREAM = "https://api.firecrawl.dev"
 _UPSTREAM_HOST = "api.firecrawl.dev"
 
@@ -77,7 +83,11 @@ _ENV_HEADER_TIMEOUT = "JARVISE_HERMES_FIRECRAWL_HEADER_TIMEOUT_S"
 _ENV_BODY_TIMEOUT = "JARVISE_HERMES_FIRECRAWL_BODY_TIMEOUT_S"
 _ENV_KEEPALIVE_IDLE = "JARVISE_HERMES_FIRECRAWL_KEEPALIVE_IDLE_S"
 _ENV_QUOTA_SCAN = "JARVISE_HERMES_FIRECRAWL_QUOTA_SCAN_BYTES"
+_ENV_REQUEST_DEADLINE = "JARVISE_HERMES_FIRECRAWL_REQUEST_DEADLINE_S"
+_ENV_BODY_DEADLINE = "JARVISE_HERMES_FIRECRAWL_BODY_DEADLINE_S"
+_ENV_MAX_JSON_DEPTH = "JARVISE_HERMES_FIRECRAWL_MAX_JSON_DEPTH"
 _RUN_HEADER = "x-jarvise-run-key"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
 
 PROXY_ROUTES = {
     ("POST", "/v2/search"): "search",
@@ -175,6 +185,9 @@ class ProxyLimits:
     body_timeout_s: int
     keepalive_idle_s: int
     quota_scan_bytes: int
+    request_deadline_s: int
+    body_deadline_s: int
+    max_json_depth: int
     error: str | None
     error_setting: str | None
 
@@ -242,6 +255,9 @@ def load_proxy_limits() -> ProxyLimits:
         (_ENV_BODY_TIMEOUT, DEFAULT_BODY_TIMEOUT_S),
         (_ENV_KEEPALIVE_IDLE, DEFAULT_KEEPALIVE_IDLE_S),
         (_ENV_QUOTA_SCAN, DEFAULT_QUOTA_SCAN_BYTES),
+        (_ENV_REQUEST_DEADLINE, DEFAULT_REQUEST_DEADLINE_S),
+        (_ENV_BODY_DEADLINE, DEFAULT_BODY_DEADLINE_S),
+        (_ENV_MAX_JSON_DEPTH, DEFAULT_MAX_JSON_DEPTH),
     )
     values: list[int] = []
     for name, default in checked:
@@ -266,6 +282,9 @@ def load_proxy_limits() -> ProxyLimits:
         body_s,
         keepalive_s,
         quota_scan,
+        request_deadline_s,
+        body_deadline_s,
+        max_json_depth,
     ) = values
     return ProxyLimits(
         timeout_s=timeout_s,
@@ -280,6 +299,9 @@ def load_proxy_limits() -> ProxyLimits:
         body_timeout_s=body_s,
         keepalive_idle_s=keepalive_s,
         quota_scan_bytes=quota_scan,
+        request_deadline_s=request_deadline_s,
+        body_deadline_s=body_deadline_s,
+        max_json_depth=max_json_depth,
         error=None,
         error_setting=None,
     )
@@ -299,6 +321,9 @@ def _limits_error(reason: str, setting: str) -> ProxyLimits:
         body_timeout_s=DEFAULT_BODY_TIMEOUT_S,
         keepalive_idle_s=DEFAULT_KEEPALIVE_IDLE_S,
         quota_scan_bytes=DEFAULT_QUOTA_SCAN_BYTES,
+        request_deadline_s=DEFAULT_REQUEST_DEADLINE_S,
+        body_deadline_s=DEFAULT_BODY_DEADLINE_S,
+        max_json_depth=DEFAULT_MAX_JSON_DEPTH,
         error=reason,
         error_setting=setting,
     )
@@ -404,8 +429,9 @@ def _call_upstream(
     return _Upstream("http", status, bytes(buf), content_type)
 
 
-def _nonneg_int(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+def _positive_json_int(value: object) -> bool:
+    """JSON integer above zero. Rejects bool, float, NaN, Infinity, and zero."""
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 def _str_list(value: object) -> bool:
@@ -426,7 +452,10 @@ def _sources_ok(value: object) -> bool:
             if item not in _SOURCE_TYPES:
                 return False
             continue
-        if not isinstance(item, dict) or set(item) != {"type"} or item.get("type") not in _SOURCE_TYPES:
+        if not isinstance(item, dict) or set(item) != {"type"}:
+            return False
+        name = item.get("type")
+        if not isinstance(name, str) or name not in _SOURCE_TYPES:
             return False
     return True
 
@@ -453,7 +482,7 @@ def _neutral_ok(key: str, value: object, *, scrape: bool) -> bool:
     if key in _BOOL_KEYS:
         return isinstance(value, bool)
     if key in _INT_KEYS:
-        return _nonneg_int(value)
+        return _positive_json_int(value)
     return True
 
 
@@ -474,6 +503,7 @@ def _page_cost(
     scrape: bool,
     page_credits: int,
     rates: CostRates,
+    stop_on_zero_base: bool = False,
 ) -> tuple[int, str | None]:
     if any(key not in allowed for key in payload):
         return 0, "option_rejected"
@@ -530,6 +560,9 @@ def _page_cost(
         if not isinstance(action_list, list) or any(not isinstance(item, dict) for item in action_list):
             return 0, "option_rejected"
         actions = len(action_list)
+    # A zero page price stops before extras. A zero extra stays free when the page price is positive.
+    if stop_on_zero_base and page_credits <= 0:
+        return 0, None
     extra = 0
     if json_priced:
         extra += rates.json_extra
@@ -552,6 +585,135 @@ def _limit_value(payload: Mapping[str, Any], rates: CostRates) -> tuple[int, str
     return raw, None
 
 
+def _depth_within(body: bytes, limit: int) -> bool:
+    """Iterative brace depth. Strings and escapes do not count as nesting."""
+    try:
+        text = body.decode("utf-8")
+    except UnicodeError:
+        return False
+    depth = 0
+    in_string = False
+    escape = False
+    for ch in text:
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            continue
+        if ch in "{[":
+            depth += 1
+            if depth > limit:
+                return False
+        elif ch in "}]":
+            depth -= 1
+            if depth < 0:
+                return False
+    return True
+
+
+def _parse_object(body: bytes, *, max_depth: int) -> tuple[dict[str, Any] | None, str | None]:
+    try:
+        if not _depth_within(body, max_depth):
+            return None, "invalid_body"
+        payload = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError, OverflowError, TypeError):
+        return None, "invalid_body"
+    if not isinstance(payload, dict):
+        return None, "invalid_body"
+    return payload, None
+
+
+def _dump_object(payload: Mapping[str, Any]) -> bytes:
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _with_explicit_limit(
+    payload: Mapping[str, Any], rates: CostRates
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Copy the object with the validated limit written in. Omitted limit uses the setting."""
+    limit, reason = _limit_value(payload, rates)
+    if reason is not None:
+        return None, reason
+    explicit = dict(payload)
+    explicit["limit"] = limit
+    return explicit, None
+
+
+def _scrape_options_reason(payload: Mapping[str, Any], rates: CostRates) -> str | None:
+    if "scrapeOptions" not in payload:
+        return None
+    options = payload["scrapeOptions"]
+    if not isinstance(options, dict):
+        return "option_rejected"
+    _cost, reason = _page_cost(
+        options,
+        allowed=_SCRAPE_OPTION_KEYS,
+        scrape=True,
+        page_credits=0,
+        rates=rates,
+        stop_on_zero_base=True,
+    )
+    return reason
+
+
+def _search_credits(
+    payload: Mapping[str, Any],
+    *,
+    block_credits: int,
+    page_credits: int,
+    rates: CostRates,
+) -> tuple[int, str | None]:
+    """Price a search object whose ``limit`` is already the value that will be forwarded."""
+    page, reason = _page_cost(
+        {key: value for key, value in payload.items() if key != "scrapeOptions"},
+        allowed=_SEARCH_KEYS - {"scrapeOptions"},
+        scrape=False,
+        page_credits=0,
+        rates=rates,
+    )
+    if reason is not None:
+        return 0, reason
+    limit, limit_reason = _limit_value(payload, rates)
+    if limit_reason is not None:
+        return 0, limit_reason
+    # Zero search price stops before scrapeOptions extras can make the call billable.
+    if block_credits <= 0:
+        options_reason = _scrape_options_reason(payload, rates)
+        if options_reason is not None:
+            return 0, options_reason
+        return 0, None
+    blocks = (limit + rates.block_size - 1) // rates.block_size
+    cost = blocks * block_credits + page
+    if "scrapeOptions" not in payload:
+        return cost, None
+    options = payload["scrapeOptions"]
+    if not isinstance(options, dict):
+        return 0, "option_rejected"
+    # Zero page price stops before extras, including scraping embedded in search.
+    if page_credits <= 0:
+        options_reason = _scrape_options_reason(payload, rates)
+        if options_reason is not None:
+            return 0, options_reason
+        return 0, None
+    scrape_cost, scrape_reason = _page_cost(
+        options,
+        allowed=_SCRAPE_OPTION_KEYS,
+        scrape=True,
+        page_credits=page_credits,
+        rates=rates,
+        stop_on_zero_base=True,
+    )
+    if scrape_reason is not None:
+        return 0, scrape_reason
+    return cost + (scrape_cost * limit), None
+
+
 def _request_cost(
     kind: str,
     body: bytes,
@@ -559,52 +721,68 @@ def _request_cost(
     block_credits: int,
     page_credits: int,
     rates: CostRates,
-) -> tuple[int, str | None]:
-    """Conservative credit cost. The second value is a fixed reject reason."""
+    max_depth: int,
+) -> tuple[bytes, int, str | None]:
+    """Forwarded bytes, conservative credits, and a fixed reject reason.
+
+    Search writes the effective ``limit`` into the object, then prices those
+    forwarded bytes. A zero base price returns no bytes and zero credits so the
+    cap hard-stop runs and extras are not added.
+    """
     try:
-        payload = json.loads(body)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return 0, "invalid_body"
-    if not isinstance(payload, dict):
-        return 0, "invalid_body"
-    if kind == "search":
-        page, reason = _page_cost(
-            {key: value for key, value in payload.items() if key != "scrapeOptions"},
-            allowed=_SEARCH_KEYS - {"scrapeOptions"},
-            scrape=False,
-            page_credits=0,
+        return _request_cost_inner(
+            kind,
+            body,
+            block_credits=block_credits,
+            page_credits=page_credits,
             rates=rates,
+            max_depth=max_depth,
         )
-        if reason is not None:
-            return 0, reason
-        limit, limit_reason = _limit_value(payload, rates)
-        if limit_reason is not None:
-            return 0, limit_reason
-        blocks = (limit + rates.block_size - 1) // rates.block_size
-        cost = blocks * block_credits + page
-        if "scrapeOptions" not in payload:
-            return cost, None
-        options = payload["scrapeOptions"]
-        if not isinstance(options, dict):
-            return 0, "option_rejected"
-        scrape_cost, scrape_reason = _page_cost(
-            options,
-            allowed=_SCRAPE_OPTION_KEYS,
-            scrape=True,
+    except Exception as exc:
+        logger.warning("firecrawl proxy body rejected type=%s", type(exc).__name__)
+        return b"", 0, "invalid_body"
+
+
+def _request_cost_inner(
+    kind: str,
+    body: bytes,
+    *,
+    block_credits: int,
+    page_credits: int,
+    rates: CostRates,
+    max_depth: int,
+) -> tuple[bytes, int, str | None]:
+    payload, reason = _parse_object(body, max_depth=max_depth)
+    if reason is not None or payload is None:
+        return b"", 0, reason or "invalid_body"
+    if kind == "search":
+        explicit, limit_reason = _with_explicit_limit(payload, rates)
+        if limit_reason is not None or explicit is None:
+            return b"", 0, limit_reason or "option_rejected"
+        forwarded = _dump_object(explicit)
+        priced, priced_reason = _parse_object(forwarded, max_depth=max_depth)
+        if priced_reason is not None or priced is None or priced.get("limit") != explicit["limit"]:
+            return b"", 0, priced_reason or "invalid_body"
+        cost, cost_reason = _search_credits(
+            priced,
+            block_credits=block_credits,
             page_credits=page_credits,
             rates=rates,
         )
-        if scrape_reason is not None:
-            return 0, scrape_reason
-        return cost + (scrape_cost * limit), None
-    cost, reason = _page_cost(
+        if cost_reason is not None or cost <= 0:
+            return b"", 0, cost_reason
+        return forwarded, cost, None
+    cost, cost_reason = _page_cost(
         payload,
         allowed=_SCRAPE_KEYS,
         scrape=True,
         page_credits=page_credits,
         rates=rates,
+        stop_on_zero_base=True,
     )
-    return cost, reason
+    if cost_reason is not None or page_credits <= 0 or cost <= 0:
+        return b"", 0, cost_reason
+    return body, cost, None
 
 
 def _credit_field(payload: Mapping[str, Any]) -> object:
@@ -684,15 +862,18 @@ def proxy_request(
     run_key, run_error = _run_key_from_headers(headers)
     if run_error is not None:
         return _json_body(400, {"ok": False, "error": run_error})
-    credits, cost_error = _request_cost(
+    forwarded, credits, cost_error = _request_cost(
         kind,
         body,
         block_credits=settings.credits_search,
         page_credits=settings.credits_scrape,
         rates=rates,
+        max_depth=limits.max_json_depth,
     )
     if cost_error is not None:
         return _json_body(400, {"ok": False, "error": "bad_request", "reason": cost_error})
+    if credits > 0 and len(forwarded) > limits.max_request_bytes:
+        return _json_body(413, {"ok": False, "error": "request_too_large"})
     stamp = now_ms if now_ms is not None else int(time.time() * 1000)
     pool = hermes_key_pool()
     if not pool:
@@ -724,7 +905,7 @@ def proxy_request(
             outcome = _call_upstream(
                 http,
                 url=f"{limits.upstream_url}{parsed.path}",
-                body=body,
+                body=forwarded,
                 upstream_key=upstream_key,
                 timeout_s=limits.timeout_s,
                 max_response_bytes=limits.max_response_bytes,
@@ -783,8 +964,104 @@ def proxy_request(
             http.close()
 
 
+class _ReadBudget:
+    """Idle timeout plus an absolute deadline. ``clock`` is injectable for tests."""
+
+    def __init__(self, clock: Callable[[], float]) -> None:
+        self.clock = clock
+        self.deadline: float | None = None
+        self.idle_s = float(DEFAULT_REQUEST_LINE_TIMEOUT_S)
+
+    def arm(self, sock: socket.socket) -> None:
+        now = float(self.clock())
+        if self.deadline is None:
+            timeout = self.idle_s
+        else:
+            remaining = self.deadline - now
+            if remaining <= 0:
+                raise TimeoutError
+            timeout = min(self.idle_s, remaining)
+        if timeout <= 0:
+            raise TimeoutError
+        sock.settimeout(timeout)
+
+
+class _BudgetSocket:
+    """Socket whose reads stop at an absolute deadline, not only on an idle gap."""
+
+    def __init__(self, sock: socket.socket, budget: _ReadBudget) -> None:
+        self._sock = sock
+        self.budget = budget
+
+    def recv(self, buflen: int, flags: int = 0) -> bytes:
+        self.budget.arm(self._sock)
+        return self._sock.recv(buflen, flags)
+
+    def recv_into(self, buffer: Any, nbytes: int = 0, flags: int = 0) -> int:
+        self.budget.arm(self._sock)
+        return self._sock.recv_into(buffer, nbytes, flags)
+
+    def settimeout(self, value: float | None) -> None:
+        if value is not None:
+            self.budget.idle_s = float(value)
+
+    def gettimeout(self) -> float | None:
+        return self.budget.idle_s
+
+    def makefile(
+        self,
+        mode: str = "r",
+        buffering: int | None = None,
+        *,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> Any:
+        # Same shape as socket.makefile, but the raw reader is this wrapper so
+        # every recv checks the deadline. The real socket's makefile would not.
+        if not set(mode) <= {"r", "w", "b"}:
+            raise ValueError("invalid mode")
+        writing = "w" in mode
+        reading = "r" in mode or not writing
+        binary = "b" in mode
+        rawmode = ""
+        if reading:
+            rawmode += "r"
+        if writing:
+            rawmode += "w"
+        raw = socket.SocketIO(self, rawmode)  # type: ignore[arg-type]
+        if buffering is None:
+            buffering = -1
+        if buffering < 0:
+            buffering = io.DEFAULT_BUFFER_SIZE
+        if buffering == 0:
+            if not binary:
+                raise ValueError("unbuffered streams must be binary")
+            return raw
+        if reading and writing:
+            buffer: Any = io.BufferedRWPair(raw, raw, buffering)
+        elif reading:
+            buffer = io.BufferedReader(raw, buffering)
+        else:
+            buffer = io.BufferedWriter(raw, buffering)
+        if binary:
+            return buffer
+        text = io.TextIOWrapper(buffer, encoding, errors, newline)
+        return text
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sock, name)
+
+
+def _loopback_client(client_address: Any) -> bool:
+    if not isinstance(client_address, tuple) or not client_address:
+        return False
+    host = client_address[0]
+    return isinstance(host, str) and host in _LOOPBACK_HOSTS
+
+
 class FirecrawlProxyServer(ThreadingHTTPServer):
-    """At most ``max_conns`` workers, plus a reserved slot that only serves ``/healthz``."""
+    """At most ``max_conns`` workers, plus a loopback-only slot for ``/healthz``."""
 
     daemon_threads = True
     block_on_close = False
@@ -796,6 +1073,7 @@ class FirecrawlProxyServer(ThreadingHTTPServer):
         limits: ProxyLimits,
     ) -> None:
         self.limits = limits
+        self.clock: Callable[[], float] = time.monotonic
         self.request_queue_size = limits.max_conns + limits.health_reserved
         self._worker_slots = threading.BoundedSemaphore(limits.max_conns)
         self._health_slots = threading.BoundedSemaphore(limits.health_reserved)
@@ -805,13 +1083,16 @@ class FirecrawlProxyServer(ThreadingHTTPServer):
         super().__init__(server_address, handler)
 
     def process_request(self, request: Any, client_address: Any) -> None:
-        if not self._take(request):
+        wrapped: Any = request
+        if isinstance(request, socket.socket):
+            wrapped = _BudgetSocket(request, _ReadBudget(self.clock))
+        if not self._take(wrapped, client_address):
             self.shutdown_request(request)
             return
         try:
-            super().process_request(request, client_address)
+            super().process_request(wrapped, client_address)
         except Exception:
-            self._release(request)
+            self._release(wrapped)
             raise
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
@@ -838,12 +1119,14 @@ class FirecrawlProxyServer(ThreadingHTTPServer):
     def health_only(self, request: Any) -> bool:
         return self._conn_role.get(id(request)) == "health"
 
-    def _take(self, request: Any) -> bool:
+    def _take(self, request: Any, client_address: Any) -> bool:
         key = id(request)
         if self._worker_slots.acquire(blocking=False):
             self._conn_role[key] = "worker"
             return True
-        if self._health_slots.acquire(blocking=False):
+        # The compose healthcheck connects to 127.0.0.1 inside the container.
+        # Any other address stays on the worker cap and cannot hold this slot.
+        if _loopback_client(client_address) and self._health_slots.acquire(blocking=False):
             self._conn_role[key] = "health"
             return True
         return False
@@ -861,21 +1144,26 @@ class FirecrawlProxyHandler(BaseHTTPRequestHandler):
 
     def handle(self) -> None:
         self._await_next = False
+        self._responded = False
         if isinstance(self.server, FirecrawlProxyServer) and self.server.health_only(self.connection):
             self.close_connection = True
             try:
                 self._health_gate()
             except TimeoutError:
                 logger.warning("firecrawl proxy connection closed reason=client_timeout")
+            except Exception as exc:
+                self._fail_closed(exc)
             return
         super().handle()
 
     def handle_one_request(self) -> None:
+        self._responded = False
         limits = load_proxy_limits()
-        if getattr(self, "_await_next", False):
-            self.connection.settimeout(limits.keepalive_idle_s)
+        awaiting = getattr(self, "_await_next", False)
+        if awaiting:
+            self._arm(idle_s=limits.keepalive_idle_s, deadline_s=limits.keepalive_idle_s)
         else:
-            self.connection.settimeout(limits.request_line_timeout_s)
+            self._arm(idle_s=limits.request_line_timeout_s, deadline_s=limits.request_deadline_s)
         self._await_next = False
         try:
             self.raw_requestline = self.rfile.readline(65537)
@@ -888,7 +1176,10 @@ class FirecrawlProxyHandler(BaseHTTPRequestHandler):
             if not self.raw_requestline:
                 self.close_connection = True
                 return
-            self.connection.settimeout(limits.header_timeout_s)
+            if awaiting:
+                self._arm(idle_s=limits.header_timeout_s, deadline_s=limits.request_deadline_s)
+            else:
+                self._arm(idle_s=limits.header_timeout_s, deadline_s=None)
             if not self.parse_request():
                 return
             method = getattr(self, f"do_{self.command}", None)
@@ -902,6 +1193,28 @@ class FirecrawlProxyHandler(BaseHTTPRequestHandler):
         except TimeoutError:
             logger.warning("firecrawl proxy connection closed reason=client_timeout")
             self.close_connection = True
+        except Exception as exc:
+            self._fail_closed(exc)
+
+    def _arm(self, *, idle_s: int, deadline_s: int | None) -> None:
+        budget = getattr(self.connection, "budget", None)
+        if isinstance(budget, _ReadBudget):
+            budget.idle_s = float(idle_s)
+            if deadline_s is not None:
+                budget.deadline = float(budget.clock()) + float(deadline_s)
+            return
+        self.connection.settimeout(idle_s)
+
+    def _fail_closed(self, exc: BaseException) -> None:
+        """Last resort so a body cannot escape the handler as a traceback."""
+        logger.warning("firecrawl proxy handler failed type=%s", type(exc).__name__)
+        self.close_connection = True
+        if getattr(self, "_responded", False):
+            return
+        try:
+            self._send(*_json_body(400, {"ok": False, "error": "bad_request"}))
+        except Exception:
+            self.close_connection = True
 
     def do_GET(self) -> None:  # noqa: N802
         self._dispatch()
@@ -914,12 +1227,12 @@ class FirecrawlProxyHandler(BaseHTTPRequestHandler):
 
     def _health_gate(self) -> None:
         limits = load_proxy_limits()
-        self.connection.settimeout(limits.request_line_timeout_s)
+        self._arm(idle_s=limits.request_line_timeout_s, deadline_s=limits.request_deadline_s)
         self.raw_requestline = self.rfile.readline(65537)
         if not self.raw_requestline or len(self.raw_requestline) > 65536:
             self._send(*_json_body(503, {"ok": False, "error": "busy"}))
             return
-        self.connection.settimeout(limits.header_timeout_s)
+        self._arm(idle_s=limits.header_timeout_s, deadline_s=None)
         if not self.parse_request():
             return
         parsed = urlsplit(self.path)
@@ -967,7 +1280,7 @@ class FirecrawlProxyHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 self._send(*_json_body(413, {"ok": False, "error": "request_too_large"}))
                 return
-            self.connection.settimeout(limits.body_timeout_s)
+            self._arm(idle_s=limits.body_timeout_s, deadline_s=limits.body_deadline_s)
             try:
                 body = self.rfile.read(length)
             except TimeoutError:
@@ -987,6 +1300,10 @@ class FirecrawlProxyHandler(BaseHTTPRequestHandler):
         self._send(status, response_headers, payload)
 
     def _send(self, status: int, response_headers: dict[str, str], payload: bytes) -> None:
+        self._responded = True
+        raw = getattr(self.connection, "_sock", None)
+        if isinstance(raw, socket.socket):
+            raw.settimeout(float(load_proxy_limits().body_timeout_s))
         self.send_response(status)
         for key, value in response_headers.items():
             if "\n" in key or "\r" in key or "\n" in value or "\r" in value:

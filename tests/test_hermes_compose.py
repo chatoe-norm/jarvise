@@ -259,6 +259,13 @@ def test_firecrawl_proxy_health_and_cost_settings_interpolate() -> None:
     assert sqlite in jobs
     assert "JARVISE_HERMES_FIRECRAWL_MAX_CONNS=${JARVISE_HERMES_FIRECRAWL_MAX_CONNS:-}" in proxy
     assert "JARVISE_HERMES_FIRECRAWL_MAX_CONNS" not in jobs
+    for name in (
+        "JARVISE_HERMES_FIRECRAWL_REQUEST_DEADLINE_S",
+        "JARVISE_HERMES_FIRECRAWL_BODY_DEADLINE_S",
+        "JARVISE_HERMES_FIRECRAWL_MAX_JSON_DEPTH",
+    ):
+        assert f"{name}=${{{name}:-}}" in proxy
+        assert name not in jobs
     rendered = _interpolate("services:\n  hermes-firecrawl-proxy:\n" + proxy)
     loaded = yaml.safe_load(rendered)
     health = loaded["services"]["hermes-firecrawl-proxy"]["healthcheck"]
