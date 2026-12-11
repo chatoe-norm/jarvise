@@ -23,7 +23,7 @@ from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
-from jarvise.hermes_external.constants import SCHEMA_KIND
+from jarvise.hermes_external.constants import SCHEMA_KIND, SCHEMA_VERSION
 from jarvise.hermes_external.db import (
     ExternalRow,
     create_schema,
@@ -36,6 +36,9 @@ logger = logging.getLogger(__name__)
 
 _LOCK_NAME = "external_context.db.lock"
 _TEMP_TOKEN_BYTES = 8
+_LEDGER_NAME = "jarvise.db"
+_CONTAINER_LEDGER = Path("/app/data/analytics/jarvise.db")
+_SQLITE_HEADER = b"SQLite format 3\x00"
 
 
 class _PublishBusy(Exception):
@@ -46,6 +49,10 @@ class _LockRefused(Exception):
     """The lock path is a symlink or cannot be opened without following one."""
 
 
+class _IdentityMismatch(Exception):
+    """The existing file is not this external store."""
+
+
 def publish_external_snapshot(
     path: Path,
     updates: Sequence[ExternalRow],
@@ -54,9 +61,18 @@ def publish_external_snapshot(
 ) -> dict[str, Any]:
     """Atomically replace ``path`` with a DELETE-journal database.
 
-    Prior rows are copied from the current file when it is readable. ``updates``
+    Prior rows are copied from the current file when it is this store. ``updates``
     replace rows of the same kind. Kinds that are not in ``updates`` stay.
+    An existing file that is not this store, and any trading-ledger path, is
+    left untouched.
     """
+    refusal = _refuse_destination(path)
+    if refusal is not None:
+        if refusal == "sqlite_error":
+            logger.warning("external snapshot reason=sqlite_error type=sqlite3.Error")
+        else:
+            logger.warning("external snapshot reason=%s", refusal)
+        return {"ok": False, "error": refusal}
     out_dir = path.parent
     out_dir.mkdir(parents=True, exist_ok=True)
     final = path
@@ -82,11 +98,15 @@ def _publish(
         return {"ok": False, "error": "snapshot_busy"}
     try:
         prior_kind, prior_rows = _read_prior(final)
+    except _IdentityMismatch:
+        logger.warning("external snapshot reason=identity_mismatch")
+        return {"ok": False, "error": "identity_mismatch"}
     except sqlite3.Error:
         logger.warning("external snapshot reason=sqlite_error type=sqlite3.Error")
         return {"ok": False, "error": "sqlite_error"}
     if prior_kind is not None and prior_kind != SCHEMA_KIND:
-        return {"ok": False, "error": "kind_mismatch"}
+        logger.warning("external snapshot reason=identity_mismatch")
+        return {"ok": False, "error": "identity_mismatch"}
     if not still_held():
         return {"ok": False, "error": "snapshot_busy"}
 
@@ -138,17 +158,81 @@ def _write_temp(path: Path, rows: Sequence[ExternalRow], now_ms: int) -> None:
         conn.close()
 
 
+def _refuse_destination(path: Path) -> str | None:
+    """Return a reason code when ``path`` must not be replaced. Does not write."""
+    if _is_ledger_destination(path):
+        return "ledger_refused"
+    if not path.exists():
+        return None
+    try:
+        _read_prior(path)
+    except _IdentityMismatch:
+        return "identity_mismatch"
+    except sqlite3.Error:
+        return "sqlite_error"
+    return None
+
+
+def _is_ledger_destination(path: Path) -> bool:
+    names = {path.name}
+    try:
+        names.add(Path(os.path.realpath(path)).name)
+    except OSError:
+        pass
+    if _LEDGER_NAME in names:
+        return True
+    try:
+        destination = os.path.realpath(path)
+    except OSError:
+        return False
+    for candidate in _ledger_candidates():
+        try:
+            if os.path.realpath(candidate) == destination:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _ledger_candidates() -> tuple[Path, ...]:
+    found = [_CONTAINER_LEDGER]
+    raw = (os.environ.get("JARVISE_DB") or "").strip()
+    if raw:
+        found.append(Path(raw))
+    try:
+        from jarvise.charts import analytics_db_path
+    except ImportError:
+        found.append(Path(__file__).resolve().parents[3] / "data" / "analytics" / _LEDGER_NAME)
+    else:
+        found.append(analytics_db_path())
+    return tuple(found)
+
+
+def _sqlite_file(path: Path) -> bool:
+    try:
+        with path.open("rb") as handle:
+            return handle.read(16) == _SQLITE_HEADER
+    except OSError:
+        return False
+
+
 def _read_prior(path: Path) -> tuple[str | None, list[ExternalRow]]:
-    if not path.is_file():
+    if not path.exists():
         return None, []
+    if not path.is_file() or not _sqlite_file(path):
+        raise _IdentityMismatch
     conn = _open_prior(path)
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only=ON")
         if not _table_exists(conn, "schema_meta"):
-            return None, []
+            raise _IdentityMismatch
         kind_row = conn.execute("SELECT value FROM schema_meta WHERE key = 'kind'").fetchone()
+        version_row = conn.execute("SELECT value FROM schema_meta WHERE key = 'version'").fetchone()
         kind = None if kind_row is None else str(kind_row["value"])
+        version = None if version_row is None else str(version_row["value"])
+        if kind != SCHEMA_KIND or version != SCHEMA_VERSION:
+            raise _IdentityMismatch
         if not _table_exists(conn, "external_rows"):
             return kind, []
         columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(external_rows)")}
@@ -176,16 +260,8 @@ def _read_prior(path: Path) -> tuple[str | None, list[ExternalRow]]:
 
 
 def _open_prior(path: Path) -> sqlite3.Connection:
-    try:
-        conn = sqlite3.connect(sqlite_uri(path, immutable=False), uri=True)
-    except sqlite3.Error:
-        return sqlite3.connect(path)
-    try:
-        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
-    except sqlite3.Error:
-        conn.close()
-        return sqlite3.connect(path)
-    return conn
+    """Read-only immutable open. A failure must not create a writable fallback."""
+    return sqlite3.connect(sqlite_uri(path, immutable=True), uri=True)
 
 
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:

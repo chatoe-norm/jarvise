@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import ast
 import fcntl
+import gzip
+import io
 import json
 import logging
 import os
+import socket
 import sqlite3
+import threading
 import time
+import tracemalloc
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -27,7 +32,7 @@ from jarvise.hermes_external.constants import (
     SETTINGS_VERSION,
 )
 from jarvise.hermes_external.db import ExternalRow, fetch_row, published_at_ms, read_external_db
-from jarvise.hermes_external.fetch import run_hermes_external_fetch_body
+from jarvise.hermes_external.fetch import _get_json, run_hermes_external_fetch_body
 from jarvise.hermes_external.publish import publish_external_snapshot
 from jarvise.hermes_external.redact import install_query_redaction
 from jarvise.hermes_external.settings import (
@@ -48,6 +53,8 @@ _EXTERNAL_ENV = (
     "JARVISE_HERMES_EXTERNAL_HTTP_DEADLINE_S",
     "JARVISE_HERMES_EXTERNAL_MAX_BODY_BYTES",
     "JARVISE_HERMES_EXTERNAL_MACRO_STALE_AFTER_MS",
+    "JARVISE_HERMES_EXTERNAL_FUTURE_SKEW_MS",
+    "JARVISE_HERMES_EXTERNAL_MIN_OBSERVATION_YEAR",
     "JARVISE_HERMES_EXTERNAL_SESSION_STALE_AFTER_MS",
     "JARVISE_HERMES_SESSION_ASIA_HOURS",
     "JARVISE_HERMES_SESSION_LONDON_HOURS",
@@ -753,3 +760,422 @@ def test_compose_forwards_external_settings() -> None:
     for key, token in context_mcp_compose_defaults():
         assert mcp[key] == f"${{{key}:-{token}}}"
     assert jobs["JARVISE_FIRECRAWL_API_KEY"] == "${JARVISE_FIRECRAWL_API_KEY:-}"
+
+
+class _RootCapture:
+    def __init__(self) -> None:
+        self.buffer = io.StringIO()
+        self.handler = logging.StreamHandler(self.buffer)
+        self.handler.setLevel(logging.DEBUG)
+        self.root = logging.getLogger()
+        self.previous = self.root.level
+
+    def __enter__(self) -> io.StringIO:
+        self.root.setLevel(logging.DEBUG)
+        self.root.addHandler(self.handler)
+        return self.buffer
+
+    def __exit__(self, *exc: object) -> None:
+        self.root.removeHandler(self.handler)
+        self.root.setLevel(self.previous)
+
+
+def _read_request(conn: socket.socket) -> bytes:
+    data = b""
+    while b"\r\n\r\n" not in data and len(data) < 65536:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
+def _serve_once(payload: bytes, *, drip_s: float = 0.0) -> tuple[str, threading.Thread, socket.socket]:
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    server.settimeout(5)
+    port = server.getsockname()[1]
+
+    def run() -> None:
+        try:
+            conn, _addr = server.accept()
+        except OSError:
+            return
+        with conn:
+            conn.settimeout(2)
+            try:
+                _read_request(conn)
+                if drip_s <= 0:
+                    conn.sendall(payload)
+                    return
+                for index in range(len(payload)):
+                    conn.sendall(payload[index : index + 1])
+                    time.sleep(drip_s)
+            except OSError:
+                return
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return f"http://127.0.0.1:{port}/observations", thread, server
+
+
+def _arm_children(caplog: pytest.LogCaptureFixture) -> None:
+    _arm(caplog)
+    for name in ("httpcore.http11", "httpcore.connection", "httpx._client", "httpcore.http11.future"):
+        caplog.set_level(logging.DEBUG, logger=name)
+
+
+def test_httpcore_redirect_location_is_redacted(caplog: pytest.LogCaptureFixture) -> None:
+    install_query_redaction()
+    install_query_redaction()
+    secret = "synthetic-redirect-key-c0ffee"
+    _arm_children(caplog)
+    payload = (
+        b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: "
+        + f"http://127.0.0.1/next?api_key={secret}".encode()
+        + b"\r\n\r\n"
+    )
+    url, thread, server = _serve_once(payload)
+    try:
+        with _RootCapture() as captured:
+            result = _get_json(url, host="fred", params={"api_key": secret, "file_type": "json"})
+        text = captured.getvalue()
+    finally:
+        server.close()
+        thread.join(timeout=2)
+    assert result.reason == "http_status"
+    assert secret not in caplog.text
+    assert secret not in text
+    assert "api_key=REDACTED" in caplog.text
+    assert "api_key=REDACTED" in text
+    for record in caplog.records:
+        assert secret not in record.getMessage()
+        blob = f"{record.msg} {record.args} {record.exc_text}"
+        assert secret not in blob
+
+
+def test_httpcore_error_header_is_redacted(caplog: pytest.LogCaptureFixture) -> None:
+    install_query_redaction()
+    secret = "synthetic-header-key-d1ee"
+    _arm_children(caplog)
+    payload = (
+        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nX-Trace: "
+        + f"http://127.0.0.1/err?apikey={secret}".encode()
+        + b"\r\n\r\n"
+    )
+    url, thread, server = _serve_once(payload)
+    try:
+        with _RootCapture() as captured:
+            result = _get_json(url, host="alphavantage", params={"apikey": secret})
+        text = captured.getvalue()
+    finally:
+        server.close()
+        thread.join(timeout=2)
+    assert result.reason == "http_status"
+    assert secret not in caplog.text
+    assert secret not in text
+    assert "apikey=REDACTED" in caplog.text
+    assert "apikey=REDACTED" in text
+
+
+def test_mixed_message_and_args_are_redacted(caplog: pytest.LogCaptureFixture) -> None:
+    install_query_redaction()
+    secret = "synthetic-mixed-key-51aa"
+    _arm_children(caplog)
+
+    class _Carrier:
+        def __str__(self) -> str:
+            return f"http://127.0.0.1/v?apikey={secret}"
+
+    with _RootCapture() as captured:
+        logging.getLogger("httpcore.http11").error(
+            "failed http://127.0.0.1/v?api_key=%s note=%s",
+            secret,
+            "tail",
+        )
+        logging.getLogger("httpx._client").error(
+            "failed http://127.0.0.1/v?apikey=%s note=%%s",
+            secret,
+        )
+        logging.getLogger("httpcore.connection").error(
+            f"failed http://127.0.0.1/v?api_key={secret} note=%s",
+            "tail",
+        )
+        logging.getLogger("httpcore.http11").error("got %s", _Carrier())
+        logging.getLogger("httpcore.http11.future").error(
+            "later http://127.0.0.1/z?api_key=%s",
+            secret,
+        )
+        try:
+            raise RuntimeError(f"boom http://127.0.0.1/e?api_key={secret}")
+        except RuntimeError:
+            logging.getLogger("httpcore.http11").error("wrapped %s", "ok", exc_info=True)
+    text = captured.getvalue()
+    assert secret not in caplog.text
+    assert secret not in text
+    assert "api_key=REDACTED" in text
+    assert "apikey=REDACTED" in text
+
+
+def test_foreign_sqlite_is_not_replaced(tmp_path: Path) -> None:
+    foreign = tmp_path / "external_context.db"
+    conn = sqlite3.connect(foreign)
+    conn.execute("CREATE TABLE trades (id INTEGER PRIMARY KEY, note TEXT)")
+    conn.execute("INSERT INTO trades (note) VALUES ('keep')")
+    conn.commit()
+    conn.close()
+    wal = Path(f"{foreign}-wal")
+    shm = Path(f"{foreign}-shm")
+    wal.write_bytes(b"wal-sentinel")
+    shm.write_bytes(b"shm-sentinel")
+    before = foreign.read_bytes()
+    result = publish_external_snapshot(foreign, [_session_row(1)], now_ms=1)
+    assert result == {"ok": False, "error": "identity_mismatch"}
+    assert foreign.read_bytes() == before
+    assert wal.read_bytes() == b"wal-sentinel"
+    assert shm.read_bytes() == b"shm-sentinel"
+    check = sqlite3.connect(foreign)
+    try:
+        note = check.execute("SELECT note FROM trades").fetchone()
+    finally:
+        check.close()
+    assert note is not None
+    assert note[0] == "keep"
+
+
+def test_non_sqlite_file_is_not_replaced(tmp_path: Path) -> None:
+    raw = tmp_path / "external_context.db"
+    raw.write_bytes(b"this is not a database")
+    journal = Path(f"{raw}-journal")
+    journal.write_bytes(b"journal-sentinel")
+    result = publish_external_snapshot(raw, [_session_row(1)], now_ms=1)
+    assert result == {"ok": False, "error": "identity_mismatch"}
+    assert raw.read_bytes() == b"this is not a database"
+    assert journal.read_bytes() == b"journal-sentinel"
+
+
+def test_ledger_paths_are_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    named = tmp_path / "jarvise.db"
+    named.write_bytes(b"ledger-bytes")
+    named_wal = Path(f"{named}-wal")
+    named_wal.write_bytes(b"ledger-wal")
+    named_result = publish_external_snapshot(named, [_session_row(1)], now_ms=1)
+    assert named_result == {"ok": False, "error": "ledger_refused"}
+    assert named.read_bytes() == b"ledger-bytes"
+    assert named_wal.read_bytes() == b"ledger-wal"
+
+    custom = tmp_path / "custom-ledger.sqlite"
+    custom.write_bytes(b"custom-ledger")
+    monkeypatch.setenv("JARVISE_DB", str(custom))
+    custom_result = publish_external_snapshot(custom, [_session_row(1)], now_ms=1)
+    assert custom_result == {"ok": False, "error": "ledger_refused"}
+    assert custom.read_bytes() == b"custom-ledger"
+
+    helper = tmp_path / "helper-ledger.sqlite"
+    helper.write_bytes(b"helper-bytes")
+    monkeypatch.delenv("JARVISE_DB", raising=False)
+    monkeypatch.setattr("jarvise.charts.analytics_db_path", lambda: helper)
+    helper_result = publish_external_snapshot(helper, [_session_row(1)], now_ms=1)
+    assert helper_result == {"ok": False, "error": "ledger_refused"}
+    assert helper.read_bytes() == b"helper-bytes"
+
+    container = Path("/app/data/analytics/jarvise.db")
+    existed = container.exists()
+    before = container.read_bytes() if existed else None
+    container_result = publish_external_snapshot(container, [_session_row(1)], now_ms=1)
+    assert container_result == {"ok": False, "error": "ledger_refused"}
+    assert container.exists() is existed
+    if before is not None:
+        assert container.read_bytes() == before
+
+
+def test_matching_identity_is_replaced(tmp_path: Path) -> None:
+    db = tmp_path / "external_context.db"
+    now = 1_700_000_000_000
+    first = publish_external_snapshot(db, [_macro_row(ROW_KIND_FRED, now, now)], now_ms=now)
+    assert first["ok"] is True
+    second = publish_external_snapshot(
+        db,
+        [_macro_row(ROW_KIND_FRED, now + 5, now + 5)],
+        now_ms=now + 5,
+    )
+    assert second["ok"] is True
+    with read_external_db(db) as conn:
+        row = fetch_row(conn, ROW_KIND_FRED)
+    assert row is not None
+    assert row["fetched_at_ms"] == now + 5
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("UPDATE schema_meta SET value = 'v0' WHERE key = 'version'")
+        conn.commit()
+    finally:
+        conn.close()
+    before = db.read_bytes()
+    refused = publish_external_snapshot(db, [_session_row(now + 9)], now_ms=now + 9)
+    assert refused == {"ok": False, "error": "identity_mismatch"}
+    assert db.read_bytes() == before
+
+
+def test_header_drip_stops_at_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_HTTP_DEADLINE_S", "1")
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_HTTP_TIMEOUT_S", "30")
+    payload = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+    url, thread, server = _serve_once(payload, drip_s=0.2)
+    started = time.monotonic()
+    try:
+        result = _get_json(url, host="fred")
+    finally:
+        server.close()
+        thread.join(timeout=2)
+    elapsed = time.monotonic() - started
+    assert result.status == "error"
+    assert result.reason == "deadline"
+    assert elapsed < 4.0
+
+
+def test_gzip_expansion_is_rejected_without_allocating_past_the_cap() -> None:
+    expanded = b"\x00" * (4 * 1024 * 1024)
+    compressed = gzip.compress(expanded)
+    assert 1024 < len(compressed) < 8192
+    del expanded
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["accept-encoding"] == "identity"
+        # stream= keeps the gzip bytes raw. content= would decode them in the constructor.
+        return httpx.Response(
+            200,
+            stream=httpx.ByteStream(compressed),
+            headers={
+                "Content-Encoding": "gzip",
+                "Content-Type": "application/json",
+                "Content-Length": str(len(compressed)),
+            },
+        )
+
+    tracemalloc.start()
+    result = _get_json(
+        "https://example.test/fred",
+        host="fred",
+        transport=httpx.MockTransport(handler),
+    )
+    _current, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert result.status == "error"
+    assert result.reason == "encoded_body"
+    assert peak < 256 * 1024
+
+
+def test_invalid_bytes_do_not_stop_later_providers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = tmp_path / "external_context.db"
+    _point(db, monkeypatch)
+    monkeypatch.setenv("JARVISE_FRED_API_KEY", _FRED_SECRET)
+    monkeypatch.setenv("JARVISE_ALPHAVANTAGE_API_KEY", _ALPHA_SECRET)
+    today = datetime.now(tz=UTC).date().isoformat()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "stlouisfed" in request.url.host:
+            return httpx.Response(200, content=b"\xff")
+        return httpx.Response(
+            200,
+            json={
+                "Realtime Currency Exchange Rate": {
+                    "1. From_Currency Code": "USD",
+                    "3. To_Currency Code": "THB",
+                    "5. Exchange Rate": "34.5",
+                    "6. Last Refreshed": f"{today} 00:00:00",
+                }
+            },
+        )
+
+    out = run_hermes_external_fetch_body(transport=httpx.MockTransport(handler))
+    assert out["ok"] is True
+    assert out["rows"][ROW_KIND_FRED] == "error"
+    assert out["reasons"][ROW_KIND_FRED] == "bad_body"
+    assert ROW_KIND_FRED in out["failed"]
+    assert out["rows"][ROW_KIND_ALPHA] == "ok"
+    with read_external_db(db) as conn:
+        alpha = fetch_row(conn, ROW_KIND_ALPHA)
+        session = fetch_row(conn, ROW_KIND_SESSION)
+    assert alpha is not None
+    assert alpha["payload"]["rate"] == "34.5"
+    assert session is not None
+
+
+def test_future_and_oversized_timestamps_are_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = tmp_path / "external_context.db"
+    _point(db, monkeypatch)
+    monkeypatch.setenv("JARVISE_FRED_API_KEY", _FRED_SECRET)
+
+    def far(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"observations": [{"date": "2099-01-01", "value": "1.1"}]})
+
+    far_out = run_hermes_external_fetch_body(transport=httpx.MockTransport(far))
+    with read_external_db(db) as conn:
+        far_row = fetch_row(conn, ROW_KIND_FRED)
+    assert far_out["rows"][ROW_KIND_FRED] == "ok"
+    assert far_row is not None
+    assert far_row["as_of_ms"] is None
+    assert far_row["stale"] is True
+
+    def huge(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"observations": [{"date": 10**1000, "value": "1.2"}]})
+
+    huge_out = run_hermes_external_fetch_body(transport=httpx.MockTransport(huge))
+    with read_external_db(db) as conn:
+        huge_row = fetch_row(conn, ROW_KIND_FRED)
+    assert huge_out["rows"][ROW_KIND_FRED] == "ok"
+    assert huge_row is not None
+    assert huge_row["as_of_ms"] is None
+    assert huge_row["stale"] is True
+
+    soon = (datetime.now(tz=UTC) + timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def near(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"observations": [{"date": soon, "value": "1.3"}]})
+
+    near_out = run_hermes_external_fetch_body(transport=httpx.MockTransport(near))
+    with read_external_db(db) as conn:
+        near_row = fetch_row(conn, ROW_KIND_FRED)
+    assert near_out["rows"][ROW_KIND_FRED] == "ok"
+    assert near_row is not None
+    assert near_row["as_of_ms"] is not None
+    assert near_row["stale"] is False
+
+    monkeypatch.setenv("JARVISE_HERMES_EXTERNAL_FUTURE_SKEW_MS", "1000")
+    later = (datetime.now(tz=UTC) + timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def beyond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"observations": [{"date": later, "value": "1.4"}]})
+
+    beyond_out = run_hermes_external_fetch_body(transport=httpx.MockTransport(beyond))
+    with read_external_db(db) as conn:
+        beyond_row = fetch_row(conn, ROW_KIND_FRED)
+    assert beyond_out["rows"][ROW_KIND_FRED] == "ok"
+    assert beyond_row is not None
+    assert beyond_row["as_of_ms"] is None
+    assert beyond_row["stale"] is True
+
+
+def test_stored_future_observation_is_stale_at_read(tmp_path: Path) -> None:
+    db = tmp_path / "external_context.db"
+    now = int(time.time() * 1000)
+    future = int(datetime(2099, 1, 1, tzinfo=UTC).timestamp() * 1000)
+    published = publish_external_snapshot(
+        db,
+        [_macro_row(ROW_KIND_FRED, now, future)],
+        now_ms=now,
+    )
+    assert published["ok"] is True
+    snap = _tools(db, tmp_path / "absent.db").external_macro_snapshot()
+    assert snap["ok"] is True
+    assert snap["rows"][0]["stale"] is True
+    assert snap["stale"] is True
+    assert snap["rows"][0]["as_of"] == ms_iso(future)

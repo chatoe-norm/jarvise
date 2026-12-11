@@ -17,6 +17,7 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,8 @@ HTTP_TIMEOUT_S_ENV = "JARVISE_HERMES_EXTERNAL_HTTP_TIMEOUT_S"
 HTTP_DEADLINE_S_ENV = "JARVISE_HERMES_EXTERNAL_HTTP_DEADLINE_S"
 MAX_BODY_BYTES_ENV = "JARVISE_HERMES_EXTERNAL_MAX_BODY_BYTES"
 MACRO_STALE_AFTER_MS_ENV = "JARVISE_HERMES_EXTERNAL_MACRO_STALE_AFTER_MS"
+FUTURE_SKEW_MS_ENV = "JARVISE_HERMES_EXTERNAL_FUTURE_SKEW_MS"
+MIN_OBSERVATION_YEAR_ENV = "JARVISE_HERMES_EXTERNAL_MIN_OBSERVATION_YEAR"
 SESSION_STALE_AFTER_MS_ENV = "JARVISE_HERMES_EXTERNAL_SESSION_STALE_AFTER_MS"
 ASIA_HOURS_ENV = "JARVISE_HERMES_SESSION_ASIA_HOURS"
 LONDON_HOURS_ENV = "JARVISE_HERMES_SESSION_LONDON_HOURS"
@@ -49,6 +52,8 @@ HTTP_TIMEOUT_S_DEFAULT = 12.0
 HTTP_DEADLINE_S_DEFAULT = 12.0
 MAX_BODY_BYTES_DEFAULT = 256 * 1024
 MACRO_STALE_AFTER_MS_DEFAULT = 48 * 60 * 60 * 1000
+FUTURE_SKEW_MS_DEFAULT = 300_000
+MIN_OBSERVATION_YEAR_DEFAULT = 1970
 SESSION_STALE_AFTER_MS_DEFAULT = 24 * 60 * 60 * 1000
 ASIA_HOURS_DEFAULT = "08:00-17:00"
 LONDON_HOURS_DEFAULT = "14:00-23:00"
@@ -85,6 +90,15 @@ _NUMBERS: tuple[_NumberSpec, ...] = (
         14 * 24 * 60 * 60 * 1000,
         "both",
     ),
+    _NumberSpec(FUTURE_SKEW_MS_ENV, FUTURE_SKEW_MS_DEFAULT, "int", 0, 24 * 60 * 60 * 1000, "both"),
+    _NumberSpec(
+        MIN_OBSERVATION_YEAR_ENV,
+        MIN_OBSERVATION_YEAR_DEFAULT,
+        "int",
+        1970,
+        2100,
+        "both",
+    ),
     _NumberSpec(
         SESSION_STALE_AFTER_MS_ENV,
         SESSION_STALE_AFTER_MS_DEFAULT,
@@ -108,6 +122,8 @@ class ExternalSettings:
     http_deadline_s: float
     max_body_bytes: int
     macro_stale_after_ms: int
+    future_skew_ms: int
+    min_observation_year: int
     session_stale_after_ms: int
     night_hold_enabled: bool
     night_start: str
@@ -117,14 +133,60 @@ class ExternalSettings:
     new_york_hours: str
 
 
+def year_start_ms(year: int) -> int:
+    """UTC milliseconds at the start of ``year``. An unusable year is the epoch."""
+    try:
+        return int(datetime(int(year), 1, 1, tzinfo=UTC).timestamp() * 1000)
+    except (OverflowError, OSError, ValueError):
+        return 0
+
+
 def observation_stale(as_of_ms: int | None, threshold_ms: int, *, now_ms: int) -> bool:
-    """True when the provider time is missing or older than ``threshold_ms``.
+    """True when the provider time is missing, out of range, or older than ``threshold_ms``.
 
     Fetch time is not a substitute. A missing provider timestamp is stale.
+    A time before the minimum observation year, or further ahead than the
+    future-skew allowance, is stale as well.
     """
     if as_of_ms is None or threshold_ms < 0:
         return True
-    return now_ms - as_of_ms > threshold_ms
+    try:
+        as_of = int(as_of_ms)
+    except (TypeError, ValueError, OverflowError):
+        return True
+    settings = load_external_settings()
+    if as_of < year_start_ms(settings.min_observation_year):
+        return True
+    try:
+        if as_of > now_ms + settings.future_skew_ms:
+            return True
+    except OverflowError:
+        return True
+    try:
+        return now_ms - as_of > threshold_ms
+    except OverflowError:
+        return True
+
+
+def accepted_observation_ms(ms: int, *, now_ms: int) -> int | None:
+    """Keep a parsed provider time that sits inside the year and future-skew window.
+
+    Times before the window or beyond the skew are dropped. An old time inside
+    the window is kept so the caller can mark it stale from its age.
+    """
+    try:
+        value = int(ms)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    settings = load_external_settings()
+    if value < year_start_ms(settings.min_observation_year):
+        return None
+    try:
+        if value > now_ms + settings.future_skew_ms:
+            return None
+    except OverflowError:
+        return None
+    return value
 
 
 def load_external_settings(env: Mapping[str, str] | None = None) -> ExternalSettings:
@@ -138,6 +200,8 @@ def load_external_settings(env: Mapping[str, str] | None = None) -> ExternalSett
         http_deadline_s=float(numbers[HTTP_DEADLINE_S_ENV]),
         max_body_bytes=int(numbers[MAX_BODY_BYTES_ENV]),
         macro_stale_after_ms=int(numbers[MACRO_STALE_AFTER_MS_ENV]),
+        future_skew_ms=int(numbers[FUTURE_SKEW_MS_ENV]),
+        min_observation_year=int(numbers[MIN_OBSERVATION_YEAR_ENV]),
         session_stale_after_ms=int(numbers[SESSION_STALE_AFTER_MS_ENV]),
         night_hold_enabled=enabled,
         night_start=start,

@@ -12,8 +12,11 @@ import json
 import logging
 import os
 import re
+import socket
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -30,7 +33,11 @@ from jarvise.hermes_external.constants import (
 from jarvise.hermes_external.db import ExternalRow, db_path
 from jarvise.hermes_external.publish import publish_external_snapshot
 from jarvise.hermes_external.redact import install_query_redaction
-from jarvise.hermes_external.settings import load_external_settings, observation_stale
+from jarvise.hermes_external.settings import (
+    accepted_observation_ms,
+    load_external_settings,
+    observation_stale,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +45,11 @@ _HOST_COINGECKO = "coingecko"
 _HOST_FRED = "fred"
 _HOST_ALPHA = "alphavantage"
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+# Slack so a phase timeout scheduled for the remaining budget still counts as
+# the wall-clock deadline when the socket wakes a few milliseconds early.
+_DEADLINE_GRACE_S = 0.05
+# Above this absolute millisecond value, int(float) and datetime can raise.
+_MAX_ABS_MS = 10_000_000_000_000
 
 install_query_redaction()
 
@@ -48,6 +60,10 @@ class _BodyTooLarge(Exception):
 
 class _DeadlineExceeded(Exception):
     """The response was still arriving after the wall-clock deadline."""
+
+
+class _EncodedBody(Exception):
+    """The response declared a content encoding other than identity."""
 
 
 @dataclass(frozen=True)
@@ -78,6 +94,91 @@ def _clock(clock: Callable[[], float] | None) -> Callable[[], float]:
     return clock if clock is not None else time.monotonic
 
 
+def _response_encoded(response: httpx.Response) -> bool:
+    for value in response.headers.get_list("content-encoding"):
+        for token in value.split(","):
+            normalized = token.strip().lower()
+            if normalized and normalized != "identity":
+                return True
+    return False
+
+
+def _phase_timeout(per_phase_s: float, deadline_at: float, clock: Callable[[], float]) -> httpx.Timeout:
+    """Per-phase timeout clamped to the time still left on the wall clock."""
+    remaining = deadline_at - clock()
+    if remaining <= 0:
+        raise _DeadlineExceeded
+    phase = min(per_phase_s, remaining)
+    if phase <= 0:
+        raise _DeadlineExceeded
+    return httpx.Timeout(connect=phase, read=phase, write=phase, pool=phase)
+
+
+def _abort_open_sockets(client: httpx.Client) -> None:
+    """Unblock an in-flight httpcore read.
+
+    ``Client.close`` takes the pool lock and does not interrupt a thread
+    already blocked in ``recv``. Shutting the live socket down does.
+    """
+    transport = getattr(client, "_transport", None)
+    pool = getattr(transport, "_pool", None)
+    connections = list(getattr(pool, "_connections", ()) or ())
+    for connection in connections:
+        inner = getattr(connection, "_connection", None) or connection
+        stream = getattr(inner, "_network_stream", None)
+        if stream is None or not hasattr(stream, "get_extra_info"):
+            continue
+        sock = stream.get_extra_info("socket")
+        if sock is None:
+            continue
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+@contextmanager
+def _deadline_watch(
+    client: httpx.Client,
+    deadline_at: float,
+    clock: Callable[[], float],
+) -> Iterator[None]:
+    stop = threading.Event()
+
+    def run() -> None:
+        while not stop.is_set():
+            remaining = deadline_at - clock()
+            if remaining <= 0:
+                _abort_open_sockets(client)
+                return
+            stop.wait(0.05 if remaining > 0.05 else remaining)
+
+    thread = threading.Thread(target=run, name="hermes-external-deadline", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=1.0)
+
+
+def _deadline_or_transport(
+    host: str,
+    exc: BaseException,
+    deadline_at: float,
+    clock: Callable[[], float],
+) -> ProviderResult:
+    if clock() >= deadline_at - _DEADLINE_GRACE_S:
+        _log_failure(host, "deadline", exc)
+        return ProviderResult("error", "deadline")
+    _log_failure(host, "transport", exc)
+    return ProviderResult("error", "transport")
+
+
 def _read_bounded(
     response: httpx.Response,
     *,
@@ -85,7 +186,9 @@ def _read_bounded(
     deadline_at: float,
     clock: Callable[[], float],
 ) -> bytes:
-    """Read decompressed bytes until the cap or the wall-clock deadline."""
+    """Read identity-encoded bytes until the cap or the wall-clock deadline."""
+    if _response_encoded(response):
+        raise _EncodedBody
     declared = response.headers.get("content-length")
     if declared is not None and declared.strip().isdigit() and int(declared) > max_bytes:
         raise _BodyTooLarge
@@ -118,51 +221,60 @@ def _get_json(
     settings = load_external_settings()
     now = _clock(clock)
     deadline_at = now() + settings.http_deadline_s
-    timeout = httpx.Timeout(settings.http_timeout_s)
+    try:
+        timeout = _phase_timeout(settings.http_timeout_s, deadline_at, now)
+    except _DeadlineExceeded:
+        _log_failure(host, "deadline")
+        return ProviderResult("error", "deadline")
+    request_headers = dict(headers or {})
+    request_headers["Accept-Encoding"] = "identity"
     try:
         with httpx.Client(
             transport=transport,
             timeout=timeout,
             follow_redirects=False,
             trust_env=False,
+            headers={"Accept-Encoding": "identity"},
         ) as client:
-            request = client.build_request("GET", url, params=params, headers=headers or {})
-            try:
-                response = client.send(request, stream=True)
-            except httpx.HTTPError as exc:
-                _log_failure(host, "transport", exc)
-                return ProviderResult("error", "transport")
-            try:
+            with _deadline_watch(client, deadline_at, now):
+                request = client.build_request("GET", url, params=params, headers=request_headers)
                 try:
-                    response.raise_for_status()
-                except httpx.HTTPStatusError as exc:
-                    logger.warning(
-                        "external fetch host=%s reason=http_status status=%s type=%s",
-                        host,
-                        response.status_code,
-                        type(exc).__name__,
+                    response = client.send(request, stream=True)
+                except httpx.HTTPError as exc:
+                    return _deadline_or_transport(host, exc, deadline_at, now)
+                try:
+                    try:
+                        response.raise_for_status()
+                    except httpx.HTTPStatusError as exc:
+                        logger.warning(
+                            "external fetch host=%s reason=http_status status=%s type=%s",
+                            host,
+                            response.status_code,
+                            type(exc).__name__,
+                        )
+                        return ProviderResult("error", "http_status")
+                    raw = _read_bounded(
+                        response,
+                        max_bytes=settings.max_body_bytes,
+                        deadline_at=deadline_at,
+                        clock=now,
                     )
-                    return ProviderResult("error", "http_status")
-                raw = _read_bounded(
-                    response,
-                    max_bytes=settings.max_body_bytes,
-                    deadline_at=deadline_at,
-                    clock=now,
-                )
-            finally:
-                response.close()
+                finally:
+                    response.close()
     except _BodyTooLarge:
         _log_failure(host, "body_too_large")
         return ProviderResult("error", "body_too_large")
+    except _EncodedBody:
+        _log_failure(host, "encoded_body")
+        return ProviderResult("error", "encoded_body")
     except _DeadlineExceeded:
         _log_failure(host, "deadline")
         return ProviderResult("error", "deadline")
     except httpx.HTTPError as exc:
-        _log_failure(host, "transport", exc)
-        return ProviderResult("error", "transport")
+        return _deadline_or_transport(host, exc, deadline_at, now)
     try:
         body = json.loads(raw)
-    except json.JSONDecodeError:
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         _log_failure(host, "bad_body")
         return ProviderResult("error", "bad_body")
     if not isinstance(body, dict):
@@ -172,10 +284,20 @@ def _get_json(
 
 
 def _observation_ms(value: object) -> int | None:
+    parsed = _parse_observation_ms(value)
+    if parsed is None:
+        return None
+    return accepted_observation_ms(parsed, now_ms=int(time.time() * 1000))
+
+
+def _parse_observation_ms(value: object) -> int | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        return _unix_ms(float(value))
+        try:
+            return _unix_ms(float(value))
+        except (OverflowError, ValueError, OSError):
+            return None
     if isinstance(value, str):
         text = value.strip()
         if text == "" or text in {".", "null", "None"}:
@@ -184,7 +306,7 @@ def _observation_ms(value: object) -> int | None:
             return _date_ms(text)
         try:
             return _unix_ms(float(text))
-        except ValueError:
+        except (OverflowError, ValueError, OSError):
             return _parsed_ms(text)
     return None
 
@@ -194,16 +316,34 @@ def _unix_ms(number: float) -> int | None:
         return None
     if number < 10_000_000_000:
         number *= 1000.0
-    return int(number)
+    if number > _MAX_ABS_MS:
+        return None
+    try:
+        ms = int(number)
+    except (OverflowError, ValueError, OSError):
+        return None
+    if ms <= 0 or ms > _MAX_ABS_MS:
+        return None
+    return ms
+
+
+def _instant_ms(instant: datetime) -> int | None:
+    try:
+        ms = int(instant.timestamp() * 1000)
+    except (OverflowError, OSError, ValueError):
+        return None
+    if ms < 0 or ms > _MAX_ABS_MS:
+        return None
+    return ms
 
 
 def _date_ms(text: str) -> int | None:
     year_text, month_text, day_text = text.split("-")
     try:
         instant = datetime(int(year_text), int(month_text), int(day_text), tzinfo=UTC)
-    except ValueError:
+    except (OverflowError, OSError, ValueError):
         return None
-    return int(instant.timestamp() * 1000)
+    return _instant_ms(instant)
 
 
 def _parsed_ms(text: str) -> int | None:
@@ -216,7 +356,7 @@ def _parsed_ms(text: str) -> int | None:
         return None
     if instant.tzinfo is None:
         instant = instant.replace(tzinfo=UTC)
-    return int(instant.timestamp() * 1000)
+    return _instant_ms(instant)
 
 
 def fetch_coingecko_demo(
@@ -395,7 +535,14 @@ def run_hermes_external_fetch_body(
     published = publish_external_snapshot(path, updates, now_ms=now_ms)
     if not published.get("ok"):
         error = published.get("error")
-        allowed = {"snapshot_busy", "lock_refused", "sqlite_error", "kind_mismatch"}
+        allowed = {
+            "snapshot_busy",
+            "lock_refused",
+            "sqlite_error",
+            "kind_mismatch",
+            "identity_mismatch",
+            "ledger_refused",
+        }
         results["ok"] = False
         results["error"] = error if error in allowed else "sqlite_error"
         return results
