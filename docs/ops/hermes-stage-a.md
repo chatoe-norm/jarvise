@@ -34,8 +34,12 @@ Status (2026-12-10): **OpenClaw is retired.** Hermes is the canonical digest pro
 | `hermes_publish` | **no** (masquerade off, IPv6 off) | `hermes-dashboard-proxy` only |
 | `hermes_egress` | **no** (sole public Hermes route) | `hermes-egress` only |
 | `hermes_tools` | yes (IPv6 off) | `hermes`, `jarvise-context-mcp` |
+| `hermes_firecrawl` | yes (IPv6 off) | `hermes`, `hermes-firecrawl-proxy` |
+| `hermes_firecrawl_out` | **no** (proxy route to `api.firecrawl.dev`; masquerade on, IPv6 off) | `hermes-firecrawl-proxy` only |
 
-`qdrant` stays on `jarvise_net` only. There is no `openclaw_net` and no `rag_ro` network. `hermes` joins `hermes_tools`. `jarvise-context-mcp` is only on `hermes_tools`. It is not on `hermes_net`, `hermes_egress`, or `jarvise_net`, so it has no path to the egress proxy, Qdrant, Redis, jobs, web, or the live ledger. No host port is published for it. `doctrine_search` is off, so the context server does not need a path to Qdrant. Re-adding `rag_ro` is part of the checklist in [Qdrant read key](#qdrant-read-key-v1191) and must not happen before that checklist.
+`qdrant` stays on `jarvise_net` only. There is no `openclaw_net` and no `rag_ro` network. `hermes` joins `hermes_tools` and `hermes_firecrawl`. `jarvise-context-mcp` is only on `hermes_tools`. It is not on `hermes_net`, `hermes_egress`, `hermes_firecrawl`, or `jarvise_net`, so it has no path to the egress proxy, the Firecrawl proxy, Qdrant, Redis, jobs, web, or the live ledger. No host port is published for it. `doctrine_search` is off, so the context server does not need a path to Qdrant. Re-adding `rag_ro` is part of the checklist in [Qdrant read key](#qdrant-read-key-v1191) and must not happen before that checklist.
+
+`hermes-firecrawl-proxy` is on `hermes_firecrawl` and `hermes_firecrawl_out` only. `jobs` stays on `jarvise_net`. The jobs container is not attached to a Hermes network.
 
 `HTTPS_PROXY` / `ALL_PROXY` point at `hermes-egress:8899` as a convenience. The control is the internal networks: gateway has no default route; only `hermes-egress` attaches to `hermes_egress`. Docker does not install a host port for an internal-only container, so the dashboard host bind is on `hermes-dashboard-proxy`, not on `hermes`.
 
@@ -53,7 +57,7 @@ Status (2026-12-10): **OpenClaw is retired.** Hermes is the canonical digest pro
 - Titles/comments/URLs reject control characters and line separators; URLs must be printable ASCII `[\x21-\x7e]+` and pass the allowlist on the exact rendered string. Titles may not contain `**`. Comments may not start with `http(s)://` or the research footer.
 - Adapter source validation is **syntax + allowlist only** (no DNS). Authority may not contain `\`, `%`, or `;`; hostname must match a strict DNS-label grammar before suffix matching (blocks `evil.com\.nvidia.com`-style parser differentials). DNS/IP checks stay on the CONNECT proxy. Experiment (2026-11-27): `getaddrinfo` from an adapter container on an `internal: true` network failed with `gaierror` for `federalreserve.gov`.
 - `config/hermes/source-policy.json` denies shorteners and IP-literal hosts. The allowlist includes watchlist publishers **and** secondary outlets (`reuters.com`, `cnbc.com`, …) plus `google.com` (includes user-content subdomains) by owner policy. Other hosts → `unknown_source` and the **whole slot** is rejected (dropping unknown items is a later owner decision, not Stage A default).
-- CONNECT uses a separate file, `config/hermes/connect-allowlist.json`, so provider endpoints can be allowed without adding them as digest citation sources. The default includes the source-policy suffixes plus `openrouter.ai`. `JARVISE_HERMES_CONNECT_ALLOWLIST` is unset-only in compose (`${JARVISE_HERMES_CONNECT_ALLOWLIST-/config/hermes/connect-allowlist.json}`): an explicitly empty host value is passed through and denies every CONNECT. `hermes-egress` mounts `./config/hermes` read-only so a custom file under that directory can be selected. A host is allowed only when it equals an `allow_suffixes` entry or is a subdomain of one (`www.nvidia.com` matches `nvidia.com`; `notnvidia.com` does not). `deny_hosts` and `deny_suffixes` still deny. Hostname grammar is checked and the allowlist is applied before DNS. Port must stay 443, and private, loopback, link-local, and metadata addresses stay blocked. A missing, empty, unreadable, or non-object file denies every CONNECT (`connect_allowlist_closed`). There is no fail-open default.
+- CONNECT uses a separate file, `config/hermes/connect-allowlist.json`, so provider endpoints can be allowed without adding them as digest citation sources. The default includes the source-policy suffixes plus `openrouter.ai`. `api.firecrawl.dev` is not on that list: Hermes calls `hermes-firecrawl-proxy` on `hermes_firecrawl`, and only that proxy opens `api.firecrawl.dev`. `JARVISE_HERMES_CONNECT_ALLOWLIST` is unset-only in compose (`${JARVISE_HERMES_CONNECT_ALLOWLIST-/config/hermes/connect-allowlist.json}`): an explicitly empty host value is passed through and denies every CONNECT. `hermes-egress` mounts `./config/hermes` read-only so a custom file under that directory can be selected. A host is allowed only when it equals an `allow_suffixes` entry or is a subdomain of one (`www.nvidia.com` matches `nvidia.com`; `notnvidia.com` does not). `deny_hosts` and `deny_suffixes` still deny. Hostname grammar is checked and the allowlist is applied before DNS. Port must stay 443, and private, loopback, link-local, and metadata addresses stay blocked. A missing, empty, unreadable, or non-object file denies every CONNECT (`connect_allowlist_closed`). There is no fail-open default.
 - After render, `parse_digest_text` must recover the same item count, title, and URL.
 
 ## Runtime identity (R8)
@@ -103,7 +107,10 @@ Smoke and production share one gateway. Before a new paid run, the adapter check
 | hermes-egress | 128m | 0.25 | 64 |
 | hermes-dashboard-proxy | 128m | 0.25 | 64 |
 | jarvise-context-mcp | 768m | 0.5 | 128 |
-| **sum** | **4352m** | **2.75** | — |
+| hermes-firecrawl-proxy | 256m | 0.25 | 64 |
+| **sum** | **4608m** | **3.00** | — |
+
+`hermes-firecrawl-proxy` uses 256m / 0.25 / 64 as defaults (`HERMES_FIRECRAWL_PROXY_MEM_LIMIT`, `HERMES_FIRECRAWL_PROXY_CPUS`, `HERMES_FIRECRAWL_PROXY_PIDS_LIMIT`). Logging defaults are json-file `max-size` 10m and `max-file` 3 (`HERMES_FIRECRAWL_PROXY_LOG_MAX_SIZE`, `HERMES_FIRECRAWL_PROXY_LOG_MAX_FILE`). The root filesystem is read-only. The writable mount is `./data/hermes-external` only.
 
 `jarvise-context-mcp` keeps 768m / 0.5 / 128. Its compose logging, and the `hermes` service logging, is the json-file driver with `max-size` 10m and `max-file` 3. There is no writable file log. `doctrine_search` is off, so the process does not load the MiniLM encoder. This change did not re-measure that ceiling. The process binds `0.0.0.0` because the healthcheck dials `127.0.0.1:8095` and the `hermes_tools` address is assigned at container start. `hermes_tools` is the only attached network and it is internal, so no other compose network can route to the port.
 
@@ -119,7 +126,7 @@ bash scripts/hermes-isolation-check.sh
 # or: JARVISE_HERMES_ISO=1 pytest tests/test_hermes_isolation.py -q
 ```
 
-The script cold-starts a throwaway compose project, builds `hermes-egress`, `hermes` (`jarvise-hermes:local`), and `hermes-ingest` before `up`, waits for in-container `http://127.0.0.1:8642/health`, checks `import jarvise_trader` with `/opt/hermes/.venv/bin/python` as uid `10000`, restarts, checks account and gateway-worker UID `10000`, runs `hermes mcp-serve --tools-only` initialize + `tools/list` (fails on forbidden names **or** missing `web_search` / `web_extract`), asserts neither `hermes` nor `hermes-ingest` can open public TCP directly, denies CONNECT to `127.0.0.1` / RFC1918 / link-local metadata and to a public host outside the allowlist (`example.com`), and requires CONNECT to an allowlisted host (`nvidia.com:443`) through the proxy to return HTTP **200** (502 is not success). Config grep for `skills` is not proof of the HTTP `/v1/runs` toolset; that runtime query remains an unrun gap. Remaining nits (documented, not refactored here): egress per-read header timeout is not a total CONNECT ceiling; `printf '%q'` in the `su` fallback is not POSIX.
+The script cold-starts a throwaway compose project, builds `hermes-egress`, `hermes` (`jarvise-hermes:local`), `hermes-ingest`, and `hermes-firecrawl-proxy` before `up`, waits for in-container `http://127.0.0.1:8642/health`, checks `import jarvise_trader` with `/opt/hermes/.venv/bin/python` as uid `10000`, restarts, checks account and gateway-worker UID `10000`, runs `hermes mcp-serve --tools-only` initialize + `tools/list` (fails on forbidden names **or** missing `web_search` / `web_extract`), asserts neither `hermes` nor `hermes-ingest` can open public TCP directly, denies CONNECT to `127.0.0.1` / RFC1918 / link-local metadata and to a public host outside the allowlist (`example.com`), and requires CONNECT to an allowlisted host (`nvidia.com:443`) through the proxy to return HTTP **200** (502 is not success). Config grep for `skills` is not proof of the HTTP `/v1/runs` toolset; that runtime query remains an unrun gap. Remaining nits (documented, not refactored here): egress per-read header timeout is not a total CONNECT ceiling; `printf '%q'` in the `su` fallback is not POSIX.
 
 CI builds `Dockerfile.hermes-ingest` and `Dockerfile.hermes-egress` in addition to worker/web. It does **not** `docker build` `Dockerfile.hermes` on `ubuntu-latest`: the base image is 4.65 GB. Contract tests cover the gateway Dockerfile. Worker/web builds alone are **not** proof of Hermes. Plugin restore compares the **installed** tree hash to the read-only vendor (not a writable stamp).
 
@@ -138,9 +145,23 @@ This branch is the Stage C repo change. OpenClaw is already stopped on the VPS a
 
 An OpenClaw backup taken before retirement is retained for `JARVISE_HERMES_OPENCLAW_BACKUP_RETENTION_DAYS` (default **30** days; cutover procedure only, not read by the running stack). The nightly job `infra/backup/backup.sh` prunes dated backups under `backups/` after `JARVISE_BACKUP_KEEP` (default **14** days) and now writes `hermes-digests.tgz` and, when `data/openclaw/exports/tactics` exists, `tactics.tgz`. It does not write `openclaw.tgz`. Archive the pre-cutover OpenClaw backup outside `backups/`. Raising `JARVISE_BACKUP_KEEP` alone does not protect that copy: when `JARVISE_BACKUP_DEST` is set, the job runs `rsync -a --delete` of `backups/` onto the destination and deletes anything there that is not in `backups/`. A cutover or OpenClaw archive stored inside the mirror destination is deleted on the next off-box sync. Archive it outside `backups/` and outside the mirror destination. The 14-day prune still deletes a copy that was left under `backups/`.
 
-### Stage C search-backend host
+### Stage C search backend
 
-This change adds **no** host to `config/hermes/connect-allowlist.json` or `config/hermes/source-policy.json`. If Hermes needs an external web-search backend, the hostname is an **owner decision**: the owner reviews it and adds it to `allow_suffixes` before the first live slot. Add the same host to `source-policy.json` only when it is also a citation source. Until that allowlist entry exists, the proxy denies the host with `connect_not_allowlisted`.
+Hermes calls Firecrawl through `hermes-firecrawl-proxy`. The `hermes` container sets `FIRECRAWL_API_URL` to `http://hermes-firecrawl-proxy:${JARVISE_HERMES_FIRECRAWL_PROXY_PORT:-8096}` and `FIRECRAWL_API_KEY` to `JARVISE_FIRECRAWL_PROXY_TOKEN`. That value is the proxy bearer. The Firecrawl key stays on the proxy. `NO_PROXY` and `no_proxy` are `jarvise-context-mcp,hermes-firecrawl-proxy`, so those names stay off `hermes-egress`. `api.firecrawl.dev` is not in `config/hermes/connect-allowlist.json` and not in `config/hermes/source-policy.json`.
+
+The proxy is its own compose service on the `hermes` profile, built from `infra/docker/Dockerfile.worker` (`jarvise-worker:local`). It is a different container from `jobs`. `jobs` keeps the exchange keys and the token-gated jobs API, and `jobs` stays on `jarvise_net`. The proxy joins `hermes_firecrawl` (internal, shared with `hermes`) and `hermes_firecrawl_out` (the proxy only; masquerade stays on, so that network is the route to `api.firecrawl.dev`). It is not on `hermes_tools`. The process user is `JARVISE_UID` (default 1000). The root filesystem is read-only, capabilities are dropped, and the only writable mount is `./data/hermes-external`. Proxy env is the bearer, `JARVISE_FIRECRAWL_API_KEYS` (fallback `JARVISE_FIRECRAWL_API_KEY`), the usage database, and the numeric caps. The RAG name `FIRECRAWL_API_KEY` stays on `worker` and `jobs` and is not set on the proxy.
+
+firecrawl-py in the Hermes image reads `FIRECRAWL_API_URL` and `FIRECRAWL_API_KEY` and posts `{api_url}/v2/search` (`web_search`) and `{api_url}/v2/scrape` (`web_extract`). The proxy allowlist is those two `POST` paths. `web_extract` is in the exposed toolset, so scrape is forwarded. Any other path is refused and is not sent upstream. The baked wheel is firecrawl-py 4.53.2. This worktree does not have that wheel, so the path list follows the Hermes web-tool client. A different path in the wheel gets HTTP 404 and is not forwarded.
+
+The proxy compares the bearer in constant time and returns 401 when the token is missing or wrong. An unset `JARVISE_FIRECRAWL_PROXY_TOKEN` fails closed. It drops the caller's `Authorization` header and sends the upstream key itself. Logs and response bodies do not contain the key, the bearer, or the key fingerprint. Request and response sizes, the upstream timeout, and the key cooldown are settings. Before each upstream call the proxy reserves credits in one `BEGIN IMMEDIATE` transaction for the UTC month of that same clock. A cap refusal is JSON (`402` for the monthly cap or a hard stop, `429` for a per-run cap) and does not call Firecrawl. A network error, a timeout, an HTTP 5xx, or a quota error voids the reservation so a retry is not counted twice. A 2xx response is billed, including when the body exceeds the response cap; the client then gets `response_too_large`.
+
+`JARVISE_FIRECRAWL_API_KEYS` is comma-separated. The proxy trims, drops empty items, and dedupes. An empty pool uses `JARVISE_FIRECRAWL_API_KEY`. On HTTP 402 or 429, or a Firecrawl quota body, that key cools down under a fingerprint (the first 16 hex characters of SHA-256) and the same request is tried once on each remaining key. The cooldown row stores the fingerprint, not the key. When every key is cooling or quota-failed, the client gets `keys_exhausted`.
+
+The per-run cap applies only when the caller sends `X-Jarvise-Run-Key`. Hermes does not send it, so Hermes traffic is under the monthly cap. An empty run key is not stored as a shared counter. A non-numeric cap, credit, timeout, or size setting fails closed. `0` on the monthly cap or on credits per call is a hard stop and does not fall back to 1000. `0` on the warning threshold is a real threshold. Empty values keep the defaults: monthly 1000, per run 2, warn 100, 1 credit per search, 1 credit per scrape, cooldown 3600 seconds, upstream timeout 60 seconds, max request 1000000 bytes, max response 2000000 bytes, listen port 8096.
+
+`/healthz` on the proxy stays open so the compose probe does not send the bearer. An empty token or an empty key pool still lets the process listen; search and scrape fail closed. Putting the token and the pool in the VPS `.env` is an owner edit. The library bake itself does not require a `.env` change.
+
+The credit monitor is `POST /jobs/hermes-firecrawl-monitor`. The schedule file is `infra/n8n/workflows/jarvise-hermes-firecrawl-monitor.json` (`jrvsHermesFirecrawlMonitor`, `active: false`). Import stays manual after `infra/docker/render-n8n-jobs-workflows.sh` replaces `__JARVISE_JOBS_TOKEN__`. The cron is `47 1,7,13,19 * * *` Asia/Bangkok. That is not the paper scan at minute 25 and not the 08:20 assist batch. `jobs` receives the Hermes key pool so the monitor can tell a configured pool from no key. The proxy bearer is not on `jobs`. The monitor reads the usage database and sends the credit Telegram. It does not call Firecrawl. The low or recovery row is written only after Telegram returns success. A usage read error returns a failing job status and leaves the previous alert row in place.
 
 ## Post-merge ops runbook (2026-12-10)
 
@@ -192,7 +213,7 @@ The automatic GitHub Deploy workflow (`infra/deploy/vps-deploy.sh` on push to `m
 
 Run this only after the image change is checked out on the VPS, and only with an explicit owner OK. Do it outside **:14–:27 Asia/Bangkok**. No `.env` edit is required. Do not set `JARVISE_LIVE_TRADING`, `JARVISE_QUICK_EXECUTE`, `JARVISE_ASSIST_REDUCE`, `JARVISE_ASSIST_CANCEL_OWNER`, or `JARVISE_DIGEST_PRODUCER`. Do not set `JARVISE_HERMES_SMOKE=1`. Do not touch LearningYard or host `127.0.0.1:8642`. Do not `compose down -v`, prune volumes, or rewrite `data/hermes/gateway`.
 
-From `/opt/jarvise`, with the prod overlay. Name the three services. Do not run a bare `docker compose --profile hermes up -d`.
+From `/opt/jarvise`, with the prod overlay. Name each service. Do not run a bare `docker compose --profile hermes up -d`.
 
 Record each running container's image ID before the rebuild. Rollback retags those recorded IDs. Record them with `docker inspect --format '{{.Image}}'` (the command below also prints the container name):
 
@@ -203,20 +224,22 @@ docker inspect --format '{{.Name}} {{.Image}}' \
 
 `.Image` is that container's image ID. Confirm the base pin from the checked-out `infra/docker/Dockerfile.hermes` `FROM` line and from the pin table and comments in this document. Image history does not reliably preserve the original `FROM` reference.
 
-Build, then recreate in dependency order (egress, then hermes, then ingest):
+Build, then recreate in dependency order (egress, then the Firecrawl proxy, then hermes, then ingest):
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
-  build hermes-egress hermes hermes-ingest
+  build hermes-egress hermes hermes-ingest hermes-firecrawl-proxy
 docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
   up -d hermes-egress
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  up -d hermes-firecrawl-proxy
 docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
   up -d hermes
 docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
   up -d hermes-ingest
 ```
 
-`up -d hermes` waits until egress is healthy (`depends_on`). Naming the services keeps the paper stack (redis, jobs, n8n, openclaw, web) from being recreated. This restarts the three Hermes containers only. It does not start `hermes-dashboard-proxy`. OpenClaw stays the digest producer. This is not Stage C activation. Stage C step 4 above is unchanged and is still a later owner instruction.
+`up -d hermes` waits until egress and `hermes-firecrawl-proxy` are healthy (`depends_on`). Naming the services keeps the paper stack (redis, jobs, n8n, openclaw, web) from being recreated. This restarts `hermes-egress`, `hermes-firecrawl-proxy`, `hermes`, and `hermes-ingest`. It does not start `hermes-dashboard-proxy`. OpenClaw stays the digest producer. This is not Stage C activation. Stage C step 4 above is unchanged and is still a later owner instruction.
 
 Verify:
 
@@ -234,19 +257,21 @@ Rollback: retag the image IDs recorded with `docker inspect --format '{{.Image}}
 
 ### Dashboard rollout
 
-The recreate above starts `hermes-egress`, `hermes`, and `hermes-ingest` only. It does not start `hermes-dashboard-proxy`. Run this sequence when those three are already up, the gateway image is already `jarvise-hermes:local`, and the owner has said to publish the Desktop remote gateway. Do it outside **:14–:27 Asia/Bangkok**. Do not `down`. Do not build an image. Do not set `JARVISE_LIVE_TRADING`, `JARVISE_QUICK_EXECUTE`, `JARVISE_ASSIST_REDUCE`, `JARVISE_ASSIST_CANCEL_OWNER`, or `JARVISE_DIGEST_PRODUCER`.
+The recreate above starts `hermes-egress`, `hermes-firecrawl-proxy`, `hermes`, and `hermes-ingest`. It does not start `hermes-dashboard-proxy`. Run this sequence when those services are already up, the gateway image is already `jarvise-hermes:local`, and the owner has said to publish the Desktop remote gateway. Do it outside **:14–:27 Asia/Bangkok**. Do not `down`. Do not build an image. Do not set `JARVISE_LIVE_TRADING`, `JARVISE_QUICK_EXECUTE`, `JARVISE_ASSIST_REDUCE`, `JARVISE_ASSIST_CANCEL_OWNER`, or `JARVISE_DIGEST_PRODUCER`.
 
 #### Fresh install
 
 On a host with no `jarvise-hermes:local` image and no running Hermes services, do not start by inspecting `jarvise-hermes-1`, `jarvise-hermes-egress-1`, or `jarvise-hermes-ingest-1`. Those containers are not there yet. Set the three basic-auth values in `/opt/jarvise/.env` first and run the check in step 1. Each name must print `set`. Credentials are required before the first prod `up` of `hermes`.
 
-Then build and start by service name, using the commands from [Rebuild before Stage C](#rebuild-before-stage-c-owner-approved-not-stage-c). Skip the `docker inspect` in that section. Order is egress, then hermes, then ingest:
+Then build and start by service name, using the commands from [Rebuild before Stage C](#rebuild-before-stage-c-owner-approved-not-stage-c). Skip the `docker inspect` in that section. Order is egress, then the Firecrawl proxy, then hermes, then ingest:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
-  build hermes-egress hermes hermes-ingest
+  build hermes-egress hermes hermes-ingest hermes-firecrawl-proxy
 docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
   up -d hermes-egress
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
+  up -d hermes-firecrawl-proxy
 docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
   up -d hermes
 docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes \
@@ -779,8 +804,8 @@ Compose cannot start OpenClaw. Rollback is:
 - [ ] Shadow window status decided
 - [ ] Claude Stage B approval on the PR
 - [ ] Explicit owner cutover / `fdpy` instruction for Stage C
-- [ ] If the owner approves an external web-search backend for Stage C, its hostname is reviewed by the owner and added to `config/hermes/connect-allowlist.json` `allow_suffixes` before the pilot (and to `source-policy.json` only if it is also a citation source). Otherwise the proxy denies it with `connect_not_allowlisted`
-- [ ] Before Stage C activation, and after the custom gateway image is on `main`, rebuild and recreate `hermes-egress`, `hermes`, and `hermes-ingest` by those service names (not a bare `--profile hermes up -d`). Verify the gateway tag `jarvise-hermes:local`, `import jarvise_trader`, baked `digest.py` and `policy.py` hashes against merged `main`, the egress allowlist mount, flags still off, `JARVISE_DIGEST_PRODUCER=hermes` (unset also means Hermes), and LearningYard `127.0.0.1:8642` untouched. The Desktop dashboard stays on Tailscale `${HERMES_DASHBOARD_PORT:-9119}` with basic auth; do not publish that port on `0.0.0.0` or on the public IPv4, and do not publish host `8642`. GitHub Deploy omits `--profile hermes` and does not do this. Baking the library does not wire S4 and does not enable trading
+- [ ] Hermes web search uses `hermes-firecrawl-proxy` (`FIRECRAWL_API_URL` on `hermes`, bearer `JARVISE_FIRECRAWL_PROXY_TOKEN`). `api.firecrawl.dev` stays off `config/hermes/connect-allowlist.json` and off `source-policy.json`. Set `JARVISE_FIRECRAWL_PROXY_TOKEN` and `JARVISE_FIRECRAWL_API_KEYS` (or `JARVISE_FIRECRAWL_API_KEY`) in the VPS `.env` before the first search. Import `infra/n8n/workflows/jarvise-hermes-firecrawl-monitor.json` only after rendering `__JARVISE_JOBS_TOKEN__`, and leave it inactive until the owner turns it on.
+- [ ] Before Stage C activation, and after the custom gateway image is on `main`, rebuild and recreate `hermes-egress`, `hermes-firecrawl-proxy`, `hermes`, and `hermes-ingest` by those service names (not a bare `--profile hermes up -d`). Verify the gateway tag `jarvise-hermes:local`, `import jarvise_trader`, baked `digest.py` and `policy.py` hashes against merged `main`, the egress allowlist mount, flags still off, `JARVISE_DIGEST_PRODUCER=hermes` (unset also means Hermes), and LearningYard `127.0.0.1:8642` untouched. The Desktop dashboard stays on Tailscale `${HERMES_DASHBOARD_PORT:-9119}` with basic auth; do not publish that port on `0.0.0.0` or on the public IPv4, and do not publish host `8642`. GitHub Deploy omits `--profile hermes` and does not do this. Baking the library does not wire S4 and does not enable trading
 
 ## MCP manual check (when profile is running)
 
@@ -794,7 +819,7 @@ Compose cannot start OpenClaw. Rollback is:
 
 ## Deploy ownership note
 
-`vps-deploy.sh` chowns all of `data/` except `data/hermes` to `JARVISE_UID`, then chowns `data/hermes/adapter`, `data/hermes/adapter-smoke`, `data/hermes/pilot-digests`, and `data/hermes/digests` to `JARVISE_UID`. It chowns **only** `data/hermes/gateway` to `HERMES_UID` (10000). `chown` does not change mtimes. It does not delete `data/openclaw`. `data/hermes-context` is created by deploy and chowned to `JARVISE_UID` (the `find` skips only the directory named `hermes`). Jobs writes `context.db` as that uid. `jarvise-context-mcp` runs as `JARVISE_UID` (default 1000), not `HERMES_UID`, and mounts `data/hermes-context` and `data/hermes/digests` read-only. GitHub Deploy still omits `--profile hermes`. Canonical publication keeps the adapter on `JARVISE_UID` against `data/hermes/digests` without rewriting historical file ownership or mtimes.
+`vps-deploy.sh` chowns all of `data/` except `data/hermes` to `JARVISE_UID`, then chowns `data/hermes/adapter`, `data/hermes/adapter-smoke`, `data/hermes/pilot-digests`, and `data/hermes/digests` to `JARVISE_UID`. It chowns **only** `data/hermes/gateway` to `HERMES_UID` (10000). `chown` does not change mtimes. It does not delete `data/openclaw`. `data/hermes-context` and `data/hermes-external` are created by deploy and chowned to `JARVISE_UID` (the `find` skips only the directory named `hermes`). Jobs writes `context.db` as that uid. `jarvise-context-mcp` runs as `JARVISE_UID` (default 1000), not `HERMES_UID`, and mounts `data/hermes-context` and `data/hermes/digests` read-only. `hermes-firecrawl-proxy` runs as the same uid and mounts `data/hermes-external` read-write for the usage sqlite. GitHub Deploy still omits `--profile hermes`. Canonical publication keeps the adapter on `JARVISE_UID` against `data/hermes/digests` without rewriting historical file ownership or mtimes.
 
 ## Context MCP (schema v1)
 
