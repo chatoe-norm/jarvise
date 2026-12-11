@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 from decimal import Decimal
 from pathlib import Path
 
 import httpx
 import pytest
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519
+from cryptography.hazmat.primitives.asymmetric.types import PrivateKeyTypes
 from tests.quick_live.http_guard import install_socket_guard
 from tests.quick_live.support import arm, connect
 from typer.testing import CliRunner
@@ -228,3 +234,351 @@ def test_cli_refuses_a_live_host_before_keys(monkeypatch: pytest.MonkeyPatch, tm
     help_result = CliRunner().invoke(app, ["assist", "quick-demo-probe", "--help"])
     assert help_result.exit_code == 0
     assert "confirm" in help_result.stdout.lower() or "Confirm" in help_result.stdout
+
+
+# Not a real passphrase. Encryption password for the throwaway PEM only.
+_TEST_PEM_PASSPHRASE = b"probe-pem-passphrase"
+_TRADE_API = "probe-trade-api"
+_READ_API = "probe-read-api"
+_HMAC_SECRET = "probe-hmac-secret"
+_KEY_SIDES = ("read", "trade")
+_BINANCE_ENV = (
+    "BINANCE_API_KEY",
+    "BINANCE_API_SECRET",
+    "BINANCE_API_PRIVATE_KEY_PATH",
+    "BINANCE_API_PRIVATE_KEY_PASSPHRASE",
+    "BINANCE_TRADE_API_KEY",
+    "BINANCE_TRADE_API_SECRET",
+    "BINANCE_TRADE_PRIVATE_KEY_PATH",
+)
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _reset_binance(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _BINANCE_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
+def _credential_names(side: str) -> tuple[str, str, str]:
+    if side == "trade":
+        return ("BINANCE_TRADE_API_KEY", "BINANCE_TRADE_API_SECRET", "BINANCE_TRADE_PRIVATE_KEY_PATH")
+    if side == "read":
+        return ("BINANCE_API_KEY", "BINANCE_API_SECRET", "BINANCE_API_PRIVATE_KEY_PATH")
+    raise AssertionError(side)
+
+
+def _use_hmac(monkeypatch: pytest.MonkeyPatch, side: str, api_key: str, secret: str) -> None:
+    key_name, secret_name, pem_name = _credential_names(side)
+    monkeypatch.setenv(key_name, api_key)
+    monkeypatch.setenv(secret_name, secret)
+    monkeypatch.delenv(pem_name, raising=False)
+
+
+def _use_pem(monkeypatch: pytest.MonkeyPatch, side: str, api_key: str, pem: str) -> None:
+    key_name, secret_name, pem_name = _credential_names(side)
+    monkeypatch.setenv(key_name, api_key)
+    monkeypatch.setenv(pem_name, pem)
+    monkeypatch.delenv(secret_name, raising=False)
+
+
+def _demo_db(tmp_path: Path) -> Path:
+    conn = connect(tmp_path)
+    try:
+        arm(
+            conn,
+            venue="demo",
+            label="demo-book",
+            trade_key_fp=key_fingerprint("demo", _TRADE_API),
+            read_key_fp=key_fingerprint("demo", _READ_API),
+        )
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+    return tmp_path / "quick.db"
+
+
+def _stub_open(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    opened = {"n": 0}
+
+    def _open(_settings: object) -> httpx.Client:
+        opened["n"] += 1
+        return httpx.Client(
+            transport=httpx.MockTransport(_reads),
+            trust_env=False,
+            follow_redirects=False,
+        )
+
+    monkeypatch.setattr("jarvise_assist.quick_live.probe.open_quick_client", _open)
+    return opened
+
+
+def _probe_args(db: Path) -> list[str]:
+    return ["assist", "quick-demo-probe", "--symbol", "BTCUSDT", "--db", str(db)]
+
+
+def _visible(result: object) -> str:
+    stdout = getattr(result, "stdout", "") or ""
+    stderr = getattr(result, "stderr", "") or ""
+    return stdout + stderr
+
+
+def _arm_one_bad_pem(monkeypatch: pytest.MonkeyPatch, side: str, pem: Path) -> None:
+    _reset_binance(monkeypatch)
+    if side == "trade":
+        _use_pem(monkeypatch, "trade", _TRADE_API, str(pem))
+        _use_hmac(monkeypatch, "read", _READ_API, _HMAC_SECRET)
+        return
+    _use_hmac(monkeypatch, "trade", _TRADE_API, _HMAC_SECRET)
+    _use_pem(monkeypatch, "read", _READ_API, str(pem))
+
+
+def _assert_keys_json(
+    result: object, db: Path, digest: str, opened: dict[str, int], banned: tuple[str, ...]
+) -> None:
+    exception = getattr(result, "exception", None)
+    assert exception is None or isinstance(exception, SystemExit)
+    assert getattr(result, "exit_code", None) == 2
+    body = json.loads(getattr(result, "stdout", ""))
+    assert body["ok"] is False
+    assert body["reason"] == "keys"
+    assert body["reason_th"] == "ยังไม่มีคีย์ — ไม่ได้ส่งคำสั่ง"
+    assert body["writes"] == 0
+    assert body["symbol"] == "BTCUSDT"
+    assert opened["n"] == 0
+    assert _sha(db) == digest
+    visible = _visible(result)
+    for token in banned:
+        assert token not in visible
+
+
+def _expect_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    side: str,
+    pem: Path,
+    passphrase: str | None = None,
+    extra_banned: tuple[str, ...] = (),
+) -> None:
+    db = _demo_db(tmp_path)
+    digest = _sha(db)
+    _arm_one_bad_pem(monkeypatch, side, pem)
+    if passphrase is None:
+        monkeypatch.delenv("BINANCE_API_PRIVATE_KEY_PASSPHRASE", raising=False)
+    else:
+        monkeypatch.setenv("BINANCE_API_PRIVATE_KEY_PASSPHRASE", passphrase)
+    opened = _stub_open(monkeypatch)
+    result = CliRunner().invoke(app, _probe_args(db))
+    banned = (
+        "Traceback",
+        "TypeError",
+        "ValueError",
+        "UnsupportedAlgorithm",
+        "OSError",
+        "FileNotFoundError",
+        "IsADirectoryError",
+        "MalformedFraming",
+        "cryptography",
+        "Password was not given",
+        "Incorrect password",
+        "Unsupported private key",
+        "PRIVATE KEY",
+        "No such file",
+        "Is a directory",
+        str(pem),
+        _TRADE_API,
+        _READ_API,
+        _HMAC_SECRET,
+        _TEST_PEM_PASSPHRASE.decode("ascii"),
+        *extra_banned,
+    )
+    if passphrase is not None:
+        banned = (*banned, passphrase)
+    _assert_keys_json(result, db, digest, opened, banned)
+
+
+def _write_unencrypted_pkcs8(path: Path, key: PrivateKeyTypes) -> None:
+    path.write_bytes(
+        key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+
+
+def _write_encrypted_ed25519_pem(path: Path) -> None:
+    key = ed25519.Ed25519PrivateKey.generate()
+    path.write_bytes(
+        key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.BestAvailableEncryption(_TEST_PEM_PASSPHRASE),
+        )
+    )
+
+
+def _write_unsupported_algorithm_pem(path: Path) -> None:
+    """PKCS#8 with OID 1.2.3.4.5. This backend raises UnsupportedAlgorithm."""
+    der = bytes.fromhex("3011020100300606042a030405040401020304")
+    body = base64.encodebytes(der)
+    path.write_bytes(b"-----BEGIN PRIVATE KEY-----\n" + body + b"-----END PRIVATE KEY-----\n")
+
+
+@pytest.mark.parametrize("side", _KEY_SIDES)
+@pytest.mark.parametrize("wrong_passphrase", [None, "probe-wrong-passphrase"])
+def test_cli_encrypted_pem_is_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    side: str,
+    wrong_passphrase: str | None,
+) -> None:
+    pem = tmp_path / "encrypted.pem"
+    _write_encrypted_ed25519_pem(pem)
+    with pytest.raises(TypeError):
+        serialization.load_pem_private_key(pem.read_bytes(), password=None)
+    _expect_keys(tmp_path, monkeypatch, side=side, pem=pem, passphrase=wrong_passphrase)
+
+
+@pytest.mark.parametrize("side", _KEY_SIDES)
+def test_cli_missing_pem_is_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str) -> None:
+    pem = tmp_path / "missing.pem"
+    assert not pem.exists()
+    with pytest.raises(OSError):
+        pem.read_bytes()
+    _expect_keys(tmp_path, monkeypatch, side=side, pem=pem)
+
+
+@pytest.mark.parametrize("side", _KEY_SIDES)
+def test_cli_malformed_pem_is_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str) -> None:
+    pem = tmp_path / "bad.pem"
+    pem.write_text("not-a-private-key\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        serialization.load_pem_private_key(pem.read_bytes(), password=None)
+    _expect_keys(tmp_path, monkeypatch, side=side, pem=pem, extra_banned=("not-a-private-key",))
+
+
+@pytest.mark.parametrize("side", _KEY_SIDES)
+def test_cli_unsupported_algorithm_pem_is_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str
+) -> None:
+    pem = tmp_path / "unsupported.pem"
+    _write_unsupported_algorithm_pem(pem)
+    with pytest.raises(UnsupportedAlgorithm):
+        serialization.load_pem_private_key(pem.read_bytes(), password=None)
+    _expect_keys(
+        tmp_path,
+        monkeypatch,
+        side=side,
+        pem=pem,
+        extra_banned=("1.2.3.4.5", "Unknown key type"),
+    )
+
+
+@pytest.mark.parametrize("side", _KEY_SIDES)
+def test_cli_pem_directory_is_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str) -> None:
+    pem = tmp_path / "pem-dir"
+    pem.mkdir()
+    with pytest.raises(OSError):
+        pem.read_bytes()
+    _expect_keys(tmp_path, monkeypatch, side=side, pem=pem)
+
+
+def _throwaway_unsupported_key(kind: str) -> PrivateKeyTypes:
+    if kind == "ec":
+        return ec.generate_private_key(ec.SECP256R1())
+    if kind == "dsa":
+        return dsa.generate_private_key(key_size=2048)
+    if kind == "ed448":
+        return ed448.Ed448PrivateKey.generate()
+    raise AssertionError(kind)
+
+
+@pytest.mark.parametrize("side", _KEY_SIDES)
+@pytest.mark.parametrize(
+    ("kind", "loaded_name"),
+    [("ec", "ECPrivateKey"), ("dsa", "DSAPrivateKey"), ("ed448", "Ed448PrivateKey")],
+)
+def test_cli_unsupported_signing_key_is_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    side: str,
+    kind: str,
+    loaded_name: str,
+) -> None:
+    pem = tmp_path / f"{kind}.pem"
+    _write_unencrypted_pkcs8(pem, _throwaway_unsupported_key(kind))
+    loaded = serialization.load_pem_private_key(pem.read_bytes(), password=None)
+    assert type(loaded).__name__ == loaded_name
+    _expect_keys(tmp_path, monkeypatch, side=side, pem=pem, extra_banned=(loaded_name,))
+
+
+def test_cli_missing_credentials_stay_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = _demo_db(tmp_path)
+    digest = _sha(db)
+    _reset_binance(monkeypatch)
+    opened = _stub_open(monkeypatch)
+    result = CliRunner().invoke(app, _probe_args(db))
+    _assert_keys_json(result, db, digest, opened, ("Traceback", _TRADE_API, _READ_API, _HMAC_SECRET))
+
+
+def _assert_not_keys(
+    result: object, db: Path, digest: str, opened: dict[str, int], banned: tuple[str, ...]
+) -> None:
+    exception = getattr(result, "exception", None)
+    assert exception is None or isinstance(exception, SystemExit)
+    assert getattr(result, "exit_code", None) == 0
+    body = json.loads(getattr(result, "stdout", ""))
+    assert body["ok"] is True
+    assert body.get("reason") != "keys"
+    assert body["writes"] == 0
+    assert body["trade_key_match"] is True
+    assert body["read_key_match"] is True
+    assert opened["n"] == 1
+    assert _sha(db) == digest
+    visible = _visible(result)
+    assert "Traceback" not in visible
+    assert "signature=" not in visible
+    for token in banned:
+        assert token not in visible
+
+
+def test_cli_ed25519_pem_is_not_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    trade_pem = tmp_path / "trade-ed25519.pem"
+    read_pem = tmp_path / "read-ed25519.pem"
+    _write_unencrypted_pkcs8(trade_pem, ed25519.Ed25519PrivateKey.generate())
+    _write_unencrypted_pkcs8(read_pem, ed25519.Ed25519PrivateKey.generate())
+    db = _demo_db(tmp_path)
+    digest = _sha(db)
+    _reset_binance(monkeypatch)
+    _use_pem(monkeypatch, "trade", _TRADE_API, str(trade_pem))
+    _use_pem(monkeypatch, "read", _READ_API, str(read_pem))
+    opened = _stub_open(monkeypatch)
+    result = CliRunner().invoke(app, _probe_args(db))
+    _assert_not_keys(
+        result,
+        db,
+        digest,
+        opened,
+        (str(trade_pem), str(read_pem), _TRADE_API, _READ_API, _HMAC_SECRET, "PRIVATE KEY"),
+    )
+
+
+def test_cli_hmac_secret_is_not_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = _demo_db(tmp_path)
+    digest = _sha(db)
+    _reset_binance(monkeypatch)
+    _use_hmac(monkeypatch, "trade", _TRADE_API, _HMAC_SECRET)
+    _use_hmac(monkeypatch, "read", _READ_API, _HMAC_SECRET + "-read")
+    opened = _stub_open(monkeypatch)
+    result = CliRunner().invoke(app, _probe_args(db))
+    _assert_not_keys(
+        result,
+        db,
+        digest,
+        opened,
+        (_TRADE_API, _READ_API, _HMAC_SECRET, "PRIVATE KEY"),
+    )
