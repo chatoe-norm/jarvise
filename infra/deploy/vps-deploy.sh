@@ -97,7 +97,7 @@ chown -R "$hermes_uid:$hermes_gid" data/hermes/gateway
 # Do not chown data/hermes/gateway here (that tree is HERMES_UID above).
 # data/hermes-context is outside data/hermes, so the gateway exclusion does not cover it.
 chown -R "$uid:$gid" data/hermes/adapter data/hermes/adapter-smoke data/hermes/pilot-digests data/hermes/digests
-chown -R "$uid:$gid" data/hermes-context
+chown -R "$uid:$gid" data/hermes-context data/hermes-external
 if [[ -n "$(ls -A secrets 2>/dev/null)" ]]; then
   chown -R "$uid:$gid" secrets
   find secrets -type d -exec chmod 0500 {} +
@@ -105,7 +105,7 @@ if [[ -n "$(ls -A secrets 2>/dev/null)" ]]; then
 fi
 
 # Default up omits the hermes profile. GitHub Deploy does not start Hermes.
-# The owner recreates hermes-egress, hermes, and hermes-ingest by name.
+# The owner recreates hermes-egress, hermes-firecrawl-proxy, hermes, and hermes-ingest by name.
 "${COMPOSE[@]}" up -d
 
 # >>> retire-openclaw

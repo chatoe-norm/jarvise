@@ -1,0 +1,74 @@
+{
+  "id": "jrvsHermesFirecrawlMonitor",
+  "name": "Jarvise Hermes Firecrawl credit monitor",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "47 1,7,13,19 * * *"
+            }
+          ]
+        }
+      },
+      "id": "cron-hermes-firecrawl-monitor",
+      "name": "Credit check",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://jobs:8090/jobs/hermes-firecrawl-monitor",
+        "options": {
+          "timeout": 60000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Jarvise-Token",
+              "value": "__JARVISE_JOBS_TOKEN__"
+            }
+          ]
+        }
+      },
+      "id": "http-hermes-firecrawl-monitor",
+      "name": "POST Firecrawl credit monitor",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [260, 0],
+      "notes": "Reads the Hermes Firecrawl usage sqlite and sends the credit Telegram only after a low or recovery edge. Does not call Firecrawl and does not place orders. Cron 47 1,7,13,19 Asia/Bangkok avoids the paper scan at minute 25 and the 08:20 assist batch. Import stays manual: render __JARVISE_JOBS_TOKEN__ with infra/docker/render-n8n-jobs-workflows.sh, then import this file. Leave active false until the owner turns it on."
+    }
+  ],
+  "connections": {
+    "Credit check": {
+      "main": [
+        [
+          {
+            "node": "POST Firecrawl credit monitor",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Bangkok"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "jarvise": {
+      "paper_only": true,
+      "no_order_placement": true,
+      "import": "Render __JARVISE_JOBS_TOKEN__ with infra/docker/render-n8n-jobs-workflows.sh before import. Do not commit a real token. Leave inactive until the owner turns it on in the n8n UI."
+    }
+  },
+  "pinData": {},
+  "active": false
+}

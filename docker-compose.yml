@@ -321,6 +321,10 @@ services:
       - JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS=${JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS:-}
       - JARVISE_HERMES_FIRECRAWL_MAX_SEARCHES_PER_RUN=${JARVISE_HERMES_FIRECRAWL_MAX_SEARCHES_PER_RUN:-}
       - JARVISE_HERMES_FIRECRAWL_CREDIT_WARN_REMAINING=${JARVISE_HERMES_FIRECRAWL_CREDIT_WARN_REMAINING:-}
+      - JARVISE_FIRECRAWL_API_KEYS=${JARVISE_FIRECRAWL_API_KEYS:-}
+      - JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SEARCH=${JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SEARCH:-}
+      - JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SCRAPE=${JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SCRAPE:-}
+      - JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S=${JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S:-}
       - JARVISE_HERMES_EXTERNAL_DB=${JARVISE_HERMES_EXTERNAL_DB:-/app/data/hermes-external/external_context.db}
       - JARVISE_COINGECKO_API_KEY=${JARVISE_COINGECKO_API_KEY:-}
       - JARVISE_FRED_API_KEY=${JARVISE_FRED_API_KEY:-}
@@ -699,10 +703,10 @@ services:
     restart: unless-stopped
     # hermes_net → egress proxy only; hermes_api → adapter only.
     # hermes_dashboard → the publish proxy only. hermes_tools → the context MCP
-    # only. All four are internal, so this container has no default route and
-    # Docker will not publish a host port.
-    # The Tailscale bind is on hermes-dashboard-proxy (prod overlay).
-    networks: [hermes_net, hermes_api, hermes_dashboard, hermes_tools]
+    # only. hermes_firecrawl → the Firecrawl proxy only. All five are internal,
+    # so this container has no default route and Docker will not publish a host
+    # port. The Tailscale bind is on hermes-dashboard-proxy (prod overlay).
+    networks: [hermes_net, hermes_api, hermes_dashboard, hermes_tools, hermes_firecrawl]
     # Wrap dispatch so vendored mcp-serve is copied/enabled before s6. Keep PID 1.
     entrypoint: ["/bin/sh", "/opt/jarvise/hermes-entrypoint.sh"]
     # Empty image Cmd falls through to chat — force gateway.
@@ -747,12 +751,15 @@ services:
       - HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS=${HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS:-43200}
       - HTTPS_PROXY=http://hermes-egress:8899
       - ALL_PROXY=http://hermes-egress:8899
-      # Context MCP is on hermes_tools. Bypass only that hostname so it does not go out hermes-egress.
-      - NO_PROXY=jarvise-context-mcp
-      - no_proxy=jarvise-context-mcp
+      # Context MCP is on hermes_tools. The Firecrawl proxy is on hermes_firecrawl.
+      # Bypass those hostnames so they do not go out hermes-egress.
+      - NO_PROXY=jarvise-context-mcp,hermes-firecrawl-proxy
+      - no_proxy=jarvise-context-mcp,hermes-firecrawl-proxy
       - HTTP_PROXY=
-      # Hermes web_search backend (host key only; not shared with RAG jobs unless set).
-      - FIRECRAWL_API_KEY=${JARVISE_FIRECRAWL_API_KEY:-}
+      # firecrawl-py reads FIRECRAWL_API_URL and FIRECRAWL_API_KEY. The value is
+      # the proxy bearer, not a Firecrawl key. Hermes has no route to api.firecrawl.dev.
+      - FIRECRAWL_API_URL=http://hermes-firecrawl-proxy:${JARVISE_HERMES_FIRECRAWL_PROXY_PORT:-8096}
+      - FIRECRAWL_API_KEY=${JARVISE_FIRECRAWL_PROXY_TOKEN:-}
     volumes:
       - ./data/hermes/gateway:/opt/data
       - ./config/hermes/plugins:/opt/jarvise/hermes-plugins:ro
@@ -762,6 +769,8 @@ services:
       - ./infra/docker/hermes-entrypoint.sh:/opt/jarvise/hermes-entrypoint.sh:ro
     depends_on:
       hermes-egress:
+        condition: service_healthy
+      hermes-firecrawl-proxy:
         condition: service_healthy
     healthcheck:
       test:
@@ -969,6 +978,90 @@ services:
       retries: 5
       start_period: 20s
 
+  # Firecrawl for Hermes only. Not the jobs container: jobs holds the exchange
+  # keys and the token-gated jobs API, and it does not join a Hermes network.
+  # hermes_firecrawl is internal and shared with hermes. hermes_firecrawl_out is
+  # the proxy's only route to api.firecrawl.dev. The context MCP is not a member.
+  hermes-firecrawl-proxy:
+    profiles: [hermes]
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.worker
+      args:
+        JARVISE_UID: ${JARVISE_UID:-1000}
+        JARVISE_GID: ${JARVISE_GID:-1000}
+    image: jarvise-worker:local
+    restart: unless-stopped
+    user: "${JARVISE_UID:-1000}:${JARVISE_GID:-1000}"
+    entrypoint: []
+    command: ["python", "-m", "jarvise.hermes.firecrawl_proxy"]
+    networks: [hermes_firecrawl, hermes_firecrawl_out]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: ["/tmp"]
+    mem_limit: ${HERMES_FIRECRAWL_PROXY_MEM_LIMIT:-256m}
+    cpus: ${HERMES_FIRECRAWL_PROXY_CPUS:-0.25}
+    pids_limit: ${HERMES_FIRECRAWL_PROXY_PIDS_LIMIT:-64}
+    logging:
+      driver: json-file
+      options:
+        max-size: "${HERMES_FIRECRAWL_PROXY_LOG_MAX_SIZE:-10m}"
+        max-file: "${HERMES_FIRECRAWL_PROXY_LOG_MAX_FILE:-3}"
+    environment:
+      - PYTHONDONTWRITEBYTECODE=1
+      - HOME=/tmp
+      - JARVISE_FIRECRAWL_PROXY_TOKEN=${JARVISE_FIRECRAWL_PROXY_TOKEN:-}
+      - JARVISE_FIRECRAWL_API_KEYS=${JARVISE_FIRECRAWL_API_KEYS:-}
+      - JARVISE_FIRECRAWL_API_KEY=${JARVISE_FIRECRAWL_API_KEY:-}
+      - JARVISE_HERMES_FIRECRAWL_USAGE_DB=${JARVISE_HERMES_FIRECRAWL_USAGE_DB:-/app/data/hermes-external/usage.sqlite}
+      - JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS=${JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS:-}
+      - JARVISE_HERMES_FIRECRAWL_MAX_SEARCHES_PER_RUN=${JARVISE_HERMES_FIRECRAWL_MAX_SEARCHES_PER_RUN:-}
+      - JARVISE_HERMES_FIRECRAWL_CREDIT_WARN_REMAINING=${JARVISE_HERMES_FIRECRAWL_CREDIT_WARN_REMAINING:-}
+      - JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SEARCH=${JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SEARCH:-}
+      - JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SCRAPE=${JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SCRAPE:-}
+      - JARVISE_HERMES_FIRECRAWL_KEY_COOLDOWN_S=${JARVISE_HERMES_FIRECRAWL_KEY_COOLDOWN_S:-}
+      - JARVISE_HERMES_FIRECRAWL_UPSTREAM_TIMEOUT_S=${JARVISE_HERMES_FIRECRAWL_UPSTREAM_TIMEOUT_S:-}
+      - JARVISE_HERMES_FIRECRAWL_MAX_REQUEST_BYTES=${JARVISE_HERMES_FIRECRAWL_MAX_REQUEST_BYTES:-}
+      - JARVISE_HERMES_FIRECRAWL_MAX_RESPONSE_BYTES=${JARVISE_HERMES_FIRECRAWL_MAX_RESPONSE_BYTES:-}
+      - JARVISE_HERMES_FIRECRAWL_UPSTREAM_URL=${JARVISE_HERMES_FIRECRAWL_UPSTREAM_URL:-}
+      - JARVISE_HERMES_FIRECRAWL_PROXY_HOST=${JARVISE_HERMES_FIRECRAWL_PROXY_HOST:-0.0.0.0}
+      - JARVISE_HERMES_FIRECRAWL_PROXY_PORT=${JARVISE_HERMES_FIRECRAWL_PROXY_PORT:-8096}
+      - JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S=${JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S:-}
+      - JARVISE_HERMES_FIRECRAWL_SEARCH_BLOCK_SIZE=${JARVISE_HERMES_FIRECRAWL_SEARCH_BLOCK_SIZE:-}
+      - JARVISE_HERMES_FIRECRAWL_SEARCH_DEFAULT_LIMIT=${JARVISE_HERMES_FIRECRAWL_SEARCH_DEFAULT_LIMIT:-}
+      - JARVISE_HERMES_FIRECRAWL_MAX_SEARCH_LIMIT=${JARVISE_HERMES_FIRECRAWL_MAX_SEARCH_LIMIT:-}
+      - JARVISE_HERMES_FIRECRAWL_CREDITS_JSON=${JARVISE_HERMES_FIRECRAWL_CREDITS_JSON:-}
+      - JARVISE_HERMES_FIRECRAWL_CREDITS_SCREENSHOT=${JARVISE_HERMES_FIRECRAWL_CREDITS_SCREENSHOT:-}
+      - JARVISE_HERMES_FIRECRAWL_CREDITS_STEALTH=${JARVISE_HERMES_FIRECRAWL_CREDITS_STEALTH:-}
+      - JARVISE_HERMES_FIRECRAWL_CREDITS_PER_ACTION=${JARVISE_HERMES_FIRECRAWL_CREDITS_PER_ACTION:-}
+      - JARVISE_HERMES_FIRECRAWL_CREDITS_CHANGE_TRACKING=${JARVISE_HERMES_FIRECRAWL_CREDITS_CHANGE_TRACKING:-}
+      - JARVISE_HERMES_FIRECRAWL_MAX_REPORTED_CREDITS=${JARVISE_HERMES_FIRECRAWL_MAX_REPORTED_CREDITS:-}
+      - JARVISE_HERMES_FIRECRAWL_MAX_CONNS=${JARVISE_HERMES_FIRECRAWL_MAX_CONNS:-}
+      - JARVISE_HERMES_FIRECRAWL_HEALTH_RESERVED_CONNS=${JARVISE_HERMES_FIRECRAWL_HEALTH_RESERVED_CONNS:-}
+      - JARVISE_HERMES_FIRECRAWL_REQUEST_LINE_TIMEOUT_S=${JARVISE_HERMES_FIRECRAWL_REQUEST_LINE_TIMEOUT_S:-}
+      - JARVISE_HERMES_FIRECRAWL_HEADER_TIMEOUT_S=${JARVISE_HERMES_FIRECRAWL_HEADER_TIMEOUT_S:-}
+      - JARVISE_HERMES_FIRECRAWL_BODY_TIMEOUT_S=${JARVISE_HERMES_FIRECRAWL_BODY_TIMEOUT_S:-}
+      - JARVISE_HERMES_FIRECRAWL_KEEPALIVE_IDLE_S=${JARVISE_HERMES_FIRECRAWL_KEEPALIVE_IDLE_S:-}
+      - JARVISE_HERMES_FIRECRAWL_QUOTA_SCAN_BYTES=${JARVISE_HERMES_FIRECRAWL_QUOTA_SCAN_BYTES:-}
+      - JARVISE_HERMES_FIRECRAWL_REQUEST_DEADLINE_S=${JARVISE_HERMES_FIRECRAWL_REQUEST_DEADLINE_S:-}
+      - JARVISE_HERMES_FIRECRAWL_BODY_DEADLINE_S=${JARVISE_HERMES_FIRECRAWL_BODY_DEADLINE_S:-}
+      - JARVISE_HERMES_FIRECRAWL_MAX_JSON_DEPTH=${JARVISE_HERMES_FIRECRAWL_MAX_JSON_DEPTH:-}
+    volumes:
+      - ./data/hermes-external:/app/data/hermes-external
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os,urllib.request; p=os.environ.get('JARVISE_HERMES_FIRECRAWL_PROXY_PORT','8096'); urllib.request.urlopen('http://127.0.0.1:%s/healthz'%p)",
+        ]
+      interval: ${HERMES_FIRECRAWL_PROXY_HEALTH_INTERVAL:-15s}
+      timeout: ${HERMES_FIRECRAWL_PROXY_HEALTH_TIMEOUT:-5s}
+      retries: ${HERMES_FIRECRAWL_PROXY_HEALTH_RETRIES:-5}
+      start_period: ${HERMES_FIRECRAWL_PROXY_HEALTH_START_PERIOD:-20s}
+
 networks:
   jarvise_net:
     driver: bridge
@@ -1008,6 +1101,16 @@ networks:
   hermes_tools:
     driver: bridge
     internal: true
+    enable_ipv6: false
+  # Hermes and the Firecrawl proxy only. The proxy is not on hermes_tools.
+  hermes_firecrawl:
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+  # Proxy only. Default masquerade stays on so the proxy can reach api.firecrawl.dev.
+  # Hermes is not a member.
+  hermes_firecrawl_out:
+    driver: bridge
     enable_ipv6: false
 
 volumes:

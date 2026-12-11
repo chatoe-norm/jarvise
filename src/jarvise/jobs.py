@@ -90,6 +90,7 @@ JOB_TIMEOUTS_S: dict[str, float] = {
     "assist_watch": 300.0,
     "assist_weekly": 180.0,
     "weekly_report": 120.0,
+    "hermes_firecrawl_monitor": 60.0,
 }
 # Single-flight lock TTLs (seconds): a crashed holder frees the lock automatically.
 JOB_LOCK_TTL_S: dict[str, int] = {
@@ -110,6 +111,7 @@ JOB_LOCK_TTL_S: dict[str, int] = {
     "assist_weekly": 240,
     "weekly_report": 180,
     "context_snapshot": 120,
+    "hermes_firecrawl_monitor": 120,
 }
 TIMEOUT_EXIT_CODE = 124
 

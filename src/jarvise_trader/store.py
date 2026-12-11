@@ -71,6 +71,11 @@ ON CONFLICT(source, symbol, interval, open_time) DO UPDATE SET
     close = excluded.close,
     volume = excluded.volume
 """
+_INSERT_KLINE = """
+INSERT INTO klines (
+    source, symbol, interval, open_time, close_time, open, high, low, close, volume
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
 _UPSERT_SNAPSHOT = """
 INSERT INTO market_snapshots(snapshot_id, as_of_ms, body, stored_ms)
 VALUES (?, ?, ?, ?)
@@ -394,6 +399,53 @@ class TraderStore:
                 conn.execute(_UPSERT_KLINE, _checked_row(bar, observed))
                 count += 1
         return count
+
+    def insert_or_ignore_klines(self, bars: Sequence[ClosedBar], *, observed_ms: int) -> int:
+        """Insert closed bars. An identical row is a no-op. A different row aborts the batch.
+
+        Validation matches ``upsert_klines`` (``_checked_row``). The conflict
+        error names source, symbol, interval, and open_time. Prices are not
+        included. The transaction rolls back, so earlier rows in the same
+        batch are not kept. This method does not replace an existing row.
+        """
+        self._require_open()
+        observed = _require_observed_ms(observed_ms)
+        if isinstance(bars, (str, bytes)) or not isinstance(bars, Sequence):
+            raise TraderStoreError("bars_type")
+        checked = tuple(_checked_row(bar, observed) for bar in bars)
+        conn = self._require_open()
+        inserted = 0
+        with conn:
+            for row in checked:
+                existing = conn.execute(
+                    """
+                    SELECT source, symbol, interval, open_time, close_time, open, high, low, close, volume
+                    FROM klines
+                    WHERE source = ? AND symbol = ? AND interval = ? AND open_time = ?
+                    """,
+                    row[:4],
+                ).fetchone()
+                if existing is None:
+                    conn.execute(_INSERT_KLINE, row)
+                    inserted += 1
+                    continue
+                current = (
+                    existing["source"],
+                    existing["symbol"],
+                    existing["interval"],
+                    existing["open_time"],
+                    existing["close_time"],
+                    existing["open"],
+                    existing["high"],
+                    existing["low"],
+                    existing["close"],
+                    existing["volume"],
+                )
+                if current != row:
+                    raise TraderStoreError(
+                        f"kline_conflict source={row[0]} symbol={row[1]} interval={row[2]} open_time={row[3]}"
+                    )
+        return inserted
 
     def get_klines(
         self,

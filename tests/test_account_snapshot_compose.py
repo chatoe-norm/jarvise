@@ -65,13 +65,27 @@ _UNCHANGED = (
 # The flag value and the rest of the hermes service are unchanged.
 # Re-pinned for PR #487: hermes gains FIRECRAWL_API_KEY=${JARVISE_FIRECRAWL_API_KEY:-}.
 # No other service in this blob changed.
-_UNCHANGED_SHA = "927418d49ad6742a3bf6007efa933671230c6661cdd47d8c1e546e91233f2982"
+# Re-pinned for the #487 proxy round: inside this blob only the hermes service
+# changes (hermes_firecrawl, NO_PROXY adds hermes-firecrawl-proxy,
+# FIRECRAWL_API_URL plus FIRECRAWL_API_KEY=${JARVISE_FIRECRAWL_PROXY_TOKEN:-},
+# depends_on hermes-firecrawl-proxy). Restoring that service block from the
+# previous pin recovers 927418d49ad6742a3bf6007efa933671230c6661cdd47d8c1e546e91233f2982.
+# hermes-firecrawl-proxy is a new service and is outside this blob.
+_UNCHANGED_SHA = "abc8f7ce2c1560665db5a3eb47bef16e3f7232e3c68872668d36063710785d27"
 # web and worker environment blocks (including the PR #434 FX env on main). Jobs is allowed to grow for the reader.
 # Jobs environment block on main 2da7575 (PR #441 base), without the reader lines this branch adds.
 # Re-pinned for PR #487: jobs gains JARVISE_FIRECRAWL_API_KEY,
 # JARVISE_HERMES_FIRECRAWL_USAGE_DB, JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS,
 # JARVISE_HERMES_FIRECRAWL_MAX_SEARCHES_PER_RUN, and
 # JARVISE_HERMES_FIRECRAWL_CREDIT_WARN_REMAINING.
+# Re-pinned for the #487 proxy round: jobs also gains JARVISE_FIRECRAWL_API_KEYS,
+# JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SEARCH, and
+# JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SCRAPE. Removing those three lines
+# recovers e16a552315c3154454d7107fb264f029a71c52d3ab027bf398a94cea9ca538bb.
+# Re-pinned for the #487 f2 round: jobs gains JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S
+# only. Removing that line recovers
+# 92e2675cdb008add67010f0dd92558b43a4bebbb4b691d881a455c0537447c7b.
+# That proxy-round block hashes to 88e2a223ba2aca6f4a782c0cd4843f9a55a8124d0266150cf1dd75488e9a1d7b.
 # Re-pinned for the #489 merge: jobs also forwards JARVISE_HERMES_EXTERNAL_DB,
 # JARVISE_COINGECKO_API_KEY, JARVISE_FRED_API_KEY, and JARVISE_ALPHAVANTAGE_API_KEY.
 # Re-pinned for #489 f1: jobs also forwards JARVISE_HERMES_EXTERNAL_HTTP_TIMEOUT_S=12,
@@ -79,9 +93,21 @@ _UNCHANGED_SHA = "927418d49ad6742a3bf6007efa933671230c6661cdd47d8c1e546e91233f29
 # and JARVISE_HERMES_EXTERNAL_MACRO_STALE_AFTER_MS=172800000.
 # Re-pinned for #489 f2: jobs also forwards JARVISE_HERMES_EXTERNAL_FUTURE_SKEW_MS=300000
 # and JARVISE_HERMES_EXTERNAL_MIN_OBSERVATION_YEAR=1970. Removing those two lines
-# restores fa2d135f681ccc37676cf4048db1a3b51493280a81783ef7876b760ff3f17fab.
-# The #487 Firecrawl lines stay. Nothing else in the hashed jobs block changed.
-_JOBS_BASE_ENV_SHA = "a06222b89d6b3a5a5e5e4a579e2327ed535a716aecaf0e5459a4af9ec31c0f1d"
+# from the pre-proxy #489 block restores
+# fa2d135f681ccc37676cf4048db1a3b51493280a81783ef7876b760ff3f17fab.
+# #489's jobs block, including its earlier Firecrawl lines and those external
+# lines, hashes to a06222b89d6b3a5a5e5e4a579e2327ed535a716aecaf0e5459a4af9ec31c0f1d.
+# Re-pinned for the merge of origin/main (#487 proxy) into #489. The hashed jobs
+# block is main's Firecrawl lines plus #489's external lines. Removing #489's
+# lines (JARVISE_HERMES_EXTERNAL_*, the three provider keys, and the external
+# fetch-bounds comment) restores main's
+# 88e2a223ba2aca6f4a782c0cd4843f9a55a8124d0266150cf1dd75488e9a1d7b.
+# Removing #487's proxy-round lines (JARVISE_FIRECRAWL_API_KEYS,
+# JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SEARCH,
+# JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SCRAPE, and
+# JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S) restores #489's
+# a06222b89d6b3a5a5e5e4a579e2327ed535a716aecaf0e5459a4af9ec31c0f1d.
+_JOBS_BASE_ENV_SHA = "b381bf87f3791c775ed1ea301e9d98563959a72fdb80b1908c8e97084c7d3d2e"
 # Re-pinned for feat/kill-switch-confirm: web gains JARVISE_KILL_CONFIRM_TTL_SEC and
 # JARVISE_KILL_CONFIRM_WORD (empty = code default).
 _WEB_WORKER_ENV_SHA = "9979c754ef2cfe6c7e02936662442eb68e00c92647450dadb386e50fdee65c49"
@@ -132,7 +158,10 @@ _JOBS_READER_EMPTY = (
 # Re-pinned for the merge of origin/main (#486) into feat/hermes-context-mcp:
 # openclaw_net is removed (main) and hermes_tools is added (this branch).
 # rag_ro stays absent.
-_NETWORKS_SHA = "1abdf0275681811dee9b82d3f940ee960c0c1f50937c6034a1fab8ec2fa0fe8d"
+# Re-pinned for the #487 proxy round: networks gain hermes_firecrawl and
+# hermes_firecrawl_out. Removing those two blocks and keeping the blank line
+# before volumes recovers 1abdf0275681811dee9b82d3f940ee960c0c1f50937c6034a1fab8ec2fa0fe8d.
+_NETWORKS_SHA = "edadd73e605a2e74451c9834f444ada166e43e481fee7e2e40a9f16806b71d04"
 _JOBS_HEALTH = (
     "    healthcheck:\n"
     '      test: ["CMD", "python", "-c", "import urllib.request; '
