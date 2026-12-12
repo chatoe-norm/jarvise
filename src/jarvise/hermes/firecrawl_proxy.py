@@ -36,6 +36,7 @@ import httpx
 
 from jarvise.hermes.firecrawl_policy import (
     CostRates,
+    SettleOutcome,
     finalize_reservation,
     hermes_key_pool,
     keys_not_cooling,
@@ -43,9 +44,10 @@ from jarvise.hermes.firecrawl_policy import (
     load_credit_settings,
     mark_key_cooling,
     reserve_usage,
-    settle_reservation,
+    settle_reservation_outcome,
     sqlite_timeout_s,
     usage_db_path,
+    usage_month_key,
     void_reservation,
 )
 
@@ -67,6 +69,20 @@ DEFAULT_QUOTA_SCAN_BYTES = 500
 DEFAULT_REQUEST_DEADLINE_S = 20
 DEFAULT_BODY_DEADLINE_S = 30
 DEFAULT_MAX_JSON_DEPTH = 32
+DEFAULT_SETTLE_ATTEMPTS = 3
+DEFAULT_SETTLE_RETRY_MS = 50
+DEFAULT_SETTLE_PENDING_MAX = 256
+DEFAULT_SETTLE_RECONCILE_BATCH = 8
+DEFAULT_SETTLE_RECONCILE_BUDGET_MS = 200
+# An exponent with more than 9 significant digits is at least 1_000_000_000.
+# That magnitude is past any credit that fits in a SQLite integer.
+# Leading zeros are stripped first, and the exponent text is never passed to int().
+_HUGE_EXPONENT_DIGITS = 9
+# Exact credits need at most 19 digits (SQLite's signed max). Two more detect a
+# fractional remainder. A longer token is classified from this prefix plus a
+# nonzero tail flag, not from a copy of the token.
+_CREDIT_KEEP_DIGITS = 24
+_SATURATE_LOG10 = 19
 DEFAULT_UPSTREAM = "https://api.firecrawl.dev"
 _UPSTREAM_HOST = "api.firecrawl.dev"
 
@@ -88,6 +104,11 @@ _ENV_QUOTA_SCAN = "JARVISE_HERMES_FIRECRAWL_QUOTA_SCAN_BYTES"
 _ENV_REQUEST_DEADLINE = "JARVISE_HERMES_FIRECRAWL_REQUEST_DEADLINE_S"
 _ENV_BODY_DEADLINE = "JARVISE_HERMES_FIRECRAWL_BODY_DEADLINE_S"
 _ENV_MAX_JSON_DEPTH = "JARVISE_HERMES_FIRECRAWL_MAX_JSON_DEPTH"
+_ENV_SETTLE_ATTEMPTS = "JARVISE_HERMES_FIRECRAWL_SETTLE_ATTEMPTS"
+_ENV_SETTLE_RETRY_MS = "JARVISE_HERMES_FIRECRAWL_SETTLE_RETRY_MS"
+_ENV_SETTLE_PENDING_MAX = "JARVISE_HERMES_FIRECRAWL_SETTLE_PENDING_MAX"
+_ENV_SETTLE_RECONCILE_BATCH = "JARVISE_HERMES_FIRECRAWL_SETTLE_RECONCILE_BATCH"
+_ENV_SETTLE_RECONCILE_BUDGET_MS = "JARVISE_HERMES_FIRECRAWL_SETTLE_RECONCILE_BUDGET_MS"
 _RUN_HEADER = "x-jarvise-run-key"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
 
@@ -162,16 +183,28 @@ _BOOL_KEYS = frozenset(
 )
 _INT_KEYS = frozenset({"timeout", "maxAge", "waitFor"})
 _CREDIT_KEYS = ("creditsUsed", "credits_used", "creditUsed")
+_CREDIT_KEY_BYTES = tuple((name.encode("ascii"), name) for name in _CREDIT_KEYS)
+_DATA_KEY_BYTES = b"data"
+# Longest billed key is "credits_used" (12). Each ASCII character encodes in at
+# most six raw characters (\u00XX), so a longer span cannot match.
+_MAX_INTERESTING_KEY_RAW = 12 * 6
+_PHASE_KEY = 0
+_PHASE_COLON = 1
+_PHASE_VALUE = 2
+_PHASE_COMMA = 3
+_CLOSE_OBJECT = 125  # ord("}")
+_CLOSE_ARRAY = 93  # ord("]")
 _STRING_ESCAPES = {
-    '"': '"',
-    "\\": "\\",
-    "/": "/",
-    "b": "\b",
-    "f": "\f",
-    "n": "\n",
-    "r": "\r",
-    "t": "\t",
+    ord('"'): '"',
+    ord("\\"): "\\",
+    ord("/"): "/",
+    ord("b"): "\b",
+    ord("f"): "\f",
+    ord("n"): "\n",
+    ord("r"): "\r",
+    ord("t"): "\t",
 }
+_JSON_WS = frozenset((9, 10, 13, 32))
 _QUOTA_STATUS = {402, 429}
 _QUOTA_PHRASES = (
     "insufficient credit",
@@ -200,6 +233,11 @@ class ProxyLimits:
     request_deadline_s: int
     body_deadline_s: int
     max_json_depth: int
+    settle_attempts: int
+    settle_retry_ms: int
+    settle_pending_max: int
+    settle_reconcile_batch: int
+    settle_reconcile_budget_ms: int
     error: str | None
     error_setting: str | None
 
@@ -270,6 +308,11 @@ def load_proxy_limits() -> ProxyLimits:
         (_ENV_REQUEST_DEADLINE, DEFAULT_REQUEST_DEADLINE_S),
         (_ENV_BODY_DEADLINE, DEFAULT_BODY_DEADLINE_S),
         (_ENV_MAX_JSON_DEPTH, DEFAULT_MAX_JSON_DEPTH),
+        (_ENV_SETTLE_ATTEMPTS, DEFAULT_SETTLE_ATTEMPTS),
+        (_ENV_SETTLE_RETRY_MS, DEFAULT_SETTLE_RETRY_MS),
+        (_ENV_SETTLE_PENDING_MAX, DEFAULT_SETTLE_PENDING_MAX),
+        (_ENV_SETTLE_RECONCILE_BATCH, DEFAULT_SETTLE_RECONCILE_BATCH),
+        (_ENV_SETTLE_RECONCILE_BUDGET_MS, DEFAULT_SETTLE_RECONCILE_BUDGET_MS),
     )
     values: list[int] = []
     for name, default in checked:
@@ -297,6 +340,11 @@ def load_proxy_limits() -> ProxyLimits:
         request_deadline_s,
         body_deadline_s,
         max_json_depth,
+        settle_attempts,
+        settle_retry_ms,
+        settle_pending_max,
+        settle_reconcile_batch,
+        settle_reconcile_budget_ms,
     ) = values
     return ProxyLimits(
         timeout_s=timeout_s,
@@ -314,6 +362,11 @@ def load_proxy_limits() -> ProxyLimits:
         request_deadline_s=request_deadline_s,
         body_deadline_s=body_deadline_s,
         max_json_depth=max_json_depth,
+        settle_attempts=settle_attempts,
+        settle_retry_ms=settle_retry_ms,
+        settle_pending_max=settle_pending_max,
+        settle_reconcile_batch=settle_reconcile_batch,
+        settle_reconcile_budget_ms=settle_reconcile_budget_ms,
         error=None,
         error_setting=None,
     )
@@ -336,6 +389,11 @@ def _limits_error(reason: str, setting: str) -> ProxyLimits:
         request_deadline_s=DEFAULT_REQUEST_DEADLINE_S,
         body_deadline_s=DEFAULT_BODY_DEADLINE_S,
         max_json_depth=DEFAULT_MAX_JSON_DEPTH,
+        settle_attempts=DEFAULT_SETTLE_ATTEMPTS,
+        settle_retry_ms=DEFAULT_SETTLE_RETRY_MS,
+        settle_pending_max=DEFAULT_SETTLE_PENDING_MAX,
+        settle_reconcile_batch=DEFAULT_SETTLE_RECONCILE_BATCH,
+        settle_reconcile_budget_ms=DEFAULT_SETTLE_RECONCILE_BUDGET_MS,
         error=reason,
         error_setting=setting,
     )
@@ -375,11 +433,15 @@ def _json_body(status: int, payload: dict[str, Any]) -> tuple[int, dict[str, str
 
 
 def _scrub(payload: bytes, secrets_to_hide: list[str]) -> bytes:
+    """Hide secrets. Invalid UTF-8 is redacted on the raw bytes and otherwise unchanged."""
+    ordered = sorted((item for item in secrets_to_hide if item), key=len, reverse=True)
     try:
         text = payload.decode("utf-8")
     except UnicodeError:
-        text = payload.decode("utf-8", errors="replace")
-    ordered = sorted((item for item in secrets_to_hide if item), key=len, reverse=True)
+        redacted = payload
+        for secret in ordered:
+            redacted = redacted.replace(secret.encode("utf-8"), b"[redacted]")
+        return redacted
     for secret in ordered:
         text = text.replace(secret, "[redacted]")
     return text.encode("utf-8")
@@ -829,16 +891,216 @@ def _pick_credit(fields: Mapping[str, int | None]) -> tuple[bool, int | None]:
     return False, None
 
 
-def _credit_from_token(token: str) -> int | None:
-    """A usage number, or None when the token cannot be billed."""
-    if token.startswith("-"):
+def _ascii_digit(ch: int) -> bool:
+    return 48 <= ch <= 57
+
+
+def _ascii_alnum(ch: int) -> bool:
+    return _ascii_digit(ch) or 65 <= ch <= 90 or 97 <= ch <= 122
+
+
+def _ascii_hex(ch: int) -> bool:
+    return _ascii_digit(ch) or 65 <= ch <= 70 or 97 <= ch <= 102
+
+
+def _is_closer(ch: int, end: int) -> bool:
+    if end == _CLOSE_OBJECT:
+        return ch == _CLOSE_OBJECT
+    return ch == _CLOSE_ARRAY
+
+
+def _pop_container(closers: bytearray, phases: bytearray) -> None:
+    closers.pop()
+    phases.pop()
+    if phases:
+        phases[-1] = _PHASE_COMMA
+
+
+def _utf8_cp(data: memoryview, i: int, n: int) -> tuple[int, int]:
+    """One UTF-8 code point at ``i``. Rejects overlong sequences and surrogates."""
+    b0 = data[i]
+    if b0 <= 0x7F:
+        return b0, i + 1
+    if 0xC2 <= b0 <= 0xDF:
+        if i + 1 >= n:
+            raise ValueError("string")
+        b1 = data[i + 1]
+        if b1 < 0x80 or b1 > 0xBF:
+            raise ValueError("string")
+        return ((b0 & 0x1F) << 6) | (b1 & 0x3F), i + 2
+    if 0xE0 <= b0 <= 0xEF:
+        if i + 2 >= n:
+            raise ValueError("string")
+        b1 = data[i + 1]
+        b2 = data[i + 2]
+        if b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF:
+            raise ValueError("string")
+        if (b0 == 0xE0 and b1 < 0xA0) or (b0 == 0xED and b1 >= 0xA0):
+            raise ValueError("string")
+        cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+        return cp, i + 3
+    if 0xF0 <= b0 <= 0xF4:
+        if i + 3 >= n:
+            raise ValueError("string")
+        b1 = data[i + 1]
+        b2 = data[i + 2]
+        b3 = data[i + 3]
+        if b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF:
+            raise ValueError("string")
+        if (b0 == 0xF0 and b1 < 0x90) or (b0 == 0xF4 and b1 >= 0x90):
+            raise ValueError("string")
+        cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+        return cp, i + 4
+    raise ValueError("string")
+
+
+def _hex4_ready(data: memoryview, i: int, n: int) -> bool:
+    if i + 4 > n:
+        return False
+    for index in range(i, i + 4):
+        if not _ascii_hex(data[index]):
+            return False
+    return True
+
+
+def _digits_to_int(digits: bytes | bytearray) -> int:
+    value = 0
+    for dig in digits:
+        value = value * 10 + dig - 48
+    return value
+
+
+def _credit_from_span(data: memoryview, start: int, end: int, *, max_reported: int) -> int | None:
+    """Billable credits for one JSON number, or None to keep the reservation.
+
+    ``0``, ``0.0``, and ``0e5`` stay 0, including a zero mantissa with an
+    extreme exponent. Any other finite non-negative value rounds up, so a tiny
+    positive such as ``1e-999`` bills 1. A value at or above ``max_reported``,
+    or a positive magnitude of at least ``10**19``, saturates at
+    ``max_reported``. A hugely negative exponent is still a tiny positive and
+    bills 1. The exponent's significant digit length is used; that text is not
+    passed to ``int()``. Only the first ``_CREDIT_KEEP_DIGITS`` significant
+    digits are materialized. A leading minus stays fail-closed.
+    """
+    if start >= end or data[start] == ord("-"):
         return None
-    try:
-        if any(ch in token for ch in ".eE"):
-            return _as_credit_int(float(token))
-        return _as_credit_int(int(token))
-    except (ValueError, OverflowError):
+    zero = ord("0")
+    i = start
+    if i >= end or not _ascii_digit(data[i]):
         return None
+    int_start = i
+    if data[i] == zero:
+        i += 1
+        if i < end and _ascii_digit(data[i]):
+            return None
+    else:
+        while i < end and _ascii_digit(data[i]):
+            i += 1
+    int_end = i
+    frac_start = i
+    frac_end = i
+    if i < end and data[i] == ord("."):
+        i += 1
+        frac_start = i
+        while i < end and _ascii_digit(data[i]):
+            i += 1
+        frac_end = i
+        if frac_end == frac_start:
+            return None
+    exp_sign = 0
+    exp_start = i
+    exp_end = i
+    if i < end and data[i] in (ord("e"), ord("E")):
+        i += 1
+        if i < end and data[i] == ord("+"):
+            exp_sign = 1
+            i += 1
+        elif i < end and data[i] == ord("-"):
+            exp_sign = -1
+            i += 1
+        elif i < end and _ascii_digit(data[i]):
+            exp_sign = 1
+        else:
+            return None
+        exp_start = i
+        while i < end and _ascii_digit(data[i]):
+            i += 1
+        exp_end = i
+        if exp_end == exp_start:
+            return None
+    if i != end:
+        return None
+
+    kept = bytearray()
+    n_sig = 0
+    tail_nonzero = False
+    started = False
+
+    def take(dig: int) -> None:
+        nonlocal started, n_sig, tail_nonzero
+        if not started:
+            if dig == zero:
+                return
+            started = True
+        n_sig += 1
+        if len(kept) < _CREDIT_KEEP_DIGITS:
+            kept.append(dig)
+        elif dig != zero:
+            tail_nonzero = True
+
+    for index in range(int_start, int_end):
+        take(data[index])
+    for index in range(frac_start, frac_end):
+        take(data[index])
+    if not started:
+        return 0
+
+    exponent = 0
+    if exp_sign != 0:
+        exp_sig = 0
+        seen_exp = False
+        for index in range(exp_start, exp_end):
+            if data[index] != zero:
+                seen_exp = True
+            if seen_exp:
+                exp_sig += 1
+                if exp_sig > _HUGE_EXPONENT_DIGITS:
+                    if exp_sign < 0:
+                        return 1
+                    return max_reported
+        index = exp_start
+        while index < exp_end and data[index] == zero:
+            index += 1
+        while index < exp_end:
+            exponent = exponent * 10 + (data[index] - 48)
+            index += 1
+        if exp_sign < 0:
+            exponent = -exponent
+
+    frac_len = frac_end - frac_start
+    scale = exponent - frac_len
+    # 10**19 is above SQLite's signed 64-bit max. max_reported above that max
+    # is rejected when settings load, so this magnitude saturates.
+    if n_sig - 1 + scale < 0:
+        return 1
+    if n_sig - 1 + scale >= _SATURATE_LOG10:
+        return max_reported
+    if scale >= 0:
+        value = _digits_to_int(kept) * 10**scale
+        if value >= max_reported:
+            return max_reported
+        return value
+    int_len = n_sig + scale
+    if int_len > len(kept):
+        return max_reported
+    integer = _digits_to_int(kept[:int_len])
+    fractional = tail_nonzero or any(digit != zero for digit in kept[int_len:])
+    billed = integer + 1 if fractional else integer
+    if billed >= max_reported:
+        return max_reported
+    if billed < 1:
+        return 1
+    return billed
 
 
 class _UsageScan:
@@ -846,15 +1108,17 @@ class _UsageScan:
 
     ``json.loads`` raises ``ValueError`` on a 5,000-digit integer and
     ``RecursionError`` on a deep result. Both happen after Firecrawl has already
-    accepted the call. This reads ``creditsUsed`` / ``credits_used`` /
-    ``creditUsed`` on the top object, or on a top-level ``data`` object, and
-    skips every other value with a depth counter.
+    accepted the call. This walks the response bytes for ``creditsUsed`` /
+    ``credits_used`` / ``creditUsed`` on the top object, or on a top-level
+    ``data`` object, and validates every other value iteratively. The body is
+    not decoded to ``str``. A usage number is not copied whole.
     """
 
-    def __init__(self, text: str) -> None:
-        self.text = text
-        self.n = len(text)
+    def __init__(self, body: bytes, *, max_reported: int) -> None:
+        self.data = memoryview(body)
+        self.n = len(body)
         self.i = 0
+        self.max_reported = max_reported
 
     def credit(self) -> int | None:
         top, nested = self._object(capture_data=True)
@@ -868,19 +1132,17 @@ class _UsageScan:
         return number
 
     def _object(self, *, capture_data: bool) -> tuple[dict[str, int | None], dict[str, int | None]]:
-        if self._peek() != "{":
+        if self._peek() != ord("{"):
             raise ValueError("object")
         self.i += 1
         fields: dict[str, int | None] = {}
         nested: dict[str, int | None] = {}
-        if self._peek() == "}":
+        if self._peek() == ord("}"):
             self.i += 1
             return fields, nested
         while True:
-            if self._peek() != '"':
-                raise ValueError("key")
-            key = self._decode_string()
-            if self._peek() != ":":
+            key = self._read_interesting_key()
+            if self._peek() != ord(":"):
                 raise ValueError("colon")
             self.i += 1
             if key in _CREDIT_KEYS:
@@ -890,12 +1152,12 @@ class _UsageScan:
             else:
                 self._skip_value()
             ch = self._peek()
-            if ch == ",":
+            if ch == ord(","):
                 self.i += 1
-                if self._peek() == "}":
+                if self._peek() == ord("}"):
                     raise ValueError("comma")
                 continue
-            if ch == "}":
+            if ch == ord("}"):
                 self.i += 1
                 return fields, nested
             raise ValueError("object")
@@ -908,7 +1170,7 @@ class _UsageScan:
         fields[key] = parsed
 
     def _data_fields(self) -> dict[str, int | None]:
-        if self._peek() != "{":
+        if self._peek() != ord("{"):
             self._skip_value()
             return {}
         fields, _nested = self._object(capture_data=False)
@@ -916,97 +1178,184 @@ class _UsageScan:
 
     def _parse_usage_value(self) -> int | None | _JsonNull:
         ch = self._peek()
-        if ch == '"':
+        if ch == ord('"'):
             self._skip_string()
             return None
-        if ch in "{[":
+        if ch in (ord("{"), ord("[")):
             self._skip_container()
             return None
-        if ch == "t":
-            self._consume("true")
+        if ch == ord("t"):
+            self._consume(b"true")
             return None
-        if ch == "f":
-            self._consume("false")
+        if ch == ord("f"):
+            self._consume(b"false")
             return None
-        if ch == "n":
-            self._consume("null")
+        if ch == ord("n"):
+            self._consume(b"null")
             return _JsonNull()
-        if ch == "-" or ch.isdigit():
-            return _credit_from_token(self._scan_number())
+        if ch == ord("-") or _ascii_digit(ch):
+            start, end = self._scan_number()
+            return _credit_from_span(self.data, start, end, max_reported=self.max_reported)
         raise ValueError("value")
 
     def _skip_value(self) -> None:
-        ch = self._peek()
-        if ch == '"':
-            self._skip_string()
-            return
-        if ch in "{[":
+        if self._peek() in (ord("{"), ord("[")):
             self._skip_container()
             return
-        if ch == "t":
-            self._consume("true")
+        self._skip_scalar()
+
+    def _skip_scalar(self) -> None:
+        ch = self._peek()
+        if ch == ord('"'):
+            self._skip_string()
             return
-        if ch == "f":
-            self._consume("false")
+        if ch == ord("t"):
+            self._consume(b"true")
             return
-        if ch == "n":
-            self._consume("null")
+        if ch == ord("f"):
+            self._consume(b"false")
             return
-        if ch == "-" or ch.isdigit():
+        if ch == ord("n"):
+            self._consume(b"null")
+            return
+        if ch == ord("-") or _ascii_digit(ch):
             self._scan_number()
             return
         raise ValueError("value")
 
+    def _read_interesting_key(self) -> str | None:
+        """A short object key, or None when it cannot name a credit or ``data``.
+
+        The span is validated either way. Only a span short enough to be
+        ``credits_used`` or ``data`` is compared, and only an escaped span is
+        decoded. Longer keys cannot match and are not copied.
+        """
+        if self._peek() != ord('"'):
+            raise ValueError("key")
+        start = self.i
+        self._skip_string()
+        raw_len = self.i - start - 2
+        if raw_len > _MAX_INTERESTING_KEY_RAW:
+            return None
+        content = start + 1
+        content_end = self.i - 1
+        data = self.data
+        escaped = False
+        for index in range(content, content_end):
+            if data[index] == ord("\\"):
+                escaped = True
+                break
+        if escaped:
+            self.i = start
+            return self._decode_string()
+        if raw_len == len(_DATA_KEY_BYTES) and self._match_at(content, _DATA_KEY_BYTES):
+            return "data"
+        for raw, name in _CREDIT_KEY_BYTES:
+            if raw_len == len(raw) and self._match_at(content, raw):
+                return name
+        return None
+
+    def _match_at(self, start: int, literal: bytes) -> bool:
+        end = start + len(literal)
+        if end > self.n:
+            return False
+        data = self.data
+        for offset, expected in enumerate(literal):
+            if data[start + offset] != expected:
+                return False
+        return True
+
     def _skip_container(self) -> None:
-        text = self.text
-        i = self.i
-        n = self.n
-        if i >= n or text[i] not in "{[":
+        """Validate one array or object without building it.
+
+        Closers and phases live in two bytearrays, so a deep body does not
+        keep a Python object per nesting level. Keys inside the container are
+        validated by ``_skip_string`` and are not decoded. The grammar rejects
+        trailing commas, mismatched closers, and bare words.
+        """
+        opener = self._peek()
+        if opener not in (ord("{"), ord("[")):
             raise ValueError("container")
-        i += 1
-        depth = 1
-        in_string = False
-        escape = False
-        while i < n and depth:
-            ch = text[i]
-            i += 1
-            if in_string:
-                if escape:
-                    escape = False
-                elif ch == "\\":
-                    escape = True
-                elif ch == '"':
-                    in_string = False
+        self.i += 1
+        closers = bytearray()
+        phases = bytearray()
+        if opener == ord("{"):
+            closers.append(_CLOSE_OBJECT)
+            phases.append(_PHASE_KEY)
+        else:
+            closers.append(_CLOSE_ARRAY)
+            phases.append(_PHASE_VALUE)
+        while closers:
+            end = closers[-1]
+            phase = phases[-1]
+            if phase == _PHASE_KEY:
+                ch = self._peek()
+                if _is_closer(ch, end):
+                    self.i += 1
+                    _pop_container(closers, phases)
+                    continue
+                if ch != ord('"'):
+                    raise ValueError("key")
+                self._skip_string()
+                phases[-1] = _PHASE_COLON
                 continue
-            if ch == '"':
-                in_string = True
-            elif ch in "{[":
-                depth += 1
-            elif ch in "}]":
-                depth -= 1
-        if depth != 0:
+            if phase == _PHASE_COLON:
+                if self._peek() != ord(":"):
+                    raise ValueError("colon")
+                self.i += 1
+                phases[-1] = _PHASE_VALUE
+                continue
+            if phase == _PHASE_VALUE:
+                ch = self._peek()
+                if end == _CLOSE_ARRAY and ch == ord("]"):
+                    self.i += 1
+                    _pop_container(closers, phases)
+                    continue
+                if ch == ord("{"):
+                    self.i += 1
+                    closers.append(_CLOSE_OBJECT)
+                    phases.append(_PHASE_KEY)
+                    continue
+                if ch == ord("["):
+                    self.i += 1
+                    closers.append(_CLOSE_ARRAY)
+                    phases.append(_PHASE_VALUE)
+                    continue
+                self._skip_scalar()
+                phases[-1] = _PHASE_COMMA
+                continue
+            ch = self._peek()
+            if ch == ord(","):
+                self.i += 1
+                if _is_closer(self._peek(), end):
+                    raise ValueError("comma")
+                phases[-1] = _PHASE_KEY if end == _CLOSE_OBJECT else _PHASE_VALUE
+                continue
+            if _is_closer(ch, end):
+                self.i += 1
+                _pop_container(closers, phases)
+                continue
             raise ValueError("container")
-        self.i = i
 
     def _skip_string(self) -> None:
-        text = self.text
+        data = self.data
         n = self.n
         i = self.i
-        if i >= n or text[i] != '"':
+        quote = ord('"')
+        if i >= n or data[i] != quote:
             raise ValueError("string")
         i += 1
         while i < n:
-            ch = text[i]
-            if ch == '"':
+            b = data[i]
+            if b == quote:
                 self.i = i + 1
                 return
-            if ch == "\\":
+            if b == ord("\\"):
                 if i + 1 >= n:
                     raise ValueError("string")
-                esc = text[i + 1]
-                if esc == "u":
-                    hexdigits = text[i + 2 : i + 6]
-                    if len(hexdigits) != 4 or any(item not in "0123456789abcdefABCDEF" for item in hexdigits):
+                esc = data[i + 1]
+                if esc == ord("u"):
+                    if not _hex4_ready(data, i + 2, n):
                         raise ValueError("escape")
                     i += 6
                     continue
@@ -1014,44 +1363,52 @@ class _UsageScan:
                     raise ValueError("escape")
                 i += 2
                 continue
-            if ord(ch) < 0x20:
+            if b < 0x20:
                 raise ValueError("string")
-            i += 1
+            if b < 0x80:
+                i += 1
+                continue
+            _cp, i = _utf8_cp(data, i, n)
         raise ValueError("string")
 
     def _decode_string(self) -> str:
-        if self._peek() != '"':
+        if self._peek() != ord('"'):
             raise ValueError("string")
         self.i += 1
         parts: list[str] = []
-        text = self.text
+        data = self.data
         n = self.n
         while self.i < n:
-            ch = text[self.i]
+            b = data[self.i]
             self.i += 1
-            if ch == '"':
+            if b == ord('"'):
                 return "".join(parts)
-            if ch == "\\":
+            if b == ord("\\"):
                 if self.i >= n:
                     raise ValueError("escape")
-                esc = text[self.i]
+                esc = data[self.i]
                 self.i += 1
                 mapped = _STRING_ESCAPES.get(esc)
                 if mapped is not None:
                     parts.append(mapped)
                     continue
-                if esc != "u":
+                if esc != ord("u"):
                     raise ValueError("escape")
                 parts.append(self._unicode_escape())
                 continue
-            if ord(ch) < 0x20:
+            if b < 0x20:
                 raise ValueError("string")
-            parts.append(ch)
+            if b < 0x80:
+                parts.append(chr(b))
+                continue
+            self.i -= 1
+            cp, self.i = _utf8_cp(data, self.i, n)
+            parts.append(chr(cp))
         raise ValueError("string")
 
     def _unicode_escape(self) -> str:
         code = self._hex4()
-        if 0xD800 <= code <= 0xDBFF and self.text.startswith("\\u", self.i):
+        if 0xD800 <= code <= 0xDBFF and self._match_at(self.i, b"\\u"):
             mark = self.i
             self.i += 2
             try:
@@ -1066,83 +1423,85 @@ class _UsageScan:
         return chr(code)
 
     def _hex4(self) -> int:
-        raw = self.text[self.i : self.i + 4]
-        if len(raw) != 4 or any(ch not in "0123456789abcdefABCDEF" for ch in raw):
+        data = self.data
+        i = self.i
+        if i + 4 > self.n:
             raise ValueError("escape")
-        self.i += 4
-        return int(raw, 16)
+        value = 0
+        for _ in range(4):
+            b = data[i]
+            if 48 <= b <= 57:
+                digit = b - 48
+            elif 65 <= b <= 70:
+                digit = b - 55
+            elif 97 <= b <= 102:
+                digit = b - 87
+            else:
+                raise ValueError("escape")
+            value = (value << 4) | digit
+            i += 1
+        self.i = i
+        return value
 
-    def _scan_number(self) -> str:
-        text = self.text
+    def _scan_number(self) -> tuple[int, int]:
+        data = self.data
         n = self.n
         i = self.i
         start = i
-        if i < n and text[i] == "-":
+        if i < n and data[i] == ord("-"):
             i += 1
-        if i >= n or not text[i].isdigit():
+        if i >= n or not _ascii_digit(data[i]):
             raise ValueError("number")
-        if text[i] == "0":
+        if data[i] == ord("0"):
             i += 1
         else:
-            while i < n and text[i].isdigit():
+            while i < n and _ascii_digit(data[i]):
                 i += 1
-        if i < n and text[i] == ".":
+        if i < n and data[i] == ord("."):
             i += 1
             frac = i
-            while i < n and text[i].isdigit():
+            while i < n and _ascii_digit(data[i]):
                 i += 1
             if i == frac:
                 raise ValueError("number")
-        if i < n and text[i] in "eE":
+        if i < n and data[i] in (ord("e"), ord("E")):
             i += 1
-            if i < n and text[i] in "+-":
+            if i < n and data[i] in (ord("+"), ord("-")):
                 i += 1
             exp = i
-            while i < n and text[i].isdigit():
+            while i < n and _ascii_digit(data[i]):
                 i += 1
             if i == exp:
                 raise ValueError("number")
         if i == start:
             raise ValueError("number")
         self.i = i
-        return text[start:i]
+        return start, i
 
-    def _consume(self, literal: str) -> None:
+    def _consume(self, literal: bytes) -> None:
         self._skip_ws()
         end = self.i + len(literal)
-        if self.text[self.i : end] != literal:
+        if end > self.n or not self._match_at(self.i, literal):
             raise ValueError("literal")
         if end < self.n:
-            nxt = self.text[end]
-            if nxt.isalnum() or nxt == "_":
+            nxt = self.data[end]
+            if _ascii_alnum(nxt) or nxt == ord("_"):
                 raise ValueError("literal")
         self.i = end
 
     def _skip_ws(self) -> None:
-        text = self.text
+        data = self.data
         n = self.n
         i = self.i
-        while i < n and text[i] in " \t\r\n":
+        while i < n and data[i] in _JSON_WS:
             i += 1
         self.i = i
 
-    def _peek(self) -> str:
+    def _peek(self) -> int:
         self._skip_ws()
         if self.i >= self.n:
             raise ValueError("truncated")
-        return self.text[self.i]
-
-
-def _as_credit_int(raw: object) -> int | None:
-    if isinstance(raw, bool) or raw is None:
-        return None
-    if isinstance(raw, int):
-        if raw < 0 or raw.bit_length() > 40:
-            return None if raw < 0 else raw
-        return raw
-    if isinstance(raw, float) and math.isfinite(raw) and raw >= 0:
-        return math.ceil(raw)
-    return None
+        return self.data[self.i]
 
 
 def _log_usage_unreadable() -> None:
@@ -1152,24 +1511,390 @@ def _log_usage_unreadable() -> None:
 def _reported_credits(body: bytes, *, max_reported: int) -> int | None:
     """Usage figure, or None when the body has no billable usage field.
 
-    A body that is not one JSON object is logged with a fixed reason and billed
-    at the reserved amount by the caller. Scraped content is not parsed.
+    The body is scanned as UTF-8 bytes. It is not decoded to ``str``, and a
+    usage number is not copied whole. A body that is not one JSON object, or
+    whose skipped values are not valid JSON, is logged with a fixed reason.
+    The caller then keeps the reserved amount. A positive usage number rounds
+    up and is clamped to ``max_reported``. Scraped content is not built into
+    objects.
     """
     try:
-        text = body.decode("utf-8")
-    except UnicodeError:
-        _log_usage_unreadable()
-        return None
-    try:
-        number = _UsageScan(text).credit()
+        number = _UsageScan(body, max_reported=max_reported).credit()
     except (ValueError, RecursionError, TypeError, OverflowError):
         _log_usage_unreadable()
         return None
     if number is None:
         return None
-    if number.bit_length() > 40 or number > max_reported:
+    if number > max_reported:
         return max_reported
     return number
+
+
+@dataclass(frozen=True)
+class _PendingBill:
+    """Unwritten bill for one reservation.
+
+    ``reported is None`` means the later retry bills the reserved credit.
+    A number is the effective bill captured with the cap then in force.
+    Admission, immediate retries, and reconcile replay use that stored number,
+    so a later lower cap does not reduce it. ``reserved_credits`` is already
+    in monthly usage. Admission adds only the positive difference for
+    ``month_key``.
+
+    A process restart during an unresolved settlement leaves the row
+    ``reserved`` at its reserved credit. That is conservative: no credit leak,
+    and only the delta above the reserved credit stays unbilled.
+    """
+
+    reported: int | None
+    reserved_credits: int
+    month_key: str
+
+
+# Lock order, never inverted:
+# 1. per-database reconcile lock (the reconcile pass only; admission does not take it)
+# 2. _pending_lock
+# 3. SQLite connection and BEGIN IMMEDIATE
+#
+# Admission and each immediate settlement attempt share one deadline: the
+# configured SQLite timeout. The pending lock is acquired with the time left,
+# then SQLite waits only for what remains. Admission that misses the deadline
+# returns 503 and does not reserve. A settlement that misses it leaves the
+# pending entry for reconcile.
+#
+# The pending lock stays held across that SQLite call. Settlement therefore
+# cannot commit and drop an entry between the owed read and reserve_usage, and
+# the entry is removed in the same critical section as the commit. The hold
+# cannot outlast the deadline. The lock is not held across upstream HTTP or
+# retry sleeps. Reconciliation acquires (2) with the time left in its own
+# budget; if that wait would pass the deadline, the pass ends.
+_pending_lock = threading.Lock()
+_pending_reconcile: dict[tuple[str, int], _PendingBill] = {}
+# One captured amount per database and month whose total cannot fit in a
+# SQLite integer. Retries do not add rows. Admission for that month fails
+# closed. Other months do not count the amount, and it is not a pending retry.
+_blocked_months: dict[tuple[str, str], int] = {}
+_reconcile_guard = threading.Lock()
+_reconcile_locks: dict[str, threading.Lock] = {}
+
+
+def _db_key(db_path: Path) -> str:
+    return str(db_path.resolve())
+
+
+def _reset_pending_reconcile() -> None:
+    with _pending_lock:
+        _pending_reconcile.clear()
+        _blocked_months.clear()
+    with _reconcile_guard:
+        _reconcile_locks.clear()
+
+
+def _pending_count_unlocked(db_path: Path) -> int:
+    """Pending retries for this database. Caller holds the lock. Blocked months are not included."""
+    wanted = _db_key(db_path)
+    return sum(1 for stored, _reservation_id in _pending_reconcile if stored == wanted)
+
+
+def _pending_count(db_path: Path) -> int:
+    with _pending_lock:
+        return _pending_count_unlocked(db_path)
+
+
+def _pending_owed_unlocked(db_path: Path, month_key: str) -> int:
+    """Sum of known increases for this database and month. Caller holds the lock.
+
+    A missing report owes nothing: the reserved credit is already in the ledger.
+    ``reported`` is the effective bill from capture time, so a later lower cap
+    is not applied. ``owed = max(0, reported - reserved_credits)``. A month
+    blocked for overflow is not included; admission refuses that month itself.
+    """
+    wanted = _db_key(db_path)
+    total = 0
+    for (stored, _reservation_id), entry in _pending_reconcile.items():
+        if stored != wanted or entry.month_key != month_key or entry.reported is None:
+            continue
+        increase = entry.reported - entry.reserved_credits
+        if increase > 0:
+            total += increase
+    return total
+
+
+def _month_blocked_unlocked(db_path: Path, month_key: str) -> bool:
+    """True when this month's bill cannot be stored. Caller holds the lock."""
+    return (_db_key(db_path), month_key) in _blocked_months
+
+
+def _block_month_unlocked(db_path: Path, month_key: str, amount: int) -> None:
+    """Remember one unrepresentable month. Caller holds the lock.
+
+    One entry per database and month, keeping the larger captured amount.
+    The map does not grow when the same month overflows again.
+    """
+    key = (_db_key(db_path), month_key)
+    current = _blocked_months.get(key)
+    if current is None or amount > current:
+        _blocked_months[key] = amount
+
+
+def _forget_pending(reservation_id: int, db_path: Path) -> None:
+    with _pending_lock:
+        _pending_reconcile.pop((_db_key(db_path), reservation_id), None)
+
+
+def _remember_pending(
+    reservation_id: int,
+    reported: int | None,
+    db_path: Path,
+    *,
+    reserved_credits: int,
+    month_key: str,
+) -> None:
+    """Remember a bill that could not be written. Always inserts.
+
+    The pending cap gates admission in ``proxy_request``. It does not drop an
+    entry here, so requests already in flight can sit above the cap.
+    ``_bill_success`` inserts before the first settlement attempt.
+
+    A process restart in the middle of an unresolved settlement leaves the row
+    ``reserved`` at its reserved credit. That is conservative: there is no
+    credit leak, and only the delta above the reserved credit is unbilled.
+    ``reported is None`` means the later retry bills that reserved credit.
+    """
+    with _pending_lock:
+        _pending_reconcile[(_db_key(db_path), reservation_id)] = _PendingBill(
+            reported=reported,
+            reserved_credits=reserved_credits,
+            month_key=month_key,
+        )
+
+
+def _reconcile_lock(db_key: str) -> threading.Lock:
+    with _reconcile_guard:
+        lock = _reconcile_locks.get(db_key)
+        if lock is None:
+            lock = threading.Lock()
+            _reconcile_locks[db_key] = lock
+        return lock
+
+
+def _sleep_retry(sleep: Callable[[float], None], retry_ms: int) -> None:
+    try:
+        sleep(retry_ms / 1000.0)
+    except Exception:
+        logger.warning("firecrawl credit reconcile reason=settle_retry_sleep")
+
+
+def _settle_locked(
+    reservation_id: int,
+    *,
+    reported: int | None,
+    max_reported: int,
+    db_path: Path,
+    lock_wait_s: float | None = None,
+    rotate_on_failure: bool = False,
+    pending_retry: bool = False,
+    lock_timeout_s: float | None = None,
+    budget_deadline: float | None = None,
+    clock: Callable[[], float] | None = None,
+) -> SettleOutcome | None:
+    """Settle one row and drop it under the pending lock when the write is done.
+
+    Caller must not hold ``_pending_lock``. ``None`` means the pending lock was
+    not acquired before ``lock_timeout_s``; the reconcile pass ends and the row
+    is not rotated. On failure, a reconcile attempt moves the entry to the back
+    of the map, including when settle raises. Removal runs in ``finally`` so a
+    success is dropped even if a later step raises.
+    """
+    key = (_db_key(db_path), reservation_id)
+    if lock_timeout_s is None:
+        _pending_lock.acquire()
+    else:
+        timeout = 0.0 if lock_timeout_s < 0 else lock_timeout_s
+        if not _pending_lock.acquire(timeout=timeout):
+            return None
+    outcome = SettleOutcome.FAILED
+    try:
+        if budget_deadline is not None:
+            sample = time.monotonic() if clock is None else clock()
+            left = budget_deadline - sample
+            lock_wait_s = 0.0 if left < 0 else left
+        if rotate_on_failure:
+            current = _pending_reconcile.get(key)
+            if current is None:
+                outcome = SettleOutcome.NOT_RESERVED
+                return outcome
+            reported = current.reported
+        # ``reported`` is the effective bill from capture time. A later lower
+        # cap must not reduce a charge already queued for retry.
+        bill_cap = max_reported
+        if reported is not None and reported > bill_cap:
+            bill_cap = reported
+        try:
+            outcome = settle_reservation_outcome(
+                reservation_id,
+                reported=reported,
+                max_reported=bill_cap,
+                db_path=db_path,
+                lock_wait_s=lock_wait_s,
+            )
+        except Exception:
+            if pending_retry:
+                logger.warning("firecrawl credit reconcile reason=settle_pending_retry_failed")
+            else:
+                logger.warning("firecrawl credit reconcile reason=settle_failed")
+            outcome = SettleOutcome.FAILED
+        return outcome
+    finally:
+        try:
+            if outcome is SettleOutcome.OVERFLOW:
+                current = _pending_reconcile.get(key)
+                if current is not None:
+                    amount = current.reserved_credits if current.reported is None else current.reported
+                    _block_month_unlocked(db_path, current.month_key, amount)
+                _pending_reconcile.pop(key, None)
+            elif outcome is not SettleOutcome.FAILED:
+                _pending_reconcile.pop(key, None)
+            elif rotate_on_failure:
+                moved = _pending_reconcile.pop(key, None)
+                if moved is not None:
+                    _pending_reconcile[key] = moved
+        finally:
+            _pending_lock.release()
+
+
+def _settle_with_retries(
+    reservation_id: int,
+    *,
+    reported: int | None,
+    max_reported: int,
+    db_path: Path,
+    attempts: int,
+    retry_ms: int,
+    sleep: Callable[[float], None],
+) -> SettleOutcome:
+    """Retry one bill. Each attempt has one SQLite-timeout deadline.
+
+    The pending-lock wait and the SQLite wait both come out of that deadline.
+    A miss leaves the pending entry in place. ``OVERFLOW`` is not retried.
+    """
+    last = SettleOutcome.FAILED
+    tries = attempts if attempts > 0 else 1
+    for attempt in range(tries):
+        seconds, reason = sqlite_timeout_s()
+        if reason is not None:
+            last = SettleOutcome.FAILED
+        else:
+            deadline = time.monotonic() + float(seconds)
+            remaining = deadline - time.monotonic()
+            if remaining < 0:
+                remaining = 0.0
+            result = _settle_locked(
+                reservation_id,
+                reported=reported,
+                max_reported=max_reported,
+                db_path=db_path,
+                lock_timeout_s=remaining,
+                budget_deadline=deadline,
+            )
+            if result is None or result is SettleOutcome.FAILED:
+                last = SettleOutcome.FAILED
+            else:
+                return result
+        if attempt + 1 < tries:
+            _sleep_retry(sleep, retry_ms)
+    return last
+
+
+def _finalize_reserved(
+    reservation_id: int,
+    *,
+    db_path: Path,
+    attempts: int,
+    retry_ms: int,
+    sleep: Callable[[float], None],
+) -> bool:
+    tries = attempts if attempts > 0 else 1
+    for attempt in range(tries):
+        try:
+            if finalize_reservation(reservation_id, db_path=db_path):
+                return True
+        except Exception:
+            logger.warning("firecrawl credit reconcile reason=finalize_failed")
+        if attempt + 1 < tries:
+            _sleep_retry(sleep, retry_ms)
+    return False
+
+
+def _retry_pending_settlements(
+    *,
+    db_path: Path,
+    max_reported: int,
+    batch: int,
+    budget_ms: int,
+    clock: Callable[[], float] | None = None,
+) -> None:
+    """Retry unsettled rows for one database. Never sleeps and never raises.
+
+    One pass runs at a time per database; a second caller skips. Each attempted
+    entry is tried once. A failure, including an exception, moves that entry
+    to the back of this database's order, so a stuck head cannot skip later
+    rows. When the time budget allows a full batch, every pending entry is
+    attempted within ``ceil(n / batch)`` passes. The pass stops after
+    ``batch`` entries or when ``budget_ms`` has elapsed. Waiting for the
+    pending lock counts against that budget. If the lock is not acquired in
+    time, the pass ends and that row is not rotated. After the lock is held,
+    the SQLite wait is the budget still left. ``reported is None`` settles at
+    the reserved credit.
+    """
+    try:
+        db_key = _db_key(db_path)
+        lock = _reconcile_lock(db_key)
+        if not lock.acquire(blocking=False):
+            return
+        try:
+            now = time.monotonic if clock is None else clock
+            started = now()
+            deadline = started + (budget_ms / 1000.0)
+            remaining = deadline - started
+            if remaining < 0:
+                remaining = 0.0
+            if not _pending_lock.acquire(timeout=remaining):
+                return
+            try:
+                pending_ids = [
+                    reservation_id for (stored, reservation_id) in _pending_reconcile if stored == db_key
+                ]
+            finally:
+                _pending_lock.release()
+            attempted = 0
+            for reservation_id in pending_ids:
+                if attempted >= batch:
+                    break
+                current = now()
+                if current >= deadline:
+                    break
+                remaining = deadline - current
+                if remaining < 0:
+                    remaining = 0.0
+                result = _settle_locked(
+                    reservation_id,
+                    reported=None,
+                    max_reported=max_reported,
+                    db_path=db_path,
+                    rotate_on_failure=True,
+                    pending_retry=True,
+                    lock_timeout_s=remaining,
+                    budget_deadline=deadline,
+                    clock=now,
+                )
+                if result is None:
+                    break
+                attempted += 1
+        finally:
+            lock.release()
+    except Exception:
+        logger.warning("firecrawl credit reconcile reason=settle_pending_retry_failed")
 
 
 def _bill_success(
@@ -1178,24 +1903,72 @@ def _bill_success(
     reported: int | None,
     max_reported: int,
     db_path: Path,
+    attempts: int,
+    retry_ms: int,
+    sleep: Callable[[float], None],
+    reserved_credits: int,
+    month_key: str,
 ) -> None:
-    """Mark a successful upstream call billed. Never leaves the row ``reserved``."""
+    """Bill a successful upstream call.
+
+    The known charge is registered under the pending lock before the first
+    settlement attempt, so admission counts it during retry backoff. The stored
+    figure is the effective bill at capture: ``reported`` clamped to the
+    ``max_reported`` then in force. Admission and later retries use that stored
+    figure, so a lower cap in the same process does not reduce it. A missing
+    report is stored with nothing owed. The pending cap is an admission gate
+    only; this insert may sit above it.
+
+    A transient settle failure is retried with the same reported amount. When
+    that amount is missing, the reserved credit is the bill. When the bill
+    still cannot be written, including when both settle and finalize fail, the
+    row stays ``reserved`` and the entry stays for a later request. An already
+    billed or void row is left unchanged. A successful settle drops the entry
+    under the same lock as the commit, and again in ``finally`` if a later
+    step raises.
+
+    A process restart in the middle of an unresolved settlement leaves the row
+    ``reserved`` at its reserved credit. That is conservative: there is no
+    credit leak, and only the delta above the reserved credit is unbilled.
+    """
+    effective = reported
+    if effective is not None and effective > max_reported:
+        effective = max_reported
+    _remember_pending(
+        reservation_id,
+        effective,
+        db_path,
+        reserved_credits=reserved_credits,
+        month_key=month_key,
+    )
+    outcome = SettleOutcome.FAILED
     try:
-        settled = settle_reservation(
+        outcome = _settle_with_retries(
             reservation_id,
-            reported=reported,
+            reported=effective,
             max_reported=max_reported,
             db_path=db_path,
+            attempts=attempts,
+            retry_ms=retry_ms,
+            sleep=sleep,
         )
+        if outcome is not SettleOutcome.FAILED:
+            return
+        if reported is None and _finalize_reserved(
+            reservation_id,
+            db_path=db_path,
+            attempts=attempts,
+            retry_ms=retry_ms,
+            sleep=sleep,
+        ):
+            outcome = SettleOutcome.SETTLED
+            return
+        logger.warning("firecrawl credit reconcile reason=settle_unresolved")
     except Exception:
-        _log_usage_unreadable()
-        settled = False
-    if settled:
-        return
-    try:
-        finalize_reservation(reservation_id, db_path=db_path)
-    except Exception:
-        _log_usage_unreadable()
+        logger.warning("firecrawl credit reconcile reason=settle_failed")
+    finally:
+        if outcome is not SettleOutcome.FAILED:
+            _forget_pending(reservation_id, db_path)
 
 
 def proxy_request(
@@ -1206,6 +1979,7 @@ def proxy_request(
     body: bytes,
     client: httpx.Client | None = None,
     now_ms: int | None = None,
+    sleep: Callable[[float], None] | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     """Handle one proxy request. ``client`` is required for tests; main builds one."""
     if method == "GET" and urlsplit(target).path == "/healthz" and not urlsplit(target).query:
@@ -1234,6 +2008,14 @@ def proxy_request(
     rates = load_cost_rates()
     if rates.error is not None:
         return _json_body(403, {"ok": False, "error": "settings_blocked", "reason": rates.error})
+    sleeper = time.sleep if sleep is None else sleep
+    path = usage_db_path()
+    _retry_pending_settlements(
+        db_path=path,
+        max_reported=rates.max_reported,
+        batch=limits.settle_reconcile_batch,
+        budget_ms=limits.settle_reconcile_budget_ms,
+    )
     run_key, run_error = _run_key_from_headers(headers)
     if run_error is not None:
         return _json_body(400, {"ok": False, "error": run_error})
@@ -1253,11 +2035,52 @@ def proxy_request(
     pool = hermes_key_pool()
     if not pool:
         return _json_body(503, {"ok": False, "error": "no_upstream_key"})
-    path = usage_db_path()
     available = keys_not_cooling(pool, db_path=path, now_ms=stamp)
     if not available:
         return _json_body(429, {"ok": False, "error": "keys_exhausted"})
-    reserved = reserve_usage(run_key, credits=credits, db_path=path, now_ms=stamp)
+    try:
+        month = usage_month_key(stamp)
+    except (OverflowError, OSError, ValueError):
+        month = None
+    # One deadline for this admission's pending-lock waits, including the
+    # backlog read, and for the SQLite wait. See the note on _pending_lock.
+    deadline = time.monotonic() + float(_lock_s)
+    remaining = deadline - time.monotonic()
+    if remaining < 0:
+        remaining = 0.0
+    if not _pending_lock.acquire(timeout=remaining):
+        return _json_body(503, {"ok": False, "error": "settle_busy"})
+    blocked_month = False
+    admission_busy = False
+    backlog_full = False
+    reserved: dict[str, Any] = {"ok": False, "reason": "write_failed"}
+    try:
+        if _pending_count_unlocked(path) >= limits.settle_pending_max:
+            backlog_full = True
+        elif month is not None and _month_blocked_unlocked(path, month):
+            blocked_month = True
+        else:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                admission_busy = True
+            else:
+                owed = 0 if month is None else _pending_owed_unlocked(path, month)
+                reserved = reserve_usage(
+                    run_key,
+                    credits=credits,
+                    db_path=path,
+                    now_ms=stamp,
+                    pending_owed=owed,
+                    lock_wait_s=left,
+                )
+    finally:
+        _pending_lock.release()
+    if backlog_full:
+        return _json_body(503, {"ok": False, "error": "settle_backlog_full"})
+    if blocked_month:
+        return _json_body(402, {"ok": False, "error": "credit_cap", "reason": "monthly_cap"})
+    if admission_busy:
+        return _json_body(503, {"ok": False, "error": "settle_busy"})
     if not reserved.get("ok"):
         reason = str(reserved.get("reason") or "credit_cap")
         if reason == "run_cap":
@@ -1270,7 +2093,15 @@ def proxy_request(
             status = 402
         return _json_body(status, {"ok": False, "error": "credit_cap", "reason": reason})
     reservation_id = reserved.get("reservation_id")
-    if not isinstance(reservation_id, int):
+    reserved_credits = reserved.get("credits")
+    reserved_month = reserved.get("month")
+    if (
+        not isinstance(reservation_id, int)
+        or not isinstance(reserved_credits, int)
+        or not isinstance(reserved_month, str)
+    ):
+        if isinstance(reservation_id, int):
+            void_reservation(reservation_id, db_path=path)
         return _json_body(503, {"ok": False, "error": "write_failed"})
     http = client or httpx.Client(trust_env=False, follow_redirects=False)
     owns_client = client is None
@@ -1300,6 +2131,11 @@ def proxy_request(
                         reported=None,
                         max_reported=rates.max_reported,
                         db_path=path,
+                        attempts=limits.settle_attempts,
+                        retry_ms=limits.settle_retry_ms,
+                        sleep=sleeper,
+                        reserved_credits=reserved_credits,
+                        month_key=reserved_month,
                     )
                 else:
                     void_reservation(reservation_id, db_path=path)
@@ -1331,6 +2167,11 @@ def proxy_request(
                     reported=reported,
                     max_reported=rates.max_reported,
                     db_path=path,
+                    attempts=limits.settle_attempts,
+                    retry_ms=limits.settle_retry_ms,
+                    sleep=sleeper,
+                    reserved_credits=reserved_credits,
+                    month_key=reserved_month,
                 )
                 try:
                     delivered = _scrub(outcome.body, secrets_to_hide)
