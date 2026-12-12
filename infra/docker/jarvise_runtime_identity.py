@@ -23,11 +23,14 @@ need runtime stored there.
 (``session_ingress``). ``session_usage`` writes ``session_usage``, not
 ``usage``. ``run_turn_prepare`` writes ``result`` for a stopped claim and does
 not replace ``usage``. ``prepare_result`` then compacts the transcript.
-``session_rules`` is not in the pinned gateway tree, so compaction that drops
-a served ``usage["runtime"]`` is put back by ``restore_persisted_runtime``.
-``snapshot_served_runtime`` deep-copies that runtime, including ``requested``,
-before compaction so an in-place edit cannot erase it. A blank or missing
-prior pair is not invented.
+``settle_with_retry`` calls that prepare again with the same captured object.
+``isolate_usage_for_compaction`` gives compaction a shallow copy of the result
+whose usage, including ``runtime``, is a deep copy, so the capture is not
+mutated. ``session_rules`` is not in the pinned gateway tree, so a served
+``usage["runtime"]`` that compaction drops from the copy is put back by
+``restore_persisted_runtime``. ``snapshot_served_runtime`` deep-copies that
+runtime, including ``requested``, before compaction. A blank or missing prior
+pair is not invented.
 
 Restart: the in-memory run record is gone. The poll runtime is the persisted
 ``usage["runtime"]`` only when that dict already has nonblank string
@@ -177,13 +180,32 @@ def select_durable_runtime(retained: Any, usage: Any, sanitize: Any) -> dict[str
         return None
 
 
-def snapshot_served_runtime(usage: Any) -> Any:
-    """Copy usage so later in-place compaction cannot erase a served runtime.
+def isolate_usage_for_compaction(result: Any) -> Any:
+    """Return a result compaction may edit without touching the capture.
 
-    When ``usage["runtime"]`` has nonblank string provider and model, the
-    result is a shallow copy of usage whose runtime, including ``requested``,
-    is a deep copy. Otherwise ``usage`` is returned unchanged. A non-mapping
-    is returned as given.
+    Settlement retries ``prepare_result`` with the same object
+    (``settle_with_retry``). The returned mapping is a shallow copy whose
+    ``usage``, including ``runtime``, is a deep copy. A non-dict result, or
+    a result whose usage is not a dict, is returned unchanged.
+    """
+    if not isinstance(result, dict):
+        return result
+    usage = result.get("usage")
+    if not isinstance(usage, dict):
+        return result
+    cloned = dict(result)
+    cloned["usage"] = copy.deepcopy(usage)
+    return cloned
+
+
+def snapshot_served_runtime(usage: Any) -> Any:
+    """Copy a served runtime so this attempt's compaction cannot erase it.
+
+    Pass the isolated usage, not the captured one. The capture stays intact
+    only when compaction never sees it. When ``usage["runtime"]`` has
+    nonblank string provider and model, the result is a shallow copy of
+    usage whose runtime, including ``requested``, is a deep copy. Otherwise
+    ``usage`` is returned unchanged. A non-mapping is returned as given.
     """
     if not isinstance(usage, dict):
         return usage

@@ -643,13 +643,81 @@ def test_inplace_compaction_restores_snapshotted_runtime(helper: Any, patchmod: 
         finally:
             sys.modules.pop("session_rules.results", None)
             sys.modules.pop("session_rules", None)
-    assert seen["usage"] is payload["usage"]
+    assert seen["usage"] is not payload["usage"]
+    assert payload["usage"]["runtime"] is runtime
+    assert runtime["requested"]["model"] == "other/model"
     restored = prepared[1]["usage"]["runtime"]
     assert restored["provider"] == SERVED_PROVIDER
     assert restored["model"] == SERVED_MODEL
     assert restored["requested"] == {"provider": "other", "model": "other/model"}
     assert prepared[1]["usage"]["input_tokens"] == 3
     assert restored is not runtime
+
+
+def test_retry_prepare_keeps_runtime_when_compaction_deletes_in_place(patchmod: Any) -> None:
+    """The same capture is prepared twice. Compaction must not strip its runtime.
+
+    ``settle_with_retry`` calls ``prepare_result`` again with the captured
+    object. A compactor that deletes ``runtime`` in place and returns a
+    detached usage must not make the second attempt lose the served pair.
+    """
+    runtime = {
+        "provider": SERVED_PROVIDER,
+        "model": SERVED_MODEL,
+        "route_source": "raw_request",
+        "requested": {"provider": "other", "model": "other/model"},
+    }
+    payload = {
+        "result": {"final_response": "ok", "messages": []},
+        "usage": {**_usage(), "runtime": runtime},
+    }
+    usage = payload["usage"]
+    source = "def prepare(row, result):\n    outcome = 'completed'\n" + patchmod.RESULTS_NEW
+    namespace: dict[str, Any] = {"_redacted": lambda value: value}
+    seen: list[dict[str, Any]] = []
+    with _gateway_modules(_load(HELPER_PATH, "jarvise_runtime_identity_retry")):
+
+        def compact_result(result: dict[str, Any], user_message: Any = None) -> dict[str, Any]:
+            live = result["usage"]
+            seen.append(live)
+            current = live.get("runtime")
+            if isinstance(current, dict):
+                requested = current.get("requested")
+                if isinstance(requested, dict):
+                    requested["model"] = "mutated-by-compact"
+                live.pop("runtime", None)
+            return {"result": result.get("result"), "usage": dict(live)}
+
+        sys.modules["session_rules"] = types.ModuleType("session_rules")
+        sys.modules["session_rules.results"] = types.ModuleType("session_rules.results")
+        sys.modules["session_rules.results"].compact_result = compact_result
+        try:
+            exec(source, namespace)  # noqa: S102
+            first = namespace["prepare"]({"payload": {"text": "hi"}}, payload)
+            second = namespace["prepare"]({"payload": {"text": "hi"}}, payload)
+        finally:
+            sys.modules.pop("session_rules.results", None)
+            sys.modules.pop("session_rules", None)
+    assert payload["usage"] is usage
+    assert usage["runtime"] is runtime
+    assert runtime == {
+        "provider": SERVED_PROVIDER,
+        "model": SERVED_MODEL,
+        "route_source": "raw_request",
+        "requested": {"provider": "other", "model": "other/model"},
+    }
+    assert len(seen) == 2
+    assert seen[0] is not usage
+    assert seen[1] is not usage
+    assert seen[0] is not seen[1]
+    for prepared in (first, second):
+        assert prepared[0] == "completed"
+        restored = prepared[1]["usage"]["runtime"]
+        assert restored["provider"] == SERVED_PROVIDER
+        assert restored["model"] == SERVED_MODEL
+        assert restored["requested"] == {"provider": "other", "model": "other/model"}
+        assert prepared[1]["usage"]["input_tokens"] == 3
+        assert restored is not runtime
 
 
 def test_jarvise_finalize_accepts_served_pair_only(patchmod: Any, helper: Any) -> None:
@@ -881,6 +949,66 @@ def test_second_rename_failure_restores_every_target(
     assert stat_mode(one) == modes[one]
     assert stat_mode(two) == modes[two]
     assert not list((root / "gateway").glob("*.jarvise-tmp"))
+
+
+def test_later_rename_failure_restores_readonly_target(
+    tmp_path: Path, patchmod: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 0444 first target cannot be rewritten in place after a later rename fails.
+
+    The directory stays writable, so the original bytes, mode, and owner
+    come back by renaming the sibling copy. Both targets keep what they had.
+    """
+    root = tmp_path / "readonly"
+    old_a = "ANCHOR-ONCE\n"
+    new_a = "replaced-a\n# JARVISE-PATCH runtime-identity\n"
+    old_b = "OTHER\n"
+    new_b = "replaced-b\n# JARVISE-PATCH runtime-identity\n"
+    manifest = _manifest_for(
+        patchmod,
+        root,
+        {
+            "gateway/one.py": (old_a.encode(), old_a, new_a),
+            "gateway/two.py": (old_b.encode(), old_b, new_b),
+        },
+    )
+    one = root / "gateway" / "one.py"
+    two = root / "gateway" / "two.py"
+    os.chmod(one, 0o444)
+    os.chmod(two, 0o640)
+    originals = {one: one.read_bytes(), two: two.read_bytes()}
+    modes = {one: stat_mode(one), two: stat_mode(two)}
+    assert modes[one] == 0o444
+    seen: list[str] = []
+    real = patchmod._replace_file
+
+    def flaky(src: Path, dst: Path) -> None:
+        seen.append(Path(dst).name)
+        if len(seen) == 2:
+            raise OSError("injected rename failure")
+        real(src, dst)
+
+    monkeypatch.setattr(patchmod, "_replace_file", flaky)
+    try:
+        assert patchmod.execute(root, manifest) == 1
+    finally:
+        monkeypatch.undo()
+    assert seen == ["one.py", "two.py"]
+    assert one.read_bytes() == originals[one]
+    assert two.read_bytes() == originals[two]
+    assert stat_mode(one) == modes[one]
+    assert stat_mode(two) == modes[two]
+    gateway = root / "gateway"
+    assert not list(gateway.glob("*.jarvise-tmp"))
+    assert not list(gateway.glob("*.jarvise-rollback"))
+
+    assert patchmod.execute(root, manifest) == 0
+    assert one.read_text(encoding="utf-8") == new_a
+    assert two.read_text(encoding="utf-8") == new_b
+    assert stat_mode(one) == modes[one]
+    assert stat_mode(two) == modes[two]
+    assert not list(gateway.glob("*.jarvise-tmp"))
+    assert not list(gateway.glob("*.jarvise-rollback"))
 
 
 def test_verification_failure_restores_every_target(

@@ -22,10 +22,14 @@ first.
 * Every file matches the pre-image, but an anchor matches a count other
   than one: exit 1, no writes.
 * Otherwise every staged file is compiled, then the anchors are renamed
-  into place. Each file keeps its previous owner and mode. Original bytes
-  are held until the final digest check passes. If a rename or that check
-  fails, every target already replaced is restored to those bytes, owner,
-  and mode.
+  into place. Before the first rename, each target's original bytes are
+  copied to a sibling with that file's owner and mode. If a rename or the
+  final digest check fails, every target already replaced is restored by
+  renaming that sibling back into place. The installed path is not opened
+  for write: a mode 0444 file in a writable directory can be renamed by a
+  non-root caller and cannot be rewritten in place. Leftover siblings are
+  removed when the install commits or when a target was never replaced.
+  A rollback copy whose restore did not run is left on disk.
 
 Bytecode: ``py_compile`` runs on the staged copies and writes into a
 temporary directory, not beside the module. After the renames succeed,
@@ -58,7 +62,7 @@ MARKER = "# JARVISE-PATCH runtime-identity"
 HELPER_REL = "gateway/jarvise_runtime_identity.py"
 
 # Filled after the helper and the replacement texts are frozen.
-HELPER_SHA256 = "1111a28d9e3707901947a6791d64c50f81e135a52ac4036f531aeca80787ee18"
+HELPER_SHA256 = "4db68a917dc99fecd33ccc820879f957805e340be26312f15ae64a961e84c839"
 
 SETTLE_OLD = '''def _settle_api_runtime_lock(agent, result, captured):
     """A confirmed API model lock settles only on the runtime it named (main's
@@ -129,11 +133,16 @@ RESULTS_OLD = """    # Compact before redacting, so the walk covers this turn's 
 
 RESULTS_NEW = """    # Compact before redacting, so the walk covers this turn's output, not every earlier turn.
     from session_rules.results import compact_result
-    # JARVISE-PATCH runtime-identity: keep a served usage runtime if compaction drops it.
-    from gateway.jarvise_runtime_identity import restore_persisted_runtime, snapshot_served_runtime
-    usage_before = result.get('usage') if isinstance(result, dict) else None
+    # JARVISE-PATCH runtime-identity: compact a private usage copy so a retry keeps the capture.
+    from gateway.jarvise_runtime_identity import (
+        isolate_usage_for_compaction,
+        restore_persisted_runtime,
+        snapshot_served_runtime,
+    )
+    isolated = isolate_usage_for_compaction(result)
+    usage_before = isolated.get('usage') if isinstance(isolated, dict) else None
     held_usage = snapshot_served_runtime(usage_before)
-    compacted = compact_result(result, user_message=row['payload'].get('text'))
+    compacted = compact_result(isolated, user_message=row['payload'].get('text'))
     return outcome, _redacted(restore_persisted_runtime(compacted, held_usage))
 """
 
@@ -175,7 +184,7 @@ PINNED = Manifest(
         ),
         "gateway/session_results.py": FilePatch(
             pre="577b7dad0ccecfd1fd004e9589d5b6c901724bae0df8cc84a8e2d2a58b0679bc",
-            post="2302ce0c360df79a7a572e8957b13013b9361fe572b248eb38e83aeb84206f96",
+            post="1d39bdf69560ab956c0db8d9f8cf34c72c69a5fbbd33cc0350460d5e6cf7a58f",
             old=RESULTS_OLD,
             new=RESULTS_NEW,
         ),
@@ -270,15 +279,26 @@ def _plan(root: Path, manifest: Manifest) -> dict[str, str] | None:
 class _Staged:
     path: Path
     tmp: Path
-    mode: int
-    uid: int
-    gid: int
-    original: bytes
+    rollback: Path
     replaced: bool = False
 
 
 def _replace_file(src: Path, dst: Path) -> None:
     os.replace(src, dst)
+
+
+def _stage_copy(path: Path, data: bytes, mode: int, uid: int, gid: int) -> None:
+    """Create a new sibling. Do not open an installed target for write."""
+    if path.exists():
+        raise PatchError(f"refusing to clobber {path}")
+    path.write_bytes(data)
+    os.chmod(path, mode)
+    try:
+        os.chown(path, uid, gid)
+    except OSError as exc:
+        now = path.stat()
+        if now.st_uid != uid or now.st_gid != gid:
+            raise PatchError(f"cannot set owner of {path}: {exc}") from exc
 
 
 def _compile_sources(paths: list[Path]) -> None:
@@ -303,49 +323,48 @@ def _drop_bytecode(paths: list[Path]) -> None:
 
 
 def _rollback(staged: list[_Staged]) -> None:
+    """Rename each pre-staged original back over a replaced target.
+
+    ``os.replace`` keeps the copy's mode and owner. Opening the installed
+    path for write fails when that file is mode 0444 and the caller is not
+    root. This does not go through ``_replace_file``: a test or a caller
+    can fail that install hook, and the restore still has to run.
+    """
     for item in staged:
-        item.path.write_bytes(item.original)
-        os.chmod(item.path, item.mode)
-        try:
-            os.chown(item.path, item.uid, item.gid)
-        except OSError as exc:
-            now = item.path.stat()
-            if now.st_uid != item.uid or now.st_gid != item.gid:
-                raise PatchError(f"cannot restore owner of {item.path}: {exc}") from exc
+        if not item.replaced:
+            continue
+        if not item.rollback.is_file():
+            raise PatchError(f"missing rollback copy for {item.path}")
+        os.replace(item.rollback, item.path)
 
 
 def _write_all(root: Path, planned: dict[str, str], manifest: Manifest) -> None:
-    """Stage, compile, then rename. A caught failure restores replaced targets."""
+    """Stage rollback copies, compile, then rename.
+
+    Each original is copied to a sibling, with its mode and owner, before
+    the first rename. A caught failure renames those copies back. It does
+    not open a replaced target for write.
+    """
     staged: list[_Staged] = []
-    temps: list[Path] = []
+    owned: list[Path] = []
+    committed = False
     try:
         for rel, text in planned.items():
             path = root / rel
             tmp = path.with_name(path.name + ".jarvise-tmp")
-            if tmp.exists():
-                raise PatchError(f"refusing to clobber {tmp}")
+            rollback = path.with_name(path.name + ".jarvise-rollback")
+            if tmp.exists() or rollback.exists():
+                blocked = tmp if tmp.exists() else rollback
+                raise PatchError(f"refusing to clobber {blocked}")
             st = path.stat()
-            original = path.read_bytes()
-            temps.append(tmp)
-            tmp.write_bytes(text.encode("utf-8"))
             mode = stat.S_IMODE(st.st_mode)
-            os.chmod(tmp, mode)
-            try:
-                os.chown(tmp, st.st_uid, st.st_gid)
-            except OSError as exc:
-                now = tmp.stat()
-                if now.st_uid != st.st_uid or now.st_gid != st.st_gid:
-                    raise PatchError(f"cannot restore owner of {path}: {exc}") from exc
-            staged.append(
-                _Staged(
-                    path=path,
-                    tmp=tmp,
-                    mode=mode,
-                    uid=st.st_uid,
-                    gid=st.st_gid,
-                    original=original,
-                )
-            )
+            # Record both siblings before writing so a failed stage still
+            # deletes them. The rollback copy exists before any rename.
+            owned.append(rollback)
+            owned.append(tmp)
+            _stage_copy(rollback, path.read_bytes(), mode, st.st_uid, st.st_gid)
+            _stage_copy(tmp, text.encode("utf-8"), mode, st.st_uid, st.st_gid)
+            staged.append(_Staged(path=path, tmp=tmp, rollback=rollback))
         # Compile every staged file before the first rename.
         _compile_sources([item.tmp for item in staged] + [root / manifest.helper_rel])
         for item in staged:
@@ -353,6 +372,7 @@ def _write_all(root: Path, planned: dict[str, str], manifest: Manifest) -> None:
             item.replaced = True
         _drop_bytecode([item.path for item in staged] + [root / manifest.helper_rel])
         _confirm_written(root, manifest)
+        committed = True
     except Exception as exc:
         replaced = [item for item in staged if item.replaced]
         if not replaced:
@@ -363,11 +383,17 @@ def _write_all(root: Path, planned: dict[str, str], manifest: Manifest) -> None:
             raise PatchError(f"{exc}; rollback failed: {rollback_exc}") from exc
         raise PatchError(f"{exc} (every replaced target restored)") from exc
     finally:
-        # A temp that was renamed is already gone. Anything still here did
-        # not land; drop it so a failed run leaves no sibling.
-        for tmp in temps:
-            if tmp.exists():
-                tmp.unlink()
+        # A restore that did not consume its copy keeps that copy. Every
+        # other sibling is an unused temp or a rollback from a commit.
+        keep = {
+            item.rollback
+            for item in staged
+            if not committed and item.replaced and item.rollback.exists()
+        }
+        for path in owned:
+            if path in keep or not path.exists():
+                continue
+            path.unlink()
 
 
 def _confirm_written(root: Path, manifest: Manifest) -> None:
@@ -383,9 +409,11 @@ def _confirm_written(root: Path, manifest: Manifest) -> None:
 def execute(root: Path, manifest: Manifest | None = None) -> int:
     """Patch ``root``. Return 0, or 1 after printing a one-line error.
 
-    A caught failure restores every target this call replaced, so a failed
-    rename or a failed final check does not leave a mixed tree. A killed
-    process can still stop between renames.
+    A caught failure restores every target this call replaced by renaming
+    the pre-staged original back, so a failed rename or a failed final
+    check does not leave a mixed tree. A killed process can still stop
+    between renames. A sibling left behind makes the next pre-image run
+    refuse to clobber it.
     """
     chosen = PINNED if manifest is None else manifest
     try:
