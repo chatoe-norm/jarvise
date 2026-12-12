@@ -1,0 +1,77 @@
+{
+  "why": "Long fill 100.0200, stop 90, risk 10.0200, computed target 120.0600. Bar 300000 opens at 100 (not a gap), low 90 touches the stop, and high 121 touches the target. SIM_STOP_FIRST_AMBIGUOUS is true, so the raw exit is the stop 90, not the target. The wick is known at the close, exit_ms = 600000. MAE is the stop fill, 1R. MFE excludes that bar's high 121 and uses the entry bar high 101: (101 - fill) / risk = 0.09780439121756487025948103792. Exit = 90 * 0.9998 = 89.9820. R = -1.013173772455089820359281437.",
+  "runs": [
+    {
+      "name": "primary",
+      "arm": "A",
+      "settings": {
+        "HERMES_SIM_DECISION_LATENCY_S": "0"
+      },
+      "cards": [
+        {
+          "id": "c1",
+          "symbol": "BTCUSDT",
+          "side": "long",
+          "entry": "100",
+          "stop": "90",
+          "target": "999",
+          "leverage": 2,
+          "created_at_ms": 0,
+          "kind": "sent",
+          "cohort": "core7_4h_v2",
+          "confidence": "0.8"
+        }
+      ],
+      "perp": [
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 0,
+          "open": "100",
+          "high": "101",
+          "low": "99",
+          "close": "100"
+        },
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 300000,
+          "open": "100",
+          "high": "121",
+          "low": "90",
+          "close": "110"
+        }
+      ],
+      "spot": [],
+      "funding": [],
+      "expect_book": [
+        {
+          "accepted": true,
+          "opened": true,
+          "in_primary": true,
+          "occupied_skip": false,
+          "missed_chase": false,
+          "invalid_entry": false,
+          "censored": false,
+          "funding_unknown": false,
+          "no_entry_bar": false,
+          "basis": null,
+          "id": "c1",
+          "exit_reason": "stop",
+          "exit_ms": 600000,
+          "r_net": "-1.013173772455089820359281437",
+          "r_ex_funding": "-1.013173772455089820359281437",
+          "funding_r": "0",
+          "fee_r": "0.01137736526946107784431137725",
+          "slip_r": "0.003792415169660678642714570858",
+          "chase_r": "0.0020",
+          "mfe_r": "0.09780439121756487025948103792",
+          "mae_r": "1",
+          "exit_raw": "90"
+        }
+      ]
+    }
+  ]
+}

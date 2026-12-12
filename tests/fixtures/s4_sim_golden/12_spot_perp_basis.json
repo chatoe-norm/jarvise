@@ -1,0 +1,171 @@
+{
+  "why": "The perp path is the clean long, so R matches that case. The target wick is known at the bar close, exit_ms 15000000, and that does not change R or the basis. Decision is 14400000. The 4h spot bar opens at 0 and closes exactly then, close 110. The 1h bar opens at 7200000 and closes at 10800000, close 50, which is earlier. Basis uses the later close: (perp open 100 - 110) / 110 = -0.09090909090909090909090909091. Arm B is priced on the same perp bars. One 4h bar cannot pass the gate, so B rejects, and the R still follows the perp target rather than the spot close.",
+  "runs": [
+    {
+      "name": "arm-a",
+      "arm": "A",
+      "settings": {
+        "HERMES_SIM_DECISION_LATENCY_S": "0"
+      },
+      "cards": [
+        {
+          "id": "c1",
+          "symbol": "BTCUSDT",
+          "side": "long",
+          "entry": "100",
+          "stop": "80",
+          "target": "999",
+          "leverage": 2,
+          "created_at_ms": 14400000,
+          "kind": "sent",
+          "cohort": "core7_4h_v2",
+          "confidence": "0.8"
+        }
+      ],
+      "perp": [
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 14400000,
+          "open": "100",
+          "high": "101",
+          "low": "99",
+          "close": "100"
+        },
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 14700000,
+          "open": "100",
+          "high": "150",
+          "low": "99",
+          "close": "140"
+        }
+      ],
+      "spot": [
+        {
+          "symbol": "BTCUSDT",
+          "interval": "4h",
+          "open_time": 0,
+          "open": "100",
+          "high": "112",
+          "low": "99",
+          "close": "110",
+          "volume": "1"
+        },
+        {
+          "symbol": "BTCUSDT",
+          "interval": "1h",
+          "open_time": 7200000,
+          "open": "40",
+          "high": "55",
+          "low": "40",
+          "close": "50",
+          "volume": "1"
+        }
+      ],
+      "funding": [],
+      "expect_book": [
+        {
+          "accepted": true,
+          "opened": true,
+          "in_primary": true,
+          "occupied_skip": false,
+          "missed_chase": false,
+          "invalid_entry": false,
+          "censored": false,
+          "funding_unknown": false,
+          "no_entry_bar": false,
+          "basis": "-0.09090909090909090909090909091",
+          "id": "c1",
+          "exit_reason": "target",
+          "exit_ms": 15000000,
+          "r_net": "1.991406433926073926073926074",
+          "r_ex_funding": "1.991406433926073926073926074"
+        }
+      ]
+    },
+    {
+      "name": "arm-b",
+      "arm": "B",
+      "settings": {
+        "HERMES_SIM_DECISION_LATENCY_S": "0"
+      },
+      "cards": [
+        {
+          "id": "c1",
+          "symbol": "BTCUSDT",
+          "side": "long",
+          "entry": "100",
+          "stop": "80",
+          "target": "999",
+          "leverage": 2,
+          "created_at_ms": 14400000,
+          "kind": "sent",
+          "cohort": "core7_4h_v2",
+          "confidence": "0.8"
+        }
+      ],
+      "perp": [
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 14400000,
+          "open": "100",
+          "high": "101",
+          "low": "99",
+          "close": "100"
+        },
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 14700000,
+          "open": "100",
+          "high": "150",
+          "low": "99",
+          "close": "140"
+        }
+      ],
+      "spot": [
+        {
+          "symbol": "BTCUSDT",
+          "interval": "4h",
+          "open_time": 0,
+          "open": "100",
+          "high": "112",
+          "low": "99",
+          "close": "110",
+          "volume": "1"
+        },
+        {
+          "symbol": "BTCUSDT",
+          "interval": "1h",
+          "open_time": 7200000,
+          "open": "40",
+          "high": "55",
+          "low": "40",
+          "close": "50",
+          "volume": "1"
+        }
+      ],
+      "funding": [],
+      "expect_book": [
+        {
+          "id": "c1",
+          "accepted": false,
+          "in_primary": false,
+          "r_net": "1.991406433926073926073926074",
+          "basis": "-0.09090909090909090909090909091",
+          "exit_reason": "target",
+          "reasons_has": [
+            "insufficient_bars"
+          ]
+        }
+      ]
+    }
+  ]
+}

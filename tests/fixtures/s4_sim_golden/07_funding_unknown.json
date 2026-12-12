@@ -1,0 +1,82 @@
+{
+  "why": "Same prices as the clean long, on a contiguous 5m grid (flat 100/101/99/100 between the listed bars). The target wick is on the bar that opens at 30000000 and is known at its close, exit_ms = 30300000. That extra 5m does not add an 8h settlement. The settlement at 28800000 is unknown: a row is fresh only inside (T - 8h, T], and the row at 28800001 is after T. The missing rate is not charged, so R equals the no-funding R 1.991406433926073926073926074, and funding_unknown is true. r_ex_funding matches r_net.",
+  "runs": [
+    {
+      "name": "primary",
+      "pad": true,
+      "arm": "A",
+      "settings": {
+        "HERMES_SIM_DECISION_LATENCY_S": "0"
+      },
+      "cards": [
+        {
+          "id": "c1",
+          "symbol": "BTCUSDT",
+          "side": "long",
+          "entry": "100",
+          "stop": "80",
+          "target": "999",
+          "leverage": 2,
+          "created_at_ms": 0,
+          "kind": "sent",
+          "cohort": "core7_4h_v2",
+          "confidence": "0.8"
+        }
+      ],
+      "perp": [
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 0,
+          "open": "100",
+          "high": "101",
+          "low": "99",
+          "close": "100"
+        },
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 30000000,
+          "open": "100",
+          "high": "150",
+          "low": "99",
+          "close": "140"
+        }
+      ],
+      "spot": [],
+      "funding": [
+        {
+          "symbol": "BTCUSDT",
+          "at_ms": 28800001,
+          "rate": "0.01"
+        }
+      ],
+      "expect_book": [
+        {
+          "accepted": true,
+          "opened": true,
+          "in_primary": true,
+          "occupied_skip": false,
+          "missed_chase": false,
+          "invalid_entry": false,
+          "censored": false,
+          "funding_unknown": true,
+          "no_entry_bar": false,
+          "basis": null,
+          "id": "c1",
+          "exit_reason": "target",
+          "exit_ms": 30300000,
+          "r_net": "1.991406433926073926073926074",
+          "r_ex_funding": "1.991406433926073926073926074",
+          "funding_r": "0",
+          "fee_r": "0.007194365274725274725274725275",
+          "slip_r": "0.002398201798201798201798201798",
+          "chase_r": "0.0010",
+          "exit_raw": "140.0600"
+        }
+      ]
+    }
+  ]
+}

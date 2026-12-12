@@ -1,0 +1,59 @@
+{
+  "why": "Long planned 100 with stop 110, which is above the fill. fill = 100 * 1.0002 = 100.0200. Chase = (fill - 100) / 10 = 0.0020, under 0.25, so chase does not skip it. The stop is not below the fill, so the entry is invalid and r_net is null.",
+  "runs": [
+    {
+      "name": "primary",
+      "arm": "A",
+      "settings": {
+        "HERMES_SIM_DECISION_LATENCY_S": "0"
+      },
+      "cards": [
+        {
+          "id": "c1",
+          "symbol": "BTCUSDT",
+          "side": "long",
+          "entry": "100",
+          "stop": "110",
+          "target": "999",
+          "leverage": 2,
+          "created_at_ms": 0,
+          "kind": "sent",
+          "cohort": "core7_4h_v2",
+          "confidence": "0.8"
+        }
+      ],
+      "perp": [
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 0,
+          "open": "100",
+          "high": "101",
+          "low": "99",
+          "close": "100"
+        }
+      ],
+      "spot": [],
+      "funding": [],
+      "expect_book": [
+        {
+          "accepted": true,
+          "opened": false,
+          "in_primary": false,
+          "occupied_skip": false,
+          "missed_chase": false,
+          "invalid_entry": true,
+          "censored": false,
+          "funding_unknown": false,
+          "no_entry_bar": false,
+          "basis": null,
+          "id": "c1",
+          "r_net": null,
+          "chase_r": "0.0020",
+          "exit_reason": null
+        }
+      ]
+    }
+  ]
+}

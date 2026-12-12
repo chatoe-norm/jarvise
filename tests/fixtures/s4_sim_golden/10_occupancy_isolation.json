@@ -1,0 +1,238 @@
+{
+  "why": "Card c1 is accepted by A and the 5m path 0, 300000, 600000 never exits, so A's book keeps BTCUSDT. The bar at 300000 keeps that path contiguous; without it the hole would release the slot before c2. Card c2 on the same symbol is skipped with reason occupied. Its chase is still (fill - 102) / 12 = 0.0017 from open 102 and stop 90, because that open is the decision time. B rejects c1 (no closed 4h bars), so B's book never opens and c2 is not occupied. A third run with only c2 starts from an empty book, so c2 is not occupied.",
+  "runs": [
+    {
+      "name": "arm-a",
+      "arm": "A",
+      "settings": {
+        "HERMES_SIM_DECISION_LATENCY_S": "0"
+      },
+      "cards": [
+        {
+          "id": "c1",
+          "symbol": "BTCUSDT",
+          "side": "long",
+          "entry": "100",
+          "stop": "50",
+          "target": "999",
+          "leverage": 2,
+          "created_at_ms": 0,
+          "kind": "sent",
+          "cohort": "core7_4h_v2",
+          "confidence": "0.8"
+        },
+        {
+          "id": "c2",
+          "symbol": "BTCUSDT",
+          "side": "long",
+          "entry": "102",
+          "stop": "90",
+          "target": "999",
+          "leverage": 2,
+          "created_at_ms": 600000,
+          "kind": "sent",
+          "cohort": "core7_4h_v2",
+          "confidence": "0.8"
+        }
+      ],
+      "perp": [
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 0,
+          "open": "100",
+          "high": "101",
+          "low": "99",
+          "close": "100"
+        },
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 300000,
+          "open": "100",
+          "high": "101",
+          "low": "99",
+          "close": "100"
+        },
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 600000,
+          "open": "102",
+          "high": "103",
+          "low": "101",
+          "close": "102"
+        }
+      ],
+      "spot": [],
+      "funding": [],
+      "expect_book": [
+        {
+          "accepted": true,
+          "opened": true,
+          "in_primary": false,
+          "occupied_skip": false,
+          "missed_chase": false,
+          "invalid_entry": false,
+          "censored": true,
+          "funding_unknown": false,
+          "no_entry_bar": false,
+          "basis": null,
+          "id": "c1",
+          "r_net": null
+        },
+        {
+          "accepted": true,
+          "opened": false,
+          "in_primary": false,
+          "occupied_skip": true,
+          "missed_chase": false,
+          "invalid_entry": false,
+          "censored": false,
+          "funding_unknown": false,
+          "no_entry_bar": false,
+          "basis": null,
+          "id": "c2",
+          "r_net": null,
+          "chase_r": "0.0017",
+          "reasons": [
+            "occupied"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "arm-b",
+      "arm": "B",
+      "settings": {
+        "HERMES_SIM_DECISION_LATENCY_S": "0"
+      },
+      "cards": [
+        {
+          "id": "c1",
+          "symbol": "BTCUSDT",
+          "side": "long",
+          "entry": "100",
+          "stop": "50",
+          "target": "999",
+          "leverage": 2,
+          "created_at_ms": 0,
+          "kind": "sent",
+          "cohort": "core7_4h_v2",
+          "confidence": "0.8"
+        },
+        {
+          "id": "c2",
+          "symbol": "BTCUSDT",
+          "side": "long",
+          "entry": "102",
+          "stop": "90",
+          "target": "999",
+          "leverage": 2,
+          "created_at_ms": 600000,
+          "kind": "sent",
+          "cohort": "core7_4h_v2",
+          "confidence": "0.8"
+        }
+      ],
+      "perp": [
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 0,
+          "open": "100",
+          "high": "101",
+          "low": "99",
+          "close": "100"
+        },
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 600000,
+          "open": "102",
+          "high": "103",
+          "low": "101",
+          "close": "102"
+        }
+      ],
+      "spot": [],
+      "funding": [],
+      "expect_book": [
+        {
+          "id": "c1",
+          "accepted": false,
+          "occupied_skip": false,
+          "in_primary": false
+        },
+        {
+          "id": "c2",
+          "accepted": false,
+          "occupied_skip": false,
+          "reasons_lacks": [
+            "occupied"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "fresh-a",
+      "arm": "A",
+      "settings": {
+        "HERMES_SIM_DECISION_LATENCY_S": "0"
+      },
+      "cards": [
+        {
+          "id": "c2",
+          "symbol": "BTCUSDT",
+          "side": "long",
+          "entry": "102",
+          "stop": "90",
+          "target": "999",
+          "leverage": 2,
+          "created_at_ms": 600000,
+          "kind": "sent",
+          "cohort": "core7_4h_v2",
+          "confidence": "0.8"
+        }
+      ],
+      "perp": [
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 600000,
+          "open": "102",
+          "high": "103",
+          "low": "101",
+          "close": "102"
+        }
+      ],
+      "spot": [],
+      "funding": [],
+      "expect_book": [
+        {
+          "accepted": true,
+          "opened": true,
+          "in_primary": false,
+          "occupied_skip": false,
+          "missed_chase": false,
+          "invalid_entry": false,
+          "censored": true,
+          "funding_unknown": false,
+          "no_entry_bar": false,
+          "basis": null,
+          "id": "c2",
+          "r_net": null,
+          "reasons_lacks": [
+            "occupied"
+          ]
+        }
+      ]
+    }
+  ]
+}

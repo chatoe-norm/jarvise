@@ -24,6 +24,7 @@ NEW_ORDER = (
     "SIM_STOP_FIRST_AMBIGUOUS",
     "SIM_MAX_HOLD_HOURS",
     "SIM_FUNDING_MODE",
+    "SIM_FUNDING_INTERVAL_H",
     "EVAL_PRICE_SOURCE_SIM",
     "EVAL_PRICE_SOURCE_GATES",
     "EVAL_SYNTH_WALLET_USDT",
@@ -60,7 +61,7 @@ def test_new_keys_append_after_the_previous_catalog() -> None:
     keys = [item.key for item in settings_catalog()]
     assert keys[-len(NEW_ORDER) :] == list(NEW_ORDER)
     assert "EVAL_LOOKBACK_DAYS" not in keys
-    assert len(keys) == 511
+    assert len(keys) == 512
 
 
 def test_fetch_chunk_and_price_sources_match_declared_facts() -> None:
