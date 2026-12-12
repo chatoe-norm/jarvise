@@ -1,0 +1,61 @@
+{
+  "why": "Only the entry bar exists, and it does not touch the stop 50 or the 2R target. There is no exit, so r_net is null and the row is out of primary expectancy. MFE still uses that bar: (101 - 100.0200) / 50.0200 = 0.01959216313474610155937624950. The 5m bar does not cross an 8h settlement, so funding_unknown stays false.",
+  "runs": [
+    {
+      "name": "primary",
+      "arm": "A",
+      "settings": {
+        "HERMES_SIM_DECISION_LATENCY_S": "0"
+      },
+      "cards": [
+        {
+          "id": "c1",
+          "symbol": "BTCUSDT",
+          "side": "long",
+          "entry": "100",
+          "stop": "50",
+          "target": "999",
+          "leverage": 2,
+          "created_at_ms": 0,
+          "kind": "sent",
+          "cohort": "core7_4h_v2",
+          "confidence": "0.8"
+        }
+      ],
+      "perp": [
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 0,
+          "open": "100",
+          "high": "101",
+          "low": "99",
+          "close": "100"
+        }
+      ],
+      "spot": [],
+      "funding": [],
+      "expect_book": [
+        {
+          "accepted": true,
+          "opened": true,
+          "in_primary": false,
+          "occupied_skip": false,
+          "missed_chase": false,
+          "invalid_entry": false,
+          "censored": true,
+          "funding_unknown": false,
+          "no_entry_bar": false,
+          "basis": null,
+          "id": "c1",
+          "exit_reason": null,
+          "r_net": null,
+          "chase_r": "0.0004",
+          "mfe_r": "0.01959216313474610155937624950",
+          "mae_r": "0.02039184326269492203118752499"
+        }
+      ]
+    }
+  ]
+}

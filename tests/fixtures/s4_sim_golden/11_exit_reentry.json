@@ -1,0 +1,195 @@
+{
+  "why": "Card c1 gaps out at raw 80 on the bar that opens at 300000. R = -2.010379481037924151696606786, the same gap as golden 03 (fill 100.0200, stop 90, open 80, exit 79.9840, risk 10.0200). That open-price exit is known at 300000, before c2 (created at 300000) is admitted, so c2 is not occupied. c2 chase = (80 * 1.0002 - 80) / 10 = 0.0016. When c2 is created at 299999, one millisecond before that open, c1 is still reserved and c2 is occupied.",
+  "runs": [
+    {
+      "name": "exit-at-T",
+      "arm": "A",
+      "settings": {
+        "HERMES_SIM_DECISION_LATENCY_S": "0"
+      },
+      "cards": [
+        {
+          "id": "c1",
+          "symbol": "BTCUSDT",
+          "side": "long",
+          "entry": "100",
+          "stop": "90",
+          "target": "999",
+          "leverage": 2,
+          "created_at_ms": 0,
+          "kind": "sent",
+          "cohort": "core7_4h_v2",
+          "confidence": "0.8"
+        },
+        {
+          "id": "c2",
+          "symbol": "BTCUSDT",
+          "side": "long",
+          "entry": "80",
+          "stop": "70",
+          "target": "999",
+          "leverage": 2,
+          "created_at_ms": 300000,
+          "kind": "sent",
+          "cohort": "core7_4h_v2",
+          "confidence": "0.8"
+        }
+      ],
+      "perp": [
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 0,
+          "open": "100",
+          "high": "101",
+          "low": "99",
+          "close": "100"
+        },
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 300000,
+          "open": "80",
+          "high": "85",
+          "low": "75",
+          "close": "82"
+        }
+      ],
+      "spot": [],
+      "funding": [],
+      "expect_book": [
+        {
+          "accepted": true,
+          "opened": true,
+          "in_primary": true,
+          "occupied_skip": false,
+          "missed_chase": false,
+          "invalid_entry": false,
+          "censored": false,
+          "funding_unknown": false,
+          "no_entry_bar": false,
+          "basis": null,
+          "id": "c1",
+          "exit_reason": "stop",
+          "exit_ms": 300000,
+          "r_net": "-2.010379481037924151696606786",
+          "exit_raw": "80"
+        },
+        {
+          "accepted": true,
+          "opened": true,
+          "in_primary": false,
+          "occupied_skip": false,
+          "missed_chase": false,
+          "invalid_entry": false,
+          "censored": true,
+          "funding_unknown": false,
+          "no_entry_bar": false,
+          "basis": null,
+          "id": "c2",
+          "r_net": null,
+          "chase_r": "0.0016",
+          "reasons_lacks": [
+            "occupied"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "one-ms-before-the-open",
+      "arm": "A",
+      "settings": {
+        "HERMES_SIM_DECISION_LATENCY_S": "0"
+      },
+      "cards": [
+        {
+          "id": "c1",
+          "symbol": "BTCUSDT",
+          "side": "long",
+          "entry": "100",
+          "stop": "90",
+          "target": "999",
+          "leverage": 2,
+          "created_at_ms": 0,
+          "kind": "sent",
+          "cohort": "core7_4h_v2",
+          "confidence": "0.8"
+        },
+        {
+          "id": "c2",
+          "symbol": "BTCUSDT",
+          "side": "long",
+          "entry": "80",
+          "stop": "70",
+          "target": "999",
+          "leverage": 2,
+          "created_at_ms": 299999,
+          "kind": "sent",
+          "cohort": "core7_4h_v2",
+          "confidence": "0.8"
+        }
+      ],
+      "perp": [
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 0,
+          "open": "100",
+          "high": "101",
+          "low": "99",
+          "close": "100"
+        },
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 300000,
+          "open": "80",
+          "high": "85",
+          "low": "75",
+          "close": "82"
+        }
+      ],
+      "spot": [],
+      "funding": [],
+      "expect_book": [
+        {
+          "accepted": true,
+          "opened": true,
+          "in_primary": true,
+          "occupied_skip": false,
+          "missed_chase": false,
+          "invalid_entry": false,
+          "censored": false,
+          "funding_unknown": false,
+          "no_entry_bar": false,
+          "basis": null,
+          "id": "c1",
+          "exit_reason": "stop",
+          "exit_ms": 300000,
+          "r_net": "-2.010379481037924151696606786"
+        },
+        {
+          "accepted": true,
+          "opened": false,
+          "in_primary": false,
+          "occupied_skip": true,
+          "missed_chase": false,
+          "invalid_entry": false,
+          "censored": false,
+          "funding_unknown": false,
+          "no_entry_bar": false,
+          "basis": null,
+          "id": "c2",
+          "r_net": null,
+          "reasons": [
+            "occupied"
+          ]
+        }
+      ]
+    }
+  ]
+}

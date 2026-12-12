@@ -539,6 +539,7 @@ LOCKED_DEFAULTS: dict[str, object] = {
     "SIM_STOP_FIRST_AMBIGUOUS": True,
     "SIM_MAX_HOLD_HOURS": 96,
     "SIM_FUNDING_MODE": "from_export",
+    "SIM_FUNDING_INTERVAL_H": 8,
     "EVAL_PRICE_SOURCE_SIM": "binance_usdm_perp_trade",
     "EVAL_PRICE_SOURCE_GATES": "db_spot",
     "EVAL_SYNTH_WALLET_USDT": 1000.0,

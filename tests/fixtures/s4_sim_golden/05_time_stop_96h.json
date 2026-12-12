@@ -1,0 +1,79 @@
+{
+  "why": "Funding mode is off so the 96h clock is the only exit. The loader fills the 5m grid from 0 to 345600000 with flat 100/101/99/100 bars, and the listed deadline bar stays open 110 high 112 low 108. Entry open 0, hold deadline = 345600000. That bar opens at 110, which is not through the stop or the 2R target, so the exit is the time stop at the open. The exit bar contributes only its open: MFE = (110 - 100.0200) / 50.0200 = 0.1995201919232307077169132347. High 112 is not used. fill = 100.0200, raw 110, exit = 110 * 0.9998 = 109.9780. R = 0.1965613994402239104358256697. exit_reason = time_stop.",
+  "runs": [
+    {
+      "name": "primary",
+      "pad": true,
+      "arm": "A",
+      "settings": {
+        "HERMES_SIM_DECISION_LATENCY_S": "0",
+        "HERMES_SIM_FUNDING_MODE": "off"
+      },
+      "cards": [
+        {
+          "id": "c1",
+          "symbol": "BTCUSDT",
+          "side": "long",
+          "entry": "100",
+          "stop": "50",
+          "target": "999",
+          "leverage": 2,
+          "created_at_ms": 0,
+          "kind": "sent",
+          "cohort": "core7_4h_v2",
+          "confidence": "0.8"
+        }
+      ],
+      "perp": [
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 0,
+          "open": "100",
+          "high": "101",
+          "low": "99",
+          "close": "100"
+        },
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 345600000,
+          "open": "110",
+          "high": "112",
+          "low": "108",
+          "close": "111"
+        }
+      ],
+      "spot": [],
+      "funding": [],
+      "expect_book": [
+        {
+          "accepted": true,
+          "opened": true,
+          "in_primary": true,
+          "occupied_skip": false,
+          "missed_chase": false,
+          "invalid_entry": false,
+          "censored": false,
+          "funding_unknown": false,
+          "no_entry_bar": false,
+          "basis": null,
+          "id": "c1",
+          "exit_reason": "time_stop",
+          "exit_ms": 345600000,
+          "r_net": "0.1965613994402239104358256697",
+          "r_ex_funding": "0.1965613994402239104358256697",
+          "funding_r": "0",
+          "fee_r": "0.002518968412634946021591363455",
+          "slip_r": "0.0008396641343462614954018392643",
+          "chase_r": "0.0004",
+          "mfe_r": "0.1995201919232307077169132347",
+          "mae_r": "0.02039184326269492203118752499",
+          "exit_raw": "110"
+        }
+      ]
+    }
+  ]
+}

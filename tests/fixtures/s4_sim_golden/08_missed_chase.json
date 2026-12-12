@@ -1,0 +1,59 @@
+{
+  "why": "Planned 100 stop 90, so one R is 10. Open 103, fill = 103 * 1.0002 = 103.0206. Chase = (fill - 100) / 10 = 0.30206, which is above AGENT_CHASE_R 0.25. The idea is not opened and r_net is null. Chase is still recorded.",
+  "runs": [
+    {
+      "name": "primary",
+      "arm": "A",
+      "settings": {
+        "HERMES_SIM_DECISION_LATENCY_S": "0"
+      },
+      "cards": [
+        {
+          "id": "c1",
+          "symbol": "BTCUSDT",
+          "side": "long",
+          "entry": "100",
+          "stop": "90",
+          "target": "999",
+          "leverage": 2,
+          "created_at_ms": 0,
+          "kind": "sent",
+          "cohort": "core7_4h_v2",
+          "confidence": "0.8"
+        }
+      ],
+      "perp": [
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 0,
+          "open": "103",
+          "high": "104",
+          "low": "102",
+          "close": "103"
+        }
+      ],
+      "spot": [],
+      "funding": [],
+      "expect_book": [
+        {
+          "accepted": true,
+          "opened": false,
+          "in_primary": false,
+          "occupied_skip": false,
+          "missed_chase": true,
+          "invalid_entry": false,
+          "censored": false,
+          "funding_unknown": false,
+          "no_entry_bar": false,
+          "basis": null,
+          "id": "c1",
+          "r_net": null,
+          "chase_r": "0.30206",
+          "exit_reason": null
+        }
+      ]
+    }
+  ]
+}

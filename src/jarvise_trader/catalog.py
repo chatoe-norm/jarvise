@@ -1883,6 +1883,20 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
     ),
     _int("SIM_MAX_HOLD_HOURS", 96, 1, 2160, "hours", note="Time stop. Still-open trades are censored."),
     _enum("SIM_FUNDING_MODE", "from_export", ("off", "from_export")),
+    _int(
+        "SIM_FUNDING_INTERVAL_H",
+        8,
+        1,
+        24,
+        "hours",
+        note=(
+            "UTC settlement grid: multiples of this many hours from the Unix epoch. "
+            "A settlement at T is known only when that symbol has an export row with "
+            "at_ms in (T - interval, T]; the latest such rate is used. A row from an "
+            "earlier interval is not carried forward. That settlement is not charged, "
+            "and one fresh row does not clear funding_unknown for a settlement that lacks one."
+        ),
+    ),
     _enum(
         "EVAL_PRICE_SOURCE_SIM",
         "binance_usdm_perp_trade",

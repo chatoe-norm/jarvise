@@ -1,0 +1,77 @@
+{
+  "why": "Long planned 100 stop 80. Slip 2 bps: fill = 100 * 1.0002 = 100.0200. Risk = fill - 80 = 20.0200. Target = fill + 2 * risk = 140.0600 (card target 999 is a decoy). Bar 300000 high 150 touches that target and low 99 does not touch 80. The wick is known at the bar close, so exit_ms = 600000. MFE uses the target 140.0600, not high 150: (140.0600 - fill) / risk = 2. Exit = target * 0.9998 = 140.03198800. Fee = 0.0006 * (fill + exit) gives fee_r 0.007194365274725274725274725275. R = (exit - fill - fee) / risk = 1.991406433926073926073926074. No 8h settlement in (0, 600000], so funding is 0 and not unknown. Chase = (fill - 100) / 20 = 0.0010.",
+  "runs": [
+    {
+      "name": "primary",
+      "arm": "A",
+      "settings": {
+        "HERMES_SIM_DECISION_LATENCY_S": "0"
+      },
+      "cards": [
+        {
+          "id": "c1",
+          "symbol": "BTCUSDT",
+          "side": "long",
+          "entry": "100",
+          "stop": "80",
+          "target": "999",
+          "leverage": 2,
+          "created_at_ms": 0,
+          "kind": "sent",
+          "cohort": "core7_4h_v2",
+          "confidence": "0.8"
+        }
+      ],
+      "perp": [
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 0,
+          "open": "100",
+          "high": "101",
+          "low": "99",
+          "close": "100"
+        },
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 300000,
+          "open": "100",
+          "high": "150",
+          "low": "99",
+          "close": "140"
+        }
+      ],
+      "spot": [],
+      "funding": [],
+      "expect_book": [
+        {
+          "accepted": true,
+          "opened": true,
+          "in_primary": true,
+          "occupied_skip": false,
+          "missed_chase": false,
+          "invalid_entry": false,
+          "censored": false,
+          "funding_unknown": false,
+          "no_entry_bar": false,
+          "basis": null,
+          "id": "c1",
+          "exit_reason": "target",
+          "exit_ms": 600000,
+          "r_net": "1.991406433926073926073926074",
+          "r_ex_funding": "1.991406433926073926073926074",
+          "funding_r": "0",
+          "fee_r": "0.007194365274725274725274725275",
+          "slip_r": "0.002398201798201798201798201798",
+          "chase_r": "0.0010",
+          "mfe_r": "2",
+          "mae_r": "0.05094905094905094905094905095",
+          "exit_raw": "140.0600"
+        }
+      ]
+    }
+  ]
+}

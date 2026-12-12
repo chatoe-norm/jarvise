@@ -1,0 +1,77 @@
+{
+  "why": "Short planned 100 stop 120. fill = 100 * 0.9998 = 99.9800. Risk = 120 - fill = 20.0200. Bar 300000 opens at 105 (not through 120) and high 120 touches the stop. The wick is known at the bar close, so exit_ms = 600000. MAE uses the stop fill, which is 1R, and the entry bar's low still sets MFE. Resting stop raw 120, exit = 120 * 1.0002 = 120.0240. R = (fill - exit - fee) / risk = -1.007792327672327672327672328. Chase = (100 - fill) / |100 - 120| = 0.0010.",
+  "runs": [
+    {
+      "name": "primary",
+      "arm": "A",
+      "settings": {
+        "HERMES_SIM_DECISION_LATENCY_S": "0"
+      },
+      "cards": [
+        {
+          "id": "c1",
+          "symbol": "BTCUSDT",
+          "side": "short",
+          "entry": "100",
+          "stop": "120",
+          "target": "1",
+          "leverage": 2,
+          "created_at_ms": 0,
+          "kind": "sent",
+          "cohort": "core7_4h_v2",
+          "confidence": "0.8"
+        }
+      ],
+      "perp": [
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 0,
+          "open": "100",
+          "high": "101",
+          "low": "99",
+          "close": "100"
+        },
+        {
+          "symbol": "BTCUSDT",
+          "interval": "5m",
+          "source": "binance_usdm_perp_trade",
+          "open_time": 300000,
+          "open": "105",
+          "high": "120",
+          "low": "100",
+          "close": "110"
+        }
+      ],
+      "spot": [],
+      "funding": [],
+      "expect_book": [
+        {
+          "accepted": true,
+          "opened": true,
+          "in_primary": true,
+          "occupied_skip": false,
+          "missed_chase": false,
+          "invalid_entry": false,
+          "censored": false,
+          "funding_unknown": false,
+          "no_entry_bar": false,
+          "basis": null,
+          "id": "c1",
+          "exit_reason": "stop",
+          "exit_ms": 600000,
+          "r_net": "-1.007792327672327672327672328",
+          "r_ex_funding": "-1.007792327672327672327672328",
+          "funding_r": "0",
+          "fee_r": "0.006593526473526473526473526474",
+          "slip_r": "0.002197802197802197802197802198",
+          "chase_r": "0.0010",
+          "mfe_r": "0.04895104895104895104895104895",
+          "mae_r": "1",
+          "exit_raw": "120"
+        }
+      ]
+    }
+  ]
+}
