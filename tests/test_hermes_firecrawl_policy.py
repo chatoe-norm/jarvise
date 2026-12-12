@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 from datetime import UTC, datetime
@@ -421,3 +422,161 @@ def test_sqlite_timeout_override_and_zero(tmp_path: Path, monkeypatch: pytest.Mo
     assert budget["error"] == "non_positive"
     assert budget["blocked"] is True
     assert not blocked.exists()
+
+
+def _raw_usage(db: Path) -> tuple[int, list[tuple[str, int]]]:
+    conn = sqlite3.connect(db)
+    try:
+        used_row = conn.execute("SELECT COALESCE(SUM(credits_used), 0) FROM monthly_usage").fetchone()
+        rows = conn.execute("SELECT status, credits FROM reservations ORDER BY id").fetchall()
+    finally:
+        conn.close()
+    return int(used_row[0]), [(str(row[0]), int(row[1])) for row in rows]
+
+
+def test_second_settle_does_not_charge_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = tmp_path / "usage.sqlite"
+    _budget_env(monkeypatch, db)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS", "100")
+    reserved = policy.reserve_usage("run", credits=1, db_path=db, now_ms=_jan())
+    assert reserved["ok"] is True
+    reservation_id = int(reserved["reservation_id"])
+    assert policy.settle_reservation(reservation_id, reported=12, max_reported=100, db_path=db) is True
+    assert policy.check_credit_budget(db_path=db, now_ms=_jan())["used"] == 12
+    again = policy.settle_reservation_outcome(reservation_id, reported=50, max_reported=100, db_path=db)
+    assert again is policy.SettleOutcome.NOT_RESERVED
+    assert policy.settle_reservation(reservation_id, reported=50, max_reported=100, db_path=db) is False
+    missing = policy.settle_reservation_outcome(999, reported=4, max_reported=100, db_path=db)
+    assert missing is policy.SettleOutcome.NOT_RESERVED
+    assert _raw_usage(db) == (12, [("billed", 12)])
+
+
+def test_settle_storage_errors_fail_without_raising(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    db = tmp_path / "usage.sqlite"
+    _budget_env(monkeypatch, db)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS", "100")
+    reserved = policy.reserve_usage("run", credits=1, db_path=db, now_ms=_jan())
+    reservation_id = int(reserved["reservation_id"])
+    real_connect = policy._connect
+    real_schema = policy._ensure_schema
+
+    def locked(_path: Path) -> sqlite3.Connection:
+        raise sqlite3.OperationalError("database is locked")
+
+    def disk(_path: Path) -> sqlite3.Connection:
+        raise sqlite3.DatabaseError("disk")
+
+    def bad_schema(_conn: sqlite3.Connection) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    with caplog.at_level(logging.DEBUG):
+        monkeypatch.setattr(policy, "_connect", locked)
+        assert (
+            policy.settle_reservation_outcome(reservation_id, reported=12, max_reported=100, db_path=db)
+            is policy.SettleOutcome.FAILED
+        )
+        assert policy.settle_reservation(reservation_id, reported=12, max_reported=100, db_path=db) is False
+        monkeypatch.setattr(policy, "_connect", disk)
+        assert (
+            policy.settle_reservation_outcome(reservation_id, reported=12, max_reported=100, db_path=db)
+            is policy.SettleOutcome.FAILED
+        )
+        monkeypatch.setattr(policy, "_connect", real_connect)
+        monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S", "0")
+        assert (
+            policy.settle_reservation_outcome(reservation_id, reported=12, max_reported=100, db_path=db)
+            is policy.SettleOutcome.FAILED
+        )
+        monkeypatch.delenv("JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S", raising=False)
+        monkeypatch.setattr(policy, "_ensure_schema", bad_schema)
+        assert (
+            policy.settle_reservation_outcome(reservation_id, reported=12, max_reported=100, db_path=db)
+            is policy.SettleOutcome.FAILED
+        )
+        monkeypatch.setattr(policy, "_ensure_schema", real_schema)
+    assert _raw_usage(db) == (1, [("reserved", 1)])
+    assert "database is locked" not in caplog.text
+    assert "disk" not in caplog.text
+    assert "Traceback" not in caplog.text
+
+
+def test_reserve_usage_counts_pending_owed_inside_the_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "usage.sqlite"
+    _budget_env(monkeypatch, db)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS", "10")
+    first = policy.reserve_usage(None, credits=1, db_path=db, now_ms=_jan())
+    assert first["ok"] is True
+    blocked = policy.reserve_usage(None, credits=1, db_path=db, now_ms=_jan(), pending_owed=9)
+    assert blocked == {"ok": False, "reason": "monthly_cap", "month": first["month"]}
+    assert policy.check_credit_budget(db_path=db, now_ms=_jan())["used"] == 1
+    assert _raw_usage(db) == (1, [("reserved", 1)])
+    admitted = policy.reserve_usage(None, credits=1, db_path=db, now_ms=_jan(), pending_owed=8)
+    assert admitted["ok"] is True
+    assert policy.check_credit_budget(db_path=db, now_ms=_jan())["used"] == 2
+    assert _raw_usage(db) == (2, [("reserved", 1), ("reserved", 1)])
+
+
+def test_max_reported_above_sqlite_integer_is_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("JARVISE_HERMES_FIRECRAWL_MAX_REPORTED_CREDITS", raising=False)
+    ceiling = 2**63 - 1
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MAX_REPORTED_CREDITS", str(ceiling))
+    rates = policy.load_cost_rates()
+    assert rates.error is None
+    assert rates.max_reported == ceiling
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MAX_REPORTED_CREDITS", str(2**63))
+    blocked = policy.load_cost_rates()
+    assert blocked.error == "integer_range"
+    assert blocked.error_setting == "JARVISE_HERMES_FIRECRAWL_MAX_REPORTED_CREDITS"
+    assert blocked.max_reported == policy.DEFAULT_MAX_REPORTED_CREDITS
+
+
+def test_monthly_usage_addition_stops_at_sqlite_integer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A sum past SQLite's signed 64-bit max is OVERFLOW, rolled back, and does not raise."""
+    db = tmp_path / "usage.sqlite"
+    _budget_env(monkeypatch, db)
+    monkeypatch.setenv("JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS", "1" * 30)
+    with caplog.at_level(logging.DEBUG):
+        first = policy.reserve_usage(None, credits=1, db_path=db, now_ms=_jan())
+        assert first["ok"] is True
+        reservation_id = int(first["reservation_id"])
+        huge = policy.settle_reservation_outcome(
+            reservation_id,
+            reported=2**63,
+            max_reported=2**63,
+            db_path=db,
+        )
+        assert huge is policy.SettleOutcome.OVERFLOW
+        assert _raw_usage(db) == (1, [("reserved", 1)])
+
+        conn = sqlite3.connect(db)
+        try:
+            conn.execute("UPDATE monthly_usage SET credits_used = ?", (2**63 - 5,))
+            conn.commit()
+        finally:
+            conn.close()
+        denied = policy.reserve_usage(None, credits=6, db_path=db, now_ms=_jan())
+        assert denied == {"ok": False, "reason": "monthly_cap", "month": first["month"]}
+        assert _used(db) == 2**63 - 5
+        assert _raw_usage(db)[1] == [("reserved", 1)]
+
+        admitted = policy.reserve_usage(None, credits=4, db_path=db, now_ms=_jan())
+        assert admitted["ok"] is True
+        assert _used(db) == 2**63 - 1
+        overflow = policy.settle_reservation_outcome(
+            reservation_id,
+            reported=3,
+            max_reported=100,
+            db_path=db,
+        )
+        assert overflow is policy.SettleOutcome.OVERFLOW
+        assert _used(db) == 2**63 - 1
+        assert _raw_usage(db)[1] == [("reserved", 1), ("reserved", 4)]
+    assert caplog.text.count("reason=usage_overflow") == 2
+    assert str(2**63) not in caplog.text
+    assert "Traceback" not in caplog.text
