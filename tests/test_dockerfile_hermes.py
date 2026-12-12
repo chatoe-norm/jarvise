@@ -155,7 +155,7 @@ def _assert_gateway_dockerfile(text: str) -> None:
     froms = [line for line in instructions if line.upper().startswith("FROM ")]
     assert froms == [f"FROM {FIRECRAWL_BUILDER} AS firecrawl-pkgs", f"FROM {PIN}"]
     copies = [line for line in instructions if line.upper().startswith("COPY")]
-    assert len(copies) == 3
+    assert len(copies) == 5
     assert _copy_sources(copies[0]) == [f"infra/docker/{_REQS_NAME}"]
     assert copies[0].endswith(f"/tmp/{_REQS_NAME}")
     assert _copy_sources(copies[1]) == ["src/jarvise_trader"]
@@ -165,6 +165,21 @@ def _assert_gateway_dockerfile(text: str) -> None:
     assert "--chown" not in copies[2]
     assert "/opt/firecrawl-pkgs/." in copies[2]
     assert copies[2].endswith(f"{_SITE_PACKAGES}/")
+    assert copies[3] == (
+        "COPY infra/docker/jarvise_runtime_identity.py /opt/hermes/gateway/jarvise_runtime_identity.py"
+    )
+    assert copies[4] == (
+        "COPY infra/docker/hermes_runtime_identity_patch.py /tmp/hermes_runtime_identity_patch.py"
+    )
+    runs = [
+        line
+        for line in instructions
+        if line.startswith("RUN ") and "hermes_runtime_identity_patch.py" in line
+    ]
+    assert len(runs) == 1
+    assert "/opt/hermes/.venv/bin/python /tmp/hermes_runtime_identity_patch.py /opt/hermes" in runs[0]
+    assert "chmod a+r /opt/hermes/gateway/jarvise_runtime_identity.py" in runs[0]
+    assert "rm -f /tmp/hermes_runtime_identity_patch.py" in runs[0]
     heads = {line.split()[0].upper() for line in instructions}
     assert heads.isdisjoint(_FORBIDDEN_HEADS)
     assert "ARG HERMES_UID=10000" in instructions
