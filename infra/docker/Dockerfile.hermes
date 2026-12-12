@@ -11,6 +11,14 @@
 # denies a runtime install. Wheels are hash-checked at build time. The
 # installed files are root-owned and world-readable.
 #
+# The last layer copies gateway/jarvise_runtime_identity.py and runs
+# hermes_runtime_identity_patch.py with /opt/hermes/.venv/bin/python.
+# The script edits nothing unless every target file matches the pinned
+# v0.23.4 digest, then restores that file's owner and mode. It compiles
+# to a throwaway directory and deletes __pycache__ for the edited modules
+# so root-owned bytecode cannot shadow the patched source. A second run
+# on an already patched tree exits 0 and does not write.
+#
 # Defaults (build-args):
 #   HERMES_UID=10000
 #   HERMES_GID=10000
@@ -69,3 +77,10 @@ RUN set -eu \
         /opt/hermes/.venv/lib/python3.14/site-packages/nest_asyncio-1.6.0.dist-info \
         /opt/hermes/.venv/lib/python3.14/site-packages/dotenv \
         /opt/hermes/.venv/lib/python3.14/site-packages/python_dotenv-1.2.4.dist-info
+
+COPY infra/docker/jarvise_runtime_identity.py /opt/hermes/gateway/jarvise_runtime_identity.py
+COPY infra/docker/hermes_runtime_identity_patch.py /tmp/hermes_runtime_identity_patch.py
+RUN set -eu \
+    && chmod a+r /opt/hermes/gateway/jarvise_runtime_identity.py \
+    && /opt/hermes/.venv/bin/python /tmp/hermes_runtime_identity_patch.py /opt/hermes \
+    && rm -f /tmp/hermes_runtime_identity_patch.py
