@@ -518,6 +518,43 @@ def test_durable_status_uses_persisted_runtime_after_restart(patchmod: Any, help
         assert fallback == {"non_canonical": True, "run_id": "run-1"}
 
 
+def test_durable_restart_rejects_alias_and_non_string_receipts(patchmod: Any, helper: Any) -> None:
+    """Persisted receipts must already have string provider and model.
+
+    The pinned sanitizer stringifies non-strings and accepts alias keys.
+    Restart recovery checks the persisted dict first, so those receipts
+    yield no runtime.
+    """
+    durable = _exec_durable(patchmod)
+    alias = {"effective_provider": SERVED_PROVIDER, "effective_model": SERVED_MODEL}
+    id_alias = {"provider_id": SERVED_PROVIDER, "model_id": SERVED_MODEL}
+    blank_alias = {
+        "provider": "",
+        "model": "",
+        "effective_provider": SERVED_PROVIDER,
+        "effective_model": SERVED_MODEL,
+    }
+    numeric = {"provider": 7, "model": 8}
+    for receipt in (alias, id_alias, blank_alias, numeric):
+        cleaned = Adapter._sanitize_runtime_metadata(runtime=receipt)
+        assert cleaned["provider"]
+        assert cleaned["model"]
+    with _gateway_modules(helper) as modules:
+        for receipt in (alias, id_alias, blank_alias, numeric):
+            body = _poll(
+                durable,
+                retained={},
+                canonical={
+                    "status": "completed",
+                    "usage": {**_usage(), "runtime": receipt},
+                    "output": "ok",
+                },
+                modules=modules,
+            )
+            assert body["status"] == "completed"
+            assert "runtime" not in body
+
+
 def test_compaction_restore_and_anchor(helper: Any, patchmod: Any) -> None:
     runtime = {"provider": SERVED_PROVIDER, "model": SERVED_MODEL, "route_source": "raw_request"}
     stored = {"result": {"final_response": "ok"}, "usage": _usage()}
@@ -568,6 +605,51 @@ def test_compaction_restore_and_anchor(helper: Any, patchmod: Any) -> None:
     assert prepared[0] == "completed"
     assert prepared[1]["usage"]["runtime"]["provider"] == SERVED_PROVIDER
     assert prepared[1]["usage"]["input_tokens"] == 3
+
+
+def test_inplace_compaction_restores_snapshotted_runtime(helper: Any, patchmod: Any) -> None:
+    """A compactor that edits usage in place must not erase the served runtime."""
+    runtime = {
+        "provider": SERVED_PROVIDER,
+        "model": SERVED_MODEL,
+        "route_source": "raw_request",
+        "requested": {"provider": "other", "model": "other/model"},
+    }
+    source = "def prepare(row, result):\n    outcome = 'completed'\n" + patchmod.RESULTS_NEW
+    namespace: dict[str, Any] = {"_redacted": lambda value: value}
+    payload = {
+        "result": {"final_response": "ok", "messages": []},
+        "usage": {**_usage(), "runtime": runtime},
+    }
+    seen: dict[str, Any] = {}
+    with _gateway_modules(helper):
+
+        def compact_result(result: dict[str, Any], user_message: Any = None) -> dict[str, Any]:
+            usage = result["usage"]
+            seen["usage"] = usage
+            live = usage["runtime"]
+            live["requested"]["model"] = "mutated-by-compact"
+            live.pop("provider")
+            live.pop("model")
+            usage.pop("runtime")
+            return result
+
+        sys.modules["session_rules"] = types.ModuleType("session_rules")
+        sys.modules["session_rules.results"] = types.ModuleType("session_rules.results")
+        sys.modules["session_rules.results"].compact_result = compact_result
+        try:
+            exec(source, namespace)  # noqa: S102
+            prepared = namespace["prepare"]({"payload": {"text": "hi"}}, payload)
+        finally:
+            sys.modules.pop("session_rules.results", None)
+            sys.modules.pop("session_rules", None)
+    assert seen["usage"] is payload["usage"]
+    restored = prepared[1]["usage"]["runtime"]
+    assert restored["provider"] == SERVED_PROVIDER
+    assert restored["model"] == SERVED_MODEL
+    assert restored["requested"] == {"provider": "other", "model": "other/model"}
+    assert prepared[1]["usage"]["input_tokens"] == 3
+    assert restored is not runtime
 
 
 def test_jarvise_finalize_accepts_served_pair_only(patchmod: Any, helper: Any) -> None:
@@ -748,6 +830,98 @@ def test_script_applies_once_and_second_run_is_a_noop(tmp_path: Path, patchmod: 
     )
     assert patchmod.execute(partial_root, partial) == 1
     assert (partial_root / "gateway" / "two.py").read_bytes() == two_before
+
+
+def test_second_rename_failure_restores_every_target(
+    tmp_path: Path, patchmod: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "rollback"
+    old_a = "ANCHOR-ONCE\n"
+    new_a = "replaced-a\n# JARVISE-PATCH runtime-identity\n"
+    old_b = "OTHER\n"
+    new_b = "replaced-b\n# JARVISE-PATCH runtime-identity\n"
+    manifest = _manifest_for(
+        patchmod,
+        root,
+        {
+            "gateway/one.py": (old_a.encode(), old_a, new_a),
+            "gateway/two.py": (old_b.encode(), old_b, new_b),
+        },
+    )
+    one = root / "gateway" / "one.py"
+    two = root / "gateway" / "two.py"
+    os.chmod(one, 0o640)
+    os.chmod(two, 0o604)
+    originals = {one: one.read_bytes(), two: two.read_bytes()}
+    modes = {one: stat_mode(one), two: stat_mode(two)}
+    seen: list[str] = []
+    real = patchmod._replace_file
+
+    def flaky(src: Path, dst: Path) -> None:
+        seen.append(Path(dst).name)
+        if len(seen) == 2:
+            raise OSError("injected rename failure")
+        real(src, dst)
+
+    monkeypatch.setattr(patchmod, "_replace_file", flaky)
+    try:
+        assert patchmod.execute(root, manifest) == 1
+    finally:
+        monkeypatch.undo()
+    assert seen == ["one.py", "two.py"]
+    assert one.read_bytes() == originals[one]
+    assert two.read_bytes() == originals[two]
+    assert stat_mode(one) == modes[one]
+    assert stat_mode(two) == modes[two]
+    assert not list((root / "gateway").glob("*.jarvise-tmp"))
+
+    assert patchmod.execute(root, manifest) == 0
+    assert one.read_text(encoding="utf-8") == new_a
+    assert two.read_text(encoding="utf-8") == new_b
+    assert stat_mode(one) == modes[one]
+    assert stat_mode(two) == modes[two]
+    assert not list((root / "gateway").glob("*.jarvise-tmp"))
+
+
+def test_verification_failure_restores_every_target(
+    tmp_path: Path, patchmod: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "verify"
+    old_a = "ANCHOR-ONCE\n"
+    new_a = "replaced-a\n# JARVISE-PATCH runtime-identity\n"
+    old_b = "OTHER-ANCHOR\n"
+    new_b = "replaced-b\n# JARVISE-PATCH runtime-identity\n"
+    manifest = _manifest_for(
+        patchmod,
+        root,
+        {
+            "gateway/one.py": (old_a.encode(), old_a, new_a),
+            "gateway/two.py": (old_b.encode(), old_b, new_b),
+        },
+    )
+    files = [root / "gateway" / "one.py", root / "gateway" / "two.py"]
+    originals = {path: path.read_bytes() for path in files}
+    modes = {path: stat_mode(path) for path in files}
+    called = {"n": 0}
+
+    def fail_confirm(_root: Path, _manifest: Any) -> None:
+        called["n"] += 1
+        raise patchmod.PatchError("injected verify failure")
+
+    monkeypatch.setattr(patchmod, "_confirm_written", fail_confirm)
+    try:
+        assert patchmod.execute(root, manifest) == 1
+    finally:
+        monkeypatch.undo()
+    assert called["n"] == 1
+    for path in files:
+        assert path.read_bytes() == originals[path]
+        assert stat_mode(path) == modes[path]
+    assert not list((root / "gateway").glob("*.jarvise-tmp"))
+
+    assert patchmod.execute(root, manifest) == 0
+    for path, original in originals.items():
+        assert path.read_bytes() != original
 
 
 def stat_mode(path: Path) -> int:

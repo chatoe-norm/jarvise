@@ -25,17 +25,23 @@ need runtime stored there.
 not replace ``usage``. ``prepare_result`` then compacts the transcript.
 ``session_rules`` is not in the pinned gateway tree, so compaction that drops
 a served ``usage["runtime"]`` is put back by ``restore_persisted_runtime``.
-A blank or missing prior pair is not invented.
+``snapshot_served_runtime`` deep-copies that runtime, including ``requested``,
+before compaction so an in-place edit cannot erase it. A blank or missing
+prior pair is not invented.
 
 Restart: the in-memory run record is gone. The poll runtime is the persisted
-``usage["runtime"]`` after ``_sanitize_runtime_metadata``, and only when both
-ids are still non-empty. A retained runtime with a blank provider or model
-does not hide that persisted pair. Status is never changed, so a failed,
-cancelled, or incomplete run stays failed.
+``usage["runtime"]`` only when that dict already has nonblank string
+``provider`` and ``model`` before ``_sanitize_runtime_metadata``. Alias keys
+and non-string values are not a served pair, even when the sanitizer would
+stringify them or read ``effective_provider`` / ``effective_model``. After
+sanitizing, both ids must still be non-empty. A retained runtime with a blank
+provider or model does not hide a valid persisted pair. Status is never
+changed, so a failed, cancelled, or incomplete run stays failed.
 """
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 
@@ -150,8 +156,10 @@ def select_durable_runtime(retained: Any, usage: Any, sanitize: Any) -> dict[str
     """Runtime to put on a canonical poll, or None so the key is omitted.
 
     A retained record that already has both ids is kept. Otherwise the
-    persisted ``usage["runtime"]`` is passed through ``sanitize`` and used
-    only when both ids survive. Exceptions omit the key and invent nothing.
+    persisted ``usage["runtime"]`` is used only when ``provider`` and ``model``
+    are already nonblank strings. Alias keys and non-strings are not served
+    evidence. That dict is then passed through ``sanitize`` and kept only when
+    both ids survive. Exceptions omit the key and invent nothing.
     """
     try:
         if served_pair(retained):
@@ -159,7 +167,7 @@ def select_durable_runtime(retained: Any, usage: Any, sanitize: Any) -> dict[str
         if not isinstance(usage, dict) or not callable(sanitize):
             return None
         persisted = usage.get("runtime")
-        if not isinstance(persisted, dict):
+        if not isinstance(persisted, dict) or not served_pair(persisted):
             return None
         cleaned = sanitize(runtime=persisted)
         if isinstance(cleaned, dict) and served_pair(cleaned):
@@ -169,25 +177,46 @@ def select_durable_runtime(retained: Any, usage: Any, sanitize: Any) -> dict[str
         return None
 
 
+def snapshot_served_runtime(usage: Any) -> Any:
+    """Copy usage so later in-place compaction cannot erase a served runtime.
+
+    When ``usage["runtime"]`` has nonblank string provider and model, the
+    result is a shallow copy of usage whose runtime, including ``requested``,
+    is a deep copy. Otherwise ``usage`` is returned unchanged. A non-mapping
+    is returned as given.
+    """
+    if not isinstance(usage, dict):
+        return usage
+    runtime = usage.get("runtime")
+    if not isinstance(runtime, dict) or not served_pair(runtime):
+        return usage
+    copied = dict(usage)
+    copied["runtime"] = copy.deepcopy(runtime)
+    return copied
+
+
 def restore_persisted_runtime(stored: Any, usage_before: Any) -> Any:
     """Put a served runtime back when compaction dropped it.
 
-    No-op when the prior usage had no served pair, when ``stored`` is not a
-    mapping, or when the compacted usage already has both ids. Does not
-    invent a pair.
+    ``usage_before`` has to be the snapshot taken before compaction when the
+    compactor edits usage in place. No-op when that snapshot has no served
+    pair, when ``stored`` is not a mapping, or when the compacted usage
+    already has both ids. Does not invent a pair. The runtime written back,
+    including ``requested``, is a deep copy.
     """
     if not isinstance(usage_before, dict) or not isinstance(stored, dict):
         return stored
     runtime = usage_before.get("runtime")
     if not isinstance(runtime, dict) or not served_pair(runtime):
         return stored
+    runtime_copy = copy.deepcopy(runtime)
     usage = stored.get("usage")
     if not isinstance(usage, dict):
         restored = dict(usage_before)
-        restored["runtime"] = dict(runtime)
+        restored["runtime"] = runtime_copy
         stored["usage"] = restored
         return stored
     if served_pair(usage.get("runtime")):
         return stored
-    usage["runtime"] = dict(runtime)
+    usage["runtime"] = runtime_copy
     return stored

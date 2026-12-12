@@ -21,14 +21,18 @@ first.
 * A target is missing: exit 1, no writes.
 * Every file matches the pre-image, but an anchor matches a count other
   than one: exit 1, no writes.
-* Otherwise the anchors are replaced, each file's owner and mode are
-  restored, and the post-image digest is checked before the rename.
+* Otherwise every staged file is compiled, then the anchors are renamed
+  into place. Each file keeps its previous owner and mode. Original bytes
+  are held until the final digest check passes. If a rename or that check
+  fails, every target already replaced is restored to those bytes, owner,
+  and mode.
 
-Bytecode: ``py_compile`` writes into a temporary directory, not beside the
-module. ``__pycache__`` entries for the edited modules and the helper are
-then deleted, so a root-owned ``.pyc`` from the build cannot shadow the
-patched source. The runtime user regenerates bytecode on import when the
-directory is writable.
+Bytecode: ``py_compile`` runs on the staged copies and writes into a
+temporary directory, not beside the module. After the renames succeed,
+``__pycache__`` entries for the edited modules and the helper are deleted,
+so a root-owned ``.pyc`` from the build cannot shadow the patched source.
+The runtime user regenerates bytecode on import when the directory is
+writable.
 
 Idempotency is the post-image digest check above. A second run does not
 apply the anchors again.
@@ -54,7 +58,7 @@ MARKER = "# JARVISE-PATCH runtime-identity"
 HELPER_REL = "gateway/jarvise_runtime_identity.py"
 
 # Filled after the helper and the replacement texts are frozen.
-HELPER_SHA256 = "061473dc50a92df0efbd9efea629aabdb79b93ea3d673d19ab2e603b9f7afb9b"
+HELPER_SHA256 = "1111a28d9e3707901947a6791d64c50f81e135a52ac4036f531aeca80787ee18"
 
 SETTLE_OLD = '''def _settle_api_runtime_lock(agent, result, captured):
     """A confirmed API model lock settles only on the runtime it named (main's
@@ -126,10 +130,11 @@ RESULTS_OLD = """    # Compact before redacting, so the walk covers this turn's 
 RESULTS_NEW = """    # Compact before redacting, so the walk covers this turn's output, not every earlier turn.
     from session_rules.results import compact_result
     # JARVISE-PATCH runtime-identity: keep a served usage runtime if compaction drops it.
-    from gateway.jarvise_runtime_identity import restore_persisted_runtime
+    from gateway.jarvise_runtime_identity import restore_persisted_runtime, snapshot_served_runtime
     usage_before = result.get('usage') if isinstance(result, dict) else None
+    held_usage = snapshot_served_runtime(usage_before)
     compacted = compact_result(result, user_message=row['payload'].get('text'))
-    return outcome, _redacted(restore_persisted_runtime(compacted, usage_before))
+    return outcome, _redacted(restore_persisted_runtime(compacted, held_usage))
 """
 
 
@@ -170,7 +175,7 @@ PINNED = Manifest(
         ),
         "gateway/session_results.py": FilePatch(
             pre="577b7dad0ccecfd1fd004e9589d5b6c901724bae0df8cc84a8e2d2a58b0679bc",
-            post="0e4f13206b54aca4b78bca5fc491bb037a2044ad309de839f9cc8510fe952c32",
+            post="2302ce0c360df79a7a572e8957b13013b9361fe572b248eb38e83aeb84206f96",
             old=RESULTS_OLD,
             new=RESULTS_NEW,
         ),
@@ -261,37 +266,22 @@ def _plan(root: Path, manifest: Manifest) -> dict[str, str] | None:
     return {rel: apply_once(texts[rel], spec, rel) for rel, spec in manifest.files.items()}
 
 
-def _write_all(root: Path, planned: dict[str, str]) -> None:
-    staged: list[tuple[Path, Path, os.stat_result]] = []
-    try:
-        for rel, text in planned.items():
-            path = root / rel
-            tmp = path.with_name(path.name + ".jarvise-tmp")
-            if tmp.exists():
-                raise PatchError(f"refusing to clobber {tmp}")
-            tmp.write_bytes(text.encode("utf-8"))
-            staged.append((path, tmp, path.stat()))
-        for path, tmp, st in staged:
-            os.chmod(tmp, stat.S_IMODE(st.st_mode))
-            try:
-                os.chown(tmp, st.st_uid, st.st_gid)
-            except OSError as exc:
-                now = tmp.stat()
-                if now.st_uid != st.st_uid or now.st_gid != st.st_gid:
-                    raise PatchError(f"cannot restore owner of {path}: {exc}") from exc
-        for path, tmp, _st in staged:
-            os.replace(tmp, path)
-    finally:
-        # A temp that was renamed is already gone. Anything still here is a
-        # write that did not land; drop it so a failed run leaves no sibling.
-        for _path, tmp, _st in staged:
-            if tmp.exists():
-                tmp.unlink()
+@dataclass
+class _Staged:
+    path: Path
+    tmp: Path
+    mode: int
+    uid: int
+    gid: int
+    original: bytes
+    replaced: bool = False
 
 
-def _compile_and_drop_bytecode(root: Path, manifest: Manifest) -> None:
-    paths = [root / rel for rel in manifest.files]
-    paths.append(root / manifest.helper_rel)
+def _replace_file(src: Path, dst: Path) -> None:
+    os.replace(src, dst)
+
+
+def _compile_sources(paths: list[Path]) -> None:
     with tempfile.TemporaryDirectory(prefix="jarvise-hermes-pyc-") as tmp:
         folder = Path(tmp)
         for path in paths:
@@ -300,6 +290,9 @@ def _compile_and_drop_bytecode(root: Path, manifest: Manifest) -> None:
                 cfile=str(folder / (path.name + ".pyc")),
                 doraise=True,
             )
+
+
+def _drop_bytecode(paths: list[Path]) -> None:
     for path in paths:
         cache = path.parent / "__pycache__"
         if not cache.is_dir():
@@ -307,6 +300,74 @@ def _compile_and_drop_bytecode(root: Path, manifest: Manifest) -> None:
         for pattern in (f"{path.stem}.*.pyc", f"{path.stem}.*.pyo", f"{path.stem}.pyc"):
             for item in cache.glob(pattern):
                 item.unlink()
+
+
+def _rollback(staged: list[_Staged]) -> None:
+    for item in staged:
+        item.path.write_bytes(item.original)
+        os.chmod(item.path, item.mode)
+        try:
+            os.chown(item.path, item.uid, item.gid)
+        except OSError as exc:
+            now = item.path.stat()
+            if now.st_uid != item.uid or now.st_gid != item.gid:
+                raise PatchError(f"cannot restore owner of {item.path}: {exc}") from exc
+
+
+def _write_all(root: Path, planned: dict[str, str], manifest: Manifest) -> None:
+    """Stage, compile, then rename. A caught failure restores replaced targets."""
+    staged: list[_Staged] = []
+    temps: list[Path] = []
+    try:
+        for rel, text in planned.items():
+            path = root / rel
+            tmp = path.with_name(path.name + ".jarvise-tmp")
+            if tmp.exists():
+                raise PatchError(f"refusing to clobber {tmp}")
+            st = path.stat()
+            original = path.read_bytes()
+            temps.append(tmp)
+            tmp.write_bytes(text.encode("utf-8"))
+            mode = stat.S_IMODE(st.st_mode)
+            os.chmod(tmp, mode)
+            try:
+                os.chown(tmp, st.st_uid, st.st_gid)
+            except OSError as exc:
+                now = tmp.stat()
+                if now.st_uid != st.st_uid or now.st_gid != st.st_gid:
+                    raise PatchError(f"cannot restore owner of {path}: {exc}") from exc
+            staged.append(
+                _Staged(
+                    path=path,
+                    tmp=tmp,
+                    mode=mode,
+                    uid=st.st_uid,
+                    gid=st.st_gid,
+                    original=original,
+                )
+            )
+        # Compile every staged file before the first rename.
+        _compile_sources([item.tmp for item in staged] + [root / manifest.helper_rel])
+        for item in staged:
+            _replace_file(item.tmp, item.path)
+            item.replaced = True
+        _drop_bytecode([item.path for item in staged] + [root / manifest.helper_rel])
+        _confirm_written(root, manifest)
+    except Exception as exc:
+        replaced = [item for item in staged if item.replaced]
+        if not replaced:
+            raise
+        try:
+            _rollback(replaced)
+        except Exception as rollback_exc:
+            raise PatchError(f"{exc}; rollback failed: {rollback_exc}") from exc
+        raise PatchError(f"{exc} (every replaced target restored)") from exc
+    finally:
+        # A temp that was renamed is already gone. Anything still here did
+        # not land; drop it so a failed run leaves no sibling.
+        for tmp in temps:
+            if tmp.exists():
+                tmp.unlink()
 
 
 def _confirm_written(root: Path, manifest: Manifest) -> None:
@@ -322,9 +383,9 @@ def _confirm_written(root: Path, manifest: Manifest) -> None:
 def execute(root: Path, manifest: Manifest | None = None) -> int:
     """Patch ``root``. Return 0, or 1 after printing a one-line error.
 
-    A non-zero return means no target file was replaced, except when a crash
-    lands between renames. Those renames happen only after every temp file
-    has been written and checked.
+    A caught failure restores every target this call replaced, so a failed
+    rename or a failed final check does not leave a mixed tree. A killed
+    process can still stop between renames.
     """
     chosen = PINNED if manifest is None else manifest
     try:
@@ -334,9 +395,7 @@ def execute(root: Path, manifest: Manifest | None = None) -> int:
         if planned is None:
             print("hermes runtime identity patch: already applied")
             return 0
-        _write_all(root, planned)
-        _compile_and_drop_bytecode(root, chosen)
-        _confirm_written(root, chosen)
+        _write_all(root, planned, chosen)
     except PatchError as exc:
         print(f"hermes runtime identity patch: {exc}", file=sys.stderr)
         return 1
