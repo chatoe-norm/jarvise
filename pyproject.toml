@@ -27,7 +27,7 @@ dev = [
   "opentelemetry-api<1.46",
   "httpx>=0.28.1",
   "python-multipart>=0.0.34",
-  "ruff>=0.17.1",
+  "ruff>=0.17.6",
   "mypy>=2.4.0",
   "pip-audit>=2.10.1",
   "pre-commit>=4.7.0",
