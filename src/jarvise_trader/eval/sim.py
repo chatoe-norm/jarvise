@@ -99,7 +99,16 @@ class _OpensAt(Protocol):
 
 
 _T = TypeVar("_T", bound=_OpensAt)
-_Decider = Callable[[Sequence[ArmInput], ArmBookView], tuple[Decision, ...]]
+
+
+class _Decider(Protocol):
+    def __call__(
+        self,
+        inputs: Sequence[ArmInput],
+        snapshot: ArmBookView,
+        *,
+        settings: TraderSettings,
+    ) -> tuple[Decision, ...]: ...
 
 
 def _sim_decimal(fn):  # type: ignore[no-untyped-def]
