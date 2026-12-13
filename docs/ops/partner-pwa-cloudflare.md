@@ -28,6 +28,22 @@ Do not edit Hostinger hPanel DNS while NS point at Cloudflare — those changes 
 
 ## Pages
 
+After CI passes on `main`, job `deploy-partner-pages` in `.github/workflows/deploy.yml` builds `web-partner` and deploys `web-partner/dist` to Cloudflare Pages at the SHA CI tested.
+
+Required repository secrets:
+
+- `CLOUDFLARE_API_TOKEN` — scoped token: Account > Cloudflare Pages > Edit only
+- `CLOUDFLARE_ACCOUNT_ID`
+
+Optional repository variables (the job uses the default when unset):
+
+- `PARTNER_API_BASE` — build-time `VITE_PARTNER_API_BASE` (default `https://partner-api.normfintech.cloud`)
+- `CLOUDFLARE_PAGES_PROJECT` — Pages project name (default `normfintech`)
+
+The deploy fails with a clear error when either secret is missing. It does not print secret values.
+
+Manual fallback (Direct Upload):
+
 1. Build: `cd web-partner && npm ci && npm run build`
 2. Create or update a Pages project named `normfintech`; output directory `web-partner/dist`
 3. Custom domain `normfintech.cloud` (and `www` if desired)
