@@ -23,7 +23,7 @@ import {
 } from "./api";
 import { BANK_OPTIONS, buildKycFormText } from "./banks";
 import { MAX_DEPOSIT_THB_DEFAULT, canonicalThb } from "./depositAmount";
-import { dockButtonState, resolveLockedTap, type DockButtonInput } from "./dockButtons";
+import { LOCK_TOAST_FALLBACK, dockButtonState } from "./dockButtons";
 import { PRIVACY_BODY, TERMS_BODY } from "./legal";
 import { cooldownRefreshDelay } from "./usernameCooldown";
 import { USERNAME_INVALID_CHARS_TH, usernameCharsetOk, usernameHint } from "./usernameRule";
@@ -408,8 +408,6 @@ function Dashboard() {
   const [view, setView] = useState<"home" | "deposit" | "kyc" | "positions" | "security" | "preview">(
     "home",
   );
-  const viewRef = useRef(view);
-  viewRef.current = view;
   const [preview, setPreview] = useState<{ code: string; text: string; needs_totp: boolean } | null>(
     null,
   );
@@ -427,12 +425,6 @@ function Dashboard() {
   const [kycChecking, setKycChecking] = useState(false);
   const kycCheckSeq = useRef(0);
   const dockRef = useRef<HTMLElement | null>(null);
-  // Latest card written by /me. A superseded response does not replace it.
-  const cardRef = useRef<CardPayload | null>(null);
-  // Guards card writes only. A newer fetch does not cancel the caller.
-  const cardFetchSeq = useRef(0);
-  // Guards the lock note only. Cooldown and other background refreshes do not bump this.
-  const noteSeq = useRef(0);
   const [totpInfo, setTotpInfo] = useState<{
     secret: string;
     recovery_code: string;
@@ -454,33 +446,11 @@ function Dashboard() {
     return false;
   }
 
-  function bumpNote(): number {
-    noteSeq.current += 1;
+  async function refresh() {
+    const data = await fetchCard();
+    setCard(data);
+    setCardReceivedAt(Date.now());
     setLockNote(null);
-    return noteSeq.current;
-  }
-
-  function openView(next: typeof view) {
-    if (viewRef.current !== next) bumpNote();
-    viewRef.current = next;
-    setView(next);
-  }
-
-  async function refresh(): Promise<CardPayload | null> {
-    const seq = ++cardFetchSeq.current;
-    try {
-      const data = await fetchCard();
-      if (seq === cardFetchSeq.current) {
-        cardRef.current = data;
-        setCard(data);
-        setCardReceivedAt(Date.now());
-        return data;
-      }
-      return cardRef.current;
-    } catch (err) {
-      if (seq !== cardFetchSeq.current) return cardRef.current;
-      throw err;
-    }
   }
 
   function onCooldownEnded() {
@@ -612,20 +582,20 @@ function Dashboard() {
   async function onButton(action: string) {
     setError(null);
     setMessage(null);
-    bumpNote();
+    setLockNote(null);
     try {
       if (action === "pp:v") {
         await refresh();
-        openView("home");
+        setView("home");
         return;
       }
       if (action === "pp:dep") {
         await refresh();
-        openView("deposit");
+        setView("deposit");
         return;
       }
       if (action === "pp:kyc") {
-        openView("kyc");
+        setView("kyc");
         return;
       }
       if (action === "pp:pf") {
@@ -635,7 +605,7 @@ function Dashboard() {
       if (action === "pp:pos") {
         const pos = await fetchPositions();
         setMessage(pos.text);
-        openView("positions");
+        setView("positions");
         return;
       }
       if (action === "pp:lk") {
@@ -646,7 +616,7 @@ function Dashboard() {
         const code = action.slice("pp:rq:".length);
         const prev = await previewAction(code);
         setPreview({ code, text: prev.text, needs_totp: prev.needs_totp });
-        openView("preview");
+        setView("preview");
         return;
       }
     } catch (err) {
@@ -655,28 +625,10 @@ function Dashboard() {
     }
   }
 
-  function showLockedNote(
-    token: number,
-    btn: DockButtonInput,
-    fresh: readonly DockButtonInput[] | null,
-  ) {
-    const decision = resolveLockedTap(btn, fresh);
-    // Re-check after the await, immediately before the note is shown or cleared.
-    if (token !== noteSeq.current || viewRef.current !== "home") return;
-    setLockNote(decision.kind === "clear" ? null : decision.message);
-  }
-
-  async function onLockedTap(btn: DockButtonInput) {
-    const token = bumpNote();
+  function onLockedTap(lockToast: string | null) {
     setError(null);
     setMessage(null);
-    try {
-      const fresh = await refresh();
-      showLockedNote(token, btn, fresh ? fresh.buttons : null);
-    } catch (err: unknown) {
-      if (redirectIfLoginRequired(err)) return;
-      showLockedNote(token, btn, null);
-    }
+    setLockNote(lockToast || LOCK_TOAST_FALLBACK);
   }
 
   async function onSaveUsername(name: string): Promise<boolean> {
@@ -711,7 +663,7 @@ function Dashboard() {
       setPreview(null);
       setTotp("");
       await refresh();
-      openView("home");
+      setView("home");
     } catch (err) {
       if (redirectIfLoginRequired(err)) return;
       setError(err instanceof Error ? err.message : "error");
@@ -768,7 +720,7 @@ function Dashboard() {
             type="button"
             onClick={() => {
               setError(null);
-              bumpNote();
+              setLockNote(null);
               refresh().catch((err: unknown) => {
                 if (redirectIfLoginRequired(err)) return;
                 setError(err instanceof Error ? err.message : "error");
@@ -792,7 +744,7 @@ function Dashboard() {
             locked: choice.locked,
             onClick: () => {
               if (choice.locked) {
-                void onLockedTap(btn);
+                onLockedTap(choice.lockToast);
                 return;
               }
               void onButton(choice.action);
@@ -804,7 +756,8 @@ function Dashboard() {
           text: "ความปลอดภัย (passkey / 2FA)",
           locked: false,
           onClick: () => {
-            openView("security");
+            setLockNote(null);
+            setView("security");
           },
         },
       ]
@@ -994,7 +947,6 @@ function Dashboard() {
               disabled={busy}
               onClick={async () => {
                 setBusySafe(true);
-                bumpNote();
                 try {
                   await refresh();
                   setNowMs(Date.now());
@@ -1042,7 +994,7 @@ function Dashboard() {
                       ? `ส่งสลิปแล้ว · เรทถูกคำนวณใหม่เป็น ${out.thb_per_usdt ?? "?"} บาท/USDT (เรทล็อกหมดอายุหรือใช้ไปแล้ว) · อ้างอิง ≈ ${out.quoted_usdt} USDT · รอแอดมิน`
                       : `ส่งสลิปแล้ว · เรท ${out.thb_per_usdt ?? "?"} บาท/USDT · อ้างอิง ≈ ${out.quoted_usdt} USDT · รอแอดมิน`,
                   );
-                  openView("home");
+                  setView("home");
                   await refresh();
                 } catch (err) {
                   setDepositError(depositErrorTh(err instanceof Error ? err.message : "error", minDepositUsdt));
@@ -1053,7 +1005,7 @@ function Dashboard() {
             >
               ส่งสลิป
             </button>
-            <button type="button" onClick={() => openView("home")}>
+            <button type="button" onClick={() => setView("home")}>
               กลับ
             </button>
           </div>
@@ -1178,7 +1130,7 @@ function Dashboard() {
                   await kycConfirm(kycToken);
                   setMessage("บันทึกข้อมูลรับเงินแล้ว");
                   setKycToken(null);
-                  openView("home");
+                  setView("home");
                   await refresh();
                 } catch (err) {
                   setError(err instanceof Error ? err.message : "error");
@@ -1188,7 +1140,7 @@ function Dashboard() {
               ยืนยันบันทึก
             </button>
           )}
-          <button type="button" onClick={() => openView("home")}>
+          <button type="button" onClick={() => setView("home")}>
             กลับ
           </button>
         </div>
@@ -1208,7 +1160,7 @@ function Dashboard() {
             <button className="primary" type="button" disabled={busy} onClick={onSubmitPreview}>
               ส่งคำขอ
             </button>
-            <button type="button" onClick={() => openView("home")}>
+            <button type="button" onClick={() => setView("home")}>
               ไม่ทำ
             </button>
           </div>
@@ -1296,7 +1248,7 @@ function Dashboard() {
               </button>
             </>
           )}
-          <button type="button" onClick={() => openView("home")}>
+          <button type="button" onClick={() => setView("home")}>
             กลับ
           </button>
         </div>
@@ -1306,7 +1258,7 @@ function Dashboard() {
         <div className="card stack">
           <h2 className="center-copy">ตำแหน่ง</h2>
           <div className="pre">{message}</div>
-          <button type="button" onClick={() => openView("home")}>
+          <button type="button" onClick={() => setView("home")}>
             กลับ
           </button>
         </div>
