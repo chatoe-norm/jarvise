@@ -1,0 +1,286 @@
+{
+  "id": "jrvsHermesReviewer1m",
+  "name": "Jarvise Hermes reviewer",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "* * * * *"
+            }
+          ]
+        }
+      },
+      "id": "cron-hermes-reviewer",
+      "name": "Every minute",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0],
+      "notes": "Every minute, Asia/Bangkok. Ships inactive. n8n cron cannot read a trader setting; the one-minute schedule is the workflow. Activate in the n8n UI only after the owner's OK. REVIEWER_ENABLED default 0 makes prepare a no-op: no Hermes call and nothing sent. CLI import does not activate."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://jobs:8090/jobs/hermes-review/prepare",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Jarvise-Token",
+              "value": "__JARVISE_JOBS_TOKEN__"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "http-hermes-review-prepare",
+      "name": "POST hermes review prepare",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [280, 0],
+      "retryOnFail": false,
+      "notes": "Claims the next sent Main card and returns review.bundle, or review null. Timeout 30000 ms is fixed: n8n cannot read a trader setting. Prepare is an in-process SQLite read, same budget as the digest slot-check node. No retry: a second call must not reserve a second budget for the same signal. Placeholder only."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "bundle-is-present",
+              "leftValue": "={{ $json.review != null && $json.review.bundle != null }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-bundle-present",
+      "name": "Bundle present",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [560, 0],
+      "notes": "True continues to /review. False stops. A null review is the enabled-0 no-op or an empty queue. The Main card is not edited."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://hermes-ingest:8092/review",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer __JARVISE_HERMES_REVIEW_TOKEN__"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ bundle: $('POST hermes review prepare').item.json.review.bundle, fallback: false }) }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "http-hermes-review",
+      "name": "POST hermes review",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [840, 0],
+      "retryOnFail": false,
+      "notes": "Primary run. fallback false asks hermes-ingest for REVIEWER_MODEL. Timeout 120000 ms is fixed because n8n cannot read REVIEWER_TIMEOUT_S. It is the default 60 s plus 60 s for gateway stop and readback, the same shape as the ingest workflow's deadline plus 60 s. Raise this timeout and the fallback node's timeout before raising REVIEWER_TIMEOUT_S, or n8n cuts the call. retryOnFail is false: the fallback node is the one retry. A non-200 (busy 429, 413, 401) stops this branch. Finish is not called, and the claim expires after REVIEWER_CLAIM_TTL_S with no owner message. Do not commit a real token."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://jobs:8090/jobs/hermes-review/finish",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Jarvise-Token",
+              "value": "__JARVISE_JOBS_TOKEN__"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ signal_id: $('POST hermes review prepare').item.json.review.signal_id, claim_id: $('POST hermes review prepare').item.json.review.claim_id, raw: $json.raw, run_id: $json.run_id, model: $json.model, usage: $json.usage, error: $json.error, fallback: false }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "http-hermes-review-finish",
+      "name": "POST hermes review finish",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 0],
+      "retryOnFail": false,
+      "notes": "Jobs re-reads the bundle it stored at prepare. This body has no bundle, so a copy held by n8n is not sent. Timeout 30000 ms is fixed: n8n cannot read a trader setting. Finish does one Telegram send whose client timeout is 15 s. No retry: a second finish must not send a second message."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "retry-with-set",
+              "leftValue": "={{ $json.retry_with != null && $json.retry_with != '' }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-retry-with",
+      "name": "Retry if fallback",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1400, 0],
+      "notes": "True only when finish returns retry_with. That is the one fallback. A null retry_with stops. There is no third review node."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://hermes-ingest:8092/review",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer __JARVISE_HERMES_REVIEW_TOKEN__"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ bundle: $('POST hermes review prepare').item.json.review.bundle, fallback: true }) }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "http-hermes-review-fallback",
+      "name": "POST hermes review fallback",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1680, 120],
+      "retryOnFail": false,
+      "notes": "The only retry. fallback true asks hermes-ingest for REVIEWER_FALLBACK_MODEL. Same 120000 ms timeout as the primary review node: n8n cannot read REVIEWER_TIMEOUT_S (default 60 s) plus the 60 s stop and readback. retryOnFail is false, so this node is not itself retried. A non-200 stops before the second finish; the claim then expires with no message. Do not commit a real token."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://jobs:8090/jobs/hermes-review/finish",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Jarvise-Token",
+              "value": "__JARVISE_JOBS_TOKEN__"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ signal_id: $('POST hermes review prepare').item.json.review.signal_id, claim_id: $('POST hermes review prepare').item.json.review.claim_id, raw: $json.raw, run_id: $json.run_id, model: $json.model, usage: $json.usage, error: $json.error, fallback: true }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "http-hermes-review-finish-fallback",
+      "name": "POST hermes review finish fallback",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1960, 120],
+      "retryOnFail": false,
+      "notes": "Second finish, fallback true. Jobs refuses a third try. Same fixed 30000 ms timeout as the first finish. This node has no outgoing connection."
+    }
+  ],
+  "connections": {
+    "Every minute": {
+      "main": [[{ "node": "POST hermes review prepare", "type": "main", "index": 0 }]]
+    },
+    "POST hermes review prepare": {
+      "main": [[{ "node": "Bundle present", "type": "main", "index": 0 }]]
+    },
+    "Bundle present": {
+      "main": [
+        [{ "node": "POST hermes review", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "POST hermes review": {
+      "main": [[{ "node": "POST hermes review finish", "type": "main", "index": 0 }]]
+    },
+    "POST hermes review finish": {
+      "main": [[{ "node": "Retry if fallback", "type": "main", "index": 0 }]]
+    },
+    "Retry if fallback": {
+      "main": [
+        [{ "node": "POST hermes review fallback", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "POST hermes review fallback": {
+      "main": [[{ "node": "POST hermes review finish fallback", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Bangkok"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "jarvise": {
+      "paper_only": true,
+      "no_order_placement": true,
+      "dry_run": true,
+      "timeouts": "n8n cannot read trader or hermes-ingest settings. Prepare and both finish nodes use 30000 ms. Both review nodes use 120000 ms, which is default REVIEWER_TIMEOUT_S 60 s plus 60 s stop and readback. The one-minute cron is fixed in this file.",
+      "import": "infra/docker/render-n8n-hermes-ingest.sh fills the jobs token and the review token into a mode 0600 temp file. import:workflow deactivates and does not activate. Activate jrvsHermesReviewer1m in the n8n UI after the owner's OK. render-n8n-jobs-workflows.sh skips this file. Do not commit a real token."
+    }
+  },
+  "pinData": {},
+  "active": false
+}

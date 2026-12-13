@@ -1,3 +1,18 @@
+# Hermes Reviewer — frozen spec rev 4 + locked decisions
+
+These decisions override any older sentence in the spec below. Where section 4 still names a single `POST /jobs/hermes-review`, the route is prepare then finish. Where the flow still names `JARVISE_HERMES_INGEST_TOKEN` on `POST /review`, the inbound token is `JARVISE_HERMES_REVIEW_TOKEN`.
+
+- Mid-range uses percent: setting `mid_range_pct` low 33.0 / high 67.0. Reject when `33.0 <= range_pos_pct <= 67.0` (both edges inclusive). The bundle, verdict `numbers.range_pos`, and the tests use that same unit. R4 at 33.3% is inside, so it rejects.
+- Staleness is measured from bar close time only: `as_of - close_time >= max_stale_bars` (default 1) times the bar period is stale, and the verdict is `cannot_assess`. Never from open time. A fresh closed 4h bar that opened 4–8h before `as_of` is not stale.
+- Three steps, via n8n: jobs `POST /jobs/hermes-review/prepare`, hermes-ingest `POST /review`, jobs `POST /jobs/hermes-review/finish`. Finish may return `retry_with` once. n8n then calls `/review` with `fallback: true` and finish again. There is no third try.
+- `/review` uses its own inbound token `JARVISE_HERMES_REVIEW_TOKEN`. It calls Hermes only with `JARVISE_HERMES_REVIEW_API_KEY` at `.../p/{JARVISE_HERMES_REVIEW_PROFILE}` (default `reviewer`). An empty profile or key is `cannot_assess` and never calls plain `/v1/runs`.
+- Every numeric threshold, limit, timeout, and cap is a setting with a default. Trading and budget settings are in the `jarvise_trader` catalog. hermes-ingest limits are env settings with defaults. n8n cannot read those settings; the fixed workflow timeouts are in the runbook below.
+- `REVIEWER_ENABLED` default 0 is a no-op: no Hermes call and nothing sent. The reviewer model default is `gpt-6.2-sol`. `REVIEWER_FALLBACK_MODEL` default is `gpt-6.1-sol`. `LLM_BUDGET_CAP_USD_MO` default is 50. `LLM_BUDGET_ALERT_USD_MO` default is 40.
+- A passing card's owner message contains the Thai line "ผ่าน gate ไม่ได้แปลว่าจะได้กำไร" and the English line "gate pass is not a profit forecast".
+- Dry-run: the Main card is never blocked or edited.
+
+The spec text below is rev 4 FINAL and is unchanged.
+
 # Hermes Reviewer MVP spec (dry-run) — 2026-12-14 (rev 4 — FINAL, frozen 02:40 BKK; later findings go to PR review. rev 4: 02:38 BKK: units/edges, stale-by-close, hermes-ingest wiring; rev 3.2: Trader definitions + fixtures; A5–A7 key scoping; network path via hermes-ingest; v0.23.4 /p/{profile} facts)
 Approved direction: Chana "Approve" in Jarvise Follow Up room, 2026-12-14 02:23 BKK. Author: Project Architecture.
 Base: chatoe-norm/jarvise origin/main 14142fc. Hermes image pinned v0.23.4.
@@ -96,3 +111,39 @@ E (VPS, after Chana OK): image build > merge time, container start > deploy time
 
 ## Out of MVP
 Other 6 profiles, Kanban/delegation, Bot Mode roster, Hermes Telegram, Hermes v1.x upgrade, backsearch plugin, two-team chat.
+
+## Deploy / runbook (owner OK required)
+
+An agent does not run this section. It writes secrets and restarts services on the VPS. `JARVISE_LIVE_TRADING` stays off. Do not print a token or a key. Report each name as set or empty.
+
+Recreate outside the E4 blackout: 08:13–08:21 Asia/Bangkok, and minutes :18–:26 of hours 00, 04, 08, 12, 16, and 20.
+
+1. Write `/opt/jarvise/data/hermes/gateway/profiles/reviewer/.env` (in the container, `/opt/data/profiles/reviewer/.env`, because `HERMES_HOME` is `/opt/data`). The file holds `API_SERVER_KEY` and `OPENROUTER_API_KEY`. The profile installer copies `config.yaml` and `SOUL.md` only and leaves an existing `.env` byte-for-byte. Mode `0600`. `API_SERVER_KEY` shorter than `REVIEWER_API_KEY_MIN_CHARS` (default 16) makes `/review` return `cannot_assess` and skip Hermes.
+
+2. In `/opt/jarvise/.env`, set `JARVISE_HERMES_REVIEW_API_KEY` to the same value as that profile `API_SERVER_KEY`. Set `JARVISE_HERMES_REVIEW_TOKEN` to a new inbound token, at least 16 characters, and not the same value as `JARVISE_HERMES_INGEST_TOKEN`. Leave `JARVISE_HERMES_REVIEW_PROFILE` unset or set it to `reviewer`. An empty profile fail-closes. Do not send the adapter to plain `/v1/runs`.
+
+3. From `/opt/jarvise`, with the prod overlay, name each service. Do not run a bare `docker compose --profile hermes up -d`. Do not `compose down -v` or prune volumes. GitHub Deploy rebuilds `jobs` and does not start the `hermes` profile, so after this change is on the checkout the owner recreates the named services:
+
+```bash
+cd /opt/jarvise
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes build hermes hermes-ingest
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes up -d hermes
+docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes up -d hermes-ingest
+docker compose -f docker-compose.yml -f docker-compose.prod.yml build jobs
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d jobs
+```
+
+4. Render with `infra/docker/render-n8n-hermes-ingest.sh`. The environment must contain `JARVISE_HERMES_INGEST_TOKEN`, `JARVISE_JOBS_TOKEN`, and `JARVISE_HERMES_REVIEW_TOKEN`. The script refuses when any of them is unset, still the placeholder, or shorter than 16 characters. It does not print the values. The two digest files render to the same bytes as before this workflow existed. Only `jarvise-hermes-reviewer.json` receives the review token. `render-n8n-jobs-workflows.sh` skips that file, so a jobs-only render cannot import a half-filled copy. Import with the printed `docker exec` lines. Import leaves the workflow inactive.
+
+5. Turn the dry-run on only with owner OK. Set `HERMES_REVIEWER_ENABLED=1` in `/opt/jarvise/.env` (catalog key `REVIEWER_ENABLED`; a blank value stays 0) and recreate `jobs`. Then activate `jrvsHermesReviewer1m` in the n8n UI. Until both are on, prepare is a no-op or the schedule does not fire.
+
+n8n cannot read the catalog or the hermes-ingest env. The cron is fixed at every minute. Prepare and both finish nodes use 30000 ms, which covers the 15 s Telegram client on finish. Both `/review` nodes use 120000 ms: default `REVIEWER_TIMEOUT_S` of 60 s plus 60 s for gateway stop and readback. Raise those two node timeouts before raising `REVIEWER_TIMEOUT_S`. If n8n cuts the call, finish does not run, and the claim expires after `REVIEWER_CLAIM_TTL_S` (default 600) with no owner message. A non-200 from `/review` (429 while another review holds the one slot) takes that same path. `retryOnFail` stays off. The second `/review` node is the one fallback.
+
+### E1–E4
+
+- E1. The hermes image build time is later than the merge time, and the container start time is later than the deploy time. Compare `docker inspect` times with the merge commit. Do not print env values.
+- E2. The gateway log lists `reviewer` in `served_profiles`. `GET http://hermes:8642/p/reviewer/v1/toolsets` with the reviewer API key returns an empty list. Do not print the key.
+- E3. Three consecutive real reviewer comments reach the owner, and the Main cards are unchanged.
+- E4. The recreate ran outside 08:13–08:21 Asia/Bangkok and outside minutes :18–:26 of hours 00, 04, 08, 12, 16, and 20.
+
+The reviewer sends a separate owner message. The Main card is never blocked and is never edited.

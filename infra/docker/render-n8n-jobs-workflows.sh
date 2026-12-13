@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Render __JARVISE_JOBS_TOKEN__ from the environment into a temp directory.
-# Does not print the token. Does not render jarvise-live-reconcile.json
-# or the Hermes digest workflows (those also carry the Hermes ingest token).
+# Does not print the token. Does not render jarvise-live-reconcile.json,
+# the Hermes digest workflows (those also carry the Hermes ingest token),
+# or jarvise-hermes-reviewer.json (that file also carries the review token).
 # Does not edit /opt/jarvise/.env.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -37,6 +38,7 @@ skip = {
         "jarvise-live-reconcile.json",
         "jarvise-hermes-ingest.json",
         "jarvise-hermes-backfill.json",
+        "jarvise-hermes-reviewer.json",
     }
 for path in sorted(src.glob("*.json")):
     if path.name in skip:
@@ -56,6 +58,7 @@ for name in (
         "jarvise-live-reconcile.json",
         "jarvise-hermes-ingest.json",
         "jarvise-hermes-backfill.json",
+        "jarvise-hermes-reviewer.json",
     ):
     if (out / name).exists():
         raise SystemExit(f"refusing to leave a rendered {name}")
@@ -63,7 +66,7 @@ for name in (
 print(f"rendered {len(manifest)} workflows")
 PY
 echo "Skipped jarvise-live-reconcile.json. Do not import or publish it while live trading is off."
-echo "Skipped Hermes digest workflows. Render them only with infra/docker/render-n8n-hermes-ingest.sh."
+echo "Skipped Hermes digest workflows and jarvise-hermes-reviewer.json. Render them only with infra/docker/render-n8n-hermes-ingest.sh."
 echo "CLI import deactivates a workflow and does not activate it. publish:workflow needs a restart, or activate in the n8n UI."
 echo "Import the rendered files, then delete them. Do not copy a root 0600 file into the container (EACCES):"
 echo "Run publish only when the import on that line exits 0. The import exit status is n8n's status."

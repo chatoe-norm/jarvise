@@ -206,6 +206,7 @@ def test_migrations_are_numbered_and_idempotent(tmp_path: Path) -> None:
         True,
         True,
         True,
+        True,  # 57 hermes_review: CREATE IF NOT EXISTS, additive like migration 56
     ]
     conn = open_db(tmp_path / "m.db")
     assert schema_version(conn) == SCHEMA_VERSION
