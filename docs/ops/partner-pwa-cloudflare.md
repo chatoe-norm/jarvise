@@ -20,7 +20,7 @@ Live NS are already Cloudflare (`cass` / `rayden`). An export that only has SOA/
 
 Ready-to-import BIND file: [`normfintech.cloud.dns.bind.txt`](normfintech.cloud.dns.bind.txt)
 
-1. Create Pages project `normfintech` (or edit the `*.pages.dev` targets in that file).
+1. Create Pages project `normfintech` with production branch `main` (or edit the `*.pages.dev` targets in that file).
 2. Cloudflare dashboard → [DNS Records](https://dash.cloudflare.com/19ae2d98720acc1a945cc44d5af54f47/normfintech.cloud/dns/records) → **Import and Export** → upload the BIND file → keep proxy on.
 3. Or skip the file and let Pages **Custom domains** create the apex/`www` records after deploy.
 
@@ -30,24 +30,27 @@ Do not edit Hostinger hPanel DNS while NS point at Cloudflare — those changes 
 
 After CI passes on `main`, job `deploy-partner-pages` in `.github/workflows/deploy.yml` builds `web-partner` and deploys `web-partner/dist` to Cloudflare Pages at the SHA CI tested.
 
+Pages project `normfintech` must already exist with production branch `main`. Otherwise `wrangler pages deploy --branch main` creates a preview. If the project is Git-integrated, disable Cloudflare automatic production builds so they cannot bypass this CI gate.
+
+When `main` has moved past the tested SHA, the job prints a notice and exits 0 without uploading. The newer commit's CI run deploys Pages. A failed or unreadable `git ls-remote` fails the job and does not upload.
+
 Required repository secrets:
 
 - `CLOUDFLARE_API_TOKEN` — scoped token: Account > Cloudflare Pages > Edit only
 - `CLOUDFLARE_ACCOUNT_ID`
 
-Optional repository variables (the job uses the default when unset):
+Optional repository variables:
 
-- `PARTNER_API_BASE` — build-time `VITE_PARTNER_API_BASE` (default `https://partner-api.normfintech.cloud`)
+- `PARTNER_API_BASE` — build-time `VITE_PARTNER_API_BASE`. An empty value falls back to `https://partner-api.normfintech.cloud`, the same default as an unset variable
 - `CLOUDFLARE_PAGES_PROJECT` — Pages project name (default `normfintech`)
 
 The deploy fails with a clear error when either secret is missing. It does not print secret values.
 
 Manual fallback (Direct Upload):
 
-1. Build: `cd web-partner && npm ci && npm run build`
-2. Create or update a Pages project named `normfintech`; output directory `web-partner/dist`
+1. Build with the API origin inlined: `cd web-partner && npm ci && VITE_PARTNER_API_BASE=https://partner-api.normfintech.cloud npm run build`
+2. Upload `web-partner/dist` to the existing Pages project `normfintech` (production branch `main`)
 3. Custom domain `normfintech.cloud` (and `www` if desired)
-4. Set Pages env `VITE_PARTNER_API_BASE` at **build** time to the Tunnel HTTPS origin that serves `/api/partner` (for example `https://partner-api.normfintech.cloud`), or leave empty and put the API on the same host via Tunnel/Workers route
 
 ## Tunnel (API only)
 
