@@ -48,7 +48,7 @@ The deploy fails with a clear error when either secret is missing. It does not p
 
 Manual fallback:
 
-1. Build with the API origin inlined: `cd web-partner && npm ci && VITE_PARTNER_API_BASE=https://partner-api.normfintech.cloud npm run build`
+1. Build with the API origin inlined: `(cd web-partner && npm ci && VITE_PARTNER_API_BASE=https://partner-api.normfintech.cloud npm run build)`
 2. Upload with `npx wrangler@4 pages deploy web-partner/dist --project-name normfintech --branch main` (Cloudflare dashboard Direct Upload only if the project is not Git-integrated)
 3. Custom domain `normfintech.cloud` (and `www` if desired)
 

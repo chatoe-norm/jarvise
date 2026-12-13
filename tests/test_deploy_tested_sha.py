@@ -18,8 +18,9 @@ OPS = ROOT / "docs" / "deploy" / "ops.md"
 
 _BLOCK = re.compile(r"# >>> deploy-sha.*?\n(.*?)# <<< deploy-sha", re.S)
 _JOB = re.compile(r"(?ms)^  (?P<name>[^:\n]+):\n.*?(?=^  [^ \n]|\Z)")
-_RUN_BLOCK = re.compile(r"^[ ]*run: (?P<kind>[|>])[+-]?[ ]*(?:#.*)?$")
-_RUN_INLINE = re.compile(r"^[ ]*run:[ ]+(?![|>])(.*)$")
+# `run:` or list-item `- run:` (inline and block). A step written only as `- run:` is still a script.
+_RUN_BLOCK = re.compile(r"^[ ]*(?:-[ ]+)?run: (?P<kind>[|>])[+-]?[ ]*(?:#.*)?$")
+_RUN_INLINE = re.compile(r"^[ ]*(?:-[ ]+)?run:[ ]+(?![|>])(.*)$")
 
 
 def _job_yaml(text: str, name: str) -> str:
@@ -30,8 +31,16 @@ def _job_yaml(text: str, name: str) -> str:
     raise AssertionError(name)
 
 
+def _workflow_run_if(job_yaml: str) -> str:
+    """Folded job `if:` body (workflow_run conclusion, event, and branch)."""
+    match = re.search(r"^    if: >-\n(?P<body>(?:      .+\n)+)", job_yaml, re.M)
+    if match is None:
+        raise AssertionError("workflow_run if")
+    return match.group("body")
+
+
 def _run_bodies(job_yaml: str, *, pipes_only: bool = False) -> list[str]:
-    """Script text of every `run:` in a job: `run: |`, `run: >`, and inline `run:`."""
+    """Script text of every `run:` in a job, including list-item `- run:`."""
     lines = job_yaml.splitlines(keepends=True)
     bodies: list[str] = []
     index = 0
@@ -172,14 +181,18 @@ def test_skip_is_visible_in_the_workflow_log() -> None:
 
 def test_workflow_serialises_and_passes_head_sha_through_env() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
+    job = _job_yaml(text, "deploy")
     # Job level: a run skipped by `if` must not take the one pending slot from a green run.
+    # No workflow-level concurrency key. The VPS group, gate, and SHA live on this job only.
     assert not re.search(r"^concurrency:", text, re.M)
     assert re.search(
-        r"^    concurrency:\n      group: deploy-main\n      cancel-in-progress: false$", text, re.M
+        r"^    concurrency:\n      group: deploy-main\n      cancel-in-progress: false$",
+        job,
+        re.M,
     )
-    assert text.index("    if: >-") < text.index("    concurrency:")
-    assert "DEPLOY_SHA: ${{ github.event.workflow_run.head_sha }}" in text
-    pipe_runs = _run_bodies(_job_yaml(text, "deploy"), pipes_only=True)
+    assert job.index("    if: >-") < job.index("    concurrency:")
+    assert "DEPLOY_SHA: ${{ github.event.workflow_run.head_sha }}" in job
+    pipe_runs = _run_bodies(job, pipes_only=True)
     assert pipe_runs
     run_lines = pipe_runs[0]
     assert "${{" not in run_lines
@@ -189,12 +202,18 @@ def test_workflow_serialises_and_passes_head_sha_through_env() -> None:
     assert 'sudo -n "$script" "$DEPLOY_SHA"' in run_lines
     # The fallback is exactly the previous call.
     assert '\n            sudo "$script"\n' in run_lines
-    assert "github.event.workflow_run.conclusion == 'success'" in text
+    assert "github.event.workflow_run.conclusion == 'success'" in job
 
 
 def test_partner_pages_job_deploys_tested_sha_without_run_expressions() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
     job = _job_yaml(text, "deploy-partner-pages")
+    pages_gate = _workflow_run_if(job)
+    assert pages_gate == _workflow_run_if(_job_yaml(text, "deploy"))
+    assert "github.event.workflow_run.conclusion == 'success'" in pages_gate
+    assert "github.event.workflow_run.event == 'push'" in pages_gate
+    assert "github.event.workflow_run.head_branch == 'main'" in pages_gate
+    assert job.index("    if: >-") < job.index("    concurrency:")
     assert re.search(
         r"^    concurrency:\n      group: deploy-partner-pages-main\n"
         r"      cancel-in-progress: false\n      queue: max$",
@@ -221,16 +240,40 @@ def test_partner_pages_job_deploys_tested_sha_without_run_expressions() -> None:
     assert "40 lowercase hex" in deploy_run
     assert "::error::git ls-remote origin refs/heads/main failed" in deploy_run
     assert "empty or unexpected output" in deploy_run
-    notice = deploy_run.index("::notice::Pages deploy skipped because main moved past the tested commit")
-    notice_line = deploy_run[notice:].split("\n", 1)[0]
+    notice_text = "::notice::Pages deploy skipped because main moved past the tested commit"
+    stale_if = 'if [[ "$tip" != "$DEPLOY_SHA" ]]; then'
+    stale_at = deploy_run.index(stale_if)
+    fi_match = re.search(r"(?m)^[ ]*fi[ ]*$", deploy_run[stale_at:])
+    assert fi_match is not None
+    fi_at = stale_at + fi_match.start()
+    branch = deploy_run[stale_at:fi_at]
+    notice = branch.index(notice_text)
+    notice_line = branch[notice:].split("\n", 1)[0]
     assert "the newer commit's CI run deploys it" not in notice_line
     assert "deploys" not in notice_line
-    assert "exit 0" in deploy_run[notice:]
-    # Inline `run:` and folded `run: >` are script bodies, same as `run: |`.
+    assert branch.index("exit 0") > notice
+    assert "npx --yes wrangler@4" not in branch
+    assert deploy_run.index("npx --yes wrangler@4") > fi_at
+    # Inline `run:`, folded `run: >`, and list-item `- run:` are script bodies, same as `run: |`.
     inline = _run_bodies(_job_yaml("  demo:\n    run: echo ${{ secrets.X }}\n", "demo"))
     folded = _run_bodies(_job_yaml("  demo:\n    run: >\n      echo ${{ vars.X }}\n", "demo"))
+    listed = _run_bodies(_job_yaml("  demo:\n    - run: echo ${{ secrets.Y }}\n", "demo"))
+    listed_block = _run_bodies(_job_yaml("  demo:\n    - run: |\n        echo ${{ secrets.Z }}\n", "demo"))
+    listed_fold = _run_bodies(_job_yaml("  demo:\n    - run: >\n        echo ${{ vars.W }}\n", "demo"))
+    listed_pipes = _run_bodies(
+        _job_yaml("  demo:\n    - run: |\n        echo pin\n    - run: echo ${{ secrets.N }}\n", "demo"),
+        pipes_only=True,
+    )
     assert "${{" in inline[0]
     assert "${{" in folded[0]
+    assert listed == ["echo ${{ secrets.Y }}"]
+    assert "echo ${{ secrets.Z }}" in listed_block[0]
+    assert "${{" in listed_block[0]
+    assert "echo ${{ vars.W }}" in listed_fold[0]
+    assert "${{" in listed_fold[0]
+    assert len(listed_pipes) == 1
+    assert "echo pin" in listed_pipes[0]
+    assert "secrets.N" not in listed_pipes[0]
 
 
 def test_ops_doc_describes_the_pin() -> None:
