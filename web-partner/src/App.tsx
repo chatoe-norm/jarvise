@@ -23,6 +23,7 @@ import {
 } from "./api";
 import { BANK_OPTIONS, buildKycFormText } from "./banks";
 import { MAX_DEPOSIT_THB_DEFAULT, canonicalThb } from "./depositAmount";
+import { LOCK_TOAST_FALLBACK, dockButtonState } from "./dockButtons";
 import { PRIVACY_BODY, TERMS_BODY } from "./legal";
 import { cooldownRefreshDelay } from "./usernameCooldown";
 import { USERNAME_INVALID_CHARS_TH, usernameCharsetOk, usernameHint } from "./usernameRule";
@@ -430,6 +431,7 @@ function Dashboard() {
     otpauth_uri: string;
   } | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const [lockNote, setLockNote] = useState<string | null>(null);
   const [busy, setBusySafe] = useState(false);
 
   // Local time the card (and its quote) arrived. Expiry = this + server-side remaining time,
@@ -440,6 +442,7 @@ function Dashboard() {
     const data = await fetchCard();
     setCard(data);
     setCardReceivedAt(Date.now());
+    setLockNote(null);
   }
 
   function onCooldownEnded() {
@@ -555,7 +558,11 @@ function Dashboard() {
       ro.disconnect();
       document.documentElement.style.removeProperty("--dock-h");
     };
-  }, [view, card?.buttons]);
+  }, [view, card?.buttons, lockNote]);
+
+  useEffect(() => {
+    setLockNote(null);
+  }, [view]);
 
   const profileText = useMemo(() => {
     if (!card?.profile?.ok) return "อ่านโปรไฟล์ไม่ได้";
@@ -573,6 +580,7 @@ function Dashboard() {
   async function onButton(action: string) {
     setError(null);
     setMessage(null);
+    setLockNote(null);
     try {
       if (action === "pp:v") {
         await refresh();
@@ -599,7 +607,7 @@ function Dashboard() {
         return;
       }
       if (action === "pp:lk") {
-        setError("มีเงินโอนที่ยังไม่บันทึก — รอแอดมิน");
+        setLockNote("มีเงินโอนที่ยังไม่บันทึก — รอแอดมิน");
         return;
       }
       if (action.startsWith("pp:rq:")) {
@@ -612,6 +620,12 @@ function Dashboard() {
     } catch (err) {
       setError(err instanceof Error ? err.message : "error");
     }
+  }
+
+  function onLockedTap(lockToast: string | null) {
+    setError(null);
+    setMessage(null);
+    setLockNote(lockToast || LOCK_TOAST_FALLBACK);
   }
 
   async function onSaveUsername(name: string): Promise<boolean> {
@@ -702,6 +716,7 @@ function Dashboard() {
             type="button"
             onClick={() => {
               setError(null);
+              setLockNote(null);
               refresh().catch((err: unknown) =>
                 setError(err instanceof Error ? err.message : "error"),
               );
@@ -716,15 +731,29 @@ function Dashboard() {
 
   const homeActions = card
     ? [
-        ...card.buttons.map((btn) => ({
-          key: btn.action + btn.text,
-          text: btn.text,
-          onClick: () => void onButton(btn.action),
-        })),
+        ...card.buttons.map((btn) => {
+          const choice = dockButtonState(btn);
+          return {
+            key: choice.key,
+            text: choice.text,
+            locked: choice.locked,
+            onClick: () => {
+              if (choice.locked) {
+                onLockedTap(choice.lockToast);
+                return;
+              }
+              void onButton(choice.action);
+            },
+          };
+        }),
         {
           key: "security",
           text: "ความปลอดภัย (passkey / 2FA)",
-          onClick: () => setView("security"),
+          locked: false,
+          onClick: () => {
+            setLockNote(null);
+            setView("security");
+          },
         },
       ]
     : [];
@@ -791,14 +820,22 @@ function Dashboard() {
 
       {view === "home" && card ? (
         <nav ref={dockRef} className="dock" aria-label="เมนูพาร์ทเนอร์">
+          <p className="dock-note" role="status" aria-live="polite">
+            {lockNote}
+          </p>
           <div className="dock-grid">
             {homeActions.map((item, idx) => {
               const oddLast = homeActions.length % 2 === 1 && idx === homeActions.length - 1;
+              const className = [item.locked ? "dock-locked" : "", oddLast ? "dock-span" : ""]
+                .filter(Boolean)
+                .join(" ");
               return (
                 <button
                   key={item.key}
                   type="button"
-                  className={oddLast ? "dock-span" : undefined}
+                  className={className || undefined}
+                  aria-disabled={item.locked ? true : undefined}
+                  aria-label={item.locked ? `${item.text} (ล็อก)` : undefined}
                   onClick={item.onClick}
                 >
                   {item.text}

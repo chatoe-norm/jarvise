@@ -525,3 +525,25 @@ button:disabled {
 .dock-span {
   grid-column: 1 / -1;
 }
+
+.dock-grid button.dock-locked {
+  opacity: 0.5;
+  box-shadow: none;
+  cursor: pointer;
+}
+
+.dock-note {
+  max-width: 640px;
+  margin: 0 auto 8px;
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1.35;
+  text-align: center;
+}
+
+.dock-note:empty {
+  margin: 0;
+  padding: 0;
+  min-height: 0;
+  line-height: 0;
+}

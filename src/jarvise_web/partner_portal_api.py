@@ -41,6 +41,15 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/partner", tags=["partner"])
 
 _KIND_CODE = {"cv": "convert", "wd": "withdraw_profit", "cl": "close"}
+# Active-card NAV slots in portal._card_buttons. The label is the real menu name;
+# Telegram may replace ``text`` with a lock label, and the web must not.
+_NAV_SLOT: dict[tuple[int, int], str] = {(1, 0): "cv", (1, 1): "wd", (2, 0): "cl"}
+_NAV_CODES: frozenset[str] = frozenset({"cv", "wd", "cl"})
+_NAV_DISPLAY_TEXT: dict[str, str] = {
+    "cv": "🔁 ทบกำไร",
+    "wd": "💸 ถอนกำไร",
+    "cl": "🚪 ปิดพอร์ต",
+}
 _SLIP_MAX_BYTES = 5 * 1024 * 1024
 _SLIP_TYPES = frozenset({"image/jpeg", "image/png", "image/webp", "application/pdf"})
 _RATE_WINDOW_MS = 3_600_000
@@ -277,6 +286,74 @@ def _refuse_if_unapproved(conn: Any, partner_id: str) -> JSONResponse | None:
     )
 
 
+def _nav_code(action: str, row_index: int, col_index: int) -> str | None:
+    """NAV code for one button. ``pp:rq:*`` names itself; identical ``pp:lk`` uses the slot."""
+    if action == "pp:lk":
+        return _NAV_SLOT.get((row_index, col_index))
+    code = action.removeprefix("pp:rq:")
+    if code != action and code in _NAV_CODES:
+        return code
+    return None
+
+
+def _nav_locks(
+    conn: Any,
+    row: Any,
+    av: Any,
+    *,
+    now_ms: int,
+) -> dict[str, Any]:
+    """Rule locks for an active card (``portal._locks_for_row``). No writes.
+
+    Unrecorded is not applied here. ``_build_card`` already wrote it as ``pp:lk``,
+    and ``_web_card_buttons`` copies ``portal._UNRECORDED_LOCK`` from that action.
+    """
+    if str(row["status"]) != "active":
+        return {}
+    nav = portal._nav_for_rules(conn, av) if isinstance(av, AccountValue) else None  # noqa: SLF001
+    return portal._locks_for_row(conn, row, nav=nav, now_ms=now_ms)  # noqa: SLF001
+
+
+def _web_card_buttons(
+    markup: dict[str, Any] | None,
+    *,
+    partner_status: str,
+    locks: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Keep Telegram ``text``/``action``. NAV buttons add a stable menu name and lock.
+
+    A rendered ``pp:lk`` is the unrecorded lock. ``pp:rq:<code>`` uses ``locks``
+    from ``_locks_for_row`` only, even when a later unrecorded read disagrees.
+    """
+    if not markup:
+        return []
+    active = partner_status == "active"
+    buttons: list[dict[str, Any]] = []
+    for row_index, line in enumerate(markup.get("inline_keyboard") or []):
+        for col_index, btn in enumerate(line):
+            action = str(btn.get("callback_data") or "")
+            item: dict[str, Any] = {
+                "text": str(btn.get("text") or ""),
+                "action": action,
+            }
+            code = _nav_code(action, row_index, col_index) if active else None
+            if code is None:
+                item["locked"] = False
+            else:
+                lock: Any = (
+                    portal._UNRECORDED_LOCK  # noqa: SLF001
+                    if action == "pp:lk"
+                    else locks.get(code)
+                )
+                item["code"] = code
+                item["display_text"] = _NAV_DISPLAY_TEXT[code]
+                item["locked"] = lock is not None
+                item["lock_code"] = None if lock is None else str(lock.code)
+                item["lock_toast"] = None if lock is None else str(lock.toast)
+            buttons.append(item)
+    return buttons
+
+
 def _card_payload(conn: Any, row: Any, *, now_ms: int) -> dict[str, Any]:
     approval = auth.approval_status(conn, str(row["id"]))
     google_client_id = (os.environ.get("JARVISE_PARTNER_GOOGLE_CLIENT_ID") or "").strip() or None
@@ -317,16 +394,6 @@ def _card_payload(conn: Any, row: Any, *, now_ms: int) -> dict[str, Any]:
         futures = None
     av = portal._read_v_cached(conn, futures, now_ms=now_ms)  # noqa: SLF001
     text, markup = portal._build_card(conn, row, av, now_ms=now_ms, futures=futures)  # noqa: SLF001
-    buttons: list[dict[str, Any]] = []
-    if markup:
-        for line in markup.get("inline_keyboard") or []:
-            for btn in line:
-                buttons.append(
-                    {
-                        "text": str(btn.get("text") or ""),
-                        "action": str(btn.get("callback_data") or ""),
-                    }
-                )
     account_value = av.value if isinstance(av, AccountValue) else None
     valuation_pending = False
     if str(row["status"]) == "active":
@@ -335,6 +402,11 @@ def _card_payload(conn: Any, row: Any, *, now_ms: int) -> dict[str, Any]:
             valuation_pending = status != "clear"
         except Exception:  # noqa: BLE001
             valuation_pending = True
+    buttons = _web_card_buttons(
+        markup,
+        partner_status=str(row["status"]),
+        locks=_nav_locks(conn, row, av, now_ms=now_ms),
+    )
     pdata = profile.profile_data(
         conn,
         str(row["id"]),
