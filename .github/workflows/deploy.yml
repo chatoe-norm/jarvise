@@ -44,9 +44,11 @@ jobs:
     # Independent of the VPS deploy-main group, so this never waits on or cancels that deploy.
     # A newer run waits; it never cancels a Pages deploy mid-way.
     # Job level, so a run skipped by `if` never takes the pending slot from a green one.
+    # queue: max keeps every waiting run, so a late older CI cannot drop a newer one still waiting.
     concurrency:
       group: deploy-partner-pages-main
       cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -86,6 +88,7 @@ jobs:
             exit 1
           fi
           # Skip when main moved. ls-remote must be exactly <sha><TAB>refs/heads/main or we fail.
+          # Anonymous read: the lookup relies on this repository being public. A failed lookup fails closed with ::error::.
           if [[ ! "${DEPLOY_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::DEPLOY_SHA must be 40 lowercase hex characters; refusing to upload"
             exit 1
@@ -103,7 +106,7 @@ jobs:
             exit 1
           fi
           if [[ "$tip" != "$DEPLOY_SHA" ]]; then
-            echo "::notice::Pages deploy skipped because main moved past the tested commit ${DEPLOY_SHA} (main is now ${tip}) and the newer commit's CI run deploys it"
+            echo "::notice::Pages deploy skipped because main moved past the tested commit ${DEPLOY_SHA} (main is now ${tip})"
             exit 0
           fi
           npx --yes wrangler@4 pages deploy web-partner/dist --project-name "$PAGES_PROJECT" --branch main --commit-hash "$DEPLOY_SHA"

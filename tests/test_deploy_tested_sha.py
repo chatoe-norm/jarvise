@@ -196,7 +196,8 @@ def test_partner_pages_job_deploys_tested_sha_without_run_expressions() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
     job = _job_yaml(text, "deploy-partner-pages")
     assert re.search(
-        r"^    concurrency:\n      group: deploy-partner-pages-main\n      cancel-in-progress: false$",
+        r"^    concurrency:\n      group: deploy-partner-pages-main\n"
+        r"      cancel-in-progress: false\n      queue: max$",
         job,
         re.M,
     )
@@ -221,7 +222,9 @@ def test_partner_pages_job_deploys_tested_sha_without_run_expressions() -> None:
     assert "::error::git ls-remote origin refs/heads/main failed" in deploy_run
     assert "empty or unexpected output" in deploy_run
     notice = deploy_run.index("::notice::Pages deploy skipped because main moved past the tested commit")
-    assert "the newer commit's CI run deploys it" in deploy_run[notice:]
+    notice_line = deploy_run[notice:].split("\n", 1)[0]
+    assert "the newer commit's CI run deploys it" not in notice_line
+    assert "deploys" not in notice_line
     assert "exit 0" in deploy_run[notice:]
     # Inline `run:` and folded `run: >` are script bodies, same as `run: |`.
     inline = _run_bodies(_job_yaml("  demo:\n    run: echo ${{ secrets.X }}\n", "demo"))

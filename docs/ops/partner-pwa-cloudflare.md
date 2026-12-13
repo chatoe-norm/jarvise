@@ -32,7 +32,7 @@ After CI passes on `main`, job `deploy-partner-pages` in `.github/workflows/depl
 
 Pages project `normfintech` must already exist with production branch `main`. Otherwise `wrangler pages deploy --branch main` creates a preview. If the project is Git-integrated, disable Cloudflare automatic production builds so they cannot bypass this CI gate.
 
-When `main` has moved past the tested SHA, the job prints a notice and exits 0 without uploading. The newer commit's CI run deploys Pages. A failed or unreadable `git ls-remote` fails the job and does not upload.
+When `main` has moved past the tested SHA, the job prints a notice and exits 0 without uploading. If Pages is stale, check the latest main run or use the manual fallback. A failed or unreadable `git ls-remote` fails the job and does not upload.
 
 Required repository secrets:
 
@@ -46,10 +46,10 @@ Optional repository variables:
 
 The deploy fails with a clear error when either secret is missing. It does not print secret values.
 
-Manual fallback (Direct Upload):
+Manual fallback:
 
 1. Build with the API origin inlined: `cd web-partner && npm ci && VITE_PARTNER_API_BASE=https://partner-api.normfintech.cloud npm run build`
-2. Upload `web-partner/dist` to the existing Pages project `normfintech` (production branch `main`)
+2. Upload with `npx wrangler@4 pages deploy web-partner/dist --project-name normfintech --branch main` (Cloudflare dashboard Direct Upload only if the project is not Git-integrated)
 3. Custom domain `normfintech.cloud` (and `www` if desired)
 
 ## Tunnel (API only)
