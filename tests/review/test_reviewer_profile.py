@@ -1,0 +1,171 @@
+"""Reviewer profile gates A1, A2, A5, A6, and D4.
+
+Toolsets go through the Hermes v0.23.4 loader when ``hermes_cli`` imports, and
+through the mirrored loader otherwise. Checks call that loader. They do not
+treat the YAML text as the result.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+from tests.test_compose_env import _service_env
+
+from jarvise_intel.hermes_profile import (
+    API_SERVER_DEFAULT_TOOLSETS,
+    enabled_api_server_toolsets,
+    load_profile_config,
+    memory_flags,
+    profile_problems,
+    served_profile_names,
+    system_prompt,
+)
+from jarvise_trader.catalog import settings_catalog
+
+ROOT = Path(__file__).resolve().parents[2]
+PROFILE = ROOT / "config" / "hermes" / "profiles" / "reviewer" / "config.yaml"
+SOUL = ROOT / "config" / "hermes" / "profiles" / "reviewer" / "SOUL.md"
+INSTALLER = ROOT / "infra" / "docker" / "install_hermes_reviewer_profile.py"
+INIT = ROOT / "infra" / "docker" / "init-hermes-plugins.sh"
+COMPOSE = ROOT / "docker-compose.yml"
+
+
+def _load() -> dict:
+    return load_profile_config(PROFILE)
+
+
+def _closed(config: dict) -> None:
+    problems = profile_problems(config)
+    if problems:
+        raise AssertionError(",".join(problems))
+
+
+def _installer() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("install_hermes_reviewer_profile", INSTALLER)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_a1_reviewer_profile_tools_are_empty() -> None:
+    config = _load()
+    assert enabled_api_server_toolsets(config) == []
+    _closed(config)
+    assert memory_flags(config) == (False, False)
+    soul = SOUL.read_text(encoding="utf-8")
+    assert "range_pos" in soul
+    assert "JSON" in soul
+
+
+def test_a2_terminal_mutation_is_detected() -> None:
+    config = _load()
+    config["platform_toolsets"]["api_server"] = ["terminal"]
+    assert "terminal" in enabled_api_server_toolsets(config)
+    with pytest.raises(AssertionError, match="tools"):
+        _closed(config)
+
+
+def test_a2_mcp_server_mutation_is_detected() -> None:
+    config = _load()
+    config["mcp_servers"] = {"probe": {"enabled": True, "command": "true"}}
+    assert enabled_api_server_toolsets(config) == []
+    _closed(config)
+    config["platform_toolsets"]["api_server"] = ["probe"]
+    assert enabled_api_server_toolsets(config) == ["probe"]
+    with pytest.raises(AssertionError, match="tools"):
+        _closed(config)
+
+
+def test_a5_missing_api_server_key_loads_default_toolsets() -> None:
+    config = _load()
+    del config["platform_toolsets"]["api_server"]
+    loaded = enabled_api_server_toolsets(config)
+    assert loaded == list(API_SERVER_DEFAULT_TOOLSETS)
+    assert len(loaded) == 14
+    assert "terminal" in loaded
+    assert "file" in loaded
+    with pytest.raises(AssertionError, match="tools"):
+        _closed(config)
+
+
+def test_a6_memory_off_omits_store_block() -> None:
+    config = _load()
+    prompt = system_prompt(
+        config,
+        SOUL.read_text(encoding="utf-8"),
+        memory_entries=["secret-memory-note"],
+        user_entries=["secret-user-note"],
+    )
+    assert "MEMORY (your personal notes)" not in prompt
+    assert "USER PROFILE (who the user is)" not in prompt
+    assert "secret-memory-note" not in prompt
+    assert "secret-user-note" not in prompt
+
+
+def test_a6_memory_flag_mutation_injects_store_block() -> None:
+    config = _load()
+    config["memory"]["memory_enabled"] = True
+    prompt = system_prompt(
+        config,
+        "soul",
+        memory_entries=["secret-memory-note"],
+        user_entries=["secret-user-note"],
+    )
+    assert "MEMORY (your personal notes)" in prompt
+    assert "secret-memory-note" in prompt
+    assert "USER PROFILE (who the user is)" not in prompt
+    with pytest.raises(AssertionError, match="memory"):
+        _closed(config)
+
+
+def test_d4_fallback_providers_stay_empty() -> None:
+    assert _load()["fallback_providers"] == []
+    _closed(_load())
+
+
+def test_d4_fallback_providers_mutation_is_detected() -> None:
+    config = _load()
+    config["fallback_providers"] = ["openrouter"]
+    with pytest.raises(AssertionError, match="fallback_providers"):
+        _closed(config)
+
+
+def test_install_copies_profile_and_leaves_env(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "config.yaml").write_text(PROFILE.read_text(encoding="utf-8"), encoding="utf-8")
+    (source / "SOUL.md").write_text(SOUL.read_text(encoding="utf-8"), encoding="utf-8")
+    (source / ".env").write_text("API_SERVER_KEY=do-not-copy\n", encoding="utf-8")
+    home = tmp_path / "home"
+    dest = home / "profiles" / "reviewer"
+    dest.mkdir(parents=True)
+    env_file = dest / ".env"
+    env_file.write_text("API_SERVER_KEY=keep\n", encoding="utf-8")
+    before = env_file.read_bytes()
+    _installer().install_reviewer_profile(home, source)
+    assert env_file.read_bytes() == before
+    assert "do-not-copy" not in env_file.read_text(encoding="utf-8")
+    assert (dest / "config.yaml").read_text(encoding="utf-8") == (source / "config.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert served_profile_names(home) == ("default", "reviewer")
+    init = INIT.read_text(encoding="utf-8")
+    assert "install_hermes_reviewer_profile.py" in init
+    assert init.index('--seed "${HERMES_HOME}/config.yaml"') < init.index(
+        "install_hermes_reviewer_profile.py"
+    )
+
+
+def test_jobs_compose_forwards_reviewer_catalog_env() -> None:
+    jobs = _service_env(COMPOSE.read_text(encoding="utf-8"), "jobs")
+    hermes = _service_env(COMPOSE.read_text(encoding="utf-8"), "hermes")
+    assert "hermes-profile-reviewer:ro" in COMPOSE.read_text(encoding="utf-8")
+    for spec in settings_catalog():
+        if spec.key.startswith("REVIEWER_") or spec.key.startswith("LLM_BUDGET_"):
+            assert jobs.get(spec.env) == f"${{{spec.env}:-}}", spec.env
+    assert "JARVISE_HERMES_REVIEW_API_KEY" not in hermes
+    assert "JARVISE_HERMES_REVIEW_API_KEY" not in jobs

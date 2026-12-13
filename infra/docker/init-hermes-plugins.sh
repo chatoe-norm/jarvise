@@ -53,6 +53,18 @@ export HERMES_HOME HERMES_CONFIG_TEMPLATE="${CONFIG_TEMPLATE}"
 python3 "${CONFIG_HELPER}" --seed "${HERMES_HOME}/config.yaml"
 python3 "${CONFIG_HELPER}" "${HERMES_HOME}/config.yaml"
 
+# Reviewer profile: copy config.yaml and SOUL.md only. Never create or replace .env.
+REVIEWER_SRC="${HERMES_REVIEWER_PROFILE_SRC:-/opt/jarvise/hermes-profile-reviewer}"
+REVIEWER_INSTALLER="${HERMES_REVIEWER_INSTALLER:-/opt/jarvise/install_hermes_reviewer_profile.py}"
+if [ -f "${REVIEWER_SRC}/config.yaml" ]; then
+  if [ ! -f "${REVIEWER_INSTALLER}" ]; then
+    echo "[hermes-init] missing reviewer installer at ${REVIEWER_INSTALLER}" >&2
+    exit 1
+  fi
+  python3 "${REVIEWER_INSTALLER}" --home "${HERMES_HOME}" --source "${REVIEWER_SRC}"
+  echo "[hermes-init] reviewer profile installed"
+fi
+
 mkdir -p "${HERMES_HOME}/installs"
 
 run_as_hermes() {
@@ -69,7 +81,7 @@ run_as_hermes() {
 
 # Ensure hermes owns the plugin tree before probes (writable-home enable path).
 if [ "$(id -u)" = 0 ] && id hermes >/dev/null 2>&1; then
-  chown -R hermes:hermes "${HERMES_HOME}/plugins" "${HERMES_HOME}/installs" 2>/dev/null || true
+  chown -R hermes:hermes "${HERMES_HOME}/plugins" "${HERMES_HOME}/installs" "${HERMES_HOME}/profiles" 2>/dev/null || true
   chown hermes:hermes "${HERMES_HOME}/config.yaml" 2>/dev/null || true
 fi
 
@@ -82,7 +94,7 @@ echo "[hermes-init] enabling mcp-serve (no tool override)"
 # Prefer enable as hermes after chown (F5).
 run_as_hermes hermes plugins enable mcp-serve --no-allow-tool-override </dev/null
 if [ "$(id -u)" = 0 ] && id hermes >/dev/null 2>&1; then
-  chown -R hermes:hermes "${HERMES_HOME}/plugins" "${HERMES_HOME}/installs" "${HERMES_HOME}/config.yaml" 2>/dev/null || true
+  chown -R hermes:hermes "${HERMES_HOME}/plugins" "${HERMES_HOME}/installs" "${HERMES_HOME}/profiles" "${HERMES_HOME}/config.yaml" 2>/dev/null || true
 fi
 if ! run_as_hermes hermes mcp-serve --help >/dev/null 2>&1; then
   echo "[hermes-init] mcp-serve enable failed" >&2

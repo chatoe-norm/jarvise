@@ -1,0 +1,24 @@
+# Reviewer profile for Hermes v0.23.4.
+# The gateway serves this directory as /p/reviewer/ once it sits beside the
+# default profile (HERMES_HOME/profiles/reviewer). Two profiles turn multiplex on.
+#
+# profiles/reviewer/.env is not in git. Multiplex does not inherit the container
+# environment. On the VPS, with owner OK, write API_SERVER_KEY and
+# OPENROUTER_API_KEY into data/hermes/gateway/profiles/reviewer/.env
+# (the host path of $HERMES_HOME/profiles/reviewer/.env). Do not commit that file.
+#
+# platform_toolsets.api_server must stay an explicit empty list. Omitting the
+# key loads the api_server default: 14 toolsets, including terminal and file.
+
+model:
+  default: gpt-6.2-sol
+  provider: openrouter
+
+fallback_providers: []
+
+memory:
+  memory_enabled: false
+  user_profile_enabled: false
+
+platform_toolsets:
+  api_server: []

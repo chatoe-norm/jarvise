@@ -50,6 +50,8 @@ from jarvise_intel.gateway import (
     run_research,
     stop_run,
 )
+from jarvise_intel.review import cannot_assess, handle_review
+from jarvise_intel.review_settings import ReviewSettings, load_review_settings
 
 logger = logging.getLogger("jarvise_intel")
 
@@ -103,6 +105,9 @@ class AdapterConfig:
         self.deadline_s = float(os.environ.get("JARVISE_HERMES_DEADLINE_S", "600"))
         # Injected clock for tests; production uses wall clock.
         self.now: datetime | None = None
+        self.review: ReviewSettings = load_review_settings()
+        # Tests inject a gateway opener. Production uses urllib.
+        self.review_open_url: Any = None
 
     def shared_lock_path(self) -> Path:
         """Lock file both modes take before a paid run.
@@ -1281,6 +1286,9 @@ def make_handler(cfg: AdapterConfig) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
+            if path == "/review":
+                self._post_review()
+                return
             if path != "/ingest":
                 self._send(404, {"ok": False, "error": "not_found"})
                 return
@@ -1312,6 +1320,34 @@ def make_handler(cfg: AdapterConfig) -> type[BaseHTTPRequestHandler]:
                 self._send(400, {"ok": False, "error": "invalid_json"})
                 return
             code, payload = handle_ingest(cfg, body)
+            self._send(code, payload)
+
+        def _post_review(self) -> None:
+            if not _check_bearer(self.headers.get("Authorization"), cfg.review.token):
+                self._send(401, {"ok": False, "error": "unauthorized"})
+                return
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                self._send(415, cannot_assess("content_type"))
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self._send(400, cannot_assess("bad_length"))
+                return
+            if length <= 0 or length > cfg.review.max_body_bytes:
+                self._send(413, cannot_assess("body_too_large"))
+                return
+            raw = self.rfile.read(length)
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send(400, cannot_assess("invalid_json"))
+                return
+            if not isinstance(body, dict):
+                self._send(400, cannot_assess("invalid_json"))
+                return
+            code, payload = handle_review(cfg.review, body, open_url=cfg.review_open_url)
             self._send(code, payload)
 
     return Handler
