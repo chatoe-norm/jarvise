@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { dockButtonState } from "./dockButtons.ts";
+import { LOCK_TOAST_FALLBACK, dockButtonState } from "./dockButtons.ts";
 
 test("prefers display_text over the Telegram lock label", () => {
   const state = dockButtonState({
@@ -18,7 +18,7 @@ test("prefers display_text over the Telegram lock label", () => {
   assert.equal(state.locked, true);
   assert.equal(state.lockToast, "มีเงินโอนที่ยังไม่บันทึก — รอแอดมิน");
   assert.equal(state.action, "pp:lk");
-  assert.equal(state.key, "pp:lkcv");
+  assert.equal(state.key, "cv");
 });
 
 test("falls back to text when display_text is missing", () => {
@@ -31,9 +31,10 @@ test("falls back to text when display_text is missing", () => {
   assert.equal(state.text, "🔁 ทบกำไร");
   assert.equal(state.locked, false);
   assert.equal(state.lockToast, null);
+  assert.equal(state.key, "cv");
 });
 
-test("routes a lock toast only when the button is locked and the toast is non-empty", () => {
+test("shows a lock toast only when the button is locked", () => {
   const shown = dockButtonState({
     text: "🔒 ทบกำไร",
     action: "pp:rq:cv",
@@ -43,26 +44,7 @@ test("routes a lock toast only when the button is locked and the toast is non-em
     lock_toast: "ยังไม่มีกำไร ทำรายการนี้ไม่ได้",
   });
   assert.equal(shown.lockToast, "ยังไม่มีกำไร ทำรายการนี้ไม่ได้");
-
-  const missing = dockButtonState({
-    text: "🔒 ทบกำไร",
-    action: "pp:rq:cv",
-    code: "cv",
-    display_text: "🔁 ทบกำไร",
-    locked: true,
-    lock_toast: null,
-  });
-  assert.equal(missing.locked, true);
-  assert.equal(missing.lockToast, null);
-
-  const empty = dockButtonState({
-    text: "🔒 ทบกำไร",
-    action: "pp:rq:cv",
-    code: "cv",
-    locked: true,
-    lock_toast: "",
-  });
-  assert.equal(empty.lockToast, null);
+  assert.equal(shown.locked, true);
 
   const unlocked = dockButtonState({
     text: "🔁 ทบกำไร",
@@ -73,6 +55,25 @@ test("routes a lock toast only when the button is locked and the toast is non-em
   });
   assert.equal(unlocked.locked, false);
   assert.equal(unlocked.lockToast, null);
+});
+
+test("locked with empty or missing toast uses the fallback and does not route", () => {
+  for (const lock_toast of [undefined, null, ""]) {
+    const state = dockButtonState({
+      text: "🔒 ทบกำไร",
+      action: "pp:rq:cv",
+      code: "cv",
+      display_text: "🔁 ทบกำไร",
+      locked: true,
+      lock_toast,
+    });
+    assert.equal(state.locked, true);
+    assert.equal(state.lockToast, LOCK_TOAST_FALLBACK);
+    assert.equal(state.lockToast, "ตอนนี้ทำรายการนี้ไม่ได้");
+    // Dashboard calls onButton only when locked is false, so this action is not run.
+    assert.equal(state.action, "pp:rq:cv");
+    assert.notEqual(state.lockToast, null);
+  }
 });
 
 test("keeps non-NAV buttons on their own text and does not lock them", () => {
@@ -96,17 +97,27 @@ test("keeps non-NAV buttons on their own text and does not lock them", () => {
   assert.equal(stray.key, "pp:dep💰 แจ้งฝาก");
 });
 
-test("locked NAV buttons keep distinct keys when the Telegram label is shared", () => {
-  const keys = ["cv", "wd", "cl"].map(
-    (code) =>
-      dockButtonState({
-        text: "🔒 กำลังตรวจยอด",
-        action: "pp:lk",
-        code,
-        display_text: code,
-        locked: true,
-        lock_toast: "มีเงินโอนที่ยังไม่บันทึก — รอแอดมิน",
-      }).key,
-  );
-  assert.deepEqual(keys, ["pp:lkcv", "pp:lkwd", "pp:lkcl"]);
+test("NAV key is the code and stays the same when the action flips", () => {
+  const keys = ["cv", "wd", "cl"].map((code) => {
+    const locked = dockButtonState({
+      text: "🔒 กำลังตรวจยอด",
+      action: "pp:lk",
+      code,
+      display_text: code,
+      locked: true,
+      lock_toast: "มีเงินโอนที่ยังไม่บันทึก — รอแอดมิน",
+    });
+    const open = dockButtonState({
+      text: "🔁 ทบกำไร",
+      action: `pp:rq:${code}`,
+      code,
+      display_text: "🔁 ทบกำไร",
+      locked: false,
+    });
+    assert.equal(locked.key, code);
+    assert.equal(open.key, locked.key);
+    assert.notEqual(locked.action, open.action);
+    return locked.key;
+  });
+  assert.deepEqual(keys, ["cv", "wd", "cl"]);
 });

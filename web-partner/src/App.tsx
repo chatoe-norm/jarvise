@@ -23,7 +23,7 @@ import {
 } from "./api";
 import { BANK_OPTIONS, buildKycFormText } from "./banks";
 import { MAX_DEPOSIT_THB_DEFAULT, canonicalThb } from "./depositAmount";
-import { dockButtonState } from "./dockButtons";
+import { LOCK_TOAST_FALLBACK, dockButtonState } from "./dockButtons";
 import { PRIVACY_BODY, TERMS_BODY } from "./legal";
 import { cooldownRefreshDelay } from "./usernameCooldown";
 import { USERNAME_INVALID_CHARS_TH, usernameCharsetOk, usernameHint } from "./usernameRule";
@@ -425,22 +425,26 @@ function Dashboard() {
   const [kycChecking, setKycChecking] = useState(false);
   const kycCheckSeq = useRef(0);
   const dockRef = useRef<HTMLElement | null>(null);
+  const lockTapRef = useRef(false);
   const [totpInfo, setTotpInfo] = useState<{
     secret: string;
     recovery_code: string;
     otpauth_uri: string;
   } | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const [lockNote, setLockNote] = useState<string | null>(null);
   const [busy, setBusySafe] = useState(false);
 
   // Local time the card (and its quote) arrived. Expiry = this + server-side remaining time,
   // so a device clock that is wrong does not hide the QR forever.
   const [cardReceivedAt, setCardReceivedAt] = useState<number | null>(null);
 
-  async function refresh() {
+  async function refresh(): Promise<CardPayload> {
     const data = await fetchCard();
     setCard(data);
     setCardReceivedAt(Date.now());
+    setLockNote(null);
+    return data;
   }
 
   function onCooldownEnded() {
@@ -556,7 +560,11 @@ function Dashboard() {
       ro.disconnect();
       document.documentElement.style.removeProperty("--dock-h");
     };
-  }, [view, card?.buttons]);
+  }, [view, card?.buttons, lockNote]);
+
+  useEffect(() => {
+    setLockNote(null);
+  }, [view]);
 
   const profileText = useMemo(() => {
     if (!card?.profile?.ok) return "อ่านโปรไฟล์ไม่ได้";
@@ -574,6 +582,7 @@ function Dashboard() {
   async function onButton(action: string) {
     setError(null);
     setMessage(null);
+    setLockNote(null);
     try {
       if (action === "pp:v") {
         await refresh();
@@ -600,7 +609,7 @@ function Dashboard() {
         return;
       }
       if (action === "pp:lk") {
-        setError("มีเงินโอนที่ยังไม่บันทึก — รอแอดมิน");
+        setLockNote("มีเงินโอนที่ยังไม่บันทึก — รอแอดมิน");
         return;
       }
       if (action.startsWith("pp:rq:")) {
@@ -612,6 +621,33 @@ function Dashboard() {
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "error");
+    }
+  }
+
+  async function onLockedTap(choice: { key: string; lockToast: string | null }) {
+    if (lockTapRef.current) return;
+    lockTapRef.current = true;
+    setError(null);
+    setMessage(null);
+    const previous = choice.lockToast || LOCK_TOAST_FALLBACK;
+    try {
+      const fresh = await refresh();
+      const again = fresh.buttons
+        .map((btn) => dockButtonState(btn))
+        .find((state) => state.key === choice.key);
+      if (again?.locked) {
+        setLockNote(again.lockToast || previous);
+      } else {
+        setLockNote(null);
+      }
+    } catch (err: unknown) {
+      if (err instanceof Error && err.message === "login_required") {
+        nav("/");
+        return;
+      }
+      setLockNote(previous);
+    } finally {
+      lockTapRef.current = false;
     }
   }
 
@@ -703,6 +739,7 @@ function Dashboard() {
             type="button"
             onClick={() => {
               setError(null);
+              setLockNote(null);
               refresh().catch((err: unknown) =>
                 setError(err instanceof Error ? err.message : "error"),
               );
@@ -724,10 +761,8 @@ function Dashboard() {
             text: choice.text,
             locked: choice.locked,
             onClick: () => {
-              if (choice.lockToast) {
-                setError(null);
-                setMessage(null);
-                setError(choice.lockToast);
+              if (choice.locked) {
+                void onLockedTap(choice);
                 return;
               }
               void onButton(choice.action);
@@ -738,7 +773,10 @@ function Dashboard() {
           key: "security",
           text: "ความปลอดภัย (passkey / 2FA)",
           locked: false,
-          onClick: () => setView("security"),
+          onClick: () => {
+            setLockNote(null);
+            setView("security");
+          },
         },
       ]
     : [];
@@ -805,6 +843,9 @@ function Dashboard() {
 
       {view === "home" && card ? (
         <nav ref={dockRef} className="dock" aria-label="เมนูพาร์ทเนอร์">
+          <p className="dock-note" role="status" aria-live="polite">
+            {lockNote}
+          </p>
           <div className="dock-grid">
             {homeActions.map((item, idx) => {
               const oddLast = homeActions.length % 2 === 1 && idx === homeActions.length - 1;

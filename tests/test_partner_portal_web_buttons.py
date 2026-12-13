@@ -74,6 +74,18 @@ def _patch_reads(monkeypatch: pytest.MonkeyPatch, av: AccountValue | AccountValu
     monkeypatch.setattr(portal, "_unrecorded_status_for_card", _unrecorded)
 
 
+def _flip_unrecorded(monkeypatch: pytest.MonkeyPatch, first: str, second: str) -> dict[str, int]:
+    """First call is the keyboard read inside ``_build_card``; later calls are the profile read."""
+    seen = {"n": 0}
+
+    def _status(*_a: Any, **_k: Any) -> str:
+        seen["n"] += 1
+        return first if seen["n"] == 1 else second
+
+    monkeypatch.setattr(portal, "_unrecorded_status_for_card", _status)
+    return seen
+
+
 def _row(conn: Any, pid: str) -> Any:
     row = ps.get_partner(conn, pid)
     assert row is not None
@@ -217,6 +229,66 @@ def test_unrecorded_locks_all_three_nav_buttons(
     conn.close()
 
 
+def test_unknown_then_clear_keeps_rendered_unrecorded_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Keyboard is built on the first read (unknown → pp:lk). The second read is
+    # clear, so row locks would be no_profit/open. Button metadata must stay on pp:lk.
+    conn, pid = _ready(tmp_path, monkeypatch, "FlipU", wallet="1000")
+    seen = _flip_unrecorded(monkeypatch, "unknown", "clear")
+    row = _row(conn, pid)
+    body = _card(conn, pid)
+    assert seen["n"] == 2
+    assert body["profile"]["valuation_pending"] is False
+    nav = portal._nav_for_rules(conn, _av("1000"))  # noqa: SLF001
+    row_locks = portal._locks_for_row(conn, row, nav=nav, now_ms=NOW)  # noqa: SLF001
+    assert row_locks["cv"].code == "no_profit"
+    assert "cl" not in row_locks
+    buttons = body["buttons"]
+    for code, display in (("cv", CV), ("wd", WD), ("cl", CL)):
+        _assert_lock(
+            _nav(buttons, code),
+            code,
+            display,
+            text="🔒 กำลังตรวจยอด",
+            action="pp:lk",
+            lock_code="unrecorded_transfer",
+            toast="มีเงินโอนที่ยังไม่บันทึก — รอแอดมิน",
+        )
+    conn.close()
+
+
+def test_clear_then_unknown_uses_row_locks_for_pp_rq(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keyboard is built while clear (pp:rq + row locks). The second read is unknown,
+    # so the profile is pending, but button locks must not become unrecorded_transfer.
+    conn, pid = _ready(tmp_path, monkeypatch, "FlipC", wallet="1000")
+    seen = _flip_unrecorded(monkeypatch, "clear", "unknown")
+    row = _row(conn, pid)
+    body = _card(conn, pid)
+    assert seen["n"] == 2
+    assert body["profile"]["valuation_pending"] is True
+    nav = portal._nav_for_rules(conn, _av("1000"))  # noqa: SLF001
+    locks = portal._locks_for_row(conn, row, nav=nav, now_ms=NOW)  # noqa: SLF001
+    buttons = body["buttons"]
+    for code in ("cv", "wd", "cl"):
+        btn = _nav(buttons, code)
+        assert btn["action"] == f"pp:rq:{code}"
+        lock = locks.get(code)
+        if lock is None:
+            assert btn["locked"] is False
+            assert btn["lock_code"] is None
+            assert btn["lock_toast"] is None
+        else:
+            assert btn["locked"] is True
+            assert btn["lock_code"] == lock.code
+            assert btn["lock_toast"] == lock.toast
+            assert btn["lock_code"] != "unrecorded_transfer"
+    assert locks["cv"].code == "no_profit"
+    assert locks["wd"].code == "no_profit"
+    assert "cl" not in locks
+    conn.close()
+
+
 def test_pending_locks_every_nav_button(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     conn, pid = _ready(tmp_path, monkeypatch, "Pend")
     made = ps.create_request(conn, pid, "convert", NOW, source="portal")
@@ -303,6 +375,42 @@ def test_no_deposit_locks_close_only(tmp_path: Path, monkeypatch: pytest.MonkeyP
         lock_code="no_deposit",
         toast="ยังไม่มีเงินในพอร์ต",
     )
+    _assert_plain(buttons, kyc_saved=True)
+    conn.close()
+
+
+def test_readable_zero_balance_locks_match_rules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Readable AccountValue, never deposited: units and cost stay 0, which is the
+    # card path that says "ยังไม่มีเงินในพอร์ต". Pool NAV is 1 when total units are 0,
+    # so convert/withdraw are no_profit. Close has no join event, so the code is
+    # no_deposit. An unread wallet skips the money rules; this case must not.
+    conn, pid = _ready(tmp_path, monkeypatch, "ZeroB", wallet="2000", deposit=False)
+    row = _row(conn, pid)
+    assert int(row["units_e8"]) == 0
+    assert int(row["cost_micro"]) == 0
+    assert partner_rules.joined_at_ms(conn, pid) is None
+    body = _card(conn, pid)
+    assert "ยังไม่มีเงินในพอร์ต" in body["card_text"]
+    nav = portal._nav_for_rules(conn, _av("2000"))  # noqa: SLF001
+    assert nav == D("1")
+    locks = portal._locks_for_row(conn, row, nav=nav, now_ms=NOW)  # noqa: SLF001
+    assert [locks[code].code for code in ("cv", "wd", "cl")] == ["no_profit", "no_profit", "no_deposit"]
+    buttons = body["buttons"]
+    for code, display in (("cv", CV), ("wd", WD), ("cl", CL)):
+        blocked = partner_rules.block(
+            conn, row, {"cv": "convert", "wd": "withdraw_profit", "cl": "close"}[code], nav=nav, now_ms=NOW
+        )
+        assert blocked is not None
+        assert blocked.code == locks[code].code
+        _assert_lock(
+            _nav(buttons, code),
+            code,
+            display,
+            text=blocked.label,
+            action=f"pp:rq:{code}",
+            lock_code=blocked.code,
+            toast=blocked.toast,
+        )
     _assert_plain(buttons, kyc_saved=True)
     conn.close()
 
@@ -467,6 +575,40 @@ def test_closed_status_does_not_tag_nav_slots() -> None:
     )
     assert all("code" not in btn for btn in buttons)
     assert all(btn["locked"] is False for btn in buttons)
+
+
+def test_nav_code_follows_pp_rq_callback_and_pp_lk_uses_the_slot() -> None:
+    # cv sits on the withdraw slot. The code follows pp:rq, not the position.
+    # The identical pp:lk callback still uses the close slot.
+    markup = {
+        "inline_keyboard": [
+            [{"text": "🔄 ดูยอด", "callback_data": "pp:v"}],
+            [
+                {"text": "🔒 ถอนกำไร", "callback_data": "pp:rq:wd"},
+                {"text": "🔒 ทบกำไร", "callback_data": "pp:rq:cv"},
+            ],
+            [{"text": "🔒 ปิดพอร์ต", "callback_data": "pp:lk"}],
+        ]
+    }
+    locks = {
+        "cv": partner_rules.Block("no_profit", "ยังไม่มีกำไร ทำรายการนี้ไม่ได้", "🔒 ทบกำไร"),
+        "wd": partner_rules.Block("no_profit", "ยังไม่มีกำไร ทำรายการนี้ไม่ได้", "🔒 ถอนกำไร"),
+    }
+    buttons = api._web_card_buttons(markup, partner_status="active", locks=locks)
+    by_code = {btn["code"]: btn for btn in buttons if "code" in btn}
+    assert set(by_code) == {"cv", "wd", "cl"}
+    assert by_code["wd"]["action"] == "pp:rq:wd"
+    assert by_code["wd"]["display_text"] == WD
+    assert by_code["wd"]["lock_code"] == "no_profit"
+    assert by_code["cv"]["action"] == "pp:rq:cv"
+    assert by_code["cv"]["display_text"] == CV
+    assert by_code["cl"]["action"] == "pp:lk"
+    assert by_code["cl"]["display_text"] == CL
+    assert by_code["cl"]["locked"] is True
+    assert by_code["cl"]["lock_code"] == "unrecorded_transfer"
+    plain = [btn for btn in buttons if "code" not in btn]
+    assert len(plain) == 1
+    assert plain[0]["action"] == "pp:v"
 
 
 def test_telegram_keyboard_unchanged() -> None:

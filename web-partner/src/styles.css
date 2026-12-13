@@ -531,3 +531,16 @@ button:disabled {
   box-shadow: none;
   cursor: pointer;
 }
+
+.dock-note {
+  max-width: 640px;
+  margin: 0 auto 8px;
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1.35;
+  text-align: center;
+}
+
+.dock-note:empty {
+  display: none;
+}
