@@ -17,6 +17,7 @@ from tests.test_compose_env import _service_env
 from jarvise_intel.hermes_profile import (
     API_SERVER_DEFAULT_TOOLSETS,
     enabled_api_server_toolsets,
+    enabled_toolset_names,
     load_profile_config,
     memory_flags,
     profile_problems,
@@ -59,6 +60,27 @@ def test_a1_reviewer_profile_tools_are_empty() -> None:
     soul = SOUL.read_text(encoding="utf-8")
     assert "range_pos" in soul
     assert "JSON" in soul
+
+
+def test_e2_toolsets_body_passes_only_when_every_enabled_flag_is_false() -> None:
+    """The pinned GET /v1/toolsets body is a catalog, not an empty list."""
+    catalog = {
+        "object": "list",
+        "platform": "api_server",
+        "data": [
+            {"name": "terminal", "enabled": False, "configured": True, "tools": []},
+            {"name": "web", "enabled": False, "configured": False, "tools": []},
+        ],
+    }
+    assert enabled_toolset_names(catalog) == []
+    mutated = {
+        "object": "list",
+        "platform": "api_server",
+        "data": [{"name": "terminal", "enabled": True, "configured": True, "tools": []}],
+    }
+    assert enabled_toolset_names(mutated) == ["terminal"]
+    with pytest.raises(ValueError, match="toolsets_shape"):
+        enabled_toolset_names({"object": "list", "data": []})
 
 
 def test_a2_terminal_mutation_is_detected() -> None:

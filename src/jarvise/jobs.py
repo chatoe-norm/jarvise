@@ -1139,6 +1139,22 @@ def _parse_stdout(proc: subprocess.CompletedProcess[str]) -> dict[str, Any]:
     }
 
 
+def reviewer_auth_failure(token: str, header: str) -> str | None:
+    """Reviewer routes fail closed when the jobs token is unset.
+
+    Other jobs routes still allow an empty token. This function is the check
+    those three routes call after that older allow-if-unset path.
+    """
+    if token == "":
+        return "jobs_token_unset"
+    try:
+        if secrets.compare_digest(header, token):
+            return None
+    except (TypeError, ValueError):
+        return "unauthorized"
+    return "unauthorized"
+
+
 def run_hermes_review_prepare() -> tuple[int, dict[str, Any]]:
     """Claim the next sent Main card. Enabled 0 is a no-op."""
     from jarvise_review.job import prepare_review
@@ -1156,6 +1172,31 @@ def run_hermes_review_prepare() -> tuple[int, dict[str, Any]]:
     if review is None:
         return 0, {"ok": True, "review": None}
     return 0, {"ok": True, "review": review}
+
+
+def run_hermes_review_release(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Refund a claim when /review did not start a Hermes run."""
+    from jarvise_review.job import release_unstarted
+    from jarvise_review.settings_view import load_reviewer_settings
+
+    if body.get("_rejected"):
+        return 0, {
+            "ok": False,
+            "rejected": True,
+            "reason": body.get("reason") or "bad_body",
+            "sent": False,
+        }
+    conn = open_db(_analytics_db_path())
+    try:
+        result = release_unstarted(
+            conn,
+            body,
+            now_ms=int(time.time() * 1000),
+            settings=load_reviewer_settings(),
+        )
+    finally:
+        conn.close()
+    return 0, result
 
 
 def run_hermes_review_finish(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -1211,6 +1252,7 @@ ROUTES = {
     ("POST", "/jobs/hermes-external-fetch"): "hermes_external_fetch",
     ("POST", "/jobs/hermes-review/prepare"): "hermes_review_prepare",
     ("POST", "/jobs/hermes-review/finish"): "hermes_review_finish",
+    ("POST", "/jobs/hermes-review/release"): "hermes_review_release",
 }
 
 
@@ -1265,10 +1307,22 @@ class JobHandler(BaseHTTPRequestHandler):
                 limit = 3
             self._send(200, run_doctrine_search(query, limit))
             return
-        if action in {"hermes_review_prepare", "hermes_review_finish"}:
+        if action in {"hermes_review_prepare", "hermes_review_finish", "hermes_review_release"}:
+            failure = reviewer_auth_failure(
+                os.environ.get("JARVISE_JOBS_TOKEN") or "",
+                self.headers.get("X-Jarvise-Token") or "",
+            )
+            if failure == "jobs_token_unset":
+                self._send(503, {"ok": False, "error": "jobs_token_unset", "sent": False})
+                return
+            if failure is not None:
+                self._send(401, {"ok": False, "error": "unauthorized"})
+                return
             started = time.monotonic()
             if action == "hermes_review_prepare":
                 code, payload = run_hermes_review_prepare()
+            elif action == "hermes_review_release":
+                code, payload = run_hermes_review_release(self._read_review_body())
             else:
                 code, payload = run_hermes_review_finish(self._read_review_body())
             observe_job(action, ok=(code == 0), duration_s=time.monotonic() - started)

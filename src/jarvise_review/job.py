@@ -3,37 +3,72 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import uuid
 from collections.abc import Callable, Mapping
 from typing import Any
 
 from jarvise_ingest.db import transaction
-from jarvise_review.bundle import build_review_bundle
-from jarvise_review.message import send_owner_message
+from jarvise_intel.ticket import issue_ticket
+from jarvise_review.bundle import H1_MS, H4_MS, build_review_bundle
+from jarvise_review.message import format_owner_message, send_owner_message
 from jarvise_review.settings_view import review_int, review_text
+from jarvise_review.snapshot import read_majors_snapshot
 from jarvise_review.spend import (
     budget_limits,
     claim_budget_alert,
-    clamp_cost,
+    cost_overrun,
     deliver_alert,
     exposure_usd,
     reservation_allowed,
+    settle_cost,
+    valid_message_id,
 )
 from jarvise_review.verdict import decide_output
 from jarvise_trader.settings import TraderSettings
 
 Send = Callable[[str], object]
+_BAR_MS = {"4h": H4_MS, "1h": H1_MS}
+_TICKET_ENV = "JARVISE_HERMES_REVIEW_TICKET_KEY"
 
 
-def _release(conn: sqlite3.Connection, signal_id: str, now_ms: int) -> None:
+def _ticket_key() -> str:
+    return os.environ.get(_TICKET_ENV, "").strip()
+
+
+def _key_ok(key: str, settings: TraderSettings) -> bool:
+    return len(key) >= review_int(settings, "REVIEWER_TICKET_KEY_MIN_CHARS")
+
+
+def _sign(
+    *,
+    key: str,
+    signal_id: str,
+    claim_id: str,
+    attempt: str,
+    model: str,
+    now_ms: int,
+    settings: TraderSettings,
+) -> str:
+    return issue_ticket(
+        key=key,
+        signal_id=signal_id,
+        claim_id=claim_id,
+        attempt=attempt,
+        model=model,
+        now_ms=now_ms,
+        ttl_s=review_int(settings, "REVIEWER_TICKET_TTL_S"),
+    )
+
+
+def _refund_unstarted(conn: sqlite3.Connection, signal_id: str, now_ms: int) -> None:
+    """Drop the open reservation. The settled cost stays. No Hermes run started."""
     conn.execute(
         """
         UPDATE hermes_review
         SET status = 'released',
-            verdict = 'cannot_assess',
             reserved_usd = 0,
-            cost_usd = 0,
             finished_at_ms = ?
         WHERE signal_id = ? AND status = 'claimed'
         """,
@@ -41,40 +76,85 @@ def _release(conn: sqlite3.Connection, signal_id: str, now_ms: int) -> None:
     )
 
 
-def release_expired(conn: sqlite3.Connection, now_ms: int, ttl_ms: int) -> None:
+def _keep_reservation(conn: sqlite3.Connection, signal_id: str, now_ms: int, cost: float) -> None:
+    """An expired claim may have run. The open reservation is spent, not refunded."""
+    conn.execute(
+        """
+        UPDATE hermes_review
+        SET status = 'finished',
+            verdict = 'cannot_assess',
+            cost_usd = cost_usd + ?,
+            reserved_usd = 0,
+            finished_at_ms = ?,
+            delivery = 'none'
+        WHERE signal_id = ? AND status = 'claimed'
+        """,
+        (cost, now_ms, signal_id),
+    )
+
+
+def release_expired(conn: sqlite3.Connection, now_ms: int, ttl_ms: int, settings: TraderSettings) -> None:
     rows = conn.execute(
-        "SELECT signal_id, claimed_at_ms FROM hermes_review WHERE status = 'claimed'"
+        "SELECT signal_id, claimed_at_ms, reserved_usd, model FROM hermes_review WHERE status = 'claimed'"
     ).fetchall()
     for row in rows:
-        if now_ms - int(row["claimed_at_ms"]) >= ttl_ms:
-            _release(conn, str(row["signal_id"]), now_ms)
+        if now_ms - int(row["claimed_at_ms"]) < ttl_ms:
+            continue
+        model = (
+            str(row["model"]) if isinstance(row["model"], str) else review_text(settings, "REVIEWER_MODEL")
+        )
+        cost, _basis = settle_cost({}, float(row["reserved_usd"]), model, settings)
+        _keep_reservation(conn, str(row["signal_id"]), now_ms, cost)
 
 
-def _next_signal(conn: sqlite3.Connection) -> sqlite3.Row | None:
+def _watermark(settings: TraderSettings, now_ms: int) -> int:
+    start = review_int(settings, "REVIEWER_START_AT_MS")
+    if start == 0:
+        return now_ms - review_int(settings, "REVIEWER_MAX_CARD_AGE_S") * 1000
+    return start
+
+
+def _next_signal(conn: sqlite3.Connection, now_ms: int, settings: TraderSettings) -> sqlite3.Row | None:
+    """Next card with a sent time at or after the watermark. Status may have moved on."""
+    floor = _watermark(settings, now_ms)
+    attempts = review_int(settings, "REVIEWER_MAX_CLAIM_ATTEMPTS")
     return conn.execute(
         """
-        SELECT id, symbol, side, entry, stop, target, sent_at_ms
+        SELECT assist_signal.id, assist_signal.symbol, assist_signal.side,
+               assist_signal.entry, assist_signal.stop, assist_signal.target,
+               assist_signal.sent_at_ms
         FROM assist_signal
-        WHERE status = 'sent' AND sent_at_ms IS NOT NULL
-          AND NOT EXISTS (
-              SELECT 1 FROM hermes_review WHERE hermes_review.signal_id = assist_signal.id
+        LEFT JOIN hermes_review ON hermes_review.signal_id = assist_signal.id
+        WHERE assist_signal.sent_at_ms IS NOT NULL
+          AND assist_signal.sent_at_ms >= ?
+          AND (
+              hermes_review.signal_id IS NULL
+              OR (hermes_review.status = 'unclaimed' AND hermes_review.claim_attempts < ?)
           )
-        ORDER BY sent_at_ms ASC, id ASC
+        ORDER BY assist_signal.sent_at_ms ASC, assist_signal.id ASC
         LIMIT 1
-        """
+        """,
+        (floor, attempts),
     ).fetchone()
 
 
-def _klines(conn: sqlite3.Connection, symbol: str, timeframe: str, limit: int) -> list[list[float]]:
+def _klines(
+    conn: sqlite3.Connection,
+    symbol: str,
+    timeframe: str,
+    limit: int,
+    as_of_ms: int,
+) -> list[list[float]]:
+    step = _BAR_MS[timeframe]
     rows = conn.execute(
         """
         SELECT timestamp, open, high, low, close, volume
         FROM market_technicals
-        WHERE symbol = ? AND timeframe = ?
+        WHERE symbol = ? AND timeframe = ? AND timestamp + ? <= ?
         ORDER BY timestamp DESC
         LIMIT ?
         """,
-        (symbol, timeframe, limit),
+        (symbol, timeframe, step, as_of_ms, limit),
     ).fetchall()
     ordered = list(reversed(rows))
     return [
@@ -90,27 +170,34 @@ def _klines(conn: sqlite3.Connection, symbol: str, timeframe: str, limit: int) -
     ]
 
 
-def card_from_signal(conn: sqlite3.Connection, row: sqlite3.Row, settings: TraderSettings) -> dict[str, Any]:
-    """Read closed candles. A missing account snapshot stays missing (fail closed)."""
+def card_from_signal(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    settings: TraderSettings,
+    *,
+    now_ms: int,
+) -> dict[str, Any]:
+    """Closed bars at the card's sent time, plus a read-only account snapshot."""
     symbol = str(row["symbol"])
+    as_of = int(row["sent_at_ms"])
     limit_4h = review_int(settings, "REVIEWER_HISTORY_BARS_4H")
     limit_1h = review_int(settings, "REVIEWER_HISTORY_BARS_1H")
     klines: dict[str, list[list[float]]] = {
-        "symbol_4h": _klines(conn, symbol, "4h", limit_4h),
-        "symbol_1h": _klines(conn, symbol, "1h", limit_1h),
+        "symbol_4h": _klines(conn, symbol, "4h", limit_4h, as_of),
+        "symbol_1h": _klines(conn, symbol, "1h", limit_1h, as_of),
     }
     if symbol != "BTCUSDT":
-        klines["btc_4h"] = _klines(conn, "BTCUSDT", "4h", limit_4h)
-        klines["btc_1h"] = _klines(conn, "BTCUSDT", "1h", limit_1h)
+        klines["btc_4h"] = _klines(conn, "BTCUSDT", "4h", limit_4h, as_of)
+        klines["btc_1h"] = _klines(conn, "BTCUSDT", "1h", limit_1h, as_of)
     return {
         "symbol": symbol,
         "side": str(row["side"]),
         "entry": float(row["entry"]),
         "stop": float(row["stop"]),
         "tp": float(row["target"]),
-        "as_of_ms": int(row["sent_at_ms"]),
+        "as_of_ms": as_of,
         "klines": klines,
-        "account_snapshot": None,
+        "account_snapshot": read_majors_snapshot(settings, now_ms),
     }
 
 
@@ -130,6 +217,48 @@ def _store_bundle(
     return bundle
 
 
+def _claim_row(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    now_ms: int,
+    reserve: float,
+) -> tuple[str, str]:
+    signal_id = str(row["id"])
+    claim_id = uuid.uuid4().hex
+    existing = conn.execute(
+        "SELECT status, claim_attempts FROM hermes_review WHERE signal_id = ?",
+        (signal_id,),
+    ).fetchone()
+    if existing is None:
+        conn.execute(
+            """
+            INSERT INTO hermes_review (
+                signal_id, claim_id, status, reserved_usd, cost_usd,
+                created_at_ms, claimed_at_ms, retry_count, fallback_used, cross_check,
+                claim_attempts
+            ) VALUES (?, ?, 'claimed', ?, 0, ?, ?, 0, 0, 0, 1)
+            """,
+            (signal_id, claim_id, reserve, now_ms, now_ms),
+        )
+        return signal_id, claim_id
+    conn.execute(
+        """
+        UPDATE hermes_review
+        SET claim_id = ?,
+            status = 'claimed',
+            reserved_usd = ?,
+            claimed_at_ms = ?,
+            retry_count = 0,
+            claim_attempts = claim_attempts + 1,
+            finished_at_ms = NULL
+        WHERE signal_id = ? AND status = 'unclaimed'
+        """,
+        (claim_id, reserve, now_ms, signal_id),
+    )
+    return signal_id, claim_id
+
+
 def prepare_review(
     conn: sqlite3.Connection,
     *,
@@ -138,12 +267,15 @@ def prepare_review(
     cards: Mapping[str, Mapping[str, Any]] | None = None,
     send: Send = send_owner_message,
 ) -> dict[str, Any] | None:
-    """Claim the next sent signal, reserve budget, and freeze the bundle.
+    """Claim the next eligible signal, reserve budget, and freeze the bundle.
 
-    ``REVIEWER_ENABLED`` 0 returns None and writes nothing. A second call for
-    the same signal returns None and does not reserve again.
+    ``REVIEWER_ENABLED`` 0 returns None and writes nothing. A short or empty
+    ticket key does the same, so a misconfigured signer does not burn budget.
     """
     if review_int(settings, "REVIEWER_ENABLED") == 0:
+        return None
+    key = _ticket_key()
+    if not _key_ok(key, settings):
         return None
     ttl_ms = review_int(settings, "REVIEWER_CLAIM_TTL_S") * 1000
     reserve, cap, alert_at = budget_limits(settings)
@@ -151,24 +283,14 @@ def prepare_review(
     alert: str | None = None
     claimed: tuple[str, str, sqlite3.Row] | None = None
     with transaction(conn):
-        release_expired(conn, now_ms, ttl_ms)
-        row = _next_signal(conn)
+        release_expired(conn, now_ms, ttl_ms, settings)
+        row = _next_signal(conn, now_ms, settings)
         if row is not None:
             exposure = exposure_usd(conn, now_ms)
             if not reservation_allowed(exposure, reserve, cap):
                 alert = claim_budget_alert(conn, now_ms, exposure, alert_at)
             else:
-                signal_id = str(row["id"])
-                claim_id = uuid.uuid4().hex
-                conn.execute(
-                    """
-                    INSERT INTO hermes_review (
-                        signal_id, claim_id, status, reserved_usd, cost_usd,
-                        created_at_ms, claimed_at_ms, retry_count, fallback_used, cross_check
-                    ) VALUES (?, ?, 'claimed', ?, 0, ?, ?, 0, 0, 0)
-                    """,
-                    (signal_id, claim_id, reserve, now_ms, now_ms),
-                )
+                signal_id, claim_id = _claim_row(conn, row, now_ms=now_ms, reserve=reserve)
                 alert = claim_budget_alert(conn, now_ms, exposure + reserve, alert_at)
                 claimed = (signal_id, claim_id, row)
     try:
@@ -179,29 +301,164 @@ def prepare_review(
             if cards is not None and signal_id in cards:
                 card: Mapping[str, Any] = cards[signal_id]
             else:
-                card = card_from_signal(conn, row, settings)
+                card = card_from_signal(conn, row, settings, now_ms=now_ms)
             bundle = _store_bundle(conn, signal_id, card, settings)
         except Exception:
             with transaction(conn):
-                _release(conn, signal_id, now_ms)
+                _refund_unstarted(conn, signal_id, now_ms)
             raise
-        return {"signal_id": signal_id, "claim_id": claim_id, "bundle": bundle, "model": model}
+        ticket = _sign(
+            key=key,
+            signal_id=signal_id,
+            claim_id=claim_id,
+            attempt="primary",
+            model=model,
+            now_ms=now_ms,
+            settings=settings,
+        )
+        conn.execute(
+            "UPDATE hermes_review SET model = ? WHERE signal_id = ? AND status = 'claimed'",
+            (model, signal_id),
+        )
+        conn.commit()
+        return {
+            "signal_id": signal_id,
+            "claim_id": claim_id,
+            "bundle": bundle,
+            "model": model,
+            "attempt": "primary",
+            "ticket": ticket,
+        }
     finally:
-        deliver_alert(alert, send)
-
-
-def _cost(body: Mapping[str, Any], reserved: float) -> float:
-    raw = body.get("cost_usd")
-    usage = body.get("usage")
-    if raw is None and isinstance(usage, Mapping):
-        raw = usage.get("cost_usd", usage.get("cost"))
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        return 0.0
-    return clamp_cost(float(raw), reserved)
+        deliver_alert(conn, alert, now_ms, send)
 
 
 def _rejected(reason: str) -> dict[str, Any]:
     return {"ok": False, "rejected": True, "reason": reason, "sent": False, "retry_with": None}
+
+
+def _overrun_text(cost: float, reserved: float) -> str:
+    return f"LLM cost overrun: run cost {cost:.6f} USD exceeds reservation {reserved:.6f} USD."
+
+
+def _mark_delivery(
+    conn: sqlite3.Connection,
+    signal_id: str,
+    *,
+    delivery: str,
+    error: str | None,
+    message_id: int | None,
+) -> None:
+    conn.execute(
+        """
+        UPDATE hermes_review
+        SET delivery = ?, delivery_error = ?, sent_message_id = ?
+        WHERE signal_id = ?
+        """,
+        (delivery, error, message_id, signal_id),
+    )
+    conn.commit()
+
+
+def _mark_overrun(conn: sqlite3.Connection, signal_id: str, delivery: str) -> None:
+    conn.execute(
+        "UPDATE hermes_review SET overrun_delivery = ? WHERE signal_id = ?",
+        (delivery, signal_id),
+    )
+    conn.commit()
+
+
+def _send_once(
+    conn: sqlite3.Connection,
+    signal_id: str,
+    text: str,
+    send: Send,
+) -> dict[str, Any]:
+    try:
+        message_id = send(text)
+    except Exception as exc:
+        error = type(exc).__name__
+        _mark_delivery(conn, signal_id, delivery="uncertain", error=error, message_id=None)
+        return {"sent": False, "error": error}
+    valid = valid_message_id(message_id)
+    if valid is None:
+        _mark_delivery(conn, signal_id, delivery="failed", error="delivery_failed", message_id=None)
+        return {"sent": False, "error": "delivery_failed"}
+    _mark_delivery(conn, signal_id, delivery="delivered", error=None, message_id=valid)
+    return {"sent": True, "sent_message_id": valid}
+
+
+def _send_overrun(conn: sqlite3.Connection, signal_id: str, text: str, send: Send) -> str | None:
+    try:
+        message_id = send(text)
+    except Exception:
+        _mark_overrun(conn, signal_id, "uncertain")
+        return "overrun_uncertain"
+    if valid_message_id(message_id) is None:
+        _mark_overrun(conn, signal_id, "failed")
+        return "overrun_failed"
+    _mark_overrun(conn, signal_id, "delivered")
+    return None
+
+
+def release_unstarted(
+    conn: sqlite3.Connection,
+    body: Mapping[str, Any] | None,
+    *,
+    now_ms: int,
+    settings: TraderSettings,
+) -> dict[str, Any]:
+    """Refund the open reservation when the caller knows no Hermes run started.
+
+    ``claim_attempts`` still counts. At the cap the row is terminal ``released``.
+    Below the cap it returns to ``unclaimed`` so a later prepare can claim it.
+    """
+    if not isinstance(body, Mapping):
+        return _rejected("bad_body")
+    signal_id = body.get("signal_id")
+    claim_id = body.get("claim_id")
+    if not isinstance(signal_id, str) or signal_id == "" or not isinstance(claim_id, str) or claim_id == "":
+        return _rejected("unknown_claim")
+    if body.get("reason") != "not_started":
+        return _rejected("reason")
+    with transaction(conn):
+        row = conn.execute(
+            "SELECT * FROM hermes_review WHERE signal_id = ?",
+            (signal_id,),
+        ).fetchone()
+        if row is None or str(row["claim_id"]) != claim_id:
+            return _rejected("unknown_claim")
+        if str(row["status"]) != "claimed":
+            return {
+                "ok": True,
+                "duplicate": True,
+                "sent": False,
+                "retry_with": None,
+                "released": False,
+            }
+        attempts = int(row["claim_attempts"])
+        cap = review_int(settings, "REVIEWER_MAX_CLAIM_ATTEMPTS")
+        terminal = attempts >= cap
+        status = "released" if terminal else "unclaimed"
+        conn.execute(
+            """
+            UPDATE hermes_review
+            SET status = ?,
+                reserved_usd = 0,
+                finished_at_ms = ?
+            WHERE signal_id = ? AND status = 'claimed'
+            """,
+            (status, now_ms if terminal else None, signal_id),
+        )
+    return {
+        "ok": True,
+        "released": True,
+        "refunded": True,
+        "sent": False,
+        "retry_with": None,
+        "retry": not terminal,
+        "status": status,
+    }
 
 
 def finish_review(
@@ -223,7 +480,10 @@ def finish_review(
     primary = review_text(settings, "REVIEWER_MODEL")
     fallback_model = review_text(settings, "REVIEWER_FALLBACK_MODEL")
     timeout_s = review_int(settings, "REVIEWER_TIMEOUT_S")
+    key = _ticket_key()
     send_text: str | None = None
+    overrun_text: str | None = None
+    result: dict[str, Any]
     with transaction(conn):
         row = conn.execute(
             "SELECT * FROM hermes_review WHERE signal_id = ?",
@@ -232,7 +492,10 @@ def finish_review(
         if row is None or str(row["claim_id"]) != claim_id:
             result = _rejected("unknown_claim")
         elif now_ms - int(row["claimed_at_ms"]) >= ttl_ms and str(row["status"]) == "claimed":
-            _release(conn, signal_id, now_ms)
+            reserved = float(row["reserved_usd"])
+            model = str(row["model"]) if isinstance(row["model"], str) and row["model"] else primary
+            cost, _basis = settle_cost(body, reserved, model, settings)
+            _keep_reservation(conn, signal_id, now_ms, cost)
             result = {
                 "ok": True,
                 "verdict": "cannot_assess",
@@ -240,7 +503,10 @@ def finish_review(
                 "sent": False,
                 "retry_with": None,
                 "cross_check": False,
+                "cost_usd": round(float(row["cost_usd"]) + cost, 6),
             }
+            if cost_overrun(cost, reserved):
+                overrun_text = _overrun_text(cost, reserved)
         elif str(row["status"]) != "claimed":
             result = {
                 "ok": True,
@@ -249,12 +515,13 @@ def finish_review(
                 "sent": False,
                 "retry_with": None,
                 "cross_check": bool(row["cross_check"]),
+                "error": row["delivery_error"],
             }
         else:
             stored = row["bundle_json"]
             bundle = json.loads(stored) if isinstance(stored, str) and stored else None
             if not isinstance(bundle, dict):
-                _release(conn, signal_id, now_ms)
+                _refund_unstarted(conn, signal_id, now_ms)
                 result = {
                     "ok": True,
                     "verdict": "cannot_assess",
@@ -275,21 +542,23 @@ def finish_review(
                     retry_count=int(row["retry_count"]),
                 )
                 if decision["action"] == "retry":
-                    conn.execute(
-                        """
-                        UPDATE hermes_review
-                        SET retry_count = 1
-                        WHERE signal_id = ? AND status = 'claimed'
-                        """,
-                        (signal_id,),
+                    result = _arm_fallback(
+                        conn,
+                        row,
+                        body,
+                        now_ms=now_ms,
+                        settings=settings,
+                        key=key,
+                        fallback_model=fallback_model,
+                        bundle=bundle,
+                        transport=isinstance(body.get("error"), str) and body.get("error") != "",
                     )
-                    result = {
-                        "ok": True,
-                        "retry_with": decision["retry_with"],
-                        "sent": False,
-                        "verdict": None,
-                        "cross_check": False,
-                    }
+                    pending = result.pop("_send", None)
+                    if isinstance(pending, str):
+                        send_text = pending
+                    pending_over = result.pop("_overrun", None)
+                    if isinstance(pending_over, str):
+                        overrun_text = pending_over
                 elif decision["action"] == "refuse":
                     result = {
                         "ok": False,
@@ -300,13 +569,14 @@ def finish_review(
                     }
                 else:
                     reserved = float(row["reserved_usd"])
-                    cost = _cost(body, reserved) if decision["settle"] else 0.0
-                    status = "finished" if decision["settle"] else "released"
+                    model = str(decision.get("model") or primary)
+                    attempt_cost, _basis = settle_cost(body, reserved, model, settings)
+                    cost = round(float(row["cost_usd"]) + attempt_cost, 6)
                     run_id = body.get("run_id") if isinstance(body.get("run_id"), str) else None
                     conn.execute(
                         """
                         UPDATE hermes_review
-                        SET status = ?,
+                        SET status = 'finished',
                             verdict = ?,
                             cost_usd = ?,
                             reserved_usd = 0,
@@ -318,7 +588,6 @@ def finish_review(
                         WHERE signal_id = ? AND status = 'claimed'
                         """,
                         (
-                            status,
                             decision["verdict"],
                             cost,
                             now_ms,
@@ -341,14 +610,110 @@ def finish_review(
                     }
                     if decision.get("send") and isinstance(decision.get("text"), str):
                         send_text = decision["text"]
+                    if cost_overrun(attempt_cost, reserved):
+                        overrun_text = _overrun_text(attempt_cost, reserved)
     if send_text is not None:
-        message_id = send(send_text)
-        conn.execute(
-            "UPDATE hermes_review SET sent_message_id = ? WHERE signal_id = ?",
-            (message_id, signal_id),
-        )
-        conn.commit()
-        result["sent"] = True
-        result["sent_message_id"] = message_id
+        result.update(_send_once(conn, signal_id, send_text, send))
+    if overrun_text is not None:
+        overrun_error = _send_overrun(conn, signal_id, overrun_text, send)
+        if overrun_error is not None:
+            result["overrun_error"] = overrun_error
     result["timeout_s"] = timeout_s
     return result
+
+
+def _arm_fallback(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    body: Mapping[str, Any],
+    *,
+    now_ms: int,
+    settings: TraderSettings,
+    key: str,
+    fallback_model: str,
+    bundle: Mapping[str, Any],
+    transport: bool,
+) -> dict[str, Any]:
+    """Settle the primary attempt and reserve a fresh cap for the fallback.
+
+    Both writes are in the caller's transaction. A reservation that would pass
+    the monthly cap refuses the fallback.
+    """
+    signal_id = str(row["signal_id"])
+    claim_id = str(row["claim_id"])
+    reserved = float(row["reserved_usd"])
+    prior = float(row["cost_usd"])
+    model = (
+        str(row["model"])
+        if isinstance(row["model"], str) and row["model"]
+        else review_text(settings, "REVIEWER_MODEL")
+    )
+    primary_cost, _basis = settle_cost(body, reserved, model, settings)
+    new_reserve, cap, _alert_at = budget_limits(settings)
+    exposure = exposure_usd(conn, now_ms)
+    room = exposure - reserved - prior + primary_cost
+    if not _key_ok(key, settings) or not reservation_allowed(room, new_reserve, cap):
+        total = round(prior + primary_cost, 6)
+        conn.execute(
+            """
+            UPDATE hermes_review
+            SET status = 'finished',
+                verdict = 'cannot_assess',
+                cost_usd = ?,
+                reserved_usd = 0,
+                finished_at_ms = ?,
+                model = ?
+            WHERE signal_id = ? AND status = 'claimed'
+            """,
+            (total, now_ms, model, signal_id),
+        )
+        text = None
+        if not transport:
+            text = format_owner_message(bundle, "cannot_assess", fallback_used=False, cross_check=False)
+        refused: dict[str, Any] = {
+            "ok": True,
+            "verdict": "cannot_assess",
+            "sent": False,
+            "retry_with": None,
+            "cross_check": False,
+            "cost_usd": total,
+            "_send": text,
+        }
+        if cost_overrun(primary_cost, reserved):
+            refused["_overrun"] = _overrun_text(primary_cost, reserved)
+        return refused
+    conn.execute(
+        """
+        UPDATE hermes_review
+        SET cost_usd = ?,
+            reserved_usd = ?,
+            retry_count = 1,
+            claimed_at_ms = ?,
+            model = ?
+        WHERE signal_id = ? AND status = 'claimed'
+        """,
+        (round(prior + primary_cost, 6), new_reserve, now_ms, fallback_model, signal_id),
+    )
+    ticket = _sign(
+        key=key,
+        signal_id=signal_id,
+        claim_id=claim_id,
+        attempt="fallback",
+        model=fallback_model,
+        now_ms=now_ms,
+        settings=settings,
+    )
+    armed: dict[str, Any] = {
+        "ok": True,
+        "retry_with": fallback_model,
+        "ticket": ticket,
+        "model": fallback_model,
+        "attempt": "fallback",
+        "sent": False,
+        "verdict": None,
+        "cross_check": False,
+        "cost_usd": round(prior + primary_cost, 6),
+    }
+    if cost_overrun(primary_cost, reserved):
+        armed["_overrun"] = _overrun_text(primary_cost, reserved)
+    return armed

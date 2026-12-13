@@ -66,6 +66,27 @@ def load_profile_config(path: Path) -> dict[str, Any]:
     return loaded
 
 
+def enabled_toolset_names(payload: Mapping[str, Any]) -> list[str]:
+    """Names with ``enabled`` true in the pinned v0.23.4 GET /v1/toolsets body.
+
+    The body is ``{"object":"list","platform":"api_server","data":[{...}]}``.
+    An empty list is the wrong shape and raises. E2 on the VPS uses this rule.
+    """
+    if payload.get("object") != "list" or payload.get("platform") != "api_server":
+        raise ValueError("toolsets_shape")
+    data = payload.get("data")
+    if not isinstance(data, list):
+        raise ValueError("toolsets_shape")
+    names: list[str] = []
+    for item in data:
+        if not isinstance(item, Mapping) or not isinstance(item.get("enabled"), bool):
+            raise ValueError("toolsets_shape")
+        if item.get("enabled") is True:
+            name = item.get("name")
+            names.append(str(name) if isinstance(name, str) else "")
+    return names
+
+
 def enabled_api_server_toolsets(config: Mapping[str, Any]) -> list[str]:
     """Enabled ``api_server`` toolset names. Explicit ``[]`` stays empty."""
     if loader_backend() == LOADER_HERMES:

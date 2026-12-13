@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -14,7 +15,13 @@ _TRANSPORT = frozenset({"timeout", "error", "hermes_down"})
 
 
 def _number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return False
 
 
 def parse_model_verdict(raw: object) -> dict[str, Any] | None:
@@ -37,7 +44,7 @@ def parse_model_verdict(raw: object) -> dict[str, Any] | None:
     verdict = payload.get("verdict")
     reasons = payload.get("reasons")
     numbers = payload.get("numbers")
-    if verdict not in _VERDICTS:
+    if not isinstance(verdict, str) or verdict not in _VERDICTS:
         return None
     if not isinstance(reasons, list) or any(not isinstance(item, str) for item in reasons):
         return None

@@ -140,6 +140,8 @@ _REVIEWER_JOBS_MARKERS = (
     "LLM_BUDGET_CAP_USD_MO",
     "LLM_BUDGET_ALERT_USD_MO",
     "Reviewer catalog.",
+    "JARVISE_HERMES_REVIEW_TICKET_KEY",
+    "Shared HMAC key.",
 )
 _REVIEWER_UNCHANGED_MARKERS = (
     "hermes-profile-reviewer",
@@ -152,6 +154,8 @@ _REVIEWER_UNCHANGED_MARKERS = (
     "REVIEWER_TIMEOUT_S",
     "REVIEWER_MODEL",
     "REVIEWER_FALLBACK_MODEL",
+    "HERMES_REVIEWER_ENABLED",
+    "Ingest kill switch.",
 )
 # Re-pinned for feat/kill-switch-confirm: web gains JARVISE_KILL_CONFIRM_TTL_SEC and
 # JARVISE_KILL_CONFIRM_WORD (empty = code default).
@@ -648,9 +652,11 @@ def test_other_services_and_deploy_do_not_select_the_writer() -> None:
         "JARVISE_HERMES_REVIEW_API_KEY=${JARVISE_HERMES_REVIEW_API_KEY:-}",
         "JARVISE_HERMES_REVIEW_TOKEN=${JARVISE_HERMES_REVIEW_TOKEN:-}",
         "JARVISE_HERMES_REVIEW_PROFILE=${JARVISE_HERMES_REVIEW_PROFILE-reviewer}",
+        "JARVISE_HERMES_REVIEW_TICKET_KEY=${JARVISE_HERMES_REVIEW_TICKET_KEY:-}",
         "REVIEWER_TIMEOUT_S=${REVIEWER_TIMEOUT_S:-}",
-        "REVIEWER_MODEL=${REVIEWER_MODEL:-}",
-        "REVIEWER_FALLBACK_MODEL=${REVIEWER_FALLBACK_MODEL:-}",
+        "HERMES_REVIEWER_ENABLED=${HERMES_REVIEWER_ENABLED:-}",
+        "HERMES_REVIEWER_MODEL=${HERMES_REVIEWER_MODEL:-}",
+        "HERMES_REVIEWER_FALLBACK_MODEL=${HERMES_REVIEWER_FALLBACK_MODEL:-}",
     ):
         assert line in ingest
         assert line not in hermes

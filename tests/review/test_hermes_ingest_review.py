@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import threading
+import time
 from datetime import datetime
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
@@ -22,6 +23,9 @@ from jarvise_intel.gateway import RunResult
 from jarvise_intel.review import handle_review
 from jarvise_intel.review_admission import reset_review_admission, review_handles
 from jarvise_intel.review_settings import load_review_settings
+from jarvise_intel.ticket import issue_ticket
+
+TICKET_KEY = "review-ticket-key-test"
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE_POLICY = ROOT / "config" / "hermes" / "source-policy.json"
@@ -71,9 +75,35 @@ def _settings(**extra: str):
     env = {
         "JARVISE_HERMES_REVIEW_API_KEY": REVIEW_KEY,
         "HERMES_PROVIDER": "openrouter",
+        "HERMES_REVIEWER_ENABLED": "1",
+        "JARVISE_HERMES_REVIEW_TICKET_KEY": TICKET_KEY,
     }
     env.update(extra)
     return load_review_settings(env)
+
+
+def _attach(settings: Any, body: dict[str, Any]) -> dict[str, Any]:
+    if "ticket" in body:
+        return body
+    attempt = "fallback" if body.get("fallback") is True else "primary"
+    model = settings.fallback_model if attempt == "fallback" else settings.model
+    ticket = issue_ticket(
+        key=TICKET_KEY,
+        signal_id="sig",
+        claim_id="claim-1",
+        attempt=attempt,
+        model=model,
+        now_ms=1_700_000_000_000,
+        ttl_s=600,
+    )
+    merged = dict(body)
+    merged["ticket"] = ticket
+    return merged
+
+
+def _review(settings: Any, body: dict[str, Any], **kwargs: Any) -> tuple[int, dict[str, Any]]:
+    kwargs.setdefault("now_ms", 1_700_000_000_000)
+    return handle_review(settings, _attach(settings, body), **kwargs)
 
 
 def _opener(model: str, calls: list[Any]):
@@ -157,7 +187,7 @@ def _assert_review_imports(source: str) -> None:
 
 def test_a7_f5_url_uses_reviewer_profile_and_empty_profile_makes_no_call() -> None:
     calls: list[Any] = []
-    code, body = handle_review(
+    code, body = _review(
         _settings(),
         {"bundle": {"symbol": "BTCUSDT"}},
         open_url=_opener("gpt-6.2-sol", calls),
@@ -175,7 +205,7 @@ def test_a7_f5_url_uses_reviewer_profile_and_empty_profile_makes_no_call() -> No
     assert posted["model"] == "gpt-6.2-sol"
 
     calls.clear()
-    code, body = handle_review(
+    code, body = _review(
         _settings(JARVISE_HERMES_REVIEW_PROFILE=""),
         {"bundle": {"symbol": "BTCUSDT"}},
         open_url=_opener("gpt-6.2-sol", calls),
@@ -186,15 +216,21 @@ def test_a7_f5_url_uses_reviewer_profile_and_empty_profile_makes_no_call() -> No
     assert calls == []
 
     calls.clear()
-    empty_key = load_review_settings({"HERMES_PROVIDER": "openrouter"})
-    code, body = handle_review(empty_key, {"bundle": {}}, open_url=_opener("gpt-6.2-sol", calls))
+    empty_key = load_review_settings(
+        {
+            "HERMES_PROVIDER": "openrouter",
+            "HERMES_REVIEWER_ENABLED": "1",
+            "JARVISE_HERMES_REVIEW_TICKET_KEY": TICKET_KEY,
+        }
+    )
+    code, body = _review(empty_key, {"bundle": {}}, open_url=_opener("gpt-6.2-sol", calls))
     assert code == 200
     assert body["error"] == "profile_or_key"
     assert calls == []
 
     blocked = _settings(JARVISE_HERMES_GATEWAY_URL="http://hermes:8642/v1")
     assert blocked.runs_base() is None
-    code, body = handle_review(blocked, {"bundle": {}}, open_url=_opener("gpt-6.2-sol", calls))
+    code, body = _review(blocked, {"bundle": {}}, open_url=_opener("gpt-6.2-sol", calls))
     assert code == 200
     assert body["error"] == "profile_or_key"
     assert calls == []
@@ -212,7 +248,17 @@ def test_g1_review_body_limit_and_ingest_stays_4096(tmp_path: Path, monkeypatch:
     server, thread = _serve(cfg)
     port = server.server_address[1]
     try:
-        wide = json.dumps({"bundle": {"note": "x" * 5000}}).encode("utf-8")
+        now_ms = int(time.time() * 1000)
+        ticket = issue_ticket(
+            key=TICKET_KEY,
+            signal_id="sig",
+            claim_id="claim-http",
+            attempt="primary",
+            model="gpt-6.2-sol",
+            now_ms=now_ms,
+            ttl_s=600,
+        )
+        wide = json.dumps({"bundle": {"note": "x" * 5000}, "ticket": ticket}).encode("utf-8")
         assert 4096 < len(wide) <= 65536
         status, body = _post(port, "/review", wide, REVIEW_TOKEN)
         assert status == 200
@@ -296,7 +342,7 @@ def test_g2_review_and_ingest_run_together(tmp_path: Path, monkeypatch: pytest.M
 
     def run_review() -> None:
         try:
-            results["review"] = handle_review(
+            results["review"] = _review(
                 cfg.review,
                 {"bundle": {"symbol": "BTCUSDT"}},
                 open_url=review_open,
@@ -357,7 +403,7 @@ def test_g3_review_and_ingest_tokens_are_separate(tmp_path: Path, monkeypatch: p
 
 def test_g4_model_must_match_the_requested_model() -> None:
     calls: list[Any] = []
-    code, body = handle_review(
+    code, body = _review(
         _settings(),
         {"bundle": {"a": 1}, "model": "gpt-other"},
         open_url=_opener("gpt-6.2-sol", calls),
@@ -367,7 +413,7 @@ def test_g4_model_must_match_the_requested_model() -> None:
     assert json.loads(calls[0].data)["model"] == "gpt-6.2-sol"
 
     calls.clear()
-    code, body = handle_review(
+    code, body = _review(
         _settings(),
         {"bundle": {"a": 1}, "fallback": True},
         open_url=_opener("gpt-6.1-sol", calls),
@@ -377,7 +423,7 @@ def test_g4_model_must_match_the_requested_model() -> None:
     assert json.loads(calls[0].data)["model"] == "gpt-6.1-sol"
 
     calls.clear()
-    code, body = handle_review(
+    code, body = _review(
         _settings(),
         {"bundle": {"a": 1}},
         open_url=_opener("gpt-6.1-sol", calls),
@@ -388,7 +434,7 @@ def test_g4_model_must_match_the_requested_model() -> None:
     assert calls
 
     calls.clear()
-    code, body = handle_review(
+    code, body = _review(
         _settings(),
         {"bundle": {"a": 1}, "fallback": True},
         open_url=_opener("gpt-6.2-sol", calls),
@@ -400,7 +446,7 @@ def test_g4_model_must_match_the_requested_model() -> None:
 
 def test_g4_third_model_is_cannot_assess() -> None:
     calls: list[Any] = []
-    code, body = handle_review(
+    code, body = _review(
         _settings(),
         {"bundle": {"a": 1}},
         open_url=_opener("gpt-other", calls),
@@ -412,7 +458,7 @@ def test_g4_third_model_is_cannot_assess() -> None:
     assert calls
 
     calls.clear()
-    _code, body = handle_review(
+    _code, body = _review(
         _settings(),
         {"bundle": {"a": 1}},
         open_url=_opener("prefix/gpt-6.2-sol", calls),
@@ -448,8 +494,10 @@ def test_compose_names_review_env_without_values() -> None:
         "REVIEWER_MAX_BODY_BYTES": "${REVIEWER_MAX_BODY_BYTES:-}",
         "REVIEWER_MAX_CONCURRENCY": "${REVIEWER_MAX_CONCURRENCY:-}",
         "REVIEWER_TIMEOUT_S": "${REVIEWER_TIMEOUT_S:-}",
-        "REVIEWER_MODEL": "${REVIEWER_MODEL:-}",
-        "REVIEWER_FALLBACK_MODEL": "${REVIEWER_FALLBACK_MODEL:-}",
+        "JARVISE_HERMES_REVIEW_TICKET_KEY": "${JARVISE_HERMES_REVIEW_TICKET_KEY:-}",
+        "HERMES_REVIEWER_ENABLED": "${HERMES_REVIEWER_ENABLED:-}",
+        "HERMES_REVIEWER_MODEL": "${HERMES_REVIEWER_MODEL:-}",
+        "HERMES_REVIEWER_FALLBACK_MODEL": "${HERMES_REVIEWER_FALLBACK_MODEL:-}",
     }
     for key, value in expected.items():
         assert ingest[key] == value
@@ -470,6 +518,128 @@ def _arm_adapter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("JARVISE_HERMES_SHARED_LOCK", str(tmp_path / "locks" / "shared.lock"))
     monkeypatch.setenv("JARVISE_HERMES_REVIEW_TOKEN", REVIEW_TOKEN)
     monkeypatch.setenv("JARVISE_HERMES_REVIEW_API_KEY", REVIEW_KEY)
+    monkeypatch.setenv("JARVISE_HERMES_REVIEW_TICKET_KEY", TICKET_KEY)
+    monkeypatch.setenv("HERMES_REVIEWER_ENABLED", "1")
     monkeypatch.delenv("JARVISE_HERMES_REVIEW_PROFILE", raising=False)
     monkeypatch.delenv("REVIEWER_MODEL", raising=False)
     monkeypatch.delenv("REVIEWER_FALLBACK_MODEL", raising=False)
+    monkeypatch.delenv("HERMES_REVIEWER_MODEL", raising=False)
+    monkeypatch.delenv("HERMES_REVIEWER_FALLBACK_MODEL", raising=False)
+
+
+def test_disabled_profile_default_and_token_reuse_make_no_call() -> None:
+    calls: list[Any] = []
+    code, body = _review(
+        _settings(HERMES_REVIEWER_ENABLED="0"),
+        {"bundle": {"a": 1}},
+        open_url=_opener("gpt-6.2-sol", calls),
+    )
+    assert code == 200
+    assert body["error"] == "disabled"
+    assert calls == []
+
+    calls.clear()
+    named = _settings(JARVISE_HERMES_REVIEW_PROFILE="default")
+    assert named.profile == "default"
+    assert named.runs_base() is None
+    code, body = _review(named, {"bundle": {"a": 1}}, open_url=_opener("gpt-6.2-sol", calls))
+    assert body["error"] == "profile_or_key"
+    assert calls == []
+
+    calls.clear()
+    reused = _settings(
+        JARVISE_HERMES_REVIEW_TOKEN="same-token-value1",
+        JARVISE_HERMES_INGEST_TOKEN="same-token-value1",
+    )
+    code, body = _review(reused, {"bundle": {"a": 1}}, open_url=_opener("gpt-6.2-sol", calls))
+    assert body["error"] == "token_reuse"
+    assert calls == []
+
+
+def test_ticket_gates_the_call_and_ignores_the_fallback_bit() -> None:
+    calls: list[Any] = []
+    code, body = handle_review(
+        _settings(),
+        {"bundle": {"a": 1}},
+        open_url=_opener("gpt-6.2-sol", calls),
+        now_ms=1_700_000_000_000,
+    )
+    assert body["error"] == "ticket"
+    assert calls == []
+
+    short = _settings(JARVISE_HERMES_REVIEW_TICKET_KEY="too-short")
+    code, body = handle_review(
+        short,
+        {"bundle": {"a": 1}, "ticket": "anything"},
+        open_url=_opener("gpt-6.2-sol", calls),
+        now_ms=1_700_000_000_000,
+    )
+    assert body["error"] == "ticket_key"
+    assert calls == []
+
+    bad_model = issue_ticket(
+        key=TICKET_KEY,
+        signal_id="sig",
+        claim_id="claim-1",
+        attempt="primary",
+        model="prefix/gpt-6.2-sol",
+        now_ms=1_700_000_000_000,
+        ttl_s=600,
+    )
+    code, body = handle_review(
+        _settings(),
+        {"bundle": {"a": 1}, "ticket": bad_model},
+        open_url=_opener("gpt-6.2-sol", calls),
+        now_ms=1_700_000_000_000,
+    )
+    assert body["error"] == "model"
+    assert calls == []
+
+    expired = issue_ticket(
+        key=TICKET_KEY,
+        signal_id="sig",
+        claim_id="claim-1",
+        attempt="primary",
+        model="gpt-6.2-sol",
+        now_ms=1_000,
+        ttl_s=1,
+    )
+    code, body = handle_review(
+        _settings(),
+        {"bundle": {"a": 1}, "ticket": expired},
+        open_url=_opener("gpt-6.2-sol", calls),
+        now_ms=10_000,
+    )
+    assert body["error"] == "ticket"
+    assert calls == []
+
+    primary = issue_ticket(
+        key=TICKET_KEY,
+        signal_id="sig",
+        claim_id="claim-1",
+        attempt="primary",
+        model="gpt-6.2-sol",
+        now_ms=1_700_000_000_000,
+        ttl_s=600,
+    )
+    code, body = handle_review(
+        _settings(),
+        {"bundle": {"a": 1}, "fallback": True, "ticket": primary},
+        open_url=_opener("gpt-6.2-sol", calls),
+        now_ms=1_700_000_000_000,
+    )
+    assert body["ok"] is True
+    assert json.loads(calls[0].data.decode("utf-8"))["model"] == "gpt-6.2-sol"
+
+
+def test_transport_timeout_keeps_an_accepted_run_id() -> None:
+    def opener(request: Any, _timeout: float) -> _Resp:
+        if request.get_method() == "POST":
+            return _Resp(b'{"run_id":"run-kept"}')
+        raise TimeoutError("slow")
+
+    code, body = _review(_settings(), {"bundle": {"a": 1}}, open_url=opener)
+    assert code == 200
+    assert body["verdict"] == "cannot_assess"
+    assert body["error"] == "transport"
+    assert body["run_id"] == "run-kept"

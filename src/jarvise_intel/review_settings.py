@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import urlparse
@@ -42,6 +43,10 @@ class ReviewSettings:
     max_body_bytes: int
     max_concurrency: int
     api_key_min_chars: int
+    enabled: bool
+    ticket_key: str
+    ticket_key_min_chars: int
+    ingest_token: str
 
     def __repr__(self) -> str:
         return (
@@ -53,12 +58,14 @@ class ReviewSettings:
         )
 
     def runs_base(self) -> str | None:
-        """``{gateway}/p/{profile}`` or None when the profile or gateway is unusable.
+        """``{gateway}/p/reviewer`` or None when the profile or gateway is unusable.
 
-        A gateway URL that already has a path is refused, so this never returns
-        a base whose next hop is plain ``/v1/runs``.
+        Only the installed name ``reviewer`` is accepted. ``default`` and every
+        other name, including a set-but-empty profile, return None. A gateway
+        URL that already has a path is refused, so this never returns a base
+        whose next hop is plain ``/v1/runs``.
         """
-        if not _PROFILE.fullmatch(self.profile):
+        if self.profile != DEFAULT_REVIEW_PROFILE or not _PROFILE.fullmatch(self.profile):
             return None
         base = self.gateway_url.strip().rstrip("/")
         if not base or "://" not in base:
@@ -70,6 +77,21 @@ class ReviewSettings:
 
     def key_usable(self) -> bool:
         return len(self.api_key) >= self.api_key_min_chars
+
+    def ticket_key_usable(self) -> bool:
+        return len(self.ticket_key) >= self.ticket_key_min_chars
+
+    def allowed_model(self, model: str) -> str | None:
+        """The ticket model when it is exactly one of the two configured ids."""
+        if model == self.model or model == self.fallback_model:
+            return model
+        return None
+
+    def tokens_reused(self) -> bool:
+        """True when the review token and the ingest token are the same non-empty value."""
+        if self.token == "" or self.ingest_token == "":
+            return False
+        return secrets.compare_digest(self.token, self.ingest_token)
 
     def requested_model(self, fallback: bool) -> str:
         return self.fallback_model if fallback else self.model
@@ -98,8 +120,10 @@ def load_review_settings(env: Mapping[str, str] | None = None) -> ReviewSettings
         token=_text(source, "JARVISE_HERMES_REVIEW_TOKEN"),
         gateway_url=gateway,
         provider=provider,
-        model=_text_or(source, "REVIEWER_MODEL", DEFAULT_REVIEW_MODEL),
-        fallback_model=_text_or(source, "REVIEWER_FALLBACK_MODEL", DEFAULT_REVIEW_FALLBACK_MODEL),
+        model=_model(source, "HERMES_REVIEWER_MODEL", "REVIEWER_MODEL", DEFAULT_REVIEW_MODEL),
+        fallback_model=_model(
+            source, "HERMES_REVIEWER_FALLBACK_MODEL", "REVIEWER_FALLBACK_MODEL", DEFAULT_REVIEW_FALLBACK_MODEL
+        ),
         timeout_s=_int(source, "REVIEWER_TIMEOUT_S", DEFAULT_REVIEW_TIMEOUT_S, 1, 86400),
         max_body_bytes=_int(
             source, "REVIEWER_MAX_BODY_BYTES", DEFAULT_REVIEW_MAX_BODY_BYTES, 1024, 5_000_000
@@ -108,6 +132,12 @@ def load_review_settings(env: Mapping[str, str] | None = None) -> ReviewSettings
         api_key_min_chars=_int(
             source, "REVIEWER_API_KEY_MIN_CHARS", DEFAULT_REVIEW_API_KEY_MIN_CHARS, 8, 256
         ),
+        enabled=_text(source, "HERMES_REVIEWER_ENABLED") == "1",
+        ticket_key=_text(source, "JARVISE_HERMES_REVIEW_TICKET_KEY"),
+        ticket_key_min_chars=_int(
+            source, "REVIEWER_TICKET_KEY_MIN_CHARS", DEFAULT_REVIEW_API_KEY_MIN_CHARS, 8, 256
+        ),
+        ingest_token=_text(source, "JARVISE_HERMES_INGEST_TOKEN"),
     )
 
 
@@ -127,6 +157,14 @@ def _text(source: Mapping[str, str], name: str) -> str:
 def _text_or(source: Mapping[str, str], name: str, default: str) -> str:
     text = _text(source, name)
     return default if text == "" else text
+
+
+def _model(source: Mapping[str, str], prefixed: str, legacy: str, default: str) -> str:
+    """Prefixed name wins. The unprefixed name remains so an older env still loads."""
+    text = _text(source, prefixed)
+    if text != "":
+        return text
+    return _text_or(source, legacy, default)
 
 
 def _int(source: Mapping[str, str], name: str, default: int, low: int, high: int) -> int:

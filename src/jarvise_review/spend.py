@@ -2,13 +2,26 @@
 
 from __future__ import annotations
 
+import math
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
+from typing import Any
 
 from jarvise_review.message import send_owner_message
 from jarvise_review.settings_view import review_float
 from jarvise_trader.settings import TraderSettings
+
+_PRICE_KEYS = {
+    "gpt-6.2-sol": (
+        "REVIEWER_PRICE_GPT62_INPUT_PER_MTOK_USD",
+        "REVIEWER_PRICE_GPT62_OUTPUT_PER_MTOK_USD",
+    ),
+    "gpt-6.1-sol": (
+        "REVIEWER_PRICE_GPT61_INPUT_PER_MTOK_USD",
+        "REVIEWER_PRICE_GPT61_OUTPUT_PER_MTOK_USD",
+    ),
+}
 
 
 def month_key(now_ms: int) -> str:
@@ -27,13 +40,26 @@ def month_bounds(now_ms: int) -> tuple[int, int]:
 
 
 def exposure_usd(conn: sqlite3.Connection, now_ms: int) -> float:
-    """Settled cost this UTC month plus every open reservation."""
+    """Settled cost this UTC month, plus in-flight cost, plus open reservations.
+
+    A claimed row that already settled a primary attempt keeps that cost while
+    its fallback reservation is still open. A released row keeps a settled
+    primary the same way. Finished rows are not counted twice.
+    """
     start, end = month_bounds(now_ms)
     settled = conn.execute(
         """
         SELECT COALESCE(SUM(cost_usd), 0)
         FROM hermes_review
         WHERE status = 'finished' AND finished_at_ms >= ? AND finished_at_ms < ?
+        """,
+        (start, end),
+    ).fetchone()
+    carried = conn.execute(
+        """
+        SELECT COALESCE(SUM(cost_usd), 0)
+        FROM hermes_review
+        WHERE status != 'finished' AND created_at_ms >= ? AND created_at_ms < ?
         """,
         (start, end),
     ).fetchone()
@@ -45,8 +71,9 @@ def exposure_usd(conn: sqlite3.Connection, now_ms: int) -> float:
         """
     ).fetchone()
     spent = float(settled[0] if settled is not None else 0.0)
+    held_cost = float(carried[0] if carried is not None else 0.0)
     held = float(reserved[0] if reserved is not None else 0.0)
-    return round(spent + held, 6)
+    return round(spent + held_cost + held, 6)
 
 
 def _micro(value: float) -> int:
@@ -67,24 +94,38 @@ def claim_budget_alert(
     total_usd: float,
     alert_at: float,
 ) -> str | None:
-    """Insert one alert row per UTC month. None when already sent or under the line."""
+    """One alert row per UTC month. A failed delivery may be retried. Uncertain is not."""
     if total_usd < alert_at:
         return None
     key = month_key(now_ms)
+    text = f"LLM budget alert: month {key} exposure {total_usd:.2f} USD is at or above {alert_at:.2f}."
     existing = conn.execute(
-        "SELECT 1 FROM hermes_review_budget_alert WHERE month_key = ?",
+        "SELECT delivery FROM hermes_review_budget_alert WHERE month_key = ?",
         (key,),
     ).fetchone()
-    if existing is not None:
+    if existing is None:
+        conn.execute(
+            """
+            INSERT INTO hermes_review_budget_alert (
+                month_key, sent_at_ms, total_usd, delivery
+            ) VALUES (?, ?, ?, 'pending')
+            """,
+            (key, now_ms, total_usd),
+        )
+        return text
+    if str(existing[0]) != "failed":
         return None
-    conn.execute(
+    updated = conn.execute(
         """
-        INSERT INTO hermes_review_budget_alert (month_key, sent_at_ms, total_usd)
-        VALUES (?, ?, ?)
+        UPDATE hermes_review_budget_alert
+        SET delivery = 'pending', sent_at_ms = ?, total_usd = ?, delivery_error = NULL
+        WHERE month_key = ? AND delivery = 'failed'
         """,
-        (key, now_ms, total_usd),
+        (now_ms, total_usd, key),
     )
-    return f"LLM budget alert: month {key} exposure {total_usd:.2f} USD is at or above {alert_at:.2f}."
+    if updated.rowcount != 1:
+        return None
+    return text
 
 
 def budget_limits(settings: TraderSettings) -> tuple[float, float, float]:
@@ -95,14 +136,120 @@ def budget_limits(settings: TraderSettings) -> tuple[float, float, float]:
     )
 
 
-def clamp_cost(reported: float, reserved: float) -> float:
-    """Settle the reported cost, never above the reservation that was checked."""
-    if reported < 0:
-        return 0.0
-    return round(min(reported, reserved), 6)
+def _finite(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        return None
+    return number
 
 
-def deliver_alert(text: str | None, send: Callable[[str], object] = send_owner_message) -> None:
+def _token_count(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < 0:
+        return None
+    return value
+
+
+def token_cost_usd(usage: object, model: str, settings: TraderSettings) -> float | None:
+    """USD from input and output token counts. None when the usage cannot be priced."""
+    if not isinstance(usage, Mapping):
+        return None
+    keys = _PRICE_KEYS.get(model)
+    if keys is None:
+        return None
+    incoming = _token_count(usage.get("input_tokens"))
+    outgoing = _token_count(usage.get("output_tokens"))
+    if incoming is None or outgoing is None or (incoming == 0 and outgoing == 0):
+        return None
+    price_in = review_float(settings, keys[0])
+    price_out = review_float(settings, keys[1])
+    cost = (incoming * price_in + outgoing * price_out) / 1_000_000
+    if not math.isfinite(cost):
+        return None
+    return round(cost, 6)
+
+
+def reported_cost_usd(body: Mapping[str, Any]) -> float | None:
+    """A positive finite dollar field. Zero is not a usable cost."""
+    raw = body.get("cost_usd")
+    usage = body.get("usage")
+    if raw is None and isinstance(usage, Mapping):
+        raw = usage.get("cost_usd", usage.get("cost"))
+    number = _finite(raw)
+    if number is None or number <= 0:
+        return None
+    return round(number, 6)
+
+
+def settle_cost(
+    body: Mapping[str, Any],
+    reserved: float,
+    model: str,
+    settings: TraderSettings,
+) -> tuple[float, str]:
+    """Return ``(cost, basis)``. Basis is ``tokens``, ``reported``, or ``reservation``.
+
+    Token prices win when they are usable. A reported overrun is kept. With
+    neither, the full reservation is spent. The result is never clipped.
+    """
+    usage = body.get("usage")
+    tokens = token_cost_usd(usage, model, settings)
+    if tokens is not None:
+        return tokens, "tokens"
+    reported = reported_cost_usd(body)
+    if reported is not None:
+        return reported, "reported"
+    return round(max(float(reserved), 0.0), 6), "reservation"
+
+
+def cost_overrun(cost: float, reserved: float) -> bool:
+    return _micro(cost) > _micro(reserved)
+
+
+def deliver_alert(
+    conn: sqlite3.Connection,
+    text: str | None,
+    now_ms: int,
+    send: Callable[[str], object] = send_owner_message,
+) -> None:
+    """Mark the month row delivered only when Telegram returns a positive message id."""
     if text is None:
         return
-    send(text)
+    key = month_key(now_ms)
+    try:
+        message_id = send(text)
+    except Exception as exc:
+        _mark_alert(conn, key, None, "uncertain", type(exc).__name__)
+        return
+    valid = valid_message_id(message_id)
+    if valid is None:
+        _mark_alert(conn, key, None, "failed", "delivery_failed")
+        return
+    _mark_alert(conn, key, valid, "delivered", None)
+
+
+def valid_message_id(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
+def _mark_alert(
+    conn: sqlite3.Connection,
+    key: str,
+    message_id: int | None,
+    delivery: str,
+    error: str | None,
+) -> None:
+    conn.execute(
+        """
+        UPDATE hermes_review_budget_alert
+        SET sent_message_id = ?, delivery = ?, delivery_error = ?
+        WHERE month_key = ?
+        """,
+        (message_id, delivery, error, key),
+    )
+    conn.commit()

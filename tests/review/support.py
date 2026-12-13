@@ -71,15 +71,18 @@ def insert_signal(
     symbol: str = "LINKUSDT",
     side: str = "long",
     status: str = "sent",
+    entry: float = 1.0,
+    stop: float = 0.9,
+    target: float = 1.2,
 ) -> None:
     conn.execute(
         """
         INSERT INTO assist_signal (
             id, symbol, side, entry, stop, target, qty, notional, leverage,
             loss_at_stop, created_at_ms, expires_at_ms, status, sent_at_ms
-        ) VALUES (?, ?, ?, 1.0, 0.9, 1.2, 1.0, 1.0, 1, 0.1, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, 1.0, 1.0, 1, 0.1, ?, ?, ?, ?)
         """,
-        (signal_id, symbol, side, sent_at_ms, sent_at_ms + 60_000, status, sent_at_ms),
+        (signal_id, symbol, side, entry, stop, target, sent_at_ms, sent_at_ms + 60_000, status, sent_at_ms),
     )
     conn.commit()
 

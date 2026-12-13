@@ -3130,7 +3130,7 @@ _HERMES_REVIEW_SQL = (
 CREATE TABLE IF NOT EXISTS hermes_review (
     signal_id TEXT NOT NULL PRIMARY KEY,
     claim_id TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('claimed', 'finished', 'released')),
+    status TEXT NOT NULL CHECK (status IN ('claimed', 'finished', 'released', 'unclaimed')),
     run_id TEXT,
     model TEXT,
     fallback_used INTEGER NOT NULL DEFAULT 0,
@@ -3143,14 +3143,21 @@ CREATE TABLE IF NOT EXISTS hermes_review (
     finished_at_ms INTEGER,
     sent_message_id INTEGER,
     retry_count INTEGER NOT NULL DEFAULT 0,
-    cross_check INTEGER NOT NULL DEFAULT 0
+    cross_check INTEGER NOT NULL DEFAULT 0,
+    claim_attempts INTEGER NOT NULL DEFAULT 0,
+    delivery TEXT NOT NULL DEFAULT 'none',
+    delivery_error TEXT,
+    overrun_delivery TEXT
 )
 """,
     """
 CREATE TABLE IF NOT EXISTS hermes_review_budget_alert (
     month_key TEXT NOT NULL PRIMARY KEY,
     sent_at_ms INTEGER NOT NULL,
-    total_usd REAL NOT NULL
+    total_usd REAL NOT NULL,
+    sent_message_id INTEGER,
+    delivery TEXT NOT NULL DEFAULT 'pending',
+    delivery_error TEXT
 )
 """,
 )

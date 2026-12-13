@@ -8,6 +8,7 @@ opened four to eight hours before ``as_of`` is fresh when its close is inside
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from jarvise_review.settings_view import (
@@ -108,6 +109,26 @@ def _r6(value: float | None) -> float | None:
     return None if value is None else round(value, 6)
 
 
+def range_position_pct(entry: float, low: float, high: float, decimals: int) -> Decimal | None:
+    """Percent of the way from ``low`` to ``high``, rounded half up.
+
+    ``1.43`` between ``1.10`` and ``2.10`` is 33 exactly, so it is inside a
+    33–67 band. Binary float division of those prices is just under 33.
+    """
+    span = Decimal(str(high)) - Decimal(str(low))
+    if span <= 0:
+        return None
+    raw = (Decimal(str(entry)) - Decimal(str(low))) / span * Decimal(100)
+    quantum = Decimal(1).scaleb(-decimals)
+    return raw.quantize(quantum, rounding=ROUND_HALF_UP)
+
+
+def in_mid_range(position: Decimal | None, low: float, high: float) -> bool:
+    if position is None:
+        return False
+    return Decimal(str(low)) <= position <= Decimal(str(high))
+
+
 def _numbers(
     adx: float | None = None,
     adx_delta3: float | None = None,
@@ -172,6 +193,8 @@ def gate_params(settings: TraderSettings | None) -> dict[str, Any]:
         "min_1h_bars": review_int(settings, "REVIEWER_MIN_BARS_1H"),
         "max_stale_bars": review_int(settings, "REVIEWER_MAX_STALE_BARS"),
         "majors": review_symbols(settings, "REVIEWER_MAJORS_GROUP"),
+        "majors_per_side": review_int(settings, "REVIEWER_MAJORS_PER_SIDE"),
+        "range_pos_decimals": review_int(settings, "REVIEWER_RANGE_POS_DECIMALS"),
         "range_source": review_text(settings, "REVIEWER_RANGE_SOURCE"),
     }
 
@@ -270,7 +293,7 @@ def build_review_bundle(
     range_low = swing_lows[-1][1] if swing_lows else None
     range_pos = None
     if range_high is not None and range_low is not None and range_high > range_low:
-        range_pos = 100.0 * (entry - range_low) / (range_high - range_low)
+        range_pos = range_position_pct(entry, range_low, range_high, int(params["range_pos_decimals"]))
     lookback = last_i - int(params["zone_lookback_4h"])
     swing_k = int(params["swing_k"])
     if is_short:
@@ -371,7 +394,7 @@ def build_review_bundle(
             for row in account.get("majors_open_or_pending", [])
             if isinstance(row, Mapping) and row.get("side") == side
         ]
-        mutex_block = len(same) >= 1
+        mutex_block = len(same) >= int(params["majors_per_side"])
         mutex.update(
             same_side_slots_used=len(same),
             blocking=[f"{row['symbol']}:{row['kind']}" for row in same],
@@ -417,11 +440,12 @@ def build_review_bundle(
         },
         f"span > {params['local_range_atr_mult']}*ATR1h",
     )
-    in_mid = range_pos is not None and float(params["mid_lo"]) <= range_pos <= float(params["mid_hi"])
+    in_mid = in_mid_range(range_pos, float(params["mid_lo"]), float(params["mid_hi"]))
+    range_shown = None if range_pos is None else _r6(float(range_pos))
     add(
         "not_mid_range",
         range_pos is not None and not in_mid,
-        _r6(range_pos),
+        range_shown,
         f"range_pos_pct outside [{params['mid_lo']},{params['mid_hi']}]",
     )
     add(
@@ -458,10 +482,16 @@ def build_review_bundle(
         "BTC not pressing 4h level without rejection close",
     )
     add(
+        "max_chase",
+        chase is not None and chase <= float(params["max_chase_r"]),
+        _r6(chase),
+        f"<= {params['max_chase_r']}",
+    )
+    add(
         "majors_mutex",
         not mutex_block,
         mutex.get("blocking", "n/a"),
-        "max 1 long + 1 short among majors incl. pending",
+        f"max {params['majors_per_side']} per side among majors incl. pending",
     )
     failing = [key for key, row in checks.items() if not row["pass"]]
     btc_raw = btc.get("btc_adx_4h") if btc.get("applicable") else None
@@ -477,9 +507,9 @@ def build_review_bundle(
         "atr_1h": _r6(atr_1h),
         "range_high": range_high,
         "range_low": range_low,
-        "range_pos": _r6(range_pos),
-        "range_pos_pct": _r6(range_pos),
-        "range_position_pct": _r6(range_pos),
+        "range_pos": range_shown,
+        "range_pos_pct": range_shown,
+        "range_position_pct": range_shown,
         "local_range_span": _r6(span),
         "opposing_edge": edge,
         "swing_extreme": swing_ext,
@@ -494,7 +524,7 @@ def build_review_bundle(
         "mutex": mutex,
     }
     verdict = "reject" if failing else "pass"
-    numbers = _numbers(_r6(adx_now), _r6(delta3), _r6(gap), _r6(range_pos), _r6(reach_r), btc_number)
+    numbers = _numbers(_r6(adx_now), _r6(delta3), _r6(gap), range_shown, _r6(reach_r), btc_number)
     return {
         "symbol": symbol,
         "side": side,

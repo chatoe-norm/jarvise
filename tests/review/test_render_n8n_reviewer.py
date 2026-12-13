@@ -122,7 +122,7 @@ def test_g5_workflow_relays_prepare_review_finish_once() -> None:
     assert "openclaw" not in raw.lower()
     assert "hooks/agent" not in raw
     assert "/v1/runs" not in raw
-    assert raw.count("__JARVISE_JOBS_TOKEN__") == 3
+    assert raw.count("__JARVISE_JOBS_TOKEN__") == 5
     assert raw.count("__JARVISE_HERMES_REVIEW_TOKEN__") == 2
     assert "__JARVISE_HERMES_INGEST_TOKEN__" not in raw
     cron = next(
@@ -166,8 +166,12 @@ def test_g5_workflow_relays_prepare_review_finish_once() -> None:
     assert _headers(finish_fallback)["X-Jarvise-Token"] == "__JARVISE_JOBS_TOKEN__"
     assert _headers(review)["Authorization"] == "Bearer __JARVISE_HERMES_REVIEW_TOKEN__"
     assert _headers(fallback)["Authorization"] == "Bearer __JARVISE_HERMES_REVIEW_TOKEN__"
-    assert "fallback: false" in str(review["parameters"]["jsonBody"])
-    assert "fallback: true" in str(fallback["parameters"]["jsonBody"])
+    assert "ticket:" in str(review["parameters"]["jsonBody"])
+    assert "fallback:" not in str(review["parameters"]["jsonBody"])
+    assert "ticket:" in str(fallback["parameters"]["jsonBody"])
+    assert "fallback:" not in str(fallback["parameters"]["jsonBody"])
+    assert review["onError"] == "continueErrorOutput"
+    assert fallback["onError"] == "continueErrorOutput"
     assert "fallback: false" in str(finish["parameters"]["jsonBody"])
     assert "fallback: true" in str(finish_fallback["parameters"]["jsonBody"])
     assert "bundle:" not in str(finish["parameters"]["jsonBody"])
@@ -180,10 +184,12 @@ def test_g5_workflow_relays_prepare_review_finish_once() -> None:
     assert links["Bundle present"]["main"][0][0]["node"] == REVIEW
     assert links["Bundle present"]["main"][1] == []
     assert links[REVIEW]["main"][0][0]["node"] == FINISH
+    assert links[REVIEW]["main"][1][0]["node"] == "POST hermes review release"
     assert links[FINISH]["main"][0][0]["node"] == RETRY
     assert links[RETRY]["main"][0][0]["node"] == REVIEW_FALLBACK
     assert links[RETRY]["main"][1] == []
     assert links[REVIEW_FALLBACK]["main"][0][0]["node"] == FINISH_FALLBACK
+    assert links[REVIEW_FALLBACK]["main"][1][0]["node"] == "POST hermes review release fallback"
     assert FINISH_FALLBACK not in links
     review_nodes = [
         node["name"]
@@ -355,6 +361,9 @@ def test_runbook_lists_owner_steps_and_no_secret_values() -> None:
         "120000",
         "E1.",
         "E2.",
+        "JARVISE_HERMES_REVIEW_TICKET_KEY",
+        "enabled",
+        "live A1 and A6 evidence",
         "E3.",
         "E4.",
         "08:13",

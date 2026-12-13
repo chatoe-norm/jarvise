@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import ast
 import inspect
+import json
+import re
 import subprocess
 import textwrap
+from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
 from tests.review.support import (
@@ -230,3 +234,113 @@ def test_c3_reviewer_failure_leaves_the_sent_row_unchanged(tmp_path: Path) -> No
 @pytest.mark.parametrize("name", DENY)
 def test_c2_each_denied_path_is_detected(name: str) -> None:
     assert denied_paths([name]) == [name]
+
+
+def _main_payload(path: Path) -> tuple[Any, list[dict[str, Any]]]:
+    from tests.test_assist import FakeFutures, _ms_bangkok, _seed_analysis
+
+    from jarvise_assist.signals import run_assist_signals
+    from jarvise_assist.store import write_settings
+
+    noon = _ms_bangkok(2026, 10, 27, 12, 0)
+    conn = open_review_db(path)
+    write_settings(conn, enabled=True)
+    _seed_analysis(
+        conn,
+        symbol="DOGEUSDT",
+        action="short",
+        confidence=0.72,
+        invalidation=0.0835,
+        ts=noon - 60_000,
+    )
+    fake = FakeFutures(
+        balance=Decimal("1000"),
+        marks={"DOGEUSDT": Decimal("0.0800")},
+        steps={"DOGEUSDT": Decimal("1")},
+    )
+    sent: list[dict[str, Any]] = []
+
+    def capture(text: str, reply_markup: dict[str, Any] | None = None) -> bool:
+        sent.append({"text": text, "reply_markup": reply_markup})
+        return True
+
+    run_assist_signals(conn, futures=fake, now_ms_value=noon, send=capture)
+    return conn, sent
+
+
+def _payload_bytes(sent: list[dict[str, Any]]) -> str:
+    raw = json.dumps(sent, sort_keys=True, default=str)
+    return re.sub(r"as_[0-9a-f]+", "as_ID", raw)
+
+
+def test_c1_c3_main_sender_payload_matches_when_the_reviewer_is_off_on_or_failing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "live")
+    off_conn, off = _main_payload(tmp_path / "off.db")
+    on_conn, on = _main_payload(tmp_path / "on.db")
+    bad_conn, bad = _main_payload(tmp_path / "bad.db")
+    try:
+        assert off and on and bad
+        assert _payload_bytes(off) == _payload_bytes(on) == _payload_bytes(bad)
+        row = on_conn.execute("SELECT id, sent_at_ms FROM assist_signal").fetchone()
+        assert row is not None
+        sink = Sink()
+        prepared = prepare_review(
+            on_conn,
+            now_ms=int(row["sent_at_ms"]),
+            settings=enabled_settings(),
+            cards={str(row["id"]): CARDS["P1"]},
+            send=sink,
+        )
+        assert prepared is not None
+        finish_review(
+            on_conn,
+            finish_body(prepared, prepared["bundle"]),
+            now_ms=int(row["sent_at_ms"]) + 1,
+            settings=enabled_settings(),
+            send=sink,
+        )
+        assert len(sink.reviews) == 1
+        assert sink.reviews[0].startswith("Reviewer")
+        assert sink.reviews[0] not in {item["text"] for item in on}
+
+        bad_row = bad_conn.execute("SELECT id, sent_at_ms FROM assist_signal").fetchone()
+        assert bad_row is not None
+        failed = Sink()
+        claimed = prepare_review(
+            bad_conn,
+            now_ms=int(bad_row["sent_at_ms"]),
+            settings=enabled_settings(),
+            cards={str(bad_row["id"]): CARDS["P1"]},
+            send=failed,
+        )
+        assert claimed is not None
+        finish_review(
+            bad_conn,
+            finish_body(claimed, claimed["bundle"], error="hermes_down", cost_usd=None),
+            now_ms=int(bad_row["sent_at_ms"]) + 1,
+            settings=enabled_settings(),
+            send=failed,
+        )
+        finish_review(
+            bad_conn,
+            finish_body(
+                claimed,
+                claimed["bundle"],
+                error="hermes_down",
+                model="gpt-6.1-sol",
+                fallback=True,
+                cost_usd=None,
+            ),
+            now_ms=int(bad_row["sent_at_ms"]) + 2,
+            settings=enabled_settings(),
+            send=failed,
+        )
+        assert failed.reviews == []
+        assert _payload_bytes(on) == _payload_bytes(off)
+    finally:
+        off_conn.close()
+        on_conn.close()
+        bad_conn.close()

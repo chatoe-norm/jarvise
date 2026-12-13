@@ -8,9 +8,16 @@ import json
 import pytest
 from tests.review.support import cards_by_id, model_raw, reviewer_settings
 
-from jarvise_review.bundle import H4_MS, build_review_bundle, close_is_stale, gate_params
+from jarvise_review.bundle import (
+    H4_MS,
+    build_review_bundle,
+    close_is_stale,
+    gate_params,
+    in_mid_range,
+    range_position_pct,
+)
 from jarvise_review.message import PASS_LINE_EN, PASS_LINE_TH, format_owner_message
-from jarvise_review.verdict import decide_output
+from jarvise_review.verdict import _number, decide_output, parse_model_verdict
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 
@@ -268,6 +275,31 @@ def test_b13_mid_range_percent_edges_are_inclusive() -> None:
     assert seen[33.0] is True
 
 
+def test_range_pos_one_ten_two_ten_one_forty_three_is_inside() -> None:
+    """Binary float of these prices is just under 33. The rounded percent is inside."""
+    position = range_position_pct(1.43, 1.10, 2.10, 6)
+    assert position is not None
+    assert str(position) == "33.000000"
+    assert in_mid_range(position, 33.0, 67.0) is True
+    raw = 100.0 * (1.43 - 1.10) / (2.10 - 1.10)
+    assert raw < 33.0
+
+
+def test_max_chase_follows_the_setting_and_fixtures_stay_clear() -> None:
+    passed = _bundle(CARDS["P1"])
+    assert passed["computed"]["chase_r"] == 0.0
+    assert "max_chase" not in passed["failing"]
+    card = copy.deepcopy(CARDS["P1"])
+    last = list(card["klines"]["symbol_4h"][-1])
+    risk = float(card["entry"]) - float(card["stop"])
+    last[4] = float(card["entry"]) + risk * 0.6
+    card["klines"]["symbol_4h"][-1] = last
+    over = _bundle(card)
+    assert "max_chase" in over["failing"]
+    room = _bundle(card, REVIEWER_MAX_CHASE_R="1")
+    assert "max_chase" not in room["failing"]
+
+
 def test_b14_full_failing_set_and_reported_must_fail() -> None:
     for card in CARDS.values():
         built = _bundle(card)
@@ -322,3 +354,16 @@ def test_b16_pass_message_contains_the_disclaimer() -> None:
     )
     assert PASS_LINE_TH in text
     assert PASS_LINE_EN in text
+
+
+def test_verdict_rejects_a_list_and_non_finite_numbers() -> None:
+    assert parse_model_verdict('{"verdict": ["pass"], "reasons": [], "numbers": {}}') is None
+    flagged = (
+        '{"verdict":"pass","reasons":["checked"],"numbers":'
+        '{"adx":true,"adx_delta3":0,"di_gap":0,"range_pos":0,"r":0,"btc":null}}'
+    )
+    assert parse_model_verdict(flagged) is None
+    assert _number(float("nan")) is False
+    assert _number(float("inf")) is False
+    assert _number(True) is False
+    assert _number(1) is True

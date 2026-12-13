@@ -96,7 +96,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ bundle: $('POST hermes review prepare').item.json.review.bundle, fallback: false }) }}",
+        "jsonBody": "={{ JSON.stringify({ bundle: $('POST hermes review prepare').item.json.review.bundle, ticket: $('POST hermes review prepare').item.json.review.ticket }) }}",
         "options": {
           "timeout": 120000
         }
@@ -107,7 +107,8 @@
       "typeVersion": 4.2,
       "position": [840, 0],
       "retryOnFail": false,
-      "notes": "Primary run. fallback false asks hermes-ingest for REVIEWER_MODEL. Timeout 120000 ms is fixed because n8n cannot read REVIEWER_TIMEOUT_S. It is the default 60 s plus 60 s for gateway stop and readback, the same shape as the ingest workflow's deadline plus 60 s. Raise this timeout and the fallback node's timeout before raising REVIEWER_TIMEOUT_S, or n8n cuts the call. retryOnFail is false: the fallback node is the one retry. A non-200 (busy 429, 413, 401) stops this branch. Finish is not called, and the claim expires after REVIEWER_CLAIM_TTL_S with no owner message. Do not commit a real token."
+      "onError": "continueErrorOutput",
+      "notes": "Primary run. The ticket from prepare names the model. Timeout 120000 ms is fixed because n8n cannot read REVIEWER_TIMEOUT_S. It is the default 60 s plus 60 s for gateway stop and readback. Raise this timeout and the fallback node's timeout before raising REVIEWER_TIMEOUT_S, or n8n cuts the call. retryOnFail is false: the fallback node is the one retry. A non-200 (busy 429, 413, 401) goes to the release node, which refunds the reservation because no run started. Do not commit a real token."
     },
     {
       "parameters": {
@@ -192,7 +193,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ bundle: $('POST hermes review prepare').item.json.review.bundle, fallback: true }) }}",
+        "jsonBody": "={{ JSON.stringify({ bundle: $('POST hermes review prepare').item.json.review.bundle, ticket: $('POST hermes review finish').item.json.ticket }) }}",
         "options": {
           "timeout": 120000
         }
@@ -203,7 +204,8 @@
       "typeVersion": 4.2,
       "position": [1680, 120],
       "retryOnFail": false,
-      "notes": "The only retry. fallback true asks hermes-ingest for REVIEWER_FALLBACK_MODEL. Same 120000 ms timeout as the primary review node: n8n cannot read REVIEWER_TIMEOUT_S (default 60 s) plus the 60 s stop and readback. retryOnFail is false, so this node is not itself retried. A non-200 stops before the second finish; the claim then expires with no message. Do not commit a real token."
+      "onError": "continueErrorOutput",
+      "notes": "The only retry. The ticket from finish names the fallback model. Same 120000 ms timeout as the primary review node. retryOnFail is false, so this node is not itself retried. A non-200 goes to the fallback release node, which refunds the open reservation because no fallback run started. Do not commit a real token."
     },
     {
       "parameters": {
@@ -236,6 +238,70 @@
       "position": [1960, 120],
       "retryOnFail": false,
       "notes": "Second finish, fallback true. Jobs refuses a third try. Same fixed 30000 ms timeout as the first finish. This node has no outgoing connection."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://jobs:8090/jobs/hermes-review/release",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Jarvise-Token",
+              "value": "__JARVISE_JOBS_TOKEN__"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ signal_id: $('POST hermes review prepare').item.json.review.signal_id, claim_id: $('POST hermes review prepare').item.json.review.claim_id, reason: 'not_started' }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "http-hermes-review-release",
+      "name": "POST hermes review release",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [840, 220],
+      "retryOnFail": false,
+      "notes": "Non-200 from the primary /review. reason not_started refunds the reservation and leaves the card unclaimed until REVIEWER_MAX_CLAIM_ATTEMPTS. No owner message."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://jobs:8090/jobs/hermes-review/release",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Jarvise-Token",
+              "value": "__JARVISE_JOBS_TOKEN__"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ signal_id: $('POST hermes review prepare').item.json.review.signal_id, claim_id: $('POST hermes review prepare').item.json.review.claim_id, reason: 'not_started' }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "http-hermes-review-release-fallback",
+      "name": "POST hermes review release fallback",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1680, 340],
+      "retryOnFail": false,
+      "notes": "Non-200 from the fallback /review. Same not_started refund. The primary attempt's settled cost stays."
     }
   ],
   "connections": {
@@ -252,7 +318,10 @@
       ]
     },
     "POST hermes review": {
-      "main": [[{ "node": "POST hermes review finish", "type": "main", "index": 0 }]]
+      "main": [
+        [{ "node": "POST hermes review finish", "type": "main", "index": 0 }],
+        [{ "node": "POST hermes review release", "type": "main", "index": 0 }]
+      ]
     },
     "POST hermes review finish": {
       "main": [[{ "node": "Retry if fallback", "type": "main", "index": 0 }]]
@@ -264,7 +333,10 @@
       ]
     },
     "POST hermes review fallback": {
-      "main": [[{ "node": "POST hermes review finish fallback", "type": "main", "index": 0 }]]
+      "main": [
+        [{ "node": "POST hermes review finish fallback", "type": "main", "index": 0 }],
+        [{ "node": "POST hermes review release fallback", "type": "main", "index": 0 }]
+      ]
     }
   },
   "settings": {

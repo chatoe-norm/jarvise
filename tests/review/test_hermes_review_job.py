@@ -148,7 +148,7 @@ def test_b6_timeout_error_and_invalid_json(db: Any) -> None:
     assert sink.reviews == []
     refused = finish_review(
         db,
-        finish_body(prepared, bundle, error="timeout", fallback=True, model=FALLBACK),
+        finish_body(prepared, bundle, error="timeout", fallback=True, model=FALLBACK, cost_usd=None),
         now_ms=NOW_MS + 2,
         settings=enabled_settings(),
         send=sink,
@@ -157,9 +157,9 @@ def test_b6_timeout_error_and_invalid_json(db: Any) -> None:
     assert refused["sent"] is False
     assert sink.reviews == []
     closed = _row(db, "p1")
-    assert closed["status"] == "released"
+    assert closed["status"] == "finished"
     assert closed["reserved_usd"] == 0
-    assert closed["cost_usd"] == 0
+    assert closed["cost_usd"] == 2.0
 
     sink_json = Sink()
     again = _prepare(db, "p2", CARDS["P1"], sink_json)
@@ -434,14 +434,14 @@ def test_f2_second_prepare_does_not_reserve_again(db: Any) -> None:
     assert db.execute("SELECT COUNT(*) FROM hermes_review").fetchone()[0] == 1
 
 
-def test_f3_expired_claim_refunds_and_sends_nothing(db: Any) -> None:
+def test_f3_expired_claim_keeps_the_reservation_and_sends_nothing(db: Any) -> None:
     sink = Sink()
     prepared = _prepare(db, "p1", CARDS["P1"], sink)
     assert prepared is not None
     ttl_ms = 600 * 1000
     done = finish_review(
         db,
-        finish_body(prepared, prepared["bundle"]),
+        finish_body(prepared, prepared["bundle"], cost_usd=None),
         now_ms=NOW_MS + ttl_ms,
         settings=enabled_settings(),
         send=sink,
@@ -451,9 +451,9 @@ def test_f3_expired_claim_refunds_and_sends_nothing(db: Any) -> None:
     assert done["sent"] is False
     assert sink.reviews == []
     row = _row(db, "p1")
-    assert row["status"] == "released"
+    assert row["status"] == "finished"
     assert row["reserved_usd"] == 0
-    assert row["cost_usd"] == 0
+    assert row["cost_usd"] == 1.0
 
 
 def test_f6_primary_retry_is_once_and_the_second_primary_is_refused(db: Any) -> None:
@@ -575,7 +575,7 @@ def test_d2_records_the_settled_cost(db: Any) -> None:
     assert row["run_id"] == "run-1"
 
 
-def test_usage_cost_and_clamp_to_the_reservation(db: Any) -> None:
+def test_reported_overrun_is_recorded_and_alerted(db: Any) -> None:
     sink = Sink()
     prepared = _prepare(db, "p1", CARDS["P1"], sink, REVIEWER_MAX_COST_PER_RUN_USD="1")
     assert prepared is not None
@@ -593,7 +593,23 @@ def test_usage_cost_and_clamp_to_the_reservation(db: Any) -> None:
         settings=enabled_settings(),
         send=sink,
     )
-    assert _row(db, "p1")["cost_usd"] == 1.0
+    assert _row(db, "p1")["cost_usd"] == 4.5
+    assert any(text.startswith("LLM cost overrun") for text in sink.texts)
+    finish_review(
+        db,
+        {
+            "signal_id": "p1",
+            "claim_id": prepared["claim_id"],
+            "raw": model_raw(prepared["bundle"]),
+            "model": PRIMARY,
+            "run_id": "run-9",
+            "usage": {"cost_usd": 4.5},
+        },
+        now_ms=NOW_MS + 2,
+        settings=enabled_settings(),
+        send=sink,
+    )
+    assert sum(text.startswith("LLM cost overrun") for text in sink.texts) == 1
 
 
 def test_c3_cap_timeout_and_hermes_down_do_not_edit_or_message_the_main_card(db: Any) -> None:
@@ -632,3 +648,205 @@ def test_c3_cap_timeout_and_hermes_down_do_not_edit_or_message_the_main_card(db:
         )
         assert signal_bytes(db) == snap
     assert sink.reviews == []
+
+
+def test_token_price_books_the_run_and_a_second_reservation_can_refuse_fallback(db: Any) -> None:
+    sink = Sink()
+    from tests.review.test_spend_guard import _seed_finished
+
+    _seed_finished(db, "spent", 49, NOW_MS)
+    insert_signal(db, "p1", sent_at_ms=NOW_MS)
+    settings = enabled_settings(REVIEWER_MAX_COST_PER_RUN_USD="1", LLM_BUDGET_CAP_USD_MO="50")
+    prepared = prepare_review(
+        db,
+        now_ms=NOW_MS,
+        settings=settings,
+        cards={"p1": CARDS["P1"]},
+        send=sink,
+    )
+    assert prepared is not None
+    done = finish_review(
+        db,
+        finish_body(
+            prepared,
+            prepared["bundle"],
+            error="timeout",
+            cost_usd=None,
+            extra={"usage": {"input_tokens": 300_000, "output_tokens": 0}},
+        ),
+        now_ms=NOW_MS + 1,
+        settings=settings,
+        send=sink,
+    )
+    assert done["retry_with"] is None
+    assert done["verdict"] == "cannot_assess"
+    assert sink.reviews == []
+    row = _row(db, "p1")
+    assert row["cost_usd"] == 0.75
+    assert row["reserved_usd"] == 0
+    assert row["status"] == "finished"
+
+
+def test_zero_tokens_book_the_full_reservation(db: Any) -> None:
+    sink = Sink()
+    prepared = _prepare(db, "p1", CARDS["P1"], sink)
+    assert prepared is not None
+    finish_review(
+        db,
+        finish_body(
+            prepared,
+            prepared["bundle"],
+            cost_usd=0,
+            extra={"usage": {"input_tokens": 0, "output_tokens": 0}},
+        ),
+        now_ms=NOW_MS + 1,
+        settings=enabled_settings(),
+        send=sink,
+    )
+    assert _row(db, "p1")["cost_usd"] == 1.0
+
+
+def test_release_refunds_until_the_attempt_cap(db: Any) -> None:
+    from jarvise_review.job import release_unstarted
+
+    sink = Sink()
+    settings = enabled_settings(REVIEWER_MAX_CLAIM_ATTEMPTS="2")
+    insert_signal(db, "p1", sent_at_ms=NOW_MS)
+    first = prepare_review(db, now_ms=NOW_MS, settings=settings, cards={"p1": CARDS["P1"]}, send=sink)
+    assert first is not None
+    released = release_unstarted(
+        db,
+        {"signal_id": "p1", "claim_id": first["claim_id"], "reason": "not_started"},
+        now_ms=NOW_MS + 1,
+        settings=settings,
+    )
+    assert released["refunded"] is True
+    assert released["retry"] is True
+    assert sink.texts == []
+    assert _row(db, "p1")["reserved_usd"] == 0
+    assert _row(db, "p1")["status"] == "unclaimed"
+    second = prepare_review(db, now_ms=NOW_MS + 2, settings=settings, cards={"p1": CARDS["P1"]}, send=sink)
+    assert second is not None
+    assert second["claim_id"] != first["claim_id"]
+    stopped = release_unstarted(
+        db,
+        {"signal_id": "p1", "claim_id": second["claim_id"], "reason": "not_started"},
+        now_ms=NOW_MS + 3,
+        settings=settings,
+    )
+    assert stopped["retry"] is False
+    assert _row(db, "p1")["status"] == "released"
+    assert (
+        prepare_review(db, now_ms=NOW_MS + 4, settings=settings, cards={"p1": CARDS["P1"]}, send=sink) is None
+    )
+
+
+def test_delivery_failure_is_not_delivered_and_is_not_resent(db: Any) -> None:
+    class NullSink:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __call__(self, text: str) -> None:
+            self.calls += 1
+            return None
+
+    sink = NullSink()
+    prepared = _prepare(db, "p1", CARDS["P1"], sink)  # type: ignore[arg-type]
+    assert prepared is not None
+    done = finish_review(
+        db,
+        finish_body(prepared, prepared["bundle"]),
+        now_ms=NOW_MS + 1,
+        settings=enabled_settings(),
+        send=sink,
+    )
+    assert done["sent"] is False
+    assert done["error"] == "delivery_failed"
+    row = _row(db, "p1")
+    assert row["delivery"] == "failed"
+    assert row["sent_message_id"] is None
+    finish_review(
+        db,
+        finish_body(prepared, prepared["bundle"]),
+        now_ms=NOW_MS + 2,
+        settings=enabled_settings(),
+        send=sink,
+    )
+    assert sink.calls == 1
+
+
+def test_a_positive_message_id_marks_delivered(db: Any) -> None:
+    class IdSink:
+        def __call__(self, text: str) -> int:
+            return 42
+
+    sink = IdSink()
+    prepared = _prepare(db, "p1", CARDS["P1"], sink)  # type: ignore[arg-type]
+    assert prepared is not None
+    done = finish_review(
+        db,
+        finish_body(prepared, prepared["bundle"]),
+        now_ms=NOW_MS + 1,
+        settings=enabled_settings(),
+        send=sink,
+    )
+    assert done["sent"] is True
+    assert done["sent_message_id"] == 42
+    assert _row(db, "p1")["delivery"] == "delivered"
+
+
+def test_short_ticket_key_does_not_claim(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_HERMES_REVIEW_TICKET_KEY", "short")
+    insert_signal(db, "p1", sent_at_ms=NOW_MS)
+    assert (
+        prepare_review(
+            db,
+            now_ms=NOW_MS,
+            settings=enabled_settings(),
+            cards={"p1": CARDS["P1"]},
+            send=Sink(),
+        )
+        is None
+    )
+    assert db.execute("SELECT COUNT(*) FROM hermes_review").fetchone()[0] == 0
+
+
+def test_eligibility_uses_sent_at_and_the_age_window(db: Any) -> None:
+    insert_signal(db, "old-status", sent_at_ms=NOW_MS, status="taken")
+    prepared = prepare_review(
+        db,
+        now_ms=NOW_MS,
+        settings=enabled_settings(),
+        cards={"old-status": CARDS["P1"]},
+        send=Sink(),
+    )
+    assert prepared is not None
+    assert prepared["signal_id"] == "old-status"
+
+    insert_signal(db, "ancient", sent_at_ms=NOW_MS - 901_000, status="sent")
+    assert (
+        prepare_review(
+            db,
+            now_ms=NOW_MS,
+            settings=enabled_settings(),
+            cards={"ancient": CARDS["P1"]},
+            send=Sink(),
+        )
+        is None
+    )
+
+
+def test_jobs_review_routes_fail_closed_without_a_token() -> None:
+    import inspect
+
+    from jarvise.jobs import JobHandler, reviewer_auth_failure
+
+    assert reviewer_auth_failure("", "x") == "jobs_token_unset"
+    assert reviewer_auth_failure("secret-token-value", "secret-token-value") is None
+    assert reviewer_auth_failure("secret-token-value", "other") == "unauthorized"
+    source = inspect.getsource(JobHandler._dispatch)
+    assert "reviewer_auth_failure" in source
+    assert source.index("reviewer_auth_failure") < source.index("run_hermes_review_prepare")
+    authorized = inspect.getsource(JobHandler._authorized)
+    assert "if not token:" in authorized
+    assert "return True" in authorized
