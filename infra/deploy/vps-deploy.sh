@@ -1,11 +1,20 @@
 #!/bin/bash
-# Rebuild the paper stack from origin/main. Run as root on the VPS (self-hosted runner → sudo).
+# Rebuild the paper stack from origin/main, then recreate stale Hermes-profile
+# containers that are already running. Run as root on the VPS (self-hosted runner → sudo).
 # Usage: vps-deploy.sh [TESTED_SHA]
 #   With TESTED_SHA (GitHub Deploy passes the CI run's head_sha), deploy exactly that commit:
 #   skip if main has moved past it (the newer commit's CI run deploys), refuse if it is not
 #   on main. Without it (manual fallback), deploy the current origin/main as before.
 # Guards: refuse unsafe .env (default n8n password, missing Tailscale IP); fix bind-mount
 # ownership for the non-root container user; print image digests for rollback.
+# Before `stop jobs web`, deploy-window.sh waits out the Bangkok no-deploy windows
+# (morning 08:13–08:21 and minutes :18–:26 of hours 00/04/08/12/16/20). Paper-stack
+# `up` still does not select the hermes profile, so a stopped Hermes service stays
+# stopped. After healthz, hermes-redeploy.sh rebuilds and recreates the running
+# ones that are stale, and a failed check fails this deploy.
+# The runner starts the copy of this file already on disk under /opt/jarvise, then
+# the script checks out the new commit. This behavior first applies on the deploy
+# after the merge that introduces it. A manual run, with owner OK, applies it then.
 set -euo pipefail
 
 # >>> deploy-sha (tests extract this block)
@@ -50,6 +59,8 @@ if [[ "$(env_get JARVISE_LIVE_TRADING | tr '[:upper:]' '[:lower:]')" == "true" ]
   echo "WARNING: JARVISE_LIVE_TRADING=true — live spot submit on Approve is enabled" >&2
 fi
 
+deploy_start_epoch=$(date +%s)
+
 git fetch origin main
 fetched_sha="$(git rev-parse FETCH_HEAD)"
 deploy_sha="$(resolve_deploy_sha "$want_sha" "$fetched_sha")" || exit 2
@@ -61,6 +72,8 @@ git checkout -f -B main "$deploy_sha"
 echo "deploying $deploy_sha"
 
 bash infra/deploy/healthz-wait.sh --check-settings
+bash infra/deploy/deploy-window.sh --check-settings
+bash infra/deploy/hermes-redeploy.sh --check-settings
 
 uid="$(env_get JARVISE_UID)"; uid="${uid:-1000}"
 gid="$(env_get JARVISE_GID)"; gid="${gid:-1000}"
@@ -70,6 +83,10 @@ COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.prod.yml)
 # Build first (no downtime), then stop our writers before changing ownership so no root-owned
 # SQLite -wal/-shm file can race the new non-root containers.
 "${COMPOSE[@]}" build
+
+# Wait out the no-deploy windows before this stop. The stop restarts jobs, which
+# those windows protect, and the Hermes recreate below uses the same helper.
+bash infra/deploy/deploy-window.sh
 
 # Containers run as a non-root user (Dockerfile ARG JARVISE_UID/GID, default 1000). Bind mounts
 # they must write (SQLite, HF cache, nlm session, Hermes digests) are chowned to that uid; secrets
@@ -105,8 +122,8 @@ if [[ -n "$(ls -A secrets 2>/dev/null)" ]]; then
   find secrets -type f -exec chmod 0400 {} +
 fi
 
-# Default up omits the hermes profile. GitHub Deploy does not start Hermes.
-# The owner recreates hermes-egress, hermes-firecrawl-proxy, hermes, and hermes-ingest by name.
+# Paper-stack up does not select the hermes profile, so a stopped Hermes service
+# stays stopped. Already-running ones are recreated when stale after healthz.
 "${COMPOSE[@]}" up -d
 
 # >>> retire-openclaw
@@ -156,3 +173,4 @@ for svc in jobs web; do
 done
 
 bash infra/deploy/healthz-wait.sh "http://${tailscale_ip}:8080/healthz"
+bash infra/deploy/hermes-redeploy.sh "${deploy_sha}" "${deploy_start_epoch}"

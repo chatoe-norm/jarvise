@@ -99,6 +99,37 @@ sudo DEPLOY_HEALTHZ_ATTEMPTS=60 /opt/jarvise/infra/deploy/vps-deploy.sh
 
 Each value must be a positive integer of at most 18 digits, and not above its bound. An invalid value fails with exit 3 and names the variable.
 
+### No-deploy windows
+
+Before `stop jobs web`, and again before each Hermes recreate, `vps-deploy.sh` runs `infra/deploy/deploy-window.sh`. The windows are Asia/Bangkok (UTC+7). There is no off switch. The helper does not call `date -d`.
+
+- Morning batch: 08:13:00 through 08:21:59, clear at 08:22:00.
+- Scan slots: hours 00, 04, 08, 12, 16, and 20, minutes :18 through :26, clear at :27:00 of that hour.
+- Hour 08 chains. A wait that starts at 08:13 runs until 08:27, because 08:22 is still inside the scan slot.
+
+Outside every window the helper exits 0 at once. Inside a window it prints `::notice::` and sleeps, re-checking after each poll, because one window can end inside the next. If the wait until clear would exceed `DEPLOY_WINDOW_MAX_WAIT_S`, it prints `::error::` and exits 1 without sleeping, and the deploy does not continue. A wait equal to the maximum is allowed.
+
+Unset uses the default. An invalid value, including an empty one, exits 3 and names the variable. `vps-deploy.sh` runs `--check-settings` after checkout and before `build`. sudo's `env_reset` drops `DEPLOY_WINDOW_*` on GitHub Deploy, so the defaults apply on that path and are changed by PR. The helper is run by path after checkout, so a new default takes effect in the same deploy once the `vps-deploy.sh` on disk already calls it. The runner starts the copy of `vps-deploy.sh` already under `/opt/jarvise`, then the script checks out the new commit, so this wait first runs on the deploy after the merge. A manual run, with owner OK, applies it immediately.
+
+| Variable | Default | Bound | Meaning |
+| --- | --- | --- | --- |
+| `DEPLOY_WINDOW_UTC_OFFSET_S` | 25200 | 50400 | Seconds added to a UTC epoch. 25200 is Asia/Bangkok |
+| `DEPLOY_WINDOW_MORNING_START_MIN` | 493 | 1439 | Minute of day when the morning window starts (08:13) |
+| `DEPLOY_WINDOW_MORNING_END_MIN` | 501 | 1439 | Last minute of the morning window (08:21). Must be at least the start |
+| `DEPLOY_WINDOW_SCAN_HOUR_STEP` | 4 | 24 | An hour is a scan hour when hour % step is 0 |
+| `DEPLOY_WINDOW_SCAN_START_MIN` | 18 | 59 | First blocked minute of a scan hour |
+| `DEPLOY_WINDOW_SCAN_END_MIN` | 26 | 59 | Last blocked minute of a scan hour. Must be at least the start |
+| `DEPLOY_WINDOW_MAX_WAIT_S` | 1500 | 3600 | Longest total sleep, 25 minutes. A longer gap exits 1 |
+| `DEPLOY_WINDOW_POLL_S` | 15 | 600 | Sleep chunk. The windows are evaluated again after each chunk |
+
+`DEPLOY_WINDOW_NOW_EPOCH` is test-only. Do not set it on the VPS.
+
+### Hermes recreate
+
+After the healthz URL check, `vps-deploy.sh` runs `infra/deploy/hermes-redeploy.sh` with the deployed SHA and the epoch recorded before `git fetch`. Paper-stack `up` still does not select the hermes profile, so a stopped Hermes service stays stopped. The helper rebuilds and recreates only a running service that is stale, one named service at a time, and a failed check fails the deploy. It does not `down`, pass `-v`, or use `--no-cache`.
+
+The same on-disk rule as the window applies: the recreate first runs on the deploy after the merge. A manual run of the checked-out `vps-deploy.sh`, with owner OK, applies it immediately. Settings, the stale test, verification, and rollback by retagging the pre-recreate image id: [deploy-hermes-rebuild.md](../ops/deploy-hermes-rebuild.md).
+
 ### Dependency / image upgrades
 
 Before the first pull that bumps **Qdrant** (e.g. `v1.13.x` → `v1.19.x`) or **Redis** patch pins, take a volume backup (see [Backups](#backups)). Also snapshot Redis:
@@ -107,7 +138,7 @@ Before the first pull that bumps **Qdrant** (e.g. `v1.13.x` → `v1.19.x`) or **
 cd /opt/jarvise && bash infra/backup/backup.sh --no-offbox   # SQLite + Qdrant + Redis + Hermes digests, checksummed
 ```
 
-OpenClaw is retired (2026-12-10). Do not set `OPENCLAW_IMAGE`. Hermes stays on the opt-in `hermes` profile.
+OpenClaw is retired (2026-12-10). Do not set `OPENCLAW_IMAGE`. Hermes stays on the opt-in `hermes` profile. A deploy recreates an already-running Hermes container when it is stale and does not start one that is stopped. The `pull` / `up -d` lines below are the paper stack; they do not select that profile. See [deploy-hermes-rebuild.md](../ops/deploy-hermes-rebuild.md).
 
 Then pull and recreate:
 

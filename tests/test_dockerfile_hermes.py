@@ -246,7 +246,7 @@ def _assert_stage_a_library_bake(doc: str) -> None:
     assert "does not require a `.env` change" in doc
     assert "4.65 GB" in doc
     assert "Contract tests cover the gateway Dockerfile" in doc
-    assert "omits `--profile hermes`" in doc
+    assert "does not start a Hermes service that is not already running" in doc
     assert "Do not `down -v`" in doc
     section = _rebuild_section(doc)
     assert "docker inspect --format '{{.Image}}'" in section

@@ -86,7 +86,7 @@ From your laptop (on Tailscale):
 
 ## 5. Hermes digest (OpenClaw retired 2026-12-10)
 
-OpenClaw is not in compose. Do not run the archived seed scripts. News digests are `data/hermes/digests`, written by `hermes-ingest`. Owner steps after merge: `docs/ops/hermes-stage-a.md` (Post-merge ops runbook). GitHub Deploy does not start the `hermes` profile.
+OpenClaw is not in compose. Do not run the archived seed scripts. News digests are `data/hermes/digests`, written by `hermes-ingest`. Owner steps after merge: `docs/ops/hermes-stage-a.md` (Post-merge ops runbook). GitHub Deploy does not start a Hermes service that is not already running. A running stale container is recreated after healthz ([deploy-hermes-rebuild.md](../ops/deploy-hermes-rebuild.md)).
 
 Tactic notes still use `data/openclaw/exports/*.md` → `jarvise rag sync-openclaw`. That directory is not the news digest. Deploy does not delete `data/openclaw`. Nightly `infra/backup/backup.sh` stores `data/openclaw/exports/tactics` as `tactics.tgz` when that directory exists (listed in `SHA256SUMS`). `--all` restores it only when the manifest lists it. `--tactics` restores the files and does not start a container.
 
