@@ -37,3 +37,32 @@ export function dockButtonState(btn: DockButtonInput): DockButtonState {
     action: btn.action,
   };
 }
+
+export type LockedTapDecision =
+  | { kind: "note"; message: string }
+  | { kind: "clear" }
+  | { kind: "keep"; message: string };
+
+function lockedTapMessage(btn: DockButtonInput): string {
+  return dockButtonState(btn).lockToast ?? LOCK_TOAST_FALLBACK;
+}
+
+/**
+ * What a locked tap should show after re-reading the card.
+ * `fresh === null` means that read failed. The result never carries an action:
+ * a missing toast stays a note, and an unlocked button does not open a preview.
+ */
+export function resolveLockedTap(
+  prev: DockButtonInput,
+  fresh: readonly DockButtonInput[] | null,
+): LockedTapDecision {
+  if (fresh == null) {
+    return { kind: "keep", message: lockedTapMessage(prev) };
+  }
+  const prevKey = dockButtonState(prev).key;
+  const match = fresh.map((btn) => dockButtonState(btn)).find((state) => state.key === prevKey);
+  if (match?.locked) {
+    return { kind: "note", message: match.lockToast ?? LOCK_TOAST_FALLBACK };
+  }
+  return { kind: "clear" };
+}

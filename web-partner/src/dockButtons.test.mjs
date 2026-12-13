@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { LOCK_TOAST_FALLBACK, dockButtonState } from "./dockButtons.ts";
+import { LOCK_TOAST_FALLBACK, dockButtonState, resolveLockedTap } from "./dockButtons.ts";
 
 test("prefers display_text over the Telegram lock label", () => {
   const state = dockButtonState({
@@ -120,4 +120,70 @@ test("NAV key is the code and stays the same when the action flips", () => {
     return locked.key;
   });
   assert.deepEqual(keys, ["cv", "wd", "cl"]);
+});
+
+const lockedPrev = {
+  text: "🔒 ทบกำไร",
+  action: "pp:lk",
+  code: "cv",
+  display_text: "🔁 ทบกำไร",
+  locked: true,
+  lock_toast: "มีเงินโอนที่ยังไม่บันทึก — รอแอดมิน",
+};
+
+test("missing toast uses the Thai fallback and does not route to an action", () => {
+  for (const lock_toast of [undefined, null, ""]) {
+    const decision = resolveLockedTap(lockedPrev, [
+      {
+        text: "🔒 ทบกำไร",
+        action: "pp:rq:cv",
+        code: "cv",
+        display_text: "🔁 ทบกำไร",
+        locked: true,
+        lock_toast,
+      },
+    ]);
+    assert.deepEqual(decision, { kind: "note", message: LOCK_TOAST_FALLBACK });
+    assert.equal("action" in decision, false);
+    assert.equal(decision.message, "ตอนนี้ทำรายการนี้ไม่ได้");
+  }
+});
+
+test("fresh card unlocked clears the note and does not preview", () => {
+  const decision = resolveLockedTap(lockedPrev, [
+    {
+      text: "🔁 ทบกำไร",
+      action: "pp:rq:cv",
+      code: "cv",
+      display_text: "🔁 ทบกำไร",
+      locked: false,
+    },
+  ]);
+  assert.deepEqual(decision, { kind: "clear" });
+  assert.equal("action" in decision, false);
+});
+
+test("still locked uses the fresh toast", () => {
+  const decision = resolveLockedTap(lockedPrev, [
+    {
+      text: "🔒 ทบกำไร",
+      action: "pp:lk",
+      code: "cv",
+      display_text: "🔁 ทบกำไร",
+      locked: true,
+      lock_toast: "ยังไม่มีกำไร ทำรายการนี้ไม่ได้",
+    },
+  ]);
+  assert.deepEqual(decision, {
+    kind: "note",
+    message: "ยังไม่มีกำไร ทำรายการนี้ไม่ได้",
+  });
+});
+
+test("fetch failed keeps the old message", () => {
+  const decision = resolveLockedTap(lockedPrev, null);
+  assert.deepEqual(decision, {
+    kind: "keep",
+    message: "มีเงินโอนที่ยังไม่บันทึก — รอแอดมิน",
+  });
 });

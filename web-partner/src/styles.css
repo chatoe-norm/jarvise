@@ -542,5 +542,8 @@ button:disabled {
 }
 
 .dock-note:empty {
-  display: none;
+  margin: 0;
+  padding: 0;
+  min-height: 0;
+  line-height: 0;
 }

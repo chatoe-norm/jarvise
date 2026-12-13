@@ -23,7 +23,7 @@ import {
 } from "./api";
 import { BANK_OPTIONS, buildKycFormText } from "./banks";
 import { MAX_DEPOSIT_THB_DEFAULT, canonicalThb } from "./depositAmount";
-import { LOCK_TOAST_FALLBACK, dockButtonState } from "./dockButtons";
+import { dockButtonState, resolveLockedTap, type DockButtonInput } from "./dockButtons";
 import { PRIVACY_BODY, TERMS_BODY } from "./legal";
 import { cooldownRefreshDelay } from "./usernameCooldown";
 import { USERNAME_INVALID_CHARS_TH, usernameCharsetOk, usernameHint } from "./usernameRule";
@@ -408,6 +408,8 @@ function Dashboard() {
   const [view, setView] = useState<"home" | "deposit" | "kyc" | "positions" | "security" | "preview">(
     "home",
   );
+  const viewRef = useRef(view);
+  viewRef.current = view;
   const [preview, setPreview] = useState<{ code: string; text: string; needs_totp: boolean } | null>(
     null,
   );
@@ -426,6 +428,8 @@ function Dashboard() {
   const kycCheckSeq = useRef(0);
   const dockRef = useRef<HTMLElement | null>(null);
   const lockTapRef = useRef(false);
+  // Only the latest /me response is applied. Dock actions and view changes bump this.
+  const cardFetchSeq = useRef(0);
   const [totpInfo, setTotpInfo] = useState<{
     secret: string;
     recovery_code: string;
@@ -439,20 +443,44 @@ function Dashboard() {
   // so a device clock that is wrong does not hide the QR forever.
   const [cardReceivedAt, setCardReceivedAt] = useState<number | null>(null);
 
-  async function refresh(): Promise<CardPayload> {
-    const data = await fetchCard();
-    setCard(data);
-    setCardReceivedAt(Date.now());
+  function redirectIfLoginRequired(err: unknown): boolean {
+    if (err instanceof Error && err.message === "login_required") {
+      nav("/");
+      return true;
+    }
+    return false;
+  }
+
+  function invalidateCardFetch(): number {
+    cardFetchSeq.current += 1;
     setLockNote(null);
-    return data;
+    return cardFetchSeq.current;
+  }
+
+  function openView(next: typeof view) {
+    invalidateCardFetch();
+    viewRef.current = next;
+    setView(next);
+  }
+
+  async function refresh(): Promise<CardPayload | null> {
+    const seq = ++cardFetchSeq.current;
+    setLockNote(null);
+    try {
+      const data = await fetchCard();
+      if (seq !== cardFetchSeq.current) return null;
+      setCard(data);
+      setCardReceivedAt(Date.now());
+      return data;
+    } catch (err) {
+      if (seq !== cardFetchSeq.current) return null;
+      throw err;
+    }
   }
 
   function onCooldownEnded() {
     refresh().catch((err: unknown) => {
-      if (err instanceof Error && err.message === "login_required") {
-        nav("/");
-        return;
-      }
+      if (redirectIfLoginRequired(err)) return;
       setError(err instanceof Error ? err.message : "error");
     });
   }
@@ -462,10 +490,7 @@ function Dashboard() {
       .then((m) => setMeta(m))
       .catch(() => setMeta(null));
     refresh().catch((err: unknown) => {
-      if (err instanceof Error && err.message === "login_required") {
-        nav("/");
-        return;
-      }
+      if (redirectIfLoginRequired(err)) return;
       setError(err instanceof Error ? err.message : "error");
     });
   }, [nav]);
@@ -582,20 +607,22 @@ function Dashboard() {
   async function onButton(action: string) {
     setError(null);
     setMessage(null);
-    setLockNote(null);
+    const seq = invalidateCardFetch();
     try {
       if (action === "pp:v") {
-        await refresh();
-        setView("home");
+        const fresh = await refresh();
+        if (fresh == null) return;
+        openView("home");
         return;
       }
       if (action === "pp:dep") {
-        await refresh();
-        setView("deposit");
+        const fresh = await refresh();
+        if (fresh == null) return;
+        openView("deposit");
         return;
       }
       if (action === "pp:kyc") {
-        setView("kyc");
+        openView("kyc");
         return;
       }
       if (action === "pp:pf") {
@@ -604,8 +631,9 @@ function Dashboard() {
       }
       if (action === "pp:pos") {
         const pos = await fetchPositions();
+        if (cardFetchSeq.current !== seq) return;
         setMessage(pos.text);
-        setView("positions");
+        openView("positions");
         return;
       }
       if (action === "pp:lk") {
@@ -615,37 +643,41 @@ function Dashboard() {
       if (action.startsWith("pp:rq:")) {
         const code = action.slice("pp:rq:".length);
         const prev = await previewAction(code);
+        if (cardFetchSeq.current !== seq) return;
         setPreview({ code, text: prev.text, needs_totp: prev.needs_totp });
-        setView("preview");
+        openView("preview");
         return;
       }
     } catch (err) {
+      if (redirectIfLoginRequired(err)) return;
+      if (
+        (action === "pp:pos" || action.startsWith("pp:rq:")) &&
+        cardFetchSeq.current !== seq
+      ) {
+        return;
+      }
       setError(err instanceof Error ? err.message : "error");
     }
   }
 
-  async function onLockedTap(choice: { key: string; lockToast: string | null }) {
+  function applyLockedTap(btn: DockButtonInput, fresh: readonly DockButtonInput[] | null) {
+    if (viewRef.current !== "home") return;
+    const decision = resolveLockedTap(btn, fresh);
+    setLockNote(decision.kind === "clear" ? null : decision.message);
+  }
+
+  async function onLockedTap(btn: DockButtonInput) {
     if (lockTapRef.current) return;
     lockTapRef.current = true;
     setError(null);
     setMessage(null);
-    const previous = choice.lockToast || LOCK_TOAST_FALLBACK;
     try {
       const fresh = await refresh();
-      const again = fresh.buttons
-        .map((btn) => dockButtonState(btn))
-        .find((state) => state.key === choice.key);
-      if (again?.locked) {
-        setLockNote(again.lockToast || previous);
-      } else {
-        setLockNote(null);
-      }
+      if (fresh == null) return;
+      applyLockedTap(btn, fresh.buttons);
     } catch (err: unknown) {
-      if (err instanceof Error && err.message === "login_required") {
-        nav("/");
-        return;
-      }
-      setLockNote(previous);
+      if (redirectIfLoginRequired(err)) return;
+      applyLockedTap(btn, null);
     } finally {
       lockTapRef.current = false;
     }
@@ -682,9 +714,11 @@ function Dashboard() {
       setMessage("ส่งคำขอแล้ว รอแอดมินยืนยัน");
       setPreview(null);
       setTotp("");
-      await refresh();
-      setView("home");
+      const fresh = await refresh();
+      if (fresh == null) return;
+      openView("home");
     } catch (err) {
+      if (redirectIfLoginRequired(err)) return;
       setError(err instanceof Error ? err.message : "error");
     } finally {
       setBusySafe(false);
@@ -739,10 +773,10 @@ function Dashboard() {
             type="button"
             onClick={() => {
               setError(null);
-              setLockNote(null);
-              refresh().catch((err: unknown) =>
-                setError(err instanceof Error ? err.message : "error"),
-              );
+              refresh().catch((err: unknown) => {
+                if (redirectIfLoginRequired(err)) return;
+                setError(err instanceof Error ? err.message : "error");
+              });
             }}
           >
             รีเฟรชสถานะ
@@ -762,7 +796,7 @@ function Dashboard() {
             locked: choice.locked,
             onClick: () => {
               if (choice.locked) {
-                void onLockedTap(choice);
+                void onLockedTap(btn);
                 return;
               }
               void onButton(choice.action);
@@ -774,8 +808,7 @@ function Dashboard() {
           text: "ความปลอดภัย (passkey / 2FA)",
           locked: false,
           onClick: () => {
-            setLockNote(null);
-            setView("security");
+            openView("security");
           },
         },
       ]
@@ -1012,7 +1045,7 @@ function Dashboard() {
                       ? `ส่งสลิปแล้ว · เรทถูกคำนวณใหม่เป็น ${out.thb_per_usdt ?? "?"} บาท/USDT (เรทล็อกหมดอายุหรือใช้ไปแล้ว) · อ้างอิง ≈ ${out.quoted_usdt} USDT · รอแอดมิน`
                       : `ส่งสลิปแล้ว · เรท ${out.thb_per_usdt ?? "?"} บาท/USDT · อ้างอิง ≈ ${out.quoted_usdt} USDT · รอแอดมิน`,
                   );
-                  setView("home");
+                  openView("home");
                   await refresh();
                 } catch (err) {
                   setDepositError(depositErrorTh(err instanceof Error ? err.message : "error", minDepositUsdt));
@@ -1023,7 +1056,7 @@ function Dashboard() {
             >
               ส่งสลิป
             </button>
-            <button type="button" onClick={() => setView("home")}>
+            <button type="button" onClick={() => openView("home")}>
               กลับ
             </button>
           </div>
@@ -1148,7 +1181,7 @@ function Dashboard() {
                   await kycConfirm(kycToken);
                   setMessage("บันทึกข้อมูลรับเงินแล้ว");
                   setKycToken(null);
-                  setView("home");
+                  openView("home");
                   await refresh();
                 } catch (err) {
                   setError(err instanceof Error ? err.message : "error");
@@ -1158,7 +1191,7 @@ function Dashboard() {
               ยืนยันบันทึก
             </button>
           )}
-          <button type="button" onClick={() => setView("home")}>
+          <button type="button" onClick={() => openView("home")}>
             กลับ
           </button>
         </div>
@@ -1178,7 +1211,7 @@ function Dashboard() {
             <button className="primary" type="button" disabled={busy} onClick={onSubmitPreview}>
               ส่งคำขอ
             </button>
-            <button type="button" onClick={() => setView("home")}>
+            <button type="button" onClick={() => openView("home")}>
               ไม่ทำ
             </button>
           </div>
@@ -1266,7 +1299,7 @@ function Dashboard() {
               </button>
             </>
           )}
-          <button type="button" onClick={() => setView("home")}>
+          <button type="button" onClick={() => openView("home")}>
             กลับ
           </button>
         </div>
@@ -1276,7 +1309,7 @@ function Dashboard() {
         <div className="card stack">
           <h2 className="center-copy">ตำแหน่ง</h2>
           <div className="pre">{message}</div>
-          <button type="button" onClick={() => setView("home")}>
+          <button type="button" onClick={() => openView("home")}>
             กลับ
           </button>
         </div>
