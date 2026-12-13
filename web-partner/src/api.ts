@@ -51,10 +51,20 @@ export type UsernameStatus = {
   charset_hint: string;
 };
 
+export type CardButton = {
+  text: string;
+  action: string;
+  code?: "cv" | "wd" | "cl";
+  display_text?: string;
+  locked?: boolean;
+  lock_code?: string | null;
+  lock_toast?: string | null;
+};
+
 export type CardPayload = {
   ok: boolean;
   card_text: string;
-  buttons: { text: string; action: string }[];
+  buttons: CardButton[];
   profile: Record<string, unknown>;
   docs: { terms_version: string; privacy_version: string };
   google_client_id: string | null;
@@ -78,13 +88,22 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
       ...(init?.headers || {}),
     },
   });
-  const data = (await resp.json()) as T & { ok?: boolean; reason?: string; errors?: string[] };
+  const data = (await resp.json()) as T & {
+    ok?: boolean;
+    reason?: string;
+    toast?: string;
+    errors?: string[];
+  };
   if (!resp.ok) {
-    const errors = (data as { errors?: string[] }).errors;
+    const errors = data.errors;
     if (Array.isArray(errors) && errors.length > 0) {
       throw new Error(errors.join(" · "));
     }
-    const reason = (data as { reason?: string }).reason || `http_${resp.status}`;
+    const toast = data.toast;
+    if (typeof toast === "string" && toast.length > 0) {
+      throw new Error(toast);
+    }
+    const reason = data.reason || `http_${resp.status}`;
     throw new Error(reason);
   }
   return data;

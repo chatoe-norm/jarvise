@@ -23,6 +23,7 @@ import {
 } from "./api";
 import { BANK_OPTIONS, buildKycFormText } from "./banks";
 import { MAX_DEPOSIT_THB_DEFAULT, canonicalThb } from "./depositAmount";
+import { dockButtonState } from "./dockButtons";
 import { PRIVACY_BODY, TERMS_BODY } from "./legal";
 import { cooldownRefreshDelay } from "./usernameCooldown";
 import { USERNAME_INVALID_CHARS_TH, usernameCharsetOk, usernameHint } from "./usernameRule";
@@ -716,14 +717,27 @@ function Dashboard() {
 
   const homeActions = card
     ? [
-        ...card.buttons.map((btn) => ({
-          key: btn.action + btn.text,
-          text: btn.text,
-          onClick: () => void onButton(btn.action),
-        })),
+        ...card.buttons.map((btn) => {
+          const choice = dockButtonState(btn);
+          return {
+            key: choice.key,
+            text: choice.text,
+            locked: choice.locked,
+            onClick: () => {
+              if (choice.lockToast) {
+                setError(null);
+                setMessage(null);
+                setError(choice.lockToast);
+                return;
+              }
+              void onButton(choice.action);
+            },
+          };
+        }),
         {
           key: "security",
           text: "ความปลอดภัย (passkey / 2FA)",
+          locked: false,
           onClick: () => setView("security"),
         },
       ]
@@ -794,11 +808,16 @@ function Dashboard() {
           <div className="dock-grid">
             {homeActions.map((item, idx) => {
               const oddLast = homeActions.length % 2 === 1 && idx === homeActions.length - 1;
+              const className = [item.locked ? "dock-locked" : "", oddLast ? "dock-span" : ""]
+                .filter(Boolean)
+                .join(" ");
               return (
                 <button
                   key={item.key}
                   type="button"
-                  className={oddLast ? "dock-span" : undefined}
+                  className={className || undefined}
+                  aria-disabled={item.locked ? true : undefined}
+                  aria-label={item.locked ? `${item.text} (ล็อก)` : undefined}
                   onClick={item.onClick}
                 >
                   {item.text}

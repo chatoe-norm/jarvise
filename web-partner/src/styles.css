@@ -525,3 +525,9 @@ button:disabled {
 .dock-span {
   grid-column: 1 / -1;
 }
+
+.dock-grid button.dock-locked {
+  opacity: 0.5;
+  box-shadow: none;
+  cursor: pointer;
+}
