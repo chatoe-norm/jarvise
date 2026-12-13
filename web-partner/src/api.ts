@@ -93,7 +93,6 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
     reason?: string;
     toast?: string;
     errors?: string[];
-    detail?: unknown;
   };
   if (!resp.ok) {
     const errors = data.errors;
@@ -104,14 +103,8 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
     if (typeof toast === "string" && toast.length > 0) {
       throw new Error(toast);
     }
-    if (typeof data.reason === "string" && data.reason.length > 0) {
-      throw new Error(data.reason);
-    }
-    // Expired sessions are HTTP 401 with FastAPI `detail`, not `reason`.
-    if (resp.status === 401 && data.detail === "login_required") {
-      throw new Error("login_required");
-    }
-    throw new Error(`http_${resp.status}`);
+    const reason = data.reason || `http_${resp.status}`;
+    throw new Error(reason);
   }
   return data;
 }

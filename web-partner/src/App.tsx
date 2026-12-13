@@ -438,14 +438,6 @@ function Dashboard() {
   // so a device clock that is wrong does not hide the QR forever.
   const [cardReceivedAt, setCardReceivedAt] = useState<number | null>(null);
 
-  function redirectIfLoginRequired(err: unknown): boolean {
-    if (err instanceof Error && err.message === "login_required") {
-      nav("/");
-      return true;
-    }
-    return false;
-  }
-
   async function refresh() {
     const data = await fetchCard();
     setCard(data);
@@ -455,7 +447,10 @@ function Dashboard() {
 
   function onCooldownEnded() {
     refresh().catch((err: unknown) => {
-      if (redirectIfLoginRequired(err)) return;
+      if (err instanceof Error && err.message === "login_required") {
+        nav("/");
+        return;
+      }
       setError(err instanceof Error ? err.message : "error");
     });
   }
@@ -465,7 +460,10 @@ function Dashboard() {
       .then((m) => setMeta(m))
       .catch(() => setMeta(null));
     refresh().catch((err: unknown) => {
-      if (redirectIfLoginRequired(err)) return;
+      if (err instanceof Error && err.message === "login_required") {
+        nav("/");
+        return;
+      }
       setError(err instanceof Error ? err.message : "error");
     });
   }, [nav]);
@@ -620,7 +618,6 @@ function Dashboard() {
         return;
       }
     } catch (err) {
-      if (redirectIfLoginRequired(err)) return;
       setError(err instanceof Error ? err.message : "error");
     }
   }
@@ -665,7 +662,6 @@ function Dashboard() {
       await refresh();
       setView("home");
     } catch (err) {
-      if (redirectIfLoginRequired(err)) return;
       setError(err instanceof Error ? err.message : "error");
     } finally {
       setBusySafe(false);
@@ -721,10 +717,9 @@ function Dashboard() {
             onClick={() => {
               setError(null);
               setLockNote(null);
-              refresh().catch((err: unknown) => {
-                if (redirectIfLoginRequired(err)) return;
-                setError(err instanceof Error ? err.message : "error");
-              });
+              refresh().catch((err: unknown) =>
+                setError(err instanceof Error ? err.message : "error"),
+              );
             }}
           >
             รีเฟรชสถานะ
