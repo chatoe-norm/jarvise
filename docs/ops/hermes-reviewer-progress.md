@@ -18,3 +18,14 @@ Approval: Chana 02:23 BKK covers implement, review, <=2 Codex rounds, push, open
 ## Notes
 - Claude CLI on the Mac at 03:20 BKK: claude 2.1.316 installed but "Not logged in · Please run /login" in the non-interactive shell -> Codex-only review unless that changes.
 - After every pass/fix round: commit "wip: ..." and push (never amend/force/--no-verify; gh login must be chatoe-norm).
+
+## Update 2026-12-14 05:55 BKK
+- Pass 1 c81b50a (jobs core), pass 2 05c2023 (hermes-ingest /review + reviewer profile), pass 3 4731f74 (n8n + render + docs) committed; 4731f74 pushed (pre-push full suite green: 9632 passed).
+- Codex r1 (gpt-6.2-sol high): CHANGES-NEEDED HIGH=4 MED=9 LOW=2 -> codex-r1-findings.md.
+- Fix round 1 running: cursor-agent, prompt fix1.txt, log fix1.log. Leader decision: new HMAC ticket secret JARVISE_HERMES_REVIEW_TICKET_KEY (owner-OK deploy step).
+- Claude CLI: "Not logged in" (03:20 and 05:00 BKK) -> Codex-only review so far.
+- Next: when fix1 commits -> wip push -> Codex round 2 (last). PR only with 0 HIGH / 0 MED.
+
+## Update 2026-12-14 06:30 BKK
+- Fix round 1 committed 4f161b6 (all 15 Codex r1 findings reported fixed). Push follows.
+- Next: Codex round 2 (last). No PR regardless: signed-ticket design (JARVISE_HERMES_REVIEW_TICKET_KEY) needs Chana OK.
