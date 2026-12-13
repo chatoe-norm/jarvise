@@ -59,9 +59,10 @@ def _load(env: dict[str, str]):
 
 def test_new_keys_append_after_the_previous_catalog() -> None:
     keys = [item.key for item in settings_catalog()]
-    assert keys[-len(NEW_ORDER) :] == list(NEW_ORDER)
+    reviewer_at = keys.index("REVIEWER_ENABLED")
+    assert keys[reviewer_at - len(NEW_ORDER) : reviewer_at] == list(NEW_ORDER)
     assert "EVAL_LOOKBACK_DAYS" not in keys
-    assert len(keys) == 512
+    assert len(keys) == 548
 
 
 def test_fetch_chunk_and_price_sources_match_declared_facts() -> None:

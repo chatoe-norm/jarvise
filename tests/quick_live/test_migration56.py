@@ -28,16 +28,19 @@ def test_migration_56_sql_is_create_if_not_exists_only() -> None:
     assert len(_ASSIST_QUICK_POLICY_SQL) == 2
     for statement in _ASSIST_QUICK_POLICY_SQL:
         assert "IF NOT EXISTS" in statement
-    assert MIGRATIONS[-1][0] == 56
-    assert MIGRATIONS[-1][1] == "assist_quick_policy"
+    policy = next(row for row in MIGRATIONS if row[0] == 56)
+    assert policy[1] == "assist_quick_policy"
+    assert policy[3] is True
+    assert MIGRATIONS[-1][0] == 57
+    assert MIGRATIONS[-1][1] == "hermes_review"
     assert MIGRATIONS[-1][3] is True
-    assert SCHEMA_VERSION == 56
+    assert SCHEMA_VERSION == 57
 
 
 def test_fresh_db_is_56_and_rerun_writes_nothing(tmp_path: Path) -> None:
     conn = open_db(tmp_path / "fresh.db")
     try:
-        assert schema_version(conn) == 56
+        assert schema_version(conn) == 57
         for name in _TABLES:
             assert conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0] == 0
         changes = conn.total_changes
@@ -63,7 +66,7 @@ def test_upgrade_from_55_opens_and_keeps_old_rows(tmp_path: Path) -> None:
         conn.close()
     again = open_db(path)
     try:
-        assert schema_version(again) == 56
+        assert schema_version(again) == 57
         risk = again.execute("SELECT risk_pct FROM assist_quick_settings WHERE id=1").fetchone()
         assert risk is not None and float(risk[0]) == 0.5
         for name in _TABLES:

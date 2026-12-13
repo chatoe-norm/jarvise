@@ -1,3 +1,15 @@
+# Provenance
+
+Copied into this repo on 2026-12-14 for the Hermes Reviewer MVP (jobs-side core).
+
+- Source: Trader Specialist, 2026-12-14 (Asia/Bangkok).
+- Data: Binance USD-M public closed klines only. No key and no orders.
+- `gate.py` is the reference implementation of the rules. Production code is `src/jarvise_review/`. This file stays verbatim, so Ruff does not format it.
+- `cards.json`: 7 cards. R1–R4 reject, P1–P2 pass, M1 cannot_assess.
+- `cards_probes.json`: 9 cards that each fail exactly one rule.
+- Entry, stop, and target on R1–R4 are reconstructed. The note below is the original reconstruction record.
+- Fetch scripts and the kline cache were not copied.
+
 # Jarvise Reviewer MVP — ชุดการ์ดทดสอบตายตัว (7 ใบ)
 
 สร้างโดย Trader Specialist เมื่อ 2026-12-14 (Asia/Bangkok) | ข้อมูล: Binance USD-M **public** klines (แท่งที่ปิดแล้วเท่านั้น) | ไม่ใช้ key, ไม่แตะ order

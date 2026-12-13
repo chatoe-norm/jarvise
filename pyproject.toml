@@ -78,6 +78,7 @@ show_missing = false
 line-length = 110
 target-version = "py311"
 src = ["src", "tests"]
+extend-exclude = ["tests/fixtures/reviewer/gate.py"]
 
 [tool.ruff.lint]
 # Correctness + import hygiene + modern syntax. Style-only rules stay off so CI gates on bugs, not taste.

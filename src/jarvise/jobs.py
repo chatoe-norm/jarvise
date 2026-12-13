@@ -1139,6 +1139,50 @@ def _parse_stdout(proc: subprocess.CompletedProcess[str]) -> dict[str, Any]:
     }
 
 
+def run_hermes_review_prepare() -> tuple[int, dict[str, Any]]:
+    """Claim the next sent Main card. Enabled 0 is a no-op."""
+    from jarvise_review.job import prepare_review
+    from jarvise_review.settings_view import load_reviewer_settings
+
+    conn = open_db(_analytics_db_path())
+    try:
+        review = prepare_review(
+            conn,
+            now_ms=int(time.time() * 1000),
+            settings=load_reviewer_settings(),
+        )
+    finally:
+        conn.close()
+    if review is None:
+        return 0, {"ok": True, "review": None}
+    return 0, {"ok": True, "review": review}
+
+
+def run_hermes_review_finish(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Settle one claim from the stored bundle. A rejected body sends nothing."""
+    from jarvise_review.job import finish_review
+    from jarvise_review.settings_view import load_reviewer_settings
+
+    if body.get("_rejected"):
+        return 0, {
+            "ok": False,
+            "rejected": True,
+            "reason": body.get("reason") or "bad_body",
+            "sent": False,
+        }
+    conn = open_db(_analytics_db_path())
+    try:
+        result = finish_review(
+            conn,
+            body,
+            now_ms=int(time.time() * 1000),
+            settings=load_reviewer_settings(),
+        )
+    finally:
+        conn.close()
+    return 0, result
+
+
 ROUTES = {
     ("GET", "/healthz"): "health",
     ("GET", "/metrics"): "metrics",
@@ -1165,6 +1209,8 @@ ROUTES = {
     ("POST", "/jobs/context-snapshot"): "context_snapshot",
     ("POST", "/jobs/hermes-firecrawl-monitor"): "hermes_firecrawl_monitor",
     ("POST", "/jobs/hermes-external-fetch"): "hermes_external_fetch",
+    ("POST", "/jobs/hermes-review/prepare"): "hermes_review_prepare",
+    ("POST", "/jobs/hermes-review/finish"): "hermes_review_finish",
 }
 
 
@@ -1219,6 +1265,15 @@ class JobHandler(BaseHTTPRequestHandler):
                 limit = 3
             self._send(200, run_doctrine_search(query, limit))
             return
+        if action in {"hermes_review_prepare", "hermes_review_finish"}:
+            started = time.monotonic()
+            if action == "hermes_review_prepare":
+                code, payload = run_hermes_review_prepare()
+            else:
+                code, payload = run_hermes_review_finish(self._read_review_body())
+            observe_job(action, ok=(code == 0), duration_s=time.monotonic() - started)
+            self._send(200 if code == 0 else 500, payload)
+            return
         runners = {
             "ingest": run_ingest,
             "rag": run_rag_refresh,
@@ -1262,6 +1317,27 @@ class JobHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+
+    def _read_review_body(self) -> dict[str, Any]:
+        from jarvise_review.settings_view import load_reviewer_settings, review_int
+
+        cap = review_int(load_reviewer_settings(), "REVIEWER_JOBS_MAX_BODY_BYTES")
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except (TypeError, ValueError):
+            return {"_rejected": True, "reason": "bad_body"}
+        if length < 0 or length > cap:
+            return {"_rejected": True, "reason": "body_too_large"}
+        raw = self.rfile.read(length) if length else b""
+        if not raw:
+            return {}
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError):
+            return {"_rejected": True, "reason": "bad_body"}
+        if not isinstance(payload, dict):
+            return {"_rejected": True, "reason": "bad_body"}
+        return payload
 
     def _send_text(self, status: int, body: str) -> None:
         raw = body.encode("utf-8")

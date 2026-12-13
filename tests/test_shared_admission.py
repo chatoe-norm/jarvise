@@ -283,8 +283,8 @@ def _posts(calls: list[tuple[str, str]]) -> list[str]:
 
 
 def test_migration_54_is_idempotent_and_additive(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 56
-    assert MIGRATIONS[-1][1] == "assist_quick_policy"
+    assert SCHEMA_VERSION == 57
+    assert MIGRATIONS[-1][1] == "hermes_review"
     blob = "\n".join(_ASSIST_SHARED_RESERVATION_SQL).upper()
     assert "ALTER " not in blob
     assert "INSERT " not in blob
@@ -293,7 +293,7 @@ def test_migration_54_is_idempotent_and_additive(tmp_path: Path) -> None:
         assert "IF NOT EXISTS" in statement
     conn = open_db(tmp_path / "fresh.db")
     try:
-        assert schema_version(conn) == 56
+        assert schema_version(conn) == 57
         assert conn.execute("SELECT COUNT(*) FROM assist_shared_reservation").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM assist_shared_admission_audit").fetchone()[0] == 0
         index = conn.execute(

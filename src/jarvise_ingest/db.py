@@ -3125,6 +3125,47 @@ _ASSIST_QUICK_POLICY_SQL: tuple[str, ...] = (
 )
 
 
+_HERMES_REVIEW_SQL = (
+    """
+CREATE TABLE IF NOT EXISTS hermes_review (
+    signal_id TEXT NOT NULL PRIMARY KEY,
+    claim_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('claimed', 'finished', 'released')),
+    run_id TEXT,
+    model TEXT,
+    fallback_used INTEGER NOT NULL DEFAULT 0,
+    verdict TEXT,
+    cost_usd REAL NOT NULL DEFAULT 0,
+    reserved_usd REAL NOT NULL DEFAULT 0,
+    bundle_json TEXT,
+    created_at_ms INTEGER NOT NULL,
+    claimed_at_ms INTEGER NOT NULL,
+    finished_at_ms INTEGER,
+    sent_message_id INTEGER,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    cross_check INTEGER NOT NULL DEFAULT 0
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS hermes_review_budget_alert (
+    month_key TEXT NOT NULL PRIMARY KEY,
+    sent_at_ms INTEGER NOT NULL,
+    total_usd REAL NOT NULL
+)
+""",
+)
+
+
+def _migrate_hermes_review(conn: sqlite3.Connection) -> None:
+    """Reviewer claim rows (migration 57). Additive and idempotent.
+
+    ``CREATE ... IF NOT EXISTS`` only. No ``executescript``, no ``ALTER``,
+    and no data writes. A missing account snapshot is not filled in here.
+    """
+    for statement in _HERMES_REVIEW_SQL:
+        conn.execute(statement)
+
+
 def _migrate_assist_quick_policy(conn: sqlite3.Connection) -> None:
     """Bot-Quick day record and streak lock (migration 56). Additive and idempotent.
 
@@ -3199,6 +3240,7 @@ MIGRATIONS: tuple[tuple[int, str, Any, bool], ...] = (
     (54, "assist_shared_reservation", _migrate_assist_shared_reservation, True),
     (55, "assist_quick_monitor", _migrate_assist_quick_monitor, True),
     (56, "assist_quick_policy", _migrate_assist_quick_policy, True),
+    (57, "hermes_review", _migrate_hermes_review, True),
 )
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 

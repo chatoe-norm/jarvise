@@ -1,0 +1,232 @@
+"""Dry-run guards: the reviewer does not touch Main, and it has one send path."""
+
+from __future__ import annotations
+
+import ast
+import inspect
+import subprocess
+import textwrap
+from pathlib import Path
+
+import pytest
+from tests.review.support import (
+    NOW_MS,
+    Sink,
+    cards_by_id,
+    enabled_settings,
+    finish_body,
+    insert_signal,
+    open_review_db,
+    reviewer_settings,
+    signal_bytes,
+)
+
+from jarvise.jobs import JobHandler, run_hermes_review_finish, run_hermes_review_prepare
+from jarvise_review.job import finish_review, prepare_review
+
+ROOT = Path(__file__).resolve().parents[2]
+PKG = ROOT / "src" / "jarvise_review"
+DENY = (
+    "src/jarvise_assist/execute.py",
+    "src/jarvise_assist/watch.py",
+    "src/jarvise_assist/store.py",
+    "src/jarvise_assist/quick_execute.py",
+    "src/jarvise_assist/signals.py",
+    "src/jarvise_assist/messages.py",
+    "src/jarvise_analyze/engine.py",
+)
+FORBIDDEN = (
+    "jarvise_trade",
+    "jarvise_assist.store",
+    "jarvise_assist.execute",
+    "jarvise_assist.watch",
+    "jarvise_assist.quick_execute",
+    "jarvise_assist.signals",
+    "redis",
+    "jarvise.rag",
+)
+ASSIST_NAMES = frozenset({"store", "execute", "watch", "quick_execute", "signals"})
+CARDS = cards_by_id("cards.json")
+
+
+def _imported(node: ast.AST) -> list[str]:
+    found: list[str] = []
+    if isinstance(node, ast.Import):
+        found.extend(alias.name for alias in node.names)
+    elif isinstance(node, ast.ImportFrom):
+        base = node.module or ""
+        if base:
+            found.append(base)
+        for alias in node.names:
+            if base:
+                found.append(f"{base}.{alias.name}")
+            if base == "jarvise_assist" and alias.name in ASSIST_NAMES:
+                found.append(f"jarvise_assist.{alias.name}")
+    return found
+
+
+def _forbidden(name: str) -> bool:
+    return any(name == item or name.startswith(item + ".") for item in FORBIDDEN)
+
+
+def send_path_violations(source: str, *, filename: str) -> list[str]:
+    """A3. ``send_message`` may be called only from ``send_owner_message``."""
+    tree = ast.parse(source, filename=filename)
+    hits: list[str] = []
+    parents: dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[child] = parent
+    for node in ast.walk(tree):
+        for name in _imported(node):
+            if _forbidden(name):
+                hits.append(f"{filename}: import {name}")
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        called = ""
+        if isinstance(func, ast.Name):
+            called = func.id
+        elif isinstance(func, ast.Attribute):
+            called = func.attr
+        if called != "send_message":
+            continue
+        owner = None
+        cursor: ast.AST | None = node
+        while cursor is not None:
+            if isinstance(cursor, ast.FunctionDef):
+                owner = cursor.name
+                break
+            cursor = parents.get(cursor)
+        if owner != "send_owner_message":
+            hits.append(f"{filename}: send_message in {owner or '<module>'}")
+    return hits
+
+
+def reviewer_sources() -> list[tuple[str, str]]:
+    files = sorted(path for path in PKG.glob("*.py"))
+    sources = [(path.relative_to(ROOT).as_posix(), path.read_text(encoding="utf-8")) for path in files]
+    for fn in (run_hermes_review_prepare, run_hermes_review_finish, JobHandler._read_review_body):
+        sources.append((f"src/jarvise/jobs.py:{fn.__name__}", textwrap.dedent(inspect.getsource(fn))))
+    return sources
+
+
+def denied_paths(paths: list[str]) -> list[str]:
+    blocked = set(DENY)
+    return [path for path in paths if path in blocked]
+
+
+def test_a3_reviewer_send_path_is_only_the_owner_wrapper() -> None:
+    hits: list[str] = []
+    for filename, source in reviewer_sources():
+        hits.extend(send_path_violations(source, filename=filename))
+    assert hits == []
+
+
+def test_a4_a_direct_send_message_call_turns_the_guard_red() -> None:
+    mutated = "def leak() -> None:\n    send_message('nope')\n"
+    assert send_path_violations(mutated, filename="mutated.py") == ["mutated.py: send_message in leak"]
+    imported = "import redis\n"
+    assert send_path_violations(imported, filename="mutated.py") == ["mutated.py: import redis"]
+    trade = "from jarvise_assist import execute\n"
+    assert any("execute" in hit for hit in send_path_violations(trade, filename="mutated.py"))
+
+
+def test_c1_main_card_bytes_match_when_the_reviewer_is_off_or_on(tmp_path: Path) -> None:
+    conn = open_review_db(tmp_path / "main.db")
+    try:
+        insert_signal(conn, "card", sent_at_ms=NOW_MS, symbol="SOLUSDT", side="long")
+        baseline = signal_bytes(conn)
+        sink = Sink()
+        assert (
+            prepare_review(
+                conn,
+                now_ms=NOW_MS,
+                settings=reviewer_settings(REVIEWER_ENABLED="0"),
+                cards={"card": CARDS["P1"]},
+                send=sink,
+            )
+            is None
+        )
+        assert signal_bytes(conn) == baseline
+        assert sink.texts == []
+        prepared = prepare_review(
+            conn,
+            now_ms=NOW_MS,
+            settings=enabled_settings(),
+            cards={"card": CARDS["P1"]},
+            send=sink,
+        )
+        assert prepared is not None
+        assert signal_bytes(conn) == baseline
+        finish_review(
+            conn,
+            finish_body(prepared, prepared["bundle"]),
+            now_ms=NOW_MS + 1,
+            settings=enabled_settings(),
+            send=sink,
+        )
+        assert signal_bytes(conn) == baseline
+        assert len(sink.reviews) == 1
+    finally:
+        conn.close()
+
+
+def test_c2_diff_against_main_does_not_touch_main_rules() -> None:
+    completed = subprocess.run(
+        ["git", "diff", "--name-only", "origin/main"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    paths = [line for line in completed.stdout.splitlines() if line]
+    assert denied_paths(paths) == []
+    mutated = ["src/jarvise_review/bundle.py", "src/jarvise_assist/execute.py"]
+    assert denied_paths(mutated) == ["src/jarvise_assist/execute.py"]
+
+
+def test_c3_reviewer_failure_leaves_the_sent_row_unchanged(tmp_path: Path) -> None:
+    conn = open_review_db(tmp_path / "c3.db")
+    try:
+        insert_signal(conn, "card", sent_at_ms=NOW_MS)
+        baseline = signal_bytes(conn)
+        sink = Sink()
+        prepared = prepare_review(
+            conn,
+            now_ms=NOW_MS,
+            settings=enabled_settings(),
+            cards={"card": CARDS["P1"]},
+            send=sink,
+        )
+        assert prepared is not None
+        assert signal_bytes(conn) == baseline
+        finish_review(
+            conn,
+            finish_body(prepared, prepared["bundle"], error="hermes_down"),
+            now_ms=NOW_MS + 1,
+            settings=enabled_settings(),
+            send=sink,
+        )
+        finish_review(
+            conn,
+            finish_body(
+                prepared,
+                prepared["bundle"],
+                error="hermes_down",
+                model="gpt-6.1-sol",
+                fallback=True,
+            ),
+            now_ms=NOW_MS + 2,
+            settings=enabled_settings(),
+            send=sink,
+        )
+        assert signal_bytes(conn) == baseline
+        assert sink.reviews == []
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("name", DENY)
+def test_c2_each_denied_path_is_detected(name: str) -> None:
+    assert denied_paths([name]) == [name]
