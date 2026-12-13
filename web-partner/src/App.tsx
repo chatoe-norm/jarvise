@@ -427,9 +427,12 @@ function Dashboard() {
   const [kycChecking, setKycChecking] = useState(false);
   const kycCheckSeq = useRef(0);
   const dockRef = useRef<HTMLElement | null>(null);
-  const lockTapRef = useRef(false);
-  // Only the latest /me response is applied. Dock actions and view changes bump this.
+  // Latest card written by /me. A superseded response does not replace it.
+  const cardRef = useRef<CardPayload | null>(null);
+  // Guards card writes only. A newer fetch does not cancel the caller.
   const cardFetchSeq = useRef(0);
+  // Guards the lock note only. Cooldown and other background refreshes do not bump this.
+  const noteSeq = useRef(0);
   const [totpInfo, setTotpInfo] = useState<{
     secret: string;
     recovery_code: string;
@@ -451,29 +454,31 @@ function Dashboard() {
     return false;
   }
 
-  function invalidateCardFetch(): number {
-    cardFetchSeq.current += 1;
+  function bumpNote(): number {
+    noteSeq.current += 1;
     setLockNote(null);
-    return cardFetchSeq.current;
+    return noteSeq.current;
   }
 
   function openView(next: typeof view) {
-    invalidateCardFetch();
+    if (viewRef.current !== next) bumpNote();
     viewRef.current = next;
     setView(next);
   }
 
   async function refresh(): Promise<CardPayload | null> {
     const seq = ++cardFetchSeq.current;
-    setLockNote(null);
     try {
       const data = await fetchCard();
-      if (seq !== cardFetchSeq.current) return null;
-      setCard(data);
-      setCardReceivedAt(Date.now());
-      return data;
+      if (seq === cardFetchSeq.current) {
+        cardRef.current = data;
+        setCard(data);
+        setCardReceivedAt(Date.now());
+        return data;
+      }
+      return cardRef.current;
     } catch (err) {
-      if (seq !== cardFetchSeq.current) return null;
+      if (seq !== cardFetchSeq.current) return cardRef.current;
       throw err;
     }
   }
@@ -607,17 +612,15 @@ function Dashboard() {
   async function onButton(action: string) {
     setError(null);
     setMessage(null);
-    const seq = invalidateCardFetch();
+    bumpNote();
     try {
       if (action === "pp:v") {
-        const fresh = await refresh();
-        if (fresh == null) return;
+        await refresh();
         openView("home");
         return;
       }
       if (action === "pp:dep") {
-        const fresh = await refresh();
-        if (fresh == null) return;
+        await refresh();
         openView("deposit");
         return;
       }
@@ -631,7 +634,6 @@ function Dashboard() {
       }
       if (action === "pp:pos") {
         const pos = await fetchPositions();
-        if (cardFetchSeq.current !== seq) return;
         setMessage(pos.text);
         openView("positions");
         return;
@@ -643,43 +645,37 @@ function Dashboard() {
       if (action.startsWith("pp:rq:")) {
         const code = action.slice("pp:rq:".length);
         const prev = await previewAction(code);
-        if (cardFetchSeq.current !== seq) return;
         setPreview({ code, text: prev.text, needs_totp: prev.needs_totp });
         openView("preview");
         return;
       }
     } catch (err) {
       if (redirectIfLoginRequired(err)) return;
-      if (
-        (action === "pp:pos" || action.startsWith("pp:rq:")) &&
-        cardFetchSeq.current !== seq
-      ) {
-        return;
-      }
       setError(err instanceof Error ? err.message : "error");
     }
   }
 
-  function applyLockedTap(btn: DockButtonInput, fresh: readonly DockButtonInput[] | null) {
-    if (viewRef.current !== "home") return;
+  function showLockedNote(
+    token: number,
+    btn: DockButtonInput,
+    fresh: readonly DockButtonInput[] | null,
+  ) {
     const decision = resolveLockedTap(btn, fresh);
+    // Re-check after the await, immediately before the note is shown or cleared.
+    if (token !== noteSeq.current || viewRef.current !== "home") return;
     setLockNote(decision.kind === "clear" ? null : decision.message);
   }
 
   async function onLockedTap(btn: DockButtonInput) {
-    if (lockTapRef.current) return;
-    lockTapRef.current = true;
+    const token = bumpNote();
     setError(null);
     setMessage(null);
     try {
       const fresh = await refresh();
-      if (fresh == null) return;
-      applyLockedTap(btn, fresh.buttons);
+      showLockedNote(token, btn, fresh ? fresh.buttons : null);
     } catch (err: unknown) {
       if (redirectIfLoginRequired(err)) return;
-      applyLockedTap(btn, null);
-    } finally {
-      lockTapRef.current = false;
+      showLockedNote(token, btn, null);
     }
   }
 
@@ -714,8 +710,7 @@ function Dashboard() {
       setMessage("ส่งคำขอแล้ว รอแอดมินยืนยัน");
       setPreview(null);
       setTotp("");
-      const fresh = await refresh();
-      if (fresh == null) return;
+      await refresh();
       openView("home");
     } catch (err) {
       if (redirectIfLoginRequired(err)) return;
@@ -773,6 +768,7 @@ function Dashboard() {
             type="button"
             onClick={() => {
               setError(null);
+              bumpNote();
               refresh().catch((err: unknown) => {
                 if (redirectIfLoginRequired(err)) return;
                 setError(err instanceof Error ? err.message : "error");
@@ -998,6 +994,7 @@ function Dashboard() {
               disabled={busy}
               onClick={async () => {
                 setBusySafe(true);
+                bumpNote();
                 try {
                   await refresh();
                   setNowMs(Date.now());
