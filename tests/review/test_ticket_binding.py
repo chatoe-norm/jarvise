@@ -97,6 +97,7 @@ def test_n2_other_attempt_is_refused() -> None:
             "bundle_sha256": bundle_digest(BUNDLE),
             "claim_id": "claim-x",
             "exp_ms": CLOCK + 600_000,
+            "max_tokens": 66_666,
             "model": "gpt-6.1-sol",
             "signal_id": "sig",
         }

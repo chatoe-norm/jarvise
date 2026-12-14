@@ -54,6 +54,10 @@ def handle_review(
     The ticket is spent before the concurrency slot, so a 429 ``busy`` reply
     proves no run started and the ticket cannot start one later.
 
+    N3: Hermes v0.23.4 takes no per-run cap and reports usage only at the end.
+    A run whose tokens pass the ticket's ``max_tokens`` returns ``cost_cap``
+    with its usage, and the output is dropped. The deadline still stops it.
+
     The caller's ``fallback`` bit is ignored. The model and the attempt come
     from the ticket, and the model must be exactly ``REVIEWER_MODEL`` or
     ``REVIEWER_FALLBACK_MODEL`` on this process.
@@ -125,9 +129,32 @@ def handle_review(
             return 200, cannot_assess(exc.category, _accepted(accepted))
         except (TimeoutError, OSError):
             return 200, cannot_assess("transport", _accepted(accepted))
-        return 200, _success(result, _session_costs(gateway, result.raw, open_url))
+        reply = _success(result, _session_costs(gateway, result.raw, open_url))
+        if _run_tokens(reply["usage"]) > int(ticket["max_tokens"]):
+            return 200, _over_cap(reply)
+        return 200, reply
     finally:
         release_review(handle)
+
+
+def _token(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _run_tokens(usage: dict[str, Any]) -> int:
+    """The larger of total_tokens and input plus output."""
+    split = _token(usage.get("input_tokens")) + _token(usage.get("output_tokens"))
+    return max(_token(usage.get("total_tokens")), split)
+
+
+def _over_cap(reply: dict[str, Any]) -> dict[str, Any]:
+    """N3: the run used more tokens than its ticket allows. The output is not
+    used. run_id and usage stay so jobs books the real cost."""
+    refused = cannot_assess("cost_cap", reply.get("run_id"))
+    refused["usage"] = reply["usage"]
+    return refused
 
 
 def _bundle_matches(bundle: dict[str, Any], expected: str) -> bool:

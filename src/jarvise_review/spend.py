@@ -24,6 +24,11 @@ _PRICE_KEYS = {
 }
 
 
+# 12:57 ICT live PONG run on Hermes v0.23.4: prompt 2,508 + completion 74 tokens.
+# Every run carries this overhead, so a per-run cap that cannot hold it is refused.
+BASELINE_TOKENS = 2582
+
+
 def month_key(now_ms: int) -> str:
     moment = datetime.fromtimestamp(now_ms / 1000, UTC)
     return f"{moment.year:04d}-{moment.month:02d}"
@@ -225,6 +230,26 @@ def settle_cost(
         return round(max(float(reserved), 0.0), 6), "reservation"
     cost, basis = max(known, key=lambda pair: pair[0])
     return cost, basis
+
+
+def run_token_cap(model: str, cap_usd: float, settings: TraderSettings) -> int | None:
+    """N3: tokens one run may use, every token at the model's higher price.
+
+    Hermes v0.23.4 ``/v1/runs`` has no cap field and reports usage only when the
+    run ends, so Jarvise signs this number into the ticket and hermes-ingest
+    refuses a result past it. None (unpriced model, or a cap below the
+    baseline) means no run may start.
+    """
+    keys = _PRICE_KEYS.get(model)
+    if keys is None:
+        return None
+    worst = max(review_float(settings, keys[0]), review_float(settings, keys[1]))
+    if not math.isfinite(worst) or worst <= 0 or not math.isfinite(cap_usd) or cap_usd <= 0:
+        return None
+    tokens = math.floor(cap_usd * 1_000_000 / worst)
+    if tokens < BASELINE_TOKENS:
+        return None
+    return int(tokens)
 
 
 def cost_overrun(cost: float, reserved: float) -> bool:

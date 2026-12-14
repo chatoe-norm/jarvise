@@ -94,6 +94,7 @@ def _ticket(
     model: str = "gpt-6.2-sol",
     now_ms: int = 1_700_000_000_000,
     ttl_s: int = 600,
+    max_tokens: int = 66_666,
 ) -> str:
     """A signed ticket bound to *bundle* (default ``{"a": 1}``) and a fresh claim."""
     return issue_ticket(
@@ -105,6 +106,7 @@ def _ticket(
         now_ms=now_ms,
         ttl_s=ttl_s,
         bundle_sha256=bundle_digest({"a": 1} if bundle is None else bundle),
+        max_tokens=max_tokens,
     )
 
 

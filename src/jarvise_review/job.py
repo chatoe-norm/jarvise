@@ -22,6 +22,7 @@ from jarvise_review.spend import (
     deliver_alert,
     exposure_usd,
     reservation_allowed,
+    run_token_cap,
     settle_cost,
     valid_message_id,
 )
@@ -51,6 +52,7 @@ def _sign(
     now_ms: int,
     settings: TraderSettings,
     bundle: Mapping[str, Any],
+    max_tokens: int,
 ) -> str:
     return issue_ticket(
         key=key,
@@ -61,6 +63,7 @@ def _sign(
         now_ms=now_ms,
         ttl_s=review_int(settings, "REVIEWER_TICKET_TTL_S"),
         bundle_sha256=bundle_digest(bundle),
+        max_tokens=max_tokens,
     )
 
 
@@ -282,6 +285,10 @@ def prepare_review(
     ttl_ms = review_int(settings, "REVIEWER_CLAIM_TTL_S") * 1000
     reserve, cap, alert_at = budget_limits(settings)
     model = review_text(settings, "REVIEWER_MODEL")
+    max_tokens = run_token_cap(model, reserve, settings)
+    if max_tokens is None:
+        # N3: no enforceable per-run cap for this model and reservation.
+        return None
     alert: str | None = None
     claimed: tuple[str, str, sqlite3.Row] | None = None
     with transaction(conn):
@@ -318,6 +325,7 @@ def prepare_review(
             now_ms=now_ms,
             settings=settings,
             bundle=bundle,
+            max_tokens=max_tokens,
         )
         conn.execute(
             "UPDATE hermes_review SET model = ? WHERE signal_id = ? AND status = 'claimed'",
@@ -532,6 +540,10 @@ def finish_review(
                     "retry_with": None,
                     "cross_check": False,
                 }
+            elif _over_cap(body, row, primary, settings):
+                result, overrun_text = _finish_over_cap(
+                    conn, row, body, now_ms=now_ms, primary=primary, settings=settings
+                )
             else:
                 fallback = body.get("fallback") is True
                 decision = decide_output(
@@ -625,6 +637,65 @@ def finish_review(
     return result
 
 
+def _attempt_model(row: sqlite3.Row, primary: str) -> str:
+    return str(row["model"]) if isinstance(row["model"], str) and row["model"] else primary
+
+
+def _over_cap(body: Mapping[str, Any], row: sqlite3.Row, primary: str, settings: TraderSettings) -> bool:
+    """N3: hermes-ingest saw tokens past the ticket cap, or the booked cost passes the reservation."""
+    if body.get("error") == "cost_cap":
+        return True
+    reserved = float(row["reserved_usd"])
+    cost, _basis = settle_cost(body, reserved, _attempt_model(row, primary), settings)
+    return cost_overrun(cost, reserved)
+
+
+def _finish_over_cap(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    body: Mapping[str, Any],
+    *,
+    now_ms: int,
+    primary: str,
+    settings: TraderSettings,
+) -> tuple[dict[str, Any], str | None]:
+    """N3: a run past its cap is terminal. Real cost is booked, the output is not
+    used, no fallback is armed, and no review is sent. The overrun alert fires
+    when the cost passes the reservation."""
+    signal_id = str(row["signal_id"])
+    reserved = float(row["reserved_usd"])
+    model = _attempt_model(row, primary)
+    attempt_cost, _basis = settle_cost(body, reserved, model, settings)
+    total = round(float(row["cost_usd"]) + attempt_cost, 6)
+    run_id = body.get("run_id") if isinstance(body.get("run_id"), str) else None
+    conn.execute(
+        """
+        UPDATE hermes_review
+        SET status = 'finished',
+            verdict = 'cannot_assess',
+            cost_usd = ?,
+            reserved_usd = 0,
+            finished_at_ms = ?,
+            run_id = ?,
+            model = ?,
+            delivery = 'none'
+        WHERE signal_id = ? AND status = 'claimed'
+        """,
+        (total, now_ms, run_id, model, signal_id),
+    )
+    result: dict[str, Any] = {
+        "ok": True,
+        "verdict": "cannot_assess",
+        "error": "cost_cap",
+        "sent": False,
+        "retry_with": None,
+        "cross_check": False,
+        "cost_usd": total,
+    }
+    overrun = _overrun_text(attempt_cost, reserved) if cost_overrun(attempt_cost, reserved) else None
+    return result, overrun
+
+
 def _arm_fallback(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -653,9 +724,14 @@ def _arm_fallback(
     )
     primary_cost, _basis = settle_cost(body, reserved, model, settings)
     new_reserve, cap, _alert_at = budget_limits(settings)
+    fallback_tokens = run_token_cap(fallback_model, new_reserve, settings)
     exposure = exposure_usd(conn, now_ms)
     room = exposure - reserved - prior + primary_cost
-    if not _key_ok(key, settings) or not reservation_allowed(room, new_reserve, cap):
+    if (
+        fallback_tokens is None
+        or not _key_ok(key, settings)
+        or not reservation_allowed(room, new_reserve, cap)
+    ):
         total = round(prior + primary_cost, 6)
         conn.execute(
             """
@@ -706,6 +782,7 @@ def _arm_fallback(
         now_ms=now_ms,
         settings=settings,
         bundle=bundle,
+        max_tokens=fallback_tokens,
     )
     armed: dict[str, Any] = {
         "ok": True,
