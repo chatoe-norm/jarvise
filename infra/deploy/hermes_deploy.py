@@ -16,8 +16,11 @@
 Targets, in order: hermes-firecrawl-proxy; jarvise-context-mcp only when the
 frozen services.hermes.environment.HERMES_CONTEXT_MCP is exactly "1" (the
 container's own predicate); hermes; hermes-dashboard-proxy only when it is
-already running (it shares the jarvise-hermes:local image). Every target is
-force-recreated on every run (a first create works the same), so there is no
+already running (it shares the jarvise-hermes:local image). A target whose
+containers are all stopped (exited/created/dead/paused) was stopped on purpose
+and stays stopped (notice); a stopped hermes skips the whole Hermes step, the
+gateway config included. A target with no container is created (first
+deploy). Every other target is force-recreated on every run, so there is no
 stale detection and no marker: a rerun redoes the work and can only go green
 on fresh, settled containers. hermes-egress and hermes-ingest are neither
 built nor recreated (owner ruling Q2; known stale-code gap, see the runbook).
@@ -212,18 +215,31 @@ def grace_s(config: dict, service: str) -> int:
     return int(sum(float(n) * scale[u] for n, u in parts) + 0.999)
 
 
-def targets(config: dict, running: set[str]) -> list[str]:
+LIVE = frozenset({"running", "restarting"})
+
+
+def targets(config: dict, running: set[str], present: set[str] | None = None) -> tuple[list[str], list[str]]:
+    """(targets, notices). RUNNING: services with a running/restarting container;
+    PRESENT: services with any (non-one-off) container. A target that has
+    containers but none live was stopped on purpose (the owner kill-switch) and
+    stays stopped; a stopped hermes skips the whole Hermes step. A service with
+    no container at all is created (first deploy)."""
     services = config.get("services") or {}
-    out = ["hermes-firecrawl-proxy"]
+    present = set(running) if present is None else present | running
+    stopped = present - running
+    if "hermes" in stopped:
+        return [], ["hermes is stopped: the Hermes step is skipped (start it by hand to deploy it)"]
+    want = ["hermes-firecrawl-proxy"]
     if hermes_env(config).get("HERMES_CONTEXT_MCP") == "1":
-        out.append("jarvise-context-mcp")
-    out.append("hermes")
+        want.append("jarvise-context-mcp")
+    want.append("hermes")
     if "hermes-dashboard-proxy" in running:
-        out.append("hermes-dashboard-proxy")
-    for svc in out:
+        want.append("hermes-dashboard-proxy")
+    for svc in want:
         if svc not in services:
             raise DeployError(f"{svc} is missing from the frozen hermes config")
-    return out
+    notices = [f"{s} is stopped and stays stopped (not recreated)" for s in want if s in stopped]
+    return [s for s in want if s not in stopped], notices
 
 
 def step_need(config: dict, service: str, settle_s: int) -> int:
@@ -261,8 +277,11 @@ def prepare(
     if refused:
         raise GuardError(f"live trading flags are not allowed for this deploy: {' '.join(refused)}")
     rows = ps_rows(runner)
-    running = {r.service for r in rows if r.state == "running" and not r.oneoff}
-    plan_targets = targets(config, running)
+    running = {r.service for r in rows if r.state in LIVE and not r.oneoff}
+    present = {r.service for r in rows if not r.oneoff}
+    plan_targets, notices = targets(config, running, present)
+    for msg in notices:
+        print(f"::notice::{msg}", file=sys.stderr)
     for r in rows:
         if (
             r.service in plan_targets
@@ -273,7 +292,7 @@ def prepare(
                 f"{r.service}: container was created from a compose file outside this checkout;"
                 " owner cutover required (docs/ops/hermes-stage-a.md)"
             )
-    render = render_check(
+    render = plan_targets and render_check(
         config,
         mode=render_mode,
         gateway=GatewayConfig(repo),
@@ -284,7 +303,7 @@ def prepare(
     services = config["services"]
     plan = {
         "targets": plan_targets,
-        "publish": render,
+        "publish": bool(render),
         "images": {s: compose_guard.service_image(config, s) for s in plan_targets},
         "build": [s for s in plan_targets if services[s].get("build")],
     }
@@ -346,6 +365,10 @@ def _apply(a: Apply) -> int:
     config = compose_guard.load_frozen(frozen)
     compose = compose_guard.frozen_args(frozen, ["hermes"], str(a.repo))
     gateway = a.gateway or GatewayConfig(a.repo)
+    if not plan["targets"]:  # hermes stopped on purpose: nothing is touched, not even the config
+        a.log("::notice::no Hermes target to recreate")
+        save_settled(a.run_dir, "hermes", {})
+        return 0
     try:
         built = {s: image_id(a.runner, plan["images"][s]) for s in plan["targets"]}
         need = need_s(config, plan["targets"], a.settle_s)

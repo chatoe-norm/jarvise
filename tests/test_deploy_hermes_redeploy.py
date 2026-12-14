@@ -61,12 +61,72 @@ def _cfg(ctx: str = "0", **hermes_extra) -> dict:
     ],
 )
 def test_targets(ctx: str, running: set[str], expect: list[str]) -> None:
-    assert hd.targets(_cfg(ctx), running) == expect
+    assert hd.targets(_cfg(ctx), running) == (expect, [])
+
+
+@pytest.mark.parametrize(
+    ("running", "present", "expect", "notice"),
+    [
+        # gate MED-1 repro: nothing running but containers exist -> nothing is revived
+        (set(), {"hermes", "hermes-firecrawl-proxy"}, [], "hermes is stopped"),
+        ({"hermes-firecrawl-proxy"}, {"hermes", "hermes-firecrawl-proxy"}, [], "hermes is stopped"),
+        (
+            {"hermes"},
+            {"hermes", "hermes-firecrawl-proxy"},
+            ["jarvise-context-mcp", "hermes"],  # context-mcp has no container yet: created
+            "hermes-firecrawl-proxy is stopped",
+        ),
+        (
+            {"hermes", "hermes-firecrawl-proxy"},
+            {"hermes", "hermes-firecrawl-proxy", "jarvise-context-mcp"},
+            ["hermes-firecrawl-proxy", "hermes"],
+            "jarvise-context-mcp is stopped",
+        ),
+        (set(), set(), ["hermes-firecrawl-proxy", "jarvise-context-mcp", "hermes"], None),  # first create
+        ({"hermes"}, {"hermes"}, ["hermes-firecrawl-proxy", "jarvise-context-mcp", "hermes"], None),
+        (
+            {"hermes"},
+            {"hermes", "hermes-dashboard-proxy"},
+            ["hermes-firecrawl-proxy", "jarvise-context-mcp", "hermes"],
+            None,
+        ),
+    ],
+)
+def test_stopped_targets_stay_stopped(running, present, expect, notice) -> None:
+    got, notices = hd.targets(_cfg("1"), running, present)
+    assert got == expect
+    if notice:
+        assert any(notice in n for n in notices), notices
+    else:
+        assert notices == []
+
+
+def test_prepare_counts_restarting_as_live_and_paused_or_exited_as_stopped(tmp_path: Path) -> None:
+    rows = [
+        ("hermes", "restarting"),
+        ("hermes-firecrawl-proxy", "paused"),
+        ("jarvise-context-mcp", "exited"),
+        ("hermes-dashboard-proxy", "running"),
+    ]
+    live = {s for s, st in rows if st in hd.LIVE}
+    assert live == {"hermes", "hermes-dashboard-proxy"}
+    got, _ = hd.targets(_cfg("1"), live, {s for s, _ in rows})
+    assert got == ["hermes", "hermes-dashboard-proxy"]
+
+
+def test_apply_with_no_target_touches_nothing(tmp_path: Path) -> None:
+    host = Host([])
+    run = _plan(tmp_path, [], publish=True)
+    calls: list = []
+    rc, logs = _apply(tmp_path, host, run, admit=lambda need, deadline: calls.append(need) or 0.0)
+    assert rc == 0 and calls == [] and host.calls == []
+    assert not (tmp_path / "data" / "hermes" / "gateway" / "config.yaml").exists()
+    assert json.loads((run / "settled-hermes.json").read_text("utf-8")) == {}
 
 
 def test_real_ps_selects_the_dashboard_and_never_egress_or_ingest() -> None:
     running = {r["Service"] for r in FIXTURE["ps"] if r["State"] == "running"}
-    got = hd.targets(_cfg("1"), running)
+    got, _ = hd.targets(_cfg("1"), running)
     assert "hermes-dashboard-proxy" in got
     assert "hermes-egress" not in got and "hermes-ingest" not in got
 
@@ -100,7 +160,7 @@ def test_need_includes_the_gateway_stop_grace_and_the_reserve() -> None:
         (ROOT / "docker-compose.yml").read_text("utf-8"),
         re.M,
     )
-    full = hd.need_s(cfg, hd.targets(cfg | {}, {"hermes-dashboard-proxy"}), 30)
+    full = hd.need_s(cfg, hd.targets(cfg | {}, {"hermes-dashboard-proxy"})[0], 30)
     assert (
         full <= deploy_window.NEED_MAX_S and full + 600 <= 1800
     )  # fits the default budget with a window wait
@@ -602,6 +662,8 @@ class Prep:
         self.cfg = cfg
         self.labels = labels
         self.env = env or []
+        self.extra: list[tuple[str, str, bool]] = []  # (service, state, oneoff)
+        self.hermes_state = "running"
 
     def __call__(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
         ok = lambda out="": subprocess.CompletedProcess(cmd, 0, out, "")  # noqa: E731
@@ -614,10 +676,19 @@ class Prep:
                 },
                 {
                     "ID": "c-h",
-                    "State": "running",
+                    "State": self.hermes_state,
                     "Labels": f"com.docker.compose.service=hermes,com.docker.compose.oneoff=False,com.docker.compose.project.config_files={self.labels}",
                 },
             ]
+            for i, (svc, state, oneoff) in enumerate(self.extra):
+                rows.append(
+                    {
+                        "ID": f"c-x{i}",
+                        "State": state,
+                        "Labels": f"com.docker.compose.service={svc},com.docker.compose.oneoff={oneoff},"
+                        f"com.docker.compose.project.config_files={self.labels}",
+                    }
+                )
             return ok("\n".join(json.dumps(r) for r in rows))
         if cmd[:2] == ["docker", "inspect"]:
             return ok(json.dumps(self.env))
@@ -639,6 +710,33 @@ def test_prepare_writes_the_plan_and_build_list(tmp_path: Path) -> None:
     assert plan["publish"] is True and (run / "gateway-config.yaml").is_file()
     assert (run / "build").read_text("utf-8").split() == plan["targets"]
     assert not (tmp_path / "data" / "hermes" / "gateway" / "config.yaml").exists()
+
+
+@pytest.mark.parametrize(
+    ("hermes_state", "extra", "expect"),
+    [
+        ("exited", [], []),  # gate MED-1: a stopped hermes is never revived (kill-switch)
+        ("restarting", [], ["hermes-firecrawl-proxy", "jarvise-context-mcp", "hermes"]),
+        (
+            "running",
+            [("hermes-firecrawl-proxy", "exited", False), ("jarvise-context-mcp", "paused", False)],
+            ["hermes"],
+        ),
+        (
+            "running",  # a one-off run of a service is not its container
+            [("hermes-firecrawl-proxy", "exited", True), ("hermes-dashboard-proxy", "running", True)],
+            ["hermes-firecrawl-proxy", "jarvise-context-mcp", "hermes"],
+        ),
+    ],
+)
+def test_prepare_never_wakes_a_stopped_target(tmp_path: Path, hermes_state: str, extra, expect) -> None:
+    labels = f"{tmp_path}/docker-compose.yml,{tmp_path}/docker-compose.prod.yml"
+    runner = Prep(_cfg("1"), labels)
+    runner.hermes_state = hermes_state
+    runner.extra = extra
+    plan, run = _prep(tmp_path, runner)
+    assert plan["targets"] == expect
+    assert (run / "build").read_text("utf-8").split() == expect
 
 
 def test_prepare_refuses_a_foreign_compose_file_before_rendering(tmp_path: Path) -> None:
