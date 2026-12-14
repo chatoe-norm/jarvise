@@ -19,11 +19,17 @@ TERM/INT/HUP into Interrupted (a DeployError), so the step's own error path
 restores what it stopped; subprocess.run kills the running child first.
 
   deploy_containers.py deadline --budget SECONDS   print monotonic now + SECONDS
+  deploy_containers.py verify --run-dir D [--expect NAME...]
+      The final whole-deploy check: every snapshot a step saved
+      (D/settled-NAME.json: paper = jobs/web, hermes = the Hermes targets) must
+      still be the same healthy container with the same RestartCount. Each
+      NAME given must exist. Read-only. Exit 0 all same, 1 otherwise.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import re
 import signal
@@ -33,6 +39,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 
 PROJECT = "jarvise"
 STOPPED = frozenset({"created", "exited", "dead"})
@@ -328,6 +335,36 @@ def recover(span: Span, compose: list[str], services: list[str], start_s: float 
     return True
 
 
+def save_settled(run_dir: str | Path, name: str, snaps: dict[str, Obs]) -> Path:
+    """Write the settled snapshots of one step for the final check (no env values in them)."""
+    path = Path(run_dir) / f"settled-{name}.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({s: dataclasses.asdict(o) for s, o in snaps.items()}), encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def verify_run(run_dir: str | Path, expect: Iterable[str], runner: Runner = run_cmd) -> list[str]:
+    """The final whole-deploy check; returns the problems (empty: every snapshot still holds)."""
+    problems: list[str] = []
+    files = {p.name[len("settled-") : -len(".json")]: p for p in sorted(Path(run_dir).glob("settled-*.json"))}
+    for name in expect:
+        if name not in files:
+            problems.append(f"{name}: no settled snapshot was saved")
+    for name, path in files.items():
+        try:
+            snaps = {s: Obs(**o) for s, o in json.loads(path.read_text(encoding="utf-8")).items()}
+        except (ValueError, TypeError, AttributeError):
+            problems.append(f"{name}: unreadable settled snapshot")
+            continue
+        for svc, snap in snaps.items():
+            try:
+                verify_same(svc, snap, observe(runner, svc, 30))
+            except DeployError as exc:
+                problems.append(str(exc))
+    return problems
+
+
 def deadline(budget_s: int, mono: Callable[[], float] = time.monotonic) -> float:
     """The one deploy deadline (CLOCK_MONOTONIC is shared by every process of the host)."""
     if not 1 <= budget_s <= BUDGET_MAX_S:
@@ -337,9 +374,22 @@ def deadline(budget_s: int, mono: Callable[[], float] = time.monotonic) -> float
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("deadline",))
-    parser.add_argument("--budget", type=int, required=True)
+    parser.add_argument("command", choices=("deadline", "verify"))
+    parser.add_argument("--budget", type=int)
+    parser.add_argument("--run-dir")
+    parser.add_argument("--expect", nargs="*", default=[])
     args = parser.parse_args(argv)
+    if args.command == "verify":
+        if not args.run_dir:
+            parser.error("verify needs --run-dir")
+        problems = verify_run(args.run_dir, args.expect)
+        for p in problems:
+            _stderr(f"::error::final whole-deploy check: {p}")
+        if not problems:
+            print("final whole-deploy check: every settled service is still the same healthy container")
+        return 1 if problems else 0
+    if args.budget is None:
+        parser.error("deadline needs --budget")
     try:
         print(f"{deadline(args.budget):.3f}")
     except ValueError as exc:

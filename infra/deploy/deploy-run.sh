@@ -21,6 +21,8 @@
 #              fix-ownership.sh with the ids from the frozen config), then the
 #              retired openclaw container/network
 #   hermes     hermes_deploy.py apply
+#   verify     deploy_containers.py verify: the final whole-deploy check over
+#              jobs/web and the Hermes targets (read-only, always runs)
 # One deadline: DEPLOY_BUDGET_S from the start of this stage (monotonic,
 # deploy_containers.py deadline). The build, both no-deploy-window waits and
 # both admitted spans must end before it; nothing is started that could not.
@@ -204,10 +206,21 @@ if [[ "$mode" == full ]]; then
     --services "${paper_services[@]}" \
     --healthz-url "$healthz_url" \
     --own-cmd "$deploy/fix-ownership.sh" \
-    --deadline "$deadline"
+    --deadline "$deadline" \
+    --settled-out "$run_dir"
 
   echo "image digests (for rollback via docker tag / compose image pin):"
   "${COMPOSE[@]}" images "${paper_services[@]}" 2>/dev/null || true
 fi
 
-step python3 "$deploy/hermes_deploy.py" apply --run-dir "$run_dir" --settle "$settle_s" --deadline "$deadline"
+rc=0
+step python3 "$deploy/hermes_deploy.py" apply --run-dir "$run_dir" --settle "$settle_s" --deadline "$deadline" || rc=$?
+
+# The final whole-deploy check, also after a failed Hermes step: jobs and web
+# (settled-paper.json) and every Hermes target that settled must still be the
+# same healthy container, RestartCount unchanged, after the whole Hermes span.
+expect=()
+[[ "$mode" == full ]] && expect=(paper)
+(( rc != 0 )) || expect+=(hermes)
+python3 "$deploy/deploy_containers.py" verify --run-dir "$run_dir" --expect "${expect[@]}" || (( rc != 0 )) || rc=1
+exit "$rc"

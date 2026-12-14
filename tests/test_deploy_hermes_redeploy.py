@@ -284,9 +284,11 @@ def _ups(host: Host) -> list[str]:
 
 def test_all_targets_recreated_in_order_including_a_first_create(tmp_path: Path) -> None:
     host = Host(ALL)
-    rc, logs = _apply(tmp_path, host, _plan(tmp_path, ALL))
+    run = _plan(tmp_path, ALL)
+    rc, logs = _apply(tmp_path, host, run)
     assert rc == 0, logs
     assert _ups(host) == ALL
+    assert sorted(json.loads((run / "settled-hermes.json").read_text("utf-8"))) == sorted(ALL)  # final check
 
 
 def test_guard_runs_before_each_up(tmp_path: Path) -> None:
@@ -686,7 +688,9 @@ case "$script" in
       exit "${FAKE_PREPARE_RC:-0}"
     fi
     exit "${FAKE_APPLY_RC:-0}" ;;
-  deploy_containers.py) echo "py deadline $3 $4" >> "$log"; echo 1234.5; exit "${FAKE_DEADLINE_RC:-0}" ;;
+  deploy_containers.py)
+    if [[ "$cmd" == verify ]]; then shift 2; echo "py verify $*" >> "$log"; exit "${FAKE_VERIFY_RC:-0}"; fi
+    echo "py deadline $3 $4" >> "$log"; echo 1234.5; exit "${FAKE_DEADLINE_RC:-0}" ;;
   paper_deploy.py)
     shift; echo "py span $*" >> "$log"
     if [[ -n "${FAKE_SPAN_HOLD:-}" ]]; then
@@ -778,7 +782,8 @@ def test_glue_full_order_one_freeze_one_build(tmp_path: Path) -> None:
         "docker",  # the one build
         "span",
     ]
-    assert names[-1] == "apply"
+    assert names[-2:] == ["apply", "verify"]
+    assert lines[-1].startswith("py verify --run-dir ") and lines[-1].endswith("/run.1 --expect paper hermes")
     assert lines[0] == "py deadline --budget 6000"  # one deadline, set before anything else
     assert lines[1] == "py mkrun --clear-stale"
     assert lines.count("py freeze") == 1
@@ -790,8 +795,8 @@ def test_glue_full_order_one_freeze_one_build(tmp_path: Path) -> None:
     assert "--profile" not in build
     assert sum(1 for ln in lines if " build " in ln and ln.startswith("docker")) == 1
     span = lines[10]
-    assert span.endswith("--deadline 1234.5")
-    assert lines[-1] == "py apply" and "--deadline" not in lines[-1]  # the fake logs only the verb
+    assert "--deadline 1234.5 " in span
+    assert "--settled-out " in span
     assert span.split("--config-file ")[1].split()[0].endswith("/run.1/config.json")
     assert "--healthz-url http://100.64.0.1:8080/healthz" in span
     assert "--own-cmd infra/deploy/fix-ownership.sh" in span
@@ -810,6 +815,7 @@ def test_glue_hermes_only_skips_the_paper_span(tmp_path: Path) -> None:
         "py prepare",
         "py build-services hermes",
         "py apply",
+        f"py verify --run-dir {tmp_path / 'state' / 'run.1'} --expect hermes",
     ]
 
 
@@ -846,7 +852,7 @@ def test_glue_failed_span_skips_the_hermes_step(tmp_path: Path) -> None:
 def test_glue_apply_gets_the_same_deadline(tmp_path: Path) -> None:
     text = RUN.read_text("utf-8")
     apply_line = next(ln for ln in text.splitlines() if 'hermes_deploy.py" apply' in ln)
-    assert apply_line.startswith("step ") and apply_line.endswith('--deadline "$deadline"')
+    assert apply_line.startswith("step ") and '--deadline "$deadline"' in apply_line
     assert text.count('deploy_containers.py" deadline') == 1
     assert "DEPLOY_HERMES_BUDGET_S" not in text
 
@@ -895,6 +901,19 @@ def test_glue_a_stop_signal_is_forwarded_to_the_running_step(tmp_path: Path) -> 
     assert "py span got TERM" in lines  # the step saw the signal (and would restore)
     assert "py apply" not in lines
     assert "stopped by a signal" in err
+
+
+def test_glue_a_failed_final_check_is_red(tmp_path: Path) -> None:
+    proc, lines = _glue(tmp_path, SHA, FAKE_VERIFY_RC="1")
+    assert proc.returncode == 1
+    assert lines[-1].startswith("py verify")
+
+
+@pytest.mark.parametrize("apply_rc", ["1", "2"])
+def test_glue_the_final_check_runs_after_a_failed_hermes_step(tmp_path: Path, apply_rc: str) -> None:
+    proc, lines = _glue(tmp_path, SHA, FAKE_APPLY_RC=apply_rc, FAKE_VERIFY_RC="1")
+    assert proc.returncode == int(apply_rc)  # the Hermes result is kept
+    assert lines[-1].endswith("--expect paper")  # jobs/web still checked; no Hermes snapshot expected
 
 
 def test_glue_nothing_to_build_skips_the_build(tmp_path: Path) -> None:

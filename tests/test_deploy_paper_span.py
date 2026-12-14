@@ -455,3 +455,21 @@ def test_openclaw_commands_are_project_label_scoped() -> None:
 def test_paper_cli_requires_the_one_deadline() -> None:
     with pytest.raises(SystemExit):
         pd.main(["span", "--config-file", "x", "--services", "jobs", "--healthz-url", "u", "--own-cmd", "o"])
+
+
+def test_settled_writers_are_saved_for_the_final_check(tmp_path: Path) -> None:
+    h = Host()
+    span = _span(h)
+    span.settled_out = str(tmp_path)
+    assert pd.run_span(span) == 0
+    saved = json.loads((tmp_path / "settled-paper.json").read_text("utf-8"))
+    assert sorted(saved) == ["jobs", "web"] and saved["jobs"]["id"] == "c-jobs"
+
+
+def test_nothing_is_saved_when_the_span_fails(tmp_path: Path) -> None:
+    h = Host()
+    h.health["c-jobs"] = "unhealthy"
+    span = _span(h)
+    span.settled_out = str(tmp_path)
+    assert pd.run_span(span) == 1
+    assert not (tmp_path / "settled-paper.json").exists()

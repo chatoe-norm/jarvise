@@ -73,6 +73,7 @@ from deploy_containers import (  # noqa: E402
     observe,
     ps_rows,
     run_cmd,
+    save_settled,
     settle,
     signals_held,
     stop_signals,
@@ -411,6 +412,7 @@ def _apply(a: Apply) -> int:
     except DeployError as exc:
         a.log(f"::error::whole-run check after the last settle: {exc}; the next run recreates every target")
         return 1
+    save_settled(a.run_dir, "hermes", settled)
     for svc in plan["targets"]:
         o = settled[svc]
         print(f"{svc} image {o.image[7:19]} container {o.id[:12]} started {o.started}")

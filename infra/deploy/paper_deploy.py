@@ -48,6 +48,7 @@ from deploy_containers import (  # noqa: E402
     ps_rows,
     recover,
     run_cmd,
+    save_settled,
     settle,
     stop_signals,
     verify_same,
@@ -91,6 +92,7 @@ class Span:
     log: Callable[[str], None] = _stderr
     owners: tuple[int, ...] = ()  # tests; empty: read from the frozen config
     deadline: float | None = None  # the one deploy deadline (monotonic); the span must end before it
+    settled_out: str = ""  # run dir: settled-paper.json for the final check
 
     def __post_init__(self) -> None:
         if not self.compose:
@@ -174,6 +176,8 @@ def _run_span(s: Span) -> int:
             )
         for w in WRITERS:  # an earlier writer may have restarted while the next one settled
             verify_same(w, snaps[w], observe(s.runner, w, 30))
+        if s.settled_out:  # for the final whole-deploy check after the Hermes step
+            save_settled(s.settled_out, "paper", snaps)
     except DeployError as exc:
         s.log(f"::error::{exc}")
         if stop_sent and not up_done:
@@ -257,6 +261,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config-file", required=True)
     parser.add_argument("--settle-s", type=int, default=SETTLE_S)
     parser.add_argument("--deadline", type=float, required=True)
+    parser.add_argument("--settled-out", default="")
     args = parser.parse_args(argv)
     os.environ.setdefault("COMPOSE_PROFILES", "")
     span = Span(
@@ -266,6 +271,7 @@ def main(argv: list[str] | None = None) -> int:
         config_file=args.config_file,
         settle_s=args.settle_s,
         deadline=args.deadline,
+        settled_out=args.settled_out,
     )
     return run_span(span)
 

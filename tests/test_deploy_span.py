@@ -126,3 +126,50 @@ def test_deadline_cli(capsys) -> None:
     for bad in ("0", str(dc.BUDGET_MAX_S + 1)):
         assert dc.main(["deadline", "--budget", bad]) == 2
     assert dc.deadline(10, mono=lambda: 5.0) == 15.0
+
+
+def _inspect_host(restarts: dict[str, int]):
+    import json
+
+    def run(cmd, timeout):
+        if cmd[:2] == ["docker", "ps"]:
+            out = _ps(*restarts)
+        else:
+            out = json.dumps(
+                [
+                    {
+                        "Id": f"c-{cid[2:]}",
+                        "Image": "sha256:x",
+                        "RestartCount": restarts[cid[2:]],
+                        "State": {"Status": "running", "StartedAt": "t0", "Health": {"Status": "healthy"}},
+                    }
+                    for cid in cmd[2:]
+                ]
+            )
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    return run
+
+
+def _obs(svc: str, restarts: int = 0) -> dc.Obs:
+    return dc.Obs(f"c-{svc}", "running", "sha256:x", "t0", restarts, "healthy")
+
+
+def test_final_check_passes_when_every_snapshot_holds(tmp_path: Path) -> None:
+    dc.save_settled(tmp_path, "paper", {"jobs": _obs("jobs"), "web": _obs("web")})
+    dc.save_settled(tmp_path, "hermes", {"hermes": _obs("hermes")})
+    run = _inspect_host({"jobs": 0, "web": 0, "hermes": 0})
+    assert dc.verify_run(tmp_path, ["paper", "hermes"], run) == []
+
+
+def test_final_check_catches_a_writer_that_restarted_during_the_hermes_span(tmp_path: Path) -> None:
+    dc.save_settled(tmp_path, "paper", {"jobs": _obs("jobs"), "web": _obs("web")})
+    run = _inspect_host({"jobs": 1, "web": 0})
+    assert dc.verify_run(tmp_path, ["paper"], run) == ["jobs: restarted or was replaced after it settled"]
+
+
+def test_final_check_requires_the_expected_snapshots(tmp_path: Path) -> None:
+    run = _inspect_host({})
+    assert dc.verify_run(tmp_path, ["paper"], run) == ["paper: no settled snapshot was saved"]
+    (tmp_path / "settled-hermes.json").write_text("{not json", "utf-8")
+    assert "hermes: unreadable settled snapshot" in dc.verify_run(tmp_path, [], run)
