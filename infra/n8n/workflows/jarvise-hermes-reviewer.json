@@ -379,7 +379,7 @@
       "typeVersion": 4.2,
       "position": [1680, 340],
       "retryOnFail": false,
-      "notes": "Fallback /review did not return 200, or returned nothing. Same rule: only 429 busy refunds the open fallback reservation. The primary attempt's settled cost stays."
+      "notes": "Fallback /review did not return 200, or returned nothing. Same rule: only a signed 429 busy receipt refunds the open fallback reservation. The primary attempt's settled cost stays and the card ends released: it is never requeued, so the primary cannot run again."
     }
   ],
   "connections": {

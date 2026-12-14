@@ -182,3 +182,45 @@ def test_n1_workflow_routes_no_reply_and_non_200_to_release() -> None:
         assert [hop["node"] for hop in links[review]["main"][1]] == [release]
         assert [hop["node"] for hop in links[gate]["main"][0]] == [finish]
         assert [hop["node"] for hop in links[gate]["main"][1]] == [release]
+
+
+def test_n1_busy_fallback_ends_the_card_and_keeps_the_primary_cost(db: Any) -> None:
+    sink = Sink()
+    settings = enabled_settings()
+    prepared = _claim(db, "p1", settings, sink)
+    armed = finish_review(
+        db,
+        signed(
+            {
+                "signal_id": "p1",
+                "claim_id": prepared["claim_id"],
+                "error": "incomplete_run",
+                "terminal": True,
+                "usage": {"cost_usd": 0.3},
+            }
+        ),
+        now_ms=NOW_MS + 1,
+        settings=settings,
+        send=sink,
+    )
+    assert armed["retry_with"] == "gpt-6.1-sol"
+    busy = {
+        "signal_id": "p1",
+        "claim_id": prepared["claim_id"],
+        "attempt": "fallback",
+        "status_code": 429,
+        "error": "busy",
+    }
+    result = release_unstarted(db, signed_release(busy), now_ms=NOW_MS + 2, settings=settings)
+    assert result["refunded"] is True
+    assert result["retry"] is False
+    row = _row(db, "p1")
+    assert row["status"] == "released"
+    assert row["cost_usd"] == 0.3
+    assert row["reserved_usd"] == 0
+    assert exposure_usd(db, NOW_MS + 2) == 0.3
+    # No third try: the primary is not claimed again.
+    again = prepare_review(db, now_ms=NOW_MS + 3, settings=settings, cards={"p1": CARDS["P1"]}, send=sink)
+    assert again is None
+    assert _row(db, "p1")["claim_attempts"] == 1
+    assert sink.reviews == []

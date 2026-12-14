@@ -496,7 +496,9 @@ def release_unstarted(
     (the receipt wins when present); a release for an attempt that is not
     the open one changes nothing.
     ``claim_attempts`` still counts: at the cap the row is terminal
-    ``released``, below it the row returns to ``unclaimed``. Anything else
+    ``released``, below it the row returns to ``unclaimed``. A busy fallback
+    always ends the row ``released`` with the primary's settled cost kept,
+    so there is no third try. Anything else
     (no reply, 5xx, 401, 409, a missing or odd field) is unsure: the
     reservation is spent, the row is finished ``cannot_assess``, and the card
     is not requeued. No owner message either way.
@@ -544,7 +546,10 @@ def release_unstarted(
             }
         attempts = int(row["claim_attempts"])
         cap = review_int(settings, "REVIEWER_MAX_CLAIM_ATTEMPTS")
-        terminal = attempts >= cap
+        # D3/M2: a busy fallback refunds only the fallback reservation. The
+        # primary already ran and keeps its cost, and the card ends here: a
+        # requeue would reset retry_count and run the primary again.
+        terminal = attempts >= cap or int(row["retry_count"]) >= 1
         status = "released" if terminal else "unclaimed"
         conn.execute(
             """
