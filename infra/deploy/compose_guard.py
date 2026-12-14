@@ -33,12 +33,17 @@
 
 Guard option 1 (owner, 2026-12-14): JARVISE_LIVE_TRADING, JARVISE_ASSIST_REDUCE
 and JARVISE_ASSIST_CANCEL_OWNER must be off; JARVISE_QUICK_EXECUTE off or dryrun;
-JARVISE_ASSIST_EXECUTE must equal the mode the ONE running non-one-off container
-of that service has (captured before the writers are stopped): any change is
-refused, live->off included (owner ruling Q1, 2026-12-14 22:27 ICT); with no
-such container (none, only exited/one-off, or several) only off is allowed; an
-unrecognised running mode is refused. "Off" is empty/0/off/false/no; an absent
-variable is off.
+JARVISE_ASSIST_EXECUTE must equal the mode the ONE live (running, restarting
+or paused) non-one-off container of that service has (captured before the
+writers are stopped): any change is refused, live->off included (owner ruling
+Q1, 2026-12-14 22:27 ICT). With no live container only off is allowed; more
+than one live container is ambiguous and refused.
+Values are read exactly as the app reads them: (v or "").strip().lower(), no
+quote stripping (src/jarvise_assist/execute.py assist_execute_mode). "Off" is
+empty/0/off/false/no; an absent variable is off. For JARVISE_ASSIST_EXECUTE
+the known words are those plus dryrun, testnet and live; the effective mode is
+testnet or live as named, anything else known is off (as in the app). An
+unknown word, wanted or running, is refused (fail closed).
 """
 
 from __future__ import annotations
@@ -74,7 +79,8 @@ STRICT: dict[str, frozenset[str]] = {
     "JARVISE_ASSIST_CANCEL_OWNER": OFF,
 }
 ASSIST_EXECUTE = "JARVISE_ASSIST_EXECUTE"
-ASSIST_MODES = frozenset({"off", "dryrun", "live"})  # the modes the app recognises
+ASSIST_WORDS = OFF | {"dryrun", "testnet", "live"}  # known raw words; others are refused
+LIVE_STATES = frozenset({"running", "restarting", "paused"})
 
 Baseline = dict[str, "str | None"]  # service -> running mode, None when there is no baseline
 
@@ -84,15 +90,16 @@ class GuardError(Exception):
 
 
 def norm(value: object) -> str:
-    text = "" if value is None else str(value).strip()
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
-        text = text[1:-1].strip()
-    return text.lower()
+    """The app's own parse: (v or "").strip().lower(); quotes are part of the value."""
+    return ("" if value is None else str(value)).strip().lower()
 
 
-def mode(value: object) -> str:
+def mode(value: object) -> str | None:
+    """The effective JARVISE_ASSIST_EXECUTE mode (off/testnet/live); None for an unknown word."""
     v = norm(value)
-    return "off" if v in OFF else v
+    if v not in ASSIST_WORDS:
+        return None
+    return v if v in ("testnet", "live") else "off"
 
 
 def effective_env(service: dict) -> dict[str, str]:
@@ -117,8 +124,10 @@ def refused_flags(config: dict, baseline: Baseline) -> list[str]:
             if norm(env.get(name, "")) not in allowed:
                 refused.add(name)
         want = mode(env.get(ASSIST_EXECUTE, ""))
-        base = baseline.get(svc)
-        ok = want == "off" if base is None else (base in ASSIST_MODES and want == base)
+        if svc not in baseline:
+            raise GuardError(f"no running-mode baseline for {svc}")
+        base = baseline[svc]
+        ok = want is not None and (want == "off" if base is None else want == base)
         if not ok:
             refused.add(ASSIST_EXECUTE)
     return sorted(refused)
@@ -132,8 +141,10 @@ def capture_baseline(runner: Runner = run_cmd) -> Baseline:
         raise GuardError(str(exc)) from exc
     out: Baseline = {}
     for svc in WRITERS:
-        ids = [r.id for r in rows if r.service == svc and r.state == "running" and not r.oneoff]
-        if len(ids) != 1:
+        ids = [r.id for r in rows if r.service == svc and r.state in LIVE_STATES and not r.oneoff]
+        if len(ids) > 1:
+            raise GuardError(f"{svc}: more than one live container; the running mode is ambiguous")
+        if not ids:
             out[svc] = None
             continue
         done = runner(["docker", "inspect", "--format", "{{json .Config.Env}}", ids[0]], 60)
@@ -144,7 +155,8 @@ def capture_baseline(runner: Runner = run_cmd) -> Baseline:
         except ValueError as exc:
             raise GuardError("container inspect is not JSON") from exc
         env = dict(str(i).partition("=")[::2] for i in items or [])
-        out[svc] = mode(env.get(ASSIST_EXECUTE, ""))
+        running = mode(env.get(ASSIST_EXECUTE, ""))
+        out[svc] = "unknown" if running is None else running  # unknown: never equal to a wanted mode
     return out
 
 

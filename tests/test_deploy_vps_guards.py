@@ -49,10 +49,26 @@ def test_fixture_jobs_carries_every_guarded_flag() -> None:
         assert name in keys, name
 
 
-@pytest.mark.parametrize("value", ["", "0", "off", "false", "no", "OFF", " 'False' ", '"no"'])
+@pytest.mark.parametrize("value", ["", "0", "off", "false", "no", "OFF", " False "])
 @pytest.mark.parametrize("name", STRICT)
 def test_strict_flags_allow_only_off_values(name: str, value: str) -> None:
     assert guard.refused_flags(_cfg({name: value}, {name: value}), _base()) == []
+
+
+@pytest.mark.parametrize("value", ["'off'", '"no"', '"true"'])
+@pytest.mark.parametrize("name", (*STRICT, "JARVISE_QUICK_EXECUTE"))
+def test_quotes_are_part_of_the_value_as_in_the_app(name: str, value: str) -> None:
+    # The app reads (v or "").strip().lower(): a quoted word is not the word. The
+    # guard reads it the same way and refuses what it does not know (fail closed).
+    assert guard.refused_flags(_cfg({name: value}), _base()) == [name]
+
+
+def test_the_guard_parse_is_the_apps_parse() -> None:
+    for raw in ("  LIVE ", "Off", "", None, "'live'"):
+        assert guard.norm(raw) == (raw or "").strip().lower()
+    src = (ROOT / "src" / "jarvise_assist" / "execute.py").read_text("utf-8")
+    assert 'raw = (os.environ.get("JARVISE_ASSIST_EXECUTE") or "off").strip().lower()' in src
+    assert 'if raw in {"testnet", "live"}:' in src
 
 
 @pytest.mark.parametrize("value", ["1", "true", "on", "yes", "live", "dryrun"])
@@ -81,20 +97,28 @@ def test_absent_flags_count_as_off() -> None:
     ("running", "configured", "ok"),
     [
         ("live", "live", True),
-        ("dryrun", "dryrun", True),
+        ("testnet", "testnet", True),
+        ("live", " Live ", True),
         ("off", "", True),
         ("off", "0", True),
         ("off", "OFF", True),
+        ("off", "dryrun", True),  # the app runs dryrun as off: no change
         ("live", "off", False),  # Q1: live -> off is refused too
         ("live", "", False),
-        ("off", "live", False),
-        ("off", "dryrun", False),
-        ("dryrun", "live", False),
         ("live", "dryrun", False),
-        ("turbo", "turbo", False),  # unrecognised running mode
-        (None, "", True),  # no baseline: only off
-        (None, "dryrun", False),
+        ("off", "live", False),
+        ("off", "testnet", False),
+        ("testnet", "live", False),
+        ("live", "testnet", False),
+        ("off", "turbo", False),  # unknown wanted word: fail closed
+        ("off", "'off'", False),  # quoted: unknown to the app
+        ("live", '"live"', False),
+        ("unknown", "off", False),  # unknown running word (capture_baseline): never equal
+        ("unknown", "turbo", False),
+        (None, "", True),  # no live container: only off
+        (None, "dryrun", True),
         (None, "live", False),
+        (None, "testnet", False),
     ],
 )
 def test_assist_execute_refuses_any_change(running: str | None, configured: str, ok: bool) -> None:
@@ -121,9 +145,12 @@ class Docker:
         self.env = env
         self.calls: list[list[str]] = []
         self.inspect_rc = 0
+        self.ps_rc = 0
 
     def __call__(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
         self.calls.append(cmd)
+        if cmd[:2] == ["docker", "ps"] and self.ps_rc:
+            return subprocess.CompletedProcess(cmd, self.ps_rc, "", "")
         if cmd[:2] == ["docker", "ps"]:
             lines = [
                 json.dumps(
@@ -160,15 +187,64 @@ def test_baseline_from_the_real_ps_rows() -> None:
     [
         ([("a", "jobs", "exited", False), ("b", "jobs", "running", False)], "live"),  # exited decoy first
         ([("o", "jobs", "running", True), ("b", "jobs", "running", False)], "live"),  # one-off decoy
-        ([("a", "jobs", "running", False), ("b", "jobs", "running", False)], None),  # ambiguous
         ([("a", "jobs", "exited", False)], None),  # stopped writer: no baseline
         ([("o", "jobs", "running", True)], None),
-        ([("a", "jobs", "restarting", False)], None),
+        ([("a", "jobs", "restarting", False)], "off"),  # still the live writer (dryrun runs as off)
+        ([("a", "jobs", "paused", False)], "off"),
+        ([("q", "jobs", "running", False)], "unknown"),  # quoted running value: the app runs it as off
     ],
 )
-def test_baseline_ignores_decoys_and_ambiguity(rows, expect) -> None:
-    env = {"a": [f"{AE}=dryrun"], "b": [f"{AE}=live"], "o": [f"{AE}=live"]}
+def test_baseline_ignores_decoys(rows, expect) -> None:
+    env = {"a": [f"{AE}=dryrun"], "b": [f"{AE}=live"], "o": [f"{AE}=live"], "q": [f'{AE}="live"']}
     assert guard.capture_baseline(Docker(rows, env))["jobs"] == expect
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [("a", "jobs", "running", False), ("b", "jobs", "running", False)],
+        [("a", "jobs", "running", False), ("b", "jobs", "paused", False)],
+        [("a", "jobs", "restarting", False), ("b", "jobs", "running", False)],
+    ],
+)
+def test_several_live_writers_are_ambiguous_and_refused(rows) -> None:
+    # Gate MED-3 repro: two running rows gave baseline None, so a wanted "off" passed
+    # although the running mode was unknown (a live -> off change when one was live).
+    docker = Docker(rows, {"a": [f"{AE}=live"], "b": [f"{AE}=live"]})
+    with pytest.raises(guard.GuardError, match="ambiguous"):
+        guard.refused_flags(_cfg({AE: "off"}, {AE: "off"}), guard.capture_baseline(docker))
+
+
+def test_baseline_docker_ps_failure_fails_closed() -> None:
+    # Mutant G9: a 'docker ps' failure must not become an empty baseline (= only off allowed).
+    docker = Docker([("b", "jobs", "running", False)], {"b": [f"{AE}=live"]})
+    docker.ps_rc = 1
+    with pytest.raises(guard.GuardError):
+        guard.capture_baseline(docker)
+
+
+def test_a_baseline_without_a_writer_is_an_error() -> None:
+    with pytest.raises(guard.GuardError):
+        guard.refused_flags(_cfg(), {"jobs": "off"})
+
+
+def test_compose_config_parse_fails_closed() -> None:
+    # Mutants G11 (no services accepted) and G13 (non-JSON accepted).
+    for text in ("not json", "[]", "{}", '{"services": []}', '{"name": "jarvise"}'):
+        with pytest.raises(guard.GuardError):
+            guard._parse(text)
+    assert guard._parse('{"services": {}}') == {"services": {}}
+
+
+def test_compose_config_exit_code_fails_closed() -> None:
+    # Mutant G12: a failed 'docker compose config' must not be parsed.
+    def runner(cmd, timeout):
+        return subprocess.CompletedProcess(cmd, 1, json.dumps(_cfg()), "")
+
+    with pytest.raises(guard.GuardError, match="config failed"):
+        guard._config(["docker", "compose"], runner)
+    with pytest.raises(guard.GuardError):
+        guard.live_config([], runner)
 
 
 def test_baseline_inspect_error_fails_closed() -> None:

@@ -173,3 +173,13 @@ def test_final_check_requires_the_expected_snapshots(tmp_path: Path) -> None:
     assert dc.verify_run(tmp_path, ["paper"], run) == ["paper: no settled snapshot was saved"]
     (tmp_path / "settled-hermes.json").write_text("{not json", "utf-8")
     assert "hermes: unreadable settled snapshot" in dc.verify_run(tmp_path, [], run)
+
+
+def test_two_running_containers_of_one_service_are_never_settled() -> None:
+    # Mutant S7: without the 'more than one running container' rule, settle and the
+    # final check would judge one container while a second (old) one keeps running.
+    a, b = _obs("hermes"), dc.Obs("c-old", "running", "sha256:x", "t0", 0, "healthy")
+    with pytest.raises(dc.DeployError, match="more than one running container"):
+        dc.settle("hermes", lambda: [a, b], wait_s=10, settle_s=0, clock=lambda: 0.0, sleep=lambda s: None)
+    with pytest.raises(dc.DeployError, match="more than one running container"):
+        dc.verify_same("hermes", a, [a, b])
