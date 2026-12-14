@@ -162,3 +162,25 @@ def test_n4_ingest_session_failure_keeps_the_token_usage() -> None:
     assert code == 200
     assert body["ok"] is True
     assert body["usage"] == {"input_tokens": 2508, "output_tokens": 74, "total_tokens": 2582}
+
+
+def test_n4_ingest_session_read_that_breaks_mid_body_keeps_the_reply() -> None:
+    import http.client
+
+    from tests.review.test_hermes_ingest_review import _review, _settings
+
+    inner = _session_opener({"estimated_cost_usd": 0.3}, [])
+
+    class _Broken(_Resp):
+        def read(self) -> bytes:
+            raise http.client.IncompleteRead(b"")
+
+    def opener(request: Any, timeout: float) -> _Resp:
+        if "/api/sessions/" in request.full_url:
+            return _Broken({})
+        return inner(request, timeout)
+
+    code, body = _review(_settings(), {"bundle": {"a": 1}}, open_url=opener)
+    assert code == 200
+    assert body["ok"] is True
+    assert body["usage"] == {"input_tokens": 2508, "output_tokens": 74, "total_tokens": 2582}

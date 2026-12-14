@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import json
 import math
 import re
@@ -194,7 +195,7 @@ def _session_costs(gateway: GatewayConfig, raw: Any, open_url: Any) -> dict[str,
             if getattr(resp, "status", 200) != 200:
                 return {}
             payload = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
         return {}
     session = payload.get("session") if isinstance(payload, dict) else None
     if not isinstance(session, dict):
