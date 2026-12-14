@@ -98,7 +98,14 @@
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify({ bundle: $('POST hermes review prepare').item.json.review.bundle, ticket: $('POST hermes review prepare').item.json.review.ticket }) }}",
         "options": {
-          "timeout": 120000
+          "timeout": 120000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
         }
       },
       "id": "http-hermes-review",
@@ -108,7 +115,39 @@
       "position": [840, 0],
       "retryOnFail": false,
       "onError": "continueErrorOutput",
-      "notes": "Primary run. The ticket from prepare names the model. Timeout 120000 ms is fixed because n8n cannot read REVIEWER_TIMEOUT_S. It is the default 60 s plus 60 s for gateway stop and readback. Raise this timeout and the fallback node's timeout before raising REVIEWER_TIMEOUT_S, or n8n cuts the call. retryOnFail is false: the fallback node is the one retry. A non-200 (busy 429, 413, 401) goes to the release node, which refunds the reservation because no run started. Do not commit a real token."
+      "notes": "Primary run. The ticket from prepare names the model. Timeout 120000 ms is fixed because n8n cannot read REVIEWER_TIMEOUT_S. It is the default 60 s plus 60 s for gateway stop and readback. Raise this timeout and the fallback node's timeout before raising REVIEWER_TIMEOUT_S, or n8n cuts the call. retryOnFail is false: the fallback node is the one retry. neverError and fullResponse put every HTTP reply on the main output with its statusCode; the error output is only a call with no reply (timeout, reset), which goes to release as unsure. Do not commit a real token."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "if-review-200-200",
+              "leftValue": "={{ $json.statusCode === 200 }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-review-200",
+      "name": "Review answered 200",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [980, 0],
+      "notes": "True only for HTTP 200 from /review: finish settles it. False (429, 401, 409, 413, 5xx) goes to release, which refunds only 429 busy."
     },
     {
       "parameters": {
@@ -129,7 +168,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ signal_id: $('POST hermes review prepare').item.json.review.signal_id, claim_id: $('POST hermes review prepare').item.json.review.claim_id, raw: $json.raw, run_id: $json.run_id, model: $json.model, usage: $json.usage, error: $json.error, fallback: false }) }}",
+        "jsonBody": "={{ JSON.stringify({ signal_id: $('POST hermes review prepare').item.json.review.signal_id, claim_id: $('POST hermes review prepare').item.json.review.claim_id, raw: $json.body.raw, run_id: $json.body.run_id, model: $json.body.model, usage: $json.body.usage, error: $json.body.error, fallback: false }) }}",
         "options": {
           "timeout": 30000
         }
@@ -195,7 +234,14 @@
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify({ bundle: $('POST hermes review prepare').item.json.review.bundle, ticket: $('POST hermes review finish').item.json.ticket }) }}",
         "options": {
-          "timeout": 120000
+          "timeout": 120000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
         }
       },
       "id": "http-hermes-review-fallback",
@@ -205,7 +251,39 @@
       "position": [1680, 120],
       "retryOnFail": false,
       "onError": "continueErrorOutput",
-      "notes": "The only retry. The ticket from finish names the fallback model. Same 120000 ms timeout as the primary review node. retryOnFail is false, so this node is not itself retried. A non-200 goes to the fallback release node, which refunds the open reservation because no fallback run started. Do not commit a real token."
+      "notes": "The only retry. The ticket from finish names the fallback model. Same 120000 ms timeout and the same neverError and fullResponse as the primary review node. retryOnFail is false, so this node is not itself retried. A non-200 or no reply goes to the fallback release node. Do not commit a real token."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "if-review-fallback-200-200",
+              "leftValue": "={{ $json.statusCode === 200 }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-review-fallback-200",
+      "name": "Fallback answered 200",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1820, 120],
+      "notes": "True only for HTTP 200 from the fallback /review. False goes to the fallback release, which refunds only 429 busy."
     },
     {
       "parameters": {
@@ -226,7 +304,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ signal_id: $('POST hermes review prepare').item.json.review.signal_id, claim_id: $('POST hermes review prepare').item.json.review.claim_id, raw: $json.raw, run_id: $json.run_id, model: $json.model, usage: $json.usage, error: $json.error, fallback: true }) }}",
+        "jsonBody": "={{ JSON.stringify({ signal_id: $('POST hermes review prepare').item.json.review.signal_id, claim_id: $('POST hermes review prepare').item.json.review.claim_id, raw: $json.body.raw, run_id: $json.body.run_id, model: $json.body.model, usage: $json.body.usage, error: $json.body.error, fallback: true }) }}",
         "options": {
           "timeout": 30000
         }
@@ -258,7 +336,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ signal_id: $('POST hermes review prepare').item.json.review.signal_id, claim_id: $('POST hermes review prepare').item.json.review.claim_id, reason: 'not_started' }) }}",
+        "jsonBody": "={{ JSON.stringify({ signal_id: $('POST hermes review prepare').item.json.review.signal_id, claim_id: $('POST hermes review prepare').item.json.review.claim_id, status_code: $json.statusCode || null, error: ($json.body && $json.body.error) || null }) }}",
         "options": {
           "timeout": 30000
         }
@@ -269,7 +347,7 @@
       "typeVersion": 4.2,
       "position": [840, 220],
       "retryOnFail": false,
-      "notes": "Non-200 from the primary /review. reason not_started refunds the reservation and leaves the card unclaimed until REVIEWER_MAX_CLAIM_ATTEMPTS. No owner message."
+      "notes": "Primary /review did not return 200, or returned nothing. Jobs refunds only status_code 429 with error busy (ticket spent, no run started) and leaves the card unclaimed until REVIEWER_MAX_CLAIM_ATTEMPTS. Anything else may have started a run: the reservation is spent and the card is not requeued. No owner message."
     },
     {
       "parameters": {
@@ -290,7 +368,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ signal_id: $('POST hermes review prepare').item.json.review.signal_id, claim_id: $('POST hermes review prepare').item.json.review.claim_id, reason: 'not_started' }) }}",
+        "jsonBody": "={{ JSON.stringify({ signal_id: $('POST hermes review prepare').item.json.review.signal_id, claim_id: $('POST hermes review prepare').item.json.review.claim_id, status_code: $json.statusCode || null, error: ($json.body && $json.body.error) || null }) }}",
         "options": {
           "timeout": 30000
         }
@@ -301,7 +379,7 @@
       "typeVersion": 4.2,
       "position": [1680, 340],
       "retryOnFail": false,
-      "notes": "Non-200 from the fallback /review. Same not_started refund. The primary attempt's settled cost stays."
+      "notes": "Fallback /review did not return 200, or returned nothing. Same rule: only 429 busy refunds the open fallback reservation. The primary attempt's settled cost stays."
     }
   ],
   "connections": {
@@ -319,6 +397,12 @@
     },
     "POST hermes review": {
       "main": [
+        [{ "node": "Review answered 200", "type": "main", "index": 0 }],
+        [{ "node": "POST hermes review release", "type": "main", "index": 0 }]
+      ]
+    },
+    "Review answered 200": {
+      "main": [
         [{ "node": "POST hermes review finish", "type": "main", "index": 0 }],
         [{ "node": "POST hermes review release", "type": "main", "index": 0 }]
       ]
@@ -333,6 +417,12 @@
       ]
     },
     "POST hermes review fallback": {
+      "main": [
+        [{ "node": "Fallback answered 200", "type": "main", "index": 0 }],
+        [{ "node": "POST hermes review release fallback", "type": "main", "index": 0 }]
+      ]
+    },
+    "Fallback answered 200": {
       "main": [
         [{ "node": "POST hermes review finish fallback", "type": "main", "index": 0 }],
         [{ "node": "POST hermes review release fallback", "type": "main", "index": 0 }]

@@ -716,7 +716,7 @@ def test_release_refunds_until_the_attempt_cap(db: Any) -> None:
     assert first is not None
     released = release_unstarted(
         db,
-        {"signal_id": "p1", "claim_id": first["claim_id"], "reason": "not_started"},
+        {"signal_id": "p1", "claim_id": first["claim_id"], "status_code": 429, "error": "busy"},
         now_ms=NOW_MS + 1,
         settings=settings,
     )
@@ -730,7 +730,7 @@ def test_release_refunds_until_the_attempt_cap(db: Any) -> None:
     assert second["claim_id"] != first["claim_id"]
     stopped = release_unstarted(
         db,
-        {"signal_id": "p1", "claim_id": second["claim_id"], "reason": "not_started"},
+        {"signal_id": "p1", "claim_id": second["claim_id"], "status_code": 429, "error": "busy"},
         now_ms=NOW_MS + 3,
         settings=settings,
     )

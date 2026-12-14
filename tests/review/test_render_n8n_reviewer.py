@@ -172,6 +172,11 @@ def test_g5_workflow_relays_prepare_review_finish_once() -> None:
     assert "fallback:" not in str(fallback["parameters"]["jsonBody"])
     assert review["onError"] == "continueErrorOutput"
     assert fallback["onError"] == "continueErrorOutput"
+    for node in (review, fallback):
+        answer = node["parameters"]["options"]["response"]["response"]
+        assert answer == {"fullResponse": True, "neverError": True, "responseFormat": "json"}
+    assert "$json.body.raw" in str(finish["parameters"]["jsonBody"])
+    assert "$json.body.raw" in str(finish_fallback["parameters"]["jsonBody"])
     assert "fallback: false" in str(finish["parameters"]["jsonBody"])
     assert "fallback: true" in str(finish_fallback["parameters"]["jsonBody"])
     assert "bundle:" not in str(finish["parameters"]["jsonBody"])
@@ -183,13 +188,17 @@ def test_g5_workflow_relays_prepare_review_finish_once() -> None:
     assert links[PREPARE]["main"][0][0]["node"] == "Bundle present"
     assert links["Bundle present"]["main"][0][0]["node"] == REVIEW
     assert links["Bundle present"]["main"][1] == []
-    assert links[REVIEW]["main"][0][0]["node"] == FINISH
+    assert links[REVIEW]["main"][0][0]["node"] == "Review answered 200"
     assert links[REVIEW]["main"][1][0]["node"] == "POST hermes review release"
+    assert links["Review answered 200"]["main"][0][0]["node"] == FINISH
+    assert links["Review answered 200"]["main"][1][0]["node"] == "POST hermes review release"
     assert links[FINISH]["main"][0][0]["node"] == RETRY
     assert links[RETRY]["main"][0][0]["node"] == REVIEW_FALLBACK
     assert links[RETRY]["main"][1] == []
-    assert links[REVIEW_FALLBACK]["main"][0][0]["node"] == FINISH_FALLBACK
+    assert links[REVIEW_FALLBACK]["main"][0][0]["node"] == "Fallback answered 200"
     assert links[REVIEW_FALLBACK]["main"][1][0]["node"] == "POST hermes review release fallback"
+    assert links["Fallback answered 200"]["main"][0][0]["node"] == FINISH_FALLBACK
+    assert links["Fallback answered 200"]["main"][1][0]["node"] == "POST hermes review release fallback"
     assert FINISH_FALLBACK not in links
     review_nodes = [
         node["name"]

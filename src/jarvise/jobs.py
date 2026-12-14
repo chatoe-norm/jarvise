@@ -1175,7 +1175,7 @@ def run_hermes_review_prepare() -> tuple[int, dict[str, Any]]:
 
 
 def run_hermes_review_release(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    """Refund a claim when /review did not start a Hermes run."""
+    """/review did not return 200. Only 429 busy refunds; anything else is spent (N1)."""
     from jarvise_review.job import release_unstarted
     from jarvise_review.settings_view import load_reviewer_settings
 

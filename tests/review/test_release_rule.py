@@ -1,0 +1,167 @@
+"""N1: only a definitive not-started reply refunds. Unsure is spent and not requeued."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from tests.review.support import (
+    NOW_MS,
+    ROOT,
+    Sink,
+    cards_by_id,
+    enabled_settings,
+    insert_signal,
+    open_review_db,
+)
+
+from jarvise_review.job import finish_review, prepare_review, release_unstarted
+from jarvise_review.spend import exposure_usd
+
+CARDS = cards_by_id("cards.json")
+WORKFLOW = ROOT / "infra" / "n8n" / "workflows" / "jarvise-hermes-reviewer.json"
+RELEASES = ("POST hermes review release", "POST hermes review release fallback")
+
+UNSURE = (
+    {"reason": "not_started"},
+    {"status_code": None, "error": None},
+    {"status_code": None, "error": "transport"},
+    {"status_code": 500, "error": None},
+    {"status_code": 502, "error": "busy"},
+    {"status_code": 401, "error": "unauthorized"},
+    {"status_code": 401, "error": "ticket"},
+    {"status_code": 409, "error": "ticket_used"},
+    {"status_code": 413, "error": "body_too_large"},
+    {"status_code": 429, "error": "other"},
+    {"status_code": True, "error": "busy"},
+    {"status_code": "429", "error": "busy"},
+)
+
+
+@pytest.fixture
+def db(tmp_path: Path) -> Any:
+    conn = open_review_db(tmp_path / "review.db")
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def _row(conn: Any, signal_id: str) -> Any:
+    return conn.execute("SELECT * FROM hermes_review WHERE signal_id = ?", (signal_id,)).fetchone()
+
+
+def _claim(conn: Any, signal_id: str, settings: Any, sink: Sink) -> dict[str, Any]:
+    insert_signal(conn, signal_id, sent_at_ms=NOW_MS)
+    prepared = prepare_review(
+        conn, now_ms=NOW_MS, settings=settings, cards={signal_id: CARDS["P1"]}, send=sink
+    )
+    assert prepared is not None
+    return prepared
+
+
+@pytest.mark.parametrize("reply", UNSURE)
+def test_n1_unsure_release_is_spent_and_not_requeued(db: Any, reply: dict[str, Any]) -> None:
+    sink = Sink()
+    settings = enabled_settings()
+    prepared = _claim(db, "p1", settings, sink)
+    body = {"signal_id": "p1", "claim_id": prepared["claim_id"], **reply}
+    result = release_unstarted(db, body, now_ms=NOW_MS + 1, settings=settings)
+    assert result["refunded"] is False
+    assert result["spent"] is True
+    assert result["retry"] is False
+    row = _row(db, "p1")
+    assert row["status"] == "finished"
+    assert row["verdict"] == "cannot_assess"
+    assert row["cost_usd"] == 1.0
+    assert row["reserved_usd"] == 0
+    assert exposure_usd(db, NOW_MS + 1) == 1.0
+    again = prepare_review(db, now_ms=NOW_MS + 2, settings=settings, cards={"p1": CARDS["P1"]}, send=sink)
+    assert again is None
+    assert sink.texts == []
+    # A second release of the same claim changes nothing.
+    assert release_unstarted(db, body, now_ms=NOW_MS + 3, settings=settings)["duplicate"] is True
+    assert _row(db, "p1")["cost_usd"] == 1.0
+
+
+def test_n1_busy_429_refunds_and_requeues(db: Any) -> None:
+    sink = Sink()
+    settings = enabled_settings()
+    prepared = _claim(db, "p1", settings, sink)
+    body = {"signal_id": "p1", "claim_id": prepared["claim_id"], "status_code": 429, "error": "busy"}
+    result = release_unstarted(db, body, now_ms=NOW_MS + 1, settings=settings)
+    assert result["refunded"] is True
+    assert result["retry"] is True
+    assert _row(db, "p1")["status"] == "unclaimed"
+    assert exposure_usd(db, NOW_MS + 1) == 0
+
+
+def test_n1_unsure_fallback_release_spends_both_attempts(db: Any) -> None:
+    sink = Sink()
+    settings = enabled_settings()
+    prepared = _claim(db, "p1", settings, sink)
+    armed = finish_review(
+        db,
+        {
+            "signal_id": "p1",
+            "claim_id": prepared["claim_id"],
+            "error": "timeout",
+            "usage": {"cost_usd": 0.3},
+            "fallback": False,
+        },
+        now_ms=NOW_MS + 1,
+        settings=settings,
+        send=sink,
+    )
+    assert armed["retry_with"] == "gpt-6.1-sol"
+    result = release_unstarted(
+        db,
+        {"signal_id": "p1", "claim_id": prepared["claim_id"], "status_code": None, "error": None},
+        now_ms=NOW_MS + 2,
+        settings=settings,
+    )
+    assert result["spent"] is True
+    row = _row(db, "p1")
+    assert row["status"] == "finished"
+    assert row["cost_usd"] == 1.3
+    assert row["reserved_usd"] == 0
+    assert sink.reviews == []
+
+
+def _nodes() -> dict[str, dict[str, Any]]:
+    workflow = json.loads(WORKFLOW.read_text(encoding="utf-8"))
+    return {str(node["name"]): node for node in workflow["nodes"]}
+
+
+def test_n1_workflow_sends_status_and_error_and_never_claims_not_started() -> None:
+    raw = WORKFLOW.read_text(encoding="utf-8")
+    assert "not_started" not in raw
+    nodes = _nodes()
+    for name in RELEASES:
+        body = str(nodes[name]["parameters"]["jsonBody"])
+        assert "status_code: $json.statusCode || null" in body
+        assert "error: ($json.body && $json.body.error) || null" in body
+        assert "reason" not in body
+    for name in ("Review answered 200", "Fallback answered 200"):
+        condition = nodes[name]["parameters"]["conditions"]["conditions"][0]
+        assert condition["leftValue"] == "={{ $json.statusCode === 200 }}"
+
+
+def test_n1_workflow_routes_no_reply_and_non_200_to_release() -> None:
+    workflow = json.loads(WORKFLOW.read_text(encoding="utf-8"))
+    links = workflow["connections"]
+    for review, gate, finish, release in (
+        ("POST hermes review", "Review answered 200", "POST hermes review finish", RELEASES[0]),
+        (
+            "POST hermes review fallback",
+            "Fallback answered 200",
+            "POST hermes review finish fallback",
+            RELEASES[1],
+        ),
+    ):
+        assert [hop["node"] for hop in links[review]["main"][0]] == [gate]
+        assert [hop["node"] for hop in links[review]["main"][1]] == [release]
+        assert [hop["node"] for hop in links[gate]["main"][0]] == [finish]
+        assert [hop["node"] for hop in links[gate]["main"][1]] == [release]

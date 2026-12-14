@@ -412,6 +412,21 @@ def _send_overrun(conn: sqlite3.Connection, signal_id: str, text: str, send: Sen
     return None
 
 
+# N1: the only /review reply that proves no Hermes run started and none can
+# start later. hermes-ingest spends the ticket before it takes the slot, so a
+# 429 busy leaves nothing that can run. Every other failure, including an n8n
+# timeout or reset with no reply, may have started a run.
+_NOT_STARTED = frozenset({(429, "busy")})
+
+
+def _not_started(body: Mapping[str, Any]) -> bool:
+    status = body.get("status_code")
+    error = body.get("error")
+    if isinstance(status, bool) or not isinstance(status, int) or not isinstance(error, str):
+        return False
+    return (status, error) in _NOT_STARTED
+
+
 def release_unstarted(
     conn: sqlite3.Connection,
     body: Mapping[str, Any] | None,
@@ -419,10 +434,14 @@ def release_unstarted(
     now_ms: int,
     settings: TraderSettings,
 ) -> dict[str, Any]:
-    """Refund the open reservation when the caller knows no Hermes run started.
+    """Called when /review did not return 200. Refund only a definitive not-started.
 
-    ``claim_attempts`` still counts. At the cap the row is terminal ``released``.
-    Below the cap it returns to ``unclaimed`` so a later prepare can claim it.
+    N1: ``status_code`` 429 with ``error`` busy refunds the open reservation.
+    ``claim_attempts`` still counts: at the cap the row is terminal
+    ``released``, below it the row returns to ``unclaimed``. Anything else
+    (no reply, 5xx, 401, 409, a missing or odd field) is unsure: the
+    reservation is spent, the row is finished ``cannot_assess``, and the card
+    is not requeued. No owner message either way.
     """
     if not isinstance(body, Mapping):
         return _rejected("bad_body")
@@ -430,8 +449,6 @@ def release_unstarted(
     claim_id = body.get("claim_id")
     if not isinstance(signal_id, str) or signal_id == "" or not isinstance(claim_id, str) or claim_id == "":
         return _rejected("unknown_claim")
-    if body.get("reason") != "not_started":
-        return _rejected("reason")
     with transaction(conn):
         row = conn.execute(
             "SELECT * FROM hermes_review WHERE signal_id = ?",
@@ -446,6 +463,20 @@ def release_unstarted(
                 "sent": False,
                 "retry_with": None,
                 "released": False,
+            }
+        if not _not_started(body):
+            reserved = round(max(float(row["reserved_usd"]), 0.0), 6)
+            _keep_reservation(conn, signal_id, now_ms, reserved)
+            return {
+                "ok": True,
+                "released": False,
+                "refunded": False,
+                "spent": True,
+                "sent": False,
+                "retry_with": None,
+                "retry": False,
+                "status": "finished",
+                "cost_usd": round(float(row["cost_usd"]) + reserved, 6),
             }
         attempts = int(row["claim_attempts"])
         cap = review_int(settings, "REVIEWER_MAX_CLAIM_ATTEMPTS")
