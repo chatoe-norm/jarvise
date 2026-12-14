@@ -191,3 +191,18 @@ def test_jobs_compose_forwards_reviewer_catalog_env() -> None:
             assert jobs.get(spec.env) == f"${{{spec.env}:-}}", spec.env
     assert "JARVISE_HERMES_REVIEW_API_KEY" not in hermes
     assert "JARVISE_HERMES_REVIEW_API_KEY" not in jobs
+
+
+def test_n3_runbook_names_the_key_credit_limit_as_the_in_run_backstop() -> None:
+    text = (ROOT / "docs" / "ops" / "hermes-reviewer.md").read_text(encoding="utf-8")
+    assert "no supported per-profile output cap" in text
+    assert "dedicated reviewer OpenRouter key with a credit limit" in text
+    assert "## Schema 56 → 57" in text
+    assert "Backup first." in text
+    assert "PRAGMA user_version = 56" in text
+
+
+def test_n1_runbook_promises_no_relayed_refund() -> None:
+    text = (ROOT / "docs" / "ops" / "hermes-reviewer.md").read_text(encoding="utf-8")
+    assert "unless release was called with" not in text
+    assert "only a signed \u0060429 busy\u0060 receipt for the open attempt refunds" in text
