@@ -130,7 +130,9 @@ def load_review_settings(env: Mapping[str, str] | None = None) -> ReviewSettings
         max_body_bytes=_int(
             source, "REVIEWER_MAX_BODY_BYTES", DEFAULT_REVIEW_MAX_BODY_BYTES, 1024, 5_000_000
         ),
-        max_concurrency=_int(source, "REVIEWER_MAX_CONCURRENCY", DEFAULT_REVIEW_MAX_CONCURRENCY, 1, 32),
+        # Item 3: pinned to 1. The OpenRouter key delta is one run's cost only
+        # when runs do not overlap; any other value falls back to the default 1.
+        max_concurrency=_int(source, "REVIEWER_MAX_CONCURRENCY", DEFAULT_REVIEW_MAX_CONCURRENCY, 1, 1),
         api_key_min_chars=_int(
             source, "REVIEWER_API_KEY_MIN_CHARS", DEFAULT_REVIEW_API_KEY_MIN_CHARS, 8, 256
         ),

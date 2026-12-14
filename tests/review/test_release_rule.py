@@ -139,7 +139,7 @@ def test_n1_unsure_fallback_release_spends_both_attempts(db: Any) -> None:
                 "claim_id": prepared["claim_id"],
                 "error": "incomplete_run",
                 "terminal": True,
-                "usage": {"cost_usd": 0.3},
+                "usage": {"cost_usd": 0.3, "input_tokens": 10, "output_tokens": 10},
                 "fallback": False,
             }
         ),
@@ -222,7 +222,7 @@ def test_n1_busy_fallback_ends_the_card_and_keeps_the_primary_cost(db: Any) -> N
                 "claim_id": prepared["claim_id"],
                 "error": "incomplete_run",
                 "terminal": True,
-                "usage": {"cost_usd": 0.3},
+                "usage": {"cost_usd": 0.3, "input_tokens": 10, "output_tokens": 10},
             }
         ),
         now_ms=NOW_MS + 1,

@@ -273,10 +273,16 @@ def test_lag_poll_waits_for_the_usage_to_move(db: sqlite3.Connection) -> None:
     assert sleeps == [key_usage.POLL_INTERVAL_S] * 3
 
 
-def test_a_run_with_no_tokens_is_not_read_and_keeps_the_old_rule(db: sqlite3.Connection) -> None:
+def test_item3_a_run_with_no_tokens_is_read_and_books_at_least_the_reservation(db: sqlite3.Connection) -> None:
     _done, row, later = _run(db, DOCS_USAGE, DOCS_USAGE + 0.4, {}, cost_usd=0.2)
-    assert later.calls == 0
-    assert row["cost_usd"] == 0.2
+    assert later.calls >= 1
+    assert row["cost_usd"] == 1.0
+
+
+def test_item3_a_no_token_delta_past_the_reservation_is_booked(db: sqlite3.Connection) -> None:
+    _done, row, later = _run(db, DOCS_USAGE, DOCS_USAGE + 1.6, {}, cost_usd=None)
+    assert later.calls >= 1
+    assert row["cost_usd"] == 1.6
 
 
 def test_a_caller_cannot_supply_its_own_delta(db: sqlite3.Connection) -> None:
@@ -392,7 +398,11 @@ def test_observe_run_status_for_each_outcome() -> None:
 
     assert observe_run(1.0, None, 10) == {STATUS_FIELD: "no_key"}
     assert observe_run(None, _Reader(2.0), 10) == {STATUS_FIELD: "no_before"}
-    assert observe_run(1.0, _Reader(2.0), 0) == {}
+    assert observe_run(1.0, _Reader(2.0), 0, sleep=never) == {
+        STATUS_FIELD: "no_tokens",
+        key_usage.DELTA_FIELD: 1.0,
+        key_usage.AFTER_FIELD: 2.0,
+    }
     assert observe_run(1.0, _Reader(None), 10, sleep=never)[STATUS_FIELD] == "read_failed"
     assert observe_run(1.0, _Reader(0.5), 10, sleep=never)[STATUS_FIELD] == "negative"
     moved = observe_run(1.0, _Reader(1.25), 10, sleep=never)
@@ -423,3 +433,10 @@ def test_compose_gives_jobs_the_key_name_with_an_empty_default() -> None:
     assert line in jobs
     example = (root / ".env.example").read_text(encoding="utf-8")
     assert "JARVISE_REVIEWER_OPENROUTER_KEY=\n" in example
+
+
+def test_item3_concurrency_is_pinned_to_one() -> None:
+    from jarvise_intel.review_settings import load_review_settings
+
+    for raw in ("1", "2", "32", "0", ""):
+        assert load_review_settings({"REVIEWER_MAX_CONCURRENCY": raw}).max_concurrency == 1

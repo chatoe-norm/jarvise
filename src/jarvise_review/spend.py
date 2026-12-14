@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from jarvise_intel.review_usage import token_counts
-from jarvise_review.key_usage import DELTA_FIELD, STATUS_FIELD, STATUS_OK
+from jarvise_review.key_usage import DELTA_FIELD, STATUS_FIELD, STATUS_NO_TOKENS, STATUS_OK
 from jarvise_review.message import send_owner_message
 from jarvise_review.settings_view import review_float
 from jarvise_trader.settings import TraderSettings
@@ -200,8 +200,13 @@ def reported_cost_usd(body: Mapping[str, Any]) -> float | None:
 
 
 def key_delta_usd(usage: object) -> float | None:
-    """The OpenRouter key-usage delta, only when finish marked it trusted."""
-    if not isinstance(usage, Mapping) or usage.get(STATUS_FIELD) != STATUS_OK:
+    """The OpenRouter key-usage delta jobs measured.
+
+    Trusted (ok), or measured for a run with no tokens (no_tokens), where it
+    joins the full reservation in the maximum. Callers' own fields are dropped
+    before finish adds these.
+    """
+    if not isinstance(usage, Mapping) or usage.get(STATUS_FIELD) not in (STATUS_OK, STATUS_NO_TOKENS):
         return None
     number = _finite(usage.get(DELTA_FIELD))
     return number if number is not None and number > 0 else None

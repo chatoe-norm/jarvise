@@ -28,6 +28,7 @@ STATUS_FIELD = "openrouter_key_status"
 DELTA_FIELD = "openrouter_key_delta_usd"
 AFTER_FIELD = "openrouter_key_usage_after_usd"
 STATUS_OK = "ok"
+STATUS_NO_TOKENS = "no_tokens"
 # One request, and the whole wait for OpenRouter's usage to update. The n8n
 # finish node allows 30 s and Telegram can use 15 s of it.
 REQUEST_TIMEOUT_S = 3.0
@@ -118,17 +119,17 @@ def observe_run(
 ) -> dict[str, Any]:
     """Fields for the finish body's ``usage``: status, and the delta when trusted.
 
-    With tokens, poll the after-read until the key's usage changes or the
-    deadline passes, because OpenRouter's usage can trail the run. A run with
-    no tokens is not read: an empty dict leaves settle_cost on its other
-    sources, and on the full reservation when it has none.
+    Poll the after-read until the key's usage changes or the deadline
+    passes, because OpenRouter's usage can trail the run. Item 3: a run with
+    no reported tokens is read too (unknown_run, a transport error, a lost
+    poll can still have spent). Its movement cannot be tied to this run, so
+    it is marked no_tokens: settle_cost books the larger of the delta and the
+    full reservation.
     """
     if read is None:
         return {STATUS_FIELD: "no_key"}
     if before is None:
         return {STATUS_FIELD: "no_before"}
-    if tokens <= 0:
-        return {}
     deadline = monotonic() + deadline_s
     while True:
         remaining = deadline - monotonic()
@@ -143,4 +144,7 @@ def observe_run(
         return {STATUS_FIELD: "negative", **seen}
     if after == before:
         return {STATUS_FIELD: "no_movement", **seen}
-    return {STATUS_FIELD: STATUS_OK, DELTA_FIELD: _micro_up(after - before), **seen}
+    delta = {DELTA_FIELD: _micro_up(after - before), **seen}
+    if tokens <= 0:
+        return {STATUS_FIELD: STATUS_NO_TOKENS, **delta}
+    return {STATUS_FIELD: STATUS_OK, **delta}
