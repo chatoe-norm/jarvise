@@ -113,7 +113,6 @@ if [[ -z "$deploy_sha" ]]; then
   echo "::notice::deploy skipped; main moved past the tested commit, the newer CI run deploys"
   exit 0
 fi
-previous_sha="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 git checkout -f -B main "$deploy_sha"
 echo "deploying $deploy_sha"
 
@@ -211,4 +210,4 @@ for svc in jobs web; do
   [[ -n "$cid" ]] && docker inspect --format "  $svc {{.Image}} {{.Config.User}}" "$cid" || true
 done
 
-DEPLOY_PREVIOUS_SHA="$previous_sha" bash infra/deploy/hermes-redeploy.sh "${deploy_sha}" "${deploy_start_epoch}"
+bash infra/deploy/hermes-redeploy.sh "${deploy_sha}" "${deploy_start_epoch}"
