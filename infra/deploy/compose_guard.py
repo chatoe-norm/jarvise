@@ -1,51 +1,67 @@
 #!/usr/bin/env python3
-"""Compose-derived deploy guards (stdlib only; never prints values).
+"""Compose-derived deploy inputs and the live-flag guard (stdlib only; never prints values).
 
-  compose_guard.py live-flags       refused live flag NAMES for jobs/web, one per line
-  compose_guard.py paper-services   services that have no profile (the paper stack)
-  compose_guard.py extra-hash [--profile P] SERVICE...
-                                    "SERVICE HASH" over the networks and named
-                                    volumes the service references
+  compose_guard.py freeze --out F [--profile P]...
+      Resolve the effective configuration ONCE ('docker compose config --format
+      json' with the deploy's own args: project jarvise, --env-file .env, the two
+      repo compose files) into F (mode 0600), and prove it round-trips: the same
+      config read back through frozen_args(F) must be identical (so '$' escaping
+      and absolute paths survive). Guard, build and every 'up' then use F, so an
+      edit to .env or the compose files after the guard cannot slip in.
+  compose_guard.py live-flags [--config-file F] [--baseline-file B]
+      Refused live-flag NAMES for jobs/web, one per line (exit 0 even when some
+      are refused; exit 2 when anything could not be read).
+  compose_guard.py baseline --out B
+      The running JARVISE_ASSIST_EXECUTE mode of jobs/web (mode words only).
+  compose_guard.py paper-services [--config-file F]
+      Services without a profile (the paper stack).
+  compose_guard.py image --config-file F SERVICE
+      services.SERVICE.image (never a dependency's image).
+  compose_guard.py mkrun [--root DIR]
+      A private run directory (DIR must be 0700, owned by this user, not a symlink).
 
-Each reads the effective configuration from "docker compose config --format
-json" (project jarvise, the two repo compose files, .env), run here, or from
---config-file for tests. live-flags also reads the environment of the existing
-jobs/web containers (docker inspect) for the ASSIST_EXECUTE comparison. Exit 0
-success, 2 when the configuration or a container could not be read (fail
-closed). Values are never printed: only flag and service names.
+Guard option 1 (owner, 2026-12-14): JARVISE_LIVE_TRADING, JARVISE_ASSIST_REDUCE
+and JARVISE_ASSIST_CANCEL_OWNER must be off; JARVISE_QUICK_EXECUTE off or dryrun;
+JARVISE_ASSIST_EXECUTE must equal the mode the ONE running non-one-off container
+of that service has (captured before the writers are stopped): any change is
+refused, live->off included (owner ruling Q1, 2026-12-14 22:27 ICT); with no
+such container (none, only exited/one-off, or several) only off is allowed; an
+unrecognised running mode is refused. "Off" is empty/0/off/false/no; an absent
+variable is off.
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import subprocess
+import os
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from deploy_containers import DeployError, Runner, ps_rows, run_cmd  # noqa: E402
+
 COMPOSE = [
-    "docker", "compose", "--project-name", "jarvise",
+    "docker", "compose", "--project-name", "jarvise", "--env-file", ".env",
     "-f", "docker-compose.yml", "-f", "docker-compose.prod.yml",
 ]  # fmt: skip
 WRITERS = ("jobs", "web")
+RUN_ROOT = "/var/lib/jarvise/deploy"
 
 OFF = frozenset({"", "0", "off", "false", "no"})
-# Policy per flag: the values allowed in the effective jobs/web environment.
-POLICY: dict[str, frozenset[str]] = {
+STRICT: dict[str, frozenset[str]] = {
     "JARVISE_LIVE_TRADING": OFF,
     "JARVISE_QUICK_EXECUTE": OFF | {"dryrun"},
     "JARVISE_ASSIST_REDUCE": OFF,
     "JARVISE_ASSIST_CANCEL_OWNER": OFF,
 }
-# JARVISE_ASSIST_EXECUTE, owner decision 2026-12-14 ("ok guard", option 1):
-#   "keep_running": off is always allowed, and so is the value the running
-#                   container already has (including live); any other value in
-#                   the effective config is refused.
-#   "refuse_live":  only off/empty/dryrun is allowed, so live is refused.
-# Switching the policy is this one constant.
 ASSIST_EXECUTE = "JARVISE_ASSIST_EXECUTE"
-ASSIST_EXECUTE_POLICY = "keep_running"
+ASSIST_MODES = frozenset({"off", "dryrun", "live"})  # the modes the app recognises
+
+Baseline = dict[str, "str | None"]  # service -> running mode, None when there is no baseline
 
 
 class GuardError(Exception):
@@ -59,6 +75,11 @@ def norm(value: object) -> str:
     return text.lower()
 
 
+def mode(value: object) -> str:
+    v = norm(value)
+    return "off" if v in OFF else v
+
+
 def effective_env(service: dict) -> dict[str, str]:
     env = service.get("environment") or {}
     if isinstance(env, list):
@@ -70,41 +91,64 @@ def effective_env(service: dict) -> dict[str, str]:
     return {str(k): ("" if v is None else str(v)) for k, v in env.items()}
 
 
-def container_env(items: object) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for item in items or []:
-        key, _, value = str(item).partition("=")
-        out[key] = value
-    return out
-
-
-def refused_flags(config: dict, running: dict[str, dict[str, str]]) -> list[str]:
+def refused_flags(config: dict, baseline: Baseline) -> list[str]:
     services = config.get("services") or {}
-    refused: list[str] = []
+    refused: set[str] = set()
     for svc in WRITERS:
         if svc not in services:
             raise GuardError(f"service {svc} is missing from the compose config")
-        env = effective_env(services[svc])
-        for name, allowed in POLICY.items():
-            if name in env and norm(env[name]) not in allowed:
-                refused.append(name)
-        if ASSIST_EXECUTE in env:
-            value = norm(env[ASSIST_EXECUTE])
-            base = norm(running.get(svc, {}).get(ASSIST_EXECUTE, ""))
-            if ASSIST_EXECUTE_POLICY == "keep_running":
-                ok = value in OFF or value == base
-            else:
-                ok = value in OFF or value == "dryrun"
-            if not ok:
-                refused.append(ASSIST_EXECUTE)
-    return sorted(set(refused))
+        env = effective_env(services[svc] or {})
+        for name, allowed in STRICT.items():
+            if norm(env.get(name, "")) not in allowed:
+                refused.add(name)
+        want = mode(env.get(ASSIST_EXECUTE, ""))
+        base = baseline.get(svc)
+        ok = want == "off" if base is None else (base in ASSIST_MODES and want == base)
+        if not ok:
+            refused.add(ASSIST_EXECUTE)
+    return sorted(refused)
+
+
+def capture_baseline(runner: Runner = run_cmd) -> Baseline:
+    """Mode of the one running non-one-off container per writer. Read errors raise."""
+    try:
+        rows = ps_rows(runner)
+    except DeployError as exc:
+        raise GuardError(str(exc)) from exc
+    out: Baseline = {}
+    for svc in WRITERS:
+        ids = [r.id for r in rows if r.service == svc and r.state == "running" and not r.oneoff]
+        if len(ids) != 1:
+            out[svc] = None
+            continue
+        done = runner(["docker", "inspect", "--format", "{{json .Config.Env}}", ids[0]], 60)
+        if done.returncode != 0:
+            raise GuardError(f"docker inspect failed for {svc}")
+        try:
+            items = json.loads(done.stdout)
+        except ValueError as exc:
+            raise GuardError("container inspect is not JSON") from exc
+        env = dict(str(i).partition("=")[::2] for i in items or [])
+        out[svc] = mode(env.get(ASSIST_EXECUTE, ""))
+    return out
 
 
 def paper_services(config: dict) -> list[str]:
     return [n for n, s in (config.get("services") or {}).items() if not (s or {}).get("profiles")]
 
 
+def service_image(config: dict, service: str) -> str:
+    svc = (config.get("services") or {}).get(service)
+    image = svc.get("image") if isinstance(svc, dict) else None
+    if not isinstance(image, str) or not image.strip():
+        raise GuardError(f"service {service} has no image in the compose config")
+    return image.strip()
+
+
 def extra_hash(config: dict, service: str) -> str:
+    """Hash of the networks and named volumes SERVICE references (hermes-redeploy.sh state)."""
+    import hashlib
+
     svc = (config.get("services") or {}).get(service) or {}
     nets = svc.get("networks")
     names = sorted(nets if isinstance(nets, (list, dict)) else []) or ["default"]
@@ -117,75 +161,128 @@ def extra_hash(config: dict, service: str) -> str:
             if isinstance(v, dict) and v.get("type") == "volume" and v.get("source")
         }
     )
-    doc = {
-        "networks": {n: top_nets.get(n) for n in names},
-        "volumes": {v: top_vols.get(v) for v in vols},
-    }
+    doc = {"networks": {n: top_nets.get(n) for n in names}, "volumes": {v: top_vols.get(v) for v in vols}}
     return hashlib.sha256(json.dumps(doc, sort_keys=True, default=str).encode()).hexdigest()[:32]
 
 
-def run(cmd: list[str]) -> str:
-    try:
-        done = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise GuardError(f"{cmd[0]} {cmd[1]} could not run ({type(exc).__name__})") from exc
-    if done.returncode != 0:
-        raise GuardError(f"{' '.join(cmd[:3])} failed")
-    return done.stdout
-
-
-def load_config(args: argparse.Namespace, profiles: list[str]) -> dict:
-    if args.config_file:
-        text = Path(args.config_file).read_text(encoding="utf-8")
-    else:
-        cmd = list(COMPOSE)
-        for p in profiles:
-            cmd += ["--profile", p]
-        text = run(cmd + ["config", "--format", "json"])
+def _parse(text: str) -> dict:
     try:
         data = json.loads(text)
     except ValueError as exc:
         raise GuardError("compose config is not JSON") from exc
-    if not isinstance(data, dict):
-        raise GuardError("compose config is not an object")
+    if not isinstance(data, dict) or not isinstance(data.get("services"), dict):
+        raise GuardError("compose config has no services")
     return data
 
 
-def running_env(args: argparse.Namespace) -> dict[str, dict[str, str]]:
-    if args.running_file:
-        raw = json.loads(Path(args.running_file).read_text(encoding="utf-8"))
-        return {k: container_env(v) for k, v in raw.items()}
-    out: dict[str, dict[str, str]] = {}
-    for svc in WRITERS:
-        ids = run(COMPOSE + ["ps", "-a", "-q", svc]).split()
-        if not ids:
-            continue
-        text = run(["docker", "inspect", "--format", "{{json .Config.Env}}", ids[0]])
-        out[svc] = container_env(json.loads(text))
-    return out
+def _config(cmd: list[str], runner: Runner) -> dict:
+    done = runner([*cmd, "config", "--format", "json"], 120)
+    if done.returncode != 0:
+        raise GuardError("docker compose config failed")
+    return _parse(done.stdout)
+
+
+def frozen_args(path: str | Path, profiles: list[str] = (), project_dir: str | None = None) -> list[str]:
+    """Compose args that read only the frozen file (no .env, no repo compose files)."""
+    path = Path(path)
+    args = [
+        "docker", "compose", "--project-name", "jarvise",
+        "--project-directory", project_dir or os.getcwd(),
+        "--env-file", str(path.parent / "empty.env"), "-f", str(path),
+    ]  # fmt: skip
+    for p in profiles:
+        args += ["--profile", p]
+    return args
+
+
+def live_config(profiles: list[str] = (), runner: Runner = run_cmd) -> dict:
+    cmd = list(COMPOSE)
+    for p in profiles:
+        cmd += ["--profile", p]
+    return _config(cmd, runner)
+
+
+def freeze(out: str | Path, profiles: list[str] = (), runner: Runner = run_cmd) -> dict:
+    out = Path(out)
+    data = live_config(profiles, runner)
+    (out.parent / "empty.env").touch(mode=0o600, exist_ok=True)
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, sort_keys=True)
+    if _config(frozen_args(out, profiles), runner) != data:
+        raise GuardError("the frozen compose config does not round-trip; refusing to deploy from it")
+    return data
+
+
+def load_frozen(path: str | Path) -> dict:
+    try:
+        return _parse(Path(path).read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise GuardError("the frozen compose config cannot be read") from exc
+
+
+def private_dir(path: str | Path) -> Path:
+    """Create PATH 0700 if absent; refuse a symlink, another owner, or group/other access."""
+    path = Path(path)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        raise GuardError(f"{path} must be a 0700 directory owned by the deploy user")
+    return path
+
+
+def mkrun(root: str | Path = RUN_ROOT) -> Path:
+    return Path(tempfile.mkdtemp(prefix="run.", dir=private_dir(root)))
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("live-flags", "paper-services", "extra-hash"))
+    parser.add_argument(
+        "command",
+        choices=("freeze", "live-flags", "baseline", "paper-services", "image", "mkrun", "extra-hash"),
+    )
     parser.add_argument("services", nargs="*")
     parser.add_argument("--config-file", default="")
-    parser.add_argument("--running-file", default="")
+    parser.add_argument("--baseline-file", default="")
+    parser.add_argument("--out", default="")
+    parser.add_argument("--root", default=RUN_ROOT)
     parser.add_argument("--profile", action="append", default=[])
     args = parser.parse_args(argv)
+
+    def config() -> dict:
+        return load_frozen(args.config_file) if args.config_file else live_config(args.profile)
+
     try:
-        config = load_config(args, args.profile)
-        if args.command == "live-flags":
-            for name in refused_flags(config, running_env(args)):
+        if args.command == "freeze":
+            if not args.out:
+                raise GuardError("freeze needs --out")
+            freeze(args.out, args.profile)
+        elif args.command == "live-flags":
+            if args.baseline_file:
+                base = json.loads(Path(args.baseline_file).read_text(encoding="utf-8"))
+            else:
+                base = capture_baseline()
+            for name in refused_flags(config(), base):
                 print(name)
+        elif args.command == "baseline":
+            base = capture_baseline()
+            fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(base, fh)
         elif args.command == "paper-services":
-            for name in paper_services(config):
+            for name in paper_services(config()):
                 print(name)
-        else:
+        elif args.command == "image":
+            if len(args.services) != 1:
+                raise GuardError("image takes exactly one service")
+            print(service_image(config(), args.services[0]))
+        elif args.command == "extra-hash":
             for svc in args.services:
-                print(svc, extra_hash(config, svc))
-    except GuardError as exc:
-        print(f"compose_guard: {exc}", file=sys.stderr)
+                print(svc, extra_hash(config(), svc))
+        else:
+            print(mkrun(args.root))
+    except (GuardError, OSError, ValueError) as exc:
+        print(f"compose_guard: {exc if isinstance(exc, GuardError) else type(exc).__name__}", file=sys.stderr)
         return 2
     return 0
 

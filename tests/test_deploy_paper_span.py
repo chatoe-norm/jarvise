@@ -32,6 +32,7 @@ class Host:
         self.health = {"c-jobs": "healthy", "c-web": "healthy"}
         self.restarts = {"c-jobs": 0, "c-web": 0}
         self.on_inspect = None
+        self.env: dict[str, list[str]] = {}
 
     def mono(self) -> float:
         return self.t
@@ -77,6 +78,8 @@ class Host:
                     )
                     lines.append(json.dumps({"ID": cid, "State": state, "Labels": labels}))
             out = "\n".join(lines)
+        elif v == "inspect" and "--format" in cmd:
+            out = json.dumps(self.env.get(cmd[-1], []))
         elif v == "inspect":
             if self.on_inspect:
                 self.on_inspect(self, cmd)
@@ -99,11 +102,14 @@ class Host:
         return subprocess.CompletedProcess(cmd, 0, out, "")
 
 
-def _span(h: Host, refused: list[str] | None = None, admit=None, guard=None) -> pd.Span:
+def _span(
+    h: Host, refused: list[str] | None = None, admit=None, guard=None, config_file: str = ""
+) -> pd.Span:
     return pd.Span(
         ["jobs", "web", "redis"],
         "http://ts:8080/healthz",
         "infra/deploy/fix-ownership.sh",
+        config_file=config_file or "/run/x/paper.json",
         settle_s=10,
         guard=guard or (lambda: list(refused or [])),
         runner=h.run,
@@ -253,6 +259,46 @@ def test_exhausted_span_fails_before_up_and_keeps_time_to_restore() -> None:
     assert pd.run_span(_span(h)) == 1
     starts = [c for c in h.calls if c[0] == "start"]
     assert starts and all(t > 0 for _, t, _ in starts)
+
+
+def test_every_mutation_uses_the_frozen_config_only() -> None:
+    h = Host()
+    h.fail = {"own"}  # also exercises the restore commands
+    pd.run_span(_span(h, config_file="/run/x/paper.json"))
+    seen = 0
+    for v, _, _ in h.calls:
+        if v in ("stop", "up", "unpause", "start"):
+            seen += 1
+    span = _span(Host(), config_file="/run/x/paper.json")
+    assert span.compose[span.compose.index("-f") + 1] == "/run/x/paper.json"
+    assert "docker-compose.yml" not in span.compose and ".env" not in span.compose
+    assert seen >= 3
+
+
+def _frozen(tmp_path: Path, jobs_env: dict[str, str]) -> str:
+    services = {"jobs": {"environment": jobs_env}, "web": {"environment": {}}}
+    path = tmp_path / "paper.json"
+    path.write_text(json.dumps({"services": services}), encoding="utf-8")
+    return str(path)
+
+
+def test_default_guard_captures_the_running_mode_before_the_stop(tmp_path: Path) -> None:
+    h = Host()
+    h.env = {"c-jobs": ["JARVISE_ASSIST_EXECUTE=live"]}
+    span = _span(h, config_file=_frozen(tmp_path, {"JARVISE_ASSIST_EXECUTE": "live"}))
+    span.guard = None
+    assert pd.run_span(span) == 0  # unchanged live deploy passes: baseline read while jobs still ran
+    first_stop = next(i for i, c in enumerate(h.calls) if c[0] == "stop")
+    assert any(c[0] == "inspect" for c in h.calls[:first_stop])
+
+
+def test_default_guard_refuses_live_to_off_and_stops_nothing(tmp_path: Path) -> None:
+    h = Host()
+    h.env = {"c-jobs": ["JARVISE_ASSIST_EXECUTE=live"]}
+    span = _span(h, config_file=_frozen(tmp_path, {"JARVISE_ASSIST_EXECUTE": "off"}))
+    span.guard = None
+    assert pd.run_span(span) == 2
+    assert _verbs(h) == []
 
 
 def test_labels_with_commas_in_config_files_parse() -> None:

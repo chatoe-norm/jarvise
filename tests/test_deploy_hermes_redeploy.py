@@ -1116,10 +1116,6 @@ def test_vps_deploy_orders_the_window_and_the_hermes_recreate() -> None:
     assert 'git checkout -f -B main "$deploy_sha"' in text
     assert "# >>> retire-openclaw" in text and "# <<< retire-openclaw" in text
     assert "retire_openclaw_service()" in text
-    assert (
-        "COMPOSE=(docker compose --project-name jarvise --env-file .env -f docker-compose.yml -f docker-compose.prod.yml)"
-        in text
-    )
     assert "--profile" not in text
     workflow = WORKFLOW.read_text(encoding="utf-8")
     assert "--profile" not in workflow

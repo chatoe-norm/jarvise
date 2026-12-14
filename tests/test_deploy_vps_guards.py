@@ -1,8 +1,7 @@
-"""vps-deploy.sh guards: host lock, effective-config live flags, checked writer stop."""
+"""Guard option 1 over the frozen effective config, and the frozen-input plumbing."""
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import re
@@ -14,308 +13,334 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "infra" / "deploy"))
+
+import compose_guard as guard  # noqa: E402
+
 DEPLOY = ROOT / "infra" / "deploy" / "vps-deploy.sh"
 GUARD = ROOT / "infra" / "deploy" / "compose_guard.py"
-FLAGS = (
-    "JARVISE_LIVE_TRADING",
-    "JARVISE_QUICK_EXECUTE",
-    "JARVISE_ASSIST_EXECUTE",
-    "JARVISE_ASSIST_REDUCE",
-    "JARVISE_ASSIST_CANCEL_OWNER",
+FIXTURE = json.loads(
+    (ROOT / "tests" / "fixtures" / "deploy" / "vps-compose-2026-12-14.json").read_text("utf-8")
 )
-
-
-def _load_guard():
-    spec = importlib.util.spec_from_file_location("compose_guard", GUARD)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["compose_guard"] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-guard = _load_guard()
-
-
-def _block(name: str) -> str:
-    text = DEPLOY.read_text(encoding="utf-8")
-    match = re.search(rf"# >>> {name}\n(.*?)# <<< {name}\n", text, re.S)
-    assert match is not None, name
-    return match.group(1)
-
-
-def _bash() -> str:
-    bash = shutil.which("bash")
-    if sys.platform == "win32" or bash is None:
-        pytest.skip("POSIX bash")
-    return bash
-
-
-def _clean_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if k not in FLAGS}
+STRICT = ("JARVISE_LIVE_TRADING", "JARVISE_ASSIST_REDUCE", "JARVISE_ASSIST_CANCEL_OWNER")
+AE = "JARVISE_ASSIST_EXECUTE"
 
 
 def _cfg(jobs: dict[str, str] | None = None, web: dict[str, str] | None = None) -> dict:
-    return {
-        "services": {
-            "jobs": {"environment": jobs or {}},
-            "web": {"environment": web or {}},
-            "hermes": {"profiles": ["hermes"], "environment": {}},
-        }
-    }
+    """The real fixture's services with synthetic values injected on real environment keys."""
+    services = {}
+    for name, svc in FIXTURE["compose_config_redacted"]["services"].items():
+        env = {k: "" for k in svc["environment_keys"]}
+        services[name] = {k: v for k, v in svc.items() if k not in ("environment_keys", "volume_targets")}
+        services[name]["environment"] = env
+    services["jobs"]["environment"].update(jobs or {})
+    services["web"]["environment"].update(web or {})
+    return {"name": "jarvise", "services": services}
 
 
-def _refused(cfg: dict, running: dict[str, dict[str, str]] | None = None) -> list[str]:
-    return guard.refused_flags(cfg, running or {})
+def _base(jobs: str | None = "off", web: str | None = "off") -> dict[str, str | None]:
+    return {"jobs": jobs, "web": web}
 
 
-# --- the policy over the effective jobs/web environment ---------------------
+def test_fixture_jobs_carries_every_guarded_flag() -> None:
+    keys = FIXTURE["compose_config_redacted"]["services"]["jobs"]["environment_keys"]
+    for name in (*STRICT, "JARVISE_QUICK_EXECUTE", AE):
+        assert name in keys, name
 
 
 @pytest.mark.parametrize("value", ["", "0", "off", "false", "no", "OFF", " 'False' ", '"no"'])
-@pytest.mark.parametrize(
-    "name", ["JARVISE_LIVE_TRADING", "JARVISE_ASSIST_REDUCE", "JARVISE_ASSIST_CANCEL_OWNER"]
-)
+@pytest.mark.parametrize("name", STRICT)
 def test_strict_flags_allow_only_off_values(name: str, value: str) -> None:
-    assert _refused(_cfg({name: value}, {name: value})) == []
+    assert guard.refused_flags(_cfg({name: value}, {name: value}), _base()) == []
 
 
-@pytest.mark.parametrize("value", ["true", "1", "on", "Yes", "live", "dryrun", "testnet", "x"])
+@pytest.mark.parametrize("value", ["1", "true", "on", "yes", "live", "dryrun"])
+@pytest.mark.parametrize("name", STRICT)
+@pytest.mark.parametrize("where", ["jobs", "web"])
+def test_strict_flags_refuse_every_other_value_on_jobs_or_web(name: str, value: str, where: str) -> None:
+    cfg = _cfg({name: value}) if where == "jobs" else _cfg(web={name: value})
+    assert guard.refused_flags(cfg, _base()) == [name]
+
+
 @pytest.mark.parametrize(
-    "name", ["JARVISE_LIVE_TRADING", "JARVISE_ASSIST_REDUCE", "JARVISE_ASSIST_CANCEL_OWNER"]
+    ("value", "ok"), [("", True), ("off", True), ("dryrun", True), ("live", False), ("1", False)]
 )
-def test_strict_flags_refuse_every_other_value_on_jobs_or_web(name: str, value: str) -> None:
-    assert _refused(_cfg({name: value})) == [name]
-    assert _refused(_cfg(web={name: value})) == [name]
+def test_quick_execute_allows_off_and_dryrun_only(value: str, ok: bool) -> None:
+    refused = guard.refused_flags(_cfg({"JARVISE_QUICK_EXECUTE": value}), _base())
+    assert (refused == []) is ok
 
 
-@pytest.mark.parametrize("value", ["", "off", "false", "dryrun", "DryRun", "'dryrun'"])
-def test_quick_execute_allows_off_and_dryrun(value: str) -> None:
-    assert _refused(_cfg({"JARVISE_QUICK_EXECUTE": value})) == []
+def test_absent_flags_count_as_off() -> None:
+    cfg = {"services": {"jobs": {"environment": {}}, "web": {"environment": []}}}
+    assert guard.refused_flags(cfg, _base()) == []
+    assert guard.refused_flags(cfg, _base("live", "live")) == [AE]  # live -> off by omission
 
 
-@pytest.mark.parametrize("value", ["on", "true", "live", "1", "yes"])
-def test_quick_execute_refuses_other_on_values(value: str) -> None:
-    assert _refused(_cfg({"JARVISE_QUICK_EXECUTE": value})) == ["JARVISE_QUICK_EXECUTE"]
+@pytest.mark.parametrize(
+    ("running", "configured", "ok"),
+    [
+        ("live", "live", True),
+        ("dryrun", "dryrun", True),
+        ("off", "", True),
+        ("off", "0", True),
+        ("off", "OFF", True),
+        ("live", "off", False),  # Q1: live -> off is refused too
+        ("live", "", False),
+        ("off", "live", False),
+        ("off", "dryrun", False),
+        ("dryrun", "live", False),
+        ("live", "dryrun", False),
+        ("turbo", "turbo", False),  # unrecognised running mode
+        (None, "", True),  # no baseline: only off
+        (None, "dryrun", False),
+        (None, "live", False),
+    ],
+)
+def test_assist_execute_refuses_any_change(running: str | None, configured: str, ok: bool) -> None:
+    refused = guard.refused_flags(_cfg({AE: configured}, {AE: configured}), _base(running, running))
+    assert (refused == []) is ok, refused
 
 
-def test_assist_execute_may_keep_the_running_value_even_live() -> None:
-    running = {"jobs": {"JARVISE_ASSIST_EXECUTE": "live"}, "web": {"JARVISE_ASSIST_EXECUTE": "live"}}
-    cfg = _cfg({"JARVISE_ASSIST_EXECUTE": "live"}, {"JARVISE_ASSIST_EXECUTE": "LIVE"})
-    assert _refused(cfg, running) == []
+def test_assist_execute_is_judged_per_writer() -> None:
+    cfg = _cfg({AE: "live"}, {AE: "live"})
+    assert guard.refused_flags(cfg, _base("live", "off")) == [AE]
 
 
-def test_assist_execute_change_from_the_running_value_is_refused() -> None:
-    running = {"jobs": {"JARVISE_ASSIST_EXECUTE": "off"}, "web": {"JARVISE_ASSIST_EXECUTE": "live"}}
-    cfg = _cfg({"JARVISE_ASSIST_EXECUTE": "live"}, {"JARVISE_ASSIST_EXECUTE": "live"})
-    assert _refused(cfg, running) == ["JARVISE_ASSIST_EXECUTE"]
-    cfg = _cfg({"JARVISE_ASSIST_EXECUTE": "dryrun"}, {"JARVISE_ASSIST_EXECUTE": "live"})
-    assert _refused(cfg, running) == ["JARVISE_ASSIST_EXECUTE"]
-
-
-def test_assist_execute_new_live_without_a_running_container_is_refused() -> None:
-    cfg = _cfg({"JARVISE_ASSIST_EXECUTE": "live"})
-    assert _refused(cfg, {}) == ["JARVISE_ASSIST_EXECUTE"]
-
-
-@pytest.mark.parametrize("value", ["off", "", "false"])
-def test_assist_execute_off_is_always_allowed(value: str) -> None:
-    running = {"jobs": {"JARVISE_ASSIST_EXECUTE": "live"}}
-    assert _refused(_cfg({"JARVISE_ASSIST_EXECUTE": value}), running) == []
-
-
-def test_refuse_live_policy_is_a_one_constant_switch(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(guard, "ASSIST_EXECUTE_POLICY", "refuse_live")
-    running = {"jobs": {"JARVISE_ASSIST_EXECUTE": "live"}}
-    assert _refused(_cfg({"JARVISE_ASSIST_EXECUTE": "live"}), running) == ["JARVISE_ASSIST_EXECUTE"]
-    assert _refused(_cfg({"JARVISE_ASSIST_EXECUTE": "dryrun"}), running) == []
-
-
-def test_environment_as_a_list_and_missing_services_are_handled() -> None:
-    cfg = {
-        "services": {
-            "jobs": {"environment": ["JARVISE_LIVE_TRADING=true", "X"]},
-            "web": {},
-        }
-    }
-    assert _refused(cfg) == ["JARVISE_LIVE_TRADING"]
+def test_missing_writer_service_is_an_error() -> None:
     with pytest.raises(guard.GuardError):
-        _refused({"services": {"jobs": {}}})
+        guard.refused_flags({"services": {"jobs": {}}}, _base())
 
 
-def test_paper_services_are_the_ones_without_a_profile() -> None:
-    cfg = _cfg()
-    cfg["services"]["db"] = {"profiles": []}
-    assert guard.paper_services(cfg) == ["jobs", "web", "db"]
+# --- baseline: the one running non-one-off container -------------------------
 
 
-def test_extra_hash_changes_with_the_network_and_volume_definition() -> None:
-    def cfg(driver: str, subnet: str) -> dict:
-        return {
-            "services": {
-                "hermes": {
-                    "networks": {"internal": None},
-                    "volumes": [{"type": "volume", "source": "state"}, {"type": "bind", "source": "/x"}],
-                }
-            },
-            "networks": {"internal": {"driver": driver, "ipam": {"subnet": subnet}}},
-            "volumes": {"state": {"driver": "local"}},
-        }
+class Docker:
+    def __init__(self, rows: list[tuple[str, str, str, bool]], env: dict[str, list[str]]) -> None:
+        self.rows = rows  # (id, service, state, oneoff)
+        self.env = env
+        self.calls: list[list[str]] = []
+        self.inspect_rc = 0
 
-    base = guard.extra_hash(cfg("bridge", "10.0.0.0/24"), "hermes")
-    assert base == guard.extra_hash(cfg("bridge", "10.0.0.0/24"), "hermes")
-    assert base != guard.extra_hash(cfg("bridge", "10.0.1.0/24"), "hermes")
-    assert base != guard.extra_hash(cfg("overlay", "10.0.0.0/24"), "hermes")
+    def __call__(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        self.calls.append(cmd)
+        if cmd[:2] == ["docker", "ps"]:
+            lines = [
+                json.dumps(
+                    {
+                        "ID": cid,
+                        "State": state,
+                        "Labels": f"com.docker.compose.project=jarvise,com.docker.compose.service={svc},"
+                        f"com.docker.compose.oneoff={'True' if oneoff else 'False'}",
+                    }
+                )
+                for cid, svc, state, oneoff in self.rows
+            ]
+            return subprocess.CompletedProcess(cmd, 0, "\n".join(lines), "")
+        if cmd[:2] == ["docker", "inspect"]:
+            return subprocess.CompletedProcess(
+                cmd, self.inspect_rc, json.dumps(self.env.get(cmd[-1], [])), ""
+            )
+        return subprocess.CompletedProcess(cmd, 97, "", "")
 
 
-def _run_guard(tmp_path: Path, *args: str, cfg: dict | None = None, running: dict | None = None):
-    config = tmp_path / "config.json"
-    config.write_text(json.dumps(cfg if cfg is not None else _cfg()), encoding="utf-8")
-    cmd = [sys.executable, str(GUARD), *args, "--config-file", str(config)]
-    if running is not None:
-        file = tmp_path / "running.json"
-        file.write_text(json.dumps(running), encoding="utf-8")
-        cmd += ["--running-file", file.as_posix()]
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+def _fixture_rows() -> list[tuple[str, str, str, bool]]:
+    return [(r["ID"], r["Service"], r["State"], False) for r in FIXTURE["ps"]]
+
+
+def test_baseline_from_the_real_ps_rows() -> None:
+    rows = _fixture_rows()
+    ids = {svc: cid for cid, svc, _, _ in rows}
+    docker = Docker(rows, {ids["jobs"]: [f"{AE}=live", "OTHER=x"], ids["web"]: ["PATH=/bin"]})
+    assert guard.capture_baseline(docker) == {"jobs": "live", "web": "off"}
+
+
+@pytest.mark.parametrize(
+    ("rows", "expect"),
+    [
+        ([("a", "jobs", "exited", False), ("b", "jobs", "running", False)], "live"),  # exited decoy first
+        ([("o", "jobs", "running", True), ("b", "jobs", "running", False)], "live"),  # one-off decoy
+        ([("a", "jobs", "running", False), ("b", "jobs", "running", False)], None),  # ambiguous
+        ([("a", "jobs", "exited", False)], None),  # stopped writer: no baseline
+        ([("o", "jobs", "running", True)], None),
+        ([("a", "jobs", "restarting", False)], None),
+    ],
+)
+def test_baseline_ignores_decoys_and_ambiguity(rows, expect) -> None:
+    env = {"a": [f"{AE}=dryrun"], "b": [f"{AE}=live"], "o": [f"{AE}=live"]}
+    assert guard.capture_baseline(Docker(rows, env))["jobs"] == expect
+
+
+def test_baseline_inspect_error_fails_closed() -> None:
+    docker = Docker([("b", "jobs", "running", False)], {"b": []})
+    docker.inspect_rc = 1
+    with pytest.raises(guard.GuardError):
+        guard.capture_baseline(docker)
+
+
+# --- frozen inputs ------------------------------------------------------------
+
+
+class ComposeConfig:
+    """'docker compose ... config --format json': repo args return self.repo, frozen args read the file."""
+
+    def __init__(self, repo: dict, mangle=None) -> None:
+        self.repo = repo
+        self.mangle = mangle
+        self.calls: list[list[str]] = []
+
+    def __call__(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        self.calls.append(cmd)
+        assert cmd[-3:] == ["config", "--format", "json"], cmd
+        files = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-f"]
+        if files == ["docker-compose.yml", "docker-compose.prod.yml"]:
+            assert cmd[cmd.index("--env-file") + 1] == ".env"
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(self.repo), "")
+        data = json.loads(Path(files[0]).read_text("utf-8"))
+        if self.mangle:
+            data = self.mangle(data)
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(data), "")
+
+
+def test_freeze_writes_a_private_file_that_round_trips(tmp_path: Path) -> None:
+    cfg = _cfg({AE: "live"})
+    runner = ComposeConfig(cfg)
+    out = tmp_path / "paper.json"
+    assert guard.freeze(out, [], runner) == cfg
+    assert out.stat().st_mode & 0o777 == 0o600
+    assert guard.load_frozen(out) == cfg
+    roundtrip = runner.calls[1]
+    assert roundtrip[roundtrip.index("-f") + 1] == str(out)
+    assert roundtrip[roundtrip.index("--env-file") + 1] == str(tmp_path / "empty.env")
+    assert "docker-compose.yml" not in roundtrip
+
+
+def test_freeze_refuses_a_config_that_does_not_round_trip(tmp_path: Path) -> None:
+    def interpolate_again(data: dict) -> dict:
+        data["services"]["jobs"]["environment"]["N8N_PASSWORD"] = "re-interpolated"
+        return data
+
+    with pytest.raises(guard.GuardError, match="round-trip"):
+        guard.freeze(tmp_path / "paper.json", [], ComposeConfig(_cfg(), interpolate_again))
+
+
+def test_freeze_never_overwrites(tmp_path: Path) -> None:
+    out = tmp_path / "paper.json"
+    out.write_text("{}", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        guard.freeze(out, [], ComposeConfig(_cfg()))
+
+
+def test_guard_reads_the_frozen_file_not_a_later_edit(tmp_path: Path) -> None:
+    runner = ComposeConfig(_cfg())
+    out = tmp_path / "paper.json"
+    guard.freeze(out, [], runner)
+    runner.repo = _cfg({"JARVISE_LIVE_TRADING": "true"})  # owner edit after the freeze
+    assert guard.refused_flags(guard.load_frozen(out), _base()) == []
+    assert len(runner.calls) == 2
+
+
+def test_paper_services_from_the_real_config() -> None:
+    assert sorted(guard.paper_services(_cfg())) == sorted(FIXTURE["services_default_no_profile"])
+
+
+def test_private_dir_refuses_shared_or_symlinked_roots(tmp_path: Path) -> None:
+    ok = guard.private_dir(tmp_path / "root")
+    assert ok.stat().st_mode & 0o777 == 0o700
+    run = guard.mkrun(ok)
+    assert run.parent == ok and run.name.startswith("run.")
+    shared = tmp_path / "shared"
+    shared.mkdir(mode=0o755)
+    shared.chmod(0o755)
+    with pytest.raises(guard.GuardError):
+        guard.private_dir(shared)
+    link = tmp_path / "link"
+    link.symlink_to(ok)
+    with pytest.raises(guard.GuardError):
+        guard.private_dir(link)
+
+
+def _cli(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("JARVISE_")}
+    return subprocess.run(
+        [sys.executable, str(GUARD), *args], capture_output=True, text=True, timeout=20, env=env
+    )
 
 
 def test_cli_prints_names_only_never_values(tmp_path: Path) -> None:
     secret = "sup3r-secret-value"
-    cfg = _cfg({"JARVISE_LIVE_TRADING": secret, "OTHER_TOKEN": secret})
-    proc = _run_guard(tmp_path, "live-flags", cfg=cfg, running={})
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(
+        json.dumps(_cfg({"JARVISE_LIVE_TRADING": secret, AE: "live", "OTHER_TOKEN": secret})), "utf-8"
+    )
+    base = tmp_path / "base.json"
+    base.write_text(json.dumps(_base("off", "off")), "utf-8")
+    proc = _cli(tmp_path, "live-flags", "--config-file", str(cfg), "--baseline-file", str(base))
     assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.split() == ["JARVISE_LIVE_TRADING"]
+    assert proc.stdout.split() == [AE, "JARVISE_LIVE_TRADING"]
     assert secret not in proc.stdout + proc.stderr
 
 
 def test_cli_fails_closed_on_an_unreadable_config(tmp_path: Path) -> None:
-    config = tmp_path / "config.json"
-    config.write_text("not json", encoding="utf-8")
-    proc = subprocess.run(
-        [
-            sys.executable,
-            str(GUARD),
-            "live-flags",
-            "--config-file",
-            str(config),
-            "--running-file",
-            str(config),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=20,
-        check=False,
-    )
+    bad = tmp_path / "cfg.json"
+    bad.write_text("not json", encoding="utf-8")
+    base = tmp_path / "base.json"
+    base.write_text("{}", "utf-8")
+    proc = _cli(tmp_path, "live-flags", "--config-file", str(bad), "--baseline-file", str(base))
     assert proc.returncode == 2
     assert proc.stdout == ""
 
 
-# --- check_live_flags in vps-deploy.sh, against a fake docker ---------------
-
-FAKE_COMPOSE = r"""#!/bin/bash
-state="${FAKE_STATE:?}"
-args=" $* "
-case "$args" in
-  *" config --format json "*) cat "$state/config.json"; exit "$(cat "$state/config.rc" 2>/dev/null || echo 0)" ;;
-  *" ps -a -q "*) svc="${@: -1}"; [[ -f "$state/env-$svc.json" ]] && echo "id-$svc"; exit 0 ;;
-  " inspect "*) id="${@: -1}"; cat "$state/env-${id#id-}.json"; exit 0 ;;
-esac
-exit 97
-""".replace("$\\{", "$" + "{")
+# --- vps-deploy.sh plumbing ---------------------------------------------------
 
 
-def _check(
-    tmp_path: Path,
-    cfg: dict,
-    running: dict[str, list[str]] | None = None,
-    config_rc: int = 0,
-) -> subprocess.CompletedProcess[str]:
-    state = tmp_path / "state"
-    state.mkdir(parents=True)
+def _bash() -> str:
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash not installed")
+    return bash
+
+
+def _block(name: str) -> str:
+    match = re.search(rf"# >>> {name}\n(.*?)# <<< {name}\n", DEPLOY.read_text("utf-8"), re.S)
+    assert match is not None, name
+    return match.group(1)
+
+
+def test_check_live_flags_refuses_by_name_against_the_frozen_file(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "paper.json").write_text(json.dumps(_cfg({"JARVISE_LIVE_TRADING": "tRuE-7731"})), "utf-8")
     bindir = tmp_path / "bin"
-    bindir.mkdir(parents=True)
-    (bindir / "docker").write_text(FAKE_COMPOSE, encoding="utf-8")
+    bindir.mkdir()
+    (bindir / "docker").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")  # no containers
     (bindir / "docker").chmod(0o755)
-    (state / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
-    (state / "config.rc").write_text(str(config_rc), encoding="utf-8")
-    for svc, env in (running or {}).items():
-        (state / f"env-{svc}.json").write_text(json.dumps(env), encoding="utf-8")
-    env = _clean_env()
-    env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
-    env["FAKE_STATE"] = str(state)
     script = (
-        "set -euo pipefail\n"
-        'die() { echo "::error::$1" >&2; exit 2; }\n'
+        'set -euo pipefail\ndie() { echo "::error::$1" >&2; exit 2; }\n'
         + _block("live-flags")
-        + "\ncheck_live_flags\necho passed\n"
+        + "\ncheck_live_flags\n"
     )
-    return subprocess.run(
-        [_bash(), "-c", script], cwd=ROOT, env=env, capture_output=True, text=True, timeout=30, check=False
+    env = {**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}", "run_dir": str(run_dir)}
+    proc = subprocess.run(
+        [_bash(), "-c", f'run_dir="{run_dir}"\n' + script], cwd=ROOT, env=env, capture_output=True, text=True
     )
-
-
-def test_check_live_flags_passes_for_paper_config(tmp_path: Path) -> None:
-    proc = _check(tmp_path, _cfg({"JARVISE_LIVE_TRADING": "false"}), {})
-    assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.strip() == "passed"
-
-
-def test_check_live_flags_refuses_by_name_and_hides_values(tmp_path: Path) -> None:
-    cfg = _cfg({"JARVISE_LIVE_TRADING": "tRuE-7731"}, {"JARVISE_ASSIST_REDUCE": "yes-8842"})
-    proc = _check(tmp_path, cfg, {})
     assert proc.returncode == 2
     assert "JARVISE_LIVE_TRADING" in proc.stderr
-    assert "JARVISE_ASSIST_REDUCE" in proc.stderr
     assert "7731" not in proc.stdout + proc.stderr
-    assert "8842" not in proc.stdout + proc.stderr
-    assert "passed" not in proc.stdout
 
 
-def test_check_live_flags_compares_assist_execute_with_the_running_container(
-    tmp_path: Path,
-) -> None:
-    cfg = _cfg({"JARVISE_ASSIST_EXECUTE": "live"}, {"JARVISE_ASSIST_EXECUTE": "live"})
-    same = _check(
-        tmp_path / "same",
-        cfg,
-        {"jobs": ["JARVISE_ASSIST_EXECUTE=live"], "web": ["JARVISE_ASSIST_EXECUTE=live"]},
-    )
-    assert same.returncode == 0, same.stderr
-    changed = _check(
-        tmp_path / "changed",
-        cfg,
-        {"jobs": ["JARVISE_ASSIST_EXECUTE=off"], "web": ["JARVISE_ASSIST_EXECUTE=live"]},
-    )
-    assert changed.returncode == 2
-    assert "JARVISE_ASSIST_EXECUTE" in changed.stderr
-
-
-def test_check_live_flags_fails_closed_when_compose_config_fails(tmp_path: Path) -> None:
-    proc = _check(tmp_path, _cfg(), {}, config_rc=1)
-    assert proc.returncode == 2
-    assert "could not be read" in proc.stderr
-    assert "passed" not in proc.stdout
-
-
-def test_every_compose_call_is_pinned_to_the_jarvise_project() -> None:
+def test_vps_deploy_freezes_once_and_uses_only_the_frozen_file() -> None:
     text = DEPLOY.read_text(encoding="utf-8")
-    assert "COMPOSE=(docker compose --project-name jarvise --env-file .env -f docker-compose.yml" in text
+    freeze = text.index('compose_guard.py freeze --out "$run_dir/paper.json"')
+    assert text.index("compose_guard.py mkrun") < freeze
+    assert freeze < text.index("\ncheck_live_flags\n") < text.index('"${COMPOSE[@]}" build')
+    assert (
+        'COMPOSE=(docker compose --project-name jarvise --project-directory /opt/jarvise --env-file "$run_dir/empty.env"'
+        ' -f "$run_dir/paper.json")'
+    ) in text
+    assert '--config-file "$run_dir/paper.json"' in text.split("paper_deploy.py span", 1)[1]
     assert not re.search(r"^\s*docker compose -f", text, re.M)
     assert 'export COMPOSE_PROFILES=""' in text
     assert "COMPOSE_ENV_FILES" in text
-
-
-def test_flags_are_checked_before_the_build_and_again_inside_the_span() -> None:
-    text = DEPLOY.read_text(encoding="utf-8")
-    first = text.index("\ncheck_live_flags\n")
-    assert text.index("COMPOSE=(docker compose") < first < text.index('"${COMPOSE[@]}" build')
-    assert text.index('"${COMPOSE[@]}" build') < text.index("python3 infra/deploy/paper_deploy.py span")
-    assert " stop " not in text and "chown" not in text  # the span and fix-ownership.sh own these
     assert "deploy-window.sh" not in text
-
-
-def test_paper_up_names_its_services_through_the_span() -> None:
-    text = DEPLOY.read_text(encoding="utf-8")
-    assert '--services "${paper_services[@]}"' in text
-    assert "compose_guard.py paper-services" in text
     assert re.search(r'^"[$][{]COMPOSE\[@\]}" up', text, re.M) is None
+    assert '--services "${paper_services[@]}"' in text

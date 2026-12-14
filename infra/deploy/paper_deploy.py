@@ -31,6 +31,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import compose_guard  # noqa: E402
 import deploy_window  # noqa: E402
 from deploy_containers import (  # noqa: E402
     DeployError,
@@ -44,10 +45,6 @@ from deploy_containers import (  # noqa: E402
 )
 
 WRITERS = ("jobs", "web")
-COMPOSE = [
-    "docker", "compose", "--project-name", "jarvise", "--env-file", ".env",
-    "-f", "docker-compose.yml", "-f", "docker-compose.prod.yml",
-]  # fmt: skip
 
 STOP_GRACE_S = 30
 STOP_S = STOP_GRACE_S + 30
@@ -71,9 +68,10 @@ class Span:
     services: list[str]
     healthz_url: str
     own_cmd: str
+    config_file: str = ""  # the frozen config (compose_guard.py freeze); guard and every mutation use it
     settle_s: int = SETTLE_S
     max_wait: int = deploy_window.MAX_WAIT_DEFAULT_S
-    compose: list[str] = field(default_factory=lambda: list(COMPOSE))
+    compose: list[str] = field(default_factory=list)
     guard: Callable[[], list[str]] | None = None  # refused flag names; raises on read error
     runner: Runner = run_cmd
     mono: Callable[[], float] = time.monotonic
@@ -89,12 +87,15 @@ class Span:
         if done.returncode != 0:
             raise DeployError(f"{what} failed (exit {done.returncode})")
 
+    def __post_init__(self) -> None:
+        if not self.compose:
+            self.compose = compose_guard.frozen_args(self.config_file)
+
     def guard_names(self) -> list[str]:
-        """compose_guard.py live-flags: refused names, one per line; nonzero exit fails closed."""
-        done = self.runner([sys.executable, str(HERE / "compose_guard.py"), "live-flags"], 120)
-        if done.returncode != 0:
-            raise DeployError("compose_guard.py live-flags failed")
-        return [n for n in done.stdout.split() if n]
+        """The frozen config against the ASSIST_EXECUTE mode running NOW, before the stop."""
+        return compose_guard.refused_flags(
+            compose_guard.load_frozen(self.config_file), compose_guard.capture_baseline(self.runner)
+        )
 
 
 def run_span(s: Span) -> int:
@@ -181,10 +182,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--services", nargs="+", required=True)
     parser.add_argument("--healthz-url", required=True)
     parser.add_argument("--own-cmd", required=True)
+    parser.add_argument("--config-file", required=True)
     parser.add_argument("--settle-s", type=int, default=SETTLE_S)
     args = parser.parse_args(argv)
     os.environ.setdefault("COMPOSE_PROFILES", "")
-    return run_span(Span(args.services, args.healthz_url, args.own_cmd, settle_s=args.settle_s))
+    span = Span(
+        args.services, args.healthz_url, args.own_cmd, config_file=args.config_file, settle_s=args.settle_s
+    )
+    return run_span(span)
 
 
 if __name__ == "__main__":

@@ -51,14 +51,15 @@ unset JARVISE_DEPLOY_LOCK_REEXEC
 # <<< deploy-lock
 
 # >>> live-flags
-# check_live_flags: the live flags of the EFFECTIVE jobs/web configuration
-# ('docker compose config', so .env forms, quoting, and defaults are Compose's
-# own) must satisfy the policy in compose_guard.py; JARVISE_ASSIST_EXECUTE is
-# compared with the value the running containers already have. Only flag names
-# are printed. Unreadable config fails closed.
+# check_live_flags: the live flags of the frozen effective jobs/web
+# configuration ($run_dir/paper.json, 'docker compose config', so .env forms,
+# quoting, and defaults are Compose's own) must satisfy guard option 1 in
+# compose_guard.py; JARVISE_ASSIST_EXECUTE must equal the mode the one running
+# container has (any change refused). Only flag names are printed. Unreadable
+# config fails closed. paper_deploy.py repeats the check inside the span.
 check_live_flags() {
   local refused
-  if ! refused="$(python3 infra/deploy/compose_guard.py live-flags)"; then
+  if ! refused="$(python3 infra/deploy/compose_guard.py live-flags --config-file "$run_dir/paper.json")"; then
     die "live trading flags could not be read from the effective compose config"
   fi
   refused="$(printf '%s' "$refused" | tr '\n' ' ')"
@@ -125,15 +126,23 @@ hermes_uid="$(env_get HERMES_UID)"; hermes_uid="${hermes_uid:-10000}"
 hermes_gid="$(env_get HERMES_GID)"; hermes_gid="${hermes_gid:-10000}"
 export JARVISE_UID="$uid" JARVISE_GID="$gid"
 export DEPLOY_OWN_HERMES_UID="$hermes_uid" DEPLOY_OWN_HERMES_GID="$hermes_gid"
-COMPOSE=(docker compose --project-name jarvise --env-file .env -f docker-compose.yml -f docker-compose.prod.yml)
 
-# Paper only: refuse before any build or container change if the effective
-# jobs/web configuration of THIS checkout enables a live flag.
+# Resolve the effective configuration of THIS checkout once. The guard, the
+# build and every container change below read only this frozen file, so an
+# edit to .env or the compose files after the guard cannot slip in.
+# compose_guard.py proves the file round-trips before it is used.
+run_dir="$(python3 infra/deploy/compose_guard.py mkrun --root /var/lib/jarvise/deploy)" || die "could not create a private run directory"
+trap 'rm -rf "$run_dir"' EXIT
+python3 infra/deploy/compose_guard.py freeze --out "$run_dir/paper.json" || die "could not freeze the effective compose config"
+COMPOSE=(docker compose --project-name jarvise --project-directory /opt/jarvise --env-file "$run_dir/empty.env" -f "$run_dir/paper.json")
+
+# Paper only: refuse before any build or container change if the frozen
+# jobs/web configuration enables a live flag.
 check_live_flags
 
 # The paper stack is exactly the services without a profile, named explicitly so
 # a profile selected in .env cannot start Hermes services here.
-paper_out="$(python3 infra/deploy/compose_guard.py paper-services)" || die "could not list the paper services from the compose config"
+paper_out="$(python3 infra/deploy/compose_guard.py paper-services --config-file "$run_dir/paper.json")" || die "could not list the paper services from the compose config"
 paper_services=()
 while IFS= read -r _svc; do
   [[ -n "$_svc" ]] && paper_services+=("$_svc")
@@ -151,6 +160,7 @@ done <<< "$paper_out"
 # settled healthy. Exit 2: refused before any stop; 1: failed (writers that
 # were active are started again when the failure came before 'up').
 python3 infra/deploy/paper_deploy.py span \
+  --config-file "$run_dir/paper.json" \
   --services "${paper_services[@]}" \
   --healthz-url "http://${tailscale_ip}:8080/healthz" \
   --own-cmd infra/deploy/fix-ownership.sh
