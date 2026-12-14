@@ -16,6 +16,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -24,6 +25,7 @@ from jarvise_intel.ticket import attempt_id_for
 _DOMAIN = b"jarvise-review-receipt-v1\n"
 _ATTEMPTS = frozenset({"primary", "fallback"})
 _BINDING = ("attempt", "attempt_id", "claim_id", "signal_id")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
 def _sign(key: str, body: bytes) -> str:
@@ -46,7 +48,8 @@ def read_receipt(token: object, key: str) -> dict[str, Any] | None:
     if not isinstance(token, str) or not isinstance(key, str) or key == "":
         return None
     encoded, dot, signature = token.partition(".")
-    if dot != "." or encoded == "" or signature == "":
+    if dot != "." or encoded == "" or _HEX64.fullmatch(signature) is None:
+        # compare_digest raises TypeError on non-ASCII text, so the shape is checked first.
         return None
     try:
         body = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))

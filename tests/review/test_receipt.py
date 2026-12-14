@@ -227,3 +227,10 @@ def test_ingest_signs_every_reply_to_a_verified_ticket() -> None:
     bad_code, bad = handle_review(settings, {"bundle": bundle, "ticket": "x.y"}, now_ms=1_700_000_000_000)
     assert bad_code == 401
     assert "receipt" not in bad
+
+
+@pytest.mark.parametrize("signature", ["\u00e9" * 64, "A" * 64, "0" * 63, "0" * 65, "g" * 64, "0" * 64 + "\n"])
+def test_item7_a_malformed_signature_is_refused_without_raising(signature: str) -> None:
+    from jarvise_intel.receipt import read_receipt
+
+    assert read_receipt("eyJhIjoxfQ." + signature, "review-ticket-key-test") is None
