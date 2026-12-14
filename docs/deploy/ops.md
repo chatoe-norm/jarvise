@@ -101,34 +101,19 @@ Each value must be a positive integer of at most 18 digits, and not above its bo
 
 ### No-deploy windows
 
-Before `stop jobs web`, and again before each Hermes recreate, `vps-deploy.sh` runs `infra/deploy/deploy-window.sh`. The windows are Asia/Bangkok (UTC+7). There is no off switch. The helper does not call `date -d`.
+The paper span and the Hermes span are each admitted by `infra/deploy/deploy_window.py` before anything is changed: the whole span (stop to settle plus the recovery reserve) must fit outside every window, or the step waits. The windows are Asia/Bangkok (UTC+7) and fixed in code (no settings, no off switch; stage 1 drops any `DEPLOY_WINDOW_*` from the environment).
 
 - Morning batch: 08:13:00 through 08:21:59, clear at 08:22:00.
 - Scan slots: hours 00, 04, 08, 12, 16, and 20, minutes :18 through :26, clear at :27:00 of that hour.
 - Hour 08 chains. A wait that starts at 08:13 runs until 08:27, because 08:22 is still inside the scan slot.
 
-Outside every window the helper exits 0 at once. Inside a window it prints `::notice::` and sleeps, re-checking after each poll, because one window can end inside the next. If the wait until clear would exceed `DEPLOY_WINDOW_MAX_WAIT_S`, it prints `::error::` and exits 1 without sleeping, and the deploy does not continue. A wait equal to the maximum is allowed.
-
-Unset uses the default. An invalid value, including an empty one, exits 3 and names the variable. `vps-deploy.sh` runs `--check-settings` after checkout and before `build`. sudo's `env_reset` drops `DEPLOY_WINDOW_*` on GitHub Deploy, so the defaults apply on that path and are changed by PR. The helper is run by path after checkout, so a new default takes effect in the same deploy once the `vps-deploy.sh` on disk already calls it. The runner starts the copy of `vps-deploy.sh` already under `/opt/jarvise`, then the script checks out the new commit, so this wait first runs on the deploy after the merge. A manual run, with owner OK, applies it immediately.
-
-| Variable | Default | Bound | Meaning |
-| --- | --- | --- | --- |
-| `DEPLOY_WINDOW_UTC_OFFSET_S` | 25200 | 50400 | Seconds added to a UTC epoch. 25200 is Asia/Bangkok |
-| `DEPLOY_WINDOW_MORNING_START_MIN` | 493 | 1439 | Minute of day when the morning window starts (08:13) |
-| `DEPLOY_WINDOW_MORNING_END_MIN` | 501 | 1439 | Last minute of the morning window (08:21). Must be at least the start |
-| `DEPLOY_WINDOW_SCAN_HOUR_STEP` | 4 | 24 | An hour is a scan hour when hour % step is 0 |
-| `DEPLOY_WINDOW_SCAN_START_MIN` | 18 | 59 | First blocked minute of a scan hour |
-| `DEPLOY_WINDOW_SCAN_END_MIN` | 26 | 59 | Last blocked minute of a scan hour. Must be at least the start |
-| `DEPLOY_WINDOW_MAX_WAIT_S` | 1500 | 3600 | Longest total sleep, 25 minutes. A longer gap exits 1 |
-| `DEPLOY_WINDOW_POLL_S` | 15 | 600 | Sleep chunk. The windows are evaluated again after each chunk |
-
-`DEPLOY_WINDOW_NOW_EPOCH` is test-only. Do not set it on the VPS.
+Inside a window the step prints `::notice::` and sleeps in 15s polls, re-checking each time, because one window can end inside the next. A wait longer than 1800s, or one whose span would end past the deploy's one deadline (`DEPLOY_BUDGET_S`), is refused before anything is stopped. `infra/deploy/deploy-window.sh` is only a compatibility shim for the old launcher.
 
 ### Hermes recreate
 
-After the healthz URL check, `vps-deploy.sh` runs `infra/deploy/hermes-redeploy.sh` with the deployed SHA and the epoch recorded before `git fetch`. Paper-stack `up` still does not select the hermes profile, so a stopped Hermes service stays stopped. The helper builds `jarvise-worker:local` and `jarvise-hermes:local`, then force-recreates `hermes-firecrawl-proxy`, `jarvise-context-mcp` (only when `HERMES_CONTEXT_MCP=1`), `hermes`, and `hermes-dashboard-proxy` (only when already running) on every deploy, one named service at a time, and requires each to settle fresh, healthy and on the built image; a failed check fails the deploy. `hermes-egress` and `hermes-ingest` are not touched (known stale-code gap). It does not `down`, pass `-v`, or use `--no-cache`. See [deploy-hermes-rebuild.md](../ops/deploy-hermes-rebuild.md).
+`vps-deploy.sh` is stage 1 only (lock, fetch, checkout); it execs `infra/deploy/deploy-run.sh` from the checked-out tree, which freezes the compose config once, builds once, runs the paper span and then the Hermes step, and ends with a final whole-deploy check over `jobs`, `web` and the Hermes targets. The Hermes step force-recreates `hermes-firecrawl-proxy`, `jarvise-context-mcp` (only when `HERMES_CONTEXT_MCP=1`), `hermes`, and `hermes-dashboard-proxy` (only when running), one named service at a time, and requires each to settle fresh, healthy and on the built image. **A Hermes service that is stopped stays stopped** (a stopped `hermes` skips the whole step); only a service with no container yet is created. `hermes-egress` and `hermes-ingest` are not touched (known stale-code gap). It does not `down`, pass `-v`, or use `--no-cache`.
 
-The same on-disk rule as the window applies: the recreate first runs on the deploy after the merge. A manual run of the checked-out `vps-deploy.sh`, with owner OK, applies it immediately. Settings, the stale test, verification, and rollback by retagging the pre-recreate image id: [deploy-hermes-rebuild.md](../ops/deploy-hermes-rebuild.md).
+The first deploy after the merge still runs the old launcher already on disk; the new stages first run on the second deploy. Settings (`DEPLOY_BUDGET_S`, the one deadline), the guard, verification, and rollback (image retag; the gateway config backup in `/var/lib/jarvise/deploy/gateway-bak`): [deploy-hermes-rebuild.md](../ops/deploy-hermes-rebuild.md).
 
 ### Dependency / image upgrades
 
