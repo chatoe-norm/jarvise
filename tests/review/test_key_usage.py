@@ -440,3 +440,11 @@ def test_item3_concurrency_is_pinned_to_one() -> None:
 
     for raw in ("1", "2", "32", "0", ""):
         assert load_review_settings({"REVIEWER_MAX_CONCURRENCY": raw}).max_concurrency == 1
+
+
+def test_claude_low_key_delta_overcount_books_but_keeps_a_valid_review(db: sqlite3.Connection) -> None:
+    done, row, _later = _run(db, DOCS_USAGE, DOCS_USAGE + 1.5, dict(TOKENS), cost_usd=0.2)
+    assert row["status"] == "finished"
+    assert row["verdict"] != "cannot_assess"
+    assert done.get("verdict") == row["verdict"]
+    assert row["cost_usd"] == 1.5

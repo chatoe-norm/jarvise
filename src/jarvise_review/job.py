@@ -899,11 +899,25 @@ def _attempt_model(row: sqlite3.Row, primary: str) -> str:
 
 
 def _over_cap(body: Mapping[str, Any], row: sqlite3.Row, primary: str, settings: TraderSettings) -> bool:
-    """N3: hermes-ingest saw tokens past the ticket cap, or the booked cost passes the reservation."""
+    """N3: hermes-ingest saw tokens past the ticket cap, or the run's own cost passes the reservation.
+
+    Claude LOW (round 4): the OpenRouter key delta is booked but does not drop
+    a review. It can include another attempt's late billing, so a valid review
+    is delivered and the overrun alert still fires from the booked cost.
+    """
     if body.get("error") == "cost_cap":
         return True
     reserved = float(row["reserved_usd"])
-    cost, _basis = settle_cost(body, reserved, _attempt_model(row, primary), settings)
+    held = body.get("usage")
+    own = {
+        **body,
+        "usage": {
+            key: value
+            for key, value in (held if isinstance(held, Mapping) else {}).items()
+            if key not in (STATUS_FIELD, DELTA_FIELD, AFTER_FIELD)
+        },
+    }
+    cost, _basis = settle_cost(own, reserved, _attempt_model(row, primary), settings)
     return cost_overrun(cost, reserved)
 
 
