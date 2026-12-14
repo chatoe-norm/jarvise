@@ -18,12 +18,13 @@ jobs:
       group: deploy-main
       cancel-in-progress: false
     runs-on: [self-hosted, Linux, jarvise]
-    # 40 covered the paper rebuild. The job now also waits out a no-deploy window
-    # (DEPLOY_WINDOW_MAX_WAIT_S, default 1500s) before it stops jobs and web, then
-    # rebuilds and recreates stale Hermes-profile services inside one budget
-    # (DEPLOY_HERMES_BUDGET_S, default 1800s, window waits and the 90s stop
-    # grace + 300s gateway readiness included). 40 + 25 + 30 = 95, so the cap is 100.
-    timeout-minutes: 100
+    # 40 covered the paper rebuild. The job now also waits for the deploy lock
+    # (10 minutes at most), waits out a no-deploy window (DEPLOY_WINDOW_MAX_WAIT_S,
+    # default 1800s) before it stops jobs and web, then rebuilds and recreates
+    # stale Hermes-profile services inside one budget (DEPLOY_HERMES_BUDGET_S,
+    # default 1800s, window waits and the 90s stop grace + 300s gateway
+    # readiness included). 10 + 40 + 30 + 30 = 110, so the cap is 120.
+    timeout-minutes: 120
     steps:
       - name: Rebuild the paper stack at the commit CI tested
         env:

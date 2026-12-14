@@ -365,7 +365,7 @@ def _assert_deploy_omits_hermes_profile(text: str) -> None:
 def test_deploy_scopes_hermes_gateway_uid() -> None:
     text = DEPLOY.read_text(encoding="utf-8")
     _assert_deploy_omits_hermes_profile(text)
-    compose_array = "COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.prod.yml)"
+    compose_array = "COMPOSE=(docker compose --project-name jarvise --env-file .env -f docker-compose.yml -f docker-compose.prod.yml)"
     assert compose_array in text
     mutated = text.replace(compose_array, compose_array[:-1] + " --profile hermes)", 1)
     assert mutated != text
@@ -379,7 +379,7 @@ def test_deploy_rejects_hermes_profile_spellings() -> None:
     """Spellings that still select the hermes profile must fail the deploy guard."""
     text = DEPLOY.read_text(encoding="utf-8")
     _assert_deploy_omits_hermes_profile(text)
-    compose_array = "COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.prod.yml)"
+    compose_array = "COMPOSE=(docker compose --project-name jarvise --env-file .env -f docker-compose.yml -f docker-compose.prod.yml)"
     assert compose_array in text
     flag_spellings = (
         "--profile=hermes",

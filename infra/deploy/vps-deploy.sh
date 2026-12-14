@@ -15,10 +15,12 @@
 # The runner starts the copy of this file already on disk under /opt/jarvise, then
 # the script checks out the new commit. This behavior first applies on the deploy
 # after the merge that introduces it. A manual run, with owner OK, applies it then.
-# Also: one host lock for every deploy (GitHub or manual), live-trading flags
-# must resolve to off before any container changes, a deploy needs a clear
-# slot for the whole stop..healthz span (deploy-window.sh --need), and a
-# failed stop of the SQLite writers aborts before ownership changes.
+# Also: one host lock for every deploy (GitHub or manual); the live flags are
+# read from the effective jobs/web 'docker compose config' (compose_guard.py,
+# names only) after checkout and again right before the stop; the stop..healthz
+# span is bounded phase by phase and reserved with deploy-window.sh --need; the
+# writers are always stopped and confirmed quiescent before ownership changes,
+# and are started again if the deploy fails after that.
 set -euo pipefail
 
 # Production entry point: the no-deploy table is fixed (ICT, defaults in
@@ -27,7 +29,23 @@ set -euo pipefail
 for _var in ${!DEPLOY_WINDOW_@}; do
   unset "$_var"
 done
-unset _var COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_PROFILES
+unset _var COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_PATH_SEPARATOR
+# Profiles come only from explicit flags (an empty shell value also overrides
+# COMPOSE_PROFILES in .env).
+export COMPOSE_PROFILES=""
+
+# >>> bounded
+# run_bounded SECONDS CMD...: timeout(1) when present (exit 124 on expiry).
+run_bounded() {
+  local s="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$s" "$@"
+  else
+    "$@"
+  fi
+}
+# <<< bounded
 
 # >>> deploy-lock
 # acquire_deploy_lock FILE WAIT_S: hold an exclusive flock on fd 9 until exit.
@@ -43,88 +61,86 @@ acquire_deploy_lock() {
 # <<< deploy-lock
 
 # >>> live-flags
-# live_flags_on ENV_FILE: print the name of each live flag that Compose would
-# pass to jobs/web as on. A set shell variable wins over .env (as in Compose);
-# every .env occurrence counts. Values are never printed.
-live_flag_names="JARVISE_LIVE_TRADING JARVISE_QUICK_EXECUTE JARVISE_ASSIST_EXECUTE JARVISE_ASSIST_REDUCE JARVISE_ASSIST_CANCEL_OWNER"
-live_value_on() {
-  local name="$1" v="$2"
-  v=${v//$'\r'/}
-  v="${v#"${v%%[![:space:]]*}"}"
-  v="${v%"${v##*[![:space:]]}"}"
-  v=${v#[\"\']}
-  v=${v%[\"\']}
-  v=$(printf '%s' "$v" | tr '[:upper:]' '[:lower:]')
-  if [[ "$name" == "JARVISE_ASSIST_EXECUTE" ]]; then
-    case "$v" in
-      ""|off|paper|testnet) return 1 ;;
-    esac
-    return 0
+# check_live_flags: the live flags of the EFFECTIVE jobs/web configuration
+# ('docker compose config', so .env forms, quoting, and defaults are Compose's
+# own) must satisfy the policy in compose_guard.py; JARVISE_ASSIST_EXECUTE is
+# compared with the value the running containers already have. Only flag names
+# are printed. Unreadable config fails closed.
+check_live_flags() {
+  local refused
+  if ! refused="$(python3 infra/deploy/compose_guard.py live-flags)"; then
+    die "live trading flags could not be read from the effective compose config"
   fi
-  case "$v" in
-    ""|0|off|false|no) return 1 ;;
-  esac
-  return 0
-}
-live_flags_on() {
-  local file="$1" name val
-  local -a vals
-  for name in $live_flag_names; do
-    vals=()
-    if [[ -n "${!name+x}" ]]; then
-      vals=("${!name}")
-    elif [[ -f "$file" ]]; then
-      while IFS= read -r val; do
-        vals+=("$val")
-      done < <(awk -F= -v k="$name" '{ sub(/^[ \t]*export[ \t]+/, "") } $1 == k { sub(/^[^=]*=/, ""); print }' "$file")
-    fi
-    for val in "${vals[@]+"${vals[@]}"}"; do
-      if live_value_on "$name" "$val"; then
-        printf '%s\n' "$name"
-        break
-      fi
-    done
-  done
+  refused="$(printf '%s' "$refused" | tr '\n' ' ')"
+  [[ -z "${refused// /}" ]] || die "live trading flags are not allowed for this deploy: ${refused% }"
 }
 # <<< live-flags
 
 # >>> stop-writers
-# stop_writers: stop the running SQLite writers (jobs, web) and prove they are
-# down before ownership changes. On a partial stop, start the ones this call
-# stopped again and return 1. Uses the COMPOSE array.
-stop_writers() {
-  local svc out
-  local -a running=() still=()
-  for svc in jobs web; do
-    if ! out=$("${COMPOSE[@]}" ps -q --status running "$svc"); then
-      echo "::error::cannot read the state of $svc before stopping it" >&2
-      return 1
-    fi
-    if [[ -n "${out//[[:space:]]/}" ]]; then
-      running+=("$svc")
-    fi
-  done
-  if [[ ${#running[@]} -eq 0 ]]; then
+# writer_states SERVICE: one Docker state per container (unknown when Docker
+# cannot say). writer_active reads them: succeeds when any is not stopped
+# (running, restarting, paused, unknown all count as active).
+writer_states() {
+  local svc="$1" ids id st
+  if ! ids=$("${COMPOSE[@]}" ps -a -q "$svc"); then
+    echo unknown
     return 0
   fi
-  if ! "${COMPOSE[@]}" stop "${running[@]}" >/dev/null; then
-    echo "::warning::compose stop reported a failure; checking the writers" >&2
-  fi
-  for svc in "${running[@]}"; do
-    if ! out=$("${COMPOSE[@]}" ps -q --status running "$svc") || [[ -n "${out//[[:space:]]/}" ]]; then
+  for id in $ids; do
+    if st=$(docker inspect --format '{{.State.Status}}' "$id"); then
+      echo "$st"
+    else
+      echo unknown
+    fi
+  done
+}
+writer_active() {
+  local st
+  while IFS= read -r st; do
+    case "$st" in
+      created|exited|dead) ;;
+      *) return 0 ;;
+    esac
+  done
+  return 1
+}
+# restore_writers: start (or unpause) the writers that were active before the stop.
+restore_writers() {
+  local svc rc=0
+  for svc in "${was_active[@]+"${was_active[@]}"}"; do
+    "${COMPOSE[@]}" unpause "$svc" >/dev/null 2>&1 || true
+    if ! "${COMPOSE[@]}" start "$svc" >/dev/null; then
+      echo "::error::could not start $svc again" >&2
+      rc=1
+    fi
+  done
+  return $rc
+}
+# stop_writers: always 'stop jobs web', then require every container of both to
+# be stopped. A failed stop or a writer still active (including restarting or
+# paused) restores the previously active writers and returns 1, before any
+# ownership change.
+was_active=()
+stop_writers() {
+  local svc rc=0
+  local -a still=()
+  was_active=()
+  for svc in jobs web; do
+    if writer_states "$svc" | writer_active; then
+      was_active+=("$svc")
+    fi
+  done
+  run_bounded "$(( ${stop_timeout_s:-30} + 30 ))" "${COMPOSE[@]}" stop -t "${stop_timeout_s:-30}" jobs web >/dev/null || rc=$?
+  for svc in jobs web; do
+    if writer_states "$svc" | writer_active; then
       still+=("$svc")
     fi
   done
-  if [[ ${#still[@]} -eq 0 ]]; then
+  if (( rc == 0 )) && [[ ${#still[@]} -eq 0 ]]; then
     return 0
   fi
-  echo "::error::writers still running after stop: ${still[*]}; ownership not changed" >&2
-  for svc in "${running[@]}"; do
-    case " ${still[*]} " in
-      *" $svc "*) ;;
-      *) "${COMPOSE[@]}" start "$svc" >/dev/null || echo "::error::could not restart $svc" >&2 ;;
-    esac
-  done
+  echo "::error::writers not confirmed stopped (stop exit $rc; still active: ${still[*]:-none}); ownership not changed" >&2
+  restore_writers || true
   return 1
 }
 # <<< stop-writers
@@ -157,7 +173,7 @@ resolve_deploy_sha() {
 
 want_sha="${1:-}"
 cd /opt/jarvise
-acquire_deploy_lock /var/lock/jarvise-deploy.lock 900 || exit 2
+acquire_deploy_lock /var/lock/jarvise-deploy.lock 600 || exit 2
 
 env_get() { awk -F= -v k="$1" '$1==k{sub(/^[^=]*=/,""); print; exit}' .env; }
 die() { echo "deploy refused: $*" >&2; exit 2; }
@@ -167,10 +183,6 @@ tailscale_ip="$(env_get TAILSCALE_IP)"
 [[ -n "$tailscale_ip" ]] || die "TAILSCALE_IP is empty in .env (control plane must bind to Tailscale)"
 n8n_pw="$(env_get N8N_BASIC_AUTH_PASSWORD)"
 [[ -n "$n8n_pw" && "$n8n_pw" != "change-me" ]] || die "N8N_BASIC_AUTH_PASSWORD is unset or still 'change-me'"
-# Paper only: refuse before any build or container change if a live flag is on.
-live_on="$(live_flags_on .env | tr '\n' ' ')"
-[[ -z "${live_on// /}" ]] || die "live trading flags must be off for this deploy: ${live_on% }"
-
 deploy_start_epoch=$(date +%s)
 
 git fetch origin main
@@ -180,6 +192,7 @@ if [[ -z "$deploy_sha" ]]; then
   echo "::notice::deploy skipped; main moved past the tested commit, the newer CI run deploys"
   exit 0
 fi
+previous_sha="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 git checkout -f -B main "$deploy_sha"
 echo "deploying $deploy_sha"
 
@@ -190,7 +203,30 @@ bash infra/deploy/hermes-redeploy.sh --check-settings
 uid="$(env_get JARVISE_UID)"; uid="${uid:-1000}"
 gid="$(env_get JARVISE_GID)"; gid="${gid:-1000}"
 export JARVISE_UID="$uid" JARVISE_GID="$gid"
-COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.prod.yml)
+COMPOSE=(docker compose --project-name jarvise --env-file .env -f docker-compose.yml -f docker-compose.prod.yml)
+
+# Paper only: refuse before any build or container change if the effective
+# jobs/web configuration of THIS checkout enables a live flag.
+check_live_flags
+
+# The paper stack is exactly the services without a profile, named explicitly so
+# a profile selected in .env cannot start Hermes services here.
+paper_out="$(python3 infra/deploy/compose_guard.py paper-services)" || die "could not list the paper services from the compose config"
+paper_services=()
+while IFS= read -r _svc; do
+  [[ -n "$_svc" ]] && paper_services+=("$_svc")
+done <<< "$paper_out"
+[[ ${#paper_services[@]} -gt 0 ]] || die "the compose config lists no paper services"
+
+# Phase budgets (seconds). Each phase below is bounded to its budget, so the
+# window reservation is the sum, not a guess: stop (+30 command margin), the
+# ownership work, 'up', the web health wait (healthz-wait.sh default 90, +30),
+# and the time to start the writers again if something fails.
+stop_timeout_s=30
+ownership_s=300
+up_s=300
+health_s=120
+restore_s=60
 
 # Build first (no downtime), then stop our writers before changing ownership so no root-owned
 # SQLite -wal/-shm file can race the new non-root containers.
@@ -199,13 +235,37 @@ COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.prod.yml)
 # Wait out the no-deploy windows before this stop. The stop restarts jobs, which
 # those windows protect, and the Hermes recreate below uses the same helper.
 # --need covers the whole span to healthz: stop (grace), chown, up, readiness.
-paper_need_s=900
+paper_need_s=$(( stop_timeout_s + 30 + ownership_s + up_s + health_s + restore_s ))
 bash infra/deploy/deploy-window.sh --need "$paper_need_s"
+
+# Compose resolves its environment again after the build and the window wait:
+# check the flags once more, right before anything is stopped.
+check_live_flags
+
+# If the deploy fails after the writers were stopped, start them again.
+writers_stopped=0
+paper_up_done=0
+on_exit() {
+  local rc=$?
+  if (( rc != 0 && writers_stopped == 1 && paper_up_done == 0 )); then
+    echo "::warning::deploy failed after stopping the writers; starting them again" >&2
+    restore_writers || true
+  fi
+  return $rc
+}
+trap on_exit EXIT
 
 # Containers run as a non-root user (Dockerfile ARG JARVISE_UID/GID, default 1000). Bind mounts
 # they must write (SQLite, HF cache, nlm session, Hermes digests) are chowned to that uid; secrets
 # are made readable by it and nobody else. Co-tenant stacks under /opt/t4trip* are untouched.
 stop_writers || exit 1
+writers_stopped=1
+own_deadline=$(( SECONDS + ownership_s ))
+bounded_own() {
+  local left=$(( own_deadline - SECONDS ))
+  (( left >= 1 )) || left=1
+  run_bounded "$left" "$@"
+}
 mkdir -p data/analytics data/nlm data/.cache secrets
 # Do not delete data/openclaw. Host retirement of that tree is a separate owner decision.
 mkdir -p data/hermes/gateway data/hermes/adapter data/hermes/adapter-smoke data/hermes/pilot-digests data/hermes/digests data/hermes-context data/hermes-external data/hermes-external-context
@@ -215,30 +275,41 @@ mkdir -p data/hermes/gateway data/hermes/adapter data/hermes/adapter-smoke data/
 hermes_uid="$(env_get HERMES_UID)"; hermes_uid="${hermes_uid:-10000}"
 hermes_gid="$(env_get HERMES_GID)"; hermes_gid="${hermes_gid:-10000}"
 if command -v find >/dev/null 2>&1; then
-  find data -mindepth 1 -maxdepth 1 ! -name hermes -exec chown -R "$uid:$gid" {} +
+  bounded_own find data -mindepth 1 -maxdepth 1 ! -name hermes -exec chown -R "$uid:$gid" {} +
   mkdir -p data/hermes
-  find data/hermes -mindepth 1 -maxdepth 1 ! -name gateway -exec chown -R "$uid:$gid" {} +
+  bounded_own find data/hermes -mindepth 1 -maxdepth 1 ! -name gateway -exec chown -R "$uid:$gid" {} +
 else
-  chown -R "$uid:$gid" data/analytics data/nlm data/.cache data/hermes-context data/hermes-external data/hermes-external-context 2>/dev/null || true
-  chown -R "$uid:$gid" data/hermes/adapter data/hermes/adapter-smoke data/hermes/pilot-digests data/hermes/digests
+  bounded_own chown -R "$uid:$gid" data/analytics data/nlm data/.cache data/hermes-context data/hermes-external data/hermes-external-context 2>/dev/null || true
+  bounded_own chown -R "$uid:$gid" data/hermes/adapter data/hermes/adapter-smoke data/hermes/pilot-digests data/hermes/digests
 fi
-python3 infra/docker/hermes_config_toolsets.py --seed data/hermes/gateway/config.yaml --template config/hermes/config.yaml.template
-chown -R "$hermes_uid:$hermes_gid" data/hermes/gateway
+# A missing gateway config is rendered from env (openrouter / HERMES_MODEL, cli =
+# web + managed no_mcp block). The blank-template seed is only the fallback when
+# HERMES_MODEL cannot be resolved, so hermes-redeploy.sh's 'missing' render mode
+# finds the file present afterwards and only checks it.
+gateway_cfg=data/hermes/gateway/config.yaml
+if [[ ! -e "$gateway_cfg" && ! -L "$gateway_cfg" ]] && python3 infra/deploy/render_hermes_config.py --template config/hermes/config.yaml.template --output "$gateway_cfg" --env-file .env; then
+  :
+else
+  python3 infra/docker/hermes_config_toolsets.py --seed data/hermes/gateway/config.yaml --template config/hermes/config.yaml.template
+fi
+bounded_own chown -R "$hermes_uid:$hermes_gid" data/hermes/gateway
 # Adapter, smoke admission dir, smoke pilot dir, and canonical digests stay on JARVISE_UID.
 # Do not chown data/hermes/gateway here (that tree is HERMES_UID above).
 # data/hermes-context is outside data/hermes, so the gateway exclusion does not cover it.
-chown -R "$uid:$gid" data/hermes/adapter data/hermes/adapter-smoke data/hermes/pilot-digests data/hermes/digests
-chown -R "$uid:$gid" data/hermes-context data/hermes-external data/hermes-external-context
+bounded_own chown -R "$uid:$gid" data/hermes/adapter data/hermes/adapter-smoke data/hermes/pilot-digests data/hermes/digests
+bounded_own chown -R "$uid:$gid" data/hermes-context data/hermes-external data/hermes-external-context
 chmod 0750 data/hermes-external-context
 if [[ -n "$(ls -A secrets 2>/dev/null)" ]]; then
-  chown -R "$uid:$gid" secrets
-  find secrets -type d -exec chmod 0500 {} +
-  find secrets -type f -exec chmod 0400 {} +
+  bounded_own chown -R "$uid:$gid" secrets
+  bounded_own find secrets -type d -exec chmod 0500 {} +
+  bounded_own find secrets -type f -exec chmod 0400 {} +
 fi
 
-# Paper-stack up does not select the hermes profile, so a stopped Hermes service
-# stays stopped. Already-running ones are recreated when stale after healthz.
-"${COMPOSE[@]}" up -d
+# The paper services are named explicitly, so no Hermes-profile service starts
+# here (a stopped one stays stopped). Already-running ones are recreated when
+# stale after healthz.
+run_bounded "$up_s" "${COMPOSE[@]}" up -d "${paper_services[@]}"
+paper_up_done=1
 
 # >>> retire-openclaw
 # The openclaw service is no longer in this compose file, so `up -d` leaves a
@@ -280,11 +351,11 @@ retire_openclaw_service() {
 retire_openclaw_service || true
 
 echo "image digests (for rollback via docker tag / compose image pin):"
-docker compose -f docker-compose.yml -f docker-compose.prod.yml images 2>/dev/null || true
+"${COMPOSE[@]}" images 2>/dev/null || true
 for svc in jobs web; do
-  cid="$(docker compose -f docker-compose.yml -f docker-compose.prod.yml ps -q "$svc" 2>/dev/null || true)"
+  cid="$("${COMPOSE[@]}" ps -q "$svc" 2>/dev/null || true)"
   [[ -n "$cid" ]] && docker inspect --format "  $svc {{.Image}} {{.Config.User}}" "$cid" || true
 done
 
 bash infra/deploy/healthz-wait.sh "http://${tailscale_ip}:8080/healthz"
-bash infra/deploy/hermes-redeploy.sh "${deploy_sha}" "${deploy_start_epoch}"
+DEPLOY_PREVIOUS_SHA="$previous_sha" bash infra/deploy/hermes-redeploy.sh "${deploy_sha}" "${deploy_start_epoch}"

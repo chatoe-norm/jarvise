@@ -366,7 +366,7 @@ def test_helper_documents_settings() -> None:
     assert "25200" in header
     assert "493" in header
     assert "501" in header
-    assert "1500" in header
+    assert "1800" in header
     assert "DEPLOY_WINDOW_NOW_EPOCH" in header
     assert "--check-settings" in header
     assert "exit 1" in header
@@ -446,3 +446,14 @@ def test_vps_deploy_pins_the_ict_table() -> None:
     unset = text.index("for _var in ${!DEPLOY_WINDOW_@}; do")
     assert unset < text.index("cd /opt/jarvise")
     assert 'bash infra/deploy/deploy-window.sh --need "$paper_need_s"' in text
+
+
+def test_default_max_wait_covers_the_paper_reserve_at_the_morning_boundary(
+    tmp_path: Path,
+) -> None:
+    # vps-deploy.sh reserves 840s; at 07:59:00 ICT the slot starts only after the
+    # 08:13-08:21 window and the 08:18-08:26 scan window, so the wait is longer than
+    # the old 1500s default and must still fit the 1800s default.
+    proc, slept, _lines = _run(tmp_path, "--need", "840", epoch=_bkk(7, 59, 0))
+    assert proc.returncode == 0, proc.stdout
+    assert 1500 < slept <= 1800, slept

@@ -51,7 +51,7 @@
 #   DEPLOY_WINDOW_SCAN_START_MIN_MAX default 59
 #   DEPLOY_WINDOW_SCAN_END_MIN       default 26
 #   DEPLOY_WINDOW_SCAN_END_MIN_MAX   default 59
-#   DEPLOY_WINDOW_MAX_WAIT_S         default 1500    longest total sleep, 25 minutes
+#   DEPLOY_WINDOW_MAX_WAIT_S         default 1800    longest total sleep, 30 minutes
 #   DEPLOY_WINDOW_MAX_WAIT_S_MAX     default 3600
 #   DEPLOY_WINDOW_POLL_S             default 15      re-check the windows after each sleep
 #   DEPLOY_WINDOW_POLL_S_MAX         default 600
@@ -142,7 +142,7 @@ scan_start="${DEPLOY_WINDOW_SCAN_START_MIN-18}"
 scan_start_max="${DEPLOY_WINDOW_SCAN_START_MIN_MAX-59}"
 scan_end="${DEPLOY_WINDOW_SCAN_END_MIN-26}"
 scan_end_max="${DEPLOY_WINDOW_SCAN_END_MIN_MAX-59}"
-max_wait="${DEPLOY_WINDOW_MAX_WAIT_S-1500}"
+max_wait="${DEPLOY_WINDOW_MAX_WAIT_S-1800}"
 max_wait_max="${DEPLOY_WINDOW_MAX_WAIT_S_MAX-3600}"
 poll_s="${DEPLOY_WINDOW_POLL_S-15}"
 poll_max="${DEPLOY_WINDOW_POLL_S_MAX-600}"

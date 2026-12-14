@@ -1,6 +1,6 @@
 # Deploy rebuilds a running Hermes container when it is stale
 
-Paper-stack deploy still does not select the `hermes` profile. After web `/healthz` passes, it rebuilds and recreates Hermes-profile containers that are already running and stale, then checks that the new containers actually came up. A failed check fails the deploy. A service that is not running is left stopped.
+Paper-stack deploy still does not select the `hermes` profile. After web `/healthz` passes, it rebuilds and recreates Hermes-profile containers that are already running and stale, then checks that the new containers actually came up. A failed check fails the deploy. After the first verified rollout (see below) a service that is not running is left stopped.
 
 The Hermes base image stays the pin in `infra/docker/Dockerfile.hermes` (`v0.23.4`). This change does not upgrade Hermes.
 
@@ -19,21 +19,22 @@ Compose skipped them. A merge rebuilt `jobs` and `web` and left `jarvise-hermes-
 
 ## What a deploy does now
 
-0. Drop any `DEPLOY_WINDOW_*` and `COMPOSE_PROJECT_NAME`/`COMPOSE_FILE`/`COMPOSE_PROFILES` from the environment (the ICT table is fixed on the production entry point), take the host lock `/var/lock/jarvise-deploy.lock` (`flock`, waits up to 900s; a GitHub run and a manual run never overlap), and refuse (exit 2) if any live flag resolves to on: `JARVISE_LIVE_TRADING`, `JARVISE_QUICK_EXECUTE`, `JARVISE_ASSIST_REDUCE`, `JARVISE_ASSIST_CANCEL_OWNER` (anything but empty/0/off/false/no), or `JARVISE_ASSIST_EXECUTE=live`. A shell variable wins over `.env` as in Compose, every `.env` occurrence counts, and only flag names are logged.
+0. Drop any `DEPLOY_WINDOW_*` and `COMPOSE_PROJECT_NAME`/`COMPOSE_FILE`/`COMPOSE_PROFILES` from the environment (the ICT table is fixed on the production entry point), take the host lock `/var/lock/jarvise-deploy.lock` (`flock`, waits up to 600s; a GitHub run and a manual run never overlap), and set `COMPOSE_PROFILES` to empty. Every Compose call of the deploy passes `--project-name jarvise`.
+1. After checkout, refuse (exit 2) if the **effective** `jobs`/`web` configuration (`docker compose config`, so `.env` quoting, indentation, `KEY: value` and defaults are Compose's own, not a text parse) has a live flag on: `JARVISE_LIVE_TRADING`, `JARVISE_ASSIST_REDUCE`, `JARVISE_ASSIST_CANCEL_OWNER` must be empty/0/off/false/no; `JARVISE_QUICK_EXECUTE` may also be `dryrun`; `JARVISE_ASSIST_EXECUTE` may be off, or exactly the value the running `jobs`/`web` containers already have (read with `docker inspect`; owner decision 2026-12-14 "ok guard"), so a deploy never changes it. An unreadable config fails closed. Only flag names are logged. The policy is in `infra/deploy/compose_guard.py` (`ASSIST_EXECUTE_POLICY` is one constant; `refuse_live` would refuse `live` outright). The check runs again right after the window wait, immediately before the stop.
 1. Record `deploy_start_epoch` before `git fetch`.
 2. After checkout, validate settings with `--check-settings` on the health check, the window helper, and the Hermes helper. An invalid setting exits 3 and names the variable, before `build`.
 3. Build the paper stack.
-4. Run `infra/deploy/deploy-window.sh --need 900` immediately before stopping `jobs` and `web`, so the stop, chown, `up`, and `/healthz` span cannot run into a window. The stop is checked: if a writer is still running afterwards, the ones that did stop are started again and the deploy exits 1 before any `chown`.
+4. Run `infra/deploy/deploy-window.sh --need 840` immediately before stopping `jobs` and `web`. 840 is the sum of the bounded phases: stop 30s (+30), ownership work 300s, paper `up` 300s, `/healthz` 120s, restore 60s; each phase runs under `timeout` with that budget. `stop -t 30 jobs web` always runs, then both services must be confirmed stopped (a running, restarting, paused or unknown container counts as active). On any failure the previously active writers are started (or unpaused) again and the deploy exits 1 before any `chown`. If the deploy fails after the stop and before the paper `up` finished, an exit trap starts them again.
 5. Bring the paper stack up, retire the old OpenClaw container by label, and wait for web `/healthz`.
 6. Run `infra/deploy/hermes-redeploy.sh` with the deployed SHA and `deploy_start_epoch`.
 
-Paper-stack `up` still does not select the `hermes` profile. The Hermes helper is the only step that passes that profile, and it always names one service. It never runs a bare `up -d`, never `down`, never `-v`, never `--no-cache`, and never `docker exec`.
+The paper `up` names its services explicitly (`compose_guard.py paper-services`: the services without a profile), so a profile set in `.env` cannot start Hermes there. The Hermes helper is the only step that passes the `hermes` profile, and it always names one service. It never runs a bare `up -d`, never `down`, never `-v`, never `--no-cache`, and never `docker exec`.
 
 ## First deploy after the merge
 
 Auto-deploy after merge stays enabled (owner decision 2026-12-14 13:21 ICT; no extra gate in `deploy.yml`).
 
-To make sure the first rollout recreates the context server and the Firecrawl proxy even when their image is a cached, identical build, the owner can run it once by hand outside the windows with `sudo DEPLOY_HERMES_FORCE="jarvise-context-mcp hermes-firecrawl-proxy" /opt/jarvise/infra/deploy/vps-deploy.sh <sha>` (or put that line in `.env` for one run and remove it after). Both are in `DEPLOY_HERMES_REQUIRED` by default, so a stopped or missing one is started on every deploy.
+The services in `DEPLOY_HERMES_REQUIRED` (`hermes-firecrawl-proxy`, and `jarvise-context-mcp` only while `HERMES_CONTEXT_MCP` is on in the environment or `.env`, quotes stripped as Compose does) are the **first rollout**: until one run has verified every service, they are recreated even when their image is a cached identical build, and started when stopped or missing. A verified run writes `$DEPLOY_HERMES_STATE_DIR/first-rollout-done`; from then on a stopped service stays stopped and a required one is only rolled forward like the others. Delete that file to repeat the first rollout. A failed run leaves the marker absent, so the next run repeats it. The first-rollout services run even when `DEPLOY_HERMES_SERVICES` is narrowed; so does any service still in the pending list.
 
 The runner starts the copy of `vps-deploy.sh` already on disk under `/opt/jarvise`, and that script then checks out the new commit. The window and the Hermes recreate first run on the deploy **after** the merge that introduces them. A manual run of the checked-out `vps-deploy.sh`, with owner OK, applies them immediately. Until that following deploy, recreate a running service by name with the commands in [hermes-stage-a.md](hermes-stage-a.md). Those manual commands stay the way to start a service that is stopped.
 
@@ -50,7 +51,7 @@ Hour 08 chains. 08:13 is inside the morning window, and 08:22 is still inside th
 
 Outside every window the helper exits 0 at once. Inside, it prints `::notice::` and sleeps (plain `sleep`, so a test can shim it), then checks again. If the wait until clear would exceed `DEPLOY_WINDOW_MAX_WAIT_S`, it prints `::error::` and exits 1 without sleeping, and the deploy does not continue. A wait equal to the maximum is allowed. The same helper runs again before each Hermes recreate, so a deploy does not recreate inside a window either.
 
-`--need SECONDS` also treats a window that starts within SECONDS as active, so a restart that needs that long waits for a clear slot (08:12:55 with `--need 300` waits until 08:27). The paper deploy passes 900; each Hermes recreate passes its stop grace plus its readiness wait. Without the test override the helper reads the real clock again after every sleep (a clock stepped back keeps it waiting), and `DEPLOY_WINDOW_MAX_WAIT_S` counts seconds actually slept.
+`--need SECONDS` also treats a window that starts within SECONDS as active, so a restart that needs that long waits for a clear slot (08:12:55 with `--need 300` waits until 08:27). The paper deploy passes 840; each Hermes recreate passes its stop grace plus its readiness wait. Without the test override the helper reads the real clock again after every sleep (a clock stepped back keeps it waiting), and `DEPLOY_WINDOW_MAX_WAIT_S` counts seconds actually slept.
 
 `DEPLOY_WINDOW_NOW_EPOCH` overrides the clock. It is test-only. Do not set it on the VPS. `vps-deploy.sh` unsets every `DEPLOY_WINDOW_*` variable, so a manual shell cannot move the table.
 
@@ -66,7 +67,7 @@ Environment, then a name-only lookup in `.env` (the Hermes helper only; the wind
 | `DEPLOY_WINDOW_SCAN_HOUR_STEP` | 4 | 24 | hour % step == 0 is a scan hour |
 | `DEPLOY_WINDOW_SCAN_START_MIN` | 18 | 59 | First blocked minute of a scan hour |
 | `DEPLOY_WINDOW_SCAN_END_MIN` | 26 | 59 | Last blocked minute. At least the start |
-| `DEPLOY_WINDOW_MAX_WAIT_S` | 1500 | 3600 | Longest total sleep (25 minutes) |
+| `DEPLOY_WINDOW_MAX_WAIT_S` | 1800 | 3600 | Longest total sleep (30 minutes; the worst case for the 840s paper reserve is about 1700s) |
 | `DEPLOY_WINDOW_POLL_S` | 15 | 600 | Re-check after each sleep |
 | `DEPLOY_HERMES_SERVICES` | see below |  | Recreate order. Each name matches `^[a-z0-9][a-z0-9-]*$` |
 | `DEPLOY_HERMES_PATHS` | see below |  | Git pathspecs. A missing path is dropped and not printed |
@@ -83,19 +84,20 @@ The gateway healthcheck `start_period` is 180s. The default wait of 120s can be 
 | --- | --- | --- |
 | `DEPLOY_HERMES_GATEWAY_WAIT_S` | 300 (max `DEPLOY_HERMES_WAIT_S_MAX`) | `--wait-timeout` for `hermes`; its healthcheck `start_period` is 180s. Other services use `DEPLOY_HERMES_WAIT_S` |
 | `DEPLOY_HERMES_STOP_GRACE_S` | 90 | Stop grace added to each recreate's window `--need` and budget |
-| `DEPLOY_HERMES_BUDGET_S` | 1800 (max `DEPLOY_HERMES_BUDGET_S_MAX`, 3600) | Whole-run budget, window waits included. A recreate that cannot finish inside it is not started; exit 1 and the next run continues. `deploy.yml` allows 40 + 25 + 30 minutes, cap 100 |
-| `DEPLOY_HERMES_REQUIRED` | `jarvise-context-mcp hermes-firecrawl-proxy` | Started when stopped or missing. `none` turns it off |
+| `DEPLOY_HERMES_BUDGET_S` | 1800 (max `DEPLOY_HERMES_BUDGET_S_MAX`, 3600) | Whole-run budget, window waits included. A recreate that cannot finish inside it is not started; exit 1 and the next run continues. `deploy.yml` allows 10 (lock) + 40 + 30 (window) + 30 minutes, cap 120 |
+| `DEPLOY_HERMES_BUILD_S` | 900 | Cap for the `compose build` step |
+| `DEPLOY_HERMES_REQUIRED` | `jarvise-context-mcp hermes-firecrawl-proxy` | First rollout only (marker file, above); the context server counts only while `HERMES_CONTEXT_MCP` is on. `none` turns it off |
 | `DEPLOY_HERMES_FORCE` | `none` | Recreated even when current (first manual rollout) |
-| `DEPLOY_HERMES_STATE_DIR` | `/var/lib/jarvise/hermes-redeploy` | Holds `pending`, the services a run started to change |
-| `DEPLOY_HERMES_RENDER_CONFIG` | `missing` | `missing`: render `data/hermes/gateway/config.yaml` from env when absent; `force`: re-render after a `.bak-<UTC>` copy; `off`: skip |
+| `DEPLOY_HERMES_STATE_DIR` | `/var/lib/jarvise/hermes-redeploy` | Private (mode 0700, owned by the deploy user, never a symlink; anything else is refused). Holds `pending`, `first-rollout-done`, `rollback/<service>`, `extra/<service>`, and the staged config |
+| `DEPLOY_HERMES_RENDER_CONFIG` | `missing` | `missing`: render `data/hermes/gateway/config.yaml` from env when absent; `force`: re-render after a `.bak-<UTC>` copy; `off`: never render. The `--check` guard runs in every mode |
 
 `DEPLOY_HERMES_SERVICES`, `DEPLOY_HERMES_REQUIRED`, and `DEPLOY_HERMES_FORCE` accept only the six Hermes-profile services; `jobs`, `web`, and other paper services exit 3. Every Compose call passes `--project-name jarvise`. Error messages name the variable and never echo its value; `NAME=` with an empty value in `.env` is invalid, not the default.
 
 ## Which services, and why `jarvise-context-mcp`
 
-Only a container that `docker ps` shows as running for project `jarvise` and that service label is touched. The lookup is those labels plus `status=running`. It is not a name glob, and it never selects a `learningyard-*` container. If none of the six are running, the helper exits 0. A service that is not running gets a `::notice::` and is not started.
+Only a container that `docker ps` shows as running for project `jarvise` and that service label is touched. The lookup is those labels plus `status=running`. It is not a name glob, and it never selects a `learningyard-*` container. If none of the six are running, the helper exits 0. After the first rollout, a service that is not running gets a `::notice::` and is not started.
 
-`jarvise-context-mcp` is in the list because it is on the `hermes` profile and the gateway calls it. It runs `python -m jarvise_context_mcp` from the worker image (`jarvise-worker:local`). A paper deploy already rebuilds that image for `jobs`. If the context server is running and the image id changed, this step recreates it onto that image. If it is stopped, this step does not start it.
+`jarvise-context-mcp` is in the list because it is on the `hermes` profile and the gateway calls it. It runs `python -m jarvise_context_mcp` from the worker image (`jarvise-worker:local`). A paper deploy already rebuilds that image for `jobs`. If the context server is running and the image id changed, this step recreates it onto that image. If it is stopped, this step does not start it (unless it is part of the first rollout).
 
 `hermes-dashboard-proxy` has no `build:` of its own. It uses `jarvise-hermes:local`, which `hermes` builds. The helper does not pass the proxy to `compose build`. If `hermes` itself is stopped, the helper does not build it either, even when the proxy is running. A gateway Dockerfile change then fails the image `Created` check instead of building a stopped service. Start `hermes` with the named commands in [hermes-stage-a.md](hermes-stage-a.md) before expecting that image to roll forward.
 
@@ -147,11 +149,12 @@ The success log is one line per running service: name, 12-character image id, `c
 
 ## Recovery, health, and config checks
 
-- **Also stale:** a running container whose `com.docker.compose.config-hash` label differs from `docker compose config --hash <service>` (a Compose-only change), whose health is not `healthy` (or has no healthcheck), or that is forced or pending.
-- **Pending list:** before the first container moves, the run writes the services it will change to `$DEPLOY_HERMES_STATE_DIR/pending`. It is removed only after every service verifies. A failed `up --wait`, a budget stop, or a crash leaves it, and the next run recreates (or starts) those services again and fails until they verify. An exited or unhealthy container is never reported as fresh.
+- **Stale reasons, checked in this order:** the container image differs from the one `docker compose config --images <service>` resolves to after this run's build, or it started before the commit; the `com.docker.compose.config-hash` label differs from `docker compose config --hash <service>`; the recorded hash of the service's networks and named volumes (`extra/<service>`, from `compose_guard.py extra-hash`; Compose's service hash does not cover a changed top-level network or volume definition, and the first sighting is only a baseline); health is not `healthy` (or there is no healthcheck); the service is forced, pending, or part of the first rollout.
+- **Pending list:** before the first container moves, the run writes the services it will change to `$DEPLOY_HERMES_STATE_DIR/pending`. A service leaves it only after its own verification, so a narrowed `DEPLOY_HERMES_SERVICES` still retires older entries (they are processed too). A failed `up --wait`, a budget stop (every planned service stays listed), or a crash leaves them, and the next run recreates (or starts) those services again and fails until they verify. An exited or unhealthy container is never reported as fresh.
+- **Budget:** one monotonic deadline (`DEPLOY_HERMES_BUDGET_S`) covers the build, window waits and every recreate; each wait is capped by what is left and the budget is checked again after it.
 - **Per-service verification** right after each `up`: a new container id, `running`, healthy, the image id this run built (read before the swap), StartedAt after the deploy start, and the config hash. Image `Created` older than the bake commit is a warning (a cached BuildKit build), not a failure.
 - **Owner override:** a container whose `com.docker.compose.project.config_files` label names a file other than this checkout's two compose files (for example `/root/hermes-dashboard.compose.yml`) stops the run before any build: do the owner cutover in [hermes-stage-a.md](hermes-stage-a.md) first.
-- **Gateway config:** before `hermes` is recreated, `infra/deploy/render_hermes_config.py` writes `data/hermes/gateway/config.yaml` from the template when it is absent (provider `openrouter`, model `HERMES_MODEL` from env or `.env`; `platform_toolsets.cli` is `- web` followed by the managed `# >>> jarvise-context-mcp (managed) cli >>>` block holding `- no_mcp`). Then `hermes_config_toolsets.py --check` runs on it with `HERMES_CONTEXT_MCP` from env/`.env`. A refusal such as `unsafe_toolset:cli` stops the run before the gateway moves, instead of a crash loop. To repair a bad file, run with `DEPLOY_HERMES_RENDER_CONFIG=force`.
+- **Gateway config:** before `hermes` is recreated, `infra/deploy/render_hermes_config.py` renders the template into a staged file in the state directory when the live file is absent (`missing`) or always (`force`): provider `openrouter`, model `HERMES_MODEL` from env or `.env`; `platform_toolsets.cli` is `- web` followed by the managed `# >>> jarvise-context-mcp (managed) cli >>>` block holding `- no_mcp`. `hermes_config_toolsets.py --check` then runs on whatever file will run (staged, or the live one in every mode including `off`) with `HERMES_CONTEXT_MCP` as Compose passes it. A refusal such as `unsafe_toolset:cli` stops the run before anything moves and leaves the live file untouched. A staged file is installed (mode 0600, `.bak-<UTC>` copy of the old one) only after the window check, just before `hermes` is recreated. To repair a bad file, run with `DEPLOY_HERMES_RENDER_CONFIG=force`. On a fresh host `vps-deploy.sh` renders a missing file before it falls back to `--seed` (blank template) with a warning, so the Hermes step finds a file to check.
 
 ## What was checked for the path list
 
@@ -165,8 +168,10 @@ Default pathspecs: `infra/docker/Dockerfile.hermes`, `Dockerfile.hermes-egress`,
 
 Before you roll back, record what is running and what this checkout would deploy. Do this outside the no-deploy windows. Do not `down -v`, do not prune volumes, and do not edit `.env`.
 
-1. Record the revision and the Compose config of the service: `git -C /opt/jarvise rev-parse HEAD`, `docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' <container>`, and the `::notice::<service> pre-recreate image <id>` line from the deploy log.
-2. If the problem is a bind-mounted file or the Compose config, an image retag does not undo it. Check out the previous revision (`git -C /opt/jarvise checkout -f -B main <previous-sha>`) and recreate that service from it, or rerun the previous deploy.
+Rollback runs under the deploy lock (`flock /var/lock/jarvise-deploy.lock`) so it cannot overlap a deploy.
+
+1. Before each recreate the helper saves `$DEPLOY_HERMES_STATE_DIR/rollback/<service>`: `previous_sha` (the checkout before this deploy), `previous_image` (the image id the container ran), `previous_config_hash` and `recorded_epoch`. Also see the `::notice::<service> pre-recreate image <id>` line in the deploy log.
+2. If the problem is a bind-mounted file or the Compose config, an image retag does not undo it. Do not move the checkout: render the old Compose files without changing the work tree, `git -C /opt/jarvise show <previous-sha>:docker-compose.yml > /root/rollback-compose.yml` (and the same for `docker-compose.prod.yml`), and recreate that service with those two files plus `--project-name jarvise --profile hermes`, or rerun the previous deploy once the cause is understood.
 3. For an image-only rollback, give the old image a rollback tag for that service only, and point only that service at it with a one-off override file outside the repo. Do not retag `jarvise-worker:local`: `jobs` uses the same tag and would pick it up on its next recreate.
 
 ```bash
@@ -181,7 +186,7 @@ docker compose --project-name jarvise -f docker-compose.yml -f docker-compose.pr
   up -d --no-deps --force-recreate --wait <service>
 ```
 
-4. Verify after the restore: `docker inspect --format '{{.State.Health.Status}} {{.Image}}' <container>` shows `healthy` and the old image id. The next deploy refuses a container built from that override file (owner cutover check), so remove the override and recreate from the repo compose when the fix lands.
+4. Verify after the restore: `docker inspect --format '{{.State.Health.Status}} {{.Image}}' <container>` shows `healthy` and the old image id; if the service has no healthcheck, check its log and `/healthz` of `web` before calling it done. The next deploy refuses a container built from that override file (owner cutover check), so remove the override and recreate from the repo compose when the fix lands.
 
 ## Left unchanged
 

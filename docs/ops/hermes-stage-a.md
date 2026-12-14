@@ -215,7 +215,7 @@ Baking the library does not wire S4, does not enable trading, and does not requi
 
 ### Deploy rebuilds a running Hermes image when it is stale
 
-Paper-stack `up` in `infra/deploy/vps-deploy.sh` still does not select the hermes profile, so it does not start a Hermes service that is not already running and it does not stop one that is. After web `/healthz` passes, `infra/deploy/hermes-redeploy.sh` rebuilds and recreates already-running Hermes-profile containers that are stale, including `hermes`, `hermes-ingest`, `hermes-egress`, and `jarvise-context-mcp`. A stopped service stays stopped. The runner starts the copy of `vps-deploy.sh` already on disk, then checks out the new commit, so this step first runs on the deploy after the merge that introduces it. A manual run of that script, with owner OK, applies it immediately. Until that following deploy, and whenever a service is stopped, recreate it by name with the commands below. Details: [deploy-hermes-rebuild.md](deploy-hermes-rebuild.md).
+Paper-stack `up` in `infra/deploy/vps-deploy.sh` still does not select the hermes profile, so it does not start a Hermes service by itself (its services are named explicitly) and it does not stop one that is. After web `/healthz` passes, `infra/deploy/hermes-redeploy.sh` rebuilds and recreates already-running Hermes-profile containers that are stale, including `hermes`, `hermes-ingest`, `hermes-egress`, and `jarvise-context-mcp`. Until the first verified rollout it also starts the `DEPLOY_HERMES_REQUIRED` services (`hermes-firecrawl-proxy`, and the context server only while `HERMES_CONTEXT_MCP` is on); after that a stopped service stays stopped. The runner starts the copy of `vps-deploy.sh` already on disk, then checks out the new commit, so this step first runs on the deploy after the merge that introduces it. A manual run of that script, with owner OK, applies it immediately. Until that following deploy, and whenever a service is stopped, recreate it by name with the commands below. Details: [deploy-hermes-rebuild.md](deploy-hermes-rebuild.md).
 
 ### Rebuild before Stage C (owner-approved; not Stage C)
 
@@ -860,7 +860,7 @@ With `HERMES_CONTEXT_MCP=1`, any column-zero `mcp_servers` key that is not the m
 
 ### Staging the context MCP
 
-`vps-deploy.sh` does not start a Hermes service that is not already running. Do these steps by hand, outside **the no-deploy windows (08:13–08:21, and :18–:26 of hours 00, 04, 08, 12, 16, and 20 Asia/Bangkok)**, after this branch is on the VPS. Do not set `JARVISE_LIVE_TRADING`, `JARVISE_QUICK_EXECUTE`, `JARVISE_ASSIST_REDUCE`, `JARVISE_ASSIST_CANCEL_OWNER`, `JARVISE_DIGEST_PRODUCER`, or `JARVISE_CONTEXT_MCP_DOCTRINE`.
+After the first verified rollout `vps-deploy.sh` does not start a Hermes service that is not already running. Do these steps by hand, outside **the no-deploy windows (08:13–08:21, and :18–:26 of hours 00, 04, 08, 12, 16, and 20 Asia/Bangkok)**, after this branch is on the VPS. Do not set `JARVISE_LIVE_TRADING`, `JARVISE_QUICK_EXECUTE`, `JARVISE_ASSIST_REDUCE`, `JARVISE_ASSIST_CANCEL_OWNER`, `JARVISE_DIGEST_PRODUCER`, or `JARVISE_CONTEXT_MCP_DOCTRINE`.
 
 1. In the VPS `.env`, set `JARVISE_CONTEXT_MCP_TOKEN` and set `HERMES_CONTEXT_MCP=1`.
 2. `data/hermes-context` is created by deploy and owned by `JARVISE_UID`. See [Deploy ownership note](#deploy-ownership-note).
