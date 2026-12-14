@@ -15,6 +15,7 @@ from tests.review.support import (
     finish_body,
     insert_signal,
     open_review_db,
+    signed,
 )
 
 from jarvise_review.job import finish_review, prepare_review
@@ -139,7 +140,7 @@ def test_d2_settle_frees_the_reservation(tmp_path: Path) -> None:
         assert exposure_usd(conn, NOW_MS) == 10
         finish_review(
             conn,
-            finish_body(prepared, prepared["bundle"], cost_usd=0.4),
+            signed(finish_body(prepared, prepared["bundle"], cost_usd=0.4)),
             now_ms=NOW_MS + 1,
             settings=settings,
             send=sink,

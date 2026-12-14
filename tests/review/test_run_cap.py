@@ -15,6 +15,7 @@ from tests.review.support import (
     finish_body,
     insert_signal,
     open_review_db,
+    signed,
 )
 from tests.review.test_hermes_ingest_review import TICKET_KEY, _settings, _ticket
 from tests.review.test_spend_guard import _seed_finished
@@ -90,7 +91,7 @@ def test_n3_probe_50_75_is_terminal_and_sends_no_review(db: Any) -> None:
     assert prepared is not None
     done = finish_review(
         db,
-        finish_body(prepared, prepared["bundle"], cost_usd=1.75),
+        signed(finish_body(prepared, prepared["bundle"], cost_usd=1.75)),
         now_ms=NOW_MS + 1,
         settings=settings,
         send=sink,
@@ -120,12 +121,14 @@ def test_n3_ingest_cost_cap_is_terminal_with_no_fallback(db: Any) -> None:
     assert prepared is not None
     done = finish_review(
         db,
-        finish_body(
-            prepared,
-            prepared["bundle"],
-            error="cost_cap",
-            cost_usd=None,
-            extra={"raw": None, "usage": {"input_tokens": 70_000, "output_tokens": 0}},
+        signed(
+            finish_body(
+                prepared,
+                prepared["bundle"],
+                error="cost_cap",
+                cost_usd=None,
+                extra={"raw": None, "usage": {"input_tokens": 70_000, "output_tokens": 0}},
+            )
         ),
         now_ms=NOW_MS + 1,
         settings=settings,

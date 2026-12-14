@@ -175,10 +175,12 @@ def test_g5_workflow_relays_prepare_review_finish_once() -> None:
     for node in (review, fallback):
         answer = node["parameters"]["options"]["response"]["response"]
         assert answer == {"fullResponse": True, "neverError": True, "responseFormat": "json"}
-    assert "$json.body.raw" in str(finish["parameters"]["jsonBody"])
-    assert "$json.body.raw" in str(finish_fallback["parameters"]["jsonBody"])
-    assert "fallback: false" in str(finish["parameters"]["jsonBody"])
-    assert "fallback: true" in str(finish_fallback["parameters"]["jsonBody"])
+    for node in (finish, finish_fallback):
+        # Jobs settles from the signed receipt only. No relayed field is sent.
+        body = str(node["parameters"]["jsonBody"])
+        assert "receipt: $json.body.receipt" in body
+        for relayed in ("raw:", "model:", "usage:", "error:", "fallback:", "run_id:"):
+            assert relayed not in body
     assert "bundle:" not in str(finish["parameters"]["jsonBody"])
     assert "bundle:" not in str(finish_fallback["parameters"]["jsonBody"])
     assert PREPARE in str(review["parameters"]["jsonBody"])

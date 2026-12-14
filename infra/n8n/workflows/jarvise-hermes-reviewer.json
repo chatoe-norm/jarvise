@@ -168,7 +168,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ signal_id: $('POST hermes review prepare').item.json.review.signal_id, claim_id: $('POST hermes review prepare').item.json.review.claim_id, raw: $json.body.raw, run_id: $json.body.run_id, model: $json.body.model, usage: $json.body.usage, error: $json.body.error, fallback: false }) }}",
+        "jsonBody": "={{ JSON.stringify({ signal_id: $('POST hermes review prepare').item.json.review.signal_id, claim_id: $('POST hermes review prepare').item.json.review.claim_id, receipt: $json.body.receipt }) }}",
         "options": {
           "timeout": 30000
         }
@@ -179,7 +179,7 @@
       "typeVersion": 4.2,
       "position": [1120, 0],
       "retryOnFail": false,
-      "notes": "Jobs re-reads the bundle it stored at prepare. This body has no bundle, so a copy held by n8n is not sent. Timeout 30000 ms is fixed: n8n cannot read a trader setting. Finish does one Telegram send whose client timeout is 15 s. No retry: a second finish must not send a second message."
+      "notes": "Jobs re-reads the bundle it stored at prepare. This body carries only the ids and the receipt hermes-ingest signed; jobs settles from the receipt alone and rejects a finish without one, so a relayed model, usage or output cannot be changed on the way. Timeout 30000 ms is fixed: n8n cannot read a trader setting. Finish does one Telegram send whose client timeout is 15 s. No retry: a second finish must not send a second message."
     },
     {
       "parameters": {
@@ -304,7 +304,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ signal_id: $('POST hermes review prepare').item.json.review.signal_id, claim_id: $('POST hermes review prepare').item.json.review.claim_id, raw: $json.body.raw, run_id: $json.body.run_id, model: $json.body.model, usage: $json.body.usage, error: $json.body.error, fallback: true }) }}",
+        "jsonBody": "={{ JSON.stringify({ signal_id: $('POST hermes review prepare').item.json.review.signal_id, claim_id: $('POST hermes review prepare').item.json.review.claim_id, receipt: $json.body.receipt }) }}",
         "options": {
           "timeout": 30000
         }
@@ -315,7 +315,7 @@
       "typeVersion": 4.2,
       "position": [1960, 120],
       "retryOnFail": false,
-      "notes": "Second finish, fallback true. Jobs refuses a third try. Same fixed 30000 ms timeout as the first finish. This node has no outgoing connection."
+      "notes": "Second finish, with the fallback attempt's receipt. Jobs rejects a receipt for any attempt other than the open one, so there is no third try. Same fixed 30000 ms timeout as the first finish. This node has no outgoing connection."
     },
     {
       "parameters": {
@@ -336,7 +336,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ signal_id: $('POST hermes review prepare').item.json.review.signal_id, claim_id: $('POST hermes review prepare').item.json.review.claim_id, status_code: $json.statusCode || null, error: ($json.body && $json.body.error) || null }) }}",
+        "jsonBody": "={{ JSON.stringify({ signal_id: $('POST hermes review prepare').item.json.review.signal_id, claim_id: $('POST hermes review prepare').item.json.review.claim_id, attempt: 'primary', status_code: $json.statusCode || null, error: ($json.body && $json.body.error) || null, receipt: ($json.body && $json.body.receipt) || null }) }}",
         "options": {
           "timeout": 30000
         }
@@ -347,7 +347,7 @@
       "typeVersion": 4.2,
       "position": [840, 220],
       "retryOnFail": false,
-      "notes": "Primary /review did not return 200, or returned nothing. Jobs refunds only status_code 429 with error busy (ticket spent, no run started) and leaves the card unclaimed until REVIEWER_MAX_CLAIM_ATTEMPTS. Anything else may have started a run: the reservation is spent and the card is not requeued. No owner message."
+      "notes": "Primary /review did not return 200, or returned nothing. Jobs refunds only a signed receipt for this attempt with status_code 429 and error busy (ticket spent, no run started) and leaves the card unclaimed until REVIEWER_MAX_CLAIM_ATTEMPTS. Anything else may have started a run: the reservation is spent and the card is not requeued. No owner message."
     },
     {
       "parameters": {
@@ -368,7 +368,7 @@
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ signal_id: $('POST hermes review prepare').item.json.review.signal_id, claim_id: $('POST hermes review prepare').item.json.review.claim_id, status_code: $json.statusCode || null, error: ($json.body && $json.body.error) || null }) }}",
+        "jsonBody": "={{ JSON.stringify({ signal_id: $('POST hermes review prepare').item.json.review.signal_id, claim_id: $('POST hermes review prepare').item.json.review.claim_id, attempt: 'fallback', status_code: $json.statusCode || null, error: ($json.body && $json.body.error) || null, receipt: ($json.body && $json.body.receipt) || null }) }}",
         "options": {
           "timeout": 30000
         }

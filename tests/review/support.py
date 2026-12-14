@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -130,3 +131,59 @@ def finish_body(
     if extra:
         body.update(extra)
     return body
+
+
+def _receipt_for(
+    signal_id: str, claim_id: str, attempt: str, status_code: int, reply: Mapping[str, Any]
+) -> str:
+    from jarvise_intel.receipt import issue_receipt
+    from jarvise_intel.ticket import attempt_id_for
+
+    ticket = {
+        "attempt": attempt,
+        "attempt_id": attempt_id_for(claim_id, attempt),
+        "claim_id": claim_id,
+        "signal_id": signal_id,
+    }
+    return issue_receipt(os.environ["JARVISE_HERMES_REVIEW_TICKET_KEY"], ticket, status_code, reply)
+
+
+def signed(body: Any) -> Any:
+    """A finish body as n8n delivers it: ids plus the hermes-ingest receipt.
+
+    ``fallback`` True signs the fallback attempt. Every other field is the
+    signed reply. A body that already has a receipt, or no ids, is unchanged.
+    """
+    if not isinstance(body, Mapping) or "receipt" in body:
+        return body
+    signal_id = body.get("signal_id")
+    claim_id = body.get("claim_id")
+    if not isinstance(signal_id, str) or not signal_id or not isinstance(claim_id, str) or not claim_id:
+        return body
+    attempt = "fallback" if body.get("fallback") is True else "primary"
+    reply = {key: value for key, value in body.items() if key not in ("signal_id", "claim_id", "fallback")}
+    return {
+        "signal_id": signal_id,
+        "claim_id": claim_id,
+        "receipt": _receipt_for(signal_id, claim_id, attempt, 200, reply),
+    }
+
+
+def signed_release(body: Any) -> Any:
+    """A release body as n8n delivers it. A reply with an integer status gets a receipt.
+
+    ``attempt`` defaults to primary. A body with no reply status (n8n timeout or
+    reset) carries no receipt, as in production.
+    """
+    if not isinstance(body, Mapping) or "receipt" in body:
+        return body
+    signal_id = body.get("signal_id")
+    claim_id = body.get("claim_id")
+    if not isinstance(signal_id, str) or not signal_id or not isinstance(claim_id, str) or not claim_id:
+        return body
+    attempt = body.get("attempt") or "primary"
+    out: dict[str, Any] = {"signal_id": signal_id, "claim_id": claim_id, "attempt": attempt}
+    status = body.get("status_code")
+    if isinstance(status, int) and not isinstance(status, bool):
+        out["receipt"] = _receipt_for(signal_id, claim_id, str(attempt), status, {"error": body.get("error")})
+    return out

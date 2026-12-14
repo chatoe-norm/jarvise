@@ -19,6 +19,8 @@ from tests.review.support import (
     open_review_db,
     reviewer_settings,
     signal_bytes,
+    signed,
+    signed_release,
 )
 
 from jarvise_review.bundle import build_review_bundle
@@ -117,7 +119,7 @@ def test_prepare_stores_one_claim_and_finish_sends_once(db: Any) -> None:
     assert before == []
     done = finish_review(
         db,
-        finish_body(prepared, prepared["bundle"]),
+        signed(finish_body(prepared, prepared["bundle"])),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink,
@@ -138,7 +140,7 @@ def test_b6_timeout_error_and_invalid_json(db: Any) -> None:
     bundle = prepared["bundle"]
     retry = finish_review(
         db,
-        finish_body(prepared, bundle, raw="not-json", cost_usd=None),
+        signed(finish_body(prepared, bundle, raw="not-json", cost_usd=None)),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink,
@@ -148,7 +150,7 @@ def test_b6_timeout_error_and_invalid_json(db: Any) -> None:
     assert sink.reviews == []
     refused = finish_review(
         db,
-        finish_body(prepared, bundle, error="timeout", fallback=True, model=FALLBACK, cost_usd=None),
+        signed(finish_body(prepared, bundle, error="timeout", fallback=True, model=FALLBACK, cost_usd=None)),
         now_ms=NOW_MS + 2,
         settings=enabled_settings(),
         send=sink,
@@ -166,14 +168,14 @@ def test_b6_timeout_error_and_invalid_json(db: Any) -> None:
     assert again is not None
     finish_review(
         db,
-        finish_body(again, again["bundle"], raw="nope"),
+        signed(finish_body(again, again["bundle"], raw="nope")),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink_json,
     )
     invalid = finish_review(
         db,
-        finish_body(again, again["bundle"], raw="{", fallback=True, model=FALLBACK),
+        signed(finish_body(again, again["bundle"], raw="{", fallback=True, model=FALLBACK)),
         now_ms=NOW_MS + 2,
         settings=enabled_settings(),
         send=sink_json,
@@ -187,14 +189,14 @@ def test_b6_timeout_error_and_invalid_json(db: Any) -> None:
     assert errored is not None
     finish_review(
         db,
-        finish_body(errored, errored["bundle"], error="error"),
+        signed(finish_body(errored, errored["bundle"], error="error")),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink_error,
     )
     closed_error = finish_review(
         db,
-        finish_body(errored, errored["bundle"], error="error", fallback=True, model=FALLBACK),
+        signed(finish_body(errored, errored["bundle"], error="error", fallback=True, model=FALLBACK)),
         now_ms=NOW_MS + 2,
         settings=enabled_settings(),
         send=sink_error,
@@ -210,11 +212,13 @@ def test_b7_cross_check_flag_uses_the_stored_bundle(db: Any) -> None:
     assert prepared is not None
     done = finish_review(
         db,
-        finish_body(
-            prepared,
-            prepared["bundle"],
-            verdict="pass",
-            extra={"bundle": {"verdict": "pass"}, "verdict": "pass"},
+        signed(
+            finish_body(
+                prepared,
+                prepared["bundle"],
+                verdict="pass",
+                extra={"bundle": {"verdict": "pass"}, "verdict": "pass"},
+            )
         ),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
@@ -235,7 +239,7 @@ def test_d3_one_fallback_then_stop(db: Any) -> None:
     bundle = prepared["bundle"]
     first = finish_review(
         db,
-        finish_body(prepared, bundle, error="timeout"),
+        signed(finish_body(prepared, bundle, error="timeout")),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink,
@@ -244,7 +248,7 @@ def test_d3_one_fallback_then_stop(db: Any) -> None:
     assert first["sent"] is False
     passed = finish_review(
         db,
-        finish_body(prepared, bundle, model=FALLBACK, fallback=True),
+        signed(finish_body(prepared, bundle, model=FALLBACK, fallback=True)),
         now_ms=NOW_MS + 2,
         settings=enabled_settings(),
         send=sink,
@@ -255,7 +259,7 @@ def test_d3_one_fallback_then_stop(db: Any) -> None:
     assert "fallback" in sink.reviews[0]
     third = finish_review(
         db,
-        finish_body(prepared, bundle, model=FALLBACK, fallback=True),
+        signed(finish_body(prepared, bundle, model=FALLBACK, fallback=True)),
         now_ms=NOW_MS + 3,
         settings=enabled_settings(),
         send=sink,
@@ -269,14 +273,14 @@ def test_d3_one_fallback_then_stop(db: Any) -> None:
     assert other is not None
     finish_review(
         db,
-        finish_body(other, other["bundle"], error="hermes_down"),
+        signed(finish_body(other, other["bundle"], error="hermes_down")),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink_fail,
     )
     failed = finish_review(
         db,
-        finish_body(other, other["bundle"], error="hermes_down", model=FALLBACK, fallback=True),
+        signed(finish_body(other, other["bundle"], error="hermes_down", model=FALLBACK, fallback=True)),
         now_ms=NOW_MS + 2,
         settings=enabled_settings(),
         send=sink_fail,
@@ -285,7 +289,7 @@ def test_d3_one_fallback_then_stop(db: Any) -> None:
     assert failed["sent"] is False
     extra = finish_review(
         db,
-        finish_body(other, other["bundle"], error="hermes_down", model=FALLBACK, fallback=True),
+        signed(finish_body(other, other["bundle"], error="hermes_down", model=FALLBACK, fallback=True)),
         now_ms=NOW_MS + 3,
         settings=enabled_settings(),
         send=sink_fail,
@@ -301,8 +305,8 @@ def test_d5_and_f4_finish_twice_sends_one_message(db: Any) -> None:
     assert prepared is not None
     body = finish_body(prepared, prepared["bundle"])
     settings = enabled_settings()
-    first = finish_review(db, body, now_ms=NOW_MS + 1, settings=settings, send=sink)
-    second = finish_review(db, body, now_ms=NOW_MS + 2, settings=settings, send=sink)
+    first = finish_review(db, signed(body), now_ms=NOW_MS + 1, settings=settings, send=sink)
+    second = finish_review(db, signed(body), now_ms=NOW_MS + 2, settings=settings, send=sink)
     assert first["sent"] is True
     assert second["sent"] is False
     assert second["duplicate"] is True
@@ -362,7 +366,7 @@ def test_d6_concurrent_prepare_and_finish(tmp_path: Path) -> None:
                 finish_barrier.wait(timeout=5)
                 finish_review(
                     conn,
-                    finish_body(prepared, prepared["bundle"]),
+                    signed(finish_body(prepared, prepared["bundle"])),
                     now_ms=NOW_MS + 5,
                     settings=settings,
                     send=sink,
@@ -394,11 +398,13 @@ def test_f1_finish_ignores_a_tampered_bundle_copy(db: Any) -> None:
     assert stored["verdict"] == "reject"
     done = finish_review(
         db,
-        finish_body(
-            prepared,
-            stored,
-            verdict="reject",
-            extra={"bundle": {"verdict": "pass", "failing": []}, "verdict": "pass"},
+        signed(
+            finish_body(
+                prepared,
+                stored,
+                verdict="reject",
+                extra={"bundle": {"verdict": "pass", "failing": []}, "verdict": "pass"},
+            )
         ),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
@@ -441,7 +447,7 @@ def test_f3_expired_claim_keeps_the_reservation_and_sends_nothing(db: Any) -> No
     ttl_ms = 600 * 1000
     done = finish_review(
         db,
-        finish_body(prepared, prepared["bundle"], cost_usd=None),
+        signed(finish_body(prepared, prepared["bundle"], cost_usd=None)),
         now_ms=NOW_MS + ttl_ms,
         settings=enabled_settings(),
         send=sink,
@@ -462,16 +468,17 @@ def test_f6_primary_retry_is_once_and_the_second_primary_is_refused(db: Any) -> 
     assert prepared is not None
     settings = enabled_settings()
     body = finish_body(prepared, prepared["bundle"], error="timeout")
-    first = finish_review(db, body, now_ms=NOW_MS + 1, settings=settings, send=sink)
+    first = finish_review(db, signed(body), now_ms=NOW_MS + 1, settings=settings, send=sink)
     assert first["retry_with"] == FALLBACK
-    second = finish_review(db, body, now_ms=NOW_MS + 2, settings=settings, send=sink)
-    assert second["refused"] is True
-    assert second["reason"] == "no_third_try"
+    second = finish_review(db, signed(body), now_ms=NOW_MS + 2, settings=settings, send=sink)
+    # The open attempt is now the fallback, so a second primary reply is stale.
+    assert second["rejected"] is True
+    assert second["reason"] == "stale_attempt"
     assert second["sent"] is False
     assert sink.reviews == []
     early = finish_review(
         db,
-        finish_body(prepared, prepared["bundle"], model=FALLBACK, fallback=True),
+        signed(finish_body(prepared, prepared["bundle"], model=FALLBACK, fallback=True)),
         now_ms=NOW_MS + 3,
         settings=enabled_settings(),
         send=Sink(),
@@ -487,13 +494,13 @@ def test_f6_fallback_before_retry_is_armed_is_refused(db: Any) -> None:
     assert prepared is not None
     refused = finish_review(
         db,
-        finish_body(prepared, prepared["bundle"], model=FALLBACK, fallback=True),
+        signed(finish_body(prepared, prepared["bundle"], model=FALLBACK, fallback=True)),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink,
     )
-    assert refused["refused"] is True
-    assert refused["reason"] == "fallback_not_armed"
+    assert refused["rejected"] is True
+    assert refused["reason"] == "stale_attempt"
     assert sink.reviews == []
     assert _row(db, "p1")["status"] == "claimed"
 
@@ -502,7 +509,7 @@ def test_f7_unknown_signal_or_claim_sends_nothing(db: Any) -> None:
     sink = Sink()
     missing = finish_review(
         db,
-        {"signal_id": "nope", "claim_id": "nope", "raw": "{}", "model": PRIMARY},
+        signed({"signal_id": "nope", "claim_id": "nope", "raw": "{}", "model": PRIMARY}),
         now_ms=NOW_MS,
         settings=enabled_settings(),
         send=sink,
@@ -514,7 +521,7 @@ def test_f7_unknown_signal_or_claim_sends_nothing(db: Any) -> None:
     assert prepared is not None
     mismatch = finish_review(
         db,
-        finish_body(prepared, prepared["bundle"]) | {"claim_id": "other-claim"},
+        signed(finish_body(prepared, prepared["bundle"]) | {"claim_id": "other-claim"}),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink,
@@ -530,7 +537,7 @@ def test_wrong_model_is_cannot_assess_and_is_not_retried(db: Any) -> None:
     assert prepared is not None
     done = finish_review(
         db,
-        finish_body(prepared, prepared["bundle"], model="gpt-6.0-sol"),
+        signed(finish_body(prepared, prepared["bundle"], model="gpt-6.0-sol")),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink,
@@ -563,7 +570,7 @@ def test_d2_records_the_settled_cost(db: Any) -> None:
     assert prepared is not None
     finish_review(
         db,
-        finish_body(prepared, prepared["bundle"], cost_usd=0.25),
+        signed(finish_body(prepared, prepared["bundle"], cost_usd=0.25)),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink,
@@ -581,14 +588,16 @@ def test_reported_overrun_is_recorded_and_alerted(db: Any) -> None:
     assert prepared is not None
     finish_review(
         db,
-        {
-            "signal_id": "p1",
-            "claim_id": prepared["claim_id"],
-            "raw": model_raw(prepared["bundle"]),
-            "model": PRIMARY,
-            "run_id": "run-9",
-            "usage": {"cost_usd": 4.5},
-        },
+        signed(
+            {
+                "signal_id": "p1",
+                "claim_id": prepared["claim_id"],
+                "raw": model_raw(prepared["bundle"]),
+                "model": PRIMARY,
+                "run_id": "run-9",
+                "usage": {"cost_usd": 4.5},
+            }
+        ),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink,
@@ -597,14 +606,16 @@ def test_reported_overrun_is_recorded_and_alerted(db: Any) -> None:
     assert any(text.startswith("LLM cost overrun") for text in sink.texts)
     finish_review(
         db,
-        {
-            "signal_id": "p1",
-            "claim_id": prepared["claim_id"],
-            "raw": model_raw(prepared["bundle"]),
-            "model": PRIMARY,
-            "run_id": "run-9",
-            "usage": {"cost_usd": 4.5},
-        },
+        signed(
+            {
+                "signal_id": "p1",
+                "claim_id": prepared["claim_id"],
+                "raw": model_raw(prepared["bundle"]),
+                "model": PRIMARY,
+                "run_id": "run-9",
+                "usage": {"cost_usd": 4.5},
+            }
+        ),
         now_ms=NOW_MS + 2,
         settings=enabled_settings(),
         send=sink,
@@ -634,14 +645,14 @@ def test_c3_cap_timeout_and_hermes_down_do_not_edit_or_message_the_main_card(db:
         snap = signal_bytes(db)
         finish_review(
             db,
-            finish_body(prepared, prepared["bundle"], error=error),
+            signed(finish_body(prepared, prepared["bundle"], error=error)),
             now_ms=NOW_MS + 1,
             settings=enabled_settings(),
             send=sink,
         )
         finish_review(
             db,
-            finish_body(prepared, prepared["bundle"], error=error, model=FALLBACK, fallback=True),
+            signed(finish_body(prepared, prepared["bundle"], error=error, model=FALLBACK, fallback=True)),
             now_ms=NOW_MS + 2,
             settings=enabled_settings(),
             send=sink,
@@ -667,12 +678,14 @@ def test_token_price_books_the_run_and_a_second_reservation_can_refuse_fallback(
     assert prepared is not None
     done = finish_review(
         db,
-        finish_body(
-            prepared,
-            prepared["bundle"],
-            error="timeout",
-            cost_usd=None,
-            extra={"usage": {"input_tokens": 300_000, "output_tokens": 0}},
+        signed(
+            finish_body(
+                prepared,
+                prepared["bundle"],
+                error="timeout",
+                cost_usd=None,
+                extra={"usage": {"input_tokens": 300_000, "output_tokens": 0}},
+            )
         ),
         now_ms=NOW_MS + 1,
         settings=settings,
@@ -693,11 +706,13 @@ def test_zero_tokens_book_the_full_reservation(db: Any) -> None:
     assert prepared is not None
     finish_review(
         db,
-        finish_body(
-            prepared,
-            prepared["bundle"],
-            cost_usd=0,
-            extra={"usage": {"input_tokens": 0, "output_tokens": 0}},
+        signed(
+            finish_body(
+                prepared,
+                prepared["bundle"],
+                cost_usd=0,
+                extra={"usage": {"input_tokens": 0, "output_tokens": 0}},
+            )
         ),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
@@ -716,7 +731,9 @@ def test_release_refunds_until_the_attempt_cap(db: Any) -> None:
     assert first is not None
     released = release_unstarted(
         db,
-        {"signal_id": "p1", "claim_id": first["claim_id"], "status_code": 429, "error": "busy"},
+        signed_release(
+            {"signal_id": "p1", "claim_id": first["claim_id"], "status_code": 429, "error": "busy"}
+        ),
         now_ms=NOW_MS + 1,
         settings=settings,
     )
@@ -730,7 +747,9 @@ def test_release_refunds_until_the_attempt_cap(db: Any) -> None:
     assert second["claim_id"] != first["claim_id"]
     stopped = release_unstarted(
         db,
-        {"signal_id": "p1", "claim_id": second["claim_id"], "status_code": 429, "error": "busy"},
+        signed_release(
+            {"signal_id": "p1", "claim_id": second["claim_id"], "status_code": 429, "error": "busy"}
+        ),
         now_ms=NOW_MS + 3,
         settings=settings,
     )
@@ -755,7 +774,7 @@ def test_delivery_failure_is_not_delivered_and_is_not_resent(db: Any) -> None:
     assert prepared is not None
     done = finish_review(
         db,
-        finish_body(prepared, prepared["bundle"]),
+        signed(finish_body(prepared, prepared["bundle"])),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink,
@@ -767,7 +786,7 @@ def test_delivery_failure_is_not_delivered_and_is_not_resent(db: Any) -> None:
     assert row["sent_message_id"] is None
     finish_review(
         db,
-        finish_body(prepared, prepared["bundle"]),
+        signed(finish_body(prepared, prepared["bundle"])),
         now_ms=NOW_MS + 2,
         settings=enabled_settings(),
         send=sink,
@@ -785,7 +804,7 @@ def test_a_positive_message_id_marks_delivered(db: Any) -> None:
     assert prepared is not None
     done = finish_review(
         db,
-        finish_body(prepared, prepared["bundle"]),
+        signed(finish_body(prepared, prepared["bundle"])),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink,

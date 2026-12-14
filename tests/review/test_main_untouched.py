@@ -23,6 +23,7 @@ from tests.review.support import (
     open_review_db,
     reviewer_settings,
     signal_bytes,
+    signed,
 )
 
 from jarvise.jobs import JobHandler, run_hermes_review_finish, run_hermes_review_prepare
@@ -165,7 +166,7 @@ def test_c1_main_card_bytes_match_when_the_reviewer_is_off_or_on(tmp_path: Path)
         assert signal_bytes(conn) == baseline
         finish_review(
             conn,
-            finish_body(prepared, prepared["bundle"]),
+            signed(finish_body(prepared, prepared["bundle"])),
             now_ms=NOW_MS + 1,
             settings=enabled_settings(),
             send=sink,
@@ -207,19 +208,21 @@ def test_c3_reviewer_failure_leaves_the_sent_row_unchanged(tmp_path: Path) -> No
         assert signal_bytes(conn) == baseline
         finish_review(
             conn,
-            finish_body(prepared, prepared["bundle"], error="hermes_down"),
+            signed(finish_body(prepared, prepared["bundle"], error="hermes_down")),
             now_ms=NOW_MS + 1,
             settings=enabled_settings(),
             send=sink,
         )
         finish_review(
             conn,
-            finish_body(
-                prepared,
-                prepared["bundle"],
-                error="hermes_down",
-                model="gpt-6.1-sol",
-                fallback=True,
+            signed(
+                finish_body(
+                    prepared,
+                    prepared["bundle"],
+                    error="hermes_down",
+                    model="gpt-6.1-sol",
+                    fallback=True,
+                )
             ),
             now_ms=NOW_MS + 2,
             settings=enabled_settings(),
@@ -297,7 +300,7 @@ def test_c1_c3_main_sender_payload_matches_when_the_reviewer_is_off_on_or_failin
         assert prepared is not None
         finish_review(
             on_conn,
-            finish_body(prepared, prepared["bundle"]),
+            signed(finish_body(prepared, prepared["bundle"])),
             now_ms=int(row["sent_at_ms"]) + 1,
             settings=enabled_settings(),
             send=sink,
@@ -319,20 +322,22 @@ def test_c1_c3_main_sender_payload_matches_when_the_reviewer_is_off_on_or_failin
         assert claimed is not None
         finish_review(
             bad_conn,
-            finish_body(claimed, claimed["bundle"], error="hermes_down", cost_usd=None),
+            signed(finish_body(claimed, claimed["bundle"], error="hermes_down", cost_usd=None)),
             now_ms=int(bad_row["sent_at_ms"]) + 1,
             settings=enabled_settings(),
             send=failed,
         )
         finish_review(
             bad_conn,
-            finish_body(
-                claimed,
-                claimed["bundle"],
-                error="hermes_down",
-                model="gpt-6.1-sol",
-                fallback=True,
-                cost_usd=None,
+            signed(
+                finish_body(
+                    claimed,
+                    claimed["bundle"],
+                    error="hermes_down",
+                    model="gpt-6.1-sol",
+                    fallback=True,
+                    cost_usd=None,
+                )
             ),
             now_ms=int(bad_row["sent_at_ms"]) + 2,
             settings=enabled_settings(),

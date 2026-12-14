@@ -15,6 +15,8 @@ from tests.review.support import (
     enabled_settings,
     insert_signal,
     open_review_db,
+    signed,
+    signed_release,
 )
 
 from jarvise_review.job import finish_review, prepare_review, release_unstarted
@@ -68,7 +70,7 @@ def test_n1_unsure_release_is_spent_and_not_requeued(db: Any, reply: dict[str, A
     settings = enabled_settings()
     prepared = _claim(db, "p1", settings, sink)
     body = {"signal_id": "p1", "claim_id": prepared["claim_id"], **reply}
-    result = release_unstarted(db, body, now_ms=NOW_MS + 1, settings=settings)
+    result = release_unstarted(db, signed_release(body), now_ms=NOW_MS + 1, settings=settings)
     assert result["refunded"] is False
     assert result["spent"] is True
     assert result["retry"] is False
@@ -82,7 +84,9 @@ def test_n1_unsure_release_is_spent_and_not_requeued(db: Any, reply: dict[str, A
     assert again is None
     assert sink.texts == []
     # A second release of the same claim changes nothing.
-    assert release_unstarted(db, body, now_ms=NOW_MS + 3, settings=settings)["duplicate"] is True
+    assert (
+        release_unstarted(db, signed_release(body), now_ms=NOW_MS + 3, settings=settings)["duplicate"] is True
+    )
     assert _row(db, "p1")["cost_usd"] == 1.0
 
 
@@ -91,7 +95,7 @@ def test_n1_busy_429_refunds_and_requeues(db: Any) -> None:
     settings = enabled_settings()
     prepared = _claim(db, "p1", settings, sink)
     body = {"signal_id": "p1", "claim_id": prepared["claim_id"], "status_code": 429, "error": "busy"}
-    result = release_unstarted(db, body, now_ms=NOW_MS + 1, settings=settings)
+    result = release_unstarted(db, signed_release(body), now_ms=NOW_MS + 1, settings=settings)
     assert result["refunded"] is True
     assert result["retry"] is True
     assert _row(db, "p1")["status"] == "unclaimed"
@@ -104,13 +108,15 @@ def test_n1_unsure_fallback_release_spends_both_attempts(db: Any) -> None:
     prepared = _claim(db, "p1", settings, sink)
     armed = finish_review(
         db,
-        {
-            "signal_id": "p1",
-            "claim_id": prepared["claim_id"],
-            "error": "timeout",
-            "usage": {"cost_usd": 0.3},
-            "fallback": False,
-        },
+        signed(
+            {
+                "signal_id": "p1",
+                "claim_id": prepared["claim_id"],
+                "error": "timeout",
+                "usage": {"cost_usd": 0.3},
+                "fallback": False,
+            }
+        ),
         now_ms=NOW_MS + 1,
         settings=settings,
         send=sink,
@@ -118,7 +124,15 @@ def test_n1_unsure_fallback_release_spends_both_attempts(db: Any) -> None:
     assert armed["retry_with"] == "gpt-6.1-sol"
     result = release_unstarted(
         db,
-        {"signal_id": "p1", "claim_id": prepared["claim_id"], "status_code": None, "error": None},
+        signed_release(
+            {
+                "signal_id": "p1",
+                "claim_id": prepared["claim_id"],
+                "attempt": "fallback",
+                "status_code": None,
+                "error": None,
+            }
+        ),
         now_ms=NOW_MS + 2,
         settings=settings,
     )
@@ -139,8 +153,10 @@ def test_n1_workflow_sends_status_and_error_and_never_claims_not_started() -> No
     raw = WORKFLOW.read_text(encoding="utf-8")
     assert "not_started" not in raw
     nodes = _nodes()
-    for name in RELEASES:
+    for name, attempt in zip(RELEASES, ("primary", "fallback"), strict=True):
         body = str(nodes[name]["parameters"]["jsonBody"])
+        assert f"attempt: '{attempt}'" in body
+        assert "receipt: ($json.body && $json.body.receipt) || null" in body
         assert "status_code: $json.statusCode || null" in body
         assert "error: ($json.body && $json.body.error) || null" in body
         assert "reason" not in body

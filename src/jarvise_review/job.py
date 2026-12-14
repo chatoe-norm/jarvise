@@ -11,6 +11,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from jarvise_ingest.db import transaction
+from jarvise_intel.receipt import read_receipt
 from jarvise_intel.review_usage import run_tokens
 from jarvise_intel.ticket import bundle_digest, issue_ticket
 from jarvise_review.bundle import H1_MS, H4_MS, build_review_bundle
@@ -435,16 +436,46 @@ def _send_overrun(conn: sqlite3.Connection, signal_id: str, text: str, send: Sen
 # N1: the only /review reply that proves no Hermes run started and none can
 # start later. hermes-ingest spends the ticket before it takes the slot, so a
 # 429 busy leaves nothing that can run. Every other failure, including an n8n
-# timeout or reset with no reply, may have started a run.
+# timeout or reset with no reply, may have started a run. Only a signed
+# receipt for the open attempt can prove it; relayed fields cannot.
 _NOT_STARTED = frozenset({(429, "busy")})
+_ATTEMPTS = ("primary", "fallback")
 
 
-def _not_started(body: Mapping[str, Any]) -> bool:
-    status = body.get("status_code")
-    error = body.get("error")
-    if isinstance(status, bool) or not isinstance(status, int) or not isinstance(error, str):
+def _row_attempt(row: sqlite3.Row) -> str:
+    """The attempt an open claim is waiting on."""
+    return "fallback" if int(row["retry_count"]) >= 1 else "primary"
+
+
+def _receipt(body: Mapping[str, Any], signal_id: str, claim_id: str) -> dict[str, Any] | None:
+    """The hermes-ingest receipt for this claim, or None."""
+    payload = read_receipt(body.get("receipt"), _ticket_key())
+    if payload is None or payload["signal_id"] != signal_id or payload["claim_id"] != claim_id:
+        return None
+    return payload
+
+
+def _not_started(receipt: Mapping[str, Any] | None) -> bool:
+    if receipt is None:
         return False
-    return (status, error) in _NOT_STARTED
+    error = receipt["reply"].get("error")
+    return isinstance(error, str) and (receipt["status_code"], error) in _NOT_STARTED
+
+
+def _receipt_body(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """The finish body jobs settles from: the signed reply, never relayed fields."""
+    reply = {
+        key: value
+        for key, value in receipt["reply"].items()
+        if key not in ("signal_id", "claim_id", "fallback", "attempt", "receipt")
+    }
+    return {
+        **reply,
+        "signal_id": receipt["signal_id"],
+        "claim_id": receipt["claim_id"],
+        "attempt": receipt["attempt"],
+        "fallback": receipt["attempt"] == "fallback",
+    }
 
 
 def release_unstarted(
@@ -456,7 +487,10 @@ def release_unstarted(
 ) -> dict[str, Any]:
     """Called when /review did not return 200. Refund only a definitive not-started.
 
-    N1: ``status_code`` 429 with ``error`` busy refunds the open reservation.
+    N1: a signed receipt for the open attempt with ``status_code`` 429 and
+    ``error`` busy refunds the open reservation. The body names ``attempt``
+    (the receipt wins when present); a release for an attempt that is not
+    the open one changes nothing.
     ``claim_attempts`` still counts: at the cap the row is terminal
     ``released``, below it the row returns to ``unclaimed``. Anything else
     (no reply, 5xx, 401, 409, a missing or odd field) is unsure: the
@@ -469,6 +503,10 @@ def release_unstarted(
     claim_id = body.get("claim_id")
     if not isinstance(signal_id, str) or signal_id == "" or not isinstance(claim_id, str) or claim_id == "":
         return _rejected("unknown_claim")
+    receipt = _receipt(body, signal_id, claim_id)
+    attempt = receipt["attempt"] if receipt is not None else body.get("attempt")
+    if attempt not in _ATTEMPTS:
+        return _rejected("unknown_attempt")
     with transaction(conn):
         row = conn.execute(
             "SELECT * FROM hermes_review WHERE signal_id = ?",
@@ -484,7 +522,9 @@ def release_unstarted(
                 "retry_with": None,
                 "released": False,
             }
-        if not _not_started(body):
+        if attempt != _row_attempt(row):
+            return _rejected("stale_attempt")
+        if not _not_started(receipt):
             reserved = round(max(float(row["reserved_usd"]), 0.0), 6)
             _keep_reservation(conn, signal_id, now_ms, reserved)
             return {
@@ -534,13 +574,23 @@ def finish_review(
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
-    """Re-read the stored bundle, settle the claim, and send at most one message."""
+    """Re-read the stored bundle, settle the claim, and send at most one message.
+
+    Only a signed hermes-ingest receipt for this claim's open attempt is used
+    (N1, N3). Relayed ``raw``, ``model``, ``usage`` and ``error`` are ignored. No
+    receipt, or one for another attempt, is rejected and changes nothing;
+    the claim then expires with its reservation spent.
+    """
     if not isinstance(body, Mapping):
         return _rejected("bad_body")
     signal_id = body.get("signal_id")
     claim_id = body.get("claim_id")
     if not isinstance(signal_id, str) or signal_id == "" or not isinstance(claim_id, str) or claim_id == "":
         return _rejected("unknown_claim")
+    receipt = _receipt(body, signal_id, claim_id)
+    if receipt is None or receipt["status_code"] != 200:
+        return _rejected("bad_receipt")
+    body = _receipt_body(receipt)
     body = _with_key_delta(conn, body, signal_id, claim_id, read_usage, sleep, monotonic)
     ttl_ms = review_int(settings, "REVIEWER_CLAIM_TTL_S") * 1000
     primary = review_text(settings, "REVIEWER_MODEL")
@@ -557,6 +607,10 @@ def finish_review(
         ).fetchone()
         if row is None or str(row["claim_id"]) != claim_id:
             result = _rejected("unknown_claim")
+        elif str(row["status"]) == "claimed" and body["attempt"] != _row_attempt(row):
+            # A late or replayed reply for another attempt. It must not settle
+            # or close the attempt that is open now.
+            result = _rejected("stale_attempt")
         elif now_ms - int(row["claimed_at_ms"]) >= ttl_ms and str(row["status"]) == "claimed":
             reserved = float(row["reserved_usd"])
             model = str(row["model"]) if isinstance(row["model"], str) and row["model"] else primary
@@ -587,7 +641,10 @@ def finish_review(
             stored = row["bundle_json"]
             bundle = json.loads(stored) if isinstance(stored, str) and stored else None
             if not isinstance(bundle, dict):
-                _refund_unstarted(conn, signal_id, now_ms)
+                # A run happened. Book the larger of the reservation and the receipt.
+                reserved = max(float(row["reserved_usd"]), 0.0)
+                cost, _basis = settle_cost(body, reserved, _attempt_model(row, primary), settings)
+                _keep_reservation(conn, signal_id, now_ms, round(max(cost, reserved), 6))
                 result = {
                     "ok": True,
                     "verdict": "cannot_assess",
@@ -711,8 +768,9 @@ def _with_key_delta(
         """
         SELECT key_usage_before_usd FROM hermes_review
         WHERE signal_id = ? AND claim_id = ? AND status = 'claimed'
+          AND (retry_count >= 1) = ?
         """,
-        (signal_id, claim_id),
+        (signal_id, claim_id, 1 if body.get("attempt") == "fallback" else 0),
     ).fetchone()
     if row is None:
         return body

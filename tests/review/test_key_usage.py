@@ -23,6 +23,7 @@ from tests.review.support import (
     finish_body,
     insert_signal,
     open_review_db,
+    signed,
 )
 
 from jarvise_review import key_usage
@@ -116,7 +117,7 @@ def _run(
 
     done = finish_review(
         db,
-        finish_body(prepared, prepared["bundle"], cost_usd=cost_usd, extra={"usage": usage}),
+        signed(finish_body(prepared, prepared["bundle"], cost_usd=cost_usd, extra={"usage": usage})),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink,
@@ -231,7 +232,7 @@ def test_missing_key_books_the_reservation(db: sqlite3.Connection, monkeypatch: 
     assert stored["key_usage_before_usd"] is None
     finish_review(
         db,
-        finish_body(prepared, prepared["bundle"], cost_usd=0.2, extra={"usage": TOKENS}),
+        signed(finish_body(prepared, prepared["bundle"], cost_usd=0.2, extra={"usage": TOKENS})),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink,
@@ -298,7 +299,7 @@ def test_fallback_attempt_starts_at_the_last_key_reading(db: sqlite3.Connection)
     assert prepared is not None
     first = finish_review(
         db,
-        finish_body(prepared, prepared["bundle"], error="timeout", extra={"usage": TOKENS}),
+        signed(finish_body(prepared, prepared["bundle"], error="timeout", extra={"usage": TOKENS})),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink,
@@ -310,7 +311,9 @@ def test_fallback_attempt_starts_at_the_last_key_reading(db: sqlite3.Connection)
     assert row["key_usage_before_usd"] == 30.5
     finish_review(
         db,
-        finish_body(prepared, prepared["bundle"], model=FALLBACK, fallback=True, extra={"usage": TOKENS}),
+        signed(
+            finish_body(prepared, prepared["bundle"], model=FALLBACK, fallback=True, extra={"usage": TOKENS})
+        ),
         now_ms=NOW_MS + 2,
         settings=enabled_settings(),
         send=sink,
@@ -334,7 +337,7 @@ def test_fallback_after_a_failed_read_has_no_start_and_books_the_reservation(db:
     assert prepared is not None
     finish_review(
         db,
-        finish_body(prepared, prepared["bundle"], error="timeout", extra={"usage": TOKENS}),
+        signed(finish_body(prepared, prepared["bundle"], error="timeout", extra={"usage": TOKENS})),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink,
@@ -345,7 +348,9 @@ def test_fallback_after_a_failed_read_has_no_start_and_books_the_reservation(db:
     assert row["cost_usd"] == 1.0
     finish_review(
         db,
-        finish_body(prepared, prepared["bundle"], model=FALLBACK, fallback=True, extra={"usage": TOKENS}),
+        signed(
+            finish_body(prepared, prepared["bundle"], model=FALLBACK, fallback=True, extra={"usage": TOKENS})
+        ),
         now_ms=NOW_MS + 2,
         settings=enabled_settings(),
         send=sink,

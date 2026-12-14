@@ -15,6 +15,7 @@ from tests.review.support import (
     finish_body,
     insert_signal,
     open_review_db,
+    signed,
 )
 
 from jarvise_review.job import finish_review, prepare_review
@@ -89,11 +90,13 @@ def test_n4_finish_books_the_higher_provider_cost(db: Any) -> None:
     assert prepared is not None
     finish_review(
         db,
-        finish_body(
-            prepared,
-            prepared["bundle"],
-            cost_usd=None,
-            extra={"usage": {"input_tokens": 1000, "output_tokens": 1000, "cost": 0.6}},
+        signed(
+            finish_body(
+                prepared,
+                prepared["bundle"],
+                cost_usd=None,
+                extra={"usage": {"input_tokens": 1000, "output_tokens": 1000, "cost": 0.6}},
+            )
         ),
         now_ms=NOW_MS + 1,
         settings=settings,

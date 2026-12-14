@@ -15,6 +15,7 @@ from collections.abc import Callable
 from typing import Any
 
 from jarvise_intel.gateway import GatewayConfig, GatewayError, RunResult, run_research
+from jarvise_intel.receipt import issue_receipt
 from jarvise_intel.review_admission import release_review, try_acquire_review
 from jarvise_intel.review_settings import ReviewSettings
 from jarvise_intel.review_tickets import TicketStoreError, consume_ticket
@@ -60,10 +61,38 @@ def handle_review(
     A run whose tokens pass the ticket's ``max_tokens`` returns ``cost_cap``
     with its usage, and the output is dropped. The deadline still stops it.
 
+    N1/N3: every reply to a verified ticket carries ``receipt``, signed with
+    the ticket key and bound to the ticket's claim and attempt. Jobs settles
+    from the receipt only, so n8n relays it and nothing else matters.
+
     The caller's ``fallback`` bit is ignored. The model and the attempt come
     from the ticket, and the model must be exactly ``REVIEWER_MODEL`` or
     ``REVIEWER_FALLBACK_MODEL`` on this process.
     """
+    ticket: dict[str, Any] | None = None
+
+    def keep(verified: dict[str, Any]) -> None:
+        nonlocal ticket
+        ticket = verified
+
+    code, reply = _review(
+        settings, body, keep, open_url=open_url, sleep=sleep, monotonic=monotonic, now_ms=now_ms
+    )
+    if ticket is not None:
+        reply["receipt"] = issue_receipt(settings.ticket_key, ticket, code, reply)
+    return code, reply
+
+
+def _review(
+    settings: ReviewSettings,
+    body: dict[str, Any],
+    keep: Callable[[dict[str, Any]], None],
+    *,
+    open_url: Any,
+    sleep: Callable[[float], None] | None,
+    monotonic: Callable[[], float] | None,
+    now_ms: int | None,
+) -> tuple[int, dict[str, Any]]:
     clock = int(time.time() * 1000) if now_ms is None else now_ms
     if not settings.enabled:
         return 200, cannot_assess("disabled")
@@ -72,6 +101,7 @@ def handle_review(
     ticket = verify_ticket(body.get("ticket"), settings.ticket_key, now_ms=clock)
     if ticket is None:
         return 401, cannot_assess("ticket")
+    keep(ticket)
     raw_bundle = body.get("bundle")
     if not isinstance(raw_bundle, dict) or not _bundle_matches(raw_bundle, str(ticket["bundle_sha256"])):
         return 401, cannot_assess("ticket_bundle")
