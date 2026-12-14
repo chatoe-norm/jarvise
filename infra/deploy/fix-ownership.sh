@@ -25,16 +25,8 @@ else
   chown -R "$uid:$gid" data/analytics data/nlm data/.cache data/hermes-context data/hermes-external data/hermes-external-context 2>/dev/null || true
   chown -R "$uid:$gid" data/hermes/adapter data/hermes/adapter-smoke data/hermes/pilot-digests data/hermes/digests
 fi
-# A missing gateway config is rendered from env (openrouter / HERMES_MODEL, cli =
-# web + managed no_mcp block). The blank-template seed is only the fallback when
-# HERMES_MODEL cannot be resolved, so hermes-redeploy.sh's 'missing' render mode
-# finds the file present afterwards and only checks it.
-gateway_cfg=data/hermes/gateway/config.yaml
-if [[ ! -e "$gateway_cfg" && ! -L "$gateway_cfg" ]] && python3 infra/deploy/render_hermes_config.py --template config/hermes/config.yaml.template --output "$gateway_cfg" --env-file .env; then
-  :
-else
-  python3 infra/docker/hermes_config_toolsets.py --seed data/hermes/gateway/config.yaml --template config/hermes/config.yaml.template
-fi
+# The gateway config.yaml is NOT written here: the Hermes step (hermes_deploy.py)
+# is its only publisher, after a --check and inside its own admitted span.
 chown -R "$hermes_uid:$hermes_gid" data/hermes/gateway
 # Adapter, smoke admission dir, smoke pilot dir, and canonical digests stay on JARVISE_UID.
 # Do not chown data/hermes/gateway here (that tree is HERMES_UID above).
