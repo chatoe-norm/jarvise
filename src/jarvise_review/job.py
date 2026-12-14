@@ -373,6 +373,13 @@ def _rejected(reason: str) -> dict[str, Any]:
     return {"ok": False, "rejected": True, "reason": reason, "sent": False, "retry_with": None}
 
 
+def _token_cap_text(tokens: int, cost: float, reserved: float) -> str:
+    return (
+        f"LLM token cap hit: run used {tokens} tokens, past its signed cap. "
+        f"Booked {cost:.6f} USD of a {reserved:.6f} USD reservation; the output was dropped."
+    )
+
+
 def _overrun_text(cost: float, reserved: float) -> str:
     return f"LLM cost overrun: run cost {cost:.6f} USD exceeds reservation {reserved:.6f} USD."
 
@@ -827,7 +834,8 @@ def _finish_over_cap(
 ) -> tuple[dict[str, Any], str | None]:
     """N3: a run past its cap is terminal. Real cost is booked, the output is not
     used, no fallback is armed, and no review is sent. The overrun alert fires
-    when the cost passes the reservation."""
+    when the cost passes the reservation; a token-only breach sends the token
+    cap alert instead (N3)."""
     signal_id = str(row["signal_id"])
     reserved = float(row["reserved_usd"])
     model = _attempt_model(row, primary)
@@ -858,8 +866,11 @@ def _finish_over_cap(
         "cross_check": False,
         "cost_usd": total,
     }
-    overrun = _overrun_text(attempt_cost, reserved) if cost_overrun(attempt_cost, reserved) else None
-    return result, overrun
+    if cost_overrun(attempt_cost, reserved):
+        return result, _overrun_text(attempt_cost, reserved)
+    # N3: past the signed token cap but under the reservation in dollars. Still
+    # a breach of the per-run cap, so the owner hears about it.
+    return result, _token_cap_text(run_tokens(body.get("usage")), attempt_cost, reserved)
 
 
 def _next_before(body: Mapping[str, Any]) -> float | None:

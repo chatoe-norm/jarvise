@@ -140,6 +140,12 @@ def test_n3_ingest_cost_cap_is_terminal_with_no_fallback(db: Any) -> None:
     assert sink.reviews == []
     assert _row(db, "p1")["cost_usd"] == 0.175
     assert _row(db, "p1")["retry_count"] == 0
+    # 0.175 USD is under the reservation, but the token cap was breached: one alert.
+    assert [text for text in sink.texts if text.startswith("LLM token cap hit")] == [
+        "LLM token cap hit: run used 70000 tokens, past its signed cap. "
+        "Booked 0.175000 USD of a 1.000000 USD reservation; the output was dropped."
+    ]
+    assert _row(db, "p1")["overrun_delivery"] == "delivered"
 
 
 class _Resp:
