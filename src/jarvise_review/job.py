@@ -33,6 +33,7 @@ from jarvise_review.spend import (
     cost_overrun,
     deliver_alert,
     exposure_usd,
+    month_key,
     reservation_allowed,
     run_token_cap,
     settle_cost,
@@ -508,6 +509,10 @@ def _send_overrun(conn: sqlite3.Connection, signal_id: str, text: str, send: Sen
 # timeout or reset with no reply, may have started a run. Only a signed
 # receipt for the open attempt can prove it; relayed fields cannot.
 _NOT_STARTED = frozenset({(429, "busy")})
+# Decision c: hermes-ingest refused these after spending the ticket and before
+# calling Hermes, and its signed receipt says so. The reservation is refunded,
+# the card ends released, and the owner hears once per error per UTC month.
+_PRE_HERMES = frozenset({"profile_or_key", "token_reuse", "model", "ticket_store"})
 _ATTEMPTS = ("primary", "fallback")
 
 
@@ -688,6 +693,8 @@ def finish_review(
     if receipt is None or receipt["status_code"] != 200:
         return _rejected("bad_receipt")
     body = _receipt_body(receipt)
+    if body.get("error") in _PRE_HERMES:
+        return _refused_before_run(conn, body, signal_id, claim_id, now_ms=now_ms, send=send)
     body = _with_key_delta(conn, body, signal_id, claim_id, read_usage, sleep, monotonic)
     ttl_ms = review_int(settings, "REVIEWER_CLAIM_TTL_S") * 1000
     primary = review_text(settings, "REVIEWER_MODEL")
@@ -847,6 +854,73 @@ def finish_review(
         if overrun_error is not None:
             result["overrun_error"] = overrun_error
     result["timeout_s"] = timeout_s
+    return result
+
+
+def _refused_before_run(
+    conn: sqlite3.Connection,
+    body: Mapping[str, Any],
+    signal_id: str,
+    claim_id: str,
+    *,
+    now_ms: int,
+    send: Send,
+) -> dict[str, Any]:
+    """Decision c: refund a proven non-start, end the card, alert the owner once."""
+    error = str(body["error"])
+    alert_key = f"refusal:{error}:{month_key(now_ms)}"
+    text: str | None = None
+    with transaction(conn):
+        row = conn.execute("SELECT * FROM hermes_review WHERE signal_id = ?", (signal_id,)).fetchone()
+        if row is None or str(row["claim_id"]) != claim_id:
+            return _rejected("unknown_claim")
+        if str(row["status"]) != "claimed":
+            return {"ok": True, "duplicate": True, "sent": False, "retry_with": None}
+        if body.get("attempt") != _row_attempt(row):
+            return _rejected("stale_attempt")
+        _refund_unstarted(conn, signal_id, now_ms)
+        seen = conn.execute(
+            "SELECT delivery FROM hermes_review_budget_alert WHERE month_key = ?", (alert_key,)
+        ).fetchone()
+        if seen is None:
+            conn.execute(
+                """
+                INSERT INTO hermes_review_budget_alert (month_key, sent_at_ms, total_usd, delivery)
+                VALUES (?, ?, 0, 'pending')
+                """,
+                (alert_key, now_ms),
+            )
+            text = (
+                f"LLM reviewer setup alert: a card was refused before Hermes ran ({error}). No cost was booked and "
+                "the card was released. Check the reviewer setup. Further cards with this error "
+                "this month are released without a message."
+            )
+    result: dict[str, Any] = {
+        "ok": True,
+        "verdict": "cannot_assess",
+        "refused_before_run": error,
+        "released": True,
+        "refunded": True,
+        "sent": False,
+        "retry_with": None,
+        "cost_usd": round(float(row["cost_usd"]), 6),
+    }
+    if text is not None:
+        try:
+            message_id = valid_message_id(send(text))
+            delivery, failure = ("delivered", None) if message_id is not None else ("failed", "delivery_failed")
+        except Exception as exc:
+            message_id, delivery, failure = None, "uncertain", type(exc).__name__
+        conn.execute(
+            """
+            UPDATE hermes_review_budget_alert
+            SET sent_message_id = ?, delivery = ?, delivery_error = ?
+            WHERE month_key = ?
+            """,
+            (message_id, delivery, failure, alert_key),
+        )
+        conn.commit()
+        result["alert"] = delivery
     return result
 
 

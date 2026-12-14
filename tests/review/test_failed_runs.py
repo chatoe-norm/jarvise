@@ -190,6 +190,9 @@ NOT_RETRYABLE = (
 )
 
 
+PRE_HERMES = ("profile_or_key", "token_reuse", "model", "ticket_store")
+
+
 @pytest.mark.parametrize("error", NOT_RETRYABLE)
 def test_no_fallback_for_an_error_that_is_not_retryable(db: Any, error: str) -> None:
     sink = Sink()
@@ -209,10 +212,15 @@ def test_no_fallback_for_an_error_that_is_not_retryable(db: Any, error: str) -> 
     )
     assert result["retry_with"] is None
     row = db.execute("SELECT * FROM hermes_review WHERE signal_id = 'p1'").fetchone()
-    assert row["status"] == "finished"
     assert row["retry_count"] == 0
-    # One reservation, spent. Not two.
-    assert row["cost_usd"] == 1.0
+    if error in PRE_HERMES:
+        # Decision c: a signed pre-Hermes refusal is refunded and the card released.
+        assert row["status"] == "released"
+        assert row["cost_usd"] == 0
+    else:
+        assert row["status"] == "finished"
+        # One reservation, spent. Not two.
+        assert row["cost_usd"] == 1.0
     assert sink.reviews == []
 
 
