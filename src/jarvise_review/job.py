@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from jarvise_ingest.db import transaction
-from jarvise_intel.ticket import issue_ticket
+from jarvise_intel.ticket import bundle_digest, issue_ticket
 from jarvise_review.bundle import H1_MS, H4_MS, build_review_bundle
 from jarvise_review.message import format_owner_message, send_owner_message
 from jarvise_review.settings_view import review_int, review_text
@@ -50,6 +50,7 @@ def _sign(
     model: str,
     now_ms: int,
     settings: TraderSettings,
+    bundle: Mapping[str, Any],
 ) -> str:
     return issue_ticket(
         key=key,
@@ -59,6 +60,7 @@ def _sign(
         model=model,
         now_ms=now_ms,
         ttl_s=review_int(settings, "REVIEWER_TICKET_TTL_S"),
+        bundle_sha256=bundle_digest(bundle),
     )
 
 
@@ -315,6 +317,7 @@ def prepare_review(
             model=model,
             now_ms=now_ms,
             settings=settings,
+            bundle=bundle,
         )
         conn.execute(
             "UPDATE hermes_review SET model = ? WHERE signal_id = ? AND status = 'claimed'",
@@ -702,6 +705,7 @@ def _arm_fallback(
         model=fallback_model,
         now_ms=now_ms,
         settings=settings,
+        bundle=bundle,
     )
     armed: dict[str, Any] = {
         "ok": True,

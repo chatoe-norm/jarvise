@@ -1,6 +1,7 @@
 """HMAC ticket for one reviewer attempt. Jobs signs. hermes-ingest verifies.
 
-The payload binds signal_id, claim_id, attempt, model, and exp_ms. The
+The payload binds signal_id, claim_id, attempt, attempt_id, bundle_sha256,
+model, and exp_ms (N2). hermes-ingest also spends each attempt_id once. The
 shared secret is ``JARVISE_HERMES_REVIEW_TICKET_KEY``. This module does not
 read the environment and does not log the key.
 """
@@ -11,9 +12,46 @@ import base64
 import hashlib
 import hmac
 import json
+import re
+from collections.abc import Mapping
 from typing import Any
 
 _ATTEMPTS = frozenset({"primary", "fallback"})
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _canonical(value: Any) -> Any:
+    """Every number becomes a float, so n8n's JSON round trip hashes the same.
+
+    JavaScript prints 1.0 as 1. Both ends are Python, and a double survives
+    JSON.parse and JSON.stringify unchanged, so float() on both ends agrees.
+    """
+    if isinstance(value, bool) or value is None or isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, Mapping):
+        return {str(key): _canonical(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_canonical(item) for item in value]
+    raise TypeError("bundle")
+
+
+def bundle_digest(bundle: Mapping[str, Any]) -> str:
+    """sha256 hex of the canonical bundle JSON."""
+    text = json.dumps(
+        _canonical(bundle),
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def attempt_id_for(claim_id: str, attempt: str) -> str:
+    """One id per claim and attempt. claim_id is a fresh uuid4 per claim."""
+    return hashlib.sha256(f"{claim_id}:{attempt}".encode()).hexdigest()
 
 
 def issue_ticket(
@@ -25,14 +63,19 @@ def issue_ticket(
     model: str,
     now_ms: int,
     ttl_s: int,
+    bundle_sha256: str,
 ) -> str:
-    """Return ``body.sig``. A bad attempt or clock is a programmer error."""
+    """Return ``body.sig``. A bad attempt, clock, or digest is a programmer error."""
     if attempt not in _ATTEMPTS:
         raise ValueError("attempt")
     if not key or ttl_s < 1 or now_ms < 0:
         raise ValueError("ticket")
+    if not _HEX64.fullmatch(bundle_sha256):
+        raise ValueError("bundle_sha256")
     payload = {
         "attempt": attempt,
+        "attempt_id": attempt_id_for(claim_id, attempt),
+        "bundle_sha256": bundle_sha256,
         "claim_id": claim_id,
         "exp_ms": now_ms + ttl_s * 1000,
         "model": model,
@@ -70,6 +113,8 @@ def verify_ticket(token: object, key: str, *, now_ms: int) -> dict[str, Any] | N
     signal_id = payload.get("signal_id")
     claim_id = payload.get("claim_id")
     exp_ms = payload.get("exp_ms")
+    attempt_id = payload.get("attempt_id")
+    digest = payload.get("bundle_sha256")
     if attempt not in _ATTEMPTS:
         return None
     if not isinstance(model, str) or model == "":
@@ -78,12 +123,18 @@ def verify_ticket(token: object, key: str, *, now_ms: int) -> dict[str, Any] | N
         return None
     if not isinstance(claim_id, str) or claim_id == "":
         return None
+    if not isinstance(attempt_id, str) or attempt_id != attempt_id_for(claim_id, attempt):
+        return None
+    if not isinstance(digest, str) or not _HEX64.fullmatch(digest):
+        return None
     if isinstance(exp_ms, bool) or not isinstance(exp_ms, int):
         return None
     if now_ms > exp_ms:
         return None
     return {
         "attempt": attempt,
+        "attempt_id": attempt_id,
+        "bundle_sha256": digest,
         "claim_id": claim_id,
         "exp_ms": exp_ms,
         "model": model,

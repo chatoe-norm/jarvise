@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ast
 import json
+import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
@@ -23,7 +25,7 @@ from jarvise_intel.gateway import RunResult
 from jarvise_intel.review import handle_review
 from jarvise_intel.review_admission import reset_review_admission, review_handles
 from jarvise_intel.review_settings import load_review_settings
-from jarvise_intel.ticket import issue_ticket
+from jarvise_intel.ticket import bundle_digest, issue_ticket
 
 TICKET_KEY = "review-ticket-key-test"
 
@@ -42,6 +44,7 @@ _FORBIDDEN = {
     "jarvise_paper",
     "jarvise_trade",
 }
+_STORE_ROOT = tempfile.TemporaryDirectory(prefix="review-tickets-")
 _REVIEW_SOURCES = (
     ROOT / "src" / "jarvise_intel" / "review.py",
     ROOT / "src" / "jarvise_intel" / "review_settings.py",
@@ -77,9 +80,32 @@ def _settings(**extra: str):
         "HERMES_PROVIDER": "openrouter",
         "HERMES_REVIEWER_ENABLED": "1",
         "JARVISE_HERMES_REVIEW_TICKET_KEY": TICKET_KEY,
+        "JARVISE_HERMES_REVIEW_TICKET_DIR": f"{_STORE_ROOT.name}/{uuid.uuid4().hex}",
     }
     env.update(extra)
     return load_review_settings(env)
+
+
+def _ticket(
+    *,
+    bundle: Any = None,
+    claim_id: str | None = None,
+    attempt: str = "primary",
+    model: str = "gpt-6.2-sol",
+    now_ms: int = 1_700_000_000_000,
+    ttl_s: int = 600,
+) -> str:
+    """A signed ticket bound to *bundle* (default ``{"a": 1}``) and a fresh claim."""
+    return issue_ticket(
+        key=TICKET_KEY,
+        signal_id="sig",
+        claim_id=uuid.uuid4().hex if claim_id is None else claim_id,
+        attempt=attempt,
+        model=model,
+        now_ms=now_ms,
+        ttl_s=ttl_s,
+        bundle_sha256=bundle_digest({"a": 1} if bundle is None else bundle),
+    )
 
 
 def _attach(settings: Any, body: dict[str, Any]) -> dict[str, Any]:
@@ -87,15 +113,8 @@ def _attach(settings: Any, body: dict[str, Any]) -> dict[str, Any]:
         return body
     attempt = "fallback" if body.get("fallback") is True else "primary"
     model = settings.fallback_model if attempt == "fallback" else settings.model
-    ticket = issue_ticket(
-        key=TICKET_KEY,
-        signal_id="sig",
-        claim_id="claim-1",
-        attempt=attempt,
-        model=model,
-        now_ms=1_700_000_000_000,
-        ttl_s=600,
-    )
+    bundle = body.get("bundle")
+    ticket = _ticket(bundle=bundle if isinstance(bundle, dict) else {}, attempt=attempt, model=model)
     merged = dict(body)
     merged["ticket"] = ticket
     return merged
@@ -249,15 +268,7 @@ def test_g1_review_body_limit_and_ingest_stays_4096(tmp_path: Path, monkeypatch:
     port = server.server_address[1]
     try:
         now_ms = int(time.time() * 1000)
-        ticket = issue_ticket(
-            key=TICKET_KEY,
-            signal_id="sig",
-            claim_id="claim-http",
-            attempt="primary",
-            model="gpt-6.2-sol",
-            now_ms=now_ms,
-            ttl_s=600,
-        )
+        ticket = _ticket(bundle={"note": "x" * 5000}, now_ms=now_ms)
         wide = json.dumps({"bundle": {"note": "x" * 5000}, "ticket": ticket}).encode("utf-8")
         assert 4096 < len(wide) <= 65536
         status, body = _post(port, "/review", wide, REVIEW_TOKEN)
@@ -390,7 +401,9 @@ def test_g3_review_and_ingest_tokens_are_separate(tmp_path: Path, monkeypatch: p
         assert status == 401
 
         status, body = _post(port, "/review", b"{}", REVIEW_TOKEN)
-        assert status != 401
+        # The bearer passes. The missing ticket is a 401 of its own (N2).
+        assert body["error"] != "unauthorized"
+        assert body["error"] == "ticket"
 
         status, body = _post(port, "/ingest", b"{}", REVIEW_TOKEN)
         assert status == 401
@@ -577,15 +590,7 @@ def test_ticket_gates_the_call_and_ignores_the_fallback_bit() -> None:
     assert body["error"] == "ticket_key"
     assert calls == []
 
-    bad_model = issue_ticket(
-        key=TICKET_KEY,
-        signal_id="sig",
-        claim_id="claim-1",
-        attempt="primary",
-        model="prefix/gpt-6.2-sol",
-        now_ms=1_700_000_000_000,
-        ttl_s=600,
-    )
+    bad_model = _ticket(model="prefix/gpt-6.2-sol")
     code, body = handle_review(
         _settings(),
         {"bundle": {"a": 1}, "ticket": bad_model},
@@ -595,15 +600,7 @@ def test_ticket_gates_the_call_and_ignores_the_fallback_bit() -> None:
     assert body["error"] == "model"
     assert calls == []
 
-    expired = issue_ticket(
-        key=TICKET_KEY,
-        signal_id="sig",
-        claim_id="claim-1",
-        attempt="primary",
-        model="gpt-6.2-sol",
-        now_ms=1_000,
-        ttl_s=1,
-    )
+    expired = _ticket(now_ms=1_000, ttl_s=1)
     code, body = handle_review(
         _settings(),
         {"bundle": {"a": 1}, "ticket": expired},
@@ -613,15 +610,7 @@ def test_ticket_gates_the_call_and_ignores_the_fallback_bit() -> None:
     assert body["error"] == "ticket"
     assert calls == []
 
-    primary = issue_ticket(
-        key=TICKET_KEY,
-        signal_id="sig",
-        claim_id="claim-1",
-        attempt="primary",
-        model="gpt-6.2-sol",
-        now_ms=1_700_000_000_000,
-        ttl_s=600,
-    )
+    primary = _ticket()
     code, body = handle_review(
         _settings(),
         {"bundle": {"a": 1}, "fallback": True, "ticket": primary},

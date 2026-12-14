@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import re
@@ -15,7 +16,8 @@ from typing import Any
 from jarvise_intel.gateway import GatewayConfig, GatewayError, RunResult, run_research
 from jarvise_intel.review_admission import release_review, try_acquire_review
 from jarvise_intel.review_settings import ReviewSettings
-from jarvise_intel.ticket import verify_ticket
+from jarvise_intel.review_tickets import TicketStoreError, consume_ticket
+from jarvise_intel.ticket import bundle_digest, verify_ticket
 
 _INSTRUCTIONS = "Read the bundle. Answer with one JSON object and no other text."
 _SESSION_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
@@ -47,6 +49,11 @@ def handle_review(
 ) -> tuple[int, dict[str, Any]]:
     """Verify the jobs ticket, then run that model. Fail closed before Hermes.
 
+    N2: a bad ticket or a bundle that does not hash to the ticket's
+    ``bundle_sha256`` is 401. Each attempt_id is spent once; a replay is 409.
+    The ticket is spent before the concurrency slot, so a 429 ``busy`` reply
+    proves no run started and the ticket cannot start one later.
+
     The caller's ``fallback`` bit is ignored. The model and the attempt come
     from the ticket, and the model must be exactly ``REVIEWER_MODEL`` or
     ``REVIEWER_FALLBACK_MODEL`` on this process.
@@ -58,7 +65,11 @@ def handle_review(
         return 200, cannot_assess("ticket_key")
     ticket = verify_ticket(body.get("ticket"), settings.ticket_key, now_ms=clock)
     if ticket is None:
-        return 200, cannot_assess("ticket")
+        return 401, cannot_assess("ticket")
+    raw_bundle = body.get("bundle")
+    if not isinstance(raw_bundle, dict) or not _bundle_matches(raw_bundle, str(ticket["bundle_sha256"])):
+        return 401, cannot_assess("ticket_bundle")
+    bundle: dict[str, Any] = raw_bundle
     base = settings.runs_base()
     if base is None or not settings.key_usable():
         return 200, cannot_assess("profile_or_key")
@@ -71,12 +82,15 @@ def handle_review(
         return 200, cannot_assess("model")
     if ticket["attempt"] == "primary" and requested != settings.model:
         return 200, cannot_assess("model")
-    raw_bundle = body.get("bundle")
-    if isinstance(raw_bundle, dict):
-        bundle: dict[str, Any] = raw_bundle
-    else:
-        bundle = {key: value for key, value in body.items() if key != "ticket"}
     payload = json.dumps(bundle, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    try:
+        first_use = consume_ticket(
+            settings.ticket_store_dir, str(ticket["attempt_id"]), int(ticket["exp_ms"]), clock
+        )
+    except TicketStoreError:
+        return 200, cannot_assess("ticket_store")
+    if not first_use:
+        return 409, cannot_assess("ticket_used")
     handle = try_acquire_review(settings.max_concurrency)
     if handle is None:
         return 429, cannot_assess("busy")
@@ -114,6 +128,14 @@ def handle_review(
         return 200, _success(result, _session_costs(gateway, result.raw, open_url))
     finally:
         release_review(handle)
+
+
+def _bundle_matches(bundle: dict[str, Any], expected: str) -> bool:
+    try:
+        actual = bundle_digest(bundle)
+    except (TypeError, ValueError):
+        return False
+    return hmac.compare_digest(actual, expected)
 
 
 def _accepted(accepted: list[str]) -> str | None:

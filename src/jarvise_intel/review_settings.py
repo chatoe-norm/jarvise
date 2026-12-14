@@ -47,6 +47,8 @@ class ReviewSettings:
     ticket_key: str
     ticket_key_min_chars: int
     ingest_token: str
+    # N2 single-use store. Empty fails closed before Hermes.
+    ticket_store_dir: str = ""
 
     def __repr__(self) -> str:
         return (
@@ -138,7 +140,19 @@ def load_review_settings(env: Mapping[str, str] | None = None) -> ReviewSettings
             source, "REVIEWER_TICKET_KEY_MIN_CHARS", DEFAULT_REVIEW_API_KEY_MIN_CHARS, 8, 256
         ),
         ingest_token=_text(source, "JARVISE_HERMES_INGEST_TOKEN"),
+        ticket_store_dir=_ticket_store_dir(source),
     )
+
+
+def _ticket_store_dir(source: Mapping[str, str]) -> str:
+    """``JARVISE_HERMES_REVIEW_TICKET_DIR``, else ``review-tickets`` under the state volume."""
+    explicit = _text(source, "JARVISE_HERMES_REVIEW_TICKET_DIR")
+    if explicit:
+        return explicit
+    state = _text(source, "JARVISE_HERMES_STATE_DIR")
+    if not state:
+        return ""
+    return os.path.join(state, "review-tickets")
 
 
 def _optional(source: Mapping[str, str], name: str) -> str | None:
