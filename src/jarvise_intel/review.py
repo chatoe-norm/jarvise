@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import re
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable
 from typing import Any
 
@@ -14,6 +18,10 @@ from jarvise_intel.review_settings import ReviewSettings
 from jarvise_intel.ticket import verify_ticket
 
 _INSTRUCTIONS = "Read the bundle. Answer with one JSON object and no other text."
+_SESSION_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_SESSION_TIMEOUT_S = 5.0
+# Hermes v0.23.4 GET /api/sessions/{id}. actual_cost_usd is null in this build.
+_SESSION_COST_KEYS = ("actual_cost_usd", "estimated_cost_usd")
 
 
 def cannot_assess(error: str, run_id: str | None = None) -> dict[str, Any]:
@@ -103,7 +111,7 @@ def handle_review(
             return 200, cannot_assess(exc.category, _accepted(accepted))
         except (TimeoutError, OSError):
             return 200, cannot_assess("transport", _accepted(accepted))
-        return 200, _success(result)
+        return 200, _success(result, _session_costs(gateway, result.raw, open_url))
     finally:
         release_review(handle)
 
@@ -114,8 +122,58 @@ def _accepted(accepted: list[str]) -> str | None:
     return accepted[-1]
 
 
-def _success(result: RunResult) -> dict[str, Any]:
-    usage = result.usage if isinstance(result.usage, dict) else {}
+def _default_open(request: urllib.request.Request, timeout: float) -> Any:
+    return urllib.request.urlopen(request, timeout=timeout)
+
+
+def _cost_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        return None
+    return number
+
+
+def _session_costs(gateway: GatewayConfig, raw: Any, open_url: Any) -> dict[str, float]:
+    """N4: Hermes session dollar fields for the finished run. Empty on any failure.
+
+    /v1/runs usage has tokens and no dollars. The session row has
+    ``estimated_cost_usd``. A failed read leaves jobs with the token estimate,
+    or with the full reservation when there are no tokens either.
+    """
+    session_id = raw.get("session_id") if isinstance(raw, dict) else None
+    if not isinstance(session_id, str) or not _SESSION_ID.fullmatch(session_id):
+        return {}
+    request = urllib.request.Request(
+        f"{gateway.base_url.rstrip('/')}/api/sessions/{session_id}",
+        headers={"Authorization": f"Bearer {gateway.api_key}", "Accept": "application/json"},
+        method="GET",
+    )
+    opener = open_url or _default_open
+    try:
+        with opener(request, _SESSION_TIMEOUT_S) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return {}
+            payload = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError):
+        return {}
+    session = payload.get("session") if isinstance(payload, dict) else None
+    if not isinstance(session, dict):
+        return {}
+    costs: dict[str, float] = {}
+    for key in _SESSION_COST_KEYS:
+        number = _cost_number(session.get(key))
+        if number is not None:
+            costs[key] = number
+    return costs
+
+
+def _success(result: RunResult, costs: dict[str, float] | None = None) -> dict[str, Any]:
+    usage = dict(result.usage) if isinstance(result.usage, dict) else {}
+    for key, number in (costs or {}).items():
+        held = _cost_number(usage.get(key))
+        usage[key] = number if held is None else max(held, number)
     return {
         "ok": True,
         "raw": result.output,

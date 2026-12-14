@@ -154,7 +154,12 @@ def _token_count(value: object) -> int | None:
 
 
 def token_cost_usd(usage: object, model: str, settings: TraderSettings) -> float | None:
-    """USD from input and output token counts. None when the usage cannot be priced."""
+    """USD from token counts. None when the usage cannot be priced.
+
+    Input and output tokens use their own prices. Tokens that ``total_tokens``
+    reports beyond input plus output (reasoning, cache) use the higher of the
+    two prices. A total with no split is priced the same way.
+    """
     if not isinstance(usage, Mapping):
         return None
     keys = _PRICE_KEYS.get(model)
@@ -162,26 +167,37 @@ def token_cost_usd(usage: object, model: str, settings: TraderSettings) -> float
         return None
     incoming = _token_count(usage.get("input_tokens"))
     outgoing = _token_count(usage.get("output_tokens"))
-    if incoming is None or outgoing is None or (incoming == 0 and outgoing == 0):
+    total = _token_count(usage.get("total_tokens"))
+    if incoming is None or outgoing is None:
+        incoming, outgoing = 0, 0
+    extra = 0 if total is None else max(0, total - incoming - outgoing)
+    if incoming == 0 and outgoing == 0 and extra == 0:
         return None
     price_in = review_float(settings, keys[0])
     price_out = review_float(settings, keys[1])
-    cost = (incoming * price_in + outgoing * price_out) / 1_000_000
+    worst = max(price_in, price_out)
+    cost = (incoming * price_in + outgoing * price_out + extra * worst) / 1_000_000
     if not math.isfinite(cost):
         return None
     return round(cost, 6)
 
 
+# Dollar fields a finish body may carry. ``cost`` is OpenRouter ``usage.cost``.
+# ``actual_cost_usd`` and ``estimated_cost_usd`` are Hermes session fields; in
+# v0.23.4 ``actual_cost_usd`` is always null.
+_REPORTED_USAGE_KEYS = ("cost_usd", "cost", "actual_cost_usd", "estimated_cost_usd")
+
+
 def reported_cost_usd(body: Mapping[str, Any]) -> float | None:
-    """A positive finite dollar field. Zero is not a usable cost."""
-    raw = body.get("cost_usd")
+    """The largest positive finite dollar field. Zero is not a usable cost."""
+    candidates: list[object] = [body.get("cost_usd")]
     usage = body.get("usage")
-    if raw is None and isinstance(usage, Mapping):
-        raw = usage.get("cost_usd", usage.get("cost"))
-    number = _finite(raw)
-    if number is None or number <= 0:
+    if isinstance(usage, Mapping):
+        candidates.extend(usage.get(key) for key in _REPORTED_USAGE_KEYS)
+    numbers = [number for number in map(_finite, candidates) if number is not None and number > 0]
+    if not numbers:
         return None
-    return round(number, 6)
+    return round(max(numbers), 6)
 
 
 def settle_cost(
@@ -190,19 +206,25 @@ def settle_cost(
     model: str,
     settings: TraderSettings,
 ) -> tuple[float, str]:
-    """Return ``(cost, basis)``. Basis is ``tokens``, ``reported``, or ``reservation``.
+    """Return ``(cost, basis)``. Basis is ``reported``, ``tokens``, or ``reservation``.
 
-    Token prices win when they are usable. A reported overrun is kept. With
-    neither, the full reservation is spent. The result is never clipped.
+    N4: the cost is the larger of the reported dollar cost and the token
+    estimate, so neither source can book less than the other proves. A tie is
+    ``reported``. With neither, the run may have started and the full
+    reservation is spent. The result is never clipped: real spend is booked.
     """
-    usage = body.get("usage")
-    tokens = token_cost_usd(usage, model, settings)
-    if tokens is not None:
-        return tokens, "tokens"
-    reported = reported_cost_usd(body)
-    if reported is not None:
-        return reported, "reported"
-    return round(max(float(reserved), 0.0), 6), "reservation"
+    known = [
+        (value, basis)
+        for value, basis in (
+            (reported_cost_usd(body), "reported"),
+            (token_cost_usd(body.get("usage"), model, settings), "tokens"),
+        )
+        if value is not None
+    ]
+    if not known:
+        return round(max(float(reserved), 0.0), 6), "reservation"
+    cost, basis = max(known, key=lambda pair: pair[0])
+    return cost, basis
 
 
 def cost_overrun(cost: float, reserved: float) -> bool:
