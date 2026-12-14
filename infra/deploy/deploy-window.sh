@@ -16,9 +16,14 @@
 #
 # Usage:
 #   deploy-window.sh
+#   deploy-window.sh --need SECONDS
 #   deploy-window.sh --check-settings
 #
 # --check-settings validates the settings below and exits. It does not sleep.
+# --need SECONDS also treats a window that starts within SECONDS from now as
+# active, so a restart that takes up to SECONDS (stop grace + recreate +
+# readiness) cannot run into a window. hermes-redeploy.sh and vps-deploy.sh
+# call it this way. SECONDS is a positive integer, at most 7200 (else exit 3).
 #
 # Exit codes:
 #   exit 0  outside every window, the wait finished, or --check-settings is valid
@@ -54,6 +59,11 @@
 # DEPLOY_WINDOW_NOW_EPOCH (test-only) replaces `date +%s` as the start epoch.
 # Slept seconds are still added, so a shimmed `sleep` advances the clock by the
 # argument even when the epoch is frozen. Do not set this on the VPS.
+# Without it, the real clock is read again after every sleep (a clock that
+# steps back keeps the wait going), and the DEPLOY_WINDOW_MAX_WAIT_S budget
+# counts the seconds actually slept, not wall-clock differences.
+# vps-deploy.sh, the production entry point, unsets every DEPLOY_WINDOW_*
+# variable before it runs, so a manual shell cannot shift the ICT table.
 #
 # GitHub Deploy runs vps-deploy.sh under sudo. sudo's env_reset drops
 # DEPLOY_WINDOW_*, so these defaults apply on that path and are changed by PR.
@@ -66,18 +76,22 @@ export LC_ALL=C
 
 max_digits=18
 
-if [[ $# -gt 1 ]]; then
-  echo "usage: deploy-window.sh [--check-settings]" >&2
+usage_exit() {
+  echo "usage: deploy-window.sh [--check-settings | --need SECONDS]" >&2
   exit 2
-fi
+}
 mode="wait"
-if [[ $# -eq 1 ]]; then
-  if [[ "$1" == "--check-settings" ]]; then
-    mode="check"
-  else
-    echo "usage: deploy-window.sh [--check-settings]" >&2
-    exit 2
+need_s=0
+if [[ $# -eq 1 && "$1" == "--check-settings" ]]; then
+  mode="check"
+elif [[ $# -eq 2 && "$1" == "--need" ]]; then
+  if [[ ! "$2" =~ ^[1-9][0-9]{0,3}$ ]] || (( $2 > 7200 )); then
+    echo "invalid --need: not a positive integer of at most 7200 seconds" >&2
+    exit 3
   fi
+  need_s=$2
+elif [[ $# -ne 0 ]]; then
+  usage_exit
 fi
 
 require_pos_int() {
@@ -252,6 +266,52 @@ soonest_end_epoch() {
   printf '%s\n' "$best"
 }
 
+# First minute boundary in (epoch, epoch + need_s] that is inside a window, or
+# nothing. Windows start on a whole local minute, so boundaries are enough.
+next_start_within() {
+  local epoch="$1"
+  local sod b last
+  (( need_s > 0 )) || return 0
+  sod=$(local_sod "$epoch")
+  b=$((epoch + 60 - sod % 60))
+  last=$((epoch + need_s))
+  while (( b <= last )); do
+    if window_active_epoch "$b"; then
+      printf '%s\n' "$b"
+      return 0
+    fi
+    b=$((b + 60))
+  done
+}
+
+# Blocked: inside a window now, or one starts before need_s seconds pass.
+blocked_epoch() {
+  window_active_epoch "$1" || [[ -n "$(next_start_within "$1")" ]]
+}
+
+# Earliest time from which need_s seconds are clear of every window.
+clear_for_need() {
+  local t="$1"
+  local n=0 start
+  while true; do
+    if window_active_epoch "$t"; then
+      t=$(clear_of "$t")
+    else
+      start=$(next_start_within "$t")
+      if [[ -z "$start" ]]; then
+        break
+      fi
+      t=$(clear_of "$start")
+    fi
+    n=$((n + 1))
+    if (( n > 8 )); then
+      printf '::error::no-deploy window: no clear slot of %ss found\n' "$need_s"
+      exit 1
+    fi
+  done
+  printf '%s\n' "$t"
+}
+
 # Walk chained windows (morning into the hour-08 scan slot).
 clear_of() {
   local t="$1"
@@ -287,11 +347,11 @@ current_epoch() {
 }
 
 origin=$(current_epoch)
-if ! window_active_epoch "$origin"; then
+if ! blocked_epoch "$origin"; then
   exit 0
 fi
 
-clear_epoch=$(clear_of "$origin")
+clear_epoch=$(clear_for_need "$origin")
 wait_s=$((clear_epoch - origin))
 if (( wait_s > max_wait )); then
   printf '::error::no-deploy window: waiting %ss until Asia/Bangkok %s exceeds DEPLOY_WINDOW_MAX_WAIT_S (%s); not deploying\n' \
@@ -304,11 +364,15 @@ printf '::notice::no-deploy window: Asia/Bangkok %s, waiting %ss until %s\n' \
 
 slept=0
 while true; do
-  now=$((origin + slept))
-  if ! window_active_epoch "$now"; then
+  if [[ -n "$now_override" ]]; then
+    now=$((origin + slept))
+  else
+    now=$(date +%s)
+  fi
+  if ! blocked_epoch "$now"; then
     exit 0
   fi
-  clear_epoch=$(clear_of "$now")
+  clear_epoch=$(clear_for_need "$now")
   remain=$((clear_epoch - now))
   if (( slept + remain > max_wait )); then
     printf '::error::no-deploy window: waiting %ss until Asia/Bangkok %s exceeds DEPLOY_WINDOW_MAX_WAIT_S (%s); not deploying\n' \

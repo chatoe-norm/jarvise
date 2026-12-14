@@ -497,6 +497,8 @@ Do not `down`. Do not stop `hermes-egress` or `hermes-ingest` for this rollback.
 
 #### Cutover from the out-of-tree override (`/root/hermes-dashboard.compose.yml`)
 
+While this container exists, `infra/deploy/hermes-redeploy.sh` stops with "owner cutover required" (it checks the `com.docker.compose.project.config_files` label) instead of replacing it from the repo compose. Finish the steps below first.
+
 A read-only VPS check on 2026-12-09 found `jarvise-hermes-dashboard-proxy-1` already running, healthy, and publishing `100.89.171.36:9119`. That container exists only through the out-of-tree override `/root/hermes-dashboard.compose.yml`. Its config files are `/opt/jarvise/docker-compose.yml`, `docker-compose.prod.yml`, and `/root/hermes-dashboard.compose.yml`. The override defines the Hermes env and networks and the `hermes-dashboard-proxy` service, mounts the script from `/root/hermes-dashboard-proxy.py` (an old copy), and uses a literal connect-only healthcheck. `main` has no such service, so GitHub Deploy reports `jarvise-hermes-dashboard-proxy-1` as an orphan container.
 
 Merging this branch puts `hermes-dashboard-proxy` in the repo compose, so that orphan note disappears. The service is under profile `hermes`. Paper-stack `up` still does not pass `--profile hermes`, so it never starts the proxy and never stops it. After healthz, `hermes-redeploy.sh` recreates the proxy only when it is already running and stale. Cutover of a proxy that is not yet the repo service stays an owner step. See [deploy-hermes-rebuild.md](deploy-hermes-rebuild.md).

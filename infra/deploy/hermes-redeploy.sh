@@ -12,7 +12,11 @@
 #   label=com.docker.compose.project=jarvise
 #   label=com.docker.compose.service=<service>
 #   status=running
-# A service that is not running is not started. If none are running, exit 0.
+# A service that is not running is not started, unless it is listed in
+# DEPLOY_HERMES_REQUIRED or DEPLOY_HERMES_FORCE or left over from a run that did
+# not finish (see the state file below). If none are selected, exit 0.
+# Every compose call passes --project-name jarvise, so an ambient
+# COMPOSE_PROJECT_NAME cannot point Compose at another project.
 #
 # Exit codes:
 #   exit 0  nothing to do, recreate verified, or --check-settings is valid
@@ -33,6 +37,29 @@
 #   DEPLOY_HERMES_WAIT_S_MAX   default 900
 #   DEPLOY_HERMES_CLOCK_SKEW_S default 5      image Created may lead the commit by this many seconds
 #   DEPLOY_HERMES_CLOCK_SKEW_S_MAX default 300
+#   DEPLOY_HERMES_GATEWAY_WAIT_S default 300  --wait-timeout for hermes (healthcheck
+#                              start_period is 180s); at most DEPLOY_HERMES_WAIT_S_MAX
+#   DEPLOY_HERMES_STOP_GRACE_S default 90     stop_grace_period budgeted per recreate
+#   DEPLOY_HERMES_BUDGET_S     default 1800   whole-run budget; a recreate that would
+#   DEPLOY_HERMES_BUDGET_S_MAX default 3600   pass it is not started (exit 1, rerun)
+#   DEPLOY_HERMES_REQUIRED     default "jarvise-context-mcp hermes-firecrawl-proxy";
+#                              started when stopped or missing. "none" turns it off.
+#   DEPLOY_HERMES_FORCE        default "none"; services recreated even when current
+#                              (first manual rollout: the two required services).
+#   DEPLOY_HERMES_STATE_DIR    default /var/lib/jarvise/hermes-redeploy; holds the
+#                              "pending" list that survives a failed run.
+#   DEPLOY_HERMES_RENDER_CONFIG default missing. Before hermes is recreated,
+#                              data/hermes/gateway/config.yaml is rendered from
+#                              env by render_hermes_config.py (openrouter /
+#                              HERMES_MODEL, cli = web + managed no_mcp block)
+#                              when absent (missing) or always, after a backup
+#                              (force); off skips rendering. The file is then
+#                              checked by hermes_config_toolsets.py --check with
+#                              HERMES_CONTEXT_MCP from env/.env, and a refusal
+#                              stops the run before the gateway moves.
+# Service names must be Hermes-profile services (the default list); jobs, web
+# and other paper services are refused. Error messages name the variable and
+# never echo its value.
 #
 # DEPLOY_WINDOW_SH (test-only) replaces the sibling deploy-window.sh path.
 # It is read from the environment only, not from .env. Do not set it on the VPS.
@@ -43,8 +70,19 @@
 # from DEPLOY_SHA that touches DEPLOY_HERMES_PATHS. Equal StartedAt is not stale.
 # No touching commit means the time check does not apply. Not stale: leave it.
 #
-# Image Created check (verification d): for each recreated service, Created must
-# be >= reference - DEPLOY_HERMES_CLOCK_SKEW_S. The reference is the deployed
+# Also stale: the running container's com.docker.compose.config-hash differs
+# from docker compose config --hash (a Compose-only change), its health is not
+# healthy (or none), or it is forced / pending.
+#
+# Each recreate is gated by deploy-window.sh --need (stop grace + wait), then
+# verified at once: a new container id, running, healthy, the image id this
+# run built, StartedAt after deploy start, and the config hash.
+# A container whose com.docker.compose.project.config_files label is not this
+# checkout's compose files (an owner override) stops the run: owner cutover.
+#
+# Image Created check (verification d, informational): for each recreated service, Created
+# older than reference - DEPLOY_HERMES_CLOCK_SKEW_S is a warning, not a failure
+# (a cached BuildKit result keeps its old Created). The reference is the deployed
 # commit time when that commit touches this image's bake inputs, otherwise the
 # newest commit that touches those bake inputs. A bind-mounted file is in
 # DEPLOY_HERMES_PATHS so it recreates the container, but it is not a bake input:
@@ -76,9 +114,12 @@
 #   in the default list. src/jarvise_context_mcp is: the context MCP runs
 #   python -m jarvise_context_mcp out of the worker image's COPY src.
 #
-# The gateway healthcheck start_period is 180s. DEPLOY_HERMES_WAIT_S default
-# 120 can be short for a cold gateway; raise it (still <= the MAX) if --wait
-# times out. This script does not change that healthcheck.
+# The gateway healthcheck start_period is 180s, so hermes uses
+# DEPLOY_HERMES_GATEWAY_WAIT_S (300). The whole run, window waits included, is
+# capped by DEPLOY_HERMES_BUDGET_S (1800s): deploy.yml allows 40 min for the
+# paper rebuild + 25 min for its window wait + 30 min here, under 100 minutes.
+# A run cut short by the budget leaves the pending list, and the next run
+# finishes it.
 set -euo pipefail
 
 export LC_ALL=C
@@ -100,11 +141,11 @@ require_pos_int() {
   local value="$2"
   local pattern='^[1-9][0-9]*$'
   if [[ ! "$value" =~ $pattern ]]; then
-    echo "invalid ${name}: '${value}' is not a positive integer" >&2
+    echo "invalid ${name}: not a positive integer" >&2
     exit 3
   fi
   if (( ${#value} > max_digits )); then
-    echo "invalid ${name}: '${value}' exceeds ${max_digits} digits" >&2
+    echo "invalid ${name}: exceeds ${max_digits} digits" >&2
     exit 3
   fi
 }
@@ -115,7 +156,7 @@ require_at_most() {
   local max_name="$3"
   local max_value="$4"
   if (( value > max_value )); then
-    echo "invalid ${name}: '${value}' is above ${max_name} (${max_value})" >&2
+    echo "invalid ${name}: above ${max_name} (${max_value})" >&2
     exit 3
   fi
 }
@@ -221,13 +262,11 @@ setting_value() {
     printf '%s' "${!name}"
     return 0
   fi
-  if [[ -f .env ]]; then
-    from_file=$(env_get "$name")
+  # A key present in .env wins even when empty, so NAME= fails validation.
+  if [[ -f .env ]] && from_file=$(awk -F= -v k="$name" '$1==k{sub(/^[^=]*=/,""); print; found=1; exit} END{exit !found}' .env); then
     from_file=${from_file//$'\r'/}
-    if [[ -n "$from_file" ]]; then
-      printf '%s' "$from_file"
-      return 0
-    fi
+    printf '%s' "$from_file"
+    return 0
   fi
   printf '%s' "$default"
 }
@@ -328,6 +367,14 @@ skew_s=$(setting_value DEPLOY_HERMES_CLOCK_SKEW_S 5)
 skew_max=$(setting_value DEPLOY_HERMES_CLOCK_SKEW_S_MAX 300)
 services_raw=$(setting_value DEPLOY_HERMES_SERVICES "$default_services")
 paths_raw=$(setting_value DEPLOY_HERMES_PATHS "$default_paths")
+gateway_wait_s=$(setting_value DEPLOY_HERMES_GATEWAY_WAIT_S 300)
+stop_grace_s=$(setting_value DEPLOY_HERMES_STOP_GRACE_S 90)
+budget_s=$(setting_value DEPLOY_HERMES_BUDGET_S 1800)
+budget_max=$(setting_value DEPLOY_HERMES_BUDGET_S_MAX 3600)
+required_raw=$(setting_value DEPLOY_HERMES_REQUIRED "jarvise-context-mcp hermes-firecrawl-proxy")
+forced_raw=$(setting_value DEPLOY_HERMES_FORCE none)
+state_dir=$(setting_value DEPLOY_HERMES_STATE_DIR /var/lib/jarvise/hermes-redeploy)
+render_mode=$(setting_value DEPLOY_HERMES_RENDER_CONFIG missing)
 
 require_pos_int DEPLOY_HERMES_WAIT_S_MAX "$wait_max"
 require_pos_int DEPLOY_HERMES_CLOCK_SKEW_S_MAX "$skew_max"
@@ -335,6 +382,55 @@ require_pos_int DEPLOY_HERMES_WAIT_S "$wait_s"
 require_pos_int DEPLOY_HERMES_CLOCK_SKEW_S "$skew_s"
 require_at_most DEPLOY_HERMES_WAIT_S "$wait_s" DEPLOY_HERMES_WAIT_S_MAX "$wait_max"
 require_at_most DEPLOY_HERMES_CLOCK_SKEW_S "$skew_s" DEPLOY_HERMES_CLOCK_SKEW_S_MAX "$skew_max"
+require_pos_int DEPLOY_HERMES_BUDGET_S_MAX "$budget_max"
+require_pos_int DEPLOY_HERMES_GATEWAY_WAIT_S "$gateway_wait_s"
+require_pos_int DEPLOY_HERMES_STOP_GRACE_S "$stop_grace_s"
+require_pos_int DEPLOY_HERMES_BUDGET_S "$budget_s"
+require_at_most DEPLOY_HERMES_GATEWAY_WAIT_S "$gateway_wait_s" DEPLOY_HERMES_WAIT_S_MAX "$wait_max"
+require_at_most DEPLOY_HERMES_STOP_GRACE_S "$stop_grace_s" DEPLOY_HERMES_WAIT_S_MAX "$wait_max"
+require_at_most DEPLOY_HERMES_BUDGET_S "$budget_s" DEPLOY_HERMES_BUDGET_S_MAX "$budget_max"
+if [[ ! "$state_dir" =~ ^/[A-Za-z0-9._/-]+$ || "$state_dir" == *..* ]]; then
+  echo "invalid DEPLOY_HERMES_STATE_DIR: not an absolute path" >&2
+  exit 3
+fi
+case "$render_mode" in
+  missing|force|off) ;;
+  *)
+    echo "invalid DEPLOY_HERMES_RENDER_CONFIG: use missing, force, or off" >&2
+    exit 3
+    ;;
+esac
+allowed_services=($default_services)
+
+# parse_service_list NAME RAW: sets svc_list; "none" is the empty list.
+svc_list=()
+parse_service_list() {
+  local name="$1"
+  local raw="$2"
+  local item
+  svc_list=()
+  if [[ "$raw" == "none" ]]; then
+    return 0
+  fi
+  read -r -a svc_list <<< "$raw"
+  if [[ ${#svc_list[@]} -eq 0 ]]; then
+    echo "invalid ${name}: empty (use none)" >&2
+    exit 3
+  fi
+  for item in "${svc_list[@]}"; do
+    case " ${allowed_services[*]} " in
+      *" ${item} "*) ;;
+      *)
+        echo "invalid ${name}: a name is not a Hermes-profile service" >&2
+        exit 3
+        ;;
+    esac
+  done
+}
+parse_service_list DEPLOY_HERMES_REQUIRED "$required_raw"
+required=("${svc_list[@]+"${svc_list[@]}"}")
+parse_service_list DEPLOY_HERMES_FORCE "$forced_raw"
+forced=("${svc_list[@]+"${svc_list[@]}"}")
 
 services=()
 read -r -a services <<< "$services_raw"
@@ -348,13 +444,20 @@ for svc_name in "${services[@]}"; do
     echo "invalid DEPLOY_HERMES_SERVICES: a name does not match ^[a-z0-9][a-z0-9-]*$" >&2
     exit 3
   fi
+  case " ${allowed_services[*]} " in
+    *" ${svc_name} "*) ;;
+    *)
+      echo "invalid DEPLOY_HERMES_SERVICES: a name is not a Hermes-profile service" >&2
+      exit 3
+      ;;
+  esac
 done
 svc_i=0
 svc_j=0
 for (( svc_i=0; svc_i<${#services[@]}; svc_i++ )); do
   for (( svc_j=svc_i+1; svc_j<${#services[@]}; svc_j++ )); do
     if [[ "${services[$svc_i]}" == "${services[$svc_j]}" ]]; then
-      echo "invalid DEPLOY_HERMES_SERVICES: duplicate '${services[$svc_i]}'" >&2
+      echo "invalid DEPLOY_HERMES_SERVICES: duplicate name" >&2
       exit 3
     fi
   done
@@ -446,22 +549,79 @@ else
     "$deploy_sha"
 fi
 
-compose=(docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes)
+compose=(docker compose --project-name jarvise -f docker-compose.yml -f docker-compose.prod.yml --profile hermes)
 script_dir=$(cd "$(dirname "$0")" && pwd)
 window_sh=${DEPLOY_WINDOW_SH:-$script_dir/deploy-window.sh}
+repo_dir=$(pwd -P)
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/hermes-redeploy.XXXXXX")
 mkdir -p "$work/s"
 trap 'rm -rf "$work"' EXIT
 
+if ! mkdir -p "$state_dir" || [[ -L "$state_dir" || ! -d "$state_dir" ]]; then
+  die_error "DEPLOY_HERMES_STATE_DIR is not a usable directory"
+fi
+chmod 0700 "$state_dir" 2>/dev/null || true
+pending_file="$state_dir/pending"
+
+in_list() {
+  local needle="$1"
+  shift
+  local item
+  for item in "$@"; do
+    if [[ "$item" == "$needle" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# A previous run that stopped between its first recreate and its final
+# verification leaves this list behind. Those services are recreated again
+# (started when stopped) and the run fails until all of them verify.
+pending=()
+if [[ -f "$pending_file" ]]; then
+  while IFS= read -r svc_name; do
+    svc_name=${svc_name//$'\r'/}
+    if [[ -n "$svc_name" ]] && in_list "$svc_name" "${allowed_services[@]}" && ! in_list "$svc_name" "${pending[@]+"${pending[@]}"}"; then
+      pending+=("$svc_name")
+    fi
+  done < "$pending_file"
+  if [[ ${#pending[@]} -gt 0 ]]; then
+    printf '::warning::a previous Hermes redeploy did not finish verification for: %s; recreating them\n' "${pending[*]}"
+  fi
+fi
+
+service_must_run() {
+  local svc="$1"
+  in_list "$svc" "${required[@]+"${required[@]}"}" ||
+    in_list "$svc" "${forced[@]+"${forced[@]}"}" ||
+    in_list "$svc" "${pending[@]+"${pending[@]}"}"
+}
+
+service_forced() {
+  local svc="$1"
+  in_list "$svc" "${forced[@]+"${forced[@]}"}" ||
+    in_list "$svc" "${pending[@]+"${pending[@]}"}"
+}
+
+# docker_ps_id SERVICE [all]: sets ps_id (empty when none). Not called in a
+# command substitution, so a die_error here reaches the log and stops the run.
+ps_id=""
 docker_ps_id() {
   local svc="$1"
+  local scope="${2:-running}"
   local ids id count only
-  if ! ids=$(docker ps -q \
-    --filter label=com.docker.compose.project=jarvise \
-    --filter "label=com.docker.compose.service=${svc}" \
-    --filter status=running); then
-    die_error "${svc}: container lookup failed"
+  local filters=(--filter label=com.docker.compose.project=jarvise --filter "label=com.docker.compose.service=${svc}")
+  if [[ "$scope" == "running" ]]; then
+    filters+=(--filter status=running)
+    if ! ids=$(docker ps -q "${filters[@]}"); then
+      die_error "${svc}: container lookup failed"
+    fi
+  else
+    if ! ids=$(docker ps -a -q "${filters[@]}"); then
+      die_error "${svc}: container lookup failed"
+    fi
   fi
   ids=${ids//$'\r'/}
   count=0
@@ -472,21 +632,23 @@ docker_ps_id() {
     only=$id
   done <<< "$ids"
   if (( count > 1 )); then
-    die_error "${svc}: more than one running container for project jarvise"
+    die_error "${svc}: more than one container for project jarvise"
   fi
-  printf '%s\n' "$only"
+  ps_id=$only
 }
+
+inspect_format='{{.State.Status}}|{{.Image}}|{{.Config.Image}}|{{.State.StartedAt}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{index .Config.Labels "com.docker.compose.config-hash"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}'
 
 load_view() {
   local svc="$1"
   local cid="$2"
-  local row status image tag started
+  local row status image tag started health cfg_hash cfg_files
   local irow iid created
-  if ! row=$(docker inspect --format '{{.State.Status}}|{{.Image}}|{{.Config.Image}}|{{.State.StartedAt}}' "$cid"); then
+  if ! row=$(docker inspect --format "$inspect_format" "$cid"); then
     die_error "${svc} verification failed: docker inspect failed"
   fi
   row=${row//$'\r'/}
-  IFS='|' read -r status image tag started <<< "$row"
+  IFS='|' read -r status image tag started health cfg_hash cfg_files <<< "$row"
   if [[ -z "$status" || -z "$image" || -z "$tag" || -z "$started" ]]; then
     die_error "${svc} verification failed: container inspect is missing a field"
   fi
@@ -502,10 +664,16 @@ load_view() {
   view_image=$image
   view_tag=$tag
   view_started_raw=$started
+  view_health=${health:-none}
+  view_cfg_hash=$cfg_hash
+  view_cfg_files=$cfg_files
   view_built=$iid
   view_created_raw=$created
-  if ! view_started_epoch=$(epoch_of_rfc3339 "$started"); then
-    die_error "${svc} verification failed: container StartedAt ${started} is not a timestamp"
+  view_started_epoch=""
+  if [[ "$status" == "running" ]]; then
+    if ! view_started_epoch=$(epoch_of_rfc3339 "$started"); then
+      die_error "${svc} verification failed: container StartedAt ${started} is not a timestamp"
+    fi
   fi
   if ! view_created_epoch=$(epoch_of_rfc3339 "$created"); then
     die_error "${svc} verification failed: image ${tag} Created ${created} is not a timestamp"
@@ -525,6 +693,39 @@ save_view() {
   printf '%s\n' "$view_created_epoch" > "$dir/created_epoch"
 }
 
+# Refuse a container that a compose file outside this checkout created (for
+# example the owner-run /root/hermes-dashboard.compose.yml override). Replacing
+# it from the repo compose is the owner cutover in docs/ops/hermes-stage-a.md.
+check_config_files() {
+  local svc="$1"
+  local files="$2"
+  local file
+  local -a items=()
+  if [[ -z "$files" ]]; then
+    die_error "${svc}: container has no compose config_files label; owner cutover required (docs/ops/hermes-stage-a.md)"
+  fi
+  IFS=',' read -r -a items <<< "$files"
+  for file in "${items[@]}"; do
+    if [[ "$file" != "$repo_dir/docker-compose.yml" && "$file" != "$repo_dir/docker-compose.prod.yml" ]]; then
+      die_error "${svc}: container was created from a compose file outside this checkout; owner cutover required (docs/ops/hermes-stage-a.md)"
+    fi
+  done
+}
+
+want_config_hash() {
+  local svc="$1"
+  local out name hash
+  if ! out=$("${compose[@]}" config --hash "$svc"); then
+    die_error "${svc}: docker compose config --hash failed"
+  fi
+  out=${out//$'\r'/}
+  read -r name hash <<< "$out"
+  if [[ "$name" != "$svc" || ! "$hash" =~ ^[0-9a-f]+$ ]]; then
+    die_error "${svc}: docker compose config --hash returned an unexpected line"
+  fi
+  printf '%s\n' "$hash"
+}
+
 summary_line() {
   local svc="$1"
   local dir="$work/s/$svc"
@@ -536,23 +737,47 @@ summary_line() {
   printf '%s %s created=%s started=%s\n' "$svc" "$short" "$created" "$started"
 }
 
-running_n=0
+: > "$work/running"
+: > "$work/selected"
+: > "$work/stale"
+selected_n=0
 for svc_name in "${services[@]}"; do
-  cid=$(docker_ps_id "$svc_name")
-  if [[ -z "$cid" ]]; then
-    printf '::notice::%s is not running; not starting it\n' "$svc_name"
-    continue
-  fi
-  printf '%s\n' "$svc_name" >> "$work/running"
+  docker_ps_id "$svc_name"
+  cid=$ps_id
   mkdir -p "$work/s/$svc_name"
-  printf '%s\n' "$cid" > "$work/s/$svc_name/cid"
-  running_n=$((running_n + 1))
+  if [[ -z "$cid" ]]; then
+    if ! service_must_run "$svc_name"; then
+      printf '::notice::%s is not running; not starting it\n' "$svc_name"
+      continue
+    fi
+    docker_ps_id "$svc_name" all
+    printf '%s\n' "$ps_id" > "$work/s/$svc_name/cid"
+    if [[ -n "$ps_id" ]]; then
+      load_view "$svc_name" "$ps_id"
+      check_config_files "$svc_name" "$view_cfg_files"
+    fi
+    printf '::notice::%s is not running; it is required, so it is started\n' "$svc_name"
+    printf '%s\n' "$svc_name" >> "$work/stale"
+  else
+    printf '%s\n' "$cid" > "$work/s/$svc_name/cid"
+    printf '%s\n' "$svc_name" >> "$work/running"
+  fi
+  printf '%s\n' "$svc_name" >> "$work/selected"
+  selected_n=$((selected_n + 1))
 done
 
-if (( running_n == 0 )); then
+if (( selected_n == 0 )); then
   printf '::notice::no Hermes-profile service is running\n'
   exit 0
 fi
+
+# Check where each running container came from before building anything.
+while IFS= read -r svc_name; do
+  [[ -n "$svc_name" ]] || continue
+  cid=$(cat "$work/s/$svc_name/cid")
+  load_view "$svc_name" "$cid"
+  check_config_files "$svc_name" "$view_cfg_files"
+done < "$work/running"
 
 build_list=()
 while IFS= read -r svc_name; do
@@ -560,14 +785,23 @@ while IFS= read -r svc_name; do
   if service_has_build "$svc_name"; then
     build_list+=("$svc_name")
   fi
-done < "$work/running"
+done < "$work/selected"
 if [[ ${#build_list[@]} -gt 0 ]]; then
   if ! "${compose[@]}" build "${build_list[@]}"; then
     die_error "docker compose build failed"
   fi
 fi
 
+while IFS= read -r svc_name; do
+  [[ -n "$svc_name" ]] || continue
+  want_config_hash "$svc_name" > "$work/s/$svc_name/want_hash"
+done < "$work/selected"
+
 stale_n=0
+while IFS= read -r svc_name; do
+  [[ -n "$svc_name" ]] || continue
+  stale_n=$((stale_n + 1))
+done < "$work/stale"
 while IFS= read -r svc_name; do
   [[ -n "$svc_name" ]] || continue
   cid=$(cat "$work/s/$svc_name/cid")
@@ -582,10 +816,20 @@ while IFS= read -r svc_name; do
   if (( stale_rc == 2 )); then
     die_error "${svc_name} verification failed: stale check timestamps are unparseable"
   fi
+  reason=""
   if (( stale_rc == 0 )); then
+    reason="image or start time"
+  elif [[ "$view_cfg_hash" != "$(cat "$work/s/$svc_name/want_hash")" ]]; then
+    reason="compose config changed"
+  elif [[ "$view_health" != "healthy" && "$view_health" != "none" ]]; then
+    reason="health ${view_health}"
+  elif service_forced "$svc_name"; then
+    reason="forced or unfinished previous run"
+  fi
+  if [[ -n "$reason" ]]; then
     printf '%s\n' "$svc_name" >> "$work/stale"
     stale_n=$((stale_n + 1))
-    printf '::notice::%s pre-recreate image %s\n' "$svc_name" "$view_image"
+    printf '::notice::%s pre-recreate image %s (%s)\n' "$svc_name" "$view_image" "$reason"
   fi
 done < "$work/running"
 
@@ -594,6 +838,7 @@ if (( stale_n == 0 )); then
     [[ -n "$svc_name" ]] || continue
     summary_line "$svc_name"
   done < "$work/running"
+  rm -f "$pending_file"
   exit 0
 fi
 
@@ -601,14 +846,42 @@ if [[ ! -f "$window_sh" ]]; then
   die_error "deploy window helper is missing"
 fi
 
-while IFS= read -r svc_name; do
-  [[ -n "$svc_name" ]] || continue
-  bash "$window_sh"
-  if ! "${compose[@]}" up -d --no-deps --force-recreate --wait --wait-timeout "$wait_s" "$svc_name"; then
-    die_error "${svc_name} recreate failed"
+# >>> gateway-config
+# Render (when asked) and check the gateway config before hermes is recreated,
+# so a config the guard refuses (unsafe_toolset:cli) never reaches a restart.
+if [[ "$render_mode" != "off" ]] && grep -qxF hermes "$work/stale"; then
+  gateway_config="data/hermes/gateway/config.yaml"
+  render_cmd=(python3 infra/deploy/render_hermes_config.py
+    --template config/hermes/config.yaml.template
+    --output "$gateway_config" --env-file .env)
+  if [[ "$render_mode" == "force" ]]; then
+    "${render_cmd[@]}" --force || die_error "hermes not recreated: rendering config.yaml from env failed"
+  elif [[ ! -e "$gateway_config" && ! -L "$gateway_config" ]]; then
+    "${render_cmd[@]}" || die_error "hermes not recreated: rendering config.yaml from env failed"
   fi
-  printf '%s\n' "$svc_name" >> "$work/recreated"
-done < "$work/stale"
+  if [[ ! -f "$gateway_config" || -L "$gateway_config" ]]; then
+    die_error "hermes not recreated: data/hermes/gateway/config.yaml is not a regular file"
+  fi
+  hermes_uid=$(setting_value HERMES_UID 10000)
+  hermes_gid=$(setting_value HERMES_GID 10000)
+  if [[ "$hermes_uid" =~ ^[0-9]+$ && "$hermes_gid" =~ ^[0-9]+$ ]]; then
+    chown "$hermes_uid:$hermes_gid" "$gateway_config" 2>/dev/null || true
+  fi
+  if ! HERMES_CONTEXT_MCP="$(setting_value HERMES_CONTEXT_MCP 0)" python3 infra/docker/hermes_config_toolsets.py     --check --template config/hermes/config.yaml.template "$gateway_config"; then
+    die_error "hermes not recreated: hermes_config_toolsets.py refused config.yaml (render it with DEPLOY_HERMES_RENDER_CONFIG=force)"
+  fi
+fi
+# <<< gateway-config
+
+# Record what this run is about to change before the first container moves.
+# The list is removed only after every service verifies (end of this script).
+{
+  for svc_name in "${pending[@]+"${pending[@]}"}"; do
+    printf '%s\n' "$svc_name"
+  done
+  cat "$work/stale"
+} | awk 'NF && !seen[$0]++' > "$pending_file.new"
+mv -f "$pending_file.new" "$pending_file"
 
 verify_created() {
   local svc="$1"
@@ -629,7 +902,8 @@ verify_created() {
     die_error "${svc} verification failed: git log failed for image ${tag}"
   fi
   if [[ -z "$bake_line" ]]; then
-    die_error "${svc} verification failed: no commit timestamp for image ${tag} bake inputs"
+    printf '::notice::%s image %s: no commit touches its bake inputs\n' "$svc" "$tag"
+    return 0
   fi
   bake_hash=${bake_line%% *}
   bake_ct=${bake_line#* }
@@ -655,29 +929,86 @@ verify_created() {
     die_error "${svc} verification failed: image ${tag} Created ${created_raw} is not a timestamp"
   fi
   if (( created_rc != 0 )); then
-    die_error "${svc} verification failed: image ${tag} Created ${created_raw} (${created_epoch}) is older than reference ${reference} (${reason}); deployed commit time ${deploy_ct}; newest Hermes-path commit time ${path_ct:-none}"
+    # BuildKit may return a cached image whose Created predates a comment-only
+    # commit. The image id this run's build produced is the proof (checked by
+    # the caller before and after the recreate), so this is informational.
+    printf '::warning::%s image %s Created %s is older than reference %s (%s); accepted because the container runs the image id this build produced\n' \
+      "$svc" "$tag" "$created_raw" "$reference" "$reason"
   fi
 }
 
+: > "$work/recreated"
 while IFS= read -r svc_name; do
   [[ -n "$svc_name" ]] || continue
-  cid=$(docker_ps_id "$svc_name")
+  if grep -qxF "$svc_name" "$work/recreated"; then
+    continue
+  fi
+  old_cid=$(cat "$work/s/$svc_name/cid")
+  # The image id this run built, read before the container moves.
+  prebuilt=""
+  if [[ -s "$work/s/$svc_name/built" ]]; then
+    prebuilt=$(cat "$work/s/$svc_name/built")
+  fi
+  svc_wait=$wait_s
+  if [[ "$svc_name" == "hermes" ]]; then
+    svc_wait=$gateway_wait_s
+  fi
+  need_s=$((stop_grace_s + svc_wait))
+  if (( SECONDS + need_s > budget_s )); then
+    die_error "${svc_name} not recreated: ${SECONDS}s used plus ${need_s}s needed exceeds DEPLOY_HERMES_BUDGET_S (${budget_s}); rerun to finish"
+  fi
+  # The whole stop + recreate + readiness must finish before the next window,
+  # and any wait for that slot must still fit in the run budget.
+  window_cap=1500
+  if [[ "${DEPLOY_WINDOW_MAX_WAIT_S:-}" =~ ^[1-9][0-9]{0,5}$ ]]; then
+    window_cap=$DEPLOY_WINDOW_MAX_WAIT_S
+  fi
+  window_wait=$((budget_s - SECONDS - need_s))
+  if (( window_wait > window_cap )); then
+    window_wait=$window_cap
+  fi
+  if (( window_wait < 1 )); then
+    window_wait=1
+  fi
+  DEPLOY_WINDOW_MAX_WAIT_S="$window_wait" bash "$window_sh" --need "$need_s"
+  if ! "${compose[@]}" up -d --no-deps --force-recreate --wait --wait-timeout "$svc_wait" "$svc_name"; then
+    die_error "${svc_name} recreate failed; the next run recreates it again"
+  fi
+  docker_ps_id "$svc_name"
+  cid=$ps_id
   if [[ -z "$cid" ]]; then
     die_error "${svc_name} verification failed: not running after recreate"
+  fi
+  if [[ "$cid" == "$old_cid" ]]; then
+    die_error "${svc_name} verification failed: container id did not change after recreate"
   fi
   printf '%s\n' "$cid" > "$work/s/$svc_name/cid"
   load_view "$svc_name" "$cid"
   if [[ "$view_status" != "running" ]]; then
     die_error "${svc_name} verification failed: status ${view_status} is not running"
   fi
-  if [[ "$view_image" != "$view_built" ]]; then
-    die_error "${svc_name} verification failed: container image ${view_image} does not match built image ${view_built}"
+  if [[ "$view_health" != "healthy" && "$view_health" != "none" ]]; then
+    die_error "${svc_name} verification failed: health ${view_health} is not healthy"
+  fi
+  if [[ "$view_image" != "$view_built" || ( -n "$prebuilt" && "$view_image" != "$prebuilt" ) ]]; then
+    die_error "${svc_name} verification failed: container image ${view_image} does not match built image ${prebuilt:-$view_built}"
   fi
   if (( view_started_epoch < deploy_start )); then
     die_error "${svc_name} verification failed: container StartedAt ${view_started_raw} (${view_started_epoch}) is older than deploy start ${deploy_start}"
   fi
+  if [[ "$view_cfg_hash" != "$(cat "$work/s/$svc_name/want_hash")" ]]; then
+    die_error "${svc_name} verification failed: compose config hash does not match this checkout"
+  fi
   verify_created "$svc_name" "$view_tag" "$view_created_epoch" "$view_created_raw"
   save_view "$work/s/$svc_name"
+  printf '%s\n' "$svc_name" >> "$work/recreated"
+done < "$work/stale"
+
+while IFS= read -r svc_name; do
+  [[ -n "$svc_name" ]] || continue
+  if ! grep -qxF "$svc_name" "$work/running"; then
+    printf '%s\n' "$svc_name" >> "$work/running"
+  fi
 done < "$work/recreated"
 
 while IFS= read -r svc_name; do
@@ -697,7 +1028,11 @@ while IFS= read -r svc_name; do
   if (( stale_rc == 0 )); then
     die_error "${svc_name} verification failed: still stale (container image ${view_image}, built ${view_built}, StartedAt ${view_started_raw} (${view_started_epoch}), Hermes-path commit ${path_ct:-none})"
   fi
+  if [[ "$view_health" != "healthy" && "$view_health" != "none" ]]; then
+    die_error "${svc_name} verification failed: health ${view_health} is not healthy"
+  fi
   summary_line "$svc_name"
 done < "$work/running"
 
+rm -f "$pending_file"
 exit 0

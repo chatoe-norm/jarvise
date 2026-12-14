@@ -15,7 +15,119 @@
 # The runner starts the copy of this file already on disk under /opt/jarvise, then
 # the script checks out the new commit. This behavior first applies on the deploy
 # after the merge that introduces it. A manual run, with owner OK, applies it then.
+# Also: one host lock for every deploy (GitHub or manual), live-trading flags
+# must resolve to off before any container changes, a deploy needs a clear
+# slot for the whole stop..healthz span (deploy-window.sh --need), and a
+# failed stop of the SQLite writers aborts before ownership changes.
 set -euo pipefail
+
+# Production entry point: the no-deploy table is fixed (ICT, defaults in
+# deploy-window.sh). Drop any DEPLOY_WINDOW_* a manual shell carries, and any
+# ambient Compose project selection.
+for _var in ${!DEPLOY_WINDOW_@}; do
+  unset "$_var"
+done
+unset _var COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_PROFILES
+
+# >>> deploy-lock
+# acquire_deploy_lock FILE WAIT_S: hold an exclusive flock on fd 9 until exit.
+# GitHub concurrency only covers workflow jobs; this also covers manual runs.
+acquire_deploy_lock() {
+  local file="$1" wait_s="$2"
+  exec 9>>"$file" || return 1
+  if ! flock -w "$wait_s" 9; then
+    echo "deploy refused: another deploy holds $file" >&2
+    return 1
+  fi
+}
+# <<< deploy-lock
+
+# >>> live-flags
+# live_flags_on ENV_FILE: print the name of each live flag that Compose would
+# pass to jobs/web as on. A set shell variable wins over .env (as in Compose);
+# every .env occurrence counts. Values are never printed.
+live_flag_names="JARVISE_LIVE_TRADING JARVISE_QUICK_EXECUTE JARVISE_ASSIST_EXECUTE JARVISE_ASSIST_REDUCE JARVISE_ASSIST_CANCEL_OWNER"
+live_value_on() {
+  local name="$1" v="$2"
+  v=${v//$'\r'/}
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  v=${v#[\"\']}
+  v=${v%[\"\']}
+  v=$(printf '%s' "$v" | tr '[:upper:]' '[:lower:]')
+  if [[ "$name" == "JARVISE_ASSIST_EXECUTE" ]]; then
+    case "$v" in
+      ""|off|paper|testnet) return 1 ;;
+    esac
+    return 0
+  fi
+  case "$v" in
+    ""|0|off|false|no) return 1 ;;
+  esac
+  return 0
+}
+live_flags_on() {
+  local file="$1" name val
+  local -a vals
+  for name in $live_flag_names; do
+    vals=()
+    if [[ -n "${!name+x}" ]]; then
+      vals=("${!name}")
+    elif [[ -f "$file" ]]; then
+      while IFS= read -r val; do
+        vals+=("$val")
+      done < <(awk -F= -v k="$name" '{ sub(/^[ \t]*export[ \t]+/, "") } $1 == k { sub(/^[^=]*=/, ""); print }' "$file")
+    fi
+    for val in "${vals[@]+"${vals[@]}"}"; do
+      if live_value_on "$name" "$val"; then
+        printf '%s\n' "$name"
+        break
+      fi
+    done
+  done
+}
+# <<< live-flags
+
+# >>> stop-writers
+# stop_writers: stop the running SQLite writers (jobs, web) and prove they are
+# down before ownership changes. On a partial stop, start the ones this call
+# stopped again and return 1. Uses the COMPOSE array.
+stop_writers() {
+  local svc out
+  local -a running=() still=()
+  for svc in jobs web; do
+    if ! out=$("${COMPOSE[@]}" ps -q --status running "$svc"); then
+      echo "::error::cannot read the state of $svc before stopping it" >&2
+      return 1
+    fi
+    if [[ -n "${out//[[:space:]]/}" ]]; then
+      running+=("$svc")
+    fi
+  done
+  if [[ ${#running[@]} -eq 0 ]]; then
+    return 0
+  fi
+  if ! "${COMPOSE[@]}" stop "${running[@]}" >/dev/null; then
+    echo "::warning::compose stop reported a failure; checking the writers" >&2
+  fi
+  for svc in "${running[@]}"; do
+    if ! out=$("${COMPOSE[@]}" ps -q --status running "$svc") || [[ -n "${out//[[:space:]]/}" ]]; then
+      still+=("$svc")
+    fi
+  done
+  if [[ ${#still[@]} -eq 0 ]]; then
+    return 0
+  fi
+  echo "::error::writers still running after stop: ${still[*]}; ownership not changed" >&2
+  for svc in "${running[@]}"; do
+    case " ${still[*]} " in
+      *" $svc "*) ;;
+      *) "${COMPOSE[@]}" start "$svc" >/dev/null || echo "::error::could not restart $svc" >&2 ;;
+    esac
+  done
+  return 1
+}
+# <<< stop-writers
 
 # >>> deploy-sha (tests extract this block)
 # resolve_deploy_sha WANT FETCHED: print the commit to deploy, or nothing to skip.
@@ -45,6 +157,7 @@ resolve_deploy_sha() {
 
 want_sha="${1:-}"
 cd /opt/jarvise
+acquire_deploy_lock /var/lock/jarvise-deploy.lock 900 || exit 2
 
 env_get() { awk -F= -v k="$1" '$1==k{sub(/^[^=]*=/,""); print; exit}' .env; }
 die() { echo "deploy refused: $*" >&2; exit 2; }
@@ -54,10 +167,9 @@ tailscale_ip="$(env_get TAILSCALE_IP)"
 [[ -n "$tailscale_ip" ]] || die "TAILSCALE_IP is empty in .env (control plane must bind to Tailscale)"
 n8n_pw="$(env_get N8N_BASIC_AUTH_PASSWORD)"
 [[ -n "$n8n_pw" && "$n8n_pw" != "change-me" ]] || die "N8N_BASIC_AUTH_PASSWORD is unset or still 'change-me'"
-if [[ "$(env_get JARVISE_LIVE_TRADING | tr '[:upper:]' '[:lower:]')" == "true" ]]; then
-  [[ -n "$(env_get BINANCE_TRADE_API_KEY)" ]] || die "JARVISE_LIVE_TRADING=true but BINANCE_TRADE_API_KEY is empty"
-  echo "WARNING: JARVISE_LIVE_TRADING=true — live spot submit on Approve is enabled" >&2
-fi
+# Paper only: refuse before any build or container change if a live flag is on.
+live_on="$(live_flags_on .env | tr '\n' ' ')"
+[[ -z "${live_on// /}" ]] || die "live trading flags must be off for this deploy: ${live_on% }"
 
 deploy_start_epoch=$(date +%s)
 
@@ -86,12 +198,14 @@ COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.prod.yml)
 
 # Wait out the no-deploy windows before this stop. The stop restarts jobs, which
 # those windows protect, and the Hermes recreate below uses the same helper.
-bash infra/deploy/deploy-window.sh
+# --need covers the whole span to healthz: stop (grace), chown, up, readiness.
+paper_need_s=900
+bash infra/deploy/deploy-window.sh --need "$paper_need_s"
 
 # Containers run as a non-root user (Dockerfile ARG JARVISE_UID/GID, default 1000). Bind mounts
 # they must write (SQLite, HF cache, nlm session, Hermes digests) are chowned to that uid; secrets
 # are made readable by it and nobody else. Co-tenant stacks under /opt/t4trip* are untouched.
-"${COMPOSE[@]}" stop jobs web >/dev/null 2>&1 || true
+stop_writers || exit 1
 mkdir -p data/analytics data/nlm data/.cache secrets
 # Do not delete data/openclaw. Host retirement of that tree is a separate owner decision.
 mkdir -p data/hermes/gateway data/hermes/adapter data/hermes/adapter-smoke data/hermes/pilot-digests data/hermes/digests data/hermes-context data/hermes-external data/hermes-external-context

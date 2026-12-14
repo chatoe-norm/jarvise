@@ -130,6 +130,7 @@ def _run(
     proc = subprocess.run(
         [bash, str(WINDOW), *args],
         env=env,
+        cwd=tmp_path,
         capture_output=True,
         text=True,
         timeout=20,
@@ -376,3 +377,72 @@ def test_helper_documents_settings() -> None:
 def test_helper_is_executable() -> None:
     assert WINDOW.is_file()
     assert WINDOW.stat().st_mode & stat.S_IXUSR
+
+
+def test_need_refuses_a_start_seconds_before_the_boundary(tmp_path: Path) -> None:
+    # 08:12:55 is outside every window, but a 300s restart would run into
+    # 08:13 (morning) and the chained 08:18 slot, so it waits until 08:27.
+    proc, slept, _lines = _run(tmp_path, "--need", "300", epoch=_bkk(8, 12, 55))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert slept == 845
+    plain, plain_slept, _ = _run(tmp_path / "plain", epoch=_bkk(8, 12, 55))
+    assert plain.returncode == 0 and plain_slept == 0
+
+
+def test_need_with_a_clear_slot_does_not_wait(tmp_path: Path) -> None:
+    proc, slept, _lines = _run(tmp_path, "--need", "600", epoch=_bkk(3, 0, 0))
+    assert proc.returncode == 0, proc.stderr
+    assert slept == 0
+
+
+def test_need_waiting_past_the_budget_is_refused(tmp_path: Path) -> None:
+    proc, slept, _lines = _run(
+        tmp_path, "--need", "300", epoch=_bkk(8, 12, 55), extra={"DEPLOY_WINDOW_MAX_WAIT_S": "600"}
+    )
+    assert proc.returncode == 1
+    assert slept == 0
+    assert "DEPLOY_WINDOW_MAX_WAIT_S" in proc.stdout
+
+
+@pytest.mark.parametrize("value", ("0", "-1", "abc", "", "7201", "99999"))
+def test_need_invalid_exits_3(tmp_path: Path, value: str) -> None:
+    proc, slept, _lines = _run(tmp_path, "--need", value, epoch=_bkk(3, 0, 0))
+    assert proc.returncode == 3
+    assert "invalid --need" in proc.stderr
+    assert slept == 0
+
+
+def test_clock_stepping_back_during_the_wait_keeps_waiting(tmp_path: Path) -> None:
+    _need_bash()
+    bindir, log = _install(tmp_path)
+    # Real clock reads: 08:26:00 (start and first check), then 08:26:30 after a 60s sleep (stepped back
+    # 30s), then 08:27:00. Computing now as start + slept would stop at 08:27:00
+    # after one sleep while ICT is still 08:26:30.
+    clock = tmp_path / "clock"
+    clock.write_text(
+        f"{_bkk(8, 26, 0)}\n{_bkk(8, 26, 0)}\n{_bkk(8, 26, 30)}\n{_bkk(8, 27, 0)}\n", encoding="utf-8"
+    )
+    (bindir / "date").write_text(
+        "#!/bin/bash\n"
+        'n=$(cat "$CLOCK.n" 2>/dev/null || echo 1)\n'
+        'sed -n "${n}p" "$CLOCK"\n'
+        'echo $((n + 1)) > "$CLOCK.n"\n',
+        encoding="utf-8",
+    )
+    env = {key: value for key, value in os.environ.items() if not key.startswith("DEPLOY_WINDOW_")}
+    env.update(PATH=f"{bindir}{os.pathsep}{env.get('PATH', '')}", SLEEP_LOG=str(log), CLOCK=str(clock))
+    env["DEPLOY_WINDOW_POLL_S"] = "60"
+    bash = shutil.which("bash")
+    assert bash is not None
+    proc = subprocess.run(
+        [bash, str(WINDOW)], env=env, cwd=tmp_path, capture_output=True, text=True, timeout=20, check=False
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _slept(log) == 90
+
+
+def test_vps_deploy_pins_the_ict_table() -> None:
+    text = DEPLOY.read_text(encoding="utf-8")
+    unset = text.index("for _var in ${!DEPLOY_WINDOW_@}; do")
+    assert unset < text.index("cd /opt/jarvise")
+    assert 'bash infra/deploy/deploy-window.sh --need "$paper_need_s"' in text

@@ -31,6 +31,10 @@ HERMES_SETTINGS = (
     "DEPLOY_HERMES_WAIT_S_MAX",
     "DEPLOY_HERMES_CLOCK_SKEW_S",
     "DEPLOY_HERMES_CLOCK_SKEW_S_MAX",
+    "DEPLOY_HERMES_GATEWAY_WAIT_S",
+    "DEPLOY_HERMES_STOP_GRACE_S",
+    "DEPLOY_HERMES_BUDGET_S",
+    "DEPLOY_HERMES_BUDGET_S_MAX",
 )
 
 FAKE_DOCKER = r"""#!/bin/bash
@@ -54,11 +58,20 @@ image_field() {
   awk -v t="$1" -v f="$2" '$1 == t { print $f; exit }' "$state/images"
 }
 
+field_or() {
+  if [[ -f "$1" ]]; then
+    strip < "$1"
+  else
+    printf '%s' "$2"
+  fi
+}
+
 cmd="${1:-}"
 if [[ "$cmd" == "ps" ]]; then
   project=""
   service=""
   running="no"
+  all="no"
   for arg in "$@"; do
     case "$arg" in
       label=com.docker.compose.project=*)
@@ -68,13 +81,24 @@ if [[ "$cmd" == "ps" ]]; then
         service="${arg#label=com.docker.compose.service=}"
         ;;
       status=running) running="yes" ;;
+      -a) all="yes" ;;
     esac
   done
-  if [[ "$project" != "jarvise" || "$running" != "yes" || -z "$service" ]]; then
+  if [[ "$project" != "jarvise" || -z "$service" ]]; then
     exit 0
   fi
-  if [[ -f "$state/running/$service" ]]; then
+  if [[ "$running" == "yes" && -f "$state/running/$service" ]]; then
     strip < "$state/running/$service"
+    printf '\n'
+  elif [[ "$all" == "yes" && -f "$state/running/$service" ]]; then
+    strip < "$state/running/$service"
+    printf '\n'
+  elif [[ "$all" == "yes" && -f "$state/stopped/$service" ]]; then
+    strip < "$state/stopped/$service"
+    printf '\n'
+  fi
+  if [[ -f "$state/dup/$service" ]]; then
+    strip < "$state/dup/$service"
     printf '\n'
   fi
   exit 0
@@ -91,7 +115,8 @@ if [[ "$cmd" == "inspect" ]]; then
     prev="$arg"
     cid="$arg"
   done
-  if [[ "$format" != '{{.State.Status}}|{{.Image}}|{{.Config.Image}}|{{.State.StartedAt}}' ]]; then
+  want='{{.State.Status}}|{{.Image}}|{{.Config.Image}}|{{.State.StartedAt}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{index .Config.Labels "com.docker.compose.config-hash"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}'
+  if [[ "$format" != "$want" ]]; then
     echo "fake docker: unexpected inspect format" >&2
     exit 97
   fi
@@ -104,6 +129,10 @@ if [[ "$cmd" == "inspect" ]]; then
   image_id=$(strip < "$cdir/image_id")
   config_image=$(strip < "$cdir/config_image")
   started_at=$(strip < "$cdir/started_at")
+  health=$(field_or "$cdir/health" healthy)
+  cfg_hash=$(field_or "$cdir/config_hash" abc1)
+  here=$(pwd -P)
+  cfg_files=$(field_or "$cdir/config_files" "$here/docker-compose.yml,$here/docker-compose.prod.yml")
   if [[ -f "$state/up-done-$cid" ]]; then
     n=0
     if [[ -f "$state/post-$cid" ]]; then
@@ -115,7 +144,7 @@ if [[ "$cmd" == "inspect" ]]; then
       image_id=$(strip < "$state/pre-$cid")
     fi
   fi
-  printf '%s|%s|%s|%s\n' "$status" "$image_id" "$config_image" "$started_at"
+  printf '%s|%s|%s|%s|%s|%s|%s\n' "$status" "$image_id" "$config_image" "$started_at" "$health" "$cfg_hash" "$cfg_files"
   exit 0
 fi
 
@@ -146,6 +175,7 @@ fi
 
 if [[ "$cmd" == "compose" ]]; then
   has_profile="no"
+  has_project="no"
   prev=""
   sub=""
   svc=""
@@ -153,17 +183,24 @@ if [[ "$cmd" == "compose" ]]; then
     if [[ "$prev" == "--profile" && "$arg" == "hermes" ]]; then
       has_profile="yes"
     fi
-    if [[ "$arg" == "build" || "$arg" == "up" ]]; then
+    if [[ "$prev" == "--project-name" && "$arg" == "jarvise" ]]; then
+      has_project="yes"
+    fi
+    if [[ -z "$sub" && ( "$arg" == "build" || "$arg" == "up" || "$arg" == "config" ) ]]; then
       sub="$arg"
     fi
     prev="$arg"
     svc="$arg"
   done
-  if [[ "$has_profile" != "yes" ]]; then
-    echo "fake docker: compose without the hermes profile" >&2
+  if [[ "$has_profile" != "yes" || "$has_project" != "yes" ]]; then
+    echo "fake docker: compose without the hermes profile or project name" >&2
     exit 97
   fi
   if [[ "$sub" == "build" ]]; then
+    exit 0
+  fi
+  if [[ "$sub" == "config" ]]; then
+    printf '%s %s\n' "$svc" "$(field_or "$state/want_hash/$svc" abc1)"
     exit 0
   fi
   if [[ "$sub" != "up" ]]; then
@@ -186,18 +223,31 @@ if [[ "$cmd" == "compose" ]]; then
     echo "fake docker: up without a service" >&2
     exit 97
   fi
-  if [[ ! -f "$state/running/$svc" ]]; then
+  if [[ -f "$state/running/$svc" ]]; then
+    old=$(strip < "$state/running/$svc")
+  elif [[ -f "$state/stopped/$svc" ]]; then
+    old=$(strip < "$state/stopped/$svc")
+  else
     echo "fake docker: refusing to start $svc" >&2
     exit 1
   fi
-  cid=$(strip < "$state/running/$svc")
+  mode="${DOCKER_UP_MODE:-fresh}"
+  cid=$old
+  if [[ "$mode" != "same-id" ]]; then
+    cid="${old}n"
+    rm -rf "$state/c/$cid"
+    cp -R "$state/c/$old" "$state/c/$cid"
+  fi
+  rm -f "$state/stopped/$svc"
+  printf '%s\n' "$cid" > "$state/running/$svc"
   cdir="$state/c/$cid"
   tag=$(strip < "$cdir/config_image")
   new_id=$(image_field "$tag" 2)
-  mode="${DOCKER_UP_MODE:-fresh}"
   printf '%s\n' "$(strip < "$cdir/image_id")" > "$state/pre-$cid"
+  printf '%s\n' "$(field_or "$state/want_hash/$svc" abc1)" > "$cdir/config_hash"
+  printf '%s\n' "healthy" > "$cdir/health"
   case "$mode" in
-    fresh|recheck-stale|unparseable-created)
+    fresh|recheck-stale|unparseable-created|same-id|fail-after-swap)
       printf '%s\n' "$new_id" > "$cdir/image_id"
       printf '%s\n' "${DOCKER_UP_STARTED_AT:?}" > "$cdir/started_at"
       printf '%s\n' "running" > "$cdir/status"
@@ -226,6 +276,11 @@ if [[ "$cmd" == "compose" ]]; then
     mv "$state/images.new" "$state/images"
   fi
   printf '1\n' > "$state/up-done-$cid"
+  if [[ "$mode" == "fail-after-swap" ]]; then
+    printf '%s\n' "unhealthy" > "$cdir/health"
+    echo "fake docker: --wait failed: container is unhealthy" >&2
+    exit 1
+  fi
   exit 0
 fi
 
@@ -322,14 +377,22 @@ def _write_state(state: Path, rows: list[dict[str, str]]) -> None:
     (state / "running").mkdir(parents=True)
     (state / "c").mkdir()
     images: dict[str, tuple[str, str]] = {}
+    (state / "stopped").mkdir()
+    (state / "want_hash").mkdir()
+    (state / "dup").mkdir()
     for row in rows:
         if row.get("running") == "no":
             continue
         cid = row["cid"]
-        (state / "running" / row["service"]).write_text(cid + "\n", encoding="utf-8")
+        where = "stopped" if row.get("running") == "stopped" else "running"
+        (state / where / row["service"]).write_text(cid + "\n", encoding="utf-8")
         cdir = state / "c" / cid
         cdir.mkdir()
-        (cdir / "status").write_text("running\n", encoding="utf-8")
+        status = "exited" if where == "stopped" else "running"
+        (cdir / "status").write_text(status + "\n", encoding="utf-8")
+        for key in ("health", "config_hash", "config_files"):
+            if row.get(key):
+                (cdir / key).write_text(row[key] + "\n", encoding="utf-8")
         (cdir / "image_id").write_text(row["image_id"] + "\n", encoding="utf-8")
         (cdir / "config_image").write_text(row["tag"] + "\n", encoding="utf-8")
         (cdir / "started_at").write_text(row["started_at"] + "\n", encoding="utf-8")
@@ -364,6 +427,7 @@ def _assert_named_only(log: str) -> None:
             assert "--wait-timeout" in line
             assert "--profile" in tokens
             assert tokens[tokens.index("--profile") + 1] == "hermes"
+            assert tokens[tokens.index("--project-name") + 1] == "jarvise"
             assert not tokens[-1].startswith("-")
 
 
@@ -380,6 +444,7 @@ def _run(
     now: int | None = None,
     extra: dict[str, str] | None = None,
     args: list[str] | None = None,
+    keep: dict[str, object] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], str]:
     _need()
     bindir, log, sleep_log = _install(tmp_path)
@@ -399,12 +464,17 @@ def _run(
     env["DEPLOY_WINDOW_NOW_EPOCH"] = str(now if now is not None else _bkk(3, 0, 0))
     env["DEPLOY_HERMES_SERVICES"] = services
     env["DEPLOY_HERMES_PATHS"] = paths
+    env["DEPLOY_HERMES_STATE_DIR"] = str(tmp_path / "hstate")
+    env["DEPLOY_HERMES_REQUIRED"] = "none"
+    env["DEPLOY_HERMES_RENDER_CONFIG"] = "off"
     if extra:
         env.update(extra)
     if args is None:
         cmd = [_bash(), str(HELPER), sha, str(start)]
     else:
         cmd = [_bash(), str(HELPER), *args]
+    if keep is not None:
+        keep.update(cmd=cmd, cwd=repo, env=env, log=log, state=state)
     proc = subprocess.run(
         cmd,
         cwd=repo,
@@ -460,8 +530,7 @@ def test_stale_by_image_id_recreates_only_the_named_service(tmp_path: Path) -> N
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert _events(log) == ["build hermes", "up hermes"]
     _assert_named_only(log)
-    assert "--wait-timeout" in log
-    assert "120" in log
+    assert "--wait-timeout 300 hermes" in log
     assert f"pre-recreate image {OLD}" in proc.stdout
     assert "bbbbbbbbbbbb" in proc.stdout
     assert "super-secret" not in proc.stdout + proc.stderr + log
@@ -497,7 +566,7 @@ def test_nanos_started_at_equal_to_the_commit_is_not_stale(tmp_path: Path) -> No
     assert " up " not in log
 
 
-def test_service_that_is_not_running_is_not_started(tmp_path: Path) -> None:
+def test_service_that_is_not_running_is_not_started_unless_required(tmp_path: Path) -> None:
     proc, log = _run(
         tmp_path,
         services="jarvise-context-mcp hermes",
@@ -619,12 +688,12 @@ def test_started_at_older_than_deploy_start_fails(tmp_path: Path) -> None:
     assert " up " in log
 
 
-def test_image_created_older_than_the_commit_fails(tmp_path: Path) -> None:
+def test_cached_build_with_older_created_is_accepted_by_image_id(tmp_path: Path) -> None:
+    # BuildKit cache: a comment-only commit leaves Created older than the commit.
     proc, _log = _run(tmp_path, rows=[_row("hermes", created=COMMIT - 100)])
-    assert proc.returncode == 1
-    assert "::error::" in proc.stdout
-    assert "Created" in proc.stdout
-    assert str(COMMIT - 100) in proc.stdout
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "::warning::hermes image" in proc.stdout
+    assert "runs the image id this build produced" in proc.stdout
     assert f"reference {COMMIT} " in proc.stdout
 
 
@@ -666,7 +735,7 @@ def test_dotenv_wait_is_used_and_secret_is_not_printed(tmp_path: Path) -> None:
     bindir, log, sleep_log = _install(tmp_path)
     repo, sha = _repo(tmp_path, [("infra/docker/Dockerfile.hermes", COMMIT)])
     (repo / ".env").write_text(
-        f"DEPLOY_HERMES_WAIT_S=121\nJARVISE_HERMES_API_KEY={secret}\n",
+        f"DEPLOY_HERMES_GATEWAY_WAIT_S=121\nJARVISE_HERMES_API_KEY={secret}\n",
         encoding="utf-8",
     )
     state = tmp_path / "state"
@@ -681,6 +750,8 @@ def test_dotenv_wait_is_used_and_secret_is_not_printed(tmp_path: Path) -> None:
     env["DEPLOY_WINDOW_NOW_EPOCH"] = str(_bkk(3, 0, 0))
     env["DEPLOY_HERMES_SERVICES"] = "hermes"
     env["DEPLOY_HERMES_PATHS"] = "infra/docker/Dockerfile.hermes"
+    env["DEPLOY_HERMES_STATE_DIR"] = str(tmp_path / "hstate")
+    env["DEPLOY_HERMES_RENDER_CONFIG"] = "off"
     proc = subprocess.run(
         [_bash(), str(HELPER), sha, str(COMMIT + 1000)],
         cwd=repo,
@@ -703,7 +774,7 @@ def test_env_wait_overrides_dotenv_and_the_secret_stays_hidden(tmp_path: Path) -
     bindir, log, sleep_log = _install(tmp_path)
     repo, sha = _repo(tmp_path, [("infra/docker/Dockerfile.hermes", COMMIT)])
     (repo / ".env").write_text(
-        f"DEPLOY_HERMES_WAIT_S=121\nJARVISE_HERMES_API_KEY={secret}\n",
+        f"DEPLOY_HERMES_GATEWAY_WAIT_S=121\nJARVISE_HERMES_API_KEY={secret}\n",
         encoding="utf-8",
     )
     state = tmp_path / "state"
@@ -718,7 +789,9 @@ def test_env_wait_overrides_dotenv_and_the_secret_stays_hidden(tmp_path: Path) -
     env["DEPLOY_WINDOW_NOW_EPOCH"] = str(_bkk(3, 0, 0))
     env["DEPLOY_HERMES_SERVICES"] = "hermes"
     env["DEPLOY_HERMES_PATHS"] = "infra/docker/Dockerfile.hermes"
-    env["DEPLOY_HERMES_WAIT_S"] = "200"
+    env["DEPLOY_HERMES_STATE_DIR"] = str(tmp_path / "hstate")
+    env["DEPLOY_HERMES_RENDER_CONFIG"] = "off"
+    env["DEPLOY_HERMES_GATEWAY_WAIT_S"] = "200"
     proc = subprocess.run(
         [_bash(), str(HELPER), sha, str(COMMIT + 1000)],
         cwd=repo,
@@ -741,7 +814,7 @@ def test_invalid_dotenv_wait_names_the_variable_and_hides_the_secret(tmp_path: P
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / ".env").write_text(
-        f"DEPLOY_HERMES_WAIT_S=0\nJARVISE_HERMES_API_KEY={secret}\n",
+        f"DEPLOY_HERMES_WAIT_S={secret}\nJARVISE_HERMES_API_KEY=other\n",
         encoding="utf-8",
     )
     env = _env_base()
@@ -861,7 +934,7 @@ def test_bad_service_and_path_settings_do_not_echo_the_value(tmp_path: Path) -> 
         check=False,
     )
     assert dup.returncode == 3
-    assert "duplicate 'hermes'" in dup.stderr
+    assert "duplicate name" in dup.stderr
 
 
 def test_check_settings_does_not_run_docker_or_require_paths(tmp_path: Path) -> None:
@@ -996,7 +1069,9 @@ def test_scripts_do_not_call_destructive_actions() -> None:
 def test_vps_deploy_orders_the_window_and_the_hermes_recreate() -> None:
     text = DEPLOY.read_text(encoding="utf-8")
     assert text.index("deploy_start_epoch=$(date +%s)") < text.index("git fetch origin main")
-    assert text.index("bash infra/deploy/deploy-window.sh\n") < text.index('"${COMPOSE[@]}" stop jobs web')
+    assert text.index('bash infra/deploy/deploy-window.sh --need "$paper_need_s"') < text.index(
+        "stop_writers || exit 1"
+    )
     healthz = text.index('bash infra/deploy/healthz-wait.sh "http://${tailscale_ip}:8080/healthz"')
     call = text.index('bash infra/deploy/hermes-redeploy.sh "${deploy_sha}" "${deploy_start_epoch}"')
     assert healthz < call
@@ -1013,7 +1088,7 @@ def test_vps_deploy_orders_the_window_and_the_hermes_recreate() -> None:
     assert "--profile" not in text
     workflow = WORKFLOW.read_text(encoding="utf-8")
     assert "--profile" not in workflow
-    assert "timeout-minutes: 80" in workflow
+    assert "timeout-minutes: 100" in workflow
     assert "cancel-in-progress: false" in workflow
 
 
@@ -1022,3 +1097,285 @@ def test_helpers_are_executable() -> None:
     for path in (HELPER, WINDOW):
         assert path.is_file()
         assert path.stat().st_mode & stat.S_IXUSR
+
+
+def _sleep_total(tmp_path: Path) -> int:
+    log = tmp_path / "sleep.log"
+    if not log.exists():
+        return 0
+    return sum(int(x) for x in log.read_text(encoding="utf-8").split())
+
+
+def test_required_stopped_service_is_started_and_verified(tmp_path: Path) -> None:
+    proc, log = _run(
+        tmp_path,
+        services="jarvise-context-mcp hermes",
+        rows=[
+            _row("jarvise-context-mcp", tag="jarvise-worker:local", running="stopped"),
+            _row("hermes", image_id=NEW, built_id=NEW),
+        ],
+        extra={"DEPLOY_HERMES_REQUIRED": "jarvise-context-mcp hermes-firecrawl-proxy"},
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "jarvise-context-mcp is not running; it is required, so it is started" in proc.stdout
+    assert _events(log) == ["build jarvise-context-mcp hermes", "up jarvise-context-mcp"]
+    _assert_named_only(log)
+
+
+def test_forced_services_recreate_even_on_a_cached_identical_image(tmp_path: Path) -> None:
+    proc, log = _run(
+        tmp_path,
+        services="hermes-firecrawl-proxy jarvise-context-mcp",
+        rows=[
+            _row("hermes-firecrawl-proxy", tag="jarvise-worker:local", image_id=NEW, built_id=NEW),
+            _row("jarvise-context-mcp", tag="jarvise-worker:local", image_id=NEW, built_id=NEW),
+        ],
+        extra={"DEPLOY_HERMES_FORCE": "jarvise-context-mcp hermes-firecrawl-proxy"},
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _events(log) == [
+        "build hermes-firecrawl-proxy jarvise-context-mcp",
+        "up hermes-firecrawl-proxy",
+        "up jarvise-context-mcp",
+    ]
+    assert proc.stdout.count("(forced or unfinished previous run)") == 2
+
+
+def test_compose_only_change_recreates(tmp_path: Path) -> None:
+    keep: dict[str, object] = {}
+    _need()
+    rows = [_row("hermes", image_id=NEW, built_id=NEW)]
+    state = tmp_path / "pre"
+    _write_state(state, rows)
+    proc, log = _run(
+        tmp_path,
+        rows=rows,
+        extra={"DOCKER_STATE_DIR": str(state)},
+        keep=keep,
+    )
+    assert proc.returncode == 0 and " up " not in log
+    (state / "want_hash" / "hermes").write_text("def2\n", encoding="utf-8")
+    again = subprocess.run(
+        keep["cmd"], cwd=keep["cwd"], env=keep["env"], capture_output=True, text=True, timeout=20, check=False
+    )
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert "(compose config changed)" in again.stdout
+    assert _events(Path(str(keep["log"])).read_text(encoding="utf-8"))[-1] == "up hermes"
+
+
+def test_running_unhealthy_service_is_not_treated_as_fresh(tmp_path: Path) -> None:
+    row = _row("hermes", image_id=NEW, built_id=NEW)
+    row["health"] = "unhealthy"
+    proc, log = _run(tmp_path, rows=[row])
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "(health unhealthy)" in proc.stdout
+    assert _events(log) == ["build hermes", "up hermes"]
+
+
+def test_failed_wait_after_swap_is_recovered_on_rerun(tmp_path: Path) -> None:
+    keep: dict[str, object] = {}
+    proc, _log = _run(tmp_path, rows=[_row("hermes")], mode="fail-after-swap", keep=keep)
+    assert proc.returncode == 1
+    assert "hermes recreate failed" in proc.stdout
+    pending = tmp_path / "hstate" / "pending"
+    assert pending.read_text(encoding="utf-8").split() == ["hermes"]
+    state = Path(str(keep["state"]))
+    # The swapped container now looks current and healthy; only the marker says otherwise.
+    (state / "c" / "cid-hermesn" / "health").write_text("healthy\n", encoding="utf-8")
+    env = dict(keep["env"])  # type: ignore[arg-type]
+    env["DOCKER_UP_MODE"] = "fresh"
+    again = subprocess.run(
+        keep["cmd"], cwd=keep["cwd"], env=env, capture_output=True, text=True, timeout=20, check=False
+    )
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert "did not finish verification for: hermes" in again.stdout
+    assert "(forced or unfinished previous run)" in again.stdout
+    assert not pending.exists()
+
+
+def test_failed_rerun_keeps_failing_until_verified(tmp_path: Path) -> None:
+    keep: dict[str, object] = {}
+    proc, _log = _run(tmp_path, rows=[_row("hermes")], mode="fail-after-swap", keep=keep)
+    assert proc.returncode == 1
+    again = subprocess.run(
+        keep["cmd"], cwd=keep["cwd"], env=keep["env"], capture_output=True, text=True, timeout=20, check=False
+    )
+    assert again.returncode == 1
+    assert (tmp_path / "hstate" / "pending").exists()
+
+
+def test_unchanged_container_id_after_recreate_fails(tmp_path: Path) -> None:
+    proc, _log = _run(tmp_path, rows=[_row("hermes")], mode="same-id")
+    assert proc.returncode == 1
+    assert "container id did not change" in proc.stdout
+
+
+def test_paper_services_are_refused_and_project_name_is_pinned(tmp_path: Path) -> None:
+    _need()
+    env = _env_base()
+    env["DEPLOY_HERMES_SERVICES"] = "hermes jobs"
+    bad = subprocess.run(
+        [_bash(), str(HELPER), "--check-settings"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert bad.returncode == 3
+    assert "not a Hermes-profile service" in bad.stderr
+    for name in ("DEPLOY_HERMES_REQUIRED", "DEPLOY_HERMES_FORCE"):
+        env = _env_base()
+        env[name] = "web"
+        bad = subprocess.run(
+            [_bash(), str(HELPER), "--check-settings"],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert bad.returncode == 3, name
+    proc, log = _run(tmp_path, rows=[_row("hermes")], extra={"COMPOSE_PROJECT_NAME": "other"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    for line in log.splitlines():
+        if line.startswith("compose"):
+            assert "--project-name jarvise" in line
+
+
+def test_container_from_an_outside_compose_file_needs_owner_cutover(tmp_path: Path) -> None:
+    row = _row("hermes-dashboard-proxy")
+    row["config_files"] = "/root/hermes-dashboard.compose.yml"
+    proc, log = _run(tmp_path, services="hermes-dashboard-proxy", rows=[row])
+    assert proc.returncode == 1
+    assert "owner cutover required" in proc.stdout
+    assert " up " not in log
+    assert " build " not in log
+
+
+def test_duplicate_running_container_message_reaches_the_log(tmp_path: Path) -> None:
+    _need()
+    rows = [_row("hermes")]
+    state = tmp_path / "pre"
+    _write_state(state, rows)
+    (state / "dup" / "hermes").write_text("cid-other\n", encoding="utf-8")
+    proc, log = _run(tmp_path, rows=rows, extra={"DOCKER_STATE_DIR": str(state)})
+    assert proc.returncode == 1
+    assert "hermes: more than one container for project jarvise" in proc.stdout
+    assert " up " not in log
+
+
+def test_empty_dotenv_value_is_invalid_not_default(tmp_path: Path) -> None:
+    _need()
+    (tmp_path / ".env").write_text("DEPLOY_HERMES_WAIT_S=\n", encoding="utf-8")
+    proc = subprocess.run(
+        [_bash(), str(HELPER), "--check-settings"],
+        cwd=tmp_path,
+        env=_env_base(),
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert proc.returncode == 3
+    assert "invalid DEPLOY_HERMES_WAIT_S:" in proc.stderr
+
+
+def test_recreate_needs_a_clear_slot_for_the_whole_restart(tmp_path: Path) -> None:
+    # 08:12:00 is outside every window, but stop grace 90s + gateway wait 300s
+    # would run into 08:13; the recreate waits until 08:27 (chained windows).
+    proc, log = _run(tmp_path, rows=[_row("hermes")], now=_bkk(8, 12, 0))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _sleep_total(tmp_path) == 15 * 60
+    assert _events(log) == ["build hermes", "up hermes"]
+
+
+def test_budget_stops_a_recreate_that_cannot_finish(tmp_path: Path) -> None:
+    proc, log = _run(tmp_path, rows=[_row("hermes")], extra={"DEPLOY_HERMES_BUDGET_S": "100"})
+    assert proc.returncode == 1
+    assert "DEPLOY_HERMES_BUDGET_S" in proc.stdout
+    assert " up " not in log
+    # Nothing moved, but the planned service stays pending so a rerun retries it.
+    assert (tmp_path / "hstate" / "pending").read_text(encoding="utf-8").split() == ["hermes"]
+
+
+def _with_config_tools(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    for rel in (
+        "infra/deploy/render_hermes_config.py",
+        "infra/docker/hermes_config_toolsets.py",
+        "config/hermes/config.yaml.template",
+    ):
+        dest = repo / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / rel, dest)
+
+
+def test_gateway_config_is_rendered_from_env_before_recreate(tmp_path: Path) -> None:
+    _need()
+    bindir, log, _sleep = _install(tmp_path)
+    repo, sha = _repo(tmp_path, [("infra/docker/Dockerfile.hermes", COMMIT)])
+    _with_config_tools(tmp_path)
+    proc, log_text = _run_in(
+        tmp_path, repo, sha, bindir, log, {"HERMES_MODEL": "x-ai/grok-test", "HERMES_CONTEXT_MCP": "1"}
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    cfg = (repo / "data/hermes/gateway/config.yaml").read_text(encoding="utf-8")
+    assert 'provider: "openrouter"' in cfg
+    assert 'default: "x-ai/grok-test"' in cfg
+    assert (repo / "data/hermes/gateway/config.yaml").stat().st_mode & 0o777 == 0o600
+    assert _events(log_text) == ["build hermes", "up hermes"]
+
+
+def test_gateway_config_refused_by_the_guard_blocks_the_recreate(tmp_path: Path) -> None:
+    _need()
+    bindir, log, _sleep = _install(tmp_path)
+    repo, sha = _repo(tmp_path, [("infra/docker/Dockerfile.hermes", COMMIT)])
+    _with_config_tools(tmp_path)
+    text = (repo / "config/hermes/config.yaml.template").read_text(encoding="utf-8")
+    bad = text.replace("  cli:\n    - web\n", "  cli:\n", 1)
+    assert bad != text
+    gw = repo / "data/hermes/gateway"
+    gw.mkdir(parents=True)
+    (gw / "config.yaml").write_text(bad, encoding="utf-8")
+    proc, log_text = _run_in(
+        tmp_path, repo, sha, bindir, log, {"HERMES_MODEL": "x-ai/grok-test", "HERMES_CONTEXT_MCP": "1"}
+    )
+    assert proc.returncode == 1
+    assert "refused config.yaml" in proc.stdout
+    assert "unsafe_toolset:cli" in proc.stderr
+    assert " up " not in log_text
+
+
+def _run_in(
+    tmp_path: Path, repo: Path, sha: str, bindir: Path, log: Path, extra: dict[str, str]
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    state = tmp_path / "state"
+    _write_state(state, [_row("hermes")])
+    env = _env_base()
+    env.update(
+        PATH=f"{bindir}{os.pathsep}{env.get('PATH', '')}",
+        DOCKER_ARGV_LOG=str(log),
+        DOCKER_STATE_DIR=str(state),
+        DOCKER_UP_MODE="fresh",
+        DOCKER_UP_STARTED_AT=_rfc3339(COMMIT + 2000),
+        SLEEP_LOG=str(tmp_path / "sleep.log"),
+        DEPLOY_WINDOW_NOW_EPOCH=str(_bkk(3, 0, 0)),
+        DEPLOY_HERMES_SERVICES="hermes",
+        DEPLOY_HERMES_PATHS="infra/docker/Dockerfile.hermes",
+        DEPLOY_HERMES_STATE_DIR=str(tmp_path / "hstate"),
+        DEPLOY_HERMES_REQUIRED="none",
+    )
+    env.update(extra)
+    proc = subprocess.run(
+        [_bash(), str(HELPER), sha, str(COMMIT + 1000)],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    return proc, log.read_text(encoding="utf-8") if log.exists() else ""
