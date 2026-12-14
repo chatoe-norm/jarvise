@@ -362,9 +362,31 @@ def test_default_connect_allowlist_allows_openrouter_not_digest_source(
     assert ok is True
     assert reason == "ok"
     assert addrs == ["8.8.8.8"]
+    portal_ok, portal_reason, portal_addrs = allow_connect_target(
+        "portal.nousresearch.com", 443, resolve=_public_resolve
+    )
+    assert portal_ok is True
+    assert portal_reason == "ok"
+    assert portal_addrs == ["8.8.8.8"]
+    infer_ok, infer_reason, _infer_addrs = allow_connect_target(
+        "inference-api.nousresearch.com", 443, resolve=_public_resolve
+    )
+    assert infer_ok is True
+    assert infer_reason == "ok"
+    lookalike_ok, lookalike_reason, lookalike_addrs = allow_connect_target(
+        "notnousresearch.com", 443, resolve=_public_resolve
+    )
+    assert lookalike_ok is False
+    assert lookalike_reason == "connect_not_allowlisted"
+    assert lookalike_addrs == []
     src_ok, src_reason = allow_source_url("https://openrouter.ai/models", policy_path=SOURCE_POLICY)
     assert src_ok is False
     assert src_reason == "unknown_source"
+    portal_src_ok, portal_src_reason = allow_source_url(
+        "https://portal.nousresearch.com/", policy_path=SOURCE_POLICY
+    )
+    assert portal_src_ok is False
+    assert portal_src_reason == "unknown_source"
 
 
 def test_connect_allowlist_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -585,8 +585,10 @@ def test_hermes_openrouter_key_is_not_the_shared_host_key() -> None:
     assert allow.is_file()
     connect_doc = json.loads(allow.read_text(encoding="utf-8"))
     assert "openrouter.ai" in connect_doc["allow_suffixes"]
+    assert "nousresearch.com" in connect_doc["allow_suffixes"]
     source_doc = json.loads((ROOT / "config" / "hermes" / "source-policy.json").read_text(encoding="utf-8"))
     assert "openrouter.ai" not in source_doc["allow_suffixes"]
+    assert "nousresearch.com" not in source_doc["allow_suffixes"]
     env_ex = (ROOT / ".env.example").read_text(encoding="utf-8")
     match = re.search(r"^JARVISE_HERMES_OPENROUTER_KEY=(.*)$", env_ex, re.M)
     assert match is not None

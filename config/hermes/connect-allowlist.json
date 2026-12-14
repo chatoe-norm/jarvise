@@ -28,7 +28,8 @@
     "bbc.co.uk",
     "nikkei.com",
     "scmp.com",
-    "openrouter.ai"
+    "openrouter.ai",
+    "nousresearch.com"
   ],
   "deny_hosts": [
     "bit.ly",
