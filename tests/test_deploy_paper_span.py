@@ -117,6 +117,7 @@ def _span(
         sleep=h.sleep,
         admit=admit or (lambda need: h.t + need),
         log=lambda m: None,
+        owners=(1000, 1000, 10000, 10000),
     )
 
 

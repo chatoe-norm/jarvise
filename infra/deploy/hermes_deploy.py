@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """The Hermes step of a deploy (stdlib only; never prints env values).
 
-  hermes_deploy.py prepare --run-dir D --render-mode M --budget S
-      Freeze the effective config with --profile hermes (D/hermes.json), guard
-      option 1 on it, pick the targets, refuse containers from a foreign
-      compose file, render+check the gateway config, write D/plan.json and the
-      services to build (D/build). Exit 2 refused by the guard, 1 any other refusal.
+  hermes_deploy.py prepare --run-dir D --render-mode M
+      On the deploy's one frozen config (D/config.json, compose_guard.py
+      freeze): guard option 1, pick the targets, refuse containers from a
+      foreign compose file, render+check the gateway config, write D/plan.json
+      and the targets to build (D/build). Exit 2 refused by the guard, 1 any
+      other refusal.
   hermes_deploy.py apply --run-dir D --settle S
       One admitted span for every target; per target: guard, (hermes: publish
       the config), 'up -d --no-deps --force-recreate --no-build', settle.
@@ -76,6 +77,7 @@ from gateway_config import GatewayConfig  # noqa: E402
 ROOT = HERE.parents[1]
 TEMPLATE = Path("config/hermes/config.yaml.template")
 RENDER_MODES = ("missing", "force", "off")
+FROZEN = "config.json"  # the deploy's one frozen config inside its run directory
 
 
 def hermes_env(config: dict) -> dict[str, str]:
@@ -231,11 +233,7 @@ def config_files_ok(label: str, repo: Path, run_roots: list[Path]) -> bool:
     allowed = {str(repo / "docker-compose.yml"), str(repo / "docker-compose.prod.yml")}
     for item in label.split(","):
         p = Path(item)
-        frozen = (
-            p.name in ("hermes.json", "paper.json")
-            and p.parent.name.startswith("run.")
-            and p.parent.parent in run_roots
-        )
+        frozen = p.name == FROZEN and p.parent.name.startswith("run.") and p.parent.parent in run_roots
         if item not in allowed and not frozen:
             return False
     return True
@@ -251,8 +249,7 @@ def prepare(
     renderer: list[str] | None = None,
     render_runner=None,
 ) -> dict:
-    frozen = run_dir / "hermes.json"
-    config = compose_guard.freeze(frozen, ["hermes"], runner)
+    config = compose_guard.load_frozen(run_dir / FROZEN)
     refused = compose_guard.refused_flags(config, compose_guard.capture_baseline(runner))
     if refused:
         raise GuardError(f"live trading flags are not allowed for this deploy: {' '.join(refused)}")
@@ -340,7 +337,7 @@ def gateway_bytes(a: Apply, config: dict, plan: dict, gateway: GatewayConfig) ->
 
 def apply(a: Apply) -> int:
     plan = json.loads((a.run_dir / "plan.json").read_text(encoding="utf-8"))
-    frozen = a.run_dir / "hermes.json"
+    frozen = a.run_dir / FROZEN
     config = compose_guard.load_frozen(frozen)
     compose = compose_guard.frozen_args(frozen, ["hermes"], str(a.repo))
     gateway = a.gateway or GatewayConfig(a.repo)
@@ -420,12 +417,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--render-mode", default="missing")
     parser.add_argument("--budget", type=int, default=1800)
     parser.add_argument("--settle", type=int, default=30)
-    parser.add_argument("--state-dir", default="")
     args = parser.parse_args(argv)
     run_dir = Path(args.run_dir)
     repo = Path.cwd()
     if args.command == "prepare":
-        roots = [Path(compose_guard.RUN_ROOT)] + ([Path(args.state_dir)] if args.state_dir else [])
+        roots = [Path(compose_guard.RUN_ROOT)]
         try:
             plan = prepare(run_dir, args.render_mode, repo=repo, run_roots=roots)
         except GuardError as exc:

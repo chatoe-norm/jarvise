@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
 """Compose-derived deploy inputs and the live-flag guard (stdlib only; never prints values).
 
-  compose_guard.py freeze --out F [--profile P]...
-      Resolve the effective configuration ONCE ('docker compose config --format
-      json' with the deploy's own args: project jarvise, --env-file .env, the two
-      repo compose files) into F (mode 0600), and prove it round-trips: the same
-      config read back through frozen_args(F) must be identical (so '$' escaping
-      and absolute paths survive). Guard, build and every 'up' then use F, so an
-      edit to .env or the compose files after the guard cannot slip in.
+  compose_guard.py freeze --out F
+      Resolve the effective configuration ONCE per deploy ('docker compose config
+      --format json' with the deploy's own args: project jarvise, --env-file
+      .env, the two repo compose files, and the hermes profile so the Hermes
+      targets are in the same file) into F (mode 0600), and prove it
+      round-trips: the same config read back through frozen_args(F) must be
+      identical (so '$' escaping and absolute paths survive). Guard, build,
+      preflight, owners and every 'up' then use F, so an edit to .env or the
+      compose files after the guard cannot slip in. The paper 'up' still names
+      its services and passes no profile.
+  compose_guard.py preflight --config-file F
+      Refuse an unset or default n8n password and a web port not bound to a
+      host IP (TAILSCALE_IP); print the web /healthz URL. Names only.
+  compose_guard.py build-services --config-file F SERVICE...
+      The SERVICEs with a build: section, one per (image, build) pair, so an
+      image shared by several services (jarvise-worker:local) is built once.
   compose_guard.py live-flags [--config-file F] [--baseline-file B]
       Refused live-flag NAMES for jobs/web, one per line (exit 0 even when some
       are refused; exit 2 when anything could not be read).
@@ -17,8 +26,10 @@
       Services without a profile (the paper stack).
   compose_guard.py image --config-file F SERVICE
       services.SERVICE.image (never a dependency's image).
-  compose_guard.py mkrun [--root DIR]
-      A private run directory (DIR must be 0700, owned by this user, not a symlink).
+  compose_guard.py mkrun [--root DIR] [--clear-stale]
+      A private run directory (DIR must be 0700, owned by this user, not a
+      symlink). --clear-stale (only under the deploy lock) first removes the run.*
+      directories a killed deploy left behind (they hold resolved secrets).
 
 Guard option 1 (owner, 2026-12-14): JARVISE_LIVE_TRADING, JARVISE_ASSIST_REDUCE
 and JARVISE_ASSIST_CANCEL_OWNER must be off; JARVISE_QUICK_EXECUTE off or dryrun;
@@ -35,6 +46,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -50,6 +62,9 @@ COMPOSE = [
 ]  # fmt: skip
 WRITERS = ("jobs", "web")
 RUN_ROOT = "/var/lib/jarvise/deploy"
+FREEZE_PROFILES = ("hermes",)  # one frozen file per deploy holds the paper and the Hermes services
+DEFAULT_JARVISE_UID = 1000
+DEFAULT_HERMES_UID = 10000
 
 OFF = frozenset({"", "0", "off", "false", "no"})
 STRICT: dict[str, frozenset[str]] = {
@@ -145,6 +160,61 @@ def service_image(config: dict, service: str) -> str:
     return image.strip()
 
 
+def _build_arg(config: dict, service: str, name: str, default: int) -> int:
+    svc = (config.get("services") or {}).get(service) or {}
+    raw = ((svc.get("build") or {}) if isinstance(svc, dict) else {}).get("args") or {}
+    value = raw.get(name) if isinstance(raw, dict) else None
+    if value is None or str(value).strip() == "":
+        return default
+    if not str(value).strip().isdigit():
+        raise GuardError(f"services.{service}.build.args.{name} is not a number")
+    return int(str(value).strip())
+
+
+def owners(config: dict) -> tuple[int, int, int, int]:
+    """JARVISE_UID, JARVISE_GID (jobs build args) and HERMES_UID, HERMES_GID (hermes build args)."""
+    return (
+        _build_arg(config, "jobs", "JARVISE_UID", DEFAULT_JARVISE_UID),
+        _build_arg(config, "jobs", "JARVISE_GID", DEFAULT_JARVISE_UID),
+        _build_arg(config, "hermes", "HERMES_UID", DEFAULT_HERMES_UID),
+        _build_arg(config, "hermes", "HERMES_GID", DEFAULT_HERMES_UID),
+    )
+
+
+def preflight(config: dict) -> str:
+    """Refuse unsafe inputs (names only); return the web /healthz URL."""
+    services = config.get("services") or {}
+    pw = effective_env(services.get("n8n") or {}).get("N8N_BASIC_AUTH_PASSWORD", "")
+    if not pw or pw == "change-me":
+        raise GuardError("N8N_BASIC_AUTH_PASSWORD is unset or still 'change-me'")
+    for port in (services.get("web") or {}).get("ports") or []:
+        if not isinstance(port, dict) or str(port.get("target")) != "8080":
+            continue
+        host = str(port.get("host_ip") or "")
+        published = str(port.get("published") or "")
+        if host in ("", "0.0.0.0", "::") or not published.isdigit():
+            break
+        return f"http://{f'[{host}]' if ':' in host else host}:{published}/healthz"
+    raise GuardError("web port 8080 is not bound to a host IP (TAILSCALE_IP is empty in .env)")
+
+
+def build_services(config: dict, services: list[str]) -> list[str]:
+    known = config.get("services") or {}
+    seen: set[str] = set()
+    out: list[str] = []
+    for name in services:
+        svc = known.get(name)
+        if not isinstance(svc, dict):
+            raise GuardError(f"service {name} is missing from the compose config")
+        if not svc.get("build") or name in out:
+            continue
+        key = json.dumps([svc.get("image"), svc["build"]], sort_keys=True)
+        if key not in seen:
+            seen.add(key)
+            out.append(name)
+    return out
+
+
 def _parse(text: str) -> dict:
     try:
         data = json.loads(text)
@@ -182,7 +252,7 @@ def live_config(profiles: list[str] = (), runner: Runner = run_cmd) -> dict:
     return _config(cmd, runner)
 
 
-def freeze(out: str | Path, profiles: list[str] = (), runner: Runner = run_cmd) -> dict:
+def freeze(out: str | Path, profiles: list[str] = FREEZE_PROFILES, runner: Runner = run_cmd) -> dict:
     out = Path(out)
     data = live_config(profiles, runner)
     (out.parent / "empty.env").touch(mode=0o600, exist_ok=True)
@@ -211,32 +281,46 @@ def private_dir(path: str | Path) -> Path:
     return path
 
 
-def mkrun(root: str | Path = RUN_ROOT) -> Path:
-    return Path(tempfile.mkdtemp(prefix="run.", dir=private_dir(root)))
+def mkrun(root: str | Path = RUN_ROOT, clear_stale: bool = False) -> Path:
+    root = private_dir(root)
+    if clear_stale:
+        for entry in root.iterdir():
+            if entry.name.startswith("run.") and entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+    return Path(tempfile.mkdtemp(prefix="run.", dir=root))
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "command",
-        choices=("freeze", "live-flags", "baseline", "paper-services", "image", "mkrun"),
+        choices=(
+            "freeze",
+            "live-flags",
+            "baseline",
+            "paper-services",
+            "image",
+            "mkrun",
+            "preflight",
+            "build-services",
+        ),
     )
     parser.add_argument("services", nargs="*")
     parser.add_argument("--config-file", default="")
     parser.add_argument("--baseline-file", default="")
     parser.add_argument("--out", default="")
     parser.add_argument("--root", default=RUN_ROOT)
-    parser.add_argument("--profile", action="append", default=[])
+    parser.add_argument("--clear-stale", action="store_true")
     args = parser.parse_args(argv)
 
     def config() -> dict:
-        return load_frozen(args.config_file) if args.config_file else live_config(args.profile)
+        return load_frozen(args.config_file) if args.config_file else live_config()
 
     try:
         if args.command == "freeze":
             if not args.out:
                 raise GuardError("freeze needs --out")
-            freeze(args.out, args.profile)
+            freeze(args.out)
         elif args.command == "live-flags":
             if args.baseline_file:
                 base = json.loads(Path(args.baseline_file).read_text(encoding="utf-8"))
@@ -256,8 +340,13 @@ def main(argv: list[str] | None = None) -> int:
             if len(args.services) != 1:
                 raise GuardError("image takes exactly one service")
             print(service_image(config(), args.services[0]))
+        elif args.command == "preflight":
+            print(preflight(config()))
+        elif args.command == "build-services":
+            for name in build_services(config(), args.services):
+                print(name)
         else:
-            print(mkrun(args.root))
+            print(mkrun(args.root, clear_stale=args.clear_stale))
     except (GuardError, OSError, ValueError) as exc:
         print(f"compose_guard: {exc if isinstance(exc, GuardError) else type(exc).__name__}", file=sys.stderr)
         return 2

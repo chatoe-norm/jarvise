@@ -16,6 +16,8 @@ from jarvise_trader.catalog import settings_catalog
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = ROOT / "docker-compose.yml"
 DEPLOY = ROOT / "infra" / "deploy" / "vps-deploy.sh"
+RUN = ROOT / "infra" / "deploy" / "deploy-run.sh"
+GUARD = ROOT / "infra" / "deploy" / "compose_guard.py"
 WORKFLOW = ROOT / ".github" / "workflows" / "deploy.yml"
 
 _UNCHANGED = (
@@ -276,7 +278,7 @@ _READ_KEY_FILE = "./secrets/binance-ed25519-prv.pem"
 _READ_KEY_CONTAINER = "/opt/jarvise/secrets/binance-ed25519-prv.pem"
 _TRADE_KEY = "binance-trade-ed25519-prv.pem"
 _ENTRY_EXPORT = re.compile(r"(?m)^export\s+([A-Z][A-Z0-9_]*)=")
-_DEPLOY_UID = re.compile(r'^uid="\$\(env_get JARVISE_UID\)"; uid="\$\{uid:-(\d+)\}"', re.M)
+_DEPLOY_UID = re.compile(r"^DEFAULT_JARVISE_UID = (\d+)$", re.M)  # the fix-ownership.sh uid default
 _SECRETS_CHOWN = re.compile(r'^  chown -R "\$uid:\$gid" secrets$', re.M)
 _SECRETS_DIR_MODE = re.compile(r"^  find secrets -type d -exec chmod 0500 \{\} \+$", re.M)
 _SECRETS_FILE_MODE = re.compile(r"^  find secrets -type f -exec chmod 0400 \{\} \+$", re.M)
@@ -366,7 +368,7 @@ def test_account_snapshot_is_profile_gated_and_hardened() -> None:
     assert "ports" not in svc
     assert "env_file" not in svc
     assert "depends_on" not in svc
-    deploy_uid = _DEPLOY_UID.search(DEPLOY.read_text(encoding="utf-8"))
+    deploy_uid = _DEPLOY_UID.search(GUARD.read_text(encoding="utf-8"))
     assert deploy_uid is not None
     shared = _catalog_default("ACCOUNT_SNAPSHOT_SHARED_GID")
     assert svc["user"] == (
@@ -607,7 +609,7 @@ def test_other_services_and_deploy_do_not_select_the_writer() -> None:
         assert "learningyard" not in _service_block(text, block_name).lower()
     assert "learningyard" not in networks.group(1).lower()
     assert _BARE_PROFILE.search(text) is None
-    for path in (DEPLOY, WORKFLOW):
+    for path in (DEPLOY, RUN, WORKFLOW):
         deploy = path.read_text(encoding="utf-8")
         assert "acctsnap" not in deploy
         assert "--profile" not in deploy
@@ -635,8 +637,7 @@ def test_writer_entrypoint_does_not_export_redis_or_qdrant() -> None:
 
 def test_writer_uid_matches_the_secrets_owner_and_mounts_only_the_read_key() -> None:
     """0500/0400 are owner-read. The writer uid is that owner, so it can read the PEM."""
-    deploy = DEPLOY.read_text(encoding="utf-8")
-    uid_match = _DEPLOY_UID.search(deploy)
+    uid_match = _DEPLOY_UID.search(GUARD.read_text(encoding="utf-8"))
     assert uid_match is not None
     ownership = OWNERSHIP.read_text(encoding="utf-8")
     assert _SECRETS_CHOWN.search(ownership) is not None

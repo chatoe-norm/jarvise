@@ -22,6 +22,7 @@ import hermes_deploy as hd  # noqa: E402
 
 HELPER = ROOT / "infra" / "deploy" / "hermes-redeploy.sh"
 DEPLOY = ROOT / "infra" / "deploy" / "vps-deploy.sh"
+RUN = ROOT / "infra" / "deploy" / "deploy-run.sh"
 WORKFLOW = ROOT / ".github" / "workflows" / "deploy.yml"
 FIXTURE = json.loads(
     (ROOT / "tests" / "fixtures" / "deploy" / "vps-compose-2026-12-14.json").read_text("utf-8")
@@ -108,15 +109,19 @@ def test_need_includes_the_gateway_stop_grace_and_the_reserve() -> None:
 def test_config_files_label() -> None:
     repo, roots = (
         Path("/opt/jarvise"),
-        [Path("/var/lib/jarvise/deploy"), Path("/var/lib/jarvise/hermes-redeploy")],
+        [Path("/var/lib/jarvise/deploy")],
     )
     ok = hd.config_files_ok
     assert ok("/opt/jarvise/docker-compose.yml,/opt/jarvise/docker-compose.prod.yml", repo, roots)
-    assert ok("/var/lib/jarvise/hermes-redeploy/run.abc123/hermes.json", repo, roots)
+    assert ok("/var/lib/jarvise/deploy/run.abc123/config.json", repo, roots)
+    assert not ok(
+        "/var/lib/jarvise/hermes-redeploy/run.abc123/config.json", repo, roots
+    )  # no settable state dir
+    assert not ok("/var/lib/jarvise/deploy/run.abc123/hermes.json", repo, roots)
     assert not ok("/root/hermes-dashboard.compose.yml", repo, roots)
     assert not ok("/opt/jarvise/docker-compose.yml,/root/override.yml", repo, roots)
     assert not ok("", repo, roots)
-    assert not ok("/tmp/run.x/hermes.json", repo, roots)
+    assert not ok("/tmp/run.x/config.json", repo, roots)
 
 
 # --- apply: recreate + settle against a fake host ---------------------------
@@ -209,7 +214,8 @@ class Host:
         if "up" in cmd:
             svc = cmd[-1]
             self.calls.append(("up", svc, timeout, self.t))
-            assert cmd[cmd.index("-f") + 1].endswith("hermes.json")
+            assert cmd[cmd.index("-f") + 1].endswith("/config.json")
+            assert cmd[cmd.index("--profile") + 1] == "hermes"
             assert "--no-deps" in cmd and "--force-recreate" in cmd and "--no-build" in cmd
             mode = self.mode.get(svc, "")
             if mode == "up-fails" or timeout <= 0:
@@ -232,7 +238,7 @@ class Host:
 def _plan(tmp_path: Path, targets: list[str], publish: bool = False, cfg: dict | None = None) -> Path:
     run = tmp_path / "run.x"
     run.mkdir()
-    (run / "hermes.json").write_text(json.dumps(cfg or _cfg("1", stop_grace_period="1m30s")), "utf-8")
+    (run / "config.json").write_text(json.dumps(cfg or _cfg("1", stop_grace_period="1m30s")), "utf-8")
     plan = {
         "targets": targets,
         "publish": publish,
@@ -354,7 +360,7 @@ def test_admission_uses_the_whole_run_deadline(tmp_path: Path) -> None:
         run,
         admit=lambda need, deadline: seen.update(need=need, deadline=deadline) or host.t + need,
     )
-    cfg = compose_guard.load_frozen(run / "hermes.json")
+    cfg = compose_guard.load_frozen(run / "config.json")
     assert seen == {"need": hd.need_s(cfg, ALL, 10), "deadline": 0.0 + 1800}
 
 
@@ -533,12 +539,6 @@ class Prep:
 
     def __call__(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
         ok = lambda out="": subprocess.CompletedProcess(cmd, 0, out, "")  # noqa: E731
-        if cmd[-3:] == ["config", "--format", "json"]:
-            assert cmd[cmd.index("--profile") + 1] == "hermes"
-            files = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-f"]
-            if files[0].endswith("hermes.json"):
-                return ok(Path(files[0]).read_text("utf-8"))
-            return ok(json.dumps(self.cfg))
         if cmd[:2] == ["docker", "ps"]:
             rows = [
                 {
@@ -561,6 +561,7 @@ class Prep:
 def _prep(tmp_path: Path, runner: Prep, mode: str = "missing"):
     run = tmp_path / "state" / "run.1"
     run.mkdir(parents=True)
+    (run / "config.json").write_text(json.dumps(runner.cfg), "utf-8")  # the deploy's one frozen config
     return hd.prepare(run, mode, repo=tmp_path, run_roots=[tmp_path / "state"], runner=runner), run
 
 
@@ -571,7 +572,6 @@ def test_prepare_writes_the_plan_and_build_list(tmp_path: Path) -> None:
     assert plan["build"] == plan["targets"]
     assert plan["publish"] is True and (run / "gateway-config.yaml").is_file()
     assert (run / "build").read_text("utf-8").split() == plan["targets"]
-    assert (run / "hermes.json").stat().st_mode & 0o777 == 0o600
     assert not (tmp_path / "data" / "hermes" / "gateway" / "config.yaml").exists()
 
 
@@ -597,35 +597,61 @@ def test_prepare_render_refusal_stops_before_build(tmp_path: Path) -> None:
     assert not (tmp_path / "state" / "run.1" / "build").exists()
 
 
-# --- the bash glue (command recorder) ----------------------------------------
+# --- deploy-run.sh glue (command recorder) -----------------------------------
 
 FAKE_PY = r"""#!/bin/bash
 log="${FAKE_LOG:?}"
-case "$1" in
-  */hermes_deploy.py)
-    echo "py $2" >> "$log"
-    if [[ "$2" == prepare ]]; then
+script="$(basename "$1")"
+cmd="$2"
+case "$script" in
+  deploy_lock.py) exit "${FAKE_LOCK_RC:-0}" ;;
+  compose_guard.py)
+    case "$cmd" in
+      mkrun) echo "py mkrun $3" >> "$log"; mkdir -p "$FAKE_STATE/run.1"; echo "$FAKE_STATE/run.1"; exit 0 ;;
+      freeze) echo "py freeze" >> "$log"; out=""; while [[ $# -gt 0 ]]; do [[ "$1" == --out ]] && out="$2"; shift; done; : > "$out"; exit 0 ;;
+      live-flags) echo "py live-flags" >> "$log"; printf '%s' "${FAKE_REFUSED:-}"; exit 0 ;;
+      preflight) echo "py preflight" >> "$log"; echo "http://100.64.0.1:8080/healthz"; exit "${FAKE_PREFLIGHT_RC:-0}" ;;
+      paper-services) echo "py paper-services" >> "$log"; printf 'jobs\nweb\nredis\n'; exit 0 ;;
+      build-services) shift 4; echo "py build-services $*" >> "$log"; for s in "$@"; do [[ "$s" == redis ]] || echo "$s"; done; exit 0 ;;
+    esac ;;
+  hermes_deploy.py)
+    echo "py $cmd" >> "$log"
+    if [[ "$cmd" == prepare ]]; then
       run=""; while [[ $# -gt 0 ]]; do [[ "$1" == --run-dir ]] && run="$2"; shift; done
       printf '%s' "${FAKE_BUILD:-}" | tr ' ' '\n' > "$run/build"
       exit "${FAKE_PREPARE_RC:-0}"
     fi
     exit "${FAKE_APPLY_RC:-0}" ;;
+  paper_deploy.py) shift; echo "py span $*" >> "$log"; exit "${FAKE_SPAN_RC:-0}" ;;
 esac
 exec "${REAL_PY:?}" "$@"
-""".replace("$\\{", "$" + "{")
+"""
 
 FAKE_DOCKER = r"""#!/bin/bash
 echo "docker $*" >> "${FAKE_LOG:?}"
-""".replace("$\\{", "$" + "{")
+"""
 
 FAKE_TIMEOUT = r"""#!/bin/bash
 echo "timeout $1" >> "${FAKE_LOG:?}"
 shift
 exec "$@"
-""".replace("$\\{", "$" + "{")
+"""
 
 
-def _glue(tmp_path: Path, *args: str, **env: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+def _tree(tmp_path: Path) -> Path:
+    work = tmp_path / "work"
+    deploy = work / "infra" / "deploy"
+    if not deploy.exists():
+        deploy.mkdir(parents=True)
+        for name in ("deploy-run.sh", "healthz-wait.sh", "hermes-redeploy.sh"):
+            shutil.copy(ROOT / "infra" / "deploy" / name, deploy / name)
+        (work / ".env").write_text("SECRET_TOKEN=hunter2\n", encoding="utf-8")
+    return work
+
+
+def _glue(
+    tmp_path: Path, *args: str, script: str = "deploy-run.sh", **env: str
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     bash = shutil.which("bash")
     if bash is None:
         pytest.skip("bash not installed")
@@ -635,50 +661,119 @@ def _glue(tmp_path: Path, *args: str, **env: str) -> tuple[subprocess.CompletedP
         (bindir / name).write_text(body, encoding="utf-8")
         (bindir / name).chmod(0o755)
     state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
     log = tmp_path / "log"
+    log.unlink(missing_ok=True)
     base = {k: v for k, v in os.environ.items() if not k.startswith(("DEPLOY_", "JARVISE_DEPLOY"))}
     base.update(
         PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}",
         REAL_PY=sys.executable,
         FAKE_LOG=str(log),
-        DEPLOY_HERMES_STATE_DIR=str(state),
-        JARVISE_DEPLOY_LOCK_FILE=str(tmp_path / "deploy.lock"),
+        FAKE_STATE=str(state),
     )
     base.update(env)
-    work = tmp_path / "work"
-    work.mkdir(exist_ok=True)
+    work = _tree(tmp_path)
     proc = subprocess.run(
-        [bash, str(HELPER), *args], cwd=work, env=base, capture_output=True, text=True, timeout=30
+        [bash, str(work / "infra" / "deploy" / script), *args],
+        cwd=tmp_path,
+        env=base,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     lines = log.read_text("utf-8").splitlines() if log.exists() else []
     return proc, lines
 
 
-def test_glue_order_prepare_build_apply(tmp_path: Path) -> None:
-    proc, lines = _glue(tmp_path, SHA, "1700000000", FAKE_BUILD="hermes-firecrawl-proxy hermes")
+def _names(lines: list[str]) -> list[str]:
+    return [ln.split()[1] if ln.startswith("py ") else ln.split()[0] for ln in lines]
+
+
+def test_glue_full_order_one_freeze_one_build(tmp_path: Path) -> None:
+    proc, lines = _glue(tmp_path, SHA, FAKE_BUILD="hermes-firecrawl-proxy hermes")
     assert proc.returncode == 0, proc.stderr
-    assert lines[0] == "py prepare"
-    assert lines[1] == "timeout 900"
-    assert lines[2].startswith("docker compose --project-name jarvise --project-directory ")
-    assert "/hermes.json --profile hermes build hermes-firecrawl-proxy hermes" in lines[2]
-    assert lines[3] == "py apply"
-    assert not list((tmp_path / "state").iterdir())  # the run directory is removed on exit
+    names = _names(lines)
+    assert names[:10] == [
+        "mkrun",
+        "freeze",
+        "live-flags",
+        "preflight",
+        "paper-services",
+        "prepare",
+        "build-services",
+        "timeout",
+        "docker",  # the one build
+        "span",
+    ]
+    assert names[-1] == "apply"
+    assert lines[0] == "py mkrun --clear-stale"
+    assert lines.count("py freeze") == 1
+    assert lines[6] == "py build-services jobs web redis hermes-firecrawl-proxy hermes"
+    assert lines[7] == "timeout 900"
+    build = lines[8]
+    assert build.startswith("docker compose --project-name jarvise --project-directory ")
+    assert build.endswith("/run.1/config.json build jobs web hermes-firecrawl-proxy hermes")
+    assert "--profile" not in build
+    assert sum(1 for ln in lines if " build " in ln and ln.startswith("docker")) == 1
+    span = lines[9]
+    assert span.split("--config-file ")[1].split()[0].endswith("/run.1/config.json")
+    assert "--healthz-url http://100.64.0.1:8080/healthz" in span
+    assert "--own-cmd infra/deploy/fix-ownership.sh" in span
+    assert not (tmp_path / "state" / "run.1").exists()  # the run directory is removed on exit
+    assert "hunter2" not in proc.stdout + proc.stderr
+
+
+def test_glue_hermes_only_skips_the_paper_span(tmp_path: Path) -> None:
+    proc, lines = _glue(tmp_path, "--hermes-only", FAKE_BUILD="hermes")
+    assert proc.returncode == 0, proc.stderr
+    assert [ln for ln in lines if ln.startswith("py ")] == [
+        "py mkrun --clear-stale",
+        "py freeze",
+        "py live-flags",
+        "py prepare",
+        "py build-services hermes",
+        "py apply",
+    ]
+
+
+def test_glue_refuses_without_the_lock_before_anything(tmp_path: Path) -> None:
+    proc, lines = _glue(tmp_path, SHA, FAKE_LOCK_RC="1")
+    assert proc.returncode == 2 and "deploy lock" in proc.stderr
+    assert lines == []
+
+
+def test_glue_live_flag_refusal_stops_before_prepare(tmp_path: Path) -> None:
+    proc, lines = _glue(tmp_path, SHA, FAKE_REFUSED="JARVISE_LIVE_TRADING\n")
+    assert proc.returncode == 2 and "JARVISE_LIVE_TRADING" in proc.stderr
+    assert lines[-1] == "py live-flags"
+
+
+def test_glue_preflight_refusal_stops_before_build(tmp_path: Path) -> None:
+    proc, lines = _glue(tmp_path, SHA, FAKE_PREFLIGHT_RC="2")
+    assert proc.returncode == 2
+    assert lines[-1] == "py preflight"
 
 
 def test_glue_prepare_refusal_stops_before_build(tmp_path: Path) -> None:
-    proc, lines = _glue(tmp_path, SHA, "1700000000", FAKE_PREPARE_RC="2")
+    proc, lines = _glue(tmp_path, SHA, FAKE_PREPARE_RC="2")
     assert proc.returncode == 2
-    assert lines == ["py prepare"]
+    assert lines[-1] == "py prepare"
 
 
-def test_glue_no_build_list_skips_the_build(tmp_path: Path) -> None:
-    proc, lines = _glue(tmp_path, SHA, "1700000000", FAKE_APPLY_RC="1")
+def test_glue_failed_span_skips_the_hermes_step(tmp_path: Path) -> None:
+    proc, lines = _glue(tmp_path, SHA, FAKE_SPAN_RC="1")
     assert proc.returncode == 1
-    assert lines == ["py prepare", "py apply"]
+    assert lines[-1].startswith("py span")
+
+
+def test_glue_nothing_to_build_skips_the_build(tmp_path: Path) -> None:
+    proc, lines = _glue(tmp_path, "--hermes-only", FAKE_APPLY_RC="1")
+    assert proc.returncode == 1
+    assert not any(ln.startswith("timeout") for ln in lines)
 
 
 @pytest.mark.parametrize(
-    "args", [(), ("abc", "1"), (SHA,), (SHA, "0"), (SHA.upper(), "1"), ("--check-settings", "x")]
+    "args", [(), ("abc",), (SHA, SHA), (SHA.upper(),), ("--check-settings", "x"), ("--hermes-only", "x")]
 )
 def test_glue_usage_is_exit_2(tmp_path: Path, args: tuple[str, ...]) -> None:
     proc, lines = _glue(tmp_path, *args)
@@ -696,7 +791,6 @@ def test_glue_usage_is_exit_2(tmp_path: Path, args: tuple[str, ...]) -> None:
         ("DEPLOY_HERMES_SETTLE_S", "$(id)"),
         ("DEPLOY_HERMES_RENDER_CONFIG", "always"),
         ("DEPLOY_HERMES_RENDER_CONFIG", ""),
-        ("DEPLOY_HERMES_STATE_DIR", "relative/dir"),
     ],
 )
 def test_invalid_setting_exits_3_and_names_it(tmp_path: Path, name: str, value: str) -> None:
@@ -708,25 +802,23 @@ def test_invalid_setting_exits_3_and_names_it(tmp_path: Path, name: str, value: 
         assert value not in proc.stderr.replace(name, "")
 
 
-def test_dotenv_setting_is_read_by_name_and_empty_is_invalid(tmp_path: Path) -> None:
-    work = tmp_path / "work"
-    work.mkdir()
+def test_settings_are_never_read_from_dotenv(tmp_path: Path) -> None:
+    work = _tree(tmp_path)
     (work / ".env").write_text("SECRET_TOKEN=hunter2\nDEPLOY_HERMES_SETTLE_S=9999\n", encoding="utf-8")
     proc, _ = _glue(tmp_path, "--check-settings")
-    assert proc.returncode == 3 and "DEPLOY_HERMES_SETTLE_S" in proc.stderr and "hunter2" not in proc.stderr
-    (work / ".env").write_text("DEPLOY_HERMES_SETTLE_S=\n", encoding="utf-8")
-    assert _glue(tmp_path, "--check-settings")[0].returncode == 3
-    (work / ".env").write_text("DEPLOY_HERMES_SETTLE_S=45\n", encoding="utf-8")
-    assert _glue(tmp_path, "--check-settings")[0].returncode == 0
+    assert proc.returncode == 0 and "hunter2" not in proc.stdout + proc.stderr
+    assert "awk" not in RUN.read_text("utf-8") and "env_get" not in RUN.read_text("utf-8")
 
 
-def test_shared_state_dir_is_refused(tmp_path: Path) -> None:
-    state = tmp_path / "state"
-    state.mkdir(mode=0o777)
-    state.chmod(0o777)
-    proc, lines = _glue(tmp_path, SHA, "1700000000")
-    assert proc.returncode == 1
-    assert lines == []
+def test_hermes_redeploy_takes_the_lock_then_runs_stage_2_hermes_only(tmp_path: Path) -> None:
+    text = HELPER.read_text("utf-8")
+    assert (
+        'exec python3 "$here/deploy_lock.py" exec --file /var/lock/jarvise-deploy.lock --wait 600 -- \\\n'
+        '  bash "$here/deploy-run.sh" --hermes-only'
+    ) in text
+    assert "JARVISE_DEPLOY_LOCK_FILE" not in text and "DEPLOY_HERMES_STATE_DIR" not in text
+    proc, lines = _glue(tmp_path, "extra", script="hermes-redeploy.sh")
+    assert proc.returncode == 2 and lines == []
 
 
 def _code(path: Path) -> str:
@@ -739,6 +831,7 @@ def test_scripts_do_not_call_destructive_actions() -> None:
     for path in (
         HELPER,
         DEPLOY,
+        RUN,
         ROOT / "infra" / "deploy" / "hermes_deploy.py",
         ROOT / "infra" / "deploy" / "paper_deploy.py",
     ):
@@ -748,16 +841,29 @@ def test_scripts_do_not_call_destructive_actions() -> None:
         assert not re.search(r"\bup\b[^\n]*\s-v\b", code), path.name
 
 
-def test_vps_deploy_runs_the_hermes_step_last_and_never_selects_a_profile() -> None:
-    text = DEPLOY.read_text("utf-8")
-    assert text.index("deploy_start_epoch=$(date +%s)") < text.index("git fetch origin main")
-    span = text.index("python3 infra/deploy/paper_deploy.py span")
-    call = text.index('bash infra/deploy/hermes-redeploy.sh "${deploy_sha}" "${deploy_start_epoch}"')
-    assert text.index('"${COMPOSE[@]}" build') < span < call
-    assert text.index("bash infra/deploy/hermes-redeploy.sh --check-settings") < text.index(
-        '"${COMPOSE[@]}" build'
-    )
-    assert "--profile" not in text
+def test_launcher_is_two_stages_and_stage_2_runs_the_hermes_step_last() -> None:
+    stage1 = DEPLOY.read_text("utf-8")
+    assert stage1.rstrip().endswith('exec bash infra/deploy/deploy-run.sh "$deploy_sha"')
+    for gone in (
+        "env_get",
+        "awk",
+        "compose_guard.py",
+        "paper_deploy.py",
+        "hermes_deploy.py",
+        "docker compose",
+    ):
+        assert gone not in stage1, gone
+    text = RUN.read_text("utf-8")
+    assert text.count('compose_guard.py" freeze') == 1
+    freeze = text.index('compose_guard.py" freeze')
+    build = text.index('"${COMPOSE[@]}" build')
+    span = text.index('python3 "$deploy/paper_deploy.py" span')
+    apply_at = text.index('python3 "$deploy/hermes_deploy.py" apply')
+    assert freeze < text.index('hermes_deploy.py" prepare') < build < span < apply_at
+    assert text.count('"${COMPOSE[@]}" build') == 1
+    assert "/opt/jarvise" not in text
+    for path in (DEPLOY, RUN, HELPER):
+        assert "--profile" not in path.read_text("utf-8"), path.name
     workflow = WORKFLOW.read_text("utf-8")
     assert "--profile" not in workflow
     assert "cancel-in-progress: false" in workflow
@@ -767,6 +873,7 @@ def test_vps_deploy_runs_the_hermes_step_last_and_never_selects_a_profile() -> N
 def test_helpers_are_executable() -> None:
     for name in (
         "hermes-redeploy.sh",
+        "deploy-run.sh",
         "hermes_deploy.py",
         "compose_guard.py",
         "paper_deploy.py",

@@ -15,11 +15,11 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = ROOT / "docker-compose.yml"
 PROD = ROOT / "docker-compose.prod.yml"
-DEPLOY = ROOT / "infra" / "deploy" / "vps-deploy.sh"
+DEPLOY = ROOT / "infra" / "deploy" / "deploy-run.sh"  # stage 2 holds every compose call
 FIX_OWNERSHIP = ROOT / "infra" / "deploy" / "fix-ownership.sh"
 PAPER_SPAN = ROOT / "infra" / "deploy" / "paper_deploy.py"
 HERMES_STEP = ROOT / "infra" / "deploy" / "hermes_deploy.py"
-COMPOSE_ARRAY = 'COMPOSE=(docker compose --project-name jarvise --project-directory /opt/jarvise --env-file "$run_dir/empty.env" -f "$run_dir/paper.json")'
+COMPOSE_ARRAY = 'COMPOSE=(docker compose --project-name jarvise --project-directory "$PWD" --env-file "$run_dir/empty.env" -f "$config")'
 MCP = ROOT / "scripts" / "hermes-mcp-stdio.ps1"
 CI = ROOT / ".github" / "workflows" / "ci.yml"
 WORKFLOWS = ROOT / "infra" / "n8n" / "workflows"
@@ -222,7 +222,7 @@ def test_context_mcp_cannot_reach_redis_jobs_web_or_the_ledger() -> None:
     assert "data/hermes-external-context" in deploy
     assert "chmod 0750 data/hermes-external-context" in deploy
     span = PAPER_SPAN.read_text(encoding="utf-8")
-    assert span.index('s.run(["bash", s.own_cmd]') < span.index('[*s.compose, "up", "-d"')
+    assert span.index('s.run(["bash", s.own_cmd') < span.index('[*s.compose, "up", "-d"')
     assert "data/hermes/adapter-smoke" in deploy
     assert "data/hermes/digests" in deploy
 

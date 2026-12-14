@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-DEPLOY = ROOT / "infra" / "deploy" / "vps-deploy.sh"
+DEPLOY = ROOT / "infra" / "deploy" / "deploy-run.sh"
 _BLOCK = re.compile(r"# >>> retire-openclaw\n(.*?)# <<< retire-openclaw\n", re.S)
 
 FAKE_DOCKER = """\
@@ -79,8 +79,8 @@ def test_retire_openclaw_is_label_scoped_and_after_up() -> None:
     assert "openclaw*" not in text
     assert "name=openclaw" not in text
     assert "--filter name=" not in text
-    up_at = text.index("python3 infra/deploy/paper_deploy.py span")
-    call_at = text.index("\nretire_openclaw_service || true")
+    up_at = text.index('python3 "$deploy/paper_deploy.py" span')
+    call_at = text.index("\n  retire_openclaw_service || true")
     assert up_at < call_at
     assert "retire_openclaw_service || true" in text
 

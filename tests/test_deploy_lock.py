@@ -147,38 +147,58 @@ def _script_with_block(tmp_path: Path, source: Path, name: str, lock: Path) -> P
     return script
 
 
-@pytest.mark.parametrize(("source", "name"), [(DEPLOY, "vps-deploy.sh"), (HERMES, "hermes-redeploy.sh")])
-def test_entry_points_take_the_lock_and_a_second_run_waits(tmp_path: Path, source: Path, name: str) -> None:
+def _hermes_entry(tmp_path: Path, lock: Path) -> Path:
+    d = tmp_path / "deploy"
+    d.mkdir(exist_ok=True)
+    shutil.copy(LOCK_PY, d / "deploy_lock.py")
+    text = HERMES.read_text(encoding="utf-8").replace("/var/lock/jarvise-deploy.lock", str(lock))
+    text = text.replace("--wait 600", "--wait 1")
+    (d / "hermes-redeploy.sh").write_text(text, encoding="utf-8")
+    (d / "deploy-run.sh").write_text('echo "body $1"; sleep "${HOLD_S:-0}"\n', encoding="utf-8")
+    return d / "hermes-redeploy.sh"
+
+
+@pytest.mark.parametrize("name", ["vps-deploy.sh", "hermes-redeploy.sh"])
+def test_entry_points_take_the_lock_and_a_second_run_waits(tmp_path: Path, name: str) -> None:
     bash = shutil.which("bash")
     if bash is None:
         pytest.skip("bash not installed")
     lock = tmp_path / "deploy.lock"
-    script = _script_with_block(tmp_path, source, name, lock)
+    if name == "vps-deploy.sh":
+        script = _script_with_block(tmp_path, DEPLOY, name, lock)
+        args = (["one"], ["two"], ["three"])
+    else:
+        script = _hermes_entry(tmp_path, lock)
+        args = ([], [], [])
     env = _env()
-    env["JARVISE_DEPLOY_LOCK_FILE"] = str(lock)
     first = subprocess.Popen(
-        [bash, str(script), "one"], env={**env, "HOLD_S": "3"}, stdout=subprocess.PIPE, text=True
+        [bash, str(script), *args[0]], env={**env, "HOLD_S": "3"}, stdout=subprocess.PIPE, text=True
     )
     assert first.stdout is not None
-    assert first.stdout.readline().strip() == "body one"
-    second = subprocess.run([bash, str(script), "two"], env=env, capture_output=True, text=True, timeout=10)
+    assert first.stdout.readline().strip().startswith("body")
+    second = subprocess.run(
+        [bash, str(script), *args[1]], env=env, capture_output=True, text=True, timeout=10
+    )
     first.wait(timeout=10)
     assert second.returncode == 2
-    assert "body two" not in second.stdout
+    assert "body" not in second.stdout
     assert "another deploy holds" in second.stderr
     stray = subprocess.run(
-        [bash, str(script), "three"],
+        [bash, str(script), *args[2]],
         env={**env, "JARVISE_DEPLOY_LOCK_FD": "0"},
         capture_output=True,
         text=True,
         timeout=10,
     )
-    assert stray.returncode == 0 and "body three" in stray.stdout
+    assert stray.returncode == 0 and "body" in stray.stdout
 
 
 def test_vps_deploy_locks_before_fetch_and_pins_the_lock_file() -> None:
     text = DEPLOY.read_text(encoding="utf-8")
     assert text.index("# >>> deploy-lock") < text.index("git fetch origin main")
     assert "deploy_lock_file=/var/lock/jarvise-deploy.lock" in text
-    assert "JARVISE_DEPLOY_LOCK_FILE" in text.split("# >>> deploy-lock", 1)[0]
+    for path in (DEPLOY, HERMES, DEPLOY.parent / "deploy-run.sh"):
+        assert "JARVISE_DEPLOY_LOCK_FILE" not in path.read_text(encoding="utf-8"), (
+            path.name
+        )  # no override at all
     assert "flock -w" not in text

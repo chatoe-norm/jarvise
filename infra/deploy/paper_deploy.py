@@ -78,6 +78,7 @@ class Span:
     sleep: Callable[[float], None] = time.sleep
     admit: Callable[[int], float] | None = None  # need -> span end (monotonic)
     log: Callable[[str], None] = lambda m: print(m, file=sys.stderr, flush=True)
+    owners: tuple[int, ...] = ()  # tests; empty: read from the frozen config
 
     def left(self, end: float, cap: float, reserve: float = RESTORE_S) -> float:
         return min(cap, end - reserve - self.mono())
@@ -91,6 +92,10 @@ class Span:
         if not self.compose:
             self.compose = compose_guard.frozen_args(self.config_file)
 
+    def own_ids(self) -> tuple[int, ...]:
+        """JARVISE_UID JARVISE_GID HERMES_UID HERMES_GID, from the frozen config only."""
+        return self.owners or compose_guard.owners(compose_guard.load_frozen(self.config_file))
+
     def guard_names(self) -> list[str]:
         """The frozen config against the ASSIST_EXECUTE mode running NOW, before the stop."""
         return compose_guard.refused_flags(
@@ -103,11 +108,14 @@ def run_span(s: Span) -> int:
     try:
         end = admit(need_s(s.settle_s))
         refused = (s.guard or s.guard_names)()
+        own_ids = [str(i) for i in s.own_ids()]  # read before anything is stopped
     except deploy_window.WindowError as exc:
         s.log(f"::error::deploy refused: {exc}")
         return 2
     except Exception as exc:  # unreadable config or containers: fail closed
-        s.log(f"::error::deploy refused: live trading flags could not be read ({type(exc).__name__})")
+        s.log(
+            f"::error::deploy refused: live trading flags or owners could not be read ({type(exc).__name__})"
+        )
         return 2
     if refused:
         s.log(
@@ -140,8 +148,8 @@ def run_span(s: Span) -> int:
                 f"writers not confirmed stopped ({stop_err or 'stop ok'}; still active: {' '.join(still) or 'none'});"
                 " ownership not changed"
             )
-        s.run(["bash", s.own_cmd], s.left(end, OWN_S), "ownership work")
-        s.run([*s.compose, "up", "-d", *s.services], s.left(end, UP_S), "paper up")
+        s.run(["bash", s.own_cmd, *own_ids], s.left(end, OWN_S), "ownership work")
+        s.run([*s.compose, "up", "-d", "--no-build", *s.services], s.left(end, UP_S), "paper up")
         up_done = True
         s.run(["bash", "infra/deploy/healthz-wait.sh", s.healthz_url], s.left(end, HEALTH_S), "web /healthz")
         snaps = {}

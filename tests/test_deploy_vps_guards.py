@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "infra" / "deploy"))
 import compose_guard as guard  # noqa: E402
 
 DEPLOY = ROOT / "infra" / "deploy" / "vps-deploy.sh"
+RUN = ROOT / "infra" / "deploy" / "deploy-run.sh"
 GUARD = ROOT / "infra" / "deploy" / "compose_guard.py"
 FIXTURE = json.loads(
     (ROOT / "tests" / "fixtures" / "deploy" / "vps-compose-2026-12-14.json").read_text("utf-8")
@@ -301,7 +302,7 @@ def _bash() -> str:
 
 
 def _block(name: str) -> str:
-    match = re.search(rf"# >>> {name}\n(.*?)# <<< {name}\n", DEPLOY.read_text("utf-8"), re.S)
+    match = re.search(rf"# >>> {name}\n(.*?)# <<< {name}\n", RUN.read_text("utf-8"), re.S)
     assert match is not None, name
     return match.group(1)
 
@@ -321,26 +322,105 @@ def test_check_live_flags_refuses_by_name_against_the_frozen_file(tmp_path: Path
     )
     env = {**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}", "run_dir": str(run_dir)}
     proc = subprocess.run(
-        [_bash(), "-c", f'run_dir="{run_dir}"\n' + script], cwd=ROOT, env=env, capture_output=True, text=True
+        [_bash(), "-c", f'config="{run_dir}/paper.json"\n' + script],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
     )
     assert proc.returncode == 2
     assert "JARVISE_LIVE_TRADING" in proc.stderr
     assert "7731" not in proc.stdout + proc.stderr
 
 
-def test_vps_deploy_freezes_once_and_uses_only_the_frozen_file() -> None:
-    text = DEPLOY.read_text(encoding="utf-8")
-    freeze = text.index('compose_guard.py freeze --out "$run_dir/paper.json"')
-    assert text.index("compose_guard.py mkrun") < freeze
+def test_stage_2_freezes_once_and_uses_only_the_frozen_file() -> None:
+    text = RUN.read_text(encoding="utf-8")
+    freeze = text.index('compose_guard.py" freeze --out "$config"')
+    assert text.index('compose_guard.py" mkrun') < freeze
     assert freeze < text.index("\ncheck_live_flags\n") < text.index('"${COMPOSE[@]}" build')
     assert (
-        'COMPOSE=(docker compose --project-name jarvise --project-directory /opt/jarvise --env-file "$run_dir/empty.env"'
-        ' -f "$run_dir/paper.json")'
+        'COMPOSE=(docker compose --project-name jarvise --project-directory "$PWD" --env-file "$run_dir/empty.env"'
+        ' -f "$config")'
     ) in text
-    assert '--config-file "$run_dir/paper.json"' in text.split("paper_deploy.py span", 1)[1]
+    assert '--config-file "$config"' in text.split('paper_deploy.py" span', 1)[1]
     assert not re.search(r"^\s*docker compose -f", text, re.M)
     assert 'export COMPOSE_PROFILES=""' in text
     assert "COMPOSE_ENV_FILES" in text
     assert "deploy-window.sh" not in text
     assert re.search(r'^"[$][{]COMPOSE\[@\]}" up', text, re.M) is None
     assert '--services "${paper_services[@]}"' in text
+    assert "env_get" not in text + DEPLOY.read_text(encoding="utf-8")
+    assert "JARVISE_UID" not in text  # ids come from the frozen config (compose_guard.owners)
+
+
+def _svc_cfg() -> dict:
+    cfg = _cfg()
+    cfg["services"]["jobs"]["build"] = {
+        "context": "/opt/jarvise",
+        "args": {"JARVISE_UID": "1001", "JARVISE_GID": "1002"},
+    }
+    cfg["services"]["hermes"]["build"] = {
+        "context": "/opt/jarvise",
+        "args": {"HERMES_UID": "10001", "HERMES_GID": "10002"},
+    }
+    cfg["services"]["n8n"]["environment"]["N8N_BASIC_AUTH_PASSWORD"] = "s3cret-pw"
+    cfg["services"]["web"]["ports"] = [
+        {"mode": "ingress", "host_ip": "100.64.0.9", "target": 8080, "published": "8080", "protocol": "tcp"}
+    ]
+    return cfg
+
+
+def test_owners_come_from_the_frozen_build_args() -> None:
+    assert guard.owners(_svc_cfg()) == (1001, 1002, 10001, 10002)
+    assert guard.owners({"services": {}}) == (1000, 1000, 10000, 10000)
+    bad = _svc_cfg()
+    bad["services"]["jobs"]["build"]["args"]["JARVISE_UID"] = "1000; rm -rf /"
+    with pytest.raises(guard.GuardError):
+        guard.owners(bad)
+
+
+def test_preflight_gives_the_healthz_url_and_refuses_unsafe_inputs() -> None:
+    cfg = _svc_cfg()
+    assert guard.preflight(cfg) == "http://100.64.0.9:8080/healthz"
+    for pw in ("", "change-me"):
+        bad = _svc_cfg()
+        bad["services"]["n8n"]["environment"]["N8N_BASIC_AUTH_PASSWORD"] = pw
+        with pytest.raises(guard.GuardError, match="N8N_BASIC_AUTH_PASSWORD"):
+            guard.preflight(bad)
+    for host in ("", "0.0.0.0"):
+        bad = _svc_cfg()
+        bad["services"]["web"]["ports"][0]["host_ip"] = host
+        with pytest.raises(guard.GuardError, match="TAILSCALE_IP"):
+            guard.preflight(bad)
+    try:
+        guard.preflight(_svc_cfg() | {"services": {**cfg["services"], "n8n": {"environment": {}}}})
+    except guard.GuardError as exc:
+        assert "s3cret" not in str(exc)
+
+
+def test_build_services_builds_a_shared_image_once() -> None:
+    cfg = _svc_cfg()
+    worker = {"context": "/opt/jarvise", "dockerfile": "Dockerfile.worker"}
+    for svc in ("jobs", "hermes-firecrawl-proxy", "jarvise-context-mcp"):
+        cfg["services"][svc]["build"] = dict(worker)
+    cfg["services"]["web"]["build"] = {"context": "/opt/jarvise/web"}
+    got = guard.build_services(
+        cfg, ["jobs", "web", "redis", "hermes-firecrawl-proxy", "jarvise-context-mcp", "hermes"]
+    )
+    assert got == ["jobs", "web", "hermes"]
+    cfg["services"]["hermes-firecrawl-proxy"]["build"] = {**worker, "target": "other"}  # differs: built too
+    assert "hermes-firecrawl-proxy" in guard.build_services(cfg, ["jobs", "hermes-firecrawl-proxy"])
+    with pytest.raises(guard.GuardError):
+        guard.build_services(cfg, ["nope"])
+
+
+def test_mkrun_clear_stale_removes_left_over_run_dirs(tmp_path: Path) -> None:
+    root = guard.private_dir(tmp_path / "root")
+    stale = root / "run.old"
+    stale.mkdir()
+    (stale / "config.json").write_text("{}", "utf-8")
+    keep = root / "gateway-bak"
+    keep.mkdir()
+    assert guard.mkrun(root).parent == root and stale.exists()
+    fresh = guard.mkrun(root, clear_stale=True)
+    assert not stale.exists() and keep.exists() and fresh.exists()
