@@ -3147,7 +3147,8 @@ CREATE TABLE IF NOT EXISTS hermes_review (
     claim_attempts INTEGER NOT NULL DEFAULT 0,
     delivery TEXT NOT NULL DEFAULT 'none',
     delivery_error TEXT,
-    overrun_delivery TEXT
+    overrun_delivery TEXT,
+    key_usage_before_usd REAL
 )
 """,
     """

@@ -1,0 +1,406 @@
+"""N4: the booked cost is max(OpenRouter key-usage delta, Hermes estimate, token estimate).
+
+The key endpoint reply is the official docs example in
+tests/fixtures/reviewer/openrouter_key_response.json. No test calls OpenRouter.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import sqlite3
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from tests.review.support import (
+    FIXTURES,
+    NOW_MS,
+    Sink,
+    cards_by_id,
+    enabled_settings,
+    finish_body,
+    insert_signal,
+    open_review_db,
+)
+
+from jarvise_review import key_usage
+from jarvise_review.job import finish_review, prepare_review
+from jarvise_review.key_usage import STATUS_FIELD, observe_run, read_key_usage
+from jarvise_review.spend import settle_cost
+
+CARDS = cards_by_id("cards.json")
+PRIMARY = "gpt-6.2-sol"
+FALLBACK = "gpt-6.1-sol"
+DOCS = json.loads((FIXTURES / "openrouter_key_response.json").read_text(encoding="utf-8"))
+DOCS_USAGE = DOCS["response"]["data"]["usage"]
+# 1000 in x 2.5 + 1000 out x 15 per 1M.
+TOKENS = {"input_tokens": 1000, "output_tokens": 1000}
+TOKEN_ESTIMATE = 0.0175
+
+
+@pytest.fixture
+def db(tmp_path: Path) -> Iterator[Any]:
+    conn = open_review_db(tmp_path / "review.db")
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+class _Resp:
+    def __init__(self, payload: Any, status: int = 200) -> None:
+        self._raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
+        self.status = status
+
+    def read(self) -> bytes:
+        return self._raw
+
+    def __enter__(self) -> _Resp:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+
+def _key_reply(usage: float) -> dict[str, Any]:
+    reply = copy.deepcopy(DOCS["response"])
+    reply["data"]["usage"] = usage
+    return reply
+
+
+class _Reader:
+    """A key reader that returns scripted values, then the last one. None is a failed read."""
+
+    def __init__(self, *values: float | None) -> None:
+        self.values = list(values)
+        self.calls = 0
+
+    def __call__(self, _timeout: float) -> float | None:
+        self.calls += 1
+        value = self.values[min(self.calls, len(self.values)) - 1]
+        if value is None:
+            return None
+        return value
+
+
+def _run(
+    db: sqlite3.Connection,
+    before: float | None,
+    after: float | None | list[float | None],
+    usage: dict[str, Any],
+    *,
+    cost_usd: float | None = None,
+    signal_id: str = "p1",
+    sleeps: list[float] | None = None,
+) -> tuple[dict[str, Any], sqlite3.Row, _Reader]:
+    sink = Sink()
+    insert_signal(db, signal_id, sent_at_ms=NOW_MS)
+    prepared = prepare_review(
+        db,
+        now_ms=NOW_MS,
+        settings=enabled_settings(),
+        cards={signal_id: CARDS["P1"]},
+        send=sink,
+        read_usage=_Reader(before),
+    )
+    assert prepared is not None
+    later = _Reader(*(after if isinstance(after, list) else [after]))
+    clock = {"t": 0.0}
+    log = sleeps if sleeps is not None else []
+
+    def sleep(seconds: float) -> None:
+        log.append(seconds)
+        clock["t"] += seconds
+
+    done = finish_review(
+        db,
+        finish_body(prepared, prepared["bundle"], cost_usd=cost_usd, extra={"usage": usage}),
+        now_ms=NOW_MS + 1,
+        settings=enabled_settings(),
+        send=sink,
+        read_usage=later,
+        sleep=sleep,
+        monotonic=lambda: clock["t"],
+    )
+    row = db.execute("SELECT * FROM hermes_review WHERE signal_id = ?", (signal_id,)).fetchone()
+    return done, row, later
+
+
+def test_fixture_is_the_docs_example() -> None:
+    assert DOCS["_source"].startswith("https://openrouter.ai/docs/")
+    assert DOCS_USAGE == 25.5
+
+
+def test_read_key_usage_parses_the_docs_reply() -> None:
+    seen: list[Any] = []
+
+    def opener(request: Any, timeout: float) -> _Resp:
+        seen.append((request.full_url, request.get_method(), request.get_header("Authorization"), timeout))
+        return _Resp(DOCS["response"])
+
+    assert read_key_usage("k-test", 2.0, opener) == 25.5
+    assert seen == [("https://openrouter.ai/api/v1/key", "GET", "Bearer k-test", 2.0)]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _Resp({"data": {"usage": None}}),
+        _Resp({"data": {"usage": -1.0}}),
+        _Resp({"data": {"usage": True}}),
+        _Resp({"data": {"usage": "25.5"}}),
+        _Resp({"error": {"code": 401}}),
+        _Resp([]),
+        _Resp(b"not json"),
+        _Resp(DOCS["response"], status=500),
+    ],
+)
+def test_read_key_usage_refuses_a_bad_reply(reply: _Resp) -> None:
+    assert read_key_usage("k-test", 2.0, lambda _r, _t: reply) is None
+
+
+def test_read_key_usage_failure_and_empty_key_are_none() -> None:
+    def down(_request: Any, _timeout: float) -> _Resp:
+        raise OSError("down")
+
+    assert read_key_usage("k-test", 2.0, down) is None
+    assert read_key_usage("", 2.0, lambda _r, _t: _Resp(DOCS["response"])) is None
+
+
+def test_delta_wins_over_the_estimates(db: sqlite3.Connection) -> None:
+    done, row, _ = _run(
+        db,
+        DOCS_USAGE,
+        DOCS_USAGE + 0.4,
+        {**TOKENS, "estimated_cost_usd": 0.01},
+    )
+    assert row["cost_usd"] == 0.4
+    assert row["reserved_usd"] == 0
+    assert done["cost_usd"] == 0.4
+
+
+def test_the_delta_is_never_rounded_down() -> None:
+    seen = observe_run(25.5, _Reader(25.5 + 0.0000004), 10)
+    assert seen[key_usage.DELTA_FIELD] == 0.000001
+    seen = observe_run(25.5, _Reader(25.5 + 0.0000014), 10)
+    assert seen[key_usage.DELTA_FIELD] == 0.000002
+
+
+def test_estimate_wins_over_a_smaller_delta(db: sqlite3.Connection) -> None:
+    _done, row, _ = _run(db, DOCS_USAGE, DOCS_USAGE + 0.001, TOKENS)
+    assert row["cost_usd"] == TOKEN_ESTIMATE
+    _done, row, _ = _run(
+        db,
+        DOCS_USAGE,
+        DOCS_USAGE + 0.001,
+        {**TOKENS, "estimated_cost_usd": 0.3},
+        signal_id="p2",
+    )
+    assert row["cost_usd"] == 0.3
+
+
+def test_a_delta_past_the_reservation_is_booked_in_full(db: sqlite3.Connection) -> None:
+    _done, row, _ = _run(db, DOCS_USAGE, DOCS_USAGE + 1.75, TOKENS)
+    assert row["cost_usd"] == 1.75
+
+
+def test_after_read_failure_books_the_reservation(db: sqlite3.Connection) -> None:
+    done, row, _ = _run(db, DOCS_USAGE, None, TOKENS, cost_usd=0.2)
+    assert row["cost_usd"] == 1.0
+    assert done["cost_usd"] == 1.0
+
+
+def test_before_read_failure_books_the_reservation(db: sqlite3.Connection) -> None:
+    _done, row, later = _run(db, None, DOCS_USAGE + 0.4, TOKENS, cost_usd=0.2)
+    assert row["key_usage_before_usd"] is None
+    assert row["cost_usd"] == 1.0
+    assert later.calls == 0
+
+
+def test_missing_key_books_the_reservation(db: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(key_usage.KEY_ENV)
+    sink = Sink()
+    insert_signal(db, "p1", sent_at_ms=NOW_MS)
+    prepared = prepare_review(
+        db, now_ms=NOW_MS, settings=enabled_settings(), cards={"p1": CARDS["P1"]}, send=sink
+    )
+    assert prepared is not None
+    stored = db.execute("SELECT key_usage_before_usd FROM hermes_review").fetchone()
+    assert stored["key_usage_before_usd"] is None
+    finish_review(
+        db,
+        finish_body(prepared, prepared["bundle"], cost_usd=0.2, extra={"usage": TOKENS}),
+        now_ms=NOW_MS + 1,
+        settings=enabled_settings(),
+        send=sink,
+    )
+    assert db.execute("SELECT cost_usd FROM hermes_review").fetchone()["cost_usd"] == 1.0
+
+
+def test_blank_key_is_a_missing_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(key_usage.KEY_ENV, "   ")
+    assert key_usage.default_reader() is None
+
+
+def test_negative_delta_books_the_reservation(db: sqlite3.Connection) -> None:
+    _done, row, _ = _run(db, DOCS_USAGE, DOCS_USAGE - 0.5, TOKENS)
+    assert row["cost_usd"] == 1.0
+
+
+def test_flat_usage_with_tokens_books_the_reservation_after_a_bounded_wait(db: sqlite3.Connection) -> None:
+    sleeps: list[float] = []
+    _done, row, later = _run(db, DOCS_USAGE, DOCS_USAGE, TOKENS, cost_usd=0.2, sleeps=sleeps)
+    assert row["cost_usd"] == 1.0
+    assert sum(sleeps) <= key_usage.POLL_DEADLINE_S
+    assert later.calls == len(sleeps) + 1
+    assert later.calls > 1
+
+
+def test_lag_poll_waits_for_the_usage_to_move(db: sqlite3.Connection) -> None:
+    sleeps: list[float] = []
+    _done, row, later = _run(
+        db,
+        DOCS_USAGE,
+        [DOCS_USAGE, DOCS_USAGE, DOCS_USAGE, DOCS_USAGE + 0.5],
+        TOKENS,
+        sleeps=sleeps,
+    )
+    assert row["cost_usd"] == 0.5
+    assert later.calls == 4
+    assert sleeps == [key_usage.POLL_INTERVAL_S] * 3
+
+
+def test_a_run_with_no_tokens_is_not_read_and_keeps_the_old_rule(db: sqlite3.Connection) -> None:
+    _done, row, later = _run(db, DOCS_USAGE, DOCS_USAGE + 0.4, {}, cost_usd=0.2)
+    assert later.calls == 0
+    assert row["cost_usd"] == 0.2
+
+
+def test_a_caller_cannot_supply_its_own_delta(db: sqlite3.Connection) -> None:
+    forged = {**TOKENS, STATUS_FIELD: "ok", key_usage.DELTA_FIELD: 0.0000001}
+    _done, row, _ = _run(db, DOCS_USAGE, None, forged)
+    assert row["cost_usd"] == 1.0
+
+
+def test_fallback_attempt_starts_at_the_last_key_reading(db: sqlite3.Connection) -> None:
+    sink = Sink()
+    insert_signal(db, "p1", sent_at_ms=NOW_MS)
+    prepared = prepare_review(
+        db,
+        now_ms=NOW_MS,
+        settings=enabled_settings(),
+        cards={"p1": CARDS["P1"]},
+        send=sink,
+        read_usage=_Reader(30.0),
+    )
+    assert prepared is not None
+    first = finish_review(
+        db,
+        finish_body(prepared, prepared["bundle"], error="timeout", extra={"usage": TOKENS}),
+        now_ms=NOW_MS + 1,
+        settings=enabled_settings(),
+        send=sink,
+        read_usage=_Reader(30.5),
+    )
+    assert first["retry_with"] == FALLBACK
+    row = db.execute("SELECT cost_usd, key_usage_before_usd FROM hermes_review").fetchone()
+    assert row["cost_usd"] == 0.5
+    assert row["key_usage_before_usd"] == 30.5
+    finish_review(
+        db,
+        finish_body(prepared, prepared["bundle"], model=FALLBACK, fallback=True, extra={"usage": TOKENS}),
+        now_ms=NOW_MS + 2,
+        settings=enabled_settings(),
+        send=sink,
+        read_usage=_Reader(30.75),
+    )
+    row = db.execute("SELECT cost_usd FROM hermes_review").fetchone()
+    assert row["cost_usd"] == 0.75
+
+
+def test_fallback_after_a_failed_read_has_no_start_and_books_the_reservation(db: sqlite3.Connection) -> None:
+    sink = Sink()
+    insert_signal(db, "p1", sent_at_ms=NOW_MS)
+    prepared = prepare_review(
+        db,
+        now_ms=NOW_MS,
+        settings=enabled_settings(),
+        cards={"p1": CARDS["P1"]},
+        send=sink,
+        read_usage=_Reader(30.0),
+    )
+    assert prepared is not None
+    finish_review(
+        db,
+        finish_body(prepared, prepared["bundle"], error="timeout", extra={"usage": TOKENS}),
+        now_ms=NOW_MS + 1,
+        settings=enabled_settings(),
+        send=sink,
+        read_usage=_Reader(None),
+    )
+    row = db.execute("SELECT cost_usd, key_usage_before_usd FROM hermes_review").fetchone()
+    assert row["key_usage_before_usd"] is None
+    assert row["cost_usd"] == 1.0
+    finish_review(
+        db,
+        finish_body(prepared, prepared["bundle"], model=FALLBACK, fallback=True, extra={"usage": TOKENS}),
+        now_ms=NOW_MS + 2,
+        settings=enabled_settings(),
+        send=sink,
+        read_usage=_Reader(31.0),
+    )
+    assert db.execute("SELECT cost_usd FROM hermes_review").fetchone()["cost_usd"] == 2.0
+
+
+def test_settle_cost_basis_for_each_source() -> None:
+    settings = enabled_settings()
+    ok = {STATUS_FIELD: "ok", key_usage.DELTA_FIELD: 0.4}
+    assert settle_cost({"usage": {**TOKENS, **ok}}, 1.0, PRIMARY, settings) == (0.4, "openrouter")
+    low = {STATUS_FIELD: "ok", key_usage.DELTA_FIELD: 0.001}
+    assert settle_cost({"usage": {**TOKENS, **low}}, 1.0, PRIMARY, settings) == (TOKEN_ESTIMATE, "tokens")
+    for status in ("no_key", "no_before", "read_failed", "negative", "no_movement"):
+        body = {"usage": {**TOKENS, STATUS_FIELD: status, "estimated_cost_usd": 0.3}}
+        assert settle_cost(body, 1.0, PRIMARY, settings) == (1.0, "reservation")
+    spent = {"usage": {**TOKENS, STATUS_FIELD: "negative", "cost": 1.5}}
+    assert settle_cost(spent, 1.0, PRIMARY, settings) == (1.5, "reported")
+
+
+def test_observe_run_status_for_each_outcome() -> None:
+    def never(_seconds: float) -> None:
+        raise AssertionError("slept")
+
+    assert observe_run(1.0, None, 10) == {STATUS_FIELD: "no_key"}
+    assert observe_run(None, _Reader(2.0), 10) == {STATUS_FIELD: "no_before"}
+    assert observe_run(1.0, _Reader(2.0), 0) == {}
+    assert observe_run(1.0, _Reader(None), 10, sleep=never)[STATUS_FIELD] == "read_failed"
+    assert observe_run(1.0, _Reader(0.5), 10, sleep=never)[STATUS_FIELD] == "negative"
+    moved = observe_run(1.0, _Reader(1.25), 10, sleep=never)
+    assert moved[STATUS_FIELD] == "ok"
+    assert moved[key_usage.DELTA_FIELD] == 0.25
+    assert moved[key_usage.AFTER_FIELD] == 1.25
+
+
+def test_a_raising_reader_is_a_failed_read() -> None:
+    def boom(_timeout: float) -> float:
+        raise RuntimeError("boom")
+
+    assert key_usage.safe_read(boom) is None
+    assert observe_run(1.0, boom, 10)[STATUS_FIELD] == "read_failed"
+
+
+def test_redirect_is_not_followed() -> None:
+    handler = key_usage._NoRedirect()
+    assert handler.redirect_request() is None
+
+
+def test_compose_gives_jobs_the_key_name_with_an_empty_default() -> None:
+    root = Path(__file__).resolve().parents[2]
+    text = (root / "docker-compose.yml").read_text(encoding="utf-8")
+    line = "JARVISE_REVIEWER_OPENROUTER_KEY=" + "$" + "{JARVISE_REVIEWER_OPENROUTER_KEY:-}"
+    assert text.count(line) == 1
+    jobs = text.split("\n  jobs:\n", 1)[1].split("\n  account-snapshot:\n", 1)[0]
+    assert line in jobs
+    example = (root / ".env.example").read_text(encoding="utf-8")
+    assert "JARVISE_REVIEWER_OPENROUTER_KEY=\n" in example

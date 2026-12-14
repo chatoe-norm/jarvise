@@ -142,6 +142,8 @@ _REVIEWER_JOBS_MARKERS = (
     "Reviewer catalog.",
     "JARVISE_HERMES_REVIEW_TICKET_KEY",
     "Shared HMAC key.",
+    "Reviewer usage key.",
+    "JARVISE_REVIEWER_OPENROUTER_KEY",
 )
 _REVIEWER_UNCHANGED_MARKERS = (
     "hermes-profile-reviewer",

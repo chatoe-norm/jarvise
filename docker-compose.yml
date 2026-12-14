@@ -389,6 +389,8 @@ services:
       - HERMES_REVIEWER_TICKET_KEY_MIN_CHARS=${HERMES_REVIEWER_TICKET_KEY_MIN_CHARS:-}
       # Shared HMAC key. Name only. Empty fails closed. Owner sets the value.
       - JARVISE_HERMES_REVIEW_TICKET_KEY=${JARVISE_HERMES_REVIEW_TICKET_KEY:-}
+      # Reviewer usage key. Name only. A dedicated OpenRouter key. Empty books the full reservation.
+      - JARVISE_REVIEWER_OPENROUTER_KEY=${JARVISE_REVIEWER_OPENROUTER_KEY:-}
       - LLM_BUDGET_CAP_USD_MO=${LLM_BUDGET_CAP_USD_MO:-}
       - LLM_BUDGET_ALERT_USD_MO=${LLM_BUDGET_ALERT_USD_MO:-}
     # Supplementary group for the account snapshot. Files are 0640 and the

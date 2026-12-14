@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
+from jarvise_review.key_usage import DELTA_FIELD, STATUS_FIELD, STATUS_OK
 from jarvise_review.message import send_owner_message
 from jarvise_review.settings_view import review_float
 from jarvise_trader.settings import TraderSettings
@@ -205,24 +206,43 @@ def reported_cost_usd(body: Mapping[str, Any]) -> float | None:
     return round(max(numbers), 6)
 
 
+def key_delta_usd(usage: object) -> float | None:
+    """The OpenRouter key-usage delta, only when finish marked it trusted."""
+    if not isinstance(usage, Mapping) or usage.get(STATUS_FIELD) != STATUS_OK:
+        return None
+    number = _finite(usage.get(DELTA_FIELD))
+    return number if number is not None and number > 0 else None
+
+
+def key_delta_untrusted(usage: object) -> bool:
+    """True when finish tried the key delta and could not trust it."""
+    return isinstance(usage, Mapping) and STATUS_FIELD in usage and usage[STATUS_FIELD] != STATUS_OK
+
+
 def settle_cost(
     body: Mapping[str, Any],
     reserved: float,
     model: str,
     settings: TraderSettings,
 ) -> tuple[float, str]:
-    """Return ``(cost, basis)``. Basis is ``reported``, ``tokens``, or ``reservation``.
+    """Return ``(cost, basis)``. Basis: reported, tokens, openrouter, or reservation.
 
-    N4: the cost is the larger of the reported dollar cost and the token
-    estimate, so neither source can book less than the other proves. A tie is
-    ``reported``. With neither, the run may have started and the full
-    reservation is spent. The result is never clipped: real spend is booked.
+    N4: the cost is the largest of the Hermes-reported dollar cost, the token
+    estimate, and the OpenRouter key-usage delta, so no source can book less
+    than another proves. A tie goes to the earlier name in that order. When
+    the delta was tried and not trusted (no key, a failed read, a negative or
+    flat delta with tokens), the full reservation joins the maximum. With no
+    source at all, the run may have started and the full reservation is spent.
+    The result is never clipped and never refunded: real spend is booked.
     """
+    usage = body.get("usage")
     known = [
         (value, basis)
         for value, basis in (
             (reported_cost_usd(body), "reported"),
-            (token_cost_usd(body.get("usage"), model, settings), "tokens"),
+            (token_cost_usd(usage, model, settings), "tokens"),
+            (key_delta_usd(usage), "openrouter"),
+            (max(float(reserved), 0.0) if key_delta_untrusted(usage) else None, "reservation"),
         )
         if value is not None
     ]

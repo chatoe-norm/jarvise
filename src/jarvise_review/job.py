@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import time
 import uuid
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -12,6 +13,16 @@ from typing import Any
 from jarvise_ingest.db import transaction
 from jarvise_intel.ticket import bundle_digest, issue_ticket
 from jarvise_review.bundle import H1_MS, H4_MS, build_review_bundle
+from jarvise_review.key_usage import (
+    AFTER_FIELD,
+    DELTA_FIELD,
+    STATUS_FIELD,
+    UsageReader,
+    default_reader,
+    observe_run,
+    run_tokens,
+    safe_read,
+)
 from jarvise_review.message import format_owner_message, send_owner_message
 from jarvise_review.settings_view import review_int, review_text
 from jarvise_review.snapshot import read_majors_snapshot
@@ -271,11 +282,16 @@ def prepare_review(
     settings: TraderSettings,
     cards: Mapping[str, Mapping[str, Any]] | None = None,
     send: Send = send_owner_message,
+    read_usage: UsageReader | None = None,
 ) -> dict[str, Any] | None:
     """Claim the next eligible signal, reserve budget, and freeze the bundle.
 
     ``REVIEWER_ENABLED`` 0 returns None and writes nothing. A short or empty
     ticket key does the same, so a misconfigured signer does not burn budget.
+
+    N4: the OpenRouter key's usage is read last and stored on the claim, so
+    finish can book the delta. No key or a failed read stores NULL, and finish
+    then books the full reservation.
     """
     if review_int(settings, "REVIEWER_ENABLED") == 0:
         return None
@@ -327,9 +343,13 @@ def prepare_review(
             bundle=bundle,
             max_tokens=max_tokens,
         )
+        usage_before = safe_read(default_reader() if read_usage is None else read_usage)
         conn.execute(
-            "UPDATE hermes_review SET model = ? WHERE signal_id = ? AND status = 'claimed'",
-            (model, signal_id),
+            """
+            UPDATE hermes_review SET model = ?, key_usage_before_usd = ?
+            WHERE signal_id = ? AND status = 'claimed'
+            """,
+            (model, usage_before, signal_id),
         )
         conn.commit()
         return {
@@ -510,6 +530,9 @@ def finish_review(
     now_ms: int,
     settings: TraderSettings,
     send: Send = send_owner_message,
+    read_usage: UsageReader | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Re-read the stored bundle, settle the claim, and send at most one message."""
     if not isinstance(body, Mapping):
@@ -518,6 +541,7 @@ def finish_review(
     claim_id = body.get("claim_id")
     if not isinstance(signal_id, str) or signal_id == "" or not isinstance(claim_id, str) or claim_id == "":
         return _rejected("unknown_claim")
+    body = _with_key_delta(conn, body, signal_id, claim_id, read_usage, sleep, monotonic)
     ttl_ms = review_int(settings, "REVIEWER_CLAIM_TTL_S") * 1000
     primary = review_text(settings, "REVIEWER_MODEL")
     fallback_model = review_text(settings, "REVIEWER_FALLBACK_MODEL")
@@ -668,6 +692,49 @@ def finish_review(
     return result
 
 
+def _with_key_delta(
+    conn: sqlite3.Connection,
+    body: Mapping[str, Any],
+    signal_id: str,
+    claim_id: str,
+    read_usage: UsageReader | None,
+    sleep: Callable[[float], None],
+    monotonic: Callable[[], float],
+) -> Mapping[str, Any]:
+    """N4: add the OpenRouter key-usage verdict to the body's usage.
+
+    Runs before the settle transaction, so the wait for OpenRouter holds no
+    database lock. The fields are jobs' own: any the caller sent are dropped.
+    A claim that is not open is left alone.
+    """
+    row = conn.execute(
+        """
+        SELECT key_usage_before_usd FROM hermes_review
+        WHERE signal_id = ? AND claim_id = ? AND status = 'claimed'
+        """,
+        (signal_id, claim_id),
+    ).fetchone()
+    if row is None:
+        return body
+    held = body.get("usage")
+    usage = {
+        key: value
+        for key, value in (held if isinstance(held, Mapping) else {}).items()
+        if key not in (STATUS_FIELD, DELTA_FIELD, AFTER_FIELD)
+    }
+    before = row["key_usage_before_usd"]
+    usage.update(
+        observe_run(
+            float(before) if isinstance(before, (int, float)) else None,
+            default_reader() if read_usage is None else read_usage,
+            run_tokens(usage),
+            sleep=sleep,
+            monotonic=monotonic,
+        )
+    )
+    return {**body, "usage": usage}
+
+
 def _attempt_model(row: sqlite3.Row, primary: str) -> str:
     return str(row["model"]) if isinstance(row["model"], str) and row["model"] else primary
 
@@ -725,6 +792,15 @@ def _finish_over_cap(
     }
     overrun = _overrun_text(attempt_cost, reserved) if cost_overrun(attempt_cost, reserved) else None
     return result, overrun
+
+
+def _next_before(body: Mapping[str, Any]) -> float | None:
+    """N4: the fallback attempt starts at this attempt's last key reading, or NULL."""
+    usage = body.get("usage")
+    value = usage.get(AFTER_FIELD) if isinstance(usage, Mapping) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
 
 
 def _arm_fallback(
@@ -799,10 +875,11 @@ def _arm_fallback(
             reserved_usd = ?,
             retry_count = 1,
             claimed_at_ms = ?,
-            model = ?
+            model = ?,
+            key_usage_before_usd = ?
         WHERE signal_id = ? AND status = 'claimed'
         """,
-        (round(prior + primary_cost, 6), new_reserve, now_ms, fallback_model, signal_id),
+        (round(prior + primary_cost, 6), new_reserve, now_ms, fallback_model, _next_before(body), signal_id),
     )
     ticket = _sign(
         key=key,
