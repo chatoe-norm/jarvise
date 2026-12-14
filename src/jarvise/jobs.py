@@ -1250,9 +1250,15 @@ ROUTES = {
     ("POST", "/jobs/context-snapshot"): "context_snapshot",
     ("POST", "/jobs/hermes-firecrawl-monitor"): "hermes_firecrawl_monitor",
     ("POST", "/jobs/hermes-external-fetch"): "hermes_external_fetch",
-    ("POST", "/jobs/hermes-review/prepare"): "hermes_review_prepare",
-    ("POST", "/jobs/hermes-review/finish"): "hermes_review_finish",
-    ("POST", "/jobs/hermes-review/release"): "hermes_review_release",
+    # Item 5: the reviewer contract is versioned in the path. An n8n workflow
+    # or a jobs build from before contract 2 gets 404 or 410 and changes
+    # nothing, so a partial deploy fails closed (the claim expires, spent).
+    ("POST", "/jobs/hermes-review/v2/prepare"): "hermes_review_prepare",
+    ("POST", "/jobs/hermes-review/v2/finish"): "hermes_review_finish",
+    ("POST", "/jobs/hermes-review/v2/release"): "hermes_review_release",
+    ("POST", "/jobs/hermes-review/prepare"): "hermes_review_legacy",
+    ("POST", "/jobs/hermes-review/finish"): "hermes_review_legacy",
+    ("POST", "/jobs/hermes-review/release"): "hermes_review_legacy",
 }
 
 
@@ -1306,6 +1312,11 @@ class JobHandler(BaseHTTPRequestHandler):
             except ValueError:
                 limit = 3
             self._send(200, run_doctrine_search(query, limit))
+            return
+        if action == "hermes_review_legacy":
+            from jarvise_intel.review_settings import REVIEW_CONTRACT
+
+            self._send(410, {"ok": False, "error": "contract", "contract": REVIEW_CONTRACT, "sent": False})
             return
         if action in {"hermes_review_prepare", "hermes_review_finish", "hermes_review_release"}:
             failure = reviewer_auth_failure(

@@ -52,7 +52,7 @@ from jarvise_intel.gateway import (
     stop_run,
 )
 from jarvise_intel.review import cannot_assess, handle_review
-from jarvise_intel.review_settings import ReviewSettings, load_review_settings
+from jarvise_intel.review_settings import REVIEW_CONTRACT, REVIEW_PATH, ReviewSettings, load_review_settings
 from jarvise_intel.review_tickets import open_ticket_store
 
 logger = logging.getLogger("jarvise_intel")
@@ -1290,8 +1290,12 @@ def make_handler(cfg: AdapterConfig) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
-            if path == "/review":
+            if path == REVIEW_PATH:
                 self._post_review()
+                return
+            if path == "/review":
+                # Item 5: a workflow from before contract 2. Nothing is read or spent.
+                self._send(410, {"ok": False, "error": "contract", "contract": REVIEW_CONTRACT})
                 return
             if path != "/ingest":
                 self._send(404, {"ok": False, "error": "not_found"})

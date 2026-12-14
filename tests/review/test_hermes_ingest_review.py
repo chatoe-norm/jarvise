@@ -274,12 +274,12 @@ def test_g1_review_body_limit_and_ingest_stays_4096(tmp_path: Path, monkeypatch:
         ticket = _ticket(bundle={"note": "x" * 5000}, now_ms=now_ms)
         wide = json.dumps({"bundle": {"note": "x" * 5000}, "ticket": ticket}).encode("utf-8")
         assert 4096 < len(wide) <= 65536
-        status, body = _post(port, "/review", wide, REVIEW_TOKEN)
+        status, body = _post(port, "/v2/review", wide, REVIEW_TOKEN)
         assert status == 200
         assert body["ok"] is True
         assert urlparse(calls[0].full_url).path.startswith("/p/reviewer/")
 
-        status, body = _post(port, "/review", b"x" * 65537, REVIEW_TOKEN)
+        status, body = _post(port, "/v2/review", b"x" * 65537, REVIEW_TOKEN)
         assert status == 413
         assert body["verdict"] == "cannot_assess"
         assert body["error"] == "body_too_large"
@@ -396,14 +396,14 @@ def test_g3_review_and_ingest_tokens_are_separate(tmp_path: Path, monkeypatch: p
     server, thread = _serve(cfg)
     port = server.server_address[1]
     try:
-        status, body = _post(port, "/review", b"{}", None)
+        status, body = _post(port, "/v2/review", b"{}", None)
         assert status == 401
         assert body["error"] == "unauthorized"
 
-        status, body = _post(port, "/review", b"{}", INGEST_TOKEN)
+        status, body = _post(port, "/v2/review", b"{}", INGEST_TOKEN)
         assert status == 401
 
-        status, body = _post(port, "/review", b"{}", REVIEW_TOKEN)
+        status, body = _post(port, "/v2/review", b"{}", REVIEW_TOKEN)
         # The bearer passes. The missing ticket is a 401 of its own (N2).
         assert body["error"] != "unauthorized"
         assert body["error"] == "ticket"

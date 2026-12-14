@@ -21,6 +21,10 @@ DEFAULT_REVIEW_MODEL = "gpt-6.2-sol"
 DEFAULT_REVIEW_FALLBACK_MODEL = "gpt-6.1-sol"
 DEFAULT_REVIEW_TIMEOUT_S = 60
 DEFAULT_REVIEW_MAX_BODY_BYTES = 65536
+# Item 5: jobs, hermes-ingest and the n8n workflow speak contract 2 (signed
+# receipts, attempt-bound callbacks, iat_ms tickets). Its paths carry the version.
+REVIEW_CONTRACT = 2
+REVIEW_PATH = "/v2/review"
 DEFAULT_REVIEW_MAX_CONCURRENCY = 1
 # Hermes v0.23.4 refuses API_SERVER_KEY shorter than this (api_server.py startup guard).
 DEFAULT_REVIEW_API_KEY_MIN_CHARS = 16

@@ -23,7 +23,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "http://jobs:8090/jobs/hermes-review/prepare",
+        "url": "http://jobs:8090/jobs/hermes-review/v2/prepare",
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
@@ -80,7 +80,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "http://hermes-ingest:8092/review",
+        "url": "http://hermes-ingest:8092/v2/review",
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
@@ -152,7 +152,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "http://jobs:8090/jobs/hermes-review/finish",
+        "url": "http://jobs:8090/jobs/hermes-review/v2/finish",
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
@@ -216,7 +216,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "http://hermes-ingest:8092/review",
+        "url": "http://hermes-ingest:8092/v2/review",
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
@@ -288,7 +288,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "http://jobs:8090/jobs/hermes-review/finish",
+        "url": "http://jobs:8090/jobs/hermes-review/v2/finish",
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
@@ -320,7 +320,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "http://jobs:8090/jobs/hermes-review/release",
+        "url": "http://jobs:8090/jobs/hermes-review/v2/release",
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
@@ -352,7 +352,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "http://jobs:8090/jobs/hermes-review/release",
+        "url": "http://jobs:8090/jobs/hermes-review/v2/release",
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [

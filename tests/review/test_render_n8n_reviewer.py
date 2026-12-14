@@ -148,11 +148,11 @@ def test_g5_workflow_relays_prepare_review_finish_once() -> None:
         assert "maxTries" not in node
         assert node["type"] == "n8n-nodes-base.httpRequest"
 
-    assert prepare["parameters"]["url"] == "http://jobs:8090/jobs/hermes-review/prepare"
-    assert finish["parameters"]["url"] == "http://jobs:8090/jobs/hermes-review/finish"
-    assert finish_fallback["parameters"]["url"] == "http://jobs:8090/jobs/hermes-review/finish"
-    assert review["parameters"]["url"] == "http://hermes-ingest:8092/review"
-    assert fallback["parameters"]["url"] == "http://hermes-ingest:8092/review"
+    assert prepare["parameters"]["url"] == "http://jobs:8090/jobs/hermes-review/v2/prepare"
+    assert finish["parameters"]["url"] == "http://jobs:8090/jobs/hermes-review/v2/finish"
+    assert finish_fallback["parameters"]["url"] == "http://jobs:8090/jobs/hermes-review/v2/finish"
+    assert review["parameters"]["url"] == "http://hermes-ingest:8092/v2/review"
+    assert fallback["parameters"]["url"] == "http://hermes-ingest:8092/v2/review"
     assert prepare["parameters"]["options"]["timeout"] == 30000
     assert finish["parameters"]["options"]["timeout"] == 30000
     assert finish_fallback["parameters"]["options"]["timeout"] == 30000
