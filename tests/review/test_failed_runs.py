@@ -126,6 +126,23 @@ def test_an_output_too_long_for_a_verdict_is_refused_with_usage() -> None:
     assert len(body["receipt"]) < 16_384
 
 
+def test_item4_emoji_output_under_the_char_cap_fits_the_jobs_body_limit() -> None:
+    from jarvise_intel.receipt import read_receipt
+
+    emoji = "\N{GRINNING FACE}" * MAX_OUTPUT_CHARS
+    body = _run(_opener("completed", {"input_tokens": 2508, "output_tokens": 9000}, output=emoji))
+    relayed = json.dumps({"signal_id": "s" * 64, "claim_id": "c" * 64, "receipt": body["receipt"]})
+    assert len(body["receipt"].encode("utf-8")) <= 48 * 1024
+    assert len(relayed.encode("utf-8")) <= 65_536
+    payload = read_receipt(body["receipt"], "review-ticket-key-test")
+    assert payload is not None
+    reply = payload["reply"]
+    assert reply["error"] == "output_too_large"
+    assert reply["raw"] is None
+    assert reply["usage"]["output_tokens"] == 9000
+    assert reply["terminal"] is True
+
+
 @pytest.fixture
 def db(tmp_path: Path) -> Any:
     conn = open_review_db(tmp_path / "review.db")

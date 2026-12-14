@@ -35,6 +35,12 @@ _SESSION_TIMEOUT_S = 5.0
 # A verdict is a short JSON object. Longer output is refused, and its receipt
 # (base64 of the reply) stays well under REVIEWER_JOBS_MAX_BODY_BYTES (64 KiB).
 MAX_OUTPUT_CHARS = 16_384
+# Item 4: the cap that matters is bytes. 16,384 emoji are 65,536 UTF-8 bytes
+# and an 87,978-byte receipt. A receipt past this bound is re-signed as an
+# accounting-only reply (no output), so jobs' finish body stays under
+# REVIEWER_JOBS_MAX_BODY_BYTES (64 KiB) with room for the ids.
+MAX_RECEIPT_BYTES = 48 * 1024
+_ACCOUNTING_KEYS = ("ok", "error", "run_id", "model", "usage", "terminal")
 # Hermes v0.23.4 GET /api/sessions/{id}. actual_cost_usd is null in this build.
 _SESSION_COST_KEYS = ("actual_cost_usd", "estimated_cost_usd")
 
@@ -90,8 +96,32 @@ def handle_review(
         settings, body, keep, open_url=open_url, sleep=sleep, monotonic=monotonic, now_ms=now_ms
     )
     if ticket is not None:
-        reply["receipt"] = issue_receipt(settings.ticket_key, ticket, code, reply)
+        receipt = issue_receipt(settings.ticket_key, ticket, code, reply)
+        if len(receipt.encode("utf-8")) > MAX_RECEIPT_BYTES:
+            reply = _accounting_only(reply, code)
+            receipt = issue_receipt(settings.ticket_key, ticket, code, reply)
+        reply["receipt"] = receipt
     return code, reply
+
+
+def _accounting_only(reply: dict[str, Any], code: int) -> dict[str, Any]:
+    """Item 4: the reply without its output, for a receipt past MAX_RECEIPT_BYTES.
+
+    Usage, run_id and terminal stay so jobs books the real cost. A completed
+    run becomes output_too_large. Text fields are cut to 256 characters.
+    """
+    kept: dict[str, Any] = {key: reply[key] for key in _ACCOUNTING_KEYS if key in reply}
+    kept["raw"] = None
+    if code == 200 and not reply.get("error"):
+        kept["ok"] = False
+        kept["error"] = "output_too_large"
+    for key in ("error", "run_id", "model"):
+        if isinstance(kept.get(key), str):
+            kept[key] = kept[key][:256]
+    usage = kept.get("usage")
+    if isinstance(usage, dict):
+        kept["usage"] = {k: v for k, v in usage.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    return kept
 
 
 def _review(
