@@ -297,16 +297,6 @@ def test_check_live_flags_fails_closed_when_compose_config_fails(tmp_path: Path)
     assert "passed" not in proc.stdout
 
 
-def test_live_flags_are_checked_twice_before_anything_is_stopped() -> None:
-    text = DEPLOY.read_text(encoding="utf-8")
-    first = text.index("\ncheck_live_flags\n")
-    second = text.index("\ncheck_live_flags\n", first + 1)
-    assert text.index("COMPOSE=(docker compose") < first
-    assert first < text.index('"${COMPOSE[@]}" build')
-    assert text.index("deploy-window.sh --need") < second < text.index("stop_writers || exit 1")
-    assert "live_flags_on" not in text
-
-
 def test_every_compose_call_is_pinned_to_the_jarvise_project() -> None:
     text = DEPLOY.read_text(encoding="utf-8")
     assert "COMPOSE=(docker compose --project-name jarvise --env-file .env -f docker-compose.yml" in text
@@ -315,185 +305,17 @@ def test_every_compose_call_is_pinned_to_the_jarvise_project() -> None:
     assert "COMPOSE_ENV_FILES" in text
 
 
-def test_paper_up_names_its_services_and_is_bounded() -> None:
+def test_flags_are_checked_before_the_build_and_again_inside_the_span() -> None:
     text = DEPLOY.read_text(encoding="utf-8")
-    assert 'run_bounded "$up_s" "${COMPOSE[@]}" up -d "${paper_services[@]}"' in text
+    first = text.index("\ncheck_live_flags\n")
+    assert text.index("COMPOSE=(docker compose") < first < text.index('"${COMPOSE[@]}" build')
+    assert text.index('"${COMPOSE[@]}" build') < text.index("python3 infra/deploy/paper_deploy.py span")
+    assert " stop " not in text and "chown" not in text  # the span and fix-ownership.sh own these
+    assert "deploy-window.sh" not in text
+
+
+def test_paper_up_names_its_services_through_the_span() -> None:
+    text = DEPLOY.read_text(encoding="utf-8")
+    assert '--services "${paper_services[@]}"' in text
     assert "compose_guard.py paper-services" in text
-    assert re.search(r'^"[$][{]COMPOSE\[@\]}" up -d$', text, re.M) is None
-
-
-def test_reserve_is_the_sum_of_the_bounded_phases() -> None:
-    text = DEPLOY.read_text(encoding="utf-8")
-    assert "paper_need_s=$(( stop_timeout_s + 30 + ownership_s + up_s + health_s + restore_s ))" in text
-    values = {}
-    for name in ("stop_timeout_s", "ownership_s", "up_s", "health_s", "restore_s"):
-        match = re.search(rf"^{name}=(\d+)$", text, re.M)
-        assert match is not None, name
-        values[name] = int(match.group(1))
-    assert sum(values.values()) + 30 == 840
-    assert values["ownership_s"] == 300
-    assert values["up_s"] == 300
-
-
-def test_failed_deploy_after_the_stop_restores_the_writers() -> None:
-    text = DEPLOY.read_text(encoding="utf-8")
-    assert "trap on_exit EXIT" in text
-    assert text.index("trap on_exit EXIT") < text.index("stop_writers || exit 1")
-    assert "paper_up_done=1" in text
-    assert "DEPLOY_PREVIOUS_SHA=" in text
-    assert text.index("previous_sha=") < text.index("git checkout -f -B main")
-
-
-# --- stop_writers ------------------------------------------------------------
-
-FAKE = r"""#!/bin/bash
-state="${FAKE_STATE:?}"
-printf '%s\n' "$*" >> "$state/log"
-args=" $* "
-svc="${@: -1}"
-case "$args" in
-  *" ps -a -q "*)
-    if [[ -f "$state/ps-fails" ]]; then exit 1; fi
-    if [[ -f "$state/st-$svc" ]]; then echo "id-$svc"; fi
-    exit 0 ;;
-  " inspect "*)
-    if [[ -f "$state/inspect-fails" ]]; then exit 1; fi
-    cat "$state/st-${svc#id-}"
-    exit 0 ;;
-  *" stop "*)
-    rc=0
-    for s in "$@"; do
-      case "$s" in jobs|web) ;; *) continue ;; esac
-      if [[ -f "$state/stuck-$s" ]]; then rc=1
-      elif [[ -f "$state/zombie-$s" ]]; then :
-      elif [[ -f "$state/st-$s" ]]; then echo exited > "$state/st-$s"; fi
-    done
-    exit "$rc" ;;
-  *" unpause "*)
-    if [[ "$(cat "$state/st-$svc" 2>/dev/null)" == paused ]]; then echo running > "$state/st-$svc"; exit 0; fi
-    exit 1 ;;
-  *" start "*)
-    echo running > "$state/st-$svc"
-    exit 0 ;;
-esac
-exit 97
-""".replace("$\\{", "$" + "{")
-
-
-def _stop(
-    tmp_path: Path,
-    states: dict[str, str],
-    stuck: list[str] | None = None,
-    zombie: list[str] | None = None,
-    ps_fails: bool = False,
-    inspect_fails: bool = False,
-) -> tuple[subprocess.CompletedProcess[str], Path]:
-    state = tmp_path / "state"
-    state.mkdir(parents=True)
-    bindir = tmp_path / "bin"
-    bindir.mkdir(parents=True)
-    (bindir / "docker").write_text(FAKE, encoding="utf-8")
-    (bindir / "docker").chmod(0o755)
-    for svc, status in states.items():
-        (state / f"st-{svc}").write_text(status + "\n", encoding="utf-8")
-    for svc in stuck or []:
-        (state / f"stuck-{svc}").touch()
-    for svc in zombie or []:
-        (state / f"zombie-{svc}").touch()
-    if ps_fails:
-        (state / "ps-fails").touch()
-    if inspect_fails:
-        (state / "inspect-fails").touch()
-    env = _clean_env()
-    env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
-    env["FAKE_STATE"] = str(state)
-    script = (
-        "set -euo pipefail\nCOMPOSE=(docker compose)\nstop_timeout_s=30\n"
-        + _block("bounded")
-        + _block("stop-writers")
-        + "\nstop_writers\n"
-    )
-    proc = subprocess.run(
-        [_bash(), "-c", script], env=env, capture_output=True, text=True, timeout=30, check=False
-    )
-    return proc, state
-
-
-def _status(state: Path, svc: str) -> str:
-    return (state / f"st-{svc}").read_text(encoding="utf-8").strip()
-
-
-def test_stop_writers_stops_running_ones(tmp_path: Path) -> None:
-    proc, state = _stop(tmp_path, {"jobs": "running", "web": "running"})
-    assert proc.returncode == 0, proc.stderr
-    assert _status(state, "jobs") == "exited"
-    assert _status(state, "web") == "exited"
-    assert "compose stop -t 30 jobs web" in (state / "log").read_text(encoding="utf-8")
-
-
-def test_stop_is_always_issued_even_when_the_query_says_stopped(tmp_path: Path) -> None:
-    proc, state = _stop(tmp_path, {"jobs": "exited", "web": "exited"})
-    assert proc.returncode == 0, proc.stderr
-    assert "compose stop -t 30 jobs web" in (state / "log").read_text(encoding="utf-8")
-
-
-def test_missing_containers_count_as_stopped(tmp_path: Path) -> None:
-    proc, _state = _stop(tmp_path, {})
-    assert proc.returncode == 0, proc.stderr
-
-
-@pytest.mark.parametrize("status", ["restarting", "paused", "running"])
-def test_a_writer_still_active_after_the_stop_fails_and_restores(tmp_path: Path, status: str) -> None:
-    proc, state = _stop(tmp_path, {"jobs": status, "web": "running"}, zombie=["jobs"])
-    assert proc.returncode == 1
-    assert "writers not confirmed stopped" in proc.stderr
-    assert "still active: jobs" in proc.stderr
-    log = (state / "log").read_text(encoding="utf-8")
-    assert "compose start web" in log
-    assert _status(state, "web") == "running"
-
-
-def test_stop_failure_restores_the_previously_active_writers(tmp_path: Path) -> None:
-    proc, state = _stop(tmp_path, {"jobs": "running", "web": "running"}, stuck=["web"])
-    assert proc.returncode == 1
-    assert "stop exit 1" in proc.stderr
-    assert _status(state, "jobs") == "running"
-    log = (state / "log").read_text(encoding="utf-8")
-    assert "compose start jobs" in log
-    assert "compose start web" in log
-
-
-def test_paused_writer_is_unpaused_when_restoring(tmp_path: Path) -> None:
-    proc, state = _stop(tmp_path, {"jobs": "paused", "web": "running"}, stuck=["web"])
-    assert proc.returncode == 1
-    assert "compose unpause jobs" in (state / "log").read_text(encoding="utf-8")
-
-
-def test_unreadable_writer_state_fails_closed(tmp_path: Path) -> None:
-    proc, _state = _stop(tmp_path, {"jobs": "running"}, ps_fails=True)
-    assert proc.returncode == 1
-    assert "still active" in proc.stderr
-
-
-def test_failed_state_inspection_fails_closed(tmp_path: Path) -> None:
-    proc, _state = _stop(tmp_path, {"jobs": "running", "web": "running"}, inspect_fails=True)
-    assert proc.returncode == 1
-
-
-def test_stop_is_checked_before_ownership_changes() -> None:
-    text = DEPLOY.read_text(encoding="utf-8")
-    assert "stop jobs web >/dev/null 2>&1 || true" not in text
-    assert text.index("stop_writers || exit 1") < text.index(
-        "bounded_own find data -mindepth 1 -maxdepth 1 ! -name hermes -exec chown"
-    )
-
-
-def test_ownership_work_is_bounded() -> None:
-    text = DEPLOY.read_text(encoding="utf-8")
-    assert not re.search(r"^\s*(chown -R|find (data|secrets))", text, re.M)
-
-
-def test_missing_gateway_config_is_rendered_before_the_seed_fallback() -> None:
-    text = DEPLOY.read_text(encoding="utf-8")
-    render = text.index("render_hermes_config.py --template")
-    assert render < text.index("hermes_config_toolsets.py --seed")
+    assert re.search(r'^"[$][{]COMPOSE\[@\]}" up', text, re.M) is None

@@ -1,10 +1,9 @@
-"""No-deploy windows are Asia/Bangkok clocks, waited out before a restart."""
+"""deploy_window.py: Bangkok no-deploy windows, the admitted span, and the deploy-window.sh shim."""
 
 from __future__ import annotations
 
 import os
 import shutil
-import stat
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta, timezone
@@ -13,447 +12,166 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-WINDOW = ROOT / "infra" / "deploy" / "deploy-window.sh"
-HERMES = ROOT / "infra" / "deploy" / "hermes-redeploy.sh"
-DEPLOY = ROOT / "infra" / "deploy" / "vps-deploy.sh"
+sys.path.insert(0, str(ROOT / "infra" / "deploy"))
 
+import deploy_window as dw  # noqa: E402
+
+SHIM = ROOT / "infra" / "deploy" / "deploy-window.sh"
+DEPLOY = ROOT / "infra" / "deploy" / "vps-deploy.sh"
 BKK = timezone(timedelta(hours=7))
 
-SETTINGS = (
-    "DEPLOY_WINDOW_UTC_OFFSET_S",
-    "DEPLOY_WINDOW_UTC_OFFSET_S_MAX",
-    "DEPLOY_WINDOW_MORNING_START_MIN",
-    "DEPLOY_WINDOW_MORNING_START_MIN_MAX",
-    "DEPLOY_WINDOW_MORNING_END_MIN",
-    "DEPLOY_WINDOW_MORNING_END_MIN_MAX",
-    "DEPLOY_WINDOW_SCAN_HOUR_STEP",
-    "DEPLOY_WINDOW_SCAN_HOUR_STEP_MAX",
-    "DEPLOY_WINDOW_SCAN_START_MIN",
-    "DEPLOY_WINDOW_SCAN_START_MIN_MAX",
-    "DEPLOY_WINDOW_SCAN_END_MIN",
-    "DEPLOY_WINDOW_SCAN_END_MIN_MAX",
-    "DEPLOY_WINDOW_MAX_WAIT_S",
-    "DEPLOY_WINDOW_MAX_WAIT_S_MAX",
-    "DEPLOY_WINDOW_POLL_S",
-    "DEPLOY_WINDOW_POLL_S_MAX",
+
+def _bkk(hour: int, minute: int, second: int = 0, *, day: int = 15) -> int:
+    return int(datetime(2026, 12, day, hour, minute, second, tzinfo=BKK).timestamp())
+
+
+@pytest.mark.parametrize(
+    ("at", "need", "clear"),
+    [
+        (_bkk(8, 12, 59), 1, _bkk(8, 12, 59)),
+        (_bkk(8, 13), 1, _bkk(8, 27)),
+        (_bkk(8, 21, 59), 1, _bkk(8, 27)),
+        (_bkk(8, 22), 1, _bkk(8, 27)),  # still inside the 08:18-08:26 scan slot
+        (_bkk(8, 27), 1, _bkk(8, 27)),
+        (_bkk(12, 17, 59), 1, _bkk(12, 17, 59)),
+        (_bkk(12, 18), 1, _bkk(12, 27)),
+        (_bkk(12, 26, 59), 1, _bkk(12, 27)),
+        (_bkk(12, 27), 1, _bkk(12, 27)),
+        (_bkk(13, 18), 1, _bkk(13, 18)),  # not a scan hour
+        (_bkk(0, 18), 1, _bkk(0, 27)),
+        (_bkk(8, 12, 55), 300, _bkk(8, 27)),  # need lookahead
+        (_bkk(12, 0), 1080, _bkk(12, 0)),  # ends exactly at 12:18:00
+        (_bkk(12, 0), 1081, _bkk(12, 27)),
+        (_bkk(7, 59), 870, _bkk(8, 27)),  # paper span crosses 08:13
+        (_bkk(23, 59), 1200, _bkk(0, 27, day=16)),  # across ICT midnight
+    ],
 )
-
-BOUNDS = (
-    ("DEPLOY_WINDOW_UTC_OFFSET_S", "DEPLOY_WINDOW_UTC_OFFSET_S_MAX", "50400"),
-    ("DEPLOY_WINDOW_MORNING_START_MIN", "DEPLOY_WINDOW_MORNING_START_MIN_MAX", "1439"),
-    ("DEPLOY_WINDOW_MORNING_END_MIN", "DEPLOY_WINDOW_MORNING_END_MIN_MAX", "1439"),
-    ("DEPLOY_WINDOW_SCAN_HOUR_STEP", "DEPLOY_WINDOW_SCAN_HOUR_STEP_MAX", "24"),
-    ("DEPLOY_WINDOW_SCAN_START_MIN", "DEPLOY_WINDOW_SCAN_START_MIN_MAX", "59"),
-    ("DEPLOY_WINDOW_SCAN_END_MIN", "DEPLOY_WINDOW_SCAN_END_MIN_MAX", "59"),
-    ("DEPLOY_WINDOW_MAX_WAIT_S", "DEPLOY_WINDOW_MAX_WAIT_S_MAX", "3600"),
-    ("DEPLOY_WINDOW_POLL_S", "DEPLOY_WINDOW_POLL_S_MAX", "600"),
-)
-
-INVALID_VALUES = ("0", "-1", "abc", "", "08", " 5", "1e3")
-TWENTY_DIGITS = "9" * 20
-
-# (label, hour, minute, second, extra env, seconds a shimmed sleep must record)
-BOUNDARIES = (
-    ("08:12:59 outside morning", 8, 12, 59, {"DEPLOY_WINDOW_SCAN_HOUR_STEP": "5"}, 0),
-    ("08:13:00 morning start", 8, 13, 0, {"DEPLOY_WINDOW_SCAN_HOUR_STEP": "5"}, 540),
-    ("08:21:59 still morning", 8, 21, 59, {"DEPLOY_WINDOW_SCAN_HOUR_STEP": "5"}, 1),
-    ("08:22:00 morning clear", 8, 22, 0, {"DEPLOY_WINDOW_SCAN_HOUR_STEP": "5"}, 0),
-    ("00:17:59 outside scan", 0, 17, 59, {}, 0),
-    ("00:18:00 scan start", 0, 18, 0, {}, 540),
-    ("00:26:59 still scan", 0, 26, 59, {}, 1),
-    ("00:27:00 scan clear", 0, 27, 0, {}, 0),
-    ("04:25 scan", 4, 25, 0, {}, 120),
-    ("12:25 scan", 12, 25, 0, {}, 120),
-    ("16:25 scan", 16, 25, 0, {}, 120),
-    ("20:25 scan", 20, 25, 0, {}, 120),
-    ("01:25 not a scan hour", 1, 25, 0, {}, 0),
-    ("02:25 not a scan hour", 2, 25, 0, {}, 0),
-    ("06:25 not a scan hour", 6, 25, 0, {}, 0),
-    ("08:25 scan under defaults", 8, 25, 0, {}, 120),
-    ("08:13 chains through the 08:26 scan", 8, 13, 0, {}, 840),
-    ("08:22 still inside the 08 scan", 8, 22, 0, {}, 300),
-)
+def test_next_clear_table(at: int, need: int, clear: int) -> None:
+    assert dw.next_clear(at, need) == clear
 
 
-def _need_bash() -> None:
-    if sys.platform == "win32" or shutil.which("bash") is None:
-        pytest.skip("POSIX bash")
+def test_bangkok_midnight_is_not_utc_midnight() -> None:
+    utc_0018 = int(datetime(2026, 12, 15, 0, 18, tzinfo=UTC).timestamp())
+    assert not dw.is_blackout(utc_0018)  # 07:18 ICT
+    assert dw.is_blackout(utc_0018 - 7 * 3600)  # 00:18 ICT
 
 
-def _bkk(hour: int, minute: int, second: int, *, day: int = 15) -> int:
-    return int(datetime(2026, 6, day, hour, minute, second, tzinfo=BKK).timestamp())
+class FakeClock:
+    def __init__(self, wall: float) -> None:
+        self.wall = wall
+        self.mono_t = 1000.0
+        self.slept: list[float] = []
+
+    def clock(self) -> float:
+        return self.wall
+
+    def mono(self) -> float:
+        return self.mono_t
+
+    def sleep(self, s: float) -> None:
+        self.slept.append(s)
+        self.wall += s
+        self.mono_t += s
 
 
-def _install(tmp_path: Path) -> tuple[Path, Path]:
-    bindir = tmp_path / "bin"
-    bindir.mkdir(parents=True)
-    log = tmp_path / "sleep.log"
-    (bindir / "sleep").write_text(
-        '#!/bin/bash\nprintf \'%s\\n\' "$1" >> "${SLEEP_LOG:?}"\n',
-        encoding="utf-8",
-    )
-    (bindir / "sleep").chmod(0o755)
-    (bindir / "date").write_text(
-        "#!/bin/bash\necho 'date must not run' >&2\nexit 99\n",
-        encoding="utf-8",
-    )
-    (bindir / "date").chmod(0o755)
-    return bindir, log
+def _wait(fc: FakeClock, need: float, **kw) -> float:
+    return dw.wait(need, clock=fc.clock, mono=fc.mono, sleep=fc.sleep, log=lambda m: None, **kw)
 
 
-def _slept(log: Path) -> int:
-    if not log.exists():
-        return 0
-    text = log.read_text(encoding="utf-8").strip()
-    if not text:
-        return 0
-    return sum(int(line) for line in text.splitlines())
+def test_clear_slot_returns_the_span_end_without_sleeping() -> None:
+    fc = FakeClock(_bkk(3, 0))
+    assert _wait(fc, 870) == 1000.0 + 870
+    assert fc.slept == []
 
 
-def _run(
-    tmp_path: Path,
-    *args: str,
-    epoch: int | None = None,
-    extra: dict[str, str] | None = None,
-) -> tuple[subprocess.CompletedProcess[str], int, list[str]]:
-    _need_bash()
-    bindir, log = _install(tmp_path)
-    env = {key: value for key, value in os.environ.items() if not key.startswith("DEPLOY_WINDOW_")}
-    env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
-    env["SLEEP_LOG"] = str(log)
-    if epoch is not None:
-        env["DEPLOY_WINDOW_NOW_EPOCH"] = str(epoch)
-    if extra:
-        env.update(extra)
+def test_wait_sleeps_until_the_overlap_clears_then_admits() -> None:
+    fc = FakeClock(_bkk(8, 22))
+    end = _wait(fc, 600)
+    assert fc.wall == _bkk(8, 27)
+    assert end == fc.mono_t + 600
+    assert all(s <= dw.POLL_S for s in fc.slept)
+
+
+def test_wait_longer_than_max_wait_is_refused_without_sleeping() -> None:
+    fc = FakeClock(_bkk(8, 13))
+    with pytest.raises(dw.WindowError):
+        _wait(fc, 60, max_wait=14 * 60 - 1)
+    assert fc.slept == []
+    fc = FakeClock(_bkk(8, 13))
+    _wait(fc, 60, max_wait=14 * 60)  # equal to the gap is allowed
+
+
+def test_wait_past_the_run_deadline_is_refused() -> None:
+    fc = FakeClock(_bkk(8, 20))
+    with pytest.raises(dw.WindowError):
+        _wait(fc, 600, deadline=fc.mono_t + 7 * 60 + 599)
+    fc = FakeClock(_bkk(3, 0))
+    with pytest.raises(dw.WindowError):
+        _wait(fc, 600, deadline=fc.mono_t + 599)
+
+
+def test_wall_clock_stepping_back_keeps_waiting() -> None:
+    fc = FakeClock(_bkk(12, 26, 50))
+    steps = iter([-60])
+
+    def sleep(s: float) -> None:
+        fc.sleep(s)
+        fc.wall += next(steps, 0)
+
+    dw.wait(30, clock=fc.clock, mono=fc.mono, sleep=sleep, log=lambda m: None)
+    assert dw.next_clear(fc.wall, 30) == int(fc.wall)
+    assert sum(fc.slept) > 10
+
+
+@pytest.mark.parametrize("need", [0, -1, 7201])
+def test_need_out_of_range_is_refused(need: int) -> None:
+    with pytest.raises(dw.WindowError):
+        _wait(FakeClock(_bkk(3, 0)), need)
+
+
+def _shim(*args: str, **env: str) -> subprocess.CompletedProcess[str]:
     bash = shutil.which("bash")
-    assert bash is not None
-    proc = subprocess.run(
-        [bash, str(WINDOW), *args],
-        env=env,
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        timeout=20,
-        check=False,
-    )
-    lines: list[str] = []
-    if log.exists():
-        lines = [line for line in log.read_text(encoding="utf-8").splitlines() if line]
-    return proc, _slept(log), lines
+    if bash is None:
+        pytest.skip("bash not installed")
+    base = {k: v for k, v in os.environ.items() if not k.startswith("DEPLOY_WINDOW_")}
+    base.update(env)
+    return subprocess.run([bash, str(SHIM), *args], env=base, capture_output=True, text=True, timeout=20)
 
 
-@pytest.mark.parametrize(("label", "hour", "minute", "second", "extra", "wait"), BOUNDARIES)
-def test_window_boundaries(
-    tmp_path: Path,
-    label: str,
-    hour: int,
-    minute: int,
-    second: int,
-    extra: dict[str, str],
-    wait: int,
-) -> None:
-    proc, slept, _lines = _run(tmp_path, epoch=_bkk(hour, minute, second), extra=extra)
-    assert proc.returncode == 0, (label, proc.stdout, proc.stderr)
-    assert slept == wait, label
-    if wait == 0:
-        assert proc.stdout == ""
-        assert "::notice::" not in proc.stdout
-    else:
-        assert "::notice::" in proc.stdout
-        assert "::error::" not in proc.stdout
-
-
-def test_bangkok_midnight_is_not_utc_midnight(tmp_path: Path) -> None:
-    utc = int(datetime(2026, 6, 15, 0, 18, 0, tzinfo=UTC).timestamp())
-    outside, outside_slept, _lines = _run(tmp_path, epoch=utc)
-    assert outside.returncode == 0, outside.stderr
-    assert outside_slept == 0
-    bangkok = _bkk(0, 18, 0)
-    blocked, blocked_slept, _lines = _run(tmp_path / "bkk", epoch=bangkok)
-    assert blocked.returncode == 0, blocked.stderr
-    assert blocked_slept == 540
-    shifted, shifted_slept, _lines = _run(
-        tmp_path / "shift",
-        epoch=bangkok,
-        extra={"DEPLOY_WINDOW_UTC_OFFSET_S": "3600"},
-    )
-    assert shifted.returncode == 0, shifted.stderr
-    assert shifted_slept == 0
-
-
-def test_max_wait_equal_to_the_gap_is_allowed_and_one_more_second_stops(
-    tmp_path: Path,
-) -> None:
-    epoch = _bkk(8, 13, 0)
-    allowed, allowed_slept, _lines = _run(
-        tmp_path / "ok",
-        epoch=epoch,
-        extra={"DEPLOY_WINDOW_MAX_WAIT_S": "840"},
-    )
-    assert allowed.returncode == 0, allowed.stdout
-    assert allowed_slept == 840
-    refused, refused_slept, refused_lines = _run(
-        tmp_path / "no",
-        epoch=epoch,
-        extra={"DEPLOY_WINDOW_MAX_WAIT_S": "839"},
-    )
-    assert refused.returncode == 1
-    assert refused_slept == 0
-    assert refused_lines == []
-    assert "::error::" in refused.stdout
-    assert "DEPLOY_WINDOW_MAX_WAIT_S" in refused.stdout
-    assert "not deploying" in refused.stdout
-
-
-def test_poll_longer_than_the_remainder_sleeps_once(tmp_path: Path) -> None:
-    proc, slept, lines = _run(
-        tmp_path,
-        epoch=_bkk(0, 26, 0),
-        extra={"DEPLOY_WINDOW_POLL_S": "1000", "DEPLOY_WINDOW_POLL_S_MAX": "1000"},
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert lines == ["60"]
-    assert slept == 60
-
-
-def test_check_settings_inside_a_window_does_not_sleep(tmp_path: Path) -> None:
-    proc, slept, lines = _run(tmp_path, "--check-settings", epoch=_bkk(8, 13, 0))
-    assert proc.returncode == 0, proc.stderr
-    assert slept == 0
-    assert lines == []
-    assert proc.stdout == ""
-
-
-def test_now_epoch_does_not_call_date(tmp_path: Path) -> None:
-    proc, slept, _lines = _run(tmp_path, epoch=_bkk(3, 0, 0))
-    assert proc.returncode == 0, proc.stderr
-    assert slept == 0
-    assert "date must not run" not in proc.stderr
-
-
-def _code(path: Path) -> str:
-    lines: list[str] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.lstrip().startswith("#"):
-            continue
-        if " #" in line:
-            line = line.split(" # ", 1)[0]
-        lines.append(line)
-    return "\n".join(lines)
-
-
-def test_scripts_do_not_call_date_d() -> None:
-    for path in (WINDOW, HERMES, DEPLOY):
-        code = _code(path)
-        assert "date -d" not in code
-        assert "date --date" not in code
-    window = WINDOW.read_text(encoding="utf-8")
-    assert 'sleep "$chunk"' in window
-    assert "There is no off switch." in window
-
-
-def test_usage_is_exit_2(tmp_path: Path) -> None:
-    extra, _slept, _lines = _run(tmp_path / "extra", "--check-settings", "more")
-    unknown, _slept, _lines = _run(tmp_path / "unknown", "--off")
-    assert extra.returncode == 2
-    assert unknown.returncode == 2
-    assert "usage:" in extra.stderr
-    assert "invalid " not in extra.stderr
-
-
-@pytest.mark.parametrize("name", SETTINGS)
-@pytest.mark.parametrize("value", INVALID_VALUES)
-def test_invalid_setting_exits_3(tmp_path: Path, name: str, value: str) -> None:
-    proc, slept, _lines = _run(tmp_path, "--check-settings", extra={name: value})
-    assert proc.returncode == 3
-    assert f"invalid {name}:" in proc.stderr
-    assert slept == 0
-
-
-@pytest.mark.parametrize("name", SETTINGS)
-def test_shell_metacharacter_setting_is_not_evaluated(tmp_path: Path, name: str) -> None:
-    marker = tmp_path / "marker"
-    proc, _slept, _lines = _run(
-        tmp_path,
-        "--check-settings",
-        extra={name: "a[$(touch marker)]"},
-    )
-    assert proc.returncode == 3
-    assert name in proc.stderr
-    assert not marker.exists()
-
-
-@pytest.mark.parametrize(("name", "max_name", "default_max"), BOUNDS)
-def test_value_above_default_bound_is_invalid(
-    tmp_path: Path, name: str, max_name: str, default_max: str
-) -> None:
-    over = str(int(default_max) + 1)
-    proc, _slept, _lines = _run(tmp_path, "--check-settings", extra={name: over})
-    assert proc.returncode == 3
-    assert f"invalid {name}:" in proc.stderr
-    assert max_name in proc.stderr
-
-
-@pytest.mark.parametrize(("name", "max_name", "default_max"), BOUNDS)
-def test_adjusted_bound_rejects_a_lower_ceiling(
-    tmp_path: Path, name: str, max_name: str, default_max: str
-) -> None:
-    assert int(default_max) > 20
-    proc, _slept, _lines = _run(
-        tmp_path,
-        "--check-settings",
-        extra={name: "20", max_name: "10"},
-    )
-    assert proc.returncode == 3
-    assert f"invalid {name}:" in proc.stderr
-
-
-@pytest.mark.parametrize(("name", "max_name", "default_max"), BOUNDS)
-def test_value_equal_to_its_bound_is_valid(
-    tmp_path: Path, name: str, max_name: str, default_max: str
-) -> None:
-    extra = {name: default_max, max_name: default_max}
-    if name == "DEPLOY_WINDOW_MORNING_START_MIN":
-        extra["DEPLOY_WINDOW_MORNING_END_MIN"] = default_max
-        extra["DEPLOY_WINDOW_MORNING_END_MIN_MAX"] = default_max
-    if name == "DEPLOY_WINDOW_SCAN_START_MIN":
-        extra["DEPLOY_WINDOW_SCAN_END_MIN"] = default_max
-        extra["DEPLOY_WINDOW_SCAN_END_MIN_MAX"] = default_max
-    proc, _slept, _lines = _run(tmp_path, "--check-settings", extra=extra)
+def test_shim_check_settings_inside_a_window_does_not_sleep() -> None:
+    proc = _shim("--check-settings", DEPLOY_WINDOW_NOW_EPOCH=str(_bkk(8, 15)))
     assert proc.returncode == 0, proc.stderr
 
 
-@pytest.mark.parametrize("name", SETTINGS)
-def test_twenty_digit_setting_is_invalid(tmp_path: Path, name: str) -> None:
-    proc, _slept, _lines = _run(tmp_path, "--check-settings", extra={name: TWENTY_DIGITS})
-    assert proc.returncode == 3
-    assert name in proc.stderr
-    assert "exceeds 18 digits" in proc.stderr
-
-
-def test_end_before_start_names_the_end_variable(tmp_path: Path) -> None:
-    proc, _slept, _lines = _run(
-        tmp_path,
-        "--check-settings",
-        extra={"DEPLOY_WINDOW_MORNING_END_MIN": "400"},
-    )
-    assert proc.returncode == 3
-    assert "invalid DEPLOY_WINDOW_MORNING_END_MIN:" in proc.stderr
-    assert "DEPLOY_WINDOW_MORNING_START_MIN" in proc.stderr
-    scan, _slept, _lines = _run(
-        tmp_path / "scan",
-        "--check-settings",
-        extra={"DEPLOY_WINDOW_SCAN_END_MIN": "10"},
-    )
-    assert scan.returncode == 3
-    assert "invalid DEPLOY_WINDOW_SCAN_END_MIN:" in scan.stderr
-
-
-def test_bad_now_epoch_names_the_variable(tmp_path: Path) -> None:
-    proc, _slept, _lines = _run(
-        tmp_path,
-        "--check-settings",
-        extra={"DEPLOY_WINDOW_NOW_EPOCH": "abc"},
-    )
-    assert proc.returncode == 3
-    assert "DEPLOY_WINDOW_NOW_EPOCH" in proc.stderr
-
-
-def test_helper_documents_settings() -> None:
-    header = WINDOW.read_text(encoding="utf-8").split("set -euo pipefail", 1)[0]
-    for name in SETTINGS:
-        assert name in header
-    assert "25200" in header
-    assert "493" in header
-    assert "501" in header
-    assert "1800" in header
-    assert "DEPLOY_WINDOW_NOW_EPOCH" in header
-    assert "--check-settings" in header
-    assert "exit 1" in header
-    assert "exit 3" in header
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable bit")
-def test_helper_is_executable() -> None:
-    assert WINDOW.is_file()
-    assert WINDOW.stat().st_mode & stat.S_IXUSR
-
-
-def test_need_refuses_a_start_seconds_before_the_boundary(tmp_path: Path) -> None:
-    # 08:12:55 is outside every window, but a 300s restart would run into
-    # 08:13 (morning) and the chained 08:18 slot, so it waits until 08:27.
-    proc, slept, _lines = _run(tmp_path, "--need", "300", epoch=_bkk(8, 12, 55))
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert slept == 845
-    plain, plain_slept, _ = _run(tmp_path / "plain", epoch=_bkk(8, 12, 55))
-    assert plain.returncode == 0 and plain_slept == 0
-
-
-def test_need_with_a_clear_slot_does_not_wait(tmp_path: Path) -> None:
-    proc, slept, _lines = _run(tmp_path, "--need", "600", epoch=_bkk(3, 0, 0))
-    assert proc.returncode == 0, proc.stderr
-    assert slept == 0
-
-
-def test_need_waiting_past_the_budget_is_refused(tmp_path: Path) -> None:
-    proc, slept, _lines = _run(
-        tmp_path, "--need", "300", epoch=_bkk(8, 12, 55), extra={"DEPLOY_WINDOW_MAX_WAIT_S": "600"}
-    )
+def test_shim_clear_slot_and_refused_wait() -> None:
+    assert _shim("--need", "300", DEPLOY_WINDOW_NOW_EPOCH=str(_bkk(3, 0))).returncode == 0
+    proc = _shim("--need", "300", DEPLOY_WINDOW_NOW_EPOCH=str(_bkk(8, 13)), DEPLOY_WINDOW_MAX_WAIT_S="60")
     assert proc.returncode == 1
-    assert slept == 0
-    assert "DEPLOY_WINDOW_MAX_WAIT_S" in proc.stdout
+    assert "::error::" in proc.stderr
 
 
-@pytest.mark.parametrize("value", ("0", "-1", "abc", "", "7201", "99999"))
-def test_need_invalid_exits_3(tmp_path: Path, value: str) -> None:
-    proc, slept, _lines = _run(tmp_path, "--need", value, epoch=_bkk(3, 0, 0))
-    assert proc.returncode == 3
-    assert "invalid --need" in proc.stderr
-    assert slept == 0
+@pytest.mark.parametrize(
+    ("args", "env", "code"),
+    [
+        (("--bogus",), {}, 2),
+        (("--need",), {}, 2),
+        (("--need", "0"), {}, 3),
+        (("--need", "7201"), {}, 3),
+        (("--check-settings",), {"DEPLOY_WINDOW_MAX_WAIT_S": ""}, 3),
+        (("--check-settings",), {"DEPLOY_WINDOW_MAX_WAIT_S": "3601"}, 3),
+        (("--check-settings",), {"DEPLOY_WINDOW_MAX_WAIT_S": "$(id)"}, 3),
+    ],
+)
+def test_shim_usage_and_invalid_settings(args: tuple[str, ...], env: dict[str, str], code: int) -> None:
+    assert _shim(*args, **env).returncode == code
 
 
-def test_clock_stepping_back_during_the_wait_keeps_waiting(tmp_path: Path) -> None:
-    _need_bash()
-    bindir, log = _install(tmp_path)
-    # Real clock reads: 08:26:00 (start and first check), then 08:26:30 after a 60s sleep (stepped back
-    # 30s), then 08:27:00. Computing now as start + slept would stop at 08:27:00
-    # after one sleep while ICT is still 08:26:30.
-    clock = tmp_path / "clock"
-    clock.write_text(
-        f"{_bkk(8, 26, 0)}\n{_bkk(8, 26, 0)}\n{_bkk(8, 26, 30)}\n{_bkk(8, 27, 0)}\n", encoding="utf-8"
-    )
-    (bindir / "date").write_text(
-        "#!/bin/bash\n"
-        'n=$(cat "$CLOCK.n" 2>/dev/null || echo 1)\n'
-        'sed -n "${n}p" "$CLOCK"\n'
-        'echo $((n + 1)) > "$CLOCK.n"\n',
-        encoding="utf-8",
-    )
-    env = {key: value for key, value in os.environ.items() if not key.startswith("DEPLOY_WINDOW_")}
-    env.update(PATH=f"{bindir}{os.pathsep}{env.get('PATH', '')}", SLEEP_LOG=str(log), CLOCK=str(clock))
-    env["DEPLOY_WINDOW_POLL_S"] = "60"
-    bash = shutil.which("bash")
-    assert bash is not None
-    proc = subprocess.run(
-        [bash, str(WINDOW)], env=env, cwd=tmp_path, capture_output=True, text=True, timeout=20, check=False
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert _slept(log) == 90
+def test_shim_and_helpers_are_executable() -> None:
+    for name in ("deploy-window.sh", "deploy_window.py"):
+        assert os.access(ROOT / "infra" / "deploy" / name, os.X_OK), name
 
 
 def test_vps_deploy_pins_the_ict_table() -> None:
     text = DEPLOY.read_text(encoding="utf-8")
-    unset = text.index("for _var in ${!DEPLOY_WINDOW_@}; do")
-    assert unset < text.index("cd /opt/jarvise")
-    assert 'bash infra/deploy/deploy-window.sh --need "$paper_need_s"' in text
-
-
-def test_default_max_wait_covers_the_paper_reserve_at_the_morning_boundary(
-    tmp_path: Path,
-) -> None:
-    # vps-deploy.sh reserves 840s; at 07:59:00 ICT the slot starts only after the
-    # 08:13-08:21 window and the 08:18-08:26 scan window, so the wait is longer than
-    # the old 1500s default and must still fit the 1800s default.
-    proc, slept, _lines = _run(tmp_path, "--need", "840", epoch=_bkk(7, 59, 0))
-    assert proc.returncode == 0, proc.stdout
-    assert 1500 < slept <= 1800, slept
+    assert "for _var in ${!DEPLOY_WINDOW_@}; do" in text
+    assert "date -d" not in text and "date --date" not in text

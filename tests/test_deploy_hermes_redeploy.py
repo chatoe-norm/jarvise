@@ -1104,14 +1104,11 @@ def test_scripts_do_not_call_destructive_actions() -> None:
 def test_vps_deploy_orders_the_window_and_the_hermes_recreate() -> None:
     text = DEPLOY.read_text(encoding="utf-8")
     assert text.index("deploy_start_epoch=$(date +%s)") < text.index("git fetch origin main")
-    assert text.index('bash infra/deploy/deploy-window.sh --need "$paper_need_s"') < text.index(
-        "stop_writers || exit 1"
-    )
-    healthz = text.index('bash infra/deploy/healthz-wait.sh "http://${tailscale_ip}:8080/healthz"')
+    span = text.index("python3 infra/deploy/paper_deploy.py span")
     call = text.index('bash infra/deploy/hermes-redeploy.sh "${deploy_sha}" "${deploy_start_epoch}"')
-    assert healthz < call
+    assert span < call
     build = text.index('"${COMPOSE[@]}" build')
-    assert text.index("bash infra/deploy/deploy-window.sh --check-settings") < build
+    assert build < span
     assert text.index("bash infra/deploy/hermes-redeploy.sh --check-settings") < build
     assert text.count("healthz-wait.sh --check-settings") == 1
     assert "# >>> deploy-sha" in text and "# <<< deploy-sha" in text

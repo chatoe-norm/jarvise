@@ -719,7 +719,9 @@ def test_vps_deploy_calls_helper_not_bare_curl() -> None:
     text = DEPLOY.read_text(encoding="utf-8")
     assert 'curl -fsS "http://${tailscale_ip}:8080/healthz"' not in text
     assert "curl -fsS" not in text
-    assert 'bash infra/deploy/healthz-wait.sh "http://${tailscale_ip}:8080/healthz"' in text
+    assert '--healthz-url "http://${tailscale_ip}:8080/healthz"' in text
+    span = (ROOT / "infra" / "deploy" / "paper_deploy.py").read_text(encoding="utf-8")
+    assert '"infra/deploy/healthz-wait.sh", s.healthz_url' in span
 
 
 def test_docs_note_running_script_is_replaced_by_git_checkout() -> None:

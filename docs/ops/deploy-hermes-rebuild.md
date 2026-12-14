@@ -22,10 +22,10 @@ Compose skipped them. A merge rebuilt `jobs` and `web` and left `jarvise-hermes-
 0. Drop any `DEPLOY_WINDOW_*` and `COMPOSE_PROJECT_NAME`/`COMPOSE_FILE`/`COMPOSE_PROFILES` from the environment (the ICT table is fixed on the production entry point), take the host lock `/var/lock/jarvise-deploy.lock` (`infra/deploy/deploy_lock.py`: the script re-executes itself under an exclusive `flock`, waiting up to 600s, so a GitHub run, a manual run and a standalone `hermes-redeploy.sh` never overlap; the nested Hermes step re-enters only through the inherited descriptor, which must be on the lock file's own inode, and a stray `JARVISE_DEPLOY_LOCK_FD` cannot skip the wait), and set `COMPOSE_PROFILES` to empty. Every Compose call of the deploy passes `--project-name jarvise`.
 1. After checkout, refuse (exit 2) if the **effective** `jobs`/`web` configuration (`docker compose config`, so `.env` quoting, indentation, `KEY: value` and defaults are Compose's own, not a text parse) has a live flag on: `JARVISE_LIVE_TRADING`, `JARVISE_ASSIST_REDUCE`, `JARVISE_ASSIST_CANCEL_OWNER` must be empty/0/off/false/no; `JARVISE_QUICK_EXECUTE` may also be `dryrun`; `JARVISE_ASSIST_EXECUTE` may be off, or exactly the value the running `jobs`/`web` containers already have (read with `docker inspect`; owner decision 2026-12-14 "ok guard"), so a deploy never changes it. An unreadable config fails closed. Only flag names are logged. The policy is in `infra/deploy/compose_guard.py` (`ASSIST_EXECUTE_POLICY` is one constant; `refuse_live` would refuse `live` outright). The check runs again right after the window wait, immediately before the stop.
 1. Record `deploy_start_epoch` before `git fetch`.
-2. After checkout, validate settings with `--check-settings` on the health check, the window helper, and the Hermes helper. An invalid setting exits 3 and names the variable, before `build`.
-3. Build the paper stack.
-4. Run `infra/deploy/deploy-window.sh --need 840` immediately before stopping `jobs` and `web`. 840 is the sum of the bounded phases: stop 30s (+30), ownership work 300s, paper `up` 300s, `/healthz` 120s, restore 60s; each phase runs under `timeout` with that budget. `stop -t 30 jobs web` always runs, then both services must be confirmed stopped (a running, restarting, paused or unknown container counts as active). On any failure the previously active writers are started (or unpaused) again and the deploy exits 1 before any `chown`. If the deploy fails after the stop and before the paper `up` finished, an exit trap starts them again.
-5. Bring the paper stack up, retire the old OpenClaw container by label, and wait for web `/healthz`.
+2. After checkout, validate settings with `--check-settings` on the health check and the Hermes helper. An invalid setting exits 3 and names the variable, before `build`.
+3. Build the paper stack. Nothing is stopped yet.
+4. `infra/deploy/paper_deploy.py span` owns everything from here to settled writers, inside **one admitted span** of 870s: stop 30s grace (+30), ownership 300s, paper `up` 300s, `/healthz` 120s, the jobs/web settle 30s, and a 60s recovery reserve. The admission (`deploy_window.py`) happens first; then the final live-flag guard; then the state of every `jobs`/`web` container row (one-off containers included) is read; `stop -t 30 jobs web` always runs; every row must then be stopped (`created`, `exited` or `dead`; anything else, or an unreadable state, counts as active). Only then does `infra/deploy/fix-ownership.sh` change ownership. Every command runs with a hard timeout capped to the span end minus the recovery reserve, so a slow step shortens the next one instead of getting a fresh budget. A failure after the stop and before the paper `up` finished unpauses/starts the writers that were active and exits 1.
+5. The span brings the paper stack up (named services), waits for web `/healthz`, then requires `jobs` and `web` each to be running, healthy and unchanged (same id, StartedAt, RestartCount) across the settle window, and re-checks both at the end: web healthy with jobs unhealthy is a failed deploy. Then the old OpenClaw container is retired by label.
 6. Run `infra/deploy/hermes-redeploy.sh` with the deployed SHA and `deploy_start_epoch`.
 
 The paper `up` names its services explicitly (`compose_guard.py paper-services`: the services without a profile), so a profile set in `.env` cannot start Hermes there. The Hermes helper is the only step that passes the `hermes` profile, and it always names one service. It never runs a bare `up -d`, never `down`, never `-v`, never `--no-cache`, and never `docker exec`.
@@ -40,35 +40,25 @@ The runner starts the copy of `vps-deploy.sh` already on disk under `/opt/jarvis
 
 ## No-deploy windows
 
-All clocks are Asia/Bangkok (UTC+7). `deploy-window.sh` adds `DEPLOY_WINDOW_UTC_OFFSET_S` to a UTC epoch and does arithmetic. It does not call `date -d`. There is no off switch.
+All clocks are Asia/Bangkok (UTC+7, fixed). `infra/deploy/deploy_window.py` places the windows with wall time and measures every wait and deadline on the monotonic clock. There is no off switch and no setting: the table is code.
 
 | Window | Blocked | Clear |
 | --- | --- | --- |
 | Morning batch | 08:13:00 through 08:21:59 | 08:22:00 |
 | Scan slots on hours 00, 04, 08, 12, 16, 20 | minutes :18 through :26 | :27:00 of that hour |
 
-Hour 08 chains. 08:13 is inside the morning window, and 08:22 is still inside the 08:18–08:26 scan slot, so a wait that starts at 08:13 runs until 08:27.
+Hour 08 chains. 08:13 is inside the morning window, and 08:22 is still inside the 08:18–08:26 scan slot, so a wait that starts at 08:13 or 08:22 runs until 08:27.
 
-Outside every window the helper exits 0 at once. Inside, it prints `::notice::` and sleeps (plain `sleep`, so a test can shim it), then checks again. If the wait until clear would exceed `DEPLOY_WINDOW_MAX_WAIT_S`, it prints `::error::` and exits 1 without sleeping, and the deploy does not continue. A wait equal to the maximum is allowed. The same helper runs again before each Hermes recreate, so a deploy does not recreate inside a window either.
+A span of N seconds is admitted only when no window starts before now + N (08:12:55 with N = 300 waits until 08:27). The caller gets the span end and caps every command to it. A wait longer than 1800s, or one that would end past the caller's run deadline, is refused before anything moves. A wall clock stepped back keeps it waiting.
 
-`--need SECONDS` also treats a window that starts within SECONDS as active, so a restart that needs that long waits for a clear slot (08:12:55 with `--need 300` waits until 08:27). The paper deploy passes 840; each Hermes recreate passes its stop grace plus its readiness wait. Without the test override the helper reads the real clock again after every sleep (a clock stepped back keeps it waiting), and `DEPLOY_WINDOW_MAX_WAIT_S` counts seconds actually slept.
-
-`DEPLOY_WINDOW_NOW_EPOCH` overrides the clock. It is test-only. Do not set it on the VPS. `vps-deploy.sh` unsets every `DEPLOY_WINDOW_*` variable, so a manual shell cannot move the table.
+`infra/deploy/deploy-window.sh` is now a compatibility shim over `deploy_window.py` (`--check-settings`, `--need N`, `DEPLOY_WINDOW_MAX_WAIT_S`) for a launcher already on disk during the first automatic deploy. It is removed once no launcher calls it.
 
 ## Settings
 
-Environment, then a name-only lookup in `.env` (the Hermes helper only; the window helper is environment or default), then the default. Values from `.env` are not printed. Unset uses the default. A set empty value is invalid and does not fall back. Every number is a positive integer of at most 18 digits, at or below its `*_MAX`. An invalid value exits 3 and names the variable. sudo `env_reset` drops these on GitHub Deploy, so the defaults apply there and are changed by PR.
+Environment, then a name-only lookup in `.env`, then the default. Values from `.env` are not printed. Unset uses the default. A set empty value is invalid and does not fall back. Every number is a positive integer of at most 18 digits, at or below its `*_MAX`. An invalid value exits 3 and names the variable. sudo `env_reset` drops these on GitHub Deploy, so the defaults apply there and are changed by PR.
 
 | Variable | Default | Max | Meaning |
 | --- | --- | --- | --- |
-| `DEPLOY_WINDOW_UTC_OFFSET_S` | 25200 | 50400 | Seconds added to UTC. 25200 is Bangkok |
-| `DEPLOY_WINDOW_MORNING_START_MIN` | 493 | 1439 | Minute of day, 08:13 |
-| `DEPLOY_WINDOW_MORNING_END_MIN` | 501 | 1439 | Minute of day, 08:21. At least the start |
-| `DEPLOY_WINDOW_SCAN_HOUR_STEP` | 4 | 24 | hour % step == 0 is a scan hour |
-| `DEPLOY_WINDOW_SCAN_START_MIN` | 18 | 59 | First blocked minute of a scan hour |
-| `DEPLOY_WINDOW_SCAN_END_MIN` | 26 | 59 | Last blocked minute. At least the start |
-| `DEPLOY_WINDOW_MAX_WAIT_S` | 1800 | 3600 | Longest total sleep (30 minutes; the worst case for the 840s paper reserve is about 1700s) |
-| `DEPLOY_WINDOW_POLL_S` | 15 | 600 | Re-check after each sleep |
 | `DEPLOY_HERMES_SERVICES` | see below |  | Recreate order. Each name matches `^[a-z0-9][a-z0-9-]*$` |
 | `DEPLOY_HERMES_PATHS` | see below |  | Git pathspecs. A missing path is dropped and not printed |
 | `DEPLOY_HERMES_WAIT_S` | 120 | 900 | `compose --wait-timeout` per service |

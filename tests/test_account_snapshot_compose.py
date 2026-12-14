@@ -277,9 +277,10 @@ _READ_KEY_CONTAINER = "/opt/jarvise/secrets/binance-ed25519-prv.pem"
 _TRADE_KEY = "binance-trade-ed25519-prv.pem"
 _ENTRY_EXPORT = re.compile(r"(?m)^export\s+([A-Z][A-Z0-9_]*)=")
 _DEPLOY_UID = re.compile(r'^uid="\$\(env_get JARVISE_UID\)"; uid="\$\{uid:-(\d+)\}"', re.M)
-_SECRETS_CHOWN = re.compile(r'^  bounded_own chown -R "\$uid:\$gid" secrets$', re.M)
-_SECRETS_DIR_MODE = re.compile(r"bounded_own find secrets -type d -exec chmod 0500 \{\} \+")
-_SECRETS_FILE_MODE = re.compile(r"bounded_own find secrets -type f -exec chmod 0400 \{\} \+")
+_SECRETS_CHOWN = re.compile(r'^  chown -R "\$uid:\$gid" secrets$', re.M)
+_SECRETS_DIR_MODE = re.compile(r"^  find secrets -type d -exec chmod 0500 \{\} \+$", re.M)
+_SECRETS_FILE_MODE = re.compile(r"^  find secrets -type f -exec chmod 0400 \{\} \+$", re.M)
+OWNERSHIP = ROOT / "infra" / "deploy" / "fix-ownership.sh"
 _VALUE = re.compile(r"^\$\{([A-Z][A-Z0-9_]*):-(.*)\}$")
 _BARE_PROFILE = re.compile(r"docker\s+compose\s+--profile(?:=|\s+)(hermes|acctsnap)\s+up\s+-d\s*(#|$)")
 
@@ -637,9 +638,10 @@ def test_writer_uid_matches_the_secrets_owner_and_mounts_only_the_read_key() -> 
     deploy = DEPLOY.read_text(encoding="utf-8")
     uid_match = _DEPLOY_UID.search(deploy)
     assert uid_match is not None
-    assert _SECRETS_CHOWN.search(deploy) is not None
-    assert _SECRETS_DIR_MODE.search(deploy) is not None
-    assert _SECRETS_FILE_MODE.search(deploy) is not None
+    ownership = OWNERSHIP.read_text(encoding="utf-8")
+    assert _SECRETS_CHOWN.search(ownership) is not None
+    assert _SECRETS_DIR_MODE.search(ownership) is not None
+    assert _SECRETS_FILE_MODE.search(ownership) is not None
     dir_mode = 0o500
     file_mode = 0o400
     assert stat.S_IMODE(dir_mode) & stat.S_IRUSR

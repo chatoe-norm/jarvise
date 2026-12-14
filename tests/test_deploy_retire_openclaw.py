@@ -79,7 +79,7 @@ def test_retire_openclaw_is_label_scoped_and_after_up() -> None:
     assert "openclaw*" not in text
     assert "name=openclaw" not in text
     assert "--filter name=" not in text
-    up_at = text.index('"${COMPOSE[@]}" up -d')
+    up_at = text.index("python3 infra/deploy/paper_deploy.py span")
     call_at = text.index("\nretire_openclaw_service || true")
     assert up_at < call_at
     assert "retire_openclaw_service || true" in text
