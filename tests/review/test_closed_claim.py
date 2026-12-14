@@ -45,14 +45,22 @@ def _row(conn: Any) -> Any:
 
 def _claim(conn: Any, sink: Sink) -> dict[str, Any]:
     insert_signal(conn, "p1", sent_at_ms=NOW_MS)
-    prepared = prepare_review(conn, now_ms=NOW_MS, settings=enabled_settings(), cards={"p1": CARDS["P1"]}, send=sink)
+    prepared = prepare_review(
+        conn, now_ms=NOW_MS, settings=enabled_settings(), cards={"p1": CARDS["P1"]}, send=sink
+    )
     assert prepared is not None
     return prepared
 
 
 def _no_reply(prepared: dict[str, Any], attempt: str = "primary") -> dict[str, Any]:
     return signed_release(
-        {"signal_id": "p1", "claim_id": prepared["claim_id"], "attempt": attempt, "status_code": None, "error": None}
+        {
+            "signal_id": "p1",
+            "claim_id": prepared["claim_id"],
+            "attempt": attempt,
+            "status_code": None,
+            "error": None,
+        }
     )
 
 

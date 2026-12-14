@@ -120,7 +120,9 @@ def _accounting_only(reply: dict[str, Any], code: int) -> dict[str, Any]:
             kept[key] = kept[key][:256]
     usage = kept.get("usage")
     if isinstance(usage, dict):
-        kept["usage"] = {k: v for k, v in usage.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+        kept["usage"] = {
+            k: v for k, v in usage.items() if isinstance(v, (int, float)) and not isinstance(v, bool)
+        }
     return kept
 
 

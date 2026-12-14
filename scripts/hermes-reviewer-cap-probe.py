@@ -48,14 +48,33 @@ class _Upstream(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(size) or b"{}")
         BODIES.append({k: v for k, v in body.items() if k not in ("messages", "tools")})
         if not body.get("stream"):
-            self._json({"id": "x", "object": "chat.completion", "created": 1, "model": body.get("model"),
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "{}"}, "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}})
+            self._json(
+                {
+                    "id": "x",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": body.get("model"),
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "{}"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+                }
+            )
             return
         chunks = [
-            {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "{}"}, "finish_reason": None}]},
-            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-             "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}},
+            {
+                "choices": [
+                    {"index": 0, "delta": {"role": "assistant", "content": "{}"}, "finish_reason": None}
+                ]
+            },
+            {
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+            },
         ]
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -104,12 +123,24 @@ def main() -> int:
     Path(home, "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
 
     port = 18000 + os.getpid() % 1000
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("OPENAI_", "ANTHROPIC_", "OPENROUTER_", "BINANCE"))}
-    env.update(HERMES_HOME=home, OPENROUTER_API_KEY="sk-or-probe-not-a-key", OPENROUTER_BASE_URL=fake,
-               API_SERVER_ENABLED="true", API_SERVER_KEY=KEY, API_SERVER_HOST=LOOPBACK, API_SERVER_PORT=str(port))
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("OPENAI_", "ANTHROPIC_", "OPENROUTER_", "BINANCE"))
+    }
+    env.update(
+        HERMES_HOME=home,
+        OPENROUTER_API_KEY="sk-or-probe-not-a-key",
+        OPENROUTER_BASE_URL=fake,
+        API_SERVER_ENABLED="true",
+        API_SERVER_KEY=KEY,
+        API_SERVER_HOST=LOOPBACK,
+        API_SERVER_PORT=str(port),
+    )
     log = open(Path(home, "gateway.log"), "w", encoding="utf-8")
-    gateway = subprocess.Popen([args.python, "-m", "gateway.run"], cwd=args.hermes_src, env=env,
-                               stdout=log, stderr=subprocess.STDOUT)
+    gateway = subprocess.Popen(
+        [args.python, "-m", "gateway.run"], cwd=args.hermes_src, env=env, stdout=log, stderr=subprocess.STDOUT
+    )
     base = f"http://{LOOPBACK}:{port}"
     try:
         for _ in range(90):
@@ -135,7 +166,9 @@ def main() -> int:
             gateway.kill()
     main_calls = [b for b in BODIES if b.get("stream")]
     print(json.dumps({"expected_max_tokens": expected, "status": state.get("status"), "upstream": BODIES}))
-    ok = bool(main_calls) and expected is not None and all(b.get("max_tokens") == expected for b in main_calls)
+    ok = (
+        bool(main_calls) and expected is not None and all(b.get("max_tokens") == expected for b in main_calls)
+    )
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

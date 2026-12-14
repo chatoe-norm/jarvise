@@ -229,7 +229,9 @@ def test_ingest_signs_every_reply_to_a_verified_ticket() -> None:
     assert "receipt" not in bad
 
 
-@pytest.mark.parametrize("signature", ["\u00e9" * 64, "A" * 64, "0" * 63, "0" * 65, "g" * 64, "0" * 64 + "\n"])
+@pytest.mark.parametrize(
+    "signature", ["\u00e9" * 64, "A" * 64, "0" * 63, "0" * 65, "g" * 64, "0" * 64 + "\n"]
+)
 def test_item7_a_malformed_signature_is_refused_without_raising(signature: str) -> None:
     from jarvise_intel.receipt import read_receipt
 

@@ -34,7 +34,9 @@ def db(tmp_path: Path) -> Any:
 
 def _claimed(conn: Any, sink: Sink) -> dict[str, Any]:
     insert_signal(conn, "p1", sent_at_ms=NOW_MS)
-    prepared = prepare_review(conn, now_ms=NOW_MS, settings=enabled_settings(), cards={"p1": CARDS["P1"]}, send=sink)
+    prepared = prepare_review(
+        conn, now_ms=NOW_MS, settings=enabled_settings(), cards={"p1": CARDS["P1"]}, send=sink
+    )
     assert prepared is not None
     return prepared
 
@@ -42,7 +44,14 @@ def _claimed(conn: Any, sink: Sink) -> dict[str, Any]:
 def _cap_breach(prepared: dict[str, Any]) -> dict[str, Any]:
     usage = {"input_tokens": 60_000, "output_tokens": 7_000}
     return signed(
-        finish_body(prepared, prepared["bundle"], error="cost_cap", cost_usd=None, raw=None, extra={"usage": usage, "terminal": True})
+        finish_body(
+            prepared,
+            prepared["bundle"],
+            error="cost_cap",
+            cost_usd=None,
+            raw=None,
+            extra={"usage": usage, "terminal": True},
+        )
     )
 
 

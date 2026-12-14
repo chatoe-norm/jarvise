@@ -570,7 +570,14 @@ def test_d2_records_the_settled_cost(db: Any) -> None:
     assert prepared is not None
     finish_review(
         db,
-        signed(finish_body(prepared, prepared["bundle"], cost_usd=0.25, extra={"usage": {"input_tokens": 10, "output_tokens": 10}})),
+        signed(
+            finish_body(
+                prepared,
+                prepared["bundle"],
+                cost_usd=0.25,
+                extra={"usage": {"input_tokens": 10, "output_tokens": 10}},
+            )
+        ),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink,

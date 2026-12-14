@@ -140,7 +140,14 @@ def test_d2_settle_frees_the_reservation(tmp_path: Path) -> None:
         assert exposure_usd(conn, NOW_MS) == 10
         finish_review(
             conn,
-            signed(finish_body(prepared, prepared["bundle"], cost_usd=0.4, extra={"usage": {"input_tokens": 10, "output_tokens": 10}})),
+            signed(
+                finish_body(
+                    prepared,
+                    prepared["bundle"],
+                    cost_usd=0.4,
+                    extra={"usage": {"input_tokens": 10, "output_tokens": 10}},
+                )
+            ),
             now_ms=NOW_MS + 1,
             settings=settings,
             send=sink,

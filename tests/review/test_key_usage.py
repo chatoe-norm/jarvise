@@ -273,7 +273,9 @@ def test_lag_poll_waits_for_the_usage_to_move(db: sqlite3.Connection) -> None:
     assert sleeps == [key_usage.POLL_INTERVAL_S] * 3
 
 
-def test_item3_a_run_with_no_tokens_is_read_and_books_at_least_the_reservation(db: sqlite3.Connection) -> None:
+def test_item3_a_run_with_no_tokens_is_read_and_books_at_least_the_reservation(
+    db: sqlite3.Connection,
+) -> None:
     _done, row, later = _run(db, DOCS_USAGE, DOCS_USAGE + 0.4, {}, cost_usd=0.2)
     assert later.calls >= 1
     assert row["cost_usd"] == 1.0

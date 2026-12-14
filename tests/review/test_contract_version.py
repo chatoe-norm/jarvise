@@ -50,7 +50,9 @@ class _JobsCall(JobHandler):
 
 
 @pytest.mark.parametrize("name", ["prepare", "finish", "release"])
-def test_item5_old_workflow_paths_get_410_and_touch_nothing(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_item5_old_workflow_paths_get_410_and_touch_nothing(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("JARVISE_JOBS_TOKEN", "jobs-token-test-value")
 
     def boom(*_args: Any, **_kwargs: Any) -> Any:

@@ -65,7 +65,9 @@ def _refusal(prepared: dict[str, Any], error: str, fallback: bool = False) -> di
 def test_decision_c_pre_hermes_refusal_refunds_and_ends_the_card(db: Any, error: str) -> None:
     sink = Sink()
     prepared = _claim(db, "p1", sink, NOW_MS)
-    result = finish_review(db, _refusal(prepared, error), now_ms=NOW_MS + 1, settings=enabled_settings(), send=sink)
+    result = finish_review(
+        db, _refusal(prepared, error), now_ms=NOW_MS + 1, settings=enabled_settings(), send=sink
+    )
     assert result["refunded"] is True
     row = _row(db, "p1")
     assert row["status"] == "released"
@@ -73,7 +75,9 @@ def test_decision_c_pre_hermes_refusal_refunds_and_ends_the_card(db: Any, error:
     assert row["cost_usd"] == 0
     assert exposure_usd(db, NOW_MS + 1) == 0
     assert [t for t in sink.texts if t.startswith("LLM reviewer setup alert")] != []
-    again = prepare_review(db, now_ms=NOW_MS + 2, settings=enabled_settings(), cards={"p1": CARDS["P1"]}, send=sink)
+    again = prepare_review(
+        db, now_ms=NOW_MS + 2, settings=enabled_settings(), cards={"p1": CARDS["P1"]}, send=sink
+    )
     assert again is None
 
 
@@ -82,7 +86,9 @@ def test_decision_c_alerts_once_per_error_per_month(db: Any) -> None:
     for n, signal_id in enumerate(("p1", "p2", "p3")):
         now = NOW_MS + n * 120_000
         prepared = _claim(db, signal_id, sink, now)
-        finish_review(db, _refusal(prepared, "profile_or_key"), now_ms=now + 1, settings=enabled_settings(), send=sink)
+        finish_review(
+            db, _refusal(prepared, "profile_or_key"), now_ms=now + 1, settings=enabled_settings(), send=sink
+        )
         assert _row(db, signal_id)["cost_usd"] == 0
     assert sum(t.startswith("LLM reviewer setup alert") for t in sink.texts) == 1
     assert exposure_usd(db, NOW_MS + 360_000) == 0
@@ -91,7 +97,9 @@ def test_decision_c_alerts_once_per_error_per_month(db: Any) -> None:
 def test_decision_c_other_errors_still_spend_the_reservation(db: Any) -> None:
     sink = Sink()
     prepared = _claim(db, "p1", sink, NOW_MS)
-    finish_review(db, _refusal(prepared, "transport"), now_ms=NOW_MS + 1, settings=enabled_settings(), send=sink)
+    finish_review(
+        db, _refusal(prepared, "transport"), now_ms=NOW_MS + 1, settings=enabled_settings(), send=sink
+    )
     row = _row(db, "p1")
     assert row["status"] == "finished"
     assert row["cost_usd"] == 1.0

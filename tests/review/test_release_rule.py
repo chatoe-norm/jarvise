@@ -111,7 +111,10 @@ def test_n1_unsigned_release_is_spent_at_expiry_and_not_requeued(db: Any, reply:
     assert row["status"] == "finished"
     assert row["verdict"] == "cannot_assess"
     assert row["cost_usd"] == 1.0
-    assert prepare_review(db, now_ms=NOW_MS + 600_001, settings=settings, cards={"p1": CARDS["P1"]}, send=sink) is None
+    assert (
+        prepare_review(db, now_ms=NOW_MS + 600_001, settings=settings, cards={"p1": CARDS["P1"]}, send=sink)
+        is None
+    )
     assert sink.texts == []
 
 

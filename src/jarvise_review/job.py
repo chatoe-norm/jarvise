@@ -148,7 +148,7 @@ def _reconcile_late(
     if body.get("attempt") != _row_attempt(row):
         return None
     try:
-        booked = int(delivery[len(_PROVISIONAL):]) / 1_000_000
+        booked = int(delivery[len(_PROVISIONAL) :]) / 1_000_000
     except ValueError:
         return None
     cost, _basis = settle_cost(body, booked, _attempt_model(row, primary), settings)
@@ -743,7 +743,9 @@ def finish_review(
                 "cost_usd": round(float(row["cost_usd"]) + cost, 6),
             }
             overrun_text = _breach_text(body, cost, reserved)
-        elif str(row["status"]) != "claimed" and (late := _reconcile_late(conn, row, body, primary, settings)):
+        elif str(row["status"]) != "claimed" and (
+            late := _reconcile_late(conn, row, body, primary, settings)
+        ):
             result, overrun_text = late
         elif str(row["status"]) != "claimed":
             result = {
@@ -921,7 +923,9 @@ def _refused_before_run(
     if text is not None:
         try:
             message_id = valid_message_id(send(text))
-            delivery, failure = ("delivered", None) if message_id is not None else ("failed", "delivery_failed")
+            delivery, failure = (
+                ("delivered", None) if message_id is not None else ("failed", "delivery_failed")
+            )
         except Exception as exc:
             message_id, delivery, failure = None, "uncertain", type(exc).__name__
         conn.execute(
