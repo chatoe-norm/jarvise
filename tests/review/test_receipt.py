@@ -151,7 +151,7 @@ def test_a_stale_primary_busy_release_cannot_refund_the_open_fallback(db: Any) -
     assert tuple(_row(db, "p1")) == armed
 
 
-def test_a_relayed_busy_without_a_receipt_is_spent(db: Any) -> None:
+def test_a_relayed_busy_without_a_receipt_refunds_nothing(db: Any) -> None:
     sink = Sink()
     prepared = _claim(db, sink)
     body = {
@@ -163,8 +163,10 @@ def test_a_relayed_busy_without_a_receipt_is_spent(db: Any) -> None:
     }
     result = release_unstarted(db, body, now_ms=NOW_MS + 1, settings=enabled_settings())
     assert result["refunded"] is False
-    assert result["spent"] is True
-    assert _row(db, "p1")["cost_usd"] == 1.0
+    # Item 2: unsigned, so the reservation stays open until the claim expires.
+    assert result["pending"] is True
+    assert _row(db, "p1")["status"] == "claimed"
+    assert _row(db, "p1")["reserved_usd"] == 1.0
 
 
 def test_a_release_with_no_attempt_and_no_receipt_is_rejected(db: Any) -> None:

@@ -19,17 +19,23 @@ from tests.review.support import (
     signed_release,
 )
 
-from jarvise_review.job import finish_review, prepare_review, release_unstarted
+from jarvise_review.job import finish_review, prepare_review, release_expired, release_unstarted
 from jarvise_review.spend import exposure_usd
 
 CARDS = cards_by_id("cards.json")
 WORKFLOW = ROOT / "infra" / "n8n" / "workflows" / "jarvise-hermes-reviewer.json"
 RELEASES = ("POST hermes review release", "POST hermes review release fallback")
 
-UNSURE = (
+# No integer status means no receipt: the claim stays open until it expires (item 2).
+UNSIGNED = (
     {"reason": "not_started"},
     {"status_code": None, "error": None},
     {"status_code": None, "error": "transport"},
+    {"status_code": True, "error": "busy"},
+    {"status_code": "429", "error": "busy"},
+)
+
+UNSURE = (
     {"status_code": 500, "error": None},
     {"status_code": 502, "error": "busy"},
     {"status_code": 401, "error": "unauthorized"},
@@ -37,8 +43,6 @@ UNSURE = (
     {"status_code": 409, "error": "ticket_used"},
     {"status_code": 413, "error": "body_too_large"},
     {"status_code": 429, "error": "other"},
-    {"status_code": True, "error": "busy"},
-    {"status_code": "429", "error": "busy"},
 )
 
 
@@ -90,6 +94,27 @@ def test_n1_unsure_release_is_spent_and_not_requeued(db: Any, reply: dict[str, A
     assert _row(db, "p1")["cost_usd"] == 1.0
 
 
+@pytest.mark.parametrize("reply", UNSIGNED)
+def test_n1_unsigned_release_is_spent_at_expiry_and_not_requeued(db: Any, reply: dict[str, Any]) -> None:
+    sink = Sink()
+    settings = enabled_settings()
+    prepared = _claim(db, "p1", settings, sink)
+    body = {"signal_id": "p1", "claim_id": prepared["claim_id"], **reply}
+    result = release_unstarted(db, signed_release(body), now_ms=NOW_MS + 1, settings=settings)
+    assert result["refunded"] is False
+    assert result["pending"] is True
+    assert result["retry"] is False
+    assert _row(db, "p1")["status"] == "claimed"
+    assert exposure_usd(db, NOW_MS + 1) == 1.0
+    release_expired(db, NOW_MS + 600_000, 600_000, settings)
+    row = _row(db, "p1")
+    assert row["status"] == "finished"
+    assert row["verdict"] == "cannot_assess"
+    assert row["cost_usd"] == 1.0
+    assert prepare_review(db, now_ms=NOW_MS + 600_001, settings=settings, cards={"p1": CARDS["P1"]}, send=sink) is None
+    assert sink.texts == []
+
+
 def test_n1_busy_429_refunds_and_requeues(db: Any) -> None:
     sink = Sink()
     settings = enabled_settings()
@@ -137,7 +162,8 @@ def test_n1_unsure_fallback_release_spends_both_attempts(db: Any) -> None:
         now_ms=NOW_MS + 2,
         settings=settings,
     )
-    assert result["spent"] is True
+    assert result["pending"] is True
+    release_expired(db, NOW_MS + 1 + 600_000, 600_000, settings)
     row = _row(db, "p1")
     assert row["status"] == "finished"
     assert row["cost_usd"] == 1.3

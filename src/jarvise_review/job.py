@@ -97,8 +97,22 @@ def _refund_unstarted(conn: sqlite3.Connection, signal_id: str, now_ms: int) -> 
     )
 
 
-def _keep_reservation(conn: sqlite3.Connection, signal_id: str, now_ms: int, cost: float) -> None:
-    """An expired claim may have run. The open reservation is spent, not refunded."""
+# Item 2: a claim closed without the run's signed result books a provisional
+# cost. delivery records it as "provisional:<micro-USD>" (no message is ever
+# sent for such a row), so a late signed receipt for that attempt can book the
+# real cost upward once. "reconciled" marks that it did.
+_PROVISIONAL = "provisional:"
+_RECONCILED = "reconciled"
+
+
+def _keep_reservation(
+    conn: sqlite3.Connection, signal_id: str, now_ms: int, cost: float, *, provisional: bool = True
+) -> None:
+    """An expired claim may have run. The open reservation is spent, not refunded.
+
+    provisional False means the cost came from the run's own signed receipt.
+    """
+    delivery = _PROVISIONAL + str(int(round(cost * 1_000_000))) if provisional else "none"
     conn.execute(
         """
         UPDATE hermes_review
@@ -107,11 +121,55 @@ def _keep_reservation(conn: sqlite3.Connection, signal_id: str, now_ms: int, cos
             cost_usd = cost_usd + ?,
             reserved_usd = 0,
             finished_at_ms = ?,
-            delivery = 'none'
+            delivery = ?
         WHERE signal_id = ? AND status = 'claimed'
         """,
-        (cost, now_ms, signal_id),
+        (cost, now_ms, delivery, signal_id),
     )
+
+
+def _reconcile_late(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    body: Mapping[str, Any],
+    primary: str,
+    settings: TraderSettings,
+) -> tuple[dict[str, Any], str | None] | None:
+    """Item 2: book a late signed result for a provisionally closed attempt.
+
+    Only the attempt that was open when the claim closed (a close does not
+    change retry_count), and only once. The cost never goes down: the
+    provisional amount is the floor. None when nothing applies.
+    """
+    delivery = row["delivery"]
+    if not isinstance(delivery, str) or not delivery.startswith(_PROVISIONAL):
+        return None
+    if body.get("attempt") != _row_attempt(row):
+        return None
+    try:
+        booked = int(delivery[len(_PROVISIONAL):]) / 1_000_000
+    except ValueError:
+        return None
+    cost, _basis = settle_cost(body, booked, _attempt_model(row, primary), settings)
+    extra = round(max(cost - booked, 0.0), 6)
+    conn.execute(
+        """
+        UPDATE hermes_review
+        SET cost_usd = cost_usd + ?,
+            delivery = ?
+        WHERE signal_id = ? AND delivery = ?
+        """,
+        (extra, _RECONCILED, str(row["signal_id"]), delivery),
+    )
+    result = {
+        "ok": True,
+        "duplicate": True,
+        "reconciled": True,
+        "sent": False,
+        "retry_with": None,
+        "cost_usd": round(float(row["cost_usd"]) + extra, 6),
+    }
+    return result, (_overrun_text(cost, booked) if cost_overrun(cost, booked) else None)
 
 
 def release_expired(conn: sqlite3.Connection, now_ms: int, ttl_ms: int, settings: TraderSettings) -> None:
@@ -528,6 +586,12 @@ def release_unstarted(
         if row is None or str(row["claim_id"]) != claim_id:
             return _rejected("unknown_claim")
         if str(row["status"]) != "claimed":
+            late = None
+            if receipt is not None:
+                primary = review_text(settings, "REVIEWER_MODEL")
+                late = _reconcile_late(conn, row, _receipt_body(receipt), primary, settings)
+            if late is not None:
+                return {**late[0], "released": False}
             return {
                 "ok": True,
                 "duplicate": True,
@@ -537,6 +601,23 @@ def release_unstarted(
             }
         if attempt != _row_attempt(row):
             return _rejected("stale_attempt")
+        if receipt is None:
+            # Item 2 / F8: no signed reply. hermes-ingest may never have seen
+            # the ticket, so it could still be redeemed. The reservation stays
+            # open until the claim TTL (ticket lifetime <= claim TTL), so a run
+            # it starts settles against it; release_expired then spends it.
+            # Relayed ids and attempt labels close nothing.
+            return {
+                "ok": True,
+                "released": False,
+                "refunded": False,
+                "spent": False,
+                "pending": True,
+                "sent": False,
+                "retry_with": None,
+                "retry": False,
+                "status": "claimed",
+            }
         if not _not_started(receipt):
             reserved = round(max(float(row["reserved_usd"]), 0.0), 6)
             _keep_reservation(conn, signal_id, now_ms, reserved)
@@ -631,7 +712,7 @@ def finish_review(
             reserved = float(row["reserved_usd"])
             model = str(row["model"]) if isinstance(row["model"], str) and row["model"] else primary
             cost, _basis = settle_cost(body, reserved, model, settings)
-            _keep_reservation(conn, signal_id, now_ms, cost)
+            _keep_reservation(conn, signal_id, now_ms, cost, provisional=False)
             result = {
                 "ok": True,
                 "verdict": "cannot_assess",
@@ -643,6 +724,8 @@ def finish_review(
             }
             if cost_overrun(cost, reserved):
                 overrun_text = _overrun_text(cost, reserved)
+        elif str(row["status"]) != "claimed" and (late := _reconcile_late(conn, row, body, primary, settings)):
+            result, overrun_text = late
         elif str(row["status"]) != "claimed":
             result = {
                 "ok": True,
@@ -660,7 +743,7 @@ def finish_review(
                 # A run happened. Book the larger of the reservation and the receipt.
                 reserved = max(float(row["reserved_usd"]), 0.0)
                 cost, _basis = settle_cost(body, reserved, _attempt_model(row, primary), settings)
-                _keep_reservation(conn, signal_id, now_ms, round(max(cost, reserved), 6))
+                _keep_reservation(conn, signal_id, now_ms, round(max(cost, reserved), 6), provisional=False)
                 result = {
                     "ok": True,
                     "verdict": "cannot_assess",
