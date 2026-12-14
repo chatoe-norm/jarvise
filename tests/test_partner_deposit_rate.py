@@ -190,6 +190,7 @@ def test_meta_exposes_live_condition_defaults(client: TestClient, monkeypatch: A
     resp = client.get("/api/partner/meta")
     assert resp.status_code == 200
     body = resp.json()
+    assert body["min_deposit_usdt"] == "100"
     assert body["fee_default_pct"] == "50"
     assert body["min_withdraw_usdt"] == "10"
     assert body["min_convert_usdt"] == "10"

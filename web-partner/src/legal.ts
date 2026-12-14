@@ -23,7 +23,7 @@ export type TermsDoc = {
 
 const TERMS_VERSION_DEFAULT = "2026-12-14";
 const DEFAULTS = {
-  min_deposit_usdt: "50",
+  min_deposit_usdt: "100",
   fee_default_pct: "50",
   min_withdraw_usdt: "10",
   min_convert_usdt: "10",

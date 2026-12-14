@@ -1080,7 +1080,7 @@ def _migrate_partner_fee_settings(conn: sqlite3.Connection) -> None:
         ("fee_default_bps", "5000"),
         ("min_convert_share_usdt", "10"),
         ("min_withdraw_cash_usdt", "10"),
-        ("min_deposit_usdt", "50"),
+        ("min_deposit_usdt", "100"),
         ("close_min_days", "30"),
     )
     for key, value in seeds:

@@ -379,7 +379,7 @@ def test_backdated_limit_confirm_refuses_and_a_later_confirm_works(
         limit_id = _record(conn, cmd="limits", text=LIMIT_TEXT, created_ms=CREATED, token="f" * 32)
         conn.commit()
         logs = _setting_logs(conn, "min_deposit_usdt")
-        assert ps.min_deposit_usdt(conn) == Decimal("50")
+        assert ps.min_deposit_usdt(conn) == Decimal("100")
         real = ps.commit_limit_change
         state: dict[str, Any] = {}
 
@@ -400,7 +400,7 @@ def test_backdated_limit_confirm_refuses_and_a_later_confirm_works(
         assert state["reset"]["ok"] is True, state["reset"]
         assert CUTOVER_BACK < CREATED < RESET_AT
         assert out["reason"] == "stale_epoch"
-        assert ps.min_deposit_usdt(conn) == Decimal("50")
+        assert ps.min_deposit_usdt(conn) == Decimal("100")
         assert _setting_logs(conn, "min_deposit_usdt") == logs
         kept = conn.execute(
             "SELECT status, reason FROM partner_web_commands WHERE id = ?",

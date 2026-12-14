@@ -34,7 +34,7 @@ test("buildTerms uses defaults when meta is missing", () => {
   const shareItem = doc.sections
     .flatMap((s) => s.items)
     .find((item) => item.includes("ผู้ให้บริการได้ส่วนแบ่ง"));
-  assert.ok(depositItem?.includes("50 USDT"), depositItem);
+  assert.ok(depositItem?.includes("100 USDT"), depositItem);
   assert.ok(shareItem?.includes("50%"), shareItem);
   assert.ok(shareItem?.includes(" พาร์ทเนอร์ได้ 50%"), shareItem);
 });
