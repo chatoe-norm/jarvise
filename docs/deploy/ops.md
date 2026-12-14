@@ -126,7 +126,7 @@ Unset uses the default. An invalid value, including an empty one, exits 3 and na
 
 ### Hermes recreate
 
-After the healthz URL check, `vps-deploy.sh` runs `infra/deploy/hermes-redeploy.sh` with the deployed SHA and the epoch recorded before `git fetch`. Paper-stack `up` still does not select the hermes profile, so a stopped Hermes service stays stopped. The helper rebuilds and recreates only a running service that is stale, one named service at a time, and a failed check fails the deploy. It does not `down`, pass `-v`, or use `--no-cache`.
+After the healthz URL check, `vps-deploy.sh` runs `infra/deploy/hermes-redeploy.sh` with the deployed SHA and the epoch recorded before `git fetch`. Paper-stack `up` still does not select the hermes profile, so a stopped Hermes service stays stopped. The helper builds `jarvise-worker:local` and `jarvise-hermes:local`, then force-recreates `hermes-firecrawl-proxy`, `jarvise-context-mcp` (only when `HERMES_CONTEXT_MCP=1`), `hermes`, and `hermes-dashboard-proxy` (only when already running) on every deploy, one named service at a time, and requires each to settle fresh, healthy and on the built image; a failed check fails the deploy. `hermes-egress` and `hermes-ingest` are not touched (known stale-code gap). It does not `down`, pass `-v`, or use `--no-cache`. See [deploy-hermes-rebuild.md](../ops/deploy-hermes-rebuild.md).
 
 The same on-disk rule as the window applies: the recreate first runs on the deploy after the merge. A manual run of the checked-out `vps-deploy.sh`, with owner OK, applies it immediately. Settings, the stale test, verification, and rollback by retagging the pre-recreate image id: [deploy-hermes-rebuild.md](../ops/deploy-hermes-rebuild.md).
 
