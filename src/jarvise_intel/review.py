@@ -17,6 +17,7 @@ from jarvise_intel.gateway import GatewayConfig, GatewayError, RunResult, run_re
 from jarvise_intel.review_admission import release_review, try_acquire_review
 from jarvise_intel.review_settings import ReviewSettings
 from jarvise_intel.review_tickets import TicketStoreError, consume_ticket
+from jarvise_intel.review_usage import run_tokens as _run_tokens
 from jarvise_intel.ticket import bundle_digest, verify_ticket
 
 _INSTRUCTIONS = "Read the bundle. Answer with one JSON object and no other text."
@@ -135,18 +136,6 @@ def handle_review(
         return 200, reply
     finally:
         release_review(handle)
-
-
-def _token(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return 0
-    return value
-
-
-def _run_tokens(usage: dict[str, Any]) -> int:
-    """The larger of total_tokens and input plus output."""
-    split = _token(usage.get("input_tokens")) + _token(usage.get("output_tokens"))
-    return max(_token(usage.get("total_tokens")), split)
 
 
 def _over_cap(reply: dict[str, Any]) -> dict[str, Any]:

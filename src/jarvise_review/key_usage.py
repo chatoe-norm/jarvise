@@ -19,7 +19,7 @@ import os
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from typing import Any
 
 KEY_ENV = "JARVISE_REVIEWER_OPENROUTER_KEY"
@@ -99,18 +99,6 @@ def safe_read(read: UsageReader | None, timeout: float = REQUEST_TIMEOUT_S) -> f
         return _usage_number(read(timeout))
     except Exception:
         return None
-
-
-def run_tokens(usage: Mapping[str, Any]) -> int:
-    """The larger of total_tokens and input plus output. Bad values count as 0."""
-
-    def count(name: str) -> int:
-        value = usage.get(name)
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            return 0
-        return value
-
-    return max(count("total_tokens"), count("input_tokens") + count("output_tokens"))
 
 
 def _micro_up(value: float) -> float:

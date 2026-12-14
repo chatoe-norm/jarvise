@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
+from jarvise_intel.review_usage import token_counts
 from jarvise_review.key_usage import DELTA_FIELD, STATUS_FIELD, STATUS_OK
 from jarvise_review.message import send_owner_message
 from jarvise_review.settings_view import review_float
@@ -151,14 +152,6 @@ def _finite(value: object) -> float | None:
     return number
 
 
-def _token_count(value: object) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    if value < 0:
-        return None
-    return value
-
-
 def token_cost_usd(usage: object, model: str, settings: TraderSettings) -> float | None:
     """USD from token counts. None when the usage cannot be priced.
 
@@ -171,9 +164,7 @@ def token_cost_usd(usage: object, model: str, settings: TraderSettings) -> float
     keys = _PRICE_KEYS.get(model)
     if keys is None:
         return None
-    incoming = _token_count(usage.get("input_tokens"))
-    outgoing = _token_count(usage.get("output_tokens"))
-    total = _token_count(usage.get("total_tokens"))
+    incoming, outgoing, total = token_counts(usage)
     if incoming is None or outgoing is None:
         incoming, outgoing = 0, 0
     extra = 0 if total is None else max(0, total - incoming - outgoing)

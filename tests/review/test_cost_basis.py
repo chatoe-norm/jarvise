@@ -66,6 +66,12 @@ def test_n4_tokens_past_the_split_use_the_higher_price() -> None:
     assert settle_cost(extra, 1.0, PRIMARY, settings) == (0.0175, "tokens")
 
 
+def test_n4_prompt_and_completion_token_names_are_priced() -> None:
+    # 1000 in x 2.5 + 1000 out x 15 per 1M = 0.0175, the same as input/output names.
+    body = {"usage": {"prompt_tokens": 1000, "completion_tokens": 1000}}
+    assert settle_cost(body, 1.0, PRIMARY, enabled_settings()) == (0.0175, "tokens")
+
+
 def test_n4_no_cost_and_no_tokens_spends_the_reservation() -> None:
     settings = enabled_settings()
     assert settle_cost({}, 1.0, PRIMARY, settings) == (1.0, "reservation")

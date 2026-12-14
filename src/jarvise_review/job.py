@@ -11,6 +11,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from jarvise_ingest.db import transaction
+from jarvise_intel.review_usage import run_tokens
 from jarvise_intel.ticket import bundle_digest, issue_ticket
 from jarvise_review.bundle import H1_MS, H4_MS, build_review_bundle
 from jarvise_review.key_usage import (
@@ -20,7 +21,6 @@ from jarvise_review.key_usage import (
     UsageReader,
     default_reader,
     observe_run,
-    run_tokens,
     safe_read,
 )
 from jarvise_review.message import format_owner_message, send_owner_message

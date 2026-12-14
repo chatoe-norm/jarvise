@@ -196,6 +196,13 @@ def test_n3_ingest_drops_a_run_past_the_ticket_cap() -> None:
     assert total_only["error"] == "cost_cap"
 
 
+def test_n3_ingest_cap_reads_prompt_and_completion_token_names() -> None:
+    posts: list[dict[str, Any]] = []
+    over = _review({"prompt_tokens": 60_000, "completion_tokens": 6_667}, 66_666, posts)
+    assert over["error"] == "cost_cap"
+    assert over["raw"] is None
+
+
 def test_n3_baseline_run_at_the_cap_passes_and_sends_no_cap_field() -> None:
     posts: list[dict[str, Any]] = []
     usage = {"input_tokens": 2508, "output_tokens": 74, "total_tokens": 2582}
