@@ -61,7 +61,7 @@ The expected image of a service is `services.<service>.image` of the frozen conf
 
 **Whole-run check:** after the last target settled, every target is read again and must still be the same container (id, `StartedAt`, `RestartCount`), running and healthy. A target that a later recreate knocked over fails the deploy (exit 1). The gateway config is not restored at this point, because the gateway already settled on it. `jobs` and `web` get the same end check inside the paper span. The span need per target is stop grace (the Compose `stop_grace_period`, 90s for the gateway, 10s default) + 60s + wait + settle, plus the 60s reserve once.
 
-**Known gap:** `hermes-egress` and `hermes-ingest` are neither built nor recreated (owner ruling, 14 Dec 2026). Their containers keep the code they were started with until they are rebuilt by hand with the named commands in [hermes-stage-a.md](hermes-stage-a.md).
+**Known gap:** `hermes-egress` and `hermes-ingest` are neither built nor recreated (owner ruling, 14 Dec 2026). Their containers keep the code they were started with until they are rebuilt by hand with the named commands in [hermes-stage-a.md](hermes-stage-a.md). The reviewer branch (`84aa3c3`) changes `hermes-ingest` code that must roll out in the same window as `jobs` and `n8n`, so the reviewer deploy must build and recreate `hermes-ingest` itself; this step will not do it for that deploy.
 
 ## Settings
 
