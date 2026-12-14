@@ -223,6 +223,24 @@ def test_planted_bak_symlinks_never_redirect_a_root_write(tmp_path: Path) -> Non
     assert gw.backup_path.stat().st_mode & 0o777 == 0o600
 
 
+def test_backup_is_created_exclusively_and_never_follows_a_link(tmp_path: Path, monkeypatch) -> None:
+    """Even with a guessed name (token and stamp pinned), a planted link is refused, not written through."""
+    live, _ = _paths(tmp_path)
+    live.write_bytes(b"model: old\n")
+    monkeypatch.setattr(gc.secrets, "token_hex", lambda n=8: "0" * 16)
+    monkeypatch.setattr(gc.time, "strftime", lambda *a: "S")
+    victim = tmp_path / "victim.env"
+    victim.write_bytes(b"SECRET\n")
+    bak = tmp_path / "bak"
+    bak.mkdir(mode=0o700)
+    (bak / ("config.yaml.bak-S-" + "0" * 16)).symlink_to(victim)
+    gw = _gw(tmp_path)
+    with pytest.raises(OSError):
+        gw.publish(b"model: new\n", (os.getuid(), os.getgid()))
+    assert victim.read_bytes() == b"SECRET\n"
+    assert live.read_bytes() == b"model: old\n"  # the config was not replaced either
+
+
 def test_symlink_planted_after_the_check_is_refused_at_publish(tmp_path: Path) -> None:
     """Gate mutant C4c: the publish itself must refuse a link, not only the earlier check."""
     live, staged = _paths(tmp_path)

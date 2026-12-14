@@ -473,3 +473,37 @@ def test_nothing_is_saved_when_the_span_fails(tmp_path: Path) -> None:
     span.settled_out = str(tmp_path)
     assert pd.run_span(span) == 1
     assert not (tmp_path / "settled-paper.json").exists()
+
+
+def test_ownership_gets_the_frozen_ids_as_arguments() -> None:
+    h = Host()
+    seen: list[list[str]] = []
+    real = h.run
+
+    def run(cmd, timeout):
+        seen.append(cmd)
+        return real(cmd, timeout)
+
+    span = _span(h)
+    span.runner = run
+    assert pd.run_span(span) == 0
+    assert ["bash", "infra/deploy/fix-ownership.sh", "1000", "1000", "10000", "10000"] in seen
+
+
+def test_a_stop_signal_while_reading_the_writers_restores_nothing() -> None:
+    import os
+    import signal
+
+    h = Host()
+    real = h.run
+    first = {"ps": True}
+
+    def run(cmd, timeout):
+        if h.verb(cmd) == "ps" and first.pop("ps", False):
+            os.kill(os.getpid(), signal.SIGTERM)
+        return real(cmd, timeout)
+
+    span = _span(h)
+    span.runner = run
+    assert pd.run_span(span) == 1
+    assert _verbs(h) == []  # nothing was stopped, so nothing is unpaused or started

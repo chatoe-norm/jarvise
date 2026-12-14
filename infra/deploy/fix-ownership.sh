@@ -20,6 +20,11 @@ uid="$1"
 gid="$2"
 hermes_uid="$3"
 hermes_gid="$4"
+# chown and chmod follow a final symlink; refuse one instead of changing its target.
+if [[ -L data/hermes-external-context ]]; then
+  echo "fix-ownership: data/hermes-external-context is a symlink" >&2
+  exit 1
+fi
 mkdir -p data/analytics data/nlm data/.cache secrets
 # Do not delete data/openclaw. Host retirement of that tree is a separate owner decision.
 mkdir -p data/hermes/gateway data/hermes/adapter data/hermes/adapter-smoke data/hermes/pilot-digests data/hermes/digests data/hermes-context data/hermes-external data/hermes-external-context
@@ -42,11 +47,6 @@ chown -R "$hermes_uid:$hermes_gid" data/hermes/gateway
 # data/hermes-context is outside data/hermes, so the gateway exclusion does not cover it.
 chown -R "$uid:$gid" data/hermes/adapter data/hermes/adapter-smoke data/hermes/pilot-digests data/hermes/digests
 chown -R "$uid:$gid" data/hermes-context data/hermes-external data/hermes-external-context
-# chmod follows a final symlink; refuse one instead of changing its target.
-if [[ -L data/hermes-external-context ]]; then
-  echo "fix-ownership: data/hermes-external-context is a symlink" >&2
-  exit 1
-fi
 chmod 0750 data/hermes-external-context
 if [[ -n "$(ls -A secrets 2>/dev/null)" ]]; then
   chown -R "$uid:$gid" secrets
