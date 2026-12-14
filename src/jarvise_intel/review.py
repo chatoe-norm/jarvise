@@ -14,7 +14,14 @@ import urllib.request
 from collections.abc import Callable
 from typing import Any
 
-from jarvise_intel.gateway import GatewayConfig, GatewayError, RunResult, run_research
+from jarvise_intel.gateway import (
+    TERMINAL_FAIL,
+    TERMINAL_OK,
+    GatewayConfig,
+    GatewayError,
+    RunResult,
+    run_research,
+)
 from jarvise_intel.receipt import issue_receipt
 from jarvise_intel.review_admission import release_review, try_acquire_review
 from jarvise_intel.review_settings import ReviewSettings
@@ -25,6 +32,9 @@ from jarvise_intel.ticket import bundle_digest, verify_ticket
 _INSTRUCTIONS = "Read the bundle. Answer with one JSON object and no other text."
 _SESSION_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _SESSION_TIMEOUT_S = 5.0
+# A verdict is a short JSON object. Longer output is refused, and its receipt
+# (base64 of the reply) stays well under REVIEWER_JOBS_MAX_BODY_BYTES (64 KiB).
+MAX_OUTPUT_CHARS = 16_384
 # Hermes v0.23.4 GET /api/sessions/{id}. actual_cost_usd is null in this build.
 _SESSION_COST_KEYS = ("actual_cost_usd", "estimated_cost_usd")
 
@@ -165,15 +175,48 @@ def _review(
                 kwargs["monotonic"] = monotonic
             result = run_research(gateway, **kwargs)
         except GatewayError as exc:
-            return 200, cannot_assess(exc.category, _accepted(accepted))
+            return 200, _failed(exc, gateway, open_url, _accepted(accepted), int(ticket["max_tokens"]))
         except (TimeoutError, OSError):
             return 200, cannot_assess("transport", _accepted(accepted))
         reply = _success(result, _session_costs(gateway, result.raw, open_url))
         if _run_tokens(reply["usage"]) > int(ticket["max_tokens"]):
             return 200, _over_cap(reply)
+        if isinstance(reply["raw"], str) and len(reply["raw"]) > MAX_OUTPUT_CHARS:
+            return 200, _too_large(reply)
         return 200, reply
     finally:
         release_review(handle)
+
+
+def _failed(
+    exc: GatewayError, gateway: GatewayConfig, open_url: Any, accepted: str | None, max_tokens: int
+) -> dict[str, Any]:
+    """A refused or unfinished run. Its usage and session cost are billable, so
+    they travel with the error (N4), and ``terminal`` says Hermes reported the
+    run finished, which jobs needs before it may start a fallback."""
+    run = exc.run
+    reply = cannot_assess(exc.category, run.run_id if run is not None else accepted)
+    if run is None:
+        return reply
+    usage = dict(run.usage) if isinstance(run.usage, dict) else {}
+    for key, number in _session_costs(gateway, run.raw, open_url).items():
+        held = _cost_number(usage.get(key))
+        usage[key] = number if held is None else max(held, number)
+    reply["usage"] = usage
+    if run.status in TERMINAL_OK or run.status in TERMINAL_FAIL:
+        reply["terminal"] = True
+    if _run_tokens(usage) > max_tokens:
+        reply["error"] = "cost_cap"
+    return reply
+
+
+def _too_large(reply: dict[str, Any]) -> dict[str, Any]:
+    """A completed output too long to be a verdict, and too long to relay in a
+    receipt under the jobs body limit. Usage stays for booking."""
+    refused = cannot_assess("output_too_large", reply.get("run_id"))
+    refused["usage"] = reply["usage"]
+    refused["terminal"] = True
+    return refused
 
 
 def _over_cap(reply: dict[str, Any]) -> dict[str, Any]:
@@ -181,6 +224,7 @@ def _over_cap(reply: dict[str, Any]) -> dict[str, Any]:
     used. run_id and usage stay so jobs books the real cost."""
     refused = cannot_assess("cost_cap", reply.get("run_id"))
     refused["usage"] = reply["usage"]
+    refused["terminal"] = True
     return refused
 
 
@@ -252,6 +296,7 @@ def _success(result: RunResult, costs: dict[str, float] | None = None) -> dict[s
         usage[key] = number if held is None else max(held, number)
     return {
         "ok": True,
+        "terminal": True,
         "raw": result.output,
         "run_id": result.run_id,
         "model": str(result.runtime.get("model") or ""),
