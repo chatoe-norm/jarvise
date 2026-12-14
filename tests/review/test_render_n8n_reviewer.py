@@ -353,7 +353,7 @@ def test_runbook_lists_owner_steps_and_no_secret_values() -> None:
     for phrase in (
         "33.0 <= range_pos_pct <= 67.0",
         "bar close time",
-        "POST /jobs/hermes-review/prepare",
+        "POST /jobs/hermes-review/v2/prepare",
         "JARVISE_HERMES_REVIEW_TOKEN",
         "JARVISE_HERMES_REVIEW_API_KEY",
         "never calls plain `/v1/runs`",

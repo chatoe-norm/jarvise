@@ -245,3 +245,13 @@ def test_n1_runbook_promises_no_relayed_refund() -> None:
     text = (ROOT / "docs" / "ops" / "hermes-reviewer.md").read_text(encoding="utf-8")
     assert "unless release was called with" not in text
     assert "only a signed \u0060429 busy\u0060 receipt for the open attempt refunds" in text
+
+
+def test_round5_runbook_names_deploy_order_rotation_and_reset() -> None:
+    text = (ROOT / "docs" / "ops" / "hermes-reviewer.md").read_text(encoding="utf-8")
+    assert "reservation released" not in text
+    assert "**Deploy order:**" in text
+    assert "**Rotate keys only with the reviewer off.**" in text
+    assert "**Key-limit reset.**" in text
+    assert "410 `contract`" in text
+    assert "provisional:<micro-USD>" in text

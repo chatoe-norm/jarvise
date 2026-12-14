@@ -4,7 +4,7 @@ These decisions override any older sentence in the spec below. Where section 4 s
 
 - Mid-range uses percent: setting `mid_range_pct` low 33.0 / high 67.0. Reject when `33.0 <= range_pos_pct <= 67.0` (both edges inclusive). The bundle, verdict `numbers.range_pos`, and the tests use that same unit. R4 at 33.3% is inside, so it rejects.
 - Staleness is measured from bar close time only: `as_of - close_time >= max_stale_bars` (default 1) times the bar period is stale, and the verdict is `cannot_assess`. Never from open time. A fresh closed 4h bar that opened 4–8h before `as_of` is not stale.
-- Three steps, via n8n: jobs `POST /jobs/hermes-review/prepare`, hermes-ingest `POST /review`, jobs `POST /jobs/hermes-review/finish`. Finish may return `retry_with` once. n8n then calls `/review` with `fallback: true` and finish again. There is no third try.
+- Three steps, via n8n: jobs `POST /jobs/hermes-review/v2/prepare`, hermes-ingest `POST /v2/review`, jobs `POST /jobs/hermes-review/v2/finish`. Finish may return `retry_with` once. n8n then calls `/v2/review` with the fallback ticket and finish again. There is no third try. (Contract 2, round 5: the unversioned paths answer 410.)
 - `/review` uses its own inbound token `JARVISE_HERMES_REVIEW_TOKEN`. It calls Hermes only with `JARVISE_HERMES_REVIEW_API_KEY` at `.../p/{JARVISE_HERMES_REVIEW_PROFILE}` (default `reviewer`). An empty profile or key is `cannot_assess` and never calls plain `/v1/runs`.
 - Every numeric threshold, limit, timeout, and cap is a setting with a default. Trading and budget settings are in the `jarvise_trader` catalog. hermes-ingest limits are env settings with defaults. n8n cannot read those settings; the fixed workflow timeouts are in the runbook below.
 - `REVIEWER_ENABLED` default 0 is a no-op: no Hermes call and nothing sent. The reviewer model default is `gpt-6.2-sol`. `REVIEWER_FALLBACK_MODEL` default is `gpt-6.1-sol`. `LLM_BUDGET_CAP_USD_MO` default is 50. `LLM_BUDGET_ALERT_USD_MO` default is 40.
@@ -15,9 +15,10 @@ These decisions override any older sentence in the spec below. Where section 4 s
 - Round 1 ticket: jobs signs `JARVISE_HERMES_REVIEW_TICKET_KEY` at prepare and again when it arms the fallback. hermes-ingest verifies it, ignores the caller's fallback bit, and takes the model from the ticket. Empty or short key, or a bad ticket, is `cannot_assess` and does not call Hermes. hermes-ingest `HERMES_REVIEWER_ENABLED` defaults off. Setting the key is an owner-OK deploy step.
 - Round 1 chase: `REVIEWER_MAX_CHASE_R` (default 0.5) is a real check. Fixture cards have chase 0, so their verdicts stay. A chase above the setting fails `max_chase`. Majors per side default to 1.
 - Live A1 and A6 evidence is gathered at E2 on the VPS. The local A1 test stays the config mirror.
-- Where the frozen flow below says a stale claim's "reservation released", read "reservation spent": an expired claim may have run, so its reservation is booked (N1). Where it says step 2 returns "raw model output + run_id + model + usage", jobs now reads those only from the signed receipt.
+- The frozen flow's stale-claim line now says "reservation spent" (corrected in round 5): an expired claim may have run, so its reservation is booked (N1). Where it says step 2 returns "raw model output + run_id + model + usage", jobs now reads those only from the signed receipt.
+- Contract 2 (round 5): every reviewer path is versioned. Read the spec's jobs paths as `/jobs/hermes-review/v2/...` and its hermes-ingest `/review` as `/v2/review`.
 
-The spec text below is rev 4 FINAL and is unchanged.
+The spec text below is rev 4 FINAL. Only its stale-claim line was edited (round 5).
 
 # Hermes Reviewer MVP spec (dry-run) — 2026-12-14 (rev 4 — FINAL, frozen 02:40 BKK; later findings go to PR review. rev 4: 02:38 BKK: units/edges, stale-by-close, hermes-ingest wiring; rev 3.2: Trader definitions + fixtures; A5–A7 key scoping; network path via hermes-ingest; v0.23.4 /p/{profile} facts)
 Approved direction: Chana "Approve" in Jarvise Follow Up room, 2026-12-14 02:23 BKK. Author: Project Architecture.
@@ -43,7 +44,7 @@ n8n reaches both jobs and hermes-ingest, so n8n relays three calls:
  3. n8n -> jobs POST /jobs/hermes-review/finish: re-validate schema, cross-check vs bundle rules (jobs re-reads the
     bundle it stored, never trusts n8n's copy), settle cost, decide fallback, send via send_owner_message, close claim.
  Fallback = finish returns retry_with=REVIEWER_FALLBACK_MODEL once; n8n repeats step 2 then finish. Max one retry.
- Stale claim (step 2/3 never arrive) expires after REVIEWER_CLAIM_TTL_S (default 600) -> cannot_assess, reservation released, no message.
+ Stale claim (step 2/3 never arrive) expires after REVIEWER_CLAIM_TTL_S (default 600) -> cannot_assess, reservation spent (booked, N1), no message.
 Rejected: (a) put jobs on hermes_api with the Hermes key — widens jobs' reach to the gateway. New proxy service — more code + compose change.
 
 ## Components (all in one PR)
@@ -124,7 +125,7 @@ Booked cost per attempt = max(OpenRouter key-usage delta, Hermes session `estima
 
 - Hermes v0.23.4 reports no dollars (`usage.cost` and `actual_cost_usd` are null) and no generation id, and hermes-ingest has no route to OpenRouter and no OpenRouter key. Jobs has the route, so jobs reads the key's usage.
 - Prepare reads `GET https://openrouter.ai/api/v1/key` (Bearer `JARVISE_REVIEWER_OPENROUTER_KEY`) and stores `data.usage` (all-time USD for the key) on the claim as `hermes_review.key_usage_before_usd`. Finish reads it again and books after minus before. A fallback attempt starts at the primary attempt's last reading.
-- This is valid because `REVIEWER_MAX_CONCURRENCY` is 1. Finish polls the after-read once a second, for at most 6 s in all (3 s per request), until the usage changes, because OpenRouter's usage can trail the run. The n8n finish node allows 30 s, and Telegram can use 15 s of it. A run that reported no tokens is not read.
+- This is valid because `REVIEWER_MAX_CONCURRENCY` is 1. Finish polls the after-read once a second, for at most 6 s in all (3 s per request), until the usage changes, because OpenRouter's usage can trail the run. The n8n finish node allows 30 s, and Telegram can use 15 s of it. A run that reported no tokens is read too and books at least the full reservation (round 5).
 - Use a **dedicated reviewer key**, the same one as the reviewer profile's `OPENROUTER_API_KEY`. If the key also carries other traffic, the delta overcounts. That is the safe direction: the monthly cap is reached early, never late.
 - **Fail closed.** The delta is not trusted, and the full reservation joins the maximum, when the key is missing, the before-read or the after-read fails, the delta is negative, or the usage never moves for a run that reported tokens. Then the attempt books max(Hermes estimate, token estimate, full reservation). Jobs sets the status fields itself and drops any the caller sends.
 - Fixture: `tests/fixtures/reviewer/openrouter_key_response.json` is the example reply from https://openrouter.ai/docs/api/api-reference/api-keys/get-current-key, copied verbatim and labelled with its source. It is the docs' example, not a recorded live call. E-check: one live run must move `data.usage` and book an `openrouter` basis.
@@ -158,6 +159,40 @@ Booked cost per attempt = max(OpenRouter key-usage delta, Hermes session `estima
   - Hermes also makes one auxiliary `session_title` call per new session, capped at 512 tokens by Hermes itself. It is billed to the same key, so the key-usage delta books it.
 - Jarvise still enforces the signed ticket `max_tokens` after the run: a result past it is dropped as `cost_cap`, the real cost is booked, the owner is alerted, and no fallback is armed. `REVIEWER_TIMEOUT_S` (default 60 s) and stop-and-verify bound the wall time.
 - **Keep the dedicated reviewer OpenRouter key with a credit limit** as the monthly backstop. That key is the reviewer profile's `OPENROUTER_API_KEY` and jobs' `JARVISE_REVIEWER_OPENROUTER_KEY` (same value; set by the owner and checked to match by J.A.R.V.I.S.E on 2026-12-14). OpenRouter refuses requests on that key once its limit is reached. Keep the limit at or below `LLM_BUDGET_CAP_USD_MO` (default 50 USD).
+
+## Round 5 (owner OK 2026-12-14 23:27 ICT)
+
+### Contract 2 and deploy order (item 5)
+
+- Jobs serves the reviewer only on `/jobs/hermes-review/v2/{prepare,finish,release}` and hermes-ingest only on `/v2/review`. The old paths answer **410 `contract`** and read, spend and settle nothing. A contract-1 build has no `/v2` path and answers 404. So any partial deploy fails closed: the claim expires spent, no extra fallback is armed, nothing is settled from relayed fields. New hermes-ingest also refuses contract-1 tickets (no `iat_ms`) with 401.
+- **Deploy order:** (1) deactivate the n8n workflow **Jarvise Hermes reviewer**; (2) set `REVIEWER_ENABLED=0` and clear open claims: wait one `REVIEWER_CLAIM_TTL_S` (default 600 s) so every `claimed` row expires, and check none is left; (3) deploy jobs, hermes-ingest and the n8n workflow together (same commit); (4) set `REVIEWER_ENABLED=1` and activate the workflow last.
+- **Rotate keys only with the reviewer off.** That covers `JARVISE_HERMES_REVIEW_TICKET_KEY` (a rotation makes every open ticket and receipt unreadable, so those claims expire spent), `JARVISE_HERMES_REVIEW_TOKEN` and the reviewer OpenRouter key (a key change mid-run breaks the key-usage delta). Use the same order as a deploy.
+
+### Claims closed without a signed result (item 2, F6, F8)
+
+- A release with no receipt (n8n timeout or reset) no longer closes the claim. hermes-ingest may never have seen the ticket, and the ticket lifetime is at most the claim TTL, so the reservation stays open until the claim expires and any run the ticket starts settles against it.
+- A claim closed without the run's signed result (expiry, or a signed non-busy release) records its provisional cost in `delivery` as `provisional:<micro-USD>`. A late signed receipt for that same attempt books the real cost upward once (`delivery` becomes `reconciled`) and sends the overrun alert when it passes the reservation. The cost never goes down. A replay books nothing more.
+
+### Key usage (item 3, F1, F5)
+
+- The key delta is read for every run, including one with no reported tokens (unknown_run, transport, a lost poll). Movement on such a run is marked `no_tokens`: jobs books the larger of the delta and the full reservation.
+- `REVIEWER_MAX_CONCURRENCY` is pinned to 1 (any other value falls back to 1), because the delta is one run's cost only when runs do not overlap.
+- The key delta is booked but does not drop a valid review: `_over_cap` judges the run by its own reported and token cost. A delta past the reservation still raises the overrun alert.
+- **Key-limit reset.** Jobs reads `data.usage` from `GET /api/v1/key`. In OpenRouter's documented reply that is the key's running total, beside separate `usage_daily` / `usage_weekly` / `usage_monthly` and a `limit_reset` interval that refills `limit_remaining`. So a limit reset does not move `usage` backwards, but it does re-open spend up to the limit each interval. Set `limit_reset` to `monthly` (or none) with the limit at or below `LLM_BUDGET_CAP_USD_MO`. This is from the docs example (tests/fixtures/reviewer/openrouter_key_response.json), not a live call.
+
+### Receipt size (item 4)
+
+- The receipt is bounded in bytes. Above 48 KiB hermes-ingest re-signs it as an accounting-only reply (no output; usage, run_id and terminal kept; a completed run becomes `output_too_large`), so the finish body stays under the 64 KiB jobs limit. 16,384 emoji (under the character cap) used to make an 87,978-byte receipt.
+
+### Refusals before Hermes (decision c, item 6)
+
+- A signed 200 receipt with `profile_or_key`, `token_reuse`, `model` or `ticket_store` proves hermes-ingest spent the ticket and never called Hermes. Jobs refunds the reservation, ends the card `released` (no requeue), and sends one owner message per error per UTC month ("LLM reviewer setup alert"). The once-marker is a row in `hermes_review_budget_alert` keyed `refusal:<error>:<YYYY-MM>` (no schema change). No pause after N refusals is implemented; a misconfigured ingest now books 0 USD per card instead of 1 USD.
+- `ticket_bundle` (401) is not on that list. A bundle that does not match its ticket stays spent.
+
+### Small fixes (item 7)
+
+- F9: the token-cap alert also fires when a `cost_cap` result settles an expired claim or a claim whose bundle is missing.
+- A receipt signature must be 64 lowercase hex characters before `compare_digest` (a non-ASCII signature raised `TypeError`).
 
 ## Schema 56 → 57 (owner-approved 2026-12-14 22:27 ICT)
 
@@ -203,7 +238,7 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d jobs
 
 7. Owner OK, same deploy: set `JARVISE_REVIEWER_OPENROUTER_KEY` on `jobs` only, to a dedicated OpenRouter key (see N4 booked cost above). Do not print it. Empty makes every run book the full reservation. Compose has an empty default and no value is committed.
 
-n8n cannot read the catalog or the hermes-ingest env. The cron is fixed at every minute. Prepare, both finish nodes, and both release nodes use 30000 ms, which covers the 15 s Telegram client on finish. Both `/review` nodes use 120000 ms: default `REVIEWER_TIMEOUT_S` of 60 s plus 60 s for gateway stop and readback. Raise those two node timeouts before raising `REVIEWER_TIMEOUT_S`. If n8n cuts the call, finish does not run. Both `/review` nodes use `neverError` and `fullResponse`, so every HTTP reply carries its `statusCode`. A non-200, or a call with no reply (n8n timeout, reset), calls `POST /jobs/hermes-review/release` with `attempt`, `status_code`, `error` and the reply's `receipt`. Jobs refunds only a signed receipt for the open attempt with `429` and `busy`: hermes-ingest spends the ticket before it takes the one slot, so that reply proves no run started and none can start later. A busy primary leaves the card for a later tick until `REVIEWER_MAX_CLAIM_ATTEMPTS` (default 3). A busy fallback ends the card `released` with the primary's cost kept. Any other release may have started a run: the reservation is spent, the row is `cannot_assess`, and the card is not requeued (N1). A claim that expires without that release keeps the reservation as spent and sends no owner message. `retryOnFail` stays off. The second `/review` node is the one fallback, and it uses the ticket finish returns with `retry_with`. Both finish nodes send only `signal_id`, `claim_id` and `receipt`.
+n8n cannot read the catalog or the hermes-ingest env. The cron is fixed at every minute. Prepare, both finish nodes, and both release nodes use 30000 ms, which covers the 15 s Telegram client on finish. Both `/review` nodes use 120000 ms: default `REVIEWER_TIMEOUT_S` of 60 s plus 60 s for gateway stop and readback. Raise those two node timeouts before raising `REVIEWER_TIMEOUT_S`. If n8n cuts the call, finish does not run. Both `/review` nodes use `neverError` and `fullResponse`, so every HTTP reply carries its `statusCode`. A non-200, or a call with no reply (n8n timeout, reset), calls `POST /jobs/hermes-review/v2/release` with `attempt`, `status_code`, `error` and the reply's `receipt`. Jobs refunds only a signed receipt for the open attempt with `429` and `busy`: hermes-ingest spends the ticket before it takes the one slot, so that reply proves no run started and none can start later. A busy primary leaves the card for a later tick until `REVIEWER_MAX_CLAIM_ATTEMPTS` (default 3). A busy fallback ends the card `released` with the primary's cost kept. Any other signed release may have started a run: the reservation is spent, the row is `cannot_assess`, and the card is not requeued (N1). A release with no receipt (no reply) closes nothing: the claim stays open until its TTL and is then spent (round 5, item 2). A claim that expires without that release keeps the reservation as spent and sends no owner message. `retryOnFail` stays off. The second `/review` node is the one fallback, and it uses the ticket finish returns with `retry_with`. Both finish nodes send only `signal_id`, `claim_id` and `receipt`.
 
 ### E1–E4
 
