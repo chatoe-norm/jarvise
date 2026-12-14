@@ -210,3 +210,51 @@ def test_n3_baseline_run_at_the_cap_passes_and_sends_no_cap_field() -> None:
     assert body["ok"] is True
     assert body["raw"] == '{"verdict":"pass"}'
     assert set(posts[0]) == {"input", "instructions", "provider", "model"}
+
+
+def _insert_review(conn: Any, signal_id: str, **values: Any) -> None:
+    row = {
+        "signal_id": signal_id,
+        "claim_id": f"c-{signal_id}",
+        "status": "finished",
+        "cost_usd": 0.0,
+        "reserved_usd": 0.0,
+        "created_at_ms": NOW_MS,
+        "claimed_at_ms": NOW_MS,
+        "finished_at_ms": NOW_MS,
+        "retry_count": 0,
+    }
+    row.update(values)
+    names = ", ".join(row)
+    marks = ", ".join("?" for _ in row)
+    conn.execute(f"INSERT INTO hermes_review ({names}) VALUES ({marks})", tuple(row.values()))
+    conn.commit()
+
+
+def test_n3_utc_month_rollover_keeps_an_open_primary_in_the_new_month(db: Any) -> None:
+    from datetime import UTC, datetime
+
+    nov_30 = int(datetime(2026, 11, 30, 23, 59, tzinfo=UTC).timestamp() * 1000)
+    dec_1 = int(datetime(2026, 12, 1, 0, 1, tzinfo=UTC).timestamp() * 1000)
+    # 48 USD booked in December so far.
+    for index in range(48):
+        _insert_review(db, f"d{index}", cost_usd=1.0, created_at_ms=dec_1, finished_at_ms=dec_1)
+    # Primary settled at 1.00 on 30 Nov; its 1.00 fallback is still open on 1 Dec.
+    _insert_review(
+        db,
+        "nov",
+        status="claimed",
+        cost_usd=1.0,
+        reserved_usd=1.0,
+        retry_count=1,
+        created_at_ms=nov_30,
+        claimed_at_ms=dec_1,
+        finished_at_ms=None,
+    )
+    assert exposure_usd(db, dec_1) == 50.0
+    insert_signal(db, "p1", sent_at_ms=dec_1)
+    settings = enabled_settings(REVIEWER_START_AT_MS=str(dec_1 - 1))
+    prepared = prepare_review(db, now_ms=dec_1 + 1, settings=settings, cards={"p1": CARDS["P1"]}, send=Sink())
+    # Admitting it would book 48 + 1 + 0.75 + 1 = 50.75 in December.
+    assert prepared is None
+    assert _row(db, "p1") is None

@@ -832,8 +832,9 @@ def _arm_fallback(
     primary_cost, _basis = settle_cost(body, reserved, model, settings)
     new_reserve, cap, _alert_at = budget_limits(settings)
     fallback_tokens = run_token_cap(fallback_model, new_reserve, settings)
-    exposure = exposure_usd(conn, now_ms)
-    room = exposure - reserved - prior + primary_cost
+    # This row's prior cost is already in exposure. Its reservation becomes
+    # the settled primary cost.
+    room = exposure_usd(conn, now_ms) - reserved + primary_cost
     if (
         fallback_tokens is None
         or not _key_ok(key, settings)

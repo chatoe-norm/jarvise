@@ -47,18 +47,21 @@ def month_bounds(now_ms: int) -> tuple[int, int]:
 
 
 def exposure_usd(conn: sqlite3.Connection, now_ms: int) -> float:
-    """Settled cost this UTC month, plus in-flight cost, plus open reservations.
+    """Booked cost this UTC month, plus cost still open on any row, plus open reservations.
 
-    A claimed row that already settled a primary attempt keeps that cost while
-    its fallback reservation is still open. A released row keeps a settled
-    primary the same way. Finished rows are not counted twice.
+    A finished or released row books its cost in the month it closed. A row
+    that is still claimed or unclaimed books later, in the month it closes,
+    so its settled cost counts now whatever month it was created in (N3). A
+    primary settled on 30 Nov whose fallback finishes on 1 Dec lands in
+    December, and December's admissions must already see it. Rows are not
+    counted twice.
     """
     start, end = month_bounds(now_ms)
     settled = conn.execute(
         """
         SELECT COALESCE(SUM(cost_usd), 0)
         FROM hermes_review
-        WHERE status = 'finished' AND finished_at_ms >= ? AND finished_at_ms < ?
+        WHERE status IN ('finished', 'released') AND finished_at_ms >= ? AND finished_at_ms < ?
         """,
         (start, end),
     ).fetchone()
@@ -66,9 +69,8 @@ def exposure_usd(conn: sqlite3.Connection, now_ms: int) -> float:
         """
         SELECT COALESCE(SUM(cost_usd), 0)
         FROM hermes_review
-        WHERE status != 'finished' AND created_at_ms >= ? AND created_at_ms < ?
-        """,
-        (start, end),
+        WHERE status IN ('claimed', 'unclaimed')
+        """
     ).fetchone()
     reserved = conn.execute(
         """
