@@ -160,6 +160,30 @@ def test_n2_digest_survives_the_n8n_json_round_trip() -> None:
     assert bundle_digest({"x": True}) != bundle_digest({"x": 1})
 
 
+def test_n2_negative_zero_hashes_like_zero() -> None:
+    # JavaScript prints -0 as 0, so n8n relays {"x":-0.0} as {"x":0}.
+    assert bundle_digest({"x": -0.0, "y": [-0.0]}) == bundle_digest({"x": 0, "y": [0]})
+
+
+def test_n2_an_integer_past_two_to_the_53_is_refused() -> None:
+    # As floats these two collide, and JSON.parse cannot carry either intact.
+    with pytest.raises(ValueError):
+        bundle_digest({"x": 2**53 + 1})
+    with pytest.raises(ValueError):
+        bundle_digest({"x": [10**400]})
+    assert bundle_digest({"x": 2**53}) == bundle_digest({"x": float(2**53)})
+
+
+def test_n2_an_oversized_integer_in_the_relayed_bundle_is_401() -> None:
+    settings = _settings()
+    calls: list[Any] = []
+    ticket = _ticket(bundle=BUNDLE)
+    code, body = _call(settings, {"bundle": {"a": 10**400}, "ticket": ticket}, calls)
+    assert code == 401
+    assert body["error"] == "ticket_bundle"
+    assert _runs(calls) == 0
+
+
 def test_n2_jobs_ticket_verifies_at_ingest_after_a_round_trip(tmp_path: Path) -> None:
     conn = open_review_db(tmp_path / "review.db")
     try:

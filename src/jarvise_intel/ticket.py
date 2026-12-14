@@ -20,16 +20,27 @@ _ATTEMPTS = frozenset({"primary", "fallback"})
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
+# Largest integer a JSON double holds exactly. n8n parses JSON as JavaScript.
+_SAFE_INT = 2**53
+
+
 def _canonical(value: Any) -> Any:
     """Every number becomes a float, so n8n's JSON round trip hashes the same.
 
     JavaScript prints 1.0 as 1. Both ends are Python, and a double survives
     JSON.parse and JSON.stringify unchanged, so float() on both ends agrees.
+    JavaScript prints -0 as 0, so negative zero becomes zero. An integer past
+    2**53 cannot cross n8n intact and would collide with its neighbours as a
+    float, so it is refused.
     """
     if isinstance(value, bool) or value is None or isinstance(value, str):
         return value
-    if isinstance(value, (int, float)):
-        return float(value)
+    if isinstance(value, int):
+        if abs(value) > _SAFE_INT:
+            raise ValueError("bundle")
+        return float(value) + 0.0
+    if isinstance(value, float):
+        return value + 0.0
     if isinstance(value, Mapping):
         return {str(key): _canonical(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
