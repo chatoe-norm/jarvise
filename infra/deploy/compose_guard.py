@@ -7,7 +7,9 @@
       .env, the two repo compose files, and the hermes profile so the Hermes
       targets are in the same file) into F (mode 0600), and prove it
       round-trips: the same config read back through frozen_args(F) must be
-      identical (so '$' escaping and absolute paths survive). Guard, build,
+      identical (so '$' escaping and absolute paths survive), and Compose's own
+      'config --hash *' must give the same hash for every service from F as
+      from the repo args. Guard, build,
       preflight, owners and every 'up' then use F, so an edit to .env or the
       compose files after the guard cannot slip in. The paper 'up' still names
       its services and passes no profile.
@@ -257,11 +259,47 @@ def frozen_args(path: str | Path, profiles: list[str] = (), project_dir: str | N
     return args
 
 
-def live_config(profiles: list[str] = (), runner: Runner = run_cmd) -> dict:
+def _repo_args(profiles: list[str] = ()) -> list[str]:
     cmd = list(COMPOSE)
     for p in profiles:
         cmd += ["--profile", p]
-    return _config(cmd, runner)
+    return cmd
+
+
+def live_config(profiles: list[str] = (), runner: Runner = run_cmd) -> dict:
+    return _config(_repo_args(profiles), runner)
+
+
+def config_hashes(cmd: list[str], runner: Runner) -> dict[str, str]:
+    """'docker compose config --hash *': Compose's own per-service config hash."""
+    done = runner([*cmd, "config", "--hash", "*"], 120)
+    if done.returncode != 0:
+        raise GuardError("docker compose config --hash failed")
+    out: dict[str, str] = {}
+    for line in done.stdout.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        if len(parts) != 2 or parts[0] in out:
+            raise GuardError("docker compose config --hash output is not 'SERVICE HASH' lines")
+        out[parts[0]] = parts[1]
+    return out
+
+
+def same_hashes(data: dict, frozen: str | Path, profiles: list[str], runner: Runner) -> None:
+    """The frozen file must give Compose's OWN config hash for every service, the one
+    the repo args give (real-Compose evidence beyond the JSON round-trip). Running
+    containers' config-hash labels are not compared: they lag the repo by design."""
+    repo = config_hashes(_repo_args(profiles), runner)
+    mine = config_hashes(frozen_args(frozen, profiles), runner)
+    services = set(data.get("services") or {})
+    if set(repo) != services or set(mine) != services:
+        raise GuardError("docker compose config --hash does not list exactly the frozen services")
+    differ = sorted(s for s in services if repo[s] != mine[s])
+    if differ:
+        raise GuardError(
+            f"the frozen config hashes differently for: {' '.join(differ)}; refusing to deploy from it"
+        )
 
 
 def freeze(out: str | Path, profiles: list[str] = FREEZE_PROFILES, runner: Runner = run_cmd) -> dict:
@@ -273,6 +311,7 @@ def freeze(out: str | Path, profiles: list[str] = FREEZE_PROFILES, runner: Runne
         json.dump(data, fh, sort_keys=True)
     if _config(frozen_args(out, profiles), runner) != data:
         raise GuardError("the frozen compose config does not round-trip; refusing to deploy from it")
+    same_hashes(data, out, profiles, runner)
     return data
 
 

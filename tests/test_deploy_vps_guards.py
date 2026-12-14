@@ -258,23 +258,41 @@ def test_baseline_inspect_error_fails_closed() -> None:
 
 
 class ComposeConfig:
-    """'docker compose ... config --format json': repo args return self.repo, frozen args read the file."""
+    """A STUB of 'docker compose ... config': repo args return self.repo, frozen args read the file.
 
-    def __init__(self, repo: dict, mangle=None) -> None:
+    'config --hash *' is faked as a sha256 of each service's JSON. This proves only
+    the guard's comparison and fail-closed logic; it is NOT evidence of how real
+    Compose hashes (that needs a read-only run on the VPS, see the runbook).
+    """
+
+    def __init__(self, repo: dict, mangle=None, hash_mangle=None) -> None:
         self.repo = repo
         self.mangle = mangle
+        self.hash_mangle = hash_mangle
         self.calls: list[list[str]] = []
 
     def __call__(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        import hashlib
+
         self.calls.append(cmd)
-        assert cmd[-3:] == ["config", "--format", "json"], cmd
         files = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-f"]
-        if files == ["docker-compose.yml", "docker-compose.prod.yml"]:
+        repo = files == ["docker-compose.yml", "docker-compose.prod.yml"]
+        if repo:
             assert cmd[cmd.index("--env-file") + 1] == ".env"
-            return subprocess.CompletedProcess(cmd, 0, json.dumps(self.repo), "")
-        data = json.loads(Path(files[0]).read_text("utf-8"))
-        if self.mangle:
-            data = self.mangle(data)
+            data = self.repo
+        else:
+            data = json.loads(Path(files[0]).read_text("utf-8"))
+            if self.mangle:
+                data = self.mangle(data)
+        if cmd[-3:] == ["config", "--hash", "*"]:
+            hashes = {
+                s: hashlib.sha256(json.dumps(v, sort_keys=True).encode()).hexdigest()
+                for s, v in data["services"].items()
+            }
+            if self.hash_mangle and not repo:
+                hashes = self.hash_mangle(hashes)
+            return subprocess.CompletedProcess(cmd, 0, "".join(f"{s} {h}\n" for s, h in hashes.items()), "")
+        assert cmd[-3:] == ["config", "--format", "json"], cmd
         return subprocess.CompletedProcess(cmd, 0, json.dumps(data), "")
 
 
@@ -300,6 +318,43 @@ def test_freeze_refuses_a_config_that_does_not_round_trip(tmp_path: Path) -> Non
         guard.freeze(tmp_path / "paper.json", [], ComposeConfig(_cfg(), interpolate_again))
 
 
+def test_freeze_compares_composes_own_hash_per_service(tmp_path: Path) -> None:
+    runner = ComposeConfig(_cfg())
+    guard.freeze(tmp_path / "a.json", ["hermes"], runner)
+    hashes = [c for c in runner.calls if c[-3:] == ["config", "--hash", "*"]]
+    assert len(hashes) == 2
+    assert hashes[0][hashes[0].index("--env-file") + 1] == ".env" and "--profile" in hashes[0]
+    assert hashes[1][hashes[1].index("-f") + 1] == str(tmp_path / "a.json") and "--profile" in hashes[1]
+
+
+@pytest.mark.parametrize(
+    ("mangle", "why"),
+    [
+        (lambda h: {**h, "jobs": "0" * 64}, "hashes differently for: jobs"),
+        (lambda h: {k: v for k, v in h.items() if k != "web"}, "exactly the frozen services"),
+        (lambda h: {**h, "ghost": "1" * 64}, "exactly the frozen services"),
+    ],
+)
+def test_freeze_refuses_a_hash_mismatch(tmp_path: Path, mangle, why: str) -> None:
+    with pytest.raises(guard.GuardError, match=why):
+        guard.freeze(tmp_path / "a.json", [], ComposeConfig(_cfg(), hash_mangle=mangle))
+
+
+@pytest.mark.parametrize("out", ["jobs\n", "jobs a b\n", "jobs a\njobs a\n"])
+def test_hash_output_must_be_service_hash_lines(out: str) -> None:
+    def runner(cmd, timeout):
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    with pytest.raises(guard.GuardError):
+        guard.config_hashes(["docker", "compose"], runner)
+
+    def failing(cmd, timeout):
+        return subprocess.CompletedProcess(cmd, 1, "jobs a\n", "")
+
+    with pytest.raises(guard.GuardError, match="--hash failed"):
+        guard.config_hashes(["docker", "compose"], failing)
+
+
 def test_freeze_never_overwrites(tmp_path: Path) -> None:
     out = tmp_path / "paper.json"
     out.write_text("{}", encoding="utf-8")
@@ -313,7 +368,7 @@ def test_guard_reads_the_frozen_file_not_a_later_edit(tmp_path: Path) -> None:
     guard.freeze(out, [], runner)
     runner.repo = _cfg({"JARVISE_LIVE_TRADING": "true"})  # owner edit after the freeze
     assert guard.refused_flags(guard.load_frozen(out), _base()) == []
-    assert len(runner.calls) == 2
+    assert len(runner.calls) == 4  # config, round-trip, two hashes: nothing after the freeze
 
 
 def test_paper_services_from_the_real_config() -> None:
