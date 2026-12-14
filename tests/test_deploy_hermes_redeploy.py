@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "infra" / "deploy"))
 
 import compose_guard  # noqa: E402
 import deploy_window  # noqa: E402
+import gateway_config as gc  # noqa: E402
 import hermes_deploy as hd  # noqa: E402
 
 HELPER = ROOT / "infra" / "deploy" / "hermes-redeploy.sh"
@@ -240,15 +241,18 @@ def _plan(tmp_path: Path, targets: list[str], publish: bool = False, cfg: dict |
         "mono_start": 0.0,
     }
     (run / "plan.json").write_text(json.dumps(plan), "utf-8")
-    if publish:
-        (run / "gateway-config.yaml").write_text("model:\n  default: new\n", "utf-8")
+    (run / "gateway-config.yaml").write_text("model:\n  default: new\n", "utf-8")
+    if not publish:  # the live file was kept and checked: the run holds its exact bytes
+        live = tmp_path / "data" / "hermes" / "gateway" / "config.yaml"
+        live.parent.mkdir(parents=True, exist_ok=True)
+        live.write_text("model:\n  default: new\n", "utf-8")
     return run
 
 
 ALL = ["hermes-firecrawl-proxy", "jarvise-context-mcp", "hermes", "hermes-dashboard-proxy"]
 
 
-def _apply(tmp_path: Path, host: Host, run: Path, admit=None) -> tuple[int, list[str]]:
+def _apply(tmp_path: Path, host: Host, run: Path, admit=None, check=None) -> tuple[int, list[str]]:
     logs: list[str] = []
     a = hd.Apply(
         run,
@@ -260,6 +264,8 @@ def _apply(tmp_path: Path, host: Host, run: Path, admit=None) -> tuple[int, list
         admit=admit or (lambda need, deadline: host.t + need),
         log=logs.append,
         poll=2.0,
+        gateway=gc.GatewayConfig(tmp_path, bak_root=tmp_path / "bak"),
+        check_runner=check,
     )
     return hd.apply(a), logs
 
@@ -403,6 +409,83 @@ def test_failure_after_hermes_settled_keeps_the_new_config(tmp_path: Path) -> No
     rc, _ = _apply(tmp_path, host, _plan(tmp_path, ALL, publish=True))
     assert rc == 1
     assert live.read_text("utf-8") == "model:\n  default: new\n"
+
+
+def test_kept_config_changed_after_the_check_is_checked_again_before_the_up(tmp_path: Path) -> None:
+    run = _plan(tmp_path, ALL)
+    live = tmp_path / "data" / "hermes" / "gateway" / "config.yaml"
+    live.write_text("model:\n  default: edited\n", "utf-8")  # an edit after prepare's check
+    host = Host(ALL)
+    seen: list[bytes] = []
+
+    def refuse(cmd, env):
+        seen.append(Path(cmd[-1]).read_bytes())
+        return subprocess.CompletedProcess(cmd, 1, "", "")
+
+    rc, logs = _apply(tmp_path, host, run, check=refuse)
+    assert rc == 1
+    assert seen == [b"model:\n  default: edited\n"]
+    assert "hermes" not in _ups(host)
+    assert live.read_text("utf-8") == "model:\n  default: edited\n"  # nothing published
+
+    host2 = Host(ALL)
+    run2 = tmp_path / "again"
+    run2.mkdir()
+    run2 = _plan(run2, ALL)
+    live2 = run2.parent / "data" / "hermes" / "gateway" / "config.yaml"
+    live2.write_text("model:\n  default: edited\n", "utf-8")
+    rc, logs = _apply(
+        run2.parent, host2, run2, check=lambda cmd, env: subprocess.CompletedProcess(cmd, 0, "", "")
+    )
+    assert rc == 0, logs
+    assert live2.read_text("utf-8") == "model:\n  default: edited\n"
+    assert any("changed after its check" in m for m in logs)
+
+
+def test_kept_config_that_disappeared_is_refused_before_the_up(tmp_path: Path) -> None:
+    run = _plan(tmp_path, ALL)
+    (tmp_path / "data" / "hermes" / "gateway" / "config.yaml").unlink()
+    host = Host(ALL)
+    rc, logs = _apply(tmp_path, host, run)
+    assert rc == 1 and "hermes" not in _ups(host)
+    assert not (tmp_path / "data" / "hermes" / "gateway" / "config.yaml").exists()
+
+
+def test_os_error_after_the_rename_restores_and_is_red(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gate repro MED-5: an OSError after os.replace must not escape apply() unrestored."""
+    live = tmp_path / "data" / "hermes" / "gateway" / "config.yaml"
+    live.parent.mkdir(parents=True)
+    live.write_bytes(b"model:\n  default: old\n")
+    real = gc.os.fsync
+    failed: list[int] = []
+
+    def fsync(fd: int) -> None:
+        if os.path.isdir(f"/proc/self/fd/{fd}") and not failed:  # the first directory fsync, after the rename
+            failed.append(fd)
+            raise OSError(5, "EIO")
+        real(fd)
+
+    monkeypatch.setattr(gc.os, "fsync", fsync)
+    host = Host(ALL)
+    rc, logs = _apply(tmp_path, host, _plan(tmp_path, ALL, publish=True))
+    assert rc == 1
+    assert "hermes" not in _ups(host)
+    assert live.read_bytes() == b"model:\n  default: old\n"
+    assert any("restored the previous" in m for m in logs)
+
+
+def test_symlinked_config_at_publish_time_is_red_and_writes_nothing(tmp_path: Path) -> None:
+    victim = tmp_path / "victim.env"
+    victim.write_bytes(b"SECRET\n")
+    live = tmp_path / "data" / "hermes" / "gateway" / "config.yaml"
+    live.parent.mkdir(parents=True)
+    live.symlink_to(victim)
+    host = Host(ALL)
+    rc, logs = _apply(tmp_path, host, _plan(tmp_path, ALL, publish=True))
+    assert rc == 1 and "hermes" not in _ups(host)
+    assert victim.read_bytes() == b"SECRET\n" and live.is_symlink()
 
 
 @pytest.mark.parametrize("what", ["restart", "replaced", "unhealthy", "gone"])

@@ -30,12 +30,16 @@ decided and checked before anything is built or moved.
   is checked with hermes_config_toolsets.py --check under the container's own
   HERMES_CONTEXT_MCP (exactly "1" validates; any other value skips validation,
   as in the container). A refusal stops the run before the build.
-Publish: only inside the admitted span, just before hermes is recreated, the
-staged file replaces the live one atomically (same-directory temp file,
-fsync, rename), after a .bak-<UTC> copy for manual rollback. restore() puts
-back the exact prior bytes and mode, or removes the file when there was none,
-when the hermes up or its settle fails. This is the only writer of the live
-gateway config during a deploy.
+Check and publish act on one object (gateway_config.GatewayConfig): the
+candidate's bytes are copied into the private run directory and checked
+there. Just before hermes is recreated (inside the admitted span, after the
+guard) exactly those checked bytes are published; when the live file was kept
+and has changed since the check, its current bytes are checked again first and
+a refusal stops before the up. Every read and write is no-follow through a
+directory fd; the backup goes to a root-only directory outside the gateway
+tree. restore() puts back the exact prior bytes and mode, or removes the file
+when there was none, when the publish, the hermes up or its settle fails. This
+is the only writer of the live gateway config during a deploy.
 """
 
 from __future__ import annotations
@@ -44,7 +48,6 @@ import argparse
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -68,9 +71,9 @@ from deploy_containers import (  # noqa: E402
     settle,
     verify_same,
 )
+from gateway_config import GatewayConfig  # noqa: E402
 
 ROOT = HERE.parents[1]
-GATEWAY_CONFIG = Path("data/hermes/gateway/config.yaml")
 TEMPLATE = Path("config/hermes/config.yaml.template")
 RENDER_MODES = ("missing", "force", "off")
 
@@ -100,26 +103,55 @@ def _child_env(extra: dict[str, str]) -> dict[str, str]:
     return env
 
 
+def _default_run(cmd: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
+
+
+def write_private(path: Path, data: bytes) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+
+
+def check_file(config: dict, path: Path, *, root: Path = ROOT, runner=None) -> None:
+    """hermes_config_toolsets.py --check on PATH under the container's own HERMES_CONTEXT_MCP."""
+    if not path.read_bytes().strip():
+        raise DeployError("hermes not recreated: config.yaml is blank")
+    check = [
+        sys.executable,
+        str(root / "infra/docker/hermes_config_toolsets.py"),
+        "--check",
+        "--template",
+        str(root / TEMPLATE),
+        str(path),
+    ]
+    env = hermes_env(config)
+    done = (runner or _default_run)(
+        check, _child_env({"HERMES_CONTEXT_MCP": env.get("HERMES_CONTEXT_MCP", "")})
+    )
+    if done.returncode != 0:
+        raise DeployError(
+            "hermes not recreated: hermes_config_toolsets.py refused config.yaml (render it with DEPLOY_HERMES_RENDER_CONFIG=force)"
+        )
+
+
 def render_check(
     config: dict,
     *,
     mode: str,
-    live: Path,
+    gateway: GatewayConfig,
     staged: Path,
     root: Path = ROOT,
     renderer: list[str] | None = None,
     runner=None,
-) -> Path | None:
-    """Return the staged file to publish (None: keep the live file). Raises DeployError to refuse."""
+) -> bool:
+    """Leave the checked candidate in STAGED; True when it is a render, False when it is the live file."""
     if mode not in RENDER_MODES:
         raise DeployError("DEPLOY_HERMES_RENDER_CONFIG must be missing, force or off")
-    run = runner or (
-        lambda cmd, env: subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
-    )
+    run = runner or _default_run
     env = hermes_env(config)
-    if live.is_symlink():
-        raise DeployError("hermes not recreated: data/hermes/gateway/config.yaml is a symlink")
-    render = mode == "force" or (mode == "missing" and not os.path.lexists(live))
+    live = gateway.read()  # no-follow; a symlink or a non-regular file is refused
+    render = mode == "force" or (mode == "missing" and live is None)
     if render:
         cmd = renderer or [sys.executable, str(root / "infra/deploy/render_hermes_config.py")]
         cmd = [*cmd, "--template", str(root / TEMPLATE), "--output", str(staged), "--env-file", os.devnull]
@@ -132,90 +164,18 @@ def render_check(
                 }
             ),
         )
-        if done.returncode != 0 or not staged.is_file():
+        if done.returncode != 0 or staged.is_symlink() or not staged.is_file():
             raise DeployError(
                 "hermes not recreated: rendering config.yaml from the effective hermes config failed"
             )
-        candidate = staged
     else:
-        if not os.path.lexists(live):
+        if live is None:
             raise DeployError(
                 "hermes not recreated: data/hermes/gateway/config.yaml is missing (DEPLOY_HERMES_RENDER_CONFIG=off)"
             )
-        if not live.is_file():
-            raise DeployError("hermes not recreated: data/hermes/gateway/config.yaml is not a regular file")
-        candidate = live
-    if not candidate.read_bytes().strip():
-        raise DeployError("hermes not recreated: config.yaml is blank")
-    check = [
-        sys.executable,
-        str(root / "infra/docker/hermes_config_toolsets.py"),
-        "--check",
-        "--template",
-        str(root / TEMPLATE),
-        str(candidate),
-    ]
-    done = run(check, _child_env({"HERMES_CONTEXT_MCP": env.get("HERMES_CONTEXT_MCP", "")}))
-    if done.returncode != 0:
-        raise DeployError(
-            "hermes not recreated: hermes_config_toolsets.py refused config.yaml (render it with DEPLOY_HERMES_RENDER_CONFIG=force)"
-        )
-    return staged if render else None
-
-
-@dataclass(frozen=True)
-class Prior:
-    existed: bool
-    saved: Path | None
-    mode: int = 0o600
-    uid: int = -1
-    gid: int = -1
-
-
-def _atomic_write(target: Path, data: bytes, mode: int, uid: int, gid: int) -> None:
-    tmp = target.parent / f".{target.name}.new.{os.getpid()}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp, mode)
-        if os.geteuid() == 0 and uid >= 0:
-            os.chown(tmp, uid, gid)
-        os.replace(tmp, target)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-    dfd = os.open(target.parent, os.O_RDONLY)
-    try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
-
-
-def publish(staged: Path, live: Path, run_dir: Path, owner: tuple[int, int]) -> Prior:
-    if live.is_symlink():
-        raise DeployError("data/hermes/gateway/config.yaml is a symlink")
-    live.parent.mkdir(parents=True, exist_ok=True)
-    prior = Prior(False, None)
-    if os.path.lexists(live):
-        st = os.lstat(live)
-        saved = run_dir / "prior-config.yaml"
-        saved.write_bytes(live.read_bytes())
-        saved.chmod(0o600)
-        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-        shutil.copy2(live, live.with_name(f"{live.name}.bak-{stamp}"))
-        prior = Prior(True, saved, st.st_mode & 0o7777, st.st_uid, st.st_gid)
-    _atomic_write(live, staged.read_bytes(), 0o600, *owner)
-    return prior
-
-
-def restore(prior: Prior, live: Path) -> None:
-    if prior.existed and prior.saved is not None:
-        _atomic_write(live, prior.saved.read_bytes(), prior.mode, prior.uid, prior.gid)
-    else:
-        live.unlink(missing_ok=True)
+        write_private(staged, live.data)
+    check_file(config, staged, root=root, runner=run)
+    return render
 
 
 # --- targets, need, and the recreate+settle loop ------------------------------
@@ -309,10 +269,10 @@ def prepare(
                 f"{r.service}: container was created from a compose file outside this checkout;"
                 " owner cutover required (docs/ops/hermes-stage-a.md)"
             )
-    staged = render_check(
+    render = render_check(
         config,
         mode=render_mode,
-        live=repo / GATEWAY_CONFIG,
+        gateway=GatewayConfig(repo),
         staged=run_dir / "gateway-config.yaml",
         renderer=renderer,
         runner=render_runner,
@@ -320,7 +280,7 @@ def prepare(
     services = config["services"]
     plan = {
         "targets": plan_targets,
-        "publish": staged is not None,
+        "publish": render,
         "images": {s: compose_guard.service_image(config, s) for s in plan_targets},
         "build": [s for s in plan_targets if services[s].get("build")],
         "mono_start": time.monotonic(),
@@ -350,6 +310,8 @@ class Apply:
     admit: Callable[[int, float], float] | None = None  # (need, deadline) -> span end
     log: Callable[[str], None] = lambda m: print(m, file=sys.stderr, flush=True)
     poll: float = 3.0
+    gateway: GatewayConfig | None = None
+    check_runner: Callable | None = None
 
     def cap(self, end: float, want: float) -> float:
         left = end - RESERVE_S - self.mono()
@@ -358,14 +320,31 @@ class Apply:
         return min(want, left)
 
 
+def gateway_bytes(a: Apply, config: dict, plan: dict, gateway: GatewayConfig) -> bytes:
+    """The bytes to publish, checked: the render, or the live file (checked again if it changed)."""
+    checked = (a.run_dir / "gateway-config.yaml").read_bytes()
+    if plan["publish"]:
+        return checked
+    cur = gateway.read()
+    if cur is None:
+        raise DeployError("hermes not recreated: data/hermes/gateway/config.yaml disappeared after its check")
+    if cur.data == checked:
+        return checked
+    recheck = a.run_dir / "gateway-recheck.yaml"
+    recheck.unlink(missing_ok=True)
+    write_private(recheck, cur.data)
+    check_file(config, recheck, runner=a.check_runner)
+    a.log("::notice::data/hermes/gateway/config.yaml changed after its check; the new bytes passed --check")
+    return cur.data
+
+
 def apply(a: Apply) -> int:
     plan = json.loads((a.run_dir / "plan.json").read_text(encoding="utf-8"))
     frozen = a.run_dir / "hermes.json"
     config = compose_guard.load_frozen(frozen)
     compose = compose_guard.frozen_args(frozen, ["hermes"], str(a.repo))
-    live = a.repo / GATEWAY_CONFIG
+    gateway = a.gateway or GatewayConfig(a.repo)
     deadline = float(plan["mono_start"]) + a.budget_s
-    prior: Prior | None = None
     try:
         built = {s: image_id(a.runner, plan["images"][s]) for s in plan["targets"]}
         need = need_s(config, plan["targets"], a.settle_s)
@@ -388,8 +367,8 @@ def apply(a: Apply) -> int:
             if refused:
                 raise GuardError(f"live trading flags are not allowed for this deploy: {' '.join(refused)}")
             before = frozenset(o.id for o in observe(a.runner, svc))
-            if svc == "hermes" and plan["publish"]:
-                prior = publish(a.run_dir / "gateway-config.yaml", live, a.run_dir, hermes_owner(config))
+            if svc == "hermes":
+                gateway.publish(gateway_bytes(a, config, plan, gateway), hermes_owner(config))
             up = [*compose, "up", "-d", "--no-deps", "--force-recreate", "--no-build", svc]
             done = a.runner(up, a.cap(end, grace_s(config, svc) + UP_EXTRA_S))
             if done.returncode != 0:
@@ -408,11 +387,17 @@ def apply(a: Apply) -> int:
                 sleep=a.sleep,
                 poll=a.poll,
             )
-    except (DeployError, GuardError) as exc:
-        a.log(f"::error::{exc}")
-        if prior is not None and current == "hermes":  # its up or settle failed
-            restore(prior, live)
-            a.log("::warning::restored the previous data/hermes/gateway/config.yaml")
+    except (DeployError, GuardError, OSError) as exc:
+        a.log(f"::error::{exc if not isinstance(exc, OSError) else f'gateway config: {type(exc).__name__}'}")
+        if current == "hermes":  # its publish, up or settle failed
+            try:
+                if gateway.restore():
+                    a.log("::warning::restored the previous data/hermes/gateway/config.yaml")
+            except (DeployError, OSError) as err:
+                where = gateway.backup_path or "no backup (there was no prior file)"
+                a.log(
+                    f"::error::could not restore data/hermes/gateway/config.yaml ({type(err).__name__}); copy back {where} by hand"
+                )
         return 2 if isinstance(exc, GuardError) else 1
     # Whole-run check: a target that settled early must still be the same healthy
     # container after the last one settled (a later recreate can knock out a dependant).
