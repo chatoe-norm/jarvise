@@ -443,6 +443,19 @@ def _overrun_text(cost: float, reserved: float) -> str:
     return f"LLM cost overrun: run cost {cost:.6f} USD exceeds reservation {reserved:.6f} USD."
 
 
+def _breach_text(body: Mapping[str, Any], cost: float, reserved: float) -> str | None:
+    """F9: the owner alert for a per-run cap breach on every settle path.
+
+    The dollar overrun wins. A run hermes-ingest marked cost_cap (tokens past
+    the signed cap) alerts even when it stayed under the reservation.
+    """
+    if cost_overrun(cost, reserved):
+        return _overrun_text(cost, reserved)
+    if body.get("error") == "cost_cap":
+        return _token_cap_text(run_tokens(body.get("usage")), cost, reserved)
+    return None
+
+
 def _mark_delivery(
     conn: sqlite3.Connection,
     signal_id: str,
@@ -729,8 +742,7 @@ def finish_review(
                 "cross_check": False,
                 "cost_usd": round(float(row["cost_usd"]) + cost, 6),
             }
-            if cost_overrun(cost, reserved):
-                overrun_text = _overrun_text(cost, reserved)
+            overrun_text = _breach_text(body, cost, reserved)
         elif str(row["status"]) != "claimed" and (late := _reconcile_late(conn, row, body, primary, settings)):
             result, overrun_text = late
         elif str(row["status"]) != "claimed":
@@ -751,6 +763,7 @@ def finish_review(
                 reserved = max(float(row["reserved_usd"]), 0.0)
                 cost, _basis = settle_cost(body, reserved, _attempt_model(row, primary), settings)
                 _keep_reservation(conn, signal_id, now_ms, round(max(cost, reserved), 6), provisional=False)
+                overrun_text = _breach_text(body, cost, reserved)
                 result = {
                     "ok": True,
                     "verdict": "cannot_assess",
