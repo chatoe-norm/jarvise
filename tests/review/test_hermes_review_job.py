@@ -189,7 +189,7 @@ def test_b6_timeout_error_and_invalid_json(db: Any) -> None:
     assert errored is not None
     finish_review(
         db,
-        signed(finish_body(errored, errored["bundle"], error="error")),
+        signed(finish_body(errored, errored["bundle"], error="incomplete_run", extra={"terminal": True})),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink_error,
@@ -239,7 +239,7 @@ def test_d3_one_fallback_then_stop(db: Any) -> None:
     bundle = prepared["bundle"]
     first = finish_review(
         db,
-        signed(finish_body(prepared, bundle, error="timeout")),
+        signed(finish_body(prepared, bundle, error="incomplete_run", extra={"terminal": True})),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink,
@@ -273,7 +273,7 @@ def test_d3_one_fallback_then_stop(db: Any) -> None:
     assert other is not None
     finish_review(
         db,
-        signed(finish_body(other, other["bundle"], error="hermes_down")),
+        signed(finish_body(other, other["bundle"], error="incomplete_run", extra={"terminal": True})),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink_fail,
@@ -467,7 +467,7 @@ def test_f6_primary_retry_is_once_and_the_second_primary_is_refused(db: Any) -> 
     prepared = _prepare(db, "p1", CARDS["P1"], sink)
     assert prepared is not None
     settings = enabled_settings()
-    body = finish_body(prepared, prepared["bundle"], error="timeout")
+    body = finish_body(prepared, prepared["bundle"], error="incomplete_run", extra={"terminal": True})
     first = finish_review(db, signed(body), now_ms=NOW_MS + 1, settings=settings, send=sink)
     assert first["retry_with"] == FALLBACK
     second = finish_review(db, signed(body), now_ms=NOW_MS + 2, settings=settings, send=sink)

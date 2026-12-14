@@ -671,6 +671,7 @@ def finish_review(
                     primary_model=primary,
                     fallback_model=fallback_model,
                     retry_count=int(row["retry_count"]),
+                    terminal=body.get("terminal") is True,
                 )
                 if decision["action"] == "retry":
                     result = _arm_fallback(

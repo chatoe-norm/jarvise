@@ -92,6 +92,7 @@ def test_b6_invalid_timeout_and_error_end_as_cannot_assess() -> None:
         primary_model=PRIMARY,
         fallback_model=FALLBACK,
         retry_count=0,
+        terminal=True,
     )
     assert invalid["action"] == "retry"
     assert invalid["retry_with"] == FALLBACK

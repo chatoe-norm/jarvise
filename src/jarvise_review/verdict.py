@@ -11,7 +11,13 @@ from jarvise_review.bundle import number_keys
 from jarvise_review.message import format_owner_message
 
 _VERDICTS = frozenset({"pass", "reject", "cannot_assess"})
-_TRANSPORT = frozenset({"timeout", "error", "hermes_down"})
+# N1/N3: errors after which a fallback may run. Each means Hermes reported
+# the primary run finished (failed, cut short, or the wrong model answered),
+# so nothing of it is still running. Config, ticket, store, busy, transport,
+# cost_cap and unknown_run errors are terminal for the card: either no run
+# started, the next run would fail the same way, or the primary may still
+# be running and billing.
+RETRYABLE_ERRORS = frozenset({"incomplete_run", "provider_mismatch", "model_mismatch", "output_too_large"})
 
 
 def _number(value: object) -> bool:
@@ -77,8 +83,14 @@ def decide_output(
     primary_model: str,
     fallback_model: str,
     retry_count: int,
+    terminal: bool = False,
 ) -> dict[str, Any]:
-    """Choose retry, refuse, or a terminal verdict. Does not send or write."""
+    """Choose retry, refuse, or a terminal verdict. Does not send or write.
+
+    The primary is retried on the fallback model only when hermes-ingest
+    reported the run ``terminal`` and the error is retryable, or there was no
+    error and the output did not parse.
+    """
     transport = isinstance(error, str) and error != ""
     parsed = None if transport else parse_model_verdict(raw)
     model_text = model if isinstance(model, str) else ""
@@ -88,19 +100,21 @@ def decide_output(
         return {"action": "refuse", "reason": "fallback_not_armed"}
     if not fallback and retry_count >= 1:
         return {"action": "refuse", "reason": "no_third_try"}
-    # A transport failure or unreadable output retries once on the primary run.
-    # A readable output from any other model is cannot_assess and is not retried.
+    # A finished primary with a retryable error or unreadable output retries
+    # once. A readable output from any other model is cannot_assess and is
+    # not retried.
     if transport or parsed is None:
-        if not fallback:
+        retry_ok = terminal and (not transport or error in RETRYABLE_ERRORS)
+        if not fallback and retry_ok:
             return {"action": "retry", "retry_with": fallback_model}
         text = None
         if not transport:
-            text = format_owner_message(bundle, "cannot_assess", fallback_used=True, cross_check=False)
+            text = format_owner_message(bundle, "cannot_assess", fallback_used=fallback, cross_check=False)
         return {
             "action": "terminal",
             "verdict": "cannot_assess",
             "cross_check": False,
-            "fallback_used": True,
+            "fallback_used": fallback,
             "send": text is not None,
             "text": text,
             "settle": not transport,

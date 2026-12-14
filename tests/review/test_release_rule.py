@@ -112,7 +112,8 @@ def test_n1_unsure_fallback_release_spends_both_attempts(db: Any) -> None:
             {
                 "signal_id": "p1",
                 "claim_id": prepared["claim_id"],
-                "error": "timeout",
+                "error": "incomplete_run",
+                "terminal": True,
                 "usage": {"cost_usd": 0.3},
                 "fallback": False,
             }

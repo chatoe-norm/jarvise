@@ -155,3 +155,81 @@ def test_jobs_books_a_failed_runs_real_cost_and_alerts(db: Any) -> None:
     assert row["status"] == "finished"
     assert row["cost_usd"] == 1.75
     assert any(text.startswith("LLM cost overrun") for text in sink.texts)
+
+
+NOT_RETRYABLE = (
+    "ticket_store",
+    "ticket_key",
+    "model",
+    "disabled",
+    "profile_or_key",
+    "token_reuse",
+    "unknown_run",
+    "transport",
+    "auth_error",
+    "provider_error",
+    "malformed_response",
+    "timeout",
+)
+
+
+@pytest.mark.parametrize("error", NOT_RETRYABLE)
+def test_no_fallback_for_an_error_that_is_not_retryable(db: Any, error: str) -> None:
+    sink = Sink()
+    insert_signal(db, "p1", sent_at_ms=NOW_MS)
+    settings = enabled_settings()
+    prepared = prepare_review(db, now_ms=NOW_MS, settings=settings, cards={"p1": CARDS["P1"]}, send=sink)
+    assert prepared is not None
+    # Even a reply that claims terminal does not make these retryable.
+    result = finish_review(
+        db,
+        signed(
+            finish_body(prepared, prepared["bundle"], error=error, cost_usd=None, extra={"terminal": True})
+        ),
+        now_ms=NOW_MS + 1,
+        settings=settings,
+        send=sink,
+    )
+    assert result["retry_with"] is None
+    row = db.execute("SELECT * FROM hermes_review WHERE signal_id = 'p1'").fetchone()
+    assert row["status"] == "finished"
+    assert row["retry_count"] == 0
+    # One reservation, spent. Not two.
+    assert row["cost_usd"] == 1.0
+    assert sink.reviews == []
+
+
+def test_no_fallback_for_a_retryable_error_hermes_did_not_report_finished(db: Any) -> None:
+    sink = Sink()
+    insert_signal(db, "p1", sent_at_ms=NOW_MS)
+    settings = enabled_settings()
+    prepared = prepare_review(db, now_ms=NOW_MS, settings=settings, cards={"p1": CARDS["P1"]}, send=sink)
+    assert prepared is not None
+    result = finish_review(
+        db,
+        signed(finish_body(prepared, prepared["bundle"], error="incomplete_run", cost_usd=None)),
+        now_ms=NOW_MS + 1,
+        settings=settings,
+        send=sink,
+    )
+    assert result["retry_with"] is None
+    assert db.execute("SELECT retry_count FROM hermes_review").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(
+    "error", ["incomplete_run", "provider_mismatch", "model_mismatch", "output_too_large"]
+)
+def test_a_finished_primary_with_a_retryable_error_arms_one_fallback(db: Any, error: str) -> None:
+    sink = Sink()
+    insert_signal(db, "p1", sent_at_ms=NOW_MS)
+    settings = enabled_settings()
+    prepared = prepare_review(db, now_ms=NOW_MS, settings=settings, cards={"p1": CARDS["P1"]}, send=sink)
+    assert prepared is not None
+    result = finish_review(
+        db,
+        signed(finish_body(prepared, prepared["bundle"], error=error, extra={"terminal": True})),
+        now_ms=NOW_MS + 1,
+        settings=settings,
+        send=sink,
+    )
+    assert result["retry_with"] == "gpt-6.1-sol"

@@ -299,7 +299,14 @@ def test_fallback_attempt_starts_at_the_last_key_reading(db: sqlite3.Connection)
     assert prepared is not None
     first = finish_review(
         db,
-        signed(finish_body(prepared, prepared["bundle"], error="timeout", extra={"usage": TOKENS})),
+        signed(
+            finish_body(
+                prepared,
+                prepared["bundle"],
+                error="incomplete_run",
+                extra={"usage": TOKENS, "terminal": True},
+            )
+        ),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink,
@@ -337,7 +344,14 @@ def test_fallback_after_a_failed_read_has_no_start_and_books_the_reservation(db:
     assert prepared is not None
     finish_review(
         db,
-        signed(finish_body(prepared, prepared["bundle"], error="timeout", extra={"usage": TOKENS})),
+        signed(
+            finish_body(
+                prepared,
+                prepared["bundle"],
+                error="incomplete_run",
+                extra={"usage": TOKENS, "terminal": True},
+            )
+        ),
         now_ms=NOW_MS + 1,
         settings=enabled_settings(),
         send=sink,

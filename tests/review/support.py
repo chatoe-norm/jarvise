@@ -162,6 +162,9 @@ def signed(body: Any) -> Any:
         return body
     attempt = "fallback" if body.get("fallback") is True else "primary"
     reply = {key: value for key, value in body.items() if key not in ("signal_id", "claim_id", "fallback")}
+    if not reply.get("error"):
+        # hermes-ingest marks every completed run terminal.
+        reply.setdefault("terminal", True)
     return {
         "signal_id": signal_id,
         "claim_id": claim_id,
