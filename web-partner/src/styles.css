@@ -280,6 +280,61 @@ button:disabled {
   margin-top: 4px;
 }
 
+.terms-scroll {
+  max-height: 50vh;
+  overflow: auto;
+  text-align: left;
+  border: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
+  border-radius: 12px;
+  padding: 12px 14px;
+  background: color-mix(in srgb, var(--surface) 70%, transparent);
+}
+
+.terms-doc {
+  font-size: 0.92rem;
+  line-height: 1.45;
+}
+
+.terms-heading {
+  font-weight: 700;
+  margin: 0 0 8px;
+}
+
+.terms-party {
+  margin: 0 0 12px;
+  color: var(--muted, #667);
+}
+
+.terms-section {
+  margin: 0 0 12px;
+}
+
+.terms-section-title {
+  font-size: 0.98rem;
+  font-weight: 700;
+  margin: 0 0 6px;
+}
+
+.terms-section ul {
+  margin: 0;
+  padding-left: 1.2em;
+}
+
+.terms-section li {
+  margin: 0 0 4px;
+}
+
+.privacy-details {
+  text-align: left;
+  margin: 4px 0 8px;
+  font-size: 0.92rem;
+}
+
+.privacy-details summary {
+  cursor: pointer;
+  margin-bottom: 6px;
+}
+
 .pre {
   white-space: pre-wrap;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;

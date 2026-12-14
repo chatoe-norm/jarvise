@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Link, Navigate, Route, Routes, useNavigate } from "react-router-dom";
+import { Link, Navigate, Route, Routes, useNavigate, useSearchParams } from "react-router-dom";
 import {
   deposit,
   fetchCard,
@@ -24,7 +24,7 @@ import {
 import { BANK_OPTIONS, buildKycFormText } from "./banks";
 import { MAX_DEPOSIT_THB_DEFAULT, canonicalThb } from "./depositAmount";
 import { LOCK_TOAST_FALLBACK, dockButtonState } from "./dockButtons";
-import { PRIVACY_BODY, TERMS_BODY } from "./legal";
+import { PRIVACY_BODY, buildTerms, type TermsDoc } from "./legal";
 import { cooldownRefreshDelay } from "./usernameCooldown";
 import { USERNAME_INVALID_CHARS_TH, usernameCharsetOk, usernameHint } from "./usernameRule";
 import {
@@ -232,16 +232,53 @@ function MobileTabletGate({ children }: { children: ReactNode }) {
   return <>{children}</>;
 }
 
+function signupErrorMessage(reason: string): string {
+  if (reason === "accept_required") return "กรุณาอ่านและยอมรับเงื่อนไขก่อนสมัคร";
+  if (reason === "stale_docs") return "เงื่อนไขมีการปรับปรุง กรุณาโหลดหน้าใหม่";
+  return reason;
+}
+
+function TermsView({ doc }: { doc: TermsDoc }) {
+  return (
+    <div className="terms-doc">
+      <p className="terms-heading">{doc.heading}</p>
+      <p className="terms-party">{doc.party}</p>
+      {doc.sections.map((section) => (
+        <section key={section.title} className="terms-section">
+          <h2 className="terms-section-title">{section.title}</h2>
+          <ul>
+            {section.items.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+        </section>
+      ))}
+    </div>
+  );
+}
+
 function AuthPage({ meta }: { meta: Meta | null }) {
   const nav = useNavigate();
-  const [phase, setPhase] = useState<"wait" | "outside" | "signup" | "ready">("wait");
+  const [searchParams] = useSearchParams();
+  const previewSignup = import.meta.env.DEV && searchParams.get("preview") === "signup";
+  const [phase, setPhase] = useState<"wait" | "outside" | "signup" | "ready">(
+    previewSignup ? "signup" : "wait",
+  );
   const [lineToken, setLineToken] = useState<string | null>(null);
   const [acceptTerms, setAcceptTerms] = useState(false);
   const [acceptPrivacy, setAcceptPrivacy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const terms = useMemo(() => buildTerms(meta), [meta]);
+  // Preview skips LIFF; real signup still needs a LINE token before submit.
+  const canSubmit =
+    acceptTerms && acceptPrivacy && !busy && (previewSignup || Boolean(lineToken));
 
   useEffect(() => {
+    if (previewSignup) {
+      setPhase("signup");
+      return;
+    }
     const liffId = meta?.liff_id;
     if (!liffId) {
       setPhase("outside");
@@ -286,7 +323,7 @@ function AuthPage({ meta }: { meta: Meta | null }) {
         const reason = err instanceof Error ? err.message : "error";
         if (reason === "not_registered") setPhase("signup");
         else {
-          setError(reason);
+          setError(signupErrorMessage(reason));
           setPhase("ready");
         }
       }
@@ -299,12 +336,13 @@ function AuthPage({ meta }: { meta: Meta | null }) {
     return () => {
       cancelled = true;
     };
-  }, [meta?.liff_id, nav]);
+  }, [meta?.liff_id, nav, previewSignup]);
 
   async function onSignup() {
+    if (previewSignup) return;
     if (!lineToken) return;
     if (!acceptTerms || !acceptPrivacy) {
-      setError("accept_required");
+      setError(signupErrorMessage("accept_required"));
       return;
     }
     setBusy(true);
@@ -319,7 +357,7 @@ function AuthPage({ meta }: { meta: Meta | null }) {
       });
       nav("/app");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "error");
+      setError(signupErrorMessage(err instanceof Error ? err.message : "error"));
     } finally {
       setBusy(false);
     }
@@ -351,15 +389,16 @@ function AuthPage({ meta }: { meta: Meta | null }) {
         ) : null}
         {phase === "signup" ? (
           <div className="stack">
+            <div className="terms-scroll" tabIndex={0}>
+              <TermsView doc={terms} />
+            </div>
             <label className="check">
               <input
                 type="checkbox"
                 checked={acceptTerms}
                 onChange={(e) => setAcceptTerms(e.target.checked)}
               />
-              <span>
-                ยอมรับ <Link to="/terms">ข้อตกลง</Link>
-              </span>
+              <span>ฉันได้อ่านและยอมรับเงื่อนไขการเป็นพาร์ทเนอร์ NormFintech ทั้งหมด</span>
             </label>
             <label className="check">
               <input
@@ -367,12 +406,19 @@ function AuthPage({ meta }: { meta: Meta | null }) {
                 checked={acceptPrivacy}
                 onChange={(e) => setAcceptPrivacy(e.target.checked)}
               />
-              <span>
-                รับทราบ <Link to="/privacy">ความเป็นส่วนตัว</Link>
-              </span>
+              <span>รับทราบประกาศความเป็นส่วนตัว</span>
             </label>
+            <details className="privacy-details">
+              <summary>อ่านประกาศความเป็นส่วนตัว</summary>
+              <div className="pre">{PRIVACY_BODY}</div>
+            </details>
             {error ? <p className="error">{error}</p> : null}
-            <button className="primary" type="button" disabled={busy} onClick={() => void onSignup()}>
+            <button
+              className="primary"
+              type="button"
+              disabled={!canSubmit}
+              onClick={() => void onSignup()}
+            >
               สมัคร
             </button>
           </div>
@@ -390,6 +436,19 @@ function DocPage({ title, body }: { title: string; body: string }) {
         <Link to="/">← กลับ</Link>
         <h1 style={{ marginTop: 12 }}>{title}</h1>
         <div className="pre">{body}</div>
+      </div>
+    </div>
+  );
+}
+
+function TermsPage({ meta }: { meta: Meta | null }) {
+  const doc = useMemo(() => buildTerms(meta), [meta]);
+  return (
+    <div className="shell">
+      <div className="card">
+        <Link to="/">← กลับ</Link>
+        <h1 style={{ marginTop: 12 }}>ข้อตกลงพาร์ทเนอร์</h1>
+        <TermsView doc={doc} />
       </div>
     </div>
   );
@@ -1282,7 +1341,7 @@ export function App() {
           </MobileTabletGate>
         }
       />
-      <Route path="/terms" element={<DocPage title="ข้อตกลงพาร์ทเนอร์" body={TERMS_BODY} />} />
+      <Route path="/terms" element={<TermsPage meta={meta} />} />
       <Route
         path="/privacy"
         element={<DocPage title="ประกาศความเป็นส่วนตัว" body={PRIVACY_BODY} />}

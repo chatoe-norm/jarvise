@@ -5,6 +5,12 @@ export type Meta = {
   terms_version: string;
   privacy_version: string;
   min_deposit_usdt: string;
+  /** Default profit-share fee as percent of profit above cost (bps/100). */
+  fee_default_pct: string;
+  min_withdraw_usdt: string;
+  min_convert_usdt: string;
+  close_min_days: number;
+  request_ttl_hours: number;
   /** Server current THB per 1 USDT (not a secret). */
   thb_per_usdt?: string;
   /** Pre-spread market/env rate. */
