@@ -133,6 +133,28 @@ set -euo pipefail
 export LC_ALL=C
 export GIT_TERMINAL_PROMPT=0
 
+# >>> deploy-lock
+# The same host lock as vps-deploy.sh. Nested under vps-deploy.sh the inherited
+# descriptor (JARVISE_DEPLOY_LOCK_FD, checked against the lock file's inode)
+# re-enters at once; run standalone it waits for the lock like any deploy.
+# JARVISE_DEPLOY_LOCK_FILE is test-only (vps-deploy.sh unsets it); do not set it
+# on the VPS.
+if [[ "${1:-}" != "--check-settings" ]]; then
+  deploy_lock_file="${JARVISE_DEPLOY_LOCK_FILE:-/var/lock/jarvise-deploy.lock}"
+  deploy_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if ! python3 "$deploy_dir/deploy_lock.py" check --file "$deploy_lock_file"; then
+    if [[ -n "${JARVISE_DEPLOY_LOCK_REEXEC:-}" ]]; then
+      echo "deploy refused: the deploy lock could not be confirmed" >&2
+      exit 2
+    fi
+    export JARVISE_DEPLOY_LOCK_REEXEC=1
+    exec python3 "$deploy_dir/deploy_lock.py" exec --file "$deploy_lock_file" --wait 600 -- \
+      bash "$deploy_dir/hermes-redeploy.sh" "$@"
+  fi
+  unset JARVISE_DEPLOY_LOCK_REEXEC
+fi
+# <<< deploy-lock
+
 max_digits=18
 
 usage() {

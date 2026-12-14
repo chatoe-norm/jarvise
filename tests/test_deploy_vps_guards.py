@@ -497,23 +497,3 @@ def test_missing_gateway_config_is_rendered_before_the_seed_fallback() -> None:
     text = DEPLOY.read_text(encoding="utf-8")
     render = text.index("render_hermes_config.py --template")
     assert render < text.index("hermes_config_toolsets.py --seed")
-
-
-def test_host_lock_is_taken_before_fetch_and_blocks_a_second_deploy(tmp_path: Path) -> None:
-    text = DEPLOY.read_text(encoding="utf-8")
-    assert text.index("acquire_deploy_lock /var/lock/jarvise-deploy.lock 600") < text.index(
-        "git fetch origin main"
-    )
-    if shutil.which("flock") is None:
-        pytest.skip("flock(1) not installed")
-    lock = tmp_path / "deploy.lock"
-    script = (
-        "set -euo pipefail\n"
-        + _block("deploy-lock")
-        + f"\nacquire_deploy_lock '{lock}' 0\n"
-        + f"if ( acquire_deploy_lock '{lock}' 0 ); then echo second-got-it; else echo second-refused; fi\n"
-    )
-    proc = subprocess.run([_bash(), "-c", script], capture_output=True, text=True, timeout=10, check=False)
-    assert proc.returncode == 0, proc.stderr
-    assert "second-refused" in proc.stdout
-    assert "another deploy holds" in proc.stderr

@@ -8,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -323,11 +324,13 @@ def _bash() -> str:
 
 
 def _env_base() -> dict[str, str]:
-    return {
+    env = {
         key: value
         for key, value in os.environ.items()
         if not key.startswith("GIT_") and not key.startswith("DEPLOY_")
     }
+    env["JARVISE_DEPLOY_LOCK_FILE"] = str(Path(tempfile.gettempdir()) / f"jarvise-test-{os.getpid()}.lock")
+    return env
 
 
 def _git(repo: Path, *args: str, when: int | None = None) -> str:

@@ -29,7 +29,7 @@ set -euo pipefail
 for _var in ${!DEPLOY_WINDOW_@}; do
   unset "$_var"
 done
-unset _var COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_PATH_SEPARATOR
+unset _var COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_PATH_SEPARATOR JARVISE_DEPLOY_LOCK_FILE
 # Profiles come only from explicit flags (an empty shell value also overrides
 # COMPOSE_PROFILES in .env).
 export COMPOSE_PROFILES=""
@@ -48,16 +48,24 @@ run_bounded() {
 # <<< bounded
 
 # >>> deploy-lock
-# acquire_deploy_lock FILE WAIT_S: hold an exclusive flock on fd 9 until exit.
-# GitHub concurrency only covers workflow jobs; this also covers manual runs.
-acquire_deploy_lock() {
-  local file="$1" wait_s="$2"
-  exec 9>>"$file" || return 1
-  if ! flock -w "$wait_s" 9; then
-    echo "deploy refused: another deploy holds $file" >&2
-    return 1
+# One host lock for every deploy (GitHub concurrency only covers workflow jobs;
+# this also covers manual runs and a standalone hermes-redeploy.sh). The script
+# re-executes itself under deploy_lock.py, which holds the flock and passes the
+# locked descriptor down in JARVISE_DEPLOY_LOCK_FD. 'check' accepts only a
+# descriptor on this very lock file (same inode) that holds the lock, so a
+# stray number in the environment cannot skip the wait.
+deploy_lock_file=/var/lock/jarvise-deploy.lock
+deploy_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if ! python3 "$deploy_dir/deploy_lock.py" check --file "$deploy_lock_file"; then
+  if [[ -n "${JARVISE_DEPLOY_LOCK_REEXEC:-}" ]]; then
+    echo "deploy refused: the deploy lock could not be confirmed" >&2
+    exit 2
   fi
-}
+  export JARVISE_DEPLOY_LOCK_REEXEC=1
+  exec python3 "$deploy_dir/deploy_lock.py" exec --file "$deploy_lock_file" --wait 600 -- \
+    bash "$deploy_dir/vps-deploy.sh" "$@"
+fi
+unset JARVISE_DEPLOY_LOCK_REEXEC
 # <<< deploy-lock
 
 # >>> live-flags
@@ -173,7 +181,6 @@ resolve_deploy_sha() {
 
 want_sha="${1:-}"
 cd /opt/jarvise
-acquire_deploy_lock /var/lock/jarvise-deploy.lock 600 || exit 2
 
 env_get() { awk -F= -v k="$1" '$1==k{sub(/^[^=]*=/,""); print; exit}' .env; }
 die() { echo "deploy refused: $*" >&2; exit 2; }
