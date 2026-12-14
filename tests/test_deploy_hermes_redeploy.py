@@ -157,8 +157,13 @@ class Host:
     def sleep(self, s: float) -> None:
         self.t += s
         for svc, mode in self.mode.items():
-            if mode == "restart" and svc in self.containers and self.t > self.restart_at.get(svc, 1e9):
+            if (
+                mode in ("restart", "restart-starting")
+                and svc in self.containers
+                and self.t > self.restart_at.get(svc, 1e9)
+            ):
                 self.containers[svc][0]["RestartCount"] = 1
+                self.containers[svc][0]["Health"] = "healthy"
 
     restart_at: dict[str, float] = {}
 
@@ -211,9 +216,11 @@ class Host:
             tag = FIXTURE["image_per_service"][svc]
             if mode != "reuse":
                 image = "sha256:wrong" if mode == "wrong-image" else self.built[tag]
-                health = None if mode == "no-health" else ("unhealthy" if mode == "unhealthy" else "healthy")
+                health = {"no-health": None, "unhealthy": "unhealthy", "restart-starting": "starting"}.get(
+                    mode, "healthy"
+                )
                 self.containers[svc] = [self._new(svc, image, health)]
-                if mode == "restart":
+                if mode in ("restart", "restart-starting"):
                     self.restart_at[svc] = self.t + 5
             if self.after_up:
                 self.after_up(self, svc)
@@ -289,13 +296,36 @@ def test_guard_refusal_mid_run_stops_before_the_next_up(tmp_path: Path) -> None:
     assert any("JARVISE_ASSIST_EXECUTE" in m for m in logs)
 
 
-@pytest.mark.parametrize("mode", ["reuse", "wrong-image", "no-health", "restart", "unhealthy", "up-fails"])
-def test_settle_failures_are_red(tmp_path: Path, mode: str) -> None:
+@pytest.mark.parametrize(
+    ("mode", "why"),
+    [
+        ("reuse", "not replaced"),
+        ("wrong-image", "not the built"),
+        ("no-health", "no healthcheck"),
+        ("restart", "restarted or was replaced after it settled"),
+        ("restart-starting", "restarted or was replaced while starting"),
+        ("unhealthy", "jarvise-context-mcp"),
+        ("up-fails", "recreate failed"),
+    ],
+)
+def test_settle_failures_are_red(tmp_path: Path, mode: str, why: str) -> None:
     host = Host(ALL)
+    # The old container already runs the built image (a cached identical build), so only
+    # the fresh-id rule can tell a no-op up from a recreate.
+    host.containers["jarvise-context-mcp"][0]["Image"] = host.built["jarvise-worker:local"]
     host.mode = {"jarvise-context-mcp": mode}
-    rc, _ = _apply(tmp_path, host, _plan(tmp_path, ALL))
+    rc, logs = _apply(tmp_path, host, _plan(tmp_path, ALL))
     assert rc == 1
     assert "hermes" not in _ups(host)
+    assert any(why in m for m in logs), logs
+
+
+def test_cap_keeps_the_recovery_reserve(tmp_path: Path) -> None:
+    a = hd.Apply(tmp_path, tmp_path, mono=lambda: 100.0)
+    assert a.cap(200.0, 1000.0) == 200.0 - hd.RESERVE_S - 100.0
+    assert a.cap(1000.0, 5.0) == 5.0
+    with pytest.raises(hd.DeployError, match="span is used up"):
+        a.cap(100.0 + hd.RESERVE_S, 5.0)
 
 
 def test_window_refusal_moves_nothing(tmp_path: Path) -> None:
