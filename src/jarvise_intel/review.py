@@ -178,7 +178,7 @@ def _review(
             return 200, _failed(exc, gateway, open_url, _accepted(accepted), int(ticket["max_tokens"]))
         except (TimeoutError, OSError):
             return 200, cannot_assess("transport", _accepted(accepted))
-        reply = _success(result, _session_costs(gateway, result.raw, open_url))
+        reply = _success(result, _session_costs(gateway, result.raw, open_url), requested)
         if _run_tokens(reply["usage"]) > int(ticket["max_tokens"]):
             return 200, _over_cap(reply)
         if isinstance(reply["raw"], str) and len(reply["raw"]) > MAX_OUTPUT_CHARS:
@@ -289,7 +289,12 @@ def _session_costs(gateway: GatewayConfig, raw: Any, open_url: Any) -> dict[str,
     return costs
 
 
-def _success(result: RunResult, costs: dict[str, float] | None = None) -> dict[str, Any]:
+def _success(
+    result: RunResult, costs: dict[str, float] | None = None, model: str | None = None
+) -> dict[str, Any]:
+    """``model`` is the ticket's model. run_research already proved the runtime
+    ran it (bare or provider-prefixed), so the reply names it the way jobs
+    prices and checks it."""
     usage = dict(result.usage) if isinstance(result.usage, dict) else {}
     for key, number in (costs or {}).items():
         held = _cost_number(usage.get(key))
@@ -299,7 +304,7 @@ def _success(result: RunResult, costs: dict[str, float] | None = None) -> dict[s
         "terminal": True,
         "raw": result.output,
         "run_id": result.run_id,
-        "model": str(result.runtime.get("model") or ""),
+        "model": model if model is not None else str(result.runtime.get("model") or ""),
         "usage": usage,
     }
 

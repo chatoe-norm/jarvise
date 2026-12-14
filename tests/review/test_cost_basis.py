@@ -187,3 +187,37 @@ def test_n4_ingest_session_read_that_breaks_mid_body_keeps_the_reply() -> None:
     assert code == 200
     assert body["ok"] is True
     assert body["usage"] == {"input_tokens": 2508, "output_tokens": 74, "total_tokens": 2582}
+
+
+def test_n4_a_provider_prefixed_runtime_model_keeps_the_token_estimate(db: Any) -> None:
+    sink = Sink()
+    insert_signal(db, "p1", sent_at_ms=NOW_MS)
+    settings = enabled_settings()
+    prepared = prepare_review(db, now_ms=NOW_MS, settings=settings, cards={"p1": CARDS["P1"]}, send=sink)
+    assert prepared is not None
+    finish_review(
+        db,
+        signed(
+            finish_body(
+                prepared,
+                prepared["bundle"],
+                model="openrouter/gpt-6.2-sol",
+                cost_usd=None,
+                extra={"usage": {"input_tokens": 50_000, "output_tokens": 0}},
+            )
+        ),
+        now_ms=NOW_MS + 1,
+        settings=settings,
+        send=sink,
+    )
+    # 50,000 x 2.5 per 1M. Not the 0.001 key-usage stub.
+    assert db.execute("SELECT cost_usd FROM hermes_review").fetchone()[0] == 0.125
+
+
+def test_n4_ingest_names_the_ticket_model_for_a_prefixed_runtime() -> None:
+    from tests.review.test_hermes_ingest_review import _opener, _review, _settings
+
+    code, body = _review(_settings(), {"bundle": {"a": 1}}, open_url=_opener("openrouter/gpt-6.2-sol", []))
+    assert code == 200
+    assert body["ok"] is True
+    assert body["model"] == PRIMARY

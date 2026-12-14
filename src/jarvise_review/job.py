@@ -713,8 +713,9 @@ def finish_review(
                     }
                 else:
                     reserved = float(row["reserved_usd"])
-                    model = str(decision.get("model") or primary)
-                    attempt_cost, _basis = settle_cost(body, reserved, model, settings)
+                    # Priced by the ticket's model: a provider-prefixed runtime
+                    # name ("openrouter/gpt-6.2-sol") has no price row.
+                    attempt_cost, _basis = settle_cost(body, reserved, _attempt_model(row, primary), settings)
                     cost = round(float(row["cost_usd"]) + attempt_cost, 6)
                     run_id = body.get("run_id") if isinstance(body.get("run_id"), str) else None
                     conn.execute(
