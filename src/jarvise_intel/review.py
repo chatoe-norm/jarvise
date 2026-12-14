@@ -53,9 +53,10 @@ def handle_review(
     """Verify the jobs ticket, then run that model. Fail closed before Hermes.
 
     N2: a bad ticket or a bundle that does not hash to the ticket's
-    ``bundle_sha256`` is 401. Each attempt_id is spent once; a replay is 409.
-    The ticket is spent before the concurrency slot, so a 429 ``busy`` reply
-    proves no run started and the ticket cannot start one later.
+    ``bundle_sha256`` is 401. Each attempt_id is spent once, right after the
+    signature check and before the bundle check or any other refusal; a
+    replay is 409. The ticket is spent before the concurrency slot, so a 429
+    ``busy`` reply proves no run started and the ticket cannot start one later.
 
     N3: Hermes v0.23.4 takes no per-run cap and reports usage only at the end.
     A run whose tokens pass the ticket's ``max_tokens`` returns ``cost_cap``
@@ -102,6 +103,20 @@ def _review(
     if ticket is None:
         return 401, cannot_assess("ticket")
     keep(ticket)
+    # N2: spent right after the signature check, before any other refusal, so
+    # a ticket that was answered once can never start a run later.
+    try:
+        first_use = consume_ticket(
+            settings.ticket_store_dir,
+            str(ticket["attempt_id"]),
+            int(ticket["exp_ms"]),
+            clock,
+            int(ticket["iat_ms"]),
+        )
+    except TicketStoreError:
+        return 200, cannot_assess("ticket_store")
+    if not first_use:
+        return 409, cannot_assess("ticket_used")
     raw_bundle = body.get("bundle")
     if not isinstance(raw_bundle, dict) or not _bundle_matches(raw_bundle, str(ticket["bundle_sha256"])):
         return 401, cannot_assess("ticket_bundle")
@@ -119,14 +134,6 @@ def _review(
     if ticket["attempt"] == "primary" and requested != settings.model:
         return 200, cannot_assess("model")
     payload = json.dumps(bundle, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    try:
-        first_use = consume_ticket(
-            settings.ticket_store_dir, str(ticket["attempt_id"]), int(ticket["exp_ms"]), clock
-        )
-    except TicketStoreError:
-        return 200, cannot_assess("ticket_store")
-    if not first_use:
-        return 409, cannot_assess("ticket_used")
     handle = try_acquire_review(settings.max_concurrency)
     if handle is None:
         return 429, cannot_assess("busy")

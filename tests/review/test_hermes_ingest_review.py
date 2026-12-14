@@ -242,6 +242,7 @@ def test_a7_f5_url_uses_reviewer_profile_and_empty_profile_makes_no_call() -> No
             "HERMES_PROVIDER": "openrouter",
             "HERMES_REVIEWER_ENABLED": "1",
             "JARVISE_HERMES_REVIEW_TICKET_KEY": TICKET_KEY,
+            "JARVISE_HERMES_REVIEW_TICKET_DIR": f"{_STORE_ROOT.name}/{uuid.uuid4().hex}",
         }
     )
     code, body = _review(empty_key, {"bundle": {}}, open_url=_opener("gpt-6.2-sol", calls))

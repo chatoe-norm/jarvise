@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import threading
+import time
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -52,6 +53,7 @@ from jarvise_intel.gateway import (
 )
 from jarvise_intel.review import cannot_assess, handle_review
 from jarvise_intel.review_settings import ReviewSettings, load_review_settings
+from jarvise_intel.review_tickets import open_ticket_store
 
 logger = logging.getLogger("jarvise_intel")
 
@@ -1261,6 +1263,8 @@ def handle_ingest(cfg: AdapterConfig, body: dict[str, Any]) -> tuple[int, dict[s
 
 
 def make_handler(cfg: AdapterConfig) -> type[BaseHTTPRequestHandler]:
+    open_ticket_store(cfg.review.ticket_store_dir, int(time.time() * 1000))
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 

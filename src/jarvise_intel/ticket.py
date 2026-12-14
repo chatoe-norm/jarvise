@@ -1,7 +1,7 @@
 """HMAC ticket for one reviewer attempt. Jobs signs. hermes-ingest verifies.
 
 The payload binds signal_id, claim_id, attempt, attempt_id, bundle_sha256,
-model, and exp_ms (N2), and the per-run max_tokens (N3). hermes-ingest also spends each attempt_id once. The
+model, exp_ms and iat_ms (N2), and the per-run max_tokens (N3). hermes-ingest also spends each attempt_id once. The
 shared secret is ``JARVISE_HERMES_REVIEW_TICKET_KEY``. This module does not
 read the environment and does not log the key.
 """
@@ -92,6 +92,7 @@ def issue_ticket(
         "bundle_sha256": bundle_sha256,
         "claim_id": claim_id,
         "exp_ms": now_ms + ttl_s * 1000,
+        "iat_ms": now_ms,
         "max_tokens": max_tokens,
         "model": model,
         "signal_id": signal_id,
@@ -131,6 +132,7 @@ def verify_ticket(token: object, key: str, *, now_ms: int) -> dict[str, Any] | N
     attempt_id = payload.get("attempt_id")
     digest = payload.get("bundle_sha256")
     max_tokens = payload.get("max_tokens")
+    issued = payload.get("iat_ms")
     if attempt not in _ATTEMPTS:
         return None
     if not isinstance(model, str) or model == "":
@@ -147,6 +149,8 @@ def verify_ticket(token: object, key: str, *, now_ms: int) -> dict[str, Any] | N
         return None
     if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
         return None
+    if isinstance(issued, bool) or not isinstance(issued, int) or issued < 0 or issued > exp_ms:
+        return None
     if now_ms > exp_ms:
         return None
     return {
@@ -155,6 +159,7 @@ def verify_ticket(token: object, key: str, *, now_ms: int) -> dict[str, Any] | N
         "bundle_sha256": digest,
         "claim_id": claim_id,
         "exp_ms": exp_ms,
+        "iat_ms": issued,
         "max_tokens": max_tokens,
         "model": model,
         "signal_id": signal_id,

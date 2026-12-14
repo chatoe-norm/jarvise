@@ -73,7 +73,11 @@ def _sign(
         attempt=attempt,
         model=model,
         now_ms=now_ms,
-        ttl_s=review_int(settings, "REVIEWER_TICKET_TTL_S"),
+        # N2: a ticket never outlives its claim, so a claim that expired at
+        # jobs (reservation spent) cannot still start a run.
+        ttl_s=min(
+            review_int(settings, "REVIEWER_TICKET_TTL_S"), review_int(settings, "REVIEWER_CLAIM_TTL_S")
+        ),
         bundle_sha256=bundle_digest(bundle),
         max_tokens=max_tokens,
     )

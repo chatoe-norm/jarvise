@@ -65,20 +65,84 @@ def test_n2_replay_after_a_restart_is_still_409() -> None:
 def test_n2_other_bundle_or_no_bundle_is_401_with_no_run() -> None:
     settings = _settings()
     calls: list[Any] = []
-    ticket = _ticket(bundle=BUNDLE)
     for body in (
-        {"bundle": {"a": 2}, "ticket": ticket},
-        {"bundle": {"a": 1, "extra": True}, "ticket": ticket},
-        {"a": 1, "ticket": ticket},
-        {"bundle": [1], "ticket": ticket},
+        {"bundle": {"a": 2}},
+        {"bundle": {"a": 1, "extra": True}},
+        {"a": 1},
+        {"bundle": [1]},
     ):
-        code, reply = _call(settings, body, calls)
+        ticket = _ticket(bundle=BUNDLE)
+        code, reply = _call(settings, {**body, "ticket": ticket}, calls)
         assert code == 401
         assert reply["error"] == "ticket_bundle"
+        # N2: the answered ticket is spent. The bound bundle cannot run on it later.
+        code, reply = _call(settings, {"bundle": BUNDLE, "ticket": ticket}, calls)
+        assert code == 409
+        assert reply["error"] == "ticket_used"
     assert _runs(calls) == 0
-    # The rejected tries did not spend the ticket. The bound bundle still runs once.
+
+
+def test_n2_a_ticket_refused_for_config_is_spent() -> None:
+    calls: list[Any] = []
+    broken = _settings(JARVISE_HERMES_REVIEW_PROFILE="")
+    ticket = _ticket(bundle=BUNDLE)
+    code, reply = _call(broken, {"bundle": BUNDLE, "ticket": ticket}, calls)
+    assert (code, reply["error"]) == (200, "profile_or_key")
+    fixed = _settings(JARVISE_HERMES_REVIEW_TICKET_DIR=broken.ticket_store_dir)
+    code, reply = _call(fixed, {"bundle": BUNDLE, "ticket": ticket}, calls)
+    assert (code, reply["error"]) == (409, "ticket_used")
+    assert _runs(calls) == 0
+
+
+def test_n2_a_lost_store_refuses_tickets_issued_before_it(tmp_path: Path) -> None:
+    import shutil
+
+    store = tmp_path / "state" / "review-tickets"
+    settings = _settings(JARVISE_HERMES_REVIEW_TICKET_DIR=str(store))
+    calls: list[Any] = []
+    ticket = _ticket(bundle=BUNDLE, now_ms=CLOCK)
     assert _call(settings, {"bundle": BUNDLE, "ticket": ticket}, calls)[0] == 200
+    shutil.rmtree(store)
+    # The marker is gone with the store. The new store begins later, so the
+    # spent ticket (and any other issued before the loss) is refused.
+    code, reply = _call(settings, {"bundle": BUNDLE, "ticket": ticket}, calls, now_ms=CLOCK + 1)
+    assert (code, reply["error"]) == (200, "ticket_store")
     assert _runs(calls) == 1
+    fresh = _ticket(bundle=BUNDLE, now_ms=CLOCK + 2)
+    assert _call(settings, {"bundle": BUNDLE, "ticket": fresh}, calls, now_ms=CLOCK + 2)[0] == 200
+    assert _runs(calls) == 2
+
+
+def test_n2_prune_waits_a_grace_after_expiry(tmp_path: Path) -> None:
+    from jarvise_intel.review_tickets import PRUNE_GRACE_MS, consume_ticket
+
+    store = str(tmp_path / "store")
+    first, second = "a" * 64, "b" * 64
+    assert consume_ticket(store, first, CLOCK, CLOCK - 10, CLOCK - 10) is True
+    # Just past expiry the marker stays, so a request that verified before
+    # expiry and resumes now still sees it.
+    assert consume_ticket(store, second, CLOCK + 10**6, CLOCK + 1, CLOCK - 5) is True
+    assert (tmp_path / "store" / first).exists()
+    assert consume_ticket(store, first, CLOCK, CLOCK + 2, CLOCK - 10) is False
+    assert consume_ticket(store, "c" * 64, CLOCK + 10**7, CLOCK + PRUNE_GRACE_MS + 1, CLOCK - 5) is True
+    assert not (tmp_path / "store" / first).exists()
+
+
+def test_n2_ticket_never_outlives_its_claim(tmp_path: Path) -> None:
+    conn = open_review_db(tmp_path / "review.db")
+    try:
+        insert_signal(conn, "p1", sent_at_ms=NOW_MS)
+        settings = enabled_settings(REVIEWER_TICKET_TTL_S="3600", REVIEWER_CLAIM_TTL_S="600")
+        prepared = prepare_review(
+            conn, now_ms=NOW_MS, settings=settings, cards={"p1": CARDS["P1"]}, send=Sink()
+        )
+        assert prepared is not None
+        payload = verify_ticket(prepared["ticket"], TICKET_KEY, now_ms=NOW_MS)
+        assert payload is not None
+        assert payload["iat_ms"] == NOW_MS
+        assert payload["exp_ms"] == NOW_MS + 600_000
+    finally:
+        conn.close()
 
 
 def test_n2_other_attempt_is_refused() -> None:
