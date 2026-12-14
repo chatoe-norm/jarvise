@@ -23,6 +23,14 @@ import yaml
 
 from jarvise_intel.review_settings import DEFAULT_REVIEW_MODEL
 
+# F2: the profile's named provider sends this as max_tokens on every reviewer
+# model call, and agent.max_turns 1 allows one call per run. At catalog prices
+# (2.5 / 15 USD per 1M) a 64 KiB input plus this output is about 0.41 USD,
+# under the 1 USD default REVIEWER_MAX_COST_PER_RUN_USD.
+REVIEWER_OUTPUT_TOKEN_CAP = 16_384
+REVIEWER_MAX_TURNS = 1
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+
 # Sorted names produced by the composite expansion above. Count is 14.
 API_SERVER_DEFAULT_TOOLSETS: tuple[str, ...] = (
     "browser",
@@ -115,6 +123,28 @@ def profile_problems(config: Mapping[str, Any]) -> list[str]:
     default_model = model.get("default") if isinstance(model, dict) else None
     if default_model != DEFAULT_REVIEW_MODEL:
         problems.append("model")
+    problems.extend(run_cap_problems(config))
+    return problems
+
+
+def run_cap_problems(config: Mapping[str, Any]) -> list[str]:
+    """F2: one model call per run, each with a bounded output, on OpenRouter."""
+    problems: list[str] = []
+    agent = config.get("agent")
+    turns = agent.get("max_turns") if isinstance(agent, dict) else None
+    if isinstance(turns, bool) or turns != REVIEWER_MAX_TURNS:
+        problems.append("max_turns")
+    model = config.get("model")
+    name = model.get("provider") if isinstance(model, dict) else None
+    providers = config.get("providers")
+    entry = providers.get(name) if isinstance(providers, dict) and isinstance(name, str) else None
+    if not isinstance(entry, dict) or str(entry.get("base_url") or "").rstrip("/") != OPENROUTER_BASE_URL:
+        problems.append("output_cap")
+        return problems
+    body = entry.get("extra_body")
+    cap = body.get("max_tokens") if isinstance(body, dict) else None
+    if isinstance(cap, bool) or not isinstance(cap, int) or not 1 <= cap <= REVIEWER_OUTPUT_TOKEN_CAP:
+        problems.append("output_cap")
     return problems
 
 

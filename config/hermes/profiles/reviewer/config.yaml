@@ -10,9 +10,28 @@
 # platform_toolsets.api_server must stay an explicit empty list. Omitting the
 # key loads the api_server default: 14 toolsets, including terminal and file.
 
+# F2 per-run cap. /v1/runs takes no max_tokens, and an explicit "openrouter"
+# request resolves no request_overrides (api_server.py:243-282). The profile's
+# own runtime does: a named provider's extra_body becomes request_overrides
+# (hermes_cli/runtime_provider_custom.py:721-742), survives the explicit
+# provider override (api_server.py:243-244 has no request_overrides key) and is
+# merged into the chat/completions body (agent/transports/chat_completions.py:
+# 683-687). Proven against a local Hermes v0.23.4 gateway with
+# scripts/hermes-reviewer-cap-probe.py. agent.max_turns: 1 becomes the run's
+# max_iterations (gateway/run.py:1597-1614), so one run is one model call.
 model:
   default: gpt-6.2-sol
-  provider: openrouter
+  provider: reviewer-openrouter
+
+providers:
+  reviewer-openrouter:
+    base_url: https://openrouter.ai/api/v1
+    key_env: OPENROUTER_API_KEY
+    extra_body:
+      max_tokens: 16384
+
+agent:
+  max_turns: 1
 
 fallback_providers: []
 

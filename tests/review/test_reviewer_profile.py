@@ -193,9 +193,48 @@ def test_jobs_compose_forwards_reviewer_catalog_env() -> None:
     assert "JARVISE_HERMES_REVIEW_API_KEY" not in jobs
 
 
-def test_n3_runbook_names_the_key_credit_limit_as_the_in_run_backstop() -> None:
+def test_f2_profile_caps_one_call_and_its_output() -> None:
+    config = _load()
+    assert profile_problems(config) == []
+    entry = config["providers"][config["model"]["provider"]]
+    assert entry["base_url"] == "https://openrouter.ai/api/v1"
+    assert entry["key_env"] == "OPENROUTER_API_KEY"
+    assert entry["extra_body"] == {"max_tokens": 16384}
+    assert config["agent"]["max_turns"] == 1
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "problem"),
+    [
+        (("agent", "max_turns"), 2, "max_turns"),
+        (("agent", "max_turns"), True, "max_turns"),
+        (("providers", "reviewer-openrouter", "extra_body", "max_tokens"), 16385, "output_cap"),
+        (("providers", "reviewer-openrouter", "extra_body", "max_tokens"), "16384", "output_cap"),
+        (("providers", "reviewer-openrouter", "base_url"), "https://example.com/v1", "output_cap"),
+        (("model", "provider"), "openrouter", "output_cap"),
+    ],
+)
+def test_f2_run_cap_mutation_is_detected(path: tuple[str, ...], value: object, problem: str) -> None:
+    config = _load()
+    node = config
+    for key in path[:-1]:
+        node = node[key]
+    node[path[-1]] = value
+    assert problem in profile_problems(config)
+
+
+def test_f2_probe_script_targets_the_local_gateway_only() -> None:
+    text = (ROOT / "scripts" / "hermes-reviewer-cap-probe.py").read_text(encoding="utf-8")
+    assert 'LOOPBACK = "127.0.0.1"' in text
+    assert 'entry["base_url"] = fake' in text
+    assert 'b.get("max_tokens") == expected' in text
+
+
+def test_n3_runbook_states_the_profile_cap_and_keeps_the_key_limit() -> None:
     text = (ROOT / "docs" / "ops" / "hermes-reviewer.md").read_text(encoding="utf-8")
-    assert "no supported per-profile output cap" in text
+    assert "no supported per-profile output cap" not in text
+    assert "extra_body.max_tokens" in text
+    assert "agent.max_turns: 1" in text
     assert "dedicated reviewer OpenRouter key with a credit limit" in text
     assert "## Schema 56 → 57" in text
     assert "Backup first." in text
