@@ -222,7 +222,7 @@ def test_context_mcp_cannot_reach_redis_jobs_web_or_the_ledger() -> None:
     assert "data/hermes-external-context" in deploy
     assert "chmod 0750 data/hermes-external-context" in deploy
     span = PAPER_SPAN.read_text(encoding="utf-8")
-    assert span.index('s.run(["bash", s.own_cmd') < span.index('[*s.compose, "up", "-d"')
+    assert span.index('span.mutate(["bash", s.own_cmd') < span.index('span.mutate([*s.compose, "up", "-d"')
     assert "data/hermes/adapter-smoke" in deploy
     assert "data/hermes/digests" in deploy
 

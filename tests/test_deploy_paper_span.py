@@ -33,6 +33,7 @@ class Host:
         self.restarts = {"c-jobs": 0, "c-web": 0}
         self.on_inspect = None
         self.env: dict[str, list[str]] = {}
+        self.oc = {"oc-ps": "", "net-ls": ""}  # openclaw lookups
 
     def mono(self) -> float:
         return self.t
@@ -41,12 +42,18 @@ class Host:
         self.t += s
 
     def verb(self, cmd: list[str]) -> str:
+        if cmd[:3] == ["docker", "ps", "-aq"]:
+            return "oc-ps"
         if cmd[:2] == ["docker", "ps"]:
             return "ps"
         if cmd[:2] == ["docker", "inspect"]:
             return "inspect"
         if cmd[0] == "bash":
             return "healthz" if "healthz-wait.sh" in cmd[1] else "own"
+        if cmd[:2] == ["docker", "network"]:
+            return "net-" + cmd[2]
+        if cmd[:2] == ["docker", "rm"]:
+            return "oc-rm"
         for v in ("stop", "up", "unpause", "start"):
             if v in cmd:
                 return v
@@ -55,10 +62,14 @@ class Host:
     def run(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
         v = self.verb(cmd)
         self.calls.append((v, timeout, self.t))
-        self.t += self.cost.get(v, 1.0)
-        if v in self.fail or timeout <= 0:
+        cost = self.cost.get(v, 1.0)
+        if cost > timeout:  # like run_cmd: the command is killed at its timeout
+            self.t += max(0.0, timeout)
+            return subprocess.CompletedProcess(cmd, 124, "", "")
+        self.t += cost
+        if v in self.fail:
             return subprocess.CompletedProcess(cmd, 1, "", "")
-        out = ""
+        out = self.oc.get(v, "")
         if v == "stop":
             for svc in ("jobs", "web"):
                 if svc not in self.stop_leaves:
@@ -122,7 +133,7 @@ def _span(
 
 
 def _verbs(h: Host) -> list[str]:
-    return [v for v, _, _ in h.calls if v not in ("ps", "inspect")]
+    return [v for v, _, _ in h.calls if v not in ("ps", "inspect", "oc-ps", "net-ls")]
 
 
 def test_need_is_the_sum_of_the_bounded_phases_with_the_reserve() -> None:
@@ -242,9 +253,9 @@ def test_earlier_writer_restarting_while_the_next_settles_is_red() -> None:
 
 def test_timeouts_are_capped_to_the_span_minus_the_recovery_reserve() -> None:
     h = Host()
-    h.cost = {"stop": 200.0, "own": 290.0, "up": 290.0}
-    end = pd.need_s(10)  # admitted at t=0
-    pd.run_span(_span(h))
+    h.cost = {"stop": 50.0, "own": 290.0, "up": 100.0}
+    end = pd.need_s(10) - 300  # a tight admission at t=0
+    pd.run_span(_span(h, admit=lambda need: end))
     for verb, timeout, at in h.calls:
         if verb in ("stop", "own", "up", "healthz"):
             assert timeout <= end - pd.RESTORE_S - at + 1e-9, verb
@@ -310,3 +321,137 @@ def test_labels_with_commas_in_config_files_parse() -> None:
         assert labels["com.docker.compose.service"] == row["Service"]
         files = labels["com.docker.compose.project.config_files"]
         assert files.endswith("docker-compose.prod.yml") or files.endswith(".yml"), files
+
+
+def test_no_mutation_starts_without_room_and_none_runs_past_the_cutoff() -> None:
+    h = Host()
+    h.cost = {"own": 290.0}
+    end = 353.0  # ownership ends with less than the reserve + 1s left
+    assert pd.run_span(_span(h, admit=lambda need: end)) == 1
+    verbs = _verbs(h)
+    assert "up" not in verbs  # not started: less than the reserve left
+    for verb, timeout, at in h.calls:
+        assert at + timeout <= end + 1e-9, (verb, at, timeout)
+    assert verbs[-2:] == ["unpause", "start"]  # recovery inside the cutoff
+
+
+def test_recovery_never_starts_past_the_cutoff_and_says_so() -> None:
+    h = Host()
+    logs: list[str] = []
+    h.cost = {"own": 30.0}
+    span = _span(h, admit=lambda need: 95.0)
+    span.log = logs.append
+    h.fail = {"own"}
+    h.cost["own"] = 30.0
+    h.cost["stop"] = 2.0
+    real = h.run
+
+    def run(cmd, timeout):  # ownership work eats the reserve before failing
+        done = real(cmd, timeout)
+        if h.verb(cmd) == "own":
+            h.t = 95.5
+        return done
+
+    span.runner = run
+    assert pd.run_span(span) == 1
+    assert "start" not in _verbs(h) and "unpause" not in _verbs(h)
+    assert any("not running after recovery: jobs web" in m for m in logs)
+    assert all(at <= 95.0 for v, _, at in h.calls if v in ("stop", "own", "up", "unpause", "start"))
+
+
+def test_recovery_confirms_the_writers_run_again() -> None:
+    h = Host()
+    logs: list[str] = []
+    h.fail = {"own", "start"}
+    span = _span(h)
+    span.log = logs.append
+    assert pd.run_span(span) == 1
+    assert any("not running after recovery: jobs web" in m for m in logs)
+
+
+@pytest.mark.parametrize("at", ["stop", "own", "up", "healthz"])
+def test_a_stop_signal_restores_the_writers_when_it_lands_before_up(at: str) -> None:
+    import os
+    import signal
+
+    h = Host()
+    real = h.run
+
+    def run(cmd, timeout):
+        if h.verb(cmd) == at:
+            os.kill(os.getpid(), signal.SIGTERM)  # handled at the next bytecode
+        return real(cmd, timeout)
+
+    span = _span(h)
+    span.runner = run
+    assert pd.run_span(span) == 1
+    assert ("start" in _verbs(h)) is (at != "healthz")  # during 'up' it may be half done: restore
+    assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL or callable(signal.getsignal(signal.SIGTERM))
+
+
+def test_a_stop_signal_before_the_stop_wakes_nothing() -> None:
+    import os
+    import signal
+
+    h = Host()
+
+    def guard() -> list[str]:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return []
+
+    assert pd.run_span(_span(h, guard=guard)) == 1
+    assert _verbs(h) == []
+
+
+def test_openclaw_is_retired_by_label_inside_the_span() -> None:
+    h = Host()
+    h.oc = {"oc-ps": "a" * 64 + "\n", "net-ls": "b" * 12 + "\nnot-an-id\n"}
+    logs: list[str] = []
+    span = _span(h)
+    span.log = logs.append
+    assert pd.run_span(span) == 0
+    assert _verbs(h)[-2:] == ["oc-rm", "net-rm"]
+    lookups = [c for c in h.calls if c[0] in ("oc-ps", "net-ls")]
+    assert len(lookups) == 2
+    assert any("unexpected network id" in m for m in logs)
+
+
+def test_openclaw_lookup_and_removal_failures_are_warnings() -> None:
+    h = Host()
+    h.oc = {"oc-ps": "a" * 12}
+    h.fail = {"oc-rm", "net-ls"}
+    logs: list[str] = []
+    span = _span(h)
+    span.log = logs.append
+    assert pd.run_span(span) == 0
+    assert any("container removal failed" in m for m in logs)
+    assert any("network lookup failed" in m for m in logs)
+
+
+def test_openclaw_commands_are_project_label_scoped() -> None:
+    h = Host()
+    h.oc = {"oc-ps": "a" * 12, "net-ls": "b" * 12}
+    seen: list[list[str]] = []
+    real = h.run
+
+    def run(cmd, timeout):
+        seen.append(cmd)
+        return real(cmd, timeout)
+
+    span = _span(h)
+    span.runner = run
+    assert pd.run_span(span) == 0
+    ps = next(c for c in seen if c[:3] == ["docker", "ps", "-aq"])
+    net = next(c for c in seen if c[:3] == ["docker", "network", "ls"])
+    for cmd, label in (
+        (ps, "com.docker.compose.service=openclaw"),
+        (net, "com.docker.compose.network=openclaw_net"),
+    ):
+        assert "label=com.docker.compose.project=jarvise" in cmd and f"label={label}" in cmd
+    assert ["docker", "rm", "-f", "a" * 12] in seen and ["docker", "network", "rm", "b" * 12] in seen
+    assert not any("--filter" in c and any("name=" in a for a in c) for c in seen)
+
+
+def test_paper_cli_requires_the_one_deadline() -> None:
+    with pytest.raises(SystemExit):
+        pd.main(["span", "--config-file", "x", "--services", "jobs", "--healthz-url", "u", "--own-cmd", "o"])

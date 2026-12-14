@@ -7,8 +7,10 @@
       foreign compose file, render+check the gateway config, write D/plan.json
       and the targets to build (D/build). Exit 2 refused by the guard, 1 any
       other refusal.
-  hermes_deploy.py apply --run-dir D --settle S
-      One admitted span for every target; per target: guard, (hermes: publish
+  hermes_deploy.py apply --run-dir D --settle S --deadline MONO
+      One admitted span (ending before the one deploy deadline) for every
+      target, each mutation through deploy_containers.Span.mutate (the
+      budget is rechecked before each target, before its publish); per target: guard, (hermes: publish
       the config), 'up -d --no-deps --force-recreate --no-build', settle.
 
 Targets, in order: hermes-firecrawl-proxy; jarvise-context-mcp only when the
@@ -66,10 +68,14 @@ from deploy_containers import (  # noqa: E402
     DeployError,
     Obs,
     Runner,
+    Span,
+    _stderr,
     observe,
     ps_rows,
     run_cmd,
     settle,
+    signals_held,
+    stop_signals,
     verify_same,
 )
 from gateway_config import GatewayConfig  # noqa: E402
@@ -280,7 +286,6 @@ def prepare(
         "publish": render,
         "images": {s: compose_guard.service_image(config, s) for s in plan_targets},
         "build": [s for s in plan_targets if services[s].get("build")],
-        "mono_start": time.monotonic(),
     }
     (run_dir / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
     (run_dir / "build").write_text("".join(f"{s}\n" for s in plan["build"]), encoding="utf-8")
@@ -300,21 +305,15 @@ class Apply:
     run_dir: Path
     repo: Path
     settle_s: int = 30
-    budget_s: int = 1800
+    deadline: float = 0.0  # the one deploy deadline (monotonic); every mutation ends before it
     runner: Runner = run_cmd
     mono: Callable[[], float] = time.monotonic
     sleep: Callable[[float], None] = time.sleep
     admit: Callable[[int, float], float] | None = None  # (need, deadline) -> span end
-    log: Callable[[str], None] = lambda m: print(m, file=sys.stderr, flush=True)
+    log: Callable[[str], None] = _stderr
     poll: float = 3.0
     gateway: GatewayConfig | None = None
     check_runner: Callable | None = None
-
-    def cap(self, end: float, want: float) -> float:
-        left = end - RESERVE_S - self.mono()
-        if left <= 0:
-            raise DeployError("the admitted span is used up; the next run recreates the rest")
-        return min(want, left)
 
 
 def gateway_bytes(a: Apply, config: dict, plan: dict, gateway: GatewayConfig) -> bytes:
@@ -336,29 +335,39 @@ def gateway_bytes(a: Apply, config: dict, plan: dict, gateway: GatewayConfig) ->
 
 
 def apply(a: Apply) -> int:
+    with stop_signals():
+        return _apply(a)
+
+
+def _apply(a: Apply) -> int:
     plan = json.loads((a.run_dir / "plan.json").read_text(encoding="utf-8"))
     frozen = a.run_dir / FROZEN
     config = compose_guard.load_frozen(frozen)
     compose = compose_guard.frozen_args(frozen, ["hermes"], str(a.repo))
     gateway = a.gateway or GatewayConfig(a.repo)
-    deadline = float(plan["mono_start"]) + a.budget_s
     try:
         built = {s: image_id(a.runner, plan["images"][s]) for s in plan["targets"]}
         need = need_s(config, plan["targets"], a.settle_s)
         admit = a.admit or (
             lambda n, d: deploy_window.wait(n, deadline=d, max_wait=deploy_window.MAX_WAIT_DEFAULT_S)
         )
-        end = admit(need, deadline)
+        end = admit(need, a.deadline)
     except deploy_window.WindowError as exc:
         a.log(f"::error::hermes not recreated: {exc}")
         return 2
     except (DeployError, GuardError) as exc:
         a.log(f"::error::{exc}")
         return 1
+    span = Span(end, a.runner, a.mono, a.log)
     settled: dict[str, Obs] = {}
     current = ""
     try:
         for svc in plan["targets"]:
+            current = ""
+            up_s = grace_s(config, svc) + UP_EXTRA_S
+            # Budget first: nothing (not even the gateway publish) is touched unless the
+            # whole step - recreate, readiness, settle - still fits before the cutoff.
+            span.cap(step_need(config, svc, a.settle_s), f"{svc} recreate", RESERVE_S, full=True)
             current = svc
             refused = compose_guard.refused_flags(config, compose_guard.capture_baseline(a.runner))
             if refused:
@@ -367,16 +376,12 @@ def apply(a: Apply) -> int:
             if svc == "hermes":
                 gateway.publish(gateway_bytes(a, config, plan, gateway), hermes_owner(config))
             up = [*compose, "up", "-d", "--no-deps", "--force-recreate", "--no-build", svc]
-            done = a.runner(up, a.cap(end, grace_s(config, svc) + UP_EXTRA_S))
-            if done.returncode != 0:
-                raise DeployError(
-                    f"{svc} recreate failed (exit {done.returncode}); the next run recreates it again"
-                )
+            span.mutate(up, up_s, f"{svc} recreate", RESERVE_S)
             wait = WAIT_S.get(svc, DEFAULT_WAIT_S)
             settled[svc] = settle(
                 svc,
                 lambda svc=svc: observe(a.runner, svc),
-                wait_s=max(0.0, a.cap(end, wait + a.settle_s) - a.settle_s),
+                wait_s=max(0.0, span.cap(wait + a.settle_s, f"{svc} settle", RESERVE_S) - a.settle_s),
                 settle_s=a.settle_s,
                 fresh_from=before,
                 image=built[svc],
@@ -387,8 +392,10 @@ def apply(a: Apply) -> int:
     except (DeployError, GuardError, OSError) as exc:
         a.log(f"::error::{exc if not isinstance(exc, OSError) else f'gateway config: {type(exc).__name__}'}")
         if current == "hermes":  # its publish, up or settle failed
-            try:
-                if gateway.restore():
+            try:  # a file write, not a container change: allowed after the cutoff too
+                with signals_held():
+                    restored = gateway.restore()
+                if restored:
                     a.log("::warning::restored the previous data/hermes/gateway/config.yaml")
             except (DeployError, OSError) as err:
                 where = gateway.backup_path or "no backup (there was no prior file)"
@@ -415,7 +422,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", choices=("prepare", "apply"))
     parser.add_argument("--run-dir", required=True)
     parser.add_argument("--render-mode", default="missing")
-    parser.add_argument("--budget", type=int, default=1800)
+    parser.add_argument("--deadline", type=float)
     parser.add_argument("--settle", type=int, default=30)
     args = parser.parse_args(argv)
     run_dir = Path(args.run_dir)
@@ -432,7 +439,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(f"::notice::hermes targets: {' '.join(plan['targets'])}", file=sys.stderr)
         return 0
-    return apply(Apply(run_dir, repo, settle_s=args.settle, budget_s=args.budget))
+    if args.deadline is None:
+        parser.error("apply needs --deadline (deploy_containers.py deadline)")
+    return apply(Apply(run_dir, repo, settle_s=args.settle, deadline=args.deadline))
 
 
 if __name__ == "__main__":

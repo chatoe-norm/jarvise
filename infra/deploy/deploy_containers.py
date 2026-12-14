@@ -8,25 +8,73 @@ non-one-off container (optionally one that was not there before the up, on an
 expected image id), with a healthcheck, healthy, then the same id, StartedAt and
 RestartCount, still healthy, across a settle window. verify_same() re-checks a
 settled snapshot later (whole-run verification).
+
+Span is the one cutoff of an admitted span (deploy_window.wait gives its end,
+inside the one deploy deadline): every mutation goes through Span.mutate,
+which refuses to START a command that could not end before the cutoff (minus
+a reserve kept for recovery) and caps its timeout so it never runs past it.
+recover() starts stopped writers again inside the same cutoff, ignoring
+further stop signals, and then confirms what is running. stop_signals() turns
+TERM/INT/HUP into Interrupted (a DeployError), so the step's own error path
+restores what it stopped; subprocess.run kills the running child first.
+
+  deploy_containers.py deadline --budget SECONDS   print monotonic now + SECONDS
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
+import signal
 import subprocess
+import sys
 import time
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 
 PROJECT = "jarvise"
 STOPPED = frozenset({"created", "exited", "dead"})
+SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+MIN_STEP_S = 1.0  # a mutation needs at least this much time before the cutoff
+BUDGET_MAX_S = 6600
 
 Runner = Callable[[list[str], float], "subprocess.CompletedProcess[str]"]
 
 
 class DeployError(Exception):
     pass
+
+
+class Interrupted(DeployError):
+    """A stop signal arrived; the step restores what it stopped and fails."""
+
+
+@contextmanager
+def stop_signals() -> Iterator[None]:
+    """TERM/INT/HUP raise Interrupted in the main thread while the block runs."""
+
+    def _raise(signum: int, _frame: object) -> None:
+        raise Interrupted(f"stopped by {signal.Signals(signum).name}")
+
+    old = {sig: signal.signal(sig, _raise) for sig in SIGNALS}
+    try:
+        yield
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
+
+
+@contextmanager
+def signals_held() -> Iterator[None]:
+    """Recovery must run to its end: further stop signals are ignored meanwhile."""
+    old = {sig: signal.signal(sig, signal.SIG_IGN) for sig in SIGNALS}
+    try:
+        yield
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
 
 
 def run_cmd(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
@@ -213,3 +261,92 @@ def verify_same(service: str, snap: Obs, seen: list[Obs]) -> None:
         raise DeployError(f"{service}: restarted or was replaced after it settled")
     if cur.health != "healthy":
         raise DeployError(f"{service}: health {cur.health} after it settled")
+
+
+def _stderr(msg: str) -> None:
+    try:
+        print(msg, file=sys.stderr, flush=True)
+    except OSError:  # the caller's pipe is gone (killed job); keep going
+        pass
+
+
+@dataclass
+class Span:
+    """The cutoff END (monotonic) of one admitted span; see the module doc."""
+
+    end: float
+    runner: Runner = run_cmd
+    mono: Callable[[], float] = time.monotonic
+    log: Callable[[str], None] = field(default=_stderr)
+
+    def left(self, reserve: float = 0.0) -> float:
+        return self.end - reserve - self.mono()
+
+    def cap(self, want: float, what: str, reserve: float = 0.0, full: bool = False) -> float:
+        """The timeout for a step: at most WANT, never past the cutoff minus RESERVE.
+
+        FULL: refuse unless all of WANT still fits (a step that must not be cut short).
+        """
+        left = self.left(reserve)
+        if left < MIN_STEP_S or (full and left < want):
+            raise DeployError(f"{what} not started: the admitted span is used up ({int(max(left, 0))}s left)")
+        return min(float(want), left)
+
+    def mutate(self, cmd: list[str], want: float, what: str, reserve: float = 0.0) -> None:
+        """Run a changing command only if it fits before the cutoff (minus RESERVE)."""
+        done = self.runner(cmd, self.cap(want, what, reserve))
+        if done.returncode != 0:
+            raise DeployError(f"{what} failed (exit {done.returncode})")
+
+    def read_s(self, want: float) -> float:
+        """A timeout for a read (reads change nothing; they may end at the cutoff)."""
+        return max(MIN_STEP_S, min(float(want), self.left()))
+
+
+def recover(span: Span, compose: list[str], services: list[str], start_s: float = 60) -> bool:
+    """Unpause and start SERVICES again inside the span's cutoff, then confirm they run."""
+    if not services:
+        return True
+    with signals_held():
+        for svc in services:
+            try:
+                span.runner([*compose, "unpause", svc], span.cap(30, f"unpause {svc}"))
+                span.mutate([*compose, "start", svc], start_s, f"start {svc}")
+            except DeployError as exc:
+                span.log(f"::error::{exc}")
+        try:
+            rows = ps_rows(span.runner, span.read_s(30))
+            down = [s for s in services if not any(r.state == "running" and r.service == s for r in rows)]
+        except DeployError:
+            down = list(services)
+    if down:
+        span.log(
+            f"::error::not running after recovery: {' '.join(down)}; start by hand outside a no-deploy window"
+            " (docker compose -p jarvise start SERVICE)"
+        )
+        return False
+    return True
+
+
+def deadline(budget_s: int, mono: Callable[[], float] = time.monotonic) -> float:
+    """The one deploy deadline (CLOCK_MONOTONIC is shared by every process of the host)."""
+    if not 1 <= budget_s <= BUDGET_MAX_S:
+        raise ValueError(f"budget must be 1..{BUDGET_MAX_S} seconds")
+    return mono() + budget_s
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("deadline",))
+    parser.add_argument("--budget", type=int, required=True)
+    args = parser.parse_args(argv)
+    try:
+        print(f"{deadline(args.budget):.3f}")
+    except ValueError as exc:
+        print(f"deploy_containers: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

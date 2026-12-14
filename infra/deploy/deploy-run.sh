@@ -18,14 +18,21 @@
 #              build: section, one per image (compose_guard.py build-services),
 #              under timeout(1)
 #   paper      paper_deploy.py span: stop .. settled jobs/web (ownership via
-#              fix-ownership.sh with the ids from the frozen config)
+#              fix-ownership.sh with the ids from the frozen config), then the
+#              retired openclaw container/network
 #   hermes     hermes_deploy.py apply
-# Exit: 0 done; 1 failed; 2 refused; 3 invalid setting.
+# One deadline: DEPLOY_BUDGET_S from the start of this stage (monotonic,
+# deploy_containers.py deadline). The build, both no-deploy-window waits and
+# both admitted spans must end before it; nothing is started that could not.
+# A TERM/INT/HUP is forwarded to the running step, which restores what it
+# stopped (writers, gateway config) and fails; this script then exits 143.
+# Exit: 0 done; 1 failed; 2 refused; 3 invalid setting; 143 stopped by a signal.
 #
 # Settings come from the environment only; .env is not parsed here. sudo's
 # env_reset drops them on GitHub Deploy, so the defaults apply there and are
 # changed by PR. A set empty value is invalid. Values are never echoed.
-#   DEPLOY_HERMES_BUDGET_S      default 1800, max 3600  Hermes step, window wait included
+#   DEPLOY_BUDGET_S             default 6000, max 6600  the whole stage, see above
+#                                                       (deploy.yml: 120 min job - 10 min lock wait)
 #   DEPLOY_HERMES_SETTLE_S      default 30,   max 600   stable-healthy window per target
 #   DEPLOY_HERMES_RENDER_CONFIG default missing         missing | force | off
 set -euo pipefail
@@ -62,7 +69,7 @@ setting() {
   printf '%s\n' "$value"
 }
 
-budget_s="$(setting DEPLOY_HERMES_BUDGET_S 1800 3600)"
+budget_s="$(setting DEPLOY_BUDGET_S 6000 6600)"
 settle_s="$(setting DEPLOY_HERMES_SETTLE_S 30 600)"
 render_mode="$(setting DEPLOY_HERMES_RENDER_CONFIG missing)"
 case "$render_mode" in
@@ -88,6 +95,35 @@ esac
 
 python3 "$deploy/deploy_lock.py" check --file "$lock_file" \
   || die "deploy-run.sh runs only under the deploy lock (vps-deploy.sh or hermes-redeploy.sh)"
+deadline="$(python3 "$deploy/deploy_containers.py" deadline --budget "$budget_s")" || fail "could not set the deploy deadline"
+
+# step CMD...: run one long step in the background and wait for it, so a stop
+# signal reaches it (a foreground child would be orphaned) and the step can
+# restore what it changed before this script exits 143.
+child=""
+stopping=0
+forward() {
+  stopping=1
+  if [[ -z "$child" ]]; then  # between steps: nothing is stopped, so just end
+    echo "::error::deploy stopped by a signal" >&2
+    exit 143
+  fi
+  kill -TERM "$child" 2>/dev/null || true
+}
+trap forward TERM INT HUP
+step() {
+  local rc=0
+  "$@" &
+  child=$!
+  while :; do
+    rc=0
+    wait "$child" || rc=$?
+    kill -0 "$child" 2>/dev/null || break
+  done
+  child=""
+  (( stopping == 0 )) || { echo "::error::deploy stopped by a signal" >&2; exit 143; }
+  return "$rc"
+}
 command -v timeout >/dev/null 2>&1 || fail "timeout(1) is required"
 unset COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_PATH_SEPARATOR
 export COMPOSE_PROFILES=""
@@ -153,64 +189,25 @@ while IFS= read -r _svc; do
 done <<< "$build_out"
 # Build first (no downtime), once. Nothing is stopped until the paper span is admitted.
 if (( ${#build[@]} > 0 )); then
-  timeout "$build_s" "${COMPOSE[@]}" build "${build[@]}" || fail "docker compose build failed or took longer than ${build_s}s"
+  step timeout "$build_s" "${COMPOSE[@]}" build "${build[@]}" || fail "docker compose build failed or took longer than ${build_s}s"
 fi
-
-# >>> retire-openclaw
-# The openclaw service is no longer in this compose file, so `up -d` leaves a
-# retired container behind. Remove this project's container and its compose
-# network by label (the `docker compose ps -a -q openclaw` lookup). Never a
-# name glob and never another project's container. Do not delete host files.
-retire_openclaw_service() {
-  local ids cid
-  # Failures are warnings. Deploy still returns success. Labels stay project-scoped.
-  if ! ids="$(docker ps -aq \
-    --filter label=com.docker.compose.project=jarvise \
-    --filter label=com.docker.compose.service=openclaw 2>/dev/null)"; then
-    echo "::warning::OpenClaw cleanup pending: container lookup failed" >&2
-    ids=""
-  fi
-  while IFS= read -r cid; do
-    cid="${cid//$'\r'/}"
-    [[ -n "$cid" ]] || continue
-    if ! docker rm -f "$cid" >/dev/null 2>&1; then
-      echo "::warning::OpenClaw cleanup pending: container removal failed for ${cid}" >&2
-    fi
-  done <<< "${ids}"
-  if ! ids="$(docker network ls -q \
-    --filter label=com.docker.compose.project=jarvise \
-    --filter label=com.docker.compose.network=openclaw_net 2>/dev/null)"; then
-    echo "::warning::OpenClaw cleanup pending: network lookup failed" >&2
-    ids=""
-  fi
-  while IFS= read -r cid; do
-    cid="${cid//$'\r'/}"
-    [[ -n "$cid" ]] || continue
-    if ! docker network rm "$cid" >/dev/null 2>&1; then
-      echo "::warning::OpenClaw cleanup pending: network removal failed for ${cid}" >&2
-    fi
-  done <<< "${ids}"
-  return 0
-}
-# <<< retire-openclaw
 
 if [[ "$mode" == full ]]; then
   # The span: admission for the whole stop..settle time, the final flag guard,
   # 'stop jobs web' with the writers confirmed stopped (every container row),
   # ownership (fix-ownership.sh), 'up -d --no-build' of the paper services, web
-  # /healthz and jobs and web settled healthy. Exit 2: refused before any stop;
-  # 1: failed (writers that were active are started again when the failure came
-  # before 'up').
-  python3 "$deploy/paper_deploy.py" span \
+  # /healthz, jobs and web settled healthy, then the retired openclaw objects
+  # (label scoped). Exit 2: refused before any stop; 1: failed (writers that
+  # were active are started again when the failure came before 'up').
+  step python3 "$deploy/paper_deploy.py" span \
     --config-file "$config" \
     --services "${paper_services[@]}" \
     --healthz-url "$healthz_url" \
-    --own-cmd "$deploy/fix-ownership.sh"
-
-  retire_openclaw_service || true
+    --own-cmd "$deploy/fix-ownership.sh" \
+    --deadline "$deadline"
 
   echo "image digests (for rollback via docker tag / compose image pin):"
   "${COMPOSE[@]}" images "${paper_services[@]}" 2>/dev/null || true
 fi
 
-python3 "$deploy/hermes_deploy.py" apply --run-dir "$run_dir" --budget "$budget_s" --settle "$settle_s"
+step python3 "$deploy/hermes_deploy.py" apply --run-dir "$run_dir" --settle "$settle_s" --deadline "$deadline"

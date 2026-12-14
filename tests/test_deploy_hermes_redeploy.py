@@ -244,7 +244,6 @@ def _plan(tmp_path: Path, targets: list[str], publish: bool = False, cfg: dict |
         "publish": publish,
         "images": {s: FIXTURE["image_per_service"][s] for s in targets},
         "build": [],
-        "mono_start": 0.0,
     }
     (run / "plan.json").write_text(json.dumps(plan), "utf-8")
     (run / "gateway-config.yaml").write_text("model:\n  default: new\n", "utf-8")
@@ -258,12 +257,15 @@ def _plan(tmp_path: Path, targets: list[str], publish: bool = False, cfg: dict |
 ALL = ["hermes-firecrawl-proxy", "jarvise-context-mcp", "hermes", "hermes-dashboard-proxy"]
 
 
-def _apply(tmp_path: Path, host: Host, run: Path, admit=None, check=None) -> tuple[int, list[str]]:
+def _apply(
+    tmp_path: Path, host: Host, run: Path, admit=None, check=None, deadline: float = 1e9
+) -> tuple[int, list[str]]:
     logs: list[str] = []
     a = hd.Apply(
         run,
         tmp_path,
         settle_s=10,
+        deadline=deadline,
         runner=host.run,
         mono=host.mono,
         sleep=host.sleep,
@@ -332,14 +334,6 @@ def test_settle_failures_are_red(tmp_path: Path, mode: str, why: str) -> None:
     assert any(why in m for m in logs), logs
 
 
-def test_cap_keeps_the_recovery_reserve(tmp_path: Path) -> None:
-    a = hd.Apply(tmp_path, tmp_path, mono=lambda: 100.0)
-    assert a.cap(200.0, 1000.0) == 200.0 - hd.RESERVE_S - 100.0
-    assert a.cap(1000.0, 5.0) == 5.0
-    with pytest.raises(hd.DeployError, match="span is used up"):
-        a.cap(100.0 + hd.RESERVE_S, 5.0)
-
-
 def test_window_refusal_moves_nothing(tmp_path: Path) -> None:
     host = Host(ALL)
 
@@ -359,9 +353,79 @@ def test_admission_uses_the_whole_run_deadline(tmp_path: Path) -> None:
         host,
         run,
         admit=lambda need, deadline: seen.update(need=need, deadline=deadline) or host.t + need,
+        deadline=4321.0,
     )
     cfg = compose_guard.load_frozen(run / "config.json")
-    assert seen == {"need": hd.need_s(cfg, ALL, 10), "deadline": 0.0 + 1800}
+    assert seen == {"need": hd.need_s(cfg, ALL, 10), "deadline": 4321.0}  # the one deploy deadline
+
+
+def test_budget_is_rechecked_before_the_publish(tmp_path: Path) -> None:
+    host = Host(ALL)
+    end = {}
+
+    def admit(need, deadline):
+        end["v"] = host.t + need
+        return end["v"]
+
+    real = host.run
+
+    def run(cmd, timeout):  # the context-mcp recreate eats the span: not enough left for hermes
+        done = real(cmd, timeout)
+        if "up" in cmd and cmd[-1] == "jarvise-context-mcp":
+            host.t = end["v"] - hd.RESERVE_S - 100
+        return done
+
+    host.run = run
+    live = tmp_path / "data" / "hermes" / "gateway" / "config.yaml"
+    rc, logs = _apply(tmp_path, host, _plan(tmp_path, ALL, publish=True), admit=admit)
+    assert rc == 1
+    assert "hermes" not in _ups(host)
+    assert not live.exists()  # never published, so nothing to restore
+    assert any("hermes recreate not started" in m for m in logs), logs
+    for verb, svc, timeout, at in host.calls:
+        if verb == "up":
+            assert at + timeout <= end["v"] + 1e-9, svc
+
+
+def test_a_stop_signal_during_the_hermes_up_restores_the_gateway_config(tmp_path: Path) -> None:
+    import signal
+
+    host = Host(ALL)
+    real = host.run
+
+    def run(cmd, timeout):
+        if "up" in cmd and cmd[-1] == "hermes":
+            os.kill(os.getpid(), signal.SIGTERM)
+        return real(cmd, timeout)
+
+    host_run = run
+    live = tmp_path / "data" / "hermes" / "gateway" / "config.yaml"
+    live.parent.mkdir(parents=True)
+    live.write_text("model:\n  default: old\n", "utf-8")
+    logs: list[str] = []
+    a = hd.Apply(
+        _plan(tmp_path, ALL, publish=True),
+        tmp_path,
+        settle_s=10,
+        deadline=1e9,
+        runner=host_run,
+        mono=host.mono,
+        sleep=host.sleep,
+        admit=lambda need, deadline: host.t + need,
+        log=logs.append,
+        poll=2.0,
+        gateway=gc.GatewayConfig(tmp_path, bak_root=tmp_path / "bak"),
+        check_runner=None,
+    )
+    assert hd.apply(a) == 1
+    assert live.read_text("utf-8") == "model:\n  default: old\n"
+    assert any("stopped by SIGTERM" in m for m in logs) and any("restored the previous" in m for m in logs)
+    assert "hermes-dashboard-proxy" not in _ups(host)
+
+
+def test_apply_cli_requires_the_one_deadline(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        hd.main(["apply", "--run-dir", str(tmp_path)])
 
 
 def test_timeouts_are_capped_to_the_span_minus_the_reserve(tmp_path: Path) -> None:
@@ -622,7 +686,15 @@ case "$script" in
       exit "${FAKE_PREPARE_RC:-0}"
     fi
     exit "${FAKE_APPLY_RC:-0}" ;;
-  paper_deploy.py) shift; echo "py span $*" >> "$log"; exit "${FAKE_SPAN_RC:-0}" ;;
+  deploy_containers.py) echo "py deadline $3 $4" >> "$log"; echo 1234.5; exit "${FAKE_DEADLINE_RC:-0}" ;;
+  paper_deploy.py)
+    shift; echo "py span $*" >> "$log"
+    if [[ -n "${FAKE_SPAN_HOLD:-}" ]]; then
+      sleep 20 & sp=$!
+      trap 'kill "$sp"; echo "py span got TERM" >> "$log"; exit 1' TERM
+      wait
+    fi
+    exit "${FAKE_SPAN_RC:-0}" ;;
 esac
 exec "${REAL_PY:?}" "$@"
 """
@@ -693,7 +765,8 @@ def test_glue_full_order_one_freeze_one_build(tmp_path: Path) -> None:
     proc, lines = _glue(tmp_path, SHA, FAKE_BUILD="hermes-firecrawl-proxy hermes")
     assert proc.returncode == 0, proc.stderr
     names = _names(lines)
-    assert names[:10] == [
+    assert names[:11] == [
+        "deadline",
         "mkrun",
         "freeze",
         "live-flags",
@@ -706,16 +779,19 @@ def test_glue_full_order_one_freeze_one_build(tmp_path: Path) -> None:
         "span",
     ]
     assert names[-1] == "apply"
-    assert lines[0] == "py mkrun --clear-stale"
+    assert lines[0] == "py deadline --budget 6000"  # one deadline, set before anything else
+    assert lines[1] == "py mkrun --clear-stale"
     assert lines.count("py freeze") == 1
-    assert lines[6] == "py build-services jobs web redis hermes-firecrawl-proxy hermes"
-    assert lines[7] == "timeout 900"
-    build = lines[8]
+    assert lines[7] == "py build-services jobs web redis hermes-firecrawl-proxy hermes"
+    assert lines[8] == "timeout 900"
+    build = lines[9]
     assert build.startswith("docker compose --project-name jarvise --project-directory ")
     assert build.endswith("/run.1/config.json build jobs web hermes-firecrawl-proxy hermes")
     assert "--profile" not in build
     assert sum(1 for ln in lines if " build " in ln and ln.startswith("docker")) == 1
-    span = lines[9]
+    span = lines[10]
+    assert span.endswith("--deadline 1234.5")
+    assert lines[-1] == "py apply" and "--deadline" not in lines[-1]  # the fake logs only the verb
     assert span.split("--config-file ")[1].split()[0].endswith("/run.1/config.json")
     assert "--healthz-url http://100.64.0.1:8080/healthz" in span
     assert "--own-cmd infra/deploy/fix-ownership.sh" in span
@@ -727,6 +803,7 @@ def test_glue_hermes_only_skips_the_paper_span(tmp_path: Path) -> None:
     proc, lines = _glue(tmp_path, "--hermes-only", FAKE_BUILD="hermes")
     assert proc.returncode == 0, proc.stderr
     assert [ln for ln in lines if ln.startswith("py ")] == [
+        "py deadline --budget 6000",
         "py mkrun --clear-stale",
         "py freeze",
         "py live-flags",
@@ -766,6 +843,60 @@ def test_glue_failed_span_skips_the_hermes_step(tmp_path: Path) -> None:
     assert lines[-1].startswith("py span")
 
 
+def test_glue_apply_gets_the_same_deadline(tmp_path: Path) -> None:
+    text = RUN.read_text("utf-8")
+    apply_line = next(ln for ln in text.splitlines() if 'hermes_deploy.py" apply' in ln)
+    assert apply_line.startswith("step ") and apply_line.endswith('--deadline "$deadline"')
+    assert text.count('deploy_containers.py" deadline') == 1
+    assert "DEPLOY_HERMES_BUDGET_S" not in text
+
+
+def test_glue_no_deadline_moves_nothing(tmp_path: Path) -> None:
+    proc, lines = _glue(tmp_path, SHA, FAKE_DEADLINE_RC="2")
+    assert proc.returncode == 1
+    assert lines == ["py deadline --budget 6000"]
+
+
+def test_glue_a_stop_signal_is_forwarded_to_the_running_step(tmp_path: Path) -> None:
+    import signal
+    import time
+
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash not installed")
+    _glue(tmp_path, "--check-settings")  # builds the fake bin and tree
+    log = tmp_path / "log"
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("DEPLOY_", "JARVISE_DEPLOY"))}
+    env.update(
+        PATH=f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}",
+        REAL_PY=sys.executable,
+        FAKE_LOG=str(log),
+        FAKE_STATE=str(tmp_path / "state"),
+        FAKE_SPAN_HOLD="1",
+    )
+    log.unlink(missing_ok=True)
+    proc = subprocess.Popen(
+        [bash, str(tmp_path / "work" / "infra" / "deploy" / "deploy-run.sh"), SHA],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    end = time.monotonic() + 15
+    while not (log.exists() and "py span" in log.read_text("utf-8")):
+        assert time.monotonic() < end, "the span never started"
+        time.sleep(0.05)
+    time.sleep(0.2)
+    proc.send_signal(signal.SIGTERM)
+    _, err = proc.communicate(timeout=15)
+    lines = log.read_text("utf-8").splitlines()
+    assert proc.returncode == 143, err
+    assert "py span got TERM" in lines  # the step saw the signal (and would restore)
+    assert "py apply" not in lines
+    assert "stopped by a signal" in err
+
+
 def test_glue_nothing_to_build_skips_the_build(tmp_path: Path) -> None:
     proc, lines = _glue(tmp_path, "--hermes-only", FAKE_APPLY_RC="1")
     assert proc.returncode == 1
@@ -784,9 +915,9 @@ def test_glue_usage_is_exit_2(tmp_path: Path, args: tuple[str, ...]) -> None:
 @pytest.mark.parametrize(
     ("name", "value"),
     [
-        ("DEPLOY_HERMES_BUDGET_S", "0"),
-        ("DEPLOY_HERMES_BUDGET_S", "3601"),
-        ("DEPLOY_HERMES_BUDGET_S", ""),
+        ("DEPLOY_BUDGET_S", "0"),
+        ("DEPLOY_BUDGET_S", "6601"),
+        ("DEPLOY_BUDGET_S", ""),
         ("DEPLOY_HERMES_SETTLE_S", "601"),
         ("DEPLOY_HERMES_SETTLE_S", "$(id)"),
         ("DEPLOY_HERMES_RENDER_CONFIG", "always"),
@@ -878,5 +1009,6 @@ def test_helpers_are_executable() -> None:
         "compose_guard.py",
         "paper_deploy.py",
         "deploy_lock.py",
+        "deploy_containers.py",
     ):
         assert os.access(ROOT / "infra" / "deploy" / name, os.X_OK), name
