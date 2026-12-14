@@ -145,26 +145,6 @@ def service_image(config: dict, service: str) -> str:
     return image.strip()
 
 
-def extra_hash(config: dict, service: str) -> str:
-    """Hash of the networks and named volumes SERVICE references (hermes-redeploy.sh state)."""
-    import hashlib
-
-    svc = (config.get("services") or {}).get(service) or {}
-    nets = svc.get("networks")
-    names = sorted(nets if isinstance(nets, (list, dict)) else []) or ["default"]
-    top_nets = config.get("networks") or {}
-    top_vols = config.get("volumes") or {}
-    vols = sorted(
-        {
-            v.get("source")
-            for v in (svc.get("volumes") or [])
-            if isinstance(v, dict) and v.get("type") == "volume" and v.get("source")
-        }
-    )
-    doc = {"networks": {n: top_nets.get(n) for n in names}, "volumes": {v: top_vols.get(v) for v in vols}}
-    return hashlib.sha256(json.dumps(doc, sort_keys=True, default=str).encode()).hexdigest()[:32]
-
-
 def _parse(text: str) -> dict:
     try:
         data = json.loads(text)
@@ -239,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "command",
-        choices=("freeze", "live-flags", "baseline", "paper-services", "image", "mkrun", "extra-hash"),
+        choices=("freeze", "live-flags", "baseline", "paper-services", "image", "mkrun"),
     )
     parser.add_argument("services", nargs="*")
     parser.add_argument("--config-file", default="")
@@ -276,9 +256,6 @@ def main(argv: list[str] | None = None) -> int:
             if len(args.services) != 1:
                 raise GuardError("image takes exactly one service")
             print(service_image(config(), args.services[0]))
-        elif args.command == "extra-hash":
-            for svc in args.services:
-                print(svc, extra_hash(config(), svc))
         else:
             print(mkrun(args.root))
     except (GuardError, OSError, ValueError) as exc:

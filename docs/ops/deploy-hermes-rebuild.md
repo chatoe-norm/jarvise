@@ -57,7 +57,9 @@ Targets, in order:
 
 The expected image of a service is `services.<service>.image` of the frozen config, resolved to an id with `docker image inspect` after the build. It is never the first line of `config --images`, which is unordered.
 
-**Settle**, per target: exactly one running, non-one-off container for the service; its id is new (not present before the `up`); its image id is the one resolved above; it has a healthcheck and reports `healthy` within the wait (`hermes` 300s, its `start_period` is 180s; others 120s); and id, `StartedAt` and `RestartCount` do not change over `DEPLOY_HERMES_SETTLE_S`. Any miss is exit 1 and the next target is not touched. The span need per target is stop grace (the Compose `stop_grace_period`, 90s for the gateway, 10s default) + 60s + wait + settle, plus the 60s reserve once.
+**Settle**, per target: exactly one running, non-one-off container for the service; its id is new (not present before the `up`); its image id is the one resolved above; it has a healthcheck and reports `healthy` within the wait (`hermes` 300s, its `start_period` is 180s; others 120s); and id, `StartedAt` and `RestartCount` do not change over `DEPLOY_HERMES_SETTLE_S`. Any miss is exit 1 and the next target is not touched.
+
+**Whole-run check:** after the last target settled, every target is read again and must still be the same container (id, `StartedAt`, `RestartCount`), running and healthy. A target that a later recreate knocked over fails the deploy (exit 1). The gateway config is not restored at this point, because the gateway already settled on it. `jobs` and `web` get the same end check inside the paper span. The span need per target is stop grace (the Compose `stop_grace_period`, 90s for the gateway, 10s default) + 60s + wait + settle, plus the 60s reserve once.
 
 **Known gap:** `hermes-egress` and `hermes-ingest` are neither built nor recreated (owner ruling, 14 Dec 2026). Their containers keep the code they were started with until they are rebuilt by hand with the named commands in [hermes-stage-a.md](hermes-stage-a.md).
 
@@ -99,7 +101,13 @@ docker compose --project-name jarvise --project-directory /opt/jarvise --env-fil
   up -d --no-deps --force-recreate --wait <service>
 ```
 
-2. Verify: `docker inspect --format '{{.State.Health.Status}} {{.Image}}' <container>` shows `healthy` and the old image id. The next deploy refuses a container created from that override file (owner cutover check), so remove the override and recreate from the repo compose when the fix lands.
+2. Bind-mounted files (gateway config, plugins, `config/hermes`, entrypoint scripts): an image retag does not undo them. The gateway config keeps a `.bak-<UTC>` copy next to it from every publish; copy it back (keep mode 0600 and owner `HERMES_UID`) and recreate `hermes` by name. For a file from git, do not move the checkout: `git -C /opt/jarvise show <previous-sha>:<path>` into a file outside the repo, compare, then put it in place by hand (owner OK) and recreate the service by name with the command above minus the override file. The next deploy puts the repo version back.
+
+3. Verify: `docker inspect --format '{{.State.Health.Status}} {{.Image}}' <container>` shows `healthy` and the old image id. The next deploy refuses a container created from that override file (owner cutover check), so remove the override and recreate from the repo compose when the fix lands.
+
+## Topology changes are a manual migration
+
+The step recreates the existing Hermes targets with `--no-deps`. It does not migrate anything else. Adding, removing or renaming a Hermes-profile service, changing a named volume or a network definition, or moving a service between profiles is done by hand outside the windows, with owner OK, under the deploy lock, before the deploy that needs it: create or remove the network or volume, then start or stop the service by name with the named commands in [hermes-stage-a.md](hermes-stage-a.md). Compose does not recreate a container for a changed top-level network or volume definition, and this step does not detect it.
 
 ## Left unchanged
 

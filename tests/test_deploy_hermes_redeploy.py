@@ -375,6 +375,28 @@ def test_failure_after_hermes_settled_keeps_the_new_config(tmp_path: Path) -> No
     assert live.read_text("utf-8") == "model:\n  default: new\n"
 
 
+@pytest.mark.parametrize("what", ["restart", "replaced", "unhealthy", "gone"])
+def test_whole_run_check_catches_an_early_target_that_changed(tmp_path: Path, what: str) -> None:
+    host = Host(ALL)
+
+    def knock(h: Host, svc: str) -> None:
+        if svc == "hermes-dashboard-proxy":  # the last up: firecrawl settled long ago
+            c = h.containers["hermes-firecrawl-proxy"][0]
+            if what == "restart":
+                c["RestartCount"] = 1
+            elif what == "replaced":
+                h.containers["hermes-firecrawl-proxy"] = [h._new("hermes-firecrawl-proxy", c["Image"])]
+            elif what == "unhealthy":
+                c["Health"] = "unhealthy"
+            else:
+                c["Status"] = "exited"
+
+    host.after_up = knock
+    rc, logs = _apply(tmp_path, host, _plan(tmp_path, ALL))
+    assert rc == 1
+    assert any("whole-run" in m and "hermes-firecrawl-proxy" in m for m in logs)
+
+
 def test_rerun_after_a_failure_recreates_everything_again(tmp_path: Path) -> None:
     host = Host(ALL)
     host.mode = {"hermes": "up-fails"}

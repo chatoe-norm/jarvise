@@ -58,7 +58,16 @@ sys.path.insert(0, str(HERE))
 import compose_guard  # noqa: E402
 import deploy_window  # noqa: E402
 from compose_guard import GuardError, effective_env  # noqa: E402
-from deploy_containers import DeployError, Obs, Runner, observe, ps_rows, run_cmd, settle  # noqa: E402
+from deploy_containers import (  # noqa: E402
+    DeployError,
+    Obs,
+    Runner,
+    observe,
+    ps_rows,
+    run_cmd,
+    settle,
+    verify_same,
+)
 
 ROOT = HERE.parents[1]
 GATEWAY_CONFIG = Path("data/hermes/gateway/config.yaml")
@@ -405,6 +414,14 @@ def apply(a: Apply) -> int:
             restore(prior, live)
             a.log("::warning::restored the previous data/hermes/gateway/config.yaml")
         return 2 if isinstance(exc, GuardError) else 1
+    # Whole-run check: a target that settled early must still be the same healthy
+    # container after the last one settled (a later recreate can knock out a dependant).
+    try:
+        for svc in plan["targets"]:
+            verify_same(svc, settled[svc], observe(a.runner, svc))
+    except DeployError as exc:
+        a.log(f"::error::whole-run check after the last settle: {exc}; the next run recreates every target")
+        return 1
     for svc in plan["targets"]:
         o = settled[svc]
         print(f"{svc} image {o.image[7:19]} container {o.id[:12]} started {o.started}")
