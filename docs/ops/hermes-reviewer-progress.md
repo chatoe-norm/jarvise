@@ -29,3 +29,9 @@ Approval: Chana 02:23 BKK covers implement, review, <=2 Codex rounds, push, open
 ## Update 2026-12-14 06:30 BKK
 - Fix round 1 committed 4f161b6 (all 15 Codex r1 findings reported fixed). Push follows.
 - Next: Codex round 2 (last). No PR regardless: signed-ticket design (JARVISE_HERMES_REVIEW_TICKET_KEY) needs Chana OK.
+
+## Update 2026-12-14 07:00 BKK
+- Codex r2: CHANGES-NEEDED HIGH=4 MED=6 LOW=1 -> codex-r2-findings.md. Max 2 Codex rounds reached; STOP. No PR. HEAD cf5a2af (pushed).
+
+## Update 2026-12-14 09:40 BKK
+- Chana approved (09:34 BKK) the budget+ticket redesign, secret NAME JARVISE_HERMES_REVIEW_TICKET_KEY (code + .env.example only), and a 3rd Codex round. Next: fix2 cursor-agent round -> full suite -> Codex r3 + Claude co-review -> PR if 0 HIGH/0 MED.
