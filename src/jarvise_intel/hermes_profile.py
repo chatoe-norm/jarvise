@@ -137,7 +137,7 @@ def profile_problems(config: Mapping[str, Any]) -> list[str]:
 
 
 def run_cap_problems(config: Mapping[str, Any]) -> list[str]:
-    """F2: one model call per run, each with a bounded output, on OpenRouter."""
+    """F2: one turn per run, every call capped on OpenRouter, no extra paid lanes."""
     problems: list[str] = []
     agent = config.get("agent")
     turns = agent.get("max_turns") if isinstance(agent, dict) else None

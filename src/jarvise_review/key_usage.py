@@ -7,8 +7,9 @@ the run's cost. This is valid because reviewer max_concurrency is 1. A key that
 also carries other traffic can only overcount, which is the safe direction.
 
 The delta is trusted only when both reads worked and the key's usage moved
-for a run that reported tokens. With tokens, any other outcome is untrusted
-and settle_cost books the full reservation. Nothing here refunds.
+for a run that reported tokens. Any other outcome is untrusted: settle_cost
+then books the estimate from the run's own tokens, or the full reservation
+when there are none (round 6). Nothing here refunds.
 """
 
 from __future__ import annotations

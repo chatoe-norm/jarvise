@@ -187,7 +187,7 @@ Inputs: `C` = 2 paid calls per run (probe); `K` = 16,384 output tokens per call 
 ### Contract 2 and deploy order (item 5)
 
 - Jobs serves the reviewer only on `/jobs/hermes-review/v2/{prepare,finish,release}` and hermes-ingest only on `/v2/review`. The old paths answer **410 `contract`** and read, spend and settle nothing. A contract-1 build has no `/v2` path and answers 404. So any partial deploy fails closed: the claim expires spent, no extra fallback is armed, nothing is settled from relayed fields. New hermes-ingest also refuses contract-1 tickets (no `iat_ms`) with 401.
-- **Deploy order:** (1) deactivate the n8n workflow **Jarvise Hermes reviewer**; (2) set `REVIEWER_ENABLED=0` and clear open claims: wait one `REVIEWER_CLAIM_TTL_S` (default 600 s) so every `claimed` row expires, and check none is left; (3) deploy jobs, hermes-ingest and the n8n workflow together (same commit); (4) set `REVIEWER_ENABLED=1` and activate the workflow last.
+- **Deploy order:** (1) deactivate the n8n workflow **Jarvise Hermes reviewer**; (2) set `REVIEWER_ENABLED=0` and clear open claims: wait one `REVIEWER_CLAIM_TTL_S` (default 600 s) so every `claimed` row expires, and check none is left; (3) deploy jobs, hermes-ingest and the n8n workflow together (same commit); (4) set `REVIEWER_ENABLED=1` and activate the workflow last. Superseded by the round 6 deploy order below.
 - **Rotate keys only with the reviewer off.** That covers `JARVISE_HERMES_REVIEW_TICKET_KEY` (a rotation makes every open ticket and receipt unreadable, so those claims expire spent), `JARVISE_HERMES_REVIEW_TOKEN` and the reviewer OpenRouter key (a key change mid-run breaks the key-usage delta). Use the same order as a deploy.
 
 ### Claims closed without a signed result (item 2, F6, F8)
@@ -208,13 +208,53 @@ Inputs: `C` = 2 paid calls per run (probe); `K` = 16,384 output tokens per call 
 
 ### Refusals before Hermes (decision c, item 6)
 
-- A signed 200 receipt with `profile_or_key`, `token_reuse`, `model` or `ticket_store` proves hermes-ingest spent the ticket and never called Hermes. Jobs refunds the reservation, ends the card `released` (no requeue), and sends one owner message per error per UTC month ("LLM reviewer setup alert"). The once-marker is a row in `hermes_review_budget_alert` keyed `refusal:<error>:<YYYY-MM>` (no schema change). No pause after N refusals is implemented; a misconfigured ingest now books 0 USD per card instead of 1 USD.
+- A signed 200 receipt with `profile_or_key`, `token_reuse`, `model` or `ticket_store` proves hermes-ingest spent the ticket and never called Hermes. Jobs refunds the reservation, ends the card `released` (no requeue), and sends one owner message per error per UTC month ("LLM reviewer setup alert"). The once-marker is a row in `hermes_review_budget_alert` keyed `refusal:<error>:<YYYY-MM>` (no schema change). No pause after N refusals is implemented; a misconfigured ingest now books 0 USD per card instead of 1 USD. (Round 6: `ticket_store` left this list and stays spent; `bundle_size` joined it.)
 - `ticket_bundle` (401) is not on that list. A bundle that does not match its ticket stays spent.
 
 ### Small fixes (item 7)
 
 - F9: the token-cap alert also fires when a `cost_cap` result settles an expired claim or a claim whose bundle is missing.
 - A receipt signature must be 64 lowercase hex characters before `compare_digest` (a non-ASCII signature raised `TypeError`).
+
+## Round 6 (owner OK 2026-12-15 10:49 ICT)
+
+### Refusals and the ticket store
+
+- `ticket_store` is no longer refunded. hermes-ingest answers it after the ticket's signature check, and a run may already have started, so the card settles spent like any no-result run (the reservation, unless the key delta or tokens prove more) and the owner hears once per error per UTC month ("LLM reviewer setup alert ... kept as spent").
+- The refunded pre-Hermes list is now `profile_or_key`, `token_reuse`, `model` and `bundle_size`. `profile_or_key` now also covers a served profile that fails `profile_problems`. `bundle_size` is a re-serialized bundle above `REVIEWER_MAX_BODY_BYTES`.
+- A setup alert whose delivery failed (Telegram gave no message id) is retried by the next card with that error. An uncertain delivery is not retried. The alert policy itself is unchanged: once per error per month. The once-per-card option is still the owner's choice.
+
+### Settling a run to its real cost
+
+- When a run ends, jobs books cost = max(Hermes-reported dollars, the token estimate, the trusted key delta) and releases the rest of the reservation. The token estimate prices the run's own returned input and output tokens at `REVIEWER_PRICE_*`, never the reservation. When the key delta cannot be read or trusted (no key, a failed read, a negative or flat delta), the token estimate stands in. Only a run with no tokens at all books the full reservation (and the larger of it and any delta).
+- Tested: 210 normal runs in a month (6,000 in and 1,700 out tokens, 0.0405 USD each) settle to 8.505 USD. Every run is claimed under a 45 USD cap, with or without a key reading (`tests/review/test_r6_monthly_runs.py`).
+- **Reserve.** `REVIEWER_MAX_COST_PER_RUN_USD` stays 1 USD. The proven worst case is 0.94208 USD (see "Worst case per run"). It covers the fallback, because the reserve is checked against the higher of the gpt-6.2-sol and gpt-6.1-sol prices. The probe shows 2 paid calls in the worst case, not 1, so the reserve was not lowered toward 0.42 or 0.20. A lower reserve needs a smaller `REVIEWER_MAX_BODY_BYTES` or output cap, and jobs refuses to claim until the worst case fits it.
+- **In flight vs the month cap.** Claims are serialized (below), so at most one 1 USD reservation is open at a time, and the cap fills by settled cost. With every run at the worst case, 45 USD holds 47 runs and 50 USD holds 53. With normal runs (about 0.04 USD), 45 USD holds about 1,100. `LLM_BUDGET_CAP_USD_MO` stays 50 and the alert stays 40. Budget-exhausted behaviour is unchanged.
+
+### Late results and late billing
+
+- A provisionally closed attempt (`provisional:<micro-USD>`) is reconciled only by a signed **200** that carries usage (tokens or a dollar cost). A 5xx or empty receipt no longer uses up the one-time reconcile. The late path, through finish or release, now sends the overrun alert, or the token-cap alert for a `cost_cap` result under the reservation.
+- **One claim at a time.** Prepare claims nothing while any claim is open, so each OpenRouter key-usage window belongs to one run.
+- **Meter.** The row `meter:openrouter_key` in `hermes_review_budget_alert` (no schema change) keeps the key total at the last before-read and the sum of booked reviewer costs at that moment. At each new before-read, any key movement beyond what was booked since is booked on the new claim. That covers billing that landed after a run's after-read, a claim closed without a read, and a late reconcile that read no delta. A provisional reservation above the real cost is neither refunded nor booked twice. The amount can land on the next card rather than on the run that caused it. The month total is right.
+
+### Runbook changes
+
+- **Deploy order (replaces round 5):**
+  1. Set `REVIEWER_ENABLED=0` and `HERMES_REVIEWER_ENABLED=0` and recreate `jobs` and `hermes-ingest`. **Leave the n8n workflow active**: with the reviewer off, each prepare tick expires claims past `REVIEWER_CLAIM_TTL_S` and claims nothing. Wait one TTL (default 600 s) and check that `SELECT COUNT(*) FROM hermes_review WHERE status = 'claimed'` is 0. Then deactivate the workflow.
+  2. On a dev machine, never the VPS: run the cap probe on the deploy commit and see `PASS` (**gate**).
+  3. Rebuild and recreate `hermes` (its init installs the profile and the gateway reloads it), then `hermes-ingest`, then `jobs`, all from the same commit (step 3 of "Deploy / runbook"). Verify the profile:
+     - `docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes exec -T hermes-ingest python -c "from pathlib import Path; from jarvise_intel.hermes_profile import load_profile_config, profile_problems; print(profile_problems(load_profile_config(Path('/config/hermes/profiles/reviewer/config.yaml'))))"` prints `[]`.
+     - `sha256sum config/hermes/profiles/reviewer/config.yaml` on the checkout equals `docker compose ... --profile hermes exec -T hermes sha256sum /opt/data/profiles/reviewer/config.yaml`.
+  4. Smoke check (expect **401**: a contract-2 ingest with no token; **404** means an old ingest, so stop. With an old ingest every card would wait out its TTL and spend 1 USD with no owner message, LOW 9):
+
+     ```bash
+     docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes exec -T hermes-ingest python -c "import urllib.request as u, urllib.error as e
+     try: u.urlopen(u.Request('http://127.0.0.1:8092/v2/review', data=b'{}', method='POST'))
+     except e.HTTPError as x: print(x.code)"
+     ```
+
+  5. Re-render and import the n8n workflow, set `REVIEWER_ENABLED=1` and `HERMES_REVIEWER_ENABLED=1`, recreate `jobs` and `hermes-ingest`, and activate the workflow last.
+- Rotate keys with the same order.
 
 ## Schema 56 → 57 (owner-approved 2026-12-14 22:27 ICT)
 

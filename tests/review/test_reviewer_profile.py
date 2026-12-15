@@ -333,3 +333,24 @@ def test_r6_probe_evidence_counts_every_paid_call() -> None:
             assert req["body"]["max_tokens"] == REVIEWER_OUTPUT_TOKEN_CAP
             assert req["body"]["model"] == "gpt-6.2-sol"
             assert req["tools"] == 0
+
+
+def test_r6_runbook_drains_gates_and_smokes_before_enabling() -> None:
+    text = (ROOT / "docs" / "ops" / "hermes-reviewer.md").read_text(encoding="utf-8")
+    section = text[text.index("## Round 6 (owner OK 2026-12-15 10:49 ICT)") :]
+    for phrase in (
+        "**Leave the n8n workflow active**",
+        "see `PASS` (**gate**)",
+        "Rebuild and recreate `hermes`",
+        "profile_problems(load_profile_config(",
+        "/opt/data/profiles/reviewer/config.yaml",
+        "expect **401**",
+        "/v2/review",
+        "meter:openrouter_key",
+        "0.94208 USD",
+        "`LLM_BUDGET_CAP_USD_MO` stays 50",
+        "45 USD holds 47 runs and 50 USD holds 53",
+    ):
+        assert phrase in section, phrase
+    assert section.index("**Leave the n8n workflow active**") < section.index("(**gate**)")
+    assert section.index("(**gate**)") < section.index("`REVIEWER_ENABLED=1`")
