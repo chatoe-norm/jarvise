@@ -22,9 +22,9 @@ jobs:
     # (deploy-run.sh) runs under ONE deadline, DEPLOY_BUDGET_S (default 6000s,
     # max 6600s): the build, both no-deploy-window waits, the paper span and the
     # Hermes span all end before it, and nothing is started that could not.
-    # 10 min + 6600 s = 120 min exactly, so the cap is 120. The deadline fires
-    # first at the default 6000 s; at the 6600 s max there is no slack.
-    timeout-minutes: 120
+    # 10 min + 6600 s = 120 min, so the cap is 125: the deadline always fires
+    # first, with 5 minutes of slack (the job is never killed mid-span).
+    timeout-minutes: 125
     steps:
       - name: Rebuild the paper stack at the commit CI tested
         env:

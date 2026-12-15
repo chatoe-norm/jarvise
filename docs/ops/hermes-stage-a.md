@@ -794,7 +794,7 @@ Hermes Desktop ต่อ remote gateway ที่ `http://<TAILSCALE_IP>:<HERMES
 | sessions, memories, skills ที่เพิ่มเอง | Desktop หรือไฟล์ใน volume | อยู่ถาวร | ไม่ต้องใส่ template. restart ไม่ลบ |
 | ค่าที่ Desktop เขียนลง `config.yaml` | Desktop เขียน volume | อยู่ถาวรข้าม restart และ deploy เพราะ template ไม่ทับไฟล์ที่มีอยู่ | ถ้าอยากให้ลงเครื่องใหม่ด้วย ให้ย้ายค่าที่ไม่ใช่ความลับเข้า template แล้ว commit. ความลับห้ามย้าย |
 
-หลัง jobs/web settle แล้ว ขั้น Hermes (`deploy-run.sh` → `hermes_deploy.py`) build และ force-recreate `hermes-firecrawl-proxy`, `jarvise-context-mcp` (เมื่อ `HERMES_CONTEXT_MCP=1`), `hermes` และ `hermes-dashboard-proxy` (เฉพาะเมื่อรันอยู่) ทุกครั้งที่ deploy; service ที่หยุดอยู่ยังคงหยุด. การ up ของ paper stack ยังไม่เลือกโปรไฟล์ hermes. `hermes-egress` และ `hermes-ingest` ไม่ถูก rebuild หรือ recreate ต้องทำเองโดยระบุชื่อ. ช่วง recreate ห้ามอยู่ 08:13–08:21 และนาที :18–:26 ของชั่วโมง 00, 04, 08, 12, 16, 20 Asia/Bangkok. สคริปต์บนดิสก์ก่อน checkout คือของเดิม ดังนั้น deploy แรกหลัง merge ยังไม่ทำขั้นนี้.
+ขั้น Hermes (`deploy-run.sh` → `hermes_deploy.py`) build image ก่อน paper span (ไม่หยุดอะไร) แล้วหลัง jobs/web settle จึง force-recreate `hermes-firecrawl-proxy`, `jarvise-context-mcp` (เมื่อ `HERMES_CONTEXT_MCP=1`), `hermes` และ `hermes-dashboard-proxy` (เฉพาะเมื่อรันอยู่) ทุกครั้งที่ deploy; service ที่หยุดอยู่ยังคงหยุด. การ up ของ paper stack ยังไม่เลือกโปรไฟล์ hermes. `hermes-egress` และ `hermes-ingest` ไม่ถูก rebuild หรือ recreate ต้องทำเองโดยระบุชื่อ. ช่วง recreate ห้ามอยู่ 08:13–08:21 และนาที :18–:26 ของชั่วโมง 00, 04, 08, 12, 16, 20 Asia/Bangkok. สคริปต์บนดิสก์ก่อน checkout คือของเดิม ดังนั้น deploy แรกหลัง merge ยังไม่ทำขั้นนี้.
 
 ## Rollback
 
