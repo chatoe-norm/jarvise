@@ -34,7 +34,7 @@ SESSION_TTL_MS = 7 * 86_400_000
 CHALLENGE_TTL_MS = 5 * 60 * 1000
 MIN_PASSWORD_LEN = 10
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-TERMS_VERSION = "2026-12-14"
+TERMS_VERSION = "2026-12-15"
 PRIVACY_VERSION = "2026-11-28"
 # Same cap ``display_name_from_email`` and ``display_name_from_line_sub`` already use.
 _LABEL_MAX = 64
