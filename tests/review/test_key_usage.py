@@ -222,9 +222,10 @@ def test_before_read_failure_books_the_actual_token_cost(db: sqlite3.Connection)
     assert later.calls == 0
 
 
-def test_missing_key_books_the_actual_token_cost(
+def test_r7_missing_key_books_the_full_reservation(
     db: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Round 7 MED 4: no key means no meter, so nothing can correct a token count later."""
     monkeypatch.delenv(key_usage.KEY_ENV)
     sink = Sink()
     insert_signal(db, "p1", sent_at_ms=NOW_MS)
@@ -241,7 +242,7 @@ def test_missing_key_books_the_actual_token_cost(
         settings=enabled_settings(),
         send=sink,
     )
-    assert db.execute("SELECT cost_usd FROM hermes_review").fetchone()["cost_usd"] == 0.2
+    assert db.execute("SELECT cost_usd FROM hermes_review").fetchone()["cost_usd"] == 1.0
 
 
 def test_blank_key_is_a_missing_key(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -343,7 +344,9 @@ def test_fallback_attempt_starts_at_the_last_key_reading(db: sqlite3.Connection)
     assert row["cost_usd"] == 0.75
 
 
-def test_fallback_after_a_failed_read_has_no_start_and_books_token_costs(db: sqlite3.Connection) -> None:
+def test_fallback_after_a_failed_read_has_no_start_and_books_the_unfinished_attempt_spent(
+    db: sqlite3.Connection,
+) -> None:
     sink = Sink()
     insert_signal(db, "p1", sent_at_ms=NOW_MS)
     prepared = prepare_review(
@@ -372,8 +375,8 @@ def test_fallback_after_a_failed_read_has_no_start_and_books_token_costs(db: sql
     )
     row = db.execute("SELECT cost_usd, key_usage_before_usd FROM hermes_review").fetchone()
     assert row["key_usage_before_usd"] is None
-    # finish_body reports 0.2 USD, above the 0.0175 token estimate.
-    assert row["cost_usd"] == 0.2
+    # Round 7 MED 4: an unfinished attempt with no trusted delta books the full reservation.
+    assert row["cost_usd"] == 1.0
     finish_review(
         db,
         signed(
@@ -384,9 +387,9 @@ def test_fallback_after_a_failed_read_has_no_start_and_books_token_costs(db: sql
         send=sink,
         read_usage=_Reader(31.0),
     )
-    # Each attempt books its own actual cost, not a 1 USD reservation.
+    # The completed fallback books its own actual cost (0.2 USD reported), not a reservation.
     cost = db.execute("SELECT cost_usd FROM hermes_review").fetchone()["cost_usd"]
-    assert cost == pytest.approx(0.4)
+    assert cost == pytest.approx(1.2)
 
 
 def test_settle_cost_basis_for_each_source() -> None:
@@ -395,11 +398,16 @@ def test_settle_cost_basis_for_each_source() -> None:
     assert settle_cost({"usage": {**TOKENS, **ok}}, 1.0, PRIMARY, settings) == (0.4, "openrouter")
     low = {STATUS_FIELD: "ok", key_usage.DELTA_FIELD: 0.001}
     assert settle_cost({"usage": {**TOKENS, **low}}, 1.0, PRIMARY, settings) == (TOKEN_ESTIMATE, "tokens")
+    done = {"ok": True, "terminal": True}
     for status in ("no_key", "no_before", "read_failed", "negative", "no_movement"):
-        body = {"usage": {**TOKENS, STATUS_FIELD: status, "estimated_cost_usd": 0.3}}
-        assert settle_cost(body, 1.0, PRIMARY, settings) == (0.3, "reported")
-        low = {"usage": {**TOKENS, STATUS_FIELD: status}}
-        assert settle_cost(low, 1.0, PRIMARY, settings) == (TOKEN_ESTIMATE, "tokens")
+        # Round 7 MED 4: only a completed run on a configured key settles below the reservation.
+        floor = (1.0, "reservation") if status == "no_key" else None
+        body = {**done, "usage": {**TOKENS, STATUS_FIELD: status, "estimated_cost_usd": 0.3}}
+        assert settle_cost(body, 1.0, PRIMARY, settings) == (floor or (0.3, "reported"))
+        low = {**done, "usage": {**TOKENS, STATUS_FIELD: status}}
+        assert settle_cost(low, 1.0, PRIMARY, settings) == (floor or (TOKEN_ESTIMATE, "tokens"))
+        unfinished = {"error": "incomplete_run", "terminal": True, "usage": {**TOKENS, STATUS_FIELD: status}}
+        assert settle_cost(unfinished, 1.0, PRIMARY, settings) == (1.0, "reservation")
         # No tokens at all: the reservation is the only bound.
         blind = {"usage": {STATUS_FIELD: status, "estimated_cost_usd": 0.3}}
         assert settle_cost(blind, 1.0, PRIMARY, settings) == (1.0, "reservation")

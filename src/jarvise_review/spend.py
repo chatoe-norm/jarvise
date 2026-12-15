@@ -219,30 +219,49 @@ def key_delta_untrusted(usage: object) -> bool:
     return isinstance(usage, Mapping) and STATUS_FIELD in usage and usage[STATUS_FIELD] != STATUS_OK
 
 
+def _completed(body: Mapping[str, Any]) -> bool:
+    """A run Hermes finished with output: its usage is the final count."""
+    if body.get("ok") is not True or body.get("terminal") is not True or body.get("error"):
+        return False
+    usage = body.get("usage")
+    if not isinstance(usage, Mapping):
+        return False
+    _incoming, outgoing, _total = token_counts(usage)
+    return outgoing is not None and outgoing > 0
+
+
 def settle_cost(
     body: Mapping[str, Any],
     reserved: float,
     model: str,
     settings: TraderSettings,
 ) -> tuple[float, str]:
-    """Return ``(cost, basis)``. Basis: reported, tokens, openrouter, or reservation.
+    """Return (cost, basis). Basis: reported, tokens, openrouter, or reservation.
 
     N4: the cost is the largest of the Hermes-reported dollar cost, the token
     estimate, and the OpenRouter key-usage delta, so no source can book less
     than another proves. A tie goes to the earlier name in that order. The
     token estimate prices the run's own returned input and output tokens at
-    the configured REVIEWER_PRICE_* (never the reservation). Round 6: when the
-    delta was tried and not trusted (no key, a failed read, a negative or flat
-    delta, or a run with no tokens), the estimate from actual tokens stands in
-    for it; the full reservation joins the maximum only when there is no token
-    estimate. With no source at all, the run may have started and
-    the full reservation is spent. The rest of the reservation is released by
-    booking this cost in place of it.
+    the configured REVIEWER_PRICE_* (never the reservation); a zero estimate
+    (a zero price) counts as no estimate.
+
+    Round 7 MED 4: without a trusted delta the full reservation joins the
+    maximum, except for a completed run (ok, terminal, no error, output
+    tokens above 0) on a configured key. Its token counts are Hermes's final
+    ones, and the meter books at the next before-read anything the key shows
+    beyond them. An unfinished run, a refused or partial one, or any run with
+    no key configured (no_key, so no meter either) books at least the
+    reservation. The rest of the reservation is released by booking this cost
+    in place of it.
     """
     usage = body.get("usage")
     reported = reported_cost_usd(body)
     estimate = token_cost_usd(usage, model, settings)
-    blind = key_delta_untrusted(usage) and estimate is None
+    if estimate is not None and estimate <= 0:
+        estimate = None
+    status = usage.get(STATUS_FIELD) if isinstance(usage, Mapping) else None
+    metered_estimate = estimate is not None and _completed(body) and status not in (None, "no_key")
+    blind = key_delta_untrusted(usage) and not metered_estimate
     known = [
         (value, basis)
         for value, basis in (

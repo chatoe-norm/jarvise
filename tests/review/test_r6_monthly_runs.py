@@ -43,7 +43,7 @@ class _Meter:
         return self.total
 
 
-def _month(db: Any, settings: Any, meter: _Meter | None) -> list[Any]:
+def _month(db: Any, settings: Any, meter: Any) -> list[Any]:
     sink = Sink()
     for index in range(RUNS):
         now = NOW_MS + index * 60_000
@@ -55,7 +55,7 @@ def _month(db: Any, settings: Any, meter: _Meter | None) -> list[Any]:
         assert prepared is not None, f"run {index} was not claimed"
         # While open, the run holds the full reservation.
         assert exposure_usd(db, now) == pytest.approx(index * RUN_COST + 1.0)
-        if meter is not None:
+        if isinstance(meter, _Meter):
             meter.total += RUN_COST
         finish_review(
             db,
@@ -71,17 +71,22 @@ def _month(db: Any, settings: Any, meter: _Meter | None) -> list[Any]:
     return db.execute("SELECT cost_usd, reserved_usd, status FROM hermes_review").fetchall()
 
 
+class _FailingMeter:
+    """A configured key whose every read fails: completed runs book their token estimate."""
+
+    def __call__(self, _timeout: float) -> float:
+        raise OSError("read failed")
+
+
 @pytest.mark.parametrize("source", ["openrouter", "tokens"])
 def test_210_normal_runs_a_month_stay_far_under_a_45_usd_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
 ) -> None:
-    if source == "tokens":
-        # No key-usage reading: the estimate from the run's own tokens is booked.
-        monkeypatch.delenv(key_usage.KEY_ENV, raising=False)
     db = open_review_db(tmp_path / "month.db")
     try:
         settings = enabled_settings(LLM_BUDGET_CAP_USD_MO="45", LLM_BUDGET_ALERT_USD_MO="40")
-        rows = _month(db, settings, _Meter() if source == "openrouter" else None)
+        # tokens: no key-usage reading, so the estimate from the run's own tokens is booked.
+        rows = _month(db, settings, _Meter() if source == "openrouter" else _FailingMeter())
         assert len(rows) == RUNS
         assert all(row["status"] == "finished" for row in rows)
         assert all(row["reserved_usd"] == 0 for row in rows)
@@ -89,5 +94,29 @@ def test_210_normal_runs_a_month_stay_far_under_a_45_usd_cap(
         total = sum(row["cost_usd"] for row in rows)
         assert total == pytest.approx(RUNS * RUN_COST)  # 8.505 USD
         assert total < 45
+    finally:
+        db.close()
+
+
+def test_r7_without_a_key_each_run_books_its_full_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 7 MED 4: no key, no meter, so a run's own token count is not trusted alone."""
+    monkeypatch.delenv(key_usage.KEY_ENV, raising=False)
+    db = open_review_db(tmp_path / "nokey.db")
+    try:
+        sink = Sink()
+        settings = enabled_settings(LLM_BUDGET_CAP_USD_MO="45", LLM_BUDGET_ALERT_USD_MO="40")
+        insert_signal(db, "k1", sent_at_ms=NOW_MS)
+        prepared = prepare_review(db, now_ms=NOW_MS, settings=settings, cards={"k1": CARDS["P1"]}, send=sink)
+        assert prepared is not None
+        finish_review(
+            db,
+            signed(finish_body(prepared, prepared["bundle"], cost_usd=None, extra={"usage": USAGE})),
+            now_ms=NOW_MS + 1,
+            settings=settings,
+            send=sink,
+        )
+        assert db.execute("SELECT cost_usd FROM hermes_review").fetchone()[0] == 1.0
     finally:
         db.close()

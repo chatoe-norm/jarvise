@@ -128,6 +128,9 @@ def finish_body(
         body["cost_usd"] = cost_usd
     if error is not None:
         body["error"] = error
+    else:
+        # hermes-ingest's completed-run reply (review._success) carries both.
+        body.update(ok=True, terminal=True)
     if extra:
         body.update(extra)
     return body
