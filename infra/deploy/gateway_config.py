@@ -9,10 +9,14 @@ written through) and must be a regular file (O_NONBLOCK, so a FIFO cannot hang
 the deploy).
 
   read()       the live bytes, mode and owner, or None when absent
-  publish(b)   capture the prior state first (restore() is armed from here on,
+  publish(b)   capture the prior state first and, when the caller says what it
+               expects there (sha256 of the bytes, or None for "absent"), refuse
+               if an edit slipped in since (nothing is written then);
+               restore() is armed from here on,
                so a failure after the rename can still be undone), write a
                backup into a root-only directory outside the gateway tree
-               under an unguessable name (O_EXCL, newest BAK_KEEP kept), then
+               under an unguessable name (O_EXCL, newest BAK_KEEP kept; a prior
+               equal to the newest backup is not saved again), then
                replace config.yaml atomically: an O_EXCL temp file with a
                random name in the same directory, fchmod/fchown on the fd,
                fsync, rename (which replaces a link, never follows it), fsync
@@ -24,6 +28,7 @@ the deploy).
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import secrets
 import stat
@@ -44,6 +49,13 @@ BAK_PREFIX = "config.yaml.bak-"
 BAK_KEEP = 10
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+
+ANY = object()  # publish(): no expectation about the prior state
+
+
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -140,6 +152,18 @@ def _private_root(path: Path) -> Path:
     return path
 
 
+def _same_file(path: Path, data: bytes) -> bool:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | _NOFOLLOW | _CLOEXEC)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        return stat.S_ISREG(st.st_mode) and st.st_size == len(data) and os.read(fd, len(data) + 1) == data
+    finally:
+        os.close(fd)
+
+
 class GatewayConfig:
     def __init__(self, repo: Path, *, bak_root: str | Path = BAK_ROOT, keep: int = BAK_KEEP) -> None:
         self.repo = Path(repo)
@@ -161,6 +185,9 @@ class GatewayConfig:
 
     def backup(self, prior: Snapshot) -> Path:
         root = _private_root(self.bak_root)
+        newest = sorted(p for p in os.listdir(root) if p.startswith(BAK_PREFIX))[-1:]
+        if newest and _same_file(root / newest[0], prior.data):
+            return root / newest[0]  # the same bytes are already saved: do not use up a slot
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         path = root / f"{BAK_PREFIX}{stamp}-{secrets.token_hex(8)}"
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC, 0o600)
@@ -177,10 +204,13 @@ class GatewayConfig:
                 pass
         return path
 
-    def publish(self, data: bytes, owner: tuple[int, int]) -> None:
+    def publish(self, data: bytes, owner: tuple[int, int], expect: object = ANY) -> None:
         dfd = open_dir(self.repo)
         try:
             self.prior = read_at(dfd)
+            if expect is not ANY and (None if self.prior is None else digest(self.prior.data)) != expect:
+                self.prior = None
+                raise DeployError(f"{LABEL} changed since it was checked; nothing was published")
             self.armed = True  # from here on restore() puts the prior state back
             if self.prior is not None:
                 self.backup_path = self.backup(self.prior)

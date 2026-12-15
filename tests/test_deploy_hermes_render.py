@@ -306,6 +306,10 @@ def test_owner_comes_from_the_frozen_build_args() -> None:
         {"services": {"hermes": {"build": {"args": {"HERMES_UID": "10001", "HERMES_GID": "10002"}}}}}
     ) == (10001, 10002)
     assert hd.hermes_owner({"services": {"hermes": {}}}) == (10000, 10000)
+    for bad in ("-1", "1; id", "x"):  # one parser (compose_guard.owners): digits only, never a skipped chown
+        cfg = {"services": {"hermes": {"build": {"args": {"HERMES_UID": bad}}}}}
+        with pytest.raises(hd.GuardError):
+            hd.hermes_owner(cfg)
 
 
 def test_paper_path_never_writes_the_gateway_config() -> None:
@@ -313,3 +317,88 @@ def test_paper_path_never_writes_the_gateway_config() -> None:
         text = (ROOT / "infra" / "deploy" / name).read_text("utf-8")
         assert "render_hermes_config" not in text, name
         assert "--seed" not in text, name
+
+
+def test_publish_refuses_a_prior_that_is_not_the_expected_one(tmp_path: Path) -> None:
+    """Review LOW: an owner edit between the check and the publish must not be overwritten."""
+    live, _ = _paths(tmp_path)
+    live.write_bytes(b"model: checked\n")
+    gw = _gw(tmp_path)
+    live.write_bytes(b"model: edited by the owner\n")  # slips in after the check
+    with pytest.raises(DeployError, match="changed since it was checked"):
+        gw.publish(b"model: new\n", (os.getuid(), os.getgid()), gc.digest(b"model: checked\n"))
+    assert live.read_bytes() == b"model: edited by the owner\n"
+    assert not (tmp_path / "bak").exists() or not list((tmp_path / "bak").iterdir())  # no backup, no write
+    assert gw.armed is False and gw.restore() is False
+
+
+def test_publish_expecting_an_absent_file_refuses_a_new_one(tmp_path: Path) -> None:
+    live, _ = _paths(tmp_path)
+    gw = _gw(tmp_path)
+    gw.publish(b"model: new\n", (os.getuid(), os.getgid()), None)  # absent, as expected
+    assert live.read_bytes() == b"model: new\n"
+    gw2 = _gw(tmp_path)
+    with pytest.raises(DeployError, match="changed since"):
+        gw2.publish(b"model: newer\n", (os.getuid(), os.getgid()), None)  # now it exists
+    assert live.read_bytes() == b"model: new\n"
+
+
+def test_publish_with_the_expected_prior_goes_through(tmp_path: Path) -> None:
+    live, _ = _paths(tmp_path)
+    live.write_bytes(b"model: old\n")
+    gw = _gw(tmp_path)
+    gw.publish(b"model: new\n", (os.getuid(), os.getgid()), gc.digest(b"model: old\n"))
+    assert live.read_bytes() == b"model: new\n" and gw.backup_path is not None
+
+
+def test_an_identical_backup_is_not_written_again(tmp_path: Path) -> None:
+    live, _ = _paths(tmp_path)
+    paths = []
+    for _ in range(3):  # three deploys that republish the same kept bytes
+        live.write_bytes(b"model: same\n")
+        gw = _gw(tmp_path)
+        gw.publish(b"model: same\n", (os.getuid(), os.getgid()))
+        paths.append(gw.backup_path)
+    assert len(set(paths)) == 1 and len(list((tmp_path / "bak").iterdir())) == 1
+    live.write_bytes(b"model: other\n")  # a different prior gets its own backup
+    gw = _gw(tmp_path)
+    gw.publish(b"model: same\n", (os.getuid(), os.getgid()))
+    assert gw.backup_path not in paths and len(list((tmp_path / "bak").iterdir())) == 2
+
+
+def test_temp_file_is_exclusive_and_never_follows_a_planted_link(tmp_path: Path, monkeypatch) -> None:
+    """Gate survivor H1c: even with the temp name guessed, a link there is refused, not written through."""
+    live, _ = _paths(tmp_path)
+    live.write_bytes(b"model: old\n")
+    monkeypatch.setattr(gc.secrets, "token_hex", lambda n=8: "1" * 16)
+    victim = tmp_path / "victim.env"
+    victim.write_bytes(b"SECRET\n")
+    (live.parent / (".config.yaml.new." + "1" * 16)).symlink_to(victim)
+    gw = _gw(tmp_path)
+    with pytest.raises(OSError):
+        gw.publish(b"model: new\n", (os.getuid(), os.getgid()))
+    assert victim.read_bytes() == b"SECRET\n" and live.read_bytes() == b"model: old\n"
+
+
+def test_backup_root_must_be_private_and_owned(tmp_path: Path) -> None:
+    """Gate survivor H1f: a group/world accessible or linked backup root is refused."""
+    live, _ = _paths(tmp_path)
+    live.write_bytes(b"model: old\n")
+    bak = tmp_path / "bak"
+    bak.mkdir(mode=0o755)
+    bak.chmod(0o755)
+    with pytest.raises(DeployError, match="0700"):
+        _gw(tmp_path).publish(b"model: new\n", (os.getuid(), os.getgid()))
+    bak.rmdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+    bak.symlink_to(elsewhere)
+    with pytest.raises(DeployError, match="0700"):
+        _gw(tmp_path).publish(b"model: new\n", (os.getuid(), os.getgid()))
+    assert live.read_bytes() == b"model: old\n" and not list(elsewhere.iterdir())
+
+
+def test_backups_are_outside_the_agent_writable_tree() -> None:
+    """Gate survivor H1g: the container-writable data/ tree must never hold the backups."""
+    assert gc.BAK_ROOT == "/var/lib/jarvise/deploy/gateway-bak"
+    assert not Path(gc.BAK_ROOT).is_relative_to("/opt/jarvise/data")

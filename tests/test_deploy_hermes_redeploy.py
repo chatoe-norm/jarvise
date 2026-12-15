@@ -428,6 +428,53 @@ def test_prepare_marks_the_targets_without_a_container_as_fresh(tmp_path: Path) 
     assert plan["fresh"] == ["hermes-firecrawl-proxy", "jarvise-context-mcp"]  # only hermes has a container
 
 
+def test_a_render_is_refused_when_the_live_file_changed_since_prepare(tmp_path: Path) -> None:
+    import hashlib
+
+    host = Host(ALL)
+    run = _plan(tmp_path, ALL, publish=True)
+    plan = json.loads((run / "plan.json").read_text("utf-8"))
+    plan["live_sha"] = hashlib.sha256(b"model:\n  default: seen at prepare\n").hexdigest()
+    (run / "plan.json").write_text(json.dumps(plan), "utf-8")
+    live = tmp_path / "data" / "hermes" / "gateway" / "config.yaml"
+    live.parent.mkdir(parents=True, exist_ok=True)
+    live.write_text("model:\n  default: edited by the owner later\n", "utf-8")
+    rc, logs = _apply(tmp_path, host, run)
+    assert rc == 1 and "hermes" not in _ups(host)
+    assert live.read_text("utf-8") == "model:\n  default: edited by the owner later\n"
+    assert any("changed since it was checked" in m for m in logs), logs
+
+
+def test_a_render_over_the_file_seen_at_prepare_is_published(tmp_path: Path) -> None:
+    import hashlib
+
+    host = Host(ALL)
+    run = _plan(tmp_path, ALL, publish=True)
+    plan = json.loads((run / "plan.json").read_text("utf-8"))
+    plan["live_sha"] = hashlib.sha256(b"old\n").hexdigest()
+    (run / "plan.json").write_text(json.dumps(plan), "utf-8")
+    live = tmp_path / "data" / "hermes" / "gateway" / "config.yaml"
+    live.parent.mkdir(parents=True, exist_ok=True)
+    live.write_bytes(b"old\n")
+    rc, logs = _apply(tmp_path, host, run)
+    assert rc == 0, logs
+    assert live.read_text("utf-8") == "model:\n  default: new\n"
+
+
+def test_prepare_records_the_live_config_it_planned_against(tmp_path: Path) -> None:
+    import hashlib
+
+    labels = f"{tmp_path}/docker-compose.yml,{tmp_path}/docker-compose.prod.yml"
+    plan, _ = _prep(tmp_path, Prep(_cfg("1"), labels))
+    assert plan["live_sha"] is None  # no live file: the render is published over "absent"
+    live = tmp_path / "data" / "hermes" / "gateway" / "config.yaml"
+    live.parent.mkdir(parents=True)
+    live.write_bytes(b"model: kept\n")
+    (tmp_path / "state" / "run.1").rename(tmp_path / "state" / "run.0")
+    plan, _ = _prep(tmp_path, Prep(_cfg("1"), labels), mode="force")
+    assert plan["live_sha"] == hashlib.sha256(b"model: kept\n").hexdigest()
+
+
 def test_guard_runs_before_each_up(tmp_path: Path) -> None:
     host = Host(ALL)
     _apply(tmp_path, host, _plan(tmp_path, ALL))

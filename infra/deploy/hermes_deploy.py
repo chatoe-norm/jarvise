@@ -82,7 +82,8 @@ from deploy_containers import (  # noqa: E402
     stop_signals,
     verify_same,
 )
-from gateway_config import GatewayConfig  # noqa: E402
+from gateway_config import ANY, GatewayConfig  # noqa: E402
+from gateway_config import digest as gc_digest  # noqa: E402
 
 ROOT = HERE.parents[1]
 TEMPLATE = Path("config/hermes/config.yaml.template")
@@ -98,11 +99,9 @@ def hermes_env(config: dict) -> dict[str, str]:
 
 
 def hermes_owner(config: dict) -> tuple[int, int]:
-    args = (((config.get("services") or {}).get("hermes") or {}).get("build") or {}).get("args") or {}
-    try:
-        return int(args.get("HERMES_UID") or 10000), int(args.get("HERMES_GID") or 10000)
-    except (TypeError, ValueError) as exc:
-        raise DeployError("hermes build args HERMES_UID/HERMES_GID are not numbers") from exc
+    """HERMES_UID/GID from the frozen build args (digits only; one parser: compose_guard.owners)."""
+    _, _, uid, gid = compose_guard.owners(config)
+    return uid, gid
 
 
 def _child_env(extra: dict[str, str]) -> dict[str, str]:
@@ -305,6 +304,7 @@ def prepare(
                 f"{r.service}: container was created from a compose file outside this checkout;"
                 " owner cutover required (docs/ops/hermes-stage-a.md)"
             )
+    live = GatewayConfig(repo).read() if plan_targets else None
     render = plan_targets and render_check(
         config,
         mode=render_mode,
@@ -317,6 +317,7 @@ def prepare(
     plan = {
         "targets": plan_targets,
         "publish": bool(render),
+        "live_sha": None if live is None else gc_digest(live.data),  # the gateway config the plan was made on
         "fresh": [s for s in plan_targets if s not in present],  # no container yet: the first create
         "images": {s: compose_guard.service_image(config, s) for s in plan_targets},
         "build": [s for s in plan_targets if services[s].get("build")],
@@ -422,7 +423,11 @@ def _apply(a: Apply) -> int:
                 raise GuardError(f"live trading flags are not allowed for this deploy: {' '.join(refused)}")
             before = frozenset(o.id for o in observe(a.runner, svc))
             if svc == "hermes":
-                gateway.publish(gateway_bytes(a, config, plan, gateway), hermes_owner(config))
+                data = gateway_bytes(a, config, plan, gateway)
+                # A kept file: exactly the bytes just checked. A render: the file as it was when
+                # the plan was made. An edit in between is refused, never overwritten.
+                expect = gc_digest(data) if not plan["publish"] else plan.get("live_sha", ANY)
+                gateway.publish(data, hermes_owner(config), expect)
             up = [*compose, "up", "-d", "--no-deps", "--force-recreate", "--no-build", svc]
             span.mutate(up, up_s, f"{svc} recreate", RESERVE_S)
             wait = WAIT_S.get(svc, DEFAULT_WAIT_S)
