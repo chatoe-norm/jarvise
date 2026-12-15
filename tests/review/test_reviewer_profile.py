@@ -319,7 +319,7 @@ def test_r6_probe_evidence_counts_every_paid_call() -> None:
     from jarvise_intel.hermes_profile import REVIEWER_MAX_MODEL_CALLS_PER_RUN, REVIEWER_OUTPUT_TOKEN_CAP
 
     text = (ROOT / "scripts" / "hermes-reviewer-cap-probe.py").read_text(encoding="utf-8")
-    assert f"MAX_MODEL_CALLS_PER_RUN = {REVIEWER_MAX_MODEL_CALLS_PER_RUN}\n" in text
+    assert "MAX_MODEL_CALLS_PER_RUN = REVIEWER_MAX_MODEL_CALLS_PER_RUN\n" in text
     report = json.loads((ROOT / "docs" / "ops" / "evidence" / "hermes-cap-probe-v0.23.4.json").read_text())
     assert report["pass"] is True
     assert report["hermes_commit"] == "8fc0374447313e276f6b9a2764bfc750190c966a"

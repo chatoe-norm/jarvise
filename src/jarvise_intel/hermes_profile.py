@@ -24,12 +24,19 @@ import yaml
 from jarvise_intel.review_settings import DEFAULT_REVIEW_MODEL
 
 # F2: the profile's named provider sends this as max_tokens on every reviewer
-# model call. agent.max_turns 1 is one turn, not one call: the round-6 probe on a
-# real v0.23.4 gateway saw a length continuation, a stream-to-non-stream retry
-# and a drop retry, each a second capped call. With api_max_retries 1 and
-# auto_recovery_cycles 0 no scenario made more than REVIEWER_MAX_MODEL_CALLS_PER_RUN
-# calls (the defaults made 26 on a 5xx outage, plus title calls). See
-# docs/ops/hermes-reviewer.md "Worst case per run".
+# model call. agent.max_turns 1 is one turn, not one call. Round 7, read in the
+# v0.23.4 source and probed on the production image:
+# - the turn loop makes at most one call (max_iterations 1, api_max_retries 1,
+#   auto_recovery_cycles 0, model.streaming false; with streaming on a failed
+#   stream was also re-sent as a non-stream call);
+# - a length stop ends the turn without an answer, so Hermes asks for a summary
+#   (agent/turn_finalizer.py:131-164), and an empty summary is retried once
+#   (agent/chat_completion_helpers.py:2237-2250).
+# OPEN (owner decision): length then an empty summary makes 3 calls, past this
+# bound, and Hermes has no setting that turns the summary off. The bound, the
+# reserve and the worst case below stay at 2 calls until the owner decides; the
+# cap probe fails on the 3-call scenarios, so the gate stays closed.
+# See docs/ops/hermes-reviewer.md "Worst case per run".
 REVIEWER_OUTPUT_TOKEN_CAP = 16_384
 REVIEWER_MAX_TURNS = 1
 REVIEWER_API_MAX_RETRIES = 1
@@ -169,6 +176,17 @@ def _call_count_problems(config: Mapping[str, Any]) -> list[str]:
     ):
         value = agent.get(key)
         if isinstance(value, bool) or value != want:
+            problems.append(key)
+    # Round 7: a failed stream was re-sent as a non-stream call, and a length
+    # stop then added a continuation (3 calls on the production image). With
+    # streaming off a run makes at most REVIEWER_MAX_MODEL_CALLS_PER_RUN calls.
+    model = config.get("model")
+    model = model if isinstance(model, dict) else {}
+    if model.get("streaming") is not False:
+        problems.append("model_streaming")
+    # LOW 11: the two extra-turn guards the profile turns off.
+    for key in ("intent_ack_continuation", "stall_guards"):
+        if agent.get(key) is not False:
             problems.append(key)
     aux = config.get("auxiliary")
     aux = aux if isinstance(aux, dict) else {}

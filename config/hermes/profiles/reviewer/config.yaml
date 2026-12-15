@@ -17,16 +17,23 @@
 # provider override (api_server.py:243-244 has no request_overrides key) and is
 # merged into the chat/completions body (agent/transports/chat_completions.py:
 # 683-687). agent.max_turns: 1 becomes the run's max_iterations
-# (gateway/run.py:1597-1614), but one turn can still make a second call
-# (length continuation, stream retry). api_max_retries 1 and
-# auto_recovery_cycles 0 hold a run to at most 2 calls, each capped; the
-# defaults made 26 calls in a 5xx outage. auxiliary.title_generation is off: on
+# (gateway/run.py:1597-1614), but one turn is not one call: a length stop
+# ends the turn with no answer, Hermes asks for a summary, and an empty summary
+# is retried once, so a run can make 3 calls, each capped (round 7, open owner
+# decision: the reserve covers 2). model.streaming false: with streaming on, a failed stream
+# was also re-sent as a non-stream call (5xx-then-length made 3 calls on the
+# production image, and the summary could add more). api_max_retries 1 and
+# auto_recovery_cycles 0: the defaults made 26 calls in a 5xx outage.
+# auxiliary.title_generation is off: on
 # by default it sends a paid gpt-6.2-sol title call with max_tokens 512, outside
-# the cap. Evidence: docs/ops/evidence/hermes-cap-probe-v0.23.4.json from
-# scripts/hermes-reviewer-cap-probe.py on a real local v0.23.4 gateway.
+# the cap. Evidence: docs/ops/evidence/hermes-cap-probe-v0.23.4.json (source)
+# and hermes-cap-probe-v0.23.4-image.json (the pinned image) from
+# scripts/hermes-reviewer-cap-probe.py. hermes-ingest runs only on these exact
+# bytes (hermes_profile.REVIEWER_PROFILE_SHA256).
 model:
   default: gpt-6.2-sol
   provider: reviewer-openrouter
+  streaming: false
 
 providers:
   reviewer-openrouter:
