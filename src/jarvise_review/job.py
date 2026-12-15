@@ -260,6 +260,23 @@ def _book_unmetered(conn: sqlite3.Connection, signal_id: str, before: float, now
     )
 
 
+def _meter_marker(conn: sqlite3.Connection) -> tuple[Any, ...]:
+    """r7 LOW 3: what a before-read is measured against.
+
+    The meter row, the claims made and the cost booked. Prepare records this
+    before it reads the key and claims only if it is unchanged after, so a
+    claim or a booking that lands during the read cannot leave a stale
+    before-read on the new claim.
+    """
+    meter = conn.execute(
+        "SELECT total_usd, delivery_error FROM hermes_review_budget_alert WHERE month_key = ?", (_METER,)
+    ).fetchone()
+    totals = conn.execute(
+        "SELECT COALESCE(SUM(claim_attempts), 0), COALESCE(SUM(cost_usd), 0) FROM hermes_review"
+    ).fetchone()
+    return (None if meter is None else tuple(meter), tuple(totals))
+
+
 def _claim_open(conn: sqlite3.Connection) -> bool:
     return conn.execute("SELECT 1 FROM hermes_review WHERE status = 'claimed' LIMIT 1").fetchone() is not None
 
@@ -465,12 +482,18 @@ def prepare_review(
         # Round 6: one measurement window at a time. While a claim is open its
         # run may still bill, so a new before-read would split its cost.
         candidate = None if _claim_open(conn) else _next_signal(conn, now_ms, settings)
+        marker = _meter_marker(conn)
     if candidate is None:
         return None
     usage_before = safe_read(default_reader() if read_usage is None else read_usage)
     alert: str | None = None
     claimed: tuple[str, str, sqlite3.Row] | None = None
     with transaction(conn):
+        if _meter_marker(conn) != marker:
+            # r7 LOW 3: something claimed or booked during the key read. The
+            # next tick reads again; nothing is claimed on a stale reading.
+            print("reviewer key read overlapped another claim; claim skipped this tick", flush=True)
+            return None
         release_expired(conn, now_ms, ttl_ms, settings)
         row = None if _claim_open(conn) else _next_signal(conn, now_ms, settings)
         if row is not None:
