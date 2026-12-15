@@ -1263,6 +1263,9 @@ def _arm_fallback(
     if (
         fallback_tokens is None
         or not _key_ok(key, settings)
+        # LOW 8: the fallback must fit the probed worst case under the
+        # settings in force now, exactly as a new claim must.
+        or not worst_case_fits((model, fallback_model), new_reserve, settings)
         or not reservation_allowed(room, new_reserve, cap)
     ):
         total = round(prior + primary_cost, 6)

@@ -151,7 +151,9 @@ def verify_ticket(token: object, key: str, *, now_ms: int) -> dict[str, Any] | N
         return None
     if isinstance(issued, bool) or not isinstance(issued, int) or issued < 0 or issued > exp_ms:
         return None
-    if now_ms > exp_ms:
+    # LOW 10: jobs expires the claim at claimed_at + ttl (now - claimed >= ttl),
+    # so the ticket dies at the same millisecond.
+    if now_ms >= exp_ms:
         return None
     return {
         "attempt": attempt,
