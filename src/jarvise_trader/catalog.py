@@ -851,11 +851,11 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
     _bool("JARVISE_OWN_VM_ON_LY_PROD", True),
     _int(
         "LLM_BUDGET_CAP_USD_MO",
-        50,
+        45,
         0,
         1000000,
         "USD",
-        note="Month cap for reviewer LLM reservations. Owner 2026-12-14.",
+        note="Month cap for reviewer LLM reservations. Owner 2026-12-14; 45 USD owner 2026-12-15 15:31 ICT.",
     ),
     _int(
         "LLM_BUDGET_ALERT_USD_MO",

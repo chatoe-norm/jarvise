@@ -37,7 +37,7 @@ C3 reviewer timeout / cap reached / Hermes down -> Main still sent, reviewer sen
 C4 REVIEWER_ENABLED=0 (default) -> job is no-op, no Hermes call, nothing sent.
 
 ## D. Budget / model / idempotency
-D1 month-to-date >= cap (50) -> no Hermes run; alert at 40.
+D1 month-to-date >= cap (45; 50 before 2026-12-15) -> no Hermes run; alert at 40.
 D2 cost recorded per run in hermes_review.
 D3 primary fails -> one retry on gpt-6.1-sol, message labeled "fallback"; fallback also fails -> cannot_assess, no third try.
 D4 Hermes fallback_providers stays [].

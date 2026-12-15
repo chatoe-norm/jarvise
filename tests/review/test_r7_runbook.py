@@ -70,3 +70,14 @@ def test_r7_runbook_order() -> None:
     positions = [section.index(step) for step in steps]
     assert positions == sorted(positions)
     assert "Do not enable while the cap probe fails" in section
+
+
+def test_owner_cap_45_alert_40_reserve_1() -> None:
+    from jarvise_trader.catalog import settings_catalog
+
+    defaults = {spec.key: spec.default for spec in settings_catalog()}
+    assert defaults["LLM_BUDGET_CAP_USD_MO"] == 45
+    assert defaults["LLM_BUDGET_ALERT_USD_MO"] == 40
+    assert defaults["REVIEWER_MAX_COST_PER_RUN_USD"] == 1.0
+    text = (ROOT / "docs" / "ops" / "hermes-reviewer.md").read_text(encoding="utf-8")
+    assert "default is now **45 USD** (was 50)" in text
