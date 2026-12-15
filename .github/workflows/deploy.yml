@@ -35,3 +35,78 @@ jobs:
             echo "::warning::no tested SHA, or the sudo rule refuses an argument; deploying origin/main without the pin"
             sudo "$script"
           fi
+
+  deploy-partner-pages:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main'
+    # Independent of the VPS deploy-main group, so this never waits on or cancels that deploy.
+    # A newer run waits; it never cancels a Pages deploy mid-way.
+    # Job level, so a run skipped by `if` never takes the pending slot from a green one.
+    # queue: max keeps every waiting run, so a late older CI cannot drop a newer one still waiting.
+    concurrency:
+      group: deploy-partner-pages-main
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # workflow_run checks out the default-branch tip unless ref is the SHA CI tested.
+      # No credential helper: the job only reads that commit.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: web-partner/package-lock.json
+      - name: Build the Partner PWA
+        working-directory: web-partner
+        env:
+          # Vite inlines VITE_* at build time. Passed through env, never interpolated into the script text.
+          VITE_PARTNER_API_BASE: ${{ vars.PARTNER_API_BASE || 'https://partner-api.normfintech.cloud' }}
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+      - name: Deploy web-partner to Cloudflare Pages
+        env:
+          # Passed through env, never interpolated into the script text.
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT || 'normfintech' }}
+          DEPLOY_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CLOUDFLARE_API_TOKEN:-}" || -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]]; then
+            echo "::error::Set repository secrets CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID (Pages deploy cannot run without them)"
+            exit 1
+          fi
+          # Skip when main moved. ls-remote must be exactly <sha><TAB>refs/heads/main or we fail.
+          # Anonymous read: the lookup relies on this repository being public. A failed lookup fails closed with ::error::.
+          if [[ ! "${DEPLOY_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::DEPLOY_SHA must be 40 lowercase hex characters; refusing to upload"
+            exit 1
+          fi
+          if ! tip_line="$(git ls-remote origin refs/heads/main)"; then
+            echo "::error::git ls-remote origin refs/heads/main failed; refusing to upload"
+            exit 1
+          fi
+          tab="$(printf '\t')"
+          tip="${tip_line%%"$tab"*}"
+          ref="${tip_line#*"$tab"}"
+          parsed="${tip}${tab}${ref}"
+          if [[ "$parsed" != "$tip_line" || ! "$tip" =~ ^[0-9a-f]{40}$ || "$ref" != "refs/heads/main" ]]; then
+            echo "::error::git ls-remote origin refs/heads/main returned empty or unexpected output; refusing to upload"
+            exit 1
+          fi
+          if [[ "$tip" != "$DEPLOY_SHA" ]]; then
+            echo "::notice::Pages deploy skipped because main moved past the tested commit ${DEPLOY_SHA} (main is now ${tip})"
+            exit 0
+          fi
+          npx --yes wrangler@4 pages deploy web-partner/dist --project-name "$PAGES_PROJECT" --branch main --commit-hash "$DEPLOY_SHA"
