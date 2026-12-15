@@ -176,6 +176,7 @@ def test_jobs_books_a_failed_runs_real_cost_and_alerts(db: Any) -> None:
 
 NOT_RETRYABLE = (
     "ticket_store",
+    "bundle_size",
     "ticket_key",
     "model",
     "disabled",
@@ -190,7 +191,7 @@ NOT_RETRYABLE = (
 )
 
 
-PRE_HERMES = ("profile_or_key", "token_reuse", "model", "ticket_store")
+PRE_HERMES = ("profile_or_key", "token_reuse", "model", "ticket_store", "bundle_size")
 
 
 @pytest.mark.parametrize("error", NOT_RETRYABLE)

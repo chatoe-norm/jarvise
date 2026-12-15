@@ -38,6 +38,7 @@ from jarvise_review.spend import (
     run_token_cap,
     settle_cost,
     valid_message_id,
+    worst_case_fits,
 )
 from jarvise_review.verdict import decide_output
 from jarvise_trader.settings import TraderSettings
@@ -369,6 +370,11 @@ def prepare_review(
     if max_tokens is None:
         # N3: no enforceable per-run cap for this model and reservation.
         return None
+    fallback = review_text(settings, "REVIEWER_FALLBACK_MODEL")
+    if not worst_case_fits((model, fallback), reserve, settings):
+        # F2: a run could bill more than it reserves at these prices.
+        print("reviewer worst case over reserve", flush=True)
+        return None
     alert: str | None = None
     claimed: tuple[str, str, sqlite3.Row] | None = None
     with transaction(conn):
@@ -525,7 +531,7 @@ _NOT_STARTED = frozenset({(429, "busy")})
 # Decision c: hermes-ingest refused these after spending the ticket and before
 # calling Hermes, and its signed receipt says so. The reservation is refunded,
 # the card ends released, and the owner hears once per error per UTC month.
-_PRE_HERMES = frozenset({"profile_or_key", "token_reuse", "model", "ticket_store"})
+_PRE_HERMES = frozenset({"profile_or_key", "token_reuse", "model", "ticket_store", "bundle_size"})
 _ATTEMPTS = ("primary", "fallback")
 
 

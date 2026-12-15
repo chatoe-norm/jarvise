@@ -8,6 +8,8 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
+from jarvise_intel.hermes_profile import worst_case_run_usd
+from jarvise_intel.review_settings import MAX_REVIEW_BODY_BYTES
 from jarvise_intel.review_usage import token_counts
 from jarvise_review.key_usage import DELTA_FIELD, STATUS_FIELD, STATUS_NO_TOKENS, STATUS_OK
 from jarvise_review.message import send_owner_message
@@ -268,6 +270,24 @@ def run_token_cap(model: str, cap_usd: float, settings: TraderSettings) -> int |
     if tokens < BASELINE_TOKENS:
         return None
     return int(tokens)
+
+
+def worst_case_fits(models: tuple[str, ...], reserve: float, settings: TraderSettings) -> bool:
+    """F2: the probed worst case of one run fits the reservation for every model.
+
+    Uses the highest configured input and output price across the models and
+    the REVIEWER_MAX_BODY_BYTES ceiling. An unpriced model fails.
+    """
+    prices: list[tuple[float, float]] = []
+    for model in models:
+        keys = _PRICE_KEYS.get(model)
+        if keys is None:
+            return False
+        prices.append((review_float(settings, keys[0]), review_float(settings, keys[1])))
+    price_in = max(pair[0] for pair in prices)
+    price_out = max(pair[1] for pair in prices)
+    worst = worst_case_run_usd(MAX_REVIEW_BODY_BYTES, price_in, price_out)
+    return math.isfinite(worst) and math.isfinite(reserve) and worst <= reserve
 
 
 def cost_overrun(cost: float, reserved: float) -> bool:

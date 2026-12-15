@@ -61,7 +61,7 @@ def _refusal(prepared: dict[str, Any], error: str, fallback: bool = False) -> di
     )
 
 
-@pytest.mark.parametrize("error", ["profile_or_key", "token_reuse", "model", "ticket_store"])
+@pytest.mark.parametrize("error", ["profile_or_key", "token_reuse", "model", "ticket_store", "bundle_size"])
 def test_decision_c_pre_hermes_refusal_refunds_and_ends_the_card(db: Any, error: str) -> None:
     sink = Sink()
     prepared = _claim(db, "p1", sink, NOW_MS)

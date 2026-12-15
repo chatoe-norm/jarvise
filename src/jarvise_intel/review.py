@@ -12,7 +12,10 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
+
+import yaml
 
 from jarvise_intel.gateway import (
     TERMINAL_FAIL,
@@ -22,6 +25,7 @@ from jarvise_intel.gateway import (
     RunResult,
     run_research,
 )
+from jarvise_intel.hermes_profile import load_profile_config, profile_problems
 from jarvise_intel.receipt import issue_receipt
 from jarvise_intel.review_admission import release_review, try_acquire_review
 from jarvise_intel.review_settings import ReviewSettings
@@ -43,6 +47,17 @@ MAX_RECEIPT_BYTES = 48 * 1024
 _ACCOUNTING_KEYS = ("ok", "error", "run_id", "model", "usage", "terminal")
 # Hermes v0.23.4 GET /api/sessions/{id}. actual_cost_usd is null in this build.
 _SESSION_COST_KEYS = ("actual_cost_usd", "estimated_cost_usd")
+
+
+def _profile_safe(path: str) -> bool:
+    """F2: the served reviewer profile passes profile_problems (caps, retries, aux lanes)."""
+    if not path:
+        return False
+    try:
+        config = load_profile_config(Path(path))
+    except (OSError, ValueError, yaml.YAMLError):
+        return False
+    return isinstance(config, dict) and profile_problems(config) == []
 
 
 def cannot_assess(error: str, run_id: str | None = None) -> dict[str, Any]:
@@ -164,7 +179,7 @@ def _review(
         return 401, cannot_assess("ticket_bundle")
     bundle: dict[str, Any] = raw_bundle
     base = settings.runs_base()
-    if base is None or not settings.key_usable():
+    if base is None or not settings.key_usable() or not _profile_safe(settings.profile_config):
         return 200, cannot_assess("profile_or_key")
     if settings.tokens_reused():
         return 200, cannot_assess("token_reuse")
@@ -176,6 +191,9 @@ def _review(
     if ticket["attempt"] == "primary" and requested != settings.model:
         return 200, cannot_assess("model")
     payload = json.dumps(bundle, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    if len(payload.encode("utf-8")) > settings.max_body_bytes:
+        # F2: the per-run worst case assumes Hermes gets at most this many bytes.
+        return 200, cannot_assess("bundle_size")
     handle = try_acquire_review(settings.max_concurrency)
     if handle is None:
         return 429, cannot_assess("busy")

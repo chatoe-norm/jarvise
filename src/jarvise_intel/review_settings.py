@@ -12,6 +12,7 @@ import re
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlparse
 
 DEFAULT_REVIEW_PROFILE = "reviewer"
@@ -26,6 +27,10 @@ DEFAULT_REVIEW_MAX_BODY_BYTES = 65536
 # (docs/ops/hermes-reviewer.md "Worst case per run"). A larger value falls back
 # to the default.
 MAX_REVIEW_BODY_BYTES = 65536
+# The repo copy of the profile the hermes init installs (same checkout).
+DEFAULT_PROFILE_CONFIG = (
+    Path(__file__).resolve().parents[2] / "config" / "hermes" / "profiles" / "reviewer" / "config.yaml"
+)
 # Item 5: jobs, hermes-ingest and the n8n workflow speak contract 2 (signed
 # receipts, attempt-bound callbacks, iat_ms tickets). Its paths carry the version.
 REVIEW_CONTRACT = 2
@@ -58,6 +63,9 @@ class ReviewSettings:
     ingest_token: str
     # N2 single-use store. Empty fails closed before Hermes.
     ticket_store_dir: str = ""
+    # F2 runtime gate: the reviewer profile hermes serves (compose mounts
+    # ./config/hermes read-only). Empty or unsafe fails closed before Hermes.
+    profile_config: str = ""
 
     def __repr__(self) -> str:
         return (
@@ -152,6 +160,7 @@ def load_review_settings(env: Mapping[str, str] | None = None) -> ReviewSettings
         ),
         ingest_token=_text(source, "JARVISE_HERMES_INGEST_TOKEN"),
         ticket_store_dir=_ticket_store_dir(source),
+        profile_config=_text_or(source, "JARVISE_HERMES_REVIEW_PROFILE_CONFIG", str(DEFAULT_PROFILE_CONFIG)),
     )
 
 
