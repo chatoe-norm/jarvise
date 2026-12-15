@@ -3,8 +3,8 @@
   "short_name": "NormFintech",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#f4fbf6",
-  "theme_color": "#06C755",
+  "background_color": "#0D152B",
+  "theme_color": "#0D152B",
   "lang": "th",
   "icons": [
     {
