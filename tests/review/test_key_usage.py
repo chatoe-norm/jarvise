@@ -27,9 +27,9 @@ from tests.review.support import (
 )
 
 from jarvise_review import key_usage
-from jarvise_review.job import finish_review, prepare_review
+from jarvise_review.job import finish_review, prepare_review, release_expired
 from jarvise_review.key_usage import STATUS_FIELD, observe_run, read_key_usage
-from jarvise_review.spend import settle_cost
+from jarvise_review.spend import exposure_usd, settle_cost
 
 CARDS = cards_by_id("cards.json")
 PRIMARY = "gpt-6.2-sol"
@@ -463,3 +463,84 @@ def test_claude_low_key_delta_overcount_books_but_keeps_a_valid_review(db: sqlit
     assert row["verdict"] != "cannot_assess"
     assert done.get("verdict") == row["verdict"]
     assert row["cost_usd"] == 1.5
+
+
+def _cycle(
+    db: sqlite3.Connection, signal_id: str, now: int, meter: list[float], billed_after_read: float
+) -> Any:
+    """One serialized run: before-read, a 0.04 USD run read at finish, then late billing."""
+    sink = Sink()
+    insert_signal(db, signal_id, sent_at_ms=now)
+    prepared = prepare_review(
+        db,
+        now_ms=now,
+        settings=enabled_settings(),
+        cards={signal_id: CARDS["P1"]},
+        send=sink,
+        read_usage=lambda _t: meter[0],
+    )
+    assert prepared is not None
+    meter[0] += 0.04
+    finish_review(
+        db,
+        signed(finish_body(prepared, prepared["bundle"], cost_usd=None, extra={"usage": TOKENS})),
+        now_ms=now + 1,
+        settings=enabled_settings(),
+        send=sink,
+        read_usage=lambda _t: meter[0],
+    )
+    meter[0] += billed_after_read
+    return db.execute("SELECT cost_usd FROM hermes_review WHERE signal_id = ?", (signal_id,)).fetchone()[0]
+
+
+def test_r6_billing_after_the_after_read_is_booked_at_the_next_claim(db: sqlite3.Connection) -> None:
+    meter = [10.0]
+    assert _cycle(db, "a1", NOW_MS, meter, 0.03) == pytest.approx(0.04)
+    # 0.03 USD landed after a1's after-read. Nobody booked it; the next claim does.
+    second = _cycle(db, "a2", NOW_MS + 60_000, meter, 0.0)
+    assert second == pytest.approx(0.04 + 0.03)
+    total = db.execute("SELECT SUM(cost_usd) FROM hermes_review").fetchone()[0]
+    assert total == pytest.approx(meter[0] - 10.0)
+    assert exposure_usd(db, NOW_MS + 120_000) == pytest.approx(0.11)
+    # A third run with no late billing books only itself.
+    assert _cycle(db, "a3", NOW_MS + 120_000, meter, 0.0) == pytest.approx(0.04)
+
+
+def test_r6_a_provisional_overbooking_is_not_booked_twice(db: sqlite3.Connection) -> None:
+    """An expired claim booked its 1 USD reservation; its real 0.04 USD bill adds nothing later."""
+    meter = [10.0]
+    sink = Sink()
+    insert_signal(db, "e1", sent_at_ms=NOW_MS)
+    prepared = prepare_review(
+        db,
+        now_ms=NOW_MS,
+        settings=enabled_settings(),
+        cards={"e1": CARDS["P1"]},
+        send=sink,
+        read_usage=lambda _t: meter[0],
+    )
+    assert prepared is not None
+    meter[0] += 0.04
+    release_expired(db, NOW_MS + 600_000, 600_000, enabled_settings())
+    assert _cycle(db, "e2", NOW_MS + 700_000, meter, 0.0) == pytest.approx(0.04)
+    assert db.execute("SELECT SUM(cost_usd) FROM hermes_review").fetchone()[0] == pytest.approx(1.04)
+
+
+def test_r6_a_second_claim_waits_for_the_open_one(db: sqlite3.Connection) -> None:
+    sink = Sink()
+    insert_signal(db, "w1", sent_at_ms=NOW_MS)
+    insert_signal(db, "w2", sent_at_ms=NOW_MS + 1)
+    cards = {"w1": CARDS["P1"], "w2": CARDS["P1"]}
+    first = prepare_review(db, now_ms=NOW_MS, settings=enabled_settings(), cards=cards, send=sink)
+    assert first is not None
+    assert prepare_review(db, now_ms=NOW_MS + 2, settings=enabled_settings(), cards=cards, send=sink) is None
+    finish_review(
+        db,
+        signed(finish_body(first, first["bundle"], cost_usd=0.04, extra={"usage": TOKENS})),
+        now_ms=NOW_MS + 3,
+        settings=enabled_settings(),
+        send=sink,
+    )
+    assert (
+        prepare_review(db, now_ms=NOW_MS + 4, settings=enabled_settings(), cards=cards, send=sink) is not None
+    )

@@ -203,6 +203,59 @@ def _watermark(settings: TraderSettings, now_ms: int) -> int:
     return start
 
 
+_METER = "meter:openrouter_key"
+_METER_BOOKED = "booked_micro:"
+
+
+def _book_unmetered(conn: sqlite3.Connection, signal_id: str, before: float, now_ms: int) -> float:
+    """MED late billing: book key usage that no run's delta or booking covered.
+
+    The meter keeps the key total at the last before-read and the sum of every
+    booked reviewer cost at that moment. Claims are serialized, so at the next
+    before-read the key may only have moved by what was booked since, plus
+    billing nobody saw: a run billed after its after-read, a run whose claim
+    closed without a read, or a late reconcile that read no delta. That rest is
+    booked on the new claim, so the month cap counts it. A shortfall (a
+    provisional reservation above the real cost) is not refunded. Returns the
+    amount booked.
+    """
+    booked = conn.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM hermes_review").fetchone()[0]
+    meter = conn.execute(
+        "SELECT total_usd, delivery_error FROM hermes_review_budget_alert WHERE month_key = ?", (_METER,)
+    ).fetchone()
+    gap = 0.0
+    if meter is not None and isinstance(meter[1], str) and meter[1].startswith(_METER_BOOKED):
+        try:
+            base_booked = int(meter[1][len(_METER_BOOKED) :]) / 1_000_000
+        except ValueError:
+            base_booked = float(booked)
+        accounted = float(meter[0]) + (float(booked) - base_booked)
+        gap = round(before - accounted, 6)
+    if gap > 0:
+        conn.execute(
+            "UPDATE hermes_review SET cost_usd = cost_usd + ? WHERE signal_id = ? AND status = 'claimed'",
+            (gap, signal_id),
+        )
+        print(f"reviewer unmetered key usage {gap:.6f} USD booked on the new claim", flush=True)
+        booked = float(booked) + gap
+    conn.execute(
+        """
+        INSERT INTO hermes_review_budget_alert (month_key, sent_at_ms, total_usd, delivery, delivery_error)
+        VALUES (?, ?, ?, 'meter', ?)
+        ON CONFLICT(month_key) DO UPDATE SET
+            sent_at_ms = excluded.sent_at_ms,
+            total_usd = excluded.total_usd,
+            delivery_error = excluded.delivery_error
+        """,
+        (_METER, now_ms, before, _METER_BOOKED + str(int(round(float(booked) * 1_000_000)))),
+    )
+    return max(gap, 0.0)
+
+
+def _claim_open(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM hermes_review WHERE status = 'claimed' LIMIT 1").fetchone() is not None
+
+
 def _next_signal(conn: sqlite3.Connection, now_ms: int, settings: TraderSettings) -> sqlite3.Row | None:
     """Next card with a sent time at or after the watermark. Status may have moved on."""
     floor = _watermark(settings, now_ms)
@@ -389,7 +442,9 @@ def prepare_review(
     claimed: tuple[str, str, sqlite3.Row] | None = None
     with transaction(conn):
         release_expired(conn, now_ms, ttl_ms, settings)
-        row = _next_signal(conn, now_ms, settings)
+        # Round 6: one measurement window at a time. While a claim is open its
+        # run may still bill, so a new before-read would split its cost.
+        row = None if _claim_open(conn) else _next_signal(conn, now_ms, settings)
         if row is not None:
             exposure = exposure_usd(conn, now_ms)
             if not reservation_allowed(exposure, reserve, cap):
@@ -431,6 +486,8 @@ def prepare_review(
             """,
             (model, usage_before, signal_id),
         )
+        if usage_before is not None:
+            _book_unmetered(conn, signal_id, usage_before, now_ms)
         conn.commit()
         return {
             "signal_id": signal_id,

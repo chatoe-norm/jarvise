@@ -201,16 +201,16 @@ def test_d7_parallel_claims_cannot_pass_the_cap(tmp_path: Path) -> None:
     for thread in threads:
         thread.join(timeout=60)
     assert errors == []
-    assert sum(item is not None for item in results) == 5
+    # Round 6: claims are serialized (one key-usage window at a time), so one wins.
+    assert sum(item is not None for item in results) == 1
     check = open_review_db(path)
     try:
         claimed = check.execute(
             "SELECT COALESCE(SUM(reserved_usd), 0) FROM hermes_review WHERE status = 'claimed'"
         ).fetchone()
         assert claimed is not None
-        assert claimed[0] == 50
-        assert len(check.execute("SELECT signal_id FROM hermes_review").fetchall()) == 5
-        assert len(alerts) == 1
-        assert alerts[0].startswith("LLM budget alert")
+        assert claimed[0] == 10
+        assert len(check.execute("SELECT signal_id FROM hermes_review").fetchall()) == 1
+        assert alerts == []
     finally:
         check.close()

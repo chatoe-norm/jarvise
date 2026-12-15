@@ -81,7 +81,9 @@ def test_decision_c_pre_hermes_refusal_refunds_and_ends_the_card(db: Any, error:
     assert again is None
 
 
-def test_decision_c_alerts_once_per_error_per_month(db: Any) -> None:
+def test_decision_c_alerts_once_per_error_per_month(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The key does not move: no run started, so the meter books nothing either.
+    monkeypatch.setattr("jarvise_review.key_usage.read_key_usage", lambda *_a, **_k: 10.0)
     sink = Sink()
     for n, signal_id in enumerate(("p1", "p2", "p3")):
         now = NOW_MS + n * 120_000
