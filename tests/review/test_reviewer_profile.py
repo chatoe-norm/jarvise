@@ -320,19 +320,40 @@ def test_r6_probe_evidence_counts_every_paid_call() -> None:
 
     text = (ROOT / "scripts" / "hermes-reviewer-cap-probe.py").read_text(encoding="utf-8")
     assert "MAX_MODEL_CALLS_PER_RUN = REVIEWER_MAX_MODEL_CALLS_PER_RUN\n" in text
-    report = json.loads((ROOT / "docs" / "ops" / "evidence" / "hermes-cap-probe-v0.23.4.json").read_text())
-    assert report["pass"] is True
-    assert report["hermes_commit"] == "8fc0374447313e276f6b9a2764bfc750190c966a"
-    assert report["openai_sdk"] == ["2.54.0"]
-    assert report["profile"] == "config/hermes/profiles/reviewer/config.yaml"
-    assert {item["scenario"] for item in report["results"]} >= {"stop", "length", "error5xx_all", "drop_all"}
-    for item in report["results"]:
-        posts = [req for req in item["requests"] if req["method"] == "POST"]
-        assert 1 <= len(posts) <= REVIEWER_MAX_MODEL_CALLS_PER_RUN, item["scenario"]
-        for req in posts:
-            assert req["body"]["max_tokens"] == REVIEWER_OUTPUT_TOKEN_CAP
-            assert req["body"]["model"] == "gpt-6.2-sol"
-            assert req["tools"] == 0
+    # Round 7: the 3-call runs are an open owner decision; the gate fails on them.
+    open_three = {"length_then_empty", "reasoning_cut"}
+    for name, target in (
+        ("hermes-cap-probe-v0.23.4.json", "source"),
+        ("hermes-cap-probe-v0.23.4-image.json", "image"),
+    ):
+        report = json.loads((ROOT / "docs" / "ops" / "evidence" / name).read_text())
+        assert report["target"] == target
+        assert report["pass"] is False
+        assert {item["scenario"] for item in report["results"] if not item["pass"]} == open_three
+        assert report["openai_sdk"] == ["2.54.0"]
+        assert report["profile"] == "config/hermes/profiles/reviewer/config.yaml"
+        assert {item["scenario"] for item in report["results"]} >= {
+            "stop",
+            "length",
+            "error5xx_all",
+            "drop_all",
+        }
+        for item in report["results"]:
+            posts = [req for req in item["requests"] if req["method"] == "POST"]
+            bound = 3 if item["scenario"] in open_three else REVIEWER_MAX_MODEL_CALLS_PER_RUN
+            assert 1 <= len(posts) == item["expected_model_calls"] <= bound, item["scenario"]
+            assert all(check for key, check in item["checks"].items() if key != "count"), item["scenario"]
+            for req in posts:
+                assert req["body"]["max_tokens"] == REVIEWER_OUTPUT_TOKEN_CAP
+                assert req["body"]["model"] == "gpt-6.2-sol"
+                assert not req["body"].get("stream")
+                assert req["tools"] == 0
+        if target == "source":
+            assert report["hermes_commit"] == "8fc0374447313e276f6b9a2764bfc750190c966a"
+        else:
+            assert report["image_manifest_sha256"] == (
+                "3bc37fd8546e90fc41fe0d29511b4052840c281617cbcec6093bfe03d86a4ad9"
+            )
 
 
 def test_r6_runbook_drains_gates_and_smokes_before_enabling() -> None:

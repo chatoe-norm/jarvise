@@ -1,0 +1,2107 @@
+{
+  "deadline_s": 60.0,
+  "image_manifest_sha256": "3bc37fd8546e90fc41fe0d29511b4052840c281617cbcec6093bfe03d86a4ad9",
+  "max_model_calls_per_run": 2,
+  "openai_sdk": [
+    "2.54.0"
+  ],
+  "pass": false,
+  "patched_files_sha256": {
+    "gateway/platforms/api_server_runs.py": "b6f97817640e1058ee6dc0474deea4a073cb7eefe0fd57f437378b939f10f66f",
+    "gateway/run_turn_runner.py": "5b439785aa64aad5993c5dd41670d7b48b43bc353db6cd9fca9c00d3e091939b",
+    "gateway/session_results.py": "1d39bdf69560ab956c0db8d9f8cf34c72c69a5fbbd33cc0350460d5e6cf7a58f"
+  },
+  "profile": "config/hermes/profiles/reviewer/config.yaml",
+  "profile_sha256": "94ba6e4d8b886dee8ac2c70794c386fb22cdc4be7030a06b958b5a9b03d69b86",
+  "python": [
+    "3.14.9"
+  ],
+  "results": [
+    {
+      "big_bundle": false,
+      "calls": [
+        "ok"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 1,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 2908,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58407.0
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58407.0
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58407.1
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 58407.1
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 58407.1
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_a4d5b701f88b6c225c7cc071"
+          },
+          "message_bytes": 2916,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58410.2,
+          "tools": 0
+        }
+      ],
+      "scenario": "stop",
+      "seconds": 13,
+      "status": "completed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 1,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 6
+      }
+    },
+    {
+      "big_bundle": false,
+      "calls": [
+        "length"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 2,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 3349,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58442.9
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58442.9
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58442.9
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 58442.9
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 58443.0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_aaeb653a3699a810d0d1c413"
+          },
+          "message_bytes": 2916,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58446.2,
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_aaeb653a3699a810d0d1c413"
+          },
+          "message_bytes": 3357,
+          "messages": 4,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58446.2,
+          "tools": 0
+        }
+      ],
+      "scenario": "length",
+      "seconds": 14,
+      "status": "failed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 0
+      }
+    },
+    {
+      "big_bundle": false,
+      "calls": [
+        "e500",
+        "ok"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 1,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 2908,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58478.7
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58478.7
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58478.7
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 58478.7
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 58478.8
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_156fc8a0842fc3401dc9d732"
+          },
+          "message_bytes": 2916,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58481.9,
+          "tools": 0
+        }
+      ],
+      "scenario": "error5xx",
+      "seconds": 13,
+      "status": "failed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 0
+      }
+    },
+    {
+      "big_bundle": false,
+      "calls": [
+        "e500"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 1,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 2908,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58514.3
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58514.3
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58514.4
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 58514.4
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 58514.4
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_3e87a1deb7d505a0a56d0c37"
+          },
+          "message_bytes": 2916,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58517.6,
+          "tools": 0
+        }
+      ],
+      "scenario": "error5xx_all",
+      "seconds": 13,
+      "status": "failed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 0
+      }
+    },
+    {
+      "big_bundle": false,
+      "calls": [
+        "e429"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 1,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 2908,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58550.2
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58550.2
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58550.2
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 58550.2
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 58550.3
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_272cfe71bebbe493a0480680"
+          },
+          "message_bytes": 2916,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58553.3,
+          "tools": 0
+        }
+      ],
+      "scenario": "rate429_all",
+      "seconds": 14,
+      "status": "failed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 0
+      }
+    },
+    {
+      "big_bundle": false,
+      "calls": [
+        "drop",
+        "ok"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 1,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 2908,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58585.7
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58585.7
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58585.7
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 58585.7
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 58585.8
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_7894e7ab43aa57e405e93f4b"
+          },
+          "message_bytes": 2916,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58588.9,
+          "tools": 0
+        }
+      ],
+      "scenario": "drop",
+      "seconds": 13,
+      "status": "completed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 1,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 6
+      }
+    },
+    {
+      "big_bundle": false,
+      "calls": [
+        "drop"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 1,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 2908,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58621.4
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58621.4
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58621.4
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 58621.4
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 58621.5
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_0b3174d4bdabf6f1da4b09f8"
+          },
+          "message_bytes": 2916,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58624.6,
+          "tools": 0
+        }
+      ],
+      "scenario": "drop_all",
+      "seconds": 13,
+      "status": "completed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 1,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 6
+      }
+    },
+    {
+      "big_bundle": false,
+      "calls": [
+        "empty"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 1,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 2908,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58657.3
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58657.3
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58657.3
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 58657.3
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 58657.4
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_833d488782d3193d5f99750b"
+          },
+          "message_bytes": 2916,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58660.6,
+          "tools": 0
+        }
+      ],
+      "scenario": "empty_all",
+      "seconds": 14,
+      "status": "failed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 5
+      }
+    },
+    {
+      "big_bundle": false,
+      "calls": [
+        "e500",
+        "length"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 1,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 2908,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58693.3
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58693.3
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58693.3
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 58693.3
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 58693.3
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_9c4cbf59c45a2a0a065ebc36"
+          },
+          "message_bytes": 2916,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58696.5,
+          "tools": 0
+        }
+      ],
+      "scenario": "e500_then_length",
+      "seconds": 13,
+      "status": "failed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 0
+      }
+    },
+    {
+      "big_bundle": false,
+      "calls": [
+        "drop",
+        "length"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 1,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 2908,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58729.0
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58729.0
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58729.0
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 58729.0
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 58729.0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_8774f95503a2aeebebd5a6d1"
+          },
+          "message_bytes": 2916,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58732.2,
+          "tools": 0
+        }
+      ],
+      "scenario": "drop_then_length",
+      "seconds": 13,
+      "status": "completed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 1,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 6
+      }
+    },
+    {
+      "big_bundle": false,
+      "calls": [
+        "length",
+        "e500"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 2,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 3349,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58764.7
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58764.7
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58764.8
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 58764.8
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 58764.8
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_673c8d548b82b2a5edf3ddd7"
+          },
+          "message_bytes": 2916,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58768.0,
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_673c8d548b82b2a5edf3ddd7"
+          },
+          "message_bytes": 3357,
+          "messages": 4,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58768.0,
+          "tools": 0
+        }
+      ],
+      "scenario": "length_then_e500",
+      "seconds": 13,
+      "status": "failed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 0
+      }
+    },
+    {
+      "big_bundle": false,
+      "calls": [
+        "length",
+        "drop"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 2,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 3349,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58800.5
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58800.5
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58800.5
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 58800.5
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 58800.5
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_12b315d83ad6656c824d2533"
+          },
+          "message_bytes": 2916,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58803.6,
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_12b315d83ad6656c824d2533"
+          },
+          "message_bytes": 3357,
+          "messages": 4,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58803.7,
+          "tools": 0
+        }
+      ],
+      "scenario": "length_then_drop",
+      "seconds": 13,
+      "status": "failed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 0
+      }
+    },
+    {
+      "big_bundle": false,
+      "calls": [
+        "e429",
+        "e500"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 1,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 2908,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58836.2
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58836.2
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58836.2
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 58836.2
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 58836.2
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_52ace442988e9c685a94f355"
+          },
+          "message_bytes": 2916,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58839.5,
+          "tools": 0
+        }
+      ],
+      "scenario": "e429_then_e500",
+      "seconds": 13,
+      "status": "failed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 0
+      }
+    },
+    {
+      "big_bundle": false,
+      "calls": [
+        "e500",
+        "drop"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 1,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 2908,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58872.2
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58872.2
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58872.2
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 58872.2
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 58872.2
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_789c3f2f3e1586caf69eb29a"
+          },
+          "message_bytes": 2916,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58875.5,
+          "tools": 0
+        }
+      ],
+      "scenario": "e500_then_drop",
+      "seconds": 14,
+      "status": "failed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 0
+      }
+    },
+    {
+      "big_bundle": false,
+      "calls": [
+        "drop",
+        "e500"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 1,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 2908,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58908.0
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58908.0
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58908.1
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 58908.1
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 58908.1
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_27afd88cc35f0aba58b3dc62"
+          },
+          "message_bytes": 2916,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58911.2,
+          "tools": 0
+        }
+      ],
+      "scenario": "drop_then_e500",
+      "seconds": 13,
+      "status": "completed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 1,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 6
+      }
+    },
+    {
+      "big_bundle": false,
+      "calls": [
+        "empty",
+        "length"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 1,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 2908,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58943.7
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58943.8
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58943.8
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 58943.8
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 58943.8
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_37bbb2d143618952231f1915"
+          },
+          "message_bytes": 2916,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58947.1,
+          "tools": 0
+        }
+      ],
+      "scenario": "empty_then_length",
+      "seconds": 14,
+      "status": "failed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 5
+      }
+    },
+    {
+      "big_bundle": false,
+      "calls": [
+        "length",
+        "empty"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": false,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 3,
+      "max_message_bytes": 3357,
+      "model_calls": 3,
+      "other_output_bounds": [],
+      "pass": false,
+      "prompt_overhead_bytes": 3349,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58979.6
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58979.6
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 58979.7
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 58979.7
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 58979.7
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_f028fe546838833ded7e5a54"
+          },
+          "message_bytes": 2916,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58982.9,
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_f028fe546838833ded7e5a54"
+          },
+          "message_bytes": 3357,
+          "messages": 4,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58982.9,
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_f028fe546838833ded7e5a54"
+          },
+          "message_bytes": 3357,
+          "messages": 4,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 58982.9,
+          "tools": 0
+        }
+      ],
+      "scenario": "length_then_empty",
+      "seconds": 13,
+      "status": "failed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 0
+      }
+    },
+    {
+      "big_bundle": false,
+      "calls": [
+        "hang",
+        "ok"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 1,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 2908,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 59015.7
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 59015.7
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 59015.7
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 59015.7
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 59015.8
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_b2afcd827c7e542ff282e418"
+          },
+          "message_bytes": 2916,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 59019.1,
+          "tools": 0
+        }
+      ],
+      "scenario": "hang",
+      "seconds": 178,
+      "status": "cancelled",
+      "stopped_at_deadline": true,
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 0
+      }
+    },
+    {
+      "big_bundle": false,
+      "calls": [
+        "hang"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 1,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 2908,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 59216.7
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 59216.7
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 59216.7
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 59216.7
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 59216.8
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_0ffabef7aba8fcaf46fad7a0"
+          },
+          "message_bytes": 2916,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 59219.9,
+          "tools": 0
+        }
+      ],
+      "scenario": "hang_all",
+      "seconds": 178,
+      "status": "cancelled",
+      "stopped_at_deadline": true,
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 0
+      }
+    },
+    {
+      "big_bundle": false,
+      "calls": [
+        "reason"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 1,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 2908,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 59417.2
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 59417.2
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 59417.2
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 59417.2
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 59417.3
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_9e84f545a1b3cfc5ae0a1f0d"
+          },
+          "message_bytes": 2916,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 59420.5,
+          "tools": 0
+        }
+      ],
+      "scenario": "reasoning",
+      "seconds": 13,
+      "status": "completed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 900,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 905
+      }
+    },
+    {
+      "big_bundle": false,
+      "calls": [
+        "reason_cut"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": false,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 3,
+      "max_message_bytes": 3288,
+      "model_calls": 3,
+      "other_output_bounds": [],
+      "pass": false,
+      "prompt_overhead_bytes": 3280,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 59453.0
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 59453.0
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 59453.0
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 59453.0
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 59453.0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_42bc2c40f29df3749c943e93"
+          },
+          "message_bytes": 2916,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 59456.1,
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_42bc2c40f29df3749c943e93"
+          },
+          "message_bytes": 3288,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 59456.1,
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_42bc2c40f29df3749c943e93"
+          },
+          "message_bytes": 3288,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 59456.1,
+          "tools": 0
+        }
+      ],
+      "scenario": "reasoning_cut",
+      "seconds": 13,
+      "status": "failed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 0
+      }
+    },
+    {
+      "big_bundle": true,
+      "calls": [
+        "ok"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 1,
+      "max_message_bytes": 68450,
+      "model_calls": 1,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 2908,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 59488.7
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 59488.7
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 59488.7
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 59488.7
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 59488.7
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_96118ebeef7d1398551cf935"
+          },
+          "message_bytes": 68450,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 59491.9,
+          "tools": 0
+        }
+      ],
+      "scenario": "big_stop",
+      "seconds": 14,
+      "status": "completed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 1,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 6
+      }
+    },
+    {
+      "big_bundle": true,
+      "calls": [
+        "length"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 400000,
+      "expected_model_calls": 2,
+      "max_message_bytes": 68891,
+      "model_calls": 2,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 3349,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 59524.4
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 59524.5
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 59524.5
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 59524.5
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 59524.5
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_68ecd27a0991347dbeb90760"
+          },
+          "message_bytes": 68450,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 59527.7,
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_68ecd27a0991347dbeb90760"
+          },
+          "message_bytes": 68891,
+          "messages": 4,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 59527.7,
+          "tools": 0
+        }
+      ],
+      "scenario": "big_length",
+      "seconds": 13,
+      "status": "failed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 0
+      }
+    },
+    {
+      "big_bundle": true,
+      "calls": [
+        "ok"
+      ],
+      "cap": 16384,
+      "checks": {
+        "capped": true,
+        "count": true,
+        "no_other_output_bound": true,
+        "no_stream": true,
+        "no_tools": true,
+        "overhead": true,
+        "profile_unchanged": true,
+        "reasoning_in_output": true
+      },
+      "context_length": 64000,
+      "expected_model_calls": 1,
+      "max_message_bytes": 68450,
+      "model_calls": 1,
+      "other_output_bounds": [],
+      "pass": true,
+      "prompt_overhead_bytes": 2908,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 59560.4
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 59560.4
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models",
+          "t": 59560.4
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol",
+          "t": 59560.4
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "t": 59560.4
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_d65a98b382ac758eafc84a72"
+          },
+          "message_bytes": 68450,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "t": 59563.7,
+          "tools": 0
+        }
+      ],
+      "scenario": "big_small_context",
+      "seconds": 14,
+      "status": "completed",
+      "stopped_at_deadline": false,
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 1,
+        "runtime": {
+          "model": "gpt-6.2-sol",
+          "provider": "openrouter",
+          "requested": {
+            "model": "gpt-6.2-sol",
+            "provider": "openrouter"
+          },
+          "route_source": "global"
+        },
+        "total_tokens": 6
+      }
+    }
+  ],
+  "sweep": null,
+  "target": "image"
+}
