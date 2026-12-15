@@ -542,7 +542,8 @@ def _arm_adapter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("JARVISE_HERMES_REVIEW_TICKET_KEY", TICKET_KEY)
     monkeypatch.setenv("HERMES_REVIEWER_ENABLED", "1")
     monkeypatch.setenv(
-        "JARVISE_HERMES_REVIEW_PROFILE_CONFIG", str(ROOT / "config" / "hermes" / "profiles" / "reviewer" / "config.yaml")
+        "JARVISE_HERMES_REVIEW_PROFILE_CONFIG",
+        str(ROOT / "config" / "hermes" / "profiles" / "reviewer" / "config.yaml"),
     )
     monkeypatch.delenv("JARVISE_HERMES_REVIEW_PROFILE", raising=False)
     monkeypatch.delenv("REVIEWER_MODEL", raising=False)

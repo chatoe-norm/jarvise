@@ -131,6 +131,9 @@ def test_r7_low12_a_worst_case_refusal_still_drains_and_alerts_once(db: sqlite3.
     assert [text for text in sink.texts if "worst case" in text] != []
     assert prepare_review(db, now_ms=later + 60_000, settings=pricey, cards={}, send=sink) is None
     assert len([text for text in sink.texts if "worst case" in text]) == 1
-    assert db.execute(
-        "SELECT COUNT(*) FROM hermes_review_budget_alert WHERE month_key LIKE 'refusal:worst_case:%'"
-    ).fetchone()[0] == 1
+    assert (
+        db.execute(
+            "SELECT COUNT(*) FROM hermes_review_budget_alert WHERE month_key LIKE 'refusal:worst_case:%'"
+        ).fetchone()[0]
+        == 1
+    )
