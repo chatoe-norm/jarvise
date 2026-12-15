@@ -37,11 +37,12 @@ from jarvise_intel.review_settings import DEFAULT_REVIEW_MODEL
 #   (agent/chat_completion_helpers.py:2237-2250).
 # So a run makes at most 3 calls (length, empty summary, its retry). Hermes has
 # no setting that turns the summary off. Round 8 (owner option c): the request
-# body is capped at 32 KiB (review_settings.MAX_REVIEW_BODY_BYTES) and the
-# output at 12,627 tokens per call, so the 3-call worst case is 0.99999 USD at
-# gpt-6.2-sol prices, inside the 1 USD reserve (worst_case_run_usd).
+# body is capped at 32 KiB (review_settings.MAX_REVIEW_BODY_BYTES). Round 9: the
+# output is capped at 11,700 tokens per call and each call may resend every
+# earlier answer, so the 3-call worst case is 0.98289 USD at gpt-6.2-sol
+# prices, 1.7% under the 1 USD reserve (worst_case_run_usd).
 # See docs/ops/hermes-reviewer.md "Worst case per run".
-REVIEWER_OUTPUT_TOKEN_CAP = 12_627
+REVIEWER_OUTPUT_TOKEN_CAP = 11_700
 REVIEWER_MAX_TURNS = 1
 REVIEWER_API_MAX_RETRIES = 1
 REVIEWER_AUTO_RECOVERY_CYCLES = 0
@@ -56,7 +57,7 @@ OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 # "profile_sha256", "pass": true; tests check both). hermes-ingest runs a review
 # only when the file Hermes serves has these bytes. Changing the profile means
 # re-running the probe and updating this pin and the evidence together.
-REVIEWER_PROFILE_SHA256 = "5eec517c175cae801ffe7d0e8e0f1052a549c943f75e99e43f510de1c7ed2913"
+REVIEWER_PROFILE_SHA256 = "6fa673a3b52a6b83f7a0687a78441e3b2b15ecaf15240d3b430a1a55bb4abb4d"
 _SERVED_PROFILE_MAX_BYTES = 1 << 20
 
 # Sorted names produced by the composite expansion above. Count is 14.
@@ -252,17 +253,23 @@ def _call_count_problems(config: Mapping[str, Any]) -> list[str]:
     return problems
 
 
-def worst_case_run_usd(body_bytes: int, input_per_mtok: float, output_per_mtok: float) -> float:
-    """F2: the most one run can bill, every byte a token, every call at the cap.
+def worst_case_run_tokens(body_bytes: int) -> tuple[int, int]:
+    """F2: the most input and output tokens one run can report, every byte a token.
 
     Each of the REVIEWER_MAX_MODEL_CALLS_PER_RUN calls sends the body plus
-    REVIEWER_PROMPT_OVERHEAD_BYTES and returns at most the output cap. A second
-    call may also resend the first call's output as input (continuation).
+    REVIEWER_PROMPT_OVERHEAD_BYTES and returns at most the output cap. Round 9:
+    call n may also resend all n - 1 earlier answers, so the resent output is
+    C * (C - 1) / 2 caps (call 2 resends one, call 3 resends two).
     """
     calls = REVIEWER_MAX_MODEL_CALLS_PER_RUN
     prompt = body_bytes + REVIEWER_PROMPT_OVERHEAD_BYTES
-    input_tokens = calls * prompt + (calls - 1) * REVIEWER_OUTPUT_TOKEN_CAP
-    output_tokens = calls * REVIEWER_OUTPUT_TOKEN_CAP
+    resent = calls * (calls - 1) // 2 * REVIEWER_OUTPUT_TOKEN_CAP
+    return calls * prompt + resent, calls * REVIEWER_OUTPUT_TOKEN_CAP
+
+
+def worst_case_run_usd(body_bytes: int, input_per_mtok: float, output_per_mtok: float) -> float:
+    """F2: the most one run can bill (worst_case_run_tokens at these prices)."""
+    input_tokens, output_tokens = worst_case_run_tokens(body_bytes)
     return (input_tokens * input_per_mtok + output_tokens * output_per_mtok) / 1_000_000
 
 

@@ -98,13 +98,14 @@ def test_the_runbook_states_the_round8_3_call_bound() -> None:
     text = (ROOT / "docs" / "ops" / "hermes-reviewer.md").read_text(encoding="utf-8")
     section = text[text.index("### Worst case per run") : text.index("## Round 5 (owner OK")]
     for phrase in (
-        "owner option (c), probe PASS",
+        "probe PASS, 1.7% headroom",
         "1.4336 USD",
         "model.streaming: false",
-        "3 · (32,768 + 16,384) + 2 · 12,627 = 172,710",
-        "3 · 12,627 = 37,881",
-        "0.99999 USD",
-        "= 32,769 bytes",
+        "3 · (32,768 + 16,384) + 3 · 11,700 = 182,556",
+        "3 · 11,700 = 35,100",
+        "0.98289 USD",
+        "= 35,049 bytes",
+        "217,656 tokens",
     ):
         assert phrase in section, phrase
 
@@ -126,6 +127,60 @@ def test_probe_counts_fail_a_case_with_no_call_or_past_the_bound() -> None:
     assert (ok(3, 3), ok(2, 3), ok(4, 4)) == (True, False, False)
 
 
+@pytest.mark.parametrize("shard", ["1/1", "3/3", "0/0", "-1/3", "x/3", "1"])
+def test_r9_a_sweep_shard_that_runs_nothing_is_refused(monkeypatch: pytest.MonkeyPatch, shard: str) -> None:
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location(
+        "cap_probe_shard", ROOT / "scripts" / "hermes-reviewer-cap-probe.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["cap_probe_shard"] = module
+    spec.loader.exec_module(module)
+    ran: list[str] = []
+
+    def fake_run(name: str, *_args: object) -> dict[str, bool]:
+        ran.append(name)
+        return {"pass": True}
+
+    monkeypatch.setattr(module, "run_scenario", fake_run)
+    argv = ["probe", "--hermes-src", "/nonexistent", "--sweep", "e500,drop", "--depth", "1", "--shard", shard]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as exc:
+        module.main()
+    assert exc.value.code == 2
+    assert ran == []
+    # r8 LOW 5: a report with no case fails; all([]) would pass it.
+    assert module.report_passes([]) is False
+    assert module.report_passes([{"pass": True}]) is True
+    assert (
+        module.report_passes([{"pass": True}, {"scenario": "x", "error": "gateway did not start"}]) is False
+    )
+
+
+def test_r9_the_resend_check_allows_n_earlier_answers_on_call_n() -> None:
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location(
+        "cap_probe_resend", ROOT / "scripts" / "hermes-reviewer-cap-probe.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["cap_probe_resend"] = module
+    spec.loader.exec_module(module)
+    ok = module.resend_within_envelope
+    cap = 11_700
+    # The source probe's full_length_then_empty: 3,212 / 15,351 / 15,351 bytes beyond the input.
+    assert ok([3_212, 15_351, 15_351], cap) is True
+    assert ok([16_384, 16_384 + cap, 16_384 + 2 * cap], cap) is True
+    assert ok([16_385], cap) is False
+    assert ok([3_000, 16_384 + cap + 1], cap) is False
+    assert ok([3_000], None) is False
+
+
 def test_probe_scenarios_expect_the_3_call_runs() -> None:
     import importlib.util
     import sys
@@ -140,9 +195,11 @@ def test_probe_scenarios_expect_the_3_call_runs() -> None:
     assert module.MAX_MODEL_CALLS_PER_RUN == REVIEWER_MAX_MODEL_CALLS_PER_RUN == 3
     assert module.SCENARIOS["length_then_empty"].expected == 3
     assert module.SCENARIOS["reasoning_cut"].expected == 3
+    # Round 9: a full-cap first answer, then an empty summary and its retry.
+    assert module.SCENARIOS["full_length_then_empty"].expected == 3
     assert all(
         s.expected <= 2
         for n, s in module.SCENARIOS.items()
-        if n not in {"length_then_empty", "reasoning_cut"}
+        if n not in {"length_then_empty", "reasoning_cut", "full_length_then_empty"}
     )
     assert Path(module.PROFILE) == PROFILE

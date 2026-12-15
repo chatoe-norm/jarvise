@@ -19,9 +19,9 @@
 # 683-687). agent.max_turns: 1 becomes the run's max_iterations
 # (gateway/run.py:1597-1614), but one turn is not one call: a length stop
 # ends the turn with no answer, Hermes asks for a summary, and an empty summary
-# is retried once, so a run makes up to 3 calls, each capped. Round 8 (owner
-# option c): max_tokens 12627 and a 32 KiB body keep 3 calls inside the 1 USD
-# reserve. model.streaming false: with streaming on, a failed stream
+# is retried once, so a run makes up to 3 calls, each capped. Round 9:
+# max_tokens 11700 and a 32 KiB body keep 3 calls inside the 1 USD reserve
+# (0.98289 USD, even if call 3 resends both earlier answers). model.streaming false: with streaming on, a failed stream
 # was also re-sent as a non-stream call (5xx-then-length made 3 calls on the
 # production image, and the summary could add more). api_max_retries 1 and
 # auto_recovery_cycles 0: the defaults made 26 calls in a 5xx outage.
@@ -41,7 +41,7 @@ providers:
     base_url: https://openrouter.ai/api/v1
     key_env: OPENROUTER_API_KEY
     extra_body:
-      max_tokens: 12627
+      max_tokens: 11700
 
 agent:
   max_turns: 1

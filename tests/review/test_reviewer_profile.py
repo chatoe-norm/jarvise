@@ -199,7 +199,7 @@ def test_f2_profile_caps_one_call_and_its_output() -> None:
     entry = config["providers"][config["model"]["provider"]]
     assert entry["base_url"] == "https://openrouter.ai/api/v1"
     assert entry["key_env"] == "OPENROUTER_API_KEY"
-    assert entry["extra_body"] == {"max_tokens": 12627}
+    assert entry["extra_body"] == {"max_tokens": 11700}
     assert config["agent"]["max_turns"] == 1
 
 
@@ -298,11 +298,11 @@ def test_r6_worst_case_at_the_body_ceiling_fits_the_reserve() -> None:
     inp = max(float(specs[k].default) for k in specs if k.startswith("REVIEWER_PRICE_") and "INPUT" in k)
     out = max(float(specs[k].default) for k in specs if k.startswith("REVIEWER_PRICE_") and "OUTPUT" in k)
     assert (inp, out) == (2.5, 15.0)
-    # Round 8: 3 calls; (3 * (32,768 + 16,384) + 2 * 12,627) * 2.5 + 3 * 12,627 * 15, per 1M.
-    assert worst_case_run_usd(MAX_REVIEW_BODY_BYTES, inp, out) == pytest.approx(0.99999)
+    # Round 9: 3 calls; (3 * (32,768 + 16,384) + 3 * 11,700) * 2.5 + 3 * 11,700 * 15, per 1M.
+    assert worst_case_run_usd(MAX_REVIEW_BODY_BYTES, inp, out) == pytest.approx(0.98289)
     assert worst_case_run_usd(MAX_REVIEW_BODY_BYTES, inp, out) <= reserve
     # The derived ceiling in the runbook: one byte more passes the reserve.
-    assert worst_case_run_usd(32_769, inp, out) <= reserve < worst_case_run_usd(32_770, inp, out)
+    assert worst_case_run_usd(35_049, inp, out) <= reserve < worst_case_run_usd(35_050, inp, out)
 
 
 def test_r6_body_bytes_above_the_ceiling_fall_back_to_default() -> None:
@@ -343,6 +343,10 @@ def test_r6_probe_evidence_counts_every_paid_call() -> None:
             "length",
             "error5xx_all",
             "drop_all",
+            # Round 9: full-cap answers, resent on later calls within the envelope.
+            "full_stop",
+            "full_length",
+            "full_length_then_empty",
         }
         for item in report["results"]:
             posts = [req for req in item["requests"] if req["method"] == "POST"]
@@ -373,9 +377,9 @@ def test_r6_runbook_drains_gates_and_smokes_before_enabling() -> None:
         "expect **401**",
         "/v2/review",
         "meter:openrouter_key",
-        "0.99999 USD",
+        "0.98289 USD",
         "`LLM_BUDGET_CAP_USD_MO` defaults to 45 USD",
-        "45 USD holds 47 runs and 50 USD holds 53",
+        "45 USD holds 45 runs and 50 USD holds 50",
     ):
         assert phrase in section, phrase
     assert section.index("**Leave the n8n workflow active**") < section.index("(**gate**)")

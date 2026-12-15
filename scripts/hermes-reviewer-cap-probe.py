@@ -31,6 +31,9 @@ repeats for any further call:
   reason    completes; 900 output tokens of which 800 are reasoning tokens
   reason_cut  stops at the length limit with no visible text; every output
             token is a reasoning token
+  full      stops at the length limit with a full-cap answer: max_tokens
+            bytes of text and max_tokens output tokens
+  full_ok   completes with a full-cap answer
 
 Some scenarios send a 32 KiB bundle (the REVIEWER_MAX_BODY_BYTES ceiling) or
 advertise a small context window, so compression would run if it could.
@@ -136,11 +139,30 @@ SCENARIOS: dict[str, Scenario] = {
     "big_stop": Scenario(("ok",), 1, big=True),
     "big_length": Scenario(("length",), 2, big=True),
     "big_small_context": Scenario(("ok",), 1, big=True, context=SMALL_CONTEXT),
+    # Round 9: the first call returns a full-cap answer. The resend check
+    # measures how much of the earlier answers each later call sends again.
+    "full_stop": Scenario(("full_ok",), 1, big=True),
+    "full_length": Scenario(("full",), 2, big=True),
+    "full_length_then_empty": Scenario(("full", "empty"), 3, big=True),
 }
 # docs/ops/hermes-reviewer.md derives the per-run cost bound from this number.
 MAX_MODEL_CALLS_PER_RUN = REVIEWER_MAX_MODEL_CALLS_PER_RUN
 # The only host variables the gateway sees. The box environment (tokens, keys) never reaches it.
 ENV_ALLOW = ("PATH", "LANG", "LC_ALL", "TZ", "PYTHONDONTWRITEBYTECODE")
+
+
+def filler(size: int) -> str:
+    """size bytes of varied ASCII text. A run of one character trips Hermes'
+    repeated-text guard, which would end the run after one call."""
+    words: list[str] = []
+    total = 0
+    index = 0
+    while total < size:
+        word = hashlib.sha256(str(index).encode()).hexdigest()[: 4 + index % 9]
+        words.append(word)
+        total += len(word) + 1
+        index += 1
+    return " ".join(words)[:size]
 
 
 def big_bundle() -> str:
@@ -180,9 +202,13 @@ class _Upstream(BaseHTTPRequestHandler):
         if action == "e429":
             self._json(429, {"error": {"message": "probe 429", "code": 429}})
             return
-        finish = "length" if action in ("length", "reason_cut") else "stop"
+        finish = "length" if action in ("length", "reason_cut", "full") else "stop"
         text = "" if action in ("empty", "reason_cut") else "{}"
         out = {"empty": 0, "reason": REASON_OUTPUT_TOKENS, "reason_cut": REASON_OUTPUT_TOKENS}.get(action, 1)
+        if action in ("full", "full_ok"):
+            # Round 9: an answer as long as the cap allows (one byte per token).
+            out = int(body.get("max_tokens") or 0)
+            text = filler(out)
         usage: dict[str, Any] = {"prompt_tokens": 5, "completion_tokens": out, "total_tokens": 5 + out}
         if action == "reason":
             usage["completion_tokens_details"] = {"reasoning_tokens": REASONING_TOKENS}
@@ -359,6 +385,21 @@ def _start(target: dict[str, str], home: Path, log: Any) -> subprocess.Popen[byt
     )
 
 
+def resend_within_envelope(grown: list[int], cap: int | None) -> bool:
+    """Round 9: call n (from 0) carries at most the overhead and n earlier
+    full-cap answers beyond the input, the resend the worst case prices
+    (hermes_profile.worst_case_run_tokens). grown is each call's message bytes
+    beyond the input."""
+    if cap is None:
+        return False
+    return all(extra <= REVIEWER_PROMPT_OVERHEAD_BYTES + index * cap for index, extra in enumerate(grown))
+
+
+def report_passes(results: list[dict[str, Any]]) -> bool:
+    """The gate: at least one case ran and every case passed."""
+    return bool(results) and all(item.get("pass") for item in results)
+
+
 def call_count_ok(calls: int, expected: int) -> bool:
     """The scenario's POST count: its expected count (or any, for -1) within 1..max.
 
@@ -448,7 +489,10 @@ def run_scenario(name: str, target: dict[str, str], profile: Path) -> dict[str, 
         if key in item["body"]
     ]
     input_bytes = len(json.dumps(input_text, ensure_ascii=False).encode())
-    overhead = max((item["message_bytes"] - input_bytes for item in posts), default=0)
+    # The first call's prompt beyond the input; later calls may add earlier answers.
+    overhead = posts[0]["message_bytes"] - input_bytes if posts else 0
+    grown = [item["message_bytes"] - input_bytes for item in posts]
+    resend_ok = resend_within_envelope(grown, cap)
     usage = state.get("usage") if isinstance(state.get("usage"), dict) else {}
     reasoning_ok = name != "reasoning" or usage.get("output_tokens") == REASON_OUTPUT_TOKENS
     checks = {
@@ -457,6 +501,7 @@ def run_scenario(name: str, target: dict[str, str], profile: Path) -> dict[str, 
         "no_tools": all(item["tools"] == 0 for item in posts),
         "no_other_output_bound": other_bounds == [],
         "overhead": overhead <= REVIEWER_PROMPT_OVERHEAD_BYTES,
+        "resend_within_envelope": resend_ok,
         "reasoning_in_output": reasoning_ok,
         "no_stream": all(not item["body"].get("stream") for item in posts),
         "profile_unchanged": served_after == installed_sha,
@@ -475,6 +520,7 @@ def run_scenario(name: str, target: dict[str, str], profile: Path) -> dict[str, 
         "seconds": seconds,
         "max_message_bytes": max((item["message_bytes"] for item in posts), default=0),
         "prompt_overhead_bytes": overhead,
+        "message_bytes_beyond_input": grown,
         "other_output_bounds": other_bounds,
         "checks": checks,
         "requests": _Upstream.seen,
@@ -526,7 +572,13 @@ def main() -> int:
         "--shard", default="0/1", help="K/N: run every Nth sweep sequence from K (parallel runs)"
     )
     args = parser.parse_args()
-    shard, shards = (int(part) for part in args.shard.split("/"))
+    try:
+        shard, shards = (int(part) for part in args.shard.split("/"))
+    except ValueError:
+        parser.error("--shard must be K/N")
+    if not 0 <= shard < shards:
+        # r8 LOW 5: a shard outside 0..N-1 runs nothing.
+        parser.error("--shard K/N needs 0 <= K < N")
     if args.rootfs:
         target = {"rootfs": str(Path(args.rootfs).resolve())}
     else:
@@ -558,7 +610,8 @@ def main() -> int:
         "profile_sha256": _sha(profile),
         "deadline_s": DEADLINE_S,
         "results": results,
-        "pass": all(item.get("pass") for item in results),
+        # r8 LOW 5: a report with no case proves nothing (all([]) is true).
+        "pass": report_passes(results),
     }
     if args.rootfs:
         report.update(_image_facts(Path(args.rootfs)))

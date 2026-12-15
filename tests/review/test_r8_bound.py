@@ -33,18 +33,31 @@ def _claims(tmp_path: Path, **extra: str) -> bool:
 
 def test_r8_the_worst_case_prices_three_capped_calls() -> None:
     assert hermes_profile.REVIEWER_MAX_MODEL_CALLS_PER_RUN == 3
-    assert hermes_profile.REVIEWER_OUTPUT_TOKEN_CAP == 12_627
+    assert hermes_profile.REVIEWER_OUTPUT_TOKEN_CAP == 11_700
     assert spend.MAX_REVIEW_BODY_BYTES == 32_768
-    # input 3 * (32,768 + 16,384) + 2 * 12,627 = 172,710 at 2.5; output 37,881 at 15.
-    assert hermes_profile.worst_case_run_usd(32_768, 2.5, 15.0) == pytest.approx(0.99999)
+    # Round 9: input 3 * (32,768 + 16,384) + (1 + 2) * 11,700 = 182,556 at 2.5
+    # (call 3 may resend both earlier answers); output 3 * 11,700 = 35,100 at 15.
+    assert hermes_profile.worst_case_run_tokens(32_768) == (182_556, 35_100)
+    assert hermes_profile.worst_case_run_usd(32_768, 2.5, 15.0) == pytest.approx(0.98289)
+
+
+def test_r9_the_largest_cap_that_fits_with_both_answers_resent(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hermes_profile, "REVIEWER_OUTPUT_TOKEN_CAP", 12_025)
+    assert hermes_profile.worst_case_run_usd(32_768, 2.5, 15.0) <= 1.0
+    monkeypatch.setattr(hermes_profile, "REVIEWER_OUTPUT_TOKEN_CAP", 12_026)
+    assert hermes_profile.worst_case_run_usd(32_768, 2.5, 15.0) > 1.0
 
 
 @pytest.mark.parametrize(
     "patch",
     [
-        # The round-7 profile: 3 calls at 16,384 output tokens and a 32 KiB body = 1.18784 USD.
+        # The round-7 profile: 3 calls at 16,384 output tokens and a 32 KiB body = 1.2288 USD.
         {"REVIEWER_OUTPUT_TOKEN_CAP": 16_384},
-        # The round-7 body: 3 calls over 64 KiB at 12,627 output tokens = 1.24575 USD.
+        # The round-8 profile once call 3 resends both answers: 12,627 tokens = 1.0315575 USD.
+        {"REVIEWER_OUTPUT_TOKEN_CAP": 12_627},
+        # The largest cap that fits 1 USD is 12,025; one more = 1.000005 USD.
+        {"REVIEWER_OUTPUT_TOKEN_CAP": 12_026},
+        # The round-7 body: 3 calls over 64 KiB at 11,700 output tokens = 1.22865 USD.
         {"MAX_REVIEW_BODY_BYTES": 65_536},
     ],
 )
