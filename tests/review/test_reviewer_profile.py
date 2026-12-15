@@ -227,7 +227,11 @@ def test_f2_probe_script_targets_the_local_gateway_only() -> None:
     text = (ROOT / "scripts" / "hermes-reviewer-cap-probe.py").read_text(encoding="utf-8")
     assert 'LOOPBACK = "127.0.0.1"' in text
     assert 'entry["base_url"] = fake' in text
-    assert 'b.get("max_tokens") == expected' in text
+    assert '"/p/reviewer/v1/runs"' in text
+    # Allowlisted env only: no box secret (TELEGRAM_BOT_TOKEN, BINANCE_*) reaches Hermes.
+    assert 'ENV_ALLOW = ("PATH", "LANG", "LC_ALL", "TZ", "PYTHONDONTWRITEBYTECODE")' in text
+    assert "if k in ENV_ALLOW}" in text
+    assert "os.environ.copy" not in text and "dict(os.environ)" not in text
 
 
 def test_n3_runbook_states_the_profile_cap_and_keeps_the_key_limit() -> None:
@@ -255,3 +259,77 @@ def test_round5_runbook_names_deploy_order_rotation_and_reset() -> None:
     assert "**Key-limit reset.**" in text
     assert "410 `contract`" in text
     assert "provisional:<micro-USD>" in text
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "problem"),
+    [
+        (("agent", "api_max_retries"), 3, "api_max_retries"),
+        (("agent", "api_max_retries"), True, "api_max_retries"),
+        (("agent", "auto_recovery_cycles"), 5, "auto_recovery_cycles"),
+        (("auxiliary", "free_only"), False, "auxiliary_free_only"),
+        (("auxiliary", "title_generation", "enabled"), True, "auxiliary_title_generation"),
+        (("auxiliary", "background_review", "enabled"), True, "auxiliary_background_review"),
+    ],
+)
+def test_r6_extra_paid_call_mutation_is_detected(path: tuple[str, ...], value: object, problem: str) -> None:
+    config = _load()
+    node = config
+    for key in path[:-1]:
+        node = node[key]
+    node[path[-1]] = value
+    assert problem in profile_problems(config)
+
+
+def test_r6_missing_auxiliary_section_is_refused() -> None:
+    config = _load()
+    del config["auxiliary"]
+    problems = profile_problems(config)
+    for name in ("auxiliary_free_only", "auxiliary_title_generation", "auxiliary_background_review"):
+        assert name in problems
+
+
+def test_r6_worst_case_at_the_body_ceiling_fits_the_reserve() -> None:
+    from jarvise_intel.hermes_profile import worst_case_run_usd
+    from jarvise_intel.review_settings import MAX_REVIEW_BODY_BYTES
+
+    specs = {spec.key: spec for spec in settings_catalog()}
+    reserve = float(specs["REVIEWER_MAX_COST_PER_RUN_USD"].default)
+    inp = max(float(specs[k].default) for k in specs if k.startswith("REVIEWER_PRICE_") and "INPUT" in k)
+    out = max(float(specs[k].default) for k in specs if k.startswith("REVIEWER_PRICE_") and "OUTPUT" in k)
+    assert (inp, out) == (2.5, 15.0)
+    assert worst_case_run_usd(MAX_REVIEW_BODY_BYTES, inp, out) == pytest.approx(0.94208)
+    assert worst_case_run_usd(MAX_REVIEW_BODY_BYTES, inp, out) < reserve
+    # The derived ceiling in the runbook: one byte more passes the reserve.
+    assert worst_case_run_usd(77_120, inp, out) <= reserve < worst_case_run_usd(77_121, inp, out)
+
+
+def test_r6_body_bytes_above_the_ceiling_fall_back_to_default() -> None:
+    from jarvise_intel.review_settings import load_review_settings
+
+    assert load_review_settings({"REVIEWER_MAX_BODY_BYTES": "65536"}).max_body_bytes == 65536
+    assert load_review_settings({"REVIEWER_MAX_BODY_BYTES": "65537"}).max_body_bytes == 65536
+    assert load_review_settings({"REVIEWER_MAX_BODY_BYTES": "5000000"}).max_body_bytes == 65536
+    assert load_review_settings({"REVIEWER_MAX_BODY_BYTES": "2048"}).max_body_bytes == 2048
+
+
+def test_r6_probe_evidence_counts_every_paid_call() -> None:
+    import json
+
+    from jarvise_intel.hermes_profile import REVIEWER_MAX_MODEL_CALLS_PER_RUN, REVIEWER_OUTPUT_TOKEN_CAP
+
+    text = (ROOT / "scripts" / "hermes-reviewer-cap-probe.py").read_text(encoding="utf-8")
+    assert f"MAX_MODEL_CALLS_PER_RUN = {REVIEWER_MAX_MODEL_CALLS_PER_RUN}\n" in text
+    report = json.loads((ROOT / "docs" / "ops" / "evidence" / "hermes-cap-probe-v0.23.4.json").read_text())
+    assert report["pass"] is True
+    assert report["hermes_commit"] == "8fc0374447313e276f6b9a2764bfc750190c966a"
+    assert report["openai_sdk"] == ["2.54.0"]
+    assert report["profile"] == "config/hermes/profiles/reviewer/config.yaml"
+    assert {item["scenario"] for item in report["results"]} >= {"stop", "length", "error5xx_all", "drop_all"}
+    for item in report["results"]:
+        posts = [req for req in item["requests"] if req["method"] == "POST"]
+        assert 1 <= len(posts) <= REVIEWER_MAX_MODEL_CALLS_PER_RUN, item["scenario"]
+        for req in posts:
+            assert req["body"]["max_tokens"] == REVIEWER_OUTPUT_TOKEN_CAP
+            assert req["body"]["model"] == "gpt-6.2-sol"
+            assert req["tools"] == 0

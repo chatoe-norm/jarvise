@@ -153,10 +153,32 @@ Booked cost per attempt = max(OpenRouter key-usage delta, Hermes session `estima
   - `/v1/runs` takes no `max_tokens`, and the explicit `provider: openrouter` Jarvise sends resolves no `request_overrides` (`gateway/platforms/api_server.py:268-282`). So the cap cannot ride on the request.
   - A named provider's `extra_body` becomes the profile runtime's `request_overrides` (`hermes_cli/runtime_provider_custom.py:721-742`; `gateway/run.py:2291-2303` passes it to the agent).
   - The explicit-provider override copies only `api_key, base_url, provider, api_mode, command, args, credential_pool` (`api_server.py:243-244`), so `request_overrides` survives, and `agent/transports/chat_completions.py:683-687` merges `extra_body` into the request body.
-  - `agent.max_turns` becomes the run's `max_iterations` (`gateway/run.py:1597-1614`, `api_server.py:2222`), so one run is one reviewer model call.
-  - Proof: `scripts/hermes-reviewer-cap-probe.py --hermes-src <v0.23.4 checkout>` starts a local gateway against a fake 127.0.0.1 upstream (no key, no network) and posts one `/v1/runs`. With this profile the main call carries `max_tokens: 16384` (PASS). With the round-4 profile it carries none (FAIL). Run it locally only, never on the VPS.
-  - Bound at catalog prices: a 64 KiB input (at most about 65,536 tokens at 2.5 USD per 1M) plus 16,384 output tokens at 15 USD per 1M is about 0.41 USD per run, under the 1 USD default `REVIEWER_MAX_COST_PER_RUN_USD`. If you lower that setting below the bound, or raise prices, lower `extra_body.max_tokens` to match. `profile_problems` refuses `max_turns` other than 1 and a cap above 16,384.
-  - Hermes also makes one auxiliary `session_title` call per new session, capped at 512 tokens by Hermes itself. It is billed to the same key, so the key-usage delta books it.
+  - `agent.max_turns` becomes the run's `max_iterations` (`gateway/run.py:1597-1614`, `api_server.py:2222`). That is one turn, not one call (round 6, below).
+  - Rest of the chain at the tag: `agent/agent_init.py:2142` stores `request_overrides` on the agent; `agent/chat_completion_helpers.py:1509` reads them through `agent/fast_mode.py:77` and `:1517-1518` hands them to `_build_chat_completions_kwargs` (`:1433`; `build_kwargs(... request_overrides=...)` at `:1460`); `agent/transports/chat_completions.py:583` takes the provider-profile path and `:683-687` merges `extra_body` into `api_kwargs["extra_body"]`. The OpenAI SDK the tag pins (`openai==2.54.0`, `pyproject.toml:40`) merges `extra_body` into the JSON body (`openai/_base_client.py:2104` sets `extra_json`, `:539` merges it), so `max_tokens` is a top-level body field on the wire.
+- **Round 6: every paid call, counted on a real gateway.** `scripts/hermes-reviewer-cap-probe.py --hermes-src <v0.23.4 checkout>` lays out `HERMES_HOME` like the container (default profile plus `profiles/reviewer` installed by the real installer), starts `python -m gateway.run` with an allowlisted environment (`PATH`, `LANG`, `LC_ALL`, `TZ`, `PYTHONDONTWRITEBYTECODE`, plus a temp `HOME`/`HERMES_HOME`; no box secret reaches it), posts the exact hermes-ingest body to `/p/reviewer/v1/runs`, and records every request a fake 127.0.0.1 upstream receives. Evidence: `docs/ops/evidence/hermes-cap-probe-v0.23.4.json` (commit 8fc0374, openai 2.54.0). Run it locally only, never on the VPS.
+
+| Scenario | Paid calls (POST) | Each carries `max_tokens: 16384` |
+|---|---|---|
+| normal stop | 1 | yes |
+| `length` every time (continuation) | 2 | yes |
+| first call 5xx (stream, then non-stream retry) | 2 | yes |
+| every call 5xx | 2 | yes |
+| every call 429 | 1 | yes |
+| stream dropped once / every time | 2 / 2 | yes |
+| empty reply, zero tokens | 1 | yes |
+
+  - So **one run is not always one paid call**: a run makes at most **2** main calls, each capped, and no other call. The round-5 profile also made a paid `openai/gpt-6.2-sol` `session_title` call (`max_tokens: 512`, outside the cap) on every run, and 26 main calls when every call got 5xx (`agent.api_max_retries` 3 plus `auto_recovery_cycles` 5). Evidence: `docs/ops/evidence/hermes-cap-probe-v0.23.4-round5-profile.json`. The profile now sets `agent.api_max_retries: 1` and `agent.auto_recovery_cycles: 0`, sets `auxiliary.free_only: true`, and turns `auxiliary.title_generation` and `auxiliary.background_review` off. `profile_problems` refuses the profile when any of these drift, and hermes-ingest checks the mounted profile before each run (`profile_or_key`).
+  - **Gate:** run the probe and see `PASS` before `REVIEWER_ENABLED=1`, and again after any Hermes or profile change.
+
+### Worst case per run
+
+Inputs: `C` = 2 paid calls per run (probe); `K` = 16,384 output tokens per call (`extra_body.max_tokens`); `B` = `REVIEWER_MAX_BODY_BYTES` (hermes-ingest refuses a larger request); `O` = 16,384 bytes of prompt overhead (the probe saw 3,041 bytes of messages for a 6-byte input, and `O` is five times that). Every byte counts as one token, because a token is at least one byte. The second call may resend the first call's output as input. Prices are the higher of primary and fallback: gpt-6.2-sol at 2.50 USD in and 15.00 USD out per 1M (`REVIEWER_PRICE_GPT62_*`). gpt-6.1-sol is 1.25 / 10.00.
+
+- Input tokens ≤ C·(B + O) + (C − 1)·K = 2 · (65,536 + 16,384) + 16,384 = 180,224, which is 0.45056 USD.
+- Output tokens ≤ C·K = 32,768, which is 0.49152 USD.
+- **Worst case: 0.94208 USD per run, under the 1 USD `REVIEWER_MAX_COST_PER_RUN_USD` reserve.** The reserve stays 1 USD. The probe shows 2 calls, not 1, so the reserve cannot drop to a one-call figure (0.47 USD).
+- At a 1 USD reserve the largest body is (1 − 0.49152 − 0.04096) / (2 · 2.5e-6) − 16,384 = 77,120 bytes. `REVIEWER_MAX_BODY_BYTES` is now bounded to 1,024..65,536; a larger value falls back to the 65,536 default.
+- `hermes_profile.worst_case_run_usd` computes this. Jobs prepare is a no-op (log `reviewer worst case over reserve`) when the worst case at the configured `REVIEWER_PRICE_*` of both models is above `REVIEWER_MAX_COST_PER_RUN_USD`. So raising a price or lowering the reserve stops new claims instead of under-reserving. Prices stay env-configurable within the catalog bounds, and the defaults are the list prices above. `LLM_BUDGET_CAP_USD_MO` (50) and its alert (40) are unchanged.
 - Jarvise still enforces the signed ticket `max_tokens` after the run: a result past it is dropped as `cost_cap`, the real cost is booked, the owner is alerted, and no fallback is armed. `REVIEWER_TIMEOUT_S` (default 60 s) and stop-and-verify bound the wall time.
 - **Keep the dedicated reviewer OpenRouter key with a credit limit** as the monthly backstop. That key is the reviewer profile's `OPENROUTER_API_KEY` and jobs' `JARVISE_REVIEWER_OPENROUTER_KEY` (same value; set by the owner and checked to match by J.A.R.V.I.S.E on 2026-12-14). OpenRouter refuses requests on that key once its limit is reached. Keep the limit at or below `LLM_BUDGET_CAP_USD_MO` (default 50 USD).
 

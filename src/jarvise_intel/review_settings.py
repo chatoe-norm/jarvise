@@ -21,6 +21,11 @@ DEFAULT_REVIEW_MODEL = "gpt-6.2-sol"
 DEFAULT_REVIEW_FALLBACK_MODEL = "gpt-6.1-sol"
 DEFAULT_REVIEW_TIMEOUT_S = 60
 DEFAULT_REVIEW_MAX_BODY_BYTES = 65536
+# F2: the ceiling for REVIEWER_MAX_BODY_BYTES. hermes_profile.worst_case_run_usd
+# at this size and the highest reviewer price stays under the 1 USD reserve
+# (docs/ops/hermes-reviewer.md "Worst case per run"). A larger value falls back
+# to the default.
+MAX_REVIEW_BODY_BYTES = 65536
 # Item 5: jobs, hermes-ingest and the n8n workflow speak contract 2 (signed
 # receipts, attempt-bound callbacks, iat_ms tickets). Its paths carry the version.
 REVIEW_CONTRACT = 2
@@ -132,7 +137,7 @@ def load_review_settings(env: Mapping[str, str] | None = None) -> ReviewSettings
         ),
         timeout_s=_int(source, "REVIEWER_TIMEOUT_S", DEFAULT_REVIEW_TIMEOUT_S, 1, 86400),
         max_body_bytes=_int(
-            source, "REVIEWER_MAX_BODY_BYTES", DEFAULT_REVIEW_MAX_BODY_BYTES, 1024, 5_000_000
+            source, "REVIEWER_MAX_BODY_BYTES", DEFAULT_REVIEW_MAX_BODY_BYTES, 1024, MAX_REVIEW_BODY_BYTES
         ),
         # Item 3: pinned to 1. The OpenRouter key delta is one run's cost only
         # when runs do not overlap; any other value falls back to the default 1.

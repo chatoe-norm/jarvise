@@ -16,9 +16,14 @@
 # (hermes_cli/runtime_provider_custom.py:721-742), survives the explicit
 # provider override (api_server.py:243-244 has no request_overrides key) and is
 # merged into the chat/completions body (agent/transports/chat_completions.py:
-# 683-687). Proven against a local Hermes v0.23.4 gateway with
-# scripts/hermes-reviewer-cap-probe.py. agent.max_turns: 1 becomes the run's
-# max_iterations (gateway/run.py:1597-1614), so one run is one model call.
+# 683-687). agent.max_turns: 1 becomes the run's max_iterations
+# (gateway/run.py:1597-1614), but one turn can still make a second call
+# (length continuation, stream retry). api_max_retries 1 and
+# auto_recovery_cycles 0 hold a run to at most 2 calls, each capped; the
+# defaults made 26 calls in a 5xx outage. auxiliary.title_generation is off: on
+# by default it sends a paid gpt-6.2-sol title call with max_tokens 512, outside
+# the cap. Evidence: docs/ops/evidence/hermes-cap-probe-v0.23.4.json from
+# scripts/hermes-reviewer-cap-probe.py on a real local v0.23.4 gateway.
 model:
   default: gpt-6.2-sol
   provider: reviewer-openrouter
@@ -32,6 +37,18 @@ providers:
 
 agent:
   max_turns: 1
+  api_max_retries: 1
+  auto_recovery_cycles: 0
+  intent_ack_continuation: false
+  stall_guards: false
+
+auxiliary:
+  free_only: true
+  title_generation:
+    enabled: false
+    model_upgrade_enabled: false
+  background_review:
+    enabled: false
 
 fallback_providers: []
 

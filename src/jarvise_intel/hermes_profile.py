@@ -24,11 +24,20 @@ import yaml
 from jarvise_intel.review_settings import DEFAULT_REVIEW_MODEL
 
 # F2: the profile's named provider sends this as max_tokens on every reviewer
-# model call, and agent.max_turns 1 allows one call per run. At catalog prices
-# (2.5 / 15 USD per 1M) a 64 KiB input plus this output is about 0.41 USD,
-# under the 1 USD default REVIEWER_MAX_COST_PER_RUN_USD.
+# model call. agent.max_turns 1 is one turn, not one call: the round-6 probe on a
+# real v0.23.4 gateway saw a length continuation, a stream-to-non-stream retry
+# and a drop retry, each a second capped call. With api_max_retries 1 and
+# auto_recovery_cycles 0 no scenario made more than REVIEWER_MAX_MODEL_CALLS_PER_RUN
+# calls (the defaults made 26 on a 5xx outage, plus title calls). See
+# docs/ops/hermes-reviewer.md "Worst case per run".
 REVIEWER_OUTPUT_TOKEN_CAP = 16_384
 REVIEWER_MAX_TURNS = 1
+REVIEWER_API_MAX_RETRIES = 1
+REVIEWER_AUTO_RECOVERY_CYCLES = 0
+REVIEWER_MAX_MODEL_CALLS_PER_RUN = 2
+# Probe: 3,041 bytes of messages for a 6-byte input (system prompt, SOUL,
+# instructions, framing). Five times that covers prompt growth.
+REVIEWER_PROMPT_OVERHEAD_BYTES = 16_384
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
 # Sorted names produced by the composite expansion above. Count is 14.
@@ -145,7 +154,45 @@ def run_cap_problems(config: Mapping[str, Any]) -> list[str]:
     cap = body.get("max_tokens") if isinstance(body, dict) else None
     if isinstance(cap, bool) or not isinstance(cap, int) or not 1 <= cap <= REVIEWER_OUTPUT_TOKEN_CAP:
         problems.append("output_cap")
+    problems.extend(_call_count_problems(config))
     return problems
+
+
+def _call_count_problems(config: Mapping[str, Any]) -> list[str]:
+    """F2: retries and auxiliary lanes that add paid calls past the probed bound."""
+    problems: list[str] = []
+    agent = config.get("agent")
+    agent = agent if isinstance(agent, dict) else {}
+    for key, want in (
+        ("api_max_retries", REVIEWER_API_MAX_RETRIES),
+        ("auto_recovery_cycles", REVIEWER_AUTO_RECOVERY_CYCLES),
+    ):
+        value = agent.get(key)
+        if isinstance(value, bool) or value != want:
+            problems.append(key)
+    aux = config.get("auxiliary")
+    aux = aux if isinstance(aux, dict) else {}
+    if aux.get("free_only") is not True:
+        problems.append("auxiliary_free_only")
+    for lane in ("title_generation", "background_review"):
+        section = aux.get(lane)
+        if not isinstance(section, dict) or section.get("enabled") is not False:
+            problems.append(f"auxiliary_{lane}")
+    return problems
+
+
+def worst_case_run_usd(body_bytes: int, input_per_mtok: float, output_per_mtok: float) -> float:
+    """F2: the most one run can bill, every byte a token, every call at the cap.
+
+    Each of the REVIEWER_MAX_MODEL_CALLS_PER_RUN calls sends the body plus
+    REVIEWER_PROMPT_OVERHEAD_BYTES and returns at most the output cap. A second
+    call may also resend the first call's output as input (continuation).
+    """
+    calls = REVIEWER_MAX_MODEL_CALLS_PER_RUN
+    prompt = body_bytes + REVIEWER_PROMPT_OVERHEAD_BYTES
+    input_tokens = calls * prompt + (calls - 1) * REVIEWER_OUTPUT_TOKEN_CAP
+    output_tokens = calls * REVIEWER_OUTPUT_TOKEN_CAP
+    return (input_tokens * input_per_mtok + output_tokens * output_per_mtok) / 1_000_000
 
 
 def memory_flags(config: Mapping[str, Any]) -> tuple[bool, bool]:
