@@ -789,8 +789,8 @@ def test_dep_nav_warning_line(tmp_path: Path, monkeypatch: Any, env_chat: None) 
     rid = sent_w[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"].split(":")[-1]
     ps.reject_request(conn, rid, NOW + 3)
 
-    # nav_pre at boundary: V=1000, amount=100 → nav_pre=0.90; |0.90/1-1|=0.10 ≤ 0.10 → no warn
-    ok_v = FakeValueClient(wallet="1000")
+    # nav_pre = (1050-100)/1000 = 0.95; |0.95/1-1| = 0.05 ≤ 0.10 → no warn
+    ok_v = FakeValueClient(wallet="1050")
     _patch_read(monkeypatch, ok_v)
     sent_ok, send_ok = _send_capture()
     pa.handle_partner_text(
