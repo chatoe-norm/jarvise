@@ -38,7 +38,7 @@ dev = [
 ]
 rag = [
   "qdrant-client>=1.20.0",
-  "sentence-transformers>=5.6.0",
+  "sentence-transformers>=6.3.0",
   "redis>=8.2.0,<9",
 ]
 web = [
