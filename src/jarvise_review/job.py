@@ -207,37 +207,46 @@ _METER = "meter:openrouter_key"
 _METER_BOOKED = "booked_micro:"
 
 
-def _book_unmetered(conn: sqlite3.Connection, signal_id: str, before: float, now_ms: int) -> float:
-    """MED late billing: book key usage that no run's delta or booking covered.
+def _unmetered_gap(conn: sqlite3.Connection, before: float) -> float:
+    """MED late billing: key usage that no run's delta or booking covered.
 
     The meter keeps the key total at the last before-read and the sum of every
     booked reviewer cost at that moment. Claims are serialized, so at the next
     before-read the key may only have moved by what was booked since, plus
     billing nobody saw: a run billed after its after-read, a run whose claim
-    closed without a read, or a late reconcile that read no delta. That rest is
-    booked on the new claim, so the month cap counts it. A shortfall (a
-    provisional reservation above the real cost) is not refunded. Returns the
-    amount booked.
+    closed without a read, or a late reconcile that read no delta. That rest
+    is the gap. A shortfall (a provisional reservation above the real cost) is
+    not refunded, so the gap is never negative.
     """
-    booked = conn.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM hermes_review").fetchone()[0]
     meter = conn.execute(
         "SELECT total_usd, delivery_error FROM hermes_review_budget_alert WHERE month_key = ?", (_METER,)
     ).fetchone()
-    gap = 0.0
-    if meter is not None and isinstance(meter[1], str) and meter[1].startswith(_METER_BOOKED):
-        try:
-            base_booked = int(meter[1][len(_METER_BOOKED) :]) / 1_000_000
-        except ValueError:
-            base_booked = float(booked)
-        accounted = float(meter[0]) + (float(booked) - base_booked)
-        gap = round(before - accounted, 6)
+    if meter is None or not isinstance(meter[1], str) or not meter[1].startswith(_METER_BOOKED):
+        return 0.0
+    booked = float(conn.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM hermes_review").fetchone()[0])
+    try:
+        base_booked = int(meter[1][len(_METER_BOOKED) :]) / 1_000_000
+    except ValueError:
+        base_booked = booked
+    accounted = float(meter[0]) + (booked - base_booked)
+    return max(round(before - accounted, 6), 0.0)
+
+
+def _book_unmetered(conn: sqlite3.Connection, signal_id: str, before: float, now_ms: int, gap: float) -> None:
+    """Book *gap* on the new claim and move the meter to this before-read.
+
+    Round 7 MED: prepare computes the gap and counts it in the month-cap check
+    before it claims, so late billing cannot push a new reservation past the
+    cap. A refused claim leaves the meter where it was, so the same gap counts
+    again at the next prepare until a claim books it.
+    """
     if gap > 0:
         conn.execute(
             "UPDATE hermes_review SET cost_usd = cost_usd + ? WHERE signal_id = ? AND status = 'claimed'",
             (gap, signal_id),
         )
         print(f"reviewer unmetered key usage {gap:.6f} USD booked on the new claim", flush=True)
-        booked = float(booked) + gap
+    booked = float(conn.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM hermes_review").fetchone()[0])
     conn.execute(
         """
         INSERT INTO hermes_review_budget_alert (month_key, sent_at_ms, total_usd, delivery, delivery_error)
@@ -247,9 +256,8 @@ def _book_unmetered(conn: sqlite3.Connection, signal_id: str, before: float, now
             total_usd = excluded.total_usd,
             delivery_error = excluded.delivery_error
         """,
-        (_METER, now_ms, before, _METER_BOOKED + str(int(round(float(booked) * 1_000_000)))),
+        (_METER, now_ms, before, _METER_BOOKED + str(int(round(booked * 1_000_000)))),
     )
-    return max(gap, 0.0)
 
 
 def _claim_open(conn: sqlite3.Connection) -> bool:
@@ -417,9 +425,14 @@ def prepare_review(
     Round 6 drain: both still expire claims past their TTL, so with the
     reviewer off the n8n tick empties the open claims and admits none.
 
-    N4: the OpenRouter key's usage is read last and stored on the claim, so
-    finish can book the delta. No key or a failed read stores NULL, and finish
-    then books the full reservation.
+    N4: the OpenRouter key's usage is read before the claim and stored on it,
+    so finish can book the delta. No key or a failed read stores NULL, and
+    finish then settles without a trusted delta (see settle_cost).
+
+    Round 7 MED: the key is read before the month-cap check, and the meter
+    gap (late billing since the last before-read) counts in that check. The
+    read happens only when a card could be claimed, so idle ticks make no
+    OpenRouter call.
     """
     ttl_ms = review_int(settings, "REVIEWER_CLAIM_TTL_S") * 1000
     key = _ticket_key()
@@ -430,27 +443,52 @@ def prepare_review(
     reserve, cap, alert_at = budget_limits(settings)
     model = review_text(settings, "REVIEWER_MODEL")
     max_tokens = run_token_cap(model, reserve, settings)
-    if max_tokens is None:
-        # N3: no enforceable per-run cap for this model and reservation.
-        return None
     fallback = review_text(settings, "REVIEWER_FALLBACK_MODEL")
-    if not worst_case_fits((model, fallback), reserve, settings):
-        # F2: a run could bill more than it reserves at these prices.
+    if max_tokens is None or not worst_case_fits((model, fallback), reserve, settings):
+        # N3: no enforceable per-run cap. F2: a run could bill more than it
+        # reserves at these prices. LOW 12: still drain, and tell the owner once a month.
+        with transaction(conn):
+            release_expired(conn, now_ms, ttl_ms, settings)
         print("reviewer worst case over reserve", flush=True)
+        _setup_alert(
+            conn,
+            f"refusal:worst_case:{month_key(now_ms)}",
+            "LLM reviewer setup alert: no claim, because one run's worst case at the configured "
+            "REVIEWER_PRICE_* is above REVIEWER_MAX_COST_PER_RUN_USD (or the model has no price). "
+            "Further ticks this month get no message.",
+            now_ms,
+            send,
+        )
         return None
-    alert: str | None = None
-    claimed: tuple[str, str, sqlite3.Row] | None = None
     with transaction(conn):
         release_expired(conn, now_ms, ttl_ms, settings)
         # Round 6: one measurement window at a time. While a claim is open its
         # run may still bill, so a new before-read would split its cost.
+        candidate = None if _claim_open(conn) else _next_signal(conn, now_ms, settings)
+    if candidate is None:
+        return None
+    usage_before = safe_read(default_reader() if read_usage is None else read_usage)
+    alert: str | None = None
+    claimed: tuple[str, str, sqlite3.Row] | None = None
+    with transaction(conn):
+        release_expired(conn, now_ms, ttl_ms, settings)
         row = None if _claim_open(conn) else _next_signal(conn, now_ms, settings)
         if row is not None:
-            exposure = exposure_usd(conn, now_ms)
+            gap = 0.0 if usage_before is None else _unmetered_gap(conn, usage_before)
+            exposure = exposure_usd(conn, now_ms) + gap
             if not reservation_allowed(exposure, reserve, cap):
                 alert = claim_budget_alert(conn, now_ms, exposure, alert_at)
             else:
                 signal_id, claim_id = _claim_row(conn, row, now_ms=now_ms, reserve=reserve)
+                conn.execute(
+                    """
+                    UPDATE hermes_review SET model = ?, key_usage_before_usd = ?
+                    WHERE signal_id = ? AND status = 'claimed'
+                    """,
+                    (model, usage_before, signal_id),
+                )
+                if usage_before is not None:
+                    _book_unmetered(conn, signal_id, usage_before, now_ms, gap)
                 alert = claim_budget_alert(conn, now_ms, exposure + reserve, alert_at)
                 claimed = (signal_id, claim_id, row)
     try:
@@ -478,16 +516,6 @@ def prepare_review(
             bundle=bundle,
             max_tokens=max_tokens,
         )
-        usage_before = safe_read(default_reader() if read_usage is None else read_usage)
-        conn.execute(
-            """
-            UPDATE hermes_review SET model = ?, key_usage_before_usd = ?
-            WHERE signal_id = ? AND status = 'claimed'
-            """,
-            (model, usage_before, signal_id),
-        )
-        if usage_before is not None:
-            _book_unmetered(conn, signal_id, usage_before, now_ms)
         conn.commit()
         return {
             "signal_id": signal_id,
