@@ -306,7 +306,15 @@ def test_owner_comes_from_the_frozen_build_args() -> None:
         {"services": {"hermes": {"build": {"args": {"HERMES_UID": "10001", "HERMES_GID": "10002"}}}}}
     ) == (10001, 10002)
     assert hd.hermes_owner({"services": {"hermes": {}}}) == (10000, 10000)
-    for bad in ("-1", "1; id", "x"):  # one parser (compose_guard.owners): digits only, never a skipped chown
+    for bad in (
+        "-1",
+        "1; id",
+        "x",
+        "\u00b2",
+        "\u0661",
+        "4294967295",
+        "99999999999",
+    ):  # one parser (compose_guard.owners): digits only, never a skipped chown
         cfg = {"services": {"hermes": {"build": {"args": {"HERMES_UID": bad}}}}}
         with pytest.raises(hd.GuardError):
             hd.hermes_owner(cfg)

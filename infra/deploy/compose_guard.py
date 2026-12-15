@@ -53,6 +53,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -72,6 +73,7 @@ RUN_ROOT = "/var/lib/jarvise/deploy"
 FREEZE_PROFILES = ("hermes",)  # one frozen file per deploy holds the paper and the Hermes services
 DEFAULT_JARVISE_UID = 1000
 DEFAULT_HERMES_UID = 10000
+MAX_ID = 2**32 - 2  # 4294967295 is the 'leave unchanged' value of chown(2), never an owner
 
 OFF = frozenset({"", "0", "off", "false", "no"})
 STRICT: dict[str, frozenset[str]] = {
@@ -180,9 +182,10 @@ def _build_arg(config: dict, service: str, name: str, default: int) -> int:
     value = raw.get(name) if isinstance(raw, dict) else None
     if value is None or str(value).strip() == "":
         return default
-    if not str(value).strip().isdigit():
-        raise GuardError(f"services.{service}.build.args.{name} is not a number")
-    return int(str(value).strip())
+    text = str(value).strip()
+    if not re.fullmatch(r"[0-9]{1,10}", text) or int(text) > MAX_ID:  # ASCII decimal only
+        raise GuardError(f"services.{service}.build.args.{name} is not a valid id")
+    return int(text)
 
 
 def owners(config: dict) -> tuple[int, int, int, int]:
