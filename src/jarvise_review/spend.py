@@ -229,20 +229,27 @@ def settle_cost(
 
     N4: the cost is the largest of the Hermes-reported dollar cost, the token
     estimate, and the OpenRouter key-usage delta, so no source can book less
-    than another proves. A tie goes to the earlier name in that order. When
-    the delta was tried and not trusted (no key, a failed read, a negative or
-    flat delta with tokens), the full reservation joins the maximum. With no
-    source at all, the run may have started and the full reservation is spent.
-    The result is never clipped and never refunded: real spend is booked.
+    than another proves. A tie goes to the earlier name in that order. The
+    token estimate prices the run's own returned input and output tokens at
+    the configured REVIEWER_PRICE_* (never the reservation). Round 6: when the
+    delta was tried and not trusted (no key, a failed read, a negative or flat
+    delta, or a run with no tokens), the estimate from actual tokens stands in
+    for it; the full reservation joins the maximum only when there is no token
+    estimate. With no source at all, the run may have started and
+    the full reservation is spent. The rest of the reservation is released by
+    booking this cost in place of it.
     """
     usage = body.get("usage")
+    reported = reported_cost_usd(body)
+    estimate = token_cost_usd(usage, model, settings)
+    blind = key_delta_untrusted(usage) and estimate is None
     known = [
         (value, basis)
         for value, basis in (
-            (reported_cost_usd(body), "reported"),
-            (token_cost_usd(usage, model, settings), "tokens"),
+            (reported, "reported"),
+            (estimate, "tokens"),
             (key_delta_usd(usage), "openrouter"),
-            (max(float(reserved), 0.0) if key_delta_untrusted(usage) else None, "reservation"),
+            (max(float(reserved), 0.0) if blind else None, "reservation"),
         )
         if value is not None
     ]

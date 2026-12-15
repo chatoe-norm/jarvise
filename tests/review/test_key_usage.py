@@ -207,20 +207,22 @@ def test_a_delta_past_the_reservation_is_booked_in_full(db: sqlite3.Connection) 
     assert row["cost_usd"] == 1.75
 
 
-def test_after_read_failure_books_the_reservation(db: sqlite3.Connection) -> None:
+def test_after_read_failure_books_the_actual_token_cost(db: sqlite3.Connection) -> None:
+    # Round 6: no real cost, so the estimate from the run's own tokens (and the
+    # reported cost) is booked and the rest of the 1 USD reservation is released.
     done, row, _ = _run(db, DOCS_USAGE, None, TOKENS, cost_usd=0.2)
-    assert row["cost_usd"] == 1.0
-    assert done["cost_usd"] == 1.0
+    assert row["cost_usd"] == 0.2
+    assert done["cost_usd"] == 0.2
 
 
-def test_before_read_failure_books_the_reservation(db: sqlite3.Connection) -> None:
+def test_before_read_failure_books_the_actual_token_cost(db: sqlite3.Connection) -> None:
     _done, row, later = _run(db, None, DOCS_USAGE + 0.4, TOKENS, cost_usd=0.2)
     assert row["key_usage_before_usd"] is None
-    assert row["cost_usd"] == 1.0
+    assert row["cost_usd"] == 0.2
     assert later.calls == 0
 
 
-def test_missing_key_books_the_reservation(db: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_key_books_the_actual_token_cost(db: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(key_usage.KEY_ENV)
     sink = Sink()
     insert_signal(db, "p1", sent_at_ms=NOW_MS)
@@ -237,7 +239,7 @@ def test_missing_key_books_the_reservation(db: sqlite3.Connection, monkeypatch: 
         settings=enabled_settings(),
         send=sink,
     )
-    assert db.execute("SELECT cost_usd FROM hermes_review").fetchone()["cost_usd"] == 1.0
+    assert db.execute("SELECT cost_usd FROM hermes_review").fetchone()["cost_usd"] == 0.2
 
 
 def test_blank_key_is_a_missing_key(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -245,15 +247,15 @@ def test_blank_key_is_a_missing_key(monkeypatch: pytest.MonkeyPatch) -> None:
     assert key_usage.default_reader() is None
 
 
-def test_negative_delta_books_the_reservation(db: sqlite3.Connection) -> None:
+def test_negative_delta_books_the_actual_token_cost(db: sqlite3.Connection) -> None:
     _done, row, _ = _run(db, DOCS_USAGE, DOCS_USAGE - 0.5, TOKENS)
-    assert row["cost_usd"] == 1.0
+    assert row["cost_usd"] == TOKEN_ESTIMATE
 
 
-def test_flat_usage_with_tokens_books_the_reservation_after_a_bounded_wait(db: sqlite3.Connection) -> None:
+def test_flat_usage_with_tokens_books_the_token_cost_after_a_bounded_wait(db: sqlite3.Connection) -> None:
     sleeps: list[float] = []
     _done, row, later = _run(db, DOCS_USAGE, DOCS_USAGE, TOKENS, cost_usd=0.2, sleeps=sleeps)
-    assert row["cost_usd"] == 1.0
+    assert row["cost_usd"] == 0.2
     assert sum(sleeps) <= key_usage.POLL_DEADLINE_S
     assert later.calls == len(sleeps) + 1
     assert later.calls > 1
@@ -288,9 +290,10 @@ def test_item3_a_no_token_delta_past_the_reservation_is_booked(db: sqlite3.Conne
 
 
 def test_a_caller_cannot_supply_its_own_delta(db: sqlite3.Connection) -> None:
-    forged = {**TOKENS, STATUS_FIELD: "ok", key_usage.DELTA_FIELD: 0.0000001}
+    forged = {**TOKENS, STATUS_FIELD: "ok", key_usage.DELTA_FIELD: 5.0}
     _done, row, _ = _run(db, DOCS_USAGE, None, forged)
-    assert row["cost_usd"] == 1.0
+    # The forged delta is dropped; the failed read leaves the token estimate.
+    assert row["cost_usd"] == TOKEN_ESTIMATE
 
 
 def test_fallback_attempt_starts_at_the_last_key_reading(db: sqlite3.Connection) -> None:
@@ -338,7 +341,7 @@ def test_fallback_attempt_starts_at_the_last_key_reading(db: sqlite3.Connection)
     assert row["cost_usd"] == 0.75
 
 
-def test_fallback_after_a_failed_read_has_no_start_and_books_the_reservation(db: sqlite3.Connection) -> None:
+def test_fallback_after_a_failed_read_has_no_start_and_books_token_costs(db: sqlite3.Connection) -> None:
     sink = Sink()
     insert_signal(db, "p1", sent_at_ms=NOW_MS)
     prepared = prepare_review(
@@ -367,7 +370,8 @@ def test_fallback_after_a_failed_read_has_no_start_and_books_the_reservation(db:
     )
     row = db.execute("SELECT cost_usd, key_usage_before_usd FROM hermes_review").fetchone()
     assert row["key_usage_before_usd"] is None
-    assert row["cost_usd"] == 1.0
+    # finish_body reports 0.2 USD, above the 0.0175 token estimate.
+    assert row["cost_usd"] == 0.2
     finish_review(
         db,
         signed(
@@ -378,7 +382,9 @@ def test_fallback_after_a_failed_read_has_no_start_and_books_the_reservation(db:
         send=sink,
         read_usage=_Reader(31.0),
     )
-    assert db.execute("SELECT cost_usd FROM hermes_review").fetchone()["cost_usd"] == 2.0
+    # Each attempt books its own actual cost, not a 1 USD reservation.
+    cost = db.execute("SELECT cost_usd FROM hermes_review").fetchone()["cost_usd"]
+    assert cost == pytest.approx(0.4)
 
 
 def test_settle_cost_basis_for_each_source() -> None:
@@ -389,7 +395,12 @@ def test_settle_cost_basis_for_each_source() -> None:
     assert settle_cost({"usage": {**TOKENS, **low}}, 1.0, PRIMARY, settings) == (TOKEN_ESTIMATE, "tokens")
     for status in ("no_key", "no_before", "read_failed", "negative", "no_movement"):
         body = {"usage": {**TOKENS, STATUS_FIELD: status, "estimated_cost_usd": 0.3}}
-        assert settle_cost(body, 1.0, PRIMARY, settings) == (1.0, "reservation")
+        assert settle_cost(body, 1.0, PRIMARY, settings) == (0.3, "reported")
+        low = {"usage": {**TOKENS, STATUS_FIELD: status}}
+        assert settle_cost(low, 1.0, PRIMARY, settings) == (TOKEN_ESTIMATE, "tokens")
+        # No tokens at all: the reservation is the only bound.
+        blind = {"usage": {STATUS_FIELD: status, "estimated_cost_usd": 0.3}}
+        assert settle_cost(blind, 1.0, PRIMARY, settings) == (1.0, "reservation")
     spent = {"usage": {**TOKENS, STATUS_FIELD: "negative", "cost": 1.5}}
     assert settle_cost(spent, 1.0, PRIMARY, settings) == (1.5, "reported")
 
