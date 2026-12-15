@@ -27,34 +27,36 @@ import yaml
 from jarvise_intel.review_settings import DEFAULT_REVIEW_MODEL
 
 # F2: the profile's named provider sends this as max_tokens on every reviewer
-# model call. agent.max_turns 1 is one turn, not one call. Round 7, read in the
-# v0.23.4 source and probed on the production image:
+# model call. agent.max_turns 1 is one turn, not one call. Read in the v0.23.4
+# source and probed on the production image (round 7):
 # - the turn loop makes at most one call (max_iterations 1, api_max_retries 1,
 #   auto_recovery_cycles 0, model.streaming false; with streaming on a failed
 #   stream was also re-sent as a non-stream call);
 # - a length stop ends the turn without an answer, so Hermes asks for a summary
 #   (agent/turn_finalizer.py:131-164), and an empty summary is retried once
 #   (agent/chat_completion_helpers.py:2237-2250).
-# OPEN (owner decision): length then an empty summary makes 3 calls, past this
-# bound, and Hermes has no setting that turns the summary off. The bound, the
-# reserve and the worst case below stay at 2 calls until the owner decides; the
-# cap probe fails on the 3-call scenarios, so the gate stays closed.
+# So a run makes at most 3 calls (length, empty summary, its retry). Hermes has
+# no setting that turns the summary off. Round 8 (owner option c): the request
+# body is capped at 32 KiB (review_settings.MAX_REVIEW_BODY_BYTES) and the
+# output at 12,627 tokens per call, so the 3-call worst case is 0.99999 USD at
+# gpt-6.2-sol prices, inside the 1 USD reserve (worst_case_run_usd).
 # See docs/ops/hermes-reviewer.md "Worst case per run".
-REVIEWER_OUTPUT_TOKEN_CAP = 16_384
+REVIEWER_OUTPUT_TOKEN_CAP = 12_627
 REVIEWER_MAX_TURNS = 1
 REVIEWER_API_MAX_RETRIES = 1
 REVIEWER_AUTO_RECOVERY_CYCLES = 0
-REVIEWER_MAX_MODEL_CALLS_PER_RUN = 2
+REVIEWER_MAX_MODEL_CALLS_PER_RUN = 3
 # Probe: 3,041 bytes of messages for a 6-byte input (system prompt, SOUL,
 # instructions, framing). Five times that covers prompt growth.
 REVIEWER_PROMPT_OVERHEAD_BYTES = 16_384
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 # Round 7 HIGH: sha256 of config/hermes/profiles/reviewer/config.yaml, the exact
-# bytes the cap probe passed (docs/ops/evidence/hermes-cap-probe-v0.23.4.json
-# "profile_sha256"). hermes-ingest runs a review only when the file Hermes
-# serves has these bytes. Changing the profile means re-running the probe and
-# updating this pin and the evidence together.
-REVIEWER_PROFILE_SHA256 = "94ba6e4d8b886dee8ac2c70794c386fb22cdc4be7030a06b958b5a9b03d69b86"
+# bytes the cap probe passed on the source and the production image
+# (docs/ops/evidence/hermes-cap-probe-v0.23.4.json and -image.json,
+# "profile_sha256", "pass": true; tests check both). hermes-ingest runs a review
+# only when the file Hermes serves has these bytes. Changing the profile means
+# re-running the probe and updating this pin and the evidence together.
+REVIEWER_PROFILE_SHA256 = "5eec517c175cae801ffe7d0e8e0f1052a549c943f75e99e43f510de1c7ed2913"
 _SERVED_PROFILE_MAX_BYTES = 1 << 20
 
 # Sorted names produced by the composite expansion above. Count is 14.

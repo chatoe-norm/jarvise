@@ -69,7 +69,11 @@ def test_r7_runbook_order() -> None:
     ]
     positions = [section.index(step) for step in steps]
     assert positions == sorted(positions)
-    assert "Do not enable while the cap probe fails" in section
+    assert "Do not enable unless the cap probe passes on the deploy commit" in section
+    # r7 LOW 4: the out-of-band check of the file Hermes serves, before the ingest self-check.
+    check = "exec -T hermes sha256sum /opt/data/profiles/reviewer/config.yaml"
+    assert section.index("Rebuild and recreate §hermes§".replace("§", chr(96))) < section.index(check)
+    assert section.index(check) < section.index("python -m jarvise_intel.review_selfcheck")
 
 
 def test_owner_cap_45_alert_40_reserve_1() -> None:

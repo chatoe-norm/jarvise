@@ -12,6 +12,7 @@ from tests.review.support import ROOT
 
 from jarvise_intel.hermes_profile import (
     REVIEWER_MAX_MODEL_CALLS_PER_RUN,
+    REVIEWER_PROFILE_SHA256,
     load_profile_config,
     profile_problems,
 )
@@ -78,12 +79,14 @@ def test_the_streaming_off_sweep_covers_every_sequence_and_names_the_3_call_ones
     sequences = report["sequences"]
     assert len(sequences) == 125
     assert all(item["capped"] for item in sequences.values())
-    over = {
-        name for name, item in sequences.items() if item["model_calls"] > REVIEWER_MAX_MODEL_CALLS_PER_RUN
-    }
-    assert over == THREE_CALL_SWEEP == set(report["over_bound"])
-    assert max(item["model_calls"] for item in sequences.values()) == 3
-    assert report["pass"] is False
+    assert all(item["model_calls"] >= 1 for item in sequences.values())
+    # Round 8: the 3-call sequences are inside the bound; none makes a 4th call.
+    three = {name for name, item in sequences.items() if item["model_calls"] == 3}
+    assert three == THREE_CALL_SWEEP
+    assert max(item["model_calls"] for item in sequences.values()) == REVIEWER_MAX_MODEL_CALLS_PER_RUN == 3
+    assert report["over_bound"] == []
+    assert report["profile_sha256"] == REVIEWER_PROFILE_SHA256
+    assert report["pass"] is True
 
 
 def test_the_dockerfile_pins_the_probed_image() -> None:
@@ -91,17 +94,36 @@ def test_the_dockerfile_pins_the_probed_image() -> None:
     assert f"FROM nousresearch/hermes-agent@sha256:{IMAGE_DIGEST}\n" in text
 
 
-def test_the_runbook_keeps_the_3_call_finding_open() -> None:
+def test_the_runbook_states_the_round8_3_call_bound() -> None:
     text = (ROOT / "docs" / "ops" / "hermes-reviewer.md").read_text(encoding="utf-8")
     section = text[text.index("### Worst case per run") : text.index("## Round 5 (owner OK")]
     for phrase in (
-        "open owner decision",
+        "owner option (c), probe PASS",
         "1.4336 USD",
         "model.streaming: false",
-        "gate stays closed",
-        "0.94208 USD",
+        "3 · (32,768 + 16,384) + 2 · 12,627 = 172,710",
+        "3 · 12,627 = 37,881",
+        "0.99999 USD",
+        "= 32,769 bytes",
     ):
         assert phrase in section, phrase
+
+
+def test_probe_counts_fail_a_case_with_no_call_or_past_the_bound() -> None:
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location(
+        "cap_probe_count", ROOT / "scripts" / "hermes-reviewer-cap-probe.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["cap_probe_count"] = module
+    spec.loader.exec_module(module)
+    ok = module.call_count_ok
+    # r7 LOW 5: 0 upstream calls is not a pass, in a sweep (-1) or a named case.
+    assert (ok(0, -1), ok(0, 0), ok(1, -1), ok(3, -1), ok(4, -1)) == (False, False, True, True, False)
+    assert (ok(3, 3), ok(2, 3), ok(4, 4)) == (True, False, False)
 
 
 def test_probe_scenarios_expect_the_3_call_runs() -> None:
@@ -115,7 +137,7 @@ def test_probe_scenarios_expect_the_3_call_runs() -> None:
     module = importlib.util.module_from_spec(spec)
     sys.modules["cap_probe"] = module
     spec.loader.exec_module(module)
-    assert module.MAX_MODEL_CALLS_PER_RUN == REVIEWER_MAX_MODEL_CALLS_PER_RUN == 2
+    assert module.MAX_MODEL_CALLS_PER_RUN == REVIEWER_MAX_MODEL_CALLS_PER_RUN == 3
     assert module.SCENARIOS["length_then_empty"].expected == 3
     assert module.SCENARIOS["reasoning_cut"].expected == 3
     assert all(

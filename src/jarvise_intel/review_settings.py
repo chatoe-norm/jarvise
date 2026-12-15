@@ -20,12 +20,13 @@ DEFAULT_REVIEW_PROVIDER = "openrouter"
 DEFAULT_REVIEW_MODEL = "gpt-6.2-sol"
 DEFAULT_REVIEW_FALLBACK_MODEL = "gpt-6.1-sol"
 DEFAULT_REVIEW_TIMEOUT_S = 60
-DEFAULT_REVIEW_MAX_BODY_BYTES = 65536
+DEFAULT_REVIEW_MAX_BODY_BYTES = 32768
 # F2: the ceiling for REVIEWER_MAX_BODY_BYTES. hermes_profile.worst_case_run_usd
-# at this size and the highest reviewer price stays under the 1 USD reserve
+# at this size (round 8: 3 calls, 12,627 output tokens) and the highest reviewer
+# price is 0.99999 USD, inside the 1 USD reserve
 # (docs/ops/hermes-reviewer.md "Worst case per run"). A larger value falls back
 # to the default.
-MAX_REVIEW_BODY_BYTES = 65536
+MAX_REVIEW_BODY_BYTES = 32768
 # Item 5: jobs, hermes-ingest and the n8n workflow speak contract 2 (signed
 # receipts, attempt-bound callbacks, iat_ms tickets). Its paths carry the version.
 REVIEW_CONTRACT = 2

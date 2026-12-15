@@ -32,7 +32,7 @@ repeats for any further call:
   reason_cut  stops at the length limit with no visible text; every output
             token is a reasoning token
 
-Some scenarios send a 64 KiB bundle (the REVIEWER_MAX_BODY_BYTES ceiling) or
+Some scenarios send a 32 KiB bundle (the REVIEWER_MAX_BODY_BYTES ceiling) or
 advertise a small context window, so compression would run if it could.
 
 A POST is a model call that may bill. The gate passes when every scenario makes
@@ -359,6 +359,16 @@ def _start(target: dict[str, str], home: Path, log: Any) -> subprocess.Popen[byt
     )
 
 
+def call_count_ok(calls: int, expected: int) -> bool:
+    """The scenario's POST count: its expected count (or any, for -1) within 1..max.
+
+    A case with no upstream call proves nothing, so it fails (r7 LOW 5).
+    """
+    if expected >= 0 and calls != expected:
+        return False
+    return 1 <= calls <= MAX_MODEL_CALLS_PER_RUN
+
+
 def run_scenario(name: str, target: dict[str, str], profile: Path) -> dict[str, Any]:
     scenario = SCENARIOS[name]
     _Upstream.scenario = scenario
@@ -441,11 +451,8 @@ def run_scenario(name: str, target: dict[str, str], profile: Path) -> dict[str, 
     overhead = max((item["message_bytes"] - input_bytes for item in posts), default=0)
     usage = state.get("usage") if isinstance(state.get("usage"), dict) else {}
     reasoning_ok = name != "reasoning" or usage.get("output_tokens") == REASON_OUTPUT_TOKENS
-    expected_ok = (
-        len(posts) <= MAX_MODEL_CALLS_PER_RUN if scenario.expected < 0 else len(posts) == scenario.expected
-    )
     checks = {
-        "count": expected_ok and len(posts) <= MAX_MODEL_CALLS_PER_RUN,
+        "count": call_count_ok(len(posts), scenario.expected),
         "capped": cap is not None and len(capped) == len(posts),
         "no_tools": all(item["tools"] == 0 for item in posts),
         "no_other_output_bound": other_bounds == [],
@@ -515,7 +522,11 @@ def main() -> int:
         help="comma-separated actions: also run every sequence of --depth of them (expected: at most the max)",
     )
     parser.add_argument("--depth", type=int, default=3)
+    parser.add_argument(
+        "--shard", default="0/1", help="K/N: run every Nth sweep sequence from K (parallel runs)"
+    )
     args = parser.parse_args()
+    shard, shards = (int(part) for part in args.shard.split("/"))
     if args.rootfs:
         target = {"rootfs": str(Path(args.rootfs).resolve())}
     else:
@@ -524,7 +535,9 @@ def main() -> int:
     if args.sweep:
         actions = args.sweep.split(",")
         names = []
-        for seq in itertools.product(actions, repeat=args.depth):
+        for index, seq in enumerate(itertools.product(actions, repeat=args.depth)):
+            if index % shards != shard:
+                continue
             name = "sweep:" + ",".join(seq)
             SCENARIOS[name] = Scenario(tuple(seq), -1)
             names.append(name)
@@ -537,7 +550,9 @@ def main() -> int:
     shown = profile.relative_to(ROOT) if profile.is_relative_to(ROOT) else profile
     report: dict[str, Any] = {
         "target": "image" if args.rootfs else "source",
-        "sweep": {"actions": args.sweep.split(","), "depth": args.depth} if args.sweep else None,
+        "sweep": {"actions": args.sweep.split(","), "depth": args.depth, "shard": args.shard}
+        if args.sweep
+        else None,
         "max_model_calls_per_run": MAX_MODEL_CALLS_PER_RUN,
         "profile": str(shown),
         "profile_sha256": _sha(profile),

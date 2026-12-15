@@ -75,8 +75,9 @@ def test_compose_mounts_the_profile_config_for_ingest() -> None:
     ("extra", "claims"),
     [
         ({}, True),
-        ({"REVIEWER_MAX_COST_PER_RUN_USD": "0.95"}, True),
-        ({"REVIEWER_MAX_COST_PER_RUN_USD": "0.94"}, False),
+        # Round 8: 3 calls, 32 KiB body, 12,627 output tokens = 0.99999 USD.
+        ({"REVIEWER_MAX_COST_PER_RUN_USD": "0.99999"}, True),
+        ({"REVIEWER_MAX_COST_PER_RUN_USD": "0.99998"}, False),
         ({"REVIEWER_PRICE_GPT62_OUTPUT_PER_MTOK_USD": "20"}, False),
         # The fallback model counts too: its price alone can break the bound.
         ({"REVIEWER_PRICE_GPT61_OUTPUT_PER_MTOK_USD": "20"}, False),

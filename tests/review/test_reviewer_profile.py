@@ -199,7 +199,7 @@ def test_f2_profile_caps_one_call_and_its_output() -> None:
     entry = config["providers"][config["model"]["provider"]]
     assert entry["base_url"] == "https://openrouter.ai/api/v1"
     assert entry["key_env"] == "OPENROUTER_API_KEY"
-    assert entry["extra_body"] == {"max_tokens": 16384}
+    assert entry["extra_body"] == {"max_tokens": 12627}
     assert config["agent"]["max_turns"] == 1
 
 
@@ -298,38 +298,44 @@ def test_r6_worst_case_at_the_body_ceiling_fits_the_reserve() -> None:
     inp = max(float(specs[k].default) for k in specs if k.startswith("REVIEWER_PRICE_") and "INPUT" in k)
     out = max(float(specs[k].default) for k in specs if k.startswith("REVIEWER_PRICE_") and "OUTPUT" in k)
     assert (inp, out) == (2.5, 15.0)
-    assert worst_case_run_usd(MAX_REVIEW_BODY_BYTES, inp, out) == pytest.approx(0.94208)
-    assert worst_case_run_usd(MAX_REVIEW_BODY_BYTES, inp, out) < reserve
+    # Round 8: 3 calls; (3 * (32,768 + 16,384) + 2 * 12,627) * 2.5 + 3 * 12,627 * 15, per 1M.
+    assert worst_case_run_usd(MAX_REVIEW_BODY_BYTES, inp, out) == pytest.approx(0.99999)
+    assert worst_case_run_usd(MAX_REVIEW_BODY_BYTES, inp, out) <= reserve
     # The derived ceiling in the runbook: one byte more passes the reserve.
-    assert worst_case_run_usd(77_120, inp, out) <= reserve < worst_case_run_usd(77_121, inp, out)
+    assert worst_case_run_usd(32_769, inp, out) <= reserve < worst_case_run_usd(32_770, inp, out)
 
 
 def test_r6_body_bytes_above_the_ceiling_fall_back_to_default() -> None:
     from jarvise_intel.review_settings import load_review_settings
 
-    assert load_review_settings({"REVIEWER_MAX_BODY_BYTES": "65536"}).max_body_bytes == 65536
-    assert load_review_settings({"REVIEWER_MAX_BODY_BYTES": "65537"}).max_body_bytes == 65536
-    assert load_review_settings({"REVIEWER_MAX_BODY_BYTES": "5000000"}).max_body_bytes == 65536
+    assert load_review_settings({"REVIEWER_MAX_BODY_BYTES": "32768"}).max_body_bytes == 32768
+    assert load_review_settings({"REVIEWER_MAX_BODY_BYTES": "32769"}).max_body_bytes == 32768
+    assert load_review_settings({"REVIEWER_MAX_BODY_BYTES": "65536"}).max_body_bytes == 32768
+    assert load_review_settings({"REVIEWER_MAX_BODY_BYTES": "5000000"}).max_body_bytes == 32768
     assert load_review_settings({"REVIEWER_MAX_BODY_BYTES": "2048"}).max_body_bytes == 2048
 
 
 def test_r6_probe_evidence_counts_every_paid_call() -> None:
     import json
 
-    from jarvise_intel.hermes_profile import REVIEWER_MAX_MODEL_CALLS_PER_RUN, REVIEWER_OUTPUT_TOKEN_CAP
+    from jarvise_intel.hermes_profile import (
+        REVIEWER_MAX_MODEL_CALLS_PER_RUN,
+        REVIEWER_OUTPUT_TOKEN_CAP,
+        REVIEWER_PROFILE_SHA256,
+    )
 
     text = (ROOT / "scripts" / "hermes-reviewer-cap-probe.py").read_text(encoding="utf-8")
     assert "MAX_MODEL_CALLS_PER_RUN = REVIEWER_MAX_MODEL_CALLS_PER_RUN\n" in text
-    # Round 7: the 3-call runs are an open owner decision; the gate fails on them.
-    open_three = {"length_then_empty", "reasoning_cut"}
+    # Round 8: 3 calls are in the bound, so every scenario passes.
     for name, target in (
         ("hermes-cap-probe-v0.23.4.json", "source"),
         ("hermes-cap-probe-v0.23.4-image.json", "image"),
     ):
         report = json.loads((ROOT / "docs" / "ops" / "evidence" / name).read_text())
         assert report["target"] == target
-        assert report["pass"] is False
-        assert {item["scenario"] for item in report["results"] if not item["pass"]} == open_three
+        assert report["pass"] is True
+        assert [item["scenario"] for item in report["results"] if not item["pass"]] == []
+        assert report["profile_sha256"] == REVIEWER_PROFILE_SHA256
         assert report["openai_sdk"] == ["2.54.0"]
         assert report["profile"] == "config/hermes/profiles/reviewer/config.yaml"
         assert {item["scenario"] for item in report["results"]} >= {
@@ -340,9 +346,8 @@ def test_r6_probe_evidence_counts_every_paid_call() -> None:
         }
         for item in report["results"]:
             posts = [req for req in item["requests"] if req["method"] == "POST"]
-            bound = 3 if item["scenario"] in open_three else REVIEWER_MAX_MODEL_CALLS_PER_RUN
-            assert 1 <= len(posts) == item["expected_model_calls"] <= bound, item["scenario"]
-            assert all(check for key, check in item["checks"].items() if key != "count"), item["scenario"]
+            assert 1 <= len(posts) == item["expected_model_calls"] <= REVIEWER_MAX_MODEL_CALLS_PER_RUN
+            assert all(item["checks"].values()), item["scenario"]
             for req in posts:
                 assert req["body"]["max_tokens"] == REVIEWER_OUTPUT_TOKEN_CAP
                 assert req["body"]["model"] == "gpt-6.2-sol"
@@ -368,8 +373,8 @@ def test_r6_runbook_drains_gates_and_smokes_before_enabling() -> None:
         "expect **401**",
         "/v2/review",
         "meter:openrouter_key",
-        "0.94208 USD",
-        "`LLM_BUDGET_CAP_USD_MO` stays 50",
+        "0.99999 USD",
+        "`LLM_BUDGET_CAP_USD_MO` defaults to 45 USD",
         "45 USD holds 47 runs and 50 USD holds 53",
     ):
         assert phrase in section, phrase

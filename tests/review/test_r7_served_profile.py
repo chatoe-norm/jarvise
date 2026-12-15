@@ -159,9 +159,9 @@ def test_r7_the_pin_is_the_checkout_profile_and_the_probe_evidence() -> None:
     for name in ("hermes-cap-probe-v0.23.4.json", "hermes-cap-probe-v0.23.4-image.json"):
         evidence = json.loads((ROOT / "docs" / "ops" / "evidence" / name).read_text(encoding="utf-8"))
         assert evidence["profile_sha256"] == REVIEWER_PROFILE_SHA256
-        failed = {item["scenario"] for item in evidence["results"] if not item["pass"]}
-        # Only the open 3-call finding fails (owner decision, see test_r7_probe.py).
-        assert failed == {"length_then_empty", "reasoning_cut"}
+        # Round 8: the pinned profile passes the probe on the source and the image.
+        assert evidence["pass"] is True
+        assert [item["scenario"] for item in evidence["results"] if not item["pass"]] == []
 
 
 def test_r7_a_safe_but_unprobed_profile_is_refused(tmp_path: Path) -> None:

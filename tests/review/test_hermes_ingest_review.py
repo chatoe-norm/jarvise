@@ -264,14 +264,14 @@ def test_a7_f5_url_uses_reviewer_profile_and_empty_profile_makes_no_call() -> No
 
 
 def test_g1_review_body_limit_and_ingest_stays_4096(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert load_review_settings({}).max_body_bytes == 65536
+    assert load_review_settings({}).max_body_bytes == 32768
     assert MAX_BODY == 4096
     _arm_adapter(tmp_path, monkeypatch)
     monkeypatch.delenv("REVIEWER_MAX_BODY_BYTES", raising=False)
     calls: list[Any] = []
     cfg = AdapterConfig()
     cfg.review_open_url = _opener("gpt-6.2-sol", calls)
-    assert cfg.review.max_body_bytes == 65536
+    assert cfg.review.max_body_bytes == 32768
     server, thread = _serve(cfg)
     port = server.server_address[1]
     try:
