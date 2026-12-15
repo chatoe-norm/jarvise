@@ -195,3 +195,29 @@ def test_r6_low7_token_only_breach_after_cleanup_alerts(db: Any) -> None:
     assert result["reconciled"] is True
     assert _row(db)["cost_usd"] == 1.0
     assert sum(text.startswith("LLM token cap hit") for text in sink.texts) == 1
+
+
+@pytest.mark.parametrize("off", [{"REVIEWER_ENABLED": "0"}, {"key": ""}])
+def test_r6_drain_expires_claims_with_prepare_off_and_admits_none(
+    db: Any, monkeypatch: pytest.MonkeyPatch, off: dict[str, str]
+) -> None:
+    sink = Sink()
+    _claim(db, sink)
+    insert_signal(db, "p2", sent_at_ms=NOW_MS + 1)
+    if "key" in off:
+        monkeypatch.setenv("JARVISE_HERMES_REVIEW_TICKET_KEY", "")
+        settings = enabled_settings()
+    else:
+        settings = enabled_settings(**off)
+    # Before the TTL the claim stays open.
+    assert (
+        prepare_review(db, now_ms=NOW_MS + 2, settings=settings, cards={"p2": CARDS["P1"]}, send=sink) is None
+    )
+    assert _row(db)["status"] == "claimed"
+    drained = prepare_review(
+        db, now_ms=NOW_MS + TTL_MS, settings=settings, cards={"p2": CARDS["P1"]}, send=sink
+    )
+    assert drained is None
+    assert _row(db)["status"] == "finished"
+    assert db.execute("SELECT COUNT(*) FROM hermes_review WHERE status = 'claimed'").fetchone()[0] == 0
+    assert db.execute("SELECT COUNT(*) FROM hermes_review WHERE signal_id = 'p2'").fetchone()[0] == 0

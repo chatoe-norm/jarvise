@@ -359,19 +359,21 @@ def prepare_review(
 ) -> dict[str, Any] | None:
     """Claim the next eligible signal, reserve budget, and freeze the bundle.
 
-    ``REVIEWER_ENABLED`` 0 returns None and writes nothing. A short or empty
+    ``REVIEWER_ENABLED`` 0 returns None and claims nothing. A short or empty
     ticket key does the same, so a misconfigured signer does not burn budget.
+    Round 6 drain: both still expire claims past their TTL, so with the
+    reviewer off the n8n tick empties the open claims and admits none.
 
     N4: the OpenRouter key's usage is read last and stored on the claim, so
     finish can book the delta. No key or a failed read stores NULL, and finish
     then books the full reservation.
     """
-    if review_int(settings, "REVIEWER_ENABLED") == 0:
-        return None
-    key = _ticket_key()
-    if not _key_ok(key, settings):
-        return None
     ttl_ms = review_int(settings, "REVIEWER_CLAIM_TTL_S") * 1000
+    key = _ticket_key()
+    if review_int(settings, "REVIEWER_ENABLED") == 0 or not _key_ok(key, settings):
+        with transaction(conn):
+            release_expired(conn, now_ms, ttl_ms, settings)
+        return None
     reserve, cap, alert_at = budget_limits(settings)
     model = review_text(settings, "REVIEWER_MODEL")
     max_tokens = run_token_cap(model, reserve, settings)
