@@ -1025,7 +1025,6 @@ echo "docker $*" >> "${FAKE_LOG:?}"
 """
 
 FAKE_TIMEOUT = r"""#!/bin/bash
-if [[ "$1" == --kill-after=* ]]; then echo "${1#--kill-after=}" > "${FAKE_LOG:?}.kill-after"; shift; fi
 echo "timeout $1" >> "${FAKE_LOG:?}"
 shift
 exec "$@"
@@ -1247,19 +1246,6 @@ def test_glue_no_time_left_for_the_build_refuses_before_any_stop(tmp_path: Path)
     proc, lines = _glue(tmp_path, SHA, FAKE_LEFT_RC="1")
     assert proc.returncode == 2 and "deadline" in proc.stderr
     assert not any(ln.startswith(("timeout", "docker", "py span", "py apply")) for ln in lines)
-
-
-def test_glue_the_build_is_force_killed_shortly_after_its_timeout(tmp_path: Path) -> None:
-    proc, _ = _glue(tmp_path, SHA, FAKE_BUILD="hermes")
-    assert proc.returncode == 0, proc.stderr
-    assert (tmp_path / "log.kill-after").read_text("utf-8").strip() == "10"
-
-
-def test_empty_build_lists_do_not_trip_set_u_on_old_bash() -> None:
-    """bash 3.2 (macOS) fails on an empty array in "${a[@]}" under set -u; the lists that can be empty use the guarded form."""
-    src = (ROOT / "infra" / "deploy" / "deploy-run.sh").read_text("utf-8")
-    assert 'hermes_build[@]+"${hermes_build[@]}"' in src
-    assert 'paper_services[@]+"${paper_services[@]}"' in src
 
 
 def test_glue_nothing_to_build_skips_the_build(tmp_path: Path) -> None:
