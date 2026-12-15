@@ -45,12 +45,12 @@ def _row(conn: Any, signal_id: str) -> Any:
 
 def test_n3_cap_is_sized_for_the_baseline() -> None:
     settings = enabled_settings()
-    # gpt-6.2-sol: 2.5 in / 15 out per 1M. 1 USD at the higher price is 66,666 tokens.
-    assert run_token_cap(PRIMARY, 1.0, settings) == 66_666
+    # Round 9 (r8 MED 3): the 3-call envelope, 182,556 in + 35,100 out.
+    assert run_token_cap(PRIMARY, 1.0, settings) == 217_656
     assert run_token_cap(PRIMARY, 1.0, settings) >= BASELINE_TOKENS
-    # The 2,582-token PONG baseline costs 0.03873 USD at the higher price.
-    assert run_token_cap(PRIMARY, 0.03873, settings) == BASELINE_TOKENS
-    assert run_token_cap(PRIMARY, 0.0387, settings) is None
+    # A cap below the worst case (0.98289 USD at gpt-6.2-sol prices) starts no run.
+    assert run_token_cap(PRIMARY, 0.98289, settings) == 217_656
+    assert run_token_cap(PRIMARY, 0.98288, settings) is None
     assert run_token_cap("unpriced-model", 1.0, settings) is None
     assert run_token_cap(PRIMARY, 0.0, settings) is None
 
@@ -77,7 +77,7 @@ def test_n3_ticket_carries_the_cap(db: Any) -> None:
     assert prepared is not None
     payload = verify_ticket(prepared["ticket"], TICKET_KEY, now_ms=NOW_MS)
     assert payload is not None
-    assert payload["max_tokens"] == 66_666
+    assert payload["max_tokens"] == 217_656
     assert _row(db, "p1")["reserved_usd"] == 1.0
 
 

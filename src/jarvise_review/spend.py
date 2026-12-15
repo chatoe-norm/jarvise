@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from jarvise_intel.hermes_profile import worst_case_run_usd
+from jarvise_intel.hermes_profile import worst_case_run_tokens, worst_case_run_usd
 from jarvise_intel.review_settings import MAX_REVIEW_BODY_BYTES
 from jarvise_intel.review_usage import token_counts
 from jarvise_review.key_usage import DELTA_FIELD, STATUS_FIELD, STATUS_NO_TOKENS, STATUS_OK
@@ -295,23 +295,31 @@ def settle_cost(
 
 
 def run_token_cap(model: str, cap_usd: float, settings: TraderSettings) -> int | None:
-    """N3: tokens one run may use, every token at the model's higher price.
+    """N3: tokens one run may report, signed into its ticket.
 
     Hermes v0.23.4 ``/v1/runs`` has no cap field and reports usage only when the
     run ends, so Jarvise signs this number into the ticket and hermes-ingest
-    refuses a result past it. None (unpriced model, or a cap below the
-    baseline) means no run may start.
+    refuses a result past it. Round 9 (r8 MED 3): the number is the run's
+    token envelope (hermes_profile.worst_case_run_tokens: 3 calls at the body
+    ceiling, every earlier answer resent, every answer at the cap), not
+    cap_usd at the higher price (66,666 tokens at 1 USD), which dropped valid
+    2- and 3-call answers. A run inside the envelope costs at most the worst
+    case at the model's own split prices, so None (unpriced model, or a worst
+    case above cap_usd) means no run may start. The dollar check on the booked
+    cost still applies (job._over_cap).
     """
     keys = _PRICE_KEYS.get(model)
     if keys is None:
         return None
-    worst = max(review_float(settings, keys[0]), review_float(settings, keys[1]))
-    if not math.isfinite(worst) or worst <= 0 or not math.isfinite(cap_usd) or cap_usd <= 0:
+    price_in, price_out = review_float(settings, keys[0]), review_float(settings, keys[1])
+    if not all(math.isfinite(value) for value in (price_in, price_out, cap_usd)):
         return None
-    tokens = math.floor(cap_usd * 1_000_000 / worst)
-    if tokens < BASELINE_TOKENS:
+    if max(price_in, price_out) <= 0 or cap_usd <= 0:
         return None
-    return int(tokens)
+    if worst_case_run_usd(MAX_REVIEW_BODY_BYTES, price_in, price_out) > cap_usd:
+        return None
+    input_tokens, output_tokens = worst_case_run_tokens(MAX_REVIEW_BODY_BYTES)
+    return max(input_tokens + output_tokens, BASELINE_TOKENS)
 
 
 def worst_case_fits(models: tuple[str, ...], reserve: float, settings: TraderSettings) -> bool:
