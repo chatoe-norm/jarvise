@@ -42,7 +42,7 @@ MAX_OUTPUT_CHARS = 16_384
 # accounting-only reply (no output), so jobs' finish body stays under
 # REVIEWER_JOBS_MAX_BODY_BYTES (64 KiB) with room for the ids.
 MAX_RECEIPT_BYTES = 48 * 1024
-_ACCOUNTING_KEYS = ("ok", "error", "run_id", "model", "usage", "terminal")
+_ACCOUNTING_KEYS = ("ok", "error", "unfinished", "run_id", "model", "usage", "terminal")
 # Usage fields jobs settles from (token counts and the reported dollar fields).
 _BOOKED_USAGE_KEYS = frozenset(
     {"input_tokens", "prompt_tokens", "output_tokens", "completion_tokens", "total_tokens"}
@@ -268,6 +268,9 @@ def _failed(
     if run.status in TERMINAL_OK or run.status in TERMINAL_FAIL:
         reply["terminal"] = True
     if _run_tokens(usage) > max_tokens:
+        # r8 MED 2: cost_cap ends the card, but the run did not finish. The
+        # signed receipt keeps its category so jobs still books it as unfinished.
+        reply["unfinished"] = exc.category
         reply["error"] = "cost_cap"
     return reply
 

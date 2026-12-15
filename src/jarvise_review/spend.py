@@ -233,6 +233,14 @@ def _completed(body: Mapping[str, Any]) -> bool:
     return outgoing is not None and outgoing > 0
 
 
+def _unfinished_category(body: Mapping[str, Any]) -> object:
+    """The run's failure category. r8 MED 2: hermes-ingest relabels an
+    unfinished run past its token cap as cost_cap and keeps the category in
+    ``unfinished``; only that field, never cost_cap itself, makes it unfinished."""
+    error = body.get("error")
+    return body.get("unfinished") if error == "cost_cap" else error
+
+
 def settle_cost(
     body: Mapping[str, Any],
     reserved: float,
@@ -268,7 +276,7 @@ def settle_cost(
         estimate = None
     status = usage.get(STATUS_FIELD) if isinstance(usage, Mapping) else None
     metered_estimate = estimate is not None and _completed(body) and status not in (None, "no_key")
-    unfinished = body.get("error") in _UNFINISHED_ERRORS and key_delta_usd(usage) is not None
+    unfinished = _unfinished_category(body) in _UNFINISHED_ERRORS and key_delta_usd(usage) is not None
     blind = unfinished or (key_delta_untrusted(usage) and not metered_estimate)
     known = [
         (value, basis)
