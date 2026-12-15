@@ -11,11 +11,11 @@ from tests.review.support import NOW_MS, Sink, cards_by_id, enabled_settings, in
 from tests.review.test_hermes_ingest_review import _opener, _review, _settings
 from tests.test_compose_env import _service_env
 
-from jarvise_intel.review_settings import DEFAULT_PROFILE_CONFIG
 from jarvise_review.job import prepare_review
 
 ROOT = Path(__file__).resolve().parents[2]
 CARDS = cards_by_id("cards.json")
+DEFAULT_PROFILE_CONFIG = ROOT / "config" / "hermes" / "profiles" / "reviewer" / "config.yaml"
 
 
 def _profile(tmp_path: Path, **agent: object) -> str:
@@ -28,7 +28,7 @@ def _profile(tmp_path: Path, **agent: object) -> str:
 
 def test_ingest_default_profile_is_the_repo_profile_and_runs() -> None:
     settings = _settings()
-    assert settings.profile_config == str(DEFAULT_PROFILE_CONFIG)
+    assert getattr(settings, "profile_config", None) == str(DEFAULT_PROFILE_CONFIG)
     calls: list[Any] = []
     code, reply = _review(settings, {"bundle": {"a": 1}}, open_url=_opener("gpt-6.2-sol", calls))
     assert code == 200
@@ -45,7 +45,7 @@ def test_ingest_refuses_a_run_on_an_unsafe_profile(tmp_path: Path, unsafe: str) 
     }[unsafe]
     settings = _settings(JARVISE_HERMES_REVIEW_PROFILE_CONFIG=path) if path else _settings()
     if not path:
-        settings = settings.__class__(**{**settings.__dict__, "profile_config": ""})
+        settings = settings.__class__(**{**settings.__dict__, "profile_config": ""})  # type: ignore[arg-type]
     calls: list[Any] = []
     code, reply = _review(settings, {"bundle": {"a": 1}}, open_url=_opener("gpt-6.2-sol", calls))
     assert (code, reply["error"]) == (200, "profile_or_key")
