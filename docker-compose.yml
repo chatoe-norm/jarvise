@@ -938,7 +938,6 @@ services:
       - JARVISE_HERMES_REVIEW_API_KEY=${JARVISE_HERMES_REVIEW_API_KEY:-}
       - JARVISE_HERMES_REVIEW_TOKEN=${JARVISE_HERMES_REVIEW_TOKEN:-}
       - JARVISE_HERMES_REVIEW_PROFILE=${JARVISE_HERMES_REVIEW_PROFILE-reviewer}
-      # F2: hermes-ingest refuses a run unless this profile passes profile_problems.
       - JARVISE_HERMES_REVIEW_PROFILE_CONFIG=/config/hermes/profiles/reviewer/config.yaml
       - JARVISE_HERMES_REVIEW_TICKET_KEY=${JARVISE_HERMES_REVIEW_TICKET_KEY:-}
       # Ingest kill switch. Unset, blank, and 0 stay off. 1 calls Hermes.
