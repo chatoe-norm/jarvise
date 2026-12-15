@@ -27,6 +27,10 @@ def install_reviewer_profile(home: Path, source: Path) -> Path:
         if target.is_symlink():
             raise OSError(f"refusing symlink: {name}")
         data = src.read_bytes()
+        if target.is_file() and target.read_bytes() == data:
+            # r7 LOW 6: a hermes restart with the same bytes keeps the inode,
+            # so hermes-ingest's single-file bind of the served profile stays live.
+            continue
         temporary = dest / f".{name}.tmp"
         temporary.write_bytes(data)
         os.replace(temporary, target)
