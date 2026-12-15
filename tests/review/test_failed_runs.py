@@ -259,3 +259,30 @@ def test_a_finished_primary_with_a_retryable_error_arms_one_fallback(db: Any, er
         send=sink,
     )
     assert result["retry_with"] == "gpt-6.1-sol"
+
+
+def test_r6_low6_a_still_large_compacted_receipt_is_compacted_again() -> None:
+    from jarvise_intel.receipt import read_receipt
+
+    usage: dict[str, Any] = {f"extra_numeric_usage_field_{i:05d}": i for i in range(4000)}
+    usage.update({"input_tokens": 2508, "output_tokens": 9000})
+    body = _run(_opener("completed", usage, output="x" * (MAX_OUTPUT_CHARS + 1)))
+    assert len(body["receipt"].encode("utf-8")) <= 48 * 1024
+    payload = read_receipt(body["receipt"], "review-ticket-key-test")
+    assert payload is not None
+    reply = payload["reply"]
+    assert reply["error"] == "output_too_large"
+    assert (reply["usage"]["input_tokens"], reply["usage"]["output_tokens"]) == (2508, 9000)
+    assert not [key for key in reply["usage"] if key.startswith("extra_")]
+
+
+def test_r6_low6_jobs_body_limit_cannot_drop_below_a_full_callback() -> None:
+    from jarvise_review.settings_view import review_int
+    from jarvise_trader.catalog import settings_catalog
+
+    spec = {item.key: item for item in settings_catalog()}["REVIEWER_JOBS_MAX_BODY_BYTES"]
+    assert spec.minimum >= 48 * 1024 + 1024
+    assert (
+        review_int(enabled_settings(REVIEWER_JOBS_MAX_BODY_BYTES="1024"), "REVIEWER_JOBS_MAX_BODY_BYTES")
+        >= 65536
+    )

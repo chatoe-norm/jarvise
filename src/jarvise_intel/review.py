@@ -45,6 +45,11 @@ MAX_OUTPUT_CHARS = 16_384
 # REVIEWER_JOBS_MAX_BODY_BYTES (64 KiB) with room for the ids.
 MAX_RECEIPT_BYTES = 48 * 1024
 _ACCOUNTING_KEYS = ("ok", "error", "run_id", "model", "usage", "terminal")
+# Usage fields jobs settles from (token counts and the reported dollar fields).
+_BOOKED_USAGE_KEYS = frozenset(
+    {"input_tokens", "prompt_tokens", "output_tokens", "completion_tokens", "total_tokens"}
+    | {"cost_usd", "cost", "actual_cost_usd", "estimated_cost_usd"}
+)
 # Hermes v0.23.4 GET /api/sessions/{id}. actual_cost_usd is null in this build.
 _SESSION_COST_KEYS = ("actual_cost_usd", "estimated_cost_usd")
 
@@ -115,11 +120,15 @@ def handle_review(
         if len(receipt.encode("utf-8")) > MAX_RECEIPT_BYTES:
             reply = _accounting_only(reply, code)
             receipt = issue_receipt(settings.ticket_key, ticket, code, reply)
+        if len(receipt.encode("utf-8")) > MAX_RECEIPT_BYTES:
+            # LOW 6: re-checked. Only the fields jobs books from are left.
+            reply = _accounting_only(reply, code, minimal=True)
+            receipt = issue_receipt(settings.ticket_key, ticket, code, reply)
         reply["receipt"] = receipt
     return code, reply
 
 
-def _accounting_only(reply: dict[str, Any], code: int) -> dict[str, Any]:
+def _accounting_only(reply: dict[str, Any], code: int, *, minimal: bool = False) -> dict[str, Any]:
     """Item 4: the reply without its output, for a receipt past MAX_RECEIPT_BYTES.
 
     Usage, run_id and terminal stay so jobs books the real cost. A completed
@@ -136,8 +145,19 @@ def _accounting_only(reply: dict[str, Any], code: int) -> dict[str, Any]:
     usage = kept.get("usage")
     if isinstance(usage, dict):
         kept["usage"] = {
-            k: v for k, v in usage.items() if isinstance(v, (int, float)) and not isinstance(v, bool)
+            k: v
+            for k, v in usage.items()
+            if isinstance(v, (int, float))
+            and not isinstance(v, bool)
+            and (not minimal or k in _BOOKED_USAGE_KEYS)
         }
+    cost = reply.get("cost_usd")
+    if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+        kept["cost_usd"] = cost
+    if minimal:
+        for key in ("error", "run_id", "model"):
+            if isinstance(kept.get(key), str):
+                kept[key] = kept[key][:64]
     return kept
 
 

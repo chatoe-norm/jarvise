@@ -2050,7 +2050,9 @@ _CATALOG_ROWS: tuple[SettingSpec, ...] = (
     _int("REVIEWER_BTC_LEVEL_LOOKBACK_4H", 60, 1, 5000, "bars"),
     _int("REVIEWER_HISTORY_BARS_4H", 300, 1, 5000, "bars"),
     _int("REVIEWER_HISTORY_BARS_1H", 200, 1, 5000, "bars"),
-    _int("REVIEWER_JOBS_MAX_BODY_BYTES", 65536, 1024, 5_000_000, "bytes"),
+    # LOW 6: one shared limit. Never below 64 KiB, so a full finish callback
+    # (ids plus a receipt of at most 48 KiB, MAX_RECEIPT_BYTES) always fits.
+    _int("REVIEWER_JOBS_MAX_BODY_BYTES", 65536, 65536, 5_000_000, "bytes"),
     _int(
         "REVIEWER_TICKET_TTL_S",
         600,
