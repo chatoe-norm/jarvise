@@ -531,7 +531,11 @@ _NOT_STARTED = frozenset({(429, "busy")})
 # Decision c: hermes-ingest refused these after spending the ticket and before
 # calling Hermes, and its signed receipt says so. The reservation is refunded,
 # the card ends released, and the owner hears once per error per UTC month.
-_PRE_HERMES = frozenset({"profile_or_key", "token_reuse", "model", "ticket_store", "bundle_size"})
+_PRE_HERMES = frozenset({"profile_or_key", "token_reuse", "model", "bundle_size"})
+# Round 6: a ticket-store failure is not on that list. The store may have failed
+# after the attempt was recorded elsewhere, or a run may have started, so the
+# reservation stays spent; the owner hears once per UTC month.
+_SPENT_SETUP_ERRORS = frozenset({"ticket_store"})
 _ATTEMPTS = ("primary", "fallback")
 
 
@@ -874,6 +878,16 @@ def finish_review(
         overrun_error = _send_overrun(conn, signal_id, overrun_text, send)
         if overrun_error is not None:
             result["overrun_error"] = overrun_error
+    error = body.get("error")
+    if error in _SPENT_SETUP_ERRORS and not result.get("duplicate") and result.get("ok"):
+        text = (
+            f"LLM reviewer setup alert: hermes-ingest could not use its ticket store ({error}). "
+            "The reservation was kept as spent, because a run may have started. Check the "
+            "ticket store. Further cards with this error this month get no message."
+        )
+        delivery = _setup_alert(conn, f"refusal:{error}:{month_key(now_ms)}", text, now_ms, send)
+        if delivery is not None:
+            result["alert"] = delivery
     result["timeout_s"] = timeout_s
     return result
 
@@ -890,7 +904,6 @@ def _refused_before_run(
     """Decision c: refund a proven non-start, end the card, alert the owner once."""
     error = str(body["error"])
     alert_key = f"refusal:{error}:{month_key(now_ms)}"
-    text: str | None = None
     with transaction(conn):
         row = conn.execute("SELECT * FROM hermes_review WHERE signal_id = ?", (signal_id,)).fetchone()
         if row is None or str(row["claim_id"]) != claim_id:
@@ -900,6 +913,33 @@ def _refused_before_run(
         if body.get("attempt") != _row_attempt(row):
             return _rejected("stale_attempt")
         _refund_unstarted(conn, signal_id, now_ms)
+        text = (
+            f"LLM reviewer setup alert: a card was refused before Hermes ran ({error}). No cost was booked and "
+            "the card was released. Check the reviewer setup. Further cards with this error "
+            "this month are released without a message."
+        )
+    result: dict[str, Any] = {
+        "ok": True,
+        "verdict": "cannot_assess",
+        "refused_before_run": error,
+        "released": True,
+        "refunded": True,
+        "sent": False,
+        "retry_with": None,
+        "cost_usd": round(float(row["cost_usd"]), 6),
+    }
+    delivery = _setup_alert(conn, alert_key, text, now_ms, send)
+    if delivery is not None:
+        result["alert"] = delivery
+    return result
+
+
+def _setup_alert(conn: sqlite3.Connection, alert_key: str, text: str, now_ms: int, send: Send) -> str | None:
+    """Once per key. A failed delivery is retried by the next card; uncertain is not.
+
+    Returns the delivery state when this call sent, else None.
+    """
+    with transaction(conn):
         seen = conn.execute(
             "SELECT delivery FROM hermes_review_budget_alert WHERE month_key = ?", (alert_key,)
         ).fetchone()
@@ -911,29 +951,24 @@ def _refused_before_run(
                 """,
                 (alert_key, now_ms),
             )
-            text = (
-                f"LLM reviewer setup alert: a card was refused before Hermes ran ({error}). No cost was booked and "
-                "the card was released. Check the reviewer setup. Further cards with this error "
-                "this month are released without a message."
+        else:
+            # LOW 8: only a known failure is retried, so a maybe-delivered one is not doubled.
+            flipped = conn.execute(
+                """
+                UPDATE hermes_review_budget_alert
+                SET delivery = 'pending', sent_at_ms = ?, delivery_error = NULL
+                WHERE month_key = ? AND delivery = 'failed'
+                """,
+                (now_ms, alert_key),
             )
-    result: dict[str, Any] = {
-        "ok": True,
-        "verdict": "cannot_assess",
-        "refused_before_run": error,
-        "released": True,
-        "refunded": True,
-        "sent": False,
-        "retry_with": None,
-        "cost_usd": round(float(row["cost_usd"]), 6),
-    }
-    if text is not None:
-        try:
-            message_id = valid_message_id(send(text))
-            delivery, failure = (
-                ("delivered", None) if message_id is not None else ("failed", "delivery_failed")
-            )
-        except Exception as exc:
-            message_id, delivery, failure = None, "uncertain", type(exc).__name__
+            if flipped.rowcount != 1:
+                return None
+    try:
+        message_id = valid_message_id(send(text))
+        delivery, failure = ("delivered", None) if message_id is not None else ("failed", "delivery_failed")
+    except Exception as exc:
+        message_id, delivery, failure = None, "uncertain", type(exc).__name__
+    with transaction(conn):
         conn.execute(
             """
             UPDATE hermes_review_budget_alert
@@ -942,9 +977,7 @@ def _refused_before_run(
             """,
             (message_id, delivery, failure, alert_key),
         )
-        conn.commit()
-        result["alert"] = delivery
-    return result
+    return delivery
 
 
 def _with_key_delta(

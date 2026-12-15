@@ -222,7 +222,9 @@ def test_before_read_failure_books_the_actual_token_cost(db: sqlite3.Connection)
     assert later.calls == 0
 
 
-def test_missing_key_books_the_actual_token_cost(db: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_key_books_the_actual_token_cost(
+    db: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv(key_usage.KEY_ENV)
     sink = Sink()
     insert_signal(db, "p1", sent_at_ms=NOW_MS)

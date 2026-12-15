@@ -191,7 +191,7 @@ NOT_RETRYABLE = (
 )
 
 
-PRE_HERMES = ("profile_or_key", "token_reuse", "model", "ticket_store", "bundle_size")
+PRE_HERMES = ("profile_or_key", "token_reuse", "model", "bundle_size")
 
 
 @pytest.mark.parametrize("error", NOT_RETRYABLE)
