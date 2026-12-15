@@ -771,25 +771,35 @@ def test_dep_nav_warning_line(tmp_path: Path, monkeypatch: Any, env_chat: None) 
         conn, "p add B", message=_owner_msg(text="p add B"), send=send, futures=client, now_ms=NOW + 1
     )
 
-    # NAV_pre = (850-50)/1000 = 0.80 → |0.80/1 - 1| = 0.20 > 0.10 → warn
-    # Use amount 50 at V 850 → nav_pre = 0.8
+    # NAV_pre = (850-100)/1000 = 0.75 → |0.75/1 - 1| = 0.25 > 0.10 → warn
+    # Use amount 100 at V 850 → nav_pre = 0.75
     warn_v = FakeValueClient(wallet="850")
     _patch_read(monkeypatch, warn_v)
     sent_w, send_w = _send_capture()
     pa.handle_partner_text(
-        conn, "p dep B 50", message=_owner_msg(text="p dep B 50"), send=send_w, futures=warn_v, now_ms=NOW + 2
+        conn,
+        "p dep B 100",
+        message=_owner_msg(text="p dep B 100"),
+        send=send_w,
+        futures=warn_v,
+        now_ms=NOW + 2,
     )
     assert "⚠️" in sent_w[0]["text"]
     # reject so we can try again
     rid = sent_w[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"].split(":")[-1]
     ps.reject_request(conn, rid, NOW + 3)
 
-    # nav_pre at 0.95x: V=1000, amount=50 → nav_pre=0.95; |0.95/1-1|=0.05 ≤ 0.10 → no warn
+    # nav_pre at boundary: V=1000, amount=100 → nav_pre=0.90; |0.90/1-1|=0.10 ≤ 0.10 → no warn
     ok_v = FakeValueClient(wallet="1000")
     _patch_read(monkeypatch, ok_v)
     sent_ok, send_ok = _send_capture()
     pa.handle_partner_text(
-        conn, "p dep B 50", message=_owner_msg(text="p dep B 50"), send=send_ok, futures=ok_v, now_ms=NOW + 4
+        conn,
+        "p dep B 100",
+        message=_owner_msg(text="p dep B 100"),
+        send=send_ok,
+        futures=ok_v,
+        now_ms=NOW + 4,
     )
     assert "⚠️" not in sent_ok[0]["text"]
     conn.close()

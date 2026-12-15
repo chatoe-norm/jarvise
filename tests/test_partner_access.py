@@ -1065,7 +1065,7 @@ def test_rejoin_new_account_restarts_close_clock(tmp_path: Path, monkeypatch: An
         conn, _pmsg("ฝาก 10"), send=send_dep, futures=object(), now_ms=new_join + 3
     )
     assert low["reason"] == "bad_amount"
-    assert "50" in _partner_texts(sent_dep)[0]
+    assert format(ps.MIN_DEPOSIT_USDT, "f") in _partner_texts(sent_dep)[0]
     assert (
         int(
             conn.execute(
@@ -1077,7 +1077,7 @@ def test_rejoin_new_account_restarts_close_clock(tmp_path: Path, monkeypatch: An
     )
     sent_ok, send_ok = _send_capture()
     good = portal.handle_portal_text(
-        conn, _pmsg("ฝาก 50"), send=send_ok, futures=object(), now_ms=new_join + 4
+        conn, _pmsg("ฝาก 100"), send=send_ok, futures=object(), now_ms=new_join + 4
     )
     assert good["ok"] is True
     src = conn.execute(
@@ -1086,7 +1086,7 @@ def test_rejoin_new_account_restarts_close_clock(tmp_path: Path, monkeypatch: An
     ).fetchone()
     assert src["source"] == "portal"
     again = portal.handle_portal_text(
-        conn, _pmsg("ฝาก 60"), send=_send_capture()[1], futures=object(), now_ms=new_join + 5
+        conn, _pmsg("ฝาก 110"), send=_send_capture()[1], futures=object(), now_ms=new_join + 5
     )
     assert again["reason"] == "request_pending"
 

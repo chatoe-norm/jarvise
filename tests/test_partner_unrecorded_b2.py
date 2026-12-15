@@ -527,14 +527,14 @@ def test_deposit_confirm_this_deposit_hard_block(
 ) -> None:
     conn = open_db(tmp_path / f"dep_{code}.db")
     _admin, bob = _seed(conn)
-    created = ps.create_request(conn, bob, "deposit", NOW, amount=D("50"), source="admin")
+    created = ps.create_request(conn, bob, "deposit", NOW, amount=D("100"), source="admin")
     assert created["ok"]
     rid = str(created["request_id"])
     finding = Finding(
         code=code,
         fingerprint=f"dep:{rid}",
         time_ms=NOW - HOUR,
-        amount=D("50"),
+        amount=D("100"),
         partner_name="Bob",
         detail="",
         alertable=True,
@@ -581,7 +581,7 @@ def test_deposit_confirm_this_deposit_hard_block(
 def test_deposit_confirm_guard_status_not_ok_blocks(tmp_path: Path, env_chat: None, monkeypatch: Any) -> None:
     conn = open_db(tmp_path / "dep_fail.db")
     _admin, bob = _seed(conn)
-    created = ps.create_request(conn, bob, "deposit", NOW, amount=D("50"), source="admin")
+    created = ps.create_request(conn, bob, "deposit", NOW, amount=D("100"), source="admin")
     assert created["ok"]
     rid = str(created["request_id"])
 
@@ -666,7 +666,7 @@ def test_portal_deposit_still_works_while_unrecorded(
     )
     assert out_cv["reason"] == "unrecorded_transfer"
 
-    created = ps.create_request(conn, bob, "deposit", NOW, amount=D("50"), source="portal")
+    created = ps.create_request(conn, bob, "deposit", NOW, amount=D("100"), source="portal")
     assert created["ok"] is True
     assert str(created.get("request_id") or "").startswith("pr_")
     # Portal tip path still opens while locked.

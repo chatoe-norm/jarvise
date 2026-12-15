@@ -362,9 +362,10 @@ def test_above_ceiling_is_400_not_500(client: TestClient, monkeypatch: Any, raw:
 def test_trailing_zero_decimals_and_ceiling_are_accepted(client: TestClient, monkeypatch: Any) -> None:
     _mock_ask(monkeypatch, "36.00")
     pid = _signup_approved(client, "ok@example.com")
-    resp = _deposit(client, amount_thb="1,800.000")
+    # 3600 THB @ 36 = 100 USDT (min deposit)
+    resp = _deposit(client, amount_thb="3,600.000")
     assert resp.status_code == 200, resp.json()
-    assert resp.json()["amount_thb"] == "1800.00"
+    assert resp.json()["amount_thb"] == "3600.00"
     _cancel_pending(pid)
     resp = _deposit(client, amount_thb="10000000")
     assert resp.status_code == 200, resp.json()
@@ -373,14 +374,15 @@ def test_trailing_zero_decimals_and_ceiling_are_accepted(client: TestClient, mon
 def test_usdt_rounds_down_from_canonical_thb(client: TestClient, monkeypatch: Any) -> None:
     _mock_ask(monkeypatch, "36.00")
     _signup_approved(client, "down@example.com")
-    resp = _deposit(client, amount_thb="1800.01")
+    # 3600.01 THB @ 36 → USDT rounds down to 100.000277
+    resp = _deposit(client, amount_thb="3600.01")
     assert resp.status_code == 200
-    assert resp.json()["quoted_usdt"] == "50.000277"
+    assert resp.json()["quoted_usdt"] == "100.000277"
     conn = _db()
     row = conn.execute("SELECT * FROM partner_request WHERE id = ?", (resp.json()["request_id"],)).fetchone()
     conn.close()
-    assert int(row["deposit_thb_satang"]) == 180001
-    assert int(row["quote_gross_micro"]) == 50_000_277
+    assert int(row["deposit_thb_satang"]) == 360001
+    assert int(row["quote_gross_micro"]) == 100_000_277
 
 
 def test_locked_quote_is_stored_with_the_request(client: TestClient, monkeypatch: Any) -> None:
@@ -439,12 +441,13 @@ def test_token_cannot_be_reused_after_cancel(client: TestClient, monkeypatch: An
     _mock_ask(monkeypatch, "34.00")
     pid = _signup_approved(client, "reuse@example.com")
     token = _gate(client)["quote_token"]
-    first = _deposit(client, amount_thb="3400", extra={"quote_token": token})
+    # 3500 THB clears min at both 34 (~102.94 USDT) and requote 35 (100 USDT)
+    first = _deposit(client, amount_thb="3500", extra={"quote_token": token})
     assert first.status_code == 200 and first.json()["quote_revalidated"] is False
     _cancel_pending(pid)
     fx.clear_fx_cache()
     _mock_ask(monkeypatch, "35.00")
-    second = _deposit(client, amount_thb="3400", extra={"quote_token": token})
+    second = _deposit(client, amount_thb="3500", extra={"quote_token": token})
     assert second.status_code == 200
     body = second.json()
     assert body["quote_revalidated"] is True and body["requote_reason"] == "used"

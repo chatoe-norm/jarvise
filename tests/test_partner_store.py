@@ -644,16 +644,16 @@ def test_create_request_deposit_rules(tmp_path: Path) -> None:
     a_id, b_id = a["partner_id"], b["partner_id"]
     ps.apply_deposit(conn, a_id, D("1000"), D("1000"), now + 10)
 
-    low = ps.create_request(conn, b_id, "deposit", now + 20, amount=D("49.99"), source="admin")
+    low = ps.create_request(conn, b_id, "deposit", now + 20, amount=D("99.99"), source="admin")
     assert low["ok"] is False and low["reason"] == "below_min_deposit"
 
-    ok = ps.create_request(conn, b_id, "deposit", now + 30, amount=D("50"), source="admin")
+    ok = ps.create_request(conn, b_id, "deposit", now + 30, amount=D("100"), source="admin")
     assert ok["ok"] is True
     row = conn.execute(
         "SELECT quote_gross_micro, expires_at_ms FROM partner_request WHERE id = ?",
         (ok["request_id"],),
     ).fetchone()
-    assert int(row["quote_gross_micro"]) == 50_000_000
+    assert int(row["quote_gross_micro"]) == 100_000_000
     assert int(row["expires_at_ms"]) == now + 30 + 86_400_000
 
     no_amt = ps.create_request(conn, a_id, "deposit", now + 40, source="admin")
@@ -665,7 +665,7 @@ def test_create_request_deposit_rules(tmp_path: Path) -> None:
 
     ps.apply_deposit(conn, b_id, D("100"), D("1100"), now + 50)
     ps.apply_close(conn, b_id, D("1100"), now + 60)
-    closed_req = ps.create_request(conn, b_id, "deposit", now + 70, amount=D("50"), source="admin")
+    closed_req = ps.create_request(conn, b_id, "deposit", now + 70, amount=D("100"), source="admin")
     assert closed_req["ok"] is False and closed_req["reason"] == "closed"
     conn.close()
 
@@ -678,7 +678,7 @@ def test_one_pending_and_expiry(tmp_path: Path) -> None:
     a_id, b_id = a["partner_id"], b["partner_id"]
     ps.apply_deposit(conn, a_id, D("1000"), D("1000"), now + 10)
 
-    r1 = ps.create_request(conn, b_id, "deposit", now + 20, amount=D("50"), source="admin")
+    r1 = ps.create_request(conn, b_id, "deposit", now + 20, amount=D("100"), source="admin")
     assert r1["ok"]
     r2 = ps.create_request(conn, b_id, "close", now + 21, source="admin")
     assert r2["ok"] is False and r2["reason"] == "request_pending"
@@ -774,10 +774,10 @@ def test_reject_then_confirm_writes_nothing(tmp_path: Path) -> None:
     b = ps.create_partner(conn, name="Bob", is_admin=False, now_ms=now + 1)
     a_id, b_id = a["partner_id"], b["partner_id"]
     ps.apply_deposit(conn, a_id, D("1000"), D("1000"), now + 10)
-    req = ps.create_request(conn, b_id, "deposit", now + 20, amount=D("50"), source="admin")
+    req = ps.create_request(conn, b_id, "deposit", now + 20, amount=D("100"), source="admin")
     assert ps.reject_request(conn, req["request_id"], now + 30)["ok"]
     n0 = _n_events(conn)
-    bad = ps.confirm_request(conn, req["request_id"], D("1050"), now + 40, amount_received=D("50"))
+    bad = ps.confirm_request(conn, req["request_id"], D("1100"), now + 40, amount_received=D("100"))
     assert bad["ok"] is False and bad["reason"] == "request_not_pending"
     assert _n_events(conn) == n0
     conn.close()
@@ -793,7 +793,7 @@ def test_deposit_pending_blocks_withdraw_and_close(tmp_path: Path) -> None:
     ps.apply_deposit(conn, a_id, D("1000"), D("1000"), now + 10)
     ps.apply_deposit(conn, c_id, D("200"), D("1200"), now + 20)
     # Grow for profit
-    b_dep = ps.create_request(conn, b_id, "deposit", now + 30, amount=D("50"), source="admin")
+    b_dep = ps.create_request(conn, b_id, "deposit", now + 30, amount=D("100"), source="admin")
     assert b_dep["ok"]
     n0 = _n_events(conn)
     wd = ps.apply_withdraw_profit(conn, c_id, D("1440"), now + 40)
@@ -822,7 +822,7 @@ def test_deposit_pending_blocks_withdraw_and_close(tmp_path: Path) -> None:
     ps.apply_deposit(conn, d_id, D("100"), D("1540"), now + 100)
     # Mark paid on C close so due doesn't confuse
     ps.mark_paid(conn, conf2["request_id"], now + 101)
-    exp_req = ps.create_request(conn, b_id, "deposit", now + 110, amount=D("50"), source="admin")
+    exp_req = ps.create_request(conn, b_id, "deposit", now + 110, amount=D("100"), source="admin")
     assert exp_req["ok"]
     expires = int(exp_req["expires_at_ms"])
     # Leave as pending but now >= expires (not swept)
