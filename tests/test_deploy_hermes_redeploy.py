@@ -302,6 +302,9 @@ def _plan(tmp_path: Path, targets: list[str], publish: bool = False, cfg: dict |
     plan = {
         "targets": targets,
         "publish": publish,
+        "fresh": [
+            s for s in targets if s == "hermes-firecrawl-proxy"
+        ],  # the fake host has no container for it
         "images": {s: FIXTURE["image_per_service"][s] for s in targets},
         "build": [],
     }
@@ -349,6 +352,80 @@ def test_all_targets_recreated_in_order_including_a_first_create(tmp_path: Path)
     assert rc == 0, logs
     assert _ups(host) == ALL
     assert sorted(json.loads((run / "settled-hermes.json").read_text("utf-8"))) == sorted(ALL)  # final check
+
+
+def _stop(host: Host, svc: str, state: str = "exited") -> None:
+    for c in host.containers.get(svc, []):
+        c["Status"] = state
+
+
+def test_a_target_stopped_after_prepare_is_not_revived(tmp_path: Path) -> None:
+    """Gate repro (step1-repro-el-med.py): the owner stops hermes and firecrawl between prepare and apply."""
+    host = Host(ALL)
+    host.containers["hermes-firecrawl-proxy"] = [host._new("hermes-firecrawl-proxy", "sha256:old")]
+    _stop(host, "hermes-firecrawl-proxy")
+    _stop(host, "hermes")
+    run = _plan(tmp_path, ALL, publish=True)
+    rc, logs = _apply(tmp_path, host, run)
+    assert rc == 0, logs
+    assert _ups(host) == ["jarvise-context-mcp"]  # hermes, firecrawl and the dashboard proxy stay down
+    assert not (tmp_path / "data" / "hermes" / "gateway" / "config.yaml").exists()  # nothing published
+    assert sum("stays stopped" in m for m in logs) == 3
+    assert sorted(json.loads((run / "settled-hermes.json").read_text("utf-8"))) == ["jarvise-context-mcp"]
+
+
+def test_a_target_stopped_while_an_earlier_one_settles_is_not_revived(tmp_path: Path) -> None:
+    host = Host(ALL)
+    real = host.run
+
+    def run(cmd, timeout):
+        done = real(cmd, timeout)
+        if "up" in cmd and cmd[-1] == "jarvise-context-mcp":
+            _stop(host, "hermes")  # the owner pulls the kill-switch mid-run
+        return done
+
+    host.run = run
+    rc, logs = _apply(tmp_path, host, _plan(tmp_path, ALL))
+    assert rc == 0, logs
+    assert "hermes" not in _ups(host) and "hermes-dashboard-proxy" not in _ups(host)
+
+
+@pytest.mark.parametrize("state", ["created", "dead", "paused"])
+def test_every_non_live_state_counts_as_stopped(tmp_path: Path, state: str) -> None:
+    host = Host(ALL)
+    _stop(host, "hermes", state)
+    rc, _ = _apply(tmp_path, host, _plan(tmp_path, ALL))
+    assert rc == 0 and "hermes" not in _ups(host)
+
+
+def test_a_restarting_target_is_still_recreated(tmp_path: Path) -> None:
+    host = Host(ALL)
+    _stop(host, "hermes", "restarting")
+    rc, logs = _apply(tmp_path, host, _plan(tmp_path, ALL))
+    assert "hermes" in _ups(host)
+
+
+def test_a_target_removed_after_prepare_is_not_created_again(tmp_path: Path) -> None:
+    host = Host(ALL)
+    del host.containers["jarvise-context-mcp"]  # it existed at prepare (not in 'fresh'), now gone
+    rc, logs = _apply(tmp_path, host, _plan(tmp_path, ALL))
+    assert rc == 0 and "jarvise-context-mcp" not in _ups(host)
+
+
+def test_a_one_off_run_does_not_make_a_stopped_service_live() -> None:
+    from deploy_containers import Row
+
+    rows = [Row("a", "hermes", "running", True, ""), Row("b", "hermes", "exited", False, "")]
+    assert hd.stopped_now(rows, "hermes", fresh=False)
+    assert not hd.stopped_now([Row("a", "hermes", "running", False, "")], "hermes", fresh=False)
+    assert not hd.stopped_now([], "hermes-firecrawl-proxy", fresh=True)  # a first create proceeds
+    assert hd.stopped_now([], "hermes", fresh=False)
+
+
+def test_prepare_marks_the_targets_without_a_container_as_fresh(tmp_path: Path) -> None:
+    labels = f"{tmp_path}/docker-compose.yml,{tmp_path}/docker-compose.prod.yml"
+    plan, _ = _prep(tmp_path, Prep(_cfg("1"), labels))
+    assert plan["fresh"] == ["hermes-firecrawl-proxy", "jarvise-context-mcp"]  # only hermes has a container
 
 
 def test_guard_runs_before_each_up(tmp_path: Path) -> None:

@@ -242,6 +242,19 @@ def targets(config: dict, running: set[str], present: set[str] | None = None) ->
     return [s for s in want if s not in stopped], notices
 
 
+DEPENDENTS = {"hermes": ("hermes-dashboard-proxy",)}  # skipped with it (shares its image and network)
+
+
+def stopped_now(rows: list, service: str, fresh: bool) -> bool:
+    """True when SERVICE must be left alone right now: it has no live (running or
+    restarting) non-one-off container, unless it is a first create that is still
+    absent. Applies to a container the owner stopped or removed after prepare."""
+    mine = [r for r in rows if r.service == service and not r.oneoff]
+    if any(r.state in LIVE for r in mine):
+        return False
+    return bool(mine) or not fresh
+
+
 def step_need(config: dict, service: str, settle_s: int) -> int:
     return grace_s(config, service) + UP_EXTRA_S + WAIT_S.get(service, DEFAULT_WAIT_S) + settle_s
 
@@ -304,6 +317,7 @@ def prepare(
     plan = {
         "targets": plan_targets,
         "publish": bool(render),
+        "fresh": [s for s in plan_targets if s not in present],  # no container yet: the first create
         "images": {s: compose_guard.service_image(config, s) for s in plan_targets},
         "build": [s for s in plan_targets if services[s].get("build")],
     }
@@ -385,9 +399,19 @@ def _apply(a: Apply) -> int:
     span = Span(end, a.runner, a.mono, a.log)
     settled: dict[str, Obs] = {}
     current = ""
+    left_alone: set[str] = set()
     try:
         for svc in plan["targets"]:
             current = ""
+            # Re-read the container state right before this target: the owner may have
+            # stopped it (kill-switch) during the build or the window wait since prepare.
+            rows = ps_rows(a.runner, span.read_s(30))
+            if svc in left_alone or stopped_now(rows, svc, svc in plan.get("fresh", [])):
+                a.log(
+                    f"::notice::{svc} is stopped and stays stopped (it was stopped after the plan was made)"
+                )
+                left_alone.update((svc, *DEPENDENTS.get(svc, ())))
+                continue
             up_s = grace_s(config, svc) + UP_EXTRA_S
             # Budget first: nothing (not even the gateway publish) is touched unless the
             # whole step - recreate, readiness, settle - still fits before the cutoff.
@@ -430,13 +454,13 @@ def _apply(a: Apply) -> int:
     # Whole-run check: a target that settled early must still be the same healthy
     # container after the last one settled (a later recreate can knock out a dependant).
     try:
-        for svc in plan["targets"]:
+        for svc in settled:
             verify_same(svc, settled[svc], observe(a.runner, svc))
     except DeployError as exc:
         a.log(f"::error::whole-run check after the last settle: {exc}; the next run recreates every target")
         return 1
     save_settled(a.run_dir, "hermes", settled)
-    for svc in plan["targets"]:
+    for svc in settled:
         o = settled[svc]
         print(f"{svc} image {o.image[7:19]} container {o.id[:12]} started {o.started}")
     return 0
