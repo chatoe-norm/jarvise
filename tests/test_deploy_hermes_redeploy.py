@@ -154,7 +154,7 @@ def test_bad_stop_grace_is_refused() -> None:
 
 def test_need_includes_the_gateway_stop_grace_and_the_reserve() -> None:
     cfg = _cfg(stop_grace_period="1m30s")
-    assert hd.need_s(cfg, ["hermes"], 30) == 90 + hd.UP_EXTRA_S + 300 + 30 + hd.RESERVE_S
+    assert hd.need_s(cfg, ["hermes"], 30) == 90 + hd.UP_EXTRA_S + 300 + 30 + hd.READ_SLACK_S + hd.RESERVE_S
     assert re.search(
         r"^  hermes:\n(?:    .*\n|\n)*?    stop_grace_period: 90s$",
         (ROOT / "docker-compose.yml").read_text("utf-8"),
@@ -368,10 +368,95 @@ def test_a_target_stopped_after_prepare_is_not_revived(tmp_path: Path) -> None:
     run = _plan(tmp_path, ALL, publish=True)
     rc, logs = _apply(tmp_path, host, run)
     assert rc == 0, logs
-    assert _ups(host) == ["jarvise-context-mcp"]  # hermes, firecrawl and the dashboard proxy stay down
+    assert (
+        _ups(host) == []
+    )  # a stopped gateway stands the whole step aside: firecrawl, context-mcp and the proxy too
     assert not (tmp_path / "data" / "hermes" / "gateway" / "config.yaml").exists()  # nothing published
-    assert sum("stays stopped" in m for m in logs) == 3
-    assert sorted(json.loads((run / "settled-hermes.json").read_text("utf-8"))) == ["jarvise-context-mcp"]
+    assert json.loads((run / "settled-hermes.json").read_text("utf-8")) == {}
+    assert any(m.startswith("::warning::Hermes NOT fully deployed") for m in logs), logs
+
+
+def test_a_single_target_plan_is_admitted_while_the_clock_ticks_on_every_read(tmp_path: Path) -> None:
+    """r7 MED: the per-target state re-read used to eat the admitted need, so one target was always refused."""
+    host = Host(["hermes"])
+    rc, logs = _apply(tmp_path, host, _plan(tmp_path, ["hermes"]))  # every docker call advances the clock
+    assert rc == 0, logs
+    assert _ups(host) == ["hermes"]
+
+
+def test_a_single_target_plan_survives_slow_reads(tmp_path: Path) -> None:
+    host = Host(["hermes"])
+    real = host.run
+
+    def slow(cmd, timeout):
+        host.t += 4  # each of the reads before the budget check takes 4s more
+        return real(cmd, timeout)
+
+    host.run = slow
+    rc, logs = _apply(tmp_path, host, _plan(tmp_path, ["hermes"]))
+    assert rc == 0, logs
+    assert _ups(host) == ["hermes"]
+
+
+def test_a_stopped_hermes_is_a_warning_not_a_green_notice(tmp_path: Path) -> None:
+    host = Host(["hermes"])
+    _stop(host, "hermes")
+    rc, logs = _apply(tmp_path, host, _plan(tmp_path, ["hermes"]))
+    assert rc == 0 and _ups(host) == []
+    assert any(m.startswith("::warning::Hermes NOT fully deployed: hermes") for m in logs), logs
+
+
+def test_an_empty_plan_is_a_warning_too(tmp_path: Path) -> None:
+    rc, logs = _apply(tmp_path, Host([]), _plan(tmp_path, [], publish=True))
+    assert rc == 0 and any(m.startswith("::warning::Hermes NOT deployed") for m in logs), logs
+
+
+def test_a_clean_run_has_no_not_deployed_warning(tmp_path: Path) -> None:
+    rc, logs = _apply(tmp_path, Host(ALL), _plan(tmp_path, ALL))
+    assert rc == 0 and not any("NOT" in m for m in logs), logs
+
+
+def test_a_gateway_stopped_after_prepare_stands_the_whole_step_aside(tmp_path: Path) -> None:
+    host = Host(ALL)
+    _stop(host, "hermes")  # firecrawl and context-mcp are still running
+    host.containers["hermes-firecrawl-proxy"] = [host._new("hermes-firecrawl-proxy", "sha256:old")]
+    run = _plan(tmp_path, ALL)
+    rc, logs = _apply(tmp_path, host, run)
+    assert rc == 0 and _ups(host) == [], logs
+
+
+def test_a_target_stopped_during_the_checks_before_its_up_is_left_alone(tmp_path: Path) -> None:
+    host = Host(["hermes"])
+    real = host.run
+
+    def run(cmd, timeout):
+        done = real(cmd, timeout)
+        if cmd[:2] == ["docker", "inspect"] and "--format" in cmd:  # the flag guard, after the re-read
+            _stop(host, "hermes")
+        return done
+
+    host.run = run
+    rc, logs = _apply(tmp_path, host, _plan(tmp_path, ["hermes"], publish=True))
+    assert rc == 0 and _ups(host) == [], logs
+    assert not (tmp_path / "data" / "hermes" / "gateway" / "config.yaml").exists()  # nothing published
+
+
+def test_the_dashboard_is_not_recreated_when_its_gateway_stopped_after_settling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = Host(ALL)
+    real = hd.settle
+
+    def settle(svc, *args, **kw):
+        out = real(svc, *args, **kw)
+        if svc == "hermes":
+            _stop(host, "hermes")  # stopped right after it settled, before the dashboard proxy's turn
+        return out
+
+    monkeypatch.setattr(hd, "settle", settle)
+    rc, logs = _apply(tmp_path, host, _plan(tmp_path, ALL))
+    assert "hermes-dashboard-proxy" not in _ups(host)
+    assert rc == 1  # the whole-run check still sees the gateway gone
 
 
 def test_a_target_stopped_while_an_earlier_one_settles_is_not_revived(tmp_path: Path) -> None:
@@ -420,6 +505,15 @@ def test_a_one_off_run_does_not_make_a_stopped_service_live() -> None:
     assert not hd.stopped_now([Row("a", "hermes", "running", False, "")], "hermes", fresh=False)
     assert not hd.stopped_now([], "hermes-firecrawl-proxy", fresh=True)  # a first create proceeds
     assert hd.stopped_now([], "hermes", fresh=False)
+
+
+def test_prepare_refuses_a_bad_hermes_owner_before_any_target_moves(tmp_path: Path) -> None:
+    labels = f"{tmp_path}/docker-compose.yml,{tmp_path}/docker-compose.prod.yml"
+    cfg = _cfg("1")
+    cfg["services"]["hermes"]["build"] = {"args": {"HERMES_UID": "1; id"}}
+    with pytest.raises(hd.GuardError):
+        _prep(tmp_path, Prep(cfg, labels))
+    assert not (tmp_path / "state" / "run.1" / "plan.json").exists()
 
 
 def test_prepare_marks_the_targets_without_a_container_as_fresh(tmp_path: Path) -> None:

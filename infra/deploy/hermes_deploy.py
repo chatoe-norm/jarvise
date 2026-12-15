@@ -196,6 +196,7 @@ WAIT_S = {"hermes": 300}  # readiness wait; the gateway healthcheck start_period
 DEFAULT_WAIT_S = 120
 UP_EXTRA_S = 60  # create + start after the old container's stop grace
 RESERVE_S = 60  # config restore + the final checks
+READ_SLACK_S = 30  # per target: the state re-read, the flag guard and the inspects before its recreate
 DEFAULT_GRACE_S = 10  # Compose's default stop_grace_period
 _DURATION = re.compile(r"(\d+(?:\.\d+)?)(h|ms|m|s|us|ns)")
 
@@ -244,6 +245,11 @@ def targets(config: dict, running: set[str], present: set[str] | None = None) ->
 DEPENDENTS = {"hermes": ("hermes-dashboard-proxy",)}  # skipped with it (shares its image and network)
 
 
+PARENT = {
+    "hermes-dashboard-proxy": "hermes"
+}  # skipped when its gateway is stopped, even after hermes settled
+
+
 def stopped_now(rows: list, service: str, fresh: bool) -> bool:
     """True when SERVICE must be left alone right now: it has no live (running or
     restarting) non-one-off container, unless it is a first create that is still
@@ -259,7 +265,8 @@ def step_need(config: dict, service: str, settle_s: int) -> int:
 
 
 def need_s(config: dict, plan_targets: list[str], settle_s: int) -> int:
-    return sum(step_need(config, s, settle_s) for s in plan_targets) + RESERVE_S
+    """The admitted span: every step in full, a read allowance per target, and the reserve."""
+    return sum(step_need(config, s, settle_s) + READ_SLACK_S for s in plan_targets) + RESERVE_S
 
 
 def config_files_ok(label: str, repo: Path, run_roots: list[Path]) -> bool:
@@ -294,6 +301,8 @@ def prepare(
     plan_targets, notices = targets(config, running, present)
     for msg in notices:
         print(f"::notice::{msg}", file=sys.stderr)
+    if "hermes" in plan_targets:
+        hermes_owner(config)  # a bad HERMES_UID/GID refuses here, before any target moves
     for r in rows:
         if (
             r.service in plan_targets
@@ -381,7 +390,9 @@ def _apply(a: Apply) -> int:
     compose = compose_guard.frozen_args(frozen, ["hermes"], str(a.repo))
     gateway = a.gateway or GatewayConfig(a.repo)
     if not plan["targets"]:  # hermes stopped on purpose: nothing is touched, not even the config
-        a.log("::notice::no Hermes target to recreate")
+        a.log(
+            "::warning::Hermes NOT deployed: no Hermes target to recreate (hermes is stopped); nothing was touched"
+        )
         save_settled(a.run_dir, "hermes", {})
         return 0
     try:
@@ -401,17 +412,31 @@ def _apply(a: Apply) -> int:
     settled: dict[str, Obs] = {}
     current = ""
     left_alone: set[str] = set()
+    fresh = plan.get("fresh", [])
+
+    def leave(svc: str) -> None:
+        a.log(f"::notice::{svc} is stopped and stays stopped (it was stopped after the plan was made)")
+        left_alone.update((svc, *DEPENDENTS.get(svc, ())))
+
     try:
+        if "hermes" in plan["targets"] and stopped_now(
+            ps_rows(a.runner, span.read_s(30)), "hermes", "hermes" in fresh
+        ):  # the gateway was stopped after the plan: the whole Hermes step stands aside
+            leave("hermes")
+            left_alone.update(plan["targets"])
         for svc in plan["targets"]:
             current = ""
             # Re-read the container state right before this target: the owner may have
             # stopped it (kill-switch) during the build or the window wait since prepare.
             rows = ps_rows(a.runner, span.read_s(30))
-            if svc in left_alone or stopped_now(rows, svc, svc in plan.get("fresh", [])):
-                a.log(
-                    f"::notice::{svc} is stopped and stays stopped (it was stopped after the plan was made)"
-                )
-                left_alone.update((svc, *DEPENDENTS.get(svc, ())))
+            parent = PARENT.get(svc)
+            if (
+                svc in left_alone
+                or stopped_now(rows, svc, svc in fresh)
+                or (parent in plan["targets"] and stopped_now(rows, parent, False))
+            ):
+                if svc not in left_alone:
+                    leave(svc)
                 continue
             up_s = grace_s(config, svc) + UP_EXTRA_S
             # Budget first: nothing (not even the gateway publish) is touched unless the
@@ -421,7 +446,11 @@ def _apply(a: Apply) -> int:
             refused = compose_guard.refused_flags(config, compose_guard.capture_baseline(a.runner))
             if refused:
                 raise GuardError(f"live trading flags are not allowed for this deploy: {' '.join(refused)}")
-            before = frozenset(o.id for o in observe(a.runner, svc))
+            seen = observe(a.runner, svc)
+            if not any(o.status in ("running", "restarting") for o in seen) and (seen or svc not in fresh):
+                leave(svc)  # stopped during the checks above: nothing is published or recreated
+                continue
+            before = frozenset(o.id for o in seen)
             if svc == "hermes":
                 data = gateway_bytes(a, config, plan, gateway)
                 # A kept file: exactly the bytes just checked. A render: the file as it was when
@@ -465,6 +494,11 @@ def _apply(a: Apply) -> int:
         a.log(f"::error::whole-run check after the last settle: {exc}; the next run recreates every target")
         return 1
     save_settled(a.run_dir, "hermes", settled)
+    if left_alone:
+        a.log(
+            f"::warning::Hermes NOT fully deployed: {' '.join(sorted(left_alone))} left stopped"
+            " (owner kill-switch); the deploy is green but they were not rebuilt"
+        )
     for svc in settled:
         o = settled[svc]
         print(f"{svc} image {o.image[7:19]} container {o.id[:12]} started {o.started}")
