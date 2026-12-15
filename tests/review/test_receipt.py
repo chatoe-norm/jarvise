@@ -236,3 +236,24 @@ def test_item7_a_malformed_signature_is_refused_without_raising(signature: str) 
     from jarvise_intel.receipt import read_receipt
 
     assert read_receipt("eyJhIjoxfQ." + signature, "review-ticket-key-test") is None
+
+
+@pytest.mark.parametrize("attempt_id", ["", "0" * 64, "other-claim", None])
+def test_r6_a_signed_receipt_with_a_foreign_attempt_id_is_refused(attempt_id: Any) -> None:
+    """Kills the receipt.py attempt_id mutant: the signature alone is not enough."""
+    claim_id = "c" * 32
+    good = {
+        "attempt": "primary",
+        "attempt_id": attempt_id_for(claim_id, "primary"),
+        "claim_id": claim_id,
+        "signal_id": "s1",
+    }
+    assert read_receipt(issue_receipt(TICKET_KEY, good, 200, {"error": None}), TICKET_KEY) is not None
+    forged = {
+        **good,
+        "attempt_id": attempt_id_for("other-claim", "primary") if attempt_id == "other-claim" else attempt_id,
+    }
+    assert read_receipt(issue_receipt(TICKET_KEY, forged, 200, {"error": None}), TICKET_KEY) is None
+    # The fallback's id does not stand in for the primary's.
+    swapped = {**good, "attempt_id": attempt_id_for(claim_id, "fallback")}
+    assert read_receipt(issue_receipt(TICKET_KEY, swapped, 200, {"error": None}), TICKET_KEY) is None
