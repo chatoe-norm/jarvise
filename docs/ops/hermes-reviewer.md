@@ -250,7 +250,7 @@ Round-6 bound (unchanged until the owner decides). Inputs: `C` = 2 paid calls pe
 
 ### Runbook changes
 
-- **Deploy order (replaces round 5):**
+- **Deploy order (replaces round 5; replaced by round 7, below):**
   1. Set `REVIEWER_ENABLED=0` and `HERMES_REVIEWER_ENABLED=0` and recreate `jobs` and `hermes-ingest`. **Leave the n8n workflow active**: with the reviewer off, each prepare tick expires claims past `REVIEWER_CLAIM_TTL_S` and claims nothing. Wait one TTL (default 600 s) and check that `SELECT COUNT(*) FROM hermes_review WHERE status = 'claimed'` is 0. Then deactivate the workflow.
   2. On a dev machine, never the VPS: run the cap probe on the deploy commit and see `PASS` (**gate**).
   3. Rebuild and recreate `hermes` (its init installs the profile and the gateway reloads it), then `hermes-ingest`, then `jobs`, all from the same commit (step 3 of "Deploy / runbook"). Verify the profile:
@@ -266,6 +266,32 @@ Round-6 bound (unchanged until the owner decides). Inputs: `C` = 2 paid calls pe
 
   5. Re-render and import the n8n workflow, set `REVIEWER_ENABLED=1` and `HERMES_REVIEWER_ENABLED=1`, recreate `jobs` and `hermes-ingest`, and activate the workflow last.
 - Rotate keys with the same order.
+
+## Round 7 (owner OK 2026-12-15 13:34 ICT)
+
+### Served profile (HIGH 1)
+
+- hermes-ingest now reads the file Hermes serves, not a copy from the image. Compose bind-mounts `./data/hermes/gateway/profiles/reviewer/config.yaml` (the host path of `/opt/data/profiles/reviewer/config.yaml` in hermes) read-only at `/served/hermes-reviewer/config.yaml`, with `create_host_path: false`, and sets `JARVISE_HERMES_REVIEW_PROFILE_CONFIG` to it. An unset path refuses every run.
+- `hermes_profile.served_profile_problems` opens it with `O_NOFOLLOW`, refuses a non-regular file, refuses a stale bind (`st_nlink` 0: the installer `os.replace`s the file at hermes init, and a single-file bind then keeps the old inode), reads at most 1 MiB, and requires the sha256 to equal `REVIEWER_PROFILE_SHA256`, the bytes the cap probe ran, before `profile_problems`. So recreating only hermes-ingest while hermes still serves the round-5 or round-6 profile fails closed (`profile_or_key`, refunded).
+- **After every hermes recreate, recreate hermes-ingest too** (the bind follows the old inode until then; the self-check below shows `stale_mount`).
+
+### Admission and settle (MED 2, MED 4, LOW 8, LOW 10, LOW 12)
+
+- Prepare reads the key and books late billing (the meter gap) inside the admission transaction, **before** the month-cap check. Spent 43.84 + 0.40 late + 1 reserve = 45.24 refuses at a 45 USD cap. A refused claim leaves the meter alone, and an idle tick reads nothing.
+- A run that did not complete, a zero estimate, and any run with no key configured book at least the reservation.
+- Fallback arming checks the worst case again (LOW 8). The ticket dies at the millisecond jobs expires the claim (LOW 10). A worst-case refusal still expires old claims and sends one setup alert per month (LOW 12).
+
+### Runbook (replaces the round-6 deploy order)
+
+Do not enable while the cap probe fails (the open 3-call finding in "Worst case per run").
+
+1. **Jobs first.** Build and recreate `jobs` from the round-7 commit with `REVIEWER_ENABLED=0`. Check `docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T jobs python -m jarvise_review.selfcheck` prints `"round": 7`. Only a round-7 jobs expires claims while the reviewer is off; a round-5 jobs returns first, so the drain never reaches 0.
+2. **Drain.** **Leave the n8n workflow active**: each prepare tick expires claims past `REVIEWER_CLAIM_TTL_S` and claims nothing. Wait one TTL (default 600 s), check `SELECT COUNT(*) FROM hermes_review WHERE status = 'claimed'` is 0, then deactivate the workflow.
+3. **Gate.** On a dev machine, never the VPS: run the cap probe on the deploy commit against the source and the image (`--rootfs`), see `PASS`, and check its `profile_sha256` equals `REVIEWER_PROFILE_SHA256` (**gate**).
+4. Rebuild and recreate `hermes` (its init installs the profile), **then always recreate `hermes-ingest`**, with `HERMES_REVIEWER_ENABLED=0`.
+5. **Ingest self-check.** `docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile hermes exec -T hermes-ingest python -m jarvise_intel.review_selfcheck` must exit 0 and print `"round": 7` and `"problems": []`. A round-5 or round-6 ingest has no such module (exit 1), which is how the smoke tells them apart: both answer 401 on `/v2/review`.
+6. Smoke check: `/v2/review` with no token answers **401** (command in the round-6 section).
+7. **Enable last.** Re-render and import the n8n workflow, set `REVIEWER_ENABLED=1` and `HERMES_REVIEWER_ENABLED=1`, recreate `jobs` and `hermes-ingest`, run step 5 again, and activate the workflow.
 
 ## Schema 56 → 57 (owner-approved 2026-12-14 22:27 ICT)
 
