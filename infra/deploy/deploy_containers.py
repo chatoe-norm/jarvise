@@ -19,6 +19,9 @@ TERM/INT/HUP into Interrupted (a DeployError), so the step's own error path
 restores what it stopped; subprocess.run kills the running child first.
 
   deploy_containers.py deadline --budget SECONDS   print monotonic now + SECONDS
+  deploy_containers.py left --deadline MONO --cap SECONDS
+      Print min(CAP, time left before the deadline) in whole seconds; exit 1
+      when none is left (the build's timeout must not pass the deadline).
   deploy_containers.py verify --run-dir D [--expect NAME...]
       The final whole-deploy check: every snapshot a step saved
       (D/settled-NAME.json: paper = jobs/web, hermes = the Hermes targets) must
@@ -323,7 +326,12 @@ def recover(span: Span, compose: list[str], services: list[str], start_s: float 
                 span.log(f"::error::{exc}")
         try:
             rows = ps_rows(span.runner, span.read_s(30))
-            down = [s for s in services if not any(r.state == "running" and r.service == s for r in rows)]
+            # a one-off ("compose run") container is not the service: it must not mask a writer that is down
+            down = [
+                s
+                for s in services
+                if not any(r.state == "running" and r.service == s and not r.oneoff for r in rows)
+            ]
         except DeployError:
             down = list(services)
     if down:
@@ -365,6 +373,14 @@ def verify_run(run_dir: str | Path, expect: Iterable[str], runner: Runner = run_
     return problems
 
 
+def time_left(deadline_at: float, cap_s: float, mono: Callable[[], float] = time.monotonic) -> int:
+    """Whole seconds a step capped at CAP_S may still run before the one deploy deadline."""
+    left = int(min(cap_s, deadline_at - mono()))
+    if left < MIN_STEP_S:
+        raise DeployError("no time left before the deploy deadline")
+    return left
+
+
 def deadline(budget_s: int, mono: Callable[[], float] = time.monotonic) -> float:
     """The one deploy deadline (CLOCK_MONOTONIC is shared by every process of the host)."""
     if not 1 <= budget_s <= BUDGET_MAX_S:
@@ -374,8 +390,10 @@ def deadline(budget_s: int, mono: Callable[[], float] = time.monotonic) -> float
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("deadline", "verify"))
+    parser.add_argument("command", choices=("deadline", "verify", "left"))
     parser.add_argument("--budget", type=int)
+    parser.add_argument("--deadline", type=float)
+    parser.add_argument("--cap", type=float)
     parser.add_argument("--run-dir")
     parser.add_argument("--expect", nargs="*", default=[])
     args = parser.parse_args(argv)
@@ -388,6 +406,15 @@ def main(argv: list[str] | None = None) -> int:
         if not problems:
             print("final whole-deploy check: every settled service is still the same healthy container")
         return 1 if problems else 0
+    if args.command == "left":
+        if args.deadline is None or args.cap is None:
+            parser.error("left needs --deadline and --cap")
+        try:
+            print(time_left(args.deadline, args.cap))
+        except DeployError as exc:
+            print(f"deploy_containers: {exc}", file=sys.stderr)
+            return 1
+        return 0
     if args.budget is None:
         parser.error("deadline needs --budget")
     try:

@@ -912,6 +912,7 @@ case "$script" in
     exit "${FAKE_APPLY_RC:-0}" ;;
   deploy_containers.py)
     if [[ "$cmd" == verify ]]; then shift 2; echo "py verify $*" >> "$log"; exit "${FAKE_VERIFY_RC:-0}"; fi
+    if [[ "$cmd" == left ]]; then shift 2; echo "py left $*" >> "$log"; echo "${FAKE_BUILD_S:-900}"; exit "${FAKE_LEFT_RC:-0}"; fi
     echo "py deadline $3 $4" >> "$log"; echo 1234.5; exit "${FAKE_DEADLINE_RC:-0}" ;;
   paper_deploy.py)
     shift; echo "py span $*" >> "$log"
@@ -991,7 +992,7 @@ def test_glue_full_order_one_freeze_one_build(tmp_path: Path) -> None:
     proc, lines = _glue(tmp_path, SHA, FAKE_BUILD="hermes-firecrawl-proxy hermes")
     assert proc.returncode == 0, proc.stderr
     names = _names(lines)
-    assert names[:11] == [
+    assert names[:12] == [
         "deadline",
         "mkrun",
         "freeze",
@@ -1000,6 +1001,7 @@ def test_glue_full_order_one_freeze_one_build(tmp_path: Path) -> None:
         "paper-services",
         "prepare",
         "build-services",
+        "left",
         "timeout",
         "docker",  # the one build
         "span",
@@ -1010,13 +1012,14 @@ def test_glue_full_order_one_freeze_one_build(tmp_path: Path) -> None:
     assert lines[1] == "py mkrun --clear-stale"
     assert lines.count("py freeze") == 1
     assert lines[7] == "py build-services jobs web redis hermes-firecrawl-proxy hermes"
-    assert lines[8] == "timeout 900"
-    build = lines[9]
+    assert lines[8] == "py left --deadline 1234.5 --cap 900"  # the build's cap, from the one deadline
+    assert lines[9] == "timeout 900"
+    build = lines[10]
     assert build.startswith("docker compose --project-name jarvise --project-directory ")
     assert build.endswith("/run.1/config.json build jobs web hermes-firecrawl-proxy hermes")
     assert "--profile" not in build
     assert sum(1 for ln in lines if " build " in ln and ln.startswith("docker")) == 1
-    span = lines[10]
+    span = lines[11]
     assert "--deadline 1234.5 " in span
     assert "--settled-out " in span
     assert span.split("--config-file ")[1].split()[0].endswith("/run.1/config.json")
@@ -1036,6 +1039,7 @@ def test_glue_hermes_only_skips_the_paper_span(tmp_path: Path) -> None:
         "py live-flags",
         "py prepare",
         "py build-services hermes",
+        "py left --deadline 1234.5 --cap 900",
         "py apply",
         f"py verify --run-dir {tmp_path / 'state' / 'run.1'} --expect hermes",
     ]
@@ -1136,6 +1140,18 @@ def test_glue_the_final_check_runs_after_a_failed_hermes_step(tmp_path: Path, ap
     proc, lines = _glue(tmp_path, SHA, FAKE_APPLY_RC=apply_rc, FAKE_VERIFY_RC="1")
     assert proc.returncode == int(apply_rc)  # the Hermes result is kept
     assert lines[-1].endswith("--expect paper")  # jobs/web still checked; no Hermes snapshot expected
+
+
+def test_glue_the_build_timeout_is_capped_to_the_deadline(tmp_path: Path) -> None:
+    proc, lines = _glue(tmp_path, SHA, FAKE_BUILD_S="321")
+    assert proc.returncode == 0, proc.stderr
+    assert "timeout 321" in lines and "timeout 900" not in lines
+
+
+def test_glue_no_time_left_for_the_build_refuses_before_any_stop(tmp_path: Path) -> None:
+    proc, lines = _glue(tmp_path, SHA, FAKE_LEFT_RC="1")
+    assert proc.returncode == 2 and "deadline" in proc.stderr
+    assert not any(ln.startswith(("timeout", "docker", "py span", "py apply")) for ln in lines)
 
 
 def test_glue_nothing_to_build_skips_the_build(tmp_path: Path) -> None:

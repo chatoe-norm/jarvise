@@ -191,7 +191,10 @@ while IFS= read -r _svc; do
 done <<< "$build_out"
 # Build first (no downtime), once. Nothing is stopped until the paper span is admitted.
 if (( ${#build[@]} > 0 )); then
-  step timeout "$build_s" "${COMPOSE[@]}" build "${build[@]}" || fail "docker compose build failed or took longer than ${build_s}s"
+  # The build's timeout never passes the one deadline (budgets under ~15 min).
+  build_t="$(python3 "$deploy/deploy_containers.py" left --deadline "$deadline" --cap "$build_s")" \
+    || die "no time left before the deploy deadline for the build"
+  step timeout "$build_t" "${COMPOSE[@]}" build "${build[@]}" || fail "docker compose build failed or took longer than ${build_t}s"
 fi
 
 if [[ "$mode" == full ]]; then

@@ -183,3 +183,37 @@ def test_two_running_containers_of_one_service_are_never_settled() -> None:
         dc.settle("hermes", lambda: [a, b], wait_s=10, settle_s=0, clock=lambda: 0.0, sleep=lambda s: None)
     with pytest.raises(dc.DeployError, match="more than one running container"):
         dc.verify_same("hermes", a, [a, b])
+
+
+def test_time_left_caps_the_build_to_the_deadline() -> None:
+    assert dc.time_left(1000.0, 900, mono=lambda: 0.0) == 900
+    assert dc.time_left(500.5, 900, mono=lambda: 100.0) == 400
+    for deadline_at in (100.0, 100.5, 99.0):
+        with pytest.raises(dc.DeployError, match="no time left"):
+            dc.time_left(deadline_at, 900, mono=lambda: 100.0)
+
+
+def test_left_cli(capsys) -> None:
+    import time
+
+    assert dc.main(["left", "--deadline", str(time.monotonic() + 5000), "--cap", "900"]) == 0
+    assert capsys.readouterr().out.strip() == "900"
+    assert dc.main(["left", "--deadline", str(time.monotonic() - 1), "--cap", "900"]) == 1
+
+
+def test_a_one_off_container_does_not_mask_a_writer_that_is_down() -> None:
+    # r5 LOW: recover() counted a "compose run" row as the service running again.
+    import json
+
+    c = Clock()
+    logs: list[str] = []
+    c.rows = json.dumps(
+        {
+            "ID": "c-run",
+            "State": "running",
+            "Labels": "com.docker.compose.service=jobs,com.docker.compose.oneoff=True",
+        }
+    )
+    span = dc.Span(200.0, c.run, c.mono, log=logs.append)
+    assert dc.recover(span, ["dc"], ["jobs"]) is False
+    assert any("not running after recovery: jobs" in m for m in logs)
