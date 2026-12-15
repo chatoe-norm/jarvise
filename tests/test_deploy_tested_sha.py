@@ -111,7 +111,9 @@ def test_script_checks_out_the_resolved_sha_not_fetch_head() -> None:
     text = DEPLOY.read_text(encoding="utf-8")
     assert "git checkout -f -B main FETCH_HEAD" not in text
     assert 'git checkout -f -B main "$deploy_sha"' in text
-    assert text.index('resolve_deploy_sha "$want_sha"') < text.index('"${COMPOSE[@]}" build')
+    assert text.index('resolve_deploy_sha "$want_sha"') < text.index(
+        'exec bash infra/deploy/deploy-run.sh "$deploy_sha"'
+    )
     assert 'want_sha="${1:-}"' in text
 
 

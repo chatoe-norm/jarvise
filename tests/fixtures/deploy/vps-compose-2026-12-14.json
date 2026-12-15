@@ -1,0 +1,1380 @@
+{
+ "compose_config_redacted": {
+  "name": "jarvise",
+  "services": {
+   "account-snapshot": {
+    "environment_keys": [
+     "BINANCE_API_PRIVATE_KEY_PASSPHRASE",
+     "HERMES_ACCOUNT_SNAPSHOT_API_KEY",
+     "HERMES_ACCOUNT_SNAPSHOT_BACKOFF_BASE_S",
+     "HERMES_ACCOUNT_SNAPSHOT_BACKOFF_FACTOR",
+     "HERMES_ACCOUNT_SNAPSHOT_BACKOFF_MAX_S",
+     "HERMES_ACCOUNT_SNAPSHOT_BALANCE_TOL_FRAC",
+     "HERMES_ACCOUNT_SNAPSHOT_BALANCE_TOL_USDT",
+     "HERMES_ACCOUNT_SNAPSHOT_BAN_MAX_S",
+     "HERMES_ACCOUNT_SNAPSHOT_CLOCK_CHECK_S",
+     "HERMES_ACCOUNT_SNAPSHOT_CLOCK_SKEW_MAX_MS",
+     "HERMES_ACCOUNT_SNAPSHOT_CLOCK_STEP_MS",
+     "HERMES_ACCOUNT_SNAPSHOT_DIR",
+     "HERMES_ACCOUNT_SNAPSHOT_FAST_AFTER_FILL_S",
+     "HERMES_ACCOUNT_SNAPSHOT_FAST_INTERVAL_S",
+     "HERMES_ACCOUNT_SNAPSHOT_HEALTH_MAX_AGE_S",
+     "HERMES_ACCOUNT_SNAPSHOT_HTTP_TIMEOUT_MS",
+     "HERMES_ACCOUNT_SNAPSHOT_JITTER_MS",
+     "HERMES_ACCOUNT_SNAPSHOT_KEY_AUDIT_S",
+     "HERMES_ACCOUNT_SNAPSHOT_KEY_RETRY_BASE_S",
+     "HERMES_ACCOUNT_SNAPSHOT_KEY_RETRY_MAX_S",
+     "HERMES_ACCOUNT_SNAPSHOT_LIQ_FEE_RATE_BY_SYMBOL",
+     "HERMES_ACCOUNT_SNAPSHOT_LIQ_FEE_RATE_DEFAULT",
+     "HERMES_ACCOUNT_SNAPSHOT_MARGIN_SCALE",
+     "HERMES_ACCOUNT_SNAPSHOT_MAX_AGE_S",
+     "HERMES_ACCOUNT_SNAPSHOT_MAX_BYTES",
+     "HERMES_ACCOUNT_SNAPSHOT_MAX_CONFIG_ROWS",
+     "HERMES_ACCOUNT_SNAPSHOT_MAX_DECIMAL_EXP",
+     "HERMES_ACCOUNT_SNAPSHOT_MAX_DECIMAL_LEN",
+     "HERMES_ACCOUNT_SNAPSHOT_MAX_DEPTH",
+     "HERMES_ACCOUNT_SNAPSHOT_MAX_FETCH_SPREAD_MS",
+     "HERMES_ACCOUNT_SNAPSHOT_MAX_LEVERAGE",
+     "HERMES_ACCOUNT_SNAPSHOT_MAX_REASON_LEN",
+     "HERMES_ACCOUNT_SNAPSHOT_MAX_ROWS",
+     "HERMES_ACCOUNT_SNAPSHOT_MODE_REFRESH_S",
+     "HERMES_ACCOUNT_SNAPSHOT_ON_FAIL",
+     "HERMES_ACCOUNT_SNAPSHOT_READ_KEY_PATH",
+     "HERMES_ACCOUNT_SNAPSHOT_RECV_WINDOW_MS",
+     "HERMES_ACCOUNT_SNAPSHOT_REQUIRE_SECOND_READ",
+     "HERMES_ACCOUNT_SNAPSHOT_USED_WEIGHT_CEILING_1M",
+     "HERMES_ACCOUNT_SNAPSHOT_WEIGHT_ACCOUNT",
+     "HERMES_ACCOUNT_SNAPSHOT_WEIGHT_API_RESTRICTIONS",
+     "HERMES_ACCOUNT_SNAPSHOT_WEIGHT_BUDGET_1M",
+     "HERMES_ACCOUNT_SNAPSHOT_WEIGHT_LEVERAGE_BRACKET",
+     "HERMES_ACCOUNT_SNAPSHOT_WEIGHT_MULTI_ASSETS",
+     "HERMES_ACCOUNT_SNAPSHOT_WEIGHT_OPEN_ALGO_ORDERS",
+     "HERMES_ACCOUNT_SNAPSHOT_WEIGHT_OPEN_ORDERS",
+     "HERMES_ACCOUNT_SNAPSHOT_WEIGHT_POSITION_MODE",
+     "HERMES_ACCOUNT_SNAPSHOT_WEIGHT_POSITION_RISK",
+     "HERMES_ACCOUNT_SNAPSHOT_WEIGHT_SERVER_TIME",
+     "HERMES_ACCOUNT_SNAPSHOT_WEIGHT_SYMBOL_CONFIG",
+     "HERMES_ACCOUNT_SNAPSHOT_WEIGHT_WINDOW_MS",
+     "HERMES_ACCOUNT_SNAPSHOT_WRITER_ON",
+     "HERMES_ACCOUNT_SNAPSHOT_WRITE_INTERVAL_S"
+    ],
+    "has_build": true,
+    "healthcheck": {
+     "interval": "30s",
+     "retries": 3,
+     "start_period": "1m30s",
+     "test": [
+      "CMD",
+      "python",
+      "-m",
+      "jarvise_trader_writer.healthcheck"
+     ],
+     "timeout": "5s"
+    },
+    "image": "jarvise-worker:local",
+    "profiles": [
+     "acctsnap"
+    ],
+    "read_only": true,
+    "restart": "unless-stopped",
+    "volume_targets": [
+     "/var/lib/jarvise/account-snapshot",
+     "/app/config",
+     "/opt/jarvise/secrets/binance-ed25519-acctsnap-prv.pem"
+    ]
+   },
+   "grafana": {
+    "depends_on": {
+     "prometheus": {
+      "condition": "service_started",
+      "required": true
+     }
+    },
+    "environment_keys": [
+     "GF_SECURITY_ADMIN_PASSWORD",
+     "GF_SECURITY_ADMIN_USER",
+     "GF_SERVER_ROOT_URL",
+     "GF_USERS_ALLOW_SIGN_UP"
+    ],
+    "has_build": false,
+    "image": "grafana/grafana:11.3.1",
+    "profiles": [
+     "obs"
+    ],
+    "restart": "unless-stopped",
+    "volume_targets": [
+     "/etc/grafana/provisioning",
+     "/var/lib/grafana/dashboards",
+     "/var/lib/grafana"
+    ]
+   },
+   "hermes": {
+    "depends_on": {
+     "hermes-egress": {
+      "condition": "service_healthy",
+      "required": true
+     },
+     "hermes-firecrawl-proxy": {
+      "condition": "service_healthy",
+      "required": true
+     }
+    },
+    "environment_keys": [
+     "ALL_PROXY",
+     "API_SERVER_ENABLED",
+     "API_SERVER_HOST",
+     "API_SERVER_KEY",
+     "FIRECRAWL_API_KEY",
+     "FIRECRAWL_API_URL",
+     "HERMES_CONTEXT_MCP",
+     "HERMES_DASHBOARD",
+     "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD",
+     "HERMES_DASHBOARD_BASIC_AUTH_SECRET",
+     "HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS",
+     "HERMES_DASHBOARD_BASIC_AUTH_USERNAME",
+     "HERMES_DASHBOARD_HOST",
+     "HERMES_DASHBOARD_PORT",
+     "HERMES_HOME",
+     "HERMES_MODEL",
+     "HERMES_PROVIDER",
+     "HTTPS_PROXY",
+     "HTTP_PROXY",
+     "JARVISE_CONTEXT_MCP_TOKEN",
+     "NO_PROXY",
+     "OPENROUTER_API_KEY",
+     "no_proxy"
+    ],
+    "has_build": true,
+    "healthcheck": {
+     "interval": "30s",
+     "retries": 8,
+     "start_period": "3m0s",
+     "test": [
+      "CMD-SHELL",
+      "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8642/health', timeout=5)\""
+     ],
+     "timeout": "10s"
+    },
+    "image": "jarvise-hermes:local",
+    "profiles": [
+     "hermes"
+    ],
+    "restart": "unless-stopped",
+    "volume_targets": [
+     "/opt/data",
+     "/opt/jarvise/hermes-plugins",
+     "/opt/jarvise/hermes-config.yaml.template",
+     "/opt/jarvise/init-hermes-plugins.sh",
+     "/opt/jarvise/hermes_config_toolsets.py",
+     "/opt/jarvise/hermes-entrypoint.sh"
+    ]
+   },
+   "hermes-dashboard-proxy": {
+    "depends_on": {
+     "hermes": {
+      "condition": "service_healthy",
+      "required": true
+     }
+    },
+    "environment_keys": [
+     "HERMES_DASHBOARD_PROXY_BACKLOG",
+     "HERMES_DASHBOARD_PROXY_BUFFER_BYTES",
+     "HERMES_DASHBOARD_PROXY_HEALTH_TIMEOUT_S",
+     "HERMES_DASHBOARD_PROXY_HOST",
+     "HERMES_DASHBOARD_PROXY_IDLE_TIMEOUT_S",
+     "HERMES_DASHBOARD_PROXY_MAX_CONNS",
+     "HERMES_DASHBOARD_PROXY_PORT",
+     "HERMES_DASHBOARD_PROXY_TARGET_HOST",
+     "HERMES_DASHBOARD_PROXY_TARGET_PORT",
+     "HERMES_DASHBOARD_PROXY_TIMEOUT_S",
+     "HOME",
+     "PYTHONDONTWRITEBYTECODE"
+    ],
+    "has_build": false,
+    "healthcheck": {
+     "interval": "15s",
+     "retries": 5,
+     "start_period": "10s",
+     "test": [
+      "CMD",
+      "/opt/hermes/.venv/bin/python",
+      "-u",
+      "/opt/jarvise/hermes-dashboard-proxy.py",
+      "--healthcheck"
+     ],
+     "timeout": "5s"
+    },
+    "image": "jarvise-hermes:local",
+    "profiles": [
+     "hermes"
+    ],
+    "read_only": true,
+    "restart": "unless-stopped",
+    "volume_targets": [
+     "/opt/jarvise/hermes-dashboard-proxy.py"
+    ]
+   },
+   "hermes-egress": {
+    "environment_keys": [
+     "HERMES_EGRESS_HOST",
+     "HERMES_EGRESS_PORT",
+     "JARVISE_HERMES_CONNECT_ALLOWLIST"
+    ],
+    "has_build": true,
+    "healthcheck": {
+     "interval": "15s",
+     "retries": 5,
+     "start_period": "10s",
+     "test": [
+      "CMD",
+      "python",
+      "-c",
+      "import socket; s=socket.create_connection(('127.0.0.1',8899),2); s.close()"
+     ],
+     "timeout": "5s"
+    },
+    "image": "jarvise-hermes-egress:local",
+    "profiles": [
+     "hermes"
+    ],
+    "read_only": true,
+    "restart": "unless-stopped",
+    "volume_targets": [
+     "/config/hermes"
+    ]
+   },
+   "hermes-firecrawl-proxy": {
+    "environment_keys": [
+     "HOME",
+     "JARVISE_FIRECRAWL_API_KEY",
+     "JARVISE_FIRECRAWL_API_KEYS",
+     "JARVISE_FIRECRAWL_PROXY_TOKEN",
+     "JARVISE_HERMES_FIRECRAWL_BODY_DEADLINE_S",
+     "JARVISE_HERMES_FIRECRAWL_BODY_TIMEOUT_S",
+     "JARVISE_HERMES_FIRECRAWL_CREDITS_CHANGE_TRACKING",
+     "JARVISE_HERMES_FIRECRAWL_CREDITS_JSON",
+     "JARVISE_HERMES_FIRECRAWL_CREDITS_PER_ACTION",
+     "JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SCRAPE",
+     "JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SEARCH",
+     "JARVISE_HERMES_FIRECRAWL_CREDITS_SCREENSHOT",
+     "JARVISE_HERMES_FIRECRAWL_CREDITS_STEALTH",
+     "JARVISE_HERMES_FIRECRAWL_CREDIT_WARN_REMAINING",
+     "JARVISE_HERMES_FIRECRAWL_HEADER_TIMEOUT_S",
+     "JARVISE_HERMES_FIRECRAWL_HEALTH_RESERVED_CONNS",
+     "JARVISE_HERMES_FIRECRAWL_KEEPALIVE_IDLE_S",
+     "JARVISE_HERMES_FIRECRAWL_KEY_COOLDOWN_S",
+     "JARVISE_HERMES_FIRECRAWL_MAX_CONNS",
+     "JARVISE_HERMES_FIRECRAWL_MAX_JSON_DEPTH",
+     "JARVISE_HERMES_FIRECRAWL_MAX_REPORTED_CREDITS",
+     "JARVISE_HERMES_FIRECRAWL_MAX_REQUEST_BYTES",
+     "JARVISE_HERMES_FIRECRAWL_MAX_RESPONSE_BYTES",
+     "JARVISE_HERMES_FIRECRAWL_MAX_SEARCHES_PER_RUN",
+     "JARVISE_HERMES_FIRECRAWL_MAX_SEARCH_LIMIT",
+     "JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS",
+     "JARVISE_HERMES_FIRECRAWL_PROXY_HOST",
+     "JARVISE_HERMES_FIRECRAWL_PROXY_PORT",
+     "JARVISE_HERMES_FIRECRAWL_QUOTA_SCAN_BYTES",
+     "JARVISE_HERMES_FIRECRAWL_REQUEST_DEADLINE_S",
+     "JARVISE_HERMES_FIRECRAWL_REQUEST_LINE_TIMEOUT_S",
+     "JARVISE_HERMES_FIRECRAWL_SEARCH_BLOCK_SIZE",
+     "JARVISE_HERMES_FIRECRAWL_SEARCH_DEFAULT_LIMIT",
+     "JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S",
+     "JARVISE_HERMES_FIRECRAWL_UPSTREAM_TIMEOUT_S",
+     "JARVISE_HERMES_FIRECRAWL_UPSTREAM_URL",
+     "JARVISE_HERMES_FIRECRAWL_USAGE_DB",
+     "PYTHONDONTWRITEBYTECODE"
+    ],
+    "has_build": true,
+    "healthcheck": {
+     "interval": "15s",
+     "retries": 5,
+     "start_period": "20s",
+     "test": [
+      "CMD",
+      "python",
+      "-c",
+      "import os,urllib.request; p=os.environ.get('JARVISE_HERMES_FIRECRAWL_PROXY_PORT','8096'); urllib.request.urlopen('http://127.0.0.1:%s/healthz'%p)"
+     ],
+     "timeout": "5s"
+    },
+    "image": "jarvise-worker:local",
+    "profiles": [
+     "hermes"
+    ],
+    "read_only": true,
+    "restart": "unless-stopped",
+    "volume_targets": [
+     "/app/data/hermes-external"
+    ]
+   },
+   "hermes-ingest": {
+    "depends_on": {
+     "hermes": {
+      "condition": "service_healthy",
+      "required": true
+     }
+    },
+    "environment_keys": [
+     "HERMES_INGEST_HOST",
+     "HERMES_INGEST_PORT",
+     "HERMES_MODEL",
+     "HERMES_PROVIDER",
+     "JARVISE_HERMES_API_KEY",
+     "JARVISE_HERMES_DIGEST_DIR",
+     "JARVISE_HERMES_GATEWAY_URL",
+     "JARVISE_HERMES_INGEST_TOKEN",
+     "JARVISE_HERMES_PROMPT_PATH",
+     "JARVISE_HERMES_SHARED_LOCK",
+     "JARVISE_HERMES_SMOKE",
+     "JARVISE_HERMES_SMOKE_STATE_DIR",
+     "JARVISE_HERMES_SOURCE_POLICY",
+     "JARVISE_HERMES_STATE_DIR"
+    ],
+    "has_build": true,
+    "healthcheck": {
+     "interval": "15s",
+     "retries": 10,
+     "start_period": "20s",
+     "test": [
+      "CMD",
+      "python",
+      "-c",
+      "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8092/healthz')"
+     ],
+     "timeout": "5s"
+    },
+    "image": "jarvise-hermes-ingest:local",
+    "profiles": [
+     "hermes"
+    ],
+    "read_only": true,
+    "restart": "unless-stopped",
+    "volume_targets": [
+     "/data/hermes/adapter",
+     "/data/hermes/adapter-smoke",
+     "/data/hermes/digests",
+     "/data/hermes/pilot-digests",
+     "/config/hermes"
+    ]
+   },
+   "jarvise-context-mcp": {
+    "environment_keys": [
+     "HERMES_NIGHT_END",
+     "HERMES_NIGHT_HOLD_ENABLED",
+     "HERMES_NIGHT_HOLD_MAX_MINUTES",
+     "HERMES_NIGHT_START",
+     "JARVISE_CONTEXT_DIGEST_DIR",
+     "JARVISE_CONTEXT_MCP_TOKEN",
+     "JARVISE_HERMES_EXTERNAL_DB",
+     "JARVISE_HERMES_EXTERNAL_FUTURE_SKEW_MS",
+     "JARVISE_HERMES_EXTERNAL_MACRO_STALE_AFTER_MS",
+     "JARVISE_HERMES_EXTERNAL_MIN_OBSERVATION_YEAR",
+     "JARVISE_HERMES_EXTERNAL_SESSION_STALE_AFTER_MS",
+     "JARVISE_HERMES_SESSION_ASIA_HOURS",
+     "JARVISE_HERMES_SESSION_LONDON_HOURS",
+     "JARVISE_HERMES_SESSION_NEW_YORK_HOURS"
+    ],
+    "has_build": true,
+    "healthcheck": {
+     "interval": "15s",
+     "retries": 5,
+     "start_period": "20s",
+     "test": [
+      "CMD",
+      "python",
+      "-c",
+      "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8095/healthz')"
+     ],
+     "timeout": "5s"
+    },
+    "image": "jarvise-worker:local",
+    "profiles": [
+     "hermes"
+    ],
+    "read_only": true,
+    "restart": "unless-stopped",
+    "volume_targets": [
+     "/app/data/hermes-context",
+     "/app/data/hermes-external-context",
+     "/data/hermes/digests"
+    ]
+   },
+   "jobs": {
+    "depends_on": {
+     "qdrant": {
+      "condition": "service_healthy",
+      "required": true
+     },
+     "redis": {
+      "condition": "service_healthy",
+      "required": true
+     }
+    },
+    "environment_keys": [
+     "BINANCE_API_KEY",
+     "BINANCE_API_PRIVATE_KEY_PASSPHRASE",
+     "BINANCE_API_PRIVATE_KEY_PATH",
+     "BINANCE_API_SECRET",
+     "BINANCE_TRADE_API_KEY",
+     "BINANCE_TRADE_API_SECRET",
+     "BINANCE_TRADE_PRIVATE_KEY_PASSPHRASE",
+     "BINANCE_TRADE_PRIVATE_KEY_PATH",
+     "COINGECKO_API_KEY",
+     "COINGECKO_DEMO_API_KEY",
+     "COINGECKO_ENVIRONMENT",
+     "COINGECKO_PRO_API_KEY",
+     "FIRECRAWL_API_KEY",
+     "HERMES_ACCOUNT_SNAPSHOT_AGREE_MIN",
+     "HERMES_ACCOUNT_SNAPSHOT_ALERTS_ON",
+     "HERMES_ACCOUNT_SNAPSHOT_ALERT_DEDUP_MIN",
+     "HERMES_ACCOUNT_SNAPSHOT_BALANCE_TOL_FRAC",
+     "HERMES_ACCOUNT_SNAPSHOT_BALANCE_TOL_USDT",
+     "HERMES_ACCOUNT_SNAPSHOT_DANGER_TOLERANCE",
+     "HERMES_ACCOUNT_SNAPSHOT_DIR",
+     "HERMES_ACCOUNT_SNAPSHOT_EXPECTED_UID",
+     "HERMES_ACCOUNT_SNAPSHOT_FAIL_ALERT_COUNT",
+     "HERMES_ACCOUNT_SNAPSHOT_LIQ_FEE_RATE_BY_SYMBOL",
+     "HERMES_ACCOUNT_SNAPSHOT_LIQ_FEE_RATE_DEFAULT",
+     "HERMES_ACCOUNT_SNAPSHOT_MARGIN_SCALE",
+     "HERMES_ACCOUNT_SNAPSHOT_MAX_AGE_S",
+     "HERMES_ACCOUNT_SNAPSHOT_MAX_BYTES",
+     "HERMES_ACCOUNT_SNAPSHOT_MAX_DECIMAL_EXP",
+     "HERMES_ACCOUNT_SNAPSHOT_MAX_DECIMAL_LEN",
+     "HERMES_ACCOUNT_SNAPSHOT_MAX_DEPTH",
+     "HERMES_ACCOUNT_SNAPSHOT_MAX_FETCH_SPREAD_MS",
+     "HERMES_ACCOUNT_SNAPSHOT_MAX_LEVERAGE",
+     "HERMES_ACCOUNT_SNAPSHOT_MAX_REASON_LEN",
+     "HERMES_ACCOUNT_SNAPSHOT_MAX_ROWS",
+     "HERMES_ACCOUNT_SNAPSHOT_QTY_ABS_TOL",
+     "HERMES_ACCOUNT_SNAPSHOT_QTY_REL_TOL",
+     "HERMES_ACCOUNT_SNAPSHOT_READER_MODE",
+     "HERMES_ACCOUNT_SNAPSHOT_SHADOW_BUDGET_MS",
+     "HERMES_ACCOUNT_SNAPSHOT_SHADOW_DB_PATH",
+     "HERMES_ACCOUNT_SNAPSHOT_SHADOW_GAP_MAX_S",
+     "HERMES_ACCOUNT_SNAPSHOT_SHADOW_MIN_DAYS",
+     "HERMES_ACCOUNT_SNAPSHOT_SHADOW_MIN_POSITION_MIN",
+     "HERMES_ACCOUNT_SNAPSHOT_SHADOW_RETENTION_DAYS",
+     "HERMES_ACCOUNT_SNAPSHOT_SHADOW_SQLITE_TIMEOUT_S",
+     "HERMES_ACCOUNT_SNAPSHOT_SHARED_GID",
+     "HERMES_ACCOUNT_SNAPSHOT_STALE_ALERT_S",
+     "HERMES_ACCOUNT_SNAPSHOT_STATUS_MAX_BYTES",
+     "HERMES_EQUITY_STALE_MIN",
+     "HERMES_NIGHT_END",
+     "HERMES_NIGHT_HOLD_ENABLED",
+     "HERMES_NIGHT_HOLD_MAX_MINUTES",
+     "HERMES_NIGHT_START",
+     "HERMES_POS_STALE_MIN",
+     "HERMES_STOP_LIQ_BUFFER_ATR_MULT",
+     "HERMES_STOP_LIQ_BUFFER_PCT",
+     "HERMES_STOP_LIQ_MIN_TICKS",
+     "HF_HOME",
+     "JARVISE_ALPHAVANTAGE_API_KEY",
+     "JARVISE_ANALYZE_CHAOTIC_ATR_PCT",
+     "JARVISE_ANALYZE_CONF_BASE",
+     "JARVISE_ANALYZE_CONF_CHAOTIC",
+     "JARVISE_ANALYZE_CONF_EMA20_PENALTY",
+     "JARVISE_ANALYZE_CONF_INSUFFICIENT",
+     "JARVISE_ANALYZE_CONF_MAX",
+     "JARVISE_ANALYZE_CONF_MIN",
+     "JARVISE_ANALYZE_CONF_NO_STACK",
+     "JARVISE_ANALYZE_CONF_RANGE",
+     "JARVISE_ANALYZE_CONF_RSI_BONUS",
+     "JARVISE_ANALYZE_CONF_RSI_CONFLICT_LONG",
+     "JARVISE_ANALYZE_CONF_RSI_CONFLICT_SHORT",
+     "JARVISE_ANALYZE_CONF_RSI_EXTREME",
+     "JARVISE_ANALYZE_CONF_RSI_LONG_HI",
+     "JARVISE_ANALYZE_CONF_RSI_LONG_LO",
+     "JARVISE_ANALYZE_CONF_RSI_LONG_OB",
+     "JARVISE_ANALYZE_CONF_RSI_LONG_OS",
+     "JARVISE_ANALYZE_CONF_RSI_PENALTY",
+     "JARVISE_ANALYZE_CONF_RSI_SHORT_HI",
+     "JARVISE_ANALYZE_CONF_RSI_SHORT_LO",
+     "JARVISE_ANALYZE_CONF_RSI_SHORT_OB",
+     "JARVISE_ANALYZE_CONF_RSI_SHORT_OS",
+     "JARVISE_ANALYZE_HTF",
+     "JARVISE_ANALYZE_MTF",
+     "JARVISE_ANALYZE_RANGE_EMA_PCT",
+     "JARVISE_APPROVAL_TIMEOUT_MIN",
+     "JARVISE_ASSIST_CANCEL_OWNER",
+     "JARVISE_ASSIST_EXECUTE",
+     "JARVISE_ASSIST_MAX_OPEN_IDEAS",
+     "JARVISE_ASSIST_REDUCE",
+     "JARVISE_AUTO_DECIDE_MAX_PER_RUN",
+     "JARVISE_AUTO_DECIDE_MIN_CONF",
+     "JARVISE_AUTO_DECIDE_MIN_EV",
+     "JARVISE_AUTO_DECIDE_MIN_EV_N",
+     "JARVISE_AUTO_DECIDE_MODEL",
+     "JARVISE_AUTO_DECIDE_TIMEOUT_S",
+     "JARVISE_COINGECKO_API_KEY",
+     "JARVISE_DB",
+     "JARVISE_DIGEST_PRODUCER",
+     "JARVISE_DRAWDOWN_LOCK_PCT",
+     "JARVISE_FIRECRAWL_API_KEY",
+     "JARVISE_FIRECRAWL_API_KEYS",
+     "JARVISE_FRED_API_KEY",
+     "JARVISE_HERMES_EXTERNAL_DB",
+     "JARVISE_HERMES_EXTERNAL_DEADLINE_EPSILON_S",
+     "JARVISE_HERMES_EXTERNAL_DNS_MAX_WORKERS",
+     "JARVISE_HERMES_EXTERNAL_FUTURE_SKEW_MS",
+     "JARVISE_HERMES_EXTERNAL_HTTP_DEADLINE_S",
+     "JARVISE_HERMES_EXTERNAL_HTTP_TIMEOUT_S",
+     "JARVISE_HERMES_EXTERNAL_MACRO_STALE_AFTER_MS",
+     "JARVISE_HERMES_EXTERNAL_MAX_BODY_BYTES",
+     "JARVISE_HERMES_EXTERNAL_MIN_OBSERVATION_YEAR",
+     "JARVISE_HERMES_EXTERNAL_WATCHDOG_POLL_S",
+     "JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SCRAPE",
+     "JARVISE_HERMES_FIRECRAWL_CREDITS_PER_SEARCH",
+     "JARVISE_HERMES_FIRECRAWL_CREDIT_WARN_REMAINING",
+     "JARVISE_HERMES_FIRECRAWL_MAX_SEARCHES_PER_RUN",
+     "JARVISE_HERMES_FIRECRAWL_MONTHLY_CREDITS",
+     "JARVISE_HERMES_FIRECRAWL_SQLITE_TIMEOUT_S",
+     "JARVISE_HERMES_FIRECRAWL_USAGE_DB",
+     "JARVISE_HTTP_RETRIES",
+     "JARVISE_INGEST_HEALTH_MAX_AGE_MIN",
+     "JARVISE_INGEST_SYMBOLS",
+     "JARVISE_JOBS_TOKEN",
+     "JARVISE_LIVE_EQUITY_USD",
+     "JARVISE_LIVE_TRADING",
+     "JARVISE_MAX_CORRELATED_BUCKET_PCT",
+     "JARVISE_MAX_DAILY_LOSS_USD",
+     "JARVISE_MAX_GROSS_NOTIONAL_PCT",
+     "JARVISE_MAX_NOTIONAL_PER_ORDER",
+     "JARVISE_MAX_OPEN_POSITIONS",
+     "JARVISE_MAX_SYMBOL_NOTIONAL_PCT",
+     "JARVISE_NEWS_DIGEST_DIR",
+     "JARVISE_OWNER_HIST_MAX_LOOKBACK_DAYS",
+     "JARVISE_OWNER_TX_MAX_AGE_HOURS",
+     "JARVISE_PAPER_AUTO_DECIDE",
+     "JARVISE_PAPER_ONLY",
+     "JARVISE_PAPER_TIMEFRAME",
+     "JARVISE_PAPER_UNIVERSE",
+     "JARVISE_PARTNER_FX_SPREAD_BPS",
+     "JARVISE_PARTNER_GOOGLE_CLIENT_ID",
+     "JARVISE_PARTNER_KYC_KEY_PATH",
+     "JARVISE_PARTNER_LIFF_ID",
+     "JARVISE_PARTNER_LINE_CHANNEL_ID",
+     "JARVISE_PARTNER_RESET_ALLOW_NO_KYC",
+     "JARVISE_PARTNER_RESET_BACKUP_DIR",
+     "JARVISE_PARTNER_RESET_BACKUP_MAX_AGE_MIN",
+     "JARVISE_PARTNER_RESET_MIN_INTERVAL_HOURS",
+     "JARVISE_PARTNER_RESET_NAV_SEED",
+     "JARVISE_PARTNER_RESET_REASON_MIN_CHARS",
+     "JARVISE_PARTNER_RESET_REQUIRE_FLAT",
+     "JARVISE_PARTNER_RESET_RESTART_JOIN_CLOCK",
+     "JARVISE_PARTNER_RESET_TOLERANCE_USDT",
+     "JARVISE_PARTNER_RETIRE_NAME_MAX_LEN",
+     "JARVISE_PARTNER_RETIRE_NAME_SUFFIX",
+     "JARVISE_PARTNER_THB_PER_USDT",
+     "JARVISE_PARTNER_USERNAME_ALLOW_PENDING",
+     "JARVISE_PARTNER_USERNAME_CHARSET",
+     "JARVISE_PARTNER_USERNAME_COOLDOWN_HOURS",
+     "JARVISE_PARTNER_USERNAME_MAX_CHANGES",
+     "JARVISE_PARTNER_USERNAME_MAX_LEN",
+     "JARVISE_PARTNER_USERNAME_MIN_LEN",
+     "JARVISE_PARTNER_USERNAME_RATE_LIMIT",
+     "JARVISE_PARTNER_USERNAME_RATE_WINDOW_S",
+     "JARVISE_PARTNER_USERNAME_RELEASE_HOLD_DAYS",
+     "JARVISE_PARTNER_USERNAME_RESERVED",
+     "JARVISE_PARTNER_WEB_KEY",
+     "JARVISE_PARTNER_WEB_KEY_PATH",
+     "JARVISE_QUICK_EXECUTE",
+     "JARVISE_QUICK_REG_TTL_MS",
+     "JARVISE_QUICK_SAME_SIDE_CAP",
+     "JARVISE_ROOT",
+     "JARVISE_SHADOW_DIGEST_DIR",
+     "JARVISE_VENUE_WINDOW_READ_TIMEOUT_S",
+     "JOBS_PORT",
+     "NLM_PROFILE",
+     "NOTEBOOKLM_MCP_CLI_PATH",
+     "OPENROUTER_API_KEY",
+     "QDRANT_URL",
+     "REDIS_URL",
+     "TELEGRAM_BOT_TOKEN",
+     "TELEGRAM_CHAT_ID"
+    ],
+    "has_build": true,
+    "healthcheck": {
+     "interval": "15s",
+     "retries": 10,
+     "start_period": "40s",
+     "test": [
+      "CMD",
+      "python",
+      "-c",
+      "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz')"
+     ],
+     "timeout": "5s"
+    },
+    "image": "jarvise-worker:local",
+    "read_only": true,
+    "restart": "unless-stopped",
+    "volume_targets": [
+     "/app/data",
+     "/digests",
+     "/app/data/hermes/digests",
+     "/app/config",
+     "/opt/jarvise/secrets",
+     "/home/jarvise/.nlm",
+     "/var/lib/jarvise/account-snapshot"
+    ]
+   },
+   "n8n": {
+    "depends_on": {
+     "jobs": {
+      "condition": "service_healthy",
+      "required": true
+     },
+     "redis": {
+      "condition": "service_healthy",
+      "required": true
+     }
+    },
+    "environment_keys": [
+     "GENERIC_TIMEZONE",
+     "JARVISE_PAPER_ONLY",
+     "N8N_BASIC_AUTH_ACTIVE",
+     "N8N_BASIC_AUTH_PASSWORD",
+     "N8N_BASIC_AUTH_USER",
+     "N8N_HOST",
+     "N8N_PORT",
+     "N8N_PROTOCOL",
+     "N8N_SECURE_COOKIE",
+     "REDIS_URL",
+     "WEBHOOK_URL"
+    ],
+    "has_build": false,
+    "healthcheck": {
+     "interval": "10s",
+     "retries": 15,
+     "start_period": "30s",
+     "test": [
+      "CMD-SHELL",
+      "wget -qO- http://127.0.0.1:5678/healthz || exit 1"
+     ],
+     "timeout": "5s"
+    },
+    "image": "n8nio/n8n:2.40.0",
+    "restart": "unless-stopped",
+    "volume_targets": [
+     "/home/node/.n8n",
+     "/workflows"
+    ]
+   },
+   "prometheus": {
+    "depends_on": {
+     "jobs": {
+      "condition": "service_started",
+      "required": true
+     },
+     "web": {
+      "condition": "service_started",
+      "required": true
+     }
+    },
+    "environment_keys": [],
+    "has_build": false,
+    "image": "prom/prometheus:v2.55.1",
+    "profiles": [
+     "obs"
+    ],
+    "restart": "unless-stopped",
+    "volume_targets": [
+     "/etc/prometheus/prometheus.yml",
+     "/prometheus"
+    ]
+   },
+   "qdrant": {
+    "environment_keys": [],
+    "has_build": false,
+    "healthcheck": {
+     "interval": "5s",
+     "retries": 15,
+     "start_period": "10s",
+     "test": [
+      "CMD-SHELL",
+      "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333'"
+     ],
+     "timeout": "3s"
+    },
+    "image": "qdrant/qdrant:v1.19.1",
+    "restart": "unless-stopped",
+    "volume_targets": [
+     "/qdrant/storage"
+    ]
+   },
+   "redis": {
+    "environment_keys": [],
+    "has_build": false,
+    "healthcheck": {
+     "interval": "5s",
+     "retries": 10,
+     "test": [
+      "CMD",
+      "redis-cli",
+      "ping"
+     ],
+     "timeout": "3s"
+    },
+    "image": "redis:7.4.11-alpine",
+    "restart": "unless-stopped",
+    "volume_targets": [
+     "/data"
+    ]
+   },
+   "web": {
+    "depends_on": {
+     "qdrant": {
+      "condition": "service_healthy",
+      "required": true
+     },
+     "redis": {
+      "condition": "service_healthy",
+      "required": true
+     }
+    },
+    "environment_keys": [
+     "BINANCE_API_KEY",
+     "BINANCE_API_PRIVATE_KEY_PASSPHRASE",
+     "BINANCE_API_PRIVATE_KEY_PATH",
+     "BINANCE_API_SECRET",
+     "JARVISE_ANALYZE_CHAOTIC_ATR_PCT",
+     "JARVISE_ANALYZE_CONF_BASE",
+     "JARVISE_ANALYZE_CONF_CHAOTIC",
+     "JARVISE_ANALYZE_CONF_EMA20_PENALTY",
+     "JARVISE_ANALYZE_CONF_INSUFFICIENT",
+     "JARVISE_ANALYZE_CONF_MAX",
+     "JARVISE_ANALYZE_CONF_MIN",
+     "JARVISE_ANALYZE_CONF_NO_STACK",
+     "JARVISE_ANALYZE_CONF_RANGE",
+     "JARVISE_ANALYZE_CONF_RSI_BONUS",
+     "JARVISE_ANALYZE_CONF_RSI_CONFLICT_LONG",
+     "JARVISE_ANALYZE_CONF_RSI_CONFLICT_SHORT",
+     "JARVISE_ANALYZE_CONF_RSI_EXTREME",
+     "JARVISE_ANALYZE_CONF_RSI_LONG_HI",
+     "JARVISE_ANALYZE_CONF_RSI_LONG_LO",
+     "JARVISE_ANALYZE_CONF_RSI_LONG_OB",
+     "JARVISE_ANALYZE_CONF_RSI_LONG_OS",
+     "JARVISE_ANALYZE_CONF_RSI_PENALTY",
+     "JARVISE_ANALYZE_CONF_RSI_SHORT_HI",
+     "JARVISE_ANALYZE_CONF_RSI_SHORT_LO",
+     "JARVISE_ANALYZE_CONF_RSI_SHORT_OB",
+     "JARVISE_ANALYZE_CONF_RSI_SHORT_OS",
+     "JARVISE_ANALYZE_HTF",
+     "JARVISE_ANALYZE_MTF",
+     "JARVISE_ANALYZE_RANGE_EMA_PCT",
+     "JARVISE_ASSIST_MAX_OPEN_IDEAS",
+     "JARVISE_AUTO_DECIDE_MIN_EV",
+     "JARVISE_AUTO_DECIDE_MIN_EV_N",
+     "JARVISE_DB",
+     "JARVISE_DRAWDOWN_LOCK_PCT",
+     "JARVISE_JOBS_TOKEN",
+     "JARVISE_JOBS_URL",
+     "JARVISE_KILL_CONFIRM_TTL_SEC",
+     "JARVISE_KILL_CONFIRM_WORD",
+     "JARVISE_LIVE_EQUITY_USD",
+     "JARVISE_LIVE_TRADING",
+     "JARVISE_MAX_CORRELATED_BUCKET_PCT",
+     "JARVISE_MAX_DAILY_LOSS_USD",
+     "JARVISE_MAX_GROSS_NOTIONAL_PCT",
+     "JARVISE_MAX_NOTIONAL_PER_ORDER",
+     "JARVISE_MAX_OPEN_POSITIONS",
+     "JARVISE_MAX_SYMBOL_NOTIONAL_PCT",
+     "JARVISE_PAPER_ONLY",
+     "JARVISE_PAPER_TIMEFRAME",
+     "JARVISE_PAPER_UNIVERSE",
+     "JARVISE_PARTNER_COOKIE_SECURE",
+     "JARVISE_PARTNER_FX_SPREAD_BPS",
+     "JARVISE_PARTNER_GOOGLE_CLIENT_ID",
+     "JARVISE_PARTNER_KYC_KEY_PATH",
+     "JARVISE_PARTNER_LIFF_ID",
+     "JARVISE_PARTNER_LINE_CHANNEL_ID",
+     "JARVISE_PARTNER_PUBLIC_HOST",
+     "JARVISE_PARTNER_RETIRE_NAME_SUFFIX",
+     "JARVISE_PARTNER_RP_ID",
+     "JARVISE_PARTNER_SLIP_DIR",
+     "JARVISE_PARTNER_THB_PER_USDT",
+     "JARVISE_PARTNER_USERNAME_ALLOW_PENDING",
+     "JARVISE_PARTNER_USERNAME_CHARSET",
+     "JARVISE_PARTNER_USERNAME_COOLDOWN_HOURS",
+     "JARVISE_PARTNER_USERNAME_MAX_CHANGES",
+     "JARVISE_PARTNER_USERNAME_MAX_LEN",
+     "JARVISE_PARTNER_USERNAME_MIN_LEN",
+     "JARVISE_PARTNER_USERNAME_RATE_LIMIT",
+     "JARVISE_PARTNER_USERNAME_RATE_WINDOW_S",
+     "JARVISE_PARTNER_USERNAME_RELEASE_HOLD_DAYS",
+     "JARVISE_PARTNER_USERNAME_RESERVED",
+     "JARVISE_PARTNER_WEB_KEY",
+     "JARVISE_PARTNER_WEB_KEY_PATH",
+     "JARVISE_PARTNER_WEB_ORIGIN",
+     "JARVISE_QUICK_SAME_SIDE_CAP",
+     "JARVISE_VENUE_WINDOW_READ_TIMEOUT_S",
+     "QDRANT_COLLECTION",
+     "QDRANT_URL",
+     "REDIS_URL",
+     "TELEGRAM_BOT_TOKEN",
+     "TELEGRAM_CHAT_ID",
+     "WEB_BASIC_AUTH_DEV_OPEN",
+     "WEB_BASIC_AUTH_PASSWORD",
+     "WEB_BASIC_AUTH_USER"
+    ],
+    "has_build": true,
+    "healthcheck": {
+     "interval": "10s",
+     "retries": 10,
+     "start_period": "20s",
+     "test": [
+      "CMD-SHELL",
+      "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz')\""
+     ],
+     "timeout": "5s"
+    },
+    "image": "jarvise-web:local",
+    "read_only": true,
+    "restart": "unless-stopped",
+    "volume_targets": [
+     "/data/analytics",
+     "/data/partner-slips",
+     "/opt/jarvise/secrets/binance-ed25519-prv.pem",
+     "/opt/jarvise/secrets/partner_web.key",
+     "/opt/jarvise/secrets/partner_kyc.key"
+    ]
+   },
+   "worker": {
+    "depends_on": {
+     "qdrant": {
+      "condition": "service_healthy",
+      "required": true
+     },
+     "redis": {
+      "condition": "service_healthy",
+      "required": true
+     }
+    },
+    "environment_keys": [
+     "BINANCE_API_KEY",
+     "BINANCE_API_PRIVATE_KEY_PASSPHRASE",
+     "BINANCE_API_PRIVATE_KEY_PATH",
+     "BINANCE_API_SECRET",
+     "FIRECRAWL_API_KEY",
+     "HF_HOME",
+     "JARVISE_PAPER_ONLY",
+     "JARVISE_ROOT",
+     "NLM_PROFILE",
+     "NOTEBOOKLM_MCP_CLI_PATH",
+     "QDRANT_URL",
+     "REDIS_URL"
+    ],
+    "has_build": true,
+    "image": "jarvise-worker:local",
+    "profiles": [
+     "tools"
+    ],
+    "read_only": true,
+    "restart": "no",
+    "volume_targets": [
+     "/app/data",
+     "/app/config",
+     "/opt/jarvise/secrets",
+     "/home/jarvise/.nlm"
+    ]
+   }
+  }
+ },
+ "compose_version": "5.6.0",
+ "image_per_service": {
+  "account-snapshot": "jarvise-worker:local",
+  "grafana": "grafana/grafana:11.3.1",
+  "hermes": "jarvise-hermes:local",
+  "hermes-dashboard-proxy": "jarvise-hermes:local",
+  "hermes-egress": "jarvise-hermes-egress:local",
+  "hermes-firecrawl-proxy": "jarvise-worker:local",
+  "hermes-ingest": "jarvise-hermes-ingest:local",
+  "jarvise-context-mcp": "jarvise-worker:local",
+  "jobs": "jarvise-worker:local",
+  "n8n": "n8nio/n8n:2.40.0",
+  "prometheus": "prom/prometheus:v2.55.1",
+  "qdrant": "qdrant/qdrant:v1.19.1",
+  "redis": "redis:7.4.11-alpine",
+  "web": "jarvise-web:local",
+  "worker": "jarvise-worker:local"
+ },
+ "images_flag_per_service_unordered": {
+  "account-snapshot": [
+   "jarvise-worker:local"
+  ],
+  "grafana": [
+   "grafana/grafana:11.3.1",
+   "jarvise-web:local",
+   "jarvise-worker:local",
+   "prom/prometheus:v2.55.1",
+   "qdrant/qdrant:v1.19.1",
+   "redis:7.4.11-alpine"
+  ],
+  "hermes": [
+   "jarvise-hermes-egress:local",
+   "jarvise-hermes:local",
+   "jarvise-worker:local"
+  ],
+  "hermes-dashboard-proxy": [
+   "jarvise-hermes-egress:local",
+   "jarvise-hermes:local",
+   "jarvise-hermes:local",
+   "jarvise-worker:local"
+  ],
+  "hermes-egress": [
+   "jarvise-hermes-egress:local"
+  ],
+  "hermes-firecrawl-proxy": [
+   "jarvise-worker:local"
+  ],
+  "hermes-ingest": [
+   "jarvise-hermes-egress:local",
+   "jarvise-hermes-ingest:local",
+   "jarvise-hermes:local",
+   "jarvise-worker:local"
+  ],
+  "jarvise-context-mcp": [
+   "jarvise-worker:local"
+  ],
+  "jobs": [
+   "jarvise-worker:local",
+   "qdrant/qdrant:v1.19.1",
+   "redis:7.4.11-alpine"
+  ],
+  "n8n": [
+   "jarvise-worker:local",
+   "n8nio/n8n:2.40.0",
+   "qdrant/qdrant:v1.19.1",
+   "redis:7.4.11-alpine"
+  ],
+  "prometheus": [
+   "jarvise-web:local",
+   "jarvise-worker:local",
+   "prom/prometheus:v2.55.1",
+   "qdrant/qdrant:v1.19.1",
+   "redis:7.4.11-alpine"
+  ],
+  "qdrant": [
+   "qdrant/qdrant:v1.19.1"
+  ],
+  "redis": [
+   "redis:7.4.11-alpine"
+  ],
+  "web": [
+   "jarvise-web:local",
+   "qdrant/qdrant:v1.19.1",
+   "redis:7.4.11-alpine"
+  ],
+  "worker": [
+   "jarvise-worker:local",
+   "qdrant/qdrant:v1.19.1",
+   "redis:7.4.11-alpine"
+  ]
+ },
+ "inspect": [
+  {
+   "ConfigImage": "jarvise-worker:local",
+   "Health": "healthy",
+   "Image": "sha256:df830d1f08f9c88f21775d84c4f2bbd1e96c3eb95c8cc563c97b0a58f8bdd8bd",
+   "Labels": {
+    "com.docker.compose.config-hash": "8e81ea361dd1d0fd164555973e6a80b23816266c6fbfff0e8561eef0802deae4",
+    "com.docker.compose.container-number": "1",
+    "com.docker.compose.depends_on": "",
+    "com.docker.compose.image": "sha256:9a388ebaa2831aecc700614affbd8885e9d660c9a6c0a46beab6f302cf889bc7",
+    "com.docker.compose.oneoff": "False",
+    "com.docker.compose.project": "jarvise",
+    "com.docker.compose.project.config_files": "/opt/jarvise/docker-compose.yml,/opt/jarvise/docker-compose.prod.yml",
+    "com.docker.compose.project.working_dir": "/opt/jarvise",
+    "com.docker.compose.replace": "account-snapshot-1",
+    "com.docker.compose.service": "account-snapshot",
+    "com.docker.compose.version": "5.6.0"
+   },
+   "Name": "/jarvise-account-snapshot-1",
+   "RestartCount": 0,
+   "State": {
+    "ExitCode": 0,
+    "Running": true,
+    "StartedAt": "2026-12-08T18:37:49.515772572Z",
+    "Status": "running"
+   }
+  },
+  {
+   "ConfigImage": "jarvise-hermes:local",
+   "Health": "healthy",
+   "Image": "sha256:c108ee0e19d7120586c6161afaddc1d1bb3972467d16d3296947cac6d927a228",
+   "Labels": {
+    "com.docker.compose.config-hash": "70912e2913d43b80eb726c291baa62988e53ab84c2b66e9cc8d55869ac1c537a",
+    "com.docker.compose.container-number": "1",
+    "com.docker.compose.depends_on": "",
+    "com.docker.compose.image": "sha256:4a0372f0c48ef45195fcd8cbae7c7182a0ec7299bdb5a5b8914fa16ffe78afd3",
+    "com.docker.compose.oneoff": "False",
+    "com.docker.compose.project": "jarvise",
+    "com.docker.compose.project.config_files": "/opt/jarvise/docker-compose.yml,/opt/jarvise/docker-compose.prod.yml",
+    "com.docker.compose.project.working_dir": "/opt/jarvise",
+    "com.docker.compose.replace": "hermes-1",
+    "com.docker.compose.service": "hermes",
+    "com.docker.compose.version": "5.6.0"
+   },
+   "Name": "/jarvise-hermes-1",
+   "RestartCount": 0,
+   "State": {
+    "ExitCode": 0,
+    "Running": true,
+    "StartedAt": "2026-12-14T05:50:46.685445501Z",
+    "Status": "running"
+   }
+  },
+  {
+   "ConfigImage": "jarvise-hermes:local",
+   "Health": "healthy",
+   "Image": "sha256:a556231721ad0d1335533fbfaf47dbcccfcbcd3286b73132c46a772452f4cc70",
+   "Labels": {
+    "com.docker.compose.config-hash": "6807a1c8aa840b0f47dc7bcee69a5e0b70d8287de593b0289fcb8aa6d3580b22",
+    "com.docker.compose.container-number": "1",
+    "com.docker.compose.depends_on": "hermes:service_healthy:false",
+    "com.docker.compose.image": "sha256:0e691e3c3b4c191bb3c6481448de5ff035f83aff0dd91d73bb4dfe961fbcc68d",
+    "com.docker.compose.oneoff": "False",
+    "com.docker.compose.project": "jarvise",
+    "com.docker.compose.project.config_files": "/opt/jarvise/docker-compose.yml,/opt/jarvise/docker-compose.prod.yml",
+    "com.docker.compose.project.working_dir": "/opt/jarvise",
+    "com.docker.compose.replace": "hermes-dashboard-proxy-1",
+    "com.docker.compose.service": "hermes-dashboard-proxy",
+    "com.docker.compose.version": "5.6.0"
+   },
+   "Name": "/jarvise-hermes-dashboard-proxy-1",
+   "RestartCount": 1,
+   "State": {
+    "ExitCode": 0,
+    "Running": true,
+    "StartedAt": "2026-12-14T07:15:05.703327745Z",
+    "Status": "running"
+   }
+  },
+  {
+   "ConfigImage": "jarvise-hermes-egress:local",
+   "Health": "healthy",
+   "Image": "sha256:93fca62068d4092ce10fbdca9b2f653c3bd6ea8ec231e142e440cc8ccbdc323d",
+   "Labels": {
+    "com.docker.compose.config-hash": "527defa9582bac7f79420727d584e7bf03417b945a5fd8e184814e38b368b707",
+    "com.docker.compose.container-number": "1",
+    "com.docker.compose.depends_on": "",
+    "com.docker.compose.image": "sha256:3b254d6956246723f7e0c2b427657ac4283ac89dbf31fa2ac0049284ab820563",
+    "com.docker.compose.oneoff": "False",
+    "com.docker.compose.project": "jarvise",
+    "com.docker.compose.project.config_files": "/opt/jarvise/docker-compose.yml,/opt/jarvise/docker-compose.prod.yml",
+    "com.docker.compose.project.working_dir": "/opt/jarvise",
+    "com.docker.compose.replace": "hermes-egress-1",
+    "com.docker.compose.service": "hermes-egress",
+    "com.docker.compose.version": "5.6.0"
+   },
+   "Name": "/jarvise-hermes-egress-1",
+   "RestartCount": 0,
+   "State": {
+    "ExitCode": 0,
+    "Running": true,
+    "StartedAt": "2026-12-10T03:30:22.437328117Z",
+    "Status": "running"
+   }
+  },
+  {
+   "ConfigImage": "jarvise-hermes-ingest:local",
+   "Health": "healthy",
+   "Image": "sha256:868ce14e979ba830c9b49889293ffb874da9418e4170e3f7df36f5793a725a52",
+   "Labels": {
+    "com.docker.compose.config-hash": "5e70779b44c656721b14d74625e4aae2ae9299f81124666d140ed06457144bd0",
+    "com.docker.compose.container-number": "1",
+    "com.docker.compose.depends_on": "hermes:service_healthy:false",
+    "com.docker.compose.image": "sha256:026468ef8acb5e04b7611c0ae753ca0b58950a6b97164247711c5954e59bfecc",
+    "com.docker.compose.oneoff": "False",
+    "com.docker.compose.project": "jarvise",
+    "com.docker.compose.project.config_files": "/opt/jarvise/docker-compose.yml,/opt/jarvise/docker-compose.prod.yml",
+    "com.docker.compose.project.working_dir": "/opt/jarvise",
+    "com.docker.compose.replace": "hermes-ingest-1",
+    "com.docker.compose.service": "hermes-ingest",
+    "com.docker.compose.version": "5.6.0"
+   },
+   "Name": "/jarvise-hermes-ingest-1",
+   "RestartCount": 0,
+   "State": {
+    "ExitCode": 0,
+    "Running": true,
+    "StartedAt": "2026-12-10T03:31:33.189674332Z",
+    "Status": "running"
+   }
+  },
+  {
+   "ConfigImage": "jarvise-worker:local",
+   "Health": "healthy",
+   "Image": "sha256:c9f0095d027826f71a71a3af371eb400baa5978e4fad25dbc4ad23335c769b00",
+   "Labels": {
+    "com.docker.compose.config-hash": "40368be659d926d46290a8f614f07c322f5be3579aedff9ee127ceb52ca62a33",
+    "com.docker.compose.container-number": "1",
+    "com.docker.compose.depends_on": "",
+    "com.docker.compose.image": "sha256:54c3cbf3cc44ad55a742765b5ea9379efccaea45e70ee928dc13b6ed3d4d7f4e",
+    "com.docker.compose.oneoff": "False",
+    "com.docker.compose.project": "jarvise",
+    "com.docker.compose.project.config_files": "/opt/jarvise/docker-compose.yml,/opt/jarvise/docker-compose.prod.yml",
+    "com.docker.compose.project.working_dir": "/opt/jarvise",
+    "com.docker.compose.service": "jarvise-context-mcp",
+    "com.docker.compose.version": "5.6.0"
+   },
+   "Name": "/jarvise-jarvise-context-mcp-1",
+   "RestartCount": 1,
+   "State": {
+    "ExitCode": 0,
+    "Running": true,
+    "StartedAt": "2026-12-14T07:15:10.022450821Z",
+    "Status": "running"
+   }
+  },
+  {
+   "ConfigImage": "jarvise-worker:local",
+   "Health": "healthy",
+   "Image": "sha256:9fb4ced3035fbed02088562158d8646ad316a661e30da510201eac379171cdb9",
+   "Labels": {
+    "com.docker.compose.config-hash": "97fdeaaca9d599682280751dd48b1eb243dfac47e53422979bca76e3cd31d5b2",
+    "com.docker.compose.container-number": "1",
+    "com.docker.compose.depends_on": "",
+    "com.docker.compose.image": "sha256:518302f16375541fcaf19084cfebadc947fa38a7e0fde1177dbbce1807c156e4",
+    "com.docker.compose.oneoff": "False",
+    "com.docker.compose.project": "jarvise",
+    "com.docker.compose.project.config_files": "/opt/jarvise/docker-compose.yml",
+    "com.docker.compose.project.working_dir": "/opt/jarvise",
+    "com.docker.compose.replace": "jobs-1",
+    "com.docker.compose.service": "jobs",
+    "com.docker.compose.version": "5.6.0"
+   },
+   "Name": "/jarvise-jobs-1",
+   "RestartCount": 0,
+   "State": {
+    "ExitCode": 0,
+    "Running": true,
+    "StartedAt": "2026-12-14T07:17:45.752925863Z",
+    "Status": "running"
+   }
+  },
+  {
+   "ConfigImage": "n8nio/n8n:2.40.0",
+   "Health": "healthy",
+   "Image": "sha256:fba7e81fa077ad8b6486804fec33a962ab44a64ce9e3bc8d488465b0f8d65a52",
+   "Labels": {
+    "com.docker.compose.config-hash": "0dfcf11cd87708a954776db2da1303d17d15215d6f30e512ca3d1b14f7b06826",
+    "com.docker.compose.container-number": "1",
+    "com.docker.compose.depends_on": "jobs:service_healthy:false,redis:service_healthy:false",
+    "com.docker.compose.image": "sha256:210be1e6e0e10b4a2afee260195ad768281c5ae17b6e31949dfcc60ff1ecadbc",
+    "com.docker.compose.oneoff": "False",
+    "com.docker.compose.project": "jarvise",
+    "com.docker.compose.project.config_files": "/opt/jarvise/docker-compose.yml,/opt/jarvise/docker-compose.prod.yml",
+    "com.docker.compose.project.working_dir": "/opt/jarvise",
+    "com.docker.compose.replace": "n8n-1",
+    "com.docker.compose.service": "n8n",
+    "com.docker.compose.version": "5.6.0"
+   },
+   "Name": "/jarvise-n8n-1",
+   "RestartCount": 0,
+   "State": {
+    "ExitCode": 0,
+    "Running": true,
+    "StartedAt": "2026-12-12T02:05:34.254284524Z",
+    "Status": "running"
+   }
+  },
+  {
+   "ConfigImage": "qdrant/qdrant:v1.19.1",
+   "Health": "healthy",
+   "Image": "sha256:12364fe851b9f17356fc88189fc06d1b521262e04659ec7345975b00c9246a10",
+   "Labels": {
+    "com.docker.compose.config-hash": "a204a48c951477dbae8ea21ce288a5fb217db1adbb82342b397150e54decc315",
+    "com.docker.compose.container-number": "1",
+    "com.docker.compose.depends_on": "",
+    "com.docker.compose.image": "sha256:0699e7733a6fa7fa7f6b95dcbed84ebb04584110da525cdfdef9f305c4f57738",
+    "com.docker.compose.oneoff": "False",
+    "com.docker.compose.project": "jarvise",
+    "com.docker.compose.project.config_files": "/opt/jarvise/docker-compose.yml,/opt/jarvise/docker-compose.prod.yml",
+    "com.docker.compose.project.working_dir": "/opt/jarvise",
+    "com.docker.compose.replace": "qdrant-1",
+    "com.docker.compose.service": "qdrant",
+    "com.docker.compose.version": "5.6.0"
+   },
+   "Name": "/jarvise-qdrant-1",
+   "RestartCount": 0,
+   "State": {
+    "ExitCode": 0,
+    "Running": true,
+    "StartedAt": "2026-12-13T22:00:16.685590176Z",
+    "Status": "running"
+   }
+  },
+  {
+   "ConfigImage": "redis:7.4.11-alpine",
+   "Health": "healthy",
+   "Image": "sha256:858f009f9709ce576febc734aa78b8f6d624b82571f9ddb6bda4377c833b3499",
+   "Labels": {
+    "com.docker.compose.config-hash": "cd87b1626800aa3a20b055cc2c11696926475077f33f74296a38ee22750c5cd8",
+    "com.docker.compose.container-number": "1",
+    "com.docker.compose.depends_on": "",
+    "com.docker.compose.image": "sha256:ca0acbb137c1dc3339c8b147a58fd6f42775d4599327b50e7b116c23de501af2",
+    "com.docker.compose.oneoff": "False",
+    "com.docker.compose.project": "jarvise",
+    "com.docker.compose.project.config_files": "/opt/jarvise/docker-compose.yml,/opt/jarvise/docker-compose.prod.yml",
+    "com.docker.compose.project.working_dir": "/opt/jarvise",
+    "com.docker.compose.replace": "redis-1",
+    "com.docker.compose.service": "redis",
+    "com.docker.compose.version": "5.6.0"
+   },
+   "Name": "/jarvise-redis-1",
+   "RestartCount": 0,
+   "State": {
+    "ExitCode": 0,
+    "Running": true,
+    "StartedAt": "2026-12-08T18:37:49.459198507Z",
+    "Status": "running"
+   }
+  },
+  {
+   "ConfigImage": "jarvise-web:local",
+   "Health": "healthy",
+   "Image": "sha256:556a1d878b12080371c65d2e860b214584c34fc29044d4f30e8c9fb8a6cf336b",
+   "Labels": {
+    "com.docker.compose.config-hash": "b9498b9db36f12223f4ded1ac1c5b9cba899898f4655487ffc17585fa35dc32f",
+    "com.docker.compose.container-number": "1",
+    "com.docker.compose.depends_on": "redis:service_healthy:false,qdrant:service_healthy:false",
+    "com.docker.compose.image": "sha256:7a57a20ca2a0536f47eca3aa1721732862d374cd183d86f11eb9f2f7e7ef2849",
+    "com.docker.compose.oneoff": "False",
+    "com.docker.compose.project": "jarvise",
+    "com.docker.compose.project.config_files": "/opt/jarvise/docker-compose.yml,/opt/jarvise/docker-compose.prod.yml",
+    "com.docker.compose.project.working_dir": "/opt/jarvise",
+    "com.docker.compose.replace": "web-1",
+    "com.docker.compose.service": "web",
+    "com.docker.compose.version": "5.6.0"
+   },
+   "Name": "/jarvise-web-1",
+   "RestartCount": 0,
+   "State": {
+    "ExitCode": 0,
+    "Running": true,
+    "StartedAt": "2026-12-13T15:33:02.287651522Z",
+    "Status": "running"
+   }
+  },
+  {
+   "ConfigImage": "jarvise-worker:local",
+   "Health": null,
+   "Image": "sha256:a5346775e15046ba8d64374949b05162549e030a2cf14b9f025dd53871231677",
+   "Labels": {
+    "com.docker.compose.config-hash": "0a91825c106227d42767567c24b80c9d917a9fcbd75d3845c979b2c174ddae9a",
+    "com.docker.compose.container-number": "1",
+    "com.docker.compose.depends_on": "redis:service_healthy:false,qdrant:service_healthy:false",
+    "com.docker.compose.image": "sha256:91ef8fe7ccddf8c9ebaf9847ccae4dcfbf16b29646ccb3a7113c697c6f4ae591",
+    "com.docker.compose.oneoff": "False",
+    "com.docker.compose.project": "jarvise",
+    "com.docker.compose.project.config_files": "/opt/jarvise/docker-compose.yml",
+    "com.docker.compose.project.working_dir": "/opt/jarvise",
+    "com.docker.compose.service": "worker",
+    "com.docker.compose.version": "5.6.0"
+   },
+   "Name": "/jarvise-worker-1",
+   "RestartCount": 0,
+   "State": {
+    "ExitCode": 0,
+    "Running": false,
+    "StartedAt": "2026-10-26T15:34:59.02451066Z",
+    "Status": "exited"
+   }
+  }
+ ],
+ "note": "slimmed copy of the read-only VPS capture of 2026-12-14 (Compose 5.6.0): env values stripped, host IP replaced, ps reduced to ID/Service/State/Health/Labels",
+ "ps": [
+  {
+   "Health": "healthy",
+   "ID": "292038f0b20f",
+   "Labels": "com.docker.compose.project=jarvise,com.docker.compose.service=account-snapshot,com.docker.compose.version=5.6.0,com.docker.compose.container-number=1,com.docker.compose.image=sha256:9a388ebaa2831aecc700614affbd8885e9d660c9a6c0a46beab6f302cf889bc7,com.docker.compose.oneoff=False,com.docker.compose.project.config_files=/opt/jarvise/docker-compose.yml,/opt/jarvise/docker-compose.prod.yml,com.docker.compose.project.working_dir=/opt/jarvise,com.docker.compose.replace=account-snapshot-1,com.docker.compose.config-hash=8e81ea361dd1d0fd164555973e6a80b23816266c6fbfff0e8561eef0802deae4,com.docker.compose.depends_on=",
+   "Service": "account-snapshot",
+   "State": "running"
+  },
+  {
+   "Health": "healthy",
+   "ID": "76a61e2f4c6b",
+   "Labels": "com.docker.compose.replace=hermes-1,com.docker.compose.service=hermes,com.docker.compose.depends_on=,com.docker.compose.image=sha256:4a0372f0c48ef45195fcd8cbae7c7182a0ec7299bdb5a5b8914fa16ffe78afd3,com.docker.compose.project=jarvise,com.docker.compose.project.config_files=/opt/jarvise/docker-compose.yml,/opt/jarvise/docker-compose.prod.yml,com.docker.compose.version=5.6.0,com.docker.compose.config-hash=70912e2913d43b80eb726c291baa62988e53ab84c2b66e9cc8d55869ac1c537a,com.docker.compose.container-number=1,com.docker.compose.oneoff=False,com.docker.compose.project.working_dir=/opt/jarvise",
+   "Service": "hermes",
+   "State": "running"
+  },
+  {
+   "Health": "healthy",
+   "ID": "7c1ca1fa9dc9",
+   "Labels": "com.docker.compose.container-number=1,com.docker.compose.project=jarvise,com.docker.compose.project.config_files=/opt/jarvise/docker-compose.yml,/opt/jarvise/docker-compose.prod.yml,com.docker.compose.project.working_dir=/opt/jarvise,com.docker.compose.version=5.6.0,com.docker.compose.config-hash=6807a1c8aa840b0f47dc7bcee69a5e0b70d8287de593b0289fcb8aa6d3580b22,com.docker.compose.depends_on=hermes:service_healthy:false,com.docker.compose.image=sha256:0e691e3c3b4c191bb3c6481448de5ff035f83aff0dd91d73bb4dfe961fbcc68d,com.docker.compose.oneoff=False,com.docker.compose.replace=hermes-dashboard-proxy-1,com.docker.compose.service=hermes-dashboard-proxy",
+   "Service": "hermes-dashboard-proxy",
+   "State": "running"
+  },
+  {
+   "Health": "healthy",
+   "ID": "e3ea373c83a7",
+   "Labels": "com.docker.compose.oneoff=False,com.docker.compose.project.working_dir=/opt/jarvise,com.docker.compose.replace=hermes-egress-1,com.docker.compose.service=hermes-egress,com.docker.compose.version=5.6.0,com.docker.compose.config-hash=527defa9582bac7f79420727d584e7bf03417b945a5fd8e184814e38b368b707,com.docker.compose.depends_on=,com.docker.compose.image=sha256:3b254d6956246723f7e0c2b427657ac4283ac89dbf31fa2ac0049284ab820563,com.docker.compose.project=jarvise,com.docker.compose.project.config_files=/opt/jarvise/docker-compose.yml,/opt/jarvise/docker-compose.prod.yml,com.docker.compose.container-number=1",
+   "Service": "hermes-egress",
+   "State": "running"
+  },
+  {
+   "Health": "healthy",
+   "ID": "07822aafc812",
+   "Labels": "com.docker.compose.oneoff=False,com.docker.compose.project=jarvise,com.docker.compose.project.config_files=/opt/jarvise/docker-compose.yml,/opt/jarvise/docker-compose.prod.yml,com.docker.compose.project.working_dir=/opt/jarvise,com.docker.compose.service=hermes-ingest,com.docker.compose.config-hash=5e70779b44c656721b14d74625e4aae2ae9299f81124666d140ed06457144bd0,com.docker.compose.container-number=1,com.docker.compose.image=sha256:026468ef8acb5e04b7611c0ae753ca0b58950a6b97164247711c5954e59bfecc,com.docker.compose.replace=hermes-ingest-1,com.docker.compose.version=5.6.0,com.docker.compose.depends_on=hermes:service_healthy:false",
+   "Service": "hermes-ingest",
+   "State": "running"
+  },
+  {
+   "Health": "healthy",
+   "ID": "10a2eef69dcb",
+   "Labels": "com.docker.compose.config-hash=40368be659d926d46290a8f614f07c322f5be3579aedff9ee127ceb52ca62a33,com.docker.compose.container-number=1,com.docker.compose.depends_on=,com.docker.compose.image=sha256:54c3cbf3cc44ad55a742765b5ea9379efccaea45e70ee928dc13b6ed3d4d7f4e,com.docker.compose.oneoff=False,com.docker.compose.project.config_files=/opt/jarvise/docker-compose.yml,/opt/jarvise/docker-compose.prod.yml,com.docker.compose.version=5.6.0,com.docker.compose.project=jarvise,com.docker.compose.project.working_dir=/opt/jarvise,com.docker.compose.service=jarvise-context-mcp",
+   "Service": "jarvise-context-mcp",
+   "State": "running"
+  },
+  {
+   "Health": "healthy",
+   "ID": "a7aa35c42a60",
+   "Labels": "com.docker.compose.config-hash=97fdeaaca9d599682280751dd48b1eb243dfac47e53422979bca76e3cd31d5b2,com.docker.compose.container-number=1,com.docker.compose.image=sha256:518302f16375541fcaf19084cfebadc947fa38a7e0fde1177dbbce1807c156e4,com.docker.compose.oneoff=False,com.docker.compose.project.config_files=/opt/jarvise/docker-compose.yml,com.docker.compose.project.working_dir=/opt/jarvise,com.docker.compose.replace=jobs-1,com.docker.compose.service=jobs,com.docker.compose.depends_on=,com.docker.compose.project=jarvise,com.docker.compose.version=5.6.0",
+   "Service": "jobs",
+   "State": "running"
+  },
+  {
+   "Health": "healthy",
+   "ID": "595e04a40ae0",
+   "Labels": "org.opencontainers.image.title=n8n,com.docker.compose.container-number=1,com.docker.compose.image=sha256:210be1e6e0e10b4a2afee260195ad768281c5ae17b6e31949dfcc60ff1ecadbc,com.docker.dhi.date.release=2026-05-05,com.docker.dhi.title=Node.js 26.x (dev),com.docker.dhi.url=https://dhi.io/catalog/node,org.opencontainers.image.url=https://n8n.io,com.docker.compose.config-hash=0dfcf11cd87708a954776db2da1303d17d15215d6f30e512ca3d1b14f7b06826,com.docker.compose.project.working_dir=/opt/jarvise,com.docker.compose.replace=n8n-1,com.docker.dhi.created=2026-08-10T17:01:42Z,com.docker.dhi.definition=image/node/alpine-3.24/26-dev,com.docker.dhi.distro=alpine-3.24,com.docker.compose.version=5.6.0,com.docker.dhi.compliance=cis,com.docker.dhi.package-manager=apk,com.docker.dhi.shell=busybox,com.docker.compose.oneoff=False,com.docker.dhi.chain-id=sha256:345b12b168ca26df4099ff68ad878a18c02d80e187dd91f8406f505bda2c04ce,com.docker.dhi.flavor=,com.docker.dhi.name=dhi/node,com.docker.dhi.version=26.7.0-alpine3.24-dev,org.opencontainers.image.source=https://github.com/n8n-io/n8n,com.docker.compose.project.config_files=/opt/jarvise/docker-compose.yml,/opt/jarvise/docker-compose.prod.yml,com.docker.compose.service=n8n,com.docker.dhi.variant=dev,org.opencontainers.image.description=Workflow Automation Tool,org.opencontainers.image.version=2.40.0,com.docker.compose.depends_on=jobs:service_healthy:false,redis:service_healthy:false,com.docker.compose.project=jarvise,com.docker.dhi.entitlement=public",
+   "Service": "n8n",
+   "State": "running"
+  },
+  {
+   "Health": "healthy",
+   "ID": "da5a5717fda6",
+   "Labels": "com.docker.compose.depends_on=,com.docker.compose.project.config_files=/opt/jarvise/docker-compose.yml,/opt/jarvise/docker-compose.prod.yml,com.docker.compose.project.working_dir=/opt/jarvise,org.opencontainers.image.version=v1.19.1,com.docker.compose.container-number=1,com.docker.compose.image=sha256:0699e7733a6fa7fa7f6b95dcbed84ebb04584110da525cdfdef9f305c4f57738,com.docker.compose.oneoff=False,com.docker.compose.version=5.6.0,org.opencontainers.image.description=Official Qdrant image,org.opencontainers.image.title=Qdrant,org.opencontainers.image.url=https://qdrant.com/,com.docker.compose.config-hash=a204a48c951477dbae8ea21ce288a5fb217db1adbb82342b397150e54decc315,com.docker.compose.project=jarvise,com.docker.compose.service=qdrant,org.opencontainers.image.documentation=https://qdrant.com/docs,org.opencontainers.image.vendor=Qdrant,com.docker.compose.replace=qdrant-1,org.opencontainers.image.source=https://github.com/qdrant/qdrant",
+   "Service": "qdrant",
+   "State": "running"
+  },
+  {
+   "Health": "healthy",
+   "ID": "174f02ad4153",
+   "Labels": "com.docker.compose.image=sha256:ca0acbb137c1dc3339c8b147a58fd6f42775d4599327b50e7b116c23de501af2,com.docker.compose.project=jarvise,com.docker.compose.project.working_dir=/opt/jarvise,com.docker.compose.service=redis,com.docker.compose.version=5.6.0,com.docker.compose.oneoff=False,com.docker.compose.project.config_files=/opt/jarvise/docker-compose.yml,/opt/jarvise/docker-compose.prod.yml,com.docker.compose.replace=redis-1,com.docker.compose.config-hash=cd87b1626800aa3a20b055cc2c11696926475077f33f74296a38ee22750c5cd8,com.docker.compose.container-number=1,com.docker.compose.depends_on=",
+   "Service": "redis",
+   "State": "running"
+  },
+  {
+   "Health": "healthy",
+   "ID": "86d890995461",
+   "Labels": "com.docker.compose.config-hash=b9498b9db36f12223f4ded1ac1c5b9cba899898f4655487ffc17585fa35dc32f,com.docker.compose.image=sha256:7a57a20ca2a0536f47eca3aa1721732862d374cd183d86f11eb9f2f7e7ef2849,com.docker.compose.oneoff=False,com.docker.compose.project=jarvise,com.docker.compose.replace=web-1,com.docker.compose.container-number=1,com.docker.compose.depends_on=redis:service_healthy:false,qdrant:service_healthy:false,com.docker.compose.project.config_files=/opt/jarvise/docker-compose.yml,/opt/jarvise/docker-compose.prod.yml,com.docker.compose.project.working_dir=/opt/jarvise,com.docker.compose.service=web,com.docker.compose.version=5.6.0",
+   "Service": "web",
+   "State": "running"
+  },
+  {
+   "Health": "",
+   "ID": "479edbe840e1",
+   "Labels": "com.docker.compose.version=5.6.0,com.docker.compose.config-hash=0a91825c106227d42767567c24b80c9d917a9fcbd75d3845c979b2c174ddae9a,com.docker.compose.depends_on=redis:service_healthy:false,qdrant:service_healthy:false,com.docker.compose.oneoff=False,com.docker.compose.project.config_files=/opt/jarvise/docker-compose.yml,com.docker.compose.project.working_dir=/opt/jarvise,com.docker.compose.service=worker,com.docker.compose.container-number=1,com.docker.compose.image=sha256:91ef8fe7ccddf8c9ebaf9847ccae4dcfbf16b29646ccb3a7113c697c6f4ae591,com.docker.compose.project=jarvise",
+   "Service": "worker",
+   "State": "exited"
+  }
+ ],
+ "services_default_no_profile": [
+  "jobs",
+  "n8n",
+  "qdrant",
+  "redis",
+  "web"
+ ]
+}

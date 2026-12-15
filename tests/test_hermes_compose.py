@@ -15,7 +15,11 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = ROOT / "docker-compose.yml"
 PROD = ROOT / "docker-compose.prod.yml"
-DEPLOY = ROOT / "infra" / "deploy" / "vps-deploy.sh"
+DEPLOY = ROOT / "infra" / "deploy" / "deploy-run.sh"  # stage 2 holds every compose call
+FIX_OWNERSHIP = ROOT / "infra" / "deploy" / "fix-ownership.sh"
+PAPER_SPAN = ROOT / "infra" / "deploy" / "paper_deploy.py"
+HERMES_STEP = ROOT / "infra" / "deploy" / "hermes_deploy.py"
+COMPOSE_ARRAY = 'COMPOSE=(docker compose --project-name jarvise --project-directory "$PWD" --env-file "$run_dir/empty.env" -f "$config")'
 MCP = ROOT / "scripts" / "hermes-mcp-stdio.ps1"
 CI = ROOT / ".github" / "workflows" / "ci.yml"
 WORKFLOWS = ROOT / "infra" / "n8n" / "workflows"
@@ -211,13 +215,14 @@ def test_context_mcp_cannot_reach_redis_jobs_web_or_the_ledger() -> None:
     ingest = _service_block(text, "hermes-ingest")
     assert "JARVISE_HERMES_DIGEST_DIR=${HERMES_INGEST_DIGEST_DIR:-/data/hermes/digests}" in ingest
     assert "./data/hermes/digests:/data/hermes/digests" in ingest
-    deploy = DEPLOY.read_text(encoding="utf-8")
-    assert "--profile hermes" not in deploy
+    assert "--profile hermes" not in DEPLOY.read_text(encoding="utf-8")
+    deploy = FIX_OWNERSHIP.read_text(encoding="utf-8")
     assert "data/hermes-context" in deploy
     assert "data/hermes-external" in deploy
     assert "data/hermes-external-context" in deploy
     assert "chmod 0750 data/hermes-external-context" in deploy
-    assert deploy.index("chmod 0750 data/hermes-external-context") < deploy.index('"${COMPOSE[@]}" up -d')
+    span = PAPER_SPAN.read_text(encoding="utf-8")
+    assert span.index('span.mutate(["bash", s.own_cmd') < span.index('span.mutate([*s.compose, "up", "-d"')
     assert "data/hermes/adapter-smoke" in deploy
     assert "data/hermes/digests" in deploy
 
@@ -352,20 +357,21 @@ def _deploy_selects_hermes_profile(text: str) -> bool:
 
 
 def _assert_deploy_omits_hermes_profile(text: str) -> None:
-    assert "data/hermes/gateway" in text
-    assert 'chown -R "$hermes_uid:$hermes_gid" data/hermes/gateway' in text
-    assert "/opt/learningyard" not in text.lower()
+    own = FIX_OWNERSHIP.read_text(encoding="utf-8")
+    assert "data/hermes/gateway" in own
+    assert 'chown -R "$hermes_uid:$hermes_gid" data/hermes/gateway' in own
+    assert "/opt/learningyard" not in text.lower() and "/opt/learningyard" not in own.lower()
     assert "up -d --profile" not in text
     assert "compose --profile hermes" not in text
     assert "--profile hermes" not in text
     assert not _deploy_selects_hermes_profile(text)
-    assert "config/hermes/config.yaml.template" in text
+    assert "config/hermes/config.yaml.template" in HERMES_STEP.read_text(encoding="utf-8")
 
 
 def test_deploy_scopes_hermes_gateway_uid() -> None:
     text = DEPLOY.read_text(encoding="utf-8")
     _assert_deploy_omits_hermes_profile(text)
-    compose_array = "COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.prod.yml)"
+    compose_array = COMPOSE_ARRAY
     assert compose_array in text
     mutated = text.replace(compose_array, compose_array[:-1] + " --profile hermes)", 1)
     assert mutated != text
@@ -379,7 +385,7 @@ def test_deploy_rejects_hermes_profile_spellings() -> None:
     """Spellings that still select the hermes profile must fail the deploy guard."""
     text = DEPLOY.read_text(encoding="utf-8")
     _assert_deploy_omits_hermes_profile(text)
-    compose_array = "COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.prod.yml)"
+    compose_array = COMPOSE_ARRAY
     assert compose_array in text
     flag_spellings = (
         "--profile=hermes",
@@ -483,7 +489,7 @@ def test_vendored_mcp_serve_pin_and_init() -> None:
     assert "`doctrine_search`" in prompt
     jobs = _service_block(COMPOSE.read_text(encoding="utf-8"), "jobs")
     assert "JARVISE_DIGEST_PRODUCER" in jobs
-    deploy = DEPLOY.read_text(encoding="utf-8")
+    deploy = FIX_OWNERSHIP.read_text(encoding="utf-8")
     assert "! -name gateway" in deploy or "exclude" in deploy.lower()
     render = (ROOT / "infra" / "docker" / "render-n8n-hermes-ingest.sh").read_text(encoding="utf-8")
     assert "publish:workflow" not in render

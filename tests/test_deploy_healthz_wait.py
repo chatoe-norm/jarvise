@@ -16,6 +16,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / "infra" / "deploy" / "healthz-wait.sh"
 DEPLOY = ROOT / "infra" / "deploy" / "vps-deploy.sh"
+RUN = ROOT / "infra" / "deploy" / "deploy-run.sh"
 OPS = ROOT / "docs" / "deploy" / "ops.md"
 
 HEALTHY = '{"ok":true,"paper_only":true}'
@@ -716,10 +717,12 @@ def test_helper_documents_settings() -> None:
 
 
 def test_vps_deploy_calls_helper_not_bare_curl() -> None:
-    text = DEPLOY.read_text(encoding="utf-8")
-    assert 'curl -fsS "http://${tailscale_ip}:8080/healthz"' not in text
+    text = DEPLOY.read_text(encoding="utf-8") + RUN.read_text(encoding="utf-8")
     assert "curl -fsS" not in text
-    assert 'bash infra/deploy/healthz-wait.sh "http://${tailscale_ip}:8080/healthz"' in text
+    assert 'healthz_url="$(python3 "$deploy/compose_guard.py" preflight --config-file "$config")"' in text
+    assert '--healthz-url "$healthz_url"' in text
+    span = (ROOT / "infra" / "deploy" / "paper_deploy.py").read_text(encoding="utf-8")
+    assert '"infra/deploy/healthz-wait.sh", s.healthz_url' in span
 
 
 def test_docs_note_running_script_is_replaced_by_git_checkout() -> None:
@@ -741,12 +744,14 @@ def test_ops_docs_list_settings_and_sudo_override() -> None:
 
 
 def test_vps_deploy_checks_settings_after_checkout_before_build() -> None:
-    text = DEPLOY.read_text(encoding="utf-8")
-    checkout = text.index('git checkout -f -B main "$deploy_sha"')
-    check = text.index("bash infra/deploy/healthz-wait.sh --check-settings")
-    build = text.index('"${COMPOSE[@]}" build')
-    assert checkout < check < build
-    assert text.count("healthz-wait.sh --check-settings") == 1
+    stage1 = DEPLOY.read_text(encoding="utf-8")
+    assert stage1.index('git checkout -f -B main "$deploy_sha"') < stage1.index(
+        "exec bash infra/deploy/deploy-run.sh"
+    )
+    text = RUN.read_text(encoding="utf-8")
+    full = text.index('if [[ "$mode" == full ]]; then\n  bash "$deploy/healthz-wait.sh" --check-settings')
+    assert full < text.index('compose_guard.py" freeze') < text.index('"${COMPOSE[@]}" build')
+    assert text.count('healthz-wait.sh" --check-settings') == 2  # the full run and --check-settings
 
 
 def test_ops_docs_cover_live_failure_sudo_and_early_check() -> None:
