@@ -31,7 +31,8 @@ MAX_REVIEW_BODY_BYTES = 32768
 # receipts, attempt-bound callbacks, iat_ms tickets). Its paths carry the version.
 REVIEW_CONTRACT = 2
 # Round 7 MED 5: the self-checks print this so the cutover can tell builds apart.
-REVIEWER_ROUND = 7
+# Round 9 (r8 MED 1): bumped every round that changes jobs or hermes-ingest.
+REVIEWER_ROUND = 9
 REVIEW_PATH = "/v2/review"
 DEFAULT_REVIEW_MAX_CONCURRENCY = 1
 # Hermes v0.23.4 refuses API_SERVER_KEY shorter than this (api_server.py startup guard).

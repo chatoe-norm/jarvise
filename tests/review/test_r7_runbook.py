@@ -29,7 +29,7 @@ def test_ingest_selfcheck_passes_on_the_probed_profile(capsys: pytest.CaptureFix
         "problems": [],
         "profile_config": str(PROFILE),
         "profile_sha256_pin": REVIEWER_PROFILE_SHA256,
-        "round": 7,
+        "round": 9,
     }
 
 
@@ -48,7 +48,7 @@ def test_ingest_selfcheck_fails_on_the_r5_profile_or_no_path(
 
 def test_jobs_selfcheck_prints_the_round(capsys: pytest.CaptureFixture[str]) -> None:
     assert selfcheck.main() == 0
-    assert json.loads(capsys.readouterr().out) == {"contract": 2, "round": 7}
+    assert json.loads(capsys.readouterr().out) == {"contract": 2, "round": 9}
 
 
 def test_r7_runbook_order() -> None:
