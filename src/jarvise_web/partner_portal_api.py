@@ -504,15 +504,31 @@ def partner_meta() -> JSONResponse:
         conn = None
     try:
         q = fx.resolve_quote(conn=conn)
-        min_deposit = (
-            format(ps.min_deposit_usdt(conn), "f") if conn is not None else format(ps.MIN_DEPOSIT_USDT, "f")
-        )
+        if conn is not None:
+            min_deposit = format(ps.min_deposit_usdt(conn), "f")
+            fee_bps = ps.fee_default_bps(conn)
+            min_withdraw = format(ps.min_withdraw_cash_usdt(conn), "f")
+            min_convert = format(ps.min_convert_share_usdt(conn), "f")
+            close_days = ps.close_min_days(conn)
+            ttl_hours = ps.request_ttl_hours(conn)
+        else:
+            min_deposit = format(ps.MIN_DEPOSIT_USDT, "f")
+            fee_bps = ps.FEE_DEFAULT_BPS
+            min_withdraw = format(ps.MIN_WITHDRAW_CASH_USDT, "f")
+            min_convert = format(ps.MIN_CONVERT_SHARE_USDT, "f")
+            close_days = ps.CLOSE_MIN_DAYS_DEFAULT
+            ttl_hours = ps.REQUEST_TTL_HOURS_DEFAULT
         return _json(
             {
                 "ok": True,
                 "terms_version": auth.TERMS_VERSION,
                 "privacy_version": auth.PRIVACY_VERSION,
                 "min_deposit_usdt": min_deposit,
+                "fee_default_pct": format(Decimal(fee_bps) / Decimal(100), "f"),
+                "min_withdraw_usdt": min_withdraw,
+                "min_convert_usdt": min_convert,
+                "close_min_days": close_days,
+                "request_ttl_hours": ttl_hours,
                 "thb_per_usdt": format(q.rate, "f"),
                 "base_thb_per_usdt": format(q.base_rate, "f"),
                 "spread_bps": q.spread_bps,

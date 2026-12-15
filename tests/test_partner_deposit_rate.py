@@ -185,6 +185,19 @@ def test_meta_exposes_thb_per_usdt_and_source(client: TestClient, monkeypatch: A
     assert body["source"] == "binance_th"
 
 
+def test_meta_exposes_live_condition_defaults(client: TestClient, monkeypatch: Any) -> None:
+    _mock_ask(monkeypatch, "33.50")
+    resp = client.get("/api/partner/meta")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["min_deposit_usdt"] == "100"
+    assert body["fee_default_pct"] == "50"
+    assert body["min_withdraw_usdt"] == "10"
+    assert body["min_convert_usdt"] == "10"
+    assert body["close_min_days"] == 30
+    assert body["request_ttl_hours"] == ps.REQUEST_TTL_HOURS_DEFAULT
+
+
 def test_meta_nan_env_rate_falls_back_to_36(client: TestClient, monkeypatch: Any) -> None:
     monkeypatch.setenv("JARVISE_PARTNER_THB_PER_USDT", "NaN")
     _mock_fail(monkeypatch, httpx.TimeoutException("t"))

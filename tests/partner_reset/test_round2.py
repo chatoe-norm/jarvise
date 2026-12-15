@@ -319,9 +319,9 @@ def test_post_cutover_admin_flows_still_work(
 
         dep = pa.dispatch_admin_command(
             conn,
-            "p dep Admin 50",
+            "p dep Admin 100",
             send=_send_capture()[1],
-            futures=FakeValueClient(wallet="1050"),
+            futures=FakeValueClient(wallet="1100"),
             now_ms=NOW + 4000,
             entered_by="web",
             command_created_ms=NOW + 4000,
@@ -336,12 +336,13 @@ def test_post_cutover_admin_flows_still_work(
         booked = _tap(
             conn,
             f"pa:dy:{rid}",
-            futures=FakeValueClient(wallet="1050"),
+            futures=FakeValueClient(wallet="1100"),
             now_ms=NOW + 5000,
         )
         assert booked["ok"] is True, booked
         assert booked["cmd"] == "dep_confirm"
-        assert _cost(conn, admin) == Decimal("850")
+        # cost was 800; deposit 100 books cost 900
+        assert _cost(conn, admin) == Decimal("900")
 
         made = auth.signup_email(
             conn,
@@ -355,7 +356,7 @@ def test_post_cutover_admin_flows_still_work(
         approved = _tap(
             conn,
             f"pa:wa:{made['partner_id']}",
-            futures=FakeValueClient(wallet="1050"),
+            futures=FakeValueClient(wallet="1100"),
             now_ms=NOW + 7000,
         )
         assert approved["ok"] is True, approved
@@ -368,7 +369,7 @@ def test_post_cutover_admin_flows_still_work(
             return {"ok": True}
 
         monkeypatch.setattr(pa.thb, "confirm_callback", _paid)
-        paid = _tap(conn, "pa:fy:fx1", futures=FakeValueClient(wallet="1050"), now_ms=NOW + 8000)
+        paid = _tap(conn, "pa:fy:fx1", futures=FakeValueClient(wallet="1100"), now_ms=NOW + 8000)
         assert paid["ok"] is True
         assert seen == ["paid"]
 
@@ -386,7 +387,7 @@ def test_post_cutover_admin_flows_still_work(
             "p add Extra",
             message=_owner_msg(text="p add Extra"),
             send=_send_capture()[1],
-            futures=FakeValueClient(wallet="1050"),
+            futures=FakeValueClient(wallet="1100"),
             now_ms=NOW + 9000,
         )
         assert blocked["reason"] == "telegram_partner_off"

@@ -490,7 +490,7 @@ def test_owner_redeem_golden_and_guards(tmp_path: Path) -> None:
     pending = open_db(tmp_path / "pending.db")
     admin_id = ps.create_partner(pending, name="admin", is_admin=True, now_ms=1)["partner_id"]
     assert ps.apply_deposit(pending, admin_id, D("1000"), D("1000"), 2)["ok"]
-    created = ps.create_request(pending, admin_id, "deposit", 3, amount=D("50"), source="admin")
+    created = ps.create_request(pending, admin_id, "deposit", 3, amount=D("100"), source="admin")
     assert created["ok"]
     assert (
         ps.apply_owner_redeem(pending, amount=D("10"), account_value=D("990"), now_ms=4)["reason"]

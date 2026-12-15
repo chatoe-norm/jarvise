@@ -378,7 +378,7 @@ def test_owner_wd_and_near_tol_and_refusals(tmp_path: Path, env_chat: None) -> N
     pending_db = open_db(tmp_path / "pend.db")
     admin = _init(pending_db, wallet="500", now_ms=t_init)
     bob = ps.create_partner(pending_db, name="Bob", now_ms=t_init + 1)["partner_id"]
-    assert ps.create_request(pending_db, bob, "deposit", NOW, amount=D("50"), source="admin")["ok"]
+    assert ps.create_request(pending_db, bob, "deposit", NOW, amount=D("100"), source="admin")["ok"]
     pend_client = FakeClient([_xfer(time_ms=t0, amount="20", tran_id="pdep")], wallet="520")
     sent.clear()
     # Preview may succeed; confirm must refuse deposit_pending

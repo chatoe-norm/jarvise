@@ -322,7 +322,7 @@ def test_confirmed_request_after_transfer_refuses(tmp_path: Path) -> None:
     try:
         bob = ps.create_partner(conn, name="bob", now_ms=now - 5 * DAY)
         assert ps.create_request(
-            conn, str(bob["partner_id"]), "deposit", now - 5 * DAY, amount=D("50"), source="admin"
+            conn, str(bob["partner_id"]), "deposit", now - 5 * DAY, amount=D("100"), source="admin"
         )["ok"]
         # test-only: mark that request confirmed after the transfer time
         conn.execute("UPDATE partner_request SET status = 'confirmed', decided_at_ms = ?", (now - DAY,))
@@ -474,7 +474,7 @@ def test_cli_pending_deposit_refused(tmp_path: Path) -> None:
     try:
         bob = ps.create_partner(conn, name="bob", now_ms=now - DAY)
         assert ps.create_request(
-            conn, str(bob["partner_id"]), "deposit", now - HOUR, amount=D("50"), source="admin"
+            conn, str(bob["partner_id"]), "deposit", now - HOUR, amount=D("100"), source="admin"
         )["ok"]
     finally:
         conn.close()
