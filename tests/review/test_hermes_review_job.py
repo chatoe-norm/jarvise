@@ -702,7 +702,8 @@ def test_token_price_books_the_run_and_a_second_reservation_can_refuse_fallback(
     assert done["verdict"] == "cannot_assess"
     assert sink.reviews == []
     row = _row(db, "p1")
-    assert row["cost_usd"] == 0.75
+    # Round 8 MED: the timed-out run's positive key delta books the reservation.
+    assert row["cost_usd"] == 1.0
     assert row["reserved_usd"] == 0
     assert row["status"] == "finished"
 

@@ -328,7 +328,8 @@ def test_fallback_attempt_starts_at_the_last_key_reading(db: sqlite3.Connection)
     )
     assert first["retry_with"] == FALLBACK
     row = db.execute("SELECT cost_usd, key_usage_before_usd FROM hermes_review").fetchone()
-    assert row["cost_usd"] == 0.5
+    # Round 8 MED: the unfinished run's 0.5 USD delta books the 1 USD reservation.
+    assert row["cost_usd"] == 1.0
     assert row["key_usage_before_usd"] == 30.5
     finish_review(
         db,
@@ -341,7 +342,7 @@ def test_fallback_attempt_starts_at_the_last_key_reading(db: sqlite3.Connection)
         read_usage=_Reader(30.75),
     )
     row = db.execute("SELECT cost_usd FROM hermes_review").fetchone()
-    assert row["cost_usd"] == 0.75
+    assert row["cost_usd"] == 1.25  # 1.0 booked for the unfinished primary + 0.25
 
 
 def test_fallback_after_a_failed_read_has_no_start_and_books_the_unfinished_attempt_spent(

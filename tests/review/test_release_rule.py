@@ -169,7 +169,9 @@ def test_n1_unsure_fallback_release_spends_both_attempts(db: Any) -> None:
     release_expired(db, NOW_MS + 1 + 600_000, 600_000, settings)
     row = _row(db, "p1")
     assert row["status"] == "finished"
-    assert row["cost_usd"] == 1.3
+    # Round 8 MED: the unfinished primary has a positive key delta, so it books
+    # its 1 USD reservation, plus the unsure fallback's full reservation.
+    assert row["cost_usd"] == 2.0
     assert row["reserved_usd"] == 0
     assert sink.reviews == []
 
@@ -245,9 +247,10 @@ def test_n1_busy_fallback_ends_the_card_and_keeps_the_primary_cost(db: Any) -> N
     assert result["retry"] is False
     row = _row(db, "p1")
     assert row["status"] == "released"
-    assert row["cost_usd"] == 0.3
+    # Round 8 MED: the unfinished primary with a positive key delta books the reservation.
+    assert row["cost_usd"] == 1.0
     assert row["reserved_usd"] == 0
-    assert exposure_usd(db, NOW_MS + 2) == 0.3
+    assert exposure_usd(db, NOW_MS + 2) == 1.0
     # No third try: the primary is not claimed again.
     again = prepare_review(db, now_ms=NOW_MS + 3, settings=settings, cards={"p1": CARDS["P1"]}, send=sink)
     assert again is None

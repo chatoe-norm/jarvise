@@ -187,6 +187,9 @@ def token_cost_usd(usage: object, model: str, settings: TraderSettings) -> float
 # ``actual_cost_usd`` and ``estimated_cost_usd`` are Hermes session fields; in
 # v0.23.4 ``actual_cost_usd`` is always null.
 _REPORTED_USAGE_KEYS = ("cost_usd", "cost", "actual_cost_usd", "estimated_cost_usd")
+# Round 8 MED: a run Hermes did not finish. Its key delta can trail the run
+# (OpenRouter bills late), so it never books less than the reservation.
+_UNFINISHED_ERRORS = frozenset({"unknown_run", "incomplete_run", "transport", "timeout"})
 
 
 def reported_cost_usd(body: Mapping[str, Any]) -> float | None:
@@ -253,6 +256,10 @@ def settle_cost(
     no key configured (no_key, so no meter either) books at least the
     reservation. The rest of the reservation is released by booking this cost
     in place of it.
+
+    Round 8 MED: an unknown, incomplete, transport or timeout run with a
+    trusted key delta books at least the reservation too, so a positive delta
+    taken before the run's billing landed cannot release the reservation.
     """
     usage = body.get("usage")
     reported = reported_cost_usd(body)
@@ -261,7 +268,8 @@ def settle_cost(
         estimate = None
     status = usage.get(STATUS_FIELD) if isinstance(usage, Mapping) else None
     metered_estimate = estimate is not None and _completed(body) and status not in (None, "no_key")
-    blind = key_delta_untrusted(usage) and not metered_estimate
+    unfinished = body.get("error") in _UNFINISHED_ERRORS and key_delta_usd(usage) is not None
+    blind = unfinished or (key_delta_untrusted(usage) and not metered_estimate)
     known = [
         (value, basis)
         for value, basis in (

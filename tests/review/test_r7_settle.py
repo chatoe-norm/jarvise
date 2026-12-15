@@ -68,12 +68,40 @@ def test_r7_a_completed_run_on_a_configured_key_still_settles_to_its_tokens() ->
     assert settle_cost(body, 1.0, PRIMARY, enabled_settings()) == (0.0405, "tokens")
 
 
-def test_r7_a_trusted_delta_still_settles_a_partial_run_to_the_delta() -> None:
+def test_r7_a_trusted_delta_still_settles_a_refused_run_to_the_delta() -> None:
+    # A refused result (not an unfinished run) keeps the round-7 rule.
     body = {
-        "error": "incomplete_run",
+        "error": "output_too_large",
         "usage": {**PARTIAL, STATUS_FIELD: "ok", "openrouter_key_delta_usd": 0.02},
     }
     assert settle_cost(body, 1.0, PRIMARY, enabled_settings()) == (0.02, "openrouter")
+
+
+@pytest.mark.parametrize("error", ["unknown_run", "incomplete_run", "transport", "timeout"])
+@pytest.mark.parametrize(("delta", "want"), [(0.02, (1.0, "reservation")), (1.4, (1.4, "openrouter"))])
+def test_r8_an_unfinished_run_with_a_positive_delta_books_at_least_the_reservation(
+    error: str, delta: float, want: tuple[float, str]
+) -> None:
+    body = {
+        "ok": False,
+        "error": error,
+        "terminal": True,
+        "usage": {**PARTIAL, STATUS_FIELD: "ok", "openrouter_key_delta_usd": delta},
+    }
+    assert settle_cost(body, 1.0, PRIMARY, enabled_settings()) == want
+
+
+def test_r8_an_unfinished_run_with_a_large_token_estimate_books_the_estimate() -> None:
+    body = {
+        "error": "incomplete_run",
+        "usage": {
+            "input_tokens": 300_000,
+            "output_tokens": 50_000,
+            STATUS_FIELD: "ok",
+            "openrouter_key_delta_usd": 0.02,
+        },
+    }
+    assert settle_cost(body, 1.0, PRIMARY, enabled_settings()) == (1.5, "tokens")
 
 
 def test_r7_end_to_end_a_signed_unknown_run_with_a_flat_key_books_the_reservation(
