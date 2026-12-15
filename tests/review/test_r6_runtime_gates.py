@@ -28,7 +28,7 @@ def _profile(tmp_path: Path, **agent: object) -> str:
 
 def test_ingest_default_profile_is_the_repo_profile_and_runs() -> None:
     settings = _settings()
-    assert getattr(settings, "profile_config", None) == str(DEFAULT_PROFILE_CONFIG)
+    assert settings.profile_config == str(DEFAULT_PROFILE_CONFIG)
     calls: list[Any] = []
     code, reply = _review(settings, {"bundle": {"a": 1}}, open_url=_opener("gpt-6.2-sol", calls))
     assert code == 200
@@ -67,7 +67,8 @@ def test_ingest_refuses_a_bundle_past_the_body_bound() -> None:
 
 def test_compose_mounts_the_profile_config_for_ingest() -> None:
     env = _service_env((ROOT / "docker-compose.yml").read_text(encoding="utf-8"), "hermes-ingest")
-    assert env["JARVISE_HERMES_REVIEW_PROFILE_CONFIG"] == "/config/hermes/profiles/reviewer/config.yaml"
+    # Round 7 HIGH: the file Hermes serves (tests/review/test_r7_served_profile.py).
+    assert env["JARVISE_HERMES_REVIEW_PROFILE_CONFIG"] == "/served/hermes-reviewer/config.yaml"
 
 
 @pytest.mark.parametrize(

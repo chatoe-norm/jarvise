@@ -15,6 +15,9 @@ that module imports, :func:`enabled_api_server_toolsets` uses
 
 from __future__ import annotations
 
+import hashlib
+import os
+import stat
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -46,6 +49,13 @@ REVIEWER_MAX_MODEL_CALLS_PER_RUN = 2
 # instructions, framing). Five times that covers prompt growth.
 REVIEWER_PROMPT_OVERHEAD_BYTES = 16_384
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+# Round 7 HIGH: sha256 of config/hermes/profiles/reviewer/config.yaml, the exact
+# bytes the cap probe passed (docs/ops/evidence/hermes-cap-probe-v0.23.4.json
+# "profile_sha256"). hermes-ingest runs a review only when the file Hermes
+# serves has these bytes. Changing the profile means re-running the probe and
+# updating this pin and the evidence together.
+REVIEWER_PROFILE_SHA256 = "94ba6e4d8b886dee8ac2c70794c386fb22cdc4be7030a06b958b5a9b03d69b86"
+_SERVED_PROFILE_MAX_BYTES = 1 << 20
 
 # Sorted names produced by the composite expansion above. Count is 14.
 API_SERVER_DEFAULT_TOOLSETS: tuple[str, ...] = (
@@ -88,6 +98,47 @@ def load_profile_config(path: Path) -> dict[str, Any]:
     if not isinstance(loaded, dict):
         return {}
     return loaded
+
+
+def served_profile_problems(path: Path) -> list[str]:
+    """Why the reviewer profile Hermes serves at *path* is not the probed one ([] if it is).
+
+    Round 7 HIGH: *path* is the served file itself, HERMES_HOME/profiles/reviewer/config.yaml,
+    bind-mounted read-only into hermes-ingest (never the checkout copy, never .env).
+    The installer replaces that file atomically, which leaves an older bind mount
+    on the unlinked inode, so a link count of 0 is a stale view and fails. The
+    bytes must match REVIEWER_PROFILE_SHA256 and the profile must pass profile_problems.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return ["served_profile_unreadable"]
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return ["served_profile_not_a_file"]
+        if info.st_nlink < 1:
+            return ["served_profile_stale_mount"]
+        chunks: list[bytes] = []
+        size = 0
+        while size <= _SERVED_PROFILE_MAX_BYTES and (chunk := os.read(fd, 65536)):
+            chunks.append(chunk)
+            size += len(chunk)
+        data = b"".join(chunks)
+    except OSError:
+        return ["served_profile_unreadable"]
+    finally:
+        os.close(fd)
+    problems: list[str] = []
+    if len(data) > _SERVED_PROFILE_MAX_BYTES or hashlib.sha256(data).hexdigest() != REVIEWER_PROFILE_SHA256:
+        problems.append("served_profile_not_probed")
+    try:
+        config = yaml.safe_load(data.decode("utf-8"))
+    except (UnicodeDecodeError, yaml.YAMLError):
+        return [*problems, "served_profile_unparsable"]
+    if not isinstance(config, dict):
+        return [*problems, "served_profile_not_a_mapping"]
+    return [*problems, *profile_problems(config)]
 
 
 def enabled_toolset_names(payload: Mapping[str, Any]) -> list[str]:

@@ -81,6 +81,11 @@ def _settings(**extra: str):
         "HERMES_REVIEWER_ENABLED": "1",
         "JARVISE_HERMES_REVIEW_TICKET_KEY": TICKET_KEY,
         "JARVISE_HERMES_REVIEW_TICKET_DIR": f"{_STORE_ROOT.name}/{uuid.uuid4().hex}",
+        # Round 7 HIGH: the path Hermes serves. Tests that need an unsafe or
+        # missing file override JARVISE_HERMES_REVIEW_PROFILE_CONFIG.
+        "JARVISE_HERMES_REVIEW_PROFILE_CONFIG": str(
+            ROOT / "config" / "hermes" / "profiles" / "reviewer" / "config.yaml"
+        ),
     }
     env.update(extra)
     return load_review_settings(env)
@@ -536,6 +541,9 @@ def _arm_adapter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("JARVISE_HERMES_REVIEW_API_KEY", REVIEW_KEY)
     monkeypatch.setenv("JARVISE_HERMES_REVIEW_TICKET_KEY", TICKET_KEY)
     monkeypatch.setenv("HERMES_REVIEWER_ENABLED", "1")
+    monkeypatch.setenv(
+        "JARVISE_HERMES_REVIEW_PROFILE_CONFIG", str(ROOT / "config" / "hermes" / "profiles" / "reviewer" / "config.yaml")
+    )
     monkeypatch.delenv("JARVISE_HERMES_REVIEW_PROFILE", raising=False)
     monkeypatch.delenv("REVIEWER_MODEL", raising=False)
     monkeypatch.delenv("REVIEWER_FALLBACK_MODEL", raising=False)

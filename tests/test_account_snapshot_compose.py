@@ -159,6 +159,17 @@ _REVIEWER_UNCHANGED_MARKERS = (
     "HERMES_REVIEWER_ENABLED",
     "Ingest kill switch.",
 )
+# Round 7: hermes-ingest reads the served reviewer profile. This exact block is
+# removed before the historical hash, so any other change still moves the pin.
+_SERVED_PROFILE_MOUNT = """      # Round 7: the reviewer profile Hermes serves (its HERMES_HOME is
+      # ./data/hermes/gateway), this one file only, never the profile .env.
+      - type: bind
+        source: ./data/hermes/gateway/profiles/reviewer/config.yaml
+        target: /served/hermes-reviewer/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+"""
 # Re-pinned for feat/kill-switch-confirm: web gains JARVISE_KILL_CONFIRM_TTL_SEC and
 # JARVISE_KILL_CONFIRM_WORD (empty = code default).
 _WEB_WORKER_ENV_SHA = "9979c754ef2cfe6c7e02936662442eb68e00c92647450dadb386e50fdee65c49"
@@ -641,6 +652,9 @@ def test_other_services_and_deploy_do_not_select_the_writer() -> None:
     assert "openclaw" not in _UNCHANGED
     assert re.search(r"^  openclaw:\n", text, re.M) is None
     blob = "\n".join(_service_block(text, name) for name in _UNCHANGED)
+    assert blob.count(_SERVED_PROFILE_MOUNT) == 1
+    assert _SERVED_PROFILE_MOUNT in _service_block(text, "hermes-ingest")
+    blob = blob.replace(_SERVED_PROFILE_MOUNT, "")
     historical = _without_username_settings(_without_marked_lines(blob, _REVIEWER_UNCHANGED_MARKERS))
     assert hashlib.sha256(historical.encode()).hexdigest() == _UNCHANGED_SHA
     hermes = _service_block(text, "hermes")

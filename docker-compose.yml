@@ -938,7 +938,7 @@ services:
       - JARVISE_HERMES_REVIEW_API_KEY=${JARVISE_HERMES_REVIEW_API_KEY:-}
       - JARVISE_HERMES_REVIEW_TOKEN=${JARVISE_HERMES_REVIEW_TOKEN:-}
       - JARVISE_HERMES_REVIEW_PROFILE=${JARVISE_HERMES_REVIEW_PROFILE-reviewer}
-      - JARVISE_HERMES_REVIEW_PROFILE_CONFIG=/config/hermes/profiles/reviewer/config.yaml
+      - JARVISE_HERMES_REVIEW_PROFILE_CONFIG=/served/hermes-reviewer/config.yaml
       - JARVISE_HERMES_REVIEW_TICKET_KEY=${JARVISE_HERMES_REVIEW_TICKET_KEY:-}
       # Ingest kill switch. Unset, blank, and 0 stay off. 1 calls Hermes.
       - HERMES_REVIEWER_ENABLED=${HERMES_REVIEWER_ENABLED:-}
@@ -969,6 +969,14 @@ services:
       # for that run (it is the compose value of JARVISE_HERMES_DIGEST_DIR).
       - ./data/hermes/pilot-digests:/data/hermes/pilot-digests
       - ./config/hermes:/config/hermes:ro
+      # Round 7: the reviewer profile Hermes serves (its HERMES_HOME is
+      # ./data/hermes/gateway), this one file only, never the profile .env.
+      - type: bind
+        source: ./data/hermes/gateway/profiles/reviewer/config.yaml
+        target: /served/hermes-reviewer/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
     depends_on:
       hermes:
         condition: service_healthy

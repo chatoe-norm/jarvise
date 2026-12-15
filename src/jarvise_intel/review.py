@@ -15,8 +15,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from jarvise_intel.gateway import (
     TERMINAL_FAIL,
     TERMINAL_OK,
@@ -25,7 +23,7 @@ from jarvise_intel.gateway import (
     RunResult,
     run_research,
 )
-from jarvise_intel.hermes_profile import load_profile_config, profile_problems
+from jarvise_intel.hermes_profile import served_profile_problems
 from jarvise_intel.receipt import issue_receipt
 from jarvise_intel.review_admission import release_review, try_acquire_review
 from jarvise_intel.review_settings import ReviewSettings
@@ -55,14 +53,8 @@ _SESSION_COST_KEYS = ("actual_cost_usd", "estimated_cost_usd")
 
 
 def _profile_safe(path: str) -> bool:
-    """F2: the served reviewer profile passes profile_problems (caps, retries, aux lanes)."""
-    if not path:
-        return False
-    try:
-        config = load_profile_config(Path(path))
-    except (OSError, ValueError, yaml.YAMLError):
-        return False
-    return isinstance(config, dict) and profile_problems(config) == []
+    """F2 / round 7 HIGH: the profile Hermes serves is the probed one (hash, caps, aux lanes)."""
+    return bool(path) and served_profile_problems(Path(path)) == []
 
 
 def cannot_assess(error: str, run_id: str | None = None) -> dict[str, Any]:
