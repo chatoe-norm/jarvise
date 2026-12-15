@@ -34,6 +34,7 @@ from jarvise_review.spend import (
     deliver_alert,
     exposure_usd,
     month_key,
+    reported_cost_usd,
     reservation_allowed,
     run_token_cap,
     settle_cost,
@@ -136,17 +137,24 @@ def _reconcile_late(
     body: Mapping[str, Any],
     primary: str,
     settings: TraderSettings,
+    status_code: int,
 ) -> tuple[dict[str, Any], str | None] | None:
     """Item 2: book a late signed result for a provisionally closed attempt.
 
     Only the attempt that was open when the claim closed (a close does not
     change retry_count), and only once. The cost never goes down: the
     provisional amount is the floor. None when nothing applies.
+
+    Round 6: only a signed 200 that carries usage (tokens or a dollar cost)
+    may use the one-time reconcile, so a 5xx or empty receipt cannot burn it
+    before the real 200 arrives. The alert covers the token-only breach too.
     """
     delivery = row["delivery"]
     if not isinstance(delivery, str) or not delivery.startswith(_PROVISIONAL):
         return None
     if body.get("attempt") != _row_attempt(row):
+        return None
+    if status_code != 200 or (run_tokens(body.get("usage")) <= 0 and reported_cost_usd(body) is None):
         return None
     try:
         booked = int(delivery[len(_PROVISIONAL) :]) / 1_000_000
@@ -171,7 +179,7 @@ def _reconcile_late(
         "retry_with": None,
         "cost_usd": round(float(row["cost_usd"]) + extra, 6),
     }
-    return result, (_overrun_text(cost, booked) if cost_overrun(cost, booked) else None)
+    return result, _breach_text(body, cost, booked)
 
 
 def release_expired(conn: sqlite3.Connection, now_ms: int, ttl_ms: int, settings: TraderSettings) -> None:
@@ -581,6 +589,7 @@ def release_unstarted(
     *,
     now_ms: int,
     settings: TraderSettings,
+    send: Send = send_owner_message,
 ) -> dict[str, Any]:
     """Called when /review did not return 200. Refund only a definitive not-started.
 
@@ -606,6 +615,8 @@ def release_unstarted(
     attempt = receipt["attempt"] if receipt is not None else body.get("attempt")
     if attempt not in _ATTEMPTS:
         return _rejected("unknown_attempt")
+    late: tuple[dict[str, Any], str | None] | None = None
+    late_result: dict[str, Any] | None = None
     with transaction(conn):
         row = conn.execute(
             "SELECT * FROM hermes_review WHERE signal_id = ?",
@@ -614,12 +625,32 @@ def release_unstarted(
         if row is None or str(row["claim_id"]) != claim_id:
             return _rejected("unknown_claim")
         if str(row["status"]) != "claimed":
-            late = None
             if receipt is not None:
                 primary = review_text(settings, "REVIEWER_MODEL")
-                late = _reconcile_late(conn, row, _receipt_body(receipt), primary, settings)
-            if late is not None:
-                return {**late[0], "released": False}
+                late = _reconcile_late(
+                    conn, row, _receipt_body(receipt), primary, settings, int(receipt["status_code"])
+                )
+            if late is None:
+                return {
+                    "ok": True,
+                    "duplicate": True,
+                    "sent": False,
+                    "retry_with": None,
+                    "released": False,
+                }
+            late_result = {**late[0], "released": False}
+    if late_result is not None:
+        # LOW 7: the release path sends the breach alert too.
+        if late is not None and late[1] is not None:
+            overrun_error = _send_overrun(conn, signal_id, late[1], send)
+            if overrun_error is not None:
+                late_result["overrun_error"] = overrun_error
+        return late_result
+    with transaction(conn):
+        row = conn.execute("SELECT * FROM hermes_review WHERE signal_id = ?", (signal_id,)).fetchone()
+        if row is None or str(row["claim_id"]) != claim_id:
+            return _rejected("unknown_claim")
+        if str(row["status"]) != "claimed":
             return {
                 "ok": True,
                 "duplicate": True,
@@ -754,7 +785,7 @@ def finish_review(
             }
             overrun_text = _breach_text(body, cost, reserved)
         elif str(row["status"]) != "claimed" and (
-            late := _reconcile_late(conn, row, body, primary, settings)
+            late := _reconcile_late(conn, row, body, primary, settings, 200)
         ):
             result, overrun_text = late
         elif str(row["status"]) != "claimed":

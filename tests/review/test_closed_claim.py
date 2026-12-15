@@ -142,3 +142,56 @@ def test_item2_signed_result_close_is_not_reconciled_again(db: Any) -> None:
     assert result["duplicate"] is True
     assert result.get("reconciled") is not True
     assert _row(db)["cost_usd"] == booked
+
+
+def _release_with(prepared: dict[str, Any], status: int, reply: dict[str, Any]) -> dict[str, Any]:
+    from tests.review.support import _receipt_for
+
+    receipt = _receipt_for("p1", prepared["claim_id"], "primary", status, reply)
+    return {"signal_id": "p1", "claim_id": prepared["claim_id"], "attempt": "primary", "receipt": receipt}
+
+
+USAGE = {"input_tokens": 1000, "output_tokens": 1000}
+
+
+def test_r6_a_non_200_receipt_does_not_burn_the_late_reconcile(db: Any) -> None:
+    sink = Sink()
+    prepared = _claim(db, sink)
+    release_expired(db, NOW_MS + TTL_MS, TTL_MS, enabled_settings())
+    five = _release_with(prepared, 500, {"error": "provider_error", "cost_usd": 3.0, "usage": USAGE})
+    result = release_unstarted(db, five, now_ms=NOW_MS + TTL_MS + 1, settings=enabled_settings(), send=sink)
+    assert result.get("reconciled") is not True
+    assert str(_row(db)["delivery"]).startswith("provisional:")
+    assert _row(db)["cost_usd"] == 1.0
+    # A signed 200 with no usage cannot burn it either.
+    empty = _release_with(prepared, 200, {"error": "unknown_run", "usage": {}})
+    release_unstarted(db, empty, now_ms=NOW_MS + TTL_MS + 2, settings=enabled_settings(), send=sink)
+    assert str(_row(db)["delivery"]).startswith("provisional:")
+    # The real 200 still books.
+    late = _finish(db, prepared, sink, NOW_MS + TTL_MS + 3, 1.75)
+    assert late["reconciled"] is True
+    assert _row(db)["cost_usd"] == 1.75
+
+
+def test_r6_low7_release_path_late_reconcile_sends_the_overrun(db: Any) -> None:
+    sink = Sink()
+    prepared = _claim(db, sink)
+    release_expired(db, NOW_MS + TTL_MS, TTL_MS, enabled_settings())
+    real = _release_with(prepared, 200, {"error": None, "cost_usd": 1.75, "usage": USAGE, "terminal": True})
+    result = release_unstarted(db, real, now_ms=NOW_MS + TTL_MS + 1, settings=enabled_settings(), send=sink)
+    assert result["reconciled"] is True
+    assert _row(db)["cost_usd"] == 1.75
+    assert sum(text.startswith("LLM cost overrun") for text in sink.texts) == 1
+
+
+def test_r6_low7_token_only_breach_after_cleanup_alerts(db: Any) -> None:
+    sink = Sink()
+    prepared = _claim(db, sink)
+    release_expired(db, NOW_MS + TTL_MS, TTL_MS, enabled_settings())
+    body = signed(
+        finish_body(prepared, prepared["bundle"], error="cost_cap", cost_usd=0.3, extra={"usage": USAGE})
+    )
+    result = finish_review(db, body, now_ms=NOW_MS + TTL_MS + 5, settings=enabled_settings(), send=sink)
+    assert result["reconciled"] is True
+    assert _row(db)["cost_usd"] == 1.0
+    assert sum(text.startswith("LLM token cap hit") for text in sink.texts) == 1
