@@ -183,7 +183,7 @@ while IFS= read -r _svc || [[ -n "$_svc" ]]; do
   [[ -n "$_svc" ]] && hermes_build+=("$_svc")
 done < "$run_dir/build"
 
-build_out="$(python3 "$deploy/compose_guard.py" build-services --config-file "$config" "${paper_services[@]}" "${hermes_build[@]}")" \
+build_out="$(python3 "$deploy/compose_guard.py" build-services --config-file "$config" ${paper_services[@]+"${paper_services[@]}"} ${hermes_build[@]+"${hermes_build[@]}"})" \
   || die "could not list the services to build"
 build=()
 while IFS= read -r _svc; do
@@ -194,7 +194,7 @@ if (( ${#build[@]} > 0 )); then
   # The build's timeout never passes the one deadline (budgets under ~15 min).
   build_t="$(python3 "$deploy/deploy_containers.py" left --deadline "$deadline" --cap "$build_s")" \
     || die "no time left before the deploy deadline for the build"
-  step timeout "$build_t" "${COMPOSE[@]}" build "${build[@]}" || fail "docker compose build failed or took longer than ${build_t}s"
+  step timeout --kill-after=10 "$build_t" "${COMPOSE[@]}" build "${build[@]}" || fail "docker compose build failed or took longer than ${build_t}s"
 fi
 
 if [[ "$mode" == full ]]; then
