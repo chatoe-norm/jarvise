@@ -54,6 +54,7 @@ a {
   max-width: 640px;
   margin: 0 auto;
   padding: 16px;
+  padding-top: calc(16px + env(safe-area-inset-top));
   padding-bottom: calc(24px + env(safe-area-inset-bottom));
 }
 
@@ -242,7 +243,7 @@ button.primary:hover {
 
 button.primary:active {
   background: var(--accent-pressed);
-  color: var(--text);
+  color: var(--on-accent);
 }
 
 button.ghost {
