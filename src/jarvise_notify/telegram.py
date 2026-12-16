@@ -14,6 +14,28 @@ logger = logging.getLogger(__name__)
 
 TELEGRAM_API = "https://api.telegram.org"
 DIGEST_CAP = 20
+_SEND_FAIL_DESC_MAX = 200
+
+
+def _log_send_http_failure(resp: httpx.Response) -> None:
+    """Log a non-200 sendMessage result. Never logs URL, token, chat_id, or raw body."""
+    try:
+        payload = resp.json()
+    except Exception:  # noqa: BLE001
+        logger.warning("telegram send failed: status=%s", resp.status_code)
+        return
+    if not isinstance(payload, dict):
+        logger.warning("telegram send failed: status=%s", resp.status_code)
+        return
+    description = payload.get("description")
+    if description is not None:
+        description = str(description)[:_SEND_FAIL_DESC_MAX]
+    logger.warning(
+        "telegram send failed: status=%s error_code=%s description=%s",
+        resp.status_code,
+        payload.get("error_code"),
+        description,
+    )
 
 
 def notify_configured() -> bool:
@@ -50,7 +72,7 @@ def send_message(
     try:
         resp = http.post(url, json=body)
         if resp.status_code != 200:
-            logger.warning("telegram send failed: status=%s", resp.status_code)
+            _log_send_http_failure(resp)
             return None
         data = resp.json()
         if not data.get("ok"):
