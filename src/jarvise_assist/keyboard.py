@@ -7,6 +7,7 @@ from decimal import Decimal
 from typing import Any
 
 from jarvise_assist.quick_tags import MSG_QUICK_OPEN
+from jarvise_review.tap import REVIEW_TAP_PREFIX
 
 BTN_POSITIONS = "📋 ไม้ที่ถืออยู่"
 BTN_ANYTHING = "🔎 coin trend"
@@ -69,11 +70,11 @@ def explore_remove_keyboard(symbols: list[str]) -> dict[str, Any]:
 
 
 def skip_inline_keyboard(signal_id: str, *, entry: bool = False, quick_block: bool = False) -> dict[str, Any]:
-    # callback_data is the assist_signal.id (Telegram limit 64 bytes; our ids fit).
-    row: list[dict[str, str]] = [{"text": "⏭ ข้าม", "callback_data": signal_id}]
+    row = [{"text": "🔍 รีวิว", "callback_data": f"{REVIEW_TAP_PREFIX}{signal_id}"}]
     if entry:
         label = MSG_QUICK_OPEN if quick_block else "เข้าไม้"
-        row.insert(0, {"text": label, "callback_data": f"ec:{signal_id}"})
+        row.append({"text": label, "callback_data": f"ec:{signal_id}"})
+    row.append({"text": "⏭ ข้าม", "callback_data": signal_id})
     return {"inline_keyboard": [row]}
 
 

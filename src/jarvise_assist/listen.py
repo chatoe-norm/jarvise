@@ -77,6 +77,7 @@ from jarvise_notify.telegram import (
     notify_configured,
     send_message,
 )
+from jarvise_review.tap import REVIEW_TAP_PREFIX, review_signal_now
 
 logger = logging.getLogger(__name__)
 
@@ -247,6 +248,16 @@ def _process_update(
             )
             answer_fn(cq_id, text=result.get("toast"))
             return result
+        if data.startswith(REVIEW_TAP_PREFIX):
+            signal_id = data.removeprefix(REVIEW_TAP_PREFIX)
+            answer_fn(cq_id, text="กำลังตรวจ…")
+            try:
+                review_text = review_signal_now(conn, signal_id, now_ms=ts)
+            except Exception:
+                logger.exception("assist signal review failed")
+                review_text = "รีวิวไม่สำเร็จ ลองใหม่อีกครั้ง"
+            send_fn(review_text)
+            return {"ok": True, "review_tap": signal_id}
         if data.startswith(("xc:", "ec:", "ey:", "en:", "ms:", "mn:", "xx:", "xr:")):
 
             def _answer(text: str | None = None) -> None:
