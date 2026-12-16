@@ -14,7 +14,13 @@ from tests.test_assist import FakeFutures, _ms_bangkok, _seed_analysis
 
 from jarvise_assist import listen as listen_mod
 from jarvise_assist.futures import FuturesPosition
-from jarvise_assist.keyboard import BTN_ANYTHING, BTN_POSITIONS, BTN_TOGGLE, risk_button_label
+from jarvise_assist.keyboard import (
+    BTN_ANYTHING,
+    BTN_POSITIONS,
+    BTN_TOGGLE,
+    risk_button_label,
+    skip_inline_keyboard,
+)
 from jarvise_assist.listen import poll_once, process_update, start_listener_thread
 from jarvise_assist.menu import (
     _signed_r_one,
@@ -1545,6 +1551,59 @@ def _callback(data: str, *, chat: int = 42, mid: int = 7) -> dict[str, Any]:
             "message": {"message_id": mid, "chat": {"id": chat}, "text": "advice body"},
         },
     }
+
+
+def test_card_keyboard_has_review_button_first() -> None:
+    review = {"text": "🔍 รีวิว", "callback_data": "rv:as_x"}
+    assert skip_inline_keyboard("as_x")["inline_keyboard"][0][0] == review
+    row = skip_inline_keyboard("as_x", entry=True)["inline_keyboard"][0]
+    assert row == [
+        review,
+        {"text": "เข้าไม้", "callback_data": "ec:as_x"},
+        {"text": "⏭ ข้าม", "callback_data": "as_x"},
+    ]
+
+
+def test_review_tap_sends_review_and_does_not_skip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.review.support import insert_signal as seed_signal
+
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    review = Mock(return_value="R")
+    monkeypatch.setattr(listen_mod, "review_signal_now", review)
+    conn = open_db(tmp_path / "review.db")
+    seed_signal(conn, "as_x", sent_at_ms=100)
+    send, answer = Mock(), Mock()
+    result = process_update(conn, _callback("rv:as_x"), send=send, answer=answer, now_ms_value=123)
+    assert result == {"ok": True, "review_tap": "as_x"}
+    answer.assert_called_once_with("cq1", text="กำลังตรวจ…")
+    review.assert_called_once_with(conn, "as_x", now_ms=123)
+    send.assert_called_once_with("R")
+    assert get_signal(conn, "as_x")["status"] == "sent"
+    conn.close()
+
+
+def test_review_tap_error_reports_and_keeps_listener(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setattr(listen_mod, "review_signal_now", Mock(side_effect=RuntimeError))
+    conn = open_db(tmp_path / "review.db")
+    send, answer = Mock(), Mock()
+    process_update(conn, _callback("rv:as_x"), send=send, answer=answer)
+    answer.assert_called_once_with("cq1", text="กำลังตรวจ…")
+    send.assert_called_once_with("รีวิวไม่สำเร็จ ลองใหม่อีกครั้ง")
+    conn.close()
+
+
+def test_review_tap_from_foreign_chat_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    review = Mock()
+    monkeypatch.setattr(listen_mod, "review_signal_now", review)
+    conn = open_db(tmp_path / "review.db")
+    send = Mock()
+    result = process_update(conn, _callback("rv:as_x", chat=999), send=send)
+    assert result == {"ignored": "foreign_chat"}
+    send.assert_not_called()
+    review.assert_not_called()
+    conn.close()
 
 
 @pytest.mark.parametrize("prefix", _EXEC_PREFIXES)

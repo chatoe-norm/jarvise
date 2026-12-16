@@ -339,14 +339,15 @@ def _klines(
 
 def card_from_signal(
     conn: sqlite3.Connection,
-    row: sqlite3.Row,
+    row: Mapping[str, Any],
     settings: TraderSettings,
     *,
     now_ms: int,
+    as_of_ms: int | None = None,
 ) -> dict[str, Any]:
-    """Closed bars at the card's sent time, plus a read-only account snapshot."""
+    """Closed bars through the requested time (default: send time) and a read-only snapshot."""
     symbol = str(row["symbol"])
-    as_of = int(row["sent_at_ms"])
+    as_of = int(row["sent_at_ms"]) if as_of_ms is None else as_of_ms
     limit_4h = review_int(settings, "REVIEWER_HISTORY_BARS_4H")
     limit_1h = review_int(settings, "REVIEWER_HISTORY_BARS_1H")
     klines: dict[str, list[list[float]]] = {
@@ -522,7 +523,7 @@ def prepare_review(
             if cards is not None and signal_id in cards:
                 card: Mapping[str, Any] = cards[signal_id]
             else:
-                card = card_from_signal(conn, row, settings, now_ms=now_ms)
+                card = card_from_signal(conn, dict(row), settings, now_ms=now_ms)
             bundle = _store_bundle(conn, signal_id, card, settings)
         except Exception:
             with transaction(conn):

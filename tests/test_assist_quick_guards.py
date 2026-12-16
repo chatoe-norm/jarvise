@@ -267,10 +267,14 @@ def _watch_fake(*, day: bool = True) -> FakeFutures:
 
 def test_p_keyboard_literals() -> None:
     sid = "asig_deadbeefdeadbeef"
-    assert skip_inline_keyboard(sid) == {"inline_keyboard": [[{"text": "⏭ ข้าม", "callback_data": sid}]]}
+    review = {"text": "🔍 รีวิว", "callback_data": f"rv:{sid}"}
+    assert skip_inline_keyboard(sid) == {
+        "inline_keyboard": [[review, {"text": "⏭ ข้าม", "callback_data": sid}]]
+    }
     assert skip_inline_keyboard(sid, entry=True) == {
         "inline_keyboard": [
             [
+                review,
                 {"text": "เข้าไม้", "callback_data": f"ec:{sid}"},
                 {"text": "⏭ ข้าม", "callback_data": sid},
             ]
@@ -921,6 +925,7 @@ def test_n_signals_sends_with_quick_block_button(
     assert sent[0]["reply_markup"] == {
         "inline_keyboard": [
             [
+                {"text": "🔍 รีวิว", "callback_data": f"rv:{sid}"},
                 {"text": MSG_QUICK_OPEN_EXPECTED, "callback_data": f"ec:{sid}"},
                 {"text": "⏭ ข้าม", "callback_data": sid},
             ]
@@ -958,7 +963,11 @@ def test_n_signals_execute_off_skip_only(tmp_path: Path, monkeypatch: pytest.Mon
     sent, send = _send_capture()
     r = run_assist_signals(conn, futures=fake, now_ms_value=now, send=send)
     sid = next(c["id"] for c in r["created"] if c["symbol"] == "BTCUSDT")
-    assert sent[0]["reply_markup"] == {"inline_keyboard": [[{"text": "⏭ ข้าม", "callback_data": sid}]]}
+    assert sent[0]["reply_markup"] == {
+        "inline_keyboard": [
+            [{"text": "🔍 รีวิว", "callback_data": f"rv:{sid}"}, {"text": "⏭ ข้าม", "callback_data": sid}]
+        ]
+    }
     conn.close()
 
 
@@ -988,8 +997,8 @@ def test_n_morning_sends_held_with_quick_then_normal(tmp_path: Path, monkeypatch
     sent, send = _send_capture()
     r = run_assist_morning(conn, futures=fake, now_ms_value=morning, send=send)
     assert sid in r["sent"]
-    assert sent[0]["reply_markup"]["inline_keyboard"][0][0]["text"] == MSG_QUICK_OPEN_EXPECTED
-    assert sent[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == f"ec:{sid}"
+    assert sent[0]["reply_markup"]["inline_keyboard"][0][1]["text"] == MSG_QUICK_OPEN_EXPECTED
+    assert sent[0]["reply_markup"]["inline_keyboard"][0][1]["callback_data"] == f"ec:{sid}"
 
     # Close quick + flat → morning sends the normal entry button on a fresh hold.
     conn.execute("UPDATE assist_quick_trade SET status='closed', closed_at_ms=?", (morning,))
@@ -1025,7 +1034,7 @@ def test_n_morning_sends_held_with_quick_then_normal(tmp_path: Path, monkeypatch
     sent2, send2 = _send_capture()
     run_assist_morning(conn, futures=fake_flat, now_ms_value=morn2, send=send2)
     assert sent2
-    assert sent2[0]["reply_markup"]["inline_keyboard"][0][0]["text"] == "เข้าไม้"
+    assert sent2[0]["reply_markup"]["inline_keyboard"][0][1]["text"] == "เข้าไม้"
     conn.close()
 
 
