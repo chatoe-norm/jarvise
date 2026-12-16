@@ -23,6 +23,7 @@ B7 mocked Hermes says pass while bundle rules say reject -> cannot_assess + flag
 B8 bundle deterministic: same signal_id + frozen inputs -> identical bundle (run twice, compare).
 B9 settings: change adx_min via settings -> verdict changes (no hardcoded numbers).
 B10 defaults: atr_period 14, range_source swing_4h, majors mutex unreadable -> cannot_assess.
+Majors mutex reads a complete, fresh snapshot even when its risk is unknown (pending entries without a stop); unreadable, stale or incomplete stays cannot_assess. Owner decision 2026-12-16.
 B11 ADX rising: delta3 = +0.1 -> reject (flat); delta3 = +1.0 -> rising. Requires adx_rising_min_delta = 1.0 setting (Trader, 2026-12-14). Mutation: set min_delta 0 -> B11 red.
 B12 verdict numbers include adx_delta3 and range_pos (spec rev 2).
 B13 mid-range boundary (inclusive both edges = fail). Use the ONE unit pinned in final spec: fraction probes 0.3299 / 0.33 / 0.67 / 0.6701 (or percent 32.99 / 33.0 / 67.0 / 67.01). Spec, code, gate.py and verdict range_pos must use the same unit; R4 (0.333) is inside -> reject.
