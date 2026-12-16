@@ -365,7 +365,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", default="")
     parser.add_argument("--root", default=RUN_ROOT)
     parser.add_argument("--clear-stale", action="store_true")
-    args = parser.parse_args(argv)
+    # parse_intermixed_args: on Python 3.12.x parse_args drops positionals that follow
+    # an option placed between the subcommand and the service list.
+    args = parser.parse_intermixed_args(argv)
 
     def config() -> dict:
         return load_frozen(args.config_file) if args.config_file else live_config()
