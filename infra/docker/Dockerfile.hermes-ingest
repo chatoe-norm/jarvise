@@ -17,6 +17,11 @@ RUN groupadd -g "${JARVISE_GID}" jarvise \
 
 COPY src/jarvise_intel /app/src/jarvise_intel
 
+# PyYAML (jarvise_intel.hermes_profile imports yaml), pinned with hashes.
+COPY requirements/hermes-ingest.lock /tmp/hermes-ingest.lock
+RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /tmp/hermes-ingest.lock \
+    && rm /tmp/hermes-ingest.lock
+
 USER jarvise
 EXPOSE 8092
 CMD ["python", "-m", "jarvise_intel", "ingest"]
