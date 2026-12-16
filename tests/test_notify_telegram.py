@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from unittest.mock import MagicMock
 
 import httpx
@@ -16,6 +17,7 @@ from jarvise_notify.telegram import (
     notify_ingest_health,
     notify_pending_digest,
     notify_pending_enqueue,
+    send_message,
     send_telegram_message,
 )
 
@@ -40,6 +42,30 @@ def test_send_telegram_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
     url = client.post.call_args.args[0]
     assert "/bottok/sendMessage" in url
     assert "api.telegram.org" in url
+
+
+def test_send_message_403_logs_description_without_secrets(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake_token = "123456:FAKE-TOKEN-VALUE"
+    fake_chat_id = "999001"
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", fake_token)
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", fake_chat_id)
+    mock_resp = MagicMock()
+    mock_resp.status_code = 403
+    mock_resp.json.return_value = {
+        "ok": False,
+        "error_code": 403,
+        "description": "Forbidden: bot was blocked by the user",
+    }
+    client = MagicMock(spec=httpx.Client)
+    client.post.return_value = mock_resp
+    with caplog.at_level(logging.WARNING, logger="jarvise_notify.telegram"):
+        assert send_message("hello", client=client) is None
+    assert "Forbidden: bot was blocked by the user" in caplog.text
+    assert fake_token not in caplog.text
+    assert fake_chat_id not in caplog.text
+    assert "api.telegram.org" not in caplog.text
 
 
 def test_notify_enqueue_formats(monkeypatch: pytest.MonkeyPatch) -> None:
