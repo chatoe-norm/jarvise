@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -293,6 +294,15 @@ def _process_update(
             delete=delete_fn,
         )
     text = str(message.get("text") or "")
+    menu_command = re.fullmatch(r"/(menu|start)(?:@[A-Za-z0-9_]+)?", text)
+    if menu_command is not None:
+        markup = reply_keyboard_for(ensure_settings(conn))
+        if send_fn("เมนูผู้ช่วยพร้อมใช้", reply_markup=markup) is not None:
+            logger.info(
+                "assist reply keyboard resent command=/%s rows=%d", menu_command[1], len(markup["keyboard"])
+            )
+        return {"handled": True, "kind": "menu_refresh"}
+
     reply = message.get("reply_to_message")
     if isinstance(reply, dict) and reply.get("message_id") is not None:
         noted = store_journal_note(
