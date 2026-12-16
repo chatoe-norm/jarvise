@@ -6,6 +6,7 @@ from datetime import timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from tests.assist_helpers import assist_toggle_confirm
@@ -66,6 +67,67 @@ def _send_capture() -> tuple[list[dict[str, Any]], Any]:
         return mid
 
     return sent, send
+
+
+@pytest.mark.parametrize("command", ["/menu", "/menu@JarviseBot", "/start", "/start@JarviseBot"])
+def test_owner_menu_command_resends_keyboard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, command: str
+) -> None:
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "111")
+    conn = open_db(tmp_path / "listen.db")
+    write_telegram_state(conn, last_update_id=5, keyboard_sent=True)
+    write_settings(conn, enabled=False, risk_pct=1.75, awaiting_risk="number", awaiting_explore=True)
+    settings = ensure_settings(conn)
+    telegram_state = get_telegram_state(conn)
+    sent, send = _send_capture()
+
+    with caplog.at_level("INFO", logger=listen_mod.__name__):
+        result = process_update(conn, {"message": {"chat": {"id": 111}, "text": command}}, send=send)
+
+    assert result["kind"] == "menu_refresh"
+    assert len(sent) == 1
+    assert sent[0]["text"] == "เมนูผู้ช่วยพร้อมใช้"
+    markup = sent[0]["reply_markup"]
+    assert markup["is_persistent"] is True
+    assert len(markup["keyboard"]) == 3
+    assert markup["keyboard"][1][1]["text"] == risk_button_label(1.75)
+    assert ensure_settings(conn) == settings
+    assert get_telegram_state(conn) == telegram_state
+    assert f"assist reply keyboard resent command={command.split('@')[0]} rows=3" in caplog.messages
+    conn.close()
+
+
+@pytest.mark.parametrize("command", ["/start abcdefghijklmnopqrst", "/start@JarviseBot abcdefghijklmnopqrst"])
+def test_partner_start_payload_keeps_invite_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "111")
+    conn = open_db(tmp_path / "listen.db")
+    send = Mock(return_value=1)
+
+    owner = {"message": {"chat": {"id": 111}, "text": command}}
+    assert process_update(conn, owner, send=send, futures=FakeFutures()) == {"handled": False}
+    send.assert_not_called()
+
+    partner = {"message": {"chat": {"id": 999, "type": "private"}, "from": {"id": 999}, "text": command}}
+    assert process_update(conn, partner, send=send) == {"ok": False, "reason": "invite_invalid"}
+    send.assert_called_once()
+    assert send.call_args.kwargs == {"chat_id": "999", "protect_content": True}
+    conn.close()
+
+
+@pytest.mark.parametrize("command", ["/menu", "/start", "/menu@JarviseBot", "/start@JarviseBot"])
+def test_menu_command_from_non_owner_chat_does_not_send_keyboard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "111")
+    conn = open_db(tmp_path / "listen.db")
+    send = Mock()
+    update = {"message": {"chat": {"id": 999, "type": "private"}, "from": {"id": 999}, "text": command}}
+
+    assert process_update(conn, update, send=send) == {"ignored": "foreign_chat"}
+    send.assert_not_called()
+    conn.close()
 
 
 def test_other_chat_ignored_and_offset_persists(tmp_path: Path, monkeypatch: Any) -> None:
