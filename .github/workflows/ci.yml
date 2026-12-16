@@ -97,5 +97,7 @@ jobs:
         run: docker build -f infra/docker/Dockerfile.web -t jarvise-web:ci .
       - name: Build hermes-ingest image
         run: docker build -f infra/docker/Dockerfile.hermes-ingest -t jarvise-hermes-ingest:ci .
+      - name: Import check in the hermes-ingest image
+        run: docker run --rm jarvise-hermes-ingest:ci python -c "import jarvise_intel.hermes_profile, jarvise_intel.review_selfcheck"
       - name: Build hermes-egress image
         run: docker build -f infra/docker/Dockerfile.hermes-egress -t jarvise-hermes-egress:ci .
