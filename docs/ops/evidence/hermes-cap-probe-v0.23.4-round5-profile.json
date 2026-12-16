@@ -1,0 +1,1029 @@
+{
+  "hermes_commit": "8fc0374447313e276f6b9a2764bfc750190c966a",
+  "note": "Round-5 reviewer profile (git show b6bd554:config/hermes/profiles/reviewer/config.yaml), same probe. Kept as evidence of the calls the round-6 profile removes; EXPECTED did not apply.",
+  "openai_sdk": [
+    "3.69.0"
+  ],
+  "python": [
+    "3.12.16"
+  ],
+  "results": [
+    {
+      "all_capped": false,
+      "cap": 16384,
+      "model_calls": 2,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol"
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models"
+        },
+        {
+          "body": {
+            "max_tokens": 512,
+            "model": "openai/gpt-6.2-sol",
+            "reasoning": {
+              "enabled": false
+            },
+            "response_format": {
+              "json_schema": {
+                "name": "session_title",
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "title": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "title"
+                  ],
+                  "type": "object"
+                },
+                "strict": true
+              },
+              "type": "json_schema"
+            },
+            "session_id": "gwk_01341d294da9061bc650ee16"
+          },
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions"
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_01341d294da9061bc650ee16",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions"
+        }
+      ],
+      "scenario": "stop",
+      "status": "completed"
+    },
+    {
+      "all_capped": false,
+      "cap": 16384,
+      "model_calls": 3,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol"
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models"
+        },
+        {
+          "body": {
+            "max_tokens": 512,
+            "model": "openai/gpt-6.2-sol",
+            "reasoning": {
+              "enabled": false
+            },
+            "response_format": {
+              "json_schema": {
+                "name": "session_title",
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "title": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "title"
+                  ],
+                  "type": "object"
+                },
+                "strict": true
+              },
+              "type": "json_schema"
+            },
+            "session_id": "gwk_fc1fff82295e40098331ac31"
+          },
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions"
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_fc1fff82295e40098331ac31",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions"
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_fc1fff82295e40098331ac31"
+          },
+          "messages": 4,
+          "method": "POST",
+          "path": "/v1/chat/completions"
+        }
+      ],
+      "scenario": "length",
+      "status": "failed"
+    },
+    {
+      "all_capped": false,
+      "cap": 16384,
+      "model_calls": 3,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol"
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol"
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models"
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_89c6398f8e6044bc2a22dd59",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions"
+        },
+        {
+          "body": {
+            "max_tokens": 512,
+            "model": "openai/gpt-6.2-sol",
+            "reasoning": {
+              "enabled": false
+            },
+            "response_format": {
+              "json_schema": {
+                "name": "session_title",
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "title": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "title"
+                  ],
+                  "type": "object"
+                },
+                "strict": true
+              },
+              "type": "json_schema"
+            },
+            "session_id": "gwk_89c6398f8e6044bc2a22dd59"
+          },
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions"
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_89c6398f8e6044bc2a22dd59"
+          },
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions"
+        }
+      ],
+      "scenario": "error5xx",
+      "status": "completed"
+    },
+    {
+      "all_capped": false,
+      "cap": 16384,
+      "model_calls": 3,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol"
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models"
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_1cc5434fd7352ecf3552bfd0",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions"
+        },
+        {
+          "body": {
+            "max_tokens": 512,
+            "model": "openai/gpt-6.2-sol",
+            "reasoning": {
+              "enabled": false
+            },
+            "response_format": {
+              "json_schema": {
+                "name": "session_title",
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "title": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "title"
+                  ],
+                  "type": "object"
+                },
+                "strict": true
+              },
+              "type": "json_schema"
+            },
+            "session_id": "gwk_1cc5434fd7352ecf3552bfd0"
+          },
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions"
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_1cc5434fd7352ecf3552bfd0"
+          },
+          "messages": 4,
+          "method": "POST",
+          "path": "/v1/chat/completions"
+        }
+      ],
+      "scenario": "drop",
+      "status": "failed"
+    },
+    {
+      "all_capped": false,
+      "cap": 16384,
+      "max_message_bytes": 3105,
+      "model_calls": 26,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol"
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models"
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 512,
+            "model": "openai/gpt-6.2-sol",
+            "reasoning": {
+              "enabled": false
+            },
+            "response_format": {
+              "json_schema": {
+                "name": "session_title",
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "title": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "title"
+                  ],
+                  "type": "object"
+                },
+                "strict": true
+              },
+              "type": "json_schema"
+            },
+            "session_id": "gwk_cf1cbf51824476259a78648f"
+          },
+          "message_bytes": 1057,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f"
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 512,
+            "model": "openai/gpt-6.2-sol",
+            "reasoning": {
+              "enabled": false
+            },
+            "response_format": {
+              "json_schema": {
+                "name": "session_title",
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "title": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "title"
+                  ],
+                  "type": "object"
+                },
+                "strict": true
+              },
+              "type": "json_schema"
+            },
+            "session_id": "gwk_cf1cbf51824476259a78648f"
+          },
+          "message_bytes": 1057,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 512,
+            "model": "openai/gpt-6.2-sol",
+            "reasoning": {
+              "enabled": false
+            },
+            "response_format": {
+              "json_schema": {
+                "name": "session_title",
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "title": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "title"
+                  ],
+                  "type": "object"
+                },
+                "strict": true
+              },
+              "type": "json_schema"
+            },
+            "session_id": "gwk_cf1cbf51824476259a78648f"
+          },
+          "message_bytes": 1057,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f"
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f"
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f"
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f"
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_cf1cbf51824476259a78648f",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3105,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        }
+      ],
+      "scenario": "error5xx_all",
+      "seconds": 306,
+      "status": "failed"
+    },
+    {
+      "all_capped": false,
+      "cap": 16384,
+      "max_message_bytes": 3097,
+      "model_calls": 4,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol"
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models"
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_c3cec9c2b05759194bde8b75",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3097,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 512,
+            "model": "openai/gpt-6.2-sol",
+            "reasoning": {
+              "enabled": false
+            },
+            "response_format": {
+              "json_schema": {
+                "name": "session_title",
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "title": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "title"
+                  ],
+                  "type": "object"
+                },
+                "strict": true
+              },
+              "type": "json_schema"
+            },
+            "session_id": "gwk_c3cec9c2b05759194bde8b75"
+          },
+          "message_bytes": 1057,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_c3cec9c2b05759194bde8b75",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3097,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_c3cec9c2b05759194bde8b75",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3097,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        }
+      ],
+      "scenario": "rate429_all",
+      "seconds": 21,
+      "status": "failed"
+    },
+    {
+      "all_capped": false,
+      "cap": 16384,
+      "max_message_bytes": 3081,
+      "model_calls": 2,
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/api/v1/models"
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models/gpt-6.2-sol"
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models"
+        },
+        {
+          "body": {
+            "max_tokens": 16384,
+            "model": "gpt-6.2-sol",
+            "session_id": "gwk_865354d5a4bde3953d014712",
+            "stream": true,
+            "stream_options": {
+              "include_usage": true
+            }
+          },
+          "message_bytes": 3081,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        },
+        {
+          "body": {
+            "max_tokens": 512,
+            "model": "openai/gpt-6.2-sol",
+            "reasoning": {
+              "enabled": false
+            },
+            "response_format": {
+              "json_schema": {
+                "name": "session_title",
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "title": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "title"
+                  ],
+                  "type": "object"
+                },
+                "strict": true
+              },
+              "type": "json_schema"
+            },
+            "session_id": "gwk_865354d5a4bde3953d014712"
+          },
+          "message_bytes": 1057,
+          "messages": 2,
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "tools": 0
+        }
+      ],
+      "scenario": "empty_all",
+      "seconds": 13,
+      "status": "failed"
+    }
+  ]
+}

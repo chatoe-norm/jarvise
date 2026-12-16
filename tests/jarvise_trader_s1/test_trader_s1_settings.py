@@ -115,8 +115,8 @@ _HAND_DEFAULTS: dict[str, object] = {
     "REVIEW_PROFILE_REASONING_EFFORT": "high",
     "QA_REASONING_EFFORT": "low",
     "REVIEW_REASONING_EFFORT": "high",
-    "LLM_BUDGET_CAP_USD_MO": 80,
-    "LLM_BUDGET_ALERT_USD_MO": 64,
+    "LLM_BUDGET_CAP_USD_MO": 45,
+    "LLM_BUDGET_ALERT_USD_MO": 40,
     "LLM_MAX_USD_PER_DAY": 5.0,
     "LLM_MAX_CALLS_PER_DAY": 100,
     "ENTRY_EXIT_PACKAGE_SOFT_CAP_PER_DAY": 10,
@@ -177,7 +177,7 @@ def test_catalog_default_matches_locked_table(key: str) -> None:
 def test_catalog_matches_locked_key_set_and_plan_order() -> None:
     keys = [spec.key for spec in settings_catalog()]
     assert keys == list(LOCKED_DEFAULTS)
-    assert len(keys) == len(set(keys)) == 512
+    assert len(keys) == len(set(keys)) == 559
     assert "TRADER_ENTRY_ESCALATE_MODEL" not in keys
 
 
@@ -263,7 +263,7 @@ def test_env_names_are_unique_and_do_not_alias_live_readers() -> None:
         else:
             assert spec.env == "HERMES_" + spec.key.upper()
         assert not spec.env.startswith(_FORBIDDEN_ENV_PREFIXES)
-    assert len(ORDERED_PAIRS) == 16
+    assert len(ORDERED_PAIRS) == 17
     assert ("REVIEW_PRECHECK_DRIFT_R", "REVIEW_MAX_MOVE_R") in ORDERED_PAIRS
     assert ("COIN_TREND_ADX_SKIP_BELOW", "COIN_TREND_ADX_TREND_MIN") in ORDERED_PAIRS
 
@@ -303,7 +303,7 @@ def test_defaults_ignore_process_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert none_loaded.LLM_ON is False
     assert none_loaded.HERMES_TRADER_MODE == "off"
     assert isinstance(none_loaded, TraderSettings)
-    assert len(none_loaded) == 512
+    assert len(none_loaded) == 559
     assert list(none_loaded) == [spec.key for spec in settings_catalog()]
     assert none_loaded["LLM_ON"] is False
     assert "LLM_ON" in none_loaded
@@ -655,7 +655,7 @@ def test_load_logs_every_key_and_no_secrets(caplog: pytest.LogCaptureFixture) ->
         if record.name == "jarvise_trader.settings" and record.levelno == logging.INFO
     ]
     logged = [record.getMessage() for record in info]
-    assert len(logged) == 512
+    assert len(logged) == 559
     keys = {line.split(" ", 3)[2].split("=", 1)[1] for line in logged}
     assert keys == {spec.key for spec in settings_catalog()}
     blob = "\n".join(record.getMessage() for record in caplog.records)
@@ -1246,7 +1246,7 @@ def test_morning_batch_clock_stays_local_and_pairs_unchanged() -> None:
 
     assert settings_mod.MORNING_BATCH_CLOCK == "08:20"
     assert "MORNING_BATCH_CLOCK" not in jarvise_trader.__all__
-    assert len(ORDERED_PAIRS) == 16
+    assert len(ORDERED_PAIRS) == 17
     flat = {key for pair in ORDERED_PAIRS for key in pair}
     assert "NIGHT_START" not in flat
     assert "NIGHT_END" not in flat

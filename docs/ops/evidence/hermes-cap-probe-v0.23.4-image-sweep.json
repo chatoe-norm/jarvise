@@ -1,0 +1,1062 @@
+{
+  "actions": [
+    "e500",
+    "drop",
+    "length",
+    "e429",
+    "empty"
+  ],
+  "depth": 3,
+  "target": "image",
+  "image_manifest_sha256": "3bc37fd8546e90fc41fe0d29511b4052840c281617cbcec6093bfe03d86a4ad9",
+  "patched_files_sha256": {
+    "gateway/platforms/api_server_runs.py": "b6f97817640e1058ee6dc0474deea4a073cb7eefe0fd57f437378b939f10f66f",
+    "gateway/run_turn_runner.py": "5b439785aa64aad5993c5dd41670d7b48b43bc353db6cd9fca9c00d3e091939b",
+    "gateway/session_results.py": "1d39bdf69560ab956c0db8d9f8cf34c72c69a5fbbd33cc0350460d5e6cf7a58f"
+  },
+  "openai_sdk": [
+    "2.54.0"
+  ],
+  "python": [
+    "3.14.9"
+  ],
+  "profile": "config/hermes/profiles/reviewer/config.yaml",
+  "profile_sha256": "6fa673a3b52a6b83f7a0687a78441e3b2b15ecaf15240d3b430a1a55bb4abb4d",
+  "max_model_calls_per_run": 3,
+  "all_capped": true,
+  "model_calls_histogram": {
+    "1": 100,
+    "2": 20,
+    "3": 5
+  },
+  "over_bound": [],
+  "pass": true,
+  "runner": "scripts/hermes-reviewer-cap-probe.py --rootfs <image rootfs> --sweep e500,drop,length,e429,empty --depth 3, run as --shard 0/3, 1/3 and 2/3 and merged (one fresh gateway per sequence; every shard non-empty)",
+  "shards": [
+    {
+      "shard": "0/3",
+      "cases": 42,
+      "pass": true
+    },
+    {
+      "shard": "1/3",
+      "cases": 42,
+      "pass": true
+    },
+    {
+      "shard": "2/3",
+      "cases": 41,
+      "pass": true
+    }
+  ],
+  "note": "Round 9: profile max_tokens 11700, 3 calls in the bound. The 5 sequences that start length, empty make 3 calls; none makes 4.",
+  "three_call_sequences": [
+    "length,empty,drop",
+    "length,empty,e429",
+    "length,empty,e500",
+    "length,empty,empty",
+    "length,empty,length"
+  ],
+  "sequences": {
+    "drop,drop,drop": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,drop,e429": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,drop,e500": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,drop,empty": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,drop,length": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,e429,drop": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,e429,e429": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,e429,e500": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,e429,empty": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,e429,length": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,e500,drop": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,e500,e429": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,e500,e500": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,e500,empty": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,e500,length": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,empty,drop": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,empty,e429": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,empty,e500": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,empty,empty": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,empty,length": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,length,drop": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,length,e429": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,length,e500": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,length,empty": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "drop,length,length": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "completed"
+    },
+    "e429,drop,drop": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,drop,e429": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,drop,e500": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,drop,empty": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,drop,length": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,e429,drop": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,e429,e429": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,e429,e500": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,e429,empty": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,e429,length": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,e500,drop": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,e500,e429": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,e500,e500": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,e500,empty": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,e500,length": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,empty,drop": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,empty,e429": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,empty,e500": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,empty,empty": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,empty,length": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,length,drop": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,length,e429": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,length,e500": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,length,empty": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e429,length,length": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,drop,drop": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,drop,e429": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,drop,e500": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,drop,empty": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,drop,length": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,e429,drop": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,e429,e429": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,e429,e500": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,e429,empty": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,e429,length": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,e500,drop": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,e500,e429": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,e500,e500": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,e500,empty": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,e500,length": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,empty,drop": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,empty,e429": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,empty,e500": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,empty,empty": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,empty,length": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,length,drop": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,length,e429": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,length,e500": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,length,empty": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "e500,length,length": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,drop,drop": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,drop,e429": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,drop,e500": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,drop,empty": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,drop,length": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,e429,drop": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,e429,e429": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,e429,e500": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,e429,empty": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,e429,length": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,e500,drop": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,e500,e429": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,e500,e500": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,e500,empty": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,e500,length": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,empty,drop": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,empty,e429": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,empty,e500": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,empty,empty": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,empty,length": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,length,drop": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,length,e429": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,length,e500": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,length,empty": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "empty,length,length": {
+      "capped": true,
+      "max_message_bytes": 2916,
+      "model_calls": 1,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,drop,drop": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,drop,e429": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,drop,e500": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,drop,empty": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,drop,length": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,e429,drop": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,e429,e429": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,e429,e500": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,e429,empty": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,e429,length": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,e500,drop": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,e500,e429": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,e500,e500": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,e500,empty": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,e500,length": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,empty,drop": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 3,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,empty,e429": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 3,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,empty,e500": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 3,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,empty,empty": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 3,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,empty,length": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 3,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,length,drop": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,length,e429": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,length,e500": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,length,empty": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    },
+    "length,length,length": {
+      "capped": true,
+      "max_message_bytes": 3357,
+      "model_calls": 2,
+      "pass": true,
+      "resend_within_envelope": true,
+      "status": "failed"
+    }
+  }
+}

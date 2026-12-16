@@ -366,6 +366,8 @@ def test_jobs_render_skips_hermes_digest_workflows() -> None:
     script = (ROOT / "infra" / "docker" / "render-n8n-jobs-workflows.sh").read_text(encoding="utf-8")
     assert "jarvise-hermes-backfill.json" in script
     assert "jarvise-hermes-ingest.json" in script
+    assert "jarvise-hermes-reviewer.json" in script
+    assert script.index("jarvise-hermes-reviewer.json") < script.index('if "jobs:8090" not in raw')
     assert "jarvise-news-backfill.json" not in script
     assert "docker cp " not in script
     assert "umask 077" in script
@@ -417,6 +419,7 @@ def test_hermes_render_refuses_without_tokens(tmp_path: Path) -> None:
     script = (ROOT / "infra" / "docker" / "render-n8n-hermes-ingest.sh").read_text(encoding="utf-8")
     assert "JARVISE_JOBS_TOKEN" in script
     assert "JARVISE_HERMES_INGEST_TOKEN" in script
+    assert "JARVISE_HERMES_REVIEW_TOKEN" in script
     assert "chmod 700" in script
     assert "0o600" in script
     assert "docker cp " not in script
@@ -432,6 +435,8 @@ def test_hermes_render_refuses_without_tokens(tmp_path: Path) -> None:
     assert 'echo "$JARVISE_JOBS_TOKEN"' not in script
     assert "echo $JARVISE_JOBS_TOKEN" not in script
     assert 'echo "$JARVISE_HERMES_INGEST_TOKEN"' not in script
+    assert 'echo "$JARVISE_HERMES_REVIEW_TOKEN"' not in script
+    assert "echo $JARVISE_HERMES_REVIEW_TOKEN" not in script
     for line in script.splitlines():
         stripped = line.strip()
         if stripped.startswith("#") or stripped.startswith("echo "):
@@ -465,12 +470,17 @@ def test_hermes_render_replaces_placeholders_without_printing(tmp_path: Path) ->
     ingest = "H" * 40
     proc = _run_hermes_render(
         tmp_path,
-        {"JARVISE_JOBS_TOKEN": jobs, "JARVISE_HERMES_INGEST_TOKEN": ingest},
+        {
+            "JARVISE_JOBS_TOKEN": jobs,
+            "JARVISE_HERMES_INGEST_TOKEN": ingest,
+            "JARVISE_HERMES_REVIEW_TOKEN": "R" * 24,
+        },
     )
     assert proc.returncode == 0, proc.stderr
     combined = proc.stdout + proc.stderr
     assert jobs not in combined
     assert ingest not in combined
+    assert "R" * 24 not in combined
     assert "docker cp " not in proc.stdout
     assert "does not activate" in proc.stdout
     assert "trap " in proc.stdout

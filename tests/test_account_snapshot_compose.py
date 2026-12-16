@@ -133,6 +133,45 @@ _UNCHANGED_SHA = "abc8f7ce2c1560665db5a3eb47bef16e3f7232e3c68872668d36063710785d
 # and removing those four plus the two f3 lines restores
 # a06222b89d6b3a5a5e5e4a579e2327ed535a716aecaf0e5459a4af9ec31c0f1d.
 _JOBS_BASE_ENV_SHA = "1b3b36c2988a79cd5413238014e6f0fbe728119ba0e81384bf3c0e5b760e09a1"
+# Reviewer catalog lines on jobs, and the /review env on hermes-ingest, are
+# excluded from the historical hashes below and asserted on their own.
+# Deleting them restores this jobs pin and _UNCHANGED_SHA. Any other line in
+# those blocks still moves the pin.
+_REVIEWER_JOBS_MARKERS = (
+    "HERMES_REVIEWER_",
+    "LLM_BUDGET_CAP_USD_MO",
+    "LLM_BUDGET_ALERT_USD_MO",
+    "Reviewer catalog.",
+    "JARVISE_HERMES_REVIEW_TICKET_KEY",
+    "Shared HMAC key.",
+    "Reviewer usage key.",
+    "JARVISE_REVIEWER_OPENROUTER_KEY",
+)
+_REVIEWER_UNCHANGED_MARKERS = (
+    "hermes-profile-reviewer",
+    "install_hermes_reviewer_profile.py",
+    "/review only.",
+    "Unset profile becomes reviewer.",
+    "JARVISE_HERMES_REVIEW_",
+    "REVIEWER_MAX_BODY_BYTES",
+    "REVIEWER_MAX_CONCURRENCY",
+    "REVIEWER_TIMEOUT_S",
+    "REVIEWER_MODEL",
+    "REVIEWER_FALLBACK_MODEL",
+    "HERMES_REVIEWER_ENABLED",
+    "Ingest kill switch.",
+)
+# Round 7: hermes-ingest reads the served reviewer profile. This exact block is
+# removed before the historical hash, so any other change still moves the pin.
+_SERVED_PROFILE_MOUNT = """      # Round 7: the reviewer profile Hermes serves (its HERMES_HOME is
+      # ./data/hermes/gateway), this one file only, never the profile .env.
+      - type: bind
+        source: ./data/hermes/gateway/profiles/reviewer/config.yaml
+        target: /served/hermes-reviewer/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+"""
 # Re-pinned for feat/kill-switch-confirm: web gains JARVISE_KILL_CONFIRM_TTL_SEC and
 # JARVISE_KILL_CONFIRM_WORD (empty = code default).
 _WEB_WORKER_ENV_SHA = "9979c754ef2cfe6c7e02936662442eb68e00c92647450dadb386e50fdee65c49"
@@ -484,6 +523,12 @@ def test_snapshot_volume_is_private_and_jobs_mounts_it_read_only() -> None:
         assert "account-snapshot" not in rendered
 
 
+def _without_marked_lines(text: str, markers: tuple[str, ...]) -> str:
+    return "".join(
+        line for line in text.splitlines(keepends=True) if not any(marker in line for marker in markers)
+    )
+
+
 def _without_username_settings(text: str) -> str:
     """Drop later env lines so the historical service hashes stay put."""
     return "".join(
@@ -537,9 +582,20 @@ def test_web_and_worker_env_unchanged() -> None:
                 "Partner ledger epoch reset.",
                 # Read-only news digest path. The shadow dir line was already on jobs.
                 "JARVISE_NEWS_DIGEST_DIR",
+                *_REVIEWER_JOBS_MARKERS,
             )
         )
     )
+    for line in (
+        "HERMES_REVIEWER_ENABLED=${HERMES_REVIEWER_ENABLED:-}",
+        "HERMES_REVIEWER_MODEL=${HERMES_REVIEWER_MODEL:-}",
+        "HERMES_REVIEWER_FALLBACK_MODEL=${HERMES_REVIEWER_FALLBACK_MODEL:-}",
+        "LLM_BUDGET_CAP_USD_MO=${LLM_BUDGET_CAP_USD_MO:-}",
+        "LLM_BUDGET_ALERT_USD_MO=${LLM_BUDGET_ALERT_USD_MO:-}",
+    ):
+        assert line in jobs
+        assert line not in blocks[0]
+        assert line not in blocks[1]
     assert hashlib.sha256(base.encode()).hexdigest() == _JOBS_BASE_ENV_SHA
     # Kept from PR #434 on main: jobs and web both carry the deposit FX env.
     assert "JARVISE_PARTNER_THB_PER_USDT=${JARVISE_PARTNER_THB_PER_USDT:-36}" in jobs
@@ -599,7 +655,40 @@ def test_other_services_and_deploy_do_not_select_the_writer() -> None:
     assert "openclaw" not in _UNCHANGED
     assert re.search(r"^  openclaw:\n", text, re.M) is None
     blob = "\n".join(_service_block(text, name) for name in _UNCHANGED)
-    assert hashlib.sha256(_without_username_settings(blob).encode()).hexdigest() == _UNCHANGED_SHA
+    assert blob.count(_SERVED_PROFILE_MOUNT) == 1
+    assert _SERVED_PROFILE_MOUNT in _service_block(text, "hermes-ingest")
+    blob = blob.replace(_SERVED_PROFILE_MOUNT, "")
+    historical = _without_username_settings(_without_marked_lines(blob, _REVIEWER_UNCHANGED_MARKERS))
+    assert hashlib.sha256(historical.encode()).hexdigest() == _UNCHANGED_SHA
+    hermes = _service_block(text, "hermes")
+    ingest = _service_block(text, "hermes-ingest")
+    assert "./config/hermes/profiles/reviewer:/opt/jarvise/hermes-profile-reviewer:ro" in hermes
+    assert (
+        "./infra/docker/install_hermes_reviewer_profile.py:/opt/jarvise/install_hermes_reviewer_profile.py:ro"
+        in hermes
+    )
+    for line in (
+        "JARVISE_HERMES_REVIEW_API_KEY=${JARVISE_HERMES_REVIEW_API_KEY:-}",
+        "JARVISE_HERMES_REVIEW_TOKEN=${JARVISE_HERMES_REVIEW_TOKEN:-}",
+        "JARVISE_HERMES_REVIEW_PROFILE=${JARVISE_HERMES_REVIEW_PROFILE-reviewer}",
+        "JARVISE_HERMES_REVIEW_TICKET_KEY=${JARVISE_HERMES_REVIEW_TICKET_KEY:-}",
+        "REVIEWER_TIMEOUT_S=${REVIEWER_TIMEOUT_S:-}",
+        "HERMES_REVIEWER_ENABLED=${HERMES_REVIEWER_ENABLED:-}",
+        "HERMES_REVIEWER_MODEL=${HERMES_REVIEWER_MODEL:-}",
+        "HERMES_REVIEWER_FALLBACK_MODEL=${HERMES_REVIEWER_FALLBACK_MODEL:-}",
+    ):
+        assert line in ingest
+        assert line not in hermes
+    # An extra line that is not one of the reviewer markers moves the historical pin.
+    mutated = blob.replace(
+        "JARVISE_HERMES_REVIEW_TOKEN=${JARVISE_HERMES_REVIEW_TOKEN:-}\n",
+        "JARVISE_HERMES_REVIEW_TOKEN=${JARVISE_HERMES_REVIEW_TOKEN:-}\n      - JARVISE_UNRELATED_PROBE=${JARVISE_UNRELATED_PROBE:-}\n",
+        1,
+    )
+    mutated_historical = _without_username_settings(
+        _without_marked_lines(mutated, _REVIEWER_UNCHANGED_MARKERS)
+    )
+    assert hashlib.sha256(mutated_historical.encode()).hexdigest() != _UNCHANGED_SHA
     networks = re.search(r"^networks:\n(.*)^volumes:\n", text, re.M | re.S)
     assert networks is not None
     assert hashlib.sha256(networks.group(1).encode()).hexdigest() == _NETWORKS_SHA

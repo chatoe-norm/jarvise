@@ -1139,6 +1139,91 @@ def _parse_stdout(proc: subprocess.CompletedProcess[str]) -> dict[str, Any]:
     }
 
 
+def reviewer_auth_failure(token: str, header: str) -> str | None:
+    """Reviewer routes fail closed when the jobs token is unset.
+
+    Other jobs routes still allow an empty token. This function is the check
+    those three routes call after that older allow-if-unset path.
+    """
+    if token == "":
+        return "jobs_token_unset"
+    try:
+        if secrets.compare_digest(header, token):
+            return None
+    except (TypeError, ValueError):
+        return "unauthorized"
+    return "unauthorized"
+
+
+def run_hermes_review_prepare() -> tuple[int, dict[str, Any]]:
+    """Claim the next sent Main card. Enabled 0 is a no-op."""
+    from jarvise_review.job import prepare_review
+    from jarvise_review.settings_view import load_reviewer_settings
+
+    conn = open_db(_analytics_db_path())
+    try:
+        review = prepare_review(
+            conn,
+            now_ms=int(time.time() * 1000),
+            settings=load_reviewer_settings(),
+        )
+    finally:
+        conn.close()
+    if review is None:
+        return 0, {"ok": True, "review": None}
+    return 0, {"ok": True, "review": review}
+
+
+def run_hermes_review_release(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """/review did not return 200. Only 429 busy refunds; anything else is spent (N1)."""
+    from jarvise_review.job import release_unstarted
+    from jarvise_review.settings_view import load_reviewer_settings
+
+    if body.get("_rejected"):
+        return 0, {
+            "ok": False,
+            "rejected": True,
+            "reason": body.get("reason") or "bad_body",
+            "sent": False,
+        }
+    conn = open_db(_analytics_db_path())
+    try:
+        result = release_unstarted(
+            conn,
+            body,
+            now_ms=int(time.time() * 1000),
+            settings=load_reviewer_settings(),
+        )
+    finally:
+        conn.close()
+    return 0, result
+
+
+def run_hermes_review_finish(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Settle one claim from the stored bundle. A rejected body sends nothing."""
+    from jarvise_review.job import finish_review
+    from jarvise_review.settings_view import load_reviewer_settings
+
+    if body.get("_rejected"):
+        return 0, {
+            "ok": False,
+            "rejected": True,
+            "reason": body.get("reason") or "bad_body",
+            "sent": False,
+        }
+    conn = open_db(_analytics_db_path())
+    try:
+        result = finish_review(
+            conn,
+            body,
+            now_ms=int(time.time() * 1000),
+            settings=load_reviewer_settings(),
+        )
+    finally:
+        conn.close()
+    return 0, result
+
+
 ROUTES = {
     ("GET", "/healthz"): "health",
     ("GET", "/metrics"): "metrics",
@@ -1165,6 +1250,15 @@ ROUTES = {
     ("POST", "/jobs/context-snapshot"): "context_snapshot",
     ("POST", "/jobs/hermes-firecrawl-monitor"): "hermes_firecrawl_monitor",
     ("POST", "/jobs/hermes-external-fetch"): "hermes_external_fetch",
+    # Item 5: the reviewer contract is versioned in the path. An n8n workflow
+    # or a jobs build from before contract 2 gets 404 or 410 and changes
+    # nothing, so a partial deploy fails closed (the claim expires, spent).
+    ("POST", "/jobs/hermes-review/v2/prepare"): "hermes_review_prepare",
+    ("POST", "/jobs/hermes-review/v2/finish"): "hermes_review_finish",
+    ("POST", "/jobs/hermes-review/v2/release"): "hermes_review_release",
+    ("POST", "/jobs/hermes-review/prepare"): "hermes_review_legacy",
+    ("POST", "/jobs/hermes-review/finish"): "hermes_review_legacy",
+    ("POST", "/jobs/hermes-review/release"): "hermes_review_legacy",
 }
 
 
@@ -1219,6 +1313,32 @@ class JobHandler(BaseHTTPRequestHandler):
                 limit = 3
             self._send(200, run_doctrine_search(query, limit))
             return
+        if action == "hermes_review_legacy":
+            from jarvise_intel.review_settings import REVIEW_CONTRACT
+
+            self._send(410, {"ok": False, "error": "contract", "contract": REVIEW_CONTRACT, "sent": False})
+            return
+        if action in {"hermes_review_prepare", "hermes_review_finish", "hermes_review_release"}:
+            failure = reviewer_auth_failure(
+                os.environ.get("JARVISE_JOBS_TOKEN") or "",
+                self.headers.get("X-Jarvise-Token") or "",
+            )
+            if failure == "jobs_token_unset":
+                self._send(503, {"ok": False, "error": "jobs_token_unset", "sent": False})
+                return
+            if failure is not None:
+                self._send(401, {"ok": False, "error": "unauthorized"})
+                return
+            started = time.monotonic()
+            if action == "hermes_review_prepare":
+                code, payload = run_hermes_review_prepare()
+            elif action == "hermes_review_release":
+                code, payload = run_hermes_review_release(self._read_review_body())
+            else:
+                code, payload = run_hermes_review_finish(self._read_review_body())
+            observe_job(action, ok=(code == 0), duration_s=time.monotonic() - started)
+            self._send(200 if code == 0 else 500, payload)
+            return
         runners = {
             "ingest": run_ingest,
             "rag": run_rag_refresh,
@@ -1262,6 +1382,27 @@ class JobHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+
+    def _read_review_body(self) -> dict[str, Any]:
+        from jarvise_review.settings_view import load_reviewer_settings, review_int
+
+        cap = review_int(load_reviewer_settings(), "REVIEWER_JOBS_MAX_BODY_BYTES")
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except (TypeError, ValueError):
+            return {"_rejected": True, "reason": "bad_body"}
+        if length < 0 or length > cap:
+            return {"_rejected": True, "reason": "body_too_large"}
+        raw = self.rfile.read(length) if length else b""
+        if not raw:
+            return {}
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError):
+            return {"_rejected": True, "reason": "bad_body"}
+        if not isinstance(payload, dict):
+            return {"_rejected": True, "reason": "bad_body"}
+        return payload
 
     def _send_text(self, status: int, body: str) -> None:
         raw = body.encode("utf-8")

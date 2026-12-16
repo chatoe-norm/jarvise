@@ -1,0 +1,68 @@
+# Reviewer profile for Hermes v0.23.4.
+# The gateway serves this directory as /p/reviewer/ once it sits beside the
+# default profile (HERMES_HOME/profiles/reviewer). Two profiles turn multiplex on.
+#
+# profiles/reviewer/.env is not in git. Multiplex does not inherit the container
+# environment. On the VPS, with owner OK, write API_SERVER_KEY and
+# OPENROUTER_API_KEY into data/hermes/gateway/profiles/reviewer/.env
+# (the host path of $HERMES_HOME/profiles/reviewer/.env). Do not commit that file.
+#
+# platform_toolsets.api_server must stay an explicit empty list. Omitting the
+# key loads the api_server default: 14 toolsets, including terminal and file.
+
+# F2 per-run cap. /v1/runs takes no max_tokens, and an explicit "openrouter"
+# request resolves no request_overrides (api_server.py:243-282). The profile's
+# own runtime does: a named provider's extra_body becomes request_overrides
+# (hermes_cli/runtime_provider_custom.py:721-742), survives the explicit
+# provider override (api_server.py:243-244 has no request_overrides key) and is
+# merged into the chat/completions body (agent/transports/chat_completions.py:
+# 683-687). agent.max_turns: 1 becomes the run's max_iterations
+# (gateway/run.py:1597-1614), but one turn is not one call: a length stop
+# ends the turn with no answer, Hermes asks for a summary, and an empty summary
+# is retried once, so a run makes up to 3 calls, each capped. Round 9:
+# max_tokens 11700 and a 32 KiB body keep 3 calls inside the 1 USD reserve
+# (0.98289 USD, even if call 3 resends both earlier answers). model.streaming false: with streaming on, a failed stream
+# was also re-sent as a non-stream call (5xx-then-length made 3 calls on the
+# production image, and the summary could add more). api_max_retries 1 and
+# auto_recovery_cycles 0: the defaults made 26 calls in a 5xx outage.
+# auxiliary.title_generation is off: on
+# by default it sends a paid gpt-6.2-sol title call with max_tokens 512, outside
+# the cap. Evidence: docs/ops/evidence/hermes-cap-probe-v0.23.4.json (source)
+# and hermes-cap-probe-v0.23.4-image.json (the pinned image) from
+# scripts/hermes-reviewer-cap-probe.py. hermes-ingest runs only on these exact
+# bytes (hermes_profile.REVIEWER_PROFILE_SHA256).
+model:
+  default: gpt-6.2-sol
+  provider: reviewer-openrouter
+  streaming: false
+
+providers:
+  reviewer-openrouter:
+    base_url: https://openrouter.ai/api/v1
+    key_env: OPENROUTER_API_KEY
+    extra_body:
+      max_tokens: 11700
+
+agent:
+  max_turns: 1
+  api_max_retries: 1
+  auto_recovery_cycles: 0
+  intent_ack_continuation: false
+  stall_guards: false
+
+auxiliary:
+  free_only: true
+  title_generation:
+    enabled: false
+    model_upgrade_enabled: false
+  background_review:
+    enabled: false
+
+fallback_providers: []
+
+memory:
+  memory_enabled: false
+  user_profile_enabled: false
+
+platform_toolsets:
+  api_server: []

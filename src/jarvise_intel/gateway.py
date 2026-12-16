@@ -45,10 +45,21 @@ class RunResult:
 
 
 class GatewayError(Exception):
-    def __init__(self, category: str, message: str, *, status_code: int | None = None) -> None:
+    """``run`` is the last run Hermes reported when the error is about that run
+    (its usage is billable even though the result is refused)."""
+
+    def __init__(
+        self,
+        category: str,
+        message: str,
+        *,
+        status_code: int | None = None,
+        run: RunResult | None = None,
+    ) -> None:
         super().__init__(message)
         self.category = category
         self.status_code = status_code
+        self.run = run
 
 
 HttpOpener = Callable[[urllib.request.Request, float], Any]
@@ -251,11 +262,14 @@ def finalize_completed(cfg: GatewayConfig, run: RunResult) -> RunResult:
     Never substitutes configured/requested identity for missing actual runtime.
     """
     if run.status not in TERMINAL_OK:
-        raise GatewayError("incomplete_run", run.status or "not_completed")
+        raise GatewayError("incomplete_run", run.status or "not_completed", run=run)
     error_code = str(run.raw.get("hermes.error_code") or run.raw.get("error_code") or "")
     if error_code == "iteration_budget_exhausted":
-        raise GatewayError("incomplete_run", "iteration_budget_exhausted")
-    assert_runtime_identity(cfg, run.runtime)
+        raise GatewayError("incomplete_run", "iteration_budget_exhausted", run=run)
+    try:
+        assert_runtime_identity(cfg, run.runtime)
+    except GatewayError as exc:
+        raise GatewayError(exc.category, str(exc), run=run) from None
     return run
 
 
@@ -284,8 +298,8 @@ def wait_for_run(
         if final.status in TERMINAL_OK:
             return finalize_completed(cfg, final)
         if final.status in TERMINAL_FAIL:
-            raise GatewayError("incomplete_run", final.status)
-        raise GatewayError("unknown_run", final.status or "deadline_exceeded")
+            raise GatewayError("incomplete_run", final.status, run=final)
+        raise GatewayError("unknown_run", final.status or "deadline_exceeded", run=final)
 
     deadline = monotonic() + limit
     while monotonic() < deadline:
@@ -293,7 +307,7 @@ def wait_for_run(
         if last.status in TERMINAL_OK:
             return finalize_completed(cfg, last)
         if last.status in TERMINAL_FAIL:
-            raise GatewayError("incomplete_run", last.status)
+            raise GatewayError("incomplete_run", last.status, run=last)
         sleep(cfg.poll_s)
     # Deadline: request stop, then verify resulting state.
     stop_run(cfg, run_id, open_url=open_url, timeout=stop_timeout)
@@ -304,8 +318,8 @@ def wait_for_run(
     if final.status in TERMINAL_OK:
         return finalize_completed(cfg, final)
     if final.status in TERMINAL_FAIL:
-        raise GatewayError("incomplete_run", final.status)
-    raise GatewayError("unknown_run", final.status or "deadline_exceeded")
+        raise GatewayError("incomplete_run", final.status, run=final)
+    raise GatewayError("unknown_run", final.status or "deadline_exceeded", run=final)
 
 
 def run_research(
