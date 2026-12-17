@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Any
 
 from jarvise_assist.quick_tags import MSG_QUICK_OPEN
-from jarvise_review.tap import REVIEW_TAP_PREFIX
+from jarvise_review.tap import REVIEW_INTENT_PREFIX, REVIEW_TAP_PREFIX
 
 BTN_POSITIONS = "📋 ไม้ที่ถืออยู่"
 BTN_ANYTHING = "🔎 coin trend"
@@ -98,6 +98,7 @@ def entry_confirm_keyboard(intent_id: str) -> dict[str, Any]:
     return {
         "inline_keyboard": [
             [
+                {"text": "🔍 รีวิว", "callback_data": f"{REVIEW_INTENT_PREFIX}{intent_id}"},
                 {"text": "✅ ยืนยันเข้าไม้", "callback_data": f"ey:{intent_id}"},
                 {"text": "✖️ ยกเลิก", "callback_data": f"en:{intent_id}"},
             ]

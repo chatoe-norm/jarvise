@@ -77,7 +77,7 @@ from jarvise_notify.telegram import (
     notify_configured,
     send_message,
 )
-from jarvise_review.tap import REVIEW_TAP_PREFIX, review_signal_now
+from jarvise_review.tap import REVIEW_INTENT_PREFIX, REVIEW_TAP_PREFIX, review_intent_now, review_signal_now
 
 logger = logging.getLogger(__name__)
 
@@ -258,6 +258,16 @@ def _process_update(
                 review_text = "รีวิวไม่สำเร็จ ลองใหม่อีกครั้ง"
             send_fn(review_text)
             return {"ok": True, "review_tap": signal_id}
+        if data.startswith(REVIEW_INTENT_PREFIX):
+            intent_id = data.removeprefix(REVIEW_INTENT_PREFIX)
+            answer_fn(cq_id, text="กำลังตรวจ…")
+            try:
+                review_text = review_intent_now(conn, intent_id, now_ms=ts)
+            except Exception:
+                logger.exception("assist entry preview review failed")
+                review_text = "รีวิวไม่สำเร็จ ลองใหม่อีกครั้ง"
+            send_fn(review_text)
+            return {"ok": True, "review_intent_tap": intent_id}
         if data.startswith(("xc:", "ec:", "ey:", "en:", "ms:", "mn:", "xx:", "xr:")):
 
             def _answer(text: str | None = None) -> None:

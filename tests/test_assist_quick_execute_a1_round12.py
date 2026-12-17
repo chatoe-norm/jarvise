@@ -294,9 +294,30 @@ def test_r12_qk_ex_testnet_sizes_from_demo_book(tmp_path: Path, monkeypatch: pyt
     mainnet = _StepBook(step="0.001", mark=Decimal("100"), balance=Decimal("10000"))
     demo = _StepBook(step="1", mark=Decimal("100"), balance=Decimal("2000"), available=Decimal("2000"))
     monkeypatch.setattr("jarvise_assist.execute.build_trade_client", lambda: (demo, None))
-    out, sent = _qk_ex(conn, card, mainnet, ts)
+    sent: list[dict[str, Any]] = []
+    out = handle_quick_trade_callback(
+        conn,
+        f"qk:ex:{card}",
+        futures=mainnet,
+        send=lambda _text, **kwargs: sent.append(kwargs) or True,
+        answer=lambda *_a, **_k: None,
+        edit=lambda *_a, **_k: True,
+        now_ms=ts,
+        message={"message_id": 1, "chat": {"id": 1}},
+    )
     assert out.get("ok") is True, (out, sent)
-    stored = get_exec_intent(conn, str(out["intent_id"]))
+    intent_id = str(out["intent_id"])
+    assert sent == [
+        {
+            "reply_markup": {
+                "inline_keyboard": [
+                    [{"text": "✅ ยืนยันให้บอทเข้า", "callback_data": f"ey:{intent_id}"}],
+                    [{"text": "✖️ ยกเลิก", "callback_data": f"en:{intent_id}"}],
+                ]
+            }
+        }
+    ]
+    stored = get_exec_intent(conn, intent_id)
     assert stored is not None
     demo_plan = build_bot_plan(
         conn,

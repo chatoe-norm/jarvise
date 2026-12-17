@@ -83,6 +83,20 @@ def send_path_violations(source: str, *, filename: str) -> list[str]:
         for child in ast.iter_child_nodes(parent):
             parents[child] = parent
     for node in ast.walk(tree):
+        parent = parents.get(node)
+        if (
+            filename == "src/jarvise_review/tap.py"
+            and isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module == "jarvise_assist.store"
+            and len(node.names) == 1
+            and node.names[0].name == "get_exec_intent"
+            and node.names[0].asname is None
+            and isinstance(parent, ast.FunctionDef)
+            and parent.name == "review_intent_now"
+        ):
+            # The on-demand preview review loads its frozen levels with this SELECT-only getter.
+            continue
         for name in _imported(node):
             if _forbidden(name):
                 hits.append(f"{filename}: import {name}")
@@ -135,6 +149,14 @@ def test_a4_a_direct_send_message_call_turns_the_guard_red() -> None:
     assert send_path_violations(imported, filename="mutated.py") == ["mutated.py: import redis"]
     trade = "from jarvise_assist import execute\n"
     assert any("execute" in hit for hit in send_path_violations(trade, filename="mutated.py"))
+
+
+def test_preview_review_guard_allows_only_the_intent_getter() -> None:
+    filename = "src/jarvise_review/tap.py"
+    getter = "def review_intent_now():\n    from jarvise_assist.store import get_exec_intent\n"
+    assert send_path_violations(getter, filename=filename) == []
+    assert send_path_violations(getter.replace("get_exec_intent", "insert_exec_intent"), filename=filename)
+    assert send_path_violations(getter.replace("review_intent_now", "review_signal_now"), filename=filename)
 
 
 def test_c1_main_card_bytes_match_when_the_reviewer_is_off_or_on(tmp_path: Path) -> None:

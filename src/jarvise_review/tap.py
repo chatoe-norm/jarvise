@@ -1,4 +1,4 @@
-"""Read-only, on-demand review of a Main signal."""
+"""Read-only, on-demand review of Main signals and entry previews."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from jarvise_review.message import PASS_LINE_TH, _fmt
 from jarvise_trader.settings import TraderSettings, load_trader_settings
 
 REVIEW_TAP_PREFIX = "rv:"
+REVIEW_INTENT_PREFIX = "ri:"
 _ICT = timezone(timedelta(hours=7))
 _LABELS = {
     "adx_min": "แนวโน้มแรงพอ",
@@ -59,6 +60,49 @@ def review_signal_now(
     if card is None:
         card = card_from_signal(conn, dict(row), settings, now_ms=now_ms, as_of_ms=now_ms)
     bundle = build_review_bundle(card, settings)
+    previous = conn.execute(
+        "SELECT verdict FROM hermes_review WHERE signal_id = ? AND status = 'finished'",
+        (signal_id,),
+    ).fetchone()
+    hermes_line = (
+        f"Hermes ตอนส่งการ์ด {_clock(row['sent_at_ms'])}: {previous[0]}" if previous is not None else None
+    )
+    return _format_review(bundle, now_ms=now_ms, hermes_line=hermes_line)
+
+
+def review_intent_now(
+    conn: sqlite3.Connection,
+    intent_id: str,
+    *,
+    now_ms: int,
+    settings: TraderSettings | None = None,
+    card: Mapping[str, Any] | None = None,
+) -> str:
+    from jarvise_assist.store import get_exec_intent
+
+    intent = get_exec_intent(conn, intent_id)
+    if intent is None or intent["kind"] != "entry":
+        return "ไม่พบไม้นี้"
+    if intent["expires_at_ms"] < now_ms:
+        return "ตัวอย่างไม้นี้หมดอายุแล้ว — กด 🔎 coin trend เพื่อคิดราคาใหม่"
+
+    if settings is None:
+        settings = load_trader_settings(quiet=True)
+    if card is None:
+        preview = intent["preview"]
+        row = {
+            "symbol": intent["symbol"],
+            "side": intent["side"],
+            "entry": preview["entry"],
+            "stop": preview["stop"],
+            "target": preview["target"],
+            "sent_at_ms": intent["created_at_ms"],
+        }
+        card = card_from_signal(conn, row, settings, now_ms=now_ms, as_of_ms=now_ms)
+    return _format_review(build_review_bundle(card, settings), now_ms=now_ms)
+
+
+def _format_review(bundle: Mapping[str, Any], *, now_ms: int, hermes_line: str | None = None) -> str:
     lines = [f"🔍 รีวิว {bundle['symbol']} {bundle['side'].upper()}  · ตรวจตอน {_clock(now_ms)} ICT"]
     verdict = bundle["verdict"]
     checks = bundle["checks"]
@@ -75,12 +119,8 @@ def review_signal_now(
     else:
         lines.append("⚠️ ประเมินไม่ได้: " + ", ".join(bundle["missing"]))
 
-    previous = conn.execute(
-        "SELECT verdict FROM hermes_review WHERE signal_id = ? AND status = 'finished'",
-        (signal_id,),
-    ).fetchone()
-    if previous is not None:
-        lines.append(f"Hermes ตอนส่งการ์ด {_clock(row['sent_at_ms'])}: {previous[0]}")
+    if hermes_line is not None:
+        lines.append(hermes_line)
     if verdict == "pass":
         lines.append(PASS_LINE_TH)
     lines.append("คำเตือนเท่านั้น — ไม่ได้ล็อกการเข้าไม้")

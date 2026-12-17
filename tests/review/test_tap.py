@@ -15,6 +15,8 @@ from tests.review.support import (
     signal_bytes,
 )
 
+from jarvise_assist.execute import PREVIEW_TTL_MS
+from jarvise_assist.store import insert_exec_intent
 from jarvise_review import tap
 from jarvise_review.bundle import build_review_bundle
 from jarvise_review.job import card_from_signal
@@ -110,3 +112,104 @@ def test_card_from_signal_as_of_override(db: sqlite3.Connection) -> None:
     now = NOW_MS + 30_000
     assert card_from_signal(db, row, settings, now_ms=now)["as_of_ms"] == NOW_MS
     assert card_from_signal(db, row, settings, now_ms=now, as_of_ms=now)["as_of_ms"] == now
+
+
+@pytest.fixture
+def intent_db(db: sqlite3.Connection) -> tuple[sqlite3.Connection, dict[str, str]]:
+    intents = {
+        kind: insert_exec_intent(
+            db,
+            kind=kind,
+            symbol="SOLUSDT",
+            side="long",
+            preview={"entry": "100", "stop": "95", "target": "110"} if kind == "entry" else {},
+            created_at_ms=NOW_MS,
+            expires_at_ms=NOW_MS + PREVIEW_TTL_MS,
+        )
+        for kind in ("entry", "exit")
+    }
+    db.execute("PRAGMA query_only = ON")
+    db.set_authorizer(
+        lambda action, table, *_: (
+            sqlite3.SQLITE_DENY
+            if action == sqlite3.SQLITE_READ and table == "hermes_review"
+            else sqlite3.SQLITE_OK
+        )
+    )
+    return db, intents
+
+
+@pytest.mark.parametrize(
+    ("card_id", "verdict"),
+    [("P1", "✅ ผ่านครบ"), ("R1", "❌ ไม่ผ่าน"), (None, "⚠️ ประเมินไม่ได้")],
+)
+def test_review_intent_verdict(
+    intent_db: tuple[sqlite3.Connection, dict[str, str]], card_id: str | None, verdict: str
+) -> None:
+    conn, intents = intent_db
+    changes = conn.total_changes
+    text = tap.review_intent_now(
+        conn,
+        intents["entry"],
+        now_ms=NOW_MS + PREVIEW_TTL_MS,
+        settings=reviewer_settings(),
+        card=CARDS[card_id] if card_id else None,
+    )
+    symbol, side = ("DOGEUSDT", "SHORT") if card_id == "R1" else ("SOLUSDT", "LONG")
+    assert text.startswith(f"🔍 รีวิว {symbol} {side}  · ตรวจตอน 07:02 ICT\n{verdict}")
+    assert (PASS_LINE_TH in text) == (card_id == "P1")
+    assert text.endswith("คำเตือนเท่านั้น — ไม่ได้ล็อกการเข้าไม้")
+    assert conn.total_changes == changes
+
+
+def test_review_intent_builds_card_from_frozen_levels_at_tap_time(
+    intent_db: tuple[sqlite3.Connection, dict[str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn, intents = intent_db
+    settings = reviewer_settings()
+    now = NOW_MS + 30_000
+    builder = Mock(return_value=CARDS["P1"])
+    monkeypatch.setattr(tap, "card_from_signal", builder)
+    changes = conn.total_changes
+
+    tap.review_intent_now(conn, intents["entry"], now_ms=now, settings=settings)
+
+    builder.assert_called_once_with(
+        conn,
+        {
+            "symbol": "SOLUSDT",
+            "side": "long",
+            "entry": "100",
+            "stop": "95",
+            "target": "110",
+            "sent_at_ms": NOW_MS,
+        },
+        settings,
+        now_ms=now,
+        as_of_ms=now,
+    )
+    assert conn.total_changes == changes
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        ("missing", "ไม่พบไม้นี้"),
+        ("exit", "ไม่พบไม้นี้"),
+        ("entry", "ตัวอย่างไม้นี้หมดอายุแล้ว — กด 🔎 coin trend เพื่อคิดราคาใหม่"),
+    ],
+)
+def test_review_intent_short_circuits(
+    intent_db: tuple[sqlite3.Connection, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    expected: str,
+) -> None:
+    conn, intents = intent_db
+    builder = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(tap, "card_from_signal", builder)
+    changes = conn.total_changes
+    now = NOW_MS + (PREVIEW_TTL_MS + 1 if kind == "entry" else 0)
+    assert tap.review_intent_now(conn, intents.get(kind, kind), now_ms=now) == expected
+    builder.assert_not_called()
+    assert conn.total_changes == changes
