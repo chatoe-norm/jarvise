@@ -6,15 +6,79 @@ import os
 from pathlib import Path
 from typing import Any
 
+import pytest
 from tests.jarvise_trader_s2b.test_account_snapshot import _issued, _position
-from tests.review.support import cards_by_id, enabled_settings, insert_signal, open_review_db
+from tests.review.support import (
+    cards_by_id,
+    enabled_settings,
+    insert_signal,
+    open_review_db,
+    reviewer_settings,
+)
 
 from jarvise_ingest.db import upsert_market_technicals
-from jarvise_review.bundle import H4_MS
+from jarvise_review import snapshot as reviewer_snapshot
+from jarvise_review.bundle import H4_MS, build_review_bundle
 from jarvise_review.job import prepare_review
-from jarvise_trader.account_snapshot import write_account_snapshot
+from jarvise_trader import account_snapshot
+from jarvise_trader.account import AccountContext, PendingExposure
+from jarvise_trader.account_snapshot import AccountLoad, load_and_assess, write_account_snapshot
 
 CARDS = cards_by_id("cards.json")
+
+
+@pytest.mark.parametrize(
+    ("card_id", "order_symbol", "orders_complete", "stale_publish", "mutex_pass"),
+    [
+        pytest.param("R3", "BNBUSDT", True, False, False, id="same-side-major"),
+        pytest.param("P1", "BNBUSDT", True, False, True, id="opposite-side-major"),
+        pytest.param("R3", "WLDUSDT", True, False, True, id="non-major"),
+        pytest.param("R3", "BNBUSDT", False, False, None, id="incomplete-orders"),
+        pytest.param("R3", "BNBUSDT", True, True, None, id="stale-publication"),
+    ],
+)
+def test_unknown_risk_majors_mutex(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    card_id: str,
+    order_symbol: str,
+    orders_complete: bool,
+    stale_publish: bool,
+    mutex_pass: bool | None,
+) -> None:
+    card = CARDS[card_id]
+    now = int(card["as_of_ms"])
+    context = AccountContext(
+        wallet_usdt=1000,
+        available_usdt=900,
+        as_of_ms=now,
+        equity_as_of_ms=now,
+        positions=(),
+        complete=True,
+        pending_orders=(PendingExposure(order_symbol, "short", 1, 100, now, reserved_margin_usdt=20),),
+        orders_complete=orders_complete,
+    )
+    generated_at = now - 121_000 if stale_publish else now
+    loaded = AccountLoad(context, "ok", generated_at)
+    monkeypatch.setattr(account_snapshot, "load_account_context", lambda *_: loaded)
+    monkeypatch.setattr(reviewer_snapshot, "default_snapshot_dir", lambda _: tmp_path)
+    settings = reviewer_settings()
+    assessment = load_and_assess(tmp_path, settings, now).assessment
+    assert assessment.reason == "unknown_risk"
+    assert assessment.snapshot_stale is stale_publish
+
+    snapshot = reviewer_snapshot.read_majors_snapshot(settings, now)
+    result = build_review_bundle({**card, "account_snapshot": snapshot}, settings)
+    if mutex_pass is None:
+        assert snapshot is None
+        assert result["verdict"] == "cannot_assess"
+    else:
+        assert snapshot is not None
+        assert result["verdict"] != "cannot_assess"
+        assert result["checks"]["majors_mutex"]["pass"] is mutex_pass
+        if not mutex_pass:
+            assert result["verdict"] == "reject"
+            assert "majors_mutex" in result["failing"]
 
 
 def _clocks(as_of: int) -> dict[str, int]:
