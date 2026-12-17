@@ -1593,6 +1593,32 @@ def test_review_tap_error_reports_and_keeps_listener(tmp_path: Path, monkeypatch
     conn.close()
 
 
+@pytest.mark.parametrize("mode", ["off", "testnet", "live"])
+@pytest.mark.parametrize("review_error", [False, True])
+def test_intent_review_tap_bypasses_execute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, review_error: bool
+) -> None:
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", mode)
+    review = Mock(return_value="R", side_effect=RuntimeError if review_error else None)
+    execute = Mock(side_effect=AssertionError)
+    build_futures = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(listen_mod, "review_intent_now", review)
+    monkeypatch.setattr(listen_mod, "handle_exec_callback", execute)
+    monkeypatch.setattr(listen_mod, "build_futures_client", build_futures)
+    conn = open_db(tmp_path / "intent-review.db")
+    send, answer = Mock(), Mock()
+    intent_id = "aei_deadbeefdeadbeef"
+    result = process_update(conn, _callback(f"ri:{intent_id}"), send=send, answer=answer, now_ms_value=123)
+    assert result == {"ok": True, "review_intent_tap": intent_id}
+    answer.assert_called_once_with("cq1", text="กำลังตรวจ…")
+    review.assert_called_once_with(conn, intent_id, now_ms=123)
+    send.assert_called_once_with("รีวิวไม่สำเร็จ ลองใหม่อีกครั้ง" if review_error else "R")
+    execute.assert_not_called()
+    build_futures.assert_not_called()
+    conn.close()
+
+
 def test_review_tap_from_foreign_chat_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
     review = Mock()

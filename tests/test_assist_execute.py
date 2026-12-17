@@ -7,7 +7,7 @@ from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 import pytest
@@ -282,6 +282,27 @@ def test_off_mode_callback_replies_closed(tmp_path: Path, monkeypatch: pytest.Mo
     }
     process_update(conn, upd, send=lambda t, **_: sent.append(t) or True, answer=lambda *_a, **_k: None)
     assert MSG_OFF in sent
+    conn.close()
+
+
+def test_main_entry_preview_keyboard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", "testnet")
+    conn = open_db(tmp_path / "entry-keyboard.db")
+    intent_id = "aei_deadbeefdeadbeef"
+    monkeypatch.setattr(
+        "jarvise_assist.execute.create_entry_preview",
+        Mock(return_value={"ok": True, "intent_id": intent_id, "text": "preview"}),
+    )
+    send = Mock(return_value=None)
+    result = handle_exec_callback(conn, "ec:DOGEUSDT:s", send=send, answer=Mock(), edit=Mock())
+    assert result == {"ok": True, "preview": intent_id}
+    buttons = [
+        {"text": "🔍 รีวิว", "callback_data": f"ri:{intent_id}"},
+        {"text": "✅ ยืนยันเข้าไม้", "callback_data": f"ey:{intent_id}"},
+        {"text": "✖️ ยกเลิก", "callback_data": f"en:{intent_id}"},
+    ]
+    send.assert_called_once_with("preview", reply_markup={"inline_keyboard": [buttons]})
+    assert all(len(button["callback_data"].encode("utf-8")) <= 64 for button in buttons)
     conn.close()
 
 
