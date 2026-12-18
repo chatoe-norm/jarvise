@@ -456,8 +456,9 @@ def test_the_paper_route_builds_a_paper_adapter_and_reaches_no_signed_write(rig:
 
 def test_a_paper_task_without_dry_run_reads_opens_no_writer(rig: Rig) -> None:
     hooks = _hooks(rig, object(), route=WriteRoute(ROUTE_PAPER, "dryrun"), paper_reads=None)
+    hooks._reader_factory = lambda *_args: pytest.fail("paper task tried to open an exchange reader")
     task = Task(TASK_RESTORE, VENUE, rig.fp, SYMBOL, INTENT, immediate=True)
-    assert hooks.execute(task) == "writer_unavailable"
+    assert hooks.execute(task) == "reader_unavailable"
     assert rig.world.wire == []
 
 
