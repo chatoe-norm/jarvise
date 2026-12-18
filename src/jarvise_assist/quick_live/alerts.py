@@ -79,10 +79,27 @@ class _Queued:
     markup: dict[str, Any] | None = None
 
 
-def alert_text(kind: str, symbol: str) -> str:
-    """Short Thai line. No buttons and no retry wording."""
+def alert_text(kind: str, symbol: str, qty: str | None = None) -> str:
+    """Short Thai line. No buttons and no retry wording.
+
+    ``qty`` is for the two residual kinds only; every other kind ignores it.
+    """
     name = symbol if symbol not in {"", "-"} else "Quick"
+    amount = qty if qty not in {None, ""} else "?"
     lines = {
+        # A positive bot residual too small for a stop: the close was refused or not proven.
+        "residual_close_refused": (
+            f"🚨 Quick {name} เหลือ {amount} ต่ำกว่าขั้นต่ำ วาง stop ไม่ได้ "
+            "และบอทปิดส่วนที่เหลือไม่ได้ (ถูกปฏิเสธ) — ไม่มี stop ครอบ ดูเอง"
+        ),
+        "residual_close_unproven": (
+            f"🚨 Quick {name} เหลือ {amount} ต่ำกว่าขั้นต่ำ วาง stop ไม่ได้ "
+            "ส่งปิดส่วนที่เหลือแล้วแต่ยืนยันไม่ได้ — ไม่มี stop ครอบ ดูเอง"
+        ),
+        "residual_close_not_sent": (
+            f"🚨 Quick {name} เหลือ {amount} ต่ำกว่าขั้นต่ำ วาง stop ไม่ได้ "
+            "และยังไม่ได้ส่งคำสั่งปิดส่วนที่เหลือ — ไม่มี stop ครอบ ดูเอง"
+        ),
         "unprotected": f"Quick {name} ไม่มี stop ครอบ",
         "owner_stop": f"Quick {name} stop ของพี่ไม่ครอบ",
         "stop_limit": f"Quick {name} stop แบบ limit ไม่นับเป็น coverage",

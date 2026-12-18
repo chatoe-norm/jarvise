@@ -709,9 +709,10 @@ def test_only_on_mode_builds_a_hook(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert alert is not None and alert.protect is None
     on = build("on")
     assert on is not None and isinstance(on.protect, ProtectHooks)
-    # The production hook is built with no dry-run read source, so the paper
-    # route has nothing to simulate with: it is idle by construction.
-    assert on.protect._paper_reads is None
+    # PR-4b2: the production hook carries the database-backed dry-run read
+    # source. It serves stored paper rows only; its market inputs are not
+    # wired, so those reads fail closed.
+    assert on.protect._paper_reads is not None
     assert build("off") is None
 
 

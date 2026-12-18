@@ -68,10 +68,35 @@ _FENCE_REFUSALS = frozenset(
 
 @dataclass(frozen=True)
 class CloseResult:
-    """``status``: closed, dry_run, blocked, incomplete, flip, dust, failed."""
+    """``status``: closed, dry_run, blocked, incomplete, flip, dust, failed.
+
+    ``request_sent`` is true only when a close order may have reached the venue
+    during this call (an attempt row that is not ``ABORTED``). Alert copy that
+    says "sent" must be chosen from it, never from the status alone.
+    """
 
     status: str
     detail: str = ""
+    request_sent: bool = False
+
+
+# The one reason that may size the close to the exact bot residual (no flooring
+# to the lot step, no minimum-quantity check), because the stop path already
+# proved the residual is too small for a stop and the position would be naked.
+EXACT_RESIDUAL_REASON = "residual_below_min"
+
+
+def _wire_attempts(ctx: ProtectCtx) -> int:
+    """Close attempt rows that may have reached the venue (anything but ABORTED)."""
+    row = ctx.conn.execute(
+        """
+        SELECT COUNT(*) AS n FROM assist_quick_attempt
+        WHERE venue=? AND account_fp=? AND symbol=? AND intent_id=? AND leg='close'
+          AND state != 'ABORTED'
+        """,
+        (ctx.venue, ctx.account_fp, ctx.symbol, ctx.intent_id),
+    ).fetchone()
+    return int(row["n"]) if row is not None else 0
 
 
 def set_state(ctx: ProtectCtx, state: str, *, flat: bool) -> None:
@@ -92,7 +117,21 @@ def set_state(ctx: ProtectCtx, state: str, *, flat: bool) -> None:
 
 
 def close_bot(ctx: ProtectCtx, reason: str) -> CloseResult:
-    """Close the bot residual, bounded. Hands over to SETTLING on proven success."""
+    """Close the bot residual, bounded. Hands over to SETTLING on proven success.
+
+    Only ``reason == "residual_below_min"`` may send the exact residual when it
+    is below the lot step or the minimum quantity; every other reason keeps the
+    floored, minimum-checked sizing.
+    """
+    before = _wire_attempts(ctx)
+    result = _close_bot(ctx, reason, exact=reason == EXACT_RESIDUAL_REASON)
+    sent = _wire_attempts(ctx) > before
+    if sent == result.request_sent:
+        return result
+    return CloseResult(result.status, result.detail, sent)
+
+
+def _close_bot(ctx: ProtectCtx, reason: str, *, exact: bool) -> CloseResult:
     s = ctx.settings
     if not ctx.route.allowed:
         return CloseResult("blocked", f"route_{ctx.route.reason}")
@@ -127,7 +166,7 @@ def close_bot(ctx: ProtectCtx, reason: str) -> CloseResult:
             return _done(ctx, cp)
         if _states(ctx, _IN_DOUBT):
             continue
-        outcome = _send_close(ctx, cp)
+        outcome = _send_close(ctx, cp, exact=exact)
         if outcome is not None:
             return outcome
     emit(ctx, "protect_close", "exhausted", reason=reason)
@@ -189,7 +228,7 @@ def _dup_inputs(ctx: ProtectCtx, cp: Checkpoint) -> CloseDupInputs | None:
     )
 
 
-def _send_close(ctx: ProtectCtx, cp: Checkpoint) -> CloseResult | None:
+def _send_close(ctx: ProtectCtx, cp: Checkpoint, *, exact: bool = False) -> CloseResult | None:
     """One close attempt. None means: read again and decide from the fresh checkpoint."""
     try:
         found = ctx.writer.symbol_filters(ctx.symbol)
@@ -200,7 +239,16 @@ def _send_close(ctx: ProtectCtx, cp: Checkpoint) -> CloseResult | None:
         return CloseResult("blocked", "filters")
     held = cp.exchange_qty if cp.exchange_qty is not None else Decimal("0")
     qty = floor_to_step(min(cp.bot_qty, held), found.step_size)
-    if qty <= 0 or qty < found.min_qty:
+    if exact and (qty <= 0 or qty < found.min_qty):
+        # Exact bot residual, capped at what the same side of the book holds.
+        # Never rounded up; the venue may still reject it, and that is handled
+        # like any other close answer. A holding on the other side proves no
+        # same-side quantity, so it is not a cap.
+        same_side = cp.exchange_side is None or cp.exchange_side == cp.side
+        qty = min(cp.bot_qty, held) if same_side else Decimal("0")
+    elif qty <= 0 or qty < found.min_qty:
+        qty = Decimal("0")
+    if qty <= 0:
         emit(ctx, "protect_close", "blocked", reason="dust", residual=str(cp.bot_qty))
         notify(ctx, "close_failed")
         return CloseResult("dust", str(cp.bot_qty))
@@ -216,6 +264,7 @@ def _send_close(ctx: ProtectCtx, cp: Checkpoint) -> CloseResult | None:
         residual=str(cp.bot_qty),
         qty=str(qty),
         generation=cp.generation,
+        exact=bool(exact and qty != floor_to_step(qty, found.step_size)),
     )
 
     def op(writer: Any, dispatch: Any) -> dict[str, Any]:

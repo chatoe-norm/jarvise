@@ -33,6 +33,14 @@ def test_default_bounds_match_the_table() -> None:
     assert max_feasible_n(settings) == 4
 
 
+def test_default_guard_rejects_a_fifth_concurrent_symbol() -> None:
+    from jarvise_assist.quick_live.sla import require_guard_invariants
+
+    require_guard_invariants("quick_max_concurrent", {"quick_max_concurrent": "4"})
+    with pytest.raises(ValueError, match="guard_invariant:feasibility"):
+        require_guard_invariants("quick_max_concurrent", {"quick_max_concurrent": "5"})
+
+
 def test_ledger_page_key_is_not_an_sla_input() -> None:
     base = sla_bounds(load_sla_inputs(), 2)
     changed = sla_bounds(load_sla_inputs({"quick_ledger_trade_pages_max": "50"}), 2)

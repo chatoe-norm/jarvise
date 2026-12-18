@@ -82,6 +82,8 @@ _EVENT_KINDS = frozenset(
         "protect_close",
         "protect_settle",
         "protect_hold",
+        "paper_stop",
+        "protect_paper",
     }
 )
 # Binance newClientOrderId limit. Same rule as Main ``client_order_id``
