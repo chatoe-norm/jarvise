@@ -25,7 +25,7 @@ from jarvise_ingest.timeframes import INTERVAL_MS
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_SQL = """
+MARKET_TECHNICALS_SCHEMA = """
 -- Timestamps: INTEGER Unix milliseconds (UTC)
 CREATE TABLE IF NOT EXISTS market_technicals (
     symbol TEXT NOT NULL,
@@ -52,7 +52,11 @@ CREATE TABLE IF NOT EXISTS market_technicals (
     PRIMARY KEY (symbol, timestamp, timeframe)
 );
 
-CREATE TABLE IF NOT EXISTS derivatives_analytics (
+"""
+
+SCHEMA_SQL = (
+    MARKET_TECHNICALS_SCHEMA
+    + """CREATE TABLE IF NOT EXISTS derivatives_analytics (
     symbol TEXT NOT NULL,
     timestamp INTEGER NOT NULL,
     ingested_at INTEGER NOT NULL,
@@ -347,6 +351,7 @@ CREATE TABLE IF NOT EXISTS paper_shadow_verdicts (
     FOREIGN KEY (analysis_id) REFERENCES paper_shadow_track(analysis_id)
 );
 """
+)
 
 _DERIV_METRIC_KEYS = (
     "open_interest_usd",

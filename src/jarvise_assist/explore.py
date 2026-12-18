@@ -109,7 +109,7 @@ def render_explore_message(conn: sqlite3.Connection) -> tuple[str, dict[str, Any
     return text, explore_remove_keyboard(symbols)
 
 
-def _timeframes() -> list[str]:
+def analysis_timeframes() -> list[str]:
     frames = [ASSIST_TIMEFRAME]
     htf = htf_timeframe()
     if mtf_enabled() and htf != ASSIST_TIMEFRAME:
@@ -117,7 +117,7 @@ def _timeframes() -> list[str]:
     return frames
 
 
-def _store_bars(conn: sqlite3.Connection, candles: list[dict[str, Any]]) -> None:
+def store_closed_candles(conn: sqlite3.Connection, candles: list[dict[str, Any]]) -> None:
     if not candles:
         raise RuntimeError("no closed candles")
     upsert_market_technicals(conn, candles)
@@ -172,7 +172,7 @@ def _fetch_into(
     limit: int,
     fetch: FetchFn,
 ) -> None:
-    _store_bars(conn, fetch(symbol, timeframe, limit))
+    store_closed_candles(conn, fetch(symbol, timeframe, limit))
 
 
 def seed_explore_symbol(
@@ -181,7 +181,7 @@ def seed_explore_symbol(
     *,
     fetch: FetchFn = fetch_klines,
 ) -> None:
-    for timeframe in _timeframes():
+    for timeframe in analysis_timeframes():
         _fetch_into(explore_conn, symbol, timeframe, SEED_LIMIT, fetch)
 
 
@@ -278,21 +278,18 @@ def _reject(reason: str) -> dict[str, Any]:
     return {"handled": True, "ok": False, "text": reason, "reply_markup": None, "reason": reason}
 
 
-def _write_analysis(conn: sqlite3.Connection, symbol: str) -> dict[str, Any]:
+def analyze_cached_candles(conn: sqlite3.Connection, symbol: str) -> dict[str, Any]:
     candle = load_latest_candle(conn, symbol, ASSIST_TIMEFRAME)
     if candle is None:
         raise RuntimeError(f"no {ASSIST_TIMEFRAME} candle for {symbol}")
     htf = htf_timeframe()
     if mtf_enabled() and ASSIST_TIMEFRAME != htf:
-        result = analyze_mtf(
+        return analyze_mtf(
             candle,
             load_latest_candle(conn, symbol, htf),
             confidence_threshold=CONFIDENCE_THRESHOLD,
         )
-    else:
-        result = analyze_snapshot(candle, confidence_threshold=CONFIDENCE_THRESHOLD)
-    upsert_analysis_output(conn, result)
-    return result
+    return analyze_snapshot(candle, confidence_threshold=CONFIDENCE_THRESHOLD)
 
 
 def run_assist_explore(
@@ -316,10 +313,10 @@ def run_assist_explore(
                 failed.append({"symbol": symbol, "error": "budget"})
                 continue
             try:
-                for timeframe in _timeframes():
+                for timeframe in analysis_timeframes():
                     limit = _fetch_limit(explore_conn, symbol, timeframe, at_ms)
                     _fetch_into(explore_conn, symbol, timeframe, limit, fetch_fn)
-                _write_analysis(explore_conn, symbol)
+                upsert_analysis_output(explore_conn, analyze_cached_candles(explore_conn, symbol))
             except Exception as exc:  # noqa: BLE001 — one coin must not stop the others or the signal job
                 logger.warning("assist explore skip %s: %s", symbol, exc)
                 failed.append({"symbol": symbol, "error": f"{type(exc).__name__}: {exc}"})

@@ -509,3 +509,17 @@ def test_hermes_render_replaces_placeholders_without_printing(tmp_path: Path) ->
             for child in rendered_dir.iterdir():
                 child.unlink()
             rendered_dir.rmdir()
+
+
+def test_market_scan_workflow_runs_after_each_utc_close():
+    workflow = json.loads((WORKFLOWS / "jarvise-assist-scan.json").read_text(encoding="utf-8"))
+    assert workflow["id"].startswith("jrvsAssistScan")
+    assert workflow["settings"]["timezone"] == "UTC"
+    assert workflow["active"] is False
+    cron, request = workflow["nodes"]
+    assert cron["parameters"]["rule"]["interval"] == [
+        {"field": "cronExpression", "expression": "7 0,4,8,12,16,20 * * *"}
+    ]
+    assert request["parameters"]["url"] == "http://jobs:8090/jobs/assist-scan"
+    assert request["parameters"]["method"] == "POST"
+    assert request["parameters"]["options"]["timeout"] > JOB_TIMEOUTS_S["assist_scan"] * 1000
