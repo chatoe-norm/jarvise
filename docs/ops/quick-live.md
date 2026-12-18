@@ -327,6 +327,8 @@ Rollback for this PR: `JARVISE_QUICK_GUARD=off` only if the monitor misbehaves, 
 
 ## PR-4b (protective guard, `JARVISE_QUICK_GUARD=on`)
 
+L-2 amendment condition (a) is NOT met until PR-4b2 merges. Do not enable JARVISE_QUICK_GUARD=on or limits.
+
 Nothing in this PR changes a flag or a default. `alert` stays the default and stays read-only. In `on` mode the read pass only hands a symbol to a protective task; the task runs on its own thread with its own connection and reader, so a slow write cannot hold the next read pass.
 
 A protective write needs all of: guard mode `on`; `JARVISE_ASSIST_EXECUTE` not `off` (this is checked first, before any adapter is chosen, so `off` selects no write at all, not even the simulated paper one); the row's stamped venue (`demo` needs `JARVISE_ASSIST_EXECUTE=testnet`, `live` needs `live`); `JARVISE_QUICK_EXECUTE` not narrowing it away (`dryrun` never reaches an exchange, `testnet` is demo only, `live` is live only; `JARVISE_QUICK_EXECUTE=off` alone still protects an already armed trade); the venue-window and rate gates inside the adapter; and the guard lease at the current epoch. `dryrun` on the paper venue (with the assist switch not `off`) reaches `PaperAdapter` only, which refuses every signed write. The environment is read again at every write boundary, so a task that outlives its starting route stops writing, and a paper route can never hand an operation to a signed adapter nor an exchange route to a `PaperAdapter`.
