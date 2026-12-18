@@ -1,0 +1,739 @@
+"""SETTLING, SETTLE_PENDING, release, detach, quarantine, legacy re-arm (spec §3.3).
+
+Cancellation ownership is the attempt table: an order is ours to cancel only
+when one of this intent's attempt rows carries its client id. An order with the
+``jv-`` shape and no such row is the owner's or Main's and is never touched.
+
+Nothing here frees risk by guessing. A cancel that is not proven terminal by a
+query leaves SETTLE_PENDING in place, with the reservation, and every pass
+asks again. A late fill is closed or protected per ``quick_late_fill_action``.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any
+
+from jarvise_assist.quick_live.guard_core import CLOSE, REPLACE_STOP, RESUME, decide
+from jarvise_assist.quick_live.protect_close import close_bot, set_state
+from jarvise_assist.quick_live.protect_core import (
+    Checkpoint,
+    ProtectCtx,
+    WriteResult,
+    _guard_module,
+    _trade_cursor,
+    emit,
+    leg_ids,
+    next_leg_index,
+    notify,
+    send_write,
+    stored_intent_state,
+    sync_attempts,
+    take_checkpoint,
+)
+
+logger = logging.getLogger(__name__)
+
+_MS_PER_MIN = 60_000
+_CANCEL_FLOOR = 1
+_OPEN_STATES = ("ACCEPTED_NOT_TERMINAL", "UNKNOWN_HELD")
+_IN_FLIGHT = ("RECORDED", "SENT")
+_ENTRY_LEGS = ("entry", "limit")
+_TP_LEGS = ("tp1", "tp2")
+_STOP_LEGS = ("sl",)
+_ALGO_LEGS = frozenset({"sl", "tp1", "tp2"})
+_SETTLE_STATES = frozenset({"EXITING", "SETTLING", "SETTLE_PENDING"})
+_HOLD_STATES = frozenset({"RELEASED_OPEN", "DETACHED", "QUARANTINED"})
+
+
+@dataclass(frozen=True)
+class SettleResult:
+    """``status``: cleaned, open, restoring, pending, quarantined, late_closed, blocked."""
+
+    status: str
+    detail: str = ""
+
+
+def run_settle(ctx: ProtectCtx) -> SettleResult:
+    """One settle pass (§3.3 steps 1 to 7). Safe to repeat: every step reads before it writes.
+
+    Order of evidence, strongest first:
+
+    1. a confirmed sign flip or ambiguity is handled before any restore or
+       late-fill write (detach or quarantine, ``hold_for_evidence``);
+    2. an entry remainder that is not proven terminal, or entry quantity the
+       ledger has not accounted for, keeps SETTLE_PENDING with every stop, the
+       reservation and the risk;
+    3. a bot residual above zero is a LATE FILL only when fresh attributed
+       entry fills (ingested after this settle began) or the entry's final
+       ``executedQty`` prove it. Only then does ``quick_late_fill_action``
+       apply. Any other residual (a partial close, a TP1 exit) is returned to
+       OPEN when protected and re-protected when not, never closed for being open;
+    4. residual zero cancels our remaining TPs and stop and cleans up.
+    """
+    _, stored = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
+    if stored not in {"SETTLING", "SETTLE_PENDING"}:
+        set_state(ctx, "SETTLING", flat=False)
+    # The ledger watermark when this settle began. Entry fills ingested after it
+    # are "not yet accounted for" in the sense of §3.3 step 4.
+    floor = _settle_floor(ctx)
+    if ctx.route.allowed:
+        cancel_own(ctx, _ENTRY_LEGS)
+    sync_attempts(ctx, _ENTRY_LEGS)
+    cp = take_checkpoint(ctx)
+    held = hold_for_evidence(ctx, cp)
+    if held is not None:
+        if held.status == "unconfirmed":
+            return _pending(ctx, "evidence_unconfirmed")
+        return SettleResult(held.status, held.detail)
+    entries_open = bool(_attempts(ctx, _ENTRY_LEGS, _OPEN_STATES + _IN_FLIGHT))
+    if not cp.complete or cp.snap is None:
+        return _pending(ctx, "entry_open" if entries_open else cp.reason)
+    accounted = _entry_accounted(ctx, cp.side)
+    late_qty = _late_entry_qty(ctx, cp.side, floor)
+    if cp.bot_qty > 0:
+        return _residual(ctx, cp, entries_open=entries_open, accounted=accounted, late_qty=late_qty)
+    if entries_open or accounted is not True:
+        why = (
+            "entry_open" if entries_open else ("entry_unknown" if accounted is None else "entry_unaccounted")
+        )
+        return _pending(ctx, why)
+    if ctx.route.allowed:
+        cancel_own(ctx, _TP_LEGS + _STOP_LEGS)
+    sync_attempts(ctx, _TP_LEGS + _STOP_LEGS + ("cancel",))
+    if _attempts(ctx, _TP_LEGS + _STOP_LEGS, _OPEN_STATES + _IN_FLIGHT):
+        return _pending(ctx, "cancel_open")
+    flat = cp.exchange_qty is not None and cp.exchange_qty == 0
+    set_state(ctx, "CLEANED", flat=flat)
+    emit(ctx, "protect_settle", "cleaned", exchange_qty=str(cp.exchange_qty))
+    return SettleResult("cleaned")
+
+
+def _residual(
+    ctx: ProtectCtx,
+    cp: Checkpoint,
+    *,
+    entries_open: bool,
+    accounted: bool | None,
+    late_qty: Decimal,
+) -> SettleResult:
+    """The bot still holds quantity while settling. Decide late fill, protected partial or uncovered."""
+    if cp.snap is None:
+        return _pending(ctx, "no_snapshot")
+    kinds = {item.kind for item in decide(cp.snap, ctx.core)}
+    protected = RESUME in kinds
+    # The entry remainder is not proven terminal, or the venue executed more
+    # than the ledger holds, or that could not be asked: stay SETTLE_PENDING.
+    waiting = entries_open or accounted is not True
+    wait_reason = (
+        "entry_open" if entries_open else ("entry_unknown" if accounted is None else "entry_unaccounted")
+    )
+    late = late_qty > 0 or accounted is False
+    if late:
+        emit(
+            ctx,
+            "protect_settle",
+            "late_fill",
+            qty=str(cp.bot_qty),
+            late_qty=str(late_qty),
+            action=ctx.settings.late_fill_action,
+        )
+        notify(ctx, "late_fill")
+        if ctx.settings.late_fill_action == "close" or _sl_fired(ctx):
+            # ``protect`` is not allowed after the stop fired: the plan that
+            # justified the entry is over (§3.3 step 4).
+            outcome = close_bot(ctx, "late_fill")
+            return SettleResult("late_closed" if outcome.status == "closed" else "blocked", outcome.detail)
+    if protected:
+        if waiting:
+            # The stop covers the residual; the remainder is still unproven, so
+            # the reservation and the symbol stay held.
+            return _pending(ctx, wait_reason)
+        set_state(ctx, "OPEN", flat=False)
+        emit(ctx, "protect_settle", "open_protected")
+        return SettleResult("open")
+    from jarvise_assist.quick_live.protect_restore import restore_stop
+
+    if CLOSE in kinds:
+        outcome = close_bot(ctx, "crossed")
+        return SettleResult("closing", outcome.status)
+    if REPLACE_STOP in kinds:
+        if not waiting:
+            set_state(ctx, "OPEN", flat=False)
+        placed = restore_stop(ctx)
+        return SettleResult("restoring", placed.status)
+    return _pending(ctx, "unprotected_unexplained")
+
+
+def _settle_floor(ctx: ProtectCtx) -> int:
+    """Trade id from which entry fills count as late for the current settle.
+
+    The first pass of a settle records ``begin`` with the ledger's next trade
+    id. ``cleaned`` and ``open_protected`` end a settle, so a later exit of the
+    same intent starts a new floor.
+    """
+    rows = ctx.conn.execute(
+        "SELECT detail_json FROM assist_quick_event WHERE intent_id=? AND kind='protect_settle' ORDER BY id",
+        (ctx.intent_id,),
+    ).fetchall()
+    floor: int | None = None
+    for row in rows:
+        try:
+            detail = json.loads(str(row["detail_json"] or "{}"))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(detail, dict):
+            continue
+        step = detail.get("step")
+        if step in {"cleaned", "open_protected"}:
+            floor = None
+        elif step == "begin" and type(detail.get("floor")) is int:
+            floor = int(detail["floor"])
+    if floor is not None:
+        return floor
+    begun = _trade_cursor(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol) or 0
+    emit(ctx, "protect_settle", "begin", floor=begun)
+    return begun
+
+
+def _entry_fill_qty(ctx: ProtectCtx, side: str, floor: int = 0) -> Decimal:
+    """Quantity the ledger attributed to this intent that ADDED to the ``side`` position.
+
+    Selected by sign, not by the stored leg label: the bot only adds to a
+    position through its entry, so an attributed fill in the entry direction
+    is an entry fill. ``floor`` limits it to trades from that id on.
+    """
+    rows = ctx.conn.execute(
+        """
+        SELECT qty_signed FROM assist_quick_fill
+        WHERE venue=? AND account_fp=? AND symbol=? AND intent_id=? AND trade_id>=?
+        """,
+        (ctx.venue, ctx.account_fp, ctx.symbol, ctx.intent_id, floor),
+    ).fetchall()
+    total = Decimal("0")
+    for row in rows:
+        try:
+            signed = Decimal(str(row["qty_signed"]))
+        except (ArithmeticError, ValueError):
+            continue
+        if (signed > 0) == (side == "long") and signed != 0:
+            total += abs(signed)
+    return total
+
+
+def _late_entry_qty(ctx: ProtectCtx, side: str, floor: int) -> Decimal:
+    """Entry-direction quantity attributed from trade ``floor`` on: fresh since this settle began."""
+    return _entry_fill_qty(ctx, side, floor)
+
+
+def _entry_accounted(ctx: ProtectCtx, side: str) -> bool | None:
+    """True when the venue's final entry ``executedQty`` is held by the ledger.
+
+    False: the venue executed more than the ledger has attributed (a late fill
+    not yet ingested). None: it could not be asked, or an answer was malformed;
+    that is unknown, never accounted. An answer with no ``executedQty`` field
+    carries no quantity and is skipped.
+    """
+    rows = ctx.conn.execute(
+        """
+        SELECT client_order_id FROM assist_quick_attempt
+        WHERE venue=? AND account_fp=? AND symbol=? AND intent_id=? AND leg IN ('entry','limit')
+          AND state NOT IN ('ABORTED','PLANNED')
+        """,
+        (ctx.venue, ctx.account_fp, ctx.symbol, ctx.intent_id),
+    ).fetchall()
+    if not rows:
+        return True
+    guard = _guard_module()
+    executed = Decimal("0")
+    for row in rows:
+        answer, ok = guard._call(
+            ctx.reader.query_order,
+            symbol=ctx.symbol,
+            orig_client_order_id=str(row["client_order_id"]),
+            timeout_s=ctx.settings.read_timeout_s,
+        )
+        if not ok:
+            return None
+        if answer is None:
+            continue
+        if not isinstance(answer, dict):
+            return None
+        raw = answer.get("executedQty")
+        if raw is None:
+            continue
+        try:
+            value = Decimal(str(raw))
+        except (ArithmeticError, ValueError):
+            return None
+        if not value.is_finite() or value < 0:
+            return None
+        executed += value
+    return executed <= _entry_fill_qty(ctx, side)
+
+
+def _sl_fired(ctx: ProtectCtx) -> bool:
+    """True when a stop of this intent filled: the plan that justified a late entry fill is over."""
+    fill = ctx.conn.execute(
+        """
+        SELECT 1 FROM assist_quick_fill
+        WHERE venue=? AND account_fp=? AND symbol=? AND intent_id=? AND leg='sl' LIMIT 1
+        """,
+        (ctx.venue, ctx.account_fp, ctx.symbol, ctx.intent_id),
+    ).fetchone()
+    if fill is not None:
+        return True
+    attempt = ctx.conn.execute(
+        """
+        SELECT 1 FROM assist_quick_attempt
+        WHERE venue=? AND account_fp=? AND symbol=? AND intent_id=? AND leg='sl'
+          AND terminal_outcome='FILLED' LIMIT 1
+        """,
+        (ctx.venue, ctx.account_fp, ctx.symbol, ctx.intent_id),
+    ).fetchone()
+    return attempt is not None
+
+
+# --- evidence classes: detach and quarantine ---------------------------------
+
+EVIDENCE_FLIP = "flip"
+EVIDENCE_AMBIGUOUS = "ambiguous"
+EVIDENCE_OWNER = "owner_only"
+# Checkpoint reasons that mean the ledger and the position contradict each
+# other after a complete ingest (``ledger_position_mismatch``: the trades do not
+# explain the position, so lineage is unclear and the spec says quarantine).
+# Anything else incomplete (a pending fill, a failed read, a newer trade, a
+# budget breach) is a wait, not a contradiction.
+_AMBIGUOUS_REASONS = frozenset({"bot_above_position", "conflict", "ledger_position_mismatch"})
+
+
+def evidence_class(cp: Checkpoint, *, owner_only: bool = False) -> str | None:
+    """``flip``, ``owner_only``, ``ambiguous`` or None for one checkpoint. One checkpoint is only a claim.
+
+    A flip needs a complete checkpoint where the ledger holds bot quantity on
+    one side and the venue shows a nonzero position on the other. The signed
+    position alone proves nothing: it can be the owner's trade on top of ours.
+
+    ``owner_only`` (a complete checkpoint where the ledger explains the venue
+    position and shows no bot quantity at all) is a class only for the evidence
+    task. Settle, restore and close treat that case as their own and must not be
+    redirected, so they never ask for it.
+    """
+    if cp.complete:
+        if (
+            owner_only
+            and cp.bot_qty == 0
+            and cp.exchange_qty is not None
+            and cp.exchange_qty > 0
+            and cp.exchange_side is not None
+        ):
+            return EVIDENCE_OWNER
+        if (
+            cp.flip
+            and cp.bot_qty > 0
+            and cp.exchange_qty is not None
+            and cp.exchange_qty > 0
+            and cp.exchange_side is not None
+            and cp.exchange_side != cp.side
+        ):
+            return EVIDENCE_FLIP
+        return None
+    if cp.reason in _AMBIGUOUS_REASONS:
+        return EVIDENCE_AMBIGUOUS
+    return None
+
+
+def hold_for_evidence(ctx: ProtectCtx, first: Checkpoint, *, owner_only: bool = False) -> HoldResult | None:
+    """Act on confirmed evidence only. None means no evidence class, carry on.
+
+    The class must be seen twice, ``quick_verify_gap_ms`` apart, with the same
+    ledger watermark and (for a flip or owner-only position) the same
+    quantities. Then: a flip or an owner-only position detaches the intent (our
+    entry and TP orders go, never a market close), an ambiguity quarantines it.
+    A first sighting that the second read does not repeat returns
+    ``unconfirmed``: no state change, no write this pass, protection and
+    reservation untouched.
+    """
+    kind = evidence_class(first, owner_only=owner_only)
+    if kind is None:
+        return None
+    version = ctx.trade_version
+    ctx.sleep(ctx.settings.verify_gap_ms / 1000)
+    second = take_checkpoint(ctx)
+    repeated = (
+        evidence_class(second, owner_only=owner_only) == kind
+        and ctx.trade_version == version
+        and second.generation == first.generation
+        and second.exchange_qty == first.exchange_qty
+        and second.bot_qty == first.bot_qty
+        and second.exchange_side == first.exchange_side
+        and (kind != EVIDENCE_AMBIGUOUS or second.reason == first.reason)
+    )
+    if not repeated:
+        emit(ctx, "protect_hold", "evidence_unconfirmed", evidence=kind, reason=first.reason)
+        return HoldResult("unconfirmed", kind)
+    emit(ctx, "protect_hold", "evidence_confirmed", evidence=kind, reason=second.reason)
+    if kind in {EVIDENCE_FLIP, EVIDENCE_OWNER}:
+        return detach_intent(ctx, cp=second)
+    result = quarantine_intent(ctx, second.reason)
+    return HoldResult(result.status, result.detail)
+
+
+def run_evidence(ctx: ProtectCtx) -> HoldResult:
+    """The evidence task: look once, act only on a confirmed class. Writes nothing otherwise."""
+    _, stored = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
+    if stored not in {"OPEN", "PROTECTED"}:
+        return HoldResult("refused", "state")
+    cp = take_checkpoint(ctx)
+    held = hold_for_evidence(ctx, cp, owner_only=True)
+    if held is None:
+        return HoldResult("none", cp.reason)
+    return held
+
+
+def _pending(ctx: ProtectCtx, reason: str) -> SettleResult:
+    """Keep SETTLE_PENDING. Alert after N passes and loudly after the long bound. Never releases."""
+    set_state(ctx, "SETTLE_PENDING", flat=False)
+    passes, first_ms = _pending_history(ctx)
+    emit(ctx, "protect_settle", "pending", reason=reason, passes=passes + 1)
+    if passes + 1 >= ctx.settings.settle_alert_passes:
+        notify(ctx, "settle_pending")
+    start = first_ms if first_ms is not None else ctx.now_ms()
+    if ctx.now_ms() - start >= ctx.settings.settle_max_min * _MS_PER_MIN:
+        notify(ctx, "settle_stuck")
+    return SettleResult("pending", reason)
+
+
+def _pending_history(ctx: ProtectCtx) -> tuple[int, int | None]:
+    rows = ctx.conn.execute(
+        "SELECT detail_json, created_at_ms FROM assist_quick_event WHERE intent_id=? AND kind='protect_settle' ORDER BY id",
+        (ctx.intent_id,),
+    ).fetchall()
+    count = 0
+    first: int | None = None
+    for row in rows:
+        try:
+            detail = json.loads(str(row["detail_json"] or "{}"))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(detail, dict):
+            continue
+        step = detail.get("step")
+        if step in {"cleaned", "open_protected"}:
+            count, first = 0, None
+        elif step == "pending":
+            count += 1
+            if first is None:
+                first = int(row["created_at_ms"])
+    return count, first
+
+
+def _attempts(ctx: ProtectCtx, legs: tuple[str, ...], states: tuple[str, ...]) -> list[sqlite3.Row]:
+    leg_marks = ",".join("?" for _ in legs)
+    state_marks = ",".join("?" for _ in states)
+    return ctx.conn.execute(
+        f"""
+        SELECT attempt_id, leg, client_order_id, exchange_order_id, state FROM assist_quick_attempt
+        WHERE venue=? AND account_fp=? AND symbol=? AND intent_id=?
+          AND leg IN ({leg_marks}) AND state IN ({state_marks})
+        ORDER BY created_at_ms, attempt_id
+        """,
+        (ctx.venue, ctx.account_fp, ctx.symbol, ctx.intent_id, *legs, *states),
+    ).fetchall()
+
+
+def _resting_ids(ctx: ProtectCtx) -> dict[str, tuple[str, str]] | None:
+    """Client id to ``(kind, exchange id)`` for every order resting on the symbol. None: not read."""
+    guard = _guard_module()
+    timeout_s = ctx.settings.read_timeout_s
+    orders, orders_ok = guard._call(ctx.reader.open_orders, symbol=ctx.symbol, timeout_s=timeout_s)
+    algos, algos_ok = guard._call(ctx.reader.open_algo_orders, symbol=ctx.symbol, timeout_s=timeout_s)
+    if not (orders_ok and algos_ok):
+        return None
+    found: dict[str, tuple[str, str]] = {}
+    for row in list(orders or []):
+        if isinstance(row, dict) and row.get("clientOrderId") and row.get("orderId") is not None:
+            found[str(row["clientOrderId"])] = ("order", str(row["orderId"]))
+    for row in list(algos or []):
+        if isinstance(row, dict) and row.get("clientAlgoId") and row.get("algoId") is not None:
+            found[str(row["clientAlgoId"])] = ("algo", str(row["algoId"]))
+    return found
+
+
+def cancel_own(ctx: ProtectCtx, legs: tuple[str, ...]) -> int:
+    """Cancel resting orders of ``legs`` that one of this intent's attempt rows names.
+
+    Returns how many cancels were sent. An order that is not resting is left to
+    ``sync_attempts``, which asks the venue for its terminal status.
+    """
+    owned = _attempts(ctx, legs, _OPEN_STATES)
+    if not owned:
+        return 0
+    resting = _resting_ids(ctx)
+    if resting is None:
+        return 0
+    sent_count = 0
+    for row in owned:
+        target = str(row["client_order_id"])
+        found = resting.get(target)
+        if found is None:
+            continue
+        kind, exchange_id = found
+        result = _cancel_one(ctx, target, kind, exchange_id)
+        if result.sent:
+            sent_count += 1
+        elif not result.dry_run:
+            emit(ctx, "protect_settle", "cancel_refused", attempt_id=result.attempt_id, reason=result.reason)
+    return sent_count
+
+
+def _cancel_one(ctx: ProtectCtx, target: str, kind: str, exchange_id: str) -> WriteResult:
+    index = next_leg_index(ctx.conn, ctx.intent_id, ctx.venue, ctx.account_fp, "x", _CANCEL_FLOOR)
+    attempt_id, client_id = leg_ids(ctx.intent_id, "x", index)
+
+    def op(writer: Any, dispatch: Any) -> Any:
+        if kind == "algo":
+            if dispatch is None:
+                return writer.cancel_algo(symbol=ctx.symbol, algo_id=exchange_id)
+            return writer.cancel_algo(symbol=ctx.symbol, algo_id=exchange_id, dispatch=dispatch)
+        if dispatch is None:
+            return writer.cancel_order(symbol=ctx.symbol, order_id=exchange_id)
+        return writer.cancel_order(symbol=ctx.symbol, order_id=exchange_id, dispatch=dispatch)
+
+    return send_write(
+        ctx,
+        leg="cancel",
+        leg_gen=index,
+        attempt_id=attempt_id,
+        client_id=client_id,
+        op=op,
+        target_client_id=target,
+    )
+
+
+def _quarantine(ctx: ProtectCtx, reason: str, *, open_orders: int = 0) -> SettleResult:
+    set_state(ctx, "QUARANTINED", flat=False)
+    emit(ctx, "protect_hold", "quarantine", reason=reason, open_orders=open_orders)
+    notify(ctx, "quarantine_hold")
+    return SettleResult("quarantined", reason)
+
+
+def quarantine_intent(ctx: ProtectCtx, reason: str) -> SettleResult:
+    """Hold the intent: fresh management stops, protection and risk stay, the owner is told.
+
+    Only our own non-protective orders (entry remainder, TPs) are cancelled, and
+    only through ``send_write``. The state is set at once, because blocking
+    further management is the point; a cancel not proven terminal is recorded
+    (``open``) and settled when the position is flat (``released_flat``).
+    """
+    if ctx.route.allowed:
+        cancel_own(ctx, _ENTRY_LEGS + _TP_LEGS)
+    sync_attempts(ctx, _ENTRY_LEGS + _TP_LEGS + ("cancel",))
+    left = _attempts(ctx, _ENTRY_LEGS + _TP_LEGS, _OPEN_STATES + _IN_FLIGHT)
+    return _quarantine(ctx, reason, open_orders=len(left))
+
+
+@dataclass(frozen=True)
+class HoldResult:
+    """``status``: released, pending (cancel not yet proven terminal), detached, rearmed, refused."""
+
+    status: str
+    detail: str = ""
+
+
+def release_intent(ctx: ProtectCtx) -> HoldResult:
+    """Owner takes the trade but the stop stays. Our TP and remainder orders are cancelled.
+
+    Refused unless a fresh complete checkpoint shows the bot quantity already
+    covered: releasing an unprotected position would leave it with no stop.
+    """
+    cp = take_checkpoint(ctx)
+    if not cp.complete or cp.snap is None:
+        emit(ctx, "protect_hold", "refused", reason=cp.reason)
+        notify(ctx, "unprotected_blocked")
+        return HoldResult("refused", cp.reason)
+    if cp.bot_qty > 0 and RESUME not in {item.kind for item in decide(cp.snap, ctx.core)}:
+        emit(ctx, "protect_hold", "refused", reason="unprotected")
+        notify(ctx, "unprotected_blocked")
+        return HoldResult("refused", "unprotected")
+    work = _ENTRY_LEGS + _TP_LEGS
+    if ctx.route.allowed:
+        cancel_own(ctx, work)
+    sync_attempts(ctx, work + ("cancel",))
+    left = _attempts(ctx, work, _OPEN_STATES + _IN_FLIGHT)
+    if left:
+        # A cancel that is not proven terminal by a query is not a release. The
+        # stop and the reservation stay, the state stays OPEN, and the request
+        # stays open: ``pending_owner_request`` hands the next pass back here.
+        why = "no_route" if not ctx.route.allowed else "cancel_open"
+        emit(ctx, "protect_hold", "release_pending", reason=why, open=len(left))
+        notify(ctx, "release_pending")
+        return HoldResult("pending", why)
+    set_state(ctx, "RELEASED_OPEN", flat=False)
+    emit(ctx, "protect_hold", "released")
+    notify(ctx, "released")
+    return HoldResult("released")
+
+
+def run_owner_request(ctx: ProtectCtx) -> HoldResult:
+    """Carry out the open owner request, if any: release, or a legacy re-arm.
+
+    The first run of a release request checks the generation and ledger
+    watermark the owner saw; a changed one ends the request as stale, and the
+    owner taps again on a fresh card. A ``release_pending`` request is not
+    re-validated, since the owner already approved this exact release.
+    """
+    from jarvise_assist.quick_live.owner_actions import pending_owner_request
+
+    request = pending_owner_request(ctx.conn, ctx.intent_id)
+    if request is None:
+        return HoldResult("refused", "no_request")
+    op, detail, first = request
+    stored_id, stored = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
+    if stored_id != ctx.intent_id:
+        emit(ctx, "protect_hold", "refused", reason="intent")
+        return HoldResult("refused", "intent")
+    if op == "rearm":
+        return rearm_legacy(ctx, confirm=True)
+    if stored not in {"OPEN", "PROTECTED"}:
+        emit(ctx, "protect_hold", "refused", reason="state")
+        return HoldResult("refused", "state")
+    if first:
+        generation = detail.get("generation")
+        version = detail.get("version")
+        fresh = False
+        if type(generation) is int and (version is None or type(version) is int):
+            fresh = callback_is_fresh(
+                ctx.conn,
+                venue=ctx.venue,
+                account_fp=ctx.account_fp,
+                symbol=ctx.symbol,
+                generation=generation,
+                trade_version=version,
+            )
+        if not fresh:
+            emit(ctx, "protect_hold", "request_stale")
+            notify(ctx, "stale_request")
+            return HoldResult("refused", "stale")
+    return release_intent(ctx)
+
+
+def detach_intent(ctx: ProtectCtx, cp: Checkpoint | None = None) -> HoldResult:
+    """The owner takes over. Our entry and TP orders go; our stop stays unless it would close owner quantity.
+
+    Cancels reach the venue only through ``send_write`` (mode, lease, fence) and
+    only for orders an attempt row of this intent names. ``DETACHED`` is set once
+    every cancel is proven terminal by a query; until then the result is
+    ``pending``, the state is unchanged, and the next pass asks again.
+
+    The stop is protective. A sign flip alone does not remove it: a reduce-only
+    stop in the bot's direction cannot add to the owner's opposite position. It
+    is cancelled only when the venue shows an owner position in the stop's own
+    closing direction and the ledger shows no bot quantity left, i.e. when it
+    would close the owner's quantity.
+    """
+    cp = cp if cp is not None else take_checkpoint(ctx)
+    if not cp.complete or cp.snap is None:
+        emit(ctx, "protect_hold", "refused", reason=cp.reason)
+        return HoldResult("refused", cp.reason)
+    stop_hits_owner = (
+        cp.bot_qty == 0
+        and cp.exchange_qty is not None
+        and cp.exchange_qty > 0
+        and cp.exchange_side is not None
+        and cp.exchange_side == cp.side
+    )
+    legs = _ENTRY_LEGS + _TP_LEGS + (_STOP_LEGS if stop_hits_owner else ())
+    if ctx.route.allowed:
+        cancel_own(ctx, legs)
+    sync_attempts(ctx, legs + ("cancel",))
+    left = _attempts(ctx, legs, _OPEN_STATES + _IN_FLIGHT)
+    if left:
+        why = "no_route" if not ctx.route.allowed else "cancel_open"
+        emit(ctx, "protect_hold", "detach_pending", reason=why, open=len(left))
+        return HoldResult("pending", why)
+    set_state(ctx, "DETACHED", flat=False)
+    emit(ctx, "protect_hold", "detached", stop_cancelled=stop_hits_owner)
+    notify(ctx, "detached")
+    return HoldResult("detached")
+
+
+def rearm_legacy(ctx: ProtectCtx, *, confirm: bool) -> HoldResult:
+    """Put a released, detached or quarantined intent back under the guard.
+
+    Needs ``confirm=True`` from the owner and a fresh complete checkpoint with a
+    positive bot residual and no flip. The state returns to OPEN and the stop
+    is re-placed only through the normal restore path.
+    """
+    from jarvise_assist.quick_live.owner_actions import intent_link_problem, pending_owner_request
+
+    _, stored = stored_intent_state(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol)
+    if stored not in _HOLD_STATES:
+        return HoldResult("refused", "state")
+    if not confirm:
+        return HoldResult("refused", "confirm")
+    # No implicit adoption: an approved manual request for this very intent must
+    # be on record, and the intent must be linked by lifecycle, identity and
+    # attempt rows to this venue, account and symbol.
+    request = pending_owner_request(ctx.conn, ctx.intent_id)
+    if request is None or request[0] != "rearm":
+        emit(ctx, "protect_hold", "refused", reason="no_request")
+        return HoldResult("refused", "no_request")
+    problem = intent_link_problem(ctx.conn, ctx.venue, ctx.account_fp, ctx.symbol, ctx.intent_id)
+    if problem is not None:
+        emit(ctx, "protect_hold", "refused", reason=problem)
+        return HoldResult("refused", problem)
+    cp = take_checkpoint(ctx)
+    if not cp.complete or cp.snap is None or cp.flip or cp.bot_qty <= 0:
+        emit(ctx, "protect_hold", "refused", reason=cp.reason if not cp.complete else "residual")
+        return HoldResult("refused", "checkpoint")
+    set_state(ctx, "OPEN", flat=False)
+    emit(ctx, "protect_hold", "rearmed")
+    notify(ctx, "legacy_rearmed")
+    from jarvise_assist.quick_live.protect_restore import restore_stop
+
+    ctx.immediate = True
+    placed = restore_stop(ctx)
+    return HoldResult("rearmed", placed.status)
+
+
+def callback_is_fresh(
+    conn: sqlite3.Connection,
+    *,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    generation: int,
+    trade_version: int | None,
+) -> bool:
+    """A button carries the generation and ledger watermark it was drawn with. Stale means refuse."""
+    row = conn.execute(
+        """
+        SELECT position_gen FROM assist_quick_identity
+        WHERE venue=? AND account_fp=? AND symbol=?
+        ORDER BY position_gen DESC LIMIT 1
+        """,
+        (venue, account_fp, symbol),
+    ).fetchone()
+    current = 0 if row is None else int(row["position_gen"])
+    return current == generation and _trade_cursor(conn, venue, account_fp, symbol) == trade_version
+
+
+def fast_lane(conn: sqlite3.Connection, venue: str, account_fp: str, quick_entry_types: str) -> list[str]:
+    """WORKING_LIMIT hook for PR-6. Idle, and database-only, while limits are not enabled.
+
+    It returns the intent ids a limit fast lane would own. With
+    ``quick_entry_types=market`` it returns an empty list without a read or a
+    write. Even when the list is not empty this function sends nothing.
+    """
+    if "limit" not in {part.strip() for part in quick_entry_types.split(",")}:
+        return []
+    rows = conn.execute(
+        "SELECT intent_id FROM assist_quick_intent WHERE venue=? AND account_fp=? AND state='WORKING_LIMIT'",
+        (venue, account_fp),
+    ).fetchall()
+    return [str(row["intent_id"]) for row in rows]

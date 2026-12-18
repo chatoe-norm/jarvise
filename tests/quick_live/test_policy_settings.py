@@ -97,8 +97,22 @@ def test_policy_keys_are_appended_in_order() -> None:
         "quick_candle_max_age_mult",
         "quick_candle_read_limit",
     )
-    assert keys[-len(POLICY_KEYS) - len(tail) : -len(tail)] == list(POLICY_KEYS)
-    assert tuple(keys[-len(tail) :]) == tail
+    # PR-4b appends its protective keys after everything above. They are pinned
+    # as their own trailing block so the policy keys and the older tail keep
+    # their exact relative order and position.
+    protective = (
+        "quick_guard_max_replace",
+        "quick_reread_max",
+        "quick_close_attempts",
+        "quick_close_backoff_s",
+        "quick_settle_alert_passes",
+        "quick_settle_max_min",
+        "quick_late_fill_action",
+    )
+    assert tuple(keys[-len(protective) :]) == protective
+    older = keys[: -len(protective)]
+    assert older[-len(POLICY_KEYS) - len(tail) : -len(tail)] == list(POLICY_KEYS)
+    assert tuple(older[-len(tail) :]) == tail
     assert INVARIANT_KEYS == (
         "quick_day_loss_cap_r",
         "quick_day_loss_cap_pct",

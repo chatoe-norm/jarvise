@@ -422,6 +422,67 @@ def clear_external_command(
     _emit({"ok": True, "reason": result.reason, "symbol": symbol.strip().upper()})
 
 
+@quick_account_app.command("rearm-legacy")
+def rearm_legacy_command(
+    venue: Annotated[str, typer.Option("--venue", help="demo or live.")],
+    symbol: Annotated[str, typer.Option("--symbol", help="Symbol of the released, detached or held intent.")],
+    intent_id: Annotated[
+        str, typer.Option("--intent-id", help="The exact intent to put back under the guard.")
+    ],
+    confirm: Annotated[str, typer.Option("--confirm", help="Exact text rearm:<SYMBOL>:<intent id>.")],
+    account_fp: Annotated[
+        str | None,
+        typer.Option("--account-fp", help="Account fingerprint. Must match the intent when given."),
+    ] = None,
+    db: Annotated[
+        Path | None, typer.Option("--db", help="SQLite file. Default is the analytics database.")
+    ] = None,
+) -> None:
+    """Ask the guard to re-arm a held legacy intent. Records a request and sends no order.
+
+    Needs the exact confirm text and a Quick intent whose lifecycle, identity and
+    attempt rows all match this venue, account and symbol. The guard completes
+    the re-arm from a fresh checkpoint; nothing is adopted implicitly.
+    """
+    from jarvise_assist.quick_live.owner_actions import request_rearm
+
+    name = venue.strip().lower()
+    if name not in {"demo", "live"}:
+        _emit({"ok": False, "reason": "venue"})
+        raise typer.Exit(code=2)
+    conn = _open_conn(db)
+    try:
+        row = conn.execute(
+            "SELECT account_fp FROM assist_quick_intent WHERE intent_id=? AND venue=? AND symbol=?",
+            (intent_id.strip(), name, symbol.strip().upper()),
+        ).fetchone()
+        if row is None:
+            _emit({"ok": False, "reason": "no_intent"})
+            raise typer.Exit(code=2)
+        found = str(row["account_fp"])
+        if account_fp is not None and account_fp.strip() != found:
+            _emit({"ok": False, "reason": "mismatch"})
+            raise typer.Exit(code=2)
+        reason = request_rearm(
+            conn,
+            venue=name,
+            account_fp=found,
+            symbol=symbol,
+            intent_id=intent_id.strip(),
+            confirm=confirm.strip(),
+            now_ms=_wall_ms(),
+        )
+    except sqlite3.Error:
+        _emit({"ok": False, "reason": "db_error"})
+        raise typer.Exit(code=2) from None
+    finally:
+        conn.close()
+    if reason != "ok":
+        _emit({"ok": False, "reason": reason})
+        raise typer.Exit(code=2)
+    _emit({"ok": True, "reason": "requested", "symbol": symbol.strip().upper()})
+
+
 @quick_account_app.command("policy-check")
 def policy_check_command(
     db: Annotated[

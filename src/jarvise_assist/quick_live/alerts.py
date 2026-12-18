@@ -1,4 +1,7 @@
-"""Quick alert claim, send, and bounded retry queue. No order buttons.
+"""Quick alert claim, send, and bounded retry queue.
+
+No order buttons. The one optional markup is the owner's release card
+(``owner_actions.release_keyboard``); it records a request and never sends an order.
 
 The claim lives in ``assist_quick_alert_state``. Keys never use the
 ``equity_sample:`` prefix. A Telegram soft-fail releases the claim and keeps
@@ -17,7 +20,7 @@ from collections import deque
 from collections.abc import Callable
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from jarvise_assist.quick_live.settings_inert import inert_int, parse_stored_inert
 from jarvise_notify.telegram import send_message
@@ -73,6 +76,7 @@ class _Queued:
     text: str
     kind: str
     once: bool = False
+    markup: dict[str, Any] | None = None
 
 
 def alert_text(kind: str, symbol: str) -> str:
@@ -101,6 +105,29 @@ def alert_text(kind: str, symbol: str) -> str:
         "read_failed": f"Quick {name} อ่านไม่ทันงบ",
         "no_bot_qty": f"Quick {name} ไม่มีปริมาณของบอท",
         "crossed": f"Quick {name} ราคาทะลุ stop แล้ว",
+        # PR-4b protective guard. No button text and no retry wording.
+        "restore_placed": f"Quick {name} วาง stop ใหม่และตรวจแล้ว",
+        "restore_failed": f"Quick {name} วาง stop ใหม่ไม่ผ่าน",
+        "owner_cancelled_stop": (f"Quick {name} stop ถูกยกเลิก บอทวางใหม่ให้ — 🔓 ปล่อยไม้นี้ หรือ ปิดไม้ ได้"),
+        "replace_exhausted": f"Quick {name} วาง stop ใหม่ไม่สำเร็จครบกำหนด ส่งปิดส่วนของบอทแล้ว แต่ยังยืนยันไม่ได้",
+        "unprotected_blocked": f"Quick {name} ไม่มี stop และยังส่งคำสั่งไม่ได้ — ปิดไม้ หรือ 🔓 ปล่อยไม้นี้",
+        "close_sent": f"Quick {name} ส่งคำสั่งปิดส่วนของบอทแล้ว",
+        "close_failed": f"Quick {name} ปิดส่วนของบอทไม่สำเร็จ",
+        "close_mixed": f"Quick {name} มีของพี่ปนอยู่ — ปิดทั้งหมดรวมของพี่ ต้องยืนยันเอง",
+        "close_unknown": f"Quick {name} คำสั่งปิดยังไม่ทราบผล",
+        "settle_pending": f"Quick {name} settle ยังไม่จบ ถือ stop ไว้",
+        "settle_stuck": f"🚨 settle ค้าง Quick {name}",
+        "late_fill": f"Quick {name} พบไม้ที่เข้าทีหลัง กำลังจัดการ",
+        "released": f"Quick {name} ปล่อยไม้แล้ว บอทไม่จัดการต่อ stop ยังอยู่",
+        "detached": f"Quick {name} สถานะกลับด้านหรือเป็นของเจ้าของ บอทหยุดจัดการ",
+        "quarantine_hold": f"Quick {name} ที่มาของสถานะไม่ชัด บอทหยุดจัดการ stop เดิมอยู่",
+        "dry_run_write": f"Quick {name} โหมดทดลอง ไม่ส่งคำสั่งจริง",
+        "legacy_rearmed": f"Quick {name} ติดตั้งไม้เก่าให้บอทเฝ้าแล้ว",
+        "sla_no_proof": f"Quick {name} ตรวจไม่ทันงบเวลา ยังไม่นับว่าแก้แล้ว stop เดิมคงอยู่",
+        "release_pending": f"Quick {name} ปล่อยไม้ รอยืนยันยกเลิกคำสั่งของบอท stop ยังอยู่",
+        "close_pending": f"Quick {name} ส่งคำสั่งปิดแล้ว ยังไม่ยืนยันว่าปิดครบ",
+        "replace_exhausted_closed": f"Quick {name} ปิดส่วนของบอทแล้ว ยืนยันจากกระดาน",
+        "stale_request": f"Quick {name} คำสั่งปล่อยไม้เก่าแล้ว สถานะเปลี่ยน ไม่ได้ทำ กดจากการ์ดใหม่",
     }
     return lines.get(kind, f"Quick {name} แจ้งเตือน")
 
@@ -165,8 +192,12 @@ class Alerter:
         text: str | None = None,
         defer: bool = False,
         once: bool = False,
+        markup: dict[str, Any] | None = None,
     ) -> bool:
         """Claim and send, or queue the text when ``defer`` is set.
+
+        ``markup`` is an inline keyboard for the PR-4b owner cards. The read
+        pass never sets it.
 
         A pass queues with ``defer`` and calls ``flush`` after the symbol
         work. False means the claim was not taken, the lane was fenced, the
@@ -196,7 +227,7 @@ class Alerter:
             with self._lock:
                 if self._busy(key):
                     return False
-                self._enqueue_locked(conn, _Queued(key, body, kind, once))
+                self._enqueue_locked(conn, _Queued(key, body, kind, once, markup))
             return False
         try:
             claimed = _claim(conn, key, now_ms, kind, repeat, once=once)
@@ -209,13 +240,13 @@ class Alerter:
             timeout_s = _send_timeout_s(conn)
         except (ValueError, TypeError, sqlite3.Error):
             timeout_s = float(inert_int("quick_alert_send_timeout_s"))
-        message_id, fenced = self._deliver_fenced(body, timeout_s)
+        message_id, fenced = self._deliver_fenced(body, timeout_s, markup)
         if fenced or message_id is None:
             self._release_quiet(conn, key)
             if not fenced:
                 with self._lock:
                     if not self._busy(key):
-                        self._enqueue_locked(conn, _Queued(key, body, kind, once))
+                        self._enqueue_locked(conn, _Queued(key, body, kind, once, markup))
             return False
         try:
             _mark_sent(conn, key, now_ms)
@@ -265,7 +296,7 @@ class Alerter:
             if not claimed:
                 self._forget(item.key)
                 continue
-            message_id, fenced = self._deliver_fenced(item.text, timeout_s)
+            message_id, fenced = self._deliver_fenced(item.text, timeout_s, item.markup)
             if fenced:
                 self._release_quiet(conn, item.key)
                 self._requeue(item)
@@ -284,7 +315,9 @@ class Alerter:
         with self._lock:
             return len(self._queue)
 
-    def _deliver_fenced(self, text: str, timeout_s: float) -> tuple[int | None, bool]:
+    def _deliver_fenced(
+        self, text: str, timeout_s: float, markup: dict[str, Any] | None = None
+    ) -> tuple[int | None, bool]:
         """Send one text if this lane generation is still current.
 
         ``allow`` is atomic with ``bump`` and ``stop``. A fence that lands
@@ -294,11 +327,11 @@ class Alerter:
         """
         gate = current_write_gate()
         if gate is None:
-            return self._deliver(text, timeout_s), False
+            return self._deliver(text, timeout_s, markup), False
         if not gate.allow():
             logger.warning("quick alert fenced")
             return None, True
-        return self._deliver(text, timeout_s), False
+        return self._deliver(text, timeout_s, markup), False
 
     def _busy(self, key: str) -> bool:
         """Caller holds ``_lock``."""
@@ -329,8 +362,12 @@ class Alerter:
         except sqlite3.Error as exc:
             logger.warning("quick alert release failed: %s: %s", type(exc).__name__, exc)
 
-    def _deliver(self, text: str, timeout_s: float) -> int | None:
+    def _deliver(self, text: str, timeout_s: float, markup: dict[str, Any] | None = None) -> int | None:
         """Send one text. The default path gives ``send_message`` an httpx client."""
+        if markup is not None:
+            if _accepts_timeout(self._send):
+                return self._send(text, timeout_s, reply_markup=markup)
+            return self._send(text, reply_markup=markup)
         if _accepts_timeout(self._send):
             return self._send(text, timeout_s)
         return self._send(text)
@@ -354,11 +391,11 @@ class Alerter:
             self.dropped += 1
 
 
-def _send_plain(text: str, timeout_s: float = 3) -> int | None:
+def _send_plain(text: str, timeout_s: float = 3, reply_markup: dict[str, Any] | None = None) -> int | None:
     """One Telegram send. ``timeout_s`` is the httpx client timeout.
 
     No token or chat means the same soft-fail as ``send_message``, without
-    opening a client.
+    opening a client. ``reply_markup`` is set only for the PR-4b owner cards.
     """
     token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
     chat = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
@@ -369,7 +406,9 @@ def _send_plain(text: str, timeout_s: float = 3) -> int | None:
     from jarvise_assist.quick_live.transport import open_telegram_client
 
     with open_telegram_client(timeout_s) as client:
-        return send_message(text, client=client)
+        if reply_markup is None:
+            return send_message(text, client=client)
+        return send_message(text, client=client, reply_markup=reply_markup)
 
 
 def _accepts_timeout(send: SendFn) -> bool:

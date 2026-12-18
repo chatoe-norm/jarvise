@@ -23,7 +23,7 @@ import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Protocol
@@ -47,6 +47,7 @@ from jarvise_assist.quick_live.guard_core import (
     REPLACE_STOP,
     RESUME,
     SETTLE,
+    SIDE_MISMATCH,
     AttemptView,
     GuardAction,
     GuardCoreSettings,
@@ -54,6 +55,7 @@ from jarvise_assist.quick_live.guard_core import (
     StopView,
     WorkingView,
     decide,
+    side_mismatch,
 )
 from jarvise_assist.quick_live.ledger import project, rate_block_reason
 from jarvise_assist.quick_live.mode import parse_quick_execute_mode
@@ -511,6 +513,10 @@ class _PassSettings:
     incomplete_grace: int
     unarmed_on: bool
     busy_ms: int
+    # PR-4b. ``alert`` (the default) keeps this pass read-only: no hook, no
+    # attribution. ``on`` plus a hook object hands protective work to its own pool.
+    guard_mode: str = "alert"
+    protect: Any = None
 
 
 def quick_mode_from_env() -> str:
@@ -606,8 +612,12 @@ def run_guard_pass(
     incomplete_streak: dict[str, int] | None = None,
     lane_work: LaneWork | None = None,
     should_stop: Callable[[], bool] | None = None,
+    protect: Any = None,
 ) -> None:
     """One protection pass. An empty armed set writes the heartbeat and returns.
+
+    ``protect`` is the PR-4b hook object. It is used only in guard mode ``on``;
+    this function never writes to a venue and never waits for the hook.
 
     ``factory`` builds the exchange reader. The default is the read-key reader.
     Paper venues never call it. Symbol workers return frozen outcomes; this
@@ -625,6 +635,8 @@ def run_guard_pass(
     streaks = incomplete_streak if incomplete_streak is not None else {}
     try:
         settings = _load(conn)
+        if guard_mode == "on" and protect is not None:
+            settings = replace(settings, guard_mode="on", protect=protect)
         _apply_busy(conn, settings.busy_ms)
     except (ValueError, TypeError, sqlite3.Error) as exc:
         logger.warning("quick guard setting failed: %s: %s", type(exc).__name__, exc)
@@ -906,6 +918,9 @@ def _collect_symbols(
     """
     parent = current_write_gate()
     cap = settings.sla.parallel if settings.sla.parallel >= 1 else 1
+    if settings.guard_mode == "on" and settings.protect is not None:
+        # Restore tasks hold slots; the pass keeps at least the reserve.
+        cap = settings.protect.pass_cap(cap)
     outcomes: list[_Outcome] = []
     done: set[str] = set()
     size = settings.wave_size if settings.wave_size >= 1 else 1
@@ -1091,6 +1106,7 @@ def _timed_read(
         outcome.aged,
         None,
         latency,
+        outcome.hook_only,
     )
 
 
@@ -1156,7 +1172,30 @@ def _apply_outcomes(
             incomplete_grace=settings.incomplete_grace,
         )
         _unknown_age(alerts, conn, outcome.aged, outcome.symbol, ended, settings.unknown_alert_s)
+        _hand_to_protect(conn, venue, account_fp, outcome, settings, ended)
     return unknown, failed
+
+
+def _hand_to_protect(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    outcome: _Outcome,
+    settings: _PassSettings,
+    now_ms: int,
+) -> None:
+    """Start the PR-4b task for a symbol that needs one. Never waits and never raises.
+
+    A symbol with no actions still reaches the hook: an owner request (release
+    or legacy re-arm) is stored in the database and is picked up here.
+    """
+    if settings.guard_mode != "on" or settings.protect is None:
+        return
+    try:
+        actions = (*outcome.actions, *outcome.hook_only)
+        settings.protect.on_outcome(conn, venue, account_fp, outcome.symbol, actions, now_ms)
+    except Exception as exc:  # the read pass must finish whatever the hook does
+        logger.warning("quick guard hook failed: %s: %s", type(exc).__name__, exc)
 
 
 def _waved(symbols: tuple[str, ...], size: int) -> tuple[str, ...]:
@@ -1174,6 +1213,8 @@ class _Outcome:
     aged: tuple[int, ...]
     credential: str | None = None
     latency_ms: int = 0
+    # Actions for the protective hook only (never recorded or alerted).
+    hook_only: tuple[GuardAction, ...] = ()
 
 
 def _read_symbol(
@@ -1258,8 +1299,16 @@ def _read_symbol(
         attempts=tuple(attempts),
         pending=book.pending,
         conflict=book.conflict,
+        attributed=settings.guard_mode == "on" and settings.protect is not None and complete,
+        exchange_side=side,
+        bot_side=book.side,
     )
-    return _Outcome(symbol, decide(snap, settings.core), unknown, hedged, tuple(aged))
+    # A side mismatch goes to the protective hook only, as one more action. It is
+    # not recorded and not alerted here, so alert mode is exactly as before.
+    hook_only: tuple[GuardAction, ...] = ()
+    if side_mismatch(snap):
+        hook_only = (GuardAction(ALERT_ONLY, symbol, SIDE_MISMATCH, snap.intent_id, snap.generation),)
+    return _Outcome(symbol, decide(snap, settings.core), unknown, hedged, tuple(aged), hook_only=hook_only)
 
 
 def _lane_failed(
