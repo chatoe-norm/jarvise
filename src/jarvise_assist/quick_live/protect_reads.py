@@ -1,9 +1,10 @@
 """Concurrent reads for one symbol (spec §3.5.1, §3.5.9). GET only; nothing here writes to a venue.
 
-One symbol needs four reads before a decision: ``positionRisk``, ``openOrders``,
-``openAlgoOrders`` and the first ``userTrades`` page. They are independent, so
-they run at the same time, each on its own thread, inside the symbol budget.
-Continuation trade pages stay serial: page N+1 needs the cursor of page N.
+One symbol fans three independent reads before a decision: ``positionRisk``,
+``openOrders`` and ``openAlgoOrders``. They run at the same time, each on its
+own thread, inside the symbol budget. Every ``userTrades`` page is read
+serially by the caller after the fan returns (page N+1 needs the cursor of
+page N); no trade page is fanned.
 
 Thread ownership. A reader, its transport and its SQLite connection belong to
 the thread that created them (``guard._BoundReader`` and ``FencedConnection``

@@ -212,7 +212,7 @@ Detach (sign flip) and quarantine: same accounting — they keep exposure, slot 
 ### 3.5 Guard (protection loop)
 1. **Scope:** armed, identity-stamped, exec-linked Quick trades **including `WORKING_LIMIT`, `EXITING`, `SETTLING` and `SETTLE_PENDING`** intents.
    - Two lanes: a **fast lane** for `WORKING_LIMIT` (every `quick_limit_poll_s`; idle while limits are disabled) and a **protection lane** for open positions (every `quick_guard_interval_s`).
-   - Symbol-scoped reads per pass: `positionRisk(symbol)`, `openOrders(symbol)`, `openAlgoOrders(symbol)`, and `userTrades(symbol, fromId)` (§3.5.3). Never account-wide reads on a tight loop. Reads within one symbol run concurrently.
+   - Symbol-scoped reads per pass: `positionRisk(symbol)`, `openOrders(symbol)`, `openAlgoOrders(symbol)`, and `userTrades(symbol, fromId)` (§3.5.3). Never account-wide reads on a tight loop. Position, open-order, and open-algo reads run concurrently for each symbol. All trade pages are read in cursor order after those reads finish.
 2. **Coverage rule (v5/v6, trigger-source aware):**
    - **Covered** means an active **STOP_MARKET** on the closing side, `reduceOnly` (or an owner `closePosition=true` stop), with a covering quantity ≥ the bot-managed quantity, whose trigger is on the **protective side of the price that triggers it**:
      - our own stops and owner stops with `workingType=MARK_PRICE`: compare the trigger with the **current mark**;
