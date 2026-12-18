@@ -56,6 +56,7 @@ from jarvise_assist.quick_live.ledger import (
     _parse_trade,
     _position_amt,
     _position_side,
+    _PositionExcessPending,
     _read_from_id,
     _rollback_quietly,
     _run_facts,
@@ -70,6 +71,9 @@ logger = logging.getLogger(__name__)
 
 _MS_PER_S = 1000
 _BOTH = "BOTH"
+# Ingest reason for a concurrent read whose trade page lags its position. The
+# checkpoint reason is ``ledger_`` + this; it is a wait, never an ambiguity.
+POSITION_EXCESS_PENDING = "position_excess_pending"
 
 Marks = tuple[tuple[str, int | None, int | None, int | None], ...]
 
@@ -176,6 +180,7 @@ class SymbolRead:
     floor: int | None
     scoped: ScopedReader
     wave: Budget
+    concurrent: bool = False
 
 
 def _attempt(call: Callable[[], Any]) -> tuple[Any, bool]:
@@ -294,6 +299,7 @@ def read_symbol(
         floor=floor,
         scoped=scoped,
         wave=wave,
+        concurrent=fan is not None,
     )
 
 
@@ -442,7 +448,16 @@ def _bind(read: SymbolRead) -> BoundRead | LedgerResult:
     if missing:
         return LedgerResult(False, "snapshot_time")
     trade_s = max((trade.trade_id for trade in read.trades), default=read.last_known)
-    return BoundRead(read.symbol, read.server_ms, trade_s, amt, read.trades, version, read.algos)
+    return BoundRead(
+        read.symbol,
+        read.server_ms,
+        trade_s,
+        amt,
+        read.trades,
+        version,
+        read.algos,
+        concurrent=read.concurrent,
+    )
 
 
 def _observed_lookups(
@@ -555,6 +570,9 @@ def ingest_symbol_read(
         return LedgerResult(True, "ingested")
     except _WatermarkConflict:
         return LedgerResult(False, "watermark")
+    except _PositionExcessPending:
+        # The transaction rolled back: no fill, watermark or ownership change.
+        return LedgerResult(False, POSITION_EXCESS_PENDING)
     except LedgerIoError:
         _rollback_quietly(conn)
         return LedgerResult(False, "reader_io")

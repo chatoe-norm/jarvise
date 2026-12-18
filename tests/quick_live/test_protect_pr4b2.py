@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests.quick_live.fake_binance import FakeBinance
 from tests.quick_live.http_guard import install_socket_guard
 from tests.quick_live.protect_world import (
     INTENT,
@@ -30,7 +31,7 @@ from tests.quick_live.protect_world import (
 )
 from tests.quick_live.support import arm, connect
 
-from jarvise_assist.futures import SymbolFilters
+from jarvise_assist.futures import FuturesPosition, SymbolFilters
 from jarvise_assist.quick_live import protect_paper
 from jarvise_assist.quick_live.alerts import Alerter, alert_text
 from jarvise_assist.quick_live.client import PaperAdapter
@@ -741,3 +742,114 @@ def test_the_residual_alert_names_the_symbol_and_quantity() -> None:
     assert refused != unproven
     # Other kinds ignore the quantity argument.
     assert alert_text("close_failed", "BTCUSDT", "9") == alert_text("close_failed", "BTCUSDT")
+
+
+class _LaggedTradesReader:
+    """FakeBinance serves positionRisk and userTrades independently."""
+
+    def __init__(self, venue: FakeBinance, world: World) -> None:
+        self.venue = venue
+        self.world = world
+
+    def position_risk(self, *, symbol: str, timeout_s: int) -> list[FuturesPosition]:
+        return self.venue.position_risk(symbol=symbol)
+
+    def user_trades(self, *, symbol: str, from_id: int | None, limit: int, timeout_s: int) -> Any:
+        return self.venue.user_trades(symbol=symbol, from_id=from_id, limit=limit)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.world, name)
+
+
+@pytest.mark.parametrize(
+    ("initial_qty", "order_id"),
+    [("0", "55"), ("0.5", "55"), ("0.5", "999")],
+    ids=["first-bot-fill", "additional-bot-fill", "owner-fill"],
+)
+def test_concurrent_position_excess_waits_for_its_trade(
+    tmp_path: Path, initial_qty: str, order_id: str
+) -> None:
+    from tests.quick_live.test_protect_ledger import VENUE, WALL, _ctx, _ingest, _setup, _trade
+
+    from jarvise_assist.quick_live.ledger import project
+    from jarvise_assist.quick_live.protect_core import take_checkpoint
+
+    conn, fp, exchange = _setup(tmp_path, "lagged-trades.db")
+    work = LaneWork()
+    try:
+        exchange.trades.clear()
+        base = Decimal(initial_qty)
+        if base:
+            _trade(exchange, 9, initial_qty)
+            exchange.set_position(initial_qty)
+            assert _ingest(conn, fp, exchange).ok
+        observed = base + Decimal("0.5")
+        before = conn.execute("SELECT * FROM assist_quick_ledger_watermark").fetchall()
+
+        texts: list[str] = []
+        ctx, world = _ctx(conn, fp, exchange, texts)
+        venue = FakeBinance()
+        venue.positions = [
+            FuturesPosition(
+                SYMBOL,
+                "BOTH",
+                observed,
+                Decimal("100"),
+                Decimal("100"),
+                update_time_ms=exchange.positions[0].update_time_ms + 1,
+            )
+        ]
+        venue.trades = list(exchange.trades)
+        ctx.reader = _LaggedTradesReader(venue, world)
+        ctx.read_fan = ReadFan(
+            db_path=_db_file(conn),
+            venue=VENUE,
+            account_fp=fp,
+            factory=lambda *_: (_LaggedTradesReader(venue, world), None),
+            work=work,
+            cap=4,
+        )
+
+        # The newer position is visible throughout this pass. Its fill is
+        # missing even if the protective task asks for another checkpoint.
+        assert restore_stop(ctx).status == "incomplete"
+        assert restore_stop(ctx).status == "incomplete"
+        assert world.wire == []
+        unproven = take_checkpoint(ctx)
+        assert not unproven.complete and unproven.owner_qty == Decimal("0")
+        assert project(conn, VENUE, fp, now_ms=WALL).open_qty(SYMBOL) == base
+        assert conn.execute("SELECT * FROM assist_quick_ledger_watermark").fetchall() == before
+        assert conn.execute("SELECT COUNT(*) FROM assist_quick_fill WHERE trade_id=10").fetchone()[0] == 0
+        assert len(texts) <= 1
+
+        # Publish the trade on the next pass. The bot's fill has only orderId
+        # to identify it. The owner's orderId has no matching bot attempt.
+        _trade(exchange, 10, "0.5", order_id=order_id)
+        venue.trades = list(exchange.trades)
+        owner_fill = order_id == "999"
+        expected_bot = base if owner_fill else observed
+        assert restore_stop(ctx).status == "placed"
+        assert world.wire_names() == ["place_algo_stop"]
+        assert world.wire[0][1]["qty"] == expected_bot
+        assert "close_position" not in world.wire[0][1]
+        cp = take_checkpoint(ctx)
+        assert cp.complete, cp.reason
+        assert cp.bot_qty == expected_bot
+        assert cp.owner_qty == observed - expected_bot
+        fill = conn.execute("SELECT intent_id, order_id FROM assist_quick_fill WHERE trade_id=10").fetchone()
+        assert fill["order_id"] == order_id
+        assert fill["intent_id"] == (None if owner_fill else ctx.intent_id)
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM assist_quick_event "
+                "WHERE kind='protect_hold' AND json_extract(detail_json, '$.step')='quarantine'"
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            conn.execute("SELECT COUNT(*) FROM assist_quick_intent WHERE state='QUARANTINED'").fetchone()[0]
+            == 0
+        )
+    finally:
+        work.shutdown()
+        conn.close()

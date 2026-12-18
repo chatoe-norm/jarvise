@@ -45,7 +45,7 @@ from jarvise_assist.quick_live.protect_core import (
     take_checkpoint,
     tick_stop,
 )
-from jarvise_assist.quick_live.protect_ingest import strict_rows
+from jarvise_assist.quick_live.protect_ingest import POSITION_EXCESS_PENDING, strict_rows
 from jarvise_assist.quick_live.repo import ingest_outcome
 
 logger = logging.getLogger(__name__)
@@ -102,6 +102,10 @@ def restore_stop(ctx: ProtectCtx) -> RestoreResult:
             return RestoreResult("incomplete", "evidence_unconfirmed")
         if not cp.complete or cp.snap is None:
             emit(ctx, "protect_restore", "blocked", reason=cp.reason)
+            if cp.reason == f"ledger_{POSITION_EXCESS_PENDING}":
+                # The trade page lags the position: one deduplicated alert, then wait.
+                notify(ctx, "incomplete_checkpoint")
+                return RestoreResult("incomplete", cp.reason)
             notify(ctx, "incomplete_checkpoint")
             notify(ctx, "unprotected_blocked")
             return RestoreResult("incomplete", cp.reason)
