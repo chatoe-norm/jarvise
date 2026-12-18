@@ -85,9 +85,9 @@ class _Proxy:
 
     def _gate(self, name: str) -> None:
         self._log.append((name, threading.get_ident()))
-        if self._barrier is not None:
+        if self._barrier is not None and name != "user_trades":
             self._barrier.wait(timeout=3)
-        if self._stall is not None and name == "user_trades":
+        if self._stall is not None and name == "position_risk":
             self._stall.wait(timeout=10)
         if self._fail == name:
             raise OSError(name)
@@ -127,7 +127,7 @@ class ReadRig:
         self.book = Book("1")
         self.world = World(self.conn, self.clock, self.book)
         self.log: list[tuple[str, int]] = []
-        self.barrier: threading.Barrier | None = threading.Barrier(4)
+        self.barrier: threading.Barrier | None = threading.Barrier(3)
         self.fail: str | None = None
         self.stall: threading.Event | None = None
         self.builds = 0
@@ -153,7 +153,7 @@ class ReadRig:
         settings = dataclasses.replace(load_protect_settings(self.conn), **overrides)
         return read_symbol(
             self.conn,
-            _Proxy(self.world, self.log, None),
+            _Proxy(self.world, self.log, None, fail=self.fail),
             venue="demo",
             account_fp=self.fp,
             symbol=SYMBOL,
@@ -176,18 +176,39 @@ def reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     made.close()
 
 
-def test_the_four_base_reads_overlap_on_their_own_threads(reads: ReadRig) -> None:
+def test_position_and_books_overlap_before_the_first_trade_page(reads: ReadRig) -> None:
     got = reads.read()
-    # The barrier needs all four inside their reads at once. Serial reads time out
-    # at the barrier and come back as a failed read.
     assert isinstance(got, SymbolRead), got
-    names = {name for name, _tid in reads.log}
-    assert {"position_risk", "open_orders", "open_algo_orders", "user_trades"} <= names
-    gated = [tid for _name, tid in reads.log]
-    assert len(set(gated)) == 4
-    assert threading.get_ident() not in gated
-    # One reader per read, each built on the worker that used it.
-    assert reads.builds == 4
+    base, trades = reads.log[:-1], reads.log[-1]
+    assert {name for name, _tid in base} == {"position_risk", "open_orders", "open_algo_orders"}
+    worker_threads = {tid for _name, tid in base}
+    assert len(worker_threads) == 3
+    assert threading.get_ident() not in worker_threads
+    assert trades == ("user_trades", threading.get_ident())
+    assert reads.builds == 3
+
+
+@pytest.mark.parametrize("fail_trade_read", [False, True])
+def test_guard_pass_reads_its_first_trade_page_after_the_position_fan(
+    reads: ReadRig, fail_trade_read: bool
+) -> None:
+    from jarvise_assist.quick_live.guard import _load, _read_symbol
+
+    outcome = _read_symbol(
+        reads.conn,
+        _Proxy(reads.world, reads.log, None, fail="user_trades" if fail_trade_read else None),
+        "demo",
+        reads.fp,
+        SYMBOL,
+        _load(reads.conn),
+        None,
+        reads.clock.wall_ms(),
+        reads.clock.wall_ms(),
+        reads.fan(),
+    )
+    assert outcome.failed is fail_trade_read
+    assert reads.log[-1] == ("user_trades", threading.get_ident())
+    assert {name for name, _tid in reads.log[:-1]} == {"position_risk", "open_orders", "open_algo_orders"}
 
 
 def test_continuation_trade_pages_stay_serial_on_the_caller_thread(reads: ReadRig) -> None:
@@ -196,10 +217,8 @@ def test_continuation_trade_pages_stay_serial_on_the_caller_thread(reads: ReadRi
     got = reads.read(trades_page_limit=1)
     assert isinstance(got, SymbolRead), got
     pages = [tid for name, tid in reads.log if name == "user_trades"]
-    # Page one was read with the base reads (a worker). Page two follows it, here.
-    assert len(pages) == 2
-    assert pages[0] != threading.get_ident()
-    assert pages[1] == threading.get_ident()
+    # Both pages are read after the fan, on the caller thread.
+    assert pages == [threading.get_ident()] * 2
     assert [call[0] for call in reads.world.trade_calls][-1] == 12
 
 
@@ -239,7 +258,7 @@ def test_a_full_read_pool_refuses_the_read_it_cannot_start_and_does_not_hang(
     try:
         made.barrier = None
         got = made.read()
-        # Two reads fit, the other two are refused at submit: not read, so not proven.
+        # Two reads fit, the third is refused at submit: not read, so not proven.
         assert isinstance(got, LedgerResult)
         assert got.ok is False
     finally:
@@ -848,6 +867,125 @@ def test_concurrent_position_excess_waits_for_its_trade(
         )
         assert (
             conn.execute("SELECT COUNT(*) FROM assist_quick_intent WHERE state='QUARANTINED'").fetchone()[0]
+            == 0
+        )
+    finally:
+        work.shutdown()
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    ("leg", "observed_qty", "order_id"),
+    [("tp1", "0.5", "56"), ("sl", "0", "56"), ("owner", "0.75", "998"), ("persistent", "0.5", "999")],
+    ids=["tp1", "sl-to-flat", "owner-partial-close", "persistent-mismatch"],
+)
+def test_concurrent_position_reduction_waits_one_pass_for_its_trade(
+    tmp_path: Path, leg: str, observed_qty: str, order_id: str
+) -> None:
+    from tests.quick_live.test_ledger_matrix import _own
+    from tests.quick_live.test_protect_ledger import VENUE, WALL, _ctx, _ingest, _setup, _trade
+
+    from jarvise_assist.quick_live.ledger import project
+    from jarvise_assist.quick_live.protect_core import take_checkpoint
+
+    conn, fp, exchange = _setup(
+        tmp_path, "lagged-reduction.db", owner_trade="0.25" if leg == "owner" else None
+    )
+    work = LaneWork()
+    try:
+        if leg in {"tp1", "sl"}:
+            _own(conn, fp, order_id, leg=leg, client_id=f"cid-{leg}")
+        assert _ingest(conn, fp, exchange).ok
+        before = conn.execute("SELECT * FROM assist_quick_ledger_watermark").fetchall()
+        texts: list[str] = []
+        ctx, world = _ctx(conn, fp, exchange, texts)
+        ctx.sleep(0.01)  # The flat observation has no position updateTime.
+        venue = FakeBinance()
+        observed = Decimal(observed_qty)
+        # Binance can omit the position row entirely after a full close.
+        if observed:
+            venue.positions = [
+                FuturesPosition(
+                    SYMBOL,
+                    "BOTH",
+                    observed,
+                    Decimal("100"),
+                    Decimal("100"),
+                    update_time_ms=exchange.positions[0].update_time_ms + 1,
+                )
+            ]
+        venue.trades = list(exchange.trades)
+        ctx.reader = _LaggedTradesReader(venue, world)
+        ctx.read_fan = ReadFan(
+            db_path=_db_file(conn),
+            venue=VENUE,
+            account_fp=fp,
+            factory=lambda *_: (_LaggedTradesReader(venue, world), None),
+            work=work,
+            cap=4,
+        )
+        first = restore_stop(ctx)
+        assert first.status == "incomplete", first
+        assert first.detail != "ledger_position_mismatch"
+        assert world.wire == []
+        assert len(texts) <= 1
+        assert project(conn, VENUE, fp, now_ms=WALL).open_qty(SYMBOL) == Decimal("1")
+        assert conn.execute("SELECT * FROM assist_quick_ledger_watermark").fetchall() == before
+
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM assist_quick_event WHERE kind='quarantine_on' "
+                "OR (kind='protect_hold' AND json_extract(detail_json, '$.step')='quarantine')"
+            ).fetchone()[0]
+            == 0
+        )
+
+        # A new task on the next pass must see the same pending evidence.
+        next_ctx, _next_world = _ctx(conn, fp, exchange, texts)
+        next_ctx.sleep(10)
+        next_ctx.reader = ctx.reader
+        next_ctx.read_fan = ctx.read_fan
+        if leg == "persistent":
+            # A new observation of the same quantity must not renew the wait.
+            venue.positions = [
+                dataclasses.replace(
+                    venue.positions[0], update_time_ms=exchange.positions[0].update_time_ms + 2
+                )
+            ]
+        else:
+            _trade(
+                exchange,
+                11,
+                str(observed - Decimal("1.25" if leg == "owner" else "1")),
+                order_id=order_id,
+                time_ms=exchange.positions[0].update_time_ms + 1,
+            )
+            venue.trades = list(exchange.trades)
+        second = take_checkpoint(next_ctx)
+        assert world.wire == []
+        if leg == "persistent":
+            assert not second.complete and second.reason == "ledger_position_mismatch"
+        else:
+            if leg == "owner":
+                # Attribution succeeded. The existing external-close policy holds
+                # an intent when an actual owner reduction touches the bot share.
+                assert not second.complete and second.reason == "conflict"
+            else:
+                assert second.complete, second.reason
+                assert second.bot_qty == observed
+                assert second.owner_qty == 0
+            fill = conn.execute(
+                "SELECT intent_id, leg FROM assist_quick_fill WHERE trade_id=11 AND order_id=?", (order_id,)
+            ).fetchone()
+            assert fill is not None
+            assert fill["intent_id"] == (None if leg == "owner" else ctx.intent_id)
+            if leg != "owner":
+                assert fill["leg"] == leg
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM assist_quick_event "
+                "WHERE kind='protect_hold' AND json_extract(detail_json, '$.step')='quarantine'"
+            ).fetchone()[0]
             == 0
         )
     finally:

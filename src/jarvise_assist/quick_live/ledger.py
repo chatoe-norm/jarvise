@@ -139,7 +139,17 @@ class _PositionExcessPending(Exception):
 
     The trades page may simply predate the position. Raised inside the ledger
     transaction so every effect of the incomplete read rolls back.
+
+    ``evidence`` is set only for the one-time deferral of a same-side reduction
+    (the position is lower than its trades say, and the newest trade predates
+    the position). The guard-scoped caller rolls the fills back to its
+    savepoint and stores exactly this evidence, nothing else. Without it the
+    caller rolls everything back, as for the excess case.
     """
+
+    def __init__(self, evidence: dict[str, object] | None = None) -> None:
+        super().__init__("position_excess_pending")
+        self.evidence = evidence
 
 
 class _ClearNotReleased(Exception):
@@ -1869,6 +1879,106 @@ def _stored_qty(
     return total
 
 
+POSITION_REDUCTION_PENDING_OP = "position_reduction_pending"
+
+
+def _qty_text(value: Decimal) -> str:
+    return "0" if value == 0 else format(value.normalize(), "f")
+
+
+def _reduction_deferral(
+    conn: sqlite3.Connection,
+    bound: BoundRead,
+    *,
+    venue: str,
+    account_fp: str,
+    total: Decimal,
+    plan_start: int | None,
+    eps: Decimal,
+) -> dict[str, object] | None:
+    """Evidence to store when this read is the first of an identical reduction mismatch.
+
+    Applies to a concurrent read only: the stored trades sum to more absolute
+    quantity than the position, on the same side or with the position flat,
+    and the newest stored trade event is older than the position observation
+    (venue ``updateTime`` for an open position, the server clock for a flat or
+    absent one). Returns ``None`` when the read is an ordinary mismatch: not a
+    reduction, no comparable times, a newer trade, or the identical facts were
+    already deferred once. Runs inside the write transaction, so the lookup and
+    the later evidence write cannot interleave with another writer. Times of
+    observation are not part of the identity, so a moving flat observation
+    time cannot renew the deferral.
+    """
+    position = bound.position_amt
+    if _abs(total) - _abs(position) <= eps:
+        return None
+    if position != 0 and (total > 0) != (position > 0):
+        return None
+    flat = position == 0
+    observed = bound.server_ts if flat or bound.version_ms is None else bound.version_ms
+    if observed is None:
+        return None
+    clause = "trade_id>? AND " if plan_start is not None else ""
+    args: tuple[object, ...] = (venue, account_fp, bound.symbol)
+    if plan_start is not None:
+        args = (*args, plan_start)
+    row = conn.execute(
+        f"""
+        SELECT MAX(event_ts_ms) AS newest FROM assist_quick_fill
+        WHERE venue=? AND account_fp=? AND symbol=? AND {clause}trade_id<=?
+        """,  # noqa: S608 - clause is a fixed literal
+        (*args, bound.trade_s),
+    ).fetchone()
+    newest = None if row is None or row["newest"] is None else int(row["newest"])
+    if newest is None or newest >= observed:
+        return None
+    evidence: dict[str, object] = {
+        "op": POSITION_REDUCTION_PENDING_OP,
+        "account_fp": account_fp,
+        "trade_s": bound.trade_s,
+        "floor": plan_start,
+        "position": _qty_text(position),
+        "total": _qty_text(total),
+        "newest_trade_ms": newest,
+    }
+    if _reduction_recorded(conn, venue, bound.symbol, evidence):
+        return None
+    return evidence
+
+
+def _reduction_recorded(
+    conn: sqlite3.Connection, venue: str, symbol: str, evidence: Mapping[str, object]
+) -> bool:
+    """True when the latest stored deferral for this account and symbol is these exact facts."""
+    row = conn.execute(
+        """
+        SELECT detail_json FROM assist_quick_event
+        WHERE kind='resolve_defer' AND venue=? AND symbol=?
+          AND attempt_id IS NULL AND intent_id IS NULL
+          AND CASE WHEN json_valid(detail_json) THEN
+            json_extract(detail_json, '$.op')=? AND json_extract(detail_json, '$.account_fp')=?
+          END
+        ORDER BY id DESC LIMIT 1
+        """,
+        (venue, symbol, POSITION_REDUCTION_PENDING_OP, evidence["account_fp"]),
+    ).fetchone()
+    return row is not None and _defer_detail(row["detail_json"]) == dict(evidence)
+
+
+def _store_reduction_deferral(
+    conn: sqlite3.Connection, *, venue: str, symbol: str, evidence: Mapping[str, object], now_ms: int
+) -> None:
+    """Append the one deferral event. Inside the caller's transaction; no ledger fact is written."""
+    append_event_in_tx(
+        conn,
+        kind="resolve_defer",
+        now_ms=now_ms,
+        venue=venue,
+        symbol=symbol,
+        detail=dict(evidence),
+    )
+
+
 def _parent_query_count(conn: sqlite3.Connection, attempt_id: str, algo_id: str) -> int:
     rows = conn.execute(
         """
@@ -2106,6 +2216,21 @@ def reconcile_symbol_in_tx(
             same_side = total == 0 or (total > 0) == (bound.position_amt > 0)
             if same_side and _abs(bound.position_amt) - _abs(total) > settings.qty_epsilon:
                 raise _PositionExcessPending()
+            # A same-side reduction (or a flat position) while the newest stored
+            # trade predates the position: the trade page may lag a reducing
+            # fill. Defer once per identical facts; the next identical read is
+            # an ordinary mismatch.
+            evidence = _reduction_deferral(
+                conn,
+                bound,
+                venue=venue,
+                account_fp=account_fp,
+                total=total,
+                plan_start=plan_start,
+                eps=settings.qty_epsilon,
+            )
+            if evidence is not None:
+                raise _PositionExcessPending(evidence)
     else:
         history_ok = True
     if not history_ok:

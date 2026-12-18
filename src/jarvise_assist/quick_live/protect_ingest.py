@@ -26,10 +26,10 @@ One checkpoint is two steps:
 
 Concurrency. The guard reader and its transport are bound to the creating
 thread (``_BoundReader``), so one reader is never shared. With a
-``protect_reads.ReadFan`` the position, both order books and the first trade
-page run at the same time, each on a reader its own thread built, under the one
-symbol budget; continuation trade pages stay serial (each needs the previous
-cursor). Without a fan (tests, in-memory databases) the reads are serial on the
+``protect_reads.ReadFan`` only the position and both order books run at the
+same time, each on a reader its own thread built, under the one symbol budget;
+every ``userTrades`` page is then read serially on the caller's reader, after
+the fan returns. Without a fan (tests, in-memory databases) the reads are serial on the
 caller's reader. Either way any failed or missed read fails the whole read.
 """
 
@@ -61,6 +61,7 @@ from jarvise_assist.quick_live.ledger import (
     _rollback_quietly,
     _run_facts,
     _Snap,
+    _store_reduction_deferral,
     _Trade,
     _watermark_tuple,
     _WatermarkConflict,
@@ -74,6 +75,7 @@ _BOTH = "BOTH"
 # Ingest reason for a concurrent read whose trade page lags its position. The
 # checkpoint reason is ``ledger_`` + this; it is a wait, never an ambiguity.
 POSITION_EXCESS_PENDING = "position_excess_pending"
+_READ_SAVEPOINT = "quick_symbol_read"
 
 Marks = tuple[tuple[str, int | None, int | None, int | None], ...]
 
@@ -213,9 +215,9 @@ def read_symbol(
     ``trades_truncated`` (the page cap ended on a full page). None of them writes.
 
     ``fan`` is a ``protect_reads.ReadFan``. With it, ``positionRisk``,
-    ``openOrders``, ``openAlgoOrders`` and the first ``userTrades`` page run at
-    the same time on their own thread-owned readers (the clock read runs on
-    this thread meanwhile); later trade pages stay serial. Any failed or
+    ``openOrders`` and ``openAlgoOrders`` run at the same time on their own
+    thread-owned readers (the clock read runs on this thread meanwhile); all
+    ``userTrades`` pages are then read serially on ``reader``. Any failed or
     missed read fails the whole read. With no fan the reads are serial, on
     ``reader``, exactly as before.
     """
@@ -233,14 +235,13 @@ def read_symbol(
     timeout = wave.timeout()
     if timeout is None:
         return LedgerResult(False, "read_budget")
-    first_page: tuple[Any, bool] | None = None
     orders: list[dict[str, Any]] | None
     algos: list[dict[str, Any]] | None
     if fan is not None:
-        fanned = _read_base_concurrent(fan, scoped, symbol, from_id, settings, wave, timeout)
+        fanned = _read_base_concurrent(fan, scoped, symbol, settings, wave, timeout)
         if isinstance(fanned, LedgerResult):
             return fanned
-        server, positions, orders, algos, first_page = fanned
+        server, positions, orders, algos = fanned
     else:
         server, ok = _attempt(scoped.server_time_ms)
         if not ok or type(server) is not int or server <= 0:
@@ -282,7 +283,7 @@ def read_symbol(
     pages_budget = Budget(
         clock, settings.trades_max_pages * settings.read_timeout_s * _MS_PER_S, settings.read_timeout_s
     )
-    walked = _walk_pages(scoped, symbol, from_id, settings, pages_budget, first_page)
+    walked = _walk_pages(scoped, symbol, from_id, settings, pages_budget)
     if isinstance(walked, LedgerResult):
         return walked
     trades, pages = walked
@@ -307,19 +308,19 @@ def _read_base_concurrent(
     fan: Any,
     scoped: ScopedReader,
     symbol: str,
-    from_id: int | None,
     settings: ScopeSettings,
     wave: Budget,
     timeout: int,
-) -> tuple[int, list[Any], list[dict[str, Any]], list[dict[str, Any]], tuple[Any, bool]] | LedgerResult:
-    """Clock (this thread) plus the four base reads (own threads), one wave.
+) -> tuple[int, list[Any], list[dict[str, Any]], list[dict[str, Any]]] | LedgerResult:
+    """Clock (this thread) plus the three base reads (own threads), one wave.
 
-    Returns ``(server_ms, positions, orders, algos, first_trade_page)`` or the
-    failure. The fan owns its threads; ``scoped`` is only used for the clock,
-    on this thread's reader. The first trade page is returned unjudged as
-    ``(rows, ok)`` for ``_walk_pages``.
+    The three reads are ``positionRisk``, ``openOrders`` and ``openAlgoOrders``.
+
+    Returns ``(server_ms, positions, orders, algos)`` or the failure. The fan
+    owns its threads; ``scoped`` is only used for the clock, on this thread's
+    reader. No ``userTrades`` page is read here: every page is read serially by
+    the caller after the fan returns.
     """
-    limit = settings.trades_page_limit
 
     def positions_job(reader: Any) -> Any:
         return ScopedReader(reader, symbol).position_risk(timeout)
@@ -334,11 +335,8 @@ def _read_base_concurrent(
             lambda **kw: inner.open_algo_orders(kw["timeout_s"]), symbol=symbol, timeout_s=timeout
         )
 
-    def trades_job(reader: Any) -> Any:
-        return ScopedReader(reader, symbol).user_trades(from_id, limit, timeout)
-
     results, clock_value = fan.run(
-        {"position": positions_job, "orders": orders_job, "algos": algos_job, "trades": trades_job},
+        {"position": positions_job, "orders": orders_job, "algos": algos_job},
         budget_s=settings.symbol_budget_s,
         local=lambda: _attempt(scoped.server_time_ms),
     )
@@ -362,10 +360,7 @@ def _read_base_concurrent(
         return LedgerResult(False, "read_failed", detail="open_algo_orders")
     if wave.timeout() is None:
         return LedgerResult(False, "read_budget")
-    trades = results["trades"]
-    if trades.missed:
-        return LedgerResult(False, "trade_budget")
-    return server, positions, orders, algos, (trades.value, trades.ok)
+    return server, positions, orders, algos
 
 
 def _read_page(scoped: ScopedReader, from_id: int | None, limit: int, timeout_s: int) -> tuple[Any, bool]:
@@ -383,27 +378,18 @@ def _walk_pages(
     from_id: int | None,
     settings: ScopeSettings,
     budget: Budget,
-    first: tuple[Any, bool] | None = None,
 ) -> tuple[tuple[_Trade, ...], int] | LedgerResult:
-    """At most ``trades_max_pages`` sequential pages. A full last page is not complete.
-
-    ``first`` is page one when it was already read at the same time as the base
-    reads. It counts as a page; every later page is read here, one after the other.
-    """
+    """At most ``trades_max_pages`` sequential pages. A full last page is not complete."""
     collected: list[_Trade] = []
     seen: set[int] = set()
     cursor = from_id
     used = 0
     limit = settings.trades_page_limit
     while used < settings.trades_max_pages:
-        if first is not None:
-            batch, ok = first
-            first = None
-        else:
-            timeout = budget.timeout()
-            if timeout is None:
-                return LedgerResult(False, "trade_budget")
-            batch, ok = _read_page(scoped, cursor, limit, timeout)
+        timeout = budget.timeout()
+        if timeout is None:
+            return LedgerResult(False, "trade_budget")
+        batch, ok = _read_page(scoped, cursor, limit, timeout)
         if not ok or type(batch) is not list:
             return LedgerResult(False, "trade_read_failed")
         used += 1
@@ -530,6 +516,8 @@ def ingest_symbol_read(
     if isinstance(bound, LedgerResult):
         return bound
     symbol = read.symbol
+    deferred = False
+    reason: str | None = None
     try:
         with _ledger_tx(conn, resolved):
             if _marks_moved(conn, venue, account_fp, {symbol: read.marks}):
@@ -537,34 +525,58 @@ def ingest_symbol_read(
             floors = _generation_floors(conn, venue, account_fp, (symbol,), resolved, now_ms=now_ms)
             if floors.get(symbol) != read.floor:
                 raise _WatermarkConflict()
-            for row, payload in _observed_lookups(conn, read, venue=venue, account_fp=account_fp):
-                _apply_lookup(
-                    conn, row, payload, venue=venue, account_fp=account_fp, now_ms=now_ms, settings=resolved
+            # Everything below up to the fold is undone by the savepoint when a
+            # same-side reduction is deferred; only the deferral event survives,
+            # in this same write transaction (no fill, watermark or ownership).
+            conn.execute(f"SAVEPOINT {_READ_SAVEPOINT}")
+            try:
+                for row, payload in _observed_lookups(conn, read, venue=venue, account_fp=account_fp):
+                    _apply_lookup(
+                        conn,
+                        row,
+                        payload,
+                        venue=venue,
+                        account_fp=account_fp,
+                        now_ms=now_ms,
+                        settings=resolved,
+                    )
+                snap = _Snap(
+                    read.server_ms,
+                    read.server_ms,
+                    {symbol: bound},
+                    read.orders,
+                    read.algos,
+                    read.positions,
+                    (),
+                    {},
+                    (),
                 )
-            snap = _Snap(
-                read.server_ms,
-                read.server_ms,
-                {symbol: bound},
-                read.orders,
-                read.algos,
-                read.positions,
-                (),
-                {},
-                (),
-            )
-            reason = _run_facts(
-                conn,
-                snap,
-                [],
-                venue=venue,
-                account_fp=account_fp,
-                now_ms=now_ms,
-                settings=resolved,
-                alert=None,
-                store_income=False,
-                children=(),
-                floor_symbols=frozenset({symbol}) if read.floor is not None else frozenset(),
-            )
+                reason = _run_facts(
+                    conn,
+                    snap,
+                    [],
+                    venue=venue,
+                    account_fp=account_fp,
+                    now_ms=now_ms,
+                    settings=resolved,
+                    alert=None,
+                    store_income=False,
+                    children=(),
+                    floor_symbols=frozenset({symbol}) if read.floor is not None else frozenset(),
+                )
+            except _PositionExcessPending as pending:
+                if pending.evidence is None:
+                    raise
+                conn.execute(f"ROLLBACK TO SAVEPOINT {_READ_SAVEPOINT}")
+                conn.execute(f"RELEASE SAVEPOINT {_READ_SAVEPOINT}")
+                _store_reduction_deferral(
+                    conn, venue=venue, symbol=symbol, evidence=pending.evidence, now_ms=now_ms
+                )
+                deferred = True
+            else:
+                conn.execute(f"RELEASE SAVEPOINT {_READ_SAVEPOINT}")
+        if deferred:
+            return LedgerResult(False, POSITION_EXCESS_PENDING)
         if reason is not None:
             return LedgerResult(False, reason)
         return LedgerResult(True, "ingested")

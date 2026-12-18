@@ -1327,24 +1327,22 @@ def _read_symbol(
     book = _book_snapshot(conn, venue, account_fp, symbol, tick(), settings.core)
     # Base reads share the symbol budget, and that budget starts at submit.
     base_budget = settings.symbol_budget_s * 1000
-    first_page: tuple[Any, bool] | None = None
     if fan is not None:
-        # §3.5.1: positionRisk, openOrders, openAlgoOrders and the first
-        # userTrades page at the same time, each on its own thread-owned reader.
+        # §3.5.1: positionRisk, openOrders and openAlgoOrders at the same time,
+        # each on its own thread-owned reader. Every userTrades page is read
+        # serially on this thread afterwards (``_trades_complete``).
         timeout_s = _timeout(settings, tick, origin_ms, base_budget)
         if timeout_s is None:
             return _failed_outcome(book, settings)
         fanned = _fan_base(
             fan,
             symbol,
-            settings,
-            _trade_cursor(conn, venue, account_fp, symbol),
             timeout_s,
             max(0, base_budget - (tick() - origin_ms)),
         )
         if fanned is None or _budget_spent(tick, origin_ms, base_budget):
             return _failed_outcome(book, settings)
-        positions, orders, algos, first_page = fanned
+        positions, orders, algos = fanned
     else:
         positions, pos_ok = _call(
             reader.position_risk, symbol=symbol, timeout_s=_timeout(settings, tick, origin_ms, base_budget)
@@ -1378,9 +1376,21 @@ def _read_symbol(
             acquired_ms = tick()
     trade_origin = tick()
     trade_budget = settings.max_pages * settings.read_timeout_s * 1000
-    complete = _trades_complete(
-        reader, conn, venue, account_fp, symbol, settings, tick, trade_origin, trade_budget, first_page
+    trades_complete = _trades_complete(
+        reader,
+        conn,
+        venue,
+        account_fp,
+        symbol,
+        settings,
+        tick,
+        trade_origin,
+        trade_budget,
+        strict=fan is not None,
     )
+    if fan is not None and trades_complete is None:
+        return _failed_outcome(book, settings)
+    complete = trades_complete is True
     mark, qty, side, entry = _position_fields(list(positions or []))
     resolve_origin = tick()
     attempts, aged, unknown = _query_attempts(
@@ -1428,30 +1438,23 @@ def _read_symbol(
 def _fan_base(
     fan: Any,
     symbol: str,
-    settings: _PassSettings,
-    cursor: int | None,
     timeout_s: int,
     budget_ms: int,
-) -> tuple[list[Any], list[Any], list[Any], tuple[Any, bool]] | None:
-    """The four base reads at once. None when any read fails or misses its budget."""
+) -> tuple[list[Any], list[Any], list[Any]] | None:
+    """The three base reads at once. None when any read fails or misses its budget."""
     jobs: dict[str, Callable[[Any], Any]] = {
         "position": lambda r: r.position_risk(symbol=symbol, timeout_s=timeout_s),
         "orders": lambda r: r.open_orders(symbol=symbol, timeout_s=timeout_s),
         "algos": lambda r: r.open_algo_orders(symbol=symbol, timeout_s=timeout_s),
-        "trades": lambda r: r.user_trades(
-            symbol=symbol, from_id=cursor, limit=settings.page_limit, timeout_s=timeout_s
-        ),
     }
     results, _local = fan.run(jobs, budget_s=budget_ms / 1000)
     for name in jobs:
         if not results[name].ok or not isinstance(results[name].value, list):
             return None
-    trades = results["trades"]
     return (
         list(results["position"].value or []),
         list(results["orders"].value or []),
         list(results["algos"].value or []),
-        (trades.value, trades.ok),
     )
 
 
@@ -1580,27 +1583,24 @@ def _trades_complete(
     clock: Clock,
     start: int,
     budget_ms: int,
-    first_page: tuple[Any, bool] | None = None,
-) -> bool:
+    *,
+    strict: bool = False,
+) -> bool | None:
+    """True for no new trades, False for new trades, None when the read was incomplete."""
     cursor = _trade_cursor(conn, venue, account_fp, symbol)
     saw_trade = False
     for _page in range(settings.max_pages):
-        if first_page is not None:
-            # Page one was read with the base reads; later pages are serial.
-            rows, page_ok = first_page
-            first_page = None
-            if not page_ok or type(rows) is not list:
-                return False
-        else:
-            timeout_s = _timeout(settings, clock, start, budget_ms)
-            if timeout_s is None:
-                return False
-            try:
-                rows = reader.user_trades(
-                    symbol=symbol, from_id=cursor, limit=settings.page_limit, timeout_s=timeout_s
-                )
-            except (QuickReadError, TimeoutError, OSError, TypeError):
-                return False
+        timeout_s = _timeout(settings, clock, start, budget_ms)
+        if timeout_s is None:
+            return None
+        try:
+            rows = reader.user_trades(
+                symbol=symbol, from_id=cursor, limit=settings.page_limit, timeout_s=timeout_s
+            )
+        except (QuickReadError, TimeoutError, OSError, TypeError):
+            return None
+        if strict and (type(rows) is not list or _budget_spent(clock, start, budget_ms)):
+            return None
         # A short page is the end of the HTTP stream, not an ownership proof.
         # Any fetched trade stays unattributed until 4b, so it cannot complete
         # the checkpoint. An empty short page is the proof that nothing new arrived.
@@ -1610,9 +1610,9 @@ def _trades_complete(
             return not saw_trade
         last_id = _trade_id(rows[-1])
         if last_id is None:
-            return False
+            return None
         cursor = last_id + 1
-    return False
+    return None
 
 
 def _query_attempts(
