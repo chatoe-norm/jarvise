@@ -1,0 +1,547 @@
+"""A one-symbol fake venue for the PR-4b protective tests. No socket, no key, no real order.
+
+``World`` is both the guard reader (every read takes an optional ``timeout_s``)
+and the writer. Its writes go through the real ``run_fenced_dispatch``, so
+the attempt row, the lease check, the replacement rules and the bounded
+duplicate rules are the production ones. Only the last hop (the send) is
+scripted: ``script`` holds the outcome of the next writes.
+
+Outcomes: ``accept`` (applied, status NEW), ``accept_lost`` (applied, answer
+lost), ``lost`` (not applied, answer lost), ``reject``, ``reduce_only``,
+``would_trigger`` (terminal rejects), ``rest`` (an order that rests, no fill).
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from decimal import Decimal
+from types import SimpleNamespace
+from typing import Any
+
+from jarvise_assist.futures import FuturesPosition, SymbolFilters
+from jarvise_assist.quick_live.alerts import Alerter
+from jarvise_assist.quick_live.client import UnfencedWrite
+from jarvise_assist.quick_live.errors import (
+    NOT_SENT,
+    REDUCE_ONLY_REJECTED,
+    STOP_WOULD_TRIGGER,
+    TERMINAL_REJECT,
+    UNKNOWN,
+)
+from jarvise_assist.quick_live.fence import OutcomeView
+from jarvise_assist.quick_live.guard_core import GuardCoreSettings, GuardSnapshot
+from jarvise_assist.quick_live.protect_core import ProtectCtx, load_protect_settings
+from jarvise_assist.quick_live.protect_gate import ROUTE_EXCHANGE, ROUTE_PAPER, WriteRoute
+from jarvise_assist.quick_live.repo import run_fenced_dispatch, set_intent_state
+from jarvise_assist.quick_live.transport import QuickReadError, QuickTransportError
+
+SYMBOL = "BTCUSDT"
+INTENT = "aei_abcdef123456"
+VENUE = "demo"
+
+
+class TClock:
+    def __init__(self, wall: int = 2_000_000, mono: int = 9_000_000) -> None:
+        self.wall = wall
+        self.mono = mono
+
+    def wall_ms(self) -> int:
+        return self.wall
+
+    def mono_ms(self) -> int:
+        return self.mono
+
+    def sleep(self, seconds: float) -> None:
+        self.wall += int(seconds * 1000)
+        self.mono += int(seconds * 1000)
+
+
+class Book:
+    """What the patched ledger says the bot holds."""
+
+    def __init__(self, bot_qty: str = "1", side: str = "long") -> None:
+        self.bot_qty = Decimal(bot_qty)
+        self.side = side
+        self.generation = 0
+        self.pending = False
+        self.conflict = False
+        self.ingest_ok = True
+        self.ingest_reason = "stale"
+
+    def snapshot(self, symbol: str) -> GuardSnapshot:
+        return GuardSnapshot(
+            symbol=symbol,
+            phase="OPEN" if self.bot_qty > 0 else "FLAT",
+            side=self.side,
+            bot_qty=self.bot_qty,
+            exchange_qty=None,
+            intent_id=INTENT if self.bot_qty > 0 else None,
+            generation=self.generation,
+            pending=self.pending,
+            conflict=self.conflict,
+        )
+
+
+class World:
+    def __init__(self, conn: sqlite3.Connection, clock: TClock, book: Book) -> None:
+        self.conn = conn
+        self.clock = clock
+        self.book = book
+        self.position = Decimal("1")
+        self.mark = Decimal("100")
+        self.entry = Decimal("100")
+        self.algos: list[dict[str, Any]] = []
+        self.orders: list[dict[str, Any]] = []
+        self.script: list[str] = []
+        self.wire: list[tuple[str, dict[str, Any]]] = []
+        self.query_status: dict[str, str] = {}
+        self.fill_fraction = Decimal("1")
+        self.fresh_trades: list[dict[str, Any]] = []
+        self.read_fails = False
+        # How the two order-list reads answer: "ok", "error" (raises) or "malformed" (not a list).
+        self.orders_mode = "ok"
+        self.algos_mode = "ok"
+        # When set, the algo-order read switches to this mode right after the next write lands.
+        self.algos_mode_after_write: str | None = None
+        # Final ``executedQty`` the venue reports per entry client id; None means "not asked".
+        self.executed: dict[str, str] = {}
+        self.query_fails = False
+        # True records every ``strict`` value the two order reads were called with.
+        self.strict_seen: list[bool] = []
+        self.cancel_is_noop = False
+        # Every read the venue saw: (method, symbol argument). A guard checkpoint
+        # may only ever show the one symbol here and none of the account reads.
+        self.read_log: list[tuple[str, str | None]] = []
+        # (from_id, limit) of every trade page asked.
+        self.trade_calls: list[tuple[int | None, int | None]] = []
+        # When not empty, each ``user_trades`` call returns the next page from here.
+        self.trade_script: list[list[dict[str, Any]]] = []
+        # ``last`` is None until a test sets it; ``last_fails`` models an unreadable last price.
+        self.last: Decimal | None = Decimal("100")
+        self.last_fails = False
+        # Seconds every write (the send hop) takes on the test clock.
+        self.write_delay_s = 0.0
+        # Seconds every read takes, and how many reads were made.
+        self.read_delay_s = 0.0
+        self.reads = 0
+        # The read count at each wire write: strictly rising means a fresh re-read between writes.
+        self.reads_at_write: list[int] = []
+        # One ordered log of wire writes and alert texts, to pin operation order.
+        self.timeline: list[str] = []
+        # The reply_markup of every alert text, in send order (None for a plain text).
+        self.markups: list[dict[str, Any] | None] = []
+        self._next_id = 1000
+
+    # -- reads (guard reader and ledger reader surface) --------------------
+    def position_risk(self, *, symbol: str | None = None, timeout_s: int = 3) -> list[FuturesPosition]:
+        del timeout_s
+        self.read_log.append(("position_risk", symbol))
+        self._read()
+        if self.read_fails:
+            raise OSError("read")
+        if self.position == 0:
+            return []
+        return [FuturesPosition(SYMBOL, "BOTH", self.position, self.entry, self.mark)]
+
+    def open_orders(
+        self, *, symbol: str | None = None, strict: bool = False, timeout_s: int = 3
+    ) -> list[dict[str, Any]]:
+        del timeout_s
+        self.read_log.append(("open_orders", symbol))
+        self._read()
+        self.strict_seen.append(strict)
+        if self.orders_mode == "error":
+            raise QuickReadError("open_orders")
+        if self.orders_mode == "malformed":
+            return {"code": -1}  # type: ignore[return-value]
+        return [dict(row) for row in self.orders]
+
+    def open_algo_orders(
+        self, *, symbol: str | None = None, strict: bool = False, timeout_s: int = 3
+    ) -> list[dict[str, Any]]:
+        del timeout_s
+        self.read_log.append(("open_algo_orders", symbol))
+        self._read()
+        self.strict_seen.append(strict)
+        if self.algos_mode == "error":
+            raise QuickReadError("open_algo_orders")
+        if self.algos_mode == "malformed":
+            return ["not-a-row"]  # type: ignore[list-item]
+        return [dict(row) for row in self.algos]
+
+    def last_price(self, symbol: str, timeout_s: int = 3) -> Decimal | None:
+        del timeout_s
+        self.read_log.append(("last_price", symbol))
+        self._read()
+        if self.last_fails:
+            raise OSError("last")
+        return self.last
+
+    def _read(self) -> None:
+        self.reads += 1
+        if self.read_delay_s:
+            self.clock.sleep(self.read_delay_s)
+
+    def user_trades(
+        self, *, symbol: str, from_id: int | None = None, limit: int | None = None, timeout_s: int = 3
+    ) -> list[dict[str, Any]]:
+        del timeout_s
+        self.read_log.append(("user_trades", symbol))
+        self.trade_calls.append((from_id, limit))
+        if self.trade_script:
+            return [dict(row) for row in self.trade_script.pop(0)]
+        return [dict(row) for row in self.fresh_trades]
+
+    def query_order(
+        self, *, symbol: str, orig_client_order_id: str, timeout_s: int = 3
+    ) -> dict[str, Any] | None:
+        del timeout_s
+        self.read_log.append(("query_order", symbol))
+        if self.query_fails:
+            raise QuickReadError("query_order")
+        answer: dict[str, Any] | None
+        if any(row["clientOrderId"] == orig_client_order_id for row in self.orders):
+            answer = {"status": "NEW"}
+        else:
+            status = self.query_status.get(orig_client_order_id)
+            answer = None if status is None else {"status": status}
+        if answer is not None and orig_client_order_id in self.executed:
+            answer["executedQty"] = self.executed[orig_client_order_id]
+        return answer
+
+    def query_algo_order(
+        self,
+        *,
+        symbol: str,
+        client_algo_id: str | None = None,
+        algo_id: str | None = None,
+        timeout_s: int = 3,
+    ) -> dict[str, Any] | None:
+        del algo_id, timeout_s
+        self.read_log.append(("query_algo_order", symbol))
+        if any(row["clientAlgoId"] == client_algo_id for row in self.algos):
+            return {"algoStatus": "NEW"}
+        status = self.query_status.get(str(client_algo_id))
+        return None if status is None else {"algoStatus": status}
+
+    def income(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
+        self.read_log.append(("income", symbol))
+        return []
+
+    def server_time_ms(self) -> int:
+        self.read_log.append(("server_time_ms", None))
+        return self.clock.wall
+
+    def position_risk_u(self, symbol: str) -> str | None:
+        self.read_log.append(("position_risk_u", symbol))
+        return None
+
+    def close(self) -> None:
+        return None
+
+    def symbol_filters(self, symbol: str) -> SymbolFilters:
+        del symbol
+        return SymbolFilters(
+            step_size=Decimal("0.001"),
+            min_qty=Decimal("0.001"),
+            min_notional=Decimal("5"),
+            tick_size=Decimal("0.1"),
+        )
+
+    # -- scripted owner actions -------------------------------------------
+    def owner_stop(
+        self,
+        *,
+        qty: str = "1",
+        trigger: str = "90",
+        client: str = "owner-stop-1",
+        working_type: str = "MARK_PRICE",
+        side: str = "SELL",
+    ) -> None:
+        self._add_algo(client, side, Decimal(qty), Decimal(trigger), working_type)
+
+    def owner_cancel(self, client_id: str) -> None:
+        self.algos = [row for row in self.algos if row["clientAlgoId"] != client_id]
+        self.query_status[client_id] = "CANCELED"
+
+    # -- writes (fenced) ---------------------------------------------------
+    def place_algo_stop(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        qty: Decimal,
+        trigger: Decimal,
+        order_type: str,
+        client_id: str,
+        dispatch: Any = None,
+    ) -> dict[str, Any]:
+        info = {
+            "symbol": symbol,
+            "side": side,
+            "qty": qty,
+            "trigger": trigger,
+            "order_type": order_type,
+            "client_id": client_id,
+        }
+        return self._write(
+            "place_algo_stop", dispatch, info, lambda: self._add_algo(client_id, side, qty, trigger)
+        )
+
+    def market_order(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        qty: Decimal,
+        reduce_only: bool = False,
+        client_id: str,
+        dispatch: Any = None,
+    ) -> dict[str, Any]:
+        info = {
+            "symbol": symbol,
+            "side": side,
+            "qty": qty,
+            "reduce_only": reduce_only,
+            "client_id": client_id,
+        }
+        return self._write(
+            "market_order", dispatch, info, lambda: self._fill(side, qty), rest=lambda: self._rest(client_id)
+        )
+
+    def cancel_algo(self, *, symbol: str, algo_id: str | int, dispatch: Any = None) -> dict[str, Any]:
+        info = {"symbol": symbol, "algo_id": str(algo_id)}
+        return self._write("cancel_algo", dispatch, info, lambda: self._drop(str(algo_id), algo=True))
+
+    def cancel_order(self, *, symbol: str, order_id: str | int, dispatch: Any = None) -> dict[str, Any]:
+        info = {"symbol": symbol, "order_id": str(order_id)}
+        return self._write("cancel_order", dispatch, info, lambda: self._drop(str(order_id), algo=False))
+
+    # -- internals ---------------------------------------------------------
+    def _add_algo(
+        self, client: str, side: str, qty: Decimal, trigger: Decimal, working_type: str = "MARK_PRICE"
+    ) -> None:
+        self._next_id += 1
+        self.algos.append(
+            {
+                "clientAlgoId": client,
+                "algoId": str(self._next_id),
+                "orderType": "STOP_MARKET",
+                "side": side,
+                "reduceOnly": True,
+                "closePosition": False,
+                "quantity": str(qty),
+                "triggerPrice": str(trigger),
+                "workingType": working_type,
+                "algoStatus": "NEW",
+            }
+        )
+
+    def _rest(self, client_id: str) -> None:
+        self._next_id += 1
+        self.orders.append(
+            {"clientOrderId": client_id, "orderId": str(self._next_id), "type": "LIMIT", "side": "BUY"}
+        )
+
+    def _fill(self, side: str, qty: Decimal) -> None:
+        moved = (qty * self.fill_fraction).quantize(Decimal("0.001"))
+        sign = Decimal(1) if self.position > 0 else Decimal(-1)
+        self.position -= sign * moved
+        # The ledger re-reads the fill on the next checkpoint.
+        self.book.bot_qty = max(Decimal("0"), self.book.bot_qty - moved)
+
+    def _drop(self, exchange_id: str, *, algo: bool) -> None:
+        if self.cancel_is_noop:
+            return
+        key = "algoId" if algo else "orderId"
+        client_key = "clientAlgoId" if algo else "clientOrderId"
+        rows = self.algos if algo else self.orders
+        for row in list(rows):
+            if row[key] == exchange_id:
+                rows.remove(row)
+                self.query_status[str(row[client_key])] = "CANCELED"
+
+    def _write(
+        self,
+        name: str,
+        dispatch: Any,
+        info: dict[str, Any],
+        effect: Any,
+        *,
+        rest: Any = None,
+    ) -> dict[str, Any]:
+        if dispatch is None:
+            raise UnfencedWrite(name)
+        outcome = self.script.pop(0) if self.script else "accept"
+
+        def sender(_signed: bytes) -> OutcomeView:
+            self.wire.append((name, info))
+            self.timeline.append(f"wire:{name}")
+            self.reads_at_write.append(self.reads)
+            if self.write_delay_s:
+                self.clock.sleep(self.write_delay_s)
+            if outcome in {"accept", "accept_lost"}:
+                effect()
+            if outcome == "rest" and rest is not None:
+                rest()
+            if self.algos_mode_after_write is not None:
+                self.algos_mode = self.algos_mode_after_write
+                self.algos_mode_after_write = None
+            if outcome in {"lost", "accept_lost"}:
+                return OutcomeView(transport="lost")
+            if outcome in {"reject", "reduce_only", "would_trigger"}:
+                return OutcomeView(status="REJECTED")
+            if name in {"cancel_algo", "cancel_order"} and outcome == "accept":
+                return OutcomeView(status="CANCELED")
+            if name == "market_order" and outcome == "accept":
+                # A market order is terminal on its answer: filled, or its remainder expired.
+                return OutcomeView(status="FILLED" if self.fill_fraction == 1 else "EXPIRED")
+            return OutcomeView(status="NEW")
+
+        result = run_fenced_dispatch(
+            self.conn,
+            dispatch.spec,
+            build=lambda: b"body",
+            signer=lambda body: b"signed:" + body,
+            sender=sender,
+            signed_ts_ms=self.clock.wall,
+            recv_window_ms=5000,
+            wall_ms=self.clock.wall_ms,
+            mono_ms=self.clock.mono_ms,
+            close=dispatch.close,
+        )
+        if not result.sent:
+            raise QuickTransportError(result.reason, sent=False, category=NOT_SENT)
+        if outcome in {"lost", "accept_lost"}:
+            raise QuickTransportError(UNKNOWN, sent=True, category=UNKNOWN)
+        categories = {
+            "reject": TERMINAL_REJECT,
+            "reduce_only": REDUCE_ONLY_REJECTED,
+            "would_trigger": STOP_WOULD_TRIGGER,
+        }
+        if outcome in categories:
+            raise QuickTransportError(outcome, sent=True, category=categories[outcome])
+        return {"ok": True}
+
+    # -- views for assertions ---------------------------------------------
+    def wire_names(self) -> list[str]:
+        return [name for name, _info in self.wire]
+
+
+def patch_ledger(monkeypatch: Any, book: Book) -> None:
+    """Replace the two ledger touches ``take_checkpoint`` makes. The fake book is the ledger.
+
+    The reads (``read_symbol``) are production code against ``World``; only the
+    database step (``ingest_symbol_read``) is faked. A read that observed a trade
+    the fake book does not hold is not ingestable, so it is not ok.
+    """
+    from jarvise_assist.quick_live import guard as guard_mod
+    from jarvise_assist.quick_live import protect_core
+
+    def fake_ingest(_conn: Any, read: Any, **_kw: Any) -> Any:
+        if not book.ingest_ok:
+            return SimpleNamespace(ok=False, reason=book.ingest_reason)
+        if read.trades:
+            return SimpleNamespace(ok=False, reason="trades_unproven")
+        return SimpleNamespace(ok=True, reason="ok")
+
+    monkeypatch.setattr(protect_core, "ingest_symbol_read", fake_ingest)
+    monkeypatch.setattr(
+        guard_mod,
+        "_book_snapshot",
+        lambda _conn, _venue, _fp, symbol, _now, _core: book.snapshot(symbol),
+    )
+
+
+def seed(conn: sqlite3.Connection, fp: str, *, stop: str | None = "95", state: str = "OPEN") -> None:
+    preview = "{}" if stop is None else f'{{"stop": "{stop}"}}'
+    conn.execute(
+        """
+        INSERT INTO assist_exec_intent (id, kind, symbol, side, preview_json, created_at_ms, expires_at_ms, status)
+        VALUES (?, 'entry', ?, 'long', ?, 1, 2, 'confirmed')
+        """,
+        (INTENT, SYMBOL, preview),
+    )
+    conn.commit()
+    set_intent_state(
+        conn,
+        intent_id=INTENT,
+        venue=VENUE,
+        account_fp=fp,
+        symbol=SYMBOL,
+        state=state,
+        position_flat=False,
+        now_ms=1,
+    )
+
+
+def core_settings() -> GuardCoreSettings:
+    return GuardCoreSettings(
+        accept_owner_stop=True,
+        accept_owner_trigger=frozenset({"mark", "last"}),
+        accept_price_protect=False,
+        last_price_max_age_ms=5000,
+        grace_s=5,
+    )
+
+
+EXCHANGE = WriteRoute(ROUTE_EXCHANGE, "ok")
+PAPER = WriteRoute(ROUTE_PAPER, "dryrun")
+
+
+def make_ctx(
+    conn: sqlite3.Connection,
+    fp: str,
+    world: World,
+    clock: TClock,
+    texts: list[str],
+    *,
+    route: WriteRoute = EXCHANGE,
+    writer: Any = None,
+    immediate: bool = True,
+    route_check: Any = None,
+    cards: bool = False,
+    intent_id: str = INTENT,
+) -> ProtectCtx:
+    def sender(text: str, **kw: Any) -> int:
+        texts.append(text)
+        world.timeline.append(f"alert:{text}")
+        world.markups.append(kw.get("reply_markup"))
+        return 1
+
+    return ProtectCtx(
+        conn=conn,
+        reader=world,
+        writer=writer if writer is not None else world,
+        route=route,
+        venue=VENUE,
+        account_fp=fp,
+        symbol=SYMBOL,
+        intent_id=intent_id,
+        settings=load_protect_settings(conn),
+        core=core_settings(),
+        alerts=Alerter(sender),
+        wall_ms=clock.wall_ms,
+        mono_ms=clock.mono_ms,
+        sleep=clock.sleep,
+        immediate=immediate,
+        route_check=route_check,
+        cards=cards,
+    )
+
+
+def event_steps(conn: sqlite3.Connection, kind: str) -> list[str]:
+    import json
+
+    rows = conn.execute(
+        "SELECT detail_json FROM assist_quick_event WHERE kind=? ORDER BY id", (kind,)
+    ).fetchall()
+    return [str(json.loads(str(row["detail_json"])).get("step")) for row in rows]
+
+
+def attempts(conn: sqlite3.Connection, leg: str) -> list[tuple[str, str]]:
+    rows = conn.execute(
+        "SELECT attempt_id, state FROM assist_quick_attempt WHERE leg=? ORDER BY created_at_ms, attempt_id",
+        (leg,),
+    ).fetchall()
+    return [(str(row["attempt_id"]), str(row["state"])) for row in rows]

@@ -40,20 +40,17 @@ def test_off_starts_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     assert "quick-feed" not in names
 
 
-def test_on_and_unknown_log_once_and_run_as_alert(caplog: pytest.LogCaptureFixture) -> None:
+def test_on_is_protective_and_unknown_logs_once_and_runs_as_alert(caplog: pytest.LogCaptureFixture) -> None:
     reset_guard_mode_log()
     with caplog.at_level(logging.WARNING):
         assert parse_guard_mode(None) == "alert"
         assert parse_guard_mode("  ") == "alert"
-        assert parse_guard_mode("on") == "alert"
-        assert parse_guard_mode("on") == "alert"
+        assert parse_guard_mode("on") == "on"
+        assert parse_guard_mode(" ON ") == "on"
         assert parse_guard_mode("sometimes") == "alert"
         assert parse_guard_mode("sometimes") == "alert"
     messages = [record.message for record in caplog.records if "runs as alert" in record.message]
-    assert messages == [
-        "JARVISE_QUICK_GUARD=on runs as alert",
-        "JARVISE_QUICK_GUARD=sometimes runs as alert",
-    ]
+    assert messages == ["JARVISE_QUICK_GUARD=sometimes runs as alert"]
 
 
 def test_feed_and_guard_cadence(tmp_path: Path) -> None:

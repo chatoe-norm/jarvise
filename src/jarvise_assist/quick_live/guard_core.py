@@ -92,6 +92,37 @@ class GuardSnapshot:
     attempts: tuple[AttemptView, ...] = ()
     pending: bool = False
     conflict: bool = False
+    # PR-4b only. True when a complete fresh ownership checkpoint (ledger ingest
+    # to the end, nothing pending or contradicted) attributed the position. An
+    # exchange size above the bot quantity is then the owner's, not an
+    # unexplained gap. The default keeps the alert-only rule unchanged.
+    attributed: bool = False
+    # The side of the exchange position and the side the ledger proved for the
+    # bot, carried separately (``side`` above is the one coverage is judged on and
+    # is not changed). Both None when unknown. ``side_mismatch`` reads them.
+    exchange_side: str | None = None
+    bot_side: str | None = None
+
+
+SIDE_MISMATCH = "side_mismatch"
+
+
+def side_mismatch(snap: GuardSnapshot) -> bool:
+    """True when the bot holds quantity on one side and the venue shows the other.
+
+    This is a CLAIM from one read, whatever ``decide`` says about coverage (a
+    position can look covered and still be the owner's opposite trade). It never
+    acts by itself: it only asks the protective task to look twice.
+    """
+    return bool(
+        snap.intent_id is not None
+        and snap.bot_qty > 0
+        and snap.exchange_qty is not None
+        and snap.exchange_qty > 0
+        and snap.exchange_side is not None
+        and snap.bot_side is not None
+        and snap.exchange_side != snap.bot_side
+    )
 
 
 @dataclass(frozen=True)
@@ -252,6 +283,8 @@ def _blocks_resume(snap: GuardSnapshot) -> bool:
     # closePosition stop would otherwise look like coverage.
     if snap.exchange_qty is not None and snap.exchange_qty > 0 and snap.bot_qty <= 0:
         return True
+    if snap.attributed:
+        return False
     return snap.bot_qty > 0 and snap.exchange_qty is not None and snap.exchange_qty > snap.bot_qty
 
 

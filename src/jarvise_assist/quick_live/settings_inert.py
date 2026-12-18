@@ -22,7 +22,11 @@ from typing import Literal
 
 from jarvise_assist import ASSIST_SYMBOLS
 
-InertKind = Literal["int", "codes", "enum", "decimal", "clock", "groups"]
+InertKind = Literal["int", "codes", "enum", "decimal", "clock", "groups", "seconds_list"]
+
+# A seconds list holds one entry per wait between attempts. Close attempts top
+# out at 10, so at most 9 waits are ever read.
+_SECONDS_LIST_MAX = 9
 
 # One correlation group: name, then symbols in canonical (sorted) order.
 GroupList = tuple[tuple[str, tuple[str, ...]], ...]
@@ -67,6 +71,44 @@ def _decimal_literal(raw: str) -> Decimal | None:
     if not number.is_finite():
         return None
     return number
+
+
+def _decimal_text(number: Decimal) -> str:
+    """Canonical plain text: no exponent, no trailing zero.
+
+    Defined before ``INERT_REGISTRY`` is built, because registering a
+    ``seconds_list`` entry renders its default through ``seconds_list_text``.
+    """
+    text = format(number, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
+
+
+def parse_seconds_list(value: object, low: Decimal, high: Decimal) -> tuple[Decimal, ...]:
+    """``1,2`` style list of waits in seconds, each inside ``low``..``high``.
+
+    One to nine entries, plain ASCII decimals, no space, no empty entry, no
+    sign or exponent. Anything else raises ``ValueError``. The caller maps it
+    to the setting key; a bad value is never replaced with the default.
+    """
+    if type(value) is not str or value == "" or any(ch.isspace() for ch in value):
+        raise ValueError("seconds_list")
+    parts = value.split(",")
+    if len(parts) > _SECONDS_LIST_MAX:
+        raise ValueError("seconds_list")
+    waits: list[Decimal] = []
+    for part in parts:
+        number = _decimal_literal(part)
+        if number is None or number < low or number > high:
+            raise ValueError("seconds_list")
+        waits.append(number)
+    return tuple(waits)
+
+
+def seconds_list_text(waits: tuple[Decimal, ...]) -> str:
+    """Canonical text of a parsed list: ``1,2`` and ``0.5,30``."""
+    return ",".join(_decimal_text(item) for item in waits)
 
 
 def parse_clock_text(value: object) -> str:
@@ -147,6 +189,8 @@ class InertSetting:
     ``kind="decimal"`` stores a decimal string inside ``decimal_min``..``decimal_max``.
     ``kind="clock"`` stores zero-padded ``HH:MM`` from 00:00 through 23:59.
     ``kind="groups"`` stores canonical ``name=SYM,SYM;name=SYM`` text.
+    ``kind="seconds_list"`` stores one to nine comma-separated waits, each inside
+    ``decimal_min``..``decimal_max`` (spec §5.3 list, for example ``1,2``).
     A default of ``None`` means the setting is unset until an override is stored.
     A string default is the value used when no override is stored.
     """
@@ -209,6 +253,20 @@ class InertSetting:
             except ValueError as exc:
                 raise ValueError(self.key) from exc
             if groups_canonical_text(parsed_groups) != self.default:
+                raise ValueError(self.key)
+            return
+        if self.kind == "seconds_list":
+            if type(self.default) is not str or self.decimal_min is None or self.decimal_max is None:
+                raise ValueError(self.key)
+            low_s = _decimal_literal(self.decimal_min)
+            high_s = _decimal_literal(self.decimal_max)
+            if low_s is None or high_s is None or high_s < low_s:
+                raise ValueError(self.key)
+            try:
+                waits = parse_seconds_list(self.default, low_s, high_s)
+            except ValueError as exc:
+                raise ValueError(self.key) from exc
+            if seconds_list_text(waits) != self.default:
                 raise ValueError(self.key)
             return
         raise ValueError(self.kind)
@@ -910,7 +968,7 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         default=5,
         minimum=0,
         maximum=30,
-        help="Seconds a later restore would wait before re-placing. Reported, not executed.",
+        help="Seconds the protective guard waits before re-placing a missing stop.",
     ),
     InertSetting(
         key="quick_guard_symbol_budget_s",
@@ -942,7 +1000,7 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         default=1,
         minimum=1,
         maximum=8,
-        help="Slots PR-4b keeps for restores. The alert-only pass does not subtract them.",
+        help="Read-pass slots kept free while protective tasks run. Alert mode does not subtract them.",
     ),
     InertSetting(
         key="quick_restore_max_parallel",
@@ -950,7 +1008,7 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         default=3,
         minimum=1,
         maximum=8,
-        help="Cap on later restore tasks. Inert in the alert-only guard.",
+        help="Cap on concurrent protective tasks, also bounded by guard parallel minus the pass reserve.",
     ),
     InertSetting(
         key="quick_reread_budget_s",
@@ -966,7 +1024,7 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         default=3,
         minimum=1,
         maximum=15,
-        help="Seconds budgeted for a later protective write. SLA only in this PR.",
+        help="Seconds one protective write may take. Past it the restore is not claimed and the no-proof alert fires.",
     ),
     InertSetting(
         key="quick_verify_reads",
@@ -974,7 +1032,7 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         default=3,
         minimum=1,
         maximum=10,
-        help="How many reads a later verify would do. SLA only in this PR.",
+        help="How many reads verify a re-placed stop on the book. Also priced in the SLA formula.",
     ),
     InertSetting(
         key="quick_verify_gap_ms",
@@ -1271,6 +1329,65 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         maximum=1000,
         help="Bars requested per klines read.",
     ),
+    # PR-4b protective guard. Read by ``protect_settings``. None of these turns
+    # a write on: writes need ``JARVISE_QUICK_GUARD=on`` and the mode gates.
+    InertSetting(
+        key="quick_guard_max_replace",
+        alias="qgmaxr",
+        default=3,
+        minimum=1,
+        maximum=10,
+        help="Failed Quick-owned stop re-places or verifies before the guard closes the bot quantity.",
+    ),
+    InertSetting(
+        key="quick_reread_max",
+        alias="qrrmax",
+        default=3,
+        minimum=1,
+        maximum=10,
+        help="Re-reads after a -2022 conflict before a stop re-place gives up for this pass.",
+    ),
+    InertSetting(
+        key="quick_close_attempts",
+        alias="qclatt",
+        default=3,
+        minimum=1,
+        maximum=10,
+        help="Reduce-only close attempts for one close. Each has its own id and attempt row.",
+    ),
+    InertSetting(
+        key="quick_close_backoff_s",
+        alias="qclbo",
+        default="1,2",
+        kind="seconds_list",
+        decimal_min="0.2",
+        decimal_max="30",
+        help="Seconds before close attempt 2, 3, and so on. The last entry repeats when the list is shorter.",
+    ),
+    InertSetting(
+        key="quick_settle_alert_passes",
+        alias="qsetap",
+        default=3,
+        minimum=1,
+        maximum=20,
+        help="SETTLE_PENDING passes before the first alert.",
+    ),
+    InertSetting(
+        key="quick_settle_max_min",
+        alias="qsetmx",
+        default=30,
+        minimum=5,
+        maximum=240,
+        help="Minutes in SETTLE_PENDING before the loud repeated alert. Never releases risk.",
+    ),
+    InertSetting(
+        key="quick_late_fill_action",
+        alias="qlatef",
+        default="close",
+        kind="enum",
+        choices=("close", "protect"),
+        help="A bot fill found after an exit: close it reduce-only, or put a stop on it.",
+    ),
 )
 
 
@@ -1392,10 +1509,30 @@ def canonical_inert_text(key: str, value: object) -> str:
         return parse_inert_clock(entry.key, value)
     if entry.kind == "groups":
         return groups_canonical_text(parse_inert_groups(entry.key, value))
+    if entry.kind == "seconds_list":
+        return seconds_list_text(parse_inert_seconds_list(entry.key, value))
     raise ValueError(entry.key)
 
 
-def parse_stored_inert(key: str, raw: str) -> int | str | tuple[int, ...] | Decimal | GroupList:
+def parse_inert_seconds_list(key: str, value: object) -> tuple[Decimal, ...]:
+    """Accept ``1,2`` style text for a seconds_list setting. Out of range raises."""
+    entry = inert_by_name(key)
+    if (
+        entry is None
+        or entry.kind != "seconds_list"
+        or entry.decimal_min is None
+        or entry.decimal_max is None
+    ):
+        raise KeyError(key)
+    try:
+        return parse_seconds_list(value, Decimal(entry.decimal_min), Decimal(entry.decimal_max))
+    except ValueError as exc:
+        raise ValueError(entry.key) from exc
+
+
+def parse_stored_inert(
+    key: str, raw: str
+) -> int | str | tuple[int, ...] | tuple[Decimal, ...] | Decimal | GroupList:
     """Parse one override-table value. A bad value raises; it is never a default."""
     entry = inert_by_name(key)
     if entry is None:
@@ -1419,6 +1556,8 @@ def parse_stored_inert(key: str, raw: str) -> int | str | tuple[int, ...] | Deci
         return parse_inert_clock(entry.key, raw)
     if entry.kind == "groups":
         return parse_inert_groups(entry.key, raw)
+    if entry.kind == "seconds_list":
+        return parse_inert_seconds_list(entry.key, raw)
     raise ValueError(entry.key)
 
 
@@ -1469,13 +1608,6 @@ def parse_inert_decimal(key: str, value: object) -> Decimal:
     if number < low or number > high:
         raise ValueError(entry.key)
     return number
-
-
-def _decimal_text(number: Decimal) -> str:
-    text = format(number, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    return text
 
 
 def _plain_int(raw: str) -> bool:

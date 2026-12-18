@@ -65,7 +65,12 @@ def reset_guard_mode_log() -> None:
 
 
 def parse_guard_mode(raw: str | None) -> str:
-    """``off``, ``alert``, or ``on``. Blank is ``alert``. ``on`` and anything else act as ``alert``."""
+    """``off``, ``alert``, or ``on``. Blank is ``alert``. Anything unknown acts as ``alert``.
+
+    ``on`` (PR-4b) lets the guard send protective writes, and only after the
+    mode and venue gates in ``protect_gate`` pass for the row's stamped venue.
+    The default stays the read-only ``alert``.
+    """
     if raw is None or raw.strip() == "":
         return "alert"
     token = raw.strip().lower()
@@ -73,6 +78,8 @@ def parse_guard_mode(raw: str | None) -> str:
         return "off"
     if token == "alert":
         return "alert"
+    if token == "on":
+        return "on"
     if token not in _GUARD_LOGGED:
         _GUARD_LOGGED.add(token)
         logger.warning("JARVISE_QUICK_GUARD=%s runs as alert", token)
@@ -81,6 +88,20 @@ def parse_guard_mode(raw: str | None) -> str:
 
 def current_monitor() -> QuickMonitor | None:
     return _CURRENT
+
+
+def _build_protect(monitor: QuickMonitor) -> Any:
+    """Hook object for guard mode ``on``. Imported here so ``alert`` never loads the writers."""
+    from jarvise_assist.quick_live.guard import default_reader_factory
+    from jarvise_assist.quick_live.protect_pool import ProtectHooks, default_writer_factory
+
+    return ProtectHooks(
+        db_path=str(monitor.db_path),
+        reader_factory=monitor.factory if monitor.factory is not None else default_reader_factory,
+        writer_factory=default_writer_factory,
+        alerts=monitor.alerter,
+        guard_mode=monitor.mode,
+    )
 
 
 def start_quick_monitor(
@@ -122,6 +143,11 @@ def start_quick_monitor(
             sample_pass=sample_pass if sample_pass is not None else run_sample_lane,
         )
         _CURRENT = monitor
+        if mode == "on" and monitor.protect is None:
+            try:
+                monitor.protect = _build_protect(monitor)
+            except Exception as exc:  # no hook means the pass stays read-only
+                logger.warning("quick protect hook failed: %s: %s", type(exc).__name__, exc)
         if start_thread:
             monitor.start()
         return monitor
@@ -146,9 +172,12 @@ class QuickMonitor:
         feed_pass: PassFn,
         mono: MonoFn | None = None,
         sample_pass: SampleFn | None = None,
+        protect: Any = None,
     ) -> None:
         self.db_path = db_path
         self.mode = mode
+        # PR-4b hook object. None in ``alert`` mode: the pass stays read-only.
+        self.protect = protect
         self.factory = factory
         self.alerter = alerter
         self.ready = threading.Event()
@@ -192,6 +221,9 @@ class QuickMonitor:
         for fence in self._fences.values():
             fence.stop()
         self._work.shutdown()
+        closer = getattr(self.protect, "shutdown", None)
+        if closer is not None:
+            closer()
         if self._supervisor is not None:
             self._supervisor.join(timeout)
         for name in _LANES:
@@ -399,6 +431,9 @@ class QuickMonitor:
             event = self._lane_stop.get("guard")
             return event is not None and event.is_set()
 
+        extra: dict[str, Any] = {}
+        if self.mode == "on" and self.protect is not None:
+            extra["protect"] = self.protect
         self._guard_pass(
             conn,
             now_ms=self._clock(),
@@ -410,6 +445,7 @@ class QuickMonitor:
             incomplete_streak=self._incomplete_streak,
             lane_work=self._work,
             should_stop=should_stop,
+            **extra,
         )
         self.ready.set()
         if self._stopped_lane("guard"):

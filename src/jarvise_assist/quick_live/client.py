@@ -16,7 +16,7 @@ from urllib.parse import urlencode
 
 from jarvise_assist.futures import FuturesPosition, SymbolFilters
 from jarvise_assist.quick_live.errors import BANNED, NOT_SENT, RATE_COOLDOWN, UNKNOWN, reason_th
-from jarvise_assist.quick_live.fence import PROTECT_STALE_LEGS, OutcomeView
+from jarvise_assist.quick_live.fence import PROTECT_STALE_LEGS, CloseDupInputs, OutcomeView
 from jarvise_assist.quick_live.repo import (
     CLIENT_ID_MAX,
     AttemptSpec,
@@ -192,6 +192,9 @@ class DispatchContext:
     spec: AttemptSpec
     allow: BlockedWrite
     _after_persist: Callable[[], None] | None = None
+    # Fresh-read inputs for the bounded duplicate close (spec §3.2 item 6). None
+    # for every other write, so a duplicate close with no inputs is refused.
+    close: CloseDupInputs | None = None
 
 
 class UnfencedWrite(Exception):
@@ -513,6 +516,7 @@ class BinanceAdapter:
             recv_window_ms=recv_window,
             wall_ms=self._transport.wall_ms,
             mono_ms=self._transport.mono_ms,
+            close=dispatch.close,
             on_persisted=dispatch._after_persist,
         )
         delivery = box.get("delivery")

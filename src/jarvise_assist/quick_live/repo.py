@@ -77,6 +77,11 @@ _EVENT_KINDS = frozenset(
         "external_settle",
         "guard_would_act",
         "sla_breach",
+        # PR-4b. One kind per protective area. ``detail.step`` names the step.
+        "protect_restore",
+        "protect_close",
+        "protect_settle",
+        "protect_hold",
     }
 )
 # Binance newClientOrderId limit. Same rule as Main ``client_order_id``

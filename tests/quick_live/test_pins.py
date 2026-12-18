@@ -245,6 +245,13 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "quick_candle_close_grace_s",
         "quick_candle_max_age_mult",
         "quick_candle_read_limit",
+        "quick_guard_max_replace",
+        "quick_reread_max",
+        "quick_close_attempts",
+        "quick_close_backoff_s",
+        "quick_settle_alert_passes",
+        "quick_settle_max_min",
+        "quick_late_fill_action",
     ]
     entry = INERT_REGISTRY[0]
     assert entry.alias == "dbbusy"
@@ -393,6 +400,7 @@ _WATCH_SWEEP_IMPORT = """from jarvise_assist.quick_live.main_sweep import (
 )"""
 
 
+_LISTEN_OWNER_IMPORT = "from jarvise_assist.quick_live.owner_actions import handle_owner_callback"
 _JOBS_MONITOR_IMPORT = "from jarvise_assist.quick_live.monitor import start_quick_monitor"
 _WATCHDOG_IMPORTS = (
     "from jarvise_assist.quick_live.alerts import _claim, _mark_sent, _release, alert_key",
@@ -438,6 +446,21 @@ def test_existing_src_does_not_import_quick_live() -> None:
             assert text.count("start_quick_monitor()") == 1, path
             assert "quick_live.repo" not in text, path
             assert "quick_live.ledger" not in text, path
+            continue
+        if path == root / "jarvise_assist" / "listen.py":
+            # PR-4b: the one narrow ``qg:`` owner-release callback. One import, no
+            # repo, ledger, transport or client name, and the owner-chat gate precedes it.
+            assert text.count("jarvise_assist.quick_live") == 1, path
+            assert _LISTEN_OWNER_IMPORT in text, path
+            assert text.count("handle_owner_callback(") == 1, path
+            for banned in (
+                "quick_live.repo",
+                "quick_live.ledger",
+                "quick_live.transport",
+                "quick_live.client",
+            ):
+                assert banned not in text, path
+            assert text.index('data.startswith("qg:")') > text.index("foreign_chat"), path
             continue
         if path == root / "jarvise_web" / "quick_watchdog.py":
             assert text.count("jarvise_assist.quick_live") == len(_WATCHDOG_IMPORTS), path

@@ -51,6 +51,7 @@ from jarvise_assist.quick_config_ui import (
     handle_quick_config_text,
     parse_quick_config_command,
 )
+from jarvise_assist.quick_live.owner_actions import handle_owner_callback
 from jarvise_assist.quick_m1a1 import (
     handle_quick_draft_text,
     handle_quick_trade_callback,
@@ -199,6 +200,11 @@ def _process_update(
         if data.startswith("qc:"):
             answer_fn(cq_id)
             return handle_quick_config_callback(conn, data, send=send_fn, now_ms=ts)
+        if data.startswith("qg:"):
+            # Owner release of a protected Quick trade. The owner-chat gate above
+            # has already run; the handler records a request and touches no venue.
+            answer_fn(cq_id)
+            return handle_owner_callback(conn, data, send=send_fn, now_ms=ts)
         if data.startswith("qk:"):
 
             def _qk_answer(text: str | None = None) -> None:
