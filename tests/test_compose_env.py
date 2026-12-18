@@ -224,3 +224,9 @@ def test_market_scan_settings_are_jobs_only_and_off_by_default():
     for key, default in {"JARVISE_ASSIST_MARKET_SCAN": "off", "JARVISE_ASSIST_SCAN_TOP_N": "40"}.items():
         assert jobs[key] == f"${{{key}:-{default}}}"
         assert key not in web and key not in worker
+
+
+def test_jobs_forwards_quick_guard_with_read_only_default() -> None:
+    text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert _service_env(text, "jobs")["JARVISE_QUICK_GUARD"] == "${JARVISE_QUICK_GUARD:-alert}"
+    assert "JARVISE_QUICK_GUARD" not in _service_env(text, "web")

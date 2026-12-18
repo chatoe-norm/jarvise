@@ -49,8 +49,9 @@ TASK_CLOSE = "close"
 TASK_SETTLE = "settle"
 TASK_OWNER = "owner"
 TASK_EVIDENCE = "evidence"
+TASK_PAPER = "paper"
 
-_PRIORITY = {TASK_RESTORE: 0, TASK_CLOSE: 0, TASK_SETTLE: 1, TASK_EVIDENCE: 1, TASK_OWNER: 2}
+_PRIORITY = {TASK_RESTORE: 0, TASK_CLOSE: 0, TASK_SETTLE: 1, TASK_EVIDENCE: 1, TASK_OWNER: 2, TASK_PAPER: 3}
 _SETTLE_STATES = frozenset({"EXITING", "SETTLING", "SETTLE_PENDING"})
 _EVIDENCE_STATES = frozenset({"OPEN", "PROTECTED"})
 # What asks for the evidence task. ``side_mismatch`` is the hook-only claim the
@@ -159,6 +160,10 @@ def run_task(ctx: ProtectCtx, kind: str) -> str:
             return run_settle(ctx).status
         if kind == TASK_OWNER:
             return run_owner_request(ctx).status
+        if kind == TASK_PAPER:
+            from jarvise_assist.quick_live.protect_paper import run_dryrun_checkpoint
+
+            return run_dryrun_checkpoint(ctx).status
         return "unknown_task"
     finally:
         release_task_lease(ctx)
@@ -181,7 +186,16 @@ class ProtectHooks:
         max_threads: int = 8,
         paper_reads: Callable[[sqlite3.Connection, str], Any] | None = None,
         entry_types: str = "market",
+        concurrent_reads: bool = False,
     ) -> None:
+        # True only when ``reader_factory`` builds a fresh, thread-owned reader
+        # on every call (the production default factory does). The read pass
+        # and every checkpoint then run a symbol's base reads at the same time.
+        # A factory that hands back one shared reader must leave this False.
+        from jarvise_assist.quick_live.guard import LaneWork
+
+        self.concurrent_reads = concurrent_reads
+        self._read_work = LaneWork(workers=4 * max_threads)
         self._entry_types = entry_types
         # ``paper_reads(conn, account_fp)`` supplies dry-run read inputs for the
         # paper route. With none, a paper task opens no writer at all.
@@ -250,6 +264,33 @@ class ProtectHooks:
         except (sqlite3.Error, ValueError, TypeError) as exc:
             logger.warning("quick protect select failed: %s", type(exc).__name__)
             return "error"
+        return self._enqueue(task, settings)
+
+    def on_paper_symbol(
+        self, conn: sqlite3.Connection, venue: str, account_fp: str, symbol: str, now_ms: int
+    ) -> str:
+        """Start the dry-run checkpoint for one stamped paper symbol. Never waits, never raises.
+
+        Needs a dry-run read source (``paper_reads``); without one nothing starts.
+        Only a paper venue is accepted, and the task can reach ``PaperAdapter``
+        and nothing else (``execute`` builds no signed writer for a paper route).
+        """
+        del now_ms
+        if self._db_path == "" or self._paper_reads is None or venue != "paper":
+            return "none"
+        try:
+            intent_id, state = stored_intent_state(conn, venue, account_fp, symbol)
+            if intent_id is None or state not in _EVIDENCE_STATES:
+                return "none"
+            task = Task(TASK_PAPER, venue, account_fp, symbol, intent_id, immediate=True)
+            task = replace(task, gate=current_write_gate())
+            settings = load_protect_settings(conn)
+        except (sqlite3.Error, ValueError, TypeError) as exc:
+            logger.warning("quick protect paper select failed: %s", type(exc).__name__)
+            return "error"
+        return self._enqueue(task, settings)
+
+    def _enqueue(self, task: Task, settings: Any) -> str:
         with self._lock:
             self._parallel = settings.parallel
             self._reserve = settings.pass_reserve
@@ -302,6 +343,7 @@ class ProtectHooks:
             self._submit(nxt)
 
     def shutdown(self) -> None:
+        self._read_work.shutdown()
         if self._pool is not None:
             self._pool.shutdown(wait=False, cancel_futures=True)
             self._pool = None
@@ -327,9 +369,30 @@ class ProtectHooks:
         writer: Any = None
         try:
             settings = load_protect_settings(conn)
-            reader, why = self._reader_factory(task.venue, conn, task.account_fp)
+            fan: Any = None
+            if route.kind == ROUTE_PAPER:
+                # A simulated route reads the stored paper rows and nothing else:
+                # no key, no signed adapter, no exchange reader. A source that does
+                # not serve the guard surface (no ``user_trades``) is unavailable:
+                # the reader factory is never a fallback on this route.
+                paper = self._paper_reads(conn, task.account_fp) if self._paper_reads is not None else None
+                reader = paper if paper is not None and hasattr(paper, "user_trades") else None
+            else:
+                reader, why = self._reader_factory(task.venue, conn, task.account_fp)
+                if self.concurrent_reads and self._db_path != "":
+                    from jarvise_assist.quick_live.protect_reads import ReadFan
+
+                    fan = ReadFan(
+                        db_path=self._db_path,
+                        venue=task.venue,
+                        account_fp=task.account_fp,
+                        factory=self._reader_factory,
+                        parent=permit,
+                        work=self._read_work,
+                        cap=4 * min(settings.restore_max_parallel, self._max_threads),
+                    )
             if reader is None:
-                logger.warning("quick protect reader unavailable: %s", why)
+                logger.warning("quick protect reader unavailable")
                 return "reader_unavailable"
             bound = _bind_reader(reader)
             writer, why = self._build_writer(route, task, conn)
@@ -352,6 +415,7 @@ class ProtectHooks:
                 immediate=task.immediate,
                 route_check=lambda: self._route(self._guard_mode, task.venue),
                 cards=True,
+                read_fan=fan,
             )
             return run_task(ctx, task.kind)
         finally:
@@ -476,6 +540,7 @@ __all__ = [
     "ROUTE_PAPER",
     "TASK_EVIDENCE",
     "TASK_OWNER",
+    "TASK_PAPER",
     "OwnedWriter",
     "ProtectHooks",
     "Task",

@@ -1237,9 +1237,7 @@ def test_owner_close_position_without_bot_qty_alerts_and_does_not_resume(
     from jarvise_assist.quick_live.settings_inert import inert_int
 
     conn, _fp = _armed(tmp_path, "close-position.db")
-    reader = _OpenReader()
-    reader.positions = [_position("1")]
-    reader.algos = [
+    algos = [
         {
             "clientAlgoId": "owner-close",
             "orderType": "STOP_MARKET",
@@ -1250,21 +1248,26 @@ def test_owner_close_position_without_bot_qty_alerts_and_does_not_resume(
             "workingType": "MARK_PRICE",
         }
     ]
+
+    def build(_venue: str, _conn: sqlite3.Connection, _account_fp: str) -> tuple[_OpenReader, None]:
+        reader = _OpenReader()
+        reader.positions = [_position("1")]
+        reader.algos = algos
+        return reader, None
+
     sent: list[str] = []
     streak: dict[str, int] = {}
     grace = inert_int("quick_guard_incomplete_grace_passes")
     alerter = Alerter(lambda text: sent.append(text) or 1)
     try:
-        run_guard_pass(conn, now_ms=WALL, factory=_factory(reader), alerter=alerter, incomplete_streak=streak)
+        run_guard_pass(conn, now_ms=WALL, factory=build, alerter=alerter, incomplete_streak=streak)
         details = _events(conn, "guard_would_act")
         assert any("incomplete_checkpoint" in detail for detail in details)
         assert all('"reason": "covered"' not in detail for detail in details)
         assert all("ไม่มี stop ครอบ" not in text for text in sent)
         assert sent == []
         for _step in range(grace - 1):
-            run_guard_pass(
-                conn, now_ms=WALL, factory=_factory(reader), alerter=alerter, incomplete_streak=streak
-            )
+            run_guard_pass(conn, now_ms=WALL, factory=build, alerter=alerter, incomplete_streak=streak)
         assert any("อ่านเทรดไม่ครบ" in text for text in sent)
         assert all("ไม่มี stop ครอบ" not in text for text in sent)
     finally:

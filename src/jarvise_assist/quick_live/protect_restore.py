@@ -45,7 +45,7 @@ from jarvise_assist.quick_live.protect_core import (
     take_checkpoint,
     tick_stop,
 )
-from jarvise_assist.quick_live.protect_ingest import strict_rows
+from jarvise_assist.quick_live.protect_ingest import POSITION_EXCESS_PENDING, strict_rows
 from jarvise_assist.quick_live.repo import ingest_outcome
 
 logger = logging.getLogger(__name__)
@@ -59,7 +59,9 @@ class RestoreResult:
     """``status`` is one of: covered, nothing, placed, placed_over_budget, dry_run, blocked,
     incomplete, no_level, no_qty, route, budget, failed, unverified (stop written, book
     unreadable), closed, close_started, reread, reread_exhausted, flip (detached on
-    confirmed evidence), quarantined (ambiguity confirmed).
+    confirmed evidence), quarantined (ambiguity confirmed), residual_refused and
+    residual_unproven (a bot residual below the stop minimum whose close was refused
+    or not proven; the owner is told the symbol and quantity).
     """
 
     status: str
@@ -100,6 +102,10 @@ def restore_stop(ctx: ProtectCtx) -> RestoreResult:
             return RestoreResult("incomplete", "evidence_unconfirmed")
         if not cp.complete or cp.snap is None:
             emit(ctx, "protect_restore", "blocked", reason=cp.reason)
+            if cp.reason == f"ledger_{POSITION_EXCESS_PENDING}":
+                # The trade page lags the position: one deduplicated alert, then wait.
+                notify(ctx, "incomplete_checkpoint")
+                return RestoreResult("incomplete", cp.reason)
             notify(ctx, "incomplete_checkpoint")
             notify(ctx, "unprotected_blocked")
             return RestoreResult("incomplete", cp.reason)
@@ -217,6 +223,11 @@ def _place_once(ctx: ProtectCtx, cp: Checkpoint) -> RestoreResult:
     held = cp.exchange_qty if cp.exchange_qty is not None else Decimal("0")
     qty = floor_to_step(min(cp.bot_qty, held), step)
     if qty <= 0 or qty < min_qty:
+        if cp.bot_qty > 0 and held > 0:
+            # A real bot residual that no valid stop can cover (below one lot
+            # step, or below the minimum quantity). Do not just report it:
+            # hand it to the one close primitive.
+            return _residual_fallback(ctx, cp, qty, min_qty, step)
         emit(ctx, "protect_restore", "blocked", reason="no_qty")
         notify(ctx, "unprotected_blocked")
         return RestoreResult("no_qty")
@@ -253,6 +264,60 @@ def _place_once(ctx: ProtectCtx, cp: Checkpoint) -> RestoreResult:
     return _after_send(ctx, cp, sent, client_id=client_id, qty=qty, trigger=trigger)
 
 
+_RESIDUAL_REFUSED = frozenset({"blocked", "dust", "flip", "detached", "quarantined"})
+
+
+def _residual_fallback(
+    ctx: ProtectCtx, cp: Checkpoint, floored: Decimal, min_qty: Decimal, step: Decimal
+) -> RestoreResult:
+    """A positive bot residual below the stop minimum or below one step.
+
+    No stop of a valid size exists for it, so the position would sit naked. The
+    only action is the existing close primitive (``protect_close.close_bot``):
+    it is route-gated, takes a fresh complete checkpoint, sizes the bot
+    residual only, never sends a duplicate of a close that may be on the wire
+    except under the bounded ``quick_close_dup_max`` proof, and calls it done
+    only on a fresh checkpoint with a zero bot residual. This function adds
+    nothing to that: no second order path, no ``closePosition``.
+
+    Closed (proven) returns ``closed``. A refused close (the primitive says it
+    cannot, for example the residual is dust for the close too, the route is
+    closed, or the owner's side is involved) or an unproven one gets a Thai
+    alert with the symbol and the residual quantity, and a status the caller
+    can tell apart: ``residual_refused`` or ``residual_unproven``. Neither
+    counts as a failed stop POST, so neither counts toward ``quick_guard_max_replace``.
+    """
+    residual = format(cp.bot_qty.normalize(), "f")
+    emit(
+        ctx,
+        "protect_restore",
+        "residual_below_min",
+        residual=residual,
+        floored=str(floored),
+        min_qty=str(min_qty),
+        lot_step=str(step),
+    )
+    from jarvise_assist.quick_live.protect_close import close_bot
+
+    result = close_bot(ctx, "residual_below_min")
+    emit(ctx, "protect_restore", "residual_close", status=result.status, residual=residual)
+    if result.status == "closed":
+        return RestoreResult("closed", "residual")
+    if result.status == "dry_run":
+        return RestoreResult("dry_run", "residual")
+    detail = f"{result.status}:{result.detail}"
+    if result.request_sent:
+        # An order may be on the wire, so the close is unproven whatever the status says.
+        notify(ctx, "residual_close_unproven", qty=residual)
+        return RestoreResult("residual_unproven", detail)
+    # Nothing reached the venue: the copy must not say a close was sent.
+    if result.status in _RESIDUAL_REFUSED:
+        notify(ctx, "residual_close_refused", qty=residual)
+        return RestoreResult("residual_refused", detail)
+    notify(ctx, "residual_close_not_sent", qty=residual)
+    return RestoreResult("residual_unproven", detail)
+
+
 def _crossed(side: str, trigger: Decimal, mark: Decimal) -> bool:
     if side == "long":
         return trigger >= mark
@@ -271,7 +336,7 @@ def _after_send(
     if sent.dry_run:
         emit(ctx, "protect_restore", "dry_run", attempt_id=sent.attempt_id)
         notify(ctx, "dry_run_write", once=True)
-        return RestoreResult("dry_run")
+        return RestoreResult("dry_run", _store_paper_stop(ctx, cp, client_id, qty, trigger))
     if not sent.sent:
         # Nothing may be on the wire. A refusal is not a failed POST and does not count.
         emit(ctx, "protect_restore", "refused", attempt_id=sent.attempt_id, reason=sent.reason)
@@ -316,6 +381,42 @@ def _after_send(
     if replace_failures(ctx.conn, ctx.intent_id, cp.generation).fails >= ctx.settings.max_replace:
         return _exhausted(ctx)
     return RestoreResult("failed", reason)
+
+
+def _store_paper_stop(ctx: ProtectCtx, cp: Checkpoint, client_id: str, qty: Decimal, trigger: Decimal) -> str:
+    """Dry-run only: store the stop the paper trade would have, then verify it from the store.
+
+    Returns ``""`` for any venue but ``paper`` (nothing is stored), ``verified``
+    when the stored stop reads back as the covering stop we computed, or
+    ``unverified:<why>``. The signed adapter was refused before this; this
+    writes one event row and sends nothing.
+    """
+    if ctx.venue != "paper":
+        return ""
+    from jarvise_assist.quick_live.protect_paper import store_paper_stop
+
+    side = closing_side(cp.side)
+    try:
+        store_paper_stop(
+            ctx.conn,
+            intent_id=ctx.intent_id,
+            symbol=ctx.symbol,
+            side=side,
+            qty=qty,
+            trigger=trigger,
+            client_id=client_id,
+            now_ms=ctx.now_ms(),
+        )
+    except Exception as exc:  # no stored stop is "not verified", never a crash
+        logger.warning("quick paper stop store failed: %s", type(exc).__name__)
+        emit(ctx, "protect_restore", "dry_run_unverified", reason="store_failed")
+        return "unverified:store_failed"
+    verdict = _verify_state(ctx, client_id, side, qty, trigger)
+    if verdict == "ok":
+        emit(ctx, "protect_restore", "dry_run_verified", client_id=client_id)
+        return "verified"
+    emit(ctx, "protect_restore", "dry_run_unverified", reason=verdict)
+    return f"unverified:{verdict}"
 
 
 def _accept(ctx: ProtectCtx, attempt_id: str) -> None:

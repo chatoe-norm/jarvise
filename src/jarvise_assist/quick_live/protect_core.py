@@ -341,8 +341,12 @@ class ProtectCtx:
         immediate: bool = False,
         route_check: Callable[[], WriteRoute] | None = None,
         cards: bool = False,
+        read_fan: Any = None,
     ) -> None:
         self.conn = conn
+        # ``protect_reads.ReadFan`` or None. With it a checkpoint's base reads
+        # run at the same time on thread-owned readers; None keeps them serial.
+        self.read_fan = read_fan
         self.reader = reader
         self.writer = writer
         self.route = route
@@ -418,7 +422,7 @@ def emit(ctx: ProtectCtx, kind: str, step: str, *, attempt_id: str | None = None
         logger.warning("quick protect event failed: %s: %s", type(exc).__name__, exc)
 
 
-def notify(ctx: ProtectCtx, kind: str, *, once: bool = False) -> None:
+def notify(ctx: ProtectCtx, kind: str, *, once: bool = False, qty: str | None = None) -> None:
     """One Telegram line through the shared alert claim. No retry wording.
 
     A few kinds carry the owner's release button when ``ctx.cards`` is on. The
@@ -437,7 +441,7 @@ def notify(ctx: ProtectCtx, kind: str, *, once: bool = False) -> None:
             intent=ctx.intent_id,
             generation=ctx.generation,
             now_ms=ctx.now_ms(),
-            text=alert_text(kind, ctx.symbol),
+            text=alert_text(kind, ctx.symbol, qty),
             defer=False,
             once=once,
             **kwargs,
@@ -498,6 +502,7 @@ def take_checkpoint(ctx: ProtectCtx) -> Checkpoint:
             ledger_settings=_ledger_settings(ctx.conn),
             clock=ctx.mono_ms,
             now_ms=ctx.wall_ms(),
+            fan=ctx.read_fan,
         )
     except Exception as exc:  # a reader or ledger fault is "no proof"
         logger.warning("quick checkpoint read failed: %s", type(exc).__name__)

@@ -187,7 +187,7 @@ class JobPermit:
         self._parent = parent
         self._lock = threading.Lock()
         self._revoked = False
-        self._held = False
+        self._writes = 0
 
     def revoke(self) -> None:
         with self._lock:
@@ -205,14 +205,15 @@ class JobPermit:
                 return False
             if self._parent is not None and not self._parent.begin_write():
                 return False
-            self._held = True
+            self._writes += 1
             return True
 
     def end_write(self) -> None:
         with self._lock:
-            held = self._held
-            self._held = False
-        if held and self._parent is not None:
+            if not self._writes:
+                return
+            self._writes -= 1
+        if self._parent is not None:
             self._parent.end_write()
 
 
@@ -379,22 +380,35 @@ class LaneWork:
     future is read and ignored.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, workers: int | None = None) -> None:
         self._lock = threading.Lock()
         self._executor: ThreadPoolExecutor | None = None
+        self._workers = workers
+        self._reads: LaneWork | None = None
+        self._closed = False
         self.outstanding: list[Future[Any]] = []
         self._discarded: set[Future[Any]] = set()
+
+    def read_work(self) -> LaneWork:
+        # The symbol coordinator cannot submit reads to the executor it waits
+        # on. Keep a separate bounded executor owned by this lane generation.
+        with self._lock:
+            if self._reads is None:
+                self._reads = LaneWork(workers=4 * 8)  # Four endpoints, max eight symbols.
+                if self._closed:
+                    self._reads.shutdown()
+            return self._reads
 
     def submit(self, cap: int, fn: Callable[..., Any], *args: Any) -> Future[Any] | None:
         limit = cap if cap >= 1 else 1
         finished = self.reap()
         with self._lock:
-            if len(self.outstanding) >= limit:
+            if self._closed or len(self.outstanding) >= limit:
                 future = None
             else:
                 if self._executor is None:
                     self._executor = ThreadPoolExecutor(
-                        max_workers=limit,
+                        max_workers=self._workers or limit,
                         thread_name_prefix="quick-guard",
                     )
                 future = self._executor.submit(fn, *args)
@@ -435,8 +449,12 @@ class LaneWork:
 
     def shutdown(self) -> None:
         with self._lock:
+            self._closed = True
             executor = self._executor
             self._executor = None
+            reads = self._reads
+        if reads is not None:
+            reads.shutdown()
         if executor is not None:
             executor.shutdown(wait=False, cancel_futures=True)
 
@@ -663,6 +681,7 @@ def run_guard_pass(
                 continue
             if venue == "paper":
                 _paper_symbols(conn, venue, account_fp, symbols, settings, started, clock, alerts, guard_mode)
+                _hand_paper(conn, venue, account_fp, symbols, settings, started)
                 continue
             exchange_armed += len(symbols)
             counted, failed = _protect_exchange(
@@ -949,6 +968,8 @@ def _collect_symbols(
                 factory,
                 now_ms,
                 origin,
+                work,
+                cap,
             )
             if future is None:
                 logger.warning("quick guard outstanding cap")
@@ -1051,6 +1072,8 @@ def _symbol_job(
     factory: ReaderFactory | None,
     now_ms: int,
     origin_ms: int,
+    work: LaneWork,
+    cap: int,
 ) -> _Outcome:
     """One symbol on a worker thread. The connection, reader, and transport are created here."""
     ctx = push_write_gate(permit)
@@ -1069,7 +1092,18 @@ def _symbol_job(
             return _Outcome(symbol, (), 0, True, (), kind)
         bound = _bind_reader(reader)
         try:
-            return _timed_read(conn, bound, venue, account_fp, symbol, settings, clock, now_ms, origin_ms)
+            return _timed_read(
+                conn,
+                bound,
+                venue,
+                account_fp,
+                symbol,
+                settings,
+                clock,
+                now_ms,
+                origin_ms,
+                _symbol_fan(path, permit, venue, account_fp, settings, build, work, cap),
+            )
         finally:
             _close_reader(bound)
     except Exception as exc:
@@ -1079,6 +1113,39 @@ def _symbol_job(
         if conn is not None:
             conn.close()
         pop_write_gate(ctx)
+
+
+def _symbol_fan(
+    path: str,
+    permit: JobPermit,
+    venue: str,
+    account_fp: str,
+    settings: _PassSettings,
+    build: ReaderFactory,
+    work: LaneWork,
+    cap: int,
+) -> Any:
+    """A read fan for one symbol job, or None to keep the serial reads.
+
+    Only the protective mode (``on`` with a hook that asks for it) fans out.
+    The alert-only pass is unchanged. The fan opens its own connection and
+    reader on each worker thread, so nothing of this thread's is shared.
+    """
+    if settings.guard_mode != "on" or settings.protect is None:
+        return None
+    if not getattr(settings.protect, "concurrent_reads", False):
+        return None
+    from jarvise_assist.quick_live.protect_reads import ReadFan
+
+    return ReadFan(
+        db_path=path,
+        venue=venue,
+        account_fp=account_fp,
+        factory=build,
+        parent=permit,
+        work=work.read_work(),
+        cap=4 * cap,
+    )
 
 
 def _timed_read(
@@ -1091,9 +1158,10 @@ def _timed_read(
     clock: Clock | None,
     now_ms: int,
     origin_ms: int,
+    fan: Any = None,
 ) -> _Outcome:
     began = _now(clock, now_ms)
-    outcome = _read_symbol(conn, reader, venue, account_fp, symbol, settings, clock, now_ms, origin_ms)
+    outcome = _read_symbol(conn, reader, venue, account_fp, symbol, settings, clock, now_ms, origin_ms, fan)
     ended = _now(clock, began)
     latency = max(0, ended - began)
     set_gauge("jarvise_quick_symbol_read_seconds", latency / 1000, symbol=symbol)
@@ -1198,6 +1266,32 @@ def _hand_to_protect(
         logger.warning("quick guard hook failed: %s: %s", type(exc).__name__, exc)
 
 
+def _hand_paper(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    symbols: tuple[str, ...],
+    settings: _PassSettings,
+    now_ms: int,
+) -> None:
+    """Start the dry-run checkpoint task for each paper symbol. Never waits, never raises.
+
+    The task runs on the pool with its own connection and reads from the stored
+    paper rows. It can only reach ``PaperAdapter``: the route is ``paper`` or
+    nothing (``protect_gate``), and a task never builds a signed adapter for it.
+    """
+    if settings.guard_mode != "on" or settings.protect is None:
+        return
+    start = getattr(settings.protect, "on_paper_symbol", None)
+    if start is None:
+        return
+    for symbol in symbols:
+        try:
+            start(conn, venue, account_fp, symbol, now_ms)
+        except Exception as exc:  # the read pass finishes whatever the hook does
+            logger.warning("quick guard paper hook failed: %s: %s", type(exc).__name__, exc)
+
+
 def _waved(symbols: tuple[str, ...], size: int) -> tuple[str, ...]:
     """Preserve order. The width is the pool size; callers still slice by it."""
     del size
@@ -1227,28 +1321,48 @@ def _read_symbol(
     clock: Clock | None,
     now_ms: int,
     origin_ms: int,
+    fan: Any = None,
 ) -> _Outcome:
     tick = clock if clock is not None else (lambda: now_ms)
     book = _book_snapshot(conn, venue, account_fp, symbol, tick(), settings.core)
     # Base reads share the symbol budget, and that budget starts at submit.
     base_budget = settings.symbol_budget_s * 1000
-    positions, pos_ok = _call(
-        reader.position_risk, symbol=symbol, timeout_s=_timeout(settings, tick, origin_ms, base_budget)
-    )
-    if not pos_ok or _budget_spent(tick, origin_ms, base_budget):
-        return _failed_outcome(book, settings)
-    orders, orders_ok = _call(
-        reader.open_orders, symbol=symbol, timeout_s=_timeout(settings, tick, origin_ms, base_budget)
-    )
-    if not orders_ok or _budget_spent(tick, origin_ms, base_budget):
-        return _failed_outcome(book, settings)
-    algos, algos_ok = _call(
-        reader.open_algo_orders,
-        symbol=symbol,
-        timeout_s=_timeout(settings, tick, origin_ms, base_budget),
-    )
-    if not algos_ok or _budget_spent(tick, origin_ms, base_budget):
-        return _failed_outcome(book, settings)
+    first_page: tuple[Any, bool] | None = None
+    if fan is not None:
+        # §3.5.1: positionRisk, openOrders, openAlgoOrders and the first
+        # userTrades page at the same time, each on its own thread-owned reader.
+        timeout_s = _timeout(settings, tick, origin_ms, base_budget)
+        if timeout_s is None:
+            return _failed_outcome(book, settings)
+        fanned = _fan_base(
+            fan,
+            symbol,
+            settings,
+            _trade_cursor(conn, venue, account_fp, symbol),
+            timeout_s,
+            max(0, base_budget - (tick() - origin_ms)),
+        )
+        if fanned is None or _budget_spent(tick, origin_ms, base_budget):
+            return _failed_outcome(book, settings)
+        positions, orders, algos, first_page = fanned
+    else:
+        positions, pos_ok = _call(
+            reader.position_risk, symbol=symbol, timeout_s=_timeout(settings, tick, origin_ms, base_budget)
+        )
+        if not pos_ok or _budget_spent(tick, origin_ms, base_budget):
+            return _failed_outcome(book, settings)
+        orders, orders_ok = _call(
+            reader.open_orders, symbol=symbol, timeout_s=_timeout(settings, tick, origin_ms, base_budget)
+        )
+        if not orders_ok or _budget_spent(tick, origin_ms, base_budget):
+            return _failed_outcome(book, settings)
+        algos, algos_ok = _call(
+            reader.open_algo_orders,
+            symbol=symbol,
+            timeout_s=_timeout(settings, tick, origin_ms, base_budget),
+        )
+        if not algos_ok or _budget_spent(tick, origin_ms, base_budget):
+            return _failed_outcome(book, settings)
     stops, working = _parse_orders(list(orders or []), list(algos or []), now_ms=tick())
     last: Decimal | None = None
     acquired_ms: int | None = None
@@ -1265,7 +1379,7 @@ def _read_symbol(
     trade_origin = tick()
     trade_budget = settings.max_pages * settings.read_timeout_s * 1000
     complete = _trades_complete(
-        reader, conn, venue, account_fp, symbol, settings, tick, trade_origin, trade_budget
+        reader, conn, venue, account_fp, symbol, settings, tick, trade_origin, trade_budget, first_page
     )
     mark, qty, side, entry = _position_fields(list(positions or []))
     resolve_origin = tick()
@@ -1309,6 +1423,36 @@ def _read_symbol(
     if side_mismatch(snap):
         hook_only = (GuardAction(ALERT_ONLY, symbol, SIDE_MISMATCH, snap.intent_id, snap.generation),)
     return _Outcome(symbol, decide(snap, settings.core), unknown, hedged, tuple(aged), hook_only=hook_only)
+
+
+def _fan_base(
+    fan: Any,
+    symbol: str,
+    settings: _PassSettings,
+    cursor: int | None,
+    timeout_s: int,
+    budget_ms: int,
+) -> tuple[list[Any], list[Any], list[Any], tuple[Any, bool]] | None:
+    """The four base reads at once. None when any read fails or misses its budget."""
+    jobs: dict[str, Callable[[Any], Any]] = {
+        "position": lambda r: r.position_risk(symbol=symbol, timeout_s=timeout_s),
+        "orders": lambda r: r.open_orders(symbol=symbol, timeout_s=timeout_s),
+        "algos": lambda r: r.open_algo_orders(symbol=symbol, timeout_s=timeout_s),
+        "trades": lambda r: r.user_trades(
+            symbol=symbol, from_id=cursor, limit=settings.page_limit, timeout_s=timeout_s
+        ),
+    }
+    results, _local = fan.run(jobs, budget_s=budget_ms / 1000)
+    for name in jobs:
+        if not results[name].ok or not isinstance(results[name].value, list):
+            return None
+    trades = results["trades"]
+    return (
+        list(results["position"].value or []),
+        list(results["orders"].value or []),
+        list(results["algos"].value or []),
+        (trades.value, trades.ok),
+    )
 
 
 def _lane_failed(
@@ -1436,19 +1580,27 @@ def _trades_complete(
     clock: Clock,
     start: int,
     budget_ms: int,
+    first_page: tuple[Any, bool] | None = None,
 ) -> bool:
     cursor = _trade_cursor(conn, venue, account_fp, symbol)
     saw_trade = False
     for _page in range(settings.max_pages):
-        timeout_s = _timeout(settings, clock, start, budget_ms)
-        if timeout_s is None:
-            return False
-        try:
-            rows = reader.user_trades(
-                symbol=symbol, from_id=cursor, limit=settings.page_limit, timeout_s=timeout_s
-            )
-        except (QuickReadError, TimeoutError, OSError, TypeError):
-            return False
+        if first_page is not None:
+            # Page one was read with the base reads; later pages are serial.
+            rows, page_ok = first_page
+            first_page = None
+            if not page_ok or type(rows) is not list:
+                return False
+        else:
+            timeout_s = _timeout(settings, clock, start, budget_ms)
+            if timeout_s is None:
+                return False
+            try:
+                rows = reader.user_trades(
+                    symbol=symbol, from_id=cursor, limit=settings.page_limit, timeout_s=timeout_s
+                )
+            except (QuickReadError, TimeoutError, OSError, TypeError):
+                return False
         # A short page is the end of the HTTP stream, not an ownership proof.
         # Any fetched trade stays unattributed until 4b, so it cannot complete
         # the checkpoint. An empty short page is the proof that nothing new arrived.

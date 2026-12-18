@@ -24,10 +24,13 @@ One checkpoint is two steps:
    tuple and the generation anchor read before the network must be unchanged
    inside the transaction, or nothing is written.
 
-What this cannot do, said plainly: the three base reads are issued one after
-another under the shared symbol budget, as the read pass does, because the
-guard reader and its transport are bound to the creating thread
-(``_BoundReader``). The budget bounds the wave; the reads are not concurrent.
+Concurrency. The guard reader and its transport are bound to the creating
+thread (``_BoundReader``), so one reader is never shared. With a
+``protect_reads.ReadFan`` the position, both order books and the first trade
+page run at the same time, each on a reader its own thread built, under the one
+symbol budget; continuation trade pages stay serial (each needs the previous
+cursor). Without a fan (tests, in-memory databases) the reads are serial on the
+caller's reader. Either way any failed or missed read fails the whole read.
 """
 
 from __future__ import annotations
@@ -53,6 +56,7 @@ from jarvise_assist.quick_live.ledger import (
     _parse_trade,
     _position_amt,
     _position_side,
+    _PositionExcessPending,
     _read_from_id,
     _rollback_quietly,
     _run_facts,
@@ -67,6 +71,9 @@ logger = logging.getLogger(__name__)
 
 _MS_PER_S = 1000
 _BOTH = "BOTH"
+# Ingest reason for a concurrent read whose trade page lags its position. The
+# checkpoint reason is ``ledger_`` + this; it is a wait, never an ambiguity.
+POSITION_EXCESS_PENDING = "position_excess_pending"
 
 Marks = tuple[tuple[str, int | None, int | None, int | None], ...]
 
@@ -173,6 +180,7 @@ class SymbolRead:
     floor: int | None
     scoped: ScopedReader
     wave: Budget
+    concurrent: bool = False
 
 
 def _attempt(call: Callable[[], Any]) -> tuple[Any, bool]:
@@ -194,6 +202,7 @@ def read_symbol(
     ledger_settings: LedgerSettings,
     clock: Callable[[], int],
     now_ms: int,
+    fan: Any = None,
 ) -> SymbolRead | LedgerResult:
     """Read one symbol for a checkpoint. Failure is a ``LedgerResult(False, reason)``.
 
@@ -202,6 +211,13 @@ def read_symbol(
     ``hedge`` (a position row is not one-way), ``trade_budget``,
     ``trade_read_failed``, ``trade`` (a malformed trade row) and
     ``trades_truncated`` (the page cap ended on a full page). None of them writes.
+
+    ``fan`` is a ``protect_reads.ReadFan``. With it, ``positionRisk``,
+    ``openOrders``, ``openAlgoOrders`` and the first ``userTrades`` page run at
+    the same time on their own thread-owned readers (the clock read runs on
+    this thread meanwhile); later trade pages stay serial. Any failed or
+    missed read fails the whole read. With no fan the reads are serial, on
+    ``reader``, exactly as before.
     """
     symbol = symbol.strip().upper()
     marks = _watermark_tuple(conn, venue, account_fp, symbol)
@@ -217,34 +233,43 @@ def read_symbol(
     timeout = wave.timeout()
     if timeout is None:
         return LedgerResult(False, "read_budget")
-    server, ok = _attempt(scoped.server_time_ms)
-    if not ok or type(server) is not int or server <= 0:
-        return LedgerResult(False, "read_failed", detail="clock")
-    timeout = wave.timeout()
-    if timeout is None:
-        return LedgerResult(False, "read_budget")
-    position_secs: int = timeout
-    positions, ok = _attempt(lambda: scoped.position_risk(position_secs))
-    if not ok or type(positions) is not list:
-        return LedgerResult(False, "read_failed", detail="position")
-    timeout = wave.timeout()
-    if timeout is None:
-        return LedgerResult(False, "read_budget")
-    orders, orders_ok = strict_rows(
-        lambda **kw: scoped.open_orders(kw["timeout_s"]), symbol=symbol, timeout_s=timeout
-    )
-    if not orders_ok:
-        return LedgerResult(False, "read_failed", detail="open_orders")
-    timeout = wave.timeout()
-    if timeout is None:
-        return LedgerResult(False, "read_budget")
-    algos, algos_ok = strict_rows(
-        lambda **kw: scoped.open_algo_orders(kw["timeout_s"]), symbol=symbol, timeout_s=timeout
-    )
-    if not algos_ok:
-        return LedgerResult(False, "read_failed", detail="open_algo_orders")
-    if wave.timeout() is None:
-        return LedgerResult(False, "read_budget")
+    first_page: tuple[Any, bool] | None = None
+    orders: list[dict[str, Any]] | None
+    algos: list[dict[str, Any]] | None
+    if fan is not None:
+        fanned = _read_base_concurrent(fan, scoped, symbol, from_id, settings, wave, timeout)
+        if isinstance(fanned, LedgerResult):
+            return fanned
+        server, positions, orders, algos, first_page = fanned
+    else:
+        server, ok = _attempt(scoped.server_time_ms)
+        if not ok or type(server) is not int or server <= 0:
+            return LedgerResult(False, "read_failed", detail="clock")
+        timeout = wave.timeout()
+        if timeout is None:
+            return LedgerResult(False, "read_budget")
+        position_secs: int = timeout
+        positions, ok = _attempt(lambda: scoped.position_risk(position_secs))
+        if not ok or type(positions) is not list:
+            return LedgerResult(False, "read_failed", detail="position")
+        timeout = wave.timeout()
+        if timeout is None:
+            return LedgerResult(False, "read_budget")
+        orders, orders_ok = strict_rows(
+            lambda **kw: scoped.open_orders(kw["timeout_s"]), symbol=symbol, timeout_s=timeout
+        )
+        if not orders_ok:
+            return LedgerResult(False, "read_failed", detail="open_orders")
+        timeout = wave.timeout()
+        if timeout is None:
+            return LedgerResult(False, "read_budget")
+        algos, algos_ok = strict_rows(
+            lambda **kw: scoped.open_algo_orders(kw["timeout_s"]), symbol=symbol, timeout_s=timeout
+        )
+        if not algos_ok:
+            return LedgerResult(False, "read_failed", detail="open_algo_orders")
+        if wave.timeout() is None:
+            return LedgerResult(False, "read_budget")
 
     own: list[Any] = []
     for row in positions:
@@ -257,7 +282,7 @@ def read_symbol(
     pages_budget = Budget(
         clock, settings.trades_max_pages * settings.read_timeout_s * _MS_PER_S, settings.read_timeout_s
     )
-    walked = _walk_pages(scoped, symbol, from_id, settings, pages_budget)
+    walked = _walk_pages(scoped, symbol, from_id, settings, pages_budget, first_page)
     if isinstance(walked, LedgerResult):
         return walked
     trades, pages = walked
@@ -274,7 +299,73 @@ def read_symbol(
         floor=floor,
         scoped=scoped,
         wave=wave,
+        concurrent=fan is not None,
     )
+
+
+def _read_base_concurrent(
+    fan: Any,
+    scoped: ScopedReader,
+    symbol: str,
+    from_id: int | None,
+    settings: ScopeSettings,
+    wave: Budget,
+    timeout: int,
+) -> tuple[int, list[Any], list[dict[str, Any]], list[dict[str, Any]], tuple[Any, bool]] | LedgerResult:
+    """Clock (this thread) plus the four base reads (own threads), one wave.
+
+    Returns ``(server_ms, positions, orders, algos, first_trade_page)`` or the
+    failure. The fan owns its threads; ``scoped`` is only used for the clock,
+    on this thread's reader. The first trade page is returned unjudged as
+    ``(rows, ok)`` for ``_walk_pages``.
+    """
+    limit = settings.trades_page_limit
+
+    def positions_job(reader: Any) -> Any:
+        return ScopedReader(reader, symbol).position_risk(timeout)
+
+    def orders_job(reader: Any) -> Any:
+        inner = ScopedReader(reader, symbol)
+        return strict_rows(lambda **kw: inner.open_orders(kw["timeout_s"]), symbol=symbol, timeout_s=timeout)
+
+    def algos_job(reader: Any) -> Any:
+        inner = ScopedReader(reader, symbol)
+        return strict_rows(
+            lambda **kw: inner.open_algo_orders(kw["timeout_s"]), symbol=symbol, timeout_s=timeout
+        )
+
+    def trades_job(reader: Any) -> Any:
+        return ScopedReader(reader, symbol).user_trades(from_id, limit, timeout)
+
+    results, clock_value = fan.run(
+        {"position": positions_job, "orders": orders_job, "algos": algos_job, "trades": trades_job},
+        budget_s=settings.symbol_budget_s,
+        local=lambda: _attempt(scoped.server_time_ms),
+    )
+    server, clock_ok = clock_value if clock_value is not None else (None, False)
+    if not clock_ok or type(server) is not int or server <= 0:
+        return LedgerResult(False, "read_failed", detail="clock")
+    for name, detail in (("position", "position"), ("orders", "open_orders"), ("algos", "open_algo_orders")):
+        got = results[name]
+        if got.missed:
+            return LedgerResult(False, "read_budget")
+        if not got.ok:
+            return LedgerResult(False, "read_failed", detail=detail)
+    positions = results["position"].value
+    if type(positions) is not list:
+        return LedgerResult(False, "read_failed", detail="position")
+    orders, orders_ok = results["orders"].value
+    if not orders_ok:
+        return LedgerResult(False, "read_failed", detail="open_orders")
+    algos, algos_ok = results["algos"].value
+    if not algos_ok:
+        return LedgerResult(False, "read_failed", detail="open_algo_orders")
+    if wave.timeout() is None:
+        return LedgerResult(False, "read_budget")
+    trades = results["trades"]
+    if trades.missed:
+        return LedgerResult(False, "trade_budget")
+    return server, positions, orders, algos, (trades.value, trades.ok)
 
 
 def _read_page(scoped: ScopedReader, from_id: int | None, limit: int, timeout_s: int) -> tuple[Any, bool]:
@@ -292,18 +383,27 @@ def _walk_pages(
     from_id: int | None,
     settings: ScopeSettings,
     budget: Budget,
+    first: tuple[Any, bool] | None = None,
 ) -> tuple[tuple[_Trade, ...], int] | LedgerResult:
-    """At most ``trades_max_pages`` sequential pages. A full last page is not complete."""
+    """At most ``trades_max_pages`` sequential pages. A full last page is not complete.
+
+    ``first`` is page one when it was already read at the same time as the base
+    reads. It counts as a page; every later page is read here, one after the other.
+    """
     collected: list[_Trade] = []
     seen: set[int] = set()
     cursor = from_id
     used = 0
     limit = settings.trades_page_limit
     while used < settings.trades_max_pages:
-        timeout = budget.timeout()
-        if timeout is None:
-            return LedgerResult(False, "trade_budget")
-        batch, ok = _read_page(scoped, cursor, limit, timeout)
+        if first is not None:
+            batch, ok = first
+            first = None
+        else:
+            timeout = budget.timeout()
+            if timeout is None:
+                return LedgerResult(False, "trade_budget")
+            batch, ok = _read_page(scoped, cursor, limit, timeout)
         if not ok or type(batch) is not list:
             return LedgerResult(False, "trade_read_failed")
         used += 1
@@ -348,7 +448,16 @@ def _bind(read: SymbolRead) -> BoundRead | LedgerResult:
     if missing:
         return LedgerResult(False, "snapshot_time")
     trade_s = max((trade.trade_id for trade in read.trades), default=read.last_known)
-    return BoundRead(read.symbol, read.server_ms, trade_s, amt, read.trades, version, read.algos)
+    return BoundRead(
+        read.symbol,
+        read.server_ms,
+        trade_s,
+        amt,
+        read.trades,
+        version,
+        read.algos,
+        concurrent=read.concurrent,
+    )
 
 
 def _observed_lookups(
@@ -461,6 +570,9 @@ def ingest_symbol_read(
         return LedgerResult(True, "ingested")
     except _WatermarkConflict:
         return LedgerResult(False, "watermark")
+    except _PositionExcessPending:
+        # The transaction rolled back: no fill, watermark or ownership change.
+        return LedgerResult(False, POSITION_EXCESS_PENDING)
     except LedgerIoError:
         _rollback_quietly(conn)
         return LedgerResult(False, "reader_io")

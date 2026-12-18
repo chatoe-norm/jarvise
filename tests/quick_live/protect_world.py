@@ -344,7 +344,7 @@ class World:
         )
 
     def _fill(self, side: str, qty: Decimal) -> None:
-        moved = (qty * self.fill_fraction).quantize(Decimal("0.001"))
+        moved = (qty * self.fill_fraction).quantize(Decimal("0.00000001"))
         sign = Decimal(1) if self.position > 0 else Decimal(-1)
         self.position -= sign * moved
         # The ledger re-reads the fill on the next checkpoint.

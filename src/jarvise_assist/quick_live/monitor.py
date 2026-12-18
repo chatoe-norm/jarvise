@@ -93,6 +93,11 @@ def current_monitor() -> QuickMonitor | None:
 def _build_protect(monitor: QuickMonitor) -> Any:
     """Hook object for guard mode ``on``. Imported here so ``alert`` never loads the writers."""
     from jarvise_assist.quick_live.guard import default_reader_factory
+    from jarvise_assist.quick_live.protect_paper import (
+        paper_reads_from_db,
+        public_paper_filters,
+        public_paper_mark,
+    )
     from jarvise_assist.quick_live.protect_pool import ProtectHooks, default_writer_factory
 
     return ProtectHooks(
@@ -101,6 +106,10 @@ def _build_protect(monitor: QuickMonitor) -> Any:
         writer_factory=default_writer_factory,
         alerts=monitor.alerter,
         guard_mode=monitor.mode,
+        paper_reads=paper_reads_from_db(mark_source=public_paper_mark, filters_source=public_paper_filters),
+        # The default factory builds a fresh thread-owned reader on every call;
+        # an injected test factory may share one, so only the default fans out.
+        concurrent_reads=monitor.factory is None,
     )
 
 

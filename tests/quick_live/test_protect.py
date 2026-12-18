@@ -181,15 +181,6 @@ def test_no_planned_level_means_no_write(tmp_path: Path, monkeypatch: pytest.Mon
         made.close()
 
 
-def test_a_quantity_below_the_lot_is_not_sent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    made = Rig(tmp_path, monkeypatch, bot="0.0004", position="0.0004")
-    try:
-        assert restore_stop(made.ctx).status == "no_qty"
-        assert made.world.wire == []
-    finally:
-        made.close()
-
-
 def test_a_level_already_crossed_closes_instead_of_placing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

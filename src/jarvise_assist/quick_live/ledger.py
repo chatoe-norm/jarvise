@@ -134,6 +134,14 @@ class _WatermarkConflict(Exception):
     """Stored watermarks moved between the pre-read and the write lock."""
 
 
+class _PositionExcessPending(Exception):
+    """A concurrent read saw more same-side position than its trades explain.
+
+    The trades page may simply predate the position. Raised inside the ledger
+    transaction so every effect of the incomplete read rolls back.
+    """
+
+
 class _ClearNotReleased(Exception):
     """The ack was written but the symbol is still quarantined. Roll it back."""
 
@@ -328,6 +336,7 @@ class BoundRead:
     trades: tuple[_Trade, ...]
     version_ms: int | None
     algos: tuple[Mapping[str, Any], ...] = ()
+    concurrent: bool = False
 
 
 @dataclass(frozen=True)
@@ -2089,12 +2098,14 @@ def reconcile_symbol_in_tx(
     plan_start = floors.get(symbol)
     view_now = project(conn, venue, account_fp, settings, now_ms=now_ms)
     unresolved = symbol in view_now.unresolved_symbols
-    if plan_start is not None:
+    if plan_start is not None or unresolved or bound.position_amt != 0:
         total = _stored_qty(conn, venue, account_fp, symbol, start=plan_start, end=bound.trade_s)
         history_ok = _abs(total - bound.position_amt) <= settings.qty_epsilon
-    elif unresolved or bound.position_amt != 0:
-        total = _stored_qty(conn, venue, account_fp, symbol, start=None, end=bound.trade_s)
-        history_ok = _abs(total - bound.position_amt) <= settings.qty_epsilon
+        if not history_ok and bound.concurrent:
+            # The first trade page can predate the position in a concurrent read.
+            same_side = total == 0 or (total > 0) == (bound.position_amt > 0)
+            if same_side and _abs(bound.position_amt) - _abs(total) > settings.qty_epsilon:
+                raise _PositionExcessPending()
     else:
         history_ok = True
     if not history_ok:
