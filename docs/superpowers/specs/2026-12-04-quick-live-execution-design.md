@@ -198,6 +198,7 @@ Detach (sign flip) and quarantine: same accounting — they keep exposure, slot 
   - **Conditions to enable limits (all required, for GTD and for GTX):**
     1. **L-1 Venue-backed protection:** affirmative demo evidence that a reduce-only stop exists on the venue **before** the entry limit can fill, i.e. the stop is placed and verified first and only then is the limit sent (the v5 "or immediately after acceptance" alternative is removed).
     2. **L-2 Consumed-stop coverage:** affirmative evidence for the case where the pre-stop triggers (with zero or partial fill) while the entry remainder is still working, including during a bot outage: either the venue itself cancels the remainder (a linked/conditional mechanism verified on demo), or a second venue-resident stop covers later remainder fills. If neither is demonstrated, limits stay disabled.
+       Amended for Quick limits by the owner on 2026-12-18: see 2026-12-18-market-scan-quick-limit.md, section L-2 amendment.
     3. **L-3 No Main sweep:** the §13d proposal to exempt Quick-owned ids from the Main `jv-` sweeps is approved by Chana and merged, or Quick uses an id prefix that Main sweeps exclude (also Main-touching, §13d).
     4. D-3 (GTD minimum lead) and D-4 (band codes) recorded.
   - **Position mismatch with a pre-stop:** on a mismatch the remainder is cancelled **and** the pre-placed stop is cancelled if it would close Chana's same-side position; both terminal by query; the owner is alerted with the sizes. A pre-stop that fires on mark with **zero** fill while the limit still works also cancels the remainder.
@@ -992,6 +993,7 @@ All answers below are from Chana on 2026-12-04. They replace the open O-question
 - **O-11 — Approved.** A PR (PR-0b) amends the AGENTS.md rule "seven universe symbols only" so PAXG may be a bot-Quick symbol.
 - **O-12 — Approved.** A read-only check of a ledger **copy** is allowed before PR-4 (open legacy Quick rows; any historical demo algo evidence for D-1). Not the live ledger, and no writes.
 - **No-overnight rule (2026-11-28) — cancelled, and applied here.** Removed from this plan: time-of-day entry blocks, auto-cancel of working limits, auto-BE at a fixed clock time, and O-3b. Leftover A1 code is retired in PR-1b.
+- **2026-12-18 — L-2 amended (option ก).**
 
 ## 13b. v4 changes against the decisions log
 Nothing in §13 is reopened. Where v4 changes a **default** inside a locked decision, it is listed here and needs Chana's confirm:
