@@ -1,0 +1,74 @@
+{
+  "id": "jrvsAssistScan4h",
+  "name": "Jarvise assist market scan",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "7 0,4,8,12,16,20 * * *"
+            }
+          ]
+        }
+      },
+      "id": "cron-assist-scan",
+      "name": "7 minutes after each 4h UTC close",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://jobs:8090/jobs/assist-scan",
+        "options": {
+          "timeout": 270000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Jarvise-Token",
+              "value": "__JARVISE_JOBS_TOKEN__"
+            }
+          ]
+        }
+      },
+      "id": "http-assist-scan",
+      "name": "POST assist scan",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [260, 0],
+      "notes": "Public market scan into the isolated SQLite cache."
+    }
+  ],
+  "connections": {
+    "7 minutes after each 4h UTC close": {
+      "main": [
+        [
+          {
+            "node": "POST assist scan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "UTC"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "jarvise": {
+      "paper_only": true,
+      "no_order_placement": true,
+      "import": "Render __JARVISE_JOBS_TOKEN__ with infra/docker/render-n8n-jobs-workflows.sh before import. Do not commit a real token."
+    }
+  },
+  "pinData": {},
+  "active": false
+}

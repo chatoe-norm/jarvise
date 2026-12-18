@@ -35,6 +35,7 @@ from jarvise_assist.execute import (
 )
 from jarvise_assist.explore import execute_explore
 from jarvise_assist.listen import start_listener_thread
+from jarvise_assist.market_scan import configured_top_n, market_scan_enabled, run_market_scan
 from jarvise_assist.quick_live.monitor import start_quick_monitor
 from jarvise_assist.signals import run_assist_morning, run_assist_signals
 from jarvise_assist.watch import run_assist_watch
@@ -86,6 +87,7 @@ JOB_TIMEOUTS_S: dict[str, float] = {
     "forward_h3": 300.0,
     "assist_signal": 300.0,
     "assist_explore": 90.0,
+    "assist_scan": 240.0,
     "assist_morning": 180.0,
     "assist_watch": 300.0,
     "assist_weekly": 180.0,
@@ -106,6 +108,7 @@ JOB_LOCK_TTL_S: dict[str, int] = {
     "forward_h3": 360,
     "assist_signal": 360,
     "assist_explore": 90,
+    "assist_scan": 270,
     "assist_morning": 240,
     "assist_watch": 360,
     "assist_weekly": 240,
@@ -511,6 +514,26 @@ def run_assist_explore_job() -> tuple[int, dict[str, Any]]:
         payload["at_ms"] = int(at_ms) if isinstance(at_ms, (int, float)) else now
         _publish_best_effort("jarvise:assist_explore:last", payload)
         return (0 if payload.get("ok") else 1), payload
+
+
+def run_assist_scan_job() -> tuple[int, dict[str, Any]]:
+    """Refresh the isolated market cache when the owner enables scanning."""
+    if not market_scan_enabled():
+        return 0, {"ok": True, "status": "disabled"}
+    with single_flight("assist_scan") as acquired:
+        if not acquired:
+            return 3, _running("assist_scan")
+        try:
+            payload = run_market_scan(
+                _analytics_db_path(),
+                top_n=configured_top_n(),
+                now_ms=int(time.time() * 1000),
+                budget_s=JOB_TIMEOUTS_S["assist_scan"] - 10.0,
+            )
+        except Exception:  # noqa: BLE001 — report local storage failures to the job caller
+            logging.getLogger(__name__).exception("assist scan job failed")
+            return 1, {"ok": False, "status": "failed"}
+        return (0 if payload["ok"] else 1), payload
 
 
 def run_assist_signal_job() -> tuple[int, dict[str, Any]]:
@@ -1242,6 +1265,7 @@ ROUTES = {
     ("POST", "/jobs/shadow-veto"): "shadow_veto",
     ("POST", "/jobs/forward-h3"): "forward_h3",
     ("POST", "/jobs/assist-explore"): "assist_explore",
+    ("POST", "/jobs/assist-scan"): "assist_scan",
     ("POST", "/jobs/assist-signal"): "assist_signal",
     ("POST", "/jobs/assist-morning"): "assist_morning",
     ("POST", "/jobs/assist-watch"): "assist_watch",
@@ -1354,6 +1378,7 @@ class JobHandler(BaseHTTPRequestHandler):
             "shadow_veto": run_shadow_veto,
             "forward_h3": run_forward_h3,
             "assist_explore": run_assist_explore_job,
+            "assist_scan": run_assist_scan_job,
             "assist_signal": run_assist_signal_job,
             "assist_morning": run_assist_morning_job,
             "assist_watch": run_assist_watch_job,

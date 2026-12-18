@@ -59,6 +59,11 @@ def _to_candle(symbol: str, interval: str, row: list) -> dict:
     }
 
 
+def decode_closed_klines(symbol: str, interval: str, rows: list, *, now_ms: int) -> list[dict]:
+    """Decode the common Binance spot and USD-M kline format."""
+    return [_to_candle(symbol, interval, row) for row in rows if _is_closed(row, now_ms)]
+
+
 def fetch_klines(
     symbol: str,
     interval: str,
@@ -81,7 +86,7 @@ def fetch_klines(
     if not raw:
         raise RuntimeError(f"binance returned empty klines for {symbol}")
     now_ms = int(time.time() * 1000)
-    candles = [_to_candle(symbol, interval, row) for row in raw if _is_closed(row, now_ms)]
+    candles = decode_closed_klines(symbol, interval, raw, now_ms=now_ms)
     if not candles:
         raise RuntimeError(
             f"binance returned no closed candles for {symbol}; the current {interval} candle is still open"
