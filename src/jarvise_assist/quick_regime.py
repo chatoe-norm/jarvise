@@ -24,6 +24,7 @@ def quick_trend_4h(
     *,
     now_ms: int,
     explore_conn: Any | None = None,
+    scan_snapshot: dict[str, Any] | None = None,
 ) -> Trend:
     """Fresh 4h long→up, fresh short→down; else unknown (stale/flat/missing/errors)."""
     sym = str(symbol).upper()
@@ -34,7 +35,11 @@ def quick_trend_4h(
         elif sym in list_explore_symbols(conn):
             analysis = _explore_analysis(conn, sym, explore_conn=explore_conn)
         elif market_scan_enabled():
-            scan = latest_scan(connection_path(conn), max_age_ms=MARKET_SCAN_MAX_AGE_MS, now_ms=now_ms)
+            scan = (
+                scan_snapshot
+                if scan_snapshot is not None
+                else latest_scan(connection_path(conn), max_age_ms=MARKET_SCAN_MAX_AGE_MS, now_ms=now_ms)
+            )
             if scan is not None:
                 row = next((row for row in scan["rows"] if row["symbol"] == sym), None)
                 if row is not None and row["skip_reason"] is None:

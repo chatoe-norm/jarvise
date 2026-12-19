@@ -134,7 +134,8 @@ _UNCHANGED_SHA = "abc8f7ce2c1560665db5a3eb47bef16e3f7232e3c68872668d36063710785d
 # a06222b89d6b3a5a5e5e4a579e2327ed535a716aecaf0e5459a4af9ec31c0f1d.
 # Re-pinned for the assist market scan. Only the disabled flag and top-N setting are added.
 # Re-pinned for the jobs JARVISE_QUICK_GUARD forwarding line.
-_JOBS_BASE_ENV_SHA = "8d9559bd005f4a15b60445f04e53cb0ed400c1cd9053e8949c5468e7e7d67102"
+# Re-pinned for the jobs JARVISE_QUICK_SCAN forwarding line.
+_JOBS_BASE_ENV_SHA = "7c0d609d752ca39afb80b56cc3993ac25a2d64f1368d4e1949e4bc0da947636d"
 # Reviewer catalog lines on jobs, and the /review env on hermes-ingest, are
 # excluded from the historical hashes below and asserted on their own.
 # Deleting them restores this jobs pin and _UNCHANGED_SHA. Any other line in
