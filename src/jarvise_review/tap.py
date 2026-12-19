@@ -1,4 +1,11 @@
-"""Read-only, on-demand review of Main signals and entry previews."""
+"""Read-only, on-demand review of Main signals and entry previews.
+
+Both taps review Main rows only (``assist_signal`` and Main one-tap entry
+intents), so they pass ``mode="main"``. Quick cards (``quick_scan_v1``) carry
+no review button, and adding one would change those cards; ``mode="quick"``
+and the shadow ``gate_check`` stay available on ``build_review_bundle`` until
+a Quick review entry point is approved.
+"""
 
 from __future__ import annotations
 

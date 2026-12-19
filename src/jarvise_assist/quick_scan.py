@@ -61,7 +61,9 @@ CACHE_MS = 5 * 60_000
 CARD_CAP = 5
 COHORT = "quick_scan_v1"
 SHADOW_VERSION = "quick_shadow_4h_v1"
-SHADOW_BARS = 80
+# Wilder ADX/ATR depend on series length, so these match REVIEWER_HISTORY_BARS_4H/1H.
+SHADOW_BARS = 300
+SHADOW_BARS_1H = 200
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS quick_scan_run (
@@ -579,7 +581,7 @@ def shadow_diagnostics(
     """4h structure-gate shadow rows. Does not change hits or Telegram cards."""
     symbols = sorted({str(hit["symbol"]) for hit in hits} | {"BTCUSDT"})
     bars_4h = _closed_klines_batch([main, explore_conn], symbols, "4h", now_ms)
-    bars_1h = _closed_klines_batch([main, explore_conn], symbols, "1h", now_ms)
+    bars_1h = _closed_klines_batch([main, explore_conn], symbols, "1h", now_ms, limit=SHADOW_BARS_1H)
     btc_4h = bars_4h.get("BTCUSDT") or None
     rows: list[dict[str, Any]] = []
     for hit in hits:
@@ -595,6 +597,43 @@ def shadow_diagnostics(
         )
         rows.append({"symbol": symbol, "version": SHADOW_VERSION, **gate})
     return rows
+
+
+def _write_shadow(cache: sqlite3.Connection, run_id: int | None, shadow_rows: list[dict[str, Any]]) -> None:
+    """Insert shadow rows inside a savepoint. A failure drops only the shadow rows."""
+    cache.execute("SAVEPOINT quick_shadow")
+    try:
+        cache.executemany(
+            """INSERT INTO quick_scan_shadow (
+                run_id,symbol,version,status,adx_4h,di_gap,adx_pass,di_gap_pass,btc_filter,btc_pass,
+                reachable_r,pass_1r,pass_1_5r,would_drop,unavailable)
+                VALUES (:run_id,:symbol,:version,:status,:adx_4h,:di_gap,:adx_pass,:di_gap_pass,
+                :btc_filter,:btc_pass,:reachable_r,:pass_1r,:pass_1_5r,:would_drop,:unavailable)""",
+            [
+                {
+                    "run_id": run_id,
+                    "symbol": row["symbol"],
+                    "version": row["version"],
+                    "status": row["status"],
+                    "adx_4h": row["adx_4h"],
+                    "di_gap": row["di_gap"],
+                    "adx_pass": int(bool(row["adx_pass"])),
+                    "di_gap_pass": int(bool(row["di_gap_pass"])),
+                    "btc_filter": row["btc_filter"],
+                    "btc_pass": int(bool(row["btc_pass"])),
+                    "reachable_r": row["reachable_r"],
+                    "pass_1r": int(bool(row["pass_1r"])),
+                    "pass_1_5r": int(bool(row["pass_1_5r"])),
+                    "would_drop": int(bool(row["would_drop"])),
+                    "unavailable": int(bool(row["unavailable"])),
+                }
+                for row in shadow_rows
+            ],
+        )
+    except Exception as exc:  # noqa: BLE001 — shadow must not fail the v1 cohort
+        logger.warning("quick scan shadow write failed (%s)", type(exc).__name__)
+        cache.execute("ROLLBACK TO SAVEPOINT quick_shadow")
+    cache.execute("RELEASE SAVEPOINT quick_shadow")
 
 
 def _cached(cache: sqlite3.Connection, now_ms: int) -> dict[str, Any] | None:
@@ -664,33 +703,7 @@ def run_scan(conn: Any, *, futures: Any, now_ms: int, get: Get = _public_get) ->
                 [{**hit, "run_id": run_id, "cohort": COHORT} for hit in hits],
             )
             if shadow_rows:
-                cache.executemany(
-                    """INSERT INTO quick_scan_shadow (
-                        run_id,symbol,version,status,adx_4h,di_gap,adx_pass,di_gap_pass,btc_filter,btc_pass,
-                        reachable_r,pass_1r,pass_1_5r,would_drop,unavailable)
-                        VALUES (:run_id,:symbol,:version,:status,:adx_4h,:di_gap,:adx_pass,:di_gap_pass,
-                        :btc_filter,:btc_pass,:reachable_r,:pass_1r,:pass_1_5r,:would_drop,:unavailable)""",
-                    [
-                        {
-                            "run_id": run_id,
-                            "symbol": row["symbol"],
-                            "version": row["version"],
-                            "status": row["status"],
-                            "adx_4h": row["adx_4h"],
-                            "di_gap": row["di_gap"],
-                            "adx_pass": int(bool(row["adx_pass"])),
-                            "di_gap_pass": int(bool(row["di_gap_pass"])),
-                            "btc_filter": row["btc_filter"],
-                            "btc_pass": int(bool(row["btc_pass"])),
-                            "reachable_r": row["reachable_r"],
-                            "pass_1r": int(bool(row["pass_1r"])),
-                            "pass_1_5r": int(bool(row["pass_1_5r"])),
-                            "would_drop": int(bool(row["would_drop"])),
-                            "unavailable": int(bool(row["unavailable"])),
-                        }
-                        for row in shadow_rows
-                    ],
-                )
+                _write_shadow(cache, run_id, shadow_rows)
             cache.execute(
                 "UPDATE quick_scan_run SET finished_ms=?,status='complete',candidates=?,misses_json=? WHERE run_id=?",
                 (finished, count, json.dumps(misses), run_id),

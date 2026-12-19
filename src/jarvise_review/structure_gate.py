@@ -95,7 +95,7 @@ def reachable_r_from_limit(
     stop: float,
     symbol_4h: Sequence[Sequence[float]],
     swing_k: int = 2,
-    zone_lookback_4h: int = 24,
+    zone_lookback_4h: int = 120,
     atr_1h: float | None = None,
     tp_before_edge_atr: float = 0.25,
     fallback_target: float | None = None,

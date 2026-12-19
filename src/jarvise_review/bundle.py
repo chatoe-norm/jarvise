@@ -189,6 +189,10 @@ def _attach_review_context(
     bundle["quick_snapshot"] = dict(quick) if isinstance(quick, Mapping) else {"status": "unavailable"}
     journal = card.get("journal")
     bundle["journal"] = list(journal) if isinstance(journal, list) else []
+    journal_status = card.get("journal_status")
+    if journal_status not in {"ok", "unavailable"}:
+        journal_status = "ok" if isinstance(journal, list) else "unavailable"
+    bundle["journal_status"] = journal_status
     return bundle
 
 

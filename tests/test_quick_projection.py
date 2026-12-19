@@ -108,3 +108,38 @@ def test_mixed_position_reports_recorded_coverage_only(tmp_path: Path) -> None:
     assert row["be_recorded"] is True
     assert row["coverage_claim"] == "recorded_only"
     assert "guaranteed" not in str(book).lower()
+
+
+def test_exchange_stop_position_side_case_is_normalized(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "jarvise.db")
+    try:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_intent
+            (intent_id, venue, account_fp, symbol, origin, state, position_flat, updated_at_ms)
+            VALUES ('qi-2', 'paper', 'fp', 'ETHUSDT', 'scan', 'OPEN', 0, 50)
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO assist_quick_intent_plan
+            (intent_id, venue, account_fp, symbol, side, planned_qty, planned_risk_u,
+             planned_margin, planned_algo_slots, unit_usdt, generation_start_trade_id, created_at_ms)
+            VALUES ('qi-2', 'paper', 'fp', 'ETHUSDT', 'short', '0.1', '10', '20', 1, '1', 1, 50)
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO assist_exchange_stop
+            (symbol, position_side, observed_at_ms, stop_price, covered_qty, position_qty)
+            VALUES ('ETHUSDT', 'SHORT', 50, 2100, 0.1, 0.1)
+            """
+        )
+        conn.commit()
+        book = project_quick_book(conn, as_of_ms=60)
+    finally:
+        conn.close()
+    row = book["positions"][0]
+    assert row["side"] == "short"
+    assert row["recorded_stop"] == 2100
+    assert row["recorded_covered_qty"] == 0.1

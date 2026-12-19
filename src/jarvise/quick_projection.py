@@ -87,14 +87,14 @@ def project_quick_book(conn: sqlite3.Connection, *, as_of_ms: int) -> dict[str, 
             ORDER BY observed_at_ms DESC
             """,
         ):
-            key = (str(row["symbol"]), str(row["position_side"]))
+            key = (str(row["symbol"]).upper(), str(row["position_side"] or "").upper())
             stops.setdefault(key, row)
 
     positions: list[dict[str, Any]] = []
     for intent in intents:
         symbol = str(intent["symbol"])
-        side = str(intent["side"] or "")
-        recorded = stops.get((symbol, side)) or stops.get((symbol, "BOTH"))
+        side = str(intent["side"] or "").lower()
+        recorded = stops.get((symbol.upper(), side.upper())) or stops.get((symbol.upper(), "BOTH"))
         mixed = abs(watch_qty.get(symbol, 0.0)) > 0
         stop_price = None if recorded is None else recorded.get("stop_price")
         entry = None

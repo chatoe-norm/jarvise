@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
+import inspect
 import time
 from pathlib import Path
 
-from jarvise_assist.quick_scan import COHORT, SHADOW_VERSION, render_card, shadow_diagnostics
+from jarvise_assist.quick_scan import (
+    COHORT,
+    SHADOW_BARS,
+    SHADOW_BARS_1H,
+    SHADOW_VERSION,
+    _write_shadow,
+    render_card,
+    shadow_diagnostics,
+)
 from jarvise_ingest.db import MARKET_TECHNICALS_SCHEMA, connect
+from jarvise_review.settings_view import review_int
 from jarvise_review.structure_gate import reachable_r_from_limit, shadow_structure_gate
 
 H4 = 14_400_000
@@ -128,6 +138,32 @@ def test_shadow_batch_read_stays_inside_budget(tmp_path: Path) -> None:
     assert "การ์ดนี้ยังไม่ส่ง order" in text
     assert COHORT == "quick_scan_v1"
     assert markup["inline_keyboard"][0][0]["callback_data"] == "qk:ts:ETHUSDT"
+
+
+def test_shadow_windows_match_reviewer_defaults() -> None:
+    lookback = inspect.signature(reachable_r_from_limit).parameters["zone_lookback_4h"].default
+    assert lookback == review_int(None, "REVIEWER_ZONE_LOOKBACK_4H")
+    assert SHADOW_BARS == review_int(None, "REVIEWER_HISTORY_BARS_4H")
+    assert SHADOW_BARS_1H == review_int(None, "REVIEWER_HISTORY_BARS_1H")
+
+
+def test_reachable_r_sees_swing_older_than_24_bars() -> None:
+    bars = [[float(i * H4), 100.0, 101.0, 99.0, 100.0, 1.0] for i in range(80)]
+    bars[20] = [float(20 * H4), 100.0, 110.0, 99.0, 100.0, 1.0]
+    reach = reachable_r_from_limit(side="long", limit=100.0, stop=98.0, symbol_4h=bars)
+    assert reach == 5.0
+
+
+def test_shadow_write_error_keeps_v1_rows(tmp_path: Path) -> None:
+    cache = connect(tmp_path / "scan.db")
+    cache.execute("CREATE TABLE quick_scan_hit (run_id INTEGER, symbol TEXT)")
+    cache.execute("INSERT INTO quick_scan_hit VALUES (1, 'ETHUSDT')")
+    row = shadow_structure_gate(side="long", limit=100.0, stop=98.0, tp2=104.0, symbol_4h=[], btc_4h=None)
+    _write_shadow(cache, 1, [{"symbol": "ETHUSDT", "version": SHADOW_VERSION, **row}])
+    cache.commit()
+    rows = cache.execute("SELECT symbol FROM quick_scan_hit").fetchall()
+    cache.close()
+    assert [row[0] for row in rows] == ["ETHUSDT"]
 
 
 def test_shadow_sql_does_not_fetch_network() -> None:

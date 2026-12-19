@@ -20,6 +20,16 @@ def test_default_mode_keeps_main_contract() -> None:
     assert built["gate_check"] == built["checks"]
     assert built["quick_snapshot"]["status"] == "unavailable"
     assert built["journal"] == []
+    assert built["journal_status"] == "unavailable"
+
+
+def test_unavailable_journal_is_distinct_from_empty_journal() -> None:
+    missing = dict(CARDS["P1"], journal=[], journal_status="unavailable")
+    empty = dict(CARDS["P1"], journal=[], journal_status="ok")
+    assert build_review_bundle(missing, reviewer_settings())["journal_status"] == "unavailable"
+    built = build_review_bundle(empty, reviewer_settings())
+    assert built["journal"] == []
+    assert built["journal_status"] == "ok"
 
 
 def test_quick_mode_uses_quick_rules_and_min_r() -> None:
