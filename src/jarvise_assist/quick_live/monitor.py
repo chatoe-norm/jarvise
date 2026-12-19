@@ -110,6 +110,8 @@ def _build_protect(monitor: QuickMonitor) -> Any:
         # The default factory builds a fresh thread-owned reader on every call;
         # an injected test factory may share one, so only the default fans out.
         concurrent_reads=monitor.factory is None,
+        # PR-5b: post-fill risk check, time stop and break-even run in production only.
+        manage=True,
     )
 
 
@@ -608,6 +610,7 @@ class QuickMonitor:
         conn: sqlite3.Connection | None = None
         try:
             conn = open_db(self.db_path)
+            self._pr5_migrations(conn)
             conn.close()
             conn = None
             self._db_ready = True
@@ -624,6 +627,16 @@ class QuickMonitor:
                 logger.warning("quick monitor database failed: %s: %s", type(exc).__name__, exc)
                 self._db_logged = True
             raise
+
+    @staticmethod
+    def _pr5_migrations(conn: sqlite3.Connection) -> None:
+        """One-shot, idempotent PR-5b clamp of a stored BE offset. A failure never stops the monitor."""
+        from jarvise_assist.quick_config import migrate_be_offset_pct
+
+        try:
+            migrate_be_offset_pct(conn, now_ms=int(time.time() * 1000))
+        except Exception as exc:
+            logger.warning("quick be offset migration failed: %s", type(exc).__name__)
 
     def _db_retry_delay(self) -> float:
         """Capped exponential pause after ``open_db`` fails. One streak, one log."""

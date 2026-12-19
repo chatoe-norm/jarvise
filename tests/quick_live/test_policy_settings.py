@@ -111,6 +111,27 @@ def test_policy_keys_are_appended_in_order() -> None:
     )
     # PR-5 appends the ladder keys and the reduction allocation after the protective block.
     ladder = ("quick_tp2_r", "quick_tp_retry", "quick_reduction_alloc")
+    # PR-5b appends break-even, time-stop and post-fill keys after the ladder block.
+    manage = (
+        "quick_be_after_tp1",
+        "quick_be_after_partial",
+        "quick_be_offset_mode",
+        "quick_be_offset_max_r",
+        "quick_stop_mark_buffer_pct",
+        "quick_stop_mark_buffer_ticks",
+        "quick_time_stop_on",
+        "quick_time_stop_minutes",
+        "quick_time_stop_tf",
+        "quick_mark_sample_s",
+        "quick_postfill_trim_pct",
+        "quick_postfill_close_pct",
+        "quick_postfill_atr_mult",
+        "quick_postfill_atr_tf",
+        "quick_postfill_atr_period",
+        "quick_postfill_atr_missing_action",
+    )
+    assert tuple(keys[-len(manage) :]) == manage
+    keys = keys[: -len(manage)]
     assert tuple(keys[-len(ladder) :]) == ladder
     keys = keys[: -len(ladder)]
     assert tuple(keys[-len(protective) :]) == protective

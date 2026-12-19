@@ -306,44 +306,44 @@ QUICK_CONFIG: tuple[ConfigEntry, ...] = (
     ConfigEntry(
         "quick_be_offset_pct",
         "be",
-        "a2",
+        "guard",
         "pct",
         "%",
-        Decimal("0.2"),
-        Decimal("0.0"),
-        Decimal("1.0"),
+        Decimal("0.10"),
+        Decimal("0.02"),
+        Decimal("0.5"),
         "none",
-        "A2",
+        "A1",
         "BE offset (%)",
-        "ระดับ BE = entry ± offset (A2 ยังไม่ใช้)",
+        "ระดับ BE = entry ± offset เมื่อโหมด pct (โหมด fees ใช้ค่าธรรมเนียมไป-กลับ) และไม่เกินเพดาน R",
     ),
     ConfigEntry(
         "quick_time_stop_candles",
         "tstop",
-        "a2",
+        "time",
         "int",
         "",
         6,
         2,
         48,
         "none",
-        "A2",
+        "A1",
         "time-stop (แท่ง)",
-        "จำนวนแท่งก่อนแนะนำ time-stop (A2 ยังไม่ใช้)",
+        "จำนวนแท่ง × ขนาดแท่ง = นาที time-stop (แก้ค่านี้จะปรับนาทีตาม)",
     ),
     ConfigEntry(
         "quick_time_stop_min_r",
         "tstopr",
-        "a2",
+        "time",
         "r",
         "R",
         Decimal("0.5"),
         Decimal("0.1"),
         Decimal("2.0"),
         "none",
-        "A2",
+        "A1",
         "time-stop ขั้นต่ำ (R)",
-        "ถ้ายังไม่ถึง +R นี้ใน N แท่ง (A2 ยังไม่ใช้)",
+        "ถ้ากำไรสูงสุดยังไม่ถึง +R นี้เมื่อครบเวลา บอทปิดส่วนของบอท",
     ),
 )
 
@@ -823,6 +823,9 @@ def set_quick_config(
         if key == "quick_tp1_r":
             # Validate under the write lock so a concurrent TP2 override cannot race TP1.
             _check_tp1_against_tp2(conn, Decimal(str(value)))
+        if key == "quick_time_stop_candles" and not skip_cross_key:
+            # PR-5b: candles x tf = minutes. The derived minutes row moves with the write.
+            _sync_time_stop_minutes(conn, int(value), now_ms=int(now_ms))
         if key == "quick_risk_pct":
             _ensure_settings_row_for_write(conn)
             conn.execute(
@@ -897,6 +900,114 @@ def _check_tp1_against_tp2(conn: Any, tp1: Decimal) -> None:
         raise ValueError(f"❌ TP1 {_fmt_num(tp1)}R ต้องต่ำกว่า TP2 {_fmt_num(tp2)}R — แก้ TP2 ก่อน")
 
 
+# PR-5b. The time-stop grid rule ``quick_time_stop_candles`` x tf minutes = minutes
+# spans both registries, like TP1/TP2. This module may not import the live package
+# (pinned), so the registry defaults are repeated here and a test pins them.
+TS_TF_MINUTES = {"1m": 1, "3m": 3, "5m": 5, "15m": 15}
+TS_DEFAULT_TF = "5m"
+TS_DEFAULT_MINUTES = 30
+TS_MINUTES_RANGE = (5, 720)
+
+
+def _inert_text_row(conn: Any, key: str) -> str | None:
+    import sqlite3
+
+    try:
+        row = conn.execute("SELECT value FROM assist_quick_inert_setting WHERE key=?", (key,)).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table: assist_quick_inert_setting" not in str(exc):
+            raise
+        return None
+    return None if row is None else str(row[0]).strip()
+
+
+def _sync_time_stop_minutes(conn: Any, candles: int, *, now_ms: int) -> None:
+    """Make the stored minutes row equal ``candles`` x the stored grid minutes (under the write lock).
+
+    Refuses (ValueError, nothing written) when the grid is unreadable or the
+    product leaves the 5-720 minute range, so no write can leave the rule broken.
+    """
+    import sqlite3
+
+    tf = _inert_text_row(conn, "quick_time_stop_tf") or TS_DEFAULT_TF
+    step = TS_TF_MINUTES.get(tf)
+    if step is None:
+        raise ValueError("❌ ขนาดแท่ง time-stop ที่เก็บไว้อ่านไม่ได้ — แก้ขนาดแท่งก่อน")
+    minutes = candles * step
+    low, high = TS_MINUTES_RANGE
+    if minutes < low or minutes > high:
+        raise ValueError(f"❌ {candles} แท่ง × {step} นาที = {minutes} นาที เกินขอบเขต {low}–{high} นาที")
+    stored = _inert_text_row(conn, "quick_time_stop_minutes")
+    if stored is not None and stored == str(minutes):
+        return
+    try:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_inert_setting (key, value, source, updated_at_ms)
+            VALUES ('quick_time_stop_minutes', ?, 'quick_config', ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value=excluded.value, source=excluded.source, updated_at_ms=excluded.updated_at_ms
+            """,
+            (str(minutes), int(now_ms)),
+        )
+    except sqlite3.OperationalError as exc:
+        if "no such table: assist_quick_inert_setting" not in str(exc):
+            raise
+
+
+def sync_time_stop_after_reset(conn: Any, *, now_ms: int) -> None:
+    """Reset-all path: re-derive the minutes row from the (default) candle count."""
+    view = get_quick_config(conn)
+    _sync_time_stop_minutes(conn, int(view.values["quick_time_stop_candles"]), now_ms=int(now_ms))
+
+
+def migrate_be_offset_pct(conn: Any, *, now_ms: int) -> bool:
+    """PR-5b migration: clamp a stored ``quick_be_offset_pct`` into 0.02-0.5 and log it.
+
+    The old range was 0-1 with default 0.2. The read path already clamps, so this
+    only makes the stored row and the history say what is used. Idempotent; a
+    row already inside the range, an unreadable row and a missing row are left alone.
+    """
+    entry = _BY_KEY["quick_be_offset_pct"]
+    row = conn.execute("SELECT value FROM assist_quick_config WHERE key=?", (entry.key,)).fetchone()
+    if row is None:
+        return False
+    raw = str(row[0] if not hasattr(row, "keys") else row["value"])
+    try:
+        parsed = Decimal(raw.strip())
+    except InvalidOperation:
+        return False
+    if not parsed.is_finite():
+        return False
+    low, high = Decimal(str(entry.hard_min)), Decimal(str(entry.hard_max))
+    clamped = max(low, min(high, parsed))
+    if clamped == parsed:
+        return False
+    new_s = canonical_string(entry.key, clamped)
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            "UPDATE assist_quick_config SET value=?, updated_at_ms=? WHERE key=?",
+            (new_s, int(now_ms), entry.key),
+        )
+        conn.execute(
+            """
+            INSERT INTO assist_quick_config_log (key, old_value, new_value, source, at_ms)
+            VALUES (?, ?, ?, 'pr5-migration', ?)
+            """,
+            (entry.key, raw, new_s, int(now_ms)),
+        )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    import logging
+
+    logging.getLogger(__name__).info("quick_be_offset_pct clamped %s -> %s", raw, new_s)
+    return True
+
+
 def reset_quick_config(
     conn: Any,
     key_or_all: str,
@@ -936,6 +1047,8 @@ def reset_quick_config(
             )
             if canonical_string(key, old) != canonical_string(key, new):
                 changes.append((key, old, new))
+        if skip_cross:
+            sync_time_stop_after_reset(conn, now_ms=now_ms)
         conn.commit()
     except BaseException:
         conn.rollback()
