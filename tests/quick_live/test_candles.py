@@ -185,14 +185,15 @@ def test_settings_come_from_the_registry(tmp_path: Path) -> None:
         conn.close()
 
 
-def test_candles_has_no_production_caller() -> None:
+def test_candles_has_one_production_caller() -> None:
+    # PR-5b: the time stop and the post-fill ATR are the only readers of closed candles.
     root = Path(__file__).resolve().parents[2] / "src"
     users = [
-        path
+        path.name
         for path in root.rglob("*.py")
         if path.name != "candles.py" and "quick_live.candles" in path.read_text(encoding="utf-8")
     ]
-    assert users == []
+    assert users == ["protect_manage.py"]
 
 
 def test_zero_volume_bar_is_kept() -> None:

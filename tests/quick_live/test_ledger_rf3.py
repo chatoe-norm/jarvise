@@ -203,7 +203,12 @@ def test_f1_quarantine_scope_account_refuses_every_symbol(tmp_path: Path) -> Non
 
 
 def test_h1_partial_external_reduce_stays_quarantined(tmp_path: Path) -> None:
-    """H1. A partial external reduce stays quarantined and clear writes nothing."""
+    """H1. A partial external reduce is allocated to the bot (PR-5a); clear has nothing to do.
+
+    The bot's share of that trade's realised loss counts as the bot's. A reduce
+    that cannot be placed (flat, through zero, an unresolved reducing attempt)
+    is still the old ownership hit: see the close-to-flat and flip fixtures.
+    """
     conn, fp = _account(tmp_path, "partial.db")
     try:
         assert _admit(conn, ExchangeBook(), fp, proposal=_deal(qty="1", risk="4", cap="100")).ok
@@ -213,7 +218,8 @@ def test_h1_partial_external_reduce_stays_quarantined(tmp_path: Path) -> None:
         _trade(book, 12, "-0.5", order_id="999", pnl="-3")
         book.set_position("0.5")
         assert _ingest(conn, fp, book).ok
-        assert project(conn, VENUE, fp, None, now_ms=WALL).gross_loss_usdt == Decimal("0")
+        # The whole reduce came out of the bot's quantity (owner held none), so the whole -3.
+        assert project(conn, VENUE, fp, None, now_ms=WALL).gross_loss_usdt == Decimal("3")
         before = conn.execute("SELECT COUNT(*) AS n FROM assist_quick_event").fetchone()["n"]
         refused = clear_external_ownership(
             conn,
@@ -224,13 +230,14 @@ def test_h1_partial_external_reduce_stays_quarantined(tmp_path: Path) -> None:
             now_ms=WALL,
             reader=book,
         )
-        assert refused.reason == "not_flat"
+        assert refused.reason == "not_contradicted"
         assert conn.execute("SELECT COUNT(*) AS n FROM assist_quick_event").fetchone()["n"] == before
         item = project(conn, VENUE, fp, None, now_ms=WALL).intents[0]
-        assert item.open_qty == Decimal("1")
+        assert item.open_qty == Decimal("0.5")
         assert item.phase == "OPEN"
-        assert item.contradicted
-        assert item.exposure == Decimal("4")
+        assert not item.contradicted
+        # Risk follows the bot's remaining half (proportional open exposure).
+        assert item.exposure == Decimal("2.0")
         assert _stored_intent(conn, 12) is None
     finally:
         conn.close()

@@ -203,7 +203,7 @@ def test_h1_new_fill_on_the_closed_generation_does_not_revive(tmp_path: Path) ->
 
 
 def test_h1_partial_external_close_clears_only_once_flat(tmp_path: Path) -> None:
-    """A partial reduce stays quarantined. Clear waits until the book is flat."""
+    """A partial owner sale is allocated (PR-5a). Only the close to flat is an ownership hit."""
     conn, fp = _account(tmp_path)
     try:
         assert _admit(conn, ExchangeBook(), fp, proposal=_deal(qty="1", risk="4", cap="100")).ok
@@ -223,12 +223,13 @@ def test_h1_partial_external_close_clears_only_once_flat(tmp_path: Path) -> None
             now_ms=_ACK,
             reader=book,
         )
-        assert refused.reason == "not_flat"
+        # Nothing to clear: no owner-first allocation was ambiguous.
+        assert refused.reason == "not_contradicted"
         assert _events(conn) == before
         partial = _intent(conn, fp)
-        assert partial.contradicted
-        assert partial.open_qty == Decimal("1")
-        assert partial.exposure == Decimal("4")
+        assert not partial.contradicted
+        assert partial.open_qty == Decimal("0.6")
+        assert partial.exposure == Decimal("2.4")
         _trade(book, 13, "-0.6", order_id="998")
         book.set_position("0")
         assert _ingest(conn, fp, book).ok
@@ -253,7 +254,7 @@ def test_h1_partial_external_close_clears_only_once_flat(tmp_path: Path) -> None
 
 
 def test_h1_short_external_close_can_clear_when_flat(tmp_path: Path) -> None:
-    """A short Quick closed by an external buy clears only from a flat book."""
+    """A partial external buy of a short is allocated; the buy to flat is the clearable hit."""
     conn, fp = _account(tmp_path)
     try:
         assert _admit(conn, ExchangeBook(), fp, proposal=_deal(side="short", cap="100")).ok
@@ -264,9 +265,9 @@ def test_h1_short_external_close_can_clear_when_flat(tmp_path: Path) -> None:
         book.set_position("-0.5")
         assert _ingest(conn, fp, book).ok
         held = _intent(conn, fp)
-        assert held.external
-        assert held.signed_qty == Decimal("0")
-        assert held.open_qty == Decimal("1")
+        assert not held.external
+        assert held.signed_qty == Decimal("-0.5")
+        assert held.open_qty == Decimal("0.5")
         before = _events(conn)
         refused = clear_external_ownership(
             conn,
@@ -277,7 +278,7 @@ def test_h1_short_external_close_can_clear_when_flat(tmp_path: Path) -> None:
             now_ms=_ACK,
             reader=book,
         )
-        assert refused.reason == "not_flat"
+        assert refused.reason == "not_contradicted"
         assert _events(conn) == before
         _trade(book, 13, "0.5", order_id="998")
         book.set_position("0")

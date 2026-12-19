@@ -252,6 +252,25 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "quick_settle_alert_passes",
         "quick_settle_max_min",
         "quick_late_fill_action",
+        "quick_tp2_r",
+        "quick_tp_retry",
+        "quick_reduction_alloc",
+        "quick_be_after_tp1",
+        "quick_be_after_partial",
+        "quick_be_offset_mode",
+        "quick_be_offset_max_r",
+        "quick_stop_mark_buffer_pct",
+        "quick_stop_mark_buffer_ticks",
+        "quick_time_stop_on",
+        "quick_time_stop_minutes",
+        "quick_time_stop_tf",
+        "quick_mark_sample_s",
+        "quick_postfill_trim_pct",
+        "quick_postfill_close_pct",
+        "quick_postfill_atr_mult",
+        "quick_postfill_atr_tf",
+        "quick_postfill_atr_period",
+        "quick_postfill_atr_missing_action",
     ]
     entry = INERT_REGISTRY[0]
     assert entry.alias == "dbbusy"
@@ -362,6 +381,10 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
             now_ms=_LARGE_TS,
         )
         handle_reset(conn, "all", send=send, now_ms=_LARGE_TS, confirmed=False)
+        # PR-5a: TP1 at its 5R maximum must stay below TP2, so TP2 goes to its own maximum first.
+        from jarvise_assist.quick_live.repo import set_inert_override
+
+        assert set_inert_override(conn, "quick_tp2_r", "10", _LARGE_TS).ok
         for entry in QUICK_CONFIG:
             raw = _max_value_raw(entry)
             if raw is not None:
@@ -379,6 +402,23 @@ def test_inert_registry_hidden_from_settings_and_callbacks(tmp_path: Path) -> No
         "src/jarvise_assist/quick_execute.py",
     ):
         text = (root / rel).read_text(encoding="utf-8")
+        if rel.endswith("quick_config.py"):
+            # PR-5a: the one exception. The TP1 write must refuse a TP1 at or above
+            # the stored TP2, so that validator alone reads the TP2 row by key. It
+            # renders nothing and offers no callback; outside it the key is absent.
+            head, sep, rest = text.partition("def _check_tp1_against_tp2(")
+            assert sep, rel
+            body, sep2, tail = rest.partition("\ndef ")
+            assert sep2 and body.count("'quick_tp2_r'") == 1, rel
+            text = head + tail
+            # PR-5b: the same kind of exception for the time-stop grid. A candle-count
+            # write re-derives the stored minutes row (candles x tf), so that one helper
+            # names the two grid rows. It renders nothing and offers no callback.
+            head, sep, rest = text.partition("def _sync_time_stop_minutes(")
+            assert sep, rel
+            body, sep2, tail = rest.partition("\ndef ")
+            assert sep2 and "quick_time_stop_tf" in body and "quick_time_stop_minutes" in body, rel
+            text = head + tail
         for item in INERT_REGISTRY:
             assert item.key not in text
             assert item.alias not in text

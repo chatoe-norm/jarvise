@@ -966,14 +966,12 @@ def test_concurrent_position_reduction_waits_one_pass_for_its_trade(
         if leg == "persistent":
             assert not second.complete and second.reason == "ledger_position_mismatch"
         else:
-            if leg == "owner":
-                # Attribution succeeded. The existing external-close policy holds
-                # an intent when an actual owner reduction touches the bot share.
-                assert not second.complete and second.reason == "conflict"
-            else:
-                assert second.complete, second.reason
-                assert second.bot_qty == observed
-                assert second.owner_qty == 0
+            # Attribution succeeded. An owner reduction that arrives with no
+            # owner quantity falls on the bot (owner-first, PR-5a): the
+            # checkpoint is complete and the bot holds exactly what is left.
+            assert second.complete, second.reason
+            assert second.bot_qty == observed
+            assert second.owner_qty == 0
             fill = conn.execute(
                 "SELECT intent_id, leg FROM assist_quick_fill WHERE trade_id=11 AND order_id=?", (order_id,)
             ).fetchone()

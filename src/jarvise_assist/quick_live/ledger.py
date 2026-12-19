@@ -241,6 +241,7 @@ class LedgerSettings:
     algo_parent_query_s: int
     parent_query_keep: int
     settle_known_ids_max: int
+    reduction_alloc: str = "owner_first"
 
 
 @dataclass(frozen=True)
@@ -567,6 +568,7 @@ def build_ledger_settings(overrides: Mapping[str, str] | None = None) -> LedgerS
         algo_parent_query_s=_int_setting("quick_ledger_algo_parent_query_s", raw),
         parent_query_keep=_int_setting("quick_ledger_parent_query_keep", raw),
         settle_known_ids_max=_int_setting("quick_ledger_settle_known_ids_max", raw),
+        reduction_alloc=_enum_setting("quick_reduction_alloc", raw),
     )
     if built.backoff_s > built.backoff_max_s:
         raise ValueError("quick_backoff_s")
@@ -2200,6 +2202,14 @@ def reconcile_symbol_in_tx(
         conn, venue=venue, account_fp=account_fp, symbol=symbol, algos=bound.algos, now_ms=now_ms
     )
     attribute_in_tx(conn, venue, account_fp, symbol)
+    _freeze_alloc_rule(
+        conn,
+        venue=venue,
+        account_fp=account_fp,
+        symbol=symbol,
+        rule=settings.reduction_alloc,
+        now_ms=now_ms,
+    )
     # Anchor on the live or still-settling generation, not the oldest plan.
     # A flat position with no live plan and no unresolved attempt is a proven
     # boundary: the cursor already committed with the facts is the next read,
@@ -2713,42 +2723,113 @@ def _exposure_floor(planned_risk: Decimal, planned_qty: Decimal, entry_cum: Deci
     return filled
 
 
+@dataclass(frozen=True)
+class _Alloc:
+    """Ordered allocation of one generation's non-Quick reductions (§3.5.3).
+
+    ``bot_debit`` is the part of this plan's attributed holding that owner or
+    unattributed reducing trades took. ``segments`` lists, per such trade, the
+    share of its realised PnL and fee that belongs to the bot. ``hit_id`` is
+    the first trade whose ownership cannot be proven.
+    """
+
+    bot_debit: Decimal
+    owner_qty: Decimal
+    hit_id: int | None
+    segments: tuple[tuple[int, Decimal], ...]
+
+
+_ALLOC_RULES = frozenset({"owner_first", "pro_rata"})
+
+
+def _allocate(
+    plan: sqlite3.Row,
+    fills: list[sqlite3.Row],
+    ack_through: int,
+    eps: Decimal,
+    *,
+    rule: str = "owner_first",
+    trusted: bool = True,
+) -> _Alloc:
+    """Walk the symbol's stored trades in order and place non-Quick reductions.
+
+    A generation starts flat (the position must equal the stored trades since
+    ``generation_start_trade_id``), so owner quantity is exactly the
+    same-direction trades this plan does not own. A reducing non-Quick trade
+    debits owner quantity first (``owner_first``) or both shares in proportion
+    (``pro_rata``); an excess falls on the bot. What cannot be proven stays a
+    hit, the old contradiction: an untrusted context (an unresolved reducing
+    attempt, an unknown held attempt or a reference conflict), a trade that
+    takes the position to zero or through it, a reduction by another Quick
+    plan's order, a share larger than what that side holds. Fills at or before
+    an owner acknowledgement are already settled. Bot-origin fills debit the
+    bot first by their own leg, so they never touch owner quantity here.
+    """
+    start = int(plan["generation_start_trade_id"])
+    symbol = str(plan["symbol"])
+    intent_id = str(plan["intent_id"])
+    sign = Decimal("1") if str(plan["side"]) == "long" else Decimal("-1")
+    ordered = sorted(
+        (fill for fill in fills if str(fill["symbol"]) == symbol),
+        key=lambda fill: (int(fill["event_ts_ms"]), int(fill["trade_id"])),
+    )
+    zero = Decimal("0")
+    bot = zero
+    owner = zero
+    debit = zero
+    segments: list[tuple[int, Decimal]] = []
+    for fill in ordered:
+        trade_id = int(fill["trade_id"])
+        units = Decimal(str(fill["qty_signed"])) * sign
+        owned = fill["intent_id"] is not None and str(fill["intent_id"]) == intent_id
+        if owned:
+            if fill["leg"] is not None:
+                bot += units
+            continue
+        if trade_id <= start or trade_id <= ack_through:
+            continue
+        if units > 0:
+            owner += units
+            continue
+        if bot <= eps:
+            # Nothing of the bot's to reduce: owner quantity only.
+            owner = max(zero, owner + units)
+            continue
+        reduce_by = -units
+        total = bot + owner
+        foreign = fill["intent_id"] is not None
+        if foreign or not trusted or total - reduce_by <= eps:
+            return _Alloc(debit, owner, trade_id, tuple(segments))
+        if rule == "pro_rata":
+            from_bot = reduce_by * bot / total
+        else:
+            from_bot = max(zero, reduce_by - owner)
+        from_owner = reduce_by - from_bot
+        if from_bot > bot + eps or from_owner > owner + eps:
+            return _Alloc(debit, owner, trade_id, tuple(segments))
+        bot = max(zero, bot - from_bot)
+        owner = max(zero, owner - from_owner)
+        if from_bot > eps:
+            debit += from_bot
+            segments.append((trade_id, from_bot / reduce_by))
+    return _Alloc(debit, owner, None, tuple(segments))
+
+
 def _external_hit_id(
     plan: sqlite3.Row,
     fills: list[sqlite3.Row],
     ack_through: int,
     eps: Decimal,
+    *,
+    rule: str = "owner_first",
+    trusted: bool = True,
 ) -> int | None:
-    """Trade id of the first non-Quick fill that reduces quantity Quick held.
+    """Trade id of the first non-Quick fill whose ownership cannot be proven.
 
-    The prefix is this intent's attributed quantity before the fill, not the
-    quantity it holds now. Fills at or before an acknowledgement are already
-    settled. Main activity before Quick opened is not a hit. Same-direction
-    Main quantity is not a hit. The fill stays unattributed.
+    Same-direction quantity is owner quantity, not a hit, and a reduction the
+    ordered allocation can place is not a hit either (``_allocate``).
     """
-    start = int(plan["generation_start_trade_id"])
-    symbol = str(plan["symbol"])
-    intent_id = str(plan["intent_id"])
-    ordered = sorted(
-        (fill for fill in fills if str(fill["symbol"]) == symbol),
-        key=lambda fill: (int(fill["event_ts_ms"]), int(fill["trade_id"])),
-    )
-    running = Decimal("0")
-    for fill in ordered:
-        trade_id = int(fill["trade_id"])
-        qty = Decimal(str(fill["qty_signed"]))
-        owned = fill["intent_id"] is not None and str(fill["intent_id"]) == intent_id
-        if (
-            not owned
-            and trade_id > start
-            and trade_id > ack_through
-            and _abs(running) > eps
-            and qty * running < 0
-        ):
-            return trade_id
-        if owned and fill["leg"] is not None:
-            running += qty
-    return None
+    return _allocate(plan, fills, ack_through, eps, rule=rule, trusted=trusted).hit_id
 
 
 def _external_ownership_hit(
@@ -2756,9 +2837,81 @@ def _external_ownership_hit(
     fills: list[sqlite3.Row],
     ack_through: int,
     eps: Decimal,
+    *,
+    rule: str = "owner_first",
+    trusted: bool = True,
 ) -> bool:
-    """True when a non-Quick fill reduces a quantity Quick held at that fill."""
-    return _external_hit_id(plan, fills, ack_through, eps) is not None
+    """True when a non-Quick reduction of Quick's quantity cannot be allocated."""
+    return _external_hit_id(plan, fills, ack_through, eps, rule=rule, trusted=trusted) is not None
+
+
+def _frozen_rules(conn: sqlite3.Connection, venue: str) -> dict[str, str]:
+    """The allocation rule each plan froze at its first ingest. First write wins."""
+    found: dict[str, str] = {}
+    rows = conn.execute(
+        """
+        SELECT intent_id, detail_json FROM assist_quick_event
+        WHERE kind='alloc_rule' AND intent_id IS NOT NULL AND (venue=? OR venue IS NULL)
+        ORDER BY id
+        """,
+        (venue,),
+    ).fetchall()
+    for row in rows:
+        rule = _event_detail(row["detail_json"]).get("rule")
+        if type(rule) is str and rule in _ALLOC_RULES:
+            found.setdefault(str(row["intent_id"]), rule)
+    return found
+
+
+def _freeze_alloc_rule(
+    conn: sqlite3.Connection,
+    *,
+    venue: str,
+    account_fp: str,
+    symbol: str,
+    rule: str,
+    now_ms: int,
+) -> None:
+    """Record ``quick_reduction_alloc`` once per plan so a replay splits the same way.
+
+    The rule only matters once a non-Quick trade moves against the plan's
+    side, and trades are stored in this same transaction, so it is frozen at
+    the first ingest that stores one. A plan no such trade ever touched needs
+    no record. The first record wins; a later setting change never moves it.
+    """
+    if rule not in _ALLOC_RULES:
+        return
+    frozen = _frozen_rules(conn, venue)
+    rows = conn.execute(
+        """
+        SELECT intent_id, side, generation_start_trade_id FROM assist_quick_intent_plan
+        WHERE venue=? AND account_fp=? AND symbol=?
+        """,
+        (venue, account_fp, symbol),
+    ).fetchall()
+    stored = [fill for fill in _fills(conn, venue, account_fp) if str(fill["symbol"]) == symbol]
+    for row in rows:
+        intent_id = str(row["intent_id"])
+        if intent_id in frozen:
+            continue
+        sign = Decimal("1") if str(row["side"]) == "long" else Decimal("-1")
+        start = int(row["generation_start_trade_id"])
+        against = any(
+            int(fill["trade_id"]) > start
+            and (fill["intent_id"] is None or str(fill["intent_id"]) != intent_id)
+            and Decimal(str(fill["qty_signed"])) * sign < 0
+            for fill in stored
+        )
+        if not against:
+            continue
+        conn.execute(
+            """
+            INSERT INTO assist_quick_event (
+                intent_id, attempt_id, venue, symbol, kind, epoch, detail_json, created_at_ms
+            ) VALUES (?,NULL,?,?,'alloc_rule',NULL,?,?)
+            """,
+            (intent_id, venue, symbol, json.dumps({"rule": rule}, sort_keys=True), now_ms),
+        )
 
 
 def _known_trade_ids(raw: object) -> frozenset[int] | None:
@@ -2937,6 +3090,7 @@ def _project_facts(
         if fill["intent_id"] is not None and str(fill["intent_id"]) not in plan_ids:
             orphan_symbols.add(str(fill["symbol"]))
     closed_ids: set[str] = set()
+    alloc_rules = _frozen_rules(conn, venue_s)
     intents: list[IntentView] = []
     signed_by_symbol: dict[str, Decimal] = {}
     exposure = Decimal("0")
@@ -2975,10 +3129,43 @@ def _project_facts(
                 int(plan["generation_start_trade_id"]),
             )
         else:
-            open_qty = entry - exit_qty
-            overfill = exit_qty > entry + eps
-            external = _external_ownership_hit(plan, fills, external_ack.get(symbol, 0), eps)
+            # Owner and unattributed reductions are placed by the ordered walk
+            # with the rule this plan froze (§3.5.3). A reducing attempt whose
+            # sent state is not resolved could own such a trade, so it is not
+            # proof: the trade stays an ownership hit until the attempt maps.
+            plan_attempts = by_intent_attempts.get(intent_id, [])
+            trusted = intent_id not in ref_conflicts and not any(
+                str(row["leg"]) in _REDUCING_LEGS
+                and str(row["attempt_id"]) not in cleared
+                and (
+                    str(row["state"]) == "UNKNOWN_HELD"
+                    or (_maybe_sent(row) and str(row["attempt_id"]) not in ref_attempts)
+                )
+                for row in plan_attempts
+            )
+            alloc = _allocate(
+                plan,
+                fills,
+                external_ack.get(symbol, 0),
+                eps,
+                rule=alloc_rules.get(intent_id, resolved.reduction_alloc),
+                trusted=trusted,
+            )
+            open_qty = entry - exit_qty - alloc.bot_debit
+            overfill = exit_qty + alloc.bot_debit > entry + eps
+            external = alloc.hit_id is not None
             settlement_bad = False
+            # The bot's share of an owner reducing trade's PnL and fee is the bot's.
+            if alloc.segments:
+                by_trade = {int(row["trade_id"]): row for row in fills if str(row["symbol"]) == symbol}
+                for trade_id, share in alloc.segments:
+                    row = by_trade.get(trade_id)
+                    if row is None:
+                        continue
+                    loss, bad = _fee_loss(row)
+                    gross += loss * share
+                    if bad:
+                        fee_bad = True
         conflict = intent_id in ref_conflicts
         attempt_rows = by_intent_attempts.get(intent_id, [])
         pending = any(
@@ -4738,12 +4925,19 @@ def _ack_external_close(
         return LedgerResult(False, "stale_facts")
     plans = {str(row["intent_id"]): row for row in _plan_rows(conn, venue, account_fp)}
     fills = _fills(conn, venue, account_fp)
+    frozen_rules = _frozen_rules(conn, venue)
     prepared: list[tuple[str, list[int]]] = []
     for hit in hits:
         plan = plans.get(hit.intent_id)
         if plan is None:
             return LedgerResult(False, "not_contradicted")
-        hit_id = _external_hit_id(plan, fills, acked, settings.qty_epsilon)
+        hit_id = _external_hit_id(
+            plan,
+            fills,
+            acked,
+            settings.qty_epsilon,
+            rule=frozen_rules.get(hit.intent_id, settings.reduction_alloc),
+        )
         if hit_id is None:
             return LedgerResult(False, "not_contradicted")
         if _same_side_add_after(fills, symbol, hit.side, hit_id):

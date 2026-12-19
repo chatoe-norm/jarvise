@@ -34,7 +34,7 @@ from jarvise_assist.quick_live.client import (
     SignedWriteRefused,
     UnfencedWrite,
 )
-from jarvise_assist.quick_live.fence import CloseDupInputs, OutcomeView
+from jarvise_assist.quick_live.fence import CloseDupInputs, OutcomeView, StopSwapProof
 from jarvise_assist.quick_live.guard_core import (
     GuardCoreSettings,
     GuardSnapshot,
@@ -120,6 +120,10 @@ class ProtectSettings:
     parallel: int
     alert_repeat_min: int
     lease_renew_s: int
+    # ``quick_tp_retry`` (§5.1): a TP the venue rejected may get a new attempt,
+    # at most ``max_replace`` rejections per leg. Owner cancels and unknown
+    # outcomes are never retried.
+    tp_retry: bool = True
 
     def backoff_before(self, attempt: int) -> Decimal:
         """Seconds to wait before close attempt ``attempt`` (1-based). Attempt 1 waits none.
@@ -177,8 +181,16 @@ def load_protect_settings(conn: sqlite3.Connection | None = None) -> ProtectSett
         if type(parsed_late) is not str:
             raise ValueError(late_key)
         late = parsed_late
+    retry_key = "quick_tp_retry"
+    retry = inert_text(retry_key)
+    if retry_key in stored:
+        parsed_retry = parse_stored_inert(retry_key, stored[retry_key])
+        if type(parsed_retry) is not str:
+            raise ValueError(retry_key)
+        retry = parsed_retry
     values = {name: number(key) for name, key in _INT_KEYS.items()}
     return ProtectSettings(
+        tp_retry=retry == "on",
         late_fill_action=late,
         close_backoff=_backoff_list(stored),
         **values,
@@ -238,6 +250,43 @@ def planned_stop_level(conn: sqlite3.Connection, intent_id: str) -> Decimal | No
     return decimal_or_none(preview.get("stop"), positive=True)
 
 
+def restored_stop_level(conn: sqlite3.Connection, intent_id: str) -> Decimal | None:
+    """The level a lost stop is re-placed at: the confirmed stop, or the break-even level once moved.
+
+    A break-even move (PR-5b) is stored as a ``protect_manage`` ``be`` event with
+    ``outcome`` of ``moved`` or ``already``; the newest one wins. Tighten only: a stored level that is
+    not on the profit side of the confirmed stop is ignored.
+    """
+    planned = planned_stop_level(conn, intent_id)
+    if planned is None:
+        return None
+    try:
+        rows = conn.execute(
+            "SELECT detail_json FROM assist_quick_event WHERE intent_id=? AND kind='protect_manage' ORDER BY id DESC",
+            (intent_id,),
+        ).fetchall()
+    except sqlite3.Error:
+        return planned
+    for row in rows:
+        try:
+            detail = json.loads(str(row["detail_json"] or "{}"))
+        except json.JSONDecodeError:
+            continue
+        if (
+            not isinstance(detail, dict)
+            or detail.get("step") != "be"
+            or detail.get("outcome") not in {"moved", "already"}
+        ):
+            continue
+        level = decimal_or_none(detail.get("level"), positive=True)
+        side = detail.get("side")
+        if level is None or side not in {"long", "short"}:
+            return planned
+        tighter = level > planned if side == "long" else level < planned
+        return level if tighter else planned
+    return planned
+
+
 def decimal_or_none(value: object, *, positive: bool = False) -> Decimal | None:
     if value is None or type(value) is bool:
         return None
@@ -295,6 +344,9 @@ class Checkpoint:
     entry: Decimal | None = None
     stops: tuple[StopView, ...] = ()
     working: tuple[WorkingView, ...] = ()
+    # The algo-order rows this checkpoint read and ingested (PR-5a). Take profits
+    # are not stops or working orders, so the ladder reads them from here.
+    algos: tuple[dict[str, Any], ...] = ()
 
 
 def _incomplete(reason: str, now_ms: int) -> Checkpoint:
@@ -622,6 +674,7 @@ def take_checkpoint(ctx: ProtectCtx) -> Checkpoint:
         entry=entry,
         stops=tuple(stops),
         working=tuple(working),
+        algos=tuple(dict(row) for row in algos if isinstance(row, dict)),
     )
 
 
@@ -730,6 +783,7 @@ def send_write(
     op: Callable[[Any, DispatchContext | None], dict[str, Any]],
     target_client_id: str | None = None,
     close_inputs: CloseDupInputs | None = None,
+    swap: StopSwapProof | None = None,
 ) -> WriteResult:
     """The only venue write in PR-4b.
 
@@ -782,7 +836,7 @@ def send_write(
         expected_trade_fp=None if ident is None else str(ident["trade_key_fp"]),
         expected_read_fp=None if ident is None else str(ident["read_key_fp"]),
     )
-    dispatch = DispatchContext(spec=spec, allow=allow, close=close_inputs)
+    dispatch = DispatchContext(spec=spec, allow=allow, close=close_inputs, swap=swap)
     began_ms = ctx.mono_ms()
     try:
         body = op(ctx.writer, dispatch)

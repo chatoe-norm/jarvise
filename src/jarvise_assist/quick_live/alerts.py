@@ -145,6 +145,37 @@ def alert_text(kind: str, symbol: str, qty: str | None = None) -> str:
         "close_pending": f"Quick {name} ส่งคำสั่งปิดแล้ว ยังไม่ยืนยันว่าปิดครบ",
         "replace_exhausted_closed": f"Quick {name} ปิดส่วนของบอทแล้ว ยืนยันจากกระดาน",
         "stale_request": f"Quick {name} คำสั่งปล่อยไม้เก่าแล้ว สถานะเปลี่ยน ไม่ได้ทำ กดจากการ์ดใหม่",
+        # PR-5a take-profit ladder. No button text and no retry wording.
+        "tp_unknown": f"Quick {name} คำสั่ง TP ยังไม่ทราบผล บอทไม่ส่งซ้ำ stop ยังอยู่",
+        "tp2_invalid": f"Quick {name} ค่า TP2 ใช้ไม่ได้ (ต้องเป็น 0 หรือมากกว่า TP1) บอทไม่วาง TP2 ไม้นี้",
+        "ladder_resized": f"Quick {name} ปรับ TP/stop ตามจำนวนที่เหลือของบอทแล้ว",
+        "stop_oversize": (
+            f"Quick {name} stop ของบอทใหญ่กว่าส่วนของบอท และมีของพี่ปนอยู่ — "
+            "บอทยังไม่ย่อ stop ให้ (stop เดิมยังครอบส่วนของบอท) ถ้า stop ทำงานจะปิดของพี่ด้วย"
+        ),
+        "stop_swap_blocked": (
+            f"Quick {name} ย่อ stop ไม่ได้ ไม่ได้ส่ง stop ใหม่หรือ stop ใหม่ถูกปฏิเสธ — stop เดิมยังอยู่ ไม่ได้ยกเลิก"
+        ),
+        "stop_cancel_unproven_mixed": (
+            f"Quick {name} 🚨 stop ใหม่ตรวจแล้ว แต่ stop เดิมยังไม่ถูกยกเลิก (ยืนยันไม่ได้) และมีของพี่ปนอยู่ — "
+            "ถ้า stop เดิมทำงานจะปิดของพี่ด้วย บอทไม่แตะคำสั่งของพี่ ไม่วาง stop เพิ่ม และจะถามซ้ำทุกรอบ"
+        ),
+        "stop_swap_unproven": (f"Quick {name} ส่ง stop ใหม่แล้วแต่ยังยืนยันบนกระดานไม่ได้ — stop เดิมยังอยู่ บอทไม่ส่งซ้ำ"),
+        # PR-5b break-even, time stop and post-fill check. No button text and no retry wording.
+        "be_moved": f"Quick {name} TP1 ติดแล้ว ย้าย stop มาที่จุดเสมอตัว (บวกค่าธรรมเนียม) ยืนยันบนกระดานแล้ว",
+        "be_blocked": (
+            f"Quick {name} ย้าย stop ไปจุดเสมอตัวไม่ได้ตอนนี้ (ราคาใกล้เกิน หรือคำสั่งถูกปฏิเสธ) — stop เดิมยังอยู่"
+        ),
+        "time_stop_closed": f"⏱ Quick {name} ครบเวลา ยังไม่ถึงกำไรขั้นต่ำ — ปิดส่วนของบอท",
+        "time_stop_blocked": (
+            f"Quick {name} ครบเวลา time-stop แต่ข้อมูลช่วงแท่งแรก/แท่งเทียนไม่ครบ — บอทไม่ปิด stop ยังอยู่"
+        ),
+        "postfill_close": f"Quick {name} ความเสี่ยงหลังเข้าไม้ไม่ผ่านเกณฑ์ — ปิดส่วนของบอท",
+        "postfill_trim": f"Quick {name} ความเสี่ยงหลังเข้าไม้เกินแผน — ลดขนาดส่วนของบอท",
+        "postfill_trim_dust": (f"Quick {name} ความเสี่ยงเกินแผนแต่ขนาดที่ต้องลดต่ำกว่าขั้นต่ำของตลาด — ไม่ลด stop ยังอยู่"),
+        "postfill_trim_unknown": f"Quick {name} คำสั่งลดขนาดยังไม่ทราบผล บอทไม่ส่งซ้ำ stop ยังอยู่",
+        "postfill_atr_missing": f"Quick {name} ไม่มี ATR ที่ใช้ได้ — ข้ามเงื่อนไข stop ใกล้ราคา ส่วนอื่นยังตรวจ",
+        "time_stop_settings": f"Quick {name} ตั้งค่า time-stop ไม่สอดคล้องกัน (แท่ง × ขนาดแท่ง ≠ นาที) — ปิด time-stop ไม้นี้",
     }
     return lines.get(kind, f"Quick {name} แจ้งเตือน")
 
