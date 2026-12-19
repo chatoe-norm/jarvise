@@ -30,6 +30,7 @@ from tests.quick_live.test_protect_ledger import (
 )
 
 from jarvise_assist.futures import FuturesPosition
+from jarvise_assist.quick_live import protect_core
 from jarvise_assist.quick_live.guard_core import QUERY, RESUME, SETTLE, GuardAction
 from jarvise_assist.quick_live.protect_core import take_checkpoint
 from jarvise_assist.quick_live.protect_gate import ROUTE_NONE, WriteRoute
@@ -434,8 +435,12 @@ def test_the_frozen_tp1_share_and_distance_are_honoured(tmp_path: Path) -> None:
 
 
 def test_the_monitor_hook_runs_the_ladder_task_and_a_closed_route_writes_nothing(
-    tmp_path: Path, rig: _Rig
+    tmp_path: Path, rig: _Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Hook-created contexts and the fake dispatcher must share one lease clock.
+    # A freshly booted CI runner can have less uptime than the fake monotonic clock.
+    monkeypatch.setattr(protect_core, "_mono", rig.clock.mono_ms)
+    monkeypatch.setattr(protect_core, "_wall", rig.clock.wall_ms)
     assert restore_stop(rig.ctx()).status == "placed"
     db = str(tmp_path / "ladder-flow.db")
     jobs: list[Any] = []
