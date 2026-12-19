@@ -959,13 +959,13 @@ def _break_even(ctx: ProtectCtx, plan: PlanData, ms: ManageSettings) -> LadderRe
         if not reached or best[0].qty != cp.bot_qty or not loose:
             emit(ctx, EVENT, "blocked", reason="be_stops")
             return LadderResult("blocked", "be_stops")
-        from jarvise_assist.quick_live.protect_ladder import _cancel, _covers_alone
+        from jarvise_assist.quick_live.protect_ladder import _cancel_old_stop, _covers_alone
 
         if not _covers_alone(ctx, cp, best[0]):
             _wait(ctx, "be", "cover")
             return LadderResult("waiting", "be_cover")
         for stop, algo_id, _attempt in loose:
-            done = _cancel(ctx, stop.order_id, algo_id)
+            done = _cancel_old_stop(ctx, cp, stop, algo_id)
             if done is not None:
                 return done
         emit(ctx, EVENT, "be", done=True, outcome="moved", level=str(tightest), side=cp.side)
@@ -976,6 +976,12 @@ def _break_even(ctx: ProtectCtx, plan: PlanData, ms: ManageSettings) -> LadderRe
             ctx, EVENT, "be", done=True, outcome="already", level=str(level), side=cp.side, have=str(tightest)
         )
         return LadderResult("done", "be_already")
+    if cp.mixed:
+        # The owner shares the venue position: a second stop of ours next to the first could close
+        # owner quantity (reduceOnly caps at the whole position). The stop stays until that is gone.
+        _wait(ctx, "be", "mixed", owner_qty=str(cp.owner_qty))
+        notify(ctx, "be_blocked_mixed", once=True)
+        return LadderResult("blocked", "be_mixed")
     buffer = stop_buffer(mark, f.tick, ms.buffer_pct, ms.buffer_ticks)
     if not behind_mark(cp.side, level, mark, buffer):
         # Too close to the mark to place a stop that would not fire at once. The old stop stays.

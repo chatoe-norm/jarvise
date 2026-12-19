@@ -563,9 +563,12 @@ def _resize_stop(ctx: ProtectCtx, cp: Checkpoint, f: _Filters) -> LadderResult |
       that is not a whole lot step): the larger stop is kept, it still covers
       the bot, and ``stop_oversize`` is reported. Never a third stop.
 
-    Known limit: verify-new-then-cancel-old leaves the old stop resting until
-    its cancel is proven. On a mixed position that window can reduce the
-    owner's quantity if the old stop triggers; see ``_cancel_old_stop``.
+    Known limit (a venue constraint, owner decision open in docs/ops/quick-live.md
+    "Mixed positions"): on a mixed position the TP1 fill itself leaves the old
+    stop larger than the bot residual, so owner quantity is exposed before any
+    swap starts. Verify-new-then-cancel-old is the only exit that keeps cover;
+    until the cancel is proven a trigger of the old stop can still reduce the
+    owner's quantity; see ``_cancel_old_stop``.
     """
     target = cp.bot_qty
     ours = _own_stops(ctx, cp)
@@ -702,6 +705,7 @@ def _swap_stop(
         generation=cp.generation,
         trade_version=cp.trade_version,
         checkpoint_complete=cp.complete,
+        owner_qty=cp.owner_qty,
     )
     index = next_leg_index(ctx.conn, ctx.intent_id, ctx.venue, ctx.account_fp, "sl", _SL_FLOOR)
     attempt_id, client_id = leg_ids(ctx.intent_id, "sl", index)
@@ -754,7 +758,7 @@ def _swap_stop(
     ):
         emit(ctx, EVENT, "stop_swap_hold", reason=fresh.reason, attempt_id=attempt_id)
         return LadderResult("waiting", "swap_reread")
-    done = _cancel_old_stop(ctx, cp, stop, algo_id)
+    done = _cancel_old_stop(ctx, fresh, stop, algo_id)
     if done is not None:
         # Both stops stay; the next look finds the exact one and retries the cancel only.
         return done

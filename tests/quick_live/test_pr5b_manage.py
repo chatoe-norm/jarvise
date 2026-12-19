@@ -91,6 +91,7 @@ class _MRig(_Rig):
         name: str,
         *,
         planned_risk: str = "5.12",
+        owner_add: str | None = None,
     ) -> None:
         real = test_protect_ledger._deal
 
@@ -99,7 +100,7 @@ class _MRig(_Rig):
             return real(cap="100", risk=planned_risk, **kw)
 
         monkeypatch.setattr(test_protect_ledger, "_deal", deal)
-        super().__init__(tmp_path, name)
+        super().__init__(tmp_path, name, owner_add=owner_add)
         self.mark = D("100")
         self.world = _MWorld(self.conn, self.clock, self.exchange, self.fake)
 
