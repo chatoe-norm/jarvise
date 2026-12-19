@@ -303,6 +303,12 @@ class StopSwapProof:
     and ledger watermark inside the record-attempt transaction, and against the
     request parameters at the payload boundary. A stop is never swapped on a
     guess: any check that fails sends nothing.
+
+    ``owner_qty`` is the owner's share of the same venue position. While it is
+    above zero, ``reduceOnly`` caps the two resting stops at the whole position,
+    not at the bot residual. Only a swap that shrinks the prior stop is allowed
+    then; a same-size move (break-even) would put up to twice the bot residual
+    on owner quantity.
     """
 
     prior_attempt_id: str
@@ -317,6 +323,7 @@ class StopSwapProof:
     generation: int
     trade_version: int | None
     checkpoint_complete: bool
+    owner_qty: Decimal = Decimal("0")
 
 
 SWAP_ORDER_TYPE = "STOP_MARKET"
@@ -338,6 +345,8 @@ def stop_swap_problem(proof: StopSwapProof) -> str | None:
         return "over_bot"
     if proof.qty > proof.prior_qty:
         return "grows"
+    if proof.owner_qty > 0 and proof.qty == proof.prior_qty:
+        return "mixed_move"
     if proof.position_side == "long":
         tighter = proof.trigger >= proof.prior_trigger
     else:
