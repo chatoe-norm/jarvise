@@ -213,11 +213,13 @@ def _process_update(
             qk_parts = data.split(":")
             qk_op = qk_parts[1] if len(qk_parts) > 1 else ""
             client: Any = None
-            if qk_op in {"sl", "rf", "rg", "cs", "ea", "ex"}:
+            if qk_op in {"sl", "rf", "rg", "cs", "ea", "ex", "ts"}:
                 client = futures if futures is not None else build_futures_client()
             ea_lookup = None
             if qk_op == "ea":
                 ea_lookup = explore_lookup or _explore_lookup(client)
+            elif qk_op == "ts":
+                ea_lookup = explore_lookup or _quick_symbol_lookup(client)
             return handle_quick_trade_callback(
                 conn,
                 data,

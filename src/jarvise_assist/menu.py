@@ -10,7 +10,7 @@ from typing import Any
 
 from jarvise_assist import ASSIST_SYMBOLS
 from jarvise_assist.execute import assist_execute_mode, execution_buttons_enabled
-from jarvise_assist.explore import render_explore_message
+from jarvise_assist.explore import connection_path, render_explore_message
 from jarvise_assist.futures import (
     BinanceFuturesClient,
     FuturesPosition,
@@ -39,6 +39,7 @@ from jarvise_assist.keyboard import (
     risk_confirm_keyboard,
     toggle_confirm_keyboard,
 )
+from jarvise_assist.market_scan import MARKET_SCAN_MAX_AGE_MS, latest_scan, market_scan_enabled
 from jarvise_assist.messages import (
     _fmt_price_tick,
     fmt_price,
@@ -77,6 +78,7 @@ from jarvise_assist.trend_view import (
     build_trend_rows,
     fit_telegram,
     reason_label,
+    render_market_trend,
     render_trend_ranking,
 )
 from jarvise_assist.weekly import run_assist_weekly
@@ -176,7 +178,7 @@ def handle_menu_text(
         messages = render_coin_trend(conn, futures=futures, now_ms=now_ms)
         texts: list[str] = []
         for body, markup in messages:
-            # reply_markup only on the idea message (last when ranking precedes it).
+            # Each message carries only its own navigation or idea buttons.
             send_fn(body, reply_markup=markup)
             texts.append(body)
         result = {
@@ -847,7 +849,7 @@ def _idea_blocks_from_scan(
     return "\n\n".join(blocks), markup, idea_status, idea_loss
 
 
-def render_coin_trend(
+def _render_main_coin_trend(
     conn: Any,
     *,
     futures: BinanceFuturesClient | None = None,
@@ -894,6 +896,24 @@ def render_coin_trend(
     return [(ranking, None), (idea_text, idea_markup)]
 
 
+def render_coin_trend(
+    conn: Any,
+    *,
+    futures: BinanceFuturesClient | None = None,
+    now_ms: int,
+) -> list[tuple[str, dict[str, Any] | None]]:
+    """Keep the existing Main messages and optionally append the cached market view."""
+    messages = _render_main_coin_trend(conn, futures=futures, now_ms=now_ms)
+    if market_scan_enabled():
+        try:
+            snapshot = latest_scan(connection_path(conn), max_age_ms=MARKET_SCAN_MAX_AGE_MS, now_ms=now_ms)
+            market = render_market_trend(snapshot)
+        except Exception:  # noqa: BLE001 — cache errors must not break Main output
+            market = render_market_trend(None)
+        messages.append(market)
+    return messages
+
+
 def render_anything_now(
     conn: Any,
     *,
@@ -901,7 +921,7 @@ def render_anything_now(
     now_ms: int,
 ) -> tuple[str, dict[str, Any] | None]:
     """Compatibility wrapper: returns the last coin-trend message (ideas or empty)."""
-    messages = render_coin_trend(conn, futures=futures, now_ms=now_ms)
+    messages = _render_main_coin_trend(conn, futures=futures, now_ms=now_ms)
     return messages[-1]
 
 
