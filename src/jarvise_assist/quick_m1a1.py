@@ -1265,6 +1265,14 @@ def handle_quick_trade_callback(
         answer(None)
         return {"ok": True, "awaiting": "symbol"}
 
+    if op == "scan":
+        from jarvise_assist.quick_scan import quick_scan_enabled, send_scan
+
+        if len(parts) != 2 or not quick_scan_enabled():
+            answer(MSG_BAD_BUTTON)
+            return {"ok": False}
+        return send_scan(conn, now_ms=now_ms, send=send, answer=answer)
+
     if op == "ts":
         if not market_scan_enabled() or len(parts) != 3 or explore_lookup is None:
             answer(MSG_BAD_BUTTON)

@@ -1311,6 +1311,7 @@ def _quick_live_lines(conn: Any, *, now_ms: int) -> list[str]:
 def render_quick_menu(conn: Any, *, now_ms: int) -> tuple[str, dict[str, Any]]:
     from jarvise_assist.quick_card import quick_mode_tag
     from jarvise_assist.quick_config import effective_quick_values, get_quick_config
+    from jarvise_assist.quick_scan import quick_scan_enabled
 
     cfg = get_quick_config(conn)
     eff = effective_quick_values(cfg)
@@ -1404,6 +1405,8 @@ def render_quick_menu(conn: Any, *, now_ms: int) -> tuple[str, dict[str, Any]]:
         )
 
     coin_kb = build_coin_menu_keyboard(conn)
+    if quick_scan_enabled():
+        coin_kb["inline_keyboard"].append([{"text": "🔍 หาเหรียญ Quick", "callback_data": _cb("qk:scan")}])
     keyboard = {
         "inline_keyboard": [
             *coin_kb["inline_keyboard"],

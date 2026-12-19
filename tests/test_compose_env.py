@@ -221,7 +221,11 @@ def test_market_scan_settings_are_jobs_only_and_off_by_default():
     jobs = _service_env(text, "jobs")
     web = _service_env(text, "web")
     worker = _service_env(text, "worker")
-    for key, default in {"JARVISE_ASSIST_MARKET_SCAN": "off", "JARVISE_ASSIST_SCAN_TOP_N": "40"}.items():
+    for key, default in {
+        "JARVISE_ASSIST_MARKET_SCAN": "off",
+        "JARVISE_ASSIST_SCAN_TOP_N": "40",
+        "JARVISE_QUICK_SCAN": "off",
+    }.items():
         assert jobs[key] == f"${{{key}:-{default}}}"
         assert key not in web and key not in worker
 
