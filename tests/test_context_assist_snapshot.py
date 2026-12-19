@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import sqlite3
+import time
 from pathlib import Path
 
 from jarvise.context_snapshot import write_context_snapshot
@@ -100,6 +101,179 @@ def test_scan_rows_and_quick_hits_are_copied(tmp_path: Path) -> None:
     assert payload["status"] == "ok"
     assert payload["rows"][0]["symbol"] == "BTCUSDT"
     assert payload["quick_hits"][0]["limit"] == "99.5"
+
+
+def _publish_scan(tmp_path: Path, scan_sql: str, *, now_ms: int) -> Path:
+    src = tmp_path / "jarvise.db"
+    _ledger(src)
+    scan = sqlite3.connect(tmp_path / "assist-scan.db")
+    scan.executescript(_SCAN_SCHEMA + _QUICK_SCAN_SCHEMA)
+    scan.executescript(scan_sql)
+    scan.commit()
+    scan.close()
+    dest = tmp_path / "snap"
+    assert write_context_snapshot(source=src, dest_dir=dest, now_ms=now_ms)["ok"] is True
+    return dest / "context.db"
+
+
+def test_scan_ranks_keep_numeric_order(tmp_path: Path) -> None:
+    rows = []
+    for rank, symbol in ((1, "AAAUSDT"), (2, "BBBUSDT"), (10, "JJJUSDT"), (40, "ZZZUSDT")):
+        rows.append(
+            "INSERT INTO scan_row(run_id, rank_by_volume, symbol, quote_volume, bars_4h, action, regime,"
+            f" confidence, analysis_bar_open_ms, skip_reason) VALUES (1, {rank}, '{symbol}', 9, 200,"
+            " 'long', 'trend_up', 0.8, 20, NULL);"
+        )
+    db = _publish_scan(
+        tmp_path,
+        "INSERT INTO scan_run(run_id, started_ms, finished_ms, top_n, status)"
+        " VALUES (1, 10, 20, 40, 'complete');" + "".join(rows),
+        now_ms=30,
+    )
+    copied = sqlite3.connect(db)
+    stored = [row[0] for row in copied.execute("SELECT rank_by_volume FROM scan_row ORDER BY rank_by_volume")]
+    types = {row[1]: row[2] for row in copied.execute("PRAGMA table_info(scan_row)")}
+    copied.close()
+    payload = _tools(db).scan_snapshot()
+    assert types["rank_by_volume"].upper() == "INTEGER"
+    assert stored == [1, 2, 10, 40]
+    assert [row["rank_by_volume"] for row in payload["rows"]] == [1, 2, 10, 40]
+
+
+def test_fresh_market_scan_does_not_hide_a_stale_quick_scan(tmp_path: Path) -> None:
+    now = 1_700_000_000_000
+    db = _publish_scan(
+        tmp_path,
+        f"""
+        INSERT INTO scan_run(run_id, started_ms, finished_ms, top_n, status)
+        VALUES (1, {now - 1000}, {now - 500}, 5, 'complete');
+        INSERT INTO scan_row(run_id, rank_by_volume, symbol, quote_volume, bars_4h, action, regime,
+            confidence, analysis_bar_open_ms, skip_reason)
+        VALUES (1, 1, 'BTCUSDT', 9, 200, 'long', 'trend_up', 0.8, 20, NULL);
+        INSERT INTO quick_scan_run(run_id, started_ms, finished_ms, status, candidates, misses_json)
+        VALUES (1, {now - 8_000_000}, {now - 7_200_000}, 'complete', 0, '{{}}');
+        """,
+        now_ms=now,
+    )
+    payload = _tools(db).scan_snapshot()
+    assert payload["status"] in {"ok", "complete"}
+    assert payload["quick_status"] in {"stale", "unavailable"}
+    assert payload["quick_status"] != payload["status"]
+
+
+def test_failed_latest_runs_are_not_successful(tmp_path: Path) -> None:
+    db = _publish_scan(
+        tmp_path,
+        """
+        INSERT INTO scan_run(run_id, started_ms, finished_ms, top_n, status)
+        VALUES (1, 10, 20, 5, 'complete');
+        INSERT INTO scan_row(run_id, rank_by_volume, symbol, quote_volume, bars_4h, action, regime,
+            confidence, analysis_bar_open_ms, skip_reason)
+        VALUES (1, 1, 'BTCUSDT', 9, 200, 'long', 'trend_up', 0.8, 20, NULL);
+        INSERT INTO scan_run(run_id, started_ms, finished_ms, top_n, status)
+        VALUES (2, 30, 40, 5, 'failed');
+        INSERT INTO quick_scan_run(run_id, started_ms, finished_ms, status, candidates, misses_json)
+        VALUES (1, 10, 20, 'complete', 1, '{}');
+        INSERT INTO quick_scan_run(run_id, started_ms, finished_ms, status, candidates, misses_json)
+        VALUES (2, 30, 40, 'failed', 0, '{}');
+        """,
+        now_ms=50,
+    )
+    payload = _tools(db).scan_snapshot()
+    assert payload["status"] not in {"ok", "complete", "partial"}
+    assert payload["quick_status"] not in {"ok", "complete"}
+    assert payload["rows"] == []
+    assert payload["quick_hits"] == []
+
+
+def test_successful_zero_hit_quick_scan_is_not_unavailable(tmp_path: Path) -> None:
+    now = int(time.time() * 1000)
+    db = _publish_scan(
+        tmp_path,
+        f"""
+        INSERT INTO scan_run(run_id, started_ms, finished_ms, top_n, status)
+        VALUES (1, {now - 1000}, {now - 500}, 5, 'complete');
+        INSERT INTO quick_scan_run(run_id, started_ms, finished_ms, status, candidates, misses_json)
+        VALUES (1, {now - 1000}, {now - 500}, 'complete', 3, '{{}}');
+        """,
+        now_ms=now,
+    )
+    payload = _tools(db).scan_snapshot()
+    assert payload["quick_status"] in {"ok", "complete"}
+    assert payload["quick_hits"] == []
+    assert payload["quick_status"] != "unavailable"
+
+
+def test_oversized_scan_and_book_responses_are_truncated(tmp_path: Path) -> None:
+    from jarvise_context_mcp.constants import MAX_CHARS
+    from jarvise_context_mcp.guard import compact
+
+    hits = []
+    for index in range(25):
+        hits.append(
+            "INSERT INTO quick_scan_hit(run_id, symbol, cohort, source_4h_ms, side, confidence, bar_open_ms,"
+            " close, ema20, atr14, rsi14, tick_size, stop_far_pct, best_bid, best_ask, mark_price,"
+            ' "limit", stop, tp1, tp2, qty, leverage, risk_usdt, reason) VALUES ('
+            f"1, 'S{index:02d}USDT', 'quick_scan_v1', 20, 'long', 0.8, 20, '100', '99',"
+            " '1', '50', '0.1', '2', '99', '101', '100',"
+            f" '99.5', '98', '101', '102.5', '0.01', 3, '10', '{'r' * 400}');"
+        )
+    db = _publish_scan(
+        tmp_path,
+        "INSERT INTO scan_run(run_id, started_ms, finished_ms, top_n, status) VALUES (1, 10, 20, 5, 'complete');"
+        "INSERT INTO quick_scan_run(run_id, started_ms, finished_ms, status, candidates, misses_json)"
+        " VALUES (1, 10, 20, 'complete', 25, '{}');" + "".join(hits),
+        now_ms=30,
+    )
+    scan = _tools(db).scan_snapshot()
+    assert len(compact(scan)) <= MAX_CHARS
+    assert scan["truncated"] is True
+
+    src = tmp_path / "jarvise.db"
+    conn = open_db(src)
+    try:
+        for index in range(25):
+            conn.execute(
+                """
+                INSERT INTO assist_quick_intent
+                (intent_id, venue, account_fp, symbol, origin, state, position_flat, updated_at_ms)
+                VALUES (?, 'paper', 'fp', ?, 'scan', 'OPEN', 0, ?)
+                """,
+                (f"qi-{index}", f"S{index:02d}USDT", 100 + index),
+            )
+            conn.execute(
+                """
+                INSERT INTO assist_quick_intent_plan
+                (intent_id, venue, account_fp, symbol, side, planned_qty, planned_risk_u,
+                 planned_margin, planned_algo_slots, unit_usdt, generation_start_trade_id, created_at_ms)
+                VALUES (?, 'paper', 'fp', ?, 'long', '0.01', '10', '20', 1, '1', 1, ?)
+                """,
+                (f"qi-{index}", f"S{index:02d}USDT", 100 + index),
+            )
+            conn.execute(
+                """
+                INSERT INTO assist_quick_attempt
+                (attempt_id, intent_id, venue, account_fp, symbol, leg, client_order_id, state,
+                 planned_slot, created_at_ms, updated_at_ms)
+                VALUES (?, ?, 'paper', 'fp', ?, 'sl', ?, 'SENT', 'sl0', ?, ?)
+                """,
+                (
+                    f"qa-{index}",
+                    f"qi-{index}",
+                    f"S{index:02d}USDT",
+                    f"cid-{index}-{'x' * 80}",
+                    100 + index,
+                    100 + index,
+                ),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    dest = tmp_path / "book"
+    assert write_context_snapshot(source=src, dest_dir=dest, now_ms=40)["ok"] is True
+    book = _tools(dest / "context.db").quick_book()
+    assert len(compact(book)) <= MAX_CHARS
+    assert book.get("truncated") is True
 
 
 def test_mcp_quick_book_unavailable_is_not_flat(tmp_path: Path) -> None:

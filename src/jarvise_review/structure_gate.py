@@ -113,6 +113,8 @@ def reachable_r_from_limit(
     else:
         candidates = [price for i, price in swing_highs if i >= lookback and price > limit]
         edge = min(candidates) if candidates else None
+    if edge is not None and atr_1h is None:
+        return None
     buffer = 0.0 if atr_1h is None else tp_before_edge_atr * atr_1h
     if edge is None:
         target = fallback_target
@@ -166,6 +168,8 @@ def shadow_structure_gate(
     gap = abs(plus_now - minus_now)
     dominant_ok = (minus_now > plus_now) if side == "short" else (plus_now > minus_now)
     atr_1h = wilder_atr(symbol_1h, adx_period) if symbol_1h else None
+    if atr_1h is None:
+        return result
     reach = reachable_r_from_limit(
         side=side,
         limit=limit,
@@ -195,10 +199,12 @@ def shadow_structure_gate(
     pass_1r = reach is not None and reach >= 1.0
     pass_15 = reach is not None and reach >= 1.5
     unavailable = btc_state == "unavailable" or reach is None
+    if unavailable:
+        return result
     would_drop = (not adx_pass) or (not di_pass) or (not btc_pass) or (not pass_15)
     result.update(
         {
-            "status": "unavailable" if unavailable else "ok",
+            "status": "ok",
             "adx_4h": round(adx_now, 6),
             "di_gap": round(gap, 6),
             "adx_pass": adx_pass,
@@ -209,7 +215,7 @@ def shadow_structure_gate(
             "pass_1r": pass_1r,
             "pass_1_5r": pass_15,
             "would_drop": would_drop,
-            "unavailable": unavailable,
+            "unavailable": False,
         }
     )
     return result

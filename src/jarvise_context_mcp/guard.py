@@ -107,18 +107,44 @@ def _shrink_text(row: dict[str, Any]) -> bool:
     return changed
 
 
+def _cap_rows(rows: list[Any]) -> tuple[list[Any], bool]:
+    if len(rows) > MAX_ROWS:
+        return rows[:MAX_ROWS], True
+    return rows, False
+
+
 def fit_budget(payload: dict[str, Any]) -> dict[str, Any]:
-    """Shorten text, then drop trailing rows, until the compact JSON fits."""
+    """Shorten text, then drop trailing rows, until the whole compact JSON fits."""
     rows = payload.get("rows")
     if not isinstance(rows, list):
         payload["rows"] = []
-    if len(payload["rows"]) > MAX_ROWS:
-        payload["rows"] = payload["rows"][:MAX_ROWS]
+    payload["rows"], trimmed = _cap_rows(payload["rows"])
+    if trimmed:
         payload["truncated"] = True
-    while len(compact(payload)) > MAX_CHARS and payload["rows"]:
-        if not _shrink_text(payload["rows"][-1]):
-            payload["rows"].pop()
-        payload["truncated"] = True
+    for key in ("quick_hits", "orders"):
+        extra = payload.get(key)
+        if isinstance(extra, list):
+            payload[key], extra_trimmed = _cap_rows(extra)
+            if extra_trimmed:
+                payload["truncated"] = True
+    while len(compact(payload)) > MAX_CHARS:
+        dropped = False
+        for key in ("quick_hits", "orders"):
+            extra = payload.get(key)
+            if isinstance(extra, list) and extra:
+                if not _shrink_text(extra[-1]):
+                    extra.pop()
+                payload["truncated"] = True
+                dropped = True
+                break
+        if dropped:
+            continue
+        if payload["rows"]:
+            if not _shrink_text(payload["rows"][-1]):
+                payload["rows"].pop()
+            payload["truncated"] = True
+            continue
+        break
     payload["rows_returned"] = len(payload["rows"])
     return payload
 

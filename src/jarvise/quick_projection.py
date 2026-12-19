@@ -3,6 +3,12 @@
 This module never imports ``quick_live``, never opens a signed exchange
 client, and never runs reconcile. Missing tables are ``unavailable``, which
 is distinct from a committed flat book with no working orders.
+
+``assist_exchange_stop`` has no venue, account, or generation, and Quick
+attempts store no observed stop price. An observed stop therefore cannot be
+tied to one Quick intent. ``recorded_stop`` stays empty and ``stop_status``
+is ``unknown``. ``planned_stop`` is reported separately and is never copied
+into the observed stop.
 """
 
 from __future__ import annotations
@@ -28,6 +34,7 @@ OPEN_INTENT_STATES = frozenset(
 WORKING_ATTEMPT_STATES = frozenset({"PLANNED", "RECORDED", "SENT", "ACCEPTED_NOT_TERMINAL", "UNKNOWN_HELD"})
 JOURNAL_LIMIT = 8
 ROW_LIMIT = 25
+STOP_UNPROVEN = "stop_ownership_unproven"
 
 
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
@@ -43,9 +50,25 @@ def _rows(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...] = ()) -> l
     return [dict(row) for row in conn.execute(sql, params)]
 
 
+def _planned_stop(conn: sqlite3.Connection, *, symbol: str, side: str, sole_intent: bool) -> float | None:
+    """Return the planned stop only when this symbol has one open Quick intent."""
+    if not sole_intent or side not in {"long", "short"} or not _table_exists(conn, "assist_quick_trade"):
+        return None
+    rows = conn.execute(
+        """
+        SELECT planned_stop FROM assist_quick_trade
+        WHERE symbol=? AND side=? AND status='open'
+        """,
+        (symbol, side),
+    ).fetchall()
+    if len(rows) != 1 or rows[0][0] is None:
+        return None
+    return float(rows[0][0])
+
+
 def project_quick_book(conn: sqlite3.Connection, *, as_of_ms: int) -> dict[str, Any]:
     """Project committed Quick intents, working orders, and recorded stop coverage."""
-    needed = ("assist_quick_intent", "assist_quick_intent_plan")
+    needed = ("assist_quick_intent", "assist_quick_intent_plan", "assist_quick_attempt")
     if not all(_table_exists(conn, name) for name in needed):
         return {
             "status": "unavailable",
@@ -58,7 +81,7 @@ def project_quick_book(conn: sqlite3.Connection, *, as_of_ms: int) -> dict[str, 
     intents = _rows(
         conn,
         """
-        SELECT i.intent_id, i.symbol, i.state, i.position_flat, i.updated_at_ms, i.venue,
+        SELECT i.intent_id, i.venue, i.symbol, i.state, i.position_flat, i.updated_at_ms,
                p.side, p.planned_qty, p.planned_risk_u
         FROM assist_quick_intent i
         LEFT JOIN assist_quick_intent_plan p ON p.intent_id = i.intent_id
@@ -68,6 +91,10 @@ def project_quick_book(conn: sqlite3.Connection, *, as_of_ms: int) -> dict[str, 
         """.format(states=",".join("?" for _ in OPEN_INTENT_STATES)),
         (*sorted(OPEN_INTENT_STATES), ROW_LIMIT),
     )
+    intent_counts: dict[str, int] = {}
+    for intent in intents:
+        symbol = str(intent["symbol"])
+        intent_counts[symbol] = intent_counts.get(symbol, 0) + 1
 
     watch_qty: dict[str, float] = {}
     if _table_exists(conn, "assist_watch_position"):
@@ -77,74 +104,45 @@ def project_quick_book(conn: sqlite3.Connection, *, as_of_ms: int) -> dict[str, 
         ):
             watch_qty[str(row["symbol"])] = float(row["qty"] or 0)
 
-    stops: dict[tuple[str, str], dict[str, Any]] = {}
-    if _table_exists(conn, "assist_exchange_stop"):
-        for row in _rows(
-            conn,
-            """
-            SELECT symbol, position_side, observed_at_ms, stop_price, covered_qty, position_qty
-            FROM assist_exchange_stop
-            ORDER BY observed_at_ms DESC
-            """,
-        ):
-            key = (str(row["symbol"]).upper(), str(row["position_side"] or "").upper())
-            stops.setdefault(key, row)
-
     positions: list[dict[str, Any]] = []
     for intent in intents:
         symbol = str(intent["symbol"])
         side = str(intent["side"] or "").lower()
-        recorded = stops.get((symbol.upper(), side.upper())) or stops.get((symbol.upper(), "BOTH"))
         mixed = abs(watch_qty.get(symbol, 0.0)) > 0
-        stop_price = None if recorded is None else recorded.get("stop_price")
-        entry = None
-        be_recorded = False
-        if _table_exists(conn, "assist_quick_trade"):
-            trade = conn.execute(
-                """
-                SELECT entry_avg, planned_stop FROM assist_quick_trade
-                WHERE symbol=? AND status='open' ORDER BY updated_at_ms DESC LIMIT 1
-                """,
-                (symbol,),
-            ).fetchone()
-            if trade is not None:
-                entry = trade[0]
-                if stop_price is None:
-                    stop_price = trade[1]
-        if entry is not None and stop_price is not None and side in {"long", "short"}:
-            be_recorded = (side == "long" and float(stop_price) >= float(entry)) or (
-                side == "short" and float(stop_price) <= float(entry)
-            )
         positions.append(
             {
                 "intent_id": intent["intent_id"],
+                "venue": intent["venue"],
                 "symbol": symbol,
                 "side": side or None,
                 "state": intent["state"],
                 "planned_qty": intent["planned_qty"],
                 "updated_at_ms": intent["updated_at_ms"],
                 "mixed": mixed,
-                "recorded_stop": stop_price,
-                "recorded_covered_qty": None if recorded is None else recorded.get("covered_qty"),
-                "recorded_position_qty": None if recorded is None else recorded.get("position_qty"),
-                "be_recorded": be_recorded,
+                "planned_stop": _planned_stop(
+                    conn, symbol=symbol, side=side, sole_intent=intent_counts[symbol] == 1
+                ),
+                "recorded_stop": None,
+                "recorded_covered_qty": None,
+                "recorded_position_qty": None,
+                "stop_status": "unknown",
+                "stop_reason": STOP_UNPROVEN,
+                "be_recorded": None,
                 "coverage_claim": "recorded_only",
             }
         )
 
-    orders: list[dict[str, Any]] = []
-    if _table_exists(conn, "assist_quick_attempt"):
-        orders = _rows(
-            conn,
-            """
-            SELECT attempt_id, intent_id, symbol, leg, state, planned_slot, updated_at_ms
-            FROM assist_quick_attempt
-            WHERE state IN ({states})
-            ORDER BY updated_at_ms DESC
-            LIMIT ?
-            """.format(states=",".join("?" for _ in WORKING_ATTEMPT_STATES)),
-            (*sorted(WORKING_ATTEMPT_STATES), ROW_LIMIT),
-        )
+    orders = _rows(
+        conn,
+        """
+        SELECT attempt_id, intent_id, venue, symbol, leg, state, planned_slot, updated_at_ms
+        FROM assist_quick_attempt
+        WHERE state IN ({states})
+        ORDER BY updated_at_ms DESC
+        LIMIT ?
+        """.format(states=",".join("?" for _ in WORKING_ATTEMPT_STATES)),
+        (*sorted(WORKING_ATTEMPT_STATES), ROW_LIMIT),
+    )
 
     if not positions and not orders:
         status = "flat"

@@ -168,15 +168,18 @@ _PROJECTION_TABLES: dict[str, tuple[str, ...]] = {
     "quick_book_status": ("status", "as_of_ms", "reason"),
     "quick_book_position": (
         "intent_id",
+        "venue",
         "symbol",
         "side",
         "state",
         "planned_qty",
         "updated_at_ms",
         "mixed",
+        "planned_stop",
         "recorded_stop",
         "recorded_covered_qty",
         "recorded_position_qty",
+        "stop_status",
         "be_recorded",
         "coverage_claim",
     ),
@@ -200,6 +203,7 @@ _PROJECTION_TABLES: dict[str, tuple[str, ...]] = {
         "as_of_ms",
     ),
     "scan_status": ("status", "as_of_ms", "reason"),
+    "quick_scan_status": ("status", "as_of_ms", "reason"),
 }
 LEDGER_TABLES: tuple[str, ...] = tuple(spec.name for spec in _TABLES)
 SCAN_TABLES: tuple[str, ...] = tuple(spec.name for spec in _SCAN_TABLES)
@@ -658,14 +662,21 @@ def _open_ro(path: Path) -> sqlite3.Connection:
     return conn
 
 
-def _ensure_table(dest: sqlite3.Connection, table: str, columns: tuple[str, ...]) -> None:
+def _ensure_table(
+    dest: sqlite3.Connection,
+    table: str,
+    columns: tuple[str, ...],
+    types: dict[str, str] | None = None,
+) -> None:
     exists = dest.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
         (table,),
     ).fetchone()
     if exists is not None:
         return
-    dest.execute(f"CREATE TABLE {_quote(table)} ({', '.join(f'{_quote(col)} TEXT' for col in columns)})")
+    declared = types or {}
+    defs = ", ".join(f"{_quote(col)} {declared.get(col, 'TEXT')}" for col in columns)
+    dest.execute(f"CREATE TABLE {_quote(table)} ({defs})")
 
 
 def _write_status(
@@ -698,21 +709,24 @@ def _copy_latest_run(
     row_table: str,
     run_columns: tuple[str, ...],
     row_columns: tuple[str, ...],
+    success: frozenset[str],
 ) -> list[str]:
-    _ensure_table(dest, run_table, run_columns)
-    _ensure_table(dest, row_table, row_columns)
+    run_types = _column_types(scan, run_table) if _table_exists(scan, run_table) else {}
+    row_types = _column_types(scan, row_table) if _table_exists(scan, row_table) else {}
+    _ensure_table(dest, run_table, run_columns, run_types)
+    _ensure_table(dest, row_table, row_columns, row_types)
     copied = [run_table, row_table]
     if not _table_exists(scan, run_table):
         return copied
-    types = _column_types(scan, run_table)
+    types = run_types
     cols = [column for column in run_columns if column in types]
-    if "run_id" not in cols or "finished_ms" not in cols:
+    if "run_id" not in cols or "status" not in cols:
         return copied
     run = scan.execute(
         f"SELECT {', '.join(_quote(c) for c in cols)} FROM {_quote(run_table)} "
-        "WHERE finished_ms IS NOT NULL ORDER BY finished_ms DESC, run_id DESC LIMIT 1"
+        "ORDER BY COALESCE(finished_ms, started_ms) DESC, run_id DESC LIMIT 1"
     ).fetchone()
-    if run is None:
+    if run is None or str(run["status"]) not in success:
         return copied
     dest.execute(
         f"INSERT INTO {_quote(run_table)} ({', '.join(_quote(c) for c in run_columns)}) "
@@ -747,6 +761,7 @@ def _copy_scan_tables(scan: sqlite3.Connection, dest: sqlite3.Connection, stamp:
         "scan_row",
         _SCAN_TABLES[0].columns,
         _SCAN_TABLES[1].columns,
+        frozenset({"complete", "partial"}),
     )
     copied.extend(
         _copy_latest_run(
@@ -756,9 +771,31 @@ def _copy_scan_tables(scan: sqlite3.Connection, dest: sqlite3.Connection, stamp:
             "quick_scan_hit",
             _SCAN_TABLES[2].columns,
             _SCAN_TABLES[3].columns,
+            frozenset({"complete"}),
         )
     )
     return copied
+
+
+def _run_status(
+    scan: sqlite3.Connection, table: str, success: frozenset[str], stamp: int
+) -> tuple[str, int, str | None]:
+    if not _table_exists(scan, table):
+        return "unavailable", stamp, "scan_tables_missing"
+    row = scan.execute(
+        f"SELECT status, finished_ms, started_ms FROM {_quote(table)} "
+        "ORDER BY COALESCE(finished_ms, started_ms) DESC, run_id DESC LIMIT 1"
+    ).fetchone()
+    if row is None:
+        return "unavailable", stamp, "never_run"
+    status = str(row["status"])
+    finished = row["finished_ms"]
+    as_of = int(finished) if isinstance(finished, int) else stamp
+    if status == "failed":
+        return "failed", as_of, "latest_run_failed"
+    if status not in success or not isinstance(finished, int):
+        return "unavailable", as_of, "latest_run_unfinished"
+    return "ok", as_of, None
 
 
 def _publish_assist_context(
@@ -771,8 +808,11 @@ def _publish_assist_context(
     copied: list[str] = []
     scan_path = src_path.parent / "assist-scan.db"
     scan_status = "unavailable"
-    scan_reason = "scan_db_missing"
+    scan_reason: str | None = "scan_db_missing"
     scan_as_of = stamp
+    quick_status = "unavailable"
+    quick_reason: str | None = "scan_db_missing"
+    quick_as_of = stamp
     if not scan_path.is_file():
         for spec in _SCAN_TABLES:
             _ensure_table(dest, spec.name, spec.columns)
@@ -783,27 +823,17 @@ def _publish_assist_context(
             scan = _open_ro(scan_path)
             scan.execute("BEGIN")
             copied.extend(_copy_scan_tables(scan, dest, stamp))
-            if _table_exists(scan, "scan_run") or _table_exists(scan, "quick_scan_run"):
-                scan_status = "ok"
-                scan_reason = ""
-                newest = None
-                if _table_exists(scan, "scan_run"):
-                    row = scan.execute(
-                        "SELECT MAX(finished_ms) FROM scan_run WHERE finished_ms IS NOT NULL"
-                    ).fetchone()
-                    newest = row[0] if row is not None else None
-                if newest is None and _table_exists(scan, "quick_scan_run"):
-                    row = scan.execute(
-                        "SELECT MAX(finished_ms) FROM quick_scan_run WHERE finished_ms IS NOT NULL"
-                    ).fetchone()
-                    newest = row[0] if row is not None else None
-                if isinstance(newest, int):
-                    scan_as_of = newest
-            else:
-                scan_reason = "scan_tables_missing"
+            scan_status, scan_as_of, scan_reason = _run_status(
+                scan, "scan_run", frozenset({"complete", "partial"}), stamp
+            )
+            quick_status, quick_as_of, quick_reason = _run_status(
+                scan, "quick_scan_run", frozenset({"complete"}), stamp
+            )
         except sqlite3.Error:
             scan_status = "unavailable"
             scan_reason = "scan_db_unreadable"
+            quick_status = "unavailable"
+            quick_reason = "scan_db_unreadable"
             for spec in _SCAN_TABLES:
                 _ensure_table(dest, spec.name, spec.columns)
                 if spec.name not in copied:
@@ -812,8 +842,10 @@ def _publish_assist_context(
             if scan is not None:
                 _rollback(scan)
                 scan.close()
-    _write_status(dest, "scan_status", scan_status, scan_as_of, scan_reason or None)
+    _write_status(dest, "scan_status", scan_status, scan_as_of, scan_reason)
     copied.append("scan_status")
+    _write_status(dest, "quick_scan_status", quick_status, quick_as_of, quick_reason)
+    copied.append("quick_scan_status")
 
     book = project_quick_book(ledger, as_of_ms=stamp)
     _write_status(dest, "quick_book_status", str(book["status"]), int(book["as_of_ms"]), book.get("reason"))

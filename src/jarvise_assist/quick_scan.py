@@ -101,6 +101,9 @@ CREATE TABLE IF NOT EXISTS quick_scan_hit (
     reason TEXT,
     PRIMARY KEY (run_id, symbol)
 );
+"""
+
+_SHADOW_SCHEMA = """
 CREATE TABLE IF NOT EXISTS quick_scan_shadow (
     run_id INTEGER NOT NULL REFERENCES quick_scan_run(run_id),
     symbol TEXT NOT NULL,
@@ -524,51 +527,66 @@ def _evaluate(
     return len(eligible), hits, misses
 
 
-def _closed_klines_batch(
-    connections: list[sqlite3.Connection | None],
-    symbols: list[str],
+def _closed_tail(
+    conn: sqlite3.Connection | None,
+    symbol: str,
     timeframe: str,
     now_ms: int,
-    *,
-    limit: int = SHADOW_BARS,
-) -> dict[str, list[list[float]]]:
-    """Read closed candles from SQLite only. One query per connection and timeframe."""
+    limit: int,
+) -> list[list[float]]:
+    """Read the newest closed bars for one symbol. The query itself is bounded."""
+    if conn is None:
+        return []
     step = INTERVAL_MS[timeframe]
-    found: dict[str, list[list[float]]] = {symbol: [] for symbol in symbols}
-    if not symbols:
-        return found
-    placeholders = ", ".join("?" for _ in symbols)
-    for conn in connections:
-        if conn is None:
-            continue
-        rows = conn.execute(
-            f"""
-            SELECT symbol, timestamp, open, high, low, close, volume
-            FROM market_technicals
-            WHERE timeframe=? AND timestamp + ? <= ? AND symbol IN ({placeholders})
-            ORDER BY symbol, timestamp
-            """,
-            (timeframe, step, now_ms, *symbols),
-        )
-        loaded: dict[str, list[list[float]]] = {symbol: [] for symbol in symbols}
-        for row in rows:
-            symbol = str(row[0])
-            if symbol not in loaded:
-                continue
-            loaded[symbol].append(
-                [
-                    float(row[1]),
-                    float(row[2]),
-                    float(row[3]),
-                    float(row[4]),
-                    float(row[5]),
-                    0.0 if row[6] is None else float(row[6]),
-                ]
-            )
-        for symbol in symbols:
-            if not found[symbol] and loaded[symbol]:
-                found[symbol] = loaded[symbol][-limit:]
-    return found
+    rows = conn.execute(
+        """
+        SELECT timestamp, open, high, low, close, volume
+        FROM market_technicals
+        WHERE symbol=? AND timeframe=? AND timestamp + ? <= ?
+        ORDER BY timestamp DESC
+        LIMIT ?
+        """,
+        (symbol, timeframe, step, now_ms, limit),
+    ).fetchall()
+    bars = [
+        [
+            float(row[0]),
+            float(row[1]),
+            float(row[2]),
+            float(row[3]),
+            float(row[4]),
+            0.0 if row[5] is None else float(row[5]),
+        ]
+        for row in reversed(rows)
+    ]
+    return bars
+
+
+def _series_problem(bars: list[list[float]], timeframe: str, now_ms: int, source_ms: int | None) -> bool:
+    """True when the series is missing, stale, gapped, or not the candidate source bar."""
+    if not bars:
+        return True
+    step = INTERVAL_MS[timeframe]
+    newest = int(bars[-1][0])
+    if now_ms - (newest + step) > step:
+        return True
+    if source_ms is not None and newest != source_ms:
+        return True
+    return any(int(bars[i][0]) - int(bars[i - 1][0]) != step for i in range(1, len(bars)))
+
+
+def _shadow_source(
+    symbol: str,
+    main: sqlite3.Connection,
+    explore_conn: sqlite3.Connection | None,
+    cache_conn: sqlite3.Connection | None,
+    explore_symbols: set[str],
+) -> sqlite3.Connection | None:
+    if symbol in ASSIST_SYMBOLS:
+        return main
+    if symbol in explore_symbols:
+        return explore_conn
+    return cache_conn
 
 
 def shadow_diagnostics(
@@ -577,23 +595,37 @@ def shadow_diagnostics(
     now_ms: int,
     *,
     explore_conn: sqlite3.Connection | None = None,
+    cache_conn: sqlite3.Connection | None = None,
 ) -> list[dict[str, Any]]:
     """4h structure-gate shadow rows. Does not change hits or Telegram cards."""
-    symbols = sorted({str(hit["symbol"]) for hit in hits} | {"BTCUSDT"})
-    bars_4h = _closed_klines_batch([main, explore_conn], symbols, "4h", now_ms)
-    bars_1h = _closed_klines_batch([main, explore_conn], symbols, "1h", now_ms, limit=SHADOW_BARS_1H)
-    btc_4h = bars_4h.get("BTCUSDT") or None
+    try:
+        explore_symbols = set(list_explore_symbols(main))
+    except sqlite3.Error:
+        explore_symbols = set()
+    btc_4h = _closed_tail(main, "BTCUSDT", "4h", now_ms, SHADOW_BARS)
+    if _series_problem(btc_4h, "4h", now_ms, None):
+        btc_4h = []
     rows: list[dict[str, Any]] = []
     for hit in hits:
         symbol = str(hit["symbol"])
+        source = _shadow_source(symbol, main, explore_conn, cache_conn, explore_symbols)
+        bars_4h = _closed_tail(source, symbol, "4h", now_ms, SHADOW_BARS)
+        bars_1h = _closed_tail(source, symbol, "1h", now_ms, SHADOW_BARS_1H)
+        source_ms = hit.get("source_4h_ms")
+        source_open = int(source_ms) if isinstance(source_ms, int) else None
+        if _series_problem(bars_4h, "4h", now_ms, source_open) or _series_problem(
+            bars_1h, "1h", now_ms, None
+        ):
+            bars_4h = []
+            bars_1h = []
         gate = shadow_structure_gate(
             side=str(hit["side"]),
             limit=float(hit["limit"]),
             stop=float(hit["stop"]),
             tp2=float(hit["tp2"]) if hit.get("tp2") not in {None, ""} else None,
-            symbol_4h=bars_4h.get(symbol) or [],
-            btc_4h=btc_4h if symbol != "BTCUSDT" else (bars_4h.get(symbol) or None),
-            symbol_1h=bars_1h.get(symbol) or None,
+            symbol_4h=bars_4h,
+            btc_4h=btc_4h or None,
+            symbol_1h=bars_1h or None,
         )
         rows.append({"symbol": symbol, "version": SHADOW_VERSION, **gate})
     return rows
@@ -661,6 +693,10 @@ def run_scan(conn: Any, *, futures: Any, now_ms: int, get: Get = _public_get) ->
         return None
     with closing(connect(_scan_path(main_path))) as cache, ExitStack() as stack:
         cache.executescript(MARKET_TECHNICALS_SCHEMA + _SCHEMA)
+        try:
+            cache.executescript(_SHADOW_SCHEMA)
+        except Exception as exc:  # noqa: BLE001 — shadow DDL must not block the v1 cohort
+            logger.warning("quick scan shadow schema failed (%s)", type(exc).__name__)
         cache.execute("BEGIN IMMEDIATE")
         previous = _cached(cache, now_ms)
         if previous is not None:
@@ -689,7 +725,7 @@ def run_scan(conn: Any, *, futures: Any, now_ms: int, get: Get = _public_get) ->
             count, hits, misses = _evaluate(main, cache, snapshot, futures, now_ms, get, explore)
             finished = now_ms + int((time.monotonic() - started) * 1000)
             try:
-                shadow_rows = shadow_diagnostics(main, hits, now_ms, explore_conn=explore)
+                shadow_rows = shadow_diagnostics(main, hits, now_ms, explore_conn=explore, cache_conn=cache)
             except Exception as exc:  # noqa: BLE001 — shadow must not fail the v1 cohort
                 logger.warning("quick scan shadow failed (%s)", type(exc).__name__)
                 shadow_rows = []

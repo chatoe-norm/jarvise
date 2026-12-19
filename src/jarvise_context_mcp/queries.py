@@ -56,6 +56,15 @@ _QUOTE_SUFFIXES = ("USDT", "USD", "BUSD", "USDC")
 _CLOCK_OMITTED: Any = object()
 
 
+def _as_int(value: Any) -> Any:
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return value
+
+
 def _base_coin(symbol: str) -> str:
     for suffix in _QUOTE_SUFFIXES:
         if symbol.endswith(suffix) and len(symbol) > len(suffix):
@@ -813,8 +822,13 @@ class ContextTools:
                 )
             as_of_ms = status["as_of_ms"]
             age = None if as_of_ms is None else max(0, now_ms() - as_of_ms)
+            quick = self._status_row(conn, "quick_scan_status")
+            quick_status = "unavailable" if quick is None else quick["status"]
+            quick_as_of = None if quick is None else quick["as_of_ms"]
+            if quick_status == "ok" and self._source_stale(quick_as_of, SCAN_STALE_AFTER_MS):
+                quick_status = "stale"
             rows: list[dict[str, Any]] = []
-            if status["status"] != "unavailable" and self._table_exists(conn, "scan_row"):
+            if status["status"] not in {"unavailable", "failed"} and self._table_exists(conn, "scan_row"):
                 for row in conn.execute(
                     """
                     SELECT run_id, rank_by_volume, symbol, quote_volume, bars_4h, action,
@@ -825,9 +839,12 @@ class ContextTools:
                     """,
                     (MAX_ROWS,),
                 ):
-                    rows.append({key: row[key] for key in row.keys()})
+                    item = {key: row[key] for key in row.keys()}
+                    item["rank_by_volume"] = _as_int(item.get("rank_by_volume"))
+                    item["analysis_bar_open_ms"] = _as_int(item.get("analysis_bar_open_ms"))
+                    rows.append(item)
             hits: list[dict[str, Any]] = []
-            if status["status"] != "unavailable" and self._table_exists(conn, "quick_scan_hit"):
+            if quick_status in {"ok", "stale"} and self._table_exists(conn, "quick_scan_hit"):
                 for row in conn.execute(
                     """
                     SELECT run_id, symbol, cohort, source_4h_ms, side, confidence, bar_open_ms,
@@ -838,17 +855,23 @@ class ContextTools:
                     """,
                     (MAX_ROWS,),
                 ):
-                    hits.append({key: row[key] for key in row.keys()})
+                    item = {key: row[key] for key in row.keys()}
+                    item["source_4h_ms"] = _as_int(item.get("source_4h_ms"))
+                    item["bar_open_ms"] = _as_int(item.get("bar_open_ms"))
+                    hits.append(item)
+            market_stale = self._source_stale(as_of_ms, SCAN_STALE_AFTER_MS)
             return self._envelope(
                 "scan_snapshot",
                 rows=rows,
                 source="assist-scan.db",
                 as_of=ms_iso(as_of_ms),
-                stale=self._source_stale(as_of_ms, SCAN_STALE_AFTER_MS),
+                stale=market_stale or quick_status == "stale",
                 extra={
                     "status": status["status"],
                     "reason": status["reason"],
                     "data_age_ms": age,
+                    "quick_status": quick_status,
+                    "quick_reason": None if quick is None else quick["reason"],
                     "quick_hits": hits,
                 },
                 snapshot_ts_ms=stamp,
@@ -886,9 +909,9 @@ class ContextTools:
                 if self._table_exists(conn, "quick_book_position"):
                     for row in conn.execute(
                         """
-                        SELECT intent_id, symbol, side, state, planned_qty, updated_at_ms, mixed,
-                               recorded_stop, recorded_covered_qty, recorded_position_qty,
-                               be_recorded, coverage_claim
+                        SELECT intent_id, venue, symbol, side, state, planned_qty, updated_at_ms, mixed,
+                               planned_stop, recorded_stop, recorded_covered_qty, recorded_position_qty,
+                               stop_status, be_recorded, coverage_claim
                         FROM quick_book_position
                         ORDER BY updated_at_ms DESC
                         LIMIT ?
