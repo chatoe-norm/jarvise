@@ -11,7 +11,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
-  "httpx>=0.28.1",
+  "httpx>=0.29.0",
   "typer>=0.27.2",
   "cryptography>=50.0.2",
   "pydantic>=2.14.4",
@@ -25,7 +25,7 @@ dev = [
   "fastapi>=0.166.0",
   # fastapi 0.165.x telemetry breaks on opentelemetry-api 1.46.0
   "opentelemetry-api<1.46",
-  "httpx>=0.28.1",
+  "httpx>=0.29.0",
   "python-multipart>=0.0.34",
   "ruff>=0.17.6",
   "mypy>=2.4.0",
