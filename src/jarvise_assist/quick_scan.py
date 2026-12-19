@@ -14,7 +14,7 @@ from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock, Thread
 from typing import Any
 
 import httpx
@@ -22,6 +22,7 @@ import httpx
 from jarvise_analyze.engine import CONFIDENCE_THRESHOLD
 from jarvise_assist import ASSIST_SYMBOLS
 from jarvise_assist.explore import connection_path, contract_rejection, explore_db_path, store_closed_candles
+from jarvise_assist.futures import build_futures_client
 from jarvise_assist.market_scan import (
     FAPI_BASE,
     MARKET_SCAN_MAX_AGE_MS,
@@ -42,6 +43,7 @@ from jarvise_ingest.providers.binance_klines import decode_closed_klines
 from jarvise_ingest.timeframes import INTERVAL_MS
 
 logger = logging.getLogger(__name__)
+_scan_lock = Lock()
 PULLBACK_ATR = Decimal("0.5")
 RSI_MIN = Decimal("40")
 RSI_MAX = Decimal("60")
@@ -606,24 +608,51 @@ def render_card(hit: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     return "\n".join(lines), {"inline_keyboard": [buttons]}
 
 
-def send_scan(conn: Any, *, futures: Any, now_ms: int, send: Callable[..., Any]) -> dict[str, Any]:
+def _scan_worker(main_path: Path, *, now_ms: int, send: Callable[..., Any]) -> None:
+    """Own the read-only connection and venue client for the entire background scan."""
     try:
-        if latest_scan(connection_path(conn), max_age_ms=MARKET_SCAN_MAX_AGE_MS, now_ms=now_ms) is None:
+        with closing(_readonly(main_path)) as conn:
+            if latest_scan(main_path, max_age_ms=MARKET_SCAN_MAX_AGE_MS, now_ms=now_ms) is None:
+                send(MARKET_TREND_STALE)
+                return
+            result = run_scan(conn, futures=build_futures_client(), now_ms=now_ms)
+        if result is None:
             send(MARKET_TREND_STALE)
-            return {"ok": False, "reason": "stale"}
-        send("กำลังสแกน…")
-        result = run_scan(conn, futures=futures, now_ms=now_ms)
-    except Exception as exc:  # noqa: BLE001 — unavailable cache/read must never crash the listener
+        elif result["status"] != "complete":
+            send("กำลังสแกนอยู่" if result["status"] == "running" else "อ่านข้อมูล Quick ไม่ได้")
+        else:
+            send(render_summary(result))
+            for hit in result["hits"][:CARD_CAP]:
+                body, markup = render_card(hit)
+                send(body, reply_markup=markup)
+    except Exception as exc:  # noqa: BLE001 — never expose signed URLs or credentials in logs
         logger.warning("quick scan unavailable (%s)", type(exc).__name__)
-        result = {"status": "unavailable"}
-    if result is None:
-        send(MARKET_TREND_STALE)
-        return {"ok": False, "reason": "stale"}
-    if result["status"] != "complete":
-        send("กำลังสแกนอยู่" if result["status"] == "running" else "อ่านข้อมูล Quick ไม่ได้")
-        return {"ok": False, "reason": result["status"]}
-    send(render_summary(result))
-    for hit in result["hits"][:CARD_CAP]:
-        body, markup = render_card(hit)
-        send(body, reply_markup=markup)
-    return {"ok": True, "candidates": result["candidates"], "hits": len(result["hits"])}
+        send("อ่านข้อมูล Quick ไม่ได้")
+    finally:
+        _scan_lock.release()
+
+
+def send_scan(
+    conn: Any, *, now_ms: int, send: Callable[..., Any], answer: Callable[[str | None], None]
+) -> dict[str, Any]:
+    """Acknowledge immediately; hand only the database path to a single daemon."""
+    if not _scan_lock.acquire(blocking=False):
+        answer("กำลังสแกนอยู่")
+        return {"ok": False, "reason": "running"}
+    try:
+        answer(None)
+        send("กำลังสแกน…")
+        main_path = connection_path(conn)
+        Thread(
+            target=_scan_worker,
+            args=(main_path,),
+            kwargs={"now_ms": now_ms, "send": send},
+            name="jarvise-assist-quick-scan",
+            daemon=True,
+        ).start()
+    except Exception as exc:  # noqa: BLE001 — startup failure must release the reservation
+        _scan_lock.release()
+        logger.warning("quick scan startup failed (%s)", type(exc).__name__)
+        send("อ่านข้อมูล Quick ไม่ได้")
+        return {"ok": False, "reason": "unavailable"}
+    return {"ok": True, "step": "scanning"}

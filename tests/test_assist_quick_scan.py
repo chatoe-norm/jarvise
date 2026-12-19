@@ -41,6 +41,8 @@ def _guards(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("jarvise_assist.execute.build_trade_client", _forbidden)
     monkeypatch.setattr("jarvise_assist.quick_m1a1.create_quick_registration", _forbidden)
     monkeypatch.setattr("httpx.Client.get", _forbidden)
+    monkeypatch.setattr("jarvise_assist.listen.build_futures_client", _forbidden)
+    monkeypatch.setattr(quick_scan, "build_futures_client", _Futures)
 
 
 @pytest.fixture
@@ -180,7 +182,8 @@ def test_run_scan_cohort_and_cache_no_main_write(
     assert "ขนาด / leverage / risk: — (size)" in render_card(hits[0])[0]
     sent = []
     response = _tap(conn, fake, sent)
-    assert response == {"ok": True, "candidates": 8, "hits": 7}
+    assert response == {"ok": True, "step": "scanning"}
+    _wait_scan()
     assert sent[0] == ("answer", None)
     assert sent[1][0] == "กำลังสแกน…"
     assert len(sent) == 3 + quick_scan.CARD_CAP
@@ -193,13 +196,18 @@ def test_run_scan_cohort_and_cache_no_main_write(
     print("SUMMARY\n" + sent[2][0] + "\nCARD\n" + sent[4][0])
 
 
-def _tap(conn: Any, fake: Any, sent: list[Any], *, chat: int = 42) -> dict[str, Any]:
+def _wait_scan() -> None:
+    assert quick_scan._scan_lock.acquire(timeout=5), "background scan did not release its lock"
+    quick_scan._scan_lock.release()
+
+
+def _tap(conn: Any, fake: Any, sent: list[Any], *, chat: int = 42, data: str = "qk:scan") -> dict[str, Any]:
     return process_update(
         conn,
         {
             "callback_query": {
                 "id": "scan",
-                "data": "qk:scan",
+                "data": data,
                 "message": {"chat": {"id": chat}, "message_id": 1},
             }
         },
@@ -242,8 +250,9 @@ def test_missing_or_stale_market_cache(
         )
     monkeypatch.setattr(quick_scan, "run_scan", _forbidden)
     sent = []
-    assert _tap(conn, _Futures(), sent) == {"ok": False, "reason": "stale"}
-    assert sent == [("answer", None), (quick_scan.MARKET_TREND_STALE, {})]
+    assert _tap(conn, _Futures(), sent) == {"ok": True, "step": "scanning"}
+    _wait_scan()
+    assert sent == [("answer", None), ("กำลังสแกน…", {}), (quick_scan.MARKET_TREND_STALE, {})]
     assert _tap(conn, _Futures(), [], chat=43) == {"ignored": "foreign_chat"}
 
 
@@ -323,3 +332,103 @@ def test_cache_expiry_and_short_marketable(conn: Any, tmp_path: Path) -> None:
     assert next_run is not None and next_run["run_id"] != first["run_id"]
     assert next_run["hits"] == []
     assert next_run["misses"] == {"AAAUSDT": "marketable"}
+
+
+def test_listener_returns_and_exit_proceeds_with_single_flight_scan(
+    conn: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _cache(tmp_path, [("SUIUSDT", 0.9, 10_000_000, "long", None)])
+    entered = threading.Event()
+    release = threading.Event()
+    listener_client = _Futures()
+    worker_client = _Futures()
+    listener_thread = threading.current_thread()
+    builds = []
+    calls = []
+    exits = []
+
+    def factory() -> _Futures:
+        builds.append(threading.current_thread())
+        return worker_client
+
+    def blocked(worker_conn: Any, *, futures: Any, now_ms: int) -> dict[str, Any]:
+        calls.append((worker_conn, futures, threading.current_thread()))
+        entered.set()
+        assert release.wait(5), "listener never returned to release the scan"
+        assert worker_conn.execute("SELECT 1").fetchone()[0] == 1
+        return {"status": "complete", "candidates": 0, "hits": [], "misses": {}}
+
+    def handle_exit(exit_conn: Any, data: str, *, read_futures: Any, **kw: Any) -> dict[str, Any]:
+        exits.append((exit_conn, data, read_futures))
+        return {"ok": True, "exit": True}
+
+    monkeypatch.setattr(quick_scan, "build_futures_client", factory)
+    monkeypatch.setattr(quick_scan, "run_scan", blocked)
+    monkeypatch.setattr("jarvise_assist.listen.handle_exec_callback", handle_exit)
+    sent = []
+    try:
+        assert _tap(conn, listener_client, sent) == {"ok": True, "step": "scanning"}
+        assert entered.wait(5)
+        assert not release.is_set()
+        assert sent == [("answer", None), ("กำลังสแกน…", {})]
+        assert len(calls) == 1
+        worker_conn, futures, worker_thread = calls[0]
+        assert worker_conn is not conn
+        assert futures is worker_client and futures is not listener_client
+        assert worker_thread is not listener_thread and worker_thread.daemon
+        assert builds == [worker_thread]
+
+        duplicate = []
+        assert _tap(conn, listener_client, duplicate) == {"ok": False, "reason": "running"}
+        assert duplicate == [("answer", "กำลังสแกนอยู่")]
+        assert len(calls) == 1 and builds == [worker_thread]
+
+        assert _tap(conn, listener_client, [], data="xx:fixture") == {"ok": True, "exit": True}
+        assert exits == [(conn, "xx:fixture", listener_client)]
+        assert not release.is_set() and quick_scan._scan_lock.locked()
+        # The production listener closes its database after a poll cycle.
+        conn.close()
+    finally:
+        release.set()
+        _wait_scan()
+    assert sent[-1][0] == "🔍 หาเหรียญ Quick · คัดกรอง 0 เหรียญ\nผ่าน 0 เหรียญ\nเหตุผลหลักที่ไม่ผ่าน/ไม่มีขนาด: —"
+
+
+def test_worker_failure_alerts_and_releases_single_flight(
+    conn: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _cache(tmp_path, [("SUIUSDT", 0.9, 10_000_000, "long", None)])
+
+    def fail(worker_conn: Any, **kw: Any) -> dict[str, Any]:
+        # The connection is genuinely read-only, even if an accidental write is attempted.
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            worker_conn.execute("CREATE TABLE forbidden_write (id INTEGER)")
+        raise RuntimeError("fixture scan failure")
+
+    monkeypatch.setattr(quick_scan, "run_scan", fail)
+    sent = []
+    assert _tap(conn, _Futures(), sent) == {"ok": True, "step": "scanning"}
+    _wait_scan()
+    assert sent[-1] == ("อ่านข้อมูล Quick ไม่ได้", {})
+    assert "quick scan unavailable (RuntimeError)" in caplog.text
+    assert not quick_scan._scan_lock.locked()
+
+    monkeypatch.setattr(
+        quick_scan,
+        "run_scan",
+        lambda *a, **kw: {"status": "complete", "candidates": 0, "hits": [], "misses": {}},
+    )
+    assert _tap(conn, _Futures(), sent) == {"ok": True, "step": "scanning"}
+    _wait_scan()
+    assert sent[-1][0].startswith("🔍 หาเหรียญ Quick")
+
+
+def test_thread_start_failure_releases_single_flight(conn: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_start(self: Any) -> None:
+        raise RuntimeError("fixture thread start failure")
+
+    monkeypatch.setattr(quick_scan.Thread, "start", fail_start)
+    sent = []
+    assert _tap(conn, _Futures(), sent) == {"ok": False, "reason": "unavailable"}
+    assert sent[-1] == ("อ่านข้อมูล Quick ไม่ได้", {})
+    assert not quick_scan._scan_lock.locked()
