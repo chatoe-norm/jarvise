@@ -17,8 +17,17 @@ import pytest
 
 import jarvise.context_snapshot as snapshot_mod
 import jarvise_context_mcp.queries as queries_mod
-from jarvise.context_snapshot import COLUMN_ALLOWLIST, HISTORY_ROWS, write_context_snapshot
+from jarvise.context_snapshot import (
+    COLUMN_ALLOWLIST,
+    HISTORY_ROWS,
+    LEDGER_TABLES,
+    PROJECTION_TABLES,
+    SCAN_TABLES,
+    write_context_snapshot,
+)
 from jarvise.jobs import JobHandler, run_context_snapshot
+from jarvise_assist.market_scan import _SCAN_SCHEMA
+from jarvise_assist.quick_scan import _SCHEMA as _QUICK_SCAN_SCHEMA
 from jarvise_context_mcp.queries import ContextTools
 from jarvise_context_mcp.snapshot_store import SnapshotStore
 from jarvise_ingest.db import open_db, record_membership, upsert_order_book
@@ -328,11 +337,14 @@ def test_real_ledger_columns_reach_market_safety(tmp_path: Path, monkeypatch: py
     conn = open_db(src)
     try:
         schema = _ledger_columns(conn)
-        for table, columns in COLUMN_ALLOWLIST.items():
+        for table in LEDGER_TABLES:
+            columns = COLUMN_ALLOWLIST[table]
             assert table in schema, table
             missing = sorted(column for column in columns if column not in schema[table])
             assert missing == [], (table, missing)
         for table, columns in _columns_read_by_queries().items():
+            if table not in LEDGER_TABLES:
+                continue
             assert table in schema, table
             missing = sorted(column for column in columns if column not in schema[table])
             assert missing == [], (table, missing)
@@ -444,6 +456,11 @@ _FORBIDDEN_COLUMN = re.compile(
     r"size|stop|order_id|orderid|thesis|qty|leverage|notional|pnl|liquidation",
     re.IGNORECASE,
 )
+_FORBIDDEN_DIAGNOSTIC = re.compile(
+    r"order_id|orderid|thesis|leverage|notional|pnl|liquidation",
+    re.IGNORECASE,
+)
+_DIAGNOSTIC_TABLES = frozenset((*SCAN_TABLES, *PROJECTION_TABLES))
 _SELECT_STAR = re.compile(r"\bSELECT\s+\*", re.IGNORECASE)
 
 
@@ -472,7 +489,8 @@ def test_snapshot_columns_are_a_subset_of_the_allowlist(tmp_path: Path) -> None:
             assert set(found) <= set(COLUMN_ALLOWLIST[table])
             assert found == list(COLUMN_ALLOWLIST[table])
         for column in found:
-            assert _FORBIDDEN_COLUMN.search(column) is None, (table, column)
+            pattern = _FORBIDDEN_DIAGNOSTIC if table in _DIAGNOSTIC_TABLES else _FORBIDDEN_COLUMN
+            assert pattern.search(column) is None, (table, column)
     copied.close()
     root = Path(__file__).resolve().parents[1]
     for rel in (
@@ -493,6 +511,15 @@ def test_snapshot_columns_are_a_subset_of_the_allowlist(tmp_path: Path) -> None:
             table,
             sorted(columns - set(COLUMN_ALLOWLIST[table])),
         )
+    scan_src = tmp_path / "assist-scan.db"
+    scan = sqlite3.connect(scan_src)
+    scan.executescript(_SCAN_SCHEMA + _QUICK_SCAN_SCHEMA)
+    scan_schema = _ledger_columns(scan)
+    scan.close()
+    for table in SCAN_TABLES:
+        assert table in scan_schema, table
+        missing = sorted(column for column in COLUMN_ALLOWLIST[table] if column not in scan_schema[table])
+        assert missing == [], (table, missing)
 
 
 def test_reader_opens_the_snapshot_without_the_lock_file(tmp_path: Path) -> None:

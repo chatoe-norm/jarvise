@@ -84,6 +84,9 @@ _ALLOWED_MCP_TOOLS = frozenset(
         "session_clock_info",
         "external_macro_snapshot",
         "recent_digests",
+        "scan_snapshot",
+        "quick_book",
+        "journal_summary",
     }
 )
 _MCP_URL = "http://jarvise-context-mcp:8095/mcp"

@@ -41,6 +41,7 @@ from jarvise_assist.trend_view import MARKET_TREND_STALE
 from jarvise_ingest.db import MARKET_TECHNICALS_SCHEMA, connect, load_latest_analysis, load_latest_candle
 from jarvise_ingest.providers.binance_klines import decode_closed_klines
 from jarvise_ingest.timeframes import INTERVAL_MS
+from jarvise_review.structure_gate import shadow_structure_gate
 
 logger = logging.getLogger(__name__)
 _scan_lock = Lock()
@@ -59,6 +60,8 @@ REFRESH_BUDGET_S = 20
 CACHE_MS = 5 * 60_000
 CARD_CAP = 5
 COHORT = "quick_scan_v1"
+SHADOW_VERSION = "quick_shadow_4h_v1"
+SHADOW_BARS = 80
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS quick_scan_run (
@@ -95,6 +98,24 @@ CREATE TABLE IF NOT EXISTS quick_scan_hit (
     risk_usdt TEXT,
     reason TEXT,
     PRIMARY KEY (run_id, symbol)
+);
+CREATE TABLE IF NOT EXISTS quick_scan_shadow (
+    run_id INTEGER NOT NULL REFERENCES quick_scan_run(run_id),
+    symbol TEXT NOT NULL,
+    version TEXT NOT NULL,
+    status TEXT NOT NULL,
+    adx_4h REAL,
+    di_gap REAL,
+    adx_pass INTEGER NOT NULL,
+    di_gap_pass INTEGER NOT NULL,
+    btc_filter TEXT NOT NULL,
+    btc_pass INTEGER NOT NULL,
+    reachable_r REAL,
+    pass_1r INTEGER NOT NULL,
+    pass_1_5r INTEGER NOT NULL,
+    would_drop INTEGER NOT NULL,
+    unavailable INTEGER NOT NULL,
+    PRIMARY KEY (run_id, symbol, version)
 );
 """
 
@@ -501,6 +522,81 @@ def _evaluate(
     return len(eligible), hits, misses
 
 
+def _closed_klines_batch(
+    connections: list[sqlite3.Connection | None],
+    symbols: list[str],
+    timeframe: str,
+    now_ms: int,
+    *,
+    limit: int = SHADOW_BARS,
+) -> dict[str, list[list[float]]]:
+    """Read closed candles from SQLite only. One query per connection and timeframe."""
+    step = INTERVAL_MS[timeframe]
+    found: dict[str, list[list[float]]] = {symbol: [] for symbol in symbols}
+    if not symbols:
+        return found
+    placeholders = ", ".join("?" for _ in symbols)
+    for conn in connections:
+        if conn is None:
+            continue
+        rows = conn.execute(
+            f"""
+            SELECT symbol, timestamp, open, high, low, close, volume
+            FROM market_technicals
+            WHERE timeframe=? AND timestamp + ? <= ? AND symbol IN ({placeholders})
+            ORDER BY symbol, timestamp
+            """,
+            (timeframe, step, now_ms, *symbols),
+        )
+        loaded: dict[str, list[list[float]]] = {symbol: [] for symbol in symbols}
+        for row in rows:
+            symbol = str(row[0])
+            if symbol not in loaded:
+                continue
+            loaded[symbol].append(
+                [
+                    float(row[1]),
+                    float(row[2]),
+                    float(row[3]),
+                    float(row[4]),
+                    float(row[5]),
+                    0.0 if row[6] is None else float(row[6]),
+                ]
+            )
+        for symbol in symbols:
+            if not found[symbol] and loaded[symbol]:
+                found[symbol] = loaded[symbol][-limit:]
+    return found
+
+
+def shadow_diagnostics(
+    main: sqlite3.Connection,
+    hits: list[dict[str, Any]],
+    now_ms: int,
+    *,
+    explore_conn: sqlite3.Connection | None = None,
+) -> list[dict[str, Any]]:
+    """4h structure-gate shadow rows. Does not change hits or Telegram cards."""
+    symbols = sorted({str(hit["symbol"]) for hit in hits} | {"BTCUSDT"})
+    bars_4h = _closed_klines_batch([main, explore_conn], symbols, "4h", now_ms)
+    bars_1h = _closed_klines_batch([main, explore_conn], symbols, "1h", now_ms)
+    btc_4h = bars_4h.get("BTCUSDT") or None
+    rows: list[dict[str, Any]] = []
+    for hit in hits:
+        symbol = str(hit["symbol"])
+        gate = shadow_structure_gate(
+            side=str(hit["side"]),
+            limit=float(hit["limit"]),
+            stop=float(hit["stop"]),
+            tp2=float(hit["tp2"]) if hit.get("tp2") not in {None, ""} else None,
+            symbol_4h=bars_4h.get(symbol) or [],
+            btc_4h=btc_4h if symbol != "BTCUSDT" else (bars_4h.get(symbol) or None),
+            symbol_1h=bars_1h.get(symbol) or None,
+        )
+        rows.append({"symbol": symbol, "version": SHADOW_VERSION, **gate})
+    return rows
+
+
 def _cached(cache: sqlite3.Connection, now_ms: int) -> dict[str, Any] | None:
     row = cache.execute(
         "SELECT * FROM quick_scan_run WHERE status='complete' AND finished_ms>? "
@@ -553,6 +649,11 @@ def run_scan(conn: Any, *, futures: Any, now_ms: int, get: Get = _public_get) ->
             )
             count, hits, misses = _evaluate(main, cache, snapshot, futures, now_ms, get, explore)
             finished = now_ms + int((time.monotonic() - started) * 1000)
+            try:
+                shadow_rows = shadow_diagnostics(main, hits, now_ms, explore_conn=explore)
+            except Exception as exc:  # noqa: BLE001 — shadow must not fail the v1 cohort
+                logger.warning("quick scan shadow failed (%s)", type(exc).__name__)
+                shadow_rows = []
             cache.executemany(
                 """INSERT INTO quick_scan_hit (
                     run_id,cohort,symbol,source_4h_ms,side,confidence,bar_open_ms,close,ema20,atr14,rsi14,
@@ -562,6 +663,34 @@ def run_scan(conn: Any, *, futures: Any, now_ms: int, get: Get = _public_get) ->
                     :limit,:stop,:tp1,:tp2,:qty,:leverage,:risk_usdt,:reason)""",
                 [{**hit, "run_id": run_id, "cohort": COHORT} for hit in hits],
             )
+            if shadow_rows:
+                cache.executemany(
+                    """INSERT INTO quick_scan_shadow (
+                        run_id,symbol,version,status,adx_4h,di_gap,adx_pass,di_gap_pass,btc_filter,btc_pass,
+                        reachable_r,pass_1r,pass_1_5r,would_drop,unavailable)
+                        VALUES (:run_id,:symbol,:version,:status,:adx_4h,:di_gap,:adx_pass,:di_gap_pass,
+                        :btc_filter,:btc_pass,:reachable_r,:pass_1r,:pass_1_5r,:would_drop,:unavailable)""",
+                    [
+                        {
+                            "run_id": run_id,
+                            "symbol": row["symbol"],
+                            "version": row["version"],
+                            "status": row["status"],
+                            "adx_4h": row["adx_4h"],
+                            "di_gap": row["di_gap"],
+                            "adx_pass": int(bool(row["adx_pass"])),
+                            "di_gap_pass": int(bool(row["di_gap_pass"])),
+                            "btc_filter": row["btc_filter"],
+                            "btc_pass": int(bool(row["btc_pass"])),
+                            "reachable_r": row["reachable_r"],
+                            "pass_1r": int(bool(row["pass_1r"])),
+                            "pass_1_5r": int(bool(row["pass_1_5r"])),
+                            "would_drop": int(bool(row["would_drop"])),
+                            "unavailable": int(bool(row["unavailable"])),
+                        }
+                        for row in shadow_rows
+                    ],
+                )
             cache.execute(
                 "UPDATE quick_scan_run SET finished_ms=?,status='complete',candidates=?,misses_json=? WHERE run_id=?",
                 (finished, count, json.dumps(misses), run_id),

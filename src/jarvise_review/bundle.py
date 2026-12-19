@@ -17,10 +17,9 @@ from jarvise_review.settings_view import (
     review_symbols,
     review_text,
 )
+from jarvise_review.structure_gate import H1_MS, H4_MS, swings, wilder_adx, wilder_atr
 from jarvise_trader.settings import TraderSettings
 
-H4_MS = 4 * 3600 * 1000
-H1_MS = 3600 * 1000
 _STOP_EPS = 1e-12
 _NUMBER_KEYS = ("adx", "adx_delta3", "di_gap", "range_pos", "r", "btc")
 
@@ -28,81 +27,6 @@ _NUMBER_KEYS = ("adx", "adx_delta3", "di_gap", "range_pos", "r", "btc")
 def close_is_stale(as_of_ms: float, close_time_ms: float, bar_ms: int, max_stale_bars: int) -> bool:
     """True when the close is at least ``max_stale_bars`` periods before ``as_of``."""
     return as_of_ms - close_time_ms >= max_stale_bars * bar_ms
-
-
-def wilder_atr(rows: Sequence[Sequence[float]], n: int = 14) -> float | None:
-    if len(rows) < n + 1:
-        return None
-    tr: list[float] = []
-    for i in range(1, len(rows)):
-        high, low, prev_close = rows[i][2], rows[i][3], rows[i - 1][4]
-        tr.append(max(high - low, abs(high - prev_close), abs(low - prev_close)))
-    atr = sum(tr[:n]) / n
-    for value in tr[n:]:
-        atr = (atr * (n - 1) + value) / n
-    return atr
-
-
-def wilder_adx(
-    rows: Sequence[Sequence[float]], n: int = 14
-) -> tuple[list[float | None], list[float | None], list[float | None]]:
-    """Wilder ADX / +DI / -DI. Index-aligned to ``rows``. None until defined."""
-    length = len(rows)
-    adx: list[float | None] = [None] * length
-    pdi: list[float | None] = [None] * length
-    mdi: list[float | None] = [None] * length
-    if length < 2 * n + 1:
-        return adx, pdi, mdi
-    tr = [0.0] * length
-    pdm = [0.0] * length
-    mdm = [0.0] * length
-    for i in range(1, length):
-        high, low, prev_close = rows[i][2], rows[i][3], rows[i - 1][4]
-        up = high - rows[i - 1][2]
-        down = rows[i - 1][3] - low
-        tr[i] = max(high - low, abs(high - prev_close), abs(low - prev_close))
-        pdm[i] = up if (up > down and up > 0) else 0.0
-        mdm[i] = down if (down > up and down > 0) else 0.0
-    s_tr = sum(tr[1 : n + 1])
-    s_p = sum(pdm[1 : n + 1])
-    s_m = sum(mdm[1 : n + 1])
-    dx: list[float | None] = [None] * length
-
-    def put(i: int) -> None:
-        pdi[i] = 100 * s_p / s_tr if s_tr else 0.0
-        mdi[i] = 100 * s_m / s_tr if s_tr else 0.0
-        total = (pdi[i] or 0.0) + (mdi[i] or 0.0)
-        dx[i] = 100 * abs((pdi[i] or 0.0) - (mdi[i] or 0.0)) / total if total else 0.0
-
-    put(n)
-    for i in range(n + 1, length):
-        s_tr = s_tr - s_tr / n + tr[i]
-        s_p = s_p - s_p / n + pdm[i]
-        s_m = s_m - s_m / n + mdm[i]
-        put(i)
-    defined = [value for value in dx[n : 2 * n] if value is not None]
-    a = sum(defined) / n
-    adx[2 * n - 1] = a
-    for i in range(2 * n, length):
-        a = (a * (n - 1) + (dx[i] or 0.0)) / n
-        adx[i] = a
-    return adx, pdi, mdi
-
-
-def swings(
-    rows: Sequence[Sequence[float]], k: int = 2
-) -> tuple[list[tuple[int, float]], list[tuple[int, float]]]:
-    """Confirmed fractal pivots. Bar i is confirmed only through ``len - k``."""
-    highs: list[tuple[int, float]] = []
-    lows: list[tuple[int, float]] = []
-    for i in range(k, len(rows) - k):
-        high = rows[i][2]
-        low = rows[i][3]
-        if all(high > rows[i - j][2] and high > rows[i + j][2] for j in range(1, k + 1)):
-            highs.append((i, high))
-        if all(low < rows[i - j][3] and low < rows[i + j][3] for j in range(1, k + 1)):
-            lows.append((i, low))
-    return highs, lows
 
 
 def _r6(value: float | None) -> float | None:
@@ -230,19 +154,59 @@ def _missing_inputs(card: Mapping[str, Any], params: Mapping[str, Any]) -> list[
     return missing
 
 
+_MAIN_RULES = {
+    "trend_tf": "4h",
+    "move_sl_to_be_at_r": 0.5,
+    "partial_closes": False,
+}
+_QUICK_RULES = {
+    "entry": "15m_pullback_limit",
+    "tp1_r": 1.0,
+    "tp1_close_pct": 50,
+    "tp2_r": 2.0,
+}
+
+
+def _mode_of(card: Mapping[str, Any], mode: str | None) -> str:
+    raw = mode if mode is not None else card.get("mode")
+    if raw in {"main", "quick"}:
+        return str(raw)
+    return "main"
+
+
+def _attach_review_context(
+    bundle: dict[str, Any],
+    card: Mapping[str, Any],
+    *,
+    mode: str,
+) -> dict[str, Any]:
+    """Add mode, rules, and caller-supplied diagnostics without dropping old keys."""
+    bundle["mode"] = mode
+    bundle["rules"] = dict(_QUICK_RULES if mode == "quick" else _MAIN_RULES)
+    gate = card.get("gate_check")
+    bundle["gate_check"] = dict(gate) if isinstance(gate, Mapping) else bundle.get("checks") or {}
+    quick = card.get("quick_snapshot")
+    bundle["quick_snapshot"] = dict(quick) if isinstance(quick, Mapping) else {"status": "unavailable"}
+    journal = card.get("journal")
+    bundle["journal"] = list(journal) if isinstance(journal, list) else []
+    return bundle
+
+
 def build_review_bundle(
     card: Mapping[str, Any],
     settings: TraderSettings | None = None,
     *,
     disable: Sequence[str] = (),
+    mode: str | None = None,
 ) -> dict[str, Any]:
     """Deterministic bundle for one card. Missing input is ``cannot_assess``."""
+    resolved = _mode_of(card, mode)
     params = gate_params(settings)
     if params["range_source"] != "swing_4h":
-        return _cannot(card, ["range_source"])
+        return _attach_review_context(_cannot(card, ["range_source"]), card, mode=resolved)
     missing = _missing_inputs(card, params)
     if missing:
-        return _cannot(card, missing)
+        return _attach_review_context(_cannot(card, missing), card, mode=resolved)
     klines = card["klines"]
     assert isinstance(klines, Mapping)
     symbol = str(card["symbol"])
@@ -259,10 +223,10 @@ def build_review_bundle(
     adx_last = adx[-1]
     adx_prev = adx[-1 - rising_bars]
     if adx_last is None or adx_prev is None:
-        return _cannot(card, ["not enough 4h bars for ADX"])
+        return _attach_review_context(_cannot(card, ["not enough 4h bars for ADX"]), card, mode=resolved)
     atr_1h = wilder_atr(symbol_1h, int(params["atr_period"]))
     if atr_1h is None:
-        return _cannot(card, ["atr_1h"])
+        return _attach_review_context(_cannot(card, ["atr_1h"]), card, mode=resolved)
     entry = float(card["entry"])
     stop = float(card["stop"])
     target = float(card["tp"])
@@ -332,7 +296,7 @@ def build_review_bundle(
     if symbol != "BTCUSDT":
         atr_btc = wilder_atr(btc_1h, int(params["atr_period"]))
         if atr_btc is None:
-            return _cannot(card, ["btc atr_1h"])
+            return _attach_review_context(_cannot(card, ["btc atr_1h"]), card, mode=resolved)
         btc_highs, btc_lows = swings(btc_4h, swing_k)
         blast = btc_1h[-1][4]
         zone = float(params["btc_check_atr"]) * atr_btc
@@ -469,11 +433,12 @@ def build_review_bundle(
         },
         f">= {params['stop_buffer_atr']}*ATR1h beyond swing extreme",
     )
+    min_r = float(params["min_r_quick"] if resolved == "quick" else params["min_r_main"])
     add(
         "reachable_r",
-        reach_r is not None and reach_r >= float(params["min_r_main"]),
+        reach_r is not None and reach_r >= min_r,
         _r6(reach_r),
-        f">= {params['min_r_main']}",
+        f">= {min_r}",
     )
     add(
         "btc_check",
@@ -525,20 +490,24 @@ def build_review_bundle(
     }
     verdict = "reject" if failing else "pass"
     numbers = _numbers(_r6(adx_now), _r6(delta3), _r6(gap), range_shown, _r6(reach_r), btc_number)
-    return {
-        "symbol": symbol,
-        "side": side,
-        "entry": entry,
-        "stop": stop,
-        "target": target,
-        "verdict": verdict,
-        "reasons": list(failing),
-        "numbers": numbers,
-        "failing": failing,
-        "missing": [],
-        "checks": checks,
-        "computed": computed,
-    }
+    return _attach_review_context(
+        {
+            "symbol": symbol,
+            "side": side,
+            "entry": entry,
+            "stop": stop,
+            "target": target,
+            "verdict": verdict,
+            "reasons": list(failing),
+            "numbers": numbers,
+            "failing": failing,
+            "missing": [],
+            "checks": checks,
+            "computed": computed,
+        },
+        card,
+        mode=resolved,
+    )
 
 
 def number_keys() -> tuple[str, ...]:

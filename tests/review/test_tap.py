@@ -187,6 +187,7 @@ def test_review_intent_builds_card_from_frozen_levels_at_tap_time(
         settings,
         now_ms=now,
         as_of_ms=now,
+        mode="main",
     )
     assert conn.total_changes == changes
 
