@@ -145,6 +145,18 @@ def alert_text(kind: str, symbol: str, qty: str | None = None) -> str:
         "close_pending": f"Quick {name} ส่งคำสั่งปิดแล้ว ยังไม่ยืนยันว่าปิดครบ",
         "replace_exhausted_closed": f"Quick {name} ปิดส่วนของบอทแล้ว ยืนยันจากกระดาน",
         "stale_request": f"Quick {name} คำสั่งปล่อยไม้เก่าแล้ว สถานะเปลี่ยน ไม่ได้ทำ กดจากการ์ดใหม่",
+        # PR-5a take-profit ladder. No button text and no retry wording.
+        "tp_unknown": f"Quick {name} คำสั่ง TP ยังไม่ทราบผล บอทไม่ส่งซ้ำ stop ยังอยู่",
+        "tp2_invalid": f"Quick {name} ค่า TP2 ใช้ไม่ได้ (ต้องเป็น 0 หรือมากกว่า TP1) บอทไม่วาง TP2 ไม้นี้",
+        "ladder_resized": f"Quick {name} ปรับ TP/stop ตามจำนวนที่เหลือของบอทแล้ว",
+        "stop_oversize": (
+            f"Quick {name} stop ของบอทใหญ่กว่าส่วนของบอท และมีของพี่ปนอยู่ — "
+            "บอทยังไม่ย่อ stop ให้ (stop เดิมยังครอบส่วนของบอท) ถ้า stop ทำงานจะปิดของพี่ด้วย"
+        ),
+        "stop_swap_blocked": (
+            f"Quick {name} ย่อ stop ไม่ได้ ไม่ได้ส่ง stop ใหม่หรือ stop ใหม่ถูกปฏิเสธ — stop เดิมยังอยู่ ไม่ได้ยกเลิก"
+        ),
+        "stop_swap_unproven": (f"Quick {name} ส่ง stop ใหม่แล้วแต่ยังยืนยันบนกระดานไม่ได้ — stop เดิมยังอยู่ บอทไม่ส่งซ้ำ"),
     }
     return lines.get(kind, f"Quick {name} แจ้งเตือน")
 

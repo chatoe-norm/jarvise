@@ -28,7 +28,7 @@ from jarvise_assist.quick_live.errors import (
     TERMINAL_REJECT,
     UNKNOWN,
 )
-from jarvise_assist.quick_live.fence import OutcomeView
+from jarvise_assist.quick_live.fence import OutcomeView, swap_pairs_problem
 from jarvise_assist.quick_live.guard_core import GuardCoreSettings, GuardSnapshot
 from jarvise_assist.quick_live.protect_core import ProtectCtx, load_protect_settings
 from jarvise_assist.quick_live.protect_gate import ROUTE_EXCHANGE, ROUTE_PAPER, WriteRoute
@@ -372,6 +372,20 @@ class World:
     ) -> dict[str, Any]:
         if dispatch is None:
             raise UnfencedWrite(name)
+        swap = getattr(dispatch, "swap", None)
+        if swap is not None:
+            # The adapter's payload boundary, on the parameters it would sign.
+            pairs = [
+                ("side", str(info.get("side", "")).upper()),
+                ("type", str(info.get("order_type", ""))),
+                ("quantity", str(info.get("qty", ""))),
+                ("triggerPrice", str(info.get("trigger", ""))),
+                ("reduceOnly", "true"),
+                ("workingType", "MARK_PRICE"),
+            ]
+            problem = "method" if name != "place_algo_stop" else swap_pairs_problem(swap, pairs)
+            if problem is not None:
+                raise QuickTransportError(f"swap_{problem}", sent=False, category=NOT_SENT)
         outcome = self.script.pop(0) if self.script else "accept"
 
         def sender(_signed: bytes) -> OutcomeView:
@@ -409,6 +423,7 @@ class World:
             wall_ms=self.clock.wall_ms,
             mono_ms=self.clock.mono_ms,
             close=dispatch.close,
+            swap=swap,
         )
         if not result.sent:
             raise QuickTransportError(result.reason, sent=False, category=NOT_SENT)

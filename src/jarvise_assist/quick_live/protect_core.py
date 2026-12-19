@@ -34,7 +34,7 @@ from jarvise_assist.quick_live.client import (
     SignedWriteRefused,
     UnfencedWrite,
 )
-from jarvise_assist.quick_live.fence import CloseDupInputs, OutcomeView
+from jarvise_assist.quick_live.fence import CloseDupInputs, OutcomeView, StopSwapProof
 from jarvise_assist.quick_live.guard_core import (
     GuardCoreSettings,
     GuardSnapshot,
@@ -120,6 +120,10 @@ class ProtectSettings:
     parallel: int
     alert_repeat_min: int
     lease_renew_s: int
+    # ``quick_tp_retry`` (§5.1): a TP the venue rejected may get a new attempt,
+    # at most ``max_replace`` rejections per leg. Owner cancels and unknown
+    # outcomes are never retried.
+    tp_retry: bool = True
 
     def backoff_before(self, attempt: int) -> Decimal:
         """Seconds to wait before close attempt ``attempt`` (1-based). Attempt 1 waits none.
@@ -177,8 +181,16 @@ def load_protect_settings(conn: sqlite3.Connection | None = None) -> ProtectSett
         if type(parsed_late) is not str:
             raise ValueError(late_key)
         late = parsed_late
+    retry_key = "quick_tp_retry"
+    retry = inert_text(retry_key)
+    if retry_key in stored:
+        parsed_retry = parse_stored_inert(retry_key, stored[retry_key])
+        if type(parsed_retry) is not str:
+            raise ValueError(retry_key)
+        retry = parsed_retry
     values = {name: number(key) for name, key in _INT_KEYS.items()}
     return ProtectSettings(
+        tp_retry=retry == "on",
         late_fill_action=late,
         close_backoff=_backoff_list(stored),
         **values,
@@ -295,6 +307,9 @@ class Checkpoint:
     entry: Decimal | None = None
     stops: tuple[StopView, ...] = ()
     working: tuple[WorkingView, ...] = ()
+    # The algo-order rows this checkpoint read and ingested (PR-5a). Take profits
+    # are not stops or working orders, so the ladder reads them from here.
+    algos: tuple[dict[str, Any], ...] = ()
 
 
 def _incomplete(reason: str, now_ms: int) -> Checkpoint:
@@ -622,6 +637,7 @@ def take_checkpoint(ctx: ProtectCtx) -> Checkpoint:
         entry=entry,
         stops=tuple(stops),
         working=tuple(working),
+        algos=tuple(dict(row) for row in algos if isinstance(row, dict)),
     )
 
 
@@ -730,6 +746,7 @@ def send_write(
     op: Callable[[Any, DispatchContext | None], dict[str, Any]],
     target_client_id: str | None = None,
     close_inputs: CloseDupInputs | None = None,
+    swap: StopSwapProof | None = None,
 ) -> WriteResult:
     """The only venue write in PR-4b.
 
@@ -782,7 +799,7 @@ def send_write(
         expected_trade_fp=None if ident is None else str(ident["trade_key_fp"]),
         expected_read_fp=None if ident is None else str(ident["read_key_fp"]),
     )
-    dispatch = DispatchContext(spec=spec, allow=allow, close=close_inputs)
+    dispatch = DispatchContext(spec=spec, allow=allow, close=close_inputs, swap=swap)
     began_ms = ctx.mono_ms()
     try:
         body = op(ctx.writer, dispatch)

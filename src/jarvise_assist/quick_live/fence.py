@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 
 from jarvise_assist.quick_live.settings_inert import (
     inert_by_name,
@@ -288,6 +289,121 @@ def decide_leg_send(
     if leg == "close":
         return _close_dup(close, extras, close_dup_max)
     return SendDecision(False, "no_duplicate")
+
+
+@dataclass(frozen=True)
+class StopSwapProof:
+    """One §3.6 protective stop swap: a new verified STOP_MARKET first, then cancel the old.
+
+    This is not a duplicate or a retry of an unresolved attempt. The prior stop
+    is one named attempt of ours that is accepted and resting, seen on the book
+    by a fresh complete checkpoint. The new stop is reduce-only ``STOP_MARKET``
+    at the same or a tighter trigger, sized at most the fresh bot residual. The
+    proof is checked three times: here (pure), against the stored attempt rows
+    and ledger watermark inside the record-attempt transaction, and against the
+    request parameters at the payload boundary. A stop is never swapped on a
+    guess: any check that fails sends nothing.
+    """
+
+    prior_attempt_id: str
+    prior_client_id: str
+    position_side: str
+    prior_qty: Decimal
+    prior_trigger: Decimal
+    qty: Decimal
+    trigger: Decimal
+    bot_qty: Decimal
+    exchange_qty: Decimal
+    generation: int
+    trade_version: int | None
+    checkpoint_complete: bool
+
+
+SWAP_ORDER_TYPE = "STOP_MARKET"
+
+
+def stop_swap_problem(proof: StopSwapProof) -> str | None:
+    """Why the proof itself is not a safe swap, or None. Pure."""
+    if not proof.checkpoint_complete:
+        return "checkpoint"
+    if proof.position_side not in {"long", "short"}:
+        return "side"
+    if proof.prior_attempt_id == "" or proof.prior_client_id == "":
+        return "prior"
+    if proof.qty <= 0 or proof.bot_qty <= 0 or proof.prior_qty <= 0:
+        return "qty"
+    if proof.bot_qty > proof.exchange_qty:
+        return "over_position"
+    if proof.qty > proof.bot_qty:
+        return "over_bot"
+    if proof.qty > proof.prior_qty:
+        return "grows"
+    if proof.position_side == "long":
+        tighter = proof.trigger >= proof.prior_trigger
+    else:
+        tighter = proof.trigger <= proof.prior_trigger
+    if not tighter:
+        return "looser"
+    if proof.qty == proof.prior_qty and proof.trigger == proof.prior_trigger:
+        return "no_change"
+    return None
+
+
+def decide_stop_swap(states: Sequence[str], *, leg: str, proof: StopSwapProof | None) -> SendDecision:
+    """Whether the one extra protective stop of a swap may be recorded.
+
+    ``states`` are every ``sl`` attempt on the symbol. Allowed only when the
+    proof holds, nothing is RECORDED, SENT or UNKNOWN_HELD, and exactly one stop
+    is accepted-not-terminal (the prior). So at most two of our stops can rest
+    at once, and a third overlapping stop is refused.
+    """
+    if proof is None:
+        return SendDecision(False, "swap_inputs")
+    if leg != "sl":
+        return SendDecision(False, "swap_leg")
+    problem = stop_swap_problem(proof)
+    if problem is not None:
+        return SendDecision(False, f"swap_{problem}")
+    if any(state in _IN_FLIGHT or state == "UNKNOWN_HELD" for state in states):
+        return SendDecision(False, "swap_unresolved")
+    if sum(1 for state in states if state == "ACCEPTED_NOT_TERMINAL") != 1:
+        return SendDecision(False, "swap_accepted_count")
+    return SendDecision(True, "stop_swap")
+
+
+def swap_pairs_problem(proof: StopSwapProof, pairs: Sequence[tuple[str, str]]) -> str | None:
+    """Check the request parameters of a swap stop against its proof. None when they match.
+
+    Needs ``STOP_MARKET``, the closing side, ``reduceOnly=true``,
+    ``workingType=MARK_PRICE``, no ``closePosition``, and exactly the proven
+    quantity and trigger.
+    """
+    found: dict[str, str] = {}
+    for key, value in pairs:
+        if key in found:
+            return "duplicate_param"
+        found[key] = value
+    if "closePosition" in found:
+        return "close_position"
+    closing = "SELL" if proof.position_side == "long" else "BUY"
+    if found.get("type") != SWAP_ORDER_TYPE:
+        return "type"
+    if found.get("side") != closing:
+        return "side"
+    if found.get("reduceOnly") != "true":
+        return "reduce_only"
+    if found.get("workingType") != "MARK_PRICE":
+        return "working_type"
+    try:
+        qty = Decimal(found.get("quantity", ""))
+        trigger = Decimal(found.get("triggerPrice", ""))
+    except (ArithmeticError, ValueError):
+        return "number"
+    if qty != proof.qty:
+        return "qty"
+    if trigger != proof.trigger:
+        return "trigger"
+    return None
 
 
 def _decide_entry_family(states: Sequence[str]) -> SendDecision:

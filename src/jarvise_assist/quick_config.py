@@ -820,6 +820,9 @@ def set_quick_config(
         conn.execute("BEGIN IMMEDIATE")
         started = True
     try:
+        if key == "quick_tp1_r":
+            # Validate under the write lock so a concurrent TP2 override cannot race TP1.
+            _check_tp1_against_tp2(conn, Decimal(str(value)))
         if key == "quick_risk_pct":
             _ensure_settings_row_for_write(conn)
             conn.execute(
@@ -859,6 +862,39 @@ def set_quick_config(
             conn.rollback()
         raise
     return old, value
+
+
+# PR-5a. Registry default of the inert TP2 distance. This module may not import
+# the live package (pinned), so the default is repeated here and a test pins it
+# to the registry. The TP2 side of the rule lives in the live package (tp_rules).
+TP2_DEFAULT_R = Decimal("2")
+
+
+def _check_tp1_against_tp2(conn: Any, tp1: Decimal) -> None:
+    """Refuse a TP1 distance that is not below the stored TP2 (when TP2 is on).
+
+    Reads the stored ``quick_tp2_r`` row directly. An unreadable stored value
+    refuses the TP1 write (fail closed); a missing settings table means the
+    registry default.
+    """
+    import sqlite3
+    from decimal import InvalidOperation
+
+    try:
+        row = conn.execute("SELECT value FROM assist_quick_inert_setting WHERE key='quick_tp2_r'").fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table: assist_quick_inert_setting" not in str(exc):
+            raise
+        row = None
+    raw = None if row is None else row[0]
+    try:
+        tp2 = TP2_DEFAULT_R if raw is None else Decimal(str(raw).strip())
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError("❌ ค่า TP2 ที่เก็บไว้อ่านไม่ได้ — แก้ TP2 ก่อน") from exc
+    if not tp2.is_finite():
+        raise ValueError("❌ ค่า TP2 ที่เก็บไว้อ่านไม่ได้ — แก้ TP2 ก่อน")
+    if tp2 != 0 and tp2 <= tp1:
+        raise ValueError(f"❌ TP1 {_fmt_num(tp1)}R ต้องต่ำกว่า TP2 {_fmt_num(tp2)}R — แก้ TP2 ก่อน")
 
 
 def reset_quick_config(

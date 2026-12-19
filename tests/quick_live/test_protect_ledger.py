@@ -85,14 +85,15 @@ def _setup(
     own_entry: bool = True,
     release_entry_lease: bool = True,
     generation: int | None = None,
+    entry_qty: str = "1",
 ) -> tuple[Any, str, ExchangeBook]:
     conn, fp = _account(tmp_path, name)
-    assert _admit(conn, ExchangeBook(), fp, proposal=_deal(cap="1")).ok
+    assert _admit(conn, ExchangeBook(), fp, proposal=_deal(cap="1", qty=entry_qty)).ok
     if own_entry:
         _own(conn, fp, "55", client_id="cid-entry")
     exchange = ExchangeBook()
-    _trade(exchange, 9, "1")
-    position = Decimal("1")
+    _trade(exchange, 9, entry_qty)
+    position = Decimal(entry_qty)
     if owner_trade is not None:
         _trade(exchange, 10, owner_trade, order_id="999")
         position += Decimal(owner_trade)

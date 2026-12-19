@@ -92,8 +92,11 @@ def _clearable(tmp_path: Path, name: str, *, flat: bool):
         _trade(book, 15, "-1", order_id="999")
         book.set_position("0")
     else:
-        _trade(book, 15, "-0.5", order_id="999")
-        book.set_position("0.5")
+        # An owner sale through zero is a generation boundary. The ordered
+        # allocation cannot place it, so it stays an ownership hit while the
+        # book is not flat. (A plain partial sale is allocated, see PR-5a.)
+        _trade(book, 15, "-1.5", order_id="999")
+        book.set_position("-0.5")
     assert _ingest(conn, fp, book).ok
     conn.close()
     return tmp_path / name, book

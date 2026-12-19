@@ -1791,15 +1791,19 @@ def test_p2_quick_open_qty_matches_main_subtraction(tmp_path: Path) -> None:
 
 
 def test_p2_external_reduction_quarantines_the_symbol(tmp_path: Path) -> None:
-    """P2. An external reduce is not Quick qty, and it quarantines the symbol."""
+    """P2. An external reduce that cannot be allocated is not Quick qty and quarantines the symbol.
+
+    A reduce through zero is a generation boundary. (A plain partial reduce is
+    allocated owner-first, PR-5a, and does not quarantine.)
+    """
     conn, fp = _account(tmp_path, "p2-external.db")
     try:
         assert _admit(conn, ExchangeBook(), fp, proposal=_deal(qty="1", risk="1", cap="100")).ok
         _own(conn, fp, "55", client_id="cid-entry")
         book = ExchangeBook()
         _trade(book, 11, "1", order_id="55")
-        _trade(book, 12, "-0.5", order_id="999")
-        book.set_position("0.5")
+        _trade(book, 12, "-1.5", order_id="999")
+        book.set_position("-0.5")
         book.risk_by_symbol["BTCUSDT"] = "9"
         assert _ingest(conn, fp, book).ok
         assert _fill_intent(conn, 12)["intent_id"] is None

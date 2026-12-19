@@ -50,8 +50,17 @@ TASK_SETTLE = "settle"
 TASK_OWNER = "owner"
 TASK_EVIDENCE = "evidence"
 TASK_PAPER = "paper"
+TASK_LADDER = "ladder"
 
-_PRIORITY = {TASK_RESTORE: 0, TASK_CLOSE: 0, TASK_SETTLE: 1, TASK_EVIDENCE: 1, TASK_OWNER: 2, TASK_PAPER: 3}
+_PRIORITY = {
+    TASK_RESTORE: 0,
+    TASK_CLOSE: 0,
+    TASK_SETTLE: 1,
+    TASK_EVIDENCE: 1,
+    TASK_OWNER: 2,
+    TASK_LADDER: 3,
+    TASK_PAPER: 3,
+}
 _SETTLE_STATES = frozenset({"EXITING", "SETTLING", "SETTLE_PENDING"})
 _EVIDENCE_STATES = frozenset({"OPEN", "PROTECTED"})
 # What asks for the evidence task. ``side_mismatch`` is the hook-only claim the
@@ -140,6 +149,13 @@ def choose_task(
     # that is uncovered or closing, and a pending one resumes here each pass.
     if wanted == "release":
         return Task(TASK_OWNER, venue, account_fp, symbol, intent_id, immediate=True)
+    # PR-5a: the take-profit ladder comes last, only on a covered OPEN/PROTECTED
+    # intent, and only when the ledger or our attempts moved since its last look
+    # (a database check; it starts no read of its own).
+    from jarvise_assist.quick_live.protect_ladder import ladder_due
+
+    if ladder_due(conn, venue, account_fp, symbol, intent_id, state, list(actions)):
+        return Task(TASK_LADDER, venue, account_fp, symbol, intent_id, immediate=True)
     return None
 
 
@@ -160,6 +176,10 @@ def run_task(ctx: ProtectCtx, kind: str) -> str:
             return run_settle(ctx).status
         if kind == TASK_OWNER:
             return run_owner_request(ctx).status
+        if kind == TASK_LADDER:
+            from jarvise_assist.quick_live.protect_ladder import run_ladder
+
+            return run_ladder(ctx).status
         if kind == TASK_PAPER:
             from jarvise_assist.quick_live.protect_paper import run_dryrun_checkpoint
 
@@ -539,6 +559,7 @@ def default_writer_factory(venue: str, conn: sqlite3.Connection, account_fp: str
 __all__ = [
     "ROUTE_PAPER",
     "TASK_EVIDENCE",
+    "TASK_LADDER",
     "TASK_OWNER",
     "TASK_PAPER",
     "OwnedWriter",

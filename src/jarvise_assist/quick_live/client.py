@@ -16,7 +16,13 @@ from urllib.parse import urlencode
 
 from jarvise_assist.futures import FuturesPosition, SymbolFilters
 from jarvise_assist.quick_live.errors import BANNED, NOT_SENT, RATE_COOLDOWN, UNKNOWN, reason_th
-from jarvise_assist.quick_live.fence import PROTECT_STALE_LEGS, CloseDupInputs, OutcomeView
+from jarvise_assist.quick_live.fence import (
+    PROTECT_STALE_LEGS,
+    CloseDupInputs,
+    OutcomeView,
+    StopSwapProof,
+    swap_pairs_problem,
+)
 from jarvise_assist.quick_live.repo import (
     CLIENT_ID_MAX,
     AttemptSpec,
@@ -195,6 +201,9 @@ class DispatchContext:
     # Fresh-read inputs for the bounded duplicate close (spec §3.2 item 6). None
     # for every other write, so a duplicate close with no inputs is refused.
     close: CloseDupInputs | None = None
+    # The §3.6 protective stop swap proof. None for every other write; a swap is
+    # only a STOP_MARKET placement whose parameters match the proof exactly.
+    swap: StopSwapProof | None = None
 
 
 class UnfencedWrite(Exception):
@@ -467,6 +476,13 @@ class BinanceAdapter:
             raise QuickTransportError(
                 "client_id", sent=False, reason_th=reason_th(NOT_SENT), category=NOT_SENT
             )
+        if dispatch.swap is not None:
+            # Payload boundary of the stop swap: only the proven stop may be signed.
+            problem = "method" if name != "place_algo_stop" else swap_pairs_problem(dispatch.swap, pairs)
+            if problem is not None:
+                raise QuickTransportError(
+                    f"swap_{problem}", sent=False, reason_th=reason_th(NOT_SENT), category=NOT_SENT
+                )
         estimate = self._before_send(method, path, pairs, dispatch)
         signed_ts = self._transport.timestamp_ms(estimate)
         recv_window = self._transport.settings.write_recv_window_ms
@@ -518,6 +534,7 @@ class BinanceAdapter:
             mono_ms=self._transport.mono_ms,
             close=dispatch.close,
             on_persisted=dispatch._after_persist,
+            swap=dispatch.swap,
         )
         delivery = box.get("delivery")
         if delivery is not None and not delivery.handed_off:

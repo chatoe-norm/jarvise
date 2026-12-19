@@ -1388,6 +1388,44 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
         choices=("close", "protect"),
         help="A bot fill found after an exit: close it reduce-only, or put a stop on it.",
     ),
+    # PR-5a TP ladder. Appended after the protective block. The ladder writes only
+    # through the PR-4b route (JARVISE_QUICK_GUARD=on plus the mode gates), so this
+    # key turns nothing on by itself.
+    InertSetting(
+        key="quick_tp2_r",
+        alias="qtp2r",
+        default="2",
+        kind="decimal",
+        decimal_min="0",
+        decimal_max="10",
+        help=(
+            "TP2 distance in R for the remainder. 0 turns TP2 off, otherwise 0.5 to 10, "
+            "and above quick_tp1_r. Checked on writes of both keys."
+        ),
+    ),
+    # PR-5 (spec §5.1, §3.5.3). Read only by the guard's ladder and the Quick ledger.
+    InertSetting(
+        key="quick_tp_retry",
+        alias="qtpret",
+        default="on",
+        kind="enum",
+        choices=("on", "off"),
+        help=(
+            "A take profit the venue rejected gets a new attempt, at most quick_guard_max_replace "
+            "rejections per leg. Owner cancels and unknown outcomes are never retried."
+        ),
+    ),
+    InertSetting(
+        key="quick_reduction_alloc",
+        alias="qredal",
+        default="owner_first",
+        kind="enum",
+        choices=("owner_first", "pro_rata"),
+        help=(
+            "How an owner or unattributed reducing trade splits between owner and bot quantity. "
+            "Frozen per Quick generation at its first ledger ingest."
+        ),
+    ),
 )
 
 

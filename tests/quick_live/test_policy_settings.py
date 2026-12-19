@@ -109,6 +109,10 @@ def test_policy_keys_are_appended_in_order() -> None:
         "quick_settle_max_min",
         "quick_late_fill_action",
     )
+    # PR-5 appends the ladder keys and the reduction allocation after the protective block.
+    ladder = ("quick_tp2_r", "quick_tp_retry", "quick_reduction_alloc")
+    assert tuple(keys[-len(ladder) :]) == ladder
+    keys = keys[: -len(ladder)]
     assert tuple(keys[-len(protective) :]) == protective
     older = keys[: -len(protective)]
     assert older[-len(POLICY_KEYS) - len(tail) : -len(tail)] == list(POLICY_KEYS)

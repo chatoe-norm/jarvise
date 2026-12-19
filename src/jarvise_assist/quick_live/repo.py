@@ -22,9 +22,11 @@ from jarvise_assist.quick_live.fence import (
     FenceSettings,
     OutcomeView,
     SendDecision,
+    StopSwapProof,
     build_fence_settings,
     classify_outcome,
     decide_leg_send,
+    decide_stop_swap,
     dispatch_margin_ok,
     family_legs,
     load_inert_overrides,
@@ -84,6 +86,10 @@ _EVENT_KINDS = frozenset(
         "protect_hold",
         "paper_stop",
         "protect_paper",
+        # PR-5a take-profit ladder (``protect_ladder``).
+        "protect_ladder",
+        # PR-5a: the ``quick_reduction_alloc`` rule one plan froze at its first ingest.
+        "alloc_rule",
     }
 )
 # Binance newClientOrderId limit. Same rule as Main ``client_order_id``
@@ -820,6 +826,7 @@ def set_inert_override(
     _require_backoff_pair(trial)
     _require_monitor_backoff(entry.key, trial)
     _require_policy_invariants(conn, entry.key, trial)
+    _require_tp_invariants(conn, entry.key, trial)
     merged = build_fence_settings(trial)
     build_transport_settings(trial)
     _require_guard_invariants(entry.key, trial)
@@ -830,6 +837,7 @@ def set_inert_override(
         _require_backoff_pair(trial)
         _require_monitor_backoff(entry.key, trial)
         _require_policy_invariants(conn, entry.key, trial)
+        _require_tp_invariants(conn, entry.key, trial)
         build_fence_settings(trial)
         build_transport_settings(trial)
         _require_guard_invariants(entry.key, trial)
@@ -882,6 +890,7 @@ def clear_inert_override(
     trial = dict(current)
     del trial[entry.key]
     _require_policy_invariants(conn, entry.key, trial)
+    _require_tp_invariants(conn, entry.key, trial)
     merged = build_fence_settings(trial)
     build_transport_settings(trial)
     _require_guard_invariants(entry.key, trial)
@@ -894,6 +903,7 @@ def clear_inert_override(
         trial = dict(current)
         del trial[entry.key]
         _require_policy_invariants(conn, entry.key, trial)
+        _require_tp_invariants(conn, entry.key, trial)
         build_fence_settings(trial)
         build_transport_settings(trial)
         _require_guard_invariants(entry.key, trial)
@@ -1334,6 +1344,7 @@ def record_attempt(
     with_planned: bool = False,
     close: CloseDupInputs | None = None,
     settings: FenceSettings | None = None,
+    swap: StopSwapProof | None = None,
 ) -> RecordResult:
     """Re-check the lease and persist the dispatch record in one transaction.
 
@@ -1409,13 +1420,24 @@ def record_attempt(
                     detail={"reason": reason, "fence_margin_ms": settings.fence_margin_ms},
                 )
                 return RecordResult(False, reason, scoped.attempt_id)
-            decision = decide_leg_send(
-                _leg_states(conn, scoped.venue, scoped.account_fp, scoped.symbol, scoped.leg),
-                leg=scoped.leg,
-                close=close,
-                protective_dup_max=settings.protective_dup_max,
-                close_dup_max=settings.close_dup_max,
-            )
+            states = _leg_states(conn, scoped.venue, scoped.account_fp, scoped.symbol, scoped.leg)
+            if swap is None:
+                decision = decide_leg_send(
+                    states,
+                    leg=scoped.leg,
+                    close=close,
+                    protective_dup_max=settings.protective_dup_max,
+                    close_dup_max=settings.close_dup_max,
+                )
+            else:
+                # The §3.6 stop swap: the stored prior attempt, the generation
+                # and the trade watermark must still be what the proof names.
+                refused = _swap_refusal(conn, scoped, swap)
+                decision = (
+                    SendDecision(False, refused)
+                    if refused is not None
+                    else decide_stop_swap(states, leg=scoped.leg, proof=swap)
+                )
             if not decision.allowed:
                 _event(
                     conn,
@@ -1516,6 +1538,7 @@ def run_fenced_dispatch(
     close: CloseDupInputs | None = None,
     on_persisted: Callable[[], None] | None = None,
     settings: FenceSettings | None = None,
+    swap: StopSwapProof | None = None,
 ) -> DispatchResult:
     """Build, sign once, persist, re-check, then send the already-signed bytes.
 
@@ -1526,15 +1549,22 @@ def run_fenced_dispatch(
     scoped = _spec(spec)
     if _attempt_exists(conn, scoped.attempt_id):
         return DispatchResult(False, "stale_attempt", scoped.attempt_id, ())
-    decision = leg_send_allowed(
-        conn,
-        venue=scoped.venue,
-        account_fp=scoped.account_fp,
-        symbol=scoped.symbol,
-        leg=scoped.leg,
-        close=close,
-        settings=settings,
-    )
+    if swap is None:
+        decision = leg_send_allowed(
+            conn,
+            venue=scoped.venue,
+            account_fp=scoped.account_fp,
+            symbol=scoped.symbol,
+            leg=scoped.leg,
+            close=close,
+            settings=settings,
+        )
+    else:
+        decision = decide_stop_swap(
+            _leg_states(conn, scoped.venue, scoped.account_fp, scoped.symbol, scoped.leg),
+            leg=scoped.leg,
+            proof=swap,
+        )
     if not decision.allowed:
         return DispatchResult(False, decision.reason, scoped.attempt_id, ())
     trace: list[str] = []
@@ -1558,6 +1588,7 @@ def run_fenced_dispatch(
         with_planned=with_planned,
         close=close,
         settings=settings,
+        swap=swap,
     )
     if not recorded.ok:
         return DispatchResult(False, recorded.reason, recorded.attempt_id, tuple(trace))
@@ -2882,6 +2913,89 @@ def _leg_states(conn: sqlite3.Connection, venue: str, account_fp: str, symbol: s
     return states
 
 
+_SWAP_INTENT_STATES = frozenset({"OPEN", "PROTECTED"})
+_SWAP_BUSY_STATES = ("RECORDED", "SENT", "UNKNOWN_HELD")
+
+
+def _swap_refusal(conn: sqlite3.Connection, spec: AttemptSpec, proof: StopSwapProof) -> str | None:
+    """Re-check a stop-swap proof against stored state. Runs inside the record transaction.
+
+    The prior must be this intent's own accepted ``sl`` attempt on the same
+    venue, account, symbol and generation, with the client id the proof names.
+    The generation and the trade watermark must still be the checkpoint's. No
+    cancel, close or trim of the symbol may be unresolved, no PLANNED fallback
+    may be in use, and the intent must be ``OPEN`` or ``PROTECTED``. Returns a
+    refusal reason, or None.
+    """
+    if spec.leg != "sl" or spec.client_order_id == proof.prior_client_id:
+        return "swap_leg"
+    prior = conn.execute(
+        """
+        SELECT intent_id, venue, account_fp, symbol, leg, state, client_order_id, position_gen
+        FROM assist_quick_attempt WHERE attempt_id=?
+        """,
+        (proof.prior_attempt_id,),
+    ).fetchone()
+    if prior is None:
+        return "swap_prior_missing"
+    if (
+        str(prior["intent_id"]) != spec.intent_id
+        or str(prior["venue"]) != spec.venue
+        or str(prior["account_fp"]) != spec.account_fp
+        or str(prior["symbol"]) != spec.symbol
+        or str(prior["leg"]) != "sl"
+        or str(prior["client_order_id"]) != proof.prior_client_id
+    ):
+        return "swap_prior_identity"
+    if str(prior["state"]) != "ACCEPTED_NOT_TERMINAL":
+        return "swap_prior_state"
+    if prior["position_gen"] is None or int(prior["position_gen"]) != spec.position_gen:
+        return "swap_generation"
+    latest = conn.execute(
+        """
+        SELECT position_gen FROM assist_quick_identity
+        WHERE venue=? AND account_fp=? AND symbol=?
+        ORDER BY position_gen DESC LIMIT 1
+        """,
+        (spec.venue, spec.account_fp, spec.symbol),
+    ).fetchone()
+    current_gen = 0 if latest is None else int(latest["position_gen"])
+    if current_gen != proof.generation or current_gen != spec.position_gen:
+        return "swap_generation"
+    mark = conn.execute(
+        """
+        SELECT last_trade_id FROM assist_quick_ledger_watermark
+        WHERE venue=? AND account_fp=? AND symbol=? AND stream='trades'
+        """,
+        (spec.venue, spec.account_fp, spec.symbol),
+    ).fetchone()
+    cursor = None if mark is None or mark["last_trade_id"] is None else int(mark["last_trade_id"]) + 1
+    if cursor != proof.trade_version:
+        return "swap_watermark"
+    state = conn.execute(
+        "SELECT state FROM assist_quick_intent WHERE intent_id=?", (spec.intent_id,)
+    ).fetchone()
+    if state is None or str(state["state"]) not in _SWAP_INTENT_STATES:
+        return "swap_intent_state"
+    busy_marks = ",".join("?" for _ in _SWAP_BUSY_STATES)
+    busy = conn.execute(
+        f"""
+        SELECT 1 FROM assist_quick_attempt
+        WHERE venue=? AND account_fp=? AND symbol=?
+          AND (
+            (leg IN ('cancel', 'close', 'trim') AND state IN ({busy_marks}))
+            OR (leg='close' AND state='ACCEPTED_NOT_TERMINAL')
+            OR (state='PLANNED' AND planned_used=1)
+          )
+        LIMIT 1
+        """,
+        (spec.venue, spec.account_fp, spec.symbol, *_SWAP_BUSY_STATES),
+    ).fetchone()
+    if busy is not None:
+        return "swap_busy"
+    return None
+
+
 def _grant(row: sqlite3.Row, reason: str, inherited: tuple[tuple[str, ...], tuple[str, ...]]) -> LeaseResult:
     return LeaseResult(
         True,
@@ -3147,6 +3261,30 @@ def _require_policy_invariants(
     reasons = validate_invariants(settings, risk, fee)
     if reasons:
         raise PolicyInvalid(reasons, risk_pct=risk, fee_bps_per_side=fee)
+
+
+def _require_tp_invariants(
+    conn: sqlite3.Connection,
+    key: str,
+    overrides: dict[str, str],
+) -> None:
+    """Refuse a ``quick_tp2_r`` write (or clear) that breaks the TP2 rule against ``quick_tp1_r``.
+
+    TP2 is 0 (off) or 0.5 to 10, and above TP1 when on. The other half of the
+    rule, a ``quick_tp1_r`` write, is checked in ``quick_config.set_quick_config``.
+    A failure raises ``ValueError`` starting with ``tp_invariant`` and writes nothing.
+    """
+    from jarvise_assist.quick_live.tp_rules import TP2_KEY, stored_tp1_r, tp2_problem
+
+    if key != TP2_KEY:
+        return
+    raw = overrides.get(TP2_KEY)
+    parsed = parse_stored_inert(TP2_KEY, raw if raw is not None else default_inert_text(TP2_KEY))
+    if not isinstance(parsed, Decimal):
+        raise ValueError(f"tp_invariant:{TP2_KEY}")
+    problem = tp2_problem(stored_tp1_r(conn), parsed)
+    if problem is not None:
+        raise ValueError(f"tp_invariant:{problem}")
 
 
 def _require_backoff_pair(overrides: dict[str, str]) -> None:
