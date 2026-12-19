@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from jarvise_assist import ASSIST_SYMBOLS
 from jarvise_assist.explore import connection_path, explore_db_path, latest_explore_analysis
+from jarvise_assist.market_scan import MARKET_SCAN_MAX_AGE_MS, latest_scan, market_scan_enabled
 from jarvise_assist.sizing import analysis_is_fresh
 from jarvise_assist.store import list_explore_symbols
 from jarvise_ingest.db import load_latest_analysis, open_db
@@ -32,6 +33,16 @@ def quick_trend_4h(
             analysis = load_latest_analysis(conn, sym, "4h")
         elif sym in list_explore_symbols(conn):
             analysis = _explore_analysis(conn, sym, explore_conn=explore_conn)
+        elif market_scan_enabled():
+            scan = latest_scan(connection_path(conn), max_age_ms=MARKET_SCAN_MAX_AGE_MS, now_ms=now_ms)
+            if scan is not None:
+                row = next((row for row in scan["rows"] if row["symbol"] == sym), None)
+                if row is not None and row["skip_reason"] is None:
+                    if row["action"] == "long":
+                        return "up"
+                    if row["action"] == "short":
+                        return "down"
+            return "unknown"
         else:
             return "unknown"
     except Exception:  # noqa: BLE001 — any read failure is unknown, never crash the listener

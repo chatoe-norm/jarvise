@@ -12,6 +12,7 @@ from typing import Any
 
 from jarvise_assist import ASSIST_SYMBOLS
 from jarvise_assist.explore import normalize_explore_symbol
+from jarvise_assist.market_scan import market_scan_enabled
 from jarvise_assist.messages import STOP_INSTRUCTION, _fmt_price_tick, fmt_price, fmt_qty
 from jarvise_assist.pause import main_week_loss_pause_until
 from jarvise_assist.quick import (
@@ -47,6 +48,7 @@ from jarvise_assist.quick_errors import (
     fmt_pct_bounded,
 )
 from jarvise_assist.quick_regime import Trend, quick_side_risk, quick_trend_4h
+from jarvise_assist.quick_symbol import validate_quick_symbol
 from jarvise_assist.quick_tags import quick_symbols
 from jarvise_assist.store import (
     clear_awaiting_quick_input,
@@ -1056,6 +1058,7 @@ def _universe_line_and_button(
     symbol: str,
     *,
     counter_used: Decimal,
+    trend: Trend = "unknown",
 ) -> tuple[str | None, dict[str, str] | None]:
     """A0b labels only — record-only Quick stays open to any valid USDT-M perp."""
     sym = str(symbol).upper()
@@ -1070,6 +1073,8 @@ def _universe_line_and_button(
     if universe == "core":
         return "บอทเข้าไม้ (A1) ได้เฉพาะ 7 เหรียญหลัก · การ์ดนี้บันทึกอย่างเดียว", None
     if universe == "any":
+        if trend != "unknown":
+            return None, None
         return f"🔴 ไม่ทราบเทรนด์ — บอท (A1) จะใช้ risk สวนเทรนด์ {counter_s}%", None
     # core_explore (default)
     line = "บอทเข้าไม้ (A1) ได้เฉพาะ 7 เหรียญหลัก + เหรียญทดลอง · การ์ดนี้บันทึกอย่างเดียว"
@@ -1102,7 +1107,9 @@ def render_side_picker(
         f"⚡ {sym} · 4h: {_TREND_TH[trend]} · mark {mark_s}",
         _mode_tag(),
     ]
-    uni_line, uni_btn = _universe_line_and_button(conn, sym, counter_used=Decimal(str(eff["counter_used"])))
+    uni_line, uni_btn = _universe_line_and_button(
+        conn, sym, counter_used=Decimal(str(eff["counter_used"])), trend=trend
+    )
     if uni_line:
         lines.append(uni_line)
 
@@ -1257,6 +1264,33 @@ def handle_quick_trade_callback(
         _edit_callback_message(message=message, text=prompt, markup=markup, send=send, edit=edit)
         answer(None)
         return {"ok": True, "awaiting": "symbol"}
+
+    if op == "ts":
+        if not market_scan_enabled() or len(parts) != 3 or explore_lookup is None:
+            answer(MSG_BAD_BUTTON)
+            return {"ok": False}
+        sym = normalize_explore_symbol(parts[2])
+        if sym is None or sym != parts[2] or len(data.encode("utf-8")) > 64:
+            answer(MSG_BAD_BUTTON)
+            return {"ok": False}
+        # The side callback also has an issued timestamp and must fit Telegram.
+        if len(f"qk:sd:l:{sym}:{int(now_ms) // 1000}".encode()) > 64:
+            answer(MSG_BAD_BUTTON)
+            return {"ok": False}
+        valid = validate_quick_symbol(sym, lookup=explore_lookup)
+        if valid.outcome != "ok":
+            answer(valid.message or MSG_BAD_BUTTON)
+            return {"ok": False, "reason": valid.outcome}
+        if sym in quick_symbols(conn):
+            answer(quick_symbol_busy_toast(sym))
+            return {"ok": True, "busy": True}
+        cancel_quick_drafts(conn, now_ms=now_ms)
+        _clear_other_awaitings(conn)
+        text, markup = render_side_picker(conn, sym, now_ms=now_ms, futures=futures)
+        # Match the coin-first Quick menu: the side tap creates the actual card.
+        send(text, reply_markup=markup)
+        answer(None)
+        return {"ok": True, "step": "pick_side", "symbol": sym}
 
     if op == "cs":
         if len(parts) < 3:

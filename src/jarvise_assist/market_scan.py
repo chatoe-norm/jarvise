@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 FAPI_BASE = "https://fapi.binance.com"
 STABLECOIN_BASES = frozenset({"USDC", "FDUSD", "TUSD", "USDP", "DAI", "BUSD"})
 DEFAULT_TOP_N = 40
+MARKET_SCAN_MAX_AGE_MS = (4 * 60 + 20) * 60_000
 MIN_HISTORY = 200
 # Fill the analyzer's EMA200 warm-up on new listings with sufficient history.
 SEED_LIMIT = 1000

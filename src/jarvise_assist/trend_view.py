@@ -5,13 +5,17 @@ Pure helpers: no Telegram sends, no DB writes, no admission changes.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
 
+from jarvise_analyze.engine import CONFIDENCE_THRESHOLD
 from jarvise_assist import ASSIST_SYMBOLS, ASSIST_TIMEFRAME
 from jarvise_assist.futures import find_protective_stop
+from jarvise_assist.messages import BANGKOK
 from jarvise_assist.quick_tags import MSG_QUICK_OPEN
 from jarvise_assist.sizing import (
     TARGET_R,
@@ -25,6 +29,8 @@ from jarvise_ingest.db import load_latest_analysis
 
 RiskKind = Literal["slot_cap", "scan_cap", "risk_budget", "no_backfill"]
 
+MARKET_TREND_ROW_CAP = 15
+MARKET_TREND_STALE = "ยังไม่มีผลสแกนทั้งตลาด หรือข้อมูลเก่าเกิน 4 ชม."
 _SKIP_RANK_REASONS = frozenset({"open_position", "quick_open"})
 
 ON_DEMAND_REASON_TH: dict[str, str] = {
@@ -440,3 +446,55 @@ def fit_telegram(text: str, limit: int = 3900) -> str:
         if _utf16_len(trial) <= limit:
             return trial
     return header
+
+
+def render_market_trend(snapshot: dict[str, Any] | None) -> tuple[str, dict[str, Any] | None]:
+    """Display a cached market snapshot, with Quick navigation only."""
+    if snapshot is None:
+        return MARKET_TREND_STALE, None
+    top_n = snapshot["top_n"]
+    updated = datetime.fromtimestamp(snapshot["finished_ms"] / 1000, tz=BANGKOK).strftime("%H:%M")
+    age_hours = snapshot["age_ms"] / 3_600_000
+    lines = [
+        f"🌐 ทั้งตลาด · top {top_n} ตาม volume 24h",
+        f"อัปเดต {updated} · อายุ {age_hours:.1f} ชม.",
+    ]
+    scored = [
+        row
+        for row in snapshot["rows"]
+        if row["skip_reason"] is None and row["confidence"] is not None and math.isfinite(row["confidence"])
+    ]
+    if snapshot["status"] == "partial":
+        lines.append(f"สแกนไม่ครบ {len(scored)}/{top_n}")
+
+    ranked = sorted(
+        (
+            row
+            for row in scored
+            if row["symbol"] not in ASSIST_SYMBOLS
+            and row["action"] in {"long", "short"}
+            and row["confidence"] >= CONFIDENCE_THRESHOLD
+            and math.isfinite(row["quote_volume"])
+        ),
+        key=lambda row: (-row["confidence"], -row["quote_volume"], row["symbol"]),
+    )[:MARKET_TREND_ROW_CAP]
+    if not ranked:
+        lines.append("ทั้งตลาดยังไม่มีเหรียญที่เทรนด์ชัด")
+        return fit_telegram("\n".join(lines)), None
+
+    row_buttons = []
+    for index, row in enumerate(ranked, start=1):
+        symbol = row["symbol"]
+        direction = "⬆️" if row["action"] == "long" else "⬇️"
+        line = f"{index}. {symbol} {direction} {row['confidence']:.0%} · vol {row['quote_volume'] / 1_000_000:,.1f}M USDT"
+        lines.append(line)
+        callback = f"qk:ts:{symbol}"
+        if len(callback.encode("utf-8")) <= 64:
+            row_buttons.append((line, {"text": f"⚡ {symbol}", "callback_data": callback}))
+    text = fit_telegram("\n".join(lines))
+    # fit_telegram may remove a row when text exceeds Telegram's limit.
+    # Only expose buttons for rows actually shown.
+    visible = set(text.splitlines())
+    buttons = [button for line, button in row_buttons if line in visible]
+    markup = {"inline_keyboard": [buttons[i : i + 3] for i in range(0, len(buttons), 3)]} if buttons else None
+    return text, markup
