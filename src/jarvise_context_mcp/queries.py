@@ -938,6 +938,10 @@ class ContextTools:
                         (MAX_ROWS + 1,),
                     ):
                         fetched_positions.append({key: row[key] for key in row.keys()})
+                    for item in fetched_positions:
+                        mixed = item.get("mixed")
+                        if mixed in ("", None, "True", "False", True, False):
+                            item["mixed"] = None
                     positions, pos_cut = _cap_fetched(fetched_positions)
                     truncated = truncated or pos_cut
                 if self._table_exists(conn, "quick_book_order"):
@@ -954,6 +958,9 @@ class ContextTools:
                         fetched_orders.append({key: row[key] for key in row.keys()})
                     orders, order_cut = _cap_fetched(fetched_orders)
                     truncated = truncated or order_cut
+                published = conn.execute("SELECT truncated FROM quick_book_status LIMIT 1").fetchone()
+                if published is not None and str(published["truncated"] or "") in {"True", "true", "1"}:
+                    truncated = True
             extra = {
                 "status": status["status"],
                 "reason": status["reason"],

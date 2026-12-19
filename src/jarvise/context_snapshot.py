@@ -165,7 +165,7 @@ _SCAN_TABLES: tuple[_TableSpec, ...] = (
     ),
 )
 _PROJECTION_TABLES: dict[str, tuple[str, ...]] = {
-    "quick_book_status": ("status", "as_of_ms", "reason"),
+    "quick_book_status": ("status", "as_of_ms", "reason", "truncated"),
     "quick_book_position": (
         "intent_id",
         "venue",
@@ -681,13 +681,23 @@ def _ensure_table(
 
 
 def _write_status(
-    dest: sqlite3.Connection, table: str, status: str, as_of_ms: int, reason: str | None
+    dest: sqlite3.Connection,
+    table: str,
+    status: str,
+    as_of_ms: int,
+    reason: str | None,
+    *,
+    truncated: bool | None = None,
 ) -> None:
     columns = _PROJECTION_TABLES[table]
     dest.execute(f"CREATE TABLE {_quote(table)} ({', '.join(f'{_quote(col)} TEXT' for col in columns)})")
+    values: dict[str, str] = {"status": status, "as_of_ms": str(as_of_ms), "reason": reason or ""}
+    if "truncated" in columns:
+        values["truncated"] = "True" if truncated else "False"
     dest.execute(
-        f"INSERT INTO {_quote(table)} ({', '.join(_quote(col) for col in columns)}) VALUES (?, ?, ?)",
-        (status, str(as_of_ms), reason or ""),
+        f"INSERT INTO {_quote(table)} ({', '.join(_quote(col) for col in columns)}) "
+        f"VALUES ({', '.join('?' for _ in columns)})",
+        tuple(values[col] for col in columns),
     )
 
 
@@ -849,7 +859,14 @@ def _publish_assist_context(
     copied.append("quick_scan_status")
 
     book = project_quick_book(ledger, as_of_ms=stamp)
-    _write_status(dest, "quick_book_status", str(book["status"]), int(book["as_of_ms"]), book.get("reason"))
+    _write_status(
+        dest,
+        "quick_book_status",
+        str(book["status"]),
+        int(book["as_of_ms"]),
+        book.get("reason"),
+        truncated=bool(book.get("truncated")),
+    )
     _write_rows(dest, "quick_book_position", list(book["positions"]))
     _write_rows(dest, "quick_book_order", list(book["orders"]))
     copied.extend(["quick_book_status", "quick_book_position", "quick_book_order"])

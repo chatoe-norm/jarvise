@@ -102,7 +102,9 @@ def test_mixed_position_reports_recorded_coverage_only(tmp_path: Path) -> None:
         conn.close()
     assert book["status"] == "open"
     row = book["positions"][0]
-    assert row["mixed"] is True
+    assert row["mixed"] is None
+    assert row["mixed"] is not True
+    assert row["mixed"] is not False
     assert row["planned_stop"] == 90
     assert row["recorded_stop"] is None
     assert row["recorded_covered_qty"] is None
@@ -461,3 +463,63 @@ def test_used_planned_fallback_and_unknown_held_are_kept(tmp_path: Path) -> None
     assert by_id["qa-held"]["state"] == "UNKNOWN_HELD"
     assert "account_fp" not in by_id["qa-used"]
     assert "fp-secret" not in str(book)
+
+
+def test_paper_intent_with_unrelated_live_watch_is_not_proven_mixed(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "jarvise.db")
+    try:
+        _open_intent(conn, intent_id="qi-paper", venue="paper", symbol="BTCUSDT", side="long")
+        conn.execute(
+            """
+            INSERT INTO assist_watch_position
+            (symbol, position_side, side, entry, qty, last_seen_ms)
+            VALUES ('BTCUSDT', 'BOTH', 'long', 100, 0.05, 50)
+            """
+        )
+        conn.commit()
+        book = project_quick_book(conn, as_of_ms=60)
+    finally:
+        conn.close()
+    row = book["positions"][0]
+    assert row["venue"] == "paper"
+    assert row["mixed"] is None
+    assert row["mixed"] is not True
+    assert row["mixed"] is not False
+
+
+def test_intent_without_watch_evidence_is_not_proven_exclusive(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "jarvise.db")
+    try:
+        _open_intent(conn, intent_id="qi-solo", venue="paper", symbol="ETHUSDT", side="short")
+        conn.commit()
+        book = project_quick_book(conn, as_of_ms=60)
+    finally:
+        conn.close()
+    row = book["positions"][0]
+    assert row["mixed"] is None
+    assert row["mixed"] is not True
+    assert row["mixed"] is not False
+
+
+def test_twenty_six_working_attempts_are_truncated_before_the_row_cap(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "jarvise.db")
+    try:
+        _open_intent(conn, intent_id="qi-cap", venue="paper", symbol="BTCUSDT", side="long")
+        for index in range(26):
+            _attempt(
+                conn,
+                attempt_id=f"qa-{index:02d}",
+                intent_id="qi-cap",
+                venue="paper",
+                symbol="BTCUSDT",
+                state="SENT",
+                planned_slot=None,
+                updated_at_ms=50 + index,
+            )
+        conn.commit()
+        book = project_quick_book(conn, as_of_ms=80)
+    finally:
+        conn.close()
+    assert len(book["orders"]) == 25
+    assert book["truncated"] is True
+    assert book["status"] == "open"

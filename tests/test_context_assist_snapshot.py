@@ -8,8 +8,11 @@ import time
 from pathlib import Path
 
 from jarvise.context_snapshot import write_context_snapshot
+from jarvise.quick_projection import project_quick_book
 from jarvise_assist.market_scan import _SCAN_SCHEMA
 from jarvise_assist.quick_scan import _SCHEMA as _QUICK_SCAN_SCHEMA
+from jarvise_context_mcp.constants import MAX_CHARS
+from jarvise_context_mcp.guard import compact
 from jarvise_context_mcp.queries import ContextTools
 from jarvise_context_mcp.snapshot_store import SnapshotStore
 from jarvise_ingest.db import open_db
@@ -205,9 +208,6 @@ def test_successful_zero_hit_quick_scan_is_not_unavailable(tmp_path: Path) -> No
 
 
 def test_oversized_scan_and_book_responses_are_truncated(tmp_path: Path) -> None:
-    from jarvise_context_mcp.constants import MAX_CHARS
-    from jarvise_context_mcp.guard import compact
-
     hits = []
     for index in range(25):
         hits.append(
@@ -377,6 +377,100 @@ def test_quick_book_order_keeps_venue_and_hides_account_fp(tmp_path: Path) -> No
     assert book["orders"][0]["venue"] == "paper"
     assert "account_fp" not in book["orders"][0]
     assert "fp-secret" not in str(book)
+    assert book["rows"][0]["mixed"] is None
+    assert book["rows"][0]["mixed"] is not True
+    assert book["rows"][0]["mixed"] is not False
+
+
+def test_unknown_mixed_survives_snapshot_and_mcp(tmp_path: Path) -> None:
+    src = tmp_path / "jarvise.db"
+    conn = open_db(src)
+    try:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_intent
+            (intent_id, venue, account_fp, symbol, origin, state, position_flat, updated_at_ms)
+            VALUES ('qi-mix', 'paper', 'fp-secret', 'BTCUSDT', 'scan', 'OPEN', 0, 50)
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO assist_quick_intent_plan
+            (intent_id, venue, account_fp, symbol, side, planned_qty, planned_risk_u,
+             planned_margin, planned_algo_slots, unit_usdt, generation_start_trade_id, created_at_ms)
+            VALUES ('qi-mix', 'paper', 'fp-secret', 'BTCUSDT', 'long', '0.01', '10', '20', 1, '1', 1, 50)
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO assist_watch_position
+            (symbol, position_side, side, entry, qty, last_seen_ms)
+            VALUES ('BTCUSDT', 'BOTH', 'long', 100, 0.05, 50)
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    dest = tmp_path / "snap"
+    assert write_context_snapshot(source=src, dest_dir=dest, now_ms=60)["ok"] is True
+    copied = sqlite3.connect(dest / "context.db")
+    stored = copied.execute("SELECT mixed FROM quick_book_position").fetchone()
+    copied.close()
+    book = _tools(dest / "context.db").quick_book()
+    assert stored == ("",)
+    assert book["rows"][0]["mixed"] is None
+    assert book["rows"][0]["mixed"] is not True
+    assert book["rows"][0]["mixed"] is not False
+    assert "fp-secret" not in str(book)
+
+
+def test_twenty_six_working_attempts_stay_truncated_through_snapshot_and_mcp(tmp_path: Path) -> None:
+    src = tmp_path / "jarvise.db"
+    conn = open_db(src)
+    try:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_intent
+            (intent_id, venue, account_fp, symbol, origin, state, position_flat, updated_at_ms)
+            VALUES ('qi-cap', 'paper', 'fp', 'BTCUSDT', 'scan', 'OPEN', 0, 50)
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO assist_quick_intent_plan
+            (intent_id, venue, account_fp, symbol, side, planned_qty, planned_risk_u,
+             planned_margin, planned_algo_slots, unit_usdt, generation_start_trade_id, created_at_ms)
+            VALUES ('qi-cap', 'paper', 'fp', 'BTCUSDT', 'long', '0.01', '10', '20', 1, '1', 1, 50)
+            """
+        )
+        for index in range(26):
+            conn.execute(
+                """
+                INSERT INTO assist_quick_attempt
+                (attempt_id, intent_id, venue, account_fp, symbol, leg, client_order_id, state,
+                 planned_slot, created_at_ms, updated_at_ms)
+                VALUES (?, 'qi-cap', 'paper', 'fp', 'BTCUSDT', 'sl', ?, 'SENT', NULL, ?, ?)
+                """,
+                (f"qa-{index:02d}", f"cid-{index:02d}", 50 + index, 50 + index),
+            )
+        conn.commit()
+        projected = project_quick_book(conn, as_of_ms=80)
+    finally:
+        conn.close()
+    dest = tmp_path / "snap"
+    assert write_context_snapshot(source=src, dest_dir=dest, now_ms=80)["ok"] is True
+    copied = sqlite3.connect(dest / "context.db")
+    stored_orders = copied.execute("SELECT COUNT(*) FROM quick_book_order").fetchone()[0]
+    stored_truncated = copied.execute("SELECT truncated FROM quick_book_status").fetchone()
+    copied.close()
+    book = _tools(dest / "context.db").quick_book()
+    assert len(projected["orders"]) == 25
+    assert projected["truncated"] is True
+    assert stored_orders == 25
+    assert stored_truncated == ("True",)
+    assert len(book["orders"]) == 25
+    assert book["truncated"] is True
+    assert len(compact(book)) <= MAX_CHARS
 
 
 def test_six_minute_old_quick_scan_is_stale_while_market_stays_fresh(tmp_path: Path) -> None:
@@ -443,8 +537,7 @@ def test_sql_row_limit_reports_truncation(tmp_path: Path) -> None:
 
 
 def test_fit_budget_counts_rows_returned_inside_max_chars() -> None:
-    from jarvise_context_mcp.constants import MAX_CHARS
-    from jarvise_context_mcp.guard import compact, fit_budget
+    from jarvise_context_mcp.guard import fit_budget
 
     payload = {"tool": "scan_snapshot", "rows": [{"symbol": "BTCUSDT", "pad": ""}]}
     fitted = fit_budget(dict(payload))

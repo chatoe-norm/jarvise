@@ -9,6 +9,11 @@ attempts store no observed stop price. An observed stop therefore cannot be
 tied to one Quick intent. ``recorded_stop`` stays empty and ``stop_status``
 is ``unknown``. ``planned_stop`` is reported separately and is never copied
 into the observed stop.
+
+Ownership is proven from trades by ``orderId`` for one generation. Position
+size, and a watch row keyed only by symbol, are not that proof. This
+read-only projection has no committed generation checkpoint, so ``mixed``
+stays ``None``.
 """
 
 from __future__ import annotations
@@ -93,6 +98,7 @@ def project_quick_book(conn: sqlite3.Connection, *, as_of_ms: int) -> dict[str, 
             "as_of_ms": as_of_ms,
             "positions": [],
             "orders": [],
+            "truncated": False,
             "reason": "quick_tables_missing",
         }
 
@@ -107,22 +113,15 @@ def project_quick_book(conn: sqlite3.Connection, *, as_of_ms: int) -> dict[str, 
         ORDER BY i.updated_at_ms DESC
         LIMIT ?
         """.format(states=",".join("?" for _ in OPEN_INTENT_STATES)),
-        (*sorted(OPEN_INTENT_STATES), ROW_LIMIT),
+        (*sorted(OPEN_INTENT_STATES), ROW_LIMIT + 1),
     )
-
-    watch_qty: dict[str, float] = {}
-    if _table_exists(conn, "assist_watch_position"):
-        for row in _rows(
-            conn,
-            "SELECT symbol, qty FROM assist_watch_position WHERE closed_at_ms IS NULL",
-        ):
-            watch_qty[str(row["symbol"])] = float(row["qty"] or 0)
+    truncated = len(intents) > ROW_LIMIT
+    intents = intents[:ROW_LIMIT]
 
     positions: list[dict[str, Any]] = []
     for intent in intents:
         symbol = str(intent["symbol"])
         side = str(intent["side"] or "").lower()
-        mixed = abs(watch_qty.get(symbol, 0.0)) > 0
         positions.append(
             {
                 "intent_id": intent["intent_id"],
@@ -132,7 +131,7 @@ def project_quick_book(conn: sqlite3.Connection, *, as_of_ms: int) -> dict[str, 
                 "state": intent["state"],
                 "planned_qty": intent["planned_qty"],
                 "updated_at_ms": intent["updated_at_ms"],
-                "mixed": mixed,
+                "mixed": None,
                 "planned_stop": _preview_stop(conn, str(intent["intent_id"])),
                 "recorded_stop": None,
                 "recorded_covered_qty": None,
@@ -153,8 +152,10 @@ def project_quick_book(conn: sqlite3.Connection, *, as_of_ms: int) -> dict[str, 
         ORDER BY updated_at_ms DESC
         LIMIT ?
         """,
-        (ROW_LIMIT,),
+        (ROW_LIMIT + 1,),
     )
+    truncated = truncated or len(orders) > ROW_LIMIT
+    orders = orders[:ROW_LIMIT]
 
     if not positions and not orders:
         status = "flat"
@@ -166,6 +167,7 @@ def project_quick_book(conn: sqlite3.Connection, *, as_of_ms: int) -> dict[str, 
         "as_of_ms": newest if newest is not None else as_of_ms,
         "positions": positions,
         "orders": orders,
+        "truncated": truncated,
         "reason": None,
     }
 

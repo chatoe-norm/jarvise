@@ -378,6 +378,7 @@ def card_from_signal(
             "reason": book.get("reason"),
             "positions": book["positions"],
             "orders": book["orders"],
+            "truncated": bool(book.get("truncated")),
             "coverage_claim": "recorded_only",
         },
         "journal": journal["rows"],
