@@ -156,6 +156,10 @@ def alert_text(kind: str, symbol: str, qty: str | None = None) -> str:
         "stop_swap_blocked": (
             f"Quick {name} ย่อ stop ไม่ได้ ไม่ได้ส่ง stop ใหม่หรือ stop ใหม่ถูกปฏิเสธ — stop เดิมยังอยู่ ไม่ได้ยกเลิก"
         ),
+        "stop_cancel_unproven_mixed": (
+            f"Quick {name} 🚨 stop ใหม่ตรวจแล้ว แต่ stop เดิมยังไม่ถูกยกเลิก (ยืนยันไม่ได้) และมีของพี่ปนอยู่ — "
+            "ถ้า stop เดิมทำงานจะปิดของพี่ด้วย บอทไม่แตะคำสั่งของพี่ ไม่วาง stop เพิ่ม และจะถามซ้ำทุกรอบ"
+        ),
         "stop_swap_unproven": (f"Quick {name} ส่ง stop ใหม่แล้วแต่ยังยืนยันบนกระดานไม่ได้ — stop เดิมยังอยู่ บอทไม่ส่งซ้ำ"),
     }
     return lines.get(kind, f"Quick {name} แจ้งเตือน")

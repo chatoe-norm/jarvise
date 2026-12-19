@@ -562,6 +562,10 @@ def _resize_stop(ctx: ProtectCtx, cp: Checkpoint, f: _Filters) -> LadderResult |
     * Anything else (more than one stop of ours and none exact, a residual
       that is not a whole lot step): the larger stop is kept, it still covers
       the bot, and ``stop_oversize`` is reported. Never a third stop.
+
+    Known limit: verify-new-then-cancel-old leaves the old stop resting until
+    its cancel is proven. On a mixed position that window can reduce the
+    owner's quantity if the old stop triggers; see ``_cancel_old_stop``.
     """
     target = cp.bot_qty
     ours = _own_stops(ctx, cp)
@@ -577,7 +581,7 @@ def _resize_stop(ctx: ProtectCtx, cp: Checkpoint, f: _Filters) -> LadderResult |
     exact = [item for item in ours if item[0].qty == target and _covers_alone(ctx, cp, item[0])]
     if exact:
         for stop, algo_id, _attempt in larger:
-            done = _cancel(ctx, stop.order_id, algo_id)
+            done = _cancel_old_stop(ctx, cp, stop, algo_id)
             if done is not None:
                 return done
         emit(ctx, EVENT, "stop_resized", qty=str(target))
@@ -586,6 +590,31 @@ def _resize_stop(ctx: ProtectCtx, cp: Checkpoint, f: _Filters) -> LadderResult |
     if len(ours) != 1:
         return _oversize(ctx, cp, larger, "overlap")
     return _swap_stop(ctx, cp, ours[0], target)
+
+
+def _cancel_old_stop(ctx: ProtectCtx, cp: Checkpoint, stop: StopView, algo_id: str) -> LadderResult | None:
+    """Cancel the old, larger stop of ours once its replacement is verified. None when proven.
+
+    On a mixed position the old stop outsizes the bot residual: while it rests, a
+    trigger would also reduce the owner's quantity, and the bot may not touch the
+    owner's side to prevent that. It never looks safe: every pass that cannot
+    prove the cancel records ``stop_owner_exposed`` and alerts. Nothing is placed
+    or closed to compensate, and the ladder never completes (never FLAT).
+    """
+    done = _cancel(ctx, stop.order_id, algo_id)
+    if done is not None and done.status != "dry_run" and cp.mixed:
+        emit(
+            ctx,
+            EVENT,
+            "stop_owner_exposed",
+            target=stop.order_id,
+            stop_qty=str(stop.qty),
+            bot_qty=str(cp.bot_qty),
+            owner_qty=str(cp.owner_qty),
+            reason=done.detail,
+        )
+        notify(ctx, "stop_cancel_unproven_mixed")
+    return done
 
 
 def _oversize(
@@ -716,7 +745,7 @@ def _swap_stop(
     ):
         emit(ctx, EVENT, "stop_swap_hold", reason=fresh.reason, attempt_id=attempt_id)
         return LadderResult("waiting", "swap_reread")
-    done = _cancel(ctx, stop.order_id, algo_id)
+    done = _cancel_old_stop(ctx, cp, stop, algo_id)
     if done is not None:
         # Both stops stay; the next look finds the exact one and retries the cancel only.
         return done

@@ -323,6 +323,78 @@ def test_mixed_position_stop_covers_only_bot_residual(tmp_path: Path) -> None:
         made.close()
 
 
+def test_mixed_old_stop_cancel_not_proven_stays_explicitly_unsafe(tmp_path: Path) -> None:
+    """Spec §3.6 keeps the old stop until the new one is verified. If the cancel is then
+    not proven, both reduce-only stops rest and the old one (1) is larger than the bot
+    residual (0.5): a trigger would also reduce the owner's 0.5. The bot cannot make
+    that safe from its side, so it must never look safe: no third stop, an explicit
+    owner-exposure event and alert on every pass, never FLAT, and a clean finish
+    only once the old stop is proven gone.
+    """
+    made = _Rig(tmp_path, "mixed-cancel-fail.db", owner_add="0.5")
+    try:
+        made.start()
+        made.fire("jv-intent-1-t11", "0.5", "77", "1")
+        made.world.cancel_is_noop = True
+        for _ in range(3):
+            result = run_ladder(made.ctx())
+            assert result.status == "waiting"
+            assert made.resting("STOP_MARKET") == {(D("95"), D("1")), (D("95"), D("0.5"))}
+            assert made.state() == "OPEN"
+        # Exactly two stops were ever sent: the original and the one right-sized swap.
+        assert sum(info.get("order_type") == "STOP_MARKET" for _, info in made.world.wire) == 2
+        assert "market_order" not in made.world.wire_names()
+        assert _steps(made.conn).count("stop_owner_exposed") == 3
+        assert any("stop เดิมยังไม่ถูกยกเลิก" in text and "ของพี่" in text for text in made.texts)
+        # The exposure is real and visible: the resting stops outsize the bot residual.
+        cp = take_checkpoint(made.ctx())
+        assert (cp.bot_qty, cp.owner_qty) == (D("0.5"), D("0.5"))
+        assert max(qty for _, qty in made.resting("STOP_MARKET")) > cp.bot_qty
+        # Once the cancel is proven the exposure ends and the right-sized stop is alone.
+        made.world.cancel_is_noop = False
+        assert _until_done(made) == "done"
+        assert made.resting("STOP_MARKET") == {(D("95"), D("0.5"))}
+        assert made.state() == "OPEN"
+    finally:
+        made.close()
+
+
+def test_mixed_unproven_old_stop_trigger_can_reduce_owner_qty(tmp_path: Path) -> None:
+    """While the old mixed stop still rests, a simulated trigger of that stop
+    reduces the owner's quantity. The ladder must already have marked the
+    window unsafe; this pins the remaining exposure the fail-closed path
+    cannot remove without cancelling the old stop first.
+    """
+    made = _Rig(tmp_path, "mixed-cancel-trigger.db", owner_add="0.5")
+    try:
+        made.start()
+        made.fire("jv-intent-1-t11", "0.5", "77", "1")
+        made.world.cancel_is_noop = True
+        assert run_ladder(made.ctx()).status == "waiting"
+        old = next(
+            row
+            for row in made.world.algos
+            if row["orderType"] == "STOP_MARKET" and D(str(row["quantity"])) == D("1")
+        )
+        old.update({"symbol": SYMBOL, "actualOrderId": "88", "algoStatus": "TRIGGERED"})
+        _trade(made.exchange, made.next_trade, "-1", order_id="88")
+        made.next_trade += 1
+        made.set_position("0")
+        made.world.algos.remove(old)
+        made.world.query_status[str(old["clientAlgoId"])] = "FINISHED"
+        cp = take_checkpoint(made.ctx())
+        # The oversized stop closed the whole mixed position. Ownership may
+        # refuse the print as a conflict; either way the owner quantity is gone
+        # and the trade is not treated as a clean FLAT.
+        if cp.complete:
+            assert cp.owner_qty == D("0")
+        else:
+            assert cp.reason == "conflict"
+        assert made.state() not in {"FLAT", "CLEANED"}
+    finally:
+        made.close()
+
+
 def test_a_lost_take_profit_answer_is_never_sent_again(rig: _Rig) -> None:
     assert restore_stop(rig.ctx()).status == "placed"
     rig.world.script = ["lost"]

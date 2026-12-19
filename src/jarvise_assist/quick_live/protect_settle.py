@@ -45,6 +45,7 @@ _IN_FLIGHT = ("RECORDED", "SENT")
 _ENTRY_LEGS = ("entry", "limit")
 _TP_LEGS = ("tp1", "tp2")
 _STOP_LEGS = ("sl",)
+_EXIT_LEGS = ("close", "trim")
 _ALGO_LEGS = frozenset({"sl", "tp1", "tp2"})
 _SETTLE_STATES = frozenset({"EXITING", "SETTLING", "SETTLE_PENDING"})
 _HOLD_STATES = frozenset({"RELEASED_OPEN", "DETACHED", "QUARANTINED"})
@@ -104,9 +105,14 @@ def run_settle(ctx: ProtectCtx) -> SettleResult:
         return _pending(ctx, why)
     if ctx.route.allowed:
         cancel_own(ctx, _TP_LEGS + _STOP_LEGS)
-    sync_attempts(ctx, _TP_LEGS + _STOP_LEGS + ("cancel",))
+    sync_attempts(ctx, _TP_LEGS + _STOP_LEGS + _EXIT_LEGS + ("cancel",))
     if _attempts(ctx, _TP_LEGS + _STOP_LEGS, _OPEN_STATES + _IN_FLIGHT):
         return _pending(ctx, "cancel_open")
+    # A zero residual read is not proof that the order which produced it is
+    # finished: a close or trim with no final answer may still be working, or
+    # may still fill (§3.3 step 7, completion rules). Keep the reservation.
+    if _attempts(ctx, _EXIT_LEGS, _OPEN_STATES + _IN_FLIGHT):
+        return _pending(ctx, "exit_order_open")
     flat = cp.exchange_qty is not None and cp.exchange_qty == 0
     set_state(ctx, "CLEANED", flat=flat)
     emit(ctx, "protect_settle", "cleaned", exchange_qty=str(cp.exchange_qty))

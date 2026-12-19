@@ -57,3 +57,91 @@ def test_flat_runner_waits_for_terminal_proof_of_the_remaining_orders(
         assert "market_order" not in rig.world.wire_names()
     finally:
         rig.close()
+
+
+def _flat(rig: Rig) -> None:
+    """The venue and the ledger both show no bot quantity (the exit is not in doubt)."""
+    rig.world.position = Decimal("0")
+    rig.book.bot_qty = Decimal("0")
+
+
+def _send_reduce(rig: Rig, leg: str) -> str:
+    """A reduce-only market order through the real gate, as ``leg``. Returns its client id."""
+    attempt_id, client_id = leg_ids(rig.ctx.intent_id, "t" if leg == "trim" else "c", 1)
+    sent = send_write(
+        rig.ctx,
+        leg=leg,
+        leg_gen=1,
+        attempt_id=attempt_id,
+        client_id=client_id,
+        op=lambda writer, dispatch: writer.market_order(
+            symbol=rig.ctx.symbol,
+            side="SELL",
+            qty=Decimal("0.5"),
+            reduce_only=True,
+            client_id=client_id,
+            dispatch=dispatch,
+        ),
+    )
+    assert sent.sent, sent.reason
+    return client_id
+
+
+def _attempt_state(rig: Rig, leg: str) -> str:
+    row = rig.conn.execute("SELECT state FROM assist_quick_attempt WHERE leg=?", (leg,)).fetchone()
+    return str(row["state"])
+
+
+@pytest.mark.parametrize(
+    ("leg", "outcome", "held"),
+    [
+        ("close", "accept_lost", "UNKNOWN_HELD"),
+        ("trim", "accept_lost", "UNKNOWN_HELD"),
+        ("close", "rest", "ACCEPTED_NOT_TERMINAL"),
+        ("trim", "rest", "ACCEPTED_NOT_TERMINAL"),
+    ],
+)
+def test_zero_residual_waits_for_a_close_or_trim_that_is_not_proven_finished(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, leg: str, outcome: str, held: str
+) -> None:
+    install_socket_guard(monkeypatch)
+    rig = Rig(tmp_path, monkeypatch)
+    try:
+        assert restore_stop(rig.ctx).status == "placed"
+        rig.world.script = [outcome]
+        client_id = _send_reduce(rig, leg)
+        assert _attempt_state(rig, leg) == held
+        _flat(rig)
+        # The position read says nothing is left, but the order itself has no final answer.
+        for _ in range(2):
+            assert run_settle(rig.ctx).status == "pending"
+            assert rig.state() == "SETTLE_PENDING"
+        # The venue answers: the order is finished. Only now may the trade complete.
+        rig.world.orders[:] = [row for row in rig.world.orders if row["clientOrderId"] != client_id]
+        rig.world.query_status[client_id] = "FILLED"
+        assert run_settle(rig.ctx).status in {"flat", "cleaned"}
+        assert rig.state() in {"FLAT", "CLEANED"}
+        assert _attempt_state(rig, leg) == "TERMINAL"
+    finally:
+        rig.close()
+
+
+def test_zero_residual_waits_for_a_cancel_whose_answer_was_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_socket_guard(monkeypatch)
+    rig = Rig(tmp_path, monkeypatch)
+    try:
+        assert restore_stop(rig.ctx).status == "placed"
+        _flat(rig)
+        # The cancel is not applied and its answer is lost: the stop still rests.
+        rig.world.script = ["lost"]
+        assert run_settle(rig.ctx).status == "pending"
+        assert rig.state() == "SETTLE_PENDING"
+        assert rig.world.algos
+        assert _attempt_state(rig, "cancel") == "UNKNOWN_HELD"
+        for _ in range(2):
+            assert run_settle(rig.ctx).status == "pending"
+            assert rig.state() == "SETTLE_PENDING"
+    finally:
+        rig.close()
