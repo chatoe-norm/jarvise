@@ -13,7 +13,9 @@ into the observed stop.
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 OPEN_INTENT_STATES = frozenset(
@@ -31,7 +33,11 @@ OPEN_INTENT_STATES = frozenset(
         "ENTRY_ATTEMPTED",
     }
 )
-WORKING_ATTEMPT_STATES = frozenset({"PLANNED", "RECORDED", "SENT", "ACCEPTED_NOT_TERMINAL", "UNKNOWN_HELD"})
+# Same open-dispatch predicate as quick_live.repo._OPEN_DISPATCH_SQL. Copied, not imported.
+OPEN_DISPATCH_SQL = (
+    "state IN ('UNKNOWN_HELD', 'ACCEPTED_NOT_TERMINAL', 'RECORDED', 'SENT') "
+    "OR (state = 'PLANNED' AND planned_used = 1)"
+)
 JOURNAL_LIMIT = 8
 ROW_LIMIT = 25
 STOP_UNPROVEN = "stop_ownership_unproven"
@@ -50,20 +56,32 @@ def _rows(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...] = ()) -> l
     return [dict(row) for row in conn.execute(sql, params)]
 
 
-def _planned_stop(conn: sqlite3.Connection, *, symbol: str, side: str, sole_intent: bool) -> float | None:
-    """Return the planned stop only when this symbol has one open Quick intent."""
-    if not sole_intent or side not in {"long", "short"} or not _table_exists(conn, "assist_quick_trade"):
+def _preview_stop(conn: sqlite3.Connection, intent_id: str) -> float | None:
+    """Confirmed preview stop for this intent. Missing or invalid values fail closed."""
+    if not _table_exists(conn, "assist_exec_intent"):
         return None
-    rows = conn.execute(
-        """
-        SELECT planned_stop FROM assist_quick_trade
-        WHERE symbol=? AND side=? AND status='open'
-        """,
-        (symbol, side),
-    ).fetchall()
-    if len(rows) != 1 or rows[0][0] is None:
+    try:
+        row = conn.execute("SELECT preview_json FROM assist_exec_intent WHERE id=?", (intent_id,)).fetchone()
+    except sqlite3.Error:
         return None
-    return float(rows[0][0])
+    if row is None or row[0] is None:
+        return None
+    try:
+        preview = json.loads(str(row[0]))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(preview, dict):
+        return None
+    value = preview.get("stop")
+    if value is None or type(value) is bool:
+        return None
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    if not number.is_finite() or number <= 0:
+        return None
+    return float(number)
 
 
 def project_quick_book(conn: sqlite3.Connection, *, as_of_ms: int) -> dict[str, Any]:
@@ -91,10 +109,6 @@ def project_quick_book(conn: sqlite3.Connection, *, as_of_ms: int) -> dict[str, 
         """.format(states=",".join("?" for _ in OPEN_INTENT_STATES)),
         (*sorted(OPEN_INTENT_STATES), ROW_LIMIT),
     )
-    intent_counts: dict[str, int] = {}
-    for intent in intents:
-        symbol = str(intent["symbol"])
-        intent_counts[symbol] = intent_counts.get(symbol, 0) + 1
 
     watch_qty: dict[str, float] = {}
     if _table_exists(conn, "assist_watch_position"):
@@ -119,9 +133,7 @@ def project_quick_book(conn: sqlite3.Connection, *, as_of_ms: int) -> dict[str, 
                 "planned_qty": intent["planned_qty"],
                 "updated_at_ms": intent["updated_at_ms"],
                 "mixed": mixed,
-                "planned_stop": _planned_stop(
-                    conn, symbol=symbol, side=side, sole_intent=intent_counts[symbol] == 1
-                ),
+                "planned_stop": _preview_stop(conn, str(intent["intent_id"])),
                 "recorded_stop": None,
                 "recorded_covered_qty": None,
                 "recorded_position_qty": None,
@@ -134,14 +146,14 @@ def project_quick_book(conn: sqlite3.Connection, *, as_of_ms: int) -> dict[str, 
 
     orders = _rows(
         conn,
-        """
+        f"""
         SELECT attempt_id, intent_id, venue, symbol, leg, state, planned_slot, updated_at_ms
         FROM assist_quick_attempt
-        WHERE state IN ({states})
+        WHERE {OPEN_DISPATCH_SQL}
         ORDER BY updated_at_ms DESC
         LIMIT ?
-        """.format(states=",".join("?" for _ in WORKING_ATTEMPT_STATES)),
-        (*sorted(WORKING_ATTEMPT_STATES), ROW_LIMIT),
+        """,
+        (ROW_LIMIT,),
     )
 
     if not positions and not orders:

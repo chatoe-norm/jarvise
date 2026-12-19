@@ -332,3 +332,142 @@ def test_snapshot_and_mcp_have_no_write_or_order_paths() -> None:
         assert "insert into assist_" not in lowered
         assert "build_trade_client" not in lowered
         assert "reconcile" not in lowered
+
+
+def test_quick_book_order_keeps_venue_and_hides_account_fp(tmp_path: Path) -> None:
+    src = tmp_path / "jarvise.db"
+    conn = open_db(src)
+    try:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_intent
+            (intent_id, venue, account_fp, symbol, origin, state, position_flat, updated_at_ms)
+            VALUES ('qi-venue', 'paper', 'fp-secret', 'BTCUSDT', 'scan', 'OPEN', 0, 50)
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO assist_quick_intent_plan
+            (intent_id, venue, account_fp, symbol, side, planned_qty, planned_risk_u,
+             planned_margin, planned_algo_slots, unit_usdt, generation_start_trade_id, created_at_ms)
+            VALUES ('qi-venue', 'paper', 'fp-secret', 'BTCUSDT', 'long', '0.01', '10', '20', 1, '1', 1, 50)
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO assist_quick_attempt
+            (attempt_id, intent_id, venue, account_fp, symbol, leg, client_order_id, state,
+             planned_slot, created_at_ms, updated_at_ms)
+            VALUES ('qa-venue', 'qi-venue', 'paper', 'fp-secret', 'BTCUSDT', 'sl', 'cid-venue', 'SENT',
+                    'sl0', 50, 50)
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    dest = tmp_path / "snap"
+    assert write_context_snapshot(source=src, dest_dir=dest, now_ms=60)["ok"] is True
+    copied = sqlite3.connect(dest / "context.db")
+    names = {row[1] for row in copied.execute("PRAGMA table_info(quick_book_order)")}
+    stored = copied.execute("SELECT venue FROM quick_book_order").fetchone()
+    copied.close()
+    book = _tools(dest / "context.db").quick_book()
+    assert "venue" in names
+    assert stored == ("paper",)
+    assert book["orders"][0]["venue"] == "paper"
+    assert "account_fp" not in book["orders"][0]
+    assert "fp-secret" not in str(book)
+
+
+def test_six_minute_old_quick_scan_is_stale_while_market_stays_fresh(tmp_path: Path) -> None:
+    now = int(time.time() * 1000)
+    db = _publish_scan(
+        tmp_path,
+        f"""
+        INSERT INTO scan_run(run_id, started_ms, finished_ms, top_n, status)
+        VALUES (1, {now - 1000}, {now - 500}, 5, 'complete');
+        INSERT INTO scan_row(run_id, rank_by_volume, symbol, quote_volume, bars_4h, action, regime,
+            confidence, analysis_bar_open_ms, skip_reason)
+        VALUES (1, 1, 'BTCUSDT', 9, 200, 'long', 'trend_up', 0.8, 20, NULL);
+        INSERT INTO quick_scan_run(run_id, started_ms, finished_ms, status, candidates, misses_json)
+        VALUES (1, {now - 7 * 60_000}, {now - 6 * 60_000}, 'complete', 0, '{{}}');
+        """,
+        now_ms=now,
+    )
+    payload = _tools(db).scan_snapshot()
+    assert payload["status"] in {"ok", "complete"}
+    assert payload["quick_status"] == "stale"
+    assert payload["rows"][0]["symbol"] == "BTCUSDT"
+
+
+def test_older_valid_market_scan_stays_ok_when_quick_is_fresh(tmp_path: Path) -> None:
+    now = int(time.time() * 1000)
+    db = _publish_scan(
+        tmp_path,
+        f"""
+        INSERT INTO scan_run(run_id, started_ms, finished_ms, top_n, status)
+        VALUES (1, {now - 51 * 60_000}, {now - 50 * 60_000}, 5, 'complete');
+        INSERT INTO scan_row(run_id, rank_by_volume, symbol, quote_volume, bars_4h, action, regime,
+            confidence, analysis_bar_open_ms, skip_reason)
+        VALUES (1, 1, 'BTCUSDT', 9, 200, 'long', 'trend_up', 0.8, 20, NULL);
+        INSERT INTO quick_scan_run(run_id, started_ms, finished_ms, status, candidates, misses_json)
+        VALUES (1, {now - 1000}, {now - 500}, 'complete', 0, '{{}}');
+        """,
+        now_ms=now,
+    )
+    payload = _tools(db).scan_snapshot()
+    assert payload["status"] in {"ok", "complete"}
+    assert payload["quick_status"] in {"ok", "complete"}
+    assert payload["stale"] is False
+    assert payload["rows"][0]["symbol"] == "BTCUSDT"
+
+
+def test_sql_row_limit_reports_truncation(tmp_path: Path) -> None:
+    rows = []
+    for rank in range(1, 27):
+        rows.append(
+            "INSERT INTO scan_row(run_id, rank_by_volume, symbol, quote_volume, bars_4h, action, regime,"
+            f" confidence, analysis_bar_open_ms, skip_reason) VALUES (1, {rank}, 'S{rank:02d}USDT', 9, 200,"
+            " 'long', 'trend_up', 0.8, 20, NULL);"
+        )
+    db = _publish_scan(
+        tmp_path,
+        "INSERT INTO scan_run(run_id, started_ms, finished_ms, top_n, status)"
+        " VALUES (1, 10, 20, 40, 'complete');" + "".join(rows),
+        now_ms=30,
+    )
+    payload = _tools(db).scan_snapshot()
+    assert len(payload["rows"]) == 25
+    assert payload["truncated"] is True
+    assert payload["rows_returned"] == 25
+
+
+def test_fit_budget_counts_rows_returned_inside_max_chars() -> None:
+    from jarvise_context_mcp.constants import MAX_CHARS
+    from jarvise_context_mcp.guard import compact, fit_budget
+
+    payload = {"tool": "scan_snapshot", "rows": [{"symbol": "BTCUSDT", "pad": ""}]}
+    fitted = fit_budget(dict(payload))
+    overhead = len(compact(fitted)) - len(compact(payload))
+    target = MAX_CHARS
+    pad = target - len(compact(payload)) - overhead
+    payload["rows"][0]["pad"] = "x" * max(pad, 0)
+    exact = fit_budget(
+        {"tool": "scan_snapshot", "rows": [{"symbol": "BTCUSDT", "pad": payload["rows"][0]["pad"]}]}
+    )
+    assert "rows_returned" in exact
+    assert len(compact(exact)) <= MAX_CHARS
+    if len(compact(exact)) == MAX_CHARS:
+        assert exact.get("truncated") is not True
+
+    over = {
+        "tool": "scan_snapshot",
+        "rows": [
+            {"symbol": "BTCUSDT", "pad": "x" * (len(payload["rows"][0]["pad"]) + 1)},
+            {"symbol": "ETHUSDT", "pad": "y"},
+        ],
+    }
+    trimmed = fit_budget(over)
+    assert len(compact(trimmed)) <= MAX_CHARS
+    assert trimmed["rows_returned"] == len(trimmed["rows"])
+    assert trimmed.get("truncated") is True

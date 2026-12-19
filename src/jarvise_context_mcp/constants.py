@@ -71,4 +71,7 @@ def enabled_tool_names(*, doctrine: bool) -> tuple[str, ...]:
     return tuple(names)
 
 
-SCAN_STALE_AFTER_MS = 45 * 60 * 1000
+# Match jarvise_assist.quick_scan.CACHE_MS and market_scan.MARKET_SCAN_MAX_AGE_MS.
+# Copied here so the context MCP does not import jarvise_assist.
+QUICK_SCAN_STALE_AFTER_MS = 5 * 60 * 1000
+MARKET_SCAN_STALE_AFTER_MS = (4 * 60 + 20) * 60_000

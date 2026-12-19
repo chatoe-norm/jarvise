@@ -127,6 +127,8 @@ def fit_budget(payload: dict[str, Any]) -> dict[str, Any]:
             payload[key], extra_trimmed = _cap_rows(extra)
             if extra_trimmed:
                 payload["truncated"] = True
+    payload.setdefault("truncated", False)
+    payload["rows_returned"] = len(payload["rows"])
     while len(compact(payload)) > MAX_CHARS:
         dropped = False
         for key in ("quick_hits", "orders"):
@@ -138,11 +140,13 @@ def fit_budget(payload: dict[str, Any]) -> dict[str, Any]:
                 dropped = True
                 break
         if dropped:
+            payload["rows_returned"] = len(payload["rows"])
             continue
         if payload["rows"]:
             if not _shrink_text(payload["rows"][-1]):
                 payload["rows"].pop()
             payload["truncated"] = True
+            payload["rows_returned"] = len(payload["rows"])
             continue
         break
     payload["rows_returned"] = len(payload["rows"])

@@ -186,6 +186,7 @@ _PROJECTION_TABLES: dict[str, tuple[str, ...]] = {
     "quick_book_order": (
         "attempt_id",
         "intent_id",
+        "venue",
         "symbol",
         "leg",
         "state",
