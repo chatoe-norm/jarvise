@@ -13,6 +13,9 @@ TOOL_NAMES: tuple[str, ...] = (
     "session_clock_info",
     "external_macro_snapshot",
     "recent_digests",
+    "scan_snapshot",
+    "quick_book",
+    "journal_summary",
 )
 DOCTRINE_TOOL = "doctrine_search"
 DOCTRINE_ENV = "JARVISE_CONTEXT_MCP_DOCTRINE"
@@ -60,9 +63,15 @@ QDRANT_KEY_ENV = "QDRANT_READ_ONLY_API_KEY"
 
 
 def enabled_tool_names(*, doctrine: bool) -> tuple[str, ...]:
-    """Default is the eight context tools. Doctrine joins only when asked."""
+    """Default is the read-only context tools. Doctrine joins only when asked."""
     if not doctrine:
         return TOOL_NAMES
     names = list(TOOL_NAMES)
     names.insert(names.index("recent_digests"), DOCTRINE_TOOL)
     return tuple(names)
+
+
+# Match jarvise_assist.quick_scan.CACHE_MS and market_scan.MARKET_SCAN_MAX_AGE_MS.
+# Copied here so the context MCP does not import jarvise_assist.
+QUICK_SCAN_STALE_AFTER_MS = 5 * 60 * 1000
+MARKET_SCAN_STALE_AFTER_MS = (4 * 60 + 20) * 60_000

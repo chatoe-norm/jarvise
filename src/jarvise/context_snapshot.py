@@ -34,6 +34,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from jarvise.quick_projection import project_journal, project_quick_book
+
 # Tools read one latest row. Eight keeps a short history without the rest of the ledger.
 HISTORY_ROWS = 8
 _BATCH = 256
@@ -107,8 +109,112 @@ _TABLES: tuple[_TableSpec, ...] = (
     ),
 )
 
-SNAPSHOT_TABLES: tuple[str, ...] = tuple(spec.name for spec in _TABLES)
-COLUMN_ALLOWLIST: dict[str, tuple[str, ...]] = {spec.name: spec.columns for spec in _TABLES}
+_SCAN_TABLES: tuple[_TableSpec, ...] = (
+    _TableSpec(
+        "scan_run",
+        ("run_id", "started_ms", "finished_ms", "top_n", "status"),
+        (),
+        ("run_id",),
+    ),
+    _TableSpec(
+        "scan_row",
+        (
+            "run_id",
+            "rank_by_volume",
+            "symbol",
+            "quote_volume",
+            "bars_4h",
+            "action",
+            "regime",
+            "confidence",
+            "analysis_bar_open_ms",
+            "skip_reason",
+        ),
+        ("run_id",),
+        ("rank_by_volume",),
+    ),
+    _TableSpec(
+        "quick_scan_run",
+        ("run_id", "started_ms", "finished_ms", "status", "candidates", "misses_json"),
+        (),
+        ("run_id",),
+    ),
+    _TableSpec(
+        "quick_scan_hit",
+        (
+            "run_id",
+            "symbol",
+            "cohort",
+            "source_4h_ms",
+            "side",
+            "confidence",
+            "bar_open_ms",
+            "close",
+            "ema20",
+            "atr14",
+            "rsi14",
+            "tick_size",
+            "limit",
+            "stop",
+            "tp1",
+            "tp2",
+            "reason",
+        ),
+        ("run_id",),
+        ("symbol",),
+    ),
+)
+_PROJECTION_TABLES: dict[str, tuple[str, ...]] = {
+    "quick_book_status": ("status", "as_of_ms", "reason", "truncated"),
+    "quick_book_position": (
+        "intent_id",
+        "venue",
+        "symbol",
+        "side",
+        "state",
+        "planned_qty",
+        "updated_at_ms",
+        "mixed",
+        "planned_stop",
+        "recorded_stop",
+        "recorded_covered_qty",
+        "recorded_position_qty",
+        "stop_status",
+        "be_recorded",
+        "coverage_claim",
+    ),
+    "quick_book_order": (
+        "attempt_id",
+        "intent_id",
+        "venue",
+        "symbol",
+        "leg",
+        "state",
+        "planned_slot",
+        "updated_at_ms",
+    ),
+    "journal_status": ("status", "as_of_ms", "reason"),
+    "journal_summary": (
+        "symbol",
+        "side",
+        "grade",
+        "mistake_tags",
+        "net_r_real",
+        "status",
+        "as_of_ms",
+    ),
+    "scan_status": ("status", "as_of_ms", "reason"),
+    "quick_scan_status": ("status", "as_of_ms", "reason"),
+}
+LEDGER_TABLES: tuple[str, ...] = tuple(spec.name for spec in _TABLES)
+SCAN_TABLES: tuple[str, ...] = tuple(spec.name for spec in _SCAN_TABLES)
+PROJECTION_TABLES: tuple[str, ...] = tuple(_PROJECTION_TABLES)
+SNAPSHOT_TABLES: tuple[str, ...] = LEDGER_TABLES + SCAN_TABLES + PROJECTION_TABLES
+COLUMN_ALLOWLIST: dict[str, tuple[str, ...]] = {
+    **{spec.name: spec.columns for spec in _TABLES},
+    **{spec.name: spec.columns for spec in _SCAN_TABLES},
+    **_PROJECTION_TABLES,
+}
 _LOCK_NAME = "context.db.lock"
 # Random suffix on each publisher's temp name. Uniqueness, not a size limit.
 _TEMP_TOKEN_BYTES = 8
@@ -491,6 +597,7 @@ def _publish_snapshot(
             for spec in _TABLES:
                 if _copy_table(src, dest, spec, stamp, universe):
                     copied.append(spec.name)
+            copied.extend(_publish_assist_context(src, dest, src_path, stamp))
             dest.execute("CREATE TABLE context_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             dest.executemany(
                 "INSERT INTO context_meta (key, value) VALUES (?, ?)",
@@ -543,3 +650,231 @@ def _publish_snapshot(
     finally:
         if not published:
             _drop_own_temp(tmp, identity)
+
+
+def _open_ro(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(
+        f"file:{path.resolve().as_posix()}?mode=ro",
+        uri=True,
+        isolation_level=None,
+    )
+    conn.execute("PRAGMA query_only=ON")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _ensure_table(
+    dest: sqlite3.Connection,
+    table: str,
+    columns: tuple[str, ...],
+    types: dict[str, str] | None = None,
+) -> None:
+    exists = dest.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table,),
+    ).fetchone()
+    if exists is not None:
+        return
+    declared = types or {}
+    defs = ", ".join(f"{_quote(col)} {declared.get(col, 'TEXT')}" for col in columns)
+    dest.execute(f"CREATE TABLE {_quote(table)} ({defs})")
+
+
+def _write_status(
+    dest: sqlite3.Connection,
+    table: str,
+    status: str,
+    as_of_ms: int,
+    reason: str | None,
+    *,
+    truncated: bool | None = None,
+) -> None:
+    columns = _PROJECTION_TABLES[table]
+    dest.execute(f"CREATE TABLE {_quote(table)} ({', '.join(f'{_quote(col)} TEXT' for col in columns)})")
+    values: dict[str, str] = {"status": status, "as_of_ms": str(as_of_ms), "reason": reason or ""}
+    if "truncated" in columns:
+        values["truncated"] = "True" if truncated else "False"
+    dest.execute(
+        f"INSERT INTO {_quote(table)} ({', '.join(_quote(col) for col in columns)}) "
+        f"VALUES ({', '.join('?' for _ in columns)})",
+        tuple(values[col] for col in columns),
+    )
+
+
+def _write_rows(dest: sqlite3.Connection, table: str, rows: list[dict[str, Any]]) -> None:
+    columns = _PROJECTION_TABLES[table]
+    dest.execute(f"CREATE TABLE {_quote(table)} ({', '.join(f'{_quote(col)} TEXT' for col in columns)})")
+    if not rows:
+        return
+    placeholders = ", ".join("?" for _ in columns)
+    dest.executemany(
+        f"INSERT INTO {_quote(table)} ({', '.join(_quote(col) for col in columns)}) VALUES ({placeholders})",
+        [tuple("" if row.get(col) is None else str(row.get(col)) for col in columns) for row in rows],
+    )
+
+
+def _copy_latest_run(
+    scan: sqlite3.Connection,
+    dest: sqlite3.Connection,
+    run_table: str,
+    row_table: str,
+    run_columns: tuple[str, ...],
+    row_columns: tuple[str, ...],
+    success: frozenset[str],
+) -> list[str]:
+    run_types = _column_types(scan, run_table) if _table_exists(scan, run_table) else {}
+    row_types = _column_types(scan, row_table) if _table_exists(scan, row_table) else {}
+    _ensure_table(dest, run_table, run_columns, run_types)
+    _ensure_table(dest, row_table, row_columns, row_types)
+    copied = [run_table, row_table]
+    if not _table_exists(scan, run_table):
+        return copied
+    types = run_types
+    cols = [column for column in run_columns if column in types]
+    if "run_id" not in cols or "status" not in cols:
+        return copied
+    run = scan.execute(
+        f"SELECT {', '.join(_quote(c) for c in cols)} FROM {_quote(run_table)} "
+        "ORDER BY COALESCE(finished_ms, started_ms) DESC, run_id DESC LIMIT 1"
+    ).fetchone()
+    if run is None or str(run["status"]) not in success:
+        return copied
+    dest.execute(
+        f"INSERT INTO {_quote(run_table)} ({', '.join(_quote(c) for c in run_columns)}) "
+        f"VALUES ({', '.join('?' for _ in run_columns)})",
+        tuple(run[c] if c in cols else None for c in run_columns),
+    )
+    if not _table_exists(scan, row_table):
+        return copied
+    row_types = _column_types(scan, row_table)
+    row_cols = [column for column in row_columns if column in row_types]
+    if "run_id" not in row_cols:
+        return copied
+    quoted = ", ".join(_quote(c) for c in row_cols)
+    rows = scan.execute(
+        f"SELECT {quoted} FROM {_quote(row_table)} WHERE run_id=?",
+        (run["run_id"],),
+    )
+    dest.executemany(
+        f"INSERT INTO {_quote(row_table)} ({', '.join(_quote(c) for c in row_columns)}) "
+        f"VALUES ({', '.join('?' for _ in row_columns)})",
+        [tuple(item[c] if c in row_cols else None for c in row_columns) for item in rows],
+    )
+    return copied
+
+
+def _copy_scan_tables(scan: sqlite3.Connection, dest: sqlite3.Connection, stamp: int) -> list[str]:
+    del stamp
+    copied = _copy_latest_run(
+        scan,
+        dest,
+        "scan_run",
+        "scan_row",
+        _SCAN_TABLES[0].columns,
+        _SCAN_TABLES[1].columns,
+        frozenset({"complete", "partial"}),
+    )
+    copied.extend(
+        _copy_latest_run(
+            scan,
+            dest,
+            "quick_scan_run",
+            "quick_scan_hit",
+            _SCAN_TABLES[2].columns,
+            _SCAN_TABLES[3].columns,
+            frozenset({"complete"}),
+        )
+    )
+    return copied
+
+
+def _run_status(
+    scan: sqlite3.Connection, table: str, success: frozenset[str], stamp: int
+) -> tuple[str, int, str | None]:
+    if not _table_exists(scan, table):
+        return "unavailable", stamp, "scan_tables_missing"
+    row = scan.execute(
+        f"SELECT status, finished_ms, started_ms FROM {_quote(table)} "
+        "ORDER BY COALESCE(finished_ms, started_ms) DESC, run_id DESC LIMIT 1"
+    ).fetchone()
+    if row is None:
+        return "unavailable", stamp, "never_run"
+    status = str(row["status"])
+    finished = row["finished_ms"]
+    as_of = int(finished) if isinstance(finished, int) else stamp
+    if status == "failed":
+        return "failed", as_of, "latest_run_failed"
+    if status not in success or not isinstance(finished, int):
+        return "unavailable", as_of, "latest_run_unfinished"
+    return "ok", as_of, None
+
+
+def _publish_assist_context(
+    ledger: sqlite3.Connection,
+    dest: sqlite3.Connection,
+    src_path: Path,
+    stamp: int,
+) -> list[str]:
+    """Copy scan cache rows and write Quick/journal projections. Sources stay read-only."""
+    copied: list[str] = []
+    scan_path = src_path.parent / "assist-scan.db"
+    scan_status = "unavailable"
+    scan_reason: str | None = "scan_db_missing"
+    scan_as_of = stamp
+    quick_status = "unavailable"
+    quick_reason: str | None = "scan_db_missing"
+    quick_as_of = stamp
+    if not scan_path.is_file():
+        for spec in _SCAN_TABLES:
+            _ensure_table(dest, spec.name, spec.columns)
+            copied.append(spec.name)
+    else:
+        scan: sqlite3.Connection | None = None
+        try:
+            scan = _open_ro(scan_path)
+            scan.execute("BEGIN")
+            copied.extend(_copy_scan_tables(scan, dest, stamp))
+            scan_status, scan_as_of, scan_reason = _run_status(
+                scan, "scan_run", frozenset({"complete", "partial"}), stamp
+            )
+            quick_status, quick_as_of, quick_reason = _run_status(
+                scan, "quick_scan_run", frozenset({"complete"}), stamp
+            )
+        except sqlite3.Error:
+            scan_status = "unavailable"
+            scan_reason = "scan_db_unreadable"
+            quick_status = "unavailable"
+            quick_reason = "scan_db_unreadable"
+            for spec in _SCAN_TABLES:
+                _ensure_table(dest, spec.name, spec.columns)
+                if spec.name not in copied:
+                    copied.append(spec.name)
+        finally:
+            if scan is not None:
+                _rollback(scan)
+                scan.close()
+    _write_status(dest, "scan_status", scan_status, scan_as_of, scan_reason)
+    copied.append("scan_status")
+    _write_status(dest, "quick_scan_status", quick_status, quick_as_of, quick_reason)
+    copied.append("quick_scan_status")
+
+    book = project_quick_book(ledger, as_of_ms=stamp)
+    _write_status(
+        dest,
+        "quick_book_status",
+        str(book["status"]),
+        int(book["as_of_ms"]),
+        book.get("reason"),
+        truncated=bool(book.get("truncated")),
+    )
+    _write_rows(dest, "quick_book_position", list(book["positions"]))
+    _write_rows(dest, "quick_book_order", list(book["orders"]))
+    copied.extend(["quick_book_status", "quick_book_position", "quick_book_order"])
+
+    journal = project_journal(ledger, as_of_ms=stamp)
+    _write_status(
+        dest, "journal_status", str(journal["status"]), int(journal["as_of_ms"]), journal.get("reason")
+    )
+    _write_rows(dest, "journal_summary", list(journal["rows"]))
+    copied.extend(["journal_status", "journal_summary"])
+    return copied

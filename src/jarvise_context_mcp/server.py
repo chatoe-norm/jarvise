@@ -44,6 +44,9 @@ _DESCRIPTIONS: dict[str, str] = {
     "external_macro_snapshot": "Optional CoinGecko, FRED, and Alpha Vantage demo rows from the external DB.",
     "doctrine_search": "Untrusted doctrine chunks, each tagged with source and date. k is 1 to 5.",
     "recent_digests": "Untrusted digest titles. n is 1 to 6. Each row has source and date.",
+    "scan_snapshot": "Latest published market-scan and Quick-scan rows. Read-only.",
+    "quick_book": "Committed Quick positions and working orders. unavailable is not flat.",
+    "journal_summary": "Summarized recent journal grades. Notes are omitted.",
 }
 
 
@@ -180,6 +183,9 @@ def build_mcp(tools: ContextTools | None = None, limiter: RateLimiter | None = N
         "external_macro_snapshot": bound.external_macro_snapshot,
         "doctrine_search": bound.doctrine_search,
         "recent_digests": bound.recent_digests,
+        "scan_snapshot": bound.scan_snapshot,
+        "quick_book": bound.quick_book,
+        "journal_summary": bound.journal_summary,
     }
     for name in enabled_tool_names(doctrine=doctrine_enabled()):
         mcp.tool(

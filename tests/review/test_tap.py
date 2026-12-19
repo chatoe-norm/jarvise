@@ -187,6 +187,7 @@ def test_review_intent_builds_card_from_frozen_levels_at_tap_time(
         settings,
         now_ms=now,
         as_of_ms=now,
+        mode="main",
     )
     assert conn.total_changes == changes
 
@@ -213,3 +214,50 @@ def test_review_intent_short_circuits(
     assert tap.review_intent_now(conn, intents.get(kind, kind), now_ms=now) == expected
     builder.assert_not_called()
     assert conn.total_changes == changes
+
+
+def test_card_from_signal_keeps_unknown_mixed_and_source_truncation(db: sqlite3.Connection) -> None:
+    db.execute(
+        """
+        INSERT INTO assist_quick_intent
+        (intent_id, venue, account_fp, symbol, origin, state, position_flat, updated_at_ms)
+        VALUES ('qi-review', 'paper', 'fp', 'SOLUSDT', 'scan', 'OPEN', 0, ?)
+        """,
+        (NOW_MS,),
+    )
+    db.execute(
+        """
+        INSERT INTO assist_quick_intent_plan
+        (intent_id, venue, account_fp, symbol, side, planned_qty, planned_risk_u,
+         planned_margin, planned_algo_slots, unit_usdt, generation_start_trade_id, created_at_ms)
+        VALUES ('qi-review', 'paper', 'fp', 'SOLUSDT', 'long', '0.01', '10', '20', 1, '1', 1, ?)
+        """,
+        (NOW_MS,),
+    )
+    db.execute(
+        """
+        INSERT INTO assist_watch_position
+        (symbol, position_side, side, entry, qty, last_seen_ms)
+        VALUES ('SOLUSDT', 'BOTH', 'long', 1, 0.05, ?)
+        """,
+        (NOW_MS,),
+    )
+    for index in range(26):
+        db.execute(
+            """
+            INSERT INTO assist_quick_attempt
+            (attempt_id, intent_id, venue, account_fp, symbol, leg, client_order_id, state,
+             planned_slot, created_at_ms, updated_at_ms)
+            VALUES (?, 'qi-review', 'paper', 'fp', 'SOLUSDT', 'sl', ?, 'SENT', NULL, ?, ?)
+            """,
+            (f"qa-{index:02d}", f"cid-{index:02d}", NOW_MS + index, NOW_MS + index),
+        )
+    db.commit()
+    row = dict(db.execute("SELECT * FROM assist_signal WHERE id='card'").fetchone())
+    card = card_from_signal(db, row, reviewer_settings(), now_ms=NOW_MS)
+    position = card["quick_snapshot"]["positions"][0]
+    assert position["mixed"] is None
+    assert position["mixed"] is not True
+    assert position["mixed"] is not False
+    assert len(card["quick_snapshot"]["orders"]) == 25
+    assert card["quick_snapshot"]["truncated"] is True

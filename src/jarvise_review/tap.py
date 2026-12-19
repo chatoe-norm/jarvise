@@ -1,4 +1,11 @@
-"""Read-only, on-demand review of Main signals and entry previews."""
+"""Read-only, on-demand review of Main signals and entry previews.
+
+Both taps review Main rows only (``assist_signal`` and Main one-tap entry
+intents), so they pass ``mode="main"``. Quick cards (``quick_scan_v1``) carry
+no review button, and adding one would change those cards; ``mode="quick"``
+and the shadow ``gate_check`` stay available on ``build_review_bundle`` until
+a Quick review entry point is approved.
+"""
 
 from __future__ import annotations
 
@@ -58,8 +65,8 @@ def review_signal_now(
     if settings is None:
         settings = load_trader_settings(quiet=True)
     if card is None:
-        card = card_from_signal(conn, dict(row), settings, now_ms=now_ms, as_of_ms=now_ms)
-    bundle = build_review_bundle(card, settings)
+        card = card_from_signal(conn, dict(row), settings, now_ms=now_ms, as_of_ms=now_ms, mode="main")
+    bundle = build_review_bundle(card, settings, mode="main")
     previous = conn.execute(
         "SELECT verdict FROM hermes_review WHERE signal_id = ? AND status = 'finished'",
         (signal_id,),
@@ -98,8 +105,8 @@ def review_intent_now(
             "target": preview["target"],
             "sent_at_ms": intent["created_at_ms"],
         }
-        card = card_from_signal(conn, row, settings, now_ms=now_ms, as_of_ms=now_ms)
-    return _format_review(build_review_bundle(card, settings), now_ms=now_ms)
+        card = card_from_signal(conn, row, settings, now_ms=now_ms, as_of_ms=now_ms, mode="main")
+    return _format_review(build_review_bundle(card, settings, mode="main"), now_ms=now_ms)
 
 
 def _format_review(bundle: Mapping[str, Any], *, now_ms: int, hermes_line: str | None = None) -> str:

@@ -30,13 +30,16 @@ from jarvise_context_mcp.constants import (
     DOCTRINE_COLLECTION,
     INTERVAL_MS,
     MACRO_STALE_AFTER_MS,
+    MARKET_SCAN_STALE_AFTER_MS,
     MARKET_STALE_MULTIPLIER,
     MAX_DIGEST_BYTES,
     MAX_DIGEST_FILES,
     MAX_DIGESTS,
     MAX_K,
     MAX_QUERY_CHARS,
+    MAX_ROWS,
     MAX_TEXT_CHARS,
+    QUICK_SCAN_STALE_AFTER_MS,
     SAFETY_MAX_AGE_MIN,
     SAFETY_MAX_SPREAD_BPS,
     SAFETY_MIN_DEPTH_USD,
@@ -52,6 +55,21 @@ _URL = re.compile(r"^\s*(https?://\S+)\s*$")
 _QUOTE_SUFFIXES = ("USDT", "USD", "BUSD", "USDC")
 # Distinct from an explicit None, which means the snapshot clock could not be read.
 _CLOCK_OMITTED: Any = object()
+
+
+def _as_int(value: Any) -> Any:
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return value
+
+
+def _cap_fetched(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+    if len(rows) > MAX_ROWS:
+        return rows[:MAX_ROWS], True
+    return rows, False
 
 
 def _base_coin(symbol: str) -> str:
@@ -766,6 +784,244 @@ class ContextTools:
             untrusted=True,
             next_cursor=nxt,
         )
+
+    def _table_exists(self, conn: sqlite3.Connection, name: str) -> bool:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (name,),
+        ).fetchone()
+        return row is not None
+
+    def _status_row(self, conn: sqlite3.Connection, table: str) -> dict[str, Any] | None:
+        if not self._table_exists(conn, table):
+            return None
+        row = conn.execute(f"SELECT status, as_of_ms, reason FROM {table} LIMIT 1").fetchone()
+        if row is None:
+            return None
+        as_of_raw = row["as_of_ms"]
+        try:
+            as_of_ms = int(as_of_raw)
+        except (TypeError, ValueError):
+            as_of_ms = None
+        return {
+            "status": str(row["status"] or "unavailable"),
+            "as_of_ms": as_of_ms,
+            "reason": str(row["reason"] or "") or None,
+        }
+
+    def scan_snapshot(self) -> dict[str, Any]:
+        """Latest published market-scan and Quick-scan rows."""
+        with self.store.session() as conn:
+            if conn is None:
+                return self._missing("scan_snapshot")
+            stamp, snap_stale = self._snapshot_clock(conn)
+            status = self._status_row(conn, "scan_status")
+            if status is None:
+                return self._envelope(
+                    "scan_snapshot",
+                    rows=[],
+                    source="context.db",
+                    as_of=None,
+                    stale=True,
+                    extra={"status": "unavailable", "reason": "scan_status_missing", "data_age_ms": None},
+                    snapshot_ts_ms=stamp,
+                    snapshot_stale=snap_stale,
+                )
+            as_of_ms = status["as_of_ms"]
+            age = None if as_of_ms is None else max(0, now_ms() - as_of_ms)
+            quick = self._status_row(conn, "quick_scan_status")
+            quick_status = "unavailable" if quick is None else quick["status"]
+            quick_as_of = None if quick is None else quick["as_of_ms"]
+            if quick_status == "ok" and self._source_stale(quick_as_of, QUICK_SCAN_STALE_AFTER_MS):
+                quick_status = "stale"
+            rows: list[dict[str, Any]] = []
+            truncated = False
+            if status["status"] not in {"unavailable", "failed"} and self._table_exists(conn, "scan_row"):
+                fetched: list[dict[str, Any]] = []
+                for row in conn.execute(
+                    """
+                    SELECT run_id, rank_by_volume, symbol, quote_volume, bars_4h, action,
+                           regime, confidence, analysis_bar_open_ms, skip_reason
+                    FROM scan_row
+                    ORDER BY rank_by_volume
+                    LIMIT ?
+                    """,
+                    (MAX_ROWS + 1,),
+                ):
+                    item = {key: row[key] for key in row.keys()}
+                    item["rank_by_volume"] = _as_int(item.get("rank_by_volume"))
+                    item["analysis_bar_open_ms"] = _as_int(item.get("analysis_bar_open_ms"))
+                    fetched.append(item)
+                rows, row_cut = _cap_fetched(fetched)
+                truncated = truncated or row_cut
+            hits: list[dict[str, Any]] = []
+            if quick_status in {"ok", "stale"} and self._table_exists(conn, "quick_scan_hit"):
+                fetched_hits: list[dict[str, Any]] = []
+                for row in conn.execute(
+                    """
+                    SELECT run_id, symbol, cohort, source_4h_ms, side, confidence, bar_open_ms,
+                           close, ema20, atr14, rsi14, tick_size, "limit", stop, tp1, tp2, reason
+                    FROM quick_scan_hit
+                    ORDER BY symbol
+                    LIMIT ?
+                    """,
+                    (MAX_ROWS + 1,),
+                ):
+                    item = {key: row[key] for key in row.keys()}
+                    item["source_4h_ms"] = _as_int(item.get("source_4h_ms"))
+                    item["bar_open_ms"] = _as_int(item.get("bar_open_ms"))
+                    fetched_hits.append(item)
+                hits, hit_cut = _cap_fetched(fetched_hits)
+                truncated = truncated or hit_cut
+            market_stale = self._source_stale(as_of_ms, MARKET_SCAN_STALE_AFTER_MS)
+            extra = {
+                "status": status["status"],
+                "reason": status["reason"],
+                "data_age_ms": age,
+                "quick_status": quick_status,
+                "quick_reason": None if quick is None else quick["reason"],
+                "quick_hits": hits,
+            }
+            if truncated:
+                extra["truncated"] = True
+            return self._envelope(
+                "scan_snapshot",
+                rows=rows,
+                source="assist-scan.db",
+                as_of=ms_iso(as_of_ms),
+                stale=market_stale or quick_status == "stale",
+                extra=extra,
+                snapshot_ts_ms=stamp,
+                snapshot_stale=snap_stale,
+            )
+
+    def quick_book(self) -> dict[str, Any]:
+        """Committed Quick positions and working orders. ``unavailable`` is not ``flat``."""
+        with self.store.session() as conn:
+            if conn is None:
+                return self._missing("quick_book")
+            stamp, snap_stale = self._snapshot_clock(conn)
+            status = self._status_row(conn, "quick_book_status")
+            if status is None:
+                return self._envelope(
+                    "quick_book",
+                    rows=[],
+                    source="context.db",
+                    as_of=None,
+                    stale=True,
+                    extra={
+                        "status": "unavailable",
+                        "reason": "quick_book_status_missing",
+                        "orders": [],
+                        "data_age_ms": None,
+                    },
+                    snapshot_ts_ms=stamp,
+                    snapshot_stale=snap_stale,
+                )
+            as_of_ms = status["as_of_ms"]
+            age = None if as_of_ms is None else max(0, now_ms() - as_of_ms)
+            positions: list[dict[str, Any]] = []
+            orders: list[dict[str, Any]] = []
+            truncated = False
+            if status["status"] != "unavailable":
+                if self._table_exists(conn, "quick_book_position"):
+                    fetched_positions: list[dict[str, Any]] = []
+                    for row in conn.execute(
+                        """
+                        SELECT intent_id, venue, symbol, side, state, planned_qty, updated_at_ms, mixed,
+                               planned_stop, recorded_stop, recorded_covered_qty, recorded_position_qty,
+                               stop_status, be_recorded, coverage_claim
+                        FROM quick_book_position
+                        ORDER BY updated_at_ms DESC
+                        LIMIT ?
+                        """,
+                        (MAX_ROWS + 1,),
+                    ):
+                        fetched_positions.append({key: row[key] for key in row.keys()})
+                    for item in fetched_positions:
+                        mixed = item.get("mixed")
+                        if mixed in ("", None, "True", "False", True, False):
+                            item["mixed"] = None
+                    positions, pos_cut = _cap_fetched(fetched_positions)
+                    truncated = truncated or pos_cut
+                if self._table_exists(conn, "quick_book_order"):
+                    fetched_orders: list[dict[str, Any]] = []
+                    for row in conn.execute(
+                        """
+                        SELECT attempt_id, intent_id, venue, symbol, leg, state, planned_slot, updated_at_ms
+                        FROM quick_book_order
+                        ORDER BY updated_at_ms DESC
+                        LIMIT ?
+                        """,
+                        (MAX_ROWS + 1,),
+                    ):
+                        fetched_orders.append({key: row[key] for key in row.keys()})
+                    orders, order_cut = _cap_fetched(fetched_orders)
+                    truncated = truncated or order_cut
+                published = conn.execute("SELECT truncated FROM quick_book_status LIMIT 1").fetchone()
+                if published is not None and str(published["truncated"] or "") in {"True", "true", "1"}:
+                    truncated = True
+            extra = {
+                "status": status["status"],
+                "reason": status["reason"],
+                "orders": orders,
+                "data_age_ms": age,
+                "coverage_claim": "recorded_only",
+            }
+            if truncated:
+                extra["truncated"] = True
+            return self._envelope(
+                "quick_book",
+                rows=positions,
+                source="quick_book",
+                as_of=ms_iso(as_of_ms),
+                stale=self._source_stale(as_of_ms, STALE_AFTER_MS),
+                extra=extra,
+                snapshot_ts_ms=stamp,
+                snapshot_stale=snap_stale,
+            )
+
+    def journal_summary(self) -> dict[str, Any]:
+        """Summarized recent journal rows. Notes stay unpublished."""
+        with self.store.session() as conn:
+            if conn is None:
+                return self._missing("journal_summary")
+            stamp, snap_stale = self._snapshot_clock(conn)
+            status = self._status_row(conn, "journal_status")
+            if status is None:
+                return self._envelope(
+                    "journal_summary",
+                    rows=[],
+                    source="context.db",
+                    as_of=None,
+                    stale=True,
+                    extra={"status": "unavailable", "reason": "journal_status_missing", "data_age_ms": None},
+                    snapshot_ts_ms=stamp,
+                    snapshot_stale=snap_stale,
+                )
+            as_of_ms = status["as_of_ms"]
+            age = None if as_of_ms is None else max(0, now_ms() - as_of_ms)
+            rows: list[dict[str, Any]] = []
+            if status["status"] != "unavailable" and self._table_exists(conn, "journal_summary"):
+                for row in conn.execute(
+                    """
+                    SELECT symbol, side, grade, mistake_tags, net_r_real, status, as_of_ms
+                    FROM journal_summary
+                    LIMIT ?
+                    """,
+                    (MAX_ROWS,),
+                ):
+                    rows.append({key: row[key] for key in row.keys()})
+            return self._envelope(
+                "journal_summary",
+                rows=rows,
+                source="journal_summary",
+                as_of=ms_iso(as_of_ms),
+                stale=self._source_stale(as_of_ms, STALE_AFTER_MS),
+                extra={"status": status["status"], "reason": status["reason"], "data_age_ms": age},
+                snapshot_ts_ms=stamp,
+                snapshot_stale=snap_stale,
+            )
 
     def _digest_files(self) -> list[tuple[Path, int]]:
         """Newest regular ``*.md`` files in the Hermes publish directory.

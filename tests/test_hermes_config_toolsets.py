@@ -361,7 +361,7 @@ def _replace_mcp(mod: object, interior: str) -> str:
 
 
 def test_template_include_matches_the_context_tool_allowlist() -> None:
-    """tools.include is the eight context tools, in TOOL_NAMES order."""
+    """tools.include is the context tools, in TOOL_NAMES order."""
     from jarvise_context_mcp.constants import DOCTRINE_TOOL, TOOL_NAMES
 
     mod = _load()
@@ -3007,8 +3007,9 @@ def test_flag_on_round7_inputs_stay_refused(
 # and a post-replace directory fsync that is not rollback_uncommitted.
 # Flag-on directory-fsync result recorded at a629a7e before this round.
 # Re-recorded when tools.include gained session_clock_info and external_macro_snapshot.
+# Re-recorded when tools.include gained scan_snapshot, quick_book, and journal_summary.
 # Dropping those two lines restores d5fca3710fd11a30ce04f53d7f29bca362006b215b88343ad2f8b5006f11e87c.
-_FLAG_ON_DIR_FSYNC_SHA256 = "ec8454125d1125c87ce3f66f88031fbd0d7025cab59d851a9e003bc791f10ea1"
+_FLAG_ON_DIR_FSYNC_SHA256 = "a7c7d9c9a7ecea50919ef19ba91c13056477f3900ea4de10b636f85672a19410"
 _R8_ENDINGS = ("lf", "crlf", "cr", "mixed", "bom")
 _R8_FLAGS = ("unset", "0")
 
