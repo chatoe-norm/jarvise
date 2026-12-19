@@ -2497,6 +2497,10 @@ class _ReaderAdapter:
             algo_id=algo_id,
         )
 
+    def public_read(self, path: str, pairs: Any = (), *, timeout_s: int | None = None) -> Any:
+        """Unsigned klines and mark reads (PR-5b) on this reader's own stamped venue transport."""
+        return self._reader._transport.public_read(path, pairs, timeout_s=timeout_s)
+
     def last_price(self, symbol: str, *, timeout_s: int = 3) -> Decimal | None:
         body = self._reader._transport.public_read(
             "/fapi/v1/ticker/price",

@@ -38,8 +38,8 @@ from jarvise_assist.quick_live.protect_core import (
     leg_ids,
     next_leg_index,
     notify,
-    planned_stop_level,
     replace_failures,
+    restored_stop_level,
     send_write,
     sync_attempts,
     take_checkpoint,
@@ -209,7 +209,8 @@ def _filters(ctx: ProtectCtx) -> tuple[Decimal, Decimal, Decimal] | None:
 
 def _place_once(ctx: ProtectCtx, cp: Checkpoint) -> RestoreResult:
     """One placement from a complete checkpoint. Returns ``reread`` to ask for another read."""
-    level = planned_stop_level(ctx.conn, ctx.intent_id)
+    # The confirmed stop, or the break-even level once the bot moved it (PR-5b, tighten only).
+    level = restored_stop_level(ctx.conn, ctx.intent_id)
     if level is None:
         emit(ctx, "protect_restore", "blocked", reason="no_level")
         notify(ctx, "unprotected_blocked")

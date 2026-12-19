@@ -90,6 +90,11 @@ _EVENT_KINDS = frozenset(
         "protect_ladder",
         # PR-5a: the ``quick_reduction_alloc`` rule one plan froze at its first ingest.
         "alloc_rule",
+        # PR-5b: the manage journal (plan, post-fill, break-even, time stop), the mark samples and
+        # the sticky "threshold reached" fact (``protect_manage``).
+        "protect_manage",
+        "protect_mfe",
+        "protect_reached",
     }
 )
 # Binance newClientOrderId limit. Same rule as Main ``client_order_id``
@@ -827,6 +832,7 @@ def set_inert_override(
     _require_monitor_backoff(entry.key, trial)
     _require_policy_invariants(conn, entry.key, trial)
     _require_tp_invariants(conn, entry.key, trial)
+    _require_pr5b_invariants(entry.key, trial)
     merged = build_fence_settings(trial)
     build_transport_settings(trial)
     _require_guard_invariants(entry.key, trial)
@@ -838,9 +844,11 @@ def set_inert_override(
         _require_monitor_backoff(entry.key, trial)
         _require_policy_invariants(conn, entry.key, trial)
         _require_tp_invariants(conn, entry.key, trial)
+        derived = _require_pr5b_invariants(entry.key, trial)
         build_fence_settings(trial)
         build_transport_settings(trial)
         _require_guard_invariants(entry.key, trial)
+        _sync_candles(conn, derived, wall)
         conn.execute(
             """
             INSERT INTO assist_quick_inert_setting (key, value, source, updated_at_ms)
@@ -891,6 +899,7 @@ def clear_inert_override(
     del trial[entry.key]
     _require_policy_invariants(conn, entry.key, trial)
     _require_tp_invariants(conn, entry.key, trial)
+    _require_pr5b_invariants(entry.key, trial)
     merged = build_fence_settings(trial)
     build_transport_settings(trial)
     _require_guard_invariants(entry.key, trial)
@@ -904,9 +913,11 @@ def clear_inert_override(
         del trial[entry.key]
         _require_policy_invariants(conn, entry.key, trial)
         _require_tp_invariants(conn, entry.key, trial)
+        derived = _require_pr5b_invariants(entry.key, trial)
         build_fence_settings(trial)
         build_transport_settings(trial)
         _require_guard_invariants(entry.key, trial)
+        _sync_candles(conn, derived, wall)
         conn.execute("DELETE FROM assist_quick_inert_setting WHERE key=?", (entry.key,))
         _event(
             conn,
@@ -3285,6 +3296,66 @@ def _require_tp_invariants(
     problem = tp2_problem(stored_tp1_r(conn), parsed)
     if problem is not None:
         raise ValueError(f"tp_invariant:{problem}")
+
+
+_TS_GRID_KEYS = frozenset({"quick_time_stop_minutes", "quick_time_stop_tf"})
+_POSTFILL_KEYS = frozenset({"quick_postfill_trim_pct", "quick_postfill_close_pct"})
+_TS_CANDLES_KEY = "quick_time_stop_candles"
+
+
+def _merged_text(key: str, overrides: dict[str, str]) -> str:
+    return overrides[key] if key in overrides else default_inert_text(key)
+
+
+def _require_pr5b_invariants(key: str, overrides: dict[str, str]) -> int | None:
+    """PR-5b rules on the merged settings. Returns the derived candle count for a grid write, else None.
+
+    A grid write (minutes or tf) must still tile into whole bars inside 2-48
+    bars and 5-720 minutes, or it is refused with ``time_stop_invariant``; the
+    candle count is then re-derived from it, so no single key is stuck behind
+    the other two. The postfill pair keeps close above trim (``postfill_invariant``).
+    """
+    from jarvise_assist.quick_live.manage_rules import grid_candles, postfill_problem
+
+    if key in _POSTFILL_KEYS:
+        trim = parse_stored_inert(
+            "quick_postfill_trim_pct", _merged_text("quick_postfill_trim_pct", overrides)
+        )
+        close = parse_stored_inert(
+            "quick_postfill_close_pct", _merged_text("quick_postfill_close_pct", overrides)
+        )
+        if type(trim) is not int or type(close) is not int:
+            raise ValueError(f"postfill_invariant:{key}")
+        problem = postfill_problem(trim, close)
+        if problem is not None:
+            raise ValueError(f"postfill_invariant:{problem}")
+        return None
+    if key not in _TS_GRID_KEYS:
+        return None
+    tf = parse_stored_inert("quick_time_stop_tf", _merged_text("quick_time_stop_tf", overrides))
+    minutes = parse_stored_inert(
+        "quick_time_stop_minutes", _merged_text("quick_time_stop_minutes", overrides)
+    )
+    if type(tf) is not str or type(minutes) is not int:
+        raise ValueError(f"time_stop_invariant:{key}")
+    return grid_candles(tf, minutes)
+
+
+def _sync_candles(conn: sqlite3.Connection, candles: int | None, now_ms: int) -> None:
+    """Write the derived ``quick_time_stop_candles`` in the caller's transaction (no minutes echo)."""
+    if candles is None:
+        return
+    from jarvise_assist.quick_config import set_quick_config
+
+    set_quick_config(
+        conn,
+        _TS_CANDLES_KEY,
+        candles,
+        source="time-stop-sync",
+        now_ms=now_ms,
+        commit=False,
+        skip_cross_key=True,
+    )
 
 
 def _require_backoff_pair(overrides: dict[str, str]) -> None:

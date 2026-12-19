@@ -653,9 +653,17 @@ _SWAP_QUIET = frozenset({"swap_watermark", "swap_busy", "swap_unresolved"})
 
 
 def _swap_stop(
-    ctx: ProtectCtx, cp: Checkpoint, prior: tuple[StopView, str, str], target: Decimal
+    ctx: ProtectCtx,
+    cp: Checkpoint,
+    prior: tuple[StopView, str, str],
+    target: Decimal,
+    move_to: Decimal | None = None,
 ) -> LadderResult | None:
-    """Place the right-sized stop next to our one larger stop, verify it, re-read, then cancel the old."""
+    """Place the right-sized stop next to our one larger stop, verify it, re-read, then cancel the old.
+
+    ``move_to`` (PR-5b break-even) puts the new stop at a tighter trigger than the old one. The
+    swap proof still refuses a looser trigger, a growing quantity and anything unverified.
+    """
     from jarvise_assist.quick_live.fence import StopSwapProof
     from jarvise_assist.quick_live.protect_restore import _accept, _crossed, _verify_state
 
@@ -674,7 +682,8 @@ def _swap_stop(
         emit(ctx, EVENT, "blocked", reason="swap_prior", target=stop.order_id)
         return _oversize(ctx, cp, [prior], "swap_prior")
     trigger = stop.trigger
-    if cp.mark is None or _crossed(cp.side, trigger, cp.mark):
+    new_trigger = trigger if move_to is None else move_to
+    if cp.mark is None or _crossed(cp.side, trigger, cp.mark) or _crossed(cp.side, new_trigger, cp.mark):
         # A stop at a crossed trigger is not cover; the restore and close rules own that.
         emit(ctx, EVENT, "blocked", reason="swap_mark", target=stop.order_id)
         return None
@@ -687,7 +696,7 @@ def _swap_stop(
         prior_qty=stop.qty,
         prior_trigger=trigger,
         qty=target,
-        trigger=trigger,
+        trigger=new_trigger,
         bot_qty=cp.bot_qty,
         exchange_qty=cp.exchange_qty if cp.exchange_qty is not None else Decimal("0"),
         generation=cp.generation,
@@ -703,11 +712,11 @@ def _swap_stop(
         leg_gen=index,
         attempt_id=attempt_id,
         client_id=client_id,
-        op=_algo_op(ctx, side, target, trigger, "STOP_MARKET", client_id),
+        op=_algo_op(ctx, side, target, new_trigger, "STOP_MARKET", client_id),
         swap=proof,
     )
     if sent.dry_run:
-        emit(ctx, EVENT, "dry_run", leg="sl", qty=str(target), trigger=str(trigger))
+        emit(ctx, EVENT, "dry_run", leg="sl", qty=str(target), trigger=str(new_trigger))
         notify(ctx, "dry_run_write", once=True)
         return LadderResult("dry_run", "stop_swap")
     if not sent.sent:
@@ -722,7 +731,7 @@ def _swap_stop(
         return LadderResult("waiting", "swap_rejected")
     verdict = "not_on_book"
     if sent.state in {"ACCEPTED_NOT_TERMINAL", "UNKNOWN_HELD"}:
-        verdict = _verify_state(ctx, client_id, side, target, trigger)
+        verdict = _verify_state(ctx, client_id, side, target, new_trigger)
     if verdict != "ok":
         # Possibly on the wire: both stops may rest. Never re-sent; the old one is kept.
         emit(ctx, EVENT, "stop_swap_unverified", attempt_id=attempt_id, verdict=verdict, state=sent.state)
@@ -731,7 +740,7 @@ def _swap_stop(
         return LadderResult("waiting", "swap_unverified")
     if sent.state == "UNKNOWN_HELD":
         _accept(ctx, attempt_id)
-    emit(ctx, EVENT, "stop_swap_placed", attempt_id=attempt_id, qty=str(target), trigger=str(trigger))
+    emit(ctx, EVENT, "stop_swap_placed", attempt_id=attempt_id, qty=str(target), trigger=str(new_trigger))
     # Re-read before the cancel: the new stop must cover the fresh bot residual on its own.
     fresh = take_checkpoint(ctx)
     placed = next((item for item in fresh.stops if item.order_id == client_id and not item.owner), None)
@@ -750,7 +759,8 @@ def _swap_stop(
         # Both stops stay; the next look finds the exact one and retries the cancel only.
         return done
     emit(ctx, EVENT, "stop_resized", qty=str(target), attempt_id=attempt_id)
-    notify(ctx, "ladder_resized")
+    if move_to is None:
+        notify(ctx, "ladder_resized")
     return LadderResult("progress", "stop_swapped")
 
 

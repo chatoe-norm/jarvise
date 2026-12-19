@@ -51,6 +51,7 @@ TASK_OWNER = "owner"
 TASK_EVIDENCE = "evidence"
 TASK_PAPER = "paper"
 TASK_LADDER = "ladder"
+TASK_MANAGE = "manage"
 
 _PRIORITY = {
     TASK_RESTORE: 0,
@@ -59,6 +60,7 @@ _PRIORITY = {
     TASK_EVIDENCE: 1,
     TASK_OWNER: 2,
     TASK_LADDER: 3,
+    TASK_MANAGE: 3,
     TASK_PAPER: 3,
 }
 _SETTLE_STATES = frozenset({"EXITING", "SETTLING", "SETTLE_PENDING"})
@@ -97,11 +99,16 @@ def choose_task(
     account_fp: str,
     symbol: str,
     actions: Sequence[GuardAction],
+    *,
+    now_ms: int | None = None,
+    manage: bool = False,
 ) -> Task | None:
     """Which protective task, if any, one symbol's decided actions call for.
 
     The stored lifecycle state wins: a SETTLING intent settles, and a released,
     detached or quarantined intent is never restored or closed by the guard.
+    ``manage`` (PR-5b, off unless the guard turns it on) adds the manage task
+    after every protective need and before the ladder.
     """
     intent_id, state = stored_intent_state(conn, venue, account_fp, symbol)
     kinds = {item.kind for item in actions}
@@ -154,6 +161,11 @@ def choose_task(
     # (a database check; it starts no read of its own).
     from jarvise_assist.quick_live.protect_ladder import ladder_due
 
+    if manage and now_ms is not None:
+        from jarvise_assist.quick_live.protect_manage import manage_due
+
+        if manage_due(conn, venue, account_fp, symbol, intent_id, state, kinds, now_ms):
+            return Task(TASK_MANAGE, venue, account_fp, symbol, intent_id, immediate=True)
     if ladder_due(conn, venue, account_fp, symbol, intent_id, state, list(actions)):
         return Task(TASK_LADDER, venue, account_fp, symbol, intent_id, immediate=True)
     return None
@@ -180,6 +192,10 @@ def run_task(ctx: ProtectCtx, kind: str) -> str:
             from jarvise_assist.quick_live.protect_ladder import run_ladder
 
             return run_ladder(ctx).status
+        if kind == TASK_MANAGE:
+            from jarvise_assist.quick_live.protect_manage import run_manage
+
+            return run_manage(ctx).status
         if kind == TASK_PAPER:
             from jarvise_assist.quick_live.protect_paper import run_dryrun_checkpoint
 
@@ -207,6 +223,7 @@ class ProtectHooks:
         paper_reads: Callable[[sqlite3.Connection, str], Any] | None = None,
         entry_types: str = "market",
         concurrent_reads: bool = False,
+        manage: bool = False,
     ) -> None:
         # True only when ``reader_factory`` builds a fresh, thread-owned reader
         # on every call (the production default factory does). The read pass
@@ -237,6 +254,11 @@ class ProtectHooks:
         self._pool: ThreadPoolExecutor | None = None
         self._runner = runner
         self._max_threads = max_threads
+        # PR-5b: the manage task and the mark sampler. Off unless the guard turns it on, so a
+        # hook built without it behaves exactly as PR-5a did.
+        self._manage = manage
+        self._sampling: set[tuple[str, str, str]] = set()
+        self._sampler: ThreadPoolExecutor | None = None
 
     def fast_lane_ids(self, conn: sqlite3.Connection, venue: str, account_fp: str) -> list[str]:
         """The PR-6 seam: working limits a fast lane would own. DB-only, sends nothing.
@@ -271,20 +293,24 @@ class ProtectHooks:
         now_ms: int,
     ) -> str:
         """Called by the read pass. Never waits and never raises."""
-        del now_ms
         if self._db_path == "":
             # An in-memory database cannot be opened again by a task thread.
             return "no_file_db"
+        task: Task | None = None
+        settings: Any = None
         try:
-            task = choose_task(conn, venue, account_fp, symbol, actions)
-            if task is None:
-                return "none"
-            task = replace(task, gate=current_write_gate())
-            settings = load_protect_settings(conn)
+            task = choose_task(conn, venue, account_fp, symbol, actions, now_ms=now_ms, manage=self._manage)
+            if task is not None:
+                task = replace(task, gate=current_write_gate())
+                settings = load_protect_settings(conn)
         except (sqlite3.Error, ValueError, TypeError) as exc:
             logger.warning("quick protect select failed: %s", type(exc).__name__)
             return "error"
-        return self._enqueue(task, settings)
+        started = "none" if task is None else self._enqueue(task, settings)
+        if self._manage:
+            # After the protective choice, so a sample's gate can never delay a restore or a close.
+            self._maybe_sample(conn, venue, account_fp, symbol, now_ms)
+        return started
 
     def on_paper_symbol(
         self, conn: sqlite3.Connection, venue: str, account_fp: str, symbol: str, now_ms: int
@@ -309,6 +335,86 @@ class ProtectHooks:
             logger.warning("quick protect paper select failed: %s", type(exc).__name__)
             return "error"
         return self._enqueue(task, settings)
+
+    def _maybe_sample(
+        self, conn: sqlite3.Connection, venue: str, account_fp: str, symbol: str, now_ms: int
+    ) -> str:
+        """Queue one mark sample for an open trade. DB-only gate; the read runs on its own lane.
+
+        The lane is one worker apart from the protective pool, with one job per symbol at a
+        time, so a slow public read never delays a protective write or a read pass. A paper
+        route never samples. Never raises.
+        """
+        from jarvise_assist.quick_live.protect_manage import sample_due
+
+        try:
+            route = self._route(self._guard_mode, venue)
+            if not route.allowed or route.kind == ROUTE_PAPER or venue == "paper":
+                return "none"
+            intent_id, state = stored_intent_state(conn, venue, account_fp, symbol)
+            if intent_id is None or not sample_due(conn, venue, account_fp, symbol, intent_id, state, now_ms):
+                return "none"
+            key = (venue, account_fp, symbol)
+            with self._lock:
+                if key in self._sampling:
+                    return "dedup"
+                self._sampling.add(key)
+            gate = current_write_gate()
+        except Exception as exc:  # sampling is never allowed to break the protective pass
+            logger.warning("quick sample select failed: %s", type(exc).__name__)
+            return "error"
+
+        def work() -> None:
+            try:
+                self._sample(venue, account_fp, symbol, intent_id, gate)
+            except Exception as exc:  # a sample never takes the pass down
+                logger.warning("quick sample failed: %s", type(exc).__name__)
+            finally:
+                with self._lock:
+                    self._sampling.discard(key)
+
+        if self._runner is not None:
+            self._runner(work)
+            return "started"
+        if self._sampler is None:
+            self._sampler = ThreadPoolExecutor(max_workers=1, thread_name_prefix="quick-sample")
+        self._sampler.submit(work)
+        return "started"
+
+    def _sample(self, venue: str, account_fp: str, symbol: str, intent_id: str, gate: Any) -> str:
+        """Own connection and reader on the stamped venue; one unsigned mark read."""
+        import time as _time
+
+        from jarvise_assist.quick_live.alerts import pop_write_gate, push_write_gate
+        from jarvise_assist.quick_live.guard import JobPermit, _bind_reader, _close_reader, open_owned
+        from jarvise_assist.quick_live.protect_manage import take_sample
+
+        route = self._route(self._guard_mode, venue)
+        if not route.allowed or route.kind == ROUTE_PAPER:
+            return "none"
+        permit = JobPermit(gate)
+        token = push_write_gate(permit)
+        conn = open_owned(Path(self._db_path), permit, migrate_schema=False)
+        bound: Any = None
+        try:
+            reader, _why = self._reader_factory(venue, conn, account_fp)
+            if reader is None:
+                return "reader_unavailable"
+            bound = _bind_reader(reader)
+            return take_sample(
+                conn,
+                bound,
+                venue=venue,
+                account_fp=account_fp,
+                symbol=symbol,
+                intent_id=intent_id,
+                now_ms=int(_time.time() * 1000),
+            )
+        finally:
+            if bound is not None:
+                _close_reader(bound)
+            conn.close()
+            pop_write_gate(token)
 
     def _enqueue(self, task: Task, settings: Any) -> str:
         with self._lock:
@@ -367,6 +473,9 @@ class ProtectHooks:
         if self._pool is not None:
             self._pool.shutdown(wait=False, cancel_futures=True)
             self._pool = None
+        if self._sampler is not None:
+            self._sampler.shutdown(wait=False, cancel_futures=True)
+            self._sampler = None
 
     def execute(self, task: Task) -> str:
         """Open this task's own connection, reader and writer, then run it."""

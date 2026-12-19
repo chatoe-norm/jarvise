@@ -250,6 +250,43 @@ def planned_stop_level(conn: sqlite3.Connection, intent_id: str) -> Decimal | No
     return decimal_or_none(preview.get("stop"), positive=True)
 
 
+def restored_stop_level(conn: sqlite3.Connection, intent_id: str) -> Decimal | None:
+    """The level a lost stop is re-placed at: the confirmed stop, or the break-even level once moved.
+
+    A break-even move (PR-5b) is stored as a ``protect_manage`` ``be`` event with
+    ``outcome`` of ``moved`` or ``already``; the newest one wins. Tighten only: a stored level that is
+    not on the profit side of the confirmed stop is ignored.
+    """
+    planned = planned_stop_level(conn, intent_id)
+    if planned is None:
+        return None
+    try:
+        rows = conn.execute(
+            "SELECT detail_json FROM assist_quick_event WHERE intent_id=? AND kind='protect_manage' ORDER BY id DESC",
+            (intent_id,),
+        ).fetchall()
+    except sqlite3.Error:
+        return planned
+    for row in rows:
+        try:
+            detail = json.loads(str(row["detail_json"] or "{}"))
+        except json.JSONDecodeError:
+            continue
+        if (
+            not isinstance(detail, dict)
+            or detail.get("step") != "be"
+            or detail.get("outcome") not in {"moved", "already"}
+        ):
+            continue
+        level = decimal_or_none(detail.get("level"), positive=True)
+        side = detail.get("side")
+        if level is None or side not in {"long", "short"}:
+            return planned
+        tighter = level > planned if side == "long" else level < planned
+        return level if tighter else planned
+    return planned
+
+
 def decimal_or_none(value: object, *, positive: bool = False) -> Decimal | None:
     if value is None or type(value) is bool:
         return None
