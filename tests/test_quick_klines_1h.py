@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -177,27 +178,38 @@ def test_invalid_symbol_does_not_fetch() -> None:
     assert get.calls == []
 
 
-def test_batch_isolates_fetch_error_rate_limit_and_keeps_healthy_bars() -> None:
+def test_batch_isolates_fetch_error_and_keeps_healthy_bars() -> None:
     healthy = _http_rows(_closed_bars())
-    request = httpx.Request("GET", "https://fapi.binance.com/fapi/v1/klines")
 
     def get(path: str, params: dict[str, object], timeout: float) -> object:
-        symbol = str(params["symbol"])
-        if symbol == "ETHUSDT":
+        if params["symbol"] == "ETHUSDT":
             raise RuntimeError("boom")
-        if symbol == "SOLUSDT":
-            response = httpx.Response(429, request=request)
-            raise httpx.HTTPStatusError("rate", request=request, response=response)
         return healthy
 
-    results = {
-        row.symbol: row
-        for row in load_1h_klines_batch(["BTCUSDT", "ETHUSDT", "SOLUSDT"], now_ms=NOW, get=get)
-    }
+    results = {row.symbol: row for row in load_1h_klines_batch(["BTCUSDT", "ETHUSDT"], now_ms=NOW, get=get)}
     assert results["BTCUSDT"].ok is True
     assert results["BTCUSDT"].bars
     assert results["ETHUSDT"].ok is False
     assert results["ETHUSDT"].reason == "fetch_error"
+
+
+def test_batch_isolates_rate_limit_and_keeps_healthy_bars() -> None:
+    healthy = _http_rows(_closed_bars())
+    request = httpx.Request("GET", "https://fapi.binance.com/fapi/v1/klines")
+    healthy_done = threading.Event()
+
+    def get(path: str, params: dict[str, object], timeout: float) -> object:
+        if params["symbol"] == "SOLUSDT":
+            assert healthy_done.wait(2)
+            response = httpx.Response(429, request=request)
+            raise httpx.HTTPStatusError("rate", request=request, response=response)
+        payload = healthy
+        healthy_done.set()
+        return payload
+
+    results = {row.symbol: row for row in load_1h_klines_batch(["BTCUSDT", "SOLUSDT"], now_ms=NOW, get=get)}
+    assert results["BTCUSDT"].ok is True
+    assert results["BTCUSDT"].bars
     assert results["SOLUSDT"].ok is False
     assert results["SOLUSDT"].reason == "rate_limit"
 
