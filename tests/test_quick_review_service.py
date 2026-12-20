@@ -2831,3 +2831,221 @@ def test_missing_account_null_manual_risk_fails_closed_without_raising(
     assert (
         "account_missing" in {row["code"] for row in result["reasons"]} or result["decision"] == "unavailable"
     )
+
+
+def test_settings_and_manual_risk_share_one_main_snapshot(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _set_main_risk_pct(path, "1.0")
+    _disable_day_caps(path)
+    _insert_open_trade(
+        path,
+        trade_id="t-snap",
+        registration_id="r-snap",
+        symbol="ETHUSDT",
+        side="long",
+        risk_usdt="170",
+    )
+    conn = sqlite3.connect(path)
+    mode = conn.execute("PRAGMA journal_mode").fetchone()
+    conn.close()
+    assert str(mode[0]).lower() == "wal"
+
+    @dataclass
+    class MutatingReader(FakeReader):
+        def usdt_wallet_and_available(self) -> tuple[Decimal, Decimal]:
+            writer = sqlite3.connect(path)
+            try:
+                writer.execute("UPDATE assist_settings SET risk_pct=0.5 WHERE id=1")
+                writer.execute("UPDATE assist_quick_trade SET risk_usdt=80 WHERE id='t-snap'")
+                writer.commit()
+            finally:
+                writer.close()
+            return self.wallet, self.available
+
+    result = _preview(
+        path,
+        reader=MutatingReader(wallet=Decimal("10000"), available=Decimal("10000")),
+        risk_pct=Decimal("0.5"),
+    )
+    later = sqlite3.connect(path)
+    try:
+        risk_pct = later.execute("SELECT risk_pct FROM assist_settings WHERE id=1").fetchone()[0]
+        manual = later.execute("SELECT risk_usdt FROM assist_quick_trade WHERE id='t-snap'").fetchone()[0]
+    finally:
+        later.close()
+    assert float(risk_pct) == 0.5
+    assert float(manual) == 80.0
+    assert result["can_submit"] is False
+    assert result["decision"] != "pass"
+    assert "portfolio_cap" in _codes(result)
+
+
+def _seed_scan_schema(scan: Path) -> None:
+    conn = sqlite3.connect(scan)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS scan_run (
+                run_id INTEGER PRIMARY KEY,
+                started_ms INTEGER NOT NULL,
+                finished_ms INTEGER,
+                top_n INTEGER NOT NULL,
+                status TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS scan_row (
+                run_id INTEGER NOT NULL,
+                rank_by_volume INTEGER NOT NULL,
+                symbol TEXT NOT NULL,
+                quote_volume REAL NOT NULL,
+                bars_4h INTEGER NOT NULL,
+                action TEXT,
+                regime TEXT,
+                confidence REAL,
+                analysis_bar_open_ms INTEGER,
+                skip_reason TEXT,
+                PRIMARY KEY (run_id, rank_by_volume),
+                UNIQUE (run_id, symbol)
+            );
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _publish_scan_trend(scan: Path, symbol: str, action: str = "long") -> None:
+    conn = sqlite3.connect(scan)
+    try:
+        conn.execute(
+            """
+            INSERT INTO scan_run (run_id, started_ms, finished_ms, top_n, status)
+            VALUES (1, ?, ?, 10, 'complete')
+            """,
+            (_NOW - 1_000, _NOW - 500),
+        )
+        conn.execute(
+            """
+            INSERT INTO scan_row
+            (run_id, rank_by_volume, symbol, quote_volume, bars_4h, action, regime,
+             confidence, analysis_bar_open_ms, skip_reason)
+            VALUES (1, 1, ?, 1000, 80, ?, 'trend', 0.8, ?, NULL)
+            """,
+            (symbol, action, _ANALYSIS_TS),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _market_only_scan_setup(path: Path) -> Path:
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT OR REPLACE INTO assist_quick_config (key, value, updated_at_ms) VALUES ('quick_exec_universe', 'any', ?)",
+        (_NOW,),
+    )
+    groups = "crypto=ADAUSDT,AVAXUSDT,BNBUSDT,BTCUSDT,DOGEUSDT,ETHUSDT,LINKUSDT,SOLUSDT,XRPUSDT;gold=PAXGUSDT"
+    conn.execute(
+        "INSERT OR REPLACE INTO assist_quick_inert_setting (key, value, source, updated_at_ms) VALUES (?, ?, 'test', ?)",
+        ("quick_corr_groups", groups, _NOW),
+    )
+    conn.commit()
+    conn.close()
+    selected = path.parent / "selected-scan.db"
+    conn = sqlite3.connect(selected)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS market_technicals (
+                symbol TEXT NOT NULL,
+                timestamp INTEGER NOT NULL,
+                timeframe TEXT NOT NULL,
+                open REAL, high REAL, low REAL, close REAL, volume REAL,
+                PRIMARY KEY (symbol, timestamp, timeframe)
+            )
+            """
+        )
+        _seed_candles(conn, "LINKUSDT", include_1h=True)
+        conn.commit()
+    finally:
+        conn.close()
+    _seed_scan_schema(selected)
+    default_scan = path.parent / "assist-scan.db"
+    _seed_scan_candles(path, "LINKUSDT")
+    _seed_scan_schema(default_scan)
+    _publish_scan_trend(default_scan, "LINKUSDT", "long")
+    return selected
+
+
+def test_review_does_not_fallback_to_default_scan_trend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    selected = _market_only_scan_setup(path)
+    monkeypatch.setenv("JARVISE_ASSIST_MARKET_SCAN", "on")
+    latest_calls: list[object] = []
+    real_latest = __import__("jarvise_assist.quick_regime", fromlist=["latest_scan"]).latest_scan
+
+    def wrapped_latest(*args: Any, **kwargs: Any) -> Any:
+        latest_calls.append((args, kwargs))
+        return real_latest(*args, **kwargs)
+
+    monkeypatch.setattr("jarvise_assist.quick_regime.latest_scan", wrapped_latest)
+    result = preview_order(
+        path,
+        "LINKUSDT",
+        "long",
+        entry=Decimal("100"),
+        stop=Decimal("99"),
+        reader=FakeReader(),
+        now_ms=_NOW,
+        leverage=5,
+        scan_db_path=selected,
+    )
+    assert latest_calls == []
+    assert result["entry"] is not None
+    assert result["size"] is not None
+    assert Decimal(str(result["risk_pct"])) == Decimal("0.25")
+
+
+def test_scan_run_published_after_snapshot_is_not_consumed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    selected = _market_only_scan_setup(path)
+    monkeypatch.setenv("JARVISE_ASSIST_MARKET_SCAN", "on")
+    latest_calls: list[object] = []
+    real_latest = __import__("jarvise_assist.quick_regime", fromlist=["latest_scan"]).latest_scan
+
+    def wrapped_latest(*args: Any, **kwargs: Any) -> Any:
+        latest_calls.append((args, kwargs))
+        return real_latest(*args, **kwargs)
+
+    monkeypatch.setattr("jarvise_assist.quick_regime.latest_scan", wrapped_latest)
+    real_scan_snapshot = __import__(
+        "jarvise_assist.quick_review_service", fromlist=["_scan_snapshot"]
+    )._scan_snapshot
+
+    def publish_then_snapshot(scan_conn: sqlite3.Connection | None, now_ms: int) -> Any:
+        _publish_scan_trend(selected, "LINKUSDT", "long")
+        return real_scan_snapshot(scan_conn, now_ms)
+
+    monkeypatch.setattr("jarvise_assist.quick_review_service._scan_snapshot", publish_then_snapshot)
+    result = preview_order(
+        path,
+        "LINKUSDT",
+        "long",
+        entry=Decimal("100"),
+        stop=Decimal("99"),
+        reader=FakeReader(),
+        now_ms=_NOW,
+        leverage=5,
+        scan_db_path=selected,
+    )
+    assert latest_calls == []
+    assert result["entry"] is not None
+    assert result["size"] is not None
+    assert Decimal(str(result["risk_pct"])) == Decimal("0.25")

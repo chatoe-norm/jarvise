@@ -262,17 +262,6 @@ def preview_order(
 
     scan_conn: sqlite3.Connection | None = None
     try:
-        settings = _read_assist_settings(conn)
-        if settings is None:
-            reasons.append(_reason("settings_missing", "block", source="assist_settings"))
-            return _empty_preview(reasons, freshness, decision="unavailable")
-
-        try:
-            cfg = get_quick_config(conn).values
-        except sqlite3.Error:
-            reasons.append(_reason("settings_missing", "block", source="assist_quick_config"))
-            return _empty_preview(reasons, freshness, decision="unavailable")
-
         reader_is_default = reader is None
         client = reader if reader is not None else _default_reader()
         if client is None:
@@ -307,6 +296,21 @@ def preview_order(
         scan_path = Path(scan_db_path) if scan_db_path is not None else market_scan_db_path(path)
         if scan_path.is_file() and scan_path.resolve() != path.resolve():
             scan_conn = _open_ro(scan_path)
+
+        if not _pin_read_snapshot(conn) or (scan_conn is not None and not _pin_read_snapshot(scan_conn)):
+            reasons.append(_reason("settings_missing", "block", source="sqlite"))
+            return _empty_preview(reasons, freshness, decision="unavailable")
+
+        settings = _read_assist_settings(conn)
+        if settings is None:
+            reasons.append(_reason("settings_missing", "block", source="assist_settings"))
+            return _empty_preview(reasons, freshness, decision="unavailable")
+
+        try:
+            cfg = get_quick_config(conn).values
+        except sqlite3.Error:
+            reasons.append(_reason("settings_missing", "block", source="assist_quick_config"))
+            return _empty_preview(reasons, freshness, decision="unavailable")
 
         return _evaluate(
             conn,
@@ -370,7 +374,10 @@ def _evaluate(
     universe = str(cfg.get("quick_exec_universe") or "core_explore")
     if universe not in UNIVERSE_ORDER:
         universe = "core_explore"
-    if not _pin_read_snapshot(conn) or (scan_conn is not None and not _pin_read_snapshot(scan_conn)):
+    if not conn.in_transaction and not _pin_read_snapshot(conn):
+        reasons.append(_reason("settings_missing", "block", source="sqlite"))
+        return _finish(reasons, freshness, None, market_only=False, missing_1h=False, missing_4h=True)
+    if scan_conn is not None and not scan_conn.in_transaction and not _pin_read_snapshot(scan_conn):
         reasons.append(_reason("settings_missing", "block", source="sqlite"))
         return _finish(reasons, freshness, None, market_only=False, missing_1h=False, missing_4h=True)
     explore_members = _explore_symbols(conn)
@@ -547,7 +554,7 @@ def _evaluate(
                 bid=bid,
                 ask=ask,
                 explore_conn=explore_conn,
-                scan_snapshot=_scan_snapshot(scan_conn, clock),
+                scan_snapshot=_review_scan_snapshot(scan_conn, clock),
                 ledger=ledger,
             )
     finally:
@@ -1200,8 +1207,9 @@ def _open_ro(path: Path) -> sqlite3.Connection | None:
 
 def _pin_read_snapshot(conn: sqlite3.Connection) -> bool:
     try:
-        conn.execute("BEGIN")
-        conn.execute("SELECT 1").fetchone()
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+        conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
     except sqlite3.Error:
         return False
     return True
@@ -1428,6 +1436,13 @@ def _open_explore(main_path: Path) -> sqlite3.Connection | None:
     if not path.is_file():
         return None
     return _open_ro(path)
+
+
+def _review_scan_snapshot(scan_conn: sqlite3.Connection | None, now_ms: int) -> dict[str, Any]:
+    snapshot = _scan_snapshot(scan_conn, now_ms)
+    if snapshot is None:
+        return {"rows": []}
+    return snapshot
 
 
 def _scan_snapshot(scan_conn: sqlite3.Connection | None, now_ms: int) -> dict[str, Any] | None:
