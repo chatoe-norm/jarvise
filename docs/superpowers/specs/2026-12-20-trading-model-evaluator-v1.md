@@ -256,7 +256,7 @@ Then apply the buffer:
 - **Quick.** Honour `REVIEW_MARGIN_HARD_BLOCK_PCT` (40% combined margin after rounding) by consuming the Quick refusal code `margin_hard_block`. Also honour every other blocking Quick refusal code supplied by the caller. Those codes come from the market preview and are reused unchanged for a limit candidate. The evaluator does not recompute the 40% rule and does not import the review service.
 - **Main.** Sizing stays at 95% of available through `assign_shared_leverage`. A missing or failed Main sizing result is `NO_TRADE`. The evaluator does not apply the 40% Quick margin cap to Main. A failed bundle `majors_mutex` is a Main Tier 1 cap.
 - **Main candidate notional.** For a suggested-limit candidate, `candidate_notional = qty * candidate_entry`. Pass when `candidate_notional <= available_balance * 0.95 * max_leverage`, the same rule as `shared_leverage_needed`. Fail with `margin_cap_exceeded_at_max_lev` when exceeded. Missing `available_balance` or `max_leverage` fails closed.
-- **Combined display cap.** If Main open count + Quick open count `> 2`, record display reason `combined_open_cap`. D3 keeps this display only. It does not change admission, and P1–P2 still cannot block one-tap.
+- **Combined display cap.** If Main open count + Quick open count `>= 2` (already at the cap), record display reason `combined_open_cap`. D3 keeps this display only. It does not change admission, and P1–P2 still cannot block one-tap.
 
 ### Order feasibility
 
@@ -413,13 +413,17 @@ Expected outcome is recorded now. P1 freezes the input data. P0 writes no payloa
 | Symbol | BTCUSDT |
 | Side | SHORT |
 | Date | 2026-12-20 |
-| Bundle ADX | 15.95 |
-| Bundle ADX delta | -3.70 |
+| Source id | `aei_20911b529d7b45a3` |
+| as_of | 2026-12-20T22:12:35.203+07:00 (`as_of_ms` `1797779555203`) |
+| Bundle ADX | 15.955108 |
+| Bundle ADX delta | -3.701617 |
 | 4h swings | HH+HL |
-| Reachable R | -0.055 |
+| Reachable R | -0.055311 |
 | Analyzer regime | `trend_down` (context only) |
 | Expected verdict | `NO_TRADE` |
 | Expected reasons | include FLAT and structure counter, in that order |
+
+The review prints 6 significant digits; 15.95 / -3.70 / -0.055 are truncated quotes.
 
 FLAT fires because bundle ADX `15.95 <= ADX_RANGE 20`. HH+HL on a SHORT is `counter`. A third hard reason may appear. The reasons cap stays 3. Reachable R `-0.055` is below `REVIEWER_MIN_R_MAIN`. Hard Tier 1 already fails, so the fixture is `NO_TRADE`, not `WAIT`.
 
