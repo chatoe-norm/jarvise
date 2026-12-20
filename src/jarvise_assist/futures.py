@@ -24,6 +24,7 @@ POSITION_RISK_PATH = "/fapi/v3/positionRisk"
 PREMIUM_INDEX_PATH = "/fapi/v1/premiumIndex"
 EXCHANGE_INFO_PATH = "/fapi/v1/exchangeInfo"
 OPEN_ORDERS_PATH = "/fapi/v1/openOrders"
+BOOK_TICKER_PATH = "/fapi/v1/ticker/bookTicker"
 OPEN_ALGO_ORDERS_PATH = "/fapi/v1/openAlgoOrders"
 INCOME_PATH = "/fapi/v1/income"
 SYMBOL_CONFIG_PATH = "/fapi/v1/symbolConfig"
@@ -650,6 +651,14 @@ class BinanceFuturesClient:
 
     def all_open_orders(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
         return [*self.open_orders(symbol=symbol), *self.open_algo_orders(symbol=symbol)]
+
+    def book_ticker(self, symbol: str) -> dict[str, Any]:
+        """Public GET /fapi/v1/ticker/bookTicker. Read-only."""
+        url = f"{self._base_url}{BOOK_TICKER_PATH}?symbol={symbol.upper()}"
+        payload = get_json(url, client=self._client, provider="binance_fapi_book")
+        if not isinstance(payload, dict):
+            raise ValueError("unexpected bookTicker response type")
+        return payload
 
     def income_history(
         self,

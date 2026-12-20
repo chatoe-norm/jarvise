@@ -7,6 +7,9 @@ never grants execution authority.
 
 Review-policy defaults (risk cap 3.0%, margin hard block 40.0%, streak 3) live
 here. They are not written to SQLite and do not change live registry defaults.
+
+``tif`` is ``GTC``. That is the owner-approved Quick Menu v1 time-in-force and
+replaces the earlier #515 GTD note for this menu.
 """
 
 from __future__ import annotations
@@ -24,8 +27,9 @@ from zoneinfo import ZoneInfo
 
 from jarvise.quick_projection import OPEN_DISPATCH_SQL, OPEN_INTENT_STATES
 from jarvise_assist import ASSIST_SYMBOLS
+from jarvise_assist.explore import explore_db_path
 from jarvise_assist.futures import FuturesPosition, build_futures_client
-from jarvise_assist.market_scan import market_scan_db_path
+from jarvise_assist.market_scan import MARKET_SCAN_MAX_AGE_MS, market_scan_db_path
 from jarvise_assist.pause import is_paused
 from jarvise_assist.quick_config import UNIVERSE_ORDER, get_quick_config
 from jarvise_assist.quick_execute import (
@@ -40,6 +44,8 @@ from jarvise_assist.quick_groups import (
     group_of,
     parse_groups_text,
 )
+from jarvise_assist.quick_regime import quick_side_risk, quick_trend_4h
+from jarvise_assist.quick_review_ledger import day_cap_blocks, load_bot_ledger
 from jarvise_assist.quick_streak import max_consecutive_losses, streak_locked
 from jarvise_assist.quick_tp import tp2_price, tp2_problem
 from jarvise_assist.signals import build_existing_ideas
@@ -98,6 +104,10 @@ REFUSAL_ORDER: tuple[str, ...] = (
     "margin_hard_block",
     "margin_cap",
     "open_positions",
+    "marketable",
+    "leverage_cap",
+    "book",
+    "missing_4h",
 )
 
 _TEXT_TH: dict[str, str] = {
@@ -139,6 +149,10 @@ _TEXT_TH: dict[str, str] = {
     "shadow_adx_di_btc": "ADX/DI หรือตัวกรอง BTC ไม่ผ่านในโหมดเงา",
     "combined_warn": "ความเสี่ยงรวมฝั่งเดียวกันสูง",
     "missing_1h": "ไม่มีแท่ง 1h — รายงานว่าใช้ไม่ได้",
+    "missing_4h": "ไม่มีแท่ง 4h ที่ต้องใช้",
+    "marketable": "ลิมิตนี้กินราคาตลาดทันที",
+    "leverage_cap": "เลเวอเรจเกินเพดาน",
+    "book": "อ่านสมุดราคาไม่ได้",
 }
 
 
@@ -152,6 +166,10 @@ class ReadOnlyFutures(Protocol):
     def symbol_filters(self, symbol: str) -> Any: ...
 
     def open_orders(self, *, symbol: str | None = None) -> list[dict[str, Any]]: ...
+
+    def all_open_orders(self, *, symbol: str | None = None) -> list[dict[str, Any]]: ...
+
+    def book_ticker(self, symbol: str) -> dict[str, Any]: ...
 
 
 @dataclass(frozen=True)
@@ -257,9 +275,18 @@ def preview_order(
             wallet = Decimal(str(wallet))
             available = Decimal(str(available))
             positions = list(client.position_risk())
-            orders = list(client.open_orders())
+            orders = list(client.all_open_orders())
         except Exception:  # noqa: BLE001 — any account read failure is unavailable
             reasons.append(_reason("account_unavailable", "block", source="fapi"))
+            return _empty_preview(reasons, freshness, decision="unavailable")
+        try:
+            book_px = client.book_ticker(str(symbol).upper())
+            bid = Decimal(str(book_px["bidPrice"]))
+            ask = Decimal(str(book_px["askPrice"]))
+            if not bid.is_finite() or not ask.is_finite() or not 0 < bid <= ask:
+                raise ValueError("book")
+        except Exception:  # noqa: BLE001 — bad or missing book is unavailable
+            reasons.append(_reason("book", "block", source="bookTicker"))
             return _empty_preview(reasons, freshness, decision="unavailable")
         if wallet <= 0:
             reasons.append(_reason("account_unavailable", "block", source="fapi", value=str(wallet)))
@@ -286,6 +313,8 @@ def preview_order(
             available=available,
             positions=positions,
             orders=orders,
+            bid=bid,
+            ask=ask,
             settings=settings,
             cfg=cfg,
             clock=clock,
@@ -315,6 +344,8 @@ def _evaluate(
     available: Decimal,
     positions: list[Any],
     orders: list[dict[str, Any]],
+    bid: Decimal,
+    ask: Decimal,
     settings: dict[str, Any],
     cfg: Mapping[str, Any],
     clock: int,
@@ -352,23 +383,32 @@ def _evaluate(
             )
         )
 
+    ledger = load_bot_ledger(conn, now_ms=clock)
+    if not ledger.ok:
+        reasons.append(_reason("settings_missing", "block", source=ledger.reason or "bot_ledger"))
+        return _finish(reasons, freshness, None, market_only=market_only, missing_1h=False, missing_4h=True)
+    same_side = dict(ledger.same_side)
+    book: dict[str, Any] = {
+        "count": ledger.count,
+        "same_side": same_side,
+        "rows": list(ledger.rows),
+        "open_risk": ledger.open_risk,
+    }
+
     busy = _symbol_busy(conn, symbol)
-    if busy:
+    if busy == "read_failed":
+        reasons.append(_reason("settings_missing", "block", source="sqlite", value=symbol))
+    elif busy:
         reasons.append(_reason(busy, "block", source="sqlite", value=symbol))
 
-    book = _bot_quick_book(conn)
-    if book is None:
-        reasons.append(_reason("settings_missing", "block", source="assist_quick_intent"))
-        book = {"count": 0, "same_side": {"long": 0, "short": 0}, "symbols": set(), "rows": []}
-
     side_cap = int(cfg.get("quick_same_side_cap") or 2)
-    if side in {"long", "short"} and int(book["same_side"].get(side, 0)) >= side_cap:
+    if side in {"long", "short"} and int(same_side.get(side, 0)) >= side_cap:
         reasons.append(
             _reason(
                 "same_side_cap",
                 "block",
                 source="quick_same_side_cap",
-                value=book["same_side"].get(side, 0),
+                value=same_side.get(side, 0),
                 limit=side_cap,
             )
         )
@@ -407,46 +447,61 @@ def _evaluate(
         round_level_to_tick(entry_px, tick, side=side or "long", kind="target") if tick > 0 else entry_px
     )
 
-    bars_4h, bars_1h, btc_4h, candle_state = _load_bars(conn, scan_conn, symbol, clock, market_only)
-    freshness["candles"] = candle_state
-    missing_1h = market_only and not bars_1h
-    if candle_state == "stale":
-        reasons.append(_reason("stale_candles", "block", source="market_technicals"))
-
     preview: dict[str, Any] | None = None
-    if require_side and side not in {"long", "short"}:
-        reasons.append(_reason("size_failed", "block", source="side", value=side))
-    elif side in {"long", "short"} and stop_px is not None:
-        preview = _build_preview(
-            conn,
-            symbol=symbol,
-            side=side,
-            entry=entry_px,
-            stop=stop_px,
-            mark=mark,
-            wallet=wallet,
-            available=available,
-            tick=tick,
-            step=step,
-            min_qty=min_qty,
-            min_notional=min_notional,
-            leverage=leverage,
-            risk_pct=risk_pct,
-            cfg=cfg,
-            settings=settings,
-            positions=positions,
-            orders=orders,
-            book=book,
-            policy=policy,
-            clock=clock,
-            reasons=reasons,
-            bars_4h=bars_4h,
-            bars_1h=bars_1h,
-            btc_4h=btc_4h,
-            mapped=mapped,
-        )
-    elif side in {"long", "short"}:
-        reasons.append(_reason("size_failed", "block", source="stop"))
+    missing_1h = True
+    missing_4h = True
+    explore_conn = _open_explore(path_of(conn))
+    try:
+        bars_4h, bars_1h, btc_4h, candle_state = _load_bars(conn, scan_conn, explore_conn, symbol, clock)
+        freshness["candles"] = candle_state
+        missing_1h = not bars_1h
+        missing_4h = not bars_4h
+        if missing_4h:
+            reasons.append(_reason("missing_4h", "block", source="market_technicals"))
+        elif candle_state == "stale":
+            reasons.append(_reason("stale_candles", "block", source="market_technicals"))
+
+        if side not in {"long", "short"}:
+            reasons.append(_reason("size_failed", "block", source="side", value=side))
+        elif stop_px is None:
+            reasons.append(_reason("size_failed", "block", source="stop"))
+        elif side in {"long", "short"} and stop_px is not None:
+            preview = _build_preview(
+                conn,
+                symbol=symbol,
+                side=side,
+                entry=entry_px,
+                stop=stop_px,
+                mark=mark,
+                wallet=wallet,
+                available=available,
+                tick=tick,
+                step=step,
+                min_qty=min_qty,
+                min_notional=min_notional,
+                leverage=leverage,
+                risk_pct=risk_pct,
+                cfg=cfg,
+                settings=settings,
+                positions=positions,
+                orders=orders,
+                book=book,
+                policy=policy,
+                clock=clock,
+                reasons=reasons,
+                bars_4h=bars_4h,
+                bars_1h=bars_1h,
+                btc_4h=btc_4h,
+                mapped=mapped,
+                bid=bid,
+                ask=ask,
+                explore_conn=explore_conn,
+                scan_snapshot=_scan_snapshot(scan_conn, clock),
+                ledger=ledger,
+            )
+    finally:
+        if explore_conn is not None:
+            explore_conn.close()
 
     _apply_book_and_policy_gates(
         conn,
@@ -462,8 +517,16 @@ def _evaluate(
         reasons=reasons,
         positions=positions,
         orders=orders,
+        ledger=ledger,
     )
-    return _finish(reasons, freshness, preview, market_only=market_only, missing_1h=missing_1h)
+    return _finish(
+        reasons,
+        freshness,
+        preview,
+        market_only=market_only,
+        missing_1h=missing_1h,
+        missing_4h=missing_4h,
+    )
 
 
 def _build_preview(
@@ -494,6 +557,11 @@ def _build_preview(
     bars_1h: list[list[float]],
     btc_4h: list[list[float]],
     mapped: str | None,
+    bid: Decimal,
+    ask: Decimal,
+    explore_conn: sqlite3.Connection | None,
+    scan_snapshot: dict[str, Any] | None,
+    ledger: Any,
 ) -> dict[str, Any] | None:
     if (side == "long" and stop >= entry) or (side == "short" and stop <= entry):
         reasons.append(
@@ -509,7 +577,20 @@ def _build_preview(
         )
 
     stored_risk = Decimal(str(cfg.get("quick_risk_pct") or "0.5"))
-    used_risk = _dec(risk_pct) if risk_pct is not None else stored_risk
+    counter_risk = Decimal(str(cfg.get("quick_counter_risk_pct") or "0.25"))
+    trend = quick_trend_4h(
+        conn,
+        symbol,
+        now_ms=clock,
+        explore_conn=explore_conn,
+        scan_snapshot=scan_snapshot,
+    )
+    _counter, trend_risk = quick_side_risk(
+        trend,
+        side,
+        {"risk_used": stored_risk, "counter_used": counter_risk},
+    )
+    used_risk = _dec(risk_pct) if risk_pct is not None else trend_risk
     if used_risk is None or used_risk <= 0:
         reasons.append(_reason("size_failed", "block", source="risk_pct", value=risk_pct))
         return None
@@ -540,13 +621,11 @@ def _build_preview(
         return None
 
     lev_cap = min(int(cfg.get("quick_max_leverage") or 5), 5)
-    used_lev = int(sized.leverage)
-    if leverage is not None:
-        used_lev = int(leverage)
-    if used_lev < 1:
-        used_lev = 1
-    if used_lev > lev_cap:
-        used_lev = lev_cap
+    used_lev = int(leverage) if leverage is not None else int(sized.leverage)
+    if used_lev < 1 or used_lev > lev_cap:
+        reasons.append(
+            _reason("leverage_cap", "block", source="quick_max_leverage", value=used_lev, limit=lev_cap)
+        )
     qty = sized.qty
     # Never shrink qty or raise leverage to pass a margin gate.
     if below_min_notional(qty=qty, notional=qty * entry, min_qty=min_qty, min_notional=min_notional):
@@ -558,6 +637,17 @@ def _build_preview(
         side=side, mark=mark, stop=stop, tick=tick, buffer_pct=buf_pct, buffer_ticks=buf_ticks
     ):
         reasons.append(_reason("stop_buffer", "block", source="quick_stop_buffer_pct", value=str(stop)))
+
+    if (side == "long" and entry >= ask) or (side == "short" and entry <= bid):
+        reasons.append(
+            _reason(
+                "marketable",
+                "block",
+                source="bookTicker",
+                value=str(entry),
+                limit=str(ask if side == "long" else bid),
+            )
+        )
 
     r_dist = abs(entry - stop)
     max_fee_r = Decimal(str(cfg.get("quick_max_fee_r") or "0.30"))
@@ -621,6 +711,7 @@ def _build_preview(
         conn,
         wallet=wallet,
         new_risk=new_risk,
+        open_risk=Decimal(str(book.get("open_risk") or "0")),
         cfg=cfg,
         settings=settings,
         positions=positions,
@@ -641,13 +732,25 @@ def _build_preview(
         reasons=reasons,
     )
     warn_pct = Decimal(str(cfg.get("quick_combined_risk_warn_pct") or "0"))
-    if warn_pct > 0 and wallet > 0 and (new_risk / wallet * Decimal("100")) > warn_pct:
+    same_side_risk = _same_side_risk(
+        conn,
+        side=side,
+        positions=positions,
+        orders=orders,
+        wallet=wallet,
+        settings=settings,
+        clock=clock,
+        ledger=ledger,
+        reasons=reasons,
+    )
+    combined = same_side_risk + new_risk
+    if warn_pct > 0 and wallet > 0 and (combined / wallet * Decimal("100")) > warn_pct:
         reasons.append(
             _reason(
                 "combined_warn",
                 "warn",
                 source="quick_combined_risk_warn_pct",
-                value=str(new_risk),
+                value=str(combined / wallet * Decimal("100")),
                 limit=str(warn_pct),
             )
         )
@@ -700,6 +803,7 @@ def _apply_book_and_policy_gates(
     reasons: list[dict[str, Any]],
     positions: list[Any],
     orders: list[dict[str, Any]],
+    ledger: Any,
 ) -> None:
     del positions, orders, settings
     stored_streak = _read_inert_int(conn, "quick_max_consec_losses")
@@ -709,23 +813,22 @@ def _apply_book_and_policy_gates(
         max_losses = stored_streak
     else:
         max_losses = REVIEW_STREAK_DEFAULT
-    lock_on, baseline = _read_streak_lock(conn, clock)
-    if lock_on:
+    if ledger.lock_on:
         reasons.append(
             _reason("streak_lock", "block", source="assist_quick_streak_lock", value=1, limit=max_losses)
         )
-    trades = _closed_quick_trades(conn)
-    day_start = _bangkok_day_start_ms(
-        clock, _read_inert_text(conn, "quick_day_reset_time") or DAY_RESET_DEFAULT
-    )
-    min_r = _read_inert_decimal(conn, "quick_streak_min_r") or STREAK_MIN_R_DEFAULT
+    stored_min = _read_inert_decimal(conn, "quick_streak_min_r")
+    min_r = STREAK_MIN_R_DEFAULT if stored_min is None else stored_min
     try:
         peak = max_consecutive_losses(
-            trades, day_start_ms=day_start, reenable_baseline_ms=baseline, min_r=min_r
+            list(ledger.closed),
+            day_start_ms=int(ledger.day_start_ms),
+            reenable_baseline_ms=int(ledger.baseline_ms),
+            min_r=min_r,
         )
     except (TypeError, ValueError):
-        peak = 0
         reasons.append(_reason("settings_missing", "block", source="streak_trades"))
+        peak = 0
     if streak_locked(peak, max_losses):
         reasons.append(
             _reason("streak_lock", "block", source="quick_max_consec_losses", value=peak, limit=max_losses)
@@ -743,7 +846,7 @@ def _apply_book_and_policy_gates(
         )
 
     open_cap = policy.open_position_cap if policy.open_position_cap is not None else REVIEW_OPEN_POSITION_CAP
-    if held > open_cap:
+    if held >= open_cap:
         reasons.append(
             _reason("open_positions", "block", source="bot_quick_book", value=held, limit=open_cap)
         )
@@ -768,7 +871,6 @@ def _apply_book_and_policy_gates(
 
     if preview is None:
         return
-    live_cap = Decimal(str(cfg.get("quick_risk_cap_pct") or "1.0"))
     review_cap = policy.risk_cap_pct if policy.risk_cap_pct is not None else REVIEW_RISK_CAP_PCT
     new_risk = Decimal("0")
     try:
@@ -777,18 +879,12 @@ def _apply_book_and_policy_gates(
         )
     except (InvalidOperation, KeyError):
         new_risk = Decimal("0")
-    quick_open = _quick_open_risk(conn)
+    quick_open = Decimal(str(book.get("open_risk") or "0"))
     book_pct = (quick_open + new_risk) / wallet * Decimal("100") if wallet > 0 else Decimal("0")
     if book_pct > review_cap:
         reasons.append(
             _reason(
                 "review_risk_cap", "block", source="review_policy", value=str(book_pct), limit=str(review_cap)
-            )
-        )
-    if book_pct > live_cap:
-        reasons.append(
-            _reason(
-                "quick_cap", "block", source="quick_risk_cap_pct", value=str(book_pct), limit=str(live_cap)
             )
         )
 
@@ -798,6 +894,7 @@ def _risk_gates(
     *,
     wallet: Decimal,
     new_risk: Decimal,
+    open_risk: Decimal,
     cfg: Mapping[str, Any],
     settings: dict[str, Any],
     positions: list[Any],
@@ -822,19 +919,9 @@ def _risk_gates(
         )
         main_open = sum((idea.risk_usdt for idea in main_ideas), Decimal("0"))
     except Exception:  # noqa: BLE001
-        main_open = Decimal("0")
-    quick_open = _quick_open_risk(conn)
-    live_cap = Decimal(str(cfg.get("quick_risk_cap_pct") or "1.0"))
-    if quick_open + new_risk > wallet * (live_cap / Decimal("100")):
-        reasons.append(
-            _reason(
-                "quick_cap",
-                "block",
-                source="quick_risk_cap_pct",
-                value=str(quick_open + new_risk),
-                limit=str(wallet * live_cap / Decimal("100")),
-            )
-        )
+        reasons.append(_reason("account_unavailable", "block", source="build_existing_ideas"))
+        return
+    quick_open = open_risk
     if main_open + quick_open + new_risk > wallet * (portfolio_cap / Decimal("100")):
         reasons.append(
             _reason(
@@ -845,15 +932,36 @@ def _risk_gates(
                 limit=str(wallet * portfolio_cap / Decimal("100")),
             )
         )
-    day_loss_r = _day_loss_r(conn, clock)
-    if day_loss_r is not None and day_loss_r <= Decimal("-3"):
-        reasons.append(
-            _reason("day_loss", "block", source="assist_quick_trade", value=str(day_loss_r), limit="-3")
+    ledger = load_bot_ledger(conn, now_ms=clock)
+    if not ledger.ok:
+        reasons.append(_reason("settings_missing", "block", source=ledger.reason or "day_cap"))
+        return
+    cap_r = _read_inert_decimal(conn, "quick_day_loss_cap_r")
+    cap_pct = _read_inert_decimal(conn, "quick_day_loss_cap_pct")
+    tol = _read_inert_decimal(conn, "quick_cap_tol_pct")
+    try:
+        blocked = day_cap_blocks(
+            ledger.day_loss_usdt,
+            ledger.open_risk,
+            new_risk,
+            ledger.day_unit,
+            ledger.day_equity,
+            Decimal("2") if cap_r is None else cap_r,
+            Decimal("1.0") if cap_pct is None else cap_pct,
+            Decimal("2") if tol is None else tol,
         )
-    locked_until = _quick_settings_lock(conn)
-    if locked_until is not None and locked_until > clock:
+    except ValueError:
+        reasons.append(_reason("settings_missing", "block", source="day_cap"))
+        return
+    if blocked:
         reasons.append(
-            _reason("day_loss", "block", source="assist_quick_settings", value=locked_until, limit=clock)
+            _reason(
+                "day_cap",
+                "block",
+                source="quick_day_loss_cap_r",
+                value=str(ledger.day_loss_usdt),
+                limit=str(cap_r if cap_r is not None else Decimal("2")),
+            )
         )
 
 
@@ -906,21 +1014,28 @@ def _finish(
     *,
     market_only: bool,
     missing_1h: bool,
+    missing_4h: bool = False,
 ) -> dict[str, Any]:
     blocks = [row for row in reasons if row["severity"] == "block"]
     warnings = [row for row in reasons if row["severity"] == "warn"]
     refusal = _first_refusal(blocks)
-    unavailable_codes = {"settings_missing", "account_unavailable", "filters_unavailable"}
+    unavailable_codes = {
+        "settings_missing",
+        "account_unavailable",
+        "filters_unavailable",
+        "missing_4h",
+        "book",
+    }
     stale_codes = {"stale_account", "stale_candles"}
+    if missing_1h and not any(row["code"] == "missing_1h" for row in reasons):
+        reasons.append(_reason("missing_1h", "warn", source="market_technicals"))
+        warnings = [row for row in reasons if row["severity"] == "warn"]
+        blocks = [row for row in reasons if row["severity"] == "block"]
+    del market_only, missing_4h
     if any(row["code"] in unavailable_codes for row in blocks):
         decision = "unavailable"
     elif any(row["code"] in stale_codes for row in blocks):
         decision = "stale"
-    elif market_only and missing_1h:
-        decision = "unavailable"
-        if not any(row["code"] == "missing_1h" for row in reasons):
-            reasons.append(_reason("missing_1h", "warn", source="market_technicals"))
-            warnings = [row for row in reasons if row["severity"] == "warn"]
     elif blocks:
         decision = "fail"
     else:
@@ -1144,7 +1259,7 @@ def _symbol_busy(conn: sqlite3.Connection, symbol: str) -> str | None:
             if row is not None:
                 return "quick_open"
         except sqlite3.Error:
-            return "quick_open"
+            return "read_failed"
     if _table_exists(conn, "assist_watch_position"):
         try:
             row = conn.execute(
@@ -1154,21 +1269,21 @@ def _symbol_busy(conn: sqlite3.Connection, symbol: str) -> str | None:
             if row is not None:
                 return "open_watch"
         except sqlite3.Error:
-            pass
+            return "read_failed"
     if _table_exists(conn, "assist_exec_intent"):
         try:
-            rows = conn.execute(
+            row = conn.execute(
                 """
-                SELECT preview_json, status FROM assist_exec_intent
-                WHERE kind='entry' AND status IN ('preview', 'confirmed', 'unknown', 'recovering')
-                """
-            ).fetchall()
+                SELECT 1 FROM assist_exec_intent
+                WHERE kind='entry' AND UPPER(symbol)=?
+                  AND status IN ('preview', 'confirmed', 'unknown', 'recovering')
+                """,
+                (symbol,),
+            ).fetchone()
         except sqlite3.Error:
-            rows = []
-        for row in rows:
-            blob = str(row[0] or "")
-            if symbol in blob.upper():
-                return "in_flight"
+            return "read_failed"
+        if row is not None:
+            return "in_flight"
     return None
 
 
@@ -1332,19 +1447,101 @@ def _bangkok_day_start_ms(now_ms: int, reset_hhmm: str) -> int:
     return int(start.timestamp() * 1000)
 
 
+def path_of(conn: sqlite3.Connection) -> Path:
+    for _seq, name, file in conn.execute("PRAGMA database_list"):
+        if name == "main" and file:
+            return Path(file)
+    raise RuntimeError("sqlite connection has no file path")
+
+
+def _open_explore(main_path: Path) -> sqlite3.Connection | None:
+    path = explore_db_path(main_path)
+    if not path.is_file():
+        return None
+    return _open_ro(path)
+
+
+def _scan_snapshot(scan_conn: sqlite3.Connection | None, now_ms: int) -> dict[str, Any] | None:
+    if (
+        scan_conn is None
+        or not _table_exists(scan_conn, "scan_run")
+        or not _table_exists(scan_conn, "scan_row")
+    ):
+        return None
+    try:
+        run = scan_conn.execute(
+            """
+            SELECT * FROM scan_run
+            WHERE finished_ms IS NOT NULL AND status IN ('complete', 'partial')
+            ORDER BY finished_ms DESC, run_id DESC LIMIT 1
+            """
+        ).fetchone()
+        if run is None:
+            return None
+        finished = int(run["finished_ms"])
+        age_ms = max(0, now_ms - finished)
+        if age_ms > MARKET_SCAN_MAX_AGE_MS:
+            return None
+        rows = scan_conn.execute(
+            "SELECT * FROM scan_row WHERE run_id=? ORDER BY rank_by_volume",
+            (run["run_id"],),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    return {**dict(run), "age_ms": age_ms, "rows": [dict(row) for row in rows]}
+
+
+def _same_side_risk(
+    conn: sqlite3.Connection,
+    *,
+    side: str,
+    positions: list[Any],
+    orders: list[dict[str, Any]],
+    wallet: Decimal,
+    settings: dict[str, Any],
+    clock: int,
+    ledger: Any,
+    reasons: list[dict[str, Any]],
+) -> Decimal:
+    total = Decimal("0")
+    try:
+        typed = [pos for pos in positions if isinstance(pos, FuturesPosition)]
+        ideas = build_existing_ideas(
+            conn,
+            positions=typed,
+            orders=orders,
+            balance=wallet,
+            risk_pct=Decimal(str(settings["risk_pct"])),
+            now_ms=clock,
+            include_sent_held=False,
+        )
+        for idea in ideas:
+            if str(idea.side).lower() == side:
+                total += idea.risk_usdt
+    except Exception:  # noqa: BLE001
+        reasons.append(_reason("account_unavailable", "block", source="build_existing_ideas"))
+        return Decimal("0")
+    same_risk = dict(getattr(ledger, "same_side_risk", ()))
+    total += Decimal(str(same_risk.get(side, "0")))
+    return total
+
+
 def _load_bars(
     conn: sqlite3.Connection,
     scan_conn: sqlite3.Connection | None,
+    explore_conn: sqlite3.Connection | None,
     symbol: str,
     now_ms: int,
-    market_only: bool,
 ) -> tuple[list[list[float]], list[list[float]], list[list[float]], str]:
-    source = scan_conn if market_only and scan_conn is not None else conn
+    source: sqlite3.Connection | None
+    if symbol in ASSIST_SYMBOLS:
+        source = conn
+    elif symbol in _explore_symbols(conn):
+        source = explore_conn
+    else:
+        source = scan_conn
     bars_4h = _closed_tail(source, symbol, "4h", now_ms, SHADOW_BARS)
     bars_1h = _closed_tail(source, symbol, "1h", now_ms, SHADOW_BARS_1H)
-    if not bars_4h and source is not conn:
-        bars_4h = _closed_tail(conn, symbol, "4h", now_ms, SHADOW_BARS)
-        bars_1h = _closed_tail(conn, symbol, "1h", now_ms, SHADOW_BARS_1H)
     btc_4h = _closed_tail(conn, "BTCUSDT", "4h", now_ms, SHADOW_BARS)
     state = "fresh"
     if not bars_4h:
