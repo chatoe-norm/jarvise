@@ -69,6 +69,7 @@ class FuturesPosition:
     isolated_wallet: Decimal | None = None
     position_initial_margin: Decimal | None = None
     margin_asset: str | None = None
+    unrealized_pnl: Decimal | None = None
 
     @property
     def side(self) -> str:
@@ -573,6 +574,9 @@ class BinanceFuturesClient:
                     isolated_wallet=_optional_decimal(row.get("isolatedWallet")),
                     position_initial_margin=_optional_decimal(row.get("positionInitialMargin")),
                     margin_asset=(str(row.get("marginAsset") or "").strip().upper() or None),
+                    unrealized_pnl=_optional_decimal(
+                        row.get("unRealizedProfit", row.get("unrealizedProfit"))
+                    ),
                 )
             )
         return out

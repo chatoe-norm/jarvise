@@ -382,9 +382,7 @@ def _window_key(start_ms: int, reset_hhmm: str) -> tuple[str, int] | None:
     return day_id, end
 
 
-def _parse_day_row(
-    row: sqlite3.Row, *, now_ms: int
-) -> tuple[str, int, Decimal, Decimal, int, Decimal, int] | None:
+def _parse_day_row(row: sqlite3.Row) -> tuple[str, int, Decimal, Decimal, int, Decimal, int] | None:
     try:
         day_id = str(row["day_id"])
         start = int(row["day_start_ms"])
@@ -400,15 +398,11 @@ def _parse_day_row(
         return None
     if end <= start or day_id == "" or frozen_at < start or frozen_at >= end:
         return None
-    if now_ms < frozen_at:
-        return None
     keyed = _window_key(start, clock)
     if keyed is None or keyed[0] != day_id or keyed[1] != end:
         return None
     expected = _unit(equity, risk)
     if expected is None or expected != unit:
-        return None
-    if not (start <= now_ms < end):
         return None
     return day_id, start, equity, unit, end, risk, frozen_at
 
@@ -760,25 +754,37 @@ def _fill_net(fill: sqlite3.Row) -> Decimal | None:
     return amount
 
 
+def _reset_clock(conn: sqlite3.Connection) -> str | None:
+    raw = _inert_text(conn, "quick_day_reset_time")
+    if raw is None:
+        return _DAY_RESET_DEFAULT
+    return _parse_clock(raw)
+
+
 def _lock_and_day(
     conn: sqlite3.Connection,
     venue: str,
     account_fp: str,
     now_ms: int,
 ) -> tuple[bool, int, tuple[str, int, Decimal, Decimal, int, Decimal, int] | None]:
-    reset = _parse_clock(_inert_text(conn, "quick_day_reset_time") or _DAY_RESET_DEFAULT)
-    if reset is None:
-        reset = _DAY_RESET_DEFAULT
-    day_id, start_ms, end_ms = _window(now_ms, reset)
-    row = conn.execute(
+    if _reset_clock(conn) is None:
+        return False, 0, None
+    rows = conn.execute(
         """
         SELECT day_id, day_start_ms, day_end_ms, reset_hhmm, day_start_equity,
                risk_pct_frozen, u, frozen_at_ms
         FROM assist_quick_day_record
-        WHERE venue=? AND account_fp=? AND day_id=?
+        WHERE venue=? AND account_fp=?
         """,
-        (venue, account_fp, day_id),
-    ).fetchone()
+        (venue, account_fp),
+    ).fetchall()
+    containing: list[tuple[str, int, Decimal, Decimal, int, Decimal, int]] = []
+    for row in rows:
+        parsed = _parse_day_row(row)
+        if parsed is None:
+            return False, 0, None
+        if parsed[1] <= now_ms < parsed[4]:
+            containing.append(parsed)
     lock = conn.execute(
         """
         SELECT locked, locked_day_id, reenable_baseline_ms
@@ -788,20 +794,20 @@ def _lock_and_day(
         (venue, account_fp),
     ).fetchone()
     baseline = 0
-    lock_on = False
+    locked = False
+    locked_day_id = ""
     if lock is not None:
         baseline = int(lock["reenable_baseline_ms"] or 0)
         if baseline < 0 or baseline > now_ms:
             raise ValueError("baseline")
-        lock_on = int(lock["locked"] or 0) == 1 and str(lock["locked_day_id"] or "") == day_id
-    if row is None:
-        return lock_on, baseline, None
-    parsed = _parse_day_row(row, now_ms=now_ms)
-    if parsed is None:
-        return lock_on, baseline, None
-    stored_id, stored_start, equity, unit, stored_end, frozen_risk, frozen_at = parsed
-    if stored_id != day_id or stored_start != start_ms or stored_end != end_ms:
-        return lock_on, baseline, None
+        locked = int(lock["locked"] or 0) == 1
+        locked_day_id = str(lock["locked_day_id"] or "")
+    if len(containing) != 1:
+        return False, baseline, None
+    parsed = containing[0]
+    if now_ms < parsed[6]:
+        return False, baseline, None
+    lock_on = locked and locked_day_id == parsed[0]
     return lock_on, baseline, parsed
 
 

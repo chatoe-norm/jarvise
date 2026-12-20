@@ -9,10 +9,12 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
+import httpx
 import pytest
 
-from jarvise_assist.futures import FuturesPosition, SymbolFilters
+from jarvise_assist.futures import BinanceFuturesClient, FuturesPosition, SymbolFilters
 from jarvise_assist.quick_live.identity import key_fingerprint
 from jarvise_assist.quick_live.ledger import day_gross_loss_usdt, load_ledger_settings, net_trade_amount
 from jarvise_assist.quick_review_ledger import load_bot_ledger
@@ -23,6 +25,7 @@ from jarvise_assist.quick_review_service import (
     review_symbol,
 )
 from jarvise_assist.quick_streak import QUICK_MAX_CONSEC_LOSSES_DEFAULT
+from jarvise_exchange.binance_spot import BinanceAuth
 from jarvise_ingest.db import open_db, schema_version
 
 _SOURCE = Path(__file__).resolve().parents[1] / "src" / "jarvise_assist" / "quick_review_service.py"
@@ -3707,3 +3710,236 @@ def test_invalid_frozen_day_record_fails_closed(tmp_path: Path, fields: dict[str
     except Exception as exc:  # noqa: BLE001
         pytest.fail(f"invalid day record must fail closed without raising: {exc}")
     assert result["can_submit"] is False
+
+
+_RESET_0730_START = 1_766_104_200_000
+_RESET_0730_END = 1_766_190_600_000
+_RESET_0730_ID = "2025-12-19@0730"
+
+
+def _btc_exchange_info() -> dict[str, Any]:
+    return {
+        "symbols": [
+            {
+                "symbol": "BTCUSDT",
+                "filters": [
+                    {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "5"},
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                ],
+            }
+        ]
+    }
+
+
+def _open_pos_row(
+    symbol: str,
+    *,
+    unrealized: str | None,
+    margin: str = "10",
+    amt: str = "0.1",
+) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "symbol": symbol,
+        "positionSide": "BOTH",
+        "positionAmt": amt,
+        "entryPrice": "100",
+        "markPrice": "100",
+        "positionInitialMargin": margin,
+        "marginAsset": "USDT",
+    }
+    if unrealized is not None:
+        row["unRealizedProfit"] = unrealized
+    return row
+
+
+class _ProductionReader:
+    def __init__(
+        self,
+        *,
+        wallet: str = "10000",
+        available: str = "10000",
+        positions: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.calls: list[str] = []
+        self.position_queries: list[str] = []
+        rows = list(positions or [])
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = urlparse(str(request.url)).path
+            self.calls.append(path)
+            if path == "/fapi/v3/positionRisk":
+                self.position_queries.append(str(request.url.query))
+                return httpx.Response(200, content=json.dumps(rows))
+            if path == "/fapi/v3/balance":
+                return httpx.Response(
+                    200,
+                    content=json.dumps([{"asset": "USDT", "balance": wallet, "availableBalance": available}]),
+                )
+            if path == "/fapi/v1/openOrders":
+                return httpx.Response(200, content=b"[]")
+            if path == "/fapi/v1/openAlgoOrders":
+                return httpx.Response(200, content=b"[]")
+            if path == "/fapi/v1/ticker/bookTicker":
+                return httpx.Response(200, content=json.dumps({"bidPrice": "99.99", "askPrice": "100.01"}))
+            if path == "/fapi/v1/premiumIndex":
+                return httpx.Response(200, content=json.dumps({"markPrice": "100"}))
+            if path == "/fapi/v1/exchangeInfo":
+                return httpx.Response(200, content=json.dumps(_btc_exchange_info()))
+            return httpx.Response(404, content=b"{}")
+
+        self.http = httpx.Client(transport=httpx.MockTransport(handler))
+        auth = BinanceAuth(api_key=_SYNTH_READ_KEY, hmac_secret="synthetic-review-hmac")
+        self.client = BinanceFuturesClient(auth, client=self.http, base_url="https://fapi.binance.com")
+
+    def close(self) -> None:
+        self.http.close()
+
+
+def _preview_production(path: Path, reader: _ProductionReader, **kwargs: Any) -> dict[str, Any]:
+    try:
+        return _preview(path, reader=reader.client, **kwargs)
+    finally:
+        reader.close()
+
+
+def test_production_reader_unrelated_loss_sizes_on_live_equity(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    reader = _ProductionReader(
+        positions=[_open_pos_row("ETHUSDT", unrealized="-2000")],
+    )
+    try:
+        result = _preview(path, reader=reader.client, leverage=5)
+    except Exception as exc:  # noqa: BLE001
+        reader.close()
+        pytest.fail(f"production reader preview must not raise: {exc}")
+    reader.close()
+    assert result["size"] is not None
+    assert result["freshness"]["equity"] == "8000"
+    assert _all_in_stop_loss(result) <= Decimal("40")
+    assert reader.calls.count("/fapi/v3/positionRisk") == 1
+    assert all("symbol=" not in query for query in reader.position_queries)
+
+
+def test_production_reader_sums_multiple_position_unrealized(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    reader = _ProductionReader(
+        positions=[
+            _open_pos_row("ETHUSDT", unrealized="-1500"),
+            _open_pos_row("SOLUSDT", unrealized="-500", amt="1"),
+        ],
+    )
+    result = _preview_production(path, reader, leverage=5)
+    assert result["size"] is not None
+    assert result["freshness"]["equity"] == "8000"
+    assert _all_in_stop_loss(result) <= Decimal("40")
+
+
+def test_production_reader_empty_positions_use_wallet_equity(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    reader = _ProductionReader(positions=[])
+    result = _preview_production(path, reader, leverage=5)
+    assert result["size"] is not None
+    assert result["freshness"]["equity"] == "10000"
+    assert _all_in_stop_loss(result) <= Decimal("50")
+
+
+@pytest.mark.parametrize("unrealized", [None, "bad", "NaN"])
+def test_production_reader_missing_or_malformed_unrealized_fails_closed(
+    tmp_path: Path, unrealized: str | None
+) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    reader = _ProductionReader(positions=[_open_pos_row("ETHUSDT", unrealized=unrealized)])
+    try:
+        result = _preview(path, reader=reader.client, leverage=5)
+    except Exception as exc:  # noqa: BLE001
+        reader.close()
+        pytest.fail(f"missing unrealized evidence must fail closed without raising: {exc}")
+    reader.close()
+    assert result["can_submit"] is False
+    assert result["size"] is None or result["freshness"].get("account") == "unavailable"
+
+
+@pytest.mark.parametrize(
+    ("wallet", "available"),
+    [("NaN", "10000"), ("Infinity", "10000"), ("10000", "NaN"), ("10000", "Infinity")],
+)
+def test_non_finite_wallet_or_available_fails_closed(tmp_path: Path, wallet: str, available: str) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    reader = _ProductionReader(wallet=wallet, available=available, positions=[])
+    try:
+        result = _preview(path, reader=reader.client, leverage=5)
+    except Exception as exc:  # noqa: BLE001
+        reader.close()
+        pytest.fail(f"non-finite wallet evidence must fail closed without raising: {exc}")
+    reader.close()
+    assert result["can_submit"] is False
+
+
+def test_mid_day_reset_keeps_frozen_midnight_window(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _set_inert(path, "quick_day_reset_time", "07:30")
+    result = _preview(path, leverage=5)
+    assert result["size"] is not None
+    assert result["can_submit"] is True
+    assert _all_in_stop_loss(result) <= Decimal("50")
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        ledger = load_bot_ledger(conn, now_ms=_NOW)
+    finally:
+        conn.close()
+    assert ledger.ok is True
+    assert ledger.day_id == _DAY_ID
+    assert ledger.day_unit == Decimal("50")
+    assert ledger.risk_pct_frozen == Decimal("0.5")
+
+
+def test_overlapping_active_day_windows_fail_closed(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_day_record
+            (venue, account_fp, day_id, day_start_ms, day_end_ms, reset_hhmm,
+             day_start_equity, risk_pct_frozen, u, frozen_at_ms)
+            VALUES ('paper', 'fp', ?, ?, ?, '07:30', '10000', '0.5', '50', ?)
+            """,
+            (_RESET_0730_ID, _RESET_0730_START, _RESET_0730_END, _RESET_0730_START),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    try:
+        result = _preview(path, leverage=5)
+    except Exception as exc:  # noqa: BLE001
+        pytest.fail(f"overlapping day windows must fail closed without raising: {exc}")
+    assert result["can_submit"] is False
+
+
+@pytest.mark.parametrize("reset", ["", "7:30", "24:00"])
+def test_invalid_reset_setting_fails_closed_with_midnight_day(tmp_path: Path, reset: str) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _set_inert(path, "quick_day_reset_time", reset)
+    try:
+        result = _preview(path, leverage=5)
+    except Exception as exc:  # noqa: BLE001
+        pytest.fail(f"invalid reset setting must fail closed without raising: {exc}")
+    assert result["can_submit"] is False
+
+
+def test_absent_reset_setting_keeps_midnight_default(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    result = _preview(path, leverage=5)
+    assert result["size"] is not None
+    assert result["can_submit"] is True

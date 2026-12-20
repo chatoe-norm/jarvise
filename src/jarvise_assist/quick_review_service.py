@@ -300,6 +300,9 @@ def preview_order(
         except Exception:  # noqa: BLE001 — bad or missing book is unavailable
             reasons.append(_reason("book", "block", source="bookTicker"))
             return _empty_preview(reasons, freshness, decision="unavailable")
+        if not wallet.is_finite() or not available.is_finite():
+            reasons.append(_reason("account_unavailable", "block", source="fapi"))
+            return _empty_preview(reasons, freshness, decision="unavailable")
         if wallet <= 0:
             reasons.append(_reason("account_unavailable", "block", source="fapi", value=str(wallet)))
             return _empty_preview(reasons, freshness, decision="unavailable")
