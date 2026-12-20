@@ -106,6 +106,7 @@ class _BookView:
     unresolved_scope: str
     quarantine_scope: str
     quarantine_mode: str
+    phases: dict[str, str]
 
 
 @dataclass
@@ -618,10 +619,17 @@ def _book(conn: sqlite3.Connection, venue: str, account_fp: str, now_ms: int) ->
         if _maybe_sent(attempt) and attempt_id not in ref_attempts and attempt_id not in cleared:
             unresolved.add(str(attempt["symbol"]).upper())
     by_fill: dict[str, list[sqlite3.Row]] = {}
+    by_attempt_entry: dict[str, Decimal] = {}
     for fill in fills:
+        if fill["leg"] is not None and fill["attempt_id"] is not None and str(fill["leg"]) in _ENTRY_LEGS:
+            attempt_key = str(fill["attempt_id"])
+            by_attempt_entry[attempt_key] = by_attempt_entry.get(attempt_key, Decimal("0")) + _qty(
+                fill["qty_signed"]
+            )
         if fill["intent_id"] is None:
             continue
         by_fill.setdefault(str(fill["intent_id"]), []).append(fill)
+    settles = _funding_settles(conn, venue, plan_ids)
     episodes = _episodes(conn, venue)
     rows: list[tuple[str, str]] = []
     same = {"long": 0, "short": 0}
@@ -630,6 +638,7 @@ def _book(conn: sqlite3.Connection, venue: str, account_fp: str, now_ms: int) ->
     reserved_side: dict[str, str] = {}
     directional_ids: list[str] = []
     contradicted_symbols: set[str] = set()
+    phases: dict[str, str] = {}
     slots = 0
     for plan in plans:
         intent_id = str(plan["intent_id"])
@@ -657,8 +666,25 @@ def _book(conn: sqlite3.Connection, venue: str, account_fp: str, now_ms: int) ->
                 entry += qty
             elif leg in _REDUCING_LEGS:
                 exit_qty += qty
-        open_qty = entry - exit_qty
-        overfill = exit_qty > entry + eps
+        latest = _latest_settle(settles.get(intent_id, ()))
+        permanent = latest is not None
+        settlement_bad = False
+        external = False
+        overfill = False
+        if permanent:
+            assert latest is not None
+            open_qty = Decimal("0")
+            settlement_bad = _settlement_contradicted(
+                fills,
+                symbol,
+                intent_id,
+                latest,
+                int(plan["generation_start_trade_id"]),
+            )
+        else:
+            open_qty = entry - exit_qty
+            overfill = exit_qty > entry + eps
+            external = _foreign_reducing_hit(plan, fills, eps)
         conflict = intent_id in ref_conflicts
         pending = any(
             _maybe_sent(row)
@@ -670,7 +696,7 @@ def _book(conn: sqlite3.Connection, venue: str, account_fp: str, now_ms: int) ->
             str(row["state"]) == "UNKNOWN_HELD" and str(row["attempt_id"]) not in cleared
             for row in intent_attempts
         )
-        derived = overfill or conflict
+        derived = overfill or conflict or external or settlement_bad
         latched = latch.get(intent_id) == "quarantine_on"
         contradicted = derived or latched if quarantine_mode == "sticky" else derived
         if contradicted:
@@ -678,13 +704,15 @@ def _book(conn: sqlite3.Connection, venue: str, account_fp: str, now_ms: int) ->
         untouched = not intent_attempts and intent_id not in ref_intents and intent_id not in by_fill
         entry_rows = [row for row in intent_attempts if str(row["leg"]) in _ENTRY_LEGS]
         entry_done = bool(entry_rows) and all(
-            str(row["state"]) == "TERMINAL" or str(row["attempt_id"]) in cleared for row in entry_rows
+            _row_done(row, cleared=cleared, by_attempt_entry=by_attempt_entry, eps=eps) for row in entry_rows
         )
         all_done = bool(intent_attempts) and all(
-            str(row["state"]) in {"TERMINAL", "ABORTED"} or str(row["attempt_id"]) in cleared
+            _row_done(row, cleared=cleared, by_attempt_entry=by_attempt_entry, eps=eps)
             for row in intent_attempts
         )
-        if untouched:
+        if permanent:
+            phase = "FLAT"
+        elif untouched:
             created = int(plan["created_at_ms"])
             expired = now_ms - created >= ttl_s * _MS_PER_S
             phase = "FLAT" if expired else "PLANNED"
@@ -694,10 +722,13 @@ def _book(conn: sqlite3.Connection, venue: str, account_fp: str, now_ms: int) ->
             phase = "FLAT"
         else:
             phase = "WORKING"
-        if phase == "FLAT" and (pending or hold or contradicted):
+        if not permanent and phase == "FLAT" and (pending or hold or contradicted):
             phase = "WORKING"
         overlay = pending or hold or contradicted
-        if phase == "FLAT":
+        if permanent and (pending or hold):
+            held_risk = _exposure_floor(planned_risk, planned_qty, entry)
+            held_slot = 0
+        elif permanent or phase == "FLAT":
             held_risk = Decimal("0")
             held_slot = 0
         else:
@@ -712,10 +743,9 @@ def _book(conn: sqlite3.Connection, venue: str, account_fp: str, now_ms: int) ->
             else:
                 held_risk = _exposure_floor(planned_risk, planned_qty, entry)
             held_slot = 1
+        phases[intent_id] = phase
         settling = _settling(phase, intent_id, episodes)
-        if held_slot > 0:
-            slots += 1
-            directional_ids.append(intent_id)
+        if held_risk > 0:
             reserved_usdt = held_risk * unit
             if not reserved_usdt.is_finite() or reserved_usdt < 0:
                 raise ValueError("open_risk")
@@ -724,6 +754,9 @@ def _book(conn: sqlite3.Connection, venue: str, account_fp: str, now_ms: int) ->
             reserved[intent_id] = reserved_usdt
             reserved_u[intent_id] = held_risk
             reserved_side[intent_id] = side
+        if held_slot > 0:
+            slots += 1
+            directional_ids.append(intent_id)
             same[side] += 1
             rows.append((symbol, side))
         elif settling:
@@ -741,6 +774,7 @@ def _book(conn: sqlite3.Connection, venue: str, account_fp: str, now_ms: int) ->
         unresolved_scope=unresolved_scope,
         quarantine_scope=quarantine_scope,
         quarantine_mode=quarantine_mode,
+        phases=phases,
     )
 
 
@@ -841,8 +875,8 @@ def _fills(conn: sqlite3.Connection, venue: str, account_fp: str) -> list[sqlite
     return list(
         conn.execute(
             """
-            SELECT intent_id, leg, realized_pnl, commission, commission_asset, asset_price, event_ts_ms,
-                   symbol, qty_signed, trade_id
+            SELECT intent_id, attempt_id, leg, realized_pnl, commission, commission_asset, asset_price,
+                   event_ts_ms, symbol, qty_signed, trade_id
             FROM assist_quick_fill
             WHERE venue=? AND account_fp=?
             ORDER BY event_ts_ms, trade_id
@@ -918,8 +952,9 @@ def _funding_settles(
         if event["intent_id"] is None or str(event["intent_id"]) not in plan_ids:
             continue
         parsed = _parse_settle(event)
-        if parsed is not None:
-            rows.setdefault(str(event["intent_id"]), []).append(parsed)
+        if parsed is None:
+            raise ValueError("settlement")
+        rows.setdefault(str(event["intent_id"]), []).append(parsed)
     return {key: tuple(value) for key, value in rows.items()}
 
 
@@ -929,6 +964,92 @@ def _latest_settle(items: tuple[_Settle, ...]) -> _Settle | None:
         if chosen is None or item.through_trade_id >= chosen.through_trade_id:
             chosen = item
     return chosen
+
+
+def _row_done(
+    row: sqlite3.Row,
+    *,
+    cleared: set[str],
+    by_attempt_entry: dict[str, Decimal],
+    eps: Decimal,
+) -> bool:
+    state = str(row["state"])
+    attempt_id = str(row["attempt_id"])
+    leg = str(row["leg"])
+    owned_fill = by_attempt_entry.get(attempt_id, Decimal("0"))
+    if state == "TERMINAL":
+        return True
+    if attempt_id in cleared and leg in _REDUCING_LEGS:
+        return True
+    if attempt_id in cleared and owned_fill <= eps:
+        return True
+    if state != "ABORTED":
+        return False
+    never_sent = (
+        row["dispatch_signed_ts_ms"] is None and int(row["planned_used"] or 0) == 0 and owned_fill <= eps
+    )
+    if never_sent:
+        return True
+    if leg in _ENTRY_LEGS:
+        return owned_fill <= eps
+    return True
+
+
+def _settlement_contradicted(
+    fills: list[sqlite3.Row],
+    symbol: str,
+    intent_id: str,
+    settle: _Settle,
+    floor: int,
+) -> bool:
+    for fill in fills:
+        if str(fill["symbol"]).upper() != symbol:
+            continue
+        trade_id = int(fill["trade_id"])
+        if trade_id <= floor:
+            continue
+        if trade_id <= settle.through_trade_id and trade_id not in settle.known_trade_ids:
+            return True
+        if (
+            trade_id > settle.through_trade_id
+            and fill["intent_id"] is not None
+            and str(fill["intent_id"]) == intent_id
+        ):
+            return True
+    return False
+
+
+def _foreign_reducing_hit(
+    plan: sqlite3.Row,
+    fills: list[sqlite3.Row],
+    eps: Decimal,
+) -> bool:
+    start = int(plan["generation_start_trade_id"])
+    symbol = str(plan["symbol"]).upper()
+    intent_id = str(plan["intent_id"])
+    sign = Decimal("1") if str(plan["side"]) == "long" else Decimal("-1")
+    ordered = sorted(
+        (fill for fill in fills if str(fill["symbol"]).upper() == symbol),
+        key=lambda fill: (int(fill["event_ts_ms"]), int(fill["trade_id"])),
+    )
+    bot = Decimal("0")
+    for fill in ordered:
+        trade_id = int(fill["trade_id"])
+        units = Decimal(str(fill["qty_signed"])) * sign
+        owned = fill["intent_id"] is not None and str(fill["intent_id"]) == intent_id
+        if owned:
+            if fill["leg"] is not None:
+                bot += units
+            continue
+        if trade_id <= start:
+            continue
+        if units > 0:
+            continue
+        if bot <= eps:
+            continue
+        if fill["intent_id"] is not None:
+            return True
+    return False
 
 
 def _leg_sums(fills: list[sqlite3.Row], *, ts: int | None = None) -> tuple[Decimal, Decimal]:
@@ -1070,6 +1191,7 @@ def _outcomes(
     by_funding: dict[str, list[tuple[Decimal, int]]] = {}
     for intent_id, amount, when in funding:
         by_funding.setdefault(intent_id, []).append((amount, when))
+    phases = _book(conn, venue, account_fp, now_ms).phases
     closed: list[tuple[int, Decimal]] = []
     day_loss = Decimal("0")
     for fill in fills:
@@ -1134,6 +1256,46 @@ def _outcomes(
             raise ValueError("contradictory_close")
         entry_qty, exit_qty = _leg_sums(intent_fills)
         if entry_qty - exit_qty > eps or exit_qty - entry_qty > eps:
+            raise ValueError("contradictory_close")
+    seen: set[str] = set()
+    for plan in plans:
+        intent_id = str(plan["intent_id"])
+        if phases.get(intent_id) != "FLAT" or intent_id in seen:
+            continue
+        seen.add(intent_id)
+        planned = Decimal(str(plan["planned_risk_u"])) * Decimal(str(plan["unit_usdt"]))
+        if not planned.is_finite() or planned <= 0:
+            raise ValueError("closed_plan")
+        net = Decimal("0")
+        exits = []
+        saw_entry = False
+        intent_fills = by_intent.get(intent_id, [])
+        for fill in intent_fills:
+            if fill["leg"] is None:
+                continue
+            piece = _fill_net(fill)
+            if piece is None:
+                raise ValueError("fee")
+            net += piece
+            leg = str(fill["leg"])
+            when = int(fill["event_ts_ms"])
+            if leg in _ENTRY_LEGS:
+                saw_entry = True
+            if leg in _REDUCING_LEGS:
+                exits.append(when)
+        for amount, when in by_funding.get(intent_id, []):
+            if when > now_ms:
+                continue
+            net += amount
+        if saw_entry and not exits:
+            raise ValueError("fill_evidence_missing")
+        if not exits:
+            continue
+        if not saw_entry:
+            raise ValueError("contradictory_close")
+        settled = _latest_settle(settles.get(intent_id, ())) is not None
+        entry_qty, exit_qty = _leg_sums(intent_fills)
+        if not settled and (entry_qty - exit_qty > eps or exit_qty - entry_qty > eps):
             raise ValueError("contradictory_close")
         closed_ms = max(exits)
         if closed_ms > now_ms:
