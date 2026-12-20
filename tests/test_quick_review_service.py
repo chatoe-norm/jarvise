@@ -487,16 +487,63 @@ def _preview(path: Path, **kwargs: Any) -> dict[str, Any]:
     )
 
 
+_SERVICE_QUICK_LIVE = {
+    "jarvise_assist.quick_live.policy": {
+        "cap_u",
+        "concurrency_blocks",
+        "cost_margin_c",
+        "day_cap_blocks_usdt",
+        "group_blocks",
+        "load_policy_settings",
+        "validate_invariants",
+    },
+    "jarvise_assist.quick_live.settings_inert": {"inert_by_name", "inert_default"},
+}
+_LEDGER_QUICK_LIVE = {
+    "jarvise_assist.quick_live.day_record": {"_closed_rows", "policy_slot"},
+    "jarvise_assist.quick_live.identity": {"key_fingerprint"},
+    "jarvise_assist.quick_live.ledger": {
+        "_episodes",
+        "_fills",
+        "_funding_attributions",
+        "_funding_settles",
+        "_plan_rows",
+        "_settling",
+        "build_ledger_settings",
+        "day_gross_loss_usdt",
+        "fee_signed",
+        "load_ledger_settings",
+        "net_trade_amount",
+        "project",
+    },
+    "jarvise_assist.quick_live.policy": {"day_window"},
+    "jarvise_assist.quick_live.settings_inert": {"inert_by_name"},
+}
+
+
+def _assert_allowlisted_quick_live(path: Path, allowed: dict[str, set[str]]) -> None:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    seen = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert "quick_live" not in alias.name
+        if isinstance(node, ast.ImportFrom) and node.module and "quick_live" in node.module:
+            seen = True
+            assert node.module in allowed
+            for alias in node.names:
+                assert alias.name in allowed[node.module]
+    assert seen
+
+
 def test_service_does_not_import_quick_live_or_trade_client() -> None:
     text = _SOURCE.read_text(encoding="utf-8")
-    assert "jarvise_assist.quick_live" not in text
     assert "from jarvise_assist.execute import" not in text
     assert "open_db(" not in text
     assert "ensure_settings(" not in text
-    tree = ast.parse(text)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module:
-            assert "quick_live" not in node.module
+    assert "mode=ro" in text
+    assert "query_only" in text
+    _assert_allowlisted_quick_live(_SOURCE, _SERVICE_QUICK_LIVE)
 
 
 def test_authorizer_denies_writes_and_user_version_unchanged(
@@ -1917,7 +1964,7 @@ def test_dead_review_helpers_are_removed() -> None:
     ):
         assert name not in text
     ledger = _LEDGER_SOURCE.read_text(encoding="utf-8")
-    assert "jarvise_assist.quick_live" not in ledger
+    _assert_allowlisted_quick_live(_LEDGER_SOURCE, _LEDGER_QUICK_LIVE)
     assert "open_db(" not in ledger
 
 
@@ -3423,37 +3470,38 @@ def test_concurrent_five_with_default_day_cap_is_refused(tmp_path: Path) -> None
 
 def test_review_policy_invariants_match_canonical_live_policy() -> None:
     from jarvise_assist.quick_live.policy import load_policy_settings, validate_invariants
-    from jarvise_assist.quick_policy import review_policy_invariants
 
     defaults = load_policy_settings()
     assert validate_invariants(defaults, Decimal("0.5"), Decimal("6")) == ()
-    assert (
-        review_policy_invariants(
-            day_loss_cap_r=Decimal("2"),
-            day_loss_cap_pct=Decimal("1.0"),
-            cap_tol_pct=Decimal("2"),
-            max_concurrent=2,
-            cost_notional_per_u=Decimal("10"),
-            funding_horizon_h=8,
-            funding_est_bps_per_8h=Decimal("1"),
-            risk_pct=Decimal("0.5"),
-            fee_bps_per_side=Decimal("6"),
-        )
-        == ()
+    review_defaults = load_policy_settings(
+        {
+            "quick_day_loss_cap_r": "2",
+            "quick_day_loss_cap_pct": "1.0",
+            "quick_cap_tol_pct": "2",
+            "quick_max_concurrent": "2",
+            "quick_cost_notional_per_u": "10",
+            "quick_funding_horizon_h": "8",
+            "quick_funding_est_bps_per_8h": "1",
+        }
     )
+    assert validate_invariants(review_defaults, Decimal("0.5"), Decimal("6")) == ()
 
     invalid = load_policy_settings({"quick_max_concurrent": "5"})
     live = validate_invariants(invalid, Decimal("0.5"), Decimal("6"))
-    review = review_policy_invariants(
-        day_loss_cap_r=Decimal("2"),
-        day_loss_cap_pct=Decimal("1.0"),
-        cap_tol_pct=Decimal("2"),
-        max_concurrent=5,
-        cost_notional_per_u=Decimal("10"),
-        funding_horizon_h=8,
-        funding_est_bps_per_8h=Decimal("1"),
-        risk_pct=Decimal("0.5"),
-        fee_bps_per_side=Decimal("6"),
+    review = validate_invariants(
+        load_policy_settings(
+            {
+                "quick_day_loss_cap_r": "2",
+                "quick_day_loss_cap_pct": "1.0",
+                "quick_cap_tol_pct": "2",
+                "quick_max_concurrent": "5",
+                "quick_cost_notional_per_u": "10",
+                "quick_funding_horizon_h": "8",
+                "quick_funding_est_bps_per_8h": "1",
+            }
+        ),
+        Decimal("0.5"),
+        Decimal("6"),
     )
     assert live
     assert review == live
@@ -3741,7 +3789,6 @@ def test_missing_unrealized_evidence_fails_closed(tmp_path: Path) -> None:
 
 def test_current_risk_invalidates_day_cap_invariants(tmp_path: Path) -> None:
     from jarvise_assist.quick_live.policy import load_policy_settings, validate_invariants
-    from jarvise_assist.quick_policy import review_policy_invariants
 
     path = _db(tmp_path, cap="5.0")
     conn = sqlite3.connect(path)
@@ -3754,16 +3801,20 @@ def test_current_risk_invalidates_day_cap_invariants(tmp_path: Path) -> None:
     assert current
     assert frozen == ()
     assert (
-        review_policy_invariants(
-            day_loss_cap_r=Decimal("2"),
-            day_loss_cap_pct=Decimal("1.0"),
-            cap_tol_pct=Decimal("2"),
-            max_concurrent=2,
-            cost_notional_per_u=Decimal("10"),
-            funding_horizon_h=8,
-            funding_est_bps_per_8h=Decimal("1"),
-            risk_pct=Decimal("1"),
-            fee_bps_per_side=Decimal("6"),
+        validate_invariants(
+            load_policy_settings(
+                {
+                    "quick_day_loss_cap_r": "2",
+                    "quick_day_loss_cap_pct": "1.0",
+                    "quick_cap_tol_pct": "2",
+                    "quick_max_concurrent": "2",
+                    "quick_cost_notional_per_u": "10",
+                    "quick_funding_horizon_h": "8",
+                    "quick_funding_est_bps_per_8h": "1",
+                }
+            ),
+            Decimal("1"),
+            Decimal("6"),
         )
         == current
     )
@@ -3772,28 +3823,74 @@ def test_current_risk_invalidates_day_cap_invariants(tmp_path: Path) -> None:
     assert "policy_invalid" in _codes(result)
 
 
-def test_apply_policy_invariants_defaults_and_bounds_match_settings_inert() -> None:
+def _registry_call_key(node: ast.AST) -> str | None:
+    if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+        return None
+    if node.func.id not in {"inert_default", "inert_by_name", "_inert_int"} or not node.args:
+        return None
+    if isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+        return node.args[0].value
+    return None
+
+
+def test_review_service_defaults_and_bounds_match_settings_inert() -> None:
     from jarvise_assist.quick_live.settings_inert import inert_by_name
+    from jarvise_assist.quick_review_service import (
+        MAX_CONCURRENT_DEFAULT,
+        STREAK_MIN_R_DEFAULT,
+        TP2_DEFAULT_R,
+    )
+
+    assert TP2_DEFAULT_R == Decimal(str(inert_by_name("quick_tp2_r").default))  # type: ignore[union-attr]
+    assert STREAK_MIN_R_DEFAULT == Decimal(str(inert_by_name("quick_streak_min_r").default))  # type: ignore[union-attr]
+    assert MAX_CONCURRENT_DEFAULT == inert_by_name("quick_max_concurrent").default  # type: ignore[union-attr]
 
     source = _SOURCE.read_text(encoding="utf-8")
     tree = ast.parse(source)
     found: dict[str, tuple[object, object, object]] = {}
     for node in ast.walk(tree):
-        if not isinstance(node, ast.FunctionDef) or node.name != "_apply_policy_invariants":
+        if not isinstance(node, ast.Call):
             continue
-        for child in ast.walk(node):
-            if not isinstance(child, ast.Call):
-                continue
-            func = child.func
-            if not isinstance(func, ast.Name) or func.id not in {"_setting_decimal", "_setting_int"}:
-                continue
-            if len(child.args) < 3:
-                continue
-            key = ast.literal_eval(child.args[1])
-            default = _ast_number(child.args[2])
-            keywords = {kw.arg: _ast_number(kw.value) for kw in child.keywords if kw.arg}
-            found[str(key)] = (default, keywords.get("minimum"), keywords.get("maximum"))
-    expected_keys = (
+        func = node.func
+        if not isinstance(func, ast.Name) or func.id not in {"_setting_decimal", "_setting_int"}:
+            continue
+        if len(node.args) < 3 or not isinstance(node.args[1], ast.Constant):
+            continue
+        key = str(node.args[1].value)
+        default_node = node.args[2]
+        registry_key = _registry_call_key(default_node)
+        if registry_key is None and isinstance(default_node, ast.Call):
+            # Decimal(str(inert_default("key"))) or int(inert_default("key"))
+            for child in ast.walk(default_node):
+                registry_key = _registry_call_key(child)
+                if registry_key is not None:
+                    break
+        if (
+            registry_key is None
+            and isinstance(default_node, ast.Name)
+            and default_node.id == "MAX_CONCURRENT_DEFAULT"
+        ):
+            registry_key = "quick_max_concurrent"
+        entry = inert_by_name(key)
+        assert entry is not None, key
+        assert registry_key == key
+        keywords = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+        minimum = keywords.get("minimum")
+        maximum = keywords.get("maximum")
+        if entry.kind == "int":
+            assert minimum is not None and maximum is not None
+            min_key = _registry_call_key(minimum)
+            max_key = _registry_call_key(maximum)
+            if min_key is None:
+                assert _ast_number(minimum) == entry.minimum
+            if max_key is None:
+                assert _ast_number(maximum) == entry.maximum
+        else:
+            assert minimum is not None and maximum is not None
+            assert Decimal(str(_ast_number(minimum))) == Decimal(str(entry.decimal_min))
+            assert Decimal(str(_ast_number(maximum))) == Decimal(str(entry.decimal_max))
+        found[key] = (registry_key, minimum, maximum)
+    expected_keys = {
         "quick_day_loss_cap_r",
         "quick_day_loss_cap_pct",
         "quick_cap_tol_pct",
@@ -3801,20 +3898,8 @@ def test_apply_policy_invariants_defaults_and_bounds_match_settings_inert() -> N
         "quick_cost_notional_per_u",
         "quick_funding_horizon_h",
         "quick_funding_est_bps_per_8h",
-    )
-    assert set(found) == set(expected_keys)
-    for key in expected_keys:
-        entry = inert_by_name(key)
-        assert entry is not None
-        default, minimum, maximum = found[key]
-        if entry.kind == "int":
-            assert default == entry.default
-            assert minimum == entry.minimum
-            assert maximum == entry.maximum
-        else:
-            assert Decimal(str(default)) == Decimal(str(entry.default))
-            assert Decimal(str(minimum)) == Decimal(str(entry.decimal_min))
-            assert Decimal(str(maximum)) == Decimal(str(entry.decimal_max))
+    }
+    assert expected_keys <= set(found)
 
 
 @pytest.mark.parametrize(
