@@ -15,6 +15,7 @@ import httpx
 import pytest
 
 from jarvise_assist.futures import BinanceFuturesClient, FuturesPosition, SymbolFilters
+from jarvise_assist.quick_groups import default_corr_groups
 from jarvise_assist.quick_live.day_record import _closed_rows, policy_slot
 from jarvise_assist.quick_live.identity import key_fingerprint
 from jarvise_assist.quick_live.ledger import (
@@ -25,7 +26,7 @@ from jarvise_assist.quick_live.ledger import (
     net_trade_amount,
     project,
 )
-from jarvise_assist.quick_live.policy import day_cap_blocks_usdt
+from jarvise_assist.quick_live.policy import day_cap_blocks_usdt, group_blocks
 from jarvise_assist.quick_review_ledger import load_bot_ledger
 from jarvise_assist.quick_review_service import (
     REVIEW_MARGIN_HARD_BLOCK_PCT,
@@ -5874,19 +5875,34 @@ def test_settlement_quarantine_scope_matches_canonical(tmp_path: Path, scope: st
         assert "exposure_quarantine" not in _codes(btc)
 
 
-def test_permanent_settle_keeps_pending_reservation(tmp_path: Path) -> None:
-    path = _db(tmp_path, cap="5.0")
-    _raise_live_caps(path)
+def _seed_settled_late_attempt(path: Path, *, state: str = "SENT") -> None:
     _seed_settled_balanced(path, "set-pend", trade_base=41, known=[41, 42])
     _insert_review_attempt(
         path,
         "set-pend",
         "ETHUSDT",
         attempt_id="at-set-pend-late",
-        state="SENT",
+        state=state,
         terminal_outcome=None,
         created_at_ms=_NOW - 50,
     )
+
+
+def _assert_review_slots_match(path: Path, expected: tuple[int, list[tuple[str, str]]]) -> None:
+    slots, positions = _canonical_slots(path)
+    assert (slots, positions) == expected
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is True
+    assert ledger.count == slots
+    assert ledger.rows == tuple(positions)
+    long_rows = sum(1 for _symbol, side in positions if side == "long")
+    assert dict(ledger.same_side)["long"] == long_rows
+
+
+def test_permanent_settle_keeps_pending_reservation(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _seed_settled_late_attempt(path)
     view = _canonical_view(path)
     intent = view.intents[0]
     assert intent.phase == "FLAT"
@@ -5896,6 +5912,75 @@ def test_permanent_settle_keeps_pending_reservation(tmp_path: Path) -> None:
     assert ledger.ok is True
     assert ledger.open_exposure_u == view.quick_exposure
     assert ledger.contradicted_symbols == view.contradicted_symbols
+    _assert_review_slots_match(path, (1, [("ETHUSDT", "long")]))
+    _insert_generation_flat(path, "set-pend", "ETHUSDT", op="losses_complete", created_at_ms=_NOW - 10)
+    _assert_review_slots_match(path, (1, [("ETHUSDT", "long")]))
+    assert _load_review_ledger(path).open_exposure_u == _canonical_view(path).quick_exposure
+
+
+def test_permanent_settle_pending_eth_blocks_btc_group_cap(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _set_inert(path, "quick_ledger_unresolved_scope", "symbol")
+    _set_inert(path, "quick_group_same_dir_cap", "1")
+    _seed_settled_late_attempt(path)
+    _slots, positions = _canonical_slots(path)
+    groups = default_corr_groups()
+    assert group_blocks(positions, "BTCUSDT", "long", 1, 2, groups) is True
+    ledger = _load_review_ledger(path)
+    assert group_blocks(list(ledger.rows), "BTCUSDT", "long", 1, 2, groups) is True
+    result = _preview(path)
+    assert result["can_submit"] is False
+    assert "group_cap" in _codes(result)
+    assert "unresolved_attempt" not in _codes(result)
+
+
+def test_permanent_settle_keeps_held_slot(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _seed_settled_late_attempt(path, state="UNKNOWN_HELD")
+    view = _canonical_view(path)
+    intent = view.intents[0]
+    assert intent.phase == "FLAT"
+    assert intent.hold is True
+    assert intent.slot == 0
+    assert _load_review_ledger(path).open_exposure_u == view.quick_exposure
+    _assert_review_slots_match(path, (1, [("ETHUSDT", "long")]))
+    _insert_generation_flat(path, "set-pend", "ETHUSDT", op="losses_complete", created_at_ms=_NOW - 10)
+    _assert_review_slots_match(path, (1, [("ETHUSDT", "long")]))
+
+
+@pytest.mark.parametrize("resolution", ["ref", "owner_clear"])
+def test_permanent_settle_resolved_attempt_releases_slot(tmp_path: Path, resolution: str) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _seed_settled_late_attempt(path)
+    if resolution == "ref":
+        _insert_review_ref(
+            path,
+            "set-pend",
+            "ETHUSDT",
+            exchange_id="99",
+            attempt_id="at-set-pend-late",
+            created_at_ms=_NOW - 40,
+        )
+    else:
+        _insert_review_event(
+            path,
+            kind="owner_clear",
+            intent_id="set-pend",
+            symbol="ETHUSDT",
+            detail={},
+            attempt_id="at-set-pend-late",
+        )
+    view = _canonical_view(path)
+    assert view.intents[0].pending is False
+    assert view.quick_exposure == Decimal("0")
+    _assert_review_slots_match(path, (1, []))
+    assert _load_review_ledger(path).open_exposure_u == Decimal("0")
+    _insert_generation_flat(path, "set-pend", "ETHUSDT", op="losses_complete", created_at_ms=_NOW - 10)
+    _assert_review_slots_match(path, (0, []))
+    assert _load_review_ledger(path).open_exposure_u == Decimal("0")
 
 
 def _seed_cross_plan_hit(path: Path) -> None:

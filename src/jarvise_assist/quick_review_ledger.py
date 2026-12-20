@@ -727,7 +727,7 @@ def _book(conn: sqlite3.Connection, venue: str, account_fp: str, now_ms: int) ->
         overlay = pending or hold or contradicted
         if permanent and (pending or hold):
             held_risk = _exposure_floor(planned_risk, planned_qty, entry)
-            held_slot = 0
+            held_slot = 1
         elif permanent or phase == "FLAT":
             held_risk = Decimal("0")
             held_slot = 0
