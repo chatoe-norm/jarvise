@@ -962,9 +962,10 @@ def _apply_book_and_policy_gates(
     open_cap = REVIEW_OPEN_POSITION_CAP
     if policy.open_position_cap is not None:
         open_cap = min(REVIEW_OPEN_POSITION_CAP, int(policy.open_position_cap))
-    if held >= open_cap:
+    directional = len(book["rows"])
+    if directional >= open_cap:
         reasons.append(
-            _reason("open_positions", "block", source="bot_quick_book", value=held, limit=open_cap)
+            _reason("open_positions", "block", source="bot_quick_book", value=directional, limit=open_cap)
         )
 
     groups = _read_groups(conn)

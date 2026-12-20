@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
-from jarvise.quick_projection import OPEN_DISPATCH_SQL, OPEN_INTENT_STATES
+from jarvise.quick_projection import OPEN_DISPATCH_SQL
 
 BANGKOK = ZoneInfo("Asia/Bangkok")
 _ENTRY_LEGS = frozenset({"entry", "limit"})
@@ -33,6 +33,7 @@ _REQUIRED = (
     "assist_quick_registration",
     "assist_quick_trade",
     "assist_quick_event",
+    "assist_quick_order_ref",
 )
 _DAY_RESET_DEFAULT = "00:00"
 _CLOCK_RE = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
@@ -42,6 +43,12 @@ _FUNDING_DEFAULT = "open_window"
 _QTY_EPS_DEFAULT = Decimal("0")
 _CONTINUE_REASONS = frozenset({"account_missing", "day_record_missing", "venue_mismatch"})
 _CLOSED_STATES = ("CLEANED", "FLAT")
+_HOLD_STATES = frozenset({"RELEASED_OPEN", "DETACHED", "QUARANTINED", "SETTLE_PENDING"})
+_MAYBE_STATES = frozenset({"SENT", "ACCEPTED_NOT_TERMINAL", "UNKNOWN_HELD", "TERMINAL"})
+_TTL_DEFAULT_S = 900
+_TTL_MIN_S = 60
+_TTL_MAX_S = 86_400
+_MS_PER_S = 1000
 _USDT = "USDT"
 _PEGGED = frozenset({"BNFCR", "USDC", "FDUSD", "BFUSD"})
 _KEY_TAG = b"jvq-keyfp-v1"
@@ -85,6 +92,14 @@ class _BookView:
     rows: list[tuple[str, str]]
     same_side: dict[str, int]
     intent_ids: list[str]
+    reserved: dict[str, Decimal]
+    reserved_side: dict[str, str]
+
+
+@dataclass
+class _Episode:
+    complete: bool = False
+    left: bool = False
 
 
 def selected_venue() -> str:
@@ -212,8 +227,8 @@ def load_bot_ledger(
     account_fp = str(account[0])
     read_key_fp = "" if account[3] is None else str(account[3]).strip()
     try:
-        book = _book(conn, chosen, account_fp)
-        open_risk, same_risk = _open_risk(conn, chosen, account_fp, set(book.intent_ids))
+        book = _book(conn, chosen, account_fp, now_ms)
+        open_risk, same_risk = _open_risk(conn, book)
         lock_on, baseline, day = _lock_and_day(conn, chosen, account_fp, now_ms)
         if day is None:
             return BotLedger(
@@ -307,41 +322,250 @@ def _inert_text(conn: sqlite3.Connection, key: str) -> str | None:
     return None if row is None else str(row[0])
 
 
-def _book(conn: sqlite3.Connection, venue: str, account_fp: str) -> _BookView:
-    intents = conn.execute(
-        f"""
-        SELECT i.intent_id, i.symbol, p.side
-        FROM assist_quick_intent i
-        LEFT JOIN assist_quick_intent_plan p ON p.intent_id = i.intent_id
-        WHERE i.venue=? AND i.account_fp=? AND i.state IN ({",".join("?" for _ in OPEN_INTENT_STATES)})
+def _ttl_s(conn: sqlite3.Connection) -> int:
+    raw = _inert_text(conn, "quick_ledger_plan_no_attempt_ttl_s")
+    if raw is None:
+        return _TTL_DEFAULT_S
+    text = raw.strip()
+    if not text.isdigit():
+        raise ValueError("plan_ttl")
+    value = int(text)
+    if value < _TTL_MIN_S or value > _TTL_MAX_S:
+        raise ValueError("plan_ttl")
+    return value
+
+
+def _open_exposure_mode(conn: sqlite3.Connection) -> str:
+    raw = _inert_text(conn, "quick_ledger_open_exposure")
+    mode = "proportional" if raw is None else raw.strip()
+    if mode not in {"proportional", "hold_planned"}:
+        raise ValueError("open_exposure")
+    return mode
+
+
+def _qty(raw: object) -> Decimal:
+    if raw is None:
+        raise ValueError("qty")
+    try:
+        value = Decimal(str(raw))
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError("qty") from exc
+    if not value.is_finite():
+        raise ValueError("qty")
+    return abs(value)
+
+
+def _maybe_sent(row: sqlite3.Row) -> bool:
+    if str(row["leg"]) == "cancel" or str(row["state"]) == "ABORTED":
+        return False
+    if row["terminal_outcome"] == "REJECTED":
+        return False
+    if row["dispatch_signed_ts_ms"] is not None or int(row["planned_used"] or 0) != 0:
+        return True
+    return str(row["state"]) in _MAYBE_STATES
+
+
+def _episodes(conn: sqlite3.Connection, venue: str) -> dict[str, _Episode]:
+    rows = conn.execute(
+        """
+        SELECT intent_id, detail_json
+        FROM assist_quick_event
+        WHERE kind='generation_flat' AND (venue=? OR venue IS NULL)
+        ORDER BY id
         """,
-        (venue, account_fp, *tuple(sorted(OPEN_INTENT_STATES))),
+        (venue,),
     ).fetchall()
+    found: dict[str, _Episode] = {}
+    for row in rows:
+        if row["intent_id"] is None:
+            continue
+        episode = found.setdefault(str(row["intent_id"]), _Episode())
+        op = _event_detail(row["detail_json"]).get("op")
+        if op in {None, "flat_seen"}:
+            episode.complete = False
+            episode.left = False
+        elif op == "flat_left":
+            episode.left = True
+            episode.complete = False
+        elif op == "losses_complete":
+            episode.complete = True
+            episode.left = False
+    return found
+
+
+def _settling(phase: str, intent_id: str, episodes: dict[str, _Episode], *, traded: bool) -> bool:
+    if phase != "FLAT" or not traded:
+        return False
+    episode = episodes.get(intent_id)
+    if episode is None:
+        return True
+    return not episode.complete or episode.left
+
+
+def _exposure_floor(planned_risk: Decimal, planned_qty: Decimal, entry_cum: Decimal) -> Decimal:
+    if entry_cum == 0 or planned_qty == 0:
+        return planned_risk
+    filled = planned_risk * entry_cum / planned_qty
+    return planned_risk if planned_risk > filled else filled
+
+
+def _book(conn: sqlite3.Connection, venue: str, account_fp: str, now_ms: int) -> _BookView:
+    ttl_s = _ttl_s(conn)
+    exposure_mode = _open_exposure_mode(conn)
+    _mode, eps = _funding_settings(conn)
+    plans = _plan_rows(conn, venue, account_fp)
+    plan_ids = {str(plan["intent_id"]) for plan in plans}
+    intent_state = {
+        str(row["intent_id"]): str(row["state"])
+        for row in conn.execute(
+            "SELECT intent_id, state FROM assist_quick_intent WHERE venue=? AND account_fp=?",
+            (venue, account_fp),
+        )
+    }
     attempts = conn.execute(
-        f"""
-        SELECT a.intent_id, a.symbol, p.side
-        FROM assist_quick_attempt a
-        LEFT JOIN assist_quick_intent_plan p ON p.intent_id = a.intent_id
-        WHERE a.venue=? AND a.account_fp=? AND ({OPEN_DISPATCH_SQL}) AND a.leg IN ('entry', 'limit')
+        """
+        SELECT attempt_id, intent_id, symbol, leg, state, terminal_outcome, planned_used,
+               dispatch_signed_ts_ms
+        FROM assist_quick_attempt
+        WHERE venue=? AND account_fp=?
         """,
         (venue, account_fp),
     ).fetchall()
-    seen: set[str] = set()
+    refs = conn.execute(
+        """
+        SELECT attempt_id, intent_id
+        FROM assist_quick_order_ref
+        WHERE venue=? AND account_fp=?
+        """,
+        (venue, account_fp),
+    ).fetchall()
+    fills = _fills(conn, venue, account_fp)
+    for fill in fills:
+        _qty(fill["qty_signed"])
+        if fill["intent_id"] is None:
+            symbol = str(fill["symbol"])
+            if any(str(plan["symbol"]) == symbol for plan in plans):
+                raise ValueError("ownership")
+        elif str(fill["intent_id"]) not in plan_ids:
+            raise ValueError("ownership")
+    for attempt in attempts:
+        if str(attempt["intent_id"]) not in plan_ids and (
+            str(attempt["leg"]) in _ENTRY_LEGS
+            and (
+                str(attempt["state"]) in {"UNKNOWN_HELD", "ACCEPTED_NOT_TERMINAL", "RECORDED", "SENT"}
+                or (str(attempt["state"]) == "PLANNED" and int(attempt["planned_used"] or 0) == 1)
+            )
+        ):
+            raise ValueError("open_plan")
+    ref_attempts = {str(row["attempt_id"]) for row in refs}
+    ref_intents = {str(row["intent_id"]) for row in refs}
+    by_attempt: dict[str, list[sqlite3.Row]] = {}
+    for attempt in attempts:
+        by_attempt.setdefault(str(attempt["intent_id"]), []).append(attempt)
+    by_fill: dict[str, list[sqlite3.Row]] = {}
+    for fill in fills:
+        if fill["intent_id"] is None:
+            continue
+        by_fill.setdefault(str(fill["intent_id"]), []).append(fill)
+    episodes = _episodes(conn, venue)
     rows: list[tuple[str, str]] = []
     same = {"long": 0, "short": 0}
-    for row in list(intents) + list(attempts):
-        intent_id = str(row[0])
-        if intent_id in seen:
-            continue
-        if row[2] is None:
+    reserved: dict[str, Decimal] = {}
+    reserved_side: dict[str, str] = {}
+    directional_ids: list[str] = []
+    slots = 0
+    for plan in plans:
+        intent_id = str(plan["intent_id"])
+        symbol = str(plan["symbol"]).upper()
+        side = str(plan["side"] or "").lower()
+        if side not in same:
             raise ValueError("open_plan")
-        seen.add(intent_id)
-        symbol = str(row[1]).upper()
-        side = str(row[2] or "").lower()
-        if side in same:
+        planned_qty = _qty(plan["planned_qty"])
+        planned_risk = Decimal(str(plan["planned_risk_u"]))
+        unit = Decimal(str(plan["unit_usdt"]))
+        if planned_qty <= 0 or not planned_risk.is_finite() or planned_risk < 0:
+            raise ValueError("open_plan")
+        if not unit.is_finite() or unit <= 0:
+            raise ValueError("open_risk")
+        intent_fills = by_fill.get(intent_id, [])
+        intent_attempts = by_attempt.get(intent_id, [])
+        entry = Decimal("0")
+        exit_qty = Decimal("0")
+        for fill in intent_fills:
+            if fill["leg"] is None:
+                continue
+            qty = _qty(fill["qty_signed"])
+            leg = str(fill["leg"])
+            if leg in _ENTRY_LEGS:
+                entry += qty
+            elif leg in _REDUCING_LEGS:
+                exit_qty += qty
+        open_qty = entry - exit_qty
+        pending = any(
+            _maybe_sent(row) and str(row["attempt_id"]) not in ref_attempts for row in intent_attempts
+        )
+        hold = intent_state.get(intent_id) in _HOLD_STATES or any(
+            str(row["state"]) == "UNKNOWN_HELD" for row in intent_attempts
+        )
+        untouched = not intent_attempts and intent_id not in ref_intents and intent_id not in by_fill
+        traded = bool(intent_attempts) or intent_id in ref_intents or bool(intent_fills)
+        lifecycle = intent_state.get(intent_id)
+        entry_rows = [row for row in intent_attempts if str(row["leg"]) in _ENTRY_LEGS]
+        entry_done = bool(entry_rows) and all(str(row["state"]) == "TERMINAL" for row in entry_rows)
+        all_done = bool(intent_attempts) and all(
+            str(row["state"]) in {"TERMINAL", "ABORTED"} for row in intent_attempts
+        )
+        if lifecycle in _CLOSED_STATES and open_qty <= eps:
+            phase = "FLAT"
+        elif untouched:
+            created = int(plan["created_at_ms"])
+            expired = now_ms - created >= ttl_s * _MS_PER_S
+            phase = "FLAT" if expired else "PLANNED"
+        elif entry_done and open_qty > eps:
+            phase = "OPEN"
+        elif entry_done and open_qty <= eps and all_done:
+            phase = "FLAT"
+        else:
+            phase = "WORKING"
+        if phase == "FLAT" and (pending or hold) and lifecycle not in _CLOSED_STATES:
+            phase = "WORKING"
+        overlay = pending or hold
+        if phase == "FLAT":
+            held_risk = Decimal("0")
+            held_slot = 0
+        else:
+            if overlay:
+                held_risk = _exposure_floor(planned_risk, planned_qty, entry)
+            elif phase == "OPEN" and exposure_mode == "proportional":
+                held_risk = planned_risk * open_qty / planned_qty
+            elif phase == "OPEN":
+                held_risk = planned_risk
+            elif entry == 0:
+                held_risk = planned_risk
+            else:
+                held_risk = _exposure_floor(planned_risk, planned_qty, entry)
+            held_slot = 1
+        settling = _settling(phase, intent_id, episodes, traded=traded and lifecycle != "CLEANED")
+        if held_slot > 0:
+            slots += 1
+            directional_ids.append(intent_id)
+            reserved_usdt = held_risk * unit
+            if not reserved_usdt.is_finite() or reserved_usdt < 0:
+                raise ValueError("open_risk")
+            reserved[intent_id] = reserved_usdt
+            reserved_side[intent_id] = side
             same[side] += 1
-        rows.append((symbol, side))
-    return _BookView(count=len(seen), rows=rows, same_side=same, intent_ids=sorted(seen))
+            rows.append((symbol, side))
+        elif settling:
+            slots += 1
+    return _BookView(
+        count=slots,
+        rows=rows,
+        same_side=same,
+        intent_ids=sorted(directional_ids),
+        reserved=reserved,
+        reserved_side=reserved_side,
+    )
 
 
 def _parse_clock(reset_hhmm: object) -> str | None:
@@ -822,35 +1046,16 @@ def _manual_open_risk(
 
 def _open_risk(
     conn: sqlite3.Connection,
-    venue: str,
-    account_fp: str,
-    open_intent_ids: set[str],
+    book: _BookView,
 ) -> tuple[Decimal, dict[str, Decimal]]:
     total = Decimal("0")
     same = {"long": Decimal("0"), "short": Decimal("0")}
-    seen_intents: set[str] = set(open_intent_ids)
-    if open_intent_ids:
-        ordered = tuple(sorted(open_intent_ids))
-        rows = conn.execute(
-            f"""
-            SELECT intent_id, planned_risk_u, unit_usdt, side
-            FROM assist_quick_intent_plan
-            WHERE venue=? AND account_fp=? AND intent_id IN ({",".join("?" for _ in ordered)})
-            """,
-            (venue, account_fp, *ordered),
-        ).fetchall()
-        found = {str(row[0]) for row in rows}
-        if found != set(open_intent_ids):
-            raise ValueError("open_plan")
-        for row in rows:
-            risk = Decimal(str(row[1])) * Decimal(str(row[2]))
-            if not risk.is_finite() or risk < 0:
-                raise ValueError("open_risk")
-            total += risk
-            side = str(row[3] or "").lower()
-            if side in same:
-                same[side] += risk
-    return _add_manual_risk(conn, total, same, seen_intents)
+    for intent_id, risk in book.reserved.items():
+        total += risk
+        side = book.reserved_side.get(intent_id, "")
+        if side in same:
+            same[side] += risk
+    return _add_manual_risk(conn, total, same, set(book.intent_ids))
 
 
 def _registration_exec_ids(conn: sqlite3.Connection) -> dict[str, str]:

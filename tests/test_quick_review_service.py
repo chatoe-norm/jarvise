@@ -15,8 +15,16 @@ import httpx
 import pytest
 
 from jarvise_assist.futures import BinanceFuturesClient, FuturesPosition, SymbolFilters
+from jarvise_assist.quick_live.day_record import policy_slot
 from jarvise_assist.quick_live.identity import key_fingerprint
-from jarvise_assist.quick_live.ledger import day_gross_loss_usdt, load_ledger_settings, net_trade_amount
+from jarvise_assist.quick_live.ledger import (
+    _episodes,
+    _settling,
+    day_gross_loss_usdt,
+    load_ledger_settings,
+    net_trade_amount,
+    project,
+)
 from jarvise_assist.quick_review_ledger import load_bot_ledger
 from jarvise_assist.quick_review_service import (
     REVIEW_MARGIN_HARD_BLOCK_PCT,
@@ -348,6 +356,14 @@ def _insert_closed_bot_loss(
                         intent_id,
                         closed_at_ms,
                     ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO assist_quick_event
+                    (intent_id, venue, symbol, kind, detail_json, created_at_ms)
+                    VALUES (?, ?, 'ETHUSDT', 'generation_flat', ?, ?)
+                    """,
+                    (intent_id, venue, json.dumps({"op": "losses_complete"}), closed_at_ms),
                 )
         conn.commit()
     finally:
@@ -2506,6 +2522,14 @@ def _insert_closed_bot_qtys(
                     closed_at_ms,
                 ),
             )
+            conn.execute(
+                """
+                INSERT INTO assist_quick_event
+                (intent_id, venue, symbol, kind, detail_json, created_at_ms)
+                VALUES (?, 'paper', 'ETHUSDT', 'generation_flat', ?, ?)
+                """,
+                (intent_id, json.dumps({"op": "losses_complete"}), closed_at_ms),
+            )
         conn.commit()
     finally:
         conn.close()
@@ -3943,3 +3967,645 @@ def test_absent_reset_setting_keeps_midnight_default(tmp_path: Path) -> None:
     result = _preview(path, leverage=5)
     assert result["size"] is not None
     assert result["can_submit"] is True
+
+
+_TTL_MS = 900_000
+
+
+def _load_review_ledger_at(path: Path, now_ms: int) -> Any:
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        return load_bot_ledger(conn, now_ms=now_ms)
+    finally:
+        conn.close()
+
+
+def _canonical_view(path: Path, *, now_ms: int = _NOW) -> Any:
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        return project(conn, "paper", "fp", None, now_ms=now_ms)
+    finally:
+        conn.close()
+
+
+def _canonical_slots(path: Path, *, now_ms: int = _NOW) -> tuple[int, list[tuple[str, str]]]:
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        view = project(conn, "paper", "fp", None, now_ms=now_ms)
+        episodes = _episodes(conn, "paper")
+    finally:
+        conn.close()
+    slots = 0
+    positions: list[tuple[str, str]] = []
+    for intent in view.intents:
+        held = policy_slot(intent)
+        if held == 0 and _settling(str(intent.phase), str(intent.intent_id), episodes):
+            slots += 1
+            continue
+        slots += held
+        if held > 0:
+            positions.append((str(intent.symbol), str(intent.side)))
+    return slots, positions
+
+
+def _insert_review_plan(
+    path: Path,
+    intent_id: str,
+    symbol: str,
+    side: str,
+    *,
+    planned_qty: str,
+    planned_risk_u: str,
+    unit_usdt: str = "1",
+    created_at_ms: int = _NOW,
+    venue: str = "paper",
+    account_fp: str = "fp",
+    state: str | None = "OPEN",
+    position_flat: int = 0,
+) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        if state is not None:
+            conn.execute(
+                """
+                INSERT INTO assist_quick_intent
+                (intent_id, venue, account_fp, symbol, origin, state, position_flat, updated_at_ms)
+                VALUES (?, ?, ?, ?, 'scan', ?, ?, ?)
+                """,
+                (intent_id, venue, account_fp, symbol, state, position_flat, created_at_ms),
+            )
+        conn.execute(
+            """
+            INSERT INTO assist_quick_intent_plan
+            (intent_id, venue, account_fp, symbol, side, planned_qty, planned_risk_u,
+             planned_margin, planned_algo_slots, unit_usdt, generation_start_trade_id, created_at_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?, '2', 1, ?, 1, ?)
+            """,
+            (
+                intent_id,
+                venue,
+                account_fp,
+                symbol,
+                side,
+                planned_qty,
+                planned_risk_u,
+                unit_usdt,
+                created_at_ms,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _insert_review_attempt(
+    path: Path,
+    intent_id: str,
+    symbol: str,
+    *,
+    attempt_id: str | None = None,
+    state: str = "TERMINAL",
+    terminal_outcome: str | None = "FILLED",
+    leg: str = "entry",
+    venue: str = "paper",
+    account_fp: str = "fp",
+    created_at_ms: int = _NOW,
+    dispatch: bool = False,
+) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_attempt
+            (attempt_id, intent_id, venue, account_fp, symbol, leg, client_order_id, state,
+             terminal_outcome, planned_used, dispatch_signed_ts_ms, created_at_ms, updated_at_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+            """,
+            (
+                attempt_id or f"at-{intent_id}",
+                intent_id,
+                venue,
+                account_fp,
+                symbol,
+                leg,
+                f"jv-{attempt_id or intent_id}",
+                state,
+                terminal_outcome,
+                created_at_ms if dispatch else None,
+                created_at_ms,
+                created_at_ms,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _insert_review_fill(
+    path: Path,
+    intent_id: str | None,
+    symbol: str,
+    *,
+    trade_id: int,
+    qty_signed: str,
+    leg: str | None,
+    event_ts_ms: int = _NOW,
+    venue: str = "paper",
+    account_fp: str = "fp",
+    realized_pnl: str = "0",
+    attempt_id: str | None = None,
+) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_fill
+            (venue, account_fp, symbol, trade_id, order_id, qty_signed, price, realized_pnl,
+             commission, commission_asset, asset_price, event_ts_ms, intent_id, attempt_id, leg,
+             first_seen_at_ms)
+            VALUES (?, ?, ?, ?, ?, ?, '100', ?, '0', 'USDT', NULL, ?, ?, ?, ?, ?)
+            """,
+            (
+                venue,
+                account_fp,
+                symbol,
+                trade_id,
+                f"ord-{trade_id}",
+                qty_signed,
+                realized_pnl,
+                event_ts_ms,
+                intent_id,
+                attempt_id,
+                leg,
+                event_ts_ms,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _insert_review_ref(
+    path: Path,
+    intent_id: str,
+    symbol: str,
+    *,
+    exchange_id: str,
+    attempt_id: str,
+    venue: str = "paper",
+    account_fp: str = "fp",
+    created_at_ms: int = _NOW,
+) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_order_ref
+            (venue, account_fp, symbol, kind, exchange_id, attempt_id, intent_id, role, created_at_ms)
+            VALUES (?, ?, ?, 'regular', ?, ?, ?, 'created', ?)
+            """,
+            (venue, account_fp, symbol, exchange_id, attempt_id, intent_id, created_at_ms),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _insert_generation_flat(
+    path: Path,
+    intent_id: str,
+    symbol: str,
+    *,
+    op: str,
+    created_at_ms: int = _NOW,
+    venue: str = "paper",
+) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_event
+            (intent_id, venue, symbol, kind, detail_json, created_at_ms)
+            VALUES (?, ?, ?, 'generation_flat', ?, ?)
+            """,
+            (intent_id, venue, symbol, json.dumps({"op": op}), created_at_ms),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_detached_overfill_reserves_filled_risk(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _insert_review_plan(
+        path,
+        "overfill-1",
+        "ETHUSDT",
+        "long",
+        planned_qty="4",
+        planned_risk_u="4",
+        unit_usdt="50",
+        state="DETACHED",
+    )
+    _insert_review_attempt(path, "overfill-1", "ETHUSDT")
+    _insert_review_ref(path, "overfill-1", "ETHUSDT", exchange_id="55", attempt_id="at-overfill-1")
+    _insert_review_fill(
+        path,
+        "overfill-1",
+        "ETHUSDT",
+        trade_id=1,
+        qty_signed="8",
+        leg="entry",
+        attempt_id="at-overfill-1",
+    )
+    view = _canonical_view(path)
+    assert view.quick_exposure == Decimal("8")
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is True
+    assert ledger.open_risk >= Decimal("400")
+    assert ledger.open_risk == view.quick_exposure * Decimal("50")
+    result = _preview(path)
+    assert result["can_submit"] is False
+    assert "day_cap" in _codes(result)
+
+
+def test_open_exposure_follows_qty_unless_hold_planned(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _insert_review_plan(
+        path,
+        "partial-1",
+        "ETHUSDT",
+        "long",
+        planned_qty="1",
+        planned_risk_u="2",
+        state="OPEN",
+    )
+    _insert_review_attempt(path, "partial-1", "ETHUSDT")
+    _insert_review_ref(path, "partial-1", "ETHUSDT", exchange_id="55", attempt_id="at-partial-1")
+    _insert_review_fill(
+        path,
+        "partial-1",
+        "ETHUSDT",
+        trade_id=9,
+        qty_signed="0.25",
+        leg="entry",
+        attempt_id="at-partial-1",
+    )
+    view = _canonical_view(path)
+    assert view.intents[0].phase == "OPEN"
+    assert view.quick_exposure == Decimal("0.5")
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is True
+    assert ledger.open_risk == Decimal("0.5")
+    _set_inert(path, "quick_ledger_open_exposure", "hold_planned")
+    held = _canonical_view(path)
+    assert held.quick_exposure == Decimal("2")
+    held_ledger = _load_review_ledger(path)
+    assert held_ledger.ok is True
+    assert held_ledger.open_risk == Decimal("2")
+
+
+def test_ambiguous_fill_qty_fails_closed(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _insert_review_plan(
+        path,
+        "bad-qty",
+        "ETHUSDT",
+        "long",
+        planned_qty="1",
+        planned_risk_u="2",
+        state="OPEN",
+    )
+    _insert_review_attempt(path, "bad-qty", "ETHUSDT")
+    _insert_review_ref(path, "bad-qty", "ETHUSDT", exchange_id="55", attempt_id="at-bad-qty")
+    _insert_review_fill(
+        path,
+        "bad-qty",
+        "ETHUSDT",
+        trade_id=3,
+        qty_signed="not-a-qty",
+        leg="entry",
+        attempt_id="at-bad-qty",
+    )
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is False
+    assert ledger.reason == "ledger_unreadable"
+    result = _preview(path)
+    assert result["can_submit"] is False
+
+
+def test_missing_order_ref_table_is_unavailable(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    conn = sqlite3.connect(path)
+    conn.execute("DROP TABLE assist_quick_order_ref")
+    conn.commit()
+    conn.close()
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is False
+    assert ledger.reason in {"tables_missing", "ledger_unreadable"}
+    result = _preview(path)
+    assert result["can_submit"] is False
+
+
+def test_plan_only_reservation_holds_until_ttl(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    created = _NOW - (_TTL_MS - 1)
+    _insert_review_plan(
+        path,
+        "plan-only",
+        "ETHUSDT",
+        "long",
+        planned_qty="1",
+        planned_risk_u="1",
+        created_at_ms=created,
+        state=None,
+    )
+    early = _canonical_view(path, now_ms=_NOW)
+    assert early.intents[0].phase == "PLANNED"
+    assert early.quick_exposure == Decimal("1")
+    ledger = _load_review_ledger_at(path, _NOW)
+    assert ledger.ok is True
+    assert ledger.count == 1
+    assert ledger.open_risk == Decimal("1")
+    expired_at = created + _TTL_MS
+    expired = _canonical_view(path, now_ms=expired_at)
+    assert expired.intents[0].phase == "FLAT"
+    assert expired.quick_exposure == Decimal("0")
+    gone = _load_review_ledger_at(path, expired_at)
+    assert gone.ok is True
+    assert gone.count == 0
+    assert gone.open_risk == Decimal("0")
+
+
+def test_plan_only_attempt_or_fill_blocks_expiry(tmp_path: Path) -> None:
+    attempt_dir = tmp_path / "attempt"
+    attempt_dir.mkdir()
+    attempt_path = _db(attempt_dir, cap="5.0")
+    _raise_live_caps(attempt_path)
+    created = _NOW - _TTL_MS
+    _insert_review_plan(
+        attempt_path,
+        "plan-attempt",
+        "ETHUSDT",
+        "long",
+        planned_qty="1",
+        planned_risk_u="1",
+        created_at_ms=created,
+        state=None,
+    )
+    _insert_review_attempt(
+        attempt_path,
+        "plan-attempt",
+        "ETHUSDT",
+        state="SENT",
+        terminal_outcome=None,
+        created_at_ms=created,
+        dispatch=True,
+    )
+    late = _canonical_view(attempt_path, now_ms=_NOW)
+    assert late.intents[0].phase != "FLAT"
+    assert late.quick_exposure == Decimal("1")
+    ledger = _load_review_ledger_at(attempt_path, _NOW)
+    assert ledger.ok is True
+    assert ledger.count == 1
+    assert ledger.open_risk == Decimal("1")
+
+    fill_dir = tmp_path / "fill"
+    fill_dir.mkdir()
+    fill_path = _db(fill_dir, cap="5.0")
+    _raise_live_caps(fill_path)
+    _insert_review_plan(
+        fill_path,
+        "plan-fill",
+        "ETHUSDT",
+        "long",
+        planned_qty="1",
+        planned_risk_u="1",
+        created_at_ms=created,
+        state="OPEN",
+    )
+    _insert_review_fill(
+        fill_path,
+        "plan-fill",
+        "ETHUSDT",
+        trade_id=11,
+        qty_signed="1",
+        leg="entry",
+        event_ts_ms=created,
+    )
+    filled = _canonical_view(fill_path, now_ms=_NOW)
+    assert filled.intents[0].phase != "FLAT"
+    assert filled.quick_exposure == Decimal("1")
+    fill_ledger = _load_review_ledger_at(fill_path, _NOW)
+    assert fill_ledger.ok is True
+    assert fill_ledger.count == 1
+    assert fill_ledger.open_risk == Decimal("1")
+
+
+def test_plan_only_ignores_other_venue_and_account(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _insert_review_plan(
+        path,
+        "other-venue",
+        "ETHUSDT",
+        "long",
+        planned_qty="1",
+        planned_risk_u="9",
+        venue="demo",
+        account_fp="fp",
+        state=None,
+    )
+    _insert_review_plan(
+        path,
+        "other-account",
+        "SOLUSDT",
+        "long",
+        planned_qty="1",
+        planned_risk_u="9",
+        venue="paper",
+        account_fp="other",
+        state=None,
+    )
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is True
+    assert ledger.count == 0
+    assert ledger.open_risk == Decimal("0")
+
+
+def test_invalid_plan_ttl_fails_closed(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _insert_review_plan(
+        path,
+        "plan-ttl",
+        "ETHUSDT",
+        "long",
+        planned_qty="1",
+        planned_risk_u="1",
+        state=None,
+    )
+    _set_inert(path, "quick_ledger_plan_no_attempt_ttl_s", "0")
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is False
+    result = _preview(path)
+    assert result["can_submit"] is False
+
+
+def test_natural_flat_keeps_slot_until_losses_complete(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _set_inert(path, "quick_max_concurrent", "1")
+    closed_at = _NOW - 1_000
+    _insert_review_plan(
+        path,
+        "flat-1",
+        "ETHUSDT",
+        "long",
+        planned_qty="1",
+        planned_risk_u="1",
+        created_at_ms=closed_at - 1_000,
+        state="FLAT",
+        position_flat=1,
+    )
+    _insert_review_attempt(path, "flat-1", "ETHUSDT", created_at_ms=closed_at - 500)
+    _insert_review_ref(
+        path, "flat-1", "ETHUSDT", exchange_id="55", attempt_id="at-flat-1", created_at_ms=closed_at - 500
+    )
+    _insert_review_attempt(
+        path,
+        "flat-1",
+        "ETHUSDT",
+        attempt_id="at-flat-1-close",
+        leg="close",
+        created_at_ms=closed_at,
+    )
+    _insert_review_ref(
+        path,
+        "flat-1",
+        "ETHUSDT",
+        exchange_id="56",
+        attempt_id="at-flat-1-close",
+        created_at_ms=closed_at,
+    )
+    _insert_review_fill(
+        path,
+        "flat-1",
+        "ETHUSDT",
+        trade_id=1,
+        qty_signed="1",
+        leg="entry",
+        event_ts_ms=closed_at - 500,
+        attempt_id="at-flat-1",
+    )
+    _insert_review_fill(
+        path,
+        "flat-1",
+        "ETHUSDT",
+        trade_id=2,
+        qty_signed="-1",
+        leg="close",
+        event_ts_ms=closed_at,
+        attempt_id="at-flat-1-close",
+    )
+    slots, positions = _canonical_slots(path)
+    assert slots == 1
+    assert positions == []
+    view = _canonical_view(path)
+    assert view.intents[0].phase == "FLAT"
+    assert view.intents[0].slot == 0
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is True
+    assert ledger.count == 1
+    assert dict(ledger.same_side) == {"long": 0, "short": 0}
+    assert ledger.rows == ()
+    blocked = _preview(path)
+    assert blocked["can_submit"] is False
+    assert "max_concurrent" in _codes(blocked)
+    assert "same_side_cap" not in _codes(blocked)
+    _insert_generation_flat(path, "flat-1", "ETHUSDT", op="losses_complete", created_at_ms=closed_at)
+    settled_slots, settled_positions = _canonical_slots(path)
+    assert settled_slots == 0
+    assert settled_positions == []
+    settled = _load_review_ledger(path)
+    assert settled.ok is True
+    assert settled.count == 0
+    opened = _preview(path)
+    assert "max_concurrent" not in _codes(opened)
+    assert opened["can_submit"] is True
+
+
+def test_settling_slot_does_not_count_as_same_side(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    closed_at = _NOW - 1_000
+    _insert_review_plan(
+        path,
+        "flat-side",
+        "ETHUSDT",
+        "long",
+        planned_qty="1",
+        planned_risk_u="1",
+        created_at_ms=closed_at - 1_000,
+        state="FLAT",
+        position_flat=1,
+    )
+    _insert_review_attempt(path, "flat-side", "ETHUSDT", created_at_ms=closed_at - 500)
+    _insert_review_ref(
+        path,
+        "flat-side",
+        "ETHUSDT",
+        exchange_id="55",
+        attempt_id="at-flat-side",
+        created_at_ms=closed_at - 500,
+    )
+    _insert_review_attempt(
+        path,
+        "flat-side",
+        "ETHUSDT",
+        attempt_id="at-flat-side-close",
+        leg="close",
+        created_at_ms=closed_at,
+    )
+    _insert_review_ref(
+        path,
+        "flat-side",
+        "ETHUSDT",
+        exchange_id="56",
+        attempt_id="at-flat-side-close",
+        created_at_ms=closed_at,
+    )
+    _insert_review_fill(
+        path,
+        "flat-side",
+        "ETHUSDT",
+        trade_id=5,
+        qty_signed="1",
+        leg="entry",
+        event_ts_ms=closed_at - 500,
+        attempt_id="at-flat-side",
+    )
+    _insert_review_fill(
+        path,
+        "flat-side",
+        "ETHUSDT",
+        trade_id=6,
+        qty_signed="-1",
+        leg="close",
+        event_ts_ms=closed_at,
+        attempt_id="at-flat-side-close",
+    )
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is True
+    assert dict(ledger.same_side)["long"] == 0
+    result = _preview(path, side="long")
+    assert "same_side_cap" not in _codes(result)
+    assert "group_cap" not in _codes(result)
