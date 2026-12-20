@@ -303,9 +303,14 @@ def preview_order(
         if wallet <= 0:
             reasons.append(_reason("account_unavailable", "block", source="fapi", value=str(wallet)))
             return _empty_preview(reasons, freshness, decision="unavailable")
+        live_equity = _live_equity(client, wallet, positions)
+        if live_equity is None:
+            reasons.append(_reason("account_unavailable", "block", source="equity"))
+            return _empty_preview(reasons, freshness, decision="unavailable")
         freshness["account"] = "fresh"
         freshness["wallet"] = str(wallet)
         freshness["available"] = str(available)
+        freshness["equity"] = str(live_equity)
 
         scan_path = Path(scan_db_path) if scan_db_path is not None else market_scan_db_path(path)
         if scan_path.is_file() and scan_path.resolve() != path.resolve():
@@ -338,6 +343,7 @@ def preview_order(
                 risk_pct=risk_pct,
                 client=client,
                 wallet=wallet,
+                live_equity=live_equity,
                 available=available,
                 positions=positions,
                 orders=orders,
@@ -374,6 +380,7 @@ def _evaluate(
     risk_pct: Decimal | str | None,
     client: ReadOnlyFutures,
     wallet: Decimal,
+    live_equity: Decimal,
     available: Decimal,
     positions: list[Any],
     orders: list[dict[str, Any]],
@@ -550,6 +557,7 @@ def _evaluate(
                 stop=stop_px,
                 mark=mark,
                 wallet=wallet,
+                live_equity=live_equity,
                 available=available,
                 tick=tick,
                 step=step,
@@ -614,6 +622,7 @@ def _build_preview(
     stop: Decimal,
     mark: Decimal,
     wallet: Decimal,
+    live_equity: Decimal,
     available: Decimal,
     tick: Decimal,
     step: Decimal,
@@ -654,7 +663,7 @@ def _build_preview(
 
     stored_risk = Decimal(str(cfg.get("quick_risk_pct") or "0.5"))
     frozen_risk = _frozen_risk_pct(ledger, stored_risk)
-    sizing_equity = _sizing_equity(wallet, ledger)
+    sizing_equity = _sizing_equity(live_equity, ledger)
     counter_risk = min(Decimal(str(cfg.get("quick_counter_risk_pct") or "0.25")), frozen_risk)
     trend = quick_trend_4h(
         conn,
@@ -793,6 +802,17 @@ def _build_preview(
         )
 
     new_risk = real_stop_loss_usdt(qty=qty, entry=entry, stop=stop, fee_bps_per_side=fee_bps)
+    frozen_unit = Decimal(str(getattr(ledger, "day_unit", "0") or "0"))
+    if frozen_unit > 0 and new_risk > frozen_unit:
+        reasons.append(
+            _reason(
+                "per_trade_risk",
+                "block",
+                source="day_unit",
+                value=str(new_risk),
+                limit=str(frozen_unit),
+            )
+        )
     funding = _proposed_funding(conn, qty * entry, reasons)
     _risk_gates(
         conn,
@@ -1369,6 +1389,11 @@ def _read_groups(conn: sqlite3.Connection) -> tuple[tuple[str, tuple[str, ...]],
 
 
 def _frozen_risk_pct(ledger: Any, fallback: Decimal) -> Decimal:
+    stored = getattr(ledger, "risk_pct_frozen", None)
+    if stored is not None:
+        risk = Decimal(str(stored))
+        if risk.is_finite() and risk > 0:
+            return risk
     equity = Decimal(str(getattr(ledger, "day_equity", "0") or "0"))
     unit = Decimal(str(getattr(ledger, "day_unit", "0") or "0"))
     if equity > 0 and unit > 0:
@@ -1376,11 +1401,55 @@ def _frozen_risk_pct(ledger: Any, fallback: Decimal) -> Decimal:
     return fallback
 
 
-def _sizing_equity(wallet: Decimal, ledger: Any) -> Decimal:
+def _sizing_equity(live_equity: Decimal, ledger: Any) -> Decimal:
     equity = Decimal(str(getattr(ledger, "day_equity", "0") or "0"))
     if equity > 0:
-        return min(wallet, equity)
-    return wallet
+        return min(live_equity, equity)
+    return live_equity
+
+
+def _live_equity(client: object, wallet: Decimal, positions: list[Any]) -> Decimal | None:
+    upnl = _unrealized_usdt(client, positions)
+    if upnl is None or not wallet.is_finite():
+        return None
+    total = wallet + upnl
+    if not total.is_finite() or total <= 0:
+        return None
+    return total
+
+
+def _unrealized_usdt(client: object, positions: list[Any]) -> Decimal | None:
+    cached = getattr(client, "cached_unrealized_usdt", None)
+    if callable(cached):
+        try:
+            raw = cached()
+        except Exception:  # noqa: BLE001 — missing equity evidence fails closed
+            return None
+        if type(raw) is not str:
+            return None
+        return _plain_decimal(raw)
+    if not positions:
+        return Decimal("0")
+    total = Decimal("0")
+    for row in positions:
+        raw = getattr(row, "unrealized_pnl", None)
+        if raw is None:
+            raw = getattr(row, "unRealizedProfit", None)
+        if raw is None:
+            return None
+        parsed = raw if isinstance(raw, Decimal) else _plain_decimal(str(raw))
+        if parsed is None:
+            return None
+        total += parsed
+    return total if total.is_finite() else None
+
+
+def _plain_decimal(text: str) -> Decimal | None:
+    try:
+        value = Decimal(text)
+    except (InvalidOperation, ValueError):
+        return None
+    return value if value.is_finite() else None
 
 
 def _setting_decimal(
@@ -1452,27 +1521,34 @@ def _apply_policy_invariants(
         conn, "quick_funding_est_bps_per_8h", Decimal("1"), minimum=Decimal("0"), maximum=Decimal("50")
     )
     fee = Decimal(str(cfg.get("quick_fee_bps_per_side") or "6"))
-    risk = _frozen_risk_pct(ledger, Decimal(str(cfg.get("quick_risk_pct") or "0.5")))
-    if None in {cap_r, cap_pct, tol, concurrent, cost, horizon, funding}:
+    frozen_risk = _frozen_risk_pct(ledger, Decimal("0"))
+    current_risk = _current_risk_pct(conn)
+    if None in {cap_r, cap_pct, tol, concurrent, cost, horizon, funding} or current_risk is None:
         reasons.append(_reason("policy_invalid", "block", source="quick_policy"))
         return
+    failed: list[str] = []
     try:
-        failed = review_policy_invariants(
-            day_loss_cap_r=cap_r,  # type: ignore[arg-type]
-            day_loss_cap_pct=cap_pct,  # type: ignore[arg-type]
-            cap_tol_pct=tol,  # type: ignore[arg-type]
-            max_concurrent=concurrent,  # type: ignore[arg-type]
-            cost_notional_per_u=cost,  # type: ignore[arg-type]
-            funding_horizon_h=horizon,  # type: ignore[arg-type]
-            funding_est_bps_per_8h=funding,  # type: ignore[arg-type]
-            risk_pct=risk,
-            fee_bps_per_side=fee,
-        )
+        for risk in (current_risk, frozen_risk):
+            failed.extend(
+                review_policy_invariants(
+                    day_loss_cap_r=cap_r,  # type: ignore[arg-type]
+                    day_loss_cap_pct=cap_pct,  # type: ignore[arg-type]
+                    cap_tol_pct=tol,  # type: ignore[arg-type]
+                    max_concurrent=concurrent,  # type: ignore[arg-type]
+                    cost_notional_per_u=cost,  # type: ignore[arg-type]
+                    funding_horizon_h=horizon,  # type: ignore[arg-type]
+                    funding_est_bps_per_8h=funding,  # type: ignore[arg-type]
+                    risk_pct=risk,
+                    fee_bps_per_side=fee,
+                )
+            )
     except (InvalidOperation, ValueError, TypeError):
         reasons.append(_reason("policy_invalid", "block", source="quick_policy"))
         return
     if failed:
-        reasons.append(_reason("policy_invalid", "block", source="quick_policy", value=",".join(failed)))
+        reasons.append(
+            _reason("policy_invalid", "block", source="quick_policy", value=",".join(dict.fromkeys(failed)))
+        )
 
 
 def _proposed_funding(conn: sqlite3.Connection, notional: Decimal, reasons: list[dict[str, Any]]) -> Decimal:
@@ -1488,6 +1564,24 @@ def _proposed_funding(conn: sqlite3.Connection, notional: Decimal, reasons: list
         funding_est_bps_per_8h=funding,
         funding_horizon_h=horizon,
     )
+
+
+def _current_risk_pct(conn: sqlite3.Connection) -> Decimal | None:
+    if not _table_exists(conn, "assist_quick_settings"):
+        return None
+    try:
+        row = conn.execute("SELECT risk_pct FROM assist_quick_settings WHERE id=1").fetchone()
+    except sqlite3.Error:
+        raise
+    if row is None or row[0] is None:
+        return None
+    try:
+        value = Decimal(str(row[0]))
+    except (InvalidOperation, ValueError):
+        return None
+    if not value.is_finite() or value < Decimal("0.05") or value > Decimal("2.0"):
+        return None
+    return value
 
 
 def _live_streak_limit(conn: sqlite3.Connection, reasons: list[dict[str, Any]] | None = None) -> int | None:

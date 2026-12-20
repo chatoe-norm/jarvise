@@ -53,9 +53,13 @@ class FakeReader:
     constructed_trade_client: int = 0
     api_key: str | None = _SYNTH_READ_KEY
     read_key_fp: str | None = None
+    unrealized: str = "0"
 
     def usdt_wallet_and_available(self) -> tuple[Decimal, Decimal]:
         return self.wallet, self.available
+
+    def cached_unrealized_usdt(self) -> str:
+        return self.unrealized
 
     def position_risk(self, *, symbol: str | None = None) -> list[Any]:
         rows = list(self.positions or [])
@@ -3530,3 +3534,176 @@ def test_book_read_failure_stays_fail_closed(tmp_path: Path) -> None:
     result = _preview(path, reader=FakeReader(fail_book=True))
     assert result["can_submit"] is False
     assert "book" in _codes(result)
+
+
+def _ast_number(node: ast.AST) -> object:
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Decimal":
+        return Decimal(str(ast.literal_eval(node.args[0])))
+    if isinstance(node, ast.Name) and node.id == "MAX_CONCURRENT_DEFAULT":
+        return 2
+    return ast.literal_eval(node)
+
+
+def _all_in_stop_loss(result: dict[str, Any]) -> Decimal:
+    qty = Decimal(str(result["size"]))
+    entry = Decimal(str(result["entry"]))
+    stop = Decimal(str(result["sl"]))
+    return abs(entry - stop) * qty + qty * entry * Decimal("0.0012")
+
+
+def _update_day_record(path: Path, **fields: object) -> None:
+    assignments = ", ".join(f"{key}=?" for key in fields)
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            f"UPDATE assist_quick_day_record SET {assignments} WHERE venue='paper' AND account_fp='fp'",
+            tuple(fields.values()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_explicit_risk_cannot_exceed_frozen_unit_budget(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    result = _preview(path, leverage=5, risk_pct=Decimal("0.75"))
+    assert result["size"] is not None
+    assert _all_in_stop_loss(result) > Decimal("50")
+    assert result["can_submit"] is False
+
+
+def test_live_equity_includes_unrealized_and_caps_sizing_budget(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    result = _preview(
+        path,
+        leverage=5,
+        reader=FakeReader(
+            wallet=Decimal("10000"),
+            available=Decimal("10000"),
+            unrealized="-2000",
+        ),
+    )
+    assert result["size"] is not None
+    assert _all_in_stop_loss(result) <= Decimal("40")
+
+
+def test_missing_unrealized_evidence_fails_closed(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+
+    class SnapshotOnly:
+        def __init__(self) -> None:
+            self._inner = FakeReader(positions=[_pos("ETHUSDT", margin=Decimal("10"))])
+
+        def __getattr__(self, name: str) -> Any:
+            if name == "cached_unrealized_usdt":
+                raise AttributeError(name)
+            return getattr(self._inner, name)
+
+    try:
+        result = _preview(path, reader=SnapshotOnly())
+    except Exception as exc:  # noqa: BLE001
+        pytest.fail(f"missing unrealized evidence must fail closed without raising: {exc}")
+    assert result["can_submit"] is False
+
+
+def test_current_risk_invalidates_day_cap_invariants(tmp_path: Path) -> None:
+    from jarvise_assist.quick_live.policy import load_policy_settings, validate_invariants
+    from jarvise_assist.quick_policy import review_policy_invariants
+
+    path = _db(tmp_path, cap="5.0")
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE assist_quick_settings SET risk_pct=1.0 WHERE id=1")
+    conn.commit()
+    conn.close()
+    settings = load_policy_settings({"quick_day_loss_cap_pct": "1.0", "quick_max_concurrent": "2"})
+    current = validate_invariants(settings, Decimal("1"), Decimal("6"))
+    frozen = validate_invariants(settings, Decimal("0.5"), Decimal("6"))
+    assert current
+    assert frozen == ()
+    assert (
+        review_policy_invariants(
+            day_loss_cap_r=Decimal("2"),
+            day_loss_cap_pct=Decimal("1.0"),
+            cap_tol_pct=Decimal("2"),
+            max_concurrent=2,
+            cost_notional_per_u=Decimal("10"),
+            funding_horizon_h=8,
+            funding_est_bps_per_8h=Decimal("1"),
+            risk_pct=Decimal("1"),
+            fee_bps_per_side=Decimal("6"),
+        )
+        == current
+    )
+    result = _preview(path)
+    assert result["can_submit"] is False
+    assert "policy_invalid" in _codes(result)
+
+
+def test_apply_policy_invariants_defaults_and_bounds_match_settings_inert() -> None:
+    from jarvise_assist.quick_live.settings_inert import inert_by_name
+
+    source = _SOURCE.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    found: dict[str, tuple[object, object, object]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef) or node.name != "_apply_policy_invariants":
+            continue
+        for child in ast.walk(node):
+            if not isinstance(child, ast.Call):
+                continue
+            func = child.func
+            if not isinstance(func, ast.Name) or func.id not in {"_setting_decimal", "_setting_int"}:
+                continue
+            if len(child.args) < 3:
+                continue
+            key = ast.literal_eval(child.args[1])
+            default = _ast_number(child.args[2])
+            keywords = {kw.arg: _ast_number(kw.value) for kw in child.keywords if kw.arg}
+            found[str(key)] = (default, keywords.get("minimum"), keywords.get("maximum"))
+    expected_keys = (
+        "quick_day_loss_cap_r",
+        "quick_day_loss_cap_pct",
+        "quick_cap_tol_pct",
+        "quick_max_concurrent",
+        "quick_cost_notional_per_u",
+        "quick_funding_horizon_h",
+        "quick_funding_est_bps_per_8h",
+    )
+    assert set(found) == set(expected_keys)
+    for key in expected_keys:
+        entry = inert_by_name(key)
+        assert entry is not None
+        default, minimum, maximum = found[key]
+        if entry.kind == "int":
+            assert default == entry.default
+            assert minimum == entry.minimum
+            assert maximum == entry.maximum
+        else:
+            assert Decimal(str(default)) == Decimal(str(entry.default))
+            assert Decimal(str(minimum)) == Decimal(str(entry.decimal_min))
+            assert Decimal(str(maximum)) == Decimal(str(entry.decimal_max))
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"u": "100"},
+        {"frozen_at_ms": _NOW + 1},
+        {"reset_hhmm": "7:30"},
+        {"u": "0"},
+    ],
+)
+def test_invalid_frozen_day_record_fails_closed(tmp_path: Path, fields: dict[str, object]) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    if fields.get("u") == "100":
+        _set_inert(path, "quick_max_concurrent", "1")
+    _update_day_record(path, **fields)
+    try:
+        result = _preview(path)
+    except Exception as exc:  # noqa: BLE001
+        pytest.fail(f"invalid day record must fail closed without raising: {exc}")
+    assert result["can_submit"] is False

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -34,6 +35,9 @@ _REQUIRED = (
     "assist_quick_event",
 )
 _DAY_RESET_DEFAULT = "00:00"
+_CLOCK_RE = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+_PLAIN_DECIMAL = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$")
+_HUNDRED = Decimal("100")
 _FUNDING_DEFAULT = "open_window"
 _QTY_EPS_DEFAULT = Decimal("0")
 _CONTINUE_REASONS = frozenset({"account_missing", "day_record_missing", "venue_mismatch"})
@@ -63,6 +67,8 @@ class BotLedger:
     day_loss_usdt: Decimal = Decimal("0")
     day_equity: Decimal = Decimal("0")
     day_unit: Decimal = Decimal("0")
+    risk_pct_frozen: Decimal = Decimal("0")
+    frozen_at_ms: int = 0
     read_key_fp: str = ""
 
 
@@ -234,7 +240,7 @@ def load_bot_ledger(
         )
     except (sqlite3.Error, InvalidOperation, ValueError, TypeError):
         return BotLedger(False, "ledger_unreadable", venue=chosen, account_fp=account_fp)
-    day_id, day_start, equity, unit, _day_end = day
+    day_id, day_start, equity, unit, _day_end, frozen_risk, frozen_at = day
     return BotLedger(
         True,
         "",
@@ -253,6 +259,8 @@ def load_bot_ledger(
         day_loss_usdt=day_loss,
         day_equity=equity,
         day_unit=unit,
+        risk_pct_frozen=frozen_risk,
+        frozen_at_ms=frozen_at,
         read_key_fp=read_key_fp,
     )
 
@@ -336,14 +344,81 @@ def _book(conn: sqlite3.Connection, venue: str, account_fp: str) -> _BookView:
     return _BookView(count=len(seen), rows=rows, same_side=same, intent_ids=sorted(seen))
 
 
-def _window(now_ms: int, reset_hhmm: str) -> tuple[str, int, int]:
+def _parse_clock(reset_hhmm: object) -> str | None:
+    if type(reset_hhmm) is not str or _CLOCK_RE.fullmatch(reset_hhmm) is None:
+        return None
+    return reset_hhmm
+
+
+def _stored_decimal(text: str) -> Decimal | None:
+    if _PLAIN_DECIMAL.fullmatch(text) is None:
+        return None
     try:
-        hour = int(reset_hhmm[:2])
-        minute = int(reset_hhmm[3:5])
-        if reset_hhmm[2] != ":" or not (0 <= hour <= 23 and 0 <= minute <= 59):
-            raise ValueError("reset")
-    except (TypeError, ValueError, IndexError) as exc:
-        raise ValueError("reset") from exc
+        value = Decimal(text)
+    except (InvalidOperation, ValueError):
+        return None
+    return value if value.is_finite() else None
+
+
+def _unit(equity: Decimal, risk_pct: Decimal) -> Decimal | None:
+    if not equity.is_finite() or not risk_pct.is_finite() or equity <= 0 or risk_pct <= 0:
+        return None
+    unit = equity * risk_pct / _HUNDRED
+    if not unit.is_finite() or unit <= 0:
+        return None
+    return unit
+
+
+def _window_key(start_ms: int, reset_hhmm: str) -> tuple[str, int] | None:
+    clock = _parse_clock(reset_hhmm)
+    if clock is None:
+        return None
+    try:
+        day_id, start, end = _window(start_ms, clock)
+    except ValueError:
+        return None
+    if start != start_ms or end <= start_ms:
+        return None
+    return day_id, end
+
+
+def _parse_day_row(
+    row: sqlite3.Row, *, now_ms: int
+) -> tuple[str, int, Decimal, Decimal, int, Decimal, int] | None:
+    try:
+        day_id = str(row["day_id"])
+        start = int(row["day_start_ms"])
+        end = int(row["day_end_ms"])
+        clock = _parse_clock(str(row["reset_hhmm"]))
+        equity = _stored_decimal(str(row["day_start_equity"]))
+        risk = _stored_decimal(str(row["risk_pct_frozen"]))
+        unit = _stored_decimal(str(row["u"]))
+        frozen_at = int(row["frozen_at_ms"])
+    except (TypeError, ValueError, KeyError, InvalidOperation):
+        return None
+    if clock is None or equity is None or risk is None or unit is None:
+        return None
+    if end <= start or day_id == "" or frozen_at < start or frozen_at >= end:
+        return None
+    if now_ms < frozen_at:
+        return None
+    keyed = _window_key(start, clock)
+    if keyed is None or keyed[0] != day_id or keyed[1] != end:
+        return None
+    expected = _unit(equity, risk)
+    if expected is None or expected != unit:
+        return None
+    if not (start <= now_ms < end):
+        return None
+    return day_id, start, equity, unit, end, risk, frozen_at
+
+
+def _window(now_ms: int, reset_hhmm: str) -> tuple[str, int, int]:
+    clock = _parse_clock(reset_hhmm)
+    if clock is None:
+        raise ValueError("reset")
+    hour = int(clock[:2])
+    minute = int(clock[3:5])
     local = datetime.fromtimestamp(now_ms / 1000, tz=BANGKOK)
     start = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if local < start:
@@ -690,12 +765,15 @@ def _lock_and_day(
     venue: str,
     account_fp: str,
     now_ms: int,
-) -> tuple[bool, int, tuple[str, int, Decimal, Decimal, int] | None]:
-    reset = _inert_text(conn, "quick_day_reset_time") or _DAY_RESET_DEFAULT
+) -> tuple[bool, int, tuple[str, int, Decimal, Decimal, int, Decimal, int] | None]:
+    reset = _parse_clock(_inert_text(conn, "quick_day_reset_time") or _DAY_RESET_DEFAULT)
+    if reset is None:
+        reset = _DAY_RESET_DEFAULT
     day_id, start_ms, end_ms = _window(now_ms, reset)
     row = conn.execute(
         """
-        SELECT day_id, day_start_ms, day_end_ms, reset_hhmm, day_start_equity, u
+        SELECT day_id, day_start_ms, day_end_ms, reset_hhmm, day_start_equity,
+               risk_pct_frozen, u, frozen_at_ms
         FROM assist_quick_day_record
         WHERE venue=? AND account_fp=? AND day_id=?
         """,
@@ -718,15 +796,13 @@ def _lock_and_day(
         lock_on = int(lock["locked"] or 0) == 1 and str(lock["locked_day_id"] or "") == day_id
     if row is None:
         return lock_on, baseline, None
-    stored_start = int(row["day_start_ms"])
-    stored_end = int(row["day_end_ms"])
-    if stored_start != start_ms or stored_end != end_ms or not (stored_start <= now_ms < stored_end):
+    parsed = _parse_day_row(row, now_ms=now_ms)
+    if parsed is None:
         return lock_on, baseline, None
-    equity = Decimal(str(row["day_start_equity"]))
-    unit = Decimal(str(row["u"]))
-    if not equity.is_finite() or not unit.is_finite():
-        raise ValueError("day_record")
-    return lock_on, baseline, (day_id, stored_start, equity, unit, stored_end)
+    stored_id, stored_start, equity, unit, stored_end, frozen_risk, frozen_at = parsed
+    if stored_id != day_id or stored_start != start_ms or stored_end != end_ms:
+        return lock_on, baseline, None
+    return lock_on, baseline, parsed
 
 
 def _manual_open_risk(
