@@ -2351,3 +2351,483 @@ def test_canonical_pegged_assets_match_ledger(tmp_path: Path, asset: str) -> Non
     assert ledger.day_loss_usdt == canonical
     assert dict(ledger.closed)[closed_at] == expected_r
     assert canonical == Decimal("1.25")
+
+
+def _set_main_risk_pct(path: Path, risk_pct: str = "1.0") -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("UPDATE assist_settings SET risk_pct=? WHERE id=1", (float(risk_pct),))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _disable_day_caps(path: Path) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        for key in ("quick_day_loss_cap_r", "quick_day_loss_cap_pct"):
+            conn.execute(
+                "INSERT OR REPLACE INTO assist_quick_inert_setting (key, value, source, updated_at_ms) VALUES (?, '0', 'test', ?)",
+                (key, _NOW),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _insert_plan_attempt(
+    path: Path,
+    intent_id: str,
+    symbol: str,
+    side: str,
+    *,
+    planned_risk_u: str,
+    with_lifecycle: bool,
+    with_plan: bool = True,
+    state: str = "WORKING_LIMIT",
+) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        if with_lifecycle:
+            conn.execute(
+                """
+                INSERT INTO assist_quick_intent
+                (intent_id, venue, account_fp, symbol, origin, state, position_flat, updated_at_ms)
+                VALUES (?, 'paper', 'fp', ?, 'scan', ?, 0, ?)
+                """,
+                (intent_id, symbol, state, _NOW),
+            )
+        if with_plan:
+            conn.execute(
+                """
+                INSERT INTO assist_quick_intent_plan
+                (intent_id, venue, account_fp, symbol, side, planned_qty, planned_risk_u,
+                 planned_margin, planned_algo_slots, unit_usdt, generation_start_trade_id, created_at_ms)
+                VALUES (?, 'paper', 'fp', ?, ?, '0.01', ?, '2', 1, '1', 1, ?)
+                """,
+                (intent_id, symbol, side, planned_risk_u, _NOW),
+            )
+        conn.execute(
+            """
+            INSERT INTO assist_quick_attempt
+            (attempt_id, intent_id, venue, account_fp, symbol, leg, client_order_id, state,
+             planned_used, created_at_ms, updated_at_ms)
+            VALUES (?, ?, 'paper', 'fp', ?, 'limit', ?, 'SENT', 0, ?, ?)
+            """,
+            (f"at-{intent_id}", intent_id, symbol, f"jv-{intent_id}", _NOW, _NOW),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _insert_closed_bot_qtys(
+    path: Path,
+    intent_id: str,
+    *,
+    closed_at_ms: int,
+    entry_qty: str | None,
+    exit_qty: str | None,
+    trade_base: int,
+    state: str = "FLAT",
+    net_usdt: str = "-1",
+) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_intent
+            (intent_id, venue, account_fp, symbol, origin, state, position_flat, updated_at_ms)
+            VALUES (?, 'paper', 'fp', 'ETHUSDT', 'scan', ?, 1, ?)
+            """,
+            (intent_id, state, closed_at_ms),
+        )
+        conn.execute(
+            """
+            INSERT INTO assist_quick_intent_plan
+            (intent_id, venue, account_fp, symbol, side, planned_qty, planned_risk_u,
+             planned_margin, planned_algo_slots, unit_usdt, generation_start_trade_id, created_at_ms)
+            VALUES (?, 'paper', 'fp', 'ETHUSDT', 'long', '0.01', '1', '2', 1, '1', 1, ?)
+            """,
+            (intent_id, closed_at_ms - 1_000),
+        )
+        if entry_qty is not None:
+            conn.execute(
+                """
+                INSERT INTO assist_quick_fill
+                (venue, account_fp, symbol, trade_id, order_id, qty_signed, price, realized_pnl,
+                 commission, commission_asset, asset_price, event_ts_ms, intent_id, leg, first_seen_at_ms)
+                VALUES ('paper', 'fp', 'ETHUSDT', ?, ?, ?, '100', '0', '0', 'USDT', NULL, ?, ?, 'entry', ?)
+                """,
+                (trade_base, f"e-{intent_id}", entry_qty, closed_at_ms - 500, intent_id, closed_at_ms),
+            )
+        if exit_qty is not None:
+            signed = exit_qty if str(exit_qty).startswith("-") else f"-{exit_qty}"
+            conn.execute(
+                """
+                INSERT INTO assist_quick_fill
+                (venue, account_fp, symbol, trade_id, order_id, qty_signed, price, realized_pnl,
+                 commission, commission_asset, asset_price, event_ts_ms, intent_id, leg, first_seen_at_ms)
+                VALUES ('paper', 'fp', 'ETHUSDT', ?, ?, ?, '99', ?, '0', 'USDT', NULL, ?, ?, 'sl', ?)
+                """,
+                (
+                    trade_base + 1,
+                    f"x-{intent_id}",
+                    signed,
+                    net_usdt,
+                    closed_at_ms,
+                    intent_id,
+                    closed_at_ms,
+                ),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _insert_null_manual_risk(path: Path) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_trade
+            (id, registration_id, symbol, side, risk_usdt, status)
+            VALUES ('t-null-risk', 'r-null-risk', 'ETHUSDT', 'long', NULL, 'open')
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_unresolved_limit_attempt_reserves_planned_risk(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _set_main_risk_pct(path, "1.0")
+    _insert_plan_attempt(
+        path,
+        "qi-limit-only",
+        "ETHUSDT",
+        "long",
+        planned_risk_u="170",
+        with_lifecycle=False,
+    )
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is True
+    assert ledger.count == 1
+    assert ledger.open_risk == Decimal("170")
+    result = _preview(
+        path,
+        reader=FakeReader(wallet=Decimal("10000"), available=Decimal("10000")),
+        risk_pct=Decimal("0.5"),
+    )
+    assert result["can_submit"] is False
+    assert result["decision"] != "pass"
+    assert "portfolio_cap" in _codes(result)
+
+
+def test_unresolved_limit_attempt_with_lifecycle_counts_plan_once(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _set_main_risk_pct(path, "1.0")
+    _insert_plan_attempt(
+        path,
+        "qi-limit-life",
+        "ETHUSDT",
+        "long",
+        planned_risk_u="170",
+        with_lifecycle=True,
+    )
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is True
+    assert ledger.count == 1
+    assert ledger.open_risk == Decimal("170")
+    result = _preview(
+        path,
+        reader=FakeReader(wallet=Decimal("10000"), available=Decimal("10000")),
+        risk_pct=Decimal("0.5"),
+    )
+    assert result["can_submit"] is False
+    assert "portfolio_cap" in _codes(result)
+
+
+def test_counted_attempt_without_plan_fails_closed(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _insert_plan_attempt(
+        path,
+        "qi-limit-noplan",
+        "ETHUSDT",
+        "long",
+        planned_risk_u="170",
+        with_lifecycle=False,
+        with_plan=False,
+    )
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is False
+    result = _preview(path)
+    assert result["can_submit"] is False
+    assert result["decision"] != "pass"
+
+
+@pytest.mark.parametrize("state", ["FLAT", "CLEANED"])
+def test_over_exit_close_fails_closed(tmp_path: Path, state: str) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _insert_closed_bot_qtys(
+        path,
+        f"over-{state.lower()}",
+        closed_at_ms=_NOW - 1_000,
+        entry_qty="0.01",
+        exit_qty="0.02",
+        trade_base=200,
+        state=state,
+    )
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is False
+    assert ledger.closed == ()
+    result = _preview(path)
+    assert result["can_submit"] is False
+    assert result["decision"] != "pass"
+
+
+@pytest.mark.parametrize("state", ["FLAT", "CLEANED"])
+def test_exit_only_close_fails_closed(tmp_path: Path, state: str) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _insert_closed_bot_qtys(
+        path,
+        f"exit-only-{state.lower()}",
+        closed_at_ms=_NOW - 1_000,
+        entry_qty=None,
+        exit_qty="0.01",
+        trade_base=210,
+        state=state,
+    )
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is False
+    assert ledger.closed == ()
+    result = _preview(path)
+    assert result["can_submit"] is False
+    assert result["decision"] != "pass"
+
+
+def test_partial_exit_close_fails_closed(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _insert_closed_bot_qtys(
+        path,
+        "partial-exit",
+        closed_at_ms=_NOW - 1_000,
+        entry_qty="0.01",
+        exit_qty="0.005",
+        trade_base=220,
+        state="FLAT",
+    )
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is False
+    result = _preview(path)
+    assert result["can_submit"] is False
+    assert result["decision"] != "pass"
+
+
+def test_balanced_close_still_counts(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    closed_at = _NOW - 1_000
+    _insert_closed_bot_qtys(
+        path,
+        "balanced-close",
+        closed_at_ms=closed_at,
+        entry_qty="0.01",
+        exit_qty="0.01",
+        trade_base=230,
+        state="FLAT",
+    )
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is True
+    assert len(ledger.closed) == 1
+    assert dict(ledger.closed)[closed_at] == Decimal("-1")
+
+
+def test_unfilled_cleanup_is_not_a_loss(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _insert_closed_bot_loss(
+        path,
+        "unfilled-only",
+        closed_at_ms=_NOW - 1_000,
+        trade_base=240,
+        state="CLEANED",
+        filled=False,
+    )
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is True
+    assert ledger.closed == ()
+    result = _preview(path)
+    assert "streak_lock" not in {row["code"] for row in result["blocks"]}
+
+
+def test_explore_membership_change_mid_review_stays_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT OR REPLACE INTO assist_quick_config (key, value, updated_at_ms) VALUES ('quick_exec_universe', 'any', ?)",
+        (_NOW,),
+    )
+    groups = "crypto=ADAUSDT,AVAXUSDT,BNBUSDT,BTCUSDT,DOGEUSDT,ETHUSDT,LINKUSDT,SOLUSDT,XRPUSDT;gold=PAXGUSDT"
+    conn.execute(
+        "INSERT OR REPLACE INTO assist_quick_inert_setting (key, value, source, updated_at_ms) VALUES (?, ?, 'test', ?)",
+        ("quick_corr_groups", groups, _NOW),
+    )
+    conn.commit()
+    mode = conn.execute("PRAGMA journal_mode").fetchone()
+    conn.close()
+    assert str(mode[0]).lower() == "wal"
+    _seed_scan_candles(path, "LINKUSDT")
+    _seed_explore_candles(path, "LINKUSDT")
+    explore = path.parent / "assist-explore.db"
+    before = _user_version(explore)
+    open_db_calls: list[object] = []
+
+    def boom_open_db(*args: object, **kwargs: object) -> sqlite3.Connection:
+        open_db_calls.append((args, kwargs))
+        raise AssertionError("writable open_db")
+
+    monkeypatch.setattr("jarvise_assist.quick_regime.open_db", boom_open_db)
+    real_trend = __import__("jarvise_assist.quick_review_service", fromlist=["quick_trend_4h"]).quick_trend_4h
+
+    def mutate_then_trend(*args: Any, **kwargs: Any) -> Any:
+        writer = sqlite3.connect(path)
+        try:
+            writer.execute(
+                "INSERT INTO assist_explore_symbols (symbol, added_at_ms) VALUES ('LINKUSDT', ?)",
+                (_NOW,),
+            )
+            writer.commit()
+        finally:
+            writer.close()
+        return real_trend(*args, **kwargs)
+
+    monkeypatch.setattr("jarvise_assist.quick_review_service.quick_trend_4h", mutate_then_trend)
+    result = review_symbol(
+        path,
+        "LINKUSDT",
+        side="long",
+        entry=Decimal("100"),
+        stop=Decimal("99"),
+        reader=FakeReader(),
+        now_ms=_NOW,
+        leverage=5,
+    )
+    assert open_db_calls == []
+    assert _user_version(explore) == before
+    assert result["freshness"]["candles"] in {"fresh", "unavailable"}
+    if result["decision"] == "pass":
+        assert result["preview"] is not None
+        assert result["preview"]["can_submit"] is True
+        assert result["freshness"]["candles"] == "fresh"
+
+
+def test_bot_ledger_mutation_after_snapshot_keeps_one_projection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _set_main_risk_pct(path, "1.0")
+    _disable_day_caps(path)
+    loads: list[Decimal] = []
+    real_load = __import__(
+        "jarvise_assist.quick_review_service", fromlist=["load_bot_ledger"]
+    ).load_bot_ledger
+
+    def wrapped(conn: sqlite3.Connection, **kwargs: Any) -> Any:
+        ledger = real_load(conn, **kwargs)
+        loads.append(ledger.open_risk)
+        if len(loads) == 1:
+            _insert_plan_attempt(
+                path,
+                "qi-mutated",
+                "ETHUSDT",
+                "long",
+                planned_risk_u="170",
+                with_lifecycle=True,
+                state="OPEN",
+            )
+        return ledger
+
+    monkeypatch.setattr("jarvise_assist.quick_review_service.load_bot_ledger", wrapped)
+    result = _preview(
+        path,
+        reader=FakeReader(wallet=Decimal("10000"), available=Decimal("10000")),
+        risk_pct=Decimal("0.5"),
+    )
+    assert loads
+    assert len(set(loads)) == 1
+    later = _load_review_ledger(path)
+    assert later.count == 1
+    assert later.open_risk == Decimal("170")
+    if loads[0] == Decimal("0"):
+        assert result["can_submit"] is True
+        assert result["decision"] == "pass"
+    else:
+        assert result["can_submit"] is False
+        assert result["decision"] != "pass"
+
+
+def test_conflicting_reader_key_and_fingerprint_never_passes(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    stored = _paper_read_fp(_SYNTH_READ_KEY)
+    _set_read_key_fp(path, stored)
+    reader = FakeReader(api_key=_SYNTH_READ_KEY_OTHER, read_key_fp=stored)
+    reader.venue = "paper"  # type: ignore[attr-defined]
+    result = _preview(path, reader=reader)
+    assert result["can_submit"] is False
+    assert result["decision"] != "pass"
+    _assert_informational_preview(result)
+    _assert_no_identity_leak(result, _SYNTH_READ_KEY, _SYNTH_READ_KEY_OTHER, stored)
+
+
+@pytest.mark.parametrize("account_state", ["missing", "unconfirmed", "rotating"])
+def test_missing_account_null_manual_risk_fails_closed_without_raising(
+    tmp_path: Path, account_state: str
+) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _insert_null_manual_risk(path)
+    conn = sqlite3.connect(path)
+    try:
+        if account_state == "missing":
+            conn.execute("DELETE FROM assist_quick_account WHERE venue='paper'")
+        elif account_state == "unconfirmed":
+            conn.execute("UPDATE assist_quick_account SET confirmed_by_owner=0 WHERE venue='paper'")
+        else:
+            conn.execute("UPDATE assist_quick_account SET rotation_pending=1 WHERE venue='paper'")
+        conn.commit()
+    finally:
+        conn.close()
+    try:
+        ledger = _load_review_ledger(path)
+        result = review_symbol(
+            path,
+            "BTCUSDT",
+            side="long",
+            entry=Decimal("100"),
+            stop=Decimal("99"),
+            reader=FakeReader(),
+            now_ms=_NOW,
+            leverage=5,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise AssertionError("missing account with NULL manual risk must not raise") from exc
+    assert ledger.ok is False
+    assert ledger.open_risk != Decimal("0") or ledger.reason != "account_missing"
+    assert result["decision"] != "pass"
+    assert result["preview"] is None or result["preview"]["can_submit"] is False
+    assert (
+        "account_missing" in {row["code"] for row in result["reasons"]} or result["decision"] == "unavailable"
+    )

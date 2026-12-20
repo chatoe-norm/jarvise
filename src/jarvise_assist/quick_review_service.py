@@ -370,8 +370,12 @@ def _evaluate(
     universe = str(cfg.get("quick_exec_universe") or "core_explore")
     if universe not in UNIVERSE_ORDER:
         universe = "core_explore"
-    in_universe = _in_universe(conn, symbol, universe)
-    market_only = symbol not in ASSIST_SYMBOLS and symbol not in _explore_symbols(conn)
+    if not _pin_read_snapshot(conn) or (scan_conn is not None and not _pin_read_snapshot(scan_conn)):
+        reasons.append(_reason("settings_missing", "block", source="sqlite"))
+        return _finish(reasons, freshness, None, market_only=False, missing_1h=False, missing_4h=True)
+    explore_members = _explore_symbols(conn)
+    in_universe = _in_universe(conn, symbol, universe, explore_members)
+    market_only = symbol not in ASSIST_SYMBOLS and symbol not in explore_members
 
     groups = _read_groups(conn)
     mapped = None if groups is None else group_of(symbol, groups)
@@ -484,13 +488,22 @@ def _evaluate(
     missing_1h = True
     missing_4h = True
     main_path = path_of(conn)
-    explore_needed = symbol in _explore_symbols(conn)
+    if _explore_symbols(conn) != explore_members:
+        reasons.append(_reason("settings_missing", "block", source="assist_explore_symbols"))
+        return _finish(reasons, freshness, None, market_only=market_only, missing_1h=False, missing_4h=True)
+    explore_needed = symbol in explore_members
     explore_conn = _open_explore(main_path) if explore_needed else None
     if explore_needed and explore_conn is None:
         reasons.append(_reason("missing_4h", "block", source="assist-explore.db"))
         return _finish(reasons, freshness, None, market_only=market_only, missing_1h=False, missing_4h=True)
+    if explore_conn is not None and not _pin_read_snapshot(explore_conn):
+        explore_conn.close()
+        reasons.append(_reason("missing_4h", "block", source="assist-explore.db"))
+        return _finish(reasons, freshness, None, market_only=market_only, missing_1h=False, missing_4h=True)
     try:
-        bars_4h, bars_1h, btc_4h, candle_state = _load_bars(conn, scan_conn, explore_conn, symbol, clock)
+        bars_4h, bars_1h, btc_4h, candle_state = _load_bars(
+            conn, scan_conn, explore_conn, symbol, clock, explore_members
+        )
         freshness["candles"] = candle_state
         missing_1h = not bars_1h
         missing_4h = not bars_4h
@@ -760,6 +773,7 @@ def _build_preview(
         clock=clock,
         reasons=reasons,
         venue=ledger.venue,
+        ledger=ledger,
     )
 
     _shadow_warnings(
@@ -944,8 +958,9 @@ def _risk_gates(
     clock: int,
     reasons: list[dict[str, Any]],
     venue: str | None = None,
+    ledger: Any = None,
 ) -> None:
-    del policy
+    del policy, venue
     main_pct = Decimal(str(settings["risk_pct"]))
     portfolio_cap = portfolio_risk_cap_pct(main_pct)
     try:
@@ -974,7 +989,9 @@ def _risk_gates(
                 limit=str(wallet * portfolio_cap / Decimal("100")),
             )
         )
-    ledger = load_bot_ledger(conn, now_ms=clock, venue=venue)
+    if ledger is None:
+        reasons.append(_reason("settings_missing", "block", source="bot_ledger"))
+        return
     if not ledger.ok:
         code = (
             ledger.reason
@@ -1181,6 +1198,15 @@ def _open_ro(path: Path) -> sqlite3.Connection | None:
     return conn
 
 
+def _pin_read_snapshot(conn: sqlite3.Connection) -> bool:
+    try:
+        conn.execute("BEGIN")
+        conn.execute("SELECT 1").fetchone()
+    except sqlite3.Error:
+        return False
+    return True
+
+
 def _reader_api_key(client: Any) -> str | None:
     explicit = getattr(client, "api_key", None)
     if isinstance(explicit, str) and explicit.strip():
@@ -1193,16 +1219,20 @@ def _reader_api_key(client: Any) -> str | None:
 
 
 def _reader_identity_fp(client: Any, venue: str) -> str | None:
-    explicit = getattr(client, "read_key_fp", None)
-    if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip()
+    explicit_raw = getattr(client, "read_key_fp", None)
+    explicit = explicit_raw.strip() if isinstance(explicit_raw, str) and explicit_raw.strip() else None
     key = _reader_api_key(client)
-    if key is None:
+    key_fp: str | None = None
+    if key is not None:
+        try:
+            key_fp = review_key_fingerprint(venue, key)
+        except TypeError:
+            return None
+    if explicit is not None and key_fp is not None and explicit != key_fp:
         return None
-    try:
-        return review_key_fingerprint(venue, key)
-    except TypeError:
-        return None
+    if explicit is not None:
+        return explicit
+    return key_fp
 
 
 def _reader_identity_matches(client: Any, venue: str, ledger: Any) -> bool:
@@ -1268,15 +1298,21 @@ def _explore_symbols(conn: sqlite3.Connection) -> set[str]:
     return {str(row[0]).upper() for row in rows}
 
 
-def _in_universe(conn: sqlite3.Connection, symbol: str, universe: str) -> bool:
+def _in_universe(
+    conn: sqlite3.Connection,
+    symbol: str,
+    universe: str,
+    explore_members: set[str] | None = None,
+) -> bool:
     try:
         return symbol_in_quick_exec_universe(conn, symbol, universe=universe)
     except sqlite3.Error:
+        members = _explore_symbols(conn) if explore_members is None else explore_members
         if universe == "any":
             return True
         if universe == "core":
             return symbol in ASSIST_SYMBOLS
-        return symbol in ASSIST_SYMBOLS or symbol in _explore_symbols(conn)
+        return symbol in ASSIST_SYMBOLS or symbol in members
 
 
 def _read_groups(conn: sqlite3.Connection) -> tuple[tuple[str, tuple[str, ...]], ...] | None:
@@ -1465,11 +1501,13 @@ def _load_bars(
     explore_conn: sqlite3.Connection | None,
     symbol: str,
     now_ms: int,
+    explore_members: set[str] | None = None,
 ) -> tuple[list[list[float]], list[list[float]], list[list[float]], str]:
     source: sqlite3.Connection | None
+    members = _explore_symbols(conn) if explore_members is None else explore_members
     if symbol in ASSIST_SYMBOLS:
         source = conn
-    elif symbol in _explore_symbols(conn):
+    elif symbol in members:
         source = explore_conn
     else:
         source = scan_conn

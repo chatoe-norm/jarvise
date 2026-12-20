@@ -192,7 +192,10 @@ def load_bot_ledger(
         or int(account[1] or 0) != 1
         or int(account[2] or 0) == 1
     ):
-        open_risk, same_risk = _manual_open_risk(conn, set())
+        try:
+            open_risk, same_risk = _manual_open_risk(conn, set())
+        except (sqlite3.Error, InvalidOperation, ValueError, TypeError):
+            return BotLedger(False, "ledger_unreadable", venue=chosen)
         return BotLedger(
             False,
             "account_missing",
@@ -584,6 +587,7 @@ def _outcomes(
         ).fetchall()
         if row[0] is not None
     }
+    _mode, eps = _funding_settings(conn)
     plans = _plan_rows(conn, venue, account_fp)
     plan_by_id = {str(row["intent_id"]): row for row in plans}
     fills = _fills(conn, venue, account_fp)
@@ -657,8 +661,10 @@ def _outcomes(
             raise ValueError("fill_evidence_missing")
         if not exits:
             continue
+        if not saw_entry:
+            raise ValueError("contradictory_close")
         entry_qty, exit_qty = _leg_sums(intent_fills)
-        if entry_qty - exit_qty > _QTY_EPS_DEFAULT:
+        if entry_qty - exit_qty > eps or exit_qty - entry_qty > eps:
             raise ValueError("contradictory_close")
         closed_ms = max(exits)
         if closed_ms > now_ms:
@@ -740,36 +746,28 @@ def _open_risk(
 ) -> tuple[Decimal, dict[str, Decimal]]:
     total = Decimal("0")
     same = {"long": Decimal("0"), "short": Decimal("0")}
-    rows = conn.execute(
-        f"""
-        SELECT p.planned_risk_u, p.unit_usdt, i.symbol, p.side
-        FROM assist_quick_intent i
-        JOIN assist_quick_intent_plan p ON p.intent_id = i.intent_id
-        WHERE i.venue=? AND i.account_fp=? AND i.state IN ({",".join("?" for _ in OPEN_INTENT_STATES)})
-        """,
-        (venue, account_fp, *tuple(sorted(OPEN_INTENT_STATES))),
-    ).fetchall()
     seen_intents: set[str] = set(open_intent_ids)
-    for row in rows:
-        risk = Decimal(str(row[0])) * Decimal(str(row[1]))
-        if not risk.is_finite() or risk < 0:
-            raise ValueError("open_risk")
-        total += risk
-        side = str(row[3] or "").lower()
-        if side in same:
-            same[side] += risk
-    missing_plan = conn.execute(
-        f"""
-        SELECT i.intent_id
-        FROM assist_quick_intent i
-        LEFT JOIN assist_quick_intent_plan p ON p.intent_id = i.intent_id
-        WHERE i.venue=? AND i.account_fp=? AND i.state IN ({",".join("?" for _ in OPEN_INTENT_STATES)})
-          AND p.intent_id IS NULL
-        """,
-        (venue, account_fp, *tuple(sorted(OPEN_INTENT_STATES))),
-    ).fetchall()
-    if missing_plan:
-        raise ValueError("open_plan")
+    if open_intent_ids:
+        ordered = tuple(sorted(open_intent_ids))
+        rows = conn.execute(
+            f"""
+            SELECT intent_id, planned_risk_u, unit_usdt, side
+            FROM assist_quick_intent_plan
+            WHERE venue=? AND account_fp=? AND intent_id IN ({",".join("?" for _ in ordered)})
+            """,
+            (venue, account_fp, *ordered),
+        ).fetchall()
+        found = {str(row[0]) for row in rows}
+        if found != set(open_intent_ids):
+            raise ValueError("open_plan")
+        for row in rows:
+            risk = Decimal(str(row[1])) * Decimal(str(row[2]))
+            if not risk.is_finite() or risk < 0:
+                raise ValueError("open_risk")
+            total += risk
+            side = str(row[3] or "").lower()
+            if side in same:
+                same[side] += risk
     return _add_manual_risk(conn, total, same, seen_intents)
 
 
