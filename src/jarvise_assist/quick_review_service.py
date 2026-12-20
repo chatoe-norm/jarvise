@@ -48,6 +48,7 @@ from jarvise_assist.quick_groups import (
     group_of,
     parse_groups_text,
 )
+from jarvise_assist.quick_policy import expected_payable_funding, review_policy_invariants
 from jarvise_assist.quick_regime import quick_side_risk, quick_trend_4h
 from jarvise_assist.quick_review_ledger import (
     day_cap_blocks,
@@ -87,6 +88,7 @@ SHADOW_BARS_1H = 200
 
 # qk:ex checks first, then the independent review gates.
 REFUSAL_ORDER: tuple[str, ...] = (
+    "policy_invalid",
     "universe",
     "paused",
     "quick_open",
@@ -152,6 +154,7 @@ _TEXT_TH: dict[str, str] = {
     "margin_cap": "มาร์จิ้นใหม่เกินยอดที่ใช้ได้",
     "open_positions": "ไม้ bot Quick รวม pending เกิน 2",
     "settings_missing": "ไม่มีแถวตั้งค่าที่ต้องใช้",
+    "policy_invalid": "นโยบายความเสี่ยงของ bot Quick ใช้ไม่ได้",
     "account_unavailable": "อ่านบัญชีไม่สำเร็จ",
     "filters_unavailable": "อ่านตัวกรองเหรียญไม่สำเร็จ",
     "stale_account": "ข้อมูลบัญชีเก่าเกินไป",
@@ -323,32 +326,36 @@ def preview_order(
             reasons.append(_reason("settings_missing", "block", source="assist_quick_config"))
             return _empty_preview(reasons, freshness, decision="unavailable")
 
-        return _evaluate(
-            conn,
-            scan_conn,
-            symbol=str(symbol).upper(),
-            side=str(side).lower(),
-            entry=entry,
-            stop=stop,
-            leverage=leverage,
-            risk_pct=risk_pct,
-            client=client,
-            wallet=wallet,
-            available=available,
-            positions=positions,
-            orders=orders,
-            bid=bid,
-            ask=ask,
-            settings=settings,
-            cfg=cfg,
-            clock=clock,
-            policy=policy or ReviewPolicy(),
-            reasons=reasons,
-            freshness=freshness,
-            require_side=require_side,
-            venue=venue,
-            reader_is_default=reader_is_default,
-        )
+        try:
+            return _evaluate(
+                conn,
+                scan_conn,
+                symbol=str(symbol).upper(),
+                side=str(side).lower(),
+                entry=entry,
+                stop=stop,
+                leverage=leverage,
+                risk_pct=risk_pct,
+                client=client,
+                wallet=wallet,
+                available=available,
+                positions=positions,
+                orders=orders,
+                bid=bid,
+                ask=ask,
+                settings=settings,
+                cfg=cfg,
+                clock=clock,
+                policy=policy or ReviewPolicy(),
+                reasons=reasons,
+                freshness=freshness,
+                require_side=require_side,
+                venue=venue,
+                reader_is_default=reader_is_default,
+            )
+        except sqlite3.Error:
+            reasons.append(_reason("settings_missing", "block", source="sqlite"))
+            return _empty_preview(reasons, freshness, decision="unavailable")
     finally:
         conn.close()
         if scan_conn is not None:
@@ -646,7 +653,9 @@ def _build_preview(
         )
 
     stored_risk = Decimal(str(cfg.get("quick_risk_pct") or "0.5"))
-    counter_risk = min(Decimal(str(cfg.get("quick_counter_risk_pct") or "0.25")), stored_risk)
+    frozen_risk = _frozen_risk_pct(ledger, stored_risk)
+    sizing_equity = _sizing_equity(wallet, ledger)
+    counter_risk = min(Decimal(str(cfg.get("quick_counter_risk_pct") or "0.25")), frozen_risk)
     trend = quick_trend_4h(
         conn,
         symbol,
@@ -657,7 +666,7 @@ def _build_preview(
     _counter, trend_risk = quick_side_risk(
         trend,
         side,
-        {"risk_used": stored_risk, "counter_used": counter_risk},
+        {"risk_used": frozen_risk, "counter_used": counter_risk},
     )
     used_risk = _dec(risk_pct) if risk_pct is not None else trend_risk
     if used_risk is None or used_risk <= 0:
@@ -680,7 +689,7 @@ def _build_preview(
         side=side,
         entry=entry,
         stop=stop,
-        balance=wallet,
+        balance=sizing_equity,
         risk_pct=used_risk,
         step_size=step,
         fee_bps_per_side=fee_bps,
@@ -709,16 +718,24 @@ def _build_preview(
     ):
         reasons.append(_reason("stop_buffer", "block", source="quick_stop_buffer_pct", value=str(stop)))
 
-    if (side == "long" and entry >= ask) or (side == "short" and entry <= bid):
-        reasons.append(
-            _reason(
-                "marketable",
-                "block",
-                source="bookTicker",
-                value=str(entry),
-                limit=str(ask if side == "long" else bid),
+    entry_kind = _preview_entry_tif(conn)
+    if entry_kind is None:
+        reasons.append(_reason("policy_invalid", "block", source="quick_entry_types"))
+        entry_type, tif, limit_ttl = "MARKET", None, None
+    else:
+        entry_type, tif, limit_ttl = entry_kind
+        if entry_type == "LIMIT" and (
+            (side == "long" and entry >= ask) or (side == "short" and entry <= bid)
+        ):
+            reasons.append(
+                _reason(
+                    "marketable",
+                    "block",
+                    source="bookTicker",
+                    value=str(entry),
+                    limit=str(ask if side == "long" else bid),
+                )
             )
-        )
 
     r_dist = abs(entry - stop)
     max_fee_r = Decimal(str(cfg.get("quick_max_fee_r") or "0.30"))
@@ -751,11 +768,9 @@ def _build_preview(
         reasons.append(_reason("account_unavailable", "block", source="position_initial_margin"))
         existing_margin = Decimal("0")
     margin_pct = (existing_margin + margin) / wallet * Decimal("100")
-    hard_limit = (
-        policy.margin_hard_block_pct
-        if policy.margin_hard_block_pct is not None
-        else REVIEW_MARGIN_HARD_BLOCK_PCT
-    )
+    hard_limit = REVIEW_MARGIN_HARD_BLOCK_PCT
+    if policy.margin_hard_block_pct is not None:
+        hard_limit = min(REVIEW_MARGIN_HARD_BLOCK_PCT, Decimal(str(policy.margin_hard_block_pct)))
     if margin_pct > hard_limit:
         reasons.append(
             _reason(
@@ -778,10 +793,12 @@ def _build_preview(
         )
 
     new_risk = real_stop_loss_usdt(qty=qty, entry=entry, stop=stop, fee_bps_per_side=fee_bps)
+    funding = _proposed_funding(conn, qty * entry, reasons)
     _risk_gates(
         conn,
         wallet=wallet,
         new_risk=new_risk,
+        proposed_day_risk=new_risk + funding,
         open_risk=Decimal(str(book.get("open_risk") or "0")),
         cfg=cfg,
         settings=settings,
@@ -828,7 +845,6 @@ def _build_preview(
             )
         )
 
-    entry_type, tif, limit_ttl = _preview_entry_tif(conn)
     return {
         "entry": str(entry),
         "sl": str(stop),
@@ -882,8 +898,12 @@ def _apply_book_and_policy_gates(
     ledger: Any,
 ) -> None:
     del positions, orders
-    live_streak = _live_streak_limit(conn)
-    max_losses = _effective_streak_limit(live_streak, policy.max_consec_losses)
+    _apply_policy_invariants(conn, cfg=cfg, ledger=ledger, reasons=reasons)
+    live_streak = _live_streak_limit(conn, reasons)
+    if live_streak is None:
+        max_losses = QUICK_MAX_CONSEC_LOSSES_DEFAULT
+    else:
+        max_losses = _effective_streak_limit(live_streak, policy.max_consec_losses)
     if ledger.lock_on:
         reasons.append(
             _reason("streak_lock", "block", source="assist_quick_streak_lock", value=1, limit=max_losses)
@@ -900,7 +920,7 @@ def _apply_book_and_policy_gates(
     except (TypeError, ValueError):
         reasons.append(_reason("settings_missing", "block", source="streak_trades"))
         peak = 0
-    if streak_locked(peak, max_losses):
+    if live_streak is not None and streak_locked(peak, max_losses):
         reasons.append(
             _reason("streak_lock", "block", source="quick_max_consec_losses", value=peak, limit=max_losses)
         )
@@ -909,14 +929,16 @@ def _apply_book_and_policy_gates(
     if max_concurrent is None:
         max_concurrent = MAX_CONCURRENT_DEFAULT
     held = int(book["count"])
-    if held >= max_concurrent:
+    if max_concurrent >= 1 and held >= max_concurrent:
         reasons.append(
             _reason(
                 "max_concurrent", "block", source="quick_max_concurrent", value=held, limit=max_concurrent
             )
         )
 
-    open_cap = policy.open_position_cap if policy.open_position_cap is not None else REVIEW_OPEN_POSITION_CAP
+    open_cap = REVIEW_OPEN_POSITION_CAP
+    if policy.open_position_cap is not None:
+        open_cap = min(REVIEW_OPEN_POSITION_CAP, int(policy.open_position_cap))
     if held >= open_cap:
         reasons.append(
             _reason("open_positions", "block", source="bot_quick_book", value=held, limit=open_cap)
@@ -966,6 +988,7 @@ def _risk_gates(
     *,
     wallet: Decimal,
     new_risk: Decimal,
+    proposed_day_risk: Decimal | None = None,
     open_risk: Decimal,
     cfg: Mapping[str, Any],
     settings: dict[str, Any],
@@ -1025,7 +1048,7 @@ def _risk_gates(
         blocked = day_cap_blocks(
             ledger.day_loss_usdt,
             ledger.open_risk,
-            new_risk,
+            new_risk if proposed_day_risk is None else proposed_day_risk,
             ledger.day_unit,
             ledger.day_equity,
             Decimal("2") if cap_r is None else cap_r,
@@ -1345,10 +1368,144 @@ def _read_groups(conn: sqlite3.Connection) -> tuple[tuple[str, tuple[str, ...]],
         return None
 
 
-def _live_streak_limit(conn: sqlite3.Connection) -> int:
-    stored = _read_inert_int(conn, "quick_max_consec_losses")
-    if stored is None:
+def _frozen_risk_pct(ledger: Any, fallback: Decimal) -> Decimal:
+    equity = Decimal(str(getattr(ledger, "day_equity", "0") or "0"))
+    unit = Decimal(str(getattr(ledger, "day_unit", "0") or "0"))
+    if equity > 0 and unit > 0:
+        return unit / equity * Decimal("100")
+    return fallback
+
+
+def _sizing_equity(wallet: Decimal, ledger: Any) -> Decimal:
+    equity = Decimal(str(getattr(ledger, "day_equity", "0") or "0"))
+    if equity > 0:
+        return min(wallet, equity)
+    return wallet
+
+
+def _setting_decimal(
+    conn: sqlite3.Connection,
+    key: str,
+    default: Decimal,
+    *,
+    minimum: Decimal,
+    maximum: Decimal,
+) -> Decimal | None:
+    status, raw = _inert_status(conn, key)
+    if status == "error":
+        return None
+    if status == "missing":
+        return default
+    try:
+        value = Decimal(str(raw))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if not value.is_finite() or value < minimum or value > maximum:
+        return None
+    return value
+
+
+def _setting_int(
+    conn: sqlite3.Connection,
+    key: str,
+    default: int,
+    *,
+    minimum: int,
+    maximum: int,
+) -> int | None:
+    status, raw = _inert_status(conn, key)
+    if status == "error":
+        return None
+    if status == "missing":
+        return default
+    try:
+        value = int(str(raw))
+    except (TypeError, ValueError):
+        return None
+    if value < minimum or value > maximum:
+        return None
+    return value
+
+
+def _apply_policy_invariants(
+    conn: sqlite3.Connection,
+    *,
+    cfg: Mapping[str, Any],
+    ledger: Any,
+    reasons: list[dict[str, Any]],
+) -> None:
+    cap_r = _setting_decimal(
+        conn, "quick_day_loss_cap_r", Decimal("2"), minimum=Decimal("0"), maximum=Decimal("10")
+    )
+    cap_pct = _setting_decimal(
+        conn, "quick_day_loss_cap_pct", Decimal("1.0"), minimum=Decimal("0"), maximum=Decimal("10")
+    )
+    tol = _setting_decimal(
+        conn, "quick_cap_tol_pct", Decimal("2"), minimum=Decimal("0"), maximum=Decimal("10")
+    )
+    concurrent = _setting_int(conn, "quick_max_concurrent", MAX_CONCURRENT_DEFAULT, minimum=1, maximum=5)
+    cost = _setting_decimal(
+        conn, "quick_cost_notional_per_u", Decimal("10"), minimum=Decimal("1"), maximum=Decimal("100")
+    )
+    horizon = _setting_int(conn, "quick_funding_horizon_h", 8, minimum=0, maximum=24)
+    funding = _setting_decimal(
+        conn, "quick_funding_est_bps_per_8h", Decimal("1"), minimum=Decimal("0"), maximum=Decimal("50")
+    )
+    fee = Decimal(str(cfg.get("quick_fee_bps_per_side") or "6"))
+    risk = _frozen_risk_pct(ledger, Decimal(str(cfg.get("quick_risk_pct") or "0.5")))
+    if None in {cap_r, cap_pct, tol, concurrent, cost, horizon, funding}:
+        reasons.append(_reason("policy_invalid", "block", source="quick_policy"))
+        return
+    try:
+        failed = review_policy_invariants(
+            day_loss_cap_r=cap_r,  # type: ignore[arg-type]
+            day_loss_cap_pct=cap_pct,  # type: ignore[arg-type]
+            cap_tol_pct=tol,  # type: ignore[arg-type]
+            max_concurrent=concurrent,  # type: ignore[arg-type]
+            cost_notional_per_u=cost,  # type: ignore[arg-type]
+            funding_horizon_h=horizon,  # type: ignore[arg-type]
+            funding_est_bps_per_8h=funding,  # type: ignore[arg-type]
+            risk_pct=risk,
+            fee_bps_per_side=fee,
+        )
+    except (InvalidOperation, ValueError, TypeError):
+        reasons.append(_reason("policy_invalid", "block", source="quick_policy"))
+        return
+    if failed:
+        reasons.append(_reason("policy_invalid", "block", source="quick_policy", value=",".join(failed)))
+
+
+def _proposed_funding(conn: sqlite3.Connection, notional: Decimal, reasons: list[dict[str, Any]]) -> Decimal:
+    horizon = _setting_int(conn, "quick_funding_horizon_h", 8, minimum=0, maximum=24)
+    funding = _setting_decimal(
+        conn, "quick_funding_est_bps_per_8h", Decimal("1"), minimum=Decimal("0"), maximum=Decimal("50")
+    )
+    if horizon is None or funding is None:
+        reasons.append(_reason("policy_invalid", "block", source="quick_funding"))
+        return Decimal("0")
+    return expected_payable_funding(
+        notional=notional,
+        funding_est_bps_per_8h=funding,
+        funding_horizon_h=horizon,
+    )
+
+
+def _live_streak_limit(conn: sqlite3.Connection, reasons: list[dict[str, Any]] | None = None) -> int | None:
+    status, raw = _inert_status(conn, "quick_max_consec_losses")
+    if status == "error":
+        if reasons is not None:
+            reasons.append(_reason("settings_missing", "block", source="quick_max_consec_losses"))
+        return None
+    if status == "missing":
         return QUICK_MAX_CONSEC_LOSSES_DEFAULT
+    try:
+        stored = int(str(raw))
+    except (TypeError, ValueError):
+        stored = None
+    if stored is None or stored < 0 or stored > 20:
+        if reasons is not None:
+            reasons.append(_reason("policy_invalid", "block", source="quick_max_consec_losses", value=raw))
+        return None
     return stored
 
 
@@ -1378,43 +1535,62 @@ def _effective_review_risk_cap(live: Decimal, override: Decimal | None) -> Decim
     return wanted
 
 
-def _stored_setting_text(conn: sqlite3.Connection, key: str) -> str | None:
-    inert = _read_inert_text(conn, key)
-    if inert is not None:
-        return inert
-    if not _table_exists(conn, "assist_quick_config"):
+def _preview_entry_tif(conn: sqlite3.Connection) -> tuple[str, str | None, int | None] | None:
+    status, raw = _setting_status(conn, "quick_entry_types")
+    if status == "error":
         return None
-    try:
-        row = conn.execute("SELECT value FROM assist_quick_config WHERE key=?", (key,)).fetchone()
-    except sqlite3.Error:
-        return None
-    return None if row is None else str(row[0])
-
-
-def _preview_entry_tif(conn: sqlite3.Connection) -> tuple[str, str | None, int | None]:
-    raw = _stored_setting_text(conn, "quick_entry_types")
-    types = QUICK_ENTRY_TYPES_DEFAULT if raw is None else raw.strip().lower()
+    types = QUICK_ENTRY_TYPES_DEFAULT if status == "missing" else str(raw).strip().lower()
     parts = {part.strip() for part in types.split(",") if part.strip()}
+    if not parts or not parts <= {"market", "limit"}:
+        return None
     if "limit" in parts:
-        ttl_raw = _stored_setting_text(conn, "quick_limit_ttl_min")
-        ttl = QUICK_LIMIT_TTL_MIN_DEFAULT
-        if ttl_raw is not None:
-            try:
-                ttl = int(ttl_raw)
-            except (TypeError, ValueError):
-                ttl = QUICK_LIMIT_TTL_MIN_DEFAULT
+        ttl_status, ttl_raw = _setting_status(conn, "quick_limit_ttl_min")
+        if ttl_status == "error":
+            return None
+        if ttl_status == "missing":
+            return "LIMIT", "GTD", QUICK_LIMIT_TTL_MIN_DEFAULT
+        try:
+            ttl = int(str(ttl_raw))
+        except (TypeError, ValueError):
+            return None
+        if ttl < 11 or ttl > 60:
+            return None
         return "LIMIT", "GTD", ttl
     return "MARKET", None, None
 
 
-def _read_inert_text(conn: sqlite3.Connection, key: str) -> str | None:
+def _inert_status(conn: sqlite3.Connection, key: str) -> tuple[str, str | None]:
     if not _table_exists(conn, "assist_quick_inert_setting"):
-        return None
+        return "missing", None
     try:
         row = conn.execute("SELECT value FROM assist_quick_inert_setting WHERE key=?", (key,)).fetchone()
     except sqlite3.Error:
-        return None
-    return None if row is None else str(row[0])
+        return "error", None
+    if row is None:
+        return "missing", None
+    return "ok", str(row[0])
+
+
+def _setting_status(conn: sqlite3.Connection, key: str) -> tuple[str, str | None]:
+    status, raw = _inert_status(conn, key)
+    if status != "missing":
+        return status, raw
+    if not _table_exists(conn, "assist_quick_config"):
+        return "missing", None
+    try:
+        row = conn.execute("SELECT value FROM assist_quick_config WHERE key=?", (key,)).fetchone()
+    except sqlite3.Error:
+        return "error", None
+    if row is None:
+        return "missing", None
+    return "ok", str(row[0])
+
+
+def _read_inert_text(conn: sqlite3.Connection, key: str) -> str | None:
+    status, raw = _inert_status(conn, key)
+    if status == "error":
+        raise sqlite3.Error(key)
+    return raw
 
 
 def _read_inert_int(conn: sqlite3.Connection, key: str) -> int | None:

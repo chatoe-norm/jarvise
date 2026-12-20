@@ -351,14 +351,16 @@ def _raise_live_caps(path: Path) -> None:
     conn = sqlite3.connect(path)
     try:
         conn.execute("UPDATE assist_quick_settings SET cap_pct=5.0 WHERE id=1")
-        conn.execute(
-            "INSERT OR REPLACE INTO assist_quick_inert_setting (key, value, source, updated_at_ms) VALUES (?, ?, 'test', ?)",
-            ("quick_max_concurrent", "5", _NOW),
-        )
-        conn.execute(
-            "INSERT OR REPLACE INTO assist_quick_inert_setting (key, value, source, updated_at_ms) VALUES (?, ?, 'test', ?)",
-            ("quick_group_same_dir_cap", "3", _NOW),
-        )
+        for key, value in (
+            ("quick_max_concurrent", "5"),
+            ("quick_group_same_dir_cap", "3"),
+            ("quick_day_loss_cap_r", "5"),
+            ("quick_day_loss_cap_pct", "2.5"),
+        ):
+            conn.execute(
+                "INSERT OR REPLACE INTO assist_quick_inert_setting (key, value, source, updated_at_ms) VALUES (?, ?, 'test', ?)",
+                (key, value, _NOW),
+            )
         conn.commit()
     finally:
         conn.close()
@@ -1079,6 +1081,10 @@ def test_configured_day_caps_block(tmp_path: Path) -> None:
         "INSERT OR REPLACE INTO assist_quick_inert_setting (key, value, source, updated_at_ms) VALUES ('quick_day_loss_cap_pct', '0', 'test', ?)",
         (_NOW,),
     )
+    conn.execute(
+        "INSERT OR REPLACE INTO assist_quick_inert_setting (key, value, source, updated_at_ms) VALUES ('quick_max_concurrent', '1', 'test', ?)",
+        (_NOW,),
+    )
     conn.commit()
     conn.close()
     result = _preview(path)
@@ -1145,6 +1151,7 @@ def test_combined_warn_includes_same_side_exposure(tmp_path: Path) -> None:
 def test_marketable_limits_and_leverage_cap(tmp_path: Path) -> None:
     path = _db(tmp_path, cap="5.0")
     _raise_live_caps(path)
+    _set_inert(path, "quick_entry_types", "limit")
     long_hit = _preview(
         path, entry=Decimal("100.01"), reader=FakeReader(bid=Decimal("99.99"), ask=Decimal("100.01"))
     )
@@ -1697,6 +1704,9 @@ def test_counter_and_unknown_risk_never_exceed_aligned_stored_risk(tmp_path: Pat
     _raise_live_caps(path)
     conn = sqlite3.connect(path)
     conn.execute("UPDATE assist_quick_settings SET risk_pct=0.10 WHERE id=1")
+    conn.execute(
+        "UPDATE assist_quick_day_record SET risk_pct_frozen='0.10', u='10' WHERE venue='paper' AND account_fp='fp'"
+    )
     conn.execute(
         "INSERT OR REPLACE INTO assist_quick_config (key, value, updated_at_ms) VALUES ('quick_counter_risk_pct', '0.25', ?)",
         (_NOW,),
@@ -3207,3 +3217,316 @@ def test_scan_run_published_after_snapshot_is_not_consumed(
     assert result["entry"] is not None
     assert result["size"] is not None
     assert Decimal(str(result["risk_pct"])) == Decimal("0.25")
+
+
+def _set_inert(path: Path, key: str, value: str) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO assist_quick_inert_setting (key, value, source, updated_at_ms) VALUES (?, ?, 'test', ?)",
+            (key, value, _NOW),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_margin_override_cannot_relax_40_percent_block(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    wallet = Decimal("10000")
+    base = _preview(path, reader=FakeReader(wallet=wallet, available=wallet), leverage=5)
+    assert base["size"] is not None
+    new_margin = Decimal(str(base["margin"]))
+    target = wallet * REVIEW_MARGIN_HARD_BLOCK_PCT / Decimal("100")
+    existing_pass = target - new_margin
+    existing_block = target - new_margin + (wallet * Decimal("0.0001"))
+    passed = _preview(
+        path,
+        reader=FakeReader(
+            wallet=wallet,
+            available=wallet,
+            positions=[_pos("ETHUSDT", margin=existing_pass)],
+        ),
+        leverage=5,
+        policy=ReviewPolicy(margin_hard_block_pct=Decimal("100")),
+    )
+    blocked = _preview(
+        path,
+        reader=FakeReader(
+            wallet=wallet,
+            available=wallet,
+            positions=[_pos("ETHUSDT", margin=existing_block)],
+        ),
+        leverage=5,
+        policy=ReviewPolicy(margin_hard_block_pct=Decimal("100")),
+    )
+    assert "margin_hard_block" not in _codes(passed)
+    assert "margin_hard_block" in _codes(blocked)
+    assert blocked["can_submit"] is False
+
+
+def test_open_position_override_cannot_relax_two_position_cap(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _insert_intent(path, "qi-1", "ETHUSDT", "long")
+    one = _preview(path, policy=ReviewPolicy(open_position_cap=1))
+    assert one["can_submit"] is False
+    assert "open_positions" in _codes(one)
+    _insert_intent(path, "qi-2", "SOLUSDT", "short")
+    two = _preview(path, policy=ReviewPolicy(open_position_cap=5))
+    assert two["can_submit"] is False
+    assert "open_positions" in _codes(two)
+
+
+def test_concurrent_five_with_default_day_cap_is_refused(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _set_inert(path, "quick_max_concurrent", "5")
+    result = _preview(path)
+    assert result["can_submit"] is False
+    assert "policy_invalid" in _codes(result) or "settings_missing" in _codes(result)
+
+
+def test_review_policy_invariants_match_canonical_live_policy() -> None:
+    from jarvise_assist.quick_live.policy import load_policy_settings, validate_invariants
+    from jarvise_assist.quick_policy import review_policy_invariants
+
+    defaults = load_policy_settings()
+    assert validate_invariants(defaults, Decimal("0.5"), Decimal("6")) == ()
+    assert (
+        review_policy_invariants(
+            day_loss_cap_r=Decimal("2"),
+            day_loss_cap_pct=Decimal("1.0"),
+            cap_tol_pct=Decimal("2"),
+            max_concurrent=2,
+            cost_notional_per_u=Decimal("10"),
+            funding_horizon_h=8,
+            funding_est_bps_per_8h=Decimal("1"),
+            risk_pct=Decimal("0.5"),
+            fee_bps_per_side=Decimal("6"),
+        )
+        == ()
+    )
+
+    invalid = load_policy_settings({"quick_max_concurrent": "5"})
+    live = validate_invariants(invalid, Decimal("0.5"), Decimal("6"))
+    review = review_policy_invariants(
+        day_loss_cap_r=Decimal("2"),
+        day_loss_cap_pct=Decimal("1.0"),
+        cap_tol_pct=Decimal("2"),
+        max_concurrent=5,
+        cost_notional_per_u=Decimal("10"),
+        funding_horizon_h=8,
+        funding_est_bps_per_8h=Decimal("1"),
+        risk_pct=Decimal("0.5"),
+        fee_bps_per_side=Decimal("6"),
+    )
+    assert live
+    assert review == live
+
+
+def test_automatic_sizing_respects_frozen_day_budget(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    frozen = _preview(
+        path,
+        reader=FakeReader(wallet=Decimal("10000"), available=Decimal("10000")),
+        leverage=5,
+    )
+    grown = _preview(
+        path,
+        reader=FakeReader(wallet=Decimal("15000"), available=Decimal("15000")),
+        leverage=5,
+    )
+    assert frozen["size"] is not None and grown["size"] is not None
+    assert grown["size"] == frozen["size"]
+    grown_risk = abs(Decimal(str(grown["entry"])) - Decimal(str(grown["sl"]))) * Decimal(str(grown["size"]))
+    fee = Decimal(str(grown["size"])) * Decimal(str(grown["entry"])) * Decimal("0.0012")
+    assert grown_risk + fee <= Decimal("50")
+
+
+def test_expected_funding_can_tip_day_cap_from_pass_to_block(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _set_inert(path, "quick_funding_est_bps_per_8h", "0")
+    dry = _preview(path, leverage=5)
+    assert dry["size"] is not None
+    proposed = abs(Decimal(str(dry["entry"])) - Decimal(str(dry["sl"]))) * Decimal(str(dry["size"]))
+    proposed += Decimal(str(dry["size"])) * Decimal(str(dry["entry"])) * Decimal("0.0012")
+    room = Decimal("5") * Decimal("50") * Decimal("1.02")
+    loss = room - proposed
+    assert loss > 0
+    _insert_closed_bot_loss(path, "cap-loss", closed_at_ms=_NOW - 1_000, net_usdt=str(-loss), trade_base=80)
+    passed = _preview(path, leverage=5)
+    assert "day_cap" not in _codes(passed)
+
+    _set_inert(path, "quick_funding_est_bps_per_8h", "1")
+    blocked = _preview(path, leverage=5)
+    assert blocked["can_submit"] is False
+    assert "day_cap" in _codes(blocked)
+
+
+@pytest.mark.parametrize("raw", ["-1", "21", "nope"])
+def test_invalid_stored_streak_fails_closed(tmp_path: Path, raw: str) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _set_inert(path, "quick_max_consec_losses", raw)
+    result = _preview(path)
+    assert result["can_submit"] is False
+
+
+def test_stored_streak_zero_stays_off_and_missing_defaults_to_two(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    day = _NOW - 3_600_000
+    for i in range(2):
+        _insert_closed_bot_loss(path, f"loss-{i}", closed_at_ms=day + i, trade_base=10 + i * 2)
+    missing = _preview(path)
+    assert missing["can_submit"] is False
+    assert "streak_lock" in _codes(missing)
+    _set_inert(path, "quick_max_consec_losses", "0")
+    off = _preview(path)
+    assert "streak_lock" not in _codes(off)
+
+
+@pytest.mark.parametrize("raw", ["10", "61", "nope"])
+def test_invalid_limit_ttl_fails_closed(tmp_path: Path, raw: str) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _set_inert(path, "quick_entry_types", "limit")
+    _set_inert(path, "quick_limit_ttl_min", raw)
+    result = _preview(path)
+    assert result["can_submit"] is False
+
+
+@pytest.mark.parametrize(("raw", "expected"), [("11", 11), ("60", 60)])
+def test_valid_limit_ttl_is_kept(tmp_path: Path, raw: str, expected: int) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _set_inert(path, "quick_entry_types", "limit")
+    _set_inert(path, "quick_limit_ttl_min", raw)
+    result = _preview(path)
+    assert result["entry_type"] == "LIMIT"
+    assert result["tif"] == "GTD"
+    assert result["quick_limit_ttl_min"] == expected
+
+
+def test_missing_limit_ttl_defaults_to_sixty(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _set_inert(path, "quick_entry_types", "limit")
+    result = _preview(path)
+    assert result["entry_type"] == "LIMIT"
+    assert result["tif"] == "GTD"
+    assert result["quick_limit_ttl_min"] == 60
+
+
+def test_invalid_entry_type_fails_closed(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _set_inert(path, "quick_entry_types", "stop")
+    result = _preview(path)
+    assert result["can_submit"] is False
+
+
+def test_setting_read_error_cannot_authorize_submit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+
+    def boom(*_args: object, **_kwargs: object) -> str | None:
+        raise sqlite3.Error("inert read failed")
+
+    monkeypatch.setattr("jarvise_assist.quick_review_service._read_inert_text", boom)
+    try:
+        result = _preview(path)
+    except sqlite3.Error:
+        pytest.fail("setting read error must fail closed without raising")
+    assert result["can_submit"] is False
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+@pytest.mark.parametrize(
+    ("bid", "ask", "entry", "stop"),
+    [
+        (Decimal("100"), Decimal("100"), Decimal("100"), None),
+        (Decimal("99.99"), Decimal("100.01"), Decimal("100.01"), Decimal("99")),
+        (Decimal("99.99"), Decimal("100.01"), Decimal("99.99"), Decimal("101")),
+    ],
+)
+def test_market_preview_does_not_refuse_marketable_prices(
+    tmp_path: Path,
+    side: str,
+    bid: Decimal,
+    ask: Decimal,
+    entry: Decimal,
+    stop: Decimal | None,
+) -> None:
+    if side == "long" and stop is None:
+        stop = Decimal("99")
+    if side == "short" and stop is None:
+        stop = Decimal("101")
+    if side == "long" and entry == Decimal("99.99"):
+        pytest.skip("long crossing case uses ask")
+    if side == "short" and entry == Decimal("100.01"):
+        pytest.skip("short crossing case uses bid")
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    result = _preview(
+        path,
+        side=side,
+        entry=entry,
+        stop=stop,
+        reader=FakeReader(bid=bid, ask=ask),
+    )
+    assert result["entry_type"] == "MARKET"
+    assert result["tif"] is None
+    assert "marketable" not in _codes(result)
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+@pytest.mark.parametrize(
+    ("bid", "ask", "entry", "stop"),
+    [
+        (Decimal("100"), Decimal("100"), Decimal("100"), None),
+        (Decimal("99.99"), Decimal("100.01"), Decimal("100.01"), Decimal("99")),
+        (Decimal("99.99"), Decimal("100.01"), Decimal("99.99"), Decimal("101")),
+    ],
+)
+def test_limit_preview_refuses_marketable_prices(
+    tmp_path: Path,
+    side: str,
+    bid: Decimal,
+    ask: Decimal,
+    entry: Decimal,
+    stop: Decimal | None,
+) -> None:
+    if side == "long" and stop is None:
+        stop = Decimal("99")
+    if side == "short" and stop is None:
+        stop = Decimal("101")
+    if side == "long" and entry == Decimal("99.99"):
+        pytest.skip("long crossing case uses ask")
+    if side == "short" and entry == Decimal("100.01"):
+        pytest.skip("short crossing case uses bid")
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _set_inert(path, "quick_entry_types", "limit")
+    result = _preview(
+        path,
+        side=side,
+        entry=entry,
+        stop=stop,
+        reader=FakeReader(bid=bid, ask=ask),
+    )
+    assert result["entry_type"] == "LIMIT"
+    assert result["tif"] == "GTD"
+    assert "marketable" in _codes(result)
+    assert result["can_submit"] is False
+
+
+def test_book_read_failure_stays_fail_closed(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    result = _preview(path, reader=FakeReader(fail_book=True))
+    assert result["can_submit"] is False
+    assert "book" in _codes(result)
