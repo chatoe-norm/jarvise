@@ -6,6 +6,7 @@ not read settings, the clock, or any store.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
@@ -63,7 +64,7 @@ _STOP_EPS = 1e-12
 _OPTION_B_FIELDS = frozenset(
     {"entry", "sl", "tp1", "tp2", "size", "leverage", "margin", "margin_mode", "tif"}
 )
-_PAYOFF_FULL_R = 2.0
+_PAYOFF_FULL_R = 2.5
 
 
 def quick_refusal_reason(code: str) -> str:
@@ -88,6 +89,7 @@ class EvaluatorInputs:
     maintenance_rate: Decimal | float | int | None = None
     liq_fee_rate: Decimal | float | int | None = None
     quick_refusal_codes: Sequence[str] | None = None
+    """Block-severity codes only; the caller filters out warn codes."""
     open_counts: Mapping[str, Any] | None = None
     now_ms: int | None = None
     symbol_4h: Sequence[Sequence[float]] | None = None
@@ -119,7 +121,7 @@ def evaluate(inputs: EvaluatorInputs) -> EvaluatorResult:
     """Score one mode-scoped card. Missing required input fails closed."""
     regime = inputs.analyzer_regime if inputs.analyzer_regime else "unavailable"
     mode = inputs.mode if inputs.mode in {"main", "quick"} else None
-    if mode is None or _missing_required(inputs):
+    if mode is None or _missing_required(inputs, mode):
         return _closed(mode, regime, (REASON_MISSING_INPUT,))
 
     assert inputs.bundle is not None
@@ -275,8 +277,26 @@ def _closed(mode: str | None, regime: str, reasons: tuple[str, ...]) -> Evaluato
     )
 
 
-def _missing_required(inputs: EvaluatorInputs) -> bool:
-    required = (
+def _nonfinite_number(value: object) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, Decimal):
+        return not value.is_finite()
+    if isinstance(value, int):
+        return False
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, str) and value != "":
+        try:
+            number = Decimal(value)
+        except InvalidOperation:
+            return False
+        return not number.is_finite()
+    return False
+
+
+def _missing_required(inputs: EvaluatorInputs, mode: str) -> bool:
+    required: list[object] = [
         inputs.bundle,
         inputs.mark_price,
         inputs.best_bid,
@@ -286,8 +306,6 @@ def _missing_required(inputs: EvaluatorInputs) -> bool:
         inputs.min_qty,
         inputs.min_notional,
         inputs.sizing,
-        inputs.available_balance,
-        inputs.max_leverage,
         inputs.maintenance_rate,
         inputs.liq_fee_rate,
         inputs.quick_refusal_codes,
@@ -303,8 +321,28 @@ def _missing_required(inputs: EvaluatorInputs) -> bool:
         inputs.next_4h_close_ms,
         inputs.stop_distance,
         inputs.fallback_target,
-    )
+    ]
+    numeric: list[object] = [
+        inputs.mark_price,
+        inputs.best_bid,
+        inputs.best_ask,
+        inputs.tick,
+        inputs.step,
+        inputs.min_qty,
+        inputs.min_notional,
+        inputs.maintenance_rate,
+        inputs.liq_fee_rate,
+        inputs.atr_1h,
+        inputs.atr_4h,
+        inputs.stop_distance,
+        inputs.fallback_target,
+    ]
+    if mode == "main":
+        required.extend((inputs.available_balance, inputs.max_leverage))
+        numeric.extend((inputs.available_balance, inputs.max_leverage))
     if any(value is None for value in required):
+        return True
+    if any(_nonfinite_number(value) for value in numeric):
         return True
     if not isinstance(inputs.bundle, Mapping) or not inputs.bundle.get("computed"):
         return True
@@ -321,6 +359,8 @@ def _dec(value: object) -> Decimal | None:
     if isinstance(value, int):
         return Decimal(value)
     if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
         return Decimal(str(value))
     if isinstance(value, str) and value != "":
         try:
@@ -334,7 +374,10 @@ def _dec(value: object) -> Decimal | None:
 def _float(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    number = float(value)
+    if not math.isfinite(number):
+        return None
+    return number
 
 
 def _ceil_to_tick(price: Decimal, tick: Decimal) -> Decimal:
@@ -584,25 +627,6 @@ def _reachable(
     )
 
 
-def _reach_tp(
-    side: str,
-    entry: float,
-    target: float,
-    inputs: EvaluatorInputs,
-    thresholds: EvaluatorThresholds,
-) -> float:
-    edge = _opposing_edge(
-        side, entry, inputs.symbol_4h or (), thresholds.swing_fractal_k, thresholds.zone_lookback_4h
-    )
-    atr_1h = float(inputs.atr_1h or 0.0)
-    buffer = thresholds.tp_before_edge_atr * atr_1h
-    if edge is None:
-        return target
-    if side == "short":
-        return max(target, edge + buffer)
-    return min(target, edge - buffer)
-
-
 def _suggested_limit(
     *,
     mode: str,
@@ -617,22 +641,33 @@ def _suggested_limit(
     rows = inputs.symbol_4h or ()
     risk = float(stop_distance)
     bundle = inputs.bundle or {}
-    reach_tp = _reach_tp(side, float(_dec(bundle.get("entry")) or 0), float(target), inputs, thresholds)
+    card_entry = float(_dec(bundle.get("entry")) or 0)
     r_min = _r_min(mode, thresholds)
     highs, lows = swings(rows, thresholds.swing_fractal_k)
     last_i = len(rows) - 1
     start = last_i - thresholds.zone_lookback_4h
     mark_f = float(mark)
+    atr_1h = float(inputs.atr_1h or 0.0)
+    buffer = thresholds.tp_before_edge_atr * atr_1h
+    edge = _opposing_edge(side, card_entry, rows, thresholds.swing_fractal_k, thresholds.zone_lookback_4h)
     if side == "long":
         anchors = [(i, price) for i, price in lows if i >= start and price <= mark_f]
-        in_window = [(i, price) for i, price in anchors if price <= reach_tp - r_min * risk]
+        if edge is None:
+            in_window = list(anchors)
+        else:
+            bound = (edge - buffer) - r_min * risk
+            in_window = [(i, price) for i, price in anchors if price <= bound]
     else:
         anchors = [(i, price) for i, price in highs if i >= start and price >= mark_f]
-        in_window = [(i, price) for i, price in anchors if price >= reach_tp + r_min * risk]
+        if edge is None:
+            in_window = list(anchors)
+        else:
+            bound = (edge + buffer) + r_min * risk
+            in_window = [(i, price) for i, price in anchors if price >= bound]
     if not anchors:
         return None, REASON_NO_STRUCTURAL_ANCHOR
     if not in_window:
-        return None, REASON_NO_FEASIBLE_LIMIT_WINDOW
+        return None, REASON_NO_STRUCTURAL_ANCHOR
 
     cap = (
         thresholds.max_pullback_atr4h_main * float(inputs.atr_4h or 0.0)
@@ -742,6 +777,15 @@ def _recheck_candidate(
         return "other", None
     if not _stop_beyond_ok(side, float(stop), inputs.symbol_4h or (), thresholds, atr_1h):
         return "other", None
+    if not _liq_ok(side, entry, stop, inputs, thresholds):
+        return "other", None
+    bid = _dec(inputs.best_bid)
+    ask = _dec(inputs.best_ask)
+    if bid is None or ask is None:
+        return "other", None
+    crossing = entry >= ask if side == "long" else entry <= bid
+    if crossing:
+        return "other", None
     sizing = inputs.sizing or {}
     qty = _dec(sizing.get("qty"))
     step = _dec(inputs.step)
@@ -752,15 +796,6 @@ def _recheck_candidate(
     floored = floor_to_step(qty, step)
     if below_min_notional(qty=floored, notional=floored * entry, min_qty=min_qty, min_notional=min_notional):
         return "lot", None
-    if not _liq_ok(side, entry, stop, inputs, thresholds):
-        return "other", None
-    bid = _dec(inputs.best_bid)
-    ask = _dec(inputs.best_ask)
-    if bid is None or ask is None:
-        return "other", None
-    crossing = entry >= ask if side == "long" else entry <= bid
-    if crossing:
-        return "other", None
     if mode == "quick":
         if inputs.quick_refusal_codes:
             return "other", None
@@ -929,6 +964,6 @@ def _display_reasons(open_counts: Mapping[str, Any] | None) -> tuple[str, ...]:
         combined = int(main) + int(quick)
     if isinstance(combined, bool) or not isinstance(combined, (int, float)):
         return ()
-    if int(combined) > _COMBINED_OPEN_CAP:
+    if int(combined) >= _COMBINED_OPEN_CAP:
         return (REASON_COMBINED_OPEN_CAP,)
     return ()

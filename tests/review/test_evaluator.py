@@ -14,6 +14,8 @@ from tests.review.support import reviewer_settings
 from jarvise_assist.sizing import round_to_tick
 from jarvise_review.bundle import build_review_bundle
 from jarvise_review.evaluator import (
+    REASON_BELOW_MIN_NOTIONAL,
+    REASON_COMBINED_OPEN_CAP,
     REASON_FLAT,
     REASON_LIQ_BUFFER,
     REASON_MARGIN_CAP,
@@ -103,6 +105,73 @@ def _wait_long_4h() -> list[list[float]]:
         rows[i][2] = 132.4
         rows[i][3] = 131.6
     return rows
+
+
+def _flat_rows(
+    n: int = 130,
+    *,
+    high: float,
+    low: float,
+    close: float,
+) -> list[list[float]]:
+    rows: list[list[float]] = []
+    for i in range(n):
+        rows.append(_bar(NOW_MS - (n - i) * H4_MS, high, low, close))
+    return rows
+
+
+def _set_high(rows: list[list[float]], index: int, high: float) -> None:
+    rows[index][2] = high
+    rows[index][1] = min(rows[index][1], high)
+    rows[index][4] = min(rows[index][4], high)
+
+
+def _set_low(rows: list[list[float]], index: int, low: float) -> None:
+    rows[index][3] = low
+    rows[index][1] = max(rows[index][1], low)
+    rows[index][4] = max(rows[index][4], low)
+
+
+def _claude_repro_4h() -> list[list[float]]:
+    rows = _flat_rows(high=101.2, low=100.9, close=101.0)
+    _set_low(rows, 100, 98.95)
+    _set_high(rows, 106, 105.05)
+    _set_low(rows, 112, 100.75)
+    _set_high(rows, 118, 110.05)
+    return rows
+
+
+def _payoff_edge_4h(edge: float) -> list[list[float]]:
+    rows = _flat_rows(high=100.0, low=99.6, close=99.8)
+    _set_low(rows, 100, 98.8)
+    _set_low(rows, 112, 99.4)
+    _set_high(rows, 118, edge)
+    return rows
+
+
+def _claude_repro_inputs(**overrides: object) -> EvaluatorInputs:
+    values: dict[str, object] = dict(
+        symbol_4h=_claude_repro_4h(),
+        bundle=_bundle(
+            entry=100.0,
+            stop=99.0,
+            target=102.0,
+            adx=30.0,
+            range_low=99.5,
+            range_high=110.0,
+        ),
+        mark_price=Decimal("101"),
+        best_bid=Decimal("100.90"),
+        best_ask=Decimal("101.10"),
+        tick=Decimal("0.01"),
+        atr_1h=1.0,
+        atr_4h=1.5,
+        stop_distance=Decimal("1"),
+        fallback_target=Decimal("102"),
+        sizing={"qty": Decimal("1"), "leverage": 2, "entry": Decimal("100"), "stop": Decimal("99")},
+    )
+    values.update(overrides)
+    return _inputs(**values)
 
 
 def _counter_short_4h() -> list[list[float]]:
@@ -525,3 +594,108 @@ def test_golden_btcusdt_20261220_no_trade() -> None:
     assert result.reasons[1] == REASON_STRUCTURE_COUNTER
     assert result.suggested_limit is None
     assert result.analyzer_regime == "trend_down"
+
+
+def test_nan_adx_is_flat_without_exception() -> None:
+    result = evaluate(_inputs(bundle=_bundle(adx=float("nan"))))
+    assert result.verdict == VERDICT_NO_TRADE
+    assert REASON_FLAT in result.reasons
+
+
+def test_nonfinite_mark_and_atr_are_missing_input() -> None:
+    nan_mark = evaluate(_inputs(mark_price=float("nan")))
+    assert nan_mark.verdict == VERDICT_NO_TRADE
+    assert nan_mark.reasons == (REASON_MISSING_INPUT,)
+    inf_atr = evaluate(_inputs(atr_1h=float("inf")))
+    assert inf_atr.verdict == VERDICT_NO_TRADE
+    assert inf_atr.reasons == (REASON_MISSING_INPUT,)
+
+
+def test_claude_repro_suggests_near_mark_anchor_for_both_atr_caps() -> None:
+    for atr_4h in (1.5, 0.5):
+        result = evaluate(_claude_repro_inputs(atr_4h=atr_4h))
+        assert result.verdict == VERDICT_WAIT
+        assert result.suggested_limit is not None
+        assert Decimal(str(result.suggested_limit["entry"])) == Decimal("100.75")
+
+
+def test_mark_side_anchors_outside_window() -> None:
+    # Wider risk drops the edge-based window bound below both mark-side lows.
+    result = evaluate(
+        _claude_repro_inputs(
+            bundle=_bundle(
+                entry=100.0,
+                stop=96.0,
+                target=102.0,
+                adx=30.0,
+                range_low=99.5,
+                range_high=110.0,
+            ),
+            stop_distance=Decimal("4"),
+            sizing={"qty": Decimal("1"), "leverage": 2, "entry": Decimal("100"), "stop": Decimal("96")},
+        )
+    )
+    assert result.verdict == VERDICT_NO_TRADE
+    assert REASON_NO_STRUCTURAL_ANCHOR in result.reasons
+
+
+def test_lot_and_crossing_failure_is_not_below_min_notional() -> None:
+    result = evaluate(
+        _wait_inputs(
+            best_ask=Decimal("100.0"),
+            sizing={
+                "qty": Decimal("0.001"),
+                "leverage": 2,
+                "entry": Decimal("132"),
+                "stop": Decimal("108"),
+            },
+        )
+    )
+    assert result.verdict == VERDICT_NO_TRADE
+    assert REASON_BELOW_MIN_NOTIONAL not in result.reasons
+    assert result.suggested_limit is None
+
+
+def test_quick_without_available_balance_is_evaluated() -> None:
+    result = evaluate(_inputs(mode="quick", available_balance=None, max_leverage=None))
+    assert result.reasons != (REASON_MISSING_INPUT,)
+    assert result.verdict != VERDICT_NO_TRADE or REASON_MISSING_INPUT not in result.reasons
+
+
+def test_payoff_scale_uses_two_point_five_r() -> None:
+    two = evaluate(
+        _inputs(
+            symbol_4h=_payoff_edge_4h(102.25),
+            bundle=_bundle(entry=100.0, stop=99.0, target=102.0, range_low=98.0, range_high=110.0),
+            mark_price=Decimal("100"),
+            best_bid=Decimal("99.9"),
+            best_ask=Decimal("100.1"),
+            atr_1h=1.0,
+            stop_distance=Decimal("1"),
+            fallback_target=Decimal("102"),
+            sizing={"qty": Decimal("1"), "leverage": 2, "entry": Decimal("100"), "stop": Decimal("99")},
+        )
+    )
+    full = evaluate(
+        _inputs(
+            symbol_4h=_payoff_edge_4h(102.75),
+            bundle=_bundle(entry=100.0, stop=99.0, target=102.5, range_low=98.0, range_high=110.0),
+            mark_price=Decimal("100"),
+            best_bid=Decimal("99.9"),
+            best_ask=Decimal("100.1"),
+            atr_1h=1.0,
+            stop_distance=Decimal("1"),
+            fallback_target=Decimal("102.5"),
+            sizing={"qty": Decimal("1"), "leverage": 2, "entry": Decimal("100"), "stop": Decimal("99")},
+        )
+    )
+    assert two.score["payoff"] < 15.0
+    assert two.score["payoff"] == pytest.approx(12.0)
+    assert full.score["payoff"] == 15.0
+
+
+def test_combined_open_cap_at_two() -> None:
+    at_cap = evaluate(_inputs(open_counts={"main": 1, "quick": 1, "combined": 2}))
+    under = evaluate(_inputs(open_counts={"main": 1, "quick": 0, "combined": 1}))
+    assert at_cap.display_reasons == (REASON_COMBINED_OPEN_CAP,)
+    assert under.display_reasons == ()

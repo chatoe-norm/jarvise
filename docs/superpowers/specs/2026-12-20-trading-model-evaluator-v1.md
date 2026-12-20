@@ -256,7 +256,7 @@ Then apply the buffer:
 - **Quick.** Honour `REVIEW_MARGIN_HARD_BLOCK_PCT` (40% combined margin after rounding) by consuming the Quick refusal code `margin_hard_block`. Also honour every other blocking Quick refusal code supplied by the caller. Those codes come from the market preview and are reused unchanged for a limit candidate. The evaluator does not recompute the 40% rule and does not import the review service.
 - **Main.** Sizing stays at 95% of available through `assign_shared_leverage`. A missing or failed Main sizing result is `NO_TRADE`. The evaluator does not apply the 40% Quick margin cap to Main. A failed bundle `majors_mutex` is a Main Tier 1 cap.
 - **Main candidate notional.** For a suggested-limit candidate, `candidate_notional = qty * candidate_entry`. Pass when `candidate_notional <= available_balance * 0.95 * max_leverage`, the same rule as `shared_leverage_needed`. Fail with `margin_cap_exceeded_at_max_lev` when exceeded. Missing `available_balance` or `max_leverage` fails closed.
-- **Combined display cap.** If Main open count + Quick open count `> 2`, record display reason `combined_open_cap`. D3 keeps this display only. It does not change admission, and P1–P2 still cannot block one-tap.
+- **Combined display cap.** If Main open count + Quick open count `>= 2` (already at the cap), record display reason `combined_open_cap`. D3 keeps this display only. It does not change admission, and P1–P2 still cannot block one-tap.
 
 ### Order feasibility
 
