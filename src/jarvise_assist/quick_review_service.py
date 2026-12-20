@@ -18,14 +18,11 @@ import sqlite3
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import quote
-from zoneinfo import ZoneInfo
 
-from jarvise.quick_projection import OPEN_DISPATCH_SQL, OPEN_INTENT_STATES
 from jarvise_assist import ASSIST_SYMBOLS
 from jarvise_assist.explore import explore_db_path
 from jarvise_assist.futures import FuturesPosition, build_futures_client
@@ -45,7 +42,7 @@ from jarvise_assist.quick_groups import (
     parse_groups_text,
 )
 from jarvise_assist.quick_regime import quick_side_risk, quick_trend_4h
-from jarvise_assist.quick_review_ledger import day_cap_blocks, load_bot_ledger
+from jarvise_assist.quick_review_ledger import day_cap_blocks, ledger_continues, load_bot_ledger
 from jarvise_assist.quick_streak import max_consecutive_losses, streak_locked
 from jarvise_assist.quick_tp import tp2_price, tp2_problem
 from jarvise_assist.signals import build_existing_ideas
@@ -60,8 +57,6 @@ from jarvise_assist.sizing import (
 from jarvise_ingest.timeframes import INTERVAL_MS
 from jarvise_review.structure_gate import shadow_structure_gate
 
-BANGKOK = ZoneInfo("Asia/Bangkok")
-
 REVIEW_RISK_CAP_PCT = Decimal("3.0")
 REVIEW_MARGIN_HARD_BLOCK_PCT = Decimal("40.0")
 REVIEW_STREAK_DEFAULT = 3
@@ -71,7 +66,6 @@ MARGIN_CAP_AVAILABLE_FRAC = Decimal("0.95")
 TP2_DEFAULT_R = Decimal("2")
 STREAK_MIN_R_DEFAULT = Decimal("0.1")
 MAX_CONCURRENT_DEFAULT = 2
-DAY_RESET_DEFAULT = "00:00"
 SHADOW_BARS = 300
 SHADOW_BARS_1H = 200
 
@@ -108,6 +102,9 @@ REFUSAL_ORDER: tuple[str, ...] = (
     "leverage_cap",
     "book",
     "missing_4h",
+    "account_missing",
+    "day_record_missing",
+    "venue_mismatch",
 )
 
 _TEXT_TH: dict[str, str] = {
@@ -153,6 +150,9 @@ _TEXT_TH: dict[str, str] = {
     "marketable": "ลิมิตนี้กินราคาตลาดทันที",
     "leverage_cap": "เลเวอเรจเกินเพดาน",
     "book": "อ่านสมุดราคาไม่ได้",
+    "account_missing": "ไม่มีบัญชี bot Quick ที่ยืนยันแล้ว",
+    "day_record_missing": "ยังไม่มีบันทึกรายวันของ bot Quick",
+    "venue_mismatch": "บัญชีที่อ่านไม่ตรงกับสมุด bot Quick",
 }
 
 
@@ -195,6 +195,7 @@ def review_symbol(
     now_ms: int | None = None,
     policy: ReviewPolicy | None = None,
     scan_db_path: str | Path | None = None,
+    venue: str | None = None,
 ) -> dict[str, Any]:
     """Review one symbol. Returns decision, reasons, freshness, and preview when viable."""
     preview = preview_order(
@@ -210,6 +211,7 @@ def review_symbol(
         policy=policy,
         scan_db_path=scan_db_path,
         require_side=False,
+        venue=venue,
     )
     decision = str(preview.pop("decision"))
     reasons = list(preview.pop("reasons"))
@@ -237,6 +239,7 @@ def preview_order(
     policy: ReviewPolicy | None = None,
     scan_db_path: str | Path | None = None,
     require_side: bool = True,
+    venue: str | None = None,
 ) -> dict[str, Any]:
     """Recalculate the 9-field preview. Never grants execution authority."""
     clock = int(now_ms if now_ms is not None else time.time() * 1000)
@@ -265,6 +268,7 @@ def preview_order(
             reasons.append(_reason("settings_missing", "block", source="assist_quick_config"))
             return _empty_preview(reasons, freshness, decision="unavailable")
 
+        reader_is_default = reader is None
         client = reader if reader is not None else _default_reader()
         if client is None:
             reasons.append(_reason("account_unavailable", "block", source="fapi"))
@@ -322,6 +326,8 @@ def preview_order(
             reasons=reasons,
             freshness=freshness,
             require_side=require_side,
+            venue=venue,
+            reader_is_default=reader_is_default,
         )
     finally:
         conn.close()
@@ -353,6 +359,8 @@ def _evaluate(
     reasons: list[dict[str, Any]],
     freshness: dict[str, Any],
     require_side: bool,
+    venue: str | None,
+    reader_is_default: bool,
 ) -> dict[str, Any]:
     universe = str(cfg.get("quick_exec_universe") or "core_explore")
     if universe not in UNIVERSE_ORDER:
@@ -383,10 +391,28 @@ def _evaluate(
             )
         )
 
-    ledger = load_bot_ledger(conn, now_ms=clock)
+    ledger = load_bot_ledger(conn, now_ms=clock, venue=venue)
+    reader_venue = getattr(client, "venue", None)
+    mapped_venue = ledger.venue
+    venue_mismatch = ledger.reason == "venue_mismatch"
+    if reader_is_default and mapped_venue in {"paper", "demo"}:
+        venue_mismatch = True
+    if reader_venue is not None and str(reader_venue).strip().lower() != mapped_venue:
+        venue_mismatch = True
+    if venue_mismatch:
+        reasons.append(_reason("venue_mismatch", "block", source="venue", value=mapped_venue))
     if not ledger.ok:
-        reasons.append(_reason("settings_missing", "block", source=ledger.reason or "bot_ledger"))
-        return _finish(reasons, freshness, None, market_only=market_only, missing_1h=False, missing_4h=True)
+        code = (
+            ledger.reason
+            if ledger.reason in {"account_missing", "day_record_missing"}
+            else "settings_missing"
+        )
+        if ledger.reason != "venue_mismatch":
+            reasons.append(_reason(code, "block", source=ledger.reason or "bot_ledger"))
+        if not ledger_continues(ledger.reason) and ledger.reason != "venue_mismatch":
+            return _finish(
+                reasons, freshness, None, market_only=market_only, missing_1h=False, missing_4h=True
+            )
     same_side = dict(ledger.same_side)
     book: dict[str, Any] = {
         "count": ledger.count,
@@ -450,7 +476,12 @@ def _evaluate(
     preview: dict[str, Any] | None = None
     missing_1h = True
     missing_4h = True
-    explore_conn = _open_explore(path_of(conn))
+    main_path = path_of(conn)
+    explore_path = explore_db_path(main_path)
+    explore_conn = _open_explore(main_path)
+    if explore_path.is_file() and explore_conn is None:
+        reasons.append(_reason("missing_4h", "block", source="assist-explore.db"))
+        return _finish(reasons, freshness, None, market_only=market_only, missing_1h=False, missing_4h=True)
     try:
         bars_4h, bars_1h, btc_4h, candle_state = _load_bars(conn, scan_conn, explore_conn, symbol, clock)
         freshness["candles"] = candle_state
@@ -577,7 +608,7 @@ def _build_preview(
         )
 
     stored_risk = Decimal(str(cfg.get("quick_risk_pct") or "0.5"))
-    counter_risk = Decimal(str(cfg.get("quick_counter_risk_pct") or "0.25"))
+    counter_risk = min(Decimal(str(cfg.get("quick_counter_risk_pct") or "0.25")), stored_risk)
     trend = quick_trend_4h(
         conn,
         symbol,
@@ -626,6 +657,8 @@ def _build_preview(
         reasons.append(
             _reason("leverage_cap", "block", source="quick_max_leverage", value=used_lev, limit=lev_cap)
         )
+        if used_lev <= 0:
+            return None
     qty = sized.qty
     # Never shrink qty or raise leverage to pass a margin gate.
     if below_min_notional(qty=qty, notional=qty * entry, min_qty=min_qty, min_notional=min_notional):
@@ -674,7 +707,7 @@ def _build_preview(
     else:
         tp2 = round_level_to_tick(tp2_price(side, entry, r_dist, tp2_r), tick, side=side, kind="target")
 
-    margin = (qty * entry) / Decimal(used_lev) if used_lev > 0 else qty * entry
+    margin = (qty * entry) / Decimal(used_lev)
     existing_margin = _existing_initial_margin(positions)
     if existing_margin is None:
         reasons.append(_reason("account_unavailable", "block", source="position_initial_margin"))
@@ -719,6 +752,7 @@ def _build_preview(
         policy=policy,
         clock=clock,
         reasons=reasons,
+        venue=ledger.venue,
     )
 
     _shadow_warnings(
@@ -902,6 +936,7 @@ def _risk_gates(
     policy: ReviewPolicy,
     clock: int,
     reasons: list[dict[str, Any]],
+    venue: str | None = None,
 ) -> None:
     del policy
     main_pct = Decimal(str(settings["risk_pct"]))
@@ -932,9 +967,15 @@ def _risk_gates(
                 limit=str(wallet * portfolio_cap / Decimal("100")),
             )
         )
-    ledger = load_bot_ledger(conn, now_ms=clock)
+    ledger = load_bot_ledger(conn, now_ms=clock, venue=venue)
     if not ledger.ok:
-        reasons.append(_reason("settings_missing", "block", source=ledger.reason or "day_cap"))
+        code = (
+            ledger.reason
+            if ledger.reason in {"account_missing", "day_record_missing", "venue_mismatch"}
+            else "settings_missing"
+        )
+        if not any(row["code"] == code for row in reasons):
+            reasons.append(_reason(code, "block", source=ledger.reason or "day_cap"))
         return
     cap_r = _read_inert_decimal(conn, "quick_day_loss_cap_r")
     cap_pct = _read_inert_decimal(conn, "quick_day_loss_cap_pct")
@@ -1287,74 +1328,6 @@ def _symbol_busy(conn: sqlite3.Connection, symbol: str) -> str | None:
     return None
 
 
-def _bot_quick_book(conn: sqlite3.Connection) -> dict[str, Any] | None:
-    needed = ("assist_quick_intent", "assist_quick_intent_plan", "assist_quick_attempt")
-    if not all(_table_exists(conn, name) for name in needed):
-        return {"count": 0, "same_side": {"long": 0, "short": 0}, "symbols": set(), "rows": []}
-    try:
-        intents = conn.execute(
-            f"""
-            SELECT i.intent_id, i.symbol, p.side
-            FROM assist_quick_intent i
-            LEFT JOIN assist_quick_intent_plan p ON p.intent_id = i.intent_id
-            WHERE i.state IN ({",".join("?" for _ in OPEN_INTENT_STATES)})
-            """,
-            tuple(sorted(OPEN_INTENT_STATES)),
-        ).fetchall()
-        attempts = conn.execute(
-            f"""
-            SELECT a.intent_id, a.symbol, p.side
-            FROM assist_quick_attempt a
-            LEFT JOIN assist_quick_intent_plan p ON p.intent_id = a.intent_id
-            WHERE ({OPEN_DISPATCH_SQL}) AND a.leg IN ('entry', 'limit')
-            """
-        ).fetchall()
-    except sqlite3.Error:
-        return None
-    seen: set[str] = set()
-    rows: list[tuple[str, str]] = []
-    same = {"long": 0, "short": 0}
-    symbols: set[str] = set()
-    for row in list(intents) + list(attempts):
-        intent_id = str(row[0])
-        if intent_id in seen:
-            continue
-        seen.add(intent_id)
-        symbol = str(row[1]).upper()
-        side = str(row[2] or "").lower()
-        symbols.add(symbol)
-        if side in same:
-            same[side] += 1
-        rows.append((symbol, side))
-    return {"count": len(seen), "same_side": same, "symbols": symbols, "rows": rows}
-
-
-def _quick_open_risk(conn: sqlite3.Connection) -> Decimal:
-    total = Decimal("0")
-    if _table_exists(conn, "assist_quick_intent_plan") and _table_exists(conn, "assist_quick_intent"):
-        try:
-            rows = conn.execute(
-                f"""
-                SELECT p.planned_risk_u, p.unit_usdt
-                FROM assist_quick_intent i
-                JOIN assist_quick_intent_plan p ON p.intent_id = i.intent_id
-                WHERE i.state IN ({",".join("?" for _ in OPEN_INTENT_STATES)})
-                """,
-                tuple(sorted(OPEN_INTENT_STATES)),
-            ).fetchall()
-            for row in rows:
-                total += Decimal(str(row[0])) * Decimal(str(row[1]))
-        except (sqlite3.Error, InvalidOperation):
-            pass
-    if _table_exists(conn, "assist_quick_trade"):
-        try:
-            for row in conn.execute("SELECT risk_usdt FROM assist_quick_trade WHERE status='open'"):
-                total += Decimal(str(row[0] or 0))
-        except (sqlite3.Error, InvalidOperation):
-            pass
-    return total
-
-
 def _existing_initial_margin(positions: Sequence[Any]) -> Decimal | None:
     total = Decimal("0")
     for pos in positions:
@@ -1366,85 +1339,6 @@ def _existing_initial_margin(positions: Sequence[Any]) -> Decimal | None:
             return None
         total += Decimal(str(margin))
     return total
-
-
-def _read_streak_lock(conn: sqlite3.Connection, now_ms: int) -> tuple[bool, int]:
-    if not _table_exists(conn, "assist_quick_streak_lock"):
-        return False, 0
-    try:
-        row = conn.execute(
-            """
-            SELECT locked, reenable_baseline_ms FROM assist_quick_streak_lock
-            ORDER BY locked DESC LIMIT 1
-            """
-        ).fetchone()
-    except sqlite3.Error:
-        return False, 0
-    if row is None:
-        return False, 0
-    locked = int(row[0] or 0) == 1
-    baseline = int(row[1] or 0)
-    if baseline < 0 or baseline > now_ms:
-        baseline = 0
-    return locked, baseline
-
-
-def _closed_quick_trades(conn: sqlite3.Connection) -> list[tuple[int, Decimal]]:
-    if not _table_exists(conn, "assist_quick_trade"):
-        return []
-    try:
-        rows = conn.execute(
-            """
-            SELECT closed_at_ms, net_r FROM assist_quick_trade
-            WHERE status='closed' AND closed_at_ms IS NOT NULL AND net_r IS NOT NULL
-            """
-        ).fetchall()
-    except sqlite3.Error:
-        return []
-    out: list[tuple[int, Decimal]] = []
-    for row in rows:
-        try:
-            out.append((int(row[0]), Decimal(str(row[1]))))
-        except (TypeError, ValueError, InvalidOperation):
-            continue
-    return out
-
-
-def _day_loss_r(conn: sqlite3.Connection, now_ms: int) -> Decimal | None:
-    trades = _closed_quick_trades(conn)
-    if not trades:
-        return Decimal("0")
-    start = _bangkok_day_start_ms(now_ms, DAY_RESET_DEFAULT)
-    total = Decimal("0")
-    for closed_ms, net_r in trades:
-        if closed_ms >= start:
-            total += net_r
-    return total
-
-
-def _quick_settings_lock(conn: sqlite3.Connection) -> int | None:
-    if not _table_exists(conn, "assist_quick_settings"):
-        return None
-    try:
-        row = conn.execute("SELECT locked_until_ms FROM assist_quick_settings WHERE id=1").fetchone()
-    except sqlite3.Error:
-        return None
-    if row is None or row[0] is None:
-        return None
-    return int(row[0])
-
-
-def _bangkok_day_start_ms(now_ms: int, reset_hhmm: str) -> int:
-    try:
-        hour = int(reset_hhmm[:2])
-        minute = int(reset_hhmm[3:5])
-    except (TypeError, ValueError):
-        hour, minute = 0, 0
-    local = datetime.fromtimestamp(now_ms / 1000, tz=BANGKOK)
-    start = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if local < start:
-        start = start - timedelta(days=1)
-    return int(start.timestamp() * 1000)
 
 
 def path_of(conn: sqlite3.Connection) -> Path:

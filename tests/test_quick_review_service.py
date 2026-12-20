@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from jarvise_assist.futures import FuturesPosition, SymbolFilters
+from jarvise_assist.quick_review_ledger import load_bot_ledger
 from jarvise_assist.quick_review_service import (
     REVIEW_MARGIN_HARD_BLOCK_PCT,
     REVIEW_RISK_CAP_PCT,
@@ -23,6 +24,8 @@ from jarvise_assist.quick_review_service import (
 from jarvise_ingest.db import open_db, schema_version
 
 _SOURCE = Path(__file__).resolve().parents[1] / "src" / "jarvise_assist" / "quick_review_service.py"
+_LEDGER_SOURCE = Path(__file__).resolve().parents[1] / "src" / "jarvise_assist" / "quick_review_ledger.py"
+_PREVIEW_FIELDS = ("entry", "sl", "tp1", "tp2", "size", "leverage", "margin", "margin_mode", "tif")
 # 2025-12-19 12:00:00 UTC / 19:00 Asia/Bangkok
 _NOW = 1_766_145_600_000
 _DAY_START = 1_766_077_200_000
@@ -1216,3 +1219,578 @@ def test_review_symbol_missing_side_or_stop_is_not_pass(tmp_path: Path) -> None:
     assert not (no_stop["decision"] == "pass" and no_stop["preview"] is None)
     assert no_side["decision"] != "pass"
     assert no_stop["decision"] != "pass"
+
+
+def _codes(result: dict[str, Any], *, key: str = "blocks") -> set[str]:
+    rows = result.get(key) or result.get("reasons") or []
+    return {str(row["code"]) for row in rows}
+
+
+def _assert_informational_preview(result: dict[str, Any]) -> None:
+    preview = result.get("preview", result)
+    assert preview is not None
+    for field in _PREVIEW_FIELDS:
+        assert field in preview
+    assert preview["entry"] is not None
+    assert preview["size"] is not None
+    assert preview["can_submit"] is False
+    assert result.get("decision", preview.get("decision")) != "pass"
+
+
+def _user_version(path: Path) -> int:
+    conn = sqlite3.connect(path)
+    try:
+        return int(schema_version(conn))
+    finally:
+        conn.close()
+
+
+def _deny_writes(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    writes: list[int] = []
+
+    def authorizer(action: int, *_args: object) -> int:
+        denied = {
+            sqlite3.SQLITE_INSERT,
+            sqlite3.SQLITE_UPDATE,
+            sqlite3.SQLITE_DELETE,
+            sqlite3.SQLITE_CREATE_TABLE,
+            sqlite3.SQLITE_DROP_TABLE,
+            sqlite3.SQLITE_ALTER_TABLE,
+        }
+        if action in denied:
+            writes.append(action)
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    real_connect = sqlite3.connect
+
+    def wrapped(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        conn = real_connect(*args, **kwargs)
+        conn.set_authorizer(authorizer)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", wrapped)
+    return writes
+
+
+def _insert_open_trade(
+    path: Path,
+    *,
+    trade_id: str,
+    registration_id: str,
+    symbol: str,
+    side: str,
+    risk_usdt: str,
+) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_trade
+            (id, registration_id, symbol, side, risk_usdt, status)
+            VALUES (?, ?, ?, ?, ?, 'open')
+            """,
+            (trade_id, registration_id, symbol, side, float(risk_usdt)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _insert_open_registration(
+    path: Path,
+    *,
+    registration_id: str,
+    symbol: str,
+    side: str,
+    entry: str = "100",
+    stop: str = "99",
+    qty: str = "80",
+) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_registration
+            (id, symbol, side, planned_entry, planned_stop, qty, created_at_ms, expires_at_ms, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open')
+            """,
+            (registration_id, symbol, side, float(entry), float(stop), float(qty), _NOW, _NOW + 60_000),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _insert_funding(
+    path: Path,
+    *,
+    source_id: str,
+    symbol: str,
+    amount: str,
+    event_ts_ms: int,
+    venue: str = "paper",
+    account_fp: str = "fp",
+) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_ledger_entry
+            (venue, account_fp, symbol, resource, source, source_id, entry_kind,
+             amount, state, exchange_event_ts_ms, created_at_ms, updated_at_ms)
+            VALUES (?, ?, ?, 'risk', 'income', ?, 'realised', ?, 'consumed', ?, ?, ?)
+            """,
+            (venue, account_fp, symbol, source_id, amount, event_ts_ms, event_ts_ms, event_ts_ms),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _canonical_day_loss(path: Path) -> Decimal:
+    from jarvise_assist.quick_live.ledger import day_gross_loss_usdt, load_ledger_settings
+
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        settings = load_ledger_settings(conn)
+        loss, incomplete = day_gross_loss_usdt(
+            conn,
+            "paper",
+            "fp",
+            settings,
+            day_start_ms=_DAY_START,
+            day_end_ms=_DAY_END,
+        )
+        assert incomplete is False
+        return loss
+    finally:
+        conn.close()
+
+
+def _fresh_review_db(tmp_path: Path) -> Path:
+    path = tmp_path / "jarvise.db"
+    conn = open_db(path)
+    try:
+        conn.execute(
+            "UPDATE assist_quick_settings SET risk_pct=0.5, cap_pct=5.0 WHERE id=1",
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO assist_quick_config (key, value, updated_at_ms) VALUES ('quick_max_leverage', '5', ?)",
+            (_NOW,),
+        )
+        _seed_candles(conn, "BTCUSDT")
+        _seed_analysis(conn, "BTCUSDT", "long")
+        conn.commit()
+    finally:
+        conn.close()
+    return path
+
+
+def test_explore_ro_open_failure_never_calls_writable_open_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT OR REPLACE INTO assist_quick_config (key, value, updated_at_ms) VALUES ('quick_exec_universe', 'any', ?)",
+        (_NOW,),
+    )
+    groups = "crypto=ADAUSDT,AVAXUSDT,BNBUSDT,BTCUSDT,DOGEUSDT,ETHUSDT,LINKUSDT,SOLUSDT,XRPUSDT;gold=PAXGUSDT"
+    conn.execute(
+        "INSERT OR REPLACE INTO assist_quick_inert_setting (key, value, source, updated_at_ms) VALUES (?, ?, 'test', ?)",
+        ("quick_corr_groups", groups, _NOW),
+    )
+    conn.execute(
+        "INSERT INTO assist_explore_symbols (symbol, added_at_ms) VALUES ('AVAXUSDT', ?)",
+        (_NOW,),
+    )
+    conn.commit()
+    conn.close()
+    _seed_explore_candles(path, "AVAXUSDT")
+    explore = path.parent / "assist-explore.db"
+    before = _user_version(explore)
+    writes = _deny_writes(monkeypatch)
+    open_db_calls: list[object] = []
+
+    def boom_open_db(*args: object, **kwargs: object) -> sqlite3.Connection:
+        open_db_calls.append((args, kwargs))
+        raise AssertionError("writable open_db")
+
+    monkeypatch.setattr("jarvise_assist.quick_regime.open_db", boom_open_db)
+    real_open_ro = __import__("jarvise_assist.quick_review_service", fromlist=["_open_ro"])._open_ro
+
+    def fail_explore(target: Path) -> sqlite3.Connection | None:
+        if Path(target).name == "assist-explore.db":
+            return None
+        return real_open_ro(target)
+
+    monkeypatch.setattr("jarvise_assist.quick_review_service._open_ro", fail_explore)
+    result = review_symbol(
+        path,
+        "AVAXUSDT",
+        side="long",
+        entry=Decimal("100"),
+        stop=Decimal("99"),
+        reader=FakeReader(),
+        now_ms=_NOW,
+        leverage=5,
+    )
+    assert open_db_calls == []
+    assert writes == []
+    assert _user_version(explore) == before
+    assert result["decision"] == "unavailable"
+    assert result["preview"] is None or result["preview"]["can_submit"] is False
+    assert result["decision"] != "pass"
+
+
+def test_open_manual_quick_trade_counts_toward_portfolio_cap(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _insert_open_trade(
+        path,
+        trade_id="t-manual",
+        registration_id="r-manual",
+        symbol="ETHUSDT",
+        side="long",
+        risk_usdt="170",
+    )
+    result = _preview(path, reader=FakeReader(wallet=Decimal("10000"), available=Decimal("10000")))
+    assert result["can_submit"] is False
+    assert "portfolio_cap" in _codes(result)
+    assert "open_positions" not in _codes(result)
+
+
+def test_open_manual_quick_trade_counts_toward_same_side_warn(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT OR REPLACE INTO assist_quick_config (key, value, updated_at_ms) VALUES ('quick_combined_risk_warn_pct', '1.0', ?)",
+        (_NOW,),
+    )
+    conn.commit()
+    conn.close()
+    _insert_open_trade(
+        path,
+        trade_id="t-side",
+        registration_id="r-side",
+        symbol="ETHUSDT",
+        side="long",
+        risk_usdt="80",
+    )
+    result = _preview(path)
+    assert "combined_warn" in _codes(result, key="warnings")
+
+
+def test_linked_trade_and_registration_are_counted_once(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _insert_open_registration(
+        path,
+        registration_id="r-link",
+        symbol="ETHUSDT",
+        side="long",
+        entry="100",
+        stop="99",
+        qty="80",
+    )
+    _insert_open_trade(
+        path,
+        trade_id="t-link",
+        registration_id="r-link",
+        symbol="ETHUSDT",
+        side="long",
+        risk_usdt="80",
+    )
+    result = _preview(path, reader=FakeReader(wallet=Decimal("10000"), available=Decimal("10000")))
+    assert "portfolio_cap" not in _codes(result)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        ledger = load_bot_ledger(conn, now_ms=_NOW)
+    finally:
+        conn.close()
+    assert ledger.ok is True
+    assert ledger.open_risk == Decimal("80")
+
+
+@pytest.mark.parametrize("execute", ["off", "testnet", "live"])
+def test_default_mainnet_reader_mismatches_paper_or_demo_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execute: str
+) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    venue = {"off": "paper", "testnet": "demo", "live": "live"}[execute]
+    conn = sqlite3.connect(path)
+    conn.execute("DELETE FROM assist_quick_account")
+    conn.execute("DELETE FROM assist_quick_day_record")
+    _seed_account(conn, venue=venue)
+    _seed_day_record(conn, venue=venue)
+    conn.commit()
+    conn.close()
+    monkeypatch.setenv("JARVISE_ASSIST_EXECUTE", execute)
+    monkeypatch.setattr("jarvise_assist.quick_review_service._default_reader", lambda: FakeReader())
+    result = preview_order(
+        path,
+        "BTCUSDT",
+        "long",
+        entry=Decimal("100"),
+        stop=Decimal("99"),
+        leverage=5,
+        now_ms=_NOW,
+    )
+    if execute == "live":
+        assert "venue_mismatch" not in _codes(result)
+    else:
+        assert result["can_submit"] is False
+        assert result["decision"] != "pass"
+        assert "venue_mismatch" in _codes(result)
+        _assert_informational_preview(result)
+
+
+def test_injected_reader_venue_mismatch_fails_closed(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    reader = FakeReader()
+    reader.venue = "live"  # type: ignore[attr-defined]
+    result = _preview(path, reader=reader)
+    assert result["can_submit"] is False
+    assert result["decision"] != "pass"
+    assert "venue_mismatch" in _codes(result)
+    _assert_informational_preview(result)
+
+
+def test_unconfirmed_and_rotating_account_fail_closed(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE assist_quick_account SET confirmed_by_owner=0 WHERE venue='paper'")
+    conn.commit()
+    conn.close()
+    unconfirmed = review_symbol(
+        path,
+        "BTCUSDT",
+        side="long",
+        entry=Decimal("100"),
+        stop=Decimal("99"),
+        reader=FakeReader(),
+        now_ms=_NOW,
+        leverage=5,
+    )
+    assert unconfirmed["decision"] != "pass"
+    assert unconfirmed["preview"] is not None
+    assert unconfirmed["preview"]["can_submit"] is False
+    assert "account_missing" in {row["code"] for row in unconfirmed["reasons"]}
+    _assert_informational_preview(unconfirmed)
+
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "UPDATE assist_quick_account SET confirmed_by_owner=1, rotation_pending=1 WHERE venue='paper'"
+    )
+    conn.commit()
+    conn.close()
+    rotating = review_symbol(
+        path,
+        "BTCUSDT",
+        side="long",
+        entry=Decimal("100"),
+        stop=Decimal("99"),
+        reader=FakeReader(),
+        now_ms=_NOW,
+        leverage=5,
+    )
+    assert rotating["decision"] != "pass"
+    assert rotating["preview"] is not None
+    assert rotating["preview"]["can_submit"] is False
+    _assert_informational_preview(rotating)
+
+
+def test_missing_account_or_day_keeps_informational_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _fresh_review_db(tmp_path)
+    _raise_live_caps(path)
+    before = _user_version(path)
+    missing_account = review_symbol(
+        path,
+        "BTCUSDT",
+        side="long",
+        entry=Decimal("100"),
+        stop=Decimal("99"),
+        reader=FakeReader(),
+        now_ms=_NOW,
+        leverage=5,
+    )
+    assert _user_version(path) == before
+    assert missing_account["decision"] != "pass"
+    assert missing_account["preview"] is not None
+    assert "account_missing" in {row["code"] for row in missing_account["reasons"]}
+    _assert_informational_preview(missing_account)
+
+    conn = sqlite3.connect(path)
+    _seed_account(conn)
+    conn.commit()
+    conn.close()
+    writes = _deny_writes(monkeypatch)
+    missing_day = review_symbol(
+        path,
+        "BTCUSDT",
+        side="long",
+        entry=Decimal("100"),
+        stop=Decimal("99"),
+        reader=FakeReader(),
+        now_ms=_NOW,
+        leverage=5,
+    )
+    assert writes == []
+    assert missing_day["decision"] != "pass"
+    assert missing_day["preview"] is not None
+    assert "day_record_missing" in {row["code"] for row in missing_day["reasons"]}
+    _assert_informational_preview(missing_day)
+    conn = sqlite3.connect(path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM assist_quick_day_record").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM assist_quick_account").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_counter_and_unknown_risk_never_exceed_aligned_stored_risk(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0", risk="0.10")
+    _raise_live_caps(path)
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE assist_quick_settings SET risk_pct=0.10 WHERE id=1")
+    conn.execute(
+        "INSERT OR REPLACE INTO assist_quick_config (key, value, updated_at_ms) VALUES ('quick_counter_risk_pct', '0.25', ?)",
+        (_NOW,),
+    )
+    conn.commit()
+    conn.close()
+    aligned = _preview(path, side="long")
+    conn = sqlite3.connect(path)
+    _seed_analysis(conn, "BTCUSDT", "short")
+    conn.commit()
+    conn.close()
+    counter = _preview(path, side="long")
+    conn = sqlite3.connect(path)
+    conn.execute("DELETE FROM analysis_output WHERE symbol='BTCUSDT'")
+    conn.commit()
+    conn.close()
+    unknown = _preview(path, side="long")
+    aligned_risk = Decimal(str(aligned["risk_pct"]))
+    assert aligned_risk == Decimal("0.10")
+    assert Decimal(str(counter["risk_pct"])) <= aligned_risk
+    assert Decimal(str(unknown["risk_pct"])) <= aligned_risk
+    assert Decimal(str(counter["risk_pct"])) == Decimal("0.10")
+    assert Decimal(str(unknown["risk_pct"])) == Decimal("0.10")
+
+
+def test_leverage_zero_never_emits_nonsense_margin(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    result = _preview(path, leverage=0)
+    assert result["can_submit"] is False
+    assert "leverage_cap" in _codes(result)
+    assert result["leverage"] in {None, 0} or result.get("size") is None
+    if result["leverage"] == 0:
+        raise AssertionError("preview must not return leverage 0")
+    if result["size"] is not None:
+        assert result["leverage"] is None or int(result["leverage"]) > 0
+
+
+def test_funding_before_first_bot_plan_is_not_day_loss(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    closed_at = _NOW - 1_000
+    created = closed_at - 1_000
+    _insert_closed_bot_loss(path, "fund-before", closed_at_ms=closed_at, net_usdt="-1", trade_base=50)
+    _insert_funding(path, source_id="f-before", symbol="ETHUSDT", amount="-40", event_ts_ms=created - 1)
+    canonical = _canonical_day_loss(path)
+    result = _preview(path)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        ledger = load_bot_ledger(conn, now_ms=_NOW)
+    finally:
+        conn.close()
+    assert canonical == Decimal("1")
+    assert ledger.day_loss_usdt == canonical
+    assert "day_cap" not in _codes(result)
+
+
+def test_unrelated_symbol_funding_is_not_day_loss(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _insert_closed_bot_loss(path, "fund-other", closed_at_ms=_NOW - 1_000, net_usdt="-1", trade_base=60)
+    _insert_funding(path, source_id="f-btc", symbol="BTCUSDT", amount="-40", event_ts_ms=_NOW - 800)
+    canonical = _canonical_day_loss(path)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        ledger = load_bot_ledger(conn, now_ms=_NOW)
+    finally:
+        conn.close()
+    assert canonical == Decimal("1")
+    assert ledger.day_loss_usdt == canonical
+
+
+def test_funding_outside_open_window_is_not_day_loss(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    closed_at = _NOW - 1_000
+    _insert_closed_bot_loss(path, "fund-out", closed_at_ms=closed_at, net_usdt="-1", trade_base=70)
+    _insert_funding(path, source_id="f-after", symbol="ETHUSDT", amount="-40", event_ts_ms=closed_at + 10)
+    canonical = _canonical_day_loss(path)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        ledger = load_bot_ledger(conn, now_ms=_NOW)
+    finally:
+        conn.close()
+    assert canonical == Decimal("1")
+    assert ledger.day_loss_usdt == canonical
+
+
+def test_two_successive_intents_attribute_funding_once(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    first_close = _NOW - 4_000
+    second_close = _NOW - 1_000
+    _insert_closed_bot_loss(path, "fund-a", closed_at_ms=first_close, net_usdt="-1", trade_base=80)
+    _insert_closed_bot_loss(path, "fund-b", closed_at_ms=second_close, net_usdt="-1", trade_base=90)
+    during_first = first_close - 200
+    during_second = second_close - 200
+    _insert_funding(path, source_id="f-a", symbol="ETHUSDT", amount="-5", event_ts_ms=during_first)
+    _insert_funding(path, source_id="f-b", symbol="ETHUSDT", amount="-7", event_ts_ms=during_second)
+    canonical = _canonical_day_loss(path)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        ledger = load_bot_ledger(conn, now_ms=_NOW)
+    finally:
+        conn.close()
+    assert canonical == Decimal("14")
+    assert ledger.day_loss_usdt == canonical
+    closed = dict(ledger.closed)
+    assert closed[first_close] == Decimal("-6")
+    assert closed[second_close] == Decimal("-8")
+
+
+def test_dead_review_helpers_are_removed() -> None:
+    text = _SOURCE.read_text(encoding="utf-8")
+    for name in (
+        "def _bot_quick_book",
+        "def _quick_open_risk",
+        "def _read_streak_lock",
+        "def _closed_quick_trades",
+        "def _day_loss_r",
+        "def _quick_settings_lock",
+        "def _bangkok_day_start_ms",
+    ):
+        assert name not in text
+    ledger = _LEDGER_SOURCE.read_text(encoding="utf-8")
+    assert "jarvise_assist.quick_live" not in ledger
+    assert "open_db(" not in ledger

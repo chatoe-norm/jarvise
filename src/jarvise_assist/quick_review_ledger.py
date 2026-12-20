@@ -6,6 +6,7 @@ SELECT only. This module does not import ``quick_live``, does not call
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from dataclasses import dataclass
@@ -28,8 +29,13 @@ _REQUIRED = (
     "assist_quick_streak_lock",
     "assist_quick_ledger_entry",
     "assist_quick_registration",
+    "assist_quick_trade",
+    "assist_quick_event",
 )
 _DAY_RESET_DEFAULT = "00:00"
+_FUNDING_DEFAULT = "open_window"
+_QTY_EPS_DEFAULT = Decimal("0")
+_CONTINUE_REASONS = frozenset({"account_missing", "day_record_missing", "venue_mismatch"})
 
 
 @dataclass(frozen=True)
@@ -53,6 +59,13 @@ class BotLedger:
     day_unit: Decimal = Decimal("0")
 
 
+@dataclass(frozen=True)
+class _Settle:
+    through_trade_id: int
+    boundary_ts_ms: int
+    known_trade_ids: frozenset[int]
+
+
 def selected_venue() -> str:
     raw = (os.environ.get("JARVISE_ASSIST_EXECUTE") or "off").strip().lower()
     if raw == "testnet":
@@ -62,46 +75,86 @@ def selected_venue() -> str:
     return "paper"
 
 
-def load_bot_ledger(conn: sqlite3.Connection, *, now_ms: int) -> BotLedger:
+def ledger_continues(reason: str) -> bool:
+    return reason in _CONTINUE_REASONS
+
+
+def load_bot_ledger(
+    conn: sqlite3.Connection,
+    *,
+    now_ms: int,
+    venue: str | None = None,
+) -> BotLedger:
     """Committed Bot book, closes, day loss, and lock for the selected account."""
     missing = [name for name in _REQUIRED if not _table_exists(conn, name)]
     if missing:
         return BotLedger(False, "tables_missing")
-    venue = selected_venue()
+    mapped = selected_venue()
+    chosen = mapped if venue is None else str(venue).strip().lower()
+    if chosen != mapped or chosen not in {"paper", "demo", "live"}:
+        return BotLedger(False, "venue_mismatch", venue=mapped)
     try:
         account = conn.execute(
-            "SELECT account_fp FROM assist_quick_account WHERE venue=?",
-            (venue,),
+            """
+            SELECT account_fp, confirmed_by_owner, rotation_pending
+            FROM assist_quick_account WHERE venue=?
+            """,
+            (chosen,),
         ).fetchone()
     except sqlite3.Error:
         return BotLedger(False, "account_read")
-    if account is None or not str(account[0] or "").strip():
-        return BotLedger(False, "account_missing", venue=venue)
+    if (
+        account is None
+        or not str(account[0] or "").strip()
+        or int(account[1] or 0) != 1
+        or int(account[2] or 0) == 1
+    ):
+        open_risk, same_risk = _manual_open_risk(conn, set())
+        return BotLedger(
+            False,
+            "account_missing",
+            venue=chosen,
+            open_risk=open_risk,
+            same_side_risk=tuple(same_risk.items()),
+        )
     account_fp = str(account[0])
     try:
-        book = _book(conn, venue, account_fp)
-        lock_on, baseline, day = _lock_and_day(conn, venue, account_fp, now_ms)
+        book = _book(conn, chosen, account_fp)
+        held = book["rows"]
+        if not isinstance(held, list):
+            raise TypeError("book")
+        held_symbols = {symbol for symbol, _side in held}
+        open_risk, same_risk = _open_risk(conn, chosen, account_fp, held_symbols)
+        lock_on, baseline, day = _lock_and_day(conn, chosen, account_fp, now_ms)
         if day is None:
-            return BotLedger(False, "day_record", venue=venue, account_fp=account_fp)
+            return BotLedger(
+                False,
+                "day_record_missing",
+                venue=chosen,
+                account_fp=account_fp,
+                count=int(book["count"]) if isinstance(book["count"], int) else 0,
+                rows=tuple(book["rows"]) if isinstance(book["rows"], list) else (),
+                same_side=tuple(book["same_side"].items()) if isinstance(book["same_side"], dict) else (),
+                same_side_risk=tuple(same_risk.items()),
+                open_risk=open_risk,
+                lock_on=lock_on,
+                baseline_ms=baseline,
+            )
         closed, day_loss = _outcomes(
             conn,
-            venue,
+            chosen,
             account_fp,
             now_ms,
             day_start_ms=day[1],
             day_end_ms=day[4],
         )
-        held = book["rows"]
-        if not isinstance(held, list):
-            raise TypeError("book")
-        open_risk, same_risk = _open_risk(conn, venue, account_fp, {symbol for symbol, _side in held})
     except (sqlite3.Error, InvalidOperation, ValueError, TypeError):
-        return BotLedger(False, "ledger_unreadable", venue=venue, account_fp=account_fp)
+        return BotLedger(False, "ledger_unreadable", venue=chosen, account_fp=account_fp)
     day_id, day_start, equity, unit, _day_end = day
     return BotLedger(
         True,
         "",
-        venue=venue,
+        venue=chosen,
         account_fp=account_fp,
         count=int(book["count"]) if isinstance(book["count"], int) else 0,
         rows=tuple(book["rows"]) if isinstance(book["rows"], list) else (),
@@ -217,6 +270,213 @@ def _window(now_ms: int, reset_hhmm: str) -> tuple[str, int, int]:
     return day_id, int(start.timestamp() * 1000), int(end.timestamp() * 1000)
 
 
+def _plan_rows(conn: sqlite3.Connection, venue: str, account_fp: str) -> list[sqlite3.Row]:
+    return list(
+        conn.execute(
+            """
+            SELECT intent_id, symbol, side, planned_qty, planned_risk_u, planned_margin,
+                   planned_algo_slots, unit_usdt, generation_start_trade_id, created_at_ms
+            FROM assist_quick_intent_plan
+            WHERE venue=? AND account_fp=?
+            ORDER BY created_at_ms, intent_id
+            """,
+            (venue, account_fp),
+        ).fetchall()
+    )
+
+
+def _fills(conn: sqlite3.Connection, venue: str, account_fp: str) -> list[sqlite3.Row]:
+    return list(
+        conn.execute(
+            """
+            SELECT intent_id, leg, realized_pnl, commission, commission_asset, event_ts_ms,
+                   symbol, qty_signed, trade_id
+            FROM assist_quick_fill
+            WHERE venue=? AND account_fp=?
+            ORDER BY event_ts_ms, trade_id
+            """,
+            (venue, account_fp),
+        ).fetchall()
+    )
+
+
+def _funding_settings(conn: sqlite3.Connection) -> tuple[str, Decimal]:
+    raw_mode = _inert_text(conn, "quick_ledger_funding_attribution")
+    mode = _FUNDING_DEFAULT if raw_mode is None else raw_mode.strip()
+    if mode not in {"open_window", "symbol_all"}:
+        raise ValueError("funding_attribution")
+    raw_eps = _inert_text(conn, "quick_ledger_qty_epsilon")
+    eps = _QTY_EPS_DEFAULT if raw_eps is None else Decimal(raw_eps)
+    if not eps.is_finite() or eps < 0:
+        raise ValueError("qty_epsilon")
+    return mode, eps
+
+
+def _event_detail(raw: object) -> dict[str, object]:
+    if raw is None:
+        return {}
+    try:
+        detail = json.loads(str(raw))
+    except json.JSONDecodeError:
+        return {}
+    if type(detail) is not dict:
+        return {}
+    return detail
+
+
+def _known_trade_ids(raw: object) -> frozenset[int] | None:
+    if type(raw) is not list:
+        return None
+    found: list[int] = []
+    for item in raw:
+        if type(item) is not int:
+            return None
+        found.append(item)
+    return frozenset(found)
+
+
+def _parse_settle(event: sqlite3.Row) -> _Settle | None:
+    detail = _event_detail(event["detail_json"])
+    through = detail.get("through_trade_id")
+    boundary = detail.get("boundary_ts_ms")
+    if type(through) is not int or type(boundary) is not int:
+        return None
+    known = _known_trade_ids(detail.get("known_trade_ids"))
+    if known is None:
+        known = frozenset()
+    return _Settle(through, boundary, known)
+
+
+def _funding_settles(
+    conn: sqlite3.Connection,
+    venue: str,
+    plan_ids: set[str],
+) -> dict[str, tuple[_Settle, ...]]:
+    events = conn.execute(
+        """
+        SELECT id, intent_id, attempt_id, symbol, kind, detail_json
+        FROM assist_quick_event
+        WHERE kind='external_settle' AND (venue=? OR venue IS NULL)
+        ORDER BY id
+        """,
+        (venue,),
+    ).fetchall()
+    rows: dict[str, list[_Settle]] = {}
+    for event in events:
+        if event["intent_id"] is None or str(event["intent_id"]) not in plan_ids:
+            continue
+        parsed = _parse_settle(event)
+        if parsed is not None:
+            rows.setdefault(str(event["intent_id"]), []).append(parsed)
+    return {key: tuple(value) for key, value in rows.items()}
+
+
+def _latest_settle(items: tuple[_Settle, ...]) -> _Settle | None:
+    chosen: _Settle | None = None
+    for item in items:
+        if chosen is None or item.through_trade_id >= chosen.through_trade_id:
+            chosen = item
+    return chosen
+
+
+def _leg_sums(fills: list[sqlite3.Row], *, ts: int | None = None) -> tuple[Decimal, Decimal]:
+    entry = Decimal("0")
+    exit_qty = Decimal("0")
+    for fill in fills:
+        if fill["leg"] is None:
+            continue
+        when = int(fill["event_ts_ms"])
+        leg = str(fill["leg"])
+        if ts is not None and (when > ts or (when == ts and leg in _REDUCING_LEGS)):
+            continue
+        qty = abs(Decimal(str(fill["qty_signed"])))
+        if leg in _ENTRY_LEGS:
+            entry += qty
+        elif leg in _REDUCING_LEGS:
+            exit_qty += qty
+    return entry, exit_qty
+
+
+def _open_at(
+    fills: list[sqlite3.Row],
+    ts: int,
+    eps: Decimal,
+    settles: tuple[_Settle, ...] = (),
+) -> bool:
+    latest = _latest_settle(settles)
+    if latest is not None and ts > latest.boundary_ts_ms:
+        return False
+    if latest is not None and ts == latest.boundary_ts_ms:
+        on_exit = any(
+            fill["leg"] is not None and int(fill["event_ts_ms"]) == ts and str(fill["leg"]) in _REDUCING_LEGS
+            for fill in fills
+        )
+        if not on_exit:
+            return False
+    entry, exit_qty = _leg_sums(fills, ts=ts)
+    return entry - exit_qty > eps
+
+
+def _funding_attributions(
+    conn: sqlite3.Connection,
+    venue: str,
+    account_fp: str,
+    plans: list[sqlite3.Row],
+    fills: list[sqlite3.Row],
+    settles: dict[str, tuple[_Settle, ...]],
+    *,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+) -> tuple[tuple[str, Decimal, int], ...]:
+    mode, eps = _funding_settings(conn)
+    by_intent: dict[str, list[sqlite3.Row]] = {}
+    for fill in fills:
+        if fill["intent_id"] is None:
+            continue
+        by_intent.setdefault(str(fill["intent_id"]), []).append(fill)
+    rows = conn.execute(
+        """
+        SELECT symbol, amount, exchange_event_ts_ms
+        FROM assist_quick_ledger_entry
+        WHERE venue=? AND account_fp=? AND resource='risk'
+          AND source='income' AND entry_kind='realised'
+        """,
+        (venue, account_fp),
+    ).fetchall()
+    found: list[tuple[str, Decimal, int]] = []
+    for row in rows:
+        amount = Decimal(str(row["amount"]))
+        if not amount.is_finite():
+            raise ValueError("funding")
+        symbol = str(row["symbol"])
+        when = int(row["exchange_event_ts_ms"])
+        if start_ms is not None and when < start_ms:
+            continue
+        if end_ms is not None and when >= end_ms:
+            continue
+        owned = [plan for plan in plans if str(plan["symbol"]) == symbol]
+        if not owned:
+            continue
+        earliest = min(int(plan["created_at_ms"]) for plan in owned)
+        if when < earliest:
+            continue
+        if mode == "symbol_all":
+            host = min(owned, key=lambda plan: (int(plan["created_at_ms"]), str(plan["intent_id"])))
+            found.append((str(host["intent_id"]), amount, when))
+            continue
+        for plan in owned:
+            intent_id = str(plan["intent_id"])
+            if _open_at(
+                by_intent.get(intent_id, []),
+                when,
+                eps,
+                settles.get(intent_id, ()),
+            ):
+                found.append((intent_id, amount, when))
+                break
+    return tuple(found)
+
+
 def _outcomes(
     conn: sqlite3.Connection,
     venue: str,
@@ -233,39 +493,19 @@ def _outcomes(
         """,
         (venue, account_fp),
     ).fetchall()
-    plans = {
-        str(row[0]): row
-        for row in conn.execute(
-            """
-            SELECT intent_id, planned_risk_u, unit_usdt, symbol, created_at_ms
-            FROM assist_quick_intent_plan
-            WHERE venue=? AND account_fp=?
-            """,
-            (venue, account_fp),
-        ).fetchall()
-    }
-    fills = conn.execute(
-        """
-        SELECT intent_id, leg, realized_pnl, commission, commission_asset, event_ts_ms, symbol
-        FROM assist_quick_fill
-        WHERE venue=? AND account_fp=?
-        """,
-        (venue, account_fp),
-    ).fetchall()
+    plans = _plan_rows(conn, venue, account_fp)
+    plan_by_id = {str(row["intent_id"]): row for row in plans}
+    fills = _fills(conn, venue, account_fp)
     by_intent: dict[str, list[sqlite3.Row]] = {}
     for fill in fills:
         if fill["intent_id"] is None:
             continue
         by_intent.setdefault(str(fill["intent_id"]), []).append(fill)
-    funding = conn.execute(
-        """
-        SELECT symbol, amount, exchange_event_ts_ms
-        FROM assist_quick_ledger_entry
-        WHERE venue=? AND account_fp=? AND resource='risk'
-          AND source='income' AND entry_kind='realised'
-        """,
-        (venue, account_fp),
-    ).fetchall()
+    settles = _funding_settles(conn, venue, {str(plan["intent_id"]) for plan in plans})
+    funding = _funding_attributions(conn, venue, account_fp, plans, fills, settles)
+    by_funding: dict[str, list[tuple[Decimal, int]]] = {}
+    for intent_id, amount, when in funding:
+        by_funding.setdefault(intent_id, []).append((amount, when))
     closed: list[tuple[int, Decimal]] = []
     day_loss = Decimal("0")
     for fill in fills:
@@ -276,26 +516,30 @@ def _outcomes(
             piece = _fill_net(fill)
             if piece < 0:
                 day_loss += -piece
-    for row in funding:
-        amount = Decimal(str(row["amount"]))
-        if not amount.is_finite():
-            raise ValueError("funding")
-        when = int(row["exchange_event_ts_ms"])
-        if amount < 0 and day_start_ms <= when < day_end_ms:
+    day_funding = _funding_attributions(
+        conn,
+        venue,
+        account_fp,
+        plans,
+        fills,
+        settles,
+        start_ms=day_start_ms,
+        end_ms=day_end_ms,
+    )
+    for _intent_id, amount, _when in day_funding:
+        if amount < 0:
             day_loss += -amount
     for row in intents:
         intent_id = str(row[0])
-        plan = plans.get(intent_id)
+        plan = plan_by_id.get(intent_id)
         if plan is None:
             raise ValueError("closed_plan")
-        planned = Decimal(str(plan[1])) * Decimal(str(plan[2]))
+        planned = Decimal(str(plan["planned_risk_u"])) * Decimal(str(plan["unit_usdt"]))
         if not planned.is_finite() or planned <= 0:
             raise ValueError("closed_plan")
         net = Decimal("0")
         exits: list[int] = []
-        entries: list[int] = []
         saw_entry = False
-        symbol = str(plan[3]).upper()
         for fill in by_intent.get(intent_id, []):
             if fill["leg"] is None:
                 continue
@@ -305,24 +549,17 @@ def _outcomes(
             when = int(fill["event_ts_ms"])
             if leg in _ENTRY_LEGS:
                 saw_entry = True
-                entries.append(when)
             if leg in _REDUCING_LEGS:
                 exits.append(when)
+        for amount, when in by_funding.get(intent_id, []):
+            if when > now_ms:
+                continue
+            net += amount
         if saw_entry and not exits:
             raise ValueError("fill_evidence_missing")
         if not exits:
             continue
         closed_ms = max(exits)
-        opened_ms = min(entries) if entries else closed_ms
-        for fund in funding:
-            if str(fund["symbol"]).upper() != symbol:
-                continue
-            when = int(fund["exchange_event_ts_ms"])
-            if opened_ms <= when <= closed_ms:
-                amount = Decimal(str(fund["amount"]))
-                if not amount.is_finite():
-                    raise ValueError("funding")
-                net += amount
         if closed_ms > now_ms:
             continue
         closed.append((closed_ms, net / planned))
@@ -356,16 +593,6 @@ def _lock_and_day(
         """,
         (venue, account_fp, day_id),
     ).fetchone()
-    if row is None:
-        return False, 0, None
-    stored_start = int(row["day_start_ms"])
-    stored_end = int(row["day_end_ms"])
-    if stored_start != start_ms or stored_end != end_ms or not (stored_start <= now_ms < stored_end):
-        return False, 0, None
-    equity = Decimal(str(row["day_start_equity"]))
-    unit = Decimal(str(row["u"]))
-    if not equity.is_finite() or not unit.is_finite():
-        raise ValueError("day_record")
     lock = conn.execute(
         """
         SELECT locked, locked_day_id, reenable_baseline_ms
@@ -381,7 +608,24 @@ def _lock_and_day(
         if baseline < 0 or baseline > now_ms:
             raise ValueError("baseline")
         lock_on = int(lock["locked"] or 0) == 1 and str(lock["locked_day_id"] or "") == day_id
+    if row is None:
+        return lock_on, baseline, None
+    stored_start = int(row["day_start_ms"])
+    stored_end = int(row["day_end_ms"])
+    if stored_start != start_ms or stored_end != end_ms or not (stored_start <= now_ms < stored_end):
+        return lock_on, baseline, None
+    equity = Decimal(str(row["day_start_equity"]))
+    unit = Decimal(str(row["u"]))
+    if not equity.is_finite() or not unit.is_finite():
+        raise ValueError("day_record")
     return lock_on, baseline, (day_id, stored_start, equity, unit, stored_end)
+
+
+def _manual_open_risk(
+    conn: sqlite3.Connection,
+    held_symbols: set[str],
+) -> tuple[Decimal, dict[str, Decimal]]:
+    return _add_manual_risk(conn, Decimal("0"), {"long": Decimal("0"), "short": Decimal("0")}, held_symbols)
 
 
 def _open_risk(
@@ -401,7 +645,7 @@ def _open_risk(
         """,
         (venue, account_fp, *tuple(sorted(OPEN_INTENT_STATES))),
     ).fetchall()
-    seen: set[str] = set()
+    seen: set[str] = set(held_symbols)
     for row in rows:
         risk = Decimal(str(row[0])) * Decimal(str(row[1]))
         if not risk.is_finite() or risk < 0:
@@ -423,22 +667,57 @@ def _open_risk(
     ).fetchall()
     if missing_plan:
         raise ValueError("open_plan")
+    return _add_manual_risk(conn, total, same, seen)
+
+
+def _add_manual_risk(
+    conn: sqlite3.Connection,
+    total: Decimal,
+    same: dict[str, Decimal],
+    seen: set[str],
+) -> tuple[Decimal, dict[str, Decimal]]:
+    linked: set[str] = set()
+    trades = conn.execute(
+        """
+        SELECT registration_id, symbol, side, risk_usdt
+        FROM assist_quick_trade
+        WHERE status='open'
+        """
+    ).fetchall()
+    for row in trades:
+        registration_id = str(row[0] or "")
+        if registration_id:
+            linked.add(registration_id)
+        symbol = str(row[1]).upper()
+        if symbol in seen:
+            continue
+        risk = Decimal(str(row[3] or 0))
+        if not risk.is_finite() or risk < 0:
+            raise ValueError("trade_risk")
+        total += risk
+        side = str(row[2] or "").lower()
+        if side in same:
+            same[side] += risk
+        seen.add(symbol)
     regs = conn.execute(
         """
-        SELECT symbol, planned_entry, planned_stop, qty, side
+        SELECT id, symbol, planned_entry, planned_stop, qty, side
         FROM assist_quick_registration
         WHERE status='open'
         """
     ).fetchall()
     for row in regs:
-        symbol = str(row[0]).upper()
-        if symbol in held_symbols or symbol in seen:
+        if str(row[0]) in linked:
             continue
-        risk = abs(Decimal(str(row[1])) - Decimal(str(row[2]))) * Decimal(str(row[3]))
+        symbol = str(row[1]).upper()
+        if symbol in seen:
+            continue
+        risk = abs(Decimal(str(row[2])) - Decimal(str(row[3]))) * Decimal(str(row[4]))
         if not risk.is_finite() or risk < 0:
             raise ValueError("registration_risk")
         total += risk
-        side = str(row[4] or "").lower()
+        side = str(row[5] or "").lower()
         if side in same:
             same[side] += risk
+        seen.add(symbol)
     return total, same
