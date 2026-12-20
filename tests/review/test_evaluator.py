@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import json
+import math
 from decimal import Decimal
 from pathlib import Path
 
@@ -10,6 +12,7 @@ import pytest
 from tests.review.support import reviewer_settings
 
 from jarvise_assist.sizing import round_to_tick
+from jarvise_review.bundle import build_review_bundle
 from jarvise_review.evaluator import (
     REASON_FLAT,
     REASON_LIQ_BUFFER,
@@ -33,11 +36,12 @@ from jarvise_review.evaluator import (
     evaluate,
 )
 from jarvise_review.evaluator_params import evaluator_thresholds
-from jarvise_review.structure_gate import H1_MS, H4_MS, reachable_r_from_limit, swings
+from jarvise_review.structure_gate import H1_MS, H4_MS, reachable_r_from_limit, swings, wilder_atr
 from jarvise_trader.settings import load_trader_settings
 
 ROOT = Path(__file__).resolve().parents[2]
 EVALUATOR = ROOT / "src" / "jarvise_review" / "evaluator.py"
+GOLDEN_FIXTURE = ROOT / "tests" / "review" / "fixtures" / "evaluator_btcusdt_20261220.json"
 NOW_MS = 1_798_000_000_000
 OPTION_B = {"sl", "tp1", "tp2", "size", "leverage", "margin", "margin_mode", "tif"}
 
@@ -431,3 +435,93 @@ def test_evaluator_thresholds_reads_new_pullback_defaults() -> None:
     assert loaded.range_pos_decimals == 6
     assert load_trader_settings(quiet=True)["REVIEWER_MAX_PULLBACK_ATR4H_MAIN"] == 2.0
     assert REASON_MARK_CHASE == "mark_chase"
+
+
+def test_golden_btcusdt_20261220_no_trade() -> None:
+    fixture = json.loads(GOLDEN_FIXTURE.read_text(encoding="utf-8"))
+    symbol_4h = fixture["klines"]["symbol_4h"]
+    symbol_1h = fixture["klines"]["symbol_1h"]
+    assert len(symbol_4h) == 300
+    assert len(symbol_1h) == 200
+    assert fixture["as_of_ms"] == 1797779555203
+    assert fixture["source_id"] == "aei_20911b529d7b45a3"
+    assert fixture["db_sha256"] == ("2abfcb5fbefd13621d75765e2bf8e2e49ab027c3119d66d738b0405b6c67f4f7")
+
+    card = {
+        "symbol": fixture["symbol"],
+        "side": fixture["side"],
+        "entry": fixture["entry"],
+        "stop": fixture["stop"],
+        "tp": fixture["target"],
+        "as_of_ms": fixture["as_of_ms"],
+        "mode": fixture["mode"],
+        "account_snapshot": fixture["account_snapshot"],
+        "klines": fixture["klines"],
+    }
+    bundle = build_review_bundle(card, reviewer_settings(), mode="main")
+    computed = bundle["computed"]
+    adx_4h = computed["adx_4h"]
+    adx_delta3 = computed["adx_delta3"]
+    reachable_r = computed["reachable_r"]
+    assert adx_4h == pytest.approx(15.955108, abs=1e-6)
+    assert adx_delta3 == pytest.approx(-3.701617, abs=1e-6)
+    assert reachable_r == pytest.approx(-0.055311, abs=1e-6)
+    highs, lows = swings(symbol_4h, 2)
+    assert highs[-1][1] > highs[-2][1]
+    assert lows[-1][1] > lows[-2][1]
+    assert math.trunc(adx_4h * 100) / 100 == 15.95
+    assert math.trunc(adx_delta3 * 100) / 100 == -3.70
+    assert math.trunc(reachable_r * 1000) / 1000 == -0.055
+
+    as_of_ms = int(fixture["as_of_ms"])
+    entry = Decimal(str(fixture["entry"]))
+    stop = Decimal(str(fixture["stop"]))
+    target = Decimal(str(fixture["target"]))
+    last_4h_close_ms = int(symbol_4h[-1][0] + H4_MS)
+    last_1h_close_ms = int(symbol_1h[-1][0] + H1_MS)
+    atr_4h = wilder_atr(symbol_4h, 14)
+    atr_1h = wilder_atr(symbol_1h, 14)
+    assert atr_4h is not None
+    assert atr_1h is not None
+    result = evaluate(
+        EvaluatorInputs(
+            mode="main",
+            bundle=bundle,
+            analyzer_regime=str(fixture["analyzer_regime"]),
+            mark_price=entry,
+            best_bid=entry - Decimal("0.1"),
+            best_ask=entry + Decimal("0.1"),
+            tick=Decimal("0.1"),
+            step=Decimal("0.001"),
+            min_qty=Decimal("0.001"),
+            min_notional=Decimal("5"),
+            sizing={
+                "qty": Decimal(str(fixture["qty"])),
+                "leverage": fixture["leverage"],
+                "entry": entry,
+                "stop": stop,
+            },
+            available_balance=Decimal("10000"),
+            max_leverage=Decimal("5"),
+            maintenance_rate=Decimal("0.004"),
+            liq_fee_rate=Decimal("0.004"),
+            quick_refusal_codes=(),
+            open_counts={"main": 0, "quick": 0, "combined": 0},
+            now_ms=as_of_ms,
+            symbol_4h=symbol_4h,
+            atr_1h=atr_1h,
+            atr_4h=atr_4h,
+            last_4h_close_ms=last_4h_close_ms,
+            last_1h_close_ms=last_1h_close_ms,
+            thresholds=_thresholds(),
+            gtd_ttl_min=15,
+            next_4h_close_ms=last_4h_close_ms + H4_MS,
+            stop_distance=abs(stop - entry),
+            fallback_target=target,
+        )
+    )
+    assert result.verdict == VERDICT_NO_TRADE
+    assert result.reasons[0] == REASON_FLAT
+    assert result.reasons[1] == REASON_STRUCTURE_COUNTER
+    assert result.suggested_limit is None
+    assert result.analyzer_regime == "trend_down"

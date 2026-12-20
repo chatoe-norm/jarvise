@@ -413,13 +413,17 @@ Expected outcome is recorded now. P1 freezes the input data. P0 writes no payloa
 | Symbol | BTCUSDT |
 | Side | SHORT |
 | Date | 2026-12-20 |
-| Bundle ADX | 15.95 |
-| Bundle ADX delta | -3.70 |
+| Source id | `aei_20911b529d7b45a3` |
+| as_of | 2026-12-20T22:12:35.203+07:00 (`as_of_ms` `1797779555203`) |
+| Bundle ADX | 15.955108 |
+| Bundle ADX delta | -3.701617 |
 | 4h swings | HH+HL |
-| Reachable R | -0.055 |
+| Reachable R | -0.055311 |
 | Analyzer regime | `trend_down` (context only) |
 | Expected verdict | `NO_TRADE` |
 | Expected reasons | include FLAT and structure counter, in that order |
+
+The review prints 6 significant digits; 15.95 / -3.70 / -0.055 are truncated quotes.
 
 FLAT fires because bundle ADX `15.95 <= ADX_RANGE 20`. HH+HL on a SHORT is `counter`. A third hard reason may appear. The reasons cap stays 3. Reachable R `-0.055` is below `REVIEWER_MIN_R_MAIN`. Hard Tier 1 already fails, so the fixture is `NO_TRADE`, not `WAIT`.
 
