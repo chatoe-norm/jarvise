@@ -6,6 +6,7 @@ SELECT only. This module does not import ``quick_live``, does not call
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -36,6 +37,11 @@ _DAY_RESET_DEFAULT = "00:00"
 _FUNDING_DEFAULT = "open_window"
 _QTY_EPS_DEFAULT = Decimal("0")
 _CONTINUE_REASONS = frozenset({"account_missing", "day_record_missing", "venue_mismatch"})
+_CLOSED_STATES = ("CLEANED", "FLAT")
+_USDT = "USDT"
+_PEGGED = frozenset({"BNFCR", "USDC", "FDUSD", "BFUSD"})
+_KEY_TAG = b"jvq-keyfp-v1"
+_FP_HEX_LEN = 32
 
 
 @dataclass(frozen=True)
@@ -57,6 +63,7 @@ class BotLedger:
     day_loss_usdt: Decimal = Decimal("0")
     day_equity: Decimal = Decimal("0")
     day_unit: Decimal = Decimal("0")
+    read_key_fp: str = ""
 
 
 @dataclass(frozen=True)
@@ -64,6 +71,14 @@ class _Settle:
     through_trade_id: int
     boundary_ts_ms: int
     known_trade_ids: frozenset[int]
+
+
+@dataclass(frozen=True)
+class _BookView:
+    count: int
+    rows: list[tuple[str, str]]
+    same_side: dict[str, int]
+    intent_ids: list[str]
 
 
 def selected_venue() -> str:
@@ -77,6 +92,74 @@ def selected_venue() -> str:
 
 def ledger_continues(reason: str) -> bool:
     return reason in _CONTINUE_REASONS
+
+
+def review_key_fingerprint(venue: str, api_key: str) -> str:
+    """Copy of the ``jvq-keyfp-v1`` read-key fingerprint. The raw key is not retained."""
+    if type(venue) is not str or type(api_key) is not str:
+        raise TypeError("venue and api_key must be str")
+    inner = hashlib.sha256(api_key.encode("utf-8")).digest()
+    payload = bytearray(_KEY_TAG)
+    payload.extend(b"\x00")
+    payload.extend(venue.encode("utf-8"))
+    payload.extend(b"\x00")
+    payload.extend(inner)
+    return hashlib.sha256(payload).hexdigest()[:_FP_HEX_LEN]
+
+
+def _decimal_amount(raw: object, *, signed: bool) -> Decimal | None:
+    if raw is None:
+        return None
+    try:
+        value = Decimal(str(raw))
+    except (InvalidOperation, ValueError):
+        return None
+    if not value.is_finite():
+        return None
+    if not signed and value < 0:
+        return None
+    return value
+
+
+def fee_signed(
+    commission: Decimal,
+    asset: str,
+    asset_price: Decimal | None,
+) -> tuple[Decimal, str | None]:
+    """Canonical fee sign. Negative means a cost. Unpriced fees return an other tag."""
+    fee = abs(commission)
+    name = asset.strip().upper()
+    if fee != 0 and name == "":
+        return Decimal("0"), "fee"
+    if name == _USDT or name in _PEGGED:
+        return -fee, None
+    if name and fee != 0:
+        if asset_price is not None and asset_price > 0:
+            return -(fee * asset_price), None
+        return Decimal("0"), f"{name}:{fee}"
+    return Decimal("0"), None
+
+
+def net_trade_amount(
+    realized_pnl: str,
+    commission: str,
+    commission_asset: str,
+    asset_price: str | None = None,
+) -> tuple[Decimal | None, str | None]:
+    """``realizedPnl + fee_signed``. ``(None, other)`` when the fee cannot be priced."""
+    pnl = _decimal_amount(realized_pnl, signed=True)
+    fee = _decimal_amount(commission, signed=True)
+    if pnl is None or fee is None:
+        return None, "fee"
+    price: Decimal | None = None
+    if asset_price is not None:
+        price = _decimal_amount(asset_price, signed=False)
+        if price is None or price <= 0:
+            price = None
+    signed, other = fee_signed(fee, commission_asset, price)
+    if other is not None:
+        return None, other
+    return pnl + signed, None
 
 
 def load_bot_ledger(
@@ -96,7 +179,7 @@ def load_bot_ledger(
     try:
         account = conn.execute(
             """
-            SELECT account_fp, confirmed_by_owner, rotation_pending
+            SELECT account_fp, confirmed_by_owner, rotation_pending, read_key_fp
             FROM assist_quick_account WHERE venue=?
             """,
             (chosen,),
@@ -118,13 +201,10 @@ def load_bot_ledger(
             same_side_risk=tuple(same_risk.items()),
         )
     account_fp = str(account[0])
+    read_key_fp = "" if account[3] is None else str(account[3]).strip()
     try:
         book = _book(conn, chosen, account_fp)
-        held = book["rows"]
-        if not isinstance(held, list):
-            raise TypeError("book")
-        held_symbols = {symbol for symbol, _side in held}
-        open_risk, same_risk = _open_risk(conn, chosen, account_fp, held_symbols)
+        open_risk, same_risk = _open_risk(conn, chosen, account_fp, set(book.intent_ids))
         lock_on, baseline, day = _lock_and_day(conn, chosen, account_fp, now_ms)
         if day is None:
             return BotLedger(
@@ -132,13 +212,14 @@ def load_bot_ledger(
                 "day_record_missing",
                 venue=chosen,
                 account_fp=account_fp,
-                count=int(book["count"]) if isinstance(book["count"], int) else 0,
-                rows=tuple(book["rows"]) if isinstance(book["rows"], list) else (),
-                same_side=tuple(book["same_side"].items()) if isinstance(book["same_side"], dict) else (),
+                count=book.count,
+                rows=tuple(book.rows),
+                same_side=tuple(book.same_side.items()),
                 same_side_risk=tuple(same_risk.items()),
                 open_risk=open_risk,
                 lock_on=lock_on,
                 baseline_ms=baseline,
+                read_key_fp=read_key_fp,
             )
         closed, day_loss = _outcomes(
             conn,
@@ -156,9 +237,9 @@ def load_bot_ledger(
         "",
         venue=chosen,
         account_fp=account_fp,
-        count=int(book["count"]) if isinstance(book["count"], int) else 0,
-        rows=tuple(book["rows"]) if isinstance(book["rows"], list) else (),
-        same_side=tuple(book["same_side"].items()) if isinstance(book["same_side"], dict) else (),
+        count=book.count,
+        rows=tuple(book.rows),
+        same_side=tuple(book.same_side.items()),
         same_side_risk=tuple(same_risk.items()),
         open_risk=open_risk,
         closed=tuple(closed),
@@ -169,6 +250,7 @@ def load_bot_ledger(
         day_loss_usdt=day_loss,
         day_equity=equity,
         day_unit=unit,
+        read_key_fp=read_key_fp,
     )
 
 
@@ -214,9 +296,7 @@ def _inert_text(conn: sqlite3.Connection, key: str) -> str | None:
     return None if row is None else str(row[0])
 
 
-def _book(
-    conn: sqlite3.Connection, venue: str, account_fp: str
-) -> dict[str, int | list[tuple[str, str]] | dict[str, int]]:
+def _book(conn: sqlite3.Connection, venue: str, account_fp: str) -> _BookView:
     intents = conn.execute(
         f"""
         SELECT i.intent_id, i.symbol, p.side
@@ -250,7 +330,7 @@ def _book(
         if side in same:
             same[side] += 1
         rows.append((symbol, side))
-    return {"count": len(seen), "rows": rows, "same_side": same}
+    return _BookView(count=len(seen), rows=rows, same_side=same, intent_ids=sorted(seen))
 
 
 def _window(now_ms: int, reset_hhmm: str) -> tuple[str, int, int]:
@@ -289,7 +369,7 @@ def _fills(conn: sqlite3.Connection, venue: str, account_fp: str) -> list[sqlite
     return list(
         conn.execute(
             """
-            SELECT intent_id, leg, realized_pnl, commission, commission_asset, event_ts_ms,
+            SELECT intent_id, leg, realized_pnl, commission, commission_asset, asset_price, event_ts_ms,
                    symbol, qty_signed, trade_id
             FROM assist_quick_fill
             WHERE venue=? AND account_fp=?
@@ -487,12 +567,23 @@ def _outcomes(
     day_end_ms: int,
 ) -> tuple[list[tuple[int, Decimal]], Decimal]:
     intents = conn.execute(
-        """
+        f"""
         SELECT intent_id FROM assist_quick_intent
-        WHERE venue=? AND account_fp=? AND state='FLAT'
+        WHERE venue=? AND account_fp=? AND state IN ({",".join("?" for _ in _CLOSED_STATES)})
         """,
-        (venue, account_fp),
+        (venue, account_fp, *_CLOSED_STATES),
     ).fetchall()
+    unresolved = {
+        str(row[0])
+        for row in conn.execute(
+            f"""
+            SELECT DISTINCT intent_id FROM assist_quick_attempt
+            WHERE venue=? AND account_fp=? AND ({OPEN_DISPATCH_SQL})
+            """,
+            (venue, account_fp),
+        ).fetchall()
+        if row[0] is not None
+    }
     plans = _plan_rows(conn, venue, account_fp)
     plan_by_id = {str(row["intent_id"]): row for row in plans}
     fills = _fills(conn, venue, account_fp)
@@ -514,6 +605,8 @@ def _outcomes(
         when = int(fill["event_ts_ms"])
         if day_start_ms <= when < day_end_ms:
             piece = _fill_net(fill)
+            if piece is None:
+                raise ValueError("fee")
             if piece < 0:
                 day_loss += -piece
     day_funding = _funding_attributions(
@@ -531,6 +624,8 @@ def _outcomes(
             day_loss += -amount
     for row in intents:
         intent_id = str(row[0])
+        if intent_id in unresolved:
+            raise ValueError("unresolved_close")
         plan = plan_by_id.get(intent_id)
         if plan is None:
             raise ValueError("closed_plan")
@@ -540,10 +635,13 @@ def _outcomes(
         net = Decimal("0")
         exits: list[int] = []
         saw_entry = False
-        for fill in by_intent.get(intent_id, []):
+        intent_fills = by_intent.get(intent_id, [])
+        for fill in intent_fills:
             if fill["leg"] is None:
                 continue
             piece = _fill_net(fill)
+            if piece is None:
+                raise ValueError("fee")
             net += piece
             leg = str(fill["leg"])
             when = int(fill["event_ts_ms"])
@@ -559,6 +657,9 @@ def _outcomes(
             raise ValueError("fill_evidence_missing")
         if not exits:
             continue
+        entry_qty, exit_qty = _leg_sums(intent_fills)
+        if entry_qty - exit_qty > _QTY_EPS_DEFAULT:
+            raise ValueError("contradictory_close")
         closed_ms = max(exits)
         if closed_ms > now_ms:
             continue
@@ -566,15 +667,16 @@ def _outcomes(
     return closed, day_loss
 
 
-def _fill_net(fill: sqlite3.Row) -> Decimal:
-    pnl = Decimal(str(fill["realized_pnl"] or "0"))
-    fee = abs(Decimal(str(fill["commission"] or "0")))
-    asset = str(fill["commission_asset"] or "").strip().upper()
-    if fee != 0 and asset not in {"", "USDT", "USDC", "BUSD", "FDUSD"}:
-        raise ValueError("fee")
-    if not pnl.is_finite():
-        raise ValueError("pnl")
-    return pnl - fee
+def _fill_net(fill: sqlite3.Row) -> Decimal | None:
+    amount, other = net_trade_amount(
+        str(fill["realized_pnl"] or "0"),
+        str(fill["commission"] or "0"),
+        str(fill["commission_asset"] or ""),
+        None if fill["asset_price"] is None else str(fill["asset_price"]),
+    )
+    if other is not None or amount is None:
+        return None
+    return amount
 
 
 def _lock_and_day(
@@ -623,16 +725,18 @@ def _lock_and_day(
 
 def _manual_open_risk(
     conn: sqlite3.Connection,
-    held_symbols: set[str],
+    open_intent_ids: set[str],
 ) -> tuple[Decimal, dict[str, Decimal]]:
-    return _add_manual_risk(conn, Decimal("0"), {"long": Decimal("0"), "short": Decimal("0")}, held_symbols)
+    return _add_manual_risk(
+        conn, Decimal("0"), {"long": Decimal("0"), "short": Decimal("0")}, open_intent_ids
+    )
 
 
 def _open_risk(
     conn: sqlite3.Connection,
     venue: str,
     account_fp: str,
-    held_symbols: set[str],
+    open_intent_ids: set[str],
 ) -> tuple[Decimal, dict[str, Decimal]]:
     total = Decimal("0")
     same = {"long": Decimal("0"), "short": Decimal("0")}
@@ -645,7 +749,7 @@ def _open_risk(
         """,
         (venue, account_fp, *tuple(sorted(OPEN_INTENT_STATES))),
     ).fetchall()
-    seen: set[str] = set(held_symbols)
+    seen_intents: set[str] = set(open_intent_ids)
     for row in rows:
         risk = Decimal(str(row[0])) * Decimal(str(row[1]))
         if not risk.is_finite() or risk < 0:
@@ -654,7 +758,6 @@ def _open_risk(
         side = str(row[3] or "").lower()
         if side in same:
             same[side] += risk
-        seen.add(str(row[2]).upper())
     missing_plan = conn.execute(
         f"""
         SELECT i.intent_id
@@ -667,16 +770,32 @@ def _open_risk(
     ).fetchall()
     if missing_plan:
         raise ValueError("open_plan")
-    return _add_manual_risk(conn, total, same, seen)
+    return _add_manual_risk(conn, total, same, seen_intents)
+
+
+def _registration_exec_ids(conn: sqlite3.Connection) -> dict[str, str]:
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(assist_quick_registration)")}
+    if "exec_intent_id" not in columns:
+        return {}
+    found: dict[str, str] = {}
+    for row in conn.execute(
+        """
+        SELECT id, exec_intent_id FROM assist_quick_registration
+        WHERE exec_intent_id IS NOT NULL AND TRIM(exec_intent_id) != ''
+        """
+    ):
+        found[str(row[0])] = str(row[1])
+    return found
 
 
 def _add_manual_risk(
     conn: sqlite3.Connection,
     total: Decimal,
     same: dict[str, Decimal],
-    seen: set[str],
+    open_intent_ids: set[str],
 ) -> tuple[Decimal, dict[str, Decimal]]:
     linked: set[str] = set()
+    exec_ids = _registration_exec_ids(conn)
     trades = conn.execute(
         """
         SELECT registration_id, symbol, side, risk_usdt
@@ -688,17 +807,18 @@ def _add_manual_risk(
         registration_id = str(row[0] or "")
         if registration_id:
             linked.add(registration_id)
-        symbol = str(row[1]).upper()
-        if symbol in seen:
+        exec_id = exec_ids.get(registration_id, "")
+        if exec_id and exec_id in open_intent_ids:
             continue
-        risk = Decimal(str(row[3] or 0))
+        if row[3] is None:
+            raise ValueError("trade_risk")
+        risk = Decimal(str(row[3]))
         if not risk.is_finite() or risk < 0:
             raise ValueError("trade_risk")
         total += risk
         side = str(row[2] or "").lower()
         if side in same:
             same[side] += risk
-        seen.add(symbol)
     regs = conn.execute(
         """
         SELECT id, symbol, planned_entry, planned_stop, qty, side
@@ -707,11 +827,14 @@ def _add_manual_risk(
         """
     ).fetchall()
     for row in regs:
-        if str(row[0]) in linked:
+        registration_id = str(row[0])
+        if registration_id in linked:
             continue
-        symbol = str(row[1]).upper()
-        if symbol in seen:
+        exec_id = exec_ids.get(registration_id, "")
+        if exec_id and exec_id in open_intent_ids:
             continue
+        if row[2] is None or row[3] is None or row[4] is None:
+            raise ValueError("registration_risk")
         risk = abs(Decimal(str(row[2])) - Decimal(str(row[3]))) * Decimal(str(row[4]))
         if not risk.is_finite() or risk < 0:
             raise ValueError("registration_risk")
@@ -719,5 +842,4 @@ def _add_manual_risk(
         side = str(row[5] or "").lower()
         if side in same:
             same[side] += risk
-        seen.add(symbol)
     return total, same

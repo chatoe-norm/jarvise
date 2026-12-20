@@ -42,7 +42,12 @@ from jarvise_assist.quick_groups import (
     parse_groups_text,
 )
 from jarvise_assist.quick_regime import quick_side_risk, quick_trend_4h
-from jarvise_assist.quick_review_ledger import day_cap_blocks, ledger_continues, load_bot_ledger
+from jarvise_assist.quick_review_ledger import (
+    day_cap_blocks,
+    ledger_continues,
+    load_bot_ledger,
+    review_key_fingerprint,
+)
 from jarvise_assist.quick_streak import max_consecutive_losses, streak_locked
 from jarvise_assist.quick_tp import tp2_price, tp2_problem
 from jarvise_assist.signals import build_existing_ideas
@@ -399,6 +404,8 @@ def _evaluate(
         venue_mismatch = True
     if reader_venue is not None and str(reader_venue).strip().lower() != mapped_venue:
         venue_mismatch = True
+    if not _reader_identity_matches(client, mapped_venue, ledger):
+        venue_mismatch = True
     if venue_mismatch:
         reasons.append(_reason("venue_mismatch", "block", source="venue", value=mapped_venue))
     if not ledger.ok:
@@ -477,9 +484,9 @@ def _evaluate(
     missing_1h = True
     missing_4h = True
     main_path = path_of(conn)
-    explore_path = explore_db_path(main_path)
-    explore_conn = _open_explore(main_path)
-    if explore_path.is_file() and explore_conn is None:
+    explore_needed = symbol in _explore_symbols(conn)
+    explore_conn = _open_explore(main_path) if explore_needed else None
+    if explore_needed and explore_conn is None:
         reasons.append(_reason("missing_4h", "block", source="assist-explore.db"))
         return _finish(reasons, freshness, None, market_only=market_only, missing_1h=False, missing_4h=True)
     try:
@@ -1172,6 +1179,38 @@ def _open_ro(path: Path) -> sqlite3.Connection | None:
     except sqlite3.Error:
         return None
     return conn
+
+
+def _reader_api_key(client: Any) -> str | None:
+    explicit = getattr(client, "api_key", None)
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    auth = getattr(client, "_auth", None)
+    key = getattr(auth, "api_key", None) if auth is not None else None
+    if isinstance(key, str) and key.strip():
+        return key.strip()
+    return None
+
+
+def _reader_identity_fp(client: Any, venue: str) -> str | None:
+    explicit = getattr(client, "read_key_fp", None)
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    key = _reader_api_key(client)
+    if key is None:
+        return None
+    try:
+        return review_key_fingerprint(venue, key)
+    except TypeError:
+        return None
+
+
+def _reader_identity_matches(client: Any, venue: str, ledger: Any) -> bool:
+    stored = str(getattr(ledger, "read_key_fp", "") or "").strip()
+    proven = _reader_identity_fp(client, venue)
+    if stored == "" or proven is None or proven == "":
+        return False
+    return stored == proven
 
 
 def _default_reader() -> ReadOnlyFutures | None:
