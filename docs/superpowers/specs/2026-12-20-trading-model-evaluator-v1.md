@@ -77,7 +77,7 @@ Required inputs, all plain data:
 | `best_bid`, `best_ask` | Non-crossing check. |
 | `tick`, `step`, `min_qty`, `min_notional` | Tick rounding and lot floors. |
 | `sizing` | Already-computed sizing result for this mode. |
-| `available_balance`, `max_leverage` | Plain floats for the Main max-leverage notional cap. |
+| `available_balance`, `max_leverage` | `Decimal` values, same type as `sizing.py`, for the Main max-leverage notional cap. |
 | `maintenance_rate`, `liq_fee_rate` | Fractions used by the liquidation-distance formula. |
 | `quick_refusal_codes` | Codes from the market `review_symbol` / `preview_order` preview. Quick only. Empty on Main. Reused unchanged for a limit candidate. |
 | `open_counts` | Open-position counts per mode: Main, Quick, and combined. |
@@ -194,7 +194,7 @@ Tier 2 ADX items read bundle computed values: `adx_4h`, `adx_delta3`, `plus_di`,
 | `reachable_r` | Location. Failure is `WAIT` |
 | `opposing_zone_distance` | Location. Failure is `WAIT` |
 | `max_chase` | Location, using mark price. Failure is `WAIT` |
-| `not_local_range` | Location. Failure is `WAIT` |
+| `not_local_range` | Tier 2 location deduction only; not a WAIT trigger |
 | `not_mid_range` | Location. Failure is `WAIT` |
 | `btc_check` | Tier 2 context points |
 
@@ -224,7 +224,7 @@ Hard `NO_TRADE` when any of these fail:
 6. **Mode caps.** See below. On Main this includes `majors_mutex`.
 7. **Order feasibility.** See below.
 
-Location and reachable-R failures are not hard vetoes. They produce `WAIT` when every hard Tier 1 check passed. Location means any of: mark chase above `REVIEWER_MAX_CHASE_R`, opposing-edge distance below `REVIEWER_OPPOSING_ZONE_ATR * atr_1h`, `not_local_range` fail, or `not_mid_range` fail. Reachable R means bundle or recomputed reachable R below `r_min`.
+Location and reachable-R failures are not hard vetoes. They produce `WAIT` when every hard Tier 1 check passed. Location means any of: mark chase above `REVIEWER_MAX_CHASE_R`, opposing-edge distance below `REVIEWER_OPPOSING_ZONE_ATR * atr_1h`, or `not_mid_range` fail. `not_local_range` is a Tier 2 location deduction only and is not a WAIT trigger. Reachable R means bundle or recomputed reachable R below `r_min`.
 
 ### Liquidation buffer
 
@@ -360,8 +360,9 @@ For each remaining anchor candidate:
 4. Recheck with `reachable_r_from_limit`, passing `fallback_target`, `atr_1h`, and the `gate_params` values `swing_k`, `zone_lookback_4h`, and `tp_before_edge_atr`.
 5. Pass the reachable-R check iff the result is `>= r_min`. No epsilon.
 6. Recheck `opposing_zone_distance` against `REVIEWER_OPPOSING_ZONE_ATR * atr_1h` at the candidate entry.
-7. Recheck `stop_beyond_swing` against `REVIEWER_STOP_BUFFER_ATR * atr_1h` using the recomputed stop.
-8. Then require `floor_to_step` quantity, `below_min_notional` false, liquidation buffer pass, non-crossing limit, and the mode margin cap.
+7. Recompute `range_pos` at the rounded candidate entry with the bundle `range_low` / `range_high` and `REVIEWER_MID_RANGE_PCT_LOW` / `REVIEWER_MID_RANGE_PCT_HIGH`, using the same rule as bundle `not_mid_range`. Fail the candidate when `range_pos` is missing or inside the mid band.
+8. Recheck `stop_beyond_swing` against `REVIEWER_STOP_BUFFER_ATR * atr_1h` using the recomputed stop.
+9. Then require `floor_to_step` quantity, `below_min_notional` false, liquidation buffer pass, non-crossing limit, and the mode margin cap.
 
 Pick the passing candidate closest to `mark_price`. If two candidates are equally close, use anchor priority.
 
@@ -379,7 +380,7 @@ A passing candidate fills a separate display-only `suggested_limit` object:
 
 If no candidate passes, verdict is `NO_TRADE` with one primary reason:
 
-- `no_feasible_limit_window` — the generator window is empty or every in-window candidate fails reachable R, location, stop-beyond-swing, liquidation, or non-crossing
+- `no_feasible_limit_window` — the generator window is empty or every in-window candidate fails reachable R, location, mid range, stop-beyond-swing, liquidation, or non-crossing
 - `no_structural_anchor_in_window` — no 4h swing anchor sits inside the window, or every anchor is outside the pullback cap
 - `margin_cap_exceeded_at_max_lev` — every otherwise passing candidate fails the mode margin cap at max leverage
 - `below_min_notional` — every otherwise passing candidate fails lot or notional floors
@@ -401,7 +402,7 @@ If no candidate passes, verdict is `NO_TRADE` with one primary reason:
 
 `suggested_limit` is non-null only on `WAIT` with a passing candidate. `PASS_A`, `PASS_B`, and `NO_TRADE` return `suggested_limit: null`.
 
-Primary reasons use at most three codes, in this order: hard Tier 1, then location / reachable R, then suggested-limit failure. Extra diagnostics may sit beside `reasons` and do not increase that cap.
+Primary reasons use at most three codes, in this order: hard Tier 1, then location / reachable R, then suggested-limit failure. Within hard Tier 1, reasons follow the numbered Tier 1 list: freshness, FLAT, structure counter, stop beyond swing, liquidation, mode caps, order feasibility. Within location: reachable R, opposing zone, mark chase, mid range. Extra diagnostics may sit beside `reasons` and do not increase that cap.
 
 ## Golden fixture
 
@@ -418,9 +419,9 @@ Expected outcome is recorded now. P1 freezes the input data. P0 writes no payloa
 | Reachable R | -0.055 |
 | Analyzer regime | `trend_down` (context only) |
 | Expected verdict | `NO_TRADE` |
-| Expected reasons | `FLAT` and structure `counter` |
+| Expected reasons | include FLAT and structure counter, in that order |
 
-FLAT fires because bundle ADX `15.95 <= ADX_RANGE 20`. HH+HL on a SHORT is `counter`. Reachable R `-0.055` is below `REVIEWER_MIN_R_MAIN`. Hard Tier 1 already fails, so the fixture is `NO_TRADE`, not `WAIT`.
+FLAT fires because bundle ADX `15.95 <= ADX_RANGE 20`. HH+HL on a SHORT is `counter`. A third hard reason may appear. The reasons cap stays 3. Reachable R `-0.055` is below `REVIEWER_MIN_R_MAIN`. Hard Tier 1 already fails, so the fixture is `NO_TRADE`, not `WAIT`.
 
 `analyzer_regime = trend_down` is recorded as context and is not used for the veto. The analyzer regime is EMA20/EMA200 based, and a Main SHORT implies `trend_down`, so a label-based FLAT veto would never fire on this card.
 
