@@ -18,12 +18,11 @@ from jarvise_assist.quick_live.ledger import day_gross_loss_usdt, load_ledger_se
 from jarvise_assist.quick_review_ledger import load_bot_ledger
 from jarvise_assist.quick_review_service import (
     REVIEW_MARGIN_HARD_BLOCK_PCT,
-    REVIEW_RISK_CAP_PCT,
-    REVIEW_STREAK_DEFAULT,
     ReviewPolicy,
     preview_order,
     review_symbol,
 )
+from jarvise_assist.quick_streak import QUICK_MAX_CONSEC_LOSSES_DEFAULT
 from jarvise_ingest.db import open_db, schema_version
 
 _SOURCE = Path(__file__).resolve().parents[1] / "src" / "jarvise_assist" / "quick_review_service.py"
@@ -475,7 +474,8 @@ def test_authorizer_denies_writes_and_user_version_unchanged(
     assert result["decision"] in {"pass", "fail", "stale", "unavailable"}
     assert result["preview"] is not None
     assert result["preview"]["margin_mode"] == "ISOLATED"
-    assert result["preview"]["tif"] == "GTC"
+    assert result["preview"]["tif"] is None
+    assert result["preview"]["entry_type"] == "MARKET"
 
 
 def test_missing_settings_row_fails_closed(tmp_path: Path) -> None:
@@ -489,11 +489,12 @@ def test_missing_settings_row_fails_closed(tmp_path: Path) -> None:
     assert result["preview"] is None
 
 
-def test_review_risk_cap_3_percent_boundary(tmp_path: Path) -> None:
-    path = _db(tmp_path, cap="5.0")
+def test_review_risk_cap_live_boundary(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="3.0")
     _raise_live_caps(path)
     conn = sqlite3.connect(path)
     conn.execute("UPDATE assist_settings SET risk_pct=3.0 WHERE id=1")
+    conn.execute("UPDATE assist_quick_settings SET cap_pct=3.0 WHERE id=1")
     conn.commit()
     conn.close()
     reader = FakeReader(wallet=Decimal("10000"), available=Decimal("10000"))
@@ -538,11 +539,11 @@ def test_review_risk_cap_3_percent_boundary(tmp_path: Path) -> None:
     assert "review_risk_cap" in {row["code"] for row in over["blocks"]}
 
 
-def test_custom_review_risk_cap_above_3(tmp_path: Path) -> None:
+def test_custom_review_risk_cap_cannot_relax_live_cap(tmp_path: Path) -> None:
     path = _db(tmp_path, cap="5.0")
     _raise_live_caps(path)
     conn = sqlite3.connect(path)
-    conn.execute("UPDATE assist_settings SET risk_pct=3.0 WHERE id=1")
+    conn.execute("UPDATE assist_settings SET risk_pct=1.0 WHERE id=1")
     conn.execute(
         """
         INSERT INTO assist_quick_intent
@@ -564,14 +565,20 @@ def test_custom_review_risk_cap_above_3(tmp_path: Path) -> None:
     conn.close()
     blocked = _preview(path, reader=FakeReader(), risk_pct=Decimal("0.5"))
     assert "review_risk_cap" in {row["code"] for row in blocked["blocks"]}
-    allowed = _preview(
+    relaxed = _preview(
         path,
         reader=FakeReader(),
         risk_pct=Decimal("0.5"),
         policy=ReviewPolicy(risk_cap_pct=Decimal("4.0")),
     )
-    assert "review_risk_cap" not in {row["code"] for row in allowed["blocks"]}
-    assert REVIEW_RISK_CAP_PCT == Decimal("3.0")
+    assert "review_risk_cap" in {row["code"] for row in relaxed["blocks"]}
+    tightened = _preview(
+        path,
+        reader=FakeReader(),
+        risk_pct=Decimal("0.5"),
+        policy=ReviewPolicy(risk_cap_pct=Decimal("1.0")),
+    )
+    assert "review_risk_cap" in {row["code"] for row in tightened["blocks"]}
 
 
 def test_portfolio_cap_still_binds_when_review_cap_is_higher(tmp_path: Path) -> None:
@@ -715,7 +722,7 @@ def test_streak_review_default_override_and_zero_off(tmp_path: Path) -> None:
     day = _NOW - 3_600_000
     for i in range(3):
         _insert_closed_bot_loss(path, f"loss-{i}", closed_at_ms=day + i, trade_base=10 + i * 2)
-    assert REVIEW_STREAK_DEFAULT == 3
+    assert QUICK_MAX_CONSEC_LOSSES_DEFAULT == 2
     blocked = _preview(path)
     assert "streak_lock" in {row["code"] for row in blocked["blocks"]}
 
@@ -884,8 +891,11 @@ def test_preview_field_order_and_null_tp2(tmp_path: Path) -> None:
     assert keys == ["entry", "sl", "tp1", "tp2", "size", "leverage", "margin", "margin_mode", "tif"]
     assert result["units"]["size"] == "qty"
     assert result["units"]["margin"] == "USDT"
-    assert "GTC" in _SOURCE.read_text(encoding="utf-8")
-    assert "Quick Menu v1" in _SOURCE.read_text(encoding="utf-8")
+    source = _SOURCE.read_text(encoding="utf-8")
+    assert result["tif"] is None
+    assert result["entry_type"] == "MARKET"
+    assert '"tif": "GTC"' not in source
+    assert "owner-approved Quick Menu v1" not in source
 
 
 def test_working_limits_with_concurrent_five_still_hit_open_cap(tmp_path: Path) -> None:
@@ -1078,7 +1088,7 @@ def test_configured_day_caps_block(tmp_path: Path) -> None:
     }
 
 
-def test_live_default_risk_cap_does_not_block_review(tmp_path: Path) -> None:
+def test_live_default_risk_cap_binds_review(tmp_path: Path) -> None:
     path = _db(tmp_path, cap="1.0")
     conn = sqlite3.connect(path)
     conn.execute(
@@ -1086,13 +1096,13 @@ def test_live_default_risk_cap_does_not_block_review(tmp_path: Path) -> None:
         (_NOW,),
     )
     conn.execute("UPDATE assist_quick_settings SET cap_pct=1.0 WHERE id=1")
+    conn.execute("UPDATE assist_settings SET risk_pct=1.0 WHERE id=1")
     conn.commit()
     conn.close()
     mid = _preview(path, risk_pct=Decimal("1.5"), policy=ReviewPolicy(risk_cap_pct=Decimal("3.0")))
-    assert "quick_cap" not in {row["code"] for row in mid["blocks"]}
-    assert "review_risk_cap" not in {row["code"] for row in mid["blocks"]}
+    assert "review_risk_cap" in {row["code"] for row in mid["blocks"]}
     high = _preview(path, risk_pct=Decimal("2.0"), policy=ReviewPolicy(risk_cap_pct=Decimal("3.0")))
-    assert "quick_cap" not in {row["code"] for row in high["blocks"]}
+    assert "review_risk_cap" in {row["code"] for row in high["blocks"]}
 
 
 def test_trend_counter_and_unknown_use_counter_risk(tmp_path: Path) -> None:
@@ -1923,14 +1933,13 @@ def test_unfilled_cleaned_intent_is_not_a_loss(tmp_path: Path) -> None:
     path = _db(tmp_path, cap="5.0")
     _raise_live_caps(path)
     day = _NOW - 3_600_000
-    for i in range(2):
-        _insert_closed_bot_loss(
-            path,
-            f"filled-clean-{i}",
-            closed_at_ms=day + i,
-            trade_base=130 + i * 2,
-            state="CLEANED",
-        )
+    _insert_closed_bot_loss(
+        path,
+        "filled-clean-0",
+        closed_at_ms=day,
+        trade_base=130,
+        state="CLEANED",
+    )
     _insert_closed_bot_loss(
         path,
         "unfilled-clean",
@@ -1943,7 +1952,7 @@ def test_unfilled_cleaned_intent_is_not_a_loss(tmp_path: Path) -> None:
     assert "streak_lock" not in {row["code"] for row in result["blocks"]}
     ledger = _load_review_ledger(path)
     assert ledger.ok is True
-    assert len(ledger.closed) == 2
+    assert len(ledger.closed) == 1
 
 
 def test_cleaned_entry_without_reducing_fill_fails_closed(tmp_path: Path) -> None:
@@ -3008,6 +3017,155 @@ def test_review_does_not_fallback_to_default_scan_trend(
     assert result["entry"] is not None
     assert result["size"] is not None
     assert Decimal(str(result["risk_pct"])) == Decimal("0.25")
+
+
+def _set_open_quick_risk(path: Path, risk: Decimal) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "UPDATE assist_quick_intent SET state='CLEANED', position_flat=1 WHERE intent_id LIKE 'qi-open%'"
+        )
+        intent_id = f"qi-open-{risk}"
+        conn.execute(
+            """
+            INSERT INTO assist_quick_intent
+            (intent_id, venue, account_fp, symbol, origin, state, position_flat, updated_at_ms)
+            VALUES (?, 'paper', 'fp', 'ETHUSDT', 'scan', 'OPEN', 0, ?)
+            """,
+            (intent_id, _NOW),
+        )
+        conn.execute(
+            """
+            INSERT INTO assist_quick_intent_plan
+            (intent_id, venue, account_fp, symbol, side, planned_qty, planned_risk_u,
+             planned_margin, planned_algo_slots, unit_usdt, generation_start_trade_id, created_at_ms)
+            VALUES (?, 'paper', 'fp', 'ETHUSDT', 'long', '0.01', ?, '2', 1, '1', 1, ?)
+            """,
+            (intent_id, str(risk), _NOW),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _review_risk_limit(result: dict[str, Any]) -> str | None:
+    for row in result["blocks"]:
+        if row["code"] == "review_risk_cap":
+            return None if row["limit"] is None else str(row["limit"])
+    return None
+
+
+def test_missing_streak_row_two_losses_blocks_submit(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    day = _NOW - 3_600_000
+    for i in range(2):
+        _insert_closed_bot_loss(path, f"loss-{i}", closed_at_ms=day + i, trade_base=10 + i * 2)
+    result = _preview(path)
+    assert result["can_submit"] is False
+    assert "streak_lock" in {row["code"] for row in result["blocks"]}
+
+
+def test_assist_risk_one_percent_effective_review_cap_is_two(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE assist_settings SET risk_pct=1.0 WHERE id=1")
+    conn.execute("UPDATE assist_quick_settings SET cap_pct=5.0 WHERE id=1")
+    conn.commit()
+    conn.close()
+    reader = FakeReader(wallet=Decimal("10000"), available=Decimal("10000"))
+    base = _preview(path, reader=reader, risk_pct=Decimal("0.5"))
+    assert base["entry"] is not None and base["size"] is not None
+    new_risk = abs(Decimal(str(base["entry"])) - Decimal(str(base["sl"]))) * Decimal(str(base["size"]))
+    wallet = Decimal("10000")
+    _set_open_quick_risk(path, wallet * Decimal("2.01") / Decimal("100") - new_risk)
+    over = _preview(path, reader=reader, risk_pct=Decimal("0.5"))
+    assert over["can_submit"] is False
+    assert "review_risk_cap" in {row["code"] for row in over["blocks"]}
+    assert Decimal(str(_review_risk_limit(over))) == Decimal("2")
+
+
+def test_review_policy_cannot_relax_live_streak_or_risk_cap(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    day = _NOW - 3_600_000
+    for i in range(2):
+        _insert_closed_bot_loss(path, f"loss-{i}", closed_at_ms=day + i, trade_base=10 + i * 2)
+    relaxed_streak = _preview(path, policy=ReviewPolicy(max_consec_losses=5))
+    assert relaxed_streak["can_submit"] is False
+    assert "streak_lock" in {row["code"] for row in relaxed_streak["blocks"]}
+
+    tight_dir = tmp_path / "tight-streak"
+    tight_dir.mkdir()
+    tight_path = _db(tight_dir, cap="5.0")
+    _raise_live_caps(tight_path)
+    _insert_closed_bot_loss(tight_path, "loss-0", closed_at_ms=day, trade_base=10)
+    tightened_streak = _preview(tight_path, policy=ReviewPolicy(max_consec_losses=1))
+    assert tightened_streak["can_submit"] is False
+    assert "streak_lock" in {row["code"] for row in tightened_streak["blocks"]}
+
+    risk_dir = tmp_path / "risk"
+    risk_dir.mkdir()
+    risk_path = _db(risk_dir, cap="5.0")
+    _raise_live_caps(risk_path)
+    conn = sqlite3.connect(risk_path)
+    conn.execute("UPDATE assist_settings SET risk_pct=1.0 WHERE id=1")
+    conn.commit()
+    conn.close()
+    reader = FakeReader(wallet=Decimal("10000"), available=Decimal("10000"))
+    base = _preview(risk_path, reader=reader, risk_pct=Decimal("0.5"))
+    new_risk = abs(Decimal(str(base["entry"])) - Decimal(str(base["sl"]))) * Decimal(str(base["size"]))
+    wallet = Decimal("10000")
+    _set_open_quick_risk(risk_path, wallet * Decimal("2.01") / Decimal("100") - new_risk)
+    relaxed_cap = _preview(
+        risk_path,
+        reader=reader,
+        risk_pct=Decimal("0.5"),
+        policy=ReviewPolicy(risk_cap_pct=Decimal("5.0")),
+    )
+    assert relaxed_cap["can_submit"] is False
+    assert "review_risk_cap" in {row["code"] for row in relaxed_cap["blocks"]}
+    assert Decimal(str(_review_risk_limit(relaxed_cap))) == Decimal("2")
+
+    _set_open_quick_risk(risk_path, wallet * Decimal("1.50") / Decimal("100") - new_risk)
+    tightened_cap = _preview(
+        risk_path,
+        reader=reader,
+        risk_pct=Decimal("0.5"),
+        policy=ReviewPolicy(risk_cap_pct=Decimal("1.0")),
+    )
+    assert tightened_cap["can_submit"] is False
+    assert "review_risk_cap" in {row["code"] for row in tightened_cap["blocks"]}
+    assert Decimal(str(_review_risk_limit(tightened_cap))) == Decimal("1.0")
+
+
+def test_preview_tif_follows_quick_entry_types(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    market = _preview(path)
+    assert market["tif"] is None
+    assert market["entry_type"] == "MARKET"
+
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT OR REPLACE INTO assist_quick_inert_setting (key, value, source, updated_at_ms) VALUES (?, ?, 'test', ?)",
+        ("quick_entry_types", "limit", _NOW),
+    )
+    conn.commit()
+    conn.close()
+    limit = _preview(path)
+    assert limit["tif"] == "GTD"
+    assert limit["entry_type"] == "LIMIT"
+
+
+def test_settings_inert_streak_default_parity_pin() -> None:
+    from jarvise_assist.quick_live.settings_inert import inert_default
+    from jarvise_assist.quick_streak import QUICK_MAX_CONSEC_LOSSES_DEFAULT
+
+    assert QUICK_MAX_CONSEC_LOSSES_DEFAULT == 2
+    assert inert_default("quick_max_consec_losses") == QUICK_MAX_CONSEC_LOSSES_DEFAULT
+    assert inert_default("quick_max_consec_losses") == 2
 
 
 def test_scan_run_published_after_snapshot_is_not_consumed(

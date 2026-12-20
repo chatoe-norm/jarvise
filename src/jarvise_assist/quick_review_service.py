@@ -5,11 +5,18 @@
 ``build_trade_client``, or any execution callback. Preview is informational and
 never grants execution authority.
 
-Review-policy defaults (risk cap 3.0%, margin hard block 40.0%, streak 3) live
-here. They are not written to SQLite and do not change live registry defaults.
+Preview fallbacks match the live gates. Missing ``quick_max_consec_losses``
+uses ``QUICK_MAX_CONSEC_LOSSES_DEFAULT`` (2). Missing review risk cap uses
+``min(quick_risk_cap_pct, portfolio_risk_cap_pct)``. Caller ``ReviewPolicy``
+overrides may tighten those gates and never relax them. Stored streak ``0``
+stays off. The combined portfolio cap stays independent.
 
-``tif`` is ``GTC``. That is the owner-approved Quick Menu v1 time-in-force and
-replaces the earlier #515 GTD note for this menu.
+The 40.0% margin hard block is stricter than the live gates and informational.
+
+Preview ``tif`` and ``entry_type`` follow stored ``quick_entry_types``.
+``market`` writes ``tif=None`` and ``entry_type="MARKET"``. ``limit`` writes
+``tif="GTD"`` with ``quick_limit_ttl_min``. Preview never writes ``GTC`` and
+never feeds TIF into execution.
 """
 
 from __future__ import annotations
@@ -48,7 +55,11 @@ from jarvise_assist.quick_review_ledger import (
     load_bot_ledger,
     review_key_fingerprint,
 )
-from jarvise_assist.quick_streak import max_consecutive_losses, streak_locked
+from jarvise_assist.quick_streak import (
+    QUICK_MAX_CONSEC_LOSSES_DEFAULT,
+    max_consecutive_losses,
+    streak_locked,
+)
 from jarvise_assist.quick_tp import tp2_price, tp2_problem
 from jarvise_assist.signals import build_existing_ideas
 from jarvise_assist.sizing import (
@@ -62,10 +73,10 @@ from jarvise_assist.sizing import (
 from jarvise_ingest.timeframes import INTERVAL_MS
 from jarvise_review.structure_gate import shadow_structure_gate
 
-REVIEW_RISK_CAP_PCT = Decimal("3.0")
 REVIEW_MARGIN_HARD_BLOCK_PCT = Decimal("40.0")
-REVIEW_STREAK_DEFAULT = 3
 REVIEW_OPEN_POSITION_CAP = 2
+QUICK_ENTRY_TYPES_DEFAULT = "market"
+QUICK_LIMIT_TTL_MIN_DEFAULT = 60
 PER_TRADE_RISK_MAX_PCT = Decimal("2.0")
 MARGIN_CAP_AVAILABLE_FRAC = Decimal("0.95")
 TP2_DEFAULT_R = Decimal("2")
@@ -817,6 +828,7 @@ def _build_preview(
             )
         )
 
+    entry_type, tif, limit_ttl = _preview_entry_tif(conn)
     return {
         "entry": str(entry),
         "sl": str(stop),
@@ -826,7 +838,9 @@ def _build_preview(
         "leverage": used_lev,
         "margin": str(margin),
         "margin_mode": "ISOLATED",
-        "tif": "GTC",
+        "tif": tif,
+        "entry_type": entry_type,
+        "quick_limit_ttl_min": limit_ttl,
         "units": {
             "entry": "USDT",
             "sl": "USDT",
@@ -867,14 +881,9 @@ def _apply_book_and_policy_gates(
     orders: list[dict[str, Any]],
     ledger: Any,
 ) -> None:
-    del positions, orders, settings
-    stored_streak = _read_inert_int(conn, "quick_max_consec_losses")
-    if policy.max_consec_losses is not None:
-        max_losses = int(policy.max_consec_losses)
-    elif stored_streak is not None:
-        max_losses = stored_streak
-    else:
-        max_losses = REVIEW_STREAK_DEFAULT
+    del positions, orders
+    live_streak = _live_streak_limit(conn)
+    max_losses = _effective_streak_limit(live_streak, policy.max_consec_losses)
     if ledger.lock_on:
         reasons.append(
             _reason("streak_lock", "block", source="assist_quick_streak_lock", value=1, limit=max_losses)
@@ -933,7 +942,8 @@ def _apply_book_and_policy_gates(
 
     if preview is None:
         return
-    review_cap = policy.risk_cap_pct if policy.risk_cap_pct is not None else REVIEW_RISK_CAP_PCT
+    live_cap = _live_review_risk_cap(cfg, settings)
+    review_cap = _effective_review_risk_cap(live_cap, policy.risk_cap_pct)
     new_risk = Decimal("0")
     try:
         new_risk = abs(Decimal(str(preview["entry"])) - Decimal(str(preview["sl"]))) * Decimal(
@@ -1141,7 +1151,9 @@ def _empty_preview(
         "leverage": None,
         "margin": None,
         "margin_mode": "ISOLATED",
-        "tif": "GTC",
+        "tif": None,
+        "entry_type": "MARKET",
+        "quick_limit_ttl_min": None,
         "units": {
             "entry": "USDT",
             "sl": "USDT",
@@ -1331,6 +1343,68 @@ def _read_groups(conn: sqlite3.Connection) -> tuple[tuple[str, tuple[str, ...]],
         return parse_groups_text(raw)
     except ValueError:
         return None
+
+
+def _live_streak_limit(conn: sqlite3.Connection) -> int:
+    stored = _read_inert_int(conn, "quick_max_consec_losses")
+    if stored is None:
+        return QUICK_MAX_CONSEC_LOSSES_DEFAULT
+    return stored
+
+
+def _effective_streak_limit(live: int, override: int | None) -> int:
+    if override is None:
+        return live
+    wanted = int(override)
+    if live == 0:
+        return wanted if wanted > 0 else 0
+    if wanted <= 0 or wanted > live:
+        return live
+    return wanted
+
+
+def _live_review_risk_cap(cfg: Mapping[str, Any], settings: Mapping[str, Any]) -> Decimal:
+    quick_cap = Decimal(str(cfg.get("quick_risk_cap_pct") or "1.0"))
+    portfolio_cap = portfolio_risk_cap_pct(Decimal(str(settings["risk_pct"])))
+    return min(quick_cap, portfolio_cap)
+
+
+def _effective_review_risk_cap(live: Decimal, override: Decimal | None) -> Decimal:
+    if override is None:
+        return live
+    wanted = Decimal(str(override))
+    if wanted > live:
+        return live
+    return wanted
+
+
+def _stored_setting_text(conn: sqlite3.Connection, key: str) -> str | None:
+    inert = _read_inert_text(conn, key)
+    if inert is not None:
+        return inert
+    if not _table_exists(conn, "assist_quick_config"):
+        return None
+    try:
+        row = conn.execute("SELECT value FROM assist_quick_config WHERE key=?", (key,)).fetchone()
+    except sqlite3.Error:
+        return None
+    return None if row is None else str(row[0])
+
+
+def _preview_entry_tif(conn: sqlite3.Connection) -> tuple[str, str | None, int | None]:
+    raw = _stored_setting_text(conn, "quick_entry_types")
+    types = QUICK_ENTRY_TYPES_DEFAULT if raw is None else raw.strip().lower()
+    parts = {part.strip() for part in types.split(",") if part.strip()}
+    if "limit" in parts:
+        ttl_raw = _stored_setting_text(conn, "quick_limit_ttl_min")
+        ttl = QUICK_LIMIT_TTL_MIN_DEFAULT
+        if ttl_raw is not None:
+            try:
+                ttl = int(ttl_raw)
+            except (TypeError, ValueError):
+                ttl = QUICK_LIMIT_TTL_MIN_DEFAULT
+        return "LIMIT", "GTD", ttl
+    return "MARKET", None, None
 
 
 def _read_inert_text(conn: sqlite3.Connection, key: str) -> str | None:

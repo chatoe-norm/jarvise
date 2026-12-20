@@ -26,6 +26,7 @@ from jarvise_assist.quick_groups import (
     groups_canonical_text,
     parse_groups_text,
 )
+from jarvise_assist.quick_streak import QUICK_MAX_CONSEC_LOSSES_DEFAULT
 
 InertKind = Literal["int", "codes", "enum", "decimal", "clock", "groups", "seconds_list"]
 
@@ -762,7 +763,7 @@ INERT_REGISTRY: tuple[InertSetting, ...] = (
     InertSetting(
         key="quick_max_consec_losses",
         alias="qstreak",
-        default=2,
+        default=QUICK_MAX_CONSEC_LOSSES_DEFAULT,
         minimum=0,
         maximum=20,
         help="Consecutive losing bot Quicks that stop new entries. 0 turns the lock off.",

@@ -8,6 +8,7 @@ from typing import Literal
 
 POLICY_DECIMAL_PREC = 28
 _POLICY_MONEY = Context(prec=POLICY_DECIMAL_PREC)
+QUICK_MAX_CONSEC_LOSSES_DEFAULT = 2
 
 TradeClass = Literal["loss", "win", "flat"]
 TradeRow = tuple[int, Decimal] | Sequence[object]
