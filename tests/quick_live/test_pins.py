@@ -463,6 +463,83 @@ def _assert_sample_hook(name: str, text: str) -> None:
     assert "schedule_confirm_sample(conn, intent)" in text
 
 
+_REVIEW_QUICK_LIVE_ALLOWLIST: dict[str, dict[str, frozenset[str]]] = {
+    "quick_review_service.py": {
+        "jarvise_assist.quick_live.policy": frozenset(
+            {
+                "cap_u",
+                "concurrency_blocks",
+                "cost_margin_c",
+                "day_cap_blocks_usdt",
+                "group_blocks",
+                "load_policy_settings",
+                "validate_invariants",
+            }
+        ),
+        "jarvise_assist.quick_live.settings_inert": frozenset({"inert_by_name", "inert_default"}),
+    },
+    "quick_review_ledger.py": {
+        "jarvise_assist.quick_live.day_record": frozenset({"_closed_rows", "policy_slot"}),
+        "jarvise_assist.quick_live.identity": frozenset({"key_fingerprint"}),
+        "jarvise_assist.quick_live.ledger": frozenset(
+            {
+                "_episodes",
+                "_fills",
+                "_funding_attributions",
+                "_funding_settles",
+                "_plan_rows",
+                "_settling",
+                "build_ledger_settings",
+                "day_gross_loss_usdt",
+                "fee_signed",
+                "load_ledger_settings",
+                "net_trade_amount",
+                "project",
+            }
+        ),
+        "jarvise_assist.quick_live.policy": frozenset({"day_window"}),
+    },
+}
+_REVIEW_BANNED_MODULES = (
+    "jarvise_assist.quick_live.client",
+    "jarvise_assist.quick_live.transport",
+    "jarvise_assist.quick_live.adapter",
+)
+
+
+def _review_quick_live_imports(path: Path) -> list[tuple[str, str]]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    found: list[tuple[str, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "jarvise_assist.quick_live" or alias.name.startswith(
+                    "jarvise_assist.quick_live."
+                ):
+                    found.append((alias.name, "*"))
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module == "jarvise_assist.quick_live" or node.module.startswith(
+                "jarvise_assist.quick_live."
+            ):
+                for alias in node.names:
+                    found.append((node.module, alias.name))
+    return found
+
+
+def _assert_review_allowlist(path: Path) -> None:
+    allowed = _REVIEW_QUICK_LIVE_ALLOWLIST[path.name]
+    text = path.read_text(encoding="utf-8")
+    assert "import quick_live" not in text, path
+    assert "from jarvise_assist import quick_live" not in text, path
+    assert "importlib" not in text, path
+    imports = _review_quick_live_imports(path)
+    assert imports, path
+    for module, name in imports:
+        assert name != "*", (path, module)
+        assert module in allowed, (path, module, name)
+        assert name in allowed[module], (path, module, name)
+
+
 def test_existing_src_does_not_import_quick_live() -> None:
     root = Path(__file__).resolve().parents[2] / "src"
     allowed = root / "jarvise" / "cli.py"
@@ -529,9 +606,57 @@ def test_existing_src_does_not_import_quick_live() -> None:
                 assert item.key not in text, (path, item.key)
                 assert item.alias not in text, (path, item.alias)
             continue
+        if path.name in _REVIEW_QUICK_LIVE_ALLOWLIST and path.parent.name == "jarvise_assist":
+            _assert_review_allowlist(path)
+            assert "parse_quick_execute_mode" not in text, path
+            continue
         assert "jarvise_assist.quick_live" not in text, path
         assert "import quick_live" not in text, path
         assert "parse_quick_execute_mode" not in text, path
+
+
+def test_review_import_does_not_load_trade_transport() -> None:
+    import os
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[2]
+    script = """
+import sys
+import jarvise_assist.quick_review_ledger
+import jarvise_assist.quick_review_service
+banned = (
+    "jarvise_assist.quick_live.client",
+    "jarvise_assist.quick_live.transport",
+    "jarvise_assist.quick_live.adapter",
+)
+loaded = [name for name in banned if name in sys.modules]
+trade = [
+    name
+    for name, module in list(sys.modules.items())
+    if name.startswith("jarvise_assist.quick_live")
+    and module is not None
+    and (
+        "BinanceTradeClient" in getattr(module, "__dict__", {})
+        or "build_trade_client" in getattr(module, "__dict__", {})
+    )
+]
+print("BANNED", loaded)
+print("TRADE", trade)
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(root / "src")
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+        cwd=str(root),
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "BANNED []" in result.stdout
+    assert "TRADE []" in result.stdout
 
 
 def test_main_paths_do_not_import_quick_repo() -> None:

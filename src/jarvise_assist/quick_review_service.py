@@ -48,10 +48,18 @@ from jarvise_assist.quick_groups import (
     group_of,
     parse_groups_text,
 )
-from jarvise_assist.quick_policy import expected_payable_funding, review_policy_invariants
+from jarvise_assist.quick_live.policy import (
+    cap_u,
+    concurrency_blocks,
+    cost_margin_c,
+    day_cap_blocks_usdt,
+    group_blocks,
+    load_policy_settings,
+    validate_invariants,
+)
+from jarvise_assist.quick_live.settings_inert import inert_default
 from jarvise_assist.quick_regime import quick_side_risk, quick_trend_4h
 from jarvise_assist.quick_review_ledger import (
-    day_cap_blocks_usdt,
     ledger_continues,
     load_bot_ledger,
     review_key_fingerprint,
@@ -80,9 +88,18 @@ QUICK_ENTRY_TYPES_DEFAULT = "market"
 QUICK_LIMIT_TTL_MIN_DEFAULT = 60
 PER_TRADE_RISK_MAX_PCT = Decimal("2.0")
 MARGIN_CAP_AVAILABLE_FRAC = Decimal("0.95")
-TP2_DEFAULT_R = Decimal("2")
-STREAK_MIN_R_DEFAULT = Decimal("0.1")
-MAX_CONCURRENT_DEFAULT = 2
+TP2_DEFAULT_R = Decimal(str(inert_default("quick_tp2_r")))
+STREAK_MIN_R_DEFAULT = Decimal(str(inert_default("quick_streak_min_r")))
+
+
+def _inert_int(key: str) -> int:
+    value = inert_default(key)
+    if type(value) is not int:
+        raise TypeError(key)
+    return value
+
+
+MAX_CONCURRENT_DEFAULT = _inert_int("quick_max_concurrent")
 SHADOW_BARS = 300
 SHADOW_BARS_1H = 200
 
@@ -983,7 +1000,7 @@ def _apply_book_and_policy_gates(
     if max_concurrent is None:
         max_concurrent = MAX_CONCURRENT_DEFAULT
     held = int(book["count"])
-    if max_concurrent >= 1 and held >= max_concurrent:
+    if max_concurrent >= 1 and concurrency_blocks(held, max_concurrent):
         reasons.append(
             _reason(
                 "max_concurrent", "block", source="quick_max_concurrent", value=held, limit=max_concurrent
@@ -1003,14 +1020,17 @@ def _apply_book_and_policy_gates(
     if groups is not None and side in {"long", "short"}:
         mine = group_of(symbol, groups)
         if mine is not None:
-            group_cap = _read_inert_int(conn, "quick_group_same_dir_cap") or 1
+            group_cap = _read_inert_int(conn, "quick_group_same_dir_cap") or int(
+                _inert_int("quick_group_same_dir_cap")
+            )
             same_side_cap = int(cfg.get("quick_same_side_cap") or 2)
             limit = min(group_cap, same_side_cap)
-            held_group = 0
-            for row_symbol, row_side in book["rows"]:
-                if row_side == side and group_of(row_symbol, groups) == mine:
-                    held_group += 1
-            if held_group >= limit:
+            if group_blocks(list(book["rows"]), symbol, side, group_cap, same_side_cap, groups):
+                held_group = sum(
+                    1
+                    for row_symbol, row_side in book["rows"]
+                    if row_side == side and group_of(row_symbol, groups) == mine
+                )
                 reasons.append(
                     _reason(
                         "group_cap", "block", source="quick_group_same_dir_cap", value=held_group, limit=limit
@@ -1109,9 +1129,9 @@ def _risk_gates(
             proposed / ledger.day_unit,
             ledger.day_unit,
             ledger.day_equity,
-            Decimal("2") if cap_r is None else cap_r,
-            Decimal("1.0") if cap_pct is None else cap_pct,
-            Decimal("2") if tol is None else tol,
+            Decimal(str(inert_default("quick_day_loss_cap_r"))) if cap_r is None else cap_r,
+            Decimal(str(inert_default("quick_day_loss_cap_pct"))) if cap_pct is None else cap_pct,
+            Decimal(str(inert_default("quick_cap_tol_pct"))) if tol is None else tol,
         )
     except (ValueError, InvalidOperation, AttributeError):
         reasons.append(_reason("settings_missing", "block", source="day_cap"))
@@ -1123,7 +1143,7 @@ def _risk_gates(
                 "block",
                 source="quick_day_loss_cap_r",
                 value=str(ledger.day_loss_usdt),
-                limit=str(cap_r if cap_r is not None else Decimal("2")),
+                limit=str(cap_r if cap_r is not None else inert_default("quick_day_loss_cap_r")),
             )
         )
 
@@ -1542,21 +1562,53 @@ def _apply_policy_invariants(
     reasons: list[dict[str, Any]],
 ) -> None:
     cap_r = _setting_decimal(
-        conn, "quick_day_loss_cap_r", Decimal("2"), minimum=Decimal("0"), maximum=Decimal("10")
+        conn,
+        "quick_day_loss_cap_r",
+        Decimal(str(inert_default("quick_day_loss_cap_r"))),
+        minimum=Decimal("0"),
+        maximum=Decimal("10"),
     )
     cap_pct = _setting_decimal(
-        conn, "quick_day_loss_cap_pct", Decimal("1.0"), minimum=Decimal("0"), maximum=Decimal("10")
+        conn,
+        "quick_day_loss_cap_pct",
+        Decimal(str(inert_default("quick_day_loss_cap_pct"))),
+        minimum=Decimal("0"),
+        maximum=Decimal("10"),
     )
     tol = _setting_decimal(
-        conn, "quick_cap_tol_pct", Decimal("2"), minimum=Decimal("0"), maximum=Decimal("10")
+        conn,
+        "quick_cap_tol_pct",
+        Decimal(str(inert_default("quick_cap_tol_pct"))),
+        minimum=Decimal("0"),
+        maximum=Decimal("10"),
     )
-    concurrent = _setting_int(conn, "quick_max_concurrent", MAX_CONCURRENT_DEFAULT, minimum=1, maximum=5)
+    concurrent = _setting_int(
+        conn,
+        "quick_max_concurrent",
+        MAX_CONCURRENT_DEFAULT,
+        minimum=1,
+        maximum=5,
+    )
     cost = _setting_decimal(
-        conn, "quick_cost_notional_per_u", Decimal("10"), minimum=Decimal("1"), maximum=Decimal("100")
+        conn,
+        "quick_cost_notional_per_u",
+        Decimal(str(inert_default("quick_cost_notional_per_u"))),
+        minimum=Decimal("1"),
+        maximum=Decimal("100"),
     )
-    horizon = _setting_int(conn, "quick_funding_horizon_h", 8, minimum=0, maximum=24)
+    horizon = _setting_int(
+        conn,
+        "quick_funding_horizon_h",
+        _inert_int("quick_funding_horizon_h"),
+        minimum=0,
+        maximum=24,
+    )
     funding = _setting_decimal(
-        conn, "quick_funding_est_bps_per_8h", Decimal("1"), minimum=Decimal("0"), maximum=Decimal("50")
+        conn,
+        "quick_funding_est_bps_per_8h",
+        Decimal(str(inert_default("quick_funding_est_bps_per_8h"))),
+        minimum=Decimal("0"),
+        maximum=Decimal("50"),
     )
     fee = Decimal(str(cfg.get("quick_fee_bps_per_side") or "6"))
     frozen_risk = _frozen_risk_pct(ledger, Decimal("0"))
@@ -1566,20 +1618,22 @@ def _apply_policy_invariants(
         return
     failed: list[str] = []
     try:
+        settings = load_policy_settings(
+            {
+                "quick_day_loss_cap_r": str(cap_r),
+                "quick_day_loss_cap_pct": str(cap_pct),
+                "quick_cap_tol_pct": str(tol),
+                "quick_max_concurrent": str(concurrent),
+                "quick_cost_notional_per_u": str(cost),
+                "quick_funding_horizon_h": str(horizon),
+                "quick_funding_est_bps_per_8h": str(funding),
+            }
+        )
+        _cap = cap_u(settings, current_risk)
+        _margin = cost_margin_c(settings, fee)
+        del _cap, _margin
         for risk in (current_risk, frozen_risk):
-            failed.extend(
-                review_policy_invariants(
-                    day_loss_cap_r=cap_r,  # type: ignore[arg-type]
-                    day_loss_cap_pct=cap_pct,  # type: ignore[arg-type]
-                    cap_tol_pct=tol,  # type: ignore[arg-type]
-                    max_concurrent=concurrent,  # type: ignore[arg-type]
-                    cost_notional_per_u=cost,  # type: ignore[arg-type]
-                    funding_horizon_h=horizon,  # type: ignore[arg-type]
-                    funding_est_bps_per_8h=funding,  # type: ignore[arg-type]
-                    risk_pct=risk,
-                    fee_bps_per_side=fee,
-                )
-            )
+            failed.extend(validate_invariants(settings, risk, fee))
     except (InvalidOperation, ValueError, TypeError):
         reasons.append(_reason("policy_invalid", "block", source="quick_policy"))
         return
@@ -1589,10 +1643,32 @@ def _apply_policy_invariants(
         )
 
 
+def expected_payable_funding(
+    *,
+    notional: Decimal,
+    funding_est_bps_per_8h: Decimal,
+    funding_horizon_h: int,
+) -> Decimal:
+    """Expected funding cost. A receipt is not a credit."""
+    if notional <= 0 or funding_est_bps_per_8h <= 0 or funding_horizon_h <= 0:
+        return Decimal("0")
+    return notional * funding_est_bps_per_8h / Decimal("10000") * Decimal(funding_horizon_h) / Decimal("8")
+
+
 def _proposed_funding(conn: sqlite3.Connection, notional: Decimal, reasons: list[dict[str, Any]]) -> Decimal:
-    horizon = _setting_int(conn, "quick_funding_horizon_h", 8, minimum=0, maximum=24)
+    horizon = _setting_int(
+        conn,
+        "quick_funding_horizon_h",
+        _inert_int("quick_funding_horizon_h"),
+        minimum=0,
+        maximum=24,
+    )
     funding = _setting_decimal(
-        conn, "quick_funding_est_bps_per_8h", Decimal("1"), minimum=Decimal("0"), maximum=Decimal("50")
+        conn,
+        "quick_funding_est_bps_per_8h",
+        Decimal(str(inert_default("quick_funding_est_bps_per_8h"))),
+        minimum=Decimal("0"),
+        maximum=Decimal("50"),
     )
     if horizon is None or funding is None:
         reasons.append(_reason("policy_invalid", "block", source="quick_funding"))

@@ -48,13 +48,13 @@ QM-1 is the only named Quick Menu step with implementation evidence.
 | Path | Role |
 | --- | --- |
 | `src/jarvise_assist/quick_review_service.py` | `review_symbol`, `preview_order`, review gates, 9-field preview. |
-| `src/jarvise_assist/quick_review_ledger.py` | SELECT-only Bot Quick ledger projection. |
+| `src/jarvise_assist/quick_review_ledger.py` | SELECT-only Bot Quick ledger. Reads canonical admission through the allowlist below. |
 | `src/jarvise_assist/quick_streak.py` | Pure consecutive-loss helpers and `QUICK_MAX_CONSEC_LOSSES_DEFAULT = 2`. No `quick_live` import. |
 | `src/jarvise_assist/quick_tp.py` | Pure TP ladder maths. No `quick_live` import. |
 | `src/jarvise_assist/quick_groups.py` | Pure correlation-group helpers. No `quick_live` import. |
 | `src/jarvise_assist/quick_live/settings_inert.py` | Live registry. Imports the streak default from `quick_streak.py`. Value stays 2. |
 | `tests/test_quick_review_service.py` | Read-only, fail-closed, and preview tests. |
-| `tests/quick_live/test_pins.py` | Existing pin: non-`quick_live` `src` must not import `jarvise_assist.quick_live`, with the named allowlist. |
+| `tests/quick_live/test_pins.py` | Pin: non-`quick_live` `src` must not import `jarvise_assist.quick_live`, except the named review allowlist. |
 
 PR #536 also extracts the pure helpers so live modules can re-export them. That extraction is part of the unmerged code PR. This docs PR does not repeat it.
 
@@ -84,7 +84,30 @@ Owner-approved 2026-12-20. Preview must match the live gates.
 | Portfolio cap | `portfolio_risk_cap_pct(assist risk_pct)` | Independent `portfolio_cap` block |
 | Margin hard block | 40% combined margin after rounding | Stricter than live; informational |
 
-`QUICK_MAX_CONSEC_LOSSES_DEFAULT = 2` lives in `quick_streak.py`. `settings_inert.py` and `quick_review_service.py` import that constant. Preview does not import `quick_live`. A parity test pins the live registry default to 2.
+`QUICK_MAX_CONSEC_LOSSES_DEFAULT = 2` lives in `quick_streak.py`. `settings_inert.py` and `quick_review_service.py` import that constant. A parity test pins the live registry default to 2.
+
+### Canonical admission allowlist
+
+Owner decision 2026-12-20: QM-1 preview reads canonical admission through an explicit allowlist. Only `quick_review_service.py` and `quick_review_ledger.py` may import `quick_live`, and only these symbols. Every other `src` import of `quick_live` still fails. Preview stays read-only, informational, and uncalled. `quick_live` production code is unchanged.
+
+`quick_review_service.py`:
+
+- `policy.load_policy_settings`, `policy.validate_invariants`, `policy.cap_u`, `policy.cost_margin_c`
+- `policy.day_cap_blocks_usdt`, `policy.group_blocks`, `policy.concurrency_blocks`
+- `settings_inert.inert_by_name`, `settings_inert.inert_default`
+
+`quick_review_ledger.py`:
+
+- `ledger.project`, `ledger.load_ledger_settings`, `ledger.build_ledger_settings`, `ledger.day_gross_loss_usdt`
+- `ledger.fee_signed`, `ledger.net_trade_amount`
+- `ledger._episodes`, `ledger._settling`, `ledger._plan_rows`, `ledger._fills`, `ledger._funding_settles`, `ledger._funding_attributions`
+- `day_record.policy_slot`, `day_record._closed_rows`
+- `policy.day_window`
+- `identity.key_fingerprint`
+
+A missing inert table uses `build_ledger_settings(None)`. When the table exists, review calls `load_ledger_settings(conn)`. A bad stored value, or a stored key outside the inert registry, fails closed as `ledger_unreadable`.
+
+Review-only gates stay in the service: the 40% margin block, the 2-position cap, and tighten-only `ReviewPolicy`. `assess_policy`, `_day_record`, and `evaluate` are not called. The day record and streak lock stay SELECT-only reads.
 
 Stored streak `0` stays off. Loosening live gates, for example 3 losses or 3%, is a separate owner decision and is not part of QM.
 
@@ -166,7 +189,9 @@ Each item records the earlier disagreement and the decision that resolved it.
 - [`tests/test_quick_review_service.py`](https://github.com/chatoe-norm/jarvise/blob/feat/qm-1-quick-review-preview-service/tests/test_quick_review_service.py) `test_service_does_not_import_quick_live_or_trade_client` on PR #536 repeats that ban for the review module.
 - [`AGENTS.md`](../../../AGENTS.md) does not name that import ban.
 
-Resolved by owner decision 2: `QUICK_MAX_CONSEC_LOSSES_DEFAULT = 2` lives in `quick_streak.py`. `settings_inert.py` and `quick_review_service.py` import it. That is a single source, with no `quick_live` import violation, plus a parity test.
+Resolved by owner decision 2: `QUICK_MAX_CONSEC_LOSSES_DEFAULT = 2` lives in `quick_streak.py`. `settings_inert.py` and `quick_review_service.py` import it. That is a single source, plus a parity test.
+
+A later owner decision on 2026-12-20 replaces the blanket import ban for the two review modules. They may import only the symbols in the canonical admission allowlist.
 
 ### 2. PR #536 body versus option B — resolved
 
@@ -209,7 +234,8 @@ Resolved by owner decisions 3 and 6: no `GTC`. The PR #536 docstring and body dr
 ## Owner decisions
 
 1. **Approved.** Option B, including the non-relaxing override invariant, is the QM-1 preview contract.
-2. **Approved.** `QUICK_MAX_CONSEC_LOSSES_DEFAULT = 2` lives in `quick_streak.py`. `settings_inert.py` and `quick_review_service.py` import it. Single source, no `quick_live` import violation, plus a parity test.
+2. **Approved.** `QUICK_MAX_CONSEC_LOSSES_DEFAULT = 2` lives in `quick_streak.py`. `settings_inert.py` and `quick_review_service.py` import it. Single source, plus a parity test.
+8. **Approved 2026-12-20.** QM-1 preview reads canonical admission through the allowlist in this spec. The duplicated projection is removed. Preview stays read-only and uncalled.
 3. **Approved.** No `GTC`. Preview follows `quick_entry_types`: `market` → `tif` null / `MARKET`; `limit` → `tif=GTD` / `quick_limit_ttl_min`.
 4. **PENDING.** Later QM steps are named by the owner. Agents do not invent them.
 5. **Approved.** Fallback and invariant fixes land on PR #536 before merge.
