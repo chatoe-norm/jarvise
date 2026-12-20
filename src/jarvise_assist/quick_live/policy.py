@@ -78,6 +78,7 @@ from decimal import Context, Decimal, localcontext
 from typing import Literal
 from zoneinfo import ZoneInfo
 
+from jarvise_assist.quick_groups import group_of as group_of
 from jarvise_assist.quick_live.settings_inert import (
     GroupList,
     groups_canonical_text,
@@ -90,6 +91,18 @@ from jarvise_assist.quick_live.settings_inert import (
     parse_inert_groups,
     parse_inert_int,
     parse_stored_inert,
+)
+from jarvise_assist.quick_streak import (
+    classify_trade as classify_trade,
+)
+from jarvise_assist.quick_streak import (
+    consecutive_losses as consecutive_losses,
+)
+from jarvise_assist.quick_streak import (
+    max_consecutive_losses as max_consecutive_losses,
+)
+from jarvise_assist.quick_streak import (
+    streak_locked as streak_locked,
 )
 
 logger = logging.getLogger(__name__)
@@ -546,162 +559,6 @@ def day_cap_blocks_usdt(
         room = min(legs) * (_ONE + tol / _HUNDRED)
         total = loss + (exposure + proposed) * unit
         return total > room
-
-
-def classify_trade(net_r: Decimal, min_r: Decimal) -> TradeClass:
-    """``loss`` when ``net_r <= -min_r``, ``win`` when ``net_r >= +min_r``, else ``flat``.
-
-    ``net_r`` is already in the trade's own planned R. When both predicates
-    match, which is only ``net_r == 0`` and ``min_r == 0``, the trade is
-    ``flat`` so an exact zero neither extends nor resets the streak. The
-    negation uses ``POLICY_DECIMAL_PREC``.
-    """
-    with localcontext(_POLICY_MONEY):
-        return _classify_trade(net_r, min_r)
-
-
-def _classify_trade(net_r: Decimal, min_r: Decimal) -> TradeClass:
-    """Same rules as ``classify_trade``. The caller owns the decimal context."""
-    net = _decimal(net_r, "net_r")
-    band = _decimal(min_r, "min_r")
-    if band < 0:
-        raise ValueError("min_r")
-    is_loss = net <= -band
-    is_win = net >= band
-    if is_loss and is_win:
-        return "flat"
-    if is_loss:
-        return "loss"
-    if is_win:
-        return "win"
-    return "flat"
-
-
-def consecutive_losses(
-    trades: Sequence[TradeRow],
-    *,
-    day_start_ms: int,
-    reenable_baseline_ms: int,
-    min_r: Decimal,
-) -> int:
-    """Count the trailing losses at or after ``max(day_start_ms, reenable_baseline_ms)``.
-
-    Trades are ordered by ``closed_ms``, then by descending ``net_r``, so a
-    loss at the same ``closed_ms`` counts after a win or a flat. Both input
-    orders give the same count. A win resets the count to 0. A flat trade
-    neither extends nor resets it. Trades closed before the cutoff are
-    ignored. A trade closed exactly at the cutoff still counts, including
-    exactly at ``reenable_baseline_ms``. PR-7b stamps that baseline after the
-    last close it wants to forgive. ``net_r`` is the trade's own planned R.
-
-    The count is the trailing tally only. ``max_consecutive_losses`` is the
-    latch: a later win resets this tally and does not clear that peak.
-
-    Each row is a 2-item sequence: a tuple, a list, or a namedtuple. A wrong
-    shape raises ``ValueError("trade_row")``. Every ``net_r`` is checked
-    before ordering. It must be a finite ``Decimal``. Anything else raises
-    ``ValueError("net_r")``, including a trade closed before the cutoff.
-    The cutoff, the order, and each classification share one
-    ``decimal.localcontext`` at ``POLICY_DECIMAL_PREC``.
-    """
-    if type(day_start_ms) is not int or type(reenable_baseline_ms) is not int:
-        raise TypeError("day_start_ms")
-    checked = tuple(_trade_row(item) for item in trades)
-    with localcontext(_POLICY_MONEY):
-        cutoff = day_start_ms if day_start_ms >= reenable_baseline_ms else reenable_baseline_ms
-        ordered = sorted(checked, key=lambda item: (item[0], -item[1]))
-        count = 0
-        for closed_ms, net_r in ordered:
-            if closed_ms < cutoff:
-                continue
-            kind = _classify_trade(net_r, min_r)
-            if kind == "loss":
-                count += 1
-            elif kind == "win":
-                count = 0
-        return count
-
-
-def max_consecutive_losses(
-    trades: Sequence[TradeRow],
-    *,
-    day_start_ms: int,
-    reenable_baseline_ms: int,
-    min_r: Decimal,
-) -> int:
-    """Peak running loss count at or after ``max(day_start_ms, reenable_baseline_ms)``.
-
-    Ordering and the cutoff match ``consecutive_losses``. A loss raises the
-    running count and the peak. A win resets the running count and leaves the
-    peak. A flat does neither. A later win therefore does not clear a latch
-    that an earlier prefix already reached. A trade closed exactly at
-    ``reenable_baseline_ms`` still counts.
-    """
-    if type(day_start_ms) is not int or type(reenable_baseline_ms) is not int:
-        raise TypeError("day_start_ms")
-    checked = tuple(_trade_row(item) for item in trades)
-    with localcontext(_POLICY_MONEY):
-        cutoff = day_start_ms if day_start_ms >= reenable_baseline_ms else reenable_baseline_ms
-        ordered = sorted(checked, key=lambda item: (item[0], -item[1]))
-        running = 0
-        peak = 0
-        for closed_ms, net_r in ordered:
-            if closed_ms < cutoff:
-                continue
-            kind = _classify_trade(net_r, min_r)
-            if kind == "loss":
-                running += 1
-                if running > peak:
-                    peak = running
-            elif kind == "win":
-                running = 0
-        return peak
-
-
-def _trade_row(item: object) -> tuple[int, Decimal]:
-    """One ``(closed_ms, net_r)`` row.
-
-    A tuple, a list, or a namedtuple of length 2 is accepted. ``str`` and
-    ``bytes`` are the wrong shape and raise ``ValueError("trade_row")``. A
-    non-finite ``net_r`` raises ``ValueError("net_r")``.
-    """
-    if isinstance(item, (str, bytes)) or not isinstance(item, Sequence):
-        raise ValueError("trade_row")
-    if len(item) != 2:
-        raise ValueError("trade_row")
-    closed_ms, net_r = item[0], item[1]
-    if type(closed_ms) is not int:
-        raise TypeError("closed_ms")
-    if type(net_r) is not Decimal or not net_r.is_finite():
-        raise ValueError("net_r")
-    return closed_ms, net_r
-
-
-def streak_locked(count: int, max_losses: int) -> bool:
-    """True when ``count >= max_losses``. ``max_losses`` of 0 is off and never locks."""
-    if type(count) is not int or type(max_losses) is not int:
-        raise TypeError("streak")
-    if count < 0 or max_losses < 0:
-        raise ValueError("streak")
-    if max_losses == 0:
-        return False
-    return count >= max_losses
-
-
-def group_of(symbol: str, groups: Sequence[tuple[str, tuple[str, ...]]]) -> str | None:
-    """Group name for ``symbol``, or ``None`` when the symbol is in no group.
-
-    A symbol listed twice raises ``ValueError``. Matching is case-sensitive.
-    """
-    if type(symbol) is not str:
-        raise TypeError("symbol")
-    found: str | None = None
-    for name, symbols in groups:
-        if symbol in symbols:
-            if found is not None:
-                raise ValueError("quick_corr_groups")
-            found = name
-    return found
 
 
 def concurrency_blocks(held_slots: int, max_concurrent: int) -> bool:
