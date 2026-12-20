@@ -86,13 +86,11 @@ def _service_kwargs(
     entry: str | None,
     stop: str | None,
     leverage: int | None,
-    risk_pct: str | None,
 ) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "entry": entry,
         "stop": stop,
         "leverage": leverage,
-        "risk_pct": risk_pct,
     }
     if reader is not None:
         kwargs["reader"] = reader
@@ -146,13 +144,12 @@ def _review_worker(
     entry: str | None,
     stop: str | None,
     leverage: int | None,
-    risk_pct: str | None,
 ) -> dict[str, Any]:
     return review_symbol(
         db_path(),
         symbol,
         side=side,
-        **_service_kwargs(entry=entry, stop=stop, leverage=leverage, risk_pct=risk_pct),
+        **_service_kwargs(entry=entry, stop=stop, leverage=leverage),
     )
 
 
@@ -162,13 +159,12 @@ def _preview_worker(
     entry: str | None,
     stop: str | None,
     leverage: int | None,
-    risk_pct: str | None,
 ) -> dict[str, Any]:
     return preview_order(
         db_path(),
         symbol,
         side,
-        **_service_kwargs(entry=entry, stop=stop, leverage=leverage, risk_pct=risk_pct),
+        **_service_kwargs(entry=entry, stop=stop, leverage=leverage),
     )
 
 
@@ -189,11 +185,10 @@ async def api_quick_review(
     entry: str | None = Query(None),
     stop: str | None = Query(None),
     leverage: int | None = Query(None, ge=1, le=125),
-    risk_pct: str | None = Query(None),
     _: None = Depends(require_auth),
 ) -> dict[str, Any]:
     normalized = _normalize_symbol(symbol)
-    return await asyncio.to_thread(_review_worker, normalized, side, entry, stop, leverage, risk_pct)
+    return await asyncio.to_thread(_review_worker, normalized, side, entry, stop, leverage)
 
 
 @router.get("/api/quick/preview")
@@ -203,8 +198,7 @@ async def api_quick_preview(
     entry: str | None = Query(None),
     stop: str | None = Query(None),
     leverage: int | None = Query(None, ge=1, le=125),
-    risk_pct: str | None = Query(None),
     _: None = Depends(require_auth),
 ) -> dict[str, Any]:
     normalized = _normalize_symbol(symbol)
-    return await asyncio.to_thread(_preview_worker, normalized, side, entry, stop, leverage, risk_pct)
+    return await asyncio.to_thread(_preview_worker, normalized, side, entry, stop, leverage)

@@ -55,8 +55,9 @@ Shared rules:
 - `symbol`: strip and upper-case, then must match `^[A-Z0-9]+USDT$`. Otherwise 422.
 - `leverage`: `int | None`, `ge=1`, `le=125`. A non-int never reaches `preview_order`.
 - `limit`: `int`, default `SHADOW_BARS_1H`, `ge=1`, `le=SHADOW_BARS_1H`.
-- `entry`, `stop`, and `risk_pct` stay strings and pass through to the service.
+- `entry` and `stop` stay strings and pass through to the service.
 - Money fields stay strings in JSON.
+- `risk_pct` is not exposed; preview sizes with the live Quick risk (Option B).
 
 Invalid query params return 422. A structured fail-closed service payload returns 200.
 
@@ -83,13 +84,13 @@ If `symbol` is set, the response also includes `klines` from `load_1h_klines(sym
 
 ### `GET /api/quick/review`
 
-Required `symbol`. Optional `side`, `entry`, `stop`, `leverage`, `risk_pct`.
+Required `symbol`. Optional `side`, `entry`, `stop`, `leverage`.
 
 Calls `review_symbol(db_path(), ...)` and returns `decision`, `reasons`, `freshness`, and `preview`.
 
 ### `GET /api/quick/preview`
 
-Required `symbol` and `side`. Optional `entry`, `stop`, `leverage`, `risk_pct`.
+Required `symbol` and `side`. Optional `entry`, `stop`, `leverage`.
 
 Calls `preview_order(db_path(), ...)` and returns the Option B payload unchanged.
 

@@ -216,8 +216,8 @@ def test_review_and_preview_keep_option_b_fields(monkeypatch: pytest.MonkeyPatch
     def fake_preview(*_args: Any, **kwargs: Any) -> dict[str, Any]:
         assert kwargs["entry"] == "100.5"
         assert kwargs["stop"] == "99.25"
-        assert kwargs["risk_pct"] == "0.5"
         assert kwargs["leverage"] == 5
+        assert "risk_pct" not in kwargs
         return dict(preview)
 
     def fake_review(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
@@ -231,7 +231,7 @@ def test_review_and_preview_keep_option_b_fields(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(quick_api, "preview_order", fake_preview)
     monkeypatch.setattr(quick_api, "review_symbol", fake_review)
     review = _client().get(
-        "/api/quick/review?symbol=BTCUSDT&side=long&entry=100.5&stop=99.25&leverage=5&risk_pct=0.5",
+        "/api/quick/review?symbol=BTCUSDT&side=long&entry=100.5&stop=99.25&leverage=5",
         headers=_auth_headers(),
     )
     assert review.status_code == 200
@@ -247,7 +247,7 @@ def test_review_and_preview_keep_option_b_fields(monkeypatch: pytest.MonkeyPatch
     assert nested["entry_type"] == "MARKET"
 
     preview_resp = _client().get(
-        "/api/quick/preview?symbol=BTCUSDT&side=long&entry=100.5&stop=99.25&leverage=5&risk_pct=0.5",
+        "/api/quick/preview?symbol=BTCUSDT&side=long&entry=100.5&stop=99.25&leverage=5",
         headers=_auth_headers(),
     )
     assert preview_resp.status_code == 200
@@ -257,6 +257,45 @@ def test_review_and_preview_keep_option_b_fields(monkeypatch: pytest.MonkeyPatch
         assert isinstance(preview_body[field], str)
     assert preview_body["tif"] is None
     assert preview_body["entry_type"] == "MARKET"
+
+
+def test_review_ignores_caller_risk_pct(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_auth(monkeypatch)
+    recorded: dict[str, Any] = {}
+
+    def fake_review(*_args: Any, **kwargs: Any) -> dict[str, Any]:
+        recorded.update(kwargs)
+        return {
+            "decision": "unavailable",
+            "reasons": [{"code": "settings_missing"}],
+            "freshness": {},
+            "preview": None,
+        }
+
+    monkeypatch.setattr(quick_api, "review_symbol", fake_review)
+    resp = _client().get(
+        "/api/quick/review?symbol=BTCUSDT&side=long&risk_pct=1.9",
+        headers=_auth_headers(),
+    )
+    assert resp.status_code == 200
+    assert "risk_pct" not in recorded
+
+
+def test_preview_ignores_caller_risk_pct(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_auth(monkeypatch)
+    recorded: dict[str, Any] = {}
+
+    def fake_preview(*_args: Any, **kwargs: Any) -> dict[str, Any]:
+        recorded.update(kwargs)
+        return _option_b_preview()
+
+    monkeypatch.setattr(quick_api, "preview_order", fake_preview)
+    resp = _client().get(
+        "/api/quick/preview?symbol=BTCUSDT&side=long&risk_pct=1.9",
+        headers=_auth_headers(),
+    )
+    assert resp.status_code == 200
+    assert "risk_pct" not in recorded
 
 
 def test_review_and_preview_fail_closed_on_missing_db(monkeypatch: pytest.MonkeyPatch) -> None:
