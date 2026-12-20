@@ -517,7 +517,6 @@ _LEDGER_QUICK_LIVE = {
         "project",
     },
     "jarvise_assist.quick_live.policy": {"day_window"},
-    "jarvise_assist.quick_live.settings_inert": {"inert_by_name"},
 }
 
 
@@ -1279,7 +1278,7 @@ def test_combined_warn_includes_same_side_exposure(tmp_path: Path) -> None:
 def test_marketable_limits_and_leverage_cap(tmp_path: Path) -> None:
     path = _db(tmp_path, cap="5.0")
     _raise_live_caps(path)
-    _set_inert(path, "quick_entry_types", "limit")
+    _set_config(path, "quick_entry_types", "limit")
     long_hit = _preview(
         path, entry=Decimal("100.01"), reader=FakeReader(bid=Decimal("99.99"), ask=Decimal("100.01"))
     )
@@ -3338,13 +3337,7 @@ def test_preview_tif_follows_quick_entry_types(tmp_path: Path) -> None:
     assert market["tif"] is None
     assert market["entry_type"] == "MARKET"
 
-    conn = sqlite3.connect(path)
-    conn.execute(
-        "INSERT OR REPLACE INTO assist_quick_inert_setting (key, value, source, updated_at_ms) VALUES (?, ?, 'test', ?)",
-        ("quick_entry_types", "limit", _NOW),
-    )
-    conn.commit()
-    conn.close()
+    _set_config(path, "quick_entry_types", "limit")
     limit = _preview(path)
     assert limit["tif"] == "GTD"
     assert limit["entry_type"] == "LIMIT"
@@ -3405,6 +3398,18 @@ def _set_inert(path: Path, key: str, value: str) -> None:
     try:
         conn.execute(
             "INSERT OR REPLACE INTO assist_quick_inert_setting (key, value, source, updated_at_ms) VALUES (?, ?, 'test', ?)",
+            (key, value, _NOW),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _set_config(path: Path, key: str, value: str) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO assist_quick_config (key, value, updated_at_ms) VALUES (?, ?, ?)",
             (key, value, _NOW),
         )
         conn.commit()
@@ -3575,8 +3580,8 @@ def test_stored_streak_zero_stays_off_and_missing_defaults_to_two(tmp_path: Path
 def test_invalid_limit_ttl_fails_closed(tmp_path: Path, raw: str) -> None:
     path = _db(tmp_path, cap="5.0")
     _raise_live_caps(path)
-    _set_inert(path, "quick_entry_types", "limit")
-    _set_inert(path, "quick_limit_ttl_min", raw)
+    _set_config(path, "quick_entry_types", "limit")
+    _set_config(path, "quick_limit_ttl_min", raw)
     result = _preview(path)
     assert result["can_submit"] is False
 
@@ -3585,8 +3590,8 @@ def test_invalid_limit_ttl_fails_closed(tmp_path: Path, raw: str) -> None:
 def test_valid_limit_ttl_is_kept(tmp_path: Path, raw: str, expected: int) -> None:
     path = _db(tmp_path, cap="5.0")
     _raise_live_caps(path)
-    _set_inert(path, "quick_entry_types", "limit")
-    _set_inert(path, "quick_limit_ttl_min", raw)
+    _set_config(path, "quick_entry_types", "limit")
+    _set_config(path, "quick_limit_ttl_min", raw)
     result = _preview(path)
     assert result["entry_type"] == "LIMIT"
     assert result["tif"] == "GTD"
@@ -3596,7 +3601,7 @@ def test_valid_limit_ttl_is_kept(tmp_path: Path, raw: str, expected: int) -> Non
 def test_missing_limit_ttl_defaults_to_sixty(tmp_path: Path) -> None:
     path = _db(tmp_path, cap="5.0")
     _raise_live_caps(path)
-    _set_inert(path, "quick_entry_types", "limit")
+    _set_config(path, "quick_entry_types", "limit")
     result = _preview(path)
     assert result["entry_type"] == "LIMIT"
     assert result["tif"] == "GTD"
@@ -3606,7 +3611,7 @@ def test_missing_limit_ttl_defaults_to_sixty(tmp_path: Path) -> None:
 def test_invalid_entry_type_fails_closed(tmp_path: Path) -> None:
     path = _db(tmp_path, cap="5.0")
     _raise_live_caps(path)
-    _set_inert(path, "quick_entry_types", "stop")
+    _set_config(path, "quick_entry_types", "stop")
     result = _preview(path)
     assert result["can_submit"] is False
 
@@ -3692,7 +3697,7 @@ def test_limit_preview_refuses_marketable_prices(
         pytest.skip("short crossing case uses bid")
     path = _db(tmp_path, cap="5.0")
     _raise_live_caps(path)
-    _set_inert(path, "quick_entry_types", "limit")
+    _set_config(path, "quick_entry_types", "limit")
     result = _preview(
         path,
         side=side,
@@ -5282,6 +5287,25 @@ def test_invalid_quarantine_scope_fails_closed(tmp_path: Path) -> None:
     assert ledger.ok is False
     result = _preview(path)
     assert result["can_submit"] is False
+
+
+def test_unknown_inert_key_fails_closed_like_live(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _set_inert(path, "quick_entry_types", "limit")
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        with pytest.raises(ValueError):
+            load_ledger_settings(conn)
+    finally:
+        conn.close()
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is False
+    assert ledger.reason == "ledger_unreadable"
+    result = _preview(path)
+    assert result["can_submit"] is False
+    assert _codes(result) & {"settings_missing", "ledger_unreadable"}
 
 
 def test_cross_day_bot_exposure_uses_frozen_unit_for_day_cap(tmp_path: Path) -> None:

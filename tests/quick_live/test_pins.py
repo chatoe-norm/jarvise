@@ -498,7 +498,6 @@ _REVIEW_QUICK_LIVE_ALLOWLIST: dict[str, dict[str, frozenset[str]]] = {
             }
         ),
         "jarvise_assist.quick_live.policy": frozenset({"day_window"}),
-        "jarvise_assist.quick_live.settings_inert": frozenset({"inert_by_name"}),
     },
 }
 _REVIEW_BANNED_MODULES = (
@@ -529,6 +528,10 @@ def _review_quick_live_imports(path: Path) -> list[tuple[str, str]]:
 
 def _assert_review_allowlist(path: Path) -> None:
     allowed = _REVIEW_QUICK_LIVE_ALLOWLIST[path.name]
+    text = path.read_text(encoding="utf-8")
+    assert "import quick_live" not in text, path
+    assert "from jarvise_assist import quick_live" not in text, path
+    assert "importlib" not in text, path
     imports = _review_quick_live_imports(path)
     assert imports, path
     for module, name in imports:

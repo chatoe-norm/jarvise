@@ -29,7 +29,6 @@ from jarvise_assist.quick_live.ledger import (
     project,
 )
 from jarvise_assist.quick_live.policy import day_window
-from jarvise_assist.quick_live.settings_inert import inert_by_name
 
 _REQUIRED = (
     "assist_quick_account",
@@ -235,23 +234,7 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
 def _ledger_settings(conn: sqlite3.Connection) -> Any:
     if not _table_exists(conn, "assist_quick_inert_setting"):
         return build_ledger_settings(None)
-    try:
-        return load_ledger_settings(conn)
-    except ValueError:
-        # load_ledger_settings rejects keys outside the inert registry. Review
-        # fixtures also store quick_entry_types, which that registry does not own.
-        # A bad value on a known key still fails closed.
-        overrides: dict[str, str] = {}
-        unknown = False
-        for row in conn.execute("SELECT key, value FROM assist_quick_inert_setting"):
-            key = str(row["key"])
-            if inert_by_name(key) is None:
-                unknown = True
-                continue
-            overrides[key] = str(row["value"])
-        if not unknown:
-            raise
-        return build_ledger_settings(overrides)
+    return load_ledger_settings(conn)
 
 
 def _book(

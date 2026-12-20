@@ -104,9 +104,8 @@ Owner decision 2026-12-20: QM-1 preview reads canonical admission through an exp
 - `day_record.policy_slot`, `day_record._closed_rows`
 - `policy.day_window`
 - `identity.key_fingerprint`
-- `settings_inert.inert_by_name` only to skip stored keys the inert registry does not own, such as `quick_entry_types`
 
-A missing inert table uses `build_ledger_settings(None)`. When the table exists, review calls `load_ledger_settings(conn)`. A bad stored value on a known key still fails closed as `ledger_unreadable`.
+A missing inert table uses `build_ledger_settings(None)`. When the table exists, review calls `load_ledger_settings(conn)`. A bad stored value, or a stored key outside the inert registry, fails closed as `ledger_unreadable`.
 
 Review-only gates stay in the service: the 40% margin block, the 2-position cap, and tighten-only `ReviewPolicy`. `assess_policy`, `_day_record`, and `evaluate` are not called. The day record and streak lock stay SELECT-only reads.
 
