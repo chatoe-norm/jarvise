@@ -51,7 +51,7 @@ from jarvise_assist.quick_groups import (
 from jarvise_assist.quick_policy import expected_payable_funding, review_policy_invariants
 from jarvise_assist.quick_regime import quick_side_risk, quick_trend_4h
 from jarvise_assist.quick_review_ledger import (
-    day_cap_blocks,
+    day_cap_blocks_usdt,
     ledger_continues,
     load_bot_ledger,
     review_key_fingerprint,
@@ -94,6 +94,8 @@ REFUSAL_ORDER: tuple[str, ...] = (
     "quick_open",
     "open_watch",
     "in_flight",
+    "unresolved_attempt",
+    "exposure_quarantine",
     "same_side_cap",
     "non_jv_order",
     "open_position",
@@ -131,6 +133,8 @@ _TEXT_TH: dict[str, str] = {
     "quick_open": "มีไม้ quick เปิดอยู่บนเหรียญนี้แล้ว",
     "open_watch": "มีสถานะเฝ้าเปิดอยู่บนเหรียญนี้แล้ว",
     "in_flight": "มีคำสั่งเข้าไม้อยู่ระหว่างทางบนเหรียญนี้",
+    "unresolved_attempt": "มีคำสั่งที่ยังไม่ยืนยันผลบนบัญชีหรือเหรียญนี้",
+    "exposure_quarantine": "สมุด bot Quick มีความขัดแย้งที่ยังไม่เคลียร์",
     "same_side_cap": "ครบเพดานไม้ต่อฝั่งแล้ว",
     "non_jv_order": "มีออเดอร์ที่ไม่ใช่ของระบบบนเหรียญนี้",
     "open_position": "ถือ position บนเหรียญนี้อยู่แล้ว",
@@ -466,6 +470,33 @@ def _evaluate(
         "rows": list(ledger.rows),
         "open_risk": ledger.open_risk,
     }
+    if ledger.ok:
+        unresolved = set(getattr(ledger, "unresolved_symbols", ()) or ())
+        contradicted = set(getattr(ledger, "contradicted_symbols", ()) or ())
+        unresolved_scope = str(getattr(ledger, "unresolved_scope", "account") or "account")
+        quarantine_scope = str(getattr(ledger, "quarantine_scope", "symbol") or "symbol")
+        pending_block = bool(unresolved) if unresolved_scope == "account" else symbol in unresolved
+        if pending_block:
+            reasons.append(
+                _reason(
+                    "unresolved_attempt",
+                    "block",
+                    source="quick_ledger_unresolved_scope",
+                    value=sorted(unresolved),
+                    limit=unresolved_scope,
+                )
+            )
+        quarantine_block = bool(contradicted) if quarantine_scope == "account" else symbol in contradicted
+        if quarantine_block:
+            reasons.append(
+                _reason(
+                    "exposure_quarantine",
+                    "block",
+                    source="quick_ledger_quarantine_scope",
+                    value=sorted(contradicted),
+                    limit=quarantine_scope,
+                )
+            )
 
     busy = _symbol_busy(conn, symbol)
     if busy == "read_failed":
@@ -1068,18 +1099,21 @@ def _risk_gates(
     cap_r = _read_inert_decimal(conn, "quick_day_loss_cap_r")
     cap_pct = _read_inert_decimal(conn, "quick_day_loss_cap_pct")
     tol = _read_inert_decimal(conn, "quick_cap_tol_pct")
+    proposed = new_risk if proposed_day_risk is None else proposed_day_risk
     try:
-        blocked = day_cap_blocks(
+        if not ledger.day_unit.is_finite() or ledger.day_unit <= 0:
+            raise ValueError("unit_usdt")
+        blocked = day_cap_blocks_usdt(
             ledger.day_loss_usdt,
-            ledger.open_risk,
-            new_risk if proposed_day_risk is None else proposed_day_risk,
+            ledger.open_exposure_u,
+            proposed / ledger.day_unit,
             ledger.day_unit,
             ledger.day_equity,
             Decimal("2") if cap_r is None else cap_r,
             Decimal("1.0") if cap_pct is None else cap_pct,
             Decimal("2") if tol is None else tol,
         )
-    except ValueError:
+    except (ValueError, InvalidOperation, AttributeError):
         reasons.append(_reason("settings_missing", "block", source="day_cap"))
         return
     if blocked:

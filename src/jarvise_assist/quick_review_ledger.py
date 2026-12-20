@@ -77,6 +77,12 @@ class BotLedger:
     risk_pct_frozen: Decimal = Decimal("0")
     frozen_at_ms: int = 0
     read_key_fp: str = ""
+    open_exposure_u: Decimal = Decimal("0")
+    unresolved_symbols: frozenset[str] = frozenset()
+    contradicted_symbols: frozenset[str] = frozenset()
+    unresolved_scope: str = "account"
+    quarantine_scope: str = "symbol"
+    quarantine_mode: str = "derived"
 
 
 @dataclass(frozen=True)
@@ -93,7 +99,13 @@ class _BookView:
     same_side: dict[str, int]
     intent_ids: list[str]
     reserved: dict[str, Decimal]
+    reserved_u: dict[str, Decimal]
     reserved_side: dict[str, str]
+    unresolved_symbols: frozenset[str]
+    contradicted_symbols: frozenset[str]
+    unresolved_scope: str
+    quarantine_scope: str
+    quarantine_mode: str
 
 
 @dataclass
@@ -244,6 +256,12 @@ def load_bot_ledger(
                 lock_on=lock_on,
                 baseline_ms=baseline,
                 read_key_fp=read_key_fp,
+                open_exposure_u=sum(book.reserved_u.values(), Decimal("0")),
+                unresolved_symbols=book.unresolved_symbols,
+                contradicted_symbols=book.contradicted_symbols,
+                unresolved_scope=book.unresolved_scope,
+                quarantine_scope=book.quarantine_scope,
+                quarantine_mode=book.quarantine_mode,
             )
         closed, day_loss = _outcomes(
             conn,
@@ -277,21 +295,27 @@ def load_bot_ledger(
         risk_pct_frozen=frozen_risk,
         frozen_at_ms=frozen_at,
         read_key_fp=read_key_fp,
+        open_exposure_u=sum(book.reserved_u.values(), Decimal("0")),
+        unresolved_symbols=book.unresolved_symbols,
+        contradicted_symbols=book.contradicted_symbols,
+        unresolved_scope=book.unresolved_scope,
+        quarantine_scope=book.quarantine_scope,
+        quarantine_mode=book.quarantine_mode,
     )
 
 
-def day_cap_blocks(
+def day_cap_blocks_usdt(
     loss_usdt: Decimal,
-    open_exposure_usdt: Decimal,
-    proposed_usdt: Decimal,
+    open_exposure_u: Decimal,
+    proposed_u: Decimal,
     unit_usdt: Decimal,
     equity_usdt: Decimal,
     cap_r: Decimal,
     cap_pct: Decimal,
     tol_pct: Decimal,
 ) -> bool:
-    """Strict ``>`` of the tighter enabled USDT leg. ``0`` turns a leg off."""
-    if min(loss_usdt, open_exposure_usdt, proposed_usdt, tol_pct, cap_r, cap_pct) < 0:
+    """Refuse when ``loss + (exposure_u + proposed_u) × unit`` is strictly above room."""
+    if min(loss_usdt, open_exposure_u, proposed_u, tol_pct, cap_r, cap_pct) < 0:
         raise ValueError("day_cap")
     legs: list[Decimal] = []
     if cap_r > 0:
@@ -307,7 +331,7 @@ def day_cap_blocks(
     if not unit_usdt.is_finite() or unit_usdt <= 0:
         raise ValueError("unit_usdt")
     room = min(legs) * (Decimal("1") + tol_pct / Decimal("100"))
-    return loss_usdt + open_exposure_usdt + proposed_usdt > room
+    return loss_usdt + (open_exposure_u + proposed_u) * unit_usdt > room
 
 
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
@@ -393,13 +417,126 @@ def _episodes(conn: sqlite3.Connection, venue: str) -> dict[str, _Episode]:
     return found
 
 
-def _settling(phase: str, intent_id: str, episodes: dict[str, _Episode], *, traded: bool) -> bool:
-    if phase != "FLAT" or not traded:
+def _settling(phase: str, intent_id: str, episodes: dict[str, _Episode]) -> bool:
+    if phase != "FLAT":
         return False
     episode = episodes.get(intent_id)
     if episode is None:
         return True
     return not episode.complete or episode.left
+
+
+def _enum_setting(conn: sqlite3.Connection, key: str, default: str, choices: frozenset[str]) -> str:
+    raw = _inert_text(conn, key)
+    if raw is None:
+        return default
+    text = raw.strip()
+    if text not in choices:
+        raise ValueError(key)
+    return text
+
+
+def _account_events(
+    conn: sqlite3.Connection,
+    venue: str,
+    plan_ids: set[str],
+    attempt_ids: set[str],
+) -> list[sqlite3.Row]:
+    events = conn.execute(
+        """
+        SELECT id, intent_id, attempt_id, symbol, kind, detail_json
+        FROM assist_quick_event
+        WHERE kind IN (
+            'contradiction', 'quarantine_on', 'quarantine_off', 'owner_clear', 'external_settle'
+        )
+          AND (venue=? OR venue IS NULL)
+        ORDER BY id
+        """,
+        (venue,),
+    ).fetchall()
+    return [
+        event
+        for event in events
+        if (event["intent_id"] is not None and str(event["intent_id"]) in plan_ids)
+        or (
+            str(event["kind"]) == "owner_clear"
+            and event["attempt_id"] is not None
+            and str(event["attempt_id"]) in attempt_ids
+        )
+    ]
+
+
+def _cleared_attempts(events: list[sqlite3.Row]) -> set[str]:
+    cleared: set[str] = set()
+    for event in events:
+        if str(event["kind"]) != "owner_clear" or event["attempt_id"] is None:
+            continue
+        op = _event_detail(event["detail_json"]).get("op")
+        if op in {None, "clear_unresolved"}:
+            cleared.add(str(event["attempt_id"]))
+    return cleared
+
+
+def _quarantine_latch(events: list[sqlite3.Row]) -> dict[str, str]:
+    latch: dict[str, str] = {}
+    for event in events:
+        kind = str(event["kind"])
+        if kind in {"external_settle", "owner_clear", "contradiction"}:
+            continue
+        if event["intent_id"] is None:
+            continue
+        latch[str(event["intent_id"])] = kind
+    return latch
+
+
+def _active_ref_conflicts(
+    attempts: list[sqlite3.Row],
+    refs: list[sqlite3.Row],
+    events: list[sqlite3.Row],
+) -> set[str]:
+    owners: dict[tuple[str, str, str], str] = {}
+    canonical: set[str] = set()
+    cleared_children: set[tuple[str, str]] = set()
+    for event in events:
+        if str(event["kind"]) != "owner_clear" or event["attempt_id"] is None:
+            continue
+        detail = _event_detail(event["detail_json"])
+        exchange_id = detail.get("exchange_id")
+        if detail.get("op") == "clear_algo_child" and type(exchange_id) is str:
+            cleared_children.add((str(event["attempt_id"]), exchange_id))
+    for ref in refs:
+        owners[(str(ref["symbol"]), str(ref["kind"]), str(ref["exchange_id"]))] = str(ref["attempt_id"])
+        if str(ref["role"]) in {"created", "adopted"}:
+            canonical.add(str(ref["attempt_id"]))
+    intent_of = {str(row["attempt_id"]): str(row["intent_id"]) for row in attempts}
+    found: set[str] = set()
+    for event in events:
+        if str(event["kind"]) != "contradiction" or event["attempt_id"] is None:
+            continue
+        attempt_id = str(event["attempt_id"])
+        detail = _event_detail(event["detail_json"])
+        if detail.get("op") != "ref_conflict":
+            continue
+        kind = detail.get("kind")
+        exchange_id = detail.get("exchange_id")
+        role = detail.get("role")
+        symbol = None if event["symbol"] is None else str(event["symbol"])
+        if type(kind) is not str or type(exchange_id) is not str or symbol is None:
+            continue
+        owner = owners.get((symbol, kind, exchange_id))
+        if role == "algo_child":
+            if (attempt_id, exchange_id) in cleared_children:
+                continue
+            if owner is None or owner == attempt_id:
+                continue
+        elif attempt_id in canonical or owner is None or owner == attempt_id:
+            continue
+        intent = intent_of.get(attempt_id)
+        if intent is None and event["intent_id"] is not None:
+            intent = str(event["intent_id"])
+        if intent is not None:
+            found.add(intent)
+    return found
 
 
 def _exposure_floor(planned_risk: Decimal, planned_qty: Decimal, entry_cum: Decimal) -> Decimal:
@@ -412,6 +549,15 @@ def _exposure_floor(planned_risk: Decimal, planned_qty: Decimal, entry_cum: Deci
 def _book(conn: sqlite3.Connection, venue: str, account_fp: str, now_ms: int) -> _BookView:
     ttl_s = _ttl_s(conn)
     exposure_mode = _open_exposure_mode(conn)
+    unresolved_scope = _enum_setting(
+        conn, "quick_ledger_unresolved_scope", "account", frozenset({"account", "symbol"})
+    )
+    quarantine_mode = _enum_setting(
+        conn, "quick_ledger_quarantine_mode", "derived", frozenset({"derived", "sticky"})
+    )
+    quarantine_scope = _enum_setting(
+        conn, "quick_ledger_quarantine_scope", "symbol", frozenset({"symbol", "account"})
+    )
     _mode, eps = _funding_settings(conn)
     plans = _plan_rows(conn, venue, account_fp)
     plan_ids = {str(plan["intent_id"]) for plan in plans}
@@ -433,7 +579,7 @@ def _book(conn: sqlite3.Connection, venue: str, account_fp: str, now_ms: int) ->
     ).fetchall()
     refs = conn.execute(
         """
-        SELECT attempt_id, intent_id
+        SELECT attempt_id, intent_id, symbol, kind, exchange_id, role
         FROM assist_quick_order_ref
         WHERE venue=? AND account_fp=?
         """,
@@ -457,11 +603,20 @@ def _book(conn: sqlite3.Connection, venue: str, account_fp: str, now_ms: int) ->
             )
         ):
             raise ValueError("open_plan")
+    attempt_ids = {str(row["attempt_id"]) for row in attempts}
+    events = _account_events(conn, venue, plan_ids, attempt_ids)
+    cleared = _cleared_attempts(events)
+    latch = _quarantine_latch(events)
+    ref_conflicts = _active_ref_conflicts(list(attempts), list(refs), events)
     ref_attempts = {str(row["attempt_id"]) for row in refs}
     ref_intents = {str(row["intent_id"]) for row in refs}
+    unresolved: set[str] = set()
     by_attempt: dict[str, list[sqlite3.Row]] = {}
     for attempt in attempts:
         by_attempt.setdefault(str(attempt["intent_id"]), []).append(attempt)
+        attempt_id = str(attempt["attempt_id"])
+        if _maybe_sent(attempt) and attempt_id not in ref_attempts and attempt_id not in cleared:
+            unresolved.add(str(attempt["symbol"]).upper())
     by_fill: dict[str, list[sqlite3.Row]] = {}
     for fill in fills:
         if fill["intent_id"] is None:
@@ -471,8 +626,10 @@ def _book(conn: sqlite3.Connection, venue: str, account_fp: str, now_ms: int) ->
     rows: list[tuple[str, str]] = []
     same = {"long": 0, "short": 0}
     reserved: dict[str, Decimal] = {}
+    reserved_u: dict[str, Decimal] = {}
     reserved_side: dict[str, str] = {}
     directional_ids: list[str] = []
+    contradicted_symbols: set[str] = set()
     slots = 0
     for plan in plans:
         intent_id = str(plan["intent_id"])
@@ -501,23 +658,33 @@ def _book(conn: sqlite3.Connection, venue: str, account_fp: str, now_ms: int) ->
             elif leg in _REDUCING_LEGS:
                 exit_qty += qty
         open_qty = entry - exit_qty
+        overfill = exit_qty > entry + eps
+        conflict = intent_id in ref_conflicts
         pending = any(
-            _maybe_sent(row) and str(row["attempt_id"]) not in ref_attempts for row in intent_attempts
+            _maybe_sent(row)
+            and str(row["attempt_id"]) not in ref_attempts
+            and str(row["attempt_id"]) not in cleared
+            for row in intent_attempts
         )
         hold = intent_state.get(intent_id) in _HOLD_STATES or any(
-            str(row["state"]) == "UNKNOWN_HELD" for row in intent_attempts
+            str(row["state"]) == "UNKNOWN_HELD" and str(row["attempt_id"]) not in cleared
+            for row in intent_attempts
         )
+        derived = overfill or conflict
+        latched = latch.get(intent_id) == "quarantine_on"
+        contradicted = derived or latched if quarantine_mode == "sticky" else derived
+        if contradicted:
+            contradicted_symbols.add(symbol)
         untouched = not intent_attempts and intent_id not in ref_intents and intent_id not in by_fill
-        traded = bool(intent_attempts) or intent_id in ref_intents or bool(intent_fills)
-        lifecycle = intent_state.get(intent_id)
         entry_rows = [row for row in intent_attempts if str(row["leg"]) in _ENTRY_LEGS]
-        entry_done = bool(entry_rows) and all(str(row["state"]) == "TERMINAL" for row in entry_rows)
-        all_done = bool(intent_attempts) and all(
-            str(row["state"]) in {"TERMINAL", "ABORTED"} for row in intent_attempts
+        entry_done = bool(entry_rows) and all(
+            str(row["state"]) == "TERMINAL" or str(row["attempt_id"]) in cleared for row in entry_rows
         )
-        if lifecycle in _CLOSED_STATES and open_qty <= eps:
-            phase = "FLAT"
-        elif untouched:
+        all_done = bool(intent_attempts) and all(
+            str(row["state"]) in {"TERMINAL", "ABORTED"} or str(row["attempt_id"]) in cleared
+            for row in intent_attempts
+        )
+        if untouched:
             created = int(plan["created_at_ms"])
             expired = now_ms - created >= ttl_s * _MS_PER_S
             phase = "FLAT" if expired else "PLANNED"
@@ -527,9 +694,9 @@ def _book(conn: sqlite3.Connection, venue: str, account_fp: str, now_ms: int) ->
             phase = "FLAT"
         else:
             phase = "WORKING"
-        if phase == "FLAT" and (pending or hold) and lifecycle not in _CLOSED_STATES:
+        if phase == "FLAT" and (pending or hold or contradicted):
             phase = "WORKING"
-        overlay = pending or hold
+        overlay = pending or hold or contradicted
         if phase == "FLAT":
             held_risk = Decimal("0")
             held_slot = 0
@@ -545,14 +712,17 @@ def _book(conn: sqlite3.Connection, venue: str, account_fp: str, now_ms: int) ->
             else:
                 held_risk = _exposure_floor(planned_risk, planned_qty, entry)
             held_slot = 1
-        settling = _settling(phase, intent_id, episodes, traded=traded and lifecycle != "CLEANED")
+        settling = _settling(phase, intent_id, episodes)
         if held_slot > 0:
             slots += 1
             directional_ids.append(intent_id)
             reserved_usdt = held_risk * unit
             if not reserved_usdt.is_finite() or reserved_usdt < 0:
                 raise ValueError("open_risk")
+            if not held_risk.is_finite() or held_risk < 0:
+                raise ValueError("open_risk")
             reserved[intent_id] = reserved_usdt
+            reserved_u[intent_id] = held_risk
             reserved_side[intent_id] = side
             same[side] += 1
             rows.append((symbol, side))
@@ -564,7 +734,13 @@ def _book(conn: sqlite3.Connection, venue: str, account_fp: str, now_ms: int) ->
         same_side=same,
         intent_ids=sorted(directional_ids),
         reserved=reserved,
+        reserved_u=reserved_u,
         reserved_side=reserved_side,
+        unresolved_symbols=frozenset(unresolved),
+        contradicted_symbols=frozenset(contradicted_symbols),
+        unresolved_scope=unresolved_scope,
+        quarantine_scope=quarantine_scope,
+        quarantine_mode=quarantine_mode,
     )
 
 

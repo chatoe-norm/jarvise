@@ -25,6 +25,7 @@ from jarvise_assist.quick_live.ledger import (
     net_trade_amount,
     project,
 )
+from jarvise_assist.quick_live.policy import day_cap_blocks_usdt
 from jarvise_assist.quick_review_ledger import load_bot_ledger
 from jarvise_assist.quick_review_service import (
     REVIEW_MARGIN_HARD_BLOCK_PCT,
@@ -318,12 +319,39 @@ def _insert_closed_bot_loss(
             (intent_id, venue, account_fp, closed_at_ms - 1_000),
         )
         if filled:
+            entry_attempt = f"at-{intent_id}"
+            conn.execute(
+                """
+                INSERT INTO assist_quick_attempt
+                (attempt_id, intent_id, venue, account_fp, symbol, leg, client_order_id, state,
+                 terminal_outcome, planned_used, created_at_ms, updated_at_ms)
+                VALUES (?, ?, ?, ?, 'ETHUSDT', 'entry', ?, 'TERMINAL', 'FILLED', 0, ?, ?)
+                """,
+                (
+                    entry_attempt,
+                    intent_id,
+                    venue,
+                    account_fp,
+                    f"jv-{intent_id}",
+                    closed_at_ms - 500,
+                    closed_at_ms - 500,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO assist_quick_order_ref
+                (venue, account_fp, symbol, kind, exchange_id, attempt_id, intent_id, role, created_at_ms)
+                VALUES (?, ?, 'ETHUSDT', 'regular', ?, ?, ?, 'created', ?)
+                """,
+                (venue, account_fp, str(trade_base), entry_attempt, intent_id, closed_at_ms - 500),
+            )
             conn.execute(
                 """
                 INSERT INTO assist_quick_fill
                 (venue, account_fp, symbol, trade_id, order_id, qty_signed, price, realized_pnl,
-                 commission, commission_asset, asset_price, event_ts_ms, intent_id, leg, first_seen_at_ms)
-                VALUES (?, ?, 'ETHUSDT', ?, ?, '0.01', '100', '0', '0', 'USDT', NULL, ?, ?, 'entry', ?)
+                 commission, commission_asset, asset_price, event_ts_ms, intent_id, attempt_id, leg,
+                 first_seen_at_ms)
+                VALUES (?, ?, 'ETHUSDT', ?, ?, '0.01', '100', '0', '0', 'USDT', NULL, ?, ?, ?, 'entry', ?)
                 """,
                 (
                     venue,
@@ -332,16 +360,44 @@ def _insert_closed_bot_loss(
                     f"e-{intent_id}",
                     closed_at_ms - 500,
                     intent_id,
+                    entry_attempt,
                     closed_at_ms,
                 ),
             )
             if reducing:
+                close_attempt = f"at-{intent_id}-x"
+                conn.execute(
+                    """
+                    INSERT INTO assist_quick_attempt
+                    (attempt_id, intent_id, venue, account_fp, symbol, leg, client_order_id, state,
+                     terminal_outcome, planned_used, created_at_ms, updated_at_ms)
+                    VALUES (?, ?, ?, ?, 'ETHUSDT', 'sl', ?, 'TERMINAL', 'FILLED', 0, ?, ?)
+                    """,
+                    (
+                        close_attempt,
+                        intent_id,
+                        venue,
+                        account_fp,
+                        f"jv-{intent_id}-x",
+                        closed_at_ms,
+                        closed_at_ms,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO assist_quick_order_ref
+                    (venue, account_fp, symbol, kind, exchange_id, attempt_id, intent_id, role, created_at_ms)
+                    VALUES (?, ?, 'ETHUSDT', 'regular', ?, ?, ?, 'created', ?)
+                    """,
+                    (venue, account_fp, str(trade_base + 1), close_attempt, intent_id, closed_at_ms),
+                )
                 conn.execute(
                     """
                     INSERT INTO assist_quick_fill
                     (venue, account_fp, symbol, trade_id, order_id, qty_signed, price, realized_pnl,
-                     commission, commission_asset, asset_price, event_ts_ms, intent_id, leg, first_seen_at_ms)
-                    VALUES (?, ?, 'ETHUSDT', ?, ?, '-0.01', '99', ?, ?, ?, ?, ?, ?, 'sl', ?)
+                     commission, commission_asset, asset_price, event_ts_ms, intent_id, attempt_id, leg,
+                     first_seen_at_ms)
+                    VALUES (?, ?, 'ETHUSDT', ?, ?, '-0.01', '99', ?, ?, ?, ?, ?, ?, ?, 'sl', ?)
                     """,
                     (
                         venue,
@@ -354,6 +410,7 @@ def _insert_closed_bot_loss(
                         asset_price,
                         closed_at_ms,
                         intent_id,
+                        close_attempt,
                         closed_at_ms,
                     ),
                 )
@@ -4198,6 +4255,215 @@ def _insert_generation_flat(
         conn.close()
 
 
+def _seed_symbol(path: Path, symbol: str) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        _seed_candles(conn, symbol)
+        _seed_analysis(conn, symbol, "long")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _insert_review_event(
+    path: Path,
+    *,
+    kind: str,
+    intent_id: str | None,
+    symbol: str,
+    detail: dict[str, Any],
+    attempt_id: str | None = None,
+    created_at_ms: int = _NOW,
+    venue: str = "paper",
+) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO assist_quick_event
+            (intent_id, attempt_id, venue, symbol, kind, detail_json, created_at_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (intent_id, attempt_id, venue, symbol, kind, json.dumps(detail), created_at_ms),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _seed_unresolved_eth(path: Path, *, intent_id: str = "unres-eth") -> None:
+    _insert_review_plan(
+        path,
+        intent_id,
+        "ETHUSDT",
+        "long",
+        planned_qty="1",
+        planned_risk_u="1",
+        unit_usdt="50",
+        created_at_ms=_NOW - 1_000,
+        state="WORKING_LIMIT",
+    )
+    _insert_review_attempt(
+        path,
+        intent_id,
+        "ETHUSDT",
+        state="SENT",
+        terminal_outcome=None,
+        created_at_ms=_NOW - 500,
+    )
+
+
+def _seed_open_bot(
+    path: Path,
+    intent_id: str,
+    symbol: str,
+    *,
+    planned_qty: str,
+    planned_risk_u: str,
+    unit_usdt: str,
+    entry_qty: str,
+    exit_qty: str | None = None,
+    trade_base: int = 1,
+    created_at_ms: int = _NOW - 1_000,
+) -> None:
+    _insert_review_plan(
+        path,
+        intent_id,
+        symbol,
+        "long",
+        planned_qty=planned_qty,
+        planned_risk_u=planned_risk_u,
+        unit_usdt=unit_usdt,
+        created_at_ms=created_at_ms,
+        state="OPEN",
+    )
+    _insert_review_attempt(path, intent_id, symbol, created_at_ms=created_at_ms + 100)
+    _insert_review_ref(
+        path,
+        intent_id,
+        symbol,
+        exchange_id=str(trade_base),
+        attempt_id=f"at-{intent_id}",
+        created_at_ms=created_at_ms + 100,
+    )
+    _insert_review_fill(
+        path,
+        intent_id,
+        symbol,
+        trade_id=trade_base,
+        qty_signed=entry_qty,
+        leg="entry",
+        event_ts_ms=created_at_ms + 100,
+        attempt_id=f"at-{intent_id}",
+    )
+    if exit_qty is None:
+        return
+    _insert_review_attempt(
+        path,
+        intent_id,
+        symbol,
+        attempt_id=f"at-{intent_id}-close",
+        leg="close",
+        created_at_ms=created_at_ms + 200,
+    )
+    _insert_review_ref(
+        path,
+        intent_id,
+        symbol,
+        exchange_id=str(trade_base + 1),
+        attempt_id=f"at-{intent_id}-close",
+        created_at_ms=created_at_ms + 200,
+    )
+    signed = exit_qty if str(exit_qty).startswith("-") else f"-{exit_qty}"
+    _insert_review_fill(
+        path,
+        intent_id,
+        symbol,
+        trade_id=trade_base + 1,
+        qty_signed=signed,
+        leg="close",
+        event_ts_ms=created_at_ms + 200,
+        attempt_id=f"at-{intent_id}-close",
+    )
+
+
+def _seed_balanced_flat(path: Path, intent_id: str, *, state: str) -> int:
+    closed_at = _NOW - 1_000
+    _insert_review_plan(
+        path,
+        intent_id,
+        "ETHUSDT",
+        "long",
+        planned_qty="1",
+        planned_risk_u="1",
+        created_at_ms=closed_at - 1_000,
+        state=state,
+        position_flat=1,
+    )
+    _insert_review_attempt(path, intent_id, "ETHUSDT", created_at_ms=closed_at - 500)
+    _insert_review_ref(
+        path,
+        intent_id,
+        "ETHUSDT",
+        exchange_id="55",
+        attempt_id=f"at-{intent_id}",
+        created_at_ms=closed_at - 500,
+    )
+    _insert_review_attempt(
+        path,
+        intent_id,
+        "ETHUSDT",
+        attempt_id=f"at-{intent_id}-close",
+        leg="close",
+        created_at_ms=closed_at,
+    )
+    _insert_review_ref(
+        path,
+        intent_id,
+        "ETHUSDT",
+        exchange_id="56",
+        attempt_id=f"at-{intent_id}-close",
+        created_at_ms=closed_at,
+    )
+    _insert_review_fill(
+        path,
+        intent_id,
+        "ETHUSDT",
+        trade_id=1,
+        qty_signed="1",
+        leg="entry",
+        event_ts_ms=closed_at - 500,
+        attempt_id=f"at-{intent_id}",
+    )
+    _insert_review_fill(
+        path,
+        intent_id,
+        "ETHUSDT",
+        trade_id=2,
+        qty_signed="-1",
+        leg="close",
+        event_ts_ms=closed_at,
+        attempt_id=f"at-{intent_id}-close",
+    )
+    return closed_at
+
+
+def _day_cap_ready(path: Path) -> None:
+    _raise_live_caps(path)
+    _set_inert(path, "quick_max_concurrent", "2")
+    _set_inert(path, "quick_day_loss_cap_r", "2")
+    _set_inert(path, "quick_day_loss_cap_pct", "1")
+    _set_inert(path, "quick_cap_tol_pct", "2")
+    _set_inert(path, "quick_funding_est_bps_per_8h", "0")
+
+
+def _proposed_day_risk(result: dict[str, Any]) -> Decimal:
+    assert result["size"] is not None
+    price = abs(Decimal(str(result["entry"])) - Decimal(str(result["sl"]))) * Decimal(str(result["size"]))
+    fee = Decimal(str(result["size"])) * Decimal(str(result["entry"])) * Decimal("0.0012")
+    return price + fee
+
+
 def test_detached_overfill_reserves_filled_risk(tmp_path: Path) -> None:
     path = _db(tmp_path, cap="5.0")
     _raise_live_caps(path)
@@ -4339,10 +4605,21 @@ def test_plan_only_reservation_holds_until_ttl(tmp_path: Path) -> None:
     expired = _canonical_view(path, now_ms=expired_at)
     assert expired.intents[0].phase == "FLAT"
     assert expired.quick_exposure == Decimal("0")
+    expired_slots, expired_positions = _canonical_slots(path, now_ms=expired_at)
+    assert expired_slots == 1
+    assert expired_positions == []
     gone = _load_review_ledger_at(path, expired_at)
     assert gone.ok is True
-    assert gone.count == 0
+    assert gone.count == 1
     assert gone.open_risk == Decimal("0")
+    _insert_generation_flat(path, "plan-only", "ETHUSDT", op="losses_complete", created_at_ms=expired_at)
+    settled_slots, settled_positions = _canonical_slots(path, now_ms=expired_at)
+    assert settled_slots == 0
+    assert settled_positions == []
+    settled = _load_review_ledger_at(path, expired_at)
+    assert settled.ok is True
+    assert settled.count == 0
+    assert settled.open_risk == Decimal("0")
 
 
 def test_plan_only_attempt_or_fill_blocks_expiry(tmp_path: Path) -> None:
@@ -4460,62 +4737,12 @@ def test_invalid_plan_ttl_fails_closed(tmp_path: Path) -> None:
     assert result["can_submit"] is False
 
 
-def test_natural_flat_keeps_slot_until_losses_complete(tmp_path: Path) -> None:
+@pytest.mark.parametrize("state", ["FLAT", "CLEANED"])
+def test_natural_flat_keeps_slot_until_losses_complete(tmp_path: Path, state: str) -> None:
     path = _db(tmp_path, cap="5.0")
     _raise_live_caps(path)
     _set_inert(path, "quick_max_concurrent", "1")
-    closed_at = _NOW - 1_000
-    _insert_review_plan(
-        path,
-        "flat-1",
-        "ETHUSDT",
-        "long",
-        planned_qty="1",
-        planned_risk_u="1",
-        created_at_ms=closed_at - 1_000,
-        state="FLAT",
-        position_flat=1,
-    )
-    _insert_review_attempt(path, "flat-1", "ETHUSDT", created_at_ms=closed_at - 500)
-    _insert_review_ref(
-        path, "flat-1", "ETHUSDT", exchange_id="55", attempt_id="at-flat-1", created_at_ms=closed_at - 500
-    )
-    _insert_review_attempt(
-        path,
-        "flat-1",
-        "ETHUSDT",
-        attempt_id="at-flat-1-close",
-        leg="close",
-        created_at_ms=closed_at,
-    )
-    _insert_review_ref(
-        path,
-        "flat-1",
-        "ETHUSDT",
-        exchange_id="56",
-        attempt_id="at-flat-1-close",
-        created_at_ms=closed_at,
-    )
-    _insert_review_fill(
-        path,
-        "flat-1",
-        "ETHUSDT",
-        trade_id=1,
-        qty_signed="1",
-        leg="entry",
-        event_ts_ms=closed_at - 500,
-        attempt_id="at-flat-1",
-    )
-    _insert_review_fill(
-        path,
-        "flat-1",
-        "ETHUSDT",
-        trade_id=2,
-        qty_signed="-1",
-        leg="close",
-        event_ts_ms=closed_at,
-        attempt_id="at-flat-1-close",
-    )
+    closed_at = _seed_balanced_flat(path, "flat-1", state=state)
     slots, positions = _canonical_slots(path)
     assert slots == 1
     assert positions == []
@@ -4609,3 +4836,453 @@ def test_settling_slot_does_not_count_as_same_side(tmp_path: Path) -> None:
     result = _preview(path, side="long")
     assert "same_side_cap" not in _codes(result)
     assert "group_cap" not in _codes(result)
+
+
+def test_unresolved_account_scope_blocks_unrelated_preview(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _seed_symbol(path, "ETHUSDT")
+    _seed_unresolved_eth(path)
+    view = _canonical_view(path)
+    assert view.unresolved_symbols == frozenset({"ETHUSDT"})
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is True
+    assert ledger.unresolved_symbols == frozenset({"ETHUSDT"})
+    blocked = _preview(path)
+    assert blocked["can_submit"] is False
+    assert "unresolved_attempt" in _codes(blocked)
+    eth = _preview(path, symbol="ETHUSDT")
+    assert eth["can_submit"] is False
+    assert "unresolved_attempt" in _codes(eth)
+
+
+def test_unresolved_symbol_scope_allows_unrelated_preview(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _seed_symbol(path, "ETHUSDT")
+    _set_inert(path, "quick_ledger_unresolved_scope", "symbol")
+    _seed_unresolved_eth(path)
+    view = _canonical_view(path)
+    assert "ETHUSDT" in view.unresolved_symbols
+    blocked = _preview(path, symbol="ETHUSDT")
+    assert blocked["can_submit"] is False
+    assert "unresolved_attempt" in _codes(blocked)
+    allowed = _preview(path)
+    assert "unresolved_attempt" not in _codes(allowed)
+    assert allowed["can_submit"] is True
+
+
+@pytest.mark.parametrize("detail", [{}, {"op": "clear_unresolved"}])
+def test_owner_clear_lifts_unresolved_attempt(tmp_path: Path, detail: dict[str, Any]) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _seed_unresolved_eth(path)
+    assert _canonical_view(path).unresolved_symbols == frozenset({"ETHUSDT"})
+    _insert_review_event(
+        path,
+        kind="owner_clear",
+        intent_id="unres-eth",
+        symbol="ETHUSDT",
+        detail=detail,
+        attempt_id="at-unres-eth",
+    )
+    view = _canonical_view(path)
+    assert view.unresolved_symbols == frozenset()
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is True
+    assert ledger.unresolved_symbols == frozenset()
+    opened = _preview(path)
+    assert "unresolved_attempt" not in _codes(opened)
+    assert opened["can_submit"] is True
+
+
+def test_resolved_ref_lifts_unresolved_attempt(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _seed_unresolved_eth(path)
+    _insert_review_ref(path, "unres-eth", "ETHUSDT", exchange_id="55", attempt_id="at-unres-eth")
+    view = _canonical_view(path)
+    assert view.unresolved_symbols == frozenset()
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is True
+    assert ledger.unresolved_symbols == frozenset()
+    opened = _preview(path)
+    assert "unresolved_attempt" not in _codes(opened)
+    assert opened["can_submit"] is True
+
+
+def test_invalid_unresolved_scope_fails_closed(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _set_inert(path, "quick_ledger_unresolved_scope", "nope")
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is False
+    result = _preview(path)
+    assert result["can_submit"] is False
+
+
+def test_over_reduce_is_contradicted_working_not_flat(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _seed_symbol(path, "ETHUSDT")
+    _seed_open_bot(
+        path,
+        "over-red",
+        "ETHUSDT",
+        planned_qty="1",
+        planned_risk_u="1",
+        unit_usdt="50",
+        entry_qty="1",
+        exit_qty="2",
+    )
+    view = _canonical_view(path)
+    intent = view.intents[0]
+    assert intent.phase == "WORKING"
+    assert intent.overfill is True
+    assert intent.contradicted is True
+    assert view.quick_exposure == Decimal("1")
+    assert view.contradicted_symbols == frozenset({"ETHUSDT"})
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is True
+    assert ledger.open_exposure_u == view.quick_exposure
+    assert ledger.open_risk == view.quick_exposure * Decimal("50")
+    assert ledger.contradicted_symbols == view.contradicted_symbols
+    assert ledger.rows == (("ETHUSDT", "long"),)
+    blocked = _preview(path, symbol="ETHUSDT")
+    assert blocked["can_submit"] is False
+    assert "exposure_quarantine" in _codes(blocked)
+    allowed = _preview(path)
+    assert "exposure_quarantine" not in _codes(allowed)
+    assert allowed["can_submit"] is True
+
+
+def test_account_quarantine_scope_blocks_unrelated_preview(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _set_inert(path, "quick_ledger_quarantine_scope", "account")
+    _seed_open_bot(
+        path,
+        "over-acct",
+        "ETHUSDT",
+        planned_qty="1",
+        planned_risk_u="1",
+        unit_usdt="50",
+        entry_qty="1",
+        exit_qty="2",
+    )
+    view = _canonical_view(path)
+    assert view.contradicted_symbols == frozenset({"ETHUSDT"})
+    blocked = _preview(path)
+    assert blocked["can_submit"] is False
+    assert "exposure_quarantine" in _codes(blocked)
+
+
+def test_active_ref_conflict_quarantines_like_canonical(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _seed_symbol(path, "ETHUSDT")
+    _seed_open_bot(
+        path,
+        "ref-own",
+        "ETHUSDT",
+        planned_qty="1",
+        planned_risk_u="1",
+        unit_usdt="50",
+        entry_qty="1",
+        trade_base=10,
+    )
+    _insert_review_attempt(
+        path,
+        "ref-own",
+        "ETHUSDT",
+        attempt_id="at-ref-claim",
+        state="ABORTED",
+        terminal_outcome=None,
+        created_at_ms=_NOW - 700,
+    )
+    _insert_review_event(
+        path,
+        kind="contradiction",
+        intent_id="ref-own",
+        symbol="ETHUSDT",
+        attempt_id="at-ref-claim",
+        detail={"op": "ref_conflict", "kind": "regular", "exchange_id": "10", "role": "created"},
+    )
+    view = _canonical_view(path)
+    claimed = view.intents[0]
+    assert claimed.ref_conflict is True
+    assert claimed.contradicted is True
+    assert claimed.phase == "OPEN"
+    assert view.unresolved_symbols == frozenset()
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is True
+    assert ledger.contradicted_symbols == view.contradicted_symbols
+    blocked = _preview(path, symbol="ETHUSDT")
+    assert "exposure_quarantine" in _codes(blocked)
+    allowed = _preview(path)
+    assert "exposure_quarantine" not in _codes(allowed)
+    assert allowed["can_submit"] is True
+
+
+def test_sticky_quarantine_keeps_latch_after_derived_clears(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _seed_symbol(path, "ETHUSDT")
+    _set_inert(path, "quick_ledger_quarantine_mode", "sticky")
+    _seed_open_bot(
+        path,
+        "ref-own",
+        "ETHUSDT",
+        planned_qty="1",
+        planned_risk_u="1",
+        unit_usdt="50",
+        entry_qty="1",
+        trade_base=20,
+    )
+    _insert_review_attempt(
+        path,
+        "ref-own",
+        "ETHUSDT",
+        attempt_id="at-ref-claim",
+        state="ABORTED",
+        terminal_outcome=None,
+        created_at_ms=_NOW - 700,
+    )
+    _insert_review_event(
+        path,
+        kind="contradiction",
+        intent_id="ref-own",
+        symbol="ETHUSDT",
+        attempt_id="at-ref-claim",
+        detail={"op": "ref_conflict", "kind": "regular", "exchange_id": "20", "role": "created"},
+    )
+    _insert_review_event(
+        path,
+        kind="quarantine_on",
+        intent_id="ref-own",
+        symbol="ETHUSDT",
+        detail={"op": "enter"},
+    )
+    _insert_review_ref(path, "ref-own", "ETHUSDT", exchange_id="21", attempt_id="at-ref-claim")
+    view = _canonical_view(path)
+    claimed = view.intents[0]
+    assert claimed.ref_conflict is False
+    assert claimed.derived is False
+    assert claimed.latched is True
+    assert claimed.contradicted is True
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is True
+    assert "ETHUSDT" in ledger.contradicted_symbols
+    blocked = _preview(path, symbol="ETHUSDT")
+    assert "exposure_quarantine" in _codes(blocked)
+
+
+def test_derived_quarantine_clears_when_ref_conflict_clears(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _seed_open_bot(
+        path,
+        "ref-own",
+        "ETHUSDT",
+        planned_qty="1",
+        planned_risk_u="1",
+        unit_usdt="50",
+        entry_qty="1",
+        trade_base=30,
+    )
+    _insert_review_attempt(
+        path,
+        "ref-own",
+        "ETHUSDT",
+        attempt_id="at-ref-claim",
+        state="ABORTED",
+        terminal_outcome=None,
+        created_at_ms=_NOW - 700,
+    )
+    _insert_review_event(
+        path,
+        kind="contradiction",
+        intent_id="ref-own",
+        symbol="ETHUSDT",
+        attempt_id="at-ref-claim",
+        detail={"op": "ref_conflict", "kind": "regular", "exchange_id": "30", "role": "created"},
+    )
+    _insert_review_event(
+        path,
+        kind="quarantine_on",
+        intent_id="ref-own",
+        symbol="ETHUSDT",
+        detail={"op": "enter"},
+    )
+    _insert_review_ref(path, "ref-own", "ETHUSDT", exchange_id="31", attempt_id="at-ref-claim")
+    view = _canonical_view(path)
+    claimed = view.intents[0]
+    assert claimed.ref_conflict is False
+    assert claimed.contradicted is False
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is True
+    assert ledger.contradicted_symbols == frozenset()
+    opened = _preview(path)
+    assert "exposure_quarantine" not in _codes(opened)
+    assert opened["can_submit"] is True
+
+
+def test_invalid_quarantine_scope_fails_closed(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _set_inert(path, "quick_ledger_quarantine_scope", "nope")
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is False
+    result = _preview(path)
+    assert result["can_submit"] is False
+
+
+def test_cross_day_bot_exposure_uses_frozen_unit_for_day_cap(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _day_cap_ready(path)
+    dry = _preview(path)
+    proposed = _proposed_day_risk(dry)
+    assert abs(proposed - Decimal("50")) < Decimal("0.01")
+    _seed_open_bot(
+        path,
+        "prior-u",
+        "ETHUSDT",
+        planned_qty="1",
+        planned_risk_u="1.2",
+        unit_usdt="25",
+        entry_qty="1",
+    )
+    view = _canonical_view(path)
+    assert view.quick_exposure == Decimal("1.2")
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is True
+    assert ledger.open_exposure_u == Decimal("1.2")
+    assert ledger.open_risk == Decimal("30")
+    assert ledger.day_unit == Decimal("50")
+    total = (view.quick_exposure * ledger.day_unit) + proposed
+    room = Decimal("100") * Decimal("1.02")
+    assert total > room
+    assert ledger.open_risk + proposed < room
+    canonical_block = day_cap_blocks_usdt(
+        Decimal("0"),
+        view.quick_exposure,
+        proposed / ledger.day_unit,
+        ledger.day_unit,
+        ledger.day_equity,
+        Decimal("2"),
+        Decimal("1"),
+        Decimal("2"),
+    )
+    assert canonical_block is True
+    blocked = _preview(path)
+    assert blocked["can_submit"] is False
+    assert "day_cap" in _codes(blocked)
+    assert "policy_invalid" not in _codes(blocked)
+
+
+def test_reverse_unit_change_prices_day_cap_at_current_frozen_unit(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _day_cap_ready(path)
+    conn = sqlite3.connect(path)
+    try:
+        _seed_day_record(conn, equity="5000", risk="0.5", unit="25")
+        conn.commit()
+    finally:
+        conn.close()
+    _set_inert(path, "quick_day_loss_cap_r", "3")
+    _set_inert(path, "quick_day_loss_cap_pct", "0")
+    dry = _preview(path)
+    proposed = _proposed_day_risk(dry)
+    _seed_open_bot(
+        path,
+        "prior-rev",
+        "ETHUSDT",
+        planned_qty="1",
+        planned_risk_u="1.2",
+        unit_usdt="50",
+        entry_qty="1",
+    )
+    view = _canonical_view(path)
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is True
+    assert ledger.day_unit == Decimal("25")
+    assert ledger.open_exposure_u == Decimal("1.2")
+    assert ledger.open_risk == Decimal("60")
+    canonical_block = day_cap_blocks_usdt(
+        Decimal("0"),
+        view.quick_exposure,
+        proposed / ledger.day_unit,
+        ledger.day_unit,
+        ledger.day_equity,
+        Decimal("3"),
+        Decimal("0"),
+        Decimal("2"),
+    )
+    blocked = _preview(path)
+    assert ("day_cap" in _codes(blocked)) is canonical_block
+    if not canonical_block:
+        assert blocked["can_submit"] is True
+
+
+def test_day_cap_tie_admits_at_frozen_unit(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _day_cap_ready(path)
+    dry = _preview(path)
+    proposed = _proposed_day_risk(dry)
+    assert abs(proposed - Decimal("50")) < Decimal("0.01")
+    exposure_u = Decimal("102") / Decimal("50") - proposed / Decimal("50")
+    _seed_open_bot(
+        path,
+        "tie-u",
+        "ETHUSDT",
+        planned_qty="1",
+        planned_risk_u=str(exposure_u),
+        unit_usdt="50",
+        entry_qty="1",
+    )
+    view = _canonical_view(path)
+    ledger = _load_review_ledger(path)
+    assert ledger.open_exposure_u == exposure_u
+    canonical_block = day_cap_blocks_usdt(
+        Decimal("0"),
+        view.quick_exposure,
+        proposed / ledger.day_unit,
+        ledger.day_unit,
+        ledger.day_equity,
+        Decimal("2"),
+        Decimal("1"),
+        Decimal("2"),
+    )
+    assert canonical_block is False
+    assert (view.quick_exposure * ledger.day_unit) + proposed == Decimal("102")
+    opened = _preview(path)
+    assert "day_cap" not in _codes(opened)
+    assert opened["can_submit"] is True
+
+
+def test_unfilled_cleaned_before_ttl_keeps_planned_slot(tmp_path: Path) -> None:
+    path = _db(tmp_path, cap="5.0")
+    _raise_live_caps(path)
+    _set_inert(path, "quick_max_concurrent", "1")
+    _insert_review_plan(
+        path,
+        "clean-plan",
+        "ETHUSDT",
+        "long",
+        planned_qty="1",
+        planned_risk_u="1",
+        created_at_ms=_NOW - 1_000,
+        state="CLEANED",
+        position_flat=1,
+    )
+    view = _canonical_view(path)
+    assert view.intents[0].phase == "PLANNED"
+    slots, positions = _canonical_slots(path)
+    assert slots == 1
+    assert positions == [("ETHUSDT", "long")]
+    ledger = _load_review_ledger(path)
+    assert ledger.ok is True
+    assert ledger.count == 1
+    blocked = _preview(path)
+    assert blocked["can_submit"] is False
+    assert "max_concurrent" in _codes(blocked)
