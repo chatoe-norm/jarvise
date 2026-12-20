@@ -19,13 +19,13 @@ In scope for this spec:
 - QM-1 as implemented on PR #536: `review_symbol` and `preview_order`.
 - Owner-approved option B, including the non-relaxing override invariant.
 - Flags QM-1 leaves unchanged, and the trading rules that stay unchanged.
-- Resolved conflicts and remaining PENDING owner decisions.
+- Resolved conflicts. Later QM steps are named QM-2 through QM-8. Each named step still needs its own spec (files, flags, unchanged rules) before implementation.
 
 Out of scope for this spec PR:
 
 - Telegram menu wiring, order submission, limit activation, or a live-gate change.
 - Merge of this PR or of PR #536.
-- Invented later QM steps. Those steps stay PENDING until the owner names them.
+- Implementation of QM-2 through QM-8. Those steps are named below and stay unimplemented until each has its own spec (files, flags, unchanged rules).
 
 QM-1 is a library. PR #536 does not add a Telegram handler, a jobs route, or a web page for Quick Menu.
 
@@ -158,14 +158,20 @@ QM-1 and every later Quick Menu step leave these unchanged:
 
 ## Later QM steps
 
-No later Quick Menu step is named in a spec or in `origin/main`. PR #536 implements QM-1 only.
+Owner decision 2026-12-20 named QM-2 through QM-8. QM-1 is evidenced on `origin/main` (`d05ca689`, PR #536). Naming a later step does not implement it.
 
-| Step | Status |
-| --- | --- |
-| QM-1 | Evidenced on PR #536. Read-only review and preview. |
-| Any step after QM-1 | **PENDING**. The owner names the step, files, flags, and unchanged rules before implementation. Agents do not invent them. |
+| Step | Name | Status |
+| --- | --- | --- |
+| QM-1 | Read-only review and preview | Evidenced. `review_symbol` and `preview_order`. |
+| QM-2 | On-demand 1h klines loader (reuse `quick_scan.py`) | Named. Needs its own spec before implementation. |
+| QM-3 | Read-only `/api/quick/market`, `/review`, `/preview` endpoints | Named. Needs its own spec before implementation. |
+| QM-4 | API contract and integration tests | Named. Needs its own spec before implementation. |
+| QM-5 | PWA `/quick` screen + 9-field preview form (Submit disabled) | Named. Needs its own spec before implementation. |
+| QM-6 | v1.1 execution plumbing | Named. **OWNER APPROVAL REQUIRED.** Touches `quick_live`. Gated on the venue-isolation PR (TBD). Needs its own spec before implementation. |
+| QM-7 | Testnet E2E 5-point gate | Named. Needs its own spec before implementation. |
+| QM-8 | Telegram ⚡ deep-link to PWA `/quick` | Named. Needs its own spec before implementation. |
 
-This spec does not invent Telegram screens, confirm taps, scan cards, or order buttons for Quick Menu v1.
+Each named step still needs its own spec (files, flags, unchanged rules) before implementation. Agents do not implement a named step from the name alone. This naming does not add Telegram screens, confirm taps, scan cards, or order buttons.
 
 ## Owner decision 2026-12-20, option B
 
@@ -235,12 +241,12 @@ Resolved by owner decisions 3 and 6: no `GTC`. The PR #536 docstring and body dr
 
 1. **Approved.** Option B, including the non-relaxing override invariant, is the QM-1 preview contract.
 2. **Approved.** `QUICK_MAX_CONSEC_LOSSES_DEFAULT = 2` lives in `quick_streak.py`. `settings_inert.py` and `quick_review_service.py` import it. Single source, plus a parity test.
-8. **Approved 2026-12-20.** QM-1 preview reads canonical admission through the allowlist in this spec. The duplicated projection is removed. Preview stays read-only and uncalled.
 3. **Approved.** No `GTC`. Preview follows `quick_entry_types`: `market` → `tif` null / `MARKET`; `limit` → `tif=GTD` / `quick_limit_ttl_min`.
-4. **PENDING.** Later QM steps are named by the owner. Agents do not invent them.
+4. **Approved 2026-12-20.** Owner named QM-2 through QM-8. Each named step still needs its own spec (files, flags, unchanged rules) before implementation.
 5. **Approved.** Fallback and invariant fixes land on PR #536 before merge.
 6. **Approved.** Same TIF contract as decision 3. Preview does not keep `tif=GTC` while live Quick entries remain market-only.
 7. **Already approved 2026-12-18.** The `1.5 × 15m ATR14` stop applies to scan-originated Quick cards. Preview uses the caller stop. Main stays `1.5 × ATR`.
+8. **Approved 2026-12-20.** QM-1 preview reads canonical admission through the allowlist in this spec. The duplicated projection is removed. Preview stays read-only and uncalled.
 
 ## Ship
 
