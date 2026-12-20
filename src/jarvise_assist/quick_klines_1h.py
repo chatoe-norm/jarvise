@@ -87,8 +87,21 @@ def _fail_reason(bars: list[list[float]], now_ms: int) -> str | None:
     return None
 
 
-def _ok(symbol: str, bars: list[list[float]], source: str, latest: int, now_ms: int) -> Klines1h:
-    closed = _closed_only(bars, now_ms)
+def _http_reason(bars: list[list[float]], now_ms: int, limit: int) -> str | None:
+    reason = _fail_reason(bars, now_ms)
+    if reason is not None:
+        return reason
+    if len(_closed_only(bars, now_ms)) < limit:
+        return "insufficient_bars"
+    return None
+
+
+def _newest(bars: list[list[float]], limit: int) -> list[list[float]]:
+    return bars[-limit:]
+
+
+def _ok(symbol: str, bars: list[list[float]], source: str, latest: int, now_ms: int, limit: int) -> Klines1h:
+    closed = _newest(_closed_only(bars, now_ms), limit)
     return Klines1h(symbol, True, _copy_bars(closed), None, source, latest)
 
 
@@ -96,19 +109,34 @@ def _fail(symbol: str, reason: str, latest: int) -> Klines1h:
     return Klines1h(symbol, False, [], reason, None, latest)
 
 
-def _cache_get(symbol: str, latest: int, now_ms: int) -> list[list[float]] | None:
+def _clone(result: Klines1h) -> Klines1h:
+    return Klines1h(
+        result.symbol,
+        result.ok,
+        _copy_bars(result.bars),
+        result.reason,
+        result.source,
+        result.latest_closed_open_ms,
+    )
+
+
+def _cache_get(symbol: str, latest: int, now_ms: int, limit: int) -> list[list[float]] | None:
     with _cache_lock:
         stored = _cache.get((symbol, latest))
         copied = None if stored is None else _copy_bars(stored)
-    if copied is None or _fail_reason(copied, now_ms) is not None:
+    if copied is None or _fail_reason(copied, now_ms) is not None or len(copied) < limit:
         return None
-    return copied
+    return _newest(copied, limit)
 
 
 def _cache_put(symbol: str, latest: int, bars: list[list[float]]) -> None:
     stored = _copy_bars(bars)
     key = (symbol, latest)
     with _cache_lock:
+        existing = _cache.get(key)
+        if existing is not None and len(existing) > len(stored):
+            _cache.move_to_end(key)
+            return
         _cache[key] = stored
         _cache.move_to_end(key)
         while len(_cache) > _CACHE_MAX:
@@ -127,9 +155,10 @@ def _sqlite_bars(
         bars = _closed_tail(conn, symbol, _TIMEFRAME, now_ms, limit)
     except Exception:  # noqa: BLE001 — SQLite errors are treated as missing, then HTTP
         return None
-    if _fail_reason(bars, now_ms) is not None:
+    closed = _closed_only(bars, now_ms)
+    if len(closed) != limit or _fail_reason(closed, now_ms) is not None:
         return None
-    return _closed_only(bars, now_ms)
+    return closed
 
 
 def _decode_http(symbol: str, rows: Any, now_ms: int, limit: int) -> list[list[float]]:
@@ -171,25 +200,28 @@ def load_1h_klines_batch(
     limit: int = SHADOW_BARS_1H,
 ) -> list[Klines1h]:
     latest = latest_closed_1h_open_ms(now_ms)
+    if limit < 1:
+        return [_fail(raw, "invalid_limit", latest) for raw in symbols]
+
     forming = latest + _STEP
     out: list[Klines1h | None] = [None] * len(symbols)
-    pending: list[tuple[int, str]] = []
+    pending: dict[str, list[int]] = {}
 
     for index, raw in enumerate(symbols):
         symbol = _normalize_symbol(raw)
         if symbol is None:
             out[index] = _fail(raw, "invalid_symbol", latest)
             continue
-        cached = _cache_get(symbol, latest, now_ms)
+        cached = _cache_get(symbol, latest, now_ms, limit)
         if cached is not None:
-            out[index] = _ok(symbol, cached, "cache", latest, now_ms)
+            out[index] = _ok(symbol, cached, "cache", latest, now_ms, limit)
             continue
         sqlite_bars = _sqlite_bars(conn, symbol, now_ms, limit)
         if sqlite_bars is not None:
             _cache_put(symbol, latest, sqlite_bars)
-            out[index] = _ok(symbol, sqlite_bars, "sqlite", latest, now_ms)
+            out[index] = _ok(symbol, sqlite_bars, "sqlite", latest, now_ms, limit)
             continue
-        pending.append((index, symbol))
+        pending.setdefault(symbol, []).append(index)
 
     if pending:
         deadline = time.monotonic() + REFRESH_BUDGET_S
@@ -210,25 +242,27 @@ def load_1h_klines_batch(
             return _decode_http(symbol, rows, now_ms, limit)
 
         fetched, misses = _bounded_reads(
-            [symbol for _, symbol in pending],
+            list(pending),
             read,
             deadline=deadline,
             consume=consume,
         )
-        for index, symbol in pending:
+        for symbol, indexes in pending.items():
             if symbol in fetched:
                 bars = fetched[symbol]
-                reason = _fail_reason(bars, now_ms)
+                reason = _http_reason(bars, now_ms, limit)
                 if reason is not None:
-                    out[index] = _fail(symbol, reason, latest)
-                    continue
-                closed = _closed_only(bars, now_ms)
-                _cache_put(symbol, latest, closed)
-                out[index] = _ok(symbol, closed, "http", latest, now_ms)
-                continue
-            reason = misses.get(symbol, "budget")
-            if reason not in {"budget", "rate_limit", "fetch_error"}:
-                reason = "fetch_error"
-            out[index] = _fail(symbol, reason, latest)
+                    result = _fail(symbol, reason, latest)
+                else:
+                    closed = _newest(_closed_only(bars, now_ms), limit)
+                    _cache_put(symbol, latest, closed)
+                    result = _ok(symbol, closed, "http", latest, now_ms, limit)
+            else:
+                reason = misses.get(symbol, "budget")
+                if reason not in {"budget", "rate_limit", "fetch_error"}:
+                    reason = "fetch_error"
+                result = _fail(symbol, reason, latest)
+            for index in indexes:
+                out[index] = _clone(result)
 
     return [row if row is not None else _fail(symbols[i], "fetch_error", latest) for i, row in enumerate(out)]

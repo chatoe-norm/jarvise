@@ -94,9 +94,10 @@ def test_http_load_returns_closed_bars_and_excludes_forming() -> None:
 
 
 def test_cache_hit_in_same_closed_hour_makes_no_extra_get() -> None:
-    get = _Get(_http_rows(_closed_bars()))
-    first = load_1h_klines("ethusdt", now_ms=NOW, get=get)
-    second = load_1h_klines("ETHUSDT", now_ms=NOW + 60_000, get=get)
+    bars = _closed_bars()
+    get = _Get(_http_rows(bars))
+    first = load_1h_klines("ethusdt", now_ms=NOW, get=get, limit=len(bars))
+    second = load_1h_klines("ETHUSDT", now_ms=NOW + 60_000, get=get, limit=len(bars))
     assert first.ok is True
     assert second.ok is True
     assert second.source == "cache"
@@ -122,8 +123,8 @@ def test_next_closed_hour_misses_cache_and_refetches() -> None:
             return payload
 
     get = SeqGet()
-    first = load_1h_klines("BTCUSDT", now_ms=NOW, get=get)
-    second = load_1h_klines("BTCUSDT", now_ms=next_now, get=get)
+    first = load_1h_klines("BTCUSDT", now_ms=NOW, get=get, limit=len(first_bars))
+    second = load_1h_klines("BTCUSDT", now_ms=next_now, get=get, limit=len(next_bars))
     assert first.latest_closed_open_ms == LATEST_CLOSED
     assert second.ok is True
     assert second.source == "http"
@@ -133,8 +134,9 @@ def test_next_closed_hour_misses_cache_and_refetches() -> None:
 
 def test_stale_series_fails_closed() -> None:
     stale_end = LATEST_CLOSED - 3 * H1
-    get = _Get(_http_rows(_closed_bars(end_open=stale_end), forming=False))
-    result = load_1h_klines("BTCUSDT", now_ms=NOW, get=get)
+    bars = _closed_bars(end_open=stale_end)
+    get = _Get(_http_rows(bars, forming=False))
+    result = load_1h_klines("BTCUSDT", now_ms=NOW, get=get, limit=len(bars))
     assert result.ok is False
     assert result.reason == "stale_or_gapped"
     assert result.bars == []
@@ -145,7 +147,7 @@ def test_gapped_series_fails_closed() -> None:
     bars = _closed_bars(6)
     del bars[3]
     get = _Get(_http_rows(bars, forming=False))
-    result = load_1h_klines("BTCUSDT", now_ms=NOW, get=get)
+    result = load_1h_klines("BTCUSDT", now_ms=NOW, get=get, limit=6)
     assert result.ok is False
     assert result.reason == "stale_or_gapped"
     assert result.bars == []
@@ -163,7 +165,7 @@ def test_zero_ohlc_is_not_a_successful_book() -> None:
     bars = _closed_bars()
     bars[-1][4] = 0.0
     get = _Get(_http_rows(bars, forming=False))
-    result = load_1h_klines("BTCUSDT", now_ms=NOW, get=get)
+    result = load_1h_klines("BTCUSDT", now_ms=NOW, get=get, limit=len(bars))
     assert result.ok is False
     assert result.bars == []
     assert result.reason == "stale_or_gapped"
@@ -179,14 +181,18 @@ def test_invalid_symbol_does_not_fetch() -> None:
 
 
 def test_batch_isolates_fetch_error_and_keeps_healthy_bars() -> None:
-    healthy = _http_rows(_closed_bars())
+    bars = _closed_bars()
+    healthy = _http_rows(bars)
 
     def get(path: str, params: dict[str, object], timeout: float) -> object:
         if params["symbol"] == "ETHUSDT":
             raise RuntimeError("boom")
         return healthy
 
-    results = {row.symbol: row for row in load_1h_klines_batch(["BTCUSDT", "ETHUSDT"], now_ms=NOW, get=get)}
+    results = {
+        row.symbol: row
+        for row in load_1h_klines_batch(["BTCUSDT", "ETHUSDT"], now_ms=NOW, get=get, limit=len(bars))
+    }
     assert results["BTCUSDT"].ok is True
     assert results["BTCUSDT"].bars
     assert results["ETHUSDT"].ok is False
@@ -194,7 +200,8 @@ def test_batch_isolates_fetch_error_and_keeps_healthy_bars() -> None:
 
 
 def test_batch_isolates_rate_limit_and_keeps_healthy_bars() -> None:
-    healthy = _http_rows(_closed_bars())
+    bars = _closed_bars()
+    healthy = _http_rows(bars)
     request = httpx.Request("GET", "https://fapi.binance.com/fapi/v1/klines")
     healthy_done = threading.Event()
 
@@ -207,7 +214,10 @@ def test_batch_isolates_rate_limit_and_keeps_healthy_bars() -> None:
         healthy_done.set()
         return payload
 
-    results = {row.symbol: row for row in load_1h_klines_batch(["BTCUSDT", "SOLUSDT"], now_ms=NOW, get=get)}
+    results = {
+        row.symbol: row
+        for row in load_1h_klines_batch(["BTCUSDT", "SOLUSDT"], now_ms=NOW, get=get, limit=len(bars))
+    }
     assert results["BTCUSDT"].ok is True
     assert results["BTCUSDT"].bars
     assert results["SOLUSDT"].ok is False
@@ -216,14 +226,18 @@ def test_batch_isolates_rate_limit_and_keeps_healthy_bars() -> None:
 
 def test_batch_budget_miss_leaves_healthy_symbol(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(quick_klines_1h, "REFRESH_BUDGET_S", 0.05)
-    healthy = _http_rows(_closed_bars())
+    bars = _closed_bars()
+    healthy = _http_rows(bars)
 
     def get(path: str, params: dict[str, object], timeout: float) -> object:
         if params["symbol"] == "ETHUSDT":
             time.sleep(0.2)
         return healthy
 
-    results = {row.symbol: row for row in load_1h_klines_batch(["BTCUSDT", "ETHUSDT"], now_ms=NOW, get=get)}
+    results = {
+        row.symbol: row
+        for row in load_1h_klines_batch(["BTCUSDT", "ETHUSDT"], now_ms=NOW, get=get, limit=len(bars))
+    }
     assert results["BTCUSDT"].ok is True
     assert results["ETHUSDT"].ok is False
     assert results["ETHUSDT"].reason == "budget"
@@ -292,3 +306,81 @@ def test_default_limit_matches_shadow_bars() -> None:
 def test_module_source_has_no_quick_live() -> None:
     source = Path(quick_klines_1h.__file__).read_text(encoding="utf-8")
     assert "quick_live" not in source
+
+
+def test_cache_short_limit_then_long_limit_refetches() -> None:
+    calls: list[int] = []
+
+    def get(path: str, params: dict[str, object], timeout: float) -> object:
+        limit = int(params["limit"])
+        calls.append(limit)
+        return _http_rows(_closed_bars(limit))
+
+    first = load_1h_klines("BTCUSDT", now_ms=NOW, get=get, limit=50)
+    second = load_1h_klines("BTCUSDT", now_ms=NOW, get=get, limit=200)
+    assert first.ok is True
+    assert len(first.bars) == 50
+    assert second.ok is True
+    assert len(second.bars) == 200
+    assert calls == [50, 200]
+
+
+def test_cache_long_limit_then_short_limit_returns_newest() -> None:
+    bars = _closed_bars(200)
+    get = _Get(_http_rows(bars))
+    first = load_1h_klines("BTCUSDT", now_ms=NOW, get=get, limit=200)
+    second = load_1h_klines("BTCUSDT", now_ms=NOW, get=get, limit=50)
+    assert first.ok is True
+    assert len(first.bars) == 200
+    assert second.ok is True
+    assert second.source == "cache"
+    assert len(second.bars) == 50
+    assert [int(row[0]) for row in second.bars] == [int(row[0]) for row in bars[-50:]]
+    assert len(get.calls) == 1
+
+
+def test_short_sqlite_falls_back_to_http(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "short.db")
+    conn.executescript(MARKET_TECHNICALS_SCHEMA)
+    _insert_bars(conn, "BTCUSDT", _closed_bars(40))
+    bars = _closed_bars(200)
+    get = _Get(_http_rows(bars))
+    result = load_1h_klines("BTCUSDT", now_ms=NOW, get=get, conn=conn, limit=200)
+    conn.close()
+    assert result.ok is True
+    assert result.source == "http"
+    assert len(result.bars) == 200
+    assert len(get.calls) == 1
+
+
+def test_http_short_series_is_insufficient_bars() -> None:
+    get = _Get(_http_rows(_closed_bars(40)))
+    first = load_1h_klines("BTCUSDT", now_ms=NOW, get=get, limit=200)
+    second = load_1h_klines("BTCUSDT", now_ms=NOW, get=get, limit=200)
+    assert first.ok is False
+    assert first.reason == "insufficient_bars"
+    assert first.bars == []
+    assert first.source is None
+    assert second.reason == "insufficient_bars"
+    assert len(get.calls) == 2
+
+
+def test_batch_duplicate_symbols_fetch_once() -> None:
+    bars = _closed_bars()
+    get = _Get(_http_rows(bars))
+    results = load_1h_klines_batch(["BTCUSDT", "btcusdt", "BTCUSDT"], now_ms=NOW, get=get, limit=len(bars))
+    assert len(results) == 3
+    assert all(row.ok is True for row in results)
+    assert all(row.symbol == "BTCUSDT" for row in results)
+    assert all(len(row.bars) == len(bars) for row in results)
+    assert results[0].bars == results[1].bars == results[2].bars
+    assert len(get.calls) == 1
+
+
+def test_non_positive_limit_fails_closed() -> None:
+    get = _Get(_http_rows(_closed_bars()))
+    zero = load_1h_klines("BTCUSDT", now_ms=NOW, get=get, limit=0)
+    negative = load_1h_klines("BTCUSDT", now_ms=NOW, get=get, limit=-1)
+    assert zero.ok is False and zero.reason == "invalid_limit" and zero.bars == []
+    assert negative.ok is False and negative.reason == "invalid_limit" and negative.bars == []
+    assert get.calls == []
