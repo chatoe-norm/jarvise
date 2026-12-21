@@ -211,9 +211,13 @@ def _evaluate_jobs(
     except Exception as exc:  # noqa: BLE001 — never leak signed URLs or credentials
         logger.warning("evaluator trend worker failed (%s)", type(exc).__name__)
     finally:
-        if owned_http is not None:
-            owned_http.close()
-        _TREND_SLOTS.release()
+        try:
+            if owned_http is not None:
+                owned_http.close()
+        except Exception as exc:  # noqa: BLE001 — never leak signed URLs or credentials
+            logger.warning("evaluator trend worker cleanup failed (%s)", type(exc).__name__)
+        finally:
+            _TREND_SLOTS.release()
 
 
 def _lines_for(result: EvaluatorResult | None, *, now_ms: int) -> tuple[str, str]:

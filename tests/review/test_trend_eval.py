@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 from tests.review.support import NOW_MS, cards_by_id, open_review_db, reviewer_settings
 from tests.review.test_evaluator_inputs import MISSING, TRIAL, FakeFutures
@@ -670,3 +671,100 @@ def test_evaluate_openable_writes_no_table_rows(
     )
     assert db.total_changes == changes
     assert _table_counts(db) == before
+
+
+class _CloseRaisesClient:
+    def __init__(self, timeout: object = None) -> None:
+        self.timeout = timeout
+
+    def close(self) -> None:
+        raise httpx.CloseError("close boom https://example.invalid/secret")
+
+
+def _healthy_eval(trend_eval: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trend_eval.httpx, "Client", httpx.Client)
+    monkeypatch.setattr(
+        trend_eval,
+        "build_futures_client",
+        lambda **_kwargs: FakeFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71"),
+    )
+
+
+def test_close_error_releases_slot_after_normal_completion(
+    db: sqlite3.Connection, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(trend_eval.httpx, "Client", _CloseRaisesClient)
+    monkeypatch.setattr(
+        trend_eval,
+        "build_futures_client",
+        lambda **_kwargs: FakeFutures(mark=Decimal("111.61"), bid="111.51", ask="111.71"),
+    )
+    monkeypatch.setattr(
+        trend_eval,
+        "card_from_signal",
+        lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+    )
+    stream, saved = _capture_logs()
+    try:
+        first = trend_eval.evaluate_openable(
+            db,
+            [_idea("BTCUSDT")],
+            filters_by_symbol={},
+            now_ms=NOW_MS,
+            settings=reviewer_settings(),
+        )
+        logged = stream.getvalue()
+    finally:
+        _restore_logs(saved)
+    assert first["BTCUSDT"][0] != UNAVAILABLE
+    assert _wait_trend_slot(trend_eval) is True
+    _healthy_eval(trend_eval, monkeypatch)
+    second = trend_eval.evaluate_openable(
+        db,
+        [_idea("ETHUSDT")],
+        filters_by_symbol={},
+        now_ms=NOW_MS,
+        settings=reviewer_settings(),
+    )
+    assert second["ETHUSDT"][0] != UNAVAILABLE
+    assert "CloseError" in logged
+    assert "close boom" not in logged
+    assert "example.invalid" not in logged
+
+
+def test_close_error_releases_slot_after_timeout(
+    db: sqlite3.Connection, trend_eval: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = threading.Event()
+    futures = _SecondSymbolBlocks(gate)
+    monkeypatch.setattr(trend_eval.httpx, "Client", _CloseRaisesClient)
+    monkeypatch.setattr(trend_eval, "build_futures_client", lambda **_kwargs: futures)
+    monkeypatch.setattr(
+        trend_eval,
+        "card_from_signal",
+        lambda _conn, row, _settings, **_kwargs: _card_for_row(dict(row)),
+    )
+    monkeypatch.setattr(trend_eval, "_TREND_BUDGET_S", 0.5)
+    try:
+        first = trend_eval.evaluate_openable(
+            db,
+            [_idea("BTCUSDT"), _idea("ETHUSDT")],
+            filters_by_symbol={},
+            now_ms=NOW_MS,
+            settings=reviewer_settings(),
+        )
+        assert first["BTCUSDT"][0] != UNAVAILABLE
+        assert first["ETHUSDT"][0] == UNAVAILABLE
+    finally:
+        gate.set()
+    assert _wait_trend_slot(trend_eval) is True
+    monkeypatch.setattr(trend_eval, "_TREND_BUDGET_S", 1.8)
+    _healthy_eval(trend_eval, monkeypatch)
+    second = trend_eval.evaluate_openable(
+        db,
+        [_idea("BTCUSDT")],
+        filters_by_symbol={},
+        now_ms=NOW_MS,
+        settings=reviewer_settings(),
+    )
+    assert second["BTCUSDT"][0] != UNAVAILABLE
