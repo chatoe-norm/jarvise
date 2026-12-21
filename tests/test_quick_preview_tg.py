@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -17,6 +18,7 @@ from jarvise_assist.quick_preview_tg import (
     render_preview_message,
     run_preview,
 )
+from jarvise_assist.store import insert_explore_symbol
 from jarvise_ingest.db import open_db
 
 _BANNED_BUTTONS = (
@@ -130,6 +132,7 @@ def test_refusal_renders_thai_blocks_and_warnings() -> None:
     assert "ผล: fail" in text
     assert "เหรียญนี้อยู่นอกจักรวาลที่บอทเข้าไม้ได้ (universe)" in text
     assert "ADX/DI หรือตัวกรอง BTC ไม่ผ่านในโหมดเงา (shadow_adx_di_btc)" in text
+    assert text.index("บล็อก") < text.index("คำเตือน") < text.index("Option B") < text.index("1. entry: —")
     assert "1. entry: —" in text
     assert "9. tif: MARKET" in text
     _assert_no_submit(markup)
@@ -229,7 +232,7 @@ def test_assert_key_safe_failure_skips_signed_reads_and_sanitizes_log(
 
     monkeypatch.setattr(
         "jarvise_assist.quick_preview_tg.build_futures_client",
-        lambda: reader,
+        lambda **_kwargs: reader,
     )
     with caplog.at_level(logging.WARNING):
         quick_preview_tg._preview_worker(path, "BTCUSDT", "long", now_ms=1, send=send)
@@ -293,6 +296,18 @@ def test_qp_callback_returns_immediately_and_xx_still_runs(
     xx_out = listen.process_update(conn, xx, send=send, answer=answer, now_ms_value=1)
     assert time.monotonic() - t1 < 0.5
     assert xx_out.get("ok") is False
+
+    ms = {
+        "callback_query": {
+            "id": "cq-ms",
+            "data": "ms:missing-intent",
+            "message": {"message_id": 3, "chat": {"id": 42}, "text": "x"},
+        }
+    }
+    t2 = time.monotonic()
+    ms_out = listen.process_update(conn, ms, send=send, answer=answer, now_ms_value=1)
+    assert time.monotonic() - t2 < 0.5
+    assert ms_out.get("ok") is False
     blocked.set()
     deadline = time.monotonic() + 2
     while quick_preview_tg._preview_active and time.monotonic() < deadline:
@@ -329,3 +344,158 @@ def test_handle_preview_answers_before_worker(tmp_path: Path, monkeypatch: pytes
     while quick_preview_tg._preview_active and time.monotonic() < deadline:
         time.sleep(0.01)
     conn.close()
+
+
+def _seed_atr(path: Path, symbol: str, atr: str) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS market_technicals (
+                symbol TEXT NOT NULL,
+                timestamp INTEGER NOT NULL,
+                timeframe TEXT NOT NULL,
+                open REAL, high REAL, low REAL, close REAL, volume REAL,
+                atr_14 REAL,
+                PRIMARY KEY (symbol, timestamp, timeframe)
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO market_technicals
+            (symbol, timestamp, timeframe, open, high, low, close, volume, atr_14)
+            VALUES (?, 1, '4h', 100, 101, 99, 100, 10, ?)
+            """,
+            (symbol, float(atr)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _capture_stop(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    captured: dict[str, Any] = {}
+
+    def fake_review(*_args: Any, **kwargs: Any) -> dict[str, Any]:
+        captured["stop"] = kwargs.get("stop")
+        if kwargs.get("stop") is None:
+            return {
+                "decision": "fail",
+                "reasons": [{"code": "size_failed", "severity": "block", "text_th": "คำนวณขนาดไม่ได้"}],
+                "freshness": {"account": "fresh", "candles": "fresh"},
+                "preview": None,
+            }
+        return _review()
+
+    monkeypatch.setattr("jarvise_assist.quick_preview_tg.review_symbol", fake_review)
+    return captured
+
+
+def test_explore_symbol_reads_atr_from_explore_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "jarvise.db"
+    conn = open_db(path)
+    insert_explore_symbol(conn, "LINKUSDT", 1)
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO market_technicals
+        (symbol, timestamp, timeframe, open, high, low, close, volume, atr_14)
+        VALUES ('LINKUSDT', 1, '4h', 100, 101, 99, 100, 10, 99)
+        """
+    )
+    conn.commit()
+    conn.close()
+    _seed_atr(tmp_path / "assist-explore.db", "LINKUSDT", "2")
+    captured = _capture_stop(monkeypatch)
+    result = run_preview(path, "LINKUSDT", "long", now_ms=1, reader=_SafeReader())
+    assert captured["stop"] == "97.00"
+    assert result["decision"] == "pass"
+    assert all(row.get("code") != "size_failed" for row in result.get("reasons") or [])
+
+
+def test_scan_symbol_reads_atr_from_scan_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "jarvise.db"
+    conn = open_db(path)
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO market_technicals
+        (symbol, timestamp, timeframe, open, high, low, close, volume, atr_14)
+        VALUES ('AVAXUSDT', 1, '4h', 100, 101, 99, 100, 10, 99)
+        """
+    )
+    conn.commit()
+    conn.close()
+    _seed_atr(tmp_path / "assist-scan.db", "AVAXUSDT", "2")
+    captured = _capture_stop(monkeypatch)
+    result = run_preview(path, "AVAXUSDT", "short", now_ms=1, reader=_SafeReader())
+    assert captured["stop"] == "103.00"
+    assert result["decision"] == "pass"
+    assert all(row.get("code") != "size_failed" for row in result.get("reasons") or [])
+
+
+def test_missing_main_db_skips_signed_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    reader = _SafeReader()
+    called = {"review": 0}
+
+    def boom_review(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        called["review"] += 1
+        return _review()
+
+    monkeypatch.setattr("jarvise_assist.quick_preview_tg.review_symbol", boom_review)
+    result = run_preview(tmp_path / "missing.db", "BTCUSDT", "long", now_ms=1, reader=reader)
+    assert result["decision"] == "unavailable"
+    assert reader.key_checks == 0
+    assert reader.account_reads == 0
+    assert called["review"] == 0
+
+
+def test_timeout_keeps_worker_slots_until_inner_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = open_db(tmp_path / "cap.db")
+    monkeypatch.setattr(quick_preview_tg, "PREVIEW_TIMEOUT_S", 0.2)
+    blocked = threading.Event()
+    started = threading.Event()
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+
+    def slow_preview(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            if active >= 2:
+                started.set()
+        blocked.wait(timeout=5)
+        with lock:
+            active -= 1
+        return _review()
+
+    monkeypatch.setattr(quick_preview_tg, "run_preview", slow_preview)
+
+    def answer(_text: str | None = None) -> None:
+        return None
+
+    def send(_text: str, reply_markup: Any = None) -> None:
+        del reply_markup
+
+    try:
+        first = handle_quick_preview_callback(conn, "qp:p:BTCUSDT:long", send=send, answer=answer, now_ms=1)
+        second = handle_quick_preview_callback(conn, "qp:p:ETHUSDT:short", send=send, answer=answer, now_ms=1)
+        assert first.get("ok") is True
+        assert second.get("ok") is True
+        assert started.wait(timeout=1)
+        time.sleep(0.35)
+        assert quick_preview_tg._preview_active == 2
+        third = handle_quick_preview_callback(conn, "qp:p:SOLUSDT:long", send=send, answer=answer, now_ms=1)
+        assert third == {"ok": False, "reason": "busy"}
+        assert peak <= quick_preview_tg.PREVIEW_WORKERS
+        with lock:
+            assert active <= quick_preview_tg.PREVIEW_WORKERS
+    finally:
+        blocked.set()
+        deadline = time.monotonic() + 2
+        while quick_preview_tg._preview_active and time.monotonic() < deadline:
+            time.sleep(0.01)
+        conn.close()
+    assert quick_preview_tg._preview_active == 0
+    assert peak <= 2

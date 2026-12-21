@@ -50,7 +50,7 @@ Quick menu adds `👁 พรีวิว Quick` with callback `qp:`.
 
 Existing `q <SYMBOL>`, `qk:`, `qs:`, `qc:`, `qg:`, `quick_m1a1`, and Main callbacks stay unchanged.
 
-QM-1 preview needs a caller stop. After the side pick, QM-5 reads the latest stored 4h `atr_14` on a `mode=ro` connection and supplies `stop = mark ∓ 1.5 × ATR`. Entry stays omitted so the service uses mark. If ATR is missing, the service fail-closes as `size_failed`. QM-5 does not pass `risk_pct`.
+QM-1 preview needs a caller stop. After the side pick, QM-5 reads the latest stored 4h `atr_14` from the same read-only DB the review service uses for that symbol: main DB for core, `assist-explore.db` for explore, `assist-scan.db` for scan. Every connection is `mode=ro` with `PRAGMA query_only=ON`. QM-5 supplies `stop = mark ∓ 1.5 × ATR`. Entry stays omitted so the service uses mark. If ATR is missing, the service fail-closes as `size_failed`. QM-5 does not pass `risk_pct`. The picker list is capped at 90 symbols.
 
 ## Non-blocking worker
 
@@ -59,8 +59,10 @@ PR #521 pattern:
 - `answer_fn` runs immediately.
 - Exchange and service work runs on a daemon thread.
 - The worker opens its own `mode=ro` SQLite connections and its own `build_futures_client()`, closed on exit.
+- The inner worker owns `httpx.Client(timeout=5.0)` so a timed-out read cannot hang on the default 30s × 3 retries.
 - The worker never shares the listener SQLite connection or futures client.
-- A timeout budget fail-closes the preview.
+- A timeout budget fail-closes the preview. The reserved worker slot stays occupied until the inner thread finishes and closes its client.
+- At most `PREVIEW_WORKERS` (2) inner preview threads run at once, including after an outer timeout.
 - `xx:` and `ms:` stay on the listener thread and must still run while a `qp:` worker is blocked.
 
 `assert_key_safe()` runs before any signed account read. Failure sends a fail-closed Thai message, performs zero signed account reads, and logs `type(exc).__name__` only.
@@ -70,7 +72,7 @@ PR #521 pattern:
 Thai, mobile-readable:
 
 - Symbol, side, decision (`pass` / `fail` / `stale` / `unavailable`), freshness.
-- On refusal: `blocks` then `warnings`, each with `reason.text_th` and the raw code.
+- On refusal: `blocks` then `warnings`, each with `reason.text_th` and the raw code. These lines sit above the Option B block.
 - Option B fields in this exact order: `entry`, `sl`, `tp1`, `tp2`, `size`, `leverage`, `margin`, `margin_mode`, `tif`.
 - Money and quantity strings stay verbatim. No float rounding.
 - `tif=None` renders as `MARKET`.
@@ -85,6 +87,7 @@ Inline keyboard may include only read-only actions: switch `LONG` / `SHORT`, `�
 - Never write SQLite.
 - Never place an order or call a trade client.
 - Missing DB, unsafe key, unavailable account, or timeout fail closed.
+- A missing main DB fails closed before any signed exchange read.
 - Preview `can_submit` is informational and never grants execution.
 
 ## Unchanged rules

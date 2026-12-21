@@ -12,10 +12,12 @@ from pathlib import Path
 from threading import Lock, Thread
 from typing import Any
 
+import httpx
+
 from jarvise_assist import ASSIST_SYMBOLS
-from jarvise_assist.explore import connection_path
+from jarvise_assist.explore import connection_path, explore_db_path
 from jarvise_assist.futures import build_futures_client
-from jarvise_assist.market_scan import MARKET_SCAN_MAX_AGE_MS, latest_scan
+from jarvise_assist.market_scan import MARKET_SCAN_MAX_AGE_MS, latest_scan, market_scan_db_path
 from jarvise_assist.quick_review_service import review_symbol
 from jarvise_assist.store import list_explore_symbols
 
@@ -26,7 +28,9 @@ AnswerFn = Callable[[str | None], None]
 
 QP_PREFIX = "qp:"
 PREVIEW_TIMEOUT_S = 20.0
+PREVIEW_HTTP_TIMEOUT_S = 5.0
 PREVIEW_WORKERS = 2
+_LIST_CAP = 90
 _ATR_STOP_MULT = Decimal("1.5")
 _SYMBOL_RE = re.compile(r"^[A-Z0-9]+USDT$")
 _PREVIEW_FIELDS = ("entry", "sl", "tp1", "tp2", "size", "leverage", "margin", "margin_mode", "tif")
@@ -75,6 +79,33 @@ def _close_client(client: Any) -> None:
         http_close()
 
 
+def _close_http(http: httpx.Client | None) -> None:
+    if http is None:
+        return
+    http.close()
+
+
+def _release_preview_slot() -> None:
+    global _preview_active
+    with _preview_slots:
+        _preview_active = max(0, _preview_active - 1)
+
+
+def _unavailable_review() -> dict[str, Any]:
+    return {
+        "decision": "unavailable",
+        "reasons": [
+            {
+                "code": "account_unavailable",
+                "severity": "block",
+                "text_th": "อ่านบัญชีไม่สำเร็จ",
+            }
+        ],
+        "freshness": {"account": "unavailable", "candles": "unavailable"},
+        "preview": None,
+    }
+
+
 def _display(value: Any, *, field: str) -> str:
     if field == "tif" and value is None:
         return "MARKET"
@@ -116,11 +147,7 @@ def render_preview_message(
             )
         ),
         _READONLY_NOTE,
-        "",
-        "Option B",
     ]
-    for index, field in enumerate(_PREVIEW_FIELDS, start=1):
-        lines.append(f"{index}. {_FIELD_LABELS[field]}: {_display(source.get(field), field=field)}")
     if blocks:
         lines.append("")
         lines.append("บล็อก")
@@ -131,6 +158,9 @@ def render_preview_message(
         lines.append("คำเตือน")
         for row in warnings:
             lines.append(f"• {row.get('text_th') or row.get('code')} ({row.get('code')})")
+    lines.extend(["", "Option B"])
+    for index, field in enumerate(_PREVIEW_FIELDS, start=1):
+        lines.append(f"{index}. {_FIELD_LABELS[field]}: {_display(source.get(field), field=field)}")
     other = "short" if side == "long" else "long"
     other_label = "🔴 SHORT" if other == "short" else "🟢 LONG"
     markup = {
@@ -175,6 +205,8 @@ def list_preview_symbols(main_path: Path, *, now_ms: int) -> list[str]:
     seen: set[str] = set()
 
     def add(raw: str) -> None:
+        if len(symbols) >= _LIST_CAP:
+            return
         symbol = str(raw or "").strip().upper()
         if _SYMBOL_RE.fullmatch(symbol) and symbol not in seen:
             seen.add(symbol)
@@ -199,6 +231,18 @@ def list_preview_symbols(main_path: Path, *, now_ms: int) -> list[str]:
             if isinstance(row, dict):
                 add(str(row.get("symbol") or ""))
     return symbols
+
+
+def _atr_db_path(main_path: Path, main_conn: sqlite3.Connection, symbol: str) -> Path:
+    if symbol in ASSIST_SYMBOLS:
+        return main_path
+    try:
+        members = set(list_explore_symbols(main_conn))
+    except sqlite3.Error:
+        members = set()
+    if symbol in members:
+        return explore_db_path(main_path)
+    return market_scan_db_path(main_path)
 
 
 def _suggested_stop(conn: sqlite3.Connection, symbol: str, side: str, mark: Decimal) -> str | None:
@@ -228,6 +272,24 @@ def _suggested_stop(conn: sqlite3.Connection, symbol: str, side: str, mark: Deci
     return format(stop, "f")
 
 
+def _resolve_suggested_stop(
+    main_path: Path,
+    main_conn: sqlite3.Connection,
+    symbol: str,
+    side: str,
+    mark: Decimal,
+) -> str | None:
+    atr_path = _atr_db_path(main_path, main_conn, symbol)
+    atr_conn = main_conn if atr_path.resolve() == main_path.resolve() else _open_ro(atr_path)
+    if atr_conn is None:
+        return None
+    try:
+        return _suggested_stop(atr_conn, symbol, side, mark)
+    finally:
+        if atr_conn is not main_conn:
+            atr_conn.close()
+
+
 def run_preview(
     main_path: Path,
     symbol: str,
@@ -237,31 +299,22 @@ def run_preview(
     reader: Any | None = None,
 ) -> dict[str, Any]:
     """Read-only review. Owns its SQLite connection and futures client."""
+    if not main_path.is_file():
+        return _unavailable_review()
     own_reader = reader is None
     client = reader
     conn: sqlite3.Connection | None = None
     try:
+        conn = _open_ro(main_path)
+        if conn is None:
+            return _unavailable_review()
         if client is None:
             client = build_futures_client()
         if client is None:
-            return {
-                "decision": "unavailable",
-                "reasons": [
-                    {
-                        "code": "account_unavailable",
-                        "severity": "block",
-                        "text_th": "อ่านบัญชีไม่สำเร็จ",
-                    }
-                ],
-                "freshness": {"account": "unavailable", "candles": "unavailable"},
-                "preview": None,
-            }
+            return _unavailable_review()
         client.assert_key_safe()
-        conn = _open_ro(main_path)
-        stop = None
-        if conn is not None:
-            mark = Decimal(str(client.mark_price(symbol)))
-            stop = _suggested_stop(conn, symbol, side, mark)
+        mark = Decimal(str(client.mark_price(symbol)))
+        stop = _resolve_suggested_stop(main_path, conn, symbol, side, mark)
         return review_symbol(
             main_path,
             symbol,
@@ -285,16 +338,23 @@ def _preview_worker(
     now_ms: int,
     send: SendFn,
 ) -> None:
-    global _preview_active
     started = time.monotonic()
     box: dict[str, Any] = {}
 
     def _run() -> None:
+        http: httpx.Client | None = None
+        client: Any = None
         try:
-            box["review"] = run_preview(main_path, symbol, side, now_ms=now_ms)
+            http = httpx.Client(timeout=PREVIEW_HTTP_TIMEOUT_S)
+            client = build_futures_client(client=http)
+            box["review"] = run_preview(main_path, symbol, side, now_ms=now_ms, reader=client)
         except Exception as exc:  # noqa: BLE001 — never expose signed URLs or credentials
             logger.warning("quick preview unavailable (%s)", type(exc).__name__)
             box["error"] = type(exc).__name__
+        finally:
+            _close_client(client)
+            _close_http(http)
+            _release_preview_slot()
 
     try:
         worker = Thread(target=_run, name="jarvise-assist-quick-preview-run", daemon=True)
@@ -311,9 +371,8 @@ def _preview_worker(
     except Exception as exc:  # noqa: BLE001
         logger.warning("quick preview send failed (%s)", type(exc).__name__)
         send(_FAIL_CLOSED)
-    finally:
-        with _preview_slots:
-            _preview_active = max(0, _preview_active - 1)
+        if "review" not in box and "error" not in box:
+            _release_preview_slot()
 
 
 def _list_worker(main_path: Path, *, now_ms: int, send: SendFn) -> None:
@@ -348,13 +407,18 @@ def handle_quick_preview_callback(
     op = parts[1] if len(parts) > 1 else ""
     if op in {"", "m"}:
         answer(None)
-        Thread(
-            target=_list_worker,
-            args=(main_path,),
-            kwargs={"now_ms": now_ms, "send": send},
-            name="jarvise-assist-quick-preview-list",
-            daemon=True,
-        ).start()
+        try:
+            Thread(
+                target=_list_worker,
+                args=(main_path,),
+                kwargs={"now_ms": now_ms, "send": send},
+                name="jarvise-assist-quick-preview-list",
+                daemon=True,
+            ).start()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("quick preview list start failed (%s)", type(exc).__name__)
+            send(_FAIL_CLOSED)
+            return {"ok": False, "reason": "unavailable"}
         return {"ok": True, "step": "list"}
 
     if op == "s" and len(parts) == 3 and _SYMBOL_RE.fullmatch(parts[2]):
@@ -377,13 +441,19 @@ def handle_quick_preview_callback(
             _preview_active += 1
         answer(None)
         send("กำลังทำพรีวิว Quick…")
-        Thread(
-            target=_preview_worker,
-            args=(main_path, parts[2], parts[3]),
-            kwargs={"now_ms": now_ms, "send": send},
-            name="jarvise-assist-quick-preview",
-            daemon=True,
-        ).start()
+        try:
+            Thread(
+                target=_preview_worker,
+                args=(main_path, parts[2], parts[3]),
+                kwargs={"now_ms": now_ms, "send": send},
+                name="jarvise-assist-quick-preview",
+                daemon=True,
+            ).start()
+        except Exception as exc:  # noqa: BLE001
+            _release_preview_slot()
+            logger.warning("quick preview start failed (%s)", type(exc).__name__)
+            send(_FAIL_CLOSED)
+            return {"ok": False, "reason": "unavailable"}
         return {"ok": True, "step": "preview", "symbol": parts[2], "side": parts[3]}
 
     answer(None)
